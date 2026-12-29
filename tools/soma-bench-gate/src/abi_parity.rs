@@ -107,6 +107,8 @@ pub struct ParsedAbi {
     pub has_domain_enum: bool,
     pub has_burst_enum: bool,
     pub has_dvfs_enum: bool,
+    pub has_telepathy_struct: bool,
+    pub reexports_soma_abi: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -435,6 +437,7 @@ pub fn check_abi_parity_with_options(
         checked_sources.push(label.clone());
 
         let mut matched_any = false;
+        let mismatch_start = mismatches.len();
         if m_parsed.has_domain_enum {
             matched_any = true;
             compare_map(
@@ -500,7 +503,7 @@ pub fn check_abi_parity_with_options(
             );
         }
 
-        if m_parsed.struct_sizes.contains_key("TelepathyPacket") {
+        if m_parsed.has_telepathy_struct || m_parsed.struct_sizes.contains_key("TelepathyPacket") {
             matched_any = true;
             check_expected_key(
                 &label,
@@ -602,10 +605,31 @@ pub fn check_abi_parity_with_options(
             }
         }
 
+        let has_duplicate_defs = m_parsed.has_domain_enum
+            || m_parsed.has_burst_enum
+            || m_parsed.has_dvfs_enum
+            || m_parsed.has_surprise_struct
+            || m_parsed.has_advisory_struct
+            || m_parsed.has_telepathy_struct
+            || !m_parsed.verify_flags.is_empty()
+            || !m_parsed.struct_sizes.is_empty();
         if !matched_any {
-            mismatches.push(format!(
-                "[{label}] no recognized ABI constants (JepaDomain, VERIFY_*, BurstClass, DvfsPhase, TelepathyPacket, SurpriseEvent, AdvisoryPolicySlot) found"
-            ));
+            if m_parsed.reexports_soma_abi {
+                if let Some(last) = checked_sources.last_mut() {
+                    *last = format!("{label} (re-exported from sex_soma_abi)");
+                }
+            } else {
+                mismatches.push(format!(
+                    "[{label}] no recognized ABI constants (JepaDomain, VERIFY_*, BurstClass, DvfsPhase, TelepathyPacket, SurpriseEvent, AdvisoryPolicySlot) found"
+                ));
+            }
+        } else if m_parsed.reexports_soma_abi
+            && !has_duplicate_defs
+            && mismatches.len() == mismatch_start
+        {
+            if let Some(last) = checked_sources.last_mut() {
+                *last = format!("{label} (re-exported from sex_soma_abi)");
+            }
         }
     }
 
@@ -618,13 +642,18 @@ pub fn check_abi_parity_with_options(
 }
 
 fn unique_source_label(existing: &[String], base: String) -> String {
-    if !existing.contains(&base) {
+    let matches_label = |candidate: &str| {
+        existing
+            .iter()
+            .any(|s| s == candidate || s.starts_with(&format!("{candidate} (")))
+    };
+    if !matches_label(&base) {
         return base;
     }
     let mut n = 2usize;
     loop {
         let candidate = format!("{base}#{n}");
-        if !existing.contains(&candidate) {
+        if !matches_label(&candidate) {
             return candidate;
         }
         n += 1;
@@ -736,7 +765,9 @@ pub fn parse_rust_abi(label: &str, src: &str) -> ParsedAbi {
                 .strip_prefix("JEPA_DOMAIN_")
                 .or_else(|| name.strip_prefix("DOMAIN_"))
             {
-                if let Some(val) = eval_u32_expr(expr) {
+                if let Some(val) =
+                    eval_u32_expr(expr).or_else(|| eval_soma_abi_domain_alias(expr))
+                {
                     domains.insert(rest.to_ascii_uppercase(), val);
                 }
             }
@@ -793,6 +824,9 @@ pub fn parse_rust_abi(label: &str, src: &str) -> ParsedAbi {
         compute_rust_struct_offsets(body, &mut advisory_layout_offsets);
     }
 
+    let has_telepathy_struct = has_rust_struct_decl(&cleaned, "TelepathyPacket");
+    let reexports_soma_abi = has_soma_abi_reexport(&cleaned);
+
     let has_full_abi_items = !domains.is_empty()
         || !verify_flags.is_empty()
         || struct_sizes.contains_key("TelepathyPacket")
@@ -821,7 +855,150 @@ pub fn parse_rust_abi(label: &str, src: &str) -> ParsedAbi {
         has_domain_enum,
         has_burst_enum,
         has_dvfs_enum,
+        has_telepathy_struct,
+        reexports_soma_abi,
     }
+}
+
+/// Skip a Rust raw or double-quoted string literal starting at `bytes[i]`, returning the next
+/// byte index if a string literal started here.
+fn skip_rust_string_literal(bytes: &[u8], i: usize) -> Option<usize> {
+    if let Some((plen, hashes)) = match_rust_raw_string_prefix(bytes, i) {
+        let mut k = i + plen;
+        while k < bytes.len() {
+            if bytes[k] == b'"'
+                && k + 1 + hashes <= bytes.len()
+                && bytes[k + 1..k + 1 + hashes].iter().all(|&b| b == b'#')
+            {
+                return Some(k + 1 + hashes);
+            }
+            k += 1;
+        }
+        return Some(bytes.len());
+    }
+    if bytes[i] == b'"' {
+        let mut k = i + 1;
+        while k < bytes.len() {
+            if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                k += 2;
+                continue;
+            }
+            if bytes[k] == b'"' {
+                return Some(k + 1);
+            }
+            k += 1;
+        }
+        return Some(bytes.len());
+    }
+    None
+}
+
+/// Return true when comment-stripped Rust source contains a direct re-export
+/// `pub use sex_soma_abi::...` (or `pub use ::sex_soma_abi::...`) outside string literals.
+fn has_soma_abi_reexport(cleaned: &str) -> bool {
+    let bytes = cleaned.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_rust_string_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+        if cleaned[i..].starts_with("pub") {
+            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let mut j = i + 3;
+            if left_ok && j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if cleaned[j..].starts_with("use") {
+                    j += 3;
+                    if j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if cleaned[j..].starts_with("::") {
+                            j += 2;
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                        }
+                        if cleaned[j..].starts_with("sex_soma_abi") {
+                            j += "sex_soma_abi".len();
+                            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                j += 1;
+                            }
+                            if cleaned[j..].starts_with("::") {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ch) = cleaned[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Return true when comment-stripped Rust source declares `struct <name>` outside string literals.
+fn has_rust_struct_decl(cleaned: &str, name: &str) -> bool {
+    let bytes = cleaned.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_rust_string_literal(bytes, i) {
+            i = next;
+            continue;
+        }
+        if cleaned[i..].starts_with("struct") {
+            let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let mut j = i + 6;
+            if left_ok && j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if cleaned[j..].starts_with(name) {
+                    let end = j + name.len();
+                    let right_ok = end == bytes.len()
+                        || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+                    if right_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(ch) = cleaned[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+/// Resolve canonical domain alias expressions such as `sex_soma_abi::JepaDomain::RayHouse as u16`.
+fn eval_soma_abi_domain_alias(expr: &str) -> Option<u32> {
+    let tokens: Vec<&str> = expr.split_whitespace().collect();
+    let (path, cast_ty) = match tokens.as_slice() {
+        [p, "as", ty] => (*p, *ty),
+        _ => return None,
+    };
+    if !matches!(cast_ty, "u16" | "u32" | "usize" | "u64" | "i32" | "i64") {
+        return None;
+    }
+    let trimmed = path.strip_prefix("::").unwrap_or(path);
+    let variant = trimmed.strip_prefix("sex_soma_abi::JepaDomain::")?;
+    if variant.is_empty() || !variant.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let key = camel_to_screaming_snake(variant);
+    EXPECTED_DOMAINS
+        .iter()
+        .find(|&&(k, _)| k == key)
+        .map(|&(_, v)| v)
 }
 
 /// Yield `(NAME, expr_str)` for Rust `const NAME: T = expr;` items spanning arbitrary lines,
@@ -831,35 +1008,8 @@ fn iter_rust_const_decls(cleaned: &str) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        // Skip raw string literals.
-        if let Some((plen, hashes)) = match_rust_raw_string_prefix(bytes, i) {
-            i += plen;
-            while i < bytes.len() {
-                if bytes[i] == b'"'
-                    && i + 1 + hashes <= bytes.len()
-                    && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
-                {
-                    i += 1 + hashes;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        // Skip normal double-quoted string literals.
-        if bytes[i] == b'"' {
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
+        if let Some(next) = skip_rust_string_literal(bytes, i) {
+            i = next;
             continue;
         }
         // Match `const` keyword on word boundary followed by whitespace.
@@ -1313,6 +1463,8 @@ pub fn parse_c_header(label: &str, src: &str) -> ParsedAbi {
         has_domain_enum: false,
         has_burst_enum: false,
         has_dvfs_enum: false,
+        has_telepathy_struct: false,
+        reexports_soma_abi: false,
     }
 }
 

@@ -96,6 +96,7 @@ fn boot_init_defers_page_tables_to_first_start() {
     let source = include_str!("../kernel/src/program_records.rs");
     let init = source.split("pub fn init(").nth(1).expect("init entry");
     let init = &init[..init.find("\npub fn pool_take(").expect("init end")];
+    assert!(source.contains("pub struct UnzeroedFrame(u64);") && source.contains("pub fn pool_take()->Option<UnzeroedFrame>"), "pool_take must return linear UnzeroedFrame");
     assert!(!init.contains("reserve_table"), "init must not eagerly call reserve_table");
     assert!(init.contains("(index%512==0).then(||crate::boot_memory::arena_leaf(virtual_page(index,0),RECORD_KEY)"), "init makes only the tables above the leaves");
     assert!(init.contains("let tables=count as u64*PAGE;") && init.contains("crate::boot_memory::try_backing(tables)"), "init sets one leaf frame per record aside");

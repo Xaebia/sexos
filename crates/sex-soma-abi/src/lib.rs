@@ -18,7 +18,9 @@ pub use csr_gate::{
     FAULT_SERVICE, FAULT_VERSION,
 };
 pub use policy::{AdvisoryPolicySlot, BurstClass, DvfsPhase, FallbackReason, PolicyDecision};
-pub use ring::{AtomicPolicySlot, SurpriseRing, TelepathyRing};
+pub use ring::{
+    AtomicPolicySlot, DekkerDoorbell, PushNotify, SleepDecision, SurpriseRing, TelepathyRing,
+};
 pub use shadow_gate::{
     AdvisoryMode, AdvisorySwitch, O2ShadowGate, O3ShadowGate, O4ShadowGate, PromoteBlock,
     ShadowGateConfig, ShadowRegretTracker, ADVISORY_SWITCH,

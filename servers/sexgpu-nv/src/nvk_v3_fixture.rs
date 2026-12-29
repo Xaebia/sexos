@@ -42,6 +42,7 @@ use sex_gpu_nv::{
         MAX_PIN_PAGES, PAGE, VA_OWN_END, VA_OWN_START, VA_REPLAY_END, VA_REPLAY_START, VA_USABLE_END, VA_USABLE_START,
     },
 };
+use sex_io_ring::WaitDoorbell;
 use sex_pdx::{
     device, dma_lend,
     nvidia_gpu::{self as n, ring_v3 as ring, v3},
@@ -170,6 +171,7 @@ struct Waiter {
 #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
 mod wash;
 pub(super) mod dekker;
+mod wait_poll;
 
 pub(super) struct Service<'a> {
     channel: V3FixtureChannel<'a>,
@@ -208,6 +210,10 @@ pub(super) struct Service<'a> {
     next_ctx_seq: u32,
     /// Optional armed Graphics non-stall MSI for `WaitPoint`.
     irq: Option<NonstallIrq>,
+    /// Cached Ring-3 low-power wait HAL (`TPAUSE` C0.1 on Intel WAITPKG,
+    /// `MONITORX`/`MWAITX` on AMD Zen, bounded `PAUSE` fallback on QEMU).
+    /// Probed once via `CPUID` in `Service::boxed` so `WaitPoint` never runs `CPUID`.
+    wait_doorbell: WaitDoorbell,
     /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
     vram: Option<(SharedVram, ProgramSlot)>,
     /// The lane's program slot, once it serves programs: faults are attributed by it.
@@ -701,6 +707,7 @@ impl<'a> Service<'a> {
         };
         // Advertise ENGINE_BIND in NVK_DEVICE_INFO so Mesa NVK admits the device.
         super::NVK_DEVICE_INFO.enable_bind_engine();
+        let wait_doorbell = WaitDoorbell::detect();
         log!(
             "{} phase=ready epoch={} usable={:#x}..{:#x} bind={:#x}..{:#x} release_va={:#x} put={} tables={:#x}..{:#x} root={:#x} dynamic_vas={} msi={} large_window={}",
             LABEL,
@@ -719,8 +726,8 @@ impl<'a> Service<'a> {
             dma_lend::LARGE_PDS.contains(&n::GPU_PD) as u8
         );
         log!(
-            "{} phase=engines hardware={:#x} bind=1 max_contexts={} max_clients={}",
-            LABEL, hardware, MAX_CONTEXTS, MAX_CLIENTS
+            "{} phase=engines hardware={:#x} bind=1 max_contexts={} max_clients={} wait_backend={:?}",
+            LABEL, hardware, MAX_CONTEXTS, MAX_CLIENTS, wait_doorbell.backend()
         );
         alloc::boxed::Box::new(Self {
             channel,
@@ -734,6 +741,7 @@ impl<'a> Service<'a> {
             released: [0; MAX_CONTEXTS],
             next_ctx_seq: 1,
             irq,
+            wait_doorbell,
             vram: None,
             wash: None,
             caching: false,
@@ -2135,24 +2143,30 @@ impl<'a> Service<'a> {
         let Some(c) = self.contexts[k] else { return v3::STALE };
         let slot = c.slot;
         let started = sex_pdx::get_ticks();
-        // Adaptive sub-millisecond spin (~150 us) before entering kernel MSI sleep:
-        // RTX 3070 frames at P0 boost typically retire in 15-50 us, avoiding a
-        // full scheduler sleep/wakeup roundtrip on every frame.
+        // Two-tier adaptive sub-millisecond wait (~130 us @ 3 GHz) before entering
+        // kernel MSI sleep: RTX 3070 frames at P0 boost typically retire in 15-50 us.
+        // Tier 1 runs a short PAUSE burst for immediate (<2 us) hits; Tier 2 issues
+        // bounded WaitDoorbell::timed_pause quanta (TPAUSE C0.1 on Intel WAITPKG,
+        // stack-local MONITORX/MWAITX on AMD Zen, bounded PAUSE fallback on QEMU).
+        // Uses timed_pause rather than UMONITOR on the release semaphore because GPU
+        // semaphores may live in WC/uncacheable BAR or PCIe-coherent DMA memory, where
+        // TPAUSE works identically on any memory type with zero missed-snoop or #GP risk.
         if self.queues.lost(slot).unwrap_or(0) == 0 {
-            for i in 0..4096u32 {
-                if (i & 15) == 0 && self.completed(k) >= point {
-                    self.publish_status();
-                    self.wait_done_count = self.wait_done_count.wrapping_add(1);
-                    if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
-                        let word = self.channel.release_word_for(k).unwrap_or(0);
-                        log!(
-                            "{} phase=completed context={} point={} word={:#x} fast_spin={} n={}",
-                            LABEL, k, point, word, i, self.wait_done_count
-                        );
-                    }
-                    return v3::WAIT_DONE;
+            if let Some(steps) = wait_poll::poll_until_done(
+                wait_poll::DEFAULT_BUDGET,
+                || self.completed(k) >= point,
+                |delta| self.wait_doorbell.timed_pause(delta),
+            ) {
+                self.publish_status();
+                self.wait_done_count = self.wait_done_count.wrapping_add(1);
+                if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
+                    let word = self.channel.release_word_for(k).unwrap_or(0);
+                    log!(
+                        "{} phase=completed context={} point={} word={:#x} fast_spin={} n={}",
+                        LABEL, k, point, word, steps, self.wait_done_count
+                    );
                 }
-                core::hint::spin_loop();
+                return v3::WAIT_DONE;
             }
         }
         loop {

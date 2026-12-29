@@ -17,6 +17,7 @@ pub mod gateway;
 pub mod local_ai;
 pub mod pollers;
 pub mod radicle;
+pub mod soma_router;
 pub mod vmm_escape;
 pub mod voice;
 pub mod webui;

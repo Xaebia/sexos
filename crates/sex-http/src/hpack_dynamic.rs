@@ -14,6 +14,10 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use crate::h2::hpack::{
+    huffman_decode_into_raw, huffman_encode as h2_huffman_encode, huffman_len as h2_huffman_len,
+    HuffmanDecodeError,
+};
 use crate::h2_h3_mux::{hpack_static_get, hpack_static_lookup, HpackStaticMatch, HPACK_STATIC_TABLE};
 
 /// Per-entry overhead in RFC 7541 §4.1 dynamic table size accounting (32 octets).
@@ -24,9 +28,6 @@ pub const DEFAULT_DYNAMIC_TABLE_SIZE: usize = 4096;
 
 /// Number of entries in the RFC 7541 Appendix A static table.
 pub const STATIC_TABLE_LEN: usize = HPACK_STATIC_TABLE.len();
-
-/// Symbol index reserved for EOS in RFC 7541 Appendix B.
-const HUFFMAN_EOS_SYMBOL: u16 = 256;
 
 /// RFC 7541 Appendix B Huffman table: `(code, bit_len)` for octets `0..=255` and EOS (`256`).
 pub const HUFFMAN_CODES: [(u32, u8); 257] = [
@@ -97,61 +98,6 @@ pub const HUFFMAN_CODES: [(u32, u8); 257] = [
     (0x3fffffff, 30),
 ];
 
-/// Compile-time canonical Huffman decode lookup tables (zero heap, O(1) per bit length).
-struct CanonicalDecodeTable {
-    first_code: [u32; 31],
-    count: [u16; 31],
-    offset: [u16; 31],
-    symbols: [u16; 257],
-}
-
-const fn build_canonical_decode_table() -> CanonicalDecodeTable {
-    let mut first_code = [u32::MAX; 31];
-    let mut count = [0u16; 31];
-    let mut offset = [0u16; 31];
-    let mut symbols = [0u16; 257];
-
-    // Pass 1: count symbols per bit length and find the minimum code for each length.
-    let mut sym = 0usize;
-    while sym < 257 {
-        let (code, len) = HUFFMAN_CODES[sym];
-        let l = len as usize;
-        count[l] += 1;
-        if code < first_code[l] {
-            first_code[l] = code;
-        }
-        sym += 1;
-    }
-
-    // Pass 2: compute prefix-sum offsets into `symbols`.
-    let mut running = 0u16;
-    let mut l = 0usize;
-    while l <= 30 {
-        offset[l] = running;
-        running += count[l];
-        l += 1;
-    }
-
-    // Pass 3: place each symbol directly at `offset[len] + (code - first_code[len])`.
-    sym = 0;
-    while sym < 257 {
-        let (code, len) = HUFFMAN_CODES[sym];
-        let l = len as usize;
-        let slot = (offset[l] as usize) + ((code - first_code[l]) as usize);
-        symbols[slot] = sym as u16;
-        sym += 1;
-    }
-
-    CanonicalDecodeTable {
-        first_code,
-        count,
-        offset,
-        symbols,
-    }
-}
-
-static CANONICAL_DECODE: CanonicalDecodeTable = build_canonical_decode_table();
-
 /// Errors returned by RFC 7541 Huffman and HPACK dynamic codecs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HpackError {
@@ -174,126 +120,55 @@ pub enum HpackError {
 }
 
 // ============================================================================
-// RFC 7541 Appendix B Canonical Huffman Encoder & Decoder
+// RFC 7541 Appendix B Canonical Huffman Encoder & Decoder (Shared 10-bit LUT)
 // ============================================================================
 
 /// Returns the exact byte length of `input` when Huffman-encoded per RFC 7541 Appendix B.
 #[inline]
 pub fn huffman_encoded_len(input: &[u8]) -> usize {
-    let mut total_bits = 0usize;
-    for &b in input {
-        total_bits += HUFFMAN_CODES[b as usize].1 as usize;
-    }
-    total_bits.div_ceil(8)
+    h2_huffman_len(input)
 }
 
 /// Encodes `input` using the RFC 7541 Appendix B Huffman code, appending to `out`.
 ///
 /// Pads any trailing partial octet with the most significant bits of EOS (all `1` bits).
+#[inline]
 pub fn huffman_encode_into(input: &[u8], out: &mut Vec<u8>) {
-    out.reserve(huffman_encoded_len(input));
-    let mut acc: u64 = 0;
-    let mut bits: u32 = 0;
-
-    for &b in input {
-        let (code, len) = HUFFMAN_CODES[b as usize];
-        acc = (acc << len) | (code as u64);
-        bits += len as u32;
-        while bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-
-    if bits > 0 {
-        let pad_bits = 8 - bits;
-        let pad_mask = (1u8 << pad_bits) - 1;
-        out.push(((acc as u8) << pad_bits) | pad_mask);
-    }
+    h2_huffman_encode(out, input);
 }
 
 /// Encodes `input` using the RFC 7541 Appendix B Huffman code into a newly allocated `Vec<u8>`.
 pub fn huffman_encode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(huffman_encoded_len(input));
-    huffman_encode_into(input, &mut out);
+    let mut out = Vec::new();
+    h2_huffman_encode(&mut out, input);
     out
 }
 
 /// Decodes RFC 7541 Appendix B Huffman-encoded bytes into `out`, enforcing `max_out_len`.
 ///
+/// Reuses the shared 10-bit canonical Huffman LUT decoder from `crate::h2::hpack`.
 /// Strictly validates RFC 7541 §5.2:
 /// - Rejects any occurrence of the 30-bit EOS symbol in the payload.
 /// - Rejects trailing padding strictly longer than 7 bits.
 /// - Rejects trailing padding containing any `0` bit (must be MSB of EOS, i.e. all `1`s).
 /// - Never panics on any malformed or arbitrary byte slice.
+#[inline]
 pub fn huffman_decode_into(
     input: &[u8],
     out: &mut Vec<u8>,
     max_out_len: usize,
 ) -> Result<(), HpackError> {
-    let start_len = out.len();
-    let mut acc: u64 = 0;
-    let mut bits: u32 = 0;
-
-    for &byte in input {
-        acc = (acc << 8) | (byte as u64);
-        bits += 8;
-
-        'decode_sym: while bits >= 5 {
-            let max_len = bits.min(30) as usize;
-            for len in 5..=max_len {
-                let count = CANONICAL_DECODE.count[len];
-                if count == 0 {
-                    continue;
-                }
-                let shift = bits - (len as u32);
-                let mask = (1u64 << len) - 1;
-                let code = ((acc >> shift) & mask) as u32;
-                let first = CANONICAL_DECODE.first_code[len];
-                if code >= first {
-                    let delta = code - first;
-                    if delta < (count as u32) {
-                        let slot = (CANONICAL_DECODE.offset[len] as usize) + (delta as usize);
-                        let sym = CANONICAL_DECODE.symbols[slot];
-                        if sym == HUFFMAN_EOS_SYMBOL {
-                            return Err(HpackError::HuffmanEosInData);
-                        }
-                        if out.len() - start_len >= max_out_len {
-                            return Err(HpackError::LimitExceeded);
-                        }
-                        out.push(sym as u8);
-                        bits -= len as u32;
-                        acc &= if bits == 0 { 0 } else { (1u64 << bits) - 1 };
-                        continue 'decode_sym;
-                    }
-                }
-            }
-            if bits >= 30 {
-                return Err(HpackError::HuffmanInvalidCode);
-            }
-            break;
-        }
-    }
-
-    // RFC 7541 §5.2: padding must be <= 7 bits and consist solely of 1-bits (MSB of EOS).
-    if bits > 7 {
-        return Err(HpackError::HuffmanInvalidPadding);
-    }
-    if bits > 0 {
-        let expected_eos_pad = (1u64 << bits) - 1;
-        let rem = acc & expected_eos_pad;
-        if rem != expected_eos_pad {
-            return Err(HpackError::HuffmanInvalidPadding);
-        }
-    }
-
-    Ok(())
+    huffman_decode_into_raw(input, out, max_out_len).map_err(|e| match e {
+        HuffmanDecodeError::EosInData => HpackError::HuffmanEosInData,
+        HuffmanDecodeError::InvalidPadding => HpackError::HuffmanInvalidPadding,
+        HuffmanDecodeError::InvalidCode => HpackError::HuffmanInvalidCode,
+        HuffmanDecodeError::LimitExceeded => HpackError::LimitExceeded,
+    })
 }
 
 /// Decodes RFC 7541 Appendix B Huffman-encoded bytes into a newly allocated `Vec<u8>`.
 pub fn huffman_decode(input: &[u8]) -> Result<Vec<u8>, HpackError> {
-    // Worst-case expansion is 8/5 = 1.6x (5-bit symbols), capped conservatively.
-    let mut out = Vec::with_capacity(input.len().saturating_mul(2));
+    let mut out = Vec::new();
     huffman_decode_into(input, &mut out, usize::MAX)?;
     Ok(out)
 }
@@ -549,7 +424,7 @@ fn decode_string(input: &[u8], pos: &mut usize, max_len: usize) -> Result<Vec<u8
     *pos = end;
 
     if is_huffman {
-        let mut out = Vec::with_capacity(raw.len().saturating_mul(2).min(max_len));
+        let mut out = Vec::new();
         huffman_decode_into(raw, &mut out, max_len)?;
         Ok(out)
     } else {
@@ -726,7 +601,7 @@ impl HpackDecoder {
 
     /// Decodes a complete RFC 7541 header block, updating the dynamic table in place.
     pub fn decode(&mut self, input: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, HpackError> {
-        let mut headers = Vec::new();
+        let mut headers = Vec::with_capacity((input.len() / 16).clamp(8, 64));
         let mut pos = 0usize;
         let mut list_size = 0usize;
         let mut allow_size_update = true;
