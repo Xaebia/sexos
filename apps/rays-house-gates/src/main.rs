@@ -8,7 +8,9 @@
 //!   and opacity-mask shadows on both ray backends, M2 multi-light, M3 one bounce and the full
 //!   renderer against the reference path tracer), the earn-your-keep A/B scorecard, and frame
 //!   times (judged only on a real GPU);
-//! - moonshot gate: moonshots 1 to 6.
+//! - moonshot gate: moonshots 1 to 6;
+//! - static-sun tier (`sun.rs`): Matsynth sun bake in M1 and M2, and casters missing from the
+//!   bake shadowing baked receivers.
 //!
 //! First it runs a few driver probes (`probe.rs`: barriers between dispatches, shared-memory
 //! halo, packing math, the denoiser frame by frame) and prints `[rayshouse.probe] ...` lines.
@@ -16,6 +18,7 @@
 //! Prints `[rayshouse.gate] ...` lines. Exit 0 all passed, 1 a gate failed, 10 no GPU.
 
 mod probe;
+mod sun;
 #[cfg(target_os = "hermit")]
 mod sexos;
 
@@ -119,7 +122,16 @@ fn run() -> i32 {
     }
     println!("[rayshouse.gate] moonshots ms={} pass={}", t.elapsed().as_millis(), m.all_passed);
 
-    let ok = p.all_passed && c.proptest_passed && c.scorecard.all_passed && c.passes_competitive_gate && m.all_passed;
+    let t = Instant::now();
+    let sun_ok = sun::run(&rd);
+    println!("[rayshouse.gate] sun ms={} pass={sun_ok}", t.elapsed().as_millis());
+
+    let ok = p.all_passed
+        && c.proptest_passed
+        && c.scorecard.all_passed
+        && c.passes_competitive_gate
+        && m.all_passed
+        && sun_ok;
     println!(
         "[rayshouse.gate] {} total_ms={}",
         if ok { "PASS" } else { "FAIL" },
