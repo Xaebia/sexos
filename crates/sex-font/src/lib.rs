@@ -418,23 +418,114 @@ impl VMap {
     }
 }
 
+/// Precomputed kerning lookup plan built once in [`Font::new`] so repeated
+/// glyph-pair queries skip scanning `GPOS` feature lists and `kern` subtables.
+#[derive(Clone, Copy, Debug)]
+enum KernPlan {
+    /// Neither a GPOS `kern` feature with `Pair` subtables nor a horizontal,
+    /// non-variable legacy `kern` subtable exists.
+    None,
+    /// A GPOS `kern` feature exists. Up to 8 distinct lookup indices containing
+    /// at least one `PositioningSubtable::Pair` are cached inline. When
+    /// `overflow` is set (>8 such lookups), queries fall back to the full
+    /// first-`kern`-feature scan for exact parity. Consistent with the original
+    /// lookup, a GPOS `kern` feature never falls through to the `kern` table.
+    Gpos {
+        lookups: [u16; 8],
+        count: u8,
+        overflow: bool,
+    },
+    /// No GPOS `kern` feature exists; cached index of the first horizontal,
+    /// non-variable legacy `kern` subtable.
+    KernTable(u32),
+}
+
+const _: () = assert!(core::mem::size_of::<KernPlan>() <= 24);
+
+impl KernPlan {
+    fn from_face(face: &Face<'_>) -> Self {
+        use ttf_parser::gpos::PositioningSubtable;
+        let tables = face.tables();
+        if let Some(gpos) = tables.gpos {
+            if let Some(feature) = gpos
+                .features
+                .into_iter()
+                .find(|f| f.tag == ttf_parser::Tag::from_bytes(b"kern"))
+            {
+                let mut lookups = [0u16; 8];
+                let mut count = 0u8;
+                for index in feature.lookup_indices {
+                    if lookups[..count as usize].contains(&index) {
+                        continue;
+                    }
+                    let Some(lookup) = gpos.lookups.get(index) else {
+                        continue;
+                    };
+                    let has_pair = (0..lookup.subtables.len()).any(|sub| {
+                        matches!(
+                            lookup.subtables.get::<PositioningSubtable>(sub),
+                            Some(PositioningSubtable::Pair(_))
+                        )
+                    });
+                    if !has_pair {
+                        continue;
+                    }
+                    if (count as usize) == lookups.len() {
+                        return Self::Gpos {
+                            lookups,
+                            count,
+                            overflow: true,
+                        };
+                    }
+                    lookups[count as usize] = index;
+                    count += 1;
+                }
+                return if count == 0 {
+                    Self::None
+                } else {
+                    Self::Gpos {
+                        lookups,
+                        count,
+                        overflow: false,
+                    }
+                };
+            }
+        }
+        tables
+            .kern
+            .and_then(|kern| {
+                kern.subtables
+                    .into_iter()
+                    .enumerate()
+                    .find(|(_, s)| s.horizontal && !s.variable)
+                    .and_then(|(idx, _)| u32::try_from(idx).ok())
+            })
+            .map_or(Self::None, Self::KernTable)
+    }
+}
+
 /// A parsed font. Sizes are in 1/64 pixel per em, positions in 1/256 pixel.
 pub struct Font<'a> {
     face: Face<'a>,
     upem: i64,
     upem_div: FastDiv,
     upem4_div: FastDiv,
+    kern_plan: KernPlan,
 }
 
 impl<'a> Font<'a> {
     pub fn new(data: &'a [u8]) -> Option<Self> {
         let face = Face::parse(data, 0).ok()?;
         let upem = face.units_per_em() as i64;
-        (upem > 0).then(|| Self {
-            face,
-            upem,
-            upem_div: FastDiv::new(upem as u64),
-            upem4_div: FastDiv::new((upem * 4) as u64),
+        (upem > 0).then(|| {
+            let kern_plan = KernPlan::from_face(&face);
+            Self {
+                face,
+                upem,
+                upem_div: FastDiv::new(upem as u64),
+                upem4_div: FastDiv::new((upem * 4) as u64),
+                kern_plan,
+            }
         })
     }
 
@@ -485,31 +576,91 @@ impl<'a> Font<'a> {
         self.fx(self.kern_units(left, right) as i64, size)
     }
 
-    fn kern_units(&self, left: GlyphId, right: GlyphId) -> i16 {
+    fn kern_lookup_pair(
+        gpos: ttf_parser::opentype_layout::LayoutTable<'_>,
+        index: u16,
+        left: GlyphId,
+        right: GlyphId,
+    ) -> Option<i16> {
         use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
-        let tables = self.face.tables();
-        if let Some(gpos) = tables.gpos {
-            for feature in gpos.features {
-                if feature.tag != ttf_parser::Tag::from_bytes(b"kern") { continue; }
-                for index in feature.lookup_indices {
-                    let Some(lookup) = gpos.lookups.get(index) else { continue };
-                    for sub in 0..lookup.subtables.len() {
-                        let Some(PositioningSubtable::Pair(pair)) = lookup.subtables.get::<PositioningSubtable>(sub) else { continue };
-                        let Some(first) = pair.coverage().get(left) else { continue };
-                        let value = match pair {
-                            PairAdjustment::Format1 { sets, .. } => sets.get(first).and_then(|set| set.get(right)),
-                            PairAdjustment::Format2 { classes, matrix, .. } => matrix.get((classes.0.get(left), classes.1.get(right))),
-                        };
-                        // The first pair subtable that covers the glyph decides, kerned or not.
-                        if let Some((value, _)) = value { return value.x_advance; }
-                        if matches!(pair, PairAdjustment::Format2 { .. }) { return 0; }
-                    }
+        let lookup = gpos.lookups.get(index)?;
+        for sub in 0..lookup.subtables.len() {
+            let Some(PositioningSubtable::Pair(pair)) =
+                lookup.subtables.get::<PositioningSubtable>(sub)
+            else {
+                continue;
+            };
+            let Some(first) = pair.coverage().get(left) else {
+                continue;
+            };
+            let value = match pair {
+                PairAdjustment::Format1 { sets, .. } => {
+                    sets.get(first).and_then(|set| set.get(right))
                 }
-                return 0;
+                PairAdjustment::Format2 { classes, matrix, .. } => {
+                    matrix.get((classes.0.get(left), classes.1.get(right)))
+                }
+            };
+            // The first pair subtable that covers the glyph decides, kerned or not.
+            if let Some((value, _)) = value {
+                return Some(value.x_advance);
+            }
+            if matches!(pair, PairAdjustment::Format2 { .. }) {
+                return Some(0);
             }
         }
-        tables.kern.and_then(|kern| kern.subtables.into_iter().find(|s| s.horizontal && !s.variable))
-            .and_then(|s| s.glyphs_kerning(left, right)).unwrap_or(0)
+        None
+    }
+
+    fn kern_units_gpos_full(
+        gpos: ttf_parser::opentype_layout::LayoutTable<'_>,
+        left: GlyphId,
+        right: GlyphId,
+    ) -> i16 {
+        let Some(feature) = gpos
+            .features
+            .into_iter()
+            .find(|f| f.tag == ttf_parser::Tag::from_bytes(b"kern"))
+        else {
+            return 0;
+        };
+        for index in feature.lookup_indices {
+            if let Some(v) = Self::kern_lookup_pair(gpos, index, left, right) {
+                return v;
+            }
+        }
+        0
+    }
+
+    fn kern_units(&self, left: GlyphId, right: GlyphId) -> i16 {
+        match self.kern_plan {
+            KernPlan::None => 0,
+            KernPlan::Gpos {
+                lookups,
+                count,
+                overflow,
+            } => {
+                let Some(gpos) = self.face.tables().gpos else {
+                    return 0;
+                };
+                if overflow {
+                    return Self::kern_units_gpos_full(gpos, left, right);
+                }
+                for &index in &lookups[..count as usize] {
+                    if let Some(v) = Self::kern_lookup_pair(gpos, index, left, right) {
+                        return v;
+                    }
+                }
+                0
+            }
+            KernPlan::KernTable(idx) => self
+                .face
+                .tables()
+                .kern
+                .and_then(|kern| kern.subtables.into_iter().nth(idx as usize))
+                .and_then(|s| s.glyphs_kerning(left, right))
+                .unwrap_or(0),
+        }
     }
 
     /// Draw `glyph` at `size` into a `w` x `h` coverage bitmap, its origin at
