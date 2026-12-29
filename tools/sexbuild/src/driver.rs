@@ -203,7 +203,9 @@ fn load_abi_pin_shards(root: &Path) -> Result<Vec<(String, String)>, String> {
         let entry = entry.map_err(|e| format!("[FAIL] read {ABI_SHARDS_DIR} entry: {e}"))?;
         let name_os = entry.file_name();
         let Some(name) = name_os.to_str() else {
-            continue;
+            return Err(format!(
+                "[FAIL] non-UTF-8 entry in {ABI_SHARDS_DIR}: {name_os:?}"
+            ));
         };
         if !name.ends_with(".sha256") {
             continue;
@@ -226,6 +228,11 @@ fn load_abi_pin_shards(root: &Path) -> Result<Vec<(String, String)>, String> {
         if raw.contains('\r') {
             return Err(format!(
                 "[FAIL] CR byte in shard {ABI_SHARDS_DIR}/{name}"
+            ));
+        }
+        if !raw.is_empty() && !raw.ends_with('\n') {
+            return Err(format!(
+                "[FAIL] missing trailing newline in shard {ABI_SHARDS_DIR}/{name}"
             ));
         }
         let mut lines = raw.lines();
@@ -1483,8 +1490,24 @@ mod tests {
         fs::write(shard_dir.join("a__b.rs.sha256"), format!("{h}  a/b.rs\r\n")).unwrap();
         assert!(load_abi_pin_shards(&dir).is_err());
 
+        fs::write(shard_dir.join("a__b.rs.sha256"), format!("{h}  a/b.rs")).unwrap();
+        assert!(load_abi_pin_shards(&dir).is_err());
+
         fs::write(shard_dir.join("a__b.rs.sha256"), "").unwrap();
         assert!(load_abi_pin_shards(&dir).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let bad_name = OsStr::from_bytes(b"bad-\xff.sha256");
+            fs::write(shard_dir.join("a__b.rs.sha256"), format!("{h}  a/b.rs\n")).unwrap();
+            // APFS rejects invalid UTF-8 filenames at creation time; ext4/tmpfs allows them.
+            if fs::write(shard_dir.join(bad_name), format!("{h}  bad.rs\n")).is_ok() {
+                assert!(load_abi_pin_shards(&dir).is_err());
+                let _ = fs::remove_file(shard_dir.join(bad_name));
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

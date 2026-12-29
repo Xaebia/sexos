@@ -655,7 +655,7 @@ def compute_sexbuild_cache_key(
             anchor_entries.append((rel, hash_repo_file(repo_root, rel)))
         elif target.is_dir():
             for shard in sorted(target.iterdir()):
-                if shard.is_file() and shard.suffix == ".sha256":
+                if shard.is_file() and shard.name.endswith(".sha256"):
                     shard_rel = shard.relative_to(repo_root).as_posix()
                     anchor_entries.append((shard_rel, hash_repo_file(repo_root, shard_rel)))
     anchor_root = compute_merkle_root(anchor_entries)
@@ -717,7 +717,7 @@ def load_abi_input_paths(repo_root: Path) -> frozenset[str]:
     abi_dir = repo_root / "spec/abi_inputs.d"
     if abi_dir.is_dir():
         for shard in sorted(abi_dir.iterdir()):
-            if not shard.is_file() or shard.suffix != ".sha256":
+            if not shard.is_file() or not shard.name.endswith(".sha256"):
                 continue
             for line in shard.read_text(encoding="utf-8", errors="replace").splitlines():
                 line = line.strip()

@@ -22,23 +22,32 @@ for rel in "${inputs[@]}"; do
   expected["$shard"]="$rel"
 done
 
+hashes="$(sha256sum "${inputs[@]}")"
+
+written=0
 while IFS= read -r line; do
-  if [[ ! "$line" =~ ^([0-9a-f]{64})[[:space:]]{2}([^[:space:]]+)$ ]]; then
+  if [[ ! "$line" =~ ^([0-9a-f]{64})\ \ ([^[:space:]]+)$ ]]; then
     echo "unexpected sha256sum output: $line" >&2
     exit 1
   fi
   rel="${BASH_REMATCH[2]}"
   shard="${rel//\//__}.sha256"
   printf '%s\n' "$line" > "$abi_dir/$shard"
-done < <(sha256sum "${inputs[@]}")
+  written=$((written + 1))
+done <<< "$hashes"
 
-shopt -s nullglob
+if (( written != ${#inputs[@]} )); then
+  echo "expected to write ${#inputs[@]} ABI shards, wrote $written" >&2
+  exit 1
+fi
+
+shopt -s nullglob dotglob
 for existing in "$abi_dir"/*.sha256; do
   base="$(basename "$existing")"
   if [[ -z "${expected[$base]+x}" ]]; then
     rm -f "$existing"
   fi
 done
-shopt -u nullglob
+shopt -u nullglob dotglob
 
 echo "pinned ${#inputs[@]} ABI inputs in $abi_dir/"

@@ -168,15 +168,21 @@ actual_contract_hash="$(sha256sum sexos_contract.toml | awk '{print $1}')"
 # Regenerate with scripts/update_abi_hashes.sh after a deliberate ABI change.
 ABI_DIR="$ROOT_DIR/spec/abi_inputs.d"
 [[ -d "$ABI_DIR" ]] || fail "missing spec/abi_inputs.d"
-shopt -s nullglob
+shopt -s nullglob dotglob
 abi_shards=("$ABI_DIR"/*.sha256)
-shopt -u nullglob
+shopt -u nullglob dotglob
 (( ${#abi_shards[@]} > 0 )) || fail "no *.sha256 shards in spec/abi_inputs.d"
 expected_lines=()
 for shard in "${abi_shards[@]}"; do
   base="$(basename "$shard")"
   [[ -f "$shard" ]] || fail "non-file shard spec/abi_inputs.d/$base"
-  mapfile -t shard_lines < "$shard"
+  shard_lines=()
+  while IFS= read -r shard_line; do
+    shard_lines+=("$shard_line")
+  done < "$shard"
+  if [[ -n "$shard_line" ]]; then
+    fail "missing trailing newline in spec/abi_inputs.d/$base"
+  fi
   if (( ${#shard_lines[@]} != 1 )); then
     fail "expected exactly 1 line in spec/abi_inputs.d/$base (got ${#shard_lines[@]})"
   fi

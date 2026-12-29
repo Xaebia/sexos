@@ -59,7 +59,7 @@ class TestAbiInputShards(unittest.TestCase):
     def test_all_shards_match_live_files_and_no_stale_shards(self) -> None:
         inputs = _parse_shell_abi_inputs()
         expected_map = {p.replace("/", "__") + ".sha256": p for p in inputs}
-        shards = sorted(p for p in SHARDS_DIR.iterdir() if p.suffix == ".sha256")
+        shards = sorted(p for p in SHARDS_DIR.iterdir() if p.name.endswith(".sha256"))
         shard_names = [p.name for p in shards]
         self.assertEqual(set(shard_names), set(expected_map.keys()))
 
@@ -120,6 +120,10 @@ class TestAbiInputShards(unittest.TestCase):
             res = run_case()
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
+            # Missing trailing newline
+            good_shard.write_text(f"{digest}  crates/a/lib.rs", encoding="utf-8")
+            self.assertNotEqual(run_case().returncode, 0)
+
             # Empty shard
             good_shard.write_text("", encoding="utf-8")
             self.assertNotEqual(run_case().returncode, 0)
@@ -150,6 +154,59 @@ class TestAbiInputShards(unittest.TestCase):
             # Missing directory
             shutil.rmtree(shard_dir)
             self.assertNotEqual(run_case().returncode, 0)
+
+            # Verify Bash 3.2 compatibility when /bin/bash exists
+            if Path("/bin/bash").is_file():
+                shard_dir.mkdir(parents=True)
+                good_shard.write_text(f"{digest}  crates/a/lib.rs\n", encoding="utf-8")
+                b32_script = (
+                    "set -euo pipefail\n"
+                    f'ROOT_DIR="{root}"\n'
+                    'cd "$ROOT_DIR"\n'
+                    'fail() { echo "[FAIL] $1" >&2; exit 1; }\n'
+                    "ABI_INPUTS=(\n  crates/a/lib.rs\n)\n"
+                    f"{snippet}\n"
+                )
+                b32 = subprocess.run(["/bin/bash", "-c", b32_script], capture_output=True, text=True, check=False)
+                self.assertEqual(b32.returncode, 0, b32.stderr + b32.stdout)
+
+    def test_update_abi_hashes_fails_on_missing_input(self) -> None:
+        bash = shutil.which("bash") or "/bin/bash"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir(parents=True)
+            shutil.copy2(ROOT / "scripts/update_abi_hashes.sh", scripts_dir / "update_abi_hashes.sh")
+            (scripts_dir / "entrypoint_build.sh").write_text(
+                "ABI_INPUTS=(\n  crates/present.rs\n  crates/missing.rs\n)\n",
+                encoding="utf-8",
+            )
+            present = root / "crates/present.rs"
+            present.parent.mkdir(parents=True)
+            present.write_text("pub fn ok() {}\n", encoding="utf-8")
+
+            res = subprocess.run(
+                [bash, str(scripts_dir / "update_abi_hashes.sh")],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse((root / "spec/abi_inputs.d/crates__present.rs.sha256").exists())
+
+            # Creating the missing file allows regeneration to succeed and write both shards.
+            (root / "crates/missing.rs").write_text("pub fn now_here() {}\n", encoding="utf-8")
+            ok = subprocess.run(
+                [bash, str(scripts_dir / "update_abi_hashes.sh")],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertTrue((root / "spec/abi_inputs.d/crates__present.rs.sha256").is_file())
+            self.assertTrue((root / "spec/abi_inputs.d/crates__missing.rs.sha256").is_file())
 
 
 if __name__ == "__main__":
