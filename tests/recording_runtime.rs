@@ -205,6 +205,11 @@ pub mod ipc_recv {
 }
 pub fn get_ticks() -> u64 { 0 }
 pub const ERR_SERVICE_NOT_READY: u64 = 0xFFFF_FFFF_FFFF_FFFE;
+pub const BLOCK_CAPACITY: u64 = 4;
+pub const BLOCK_LAYOUT: u64 = 7;
+pub mod gate_meta {
+    pub fn try_query(_op: u64) -> Option<u64> { None }
+}
 mod nested_disk {
     use super::{pdx_call, pdx_listen_raw, serial_println, sys_yield, SLOT_BLOCK, BLOCK_ERR_NO_DEVICE};
     const BLOCK_READ: u64 = 1;
