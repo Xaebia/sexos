@@ -21,6 +21,7 @@ on:
     - "tools/bench/x17/test_soma_ab.py"
     - "scripts/soma_host_gate.sh"
     - "scripts/soma_kernels_host_gate.sh"
+    - "rust-toolchain.toml"
     - ".github/workflows/soma.yml"
   push:
     branches: [ master ]
@@ -40,6 +41,7 @@ on:
     - "tools/bench/x17/test_soma_ab.py"
     - "scripts/soma_host_gate.sh"
     - "scripts/soma_kernels_host_gate.sh"
+    - "rust-toolchain.toml"
     - ".github/workflows/soma.yml"
   workflow_dispatch:
 
@@ -74,6 +76,7 @@ jobs:
       run: |
         cargo check --manifest-path crates/sex-soma-abi/Cargo.toml --no-default-features
         cargo test --release --manifest-path crates/sex-soma-abi/Cargo.toml
+    # NOTE (G3): tests/o1_falsification.rs asserts predict p99 < 200.0 ns; monitor for shared-runner jitter without silencing.
     - name: soma-prefetch (no_std check + release tests)
       run: |
         cargo check --manifest-path crates/soma-prefetch/Cargo.toml --no-default-features
@@ -84,7 +87,7 @@ jobs:
         cargo test --release --manifest-path tools/soma-bench-gate/Cargo.toml
         extra=()
         for m in servers/soma/src/abi_layout.rs tools/ray-jepa-bench/src/abi.rs; do
-          if [ -f "$m" ]; then
+          if [ -f "$m" ] && ! grep -Eq '^[[:space:]]*pub[[:space:]]+use[[:space:]]+sex_soma_abi::' "$m"; then
             extra+=(--extra-mirror "$m")
           fi
         done
