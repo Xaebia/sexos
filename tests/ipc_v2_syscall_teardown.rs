@@ -219,8 +219,9 @@ pub mod scheduler {
         CALL_UNPARKS.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn unpark_thread(_task: *mut Task) {
+    pub fn unpark_thread(task: *mut Task) {
         UNPARKS.fetch_add(1, Ordering::Relaxed);
+        crate::hooks::fire_on_unpark(task);
     }
 
     pub static SIMULATE_SLEEP: AtomicBool = AtomicBool::new(false);
@@ -230,6 +231,54 @@ pub mod scheduler {
         if !ready() && SIMULATE_SLEEP.load(Ordering::Acquire) {
             std::panic::resume_unwind(Box::new(Yielded));
         }
+    }
+}
+
+/// Optional deterministic interleaving hooks invoked at exact concurrency seams
+/// inside the instrumented `Endpoint`/`Notification` wrappers.
+mod hooks {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static AFTER_EP_SEND: RefCell<Option<Hook>> = RefCell::new(None);
+        static BEFORE_EP_CANCEL_RECV: RefCell<Option<Hook>> = RefCell::new(None);
+        static BEFORE_EP_CANCEL_SEND: RefCell<Option<Hook>> = RefCell::new(None);
+        static BEFORE_NOTIF_WAIT: RefCell<Option<Hook>> = RefCell::new(None);
+        static ON_UNPARK: RefCell<Option<Box<dyn FnOnce(*mut crate::scheduler::Task)>>> = RefCell::new(None);
+    }
+
+    pub fn set_on_unpark(f: impl FnOnce(*mut crate::scheduler::Task) + 'static) {
+        ON_UNPARK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+    pub fn fire_on_unpark(t: *mut crate::scheduler::Task) {
+        if let Some(f) = ON_UNPARK.with(|h| h.borrow_mut().take()) { f(t); }
+    }
+
+    pub fn set_after_ep_send(f: impl FnOnce() + 'static) {
+        AFTER_EP_SEND.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+    pub fn fire_after_ep_send() {
+        if let Some(f) = AFTER_EP_SEND.with(|h| h.borrow_mut().take()) { f(); }
+    }
+    pub fn set_before_ep_cancel_recv(f: impl FnOnce() + 'static) {
+        BEFORE_EP_CANCEL_RECV.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+    pub fn fire_before_ep_cancel_recv() {
+        if let Some(f) = BEFORE_EP_CANCEL_RECV.with(|h| h.borrow_mut().take()) { f(); }
+    }
+    pub fn set_before_ep_cancel_send(f: impl FnOnce() + 'static) {
+        BEFORE_EP_CANCEL_SEND.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+    pub fn fire_before_ep_cancel_send() {
+        if let Some(f) = BEFORE_EP_CANCEL_SEND.with(|h| h.borrow_mut().take()) { f(); }
+    }
+    pub fn set_before_notif_wait(f: impl FnOnce() + 'static) {
+        BEFORE_NOTIF_WAIT.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+    pub fn fire_before_notif_wait() {
+        if let Some(f) = BEFORE_NOTIF_WAIT.with(|h| h.borrow_mut().take()) { f(); }
     }
 }
 
@@ -300,17 +349,21 @@ mod ipc_v2 {
             pub const fn new() -> Self { Self(crate::raw_ipc_v2::endpoint::Endpoint::new()) }
             pub fn send(&self, s: Sender) -> SendOutcome {
                 counters::EP_SEND.fetch_add(1, Ordering::Relaxed);
-                self.0.send(s)
+                let out = self.0.send(s);
+                crate::hooks::fire_after_ep_send();
+                out
             }
             pub fn recv(&self, r: super::TaskId) -> RecvOutcome {
                 counters::EP_RECV.fetch_add(1, Ordering::Relaxed);
                 self.0.recv(r)
             }
             pub fn cancel_recv(&self, r: super::TaskId) -> bool {
+                crate::hooks::fire_before_ep_cancel_recv();
                 counters::EP_CANCEL_RECV.fetch_add(1, Ordering::Relaxed);
                 self.0.cancel_recv(r)
             }
             pub fn cancel_send(&self, t: super::TaskId) -> Option<Sender> {
+                crate::hooks::fire_before_ep_cancel_send();
                 counters::EP_CANCEL_SEND.fetch_add(1, Ordering::Relaxed);
                 self.0.cancel_send(t)
             }
@@ -348,6 +401,7 @@ mod ipc_v2 {
                 self.0.signal(bits)
             }
             pub fn wait(&self, t: super::TaskId) -> WaitOutcome {
+                crate::hooks::fire_before_notif_wait();
                 counters::NOTIF_WAIT.fetch_add(1, Ordering::Relaxed);
                 self.0.wait(t)
             }
@@ -845,6 +899,267 @@ fn send_full_release_dead_and_signal_bound_work_cleanly() {
         assert_eq!(teardown_task(wp, E_CLOSED), 0);
     }
     assert_eq!(counters::ep_teardown_ops(), 0, "release_dead must clear all released tags");
+}
+
+#[test]
+fn p0_1_close_entry_complete_before_clear_tag_prevents_stale_ready_on_next_endpoint() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut srv1 = TestPd::new(26);
+    let mut srv2 = TestPd::new(27);
+    let mut cli = TestPd::new(28);
+    let d28_a = srv1.insert_domain_cap(28);
+    let d28_b = srv2.insert_domain_cap(28);
+
+    srv1.activate(0);
+    let ep1 = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let cli_ep1 = call_ep(OP_GRANT, ep1, d28_a as u64, rights::CALL as u64, 1, 0).1.rsi as u32;
+    let cli_ep1_rx = call_ep(OP_GRANT, ep1, d28_a as u64, rights::RECEIVE as u64, 0, 0).1.rsi as u32;
+
+    srv2.activate(0);
+    let ep2 = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let cli_ep2 = call_ep(OP_GRANT, ep2, d28_b as u64, rights::CALL as u64, 2, 0).1.rsi as u32;
+
+    // Interleaving A: `close_entry(ep1)` runs AFTER `ENDPOINTS[ep1].send()` queues `cli`
+    // and BEFORE `park_or_abort` checks `blocked_on`. Because `complete()` runs BEFORE
+    // `clear_tag()`, `park_or_abort` MUST synchronously drain `E_RESTARTED` (never E_AGAIN
+    // with a lingering stale `ready = true`).
+    cli.activate(0);
+    hooks::set_after_ep_send(move || {
+        assert_eq!(teardown_pd(26, E_RESTARTED), 1);
+    });
+    assert_eq!(call_ep(OP_CALL, cli_ep1, msg_info(1), 10, 20, 0).0, E_RESTARTED);
+
+    // Now `cli` immediately calls healthy `ep2`: must queue cleanly (E_AGAIN, NOT stale
+    // ready) and leave zero dangling sender after teardown!
+    assert_eq!(call_ep(OP_CALL, cli_ep2, msg_info(2), 30, 40, 0).0, E_AGAIN);
+    counters::reset();
+    assert_eq!(teardown_task(cli.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::EP_CANCEL_SEND.load(Ordering::SeqCst), 1, "cli must be cleanly tracked on ep2");
+    srv2.activate(0);
+    assert_eq!(call_ep(OP_RECV, ep2, 0, 0, 0, 0).0, E_AGAIN, "ep2 queue must have zero dangling sender");
+    assert_eq!(teardown_task(srv2.task_ptr(), E_CLOSED), 0);
+
+    // Interleaving B: `cli` parks on a fresh ep1b -> spurious E_AGAIN -> srv1b closes ep1b
+    // while `cli` is in Ring 3 -> `cli` retries OP_RECV(ep1b) which sees E_CLOSED ->
+    // `begin_wait` MUST drain the pending `E_RESTARTED` from `ready` so the next `OP_CALL(ep2)`
+    // sees `ready == false` and never leaves a dangling sender in `ep2`.
+    let mut srv1b = TestPd::new(29);
+    let d28_c = srv1b.insert_domain_cap(28);
+    srv1b.activate(0);
+    let ep1b = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let cli_ep1b_rx = call_ep(OP_GRANT, ep1b, d28_c as u64, rights::RECEIVE as u64, 0, 0).1.rsi as u32;
+
+    cli.activate(0);
+    assert_eq!(call_ep(OP_RECV, cli_ep1b_rx, 0, 0, 0, 0).0, E_AGAIN);
+    assert_eq!(teardown_pd(29, E_RESTARTED), 1);
+    // Retrying closed ep1b drains `ready` and returns the exact `E_RESTARTED` status.
+    assert_eq!(call_ep(OP_RECV, cli_ep1b_rx, 0, 0, 0, 0).0, E_RESTARTED);
+    // Subsequent OP_CALL on healthy ep2 queues cleanly and detaches cleanly (no stale ready).
+    assert_eq!(call_ep(OP_CALL, cli_ep2, msg_info(3), 50, 60, 0).0, E_AGAIN);
+    counters::reset();
+    assert_eq!(teardown_task(cli.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::EP_CANCEL_SEND.load(Ordering::SeqCst), 1);
+    srv2.activate(0);
+    assert_eq!(call_ep(OP_RECV, ep2, 0, 0, 0, 0).0, E_AGAIN, "ep2 must have zero dangling sender");
+    assert_eq!(teardown_task(srv2.task_ptr(), E_CLOSED), 0);
+
+    // Interleaving C: Prove deterministically that `complete()` runs STRICTLY BEFORE
+    // `clear_tag()` inside `close_entry()`'s shared `wake` closure. Using a notification
+    // (whose `cancel_wait` is lock-free, so probing inside `unpark_thread` never re-enters
+    // an endpoint spinlock): at the instant `complete()` invokes `unpark_thread`,
+    // `blocked_on` MUST still hold the notification wait tag (`NOTIF_CANCEL_WAIT == 1`).
+    // Moving `clear_tag` before `complete` would drop this count to 0 and fail immediately.
+    let mut srv1c = TestPd::new(35);
+    let d28_d = srv1c.insert_domain_cap(28);
+    srv1c.activate(0);
+    let n1c = call_notify(OP_CREATE, 0, 0, 0, 0).1.rsi as u32;
+    let cli_n1c = call_notify(OP_GRANT, n1c, d28_d as u64, rights::READ as u64, 0).1.rsi as u32;
+    cli.activate(0);
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, cli_n1c, 0, 0, 0).0, E_AGAIN);
+    let probe_cancel_waits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe_clone = probe_cancel_waits.clone();
+    hooks::set_on_unpark(move |task| {
+        counters::reset();
+        let _ = teardown_task(task, E_CLOSED);
+        probe_clone.store(counters::NOTIF_CANCEL_WAIT.load(Ordering::SeqCst), Ordering::SeqCst);
+    });
+    assert_eq!(teardown_pd(35, E_RESTARTED), 1);
+    assert_eq!(
+        probe_cancel_waits.load(Ordering::SeqCst),
+        1,
+        "complete() must run strictly BEFORE clear_tag() in close_entry()"
+    );
+
+    // Unused ep1_rx capability on dead ep1 cleanly returns E_CLOSED with ready == false.
+    cli.activate(0);
+    assert_eq!(call_ep(OP_RECV, cli_ep1_rx, 0, 0, 0, 0).0, E_CLOSED);
+
+    srv2.activate(0);
+    assert_eq!(call_ep(OP_DESTROY, ep2, 0, 0, 0, 0).0, 0);
+}
+
+#[test]
+fn p0_2_arm_wait_aborts_on_peer_claim_and_send_guards_stale_ready() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut srv = TestPd::new(30);
+    let mut cli = TestPd::new(31);
+    let mut peer = TestPd::new(32);
+    let d31 = srv.insert_domain_cap(31);
+    let d32 = srv.insert_domain_cap(32);
+
+    srv.activate(0);
+    let ep1 = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let ep2 = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let n2 = call_notify(OP_CREATE, 0, 0, 0, 0).1.rsi as u32;
+    let cli_ep1_call = call_ep(OP_GRANT, ep1, d31 as u64, rights::CALL as u64, 0xABCD, 0).1.rsi as u32;
+    let cli_ep2_rx = call_ep(OP_GRANT, ep2, d31 as u64, rights::RECEIVE as u64, 0, 0).1.rsi as u32;
+    let cli_n2_rd = call_notify(OP_GRANT, n2, d31 as u64, rights::READ as u64, 0).1.rsi as u32;
+    let peer_ep2_rx = call_ep(OP_GRANT, ep2, d32 as u64, rights::RECEIVE as u64, 0, 0).1.rsi as u32;
+    let srv_ep2_call = call_ep(OP_DERIVE, ep2, 0, rights::CALL as u64, 0x77, 0).1.rsi as u32;
+
+    let cli_task = cli.task_ptr() as usize;
+    let cli_dom = cli.dom_ptr() as usize;
+    let srv_task = srv.task_ptr() as usize;
+    let srv_dom = srv.dom_ptr() as usize;
+
+    // Case 2A: `srv` parks in OP_RECV(ep1) -> E_AGAIN -> `srv` switches to OP_RECV(ep2).
+    // Right before `arm_wait` calls `cancel_recv` on ep1, `cli` claims `srv` via OP_CALL(ep1)!
+    // `arm_wait` MUST detect `detach_tag == false`, MUST NOT enqueue `srv` on ep2,
+    // MUST preserve `cli`'s ReplyCap (not send E_GONE), and MUST drain `cli`'s message.
+    assert_eq!(call_ep(OP_RECV, ep1, 0, 0, 0, 0).0, E_AGAIN);
+    counters::reset();
+    hooks::set_before_ep_cancel_recv(move || {
+        CoreLocal::set(1, cli_dom as *const ProtectionDomain);
+        SCHEDULERS[1].current_task.store(cli_task as *mut Task, Ordering::Release);
+        assert_eq!(call_ep(OP_CALL, cli_ep1_call, msg_info(99), 123, 456, 0).0, E_AGAIN);
+        CoreLocal::set(0, srv_dom as *const ProtectionDomain);
+        SCHEDULERS[0].current_task.store(srv_task as *mut Task, Ordering::Release);
+    });
+    let (st, r) = call_ep(OP_RECV, ep2, 0, 0, 0, 0);
+    assert_eq!(st, 0, "must drain cli's rendezvous message instead of enqueueing on ep2");
+    assert_eq!(r.rdi, 0xABCD);
+    assert_eq!(r.rdx, 123);
+    assert_eq!(r.r10, 456);
+    assert_eq!(counters::EP_RECV.load(Ordering::SeqCst), 0, "MUST NOT touch ep2.recv when old claim failed");
+    // Prove ep2 has zero dangling waiter (peer can recv on ep2 without E_BUSY).
+    peer.activate(0);
+    assert_eq!(call_ep(OP_RECV, peer_ep2_rx, 0, 0, 0, 0).0, E_AGAIN);
+    assert_eq!(teardown_task(peer.task_ptr(), E_CLOSED), 0);
+    // Prove cli's ReplyCap survived intact: srv replies and cli gets the reply (not E_GONE!).
+    srv.activate(0);
+    assert_eq!(call_ep(OP_REPLY, 0, msg_info(100), 789, 0, 0).0, 0);
+    cli.activate(0);
+    let (st, r) = call_ep(OP_WAIT, 0, 0, 0, 0, 0);
+    assert_eq!(st, 0);
+    assert_eq!(r.rdx, 789);
+
+    // Case 2B: `srv` parks in OP_RECV(ep1) -> E_AGAIN -> `srv` calls OP_CALL(ep2).
+    // Right before `arm_wait` calls `cancel_recv` on ep1, `cli` claims `srv` via OP_CALL(ep1)!
+    // `send(ep2)` MUST abort with E_BUSY, MUST NOT enqueue `srv` on ep2, and MUST keep
+    // `cli`'s message + ReplyCap intact for OP_WAIT + OP_REPLY.
+    srv.activate(0);
+    assert_eq!(call_ep(OP_RECV, ep1, 0, 0, 0, 0).0, E_AGAIN);
+    counters::reset();
+    hooks::set_before_ep_cancel_recv(move || {
+        CoreLocal::set(1, cli_dom as *const ProtectionDomain);
+        SCHEDULERS[1].current_task.store(cli_task as *mut Task, Ordering::Release);
+        assert_eq!(call_ep(OP_CALL, cli_ep1_call, msg_info(7), 11, 22, 0).0, E_AGAIN);
+        CoreLocal::set(0, srv_dom as *const ProtectionDomain);
+        SCHEDULERS[0].current_task.store(srv_task as *mut Task, Ordering::Release);
+    });
+    assert_eq!(call_ep(OP_CALL, srv_ep2_call, msg_info(8), 33, 44, 0).0, E_BUSY);
+    assert_eq!(counters::EP_SEND.load(Ordering::SeqCst), 1, "only cli's ep1 send ran, NOT srv's ep2 send");
+    // Prove ep2 queue is completely empty (cli_ep2_rx parks without seeing a dangling sender).
+    cli.activate(0);
+    // First drain srv's pending ep1 message & reply so cli isn't blocked on ep1.
+    srv.activate(0);
+    let (st, r) = call_ep(OP_WAIT, 0, 0, 0, 0, 0);
+    assert_eq!(st, 0);
+    assert_eq!(r.rdx, 11);
+    assert_eq!(call_ep(OP_REPLY, 0, msg_info(9), 55, 0, 0).0, 0);
+    cli.activate(0);
+    assert_eq!(call_ep(OP_WAIT, 0, 0, 0, 0, 0).0, 0);
+    assert_eq!(call_ep(OP_RECV, cli_ep2_rx, 0, 0, 0, 0).0, E_AGAIN, "ep2 queue must be empty");
+    assert_eq!(teardown_task(cli.task_ptr(), E_CLOSED), 0);
+
+    // Case 2C: Pre-existing `ready == true` guard in `send()` rejects with E_BUSY and never enqueues.
+    srv.activate(0);
+    assert_eq!(call_ep(OP_RECV, ep1, 0, 0, 0, 0).0, E_AGAIN);
+    cli.activate(0);
+    assert_eq!(call_ep(OP_SEND, cli_ep1_call, msg_info(5), 77, 88, 0).0, 0);
+    srv.activate(0);
+    counters::reset();
+    assert_eq!(call_ep(OP_SEND, srv_ep2_call, msg_info(6), 99, 0, 0).0, E_BUSY);
+    assert_eq!(counters::EP_SEND.load(Ordering::SeqCst), 0, "send() with ready==true must not touch ep2");
+    assert_eq!(call_ep(OP_WAIT, 0, 0, 0, 0, 0).1.rdx, 77);
+
+    // Case 2D: `cli` queues in OP_SEND(ep1) -> E_AGAIN -> `cli` switches to OP_NOTIFY_WAIT(n2).
+    // Right before `arm_wait` calls `cancel_send(cli)` on ep1, `srv` dequeues `cli` via OP_RECV(ep1)!
+    // `notify_wait(n2)` MUST NOT park `cli` on n2.
+    cli.activate(0);
+    assert_eq!(call_ep(OP_SEND, cli_ep1_call, msg_info(12), 1, 2, 0).0, E_AGAIN);
+    counters::reset();
+    hooks::set_before_ep_cancel_send(move || {
+        CoreLocal::set(1, srv_dom as *const ProtectionDomain);
+        SCHEDULERS[1].current_task.store(srv_task as *mut Task, Ordering::Release);
+        assert_eq!(call_ep(OP_RECV, ep1, 0, 0, 0, 0).0, 0);
+        CoreLocal::set(0, cli_dom as *const ProtectionDomain);
+        SCHEDULERS[0].current_task.store(cli_task as *mut Task, Ordering::Release);
+    });
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, cli_n2_rd, 0, 0, 0).0, 0);
+    assert_eq!(counters::NOTIF_WAIT.load(Ordering::SeqCst), 0, "MUST NOT touch n2.wait when old send was dequeued");
+    // Prove n2 has zero dangling waiter (srv can wait on n2 without E_BUSY).
+    srv.activate(0);
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, n2, 0, 0, 0).0, E_AGAIN);
+    assert_eq!(teardown_task(srv.task_ptr(), E_CLOSED), 0);
+
+    assert_eq!(call_ep(OP_DESTROY, ep1, 0, 0, 0, 0).0, 0);
+    assert_eq!(call_ep(OP_DESTROY, ep2, 0, 0, 0, 0).0, 0);
+    assert_eq!(call_notify(OP_DESTROY, n2, 0, 0, 0).0, 0);
+}
+
+#[test]
+fn p2_notification_close_racing_notify_wait_leaves_zero_leaked_waiter() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut srv = TestPd::new(33);
+    let mut cli = TestPd::new(34);
+    let d34 = srv.insert_domain_cap(34);
+
+    srv.activate(0);
+    let n1 = call_notify(OP_CREATE, 0, 0, 0, 0).1.rsi as u32;
+    let cli_n1 = call_notify(OP_GRANT, n1, d34 as u64, rights::READ as u64, 0).1.rsi as u32;
+
+    let srv_task = srv.task_ptr() as usize;
+    let srv_dom = srv.dom_ptr() as usize;
+    let cli_task = cli.task_ptr() as usize;
+    let cli_dom = cli.dom_ptr() as usize;
+
+    // Interleaving: `cli` enters `notify_wait(n1)`, passes `object()` & `arm_wait()`,
+    // then right BEFORE `NOTIFICATIONS[entry].wait(cli)`, `srv` destroys `n1` (`close_entry`
+    // sees `waiter() == None` and releases `POOL_OBJECT`). `NOTIFICATIONS[entry].wait(cli)`
+    // still returns `Parked` (Notification has no CLOSED state), and `park_or_abort` MUST
+    // catch `!OBJECTS.live(&cap)`, self-cancel `cli`, clear `blocked_on`, and return E_CLOSED.
+    cli.activate(0);
+    hooks::set_before_notif_wait(move || {
+        CoreLocal::set(1, srv_dom as *const ProtectionDomain);
+        SCHEDULERS[1].current_task.store(srv_task as *mut Task, Ordering::Release);
+        assert_eq!(call_notify(OP_DESTROY, n1, 0, 0, 0).0, 0);
+        CoreLocal::set(0, cli_dom as *const ProtectionDomain);
+        SCHEDULERS[0].current_task.store(cli_task as *mut Task, Ordering::Release);
+    });
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, cli_n1, 0, 0, 0).0, E_CLOSED);
+
+    // `cli` must have cleared its wait tag (0 teardown ops).
+    counters::reset();
+    assert_eq!(teardown_task(cli.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::notif_teardown_ops(), 0);
+
+    // Reusing the exact same notification pool slot must NOT hit E_BUSY!
+    srv.activate(0);
+    let n_reused = call_notify(OP_CREATE, 0, 0, 0, 0).1.rsi as u32;
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, n_reused, 0, 0, 0).0, E_AGAIN, "reused notification slot must have zero leaked waiter");
+    assert_eq!(teardown_task(srv.task_ptr(), E_CLOSED), 0);
+    assert_eq!(call_notify(OP_DESTROY, n_reused, 0, 0, 0).0, 0);
 }
 
 #[test]
