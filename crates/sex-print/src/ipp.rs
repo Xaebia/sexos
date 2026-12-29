@@ -140,9 +140,9 @@ impl Value {
             // textWithLanguage: u16 language length, language, u16 text length, text.
             Value::Octets(t, b) if *t == tag::TEXT_WITH_LANGUAGE || *t == tag::NAME_WITH_LANGUAGE => {
                 let l = u16::from_be_bytes([*b.first()?, *b.get(1)?]) as usize;
-                let rest = b.get(2 + l..)?;
+                let rest = b.get(2usize.checked_add(l)?..)?;
                 let n = u16::from_be_bytes([*rest.first()?, *rest.get(1)?]) as usize;
-                core::str::from_utf8(rest.get(2..2 + n)?).ok()
+                core::str::from_utf8(rest.get(2..2usize.checked_add(n)?)?).ok()
             }
             _ => None,
         }
@@ -206,6 +206,11 @@ pub enum Error {
     BadUtf8,
 }
 
+pub const MAX_COLLECTION_DEPTH: usize = 16;
+pub const MAX_GROUPS: usize = 256;
+pub const MAX_ATTRIBUTES: usize = 4096;
+pub const MAX_VALUES: usize = 16384;
+
 impl Message {
     pub fn new(code: u16, request_id: u32) -> Self {
         Self { version: (2, 0), code, request_id, groups: Vec::new(), data: Vec::new() }
@@ -214,9 +219,15 @@ impl Message {
     pub fn group(&self, tag: u8) -> Option<&Group> { self.groups.iter().find(|g| g.tag == tag) }
     pub fn groups_of(&self, tag: u8) -> impl Iterator<Item = &Group> { self.groups.iter().filter(move |g| g.tag == tag) }
     fn group_mut(&mut self, tag: u8) -> &mut Group {
-        if let Some(i) = self.groups.iter().position(|g| g.tag == tag) { return &mut self.groups[i]; }
-        self.groups.push(Group { tag, attributes: Vec::new() });
-        self.groups.last_mut().unwrap()
+        let idx = match self.groups.iter().position(|g| g.tag == tag) {
+            Some(i) => i,
+            None => {
+                let i = self.groups.len();
+                self.groups.push(Group { tag, attributes: Vec::new() });
+                i
+            }
+        };
+        &mut self.groups[idx]
     }
     pub fn push(&mut self, group: u8, attr: Attribute) -> &mut Self { self.group_mut(group).attributes.push(attr); self }
 
@@ -242,27 +253,53 @@ impl Message {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let head = bytes.get(..8).ok_or(Error::Truncated)?;
+        let version = (head[0], head[1]);
+        if version.0 == 0 || version.0 > 3 {
+            return Err(Error::Malformed);
+        }
+        let code = u16::from_be_bytes([head[2], head[3]]);
+        let request_id = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+        if request_id == 0 || request_id > i32::MAX as u32 {
+            return Err(Error::Malformed);
+        }
         let mut m = Message {
-            version: (head[0], head[1]),
-            code: u16::from_be_bytes([head[2], head[3]]),
-            request_id: u32::from_be_bytes([head[4], head[5], head[6], head[7]]),
+            version,
+            code,
+            request_id,
             groups: Vec::new(),
             data: Vec::new(),
         };
-        let mut r = Reader { b: bytes, at: 8 };
+        let mut r = Reader { b: bytes, at: 8, attr_count: 0, val_count: 0 };
         loop {
             let t = r.u8()?;
             if t == group::END { break; }
             if t < 0x10 {
+                if !matches!(t, 0x01 | 0x02 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09) {
+                    return Err(Error::Malformed);
+                }
+                if m.groups.len() >= MAX_GROUPS {
+                    return Err(Error::Malformed);
+                }
                 m.groups.push(Group { tag: t, attributes: Vec::new() });
                 continue;
             }
+            if m.groups.is_empty() {
+                return Err(Error::Malformed);
+            }
+            if t == tag::END_COLLECTION || t == tag::MEMBER_NAME {
+                return Err(Error::Malformed);
+            }
             let (name, value) = r.attr_head(t)?;
+            if name.is_empty() && m.groups.last().is_none_or(|g| g.attributes.is_empty()) {
+                return Err(Error::Malformed);
+            }
+            r.count_value()?;
+            let value = if t == tag::BEG_COLLECTION { r.collection(1)? } else { value };
             let g = m.groups.last_mut().ok_or(Error::Malformed)?;
-            let value = if t == tag::BEG_COLLECTION { r.collection()? } else { value };
             if name.is_empty() {
                 g.attributes.last_mut().ok_or(Error::Malformed)?.values.push(value);
             } else {
+                r.count_attr()?;
                 g.attributes.push(Attribute { name, values: alloc::vec![value] });
             }
         }
@@ -272,8 +309,9 @@ impl Message {
 }
 
 fn put_str(out: &mut Vec<u8>, b: &[u8]) {
-    out.extend_from_slice(&(b.len() as u16).to_be_bytes());
-    out.extend_from_slice(b);
+    let clamped = &b[..b.len().min(u16::MAX as usize)];
+    out.extend_from_slice(&(clamped.len() as u16).to_be_bytes());
+    out.extend_from_slice(clamped);
 }
 
 fn encode_attr(out: &mut Vec<u8>, name: &str, values: &[Value]) {
@@ -316,14 +354,30 @@ fn encode_attr(out: &mut Vec<u8>, name: &str, values: &[Value]) {
     }
 }
 
-struct Reader<'a> { b: &'a [u8], at: usize }
+struct Reader<'a> { b: &'a [u8], at: usize, attr_count: usize, val_count: usize }
 impl<'a> Reader<'a> {
-    fn u8(&mut self) -> Result<u8, Error> { let v = *self.b.get(self.at).ok_or(Error::Truncated)?; self.at += 1; Ok(v) }
+    fn count_attr(&mut self) -> Result<(), Error> {
+        if self.attr_count >= MAX_ATTRIBUTES { return Err(Error::Malformed); }
+        self.attr_count += 1;
+        Ok(())
+    }
+    fn count_value(&mut self) -> Result<(), Error> {
+        if self.val_count >= MAX_VALUES { return Err(Error::Malformed); }
+        self.val_count += 1;
+        Ok(())
+    }
+    fn u8(&mut self) -> Result<u8, Error> {
+        let v = *self.b.get(self.at).ok_or(Error::Truncated)?;
+        self.at = self.at.checked_add(1).ok_or(Error::Truncated)?;
+        Ok(v)
+    }
     fn chunk(&mut self) -> Result<&'a [u8], Error> {
-        let l = self.b.get(self.at..self.at + 2).ok_or(Error::Truncated)?;
+        let len_end = self.at.checked_add(2).ok_or(Error::Truncated)?;
+        let l = self.b.get(self.at..len_end).ok_or(Error::Truncated)?;
         let n = u16::from_be_bytes([l[0], l[1]]) as usize;
-        let s = self.b.get(self.at + 2..self.at + 2 + n).ok_or(Error::Truncated)?;
-        self.at += 2 + n;
+        let data_end = len_end.checked_add(n).ok_or(Error::Truncated)?;
+        let s = self.b.get(len_end..data_end).ok_or(Error::Truncated)?;
+        self.at = data_end;
         Ok(s)
     }
     /// Name and value of one attribute-with-one-value whose tag was just read.
@@ -332,24 +386,45 @@ impl<'a> Reader<'a> {
         let v = self.chunk()?;
         Ok((name, value_of(t, v)?))
     }
-    fn collection(&mut self) -> Result<Value, Error> {
+    fn collection(&mut self, depth: usize) -> Result<Value, Error> {
+        if depth > MAX_COLLECTION_DEPTH {
+            return Err(Error::Malformed);
+        }
         let mut members: Vec<Attribute> = Vec::new();
         loop {
             let t = self.u8()?;
             if t < 0x10 { return Err(Error::Malformed); }
-            let _name = self.chunk()?;
+            let name = self.chunk()?;
+            if !name.is_empty() { return Err(Error::Malformed); }
             let v = self.chunk()?;
             match t {
-                tag::END_COLLECTION => return Ok(Value::Collection(members)),
+                tag::END_COLLECTION => {
+                    if !v.is_empty() { return Err(Error::Malformed); }
+                    if members.last().is_some_and(|m| m.values.is_empty()) {
+                        return Err(Error::Malformed);
+                    }
+                    return Ok(Value::Collection(members));
+                }
                 tag::MEMBER_NAME => {
+                    if v.is_empty() { return Err(Error::Malformed); }
+                    if members.last().is_some_and(|m| m.values.is_empty()) {
+                        return Err(Error::Malformed);
+                    }
+                    self.count_attr()?;
                     let n = core::str::from_utf8(v).map_err(|_| Error::BadUtf8)?.to_string();
                     members.push(Attribute { name: n, values: Vec::new() });
                 }
                 tag::BEG_COLLECTION => {
-                    let inner = self.collection()?;
+                    if !v.is_empty() || members.is_empty() { return Err(Error::Malformed); }
+                    self.count_value()?;
+                    let inner = self.collection(depth + 1)?;
                     members.last_mut().ok_or(Error::Malformed)?.values.push(inner);
                 }
-                _ => members.last_mut().ok_or(Error::Malformed)?.values.push(value_of(t, v)?),
+                _ => {
+                    self.count_value()?;
+                    let val = value_of(t, v)?;
+                    members.last_mut().ok_or(Error::Malformed)?.values.push(val);
+                }
             }
         }
     }
@@ -357,15 +432,64 @@ impl<'a> Reader<'a> {
 
 fn be32(v: &[u8]) -> i32 { i32::from_be_bytes([v[0], v[1], v[2], v[3]]) }
 
+fn validate_with_language(v: &[u8]) -> Result<(), Error> {
+    let l_bytes = v.get(0..2).ok_or(Error::Malformed)?;
+    let l = u16::from_be_bytes([l_bytes[0], l_bytes[1]]) as usize;
+    let lang_end = 2usize.checked_add(l).ok_or(Error::Malformed)?;
+    let lang = v.get(2..lang_end).ok_or(Error::Malformed)?;
+    core::str::from_utf8(lang).map_err(|_| Error::BadUtf8)?;
+    let text_len_end = lang_end.checked_add(2).ok_or(Error::Malformed)?;
+    let t_bytes = v.get(lang_end..text_len_end).ok_or(Error::Malformed)?;
+    let t = u16::from_be_bytes([t_bytes[0], t_bytes[1]]) as usize;
+    let text_end = text_len_end.checked_add(t).ok_or(Error::Malformed)?;
+    if text_end != v.len() {
+        return Err(Error::Malformed);
+    }
+    let text = v.get(text_len_end..text_end).ok_or(Error::Malformed)?;
+    core::str::from_utf8(text).map_err(|_| Error::BadUtf8)?;
+    Ok(())
+}
+
 fn value_of(t: u8, v: &[u8]) -> Result<Value, Error> {
     Ok(match t {
-        tag::INTEGER | tag::ENUM if v.len() == 4 => if t == tag::INTEGER { Value::Integer(be32(v)) } else { Value::Enum(be32(v)) },
-        tag::BOOLEAN if v.len() == 1 => Value::Boolean(v[0] != 0),
-        tag::RESOLUTION if v.len() == 9 => Value::Resolution { x: be32(v), y: be32(&v[4..]), units: v[8] },
-        tag::RANGE if v.len() == 8 => Value::Range(be32(v), be32(&v[4..])),
-        tag::UNSUPPORTED..=0x1F => Value::OutOfBand(t),
-        tag::BEG_COLLECTION => Value::Collection(Vec::new()),
-        tag::TEXT | tag::NAME | tag::KEYWORD | tag::URI | tag::URI_SCHEME | tag::CHARSET | tag::LANGUAGE | tag::MIME | tag::MEMBER_NAME
+        tag::INTEGER => {
+            if v.len() != 4 { return Err(Error::Malformed); }
+            Value::Integer(be32(v))
+        }
+        tag::ENUM => {
+            if v.len() != 4 { return Err(Error::Malformed); }
+            Value::Enum(be32(v))
+        }
+        tag::BOOLEAN => {
+            if v.len() != 1 || (v[0] != 0 && v[0] != 1) { return Err(Error::Malformed); }
+            Value::Boolean(v[0] != 0)
+        }
+        tag::RESOLUTION => {
+            if v.len() != 9 { return Err(Error::Malformed); }
+            Value::Resolution { x: be32(v), y: be32(&v[4..]), units: v[8] }
+        }
+        tag::RANGE => {
+            if v.len() != 8 { return Err(Error::Malformed); }
+            Value::Range(be32(v), be32(&v[4..]))
+        }
+        tag::DATE_TIME => {
+            if v.len() != 11 { return Err(Error::Malformed); }
+            Value::Octets(t, v.to_vec())
+        }
+        tag::TEXT_WITH_LANGUAGE | tag::NAME_WITH_LANGUAGE => {
+            validate_with_language(v)?;
+            Value::Octets(t, v.to_vec())
+        }
+        tag::UNSUPPORTED..=0x1F => {
+            if !v.is_empty() { return Err(Error::Malformed); }
+            Value::OutOfBand(t)
+        }
+        tag::BEG_COLLECTION => {
+            if !v.is_empty() { return Err(Error::Malformed); }
+            Value::Collection(Vec::new())
+        }
+        tag::END_COLLECTION | tag::MEMBER_NAME => return Err(Error::Malformed),
+        tag::TEXT | tag::NAME | tag::KEYWORD | tag::URI | tag::URI_SCHEME | tag::CHARSET | tag::LANGUAGE | tag::MIME
         | 0x40 | 0x43 => Value::Str(t, core::str::from_utf8(v).map_err(|_| Error::BadUtf8)?.to_string()),
         _ => Value::Octets(t, v.to_vec()),
     })
@@ -400,7 +524,7 @@ impl Client {
     /// A request with the operation attributes every request starts with (RFC 8011 4.1.4).
     pub fn request(&mut self, op: u16) -> Message {
         let mut m = Message::new(op, self.next_id);
-        self.next_id += 1;
+        self.next_id = if self.next_id >= i32::MAX as u32 { 1 } else { self.next_id + 1 };
         m.push(group::OPERATION, Attribute::new("attributes-charset", Value::Str(tag::CHARSET, "utf-8".into())));
         m.push(group::OPERATION, Attribute::new("attributes-natural-language", Value::Str(tag::LANGUAGE, "en".into())));
         m.push(group::OPERATION, Attribute::new("printer-uri", Value::uri(&self.printer_uri)));

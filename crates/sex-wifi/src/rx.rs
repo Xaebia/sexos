@@ -22,10 +22,13 @@ pub struct Rx {
     pub cur: u16,
     /// Next free-ring entry the driver will post a page in.
     pub write: u16,
+    /// Last firmware closed index observed from `rx_status`, cached to avoid
+    /// re-reading `rx_status` (and fencing) on every frame inside a burst.
+    cached_closed: u16,
 }
 
 impl Rx {
-    pub fn new(family: Family) -> Self { Self { family, cur: 0, write: 0 } }
+    pub fn new(family: Family) -> Self { Self { family, cur: 0, write: 0, cached_closed: 0 } }
     fn gen3(&self) -> bool { self.family == Family::Ax210 }
 
     /// Bytes of buffer `id` in the region.
@@ -48,9 +51,57 @@ impl Rx {
         self.write = ((self.write as usize + 1) % RX_RING_COUNT) as u16;
     }
 
+    /// Posts a slice of page ids onto the free ring in coalesced contiguous
+    /// DMA writes (splitting only at chunk boundaries or ring wrap), avoiding
+    /// per-frame DMA write fences while publishing identical descriptor bytes.
+    pub fn post_batch(&mut self, dma: &mut impl Dma, layout: &Layout, base: u64, ids: &[u16]) {
+        if ids.is_empty() { return; }
+        const CHUNK: usize = 32;
+        let mut i = 0;
+        if self.gen3() {
+            let mut buf = [0u8; CHUNK * 16];
+            while i < ids.len() {
+                let start = self.write as usize;
+                let n = (ids.len() - i).min(CHUNK).min(RX_RING_COUNT - start);
+                for k in 0..n {
+                    let id = ids[i + k];
+                    let addr = base + Self::buffer(layout, id).offset;
+                    let d = &mut buf[k * 16..(k + 1) * 16];
+                    d[0..2].copy_from_slice(&id.to_le_bytes());
+                    d[2..8].fill(0);
+                    d[8..16].copy_from_slice(&addr.to_le_bytes());
+                }
+                dma.write(layout.rx_free.offset + start as u64 * 16, &buf[..n * 16]);
+                self.write = ((start + n) % RX_RING_COUNT) as u16;
+                i += n;
+            }
+        } else {
+            let mut buf = [0u8; CHUNK * 8];
+            while i < ids.len() {
+                let start = self.write as usize;
+                let n = (ids.len() - i).min(CHUNK).min(RX_RING_COUNT - start);
+                for k in 0..n {
+                    let id = ids[i + k];
+                    let addr = base + Self::buffer(layout, id).offset;
+                    buf[k * 8..(k + 1) * 8].copy_from_slice(&(addr | (id as u64 & 0xfff)).to_le_bytes());
+                }
+                dma.write(layout.rx_free.offset + start as u64 * 8, &buf[..n * 8]);
+                self.write = ((start + n) % RX_RING_COUNT) as u16;
+                i += n;
+            }
+        }
+    }
+
     /// Posts every page once. Called after `Layout::write`, before the CPU starts.
     pub fn fill(&mut self, dma: &mut impl Dma, layout: &Layout, base: u64) {
-        for id in 0..RX_BUFFERS as u16 { self.post(dma, layout, base, id); }
+        let mut ids = [0u16; 32];
+        let mut id = 0usize;
+        while id < RX_BUFFERS {
+            let n = (RX_BUFFERS - id).min(ids.len());
+            for k in 0..n { ids[k] = (id + k) as u16; }
+            self.post_batch(dma, layout, base, &ids[..n]);
+            id += n;
+        }
     }
 
     /// Writes every free-ring entry again and kicks the ring, as iwx(4) does on the
@@ -60,6 +111,7 @@ impl Rx {
     pub fn republish(&mut self, dma: &mut impl Dma, layout: &Layout, base: u64, r: &mut impl Registers) {
         if self.cur == 0 && self.write as usize == RX_BUFFERS {
             self.write = 0;
+            self.cached_closed = 0;
             self.fill(dma, layout, base);
         }
         self.kick(r);
@@ -78,11 +130,16 @@ impl Rx {
         u16::from_le_bytes(b) & 0xfff
     }
 
-    /// The next page the firmware filled, if any. The caller reads it with
-    /// `Rx::buffer`, then hands it back with `post`.
-    pub fn next(&mut self, dma: &impl DmaRead, layout: &Layout) -> Option<Result<u16, Error>> {
-        let hw = self.closed(dma, layout) as usize % RX_RING_COUNT;
-        if self.cur as usize == hw { return None; }
+    /// Reads the firmware's closed index once (single `rx_status` DMA read +
+    /// acquire fence), caches it, and returns the ring-wrapped index for a burst.
+    pub fn refresh_closed(&mut self, dma: &impl DmaRead, layout: &Layout) -> u16 {
+        let hw = (self.closed(dma, layout) as usize % RX_RING_COUNT) as u16;
+        self.cached_closed = hw;
+        hw
+    }
+
+    #[inline]
+    fn read_used(&mut self, dma: &impl DmaRead, layout: &Layout) -> Result<u16, Error> {
         let at = self.cur as u64;
         let id = if self.gen3() {
             let mut b = [0u8; 2];
@@ -94,6 +151,25 @@ impl Rx {
             (u32::from_le_bytes(b) & 0xfff) as u16
         };
         self.cur = ((self.cur as usize + 1) % RX_RING_COUNT) as u16;
-        Some(if (id as usize) < RX_BUFFERS { Ok(id) } else { Err(Error::BadBuffer(id)) })
+        if (id as usize) < RX_BUFFERS { Ok(id) } else { Err(Error::BadBuffer(id)) }
+    }
+
+    /// Reads the next filled page strictly before a hoisted `closed` index
+    /// (from `refresh_closed`), avoiding per-frame `rx_status` DMA reads.
+    #[inline]
+    pub fn next_before(&mut self, dma: &impl DmaRead, layout: &Layout, closed: u16) -> Option<Result<u16, Error>> {
+        if self.cur == closed { return None; }
+        Some(self.read_used(dma, layout))
+    }
+
+    /// The next page the firmware filled, if any. The caller reads it with
+    /// `Rx::buffer`, then hands it back with `post`. Re-reads `rx_status` only
+    /// when `cur` reaches the previously observed closed index.
+    pub fn next(&mut self, dma: &impl DmaRead, layout: &Layout) -> Option<Result<u16, Error>> {
+        if self.cur == self.cached_closed {
+            let hw = self.refresh_closed(dma, layout);
+            if self.cur == hw { return None; }
+        }
+        Some(self.read_used(dma, layout))
     }
 }

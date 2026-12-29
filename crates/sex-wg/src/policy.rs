@@ -106,6 +106,9 @@ impl Cidr {
 
     pub fn parse(s: &str) -> Result<Self, PolicyError> {
         let (ip_str, prefix_str) = s.split_once('/').ok_or(PolicyError::InvalidPrefix)?;
+        if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(PolicyError::InvalidPrefix);
+        }
         let prefix: u8 = prefix_str.parse().map_err(|_| PolicyError::InvalidPrefix)?;
         match IpAddr::parse(ip_str)? {
             IpAddr::V4(addr) => Self::v4(addr, prefix),
@@ -408,7 +411,7 @@ fn parse_ipv4(s: &str) -> Result<[u8; 4], PolicyError> {
     let mut octets = [0u8; 4];
     let mut count = 0usize;
     for part in s.split('.') {
-        if count >= 4 || part.is_empty() {
+        if count >= 4 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return Err(PolicyError::InvalidIp);
         }
         octets[count] = part.parse::<u8>().map_err(|_| PolicyError::InvalidIp)?;
@@ -440,7 +443,7 @@ fn parse_ipv6(s: &str) -> Result<[u8; 16], PolicyError> {
         }
         let mut out = Vec::new();
         for g in part.split(':') {
-            if g.is_empty() || g.len() > 4 {
+            if g.is_empty() || g.len() > 4 || !g.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(PolicyError::InvalidIp);
             }
             out.push(u16::from_str_radix(g, 16).map_err(|_| PolicyError::InvalidIp)?);

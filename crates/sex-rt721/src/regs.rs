@@ -12,7 +12,7 @@ pub const fn ctl(fun: u32, ent: u32, ctl: u32, ch: u32) -> u32 {
 /// The address that carries the high byte of a 16-bit (MBQ) value.
 pub const fn mbq(addr: u32) -> u32 { addr | 1 << 13 }
 /// A Realtek index register: node `nid`, register `reg` (Linux `rt_sdca_index_write`).
-pub const fn index(nid: u32, reg: u32) -> u32 { nid << 20 | reg }
+pub const fn index(nid: u32, reg: u32) -> u32 { (nid & 0xfff) << 20 | (reg & 0xf_ffff) }
 
 // Functions.
 pub const FUNC_JACK: u32 = 0x01;

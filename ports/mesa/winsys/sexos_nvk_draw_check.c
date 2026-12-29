@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * Stage N3 end-to-end Vulkan 1.3 3D graphics pipeline check for Mesa NVK on SexOS:
- * public Vulkan API -> unmodified Mesa 25.0.3 NVK + NAK SM86 compiler ->
+ * public Vulkan API -> unmodified Mesa 26.3.3 NVK + NAK SM86 compiler ->
  * SexOS nvkmd winsys -> PDX v3 GPU service (PD 53) -> RTX 3070 C797 3D engine.
  *
  * Clears a 64x64 B8G8R8A8_UNORM render target to 0xff112233, draws a centered

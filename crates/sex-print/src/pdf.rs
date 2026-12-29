@@ -15,10 +15,16 @@ pub fn is_pdf(bytes: &[u8]) -> bool {
 /// Text as a PDF on `media` (a PWG media name), 10 pt Courier with half-inch margins,
 /// long lines wrapped. Characters outside printable ASCII become `?`.
 pub fn text_to_pdf(text: &str, media: &str) -> Vec<u8> {
-    let (w, h) = caps::media_size(media).map(|(w, h)| (caps::hmm_to_points(w), caps::hmm_to_points(h))).unwrap_or((595, 842));
-    let (margin, size, leading) = (36u32, 10u32, 12u32);
-    let cols = ((w - 2 * margin) * 10 / (size * 6)).max(1) as usize; // Courier advance 0.6 em
-    let rows = ((h - 2 * margin) / leading).max(1) as usize;
+    let (w, h) = caps::media_size(media)
+        .map(|(w, h)| (caps::hmm_to_points(w), caps::hmm_to_points(h)))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((595, 842));
+    let (size, leading) = (10u32, 12u32);
+    let margin = 36u32.min(w / 4).min(h / 4);
+    let inner_w = w.saturating_sub(margin.saturating_mul(2));
+    let inner_h = h.saturating_sub(margin.saturating_mul(2));
+    let cols = ((inner_w as u64 * 10) / (size as u64 * 6)).max(1).min(10_000) as usize; // Courier advance 0.6 em
+    let rows = (inner_h / leading).max(1) as usize;
     let mut lines: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let clean: String = raw.trim_end_matches('\r').chars().map(|c| if c == '\t' { ' ' } else if (' '..='~').contains(&c) { c } else { '?' }).collect();
@@ -35,8 +41,9 @@ pub fn text_to_pdf(text: &str, media: &str) -> Vec<u8> {
     let kids: Vec<String> = (0..pages.len()).map(|i| format!("{} 0 R", 4 + 2 * i)).collect();
     objects.push(format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len()).into_bytes());
     objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".to_vec());
+    let y_start = h.saturating_sub(margin).saturating_sub(size);
     for (i, page) in pages.iter().enumerate() {
-        let mut s = format!("BT /F1 {size} Tf {leading} TL {margin} {} Td\n", h - margin - size);
+        let mut s = format!("BT /F1 {size} Tf {leading} TL {margin} {y_start} Td\n");
         for l in page.iter() {
             let esc: String = l.chars().flat_map(|c| match c { '(' | ')' | '\\' => alloc::vec!['\\', c], c => alloc::vec![c] }).collect();
             s.push_str(&format!("({esc}) Tj T*\n"));

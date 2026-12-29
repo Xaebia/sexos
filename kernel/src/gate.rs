@@ -27,7 +27,7 @@
 //! An unwind also resets the vector registers. Not yet: nested gate calls (a callee
 //! calling a third service on the caller's task).
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use spin::Mutex;
 use x86_64::structures::paging::PageTableFlags as F;
 use x86_64::VirtAddr;
@@ -61,6 +61,11 @@ static USABLE: AtomicBool = AtomicBool::new(false);
 static AREAS: AtomicU64 = AtomicU64::new(0);
 /// Frame page of each area, for the lock-free "is this task inside a call" check.
 static FRAME_OF: [AtomicU64; MAX_AREAS as usize + 1] = [const { AtomicU64::new(0) }; MAX_AREAS as usize + 1];
+/// Lock-free mirror of the matrix frame and stub callee domains, so `revoke_pd`
+/// can clear stubs from timer IRQ (`teardown_pd`) without taking `STATE`.
+static MATRIX_FRAME: AtomicU64 = AtomicU64::new(0);
+static STUB_COUNT: AtomicUsize = AtomicUsize::new(0);
+static STUB_CALLEE: [AtomicU32; MAX_STUBS] = [const { AtomicU32::new(0) }; MAX_STUBS];
 
 static CLEAN_FPU: crate::fpu::FpuState = crate::fpu::FpuState::INIT;
 
@@ -152,12 +157,33 @@ fn trusted(pd: &ProtectionDomain) -> bool {
         && k != SHARED_PROGRAM_KEY && k != program_key(0) && k != program_key(2) && k != crate::pku::UNTRUSTED
 }
 
+fn set_matrix(matrix: u64, id: u32, allow: u8) {
+    unsafe { AtomicU8::from_ptr((matrix + hhdm() + id as u64) as *mut u8).store(allow, Ordering::SeqCst) };
+}
+
+/// Revokes every gate stub targeting `pd` without taking `STATE`.
+/// Called from `ipc_v2::syscall::teardown_pd` right after `OBJECTS.end_incarnation(pd)`
+/// (including from timer IRQ during service restart / `GaveUp`), before `apply_swap` or BSS zeroing.
+pub fn revoke_pd(pd: u32) {
+    if pd == 0 { return; }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if !ON.load(Ordering::Acquire) { return; }
+    let matrix = MATRIX_FRAME.load(Ordering::Acquire);
+    if matrix == 0 { return; }
+    let n = STUB_COUNT.load(Ordering::Acquire).min(MAX_STUBS);
+    for i in 0..n {
+        if STUB_CALLEE[i].load(Ordering::Acquire) == pd {
+            set_matrix(matrix, i as u32 + 1, 0);
+        }
+    }
+}
+
 /// Stubs whose Gate died (destroyed, or its owner's incarnation ended) deny.
 fn sweep(st: &mut State) {
     st.gates.retain(|g| live(g.object, g.generation));
     if st.matrix == 0 { return; }
     for (i, b) in st.stubs.iter().enumerate() {
-        if !live(b.object, b.generation) { unsafe { ((st.matrix + hhdm() + i as u64 + 1) as *mut u8).write_volatile(0) } }
+        if !live(b.object, b.generation) { set_matrix(st.matrix, i as u32 + 1, 0); }
     }
 }
 
@@ -227,7 +253,10 @@ fn bind(slot: u32, route: Option<u64>) -> Result<u64, u64> {
         }
         base => base,
     };
-    if st.matrix == 0 { st.matrix = page(MATRIX, 0, F::NO_EXECUTE, 0)?; }
+    if st.matrix == 0 {
+        st.matrix = page(MATRIX, 0, F::NO_EXECUTE, 0)?;
+        MATRIX_FRAME.store(st.matrix, Ordering::Release);
+    }
     let found = st.stubs.iter().position(|b| b.object == cap.object && b.generation == cap.generation && b.caller == caller.id);
     let id = match found {
         Some(i) => i as u32 + 1,
@@ -248,12 +277,21 @@ fn bind(slot: u32, route: Option<u64>) -> Result<u64, u64> {
             }
             unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), (st.pages[index] + hhdm() + at % PAGE) as *mut u8, code.len()) };
             st.stubs.push(Bound { object: cap.object, generation: cap.generation, caller: caller.id, callee: callee.id });
+            STUB_CALLEE[id as usize - 1].store(callee.id, Ordering::Release);
+            STUB_COUNT.store(st.stubs.len(), Ordering::Release);
             id
         }
     };
     area(&mut st, areas, caller, callee)?;
-    unsafe { ((st.matrix + hhdm() + id as u64) as *mut u8).write_volatile(1) };
     ON.store(true, Ordering::Release);
+    set_matrix(st.matrix, id, 1);
+    // Dekker-paired with `end_incarnation` + `fence(SeqCst)` in `revoke_pd`:
+    // re-check incarnation after matrix enable so a concurrent teardown cannot miss this stub.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if !live(cap.object, cap.generation) {
+        set_matrix(st.matrix, id, 0);
+        return Err(E_CLOSED);
+    }
     Ok(STUBS + (id as u64 - 1) * STUB_BYTES)
 }
 

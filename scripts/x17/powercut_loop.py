@@ -66,6 +66,7 @@ class Loop:
             self.state['cycles'] = cycles
         self.rng = random.Random(seed * 1_000_003 + self.state['done'])
         self.dir = f"pc/r{self.state['run']}"
+        self.cut_link = None
 
     def save(self):
         self.state_path.write_text(json.dumps(self.state, indent=1))
@@ -81,34 +82,39 @@ class Loop:
         code, reply = self.t.run('send', line, '--wait', wait, timeout=wait + 60)
         return reply
 
+    def ask(self, line, good, tries):
+        """True when `line` got the answer `good` looks for. Spindle runs one disk command at a
+        time and tells the next one "The disk is busy with the last command.", so every command
+        waits for its answer, and is sent again if it got lost or came too early."""
+        for _ in range(tries):
+            at = self.t.log_size()
+            self.t.run('send', line, '--wait', 0, timeout=30)
+            for _ in range(50):
+                self.sleep(0.1)
+                reply = self.t.log_since(at)
+                if good(reply):
+                    return True
+                if re.search('disk is busy|not found|no space', reply):
+                    break
+            self.sleep(0.5)
+        return False
+
     def make_dir(self, path):
-        # Spindle can drop the first command while it opens: retried.
-        return any(re.search(r'(?m)^(ok|already exists)\s*$|status=(0|3)', self.send(f'mkdir {path}', 3)) for _ in range(3))
+        return self.ask(f'mkdir {path}', lambda r: re.search(r'(?m)^(ok|already exists)\s*$|status=(0|3)', r), 10)
 
     def missing(self, wanted):
-        """The cycles whose file does not read back. All are asked for at once: a wait for each
-        would take hours over 100 cycles. What did not answer is asked for again."""
-        for attempt in range(3):
-            if not wanted:
-                break
-            at = self.t.log_size()
-            for k in wanted:
-                self.t.run('send', f'cat {self.dir}/c{k}.txt', '--wait', 0, timeout=30)
-            reply = ''
-            for _ in range(10 + len(wanted) // 4):
-                self.sleep(1)
-                reply = self.t.log_since(at)
-                if all(check_reply(reply, self.state['run'], k) for k in wanted):
-                    return []
-            wanted = [k for k in wanted if not check_reply(reply, self.state['run'], k)]
-        return wanted
+        """The cycles whose file does not read back."""
+        return [k for k in wanted
+                if not self.ask(f'cat {self.dir}/c{k}.txt', lambda r: check_reply(r, self.state['run'], k), 6)]
 
     def wait_back(self):
+        """Seconds until the x17 has a new link. The old one still counts as connected for a
+        while after a cut, since nobody closed it, and commands sent into it are lost."""
         start = time.time()
         while time.time() - start < self.wait_tether:
-            if self.t.connected():
+            if self.t.connected() and (self.cut_link is None or self.t.link() != self.cut_link):
                 return round(time.time() - start, 1)
-            self.sleep(2)
+            self.sleep(1)
         return None
 
     def fail(self, why):
@@ -120,7 +126,6 @@ class Loop:
     def run(self):
         while True:
             n = self.state['done']
-            log_at = self.t.log_size()
             back = self.wait_back()
             if back is None:
                 return self.fail(f'cycle {n}: the x17 did not reconnect within {self.wait_tether} s after the cut')
@@ -133,7 +138,7 @@ class Loop:
             if self.state['cuts']:
                 self.state['cuts'][-1]['read_back'] = f"{len(self.state['committed']) - len(lost)}/{len(self.state['committed'])}"
             asked = [self.send(f'hw {text}', 2) for text in ASK_BOOT]
-            boot = self.t.log_since(log_at) + '\n'.join(asked)
+            boot = (self.t.log_since(0) if self.cut_link else '') + '\n'.join(asked)
             if bad_boot(boot):
                 return self.fail(f'cycle {n}: boot log after the cut has {bad_boot(boot)}')
             if lost:
@@ -157,11 +162,11 @@ class Loop:
             for k in range(writes):
                 self.t.run('send', f'write {self.dir}/w{n}-{k}.txt filler {k} for the cut', '--wait', 0, timeout=30)
             self.sleep(delay)
+            self.cut_link = self.t.link()
             self.t.run('send', 'powercut yes', '--wait', 1, timeout=30)
             self.state['cuts'].append({'cycle': n, 'delay_s': delay, 'writes_sent': writes, 'back_s': None, 'read_back': None})
             self.state['done'] = n + 1
             self.save()
-            self.sleep(10)  # the reset takes the tether down; do not count the old link as back
 
 
 class FakeTether:
@@ -169,12 +174,20 @@ class FakeTether:
     as Spindle does over the tether: a `write` that worked says nothing."""
     def __init__(self, lose=None, deaf=0, hw=''):
         self.files, self.pending, self.dirs, self.log = {}, {}, set(), ''
-        self.lose, self.deaf, self.hw = lose, deaf, hw
+        self.lose, self.deaf, self.hw, self.links, self.stale = lose, deaf, hw, 1, 0
     def connected(self): return True
+    def link(self):
+        # A cut link goes on looking connected for three looks.
+        self.stale = max(self.stale - 1, 0)
+        return self.links - (self.stale > 0)
     def log_size(self): return len(self.log)
     def log_since(self, at): return self.log[at:]
     def run(self, *args, timeout=0):
         reply = f'remote> {args[1]}\n' + self.answer(args[1])
+        if self.stale:
+            return 0, ''  # sent into the dead link
+        if args[1] == 'powercut yes':
+            self.links, self.stale, self.log = self.links + 1, 4, ''  # a new link starts a new log
         self.log += reply
         return 0, reply
     def answer(self, cmd):

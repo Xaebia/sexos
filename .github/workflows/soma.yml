@@ -1,0 +1,163 @@
+# Fast host CI gate for the zero-dependency Soma stack (ABI, prefetch oracle,
+# daemon, kernels, bench/parity gates, Python A/B harness, and standalone ACPI/display hooks).
+name: soma
+
+on:
+  pull_request:
+    branches: [ master ]
+    paths:
+    - "crates/sex-soma-abi/**"
+    - "crates/soma-prefetch/**"
+    - "crates/sex-soma/**"
+    - "crates/soma-kernels/**"
+    - "servers/soma/**"
+    - "servers/sexacpi/src/soma_hook.rs"
+    - "servers/sexacpi/src/power_governor.rs"
+    - "servers/sexdisplay/src/soma_pace.rs"
+    - "servers/sexdisplay/src/frame_pace.rs"
+    - "tools/soma-bench-gate/**"
+    - "tools/ray-jepa-bench/**"
+    - "tools/bench/x17/soma_ab.py"
+    - "tools/bench/x17/test_soma_ab.py"
+    - "scripts/soma_host_gate.sh"
+    - "scripts/soma_kernels_host_gate.sh"
+    - "rust-toolchain.toml"
+    - ".github/workflows/soma.yml"
+  push:
+    branches: [ master ]
+    paths:
+    - "crates/sex-soma-abi/**"
+    - "crates/soma-prefetch/**"
+    - "crates/sex-soma/**"
+    - "crates/soma-kernels/**"
+    - "servers/soma/**"
+    - "servers/sexacpi/src/soma_hook.rs"
+    - "servers/sexacpi/src/power_governor.rs"
+    - "servers/sexdisplay/src/soma_pace.rs"
+    - "servers/sexdisplay/src/frame_pace.rs"
+    - "tools/soma-bench-gate/**"
+    - "tools/ray-jepa-bench/**"
+    - "tools/bench/x17/soma_ab.py"
+    - "tools/bench/x17/test_soma_ab.py"
+    - "scripts/soma_host_gate.sh"
+    - "scripts/soma_kernels_host_gate.sh"
+    - "rust-toolchain.toml"
+    - ".github/workflows/soma.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: soma-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  abi-and-prefetch:
+    name: ABI, prefetch oracle & parity gate
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+    - name: Rust toolchain cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.rustup/toolchains
+          ~/.rustup/update-hashes
+          ~/.rustup/settings.toml
+        key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+    - name: Ensure pinned Rust toolchain
+      run: rustup show
+    - name: sex-soma-abi (no_std check + release tests)
+      run: |
+        cargo check --manifest-path crates/sex-soma-abi/Cargo.toml --no-default-features
+        cargo test --release --manifest-path crates/sex-soma-abi/Cargo.toml
+    # NOTE (G3): tests/o1_falsification.rs asserts predict p99 < 200.0 ns; monitor for shared-runner jitter without silencing.
+    - name: soma-prefetch (no_std check + release tests)
+      run: |
+        cargo check --manifest-path crates/soma-prefetch/Cargo.toml --no-default-features
+        cargo test --release --manifest-path crates/soma-prefetch/Cargo.toml
+    - name: soma-bench-gate (release tests + live ABI parity gate)
+      run: |
+        set -euo pipefail
+        cargo test --release --manifest-path tools/soma-bench-gate/Cargo.toml
+        extra=()
+        for m in servers/soma/src/abi_layout.rs tools/ray-jepa-bench/src/abi.rs; do
+          if [ -f "$m" ] && ! grep -Eq '^[[:space:]]*pub[[:space:]]+use[[:space:]]+sex_soma_abi::' "$m"; then
+            extra+=(--extra-mirror "$m")
+          fi
+        done
+        cargo run --release --manifest-path tools/soma-bench-gate/Cargo.toml -- \
+          check-abi-parity \
+          --abi-crate crates/sex-soma-abi \
+          --skip-kernel-advisory \
+          ${extra[@]+"${extra[@]}"}
+
+  daemon-and-engine:
+    name: Soma daemon, engine & kernels
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+    - name: Rust toolchain cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.rustup/toolchains
+          ~/.rustup/update-hashes
+          ~/.rustup/settings.toml
+        key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+    - name: Ensure pinned Rust toolchain
+      run: rustup show
+    - name: servers/soma (release tests)
+      run: cargo test --release --manifest-path servers/soma/Cargo.toml
+    - name: crates/sex-soma (host gate + no_std target check)
+      run: bash scripts/soma_host_gate.sh
+    - name: crates/soma-kernels (host gate + no_std target check)
+      run: bash scripts/soma_kernels_host_gate.sh
+
+  benches-and-hooks:
+    name: Ray-JEPA bench & standalone ACPI/display hooks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+    - name: Rust toolchain cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.rustup/toolchains
+          ~/.rustup/update-hashes
+          ~/.rustup/settings.toml
+        key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+    - name: Ensure pinned Rust toolchain
+      run: rustup show
+    - name: tools/ray-jepa-bench (release tests)
+      run: cargo test --release --manifest-path tools/ray-jepa-bench/Cargo.toml
+    - name: Standalone rustc hook tests (sexacpi + sexdisplay)
+      run: |
+        set -euo pipefail
+        out_dir="$RUNNER_TEMP/soma-ci-standalone"
+        mkdir -p "$out_dir"
+        for src in \
+          servers/sexacpi/src/soma_hook.rs \
+          servers/sexacpi/src/power_governor.rs \
+          servers/sexdisplay/src/soma_pace.rs \
+          servers/sexdisplay/src/frame_pace.rs; do
+          out="$out_dir/$(basename "${src%.rs}")"
+          rustc --edition=2021 --test -O "$src" -o "$out"
+          "$out"
+        done
+
+  python-ab:
+    name: X17 Soma A/B harness tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@v4
+    - name: tools/bench/x17 unittest
+      run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tools/bench/x17/test_soma_ab.py

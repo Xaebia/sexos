@@ -87,15 +87,18 @@ pub fn init(shell:u32){
     let (count,pool_bytes)=sex_program_rules::record_pool::sizing(free,CAPACITY);
     // The pool is a stack of frames, so it need not be one block: a 2 GiB machine may have
     // no 512 MiB block left whole. Take the largest blocks there are, each a BOOT region.
+    // Frames are reserved unzeroed because `start_one` zeroes every page before mapping
+    // and `world_snapshot::handle_cow` overwrites every copied page before mapping.
     let frames=(pool_bytes/PAGE) as usize;
     let mut pool=alloc::vec::Vec::<u32>::with_capacity(frames);
     let (mut chunk,mut blocks)=(pool_bytes,0);
     while pool.len()<frames{
         let want=chunk.min((frames-pool.len()) as u64*PAGE);
-        let Some(p)=crate::boot_memory::try_backing(want) else{
+        let Some(p)=try_reserve_unzeroed(want) else{
             assert!(chunk>2*1024*1024,"RECORDS_POOL_NO_FRAMES");chunk/=2;continue};
         blocks+=1;
-        for i in 0..want/PAGE{pool.push(((p+i*PAGE)/PAGE) as u32);}
+        let first_frame=(p/PAGE) as u32;
+        pool.extend(first_frame..first_frame+(want/PAGE) as u32);
     }
     unsafe{POOL=pool.leak().as_mut_ptr();}
     POOL_FREE.store(frames,Ordering::Release);POOL_TOTAL.store(frames,Ordering::Release);
@@ -124,11 +127,20 @@ pub fn init(shell:u32){
     crate::serial_println!("[boot.records] capacity={} pool_bytes={} blocks={} free_bytes={} kstack={} key={}",count,pool_bytes,blocks,free,KSTACK_BYTES,RECORD_KEY);
 }
 
-pub fn pool_take()->Option<u64>{
+/// Zero-cost linear capability for an unzeroed physical frame from `POOL`.
+/// No public raw address getter exists: callers must overwrite all 4 KiB via
+/// [`Self::zero_with`] or [`Self::copy_from`] to receive the physical address.
+#[repr(transparent)]
+pub struct UnzeroedFrame(u64);
+impl UnzeroedFrame {
+    #[inline] pub fn zero_with(self, z: impl FnOnce(u64)) -> u64 { z(self.0); self.0 }
+    #[inline] pub fn copy_from(self, s: u64, c: impl FnOnce(u64, u64)) -> u64 { c(s, self.0); self.0 }
+}
+pub fn pool_take()->Option<UnzeroedFrame>{
     let free=POOL_FREE.load(Ordering::Relaxed);
     if free==0{return None}
     POOL_FREE.store(free-1,Ordering::Relaxed);
-    Some(unsafe{*POOL.add(free-1)} as u64*PAGE)
+    Some(UnzeroedFrame(unsafe{*POOL.add(free-1)} as u64*PAGE))
 }
 /// The records lock is held. A table stays linked for good, so none comes back.
 fn table_take()->Option<u64>{
@@ -197,8 +209,7 @@ fn start_one(index:usize,elf:&[u8],image:&crate::program_image::Image)->Result<(
     let key=(RECORD_KEY as u64)<<59;
     for segment in &image.segments[..image.count]{
         for page in (segment.window/PAGE)..(segment.window+segment.memory).div_ceil(PAGE){
-            let frame=pool_take().expect("RECORD_POOL_COUNTED");
-            crate::boot_memory::zero_frame(frame);
+            let frame=pool_take().expect("RECORD_POOL_COUNTED").zero_with(crate::boot_memory::zero_frame);
             let mut value=frame|4|key;
             if segment.writable{value|=2}
             if !segment.executable{value|=1<<63}
@@ -206,8 +217,7 @@ fn start_one(index:usize,elf:&[u8],image:&crate::program_image::Image)->Result<(
         }
     }
     for page in STACK_FIRST..STACK_FIRST+STACK_PAGES{
-        let frame=pool_take().expect("RECORD_POOL_COUNTED");
-        crate::boot_memory::zero_frame(frame);
+        let frame=pool_take().expect("RECORD_POOL_COUNTED").zero_with(crate::boot_memory::zero_frame);
         unsafe{core::ptr::write_volatile(leaf(rec,page),frame|4|2|key|(1<<63));}
     }
     let frame=|page:u64|unsafe{core::ptr::read_volatile(leaf(rec,page as usize))}&PTE_FRAME;
@@ -338,4 +348,18 @@ fn note_kernel_stack(rec:&Record){
     let bytes=unsafe{core::slice::from_raw_parts(low as *const u8,KSTACK_BYTES)};
     let untouched=bytes.iter().take_while(|b|**b==0).count();
     KSTACK_PEAK.fetch_max(KSTACK_BYTES-untouched,Ordering::Relaxed);
+}
+/// Reserves contiguous BOOT frames for the record pool without zeroing them upfront.
+/// Every consumer of `pool_take()` overwrites the entire frame before publication:
+/// `start_one` calls `zero_frame` on every segment and stack page, and
+/// `world_snapshot::handle_cow` overwrites all 4 KiB via `copy_frame`.
+fn try_reserve_unzeroed(length: u64) -> Option<u64> {
+    assert_eq!(crate::ipc::BOOT_PHASE.load(Ordering::Acquire), crate::ipc::BootPhase::RegistryBuild as u8, "BOOT_MEMORY_AFTER_GENESIS");
+    assert!(length > 0 && length % PAGE == 0);
+    let pages = (length / PAGE).next_power_of_two();
+    let physical = crate::memory::allocator::GLOBAL_ALLOCATOR.alloc(pages.trailing_zeros() as usize)?;
+    crate::memory::manager::GLOBAL_VAS.lock().as_mut().expect("BOOT_REGION_NO_VAS")
+        .frame_allocator.reserve_boot_region(physical, pages * PAGE)
+        .expect("BOOT_REGION_FRAME_OWNERSHIP_COLLISION");
+    Some(physical)
 }

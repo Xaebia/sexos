@@ -138,6 +138,9 @@ impl Packet {
     }
 }
 
+/// Maximum header extensions accepted per RTP packet to prevent allocation fanout.
+pub const MAX_EXTENSIONS: usize = 64;
+
 fn parse_extensions(profile: u16, d: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, Error> {
     let mut v = Vec::new();
     let mut i = 0;
@@ -152,11 +155,13 @@ fn parse_extensions(profile: u16, d: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, Error>
             if id == 15 {
                 break;
             }
-            if id == 0 || i + 1 + len > d.len() {
+            let data_start = i.checked_add(1).ok_or(Error::Malformed)?;
+            let data_end = data_start.checked_add(len).ok_or(Error::Malformed)?;
+            if id == 0 || data_end > d.len() || v.len() >= MAX_EXTENSIONS {
                 return Err(Error::Malformed);
             }
-            v.push((id, d[i + 1..i + 1 + len].into()));
-            i += 1 + len;
+            v.push((id, d[data_start..data_end].into()));
+            i = data_end;
         }
     } else if profile & 0xfff0 == 0x1000 {
         while i < d.len() {
@@ -164,15 +169,17 @@ fn parse_extensions(profile: u16, d: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, Error>
                 i += 1;
                 continue;
             }
-            if i + 2 > d.len() {
+            let data_start = i.checked_add(2).ok_or(Error::Malformed)?;
+            if data_start > d.len() {
                 return Err(Error::Malformed);
             }
             let (id, len) = (d[i], d[i + 1] as usize);
-            if i + 2 + len > d.len() {
+            let data_end = data_start.checked_add(len).ok_or(Error::Malformed)?;
+            if data_end > d.len() || v.len() >= MAX_EXTENSIONS {
                 return Err(Error::Malformed);
             }
-            v.push((id, d[i + 2..i + 2 + len].into()));
-            i += 2 + len;
+            v.push((id, d[data_start..data_end].into()));
+            i = data_end;
         }
     }
     Ok(v)
@@ -204,6 +211,7 @@ fn try_write_extensions(v: &mut Vec<u8>, exts: &[(u8, Vec<u8>)]) -> Result<(), E
     }
     let words = (v.len() - start - 4) / 4;
     if words > u16::MAX as usize {
+        v.truncate(start);
         return Err(Error::TooLarge);
     }
     v[start + 2..start + 4].copy_from_slice(&(words as u16).to_be_bytes());

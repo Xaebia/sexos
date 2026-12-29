@@ -346,6 +346,7 @@ impl Organza {
     /// The serve loop's entry: checks the lane is still the one Organza opened on.
     pub(super) fn handle_rt(&mut self, rt: &mut super::program_channel::LiveNvkV3<'static>, session: &mut Session<'_, '_>, bar0: &mut Bar0, m: &PdxMessage) -> bool {
         if m.type_id != wire::OP_FRAME && m.type_id != wire::OP_FORGET { return false; }
+        rt.disarm_awake();
         self.check_lane(rt);
         if self.dead {
             let _ = sex_pdx::pdx_reply(m.caller_pd, if m.type_id == wire::OP_FRAME { wire::GPU_LOST } else { 0 });

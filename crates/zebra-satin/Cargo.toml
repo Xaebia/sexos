@@ -10,11 +10,10 @@ path = "src/lib.rs"
 
 [dependencies]
 sex-bobbin = { path = "../sex-bobbin" }
-sex-satin = { path = "../sex-satin" }
-# The model file from the drive into video memory.
 sex-elope = { path = "../sex-elope" }
-zebra = { git = "https://github.com/xirtus/Zebra", rev = "dedef28d5c695899e577b8824c27f85fe7f561ef", features = ["std"] }
-zebra-cli = { git = "https://github.com/xirtus/Zebra", rev = "dedef28d5c695899e577b8824c27f85fe7f561ef" }
+sex-satin = { path = "../sex-satin" }
+zebra = { git = "https://github.com/xirtus/Zebra", rev = "9790d9557e4f116d3cee6e61011ab601e469e52d", features = ["std"] }
+zebra-cli = { git = "https://github.com/xirtus/Zebra", rev = "9790d9557e4f116d3cee6e61011ab601e469e52d" }
 
 [dev-dependencies]
 sex-pdx = { path = "../sex-pdx" }

@@ -28,6 +28,7 @@ mod virtio_blk;
 mod controller_ready;
 mod apst;
 mod gate_ping;
+mod gate_meta;
 mod identify;
 mod ioq;
 mod readahead;
@@ -395,7 +396,14 @@ const IRQ_SILENT_WAITS:u64=64;
 
 /// Wait for one specific command CID on the I/O completion queue.
 fn nvme_wait_completion(cq_va: u64, head: u32, cid: u16, phase: u32) -> completion_wait::Report {
-    nvme_wait_for(cq_va, head, phase, Some(cid), |seen| seen == cid)
+    let report = nvme_wait(cq_va, head, cid, phase, NVME_IRQ.load(Ordering::Relaxed));
+    give_up_if_stuck(&report);
+    report
+}
+
+/// `irq`: whether this queue's interrupts reach us (the second drive's don't).
+fn nvme_wait(cq_va: u64, head: u32, cid: u16, phase: u32, irq: bool) -> completion_wait::Report {
+    nvme_wait_for(cq_va, head, phase, Some(cid), irq, completion_wait::MAX_TICKS, |seen| seen == cid)
 }
 
 /// Shared completion wait for both single commands (`nvme_wait_completion`) and
@@ -407,6 +415,8 @@ fn nvme_wait_for(
     head: u32,
     phase: u32,
     cid_log: Option<u16>,
+    irq: bool,
+    limit: u64,
     accept: impl Fn(u16) -> bool,
 ) -> completion_wait::Report {
     const QUICK_TURNS: u32 = 256;
@@ -414,8 +424,8 @@ fn nvme_wait_for(
     let mut spun = false;
     let mut inbox_busy = false;
     let cqe = (cq_va as *const u8).wrapping_add(head as usize * 16) as *const u32;
-    let irq = NVME_IRQ.load(Ordering::Relaxed);
     let report = completion_wait::wait_for(
+        limit,
         &accept,
         phase,
         || unsafe {
@@ -532,7 +542,6 @@ fn nvme_wait_for(
             );
         }
     }
-    give_up_if_stuck(&report);
     report
 }
 
@@ -772,9 +781,16 @@ fn device_read(offset: u64, size: u64, address: u64) -> u64 {
 /// offset, bytes) pairs at the start of the block buffer, read one after another into
 /// lent memory at `address`, `size` bytes in all, as one batch.
 fn device_read_runs(caller: u32, runs: u64, size: u64, address: u64) -> u64 {
+    if (raid::serving() && !raid::raw()) || serving_ahci() || serving_virtio() || block_loan() == 0 { return BLOCK_ERR_NO_DEVICE; }
+    with_runs(caller, runs, size, address, |runs, place| {
+        note_mdts_split(false, size, cmd_run());
+        nvme_batch_runs(false, runs, place, size, address, address)
+    })
+}
+/// Checks a run list (`BLOCK_READ_DEVICE_RUNS`) and hands it to `read`.
+fn with_runs(caller: u32, runs: u64, size: u64, address: u64, read: impl FnOnce(usize, &dyn Fn(usize) -> (u64, u64)) -> u64) -> u64 {
     if runs == 0 || runs > sex_pdx::fs::DEVICE_RUNS_MAX || address == 0 || address % PAGE_SIZE != 0
         || size == 0 || size > DEVICE_RUN || size % NVME_LBA_BYTES != 0 { return BLOCK_ERR_BAD_LEN; }
-    if (raid::serving() && !raid::raw()) || serving_ahci() || serving_virtio() || block_loan() == 0 { return BLOCK_ERR_NO_DEVICE; }
     let Some(view) = block_buffer_view(caller, SLOT_BLOCK_BUFFER, (runs * 16).next_multiple_of(PAGE_SIZE), READ) else { return BLOCK_ERR_NO_DEVICE };
     if view.virtual_address == 0 || view.virtual_address == u64::MAX || view.length < runs * 16 { return BLOCK_ERR_NO_DEVICE; }
     let list = view.virtual_address as *const u64;
@@ -787,8 +803,7 @@ fn device_read_runs(caller: u32, runs: u64, size: u64, address: u64) -> u64 {
         total = total.saturating_add(bytes);
     }
     if total != size { return BLOCK_ERR_BAD_LEN; }
-    note_mdts_split(false, size, cmd_run());
-    nvme_batch_runs(false, runs as usize, place, size, address, address)
+    read(runs as usize, &place)
 }
 
 static mut READ_AHEAD: readahead::ReadAheadCache = readahead::ReadAheadCache::new();
@@ -1331,7 +1346,9 @@ fn prp2_in_slot(list: &sex_pdx::dma_pool::DmaBuffer, first: u64, size: u64) -> O
 
 /// `nvme_wait_completion` for a CQ slot that may hold any command of a batch.
 fn nvme_wait_batch(cq_va: u64, head: u32, phase: u32, accept: impl Fn(u16) -> bool) -> completion_wait::Report {
-    nvme_wait_for(cq_va, head, phase, None, accept)
+    let report = nvme_wait_for(cq_va, head, phase, None, NVME_IRQ.load(Ordering::Relaxed), completion_wait::MAX_TICKS, accept);
+    give_up_if_stuck(&report);
+    report
 }
 
 /// What the namespace says, or just the original fixed area if it could not say.
@@ -1422,7 +1439,12 @@ fn layout_word() -> u64 {
         Lens::Foreign(_) => sex_pdx::BLOCK_LAYOUT_FOREIGN,
         Lens::Locked { .. } => sex_pdx::BLOCK_LAYOUT_LOCKED,
     };
-    kind | disk_sectors() << 8
+    gate_meta::pack_layout(kind as u8, disk_sectors())
+}
+
+/// Refreshes the lock-free atomic snapshot read by `gate_meta::block_meta_entry`.
+fn publish_block_meta() {
+    gate_meta::publish(device_sectors(), layout_word(), powered_down());
 }
 
 fn write_guard_allows(offset: u64, size: u64, buf_cap: u64) -> bool {
@@ -3937,8 +3959,10 @@ static NVME_RTD3E_US: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 /// complete, so the drive saves its mapping tables and does not count an unsafe
 /// shutdown. AHCI disks are flushed only. Every later read or write is refused.
 fn block_shutdown() -> u64 {
+    raid::second_shutdown();
     let status = nvme_flush();
     DISK_POWERED_DOWN.store(true, Ordering::Release);
+    publish_block_meta();
     if serving_ahci() || serving_virtio() || !unsafe { NVME_IO_STATE.ready } {
         let reason = if serving_ahci() { "ahci" } else if serving_virtio() { "virtio" } else { "no_nvme" };
         sex_pdx::serial_record!("[sexdrive.shutdown] flush={} notify=0 reason={}", status, reason);
@@ -4016,6 +4040,7 @@ fn nvme_sleep_submit_admin(ctx: &NvmeSleepCtx, sq_tail: &mut u32, cq_head: &mut 
 /// Suspend/resume handler (`OP_DEVICE_SLEEP`): flushes & powers down NVMe/AHCI on enter,
 /// re-enables controller/IOQ/APST/ALPM on wake, and acknowledges via `OP_SLEEP_ACK`.
 fn device_sleep(asleep: bool) {
+    raid::second_asleep();
     if powered_down() {
         let _ = sex_pdx::device::sleep_ack(asleep, 0);
         return;
@@ -4157,10 +4182,11 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
     let io = matches!(
         cmd,
         BLOCK_READ | BLOCK_WRITE | BLOCK_RAW_READ | BLOCK_RAW_WRITE | BLOCK_SD_READ | BLOCK_SD_WRITE
+            | sex_pdx::fs::BLOCK_SECOND_READ
     );
     let block_view = if io {
         block_buffer_view(msg.caller_pd, _buf_cap, size,
-            if matches!(cmd, BLOCK_READ | BLOCK_RAW_READ | BLOCK_SD_READ) { WRITE } else { READ })
+            if matches!(cmd, BLOCK_READ | BLOCK_RAW_READ | BLOCK_SD_READ | sex_pdx::fs::BLOCK_SECOND_READ) { WRITE } else { READ })
     } else { None };
     // Enforce pure caller authorization across ALL 5 BLOCK_SD_* opcodes (`sexfiles` peer only).
     let sd_cmd = matches!(
@@ -4215,6 +4241,7 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
                 }
                 let status = nvme_write_one_block(offset, size, fill_va);
                 unsafe { RAW = false; }
+                publish_block_meta();
                 status
             }
         }
@@ -4259,10 +4286,13 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
         }
         BLOCK_CAPACITY => device_sectors(),
         BLOCK_SHUTDOWN => block_shutdown(),
+        sex_pdx::fs::BLOCK_SECOND => raid::second_drive(offset == 1),
+        sex_pdx::fs::BLOCK_SECOND_READ => block_view.map_or(BLOCK_ERR_NO_DEVICE, |view| raid::second_drive_read(offset, size, view.virtual_address)),
         // Only the block buffer's peer (Files) lends program memory to this driver.
         BLOCK_READ_DEVICE if block_buffer_view(msg.caller_pd, SLOT_BLOCK_BUFFER, PAGE_SIZE, READ).is_some() =>
             device_read(offset, size, _buf_cap),
         sex_pdx::fs::BLOCK_READ_DEVICE_RUNS => device_read_runs(msg.caller_pd, offset, size, _buf_cap),
+        sex_pdx::fs::BLOCK_SECOND_READ_RUNS => with_runs(msg.caller_pd, offset, size, _buf_cap, |runs, place| raid::second_drive_read_runs(runs, place, size, _buf_cap)),
         BLOCK_SYNC => {
             let status=nvme_flush();
             if status!=0{
@@ -4320,8 +4350,6 @@ fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
         "[sexblock.abi.reply.encode] caller={} status={}",
         msg.caller_pd, reply_val
     ); }
-    // Answering and sleeping for the next request in one entry would sleep past the look.
-    if raid::look_due() { pdx_reply(msg.caller_pd, reply_val); return; }
     match sex_pdx::ipc_recv::pdx_reply_recv(msg.caller_pd, reply_val) {
         Ok(m) => *next = m,
         Err(()) => { pdx_reply(msg.caller_pd, reply_val); }
@@ -4376,6 +4404,7 @@ fn fill_initial_frame(shared_addr:u64){
 pub extern "C" fn _start() -> ! {
     serial_println!("[sexdrive.init.start]");
     gate_ping::export();
+    gate_meta::export();
     if init_dma_region() {
         lend_block_buffer();
         nvme_probe_bar();
@@ -4413,8 +4442,9 @@ pub extern "C" fn _start() -> ! {
     }
 
     if hot_log() { serial_println!("[sexdrive.ready]"); }
+    publish_block_meta();
     sex_pdx::serial_record!("[sexdrive.boot.serving]");
     SERVING.store(true, Ordering::Relaxed);
     let mut next: Option<sex_pdx::PdxMessage> = None;
-    loop { raid::look_at_second(&mut next); service_next_request(&mut next); }
+    loop { service_next_request(&mut next); }
 }

@@ -158,7 +158,7 @@ pub fn load(ram: Ram, setup: &WineSetup) -> Result<WinProcess, LoadError> {
     ustr(&mut prm, 0xB0, title);
     ustr(&mut prm, 0xC0, desktop);
     put64(&mut prm, 0x3F0, env.1 as u64 + 2); // EnvironmentSize
-    if strings.len() as u64 > (PARAMS_PAGES - 1) * PAGE { return Err(LoadError::Cell(cell::Error::OutOfMemory)); }
+    if strings.len() as u64 > (PARAMS_PAGES - 2) * PAGE { return Err(LoadError::Cell(cell::Error::OutOfMemory)); }
     p.cell.write(PARAMS_VA, &prm).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
     p.cell.write(PARAMS_VA + 0x1000, &strings).ok_or(LoadError::Cell(cell::Error::OutOfMemory))?;
     p.nt.stdout = Some((STDOUT_HANDLE, STDERR_HANDLE));

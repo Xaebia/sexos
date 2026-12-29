@@ -176,7 +176,7 @@ fn probe_fs<D: BlockDev + ?Sized>(dev: &mut D, first_lba: u64, sectors: u64) -> 
 
     // Read 1 KiB at offset 64 KiB (LBA +128) for btrfs superblock (magic at +64, UUID at +0x20, label at +0x12B..+0x22B).
     let mut at64k = [0u8; 1024];
-    let have_64k = sectors >= 130 && dev.read(first_lba + 128, &mut at64k).is_ok();
+    let have_64k = sectors >= 130 && first_lba.checked_add(128).is_some_and(|lba| dev.read(lba, &mut at64k).is_ok());
 
     // 1. ext2 / ext3 / ext4 (superblock at offset 1024).
     if head_len >= 2048 {
@@ -289,7 +289,7 @@ fn probe_fs<D: BlockDev + ?Sized>(dev: &mut D, first_lba: u64, sectors: u64) -> 
 
 /// Returns the 1 MiB-aligned usable extent strictly inside `[first_lba, last_lba]`.
 fn aligned_inside(first_lba: u64, last_lba: u64) -> Option<Extent> {
-    let aligned_first = first_lba.next_multiple_of(ALIGN);
+    let aligned_first = first_lba.checked_next_multiple_of(ALIGN)?;
     let end_excl = last_lba.checked_add(1)?;
     if end_excl <= aligned_first {
         return None;
@@ -510,11 +510,15 @@ pub fn plan<D: BlockDev + ?Sized>(dev: &mut D, mode: Mode, seeds: &Seeds) -> Res
             };
             let (esp, new_esp) = match existing_esp { Some(e) => (e, false), None => (take(ESP_SECTORS)?, true) };
             // Slots and store go together in the largest free run.
-            let need_store = match mode { Mode::FreeSpace(Some(n)) => n.next_multiple_of(ALIGN), _ => MIN_STORE_SECTORS };
+            let need_store = match mode {
+                Mode::FreeSpace(Some(n)) => n.checked_next_multiple_of(ALIGN).ok_or(Error::Invalid)?,
+                _ => MIN_STORE_SECTORS,
+            };
             if need_store < MIN_STORE_SECTORS { return Err(Error::Invalid); }
+            let need_total = (2 * SLOT_SECTORS).checked_add(need_store).ok_or(Error::NoSpace)?;
             free.sort_by(|a, b| b.sectors.cmp(&a.sectors));
             let run = *free.first().ok_or(Error::NoSpace)?;
-            if run.sectors < 2 * SLOT_SECTORS + need_store { return Err(Error::NoSpace); }
+            if run.sectors < need_total { return Err(Error::NoSpace); }
             let slot_a = Extent { first: run.first, sectors: SLOT_SECTORS };
             let slot_b = Extent { first: run.first + SLOT_SECTORS, sectors: SLOT_SECTORS };
             let store_sectors = match mode { Mode::FreeSpace(Some(_)) => need_store, _ => run.sectors - 2 * SLOT_SECTORS };
@@ -531,9 +535,23 @@ pub fn plan<D: BlockDev + ?Sized>(dev: &mut D, mode: Mode, seeds: &Seeds) -> Res
     let (others, fallback_free) = if new_esp { (Vec::new(), true) } else {
         let mut w = Window::new(dev, esp.first, esp.sectors)?;
         let f = Fat::open(&mut w)?;
-        for path in EARLIER_MENUS { if f.find(&mut w, path).is_ok() { return Err(Error::Exists); } }
-        if let Ok(menu) = f.read_file(&mut w, MENU_PATH) { if !menu.starts_with(MENU_MARK.as_bytes()) { return Err(Error::Exists); } }
-        let fallback_free = f.find(&mut w, FALLBACK_PATH).is_err();
+        for path in EARLIER_MENUS {
+            match f.find(&mut w, path) {
+                Ok(_) => return Err(Error::Exists),
+                Err(Error::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        match f.read_file(&mut w, MENU_PATH) {
+            Ok(menu) if !menu.starts_with(MENU_MARK.as_bytes()) => return Err(Error::Exists),
+            Ok(_) | Err(Error::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        let fallback_free = match f.find(&mut w, FALLBACK_PATH) {
+            Ok(_) => false,
+            Err(Error::NotFound) => true,
+            Err(e) => return Err(e),
+        };
         (find_others(&f, &mut w)?, fallback_free)
     };
     Ok(Plan { gpt, new_table, esp, new_esp, slot_a, slot_b, store, slot_a_guid, slot_b_guid, store_guid, others, fallback_free, replaced, untouched })
@@ -542,15 +560,27 @@ pub fn plan<D: BlockDev + ?Sized>(dev: &mut D, mode: Mode, seeds: &Seeds) -> Res
 /// The systems already on an ESP, by the loaders they leave in `\EFI`.
 pub fn find_others<D: BlockDev + ?Sized>(f: &Fat, dev: &mut D) -> Result<Vec<Other>, Error> {
     let mut out = Vec::new();
-    let Ok(dirs) = f.list(dev, "/EFI") else { return Ok(out) };
+    let dirs = match f.list(dev, "/EFI") {
+        Ok(d) => d,
+        Err(Error::Io) => return Err(Error::Io),
+        Err(_) => return Ok(out),
+    };
     for d in dirs.iter().filter(|d| d.is_dir && d.name != "." && d.name != "..") {
         let upper = d.name.to_ascii_uppercase();
         if upper == "BOOT" || upper == "SEXOS" { continue; }
         let dir = format!("/EFI/{}", d.name);
-        let files = f.list(dev, &dir).unwrap_or_default();
+        let files = match f.list(dev, &dir) {
+            Ok(v) => v,
+            Err(Error::Io) => return Err(Error::Io),
+            Err(_) => continue,
+        };
         let has = |n: &str| files.iter().find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(n)).map(|e| format!("{dir}/{}", e.name));
         let (name, loader) = if upper == "MICROSOFT" {
-            let boot = f.list(dev, &format!("{dir}/Boot")).unwrap_or_default();
+            let boot = match f.list(dev, &format!("{dir}/Boot")) {
+                Ok(v) => v,
+                Err(Error::Io) => return Err(Error::Io),
+                Err(_) => continue,
+            };
             match boot.iter().find(|e| e.name.eq_ignore_ascii_case("bootmgfw.efi")) {
                 Some(e) => (String::from("Windows"), format!("{dir}/Boot/{}", e.name)),
                 None => continue,
@@ -565,20 +595,31 @@ pub fn find_others<D: BlockDev + ?Sized>(f: &Fat, dev: &mut D) -> Result<Vec<Oth
         out.push(Other { name, loader });
         if out.len() == 8 { break; }
     }
-    if let Ok(e) = f.find(dev, FALLBACK_PATH) {
-        if out.is_empty() && !e.is_dir { out.push(Other { name: String::from("Other system"), loader: String::from(FALLBACK_PATH) }); }
+    match f.find(dev, FALLBACK_PATH) {
+        Ok(e) if out.is_empty() && !e.is_dir => {
+            out.push(Other { name: String::from("Other system"), loader: String::from(FALLBACK_PATH) });
+        }
+        Err(Error::Io) => return Err(Error::Io),
+        _ => {}
     }
     Ok(out)
+}
+
+fn format_other_entry(o: &Other) -> Option<String> {
+    if !o.loader.starts_with('/') || !o.loader.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+        return None;
+    }
+    let cleaned: String = o.name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
+    let trimmed = cleaned.trim_start_matches([':', ' ']).trim_end();
+    let name = if trimmed.is_empty() { "Other" } else { trimmed };
+    Some(format!(":{name}\n    PROTOCOL=efi_chainload\n    IMAGE_PATH=boot://{}\n\n", o.loader))
 }
 
 /// Limine's menu for slot `slot` of an image whose own menu is `image_cfg`: the image's
 /// entries with `boot:///` pointed at the slot's partition, then the other systems.
 /// Padded with a comment to exactly [`MENU_BYTES`] so it can be rewritten in place.
 pub fn menu(image_cfg: &str, slot: Guid, others: &[Other]) -> Result<Vec<u8>, Error> {
-    let blocks: Vec<String> = others.iter().map(|o| {
-        let name: String = o.name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
-        format!(":{name}\n    PROTOCOL=efi_chainload\n    IMAGE_PATH=boot://{}\n\n", o.loader)
-    }).collect();
+    let blocks: Vec<String> = others.iter().filter_map(format_other_entry).collect();
     compose(image_cfg, slot, &blocks, &crate::update::State::fresh())
 }
 
@@ -594,7 +635,7 @@ pub fn compose(image_cfg: &str, slot: Guid, extra: &[String], state: &crate::upd
     let mut entries = false;
     for line in image_cfg.lines() {
         let t = line.trim_start();
-        if t.starts_with(':') { entries = true; }
+        if t.starts_with(':') && !t.starts_with("::") { entries = true; }
         if !entries && (t.starts_with("DEFAULT_ENTRY") || t.starts_with('#')) { continue; }
         if t.contains("boot.img") { continue; }
         // `boot:///EFI/...` names a file on the ESP Limine started from (firmware too big for
@@ -645,8 +686,9 @@ pub fn apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(dev: &mut D, plan: &mut
     zero(dev, plan.slot_b.first, 64)?;
     if plan.new_table {
         // A new table over an old layout: clear the backup area before anything reads it.
+        let backup_clear = dev.sectors().checked_sub(34).ok_or(Error::NoSpace)?;
         zero(dev, 0, 34)?;
-        zero(dev, dev.sectors() - 34, 34)?;
+        zero(dev, backup_clear, 34)?;
     }
     let mut esp = Window::new(dev, plan.esp.first, plan.esp.sectors)?;
     if plan.new_esp {
@@ -660,7 +702,8 @@ pub fn apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(dev: &mut D, plan: &mut
     f.mkdir_p(&mut esp, "/EFI/BOOT")?;
     if plan.fallback_free { f.write_file(&mut esp, FALLBACK_PATH, &loader)?; }
     let at = f.write_file(&mut esp, MENU_PATH, &menu)?;
-    let menu_at = fat::Extent { first_lba: at.first_lba + plan.esp.first, sectors: at.sectors };
+    let menu_lba = at.first_lba.checked_add(plan.esp.first).ok_or(Error::Corrupt)?;
+    let menu_at = fat::Extent { first_lba: menu_lba, sectors: at.sectors };
     progress("writing the partition table");
     plan.gpt.write(dev)?;
     Ok(Done { menu: menu_at, image_sectors })
@@ -672,8 +715,9 @@ fn copy<S: BlockDev + ?Sized, D: BlockDev + ?Sized>(src: &mut S, dst: &mut D, at
     let mut done = 0;
     while done < sectors {
         let n = (sectors - done).min(CHUNK as u64) as usize;
+        let dst_lba = at.checked_add(done).ok_or(Error::Invalid)?;
         src.read(done, &mut buf[..n * SECTOR])?;
-        dst.write(at + done, &buf[..n * SECTOR])?;
+        dst.write(dst_lba, &buf[..n * SECTOR])?;
         done += n as u64;
     }
     Ok(())
@@ -683,7 +727,8 @@ fn zero<D: BlockDev + ?Sized>(dst: &mut D, at: u64, sectors: u64) -> Result<(), 
     let mut done = 0;
     while done < sectors {
         let n = (sectors - done).min(CHUNK as u64) as usize;
-        dst.write(at + done, &buf[..n * SECTOR])?;
+        let dst_lba = at.checked_add(done).ok_or(Error::Invalid)?;
+        dst.write(dst_lba, &buf[..n * SECTOR])?;
         done += n as u64;
     }
     Ok(())
@@ -937,7 +982,12 @@ pub fn probe_store_sexfs<D: BlockDev + ?Sized>(dev: &mut D, store: Extent) -> Re
     let mut saw_newer: Option<u32> = None;
     let mut best: Option<(u32, u64)> = None;
     for slot in 0..2u64 {
-        dev.read(store.first + STORE_BASE_LBA + slot * SEXFS_BLOCK_SECTORS, &mut sb)?;
+        let lba = store
+            .first
+            .checked_add(STORE_BASE_LBA)
+            .and_then(|b| b.checked_add(slot * SEXFS_BLOCK_SECTORS))
+            .ok_or(Error::Corrupt)?;
+        dev.read(lba, &mut sb)?;
         let magic = u64::from_le_bytes(sb[0..8].try_into().unwrap());
         if magic != SEXFS_MAGIC_SB {
             continue;
@@ -947,7 +997,8 @@ pub fn probe_store_sexfs<D: BlockDev + ?Sized>(dev: &mut D, store: Extent) -> Re
         if sexfs_checksum(&sb[..56]) != sum {
             continue;
         }
-        let version = u64::from_le_bytes(sb[8..16].try_into().unwrap()) as u32;
+        let version_u64 = u64::from_le_bytes(sb[8..16].try_into().unwrap());
+        let version = u32::try_from(version_u64).unwrap_or(u32::MAX);
         let generation = u64::from_le_bytes(sb[16..24].try_into().unwrap());
         if version > SEXFS_VERSION {
             saw_newer = Some(saw_newer.map_or(version, |v| v.max(version)));
@@ -1110,7 +1161,7 @@ pub fn repair_plan<D: BlockDev + ?Sized>(dev: &mut D) -> Result<RepairPlan, Erro
             chosen_health = Some(h);
         }
     }
-    let esp_health = chosen_health.unwrap();
+    let esp_health = chosen_health.ok_or(Error::NotFound)?;
 
     let slot_a_health = probe_slot(dev, slot_a.0)?;
     let slot_b_health = probe_slot(dev, slot_b.0)?;
@@ -1177,8 +1228,10 @@ fn copy_within<D: BlockDev + ?Sized>(dev: &mut D, src_lba: u64, dst_lba: u64, se
     let mut done = 0u64;
     while done < sectors {
         let n = (sectors - done).min(CHUNK as u64) as usize;
-        dev.read(src_lba + done, &mut buf[..n * SECTOR])?;
-        dev.write(dst_lba + done, &buf[..n * SECTOR])?;
+        let s = src_lba.checked_add(done).ok_or(Error::Invalid)?;
+        let d = dst_lba.checked_add(done).ok_or(Error::Invalid)?;
+        dev.read(s, &mut buf[..n * SECTOR])?;
+        dev.write(d, &buf[..n * SECTOR])?;
         done += n as u64;
     }
     Ok(())
@@ -1367,28 +1420,34 @@ pub fn repair_apply<D: BlockDev + ?Sized, I: BlockDev + ?Sized>(
             drop(esp);
             let active_cfg = match read_slot_cfg_and_loader(dev, active_ext.0) {
                 Ok((c, _)) => c,
+                Err(Error::Io) => return Err(Error::Io),
                 Err(_) => String::from(default_cfg),
             };
             let mut extra = Vec::new();
             let mut prev = 0u32;
             if sibling_ok {
-                if let Ok((sib_cfg, _)) = read_slot_cfg_and_loader(dev, sibling_ext.0) {
-                    if let Some(prev_block) = first_entry_as_previous(&sib_cfg, sibling_ext.1) {
-                        let entries = active_cfg
-                            .lines()
-                            .filter(|l| {
-                                let t = l.trim_start();
-                                t.starts_with(':') && !t.starts_with("::")
-                            })
-                            .count() as u32;
-                        prev = entries + 1;
-                        extra.push(prev_block);
+                match read_slot_cfg_and_loader(dev, sibling_ext.0) {
+                    Ok((sib_cfg, _)) => {
+                        if let Some(prev_block) = first_entry_as_previous(&sib_cfg, sibling_ext.1) {
+                            let entries = active_cfg
+                                .lines()
+                                .filter(|l| {
+                                    let t = l.trim_start();
+                                    t.starts_with(':') && !t.starts_with("::")
+                                })
+                                .count() as u32;
+                            prev = entries + 1;
+                            extra.push(prev_block);
+                        }
                     }
+                    Err(Error::Io) => return Err(Error::Io),
+                    Err(_) => {}
                 }
             }
             for o in &plan.esp_health.others {
-                let name: String = o.name.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
-                extra.push(format!(":{name}\n    PROTOCOL=efi_chainload\n    IMAGE_PATH=boot://{}\n\n", o.loader));
+                if let Some(entry) = format_other_entry(o) {
+                    extra.push(entry);
+                }
             }
             let version = plan.esp_health.menu_state.map_or(0, |s| s.version);
             let epoch = plan.esp_health.menu_state.map_or(version, |s| s.effective_epoch());

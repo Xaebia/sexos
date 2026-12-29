@@ -1600,6 +1600,10 @@ fn serve_until_release(
     #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
     let mut clocks = clock_readout::Readout::new();
     loop {
+        #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+        if let Some(rt) = nvk_rt.as_deref_mut() {
+            rt.mark_awake();
+        }
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             // Display's frames for Organza (OP_FRAME / OP_FORGET).
             #[cfg(feature = "organza-service")]
@@ -1613,6 +1617,10 @@ fn serve_until_release(
                     rt.set_irq_masked(bar0, asleep);
                 }
                 if !asleep && !reset::check_bar0_health(bar0) {
+                    #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+                    if let Some(rt) = nvk_rt.as_deref_mut() {
+                        rt.disarm_awake();
+                    }
                     let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
                     log!("[nvidia.sleep] wake_fault=bar0_lost recovery={:?}", outcome);
                     park()
@@ -1633,7 +1641,7 @@ fn serve_until_release(
                 if let Some(rt) = nvk_rt.as_deref_mut() {
                     // A wait that must wait is answered below, on a later pass, so
                     // other programs' calls go on meanwhile.
-                    if rt.defer_wait(&m) {
+                    if rt.defer_wait(session, bar0, &m) {
                         continue;
                     }
                     let value = rt.handle(session, bar0, m);
@@ -1674,14 +1682,35 @@ fn serve_until_release(
             let holds = nvk_rt.as_ref().map_or(0, |rt| rt.active_client_count());
             #[cfg(not(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels"))))]
             let holds = 0usize;
-            let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 == 0
-                && held.is_ok_and(|s| s.held && u64::from(s.generation) == m.arg1);
+            // Generation 0 = "whatever you hold": the broker's restart/off ask on an entry
+            // where the card was never parked (held from boot, so the broker never saw a
+            // generation). Only the ACPI service may ask it, and never for USER.
+            let any_gen = m.arg1 == 0 && m.arg2 != n::RELEASE_FOR_USER && m.caller_pd == n::ACPI_PD;
+            let valid = m.arg0 == n::RELEASE_VERSION && m.arg2 <= n::RELEASE_FOR_RESTART
+                && held.is_ok_and(|s| s.held && (any_gen || u64::from(s.generation) == m.arg1));
+            // Power off and restart don't wait for programs: their GPU sessions are
+            // closed first (like Linux's nv_pci_shutdown tearing the driver down).
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            let holds = if valid && holds != 0 && m.arg2 != n::RELEASE_FOR_USER {
+                if let Some(rt) = nvk_rt.as_deref_mut() {
+                    let why = if m.arg2 == n::RELEASE_FOR_RESTART { "system_restart" } else { "system_off" };
+                    let closed = rt.close_all_clients(session, bar0, why);
+                    log!("[nvidia.release] closed_clients={} reason={}", closed, why);
+                }
+                nvk_rt.as_ref().map_or(0, |rt| rt.active_client_count())
+            } else {
+                holds
+            };
             if valid && holds == 0 { return m; }
             log!("[nvidia.release] refused caller={} version={} generation={} holds={} lease={:?}",
                 m.caller_pd, m.arg0, m.arg1, holds, held);
             let _ = sex_pdx::pdx_reply(m.caller_pd, n::RELEASE_BUSY);
         }
         if !reset::check_bar0_health(bar0) {
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            if let Some(rt) = nvk_rt.as_deref_mut() {
+                rt.disarm_awake();
+            }
             let outcome = reset::handle_device_fault(reset::FaultKind::Bar0Lost, bar0);
             log!("[nvidia.release] fault=bar0_lost recovery={:?}", outcome);
             park()
@@ -1693,6 +1722,10 @@ fn serve_until_release(
         }
         let _ = taken;
         if let Err(error) = session.poll_events(bar0, &mut Tsc, 64) {
+            #[cfg(all(feature = "nvk-program-service", not(feature = "diagnostic-nvk-program-channels")))]
+            if let Some(rt) = nvk_rt.as_deref_mut() {
+                rt.disarm_awake();
+            }
             let kind = reset::classify_error(&error);
             let outcome = reset::handle_device_fault(kind, bar0);
             log!("[nvidia.release] stopped events={:?} holding=1 recovery={:?}", error, outcome);
@@ -1720,12 +1753,13 @@ fn clean_release(
     bios: &Vbios, unload: &[u8], request: sex_pdx::PdxMessage,
 ) -> ! {
     let started = sex_pdx::get_ticks();
-    log!("[nvidia.release] begin caller={} generation={}", request.caller_pd, request.arg1);
+    log!("[nvidia.release] begin caller={} generation={} reason={}", request.caller_pd, request.arg1,
+        match request.arg2 { n::RELEASE_FOR_OFF => "off", n::RELEASE_FOR_RESTART => "restart", _ => "user" });
     RELEASE_CALLER.store(request.caller_pd, core::sync::atomic::Ordering::Relaxed);
     if let Err(error) = reload::unload(session, bar0, chip, baseline, bios, unload) {
         let (function, client, object, cmd) = sex_gpu_nv::rm::last_timeout();
-        log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained rpc_timeout function={} client={:#x} object={:#x} cmd={:#x}",
-            error, function, client, object, cmd);
+        log!("[nvidia.release] stopped reason={:?} holding=1 pool=retained rpc_timeout function={} client={:#x} object={:#x} cmd={:#x} why={:?}",
+            error, function, client, object, cmd, sex_gpu_nv::rm::last_stall());
         park()
     }
     match c::lease_release(n::SLOT) {

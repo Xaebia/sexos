@@ -14,6 +14,7 @@ mod compressor_bus;
 mod routing;
 #[allow(dead_code)]
 mod audio_pipeline;
+mod gate_state;
 mod sound;
 mod restricted;
 mod resample;
@@ -231,10 +232,14 @@ static mut BELL_QUEUE: BellQueue = BellQueue::new();
 /// without scanning the queue. Wrapping is safe: false positive → extra LIST poll.
 static mut BELL_GENERATION: u64 = 1;
 
-/// Bump generation counter (wrapping-safe).
+/// Bump generation counter (wrapping-safe) and publish for lock-free gate reads.
 #[inline(always)]
 fn bump_generation() {
-    unsafe { BELL_GENERATION = BELL_GENERATION.wrapping_add(1); }
+    let next = unsafe {
+        BELL_GENERATION = BELL_GENERATION.wrapping_add(1);
+        BELL_GENERATION
+    };
+    gate_state::publish_generation(next);
 }
 
 // ── Read-Cap Allowlist ──────────────────────────────────────────────
@@ -572,6 +577,8 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    gate_state::publish_generation(unsafe { BELL_GENERATION });
+    gate_state::export();
     serial_println!("[sexbell.ready]");
     let mut app_custody=sex_pdx::app_lifecycle::ServiceCustody::at(sex_pdx::program_rows::BELL_SLOTS);
     let mut next_msg: Option<sex_pdx::PdxMessage> = None;

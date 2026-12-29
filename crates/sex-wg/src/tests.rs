@@ -435,9 +435,222 @@ fn per_app_allowed_ips_table_and_longest_prefix_routing() {
     assert!(Cidr::parse("10.0.0.1/33").is_err());
     assert!(Cidr::parse("fd00::/129").is_err());
     assert!(Cidr::parse("10.0.0/24").is_err());
+    assert!(Cidr::parse("10.0.0.1/+24").is_err());
+    assert!(IpAddr::parse("+10.0.0.1").is_err());
+    assert!(IpAddr::parse("+1::1").is_err());
     assert_eq!(
         table.grant_peer("/apps/*", peer_other, AllowedIps::new()),
         Err(PolicyError::InvalidAppId)
     );
     assert_eq!(table.revoke_app("/apps/browser"), 2);
+}
+
+#[test]
+fn tick_expires_stale_session_even_while_rekey_handshake_is_pending() {
+    let (mut i, _r, now) = pair();
+    assert!(i.up(now));
+    assert!(i.session_stats(now).is_some());
+
+    // At REKEY_AFTER_TIME, initiator begins rekeying; peer never responds.
+    let rekey_at = now + REKEY_AFTER_TIME;
+    assert_eq!(i.tick(rekey_at), Some(Due::Handshake));
+    let _ = i.initiate(rekey_at, key(30), 0x4444, tai64n(1_700_000_200, 0));
+
+    // Retries happen every REKEY_TIMEOUT while current session is still young enough.
+    let retry_at = rekey_at + REKEY_TIMEOUT;
+    assert_eq!(i.tick(retry_at), Some(Due::Handshake));
+    let _ = i.initiate(retry_at, key(31), 0x4445, tai64n(1_700_000_205, 0));
+    assert!(i.session_stats(retry_at).is_some());
+
+    // At REJECT_AFTER_TIME, the rekey handshake is still pending (only 60s of 90s REKEY_ATTEMPT_TIME),
+    // and the last retry was 1s ago (so tick returns None). Stale `current` MUST still be purged!
+    let pre_expire = now + REJECT_AFTER_TIME - 1_000;
+    let _ = i.initiate(pre_expire, key(32), 0x4446, tai64n(1_700_000_259, 0));
+    let expire_at = now + REJECT_AFTER_TIME;
+    assert_eq!(i.tick(expire_at), None);
+    assert!(!i.up(expire_at));
+    assert!(
+        i.session_stats(expire_at).is_none(),
+        "stale current session must be cleared even when a handshake is pending"
+    );
+    assert_eq!(i.send(expire_at, &ip(20, 1)), Err(Error::NoSession));
+
+    // Pending handshake still retries and eventually gives up at REKEY_ATTEMPT_TIME.
+    assert_eq!(i.tick(pre_expire + REKEY_TIMEOUT), Some(Due::Handshake));
+    assert_eq!(i.tick(rekey_at + REKEY_ATTEMPT_TIME), Some(Due::GiveUp));
+}
+
+#[test]
+fn tick_expires_stale_session_when_attempt_gives_up() {
+    let (mut i, _r, now) = pair();
+    let policy = RekeyPolicy::new(50_000, 100_000, REKEY_AFTER_MESSAGES, REJECT_AFTER_MESSAGES);
+    i.set_rekey_policy(policy);
+    let _ = i.initiate(now + 10_000, key(40), 0x5555, tai64n(1_700_000_300, 0));
+    // Jump straight to when both REKEY_ATTEMPT_TIME and reject_after_time have elapsed.
+    assert_eq!(i.tick(now + 100_000), Some(Due::GiveUp));
+    assert!(i.session_stats(now + 100_000).is_none());
+}
+
+#[test]
+fn replay_window_does_not_alias_across_2048_boundary_and_enforces_counter_limits() {
+    // Unit-level Window edge cases around the 2048-counter / 64-bit word boundary.
+    let mut w = Window::new();
+    assert!(w.check(0, REJECT_AFTER_MESSAGES));
+    w.set(0);
+    assert!(w.check(1, REJECT_AFTER_MESSAGES));
+    w.set(1);
+    assert!(w.check(63, REJECT_AFTER_MESSAGES));
+    w.set(63);
+    // Advance to 2048 (word 32): previously wrapped to bits[0] and wiped counters 1..=63!
+    assert!(w.check(2048, REJECT_AFTER_MESSAGES));
+    w.set(2048);
+    assert!(!w.check(0, REJECT_AFTER_MESSAGES), "2048 behind top is outside window");
+    assert!(!w.check(1, REJECT_AFTER_MESSAGES), "counter 1 was already seen and must not replay");
+    assert!(!w.check(63, REJECT_AFTER_MESSAGES), "counter 63 was already seen and must not replay");
+    assert!(w.check(2, REJECT_AFTER_MESSAGES), "unseen counter 2 is inside 2048 window");
+    w.set(2);
+    assert!(!w.check(2, REJECT_AFTER_MESSAGES));
+
+    // Large jump clears old bits cleanly without overflow.
+    assert!(w.check(100_000, REJECT_AFTER_MESSAGES));
+    w.set(100_000);
+    assert!(!w.check(100_000, REJECT_AFTER_MESSAGES));
+    assert!(!w.check(100_000 - 2048, REJECT_AFTER_MESSAGES));
+    assert!(w.check(100_000 - 2047, REJECT_AFTER_MESSAGES));
+
+    // Counter ceiling enforcement near u64::MAX / REJECT_AFTER_MESSAGES.
+    assert!(!w.check(REJECT_AFTER_MESSAGES, REJECT_AFTER_MESSAGES));
+    assert!(!w.check(u64::MAX, REJECT_AFTER_MESSAGES));
+    assert!(w.check(REJECT_AFTER_MESSAGES - 1, REJECT_AFTER_MESSAGES));
+    w.set(REJECT_AFTER_MESSAGES - 1);
+    assert!(!w.check(REJECT_AFTER_MESSAGES - 1, REJECT_AFTER_MESSAGES));
+    assert!(!w.check(REJECT_AFTER_MESSAGES, REJECT_AFTER_MESSAGES));
+
+    // End-to-end Tunnel replay regression at the 2048 boundary.
+    let (mut i, mut r, now) = pair();
+    let p0 = i.send(now, &ip(20, 0)).unwrap(); // counter 1 (keepalive from pair() was 0)
+    assert!(r.receive(now, &p0, &mut counter_rng(1)).is_ok());
+    let mut last = Vec::new();
+    for _ in 0..2047 {
+        last = i.send(now, &ip(20, 7)).unwrap();
+    }
+    // `last` has counter 2048.
+    assert!(r.receive(now, &last, &mut counter_rng(1)).is_ok());
+    assert_eq!(
+        r.receive(now, &p0, &mut counter_rng(1)),
+        Err(Error::Replay),
+        "counter 1 must remain rejected as replay after receiving counter 2048"
+    );
+}
+
+#[test]
+fn rekey_policy_struct_literal_is_clamped_and_enforced_on_rx_and_up() {
+    let (mut i, mut r, now) = pair();
+    // Direct struct literal exceeding WireGuard protocol ceilings MUST be clamped.
+    i.set_rekey_policy(RekeyPolicy {
+        rekey_after_time: u64::MAX,
+        reject_after_time: u64::MAX,
+        rekey_after_messages: u64::MAX,
+        reject_after_messages: u64::MAX,
+    });
+    assert_eq!(i.rekey_policy().reject_after_time, REJECT_AFTER_TIME);
+    assert_eq!(i.rekey_policy().reject_after_messages, REJECT_AFTER_MESSAGES);
+
+    // Zero values clamp to >= 1.
+    i.set_rekey_policy(RekeyPolicy {
+        rekey_after_time: 0,
+        reject_after_time: 0,
+        rekey_after_messages: 0,
+        reject_after_messages: 0,
+    });
+    assert_eq!(i.rekey_policy().reject_after_time, 1);
+    assert_eq!(i.rekey_policy().reject_after_messages, 1);
+    // Session already sent 1 keepalive (counter == 1 >= reject_after_messages == 1).
+    assert!(!i.up(now));
+    assert_eq!(i.send(now, &ip(20, 1)), Err(Error::NoSession));
+
+    // Receiver also enforces its reject_after_messages limit on incoming counters.
+    r.set_rekey_policy(RekeyPolicy::new(10_000, 20_000, 2, 2));
+    i.set_rekey_policy(RekeyPolicy::default());
+    let m1 = i.send(now, &ip(20, 1)).unwrap(); // counter 1 -> allowed (< 2)
+    let m2 = i.send(now, &ip(20, 2)).unwrap(); // counter 2 -> denied (>= 2)
+    assert_eq!(r.receive(now, &m1, &mut counter_rng(1)), Ok(Received::Packet(ip(20, 1))));
+    assert_eq!(r.receive(now, &m2, &mut counter_rng(1)), Err(Error::Replay));
+}
+
+#[test]
+fn short_corrupted_and_malformed_inner_packets_are_rejected_without_panic() {
+    let (mut i, mut r, now) = pair();
+    // Short and malformed outer WireGuard frames of all types.
+    for short in [
+        &[][..],
+        &[4][..],
+        &[4, 0, 0, 0][..],
+        &[4u8; DATA_HEADER][..],
+        &[4u8; DATA_HEADER + 15][..],
+        &[1u8; INITIATION_BYTES - 1][..],
+        &[2u8; RESPONSE_BYTES - 1][..],
+        &[3u8; COOKIE_BYTES - 1][..],
+        &[0u8; 64][..],
+        &[5u8; 64][..],
+    ] {
+        assert_eq!(r.receive(now, short, &mut counter_rng(1)), Err(Error::Malformed));
+    }
+
+    // Valid AEAD transport frame wrapping malformed inner IPv4/IPv6 headers.
+    // 1) IPv4 with total_len = 0 (< ihl).
+    let mut bad_zero_len = vec![0u8; 20];
+    bad_zero_len[0] = 0x45;
+    let wire = i.send(now, &bad_zero_len).unwrap();
+    assert_eq!(r.receive(now, &wire, &mut counter_rng(1)), Err(Error::Malformed));
+
+    // 2) IPv4 with total_len = 10 (< 20).
+    let mut bad_short_len = vec![0u8; 20];
+    bad_short_len[0] = 0x45;
+    bad_short_len[3] = 10;
+    let wire = i.send(now, &bad_short_len).unwrap();
+    assert_eq!(r.receive(now, &wire, &mut counter_rng(1)), Err(Error::Malformed));
+
+    // 3) IPv4 with IHL = 3 (< 20 bytes).
+    let mut bad_ihl = vec![0u8; 20];
+    bad_ihl[0] = 0x43;
+    bad_ihl[3] = 20;
+    let wire = i.send(now, &bad_ihl).unwrap();
+    assert_eq!(r.receive(now, &wire, &mut counter_rng(1)), Err(Error::Malformed));
+
+    // 4) IPv6 with payload_len exceeding decrypted buffer.
+    let mut bad_v6 = vec![0u8; 40];
+    bad_v6[0] = 0x60;
+    bad_v6[4..6].copy_from_slice(&500u16.to_be_bytes());
+    let wire = i.send(now, &bad_v6).unwrap();
+    assert_eq!(r.receive(now, &wire, &mut counter_rng(1)), Err(Error::Malformed));
+
+    // tai64n must not panic on extreme unix_seconds.
+    let _ = tai64n(u64::MAX, u32::MAX);
+}
+
+#[test]
+fn roundtrip_padding_boundaries_and_cookie_preserved_across_respond() {
+    let (mut i, mut r, now) = pair();
+    for len in [20, 21, 31, 32, 33, 47, 48, 49, 64, 1420] {
+        let pkt = ip(len, (len & 0xff) as u8);
+        let wire = i.send(now, &pkt).unwrap();
+        assert_eq!(wire.len(), DATA_HEADER + len.div_ceil(16) * 16 + 16);
+        assert_eq!(r.receive(now, &wire, &mut counter_rng(1)), Ok(Received::Packet(pkt)));
+    }
+    // Keepalive (0 bytes plaintext) is exactly DATA_HEADER + 16 = 32 bytes.
+    let ka = i.send(now, &[]).unwrap();
+    assert_eq!(ka.len(), DATA_HEADER + 16);
+    assert_eq!(r.receive(now, &ka, &mut counter_rng(1)), Ok(Received::Keepalive));
+
+    // Pending initiation's mac1 is preserved even if we respond to peer's initiation before cookie arrives.
+    let (a, b) = (key(11), key(12));
+    let mut ta = Tunnel::new(a, public_key(&b), None);
+    let mut tb = Tunnel::new(b, public_key(&a), None);
+    let init_a = ta.initiate(10, key(13), 100, tai64n(1_700_000_000, 0));
+    let init_b = tb.initiate(11, key(14), 200, tai64n(1_700_000_001, 0));
+    // ta responds to tb (calls macs() for response), then receives cookie for init_a.
+    assert!(matches!(ta.receive(12, &init_b, &mut counter_rng(2)), Ok(Received::Reply(_))));
+    let cookie = tb.cookie_reply(&init_a, &key(0x77), b"192.0.2.1:51820", [9; 24]).unwrap();
+    assert_eq!(ta.receive(13, &cookie, &mut counter_rng(2)), Ok(Received::Cookie));
 }

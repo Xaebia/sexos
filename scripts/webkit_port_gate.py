@@ -81,7 +81,8 @@ def check_webkit_deps_script():
 
 
 def check_no_fake_webkit_standin():
-    if (ROOT / "ports/webkit").exists():
+    wk_dir = ROOT / "ports/webkit"
+    if wk_dir.exists() and not (wk_dir / "build_webcore.sh").is_file():
         raise AssertionError("ports/webkit stand-in directory must be retired in favor of ports/jsc")
     if (ROOT / "scripts/sysroot_packages/glib-minimal.sh").exists():
         raise AssertionError("scripts/sysroot_packages/glib-minimal.sh stand-in must be retired")

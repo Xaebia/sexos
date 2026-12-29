@@ -4,10 +4,11 @@
 //!
 //! - Uses `sex_tls::open::Session::start_http_with_cache` (ALPN `["h2", "http/1.1"]`,
 //!   plus automatic TLS 1.2 compatibility fallback when TLS 1.3 is rejected).
-//! - Multiplexes concurrent streams onto a single pooled `sex_http::h2::Client` +
-//!   `H2Mux` connection per `(scheme, host, port)` when ALPN negotiates `h2`.
+//! - Multiplexes concurrent streams onto a single pooled `sex_http::h2::Client`
+//!   connection per `(scheme, host, port)` when ALPN negotiates `h2`, with a
+//!   lossless outbound write queue across TLS backpressure polls.
 //! - Upgrades origins advertising `Alt-Svc: h3=...` via `sex_http::h3::H3Client` +
-//!   `H3Session` over `net::UdpSocket`, falling back to H2 or `net::Exchange` on timeout.
+//!   `QuicSession` over `net::UdpSocket`, falling back to H2 or `net::Exchange` on timeout.
 //! - Exposes `SseParser` for incremental `text/event-stream` decoding and
 //!   `WebTransportSession` for `Document.webtransport` / `webtransport_bytes`.
 
@@ -20,17 +21,192 @@ use core::cell::RefCell;
 use sex_app::{net, Window};
 use sex_fetch::{Framing, Head, Url};
 use sex_http::h2::{Client as H2Client, Error as H2Error, Event as H2Event, Header as H2Header};
-use sex_http::h2_h3_mux::H2Mux;
 use sex_http::h3::{parse_alt_svc, AltSvcHint, H3Event};
 use sex_http::sse_webtransport::{SseEvent, SseParser, WebTransportSession};
 use sex_tls::open::quic::QuicSession;
 use sex_tls::open::{ClientCache, Session as TlsSession, Stage as TlsStage};
+use sex_web::identity::{sec_fetch_site, IdentityOverrides, IdentityProfile};
+use sex_web::Origin;
 
 /// How long an HTTP/2 handshake may take before falling back to HTTP/1.1.
 const MUX_CONNECT_TIMEOUT_MS: u64 = 4_000;
 /// How long an encrypted QUIC v1 / HTTP/3 handshake may take before falling back to H2/H1.
 const H3_CONNECT_TIMEOUT_MS: u64 = 1_500;
 const MAX_H2_STREAMS_PER_CONN: usize = 64;
+/// Backpressure ceiling above which new streams avoid piling onto an already-congested H2 conn.
+const MAX_H2_PENDING_OUT: usize = 1024 * 1024;
+/// Maximum bounded outbound flush / TLS pump rounds per `H2Conn::step` poll.
+const H2_WRITE_PUMP_ROUNDS: usize = 8;
+/// Inclusive Unix epoch second window enforced by `sex-tls` certificate verification
+/// (`2020-01-01T00:00:00Z..=2099-12-31T23:59:59Z`).
+const TLS_MIN_UNIX_SECS: u64 = 1_577_836_800;
+const TLS_MAX_UNIX_SECS: u64 = 4_102_444_799;
+
+/// Validate a civil-time reading in milliseconds since Unix epoch for TLS/QUIC cert checks.
+///
+/// Rejects unset (`None`/`0`), boot-uptime-scale, and out-of-range timestamps cleanly so
+/// `sex-tls` never sees uptime seconds and rejects every origin with `Error::Clock`.
+fn validated_unix_secs_from_ms(civil_ms: Option<u64>) -> Option<u32> {
+    let secs = civil_ms? / 1000;
+    (TLS_MIN_UNIX_SECS..=TLS_MAX_UNIX_SECS)
+        .contains(&secs)
+        .then_some(secs as u32)
+}
+
+/// Current validated Unix epoch seconds from `sex_pdx::civil_time_ms()` (matches `main::wall`).
+fn unix_now_secs() -> Option<u32> {
+    validated_unix_secs_from_ms(sex_pdx::civil_time_ms().ok())
+}
+
+/// Derive a fresh per-handshake 32-byte seed without leaving `state` zeroed when
+/// `sex-tls` wipes its seed argument after reseeding.
+fn derive_tls_seed(state: &mut [u8; 32], now_ticks: u64, salt: u64) -> [u8; 32] {
+    let civil = sex_pdx::civil_time_ms().unwrap_or(0);
+    let mix = now_ticks
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ civil.rotate_left(19)
+        ^ salt.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let mix_bytes = mix.to_le_bytes();
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        let next = state[i]
+            .wrapping_add(mix_bytes[i & 7])
+            .wrapping_add((i as u8).wrapping_mul(37))
+            ^ state[(i + 13) & 31].rotate_left(3);
+        state[i] = next;
+        out[i] = next ^ mix_bytes[(i + 3) & 7];
+    }
+    out
+}
+
+/// Lossless, bounded FIFO outbound buffer for HTTP/2 wire bytes across partial / zero-byte
+/// backpressure writes on TLS or TCP.
+#[derive(Default)]
+struct H2OutQueue {
+    buf: Vec<u8>,
+    offset: usize,
+}
+
+impl H2OutQueue {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            offset: 0,
+        }
+    }
+
+    /// Appends `bytes` only if the resulting pending length stays within `cap`.
+    /// Returns `false` (leaving the queue unchanged) when `cap` would be exceeded.
+    fn try_enqueue(&mut self, bytes: &[u8], cap: usize) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if self.len().saturating_add(bytes.len()) > cap {
+            return false;
+        }
+        if self.offset > 0 && self.buf.len().saturating_add(bytes.len()) > self.buf.capacity() {
+            self.compact();
+        }
+        self.buf.extend_from_slice(bytes);
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.offset >= self.buf.len()
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len().saturating_sub(self.offset)
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    fn pending(&self) -> &[u8] {
+        &self.buf[self.offset..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        let take = n.min(self.len());
+        if take == 0 {
+            return;
+        }
+        self.offset += take;
+        if self.offset >= self.buf.len() {
+            self.buf.clear();
+            self.offset = 0;
+            if self.buf.capacity() > 65_536 {
+                self.buf.shrink_to(16_384);
+            }
+        } else if self.offset >= 16_384 && self.offset * 2 >= self.buf.len() {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.offset == 0 {
+            return;
+        }
+        let rem = self.buf.len().saturating_sub(self.offset);
+        if rem == 0 {
+            self.buf.clear();
+            if self.buf.capacity() > 65_536 {
+                self.buf.shrink_to(16_384);
+            }
+        } else {
+            self.buf.copy_within(self.offset.., 0);
+            self.buf.truncate(rem);
+        }
+        self.offset = 0;
+    }
+
+    /// Drains queued bytes using `write_fn` in at most `max_rounds` calls.
+    /// Stops cleanly on a `0` return (backpressure) without dropping any unsent bytes.
+    fn flush_with<F>(&mut self, max_rounds: usize, mut write_fn: F) -> usize
+    where
+        F: FnMut(&[u8]) -> usize,
+    {
+        let mut total = 0;
+        for _ in 0..max_rounds {
+            if self.is_empty() {
+                break;
+            }
+            let n = write_fn(self.pending()).min(self.len());
+            if n == 0 {
+                break;
+            }
+            self.consume(n);
+            total += n;
+        }
+        total
+    }
+}
+
+/// Pulls queued outbound bytes from `h2` ONLY when `pending_out` is completely drained.
+///
+/// Leaving `h2.output()` untouched while previous wire bytes are stalled preserves
+/// `H2Client`'s `pending_ping_acks` / `pending_settings_acks` (`ENHANCE_YOUR_CALM`)
+/// flood protection across polls (CVE-2019-9512 / CVE-2019-9515).
+fn pull_h2_output(h2: &mut H2Client, pending_out: &mut H2OutQueue) -> Result<(), net::Error> {
+    if h2.has_output() && pending_out.is_empty() {
+        let out = h2.output();
+        if !pending_out.try_enqueue(&out, MAX_H2_PENDING_OUT) {
+            return Err(net::Error::Connect);
+        }
+    }
+    Ok(())
+}
+
+/// Validates and uppercases an HTTP request method matching `sex_fetch::encode`.
+fn normalize_method(raw: &str) -> Result<String, net::Error> {
+    let m = if raw.is_empty() { "GET" } else { raw };
+    if !sex_fetch::valid_token(m) {
+        return Err(net::Error::Address);
+    }
+    Ok(m.to_ascii_uppercase())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum OriginProto {
@@ -341,7 +517,7 @@ pub struct H2Conn {
     pub alpn_h2: bool,
     transport: TcpOrTls,
     h2: H2Client,
-    mux: H2Mux,
+    pending_out: H2OutQueue,
     replies: BTreeMap<u32, StreamReply>,
     started_at: u64,
     idle_polls: u32,
@@ -353,6 +529,7 @@ impl H2Conn {
             && self.alpn_h2
             && self.h2.broken().is_none()
             && self.replies.len() < MAX_H2_STREAMS_PER_CONN
+            && self.pending_out.is_empty()
     }
 
     fn enqueue_request(
@@ -388,10 +565,13 @@ impl H2Conn {
                 H2Error::GoingAway | H2Error::Connection(_) => net::Error::Connect,
                 H2Error::Stream => net::Error::Failed,
             })?;
-        // Mirror stream state in H2Mux WDRR scheduler so stream priorities & windows stay tracked.
-        let _ = self.mux.open_stream(headers, 32, false);
         self.replies.insert(stream_id, StreamReply::new(max_body));
         Ok(stream_id)
+    }
+
+    fn fail_conn(&mut self, err: net::Error) {
+        self.transport = TcpOrTls::Failed(err);
+        self.fail_all_streams(err);
     }
 
     fn step(
@@ -409,24 +589,30 @@ impl H2Conn {
                     Ok(true) => {
                         progressed = true;
                         if tls {
-                            match TlsSession::start_http_with_cache(
-                                &host,
-                                seed,
-                                (now / 1000) as u32,
-                                tls_cache,
-                            ) {
-                                Ok(sess) => {
-                                    self.transport = TcpOrTls::TlsHandshake {
-                                        stream,
-                                        tls: sess,
-                                        host,
-                                        retried_tls12: false,
-                                    };
+                            if let Some(unix_secs) = unix_now_secs() {
+                                let mut conn_seed = derive_tls_seed(seed, now, self.id);
+                                match TlsSession::start_http_with_cache(
+                                    &host,
+                                    &mut conn_seed,
+                                    unix_secs,
+                                    tls_cache,
+                                ) {
+                                    Ok(sess) => {
+                                        self.transport = TcpOrTls::TlsHandshake {
+                                            stream,
+                                            tls: sess,
+                                            host,
+                                            retried_tls12: false,
+                                        };
+                                    }
+                                    Err(_) => {
+                                        stream.close(window);
+                                        self.fail_conn(net::Error::Secure);
+                                    }
                                 }
-                                Err(_) => {
-                                    stream.close(window);
-                                    self.transport = TcpOrTls::Failed(net::Error::Secure);
-                                }
+                            } else {
+                                stream.close(window);
+                                self.fail_conn(net::Error::Secure);
                             }
                         } else {
                             self.alpn_h2 = true;
@@ -436,14 +622,14 @@ impl H2Conn {
                     Ok(false) => {
                         if now.saturating_sub(self.started_at) > MUX_CONNECT_TIMEOUT_MS {
                             stream.close(window);
-                            self.transport = TcpOrTls::Failed(net::Error::TooSlow);
+                            self.fail_conn(net::Error::TooSlow);
                         } else {
                             self.transport = TcpOrTls::Connecting { stream, tls, host };
                         }
                     }
                     Err(e) => {
                         stream.close(window);
-                        self.transport = TcpOrTls::Failed(e);
+                        self.fail_conn(e);
                     }
                 }
             }
@@ -458,61 +644,13 @@ impl H2Conn {
                     let peer = stream.peer();
                     stream.close(window);
                     if tls.should_retry_tls12() && !retried_tls12 {
-                        if let Ok(new_stream) = net::TcpStream::begin(window, &peer.0, peer.1) {
-                            if let Ok(new_tls) = TlsSession::start_tls12_fallback(
-                                &host,
-                                seed,
-                                (now / 1000) as u32,
-                                sex_tls::open::DEFAULT_HTTP_ALPN,
-                                tls_cache,
-                            ) {
-                                self.started_at = now;
-                                self.transport = TcpOrTls::TlsHandshake {
-                                    stream: new_stream,
-                                    tls: new_tls,
-                                    host,
-                                    retried_tls12: true,
-                                };
-                                return true;
-                            }
-                            new_stream.close(window);
-                        }
-                    }
-                    self.transport = TcpOrTls::Failed(reason);
-                    return true;
-                }
-                match tls.poll() {
-                    TlsStage::Ready => {
-                        progressed = true;
-                        let alpn = tls.alpn().map(|a| a.to_vec());
-                        self.alpn_h2 = alpn.as_deref() == Some(b"h2");
-                        self.transport = TcpOrTls::Ready {
-                            stream,
-                            tls: Some(tls),
-                        };
-                    }
-                    TlsStage::Handshake => {
-                        if now.saturating_sub(self.started_at) > MUX_CONNECT_TIMEOUT_MS {
-                            stream.close(window);
-                            self.transport = TcpOrTls::Failed(net::Error::TooSlow);
-                        } else {
-                            self.transport = TcpOrTls::TlsHandshake {
-                                stream,
-                                tls,
-                                host,
-                                retried_tls12,
-                            };
-                        }
-                    }
-                    TlsStage::Finished | TlsStage::Failed(_) => {
-                        let peer = stream.peer();
-                        stream.close(window);
-                        if tls.should_retry_tls12() && !retried_tls12 {
+                        if let Some(unix_secs) = unix_now_secs() {
                             if let Ok(new_stream) = net::TcpStream::begin(window, &peer.0, peer.1) {
+                                let mut conn_seed = derive_tls_seed(seed, now, self.id ^ 0x1201);
                                 if let Ok(new_tls) = TlsSession::start_tls12_fallback(
                                     &host,
-                                    seed,
-                                    (now / 1000) as u32,
+                                    &mut conn_seed,
+                                    unix_secs,
                                     sex_tls::open::DEFAULT_HTTP_ALPN,
                                     tls_cache,
                                 ) {
@@ -528,7 +666,61 @@ impl H2Conn {
                                 new_stream.close(window);
                             }
                         }
-                        self.transport = TcpOrTls::Failed(net::Error::Secure);
+                    }
+                    self.fail_conn(reason);
+                    return true;
+                }
+                match tls.poll() {
+                    TlsStage::Ready => {
+                        progressed = true;
+                        let alpn = tls.alpn().map(|a| a.to_vec());
+                        self.alpn_h2 = alpn.as_deref() == Some(b"h2");
+                        self.transport = TcpOrTls::Ready {
+                            stream,
+                            tls: Some(tls),
+                        };
+                    }
+                    TlsStage::Handshake => {
+                        if now.saturating_sub(self.started_at) > MUX_CONNECT_TIMEOUT_MS {
+                            stream.close(window);
+                            self.fail_conn(net::Error::TooSlow);
+                        } else {
+                            self.transport = TcpOrTls::TlsHandshake {
+                                stream,
+                                tls,
+                                host,
+                                retried_tls12,
+                            };
+                        }
+                    }
+                    TlsStage::Finished | TlsStage::Failed(_) => {
+                        let peer = stream.peer();
+                        stream.close(window);
+                        if tls.should_retry_tls12() && !retried_tls12 {
+                            if let Some(unix_secs) = unix_now_secs() {
+                                if let Ok(new_stream) = net::TcpStream::begin(window, &peer.0, peer.1) {
+                                    let mut conn_seed = derive_tls_seed(seed, now, self.id ^ 0x1202);
+                                    if let Ok(new_tls) = TlsSession::start_tls12_fallback(
+                                        &host,
+                                        &mut conn_seed,
+                                        unix_secs,
+                                        sex_tls::open::DEFAULT_HTTP_ALPN,
+                                        tls_cache,
+                                    ) {
+                                        self.started_at = now;
+                                        self.transport = TcpOrTls::TlsHandshake {
+                                            stream: new_stream,
+                                            tls: new_tls,
+                                            host,
+                                            retried_tls12: true,
+                                        };
+                                        return true;
+                                    }
+                                    new_stream.close(window);
+                                }
+                            }
+                        }
+                        self.fail_conn(net::Error::Secure);
                     }
                 }
             }
@@ -539,38 +731,92 @@ impl H2Conn {
                 if !self.alpn_h2 {
                     // Server negotiated http/1.1 via ALPN: fail fast so HttpMux falls back to Exchange.
                     stream.close(window);
-                    self.transport = TcpOrTls::Failed(net::Error::Failed);
+                    self.fail_conn(net::Error::Failed);
                     return true;
                 }
-                // Flush outgoing HTTP/2 bytes (preface, SETTINGS, HEADERS, DATA, WINDOW_UPDATE)
-                if self.h2.has_output() {
-                    let out = self.h2.output();
-                    if !out.is_empty() {
-                        progressed = true;
-                        match tls.as_mut() {
-                            Some(t) => {
-                                let mut at = 0;
-                                while at < out.len() {
-                                    let n = t.send(&out[at..]);
-                                    if n == 0 {
-                                        break;
-                                    }
-                                    at += n;
+                // Pull newly generated HTTP/2 bytes only once prior wire bytes have fully drained
+                // to TLS/TCP so H2Client retains its 64-ACK PING/SETTINGS flood guard under stalls.
+                if let Err(err) = pull_h2_output(&mut self.h2, &mut self.pending_out) {
+                    stream.close(window);
+                    self.fail_conn(err);
+                    return true;
+                }
+                match tls.as_mut() {
+                    Some(t) => {
+                        let mut wire_err: Option<net::Error> = None;
+                        let mut tls_failed = false;
+                        for _ in 0..H2_WRITE_PUMP_ROUNDS {
+                            let mut round_progressed = false;
+                            if !self.pending_out.is_empty() {
+                                let sent = self.pending_out.flush_with(1, |chunk| t.send(chunk));
+                                if sent > 0 {
+                                    round_progressed = true;
+                                    progressed = true;
+                                    t.finish_request();
                                 }
-                                t.finish_request();
                             }
-                            None => {
-                                let _ = stream.write_all(window, &out);
+                            if let Some(err) =
+                                step_tls_wire(&mut stream, t, window, &mut round_progressed)
+                            {
+                                wire_err = Some(err);
+                                break;
+                            }
+                            if round_progressed {
+                                progressed = true;
+                            }
+                            if matches!(t.poll(), TlsStage::Failed(_)) {
+                                tls_failed = true;
+                                break;
+                            }
+                            if t.wire_waiting() > 0 {
+                                if let Some(err) =
+                                    step_tls_wire(&mut stream, t, window, &mut round_progressed)
+                                {
+                                    wire_err = Some(err);
+                                    break;
+                                }
+                                if round_progressed {
+                                    progressed = true;
+                                }
+                            }
+                            if self.pending_out.is_empty() || !round_progressed {
+                                break;
                             }
                         }
+                        if let Some(err) = wire_err {
+                            stream.close(window);
+                            self.fail_conn(err);
+                            return true;
+                        }
+                        if tls_failed {
+                            stream.close(window);
+                            self.fail_conn(net::Error::Secure);
+                            return true;
+                        }
                     }
-                }
-                if let Some(t) = tls.as_mut() {
-                    if let Some(err) = step_tls_wire(&mut stream, t, window, &mut progressed) {
-                        stream.close(window);
-                        self.transport = TcpOrTls::Failed(err);
-                        self.fail_all_streams(err);
-                        return true;
+                    None => {
+                        let mut write_err: Option<net::Error> = None;
+                        for _ in 0..H2_WRITE_PUMP_ROUNDS {
+                            if self.pending_out.is_empty() {
+                                break;
+                            }
+                            match stream.write(window, self.pending_out.pending()) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    self.pending_out.consume(n);
+                                    progressed = true;
+                                }
+                                Err(e) => {
+                                    write_err = Some(e);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err) = write_err {
+                            stream.close(window);
+                            self.fail_conn(err);
+                            return true;
+                        }
                     }
                 }
                 // Read decrypted H2 wire bytes into h2::Client
@@ -583,16 +829,19 @@ impl H2Conn {
                     progressed = true;
                     if let Err(_) = self.h2.receive(&plain[..got]) {
                         stream.close(window);
-                        self.transport = TcpOrTls::Failed(net::Error::Failed);
-                        self.fail_all_streams(net::Error::Failed);
+                        self.fail_conn(net::Error::Failed);
                         return true;
                     }
-                    let _ = self.mux.receive_bytes(&plain[..got]);
-                } else if stream.is_closed(window).unwrap_or(false) {
-                    stream.close(window);
-                    self.transport = TcpOrTls::Failed(net::Error::Connect);
-                    self.fail_all_streams(net::Error::Connect);
-                    return true;
+                } else {
+                    let peer_done = match tls.as_ref() {
+                        Some(t) => t.drained(),
+                        None => stream.is_closed(window).unwrap_or(false),
+                    };
+                    if peer_done {
+                        stream.close(window);
+                        self.fail_conn(net::Error::Connect);
+                        return true;
+                    }
                 }
                 // Pump H2 events into StreamReply buffers
                 while let Some(ev) = self.h2.event() {
@@ -726,6 +975,8 @@ pub enum MuxExchange {
         url: String,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
+        trusted_origin: bool,
+        referrer: Option<String>,
         cookie: Option<String>,
         max_body: usize,
         received: usize,
@@ -738,6 +989,8 @@ pub enum MuxExchange {
         url: String,
         headers: Vec<(String, String)>,
         body: Vec<u8>,
+        trusted_origin: bool,
+        referrer: Option<String>,
         cookie: Option<String>,
         max_body: usize,
         received: usize,
@@ -756,6 +1009,8 @@ impl MuxExchange {
                 url,
                 headers,
                 body,
+                trusted_origin,
+                referrer,
                 cookie,
                 max_body,
                 received,
@@ -781,7 +1036,13 @@ impl MuxExchange {
                         }
                     } else if let Some(err) = conn.failed {
                         fallback_info = Some((conn.origin_key.1.clone(), conn.origin_key.2, err, true));
+                    } else {
+                        return Err(net::Error::Failed);
                     }
+                } else if let Ok(parsed) = Url::parse(url) {
+                    fallback_info = Some((parsed.host, parsed.port, net::Error::Connect, *received == 0));
+                } else {
+                    return Err(net::Error::Connect);
                 }
                 if let Some((host, port)) = h3_confirmed {
                     mux.mark_proto(&host, port, OriginProto::H3);
@@ -795,16 +1056,26 @@ impl MuxExchange {
                             url,
                             headers: &hdr_refs,
                             body,
-                            trusted_origin: true,
-                            referrer: None,
+                            trusted_origin: *trusted_origin,
+                            referrer: referrer.as_deref(),
                         };
                         let fb = if let Ok(parsed) = Url::parse(url) {
                             match mux.start_h2(window, &req, &parsed, cookie.as_deref(), *max_body) {
                                 Ok(ex) => ex,
-                                Err(_) => MuxExchange::Http1(net::Exchange::start(window, &req, cookie.as_deref(), *max_body)?),
+                                Err(_) => MuxExchange::Http1(net::Exchange::start_trusted_browser(
+                                    window,
+                                    &req,
+                                    cookie.as_deref(),
+                                    *max_body,
+                                )?),
                             }
                         } else {
-                            MuxExchange::Http1(net::Exchange::start(window, &req, cookie.as_deref(), *max_body)?)
+                            MuxExchange::Http1(net::Exchange::start_trusted_browser(
+                                window,
+                                &req,
+                                cookie.as_deref(),
+                                *max_body,
+                            )?)
                         };
                         *fallback = Some(alloc::boxed::Box::new(fb));
                         return fallback.as_mut().unwrap().poll(window, mux);
@@ -820,6 +1091,8 @@ impl MuxExchange {
                 url,
                 headers,
                 body,
+                trusted_origin,
+                referrer,
                 cookie,
                 max_body,
                 received,
@@ -845,7 +1118,13 @@ impl MuxExchange {
                         }
                     } else if let TcpOrTls::Failed(err) = conn.transport {
                         fallback_info = Some((conn.origin_key.1.clone(), conn.origin_key.2, Some(err), true));
+                    } else {
+                        return Err(net::Error::Failed);
                     }
+                } else if let Ok(parsed) = Url::parse(url) {
+                    fallback_info = Some((parsed.host, parsed.port, Some(net::Error::Connect), *received == 0));
+                } else {
+                    return Err(net::Error::Connect);
                 }
                 if let Some((host, port)) = h2_confirmed {
                     mux.mark_proto(&host, port, OriginProto::H2);
@@ -859,10 +1138,15 @@ impl MuxExchange {
                             url,
                             headers: &hdr_refs,
                             body,
-                            trusted_origin: true,
-                            referrer: None,
+                            trusted_origin: *trusted_origin,
+                            referrer: referrer.as_deref(),
                         };
-                        let ex = net::Exchange::start(window, &req, cookie.as_deref(), *max_body)?;
+                        let ex = net::Exchange::start_trusted_browser(
+                            window,
+                            &req,
+                            cookie.as_deref(),
+                            *max_body,
+                        )?;
                         *fallback_ex = Some(ex);
                         return fallback_ex.as_mut().unwrap().poll(window);
                     }
@@ -1357,7 +1641,7 @@ impl HttpMux {
     ) -> Result<MuxExchange, net::Error> {
         let url = Url::parse(req.url).map_err(|_| net::Error::Address)?;
         if !prefer_mux {
-            return Ok(MuxExchange::Http1(net::Exchange::start(
+            return Ok(MuxExchange::Http1(net::Exchange::start_trusted_browser(
                 window, req, cookie, max_body,
             )?));
         }
@@ -1366,7 +1650,7 @@ impl HttpMux {
         let proto = self.proto_caps.get(&key).copied().unwrap_or(OriginProto::Auto);
 
         if proto == OriginProto::Http1Only {
-            return Ok(MuxExchange::Http1(net::Exchange::start(
+            return Ok(MuxExchange::Http1(net::Exchange::start_trusted_browser(
                 window, req, cookie, max_body,
             )?));
         }
@@ -1389,7 +1673,7 @@ impl HttpMux {
         }
 
         // 3. Clean HTTP/1.1 fallback.
-        Ok(MuxExchange::Http1(net::Exchange::start(
+        Ok(MuxExchange::Http1(net::Exchange::start_trusted_browser(
             window, req, cookie, max_body,
         )?))
     }
@@ -1398,27 +1682,94 @@ impl HttpMux {
         req: &sex_fetch::Request,
         url: &Url,
         cookie: Option<&str>,
-    ) -> Vec<(String, String)> {
-        let mut out = Vec::new();
+    ) -> Result<Vec<(String, String)>, net::Error> {
+        let mut caller_hdrs: Vec<(String, String)> = Vec::with_capacity(req.headers.len());
+        for &(k, v) in req.headers {
+            if !sex_fetch::valid_header(k, v) {
+                return Err(net::Error::Address);
+            }
+            let gpc = k.eq_ignore_ascii_case("sec-gpc") && v.trim() == "1";
+            let browser_sec = sex_fetch::is_browser_sec_header(k);
+            let allowed_origin = k.eq_ignore_ascii_case("origin") && req.trusted_origin;
+            if sex_fetch::forbidden_header(k) && !allowed_origin && !gpc && !browser_sec {
+                continue;
+            }
+            caller_hdrs.push((k.to_ascii_lowercase(), String::from(v.trim())));
+        }
+
+        let has_hdr = |name: &str| caller_hdrs.iter().any(|(k, _)| k == name);
+        let has_ua = has_hdr("user-agent");
+        let has_accept = has_hdr("accept");
+        let has_accept_lang = has_hdr("accept-language");
+        let has_sec_ch = caller_hdrs.iter().any(|(k, _)| k.starts_with("sec-ch-ua"));
+        let has_fetch_site = has_hdr("sec-fetch-site");
+        let has_fetch_mode = has_hdr("sec-fetch-mode");
+        let has_fetch_dest = has_hdr("sec-fetch-dest");
+
+        let origin_str = url.origin();
+        let req_origin = Origin::parse(&origin_str);
+        let trustworthy = req_origin.as_ref().is_some_and(Origin::is_trustworthy);
+        let profile = IdentityProfile::for_origin(
+            IdentityProfile::LinuxCompat,
+            &origin_str,
+            &IdentityOverrides::default_seed(),
+        );
+
+        let mut out = Vec::with_capacity(caller_hdrs.len() + 10);
+        if !has_ua {
+            out.push((String::from("user-agent"), String::from(profile.user_agent())));
+        }
+        if !has_accept {
+            out.push((String::from("accept"), String::from("*/*")));
+        }
+        if !has_accept_lang {
+            out.push((
+                String::from("accept-language"),
+                profile.accept_language("en-US"),
+            ));
+        }
         out.push((
             String::from("accept-encoding"),
             String::from("gzip, deflate, br, zstd"),
         ));
-        if let Some(c) = cookie {
-            if !c.is_empty() {
-                out.push((String::from("cookie"), String::from(c)));
+        if trustworthy {
+            // Only synthesize default low-entropy Sec-CH-UA* when the caller did not
+            // already choose an explicit User-Agent/IdentityProfile (keeps NativeSexos
+            // and custom-UA callers free of conflicting Chromium hints).
+            if !has_ua && !has_sec_ch {
+                for (k, v) in profile.sec_ch_ua_headers() {
+                    out.push((k.to_ascii_lowercase(), v));
+                }
+            }
+            if !has_fetch_site {
+                let doc_origin = req.referrer.and_then(Origin::parse);
+                let site = req_origin
+                    .as_ref()
+                    .map_or("none", |o| sec_fetch_site(doc_origin.as_ref(), o));
+                out.push((String::from("sec-fetch-site"), String::from(site)));
+            }
+            if !has_fetch_mode {
+                let mode = if req.referrer.is_none() { "navigate" } else { "no-cors" };
+                out.push((String::from("sec-fetch-mode"), String::from(mode)));
+            }
+            if !has_fetch_dest {
+                let dest = if req.referrer.is_none() { "document" } else { "empty" };
+                out.push((String::from("sec-fetch-dest"), String::from(dest)));
             }
         }
-        if let Some(r) = req.referrer {
-            if !r.is_empty() {
-                out.push((String::from("referer"), String::from(r)));
+        if let Some(r) = req.referrer.filter(|r| !r.is_empty()) {
+            if sex_fetch::valid_header("referer", r) {
+                out.push((String::from("referer"), String::from(r.trim())));
             }
         }
-        for (k, v) in req.headers {
-            out.push((k.to_ascii_lowercase(), String::from(*v)));
+        if let Some(c) = cookie.filter(|c| !c.is_empty()) {
+            if !sex_fetch::valid_header("cookie", c) {
+                return Err(net::Error::Address);
+            }
+            out.push((String::from("cookie"), String::from(c)));
         }
-        let _ = url;
-        out
+        out.extend(caller_hdrs);
+        Ok(out)
     }
 
     fn start_h2(
@@ -1429,6 +1780,10 @@ impl HttpMux {
         cookie: Option<&str>,
         max_body: usize,
     ) -> Result<MuxExchange, net::Error> {
+        if url.secure && unix_now_secs().is_none() {
+            return Err(net::Error::Secure);
+        }
+        let method = normalize_method(req.method)?;
         let scheme = if url.secure { "https" } else { "http" };
         let authority = if (url.secure && url.port == 443) || (!url.secure && url.port == 80) {
             url.host.clone()
@@ -1436,9 +1791,14 @@ impl HttpMux {
             format!("{}:{}", url.host, url.port)
         };
         let origin_key = (String::from(scheme), url.host.clone(), url.port);
-        let hdrs = Self::build_request_headers(req, url, cookie);
+        let hdrs = Self::build_request_headers(req, url, cookie)?;
         let hdr_refs: Vec<(&str, &str)> =
             hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let orig_headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .map(|&(k, v)| (String::from(k), String::from(v)))
+            .collect();
 
         // Reuse an already-negotiated H2 connection to this origin.
         if let Some(conn) = self
@@ -1447,7 +1807,7 @@ impl HttpMux {
             .find(|c| c.origin_key == origin_key && c.ready_for_requests())
         {
             let stream_id = conn.enqueue_request(
-                req.method,
+                &method,
                 scheme,
                 &authority,
                 &url.target,
@@ -1458,10 +1818,12 @@ impl HttpMux {
             return Ok(MuxExchange::H2 {
                 conn_id: conn.id,
                 stream_id,
-                method: String::from(req.method),
+                method,
                 url: String::from(req.url),
-                headers: hdrs,
+                headers: orig_headers,
                 body: req.body.to_vec(),
+                trusted_origin: req.trusted_origin,
+                referrer: req.referrer.map(String::from),
                 cookie: cookie.map(String::from),
                 max_body,
                 received: 0,
@@ -1489,13 +1851,13 @@ impl HttpMux {
                 host: url.host.clone(),
             },
             h2: H2Client::new(),
-            mux: H2Mux::new_client(),
+            pending_out: H2OutQueue::new(),
             replies: BTreeMap::new(),
             started_at: sex_pdx::get_ticks(),
             idle_polls: 0,
         };
         let stream_id = conn.enqueue_request(
-            req.method,
+            &method,
             scheme,
             &authority,
             &url.target,
@@ -1507,10 +1869,12 @@ impl HttpMux {
         Ok(MuxExchange::H2 {
             conn_id,
             stream_id,
-            method: String::from(req.method),
+            method,
             url: String::from(req.url),
-            headers: hdrs,
+            headers: orig_headers,
             body: req.body.to_vec(),
+            trusted_origin: req.trusted_origin,
+            referrer: req.referrer.map(String::from),
             cookie: cookie.map(String::from),
             max_body,
             received: 0,
@@ -1526,15 +1890,22 @@ impl HttpMux {
         cookie: Option<&str>,
         max_body: usize,
     ) -> Result<MuxExchange, net::Error> {
+        let unix_secs = unix_now_secs().ok_or(net::Error::Secure)?;
+        let method = normalize_method(req.method)?;
         let authority = if url.port == 443 {
             url.host.clone()
         } else {
             format!("{}:{}", url.host, url.port)
         };
         let origin_key = (String::from("https"), url.host.clone(), url.port);
-        let hdrs = Self::build_request_headers(req, url, cookie);
+        let hdrs = Self::build_request_headers(req, url, cookie)?;
         let hdr_refs: Vec<(&str, &str)> =
             hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let orig_headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .map(|&(k, v)| (String::from(k), String::from(v)))
+            .collect();
 
         if let Some(conn) = self
             .h3_conns
@@ -1545,7 +1916,7 @@ impl HttpMux {
             self.next_id += 1;
             conn.enqueue_request(
                 token_id,
-                req.method,
+                &method,
                 "https",
                 &authority,
                 &url.target,
@@ -1556,10 +1927,12 @@ impl HttpMux {
             return Ok(MuxExchange::H3 {
                 conn_id: conn.id,
                 token_id,
-                method: String::from(req.method),
+                method,
                 url: String::from(req.url),
-                headers: hdrs,
+                headers: orig_headers,
                 body: req.body.to_vec(),
+                trusted_origin: req.trusted_origin,
+                referrer: req.referrer.map(String::from),
                 cookie: cookie.map(String::from),
                 max_body,
                 received: 0,
@@ -1591,16 +1964,14 @@ impl HttpMux {
         let mix = now ^ (conn_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         dcid.copy_from_slice(&mix.to_le_bytes());
         scid.copy_from_slice(&mix.rotate_left(17).to_be_bytes());
-        for (i, b) in self.seed.iter_mut().enumerate() {
-            *b ^= dcid[i % 8];
-        }
+        let mut conn_seed = derive_tls_seed(&mut self.seed, now, conn_id ^ 0x3300);
 
         let quic = QuicSession::new(
             &url.host,
             dcid.to_vec(),
             scid.to_vec(),
-            (now / 1000) as u32,
-            &mut self.seed,
+            unix_secs,
+            &mut conn_seed,
         )
         .map_err(|_| net::Error::Secure)?;
 
@@ -1625,7 +1996,7 @@ impl HttpMux {
         };
         conn.enqueue_request(
             token_id,
-            req.method,
+            &method,
             "https",
             &authority,
             &url.target,
@@ -1637,10 +2008,12 @@ impl HttpMux {
         Ok(MuxExchange::H3 {
             conn_id,
             token_id,
-            method: String::from(req.method),
+            method,
             url: String::from(req.url),
-            headers: hdrs,
+            headers: orig_headers,
             body: req.body.to_vec(),
+            trusted_origin: req.trusted_origin,
+            referrer: req.referrer.map(String::from),
             cookie: cookie.map(String::from),
             max_body,
             received: 0,
@@ -1687,5 +2060,259 @@ mod tests {
         let now = sex_pdx::get_ticks();
         assert!(mux.has_valid_alt_svc("example.com", 443, now));
         assert!(!mux.has_valid_alt_svc("example.com", 443, now + 120_000));
+    }
+
+    #[test]
+    fn unix_clock_helper_rejects_uptime_and_accepts_valid_epoch() {
+        // Unset or boot-uptime millisecond values must be rejected (never passed to sex-tls).
+        assert_eq!(validated_unix_secs_from_ms(None), None);
+        assert_eq!(validated_unix_secs_from_ms(Some(0)), None);
+        assert_eq!(validated_unix_secs_from_ms(Some(12_345)), None);
+        assert_eq!(validated_unix_secs_from_ms(Some(3_600_000)), None);
+        assert_eq!(validated_unix_secs_from_ms(Some(1_577_836_799_999)), None);
+        assert_eq!(validated_unix_secs_from_ms(Some(4_102_444_800_000)), None);
+
+        // Valid Unix epoch timestamps within sex-tls window convert cleanly to u32 seconds.
+        assert_eq!(
+            validated_unix_secs_from_ms(Some(1_577_836_800_000)),
+            Some(1_577_836_800)
+        );
+        assert_eq!(
+            validated_unix_secs_from_ms(Some(1_750_000_000_555)),
+            Some(1_750_000_000)
+        );
+        assert_eq!(
+            validated_unix_secs_from_ms(Some(4_102_444_799_999)),
+            Some(4_102_444_799)
+        );
+    }
+
+    #[test]
+    fn h2_out_queue_flushes_64kib_losslessly_across_backpressure_and_zero_writes() {
+        let mut q = H2OutQueue::new();
+        let payload: Vec<u8> = (0..(64 * 1024usize))
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8)
+            .collect();
+        let first_half = &payload[..32 * 1024];
+        let second_half = &payload[32 * 1024..];
+
+        assert!(q.try_enqueue(first_half, MAX_H2_PENDING_OUT));
+        assert_eq!(q.len(), first_half.len());
+
+        // Simulated TLS send window pattern with repeated 0-byte backpressure stalls and uneven chunks.
+        let schedule = [4096usize, 0, 0, 8192, 137, 0, 16_384, 0, 3000, 1024, 0, 7777];
+        let mut step_idx = 0usize;
+        let mut received = Vec::with_capacity(payload.len());
+        let mut appended_second = false;
+
+        for _ in 0..200 {
+            if q.is_empty() && appended_second {
+                break;
+            }
+            let _ = q.flush_with(2, |chunk| {
+                let cap = schedule[step_idx % schedule.len()];
+                step_idx += 1;
+                let take = cap.min(chunk.len());
+                received.extend_from_slice(&chunk[..take]);
+                take
+            });
+            if !appended_second && received.len() >= 12_000 {
+                assert!(q.try_enqueue(second_half, MAX_H2_PENDING_OUT));
+                appended_second = true;
+            }
+        }
+
+        assert!(appended_second);
+        assert!(q.is_empty());
+        assert_eq!(q.len(), 0);
+        assert_eq!(received.len(), payload.len());
+        assert_eq!(received, payload);
+    }
+
+    #[test]
+    fn h2_out_queue_enforces_cap_and_shrinks_oversized_capacity_after_drain() {
+        let mut q = H2OutQueue::new();
+        let half = alloc::vec![0xABu8; MAX_H2_PENDING_OUT / 2];
+        assert!(q.try_enqueue(&half, MAX_H2_PENDING_OUT));
+        assert!(q.try_enqueue(&half, MAX_H2_PENDING_OUT));
+        assert_eq!(q.len(), MAX_H2_PENDING_OUT);
+        // One extra byte over MAX_H2_PENDING_OUT must be rejected without mutating the queue.
+        assert!(!q.try_enqueue(&[1u8], MAX_H2_PENDING_OUT));
+        assert_eq!(q.len(), MAX_H2_PENDING_OUT);
+        assert!(q.capacity() > 65_536);
+
+        // Fully draining shrinks oversized backing buffer cleanly.
+        let mut drained = 0usize;
+        while !q.is_empty() {
+            drained += q.flush_with(16, |chunk| chunk.len().min(16_384));
+        }
+        assert_eq!(drained, MAX_H2_PENDING_OUT);
+        assert!(q.is_empty());
+        assert!(
+            q.capacity() <= 65_536,
+            "oversized queue capacity must shrink after drain (got {})",
+            q.capacity()
+        );
+    }
+
+    #[test]
+    fn normalize_method_uppercases_valid_and_rejects_smuggling() {
+        assert_eq!(normalize_method("").unwrap(), "GET");
+        assert_eq!(normalize_method("post").unwrap(), "POST");
+        assert_eq!(normalize_method("Delete").unwrap(), "DELETE");
+        assert_eq!(normalize_method("GET X"), Err(net::Error::Address));
+        assert_eq!(normalize_method("GET\r\nHost: evil"), Err(net::Error::Address));
+    }
+
+    #[test]
+    fn stalled_h2_out_queue_preserves_ping_flood_enhance_your_calm() {
+        let mut h2 = H2Client::new();
+        let mut pending = H2OutQueue::new();
+
+        // First poll pulls client preface + SETTINGS into pending_out; simulate a stalled write
+        // by leaving pending_out non-empty across subsequent polls.
+        assert_eq!(pull_h2_output(&mut h2, &mut pending), Ok(()));
+        assert!(!pending.is_empty());
+
+        // RFC 9113 §3.5: server's first frame must be SETTINGS.
+        let server_settings: [u8; 9] = [0, 0, 0, sex_http::h2::SETTINGS, 0, 0, 0, 0, 0];
+        assert_eq!(h2.receive(&server_settings), Ok(()));
+
+        let ping_frame: [u8; 17] = [
+            0, 0, 8, sex_http::h2::PING, 0, 0, 0, 0, 0, // 9-byte H2 PING header (flags=0, stream=0)
+            1, 2, 3, 4, 5, 6, 7, 8, // 8-byte opaque payload
+        ];
+        // First 64 PINGs succeed across repeated polls because pull_h2_output does NOT drain h2
+        // while pending_out is non-empty, keeping H2Client::pending_ping_acks intact.
+        for i in 0..64 {
+            assert_eq!(pull_h2_output(&mut h2, &mut pending), Ok(()));
+            assert_eq!(h2.receive(&ping_frame), Ok(()), "ping #{i} should succeed");
+        }
+        // 65th PING under stalled write MUST trigger ENHANCE_YOUR_CALM (CVE-2019-9512).
+        assert_eq!(pull_h2_output(&mut h2, &mut pending), Ok(()));
+        assert_eq!(
+            h2.receive(&ping_frame),
+            Err(H2Error::Connection(sex_http::h2::ENHANCE_YOUR_CALM))
+        );
+
+        // On a healthy connection, draining pending_out lets pull_h2_output pull new frames cleanly.
+        let mut healthy = H2Client::new();
+        let mut healthy_q = H2OutQueue::new();
+        assert_eq!(pull_h2_output(&mut healthy, &mut healthy_q), Ok(()));
+        assert!(healthy_q.flush_with(8, |chunk| chunk.len()) > 0);
+        assert!(healthy_q.is_empty());
+        assert_eq!(healthy.receive(&server_settings), Ok(()));
+        assert_eq!(healthy.receive(&ping_frame), Ok(()));
+        assert!(healthy.has_output());
+        assert_eq!(pull_h2_output(&mut healthy, &mut healthy_q), Ok(()));
+        assert!(!healthy_q.is_empty());
+    }
+
+    #[test]
+    fn h2_request_headers_attach_identity_defaults_and_preserve_caller_headers() {
+        let url = Url::parse("https://example.com/page").unwrap();
+        let bare = sex_fetch::Request::get("https://example.com/page");
+        let hdrs = HttpMux::build_request_headers(&bare, &url, Some("sid=42")).unwrap();
+
+        let find_all = |name: &str| -> Vec<&str> {
+            hdrs.iter()
+                .filter(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(find_all("user-agent"), alloc::vec![sex_fetch::USER_AGENT]);
+        assert_eq!(find_all("accept"), alloc::vec!["*/*"]);
+        assert_eq!(
+            find_all("accept-language"),
+            alloc::vec![sex_fetch::DEFAULT_ACCEPT_LANGUAGE]
+        );
+        assert_eq!(
+            find_all("accept-encoding"),
+            alloc::vec!["gzip, deflate, br, zstd"]
+        );
+        assert_eq!(find_all("cookie"), alloc::vec!["sid=42"]);
+        assert_eq!(find_all("sec-ch-ua-platform"), alloc::vec!["\"Linux\""]);
+        assert_eq!(find_all("sec-ch-ua-mobile"), alloc::vec!["?0"]);
+        assert_eq!(find_all("sec-ch-ua").len(), 1);
+        assert_eq!(find_all("sec-fetch-site"), alloc::vec!["none"]);
+        assert_eq!(find_all("sec-fetch-mode"), alloc::vec!["navigate"]);
+        assert_eq!(find_all("sec-fetch-dest"), alloc::vec!["document"]);
+
+        // Caller-supplied headers + IdentityProfile headers must not duplicate or mangle.
+        let custom = sex_fetch::Request {
+            method: "POST",
+            url: "https://example.com/api",
+            headers: &[
+                ("User-Agent", sex_fetch::USER_AGENT),
+                ("Accept", "application/json"),
+                ("Accept-Language", "en-US,en;q=0.9"),
+                ("Sec-CH-UA", "\"Chromium\";v=\"159\""),
+                ("Sec-CH-UA-Mobile", "?0"),
+                ("Sec-CH-UA-Platform", "\"Linux\""),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("Sec-Fetch-Mode", "cors"),
+                ("Sec-Fetch-Dest", "empty"),
+                ("Sec-GPC", "1"),
+                ("Origin", "https://example.com"),
+                ("Content-Type", "application/json"),
+                // Smuggling / forbidden headers must be stripped:
+                ("Host", "evil.example"),
+                ("Transfer-Encoding", "chunked"),
+                ("Content-Length", "999"),
+                ("Connection", "keep-alive"),
+                ("Accept-Encoding", "identity"),
+                ("Sec-Fetch-Evil", "1"),
+                ("Sec-CH-UA-Custom", "spoof"),
+            ],
+            body: b"{}",
+            trusted_origin: true,
+            referrer: Some("https://example.com/"),
+        };
+        let hdrs2 = HttpMux::build_request_headers(&custom, &url, None).unwrap();
+        let find2 = |name: &str| -> Vec<&str> {
+            hdrs2
+                .iter()
+                .filter(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(find2("user-agent"), alloc::vec![sex_fetch::USER_AGENT]);
+        assert_eq!(find2("accept"), alloc::vec!["application/json"]);
+        assert_eq!(find2("accept-language"), alloc::vec!["en-US,en;q=0.9"]);
+        assert_eq!(find2("accept-encoding"), alloc::vec!["gzip, deflate, br, zstd"]);
+        assert_eq!(find2("sec-ch-ua"), alloc::vec!["\"Chromium\";v=\"159\""]);
+        assert_eq!(find2("sec-fetch-site"), alloc::vec!["same-origin"]);
+        assert_eq!(find2("sec-fetch-mode"), alloc::vec!["cors"]);
+        assert_eq!(find2("sec-fetch-dest"), alloc::vec!["empty"]);
+        assert_eq!(find2("sec-gpc"), alloc::vec!["1"]);
+        assert_eq!(find2("origin"), alloc::vec!["https://example.com"]);
+        assert_eq!(find2("referer"), alloc::vec!["https://example.com/"]);
+        assert_eq!(find2("content-type"), alloc::vec!["application/json"]);
+        assert!(find2("host").is_empty());
+        assert!(find2("transfer-encoding").is_empty());
+        assert!(find2("content-length").is_empty());
+        assert!(find2("connection").is_empty());
+        assert!(find2("sec-fetch-evil").is_empty());
+        assert!(find2("sec-ch-ua-custom").is_empty());
+    }
+
+    #[test]
+    fn h2_request_headers_respect_native_sexos_and_reject_crlf() {
+        let sexos_url = Url::parse("https://sexos.org/").unwrap();
+        let req = sex_fetch::Request::get("https://sexos.org/");
+        let hdrs = HttpMux::build_request_headers(&req, &sexos_url, None).unwrap();
+        assert!(hdrs
+            .iter()
+            .any(|(k, v)| k == "user-agent" && v == sex_web::NATIVE_SEXOS_USER_AGENT));
+        assert!(!hdrs.iter().any(|(k, _)| k.starts_with("sec-ch-ua")));
+
+        let bad = sex_fetch::Request {
+            headers: &[("X-Test", "ok\r\nInjected: 1")],
+            ..sex_fetch::Request::get("https://sexos.org/")
+        };
+        assert_eq!(
+            HttpMux::build_request_headers(&bad, &sexos_url, None),
+            Err(net::Error::Address)
+        );
     }
 }

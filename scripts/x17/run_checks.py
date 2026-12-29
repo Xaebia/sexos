@@ -59,7 +59,7 @@ every receipt's image. A skipped lane (--skip-unattached, a failed dependency) o
 run never counts as a pass; release_ready is true only when every lane of the full suite
 passed. Exit 0 only when every selected lane passed (a dry run exits 0 and passes nothing).
 """
-import argparse, datetime, json, os, re, subprocess, sys, time
+import argparse, datetime, json, os, re, subprocess, sys, tempfile, time
 from pathlib import Path
 
 try:
@@ -110,6 +110,13 @@ class Tether:
         except (OSError, ValueError):
             return False
 
+    def link(self):
+        """The name of this connection's log; every new connection gets its own."""
+        try:
+            return json.loads((self.dir / 'state.json').read_text()).get('session')
+        except (OSError, ValueError):
+            return None
+
     def log(self):
         for name in ('current.log',):
             p = self.dir / name
@@ -142,13 +149,15 @@ def step_text(step):
     return json.dumps(step)
 
 
-def run_step(t, step, out, log_at):
+def run_step(t, step, out, log_at, sink=None):
     """Returns (ok, detail)."""
     if 'send' in step:
         code, reply = t.run('send', step['send'], '--wait', step.get('wait', 6), timeout=step.get('wait', 6) + 60)
         if code:
             return False, reply.strip()[-200:] or f'send exited {code}'
         body = '\n'.join(ln for ln in reply.splitlines() if not ln.startswith('remote> '))
+        if sink is not None:
+            sink.append(body)
         if re.search(r'remote:\s*unknown command', body):
             return False, 'remote: unknown command.'
         for rx in step.get('expect', []):
@@ -192,6 +201,60 @@ def run_step(t, step, out, log_at):
     return True, ''
 
 
+def run_budget_gate(budget_gate, transcript):
+    """Run scripts/perf/enforce_x17_budgets.py against captured check output (fail-closed)."""
+    if not isinstance(budget_gate, str) or not budget_gate.strip():
+        return False, f'budget_gate must be a non-empty path string, got {budget_gate!r}'
+    budgets_path = _resolve_repo_file(budget_gate.strip(), ROOT)
+    gate_script = ROOT / 'scripts' / 'perf' / 'enforce_x17_budgets.py'
+    if not gate_script.is_file():
+        return False, f'budget gate script not found: {gate_script}'
+    if not budgets_path.is_file():
+        return False, f'budget gate file not found: {budgets_path}'
+    with tempfile.TemporaryDirectory(prefix='sexos-x17-budget-') as tmp:
+        log_path = Path(tmp) / 'serial.log'
+        log_path.write_text(transcript, encoding='utf-8')
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(gate_script), '--budgets', str(budgets_path), '--serial-log', str(log_path), '--json'],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f'budget gate exec error: {exc}'
+    try:
+        payload = json.loads(proc.stdout)
+    except (ValueError, json.JSONDecodeError) as exc:
+        detail = (proc.stderr or proc.stdout).strip()[-200:] or str(exc)
+        return False, f'budget gate invalid JSON (exit {proc.returncode}): {detail}'
+    if not isinstance(payload, dict):
+        return False, f'budget gate JSON root must be an object (exit {proc.returncode})'
+    status = payload.get('status')
+    failures = payload.get('failures')
+    forbid_hits = payload.get('forbid_hits')
+    checked_count = payload.get('checked_count')
+    passed_count = payload.get('passed_count')
+    failed_count = payload.get('failed_count')
+    missing_count = payload.get('missing_count')
+    if (
+        proc.returncode == 0
+        and status == 'PASS'
+        and isinstance(failures, list) and not failures
+        and isinstance(forbid_hits, list) and not forbid_hits
+        and isinstance(checked_count, int) and not isinstance(checked_count, bool) and checked_count > 0
+        and isinstance(passed_count, int) and not isinstance(passed_count, bool)
+        and isinstance(failed_count, int) and not isinstance(failed_count, bool) and failed_count == 0
+        and isinstance(missing_count, int) and not isinstance(missing_count, bool) and missing_count == 0
+    ):
+        return True, f'x17 budget gate PASS ({passed_count} metrics within {budgets_path.name})'
+    if isinstance(failures, list) and failures:
+        return False, f'budget gate FAIL: {"; ".join(str(x) for x in failures[:3])}'
+    err = payload.get('error') or (proc.stderr.strip() if proc.stderr else '') or f'status={status}'
+    return False, f'budget gate FAIL (exit {proc.returncode}): {err}'
+
+
 def run_check(t, name, text, out):
     data = tomllib.loads(text)
     res = {'name': data.get('name', name), 'about': data.get('about', ''), 'proof': data.get('proof', ''),
@@ -200,12 +263,20 @@ def run_check(t, name, text, out):
         res.update(result='no tether', detail='the x17 is not connected')
         return res
     began, log_at = time.time(), t.log_size()
+    captured = []
     for i, step in enumerate(data.get('step', []), 1):
-        ok, detail = run_step(t, step, out, log_at)
+        ok, detail = run_step(t, step, out, log_at, sink=captured)
         res['steps'] = i
         if not ok:
             res.update(result='fail', detail=f'step {i} ({step_text(step)[:60]}): {detail}')
             break
+    if res['result'] == 'pass' and 'budget_gate' in data and not t.dry:
+        transcript = '\n'.join([t.log_since(log_at), *captured]) + '\n'
+        ok, detail = run_budget_gate(data['budget_gate'], transcript)
+        if ok:
+            res['detail'] = detail
+        else:
+            res.update(result='fail', detail=detail)
     res['seconds'] = round(time.time() - began, 1)
     return res
 
@@ -387,6 +458,12 @@ def load_suite(suite_path, repo_root=ROOT):
         check_text = check_path.read_text()
         check_data = tomllib.loads(check_text)
         _validate_check_steps(check_data, f'{check_path} (lane {lid})', require_send_expect=True)
+        if 'budget_gate' in check_data:
+            bg = check_data['budget_gate']
+            if not isinstance(bg, str) or not bg.strip():
+                raise ValueError(f'{where}: budget_gate must be a non-empty string, got {bg!r}')
+            if not _resolve_repo_file(bg.strip(), repo_root).is_file():
+                raise ValueError(f'{where}: budget_gate file not found: {bg}')
         assertions = _validate_str_list(raw.get('assertions', []), 'assertions', where, allow_empty=False)
         if any(a not in VALID_ASSERTIONS for a in assertions):
             raise ValueError(f'{where} has invalid assertions {assertions!r}')
