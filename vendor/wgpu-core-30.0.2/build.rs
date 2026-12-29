@@ -11,7 +11,7 @@ fn main() {
         dx12: { all(target_os = "windows", feature = "dx12") },
         webgl: { all(target_arch = "wasm32", not(target_os = "emscripten"), feature = "webgl") },
         gles: { any(
-            all(windows_linux_android, feature = "gles"), // Regular GLES
+            all(windows_linux_android, not(target_os = "hermit"), feature = "gles"), // Regular GLES (not on SexOS: no GL there)
             all(webgl), // WebGL
             all(target_os = "emscripten", feature = "gles"), // Emscripten GLES
             all(target_vendor = "apple", feature = "angle") // ANGLE on Apple

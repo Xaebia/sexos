@@ -622,7 +622,7 @@ impl Blake3CasIndex {
     pub fn verify_bytes_against_uri(expected_uri: &str, payload: &[u8]) -> Result<Blake3Digest, CasError> {
         let expected = Blake3Digest::parse_uri(expected_uri)?;
         let actual = blake3(payload);
-        if actual != expected {
+        if !crate::ct_eq_32(&actual.0, &expected.0) {
             return Err(CasError::DigestMismatch { expected, actual });
         }
         Ok(expected)
@@ -755,7 +755,7 @@ impl Blake3CasIndex {
             blake3(&rec.payload)
         };
         self.integrity_checks = self.integrity_checks.saturating_add(1);
-        if actual != *digest {
+        if !crate::ct_eq_32(&actual.0, &digest.0) {
             self.integrity_failures = self.integrity_failures.saturating_add(1);
             return Err(CasError::DigestMismatch {
                 expected: *digest,
@@ -841,7 +841,7 @@ impl Blake3CasIndex {
             blake3(&rec.payload)
         };
         self.integrity_checks = self.integrity_checks.saturating_add(1);
-        if actual != *digest {
+        if !crate::ct_eq_32(&actual.0, &digest.0) {
             self.integrity_failures = self.integrity_failures.saturating_add(1);
             return Err(CasError::DigestMismatch {
                 expected: *digest,
@@ -864,7 +864,7 @@ impl Blake3CasIndex {
             report.checked_objects += 1;
             self.integrity_checks = self.integrity_checks.saturating_add(1);
             let actual = blake3(&rec.payload);
-            if actual == expected {
+            if crate::ct_eq_32(&actual.0, &expected.0) {
                 report.verified_bytes = report.verified_bytes.saturating_add(rec.meta.size_bytes);
             } else {
                 self.integrity_failures = self.integrity_failures.saturating_add(1);

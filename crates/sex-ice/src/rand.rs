@@ -11,7 +11,7 @@ impl Rng {
     pub fn new(seed: [u8; 32]) -> Self { Rng { key: seed, counter: 0 } }
     pub fn fill(&mut self, out: &mut [u8]) {
         for chunk in out.chunks_mut(20) {
-            self.counter += 1;
+            self.counter = self.counter.wrapping_add(1);
             let b = hmac_sha1(&self.key, &[&self.counter.to_be_bytes()]);
             chunk.copy_from_slice(&b[..chunk.len()]);
         }

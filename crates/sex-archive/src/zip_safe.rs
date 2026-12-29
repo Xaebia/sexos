@@ -363,6 +363,7 @@ pub struct ZipReader<'a> {
     data: &'a [u8],
     policy: ZipPolicy,
     entries: Vec<ZipEntry>,
+    cd_flags: Vec<u16>,
 }
 
 impl<'a> ZipReader<'a> {
@@ -395,11 +396,12 @@ impl<'a> ZipReader<'a> {
         }
 
         let mut entries = Vec::with_capacity(entry_count.min(1024));
+        let mut cd_flags = Vec::with_capacity(entry_count.min(1024));
         let mut pos = cd_offset;
         let mut total_uncompressed: u64 = 0;
 
         for _ in 0..entry_count {
-            if pos + 46 > cd_end {
+            if pos.checked_add(46).map_or(true, |end| end > cd_end) {
                 return Err(ZipError::UnexpectedEof);
             }
             if data[pos..pos + 4] != SIG_CDH {
@@ -407,6 +409,10 @@ impl<'a> ZipReader<'a> {
             }
 
             let version_made_by = read_u16(data, pos + 4)?;
+            let flags = read_u16(data, pos + 8)?;
+            if flags & 1 != 0 {
+                return Err(ZipError::InvalidArchive("encrypted zip entry not supported"));
+            }
             let method_id = read_u16(data, pos + 10)?;
             let crc32 = read_u32(data, pos + 16)?;
             let compressed_size = read_u32(data, pos + 20)? as u64;
@@ -416,6 +422,12 @@ impl<'a> ZipReader<'a> {
             let comment_len = read_u16(data, pos + 32)? as usize;
             let external_attrs = read_u32(data, pos + 38)?;
             let local_header_offset = read_u32(data, pos + 42)? as u64;
+            if compressed_size == 0xFFFF_FFFF
+                || uncompressed_size == 0xFFFF_FFFF
+                || local_header_offset == 0xFFFF_FFFF
+            {
+                return Err(ZipError::InvalidArchive("zip64 not supported"));
+            }
 
             let name_start = pos + 46;
             let name_end = name_start
@@ -484,6 +496,7 @@ impl<'a> ZipReader<'a> {
                 external_attrs,
                 local_header_offset,
             });
+            cd_flags.push(flags);
 
             pos = next_pos;
         }
@@ -492,6 +505,7 @@ impl<'a> ZipReader<'a> {
             data,
             policy,
             entries,
+            cd_flags,
         })
     }
 
@@ -511,19 +525,45 @@ impl<'a> ZipReader<'a> {
 
         let lfh = usize::try_from(entry.local_header_offset)
             .map_err(|_| ZipError::InvalidArchive("local header offset overflow"))?;
-        if lfh + 30 > self.data.len() {
+        if lfh.checked_add(30).map_or(true, |end| end > self.data.len()) {
             return Err(ZipError::UnexpectedEof);
         }
         if self.data[lfh..lfh + 4] != SIG_LFH {
             return Err(ZipError::InvalidArchive("bad local file header signature"));
         }
 
+        let local_flags = read_u16(self.data, lfh + 6)?;
+        if local_flags & 1 != 0 {
+            return Err(ZipError::InvalidArchive("encrypted zip entry not supported"));
+        }
+        let cd_flag = self.cd_flags.get(index).copied().unwrap_or(0);
+        if (local_flags & 0x08 != 0) && (cd_flag & 0x08 == 0) {
+            return Err(ZipError::InvalidArchive("local header data-descriptor flag mismatch"));
+        }
+        let local_method = read_u16(self.data, lfh + 8)?;
+        if local_method != entry.compression.method_id() {
+            return Err(ZipError::InvalidArchive("local header method mismatch"));
+        }
+        if local_flags & 0x08 == 0 {
+            let local_crc = read_u32(self.data, lfh + 14)?;
+            let local_csize = read_u32(self.data, lfh + 18)? as u64;
+            let local_usize = read_u32(self.data, lfh + 22)? as u64;
+            if local_crc != entry.crc32
+                || local_csize != entry.compressed_size
+                || local_usize != entry.uncompressed_size
+            {
+                return Err(ZipError::InvalidArchive("local header metadata mismatch"));
+            }
+        }
+
         let local_name_len = read_u16(self.data, lfh + 26)? as usize;
         let local_extra_len = read_u16(self.data, lfh + 28)? as usize;
-        let data_start = lfh
-            .checked_add(30)
-            .and_then(|v| v.checked_add(local_name_len))
-            .and_then(|v| v.checked_add(local_extra_len))
+        let local_name_start = lfh.checked_add(30).ok_or(ZipError::UnexpectedEof)?;
+        let local_name_end = local_name_start
+            .checked_add(local_name_len)
+            .ok_or(ZipError::UnexpectedEof)?;
+        let data_start = local_name_end
+            .checked_add(local_extra_len)
             .ok_or(ZipError::UnexpectedEof)?;
         let csize = usize::try_from(entry.compressed_size)
             .map_err(|_| ZipError::InvalidArchive("compressed size overflow"))?;
@@ -534,9 +574,25 @@ impl<'a> ZipReader<'a> {
             return Err(ZipError::UnexpectedEof);
         }
 
+        let local_raw_name = core::str::from_utf8(&self.data[local_name_start..local_name_end])
+            .map_err(|_| ZipError::InvalidArchive("non-UTF-8 local zip filename"))?;
+        let local_to_check = if entry.is_dir {
+            local_raw_name.trim_end_matches('/')
+        } else {
+            local_raw_name
+        };
+        let local_safe = validate_safe_archive_path(local_to_check)
+            .map_err(|_| ZipError::UnsafePath(local_raw_name.to_string()))?;
+        if local_safe != entry.path {
+            return Err(ZipError::InvalidArchive("local header filename mismatch"));
+        }
+
         let payload = &self.data[data_start..data_end];
         let out = match entry.compression {
             ZipCompression::Stored => {
+                if payload.len() as u64 != entry.uncompressed_size {
+                    return Err(ZipError::InvalidArchive("stored size mismatch"));
+                }
                 if payload.len() as u64 > self.policy.max_entry_bytes {
                     return Err(ZipError::BombEntryTooLarge {
                         limit: self.policy.max_entry_bytes,
@@ -563,6 +619,9 @@ impl<'a> ZipReader<'a> {
 
         // Re-validate actual decompressed size and ratio (defends against lying headers).
         let actual_len = out.len() as u64;
+        if actual_len != entry.uncompressed_size {
+            return Err(ZipError::InvalidArchive("uncompressed size mismatch"));
+        }
         if actual_len > self.policy.max_entry_bytes {
             return Err(ZipError::BombEntryTooLarge {
                 limit: self.policy.max_entry_bytes,

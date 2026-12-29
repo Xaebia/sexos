@@ -28,9 +28,9 @@ impl GammaLut {
         if size == 1 {
             channel.push(u16::MAX);
         } else if size > 1 {
-            let denom = (size - 1) as u32;
+            let denom = (size - 1) as u128;
             for i in 0..size {
-                let val = ((i as u32 * u16::MAX as u32) + denom / 2) / denom;
+                let val = ((i as u128 * u16::MAX as u128) + denom / 2) / denom;
                 channel.push(val as u16);
             }
         }
@@ -239,6 +239,7 @@ pub enum ModesetError {
     MultiplePrimaryPlanes { crtc_id: u32 },
     PlaneOnInactiveCrtc { plane_id: u32, crtc_id: u32 },
     PlaneCrtcIncompatible { plane_id: u32, crtc_id: u32 },
+    PlaneKindMismatch { plane_id: u32, expected: PlaneKind, got: PlaneKind },
     PlaneFormatUnsupported { plane_id: u32, format: Format },
     PlaneSourceOutOfBounds { plane_id: u32 },
     PlaneDestOutOfBounds { plane_id: u32, crtc_id: u32 },
@@ -321,6 +322,7 @@ impl ModesetPlanner {
     /// Validates an [`AtomicCommit`] against hardware caps and current state
     /// without mutating `self`.
     pub fn validate(&self, commit: &AtomicCommit) -> Result<ValidationPlan, ModesetError> {
+        let crtc_limit = self.caps.crtc_count.min(32).min(self.crtcs.len() as u32);
         let mut next_crtcs = self.crtcs.clone();
         let mut next_planes = self.planes.clone();
         let mut next_connectors = self.connectors.clone();
@@ -328,7 +330,7 @@ impl ModesetPlanner {
         // 1. Apply proposed CRTC updates (detect duplicates and unknown IDs).
         let mut seen_crtcs: Vec<u32> = Vec::new();
         for c in &commit.crtcs {
-            if c.id >= self.caps.crtc_count {
+            if c.id >= crtc_limit {
                 return Err(ModesetError::UnknownCrtc(c.id));
             }
             if seen_crtcs.contains(&c.id) {
@@ -362,6 +364,16 @@ impl ModesetPlanner {
                 return Err(ModesetError::DuplicatePlane(p.id));
             }
             seen_planes.push(p.id);
+            let Some(caps) = self.caps.planes.iter().find(|pc| pc.id == p.id) else {
+                return Err(ModesetError::UnknownPlane(p.id));
+            };
+            if p.kind != caps.kind {
+                return Err(ModesetError::PlaneKindMismatch {
+                    plane_id: p.id,
+                    expected: caps.kind,
+                    got: p.kind,
+                });
+            }
             let Some(slot) = next_planes.iter_mut().find(|ep| ep.id == p.id) else {
                 return Err(ModesetError::UnknownPlane(p.id));
             };
@@ -370,7 +382,7 @@ impl ModesetPlanner {
 
         // 4. Determine which CRTCs require a modeset.
         let mut modeset_crtcs = 0u32;
-        for c_id in 0..self.caps.crtc_count {
+        for c_id in 0..crtc_limit {
             let old = &self.crtcs[c_id as usize];
             let new = &next_crtcs[c_id as usize];
             let routing_changed =
@@ -388,7 +400,7 @@ impl ModesetPlanner {
         // 5. Validate connector bindings and CRTC routing.
         for conn in &next_connectors {
             if let Some(c_id) = conn.crtc_id {
-                if c_id >= self.caps.crtc_count {
+                if c_id >= crtc_limit {
                     return Err(ModesetError::UnknownCrtc(c_id));
                 }
                 if (conn.possible_crtcs & (1u32 << c_id)) == 0 {
@@ -404,8 +416,8 @@ impl ModesetPlanner {
         }
 
         // 6. Validate each CRTC's mode, gamma LUT, pixel clock, and VRR compatibility.
-        let mut total_pixel_clock_khz = 0u32;
-        for crtc in &next_crtcs {
+        let mut total_pixel_clock_khz_u64 = 0u64;
+        for crtc in next_crtcs.iter().take(crtc_limit as usize) {
             if let Some(ref lut) = crtc.gamma_lut {
                 let len = lut.len();
                 if len == 0
@@ -457,8 +469,9 @@ impl ModesetPlanner {
                             connector_id: conn.connector_id,
                         });
                     };
-                    let hz = mode.refresh_hz() as u16;
-                    if !vrr.contains(hz) {
+                    let hz_u32 = mode.refresh_hz();
+                    let hz = hz_u32.min(u16::MAX as u32) as u16;
+                    if hz_u32 > u16::MAX as u32 || !vrr.contains(hz) {
                         return Err(ModesetError::VrrRateOutOfRange {
                             crtc_id: crtc.id,
                             mode_hz: hz,
@@ -473,11 +486,12 @@ impl ModesetPlanner {
                 return Err(ModesetError::CrtcWithoutConnector(crtc.id));
             }
 
-            total_pixel_clock_khz = total_pixel_clock_khz.saturating_add(mode.clock_khz);
+            total_pixel_clock_khz_u64 = total_pixel_clock_khz_u64.saturating_add(mode.clock_khz as u64);
         }
 
+        let total_pixel_clock_khz = total_pixel_clock_khz_u64.min(u32::MAX as u64) as u32;
         if self.caps.max_total_pixel_clock_khz > 0
-            && total_pixel_clock_khz > self.caps.max_total_pixel_clock_khz
+            && total_pixel_clock_khz_u64 > self.caps.max_total_pixel_clock_khz as u64
         {
             return Err(ModesetError::AggregateBandwidthExceeded {
                 required_khz: total_pixel_clock_khz,
@@ -485,15 +499,17 @@ impl ModesetPlanner {
             });
         }
 
-        // 7. Validate all enabled planes: CRTC compatibility, format, bounds, scaling, Z-order.
+        // 7. Validate all planes: CRTC handles, compatibility, format, bounds, scaling, Z-order.
         for plane in &next_planes {
+            if let Some(c_id) = plane.crtc_id {
+                if c_id >= crtc_limit {
+                    return Err(ModesetError::UnknownCrtc(c_id));
+                }
+            }
             if !plane.is_enabled() {
                 continue;
             }
             let c_id = plane.crtc_id.unwrap();
-            if c_id >= self.caps.crtc_count {
-                return Err(ModesetError::UnknownCrtc(c_id));
-            }
             let crtc = &next_crtcs[c_id as usize];
             if !crtc.active {
                 return Err(ModesetError::PlaneOnInactiveCrtc {
@@ -510,6 +526,13 @@ impl ModesetPlanner {
                 .find(|pc| pc.id == plane.id)
                 .ok_or(ModesetError::UnknownPlane(plane.id))?;
 
+            if plane.kind != caps.kind {
+                return Err(ModesetError::PlaneKindMismatch {
+                    plane_id: plane.id,
+                    expected: caps.kind,
+                    got: plane.kind,
+                });
+            }
             if (caps.possible_crtcs & (1u32 << c_id)) == 0 {
                 return Err(ModesetError::PlaneCrtcIncompatible {
                     plane_id: plane.id,
@@ -544,7 +567,7 @@ impl ModesetPlanner {
             }
 
             let screen = Rect::new(0, 0, mode.hdisplay as u32, mode.vdisplay as u32);
-            let dst_ok = match plane.kind {
+            let dst_ok = match caps.kind {
                 PlaneKind::Cursor => screen.intersects(&plane.dst),
                 PlaneKind::Primary | PlaneKind::Overlay => screen.contains(&plane.dst),
             };
@@ -566,7 +589,7 @@ impl ModesetPlanner {
         }
 
         // 8. Per-CRTC primary plane uniqueness and Z-order consistency.
-        for crtc in next_crtcs.iter().filter(|c| c.active) {
+        for crtc in next_crtcs.iter().take(crtc_limit as usize).filter(|c| c.active) {
             let active_planes: Vec<&PlaneState> = next_planes
                 .iter()
                 .filter(|p| p.is_enabled() && p.crtc_id == Some(crtc.id))

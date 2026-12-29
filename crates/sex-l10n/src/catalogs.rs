@@ -27,6 +27,7 @@ pub const SYSTEM: &[(&str, &str)] = &[
     ("zh-Hant-TW", include_str!("../catalogs/zh-Hant-TW.ftl")),
     ("ko", include_str!("../catalogs/ko.ftl")),
     ("uk", include_str!("../catalogs/uk.ftl")),
+    ("ar", include_str!("../catalogs/ar.ftl")),
 ];
 
 /// The file of language `tag` (exact tag; `sh-Cyrl` has none).

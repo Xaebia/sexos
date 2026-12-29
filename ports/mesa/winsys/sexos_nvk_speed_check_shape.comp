@@ -1,0 +1,43 @@
+#version 450
+// FP32 FMA throughput in several shapes, with a record of where each group ran.
+// Compiled three times: BODY=0 fma(a, m, c), two constants;
+// BODY=1 fma(a, m, a), one register read; BODY=2 as 0 with a 4 times longer loop body.
+// Thread 0 of every group records the SM's cycle counter before and after its
+// loop, its SM and its warp. (NVK reads the same counter for both scopes of
+// VK_KHR_shader_clock, so a rate needs the GPU timestamps as the other clock.)
+#extension GL_ARB_shader_clock : require
+#extension GL_NV_shader_sm_builtins : require
+layout(local_size_x_id = 0) in;
+layout(push_constant) uniform P { uint iters; float seed; } p;
+layout(set = 0, binding = 0, std430) buffer Out { float v[]; } o;
+layout(set = 0, binding = 1, std430) buffer Rec { uvec4 r[]; } k;
+#if BODY == 1
+#define F(a) a = fma(a, m, a);
+#else
+#define F(a) a = fma(a, m, c);
+#endif
+#define STEP F(a0) F(a1) F(a2) F(a3) F(a4) F(a5) F(a6) F(a7)
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint c0 = clock2x32ARB().x;
+    float a0 = float(id) * 1e-7 + p.seed;
+    float a1 = a0 + 1.0, a2 = a0 + 2.0, a3 = a0 + 3.0;
+    float a4 = a0 + 4.0, a5 = a0 + 5.0, a6 = a0 + 6.0, a7 = a0 + 7.0;
+#if BODY == 1
+    const float m = 1e-7;
+#else
+    const float m = 0.9999999;
+#endif
+    const float c = 1e-7;
+    for (uint i = 0u; i < p.iters; i++) {
+        STEP STEP STEP STEP
+#if BODY == 2
+        STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP STEP
+#endif
+    }
+    float sum = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+    uint c1 = clock2x32ARB().x;
+    o.v[id] = sum;
+    if (gl_LocalInvocationIndex == 0u)
+        k.r[gl_WorkGroupID.x] = uvec4(c0, c1, gl_SMIDNV, gl_WarpIDNV);
+}

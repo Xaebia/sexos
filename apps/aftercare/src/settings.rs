@@ -12,8 +12,108 @@
 //! Times are UTC: SexOS has no time zone setting yet. `schedule=off` turns the daily
 //! backup off.
 use aftercare_core::KeepPolicy;
+use sha2::{Digest, Sha256};
 
 pub const FILE: &str = "aftercare.conf";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteKind {
+    Sftp,
+    WebDav { tls: bool },
+}
+
+/// Parsed Zima / remote backup destination (`sftp://user@host[:port]/path`,
+/// `dav://user@host[:port]/path`, `davs://user@host[:port]/path`).
+/// Passwords are never permitted in the URL — credentials live only in Leeloo Keychain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteDest {
+    pub kind: RemoteKind,
+    pub user: String,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl RemoteDest {
+    pub fn parse(dest: &str) -> Option<Self> {
+        let (kind, default_port, rest) = if let Some(r) = dest.strip_prefix("sftp://") {
+            (RemoteKind::Sftp, 22, r)
+        } else if let Some(r) = dest.strip_prefix("davs://") {
+            (RemoteKind::WebDav { tls: true }, 443, r)
+        } else if let Some(r) = dest.strip_prefix("dav://") {
+            (RemoteKind::WebDav { tls: false }, 80, r)
+        } else {
+            return None;
+        };
+        let (auth_host, raw_path) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        let (user, host_port) = match auth_host.split_once('@') {
+            Some((u, hp)) => {
+                // Refuse embedded passwords (`user:pass@host`) in config/URLs.
+                if u.is_empty() || u.contains(':') {
+                    return None;
+                }
+                (u.to_string(), hp)
+            }
+            None => (String::new(), auth_host),
+        };
+        if matches!(kind, RemoteKind::Sftp) && user.is_empty() {
+            return None;
+        }
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) if !h.is_empty() => {
+                let port: u16 = p.parse().ok()?;
+                if port == 0 {
+                    return None;
+                }
+                (h.to_string(), port)
+            }
+            _ => (host_port.to_string(), default_port),
+        };
+        if host.is_empty() || host.contains([' ', '\t', '\r', '\n']) {
+            return None;
+        }
+        let path = if matches!(kind, RemoteKind::Sftp) {
+            raw_path.trim_start_matches('/').to_string()
+        } else if raw_path.is_empty() {
+            "/".to_string()
+        } else {
+            raw_path.to_string()
+        };
+        Some(Self {
+            kind,
+            user,
+            host,
+            port,
+            path,
+        })
+    }
+
+    pub fn is_remote(dest: &str) -> bool {
+        dest.starts_with("sftp://") || dest.starts_with("dav://") || dest.starts_with("davs://")
+    }
+}
+
+fn short_tag(dest: &str) -> String {
+    let digest = Sha256::digest(dest.as_bytes());
+    let mut s = String::with_capacity(24);
+    for b in &digest[..12] {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Deterministic Leeloo Keychain entry name (`<= 64` bytes) for a repository's encryption passphrase.
+pub fn repo_keychain_entry(dest: &str) -> String {
+    format!("aftercare.repo.{}", short_tag(dest))
+}
+
+/// Deterministic Leeloo Keychain entry name (`<= 64` bytes) for a remote destination's login secret.
+pub fn remote_keychain_entry(dest: &str) -> String {
+    format!("aftercare.remote.{}", short_tag(dest))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -223,5 +323,25 @@ mod tests {
         assert_eq!(bytes(999), "999 B");
         assert_eq!(bytes(3_400), "3.4 KB");
         assert_eq!(bytes(5_000_000), "5.0 MB");
+    }
+
+    #[test]
+    fn remote_destinations_and_keychain_entries() {
+        let sftp = RemoteDest::parse("sftp://zima@192.168.1.50:2222/backups/home").unwrap();
+        assert_eq!(sftp.kind, RemoteKind::Sftp);
+        assert_eq!((sftp.user.as_str(), sftp.host.as_str(), sftp.port, sftp.path.as_str()), ("zima", "192.168.1.50", 2222, "backups/home"));
+
+        let dav = RemoteDest::parse("davs://alice@zima.local/dav/aftercare").unwrap();
+        assert_eq!(dav.kind, RemoteKind::WebDav { tls: true });
+        assert_eq!((dav.user.as_str(), dav.host.as_str(), dav.port, dav.path.as_str()), ("alice", "zima.local", 443, "/dav/aftercare"));
+
+        // Refuse inline passwords in URLs (secrets belong only in Leeloo Keychain).
+        assert!(RemoteDest::parse("sftp://zima:secret@192.168.1.50/backups").is_none());
+        assert!(RemoteDest::parse("dav://alice:secret@zima.local/dav").is_none());
+
+        let k1 = repo_keychain_entry("@/mnt/backup");
+        let k2 = remote_keychain_entry("sftp://zima@zima.local/backups");
+        assert!(k1.starts_with("aftercare.repo.") && k1.len() <= 64);
+        assert!(k2.starts_with("aftercare.remote.") && k2.len() <= 64);
     }
 }

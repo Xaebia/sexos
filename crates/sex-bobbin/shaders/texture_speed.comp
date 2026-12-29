@@ -1,0 +1,23 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// How many texture samples a second, from random places and little else.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D from;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uint sums[]; };
+layout(push_constant) uniform Push { uint side, count; };
+
+uint random(inout uint seed) {
+    seed = seed * 747796405u + 2891336453u;
+    uint w = (seed >> ((seed >> 28) + 4u) ^ seed) * 277803737u;
+    return w >> 22 ^ w;
+}
+
+void main() {
+    uint at = gl_GlobalInvocationID.y * side + gl_GlobalInvocationID.x, seed = at;
+    vec4 sum = vec4(0.0);
+    for (uint k = 0u; k < count; k++) {
+        uint r = random(seed);
+        sum += textureLod(from, (vec2(r & 0xffffu, r >> 16) + 0.5) / 65536.0, 0.0);
+    }
+    sums[at] = packUnorm4x8(sum / float(count));
+}

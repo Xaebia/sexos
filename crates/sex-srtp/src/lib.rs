@@ -85,7 +85,20 @@ pub enum Error {
     Replay,
     /// Master key or salt of the wrong length.
     KeyLength,
+    /// Packet index space exhausted (or would underflow ROC 0).
+    IndexExhausted,
+    /// Context already tracks the maximum number of distinct SSRCs.
+    StreamLimit,
 }
+
+/// Upper bound on distinct SSRCs tracked by a single `Context`.
+/// Caps memory even under authenticated SSRC flooding while leaving ample headroom for WebRTC.
+const MAX_STREAMS: usize = 1024;
+/// Highest legal 31-bit SRTCP packet index (RFC 3711 §3.4).
+const MAX_SRTCP_INDEX: u32 = 0x7fff_ffff;
+/// Max encrypted payload bytes under AES-CM so the 16-bit block counter in `iv[14..16]`
+/// (`2^16 * 16 = 1 MiB`) never carries into `iv[13]` (RFC 3711 §4.1.1).
+const MAX_CM_PAYLOAD: usize = 1 << 20;
 
 /// A 64-packet sliding window over a stream's packet index.
 #[derive(Clone, Copy, Debug, Default)]
@@ -123,65 +136,94 @@ impl ReplayWindow {
     }
 }
 
+/// Profile-specific cipher and authentication state (invalid states unrepresentable).
+enum Mode {
+    Gcm(Aes128Gcm),
+    Cm { aes: Aes128, auth: Hmac<Sha1> },
+}
+
 /// Session keys for one of SRTP or SRTCP.
 struct Keys {
-    aes: Aes128,
-    gcm: Option<Aes128Gcm>,
+    mode: Mode,
     salt: [u8; 14],
-    auth: Option<Hmac<Sha1>>,
 }
 
 /// AES-CM keystream XOR (RFC 3711 4.1.1): counter block is IV, incremented as one 128-bit
-/// big-endian number.
+/// big-endian number. Batched 4 blocks at a time so fixslice64 fills all parallel lanes.
 fn aes_cm(aes: &Aes128, iv: [u8; 16], data: &mut [u8]) {
     let mut ctr = u128::from_be_bytes(iv);
-    for chunk in data.chunks_mut(16) {
-        let mut b = Block::from(ctr.to_be_bytes());
-        aes.encrypt_block(&mut b);
-        for (d, k) in chunk.iter_mut().zip(b.iter()) {
-            *d ^= k;
+    let mut blocks = [Block::default(); 4];
+    let mut chunks = data.chunks_exact_mut(64);
+    for chunk in &mut chunks {
+        for b in &mut blocks {
+            *b = Block::from(ctr.to_be_bytes());
+            ctr = ctr.wrapping_add(1);
         }
-        ctr = ctr.wrapping_add(1);
+        aes.encrypt_blocks(&mut blocks);
+        for (dst, ks) in chunk.chunks_exact_mut(16).zip(&blocks) {
+            for (d, k) in dst.iter_mut().zip(ks.iter()) {
+                *d ^= k;
+            }
+        }
+    }
+    let rem = chunks.into_remainder();
+    if !rem.is_empty() {
+        let n = rem.len().div_ceil(16);
+        for b in &mut blocks[..n] {
+            *b = Block::from(ctr.to_be_bytes());
+            ctr = ctr.wrapping_add(1);
+        }
+        aes.encrypt_blocks(&mut blocks[..n]);
+        for (dst, ks) in rem.chunks_mut(16).zip(&blocks[..n]) {
+            for (d, k) in dst.iter_mut().zip(ks.iter()) {
+                *d ^= k;
+            }
+        }
     }
 }
 
 /// The RFC 3711 4.3 key derivation with the AES-CM PRF and key_derivation_rate 0. A 12-byte
 /// (GCM) master salt is padded with zeros at the end, as RFC 7714 and libsrtp do.
-fn derive(master_key: &[u8; 16], salt: &[u8; 14], label: u8, out: &mut [u8]) {
-    let aes = Aes128::new(master_key.into());
+fn derive(kdf: &Aes128, salt: &[u8; 14], label: u8, out: &mut [u8]) {
     let mut iv = [0u8; 16];
     iv[..14].copy_from_slice(salt);
     iv[7] ^= label;
     out.fill(0);
-    aes_cm(&aes, iv, out);
+    aes_cm(kdf, iv, out);
+}
+
+#[inline]
+fn mac_rtp(auth: &Hmac<Sha1>, pkt: &[u8], roc: u32) -> [u8; 20] {
+    let mut m = auth.clone();
+    m.update(pkt);
+    m.update(&roc.to_be_bytes());
+    m.finalize().into_bytes().into()
+}
+
+#[inline]
+fn mac_rtcp(auth: &Hmac<Sha1>, pkt_and_word: &[u8]) -> [u8; 20] {
+    let mut m = auth.clone();
+    m.update(pkt_and_word);
+    m.finalize().into_bytes().into()
 }
 
 impl Keys {
-    fn new(profile: Profile, mk: &[u8; 16], ms: &[u8; 14], base: u8) -> Keys {
+    fn new(profile: Profile, kdf: &Aes128, ms: &[u8; 14], base: u8) -> Keys {
         let mut k = [0u8; 16];
-        derive(mk, ms, base, &mut k);
+        derive(kdf, ms, base, &mut k);
         let mut salt = [0u8; 14];
-        derive(mk, ms, base + 2, &mut salt[..profile.salt_len()]);
-        let auth = if profile.gcm() {
-            None
+        derive(kdf, ms, base + 2, &mut salt[..profile.salt_len()]);
+        let mode = if profile.gcm() {
+            Mode::Gcm(<Aes128Gcm as AeadKeyInit>::new((&k).into()))
         } else {
             let mut a = [0u8; 20];
-            derive(mk, ms, base + 1, &mut a);
-            Some(<Hmac<Sha1> as Mac>::new_from_slice(&a).unwrap())
+            derive(kdf, ms, base + 1, &mut a);
+            Mode::Cm {
+                aes: Aes128::new((&k).into()),
+                auth: <Hmac<Sha1> as Mac>::new_from_slice(&a).expect("HMAC-SHA1 accepts 20-byte key"),
+            }
         };
-        Keys {
-            aes: Aes128::new((&k).into()),
-            gcm: profile.gcm().then(|| <Aes128Gcm as AeadKeyInit>::new((&k).into())),
-            salt,
-            auth,
-        }
-    }
-    fn mac(&self, parts: &[&[u8]]) -> [u8; 20] {
-        let mut m = self.auth.clone().unwrap();
-        for p in parts {
-            m.update(p);
-        }
-        m.finalize().into_bytes().into()
+        Keys { mode, salt }
     }
 }
 
@@ -198,21 +240,22 @@ struct Stream {
 
 impl Stream {
     /// RFC 3711 Appendix A: the ROC this sequence number most likely belongs to.
-    fn guess(&self, seq: u16) -> u32 {
+    /// Returns `None` if guessing would underflow ROC 0 or overflow `u32::MAX`.
+    fn guess(&self, seq: u16) -> Option<u32> {
         if !self.started {
-            return self.roc;
+            return Some(self.roc);
         }
         let (s_l, seq) = (self.s_l as i32, seq as i32);
         if s_l < 32768 {
             if seq - s_l > 32768 {
-                self.roc.wrapping_sub(1)
+                self.roc.checked_sub(1)
             } else {
-                self.roc
+                Some(self.roc)
             }
         } else if s_l - 32768 > seq {
-            self.roc.wrapping_add(1)
+            self.roc.checked_add(1)
         } else {
-            self.roc
+            Some(self.roc)
         }
     }
     fn update(&mut self, roc: u32, seq: u16) {
@@ -267,10 +310,11 @@ impl Context {
         mk.copy_from_slice(master_key);
         let mut ms = [0u8; 14];
         ms[..master_salt.len()].copy_from_slice(master_salt);
+        let kdf = Aes128::new((&mk).into());
         Ok(Context {
             profile,
-            rtp: Keys::new(profile, &mk, &ms, 0),
-            rtcp: Keys::new(profile, &mk, &ms, 3),
+            rtp: Keys::new(profile, &kdf, &ms, 0),
+            rtcp: Keys::new(profile, &kdf, &ms, 3),
             streams: BTreeMap::new(),
             first_srtcp_index: 0,
         })
@@ -285,15 +329,29 @@ impl Context {
         self.streams.get(&ssrc).map(|s| s.roc)
     }
 
-    /// Start a stream at a known ROC (from signalling, or to resume).
+    /// Start a stream at a known ROC (for trusted local signalling or session resume).
+    ///
+    /// Bypasses `MAX_STREAMS` because it is driven by local signalling rather than untrusted
+    /// packets; preserves `self.first_srtcp_index` when creating a new stream entry.
     pub fn set_roc(&mut self, ssrc: u32, roc: u32) {
-        let s = self.streams.entry(ssrc).or_default();
+        let first = self.first_srtcp_index;
+        let s = self
+            .streams
+            .entry(ssrc)
+            .or_insert_with(|| Stream { rtcp_next: first, ..Stream::default() });
         s.roc = roc;
     }
 
-    fn stream(&mut self, ssrc: u32) -> &mut Stream {
-        let first = self.first_srtcp_index;
-        self.streams.entry(ssrc).or_insert_with(|| Stream { rtcp_next: first, ..Stream::default() })
+    /// Read stream state without inserting into `self.streams`; rejects new SSRCs once
+    /// `MAX_STREAMS` is reached. Callers must only insert after packet validation/auth succeeds.
+    fn lookup_stream(&self, ssrc: u32) -> Result<Stream, Error> {
+        if let Some(&s) = self.streams.get(&ssrc) {
+            return Ok(s);
+        }
+        if self.streams.len() >= MAX_STREAMS {
+            return Err(Error::StreamLimit);
+        }
+        Ok(Stream { rtcp_next: self.first_srtcp_index, ..Stream::default() })
     }
 
     fn gcm_rtp_iv(k: &Keys, ssrc: u32, roc: u32, seq: u16) -> [u8; 12] {
@@ -319,29 +377,41 @@ impl Context {
         iv
     }
 
-    /// Protect one RTP packet.
+    /// Protect one RTP packet. Rejects duplicate or >63-packet-stale `(ssrc, roc, seq)` indices
+    /// with `Err(Error::Replay)` to prevent AES-CM keystream / AES-GCM nonce reuse.
     pub fn protect_rtp(&mut self, pkt: &[u8]) -> Result<Vec<u8>, Error> {
         let hl = rtp_header_len(pkt)?;
         let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
         let ssrc = be32(&pkt[8..12]);
-        let s = self.stream(ssrc);
-        let roc = s.guess(seq);
-        s.update(roc, seq);
+        let mut s = self.lookup_stream(ssrc)?;
+        let roc = s.guess(seq).ok_or(Error::IndexExhausted)?;
+        let index = ((roc as u64) << 16) | seq as u64;
+        if !s.replay.check(index) {
+            return Err(Error::Replay);
+        }
+        if matches!(self.rtp.mode, Mode::Cm { .. }) && pkt.len() - hl > MAX_CM_PAYLOAD {
+            return Err(Error::Malformed);
+        }
         let mut out = Vec::with_capacity(pkt.len() + self.profile.rtp_overhead());
         out.extend_from_slice(pkt);
-        if self.profile.gcm() {
-            let iv = Self::gcm_rtp_iv(&self.rtp, ssrc, roc, seq);
-            let (h, body) = out.split_at_mut(hl);
-            let tag = self.rtp.gcm.as_ref().unwrap()
-                .encrypt_in_place_detached(Nonce::from_slice(&iv), h, body)
-                .map_err(|_| Error::Malformed)?;
-            out.extend_from_slice(&tag);
-        } else {
-            let index = ((roc as u64) << 16) | seq as u64;
-            aes_cm(&self.rtp.aes, Self::cm_iv(&self.rtp, ssrc, index), &mut out[hl..]);
-            let tag = self.rtp.mac(&[&out, &roc.to_be_bytes()]);
-            out.extend_from_slice(&tag[..self.profile.rtp_overhead()]);
+        match &self.rtp.mode {
+            Mode::Gcm(g) => {
+                let iv = Self::gcm_rtp_iv(&self.rtp, ssrc, roc, seq);
+                let (h, body) = out.split_at_mut(hl);
+                let tag = g
+                    .encrypt_in_place_detached(Nonce::from_slice(&iv), h, body)
+                    .map_err(|_| Error::Malformed)?;
+                out.extend_from_slice(&tag);
+            }
+            Mode::Cm { aes, auth } => {
+                aes_cm(aes, Self::cm_iv(&self.rtp, ssrc, index), &mut out[hl..]);
+                let tag = mac_rtp(auth, &out, roc);
+                out.extend_from_slice(&tag[..self.profile.rtp_overhead()]);
+            }
         }
+        s.replay.accept(index);
+        s.update(roc, seq);
+        self.streams.insert(ssrc, s);
         Ok(out)
     }
 
@@ -355,30 +425,43 @@ impl Context {
         let hl = rtp_header_len(&pkt[..body_end])?;
         let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
         let ssrc = be32(&pkt[8..12]);
-        let profile = self.profile;
-        let s = *self.stream(ssrc);
-        let roc = s.guess(seq);
+        let mut s = self.lookup_stream(ssrc)?;
+        let roc = s.guess(seq).ok_or(Error::IndexExhausted)?;
         let index = ((roc as u64) << 16) | seq as u64;
         if !s.replay.check(index) {
             return Err(Error::Replay);
         }
-        let mut out = Vec::from(&pkt[..body_end]);
-        if profile.gcm() {
-            let iv = Self::gcm_rtp_iv(&self.rtp, ssrc, roc, seq);
-            let (h, body) = out.split_at_mut(hl);
-            self.rtp.gcm.as_ref().unwrap()
-                .decrypt_in_place_detached(Nonce::from_slice(&iv), h, body, Tag::from_slice(&pkt[body_end..]))
+        let out = match &self.rtp.mode {
+            Mode::Gcm(g) => {
+                let mut out = Vec::from(&pkt[..body_end]);
+                let iv = Self::gcm_rtp_iv(&self.rtp, ssrc, roc, seq);
+                let (h, body) = out.split_at_mut(hl);
+                g.decrypt_in_place_detached(
+                    Nonce::from_slice(&iv),
+                    h,
+                    body,
+                    Tag::from_slice(&pkt[body_end..]),
+                )
                 .map_err(|_| Error::Auth)?;
-        } else {
-            let tag = self.rtp.mac(&[&out, &roc.to_be_bytes()]);
-            if !bool::from(tag[..tl].ct_eq(&pkt[body_end..])) {
-                return Err(Error::Auth);
+                out
             }
-            aes_cm(&self.rtp.aes, Self::cm_iv(&self.rtp, ssrc, index), &mut out[hl..]);
-        }
-        let s = self.stream(ssrc);
+            Mode::Cm { aes, auth } => {
+                if body_end - hl > MAX_CM_PAYLOAD {
+                    return Err(Error::Malformed);
+                }
+                // Authenticate directly over the input slice before allocating output.
+                let tag = mac_rtp(auth, &pkt[..body_end], roc);
+                if !bool::from(tag[..tl].ct_eq(&pkt[body_end..])) {
+                    return Err(Error::Auth);
+                }
+                let mut out = Vec::from(&pkt[..body_end]);
+                aes_cm(aes, Self::cm_iv(&self.rtp, ssrc, index), &mut out[hl..]);
+                out
+            }
+        };
         s.replay.accept(index);
         s.update(roc, seq);
+        self.streams.insert(ssrc, s);
         Ok(out)
     }
 
@@ -388,28 +471,38 @@ impl Context {
             return Err(Error::Malformed);
         }
         let ssrc = be32(&pkt[4..8]);
-        let s = self.stream(ssrc);
-        let index = s.rtcp_next & 0x7fff_ffff;
-        s.rtcp_next = (index + 1) & 0x7fff_ffff;
+        let mut s = self.lookup_stream(ssrc)?;
+        if s.rtcp_next > MAX_SRTCP_INDEX {
+            return Err(Error::IndexExhausted);
+        }
+        if matches!(self.rtcp.mode, Mode::Cm { .. }) && pkt.len() - 8 > MAX_CM_PAYLOAD {
+            return Err(Error::Malformed);
+        }
+        let index = s.rtcp_next;
         let word = (0x8000_0000 | index).to_be_bytes();
         let mut out = Vec::with_capacity(pkt.len() + self.profile.rtcp_overhead());
         out.extend_from_slice(pkt);
-        if self.profile.gcm() {
-            let iv = Self::gcm_rtcp_iv(&self.rtcp, ssrc, index);
-            let mut aad = [0u8; 12];
-            aad[..8].copy_from_slice(&pkt[..8]);
-            aad[8..].copy_from_slice(&word);
-            let tag = self.rtcp.gcm.as_ref().unwrap()
-                .encrypt_in_place_detached(Nonce::from_slice(&iv), &aad, &mut out[8..])
-                .map_err(|_| Error::Malformed)?;
-            out.extend_from_slice(&tag);
-            out.extend_from_slice(&word);
-        } else {
-            aes_cm(&self.rtcp.aes, Self::cm_iv(&self.rtcp, ssrc, index as u64), &mut out[8..]);
-            out.extend_from_slice(&word);
-            let tag = self.rtcp.mac(&[&out]);
-            out.extend_from_slice(&tag[..10]);
+        match &self.rtcp.mode {
+            Mode::Gcm(g) => {
+                let iv = Self::gcm_rtcp_iv(&self.rtcp, ssrc, index);
+                let mut aad = [0u8; 12];
+                aad[..8].copy_from_slice(&pkt[..8]);
+                aad[8..].copy_from_slice(&word);
+                let tag = g
+                    .encrypt_in_place_detached(Nonce::from_slice(&iv), &aad, &mut out[8..])
+                    .map_err(|_| Error::Malformed)?;
+                out.extend_from_slice(&tag);
+                out.extend_from_slice(&word);
+            }
+            Mode::Cm { aes, auth } => {
+                aes_cm(aes, Self::cm_iv(&self.rtcp, ssrc, index as u64), &mut out[8..]);
+                out.extend_from_slice(&word);
+                let tag = mac_rtcp(auth, &out);
+                out.extend_from_slice(&tag[..10]);
+            }
         }
+        s.rtcp_next = index + 1;
+        self.streams.insert(ssrc, s);
         Ok(out)
     }
 
@@ -430,45 +523,54 @@ impl Context {
             return Err(Error::Malformed);
         }
         let ssrc = be32(&pkt[4..8]);
-        let gcm = self.profile.gcm();
-        let word_at = if gcm { pkt.len() - 4 } else { pkt.len() - 14 };
+        let word_at = if self.profile.gcm() { pkt.len() - 4 } else { pkt.len() - 14 };
         let word = be32(&pkt[word_at..word_at + 4]);
         let (encrypted, index) = (word & 0x8000_0000 != 0, word & 0x7fff_ffff);
-        if !self.stream(ssrc).rtcp_replay.check(index as u64) {
+        let mut s = self.lookup_stream(ssrc)?;
+        if !s.rtcp_replay.check(index as u64) {
             return Err(Error::Replay);
         }
-        let mut out;
-        if gcm {
-            let body_end = pkt.len() - 20;
-            let iv = Self::gcm_rtcp_iv(&self.rtcp, ssrc, index);
-            let g = self.rtcp.gcm.as_ref().unwrap();
-            let tag = Tag::from_slice(&pkt[body_end..body_end + 16]);
-            if encrypted {
-                let mut aad = [0u8; 12];
-                aad[..8].copy_from_slice(&pkt[..8]);
-                aad[8..].copy_from_slice(&word.to_be_bytes());
-                out = Vec::from(&pkt[..body_end]);
-                g.decrypt_in_place_detached(Nonce::from_slice(&iv), &aad, &mut out[8..], tag)
-                    .map_err(|_| Error::Auth)?;
-            } else {
-                // Not encrypted: the whole packet and the word are the AAD.
-                let mut aad = Vec::from(&pkt[..body_end]);
-                aad.extend_from_slice(&word.to_be_bytes());
-                g.decrypt_in_place_detached(Nonce::from_slice(&iv), &aad, &mut [], tag)
-                    .map_err(|_| Error::Auth)?;
-                out = Vec::from(&pkt[..body_end]);
+        let out = match &self.rtcp.mode {
+            Mode::Gcm(g) => {
+                let body_end = pkt.len() - 20;
+                let iv = Self::gcm_rtcp_iv(&self.rtcp, ssrc, index);
+                let tag = Tag::from_slice(&pkt[body_end..body_end + 16]);
+                if encrypted {
+                    let mut aad = [0u8; 12];
+                    aad[..8].copy_from_slice(&pkt[..8]);
+                    aad[8..].copy_from_slice(&word.to_be_bytes());
+                    let mut out = Vec::from(&pkt[..body_end]);
+                    g.decrypt_in_place_detached(Nonce::from_slice(&iv), &aad, &mut out[8..], tag)
+                        .map_err(|_| Error::Auth)?;
+                    out
+                } else {
+                    // Not encrypted: the whole packet and the word are the AAD. Reuse buffer as output.
+                    let mut aad = Vec::with_capacity(body_end + 4);
+                    aad.extend_from_slice(&pkt[..body_end]);
+                    aad.extend_from_slice(&word.to_be_bytes());
+                    g.decrypt_in_place_detached(Nonce::from_slice(&iv), &aad, &mut [], tag)
+                        .map_err(|_| Error::Auth)?;
+                    aad.truncate(body_end);
+                    aad
+                }
             }
-        } else {
-            let tag = self.rtcp.mac(&[&pkt[..word_at + 4]]);
-            if !bool::from(tag[..10].ct_eq(&pkt[word_at + 4..])) {
-                return Err(Error::Auth);
+            Mode::Cm { aes, auth } => {
+                if encrypted && word_at - 8 > MAX_CM_PAYLOAD {
+                    return Err(Error::Malformed);
+                }
+                let tag = mac_rtcp(auth, &pkt[..word_at + 4]);
+                if !bool::from(tag[..10].ct_eq(&pkt[word_at + 4..])) {
+                    return Err(Error::Auth);
+                }
+                let mut out = Vec::from(&pkt[..word_at]);
+                if encrypted {
+                    aes_cm(aes, Self::cm_iv(&self.rtcp, ssrc, index as u64), &mut out[8..]);
+                }
+                out
             }
-            out = Vec::from(&pkt[..word_at]);
-            if encrypted {
-                aes_cm(&self.rtcp.aes, Self::cm_iv(&self.rtcp, ssrc, index as u64), &mut out[8..]);
-            }
-        }
-        self.stream(ssrc).rtcp_replay.accept(index as u64);
+        };
+        s.rtcp_replay.accept(index as u64);
+        self.streams.insert(ssrc, s);
         Ok(out)
     }
 }
@@ -492,16 +594,17 @@ mod tests {
     #[test]
     fn rfc3711_b3_key_derivation() {
         let mk: [u8; 16] = hex("E1F97A0D3E018BE0D64FA32C06DE4139").try_into().unwrap();
+        let kdf = Aes128::new((&mk).into());
         let mut ms = [0u8; 14];
         ms.copy_from_slice(&hex("0EC675AD498AFEEBB6960B3AABE6"));
         let mut k = [0u8; 16];
-        derive(&mk, &ms, 0, &mut k);
+        derive(&kdf, &ms, 0, &mut k);
         assert_eq!(k.to_vec(), hex("C61E7A93744F39EE10734AFE3FF7A087"));
         let mut s = [0u8; 14];
-        derive(&mk, &ms, 2, &mut s);
+        derive(&kdf, &ms, 2, &mut s);
         assert_eq!(s.to_vec(), hex("30CBBC08863D8C85D49DB34A9AE1"));
         let mut a = [0u8; 20];
-        derive(&mk, &ms, 1, &mut a);
+        derive(&kdf, &ms, 1, &mut a);
         assert_eq!(a.to_vec(), hex("CEBE321F6FF7716B6FD4AB49AF256A156D38BAA4"));
     }
 
@@ -524,10 +627,89 @@ mod tests {
     fn roc_guess() {
         let mut s = Stream::default();
         s.update(0, 65530);
-        assert_eq!(s.guess(3), 1);
+        assert_eq!(s.guess(3), Some(1));
         s.update(1, 3);
-        assert_eq!(s.guess(65534), 0);
-        assert_eq!(s.guess(10), 1);
+        assert_eq!(s.guess(65534), Some(0));
+        assert_eq!(s.guess(10), Some(1));
+        let mut z = Stream::default();
+        z.update(0, 10);
+        assert_eq!(z.guess(40_000), None);
+        let mut m = Stream::default();
+        m.update(u32::MAX, 65530);
+        assert_eq!(m.guess(3), None);
+    }
+
+    #[test]
+    fn aes_cm_batched_matches_single_block() {
+        let key = hex("2B7E151628AED2A6ABF7158809CF4F3C");
+        let aes = Aes128::new(key.as_slice().into());
+        let mut iv16 = [0u8; 16];
+        iv16[..14].copy_from_slice(&hex("F0F1F2F3F4F5F6F7F8F9FAFBFCFD"));
+        iv16[14..16].copy_from_slice(&[0xff, 0xfe]);
+        let mut iv32 = iv16;
+        iv32[12..16].copy_from_slice(&[0xff, 0xff, 0xff, 0xfe]);
+        let iv_max = [0xff; 16];
+        for iv in [iv16, iv32, iv_max] {
+            for len in [0usize, 1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 127, 128, 129, 200] {
+                let mut batched: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let mut naive = batched.clone();
+                aes_cm(&aes, iv, &mut batched);
+                let mut ctr = u128::from_be_bytes(iv);
+                for chunk in naive.chunks_mut(16) {
+                    let mut b = Block::from(ctr.to_be_bytes());
+                    aes.encrypt_block(&mut b);
+                    for (d, k) in chunk.iter_mut().zip(b.iter()) {
+                        *d ^= k;
+                    }
+                    ctr = ctr.wrapping_add(1);
+                }
+                assert_eq!(batched, naive, "mismatch for iv={iv:02x?} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn unencrypted_srtcp_roundtrip_and_tamper() {
+        let rtcp = hex("81c8000bcafebabeabababababababababababababababab");
+        for (p, k, s) in [
+            (
+                Profile::AeadAes128Gcm,
+                hex("000102030405060708090a0b0c0d0e0f"),
+                hex("a0a1a2a3a4a5a6a7a8a9aaab"),
+            ),
+            (
+                Profile::Aes128CmHmacSha1_80,
+                hex("e1f97a0d3e018be0d64fa32c06de4139"),
+                hex("0ec675ad498afeebb6960b3aabe6"),
+            ),
+        ] {
+            let mut rx = Context::new(p, &k, &s).unwrap();
+            let index = 7u32;
+            let word = index.to_be_bytes(); // E = 0
+            let mut pkt = rtcp.clone();
+            match &rx.rtcp.mode {
+                Mode::Gcm(g) => {
+                    let iv = Context::gcm_rtcp_iv(&rx.rtcp, 0xcafebabe, index);
+                    let mut aad = rtcp.clone();
+                    aad.extend_from_slice(&word);
+                    let tag = g
+                        .encrypt_in_place_detached(Nonce::from_slice(&iv), &aad, &mut [])
+                        .unwrap();
+                    pkt.extend_from_slice(&tag);
+                    pkt.extend_from_slice(&word);
+                }
+                Mode::Cm { auth, .. } => {
+                    pkt.extend_from_slice(&word);
+                    let tag = mac_rtcp(auth, &pkt);
+                    pkt.extend_from_slice(&tag[..10]);
+                }
+            }
+            let mut bad = pkt.clone();
+            bad[12] ^= 1;
+            assert_eq!(rx.unprotect_rtcp(&bad), Err(Error::Auth), "{p:?}");
+            assert_eq!(rx.unprotect_rtcp(&pkt).unwrap(), rtcp, "{p:?}");
+            assert_eq!(rx.unprotect_rtcp(&pkt), Err(Error::Replay), "{p:?}");
+        }
     }
 
     pub fn hex(s: &str) -> Vec<u8> {

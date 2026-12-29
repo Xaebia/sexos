@@ -127,3 +127,105 @@ fn generated_members_read_back_the_volume_pattern() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+fn patch_checksum(mpb: &mut [u8]) {
+    let size = u32::from_le_bytes(mpb[0x24..0x28].try_into().unwrap()) as usize;
+    mpb[0x20..0x24].copy_from_slice(&0u32.to_le_bytes());
+    let sum = mpb[..size].chunks_exact(4).fold(0u32, |s, w| s.wrapping_add(u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+    mpb[0x20..0x24].copy_from_slice(&sum.to_le_bytes());
+}
+
+#[test]
+fn hostile_mpb_size_duplicate_members_and_overflows_are_rejected() {
+    // 1. Direct parse() refuses MPBs larger than MAX_MPB_SECTORS * SECTOR.
+    let mut oversized = vec![0u8; (MAX_MPB_SECTORS + 2) * SECTOR];
+    let tail = fixture("r0.tail");
+    let anchor = &tail[tail.len() - 2 * SECTOR..tail.len() - SECTOR];
+    oversized[..SECTOR].copy_from_slice(anchor);
+    let huge_size = ((MAX_MPB_SECTORS + 1) * SECTOR) as u32;
+    oversized[0x24..0x28].copy_from_slice(&huge_size.to_le_bytes());
+    patch_checksum(&mut oversized);
+    assert_eq!(parse(&oversized), Err(Error::BadSize));
+
+    // 2. Duplicate disk index in a volume's member order is rejected as Corrupt.
+    let mut dup = anchor.to_vec();
+    let size = u32::from_le_bytes(dup[0x24..0x28].try_into().unwrap()) as usize;
+    dup.truncate(size);
+    // In r0.tail (2 disks), volume 0 starts at 0xD8 + 2*48 = 0x138; map at +112; member ords at +48.
+    let ord_base = 0xD8 + 2 * 48 + 80 + 32 + 48;
+    dup[ord_base + 4..ord_base + 8].copy_from_slice(&0u32.to_le_bytes()); // both slots -> disk 0
+    patch_checksum(&mut dup);
+    assert_eq!(parse(&dup), Err(Error::Corrupt));
+
+    // 3. Volume start + per_member u64 overflow is rejected as Corrupt.
+    let mut ovf = anchor.to_vec();
+    ovf.truncate(size);
+    let map_base = 0xD8 + 2 * 48 + 80 + 32;
+    ovf[map_base..map_base + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    ovf[map_base + 20..map_base + 24].copy_from_slice(&u32::MAX.to_le_bytes());
+    patch_checksum(&mut ovf);
+    assert_eq!(parse(&ovf), Err(Error::Corrupt));
+}
+
+#[test]
+fn volume_map_clamps_to_per_member_and_guards_u64_overflow_and_bad_counts() {
+    // RAID 0 where per_member is not a multiple of strip: extent must never run past per_member.
+    let mut v = Volume {
+        sectors: 200,
+        level: 0,
+        map_state: 0,
+        start: 1000,
+        per_member: 100,
+        strip: 256,
+        members: 2,
+        order: [0, 1, 0, 0, 0, 0, 0, 0],
+        ..Default::default()
+    };
+    assert_eq!(v.map(90, 50, 0b11), Some(Extent { member: 0, lba: 1090, sectors: 10 }));
+
+    // Extent lba + sectors u64 overflow must return None for both RAID 0 and RAID 1.
+    v.start = u64::MAX - 5;
+    assert_eq!(v.map(0, 10, 0b11), None);
+    let r1 = Volume {
+        sectors: 100,
+        level: 1,
+        map_state: 0,
+        start: u64::MAX - 5,
+        per_member: 100,
+        strip: 128,
+        members: 2,
+        order: [0, 1, 0, 0, 0, 0, 0, 0],
+        ..Default::default()
+    };
+    assert_eq!(r1.map(0, 10, 0b11), None);
+
+    // Unknown map_state and out-of-range member/disk/volume counts never panic or succeed.
+    let mut bad_state = r1;
+    bad_state.start = 0;
+    bad_state.map_state = 99;
+    assert_eq!(bad_state.readable(0b11), Err(Unreadable::Failed));
+
+    let mut bad_members = v;
+    bad_members.start = 0;
+    bad_members.members = 9;
+    assert_eq!(bad_members.readable(0xFF), Err(Unreadable::Failed));
+    assert_eq!(bad_members.map(0, 1, 0xFF), None);
+    assert!(bad_members.uses_disk(0));
+    assert_eq!(bad_members.slot_of(1), Some(1));
+
+    let mut bad_meta = Metadata::default();
+    bad_meta.disk_count = 200;
+    bad_meta.volume_count = 200;
+    assert_eq!(bad_meta.disks().len(), MAX_DISKS);
+    assert_eq!(bad_meta.volumes().len(), MAX_VOLUMES);
+}
+
+#[test]
+fn normalise_serial_keeps_true_last_16_bytes_beyond_64_chars() {
+    let mut input = vec![b'A'; 70];
+    input.extend_from_slice(b"TAIL:0123456789Z");
+    let mut out = [0u8; 16];
+    let n = normalise_serial(&input, &mut out);
+    assert_eq!(n, 16);
+    assert_eq!(&out[..n], b"TAIL;0123456789Z");
+}

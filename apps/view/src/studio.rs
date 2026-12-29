@@ -607,30 +607,39 @@ impl GazeStudio {
         self.persist_catalog(window);
     }
 
-    fn export_edited_copy(&mut self, window: &mut Window) {
+    pub(crate) fn export_edited_copy_portal(&mut self, window: &mut Window) {
         let Some(idx) = self.selected_idx else {
             return;
         };
         let Some(ref preview) = self.edit_preview else {
             return;
         };
-        let _ = files::mkdir(window, b"exports");
         let rec = &self.library.photos[idx];
         let stem = rec
             .name
             .rfind('.')
             .map(|d| &rec.name[..d])
             .unwrap_or(&rec.name);
-        let export_rel = format!("exports/{}-edited.png", stem);
+        let suggested = format!("{}-edited.png", stem);
+        let Ok(picked) = sex_app::doc::save_as_target(window, suggested.as_bytes()) else {
+            self.status = "Export cancelled.".to_string();
+            return;
+        };
         if let Ok(png_bytes) = encode_rgba_png(&preview.pixels, preview.width, preview.height) {
-            if files::write(window, export_rel.as_bytes(), &png_bytes).is_ok() {
-                let _ = files::sync(window);
-                self.status = format!("Exported flattened PNG copy to /data/gaze/{}", export_rel);
-                sex_pdx::serial_record!(
-                    "[gaze.export.saved] path=/data/gaze/{} bytes={}",
-                    export_rel,
-                    png_bytes.len()
-                );
+            match files::write(window, &picked, &png_bytes) {
+                Ok(()) => {
+                    let _ = files::sync(window);
+                    let path_s = core::str::from_utf8(&picked).unwrap_or("?");
+                    self.status = format!("Exported PNG to {}", path_s);
+                    sex_pdx::serial_record!(
+                        "[gaze.export.saved] path={} bytes={}",
+                        path_s,
+                        png_bytes.len()
+                    );
+                }
+                Err(e) => {
+                    self.status = format!("Could not save: {}", core::str::from_utf8(files::message(e)).unwrap_or("error"));
+                }
             }
         }
     }
@@ -761,6 +770,29 @@ impl GazeStudio {
     }
 
     pub fn handle_key(&mut self, window: &mut Window, key: Key) -> StudioOutcome {
+        // Loom Open/Save Portal shortcuts (`Ctrl+O`, `Ctrl+Shift+S`, `Ctrl+S`).
+        if let Some(cmd) = sex_app::doc::command(key) {
+            match cmd {
+                sex_app::doc::Command::Open => {
+                    if let Ok(picked) = sex_app::doc::open_target(window) {
+                        self.scan_sources(window, &[picked.clone()]);
+                        self.select_by_path(&picked);
+                        sex_pdx::serial_record!("[gaze.portal.open] path={}", core::str::from_utf8(&picked).unwrap_or("?"));
+                        return StudioOutcome::OpenViewer;
+                    }
+                    self.status = "Open cancelled.".to_string();
+                    return StudioOutcome::Stay;
+                }
+                sex_app::doc::Command::SaveAs | sex_app::doc::Command::Save
+                    if self.screen == StudioScreen::Edit =>
+                {
+                    self.export_edited_copy_portal(window);
+                    return StudioOutcome::Stay;
+                }
+                _ => {}
+            }
+        }
+
         // 1. Handle inline text input modes (Search / NewAlbum)
         match self.input_mode {
             InputMode::Search => {
@@ -858,7 +890,7 @@ impl GazeStudio {
                     self.toggle_selected_flag(window, CullFlag::Reject);
                 }
                 Some(b's' | b'S') => {
-                    self.export_edited_copy(window);
+                    self.export_edited_copy_portal(window);
                 }
                 Some(b'g' | b'G') => {
                     self.export_contact_sheet(window);
@@ -1231,7 +1263,7 @@ impl GazeStudio {
                 self.reset_selected_edits(window);
             }
             "btn_export_copy" => {
-                self.export_edited_copy(window);
+                self.export_edited_copy_portal(window);
             }
             "btn_scope_toggle" => {
                 self.scope_kind = self.scope_kind.next();

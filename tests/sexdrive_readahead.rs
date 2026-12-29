@@ -239,3 +239,34 @@ fn overflow_wrap_and_oversized_requests_are_handled_safely() {
     cache.invalidate_all();
     assert_eq!(cache.seq_streak(), 0);
 }
+
+#[test]
+fn adaptive_readahead_ramps_to_256kib_and_maintains_write_coherence() {
+    let mut disk = MockDisk::new(4096, 512);
+    let mut cache = ReadAheadCache::new();
+    let chunk_sectors = 8u64; // 4 KiB
+    for i in 0..128u64 {
+        let lba = i * chunk_sectors;
+        let mut out = vec![0u8; (chunk_sectors as usize) * SECTOR_BYTES];
+        if !cache.try_serve(lba, chunk_sectors, &mut out) {
+            match cache.plan_miss_adaptive(lba, chunk_sectors, disk.sectors, disk.max_cmd_sectors) {
+                FetchPlan::Direct => disk.raw_read(lba, chunk_sectors, &mut out),
+                FetchPlan::Prefetch { start_lba, fetch_sectors, serve_sectors } => {
+                    let bytes = (fetch_sectors as usize) * SECTOR_BYTES;
+                    disk.raw_read(start_lba, fetch_sectors, &mut cache.adaptive_buffer_mut()[..bytes]);
+                    assert!(cache.commit_prefetch(start_lba, fetch_sectors, serve_sectors, &mut out));
+                }
+            }
+        }
+        let start = (lba as usize) * SECTOR_BYTES;
+        assert_eq!(out.as_slice(), &disk.data[start..start + out.len()]);
+    }
+    // With 256 KiB adaptive scaling, 512 KiB sequential stream needs <= 6 NVMe commands!
+    assert!(disk.nvme_reads <= 6, "expected <= 6 NVMe reads, got {}", disk.nvme_reads);
+    assert!(cache.stats().hit_rate_permille() >= 950);
+
+    // Overlapping write immediately invalidates the active 256 KiB window.
+    let new_data = vec![0x7Eu8; 8 * SECTOR_BYTES];
+    disk.write_cached(&mut cache, 1000, 8, &new_data);
+    assert_eq!(cache.cached_range(), None);
+}

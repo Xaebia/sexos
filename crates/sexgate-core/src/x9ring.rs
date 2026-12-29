@@ -599,16 +599,22 @@ pub fn validate_frame_for_pku<'a>(
 
     // Prove zero-copy provenance: every op body slice resides directly inside `slice`.
     let frame_start = slice_addr;
-    let frame_end = frame_start + frame_len;
+    let frame_end = frame_start
+        .checked_add(frame_len)
+        .ok_or(PkuArenaErr::OutOfBounds)?;
     for op in view.ops() {
         let body_start = op.body.as_ptr() as usize;
-        let body_end = body_start + op.body.len();
+        let body_end = body_start
+            .checked_add(op.body.len())
+            .ok_or(PkuArenaErr::OutOfBounds)?;
         if body_start < frame_start || body_end > frame_end {
             return Err(PkuArenaErr::OutOfBounds);
         }
     }
 
-    let payload_ptr_addr = slice_addr + FRAME_HEADER_LEN;
+    let payload_ptr_addr = slice_addr
+        .checked_add(FRAME_HEADER_LEN)
+        .ok_or(PkuArenaErr::OutOfBounds)?;
     let grant = PkuArenaGrant {
         target_domain: target_pku,
         pkru_value,
@@ -636,6 +642,9 @@ pub struct PkuArena {
 impl PkuArena {
     /// Allocate a shared arena of `capacity` bytes owned by `pku_domain` (`1..=15`).
     pub fn new(capacity: usize, pku_domain: u32) -> Result<Self, PkuArenaErr> {
+        if capacity.checked_add(63).is_none() {
+            return Err(PkuArenaErr::OutOfBounds);
+        }
         let key = if pku_domain == 0 {
             return Err(PkuArenaErr::ReservedKeyZero);
         } else {

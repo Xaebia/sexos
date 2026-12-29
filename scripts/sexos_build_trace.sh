@@ -164,16 +164,20 @@ run_stage() {
       # in build.rs, services get the same shuffle as link arguments. A big program
       # (Gestalt: 44 MiB of code) averages 2-5 chance hits per layout, so a clean one can
       # take a few hundred tries; each relink takes about 3 s.
-      # layout_build SEED: one cargo build at that layout ("" = the default layout).
+      # layout_build SEED [BIN]: one cargo build at that layout ("" = the default layout).
       layout_build() {
-        local shuffle=""
+        local shuffle="" bin_args=()
         if [[ -n $1 && $effective_target != x86_64-sex-app.json && $effective_target != x86_64-sex-std.json ]]; then
           shuffle="-C link-arg=--shuffle-sections=.rodata*=$1 -C link-arg=--shuffle-sections=.text*=$1"
+        fi
+        if [[ -n ${2:-} ]]; then
+          bin_args=(--bin "$2")
         fi
         ${1:+env SEX_LAYOUT_SEED=$1} env RUSTFLAGS="${linker_flag}-C relocation-model=pic -C link-arg=-pie ${extra_rustflags:-}${shuffle:+ $shuffle}" cargo build --locked \
           -Z build-std="${stage_std:-core,compiler_builtins,alloc}" \
           -Z build-std-features=compiler-builtins-mem \
           --manifest-path "$manifest" \
+          ${bin_args[@]+"${bin_args[@]}"} \
           --target "$effective_target" \
           --profile "${stage_profile:-release}"
       }
@@ -183,27 +187,50 @@ run_stage() {
       # changes a binary, so searching from 0 every run paid every failed layout again
       # (and for services a rebuild of every crate under other RUSTFLAGS). Same cache
       # lineage, same seed, so version-to-version diffs stay meaningful.
-      local seed=0 seedfile="$src.layout-seed" saved=""
-      saved="$(cat "$seedfile" 2>/dev/null || true)"
-      if [[ $saved =~ ^[1-9][0-9]*$ ]]; then
-        layout_build "$saved"
-        if python3 scripts/key_bytes.py "$src" >/dev/null; then
-          echo "[layout] $src: clean at saved SEX_LAYOUT_SEED=$saved"
-          seed=-1
-        else
-          echo "[layout] $src: saved SEX_LAYOUT_SEED=$saved no longer clean, searching again"
+      # Multi-binary stages (also_scan, e.g. build_web's 6 bins) search each --bin
+      # independently so expected tries stay O(1/p) per bin instead of O(1/p^N) jointly.
+      local also_scan f
+      also_scan="$(rg -n '^also_scan\s*=\s*"[^"]+"' "$stage" | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+      layout_one_bin() {
+        local target_bin="$1" bin_name="${2:-}"
+        local seed=0 seedfile="$target_bin.layout-seed" saved=""
+        saved="$(cat "$seedfile" 2>/dev/null || true)"
+        if [[ $saved =~ ^[1-9][0-9]*$ ]]; then
+          layout_build "$saved" "$bin_name"
+          if python3 scripts/key_bytes.py "$target_bin" >/dev/null; then
+            echo "[layout] $target_bin: clean at saved SEX_LAYOUT_SEED=$saved"
+            seed=-1
+          else
+            echo "[layout] $target_bin: saved SEX_LAYOUT_SEED=$saved no longer clean, searching again"
+          fi
         fi
-      fi
-      if [[ $seed -eq 0 ]]; then
-        layout_build ""
-        while ! python3 scripts/key_bytes.py "$src"; do
-          seed=$((seed + 1))
-          [[ $seed -le 512 ]] || { echo "[FAIL] $src holds a refused instruction at every layout tried"; exit 1; }
-          echo "[layout] $src: linking again with SEX_LAYOUT_SEED=$seed"
-          layout_build "$seed"
+        if [[ $seed -eq 0 ]]; then
+          layout_build "" "$bin_name"
+          # The same bytes refused at 8 layouts in a row are fixed code (the end of one
+          # instruction and the start of the next), not a displacement: no layout moves
+          # them, so the search stops there and not after 512 relinks.
+          local hits="" kept="" same=0
+          while ! hits="$(python3 scripts/key_bytes.py "$target_bin")"; do
+            echo "$hits"
+            hits="$(sed -E 's/^.*  //' <<<"$hits" | sort -u)"
+            [[ $same -eq 0 ]] && kept="$hits" || kept="$(comm -12 <(echo "$kept") <(echo "$hits"))"
+            if [[ -n $kept ]]; then same=$((same + 1)); else kept="$hits"; same=1; fi
+            [[ $same -lt 8 ]] || { echo "[FAIL] $target_bin holds the same refused bytes at 8 layouts in a row ($(head -1 <<<"$kept")): this is fixed code, not a displacement, and no layout moves it"; exit 1; }
+            seed=$((seed + 1))
+            [[ $seed -le 512 ]] || { echo "[FAIL] $target_bin holds a refused instruction at every layout tried"; exit 1; }
+            echo "[layout] $target_bin: linking again with SEX_LAYOUT_SEED=$seed"
+            layout_build "$seed" "$bin_name"
+          done
+          echo "$seed" > "$seedfile"
+          [[ $seed -eq 0 ]] || echo "[layout] $target_bin: clean at SEX_LAYOUT_SEED=$seed (saved)"
+        fi
+      }
+      if [[ -z $also_scan ]]; then
+        layout_one_bin "$src" ""
+      else
+        for f in "$src" $also_scan; do
+          layout_one_bin "$f" "$(basename "$f")"
         done
-        echo "$seed" > "$seedfile"
-        [[ $seed -eq 0 ]] || echo "[layout] $src: clean at SEX_LAYOUT_SEED=$seed (saved)"
       fi
       cp "$src" "$dst"
       python3 scripts/build_input_receipt.py finish "$stage"

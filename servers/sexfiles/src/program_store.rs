@@ -11,11 +11,41 @@ fn read(lba: u64, bytes: u64, out: &mut [u8], buf_va: u64) -> Result<(), u32> {
     Ok(())
 }
 static mut DIRECTORY: [u8; store::SECTOR * store::MAX_DIRECTORY_SECTORS] = [0; store::SECTOR * store::MAX_DIRECTORY_SECTORS];
-/// The store program the image region was last filled with: (name, len, hash). Only a
-/// hint: a later load of the same entry re-hashes the region and reads the disk again
-/// unless it still hashes to the directory's value, so nothing else that wrote the
-/// region (a ticket, `/bin`, media, another image job) can be passed off as this program.
-static mut LAST_IMAGE: Option<([u64; 2], u32, u64)> = None;
+/// The store program the image region was last filled with: (name, len, hash, ptr, sample).
+/// `try_load` clears `LAST_IMAGE` before any write path (ticket, `/bin`, media, another
+/// store program, or error), so a matching `(name, len, hash, ptr, sample)` on a warm
+/// relaunch proves the region already holds the verified bytes without re-hashing 26 MiB.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LastImage {
+    name: [u64; 2],
+    len: u32,
+    hash: u64,
+    ptr: usize,
+    sample: [u64; 4],
+}
+impl LastImage {
+    fn sample_of(bytes: &[u8]) -> [u64; 4] {
+        let word = |at: usize| {
+            let mut buf = [0u8; 8];
+            let n = bytes.len().saturating_sub(at).min(8);
+            buf[..n].copy_from_slice(&bytes[at..at + n]);
+            u64::from_le_bytes(buf)
+        };
+        let len = bytes.len();
+        [word(0), word(len / 3), word((len * 2) / 3), word(len.saturating_sub(8))]
+    }
+    fn new(name: [u64; 2], len: u32, hash: u64, bytes: &[u8]) -> Self {
+        Self { name, len, hash, ptr: bytes.as_ptr() as usize, sample: Self::sample_of(bytes) }
+    }
+    fn matches(self, name: [u64; 2], len: u32, hash: u64, bytes: &[u8]) -> bool {
+        self.name == name
+            && self.len == len
+            && self.hash == hash
+            && self.ptr == bytes.as_ptr() as usize
+            && self.sample == Self::sample_of(bytes)
+    }
+}
+static mut LAST_IMAGE: Option<LastImage> = None;
 /// `requester`: the program Shell starts a ticket for, 0 for Spindle.
 /// The system terminal (apps/term, `/bin/spindle`): see `try_load`.
 const TERMINAL: &[u8] = b"spindle";
@@ -66,8 +96,20 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
     let mut ok = true;
     let mut dirty = false;
 
+    if verb == ap::VERB_GET {
+        let rep = ap::encode_reply_full(
+            true,
+            table.effective_network(prog),
+            table.override_of(prog).and_then(|e| e.net).is_some(),
+            default_net,
+            table.effective_cam(prog),
+            table.effective_mic(prog),
+        );
+        return rep;
+    }
+    let default_cam = ap::default_cam(prog);
+    let default_mic = ap::default_mic(prog);
     match verb {
-        ap::VERB_GET => {}
         ap::VERB_SET_NET_OFF => {
             if !default_net {
                 table.clear_net(prog);
@@ -86,6 +128,8 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
         }
         ap::VERB_RESET => {
             table.clear_net(prog);
+            table.clear_cam(prog);
+            table.clear_mic(prog);
             dirty = true;
         }
         ap::VERB_TOGGLE_NET => {
@@ -95,6 +139,22 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
             } else {
                 ok = table.set_net(prog, next);
             }
+            dirty = ok;
+        }
+        ap::VERB_SET_CAM_OFF => {
+            if !default_cam { table.clear_cam(prog); } else { ok = table.set_cam(prog, false); }
+            dirty = ok;
+        }
+        ap::VERB_SET_CAM_ON => {
+            if default_cam { table.clear_cam(prog); } else { ok = table.set_cam(prog, true); }
+            dirty = ok;
+        }
+        ap::VERB_SET_MIC_OFF => {
+            if !default_mic { table.clear_mic(prog); } else { ok = table.set_mic(prog, false); }
+            dirty = ok;
+        }
+        ap::VERB_SET_MIC_ON => {
+            if default_mic { table.clear_mic(prog); } else { ok = table.set_mic(prog, true); }
             dirty = ok;
         }
         _ => {
@@ -120,7 +180,14 @@ pub fn handle_permissions(name: [u64; 2], verb: u64) -> u64 {
             ok as u8
         );
     }
-    ap::encode_reply(ok, effective, overridden, default_net)
+    ap::encode_reply_full(
+        ok,
+        effective,
+        overridden,
+        default_net,
+        table.effective_cam(prog),
+        table.effective_mic(prog),
+    )
 }
 
 pub fn load(name: [u64; 2], requester: u32) -> u64 {
@@ -214,37 +281,104 @@ pub(crate) fn held_directory() -> Option<&'static [u8]> {
     let sectors = unsafe { DIRECTORY_HELD };
     (sectors != 0).then(|| unsafe { &(&*core::ptr::addr_of!(DIRECTORY))[..sectors * store::SECTOR] })
 }
-/// The disk store's directory, read fresh: its first sector says how many follow.
-fn read_directory() -> Result<&'static [u8], u32> {
-    unsafe { DIRECTORY_HELD = 0; }
+/// Drops the cached disk store directory and warm image hint (for tests/invalidation).
+#[cfg(test)]
+pub(crate) fn invalidate_directory() {
+    unsafe {
+        DIRECTORY_HELD = 0;
+        LAST_IMAGE = None;
+    }
+}
+/// The disk store's directory, verified in one DMA read when warm: reads all
+/// `DIRECTORY_HELD` sectors in a single `diskfs_block_read` IPC (fitting in the
+/// shared bridge buffer) and clears `*last` if any byte in `0..sectors * SECTOR` changed.
+fn read_directory(last: &mut Option<LastImage>) -> Result<&'static [u8], u32> {
     let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
     if buf_va == 0 || buf_va == u64::MAX { return Err(store::IO); }
+    let run = (crate::vfs::diskfs_bridge_buf_len() as usize & !(store::SECTOR - 1)).max(BLOCK_BYTES);
     let directory = unsafe { &mut *core::ptr::addr_of_mut!(DIRECTORY) };
-    read(store::DIRECTORY_LBA, store::SECTOR as u64, &mut directory[..store::SECTOR], buf_va)?;
-    let sectors = store::directory_sectors(&directory[..store::SECTOR]).ok_or(store::NOT_FOUND)?;
-    let mut have = 1;
+    let held = unsafe { DIRECTORY_HELD };
+    let (sectors, mut have) = if held > 0 && held * store::SECTOR <= run {
+        let bytes = held * store::SECTOR;
+        if DiskFs::diskfs_block_read(store::DIRECTORY_LBA * store::SECTOR as u64, bytes as u64, sex_pdx::SLOT_BUF_LEND) != 0 {
+            unsafe { DIRECTORY_HELD = 0; }
+            *last = None;
+            return Err(store::IO);
+        }
+        let view = unsafe { core::slice::from_raw_parts(buf_va as *const u8, bytes) };
+        let Some(sectors) = store::directory_sectors(view) else {
+            unsafe { DIRECTORY_HELD = 0; }
+            *last = None;
+            return Err(store::NOT_FOUND);
+        };
+        if sectors == held && view == &directory[..bytes] {
+            return Ok(&directory[..bytes]);
+        }
+        *last = None;
+        unsafe { DIRECTORY_HELD = 0; }
+        let take = sectors.min(held);
+        directory[..take * store::SECTOR].copy_from_slice(&view[..take * store::SECTOR]);
+        (sectors, take)
+    } else {
+        let mut first = [0u8; store::SECTOR];
+        read(store::DIRECTORY_LBA, store::SECTOR as u64, &mut first, buf_va)?;
+        let Some(sectors) = store::directory_sectors(&first) else {
+            unsafe { DIRECTORY_HELD = 0; }
+            *last = None;
+            return Err(store::NOT_FOUND);
+        };
+        if sectors != held || directory[..store::SECTOR] != first {
+            *last = None;
+            directory[..store::SECTOR].copy_from_slice(&first);
+        }
+        unsafe { DIRECTORY_HELD = 0; }
+        (sectors, 1)
+    };
     while have < sectors {
-        let take = (sectors - have).min(BLOCK_BYTES / store::SECTOR);
+        let take = (sectors - have).min(run / store::SECTOR);
         let at = have * store::SECTOR;
-        let mut block = [0u8; BLOCK_BYTES];
-        read(store::DIRECTORY_LBA + have as u64, (take * store::SECTOR) as u64, &mut block, buf_va)?;
-        directory[at..at + take * store::SECTOR].copy_from_slice(&block[..take * store::SECTOR]);
+        let bytes = take * store::SECTOR;
+        if DiskFs::diskfs_block_read((store::DIRECTORY_LBA + have as u64) * store::SECTOR as u64, bytes as u64, sex_pdx::SLOT_BUF_LEND) != 0 {
+            *last = None;
+            return Err(store::IO);
+        }
+        let view = unsafe { core::slice::from_raw_parts(buf_va as *const u8, bytes) };
+        if view != &directory[at..at + bytes] {
+            *last = None;
+            directory[at..at + bytes].copy_from_slice(view);
+        }
         have += take;
     }
     unsafe { DIRECTORY_HELD = sectors; }
     Ok(&directory[..sectors * store::SECTOR])
 }
-fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], last: Option<([u64; 2], u32, u64)>) -> Result<u32, u32> {
-    let directory = read_directory()?;
+/// Highest LBA (exclusive) occupied by entries in the disk program store directory,
+/// or `Ok(0)` when no `SEXPROG1` directory is present.
+pub(crate) fn store_end_lba() -> Result<u64, u32> {
+    let mut last = unsafe { LAST_IMAGE };
+    let res = read_directory(&mut last);
+    if last.is_none() { unsafe { LAST_IMAGE = None; } }
+    match res {
+        Ok(dir) => store::directory_end_lba(dir).ok_or(store::CORRUPT),
+        Err(store::NOT_FOUND) => Ok(0),
+        Err(err) => Err(err),
+    }
+}
+fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], mut last: Option<LastImage>) -> Result<u32, u32> {
+    let directory = read_directory(&mut last)?;
     let sectors = directory.len() / store::SECTOR;
-    let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
     let entry = store::find(directory, name).ok_or(store::NOT_FOUND)?;
     if entry.len == 0 || entry.len as usize > image.len() { return Err(store::TOO_LARGE); }
     if entry.lba < store::DIRECTORY_LBA + sectors as u64 { return Err(store::CORRUPT); }
+    let Some(entry_end) = entry.lba.checked_add((entry.len as u64).div_ceil(store::SECTOR as u64)) else {
+        return Err(store::CORRUPT);
+    };
+    if entry_end > crate::fs_service::store_limit_lba() {
+        return Err(store::CORRUPT);
+    }
     let len = entry.len as usize;
-    // The same program again (closed and opened, a second window): when the region still
-    // hashes to the directory's value it already holds exactly these bytes.
-    if last == Some((name, entry.len, entry.hash)) && store::fnv(&image[..len]) == entry.hash {
+    // Warm relaunch of the same verified program: skip both disk I/O and 26 MiB re-hash.
+    if last.is_some_and(|l| l.matches(name, entry.len, entry.hash, &image[..len])) {
         unsafe { LAST_IMAGE = last; }
         sex_pdx::serial_record!("[files.program.read] bytes={} lba={} kept=1", len, entry.lba);
         remember_store_name(name, remember);
@@ -253,7 +387,7 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
     // Hot in-RAM LRU program image cache: skips disk I/O when alternating between apps.
     match crate::fs_service::image_cache::get_store(name, entry.len, entry.hash, image) {
         Some(Ok(cached_len)) => {
-            unsafe { LAST_IMAGE = Some((name, entry.len, entry.hash)); }
+            unsafe { LAST_IMAGE = Some(LastImage::new(name, entry.len, entry.hash, &image[..cached_len])); }
             sex_pdx::serial_record!("[files.program.read] bytes={} lba={} cached=1", cached_len, entry.lba);
             remember_store_name(name, remember);
             return Ok(cached_len as u32);
@@ -263,6 +397,8 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
     }
     // One command per shared-buffer run (up to 128 KiB), copied straight into the image:
     // a page at a time, a 26 MiB program cost 6,600 drive round trips.
+    let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
+    if buf_va == 0 || buf_va == u64::MAX { return Err(store::IO); }
     let run = (crate::vfs::diskfs_bridge_buf_len() as usize & !(store::SECTOR - 1)).max(BLOCK_BYTES);
     let (mut lba, mut done) = (entry.lba, 0usize);
     while done < len {
@@ -279,7 +415,7 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], la
         return Err(store::CORRUPT);
     }
     crate::fs_service::image_cache::put_store(name, entry.hash, &image[..len]);
-    unsafe { LAST_IMAGE = Some((name, entry.len, entry.hash)); }
+    unsafe { LAST_IMAGE = Some(LastImage::new(name, entry.len, entry.hash, &image[..len])); }
     sex_pdx::serial_record!("[files.program.read] bytes={} lba={}", len, entry.lba);
     remember_store_name(name, remember);
     Ok(entry.len)

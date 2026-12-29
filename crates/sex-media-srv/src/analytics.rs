@@ -116,6 +116,12 @@ pub struct LeaderboardEntry {
     pub transcode_count: u64,
 }
 
+/// Maximum concurrent active stream sessions tracked in [`StreamAnalytics`].
+pub const MAX_ACTIVE_SESSIONS: usize = 512;
+
+/// Maximum archived watch history entries retained in [`StreamAnalytics`].
+pub const MAX_WATCH_HISTORY: usize = 4096;
+
 /// Tracearr-compatible Stream Analytics & Telemetry engine.
 #[derive(Clone, Debug, Default)]
 pub struct StreamAnalytics {
@@ -186,6 +192,16 @@ impl StreamAnalytics {
             existing.paused = session.paused;
             existing.last_heartbeat_epoch = session.last_heartbeat_epoch;
         } else {
+            if self.active.len() >= MAX_ACTIVE_SESSIONS {
+                if let Some((idx, _)) = self
+                    .active
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.last_heartbeat_epoch)
+                {
+                    self.active.remove(idx);
+                }
+            }
             self.active.push(session);
         }
         sid
@@ -217,7 +233,8 @@ impl StreamAnalytics {
         let watched_secs = now_epoch
             .saturating_sub(s.started_epoch)
             .max(s.position_ms / 1000);
-        let completed = s.duration_ms > 0 && s.position_ms.saturating_mul(100) >= s.duration_ms.saturating_mul(90);
+        let completed = s.duration_ms > 0
+            && (s.position_ms as u128) * 100 >= (s.duration_ms as u128) * 90;
         let entry = WatchHistoryEntry {
             history_id: self.next_history_id,
             user_id: s.user_id,
@@ -234,6 +251,10 @@ impl StreamAnalytics {
             completed,
         };
         self.next_history_id += 1;
+        if self.history.len() >= MAX_WATCH_HISTORY {
+            let excess = self.history.len() + 1 - MAX_WATCH_HISTORY;
+            self.history.drain(0..excess);
+        }
         self.history.push(entry.clone());
         Some(entry)
     }
@@ -323,6 +344,28 @@ impl StreamAnalytics {
     }
 }
 
+fn forbidden(msg: &str) -> HttpResponse {
+    let mut j = JsonBuf::new();
+    j.begin_object();
+    j.field_str("error", msg);
+    j.end_object();
+    HttpResponse::json(403, j.into_string())
+}
+
+fn require_user(catalog: &Catalog, req: &HttpRequest) -> Result<UserId, HttpResponse> {
+    req.auth_token()
+        .and_then(|t| catalog.user_by_token(&t))
+        .ok_or_else(|| HttpResponse::unauthorized("authentication required"))
+}
+
+fn require_admin(catalog: &Catalog, req: &HttpRequest) -> Result<UserId, HttpResponse> {
+    let uid = require_user(catalog, req)?;
+    if !catalog.is_admin(uid) {
+        return Err(forbidden("admin privileges required"));
+    }
+    Ok(uid)
+}
+
 pub fn handle_request(
     analytics: &mut StreamAnalytics,
     catalog: &Catalog,
@@ -331,13 +374,30 @@ pub fn handle_request(
     let path = req.path.trim_end_matches('/');
 
     if path == "/api/v1/analytics/sessions" && req.method == Method::Get {
+        if let Err(resp) = require_admin(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_get_sessions(analytics));
     }
     if path == "/api/v1/analytics/sessions" && req.method == Method::Post {
-        return Some(handle_post_session(analytics, catalog, req));
+        let caller = match require_user(catalog, req) {
+            Ok(u) => u,
+            Err(resp) => return Some(resp),
+        };
+        return Some(handle_post_session(analytics, catalog, caller, req));
     }
     if let Some(sid) = path.strip_prefix("/api/v1/analytics/sessions/") {
         if req.method == Method::Delete && !sid.is_empty() {
+            let caller = match require_user(catalog, req) {
+                Ok(u) => u,
+                Err(resp) => return Some(resp),
+            };
+            let Some(existing) = analytics.active.iter().find(|s| s.session_id == sid) else {
+                return Some(HttpResponse::not_found("session not found"));
+            };
+            if existing.user_id != caller && !catalog.is_admin(caller) {
+                return Some(forbidden("cannot terminate another user's stream session"));
+            }
             return Some(match analytics.stop_session(sid, req.now_epoch) {
                 Some(entry) => {
                     let mut j = JsonBuf::new();
@@ -353,6 +413,9 @@ pub fn handle_request(
         }
     }
     if path == "/api/v1/analytics/history" && req.method == Method::Get {
+        if let Err(resp) = require_admin(catalog, req) {
+            return Some(resp);
+        }
         return Some(handle_get_history(analytics, req.now_epoch));
     }
 
@@ -401,15 +464,38 @@ fn handle_get_sessions(analytics: &StreamAnalytics) -> HttpResponse {
 fn handle_post_session(
     analytics: &mut StreamAnalytics,
     catalog: &Catalog,
+    caller_uid: UserId,
     req: &HttpRequest,
 ) -> HttpResponse {
     let body = req.body_str();
+    let is_admin = catalog.is_admin(caller_uid);
     let session_id = json::extract_str(body, "session_id").unwrap_or_default();
-    let user_id = json::extract_u64(body, "user_id")
-        .map(UserId)
-        .unwrap_or_else(|| catalog.default_user_id());
-    let username = json::extract_str(body, "username")
-        .or_else(|| catalog.user(user_id).map(|u| u.username.clone()))
+
+    // Prevent non-admin users from hijacking another user's existing session_id
+    // or exhausting global session slots.
+    if !session_id.is_empty() {
+        if let Some(existing) = analytics.active.iter().find(|s| s.session_id == session_id) {
+            if existing.user_id != caller_uid && !is_admin {
+                return forbidden("cannot modify another user's stream session");
+            }
+        } else if analytics.active.len() >= MAX_ACTIVE_SESSIONS {
+            return HttpResponse::service_unavailable("maximum active stream sessions reached");
+        }
+    } else if analytics.active.len() >= MAX_ACTIVE_SESSIONS {
+        return HttpResponse::service_unavailable("maximum active stream sessions reached");
+    }
+
+    let user_id = if is_admin {
+        json::extract_u64(body, "user_id")
+            .map(UserId)
+            .filter(|uid| catalog.user(*uid).is_some())
+            .unwrap_or(caller_uid)
+    } else {
+        caller_uid
+    };
+    let username = catalog
+        .user(user_id)
+        .map(|u| u.username.clone())
         .unwrap_or_else(|| String::from("user"));
     let item_id = ItemId(json::extract_u64(body, "item_id").unwrap_or(0));
     let (item_title, item_kind, item_dur) = catalog

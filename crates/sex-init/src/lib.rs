@@ -24,6 +24,7 @@ pub mod config;
 pub mod dag;
 pub mod doctor;
 pub mod supervisor;
+pub mod tantalize;
 
 /// Canonical path of the declarative runit-style service & startup manifest.
 pub const SV_CONFIG_PATH: &str = "/system/sv.cfg";
@@ -66,4 +67,11 @@ pub use doctor::{Diagnostic, Doctor, DoctorReport, IssueKind, RepairAction, Seve
 pub use supervisor::{
     RuntimeRecord, ServiceState, Supervisor, SupervisorAction, DEFAULT_BACKOFF_MS,
     HEALTHY_UPTIME_RESET_MS, MAX_BACKOFF_MS,
+};
+pub use tantalize::{
+    authorize_control_op, default_boot_stage, launch_priority, pack_tantalize_stats,
+    unpack_tantalize_stats, BootStage, BootTimingReport, TantalizeLaunch, TantalizeScheduler,
+    ERR_DENIED, OP_DESKTOP_SHOWN, OP_DOCTOR, OP_FIX, OP_PING, OP_REPORT_EXIT, OP_RESTART,
+    OP_STATUS_SUMMARY, OP_TANTALIZE_STATS, OP_UNQUARANTINE, PD_DISPLAY, PD_SHELL,
+    PD_SPINDLE_VIEWS, POST_DESKTOP_FALLBACK_MS,
 };

@@ -106,32 +106,41 @@ pub struct Device {
 }
 
 impl Device {
-    pub fn bars(&self) -> &[Bar] { &self.bars[..self.bar_count as usize] }
+    pub fn bars(&self) -> &[Bar] { &self.bars[..(self.bar_count as usize).min(self.bars.len())] }
     pub fn bar(&self, index: u8) -> Option<Bar> { self.bars().iter().copied().find(|b| b.index == index) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// More buses are needed than the CFGBAR covers.
+    /// More buses are needed than the CFGBAR covers (or bridge nesting exceeded).
     OutOfBuses,
-    /// A BAR does not fit in what is left of MEMBAR1/MEMBAR2.
+    /// A BAR or bridge window does not fit in what is left of MEMBAR1/MEMBAR2.
     OutOfMemory { bus: u8, dev: u8, func: u8, bar: u8, length: u64 },
     /// More devices than the caller's list holds.
     TooManyDevices,
+    /// A MEMBAR window overflows the 64-bit address space.
+    InvalidWindow,
 }
 
 const BRIDGE_ALIGN: u64 = 1 << 20;
+const MAX_BRIDGE_DEPTH: u8 = 32;
 
 struct Cursor { next: u64, end: u64 }
 impl Cursor {
     fn take(&mut self, length: u64, align: u64) -> Option<u64> {
-        let at = self.next.checked_add(align - 1)? & !(align - 1);
-        let end = at.checked_add(length)?;
-        if end > self.end { return None; }
+        let at = self.next.checked_add(align.checked_sub(1)?).filter(|_| length > 0 && align.is_power_of_two())? & !(align - 1);
+        let end = at.checked_add(length).filter(|&e| e <= self.end)?;
         self.next = end;
         Some(at)
     }
-    fn align(&mut self, align: u64) { self.next = self.next.saturating_add(align - 1) & !(align - 1); }
+    /// Align up to `align` without ever moving backwards; caps at `self.end` if alignment
+    /// would overflow or exceed `self.end`. Returns `true` if the aligned position fits.
+    fn align_up(&mut self, align: u64) -> bool {
+        if !align.is_power_of_two() { return false; }
+        let aligned = self.next.checked_add(align - 1).map(|v| v & !(align - 1));
+        self.next = aligned.filter(|&a| a <= self.end).unwrap_or(self.end);
+        aligned.is_some_and(|a| a <= self.end)
+    }
 }
 
 struct Walk<'a, C: ConfigSpace> {
@@ -140,6 +149,7 @@ struct Walk<'a, C: ConfigSpace> {
     next_bus: u16,
     /// Absolute number of relative bus 0 (VMD's bus start: 0, 128 or 224).
     first: u16,
+    depth: u8,
     mem: Cursor,
     pref: Cursor,
     /// Non-prefetchable bridge windows are 32-bit; if MEMBAR1 lies above 4 GiB
@@ -149,18 +159,23 @@ struct Walk<'a, C: ConfigSpace> {
     found: usize,
 }
 
+fn valid_id(id: u32) -> bool { id != u32::MAX && !matches!(id & 0xFFFF, 0 | 0xFFFF) }
+
+fn checked_end(w: Window) -> Result<u64, Error> { w.base.checked_add(w.length).ok_or(Error::InvalidWindow) }
+
 /// Set up everything behind the VMD controller and list what is there.
 /// `first_bus` is the domain's first bus number (`bus_start`); `buses` is how
 /// many buses the CFGBAR covers (its length / 1 MiB). Returns how many entries
 /// of `out` were filled; bridges are listed too (with `bridge` set). Device
 /// bus numbers in `out` are relative, like `ConfigSpace`'s.
 pub fn configure<C: ConfigSpace>(cfg: &mut C, first_bus: u8, buses: u16, membar1: Window, membar2: Window, out: &mut [Device]) -> Result<usize, Error> {
-    let pref_base = membar2.base + MEMBAR2_RESERVED.min(membar2.length);
+    let (mem1_end, mem2_end) = (checked_end(membar1)?, checked_end(membar2)?);
+    let pref_base = membar2.base.checked_add(MEMBAR2_RESERVED.min(membar2.length)).ok_or(Error::InvalidWindow)?;
     let mut walk = Walk {
-        cfg, buses: buses.min(256 - first_bus as u16), next_bus: 1, first: first_bus as u16,
-        mem: Cursor { next: membar1.base, end: membar1.base + membar1.length },
-        pref: Cursor { next: pref_base, end: membar2.base + membar2.length },
-        mem_32bit: membar1.base + membar1.length <= 1 << 32,
+        cfg, buses: buses.min(256 - first_bus as u16), next_bus: 1, first: first_bus as u16, depth: 0,
+        mem: Cursor { next: membar1.base, end: mem1_end },
+        pref: Cursor { next: pref_base, end: mem2_end },
+        mem_32bit: mem1_end <= 1 << 32,
         out, found: 0,
     };
     if walk.buses == 0 { return Err(Error::OutOfBuses); }
@@ -175,112 +190,104 @@ const IO: u32 = 1 << 0;
 const INTX_OFF: u32 = 1 << 10;
 
 impl<C: ConfigSpace> Walk<'_, C> {
+    fn rd(&mut self, (b, d, f): (u8, u8, u8), off: u16) -> Option<u32> {
+        let v = self.cfg.read(b, d, f, off);
+        (v != u32::MAX).then_some(v)
+    }
+    fn wr(&mut self, (b, d, f): (u8, u8, u8), off: u16, v: u32) { self.cfg.write(b, d, f, off, v); }
+    fn wr_bar(&mut self, p: (u8, u8, u8), at: u16, wide: bool, lo: u32, hi: u32) {
+        self.wr(p, at, lo);
+        if wide { self.wr(p, at + 4, hi); }
+    }
+
     fn bus(&mut self, bus: u8) -> Result<(), Error> {
         for dev in 0..32u8 {
-            let id = self.cfg.read(bus, dev, 0, 0);
-            if id & 0xFFFF == 0xFFFF || id == 0 { continue; }
-            let multi = (self.cfg.read(bus, dev, 0, 0x0C) >> 16) & 0x80 != 0;
-            for func in 0..if multi { 8 } else { 1 } {
+            if !valid_id(self.cfg.read(bus, dev, 0, 0)) { continue; }
+            let Some(hdr0) = self.rd((bus, dev, 0), 0x0C) else { continue };
+            for func in 0..if hdr0 & 0x0080_0000 != 0 { 8 } else { 1 } {
                 let id = self.cfg.read(bus, dev, func, 0);
-                if id & 0xFFFF == 0xFFFF || id == 0 { continue; }
-                self.function(bus, dev, func, id)?;
+                if valid_id(id) { self.function((bus, dev, func), id)?; }
             }
         }
         Ok(())
     }
 
-    fn function(&mut self, bus: u8, dev: u8, func: u8, id: u32) -> Result<(), Error> {
-        let class = self.cfg.read(bus, dev, func, 0x08);
-        let header = (self.cfg.read(bus, dev, func, 0x0C) >> 16) as u8 & 0x7F;
-        let command = self.cfg.read(bus, dev, func, COMMAND) & 0xFFFF;
-        // Decoding off while BARs move.
-        self.cfg.write(bus, dev, func, COMMAND, command & !(MEMORY | IO | MASTER));
+    fn function(&mut self, p: (u8, u8, u8), id: u32) -> Result<(), Error> {
+        let (Some(class), Some(hdr), Some(cmd)) = (self.rd(p, 0x08), self.rd(p, 0x0C), self.rd(p, COMMAND)) else { return Ok(()) };
+        let (header, command) = ((hdr >> 16) as u8 & 0x7F, cmd & 0xFFFF);
+        self.wr(p, COMMAND, command & !(MEMORY | IO | MASTER));
         let slot = self.found;
         if slot >= self.out.len() { return Err(Error::TooManyDevices); }
         self.found += 1;
-        let mut d = Device { bus, dev, func, vendor: id as u16, device: (id >> 16) as u16,
-            class: (class >> 24) as u8, subclass: (class >> 16) as u8, prog_if: (class >> 8) as u8,
-            bridge: header == 1, ..Default::default() };
-        let bar_slots = match header { 0 => 6, 1 => 2, _ => 0 };
-        let mut index = 0u8;
-        while index < bar_slots {
-            let wide = self.bar(bus, dev, func, index, &mut d)?;
-            index += if wide { 2 } else { 1 };
-        }
-        if d.bridge { self.bridge(bus, dev, func)?; }
-        self.cfg.write(bus, dev, func, COMMAND, (command & !IO) | MEMORY | MASTER | INTX_OFF);
+        let (bus, dev, func) = p;
+        let mut d = Device { bus, dev, func, vendor: id as u16, device: (id >> 16) as u16, class: (class >> 24) as u8, subclass: (class >> 16) as u8, prog_if: (class >> 8) as u8, bridge: header == 1, ..Default::default() };
+        let slots = match header { 0 => 6, 1 => 2, _ => 0 };
+        let mut i = 0;
+        while i < slots { i += 1 + self.bar(p, i, slots, &mut d)? as u8; }
+        if d.bridge { self.bridge(p)?; }
+        self.wr(p, COMMAND, (command & !IO) | MEMORY | MASTER | INTX_OFF);
         self.out[slot] = d;
         Ok(())
     }
 
     /// Size one BAR and place it. Returns whether it took two slots.
-    fn bar(&mut self, bus: u8, dev: u8, func: u8, index: u8, d: &mut Device) -> Result<bool, Error> {
+    fn bar(&mut self, p: (u8, u8, u8), index: u8, slots: u8, d: &mut Device) -> Result<bool, Error> {
         let at = 0x10 + 4 * index as u16;
-        let low = self.cfg.read(bus, dev, func, at);
-        if low & 1 != 0 {
-            // I/O BARs are not decoded behind VMD; leave them closed.
-            return Ok(false);
-        }
-        let wide = (low >> 1) & 3 == 2;
-        let prefetchable = low & 8 != 0;
-        self.cfg.write(bus, dev, func, at, u32::MAX);
-        if wide { self.cfg.write(bus, dev, func, at + 4, u32::MAX); }
-        let mask = (self.cfg.read(bus, dev, func, at) & !0xF) as u64
-            | if wide { (self.cfg.read(bus, dev, func, at + 4) as u64) << 32 } else { 0xFFFF_FFFF_0000_0000 };
+        let Some(low) = self.rd(p, at).filter(|&l| l & 1 == 0) else { return Ok(false) };
+        let (bar_type, prefetchable) = ((low >> 1) & 3, low & 8 != 0);
+        let wide = bar_type == 2;
+        if (bar_type != 0 && !wide) || (wide && index + 1 >= slots) { return Ok(false); }
+        self.wr_bar(p, at, wide, u32::MAX, u32::MAX);
+        let Some(probe_lo) = self.rd(p, at).filter(|&v| v & 1 == 0) else { return Ok(wide) };
+        let probe_hi = if wide { self.cfg.read(p.0, p.1, p.2, at + 4) } else { u32::MAX };
+        let mask = (probe_lo & !0xF) as u64 | ((probe_hi as u64) << 32);
         let length = (!mask).wrapping_add(1);
-        if mask == 0xFFFF_FFFF_0000_0000 || length == 0 || !length.is_power_of_two() {
-            self.cfg.write(bus, dev, func, at, 0);
-            if wide { self.cfg.write(bus, dev, func, at + 4, 0); }
+        if (!wide && probe_lo & !0xF == 0) || mask == 0 || length == 0 || !length.is_power_of_two() {
+            self.wr_bar(p, at, wide, 0, 0);
             return Ok(wide);
         }
         let align = length.max(4096);
         let use_pref = wide && (prefetchable || !self.mem_32bit);
-        let address = if use_pref { self.pref.take(length, align) } else { self.mem.take(length, align) }
-            .or_else(|| if wide && !use_pref { self.pref.take(length, align) } else { None })
-            .ok_or(Error::OutOfMemory { bus, dev, func, bar: index, length })?;
-        if !wide && address >> 32 != 0 { return Err(Error::OutOfMemory { bus, dev, func, bar: index, length }); }
-        self.cfg.write(bus, dev, func, at, (address as u32 & !0xF) | (low & 0xF));
-        if wide { self.cfg.write(bus, dev, func, at + 4, (address >> 32) as u32); }
-        let n = d.bar_count as usize;
-        d.bars[n] = Bar { index, address, length, prefetchable, wide };
-        d.bar_count += 1;
+        let oom = Error::OutOfMemory { bus: p.0, dev: p.1, func: p.2, bar: index, length };
+        let mut addr = if use_pref { self.pref.take(length, align) } else { self.mem.take(length, align) };
+        if addr.is_none() && wide && !use_pref { addr = self.pref.take(length, align); }
+        let address = addr.ok_or(oom)?;
+        if !wide && address.checked_add(length).map_or(true, |end| end > 1 << 32) { return Err(oom); }
+        self.wr_bar(p, at, wide, (address as u32 & !0xF) | (low & 0xF), (address >> 32) as u32);
+        if let Some(s) = d.bars.get_mut(d.bar_count as usize) { *s = Bar { index, address, length, prefetchable, wide }; d.bar_count += 1; }
         Ok(wide)
     }
 
-    fn bridge(&mut self, bus: u8, dev: u8, func: u8) -> Result<(), Error> {
-        if self.next_bus >= self.buses { return Err(Error::OutOfBuses); }
-        let secondary = self.next_bus as u8;
+    fn bridge(&mut self, p: (u8, u8, u8)) -> Result<(), Error> {
+        if self.next_bus >= self.buses || self.depth >= MAX_BRIDGE_DEPTH { return Err(Error::OutOfBuses); }
+        let Some(bus_reg) = self.rd(p, 0x18) else { return Ok(()) };
+        let (sec, reg, first) = (self.next_bus as u8, bus_reg & 0xFF00_0000, self.first);
         self.next_bus += 1;
-        // Primary, secondary, subordinate (open to the end while we walk).
-        let reg = self.cfg.read(bus, dev, func, 0x18) & 0xFF00_0000;
-        let abs = |b: u16| (self.first + b) as u32;
-        self.cfg.write(bus, dev, func, 0x18, reg | abs(bus as u16) | abs(secondary as u16) << 8 | abs(self.buses - 1) << 16);
-        self.mem.align(BRIDGE_ALIGN);
-        self.pref.align(BRIDGE_ALIGN);
-        let (mem_start, pref_start) = (self.mem.next, self.pref.next);
-        self.bus(secondary)?;
-        self.mem.align(BRIDGE_ALIGN);
-        self.pref.align(BRIDGE_ALIGN);
-        let subordinate = (self.next_bus - 1) as u8;
-        let abs = |b: u16| (self.first + b) as u32;
-        self.cfg.write(bus, dev, func, 0x18, reg | abs(bus as u16) | abs(secondary as u16) << 8 | abs(subordinate as u16) << 16);
-        // I/O window closed (base above limit).
-        let io = self.cfg.read(bus, dev, func, 0x1C) & 0xFFFF_0000;
-        self.cfg.write(bus, dev, func, 0x1C, io | 0x00F0);
-        self.cfg.write(bus, dev, func, 0x30, 0x0000_FFFF);
-        // Memory window: 1 MiB units in bits 31:20 of base and limit.
-        let (mem_end, pref_end) = (self.mem.next, self.pref.next);
-        let mem = if self.mem_32bit { window_word(mem_start, mem_end) } else { window_word(0, 0) };
-        self.cfg.write(bus, dev, func, 0x20, mem);
-        // Prefetchable window, 64-bit.
-        self.cfg.write(bus, dev, func, 0x24, window_word(pref_start, pref_end) | 0x0001_0001);
-        if pref_end > pref_start {
-            self.cfg.write(bus, dev, func, 0x28, (pref_start >> 32) as u32);
-            self.cfg.write(bus, dev, func, 0x2C, ((pref_end - 1) >> 32) as u32);
-        } else {
-            self.cfg.write(bus, dev, func, 0x28, 0xFFFF_FFFF);
-            self.cfg.write(bus, dev, func, 0x2C, 0);
+        let bw = |sub: u16| reg | (first + p.0 as u16) as u32 | ((first + sec as u16) as u32) << 8 | ((first + sub) as u32) << 16;
+        self.wr(p, 0x18, bw(self.buses - 1));
+        self.mem.align_up(BRIDGE_ALIGN);
+        self.pref.align_up(BRIDGE_ALIGN);
+        let (m0, p0) = (self.mem.next, self.pref.next);
+        self.depth += 1;
+        let res = self.bus(sec);
+        self.depth -= 1;
+        res?;
+        let (mu, pu) = (self.mem.next > m0, self.pref.next > p0);
+        if (mu && !self.mem.align_up(BRIDGE_ALIGN)) || (pu && !self.pref.align_up(BRIDGE_ALIGN)) {
+            return Err(Error::OutOfMemory { bus: p.0, dev: p.1, func: p.2, bar: 0, length: BRIDGE_ALIGN });
         }
+        let (m1, p1) = (self.mem.next, self.pref.next);
+        let io = self.cfg.read(p.0, p.1, p.2, 0x1C) & 0xFFFF_0000;
+        let mem = if self.mem_32bit && mu { window_word(m0, m1) } else { 0x0000_FFF0 };
+        let pref = if pu { window_word(p0, p1) } else { 0x0000_FFF0 };
+        let (hb, hl) = if pu && p1 > p0 { ((p0 >> 32) as u32, ((p1 - 1) >> 32) as u32) } else { (u32::MAX, 0) };
+        self.wr(p, 0x18, bw(self.next_bus - 1));
+        self.wr(p, 0x1C, io | 0x00F0);
+        self.wr(p, 0x30, 0xFFFF);
+        self.wr(p, 0x20, mem);
+        self.wr(p, 0x24, pref | 0x0001_0001);
+        self.wr(p, 0x28, hb);
+        self.wr(p, 0x2C, hl);
         Ok(())
     }
 }

@@ -102,6 +102,9 @@ pub fn vendor_name(vendor: u16) -> &'static str {
         0x1b21 => "ASMedia",
         0x1033 => "NEC/Renesas",
         0x1912 => "Renesas",
+        0x27c6 => "Goodix",
+        0x06cb => "Synaptics",
+        0x04f3 => "ELAN",
         0x1d6a => "Aquantia",
         0x1af4 => "virtio",
         0x1b36 => "QEMU",
@@ -186,6 +189,8 @@ fn exact(vendor: u16, device: u16) -> Option<Device> {
         (0x1022, 0x17f0) => known("AMD XDNA 2 NPU", Nothing, Planned),
         (0x1022, 0x1587) => known("AMD USB 3.x xHCI (Strix Halo)", Usb, Driven),
         (0x10ec, 0xc852) => known("Realtek RTL8852CE Wi-Fi 6E", Net, Planned),
+        (0x14c3, 0x7925) | (0x14c3, 0x0717) => known("MediaTek MT7925 Wi-Fi 7", Net, Planned),
+        (0x14c3, 0x7927) => known("MediaTek MT7927 Wi-Fi 7", Net, Planned),
         (0x144d, 0xa80d) => known("NVMe SSD (Samsung PM9C1a)", Drive, Driven),
         // Intel Wi-Fi (iwlwifi family). Killer AX1675 is an AX210 or AX211 module.
         (0x8086, 0x2725) => known("Wi-Fi 6E AX210 / Killer AX1675x", Net, InProgress),
@@ -294,6 +299,19 @@ pub fn describe(id: Id) -> Device {
     })
 }
 
+/// Known USB biometric fingerprint readers (`InProgress` drivers in `sex-fingerprint`).
+pub fn describe_usb(vendor: u16, product: u16) -> Option<Device> {
+    use Service::Usb;
+    use Support::InProgress;
+    Some(match (vendor, product) {
+        (0x27c6, p) if (p & 0xFF00) == 0x5300 => known("Goodix 53xx Fingerprint Sensor", Usb, InProgress),
+        (0x27c6, p) if (p & 0xFF00) == 0x5500 => known("Goodix 55xx Fingerprint Sensor", Usb, InProgress),
+        (0x06cb, 0x00bd | 0x00df | 0x009a | 0x00fc) => known("Synaptics Prometheus Fingerprint Reader", Usb, InProgress),
+        (0x04f3, 0x0c4b | 0x0c58 | 0x0c00 | 0x0c6e) => known("ELAN USB Fingerprint Sensor", Usb, InProgress),
+        _ => return None,
+    })
+}
+
 /// True for Intel Volume Management Device controllers (RST "RAID On").
 pub fn is_vmd(id: Id) -> bool {
     id.vendor == 0x8086 && matches!(id.device, 0x9a0b | 0x467f | 0x4c3d | 0xa77f | 0x7d0b | 0xad0b | 0xb60b | 0x201d | 0x28c0)
@@ -310,6 +328,7 @@ pub fn advice(id: Id) -> Option<&'static str> {
         (0x03, _) if id.vendor == 0x10de => Some("NVIDIA GPU has no native driver yet: the picture comes from the firmware framebuffer. On a laptop, Hybrid mode lets the Intel GPU drive the panel"),
         (0x02, 0x80) if id.vendor == 0x8086 => Some("Intel Wi-Fi driver is new and untried on this machine: join with Spindle `wifi join N PASSWORD`; if it fails, use Ethernet and save `hw` output"),
         (0x02, 0x80) if id.vendor == 0x10ec && id.device == 0xc852 => Some("Realtek RTL8852CE Wi-Fi driver is planned, not written: use a USB Ethernet adapter or USB tether"),
+        (0x02, 0x80) if id.vendor == 0x14c3 && matches!(id.device, 0x7925 | 0x0717 | 0x7927) => Some("MediaTek MT7925/MT7927 Wi-Fi 7 driver is planned, not written: use a USB Ethernet adapter or USB tether"),
         (0x02, 0x80) => Some("no Wi-Fi driver for this maker yet: use Ethernet"),
         _ => None,
     }

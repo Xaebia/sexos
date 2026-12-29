@@ -8,6 +8,7 @@ license = "GPL-2.0-or-later OR MIT"
 path = "src/lib.rs"
 
 [dependencies]
+sex-display-mst = { path = "../sex-display-mst" }
 sex-kms = { path = "../sex-kms", optional = true }
 
 [features]
@@ -15,3 +16,6 @@ sex-kms = { path = "../sex-kms", optional = true }
 # logic does not, so a service without an allocator can still use it.
 default = ["kms"]
 kms = ["dep:sex-kms"]
+
+[dev-dependencies]
+harness = { path = "../harness", features = ["replay"] }

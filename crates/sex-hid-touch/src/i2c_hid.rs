@@ -66,12 +66,13 @@ pub fn set_feature(command_register: u16, data_register: u16, report_id: u8, pay
     let mut c = [0u8; 5];
     let n = command(command_register, OP_SET_REPORT, REPORT_FEATURE, report_id, &mut c);
     let has_id = usize::from(report_id != 0);
-    let data_len = 2 + has_id + payload.len();
-    let total = n + 2 + data_len;
+    let data_len = 2usize.checked_add(has_id)?.checked_add(payload.len())?;
+    let data_len_u16 = u16::try_from(data_len).ok()?;
+    let total = n.checked_add(2)?.checked_add(data_len)?;
     if out.len() < total { return None; }
     out[..n].copy_from_slice(&c[..n]);
     out[n..n + 2].copy_from_slice(&data_register.to_le_bytes());
-    out[n + 2..n + 4].copy_from_slice(&(data_len as u16).to_le_bytes());
+    out[n + 2..n + 4].copy_from_slice(&data_len_u16.to_le_bytes());
     let mut at = n + 4;
     if report_id != 0 { out[at] = report_id; at += 1; }
     out[at..total].copy_from_slice(payload);
@@ -81,7 +82,7 @@ pub fn set_feature(command_register: u16, data_register: u16, report_id: u8, pay
 /// An input report as read from the input register: two length bytes (the length counts
 /// itself), then the report. A length of 0, 2, or 0xFFFF (bus glitch) means nothing new.
 pub fn input_payload(raw: &[u8]) -> Option<&[u8]> {
-    if raw.len() < 2 { return None; }
+    if raw.len() <= 2 { return None; }
     let len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
     if len <= 2 || len == 0xFFFF { return None; }
     raw.get(2..len.min(raw.len()))
@@ -140,7 +141,15 @@ mod tests {
     fn input_reports_frame() {
         assert_eq!(input_payload(&[0, 0, 9, 9]), None);
         assert_eq!(input_payload(&[2, 0]), None);
+        assert_eq!(input_payload(&[5, 0]), None);
         assert_eq!(input_payload(&[5, 0, 1, 2, 3, 0xEE]), Some(&[1u8, 2, 3][..]));
         assert_eq!(input_payload(&[0x40, 0, 1, 2]), Some(&[1u8, 2][..]));
+    }
+
+    #[test]
+    fn set_feature_rejects_u16_length_overflow() {
+        let big = [0u8; 65534];
+        let mut out = [0u8; 65550];
+        assert_eq!(set_feature(5, 6, 3, &big, &mut out), None);
     }
 }

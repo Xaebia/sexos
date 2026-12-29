@@ -16,11 +16,14 @@ extern crate alloc;
 
 pub mod html;
 
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 /// One element.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Default, Eq)]
 pub struct Node {
     /// The name as written, prefix included.
     pub name: String,
@@ -28,10 +31,158 @@ pub struct Node {
     pub children: Vec<Child>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Eq)]
 pub enum Child {
     Element(Node),
     Text(String),
+}
+
+impl Clone for Node {
+    fn clone(&self) -> Self {
+        enum Op<'a> {
+            EnterNode(&'a Node),
+            EnterText(&'a str),
+            Finish { name: &'a str, attrs: &'a [(String, String)], count: usize },
+        }
+        let mut ops: Vec<Op<'_>> = alloc::vec![Op::EnterNode(self)];
+        let mut out: Vec<Child> = Vec::new();
+        while let Some(op) = ops.pop() {
+            match op {
+                Op::EnterText(t) => out.push(Child::Text(String::from(t))),
+                Op::EnterNode(n) => {
+                    ops.push(Op::Finish { name: &n.name, attrs: &n.attrs, count: n.children.len() });
+                    for c in n.children.iter().rev() {
+                        match c {
+                            Child::Element(e) => ops.push(Op::EnterNode(e)),
+                            Child::Text(t) => ops.push(Op::EnterText(t)),
+                        }
+                    }
+                }
+                Op::Finish { name, attrs, count } => {
+                    let children = out.split_off(out.len() - count);
+                    out.push(Child::Element(Node {
+                        name: String::from(name),
+                        attrs: attrs.to_vec(),
+                        children,
+                    }));
+                }
+            }
+        }
+        match out.pop() {
+            Some(Child::Element(n)) => n,
+            _ => unreachable!("root op always yields one Node"),
+        }
+    }
+}
+
+impl Clone for Child {
+    fn clone(&self) -> Self {
+        match self {
+            Child::Element(n) => Child::Element(n.clone()),
+            Child::Text(t) => Child::Text(t.clone()),
+        }
+    }
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = alloc::vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            if a.name != b.name || a.attrs != b.attrs || a.children.len() != b.children.len() {
+                return false;
+            }
+            for (ca, cb) in a.children.iter().zip(&b.children) {
+                match (ca, cb) {
+                    (Child::Text(ta), Child::Text(tb)) if ta == tb => {}
+                    (Child::Element(ea), Child::Element(eb)) => stack.push((ea, eb)),
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+}
+
+impl PartialEq for Child {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Child::Element(a), Child::Element(b)) => a == b,
+            (Child::Text(a), Child::Text(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Debug for Node {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Step<'a> {
+            EnterNode(&'a Node),
+            EnterText(&'a str),
+            Str(&'static str),
+        }
+        let mut stack = alloc::vec![Step::EnterNode(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Str(s) => f.write_str(s)?,
+                Step::EnterText(t) => {
+                    f.write_str("Text(")?;
+                    fmt::Debug::fmt(t, f)?;
+                    f.write_str(")")?;
+                }
+                Step::EnterNode(n) => {
+                    f.write_str("Node { name: ")?;
+                    fmt::Debug::fmt(&n.name, f)?;
+                    f.write_str(", attrs: ")?;
+                    fmt::Debug::fmt(&n.attrs, f)?;
+                    f.write_str(", children: [")?;
+                    stack.push(Step::Str("] }"));
+                    for (idx, c) in n.children.iter().enumerate().rev() {
+                        match c {
+                            Child::Element(e) => {
+                                stack.push(Step::Str(")"));
+                                stack.push(Step::EnterNode(e));
+                                stack.push(Step::Str("Element("));
+                            }
+                            Child::Text(t) => stack.push(Step::EnterText(t)),
+                        }
+                        if idx > 0 {
+                            stack.push(Step::Str(", "));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Child {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Child::Element(n) => {
+                f.write_str("Element(")?;
+                fmt::Debug::fmt(n, f)?;
+                f.write_str(")")
+            }
+            Child::Text(t) => {
+                f.write_str("Text(")?;
+                fmt::Debug::fmt(t, f)?;
+                f.write_str(")")
+            }
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        if self.children.is_empty() { return; }
+        let mut stack = core::mem::take(&mut self.children);
+        while let Some(child) = stack.pop() {
+            if let Child::Element(mut node) = child {
+                stack.append(&mut node.children);
+            }
+        }
+    }
 }
 
 /// The part of `name` after any `prefix:`.
@@ -60,16 +211,32 @@ impl Node {
     }
     /// The first element called `name` at any depth below this one, in document order.
     pub fn find(&self, name: &str) -> Option<&Node> {
-        for e in self.elements() {
+        let mut stack: Vec<&Node> = Vec::new();
+        for c in self.children.iter().rev() {
+            if let Child::Element(e) = c { stack.push(e); }
+        }
+        while let Some(e) = stack.pop() {
             if e.is(name) { return Some(e); }
-            if let Some(f) = e.find(name) { return Some(f); }
+            for c in e.children.iter().rev() {
+                if let Child::Element(ch) = c { stack.push(ch); }
+            }
         }
         None
     }
     /// Every element called `name` below this one, in document order (not below a match).
     pub fn find_all<'a>(&'a self, name: &str, out: &mut Vec<&'a Node>) {
-        for e in self.elements() {
-            if e.is(name) { out.push(e); } else { e.find_all(name, out); }
+        let mut stack: Vec<&'a Node> = Vec::new();
+        for c in self.children.iter().rev() {
+            if let Child::Element(e) = c { stack.push(e); }
+        }
+        while let Some(e) = stack.pop() {
+            if e.is(name) {
+                out.push(e);
+            } else {
+                for c in e.children.iter().rev() {
+                    if let Child::Element(ch) = c { stack.push(ch); }
+                }
+            }
         }
     }
     /// All the text inside, concatenated.
@@ -79,8 +246,16 @@ impl Node {
         s
     }
     fn text_into(&self, s: &mut String) {
-        for c in &self.children {
-            match c { Child::Text(t) => s.push_str(t), Child::Element(e) => e.text_into(s) }
+        let mut stack: Vec<&Child> = self.children.iter().rev().collect();
+        while let Some(c) = stack.pop() {
+            match c {
+                Child::Text(t) => s.push_str(t),
+                Child::Element(e) => {
+                    for ch in e.children.iter().rev() {
+                        stack.push(ch);
+                    }
+                }
+            }
         }
     }
     /// The text inside with runs of white space made one space and the ends trimmed.
@@ -107,58 +282,245 @@ const VOID: &[&str] = &["br", "img", "hr", "input", "area", "base", "col", "embe
 /// the element at this depth, so walking or dropping a tree never recurses further than
 /// this however the input nests (issue #301: unclosed tags overflowed the stack).
 pub const MAX_DEPTH: usize = 256;
+/// Maximum attributes stored per element.
+pub const MAX_ATTRS: usize = 1024;
+/// Maximum child element nodes allocated per parse.
+pub const MAX_NODES: usize = 250_000;
+/// Maximum open flattened tags tracked by name before switching to O(1) depth counting.
+pub const MAX_FLATTENED: usize = 65_536;
+/// Maximum input bytes parsed (truncated cleanly on a UTF-8 char boundary).
+pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 
-/// Reads `text` into a tree. The returned node is a nameless root holding the
-/// document's top-level elements (normally one).
-pub fn parse(text: &str) -> Node {
+/// Resource limits enforced by [`parse_with_limits`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub max_depth: usize,
+    pub max_attrs: usize,
+    pub max_nodes: usize,
+    pub max_flattened: usize,
+    pub max_bytes: usize,
+}
+
+impl Limits {
+    pub const DEFAULT: Self = Self {
+        max_depth: MAX_DEPTH,
+        max_attrs: MAX_ATTRS,
+        max_nodes: MAX_NODES,
+        max_flattened: MAX_FLATTENED,
+        max_bytes: MAX_BYTES,
+    };
+}
+
+impl Default for Limits {
+    fn default() -> Self { Self::DEFAULT }
+}
+
+/// Tracks open tag names in nesting order with O(log K) lookup and amortized O(1)
+/// push/pop (K = distinct currently-open tag names). Uses `BTreeMap` for `#![no_std]`
+/// compatibility and immunity to hash-flooding DoS.
+struct TagStack {
+    stack: Vec<u32>,
+    ids: BTreeMap<Rc<str>, u32>,
+    names: Vec<Option<Rc<str>>>,
+    positions: Vec<Vec<usize>>,
+    free_ids: Vec<u32>,
+    scratch: String,
+    overflow: usize,
+    max_tracked: usize,
+}
+
+impl TagStack {
+    fn new(max_tracked: usize) -> Self {
+        Self {
+            stack: Vec::new(),
+            ids: BTreeMap::new(),
+            names: Vec::new(),
+            positions: Vec::new(),
+            free_ids: Vec::new(),
+            scratch: String::new(),
+            overflow: 0,
+            max_tracked: max_tracked.min(u32::MAX as usize),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.stack.clear();
+        self.ids.clear();
+        self.names.clear();
+        self.positions.clear();
+        self.free_ids.clear();
+        self.overflow = 0;
+    }
+
+    fn key_into<'a>(scratch: &'a mut String, name: &'a str) -> &'a str {
+        if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            return name;
+        }
+        scratch.clear();
+        scratch.reserve(name.len());
+        for c in name.chars() {
+            scratch.push(c.to_ascii_lowercase());
+        }
+        scratch.as_str()
+    }
+
+    fn push(&mut self, name: &str) {
+        if self.stack.len() >= self.max_tracked {
+            self.overflow = self.overflow.saturating_add(1);
+            return;
+        }
+        let key = Self::key_into(&mut self.scratch, name);
+        let id = if let Some(&id) = self.ids.get(key) {
+            id
+        } else {
+            let shared: Rc<str> = Rc::from(key);
+            let id = if let Some(reused) = self.free_ids.pop() {
+                self.names[reused as usize] = Some(Rc::clone(&shared));
+                reused
+            } else {
+                let id = self.names.len() as u32;
+                self.names.push(Some(Rc::clone(&shared)));
+                self.positions.push(Vec::new());
+                id
+            };
+            self.ids.insert(shared, id);
+            id
+        };
+        let pos = self.stack.len();
+        self.stack.push(id);
+        self.positions[id as usize].push(pos);
+    }
+
+    fn close_matching(&mut self, name: &str) -> Option<usize> {
+        if name.is_empty() {
+            return None;
+        }
+        if self.overflow > 0 {
+            self.overflow -= 1;
+            return Some(self.stack.len());
+        }
+        if self.stack.is_empty() {
+            return None;
+        }
+        let key = Self::key_into(&mut self.scratch, name);
+        let id = *self.ids.get(key)?;
+        let at = *self.positions[id as usize].last()?;
+        while self.stack.len() > at {
+            let popped = self.stack.pop().unwrap() as usize;
+            self.positions[popped].pop();
+            if self.positions[popped].is_empty() {
+                if let Some(old_name) = self.names[popped].take() {
+                    self.ids.remove(old_name.as_ref());
+                }
+                self.free_ids.push(popped as u32);
+            }
+        }
+        Some(at)
+    }
+}
+
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() { return s.len(); }
+    let mut i = max;
+    while i > 0 && !s.is_char_boundary(i) { i -= 1; }
+    i
+}
+
+fn push_text(stack: &mut [Node], t: &str) {
+    if t.is_empty() { return; }
+    let Some(top) = stack.last_mut() else { return; };
+    if let Some(Child::Text(prev)) = top.children.last_mut() {
+        prev.push_str(t);
+    } else {
+        top.children.push(Child::Text(String::from(t)));
+    }
+}
+
+/// Reads `text` into a tree using [`Limits::DEFAULT`]. The returned node is a nameless
+/// root holding the document's top-level elements (normally one).
+pub fn parse(text: &str) -> Node { parse_with_limits(text, Limits::DEFAULT) }
+
+/// Reads `text` into a tree while enforcing `limits`.
+pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
+    let text = &text[..floor_char_boundary(text, limits.max_bytes)];
     let b = text.as_bytes();
     let mut stack: Vec<Node> = Vec::new();
     stack.push(Node::default());
-    // Names of elements opened past MAX_DEPTH, so their end tags close them and not an
-    // ancestor of the same name.
-    let mut flattened: Vec<String> = Vec::new();
+    let mut kept = TagStack::new(limits.max_depth);
+    // Names of elements opened past `limits.max_depth` (or past `limits.max_nodes`),
+    // so their end tags close them and not an ancestor of the same name.
+    let mut flattened = TagStack::new(limits.max_flattened);
+    let mut nodes: usize = 0;
     let mut i = 0;
-    let push_text = |stack: &mut Vec<Node>, t: String| {
-        if t.is_empty() { return; }
-        let top = stack.last_mut().unwrap();
-        if let Some(Child::Text(prev)) = top.children.last_mut() { prev.push_str(&t); } else { top.children.push(Child::Text(t)); }
-    };
     while i < b.len() {
         if b[i] != b'<' {
             let end = memchr(b'<', &b[i..]).map_or(b.len(), |n| i + n);
-            push_text(&mut stack, decode(&text[i..end]));
+            let slice = &text[i..end];
+            if slice.contains('&') {
+                push_text(&mut stack, &decode(slice));
+            } else {
+                push_text(&mut stack, slice);
+            }
             i = end;
             continue;
         }
         let rest = &text[i..];
         if rest.starts_with("<!--") {
-            i = rest.find("-->").map_or(b.len(), |n| i + n + 3);
+            i = rest[4..].find("-->").map_or(b.len(), |n| i + 4 + n + 3);
         } else if rest.starts_with("<![CDATA[") {
-            let end = rest.find("]]>").map_or(rest.len(), |n| n);
-            push_text(&mut stack, String::from(&rest[9..end.max(9)]));
-            i += (end + 3).min(rest.len());
+            let end = rest[9..].find("]]>").map_or(rest.len(), |n| 9 + n);
+            push_text(&mut stack, &rest[9..end]);
+            i += end.saturating_add(3).min(rest.len());
         } else if rest.starts_with("<?") {
-            i = rest.find("?>").map_or(b.len(), |n| i + n + 2);
+            i = rest[2..].find("?>").map_or(b.len(), |n| i + 2 + n + 2);
         } else if rest.starts_with("<!") {
-            // A doctype, perhaps with an internal subset in brackets.
-            let mut depth = 0i32;
+            // A doctype, perhaps with an internal subset in brackets. Custom entities are
+            // never expanded, so DTD billion-laughs payloads cannot amplify. Track quotes
+            // and comments inside the declaration so `]`, `[`, or `>` inside them cannot
+            // terminate the DOCTYPE early or swallow the rest of the document.
+            let mut depth = 0usize;
+            let mut quote: Option<u8> = None;
             let mut j = 2;
             let rb = rest.as_bytes();
             while j < rb.len() {
-                match rb[j] { b'[' => depth += 1, b']' => depth -= 1, b'>' if depth <= 0 => break, _ => {} }
+                if let Some(q) = quote {
+                    if rb[j] == q {
+                        quote = None;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if rb[j..].starts_with(b"<!--") {
+                    j = rb[j + 4..].windows(3).position(|w| w == b"-->")
+                        .map_or(rb.len(), |n| j + 4 + n + 3);
+                    continue;
+                }
+                if rb[j..].starts_with(b"<?") {
+                    j = rb[j + 2..].windows(2).position(|w| w == b"?>")
+                        .map_or(rb.len(), |n| j + 2 + n + 2);
+                    continue;
+                }
+                match rb[j] {
+                    b'"' | b'\'' => quote = Some(rb[j]),
+                    b'[' => depth = depth.saturating_add(1),
+                    b']' => depth = depth.saturating_sub(1),
+                    b'>' if depth == 0 => break,
+                    _ => {}
+                }
                 j += 1;
             }
-            i += (j + 1).min(rest.len());
+            i += j.saturating_add(1).min(rest.len());
         } else if rest.starts_with("</") {
             let end = memchr(b'>', &b[i..]).map_or(b.len(), |n| i + n);
             let name = text[i + 2..end].trim();
             i = (end + 1).min(b.len());
-            if let Some(at) = flattened.iter().rposition(|n| n.eq_ignore_ascii_case(name)) {
-                flattened.truncate(at);
+            if flattened.close_matching(name).is_some() {
                 continue;
             }
             // Close up to the matching element, if it is open at all.
-            if let Some(at) = stack.iter().rposition(|n| n.name.eq_ignore_ascii_case(name)).filter(|at| *at > 0) {
+            if let Some(pos) = kept.close_matching(name) {
+                flattened.clear();
+                let at = pos + 1;
                 while stack.len() > at {
                     let done = stack.pop().unwrap();
                     stack.last_mut().unwrap().children.push(Child::Element(done));
@@ -170,11 +532,14 @@ pub fn parse(text: &str) -> Node {
             while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' && b[j] != b'/' { j += 1; }
             let name = &text[i + 1..j];
             if name.is_empty() || !(b[i + 1].is_ascii_alphabetic() || b[i + 1] == b'_' || b[i + 1] >= 0x80) {
-                push_text(&mut stack, String::from("<"));
+                push_text(&mut stack, "<");
                 i += 1;
                 continue;
             }
+            let lower = local(name);
+            let keep_node = nodes < limits.max_nodes;
             let mut attrs = Vec::new();
+            let mut has_attrs = false;
             let mut empty = false;
             loop {
                 while j < b.len() && b[j].is_ascii_whitespace() { j += 1; }
@@ -185,6 +550,7 @@ pub fn parse(text: &str) -> Node {
                 while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'=' && b[j] != b'>' && b[j] != b'/' { j += 1; }
                 let key = &text[k0..j];
                 while j < b.len() && b[j].is_ascii_whitespace() { j += 1; }
+                let store = keep_node && !key.is_empty() && attrs.len() < limits.max_attrs;
                 let mut value = String::new();
                 if j < b.len() && b[j] == b'=' {
                     j += 1;
@@ -193,44 +559,58 @@ pub fn parse(text: &str) -> Node {
                         let q = b[j];
                         let v0 = j + 1;
                         let v1 = memchr(q, &b[v0..]).map_or(b.len(), |n| v0 + n);
-                        value = decode(&text[v0..v1]);
+                        if store { value = decode(&text[v0..v1]); }
                         j = (v1 + 1).min(b.len());
                     } else {
                         let v0 = j;
                         while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' { j += 1; }
-                        value = decode(&text[v0..j]);
+                        if store { value = decode(&text[v0..j]); }
                     }
                 }
                 if !key.is_empty() {
                     empty = false;
-                    attrs.push((String::from(key), value));
-                } else {
+                    has_attrs = true;
+                    if store { attrs.push((String::from(key), value)); }
+                } else if j < b.len() {
                     // Skip the stray character whole: stepping one byte could land inside
                     // a UTF-8 sequence and the next slice would panic (issue #261).
-                    j += text[j.min(text.len())..].chars().next().map_or(1, char::len_utf8);
+                    j += text[j..].chars().next().map_or(1, char::len_utf8);
+                } else {
+                    break;
                 }
             }
-            i = j;
-            let node = Node { name: String::from(name), attrs, children: Vec::new() };
-            let lower = local(name);
+            i = j.min(b.len());
             let void = VOID.iter().any(|v| v.eq_ignore_ascii_case(lower))
-                || (!node.attrs.is_empty() && (lower.eq_ignore_ascii_case("link") || lower.eq_ignore_ascii_case("meta")));
+                || (has_attrs && (lower.eq_ignore_ascii_case("link") || lower.eq_ignore_ascii_case("meta")));
             if empty || void {
-                stack.last_mut().unwrap().children.push(Child::Element(node));
+                if keep_node {
+                    nodes += 1;
+                    let node = Node { name: String::from(name), attrs, children: Vec::new() };
+                    stack.last_mut().unwrap().children.push(Child::Element(node));
+                }
             } else if lower.eq_ignore_ascii_case("script") || lower.eq_ignore_ascii_case("style") {
                 // Raw text up to the end tag, kept so a caller may look but never parsed.
-                let close = alloc::format!("</{name}");
-                let end = find_ci(&text[i..], &close).map_or(b.len(), |n| i + n);
-                let mut node = node;
-                if end > i { node.children.push(Child::Text(String::from(&text[i..end]))); }
-                stack.last_mut().unwrap().children.push(Child::Element(node));
+                let end = find_raw_end_tag(&text[i..], name).map_or(b.len(), |n| i + n);
+                if keep_node {
+                    nodes += 1;
+                    let mut node = Node { name: String::from(name), attrs, children: Vec::new() };
+                    if end > i { node.children.push(Child::Text(String::from(&text[i..end]))); }
+                    stack.last_mut().unwrap().children.push(Child::Element(node));
+                }
                 i = memchr(b'>', &b[end.min(b.len())..]).map_or(b.len(), |n| end + n + 1);
-            } else if stack.len() > MAX_DEPTH {
-                // Too deep: keep the element, empty, and let its contents join its parent.
-                flattened.push(node.name.clone());
-                stack.last_mut().unwrap().children.push(Child::Element(node));
+            } else if stack.len() > limits.max_depth || !keep_node {
+                // Too deep (or past max_nodes): keep the element empty if budget remains,
+                // and track its name in `flattened` so its close tag balances cleanly.
+                flattened.push(name);
+                if keep_node {
+                    nodes += 1;
+                    let node = Node { name: String::from(name), attrs, children: Vec::new() };
+                    stack.last_mut().unwrap().children.push(Child::Element(node));
+                }
             } else {
-                stack.push(node);
+                nodes += 1;
+                kept.push(name);
+                stack.push(Node { name: String::from(name), attrs, children: Vec::new() });
             }
         }
     }
@@ -242,10 +622,29 @@ pub fn parse(text: &str) -> Node {
 }
 
 fn memchr(c: u8, b: &[u8]) -> Option<usize> { b.iter().position(|x| *x == c) }
-fn find_ci(hay: &str, needle: &str) -> Option<usize> {
-    let (h, n) = (hay.as_bytes(), needle.as_bytes());
-    if n.len() > h.len() { return None; }
-    (0..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+fn find_raw_end_tag(hay: &str, name: &str) -> Option<usize> {
+    let h = hay.as_bytes();
+    let n = name.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = memchr(b'<', &h[pos..]) {
+        let start = pos + rel;
+        let after_lt = start + 1;
+        if after_lt >= h.len() { return None; }
+        if h[after_lt] == b'/' {
+            let name_start = after_lt + 1;
+            if let Some(name_end) = name_start.checked_add(n.len()).filter(|&e| e <= h.len()) {
+                if h[name_start..name_end].eq_ignore_ascii_case(n)
+                    && (name_end == h.len()
+                        || matches!(h[name_end], b'>' | b'/')
+                        || h[name_end].is_ascii_whitespace())
+                {
+                    return Some(start);
+                }
+            }
+        }
+        pos = after_lt;
+    }
+    None
 }
 
 /// Entities replaced by their characters; an unknown one stays as written.
@@ -301,19 +700,64 @@ fn entity(name: &str) -> Option<char> {
 pub fn text_of(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) { return String::from_utf8_lossy(rest).into_owned(); }
     let utf16 = |rest: &[u8], be: bool| {
-        let units = rest.chunks_exact(2).map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
-        char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect::<String>()
+        let mut chunks = rest.chunks_exact(2);
+        let odd = !chunks.remainder().is_empty();
+        let units = (&mut chunks)
+            .map(|c| if be { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) });
+        let mut out = char::decode_utf16(units).map(|r| r.unwrap_or('\u{FFFD}')).collect::<String>();
+        if odd { out.push('\u{FFFD}'); }
+        out
     };
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) { return utf16(rest, false); }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) { return utf16(rest, true); }
     let head = &bytes[..bytes.len().min(200)];
-    let decl_end = head.windows(2).position(|w| w == b"?>").unwrap_or(0);
-    let decl = String::from_utf8_lossy(&head[..decl_end]).to_ascii_lowercase();
-    let encoding = decl.split("encoding=").nth(1).map(|v| v.trim_start_matches(['"', '\'']).split(['"', '\'']).next().unwrap_or("")).unwrap_or("");
+    let trimmed_start = head.iter().position(|b| !b.is_ascii_whitespace()).map_or(&[][..], |p| &head[p..]);
+    let encoding = if trimmed_start.starts_with(b"<?xml")
+        && trimmed_start.get(5).is_some_and(u8::is_ascii_whitespace)
+    {
+        let decl_end = trimmed_start.windows(2).position(|w| w == b"?>").unwrap_or(0);
+        let decl = String::from_utf8_lossy(&trimmed_start[..decl_end]).to_ascii_lowercase();
+        decl_encoding(&decl).pipe_encoding()
+    } else {
+        Encoding::Utf8
+    };
     match encoding {
-        "windows-1251" | "cp1251" => bytes.iter().map(|&b| cp1251(b)).collect(),
-        "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" => bytes.iter().map(|&b| char::from(b)).collect(),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+        Encoding::Cp1251 => bytes.iter().map(|&b| cp1251(b)).collect(),
+        Encoding::Latin1 => bytes.iter().map(|&b| char::from(b)).collect(),
+        Encoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+fn decl_encoding(decl: &str) -> &str {
+    let mut offset = 0;
+    while let Some(rel) = decl[offset..].find("encoding") {
+        let start = offset + rel;
+        offset = start + "encoding".len();
+        if start == 0 || !decl.as_bytes()[start - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let Some(rest) = decl[offset..].trim_start().strip_prefix('=') else { continue };
+        let r = rest.trim_start();
+        let Some(q) = r.chars().next().filter(|&c| c == '"' || c == '\'') else { continue };
+        if let Some(val) = r[1..].split(q).next() {
+            return val;
+        }
+    }
+    ""
+}
+
+enum Encoding { Utf8, Cp1251, Latin1 }
+
+trait EncodingStr {
+    fn pipe_encoding(self) -> Encoding;
+}
+impl EncodingStr for &str {
+    fn pipe_encoding(self) -> Encoding {
+        match self {
+            "windows-1251" | "cp1251" => Encoding::Cp1251,
+            "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" => Encoding::Latin1,
+            _ => Encoding::Utf8,
+        }
     }
 }
 

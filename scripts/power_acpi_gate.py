@@ -5,7 +5,7 @@ Boot 1: the power button (QMP system_powerdown raises the SCI) opens the Shell's
 dialog; Enter on it starts a shut down; Files flushes and answers; the kernel enters S5 and
 QEMU ends by itself (no -no-shutdown).
 Boot 2: Restart from the desktop launcher; Files flushes, the kernel resets through the
-FADT reset register and the machine boots again; then Shut Down from the launcher ends it.
+full 0xCF9 reset (stage 0x45) and the machine boots again; then Shut Down from the launcher ends it.
 """
 import argparse,os,re,shutil,subprocess,sys,time
 from pathlib import Path
@@ -17,7 +17,7 @@ FAIL=r'KERNEL PANIC|KERNEL PAGE FAULT|DOUBLE FAULT|GP FAULT|panicked at|\[acpi\.
 
 def launch(iso,disk,out,tag,reboot):
  serial=out/f'{tag}-serial.log';sock=Path('/tmp')/f'sex-power-{os.getpid()}-{tag}.sock'
- cmd=['qemu-system-x86_64','-M','q35','-cpu','max,+pku,+rdseed','-smp',os.environ.get('SEXOS_GATE_CORES','1'),'-m','512M','-vga','none','-device','VGA,xres=1280,yres=800',
+ cmd=['qemu-system-x86_64','-M','q35','-cpu','max,+pku,+rdseed,+invtsc,+tsc-deadline','-smp',os.environ.get('SEXOS_GATE_CORES','1'),'-m','512M','-vga','none','-device','VGA,xres=1280,yres=800',
       '-device','nec-usb-xhci,id=xhci','-device','usb-tablet,bus=xhci.0','-cdrom',str(iso),'-drive',f'if=none,id=nvm,file={disk},format=raw','-device','nvme,serial=sexos01,drive=nvm',
       '-serial',f'file:{serial}','-qmp',f'unix:{sock},server=on,wait=off','-display','none','-nic','none',*([]if reboot else['-no-reboot'])]
  proc=subprocess.Popen(cmd,stdout=(out/f'{tag}-qemu.log').open('w'),stderr=subprocess.STDOUT);began=time.monotonic()
@@ -46,6 +46,10 @@ def launch(iso,disk,out,tag,reboot):
  return dict(q=q,proc=proc,text=text,wait=wait,ended=ended,stop=stop,began=began)
 
 def desktop(g,start=0):
+ # The kernel's timer line (kernel/src/apic.rs). Whether QEMU passes the TSC-deadline
+ # timer and an invariant TSC through depends on the runner (KVM or TCG), so only log them.
+ # After a restart `start` is past the [acpi.power] line, which the timer line precedes.
+ if start==0:print(g['wait'](r'\[timer\.source\] [^\n]*',start)[0],flush=True)
  g['wait'](r'\[acpi\.power\] s5=1 ',start)
  g['wait'](r'\[shell.app.registered.reply\] target=15 .*committed=1',start,240)
  g['wait'](r'\[linen.disk.publish.done\]',start,240)
@@ -84,9 +88,10 @@ def main():
   s=len(g['text']());palette_select(key,'Restart',commands);g['q'].key('ret')
   g['wait'](r'\[shell\.power\.request\] op=restart ok=1',s,30)
   g['wait'](r'\[files\.power\.flush\] op=3 flushed=\d document_saves_done=1',s,30)
-  g['wait'](r'\[acpi\.power\.restart\] method=fadt_reset_register',s,30)
-  # The same QEMU process boots again.
-  again=g['wait'](r'\[acpi\.power\] s5=1 ',s+1,180).start()+s+1
+  g['wait'](r'\[acpi\.power\.restart\] method=port_cf9_full',s,30)
+  # The same QEMU process boots again and reports the full-reset stage mark.
+  mark=g['wait'](r'\[power\.last_end\] stage=0x45\b',s+1,180)
+  again=g['wait'](r'\[acpi\.power\] s5=1 ',s+1+mark.end(),180).start()+s+1+mark.end()
   if len(re.findall(r'\[acpi\.power\] s5=1 ',g['text']()))!=boots+1:raise RuntimeError('restart did not boot again')
   desktop(g,again)
   s=len(g['text']());palette_select(key,'ShutDown',commands);t0=time.monotonic();g['q'].key('ret')

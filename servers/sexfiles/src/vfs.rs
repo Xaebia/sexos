@@ -70,11 +70,21 @@ pub(crate) fn diskfs_bridge_buf_len() -> u64 {
     DISKFS_BRIDGE_BUF_LEN.load(Ordering::Relaxed)
 }
 
-/// The block buffer for any use. Its holder may write anything into it, so the file
-/// data a sequential reader keeps there (`fs_service::held`) is dropped first.
+/// The block buffer for single-page bridge / metadata use (up to `BLOCK_MAX_XFER` = 4 KiB
+/// at offset 0). Reserves only the leading 4 KiB scratch prefix of `SLOT_BLOCK_BUFFER`
+/// when the shared buffer is at least 2 pages (`>= 8 KiB`), leaving trailing sequential
+/// read-ahead data (`fs_service::held`) intact. Smaller buffers fall back cleanly to
+/// dropping all held state. Callers writing more than 4 KiB into the buffer before
+/// sending a block command must call `held::clobbered(n)` or `held::drop_all()`.
 pub(crate) fn diskfs_bridge_get_buf_va() -> u64 {
-    crate::fs_service::held::drop_all();
-    diskfs_bridge_buf_peek()
+    let va = diskfs_bridge_buf_peek();
+    let len = if va == 0 || va == u64::MAX {
+        0
+    } else {
+        DISKFS_BRIDGE_BUF_LEN.load(Ordering::Relaxed)
+    };
+    crate::fs_service::held::reserve_scratch(len, sex_pdx::BLOCK_MAX_XFER);
+    va
 }
 
 /// The block buffer for file data reads, which keep track of what it holds themselves.
@@ -116,7 +126,7 @@ fn handle_diskfs_select(path_id: u64, caller_pd: u32) -> u64 {
         path_id
     ); }
 
-    let buf_va = diskfs_bridge_get_buf_va();
+    let buf_va = diskfs_bridge_buf_peek();
     if buf_va == 0 || buf_va == u64::MAX {
         crate::pdx::serial_println!(
             "[sexfiles.bridge.diskfs.select.err] reason=view_failed"
@@ -907,6 +917,7 @@ fn v4_indirect_write(i: usize, buf_va: u64, extents: &[V4Extent], count: usize) 
         for b in sector[off..off + 4].iter() { h ^= *b as u32; h = h.wrapping_mul(0x0100_0193); }
     }
     sector[8..12].copy_from_slice(&h.to_le_bytes());
+    crate::fs_service::held::clobbered(512);
     unsafe {
         let p = buf_va as *mut u8;
         for k in 0..512 { core::ptr::write_volatile(p.add(k), sector[k]); }
@@ -930,6 +941,7 @@ fn v4_indirect_write(i: usize, buf_va: u64, extents: &[V4Extent], count: usize) 
 /// The existing peer-bound block region and permanent DMA lease cover one
 /// full page. The driver validates the entire interval inside the V4 pool.
 fn v4_zero_block(start_lba: u64, buf_va: u64) -> Result<(), u64> {
+    crate::fs_service::held::clobbered(4096);
     unsafe {
         let p = buf_va as *mut u8;
         for k in 0..4096 { core::ptr::write_volatile(p.add(k), 0u8); }
@@ -954,6 +966,7 @@ fn v4_zero_tail(e: V4Extent, keep_len: u64, buf_va: u64) -> Result<(), u64> {
         let lba = e.start_lba as u64 + sector;
         let rstatus = DiskFs::diskfs_block_read(lba * 512, 512, SLOT_BUF_LEND);
         if rstatus != 0 { return Err(rstatus); }
+        crate::fs_service::held::clobbered(512);
         unsafe {
             let p = buf_va as *mut u8;
             for k in boundary_off..512 { core::ptr::write_volatile(p.add(k), 0u8); }
@@ -963,6 +976,7 @@ fn v4_zero_tail(e: V4Extent, keep_len: u64, buf_va: u64) -> Result<(), u64> {
         sector += 1;
     }
     if sector * 512 < cap {
+        crate::fs_service::held::clobbered(512);
         unsafe {
             let p = buf_va as *mut u8;
             for k in 0..512 { core::ptr::write_volatile(p.add(k), 0u8); }
@@ -1168,6 +1182,7 @@ fn v4_persist(buf_va: u64) -> Result<(), u64> {
         sector[off + 28..off + 30].copy_from_slice(&v4_checksum_entry(&e).to_le_bytes());
         sector[off + 30..off + 32].copy_from_slice(&e.gen.to_le_bytes());
     }
+    crate::fs_service::held::clobbered(512);
     unsafe {
         let p = buf_va as *mut u8;
         for k in 0..512 { core::ptr::write_volatile(p.add(k), sector[k]); }
@@ -1676,7 +1691,7 @@ pub fn handle_vfs_message(type_id: u64, arg0: u64, arg1: u64, arg2: u64, caller_
         }
         messages::OP_DISKFS_LIST => {
             if hot_log() { crate::pdx::serial_println!("[sexfiles.route.dispatch] op=0x43 name=list caller={}", caller_pd); }
-            let buf_va = diskfs_bridge_get_buf_va();
+            let buf_va = diskfs_bridge_buf_peek();
             if buf_va == 0 || buf_va == u64::MAX { return messages::ERR_NOT_FOUND as u64; }
             if let Err(e) = v4_ensure(buf_va) { return e; }
             handle_diskfs_list(arg0, arg1)

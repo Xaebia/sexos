@@ -1,0 +1,38 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Every 32-bit atomic, on a bound buffer, through a buffer's address and in shared
+// memory (lang_buffer_atomics). Push constants: the address of slot 1.
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer O { uint o[]; };
+layout(std430, binding = 1) buffer T { uint t[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+layout(push_constant) uniform PC { Words at; } pc;
+shared uint s[4];
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < 4u) {
+        s[i] = i == 0u ? ~0u : 0u;
+    }
+    barrier();
+    // Everyone's own word: the old values in a known order.
+    uint n = i * 8u;
+    o[n + 0] = atomicAdd(pc.at.w[i], 7u);
+    o[n + 1] = atomicAnd(pc.at.w[i], 0xffu);
+    o[n + 2] = atomicOr(t[i], i << 8);
+    o[n + 3] = atomicXor(pc.at.w[i], 0xf0f0u);
+    o[n + 4] = atomicCompSwap(pc.at.w[i], i, 1u);
+    o[n + 5] = atomicExchange(pc.at.w[i], i * 3u);
+    // Shared words: only how they end is known.
+    atomicOr(pc.at.w[64], 1u << (i & 31u));
+    atomicXor(t[65], i * 77u);
+    atomicAnd(pc.at.w[66], ~(1u << (i & 15u)));
+    atomicMax(pc.at.w[67], i * 5u);
+    atomicMin(pc.at.w[68], 1000u - i);
+    atomicAnd(s[0], ~(1u << (i & 7u)));
+    atomicOr(s[1], 1u << (i >> 2));
+    atomicXor(s[2], i * 13u);
+    barrier();
+    o[n + 6] = s[i % 3u];
+    o[n + 7] = t[i];
+}

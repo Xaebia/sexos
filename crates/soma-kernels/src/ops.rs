@@ -97,19 +97,56 @@ pub fn rope_inplace(
         return Err(KernelError::DimensionMismatch);
     }
 
+    if heads == 0 {
+        return Ok(());
+    }
+
     let pos_f = pos as f32;
-    for h in 0..heads {
-        let base = h * head_dim;
-        for i in 0..half {
-            let (a, b) = match mode {
-                RopeMode::AdjacentPairs => (base + 2 * i, base + 2 * i + 1),
-                RopeMode::SplitHalves => (base + i, base + i + half),
-            };
-            let (s, c) = sin_cos_f32(pos_f * freqs[i]);
-            let x0 = x[a];
-            let x1 = x[b];
-            x[a] = x0 * c - x1 * s;
-            x[b] = x0 * s + x1 * c;
+    const STACK_HALF: usize = 128;
+    let mut sin_stack = [0.0f32; STACK_HALF];
+    let mut cos_stack = [0.0f32; STACK_HALF];
+    let mut sin_heap = Vec::new();
+    let mut cos_heap = Vec::new();
+    let (sins, coss): (&mut [f32], &mut [f32]) = if half <= STACK_HALF {
+        (&mut sin_stack[..half], &mut cos_stack[..half])
+    } else {
+        sin_heap.resize(half, 0.0);
+        cos_heap.resize(half, 0.0);
+        (&mut sin_heap[..], &mut cos_heap[..])
+    };
+    for i in 0..half {
+        let (s, c) = sin_cos_f32(pos_f * freqs[i]);
+        sins[i] = s;
+        coss[i] = c;
+    }
+
+    match mode {
+        RopeMode::AdjacentPairs => {
+            for h in 0..heads {
+                let row = &mut x[h * head_dim..h * head_dim + rot_dim];
+                for i in 0..half {
+                    let s = sins[i];
+                    let c = coss[i];
+                    let x0 = row[2 * i];
+                    let x1 = row[2 * i + 1];
+                    row[2 * i] = x0 * c - x1 * s;
+                    row[2 * i + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+        RopeMode::SplitHalves => {
+            for h in 0..heads {
+                let row = &mut x[h * head_dim..h * head_dim + rot_dim];
+                let (lo, hi) = row.split_at_mut(half);
+                for i in 0..half {
+                    let s = sins[i];
+                    let c = coss[i];
+                    let x0 = lo[i];
+                    let x1 = hi[i];
+                    lo[i] = x0 * c - x1 * s;
+                    hi[i] = x0 * s + x1 * c;
+                }
+            }
         }
     }
     Ok(())

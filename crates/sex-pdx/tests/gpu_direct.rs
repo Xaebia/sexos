@@ -169,3 +169,25 @@ fn present_token_all_modes_and_high_timeline_points() {
     };
     assert_eq!(bad_index.validate_against_caps(&caps), Err(GpuDirectError::InvalidImageIndex));
 }
+
+#[test]
+fn nvk_object_backing_names_object_and_offset() {
+    let desc = SwapchainImageDesc {
+        surface_id: 5,
+        image_index: 1,
+        backing: ImageBacking::NvkObject,
+        format: SwapchainFormat::Xrgb8888,
+        width: 1920,
+        height: 1080,
+        stride_bytes: 7680,
+        backing_handle: (0x51u64 << 32) | 3,
+        byte_len: 8_294_400u64.next_multiple_of(PAGE_BYTES),
+    };
+    assert_eq!(desc.validate(), Ok(()));
+    assert_eq!(desc.nvk_object(), Some((0x51, 3 * PAGE_BYTES)));
+    let words = desc.encode_words().unwrap();
+    assert_eq!(SwapchainImageDesc::decode_words(words), Ok(desc));
+    // An object id of 0 is refused; other backings have no object.
+    assert!(SwapchainImageDesc { backing_handle: 3, ..desc }.validate().is_err());
+    assert_eq!(SwapchainImageDesc { backing: ImageBacking::DmaLend, backing_handle: 0x10_0000, ..desc }.nvk_object(), None);
+}

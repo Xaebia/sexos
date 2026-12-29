@@ -6,16 +6,18 @@
 //!
 //! - **O(1) ASCII fast path**: direct 128-entry metric table (`metrics[byte as usize]`)
 //!   with zero hashing or binary search.
-//! - **Pairwise kerning**: [`KernTable`] supporting custom tables, curated Latin
-//!   defaults (`AV`, `To`, `We`, `fi`, ...), or extraction from a [`crate::Font`].
+//! - **Pairwise kerning**: [`KernTable`] backed by a flat open-addressed table for
+//!   O(1) lookups (with zero-cost empty-table skip), supporting custom tables, curated
+//!   Latin defaults (`AV`, `To`, `We`, `fi`, ...), or extraction from a [`crate::Font`].
 //! - **Programming ligatures**: optional longest-match byte-prefix substitution for
-//!   `->`, `=>`, `!=`, `==`, `<=`, `>=`, `::` (plus caller-defined rules).
-//! - **Line wrapping**: [`WrapMode::WordBoundary`] and [`WrapMode::Greedy`] producing
-//!   per-line [`LineMetrics`] and baseline-relative [`ShapedGlyph`] runs.
+//!   `->`, `=>`, `!=`, `==`, `<=`, `>=`, `::` (plus caller-defined rules) with a
+//!   128-bit first-byte filter mask and precomputed advances.
+//! - **Single-pass line wrapping**: [`WrapMode::WordBoundary`] and [`WrapMode::Greedy`]
+//!   producing per-line [`LineMetrics`] and baseline-relative [`ShapedGlyph`] runs.
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::raster::FX;
@@ -113,44 +115,172 @@ pub const DEFAULT_PROGRAMMING_LIGATURES: [LigatureRule; 7] = [
 /// Pairwise horizontal kerning table keyed by `(left_glyph_id, right_glyph_id)`.
 ///
 /// Adjustments are stored in 1/256 px (negative values pull glyphs closer).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Backed by a flat open-addressed power-of-2 hash table using `kern_fx == 0`
+/// as the empty sentinel (since zero entries are never stored) and Knuth
+/// backward-shift deletion (no tombstones).
+#[derive(Clone, Debug, Default)]
 pub struct KernTable {
-    pairs: BTreeMap<(u16, u16), i32>,
+    slots: Vec<(u32, i32)>,
+    len: usize,
 }
+
+impl PartialEq for KernTable {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        for &(k, v) in &self.slots {
+            if v != 0 {
+                let left = (k >> 16) as u16;
+                let right = (k & 0xFFFF) as u16;
+                if other.get(left, right) != v {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Eq for KernTable {}
 
 impl KernTable {
     /// Creates an empty kerning table.
     pub const fn new() -> Self {
         Self {
-            pairs: BTreeMap::new(),
+            slots: Vec::new(),
+            len: 0,
         }
+    }
+
+    fn with_capacity(min_entries: usize) -> Self {
+        if min_entries == 0 {
+            return Self::new();
+        }
+        let cap = (min_entries.saturating_mul(2)).next_power_of_two().max(16);
+        Self {
+            slots: vec![(0u32, 0i32); cap],
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn pack_key(left: u16, right: u16) -> u32 {
+        ((left as u32) << 16) | (right as u32)
+    }
+
+    #[inline(always)]
+    fn hash_key(key: u32) -> usize {
+        let h = (key ^ (key >> 16)).wrapping_mul(0x9E37_79B1);
+        (h ^ (h >> 16)) as usize
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len().saturating_mul(2)).max(16);
+        let mut new_slots = vec![(0u32, 0i32); new_cap];
+        let mask = new_cap - 1;
+        for &(k, v) in &self.slots {
+            if v != 0 {
+                let mut idx = Self::hash_key(k) & mask;
+                while new_slots[idx].1 != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = (k, v);
+            }
+        }
+        self.slots = new_slots;
     }
 
     /// Inserts or updates a kerning adjustment (in 1/256 px) for `(left, right)`.
     ///
     /// Passing `0` removes the pair.
     pub fn set(&mut self, left: u16, right: u16, kern_fx: i32) {
+        let key = Self::pack_key(left, right);
         if kern_fx == 0 {
-            self.pairs.remove(&(left, right));
-        } else {
-            self.pairs.insert((left, right), kern_fx);
+            if self.len == 0 {
+                return;
+            }
+            let mask = self.slots.len() - 1;
+            let mut idx = Self::hash_key(key) & mask;
+            loop {
+                let (k, v) = self.slots[idx];
+                if v == 0 {
+                    return;
+                }
+                if k == key {
+                    self.len -= 1;
+                    // Knuth backward-shift deletion keeps probe chains tombstone-free.
+                    let mut hole = idx;
+                    let mut next = (hole + 1) & mask;
+                    loop {
+                        let (nk, nv) = self.slots[next];
+                        if nv == 0 {
+                            self.slots[hole] = (0, 0);
+                            return;
+                        }
+                        let home = Self::hash_key(nk) & mask;
+                        if (hole.wrapping_sub(home) & mask) < (next.wrapping_sub(home) & mask) {
+                            self.slots[hole] = (nk, nv);
+                            hole = next;
+                        }
+                        next = (next + 1) & mask;
+                    }
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        if self.slots.is_empty() || (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            let (k, v) = self.slots[idx];
+            if v == 0 {
+                self.slots[idx] = (key, kern_fx);
+                self.len += 1;
+                return;
+            }
+            if k == key {
+                self.slots[idx].1 = kern_fx;
+                return;
+            }
+            idx = (idx + 1) & mask;
         }
     }
 
     /// Returns the kerning adjustment in 1/256 px for `(left, right)`, or `0`.
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, left: u16, right: u16) -> i32 {
-        self.pairs.get(&(left, right)).copied().unwrap_or(0)
+        if self.len == 0 {
+            return 0;
+        }
+        let key = Self::pack_key(left, right);
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            let (k, v) = self.slots[idx];
+            if v == 0 {
+                return 0;
+            }
+            if k == key {
+                return v;
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
     /// Number of non-zero kerning pairs stored.
+    #[inline]
     pub fn len(&self) -> usize {
-        self.pairs.len()
+        self.len
     }
 
     /// Returns `true` when no kerning pairs are stored.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.pairs.is_empty()
+        self.len == 0
     }
 
     /// Builds a curated Latin ASCII kerning table scaled to `px_size` pixels per em.
@@ -197,7 +327,7 @@ impl KernTable {
             (b'r', b'n', -10),
         ];
 
-        let mut table = Self::new();
+        let mut table = Self::with_capacity(LATIN_PAIRS.len());
         let em_fx = (px_size as i64).saturating_mul(FX as i64);
         for &(l, r, milli_em) in LATIN_PAIRS {
             let kern_fx = (em_fx * milli_em as i64 / 1000) as i32;
@@ -267,6 +397,14 @@ pub struct WrappedText {
     pub line_height_fx: i32,
 }
 
+/// Pre-resolved ligature rule storing the computed advance so matching avoids
+/// re-summing constituent byte widths on every hit.
+#[derive(Clone, Copy, Debug)]
+struct CompiledLigature {
+    rule: LigatureRule,
+    resolved_advance_fx: i32,
+}
+
 /// Fast Latin/ASCII + programming-ligature shaper and line wrapper.
 #[derive(Clone, Debug)]
 pub struct ShaperFast {
@@ -280,11 +418,59 @@ pub struct ShaperFast {
     kern: KernTable,
     /// Whether programming ligatures are substituted during shaping.
     ligatures_enabled: bool,
+    /// 128-bit mask of ASCII bytes (`0..128`) that start at least one ligature rule.
+    ligature_first_mask: u128,
+    /// `true` if any registered ligature rule starts with a non-ASCII UTF-8 byte (`>= 128`).
+    has_non_ascii_ligature: bool,
     /// Registered ligature rules (kept sorted longest-sequence-first).
-    ligatures: Vec<LigatureRule>,
+    ligatures: Vec<CompiledLigature>,
 }
 
 impl ShaperFast {
+    fn compile_rule(
+        ascii: &[AsciiGlyphMetric; 128],
+        fallback_advance_fx: i32,
+        rule: LigatureRule,
+    ) -> CompiledLigature {
+        let resolved_advance_fx = rule.advance_fx.unwrap_or_else(|| {
+            rule.sequence
+                .chars()
+                .map(|ch| {
+                    let cp = ch as u32;
+                    if cp < 128 {
+                        ascii[cp as usize].x_advance
+                    } else {
+                        fallback_advance_fx
+                    }
+                })
+                .fold(0i32, i32::saturating_add)
+        });
+        CompiledLigature {
+            rule,
+            resolved_advance_fx,
+        }
+    }
+
+    fn build_default_ligatures(
+        ascii: &[AsciiGlyphMetric; 128],
+        fallback_advance_fx: i32,
+    ) -> (Vec<CompiledLigature>, u128, bool) {
+        let mut ligatures = Vec::with_capacity(DEFAULT_PROGRAMMING_LIGATURES.len());
+        let mut mask = 0u128;
+        let mut has_non_ascii = false;
+        for rule in DEFAULT_PROGRAMMING_LIGATURES {
+            if let Some(&b0) = rule.sequence.as_bytes().first() {
+                if b0 < 128 {
+                    mask |= 1u128 << b0;
+                } else {
+                    has_non_ascii = true;
+                }
+            }
+            ligatures.push(Self::compile_rule(ascii, fallback_advance_fx, rule));
+        }
+        (ligatures, mask, has_non_ascii)
+    }
+
     /// Creates a monospace shaper with constant `cell_advance_fx` and `line_height_fx`
     /// (both in 1/256 px). Works without bundled font data (`--no-default-features`).
     pub fn monospace(cell_advance_fx: i32, line_height_fx: i32) -> Self {
@@ -300,13 +486,17 @@ impl ShaperFast {
             glyph_id: b' ' as u16,
             x_advance: cell_advance_fx.saturating_mul(4),
         };
+        let (ligatures, ligature_first_mask, has_non_ascii_ligature) =
+            Self::build_default_ligatures(&ascii, cell_advance_fx);
         Self {
             ascii,
             fallback_advance_fx: cell_advance_fx,
             line_height_fx: line_height_fx.max(FX),
             kern: KernTable::new(),
             ligatures_enabled: false,
-            ligatures: DEFAULT_PROGRAMMING_LIGATURES.to_vec(),
+            ligature_first_mask,
+            has_non_ascii_ligature,
+            ligatures,
         }
     }
 
@@ -336,14 +526,19 @@ impl ShaperFast {
             glyph_id: b' ' as u16,
             x_advance: scale(280) * 4,
         };
+        let fallback_advance_fx = scale(600);
+        let (ligatures, ligature_first_mask, has_non_ascii_ligature) =
+            Self::build_default_ligatures(&ascii, fallback_advance_fx);
 
         Self {
             ascii,
-            fallback_advance_fx: scale(600),
+            fallback_advance_fx,
             line_height_fx: scale(1250).max(FX),
             kern: KernTable::default_latin(px_size.max(1)),
             ligatures_enabled: false,
-            ligatures: DEFAULT_PROGRAMMING_LIGATURES.to_vec(),
+            ligature_first_mask,
+            has_non_ascii_ligature,
+            ligatures,
         }
     }
 
@@ -367,6 +562,8 @@ impl ShaperFast {
         let desc = font.descender(size_q6);
         let line_height_fx = (asc - desc).max((size_q6 as i32 * 4).max(FX));
         let fallback_advance_fx = ascii[b'M' as usize].x_advance.max(space_adv);
+        let (ligatures, ligature_first_mask, has_non_ascii_ligature) =
+            Self::build_default_ligatures(&ascii, fallback_advance_fx);
 
         Self {
             ascii,
@@ -374,7 +571,9 @@ impl ShaperFast {
             line_height_fx,
             kern: KernTable::from_font_ascii(font, size_q6),
             ligatures_enabled: false,
-            ligatures: DEFAULT_PROGRAMMING_LIGATURES.to_vec(),
+            ligature_first_mask,
+            has_non_ascii_ligature,
+            ligatures,
         }
     }
 
@@ -418,17 +617,25 @@ impl ShaperFast {
         if rule.sequence.is_empty() {
             return;
         }
+        let compiled = Self::compile_rule(&self.ascii, self.fallback_advance_fx, rule);
+        if let Some(&b0) = rule.sequence.as_bytes().first() {
+            if b0 < 128 {
+                self.ligature_first_mask |= 1u128 << b0;
+            } else {
+                self.has_non_ascii_ligature = true;
+            }
+        }
         if let Some(existing) = self
             .ligatures
             .iter_mut()
-            .find(|r| r.sequence == rule.sequence)
+            .find(|r| r.rule.sequence == rule.sequence)
         {
-            *existing = rule;
+            *existing = compiled;
         } else {
-            self.ligatures.push(rule);
+            self.ligatures.push(compiled);
         }
         self.ligatures
-            .sort_by(|a, b| b.sequence.len().cmp(&a.sequence.len()));
+            .sort_by(|a, b| b.rule.sequence.len().cmp(&a.rule.sequence.len()));
     }
 
     /// Configured line height in 1/256 px.
@@ -462,17 +669,20 @@ impl ShaperFast {
     /// Returns the total advance width of `text` in 1/256 px without allocating.
     pub fn measure_width(&self, text: &str) -> i32 {
         let bytes = text.as_bytes();
+        let has_kern = !self.kern.is_empty();
         let mut i = 0usize;
         let mut pen_x = 0i32;
         let mut prev_gid: Option<u16> = None;
 
         while i < bytes.len() {
             let (gid, adv, step, _is_lig) = self.next_token(text, i);
-            if let Some(prev) = prev_gid {
-                pen_x = pen_x.saturating_add(self.kern.get(prev, gid));
+            if has_kern {
+                if let Some(prev) = prev_gid {
+                    pen_x = pen_x.saturating_add(self.kern.get(prev, gid));
+                }
+                prev_gid = Some(gid);
             }
             pen_x = pen_x.saturating_add(adv);
-            prev_gid = Some(gid);
             i += step;
         }
         pen_x
@@ -482,7 +692,7 @@ impl ShaperFast {
     /// positioned glyphs plus per-line [`LineMetrics`].
     pub fn wrap(&self, text: &str, max_width_fx: i32, mode: WrapMode) -> WrappedText {
         let mut glyphs = Vec::with_capacity(text.len());
-        let mut lines = Vec::new();
+        let mut lines = Vec::with_capacity(1 + text.len() / 32);
         let mut max_line_width_fx = 0i32;
 
         if text.is_empty() {
@@ -550,6 +760,9 @@ impl ShaperFast {
         }
     }
 
+    /// Single-pass line wrapper: shapes directly into `glyphs` while measuring,
+    /// rolling back only the overflowing word suffix on `WordBoundary` breaks
+    /// (zero re-shaping on `Greedy` breaks and non-overflowing lines).
     #[allow(clippy::too_many_arguments)]
     fn wrap_paragraph(
         &self,
@@ -578,34 +791,45 @@ impl ShaperFast {
         }
 
         let bytes = para.as_bytes();
+        let has_kern = !self.kern.is_empty();
         let mut line_start = 0usize;
 
         while line_start < bytes.len() {
+            let glyph_start = glyphs.len();
             let mut cursor = line_start;
             let mut pen_x = 0i32;
             let mut prev_gid: Option<u16> = None;
-            // For WordBoundary: (end_of_line_before_ws, start_of_next_line_after_ws)
-            let mut last_break: Option<(usize, usize)> = None;
+            let mut prev_raw_adv = 0i32;
+
+            // Start of the current contiguous ASCII whitespace run:
+            // `(seg_end, glyph_end, width_fx, prev_glyph_raw_adv)`.
+            let mut ws_run: Option<(usize, usize, i32, i32)> = None;
+            // Latest valid WordBoundary break opportunity where `seg_end > line_start`:
+            // `(seg_end, ws_end_cursor, glyph_end, width_fx, prev_glyph_raw_adv)`.
+            let mut last_break: Option<(usize, usize, usize, i32, i32)> = None;
             let mut broke_soft = false;
 
             while cursor < bytes.len() {
                 let b = bytes[cursor];
-                let (gid, adv, step, _is_lig) = self.next_token(para, cursor);
-                let kern = prev_gid.map_or(0, |p| self.kern.get(p, gid));
+                let (gid, adv, step, is_ligature) = self.next_token(para, cursor);
+                let kern = if has_kern {
+                    prev_gid.map_or(0, |p| self.kern.get(p, gid))
+                } else {
+                    0
+                };
                 let next_x = pen_x.saturating_add(kern).saturating_add(adv);
 
                 if next_x > limit && cursor > line_start {
                     match mode {
                         WrapMode::WordBoundary => {
-                            // If the overflowing character itself is whitespace, break cleanly
-                            // right before this whitespace run so the preceding word stays on
-                            // the current line.
-                            if b == b' ' || b == b'\t' {
-                                let mut seg_end = cursor;
-                                while seg_end > line_start
-                                    && (bytes[seg_end - 1] == b' ' || bytes[seg_end - 1] == b'\t')
-                                {
-                                    seg_end -= 1;
+                            if !is_ligature && (b == b' ' || b == b'\t') {
+                                // Overflow occurred on whitespace: keep everything before
+                                // the whitespace run and skip the entire run.
+                                let (seg_end, g_end, width_fx, raw_adv) =
+                                    ws_run.unwrap_or((cursor, glyphs.len(), pen_x, prev_raw_adv));
+                                glyphs.truncate(g_end);
+                                if g_end > glyph_start {
+                                    glyphs[g_end - 1].x_advance = raw_adv;
                                 }
                                 let mut next_start = cursor + step;
                                 while next_start < bytes.len()
@@ -613,13 +837,14 @@ impl ShaperFast {
                                 {
                                     next_start += 1;
                                 }
-                                self.emit_line(
-                                    para,
-                                    para_offset,
-                                    line_start,
-                                    seg_end,
+                                Self::push_line_metrics(
+                                    para_offset + line_start,
+                                    para_offset + seg_end,
+                                    glyph_start,
+                                    g_end,
+                                    width_fx,
                                     false,
-                                    glyphs,
+                                    self.line_height_fx,
                                     lines,
                                     max_line_width_fx,
                                 );
@@ -627,14 +852,25 @@ impl ShaperFast {
                                 broke_soft = true;
                                 break;
                             }
-                            if let Some((seg_end, next_start)) = last_break {
-                                self.emit_line(
-                                    para,
-                                    para_offset,
-                                    line_start,
-                                    seg_end,
+                            if let Some((seg_end, ws_end, g_end, width_fx, raw_adv)) = last_break {
+                                glyphs.truncate(g_end);
+                                if g_end > glyph_start {
+                                    glyphs[g_end - 1].x_advance = raw_adv;
+                                }
+                                let mut next_start = ws_end;
+                                while next_start < bytes.len()
+                                    && (bytes[next_start] == b' ' || bytes[next_start] == b'\t')
+                                {
+                                    next_start += 1;
+                                }
+                                Self::push_line_metrics(
+                                    para_offset + line_start,
+                                    para_offset + seg_end,
+                                    glyph_start,
+                                    g_end,
+                                    width_fx,
                                     false,
-                                    glyphs,
+                                    self.line_height_fx,
                                     lines,
                                     max_line_width_fx,
                                 );
@@ -643,13 +879,14 @@ impl ShaperFast {
                                 break;
                             }
                             // Single word wider than limit -> fall back to char-level break.
-                            self.emit_line(
-                                para,
-                                para_offset,
-                                line_start,
-                                cursor,
+                            Self::push_line_metrics(
+                                para_offset + line_start,
+                                para_offset + cursor,
+                                glyph_start,
+                                glyphs.len(),
+                                pen_x,
                                 false,
-                                glyphs,
+                                self.line_height_fx,
                                 lines,
                                 max_line_width_fx,
                             );
@@ -658,13 +895,14 @@ impl ShaperFast {
                             break;
                         }
                         WrapMode::Greedy => {
-                            self.emit_line(
-                                para,
-                                para_offset,
-                                line_start,
-                                cursor,
+                            Self::push_line_metrics(
+                                para_offset + line_start,
+                                para_offset + cursor,
+                                glyph_start,
+                                glyphs.len(),
+                                pen_x,
                                 false,
-                                glyphs,
+                                self.line_height_fx,
                                 lines,
                                 max_line_width_fx,
                             );
@@ -675,39 +913,51 @@ impl ShaperFast {
                     }
                 }
 
-                // Track whitespace break opportunity for WordBoundary.
-                if mode == WrapMode::WordBoundary && (b == b' ' || b == b'\t') {
-                    // Trim trailing spaces from the break point.
-                    let mut seg_end = cursor;
-                    while seg_end > line_start
-                        && (bytes[seg_end - 1] == b' ' || bytes[seg_end - 1] == b'\t')
-                    {
-                        seg_end -= 1;
-                    }
-                    let mut next_start = cursor + step;
-                    while next_start < bytes.len()
-                        && (bytes[next_start] == b' ' || bytes[next_start] == b'\t')
-                    {
-                        next_start += 1;
-                    }
-                    if seg_end > line_start {
-                        last_break = Some((seg_end, next_start));
+                // Track whitespace break opportunity BEFORE mutating previous glyph with kern.
+                if mode == WrapMode::WordBoundary {
+                    if !is_ligature && (b == b' ' || b == b'\t') {
+                        let run =
+                            *ws_run.get_or_insert((cursor, glyphs.len(), pen_x, prev_raw_adv));
+                        if run.0 > line_start {
+                            last_break = Some((run.0, cursor + step, run.1, run.2, run.3));
+                        }
+                    } else {
+                        ws_run = None;
                     }
                 }
 
-                pen_x = next_x;
+                if kern != 0 {
+                    if let Some(prev) = glyphs.last_mut() {
+                        prev.x_advance = prev.x_advance.saturating_add(kern);
+                    }
+                    pen_x = pen_x.saturating_add(kern);
+                }
+
+                glyphs.push(ShapedGlyph {
+                    glyph_id: gid,
+                    cluster: (para_offset + cursor) as u32,
+                    cluster_len: step.min(u8::MAX as usize) as u8,
+                    x_pos: pen_x,
+                    x_advance: adv,
+                    x_offset: 0,
+                    y_offset: 0,
+                    is_ligature,
+                });
+                pen_x = pen_x.saturating_add(adv);
                 prev_gid = Some(gid);
+                prev_raw_adv = adv;
                 cursor += step;
             }
 
             if !broke_soft {
-                self.emit_line(
-                    para,
-                    para_offset,
-                    line_start,
-                    bytes.len(),
+                Self::push_line_metrics(
+                    para_offset + line_start,
+                    para_offset + bytes.len(),
+                    glyph_start,
+                    glyphs.len(),
+                    pen_x,
                     ends_with_newline,
-                    glyphs,
+                    self.line_height_fx,
                     lines,
                     max_line_width_fx,
                 );
@@ -717,28 +967,25 @@ impl ShaperFast {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_line(
-        &self,
-        para: &str,
-        para_offset: usize,
-        seg_start: usize,
-        seg_end: usize,
+    #[inline]
+    fn push_line_metrics(
+        byte_start: usize,
+        byte_end: usize,
+        glyph_start: usize,
+        glyph_end: usize,
+        width_fx: i32,
         hard_break: bool,
-        glyphs: &mut Vec<ShapedGlyph>,
+        line_height_fx: i32,
         lines: &mut Vec<LineMetrics>,
         max_line_width_fx: &mut i32,
     ) {
-        let glyph_start = glyphs.len();
-        let seg = &para[seg_start..seg_end];
-        let width_fx = self.shape_segment_into(seg, para_offset + seg_start, glyphs);
-        let glyph_end = glyphs.len();
-        let y_offset_fx = (lines.len() as i32).saturating_mul(self.line_height_fx);
+        let y_offset_fx = (lines.len() as i32).saturating_mul(line_height_fx);
         if width_fx > *max_line_width_fx {
             *max_line_width_fx = width_fx;
         }
         lines.push(LineMetrics {
-            byte_start: para_offset + seg_start,
-            byte_end: para_offset + seg_end,
+            byte_start,
+            byte_end,
             glyph_start,
             glyph_end,
             width_fx,
@@ -754,14 +1001,54 @@ impl ShaperFast {
         out: &mut Vec<ShapedGlyph>,
     ) -> i32 {
         let bytes = seg.as_bytes();
+        let has_kern = !self.kern.is_empty();
         let mut i = 0usize;
         let mut pen_x = 0i32;
 
+        // Fast path: no ligatures and pure ASCII inner loop.
+        if !self.ligatures_enabled && !has_kern {
+            out.reserve(bytes.len());
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b < 128 {
+                    let m = self.ascii[b as usize];
+                    out.push(ShapedGlyph {
+                        glyph_id: m.glyph_id,
+                        cluster: (base_cluster + i) as u32,
+                        cluster_len: 1,
+                        x_pos: pen_x,
+                        x_advance: m.x_advance,
+                        x_offset: 0,
+                        y_offset: 0,
+                        is_ligature: false,
+                    });
+                    pen_x = pen_x.saturating_add(m.x_advance);
+                    i += 1;
+                } else {
+                    let ch = seg[i..].chars().next().unwrap_or('\u{FFFD}');
+                    let gid = u16::try_from(ch as u32).unwrap_or(0);
+                    let step = ch.len_utf8();
+                    out.push(ShapedGlyph {
+                        glyph_id: gid,
+                        cluster: (base_cluster + i) as u32,
+                        cluster_len: step.min(u8::MAX as usize) as u8,
+                        x_pos: pen_x,
+                        x_advance: self.fallback_advance_fx,
+                        x_offset: 0,
+                        y_offset: 0,
+                        is_ligature: false,
+                    });
+                    pen_x = pen_x.saturating_add(self.fallback_advance_fx);
+                    i += step;
+                }
+            }
+            return pen_x;
+        }
+
         while i < bytes.len() {
             let (gid, adv, step, is_ligature) = self.next_token(seg, i);
-            if let Some(prev) = out.last_mut() {
-                // Only kern against glyphs on the same line (skip if this is the first glyph of the segment).
-                if i > 0 {
+            if has_kern && i > 0 {
+                if let Some(prev) = out.last_mut() {
                     let k = self.kern.get(prev.glyph_id, gid);
                     if k != 0 {
                         prev.x_advance = prev.x_advance.saturating_add(k);
@@ -787,29 +1074,27 @@ impl ShaperFast {
     }
 
     /// Returns `(glyph_id, x_advance_fx, byte_len, is_ligature)` for the token at `pos`.
-    #[inline]
+    #[inline(always)]
     fn next_token(&self, text: &str, pos: usize) -> (u16, i32, usize, bool) {
-        let rest = &text[pos..];
-        let b = rest.as_bytes()[0];
+        let b = text.as_bytes()[pos];
 
-        // 1. Optional programming-ligature longest-prefix check (ASCII punctuation fast filter).
-        if self.ligatures_enabled && b.is_ascii_punctuation() {
-            for rule in &self.ligatures {
-                if rest.starts_with(rule.sequence) {
-                    let adv = rule.advance_fx.unwrap_or_else(|| {
-                        rule.sequence
-                            .as_bytes()
-                            .iter()
-                            .map(|&ch| {
-                                if (ch as usize) < 128 {
-                                    self.ascii[ch as usize].x_advance
-                                } else {
-                                    self.fallback_advance_fx
-                                }
-                            })
-                            .fold(0i32, i32::saturating_add)
-                    });
-                    return (rule.glyph_id, adv, rule.sequence.len(), true);
+        // 1. Optional ligature longest-prefix check (128-bit ASCII mask + non-ASCII flag).
+        let may_ligature = self.ligatures_enabled
+            && if b < 128 {
+                ((self.ligature_first_mask >> b) & 1) != 0
+            } else {
+                self.has_non_ascii_ligature
+            };
+        if may_ligature {
+            let rest = &text[pos..];
+            for compiled in &self.ligatures {
+                if rest.starts_with(compiled.rule.sequence) {
+                    return (
+                        compiled.rule.glyph_id,
+                        compiled.resolved_advance_fx,
+                        compiled.rule.sequence.len(),
+                        true,
+                    );
                 }
             }
         }
@@ -821,7 +1106,7 @@ impl ShaperFast {
         }
 
         // 3. Non-ASCII UTF-8 fallback.
-        let ch = rest.chars().next().unwrap_or('\u{FFFD}');
+        let ch = text[pos..].chars().next().unwrap_or('\u{FFFD}');
         let gid = u16::try_from(ch as u32).unwrap_or(0);
         (gid, self.fallback_advance_fx, ch.len_utf8(), false)
     }

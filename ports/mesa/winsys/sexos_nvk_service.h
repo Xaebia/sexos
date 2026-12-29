@@ -21,6 +21,15 @@ struct sexos_nvk_device_facts {
    uint64_t vram_bytes, bar_bytes;
    /* GPU address ranges this program may use: general and capture/replay. */
    uint64_t va_start, va_end, replay_start, replay_end;
+   /* How the card divides its ZCULL memory, which drops hidden pixels a block at
+    * a time. has_zcull is false on a service that does not say. */
+   bool has_zcull;
+   struct {
+      uint16_t width_align, height_align, subregion_count;
+      uint16_t subregion_width_align, subregion_height_align;
+      uint32_t pixel_squares_by_aliquots, aliquot_total;
+      uint16_t region_byte_multiplier, region_header_size, subregion_header_size;
+   } zcull;
    char device_name[64];
 };
 
@@ -56,6 +65,9 @@ struct sexos_nvk_service {
    enum sexos_nvk_status (*vram_alloc)(void *user, uint64_t bytes, uint64_t *handle);
    enum sexos_nvk_status (*vram_free)(void *user, uint64_t handle);
    uint64_t (*vram_used)(void *user);
+   /* Optional: `done` is the context's done word (sexos_nvk_ctx_use_done), so
+    * wait_point can read it. NULL takes it back. */
+   void (*ctx_done)(void *user, const struct sexos_nvk3_status *status, const uint64_t *done);
 };
 
 /* The platform's service, or NULL when this system has no NVK service. */

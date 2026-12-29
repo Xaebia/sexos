@@ -110,6 +110,13 @@ class Tether:
         except (OSError, ValueError):
             return False
 
+    def link(self):
+        """The name of this connection's log; every new connection gets its own."""
+        try:
+            return json.loads((self.dir / 'state.json').read_text()).get('session')
+        except (OSError, ValueError):
+            return None
+
     def log(self):
         for name in ('current.log',):
             p = self.dir / name

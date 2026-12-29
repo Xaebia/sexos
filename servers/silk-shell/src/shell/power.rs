@@ -12,7 +12,7 @@ pub(crate) fn power_launcher_status(cmd: Command) -> (bool, &'static str, &'stat
 /// Brightness and power profiles: offered where the firmware has ACPI backlight, and where
 /// the CPU takes an energy-performance preference (HWP or CPPC).
 pub(crate) fn laptop_launcher_status(cmd: Command) -> (bool, &'static str, &'static str) {
-    let s = sex_pdx::power::sensors().unwrap_or_default();
+    let s = power_now().unwrap_or_default();
     let flags = sex_pdx::power::info().map_or(0, |i| i.flags);
     match cmd {
         Command::Sleep => if s.sleeping { (true, "ASLEEP", "sleeping") } else { (true, "SCREEN OFF, WAKE WITH LID OR POWER", "sleep_available") },
@@ -49,6 +49,15 @@ pub(crate) fn laptop_command(cmd: Command) -> bool {
 static mut LAPTOP_CLAIMED: bool = false;
 static mut LAPTOP_LID: Option<bool> = None;
 static mut LAPTOP_MIC_MUTE_EVENTS: Option<u8> = None;
+/// A press of the power button `laptop_poll` hasn't acted on yet.
+static mut LAPTOP_BUTTON: bool = false;
+/// The power readings. The kernel reports a press of the power button to one read only, so
+/// every read in the Shell goes through here and keeps it for `laptop_poll`.
+pub(crate) fn power_now() -> Result<sex_pdx::power::Sensors, u64> {
+    let read = sex_pdx::power::sensors();
+    if read.is_ok_and(|s| s.button_pressed) { unsafe { LAPTOP_BUTTON = true; } }
+    read
+}
 pub(crate) unsafe fn laptop_poll() {
     let now = sex_pdx::get_ticks();
     if now < LAPTOP_NEXT_POLL { return; }
@@ -58,7 +67,7 @@ pub(crate) unsafe fn laptop_poll() {
         let r = sex_pdx::power::control(sex_pdx::power::CTL_CLAIM_BUTTON, 0);
         sex_pdx::serial_record!("[shell.power.button.claim] ok={}", r.is_ok() as u8);
     }
-    let Ok(s) = sex_pdx::power::sensors() else { return };
+    let Ok(s) = power_now() else { return };
     if s.lid_open != LAPTOP_LID {
         if let (Some(was), Some(open)) = (LAPTOP_LID, s.lid_open) {
             if was != open { lid_changed(open); }
@@ -74,7 +83,7 @@ pub(crate) unsafe fn laptop_poll() {
         }
         Some(_) => {}
     }
-    if s.button_pressed {
+    if core::mem::take(&mut LAPTOP_BUTTON) {
         if LAPTOP_SLEEPING { sleep_exit("power_button"); } else { power_button_dialog(); }
     }
 }
@@ -83,7 +92,7 @@ pub(crate) unsafe fn laptop_poll() {
 /// off, then sleep entry), the panel goes dark, the CPUs prefer saving energy. The lid
 /// opening or the power button wakes the desktop.
 static mut LAPTOP_SLEEPING: bool = false;
-unsafe fn sleep_enter(by: &str) -> bool {
+pub(crate) unsafe fn sleep_enter(by: &str) -> bool {
     if LAPTOP_SLEEPING { return true; }
     if COMMAND_PALETTE_OPEN { toggle_command_palette(); }
     let r = sex_pdx::power::control(sex_pdx::power::CTL_SLEEP, 1);
@@ -91,18 +100,36 @@ unsafe fn sleep_enter(by: &str) -> bool {
     sex_pdx::serial_record!("[shell.sleep] enter=1 by={} ok={}", by, r.is_ok() as u8);
     r.is_ok()
 }
-unsafe fn sleep_exit(by: &str) {
+pub(crate) unsafe fn sleep_exit(by: &str) {
     if !LAPTOP_SLEEPING { return; }
     let r = sex_pdx::power::control(sex_pdx::power::CTL_SLEEP, 0);
     LAPTOP_SLEEPING = false;
     sex_pdx::serial_record!("[shell.sleep] enter=0 by={} ok={}", by, r.is_ok() as u8);
 }
-/// The lid closed or opened. A lock screen (when there is one) locks here; until then the
-/// launcher closes so nothing typed blind runs, and the change is logged.
+#[path = "../lid_policy.rs"]
+mod lid_policy;
+
+/// The lid closed or opened. When an external monitor is active on lid close, SexDisplay
+/// parks the internal eDP without blanking the external output and Shell stays awake
+/// (lid-closed docked mode). Otherwise Shell enters/exits sleep as normal.
 unsafe fn lid_changed(open: bool) {
     let closed_launcher = !open && COMMAND_PALETTE_OPEN && toggle_command_palette();
     sex_pdx::serial_record!("[shell.lid] open={} launcher_closed={}", open as u8, closed_launcher as u8);
-    if open { sleep_exit("lid"); } else { sleep_enter("lid"); }
+    let docked = sex_pdx::display_monitors::notify_lid_state(open);
+    let mut sleeping = LAPTOP_SLEEPING;
+    let (action, _sleep_ctl) = lid_policy::apply_lid_transition(open, docked, &mut sleeping);
+    match action {
+        lid_policy::LidAction::DockedStayAwake => {
+            sex_pdx::serial_record!("[shell.lid.docked] open=0 eDP_parked=1 sleeping=0");
+        }
+        lid_policy::LidAction::EnterSleep => {
+            sleep_enter("lid");
+        }
+        lid_policy::LidAction::WakeAndRestore => {
+            sleep_exit("lid");
+        }
+        lid_policy::LidAction::RestoreOnly => {}
+    }
 }
 /// The power dialog: the launcher opens with Shut Down selected (Restart is the next row);
 /// Enter shuts down, Esc closes it.

@@ -1,0 +1,128 @@
+#version 450
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Functions with branches (early returns, returns out of nested loops), loops and
+// barriers inside ifs (lang_function_branches).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { uint a[]; };
+layout(std430, binding = 1) buffer O { uint o[]; };
+shared uint s[64];
+
+uint steps(uint x, uint limit) {
+    for (uint n = 0; n < limit; ++n) {
+        if (x == 1) return n;
+        if (x == 0) return 1000;
+        x = (x & 1) != 0 ? x * 3 + 1 : x >> 1;
+    }
+    return limit + 500;
+}
+
+uint find(uint x) {
+    for (uint i = 0; i < 4; ++i) {
+        for (uint j = 0; j < 12; ++j) {
+            if (((x >> i) ^ j) % 11 == 3) return i * 16 + j;
+            if (j > (x & 31)) break;
+        }
+        x += i;
+    }
+    return 77;
+}
+
+bool odd_bits(uint x) {
+    bool odd = false;
+    while (x != 0) {
+        odd = !odd;
+        x &= x - 1;
+    }
+    return odd;
+}
+
+vec2 pick(uint x) {
+    if ((x & 3) == 0) return vec2(1.0, 2.0);
+    else if ((x & 3) == 1) return vec2(float(x & 255), 3.0);
+    return vec2(0.5);
+}
+
+void order(inout uint p, inout uint q) {
+    if (p <= q) return;
+    uint t = p;
+    p = q;
+    q = t;
+}
+
+uint both(uint x) {
+    if ((x & 4) != 0) return steps(x & 15, 9) + 1;
+    return find(x) + (odd_bits(x) ? 100 : 0);
+}
+
+void main() {
+    uint i = gl_LocalInvocationIndex, x = a[i], at = i * 8;
+    o[at + 0] = steps(x & 63, 40);
+    o[at + 1] = find(x);
+    vec2 v = pick(x) + pick(x >> 2);
+    o[at + 2] = floatBitsToUint(v.x + v.y * 256.0);
+    uint p = x & 255, q = i * 4;
+    order(p, q);
+    o[at + 3] = p * 256 + q;
+
+    // A loop inside an if, inside a loop, with calls in it and a function in its test.
+    uint sum = 0, last = 5;
+    for (uint k = 0; k < 10; ++k) {
+        if (((x >> k) & 1) != 0) {
+            for (uint j = 0; j < steps(k + i, 3) % 4; ++j) {
+                if (j == 2) continue;
+                sum += both(x + j) + k;
+                last = j + k * 10;
+            }
+            sum ^= last;
+        } else if (odd_bits(k ^ i)) {
+            uint y = x | 1;
+            do {
+                y >>= 3;
+                sum += y & 7;
+            } while (y > 40);
+        }
+        sum += last;
+    }
+    o[at + 4] = sum;
+
+    // Loops in a switch's cases.
+    uint t = i;
+    switch (x & 3) {
+    case 0:
+        for (uint k = 0; k < (i & 15); ++k) t = t * 5 + k;
+        break;
+    case 1:
+        t = both(t);
+        break;
+    default:
+        while (t > 3) t -= 3;
+        break;
+    }
+    o[at + 5] = t;
+
+    // Barriers under conditions that are the same for the whole workgroup.
+    s[i] = x;
+    barrier();
+    uint seen = 0;
+    for (uint k = 0; k < 6; ++k) {
+        if ((a[k] & 1) != 0) {
+            uint n = s[(i + k + 1) & 63];
+            barrier();
+            s[i] = n + k;
+            barrier();
+        }
+        seen = seen * 3 + s[63 - i];
+    }
+    o[at + 6] = seen;
+    // Written on some trips only, in a loop inside the if, and read on all of them.
+    uint kept = 0, all = 0;
+    for (uint k = 0; k < 12; ++k) {
+        uint w;
+        if (k % 3 == i % 3 || k == 0) {
+            for (uint j = 0; j <= (i & 3); ++j) kept = k * 16 + j;
+        }
+        w = kept;
+        all = all * 7 + w;
+    }
+    o[at + 7] = all;
+}
