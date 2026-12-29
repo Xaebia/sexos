@@ -54,8 +54,22 @@ jobs:
     # Merge queue: only the deepest entry's run tests (its branch holds every entry ahead
     # of it); shallower runs wait on one runner and cancel themselves once their group is
     # merged or replaced (scripts/ci/merge_group_wait.sh).
-    - uses: actions/checkout@v4
+    - name: Checkout merge-group helper (attempt 1)
+      id: checkout_mq
       if: github.event_name == 'merge_group'
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+      with:
+        fetch-depth: 1
+        sparse-checkout: scripts/ci
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && (github.event_name == 'merge_group') && steps.checkout_mq.outcome != 'success' && steps.checkout_mq.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout merge-group helper (attempt 2)
+      if: ${{ !cancelled() && (github.event_name == 'merge_group') && steps.checkout_mq.outcome != 'success' && steps.checkout_mq.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
       with:
         fetch-depth: 1
         sparse-checkout: scripts/ci
@@ -67,7 +81,21 @@ jobs:
         RUN_ID: ${{ github.run_id }}
         REF: ${{ github.ref_name }}
       run: bash scripts/ci/merge_group_wait.sh
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+      with:
+        # A pull request's merge commit and its base (first parent).
+        fetch-depth: 2
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
       with:
         # A pull request's merge commit and its base (first parent).
         fetch-depth: 2
@@ -117,7 +145,18 @@ jobs:
     # needs more. Rosetta on the Mac is slower.
     timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 120 || 90 }}
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
       with:
         qemu: "false"
@@ -500,7 +539,22 @@ jobs:
       full: ${{ needs.changes.outputs.scope == 'full' }}
       skip: ${{ needs.changes.outputs.skip }}
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+      with:
+        # Splicy Studio (xirtus/Splicy, at apps/splicy-studio) ships in the image as
+        # /bin/splicy-studio, the launcher's Splicy.
+        submodules: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
       with:
         # Splicy Studio (xirtus/Splicy, at apps/splicy-studio) ships in the image as
         # /bin/splicy-studio, the launcher's Splicy.
@@ -546,7 +600,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',native-rustc,')
     timeout-minutes: 355
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
       with:
         media: "false"
@@ -736,7 +801,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',native-cargo,')
     timeout-minutes: 60
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
       with:
         media: "false"
@@ -776,7 +852,20 @@ jobs:
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.image.outputs.full == 'true'
     timeout-minutes: 90
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+      with:
+        submodules: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
       with:
         submodules: true
     - uses: ./.github/actions/setup
@@ -810,7 +899,18 @@ jobs:
     if: needs.image.outputs.full == 'true'
     timeout-minutes: 30
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: Every edition composes within its budget
@@ -856,7 +956,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',boot,')
     timeout-minutes: 60
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     # Screenshot gates below (desktop capture and later) read pixels with PIL; it
@@ -1015,7 +1126,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',web,')
     timeout-minutes: 45
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: Web page JavaScript (native QuickJS tier)
@@ -1094,7 +1216,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',devices,')
     timeout-minutes: 60
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: USB sticks in Files
@@ -1194,7 +1327,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',crossdress-linux,')
     timeout-minutes: 50
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: Crossdress Linux L1, a stock Alpine Linux kernel and its userspace in a Drag VM (SVM under QEMU TCG)
@@ -1218,7 +1362,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',media,')
     timeout-minutes: 75
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - name: Prepare media host checks
       run: |
@@ -1296,7 +1451,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',editor,')
     timeout-minutes: 45
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - name: Quil engine and window on the host (1 GB lazy file, multi-cursor, Vim, KDE keys, fuzzy, project search, clicks, menus, find bar)
       run: cargo test --locked --release -p quil-core -p quil-ui
@@ -1335,7 +1501,18 @@ jobs:
       matrix:
         gate: [cleanup, app-resource, denim, views, drivers]
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - name: Task finish and quota cleanup with surviving client
       if: matrix.gate == 'cleanup'
@@ -1390,7 +1567,18 @@ jobs:
     outputs:
       image: ${{ steps.packed.outputs.image }}
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - name: Build the image with the crash probe
       run: |
@@ -1433,7 +1621,18 @@ jobs:
     # only on the daily schedule and by hand, with the job's longest budget.
     timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 355 || 60 }}
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: Program heap, lazy stacks and the stack guard page (#306)
@@ -1465,7 +1664,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',programs,')
     timeout-minutes: 90
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: Blank program disk
@@ -1576,7 +1786,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',reading,')
     timeout-minutes: 60
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - name: E-book and feed models (EPUB, FictionBook, CBZ, reflow, RSS, Atom, OPML) on the host
       run: cargo test --locked -p sex-xml -p sex-ebook -p sex-feed
@@ -1608,7 +1829,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',places,')
     timeout-minutes: 60
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - name: Hookup protocol (KDE Connect) on the host, against the Python test peer; map tiles, search and routes
       run: cargo test --locked -p sex-kdeconnect -p sex-map
@@ -1639,7 +1871,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',desktop,')
     timeout-minutes: 45
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - name: Install image tools for gates
       run: |
@@ -1769,7 +2012,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',latency,')
     timeout-minutes: 50
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: Desktop latency, end to end (stage breakdown and traces in the log)
@@ -1799,7 +2053,18 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 240
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
       with:
         qemu: "false"
@@ -1904,7 +2169,18 @@ jobs:
     # 180: safety margin for cold cache rebuilds (per-bin layout search cuts build_web from ~93 min to ~2 min).
     timeout-minutes: 180
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - name: Cache wild linker
       uses: actions/cache@v4
@@ -1947,7 +2223,18 @@ jobs:
       matrix:
         shard: [fpu-avx, heap, weft, jot, term, std-native]
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
       with:
         media: "false"
@@ -2054,7 +2341,18 @@ jobs:
     env:
       SEXOS_GATE_CORES: ${{ matrix.cores }}
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: Runtime code permissions, blocked instructions and per-run fault isolation
@@ -2098,7 +2396,21 @@ jobs:
     # the recording candidate all rebuild. 120 cancelled whole queue groups (12-23).
     timeout-minutes: 210
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+      with:
+        # Splicy Studio lives in its own repository (xirtus/Splicy), at apps/splicy-studio.
+        submodules: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
       with:
         # Splicy Studio lives in its own repository (xirtus/Splicy), at apps/splicy-studio.
         submodules: true
@@ -2181,7 +2493,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',productivity,')
     timeout-minutes: 40
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - name: Calendar model and terminal on the host
       run: cargo test --locked -p sex-calendar -p sex-dav -p sex-vcard -p sex-vt -p spindle-panes -p spindle-shell -p sex-textedit -p sex-wasm && cargo test --locked -p sex-pdx --test stream --test console_relay --test fs_saving && cargo test --locked --release -p sex-vt --features render,ligatures render_tests
@@ -2220,7 +2543,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',terminal-editor,')
     timeout-minutes: 40
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: Term draws the VT fixture, runs a Wasm program behind a stream; std consoles become terminals
@@ -2255,7 +2589,18 @@ jobs:
     if: needs.image.outputs.full == 'true' && !contains(needs.image.outputs.skip, ',documents-pictures,')
     timeout-minutes: 60
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
     - name: PDF finds a word on page 7, outline, thumbnails and zoom
@@ -2296,7 +2641,18 @@ jobs:
     # were all cancelled at 90m while still compiling (cargo/rustc/clang), not hung.
     timeout-minutes: 150
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - name: Build and freeze diagnostic image, then rebuild normal image
       # The image job already proves the normal image builds; skip rebuilding it here.
@@ -2358,7 +2714,18 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 100
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
     - uses: ./.github/actions/image
       with:
