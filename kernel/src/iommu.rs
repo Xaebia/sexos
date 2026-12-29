@@ -489,7 +489,7 @@ fn unit_index(units: &[Unit], firmware: &Firmware, bdf: Bdf) -> Option<usize> {
 fn find_units(firmware: &Firmware, hhdm: u64) -> Option<(Vec<Unit>, u8, u32, bool)> {
     let r64 = |va: u64, off: usize| unsafe { ((va + off as u64) as *const u64).read_volatile() };
     let mk = |phys, va, hw| Unit { phys, va, hhdm, enabled: false, vtd_fault_overflows: 0, hw };
-    let skip = |b, s| serial_println!("[iommu.unit.skip] base={b:#x} segment={s} reason=segment");
+    let skip = |b, s| { serial_println!("[iommu.unit.skip] base={b:#x} segment={s} reason=segment"); };
     let mut units = Vec::new();
     match firmware {
         Firmware::Intel(dmar) => {
@@ -510,7 +510,8 @@ fn find_units(firmware: &Firmware, hhdm: u64) -> Option<(Vec<Unit>, u8, u32, boo
                 serial_println!("[iommu.absent] vendor=intel reason=no_usable_unit units={} translation=off dma=boot_pools", units.len());
                 return None;
             }
-            Some((units, lv, units.iter().map(|u| u.cap().domains()).min().unwrap_or(16), units.iter().all(|u| u.ecap().coherent())))
+            let (dids, coh) = (units.iter().map(|u| u.cap().domains()).min().unwrap_or(16), units.iter().all(|u| u.ecap().coherent()));
+            Some((units, lv, dids, coh))
         }
         Firmware::Amd(ivrs) => {
             for d in ivrs.units() {
