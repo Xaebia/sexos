@@ -950,22 +950,34 @@ fn skip_rust_string_literal(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
-/// Classify direct re-exports of `sex_soma_abi` in comment-stripped Rust source outside
-/// string and char literals.
+/// Classify direct crate-root re-exports of `sex_soma_abi` in comment-stripped Rust source
+/// outside string literals, char literals, and nested `{}` blocks.
 ///
 /// Distinguishes crate-root glob re-exports (`pub use sex_soma_abi::*;`) from single-item
 /// or named-group re-exports (`pub use sex_soma_abi::Foo;`, `pub use sex_soma_abi::{A, B};`).
-/// Scans the full file so a `Partial` re-export earlier does not mask a later `Glob`.
+/// Scans the full file so a `Partial` re-export earlier does not mask a later `Glob`, while
+/// ignoring nested `mod inner { pub use ...; }` or function-local `pub use` items.
 fn classify_soma_abi_reexport(cleaned: &str) -> SomaAbiReexport {
     let bytes = cleaned.as_bytes();
     let mut found = SomaAbiReexport::None;
+    let mut brace_depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         if let Some(next) = skip_rust_string_literal(bytes, i) {
             i = next;
             continue;
         }
-        if cleaned[i..].starts_with("pub") {
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0 && cleaned[i..].starts_with("pub") {
             let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let mut j = i + 3;
             if left_ok && j < bytes.len() && bytes[j].is_ascii_whitespace() {

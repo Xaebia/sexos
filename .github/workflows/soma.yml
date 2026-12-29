@@ -13,6 +13,7 @@ on:
     - "crates/sex-kernel-rules/src/advisory.rs"
     - "crates/sex-kernel-rules/tests/advisory_tests.rs"
     - "crates/sex-agent/src/soma_router.rs"
+    - "crates/sex-agent/src/local_ai.rs"
     - "crates/sex-agent/tests/soma_router_tests.rs"
     - "servers/soma/**"
     - "servers/sexacpi/src/soma_hook.rs"
@@ -39,6 +40,7 @@ on:
     - "crates/sex-kernel-rules/src/advisory.rs"
     - "crates/sex-kernel-rules/tests/advisory_tests.rs"
     - "crates/sex-agent/src/soma_router.rs"
+    - "crates/sex-agent/src/local_ai.rs"
     - "crates/sex-agent/tests/soma_router_tests.rs"
     - "servers/soma/**"
     - "servers/sexacpi/src/soma_hook.rs"
@@ -104,7 +106,7 @@ jobs:
       run: |
         cargo check --manifest-path crates/soma-prefetch/Cargo.toml --no-default-features
         cargo test --release --manifest-path crates/soma-prefetch/Cargo.toml
-    - name: soma-bench-gate (release tests + live 4-way strict ABI parity gate)
+    - name: soma-bench-gate (release tests + live 5-way strict ABI parity gate)
       run: |
         set -euo pipefail
         cargo test --release --manifest-path tools/soma-bench-gate/Cargo.toml
@@ -112,6 +114,7 @@ jobs:
           check-abi-parity \
           --abi-crate crates/sex-soma-abi \
           --kernel-advisory crates/sex-kernel-rules/src/advisory.rs \
+          --extra-mirror crates/sex-agent/src/soma_router.rs \
           --extra-mirror tools/ray-jepa-bench/src/abi.rs \
           --extra-mirror tools/ray-jepa-bench/src/jepa.rs \
           --strict-mirrors

@@ -1732,6 +1732,44 @@ fn p2_2_glob_vs_partial_reexport_distinction_and_fail_closed() {
         abi_parity::parse_rust_abi("other", "pub use sex_soma_abi_extra::*;").reexport_kind,
         abi_parity::SomaAbiReexport::None
     );
+    // G4: Nested `mod` / `fn` re-exports MUST NOT spoof a crate-root re-export.
+    assert_eq!(
+        abi_parity::parse_rust_abi("nested-mod-glob", "mod inner { pub use sex_soma_abi::*; }")
+            .reexport_kind,
+        abi_parity::SomaAbiReexport::None
+    );
+    assert_eq!(
+        abi_parity::parse_rust_abi(
+            "nested-fn-partial",
+            "fn helper() { pub use sex_soma_abi::Foo; }"
+        )
+        .reexport_kind,
+        abi_parity::SomaAbiReexport::None
+    );
+    assert_eq!(
+        abi_parity::parse_rust_abi(
+            "str-close-brace-then-nested-mod",
+            "const S: &str = \"}\";\nmod inner { pub use sex_soma_abi::*; }\n"
+        )
+        .reexport_kind,
+        abi_parity::SomaAbiReexport::None
+    );
+    assert_eq!(
+        abi_parity::parse_rust_abi(
+            "char-open-brace-then-root-glob",
+            "const C: char = '{';\npub use sex_soma_abi::*;\n"
+        )
+        .reexport_kind,
+        abi_parity::SomaAbiReexport::Glob
+    );
+    assert_eq!(
+        abi_parity::parse_rust_abi(
+            "group-then-root-glob",
+            "pub use sex_soma_abi::{Foo, Bar};\npub use sex_soma_abi::*;\n"
+        )
+        .reexport_kind,
+        abi_parity::SomaAbiReexport::Glob
+    );
 
     // Lone single-item `pub use sex_soma_abi::Foo;` MUST fail closed.
     let single_only = tmp.write("single_only.rs", "pub use sex_soma_abi::Foo;\n");
