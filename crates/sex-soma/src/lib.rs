@@ -26,6 +26,7 @@ pub mod ed25519;
 pub mod error;
 pub mod jcs;
 pub mod odp_kv_pager;
+pub mod strata_pager;
 pub mod toml;
 
 pub use arena::{
@@ -55,5 +56,10 @@ pub use odp_kv_pager::{
     NvmeChunkAddr, OdpPipelinePlan, OdpPipelinePlanner, PagerError, PagerStats, PinPairSlot,
     PrecisionMode, PrefixHash, PrefixLookupResult, SparseKvPageTable, ATTENTION_SCORE_ONE_Q16,
     DEFAULT_MAX_COALESCE_BYTES, NVME_CHUNK_4KIB, NVME_CHUNK_64KIB,
+};
+pub use strata_pager::{
+    align_down_4k, align_up_4k, plan_coalesced_reads, schedule_expert_centric_prefill,
+    AdmitResult, CoalescedRead, ExpertBlockRequest, ExpertKey, ExpertPrefillGroup, KvBudgetHint,
+    TinyLfuExpertCache, TokenExpertRoute, TokenWeight, DEFAULT_MAX_GAP_BYTES, PAGE_BYTES,
 };
 pub use toml::parse_toml;
