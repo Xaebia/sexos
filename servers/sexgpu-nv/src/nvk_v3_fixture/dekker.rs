@@ -376,6 +376,52 @@ mod tests {
     }
 
     #[test]
+    fn disarm_awake_clears_all_active_slots_and_forces_producer_kick() {
+        let mut ring0 = TestRing::new(1);
+        let mut status0 = TestStatus::new(1, AWAKE_SLEEPING, 0);
+        let mut ring1 = TestRing::new(2);
+        let mut status1 = TestStatus::new(2, AWAKE_SLEEPING, 0);
+        let ring_dead = TestRing::new(9);
+        let mut status_dead = TestStatus::new(0, AWAKE_ACTIVE, 2);
+
+        let slots = [
+            DekkerSlot {
+                ring_tail: addr_of!(ring0.tail),
+                status_awake: addr_of_mut!(status0.awake),
+                expected_tail: 1,
+                alive: true,
+            },
+            DekkerSlot {
+                ring_tail: addr_of!(ring1.tail),
+                status_awake: addr_of_mut!(status1.awake),
+                expected_tail: 2,
+                alive: true,
+            },
+            DekkerSlot {
+                ring_tail: addr_of!(ring_dead.tail),
+                status_awake: addr_of_mut!(status_dead.awake),
+                expected_tail: 0,
+                alive: false,
+            },
+        ];
+
+        unsafe { dekker_mark_awake(&slots) };
+        assert_eq!(unsafe { read_awake(&status0) }, AWAKE_ACTIVE);
+        assert_eq!(unsafe { read_awake(&status1) }, AWAKE_ACTIVE);
+        assert_eq!(unsafe { read_awake(&status_dead) }, AWAKE_SLEEPING);
+
+        // Disarm before a blocking control call, Organza frame wait, empty_l2, or park():
+        // every slot MUST drop to 0 so producers fall back to sending PDX Kick.
+        unsafe { dekker_arm_sleep(&slots) };
+        assert_eq!(unsafe { read_awake(&status0) }, AWAKE_SLEEPING);
+        assert_eq!(unsafe { read_awake(&status1) }, AWAKE_SLEEPING);
+        assert_eq!(unsafe { read_awake(&status_dead) }, AWAKE_SLEEPING);
+
+        assert!(unsafe { mesa_publish(&mut ring0, &status0, 2) });
+        assert!(unsafe { mesa_publish(&mut ring1, &status1, 3) });
+    }
+
+    #[test]
     fn wrapping_u32_tail_detects_wraparound_work() {
         let ring = TestRing::new(0);
         let mut status = TestStatus::new(u32::MAX, AWAKE_ACTIVE, 0);
@@ -389,7 +435,7 @@ mod tests {
     #[test]
     fn multithreaded_dekker_stress_never_loses_wakeup_and_coalesces_kicks() {
         extern crate std;
-        use std::sync::{Arc, Condvar, Mutex};
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
         use std::thread;
 
         struct Shared {
@@ -397,6 +443,7 @@ mod tests {
             statuses: [TestStatus; 2],
             kick_lock: Mutex<bool>,
             kick_cv: Condvar,
+            ready: Barrier,
         }
         // SAFETY: accesses to rings/statuses inside Shared use SeqCst atomics matching the
         // SPSC NVK v3 ring/status contract (producer writes Ring.tail, consumer writes Status.awake).
@@ -407,11 +454,13 @@ mod tests {
             statuses: [TestStatus::new(0, 0, 0), TestStatus::new(0, 0, 0)],
             kick_lock: Mutex::new(false),
             kick_cv: Condvar::new(),
+            ready: Barrier::new(2),
         });
 
         const TOTAL_PER_CTX: u32 = 25_000;
         let producer_shared = Arc::clone(&shared);
         let producer = thread::spawn(move || -> u64 {
+            producer_shared.ready.wait();
             let mut kicks = 0u64;
             for step in 1..=TOTAL_PER_CTX {
                 for ctx in 0..2 {
@@ -430,6 +479,23 @@ mod tests {
         });
 
         let mut heads = [0u32; 2];
+        let init_slots = [
+            DekkerSlot {
+                ring_tail: addr_of!(shared.rings[0].tail),
+                status_awake: addr_of!(shared.statuses[0].awake) as *mut u32,
+                expected_tail: 0,
+                alive: true,
+            },
+            DekkerSlot {
+                ring_tail: addr_of!(shared.rings[1].tail),
+                status_awake: addr_of!(shared.statuses[1].awake) as *mut u32,
+                expected_tail: 0,
+                alive: true,
+            },
+        ];
+        unsafe { dekker_mark_awake(&init_slots) };
+        shared.ready.wait();
+
         loop {
             let slots = [
                 DekkerSlot {

@@ -1245,9 +1245,9 @@ impl LiveNvkV3<'static> {
     }
 
     /// Clear `Status.awake = 0` (`SeqCst`) + `fence(SeqCst)` across all lanes
-    /// before a potentially-blocking control call (`Close`, `CtxDestroy`,
-    /// non-deferred `WaitPoint`, or client teardown).
-    fn disarm_awake(&mut self) {
+    /// before any blocking operation (Organza frames, control calls, `empty_l2`,
+    /// lane teardown/reopen, or fatal `park()`).
+    pub(super) fn disarm_awake(&mut self) {
         use super::nvk_v3_fixture::{dekker::{dekker_arm_sleep, DekkerSlot}, MAX_LANES};
         use sex_gpu_nv::nvk_queue::MAX_CONTEXTS;
         let mut slots = [DekkerSlot::EMPTY; MAX_LANES * MAX_CONTEXTS];
@@ -1305,6 +1305,7 @@ impl LiveNvkV3<'static> {
     /// Takes the desktop's lane down. It is not opened again: Display draws with the CPU.
     #[cfg(feature = "organza-service")]
     fn stop_desktop(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, why: &str) {
+        self.disarm_awake();
         let Self { desktop, host, clock, shares, .. } = self;
         let Some(lane) = desktop.as_mut().filter(|lane| lane.state == LaneState::Live) else { return };
         shares.clear();
@@ -1452,8 +1453,12 @@ impl LiveNvkV3<'static> {
         sex_gpu_nv::program_slot::lane_for_new(&loads)
     }
 
-    pub(super) fn defer_wait(&mut self, m: &sex_pdx::PdxMessage) -> bool {
-        self.lane_of(m).is_some_and(|index| self.lanes[index].service.defer_wait(m))
+    pub(super) fn defer_wait(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, m: &sex_pdx::PdxMessage) -> bool {
+        let Some(index) = self.lane_of(m) else { return false };
+        if self.lanes[index].service.is_caching() && self.lanes[index].service.has_pending_ring() {
+            self.disarm_awake();
+        }
+        self.lanes[index].service.defer_wait(session, bar0, &mut self.clock, m)
     }
 
     pub(super) fn handle(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0,
@@ -1464,7 +1469,16 @@ impl LiveNvkV3<'static> {
             return v3::BUSY;
         };
         let call = v3::Call::decode(v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] });
-        if matches!(call, Ok(v3::Call::Close { .. } | v3::Call::CtxDestroy { .. } | v3::Call::WaitPoint { .. })) {
+        if matches!(
+            call,
+            Ok(v3::Call::Close { .. }
+                | v3::Call::CtxDestroy { .. }
+                | v3::Call::WaitPoint { .. }
+                | v3::Call::MemUnpin { .. }
+                | v3::Call::VramFree { .. }
+                | v3::Call::Reset { .. })
+        ) || (matches!(call, Ok(v3::Call::Kick { .. })) && self.lanes[index].service.is_caching())
+        {
             self.disarm_awake();
         }
         if let (Ok(v3::Call::VramAlloc { pages, .. }), Some(washer)) = (call, self.washer.as_mut()) {
@@ -1525,6 +1539,11 @@ impl LiveNvkV3<'static> {
         }
         self.settle_fault(session, bar0);
         self.watch_stalls(session, bar0);
+        if self.lanes.iter().any(|lane| {
+            lane.service.is_caching() && (lane.service.has_pending_ring() || lane.service.is_behind())
+        }) {
+            self.disarm_awake();
+        }
         for lane in &mut self.lanes {
             lane.service.poll_rings(session, bar0, &mut self.clock);
             lane.service.resume_parked(session, bar0, &mut self.clock);
@@ -1693,8 +1712,10 @@ impl LiveNvkV3<'static> {
         self.fault_due = None;
         let text = session.take_first_error_log();
         let _ = session.take_first_fault();
-        if let Some(washer) = self.washer.as_mut().filter(|washer| washer.slot == slot && washer.state == LaneState::Live) {
+        if self.washer.as_ref().is_some_and(|washer| washer.slot == slot && washer.state == LaneState::Live) {
             // Not opened again: from now on allocations are cleared through PRAMIN.
+            self.disarm_awake();
+            let Some(washer) = self.washer.as_mut() else { return };
             washer.service.mark_dead();
             washer.state = LaneState::Stopped;
             session.settle_slot(slot, true);
@@ -1731,6 +1752,7 @@ impl LiveNvkV3<'static> {
     /// Tells a lane's programs that it is lost and frees its channel.
     fn quarantine(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0, index: usize, why: Teardown) {
         use sex_gpu_nv::rc_fault::{route, FaultRoute};
+        self.disarm_awake();
         let started = sex_pdx::get_ticks();
         let Self { lanes, host, clock, .. } = self;
         let lane = &mut lanes[index];
@@ -1765,6 +1787,7 @@ impl LiveNvkV3<'static> {
         let Some(index) = self.lanes.iter().position(|lane| {
             lane.state == LaneState::Stopped && lane.service.active_client_count() == 0
         }) else { return };
+        self.disarm_awake();
         let started = sex_pdx::get_ticks();
         // The old channel's last repeats are read before the new one's faults count.
         let slot = self.lanes[index].slot;
@@ -1795,6 +1818,7 @@ impl LiveNvkV3<'static> {
     /// Quiesce the MSI, stop every live lane and free its RM tree before `clean_release`.
     #[inline(never)]
     pub(super) fn close_for_release(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0) {
+        self.disarm_awake();
         self.set_irq_masked(bar0, true);
         #[cfg(feature = "organza-service")]
         let desktop = self.desktop.as_mut();
