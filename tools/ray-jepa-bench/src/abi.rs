@@ -1,65 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Self-contained ABI & scheduler constant mirror for standalone `ray-jepa-bench`.
+//! ABI re-exports and standalone ray-jepa scheduler constants for `ray-jepa-bench`.
 //!
-//! Mirrors `crates/sex-soma-abi` and `crates/sex-ray-jepa` verbatim so `tools/ray-jepa-bench`
-//! compiles as a zero-dependency standalone `[workspace]` tool without conflicting with PR #2005.
-//! Compile-time assertions enforce exact wire sizes and cache-line alignment.
+//! Re-exports the canonical `#![no_std]` `sex-soma-abi` wire types (`JepaDomain`,
+//! `TelepathyPacket`, `SurpriseEvent`, `VERIFY_*`, etc.) directly with zero duplication,
+//! and retains `sex-ray-jepa` companion constants until that crate lands.
 
 #![forbid(unsafe_code)]
 
-use core::mem::{align_of, size_of};
-
-/// Cross-modal JEPA domain identifier matching `sex-soma-abi::JepaDomain`.
-#[repr(u16)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JepaDomain {
-    Unknown = 0,
-    OsKernel = 1,
-    CodeAst = 2,
-    AudioPms = 3,
-    VoiceUrsula = 4,
-    FaceGenny = 5,
-    RayHouse = 6,
-    ThermalDvfs = 7,
-}
-
-/// Verifier gate bitmasks matching `sex-soma-abi::VERIFY_*`.
-pub const VERIFY_NONE: u16 = 0;
-pub const VERIFY_COMPILER_OR_KANI: u16 = 1 << 0;
-pub const VERIFY_AUDIO_ECHOGRAM: u16 = 1 << 1;
-pub const VERIFY_AUDIO_PHASE_PLV: u16 = 1 << 2;
-pub const VERIFY_RAY_ENERGY_CONSERVED: u16 = 1 << 3;
-pub const VERIFY_SCHED_DEADLINE: u16 = 1 << 4;
-pub const VERIFY_PKU_BOUNDS: u16 = 1 << 5;
-
-/// Strictly 16-byte (`128-bit`) cross-mind packet matching `sex-soma-abi::TelepathyPacket`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub struct TelepathyPacket(pub [u8; 16]);
-
-/// Strictly 64-byte cache-line-aligned event matching `sex-soma-abi::SurpriseEvent`.
-#[repr(C, align(64))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SurpriseEvent {
-    pub epoch: u64,
-    pub domain: u16,
-    pub tile_or_id: u16,
-    pub surprise_q16: u32,
-    pub energy_budget: u32,
-    pub confidence_q16: u16,
-    pub verifier_flags: u16,
-    pub hyp_fp16: u16,
-    pub pad: u16,
-    pub reserved: [u8; 4],
-    pub latent_hash: [u8; 8],
-    pub telepathy: [u8; 16],
-    pub tail_reserved: [u8; 8],
-}
-
-const _: () = assert!(size_of::<TelepathyPacket>() == 16);
-const _: () = assert!(size_of::<SurpriseEvent>() == 64);
-const _: () = assert!(align_of::<SurpriseEvent>() == 64);
-const _: () = assert!(size_of::<JepaDomain>() == 2);
+pub use sex_soma_abi::*;
 
 /// Companion blind-spot diagnostic flags matching `sex-ray-jepa::BLIND_SPOT_*`.
 pub const BLIND_SPOT_FIREFLY: u32 = 1 << 0;

@@ -4,7 +4,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use soma::abi_layout::{
+use sex_soma_abi::{
     AtomicPolicySlot, BurstClass, DvfsPhase, FallbackReason, JepaDomain, SurpriseEvent,
     SurpriseRing, TelepathyPacket, TelepathyRing, FAULT_ANCHOR, FAULT_CAPS, FAULT_PAYLOAD,
     FAULT_SERVICE, VERIFY_AUDIO_ECHOGRAM, VERIFY_AUDIO_PHASE_PLV, VERIFY_COMPILER_OR_KANI,

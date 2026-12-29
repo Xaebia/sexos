@@ -15,7 +15,7 @@
 
 extern crate alloc;
 
-pub mod abi_layout;
+pub use sex_soma_abi as abi_layout;
 pub mod cluster;
 pub mod crypto;
 pub mod daemon;
