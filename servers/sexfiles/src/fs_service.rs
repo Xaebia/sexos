@@ -650,6 +650,12 @@ pub(crate) mod direct {
     use sex_pdx::SLOT_BLOCK_BUFFER;
     use alloc::vec::Vec;
     use sex_pdx::fs as w;
+    /// Maximum blocks/runs in a single `DIRECT_MAX` (32 MiB) direct read (8,192 × 16 B = 128 KiB each).
+    /// Stored in static BSS rather than the stack to avoid bloating `sexfiles`'s stack frame,
+    /// matching the single-threaded ownership of `super::OWN`.
+    const MAX_DIRECT_BLOCKS: usize = (w::DIRECT_MAX / BLOCK as u64) as usize;
+    static mut DIRECT_MAP: [(u64, u64); MAX_DIRECT_BLOCKS] = [(0, 0); MAX_DIRECT_BLOCKS];
+    static mut DIRECT_RUNS: [(u64, u64); MAX_DIRECT_BLOCKS] = [(0, 0); MAX_DIRECT_BLOCKS];
     static mut ASKED: Option<u32> = None;
     /// Read failures since start; after a few, direct reads stop until Files restarts.
     static mut FAILED: u32 = 0;
@@ -667,24 +673,41 @@ pub(crate) mod direct {
         if va == 0 || va % block != 0 || offset % block != 0 || offset >= size { return None; }
         // Whole blocks only: the file's partial last block goes as an ordinary READ.
         let room = ((data.len() - 16) / 8) as u64;
-        let want = (length.min(w::DIRECT_MAX).min(size - offset) / block).min(room) as usize;
+        let want = (length.min(w::DIRECT_MAX).min(size - offset) / block)
+            .min(room)
+            .min(MAX_DIRECT_BLOCKS as u64) as usize;
         if want == 0 { return None; }
         let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
         let t0 = tsc();
-        let mut map: Vec<(u64, u64)> = Vec::new();
-        if map.try_reserve_exact(want).is_err() { return None; }
-        map.resize(want, (0, 0));
+        assert!(want <= MAX_DIRECT_BLOCKS);
+        // SAFETY: `sexfiles` serves requests single-threaded (matching `super::OWN`),
+        // `want <= MAX_DIRECT_BLOCKS` is enforced above, and `DIRECT_MAP` is a statically
+        // initialized `[(u64, u64); MAX_DIRECT_BLOCKS]` buffer with no other live alias.
+        let map = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(DIRECT_MAP).cast::<(u64, u64)>(),
+                want,
+            )
+        };
         // The ordinary-read staging buffer is private to this one Files
         // request. Direct DMA leaves it free for SexFS tree read-ahead.
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(super::OWN) };
-        let n = fs.block_map_with_scratch(id, offset / block, &mut map, scratch).ok()?;
-        if n == 0 || fs.device().direct_offset(0).is_none() { return None; }
+        let n = fs.block_map_with_scratch(id, offset / block, map, scratch).ok()?;
+        if n == 0 || n > map.len() || fs.device().direct_offset(0).is_none() { return None; }
         let t1 = tsc();
         let device_address = lend(client, va, n as u64 * block)?;
         let t2 = tsc();
         // The file's blocks as runs of side-by-side blocks on the disk.
-        let runs = runs_of(&map[..n], |b| fs.device().direct_offset(b));
-        let mut status = runs.as_deref().map_or(u64::MAX, |r| read_runs(r, n as u64 * block, device_address));
+        // SAFETY: single-threaded request ownership; `DIRECT_RUNS` holds `MAX_DIRECT_BLOCKS`
+        // initialized `(u64, u64)` entries and is disjoint from `DIRECT_MAP` and `super::OWN`.
+        let runs_buf = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(DIRECT_RUNS).cast::<(u64, u64)>(),
+                MAX_DIRECT_BLOCKS,
+            )
+        };
+        let runs = runs_into(&map[..n], runs_buf, |b| fs.device().direct_offset(b));
+        let mut status = runs.map_or(u64::MAX, |r| read_runs(r, n as u64 * block, device_address));
         if status == u64::MAX {
             // One call per run: a SexDrive without run lists, or a list too long to send.
             let run_max = (sex_pdx::fs::DEVICE_RUN / block) as usize;
@@ -806,17 +829,26 @@ pub(crate) mod direct {
     static mut LISTED: u64 = 0;
     /// SexDrive answered a run list as an unknown command: one call per run from now on.
     static mut NO_LISTS: bool = false;
-    /// `map`'s blocks as (device byte offset, bytes) runs of side-by-side blocks; None if
-    /// a block has no device offset.
-    pub fn runs_of(map: &[(u64, u64)], mut device: impl FnMut(u64) -> Option<u64>) -> Option<Vec<(u64, u64)>> {
+    /// Fills `out` with `map`'s blocks as `(device byte offset, bytes)` runs of side-by-side
+    /// blocks; returns `None` if a block has no device offset or `out` is too small.
+    pub fn runs_into<'a>(
+        map: &[(u64, u64)],
+        out: &'a mut [(u64, u64)],
+        mut device: impl FnMut(u64) -> Option<u64>,
+    ) -> Option<&'a [(u64, u64)]> {
         let block = BLOCK as u64;
-        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut len = 0usize;
         for (i, (b, _)) in map.iter().enumerate() {
-            if i > 0 && *b == map[i - 1].0 + 1 { if let Some(last) = runs.last_mut() { last.1 += block; continue; } }
-            runs.push((device(*b)?, block));
+            if i > 0 && *b == map[i - 1].0 + 1 && len > 0 {
+                out[len - 1].1 += block;
+                continue;
+            }
+            if len >= out.len() { return None; }
+            out[len] = (device(*b)?, block);
+            len += 1;
         }
-        unsafe { RUNS += runs.len() as u64; }
-        Some(runs)
+        unsafe { RUNS += len as u64; }
+        Some(&out[..len])
     }
     /// The runs as one SexDrive batch (`BLOCK_READ_DEVICE_RUNS`), the list at the start
     /// of the block buffer. u64::MAX: not sent, read run by run instead.
