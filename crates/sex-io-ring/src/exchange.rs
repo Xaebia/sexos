@@ -1,0 +1,1263 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Singularity x RedLeaf linear Rust exchange-heap ownership handle (`ExchangePool`).
+//!
+//! Provides zero-allocation, zero-GC, **100% safe `#![no_std]` Rust** (`#![forbid(unsafe_code)]`)
+//! linear slab ownership for zero-copy cross-domain buffer transfers over [`crate::SqRing`] and
+//! [`crate::CqRing`]:
+//!
+//! - [`ExchangeHandle`]: Move-only (`!Copy`, `!Clone`) linear ownership capability. Calling
+//!   [`ExchangePool::transfer`] or [`ExchangePool::release`] consumes the handle by value,
+//!   making use-after-transfer and double-release impossible at compile time.
+//! - [`ExchangePool`]: Fixed-capacity lock-free slab descriptor table (`const N: usize`) backed
+//!   by 64-byte cache-line-aligned [`ExchangeDescriptor`] slots and a 48-bit-tagged O(1)
+//!   lock-free freelist (eliminating ABA races without locks or heap allocation).
+//! - [`ExchangePacket`]: Exact 16-byte `#[repr(C)]` wire descriptor carrying `(slot, dst_domain,
+//!   pkey, generation, len)` ready to travel inside [`crate::Sqe`] / [`crate::Cqe`].
+//! - [`ExchangePool::claim`]: Validates slot bounds, in-transit state, monotonic generation,
+//!   target domain, PKU protection key, and payload length via a single atomic 64-bit CAS so
+//!   forged, replayed, wrong-domain, and double-claimed packets are rejected lock-free.
+
+#![forbid(unsafe_code)]
+
+use core::fmt;
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+use crate::{sqe_flags, CachePadded, Cqe, Sqe};
+
+/// Default fixed capacity of an [`ExchangePool`].
+pub const DEFAULT_EXCHANGE_SLOTS: usize = 64;
+
+/// Default byte stride between consecutive slab slots (`4 KiB` page).
+pub const DEFAULT_SLOT_STRIDE: u32 = 4096;
+
+/// Magic tag stored in [`Sqe::reserved`]`[4]` when an [`ExchangePacket`] is attached to an [`Sqe`].
+pub const EXCHANGE_PACKET_SQE_MAGIC: u32 = 0x4558_4348; // "EXCH"
+
+/// Sentinel slot index marking the end of the lock-free freelist.
+const FREE_NONE: u16 = u16::MAX;
+
+/// Slot lifecycle states packed into `ExchangeDescriptor::ctrl` bits `56..58`.
+const STATE_FREE: u8 = 0;
+const STATE_OWNED: u8 = 1;
+const STATE_IN_TRANSIT: u8 = 2;
+
+/// Lifecycle state of an [`ExchangeDescriptor`] slot.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotState {
+    /// Slot is unallocated and available in the pool.
+    Free = STATE_FREE,
+    /// Slot is exclusively owned by a live [`ExchangeHandle`].
+    Owned = STATE_OWNED,
+    /// Slot was moved into an [`ExchangePacket`] awaiting [`ExchangePool::claim`].
+    InTransit = STATE_IN_TRANSIT,
+}
+
+impl SlotState {
+    #[inline]
+    const fn from_bits(bits: u8) -> Self {
+        match bits {
+            STATE_OWNED => Self::Owned,
+            STATE_IN_TRANSIT => Self::InTransit,
+            _ => Self::Free,
+        }
+    }
+}
+
+/// Errors returned by [`ExchangePool::claim`], [`ExchangePool::try_transfer`], or
+/// [`ExchangePool::try_release`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExchangeError {
+    /// Packet or handle references a slot index outside `0..N`.
+    InvalidSlot,
+    /// Slot is not in the [`SlotState::InTransit`] state (e.g. free or never transferred).
+    NotInTransit,
+    /// Packet was already claimed by another concurrent consumer.
+    AlreadyClaimed,
+    /// Handle does not match a live [`SlotState::Owned`] descriptor in this pool.
+    NotOwned,
+    /// Packet or handle generation does not match the descriptor's live monotonic generation.
+    StaleGeneration {
+        /// Current authoritative generation in the pool descriptor.
+        expected: u32,
+        /// Generation presented by the packet or handle.
+        actual: u32,
+    },
+    /// Caller domain does not match the authorized recipient/owner domain.
+    WrongDomain {
+        /// Authoritative domain recorded in the descriptor.
+        expected: u16,
+        /// Domain presented by the caller or packet.
+        actual: u16,
+    },
+    /// Packet PKU protection key does not match the descriptor's authorized key.
+    PkeyMismatch {
+        /// Authoritative protection key in the descriptor.
+        expected: u8,
+        /// Protection key presented by the packet.
+        actual: u8,
+    },
+    /// Packet payload length does not match the descriptor's recorded length, or exceeds slab stride.
+    LengthMismatch {
+        /// Expected or maximum permitted length in bytes.
+        expected: u32,
+        /// Length presented by the packet or caller.
+        actual: u32,
+    },
+}
+
+impl fmt::Display for ExchangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSlot => f.write_str("exchange slot index out of range"),
+            Self::NotInTransit => f.write_str("exchange slot is not in transit"),
+            Self::AlreadyClaimed => f.write_str("exchange packet was already claimed"),
+            Self::NotOwned => f.write_str("exchange handle is not owned by this pool"),
+            Self::StaleGeneration { expected, actual } => write!(
+                f,
+                "stale exchange generation (expected {expected}, got {actual})"
+            ),
+            Self::WrongDomain { expected, actual } => write!(
+                f,
+                "exchange domain mismatch (expected {expected}, got {actual})"
+            ),
+            Self::PkeyMismatch { expected, actual } => write!(
+                f,
+                "exchange PKU key mismatch (expected {expected}, got {actual})"
+            ),
+            Self::LengthMismatch { expected, actual } => write!(
+                f,
+                "exchange length mismatch (expected {expected}, got {actual})"
+            ),
+        }
+    }
+}
+
+/// Pack `(generation, domain, pkey, state)` into a single 64-bit atomic CAS word.
+#[inline]
+const fn pack_ctrl(generation: u32, domain: u16, pkey: u8, state: u8) -> u64 {
+    (generation as u64)
+        | ((domain as u64) << 32)
+        | ((pkey as u64) << 48)
+        | (((state & 0x03) as u64) << 56)
+}
+
+/// Unpack `(generation, domain, pkey, state)` from a 64-bit `ctrl` word.
+#[inline]
+const fn unpack_ctrl(ctrl: u64) -> (u32, u16, u8, u8) {
+    let generation = ctrl as u32;
+    let domain = (ctrl >> 32) as u16;
+    let pkey = (ctrl >> 48) as u8;
+    let state = ((ctrl >> 56) & 0x03) as u8;
+    (generation, domain, pkey, state)
+}
+
+/// Advances a generation counter monotonically while skipping `0` (reserved as permanently invalid).
+#[inline]
+const fn next_nonzero_gen(prev: u32) -> u32 {
+    let next = prev.wrapping_add(1);
+    if next == 0 {
+        1
+    } else {
+        next
+    }
+}
+
+/// Packs `(tag: 48-bit, head_slot: u16)` for the ABA-free lock-free freelist head.
+#[inline]
+const fn pack_freelist(tag: u64, slot: u16) -> u64 {
+    ((tag & 0x0000_FFFF_FFFF_FFFF) << 16) | (slot as u64)
+}
+
+#[inline]
+const fn unpack_freelist_slot(packed: u64) -> u16 {
+    packed as u16
+}
+
+#[inline]
+const fn unpack_freelist_tag(packed: u64) -> u64 {
+    packed >> 16
+}
+
+/// 64-byte cache-line-aligned descriptor for a single slot in an [`ExchangePool`].
+///
+/// Every slot occupies its own hardware cache line so concurrent ownership transfers across
+/// independent slots never false-share.
+#[repr(C, align(64))]
+pub struct ExchangeDescriptor {
+    /// Authoritative lock-free state word packing `(generation: u32, domain: u16, pkey: u8, state: u2)`.
+    ctrl: AtomicU64,
+    /// Physical address or shared-memory byte offset of this slot's buffer.
+    phys_or_offset: AtomicU64,
+    /// Active payload length in bytes.
+    len: AtomicU32,
+    /// Monotonic generation counter mirror.
+    generation: AtomicU32,
+    /// Intrusive freelist next-slot index (`FREE_NONE` marks end of list).
+    next_free: AtomicU16,
+    /// Current owning (or target in-transit) domain identifier.
+    pub owner_domain: AtomicU16,
+    /// Current PKU protection key (`0..=15` on x86-64).
+    pkey: AtomicU8,
+    /// Explicit padding to exact 64 bytes.
+    _pad: [u8; 35],
+}
+
+impl ExchangeDescriptor {
+    /// Creates an empty free descriptor (`generation = 0`, `state = Free`).
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            ctrl: AtomicU64::new(pack_ctrl(0, 0, 0, STATE_FREE)),
+            phys_or_offset: AtomicU64::new(0),
+            len: AtomicU32::new(0),
+            generation: AtomicU32::new(0),
+            next_free: AtomicU16::new(FREE_NONE),
+            owner_domain: AtomicU16::new(0),
+            pkey: AtomicU8::new(0),
+            _pad: [0u8; 35],
+        }
+    }
+
+    /// Current lifecycle state of this descriptor.
+    #[inline]
+    pub fn state(&self) -> SlotState {
+        let (_, _, _, state) = unpack_ctrl(self.ctrl.load(Ordering::Acquire));
+        SlotState::from_bits(state)
+    }
+
+    /// Current authoritative monotonic generation counter.
+    #[inline]
+    pub fn generation(&self) -> u32 {
+        let (gen, _, _, _) = unpack_ctrl(self.ctrl.load(Ordering::Acquire));
+        gen
+    }
+
+    /// Current owning (or authorized recipient) domain ID.
+    #[inline]
+    pub fn owner_domain(&self) -> u16 {
+        let (_, domain, _, _) = unpack_ctrl(self.ctrl.load(Ordering::Acquire));
+        domain
+    }
+
+    /// Current PKU protection key assigned to this slot.
+    #[inline]
+    pub fn pkey(&self) -> u8 {
+        let (_, _, pkey, _) = unpack_ctrl(self.ctrl.load(Ordering::Acquire));
+        pkey
+    }
+
+    /// Physical address or shared-memory offset of this slot's buffer.
+    #[inline]
+    pub fn phys_or_offset(&self) -> u64 {
+        self.phys_or_offset.load(Ordering::Acquire)
+    }
+
+    /// Active payload length in bytes.
+    #[inline]
+    pub fn len(&self) -> u32 {
+        self.len.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if `len() == 0`.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Move-only (`!Copy`, `!Clone`) linear ownership handle for a single [`ExchangePool`] slot.
+///
+/// Rust's affine/move type system enforces single-owner transfer semantics at compile time:
+/// once moved into [`ExchangePool::transfer`] or [`ExchangePool::release`], the originating
+/// domain can never reference or double-transfer the handle again.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExchangeHandle {
+    slot: u16,
+    owner_domain: u16,
+    pkey: u8,
+    generation: u32,
+    phys_or_offset: u64,
+    len: u32,
+}
+
+impl ExchangeHandle {
+    /// Backing slot index inside the owning [`ExchangePool`].
+    #[inline]
+    pub const fn slot(&self) -> u16 {
+        self.slot
+    }
+
+    /// Monotonic generation stamped when this handle was allocated or transferred.
+    #[inline]
+    pub const fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Domain ID that exclusively owns this buffer.
+    #[inline]
+    pub const fn owner_domain(&self) -> u16 {
+        self.owner_domain
+    }
+
+    /// PKU protection key associated with this buffer.
+    #[inline]
+    pub const fn pkey(&self) -> u8 {
+        self.pkey
+    }
+
+    /// Physical address or exchange-heap byte offset of this buffer.
+    #[inline]
+    pub const fn phys_or_offset(&self) -> u64 {
+        self.phys_or_offset
+    }
+
+    /// Active payload byte length.
+    #[inline]
+    pub const fn len(&self) -> u32 {
+        self.len
+    }
+
+    /// Returns `true` if the active payload length is zero.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Exact 16-byte `#[repr(C)]` in-transit exchange descriptor ready to push through
+/// [`crate::SqRing`] or [`crate::CqRing`].
+///
+/// Carrying a packet confers **no** ownership until the authorized `dst_domain` atomically
+/// redeems it via [`ExchangePool::claim`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ExchangePacket {
+    /// Slot index in the backing [`ExchangePool`].
+    pub slot: u16,
+    /// Recipient domain authorized to redeem this packet via [`ExchangePool::claim`].
+    pub dst_domain: u16,
+    /// Target PKU protection key for the recipient domain.
+    pub pkey: u8,
+    /// Wire flags (reserved for zero-copy metadata; `0` by default).
+    pub flags: u8,
+    /// Reserved alignment padding (must be zero).
+    pub reserved: u16,
+    /// Monotonic generation stamped at [`ExchangePool::transfer`] time.
+    pub generation: u32,
+    /// Active payload length in bytes.
+    pub len: u32,
+}
+
+impl ExchangePacket {
+    /// Packs this 16-byte packet into two little-endian `u64` words with zero `unsafe`.
+    #[inline]
+    pub const fn to_words(self) -> (u64, u64) {
+        let lo = (self.slot as u64)
+            | ((self.dst_domain as u64) << 16)
+            | ((self.pkey as u64) << 32)
+            | ((self.flags as u64) << 40)
+            | ((self.reserved as u64) << 48);
+        let hi = (self.generation as u64) | ((self.len as u64) << 32);
+        (lo, hi)
+    }
+
+    /// Reconstructs an [`ExchangePacket`] from two `u64` words produced by [`Self::to_words`].
+    #[inline]
+    pub const fn from_words(lo: u64, hi: u64) -> Self {
+        Self {
+            slot: lo as u16,
+            dst_domain: (lo >> 16) as u16,
+            pkey: (lo >> 32) as u8,
+            flags: (lo >> 40) as u8,
+            reserved: (lo >> 48) as u16,
+            generation: hi as u32,
+            len: (hi >> 32) as u32,
+        }
+    }
+
+    /// Serializes this packet to 16 little-endian bytes with zero `unsafe`.
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; 16] {
+        let (lo, hi) = self.to_words();
+        let a = lo.to_le_bytes();
+        let b = hi.to_le_bytes();
+        [
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5],
+            b[6], b[7],
+        ]
+    }
+
+    /// Deserializes a packet from 16 little-endian bytes with zero `unsafe`.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        let lo = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        Self::from_words(lo, hi)
+    }
+
+    /// Embeds this 16-byte packet into an [`Sqe`] (setting `ZERO_COPY | FIXED_BUF`,
+    /// `buf_index = slot`, `personality = dst_domain`, `len = self.len`, and storing the
+    /// exact 16-byte packet in `sqe.reserved[0..4]` tagged by `sqe.reserved[4]`).
+    #[inline]
+    pub const fn attach_to_sqe(self, mut sqe: Sqe) -> Sqe {
+        let (lo, hi) = self.to_words();
+        sqe.flags |= sqe_flags::ZERO_COPY | sqe_flags::FIXED_BUF;
+        sqe.buf_index = self.slot;
+        sqe.personality = self.dst_domain;
+        sqe.len = self.len;
+        sqe.reserved = [
+            lo as u32,
+            (lo >> 32) as u32,
+            hi as u32,
+            (hi >> 32) as u32,
+            EXCHANGE_PACKET_SQE_MAGIC,
+        ];
+        sqe
+    }
+
+    /// Extracts an embedded [`ExchangePacket`] from an [`Sqe`] created with [`Self::attach_to_sqe`].
+    #[inline]
+    pub const fn from_sqe(sqe: &Sqe) -> Option<Self> {
+        if sqe.reserved[4] != EXCHANGE_PACKET_SQE_MAGIC {
+            return None;
+        }
+        let lo = (sqe.reserved[0] as u64) | ((sqe.reserved[1] as u64) << 32);
+        let hi = (sqe.reserved[2] as u64) | ((sqe.reserved[3] as u64) << 32);
+        Some(Self::from_words(lo, hi))
+    }
+
+    /// Encodes this 16-byte packet losslessly into a 16-byte [`Cqe`]
+    /// (`user_data = lo`, `flags = generation`, `res = len as i32`).
+    #[inline]
+    pub const fn to_cqe(self) -> Cqe {
+        let (lo, _) = self.to_words();
+        Cqe::new(lo, self.len as i32, self.generation)
+    }
+
+    /// Decodes a [`Cqe`] produced by [`Self::to_cqe`] back into an [`ExchangePacket`].
+    #[inline]
+    pub const fn from_cqe(cqe: Cqe) -> Self {
+        let hi = (cqe.flags as u64) | ((cqe.res as u32 as u64) << 32);
+        Self::from_words(cqe.user_data, hi)
+    }
+}
+
+/// Fixed-capacity `#![no_std]` lock-free exchange-heap pool (`const N: usize`).
+///
+/// Uses an O(1) monotonic bump allocator for virgin slots paired with a 48-bit-tagged
+/// lock-free freelist for recycled slots, with zero heap allocations and zero `unsafe`.
+#[repr(C, align(64))]
+pub struct ExchangePool<const N: usize = DEFAULT_EXCHANGE_SLOTS> {
+    /// Base physical address or shared-memory offset for slot 0.
+    base_phys_or_offset: u64,
+    /// Byte stride between consecutive slots (`slot_offset = base + slot * slot_stride`).
+    slot_stride: u32,
+    /// Maximum permitted payload length per allocation (`u32::MAX` for unbounded logical pools).
+    max_slot_len: u32,
+    /// Monotonic virgin-slot bump cursor (`0..=N`), cache-line isolated.
+    bump_allocated: CachePadded<AtomicU32>,
+    /// 48-bit-tagged lock-free freelist head `(tag << 16 | slot_or_none)`, cache-line isolated.
+    freelist_head: CachePadded<AtomicU64>,
+    /// Live count of allocated (`Owned` + `InTransit`) slots, cache-line isolated.
+    live_count: CachePadded<AtomicU32>,
+    /// Fixed array of 64-byte cache-line-aligned slot descriptors.
+    slots: [ExchangeDescriptor; N],
+}
+
+impl<const N: usize> ExchangePool<N> {
+    const VALID_CAPACITY: () = {
+        assert!(N > 0, "ExchangePool capacity N must be non-zero");
+        assert!(
+            N <= (FREE_NONE as usize),
+            "ExchangePool capacity N must be <= 65535 (u16::MAX)"
+        );
+    };
+
+    /// Creates a new empty lock-free exchange pool starting at offset `0` with `4 KiB` stride
+    /// and unrestricted descriptor `len` metadata. Suitable for `static` or PKU shared memory.
+    pub const fn new() -> Self {
+        let _ = Self::VALID_CAPACITY;
+        Self {
+            base_phys_or_offset: 0,
+            slot_stride: DEFAULT_SLOT_STRIDE,
+            max_slot_len: u32::MAX,
+            bump_allocated: CachePadded::new(AtomicU32::new(0)),
+            freelist_head: CachePadded::new(AtomicU64::new(pack_freelist(0, FREE_NONE))),
+            live_count: CachePadded::new(AtomicU32::new(0)),
+            slots: [const { ExchangeDescriptor::empty() }; N],
+        }
+    }
+
+    /// Creates a pool mapped onto a concrete slab region `[base_phys_or_offset .. base + N * slot_stride)`,
+    /// enforcing `len <= slot_stride` on every allocation and transfer.
+    pub const fn with_slab(base_phys_or_offset: u64, slot_stride: u32) -> Self {
+        let _ = Self::VALID_CAPACITY;
+        assert!(slot_stride > 0, "ExchangePool slot_stride must be non-zero");
+        Self {
+            base_phys_or_offset,
+            slot_stride,
+            max_slot_len: slot_stride,
+            bump_allocated: CachePadded::new(AtomicU32::new(0)),
+            freelist_head: CachePadded::new(AtomicU64::new(pack_freelist(0, FREE_NONE))),
+            live_count: CachePadded::new(AtomicU32::new(0)),
+            slots: [const { ExchangeDescriptor::empty() }; N],
+        }
+    }
+
+    /// Total fixed slot capacity `N`.
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        N
+    }
+
+    /// Base physical address or byte offset of slot 0.
+    #[inline]
+    pub const fn base_phys_or_offset(&self) -> u64 {
+        self.base_phys_or_offset
+    }
+
+    /// Byte stride between adjacent slots.
+    #[inline]
+    pub const fn slot_stride(&self) -> u32 {
+        self.slot_stride
+    }
+
+    /// Computes the physical address or byte offset backing `slot`.
+    #[inline]
+    pub const fn slot_offset(&self, slot: u16) -> u64 {
+        self.base_phys_or_offset
+            .wrapping_add((slot as u64).wrapping_mul(self.slot_stride as u64))
+    }
+
+    /// Current approximate number of live (`Owned` + `InTransit`) slots.
+    #[inline]
+    pub fn live_count(&self) -> usize {
+        self.live_count.load(Ordering::Acquire) as usize
+    }
+
+    /// Current approximate number of free slots available for [`Self::alloc`].
+    #[inline]
+    pub fn free_count(&self) -> usize {
+        N.saturating_sub(self.live_count())
+    }
+
+    /// Returns a read-only reference to descriptor `slot` for telemetry or verification.
+    #[inline]
+    pub fn slot_descriptor(&self, slot: u16) -> Option<&ExchangeDescriptor> {
+        self.slots.get(slot as usize)
+    }
+
+    /// Allocates a free slot lock-free and returns an exclusively owned move-only
+    /// [`ExchangeHandle`] tagged with `(domain, pkey, len)`.
+    ///
+    /// Returns `None` if all `N` slots are currently allocated or `len > max_slot_len`.
+    pub fn alloc(&self, domain: u16, pkey: u8, len: u32) -> Option<ExchangeHandle> {
+        if len > self.max_slot_len {
+            return None;
+        }
+        // Fast path 1: pop a recycled slot from the 48-bit-tagged lock-free freelist.
+        if let Some(slot) = self.pop_freelist() {
+            return Some(self.init_claimed_slot(slot, domain, pkey, len));
+        }
+        // Fast path 2: claim a virgin slot via monotonic bump cursor.
+        if let Some(slot) = self.claim_virgin_slot() {
+            return Some(self.init_claimed_slot(slot, domain, pkey, len));
+        }
+        // Final retry on freelist in case a concurrent release pushed while bump saturated.
+        self.pop_freelist()
+            .map(|slot| self.init_claimed_slot(slot, domain, pkey, len))
+    }
+
+    /// Consumes `handle` by move and transitions ownership into an in-transit 16-byte
+    /// [`ExchangePacket`] addressed to `(to_domain, to_pkey)`.
+    ///
+    /// Use-after-transfer is rejected at compile time because `handle` is `!Copy` and moved.
+    ///
+    /// # Panics
+    /// Panics if `handle` does not belong to this [`ExchangePool`]. Use [`Self::try_transfer`]
+    /// for a fallible variant.
+    #[inline]
+    pub fn transfer(
+        &self,
+        handle: ExchangeHandle,
+        to_domain: u16,
+        to_pkey: u8,
+    ) -> ExchangePacket {
+        self.try_transfer(handle, to_domain, to_pkey)
+            .expect("ExchangeHandle must belong to this ExchangePool")
+    }
+
+    /// Fallible version of [`Self::transfer`] that validates pool membership without panicking.
+    #[inline]
+    pub fn try_transfer(
+        &self,
+        handle: ExchangeHandle,
+        to_domain: u16,
+        to_pkey: u8,
+    ) -> Result<ExchangePacket, ExchangeError> {
+        let len = handle.len;
+        self.try_transfer_with_len(handle, to_domain, to_pkey, len)
+    }
+
+    /// Consumes `handle` by move, updates the active payload length to `len`, and emits an
+    /// in-transit [`ExchangePacket`] for `(to_domain, to_pkey)`.
+    pub fn try_transfer_with_len(
+        &self,
+        handle: ExchangeHandle,
+        to_domain: u16,
+        to_pkey: u8,
+        len: u32,
+    ) -> Result<ExchangePacket, ExchangeError> {
+        if len > self.max_slot_len {
+            return Err(ExchangeError::LengthMismatch {
+                expected: self.max_slot_len,
+                actual: len,
+            });
+        }
+        let desc = self
+            .slots
+            .get(handle.slot as usize)
+            .ok_or(ExchangeError::InvalidSlot)?;
+
+        let expected = pack_ctrl(
+            handle.generation,
+            handle.owner_domain,
+            handle.pkey,
+            STATE_OWNED,
+        );
+        let cur = desc.ctrl.load(Ordering::Acquire);
+        if cur != expected {
+            return Err(classify_owned_mismatch(cur, &handle));
+        }
+
+        // Write updated length before publishing `STATE_IN_TRANSIT` via AcqRel CAS so any
+        // subsequent `claim()` observing `STATE_IN_TRANSIT` with Acquire sees `len`.
+        desc.len.store(len, Ordering::Relaxed);
+
+        let tx_gen = next_nonzero_gen(handle.generation);
+        let desired = pack_ctrl(tx_gen, to_domain, to_pkey, STATE_IN_TRANSIT);
+
+        desc.ctrl
+            .compare_exchange(expected, desired, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|obs| classify_owned_mismatch(obs, &handle))?;
+
+        // Update telemetry mirrors before returning the packet.
+        desc.owner_domain.store(to_domain, Ordering::Release);
+        desc.pkey.store(to_pkey, Ordering::Release);
+        desc.generation.store(tx_gen, Ordering::Release);
+
+        Ok(ExchangePacket {
+            slot: handle.slot,
+            dst_domain: to_domain,
+            pkey: to_pkey,
+            flags: 0,
+            reserved: 0,
+            generation: tx_gen,
+            len,
+        })
+    }
+
+    /// Atomically redeems an in-transit [`ExchangePacket`] for `expected_domain`, returning
+    /// an exclusively owned linear [`ExchangeHandle`].
+    ///
+    /// Rejects out-of-range slots, non-in-transit slots, stale/replayed generations, wrong
+    /// recipient domains, tampered protection keys/lengths, and concurrent double-claims.
+    pub fn claim(
+        &self,
+        packet: ExchangePacket,
+        expected_domain: u16,
+    ) -> Result<ExchangeHandle, ExchangeError> {
+        let desc = self
+            .slots
+            .get(packet.slot as usize)
+            .ok_or(ExchangeError::InvalidSlot)?;
+
+        let cur = desc.ctrl.load(Ordering::Acquire);
+        let (cur_gen, cur_domain, cur_pkey, cur_state) = unpack_ctrl(cur);
+
+        if cur_state != STATE_IN_TRANSIT {
+            if cur_state == STATE_OWNED && cur_gen == packet.generation && cur_gen != 0 {
+                return Err(ExchangeError::AlreadyClaimed);
+            }
+            return Err(ExchangeError::NotInTransit);
+        }
+        if packet.generation == 0 || cur_gen != packet.generation {
+            return Err(ExchangeError::StaleGeneration {
+                expected: cur_gen,
+                actual: packet.generation,
+            });
+        }
+        if cur_domain != expected_domain || packet.dst_domain != expected_domain {
+            return Err(ExchangeError::WrongDomain {
+                expected: cur_domain,
+                actual: expected_domain,
+            });
+        }
+        if cur_pkey != packet.pkey {
+            return Err(ExchangeError::PkeyMismatch {
+                expected: cur_pkey,
+                actual: packet.pkey,
+            });
+        }
+
+        let slot_len = desc.len.load(Ordering::Acquire);
+        if slot_len != packet.len {
+            return Err(ExchangeError::LengthMismatch {
+                expected: slot_len,
+                actual: packet.len,
+            });
+        }
+        let phys_or_offset = desc.phys_or_offset.load(Ordering::Acquire);
+
+        let expected_ctrl = pack_ctrl(cur_gen, expected_domain, cur_pkey, STATE_IN_TRANSIT);
+        let desired_ctrl = pack_ctrl(cur_gen, expected_domain, cur_pkey, STATE_OWNED);
+
+        match desc.ctrl.compare_exchange(
+            expected_ctrl,
+            desired_ctrl,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => Ok(ExchangeHandle {
+                slot: packet.slot,
+                owner_domain: expected_domain,
+                pkey: cur_pkey,
+                generation: cur_gen,
+                phys_or_offset,
+                len: slot_len,
+            }),
+            Err(obs) => {
+                let (obs_gen, _, _, obs_state) = unpack_ctrl(obs);
+                if obs_state == STATE_OWNED && obs_gen == packet.generation {
+                    Err(ExchangeError::AlreadyClaimed)
+                } else if obs_gen != packet.generation {
+                    Err(ExchangeError::StaleGeneration {
+                        expected: obs_gen,
+                        actual: packet.generation,
+                    })
+                } else {
+                    Err(ExchangeError::NotInTransit)
+                }
+            }
+        }
+    }
+
+    /// Consumes `handle` by move, bumps the slot's generation counter, and pushes the slot
+    /// back onto the lock-free freelist.
+    ///
+    /// # Panics
+    /// Panics if `handle` does not belong to this [`ExchangePool`]. Use [`Self::try_release`]
+    /// for a fallible variant.
+    #[inline]
+    pub fn release(&self, handle: ExchangeHandle) {
+        self.try_release(handle)
+            .expect("ExchangeHandle must belong to this ExchangePool");
+    }
+
+    /// Fallible version of [`Self::release`] that validates pool ownership before recycling.
+    pub fn try_release(&self, handle: ExchangeHandle) -> Result<(), ExchangeError> {
+        let desc = self
+            .slots
+            .get(handle.slot as usize)
+            .ok_or(ExchangeError::InvalidSlot)?;
+
+        let expected = pack_ctrl(
+            handle.generation,
+            handle.owner_domain,
+            handle.pkey,
+            STATE_OWNED,
+        );
+        let next_gen = next_nonzero_gen(handle.generation);
+        let desired = pack_ctrl(next_gen, 0, 0, STATE_FREE);
+
+        desc.ctrl
+            .compare_exchange(expected, desired, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|obs| classify_owned_mismatch(obs, &handle))?;
+
+        // Reset mirrors while the slot is exclusively owned (not yet pushed to freelist).
+        desc.len.store(0, Ordering::Relaxed);
+        desc.owner_domain.store(0, Ordering::Relaxed);
+        desc.pkey.store(0, Ordering::Relaxed);
+        desc.generation.store(next_gen, Ordering::Relaxed);
+
+        self.live_count.fetch_sub(1, Ordering::Release);
+        self.push_freelist(handle.slot);
+        Ok(())
+    }
+
+    #[inline]
+    fn pop_freelist(&self) -> Option<u16> {
+        loop {
+            let head_packed = self.freelist_head.load(Ordering::Acquire);
+            let head_slot = unpack_freelist_slot(head_packed);
+            if head_slot == FREE_NONE {
+                return None;
+            }
+            let tag = unpack_freelist_tag(head_packed);
+            let next = self.slots[head_slot as usize]
+                .next_free
+                .load(Ordering::Acquire);
+            let new_packed = pack_freelist(tag.wrapping_add(1), next);
+            if self
+                .freelist_head
+                .compare_exchange_weak(head_packed, new_packed, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(head_slot);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn push_freelist(&self, slot: u16) {
+        let desc = &self.slots[slot as usize];
+        loop {
+            let head_packed = self.freelist_head.load(Ordering::Acquire);
+            let head_slot = unpack_freelist_slot(head_packed);
+            let tag = unpack_freelist_tag(head_packed);
+            desc.next_free.store(head_slot, Ordering::Release);
+            let new_packed = pack_freelist(tag.wrapping_add(1), slot);
+            if self
+                .freelist_head
+                .compare_exchange_weak(head_packed, new_packed, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn claim_virgin_slot(&self) -> Option<u16> {
+        loop {
+            let cur = self.bump_allocated.load(Ordering::Acquire);
+            if (cur as usize) >= N {
+                return None;
+            }
+            if self
+                .bump_allocated
+                .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(cur as u16);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn init_claimed_slot(
+        &self,
+        slot: u16,
+        domain: u16,
+        pkey: u8,
+        len: u32,
+    ) -> ExchangeHandle {
+        let desc = &self.slots[slot as usize];
+        let cur_ctrl = desc.ctrl.load(Ordering::Acquire);
+        let (prev_gen, _, _, prev_state) = unpack_ctrl(cur_ctrl);
+        debug_assert_eq!(prev_state, STATE_FREE);
+
+        let new_gen = next_nonzero_gen(prev_gen);
+        let phys_or_offset = self.slot_offset(slot);
+
+        desc.phys_or_offset.store(phys_or_offset, Ordering::Relaxed);
+        desc.len.store(len, Ordering::Relaxed);
+        desc.owner_domain.store(domain, Ordering::Relaxed);
+        desc.pkey.store(pkey, Ordering::Relaxed);
+        desc.generation.store(new_gen, Ordering::Relaxed);
+
+        let desired = pack_ctrl(new_gen, domain, pkey, STATE_OWNED);
+        let swapped = desc
+            .ctrl
+            .compare_exchange(cur_ctrl, desired, Ordering::Release, Ordering::Acquire);
+        debug_assert!(swapped.is_ok(), "claimed free slot must transition cleanly");
+
+        self.live_count.fetch_add(1, Ordering::Relaxed);
+
+        ExchangeHandle {
+            slot,
+            owner_domain: domain,
+            pkey,
+            generation: new_gen,
+            phys_or_offset,
+            len,
+        }
+    }
+}
+
+impl<const N: usize> Default for ExchangePool<N> {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn classify_owned_mismatch(observed_ctrl: u64, handle: &ExchangeHandle) -> ExchangeError {
+    let (obs_gen, obs_domain, obs_pkey, obs_state) = unpack_ctrl(observed_ctrl);
+    if obs_state != STATE_OWNED {
+        ExchangeError::NotOwned
+    } else if obs_gen != handle.generation {
+        ExchangeError::StaleGeneration {
+            expected: obs_gen,
+            actual: handle.generation,
+        }
+    } else if obs_domain != handle.owner_domain {
+        ExchangeError::WrongDomain {
+            expected: obs_domain,
+            actual: handle.owner_domain,
+        }
+    } else if obs_pkey != handle.pkey {
+        ExchangeError::PkeyMismatch {
+            expected: obs_pkey,
+            actual: handle.pkey,
+        }
+    } else {
+        ExchangeError::NotOwned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IoRing, OpCode, RingFull};
+    use core::mem::{align_of, size_of};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::thread;
+    use std::vec::Vec;
+
+    #[test]
+    fn abi_layout_descriptor_64b_and_packet_16b() {
+        assert_eq!(size_of::<ExchangeDescriptor>(), 64);
+        assert_eq!(align_of::<ExchangeDescriptor>(), 64);
+        assert_eq!(size_of::<ExchangePacket>(), 16);
+        assert_eq!(align_of::<ExchangePool<64>>(), 64);
+    }
+
+    #[test]
+    fn linear_alloc_transfer_claim_release_and_wire_roundtrip() {
+        let pool: ExchangePool<8> = ExchangePool::with_slab(0x1000_0000, 4096);
+        assert_eq!(pool.capacity(), 8);
+        assert_eq!(pool.live_count(), 0);
+        assert_eq!(pool.free_count(), 8);
+
+        // Oversized allocation rejected when slab stride is bounded.
+        assert!(pool.alloc(1, 2, 4097).is_none());
+
+        let h = pool.alloc(1, 3, 1500).expect("alloc slot 0");
+        assert_eq!(h.slot(), 0);
+        assert_eq!(h.owner_domain(), 1);
+        assert_eq!(h.pkey(), 3);
+        assert_eq!(h.phys_or_offset(), 0x1000_0000);
+        assert_eq!(h.len(), 1500);
+        assert_eq!(h.generation(), 1);
+        assert_eq!(pool.live_count(), 1);
+
+        let d0 = pool.slot_descriptor(0).unwrap();
+        assert_eq!(d0.state(), SlotState::Owned);
+        assert_eq!(d0.owner_domain(), 1);
+        assert_eq!(d0.pkey(), 3);
+
+        // Transfer consumes `h` by move (impossible to use `h` afterwards at compile time).
+        let pkt = pool.transfer(h, 2, 7);
+        assert_eq!(pkt.slot, 0);
+        assert_eq!(pkt.dst_domain, 2);
+        assert_eq!(pkt.pkey, 7);
+        assert_eq!(pkt.len, 1500);
+        assert_eq!(pkt.generation, 2);
+        assert_eq!(d0.state(), SlotState::InTransit);
+
+        // Wire conversions: words, bytes, Sqe, and Cqe all round-trip losslessly.
+        let (lo, hi) = pkt.to_words();
+        assert_eq!(ExchangePacket::from_words(lo, hi), pkt);
+        assert_eq!(ExchangePacket::from_bytes(pkt.to_bytes()), pkt);
+
+        let mut ring: IoRing<8, 8> = IoRing::new();
+        let sqe = pkt.attach_to_sqe(Sqe::net_send(9, 0x1000_0000, pkt.len, 0, 0xCAFE));
+        ring.submit(sqe).unwrap();
+        let popped_sqe = ring.try_pop_sqe().unwrap();
+        assert_eq!(popped_sqe.opcode, OpCode::NetSend);
+        assert_eq!(ExchangePacket::from_sqe(&popped_sqe), Some(pkt));
+        assert_eq!(ExchangePacket::from_sqe(&Sqe::nop(1)), None);
+
+        ring.complete(pkt.to_cqe()).unwrap();
+        let popped_cqe = ring.try_complete().unwrap();
+        assert_eq!(ExchangePacket::from_cqe(popped_cqe), pkt);
+
+        // Wrong domain cannot hijack in-transit packet.
+        assert_eq!(
+            pool.claim(pkt, 99),
+            Err(ExchangeError::WrongDomain {
+                expected: 2,
+                actual: 99,
+            })
+        );
+
+        // Tampered generation, pkey, length, and out-of-range slot all rejected.
+        let mut forged = pkt;
+        forged.generation = pkt.generation + 1;
+        assert_eq!(
+            pool.claim(forged, 2),
+            Err(ExchangeError::StaleGeneration {
+                expected: 2,
+                actual: 3,
+            })
+        );
+
+        let mut bad_pkey = pkt;
+        bad_pkey.pkey = 15;
+        assert_eq!(
+            pool.claim(bad_pkey, 2),
+            Err(ExchangeError::PkeyMismatch {
+                expected: 7,
+                actual: 15,
+            })
+        );
+
+        let mut bad_len = pkt;
+        bad_len.len = 2048;
+        assert_eq!(
+            pool.claim(bad_len, 2),
+            Err(ExchangeError::LengthMismatch {
+                expected: 1500,
+                actual: 2048,
+            })
+        );
+
+        let mut bad_slot = pkt;
+        bad_slot.slot = 8;
+        assert_eq!(pool.claim(bad_slot, 2), Err(ExchangeError::InvalidSlot));
+
+        // Legitimate recipient claims packet -> exclusive ExchangeHandle.
+        let claimed = pool.claim(pkt, 2).expect("authorized claim");
+        assert_eq!(claimed.slot(), 0);
+        assert_eq!(claimed.owner_domain(), 2);
+        assert_eq!(claimed.pkey(), 7);
+        assert_eq!(claimed.generation(), 2);
+        assert_eq!(claimed.len(), 1500);
+        assert_eq!(d0.state(), SlotState::Owned);
+
+        // Second claim of the same packet is rejected as AlreadyClaimed!
+        assert_eq!(pool.claim(pkt, 2), Err(ExchangeError::AlreadyClaimed));
+
+        // Release returns slot 0 to freelist and bumps generation to 3.
+        pool.release(claimed);
+        assert_eq!(pool.live_count(), 0);
+        assert_eq!(pool.free_count(), 8);
+        assert_eq!(d0.state(), SlotState::Free);
+        assert_eq!(d0.generation(), 3);
+
+        // Replaying old packet after release is rejected as NotInTransit.
+        assert_eq!(pool.claim(pkt, 2), Err(ExchangeError::NotInTransit));
+
+        // Next alloc reuses slot 0 from freelist with generation 4!
+        let reused = pool.alloc(5, 1, 64).expect("reuse slot 0");
+        assert_eq!(reused.slot(), 0);
+        assert_eq!(reused.generation(), 4);
+        pool.release(reused);
+    }
+
+    #[test]
+    fn capacity_exhaustion_and_full_recycling() {
+        const CAP: usize = 16;
+        let pool: ExchangePool<CAP> = ExchangePool::new();
+
+        let mut handles = Vec::with_capacity(CAP);
+        for i in 0..CAP {
+            let h = pool.alloc(1, 0, 128).expect("within capacity");
+            assert_eq!(h.slot(), i as u16);
+            handles.push(h);
+        }
+        assert_eq!(pool.live_count(), CAP);
+        assert_eq!(pool.free_count(), 0);
+        assert!(pool.alloc(1, 0, 128).is_none());
+
+        // Release all and re-allocate twice to prove zero slot leaks.
+        for h in handles.drain(..) {
+            pool.release(h);
+        }
+        assert_eq!(pool.live_count(), 0);
+        assert_eq!(pool.free_count(), CAP);
+
+        for _ in 0..CAP {
+            handles.push(pool.alloc(2, 4, 256).expect("recycled slot"));
+        }
+        assert!(pool.alloc(2, 4, 256).is_none());
+        for h in handles {
+            pool.release(h);
+        }
+        assert_eq!(pool.live_count(), 0);
+    }
+
+    #[test]
+    fn concurrent_double_claim_attack_allows_exactly_one_winner() {
+        const ROUNDS: usize = 512;
+        const ATTACKERS: usize = 4;
+
+        let pool = Arc::new(ExchangePool::<32>::new());
+
+        for round in 0..ROUNDS {
+            let h = pool.alloc(1, 1, 512).expect("alloc");
+            let pkt = pool.transfer(h, 2, 2);
+
+            let winners = Arc::new(AtomicUsize::new(0));
+            let mut threads = Vec::with_capacity(ATTACKERS);
+            for _ in 0..ATTACKERS {
+                let p = Arc::clone(&pool);
+                let w = Arc::clone(&winners);
+                threads.push(thread::spawn(move || {
+                    if let Ok(claimed) = p.claim(pkt, 2) {
+                        w.fetch_add(1, Ordering::AcqRel);
+                        assert_eq!(claimed.owner_domain(), 2);
+                        assert_eq!(claimed.pkey(), 2);
+                        assert_eq!(claimed.len(), 512);
+                        p.release(claimed);
+                    }
+                }));
+            }
+            for t in threads {
+                t.join().expect("attacker thread");
+            }
+            assert_eq!(
+                winners.load(Ordering::Acquire),
+                1,
+                "round {round}: exactly one claimant must win CAS"
+            );
+        }
+        assert_eq!(pool.live_count(), 0);
+        assert_eq!(pool.free_count(), 32);
+    }
+
+    #[test]
+    fn multithreaded_20k_transfer_conservation_and_zero_double_claim_stress() {
+        // 4 producer->consumer pipelines sharing one lock-free ExchangePool<64>,
+        // performing 20,000 total zero-copy transfers over IoRing SQ/CQ + adversarial
+        // double-claim probes, proving strict slot conservation and zero double-claims.
+        const PIPELINES: usize = 4;
+        const TRANSFERS_PER_PIPELINE: usize = 5_000;
+        const TOTAL_TRANSFERS: usize = PIPELINES * TRANSFERS_PER_PIPELINE;
+
+        let pool = Arc::new(ExchangePool::<64>::with_slab(0x8000_0000, 4096));
+        let total_claimed = Arc::new(AtomicUsize::new(0));
+        let double_claim_rejections = Arc::new(AtomicUsize::new(0));
+        let wrong_domain_rejections = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(PIPELINES * 2);
+
+        for pipe in 0..PIPELINES {
+            let ring = Arc::new(IoRing::<64, 64>::new());
+            let src_domain = (pipe as u16) * 2 + 1;
+            let dst_domain = (pipe as u16) * 2 + 2;
+            let pkey = (pipe as u8) + 1;
+
+            let prod_pool = Arc::clone(&pool);
+            let prod_ring = Arc::clone(&ring);
+            handles.push(thread::spawn(move || {
+                let mut client = prod_ring.claim_client().expect("claim client");
+                for i in 0..TRANSFERS_PER_PIPELINE {
+                    let payload_len = ((i % 4096) + 1) as u32;
+                    let h = loop {
+                        if let Some(h) = prod_pool.alloc(src_domain, pkey, payload_len) {
+                            break h;
+                        }
+                        core::hint::spin_loop();
+                    };
+                    let pkt = prod_pool.transfer(h, dst_domain, pkey);
+                    let sqe = pkt.attach_to_sqe(Sqe::net_send(
+                        pipe as u32,
+                        prod_pool.slot_offset(pkt.slot),
+                        pkt.len,
+                        0,
+                        i as u64,
+                    ));
+                    loop {
+                        match client.submit(sqe) {
+                            Ok(()) => break,
+                            Err(RingFull) => core::hint::spin_loop(),
+                        }
+                    }
+                }
+            }));
+
+            let cons_pool = Arc::clone(&pool);
+            let cons_ring = Arc::clone(&ring);
+            let cons_claimed = Arc::clone(&total_claimed);
+            let cons_dup_rej = Arc::clone(&double_claim_rejections);
+            let cons_dom_rej = Arc::clone(&wrong_domain_rejections);
+            handles.push(thread::spawn(move || {
+                let mut worker = cons_ring.claim_worker().expect("claim worker");
+                let mut done = 0usize;
+                while done < TRANSFERS_PER_PIPELINE {
+                    let Some(sqe) = worker.try_pop_sqe() else {
+                        core::hint::spin_loop();
+                        continue;
+                    };
+                    let pkt = ExchangePacket::from_sqe(&sqe).expect("valid embedded packet");
+                    let expected_len = ((done % 4096) + 1) as u32;
+                    assert_eq!(pkt.len, expected_len);
+
+                    // Periodic wrong-domain probe must fail before legitimate claim.
+                    if done % 250 == 0 {
+                        let wrong = cons_pool.claim(pkt, dst_domain.wrapping_add(100));
+                        assert!(matches!(wrong, Err(ExchangeError::WrongDomain { .. })));
+                        cons_dom_rej.fetch_add(1, Ordering::Relaxed);
+                    }
+
+                    let handle = cons_pool
+                        .claim(pkt, dst_domain)
+                        .expect("legitimate claim must succeed");
+                    assert_eq!(handle.owner_domain(), dst_domain);
+                    assert_eq!(handle.pkey(), pkey);
+                    assert_eq!(handle.len(), expected_len);
+                    assert_eq!(handle.phys_or_offset(), cons_pool.slot_offset(handle.slot()));
+
+                    // Adversarial immediate double-claim MUST fail!
+                    let dup = cons_pool.claim(pkt, dst_domain);
+                    assert_eq!(dup, Err(ExchangeError::AlreadyClaimed));
+                    cons_dup_rej.fetch_add(1, Ordering::Relaxed);
+
+                    cons_pool.release(handle);
+                    cons_claimed.fetch_add(1, Ordering::Relaxed);
+                    done += 1;
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("pipeline thread join");
+        }
+
+        // Conservation & zero-double-claim invariants!
+        assert_eq!(total_claimed.load(Ordering::Acquire), TOTAL_TRANSFERS);
+        assert_eq!(
+            double_claim_rejections.load(Ordering::Acquire),
+            TOTAL_TRANSFERS
+        );
+        assert_eq!(
+            wrong_domain_rejections.load(Ordering::Acquire),
+            PIPELINES * (TRANSFERS_PER_PIPELINE / 250)
+        );
+        assert_eq!(pool.live_count(), 0);
+        assert_eq!(pool.free_count(), 64);
+
+        // Verify every single slot in the pool is strictly Free and re-allocatable.
+        let mut all = Vec::with_capacity(64);
+        for _ in 0..64 {
+            all.push(pool.alloc(1, 0, 64).expect("all 64 slots conserved"));
+        }
+        assert!(pool.alloc(1, 0, 64).is_none());
+        for h in all {
+            pool.release(h);
+        }
+        assert_eq!(pool.live_count(), 0);
+    }
+}
