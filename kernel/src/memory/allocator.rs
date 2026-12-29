@@ -18,16 +18,27 @@ const DIAG_RING_SIZE: usize = 64;
 static DIAG_BOOT_FRAME_RING: [AtomicU64; DIAG_RING_SIZE] =
     [const { AtomicU64::new(0) }; DIAG_RING_SIZE];
 static DIAG_BOOT_FRAME_IDX: AtomicU64 = AtomicU64::new(0);
+static DIAG_BOOT_MAX: AtomicU64 = AtomicU64::new(0);
 
 /// Record a BootInfoFrameAllocator allocation for overlap detection.
 pub fn diag_record_boot_frame(phys: u64) {
     let idx = DIAG_BOOT_FRAME_IDX.fetch_add(1, Relaxed) as usize % DIAG_RING_SIZE;
     DIAG_BOOT_FRAME_RING[idx].store(phys, Relaxed);
+    DIAG_BOOT_MAX.fetch_max(phys, Relaxed);
 }
 
 /// Check whether `phys` was recently allocated by BootInfoFrameAllocator.
 fn diag_check_overlap(phys: u64) -> bool {
-    DIAG_BOOT_FRAME_RING.iter().any(|e| e.load(Relaxed) == phys)
+    phys <= DIAG_BOOT_MAX.load(Relaxed) && DIAG_BOOT_FRAME_RING.iter().any(|e| e.load(Relaxed) == phys)
+}
+
+fn diag_alloc(phys: u64, order: usize) {
+    if alloc_log() {
+        crate::serial_println!("[kernel.mem.global.alloc] phys={:#x} size={} order={} path=buddy", phys, PAGE_SIZE << order, order);
+    }
+    if diag_check_overlap(phys) {
+        crate::serial_println!("[kernel.mem.overlap.detected] phys={:#x} source=global_vs_boot_frame path=buddy order={}", phys, order);
+    }
 }
 
 pub const MAX_ORDER: usize = 18; // Up to 1 GiB
@@ -106,7 +117,7 @@ impl LockFreeBuddyAllocator {
         m.next.store(head, Relaxed);
         if head != NIL { self.page(head).prev.store(phys, Relaxed); }
         l.heads[order] = phys;
-        self.free_pages.fetch_add(1 << order, Relaxed);
+        self.free_pages.store(self.free_pages.load(Relaxed) + (1 << order), Relaxed);
     }
 
     fn unlink(&self, l: &mut Lists, order: usize, phys: u64) {
@@ -116,7 +127,7 @@ impl LockFreeBuddyAllocator {
         if prev == NIL { l.heads[order] = next; } else { self.page(prev).next.store(next, Relaxed); }
         if next != NIL { self.page(next).prev.store(prev, Relaxed); }
         m.state.store(0, Relaxed);
-        self.free_pages.fetch_sub(1 << order, Relaxed);
+        self.free_pages.store(self.free_pages.load(Relaxed) - (1 << order), Relaxed);
     }
 
     fn free_head(&self, phys: u64, order: usize) -> bool {
@@ -187,7 +198,8 @@ impl LockFreeBuddyAllocator {
         if keep < m.0 {
             let mut l = self.lists.lock();
             s.0.store(keep, Relaxed);
-            for &f in &m.1[keep..m.0] { self.flip(f, MAG_CACHED, 0); self.push_merged(&mut l, f, 0); }
+            m.1[keep..m.0].iter().for_each(|&f| self.flip(f, MAG_CACHED, 0));
+            self.push_batch_list(&mut l, &m.1[keep..m.0]);
             m.0 = keep;
         }
     }
@@ -198,40 +210,73 @@ impl LockFreeBuddyAllocator {
         }
     }
 
-    fn alloc_mag(&self) -> Option<u64> {
-        no_irq(|| {
+    fn pop_batch_list(&self, l: &mut Lists, out: &mut [u64]) -> usize {
+        let mut got = 0;
+        while got < out.len() {
+            let rem = out.len() - got;
+            let want = ((usize::BITS - 1 - rem.leading_zeros()) as usize).min(MAX_ORDER);
+            let Some(mut o) = (0..=want).rev().chain(want + 1..=MAX_ORDER).find(|&o| l.heads[o] != NIL) else { break };
+            let phys = l.heads[o];
+            self.unlink(l, o, phys);
+            while (1usize << o) > rem { o -= 1; self.push(l, o, phys + (PAGE_SIZE << o)); }
+            for (i, dst) in out[got..got + (1 << o)].iter_mut().enumerate() { *dst = phys + i as u64 * PAGE_SIZE; }
+            got += 1 << o;
+        }
+        got
+    }
+
+    fn push_batch_list(&self, l: &mut Lists, addrs: &[u64]) {
+        let mut i = 0;
+        while i < addrs.len() {
+            let (base, mut o) = (addrs[i], 0);
+            while o < MAX_ORDER && base & ((PAGE_SIZE << (o + 1)) - 1) == 0 && i + (2 << o) <= addrs.len()
+                && (1 << o..2 << o).all(|k| addrs[i + k] == base + k as u64 * PAGE_SIZE) { o += 1; }
+            let n = 1 << o;
+            assert!(addrs[i + 1..i + n].iter().all(|&p| self.page(p).state.load(Relaxed) == 0), "BUDDY_DOUBLE_FREE");
+            self.push_merged(l, base, o);
+            i += n;
+        }
+    }
+
+    pub fn alloc_batch(&self, out: &mut [u64]) -> usize {
+        if out.is_empty() { return 0; }
+        let mut got = no_irq(|| {
             let s = self.core_slot();
-            let mut g = s.1.lock();
-            let m = &mut *g;
-            if m.0 == 0 {
-                let mut l = self.lists.lock();
-                for f in core::iter::from_fn(|| self.pop_list(&mut l, 0)).take(MAG_BATCH) {
-                    self.flip(f, 0, MAG_CACHED);
-                    m.1[m.0] = f;
-                    m.0 += 1;
-                }
-                s.0.store(m.0, Release);
-            }
-            m.0 = m.0.checked_sub(1)?;
+            let m = &mut *s.1.lock();
+            let mut got = out.len().min(m.0);
+            m.0 -= got;
+            out[..got].copy_from_slice(&m.1[m.0..m.0 + got]);
+            out[..got].iter().for_each(|&f| self.flip(f, MAG_CACHED, 0));
             s.0.store(m.0, Release);
-            let f = m.1[m.0];
-            self.flip(f, MAG_CACHED, 0);
-            Some(f)
-        })
+            if got < out.len() {
+                let rem = out.len() - got;
+                let mut l = self.lists.lock();
+                got += self.pop_batch_list(&mut l, &mut out[got..]);
+                if got == out.len() && rem < MAG_BATCH {
+                    m.0 = self.pop_batch_list(&mut l, &mut m.1[..MAG_BATCH - rem]);
+                    m.1[..m.0].iter().for_each(|&f| self.flip(f, 0, MAG_CACHED));
+                    s.0.store(m.0, Release);
+                }
+            }
+            got
+        });
+        if got < out.len() {
+            self.drain_mags();
+            got += self.with(|l| self.pop_batch_list(l, &mut out[got..]));
+        }
+        out[..got].iter().for_each(|&p| diag_alloc(p, 0));
+        got
     }
 
     pub fn alloc(&self, order: usize) -> Option<u64> {
+        if order == 0 {
+            let mut f = [0u64; 1];
+            return (self.alloc_batch(&mut f) == 1).then_some(f[0]);
+        }
         if order > MAX_ORDER { return None; }
-        let phys = match order {
-            0 => self.alloc_mag(),
-            _ => self.with(|l| self.pop_list(l, order)),
-        }.or_else(|| { self.drain_mags(); self.with(|l| self.pop_list(l, order)) })?;
-        if alloc_log() {
-            crate::serial_println!("[kernel.mem.global.alloc] phys={:#x} size={} order={} path=buddy", phys, PAGE_SIZE << order, order);
-        }
-        if diag_check_overlap(phys) {
-            crate::serial_println!("[kernel.mem.overlap.detected] phys={:#x} source=global_vs_boot_frame path=buddy order={}", phys, order);
-        }
+        let phys = self.with(|l| self.pop_list(l, order))
+            .or_else(|| { self.drain_mags(); self.with(|l| self.pop_list(l, order)) })?;
+        diag_alloc(phys, order);
         Some(phys)
     }
 
@@ -276,20 +321,31 @@ impl LockFreeBuddyAllocator {
         crate::serial_println!("[kernel.mem.overlap.fix.active] ok=1");
     }
 
+    /// Returns order-0 blocks from `alloc(0)`/`alloc_batch`. Callers must no longer reach them.
+    pub fn free_batch(&self, addrs: &[u64]) {
+        assert!(addrs.iter().all(|&p| p % PAGE_SIZE == 0 && p != NIL), "BUDDY_FREE_SHAPE");
+        if addrs.is_empty() { return; }
+        no_irq(|| {
+            let (s, mut spill) = (self.core_slot(), addrs);
+            if addrs.len() < MAG_BATCH || s.0.load(Relaxed) < MAG_CAP {
+                let m = &mut *s.1.lock();
+                let split = if addrs.len() < MAG_BATCH { 0 } else { addrs.len().saturating_sub(MAG_CAP - m.0) };
+                let tail = &addrs[split..];
+                tail.iter().for_each(|&p| self.flip(p, 0, MAG_CACHED));
+                if m.0 + tail.len() > MAG_CAP { self.flush_mag(s, m, MAG_BATCH); }
+                m.1[m.0..m.0 + tail.len()].copy_from_slice(tail);
+                m.0 += tail.len();
+                s.0.store(m.0, Release);
+                spill = &addrs[..split];
+            }
+            if !spill.is_empty() { self.push_batch_list(&mut self.lists.lock(), spill); }
+        });
+    }
+
     /// Returns a block from `alloc(order)`. The caller must no longer reach it.
     pub fn free(&self, phys: u64, order: usize) {
         assert!(phys % (PAGE_SIZE << order) == 0 && phys != NIL && order <= MAX_ORDER, "BUDDY_FREE_SHAPE");
-        if order != 0 { return self.with(|l| self.push_merged(l, phys, order)); }
-        no_irq(|| {
-            let s = self.core_slot();
-            let mut g = s.1.lock();
-            let m = &mut *g;
-            self.flip(phys, 0, MAG_CACHED);
-            if m.0 == MAG_CAP { self.flush_mag(s, m, MAG_BATCH); }
-            m.1[m.0] = phys;
-            m.0 += 1;
-            s.0.store(m.0, Release);
-        });
+        if order == 0 { self.free_batch(&[phys]); } else { self.with(|l| self.push_merged(l, phys, order)); }
     }
 
     pub fn free_frames(&self) -> u64 {
@@ -309,31 +365,15 @@ pub fn init_heap(
     mapper: &mut impl x86_64::structures::paging::Mapper<x86_64::structures::paging::Size4KiB>,
     frame_allocator: &mut impl x86_64::structures::paging::FrameAllocator<x86_64::structures::paging::Size4KiB>,
 ) -> Result<(), x86_64::structures::paging::mapper::MapToError<x86_64::structures::paging::Size4KiB>> {
-    use x86_64::{
-        structures::paging::{Page, PageTableFlags},
-        VirtAddr,
-    };
-
-    let page_range = {
-        let heap_start = VirtAddr::new(crate::HEAP_START as u64);
-        let heap_end = heap_start + (crate::HEAP_INITIAL as u64) - 1u64;
-        let heap_start_page = Page::containing_address(heap_start);
-        let heap_end_page = Page::containing_address(heap_end);
-        Page::range_inclusive(heap_start_page, heap_end_page)
-    };
-
-    for page in page_range {
-        let frame = frame_allocator
-            .allocate_frame()
-            .ok_or(x86_64::structures::paging::mapper::MapToError::FrameAllocationFailed)?;
-        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    use x86_64::structures::paging::{mapper::MapToError, Page, PageTableFlags};
+    let start = x86_64::VirtAddr::new(crate::HEAP_START as u64);
+    let pages = Page::range_inclusive(Page::containing_address(start), Page::containing_address(start + crate::HEAP_INITIAL as u64 - 1));
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    for page in pages {
+        let frame = frame_allocator.allocate_frame().ok_or(MapToError::FrameAllocationFailed)?;
         unsafe { mapper.map_to(page, frame, flags, frame_allocator)?.flush() };
     }
-
-    unsafe {
-        crate::ALLOCATOR.lock().init(crate::HEAP_START as *mut u8, crate::HEAP_INITIAL);
-    }
-
+    unsafe { crate::ALLOCATOR.lock().init(crate::HEAP_START as *mut u8, crate::HEAP_INITIAL) };
     Ok(())
 }
 
