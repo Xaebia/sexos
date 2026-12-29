@@ -110,12 +110,16 @@ impl TlbModel {
         }
         let _if0 = self.core_if0[id].lock().unwrap();
         let generation = self.generation.load(Ordering::Acquire);
-        if generation == 0 || self.served[id].load(Ordering::Relaxed) >= generation {
+        if generation == 0
+            || generation & 1 != 0
+            || self.served[id].load(Ordering::Relaxed) >= generation
+        {
             return false;
         }
-        let pcid = self.target_pcid.load(Ordering::Acquire);
+        let (pcid, va) = (self.target_pcid.load(Ordering::Acquire), self.page.load(Ordering::Acquire));
         let targeted = pcid == 0
             || (self.target_mask[id / 64].load(Ordering::Acquire) & (1u64 << (id & 63))) != 0;
+        core::sync::atomic::fence(Ordering::Acquire);
         if self.generation.load(Ordering::Acquire) != generation {
             return false;
         }
@@ -125,29 +129,12 @@ impl TlbModel {
         }
         let op = if pcid != 0 {
             model_invalidate_pcid(pcid, true, true, pcid)
+        } else if va == EVERYTHING {
+            FlushOp::AllNonGlobal
         } else {
-            let va = self.page.load(Ordering::Acquire);
-            if va == EVERYTHING { FlushOp::AllNonGlobal } else { FlushOp::Page(va) }
+            FlushOp::Page(va)
         };
         self.flushes.lock().unwrap().push((id as u32, op));
-        self.owed.fetch_sub(1, Ordering::AcqRel);
-        true
-    }
-
-    fn service_with_stale_gen(&self, id: usize, stale_gen: u64) -> bool {
-        if id >= 256 || self.served[id].load(Ordering::Relaxed) >= stale_gen {
-            return false;
-        }
-        let pcid = self.target_pcid.load(Ordering::Acquire);
-        let targeted = pcid == 0
-            || (self.target_mask[id / 64].load(Ordering::Acquire) & (1u64 << (id & 63))) != 0;
-        if self.generation.load(Ordering::Acquire) != stale_gen {
-            return false;
-        }
-        self.served[id].store(stale_gen, Ordering::Relaxed);
-        if !targeted {
-            return false;
-        }
         self.owed.fetch_sub(1, Ordering::AcqRel);
         true
     }
@@ -160,15 +147,14 @@ impl TlbModel {
             let _ = self.service_as(me);
             core::hint::spin_loop();
         }
+        self.generation.fetch_add(1, Ordering::AcqRel); // ODD: invalidate prior-gen readers.
         self.page.store(va, Ordering::Release);
         self.target_pcid.store(pcid, Ordering::Release);
-        if pcid != 0 {
-            for (w, &bits) in self.target_mask.iter().zip(&mask) {
-                w.store(bits, Ordering::Release);
-            }
+        for (w, &bits) in self.target_mask.iter().zip(&mask) {
+            w.store(bits, Ordering::Release);
         }
         self.owed.store(owed, Ordering::Release);
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1; // EVEN: publish.
         if me < 256 {
             self.served[me].store(generation, Ordering::Relaxed);
         }
@@ -308,12 +294,13 @@ fn untargeted_core_spinning_on_lock_never_decrements_owed_and_never_deadlocks() 
 
     // Core 0 holds LOCK targeting ONLY core 199 (NOT core 65!).
     assert!(!m.lock.swap(true, Ordering::Acquire));
+    m.generation.fetch_add(1, Ordering::AcqRel); // ODD
     m.target_pcid.store(7, Ordering::Release);
     for (w, &bits) in m.target_mask.iter().zip(&mask_of(&[199])) {
         w.store(bits, Ordering::Release);
     }
     m.owed.store(1, Ordering::Release);
-    let g = m.generation.fetch_add(1, Ordering::AcqRel) + 1;
+    let g = m.generation.fetch_add(1, Ordering::AcqRel) + 1; // EVEN
     m.served[0].store(g, Ordering::Relaxed);
 
     // Core 65 (untargeted) spins calling service_as(65) while contending on LOCK.
@@ -362,30 +349,90 @@ fn untargeted_core_spinning_on_lock_never_decrements_owed_and_never_deadlocks() 
 }
 
 #[test]
-fn stale_generation_recheck_prevents_aba_misaccounting() {
-    let m = TlbModel::new(&[0, 5, 9]);
-    let stale_gen = 1u64;
-    m.target_pcid.store(7, Ordering::Release);
-    m.target_mask[0].store(1u64 << 9, Ordering::Release);
-    m.owed.store(1, Ordering::Release);
-    m.generation.store(stale_gen, Ordering::Release);
-    // Gen 1 completes on core 9, then Gen 2 starts targeting core 5!
-    assert!(m.service_as(9));
+fn seqlock_r2_p0_targeted_to_broadcast_interleaving_prevents_underflow() {
+    // Cores: A=0, B=1, C=2. Gen 2 (even) targets {C} (B is untargeted).
+    let m = TlbModel::new(&[0, 1, 2]);
+    m.flush_view_on_mask_with(0, 5, mask_of(&[2]), |dst| {
+        assert!(m.service_as(dst));
+    });
+    assert_eq!(m.generation.load(Ordering::Acquire), 2);
     assert_eq!(m.owed.load(Ordering::Acquire), 0);
+
+    // Core B reads even gen == 2 and pauses before reading TARGET_PCID.
+    let b_gen = m.generation.load(Ordering::Acquire);
+    assert_eq!(b_gen, 2);
+
+    // Core A enters send_shootdown for broadcast G+2: bumps GENERATION -> 3 (ODD),
+    // writes TARGET_PCID = 0, OWED = 2 (for B & C), before publishing even gen == 4.
+    m.generation.fetch_add(1, Ordering::AcqRel);
+    assert_eq!(m.generation.load(Ordering::Acquire), 3);
+    m.page.store(0x9000, Ordering::Release);
+    m.target_pcid.store(0, Ordering::Release);
+    for w in &m.target_mask {
+        w.store(0, Ordering::Release);
+    }
+    m.owed.store(2, Ordering::Release);
+
+    // Core B resumes: reads overwritten TARGET_PCID == 0 (looks targeted!) & va = 0x9000,
+    // fence(Acquire), re-checks GENERATION (3 != 2) -> MUST abort without touching SERVED[1] or OWED!
+    let (pcid, _va) = (m.target_pcid.load(Ordering::Acquire), m.page.load(Ordering::Acquire));
+    assert_eq!(pcid, 0);
+    core::sync::atomic::fence(Ordering::Acquire);
+    assert_ne!(m.generation.load(Ordering::Acquire), b_gen);
+    assert_eq!(m.served[1].load(Ordering::Relaxed), 0);
+    assert_eq!(m.owed.load(Ordering::Acquire), 2);
+    // An arrival during odd generation 3 must also bail immediately.
+    assert!(!m.service_as(1));
+    assert_eq!(m.owed.load(Ordering::Acquire), 2);
+
+    // Core A publishes even gen == 4; both B and C serve exactly once, OWED drains cleanly to 0.
+    let g4 = m.generation.fetch_add(1, Ordering::AcqRel) + 1;
+    assert_eq!(g4, 4);
+    m.served[0].store(g4, Ordering::Relaxed);
+    assert!(m.service_as(1));
+    assert!(m.service_as(2));
+    assert!(!m.service_as(1));
+    assert_eq!(m.owed.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn seqlock_r2_p0_targeted_v1_to_targeted_v2_interleaving_never_flushes_wrong_pcid() {
+    // Cores: A=0, B=1, C=2. Gen 2 (even) targets {C} for PCID V1=5 (B is untargeted).
+    let m = TlbModel::new(&[0, 1, 2]);
+    m.flush_view_on_mask_with(0, 5, mask_of(&[2]), |dst| {
+        assert!(m.service_as(dst));
+    });
+    assert_eq!(m.generation.load(Ordering::Acquire), 2);
+
+    // Core B reads even gen == 2 and pcid = V1 (5), then pauses before reading TARGET_MASK.
+    let b_gen = m.generation.load(Ordering::Acquire);
+    let b_pcid = m.target_pcid.load(Ordering::Acquire);
+    assert_eq!((b_gen, b_pcid), (2, 5));
+
+    // Core A enters send_shootdown for targeted V2=11 on {B}: GENERATION -> 3 (ODD),
+    // writes TARGET_PCID = 11, TARGET_MASK = {B}, OWED = 1.
+    m.generation.fetch_add(1, Ordering::AcqRel);
     m.target_pcid.store(11, Ordering::Release);
-    m.target_mask[0].store(1u64 << 5, Ordering::Release);
+    m.target_mask[0].store(1u64 << 1, Ordering::Release);
     m.owed.store(1, Ordering::Release);
-    m.generation.store(2, Ordering::Release);
 
-    // Core 5 resumes with stale_gen = 1 -> re-check catches generation 2 != 1!
-    assert!(!m.service_with_stale_gen(5, stale_gen));
+    // Core B resumes: reads overwritten TARGET_MASK ({B}, looks targeted!) with stale b_pcid=5,
+    // fence(Acquire), re-checks GENERATION (3 != 2) -> MUST abort without flushing V1 or touching OWED!
+    let targeted = (m.target_mask[0].load(Ordering::Acquire) & (1u64 << 1)) != 0;
+    assert!(targeted);
+    core::sync::atomic::fence(Ordering::Acquire);
+    assert_ne!(m.generation.load(Ordering::Acquire), b_gen);
+    assert_eq!(m.served[1].load(Ordering::Relaxed), 0);
     assert_eq!(m.owed.load(Ordering::Acquire), 1);
-    assert_eq!(m.served[5].load(Ordering::Relaxed), 0);
 
-    // Normal service_as(5) then properly flushes PCID 11 for gen 2 and drains OWED.
-    assert!(m.service_as(5));
+    // Core A publishes even gen == 4; B serves V2=11 cleanly and drains OWED to 0.
+    let g4 = m.generation.fetch_add(1, Ordering::AcqRel) + 1;
+    assert_eq!(g4, 4);
+    m.served[0].store(g4, Ordering::Relaxed);
+    m.flushes.lock().unwrap().clear();
+    assert!(m.service_as(1));
     assert_eq!(m.owed.load(Ordering::Acquire), 0);
-    assert!(m.flushes.lock().unwrap().contains(&(5, FlushOp::SinglePcid(11))));
+    assert_eq!(*m.flushes.lock().unwrap(), vec![(1, FlushOp::SinglePcid(11))]);
 }
 
 #[test]
@@ -498,8 +545,10 @@ fn kernel_source_invariants_preserve_security_and_targeted_protocol() {
         .next()
         .unwrap();
     assert!(service_body.contains("id >= 256"));
+    assert!(service_body.contains("generation & 1 != 0"));
     assert!(service_body.contains("TARGET_PCID.load(Ordering::Acquire)"));
     assert!(service_body.contains("TARGET_MASK[id / 64]"));
+    assert!(service_body.contains("core::sync::atomic::fence(Ordering::Acquire);"));
     assert!(service_body.contains("if GENERATION.load(Ordering::Acquire) != generation { return; }"));
     assert!(service_body.contains("invalidate_pcid(pcid)"));
 
@@ -517,6 +566,7 @@ fn kernel_source_invariants_preserve_security_and_targeted_protocol() {
         .split("fn send_shootdown(")
         .nth(1)
         .expect("smp::tlb::send_shootdown must exist");
+    assert!(helper_body.contains("GENERATION.fetch_add(1, Ordering::AcqRel); // ODD"));
     assert!(helper_body.contains("crate::apic::send_to_lapic(w as u32 * 64 + b, VECTOR)"));
     assert!(helper_body.contains("if me < 256 { SERVED[me].store(generation, Ordering::Relaxed); }"));
     let targeted_only = targeted_body.split("pub fn forget_all()").next().unwrap();

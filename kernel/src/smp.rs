@@ -200,13 +200,14 @@ pub mod tlb {
     pub fn service() {
         let generation = GENERATION.load(Ordering::Acquire);
         let id = crate::apic::local_id() as usize;
-        if generation == 0 || id >= 256 || SERVED[id].load(Ordering::Relaxed) >= generation { return; }
-        let pcid = TARGET_PCID.load(Ordering::Acquire);
+        if generation == 0 || generation & 1 != 0 || id >= 256 || SERVED[id].load(Ordering::Relaxed) >= generation { return; }
+        let (pcid, va) = (TARGET_PCID.load(Ordering::Acquire), PAGE.load(Ordering::Acquire));
         let targeted = pcid == 0 || TARGET_MASK[id / 64].load(Ordering::Acquire) & (1u64 << (id & 63)) != 0;
+        core::sync::atomic::fence(Ordering::Acquire);
         if GENERATION.load(Ordering::Acquire) != generation { return; }
         SERVED[id].store(generation, Ordering::Relaxed);
         if targeted {
-            if pcid != 0 { crate::views::invalidate_pcid(pcid) } else { invalidate(PAGE.load(Ordering::Acquire)) }
+            if pcid != 0 { crate::views::invalidate_pcid(pcid) } else { invalidate(va) }
             OWED.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -254,11 +255,12 @@ pub mod tlb {
     fn send_shootdown(me: usize, mask: [u64; 4], pcid: u16, va: u64, owed: u32) {
         x86_64::instructions::interrupts::without_interrupts(|| {
             while LOCK.swap(true, Ordering::Acquire) { service(); core::hint::spin_loop(); }
+            GENERATION.fetch_add(1, Ordering::AcqRel); // ODD: invalidate in-flight readers from prior gen.
             PAGE.store(va, Ordering::Release);
             TARGET_PCID.store(pcid, Ordering::Release);
             for (w, &bits) in TARGET_MASK.iter().zip(&mask) { w.store(bits, Ordering::Release); }
             OWED.store(owed, Ordering::Release);
-            let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+            let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1; // EVEN: publish payload.
             if me < 256 { SERVED[me].store(generation, Ordering::Relaxed); }
             if pcid == 0 { crate::apic::send_to_others(VECTOR); }
             for (w, mut m) in mask.into_iter().enumerate() {
