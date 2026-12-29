@@ -232,7 +232,7 @@ jobs:
     - name: Chastity encrypted vault and Weft UI
       run: bash scripts/chastity_host_gate.sh
     - name: Shields ad and tracker filters (Kaleidoscope, Qupid)
-      run: cargo test --locked -p sex-shields
+      run: cargo test --locked -p sex-shields --lib && cargo test --locked --release -p sex-shields --test shields_perf_security
     - name: Browser extensions (manifests, match patterns, CRX/ZIP, declarativeNetRequest)
       run: cargo test --locked -p sex-extensions
     - name: Kaleidoscope agent control (MCP over HTTP, page snapshots, screenshots)
@@ -460,7 +460,18 @@ jobs:
       matrix:
         shard: [0, 1, 2]
     steps:
-    - uses: actions/checkout@v4
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
     - uses: ./.github/actions/setup
       with:
         qemu: "false"
