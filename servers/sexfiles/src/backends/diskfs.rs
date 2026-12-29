@@ -261,6 +261,64 @@ pub struct DiskFs;
 static DISKFS_STATE: RwLock<DiskFsState> = RwLock::new(ZERO_STATE);
 static NEXT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Bulk-copy `dst.len()` bytes from the shared cached-DRAM block buffer (`SLOT_BLOCK_BUFFER`,
+/// mapped write-back via `boot_memory::paired(..., mmio=false)`, never MMIO) into `dst`.
+///
+/// The `SeqCst` compiler fence prevents the compiler from hoisting reads across the
+/// preceding synchronous `diskfs_block_read` IPC completion boundary.
+///
+/// # Safety
+/// - `buf_va` must address a valid, readable region of at least `dst.len()` bytes in normal
+///   cached DRAM (never MMIO).
+/// - `[buf_va, buf_va + dst.len())` must not overlap `dst`.
+#[inline]
+pub(crate) unsafe fn copy_from_block_buf(dst: &mut [u8], buf_va: u64) {
+    debug_assert!(buf_va != 0 && buf_va != u64::MAX);
+    if dst.is_empty() {
+        return;
+    }
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    core::ptr::copy_nonoverlapping(buf_va as *const u8, dst.as_mut_ptr(), dst.len());
+}
+
+/// Bulk-copy `src.len()` bytes into the shared cached-DRAM block buffer (`SLOT_BLOCK_BUFFER`,
+/// mapped write-back via `boot_memory::paired(..., mmio=false)`, never MMIO).
+///
+/// The `SeqCst` compiler fence prevents the compiler from sinking writes across the
+/// following synchronous `diskfs_block_write` IPC submission boundary.
+///
+/// # Safety
+/// - `buf_va` must address a valid, writable region of at least `src.len()` bytes in normal
+///   cached DRAM (never MMIO).
+/// - `[buf_va, buf_va + src.len())` must not overlap `src`.
+#[inline]
+pub(crate) unsafe fn copy_to_block_buf(buf_va: u64, src: &[u8]) {
+    debug_assert!(buf_va != 0 && buf_va != u64::MAX);
+    if src.is_empty() {
+        return;
+    }
+    core::ptr::copy_nonoverlapping(src.as_ptr(), buf_va as *mut u8, src.len());
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Bulk-fill `len` bytes in the shared cached-DRAM block buffer (`SLOT_BLOCK_BUFFER`,
+/// mapped write-back via `boot_memory::paired(..., mmio=false)`, never MMIO) with `val`.
+///
+/// The `SeqCst` compiler fence keeps the fill ordered before the following block IPC call.
+///
+/// # Safety
+/// - `buf_va` must address a valid, writable region of at least `len` bytes in normal
+///   cached DRAM (never MMIO).
+#[inline]
+pub(crate) unsafe fn fill_block_buf(buf_va: u64, val: u8, len: usize) {
+    debug_assert!(buf_va != 0 && buf_va != u64::MAX);
+    if len == 0 {
+        return;
+    }
+    core::ptr::write_bytes(buf_va as *mut u8, val, len);
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
 // Compile-time proof that the frozen block-opcode constants mirrored inside
 // `diskfs_block_call` (which host tests extract standalone) match both
 // `sex_pdx` and `crate::held_window`.
@@ -475,14 +533,7 @@ impl DiskFs {
         }
         serial_println!("[sexfiles.diskfs.payload.bufcap.view.ok] buf_va={:#x} slot={}", buf_va, SLOT_BUF_LEND);
 
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), 0xA5u8);
-                i += 1;
-            }
-        }
+        unsafe { fill_block_buf(buf_va, 0xA5, 512); }
 
         serial_println!("[sexfiles.diskfs.payload.block.call] cmd=BLOCK_READ offset=0x0 size=512 buf_cap={:#x}", SLOT_BUF_LEND);
         let reply = Self::diskfs_block_read(0, 512, SLOT_BUF_LEND);
@@ -495,7 +546,9 @@ impl DiskFs {
         }
         serial_println!("[sexfiles.diskfs.payload.reply.ok] status=0");
 
-        let first_byte = unsafe { core::ptr::read_volatile(buf_va as *const u8) };
+        let mut first = [0u8; 1];
+        unsafe { copy_from_block_buf(&mut first, buf_va); }
+        let first_byte = first[0];
         if first_byte == 0xA5u8 {
             serial_println!(
                 "[sexfiles.diskfs.payload.err] reason=sentinel_not_overwritten first_byte={:#x}",
@@ -659,14 +712,7 @@ impl DiskFs {
         if buf_va == 0 || buf_va == u64::MAX {
             return Err(BLOCK_ERR_NO_DEVICE);
         }
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), sector[i]);
-                i += 1;
-            }
-        }
+        unsafe { copy_to_block_buf(buf_va, sector); }
         let status = Self::diskfs_block_write(DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         if status == 0 { Ok(()) } else { Err(status) }
     }
@@ -676,26 +722,12 @@ impl DiskFs {
         if buf_va == 0 || buf_va == u64::MAX {
             return Err(BLOCK_ERR_NO_DEVICE);
         }
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), 0u8);
-                i += 1;
-            }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let status = Self::diskfs_block_read(DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         if status != 0 {
             return Err(status);
         }
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 {
-                out[i] = core::ptr::read_volatile(p.add(i));
-                i += 1;
-            }
-        }
+        unsafe { copy_from_block_buf(out, buf_va); }
         Ok(())
     }
 
@@ -707,14 +739,7 @@ impl DiskFs {
         if buf_va == 0 || buf_va == u64::MAX {
             return Err(BLOCK_ERR_NO_DEVICE);
         }
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), sector[i]);
-                i += 1;
-            }
-        }
+        unsafe { copy_to_block_buf(buf_va, sector); }
         let status = Self::diskfs_block_write(lba * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         if status == 0 { Ok(()) } else { Err(status) }
     }
@@ -727,26 +752,12 @@ impl DiskFs {
         if buf_va == 0 || buf_va == u64::MAX {
             return Err(BLOCK_ERR_NO_DEVICE);
         }
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), 0u8);
-                i += 1;
-            }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let status = Self::diskfs_block_read(lba * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         if status != 0 {
             return Err(status);
         }
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 {
-                out[i] = core::ptr::read_volatile(p.add(i));
-                i += 1;
-            }
-        }
+        unsafe { copy_from_block_buf(out, buf_va); }
         Ok(())
     }
 
@@ -2221,14 +2232,7 @@ impl DiskFs {
         }
 
         // Read manifest sector.
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), 0u8);
-                i += 1;
-            }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let status = Self::diskfs_block_read(
             DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -2240,14 +2244,7 @@ impl DiskFs {
             return Err(messages::ERR_NOT_FOUND as u64);
         }
         let mut sector = [0u8; 512];
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 {
-                sector[i] = core::ptr::read_volatile(p.add(i));
-                i += 1;
-            }
-        }
+        unsafe { copy_from_block_buf(&mut sector, buf_va); }
 
         let (entries, _count) = match Self::proof_manifest_parse_v2_entries(&sector) {
             Ok(e) => e,
@@ -2308,14 +2305,7 @@ impl DiskFs {
     pub fn diskfs_lookup_path(path: &[u8], buf_va: u64) -> Result<DiskManifestEntryV1, u64> {
         let arg_hash = Self::proof_manifest_name_hash(path);
         // Clear buffer.
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), 0u8);
-                i += 1;
-            }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let status = Self::diskfs_block_read(
             DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -2324,11 +2314,7 @@ impl DiskFs {
             return Err(messages::ERR_NOT_FOUND as u64);
         }
         let mut sector = [0u8; 512];
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 { sector[i] = core::ptr::read_volatile(p.add(i)); i += 1; }
-        }
+        unsafe { copy_from_block_buf(&mut sector, buf_va); }
         // Try V2 parse first (multi-entry, version >= 2).
         if let Ok((entries, _count)) = Self::proof_manifest_parse_v2_entries(&sector) {
             for ei in 0..DISKFS_V2_ENTRY_COUNT as usize {
@@ -2434,9 +2420,10 @@ impl DiskFs {
                 }else{BLOCK_SECTOR_SIZE as usize};
                 let chunk = (data.len()-data_off).min(maximum)
                     / BLOCK_SECTOR_SIZE as usize * BLOCK_SECTOR_SIZE as usize;
+                // Inline bulk copy (`SLOT_BLOCK_BUFFER` is cached WB DRAM) so standalone extraction in `service_custody_host_gate.sh` compiles.
                 unsafe {
-                    let p = buf_va as *mut u8;
-                    for i in 0..chunk { core::ptr::write_volatile(p.add(i),data[data_off+i]); }
+                    core::ptr::copy_nonoverlapping(data[data_off..].as_ptr(), buf_va as *mut u8, chunk);
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
                 }
                 let status = Self::diskfs_block_write(lba * BLOCK_SECTOR_SIZE,chunk as u64,SLOT_BUF_LEND);
                 if status != 0 { return Err(status); }
@@ -2453,26 +2440,18 @@ impl DiskFs {
                 let status = Self::diskfs_block_read(lba * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
                 if status != 0 { return Err(status); }
                 unsafe {
-                    let p = buf_va as *const u8;
-                    for i in 0..512 { sector[i] = core::ptr::read_volatile(p.add(i)); }
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                    core::ptr::copy_nonoverlapping(buf_va as *const u8, sector.as_mut_ptr(), 512);
                 }
             }
 
             // Modify local copy.
-            let mut j: usize = 0;
-            while j < chunk {
-                sector[sector_off + j] = data[data_off + j];
-                j += 1;
-            }
+            sector[sector_off..sector_off + chunk].copy_from_slice(&data[data_off..data_off + chunk]);
 
             // Write modified sector back via buf_va.
             unsafe {
-                let p = buf_va as *mut u8;
-                let mut i = 0usize;
-                while i < 512 {
-                    core::ptr::write_volatile(p.add(i), sector[i]);
-                    i += 1;
-                }
+                core::ptr::copy_nonoverlapping(sector.as_ptr(), buf_va as *mut u8, 512);
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
             }
             let status = Self::diskfs_block_write(lba * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
             if status != 0 {
@@ -2556,9 +2535,10 @@ impl DiskFs {
                     / BLOCK_SECTOR_SIZE as usize * BLOCK_SECTOR_SIZE as usize;
                 let status = Self::diskfs_block_read(lba * BLOCK_SECTOR_SIZE,chunk as u64,SLOT_BUF_LEND);
                 if status != 0 { return Err(status); }
+                // Inline bulk copy (`SLOT_BLOCK_BUFFER` is cached WB DRAM) so standalone extraction in `service_custody_host_gate.sh` compiles.
                 unsafe {
-                    let p = buf_va as *const u8;
-                    for i in 0..chunk { out[out_off+i] = core::ptr::read_volatile(p.add(i)); }
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                    core::ptr::copy_nonoverlapping(buf_va as *const u8, out[out_off..].as_mut_ptr(), chunk);
                 }
                 total_read += chunk as u64; byte_off += chunk as u64; out_off += chunk;
                 continue;
@@ -2567,12 +2547,8 @@ impl DiskFs {
             let chunk = (out.len() - out_off).min(space);
 
             unsafe {
-                let p = buf_va as *mut u8;
-                let mut i = 0usize;
-                while i < 512 {
-                    core::ptr::write_volatile(p.add(i), 0u8);
-                    i += 1;
-                }
+                core::ptr::write_bytes(buf_va as *mut u8, 0, 512);
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
             }
             let status = Self::diskfs_block_read(lba * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
             if status != 0 {
@@ -2581,19 +2557,11 @@ impl DiskFs {
 
             let mut sector = [0u8; 512];
             unsafe {
-                let p = buf_va as *const u8;
-                let mut i = 0usize;
-                while i < 512 {
-                    sector[i] = core::ptr::read_volatile(p.add(i));
-                    i += 1;
-                }
+                core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+                core::ptr::copy_nonoverlapping(buf_va as *const u8, sector.as_mut_ptr(), 512);
             }
 
-            let mut j: usize = 0;
-            while j < chunk {
-                out[out_off + j] = sector[sector_off + j];
-                j += 1;
-            }
+            out[out_off..out_off + chunk].copy_from_slice(&sector[sector_off..sector_off + chunk]);
 
             total_read += chunk as u64;
             byte_off += chunk as u64;
@@ -2640,13 +2608,13 @@ impl DiskFs {
         serial_println!("[sexfiles.bridge.diskfs.manifest.ensure.begin]");
 
         // ── Step 1: Read LBA 2046 ──
-        unsafe { let p = buf_va as *mut u8; for i in 0..512 { core::ptr::write_volatile(p.add(i), 0u8); } }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let status = Self::diskfs_block_read(DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         if status != 0 {
             serial_println!("[sexfiles.bridge.diskfs.manifest.ensure.err] reason=read_failed status={}", status);
         }
         let mut sector = [0u8; 512];
-        unsafe { let p = buf_va as *const u8; for i in 0..512 { sector[i] = core::ptr::read_volatile(p.add(i)); } }
+        unsafe { copy_from_block_buf(&mut sector, buf_va); }
 
         // ── Step 2: Try V2 parse first ──
         if let Ok((_entries, _count)) = Self::proof_manifest_parse_v2_entries(&sector) {
@@ -2657,7 +2625,7 @@ impl DiskFs {
         if Self::proof_manifest_parse_single_entry(&sector).is_ok() {
             serial_println!("[sexfiles.disk.manifest.v2.upgrade] from_version=1 entries=3");
             let v2_sector = Self::proof_manifest_build_v2_entries_sector();
-            unsafe { let p = buf_va as *mut u8; for i in 0..512 { core::ptr::write_volatile(p.add(i), v2_sector[i]); } }
+            unsafe { copy_to_block_buf(buf_va, &v2_sector); }
             let ws = Self::diskfs_block_write(DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
             if ws != 0 { serial_println!("[sexfiles.disk.manifest.v2.err] reason=upgrade_write_failed status={}", ws); return Err(ws); }
             return Ok(());
@@ -2665,14 +2633,7 @@ impl DiskFs {
         // ── Step 3: Bootstrap V2 from scratch ──
         serial_println!("[sexfiles.disk.manifest.v2.bootstrap] reason=invalid_or_missing entries=3");
         let manifest_sector = Self::proof_manifest_build_v2_entries_sector();
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), manifest_sector[i]);
-                i += 1;
-            }
-        }
+        unsafe { copy_to_block_buf(buf_va, &manifest_sector); }
         let write_status = Self::diskfs_block_write(
             DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -2685,14 +2646,7 @@ impl DiskFs {
         }
 
         // ── Step 4: Verify by reading back ──
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), 0u8);
-                i += 1;
-            }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let verify_status = Self::diskfs_block_read(
             DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -2704,14 +2658,7 @@ impl DiskFs {
             return Err(verify_status);
         }
         let mut verify_sector = [0u8; 512];
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 {
-                verify_sector[i] = core::ptr::read_volatile(p.add(i));
-                i += 1;
-            }
-        }
+        unsafe { copy_from_block_buf(&mut verify_sector, buf_va); }
         match Self::proof_manifest_parse_single_entry(&verify_sector) {
             Ok(entry) => {
                 serial_println!(
@@ -2743,14 +2690,7 @@ impl DiskFs {
         );
 
         // ── Step 1: Read current manifest sector ──
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), 0u8);
-                i += 1;
-            }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let status = Self::diskfs_block_read(
             DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -2766,14 +2706,7 @@ impl DiskFs {
         }
 
         let mut sector = [0u8; 512];
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 {
-                sector[i] = core::ptr::read_volatile(p.add(i));
-                i += 1;
-            }
-        }
+        unsafe { copy_from_block_buf(&mut sector, buf_va); }
 
         // ── Step 2: Determine current manifest state ──
         // Try V2 parse first.
@@ -2799,14 +2732,7 @@ impl DiskFs {
 
         // ── Step 3: Write V2 manifest ──
         let v2_sector = Self::proof_manifest_build_v2_entries_sector();
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), v2_sector[i]);
-                i += 1;
-            }
-        }
+        unsafe { copy_to_block_buf(buf_va, &v2_sector); }
         let write_status = Self::diskfs_block_write(
             DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -2823,14 +2749,7 @@ impl DiskFs {
         }
 
         // ── Step 4: Verify ──
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), 0u8);
-                i += 1;
-            }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let verify_status = Self::diskfs_block_read(
             DISKFS_MANIFEST_LBA * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -2842,14 +2761,7 @@ impl DiskFs {
             return Err(verify_status);
         }
         let mut verify_sector = [0u8; 512];
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 {
-                verify_sector[i] = core::ptr::read_volatile(p.add(i));
-                i += 1;
-            }
-        }
+        unsafe { copy_from_block_buf(&mut verify_sector, buf_va); }
         match Self::proof_manifest_parse_v2_entries(&verify_sector) {
             Ok((_, count)) => {
                 serial_println!(
@@ -3062,11 +2974,7 @@ pub fn sexfs_v0_format_to_disk() -> Result<(), i64> {
 
     // Step 1: Write primary superblock to LBA 0
     let sb = sexfs_v0_build_superblock(1);
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), sb[i]); i += 1; }
-    }
+    unsafe { copy_to_block_buf(buf_va, &sb); }
     let status = DiskFs::diskfs_block_write(SEXFS_V0_SUPERBLOCK_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
     if status != 0 {
         serial_println!("[sexfs.v0.format.err] reason=write_primary status={}", status);
@@ -3075,11 +2983,7 @@ pub fn sexfs_v0_format_to_disk() -> Result<(), i64> {
     serial_println!("[sexfs.v0.superblock.primary.write.ok] lba=0");
 
     // Step 2: Write backup superblock to LBA 1
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), sb[i]); i += 1; }
-    }
+    unsafe { copy_to_block_buf(buf_va, &sb); }
     let status = DiskFs::diskfs_block_write(SEXFS_V0_BACKUP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
     if status != 0 {
         serial_println!("[sexfs.v0.format.err] reason=write_backup status={}", status);
@@ -3092,14 +2996,7 @@ pub fn sexfs_v0_format_to_disk() -> Result<(), i64> {
     let mut sec = 0u64;
     while sec < SEXFS_V0_OBJECT_TABLE_SECTORS {
         let off = (sec as usize) * 512;
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 && (off + i) < 2048 {
-                core::ptr::write_volatile(p.add(i), table[off + i]);
-                i += 1;
-            }
-        }
+        unsafe { copy_to_block_buf(buf_va, &table[off..off + 512]); }
         let status = DiskFs::diskfs_block_write(
             (SEXFS_V0_OBJECT_TABLE_START + sec) * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -3113,11 +3010,7 @@ pub fn sexfs_v0_format_to_disk() -> Result<(), i64> {
 
     // Step 4: Write initialized freemap to LBA 6
     let fm = sexfs_v0_build_init_freemap();
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), fm[i]); i += 1; }
-    }
+    unsafe { copy_to_block_buf(buf_va, &fm); }
     let status = DiskFs::diskfs_block_write(SEXFS_V0_FREEMAP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
     if status != 0 {
         serial_println!("[sexfs.v0.format.err] reason=write_freemap status={}", status);
@@ -3140,22 +3033,14 @@ pub fn sexfs_v0_mount_from_disk() -> Result<u64, i64> {
     }
 
     // Step 1: Read primary superblock from LBA 0
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-    }
+    unsafe { fill_block_buf(buf_va, 0, 512); }
     let status = DiskFs::diskfs_block_read(SEXFS_V0_SUPERBLOCK_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
     if status != 0 {
         serial_println!("[sexfs.v0.mount.err] reason=read_primary status={}", status);
         return Err(messages::ERR_NOT_FOUND);
     }
     let mut sb_data = [0u8; 512];
-    unsafe {
-        let p = buf_va as *const u8;
-        let mut i = 0usize;
-        while i < 512 { sb_data[i] = core::ptr::read_volatile(p.add(i)); i += 1; }
-    }
+    unsafe { copy_from_block_buf(&mut sb_data, buf_va); }
 
     // Try primary, fall back to backup
     let fs_gen = match sexfs_v0_validate_superblock(&sb_data) {
@@ -3165,21 +3050,13 @@ pub fn sexfs_v0_mount_from_disk() -> Result<u64, i64> {
         }
         Err(e) => {
             // Try backup
-            unsafe {
-                let p = buf_va as *mut u8;
-                let mut i = 0usize;
-                while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-            }
+            unsafe { fill_block_buf(buf_va, 0, 512); }
             let status2 = DiskFs::diskfs_block_read(SEXFS_V0_BACKUP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
             if status2 != 0 {
                 serial_println!("[sexfs.v0.mount.err] reason=read_backup_failed primary_err={}", e);
                 return Err(e);
             }
-            unsafe {
-                let p = buf_va as *const u8;
-                let mut i = 0usize;
-                while i < 512 { sb_data[i] = core::ptr::read_volatile(p.add(i)); i += 1; }
-            }
+            unsafe { copy_from_block_buf(&mut sb_data, buf_va); }
             match sexfs_v0_validate_superblock(&sb_data) {
                 Ok(gen) => {
                     serial_println!("[sexfs.v0.superblock.backup.read.ok] lba=1");
@@ -3198,11 +3075,7 @@ pub fn sexfs_v0_mount_from_disk() -> Result<u64, i64> {
     let mut table_data = [0u8; 2048];
     let mut sec = 0u64;
     while sec < SEXFS_V0_OBJECT_TABLE_SECTORS {
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let status = DiskFs::diskfs_block_read(
             (SEXFS_V0_OBJECT_TABLE_START + sec) * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -3210,36 +3083,21 @@ pub fn sexfs_v0_mount_from_disk() -> Result<u64, i64> {
             serial_println!("[sexfs.v0.mount.err] reason=read_table_sec={} status={}", sec, status);
             return Err(messages::ERR_NOT_FOUND);
         }
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 {
-                let idx = (sec as usize) * 512 + i;
-                if idx < 2048 { table_data[idx] = core::ptr::read_volatile(p.add(i)); }
-                i += 1;
-            }
-        }
+        let off = (sec as usize) * 512;
+        unsafe { copy_from_block_buf(&mut table_data[off..off + 512], buf_va); }
         sec += 1;
     }
     serial_println!("[sexfs.v0.object_table.read.ok] lba_range=2..5");
 
     // Step 3: Read freemap from LBA 6
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-    }
+    unsafe { fill_block_buf(buf_va, 0, 512); }
     let status = DiskFs::diskfs_block_read(SEXFS_V0_FREEMAP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
     if status != 0 {
         serial_println!("[sexfs.v0.mount.err] reason=read_freemap status={}", status);
         return Err(messages::ERR_NOT_FOUND);
     }
     let mut fm_data = [0u8; 512];
-    unsafe {
-        let p = buf_va as *const u8;
-        let mut i = 0usize;
-        while i < 512 { fm_data[i] = core::ptr::read_volatile(p.add(i)); i += 1; }
-    }
+    unsafe { copy_from_block_buf(&mut fm_data, buf_va); }
     sexfs_v0_validate_freemap(&fm_data)?;
     serial_println!("[sexfs.v0.freemap.read.ok] lba=6");
 
@@ -3271,11 +3129,7 @@ pub fn proof_sexfs_v0_superblock_format_mount() -> Result<(), i64> {
         bad_sb[1] = 0xBE;
         bad_sb[2] = 0xAD;
         bad_sb[3] = 0xDE;
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), bad_sb[i]); i += 1; }
-        }
+        unsafe { copy_to_block_buf(buf_va, &bad_sb); }
         let _ = DiskFs::diskfs_block_write(SEXFS_V0_SUPERBLOCK_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         // Also write bad magic to backup so mount cannot fall back
         let _ = DiskFs::diskfs_block_write(SEXFS_V0_BACKUP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
@@ -3283,11 +3137,7 @@ pub fn proof_sexfs_v0_superblock_format_mount() -> Result<(), i64> {
         let bad_magic_result = sexfs_v0_mount_from_disk();
         // Restore good superblock for subsequent tests
         let good_sb = sexfs_v0_build_superblock(1);
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), good_sb[i]); i += 1; }
-        }
+        unsafe { copy_to_block_buf(buf_va, &good_sb); }
         let _ = DiskFs::diskfs_block_write(SEXFS_V0_SUPERBLOCK_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         let _ = DiskFs::diskfs_block_write(SEXFS_V0_BACKUP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         if bad_magic_result.is_err() {
@@ -3314,21 +3164,13 @@ pub fn proof_sexfs_v0_superblock_format_mount() -> Result<(), i64> {
             w += 1;
         }
         bad_ver[96..100].copy_from_slice(&csum.to_le_bytes());
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), bad_ver[i]); i += 1; }
-        }
+        unsafe { copy_to_block_buf(buf_va, &bad_ver); }
         let _ = DiskFs::diskfs_block_write(0, 512, SLOT_BUF_LEND);
         let _ = DiskFs::diskfs_block_write(SEXFS_V0_BACKUP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         let bad_version_result = sexfs_v0_mount_from_disk();
         // Restore good superblock
         let good_sb = sexfs_v0_build_superblock(1);
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), good_sb[i]); i += 1; }
-        }
+        unsafe { copy_to_block_buf(buf_va, &good_sb); }
         let _ = DiskFs::diskfs_block_write(0, 512, SLOT_BUF_LEND);
         let _ = DiskFs::diskfs_block_write(SEXFS_V0_BACKUP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         if bad_version_result.is_err() {
@@ -3345,21 +3187,13 @@ pub fn proof_sexfs_v0_superblock_format_mount() -> Result<(), i64> {
         let mut bad_csum = sexfs_v0_build_superblock(1);
         // Flip one bit in the checksum
         bad_csum[96] ^= 0x01;
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), bad_csum[i]); i += 1; }
-        }
+        unsafe { copy_to_block_buf(buf_va, &bad_csum); }
         let _ = DiskFs::diskfs_block_write(0, 512, SLOT_BUF_LEND);
         let _ = DiskFs::diskfs_block_write(SEXFS_V0_BACKUP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         let bad_csum_result = sexfs_v0_mount_from_disk();
         // Restore good superblock
         let good_sb = sexfs_v0_build_superblock(1);
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), good_sb[i]); i += 1; }
-        }
+        unsafe { copy_to_block_buf(buf_va, &good_sb); }
         let _ = DiskFs::diskfs_block_write(0, 512, SLOT_BUF_LEND);
         let _ = DiskFs::diskfs_block_write(SEXFS_V0_BACKUP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
         if bad_csum_result.is_err() {
@@ -3588,14 +3422,7 @@ fn sexfs_v0_write_object_table(
     let mut sec = 0u64;
     while sec < SEXFS_V0_OBJECT_TABLE_SECTORS {
         let off = (sec as usize) * 512;
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 && (off + i) < 2048 {
-                core::ptr::write_volatile(p.add(i), table[off + i]);
-                i += 1;
-            }
-        }
+        unsafe { copy_to_block_buf(buf_va, &table[off..off + 512]); }
         let status = DiskFs::diskfs_block_write(
             (SEXFS_V0_OBJECT_TABLE_START + sec) * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -3616,26 +3443,15 @@ fn sexfs_v0_read_object_table() -> Result<[u8; 2048], i64> {
     let mut table = [0u8; 2048];
     let mut sec = 0u64;
     while sec < SEXFS_V0_OBJECT_TABLE_SECTORS {
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let status = DiskFs::diskfs_block_read(
             (SEXFS_V0_OBJECT_TABLE_START + sec) * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
         if status != 0 {
             return Err(messages::ERR_NOT_FOUND);
         }
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 {
-                let idx = (sec as usize) * 512 + i;
-                if idx < 2048 { table[idx] = core::ptr::read_volatile(p.add(i)); }
-                i += 1;
-            }
-        }
+        let off = (sec as usize) * 512;
+        unsafe { copy_from_block_buf(&mut table[off..off + 512], buf_va); }
         sec += 1;
     }
     Ok(table)
@@ -3654,11 +3470,7 @@ pub fn proof_sexobject_table_persist() -> Result<(), i64> {
 
     // Phase 0: Verify disk is formatted by reading LBA 0 superblock magic.
     // If not formatted, do a quick format.
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-    }
+    unsafe { fill_block_buf(buf_va, 0, 512); }
     let sb_status = DiskFs::diskfs_block_read(SEXFS_V0_SUPERBLOCK_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
     if sb_status != 0 {
         return Err(messages::ERR_NOT_FOUND);
@@ -3715,11 +3527,7 @@ pub fn proof_sexobject_table_persist() -> Result<(), i64> {
     serial_println!("[sexobject.table.write.ok] lba_range=2..5");
 
     // Phase 3: Read back just the needed sector (LBA 2) for slot 0
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-    }
+    unsafe { fill_block_buf(buf_va, 0, 512); }
     let status = DiskFs::diskfs_block_read(
         SEXFS_V0_OBJECT_TABLE_START * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
     );
@@ -3727,11 +3535,7 @@ pub fn proof_sexobject_table_persist() -> Result<(), i64> {
         return Err(messages::ERR_NOT_FOUND);
     }
     let mut readback_entry = [0u8; 128];
-    unsafe {
-        let p = buf_va as *const u8;
-        let mut i = 0usize;
-        while i < 128 { readback_entry[i] = core::ptr::read_volatile(p.add(i)); i += 1; }
-    }
+    unsafe { copy_from_block_buf(&mut readback_entry, buf_va); }
     serial_println!("[sexobject.table.read.ok] lba_range=2..5");
 
     // Phase 4: Validate and verify entry fields byte-for-byte
@@ -3767,29 +3571,19 @@ pub fn proof_sexobject_table_persist() -> Result<(), i64> {
         bad_entry[96] ^= 0x01; // flip one bit in checksum
         // Write bad entry to LBA 2 only (slot 0 is in first sector)
         unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 128 { core::ptr::write_volatile(p.add(i), bad_entry[i]); i += 1; }
-            while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
+            copy_to_block_buf(buf_va, &bad_entry);
+            fill_block_buf(buf_va + 128, 0, 512 - 128);
         }
         let _ = DiskFs::diskfs_block_write(
             SEXFS_V0_OBJECT_TABLE_START * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
         // Read back just LBA 2
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let _ = DiskFs::diskfs_block_read(
             SEXFS_V0_OBJECT_TABLE_START * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
         let mut bad_readback = [0u8; 128];
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 128 { bad_readback[i] = core::ptr::read_volatile(p.add(i)); i += 1; }
-        }
+        unsafe { copy_from_block_buf(&mut bad_readback, buf_va); }
         let bad_result = sexfs_v0_validate_object_entry(&bad_readback);
         if bad_result.is_err() {
             serial_println!("[sexobject.table.neg.bad_entry.reject] ok=1");
@@ -3805,28 +3599,18 @@ pub fn proof_sexobject_table_persist() -> Result<(), i64> {
             0, 1, 0x0001, 11, 1, 0, 1, 0, 0, 0, 0, 0, 1, 1,
         );
         unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 128 { core::ptr::write_volatile(p.add(i), bad_entry2[i]); i += 1; }
-            while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
+            copy_to_block_buf(buf_va, &bad_entry2);
+            fill_block_buf(buf_va + 128, 0, 512 - 128);
         }
         let _ = DiskFs::diskfs_block_write(
             SEXFS_V0_OBJECT_TABLE_START * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let _ = DiskFs::diskfs_block_read(
             SEXFS_V0_OBJECT_TABLE_START * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
         let mut bad2_readback = [0u8; 128];
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 128 { bad2_readback[i] = core::ptr::read_volatile(p.add(i)); i += 1; }
-        }
+        unsafe { copy_from_block_buf(&mut bad2_readback, buf_va); }
         let bad2_result = sexfs_v0_validate_object_entry(&bad2_readback);
         if matches!(bad2_result, Err(e) if e == messages::ERR_INVALID_HANDLE) {
             serial_println!("[sexobject.table.neg.object_id_zero.reject] ok=1");
@@ -3838,28 +3622,18 @@ pub fn proof_sexobject_table_persist() -> Result<(), i64> {
 
     // Phase 7: Restore good entry to confirm disk state is clean
     unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 128 { core::ptr::write_volatile(p.add(i), entry_bytes[i]); i += 1; }
-        while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
+        copy_to_block_buf(buf_va, &entry_bytes);
+        fill_block_buf(buf_va + 128, 0, 512 - 128);
     }
     let _ = DiskFs::diskfs_block_write(
         SEXFS_V0_OBJECT_TABLE_START * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
     );
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-    }
+    unsafe { fill_block_buf(buf_va, 0, 512); }
     let _ = DiskFs::diskfs_block_read(
         SEXFS_V0_OBJECT_TABLE_START * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
     );
     let mut restored_entry = [0u8; 128];
-    unsafe {
-        let p = buf_va as *const u8;
-        let mut i = 0usize;
-        while i < 128 { restored_entry[i] = core::ptr::read_volatile(p.add(i)); i += 1; }
-    }
+    unsafe { copy_from_block_buf(&mut restored_entry, buf_va); }
     sexfs_v0_validate_object_entry(&restored_entry)?;
 
     serial_println!("[sexobject.table.persist.done] ok=1");
@@ -3900,11 +3674,7 @@ fn sexfs_v0_read_freemap_sector() -> Result<[u8; 512], i64> {
     if buf_va == 0 || buf_va == u64::MAX {
         return Err(messages::ERR_NOT_FOUND);
     }
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-    }
+    unsafe { fill_block_buf(buf_va, 0, 512); }
     let status = DiskFs::diskfs_block_read(
         SEXFS_V0_FREEMAP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
     );
@@ -3912,11 +3682,7 @@ fn sexfs_v0_read_freemap_sector() -> Result<[u8; 512], i64> {
         return Err(messages::ERR_NOT_FOUND);
     }
     let mut fm = [0u8; 512];
-    unsafe {
-        let p = buf_va as *const u8;
-        let mut i = 0usize;
-        while i < 512 { fm[i] = core::ptr::read_volatile(p.add(i)); i += 1; }
-    }
+    unsafe { copy_from_block_buf(&mut fm, buf_va); }
     Ok(fm)
 }
 
@@ -3926,11 +3692,7 @@ fn sexfs_v0_write_freemap_sector(fm: &[u8; 512]) -> Result<(), i64> {
     if buf_va == 0 || buf_va == u64::MAX {
         return Err(messages::ERR_NOT_FOUND);
     }
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), fm[i]); i += 1; }
-    }
+    unsafe { copy_to_block_buf(buf_va, fm); }
     let status = DiskFs::diskfs_block_write(
         SEXFS_V0_FREEMAP_SECTOR * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
     );
@@ -4012,11 +3774,7 @@ fn sexfs_v0_write_data_sector(lba: u64, data: &[u8; 512]) -> Result<(), i64> {
     if buf_va == 0 || buf_va == u64::MAX {
         return Err(messages::ERR_NOT_FOUND);
     }
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), data[i]); i += 1; }
-    }
+    unsafe { copy_to_block_buf(buf_va, data); }
     let status = DiskFs::diskfs_block_write(lba * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
     if status != 0 {
         return Err(messages::ERR_NOT_FOUND);
@@ -4030,20 +3788,12 @@ fn sexfs_v0_read_data_sector(lba: u64, out: &mut [u8; 512]) -> Result<(), i64> {
     if buf_va == 0 || buf_va == u64::MAX {
         return Err(messages::ERR_NOT_FOUND);
     }
-    unsafe {
-        let p = buf_va as *mut u8;
-        let mut i = 0usize;
-        while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-    }
+    unsafe { fill_block_buf(buf_va, 0, 512); }
     let status = DiskFs::diskfs_block_read(lba * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND);
     if status != 0 {
         return Err(messages::ERR_NOT_FOUND);
     }
-    unsafe {
-        let p = buf_va as *const u8;
-        let mut i = 0usize;
-        while i < 512 { out[i] = core::ptr::read_volatile(p.add(i)); i += 1; }
-    }
+    unsafe { copy_from_block_buf(out, buf_va); }
     Ok(())
 }
 
@@ -4316,14 +4066,11 @@ fn sexfs_v0_write_full_block(alloc_lba: u64) -> Result<(), i64> {
     let mut sec = 0u64;
     while sec < 8 {
         let base = (sec as usize) * 512;
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 {
-                core::ptr::write_volatile(p.add(i), sexfs_v0_full_block_payload_byte(base + i));
-                i += 1;
-            }
+        let mut sector = [0u8; 512];
+        for (i, b) in sector.iter_mut().enumerate() {
+            *b = sexfs_v0_full_block_payload_byte(base + i);
         }
+        unsafe { copy_to_block_buf(buf_va, &sector); }
         let status = DiskFs::diskfs_block_write(
             (alloc_lba + sec) * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
@@ -4345,30 +4092,18 @@ fn sexfs_v0_read_full_block_match(alloc_lba: u64) -> Result<bool, i64> {
     let mut sec = 0u64;
     while sec < 8 {
         let base = (sec as usize) * 512;
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let status = DiskFs::diskfs_block_read(
             (alloc_lba + sec) * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
         if status != 0 {
             return Err(messages::ERR_NOT_FOUND);
         }
-        let mut mismatch = false;
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 {
-                if core::ptr::read_volatile(p.add(i)) != sexfs_v0_full_block_payload_byte(base + i) {
-                    mismatch = true;
-                    break;
-                }
-                i += 1;
-            }
+        let mut sector = [0u8; 512];
+        unsafe { copy_from_block_buf(&mut sector, buf_va); }
+        if sector.iter().enumerate().any(|(i, &b)| b != sexfs_v0_full_block_payload_byte(base + i)) {
+            return Ok(false);
         }
-        if mismatch { return Ok(false); }
         sec += 1;
     }
     Ok(true)
@@ -4383,25 +4118,18 @@ fn sexfs_v0_read_full_block_hash(alloc_lba: u64) -> Result<u64, i64> {
     let mut hash = 0xcbf29ce484222325u64;
     let mut sec = 0u64;
     while sec < 8 {
-        unsafe {
-            let p = buf_va as *mut u8;
-            let mut i = 0usize;
-            while i < 512 { core::ptr::write_volatile(p.add(i), 0u8); i += 1; }
-        }
+        unsafe { fill_block_buf(buf_va, 0, 512); }
         let status = DiskFs::diskfs_block_read(
             (alloc_lba + sec) * BLOCK_SECTOR_SIZE, 512, SLOT_BUF_LEND,
         );
         if status != 0 {
             return Err(messages::ERR_NOT_FOUND);
         }
-        unsafe {
-            let p = buf_va as *const u8;
-            let mut i = 0usize;
-            while i < 512 {
-                hash ^= core::ptr::read_volatile(p.add(i)) as u64;
-                hash = hash.wrapping_mul(0x100000001b3);
-                i += 1;
-            }
+        let mut sector = [0u8; 512];
+        unsafe { copy_from_block_buf(&mut sector, buf_va); }
+        for &b in &sector {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
         }
         sec += 1;
     }
