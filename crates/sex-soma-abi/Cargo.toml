@@ -1,0 +1,12 @@
+[package]
+name = "sex-soma-abi"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Zero-dep #![no_std] #![forbid(unsafe_code)] ABI for SexOS x .soma x JEPA-Bus: 16B TelepathyPacket, 64B SurpriseEvent, 64B AdvisoryPolicySlot, lock-free atomic SPSC rings, and integer Sparse CSR ReGLU gate."
+
+[workspace]
+
+[lib]
+name = "sex_soma_abi"
+path = "src/lib.rs"

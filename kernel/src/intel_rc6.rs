@@ -133,16 +133,18 @@ pub fn enable(dev: &PciDevice) {
     }
 
     mmio.write(FORCEWAKE_GT_GEN9, FORCEWAKE_GT_SET);
-    let mut acked = false;
-    let mut fw_ack = 0u32;
-    for _ in 0..=5000 {
-        fw_ack = mmio.read(FORCEWAKE_ACK_GT_GEN9);
-        if fw_ack != u32::MAX && (fw_ack & FORCEWAKE_ACK_BIT) != 0 {
-            acked = true;
-            break;
+    let poll_fw = |want, polls| {
+        let mut v = mmio.read(FORCEWAKE_ACK_GT_GEN9);
+        for _ in 0..polls {
+            if v != u32::MAX && (v & FORCEWAKE_ACK_BIT) == want {
+                return (true, v);
+            }
+            stall_us(10);
+            v = mmio.read(FORCEWAKE_ACK_GT_GEN9);
         }
-        stall_us(10);
-    }
+        (v != u32::MAX && (v & FORCEWAKE_ACK_BIT) == want, v)
+    };
+    let (acked, fw_ack) = poll_fw(FORCEWAKE_ACK_BIT, 5000);
     if !acked {
         mmio.write(FORCEWAKE_GT_GEN9, FORCEWAKE_GT_CLEAR);
         let _ = mmio.read(FORCEWAKE_ACK_GT_GEN9);
@@ -162,13 +164,12 @@ pub fn enable(dev: &PciDevice) {
     let _ = mmio.read(GEN6_RC_CONTROL);
 
     mmio.write(FORCEWAKE_GT_GEN9, FORCEWAKE_GT_CLEAR);
-    let _ = mmio.read(FORCEWAKE_ACK_GT_GEN9);
-    stall_us(50_000);
+    // Poll forcewake release ACK (bounded to 500 us) instead of a blind 50 ms boot stall.
+    let (_, fw_gt_after) = poll_fw(0, 50);
 
     let ctrl_after = mmio.read(GEN6_RC_CONTROL);
     let state_after = mmio.read(GEN6_RC_STATE);
     let gt_status_after = mmio.read(GEN6_GT_CORE_STATUS);
-    let fw_gt_after = mmio.read(FORCEWAKE_ACK_GT_GEN9);
     let wake_guard_ok = (ctrl_after & GEN12_RC_CONTROL_ENABLE) == GEN12_RC_CONTROL_ENABLE
         && (fw_gt_after & FORCEWAKE_ACK_BIT) == 0;
     serial_println!(

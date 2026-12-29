@@ -40,6 +40,7 @@ impl ApcScan {
     /// `Vt(n)`, the first `n` bytes go to `vte`; `Esc`, a held ESC goes to `vte` first;
     /// `Apc`, a complete APC string is in [`ApcScan::take`].
     pub fn step(&mut self, bytes: &[u8]) -> (usize, Step) {
+        if bytes.is_empty() { return (0, Step::Nothing); }
         match self.state {
             Scan::Ground => match bytes.iter().position(|&b| b == 0x1b) {
                 None => (bytes.len(), Step::Vt(bytes.len())),
@@ -153,7 +154,8 @@ impl Screen {
         pending.b64.finish(&mut pending.data);
         let k = pending.ctrl;
         if let Some(e) = pending.bad { self.kitty_reply(&k, k.i, Some(e)); return; }
-        let image = match decode(&k, pending.data) {
+        let cap = self.images.cap;
+        let image = match decode(&k, pending.data, cap) {
             Ok(img) => img,
             Err(e) => { self.kitty_reply(&k, k.i, Some(e)); return; }
         };
@@ -230,7 +232,7 @@ impl Screen {
         r.push(';');
         r.push_str(error.unwrap_or("OK"));
         r.push_str("\x1b\\");
-        self.replies.extend_from_slice(r.as_bytes());
+        self.push_reply(r.as_bytes());
     }
 }
 
@@ -246,33 +248,54 @@ impl Pending {
     }
 }
 
-/// Turns transmitted bytes into pixels.
-fn decode(k: &Control, data: Vec<u8>) -> Result<Image, &'static str> {
+/// Turns transmitted bytes into pixels, respecting the screen's `cap` budget before inflating.
+fn decode(k: &Control, data: Vec<u8>, cap: usize) -> Result<Image, &'static str> {
+    let cap = cap.min(MAX_DATA);
+    let raw_need = match k.f {
+        24 | 32 => {
+            let bpp = if k.f == 24 { 3usize } else { 4usize };
+            let (w, h) = (k.s as usize, k.v as usize);
+            if w == 0 || h == 0 { return Err("EINVAL:s and v are required for raw pixels"); }
+            let px = w.checked_mul(h).ok_or("EFBIG:image too large")?;
+            if w > 10_000 || h > 10_000 || px > crate::png::MAX_PIXELS || px.checked_mul(4).is_none_or(|b| b > cap) {
+                return Err("EFBIG:image too large");
+            }
+            if k.offset == 0 && k.size == 0 { Some(px.checked_mul(bpp).ok_or("EFBIG:image too large")?) } else { Some(cap) }
+        }
+        100 => Some(cap),
+        _ => return Err("EINVAL:unknown format"),
+    };
+    let inflate_limit = raw_need.unwrap_or(cap).min(cap);
     let data = match k.o {
         0 => data,
-        b'z' => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data, MAX_DATA).map_err(|_| "EINVAL:zlib data could not be inflated")?,
+        b'z' => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data, inflate_limit).map_err(|_| "EINVAL:zlib data could not be inflated")?,
         _ => return Err("EINVAL:unknown compression"),
     };
-    // `S` and `O` pick a part of the data.
-    let data = if k.offset != 0 || k.size != 0 {
+    // `S` and `O` pick a slice of the data in place without duplicating the buffer.
+    let (from, to) = if k.offset != 0 || k.size != 0 {
         let from = (k.offset as usize).min(data.len());
         let to = if k.size == 0 { data.len() } else { from.saturating_add(k.size as usize).min(data.len()) };
-        data[from..to].to_vec()
-    } else { data };
+        (from, to)
+    } else {
+        (0, data.len())
+    };
+    let slice = &data[from..to];
     let (w, h) = (k.s as usize, k.v as usize);
     let pixels = match k.f {
         24 | 32 => {
             let bpp = if k.f == 24 { 3 } else { 4 };
-            if w == 0 || h == 0 { return Err("EINVAL:s and v are required for raw pixels"); }
-            if w > 10_000 || h > 10_000 || w * h > crate::png::MAX_PIXELS { return Err("EFBIG:image too large"); }
-            if data.len() < w * h * bpp { return Err("ENODATA:insufficient image data"); }
-            data.chunks_exact(bpp).take(w * h).map(|c| {
+            let px = w * h;
+            if slice.len() < px * bpp { return Err("ENODATA:insufficient image data"); }
+            let mut out = Vec::new();
+            out.try_reserve_exact(px).map_err(|_| "EFBIG:image too large")?;
+            for c in slice.chunks_exact(bpp).take(px) {
                 let a = if bpp == 4 { c[3] as u32 } else { 255 };
-                a << 24 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32
-            }).collect()
+                out.push(a << 24 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32);
+            }
+            out
         }
         100 => {
-            let (pw, ph, px) = crate::png::decode(&data).map_err(|e| match e {
+            let (pw, ph, px) = crate::png::decode_with_cap(slice, cap).map_err(|e| match e {
                 crate::png::PngError::TooLarge => "EFBIG:image too large",
                 _ => "EBADPNG:the PNG could not be decoded",
             })?;

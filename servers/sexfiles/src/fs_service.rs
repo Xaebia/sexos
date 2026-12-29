@@ -2,6 +2,7 @@
 //! a region the client can still write, so they are copied before use.
 use crate::backends::diskfs::DiskFs;
 use sex_pdx::fs as w;
+use sex_pdx::program_store as store;
 use sex_pdx::memory_region::{QUERY_VIEW, READ, WRITE};
 use sex_pdx::SLOT_BUF_LEND;
 use sexfs::{Device, Error, Fs, Kind, Memory, Slot, BLOCK};
@@ -26,6 +27,20 @@ static mut SCRATCH: [u8; BLOCK] = [0; BLOCK];
 /// Files' own copy of one request's data.
 static mut OWN: [u8; w::DATA_MAX] = [0; w::DATA_MAX];
 static mut STATE: State = State::Untried;
+/// First sector of the active SexFS volume (`w::BASE_LBA` or `store::EXPANDED_FS_BASE_LBA`).
+static mut FS_BASE_LBA: u64 = w::BASE_LBA;
+const _: () = assert!(
+    store::LEGACY_FS_BASE_LBA == w::BASE_LBA
+        && store::MIN_FS_SECTORS == w::MIN_SECTORS - w::BASE_LBA
+);
+pub(crate) fn fs_base_lba() -> u64 { unsafe { FS_BASE_LBA } }
+/// Upper exclusive LBA bound for disk program store reads so they never overlap a mounted volume.
+pub(crate) fn store_limit_lba() -> u64 {
+    match unsafe { &*core::ptr::addr_of!(STATE) } {
+        State::Ready(_) => fs_base_lba(),
+        _ => store::EXPANDED_FS_BASE_LBA,
+    }
+}
 /// Writes and small changes (create, remove, rename, truncate, set time, new folder) are
 /// not committed one request at a time (each commit costs two device flushes, and a save
 /// is four or five requests). They are committed together on SYNC, before any larger
@@ -353,7 +368,7 @@ pub(crate) mod ahead {
         if size == 0 {
             return;
         }
-        let base_bytes = w::BASE_LBA.saturating_mul(512);
+        let base_bytes = super::fs_base_lba().saturating_mul(512);
         let end_bytes = offset.saturating_add(size);
         if end_bytes <= base_bytes {
             return;
@@ -601,50 +616,27 @@ pub fn poll_cache_pressure() {
 /// passed) or drops it; a write over the kept sectors drops it too. sexfs checks every
 /// block's checksum after it is handed over, so a stale block is never served as good.
 pub(crate) mod held {
-    use super::BLOCK;
-    /// Device byte offset of buffer byte 0, bytes kept, the first byte still good, and
-    /// how far into them readers have taken.
-    static mut KEPT: (u64, u64, u64, u64) = (0, 0, 0, 0);
-    /// Long reads still to be refused after one would have replaced kept data that was
-    /// not half used.
-    static mut CONTENDED: u32 = 0;
-    pub fn keep(offset: u64, bytes: u64) { unsafe { KEPT = (offset, bytes, 0, 0); } }
+    use crate::held_window::HeldWindow;
+    static mut WINDOW: HeldWindow = HeldWindow::new();
+    #[inline]
+    fn window() -> &'static mut HeldWindow {
+        unsafe { &mut *core::ptr::addr_of_mut!(WINDOW) }
+    }
+    pub fn keep(offset: u64, bytes: u64) { window().keep(offset, bytes); }
     /// May a long read be kept now? Two sequential readers taking turns would each
     /// replace the other's 4 MiB after one request, so a read that would replace data
     /// not half used yet goes through the page cache, as do the next 64 long reads.
-    pub fn may_keep() -> bool {
-        unsafe {
-            if CONTENDED > 0 { CONTENDED -= 1; return false; }
-            let (_, len, good, used) = KEPT;
-            if len != 0 && used.max(good) < len / 2 { CONTENDED = 64; return false; }
-            true
-        }
+    pub fn may_keep() -> bool { window().may_keep() }
+    pub fn drop_all() { window().drop_all(); }
+    pub fn clobbered(bytes: u64) { window().clobbered(bytes); }
+    pub fn reserve_scratch(buf_len: u64, scratch_bytes: u64) {
+        window().reserve_scratch(buf_len, scratch_bytes);
     }
-    pub fn drop_all() { unsafe { KEPT = (0, 0, 0, 0); } }
-    pub fn clobbered(bytes: u64) {
-        unsafe {
-            let k = &mut *core::ptr::addr_of_mut!(KEPT);
-            k.2 = k.2.max(bytes.next_multiple_of(BLOCK as u64));
-            if k.2 >= k.1 { *k = (0, 0, 0, 0); }
-        }
-    }
-    pub fn written(offset: u64, bytes: u64) {
-        let (at, len, _, _) = unsafe { KEPT };
-        if len != 0 && offset < at + len && at < offset.saturating_add(bytes) { drop_all(); }
-    }
+    pub fn written(offset: u64, bytes: u64) { window().written(offset, bytes); }
     /// Where in the buffer `bytes` from device byte `offset` sit, when they are all kept.
-    pub fn find(offset: u64, bytes: u64) -> Option<usize> {
-        let (at, len, good, _) = unsafe { KEPT };
-        if len == 0 || offset < at + good || offset.checked_add(bytes)? > at + len { return None; }
-        Some((offset - at) as usize)
-    }
+    pub fn find(offset: u64, bytes: u64) -> Option<usize> { window().find(offset, bytes) }
     /// A reader took `bytes` at buffer offset `at`.
-    pub fn taken(at: usize, bytes: usize) {
-        unsafe {
-            let k = &mut *core::ptr::addr_of_mut!(KEPT);
-            k.3 = k.3.max((at + bytes) as u64);
-        }
-    }
+    pub fn taken(at: usize, bytes: usize) { window().taken(at, bytes); }
 }
 /// Direct reads (`w::READ_DIRECT`): the drive writes a file's blocks straight into the
 /// asking program's own memory. Files lends the program's buffer to SexDrive's IOMMU
@@ -837,7 +829,9 @@ pub(crate) mod direct {
     }
     fn send_runs(op: u64, runs: &[(u64, u64)], bytes: u64, device_address: u64) -> u64 {
         let Ok(buf) = super::Disk::buffer() else { return u64::MAX };
-        let Some(list) = buf.get_mut(..runs.len() * 16) else { return u64::MAX };
+        let list_bytes = (runs.len() as u64).saturating_mul(16);
+        let Some(list) = buf.get_mut(..runs.len().saturating_mul(16)) else { return u64::MAX };
+        super::held::clobbered(list_bytes);
         for (slot, (at, len)) in list.chunks_exact_mut(16).zip(runs) {
             slot[..8].copy_from_slice(&at.to_le_bytes());
             slot[8..].copy_from_slice(&len.to_le_bytes());
@@ -864,7 +858,7 @@ impl Disk {
         if va == 0 || va == u64::MAX || len < BLOCK { return Err(()); }
         Ok(unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len) })
     }
-    fn offset(block: u64) -> u64 { (w::BASE_LBA + block * SECTORS) * 512 }
+    fn offset(block: u64) -> u64 { (fs_base_lba() + block * SECTORS) * 512 }
     /// `out` from the blocks a sequential reader keeps in the buffer, when all are there.
     fn from_held(buf: &[u8], first: u64, out: &mut [u8]) -> bool {
         let Some(at) = held::find(Self::offset(first), out.len() as u64) else { return false };
@@ -1061,12 +1055,42 @@ const DEVICE_MIN_SECTORS: u64 = 2048;
 fn bring_up_on(sectors: u64) -> State {
     ahead::forget();
     if sectors < w::MIN_SECTORS {
+        unsafe { FS_BASE_LBA = w::BASE_LBA; }
         sex_pdx::serial_record!("[files.fs.absent] sectors={}", sectors);
         return State::Absent;
     }
-    let blocks = (sectors - w::BASE_LBA) / SECTORS;
+    let store_end = match crate::program_store::store_end_lba() {
+        Ok(end) => end,
+        Err(store::CORRUPT) => {
+            sex_pdx::serial_record!("[files.fs.store.overflow] end_lba=corrupt max={}", store::EXPANDED_FS_BASE_LBA);
+            return State::Absent;
+        }
+        Err(_) => {
+            sex_pdx::serial_record!("[files.fs.store.probe_failed]");
+            return State::Absent;
+        }
+    };
+    let Some(base) = store::fs_base_for_store(sectors, store_end) else {
+        sex_pdx::serial_record!("[files.fs.store.overflow] end_lba={} max={} sectors={}",
+            store_end, store::EXPANDED_FS_BASE_LBA, sectors);
+        return State::Absent;
+    };
+    unsafe { FS_BASE_LBA = base; }
+    let blocks = (sectors - base) / SECTORS;
     place(blocks);
-    match Fs::mount(Disk { blocks }, memory()) {
+    let (base, blocks, mount_res) = match Fs::mount(Disk { blocks }, memory()) {
+        Err(Error::Unformatted)
+            if base == w::BASE_LBA && sectors >= store::EXPANDED_MIN_SECTORS =>
+        {
+            let expanded = store::EXPANDED_FS_BASE_LBA;
+            let expanded_blocks = (sectors - expanded) / SECTORS;
+            unsafe { FS_BASE_LBA = expanded; }
+            (expanded, expanded_blocks, Fs::mount(Disk { blocks: expanded_blocks }, memory()))
+        }
+        res => (base, blocks, res),
+    };
+    sex_pdx::serial_record!("[files.fs.base] lba={} blocks={} store_end={}", base, blocks, store_end);
+    match mount_res {
         Ok(mut fs) => {
             let s = fs.statfs();
             sex_pdx::serial_record!("[files.fs.mounted] total={} free={} generation={} misplaced={} format={}", s.total, s.free, s.generation, fs.misplaced(), fs.version());

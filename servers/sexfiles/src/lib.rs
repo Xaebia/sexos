@@ -23,6 +23,7 @@ mod restricted_control;
 mod restricted_load;
 mod restricted_data;
 mod handle_table;
+mod held_window;
 mod fs_service;
 mod file_locks;
 mod versions;

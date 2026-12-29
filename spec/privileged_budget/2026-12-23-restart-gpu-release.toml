@@ -1,0 +1,2 @@
+change = 20
+reason = "Raised. Restart/off waits (bounded) for the ACPI service's READY so a running RTX is released before the reset; FIRMWARE_TICKS in sex_pdx::power. Kernel power path, cannot be a server."

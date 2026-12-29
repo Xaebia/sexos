@@ -131,10 +131,13 @@ impl Screen {
                     text.push(c.ch);
                 }
             }
-            finder.find_all(&text, &mut |a, b| ranges.push((a, b)));
+            finder.find_all(&text, &mut |a, b| {
+                if out.len() + ranges.len() < MAX_MATCHES { ranges.push((a, b)); }
+            });
             if !ranges.is_empty() {
                 self.build_cell_map(first, last, &mut text, &mut offsets, &mut cells);
                 push_mapped_matches(&ranges, &offsets, &cells, &mut out);
+                if out.len() >= MAX_MATCHES { break; }
             }
             row = last + 1;
         }

@@ -126,27 +126,31 @@ fn last(year: i64, month: u8, weekday: i64) -> i64 {
 }
 
 impl Zone {
-    /// The daylight period of `year` as Unix seconds [start, end). For a southern
+    /// The daylight period of `year` as Unix seconds [start, end) in `i128` so
+    /// boundary years around `i64::MIN`/`i64::MAX` never overflow. For a southern
     /// zone the period crosses the new year: start is in `year`, end in `year + 1`.
-    fn dst_span(&self, year: i64) -> Option<(i64, i64)> {
-        let std = self.standard as i64 * 60;
-        let local = |day: i64, at: i64, offset: i64| day * DAY + at - offset;
+    fn dst_span(&self, year: i64) -> Option<(i128, i128)> {
+        let day_s = DAY as i128;
+        let hour_s = HOUR as i128;
+        let std = self.standard as i128 * 60;
+        let local = |day: i64, at: i128, offset: i128| day as i128 * day_s + at - offset;
         Some(match self.dst {
             Dst::None => return None,
-            Dst::Eu => (last(year, 3, 0) * DAY + HOUR, last(year, 10, 0) * DAY + HOUR),
-            Dst::Us => (local(nth(year, 3, 0, 2), 2 * HOUR, std), local(nth(year, 11, 0, 1), 2 * HOUR, std + HOUR)),
-            Dst::AuSouth => (local(nth(year, 10, 0, 1), 2 * HOUR, std), local(nth(year + 1, 4, 0, 1), 3 * HOUR, std + HOUR)),
-            Dst::Nz => (local(last(year, 9, 0), 2 * HOUR, std), local(nth(year + 1, 4, 0, 1), 3 * HOUR, std + HOUR)),
-            Dst::Chile => (nth(year, 9, 0, 1) * DAY + 4 * HOUR, nth(year + 1, 4, 0, 1) * DAY + 3 * HOUR),
-            Dst::Israel => (local(last(year, 3, 0) - 2, 2 * HOUR, std), local(last(year, 10, 0), 2 * HOUR, std + HOUR)),
-            Dst::Egypt => (local(last(year, 4, 5), 0, std), local(last(year, 10, 4), 24 * HOUR, std + HOUR)),
+            Dst::Eu => (last(year, 3, 0) as i128 * day_s + hour_s, last(year, 10, 0) as i128 * day_s + hour_s),
+            Dst::Us => (local(nth(year, 3, 0, 2), 2 * hour_s, std), local(nth(year, 11, 0, 1), 2 * hour_s, std + hour_s)),
+            Dst::AuSouth => (local(nth(year, 10, 0, 1), 2 * hour_s, std), local(nth(year + 1, 4, 0, 1), 3 * hour_s, std + hour_s)),
+            Dst::Nz => (local(last(year, 9, 0), 2 * hour_s, std), local(nth(year + 1, 4, 0, 1), 3 * hour_s, std + hour_s)),
+            Dst::Chile => (nth(year, 9, 0, 1) as i128 * day_s + 4 * hour_s, nth(year + 1, 4, 0, 1) as i128 * day_s + 3 * hour_s),
+            Dst::Israel => (local(last(year, 3, 0) - 2, 2 * hour_s, std), local(last(year, 10, 0), 2 * hour_s, std + hour_s)),
+            Dst::Egypt => (local(last(year, 4, 5), 0, std), local(last(year, 10, 4), 24 * hour_s, std + hour_s)),
         })
     }
     /// True when daylight-saving time is in force at Unix second `unix`.
     pub fn in_dst(&self, unix: i64) -> bool {
         let year = year_of(unix);
+        let u = unix as i128;
         // The span that starts this year, or the southern one that started last year.
-        [year, year - 1].iter().any(|y| self.dst_span(*y).is_some_and(|(s, e)| s <= unix && unix < e))
+        [year, year - 1].iter().any(|y| self.dst_span(*y).is_some_and(|(s, e)| s <= u && u < e))
     }
     /// Seconds east of UTC at `unix`, and the abbreviation in force.
     pub fn offset_at(&self, unix: i64) -> (i32, &'static str) {
@@ -154,7 +158,8 @@ impl Zone {
         if self.in_dst(unix) { (std + 3600, self.dst_abbr) } else { (std, self.standard_abbr) }
     }
     /// Local wall-clock seconds (Unix-style count) for UTC `unix`.
-    pub fn local(&self, unix: i64) -> i64 { unix + self.offset_at(unix).0 as i64 }
+    /// Saturates at `i64::MIN`/`i64::MAX` instead of wrapping or panicking.
+    pub fn local(&self, unix: i64) -> i64 { unix.saturating_add(self.offset_at(unix).0 as i64) }
 }
 
 #[cfg(test)]
@@ -232,5 +237,18 @@ mod tests {
     fn unknown_index_is_utc() {
         assert_eq!(zone(9999).name, "UTC");
         assert_eq!(zone(0).offset_at(0), (0, "UTC"));
+    }
+
+    #[test]
+    fn extreme_unix_timestamps_never_overflow_or_panic() {
+        for z in ZONES {
+            for ts in [i64::MIN, i64::MIN + 1, i64::MIN + DAY, -1, 0, 1, i64::MAX - DAY, i64::MAX - 1, i64::MAX] {
+                let _ = z.in_dst(ts);
+                let _ = z.offset_at(ts);
+                let _ = z.local(ts);
+            }
+        }
+        assert_eq!(by("Europe/Berlin").local(i64::MAX), i64::MAX);
+        assert_eq!(by("America/New_York").local(i64::MIN), i64::MIN);
     }
 }

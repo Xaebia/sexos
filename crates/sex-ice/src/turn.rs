@@ -37,6 +37,16 @@ pub enum State { Idle, Allocating, Allocated, Failed, Closed }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind { Allocate, Refresh(u32), Permission(IpAddr), Channel(SocketAddr, u16) }
+impl Kind {
+    fn method(self) -> u16 {
+        match self {
+            Kind::Allocate => method::ALLOCATE,
+            Kind::Refresh(_) => method::REFRESH,
+            Kind::Permission(_) => method::CREATE_PERMISSION,
+            Kind::Channel(_, _) => method::CHANNEL_BIND,
+        }
+    }
+}
 
 #[derive(Debug)]
 struct Pending { tid: [u8; 12], kind: Kind, signed: bool, raw: Vec<u8>, sent: u64, rto: u64, tries: u32, stale_retries: u32 }
@@ -54,6 +64,13 @@ const RTO: u64 = 500;
 const TRIES: u32 = 7;
 /// On a stream there is no retransmission; a request that gets no answer in this long fails.
 const STREAM_TIMEOUT: u64 = 39_500;
+/// Bounds to prevent TURN client state / queue DoS.
+const MAX_PERMISSIONS: usize = 256;
+const MAX_CHANNELS: usize = 256;
+const MAX_PENDING: usize = 128;
+const MAX_OUT_QUEUE: usize = 512;
+/// RFC 8489 14.9 / 14.10 limit REALM and NONCE to 763 bytes.
+const MAX_REALM_NONCE_BYTES: usize = 763;
 
 #[derive(Debug)]
 pub struct Client {
@@ -107,14 +124,19 @@ impl Client {
 
     /// Lets `ip` send to the relayed address (and this side send to it).
     pub fn permit(&mut self, now: u64, ip: IpAddr) {
-        if self.permissions.iter().any(|p| p.ip == ip) { return; }
+        if self.permissions.iter().any(|p| p.ip == ip) || self.permissions.len() >= MAX_PERMISSIONS { return; }
         self.permissions.push(Permission { ip, refresh_at: u64::MAX, ready: false });
         if self.state == State::Allocated { self.request(now, Kind::Permission(ip)); }
     }
 
     /// Binds a channel to `peer`, so data to and from it goes in 4-byte headers.
     pub fn bind_channel(&mut self, now: u64, peer: SocketAddr) {
-        if self.channels.iter().any(|c| c.peer == peer) || self.next_channel > 0x4FFF { return; }
+        if self.channels.iter().any(|c| c.peer == peer)
+            || self.channels.len() >= MAX_CHANNELS
+            || self.next_channel > 0x4FFF
+        {
+            return;
+        }
         let number = self.next_channel;
         self.next_channel += 1;
         self.channels.push(Channel { peer, number, refresh_at: u64::MAX, ready: false });
@@ -122,16 +144,18 @@ impl Client {
     }
 
     /// Sends `data` to `peer` through the relay: as ChannelData on a bound channel, else
-    /// in a Send indication. False when there is no allocation yet.
+    /// in a Send indication. False when there is no allocation yet or the payload cannot fit.
     pub fn send_to(&mut self, peer: SocketAddr, data: &[u8]) -> bool {
-        if self.state != State::Allocated { return false; }
-        let bytes = match self.channels.iter().find(|c| c.peer == peer && c.ready) {
-            Some(c) => stun::channel_data(c.number, data, self.config.transport.stream()),
+        if self.state != State::Allocated || self.out.len() >= MAX_OUT_QUEUE { return false; }
+        let Some(bytes) = (match self.channels.iter().find(|c| c.peer == peer && c.ready) {
+            Some(c) => stun::try_channel_data(c.number, data, self.config.transport.stream()),
             None => {
                 let mut m = Message::new(Class::Indication, method::SEND, self.rng.transaction());
                 m.add_xor_address(attr::XOR_PEER_ADDRESS, peer).add(attr::DATA, data);
-                m.encode(None, false)
+                m.try_encode(None, false).ok()
             }
+        }) else {
+            return false;
         };
         self.out.push_back(bytes);
         true
@@ -153,13 +177,14 @@ impl Client {
             let c = self.channels.iter().find(|c| c.number == ch && c.ready)?;
             return Some((c.peer, data.into()));
         }
+        if stun::check_fingerprint(b) == Some(false) { return None; }
         let m = Message::decode(b).ok()?;
         if m.class == Class::Indication {
             if m.method != method::DATA { return None; }
             let peer = m.xor_address(attr::XOR_PEER_ADDRESS)?;
             return Some((peer, m.get(attr::DATA)?.into()));
         }
-        let i = self.pending.iter().position(|p| p.tid == m.transaction)?;
+        let i = self.pending.iter().position(|p| p.tid == m.transaction && p.kind.method() == m.method)?;
         // A signed request takes only a signed answer (RFC 8489 section 9.2.5): without that,
         // anyone on the path could forge a success. Left out are the errors a server sends
         // when it could not check our signature: bad request, new realm, stale nonce.
@@ -184,10 +209,13 @@ impl Client {
                     return self.fail(400, "no relayed address");
                 };
                 let lifetime = m.get_u32(attr::LIFETIME).unwrap_or(600);
+                if lifetime == 0 {
+                    return self.fail(400, "zero allocation lifetime");
+                }
                 self.relayed = Some(relayed);
                 self.mapped = m.xor_address(attr::XOR_MAPPED_ADDRESS);
                 self.state = State::Allocated;
-                self.refresh_at = now + refresh_in(lifetime);
+                self.refresh_at = now.saturating_add(refresh_in(lifetime));
                 self.events.push_back(Event::Allocated { relayed, mapped: self.mapped, lifetime });
                 // What was asked for before the allocation goes out now.
                 let perms: Vec<IpAddr> = self.permissions.iter().map(|p| p.ip).collect();
@@ -196,26 +224,34 @@ impl Client {
                 for (p, n) in chans { self.request(now, Kind::Channel(p, n)); }
             }
             Kind::Refresh(0) => {}
-            Kind::Refresh(_) => { self.refresh_at = now + refresh_in(m.get_u32(attr::LIFETIME).unwrap_or(600)); }
+            Kind::Refresh(_) => {
+                let lifetime = m.get_u32(attr::LIFETIME).unwrap_or(600);
+                if lifetime == 0 {
+                    return self.fail(400, "allocation expired");
+                }
+                self.refresh_at = now.saturating_add(refresh_in(lifetime));
+            }
             Kind::Permission(ip) => {
                 if let Some(p) = self.permissions.iter_mut().find(|p| p.ip == ip) {
                     if !p.ready { self.events.push_back(Event::Permitted(ip)); }
                     p.ready = true;
-                    p.refresh_at = now + PERMISSION_REFRESH;
+                    p.refresh_at = now.saturating_add(PERMISSION_REFRESH);
                 }
             }
             Kind::Channel(peer, number) => {
                 if let Some(c) = self.channels.iter_mut().find(|c| c.number == number) {
                     if !c.ready { self.events.push_back(Event::ChannelBound { peer, channel: number }); }
                     c.ready = true;
-                    c.refresh_at = now + CHANNEL_REFRESH;
+                    c.refresh_at = now.saturating_add(CHANNEL_REFRESH);
                 }
                 // A channel also installs a permission for its peer.
                 match self.permissions.iter_mut().find(|p| p.ip == peer.ip()) {
-                    Some(p) => { if !p.ready { self.events.push_back(Event::Permitted(peer.ip())); } p.ready = true; p.refresh_at = now + PERMISSION_REFRESH; }
+                    Some(p) => { if !p.ready { self.events.push_back(Event::Permitted(peer.ip())); } p.ready = true; p.refresh_at = now.saturating_add(PERMISSION_REFRESH); }
                     None => {
-                        self.permissions.push(Permission { ip: peer.ip(), refresh_at: now + PERMISSION_REFRESH, ready: true });
-                        self.events.push_back(Event::Permitted(peer.ip()));
+                        if self.permissions.len() < MAX_PERMISSIONS {
+                            self.permissions.push(Permission { ip: peer.ip(), refresh_at: now.saturating_add(PERMISSION_REFRESH), ready: true });
+                            self.events.push_back(Event::Permitted(peer.ip()));
+                        }
                     }
                 }
             }
@@ -224,12 +260,18 @@ impl Client {
 
     fn errored(&mut self, now: u64, p: Pending, m: &Message) {
         let (c, reason) = m.error_code().unwrap_or((code::SERVER_ERROR, String::new()));
-        if let Some(n) = m.get(attr::NONCE) { self.nonce = Some(n.into()); }
+        if let Some(n) = m.get(attr::NONCE) {
+            if n.len() <= MAX_REALM_NONCE_BYTES {
+                self.nonce = Some(n.into());
+            }
+        }
         match c {
             // The realm and nonce to sign with. A 401 to a signed retry means the
             // credentials are wrong.
             code::UNAUTHORIZED if p.stale_retries == 0 => {
-                let Some(realm) = m.get_str(attr::REALM) else { return self.fail(c, "no realm") };
+                let Some(realm) = m.get_str(attr::REALM).filter(|r| !r.is_empty() && r.len() <= MAX_REALM_NONCE_BYTES) else {
+                    return self.fail(c, "no realm");
+                };
                 self.key = Some(stun::long_term_key(&self.config.username, realm, &self.config.password));
                 self.realm = Some(realm.into());
                 self.resend(now, p.kind, p.stale_retries + 1);
@@ -265,6 +307,7 @@ impl Client {
     }
 
     fn request(&mut self, now: u64, kind: Kind) {
+        if self.pending.len() >= MAX_PENDING || self.out.len() >= MAX_OUT_QUEUE { return; }
         let tid = self.rng.transaction();
         let mut m = match kind {
             Kind::Allocate => {
@@ -291,9 +334,13 @@ impl Client {
         let raw = match (self.key, &self.realm, &self.nonce) {
             (Some(k), Some(realm), Some(nonce)) => {
                 m.add_str(attr::USERNAME, &self.config.username).add_str(attr::REALM, realm).add(attr::NONCE, nonce);
-                m.encode(Some(&k), false)
+                let Ok(raw) = m.try_encode(Some(&k), false) else { return };
+                raw
             }
-            _ => m.encode(None, false),
+            _ => {
+                let Ok(raw) = m.try_encode(None, false) else { return };
+                raw
+            }
         };
         self.out.push_back(raw.clone());
         self.pending.push(Pending { tid, kind, signed, raw, sent: now, rto: RTO, tries: 1, stale_retries: 0 });
@@ -302,19 +349,21 @@ impl Client {
     /// Retransmissions (over UDP), refreshes and timeouts.
     pub fn handle_timeout(&mut self, now: u64) {
         let stream = self.config.transport.stream();
-        let mut lost = None;
+        let mut lost = Vec::new();
         for p in self.pending.iter_mut() {
             if stream {
-                if now >= p.sent + STREAM_TIMEOUT { lost = Some(p.kind); }
-            } else if now >= p.sent + p.rto {
-                if p.tries >= TRIES { lost = Some(p.kind); continue; }
+                if now >= p.sent.saturating_add(STREAM_TIMEOUT) { lost.push(p.kind); }
+            } else if now >= p.sent.saturating_add(p.rto) {
+                if p.tries >= TRIES { lost.push(p.kind); continue; }
                 p.tries += 1;
                 p.sent = now;
-                p.rto = (p.rto * 2).min(8_000);
-                self.out.push_back(p.raw.clone());
+                p.rto = p.rto.saturating_mul(2).min(8_000);
+                if self.out.len() < MAX_OUT_QUEUE {
+                    self.out.push_back(p.raw.clone());
+                }
             }
         }
-        if let Some(k) = lost {
+        for k in lost {
             self.pending.retain(|p| p.kind != k);
             match k {
                 Kind::Allocate | Kind::Refresh(1..) => self.fail(0, "no answer from the TURN server"),
@@ -337,7 +386,7 @@ impl Client {
     /// When `handle_timeout` next has work.
     pub fn poll_timeout(&self) -> Option<u64> {
         let stream = self.config.transport.stream();
-        let mut t = self.pending.iter().map(|p| if stream { p.sent + STREAM_TIMEOUT } else { p.sent + p.rto }).min();
+        let mut t = self.pending.iter().map(|p| if stream { p.sent.saturating_add(STREAM_TIMEOUT) } else { p.sent.saturating_add(p.rto) }).min();
         if self.state == State::Allocated {
             let refresh = self.permissions.iter().map(|p| p.refresh_at).chain(self.channels.iter().map(|c| c.refresh_at)).chain([self.refresh_at]).min();
             t = match (t, refresh) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) };
@@ -346,4 +395,6 @@ impl Client {
     }
 }
 
-fn refresh_in(lifetime: u32) -> u64 { (lifetime as u64).saturating_sub(60).max(lifetime as u64 / 2) * 1000 }
+fn refresh_in(lifetime: u32) -> u64 {
+    ((lifetime as u64).saturating_sub(60).max(lifetime as u64 / 2)).saturating_mul(1000).max(1_000)
+}

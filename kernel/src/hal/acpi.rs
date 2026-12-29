@@ -228,7 +228,7 @@ pub fn note_wake(bit: u8) {
 /// How the last start ended, kept in the RTC across resets and the power button
 /// (`clock_source::mark`); the next start logs it as `[power.last_end]`.
 mod end { pub const KERNEL: u8 = 0x10; pub const FILES: u8 = 0x20; pub const BEGIN: u8 = 0x30; pub const FLUSHED: u8 = 0x31;
-    pub const RESTART: u8 = 0x40; pub const FADT: u8 = 0x41; pub const CF9: u8 = 0x42; pub const KBC: u8 = 0x43; pub const TRIPLE: u8 = 0x44;
+    pub const RESTART: u8 = 0x40; pub const FADT: u8 = 0x41; pub const CF9: u8 = 0x42; pub const KBC: u8 = 0x43; pub const TRIPLE: u8 = 0x44; pub const FULL: u8 = 0x45;
     pub const OFF: u8 = 0x50; pub const CUT: u8 = 0x51; }
 /// Flags: 1 = a driver held a switched-power device (the RTX) at the mark, 2 = unknown.
 fn end_mark(stage: u8) {
@@ -244,6 +244,7 @@ fn log_last_end() {
         end::FILES => "running: the last start ended without a SexOS restart or off (power button, hang, power loss)",
         end::BEGIN | end::FLUSHED | end::RESTART => "in_restart: stopped inside SexOS before the reset was written",
         end::FADT | end::CF9 | end::KBC => "reset_written: the CPU stopped after the reset; a hang after this is firmware or loader",
+        end::FULL => "full_reset_written: 0xCF9 0x0E (power-cycling reset) was written; a hang after this is firmware or loader",
         end::TRIPLE => "reset_failed: every reset method returned",
         end::OFF => "off", end::CUT => "cut", _ => "unknown",
     };
@@ -948,6 +949,7 @@ pub fn begin(kind: u64, why: &str) -> bool {
     let told = tell(files);
     let firmware = FIRMWARE_PD.load(Ordering::Acquire);
     let pts = tell(firmware);
+    FW_WAIT.store(if pts { now + w::FIRMWARE_TICKS } else { 0 }, Ordering::Release);
     serial_println!("[acpi.power.begin] kind={} by={} files={} told={} firmware_told={}", what, why, files, told as u8, pts as u8);
     end_mark(end::BEGIN);
     if !told { FLUSHED.store(2, Ordering::Release); }
@@ -957,17 +959,22 @@ pub fn begin(kind: u64, why: &str) -> bool {
 /// Timer and syscall paths: finish once Files has answered or its time is up.
 /// `TRIAL_WATCH`: the tick at which an updated system that never said healthy is restarted.
 static TRIAL_DEADLINE: AtomicU64 = AtomicU64::new(0);
+/// The tick until which the power change waits for the ACPI service's `READY`; 0: not waiting.
+static FW_WAIT: AtomicU64 = AtomicU64::new(0);
 pub fn poll() {
     let trial = TRIAL_DEADLINE.load(Ordering::Acquire);
     if trial != 0 && crate::interrupts::TICKS.load(Ordering::Relaxed) >= trial && TRIAL_DEADLINE.swap(0, Ordering::AcqRel) != 0 {
         serial_println!("[acpi.trial_watch] expired=1 restart={}", begin(w::RESTART, "trial_watch") as u8);
     }
     if STATE.load(Ordering::Acquire) != 1 { return; }
-    let late = crate::interrupts::TICKS.load(Ordering::Relaxed) >= DEADLINE.load(Ordering::Acquire);
+    let now = crate::interrupts::TICKS.load(Ordering::Relaxed);
+    let late = now >= DEADLINE.load(Ordering::Acquire);
     if FLUSHED.load(Ordering::Acquire) == 0 && !late { return; }
+    let fw = FW_WAIT.load(Ordering::Acquire);
+    if fw != 0 && now < fw { return; }
     if STATE.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
     let flushed = FLUSHED.load(Ordering::Acquire);
-    serial_println!("[acpi.power.flush] files={} late={}", match flushed { 1 => "flushed", 2 => "absent", 3 => "failed", _ => "no_answer" }, late as u8);
+    serial_println!("[acpi.power.flush] files={} late={} firmware={}", match flushed { 1 => "flushed", 2 => "absent", 3 => "failed", _ => "no_answer" }, late as u8, if fw == 0 { "ready" } else { "late" });
     end_mark(end::FLUSHED);
     if KIND.load(Ordering::Acquire) == w::RESTART { restart() } else { power_off() }
 }
@@ -1036,10 +1043,25 @@ pub fn cut(by: u32) -> ! {
     restart()
 }
 
+const FULL_RESET_FIRST: bool = true;
 pub fn restart() -> ! {
     serial_println!("[acpi.power.restart] entering=1");
     stop_everything();
     end_mark(end::RESTART);
+    // x17 experiment (12-26): its FADT reset register is 0xB2, the SMI port, so the
+    // firmware's SMM does the reset and twice left the machine in Dell SupportAssist.
+    // A full reset (power-cycles the platform, as `cut` does) goes first; the warm
+    // methods stay as fallbacks.
+    if FULL_RESET_FIRST {
+        serial_println!("[acpi.power.restart] method=port_cf9_full");
+        end_mark(end::FULL);
+        unsafe {
+            Port::<u8>::new(0xCF9).write(0x02);
+            stall_us(10);
+            Port::<u8>::new(0xCF9).write(0x0E);
+        }
+        stall_us(50_000);
+    }
     if let Some((g, value)) = FIXED.get().and_then(|f| f.reset) {
         serial_println!("[acpi.power.restart] method=fadt_reset_register");
         end_mark(end::FADT);
@@ -1235,6 +1257,12 @@ pub fn invoke(pd: &crate::capability::ProtectionDomain, slot: u64, op: u64, arg:
             TRIAL_DEADLINE.store(deadline, Ordering::Release);
             status(w::OK)
         }
+        w::READY if has(w::FIRMWARE) && pd.id == FIRMWARE_PD.load(Ordering::Acquire) => {
+            if STATE.load(Ordering::Acquire) != 1 { return [w::INVALID, 0, 0, 0, 0]; }
+            FW_WAIT.store(0, Ordering::Release);
+            poll();
+            [w::OK, 0, 0, 0, 0]
+        }
         w::READY if has(w::FLUSH) => {
             if pd.id != FLUSHER.load(Ordering::Acquire) || STATE.load(Ordering::Acquire) != 1 { return status(w::INVALID); }
             FLUSHED.store(if arg != 0 { 1 } else { 3 }, Ordering::Release);
@@ -1373,6 +1401,7 @@ fn s3_enter_and_resume() -> bool {
 
     let (saved_frame, saved_cr3_flags) = x86_64::registers::control::Cr3::read_raw();
     let saved_cr3 = saved_frame.start_address().as_u64() | (saved_cr3_flags as u64 & 0xFFF);
+    let saved_cr4 = x86_64::registers::control::Cr4::read();
     let root_cr3 = crate::views::root_table();
     let trans_cr3 = if root_cr3 < (1u64 << 32) { root_cr3 } else { crate::smp::saved_cr_regs().1 };
     if trans_cr3 == 0 || trans_cr3 >= (1u64 << 32) { return false; }
@@ -1414,12 +1443,12 @@ fn s3_enter_and_resume() -> bool {
 
     // Returned from S3 waking vector: restore BSP CPU/MSRs/GsBase/GDT/IDT/LAPIC/IOAPIC.
     unsafe {
-        let (cr0, _, cr4, efer, xcr0) = crate::smp::saved_cr_regs();
-        use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+        let (cr0, _, _, efer, xcr0) = crate::smp::saved_cr_regs();
+        use x86_64::registers::control::{Cr0, Cr0Flags, Cr4};
         use x86_64::registers::model_specific::{Efer, EferFlags};
         if efer != 0 { Efer::write(EferFlags::from_bits_truncate(efer)); }
         if cr0 != 0 { Cr0::write(Cr0Flags::from_bits_truncate(cr0)); }
-        if cr4 != 0 { Cr4::write(Cr4Flags::from_bits_truncate(cr4)); }
+        Cr4::write(saved_cr4);
         if xcr0 != 0 {
             x86_64::registers::xcontrol::XCr0::write(x86_64::registers::xcontrol::XCr0Flags::from_bits_truncate(xcr0));
         }

@@ -239,9 +239,12 @@ impl<'a, D: Device> Fs<'a, D> {
         Ok(matches!(self.seek(Key { id: SPACE, kind: K_REF, off: 0 })?, Some(k) if k.id == SPACE && k.kind == K_REF))
     }
     /// One block map lets go of data blocks `start..start + len`: shared ones count down,
-    /// the rest are freed once the commit is on disk.
+    /// the rest are freed once the commit is on disk (or retained while a `WorldEpoch` is active).
     pub(crate) fn release_data(&mut self, start: u64, len: u64) -> Result<()> {
         if !self.shared {
+            if self.epoch_count > 0 {
+                return self.retain_blocks(start, len, 0);
+            }
             for b in start..start + len { self.release(b); }
             return Ok(());
         }
@@ -296,6 +299,8 @@ impl<'a, D: Device> Fs<'a, D> {
                         _ => false,
                     };
                     if !joined { self.put_ref(at, stop - at, 2)?; }
+                } else if self.epoch_count > 0 {
+                    self.retain_blocks(at, stop - at, 0)?;
                 } else {
                     for b in at..stop { self.release(b); }
                 }

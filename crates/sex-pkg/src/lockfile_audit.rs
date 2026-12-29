@@ -200,28 +200,71 @@ impl LicensePolicy {
         if trimmed.is_empty() {
             return self.allow_unlicensed;
         }
-        self.eval_expr(trimmed)
+        if !parens_balanced_within(trimmed, 16) {
+            return false;
+        }
+        self.eval_expr(trimmed, 0).unwrap_or(false)
     }
 
-    fn eval_expr(&self, expr: &str) -> bool {
+    fn eval_expr(&self, expr: &str, depth: usize) -> Option<bool> {
+        if depth > 16 {
+            return None;
+        }
         let expr = strip_outer_parens(expr.trim());
         if expr.is_empty() {
-            return false;
+            return None;
         }
 
         // Split on top-level `OR` or `/` first (lowest precedence).
+        // Evaluate ALL branches (no short-circuit) so malformed right-hand operands fail closed.
         if let Some(parts) = split_top_level_or(expr) {
-            return parts.into_iter().any(|part| self.eval_expr(part));
+            if parts.iter().any(|p| p.is_empty()) {
+                return None;
+            }
+            let mut any_ok = false;
+            for part in parts {
+                any_ok |= self.eval_expr(part, depth + 1)?;
+            }
+            return Some(any_ok);
         }
 
         // Split on top-level `AND` next.
         if let Some(parts) = split_top_level_and(expr) {
-            return parts.into_iter().all(|part| self.eval_expr(part));
+            if parts.iter().any(|p| p.is_empty()) {
+                return None;
+            }
+            let mut all_ok = true;
+            for part in parts {
+                all_ok &= self.eval_expr(part, depth + 1)?;
+            }
+            return Some(all_ok);
         }
 
         // Atomic SPDX identifier.
-        self.allowed.iter().any(|a| a.eq_ignore_ascii_case(expr))
+        Some(self.allowed.iter().any(|a| a.eq_ignore_ascii_case(expr)))
     }
+}
+
+fn parens_balanced_within(s: &str, max_depth: usize) -> bool {
+    let mut depth = 0usize;
+    for &b in s.as_bytes() {
+        match b {
+            b'(' => {
+                depth += 1;
+                if depth > max_depth {
+                    return false;
+                }
+            }
+            b')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
 fn strip_outer_parens(mut s: &str) -> &str {

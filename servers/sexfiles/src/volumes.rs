@@ -92,7 +92,7 @@ struct DeviceDisk { sectors: u64, op: u64 }
 impl sv::Disk for DeviceDisk {
     fn sectors(&self) -> u64 { self.sectors }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> sv::Result<()> {
-        let va = crate::vfs::diskfs_bridge_get_buf_va();
+        let va = crate::vfs::diskfs_bridge_buf_peek();
         let room = crate::vfs::diskfs_bridge_buf_len() as usize / sv::SECTOR * sv::SECTOR;
         if va == 0 || va == u64::MAX || room == 0 { return Err(sv::Error::Io); }
         if lba.checked_add((buf.len() / sv::SECTOR) as u64).is_none_or(|end| end > self.sectors) { return Err(sv::Error::Io); }
@@ -116,7 +116,7 @@ impl sv::Disk for SdCardDisk {
     fn sectors(&self) -> u64 { self.sectors }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> sv::Result<()> {
         use crate::backends::diskfs::DiskFs;
-        let va = crate::vfs::diskfs_bridge_get_buf_va();
+        let va = crate::vfs::diskfs_bridge_buf_peek();
         let room = crate::vfs::diskfs_bridge_buf_len() as usize / sv::SECTOR * sv::SECTOR;
         if va == 0 || va == u64::MAX || room == 0 { return Err(sv::Error::Io); }
         if lba.checked_add((buf.len() / sv::SECTOR) as u64).is_none_or(|end| end > self.sectors) { return Err(sv::Error::Io); }
@@ -135,13 +135,14 @@ impl sv::Disk for SdCardDisk {
     fn write(&mut self, lba: u64, buf: &[u8]) -> sv::Result<()> {
         use crate::backends::diskfs::DiskFs;
         if self.read_only { return Err(sv::Error::ReadOnly); }
-        let va = crate::vfs::diskfs_bridge_get_buf_va();
+        let va = crate::vfs::diskfs_bridge_buf_peek();
         let room = crate::vfs::diskfs_bridge_buf_len() as usize / sv::SECTOR * sv::SECTOR;
         if va == 0 || va == u64::MAX || room == 0 { return Err(sv::Error::Io); }
         if lba.checked_add((buf.len() / sv::SECTOR) as u64).is_none_or(|end| end > self.sectors) { return Err(sv::Error::Io); }
         let mut done = 0;
         while done < buf.len() {
             let n = (buf.len() - done).min(room);
+            crate::fs_service::held::clobbered(n as u64);
             let shared = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, n) };
             shared.copy_from_slice(&buf[done..done + n]);
             if DiskFs::diskfs_block_call(sex_pdx::BLOCK_SD_WRITE, lba * sv::SECTOR as u64 + done as u64, n as u64, sex_pdx::SLOT_BUF_LEND) != sex_pdx::BLOCK_OK {
