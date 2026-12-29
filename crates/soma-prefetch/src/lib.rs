@@ -127,7 +127,7 @@ impl Bucket {
 
     #[inline(always)]
     pub const fn is_empty(&self) -> bool {
-        self.conf1 == 0 && self.conf2 == 0
+        (self.conf1 | self.conf2) == 0
     }
 }
 
@@ -159,7 +159,7 @@ impl Prediction {
 
     #[inline(always)]
     pub fn as_slice(&self) -> &[u32] {
-        &self.extents[..self.count as usize]
+        &self.extents[..(self.count as usize).min(2)]
     }
 
     #[inline(always)]
@@ -218,19 +218,23 @@ const fn bucket_index_secondary(prev_extent: u32, primary: usize) -> usize {
 
 #[inline(always)]
 fn predict_from_bucket(b: &Bucket, min_conf: u8, backoff_level: u8) -> Prediction {
-    let mut out = Prediction::NONE;
-    if b.conf1 >= min_conf {
-        out.extents[0] = b.next1;
-        out.count = 1;
-        // Emit a secondary candidate only when strongly reinforced and distinct,
-        // preventing speculative 50% waste on rare one-off branches.
-        let sec_thr = min_conf.saturating_mul(2).max(4);
-        if b.conf2 >= sec_thr && b.next2 != b.next1 && backoff_level == 0 {
-            out.extents[1] = b.next2;
-            out.count = 2;
+    if b.conf1 < min_conf {
+        return Prediction::NONE;
+    }
+    // Emit a secondary candidate only when strongly reinforced and distinct,
+    // preventing speculative 50% waste on rare one-off branches.
+    let sec_thr = min_conf.saturating_mul(2).max(4);
+    if b.conf2 >= sec_thr && b.next2 != b.next1 && backoff_level == 0 {
+        Prediction {
+            extents: [b.next1, b.next2],
+            count: 2,
+        }
+    } else {
+        Prediction {
+            extents: [b.next1, 0],
+            count: 1,
         }
     }
-    out
 }
 
 #[inline(always)]
@@ -312,25 +316,6 @@ fn get_u16_le(buf: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([buf[offset], buf[offset + 1]])
 }
 
-#[inline(always)]
-fn put_u32_le(buf: &mut [u8], offset: usize, val: u32) {
-    let b = val.to_le_bytes();
-    buf[offset] = b[0];
-    buf[offset + 1] = b[1];
-    buf[offset + 2] = b[2];
-    buf[offset + 3] = b[3];
-}
-
-#[inline(always)]
-fn get_u32_le(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        buf[offset],
-        buf[offset + 1],
-        buf[offset + 2],
-        buf[offset + 3],
-    ])
-}
-
 impl PrefetchOracle4K {
     /// Creates an empty initialized 4 KiB oracle.
     pub const fn new() -> Self {
@@ -373,12 +358,12 @@ impl PrefetchOracle4K {
         }
         let i1 = bucket_index_primary(prev_extent);
         let b1 = &self.buckets[i1];
-        if !b1.is_empty() && b1.prev_key_tag == prev_extent {
+        if b1.prev_key_tag == prev_extent && !b1.is_empty() {
             return predict_from_bucket(b1, self.header.min_conf, self.header.backoff_level);
         }
         let i2 = bucket_index_secondary(prev_extent, i1);
         let b2 = &self.buckets[i2];
-        if !b2.is_empty() && b2.prev_key_tag == prev_extent {
+        if b2.prev_key_tag == prev_extent && !b2.is_empty() {
             return predict_from_bucket(b2, self.header.min_conf, self.header.backoff_level);
         }
         Prediction::NONE
@@ -401,15 +386,17 @@ impl PrefetchOracle4K {
         }
 
         let i1 = bucket_index_primary(prev_extent);
-        let i2 = bucket_index_secondary(prev_extent, i1);
         let thr = self.header.min_conf;
 
-        // 1. Existing exact match in primary or secondary bucket.
-        if !self.buckets[i1].is_empty() && self.buckets[i1].prev_key_tag == prev_extent {
+        // 1a. Hot path: existing exact match in primary bucket (avoids computing i2).
+        if self.buckets[i1].prev_key_tag == prev_extent && !self.buckets[i1].is_empty() {
             update_matched_bucket(&mut self.buckets[i1], actual_extent, thr);
             return;
         }
-        if !self.buckets[i2].is_empty() && self.buckets[i2].prev_key_tag == prev_extent {
+
+        // 1b. Compute secondary index only on primary miss.
+        let i2 = bucket_index_secondary(prev_extent, i1);
+        if self.buckets[i2].prev_key_tag == prev_extent && !self.buckets[i2].is_empty() {
             update_matched_bucket(&mut self.buckets[i2], actual_extent, thr);
             return;
         }
@@ -535,16 +522,14 @@ impl PrefetchOracle4K {
         put_u16_le(&mut out, 12, self.header.cooldown);
         put_u16_le(&mut out, 14, self.header.epoch);
 
-        let mut off = 16;
-        for b in &self.buckets {
-            put_u32_le(&mut out, off, b.prev_key_tag);
-            put_u32_le(&mut out, off + 4, b.next1);
-            put_u32_le(&mut out, off + 8, b.next2);
-            out[off + 12] = b.conf1;
-            out[off + 13] = b.conf2;
-            out[off + 14] = b.hits;
-            out[off + 15] = b.misses;
-            off += 16;
+        for (b, slot) in self.buckets.iter().zip(out[16..].chunks_exact_mut(16)) {
+            slot[0..4].copy_from_slice(&b.prev_key_tag.to_le_bytes());
+            slot[4..8].copy_from_slice(&b.next1.to_le_bytes());
+            slot[8..12].copy_from_slice(&b.next2.to_le_bytes());
+            slot[12] = b.conf1;
+            slot[13] = b.conf2;
+            slot[14] = b.hits;
+            slot[15] = b.misses;
         }
         out
     }
@@ -584,18 +569,16 @@ impl PrefetchOracle4K {
         };
 
         let mut buckets = [Bucket::empty(); NUM_BUCKETS];
-        let mut off = 16;
-        for b in &mut buckets {
+        for (b, slot) in buckets.iter_mut().zip(bytes[16..].chunks_exact(16)) {
             *b = Bucket {
-                prev_key_tag: get_u32_le(bytes, off),
-                next1: get_u32_le(bytes, off + 4),
-                next2: get_u32_le(bytes, off + 8),
-                conf1: bytes[off + 12],
-                conf2: bytes[off + 13],
-                hits: bytes[off + 14],
-                misses: bytes[off + 15],
+                prev_key_tag: u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]),
+                next1: u32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]),
+                next2: u32::from_le_bytes([slot[8], slot[9], slot[10], slot[11]]),
+                conf1: slot[12],
+                conf2: slot[13],
+                hits: slot[14],
+                misses: slot[15],
             };
-            off += 16;
         }
 
         Ok(Self { header, buckets })
@@ -950,5 +933,95 @@ pub mod synthetic {
             out.push(val);
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_buffer_ttl_wraparound_and_u32_max() {
+        let mut buf = PrefetchBuffer::new();
+        assert_eq!(buf.insert(u32::MAX), (1, 0));
+        // Duplicate insert must be ignored (no double issue or eviction).
+        assert_eq!(buf.insert(u32::MAX), (0, 0));
+        assert!(buf.contains(u32::MAX));
+
+        // Force age to u8::MAX to prove saturating_add prevents wraparound to 0.
+        buf.age[0] = u8::MAX;
+        assert_eq!(buf.tick_and_expire(), 1);
+        assert!(!buf.occupied[0]);
+        assert_eq!(buf.age[0], 0);
+        assert!(!buf.consume(u32::MAX));
+        assert_eq!(buf.remaining_unused(), 0);
+
+        // Normal TTL step progression: survives through SIM_PREFETCH_TTL_STEPS, expires on +1.
+        assert_eq!(buf.insert(0), (1, 0));
+        for _ in 0..SIM_PREFETCH_TTL_STEPS {
+            assert_eq!(buf.tick_and_expire(), 0);
+            assert!(buf.contains(0));
+        }
+        assert_eq!(buf.tick_and_expire(), 1);
+        assert!(!buf.contains(0));
+    }
+
+    #[test]
+    fn bucket_index_secondary_is_distinct_and_in_bounds() {
+        for k in [0u32, 1, 42, 0xA5A5_5A5A, u32::MAX - 1, u32::MAX] {
+            let i1 = bucket_index_primary(k);
+            let i2 = bucket_index_secondary(k, i1);
+            assert!(i1 < NUM_BUCKETS);
+            assert!(i2 < NUM_BUCKETS);
+            assert_ne!(i1, i2);
+        }
+        // Explicitly test collision fallback at primary == NUM_BUCKETS - 1.
+        let mut hit_last = false;
+        for k in 0..10_000u32 {
+            if bucket_index_primary(k) == NUM_BUCKETS - 1 {
+                let i2 = bucket_index_secondary(k, NUM_BUCKETS - 1);
+                assert!(i2 < NUM_BUCKETS);
+                assert_ne!(i2, NUM_BUCKETS - 1);
+                hit_last = true;
+                break;
+            }
+        }
+        assert!(hit_last);
+    }
+
+    #[test]
+    fn predict_from_bucket_matches_saturating_mul_for_all_u8_min_conf() {
+        let b = Bucket {
+            prev_key_tag: 7,
+            next1: 11,
+            next2: 13,
+            conf1: 255,
+            conf2: 255,
+            hits: 0,
+            misses: 0,
+        };
+        for mc in 0..=u8::MAX {
+            let got = predict_from_bucket(&b, mc, 0);
+            let sec_thr = mc.saturating_mul(2).max(4);
+            let expected_count = if b.conf1 >= mc {
+                if b.conf2 >= sec_thr {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
+            assert_eq!(got.count, expected_count, "mismatch at min_conf={mc}");
+        }
+    }
+
+    #[test]
+    fn prediction_as_slice_clamps_out_of_range_count() {
+        let p = Prediction {
+            extents: [11, 22],
+            count: 99,
+        };
+        assert_eq!(p.as_slice(), &[11, 22]);
     }
 }
