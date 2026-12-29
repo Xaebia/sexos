@@ -29,6 +29,7 @@ mod certificate_time;
 mod trust_policy;
 mod source_denial;
 mod web;
+mod gate_state;
 mod wifi;
 mod vpn;
 mod hw_trace;
@@ -544,6 +545,18 @@ pub extern "C" fn _start() -> ! {
     };
     // Intel Wi-Fi (stages W2-W3): power up and initialise the firmware beside the wired NIC.
     let mut wifi=wifi::Wifi::open(sex_pdx::get_ticks());
+    if wifi.is_none() {
+        gate_state::publish_wifi_state(
+            sex_pdx::wifi_status::State {
+                phase: sex_pdx::wifi_status::NONE,
+                networks: 0,
+                scans: 0,
+                channels: 0,
+            }
+            .word(),
+        );
+    }
+    gate_state::export();
     let mut usb_look=0u64;
     let mut pending_packet:Option<sex_net::Frame>=None;
     let mut transport:Option<sex_net::Engine<'static>>=None;
