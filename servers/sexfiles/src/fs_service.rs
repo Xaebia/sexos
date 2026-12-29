@@ -616,50 +616,27 @@ pub fn poll_cache_pressure() {
 /// passed) or drops it; a write over the kept sectors drops it too. sexfs checks every
 /// block's checksum after it is handed over, so a stale block is never served as good.
 pub(crate) mod held {
-    use super::BLOCK;
-    /// Device byte offset of buffer byte 0, bytes kept, the first byte still good, and
-    /// how far into them readers have taken.
-    static mut KEPT: (u64, u64, u64, u64) = (0, 0, 0, 0);
-    /// Long reads still to be refused after one would have replaced kept data that was
-    /// not half used.
-    static mut CONTENDED: u32 = 0;
-    pub fn keep(offset: u64, bytes: u64) { unsafe { KEPT = (offset, bytes, 0, 0); } }
+    use crate::held_window::HeldWindow;
+    static mut WINDOW: HeldWindow = HeldWindow::new();
+    #[inline]
+    fn window() -> &'static mut HeldWindow {
+        unsafe { &mut *core::ptr::addr_of_mut!(WINDOW) }
+    }
+    pub fn keep(offset: u64, bytes: u64) { window().keep(offset, bytes); }
     /// May a long read be kept now? Two sequential readers taking turns would each
     /// replace the other's 4 MiB after one request, so a read that would replace data
     /// not half used yet goes through the page cache, as do the next 64 long reads.
-    pub fn may_keep() -> bool {
-        unsafe {
-            if CONTENDED > 0 { CONTENDED -= 1; return false; }
-            let (_, len, good, used) = KEPT;
-            if len != 0 && used.max(good) < len / 2 { CONTENDED = 64; return false; }
-            true
-        }
+    pub fn may_keep() -> bool { window().may_keep() }
+    pub fn drop_all() { window().drop_all(); }
+    pub fn clobbered(bytes: u64) { window().clobbered(bytes); }
+    pub fn reserve_scratch(buf_len: u64, scratch_bytes: u64) {
+        window().reserve_scratch(buf_len, scratch_bytes);
     }
-    pub fn drop_all() { unsafe { KEPT = (0, 0, 0, 0); } }
-    pub fn clobbered(bytes: u64) {
-        unsafe {
-            let k = &mut *core::ptr::addr_of_mut!(KEPT);
-            k.2 = k.2.max(bytes.next_multiple_of(BLOCK as u64));
-            if k.2 >= k.1 { *k = (0, 0, 0, 0); }
-        }
-    }
-    pub fn written(offset: u64, bytes: u64) {
-        let (at, len, _, _) = unsafe { KEPT };
-        if len != 0 && offset < at + len && at < offset.saturating_add(bytes) { drop_all(); }
-    }
+    pub fn written(offset: u64, bytes: u64) { window().written(offset, bytes); }
     /// Where in the buffer `bytes` from device byte `offset` sit, when they are all kept.
-    pub fn find(offset: u64, bytes: u64) -> Option<usize> {
-        let (at, len, good, _) = unsafe { KEPT };
-        if len == 0 || offset < at + good || offset.checked_add(bytes)? > at + len { return None; }
-        Some((offset - at) as usize)
-    }
+    pub fn find(offset: u64, bytes: u64) -> Option<usize> { window().find(offset, bytes) }
     /// A reader took `bytes` at buffer offset `at`.
-    pub fn taken(at: usize, bytes: usize) {
-        unsafe {
-            let k = &mut *core::ptr::addr_of_mut!(KEPT);
-            k.3 = k.3.max((at + bytes) as u64);
-        }
-    }
+    pub fn taken(at: usize, bytes: usize) { window().taken(at, bytes); }
 }
 /// Direct reads (`w::READ_DIRECT`): the drive writes a file's blocks straight into the
 /// asking program's own memory. Files lends the program's buffer to SexDrive's IOMMU
@@ -852,7 +829,9 @@ pub(crate) mod direct {
     }
     fn send_runs(op: u64, runs: &[(u64, u64)], bytes: u64, device_address: u64) -> u64 {
         let Ok(buf) = super::Disk::buffer() else { return u64::MAX };
-        let Some(list) = buf.get_mut(..runs.len() * 16) else { return u64::MAX };
+        let list_bytes = (runs.len() as u64).saturating_mul(16);
+        let Some(list) = buf.get_mut(..runs.len().saturating_mul(16)) else { return u64::MAX };
+        super::held::clobbered(list_bytes);
         for (slot, (at, len)) in list.chunks_exact_mut(16).zip(runs) {
             slot[..8].copy_from_slice(&at.to_le_bytes());
             slot[8..].copy_from_slice(&len.to_le_bytes());

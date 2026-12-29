@@ -367,7 +367,6 @@ pub(crate) fn store_end_lba() -> Result<u64, u32> {
 fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], mut last: Option<LastImage>) -> Result<u32, u32> {
     let directory = read_directory(&mut last)?;
     let sectors = directory.len() / store::SECTOR;
-    let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
     let entry = store::find(directory, name).ok_or(store::NOT_FOUND)?;
     if entry.len == 0 || entry.len as usize > image.len() { return Err(store::TOO_LARGE); }
     if entry.lba < store::DIRECTORY_LBA + sectors as u64 { return Err(store::CORRUPT); }
@@ -398,6 +397,8 @@ fn try_load_from_disk_store(name: [u64; 2], remember: bool, image: &mut [u8], mu
     }
     // One command per shared-buffer run (up to 128 KiB), copied straight into the image:
     // a page at a time, a 26 MiB program cost 6,600 drive round trips.
+    let buf_va = crate::vfs::diskfs_bridge_get_buf_va();
+    if buf_va == 0 || buf_va == u64::MAX { return Err(store::IO); }
     let run = (crate::vfs::diskfs_bridge_buf_len() as usize & !(store::SECTOR - 1)).max(BLOCK_BYTES);
     let (mut lba, mut done) = (entry.lba, 0usize);
     while done < len {
