@@ -11,6 +11,7 @@ Runs existing in-house fast gates and simulates merging `--head` onto `--base`
   - `ports/mesa/check_wire.py` (Rust/C NVK & swapchain wire constant guard)
   - `scripts/x17/checks/pr-<N>.toml` (existence & TOML parse check when `--pr N`)
   - `scripts/check_tls_platform.py` (path-triggered when TLS/crypto files touched)
+  - `scripts/perf/enforce_x17_budgets.py` (path-triggered when x17 perf/report files touched)
   - `git merge-tree --write-tree` against `--base`
   - `git merge-tree --write-tree` against live `mergeQueue(branch: ...)` (`--mq`)
   - `scripts/ci/pr_overlap_radar.py` against changed files (`--overlap`)
@@ -43,6 +44,7 @@ from typing import Any
 DEFAULT_SLACK_WARN = 10
 SUBPROCESS_TIMEOUT_S = 30
 TLS_TIMEOUT_S = 75
+X17_BUDGET_TIMEOUT_S = 30.0
 OVERLAP_TIMEOUT_S = 30.0
 BENCH_TIMEOUT_S = 120
 GH_TIMEOUT_S = 15
@@ -67,6 +69,15 @@ TLS_TRIGGER_PATHS: tuple[str, ...] = (
     "sexos_build_spec.toml",
     "x86_64-sex.json",
     "scripts/check_tls_platform.py",
+)
+
+# Path triggers for `scripts/perf/enforce_x17_budgets.py` (directory prefixes end with `/`).
+X17_BUDGET_TRIGGER_PATHS: tuple[str, ...] = (
+    "docs/perf/x17/",
+    "scripts/perf/enforce_x17_budgets.py",
+    "scripts/x17/checks/mw5-n14-speed-race.toml",
+    "scripts/tests/test_enforce_x17_budgets.py",
+    "hw-reports/",
 )
 
 # Grounded in this repo's crate layout: CSS/DOM/layout live in crates/sex-html/,
@@ -1531,6 +1542,203 @@ def check_tls_platform(
     return _result("tls_platform", "PASS", start, summary, details)
 
 
+def check_x17_budgets(
+    repo_root: Path,
+    base_oid: str | None,
+    head_oid: str | None,
+    changed_paths: list[str] | None = None,
+    diff_err: str | None = None,
+    timeout: float = X17_BUDGET_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Run scripts/perf/enforce_x17_budgets.py and its unit tests when x17 perf paths change."""
+    start = _now_ms()
+    if changed_paths is None and diff_err is None:
+        if not base_oid or not head_oid:
+            return _result(
+                "x17_budgets",
+                "SKIPPED",
+                start,
+                "base or head commit unresolved",
+                {"matched_paths": [], "reason": "base or head commit unresolved"},
+            )
+        changed_paths, diff_err = _list_changed_files(repo_root, base_oid, head_oid)
+
+    if diff_err is not None or changed_paths is None:
+        return _result(
+            "x17_budgets",
+            "FAIL",
+            start,
+            diff_err or "git diff failed",
+            {"reason": "git diff failed"},
+        )
+
+    matched = matches_path_patterns(changed_paths, X17_BUDGET_TRIGGER_PATHS)
+    if not matched:
+        return _result(
+            "x17_budgets",
+            "SKIPPED",
+            start,
+            "no x17 budget/perf paths touched",
+            {"matched_paths": []},
+        )
+
+    required_files = (
+        ("script", "scripts/perf/enforce_x17_budgets.py"),
+        ("budgets", "docs/perf/x17/baseline_budgets.json"),
+        ("history", "docs/perf/x17/history.jsonl"),
+        ("test", "scripts/tests/test_enforce_x17_budgets.py"),
+    )
+    resolved: dict[str, Path] = {}
+    for label, rel in required_files:
+        path = repo_root / rel
+        if path.is_symlink() and not path.is_file():
+            return _result(
+                "x17_budgets",
+                "FAIL",
+                start,
+                f"broken x17_budgets {label} symlink: {rel}",
+                {label: rel, "matched_paths": matched, "reason": "broken symlink"},
+            )
+        if path.exists() and not path.is_file():
+            return _result(
+                "x17_budgets",
+                "FAIL",
+                start,
+                f"x17_budgets {label} is not a regular file: {rel}",
+                {label: rel, "matched_paths": matched, "reason": "not a file"},
+            )
+        if not path.exists():
+            return _result(
+                "x17_budgets",
+                "FAIL",
+                start,
+                f"missing x17_budgets {label}: {rel}",
+                {label: rel, "matched_paths": matched, "reason": f"missing {label}"},
+            )
+        resolved[label] = path
+
+    rc, out, err, run_err = _run(
+        [
+            sys.executable,
+            str(resolved["script"]),
+            "--budgets",
+            str(resolved["budgets"]),
+            "--history",
+            str(resolved["history"]),
+            "--json",
+        ],
+        repo_root,
+        timeout=timeout,
+    )
+    if run_err is not None:
+        return _result(
+            "x17_budgets",
+            "FAIL",
+            start,
+            f"exec error: {run_err}",
+            {"matched_paths": matched, "reason": "exec error", "error": run_err},
+        )
+
+    report: dict[str, Any] | None = None
+    json_err: str | None = None
+    if out.strip():
+        try:
+            loaded = _strict_json_loads(out)
+            if isinstance(loaded, dict):
+                report = loaded
+            else:
+                json_err = "malformed enforce_x17_budgets JSON: root must be an object"
+        except (json.JSONDecodeError, ValueError) as exc:
+            json_err = f"malformed enforce_x17_budgets JSON: {exc}"
+    else:
+        json_err = "empty output from enforce_x17_budgets.py"
+
+    details: dict[str, Any] = {
+        "script": "scripts/perf/enforce_x17_budgets.py",
+        "budgets": "docs/perf/x17/baseline_budgets.json",
+        "history": "docs/perf/x17/history.jsonl",
+        "test": "scripts/tests/test_enforce_x17_budgets.py",
+        "matched_paths": matched,
+        "returncode": rc,
+    }
+    if report is not None:
+        details["report"] = report
+
+    if json_err is not None:
+        detail = _tail(err) or _tail(out) or json_err
+        summary = f"exit {rc}: {detail}" if rc != 0 else json_err
+        details["reason"] = "x17 budget gate failed" if rc != 0 else "invalid json"
+        return _result("x17_budgets", "FAIL", start, summary, details)
+
+    assert report is not None
+    raw_status = report.get("status")
+    failures = report.get("failures")
+    forbid_hits = report.get("forbid_hits")
+    checked_count = report.get("checked_count")
+    passed_count = report.get("passed_count")
+    failed_count = report.get("failed_count")
+    missing_count = report.get("missing_count")
+
+    if (
+        not isinstance(raw_status, str)
+        or not isinstance(failures, list)
+        or not isinstance(forbid_hits, list)
+        or not isinstance(checked_count, int)
+        or isinstance(checked_count, bool)
+        or not isinstance(passed_count, int)
+        or isinstance(passed_count, bool)
+        or not isinstance(failed_count, int)
+        or isinstance(failed_count, bool)
+        or not isinstance(missing_count, int)
+        or isinstance(missing_count, bool)
+    ):
+        details["reason"] = "invalid json"
+        return _result(
+            "x17_budgets",
+            "FAIL",
+            start,
+            "malformed enforce_x17_budgets JSON: missing or invalid summary fields",
+            details,
+        )
+
+    if (
+        rc != 0
+        or raw_status != "PASS"
+        or checked_count <= 0
+        or failed_count != 0
+        or missing_count != 0
+        or forbid_hits
+        or failures
+    ):
+        if failures:
+            summary = f"{len(failures)} budget failure(s): " + "; ".join(str(x) for x in failures[:3])
+        elif checked_count <= 0:
+            summary = "x17 budget gate checked 0 metrics"
+        else:
+            summary = f"exit {rc}: {_tail(err) or _tail(out) or f'status={raw_status}'}"
+        details["reason"] = "x17 budget violated"
+        return _result("x17_budgets", "FAIL", start, summary, details)
+
+    test_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    trc, tout, terr, trun_err = _run(
+        [sys.executable, "-m", "unittest", "scripts/tests/test_enforce_x17_budgets.py"],
+        repo_root,
+        timeout=timeout,
+        env=test_env,
+    )
+    details["test_returncode"] = trc
+    if trun_err is not None:
+        details["reason"] = "test exec error"
+        return _result("x17_budgets", "FAIL", start, f"unittest exec error: {trun_err}", details)
+    if trc != 0:
+        detail = _tail(terr) or _tail(tout) or f"exit {trc}"
+        details["reason"] = "x17 budget tests failed"
+        return _result("x17_budgets", "FAIL", start, f"unittest failed: {detail}", details)
+
+    summary = f"{len(matched)} x17 perf path(s) touched; {passed_count} budget(s) + unittest passed"
+    return _result("x17_budgets", "PASS", start, summary, details)
+
+
 def check_overlap(
     repo_root: Path,
     base_ref: str,
@@ -2270,6 +2478,14 @@ def run_gates(
             changed_paths=changed_paths,
             diff_err=diff_err,
         )
+        f_x17_budgets = pool.submit(
+            check_x17_budgets,
+            repo_root,
+            base_oid,
+            head_oid,
+            changed_paths=changed_paths,
+            diff_err=diff_err,
+        )
         f_overlap = pool.submit(
             check_overlap,
             repo_root,
@@ -2293,6 +2509,7 @@ def run_gates(
             f_wire.result(),
             f_pr.result(),
             f_tls.result(),
+            f_x17_budgets.result(),
             base_res,
             f_mq.result(),
             f_overlap.result(),

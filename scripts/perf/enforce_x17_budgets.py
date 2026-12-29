@@ -32,6 +32,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BUDGETS = REPO_ROOT / "docs" / "perf" / "x17" / "baseline_budgets.json"
 
+PERF_MARKER_RE = re.compile(r"\b(?:score boot|sweep sched|sweep ipc)\b")
+
 FORBID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("score boot unknown", re.compile(r"score boot unknown\b")),
     ("score idle unknown", re.compile(r"score idle unknown\b")),
@@ -61,6 +63,11 @@ SWEEP_P50_LABELS: tuple[tuple[str, str], ...] = (
 
 class GateInputError(ValueError):
     """Raised when input files or budget definitions are unreadable or malformed."""
+
+
+def has_perf_markers(text: str) -> bool:
+    """Return True when text contains x17 perf command markers (score boot / sweep sched / sweep ipc)."""
+    return PERF_MARKER_RE.search(text) is not None
 
 
 def _is_valid_number(value: Any) -> bool:
