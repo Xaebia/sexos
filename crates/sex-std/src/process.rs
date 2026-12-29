@@ -283,11 +283,24 @@ pub fn spawn_with(program: &[u8], words: &[&[u8]], network: bool, windowed: bool
     let cookie = COOKIE_BASE + (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0x00FF_FFFF);
     // Every slot taken by children still running: wait for one, as for a program row.
     let slot = if piped {
+        let began = sex_pdx::get_ticks();
+        let mut round = 0u32;
         Some(loop {
             while let Some(e) = launch::poll_where(ours) { note(e); }
             release_ended();
-            if let Some(s) = slots::take() { break s; }
-            if !wait_for_room(cookie) { return Err(errno::EAGAIN); }
+            match slots::take_or_ending() {
+                Ok(s) => break s,
+                // Event::Done arrives before Files sees live_run == false; keep polling
+                // Ending slots instead of returning EAGAIN immediately when running() == 0.
+                Err(true) => {
+                    if sex_pdx::get_ticks().saturating_sub(began) > ROOM_WAIT_MS { return Err(errno::EAGAIN); }
+                    round += 1;
+                    pause(round);
+                }
+                Err(false) => {
+                    if !wait_for_room(cookie) { return Err(errno::EAGAIN); }
+                }
+            }
         })
     } else { None };
     // Known before Shell can answer, so any task that hears the answer records it.
@@ -468,13 +481,20 @@ mod slots {
     fn table() -> std::sync::MutexGuard<'static, [Slot; c::SLOTS]> { SLOTS.lock().unwrap_or_else(|e| e.into_inner()) }
     /// Gives slot `s` back to Files; false while its run still runs.
     fn release(s: usize) -> bool { sex_app::files::direct::relay::release_at(s) != Err(sex_pdx::fs::PENDING) }
-    /// A free slot, now taken; slots whose runs ended since are given back first.
-    pub fn take() -> Option<u8> {
+    /// A free slot, now taken; otherwise whether any slot is `Ending` (waiting on Files).
+    /// Releases `Ending` slots in the same lock so callers cannot miss the transition.
+    pub fn take_or_ending() -> Result<u8, bool> {
         let mut t = table();
-        for s in 0..c::SLOTS { if t[s] == Slot::Ending && release(s) { t[s] = Slot::Free; } }
-        let s = t.iter().position(|x| *x == Slot::Free)?;
-        t[s] = Slot::Held(0);
-        Some(s as u8)
+        let mut ending = false;
+        for s in 0..c::SLOTS {
+            if t[s] == Slot::Ending && release(s) { t[s] = Slot::Free; }
+            if t[s] == Slot::Ending { ending = true; }
+        }
+        if let Some(s) = t.iter().position(|x| *x == Slot::Free) {
+            t[s] = Slot::Held(0);
+            return Ok(s as u8);
+        }
+        Err(ending)
     }
     /// The run in `s` started: `holders` hold it.
     pub fn hold(s: u8, holders: u8) { table()[s as usize] = Slot::Held(holders); }
