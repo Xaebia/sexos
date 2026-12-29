@@ -60,9 +60,11 @@ unsafe extern "C" {
     pub fn sexos_web_view_title(view: *const sexos_web_view, out: *mut c_char, capacity: usize) -> usize;
     pub fn sexos_web_view_url(view: *const sexos_web_view, out: *mut c_char, capacity: usize) -> usize;
     pub fn sexos_web_view_paint(view: *mut sexos_web_view, pixels: *mut u8, width: c_int, height: c_int, stride: c_int) -> c_int;
+    pub fn sexos_web_view_paint_rect(view: *mut sexos_web_view, pixels: *mut u8, width: c_int, height: c_int, stride: c_int, dx: c_int, dy: c_int, dw: c_int, dh: c_int) -> c_int;
     pub fn sexos_web_view_mouse_move(view: *mut sexos_web_view, x: c_int, y: c_int, held: c_int, modifiers: c_int);
     pub fn sexos_web_view_mouse_button(view: *mut sexos_web_view, x: c_int, y: c_int, button: c_int, down: c_int, clicks: c_int, modifiers: c_int);
     pub fn sexos_web_view_wheel(view: *mut sexos_web_view, x: c_int, y: c_int, dx: f32, dy: f32, modifiers: c_int) -> c_int;
     pub fn sexos_web_view_key(view: *mut sexos_web_view, down: c_int, virtual_key: c_int, key: *const c_char, code: *const c_char, text: *const c_char, modifiers: c_int, repeat: c_int) -> c_int;
     pub fn sexos_web_view_set_focused(view: *mut sexos_web_view, focused: c_int);
+    pub fn sexos_web_view_set_visible(view: *mut sexos_web_view, visible: c_int);
 }
