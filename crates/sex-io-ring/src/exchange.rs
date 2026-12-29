@@ -5,9 +5,12 @@
 //! linear slab ownership for zero-copy cross-domain buffer transfers over [`crate::SqRing`] and
 //! [`crate::CqRing`]:
 //!
-//! - [`ExchangeHandle`]: Move-only (`!Copy`, `!Clone`) linear ownership capability. Calling
-//!   [`ExchangePool::transfer`] or [`ExchangePool::release`] consumes the handle by value,
-//!   making use-after-transfer and double-release impossible at compile time.
+//! - [`ExchangeHandle`]: Move-only (`!Copy`, `!Clone`, `#[must_use]`) linear ownership capability.
+//!   Calling [`ExchangePool::transfer`] or [`ExchangePool::release`] consumes the handle by value,
+//!   making use-after-transfer and double-release impossible at compile time. Fallible
+//!   [`ExchangePool::try_transfer`], [`ExchangePool::try_transfer_with_len`], and
+//!   [`ExchangePool::try_release`] return the unconsumed [`ExchangeHandle`] inside `Err((handle, err))`
+//!   so error paths never leak a slab slot.
 //! - [`ExchangePool`]: Fixed-capacity lock-free slab descriptor table (`const N: usize`) backed
 //!   by 64-byte cache-line-aligned [`ExchangeDescriptor`] slots and a 48-bit-tagged O(1)
 //!   lock-free freelist (eliminating ABA races without locks or heap allocation).
@@ -40,6 +43,12 @@ const FREE_NONE: u16 = u16::MAX;
 const STATE_FREE: u8 = 0;
 const STATE_OWNED: u8 = 1;
 const STATE_IN_TRANSIT: u8 = 2;
+/// Exclusive transitional lock state acquired via CAS before mutating any descriptor metadata,
+/// ensuring zero pre-CAS mutations on failure and zero post-publication mirror clobbering.
+const STATE_TRANSITIONING: u8 = 3;
+
+/// Runtime allocator for globally unique pool IDs (bit 63 set to stay disjoint from `with_slab`).
+static NEXT_RUNTIME_POOL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Lifecycle state of an [`ExchangeDescriptor`] slot.
 #[repr(u8)]
@@ -51,6 +60,8 @@ pub enum SlotState {
     Owned = STATE_OWNED,
     /// Slot was moved into an [`ExchangePacket`] awaiting [`ExchangePool::claim`].
     InTransit = STATE_IN_TRANSIT,
+    /// Slot is mid-transition inside `transfer` or `release` (metadata update in progress).
+    Transitioning = STATE_TRANSITIONING,
 }
 
 impl SlotState {
@@ -59,15 +70,23 @@ impl SlotState {
         match bits {
             STATE_OWNED => Self::Owned,
             STATE_IN_TRANSIT => Self::InTransit,
+            STATE_TRANSITIONING => Self::Transitioning,
             _ => Self::Free,
         }
     }
 }
 
-/// Errors returned by [`ExchangePool::claim`], [`ExchangePool::try_transfer`], or
-/// [`ExchangePool::try_release`].
+/// Errors returned by [`ExchangePool::claim`], [`ExchangePool::try_transfer`],
+/// [`ExchangePool::try_transfer_with_len`], or [`ExchangePool::try_release`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExchangeError {
+    /// Handle was minted by a different [`ExchangePool`] instance or slab region.
+    WrongPool {
+        /// Pool identifier of the target [`ExchangePool`].
+        expected: u64,
+        /// Pool identifier carried by the presented [`ExchangeHandle`].
+        actual: u64,
+    },
     /// Packet or handle references a slot index outside `0..N`.
     InvalidSlot,
     /// Slot is not in the [`SlotState::InTransit`] state (e.g. free or never transferred).
@@ -83,11 +102,11 @@ pub enum ExchangeError {
         /// Generation presented by the packet or handle.
         actual: u32,
     },
-    /// Caller domain does not match the authorized recipient/owner domain.
+    /// Caller domain or packet destination domain does not match the authorized domain.
     WrongDomain {
-        /// Authoritative domain recorded in the descriptor.
+        /// Authoritative domain expected by the pool or caller.
         expected: u16,
-        /// Domain presented by the caller or packet.
+        /// Mismatched domain presented by the caller or packet.
         actual: u16,
     },
     /// Packet PKU protection key does not match the descriptor's authorized key.
@@ -109,6 +128,10 @@ pub enum ExchangeError {
 impl fmt::Display for ExchangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::WrongPool { expected, actual } => write!(
+                f,
+                "exchange handle belongs to a different pool (expected pool_id {expected:#x}, got {actual:#x})"
+            ),
             Self::InvalidSlot => f.write_str("exchange slot index out of range"),
             Self::NotInTransit => f.write_str("exchange slot is not in transit"),
             Self::AlreadyClaimed => f.write_str("exchange packet was already claimed"),
@@ -130,6 +153,22 @@ impl fmt::Display for ExchangeError {
                 "exchange length mismatch (expected {expected}, got {actual})"
             ),
         }
+    }
+}
+
+/// Derives a deterministic non-zero `pool_id` (bit 63 cleared) from a concrete slab region.
+#[inline]
+const fn derive_slab_pool_id(base_phys_or_offset: u64, slot_stride: u32) -> u64 {
+    let mut z = base_phys_or_offset
+        .wrapping_add(((slot_stride as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let id = z & 0x7FFF_FFFF_FFFF_FFFF;
+    if id == 0 {
+        1
+    } else {
+        id
     }
 }
 
@@ -182,7 +221,9 @@ const fn unpack_freelist_tag(packed: u64) -> u64 {
 /// 64-byte cache-line-aligned descriptor for a single slot in an [`ExchangePool`].
 ///
 /// Every slot occupies its own hardware cache line so concurrent ownership transfers across
-/// independent slots never false-share.
+/// independent slots never false-share. All metadata fields are mutated only while the slot is
+/// exclusively held (pre-publication in `STATE_FREE` during `alloc` or in `STATE_TRANSITIONING`
+/// during `transfer`/`release`) and never written after publishing `ctrl`.
 #[repr(C, align(64))]
 pub struct ExchangeDescriptor {
     /// Authoritative lock-free state word packing `(generation: u32, domain: u16, pkey: u8, state: u2)`.
@@ -191,13 +232,13 @@ pub struct ExchangeDescriptor {
     phys_or_offset: AtomicU64,
     /// Active payload length in bytes.
     len: AtomicU32,
-    /// Monotonic generation counter mirror.
+    /// Monotonic generation counter mirror (updated strictly before publishing `ctrl`).
     generation: AtomicU32,
     /// Intrusive freelist next-slot index (`FREE_NONE` marks end of list).
     next_free: AtomicU16,
-    /// Current owning (or target in-transit) domain identifier.
-    pub owner_domain: AtomicU16,
-    /// Current PKU protection key (`0..=15` on x86-64).
+    /// Current owning (or target in-transit) domain identifier mirror (updated before publishing `ctrl`).
+    owner_domain: AtomicU16,
+    /// Current PKU protection key (`0..=15` on x86-64) mirror (updated before publishing `ctrl`).
     pkey: AtomicU8,
     /// Explicit padding to exact 64 bytes.
     _pad: [u8; 35],
@@ -271,8 +312,19 @@ impl ExchangeDescriptor {
 /// Rust's affine/move type system enforces single-owner transfer semantics at compile time:
 /// once moved into [`ExchangePool::transfer`] or [`ExchangePool::release`], the originating
 /// domain can never reference or double-transfer the handle again.
+///
+/// # Linear Drop Semantics (No Automatic Reclamation)
+///
+/// Because `ExchangeHandle` carries no borrow of its backing [`ExchangePool`] (allowing handles
+/// to be stored in domain structs and moved freely across threads), dropping an `ExchangeHandle`
+/// without consuming it via [`ExchangePool::transfer`], [`ExchangePool::try_transfer`],
+/// [`ExchangePool::release`], or [`ExchangePool::try_release`] **permanently leaks** its slab
+/// slot in the pool. Fallible methods return the unconsumed handle inside `Err((handle, err))`
+/// so callers can retry or release it cleanly without leaking.
+#[must_use = "dropping an ExchangeHandle without transfer() or release() permanently leaks its slab slot"]
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExchangeHandle {
+    pool_id: u64,
     slot: u16,
     owner_domain: u16,
     pkey: u8,
@@ -282,6 +334,12 @@ pub struct ExchangeHandle {
 }
 
 impl ExchangeHandle {
+    /// Identifier of the owning [`ExchangePool`].
+    #[inline]
+    pub const fn pool_id(&self) -> u64 {
+        self.pool_id
+    }
+
     /// Backing slot index inside the owning [`ExchangePool`].
     #[inline]
     pub const fn slot(&self) -> u16 {
@@ -453,6 +511,9 @@ impl ExchangePacket {
 /// lock-free freelist for recycled slots, with zero heap allocations and zero `unsafe`.
 #[repr(C, align(64))]
 pub struct ExchangePool<const N: usize = DEFAULT_EXCHANGE_SLOTS> {
+    /// Pool identity tag verified on every `try_transfer*` / `try_release` to prevent
+    /// cross-pool handle confusion.
+    pool_id: u64,
     /// Base physical address or shared-memory offset for slot 0.
     base_phys_or_offset: u64,
     /// Byte stride between consecutive slots (`slot_offset = base + slot * slot_stride`).
@@ -478,11 +539,23 @@ impl<const N: usize> ExchangePool<N> {
         );
     };
 
-    /// Creates a new empty lock-free exchange pool starting at offset `0` with `4 KiB` stride
-    /// and unrestricted descriptor `len` metadata. Suitable for `static` or PKU shared memory.
+    /// Creates a new empty lock-free exchange pool starting at offset `0` with `4 KiB` stride,
+    /// unrestricted descriptor `len` metadata, and default `pool_id = 0`.
+    ///
+    /// Suitable for a single `static` pool. When co-locating multiple independent pools in the
+    /// same address space, construct each pool with [`Self::with_slab`], [`Self::with_pool_id`],
+    /// [`Self::with_slab_and_id`], or [`Self::new_unique`] so cross-pool handle confusion is
+    /// deterministically rejected with [`ExchangeError::WrongPool`].
     pub const fn new() -> Self {
+        Self::with_pool_id(0)
+    }
+
+    /// Creates a new empty lock-free exchange pool with an explicit `pool_id`, `4 KiB` stride,
+    /// and unrestricted descriptor `len` metadata. Suitable for multiple `static` pools.
+    pub const fn with_pool_id(pool_id: u64) -> Self {
         let _ = Self::VALID_CAPACITY;
         Self {
+            pool_id,
             base_phys_or_offset: 0,
             slot_stride: DEFAULT_SLOT_STRIDE,
             max_slot_len: u32::MAX,
@@ -493,12 +566,32 @@ impl<const N: usize> ExchangePool<N> {
         }
     }
 
+    /// Creates a new empty lock-free exchange pool at runtime with a globally unique non-zero
+    /// `pool_id` allocated atomically (disjoint from `with_slab` IDs).
+    pub fn new_unique() -> Self {
+        let seq = NEXT_RUNTIME_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        let pool_id = (1u64 << 63) | (seq & 0x7FFF_FFFF_FFFF_FFFF);
+        Self::with_pool_id(pool_id)
+    }
+
     /// Creates a pool mapped onto a concrete slab region `[base_phys_or_offset .. base + N * slot_stride)`,
-    /// enforcing `len <= slot_stride` on every allocation and transfer.
+    /// enforcing `len <= slot_stride` on every allocation and transfer, and deriving a distinct
+    /// non-zero `pool_id` from `(base_phys_or_offset, slot_stride)`.
     pub const fn with_slab(base_phys_or_offset: u64, slot_stride: u32) -> Self {
+        let pool_id = derive_slab_pool_id(base_phys_or_offset, slot_stride);
+        Self::with_slab_and_id(pool_id, base_phys_or_offset, slot_stride)
+    }
+
+    /// Creates a concrete slab pool with an explicit caller-selected `pool_id`.
+    pub const fn with_slab_and_id(
+        pool_id: u64,
+        base_phys_or_offset: u64,
+        slot_stride: u32,
+    ) -> Self {
         let _ = Self::VALID_CAPACITY;
         assert!(slot_stride > 0, "ExchangePool slot_stride must be non-zero");
         Self {
+            pool_id,
             base_phys_or_offset,
             slot_stride,
             max_slot_len: slot_stride,
@@ -507,6 +600,12 @@ impl<const N: usize> ExchangePool<N> {
             live_count: CachePadded::new(AtomicU32::new(0)),
             slots: [const { ExchangeDescriptor::empty() }; N],
         }
+    }
+
+    /// Pool identity tag stamped on every [`ExchangeHandle`] allocated or claimed from this pool.
+    #[inline]
+    pub const fn pool_id(&self) -> u64 {
+        self.pool_id
     }
 
     /// Total fixed slot capacity `N`.
@@ -553,7 +652,7 @@ impl<const N: usize> ExchangePool<N> {
     }
 
     /// Allocates a free slot lock-free and returns an exclusively owned move-only
-    /// [`ExchangeHandle`] tagged with `(domain, pkey, len)`.
+    /// [`ExchangeHandle`] tagged with `(pool_id, domain, pkey, len)`.
     ///
     /// Returns `None` if all `N` slots are currently allocated or `len > max_slot_len`.
     pub fn alloc(&self, domain: u16, pkey: u8, len: u32) -> Option<ExchangeHandle> {
@@ -580,7 +679,7 @@ impl<const N: usize> ExchangePool<N> {
     ///
     /// # Panics
     /// Panics if `handle` does not belong to this [`ExchangePool`]. Use [`Self::try_transfer`]
-    /// for a fallible variant.
+    /// for a fallible variant that returns the unconsumed handle on error.
     #[inline]
     pub fn transfer(
         &self,
@@ -589,40 +688,59 @@ impl<const N: usize> ExchangePool<N> {
         to_pkey: u8,
     ) -> ExchangePacket {
         self.try_transfer(handle, to_domain, to_pkey)
-            .expect("ExchangeHandle must belong to this ExchangePool")
+            .unwrap_or_else(|(_h, err)| panic!("ExchangeHandle transfer failed: {err}"))
     }
 
-    /// Fallible version of [`Self::transfer`] that validates pool membership without panicking.
+    /// Fallible version of [`Self::transfer`] that validates pool membership without panicking
+    /// and returns `(handle, err)` untouched on any error so the slot is never leaked.
     #[inline]
     pub fn try_transfer(
         &self,
         handle: ExchangeHandle,
         to_domain: u16,
         to_pkey: u8,
-    ) -> Result<ExchangePacket, ExchangeError> {
+    ) -> Result<ExchangePacket, (ExchangeHandle, ExchangeError)> {
         let len = handle.len;
         self.try_transfer_with_len(handle, to_domain, to_pkey, len)
     }
 
     /// Consumes `handle` by move, updates the active payload length to `len`, and emits an
     /// in-transit [`ExchangePacket`] for `(to_domain, to_pkey)`.
+    ///
+    /// On any validation or CAS failure (such as [`ExchangeError::LengthMismatch`] or
+    /// [`ExchangeError::WrongPool`]), no descriptor field is mutated and the live unconsumed
+    /// `handle` is returned inside `Err((handle, err))` so the caller can retry or release it.
     pub fn try_transfer_with_len(
         &self,
         handle: ExchangeHandle,
         to_domain: u16,
         to_pkey: u8,
         len: u32,
-    ) -> Result<ExchangePacket, ExchangeError> {
+    ) -> Result<ExchangePacket, (ExchangeHandle, ExchangeError)> {
+        if handle.pool_id != self.pool_id {
+            let err = ExchangeError::WrongPool {
+                expected: self.pool_id,
+                actual: handle.pool_id,
+            };
+            return Err((handle, err));
+        }
+        let Some(desc) = self.slots.get(handle.slot as usize) else {
+            return Err((handle, ExchangeError::InvalidSlot));
+        };
+        if handle.phys_or_offset != self.slot_offset(handle.slot) {
+            let err = ExchangeError::WrongPool {
+                expected: self.pool_id,
+                actual: handle.pool_id,
+            };
+            return Err((handle, err));
+        }
         if len > self.max_slot_len {
-            return Err(ExchangeError::LengthMismatch {
+            let err = ExchangeError::LengthMismatch {
                 expected: self.max_slot_len,
                 actual: len,
-            });
+            };
+            return Err((handle, err));
         }
-        let desc = self
-            .slots
-            .get(handle.slot as usize)
-            .ok_or(ExchangeError::InvalidSlot)?;
 
         let expected = pack_ctrl(
             handle.generation,
@@ -630,26 +748,35 @@ impl<const N: usize> ExchangePool<N> {
             handle.pkey,
             STATE_OWNED,
         );
-        let cur = desc.ctrl.load(Ordering::Acquire);
-        if cur != expected {
-            return Err(classify_owned_mismatch(cur, &handle));
+        let transitioning = pack_ctrl(
+            handle.generation,
+            handle.owner_domain,
+            handle.pkey,
+            STATE_TRANSITIONING,
+        );
+
+        // Acquire exclusive STATE_TRANSITIONING ownership via CAS BEFORE mutating any
+        // descriptor field, guaranteeing zero pre-CAS mutation on failure and zero post-CAS
+        // mirror clobbering after STATE_IN_TRANSIT publication.
+        if let Err(obs) = desc.ctrl.compare_exchange(
+            expected,
+            transitioning,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            let err = classify_owned_mismatch(obs, &handle);
+            return Err((handle, err));
         }
 
-        // Write updated length before publishing `STATE_IN_TRANSIT` via AcqRel CAS so any
-        // subsequent `claim()` observing `STATE_IN_TRANSIT` with Acquire sees `len`.
-        desc.len.store(len, Ordering::Relaxed);
-
         let tx_gen = next_nonzero_gen(handle.generation);
-        let desired = pack_ctrl(tx_gen, to_domain, to_pkey, STATE_IN_TRANSIT);
+        desc.len.store(len, Ordering::Relaxed);
+        desc.owner_domain.store(to_domain, Ordering::Relaxed);
+        desc.pkey.store(to_pkey, Ordering::Relaxed);
+        desc.generation.store(tx_gen, Ordering::Relaxed);
 
-        desc.ctrl
-            .compare_exchange(expected, desired, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|obs| classify_owned_mismatch(obs, &handle))?;
-
-        // Update telemetry mirrors before returning the packet.
-        desc.owner_domain.store(to_domain, Ordering::Release);
-        desc.pkey.store(to_pkey, Ordering::Release);
-        desc.generation.store(tx_gen, Ordering::Release);
+        // Single Release publication: no further reads or writes to `desc` occur after this line.
+        let published = pack_ctrl(tx_gen, to_domain, to_pkey, STATE_IN_TRANSIT);
+        desc.ctrl.store(published, Ordering::Release);
 
         Ok(ExchangePacket {
             slot: handle.slot,
@@ -692,10 +819,16 @@ impl<const N: usize> ExchangePool<N> {
                 actual: packet.generation,
             });
         }
-        if cur_domain != expected_domain || packet.dst_domain != expected_domain {
+        if cur_domain != expected_domain {
             return Err(ExchangeError::WrongDomain {
                 expected: cur_domain,
                 actual: expected_domain,
+            });
+        }
+        if packet.dst_domain != expected_domain {
+            return Err(ExchangeError::WrongDomain {
+                expected: expected_domain,
+                actual: packet.dst_domain,
             });
         }
         if cur_pkey != packet.pkey {
@@ -724,6 +857,7 @@ impl<const N: usize> ExchangePool<N> {
             Ordering::Acquire,
         ) {
             Ok(_) => Ok(ExchangeHandle {
+                pool_id: self.pool_id,
                 slot: packet.slot,
                 owner_domain: expected_domain,
                 pkey: cur_pkey,
@@ -752,19 +886,38 @@ impl<const N: usize> ExchangePool<N> {
     ///
     /// # Panics
     /// Panics if `handle` does not belong to this [`ExchangePool`]. Use [`Self::try_release`]
-    /// for a fallible variant.
+    /// for a fallible variant that returns the unconsumed handle on error.
     #[inline]
     pub fn release(&self, handle: ExchangeHandle) {
         self.try_release(handle)
-            .expect("ExchangeHandle must belong to this ExchangePool");
+            .unwrap_or_else(|(_h, err)| panic!("ExchangeHandle release failed: {err}"));
     }
 
     /// Fallible version of [`Self::release`] that validates pool ownership before recycling.
-    pub fn try_release(&self, handle: ExchangeHandle) -> Result<(), ExchangeError> {
-        let desc = self
-            .slots
-            .get(handle.slot as usize)
-            .ok_or(ExchangeError::InvalidSlot)?;
+    ///
+    /// On any error (such as [`ExchangeError::WrongPool`]), no descriptor or freelist state is
+    /// modified and the unconsumed `handle` is returned inside `Err((handle, err))`.
+    pub fn try_release(
+        &self,
+        handle: ExchangeHandle,
+    ) -> Result<(), (ExchangeHandle, ExchangeError)> {
+        if handle.pool_id != self.pool_id {
+            let err = ExchangeError::WrongPool {
+                expected: self.pool_id,
+                actual: handle.pool_id,
+            };
+            return Err((handle, err));
+        }
+        let Some(desc) = self.slots.get(handle.slot as usize) else {
+            return Err((handle, ExchangeError::InvalidSlot));
+        };
+        if handle.phys_or_offset != self.slot_offset(handle.slot) {
+            let err = ExchangeError::WrongPool {
+                expected: self.pool_id,
+                actual: handle.pool_id,
+            };
+            return Err((handle, err));
+        }
 
         let expected = pack_ctrl(
             handle.generation,
@@ -772,18 +925,33 @@ impl<const N: usize> ExchangePool<N> {
             handle.pkey,
             STATE_OWNED,
         );
+        let transitioning = pack_ctrl(
+            handle.generation,
+            handle.owner_domain,
+            handle.pkey,
+            STATE_TRANSITIONING,
+        );
+
+        // Acquire exclusive STATE_TRANSITIONING lock via CAS before clearing any metadata.
+        if let Err(obs) = desc.ctrl.compare_exchange(
+            expected,
+            transitioning,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            let err = classify_owned_mismatch(obs, &handle);
+            return Err((handle, err));
+        }
+
         let next_gen = next_nonzero_gen(handle.generation);
-        let desired = pack_ctrl(next_gen, 0, 0, STATE_FREE);
-
-        desc.ctrl
-            .compare_exchange(expected, desired, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|obs| classify_owned_mismatch(obs, &handle))?;
-
-        // Reset mirrors while the slot is exclusively owned (not yet pushed to freelist).
         desc.len.store(0, Ordering::Relaxed);
         desc.owner_domain.store(0, Ordering::Relaxed);
         desc.pkey.store(0, Ordering::Relaxed);
         desc.generation.store(next_gen, Ordering::Relaxed);
+
+        // Publish STATE_FREE before making the slot visible in the lock-free freelist.
+        desc.ctrl
+            .store(pack_ctrl(next_gen, 0, 0, STATE_FREE), Ordering::Release);
 
         self.live_count.fetch_sub(1, Ordering::Release);
         self.push_freelist(handle.slot);
@@ -883,6 +1051,7 @@ impl<const N: usize> ExchangePool<N> {
         self.live_count.fetch_add(1, Ordering::Relaxed);
 
         ExchangeHandle {
+            pool_id: self.pool_id,
             slot,
             owner_domain: domain,
             pkey,
@@ -949,11 +1118,13 @@ mod tests {
         assert_eq!(pool.capacity(), 8);
         assert_eq!(pool.live_count(), 0);
         assert_eq!(pool.free_count(), 8);
+        assert_ne!(pool.pool_id(), 0);
 
         // Oversized allocation rejected when slab stride is bounded.
         assert!(pool.alloc(1, 2, 4097).is_none());
 
         let h = pool.alloc(1, 3, 1500).expect("alloc slot 0");
+        assert_eq!(h.pool_id(), pool.pool_id());
         assert_eq!(h.slot(), 0);
         assert_eq!(h.owner_domain(), 1);
         assert_eq!(h.pkey(), 3);
@@ -1002,6 +1173,21 @@ mod tests {
             })
         );
 
+        // Tampered packet.dst_domain reports distinct expected != actual diagnostic.
+        let mut bad_dst = pkt;
+        bad_dst.dst_domain = 77;
+        let err = pool.claim(bad_dst, 2).unwrap_err();
+        assert_eq!(
+            err,
+            ExchangeError::WrongDomain {
+                expected: 2,
+                actual: 77,
+            }
+        );
+        if let ExchangeError::WrongDomain { expected, actual } = err {
+            assert_ne!(expected, actual);
+        }
+
         // Tampered generation, pkey, length, and out-of-range slot all rejected.
         let mut forged = pkt;
         forged.generation = pkt.generation + 1;
@@ -1039,6 +1225,7 @@ mod tests {
 
         // Legitimate recipient claims packet -> exclusive ExchangeHandle.
         let claimed = pool.claim(pkt, 2).expect("authorized claim");
+        assert_eq!(claimed.pool_id(), pool.pool_id());
         assert_eq!(claimed.slot(), 0);
         assert_eq!(claimed.owner_domain(), 2);
         assert_eq!(claimed.pkey(), 7);
@@ -1064,6 +1251,130 @@ mod tests {
         assert_eq!(reused.slot(), 0);
         assert_eq!(reused.generation(), 4);
         pool.release(reused);
+    }
+
+    #[test]
+    fn fallible_transfer_error_returns_handle_without_leaking_slot() {
+        let pool: ExchangePool<4> = ExchangePool::with_slab(0x2000_0000, 4096);
+
+        // Case 1: try_transfer_with_len fails on oversized len, returns handle intact,
+        // and caller retries with a valid length without losing ownership.
+        let h = pool.alloc(1, 2, 1024).expect("alloc slot");
+        let (returned_h, err) = pool
+            .try_transfer_with_len(h, 2, 5, 4097)
+            .expect_err("oversized transfer must fail");
+        assert_eq!(
+            err,
+            ExchangeError::LengthMismatch {
+                expected: 4096,
+                actual: 4097,
+            }
+        );
+        // Descriptor length and state must remain completely unmutated.
+        let d0 = pool.slot_descriptor(returned_h.slot()).unwrap();
+        assert_eq!(d0.state(), SlotState::Owned);
+        assert_eq!(d0.len(), 1024);
+        assert_eq!(pool.live_count(), 1);
+
+        let pkt = pool
+            .try_transfer_with_len(returned_h, 2, 5, 2048)
+            .expect("retry with valid len succeeds");
+        assert_eq!(pkt.len, 2048);
+        let claimed = pool.claim(pkt, 2).expect("claim retried packet");
+        assert_eq!(claimed.len(), 2048);
+        pool.release(claimed);
+        assert_eq!(pool.live_count(), 0);
+        assert_eq!(pool.free_count(), 4);
+
+        // Case 2: try_transfer_with_len fails and caller chooses try_release to reclaim slot.
+        let h2 = pool.alloc(3, 1, 512).expect("alloc slot");
+        let (returned_h2, err2) = pool
+            .try_transfer_with_len(h2, 4, 2, 8192)
+            .expect_err("oversized transfer must fail");
+        assert_eq!(
+            err2,
+            ExchangeError::LengthMismatch {
+                expected: 4096,
+                actual: 8192,
+            }
+        );
+        pool.try_release(returned_h2)
+            .expect("releasing returned handle reclaims slot");
+        assert_eq!(pool.live_count(), 0);
+        assert_eq!(pool.free_count(), 4);
+    }
+
+    #[test]
+    fn cross_pool_handle_rejected_without_corrupting_either_pool() {
+        // Two pools with identical slot indices, domains, pkeys, lengths, and generations
+        // at distinct slab regions (distinct derived pool_ids and base offsets).
+        let pool_a: ExchangePool<4> = ExchangePool::with_slab(0x3000_0000, 4096);
+        let pool_b: ExchangePool<4> = ExchangePool::with_slab(0x4000_0000, 4096);
+        assert_ne!(pool_a.pool_id(), pool_b.pool_id());
+
+        let ha = pool_a.alloc(1, 2, 512).expect("alloc in pool_a");
+        let hb = pool_b.alloc(1, 2, 512).expect("alloc in pool_b");
+        assert_eq!(ha.slot(), hb.slot());
+        assert_eq!(ha.generation(), hb.generation());
+
+        // Attempting to transfer ha on pool_b fails with WrongPool, returns ha intact,
+        // and leaves pool_b's slot 0 completely untouched.
+        let (ha, err_tx) = pool_b
+            .try_transfer_with_len(ha, 9, 3, 128)
+            .expect_err("cross-pool transfer must fail");
+        assert_eq!(
+            err_tx,
+            ExchangeError::WrongPool {
+                expected: pool_b.pool_id(),
+                actual: pool_a.pool_id(),
+            }
+        );
+        let db0 = pool_b.slot_descriptor(0).unwrap();
+        assert_eq!(db0.state(), SlotState::Owned);
+        assert_eq!(db0.owner_domain(), 1);
+        assert_eq!(db0.len(), 512);
+
+        // Attempting to release ha on pool_b fails with WrongPool, returns ha intact,
+        // and does not free pool_b's slot 0.
+        let (ha, err_rel) = pool_b
+            .try_release(ha)
+            .expect_err("cross-pool release must fail");
+        assert_eq!(
+            err_rel,
+            ExchangeError::WrongPool {
+                expected: pool_b.pool_id(),
+                actual: pool_a.pool_id(),
+            }
+        );
+        assert_eq!(db0.state(), SlotState::Owned);
+        assert_eq!(pool_b.live_count(), 1);
+        assert_eq!(pool_a.live_count(), 1);
+
+        // Both handles remain cleanly releasable on their true owning pools.
+        pool_a.try_release(ha).expect("release ha on pool_a");
+        pool_b.try_release(hb).expect("release hb on pool_b");
+        assert_eq!(pool_a.live_count(), 0);
+        assert_eq!(pool_a.free_count(), 4);
+        assert_eq!(pool_b.live_count(), 0);
+        assert_eq!(pool_b.free_count(), 4);
+
+        // Runtime `new_unique()` pools also isolate identical slot/offset layouts.
+        let uniq_a: ExchangePool<4> = ExchangePool::new_unique();
+        let uniq_b: ExchangePool<4> = ExchangePool::new_unique();
+        assert_ne!(uniq_a.pool_id(), uniq_b.pool_id());
+        let hu = uniq_a.alloc(1, 0, 64).expect("alloc uniq_a");
+        let (hu, err_u) = uniq_b
+            .try_release(hu)
+            .expect_err("cross-pool unique release must fail");
+        assert_eq!(
+            err_u,
+            ExchangeError::WrongPool {
+                expected: uniq_b.pool_id(),
+                actual: uniq_a.pool_id(),
+            }
+        );
+        uniq_a.release(hu);
+        assert_eq!(uniq_a.live_count(), 0);
     }
 
     #[test]
