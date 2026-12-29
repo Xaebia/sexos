@@ -528,9 +528,11 @@ pub fn init_display_frames(display: u32, gpu: u32, layout: sex_pdx::display_fram
     for offset in (0..layout.total_bytes()).step_by(4096) {
         let address = virtual_base.checked_add(offset).expect("BOOT_DISPLAY_FRAME_ADDRESS");
         assert_leaf_pte(address, pd.pku_key, 7, "BOOT_DISPLAY_FRAME_PERMISSIONS");
-        for word in 0..512 {
-            assert_eq!(unsafe { core::ptr::read_volatile((address + word * 8) as *const u64) }, 0, "BOOT_DISPLAY_FRAME_NOT_ZERO");
-        }
+        crate::smap::user(|| {
+            for word in 0..512 {
+                assert_eq!(unsafe { core::ptr::read_volatile((address + word * 8) as *const u64) }, 0, "BOOT_DISPLAY_FRAME_NOT_ZERO");
+            }
+        });
     }
     crate::serial_println!("[boot.display.frames] pd={} task={} slot={} region={} width={} height={} pitch={} frame_bytes={} span_bytes={} total_bytes={} reserved_bytes={} buffers=2 pkey={} private=1 zero=1 readback=1 sealed_later=1 runtime_mint=0",
         display, task, SLOT, REGION_ID, layout.width(), layout.height(), layout.pitch(),
