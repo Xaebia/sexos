@@ -556,15 +556,31 @@ fn zero_alloc_and_lock_free_concurrent_gate_execution() {
 fn kernel_revoke_pd_dekker_model_and_restart_lifecycle() {
     let _g = TEST_LOCK.lock().unwrap();
 
-    // Direct model of `kernel/src/gate.rs` lock-free mirror + Dekker `bind` / `revoke_pd`:
-    // proves zero dead-incarnation stubs survive teardown/GaveUp/restart races.
-    const SLOTS: usize = 16;
+    // Direct model of `kernel/src/gate.rs` 3-state matrix byte + lock-free mirror +
+    // immutable dead-stub slot reuse + Dekker `bind` / `revoke_pd`.
+    const MATRIX_UNSET: u8 = 0;
+    const MATRIX_ACTIVE: u8 = 1;
+    const MATRIX_REVOKED: u8 = 2;
+    const SLOTS: usize = 4;
+
+    #[derive(Clone, Copy)]
+    struct BoundSlot {
+        object: u32,
+        generation: u32,
+        caller: u32,
+        callee: u32,
+        entry: u64,
+    }
+
     struct KernelGateModel {
         on: AtomicBool,
         stub_count: AtomicUsize,
         stub_callee: [AtomicU32; SLOTS],
         matrix: [AtomicU8; SLOTS + 1],
         live_gen: [AtomicU32; 8],
+        stubs: Mutex<Vec<BoundSlot>>,
+        stub_builds: AtomicUsize,
+        active_writes: AtomicUsize,
     }
 
     impl KernelGateModel {
@@ -573,28 +589,109 @@ fn kernel_revoke_pd_dekker_model_and_restart_lifecycle() {
                 on: AtomicBool::new(false),
                 stub_count: AtomicUsize::new(0),
                 stub_callee: [const { AtomicU32::new(0) }; SLOTS],
-                matrix: [const { AtomicU8::new(0) }; SLOTS + 1],
+                matrix: [const { AtomicU8::new(MATRIX_UNSET) }; SLOTS + 1],
                 live_gen: [const { AtomicU32::new(1) }; 8],
+                stubs: Mutex::new(Vec::new()),
+                stub_builds: AtomicUsize::new(0),
+                active_writes: AtomicUsize::new(0),
             }
         }
 
-        fn live(&self, pd: u32, generation: u32) -> bool {
-            self.live_gen[pd as usize].load(Ordering::Acquire) == generation
+        fn live(&self, object: u32, generation: u32) -> bool {
+            self.live_gen[object as usize].load(Ordering::Acquire) == generation
         }
 
-        fn bind_stub(&self, idx: usize, callee_pd: u32, generation: u32) -> Result<usize, u64> {
-            self.stub_callee[idx].store(callee_pd, Ordering::Release);
-            let next = idx + 1;
-            self.stub_count.fetch_max(next, Ordering::Release);
+        fn activate_matrix(&self, id: usize) -> Result<u8, u8> {
+            let res = self.matrix[id].compare_exchange(
+                MATRIX_UNSET,
+                MATRIX_ACTIVE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            if res.is_ok() {
+                self.active_writes.fetch_add(1, Ordering::Relaxed);
+            }
+            res
+        }
+
+        fn bind_slot(
+            &self,
+            caller_pd: u32,
+            callee_pd: u32,
+            generation: u32,
+            entry: u64,
+            before_activate: impl FnOnce(usize),
+        ) -> Result<usize, u64> {
+            let mut stubs = self.stubs.lock().unwrap();
+            let exact = stubs.iter().position(|b| {
+                b.object == callee_pd && b.generation == generation && b.caller == caller_pd
+            });
+            let reuse = exact.is_none().then(|| {
+                stubs.iter().position(|b| {
+                    !self.live(b.object, b.generation)
+                        && b.caller == caller_pd
+                        && b.callee == callee_pd
+                        && b.entry == entry
+                })
+            }).flatten();
+            if exact.is_none() && reuse.is_none() && stubs.len() >= SLOTS {
+                return Err(caller::E_FULL);
+            }
+            let (id, reused) = match (exact, reuse) {
+                (Some(i), _) => (i + 1, false),
+                (None, Some(i)) => {
+                    if !self.live(callee_pd, generation) {
+                        return Err(caller::E_CLOSED);
+                    }
+                    let id = i + 1;
+                    stubs[i] = BoundSlot {
+                        object: callee_pd,
+                        generation,
+                        caller: caller_pd,
+                        callee: callee_pd,
+                        entry,
+                    };
+                    self.stub_callee[i].store(callee_pd, Ordering::Release);
+                    (id, true)
+                }
+                (None, None) => {
+                    let id = stubs.len() + 1;
+                    self.stub_builds.fetch_add(1, Ordering::Relaxed);
+                    stubs.push(BoundSlot {
+                        object: callee_pd,
+                        generation,
+                        caller: caller_pd,
+                        callee: callee_pd,
+                        entry,
+                    });
+                    self.stub_callee[id - 1].store(callee_pd, Ordering::Release);
+                    self.stub_count.store(stubs.len(), Ordering::Release);
+                    (id, false)
+                }
+            };
             self.on.store(true, Ordering::Release);
-            let id = idx + 1;
-            self.matrix[id].store(1, Ordering::SeqCst);
+            if reused {
+                self.matrix[id].store(MATRIX_UNSET, Ordering::SeqCst);
+            }
+            before_activate(id);
             std::sync::atomic::fence(Ordering::SeqCst);
             if !self.live(callee_pd, generation) {
-                self.matrix[id].store(0, Ordering::SeqCst);
+                self.matrix[id].store(MATRIX_REVOKED, Ordering::SeqCst);
+                return Err(caller::E_CLOSED);
+            }
+            if self.activate_matrix(id) == Err(MATRIX_REVOKED) {
+                return Err(caller::E_CLOSED);
+            }
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if !self.live(callee_pd, generation) {
+                self.matrix[id].store(MATRIX_REVOKED, Ordering::SeqCst);
                 return Err(caller::E_CLOSED);
             }
             Ok(id)
+        }
+
+        fn bind_stub(&self, caller_pd: u32, callee_pd: u32, generation: u32, entry: u64) -> Result<usize, u64> {
+            self.bind_slot(caller_pd, callee_pd, generation, entry, |_| {})
         }
 
         fn end_incarnation_and_revoke(&self, pd: u32) {
@@ -606,48 +703,121 @@ fn kernel_revoke_pd_dekker_model_and_restart_lifecycle() {
             let n = self.stub_count.load(Ordering::Acquire).min(SLOTS);
             for i in 0..n {
                 if self.stub_callee[i].load(Ordering::Acquire) == pd {
-                    self.matrix[i + 1].store(0, Ordering::SeqCst);
+                    self.matrix[i + 1].store(MATRIX_REVOKED, Ordering::SeqCst);
                 }
             }
         }
     }
 
-    // 1. GaveUp / restart isolation: revoking PD 2 (sexdrive) zeroes PD 2's stubs without
-    // touching PD 5 (sexdisplay), and a restarted incarnation (gen 2) rebinds cleanly.
+    // 1. GaveUp / restart isolation: revoking PD 2 (sexdrive) marks PD 2's stubs MATRIX_REVOKED (2)
+    // without touching PD 5 (sexdisplay), and a restarted incarnation (gen 2) reuses slot 1 in place.
     let m = KernelGateModel::new();
-    let s_drive_v1 = m.bind_stub(0, 2, 1).unwrap();
-    let s_disp = m.bind_stub(1, 5, 1).unwrap();
-    assert_eq!(m.matrix[s_drive_v1].load(Ordering::SeqCst), 1);
-    assert_eq!(m.matrix[s_disp].load(Ordering::SeqCst), 1);
+    let s_drive_v1 = m.bind_stub(1, 2, 1, 0x4000_1000).unwrap();
+    let s_disp = m.bind_stub(1, 5, 1, 0x4000_2000).unwrap();
+    assert_eq!(s_drive_v1, 1);
+    assert_eq!(s_disp, 2);
+    assert_eq!(m.matrix[s_drive_v1].load(Ordering::SeqCst), MATRIX_ACTIVE);
+    assert_eq!(m.matrix[s_disp].load(Ordering::SeqCst), MATRIX_ACTIVE);
+    assert_eq!(m.stub_builds.load(Ordering::Relaxed), 2);
+
+    // Hot re-bind of an already-active live slot keeps MATRIX_ACTIVE without rewriting 0 or 1.
+    let writes_before = m.active_writes.load(Ordering::Relaxed);
+    assert_eq!(m.bind_stub(1, 2, 1, 0x4000_1000).unwrap(), s_drive_v1);
+    assert_eq!(m.active_writes.load(Ordering::Relaxed), writes_before);
 
     m.end_incarnation_and_revoke(2);
     assert_eq!(
         m.matrix[s_drive_v1].load(Ordering::SeqCst),
+        MATRIX_REVOKED,
+        "PD 2 stub must be MATRIX_REVOKED immediately on teardown/GaveUp"
+    );
+    assert_eq!(
+        m.matrix[s_drive_v1].load(Ordering::SeqCst) & 1,
         0,
-        "PD 2 stub must be revoked immediately on teardown/GaveUp"
+        "Ring-3 stub bit-0 check must deny MATRIX_REVOKED"
     );
     assert_eq!(
         m.matrix[s_disp].load(Ordering::SeqCst),
-        1,
+        MATRIX_ACTIVE,
         "unrelated PD 5 stub must remain active"
     );
-    // Stale generation 1 bind is rejected.
-    assert_eq!(m.bind_stub(2, 2, 1), Err(caller::E_CLOSED));
-    assert_eq!(m.matrix[3].load(Ordering::SeqCst), 0);
-    // Restarted PD 2 (generation 2) binds a fresh stub cleanly.
-    let s_drive_v2 = m.bind_stub(3, 2, 2).unwrap();
-    assert_eq!(m.matrix[s_drive_v2].load(Ordering::SeqCst), 1);
+    // Exact re-bind of a live-looking slot already marked MATRIX_REVOKED fails closed with zero flash.
+    let m_rev = KernelGateModel::new();
+    assert_eq!(m_rev.bind_stub(1, 2, 1, 0x4000_1000).unwrap(), 1);
+    m_rev.matrix[1].store(MATRIX_REVOKED, Ordering::SeqCst);
+    let rev_writes = m_rev.active_writes.load(Ordering::Relaxed);
+    assert_eq!(m_rev.bind_stub(1, 2, 1, 0x4000_1000), Err(caller::E_CLOSED));
+    assert_eq!(m_rev.matrix[1].load(Ordering::SeqCst), MATRIX_REVOKED);
+    assert_eq!(m_rev.active_writes.load(Ordering::Relaxed), rev_writes);
 
-    // 2. Concurrent Dekker race stress (2,000 rounds): bind(gen) racing end_incarnation+revoke_pd.
-    // After every round finishes, a dead incarnation's matrix entry MUST be 0.
+    // Fresh bind racing revoke_pd between STUB_CALLEE publish and CAS(0 -> 1): zero transient `1`.
+    let m_fresh = KernelGateModel::new();
+    let res = m_fresh.bind_slot(1, 2, 1, 0x4000_1000, |_| {
+        m_fresh.end_incarnation_and_revoke(2);
+    });
+    assert_eq!(res, Err(caller::E_CLOSED));
+    assert_eq!(m_fresh.matrix[1].load(Ordering::SeqCst), MATRIX_REVOKED);
+    assert_eq!(m_fresh.active_writes.load(Ordering::Relaxed), 0);
+
+    // Stale generation 1 bind is rejected without flashing `1`.
+    assert_eq!(m.bind_stub(1, 2, 1, 0x4000_1000), Err(caller::E_CLOSED));
+    assert_eq!(m.matrix[s_drive_v1].load(Ordering::SeqCst), MATRIX_REVOKED);
+    assert_eq!(m.stub_builds.load(Ordering::Relaxed), 2);
+
+    // Restarted PD 2 (generation 2) with identical entry reuses slot 1 without rebuilding stub code.
+    let s_drive_v2 = m.bind_stub(1, 2, 2, 0x4000_1000).unwrap();
+    assert_eq!(s_drive_v2, s_drive_v1);
+    assert_eq!(m.matrix[s_drive_v2].load(Ordering::SeqCst), MATRIX_ACTIVE);
+    assert_eq!(m.stub_builds.load(Ordering::Relaxed), 2);
+
+    // Dead-slot reuse racing teardown right after `set_matrix(0)` catches `!live` before CAS(0 -> 1).
+    m.end_incarnation_and_revoke(2);
+    let reuse_writes = m.active_writes.load(Ordering::Relaxed);
+    let res = m.bind_slot(1, 2, 3, 0x4000_1000, |_| {
+        m.end_incarnation_and_revoke(2);
+    });
+    assert_eq!(res, Err(caller::E_CLOSED));
+    assert_eq!(m.matrix[s_drive_v1].load(Ordering::SeqCst), MATRIX_REVOKED);
+    assert_eq!(m.active_writes.load(Ordering::Relaxed), reuse_writes);
+
+    // Different entry MUST allocate a fresh stub slot (stub machine code bakes ENTRY rel32).
+    let s_drive_other = m.bind_stub(1, 2, 4, 0x4000_3000).unwrap();
+    assert_eq!(s_drive_other, 3);
+    assert_eq!(m.stub_builds.load(Ordering::Relaxed), 3);
+
+    // 2. 2,000 service restarts reuse a single stub slot without hitting SLOTS (MAX_STUBS) E_FULL.
+    let m_restart = KernelGateModel::new();
+    let first = m_restart.bind_stub(1, 2, 1, 0x4000_1000).unwrap();
+    assert_eq!(first, 1);
+    for generation in 2..=2_001u32 {
+        m_restart.end_incarnation_and_revoke(2);
+        assert_eq!(m_restart.matrix[first].load(Ordering::SeqCst), MATRIX_REVOKED);
+        let reused = m_restart
+            .bind_stub(1, 2, generation, 0x4000_1000)
+            .expect("dead-slot reuse must prevent E_FULL across 2,000 restarts");
+        assert_eq!(reused, first);
+        assert_eq!(m_restart.matrix[reused].load(Ordering::SeqCst), MATRIX_ACTIVE);
+    }
+    assert_eq!(m_restart.stubs.lock().unwrap().len(), 1);
+    assert_eq!(m_restart.stub_builds.load(Ordering::Relaxed), 1);
+
+    // 3. Concurrent Dekker race stress (2,000 rounds): fresh bind + dead-slot reuse vs revoke_pd.
+    // After every round finishes, a dead incarnation's matrix entry MUST be MATRIX_REVOKED (2).
     for round in 0..2_000u32 {
         let model = Arc::new(KernelGateModel::new());
-        let generation = 1;
+        let generation = if round & 1 == 0 {
+            1
+        } else {
+            // Prime and kill gen 1 so odd rounds stress dead-slot reuse under concurrent revoke_pd.
+            assert_eq!(model.bind_stub(1, 2, 1, 0x4000_1000).unwrap(), 1);
+            model.end_incarnation_and_revoke(2);
+            2
+        };
         let m_bind = Arc::clone(&model);
         let m_revoke = Arc::clone(&model);
-        let t_bind = std::thread::spawn(move || m_bind.bind_stub(0, 2, generation));
+        let t_bind = std::thread::spawn(move || m_bind.bind_stub(1, 2, generation, 0x4000_1000));
         let t_revoke = std::thread::spawn(move || {
-            if round & 1 == 0 {
+            if round & 2 == 0 {
                 std::thread::yield_now();
             }
             m_revoke.end_incarnation_and_revoke(2);
@@ -656,7 +826,7 @@ fn kernel_revoke_pd_dekker_model_and_restart_lifecycle() {
         t_revoke.join().unwrap();
         assert_eq!(
             model.matrix[1].load(Ordering::SeqCst),
-            0,
+            MATRIX_REVOKED,
             "Dekker race leaked live stub for dead incarnation on round {round}"
         );
     }
@@ -710,9 +880,19 @@ fn gate_callee_and_kernel_revocation_source_invariants() {
     let diskfs = include_str!("../servers/sexfiles/src/backends/diskfs.rs");
     assert!(diskfs.contains("crate::gate_meta::try_query(opcode)"));
 
-    // 3. Kernel lock-free timer-IRQ-safe `revoke_pd` + Dekker wiring audit.
+    // 3. Kernel lock-free timer-IRQ-safe `revoke_pd` + 3-state CAS + dead-slot reuse audit.
     let kernel_gate = include_str!("../kernel/src/gate.rs");
+    assert!(kernel_gate.contains("const MATRIX_UNSET: u8 = 0;"));
+    assert!(kernel_gate.contains("const MATRIX_ACTIVE: u8 = 1;"));
+    assert!(kernel_gate.contains("const MATRIX_REVOKED: u8 = 2;"));
     assert!(kernel_gate.contains("AtomicU8::from_ptr"));
+    assert!(kernel_gate.contains(
+        "compare_exchange(MATRIX_UNSET, MATRIX_ACTIVE, Ordering::SeqCst, Ordering::SeqCst)"
+    ));
+    assert!(kernel_gate.contains("set_matrix(matrix, i as u32 + 1, MATRIX_REVOKED)"));
+    assert!(kernel_gate.contains(
+        "!live(b.object, b.generation) && b.caller == caller.id && b.callee == callee.id && b.entry == entry"
+    ));
     assert!(!kernel_gate.contains("write_volatile(0)"));
     assert!(!kernel_gate.contains("write_volatile(1)"));
     assert!(kernel_gate.contains("MATRIX_FRAME.store(st.matrix, Ordering::Release)"));

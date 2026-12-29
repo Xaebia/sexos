@@ -52,6 +52,9 @@ const STUB_BYTES: u64 = 1024;
 const MAX_STUBS: usize = 1024;
 const MAX_AREAS: u64 = 1024;
 const CALLEE_STACK_PAGES: u64 = 4;
+const MATRIX_UNSET: u8 = 0;
+const MATRIX_ACTIVE: u8 = 1;
+const MATRIX_REVOKED: u8 = 2;
 const _: () = assert!(sex_gate::template::LEN as u64 <= STUB_BYTES && MAX_STUBS < PAGE as usize);
 const _: () = assert!(sex_gate::AREA_SHIFT == 18 && STUBS + MAX_STUBS as u64 * STUB_BYTES <= 0x4000_0000);
 
@@ -70,7 +73,7 @@ static STUB_CALLEE: [AtomicU32; MAX_STUBS] = [const { AtomicU32::new(0) }; MAX_S
 static CLEAN_FPU: crate::fpu::FpuState = crate::fpu::FpuState::INIT;
 
 struct Gate { object: u32, generation: u32, callee: u32, entry: u64, export: u64 }
-struct Bound { object: u32, generation: u32, caller: u32, callee: u32 }
+struct Bound { object: u32, generation: u32, caller: u32, callee: u32, entry: u64 }
 /// One task's area: its slot pages (one bit per domain), the frame page, slot frames and
 /// the task. Tasks are never freed; one that starts over (`Task::rearm`) zeroes its
 /// `gate_aux`, and an area whose task no longer names it is free for the next binder.
@@ -157,8 +160,15 @@ fn trusted(pd: &ProtectionDomain) -> bool {
         && k != SHARED_PROGRAM_KEY && k != program_key(0) && k != program_key(2) && k != crate::pku::UNTRUSTED
 }
 
-fn set_matrix(matrix: u64, id: u32, allow: u8) {
-    unsafe { AtomicU8::from_ptr((matrix + hhdm() + id as u64) as *mut u8).store(allow, Ordering::SeqCst) };
+fn set_matrix(matrix: u64, id: u32, state: u8) {
+    unsafe { AtomicU8::from_ptr((matrix + hhdm() + id as u64) as *mut u8).store(state, Ordering::SeqCst) };
+}
+
+fn activate_matrix(matrix: u64, id: u32) -> Result<u8, u8> {
+    unsafe {
+        AtomicU8::from_ptr((matrix + hhdm() + id as u64) as *mut u8)
+            .compare_exchange(MATRIX_UNSET, MATRIX_ACTIVE, Ordering::SeqCst, Ordering::SeqCst)
+    }
 }
 
 /// Revokes every gate stub targeting `pd` without taking `STATE`.
@@ -173,7 +183,7 @@ pub fn revoke_pd(pd: u32) {
     let n = STUB_COUNT.load(Ordering::Acquire).min(MAX_STUBS);
     for i in 0..n {
         if STUB_CALLEE[i].load(Ordering::Acquire) == pd {
-            set_matrix(matrix, i as u32 + 1, 0);
+            set_matrix(matrix, i as u32 + 1, MATRIX_REVOKED);
         }
     }
 }
@@ -183,7 +193,7 @@ fn sweep(st: &mut State) {
     st.gates.retain(|g| live(g.object, g.generation));
     if st.matrix == 0 { return; }
     for (i, b) in st.stubs.iter().enumerate() {
-        if !live(b.object, b.generation) { set_matrix(st.matrix, i as u32 + 1, 0); }
+        if !live(b.object, b.generation) { set_matrix(st.matrix, i as u32 + 1, MATRIX_REVOKED); }
     }
 }
 
@@ -254,14 +264,26 @@ fn bind(slot: u32, route: Option<u64>) -> Result<u64, u64> {
         base => base,
     };
     if st.matrix == 0 {
-        st.matrix = page(MATRIX, 0, F::NO_EXECUTE, 0)?;
+        st.matrix = page(MATRIX, 0, F::NO_EXECUTE, MATRIX_UNSET)?;
         MATRIX_FRAME.store(st.matrix, Ordering::Release);
     }
-    let found = st.stubs.iter().position(|b| b.object == cap.object && b.generation == cap.generation && b.caller == caller.id);
-    let id = match found {
-        Some(i) => i as u32 + 1,
-        None => {
-            if st.stubs.len() >= MAX_STUBS { return Err(E_FULL); }
+    let exact = st.stubs.iter().position(|b| b.object == cap.object && b.generation == cap.generation && b.caller == caller.id);
+    // Reuse a dead stub with identical (caller, callee, entry); PKRU masks and AREAS are immutable.
+    let reuse = exact.is_none().then(|| {
+        st.stubs.iter().position(|b| !live(b.object, b.generation) && b.caller == caller.id && b.callee == callee.id && b.entry == entry)
+    }).flatten();
+    if exact.is_none() && reuse.is_none() && st.stubs.len() >= MAX_STUBS { return Err(E_FULL); }
+    area(&mut st, areas, caller, callee)?;
+    let (id, reused) = match (exact, reuse) {
+        (Some(i), _) => (i as u32 + 1, false),
+        (None, Some(i)) => {
+            if !live(cap.object, cap.generation) { return Err(E_CLOSED); }
+            let id = i as u32 + 1;
+            st.stubs[i] = Bound { object: cap.object, generation: cap.generation, caller: caller.id, callee: callee.id, entry };
+            STUB_CALLEE[id as usize - 1].store(callee.id, Ordering::Release);
+            (id, true)
+        }
+        (None, None) => {
             let id = st.stubs.len() as u32 + 1;
             let at = STUBS + (id as u64 - 1) * STUB_BYTES;
             let code = sex_gate::build(&sex_gate::Stub {
@@ -276,20 +298,25 @@ fn bind(slot: u32, route: Option<u64>) -> Result<u64, u64> {
                 st.pages.push(frame);
             }
             unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), (st.pages[index] + hhdm() + at % PAGE) as *mut u8, code.len()) };
-            st.stubs.push(Bound { object: cap.object, generation: cap.generation, caller: caller.id, callee: callee.id });
+            st.stubs.push(Bound { object: cap.object, generation: cap.generation, caller: caller.id, callee: callee.id, entry });
             STUB_CALLEE[id as usize - 1].store(callee.id, Ordering::Release);
             STUB_COUNT.store(st.stubs.len(), Ordering::Release);
-            id
+            (id, false)
         }
     };
-    area(&mut st, areas, caller, callee)?;
     ON.store(true, Ordering::Release);
-    set_matrix(st.matrix, id, 1);
-    // Dekker-paired with `end_incarnation` + `fence(SeqCst)` in `revoke_pd`:
-    // re-check incarnation after matrix enable so a concurrent teardown cannot miss this stub.
+    if reused { set_matrix(st.matrix, id, MATRIX_UNSET); }
+    // Dekker-paired with `end_incarnation` + `fence(SeqCst)` in `revoke_pd`: check liveness
+    // before CAS(0 -> 1) and after so teardown neither flashes `1` nor leaks a dead stub.
     core::sync::atomic::fence(Ordering::SeqCst);
     if !live(cap.object, cap.generation) {
-        set_matrix(st.matrix, id, 0);
+        set_matrix(st.matrix, id, MATRIX_REVOKED);
+        return Err(E_CLOSED);
+    }
+    if activate_matrix(st.matrix, id) == Err(MATRIX_REVOKED) { return Err(E_CLOSED); }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if !live(cap.object, cap.generation) {
+        set_matrix(st.matrix, id, MATRIX_REVOKED);
         return Err(E_CLOSED);
     }
     Ok(STUBS + (id as u64 - 1) * STUB_BYTES)
