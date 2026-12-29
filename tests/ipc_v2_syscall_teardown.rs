@@ -1,0 +1,992 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Host tests compiling the real `kernel/src/ipc_v2/syscall.rs` against the real
+//! `endpoint.rs`, `notification.rs`, `reply.rs`, `capability_table.rs`, and
+//! `sex_pdx::endpoint`, with transparent per-slot op counters on `Endpoint` and
+//! `Notification` to prove:
+//!  1. `TaskIpc` stays zero-growth (`size_of::<TaskIpc>() == 104`).
+//!  2. `teardown_task` on an unblocked task performs 0 endpoint ops and 0 notification ops.
+//!  3. `teardown_task` on a parked receiver, queued sender, or notification waiter
+//!     touches ONLY its exact tracked slot (1 targeted op, 0 on the other 255 slots).
+//!  4. `teardown_pd` skips all unallocated pool slots (0 ops on empty slots), unifies
+//!     close semantics with `OP_DESTROY` (`free`), clears released tasks' wait tags,
+//!     and calls `OBJECTS.end_incarnation(pd)` immediately before `gate::revoke_pd(pd)`.
+//!  5. Spurious wake (`E_AGAIN`) preserves the wait tag across retry/teardown/slot-switch
+//!     and prevents double-parking or clobbering an incoming reply cap; `deliver()` clears
+//!     the tag on real completion and preserves it on spurious wake.
+//!  6. Multi-threaded Dekker stress: racing `OP_RECV` / `OP_SEND` / `OP_NOTIFY_WAIT`
+//!     against `teardown_task` leaves zero leaked waiters or queued senders.
+#![allow(dead_code)]
+
+extern crate alloc;
+extern crate self as sex_pdx;
+
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
+
+pub const ERR_CAP_INVALID: u64 = 0xFFFF_FFFF_FFFF_FFE0;
+
+#[path = "../crates/sex-pdx/src/endpoint.rs"]
+pub mod endpoint;
+
+pub mod capability {
+    use crate::capability_table::ObjectCap;
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum CapabilityData {
+        Domain(u32),
+        Endpoint(ObjectCap),
+        Notification(ObjectCap),
+        Reply(ObjectCap),
+    }
+
+    impl CapabilityData {
+        pub const REPLY_TAG: u8 = 4;
+        pub fn object_tag(&self) -> Option<(u8, ObjectCap)> {
+            match *self {
+                Self::Endpoint(c) => Some((2, c)),
+                Self::Notification(c) => Some((3, c)),
+                Self::Reply(c) => Some((Self::REPLY_TAG, c)),
+                Self::Domain(_) => None,
+            }
+        }
+        pub fn from_object_tag(tag: u8, cap: ObjectCap) -> Option<Self> {
+            match tag {
+                2 => Some(Self::Endpoint(cap)),
+                3 => Some(Self::Notification(cap)),
+                4 => Some(Self::Reply(cap)),
+                _ => None,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct Capability {
+        pub id: u32,
+        pub data: CapabilityData,
+    }
+
+    pub struct ProtectionDomain {
+        pub id: u32,
+        pub cap_table: *mut crate::capability_table::CapabilityTable,
+        pub main_task: core::sync::atomic::AtomicPtr<crate::scheduler::Task>,
+    }
+}
+
+#[path = "../kernel/src/capability_table.rs"]
+pub mod capability_table;
+
+pub mod interrupts {
+    #[derive(Default, Debug, Clone, Copy)]
+    pub struct SyscallRegs {
+        pub rax: u64,
+        pub rdi: u64,
+        pub rsi: u64,
+        pub rdx: u64,
+        pub r10: u64,
+        pub r8: u64,
+    }
+}
+
+pub mod ipc {
+    use crate::capability::ProtectionDomain;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    pub struct DomainRegistry {
+        slots: [AtomicPtr<ProtectionDomain>; 64],
+    }
+
+    impl DomainRegistry {
+        pub const fn new() -> Self {
+            Self { slots: [const { AtomicPtr::new(core::ptr::null_mut()) }; 64] }
+        }
+        pub fn register(&self, pd: u32, dom: *mut ProtectionDomain) {
+            self.slots[pd as usize].store(dom, Ordering::Release);
+        }
+        pub fn clear(&self, pd: u32) {
+            self.slots[pd as usize].store(core::ptr::null_mut(), Ordering::Release);
+        }
+        pub fn get(&self, pd: u32) -> Option<&'static ProtectionDomain> {
+            let p = self.slots.get(pd as usize)?.load(Ordering::Acquire);
+            if p.is_null() { None } else { Some(unsafe { &*p }) }
+        }
+    }
+
+    pub static DOMAIN_REGISTRY: DomainRegistry = DomainRegistry::new();
+}
+
+pub mod gate {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    pub static REVOKED_COUNT: AtomicUsize = AtomicUsize::new(0);
+    pub static LAST_REVOKED_PD: AtomicU32 = AtomicU32::new(0);
+    pub static LAST_INCARNATION_AT_REVOKE: AtomicU32 = AtomicU32::new(0);
+
+    pub fn revoke_pd(pd: u32) {
+        LAST_INCARNATION_AT_REVOKE.store(crate::capability_table::OBJECTS.incarnation(pd), Ordering::Release);
+        LAST_REVOKED_PD.store(pd, Ordering::Release);
+        REVOKED_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub mod core_local {
+    use crate::capability::ProtectionDomain;
+    use std::cell::Cell;
+
+    thread_local! {
+        static TL_CORE_ID: Cell<u32> = const { Cell::new(0) };
+        static TL_PD: Cell<*const ProtectionDomain> = const { Cell::new(core::ptr::null()) };
+    }
+
+    pub struct CoreLocal {
+        pub core_id: u32,
+        pd: *const ProtectionDomain,
+    }
+
+    impl CoreLocal {
+        pub fn set(core_id: u32, pd: *const ProtectionDomain) {
+            TL_CORE_ID.with(|c| c.set(core_id));
+            TL_PD.with(|p| p.set(pd));
+        }
+        pub fn get() -> Self {
+            Self {
+                core_id: TL_CORE_ID.with(Cell::get),
+                pd: TL_PD.with(Cell::get),
+            }
+        }
+        pub fn current_pd_ref(&self) -> &'static ProtectionDomain {
+            unsafe { &*self.pd }
+        }
+    }
+}
+
+pub mod scheduler {
+    use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+
+    pub static HANDOFFS: AtomicU64 = AtomicU64::new(0);
+    pub static UNPARKS: AtomicUsize = AtomicUsize::new(0);
+    pub static CALL_UNPARKS: AtomicUsize = AtomicUsize::new(0);
+
+    pub mod pair {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        pub static ANSWERS: AtomicUsize = AtomicUsize::new(0);
+        pub fn note_answer(_task: *mut super::Task) {
+            ANSWERS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Default)]
+    pub struct TaskContext {
+        pub pd_id: u64,
+        pub kstack_top: u64,
+    }
+
+    pub struct Task {
+        pub context: TaskContext,
+        pub ipc_v2: crate::ipc_v2::syscall::TaskIpc,
+    }
+
+    impl Task {
+        pub fn new(pd_id: u32, frame: &mut [u64; 16]) -> Self {
+            Self {
+                context: TaskContext {
+                    pd_id: pd_id as u64,
+                    kstack_top: frame.as_mut_ptr() as u64,
+                },
+                ipc_v2: crate::ipc_v2::syscall::TaskIpc::new(),
+            }
+        }
+    }
+
+    pub struct CoreScheduler {
+        pub current_task: AtomicPtr<Task>,
+        pub handoff: AtomicBool,
+    }
+
+    impl CoreScheduler {
+        pub const fn new() -> Self {
+            Self {
+                current_task: AtomicPtr::new(core::ptr::null_mut()),
+                handoff: AtomicBool::new(false),
+            }
+        }
+        pub fn arm_handoff(&self, on: bool) {
+            self.handoff.store(on, Ordering::Relaxed);
+        }
+    }
+
+    pub static SCHEDULERS: [CoreScheduler; 4] = [const { CoreScheduler::new() }; 4];
+
+    pub fn unpark_for_call(_task: *mut Task) {
+        CALL_UNPARKS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn unpark_thread(_task: *mut Task) {
+        UNPARKS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub static SIMULATE_SLEEP: AtomicBool = AtomicBool::new(false);
+    pub struct Yielded;
+
+    pub unsafe fn park_current_unless(_regs: *const crate::interrupts::SyscallRegs, ready: impl Fn() -> bool) {
+        if !ready() && SIMULATE_SLEEP.load(Ordering::Acquire) {
+            std::panic::resume_unwind(Box::new(Yielded));
+        }
+    }
+}
+
+/// Transparently instrumented wrappers around the real `Endpoint` and `Notification`
+/// state machines so every syscall test runs the exact production logic while asserting
+/// exact lock/CAS counts per pool entry.
+#[path = "../crates/sex-kernel-rules/src/ipc_v2"]
+mod raw_ipc_v2 {
+    pub type TaskId = u64;
+    pub mod endpoint;
+    pub mod notification;
+    pub mod reply;
+}
+
+mod counters {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    pub static EP_SEND: AtomicUsize = AtomicUsize::new(0);
+    pub static EP_RECV: AtomicUsize = AtomicUsize::new(0);
+    pub static EP_CANCEL_RECV: AtomicUsize = AtomicUsize::new(0);
+    pub static EP_CANCEL_SEND: AtomicUsize = AtomicUsize::new(0);
+    pub static EP_CANCEL_SEND_IF: AtomicUsize = AtomicUsize::new(0);
+    pub static EP_DETACH_TASK: AtomicUsize = AtomicUsize::new(0);
+    pub static EP_CLOSE: AtomicUsize = AtomicUsize::new(0);
+    pub static EP_WAITER: AtomicUsize = AtomicUsize::new(0);
+    pub static NOTIF_SIGNAL: AtomicUsize = AtomicUsize::new(0);
+    pub static NOTIF_WAIT: AtomicUsize = AtomicUsize::new(0);
+    pub static NOTIF_CANCEL_WAIT: AtomicUsize = AtomicUsize::new(0);
+    pub static NOTIF_WAITER: AtomicUsize = AtomicUsize::new(0);
+    pub static NOTIF_POLL: AtomicUsize = AtomicUsize::new(0);
+
+    pub fn reset() {
+        for c in [
+            &EP_SEND, &EP_RECV, &EP_CANCEL_RECV, &EP_CANCEL_SEND, &EP_CANCEL_SEND_IF,
+            &EP_DETACH_TASK, &EP_CLOSE, &EP_WAITER, &NOTIF_SIGNAL, &NOTIF_WAIT,
+            &NOTIF_CANCEL_WAIT, &NOTIF_WAITER, &NOTIF_POLL,
+        ] {
+            c.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub fn ep_teardown_ops() -> usize {
+        EP_CANCEL_RECV.load(Ordering::SeqCst)
+            + EP_CANCEL_SEND.load(Ordering::SeqCst)
+            + EP_CANCEL_SEND_IF.load(Ordering::SeqCst)
+            + EP_DETACH_TASK.load(Ordering::SeqCst)
+            + EP_CLOSE.load(Ordering::SeqCst)
+            + EP_WAITER.load(Ordering::SeqCst)
+    }
+
+    pub fn notif_teardown_ops() -> usize {
+        NOTIF_CANCEL_WAIT.load(Ordering::SeqCst)
+            + NOTIF_WAITER.load(Ordering::SeqCst)
+            + NOTIF_POLL.load(Ordering::SeqCst)
+    }
+}
+
+#[path = "../kernel/src/ipc_v2"]
+mod ipc_v2 {
+    pub use crate::raw_ipc_v2::{reply, TaskId};
+
+    pub mod endpoint {
+        pub use crate::raw_ipc_v2::endpoint::{CallKind, RecvOutcome, Released, SendOutcome, Sender};
+        use crate::counters;
+        use std::sync::atomic::Ordering;
+
+        pub struct Endpoint(crate::raw_ipc_v2::endpoint::Endpoint);
+        impl Endpoint {
+            pub const fn new() -> Self { Self(crate::raw_ipc_v2::endpoint::Endpoint::new()) }
+            pub fn send(&self, s: Sender) -> SendOutcome {
+                counters::EP_SEND.fetch_add(1, Ordering::Relaxed);
+                self.0.send(s)
+            }
+            pub fn recv(&self, r: super::TaskId) -> RecvOutcome {
+                counters::EP_RECV.fetch_add(1, Ordering::Relaxed);
+                self.0.recv(r)
+            }
+            pub fn cancel_recv(&self, r: super::TaskId) -> bool {
+                counters::EP_CANCEL_RECV.fetch_add(1, Ordering::Relaxed);
+                self.0.cancel_recv(r)
+            }
+            pub fn cancel_send(&self, t: super::TaskId) -> Option<Sender> {
+                counters::EP_CANCEL_SEND.fetch_add(1, Ordering::Relaxed);
+                self.0.cancel_send(t)
+            }
+            pub fn cancel_send_if(&self, pred: impl FnMut(&Sender) -> bool) -> usize {
+                counters::EP_CANCEL_SEND_IF.fetch_add(1, Ordering::Relaxed);
+                self.0.cancel_send_if(pred)
+            }
+            pub fn detach_task(&self, t: super::TaskId) -> (bool, Option<Sender>) {
+                counters::EP_DETACH_TASK.fetch_add(1, Ordering::Relaxed);
+                self.0.detach_task(t)
+            }
+            pub fn waiter(&self) -> Option<super::TaskId> {
+                counters::EP_WAITER.fetch_add(1, Ordering::Relaxed);
+                self.0.waiter()
+            }
+            pub fn queued(&self) -> usize { self.0.queued() }
+            pub fn close(&self, release: impl FnMut(Released)) -> usize {
+                counters::EP_CLOSE.fetch_add(1, Ordering::Relaxed);
+                self.0.close(release)
+            }
+            pub fn reopen(&self) -> bool { self.0.reopen() }
+        }
+    }
+
+    pub mod notification {
+        pub use crate::raw_ipc_v2::notification::{SignalOutcome, WaitOutcome};
+        use crate::counters;
+        use std::sync::atomic::Ordering;
+
+        pub struct Notification(crate::raw_ipc_v2::notification::Notification);
+        impl Notification {
+            pub const fn new() -> Self { Self(crate::raw_ipc_v2::notification::Notification::new()) }
+            pub fn signal(&self, bits: u64) -> SignalOutcome {
+                counters::NOTIF_SIGNAL.fetch_add(1, Ordering::Relaxed);
+                self.0.signal(bits)
+            }
+            pub fn wait(&self, t: super::TaskId) -> WaitOutcome {
+                counters::NOTIF_WAIT.fetch_add(1, Ordering::Relaxed);
+                self.0.wait(t)
+            }
+            pub fn poll(&self) -> u64 {
+                counters::NOTIF_POLL.fetch_add(1, Ordering::Relaxed);
+                self.0.poll()
+            }
+            pub fn cancel_wait(&self, t: super::TaskId) -> bool {
+                counters::NOTIF_CANCEL_WAIT.fetch_add(1, Ordering::Relaxed);
+                self.0.cancel_wait(t)
+            }
+            pub fn waiter(&self) -> Option<super::TaskId> {
+                counters::NOTIF_WAITER.fetch_add(1, Ordering::Relaxed);
+                self.0.waiter()
+            }
+        }
+    }
+
+    pub mod syscall;
+}
+
+use capability::{CapabilityData, ProtectionDomain};
+use capability_table::{rights, CapabilityTable, OBJECTS};
+use core_local::CoreLocal;
+use endpoint::*;
+use interrupts::SyscallRegs;
+use ipc::DOMAIN_REGISTRY;
+use ipc_v2::syscall::{
+    deliver, endpoint_syscall, notify_syscall, release_dead, signal_bound, signal_target,
+    teardown_pd, teardown_task, TaskIpc,
+};
+use scheduler::{Task, SCHEDULERS};
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct TestPd {
+    dom: Box<ProtectionDomain>,
+    task: Box<Task>,
+    _frame: Box<[u64; 16]>,
+}
+
+impl TestPd {
+    fn new(id: u32) -> Self {
+        let mut frame = Box::new([0u64; 16]);
+        let table = CapabilityTable::new_boxed();
+        let task = Box::new(Task::new(id, &mut frame));
+        let dom = Box::new(ProtectionDomain {
+            id,
+            cap_table: table,
+            main_task: AtomicPtr::new(core::ptr::null_mut()),
+        });
+        let mut s = Self { dom, task, _frame: frame };
+        let tp = s.task_ptr();
+        s.dom.main_task.store(tp, Ordering::Release);
+        DOMAIN_REGISTRY.register(id, &mut *s.dom as *mut ProtectionDomain);
+        s
+    }
+
+    fn task_ptr(&mut self) -> *mut Task { &mut *self.task as *mut Task }
+    fn dom_ptr(&self) -> *const ProtectionDomain { &*self.dom as *const ProtectionDomain }
+
+    fn activate(&mut self, core_id: u32) {
+        CoreLocal::set(core_id, self.dom_ptr());
+        SCHEDULERS[core_id as usize].current_task.store(self.task_ptr(), Ordering::Release);
+    }
+
+    fn insert_domain_cap(&self, target_pd: u32) -> u32 {
+        unsafe { (*self.dom.cap_table).insert(CapabilityData::Domain(target_pd)) }
+    }
+}
+
+impl Drop for TestPd {
+    fn drop(&mut self) {
+        let id = self.dom.id;
+        teardown_pd(id, E_CLOSED);
+        DOMAIN_REGISTRY.clear(id);
+    }
+}
+
+fn call_ep(op: u64, slot: u32, rsi: u64, rdx: u64, r10: u64, r8: u64) -> (u64, SyscallRegs) {
+    let mut regs = SyscallRegs {
+        rax: 0,
+        rdi: op | ((slot as u64) << 8),
+        rsi,
+        rdx,
+        r10,
+        r8,
+    };
+    let st = unsafe { endpoint_syscall(&mut regs) };
+    (st, regs)
+}
+
+fn call_notify(op: u64, slot: u32, rsi: u64, rdx: u64, r10: u64) -> (u64, SyscallRegs) {
+    let mut regs = SyscallRegs {
+        rax: 0,
+        rdi: op | ((slot as u64) << 8),
+        rsi,
+        rdx,
+        r10,
+        r8: 0,
+    };
+    let st = unsafe { notify_syscall(&mut regs) };
+    (st, regs)
+}
+
+fn msg_info(label: u32) -> u64 {
+    MessageInfo::new(label, 2, 0).unwrap().raw()
+}
+
+#[test]
+fn task_ipc_size_unchanged_and_null_teardown_is_zero_cost() {
+    let _g = TEST_LOCK.lock().unwrap();
+    // `blocked_on: AtomicU16` sits inside the 6-byte padding between `parked` and `outbox`.
+    assert_eq!(core::mem::size_of::<TaskIpc>(), 104);
+
+    counters::reset();
+    assert_eq!(teardown_task(core::ptr::null_mut(), E_CLOSED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0);
+    assert_eq!(counters::notif_teardown_ops(), 0);
+}
+
+#[test]
+fn unblocked_task_teardown_performs_zero_lock_and_cas_ops() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut srv = TestPd::new(10);
+    srv.activate(0);
+    let (st, r) = call_ep(OP_CREATE, 0, 0, 0, 0, 0);
+    assert_eq!(st, 0);
+    let ep_slot = r.rsi as u32;
+
+    counters::reset();
+    assert_eq!(teardown_task(srv.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0, "unblocked task must touch 0 endpoints");
+    assert_eq!(counters::notif_teardown_ops(), 0, "unblocked task must touch 0 notifications");
+
+    assert_eq!(call_ep(OP_DESTROY, ep_slot, 0, 0, 0, 0).0, 0);
+}
+
+#[test]
+fn blocked_receiver_sender_and_notification_teardown_are_strictly_o1() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut srv = TestPd::new(11);
+    let mut cli = TestPd::new(12);
+
+    // Server creates endpoint & notification and grants CALL/READ to client.
+    let cli_dom_cap = srv.insert_domain_cap(12);
+    srv.activate(0);
+    let (st, r) = call_ep(OP_CREATE, 0, 0, 0, 0, 0);
+    assert_eq!(st, 0);
+    let srv_ep = r.rsi as u32;
+    let (st, r) = call_ep(OP_GRANT, srv_ep, cli_dom_cap as u64, rights::CALL as u64, 0xBEEF, 0);
+    assert_eq!(st, 0);
+    let cli_ep = r.rsi as u32;
+
+    let (st, r) = call_notify(OP_CREATE, 0, 0, 0, 0);
+    assert_eq!(st, 0);
+    let srv_n = r.rsi as u32;
+
+    // 1. Server parks in OP_RECV -> returns E_AGAIN (spurious wake in host shim) while still parked.
+    let (st, _) = call_ep(OP_RECV, srv_ep, 0, 0, 0, 0);
+    assert_eq!(st, E_AGAIN);
+
+    counters::reset();
+    assert_eq!(teardown_task(srv.task_ptr(), E_RESTARTED), 0);
+    assert_eq!(counters::EP_CANCEL_RECV.load(Ordering::SeqCst), 1, "exactly 1 lockless cancel_recv");
+    assert_eq!(counters::EP_CANCEL_SEND.load(Ordering::SeqCst), 0, "0 spinlock cancel_send");
+    assert_eq!(counters::EP_DETACH_TASK.load(Ordering::SeqCst), 0);
+    assert_eq!(counters::notif_teardown_ops(), 0);
+
+    // 2. Client queues in OP_CALL (server not parked) -> teardown detaches exact sender slot.
+    cli.activate(0);
+    let (st, _) = call_ep(OP_CALL, cli_ep, msg_info(1), 0x11, 0x22, 0);
+    assert_eq!(st, E_AGAIN);
+
+    counters::reset();
+    assert_eq!(teardown_task(cli.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::EP_CANCEL_SEND.load(Ordering::SeqCst), 1, "exactly 1 targeted cancel_send");
+    assert_eq!(counters::EP_CANCEL_RECV.load(Ordering::SeqCst), 0);
+    assert_eq!(counters::notif_teardown_ops(), 0);
+
+    // Verify endpoint queue is now completely empty: server OP_RECV parks instead of getting stale msg.
+    srv.activate(0);
+    assert_eq!(call_ep(OP_RECV, srv_ep, 0, 0, 0, 0).0, E_AGAIN);
+    assert_eq!(teardown_task(srv.task_ptr(), E_CLOSED), 0);
+
+    // 3. Server parks on notification -> teardown touches ONLY 1 lockless cancel_wait.
+    let (st, _) = call_notify(OP_NOTIFY_WAIT, srv_n, 0, 0, 0);
+    assert_eq!(st, E_AGAIN);
+
+    counters::reset();
+    assert_eq!(teardown_task(srv.task_ptr(), E_RESTARTED), 0);
+    assert_eq!(counters::NOTIF_CANCEL_WAIT.load(Ordering::SeqCst), 1, "exactly 1 lockless cancel_wait");
+    assert_eq!(counters::ep_teardown_ops(), 0);
+
+    // Subsequent teardown on now-unblocked task does 0 ops.
+    counters::reset();
+    assert_eq!(teardown_task(srv.task_ptr(), E_RESTARTED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0);
+    assert_eq!(counters::notif_teardown_ops(), 0);
+
+    assert_eq!(call_ep(OP_DESTROY, srv_ep, 0, 0, 0, 0).0, 0);
+    assert_eq!(call_notify(OP_DESTROY, srv_n, 0, 0, 0).0, 0);
+}
+
+#[test]
+fn teardown_pd_skips_empty_slots_wakes_foreign_clients_and_revokes_gate() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut srv = TestPd::new(13);
+    let mut cli1 = TestPd::new(14);
+    let mut cli2 = TestPd::new(15);
+
+    let d14 = srv.insert_domain_cap(14);
+    let d15 = srv.insert_domain_cap(15);
+    srv.activate(0);
+    let srv_ep = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let srv_n = call_notify(OP_CREATE, 0, 0, 0, 0).1.rsi as u32;
+    let cli1_ep = call_ep(OP_GRANT, srv_ep, d14 as u64, rights::CALL as u64, 1, 0).1.rsi as u32;
+    let cli2_n = call_notify(OP_GRANT, srv_n, d15 as u64, rights::READ as u64, 0).1.rsi as u32;
+
+    // Foreign endpoint owned by cli1; srv has no wait on it, only 1 extra allocated slot total.
+    cli1.activate(0);
+    let foreign_ep = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    // cli1 queues a call on srv's endpoint.
+    assert_eq!(call_ep(OP_CALL, cli1_ep, msg_info(9), 7, 8, 0).0, E_AGAIN);
+    // cli2 waits on srv's notification.
+    cli2.activate(0);
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, cli2_n, 0, 0, 0).0, E_AGAIN);
+
+    let inc_before = OBJECTS.incarnation(13);
+    let rev_before = gate::REVOKED_COUNT.load(Ordering::SeqCst);
+    counters::reset();
+
+    let woken = teardown_pd(13, E_RESTARTED);
+    assert_eq!(woken, 2, "must wake foreign endpoint caller + foreign notification waiter");
+
+    // Empty slots (126 endpoints, 127 notifications) must NOT be touched at all!
+    assert_eq!(counters::EP_CLOSE.load(Ordering::SeqCst), 1, "only srv's 1 owned endpoint closed");
+    assert_eq!(counters::EP_CANCEL_SEND_IF.load(Ordering::SeqCst), 1, "only cli1's 1 live foreign endpoint scanned, NOT 126 empty slots");
+    assert_eq!(counters::EP_WAITER.load(Ordering::SeqCst), 1, "only 1 live foreign endpoint checked");
+    assert_eq!(counters::NOTIF_WAITER.load(Ordering::SeqCst), 1, "only srv's 1 allocated notification touched");
+
+    // Gate revocation happened strictly AFTER OBJECTS.end_incarnation(13).
+    assert_eq!(gate::REVOKED_COUNT.load(Ordering::SeqCst), rev_before + 1);
+    assert_eq!(gate::LAST_REVOKED_PD.load(Ordering::SeqCst), 13);
+    assert_eq!(gate::LAST_INCARNATION_AT_REVOKE.load(Ordering::SeqCst), inc_before + 1);
+
+    // Released clients receive E_RESTARTED and have their wait tags cleared (0 teardown ops).
+    cli1.activate(0);
+    assert_eq!(call_ep(OP_WAIT, 0, 0, 0, 0, 0).0, E_RESTARTED);
+    counters::reset();
+    assert_eq!(teardown_task(cli1.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0);
+
+    cli2.activate(0);
+    assert_eq!(call_ep(OP_WAIT, 0, 0, 0, 0, 0).0, E_RESTARTED);
+    counters::reset();
+    assert_eq!(teardown_task(cli2.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::notif_teardown_ops(), 0);
+
+    cli1.activate(0);
+    assert_eq!(call_ep(OP_DESTROY, foreign_ep, 0, 0, 0, 0).0, 0);
+}
+
+#[test]
+fn spurious_wake_resume_hostile_switch_and_deliver_tag_lifecycle() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut srv = TestPd::new(16);
+    let mut cli = TestPd::new(17);
+
+    let d17 = srv.insert_domain_cap(17);
+    srv.activate(0);
+    let ep1 = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let ep2 = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let cli_ep1 = call_ep(OP_GRANT, ep1, d17 as u64, rights::CALL as u64, 0xCAFE, 0).1.rsi as u32;
+
+    // 1. Server parks on ep1, gets spurious E_AGAIN; caller sends -> rendezvous completes server.
+    assert_eq!(call_ep(OP_RECV, ep1, 0, 0, 0, 0).0, E_AGAIN);
+    cli.activate(0);
+    assert_eq!(call_ep(OP_CALL, cli_ep1, msg_info(42), 111, 222, 0).0, E_AGAIN);
+
+    // Server retries OP_RECV(ep1): must receive caller's message WITHOUT re-parking on ep1!
+    srv.activate(0);
+    let (st, r) = call_ep(OP_RECV, ep1, 0, 0, 0, 0);
+    assert_eq!(st, 0);
+    assert_eq!(r.rdi, 0xCAFE);
+    assert_eq!(r.rdx, 111);
+    assert_eq!(r.r10, 222);
+
+    // Reply completes caller; neither server nor client holds a stale wait tag.
+    assert_eq!(call_ep(OP_REPLY, 0, msg_info(43), 333, 444, 0).0, 0);
+    cli.activate(0);
+    let (st, r) = call_ep(OP_WAIT, 0, 0, 0, 0, 0);
+    assert_eq!(st, 0);
+    assert_eq!(r.rdx, 333);
+
+    // 2. Hostile slot switch after spurious E_AGAIN: server parks on ep1, ignores E_AGAIN,
+    //    and immediately calls OP_RECV(ep2). ep1 must be detached (no leaked waiter / E_BUSY).
+    srv.activate(0);
+    assert_eq!(call_ep(OP_RECV, ep1, 0, 0, 0, 0).0, E_AGAIN);
+    assert_eq!(call_ep(OP_RECV, ep2, 0, 0, 0, 0).0, E_AGAIN);
+    // Another task (cli) can now recv on ep1? Grant RECEIVE to prove ep1 is not E_BUSY.
+    let cli_ep1_rx = call_ep(OP_GRANT, ep1, d17 as u64, rights::RECEIVE as u64, 0, 0).1.rsi as u32;
+    cli.activate(0);
+    assert_eq!(call_ep(OP_RECV, cli_ep1_rx, 0, 0, 0, 0).0, E_AGAIN, "ep1 must not be E_BUSY after srv switched to ep2");
+    assert_eq!(teardown_task(cli.task_ptr(), E_CLOSED), 0);
+    assert_eq!(teardown_task(srv.task_ptr(), E_CLOSED), 0);
+
+    // 3. `deliver()` after real sleep: clears blocked_on on real completion, preserves on spurious wake.
+    srv.activate(0);
+    assert_eq!(call_ep(OP_RECV, ep1, 0, 0, 0, 0).0, E_AGAIN);
+    // Simulate real sleep + spurious wake inside deliver(): parked=true, ready=false -> tag preserved.
+    let srv_ptr = srv.task_ptr();
+    let frame_ptr = unsafe { (*srv_ptr).context.kstack_top as *mut u64 };
+    unsafe { *frame_ptr = E_AGAIN; }
+    // Park via normal flow: set up a real completion while parked.
+    cli.activate(0);
+    assert_eq!(call_ep(OP_SEND, cli_ep1, msg_info(7), 99, 0, 0).0, 0);
+    // Manually test deliver on a parked task: wait() already ran without blocking because shim returns,
+    // so verify `OP_WAIT` consumes ready and clears blocked_on.
+    srv.activate(0);
+    let (st, r) = call_ep(OP_WAIT, 0, 0, 0, 0, 0);
+    assert_eq!(st, 0);
+    assert_eq!(r.rdx, 99);
+    counters::reset();
+    assert_eq!(teardown_task(srv_ptr, E_CLOSED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0, "OP_WAIT must clear blocked_on");
+
+    // Directly verify real sleep -> deliver() path via simulated yield_and_switch unwind.
+    // Case A: spurious wake inside deliver() (ready == false) MUST preserve blocked_on.
+    scheduler::SIMULATE_SLEEP.store(true, Ordering::Release);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = call_ep(OP_RECV, ep1, 0, 0, 0, 0);
+    }));
+    scheduler::SIMULATE_SLEEP.store(false, Ordering::Release);
+    assert!(unsafe { (*srv_ptr).ipc_v2.waiting() }, "task must be parked");
+    unsafe { *frame_ptr = E_AGAIN; }
+    unsafe { deliver(srv_ptr); }
+    assert_eq!(unsafe { *frame_ptr }, E_AGAIN, "spurious deliver leaves E_AGAIN");
+    // Still parked on ep1: teardown_task must execute 1 targeted cancel_recv.
+    counters::reset();
+    assert_eq!(teardown_task(srv_ptr, E_CLOSED), 0);
+    assert_eq!(counters::EP_CANCEL_RECV.load(Ordering::SeqCst), 1, "spurious deliver must preserve blocked_on");
+    assert_eq!(counters::EP_CANCEL_SEND.load(Ordering::SeqCst), 0);
+
+    // Case B: real completion inside deliver() (ready == true) MUST write frame AND clear blocked_on.
+    scheduler::SIMULATE_SLEEP.store(true, Ordering::Release);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = call_ep(OP_RECV, ep1, 0, 0, 0, 0);
+    }));
+    scheduler::SIMULATE_SLEEP.store(false, Ordering::Release);
+    cli.activate(0);
+    assert_eq!(call_ep(OP_SEND, cli_ep1, msg_info(88), 777, 888, 0).0, 0);
+    srv.activate(0);
+    unsafe { deliver(srv_ptr); }
+    assert_eq!(unsafe { *frame_ptr }, 0);
+    assert_eq!(unsafe { *frame_ptr.add(6) }, 0xCAFE);
+    assert_eq!(unsafe { *frame_ptr.add(3) }, 777);
+    assert_eq!(unsafe { *frame_ptr.add(9) }, 888);
+    counters::reset();
+    assert_eq!(teardown_task(srv_ptr, E_CLOSED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0, "real deliver must clear blocked_on");
+
+    assert_eq!(call_ep(OP_DESTROY, ep1, 0, 0, 0, 0).0, 0);
+    assert_eq!(call_ep(OP_DESTROY, ep2, 0, 0, 0, 0).0, 0);
+}
+
+#[test]
+fn non_blocking_outcomes_clear_wait_tag_and_teardown_pd_cleans_foreign_workers() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut owner = TestPd::new(22);
+    let mut peer = TestPd::new(23);
+    let d23 = owner.insert_domain_cap(23);
+
+    owner.activate(0);
+    let ep = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let n = call_notify(OP_CREATE, 0, 0, 0, 0).1.rsi as u32;
+    let peer_ep = call_ep(OP_GRANT, ep, d23 as u64, (rights::CALL | rights::RECEIVE) as u64, 0, 0).1.rsi as u32;
+    let peer_n = call_notify(OP_GRANT, n, d23 as u64, (rights::READ | rights::WRITE) as u64, 0).1.rsi as u32;
+
+    // 1a. E_BUSY on endpoint recv clears peer's blocked_on.
+    assert_eq!(call_ep(OP_RECV, ep, 0, 0, 0, 0).0, E_AGAIN);
+    peer.activate(0);
+    assert_eq!(call_ep(OP_RECV, peer_ep, 0, 0, 0, 0).0, E_BUSY);
+    counters::reset();
+    assert_eq!(teardown_task(peer.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0);
+
+    // 1b. E_BUSY on notification wait clears peer's blocked_on (switching owner to `n` detaches `ep`).
+    owner.activate(0);
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, n, 0, 0, 0).0, E_AGAIN);
+    peer.activate(0);
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, peer_n, 0, 0, 0).0, E_BUSY);
+    counters::reset();
+    assert_eq!(teardown_task(peer.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::notif_teardown_ops(), 0);
+
+    // 2. Notification Ready path clears blocked_on; signal wakes parked waiter cleanly.
+    assert_eq!(call_notify(OP_SIGNAL, peer_n, 0x55, 0, 0).0, 0);
+    owner.activate(0);
+    assert_eq!(call_ep(OP_WAIT, 0, 0, 0, 0, 0).0, 0);
+    counters::reset();
+    assert_eq!(teardown_task(owner.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0);
+    assert_eq!(counters::notif_teardown_ops(), 0);
+
+    peer.activate(0);
+    assert_eq!(call_notify(OP_SIGNAL, peer_n, 0xAA, 0, 0).0, 0);
+    let (st, r) = call_notify(OP_NOTIFY_WAIT, peer_n, 0, 0, 0);
+    assert_eq!(st, 0);
+    assert_eq!(r.rsi, 0xAA);
+    counters::reset();
+    assert_eq!(teardown_task(peer.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::notif_teardown_ops(), 0);
+
+    // 3. Non-main worker tasks belonging to PD 23 blocked on owner's foreign ep & notification
+    //    must be detached AND have their blocked_on cleared by `teardown_pd(23)`.
+    let mut w1_frame = Box::new([0u64; 16]);
+    let mut w1 = Box::new(Task::new(23, &mut w1_frame));
+    let mut w2_frame = Box::new([0u64; 16]);
+    let mut w2 = Box::new(Task::new(23, &mut w2_frame));
+    let w1_ptr = &mut *w1 as *mut Task;
+    let w2_ptr = &mut *w2 as *mut Task;
+
+    CoreLocal::set(0, peer.dom_ptr());
+    SCHEDULERS[0].current_task.store(w1_ptr, Ordering::Release);
+    assert_eq!(call_ep(OP_CALL, peer_ep, msg_info(1), 1, 2, 0).0, E_AGAIN);
+    SCHEDULERS[0].current_task.store(w2_ptr, Ordering::Release);
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, peer_n, 0, 0, 0).0, E_AGAIN);
+
+    assert_eq!(teardown_pd(0, E_CLOSED), 0);
+    let _ = teardown_pd(23, E_RESTARTED);
+
+    // Both foreign workers were detached AND had their wait tags cleared (0 teardown ops!).
+    counters::reset();
+    assert_eq!(teardown_task(w1_ptr, E_CLOSED), 0);
+    assert_eq!(teardown_task(w2_ptr, E_CLOSED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0, "teardown_pd must clear worker ep wait tag");
+    assert_eq!(counters::notif_teardown_ops(), 0, "teardown_pd must clear worker notif wait tag");
+
+    // Verify owner's ep queue & notification are completely clean.
+    owner.activate(0);
+    assert_eq!(call_ep(OP_RECV, ep, 0, 0, 0, 0).0, E_AGAIN);
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, n, 0, 0, 0).0, E_AGAIN);
+    assert_eq!(teardown_task(owner.task_ptr(), E_CLOSED), 0);
+    assert_eq!(call_ep(OP_DESTROY, ep, 0, 0, 0, 0).0, 0);
+    assert_eq!(call_notify(OP_DESTROY, n, 0, 0, 0).0, 0);
+}
+
+#[test]
+fn send_full_release_dead_and_signal_bound_work_cleanly() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut srv = TestPd::new(24);
+    let cli = TestPd::new(25);
+    let d25 = srv.insert_domain_cap(25);
+
+    srv.activate(0);
+    let ep = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let n = call_notify(OP_CREATE, 0, 0, 0, 0).1.rsi as u32;
+    let cli_ep = call_ep(OP_GRANT, ep, d25 as u64, rights::CALL as u64, 1, 0).1.rsi as u32;
+
+    // 1. Signal bound wakes a notification waiter and rejects stale generation / OOB entry.
+    let (n_entry, n_obj, n_gen) = signal_target(n).unwrap();
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, n, 0, 0, 0).0, E_AGAIN);
+    assert!(signal_bound(n_entry, n_obj, n_gen, 0x10));
+    let (st, r) = call_ep(OP_WAIT, 0, 0, 0, 0, 0);
+    assert_eq!(st, 0);
+    assert_eq!(r.rsi, 0x10);
+    assert!(!signal_bound(999, n_obj, n_gen, 1), "OOB entry must return false");
+
+    // 2. Fill all 16 queue slots with 16 distinct worker tasks; 17th gets E_FULL with cleared tag.
+    let mut frames: Vec<Box<[u64; 16]>> = (0..17).map(|_| Box::new([0u64; 16])).collect();
+    let mut workers: Vec<Box<Task>> = frames.iter_mut().map(|f| Box::new(Task::new(25, f))).collect();
+    CoreLocal::set(0, cli.dom_ptr());
+    for w in &mut workers[..16] {
+        SCHEDULERS[0].current_task.store(&mut **w as *mut Task, Ordering::Release);
+        assert_eq!(call_ep(OP_SEND, cli_ep, msg_info(1), 0, 0, 0).0, E_AGAIN);
+    }
+    let w17 = &mut *workers[16] as *mut Task;
+    SCHEDULERS[0].current_task.store(w17, Ordering::Release);
+    assert_eq!(call_ep(OP_SEND, cli_ep, msg_info(1), 0, 0, 0).0, E_FULL);
+    counters::reset();
+    assert_eq!(teardown_task(w17, E_CLOSED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0, "E_FULL must clear blocked_on");
+
+    // 3. `release_dead()` closes orphaned objects (after OBJECTS.end_incarnation without teardown_pd),
+    //    wakes all 16 queued callers with E_CLOSED, and clears their wait tags.
+    OBJECTS.end_incarnation(24);
+    assert!(!signal_bound(n_entry, n_obj, n_gen, 1), "dead notification must reject signal_bound");
+    release_dead();
+    counters::reset();
+    for w in &mut workers[..16] {
+        let wp = &mut **w as *mut Task;
+        SCHEDULERS[0].current_task.store(wp, Ordering::Release);
+        assert_eq!(call_ep(OP_WAIT, 0, 0, 0, 0, 0).0, E_CLOSED);
+        assert_eq!(teardown_task(wp, E_CLOSED), 0);
+    }
+    assert_eq!(counters::ep_teardown_ops(), 0, "release_dead must clear all released tags");
+}
+
+#[test]
+fn concurrent_enqueue_vs_teardown_task_never_leaks_waiter_or_sender() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut srv = TestPd::new(18);
+    let mut cli = TestPd::new(19);
+    let d19 = srv.insert_domain_cap(19);
+
+    srv.activate(0);
+    let srv_ep = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let srv_n = call_notify(OP_CREATE, 0, 0, 0, 0).1.rsi as u32;
+    let cli_ep = call_ep(OP_GRANT, srv_ep, d19 as u64, rights::CALL as u64, 1, 0).1.rsi as u32;
+    let cli_ep_rx = call_ep(OP_GRANT, srv_ep, d19 as u64, rights::RECEIVE as u64, 0, 0).1.rsi as u32;
+    let cli_n = call_notify(OP_GRANT, srv_n, d19 as u64, rights::READ as u64, 0).1.rsi as u32;
+
+    let srv_task_addr = srv.task_ptr() as usize;
+    let srv_dom_addr = srv.dom_ptr() as usize;
+    let cli_task_addr = cli.task_ptr() as usize;
+    let cli_dom_addr = cli.dom_ptr() as usize;
+
+    // 1. Race OP_RECV on core 0 against teardown_task on core 1 (Dekker protocol).
+    const ROUNDS: usize = 4_000;
+    let barrier = Arc::new(Barrier::new(2));
+    let done = Arc::new(AtomicBool::new(false));
+    let b2 = barrier.clone();
+    let d2 = done.clone();
+    let killer = std::thread::spawn(move || {
+        CoreLocal::set(1, srv_dom_addr as *const ProtectionDomain);
+        b2.wait();
+        while !d2.load(Ordering::Relaxed) {
+            teardown_task(srv_task_addr as *mut Task, E_RESTARTED);
+            std::thread::yield_now();
+        }
+    });
+    CoreLocal::set(0, srv_dom_addr as *const ProtectionDomain);
+    SCHEDULERS[0].current_task.store(srv_task_addr as *mut Task, Ordering::Release);
+    barrier.wait();
+    for _ in 0..ROUNDS {
+        let _ = call_ep(OP_RECV, srv_ep, 0, 0, 0, 0);
+    }
+    done.store(true, Ordering::Release);
+    killer.join().unwrap();
+    // Final teardown must leave ZERO waiter on srv_ep (verify cli can recv without E_BUSY).
+    teardown_task(srv_task_addr as *mut Task, E_RESTARTED);
+    cli.activate(0);
+    assert_eq!(call_ep(OP_RECV, cli_ep_rx, 0, 0, 0, 0).0, E_AGAIN, "leaked receiver waiter after race");
+    teardown_task(cli_task_addr as *mut Task, E_CLOSED);
+
+    // 2. Race OP_SEND (queued) on core 0 against teardown_task on core 1.
+    let barrier = Arc::new(Barrier::new(2));
+    let done = Arc::new(AtomicBool::new(false));
+    let b2 = barrier.clone();
+    let d2 = done.clone();
+    let killer = std::thread::spawn(move || {
+        CoreLocal::set(1, cli_dom_addr as *const ProtectionDomain);
+        b2.wait();
+        while !d2.load(Ordering::Relaxed) {
+            teardown_task(cli_task_addr as *mut Task, E_CLOSED);
+            std::thread::yield_now();
+        }
+    });
+    CoreLocal::set(0, cli_dom_addr as *const ProtectionDomain);
+    SCHEDULERS[0].current_task.store(cli_task_addr as *mut Task, Ordering::Release);
+    barrier.wait();
+    for _ in 0..ROUNDS {
+        let _ = call_ep(OP_SEND, cli_ep, msg_info(1), 5, 6, 0);
+    }
+    done.store(true, Ordering::Release);
+    killer.join().unwrap();
+    teardown_task(cli_task_addr as *mut Task, E_CLOSED);
+    // Final queue must be completely empty: srv OP_RECV parks (E_AGAIN), never sees stale sender.
+    srv.activate(0);
+    assert_eq!(call_ep(OP_RECV, srv_ep, 0, 0, 0, 0).0, E_AGAIN, "leaked queued sender after race");
+    teardown_task(srv_task_addr as *mut Task, E_CLOSED);
+
+    // 3. Race OP_NOTIFY_WAIT on core 0 against teardown_task on core 1.
+    let barrier = Arc::new(Barrier::new(2));
+    let done = Arc::new(AtomicBool::new(false));
+    let b2 = barrier.clone();
+    let d2 = done.clone();
+    let killer = std::thread::spawn(move || {
+        CoreLocal::set(1, srv_dom_addr as *const ProtectionDomain);
+        b2.wait();
+        while !d2.load(Ordering::Relaxed) {
+            teardown_task(srv_task_addr as *mut Task, E_RESTARTED);
+            std::thread::yield_now();
+        }
+    });
+    CoreLocal::set(0, srv_dom_addr as *const ProtectionDomain);
+    SCHEDULERS[0].current_task.store(srv_task_addr as *mut Task, Ordering::Release);
+    barrier.wait();
+    for _ in 0..ROUNDS {
+        let _ = call_notify(OP_NOTIFY_WAIT, srv_n, 0, 0, 0);
+    }
+    done.store(true, Ordering::Release);
+    killer.join().unwrap();
+    teardown_task(srv_task_addr as *mut Task, E_RESTARTED);
+    // Notification must have zero leaked waiter (cli can wait without E_BUSY).
+    cli.activate(0);
+    assert_eq!(call_notify(OP_NOTIFY_WAIT, cli_n, 0, 0, 0).0, E_AGAIN, "leaked notification waiter after race");
+    teardown_task(cli_task_addr as *mut Task, E_CLOSED);
+
+    srv.activate(0);
+    assert_eq!(call_ep(OP_DESTROY, srv_ep, 0, 0, 0, 0).0, 0);
+    assert_eq!(call_notify(OP_DESTROY, srv_n, 0, 0, 0).0, 0);
+}
+
+#[test]
+fn free_and_teardown_pd_share_identical_close_semantics_and_reply_wakeup() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut srv = TestPd::new(20);
+    let mut cli = TestPd::new(21);
+    let d21 = srv.insert_domain_cap(21);
+
+    srv.activate(0);
+    let srv_ep = call_ep(OP_CREATE, 0, 0, 0, 0, 0).1.rsi as u32;
+    let cli_ep = call_ep(OP_GRANT, srv_ep, d21 as u64, rights::CALL as u64, 0x55, 0).1.rsi as u32;
+
+    // Rendezvous call leaves cli waiting on srv's ReplyCap (not on endpoint queue).
+    assert_eq!(call_ep(OP_RECV, srv_ep, 0, 0, 0, 0).0, E_AGAIN);
+    cli.activate(0);
+    assert_eq!(call_ep(OP_CALL, cli_ep, msg_info(3), 1, 2, 0).0, E_AGAIN);
+    srv.activate(0);
+    assert_eq!(call_ep(OP_WAIT, 0, 0, 0, 0, 0).0, 0);
+
+    // Server dies holding ReplyCap -> teardown_task wakes cli with E_RESTARTED using 0 ep/notif ops!
+    counters::reset();
+    assert_eq!(teardown_task(srv.task_ptr(), E_RESTARTED), 1);
+    assert_eq!(counters::ep_teardown_ops(), 0);
+    assert_eq!(counters::notif_teardown_ops(), 0);
+    cli.activate(0);
+    assert_eq!(call_ep(OP_WAIT, 0, 0, 0, 0, 0).0, E_RESTARTED);
+
+    // Now queue cli on srv_ep and destroy via OP_DESTROY (`close_entry` with None / E_CLOSED).
+    assert_eq!(call_ep(OP_CALL, cli_ep, msg_info(4), 9, 8, 0).0, E_AGAIN);
+    srv.activate(0);
+    assert_eq!(call_ep(OP_DESTROY, srv_ep, 0, 0, 0, 0).0, 0);
+    cli.activate(0);
+    assert_eq!(call_ep(OP_WAIT, 0, 0, 0, 0, 0).0, E_CLOSED);
+    // Destroy cleared cli's wait tag too:
+    counters::reset();
+    assert_eq!(teardown_task(cli.task_ptr(), E_CLOSED), 0);
+    assert_eq!(counters::ep_teardown_ops(), 0);
+}
