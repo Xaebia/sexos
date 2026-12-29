@@ -773,9 +773,9 @@ impl LocalAiDispatcher {
         };
 
         let decision = self.route_with_soma_router(router, spec);
-        self.job_kv_strategies
-            .insert(String::from(job_id), decision.kv_memory_strategy);
         let Some(backend) = decision.backend else {
+            self.job_kv_strategies
+                .insert(String::from(job_id), decision.kv_memory_strategy);
             return Ok(decision);
         };
 
@@ -807,6 +807,8 @@ impl LocalAiDispatcher {
             job.status = AiJobStatus::Dispatched;
             job.started_ms = Some(now_ms);
         }
+        self.job_kv_strategies
+            .insert(String::from(job_id), decision.kv_memory_strategy);
         Ok(decision)
     }
 
@@ -964,7 +966,8 @@ impl LocalAiDispatcher {
         None
     }
 
-    /// Marks a dispatched job completed (or failed) and releases its reserved VRAM.
+    /// Marks a dispatched job completed (or failed), releases its reserved VRAM,
+    /// and prunes any recorded [`KvMemoryStrategy`] hint for that job.
     pub fn finish_job(
         &mut self,
         job_id: &str,
@@ -994,6 +997,7 @@ impl LocalAiDispatcher {
                 }
             }
         }
+        self.job_kv_strategies.remove(job_id);
         Ok(())
     }
 

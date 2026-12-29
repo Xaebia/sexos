@@ -971,3 +971,101 @@ fn live_dispatcher_selects_kv_strategy_across_16k_gate2_crossover() {
         KvMemoryStrategy::RollingMemorMoba
     );
 }
+
+#[test]
+fn job_kv_strategy_not_stale_on_error_and_pruned_on_finish() {
+    let mut ai = LocalAiDispatcher::new();
+    ai.register_device(rtx_3070_device(8_192, 512, true, 55));
+    let mut router = SomaAgentRouter::new(SomaRouterConfig::new(
+        HardwareBudget::rtx_3070_8gb(4_608 * MIB),
+        KvGeometry::new(64, 8, 128),
+    ));
+    let short_spec = AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(4_096);
+    let long_spec = AgentRunSpec::new(&[], 0, false, false).with_expected_output_tokens(65_536);
+
+    // Failed dispatch on missing job leaves no entry.
+    assert_eq!(
+        ai.dispatch_with_soma_router("missing-job", &router, &short_spec, 10),
+        Err(AiError::JobNotFound)
+    );
+    assert_eq!(ai.job_kv_strategy("missing-job"), None);
+
+    // Escalated queued job records strategy, and failed finish_job on Queued does not prune it.
+    let j_esc = submit_llm(&mut ai, 32_768, 20);
+    let d_esc = ai
+        .dispatch_with_soma_router(&j_esc, &router, &long_spec, 21)
+        .unwrap();
+    assert_eq!(d_esc.backend, None);
+    assert_eq!(
+        ai.job_kv_strategy(&j_esc),
+        Some(KvMemoryStrategy::RollingMemorMoba)
+    );
+    assert_eq!(
+        ai.finish_job(&j_esc, true, "not dispatched", 22),
+        Err(AiError::InvalidState)
+    );
+    assert_eq!(
+        ai.job_kv_strategy(&j_esc),
+        Some(KvMemoryStrategy::RollingMemorMoba)
+    );
+
+    // Dispatched job records strategy; re-dispatch error leaves state intact; finish_job prunes it
+    // without touching unrelated jobs.
+    let j_ok = submit_llm(&mut ai, 2_048, 30);
+    let d_ok = ai
+        .dispatch_with_soma_router(&j_ok, &router, &short_spec, 31)
+        .unwrap();
+    assert_eq!(d_ok.backend, Some(ComputeBackend::SexGpuNv));
+    assert_eq!(
+        ai.job_kv_strategy(&j_ok),
+        Some(KvMemoryStrategy::PerLayerTurboKv)
+    );
+    assert_eq!(
+        ai.dispatch_with_soma_router(&j_ok, &router, &long_spec, 32),
+        Err(AiError::InvalidState)
+    );
+    assert_eq!(
+        ai.job_kv_strategy(&j_ok),
+        Some(KvMemoryStrategy::PerLayerTurboKv)
+    );
+
+    ai.finish_job(&j_ok, true, "done", 35).unwrap();
+    assert_eq!(ai.job_kv_strategy(&j_ok), None);
+    assert_eq!(
+        ai.job_kv_strategy(&j_esc),
+        Some(KvMemoryStrategy::RollingMemorMoba)
+    );
+
+    // Re-finish fails without erroring on pruned map.
+    assert_eq!(
+        ai.finish_job(&j_ok, true, "duplicate", 36),
+        Err(AiError::InvalidState)
+    );
+    assert_eq!(ai.job_kv_strategy(&j_ok), None);
+
+    // Failure path via finish_job_with_soma_router also prunes the strategy entry.
+    let j_fail = submit_llm(&mut ai, 2_048, 40);
+    let d_fail = ai
+        .dispatch_with_soma_router(&j_fail, &router, &short_spec, 41)
+        .unwrap();
+    assert_eq!(
+        ai.job_kv_strategy(&j_fail),
+        Some(KvMemoryStrategy::PerLayerTurboKv)
+    );
+    ai.finish_job_with_soma_router(
+        &j_fail,
+        &mut router,
+        d_fail.route.tier,
+        false,
+        false,
+        "boom",
+        45,
+    )
+    .unwrap();
+    assert_eq!(ai.job_kv_strategy(&j_fail), None);
+    assert_eq!(router.consecutive_local_failures(), 1);
+    assert_eq!(
+        ai.job_kv_strategy(&j_esc),
+        Some(KvMemoryStrategy::RollingMemorMoba)
+    );
+}
