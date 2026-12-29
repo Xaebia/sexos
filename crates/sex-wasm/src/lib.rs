@@ -237,7 +237,10 @@ impl<H: Host> State<H> {
         if self.host.console(bytes) { return; }
         self.console.extend_from_slice(bytes);
         let keep = self.limits.console_bytes;
-        if self.console.len() > keep * 2 { let cut = self.console.len() - keep; self.console.drain(..cut); }
+        if self.console.len() > keep.saturating_mul(2) {
+            let cut = self.console.len().saturating_sub(keep);
+            self.console.drain(..cut);
+        }
         self.show_console();
     }
     fn show_console(&mut self) {
@@ -281,10 +284,10 @@ fn link_native<H: Host + 'static>(linker: &mut Linker<State<H>>) -> Result<(), w
         with(&mut c, |d, s| { let r = range(d.len(), p, n)?; s.host.show(&d[r]); Ok(0) })
     })?;
     linker.func_wrap(M, "title", |mut c: Caller<'_, State<H>>, p: i32, n: i32| -> i32 {
-        with(&mut c, |d, s| { let r = range(d.len(), p, n)?; let r = r.start..r.end.min(r.start + 16); s.host.title(&d[r]); Ok(0) })
+        with(&mut c, |d, s| { let r = range(d.len(), p, n)?; let r = r.start..r.end.min(r.start.saturating_add(16)); s.host.title(&d[r]); Ok(0) })
     })?;
     linker.func_wrap(M, "log", |mut c: Caller<'_, State<H>>, p: i32, n: i32| -> i32 {
-        with(&mut c, |d, s| { let r = range(d.len(), p, n)?; let r = r.start..r.end.min(r.start + 512); s.host.log(&d[r]); Ok(0) })
+        with(&mut c, |d, s| { let r = range(d.len(), p, n)?; let r = r.start..r.end.min(r.start.saturating_add(512)); s.host.log(&d[r]); Ok(0) })
     })?;
     // After the close event, waiting again ends the guest: it did not stop by itself.
     linker.func_wrap(M, "next", |mut c: Caller<'_, State<H>>| -> Result<i32, Error> {
@@ -295,7 +298,7 @@ fn link_native<H: Host + 'static>(linker: &mut Linker<State<H>>) -> Result<(), w
         with(&mut c, |d, s| {
             let path = s.place(&d[range(d.len(), pp, pn)?])?;
             let out = range(d.len(), op, on)?;
-            let out = out.start..out.end.min(out.start + s.limits.io_bytes);
+            let out = out.start..out.end.min(out.start.saturating_add(s.limits.io_bytes));
             let got = s.host.read(&path, &mut d[out.clone()])?;
             Ok(got.min(out.len()) as i32)
         })
@@ -316,7 +319,7 @@ fn link_native<H: Host + 'static>(linker: &mut Linker<State<H>>) -> Result<(), w
             if !s.grants.net { return Err(Refusal::NotAllowed); }
             let url: Vec<u8> = d[range(d.len(), up, un)?].to_vec();
             let out = range(d.len(), op, on)?;
-            let out = out.start..out.end.min(out.start + s.limits.io_bytes);
+            let out = out.start..out.end.min(out.start.saturating_add(s.limits.io_bytes));
             let (status, len) = s.host.fetch(&url, &mut d[out.clone()])?;
             Ok((status as i64) << 32 | len.min(out.len()) as i64)
         };
@@ -339,7 +342,10 @@ mod errno {
 
 fn put_u32(d: &mut [u8], at: i32, v: u32) -> Result<(), Refusal> { let r = range(d.len(), at, 4)?; d[r].copy_from_slice(&v.to_le_bytes()); Ok(()) }
 fn put_u64(d: &mut [u8], at: i32, v: u64) -> Result<(), Refusal> { let r = range(d.len(), at, 8)?; d[r].copy_from_slice(&v.to_le_bytes()); Ok(()) }
-fn get_u32(d: &[u8], at: i32) -> Result<u32, Refusal> { let r = range(d.len(), at, 4)?; Ok(u32::from_le_bytes(d[r].try_into().unwrap())) }
+fn get_u32(d: &[u8], at: i32) -> Result<u32, Refusal> {
+    let r = range(d.len(), at, 4)?;
+    Ok(u32::from_le_bytes([d[r.start], d[r.start + 1], d[r.start + 2], d[r.start + 3]]))
+}
 /// WASI calls answer an errno; a bad pointer is `EFAULT`, not a trap.
 fn wasi<H: Host + 'static>(c: &mut Caller<'_, State<H>>, f: impl FnOnce(&mut [u8], &mut State<H>) -> Result<i32, Refusal>) -> i32 {
     let Some(mem) = memory(c) else { return errno::FAULT };
@@ -350,23 +356,48 @@ fn wasi<H: Host + 'static>(c: &mut Caller<'_, State<H>>, f: impl FnOnce(&mut [u8
 fn iovecs(d: &[u8], iovs: i32, count: i32) -> Result<Vec<core::ops::Range<usize>>, Refusal> {
     if !(0..=1024).contains(&count) { return Err(Refusal::Invalid); }
     let mut out = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        let at = iovs.checked_add(i * 8).ok_or(Refusal::Invalid)?;
-        let (base, len) = (get_u32(d, at)?, get_u32(d, at + 4)?);
+    let base_ptr = iovs as u32;
+    for i in 0..(count as u32) {
+        let at = i
+            .checked_mul(8)
+            .and_then(|off| base_ptr.checked_add(off))
+            .ok_or(Refusal::Invalid)?;
+        let at_len = at.checked_add(4).ok_or(Refusal::Invalid)?;
+        let (base, len) = (get_u32(d, at as i32)?, get_u32(d, at_len as i32)?);
         out.push(range(d.len(), base as i32, len as i32)?);
     }
     Ok(out)
 }
 /// `argv` (or an environment) laid out as WASI wants: pointers, then NUL-ended strings.
-fn strings(list: &[Vec<u8>]) -> (u32, u32) { (list.len() as u32, list.iter().map(|a| a.len() as u32 + 1).sum()) }
+fn strings(list: &[Vec<u8>]) -> (u32, u32) {
+    let count = u32::try_from(list.len()).unwrap_or(u32::MAX);
+    let total_bytes = list.iter().fold(0u32, |acc, a| {
+        let with_nul = u32::try_from(a.len())
+            .ok()
+            .and_then(|l| l.checked_add(1))
+            .unwrap_or(u32::MAX);
+        acc.saturating_add(with_nul)
+    });
+    (count, total_bytes)
+}
 fn put_strings(d: &mut [u8], list: &[Vec<u8>], ptrs: i32, buf: i32) -> Result<i32, Refusal> {
+    let ptrs_base = ptrs as u32;
     let mut at = buf as u32;
     for (i, s) in list.iter().enumerate() {
-        put_u32(d, ptrs + 4 * i as i32, at)?;
-        let r = range(d.len(), at as i32, s.len() as i32 + 1)?;
+        let ptr_off = u32::try_from(i)
+            .ok()
+            .and_then(|idx| idx.checked_mul(4))
+            .and_then(|o| ptrs_base.checked_add(o))
+            .ok_or(Refusal::Invalid)?;
+        put_u32(d, ptr_off as i32, at)?;
+        let len_with_nul = u32::try_from(s.len())
+            .ok()
+            .and_then(|l| l.checked_add(1))
+            .ok_or(Refusal::Invalid)?;
+        let r = range(d.len(), at as i32, len_with_nul as i32)?;
         d[r.start..r.end - 1].copy_from_slice(s);
         d[r.end - 1] = 0;
-        at += s.len() as u32 + 1;
+        at = at.checked_add(len_with_nul).ok_or(Refusal::Invalid)?;
     }
     Ok(errno::SUCCESS)
 }
@@ -380,8 +411,8 @@ fn link_wasi<H: Host + 'static>(linker: &mut Linker<State<H>>) -> Result<(), was
             // Iovecs may overlap, so cap the total, not each one: a short write is allowed.
             let mut bytes = Vec::new();
             for r in iovecs(d, iovs, count)? {
-                let room = s.limits.io_bytes - bytes.len();
-                bytes.extend_from_slice(&d[r.start..r.end.min(r.start + room)]);
+                let room = s.limits.io_bytes.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&d[r.start..r.end.min(r.start.saturating_add(room))]);
                 if bytes.len() == s.limits.io_bytes { break; }
             }
             if fd == 2 { for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) { s.host.log(&line[..line.len().min(512)]); } }

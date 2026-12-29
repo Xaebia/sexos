@@ -437,13 +437,14 @@ fn create_section(p: &mut WinProcess, handle_ptr: u64, _size: u64, attributes: u
 }
 
 /// SECTION_IMAGE_INFORMATION for an image file mapped (or to be mapped) at `base`.
-fn image_information(img: &crate::pe::Image, file: &[u8], base: u64) -> [u8; 0x40] {
+fn image_information(img: &crate::pe::Image, file: &[u8], base: u64) -> Option<[u8; 0x40]> {
     let mut b = [0u8; 0x40];
-    let lfanew = u32::from_le_bytes([file[0x3C], file[0x3D], file[0x3E], file[0x3F]]) as usize;
-    let opt = lfanew + 24;
-    let u16_at = |o: usize| file.get(o..o + 2).map(|x| u16::from_le_bytes([x[0], x[1]])).unwrap_or(0);
-    let u32_at = |o: usize| file.get(o..o + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).unwrap_or(0);
-    b[0..8].copy_from_slice(&(if img.entry_rva != 0 { base + img.entry_rva as u64 } else { 0 }).to_le_bytes());
+    let lf = file.get(0x3C..0x40)?;
+    let lfanew = u32::from_le_bytes([lf[0], lf[1], lf[2], lf[3]]) as usize;
+    let opt = lfanew.checked_add(24)?;
+    let u16_at = |o: usize| o.checked_add(2).and_then(|e| file.get(o..e)).map(|x| u16::from_le_bytes([x[0], x[1]])).unwrap_or(0);
+    let u32_at = |o: usize| o.checked_add(4).and_then(|e| file.get(o..e)).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).unwrap_or(0);
+    b[0..8].copy_from_slice(&(if img.entry_rva != 0 { base.wrapping_add(img.entry_rva as u64) } else { 0 }).to_le_bytes());
     b[0x10..0x18].copy_from_slice(&img.stack_reserve.to_le_bytes());
     b[0x18..0x20].copy_from_slice(&img.stack_commit.to_le_bytes());
     b[0x20..0x24].copy_from_slice(&(img.subsystem as u32).to_le_bytes());
@@ -458,7 +459,7 @@ fn image_information(img: &crate::pe::Image, file: &[u8], base: u64) -> [u8; 0x4
     b[0x34..0x38].copy_from_slice(&u32_at(opt + 112).to_le_bytes()); // LoaderFlags
     b[0x38..0x3C].copy_from_slice(&(file.len() as u32).to_le_bytes());
     b[0x3C..0x40].copy_from_slice(&u32_at(opt + 64).to_le_bytes()); // CheckSum
-    b
+    Some(b)
 }
 
 /// NtQuerySection(section, class, buffer, length, *returned).
@@ -468,7 +469,7 @@ fn query_section(p: &mut WinProcess, section: u64, class: u32, buf: u64, len: u6
     if len < 0x40 { return STATUS_INFO_LENGTH_MISMATCH; }
     let data = &p.nt.files[file].1;
     let Ok(img) = crate::pe::Image::parse(data) else { return STATUS_INVALID_IMAGE_FORMAT };
-    let info = image_information(&img, data, img.preferred_base);
+    let Some(info) = image_information(&img, data, img.preferred_base) else { return STATUS_INVALID_IMAGE_FORMAT };
     if p.cell.write_user(buf, &info).is_none() { return STATUS_ACCESS_VIOLATION; }
     if ret != 0 { let _ = put(p, ret, 0x40); }
     STATUS_SUCCESS
@@ -499,8 +500,10 @@ fn map_view(p: &mut WinProcess, section: u64, process: u64, base_ptr: u64, offse
     }
     let mut base = img.preferred_base;
     if p.cell.is_taken(base, size) {
-        base = 0x0000_0001_8000_0000;
-        while p.cell.is_taken(base, size) { base += process::ALLOCATION_GRANULARITY; }
+        let Some(found) = p.cell.find_free_va_aligned(0x0000_0001_8000_0000, size, process::ALLOCATION_GRANULARITY) else {
+            return STATUS_NO_MEMORY;
+        };
+        base = found;
     }
     if p.map_image(&data, base).is_err() { return STATUS_NO_MEMORY; }
     p.nt.modules.push((base, size));
@@ -527,7 +530,8 @@ fn protect(p: &mut WinProcess, process: u64, base_ptr: u64, size_ptr: u64, new: 
     if process != u64::MAX { return STATUS_INVALID_HANDLE; }
     let (Some(base), Some(size)) = (get(p, base_ptr), get(p, size_ptr)) else { return STATUS_ACCESS_VIOLATION };
     let start = base & !(PAGE - 1);
-    let end = (base + size.max(1)).next_multiple_of(PAGE);
+    let Some(raw_end) = base.checked_add(size.max(1)) else { return STATUS_INVALID_PARAMETER };
+    let Some(end) = raw_end.checked_next_multiple_of(PAGE) else { return STATUS_INVALID_PARAMETER };
     let Some(Some(access)) = rights(new) else { return STATUS_INVALID_PARAMETER };
     match p.cell.protect(start, (end - start) / PAGE, access) {
         Ok(old) => {
@@ -593,7 +597,8 @@ fn query_process(p: &mut WinProcess, process: u64, class: u32, buf: u64, len: u6
         37 => { // ProcessImageInformation
             let Some((base, img)) = p.nt.main_image.clone() else { return STATUS_INVALID_INFO_CLASS };
             let file = p.nt.files.iter().find(|f| f.0.ends_with(".exe")).map(|f| f.1.clone()).unwrap_or_default();
-            image_information(&img, &file, base).to_vec()
+            let Some(info) = image_information(&img, &file, base) else { return STATUS_INVALID_IMAGE_FORMAT };
+            info.to_vec()
         }
         1 => { // SystemProcessorInformation: one x86-64 processor
             let mut b = alloc::vec![0u8; 12];
@@ -802,6 +807,12 @@ pub fn unix_call(p: &mut WinProcess, regs: &Regs, host: &mut impl Host) -> Outco
             }
             _ => {}
         }
+    }
+    if handle == crate::winevulkan::WINEVULKAN_UNIXLIB {
+        return crate::winevulkan::unix_call(p, code, args, host);
+    }
+    if handle == crate::window::USER32_UNIXLIB {
+        return crate::window::unix_call(p, code, args, host);
     }
     Outcome::Stop(Stop::Unimplemented { dll: alloc::format!("unixlib#{handle:#x}"), name: alloc::format!("code {code}") })
 }

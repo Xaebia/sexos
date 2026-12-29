@@ -65,6 +65,9 @@ fn main() {
     };
     slice("program_records", &[("const REAP_PER_TICK:", "const WHEEL_SLOTS:"), ("fn stop(", "fn census("), ("fn reap()", "/// How deep"),
           ("fn evict()", "/// Copy into")], "record_lifecycle.rs");
+    slice("program_records", &[("pub const BASE:u32=1024;", "const KSTACK_BYTES:"), ("const PTE_FRAME:u64=", "/// Most records"),
+          ("fn leaf(", "/// BOOT only:"), ("pub fn pool_take()->Option<u64>{", "fn set_present("), ("fn free_pages(", "fn start(")],
+          "program_records_lazy.rs");
     slice("program_workers", &[("fn dead(", "/// The core for"), ("fn worker_row(", "/// A live worker"),
           ("pub fn end(", "fn wake_at("), ("pub fn call(", "        t::SPAWN =>"),
           ("        t::EXIT =>", "        t::TLS =>"), ("        t::WAKE =>", "")],

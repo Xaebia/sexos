@@ -68,8 +68,23 @@ impl<'a, D: BlockDev + ?Sized> Window<'a, D> {
 }
 impl<D: BlockDev + ?Sized> BlockDev for Window<'_, D> {
     fn sectors(&self) -> u64 { self.len }
-    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error> { self.check(lba, buf.len())?; self.dev.read(self.base + lba, buf) }
-    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), Error> { self.check(lba, buf.len())?; self.dev.write(self.base + lba, buf) }
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.check(lba, buf.len())?;
+        let phys = self.base.checked_add(lba).ok_or(Error::Invalid)?;
+        self.dev.read(phys, buf)
+    }
+    fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), Error> {
+        self.check(lba, buf.len())?;
+        let phys = self.base.checked_add(lba).ok_or(Error::Invalid)?;
+        self.dev.write(phys, buf)
+    }
+}
+
+fn byte_range(lba: u64, len: usize) -> Result<core::ops::Range<usize>, Error> {
+    if len % SECTOR != 0 { return Err(Error::Invalid); }
+    let at = usize::try_from(lba).ok().and_then(|s| s.checked_mul(SECTOR)).ok_or(Error::Invalid)?;
+    let end = at.checked_add(len).ok_or(Error::Invalid)?;
+    Ok(at..end)
 }
 
 /// A device held in memory: tests, and boot images Files already has mapped.
@@ -77,15 +92,13 @@ pub struct MemDev<B: AsRef<[u8]>>(pub B);
 impl<B: AsRef<[u8]> + AsMut<[u8]>> BlockDev for MemDev<B> {
     fn sectors(&self) -> u64 { (self.0.as_ref().len() / SECTOR) as u64 }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error> {
-        let at = (lba as usize).checked_mul(SECTOR).ok_or(Error::Invalid)?;
-        let src = self.0.as_ref().get(at..at + buf.len()).ok_or(Error::Invalid)?;
-        if buf.len() % SECTOR != 0 { return Err(Error::Invalid); }
+        let range = byte_range(lba, buf.len())?;
+        let src = self.0.as_ref().get(range).ok_or(Error::Invalid)?;
         buf.copy_from_slice(src); Ok(())
     }
     fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), Error> {
-        let at = (lba as usize).checked_mul(SECTOR).ok_or(Error::Invalid)?;
-        if buf.len() % SECTOR != 0 { return Err(Error::Invalid); }
-        self.0.as_mut().get_mut(at..at + buf.len()).ok_or(Error::Invalid)?.copy_from_slice(buf); Ok(())
+        let range = byte_range(lba, buf.len())?;
+        self.0.as_mut().get_mut(range).ok_or(Error::Invalid)?.copy_from_slice(buf); Ok(())
     }
 }
 /// A read-only device over borrowed bytes (a mapped boot image).
@@ -93,9 +106,33 @@ pub struct RoDev<'a>(pub &'a [u8]);
 impl BlockDev for RoDev<'_> {
     fn sectors(&self) -> u64 { (self.0.len() / SECTOR) as u64 }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error> {
-        let at = (lba as usize).checked_mul(SECTOR).ok_or(Error::Invalid)?;
-        if buf.len() % SECTOR != 0 { return Err(Error::Invalid); }
-        buf.copy_from_slice(self.0.get(at..at + buf.len()).ok_or(Error::Invalid)?); Ok(())
+        let range = byte_range(lba, buf.len())?;
+        buf.copy_from_slice(self.0.get(range).ok_or(Error::Invalid)?); Ok(())
     }
     fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Error> { Err(Error::Io) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memdev_rodev_window_reject_lba_overflow_without_panic() {
+        let mut buf = [0u8; SECTOR];
+        let mut m = MemDev(alloc::vec![0u8; 4 * SECTOR]);
+        let near_max_lba = (usize::MAX / SECTOR) as u64;
+        for bad_lba in [u64::MAX, near_max_lba, near_max_lba.saturating_sub(1), 4] {
+            assert_eq!(m.read(bad_lba, &mut buf), Err(Error::Invalid));
+            assert_eq!(m.write(bad_lba, &buf), Err(Error::Invalid));
+            let mut ro = RoDev(&m.0);
+            assert_eq!(ro.read(bad_lba, &mut buf), Err(Error::Invalid));
+        }
+        // Unaligned buffer rejected before slice indexing.
+        assert_eq!(m.read(0, &mut [0u8; 7]), Err(Error::Invalid));
+        assert_eq!(m.write(0, &[0u8; 7]), Err(Error::Invalid));
+        // Direct Window construction with overflowing base + lba rejected safely.
+        let mut w = Window { dev: &mut m, base: u64::MAX - 1, len: 10 };
+        assert_eq!(w.read(2, &mut buf), Err(Error::Invalid));
+        assert_eq!(w.write(2, &buf), Err(Error::Invalid));
+    }
 }

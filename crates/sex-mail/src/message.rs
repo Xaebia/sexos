@@ -45,13 +45,16 @@ impl Message {
     }
 }
 
-/// `<a@b> <c@d>` → ["a@b", "c@d"].
+/// `<a@b> <c@d>` → ["a@b", "c@d"], skipping malformed or control-tainted IDs.
 pub fn ids(v: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = v;
     while let Some(s) = rest.find('<') {
         let Some(e) = rest[s..].find('>') else { break };
-        out.push(rest[s + 1..s + e].trim().to_string());
+        let id = rest[s + 1..s + e].trim();
+        if !id.is_empty() && !id.chars().any(|c| c.is_control() || c.is_whitespace() || c == '<' || c == '>') {
+            out.push(id.to_string());
+        }
         rest = &rest[s + e + 1..];
     }
     out
@@ -98,7 +101,7 @@ fn param<'a>(p: &'a [(String, String)], k: &str) -> Option<&'a str> { p.iter().f
 fn walk(h: &Headers, body: &[u8], m: &mut Message, depth: usize) {
     let (ct, params) = content_type(h.get("content-type"));
     if ct.starts_with("multipart/") && depth < 8 {
-        if let Some(b) = param(&params, "boundary") {
+        if let Some(b) = param(&params, "boundary").filter(|b| !b.is_empty()) {
             let delim = format!("--{b}");
             let mut parts = Vec::new();
             let mut start: Option<usize> = None;
@@ -109,8 +112,14 @@ fn walk(h: &Headers, body: &[u8], m: &mut Message, depth: usize) {
                 if line_start {
                     if let Some(s) = start {
                         let mut end = at;
-                        if end >= 2 && &body[end - 2..end] == b"\r\n" { end -= 2; } else if end >= 1 && body[end - 1] == b'\n' { end -= 1; }
-                        parts.push(&body[s..end]);
+                        if end.saturating_sub(s) >= 2 && &body[end - 2..end] == b"\r\n" {
+                            end -= 2;
+                        } else if end.saturating_sub(s) >= 1 && body[end - 1] == b'\n' {
+                            end -= 1;
+                        }
+                        if end > s {
+                            parts.push(&body[s..end]);
+                        }
                     }
                     let after = at + delim.len();
                     if body[after..].starts_with(b"--") { break; }
@@ -206,9 +215,32 @@ pub fn decode_words(v: &str) -> String {
     out
 }
 
+/// Strip control characters (`CR`, `LF`, `NUL`, etc.) so a value can never inject
+/// additional RFC 5322 header lines.
+pub(crate) fn sanitize_header(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        if c == '\t' {
+            out.push(' ');
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Strip control characters, whitespace, and angle brackets from a Message-ID token.
+pub(crate) fn sanitize_msg_id(v: &str) -> String {
+    v.chars()
+        .filter(|&c| !c.is_control() && !c.is_whitespace() && c != '<' && c != '>')
+        .collect()
+}
+
 /// Encode a header value as one UTF-8 base64 word when it is not plain ASCII.
+/// Control characters (`CR`, `LF`, `NUL`, etc.) are always stripped to prevent header injection.
 pub fn encode_word(v: &str) -> String {
-    if v.is_ascii() { v.into() } else { format!("=?UTF-8?B?{}?=", b64::encode(v.as_bytes())) }
+    let clean = sanitize_header(v);
+    if clean.is_ascii() { clean } else { format!("=?UTF-8?B?{}?=", b64::encode(clean.as_bytes())) }
 }
 
 /// A plain-text message to send.
@@ -225,11 +257,32 @@ pub struct Draft<'a> {
 
 pub fn compose(d: &Draft) -> Vec<u8> {
     let mut s = String::new();
-    s.push_str(&format!("From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMessage-ID: <{}>\r\n", d.from, d.to.join(", "), encode_word(d.subject), d.date, d.message_id));
-    if let Some(r) = d.in_reply_to { s.push_str(&format!("In-Reply-To: <{r}>\r\n")); }
+    let from = sanitize_header(d.from);
+    let to: Vec<String> = d.to.iter().map(|t| sanitize_header(t)).collect();
+    let date = sanitize_header(d.date);
+    let msg_id = sanitize_msg_id(d.message_id);
+    s.push_str(&format!(
+        "From: {from}\r\nTo: {}\r\nSubject: {}\r\nDate: {date}\r\nMessage-ID: <{msg_id}>\r\n",
+        to.join(", "),
+        encode_word(d.subject),
+    ));
+    if let Some(r) = d.in_reply_to {
+        let r = sanitize_msg_id(r);
+        if !r.is_empty() {
+            s.push_str(&format!("In-Reply-To: <{r}>\r\n"));
+        }
+    }
     if !d.references.is_empty() {
-        let refs: Vec<String> = d.references.iter().map(|r| format!("<{r}>")).collect();
-        s.push_str(&format!("References: {}\r\n", refs.join(" ")));
+        let refs: Vec<String> = d
+            .references
+            .iter()
+            .map(|r| sanitize_msg_id(r))
+            .filter(|r| !r.is_empty())
+            .map(|r| format!("<{r}>"))
+            .collect();
+        if !refs.is_empty() {
+            s.push_str(&format!("References: {}\r\n", refs.join(" ")));
+        }
     }
     s.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\nUser-Agent: Valentine (SexOS)\r\n\r\n");
     for line in d.body.split('\n') { s.push_str(line.trim_end_matches('\r')); s.push_str("\r\n"); }

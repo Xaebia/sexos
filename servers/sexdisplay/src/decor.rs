@@ -296,6 +296,18 @@ fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize
     }
     split(1, t1);
     if !any { return; }
+    if crate::organza_out::pending() {
+        // Window content still deferred to the GPU under marked pixels: copy it now.
+        // Skipped when nothing is deferred; empty mark words are stepped over whole.
+        let mut x = x0;
+        while x < x1 {
+            if mark[x / 64] == 0 { x = (x / 64 + 1) * 64; continue; }
+            if mark[x / 64] >> (x % 64) & 1 == 0 { x += 1; continue; }
+            let a = x;
+            while x < x1 && mark[x / 64] >> (x % 64) & 1 != 0 { x += 1; }
+            crate::organza_out::take(y, a, x);
+        }
+    }
     let t2 = cycles_now();
     crate::selected_row_start();
     let back = crate::bg(y, h);

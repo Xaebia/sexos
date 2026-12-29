@@ -166,7 +166,6 @@ impl DnsCache {
     }
 
     #[inline]
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.entries == 0
     }

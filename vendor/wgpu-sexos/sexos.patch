@@ -1,0 +1,360 @@
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/build.rs vendor/wgpu-sexos/wgpu-30.0.2/build.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/build.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-30.0.2/build.rs	2026-12-23 07:53:19.445341316 +0000
+@@ -17,6 +17,8 @@
+         vulkan: { any(
+             // The `vulkan` feature enables the Vulkan backend only on "native Vulkan" platforms, i.e. Windows/Linux/Android
+             all(any(windows, target_os = "linux", target_os = "android", target_os = "freebsd"), feature = "vulkan"),
++            // SexOS (x86_64-sex-std, target_os = "hermit"): Mesa NVK is linked into the program
++            all(target_os = "hermit", feature = "vulkan"),
+             // On Apple platforms, however, we require the `vulkan-portability` feature
+             // to explicitly opt-in to Vulkan since it's meant to be used with MoltenVK.
+             all(target_vendor = "apple", feature = "vulkan-portability")
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/api/adapter.rs vendor/wgpu-sexos/wgpu-30.0.2/src/api/adapter.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/api/adapter.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-30.0.2/src/api/adapter.rs	2026-12-23 07:53:19.445624123 +0000
+@@ -63,7 +63,19 @@
+         async move {
+             device
+                 .await
+-                .map(|(device, queue)| (Device { inner: device }, Queue { inner: queue }))
++                .map(|(device, queue)| {
++                    let device = Device { inner: device };
++                    // SexOS: a lost device otherwise only shows later as an invalid
++                    // object; say why at once (the program's panic hook logs to serial).
++                    // A program that sets its own callback replaces this one.
++                    #[cfg(target_os = "hermit")]
++                    device.set_device_lost_callback(|reason, message| {
++                        if reason != crate::DeviceLostReason::Destroyed {
++                            panic!("wgpu device lost: {reason:?}: {message}");
++                        }
++                    });
++                    (device, Queue { inner: queue })
++                })
+         }
+     }
+ 
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/util/device.rs vendor/wgpu-sexos/wgpu-30.0.2/src/util/device.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/util/device.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-30.0.2/src/util/device.rs	2026-12-23 07:53:19.450548553 +0000
+@@ -69,7 +69,14 @@
+ 
+             buffer
+                 .get_mapped_range_mut(..)
+-                .expect("Failed to get mapped range for buffer created with mapped_at_creation")
++                // SexOS: name the buffer and the reason, so an x17 log says what failed.
++                .unwrap_or_else(|e| {
++                    panic!(
++                        "Failed to get mapped range for buffer created with mapped_at_creation: \
++                         label={:?} size={} usage={:?}: {e:?}",
++                        descriptor.label, padded_size, descriptor.usage
++                    )
++                })
+                 .slice(..unpadded_size as usize)
+                 .copy_from_slice(descriptor.contents);
+             buffer.unmap();
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2/Cargo.toml vendor/wgpu-sexos/wgpu-core-30.0.2/Cargo.toml
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2/Cargo.toml	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-core-30.0.2/Cargo.toml	2026-12-23 07:53:19.450821890 +0000
+@@ -216,6 +216,10 @@
+ version = "30.0.0"
+ optional = true
+ 
++[target.'cfg(target_os = "hermit")'.dependencies.wgpu-hal]
++version = "30.0.0"
++features = ["vulkan"]
++
+ [target.'cfg(not(target_has_atomic = "64"))'.dependencies.portable-atomic]
+ version = "1.10"
+ optional = true
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2/build.rs vendor/wgpu-sexos/wgpu-core-30.0.2/build.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-core-30.0.2/build.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-core-30.0.2/build.rs	2026-12-23 07:53:19.450821890 +0000
+@@ -18,6 +18,7 @@
+         ) },
+         vulkan: { any(
+             all(windows_linux_android, feature = "vulkan"), // Regular Vulkan
++            all(target_os = "hermit", feature = "vulkan"), // SexOS (x86_64-sex-std): Mesa NVK linked in
+             all(target_vendor = "apple", feature = "vulkan-portability") // Vulkan Portability on Apple
+         ) },
+         drm: { all(
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/Cargo.toml vendor/wgpu-sexos/wgpu-hal-30.0.2/Cargo.toml
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/Cargo.toml	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/Cargo.toml	2026-12-23 07:53:19.456802963 +0000
+@@ -325,10 +325,17 @@
+ ]
+ default-features = false
+ 
+-[target.'cfg(not(target_arch = "wasm32"))'.dependencies.ash]
++[target.'cfg(not(any(target_arch = "wasm32", target_os = "hermit")))'.dependencies.ash]
+ version = "0.38"
+ optional = true
+ 
++# SexOS: no dynamic loader, the driver is linked in (see vulkan::sexos_static)
++[target.'cfg(target_os = "hermit")'.dependencies.ash]
++version = "0.38"
++optional = true
++default-features = false
++features = ["debug", "std"]
++
+ [target.'cfg(not(target_arch = "wasm32"))'.dependencies.gpu-allocator]
+ version = "0.28"
+ features = ["hashbrown"]
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/device.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/device.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/device.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/device.rs	2026-12-25 04:24:29.299816003 +0000
+@@ -16,6 +16,14 @@
+ use crate::TlasInstance;
+ 
+ impl super::DeviceShared {
++    /// SexOS keeps pipelines that bring no cache in a file, see `pipeline_file`.
++    fn spare_pipeline_cache(&self) -> vk::PipelineCache {
++        #[cfg(target_os = "hermit")]
++        return super::pipeline_file::cache_for(&self.raw);
++        #[cfg(not(target_os = "hermit"))]
++        vk::PipelineCache::null()
++    }
++
+     /// Set the name of `object` to `name`.
+     ///
+     /// If `name` contains an interior null byte, then the name set will be truncated to that byte.
+@@ -2164,7 +2172,7 @@
+         let pipeline_cache = desc
+             .cache
+             .map(|it| it.raw)
+-            .unwrap_or(vk::PipelineCache::null());
++            .unwrap_or_else(|| self.shared.spare_pipeline_cache());
+ 
+         let mut raw_vec = {
+             profiling::scope!("vkCreateGraphicsPipelines");
+@@ -2247,7 +2255,7 @@
+         let pipeline_cache = desc
+             .cache
+             .map(|it| it.raw)
+-            .unwrap_or(vk::PipelineCache::null());
++            .unwrap_or_else(|| self.shared.spare_pipeline_cache());
+ 
+         let mut raw_vec = {
+             profiling::scope!("vkCreateComputePipelines");
+@@ -2379,7 +2387,7 @@
+         let pipeline_cache = desc
+             .cache
+             .map(|it| it.raw)
+-            .unwrap_or(vk::PipelineCache::null());
++            .unwrap_or_else(|| self.shared.spare_pipeline_cache());
+ 
+         let fns = self
+             .shared
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/instance.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/instance.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/instance.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/instance.rs	2026-12-23 07:53:19.462552647 +0000
+@@ -579,7 +579,14 @@
+             // a new release can happen.
+             #[cfg(target_env = "ohos")]
+             let loaded = ash::Entry::load_from("libvulkan.so");
+-            #[cfg(not(target_env = "ohos"))]
++            // SexOS has no dynamic loader: the program links Mesa NVK, whose
++            // `vk_icdGetInstanceProcAddr` is the Vulkan entry, plus the
++            // loader's own answers (layers) in `sexos_static`.
++            #[cfg(target_os = "hermit")]
++            let loaded: Result<ash::Entry, core::convert::Infallible> = Ok(ash::Entry::from_static_fn(ash::StaticFn {
++                get_instance_proc_addr: super::sexos_static::get_instance_proc_addr,
++            }));
++            #[cfg(not(any(target_env = "ohos", target_os = "hermit")))]
+             let loaded = ash::Entry::load();
+             loaded
+         }
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/mod.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/mod.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/mod.rs	2006-07-24 01:21:28.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/mod.rs	2026-12-25 04:24:29.303678896 +0000
+@@ -31,9 +31,57 @@
+ mod device;
+ mod drm;
+ mod instance;
++#[cfg(target_os = "hermit")]
++mod pipeline_file;
+ mod sampler;
+ mod semaphore_list;
+ mod swapchain;
++#[cfg(target_os = "hermit")]
++mod sexos_static {
++    //! SexOS links the Vulkan driver (Mesa NVK) into each program: no loader,
++    //! no `dlopen`. The ICD's exported entry is the instance proc-addr.
++    use ash::vk;
++    use core::ffi::{c_char, CStr};
++    unsafe extern "system" {
++        fn vk_icdGetInstanceProcAddr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction;
++    }
++
++    /// The loader's part of `vkGetInstanceProcAddr`: an ICD leaves layer
++    /// enumeration to the loader (Mesa returns null for it), and ash panics on
++    /// a null entry when wgpu asks. There are no layers on SexOS: answer 0.
++    pub unsafe extern "system" fn get_instance_proc_addr(instance: vk::Instance, name: *const c_char) -> vk::PFN_vkVoidFunction {
++        let found = unsafe { vk_icdGetInstanceProcAddr(instance, name) };
++        if found.is_some() || name.is_null() {
++            return found;
++        }
++        let wanted = unsafe { CStr::from_ptr(name) }.to_bytes();
++        // SAFETY: each stub has the signature its name stands for; callers cast back.
++        unsafe {
++            match wanted {
++                b"vkEnumerateInstanceLayerProperties" => Some(core::mem::transmute::<vk::PFN_vkEnumerateInstanceLayerProperties, unsafe extern "system" fn()>(no_instance_layers)),
++                b"vkEnumerateDeviceLayerProperties" => Some(core::mem::transmute::<vk::PFN_vkEnumerateDeviceLayerProperties, unsafe extern "system" fn()>(no_device_layers)),
++                b"vkEnumerateInstanceVersion" => Some(core::mem::transmute::<vk::PFN_vkEnumerateInstanceVersion, unsafe extern "system" fn()>(instance_version)),
++                _ => None,
++            }
++        }
++    }
++
++    unsafe extern "system" fn no_instance_layers(count: *mut u32, _props: *mut vk::LayerProperties) -> vk::Result {
++        unsafe { *count = 0 };
++        vk::Result::SUCCESS
++    }
++
++    unsafe extern "system" fn no_device_layers(_device: vk::PhysicalDevice, count: *mut u32, _props: *mut vk::LayerProperties) -> vk::Result {
++        unsafe { *count = 0 };
++        vk::Result::SUCCESS
++    }
++
++    /// Only when the ICD has no `vkEnumerateInstanceVersion` (a 1.0 driver).
++    unsafe extern "system" fn instance_version(version: *mut u32) -> vk::Result {
++        unsafe { *version = vk::API_VERSION_1_0 };
++        vk::Result::SUCCESS
++    }
++}
+ 
+ pub use adapter::PhysicalDeviceFeatures;
+ 
+@@ -545,6 +593,8 @@
+             self.raw
+                 .destroy_descriptor_set_layout(self.empty_descriptor_set_layout, None)
+         };
++        #[cfg(target_os = "hermit")]
++        pipeline_file::close(&self.raw);
+         if self.drop_guard.is_none() {
+             unsafe { self.raw.destroy_device(None) };
+         }
+diff -ruN -x .cargo-ok -x .cargo_vcs_info.json -x Cargo.lock /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/pipeline_file.rs vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/pipeline_file.rs
+--- /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-hal-30.0.2/src/vulkan/pipeline_file.rs	1970-01-01 00:00:00.000000000 +0000
++++ vendor/wgpu-sexos/wgpu-hal-30.0.2/src/vulkan/pipeline_file.rs	2026-12-25 04:24:29.275516987 +0000
+@@ -0,0 +1,120 @@
++//! SexOS: compiled pipelines are kept in a file between starts of a program.
++//!
++//! Every pipeline made without a cache of its own goes through one `VkPipelineCache`. It starts
++//! from the file that `WGPU_PIPELINE_FILE` names and is written back a few seconds after the last
++//! new pipeline. The driver refuses data of another driver build by itself (the UUID in the
++//! data's header), so an old file only means that everything is compiled once more.
++
++extern crate std;
++
++use alloc::{format, string::String, vec::Vec};
++use ash::vk;
++use std::{
++    sync::{Mutex, MutexGuard},
++    time::Duration,
++};
++
++struct Open {
++    device: ash::Device,
++    cache: vk::PipelineCache,
++    path: String,
++    /// How many pipelines were asked for, and the bytes in the file.
++    asked: usize,
++    in_file: usize,
++}
++
++static OPEN: Mutex<Option<Open>> = Mutex::new(None);
++
++fn open() -> MutexGuard<'static, Option<Open>> {
++    OPEN.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++/// The cache for a pipeline that brings none; null when no file is named.
++pub(super) fn cache_for(device: &ash::Device) -> vk::PipelineCache {
++    let mut open = open();
++    if let Some(o) = open.as_mut() {
++        if o.device.handle() != device.handle() {
++            return vk::PipelineCache::null();
++        }
++        o.asked += 1;
++        return o.cache;
++    }
++    let Ok(path) = std::env::var("WGPU_PIPELINE_FILE") else {
++        return vk::PipelineCache::null();
++    };
++    let data = std::fs::read(&path).unwrap_or_default();
++    let make = |data: &[u8]| {
++        let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
++        // SAFETY: the device lives until `close`; the driver checks the data's header.
++        unsafe { device.create_pipeline_cache(&info, None) }
++    };
++    let Ok(cache) = make(&data).or_else(|_| make(&[])) else {
++        return vk::PipelineCache::null();
++    };
++    std::eprintln!("[pipelines] {} bytes from {path}", data.len());
++    *open = Some(Open {
++        device: device.clone(),
++        cache,
++        path,
++        asked: 1,
++        in_file: data.len(),
++    });
++    let _ = std::thread::Builder::new()
++        .name("pipelines".into())
++        .spawn(|| {
++            let (mut seen, mut kept) = (0, 0);
++            loop {
++                std::thread::sleep(Duration::from_secs(5));
++                let mut open = self::open();
++                let Some(o) = open.as_mut() else { return };
++                // quiet for a while: write what is new
++                if o.asked == seen && o.asked != kept {
++                    kept = o.asked;
++                    o.save();
++                }
++                seen = o.asked;
++            }
++        });
++    cache
++}
++
++/// Before the device goes.
++pub(super) fn close(device: &ash::Device) {
++    let mut open = open();
++    if open.as_ref().is_some_and(|o| o.device.handle() == device.handle()) {
++        if let Some(o) = open.take() {
++            // SAFETY: nothing else holds the cache once it is out of `OPEN`.
++            unsafe { o.device.destroy_pipeline_cache(o.cache, None) };
++        }
++    }
++}
++
++impl Open {
++    fn save(&mut self) {
++        // SAFETY: the cache is alive while it is in `OPEN`, and the driver locks it itself.
++        let data: Vec<u8> = match unsafe { self.device.get_pipeline_cache_data(self.cache) } {
++            Ok(data) => data,
++            Err(e) => {
++                std::eprintln!("[pipelines] not kept: {e}");
++                return;
++            }
++        };
++        if data.len() == self.in_file {
++            return;
++        }
++        // a half-written file must never get the real name
++        let new = format!("{}.new", self.path);
++        let written = std::path::Path::new(&self.path)
++            .parent()
++            .map_or(Ok(()), std::fs::create_dir_all)
++            .and_then(|()| std::fs::write(&new, &data))
++            .and_then(|()| std::fs::rename(&new, &self.path));
++        match written {
++            Ok(()) => {
++                std::eprintln!("[pipelines] {} asked for, {} bytes kept", self.asked, data.len());
++                self.in_file = data.len();
++            }
++            Err(e) => std::eprintln!("[pipelines] not kept: {e}"),
++        }
++    }
++}

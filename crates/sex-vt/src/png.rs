@@ -33,9 +33,16 @@ const ADAM7: [(usize, usize, usize, usize); 7] = [(0, 0, 8, 8), (4, 0, 8, 8), (0
 
 fn be32(b: &[u8]) -> usize { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize }
 
-/// Decodes a PNG into (width, height, 0xAARRGGBB pixels).
+/// Decodes a PNG into (width, height, 0xAARRGGBB pixels) under [`MAX_PIXELS`] * 4 bytes.
+#[cfg(test)]
 pub fn decode(bytes: &[u8]) -> Result<(usize, usize, Vec<u32>), PngError> {
+    decode_with_cap(bytes, MAX_PIXELS * 4)
+}
+
+/// Decodes a PNG enforcing `cap_bytes` on both output pixel buffer and inflated scanlines.
+pub fn decode_with_cap(bytes: &[u8], cap_bytes: usize) -> Result<(usize, usize, Vec<u32>), PngError> {
     if bytes.len() < 8 || bytes[..8] != *b"\x89PNG\r\n\x1a\n" { return Err(PngError::Signature); }
+    let idat_cap = cap_bytes.min(MAX_PIXELS * 4);
     let mut at = 8;
     let mut hdr: Option<Header> = None;
     let mut palette: Vec<u32> = Vec::new();
@@ -44,20 +51,37 @@ pub fn decode(bytes: &[u8]) -> Result<(usize, usize, Vec<u32>), PngError> {
     while at + 8 <= bytes.len() {
         let len = be32(&bytes[at..]);
         let kind = &bytes[at + 4..at + 8];
-        let body = bytes.get(at + 8..at + 8 + len).ok_or(PngError::Data)?;
-        at += 12 + len; // length, type, body, CRC (not checked: the stream is local)
+        let body_start = at.checked_add(8).ok_or(PngError::Data)?;
+        let body_end = body_start.checked_add(len).ok_or(PngError::Data)?;
+        let body = bytes.get(body_start..body_end).ok_or(PngError::Data)?;
+        at = body_end.checked_add(4).ok_or(PngError::Data)?; // CRC (not checked: the stream is local)
         match kind {
             b"IHDR" => {
                 if body.len() < 13 { return Err(PngError::Header); }
                 let h = Header { w: be32(body), h: be32(&body[4..]), depth: body[8], ctype: body[9], interlace: body[12] == 1 };
                 if !h.valid() || body[10] != 0 || body[11] != 0 || body[12] > 1 { return Err(PngError::Unsupported); }
                 if h.w == 0 || h.h == 0 { return Err(PngError::Header); }
-                if h.w > MAX_SIDE || h.h > MAX_SIDE || h.w * h.h > MAX_PIXELS { return Err(PngError::TooLarge); }
+                let px = h.w.checked_mul(h.h).ok_or(PngError::TooLarge)?;
+                if h.w > MAX_SIDE || h.h > MAX_SIDE || px > MAX_PIXELS || px.checked_mul(4).is_none_or(|b| b > cap_bytes) {
+                    return Err(PngError::TooLarge);
+                }
                 hdr = Some(h);
             }
-            b"PLTE" => palette = body.chunks_exact(3).map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect(),
-            b"tRNS" => trns = body.to_vec(),
-            b"IDAT" => { if idat.len() + body.len() > 256 * 1024 * 1024 { return Err(PngError::TooLarge); } idat.extend_from_slice(body) }
+            b"PLTE" => {
+                if hdr.is_none() { return Err(PngError::Header); }
+                palette = body.chunks_exact(3).map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect();
+            }
+            b"tRNS" => {
+                if hdr.is_none() { return Err(PngError::Header); }
+                trns = body.to_vec();
+            }
+            b"IDAT" => {
+                if hdr.is_none() { return Err(PngError::Header); }
+                let next_len = idat.len().checked_add(body.len()).ok_or(PngError::TooLarge)?;
+                if next_len > idat_cap { return Err(PngError::TooLarge); }
+                idat.try_reserve(body.len()).map_err(|_| PngError::TooLarge)?;
+                idat.extend_from_slice(body);
+            }
             b"IEND" => break,
             _ => {}
         }
@@ -67,7 +91,16 @@ pub fn decode(bytes: &[u8]) -> Result<(usize, usize, Vec<u32>), PngError> {
     let passes: Vec<(usize, usize, usize, usize, usize, usize)> = if h.interlace {
         ADAM7.iter().map(|&(x0, y0, dx, dy)| (x0, y0, dx, dy, (h.w + dx - 1 - x0) / dx, (h.h + dy - 1 - y0) / dy)).filter(|p| p.4 > 0 && p.5 > 0).collect()
     } else { vec![(0, 0, 1, 1, h.w, h.h)] };
-    let need: usize = passes.iter().map(|p| (h.row_bytes(p.4) + 1) * p.5).sum();
+    let mut need: usize = 0;
+    for p in &passes {
+        let step = h.row_bytes(p.4).checked_add(1).and_then(|rb| rb.checked_mul(p.5)).ok_or(PngError::TooLarge)?;
+        need = need.checked_add(step).ok_or(PngError::TooLarge)?;
+    }
+    // Bound combined raw scanlines + final RGBA buffer against `cap_bytes`.
+    let out_bytes = h.w.checked_mul(h.h).and_then(|px| px.checked_mul(4)).ok_or(PngError::TooLarge)?;
+    if need > cap_bytes.saturating_mul(2) || need.saturating_add(out_bytes) > cap_bytes.saturating_mul(3) {
+        return Err(PngError::TooLarge);
+    }
     let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, need).map_err(|_| PngError::Inflate)?;
     if raw.len() < need { return Err(PngError::Data); }
     drop(idat);

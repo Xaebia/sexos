@@ -22,6 +22,9 @@ struct sexos_nvk_progress {
    uint32_t refs;
    uint64_t context;                        /* the service's context id */
    const struct sexos_nvk3_status *status;  /* NULL once the context is gone */
+   /* The last point the GPU has passed, which each batch writes into the
+    * program's own memory. NULL without one; may skip points. */
+   const uint64_t *done;
    uint64_t final;                          /* completed value when it went */
    uint32_t lost;                           /* loss reason when it went */
 };

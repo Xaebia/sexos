@@ -4,18 +4,42 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sexos-sexfs.XXXXXX")"
 trap 'rm -rf "$TEST_DIR"' EXIT
+# Capture combined stdout+stderr to a log so failures never lose errors behind a grep filter.
+run_logged() {
+  local label="$1" log="$2" pattern="$3"
+  shift 3
+  local rc=0
+  if "$@" >"$log" 2>&1; then
+    if ! grep -E -- "$pattern" "$log"; then
+      echo "[sexfs.host.gate] FAIL $label produced no lines matching /$pattern/ (tail of full output):" >&2
+      tail -n 120 "$log" >&2
+      return 1
+    fi
+  else
+    rc=$?
+    echo "[sexfs.host.gate] FAIL $label exited $rc (tail of full output):" >&2
+    tail -n 120 "$log" >&2
+    return "$rc"
+  fi
+}
 rustc --edition=2021 --test -O -C overflow-checks=on -A dead_code "$ROOT_DIR/tests/sexfs.rs" -o "$TEST_DIR/tests"
 "$TEST_DIR/tests"
 # At scale: hundreds of files to several MiB, verify after every operation, the offline
 # checker at every remount, and replace-through-saving-name against power cuts. One run
-# each: pipefail fails the gate when the test does.
+# each: run_logged fails the gate with the raw log tail when the test does.
 rustc --edition=2021 --test -O -C overflow-checks=on -A dead_code -A private_interfaces --cfg 'feature="repair"' "$ROOT_DIR/tests/sexfs_scale.rs" -o "$TEST_DIR/scale"
-"$TEST_DIR/scale" --exact hundreds_of_files_to_several_mib_match_a_model_with_verify_after_every_operation --nocapture 2>&1 | grep -E '^\[sexfs\.scale\]'
-"$TEST_DIR/scale" --exact a_power_cut_while_replacing_a_file_leaves_the_old_or_the_new_whole --nocapture 2>&1 | grep -E '^\[sexfs\.replace\]'
-"$TEST_DIR/scale" --exact a_power_cut_while_saving_a_version_leaves_old_or_new_and_never_loses_the_version --nocapture 2>&1 | grep -E '^\[sexfs\.keep\]'
+run_logged scale_model "$TEST_DIR/scale_model.log" '^\[sexfs\.scale\]' \
+  "$TEST_DIR/scale" --exact hundreds_of_files_to_several_mib_match_a_model_with_verify_after_every_operation --nocapture
+run_logged scale_replace "$TEST_DIR/scale_replace.log" '^\[sexfs\.replace\]' \
+  "$TEST_DIR/scale" --exact a_power_cut_while_replacing_a_file_leaves_the_old_or_the_new_whole --nocapture
+run_logged scale_keep "$TEST_DIR/scale_keep.log" '^\[sexfs\.keep\]' \
+  "$TEST_DIR/scale" --exact a_power_cut_while_saving_a_version_leaves_old_or_new_and_never_loses_the_version --nocapture
 # Files' advisory lock table (fs::LOCK): shared and exclusive holders, ended runs.
 rustc --edition=2021 --test -O "$ROOT_DIR/servers/sexfiles/src/file_locks.rs" -o "$TEST_DIR/file-locks"
 "$TEST_DIR/file-locks"
+# When Files may go on with its own check of the tree: not between two quick requests.
+rustc --edition=2021 --test -O "$ROOT_DIR/servers/sexfiles/src/scrub_pace.rs" -o "$TEST_DIR/scrub-pace"
+"$TEST_DIR/scrub-pace"
 # A volume laid out by the allocator sexfs had before tree blocks moved to the top of
 # the disk (2026-11-19): the same on-disk format, tree blocks between data. Written by
 # this test file built against that allocator, then mounted, read and grown by today's.
@@ -33,9 +57,11 @@ for head,old in (('fn alloc_meta(&mut self) -> Result<u64> {\n','return self.all
 open(sys.argv[2],'w').write(s)
 PY
 rustc --edition=2021 --test -O -A dead_code -A warnings "$TEST_DIR/legacy/tests/sexfs.rs" -o "$TEST_DIR/legacy/t"
-SEXFS_WRITE_LEGACY_IMAGE="$TEST_DIR/legacy.img" "$TEST_DIR/legacy/t" --exact legacy_layout_image_is_written_when_asked --nocapture 2>&1 | grep -E '^\[sexfs\.layout\]|test result' || true
+run_logged legacy_write "$TEST_DIR/legacy_write.log" '^\[sexfs\.layout\]|test result' \
+  env SEXFS_WRITE_LEGACY_IMAGE="$TEST_DIR/legacy.img" "$TEST_DIR/legacy/t" --exact legacy_layout_image_is_written_when_asked --nocapture
 test -s "$TEST_DIR/legacy.img"
-SEXFS_LEGACY_IMAGE="$TEST_DIR/legacy.img" "$TEST_DIR/tests" --exact a_volume_laid_out_the_old_way_mounts_reads_and_grows --nocapture 2>&1 | grep -E '^\[sexfs\.legacy\]'
+run_logged legacy_mount "$TEST_DIR/legacy_mount.log" '^\[sexfs\.legacy\]' \
+  env SEXFS_LEGACY_IMAGE="$TEST_DIR/legacy.img" "$TEST_DIR/tests" --exact a_volume_laid_out_the_old_way_mounts_reads_and_grows --nocapture
 SEXFS_LEGACY_IMAGE="$TEST_DIR/legacy.img" "$TEST_DIR/tests" --exact a_volume_laid_out_the_old_way_mounts_reads_and_grows >/dev/null
 # Negative controls: each broken ordering must be caught by the power-cut test.
 mutant() {
@@ -51,13 +77,9 @@ PY
   if "$TEST_DIR/$1/t" --test-threads=1 a_power_cut >/dev/null 2>&1; then echo "[sexfs.negative] FAIL survived=$1"; exit 1; fi
   echo "[sexfs.negative] rejected=$1"
 }
-mutant no_flush_before_superblock 'for i in 0..self.mem.slots.len() {
-            if self.mem.slots[i].dirty { self.write_slot(i)?; }
-        }
-        self.dev.flush().map_err(|_| Error::Io)?;' 'for i in 0..self.mem.slots.len() {
-            if self.mem.slots[i].dirty { self.write_slot(i)?; }
-        }'
-mutant overwrite_in_place 'if gen_of(&self.mem.cache[i]) == self.tx { self.mem.slots[i].dirty = true; return Ok((block, i)); }' 'self.mem.slots[i].dirty = true; return Ok((block, i));'
+mutant no_flush_before_superblock 'self.flush_dirty_slots()?;
+        self.dev.flush().map_err(|_| Error::Io)?;' 'self.flush_dirty_slots()?;'
+mutant overwrite_in_place 'if node_gen == self.tx { self.mem.slots[i].dirty = true; return Ok((block, i)); }' 'self.mem.slots[i].dirty = true; return Ok((block, i));'
 mutant one_superblock 'self.dev.write(generation % SB_SLOTS, self.mem.scratch)' 'self.dev.write(0, self.mem.scratch)'
 # Format 2: a commit that does not save its free-space map, and a release that frees a
 # block another file still shares, must be caught too.
@@ -76,6 +98,9 @@ PY
   echo "[sexfs.negative] rejected=$1"
 }
 mutant_space shared_freed_on_release 'if !self.shared {
+            if self.epoch_count > 0 {
+                return self.retain_blocks(start, len, 0);
+            }
             for b in start..start + len { self.release(b); }' 'if true {
             for b in start..start + len { self.release(b); }'
 mutant_space stale_map_group 'if self.get(k)? && self.value[..self.value_len] == v[..len] { return Ok(()); }' 'if self.get(k)? { return Ok(()); }'
@@ -103,12 +128,15 @@ if SEXFS_SCALE_SEED=4 "$TEST_DIR/no_floor/scale" --exact hundreds_of_files_to_se
 echo "[sexfs.negative] rejected=no_separator_floor_scale"
 # A volume that build leaves is healed in place by today's (what Files does at mount).
 SEXFS_WRITE_OVERWRITE_IMAGE="$TEST_DIR/overwrite.img" "$TEST_DIR/no_floor/t" --exact sexfs::overwrite_tests::overwrite_damage_image_is_written_when_asked >/dev/null
-SEXFS_OVERWRITE_IMAGE="$TEST_DIR/overwrite.img" "$TEST_DIR/tests" --exact sexfs::overwrite_tests::an_overwrite_damaged_volume_heals --nocapture 2>&1 | grep -E '^\[sexfs\.overwrite\.heal\]'
+run_logged overwrite_heal "$TEST_DIR/overwrite_heal.log" '^\[sexfs\.overwrite\.heal\]' \
+  env SEXFS_OVERWRITE_IMAGE="$TEST_DIR/overwrite.img" "$TEST_DIR/tests" --exact sexfs::overwrite_tests::an_overwrite_damaged_volume_heals --nocapture
 SEXFS_OVERWRITE_IMAGE="$TEST_DIR/overwrite.img" "$TEST_DIR/tests" --exact sexfs::overwrite_tests::an_overwrite_damaged_volume_heals >/dev/null
 # Handles (sex_pdx::fs::OPEN): calls that start at a folder held by id stay inside it
 # and follow it through renames; Files' handle table; the request form.
-cargo test --locked --manifest-path "$ROOT_DIR/crates/sexfs/Cargo.toml" --test by_object --test handle_table 2>&1 | grep -E '^test result|FAILED|panicked|^error' | tee "$TEST_DIR/handles.txt"
-cargo test --locked --manifest-path "$ROOT_DIR/crates/sex-pdx/Cargo.toml" --test fs_handles 2>&1 | grep -E '^test result|FAILED|panicked|^error' | tee -a "$TEST_DIR/handles.txt"
+run_logged handles_sexfs "$TEST_DIR/handles_sexfs.log" '^test result|FAILED|panicked|^error' \
+  cargo test --locked --manifest-path "$ROOT_DIR/crates/sexfs/Cargo.toml" --test by_object --test handle_table | tee "$TEST_DIR/handles.txt"
+run_logged handles_pdx "$TEST_DIR/handles_pdx.log" '^test result|FAILED|panicked|^error' \
+  cargo test --locked --manifest-path "$ROOT_DIR/crates/sex-pdx/Cargo.toml" --test fs_handles | tee -a "$TEST_DIR/handles.txt"
 test "$(grep -c '^test result: ok' "$TEST_DIR/handles.txt")" = 3 && ! grep -qE 'FAILED|panicked|^error' "$TEST_DIR/handles.txt"
 echo "[sexfs.handles] by_object=ok handle_table=ok request_form=ok"
 echo "[sexfs.host.gate] PASS scope=model_crash_damage_host_not_real_disk"

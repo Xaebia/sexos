@@ -42,8 +42,12 @@ impl Pool {
 impl context::Dma for Pool {
     fn write(&mut self, offset: u64, bytes: &[u8]) {
         if !self.fits(offset, bytes.len() as u64) { return; }
-        // SAFETY: inside the pool (checked above), which this service maps alone.
-        unsafe { volatile_copy((self.base + offset) as *mut u8, bytes.as_ptr(), bytes.len()) }
+        // SAFETY: `offset..offset + bytes.len()` is bounds-checked inside the Wi-Fi DMA pool,
+        // mapped exclusively by sexnet as Write-Back cache-coherent RAM (`boot_memory.rs` `mmio=false`),
+        // and `bytes` is a disjoint non-DMA slice. The Release fence orders all payload/descriptor
+        // stores ahead of the subsequent MMIO doorbell write that hands ownership to the NIC.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.base + offset) as *mut u8, bytes.len()) }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     }
     fn zero(&mut self, offset: u64, len: u64) {
         if !self.fits(offset, len) { return; }
@@ -55,22 +59,12 @@ impl context::DmaRead for Pool {
     fn read(&self, offset: u64, out: &mut [u8]) {
         if !self.fits(offset, out.len() as u64) { out.fill(0); return; }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        // SAFETY: as in `write`.
-        unsafe { volatile_copy(out.as_mut_ptr(), (self.base + offset) as *const u8, out.len()) }
+        // SAFETY: `offset..offset + out.len()` is bounds-checked inside the Wi-Fi DMA pool,
+        // mapped exclusively by sexnet as Write-Back cache-coherent RAM (`boot_memory.rs` `mmio=false`),
+        // and `out` is a disjoint non-DMA slice. The Acquire fence above orders the NIC's DMA
+        // descriptor/status read ahead of copying the received frame payload.
+        unsafe { core::ptr::copy_nonoverlapping((self.base + offset) as *const u8, out.as_mut_ptr(), out.len()) }
         crate::hw_trace::dma(offset, out);
-    }
-}
-/// Copies `n` bytes with volatile accesses, eight at a time where both sides allow:
-/// the pool may be mapped uncached, where each access is a bus transaction, and
-/// byte-wise copies made a received frame cost thousands of them.
-unsafe fn volatile_copy(dst: *mut u8, src: *const u8, n: usize) {
-    let mut i = 0;
-    unsafe {
-        if (dst as usize) % 8 == (src as usize) % 8 {
-            while i < n && (src as usize + i) % 8 != 0 { dst.add(i).write_volatile(src.add(i).read_volatile()); i += 1; }
-            while i + 8 <= n { (dst.add(i) as *mut u64).write_volatile((src.add(i) as *const u64).read_volatile()); i += 8; }
-        }
-        while i < n { dst.add(i).write_volatile(src.add(i).read_volatile()); i += 1; }
     }
 }
 

@@ -221,8 +221,13 @@ impl Image {
         let dir = self.directories[DIR_IMPORT];
         let mut out = Vec::new();
         if dir.size == 0 { return Ok(out); }
-        let mut d = dir.rva as usize;
-        loop {
+        let start = dir.rva as usize;
+        let end = start.checked_add(dir.size as usize).ok_or(Error::Bounds)?;
+        if end > mem.len() { return Err(Error::Bounds); }
+        let mut d = start;
+        let mut descs = 0usize;
+        while d.checked_add(20).is_some_and(|e| e <= end) && descs < 4096 {
+            descs += 1;
             let lookup = u32_at(mem, d)?;
             let name = u32_at(mem, d + 12)?;
             let iat = u32_at(mem, d + 16)?;
@@ -242,7 +247,7 @@ impl Image {
                 };
                 out.push(Import { dll: dll.clone(), name: fname, ordinal, slot_rva: slot });
                 if out.len() > 65_536 { return Err(Error::TooBig); }
-                t += 8;
+                t = t.checked_add(8).ok_or(Error::Bounds)?;
                 slot = slot.checked_add(8).ok_or(Error::Bounds)?;
             }
             d += 20;
@@ -250,20 +255,26 @@ impl Image {
         Ok(out)
     }
 
-    /// Exported names and their RVAs (forwarders included as they are).
+    /// Exported names and their RVAs (forwarders inside the export directory are skipped).
     pub fn exports(&self, mem: &[u8]) -> Result<Vec<(String, u32)>, Error> {
         let dir = self.directories[DIR_EXPORT];
         let mut out = Vec::new();
         if dir.size == 0 { return Ok(out); }
         let d = dir.rva as usize;
+        let dir_end = d.checked_add(dir.size as usize).ok_or(Error::Bounds)?;
+        if dir.size < 40 || dir_end > mem.len() { return Err(Error::Bounds); }
+        let num_functions = u32_at(mem, d + 20)? as usize;
         let functions = u32_at(mem, d + 28)? as usize;
         let names = u32_at(mem, d + 32)? as usize;
         let ordinals = u32_at(mem, d + 36)? as usize;
         let count = (u32_at(mem, d + 24)? as usize).min(65_536);
         for i in 0..count {
-            let name = name_at(mem, u32_at(mem, names + 4 * i)? as usize)?;
-            let index = u16_at(mem, ordinals + 2 * i)? as usize;
-            out.push((name, u32_at(mem, functions + 4 * index)?));
+            let name = name_at(mem, u32_at(mem, names.checked_add(4 * i).ok_or(Error::Bounds)?)? as usize)?;
+            let index = u16_at(mem, ordinals.checked_add(2 * i).ok_or(Error::Bounds)?)? as usize;
+            if index >= num_functions { return Err(Error::Bounds); }
+            let rva = u32_at(mem, functions.checked_add(4 * index).ok_or(Error::Bounds)?)?;
+            if (rva as usize) >= d && (rva as usize) < dir_end { continue; }
+            out.push((name, rva));
         }
         Ok(out)
     }

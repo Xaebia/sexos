@@ -23,8 +23,11 @@ assert (fault["address_bits"], fault["error_code_bits"], fault["domain_id_bits"]
 assert fault["domain_zero_allowed"] is False
 assert fault["capability_kind"] == "Domain-async-enqueue-only"
 assert fault["target_policy"] == "nonzero-in-registry-and-distinct-from-caller"
-handler = pathlib.Path("kernel/src/interrupts.rs").read_text().split('pub extern "C" fn page_fault_handler',1)[1].split('pub fn init_idt',1)[0]
-assert handler.index("old_ctx.pkru =") < handler.index(".state.park_fault(") < handler.index("::forward_page_fault(")
+irq_src = pathlib.Path("kernel/src/interrupts.rs").read_text()
+save_fn = irq_src.split('fn save_user_frame(',1)[1].split(chr(10) + '}',1)[0]
+assert "c.pkru =" in save_fn
+handler = irq_src.split('pub extern "C" fn page_fault_handler',1)[1].split('pub fn init_idt',1)[0]
+assert handler.index("save_user_frame(") < handler.index(".state.park_fault(") < handler.index("::forward_page_fault(")
 assert "fault.kill [paging.fault.terminal]" in handler
 assert "fault_transaction::eligible_user_fault" in handler
 print("[pagefault.register_transport.contract] PASS")

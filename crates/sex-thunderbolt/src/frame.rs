@@ -33,10 +33,11 @@ pub fn crc32c(data: &[u8]) -> u32 {
 }
 
 /// Writes `words` as a frame into `out`; returns its length with the CRC, or None
-/// if it does not fit.
+/// if empty or if it does not fit.
 pub fn encode(words: &[u32], out: &mut [u8]) -> Option<usize> {
+    if words.is_empty() || words.len() > MAX_WORDS { return None; }
     let n = words.len() * 4;
-    if words.len() > MAX_WORDS || out.len() < n + 4 { return None; }
+    if out.len() < n + 4 { return None; }
     for (i, w) in words.iter().enumerate() { out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes()); }
     let crc = crc32c(&out[..n]);
     out[n..n + 4].copy_from_slice(&crc.to_be_bytes());
@@ -46,7 +47,7 @@ pub fn encode(words: &[u32], out: &mut [u8]) -> Option<usize> {
 /// Whether frames of this type carry a CRC the receiver checks (the firmware's
 /// own ICM events and responses are not checked).
 pub fn checked(pdf: u8) -> bool {
-    matches!(pdf, PDF_READ | PDF_WRITE | PDF_ERROR | PDF_OVERRIDE | PDF_RESET | PDF_EVENT | PDF_XDOMAIN_REQUEST | PDF_XDOMAIN_RESPONSE)
+    matches!(pdf, PDF_READ | PDF_WRITE | PDF_ERROR | PDF_NOTIFY_ACK | PDF_OVERRIDE | PDF_RESET | PDF_EVENT | PDF_XDOMAIN_REQUEST | PDF_XDOMAIN_RESPONSE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,13 +57,13 @@ pub enum Error { Size, Crc }
 #[derive(Clone, Copy)]
 pub struct Words { pub pdf: u8, pub len: usize, pub w: [u32; MAX_WORDS] }
 impl Words {
-    pub fn words(&self) -> &[u32] { &self.w[..self.len] }
-    pub fn word(&self, i: usize) -> u32 { if i < self.len { self.w[i] } else { 0 } }
+    pub fn words(&self) -> &[u32] { &self.w[..self.len.min(MAX_WORDS)] }
+    pub fn word(&self, i: usize) -> u32 { if i < self.len.min(MAX_WORDS) { self.w[i] } else { 0 } }
 }
 
 /// Reads a received frame (`bytes` includes its CRC).
 pub fn decode(pdf: u8, bytes: &[u8]) -> Result<Words, Error> {
-    if bytes.len() < 4 || bytes.len() % 4 != 0 || bytes.len() > FRAME_SIZE { return Err(Error::Size); }
+    if pdf > 0x0f || bytes.len() < 8 || bytes.len() % 4 != 0 || bytes.len() > FRAME_SIZE { return Err(Error::Size); }
     let n = bytes.len() - 4;
     if checked(pdf) && crc32c(&bytes[..n]).to_be_bytes() != bytes[n..] { return Err(Error::Crc); }
     let mut out = Words { pdf, len: n / 4, w: [0; MAX_WORDS] };

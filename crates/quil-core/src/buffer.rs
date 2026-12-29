@@ -98,12 +98,14 @@ impl Buffer {
         c.tick += 1;
         let tick = c.tick;
         if let Some(e) = c.blocks.iter_mut().find(|e| e.0 == n) { e.1 = tick; f(&e.2); return; }
-        let mut data = vec![0u8; BLOCK.min(self.source.len() - n * BLOCK)];
+        let mut data = vec![0u8; BLOCK.min(self.source.len().saturating_sub(n.saturating_mul(BLOCK)))];
         let got = self.source.read(n * BLOCK, &mut data);
         data.truncate(got);
         // Reading a block is the moment to count its lines.
         let mut idx = self.index.borrow_mut();
-        if idx[n] == UNKNOWN { idx[n] = memchr::memchr_iter(b'\n', &data).count() as u32; }
+        if let Some(slot) = idx.get_mut(n) {
+            if *slot == UNKNOWN { *slot = memchr::memchr_iter(b'\n', &data).count() as u32; }
+        }
         f(&data);
         if c.blocks.len() < CACHED { c.blocks.push((n, tick, data)); } else {
             let old = c.blocks.iter_mut().min_by_key(|e| e.1).unwrap();
@@ -371,7 +373,7 @@ impl Buffer {
         let chunk = BLOCK.max(needle.len() * 2);
         let mut buf = vec![0u8; chunk];
         // Matches must start before `before`, so they end before before+len-1.
-        let mut end = (before + needle.len() - 1).min(self.len);
+        let mut end = before.saturating_add(needle.len() - 1).min(self.len);
         while end >= needle.len() {
             let from = end.saturating_sub(chunk);
             let n = self.read(from, &mut buf[..end - from]);

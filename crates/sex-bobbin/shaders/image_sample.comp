@@ -1,0 +1,26 @@
+#version 460
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Combined image samplers: filtering, wrapping, gather, texel fetch and size queries.
+// Positions are in quarter texels of an 8 x 4 image, so every filtered value is exact.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Out { vec4 o[]; };
+// Slot 1 holds the texels.
+layout(binding = 2) uniform sampler2D smooth_tex;
+layout(binding = 3) uniform sampler2D blocky_tex;
+
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    vec2 pos = vec2(float(i % 16u) * 0.75 - 2.0, float(i / 16u) * 1.25 - 1.0);
+    vec2 scale = vec2(0.125, 0.25);
+    vec2 off_edge = (pos + 0.125) * scale;
+    ivec2 texel = ivec2(i % 7u, 1u + i % 3u);
+    int level = int(i / 64u);
+    o[i * 8u + 0u] = textureLod(smooth_tex, pos * scale, 0.0);
+    o[i * 8u + 1u] = textureLod(blocky_tex, off_edge, 0.0);
+    o[i * 8u + 2u] = textureGather(smooth_tex, off_edge, 1);
+    o[i * 8u + 3u] = texelFetch(smooth_tex, texel, 0);
+    o[i * 8u + 4u] = texelFetchOffset(smooth_tex, texel, 0, ivec2(1, -1));
+    o[i * 8u + 5u] = vec4(textureSize(smooth_tex, 0), textureSize(blocky_tex, level));
+    o[i * 8u + 6u] = textureLod(smooth_tex, pos * scale, float(i % 3u));
+    o[i * 8u + 7u] = texelFetch(blocky_tex, texel, level);
+}

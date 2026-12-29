@@ -11,6 +11,7 @@
 pub mod boot_fb_inventory;
 pub mod boot_frame_reservations;
 pub mod console_font;
+pub mod device_irq_rules;
 pub mod fault_transaction;
 pub mod ipc_ring;
 pub mod ipc_v2;
@@ -20,6 +21,7 @@ pub mod scheduler_deadline;
 pub mod scheduler_queue;
 pub mod self_wait;
 pub mod task_ownership;
+pub mod tsc_deadline_rules;
 pub mod va_allocator;
 pub mod views_rules;
 pub mod world_leaf;

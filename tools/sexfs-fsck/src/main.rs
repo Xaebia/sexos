@@ -3,7 +3,7 @@
 //!
 //! Checks the SexOS filesystem in a disk image (or a block device) and, with `--repair`,
 //! repairs it the way Files does at start when a disk fails to mount. `--offset` is where
-//! the filesystem starts, in 512-byte sectors (default 131072, where SexOS puts it on a
+//! the filesystem starts, in 512-byte sectors (default: probes 264192, then 131072, on a
 //! whole disk; 0 for an image of the store partition alone). `--deep` also reads every
 //! data block against its checksum. Exit status: 0 clean, 1 damage found (and, with
 //! `--repair`, repaired), 2 could not read or repair.
@@ -39,14 +39,18 @@ fn show(r: &Report) {
     if r.clean() { println!("clean"); }
 }
 
+/// Expanded 128 MiB program-store offset (`sex_pdx::program_store::EXPANDED_FS_BASE_LBA`)
+/// and legacy 63 MiB store offset (`sex_pdx::fs::BASE_LBA`).
+const DEFAULT_OFFSETS: [u64; 2] = [264_192, 131_072];
+
 fn main() {
-    let (mut fix, mut deep, mut offset, mut path) = (false, false, 131072u64, None);
+    let (mut fix, mut deep, mut offset, mut path) = (false, false, None::<u64>, None);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--repair" => fix = true,
             "--deep" => deep = true,
-            "--offset" => offset = args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| { eprintln!("--offset needs a number of sectors"); std::process::exit(2) }),
+            "--offset" => offset = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| { eprintln!("--offset needs a number of sectors"); std::process::exit(2) })),
             _ if path.is_none() => path = Some(a),
             _ => { eprintln!("usage: sexfs-fsck [--repair] [--deep] [--offset SECTORS] IMAGE"); std::process::exit(2) }
         }
@@ -54,15 +58,37 @@ fn main() {
     let Some(path) = path else { eprintln!("usage: sexfs-fsck [--repair] [--deep] [--offset SECTORS] IMAGE"); std::process::exit(2) };
     let file = OpenOptions::new().read(true).write(fix).open(&path).unwrap_or_else(|e| { eprintln!("{}: {}", path, e); std::process::exit(2) });
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let base = offset * 512;
-    let blocks = len.saturating_sub(base) / BLOCK as u64;
-    let mut dev = Image { file, base, blocks };
-    if !fix {
-        match check(&mut dev, deep) {
-            Ok(r) => { show(&r); std::process::exit(if r.clean() { 0 } else { 1 }) }
-            Err(e) => { eprintln!("no readable SexOS filesystem: {:?}", e); std::process::exit(2) }
+    let candidates: &[u64] = match offset.as_ref() {
+        Some(v) => std::slice::from_ref(v),
+        None => &DEFAULT_OFFSETS,
+    };
+    let mut chosen = (candidates[candidates.len() - 1] * 512, len.saturating_sub(candidates[candidates.len() - 1] * 512) / BLOCK as u64);
+    let mut last_err = sexfs::Error::Unformatted;
+    let mut dev = Image { file, base: chosen.0, blocks: chosen.1 };
+    let mut found = false;
+    for &cand in candidates {
+        let base = cand * 512;
+        if offset.is_none() && len <= base { continue; }
+        let blocks = len.saturating_sub(base) / BLOCK as u64;
+        dev.base = base;
+        dev.blocks = blocks;
+        match check(&mut dev, if fix { false } else { deep }) {
+            Ok(r) if !fix => { show(&r); std::process::exit(if r.clean() { 0 } else { 1 }) }
+            Err(sexfs::Error::Unformatted) => { last_err = sexfs::Error::Unformatted; }
+            Err(e) if !fix => { eprintln!("no readable SexOS filesystem: {:?}", e); std::process::exit(2) }
+            _ => { chosen = (base, blocks); found = true; break; }
         }
     }
+    if !fix {
+        eprintln!("no readable SexOS filesystem: {:?}", last_err);
+        std::process::exit(2);
+    }
+    if !found && offset.is_some() {
+        chosen = (candidates[0] * 512, len.saturating_sub(candidates[0] * 512) / BLOCK as u64);
+    }
+    let (base, blocks) = chosen;
+    dev.base = base;
+    dev.blocks = blocks;
     let words = (blocks as usize).div_ceil(64);
     let mut cache = vec![[0u8; BLOCK]; 256];
     let mut slots = vec![Slot::EMPTY; 256];

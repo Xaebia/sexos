@@ -60,15 +60,15 @@ pub fn timestamp(unix_ms: u64) -> u64 {
 /// (so 2036's wrap reads right). Zero is "no time".
 pub fn unix_ms(stamp: u64, near_ms: u64) -> Option<u64> {
     if stamp == 0 { return None; }
-    let seconds = stamp >> 32;
-    let millis = ((stamp & 0xFFFF_FFFF) * 1000 + (1 << 31)) >> 32; // nearest ms
-    let near = (near_ms / 1000 + UNIX_EPOCH) as i64;
-    let era = 1i64 << 32;
-    let mut s = (near & !(era - 1)) + seconds as i64;
+    let seconds = (stamp >> 32) as i128;
+    let millis = (((stamp & 0xFFFF_FFFF) * 1000 + (1 << 31)) >> 32) as i128; // nearest ms
+    let near = (near_ms / 1000) as i128 + UNIX_EPOCH as i128;
+    let era = 1i128 << 32;
+    let mut s = (near & !(era - 1)) + seconds;
     if s - near > era / 2 { s -= era; } else if near - s > era / 2 { s += era; }
-    let unix = s - UNIX_EPOCH as i64;
+    let unix = s - UNIX_EPOCH as i128;
     if unix < 0 { return None; }
-    Some(unix as u64 * 1000 + millis)
+    u64::try_from(unix.checked_mul(1000)?.checked_add(millis)?).ok()
 }
 
 /// The 48-byte client request, sent at local Unix time `now_ms`. `nonce` fills the
@@ -91,19 +91,19 @@ impl Query {
         let (leap, version, mode) = (reply[0] >> 6, reply[0] >> 3 & 7, reply[0] & 7);
         if mode != 4 || !(3..=4).contains(&version) { return Err(Refused::NotReply); }
         let word = |at: usize| u64::from_be_bytes(reply[at..at + 8].try_into().unwrap());
-        if word(24) != self.transmit { return Err(Refused::NotOurs); }
+        if self.transmit == 0 || word(24) != self.transmit { return Err(Refused::NotOurs); }
         let stratum = reply[1];
         if stratum == 0 { return Err(Refused::Kiss(reply[12..16].try_into().unwrap())); }
         if leap == 3 || stratum >= 16 { return Err(Refused::Unsynchronized); }
         if received_ms < sent_ms { return Err(Refused::Times); }
-        let (Some(t2), Some(t3)) = (unix_ms(word(32), sent_ms), unix_ms(word(40), sent_ms)) else { return Err(Refused::Times) };
-        if t3 < t2 { return Err(Refused::Times); }
-        let (t1, t4) = (sent_ms as i64, received_ms as i64);
-        let (t2, t3) = (t2 as i64, t3 as i64);
+        let (Some(t2_u64), Some(t3_u64)) = (unix_ms(word(32), sent_ms), unix_ms(word(40), sent_ms)) else { return Err(Refused::Times) };
+        if t3_u64 < t2_u64 { return Err(Refused::Times); }
+        let (t1, t4) = (sent_ms as i128, received_ms as i128);
+        let (t2, t3) = (t2_u64 as i128, t3_u64 as i128);
         let delay = (t4 - t1) - (t3 - t2);
-        if !(0..=MAX_DELAY_MS).contains(&delay) { return Err(Refused::Times); }
-        let offset = ((t2 - t1) + (t3 - t4)) / 2;
-        Ok(Sample { offset_ms: offset, delay_ms: delay, stratum, server_ms: t3 as u64 })
+        if !(0..=MAX_DELAY_MS as i128).contains(&delay) { return Err(Refused::Times); }
+        let offset = i64::try_from(((t2 - t1) + (t3 - t4)) / 2).map_err(|_| Refused::Times)?;
+        Ok(Sample { offset_ms: offset, delay_ms: delay as i64, stratum, server_ms: t3_u64 })
     }
 }
 
@@ -167,5 +167,43 @@ mod tests {
         assert_eq!(query.answer(&reply(&q, 2, NOW + 5, NOW + 4), NOW, NOW + 9), Err(Refused::Times));
         assert_eq!(query.answer(&good, NOW, NOW - 1), Err(Refused::Times));
         assert_eq!(query.answer(&good, NOW, NOW + 6_000), Err(Refused::Times));
+    }
+
+    #[test]
+    fn extreme_timestamps_and_zero_origin_never_overflow_or_spoof() {
+        // u64::MAX near_ms must return None cleanly instead of panicking/wrapping on * 1000.
+        assert_eq!(unix_ms(u64::MAX, u64::MAX), None);
+        assert_eq!(unix_ms(timestamp(0), 0), Some(0));
+        // Fractional 0xFFFF_FFFF rounds up by 1000 ms cleanly without wrapping.
+        let one_sec_minus_eps = (UNIX_EPOCH << 32) | 0xFFFF_FFFF;
+        assert_eq!(unix_ms(one_sec_minus_eps, 1_000), Some(1_000));
+        // Crossing i64::MAX must never turn negative via `as i64`.
+        let (q, query) = request(100, 1);
+        let r = reply(&q, 2, 101, 101);
+        assert_eq!(query.answer(&r, 100, (i64::MAX as u64) + 10), Err(Refused::Times));
+        // Zero origin timestamp at the 2036 era rollover must not match a zeroed reply.
+        let (q0, query0) = request(2_085_978_496_000, 0);
+        let mut r0 = [0u8; PACKET];
+        r0[0] = 4 << 3 | 4;
+        r0[1] = 2;
+        r0[32..40].copy_from_slice(&timestamp(2_085_978_496_100).to_be_bytes());
+        r0[40..48].copy_from_slice(&timestamp(2_085_978_496_100).to_be_bytes());
+        assert_eq!(q0[40..48], [0; 8]);
+        assert_eq!(query0.answer(&r0, 2_085_978_496_000, 2_085_978_496_200), Err(Refused::NotOurs));
+        // Huge sent_ms..received_ms span must return Err(Refused::Times), never panic.
+        assert_eq!(query.answer(&r, 0, u64::MAX), Err(Refused::Times));
+        // All invalid modes/versions/strata are rejected.
+        for mode in [0u8, 1, 2, 3, 5, 6, 7] {
+            let mut m = r; m[0] = (4 << 3) | mode;
+            assert_eq!(query.answer(&m, 100, 102), Err(Refused::NotReply));
+        }
+        for ver in [0u8, 1, 2, 5, 6, 7] {
+            let mut v = r; v[0] = (ver << 3) | 4;
+            assert_eq!(query.answer(&v, 100, 102), Err(Refused::NotReply));
+        }
+        for stratum in 16u8..=255 {
+            let mut s = r; s[1] = stratum;
+            assert_eq!(query.answer(&s, 100, 102), Err(Refused::Unsynchronized));
+        }
     }
 }

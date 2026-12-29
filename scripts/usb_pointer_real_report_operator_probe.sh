@@ -40,8 +40,15 @@ QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
 PROBE_SECONDS="${USB_POINTER_PROBE_SECONDS:-45}"
 QMP_SOCK="/tmp/sexos_usbptr_probe.sock"
 QEMU_PID=""
+GATE_LOG=""
 
 die() { echo "FATAL: $*" >&2; exit 2; }
+
+count_matches() {
+    local pattern="$1" file="$2" n
+    n="$(grep -c -- "$pattern" "$file" 2>/dev/null)" || n=0
+    echo "${n:-0}"
+}
 
 cleanup() {
     if [ -n "${QEMU_PID:-}" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
@@ -49,6 +56,9 @@ cleanup() {
         wait "$QEMU_PID" 2>/dev/null || true
     fi
     rm -f "$QMP_SOCK"
+    if [ -n "${GATE_LOG:-}" ]; then
+        rm -f "$GATE_LOG"
+    fi
 }
 trap cleanup EXIT INT TERM
 
@@ -166,8 +176,8 @@ echo "============================================"
 
 echo ""
 echo "--- USB tablet detection ---"
-grep -c "usb\.mouse\.detect.*ok=1" "$LOG" 2>/dev/null || echo "0"
-grep "usb\.mouse\.detect" "$LOG" 2>/dev/null | head -3
+count_matches "usb\.mouse\.detect.*ok=1" "$LOG"
+grep "usb\.mouse\.detect" "$LOG" 2>/dev/null | head -3 || echo "(not found)"
 
 echo ""
 echo "--- Pointer producer begin ---"
@@ -175,47 +185,47 @@ grep "usb\.pointer\.producer\.begin" "$LOG" 2>/dev/null || echo "(not found)"
 
 echo ""
 echo "--- Pointer producer report (real USB data) ---"
-COUNT_REPORT=$(grep -c "usb\.pointer\.producer\.report.*ok=1" "$LOG" 2>/dev/null || echo "0")
+COUNT_REPORT=$(count_matches "usb\.pointer\.producer\.report.*ok=1" "$LOG")
 echo "Count: $COUNT_REPORT"
 grep "usb\.pointer\.producer\.report" "$LOG" 2>/dev/null | head -10 || echo "(not found)"
 
 echo ""
 echo "--- Pointer producer to_input ---"
-grep -c "usb\.pointer\.producer\.to_input.*ok=1" "$LOG" 2>/dev/null || echo "0"
+count_matches "usb\.pointer\.producer\.to_input.*ok=1" "$LOG"
 grep "usb\.pointer\.producer\.to_input" "$LOG" 2>/dev/null | head -3 || echo "(not found)"
 
 echo ""
 echo "--- Pointer producer normalized ---"
-grep -c "usb\.pointer\.producer\.normalized.*ok=1" "$LOG" 2>/dev/null || echo "0"
+count_matches "usb\.pointer\.producer\.normalized.*ok=1" "$LOG"
 grep "usb\.pointer\.producer\.normalized" "$LOG" 2>/dev/null | head -5 || echo "(not found)"
 
 echo ""
 echo "--- Pointer producer shell ---"
-grep -c "usb\.pointer\.producer\.shell.*ok=1" "$LOG" 2>/dev/null || echo "0"
+count_matches "usb\.pointer\.producer\.shell.*ok=1" "$LOG"
 grep "usb\.pointer\.producer\.shell" "$LOG" 2>/dev/null | head -3 || echo "(not found)"
 
 echo ""
 echo "--- Pointer producer click_drag ---"
-grep -c "usb\.pointer\.producer\.click_drag.*ok=1" "$LOG" 2>/dev/null || echo "0"
+count_matches "usb\.pointer\.producer\.click_drag.*ok=1" "$LOG"
 grep "usb\.pointer\.producer\.click_drag" "$LOG" 2>/dev/null | head -3 || echo "(not found)"
 
 echo ""
 echo "--- Pointer producer done ---"
-grep -c "usb\.pointer\.producer\.done.*ok=1" "$LOG" 2>/dev/null || echo "0"
+count_matches "usb\.pointer\.producer\.done.*ok=1" "$LOG"
 grep "usb\.pointer\.producer\.done" "$LOG" 2>/dev/null | head -3 || echo "(not found)"
 
 echo ""
 echo "--- Interrupt IN timeouts ---"
-grep -c "enum\.timeout" "$LOG" 2>/dev/null || echo "0"
+count_matches "enum\.timeout" "$LOG"
 
 echo ""
 echo "--- Transfer Events with non-zero data ---"
-grep -c "hid\.report\.nonzero" "$LOG" 2>/dev/null || echo "0"
+count_matches "hid\.report\.nonzero" "$LOG"
 grep "hid\.report\.nonzero" "$LOG" 2>/dev/null | head -5 || echo "(not found)"
 
 echo ""
 echo "--- Tablet activity (sexusb) ---"
-grep -c "tablet\.active\|tablet\.live\|tablet\.raw" "$LOG" 2>/dev/null || echo "0"
+count_matches "tablet\.active\|tablet\.live\|tablet\.raw" "$LOG"
 grep "tablet\.active\|tablet\.live\|tablet\.raw" "$LOG" 2>/dev/null | head -5 || echo "(not found)"
 
 # ---- Fault scan ----
@@ -246,7 +256,7 @@ fault_patterns=(
 
 FAULTS_FOUND=0
 for pat in "${fault_patterns[@]}"; do
-    count=$(grep -c "$pat" "$LOG" 2>/dev/null || echo "0")
+    count=$(count_matches "$pat" "$LOG")
     if [ "$count" -gt 0 ]; then
         echo "  WARNING: $count x '$pat'"
         FAULTS_FOUND=$((FAULTS_FOUND + count))
@@ -265,9 +275,25 @@ echo " GATE SCAN"
 echo "============================================"
 echo ""
 
+# Capture combined stdout+stderr to a log so failures never lose errors behind a grep filter.
+run_gate_logged() {
+    local log="$1" pattern="$2"
+    shift 2
+    local rc=0
+    if "$@" >"$log" 2>&1; then
+        grep -E -- "$pattern" "$log" || true
+    else
+        rc=$?
+        grep -E -- "$pattern" "$log" || true
+        echo "[probe] FAIL gate scan exited $rc (tail of full output):" >&2
+        tail -n 120 "$log" >&2
+        return "$rc"
+    fi
+}
+
+GATE_LOG="$(mktemp "${TMPDIR:-/tmp}/sexos-usbptr-gate.XXXXXX")"
 GATE_RESULT=0
-"$GATE_SCRIPT" "$LOG" 2>&1 | grep -E "usb_pointer|usb_mouse|FINAL|PASS gates|FAIL gates|SKIP gates" || true
-GATE_RESULT=${PIPESTATUS[0]}
+run_gate_logged "$GATE_LOG" 'usb_pointer|usb_mouse|FINAL|PASS gates|FAIL gates|SKIP gates' "$GATE_SCRIPT" "$LOG" || GATE_RESULT=$?
 
 echo ""
 if [ "$FAULTS_FOUND" -eq 0 ] && [ "$GATE_RESULT" -eq 0 ]; then

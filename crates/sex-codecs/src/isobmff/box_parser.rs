@@ -284,13 +284,26 @@ impl MiafMeta {
             loc.base_offset
         };
 
+        // Pre-validate extent bounds and guard against overlapping extent-aliasing OOM bombs.
+        let mut total_item_bytes = 0usize;
         for ext in &loc.extents {
             let start = base.checked_add(ext.offset).ok_or(Error::CorruptData)?;
             let end = start.checked_add(ext.length).ok_or(Error::CorruptData)?;
             if end > data.len() {
                 return Err(Error::CorruptData);
             }
-            out.try_reserve_exact(ext.length).map_err(|_| Error::OutOfMemory)?;
+            total_item_bytes = total_item_bytes
+                .checked_add(ext.length)
+                .ok_or(Error::TooLarge)?;
+            if total_item_bytes > data.len() {
+                return Err(Error::TooLarge);
+            }
+        }
+
+        out.try_reserve_exact(total_item_bytes).map_err(|_| Error::OutOfMemory)?;
+        for ext in &loc.extents {
+            let start = base + ext.offset;
+            let end = start + ext.length;
             out.extend_from_slice(&data[start..end]);
         }
 
@@ -364,6 +377,15 @@ fn parse_iloc(data: &[u8], iloc: &BoxHeader) -> Result<Vec<ItemLocation>, Error>
     let base_offset_size = (p[5] >> 4) as usize;
     let index_size = if matches!(ver, 1 | 2) { (p[5] & 0x0f) as usize } else { 0 };
 
+    // ISO/IEC 14496-12 §8.11.3.2: size fields must be 0, 4, or 8 bytes.
+    if !matches!(offset_size, 0 | 4 | 8)
+        || !matches!(length_size, 0 | 4 | 8)
+        || !matches!(base_offset_size, 0 | 4 | 8)
+        || !matches!(index_size, 0 | 4 | 8)
+    {
+        return Err(Error::CorruptData);
+    }
+
     let mut idx = 6;
     let item_count = if ver < 2 {
         if p.len() < idx + 2 { return Err(Error::CorruptData); }
@@ -376,6 +398,20 @@ fn parse_iloc(data: &[u8], iloc: &BoxHeader) -> Result<Vec<ItemLocation>, Error>
         idx += 4;
         c
     };
+
+    // Guard against forged item_count OOM bombs before reserving capacity.
+    let min_item_bytes = (if ver < 2 { 2 } else { 4 })
+        + (if matches!(ver, 1 | 2) { 2 } else { 0 })
+        + 2
+        + base_offset_size
+        + 2;
+    if item_count > (p.len() - idx) / min_item_bytes {
+        return Err(Error::CorruptData);
+    }
+
+    let min_extent_bytes = (if matches!(ver, 1 | 2) { index_size } else { 0 })
+        + offset_size
+        + length_size;
 
     let mut locations = Vec::new();
     locations.try_reserve_exact(item_count).map_err(|_| Error::OutOfMemory)?;
@@ -401,6 +437,7 @@ fn parse_iloc(data: &[u8], iloc: &BoxHeader) -> Result<Vec<ItemLocation>, Error>
         }
 
         // data_reference_index
+        if p.len() < idx + 2 { return Err(Error::CorruptData); }
         idx += 2;
 
         let base_offset = read_uint(&p, &mut idx, base_offset_size)?;
@@ -408,11 +445,21 @@ fn parse_iloc(data: &[u8], iloc: &BoxHeader) -> Result<Vec<ItemLocation>, Error>
         let extent_count = u16::from_be_bytes([p[idx], p[idx + 1]]) as usize;
         idx += 2;
 
+        // Guard against forged extent_count OOM bombs before reserving capacity.
+        if min_extent_bytes > 0 {
+            if extent_count > (p.len() - idx) / min_extent_bytes {
+                return Err(Error::CorruptData);
+            }
+        } else if extent_count > 1 {
+            return Err(Error::CorruptData);
+        }
+
         let mut extents = Vec::new();
         extents.try_reserve_exact(extent_count).map_err(|_| Error::OutOfMemory)?;
 
         for _ in 0..extent_count {
             if matches!(ver, 1 | 2) && index_size > 0 {
+                if p.len() < idx + index_size { return Err(Error::CorruptData); }
                 idx += index_size;
             }
             let extent_offset = read_uint(&p, &mut idx, offset_size)?;
@@ -438,16 +485,16 @@ fn read_uint(p: &[u8], idx: &mut usize, bytes: usize) -> Result<usize, Error> {
     if bytes == 0 {
         return Ok(0);
     }
-    if *idx + bytes > p.len() {
+    if bytes > 8 || *idx + bytes > p.len() {
         return Err(Error::CorruptData);
     }
     let slice = &p[*idx..*idx + bytes];
     *idx += bytes;
-    let mut val = 0usize;
+    let mut val = 0u64;
     for &b in slice {
-        val = (val << 8) | (b as usize);
+        val = (val << 8) | (b as u64);
     }
-    Ok(val)
+    usize::try_from(val).map_err(|_| Error::CorruptData)
 }
 
 fn parse_iprp(data: &[u8], iprp: &BoxHeader) -> Result<(Vec<ItemProperties>, Vec<(u32, Vec<usize>)>), Error> {

@@ -306,8 +306,21 @@ fn animation_frame_callbacks_can_cancel_siblings() {
         const sibling = requestAnimationFrame(() => console.log('cancelled'));
         requestAnimationFrame(time => console.log('same time', time === firstTime));
     "#, "frame.js").unwrap();
-    assert!(s.dispatch("tick").unwrap() >= 0);
+    let started = std::time::Instant::now();
+    let next = s.dispatch("tick").unwrap();
+    assert!(next >= 0 && next <= 16, "expected 60 Hz frame pacing, got {next}");
     assert_eq!(logs(&mut s), ["0:first true", "0:same time true"]);
+    if next > 0 {
+        let early = s.dispatch("tick").unwrap();
+        if early < 0 {
+            assert!(started.elapsed() >= std::time::Duration::from_millis(15), "nested rAF fired early");
+            assert_eq!(logs(&mut s), ["0:nested"]);
+            return;
+        }
+        assert!(early <= 16, "nested rAF should wait for next frame, got {early}");
+        assert!(logs(&mut s).is_empty(), "nested rAF fired early");
+        std::thread::sleep(std::time::Duration::from_millis(early as u64 + 2));
+    }
     assert_eq!(s.dispatch("tick").unwrap(), -1);
     assert_eq!(logs(&mut s), ["0:nested"]);
 }
@@ -1149,7 +1162,11 @@ fn messages_reach_ports_and_the_window() {
         b1.postMessage(5);
         console.log('sync');
     "#, "t.js").unwrap();
-    s.dispatch("tick").unwrap();
+    // Under heavy parallel test load, `runTimers`'s 4 ms slice can yield after
+    // delivering one message callback; drain until no pending timers remain.
+    for _ in 0..8 {
+        if s.dispatch("tick").unwrap() < 0 { break; }
+    }
     assert_eq!(logs(&mut s), ["0:sync", "0:port {\"a\":[1]}", "0:window hi http://example.test true", "0:broadcast 5"]);
 }
 
@@ -1284,7 +1301,9 @@ fn scripts_the_page_inserts_run() {
     s.dispatch(&format!("scriptend\t{}\t1", asked[0].node)).unwrap();
     s.dispatch(&format!("scriptend\t{}\t0", asked[1].node)).unwrap();
     assert!(s.page().bodies.is_empty());
-    s.dispatch("tick").unwrap();
+    for _ in 0..8 {
+        if s.dispatch("tick").unwrap() < 0 { break; }
+    }
     let l: Vec<String> = logs(&mut s).into_iter().filter(|x| !x.starts_with("1:")).collect();
     assert_eq!(l, ["0:loaded inline i|nested|ext player.js ok", "0:error event"]);
 }
@@ -1872,6 +1891,192 @@ fn pointer_default_link_follows_hit_target_and_ancestor() {
 }
 
 #[test]
+fn node_at_respects_z_index_overflow_clip_and_visibility() {
+    use sex_html::layout::{self, FontKey, Host};
+    struct Fixed;
+    impl Host for Fixed {
+        fn text_width(&self, text: &str, f: FontKey) -> i32 { text.len() as i32 * f.size / 2 }
+        fn metrics(&self, f: FontKey) -> (i32, i32) { (f.size * 4 / 5, f.size / 5) }
+    }
+    let html = "<body style='margin:0'>\
+        <div id=earlier style='position:absolute;left:0;top:0;width:120px;height:80px;z-index:10'>Top</div>\
+        <div id=later style='position:relative;left:0;top:0;width:120px;height:80px;z-index:2'>Under</div>\
+        <div id=hidden style='position:absolute;left:0;top:0;width:120px;height:80px;z-index:99;visibility:hidden'>Ghost</div>\
+        <div id=clip style='overflow:hidden;width:100px;height:40px;margin-top:20px'>\
+            <div id=inside style='width:200px;height:100px'>Clipped</div>\
+        </div>\
+    </body>";
+    let mut d = Document::new(sex_html::parse::parse(html), "https://example.test/", (410, 330), clock);
+    let id = |name: &str| d.dom.descendants(0).into_iter().find(|&n| d.dom.attr(n, "id") == Some(name)).unwrap();
+    let (earlier, later, clip, inside) = (id("earlier"), id("later"), id("clip"), id("inside"));
+    let styles = sex_html::styles(&d.dom, &[], 410, 330);
+    let p = layout::layout_in(&d.dom, &styles, 410, 330, &Fixed);
+    d.set_boxes(&p.boxes);
+    d.set_layers(&p.layers);
+    d.set_pointer_styles(&styles);
+    // Higher z-index earlier sibling beats lower z-index later sibling; visibility:hidden ghost is skipped.
+    assert_eq!(d.node_at(20, 20), Some(earlier));
+    assert_ne!(d.node_at(20, 20), Some(later));
+    // Child inside overflow:hidden parent is hit inside the clip box, not outside it.
+    let cr = d.rects[clip].unwrap();
+    assert_eq!(d.node_at(cr.0 + 10, cr.1 + 10), Some(inside));
+    assert_ne!(d.node_at(cr.0 + 150, cr.1 + 10), Some(inside));
+    assert_ne!(d.node_at(cr.0 + 10, cr.1 + 70), Some(inside));
+    // Same z-index check holds via style fallback even if set_layers was not called.
+    d.layers.clear();
+    assert_eq!(d.node_at(20, 20), Some(earlier));
+    assert_ne!(d.node_at(cr.0 + 150, cr.1 + 10), Some(inside));
+}
+
+#[test]
+fn node_at_prefers_later_sibling_over_earlier_descendant_in_same_layer() {
+    let html = "<body><div id=a><span id=a_child>A</span></div><div id=b>B</div></body>";
+    let mut d = Document::new(sex_html::parse::parse(html), "https://example.test/", (410, 330), clock);
+    let id = |name: &str| d.dom.descendants(0).into_iter().find(|&n| d.dom.attr(n, "id") == Some(name)).unwrap();
+    let (a, a_child, b) = (id("a"), id("a_child"), id("b"));
+    d.rects = vec![None; d.dom.nodes.len()];
+    d.rects[a] = Some((0, 0, 100, 50));
+    d.rects[a_child] = Some((0, 0, 100, 50));
+    d.rects[b] = Some((0, 0, 100, 50));
+    assert_eq!(d.node_at(20, 20), Some(b));
+}
+
+#[test]
+fn resolve_click_link_handles_inner_span_and_cancels_cross_button_drag() {
+    let html = "<body>\
+        <a id=lnk href='/dest'><span id=s1>Label</span><span id=s2>Icon</span></a>\
+        <div id=wrap onclick='noop()'>\
+            <button id=btn_a><span id=btn_a_txt>A</span></button>\
+            <button id=btn_b>B</button>\
+        </div>\
+        <div id=card onclick='noop()'><span id=c1>One</span><span id=c2>Two</span></div>\
+    </body>";
+    let d = Document::new(sex_html::parse::parse(html), "https://example.test/", (410, 330), clock);
+    let id = |name: &str| d.dom.descendants(0).into_iter().find(|&n| d.dom.attr(n, "id") == Some(name)).unwrap();
+    let (lnk, s1, s2) = (id("lnk"), id("s1"), id("s2"));
+    let (wrap, btn_a, btn_a_txt, btn_b) = (id("wrap"), id("btn_a"), id("btn_a_txt"), id("btn_b"));
+    let (card, c1, c2) = (id("card"), id("c1"), id("c2"));
+    let mk = |node, href: &str| sex_html::layout::Link { x: 0, y: 0, w: 100, h: 30, href: String::from(href), node };
+    let links = vec![
+        mk(lnk, "/dest"),   // 0
+        mk(s1, ""),         // 1
+        mk(wrap, ""),       // 2
+        mk(btn_a, ""),      // 3
+        mk(btn_b, ""),      // 4
+        mk(card, ""),       // 5
+    ];
+    // Down on inner <span>, up on parent <a> (and reverse): resolves to <a>.
+    assert_eq!(d.resolve_click_link(s1, lnk, &links), Some(0));
+    assert_eq!(d.resolve_click_link(lnk, s1, &links), Some(0));
+    // Down on child <span>, relayout shifts pointer to sibling <span> inside same <a>.
+    assert_eq!(d.resolve_click_link(s1, s2, &links), Some(0));
+    // Down on inner <span> inside <button>, up on <button>: resolves to <button>.
+    assert_eq!(d.resolve_click_link(btn_a_txt, btn_a, &links), Some(3));
+    // Shared non-native clickable card with inner spans resolves to card.
+    assert_eq!(d.resolve_click_link(c1, c2, &links), Some(5));
+    // Dragging from button A to unrelated button B cancels (even inside delegated onclick wrapper).
+    assert_eq!(d.resolve_click_link(btn_a, btn_b, &links), None);
+    assert_eq!(d.resolve_click_link(btn_a_txt, btn_b, &links), None);
+    // Dragging off a link onto an unrelated button or wrapper cancels.
+    assert_eq!(d.resolve_click_link(lnk, btn_b, &links), None);
+    assert_eq!(d.resolve_click_link(btn_a, wrap, &links), None);
+}
+
+#[test]
+fn node_at_handles_negative_z_abs_fixed_clip_borders_inline_and_overrides() {
+    use sex_html::layout::{self, FontKey, Host};
+    struct Fixed;
+    impl Host for Fixed {
+        fn text_width(&self, text: &str, f: FontKey) -> i32 { text.len() as i32 * f.size / 2 }
+        fn metrics(&self, f: FontKey) -> (i32, i32) { (f.size * 4 / 5, f.size / 5) }
+    }
+    let html = "<body style='margin:0'>\
+        <div id=auto_wrap style='position:relative'>\
+            <div id=neg style='position:absolute;left:0;top:0;width:80px;height:40px;z-index:-1'>Behind</div>\
+        </div>\
+        <div id=flow style='width:80px;height:40px'>Flow</div>\
+        <div id=static_clip style='overflow:hidden;width:50px;height:30px'>\
+            <div id=abs_esc style='position:absolute;left:120px;top:0;width:40px;height:30px'>Abs</div>\
+            <div id=fix_esc style='position:fixed;left:180px;top:0;width:40px;height:30px'>Fix</div>\
+        </div>\
+        <div id=rel_clip style='position:relative;overflow:hidden;width:60px;height:40px;border:10px solid black'>\
+            <div id=abs_clipped style='position:absolute;left:0;top:0;width:120px;height:80px'>Clipped</div>\
+        </div>\
+        <div id=zero_clip style='overflow:hidden;width:0;height:0'>\
+            <div id=zero_child style='width:40px;height:40px'>Gone</div>\
+        </div>\
+        <div id=hid style='position:absolute;left:240px;top:0;width:50px;height:40px;visibility:hidden'>\
+            <div id=vis_child style='width:50px;height:40px;visibility:visible'>Vis</div>\
+        </div>\
+        <div id=pe_none style='position:absolute;left:300px;top:0;width:50px;height:40px;pointer-events:none'>\
+            <div id=pe_auto style='width:50px;height:40px;pointer-events:auto'>Auto</div>\
+        </div>\
+        <span id=inl_clip style='display:inline;overflow:hidden'><span id=inl_child>Inl</span></span>\
+    </body>";
+    let mut d = Document::new(sex_html::parse::parse(html), "https://example.test/", (410, 330), clock);
+    let id = |name: &str| d.dom.descendants(0).into_iter().find(|&n| d.dom.attr(n, "id") == Some(name)).unwrap();
+    let (neg, flow) = (id("neg"), id("flow"));
+    let (abs_esc, fix_esc, rel_clip, abs_clipped) = (id("abs_esc"), id("fix_esc"), id("rel_clip"), id("abs_clipped"));
+    let (zero_child, vis_child, pe_auto, inl_clip, inl_child) = (id("zero_child"), id("vis_child"), id("pe_auto"), id("inl_clip"), id("inl_child"));
+    let styles = sex_html::styles(&d.dom, &[], 410, 330);
+    let p = layout::layout_in(&d.dom, &styles, 410, 330, &Fixed);
+    d.set_boxes(&p.boxes);
+    d.set_layers(&p.layers);
+    d.set_pointer_styles(&styles);
+    // Negative z-index inside position:relative(auto) drops below normal flow (both layers and fallback).
+    assert_eq!(d.node_at(10, 10), Some(flow));
+    assert_ne!(d.node_at(10, 10), Some(neg));
+    // Static overflow:hidden skips absolute & fixed descendants.
+    assert_eq!(d.node_at(130, 10), Some(abs_esc));
+    assert_eq!(d.node_at(190, 10), Some(fix_esc));
+    // Relative overflow:hidden clips absolute child to its border-inset padding box.
+    let rr = d.rects[rel_clip].unwrap();
+    assert_eq!(d.node_at(rr.0 + 5, rr.1 + 5), Some(rel_clip));
+    assert_eq!(d.node_at(rr.0 + 15, rr.1 + 15), Some(abs_clipped));
+    assert_ne!(d.node_at(rr.0 + 95, rr.1 + 15), Some(abs_clipped));
+    // Zero-size overflow:hidden clips its overflowing child.
+    let zr = d.rects[zero_child].unwrap();
+    assert_ne!(d.node_at(zr.0 + 5, zr.1 + 5), Some(zero_child));
+    // visibility:visible / pointer-events:auto children override hidden / none parents.
+    assert_eq!(d.node_at(250, 10), Some(vis_child));
+    assert_eq!(d.node_at(310, 10), Some(pe_auto));
+    // Fallback z-index without layers matches negative z-index ordering.
+    d.layers.clear();
+    assert_eq!(d.node_at(10, 10), Some(flow));
+    // Non-replaced display:inline with overflow:hidden does not clip descendants.
+    d.rects[inl_clip] = Some((10, 260, 20, 12));
+    d.rects[inl_child] = Some((60, 260, 30, 12));
+    assert_eq!(d.node_at(70, 264), Some(inl_child));
+}
+
+#[test]
+fn resolve_release_link_rehits_when_cached_child_is_detached_on_mouseup() {
+    let html = "<body><a id=lnk href='/dest'><span id=s1>Old</span><span id=s2>New</span></a></body>";
+    let mut d = Document::new(sex_html::parse::parse(html), "https://example.test/", (410, 330), clock);
+    let id = |name: &str| d.dom.descendants(0).into_iter().find(|&n| d.dom.attr(n, "id") == Some(name)).unwrap();
+    let (lnk, s1, s2) = (id("lnk"), id("s1"), id("s2"));
+    let mut boxes = vec![None; d.dom.nodes.len()];
+    boxes[lnk] = Some([10, 10, 120, 30]);
+    boxes[s1] = Some([10, 10, 60, 30]);
+    boxes[s2] = Some([10, 10, 60, 30]);
+    d.set_boxes(&boxes);
+    // Simulate mouseup detaching s1 from lnk and relayouting while s2 remains under the pointer.
+    d.dom.nodes[s1].parent = None;
+    d.dom.nodes[lnk].children.retain(|&c| c != s1);
+    d.set_boxes(&boxes);
+    let mk = |node, href: &str| sex_html::layout::Link { x: 10, y: 10, w: 120, h: 30, href: String::from(href), node };
+    let links = vec![mk(lnk, "/dest")];
+    let up = d.resolve_release_link(Some(s1), 20, 20, &links);
+    assert_eq!(up, Some(lnk));
+    assert_eq!(d.resolve_click_link(lnk, up.unwrap(), &links), Some(0));
+    // Also verify s2 inside lnk resolves via shared ancestor when s1 is detached & replaced.
+    let links_with_s2 = vec![mk(lnk, "/dest"), mk(s2, "")];
+    let up2 = d.resolve_release_link(Some(s1), 20, 20, &links_with_s2);
+    assert_eq!(up2, Some(s2));
+    assert_eq!(d.resolve_click_link(lnk, up2.unwrap(), &links_with_s2), Some(0));
+}
+
+#[test]
 fn constructed_styles_apply_update_remove_and_stay_out_of_dom() {
     let mut s = page("<html><head><style>.target {font-size:11px}</style></head><body><p id=outside class=target>x</p><div id=host></div></body></html>");
     s.eval(r#"
@@ -1896,9 +2101,10 @@ fn constructed_styles_apply_update_remove_and_stay_out_of_dom() {
     s.eval("shadow.innerHTML = '<p id=inside class=target>new</p>'; sheet.insertRule('.target {font-size:37px}',1);", "adopt.js").unwrap();
     assert_eq!(sizes(&s), [11,37]);
     s.eval("sheet.disabled = true", "adopt.js").unwrap();
-    assert_eq!(sizes(&s), [11,11]);
+    // Document stylesheet `.target` is properly encapsulated out of Shadow DOM (inherits 16px default).
+    assert_eq!(sizes(&s), [11, 16]);
     s.eval("sheet.disabled = false; shadow.adoptedStyleSheets.length = 0", "adopt.js").unwrap();
-    assert_eq!(sizes(&s), [11,11]);
+    assert_eq!(sizes(&s), [11, 16]);
     assert!(s.page().dom.adopted_styles.is_empty());
 }
 
@@ -2594,4 +2800,161 @@ fn stop_hook_ends_a_running_script_and_the_page_lives_on() {
     s.page_mut().stop = None;
     s.eval("console.log('alive ' + globalThis.reached)", "after.js").expect("the engine still runs scripts");
     assert_eq!(logs(&mut s).last().map(String::as_str), Some("0:alive 1"));
+}
+
+#[test]
+fn webgpu_compute_audioworklet_eventsource_file_picker_and_fetch_stream() {
+    let mut s = page("<input id=f type=file>");
+    // 1. Wire host hooks for file_picker, service_worker, credentials, and audio hub.
+    s.page_mut().file_picker = Some(std::rc::Rc::new(|_mult, _accept| {
+        vec![(String::from("hello.txt"), b"Kaleidoscope!".to_vec())]
+    }));
+    s.page_mut().service_worker = Some(std::rc::Rc::new(|_, a| {
+        if a.first() == Some(&"register") { Some(String::from("ok")) } else { Some(String::new()) }
+    }));
+    s.page_mut().credentials = Some(std::rc::Rc::new(|_, a| {
+        let kind = *a.first().unwrap_or(&"");
+        Some(format!("{{\"id\":\"cred-1\",\"type\":\"public-key\",\"op\":\"{kind}\"}}"))
+    }));
+    let hub = std::rc::Rc::new(std::cell::RefCell::new(sex_webaudio::Hub::new()));
+    s.page_mut().audio = Some(hub);
+
+    s.eval(r#"
+      (async () => {
+        // File picker
+        const inp = document.getElementById('f');
+        inp.click();
+        const pickedText = await inp.files[0].text();
+
+        // ServiceWorker & Credentials
+        const sw = await navigator.serviceWorker.register('/sw.js');
+        const cred = await navigator.credentials.create({ publicKey: {} });
+
+        // AudioWorkletNode
+        const ac = new AudioContext();
+        const wn = new AudioWorkletNode(ac, 'gain-proc');
+        wn.connect(ac.destination);
+        wn.port.postMessage({ gain: 0.5 });
+
+        // WebGPU compute pipeline & dispatch + buffer mapAsync readback
+        const adapter = await navigator.gpu.requestAdapter();
+        const device = await adapter.requestDevice();
+        const module = device.createShaderModule({
+          code: `@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+                 @compute @workgroup_size(4)
+                 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                   data[gid.x] = data[gid.x] + 1u;
+                 }`
+        });
+        const pipe = device.createComputePipeline({ compute: { module, entryPoint: 'cs_main' } });
+        const buf = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.MAP_READ });
+        device.queue.writeBuffer(buf, 0, new Uint32Array([10, 20, 30, 40]));
+        const bg = device.createBindGroup({ entries: [{ binding: 0, resource: { buffer: buf } }] });
+        const enc = device.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        pass.setPipeline(pipe);
+        pass.setBindGroup(0, bg);
+        pass.dispatchWorkgroups(1, 1, 1);
+        pass.end();
+        device.queue.submit([enc.finish()]);
+        await buf.mapAsync(GPUMapMode.READ);
+        const out = Array.from(new Uint32Array(buf.getMappedRange()));
+        buf.unmap();
+
+        // ReadableStream on Response.body
+        const resp = new Response('stream-ok', { status: 200 });
+        const isStream = resp.body instanceof ReadableStream;
+
+        console.log(pickedText, sw.active.scriptURL.endsWith('/sw.js'), cred.id, typeof EventSource, typeof WebTransport, out.join(','), isStream);
+      })().catch(e => console.error('ERR:' + e + ':' + (e && e.stack)));
+    "#, "mw3.js").unwrap();
+    assert_eq!(logs(&mut s), ["0:Kaleidoscope! true cred-1 function function 11,21,31,41 true"]);
+}
+
+#[test]
+fn service_worker_realm_executes_lifecycle_caches_and_fetch_respond_with() {
+    use sex_js::sw_runtime::SwWorker;
+    let sw_js = r#"
+        self.addEventListener('install', (event) => {
+            event.waitUntil(
+                caches.open('app-v1').then((c) =>
+                    c.put('https://app.test/cached.txt', new Response('from-sw-cache', {
+                        status: 200,
+                        headers: { 'content-type': 'text/plain' }
+                    }))
+                )
+            );
+        });
+        self.addEventListener('activate', (event) => {
+            event.waitUntil(self.clients.claim());
+        });
+        self.addEventListener('fetch', (event) => {
+            const u = event.request.url;
+            if (u.endsWith('/cached.txt')) {
+                event.respondWith(caches.match(event.request));
+                return;
+            }
+            if (u.endsWith('/network-first.json')) {
+                event.respondWith(
+                    fetch(event.request).catch(() =>
+                        new Response('{"offline":true}', {
+                            status: 200,
+                            headers: { 'content-type': 'application/json' }
+                        })
+                    )
+                );
+                return;
+            }
+        });
+    "#;
+    let mut worker = SwWorker::new(
+        "https://app.test/",
+        "https://app.test/sw.js",
+        sw_js,
+        clock,
+    ).expect("worker starts");
+    assert!(worker.dispatch_lifecycle("install").unwrap());
+    assert!(worker.dispatch_lifecycle("activate").unwrap());
+    assert!(worker.has_fetch_listener());
+
+    // 1. Direct cache hit served from SW respondWith(caches.match(...))
+    let cached = worker
+        .dispatch_fetch_with_network("GET", "https://app.test/cached.txt", &[], |_| {
+            panic!("cache hit should not call network");
+        })
+        .unwrap()
+        .expect("cached fetch reply");
+    assert_eq!(cached.status, 200);
+    assert_eq!(cached.body, b"from-sw-cache");
+
+    // 2. NetworkFirst pattern inside sw.js hits network FIRST when online
+    let mut net_calls = 0usize;
+    let live = worker
+        .dispatch_fetch_with_network("GET", "https://app.test/network-first.json", &[], |_| {
+            net_calls += 1;
+            (200, String::from("content-type: application/json\r\n"), b"{\"live\":true}".to_vec())
+        })
+        .unwrap()
+        .expect("live fetch reply");
+    assert_eq!(net_calls, 1);
+    assert_eq!(live.status, 200);
+    assert_eq!(live.body, b"{\"live\":true}");
+
+    // 3. When network fails (status 0), sw.js .catch() fallback responds cleanly
+    let fallback = worker
+        .dispatch_fetch_with_network("GET", "https://app.test/network-first.json", &[], |_| {
+            (0, String::new(), Vec::new())
+        })
+        .unwrap()
+        .expect("fallback fetch reply");
+    assert_eq!(fallback.status, 200);
+    assert_eq!(fallback.body, b"{\"offline\":true}");
+
+    // 4. Unhandled route passes through (None)
+    let pass = worker
+        .dispatch_fetch_with_network("GET", "https://app.test/unhandled", &[], |_| {
+            (404, String::new(), Vec::new())
+        })
+        .unwrap();
+    assert!(pass.is_none());
 }

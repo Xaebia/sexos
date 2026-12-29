@@ -37,6 +37,7 @@ pub const CATALOGUE_FILE: &str = "catalogue.txt";
 pub const CATALOGUE_SIG_FILE: &str = "catalogue.sig";
 pub const CATALOGUE_MAX_BYTES: usize = 256 * 1024;
 pub const CATALOGUE_ENTRIES_MAX: usize = 1024;
+pub const CATALOGUE_SIG_MAX_BYTES: usize = 16 * 1024;
 pub const SIG_PREFIX_ED25519: &str = "ED25519:";
 pub const SIG_PREFIX_HYBRID: &str = "HYBRID1:";
 
@@ -252,7 +253,8 @@ impl CatalogueEntry {
         if self.min_epoch > 0 {
             let _ = write!(s, " min_epoch={}", self.min_epoch);
         }
-        let _ = write!(s, " summary={}\n", self.summary);
+        let summary: String = self.summary.chars().filter(|c| !c.is_control()).collect();
+        let _ = write!(s, " summary={}\n", summary);
         s
     }
 
@@ -435,13 +437,20 @@ impl CatalogueManifest {
                         if epoch.is_some() {
                             return Err(CatalogueError::Malformed("Duplicate catalogue 'epoch' header."));
                         }
-                        epoch = v.trim().parse::<u64>().ok();
+                        epoch = Some(
+                            v.trim()
+                                .parse::<u64>()
+                                .map_err(|_| CatalogueError::Malformed("Catalogue 'epoch' header is not a valid u64."))?,
+                        );
                     }
                     "publisher" => {
                         if publisher.is_some() {
                             return Err(CatalogueError::Malformed("Duplicate catalogue 'publisher' header."));
                         }
-                        publisher = unhex::<32>(v.trim().as_bytes());
+                        publisher = Some(
+                            unhex::<32>(v.trim().as_bytes())
+                                .ok_or(CatalogueError::Malformed("Catalogue 'publisher' header is not 64 hex chars."))?,
+                        );
                     }
                     _ => return Err(CatalogueError::Malformed("Catalogue has an unknown header field.")),
                 }
@@ -530,6 +539,9 @@ pub fn verify_catalogue(
     if manifest_bytes.len() > CATALOGUE_MAX_BYTES {
         return Err(CatalogueError::TooLarge);
     }
+    if sig_bytes.len() > CATALOGUE_SIG_MAX_BYTES {
+        return Err(CatalogueError::InvalidSignature);
+    }
     let sig_trimmed = sig_bytes.trim_ascii();
     if sig_bytes.is_empty() || (sig_bytes.len() != 64 && sig_trimmed.is_empty()) {
         return Err(CatalogueError::Unsigned);
@@ -573,7 +585,7 @@ pub fn verify_catalogue(
     ed25519_compact::PublicKey::new(manifest.publisher)
         .verify(&msg, &sig)
         .map_err(|_| CatalogueError::InvalidSignature)?;
-    if !policy.trusted_ed25519.contains(&manifest.publisher) {
+    if !crate::ct_contains_key(&policy.trusted_ed25519, &manifest.publisher) {
         return Err(CatalogueError::UntrustedKey);
     }
     enforce_catalogue_policy(manifest, policy)
@@ -602,17 +614,20 @@ fn verify_hybrid_catalogue(
     let mut saw_matching_key = false;
     let mut verified = false;
     for vk_bytes in &policy.trusted_hybrid {
+        let Ok(pk_half): Result<[u8; 32], _> = vk_bytes.get(..32).unwrap_or(&[]).try_into() else {
+            continue;
+        };
+        if vk_bytes.len() != sex_crypt::hybrid::HYBRID_VK_LEN
+            || !crate::ct_eq_32(&pk_half, &manifest.publisher)
+        {
+            continue;
+        }
+        saw_matching_key = true;
         let vk = match sex_crypt::hybrid::HybridVerifyKey::from_bytes(vk_bytes) {
             Ok(v) => v,
             Err(_) => continue,
         };
-        if vk_bytes.len() >= 32 && vk_bytes[..32] == manifest.publisher {
-            saw_matching_key = true;
-        }
-        if vk.verify(CATALOGUE_HYBRID_DOMAIN, manifest_bytes, &sig).is_ok()
-            && vk_bytes.len() >= 32
-            && vk_bytes[..32] == manifest.publisher
-        {
+        if vk.verify(CATALOGUE_HYBRID_DOMAIN, manifest_bytes, &sig).is_ok() {
             verified = true;
             break;
         }
@@ -682,7 +697,7 @@ pub fn verify_package_for_entry(
         });
     }
     let actual_sha: [u8; 32] = Sha256::digest(pkg_bytes).into();
-    if actual_sha != entry.sha256 {
+    if !crate::ct_eq_32(&actual_sha, &entry.sha256) {
         return Err(CatalogueError::Sha256Mismatch);
     }
     let digest = Blake3CasIndex::verify_bytes_against_uri(&entry.blake3_uri, pkg_bytes)
@@ -707,7 +722,7 @@ pub fn verify_package_for_entry(
 /// Verifies a catalogue icon/picture payload against both SHA-256 and BLAKE3 CAS URI.
 pub fn verify_asset_bytes(bytes: &[u8], asset: &CatalogueAsset) -> Result<Blake3Digest, CatalogueError> {
     let sha: [u8; 32] = Sha256::digest(bytes).into();
-    if sha != asset.sha256 {
+    if !crate::ct_eq_32(&sha, &asset.sha256) {
         return Err(CatalogueError::Sha256Mismatch);
     }
     Blake3CasIndex::verify_bytes_against_uri(&asset.blake3_uri, bytes)

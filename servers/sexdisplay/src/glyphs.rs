@@ -94,20 +94,44 @@ fn fallback() -> Option<&'static sex_font::fallback::Fallback<'static>> {
         (FALLBACK_STATE == 1).then(|| (*core::ptr::addr_of!(FALLBACK)).assume_init_ref())
     }
 }
-/// Parse every font now, while the stack is shallow, rather than on the first
-/// character that needs one, deep inside drawing. Returns whether the font pack is in
-/// use and how many of its faces parsed.
+/// Parse the primary Geist UI faces now, while the stack is shallow, and register
+/// the shared font pack so fallback scripts (Noto, CJK, emoji) parse lazily on
+/// first non-Latin glyph instead of stalling boot before `[sexdisplay.ready]`.
+/// Returns whether the font pack is in use and how many stack faces it provides.
 pub fn warm() -> (bool, u32) {
     let _ = fonts();
-    let _ = fallback();
-    // The script faces of the shared font pack (Georgian, Greek, Hebrew bold, Hangul,
-    // Han in each reader's shapes), parsed now for the same reason.
     sex_font::stack::set_source(pack_source);
-    sex_font::stack::warm_all()
+    let mut faces = 0u32;
+    for f in sex_font::stack::ALL {
+        let family = sex_font::shared_pool::family_hash(f.family());
+        if sex_font::stack::pack_face(family, f.weight(), false).is_some() {
+            faces += 1;
+        }
+    }
+    (faces > 0, faces)
 }
+static PACK_CHECKSUM: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static mut THEME_GLYPH_SNAPSHOT: Option<sex_font::shared_pool::PreMappedThemeGlyphCache> = None;
+
 fn pack_source(s: &mut sex_font::stack::Stack) {
     #[cfg(target_os = "none")]
-    if let Some(pack) = sex_pdx::fonts::pack() { s.set_pack(pack); }
+    if let Some(pack) = sex_pdx::fonts::pack() {
+        let cached = PACK_CHECKSUM.load(core::sync::atomic::Ordering::Acquire);
+        let bound = if cached != 0 {
+            s.set_pack_prevalidated(pack, cached)
+        } else {
+            s.set_pack(pack)
+        };
+        if bound {
+            if let Some(csum) = s.pack_checksum() {
+                PACK_CHECKSUM.store(csum, core::sync::atomic::Ordering::Release);
+            }
+            let (mode, accent) = sex_pdx::desktop_look::theme();
+            unsafe {
+                THEME_GLYPH_SNAPSHOT = s.theme_glyph_cache(0, mode, accent, 1);
+            }
+        }
+    }
     let _ = s;
 }
 #[cold]

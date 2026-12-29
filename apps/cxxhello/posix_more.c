@@ -3,6 +3,7 @@
 // ICU, CPython) beyond plain stdio: checked here so the shared sysroot keeps them.
 // Each check reports through the C++ side's counter.
 #include <dirent.h>
+#include <fcntl.h>
 #include <fenv.h>
 #include <getopt.h>
 #include <libgen.h>
@@ -19,7 +20,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/sendfile.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <threads.h>
@@ -28,6 +32,8 @@
 #include <wctype.h>
 
 typedef void (*check_fn)(const char *name, int ok);
+
+static void *tid_of_thread(void *out) { *(long *)out = syscall(SYS_gettid); return NULL; }
 
 static sem_t ready;
 static pthread_barrier_t meet;
@@ -181,4 +187,61 @@ void sysroot_more_checks(check_fn check) {
   tzset();
   check("statvfs and the time zone", statvfs(".", &vfs) == 0 && vfs.f_frsize == 4096 && vfs.f_blocks > 0 &&
                                          vfs.f_bavail <= vfs.f_blocks && strcmp(tzname[0], "UTC") == 0 && timezone == 0 && daylight == 0);
+
+  // JavaScriptCore and libpas reserve gigabytes and touch little: anonymous mmap is
+  // first-touch space, parts can be unmapped or remapped (MAP_FIXED), and
+  // MADV_DONTNEED gives pages back so they read zero.
+  size_t big = (size_t)1 << 30, pg = 4096;
+  unsigned char *r = mmap(NULL, big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int lazy = r != MAP_FAILED && ((uintptr_t)r & (pg - 1)) == 0;
+  if (lazy) {
+    r[0] = 1; r[big / 2] = 2; r[big - 1] = 3;
+    lazy = r[1] == 0 && r[big / 2] == 2 && r[big - 1] == 3;
+    lazy = lazy && madvise(r + big / 2, pg, MADV_DONTNEED) == 0 && r[big / 2] == 0;
+    lazy = lazy && munmap(r + pg, 4 * pg) == 0;
+    unsigned char *f = mmap(r + 2 * pg, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    lazy = lazy && f == r + 2 * pg && f[0] == 0 && (f[0] = 9, f[0] == 9) && r[0] == 1;
+    lazy = lazy && munmap(r, big) == 0;
+  }
+  check("first-touch mmap (1 GiB, partial munmap, MAP_FIXED, DONTNEED)", lazy);
+
+  // WebKit's SharedMemoryUnix: a shm object, sized with ftruncate, mapped twice.
+  int shm = shm_open("/cxxhello-shm", O_RDWR | O_CREAT | O_EXCL, 0600);
+  int shared = shm >= 0 && ftruncate(shm, 3 * pg) == 0;
+  if (shared) {
+    unsigned char *m1 = mmap(NULL, 3 * pg, PROT_READ | PROT_WRITE, MAP_SHARED, shm, 0);
+    int again = shm_open("/cxxhello-shm", O_RDWR, 0);
+    unsigned char *m2 = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_SHARED, again, pg);
+    struct stat st;
+    shared = m1 != MAP_FAILED && m2 != MAP_FAILED && fstat(shm, &st) == 0 && st.st_size == (off_t)(3 * pg);
+    if (shared) { m1[pg + 5] = 77; m2[6] = 88; }
+    unsigned char b = 0;
+    shared = shared && m2[5] == 77 && m1[pg + 6] == 88 && pread(again, &b, 1, pg + 5) == 1 && b == 77;
+    int mfd = memfd_create("cxxhello", 0);
+    shared = shared && mfd >= 0 && write(mfd, "abc", 3) == 3 && lseek(mfd, 0, SEEK_END) == 3;
+    shared = shared && shm_unlink("/cxxhello-shm") == 0 && shm_open("/cxxhello-shm", O_RDWR, 0) < 0;
+    if (m1 != MAP_FAILED) munmap(m1, 3 * pg);
+    if (m2 != MAP_FAILED) munmap(m2, pg);
+    close(again); close(mfd);
+  }
+  if (shm >= 0) close(shm);
+  check("shm_open + memfd_create (two MAP_SHARED views)", shared);
+
+  // libc++'s std::filesystem::copy_file copies with sendfile.
+  int src = memfd_create("sf-in", 0), dst = memfd_create("sf-out", 0);
+  off_t at = 2;
+  char got[4] = {0};
+  int sent = src >= 0 && dst >= 0 && write(src, "xxabcd", 6) == 6 && sendfile(dst, src, &at, 4) == 4 && at == 6 &&
+             pread(dst, got, 4, 0) == 4 && memcmp(got, "abcd", 4) == 0;
+  if (src >= 0) close(src);
+  if (dst >= 0) close(dst);
+  check("sendfile", sent);
+
+  // libc++abi's static-init guards tell threads apart with syscall(SYS_gettid).
+  pthread_t tt;
+  long other = 0;
+  int tids = pthread_create(&tt, NULL, tid_of_thread, &other) == 0 && pthread_join(tt, NULL) == 0;
+  long mine = syscall(SYS_gettid);
+  tids = tids && mine > 0 && other > 0 && mine != other && mine == gettid();
+  check("gettid differs per thread", tids);
 }

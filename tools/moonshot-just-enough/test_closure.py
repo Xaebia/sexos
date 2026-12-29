@@ -74,14 +74,15 @@ class BootPlanTests(unittest.TestCase):
         self.assertEqual(len(rows) - 3, 58)
 
     def test_routes(self):
-        self.assertEqual(len(self.m.routes), 48)
+        self.assertEqual(len(self.m.routes), 51)
         self.assertEqual(
             {t: sum(1 for r in self.m.routes if r.table == t) for t in sorted({r.table for r in self.m.routes})},
-            {"CLOSE": 3, "EARLY": 12, "LATE": 23, "PAGING": 7, "SEALED": 3},
+            {"CLOSE": 3, "EARLY": 12, "LATE": 24, "PAGING": 7, "SEALED": 5},
         )
-        # With all 16 services present the tables emit 42 [bootgraph.cap.grant lines;
-        # the live v524 NVIDIA boot log has exactly 42.
-        self.assertEqual(self.m.route_grant_lines(set(self.m.svc)), 42)
+        # With all 16 services present the tables emit 43 [bootgraph.cap.grant lines:
+        # the 42 of the live v524 NVIDIA boot log, plus Display -> GPU service
+        # (display_frames::GPU_ROUTE_SLOT, a LATE row since PR 1535).
+        self.assertEqual(self.m.route_grant_lines(set(self.m.svc)), 43)
 
     def test_a_route_carries_its_needs(self):
         r = next(r for r in self.m.routes if r.table == "EARLY" and r.holder == "Input" and r.slot == "SLOT_SHELL")
@@ -215,11 +216,11 @@ class ClosureTests(unittest.TestCase):
         bootmem = (ROOT / "kernel/src/boot_memory.rs").read_text()
         self.assertIn("pub fn reserve(pd_id: u32) {\n    if pd_id == 0 { return; }", mem)
         self.assertIn("pub fn capture(pd_id: u32, domain_id: u8) {\n    if pd_id == 0 { return; }", restart)
-        self.assertIn("let Some(pd) = (cufflinks != 0).then(|| DOMAIN_REGISTRY.get(cufflinks)).flatten() else { return };", bootmem)
-        self.assertIn("let Some(uvc_pd) = (uvc != 0).then(|| DOMAIN_REGISTRY.get(uvc)).flatten() else { return };", bootmem)
+        self.assertIn("if cufflinks == 0 || DOMAIN_REGISTRY.get(cufflinks).is_none() { return; }", bootmem)
+        self.assertIn("if uvc == 0 || DOMAIN_REGISTRY.get(uvc).is_none() { return; }", bootmem)
         # spawn_opt returns 0 when the module is absent
         init_rs = (ROOT / C.KERNEL_INIT).read_text()
-        self.assertIn('let Some(m) = modules.modules().iter().find(|m| m.path().ends_with(suffix)) else { return 0 };', init_rs)
+        self.assertIn('let Some(m) = modules.modules().iter().find(|m| if suffix.starts_with(\'/\') { m.path().ends_with(suffix) } else { m.path().contains(suffix) }) else { return 0 };', init_rs)
 
     def test_sexacpi_is_required_not_optional(self):
         # sexacpi is in the functional closure (WAKE), so it is NOT removed.

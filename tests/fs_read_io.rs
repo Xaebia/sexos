@@ -24,3 +24,24 @@ fn reset_or_reordered_counters_cannot_wrap_into_a_large_read() {
         assert_eq!(reset.since(before), None);
     }
 }
+
+/// A program built before the history page asks for 248 KiB at once. Files' own buffer is
+/// `DATA_MAX` and a program's data area ends at `data_end`: both must still hold that.
+#[test]
+fn programs_built_earlier_keep_their_whole_request() {
+    const BUILT_EARLIER: usize = 248 * 1024;
+    assert!(fs::DATA_MAX >= BUILT_EARLIER);
+    for index in fs::SERVICE_INDEX_BASE..fs::PROGRAM_INDEX_BASE + 64 {
+        assert_eq!(fs::data_end(index), fs::CACHE_AT);
+        assert!(fs::data_end(index) - fs::PATH_BYTES >= BUILT_EARLIER);
+    }
+}
+
+/// Only a Spindle gives up 4 KiB, and none of its requests reach its history page.
+#[test]
+fn a_spindles_requests_end_before_its_history_page() {
+    for index in 0..fs::SERVICE_INDEX_BASE { assert_eq!(fs::data_end(index), fs::HISTORY_AT); }
+    assert_eq!(fs::PATH_BYTES + fs::SPINDLE_DATA_MAX, fs::HISTORY_AT);
+    assert_eq!(fs::HISTORY_AT + fs::HISTORY_BYTES, fs::CACHE_AT);
+    assert_eq!(fs::SPINDLE_IO_MAX, 244 * 1024);
+}

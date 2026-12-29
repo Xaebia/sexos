@@ -10,9 +10,66 @@ use crate::pack::{
     SNAPSHOT_AAD,
 };
 use crate::{path_components, Error, Id};
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+
+const MAX_DATA_BLOB_RAW_LEN: usize = 64 * 1024 * 1024;
+const MAX_TREE_BLOB_RAW_LEN: usize = 128 * 1024 * 1024;
+const MAX_TREE_DEPTH: usize = 512;
+
+fn decompress_zstd_bounded(
+    compressed: &[u8],
+    expected_len: usize,
+    max_len: usize,
+    short: &str,
+) -> Result<Vec<u8>, Error> {
+    if expected_len > max_len {
+        return Err(Error::Corrupt(alloc::format!(
+            "blob {short}: raw length {expected_len} exceeds limit {max_len}"
+        )));
+    }
+    let mut dec = ruzstd::decoding::FrameDecoder::new();
+    // Bound window size tightly to the blob's expected size (with a 128 KiB floor matching
+    // ruzstd's encoder window) so tiny blobs cannot trigger huge window allocations.
+    let min_window = 128 * 1024usize;
+    let max_window = expected_len.checked_next_power_of_two().unwrap_or(max_len).clamp(min_window, max_len);
+    dec.set_max_window_size(max_window as u64);
+    let mut input = compressed;
+    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
+    let mut scratch = alloc::vec![0u8; 32 * 1024];
+    while !input.is_empty() {
+        dec.reset(&mut input)
+            .map_err(|_| Error::Corrupt(alloc::format!("blob {short}: bad zstd data")))?;
+        let declared = dec.content_size();
+        if declared > (expected_len - out.len()) as u64 {
+            return Err(Error::Corrupt(alloc::format!(
+                "blob {short}: zstd frame exceeds expected size"
+            )));
+        }
+        loop {
+            dec.decode_blocks(&mut input, ruzstd::decoding::BlockDecodingStrategy::UptoBytes(32 * 1024))
+                .map_err(|_| Error::Corrupt(alloc::format!("blob {short}: bad zstd data")))?;
+            loop {
+                let n = ruzstd::io::Read::read(&mut dec, &mut scratch)
+                    .map_err(|_| Error::Corrupt(alloc::format!("blob {short}: bad zstd data")))?;
+                if n == 0 {
+                    break;
+                }
+                if out.len().checked_add(n).map_or(true, |new_len| new_len > expected_len) {
+                    return Err(Error::Corrupt(alloc::format!(
+                        "blob {short}: zstd output exceeds declared length"
+                    )));
+                }
+                out.extend_from_slice(&scratch[..n]);
+            }
+            if dec.is_finished() {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// Settings fixed when a repository is created.
 #[derive(Clone, Debug)]
@@ -274,20 +331,26 @@ impl<B: Backend> Repository<B> {
 
     pub(crate) fn open_blob(&self, entry: &PackEntry, sealed: &[u8]) -> Result<Vec<u8>, Error> {
         let short = entry.id.short();
+        let max_raw = match entry.kind {
+            BlobKind::Data => (self.config.chunker.max as usize).max(MAX_DATA_BLOB_RAW_LEN),
+            BlobKind::Tree => MAX_TREE_BLOB_RAW_LEN,
+        };
+        let raw_len = entry.raw_len as usize;
+        if raw_len > max_raw {
+            return Err(Error::Corrupt(alloc::format!(
+                "blob {short}: raw length {raw_len} exceeds limit {max_raw}"
+            )));
+        }
         let plain = self
             .key
             .open(&blob_aad(&entry.id, entry.kind), sealed, "blob")
             .map_err(|_| Error::Corrupt(alloc::format!("blob {short}: authentication failed")))?;
         let plain = if entry.compressed {
-            let mut out = Vec::with_capacity(entry.raw_len as usize);
-            ruzstd::decoding::FrameDecoder::new()
-                .decode_all_to_vec(&plain, &mut out)
-                .map_err(|_| Error::Corrupt(alloc::format!("blob {short}: bad zstd data")))?;
-            out
+            decompress_zstd_bounded(&plain, raw_len, max_raw, &short)?
         } else {
             plain
         };
-        if plain.len() != entry.raw_len as usize || self.key.blob_id(&plain) != entry.id {
+        if plain.len() != raw_len || !self.key.verify_blob_id(&plain, &entry.id) {
             return Err(Error::Corrupt(alloc::format!("blob {short}: hash mismatch")));
         }
         Ok(plain)
@@ -392,18 +455,29 @@ impl<B: Backend> Repository<B> {
         let node = self.node(snap, path)?;
         let mut sum = RestoreSummary::default();
         let mut prog = Progress::default();
+        let mut ancestors = BTreeSet::new();
         if node.name.is_empty() {
-            let tree = self.load_tree(&node.subtree.unwrap_or_default())?;
+            let root_id = node.subtree.unwrap_or_default();
+            ancestors.insert(root_id);
+            let tree = self.load_tree(&root_id)?;
             for n in &tree.nodes {
-                self.restore_node(&n.name, n, sink, obs, &mut sum, &mut prog)?;
+                if !crate::is_valid_entry_name(&n.name) {
+                    return Err(Error::Corrupt(alloc::format!("invalid tree entry name: {:?}", n.name)));
+                }
+                self.restore_node(&n.name, n, sink, obs, &mut sum, &mut prog, &mut ancestors, 1)?;
             }
+            ancestors.remove(&root_id);
         } else {
+            if !crate::is_valid_entry_name(&node.name) {
+                return Err(Error::Corrupt(alloc::format!("invalid tree entry name: {:?}", node.name)));
+            }
             let name = node.name.clone();
-            self.restore_node(&name, &node, sink, obs, &mut sum, &mut prog)?;
+            self.restore_node(&name, &node, sink, obs, &mut sum, &mut prog, &mut ancestors, 1)?;
         }
         Ok(sum)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn restore_node(
         &mut self,
         rel: &str,
@@ -412,18 +486,40 @@ impl<B: Backend> Repository<B> {
         obs: &mut dyn Observer,
         sum: &mut RestoreSummary,
         prog: &mut Progress,
+        ancestors: &mut BTreeSet<Id>,
+        depth: usize,
     ) -> Result<(), Error> {
         if obs.cancelled() {
             return Err(Error::Cancelled);
         }
+        if depth > MAX_TREE_DEPTH {
+            return Err(Error::Corrupt(alloc::format!("{rel}: directory nesting exceeds limit")));
+        }
         match node.kind {
             NodeKind::Dir => {
-                sink.create_dir(rel, node)?;
-                let tree = self.load_tree(&node.subtree.unwrap_or_default())?;
-                for n in &tree.nodes {
-                    let child = crate::join(rel, &n.name);
-                    self.restore_node(&child, n, sink, obs, sum, prog)?;
+                let sub_id = node
+                    .subtree
+                    .ok_or_else(|| Error::Corrupt(alloc::format!("{rel}: directory without subtree")))?;
+                if !ancestors.insert(sub_id) {
+                    return Err(Error::Corrupt(alloc::format!("{rel}: cyclic directory tree")));
                 }
+                sink.create_dir(rel, node)?;
+                let tree = self.load_tree(&sub_id)?;
+                let res = (|| {
+                    for n in &tree.nodes {
+                        if !crate::is_valid_entry_name(&n.name) {
+                            return Err(Error::Corrupt(alloc::format!(
+                                "{rel}: invalid child entry name {:?}",
+                                n.name
+                            )));
+                        }
+                        let child = crate::join(rel, &n.name);
+                        self.restore_node(&child, n, sink, obs, sum, prog, ancestors, depth + 1)?;
+                    }
+                    Ok(())
+                })();
+                ancestors.remove(&sub_id);
+                res?;
                 sink.finish_dir(rel, node)?;
                 sum.dirs += 1;
                 prog.dirs += 1;
@@ -436,7 +532,15 @@ impl<B: Backend> Repository<B> {
                         return Err(Error::Cancelled);
                     }
                     let data = self.load_blob(id)?;
-                    written += data.len() as u64;
+                    written = written
+                        .checked_add(data.len() as u64)
+                        .ok_or_else(|| Error::Corrupt(alloc::format!("{rel}: restored size overflow")))?;
+                    if written > node.size {
+                        return Err(Error::Corrupt(alloc::format!(
+                            "{rel}: restored {written} bytes exceeds declared size {}",
+                            node.size
+                        )));
+                    }
                     sink.write(&data)?;
                     prog.bytes += data.len() as u64;
                 }
@@ -512,5 +616,133 @@ impl<B: Backend> Repository<B> {
 
     pub(crate) fn unlock(&mut self, name: &str) -> Result<(), Error> {
         self.backend.delete(FileKind::Lock, name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MemBackend;
+    use crate::pack::{decode_index, decode_pack_header, PACK_HEADER_AAD};
+    use crate::codec::Enc;
+    use rand_chacha::rand_core::SeedableRng;
+
+    #[test]
+    fn open_blob_rejects_oom_raw_len_and_zstd_bomb() {
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(11);
+        let opts = InitOptions { kdf: KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 }, ..Default::default() };
+        let repo = Repository::init(MemBackend::new(), b"pw", &mut rng, &opts).unwrap();
+
+        // 1. Huge raw_len above cap must be rejected immediately without allocating 4 GiB.
+        let entry = PackEntry {
+            id: Id([1; 32]),
+            kind: BlobKind::Data,
+            offset: 0,
+            length: 16,
+            raw_len: u32::MAX,
+            compressed: true,
+        };
+        assert!(matches!(repo.open_blob(&entry, &[0u8; 64]), Err(Error::Corrupt(_))));
+
+        // 2. Zstd decompression bomb: 512 KiB of zeros compressed to tiny payload, claiming raw_len=1024.
+        let zeros = alloc::vec![0u8; 512 * 1024];
+        let compressed = ruzstd::encoding::compress_to_vec(zeros.as_slice(), ruzstd::encoding::CompressionLevel::Fastest);
+        assert!(compressed.len() < 4096);
+        let id = repo.key.blob_id(&zeros);
+        let sealed = repo.key.seal(&mut rng, &blob_aad(&id, BlobKind::Data), &compressed);
+        let bomb_entry = PackEntry {
+            id,
+            kind: BlobKind::Data,
+            offset: 0,
+            length: sealed.len() as u32,
+            raw_len: 1024,
+            compressed: true,
+        };
+        assert!(matches!(repo.open_blob(&bomb_entry, &sealed), Err(Error::Corrupt(_))));
+
+        // 3. Valid compressed blob with matching raw_len and MAC still opens cleanly.
+        let ok_entry = PackEntry {
+            id,
+            kind: BlobKind::Data,
+            offset: 0,
+            length: sealed.len() as u32,
+            raw_len: zeros.len() as u32,
+            compressed: true,
+        };
+        assert_eq!(repo.open_blob(&ok_entry, &sealed).unwrap(), zeros);
+
+        // 4. Pack header offset overflow (> u32::MAX) must be rejected.
+        let mut enc = Enc::new(b"ACPH", 1);
+        enc.u32(2);
+        for _ in 0..2 {
+            enc.u8(0); // Data
+            enc.u8(0); // flags
+            enc.id(&Id([2; 32]));
+            enc.u32(u32::MAX); // length
+            enc.u32(10); // raw_len
+        }
+        let sealed_hdr = repo.key.seal(&mut rng, PACK_HEADER_AAD, &enc.buf);
+        assert!(matches!(
+            decode_pack_header(&repo.key, &sealed_hdr, (u32::MAX as u64) * 2),
+            Err(Error::Corrupt(_))
+        ));
+
+        // 5. Index offset + length overflow must be rejected.
+        let mut ix = Enc::new(b"ACIX", 1);
+        ix.u32(1);
+        ix.id(&Id([3; 32]));
+        ix.u32(1);
+        ix.u8(0);
+        ix.u8(0);
+        ix.id(&Id([4; 32]));
+        ix.u32(u32::MAX - 10);
+        ix.u32(100);
+        ix.u32(100);
+        assert!(matches!(decode_index(&ix.buf), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn restore_blocks_hostile_escaping_symlink_snapshot() {
+        let base = std::env::temp_dir().join(format!("aftercare-e2e-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        let out = base.join("out");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(12);
+        let opts = InitOptions { kdf: KdfParams { m_cost_kib: 64, t_cost: 1, p_cost: 1 }, ..Default::default() };
+        let mut repo = Repository::init(MemBackend::new(), b"pw", &mut rng, &opts).unwrap();
+
+        // Forge a snapshot whose root tree has an escaping symlink `escape -> ../outside`.
+        let tree = Tree {
+            nodes: alloc::vec![Node {
+                name: "escape".into(),
+                kind: NodeKind::Symlink,
+                size: 0,
+                mtime: Timestamp::from_secs(1),
+                mode: 0o777,
+                content: Vec::new(),
+                subtree: None,
+                target: "../outside".into(),
+            }],
+        };
+        let (tree_id, _) = repo.save_blob(&mut rng, BlobKind::Tree, &tree.encode()).unwrap();
+        repo.flush(&mut rng).unwrap();
+        let snap = Snapshot {
+            time: Timestamp::from_secs(1),
+            tree: tree_id,
+            parent: None,
+            host: "h".into(),
+            paths: alloc::vec!["/".into()],
+            tags: Vec::new(),
+            summary: Default::default(),
+        };
+        let snap_id = repo.save_snapshot(&snap, &mut rng).unwrap();
+
+        let mut sink = crate::FsSink::new(&out).unwrap();
+        let res = repo.restore(&snap_id, "/", &mut sink, &mut crate::Quiet);
+        assert!(matches!(res, Err(Error::Sink(_))));
+        assert!(!out.join("escape").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

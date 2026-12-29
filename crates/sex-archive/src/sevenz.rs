@@ -69,27 +69,76 @@ impl<'a> Cur<'a> {
         }
         Ok(n as usize)
     }
-    fn bits(&mut self, n: usize) -> Result<Vec<bool>> {
-        let mut v = Vec::with_capacity(n);
-        let mut byte = 0u8;
-        for i in 0..n {
-            if i % 8 == 0 {
-                byte = self.u8()?;
-            }
-            v.push(byte & (0x80 >> (i % 8)) != 0);
-        }
-        Ok(v)
+    fn bits(&mut self, n: usize) -> Result<BitSet<'a>> {
+        let need = n.div_ceil(8);
+        let bytes = self.bytes(need as u64)?;
+        Ok(BitSet { bytes, len: n, all_true: false })
     }
-    fn defined(&mut self, n: usize) -> Result<Vec<bool>> {
-        if self.u8()? != 0 {
-            Ok(vec![true; n])
-        } else {
-            self.bits(n)
+    fn defined(&mut self, n: usize) -> Result<BitSet<'a>> {
+        match self.u8()? {
+            0 => self.bits(n),
+            1 => Ok(BitSet { bytes: &[], len: n, all_true: true }),
+            _ => Err(Error::Corrupt("7z invalid AllAreDefined flag")),
         }
+    }
+    fn check_defined_payload(&self, def: &BitSet<'_>, elem_size: usize) -> Result<usize> {
+        let ones = def.count_ones();
+        let rem = self.b.len().saturating_sub(self.p);
+        if ones.checked_mul(elem_size).map_or(true, |need| need > rem) {
+            return Err(TRUNC);
+        }
+        Ok(ones)
+    }
+    fn skip_digests(&mut self, n: usize) -> Result<()> {
+        let def = self.defined(n)?;
+        let ones = self.check_defined_payload(&def, 4)?;
+        self.bytes((ones * 4) as u64)?;
+        Ok(())
     }
     fn digests(&mut self, n: usize) -> Result<Vec<Option<u32>>> {
-        let d = self.defined(n)?;
-        d.into_iter().map(|x| if x { self.u32().map(Some) } else { Ok(None) }).collect()
+        let def = self.defined(n)?;
+        let _ = self.check_defined_payload(&def, 4)?;
+        let mut out = Vec::with_capacity(n.min(self.b.len().saturating_sub(self.p).saturating_add(64)));
+        for i in 0..n {
+            if def.get(i) {
+                out.push(Some(self.u32()?));
+            } else {
+                out.push(None);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct BitSet<'a> {
+    bytes: &'a [u8],
+    len: usize,
+    all_true: bool,
+}
+
+impl<'a> BitSet<'a> {
+    fn get(&self, i: usize) -> bool {
+        if i >= self.len {
+            return false;
+        }
+        if self.all_true {
+            return true;
+        }
+        self.bytes[i / 8] & (0x80 >> (i % 8)) != 0
+    }
+
+    fn count_ones(&self) -> usize {
+        if self.all_true {
+            return self.len;
+        }
+        let full = self.len / 8;
+        let rem = self.len % 8;
+        let mut c: usize = self.bytes[..full].iter().map(|b| b.count_ones() as usize).sum();
+        if rem != 0 {
+            let mask = 0xffu8 << (8 - rem);
+            c += (self.bytes[full] & mask).count_ones() as usize;
+        }
+        c
     }
 }
 
@@ -165,6 +214,9 @@ fn parse_folder(c: &mut Cur<'_>) -> Result<Folder> {
         f.bind_out.push(c.num()?);
     }
     let packed = total_in.checked_sub(total_out.saturating_sub(1)).ok_or(Error::Corrupt("7z bind pairs"))?;
+    if packed == 0 {
+        return Err(Error::Corrupt("7z folder has no packed streams"));
+    }
     f.num_packed = packed as usize;
     if packed > 1 {
         for _ in 0..packed {
@@ -182,22 +234,39 @@ fn parse_streams(c: &mut Cur<'_>) -> Result<Info> {
     let mut sub_counts: Option<Vec<usize>> = None;
     let mut sub_sizes: Option<Vec<u64>> = None;
     let mut sub_crcs: Option<Vec<Option<u32>>> = None;
+    let mut seen_pack = false;
+    let mut seen_unpack = false;
+    let mut seen_sub = false;
     loop {
         match c.u8()? {
             0x00 => break,
             0x06 => {
+                if seen_pack {
+                    return Err(Error::Corrupt("duplicate 7z pack info"));
+                }
+                seen_pack = true;
                 pack_pos = c.num()?;
                 let n = c.count()?;
+                let mut seen_sizes = false;
+                let mut seen_digests = false;
                 loop {
                     match c.u8()? {
                         0x00 => break,
                         0x09 => {
+                            if seen_sizes {
+                                return Err(Error::Corrupt("duplicate 7z pack sizes"));
+                            }
+                            seen_sizes = true;
                             for _ in 0..n {
                                 pack_sizes.push(c.num()?);
                             }
                         }
                         0x0A => {
-                            c.digests(n)?;
+                            if seen_digests {
+                                return Err(Error::Corrupt("duplicate 7z pack digests"));
+                            }
+                            seen_digests = true;
+                            c.skip_digests(n)?;
                         }
                         _ => {
                             let sz = c.num()?;
@@ -207,6 +276,10 @@ fn parse_streams(c: &mut Cur<'_>) -> Result<Info> {
                 }
             }
             0x07 => {
+                if seen_unpack {
+                    return Err(Error::Corrupt("duplicate 7z unpack info"));
+                }
+                seen_unpack = true;
                 if c.u8()? != 0x0B {
                     return Err(Error::Corrupt("7z unpack info"));
                 }
@@ -243,6 +316,10 @@ fn parse_streams(c: &mut Cur<'_>) -> Result<Info> {
                 }
             }
             0x08 => {
+                if seen_sub {
+                    return Err(Error::Corrupt("duplicate 7z substreams info"));
+                }
+                seen_sub = true;
                 let nf = info.folders.len();
                 let mut counts = vec![1usize; nf];
                 let mut t = c.u8()?;
@@ -258,10 +335,13 @@ fn parse_streams(c: &mut Cur<'_>) -> Result<Info> {
                     if n == 0 {
                         continue;
                     }
+                    if n > 1 && !has_sizes {
+                        return Err(Error::Corrupt("7z missing substream sizes"));
+                    }
                     let total = info.folders[i].unpack_size();
                     let mut sum = 0u64;
                     for _ in 0..n - 1 {
-                        let s = if has_sizes { c.num()? } else { 0 };
+                        let s = c.num()?;
                         sum = sum.checked_add(s).ok_or(Error::Corrupt("7z sizes"))?;
                         sizes.push(s);
                     }
@@ -306,7 +386,7 @@ fn parse_streams(c: &mut Cur<'_>) -> Result<Info> {
         }
     }
     // Assign packed streams to folders.
-    let mut pos = 32 + pack_pos;
+    let mut pos = 32u64.checked_add(pack_pos).ok_or(Error::Corrupt("7z pack pos overflow"))?;
     let mut ps = pack_sizes.into_iter();
     for f in info.folders.iter_mut() {
         for _ in 0..f.num_packed {
@@ -399,6 +479,9 @@ pub(crate) fn open<S: ByteSource + ?Sized>(src: &S) -> Result<(Vec<Entry>, Info)
         return Err(Error::Corrupt("7z start header checksum"));
     }
     if size == 0 {
+        if crc != crc32fast::hash(&[]) {
+            return Err(Error::Corrupt("7z header checksum"));
+        }
         return Ok((Vec::new(), Info::default()));
     }
     if size > MAX_HEADER || 32u64.checked_add(off).and_then(|x| x.checked_add(size)).map_or(true, |e| e > src.len()) {
@@ -458,11 +541,11 @@ fn parse_header(c: &mut Cur<'_>) -> Result<(Vec<Entry>, Info)> {
 
 fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
     let n = c.count()?;
-    let mut empty_stream = vec![false; n];
-    let mut empty_file: Vec<bool> = Vec::new();
+    let mut empty_stream: Option<BitSet<'_>> = None;
+    let mut empty_file: Option<BitSet<'_>> = None;
     let mut names: Vec<String> = Vec::new();
-    let mut mtimes: Vec<Option<i64>> = vec![None; n];
-    let mut attrs: Vec<Option<u32>> = vec![None; n];
+    let mut mtimes: Vec<(usize, i64)> = Vec::new();
+    let mut attrs: Vec<(usize, u32)> = Vec::new();
     loop {
         let t = c.num()?;
         if t == 0 {
@@ -472,11 +555,17 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
         let data = c.bytes(size)?;
         let mut d = Cur { b: data, p: 0 };
         match t {
-            0x0E => empty_stream = d.bits(n)?,
-            0x0F => empty_file = d.bits(empty_stream.iter().filter(|&&x| x).count())?,
+            0x0E => empty_stream = Some(d.bits(n)?),
+            0x0F => {
+                let empty_cnt = empty_stream.as_ref().map(|es| es.count_ones()).unwrap_or(0);
+                empty_file = Some(d.bits(empty_cnt)?);
+            }
             0x11 => {
                 if d.u8()? != 0 {
                     return Err(Error::Unsupported("7z external names"));
+                }
+                if (d.b.len() - 1) % 2 != 0 {
+                    return Err(Error::Corrupt("7z name length"));
                 }
                 let units: Vec<u16> = d.b[1..].chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
                 for name in units.split(|&u| u == 0).take(n) {
@@ -488,9 +577,11 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
                 if d.u8()? != 0 {
                     return Err(Error::Unsupported("7z external times"));
                 }
-                for (i, x) in def.into_iter().enumerate() {
-                    if x {
-                        mtimes[i] = Some(filetime_to_unix(d.u64()?));
+                let ones = d.check_defined_payload(&def, 8)?;
+                mtimes = Vec::with_capacity(ones);
+                for i in 0..n {
+                    if def.get(i) {
+                        mtimes.push((i, filetime_to_unix(d.u64()?)));
                     }
                 }
             }
@@ -499,41 +590,69 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
                 if d.u8()? != 0 {
                     return Err(Error::Unsupported("7z external attributes"));
                 }
-                for (i, x) in def.into_iter().enumerate() {
-                    if x {
-                        attrs[i] = Some(d.u32()?);
+                let ones = d.check_defined_payload(&def, 4)?;
+                attrs = Vec::with_capacity(ones);
+                for i in 0..n {
+                    if def.get(i) {
+                        attrs.push((i, d.u32()?));
                     }
                 }
             }
             _ => {}
         }
     }
-    let mut entries = Vec::with_capacity(n);
+    let empty_cnt = empty_stream.as_ref().map(|es| es.count_ones()).unwrap_or(0);
+    if n.saturating_sub(empty_cnt) > info.streams.len() {
+        return Err(Error::Corrupt("7z file without stream"));
+    }
+    let mut entries = Vec::with_capacity(n.min(4096));
     let mut stream = 0usize;
     let mut folder_off: Vec<u64> = vec![0; info.folders.len()];
     let mut empty_idx = 0usize;
+    let mut mtime_pos = 0usize;
+    let mut attr_pos = 0usize;
     for i in 0..n {
         let name = names.get(i).cloned().unwrap_or_default();
-        let attr = attrs[i];
+        let attr = match attrs.get(attr_pos) {
+            Some(&(idx, v)) if idx == i => {
+                attr_pos += 1;
+                Some(v)
+            }
+            _ => None,
+        };
+        let mtime = match mtimes.get(mtime_pos) {
+            Some(&(idx, v)) if idx == i => {
+                mtime_pos += 1;
+                Some(v)
+            }
+            _ => None,
+        };
         let unix = attr.filter(|a| a & 0x8000 != 0).map(|a| a >> 16);
-        let e = if !empty_stream[i] {
+        let is_empty = empty_stream.as_ref().is_some_and(|v| v.get(i));
+        let e = if !is_empty {
             let &(folder, size, crc) = info.streams.get(stream).ok_or(Error::Corrupt("7z file without stream"))?;
             stream += 1;
             let offset = folder_off[folder];
-            folder_off[folder] += size;
+            folder_off[folder] = folder_off[folder]
+                .checked_add(size)
+                .ok_or(Error::Corrupt("7z folder offset overflow"))?;
             let is_link = unix.map(|m| m & 0o170000 == 0o120000).unwrap_or(false);
             let kind = if is_link { EntryKind::Symlink } else { EntryKind::File };
             let mut e = Entry::new(name, kind, size, Loc::SevenZ { folder, offset, crc });
             e.encrypted = info.folders[folder].coders.iter().any(|c| c.id == [6, 0xf1, 7, 1]);
             e
         } else {
-            let is_file = empty_file.get(empty_idx).copied().unwrap_or(false);
+            let is_file = empty_file.as_ref().is_some_and(|v| v.get(empty_idx));
             empty_idx += 1;
             let is_dir = !is_file;
             Entry::new(name, if is_dir { EntryKind::Dir } else { EntryKind::File }, 0, Loc::None)
         };
         let mut e = e;
-        e.mtime = mtimes[i];
+        // Catch Windows backslash traversal, UNC paths, and mixed separators.
+        let (p, safe) = crate::path::normalize(&e.raw_path.replace('\\', "/"));
+        e.path = p;
+        e.safe = safe;
+        e.mtime = mtime;
         e.mode = unix.map(|m| m & 0o7777);
         if !(e.path.is_empty() && e.kind == EntryKind::Dir) {
             entries.push(e);
@@ -602,7 +721,8 @@ pub(crate) fn extract_all<S: ByteSource>(
                 continue;
             }
             let Loc::SevenZ { offset, crc, .. } = e.loc else { continue };
-            r.skip(offset - r.pos)?;
+            let skip = offset.checked_sub(r.pos).ok_or(Error::Corrupt("7z member offset out of order"))?;
+            r.skip(skip)?;
             let mut h = crc32fast::Hasher::new();
             let mut out = |b: &[u8]| visitor.data(b);
             pump(&mut Take { inner: &mut r, left: e.size }, e.size, &mut out, done, total, progress, Some(&mut h))?;
@@ -655,9 +775,10 @@ pub(crate) fn xz_size<S: ByteSource + ?Sized>(src: &S) -> Result<u64> {
     for _ in 0..n {
         let unpadded = read_varint(&mut c)?;
         total = total.checked_add(read_varint(&mut c)?).ok_or(Error::TooLarge)?;
-        blocks += (unpadded + 3) & !3;
+        let padded = unpadded.checked_add(3).ok_or(Error::TooLarge)? & !3;
+        blocks = blocks.checked_add(padded).ok_or(Error::TooLarge)?;
     }
-    if 12 + blocks != idx_start {
+    if 12u64.checked_add(blocks) != Some(idx_start) {
         // More than one stream: the index only covers the last one.
         return Err(Error::Unsupported("multi-stream xz size"));
     }

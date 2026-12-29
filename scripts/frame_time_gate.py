@@ -15,8 +15,38 @@ import shutil
 import subprocess
 import time
 from desktop_close_gate import QMP
+from lib.sexos_gate import parse_tagged_lines, require_kv, scan_no_crash
 
 LIMIT_MS = 20
+
+
+def parse_frame_times(log_text):
+    """Parse newline-terminated ``[display.frame.time] ms=N`` records."""
+    records = parse_tagged_lines(log_text, 'display.frame.time')
+    return [int(require_kv(rec, 'ms', min_val=0, regex=r'^\d+$', label='display.frame.time')) for rec in records]
+
+
+def parse_frame_costs(log_text):
+    """Parse newline-terminated ``[display.frame.cost] paced=1 ...`` records."""
+    cost_keys = ('render_ms', 'render_kcyc', 'decor_kcyc', 'full', 'strip', 'kpx', 'fast_kcyc', 'pixel_kcyc')
+    out = []
+    for rec in parse_tagged_lines(log_text, 'display.frame.cost'):
+        if rec.get('paced') != '1':
+            continue
+        if 'plan' not in rec or not all(k in rec for k in cost_keys):
+            continue
+        out.append((
+            int(require_kv(rec, 'render_ms', min_val=0, regex=r'^\d+$', label='display.frame.cost')),
+            int(require_kv(rec, 'render_kcyc', min_val=0, regex=r'^\d+$', label='display.frame.cost')),
+            int(require_kv(rec, 'decor_kcyc', min_val=0, regex=r'^\d+$', label='display.frame.cost')),
+            int(require_kv(rec, 'full', regex=r'^[01]$', label='display.frame.cost')),
+            rec['plan'],
+            rec['strip'],
+            rec['kpx'],
+            int(require_kv(rec, 'fast_kcyc', min_val=0, regex=r'^\d+$', label='display.frame.cost')),
+            int(require_kv(rec, 'pixel_kcyc', min_val=0, regex=r'^\d+$', label='display.frame.cost')),
+        ))
+    return out
 
 
 def percentile(values, pct):
@@ -60,7 +90,8 @@ def main():
             if proc.poll() is not None: raise RuntimeError('guest exited')
             value = text(); m = re.search(pattern, value[start:])
             if m: return m
-            if re.search(r'KERNEL PANIC|KERNEL PAGE FAULT|DOUBLE FAULT|GP FAULT|panicked at', value): raise RuntimeError('guest fault')
+            crashes = scan_no_crash(value)
+            if crashes: raise RuntimeError('guest fault: ' + crashes[0])
             time.sleep(.05)
         raise RuntimeError('timeout: ' + pattern)
 
@@ -118,9 +149,9 @@ def main():
             keys(('meta_l', True), ('shift', True), ('tab', True), ('tab', False), ('shift', False), ('meta_l', False))
             wait(r'\[display.motion\] on=1 dir=-1', mark)
             wait(r'\[display.motion.end\]', mark, timeout=60); time.sleep(.5)
-        times = [int(v) for v in re.findall(r'\[display\.frame\.time\] ms=(\d+)', text()[start:])]
+        times = parse_frame_times(text()[start:])
         # Where each paced frame's time went: render ms, render and decoration kilocycles.
-        found = re.findall(r'\[display\.frame\.cost\] paced=1 render_ms=(\d+) render_kcyc=(\d+) decor_kcyc=(\d+) full=(\d) plan=(\w+) strip=(\d) kpx=(\d+) fast_kcyc=(\d+) text_kcyc=\d+ pixel_kcyc=(\d+) winners_kcyc=\d+', text()[start:])
+        found = parse_frame_costs(text()[start:])
         costs = [tuple(int(v) for v in m[:4]) for m in found]
         plans = ['%s%s:%s' % (m[4], '+strip' if m[5] == '1' else '', m[6]) for m in found]
         # Share of each frame's cycles: per-pixel compositing / fast runs / decoration.

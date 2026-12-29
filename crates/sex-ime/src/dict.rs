@@ -16,7 +16,7 @@ pub fn lookup(key: &str) -> Option<&'static str> {
         let (k, words) = line.split_once(' ').unwrap_or((line, ""));
         match k.as_bytes().cmp(key.as_bytes()) {
             core::cmp::Ordering::Equal => return Some(words),
-            core::cmp::Ordering::Less => lo = end + 1,
+            core::cmp::Ordering::Less => lo = end.saturating_add(1),
             core::cmp::Ordering::Greater => hi = start,
         }
     }

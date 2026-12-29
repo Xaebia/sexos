@@ -1,0 +1,39 @@
+# PR 1842: fan mode saved in Settings, opt-in CPU power cap (CTL_CPU_CAP, MSR 0x610).
+# Measuring run (for Andreas's choice): balanced, fans cool70, for each cap in
+# off, 25, 20, 15, 12 W: `cpucap N`, the all-core Zebra load 2 min, record the last
+# minute's [acpi.cpu.limits] watts, CPU temperature and the reading core's clock, and
+# Zebra's own speed if it prints one; rest 1 min between. Then `cpucap off`.
+name = "pr-1842"
+about = "CPU power cap takes and gives back; fan mode setting reaches sexacpi"
+proof = "P3"
+
+[[step]]
+send = "cpucap 20"
+wait = 4
+expect = ['cpucap: 20 W', '\[acpi\.cpu\.cap\] watts=20 .* after=0x']
+forbid = ['(?i)panic', 'cpucap: refused']
+
+[[step]]
+send = "hw acpi.cpu.limits"
+wait = 6
+expect = ['\[acpi\.cpu\.limits\] .* pl1_w=20 .* pl2_w=20']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "cpucap off"
+wait = 4
+expect = ['cpucap: 0 W', '\[acpi\.cpu\.cap\] watts=0 ']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "hw acpi.cpu.limits"
+wait = 6
+expect = ['\[acpi\.cpu\.limits\] .* pl1_w=165 ']
+forbid = ['(?i)panic']
+
+# the Shell sent nothing at start (auto / off are defaults), and the default fan mode is on
+[[step]]
+send = "hw sexacpi.awcc.fans"
+wait = 6
+expect = ['\[sexacpi\.awcc\.fans\] mode=cool70 why=default']
+forbid = ['(?i)panic']

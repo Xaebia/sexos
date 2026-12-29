@@ -818,6 +818,7 @@ pub struct PresentationArena {
     pku_key: PkuDomainId,
     encoding: PixelEncoding,
     has_published: bool,
+    last_live_source: Option<(u64, u64, u32, u32, u64)>,
     publishes: u64,
     zero_copy_acquires: AtomicU64,
     lease_conflicts: u64,
@@ -870,6 +871,7 @@ impl PresentationArena {
             pku_key,
             encoding,
             has_published: false,
+            last_live_source: None,
             publishes: 0,
             zero_copy_acquires: AtomicU64::new(0),
             lease_conflicts: 0,
@@ -1018,6 +1020,7 @@ impl PresentationArena {
         height: u32,
         timestamp_us: u64,
     ) -> Result<SlideFrameDescriptor, ArenaError> {
+        let (sid, mgen) = source.mutation_stamp();
         let (slide_idx, total_slides, step_idx, total_steps) = source.state();
         let meta = SlidePublishMeta {
             slide_index: slide_idx as u32,
@@ -1027,9 +1030,13 @@ impl PresentationArena {
             overlay_mode: source.overlay_mode(),
             is_animating: source.is_animating(),
         };
-        self.publish_argb_with(meta, width, height, timestamp_us, |buf, w, h| {
+        let desc = match self.publish_internal(meta, width, height, timestamp_us, false, |buf, w, h| {
             source.render_argb_u32(buf, w, h)
-        })
+        })? {
+            PublishOutcome::Published(d) | PublishOutcome::Unchanged(d) => d,
+        };
+        self.last_live_source = Some((sid, mgen, width, height, desc.epoch));
+        Ok(desc)
     }
 
     /// Render from a [`LivePresentationSource`] into the back slot and flip to
@@ -1041,6 +1048,36 @@ impl PresentationArena {
         height: u32,
         timestamp_us: u64,
     ) -> Result<PublishOutcome, ArenaError> {
+        let (sid, mgen) = source.mutation_stamp();
+        if self.has_published {
+            if let Some((last_sid, last_gen, last_w, last_h, last_epoch)) = self.last_live_source {
+                if last_sid == sid
+                    && last_gen == mgen
+                    && last_w == width
+                    && last_h == height
+                    && last_epoch == self.control.published_epoch()
+                {
+                    if self.control.is_revoked() {
+                        return Err(ArenaError::Revoked);
+                    }
+                    let target_slot = self.next_back_slot_index();
+                    let leases = self.slots[target_slot]
+                        .active_leases
+                        .load(Ordering::Acquire);
+                    if leases > 0 {
+                        self.lease_conflicts += 1;
+                        return Err(ArenaError::BackBufferLeased {
+                            slot: target_slot,
+                            active_leases: leases,
+                        });
+                    }
+                    self.unchanged_skips += 1;
+                    let front = self.control.front_slot();
+                    return Ok(PublishOutcome::Unchanged(self.slots[front].descriptor));
+                }
+            }
+        }
+
         let (slide_idx, total_slides, step_idx, total_steps) = source.state();
         let meta = SlidePublishMeta {
             slide_index: slide_idx as u32,
@@ -1050,9 +1087,11 @@ impl PresentationArena {
             overlay_mode: source.overlay_mode(),
             is_animating: source.is_animating(),
         };
-        self.publish_internal(meta, width, height, timestamp_us, true, |buf, w, h| {
+        let outcome = self.publish_internal(meta, width, height, timestamp_us, true, |buf, w, h| {
             source.render_argb_u32(buf, w, h)
-        })
+        })?;
+        self.last_live_source = Some((sid, mgen, width, height, outcome.descriptor().epoch));
+        Ok(outcome)
     }
 
     /// Publish a custom ARGB frame into the back slot via an in-place render
@@ -1068,6 +1107,7 @@ impl PresentationArena {
     where
         F: FnOnce(&mut [u32], u32, u32) -> bool,
     {
+        self.last_live_source = None;
         match self.publish_internal(meta, width, height, timestamp_us, false, render_fn)? {
             PublishOutcome::Published(desc) | PublishOutcome::Unchanged(desc) => Ok(desc),
         }
@@ -1129,10 +1169,25 @@ impl PresentationArena {
         let gen = self.control.revocation_generation();
         let encoding = self.encoding;
         let pku_key = self.pku_key;
+        let overlay_u8 = overlay_mode_to_u8(meta.overlay_mode);
+
+        // Split slots so we can prove exclusive ownership of `target_slot` via `Arc::get_mut`
+        // while optionally comparing against `front_slot` without extra allocations.
+        let front_slot_idx = self.control.front_slot();
+        let (target_arc, front_arc_opt) = if target_slot == front_slot_idx {
+            (&mut self.slots[target_slot], None)
+        } else {
+            let (s0, s1) = self.slots.split_at_mut(1);
+            if target_slot == 0 {
+                (&mut s0[0], Some(&s1[0]))
+            } else {
+                (&mut s1[0], Some(&s0[0]))
+            }
+        };
 
         // Exclusive mutable access proof via Arc::get_mut (no unsafe needed).
-        let Some(slot) = Arc::get_mut(&mut self.slots[target_slot]) else {
-            let active = self.slots[target_slot]
+        let Some(slot) = Arc::get_mut(target_arc) else {
+            let active = target_arc
                 .active_leases
                 .load(Ordering::Acquire)
                 .max(1);
@@ -1153,21 +1208,16 @@ impl PresentationArena {
         }
         slot.active_pixel_count = px_count;
 
-        let (content_hash_fnv64, blake3_digest) = match encoding {
-            PixelEncoding::Argb8888Premul => {
-                let px = &slot.argb_pixels[..px_count];
-                (fnv1a_64_u32(px), blake3_hash_u32(px))
-            }
+        let content_hash_fnv64 = match encoding {
+            PixelEncoding::Argb8888Premul => fnv1a_64_u32(&slot.argb_pixels[..px_count]),
             PixelEncoding::Rgba8888Straight => {
                 let out = &mut slot.rgba_bytes[..px_count * 4];
                 argb_premul_to_rgba8(&slot.argb_pixels[..px_count], out);
-                (fnv1a_64(out), blake3_hash(out))
+                fnv1a_64(out)
             }
         };
 
-        let overlay_u8 = overlay_mode_to_u8(meta.overlay_mode);
-
-        // Optional content-hash deduplication: avoid flipping when frame is identical.
+        // Optional content-hash deduplication: avoid BLAKE3 & flip when frame is identical.
         if let Some(prev) = prev_front_desc {
             if prev.width == width
                 && prev.height == height
@@ -1176,10 +1226,26 @@ impl PresentationArena {
                 && prev.step_index == meta.step_index
                 && prev.content_hash_fnv64 == content_hash_fnv64
             {
-                self.unchanged_skips += 1;
-                return Ok(PublishOutcome::Unchanged(prev));
+                let pixels_match = match (front_arc_opt, encoding) {
+                    (Some(front_slot), PixelEncoding::Argb8888Premul) => {
+                        front_slot.argb_pixels[..px_count] == slot.argb_pixels[..px_count]
+                    }
+                    (Some(front_slot), PixelEncoding::Rgba8888Straight) => {
+                        front_slot.rgba_bytes[..px_count * 4] == slot.rgba_bytes[..px_count * 4]
+                    }
+                    (None, _) => true,
+                };
+                if pixels_match {
+                    self.unchanged_skips += 1;
+                    return Ok(PublishOutcome::Unchanged(prev));
+                }
             }
         }
+
+        let blake3_digest = match encoding {
+            PixelEncoding::Argb8888Premul => blake3_hash_u32(&slot.argb_pixels[..px_count]),
+            PixelEncoding::Rgba8888Straight => blake3_hash(&slot.rgba_bytes[..px_count * 4]),
+        };
 
         // Next non-zero monotonic epoch (wrapping u64::MAX -> 1, skipping 0).
         let prev_epoch = self.control.published_epoch();
@@ -1244,6 +1310,7 @@ impl PresentationArena {
     /// reader leases by bumping `revocation_generation` and marking both slots
     /// `Revoked` (`PKRU AD=1, WD=1`).
     pub fn revoke(&mut self) {
+        self.last_live_source = None;
         self.control.revoked.store(1, Ordering::Release);
         self.control
             .revocation_generation
@@ -1281,6 +1348,7 @@ impl PresentationArena {
         self.control.published_epoch.store(0, Ordering::Release);
         self.control.revoked.store(0, Ordering::Release);
         self.has_published = false;
+        self.last_live_source = None;
         Ok(())
     }
 }

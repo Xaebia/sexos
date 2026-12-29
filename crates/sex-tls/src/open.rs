@@ -17,10 +17,80 @@ use rustls_pki_types::{alg_id, AlgorithmIdentifier, InvalidSignature, ServerName
 use sha2::{Digest, Sha256, Sha384, Sha512};
 
 mod provider;
+pub mod quic;
 mod x25519;
 pub use crate::Failure;
 /// Plaintext either way, and encrypted bytes waiting to go out, are held to this much.
-const QUEUE: usize = 16 * 1024;
+const QUEUE: usize = 64 * 1024;
+/// Minimum consumed prefix before `CursorBuf` compacts remaining bytes down to index 0.
+const COMPACT_THRESHOLD: usize = 4096;
+
+/// Zero-copy head-offset cursor buffer replacing O(N) `Vec::drain(..n)` on hot TLS queues.
+/// Resets in O(1) via `clear()` when fully drained (`head == buf.len()`) and compacts only
+/// when `head >= buf.len() / 2 && head >= COMPACT_THRESHOLD` (or before capacity growth).
+#[derive(Default, Debug)]
+pub struct CursorBuf {
+    buf: Vec<u8>,
+    head: usize,
+}
+impl CursorBuf {
+    pub const fn new() -> Self { Self { buf: Vec::new(), head: 0 } }
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), alloc::collections::TryReserveError> {
+        self.buf.try_reserve_exact(additional)
+    }
+    pub fn len(&self) -> usize { self.buf.len() - self.head }
+    pub fn is_empty(&self) -> bool { self.head == self.buf.len() }
+    pub fn as_slice(&self) -> &[u8] { &self.buf[self.head..] }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] { &mut self.buf[self.head..] }
+    pub fn extend_from_slice(&mut self, data: &[u8]) {
+        if data.is_empty() { return; }
+        if self.head > 0 && self.buf.len() + data.len() > self.buf.capacity() {
+            self.compact();
+        }
+        self.buf.extend_from_slice(data);
+    }
+    pub fn consume(&mut self, n: usize) {
+        let take = n.min(self.len());
+        if take == 0 { return; }
+        self.head += take;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head >= self.buf.len() / 2 && self.head >= COMPACT_THRESHOLD {
+            self.compact();
+        }
+    }
+    pub fn read_into(&mut self, out: &mut [u8]) -> usize {
+        let n = out.len().min(self.len());
+        if n > 0 {
+            out[..n].copy_from_slice(&self.buf[self.head..self.head + n]);
+            self.consume(n);
+        }
+        n
+    }
+    fn compact(&mut self) {
+        if self.head == 0 { return; }
+        let rem = self.buf.len() - self.head;
+        if rem == 0 {
+            self.buf.clear();
+        } else {
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(rem);
+        }
+        self.head = 0;
+    }
+    fn prepare_tail(&mut self, extra: usize) -> (usize, &mut [u8]) {
+        if self.head > 0 && self.buf.len() + extra > self.buf.capacity() {
+            self.compact();
+        }
+        let at = self.buf.len();
+        self.buf.resize(at + extra, 0);
+        (at, &mut self.buf[at..])
+    }
+    fn commit_tail(&mut self, raw_start: usize, written: usize) {
+        self.buf.truncate(raw_start + written);
+    }
+}
 /// Encrypted bytes from the site: room for the largest record (TLS 1.2 allows 2^14
 /// plus 2048 of expansion, and a 5-byte header) and a little more.
 const WIRE_IN: usize = 16384 + 2048 + 5 + 1024;
@@ -139,6 +209,58 @@ static TEST_ROOTS: std::sync::Mutex<Vec<rustls_pki_types::TrustAnchor<'static>>>
 #[cfg(test)]
 fn roots() -> &'static [rustls_pki_types::TrustAnchor<'static>] { std::boxed::Box::leak(TEST_ROOTS.lock().unwrap().clone().into_boxed_slice()) }
 
+pub(super) fn verify_quic_server_cert(
+    host: &str,
+    seconds: u32,
+    chain: &[&[u8]],
+) -> Result<(), &'static str> {
+    let leaf = chain.first().ok_or("empty certificate chain")?;
+    let leaf_der = rustls_pki_types::CertificateDer::from(*leaf);
+    let end = webpki::EndEntityCert::try_from(&leaf_der).map_err(|_| "invalid leaf certificate")?;
+    let intermediates: Vec<rustls_pki_types::CertificateDer<'_>> = chain[1..]
+        .iter()
+        .map(|d| rustls_pki_types::CertificateDer::from(*d))
+        .collect();
+    let now = UnixTime::since_unix_epoch(core::time::Duration::from_secs(seconds as u64));
+    end.verify_for_usage(
+        ALGORITHMS,
+        roots(),
+        &intermediates,
+        now,
+        webpki::KeyUsage::server_auth(),
+        None,
+        None,
+    )
+    .map_err(|_| "certificate chain verification failed")?;
+    let sni = ServerName::try_from(host).map_err(|_| "invalid server name")?;
+    end.verify_is_valid_for_subject_name(&sni)
+        .map_err(|_| "certificate hostname mismatch")?;
+    Ok(())
+}
+
+pub(super) fn verify_quic_cert_verify(
+    leaf_der: &[u8],
+    scheme: u16,
+    signed_data: &[u8],
+    signature: &[u8],
+) -> Result<(), &'static str> {
+    let cert_der = rustls_pki_types::CertificateDer::from(leaf_der);
+    let end = webpki::EndEntityCert::try_from(&cert_der).map_err(|_| "invalid leaf cert")?;
+    let alg: &dyn SignatureVerificationAlgorithm = match scheme {
+        0x0403 => &P256Sha256,
+        0x0503 => &P384Sha384,
+        0x0804 => &RsaPssSha256,
+        0x0805 => &RsaPssSha384,
+        0x0806 => &RsaPssSha512,
+        0x0401 => &RsaPkcs1Sha256,
+        0x0501 => &RsaPkcs1Sha384,
+        0x0601 => &RsaPkcs1Sha512,
+        _ => return Err("unsupported CertificateVerify signature scheme"),
+    };
+    end.verify_signature(alg, signed_data, signature)
+        .map_err(|_| "CertificateVerify signature mismatch")
+}
+
 /// Certificates are checked at the time the service read when the session started.
 /// Backed by an `AtomicU32` so `Arc<ClientConfig>` can be shared and reused across
 /// connections at different timestamps without rebuilding `ClientConfig` or `RootCertStore`.
@@ -182,6 +304,8 @@ struct ResumptionInner {
     kx_hints: Vec<(ServerName<'static>, rustls::NamedGroup)>,
     tls12: Vec<(ServerName<'static>, rustls::client::Tls12ClientSessionValue)>,
     tls13: Vec<(ServerName<'static>, alloc::collections::VecDeque<rustls::client::Tls13ClientSessionValue>)>,
+    /// Origins that failed TLS 1.3 handshake and require TLS 1.2 compatibility fallback.
+    tls12_fallback_hosts: Vec<ServerName<'static>>,
 }
 
 /// Bounded, `no_std`-compatible LRU `ClientSessionStore` holding TLS 1.3 tickets,
@@ -210,10 +334,23 @@ impl Default for ResumptionStore {
 impl ResumptionStore {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
-        Self { inner: SpinLock::new(ResumptionInner { capacity: cap, kx_hints: Vec::new(), tls12: Vec::new(), tls13: Vec::new() }) }
+        Self { inner: SpinLock::new(ResumptionInner { capacity: cap, kx_hints: Vec::new(), tls12: Vec::new(), tls13: Vec::new(), tls12_fallback_hosts: Vec::new() }) }
     }
     pub fn clear(&self) {
-        self.inner.with(|s| { s.kx_hints.clear(); s.tls12.clear(); s.tls13.clear(); });
+        self.inner.with(|s| { s.kx_hints.clear(); s.tls12.clear(); s.tls13.clear(); s.tls12_fallback_hosts.clear(); });
+    }
+    pub fn note_tls12_fallback(&self, server_name: ServerName<'static>) {
+        self.inner.with(|s| {
+            if let Some(pos) = s.tls12_fallback_hosts.iter().position(|n| *n == server_name) {
+                s.tls12_fallback_hosts.remove(pos);
+            } else if s.tls12_fallback_hosts.len() >= s.capacity {
+                s.tls12_fallback_hosts.remove(0);
+            }
+            s.tls12_fallback_hosts.push(server_name);
+        });
+    }
+    pub fn prefers_tls12(&self, server_name: &ServerName<'_>) -> bool {
+        self.inner.with(|s| s.tls12_fallback_hosts.iter().any(|n| n == server_name))
     }
     pub fn tls13_ticket_count(&self) -> usize {
         self.inner.with(|s| s.tls13.iter().map(|(_, q)| q.len()).sum())
@@ -301,10 +438,22 @@ impl rustls::client::ClientSessionStore for ResumptionStore {
     }
 }
 
+/// TLS protocol version selection profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsVersionProfile {
+    /// Prefer TLS 1.3 and negotiate TLS 1.2 if the peer selects it.
+    Auto,
+    /// Force TLS 1.2 only (compatibility fallback for peers/middleboxes rejecting TLS 1.3 ClientHello).
+    Tls12Only,
+}
+
+/// Default ALPN protocol list offered for HTTP/2 + HTTP/1.1 connections.
+pub const DEFAULT_HTTP_ALPN: &[&[u8]] = &[b"h2", b"http/1.1"];
+
 struct CachedConfigs {
     #[cfg(test)]
     root_count: usize,
-    entries: Vec<(Vec<Vec<u8>>, Arc<ClientConfig>)>,
+    entries: Vec<(TlsVersionProfile, Vec<Vec<u8>>, Arc<ClientConfig>)>,
 }
 
 /// Shared TLS client cache: reuses `Arc<ClientConfig>` per ALPN profile and
@@ -337,6 +486,10 @@ impl ClientCache {
     pub fn config_count(&self) -> usize { self.configs.with(|c| c.entries.len()) }
 
     pub fn config_for(&self, seconds: u32, alpn: &[&[u8]]) -> Result<Arc<ClientConfig>, rustls::Error> {
+        self.config_for_profile(seconds, alpn, TlsVersionProfile::Auto)
+    }
+
+    pub fn config_for_profile(&self, seconds: u32, alpn: &[&[u8]], profile: TlsVersionProfile) -> Result<Arc<ClientConfig>, rustls::Error> {
         self.clock.store(seconds, core::sync::atomic::Ordering::Release);
         #[cfg(test)]
         let cur_roots = TEST_ROOTS.lock().unwrap().len();
@@ -346,28 +499,32 @@ impl ClientCache {
                 cache.entries.clear();
                 cache.root_count = cur_roots;
             }
-            if let Some((_, cfg)) = cache.entries.iter().find(|(a, _)| {
-                a.len() == alpn.len() && a.iter().zip(alpn.iter()).all(|(x, y)| x.as_slice() == *y)
+            if let Some((_, _, cfg)) = cache.entries.iter().find(|(p, a, _)| {
+                *p == profile && a.len() == alpn.len() && a.iter().zip(alpn.iter()).all(|(x, y)| x.as_slice() == *y)
             }) {
                 return Ok(cfg.clone());
             }
-            let built = Arc::new(build_config(self.clock.clone(), self.store.clone(), alpn)?);
-            if cache.entries.len() >= 8 { cache.entries.remove(0); }
+            let built = Arc::new(build_config(self.clock.clone(), self.store.clone(), alpn, profile)?);
+            if cache.entries.len() >= 16 { cache.entries.remove(0); }
             let key: Vec<Vec<u8>> = alpn.iter().map(|p| p.to_vec()).collect();
-            cache.entries.push((key, built.clone()));
+            cache.entries.push((profile, key, built.clone()));
             Ok(built)
         })
     }
 }
 
-fn build_config(clock: Arc<core::sync::atomic::AtomicU32>, store: Arc<ResumptionStore>, alpn: &[&[u8]]) -> Result<ClientConfig, rustls::Error> {
+fn build_config(clock: Arc<core::sync::atomic::AtomicU32>, store: Arc<ResumptionStore>, alpn: &[&[u8]], profile: TlsVersionProfile) -> Result<ClientConfig, rustls::Error> {
     let provider = Arc::new(provider::provider(SUPPORTED));
     let mut roots_store = RootCertStore::empty();
     roots_store.extend(roots().iter().cloned());
     let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots_store), provider.clone()).build()
         .map_err(|_| rustls::Error::General("no roots".into()))?;
+    let versions: &[&rustls::SupportedProtocolVersion] = match profile {
+        TlsVersionProfile::Auto => &[&rustls::version::TLS13, &rustls::version::TLS12],
+        TlsVersionProfile::Tls12Only => &[&rustls::version::TLS12],
+    };
     let mut config = ClientConfig::builder_with_details(provider, Arc::new(SharedClock(clock)))
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?
+        .with_protocol_versions(versions)?
         .dangerous().with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     config.resumption = rustls::client::Resumption::store(store);
@@ -391,12 +548,30 @@ impl Failure {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage { Handshake, Ready, Finished, Failed(Option<Failure>) }
-pub struct Session { conn: Option<UnbufferedClientConnection>, wire_in: Vec<u8>, wire_out: Vec<u8>, plain_out: Vec<u8>, plain_in: Vec<u8>, peer_closed: bool, stage: Stage, resumed: bool, negotiated_alpn: Option<Vec<u8>> }
+pub struct Session {
+    conn: Option<UnbufferedClientConnection>,
+    wire_in: CursorBuf,
+    wire_out: CursorBuf,
+    plain_out: CursorBuf,
+    plain_in: CursorBuf,
+    peer_closed: bool,
+    stage: Stage,
+    resumed: bool,
+    negotiated_alpn: Option<Vec<u8>>,
+    profile: TlsVersionProfile,
+    reached_ready: bool,
+}
 impl Session {
     /// Starts the handshake with `host`. The kernel-seeded `seed` is mixed into the
     /// service's generator and wiped; `seconds` is the time certificates are checked
     /// at. The session sizes its own queues.
     pub fn start(host: &str, seed: &mut [u8; 32], seconds: u32) -> Result<Self, crate::Error> { Self::start_offering(host, seed, seconds, &[b"http/1.1"]) }
+    /// Starts an HTTP handshake with `host`, advertising `h2` and `http/1.1` ALPN.
+    pub fn start_http(host: &str, seed: &mut [u8; 32], seconds: u32) -> Result<Self, crate::Error> { Self::start_offering(host, seed, seconds, DEFAULT_HTTP_ALPN) }
+    /// Starts an HTTP handshake with `host` reusing `cache` and advertising `h2` and `http/1.1` ALPN.
+    pub fn start_http_with_cache(host: &str, seed: &mut [u8; 32], seconds: u32, cache: &ClientCache) -> Result<Self, crate::Error> {
+        Self::start_with_cache(host, seed, seconds, DEFAULT_HTTP_ALPN, cache)
+    }
     /// As `start`, offering the application protocols `alpn` (most wanted first), such
     /// as `[b"h2", b"http/1.1"]`; `alpn()` says which the server chose.
     pub fn start_offering(host: &str, seed: &mut [u8; 32], seconds: u32, alpn: &[&[u8]]) -> Result<Self, crate::Error> {
@@ -405,14 +580,27 @@ impl Session {
     }
     /// Starts a handshake reusing `cache`'s `Arc<ClientConfig>` (per ALPN profile)
     /// and `ResumptionStore` so repeat connections to the same origin resume in 1-RTT.
+    /// If `host` previously needed a TLS 1.2 fallback, uses `TlsVersionProfile::Tls12Only`.
     pub fn start_with_cache(host: &str, seed: &mut [u8; 32], seconds: u32, alpn: &[&[u8]], cache: &ClientCache) -> Result<Self, crate::Error> {
+        let name = ServerName::try_from(host).map_err(|_| crate::Error::Policy)?;
+        let profile = if cache.store().prefers_tls12(&name) { TlsVersionProfile::Tls12Only } else { TlsVersionProfile::Auto };
+        Self::start_with_profile(host, seed, seconds, alpn, cache, profile)
+    }
+    /// Starts a TLS 1.2-only compatibility fallback handshake for `host` and remembers
+    /// this preference in `cache` for subsequent connections.
+    pub fn start_tls12_fallback(host: &str, seed: &mut [u8; 32], seconds: u32, alpn: &[&[u8]], cache: &ClientCache) -> Result<Self, crate::Error> {
+        let name = ServerName::try_from(host).map_err(|_| crate::Error::Policy)?.to_owned();
+        cache.store().note_tls12_fallback(name);
+        Self::start_with_profile(host, seed, seconds, alpn, cache, TlsVersionProfile::Tls12Only)
+    }
+    pub fn start_with_profile(host: &str, seed: &mut [u8; 32], seconds: u32, alpn: &[&[u8]], cache: &ClientCache, profile: TlsVersionProfile) -> Result<Self, crate::Error> {
         provider::reseed(seed);
         crate::erase(seed);
         if !(1_577_836_800..=4_102_444_799).contains(&seconds) { return Err(crate::Error::Clock); }
         let name = ServerName::try_from(host).map_err(|_| crate::Error::Policy)?.to_owned();
-        let config = cache.config_for(seconds, alpn).map_err(|_| crate::Error::Policy)?;
+        let config = cache.config_for_profile(seconds, alpn, profile).map_err(|_| crate::Error::Policy)?;
         let conn = UnbufferedClientConnection::new(config, name).map_err(|_| crate::Error::Policy)?;
-        let mut session = Self { conn: Some(conn), wire_in: Vec::new(), wire_out: Vec::new(), plain_out: Vec::new(), plain_in: Vec::new(), peer_closed: false, stage: Stage::Handshake, resumed: false, negotiated_alpn: None };
+        let mut session = Self { conn: Some(conn), wire_in: CursorBuf::new(), wire_out: CursorBuf::new(), plain_out: CursorBuf::new(), plain_in: CursorBuf::new(), peer_closed: false, stage: Stage::Handshake, resumed: false, negotiated_alpn: None, profile, reached_ready: false };
         session.wire_in.try_reserve_exact(WIRE_IN).map_err(|_| crate::Error::Memory)?;
         Ok(session)
     }
@@ -421,7 +609,7 @@ impl Session {
     pub fn poll(&mut self) -> Stage {
         for _ in 0..64 {
             let Some(conn) = self.conn.as_mut() else { break };
-            let UnbufferedStatus { mut discard, state } = conn.process_tls_records(&mut self.wire_in);
+            let UnbufferedStatus { mut discard, state } = conn.process_tls_records(self.wire_in.as_mut_slice());
             let mut more = true;
             match state {
                 Err(error) => {
@@ -440,18 +628,18 @@ impl Session {
                     }
                 }
                 Ok(ConnectionState::EncodeTlsData(mut encode)) => {
-                    let at = self.wire_out.len();
-                    self.wire_out.resize(at + 4096, 0);
-                    match encode.encode(&mut self.wire_out[at..]) {
-                        Ok(n) => self.wire_out.truncate(at + n),
+                    let (at, dst) = self.wire_out.prepare_tail(4096);
+                    match encode.encode(dst) {
+                        Ok(n) => self.wire_out.commit_tail(at, n),
                         Err(EncodeError::InsufficientSize(need)) => {
-                            self.wire_out.resize(at + need.required_size, 0);
-                            match encode.encode(&mut self.wire_out[at..]) {
-                                Ok(n) => self.wire_out.truncate(at + n),
-                                Err(_) => { self.wire_out.truncate(at); drop(encode); self.fail(Some(Failure::Protocol)); return self.stage; }
+                            self.wire_out.commit_tail(at, 0);
+                            let (at, dst) = self.wire_out.prepare_tail(need.required_size);
+                            match encode.encode(dst) {
+                                Ok(n) => self.wire_out.commit_tail(at, n),
+                                Err(_) => { self.wire_out.commit_tail(at, 0); drop(encode); self.fail(Some(Failure::Protocol)); return self.stage; }
                             }
                         }
-                        Err(_) => { self.wire_out.truncate(at); drop(encode); self.fail(Some(Failure::Protocol)); return self.stage; }
+                        Err(_) => { self.wire_out.commit_tail(at, 0); drop(encode); self.fail(Some(Failure::Protocol)); return self.stage; }
                     }
                 }
                 // Encoded bytes wait in `wire_out` for the caller to take.
@@ -463,15 +651,15 @@ impl Session {
                 }
                 Ok(ConnectionState::WriteTraffic(mut write)) => {
                     self.stage = Stage::Ready;
+                    self.reached_ready = true;
                     more = false;
                     // Plaintext goes out in records of up to 16 KiB while there's room.
                     if !self.plain_out.is_empty() && self.wire_out.len() < QUEUE {
                         let take = self.plain_out.len().min(16384);
-                        let at = self.wire_out.len();
-                        self.wire_out.resize(at + take + 64, 0);
-                        match write.encrypt(&self.plain_out[..take], &mut self.wire_out[at..]) {
-                            Ok(n) => { self.wire_out.truncate(at + n); self.plain_out.drain(..take); more = true; }
-                            Err(_) => { self.wire_out.truncate(at); drop(write); self.fail(Some(Failure::Application)); return self.stage; }
+                        let (at, dst) = self.wire_out.prepare_tail(take + 64);
+                        match write.encrypt(&self.plain_out.as_slice()[..take], dst) {
+                            Ok(n) => { self.wire_out.commit_tail(at, n); self.plain_out.consume(take); more = true; }
+                            Err(_) => { self.wire_out.commit_tail(at, 0); drop(write); self.fail(Some(Failure::Application)); return self.stage; }
                         }
                     } else if self.peer_closed && discard == 0 {
                         // The site closed and no complete record could be decoded; any
@@ -491,12 +679,23 @@ impl Session {
                     if let Some(proto) = conn.alpn_protocol() { self.negotiated_alpn = Some(proto.to_vec()); }
                 }
             }
-            self.wire_in.drain(..discard);
+            self.wire_in.consume(discard);
             if !more && discard == 0 { break; }
         }
         self.stage
     }
     pub fn stage(&self) -> Stage { self.stage }
+    /// The TLS protocol profile used by this session.
+    pub fn protocol_profile(&self) -> TlsVersionProfile { self.profile }
+    /// True when the session failed during handshake under `TlsVersionProfile::Auto`
+    /// before reaching `Stage::Ready` for a handshake/protocol/record reason (not
+    /// certificate/signature verification failure), so the caller can retry with
+    /// [`Session::start_tls12_fallback`].
+    pub fn should_retry_tls12(&self) -> bool {
+        self.profile == TlsVersionProfile::Auto
+            && !self.reached_ready
+            && matches!(self.stage, Stage::Failed(Some(Failure::Handshake | Failure::Protocol | Failure::Record)))
+    }
     /// True when the handshake resumed a previously cached TLS session (1-RTT).
     pub fn resumed(&self) -> bool {
         self.resumed || matches!(self.conn.as_ref().and_then(|c| c.handshake_kind()), Some(rustls::HandshakeKind::Resumed))
@@ -510,12 +709,7 @@ impl Session {
     }
     /// The site will send nothing more: every byte it sent has been offered.
     pub fn peer_closed(&mut self) { self.peer_closed = true; }
-    pub fn take_wire(&mut self, out: &mut [u8]) -> usize {
-        let n = out.len().min(self.wire_out.len());
-        out[..n].copy_from_slice(&self.wire_out[..n]);
-        self.wire_out.drain(..n);
-        n
-    }
+    pub fn take_wire(&mut self, out: &mut [u8]) -> usize { self.wire_out.read_into(out) }
     pub fn wire_waiting(&self) -> usize { self.wire_out.len() }
     /// Plaintext bytes `send` takes now.
     pub fn send_room(&self) -> usize { QUEUE.saturating_sub(self.plain_out.len()) }
@@ -527,12 +721,7 @@ impl Session {
     /// Plaintext goes out as soon as it's queued; kept for callers that mark the end
     /// of each request.
     pub fn finish_request(&mut self) { self.poll(); }
-    pub fn receive(&mut self, out: &mut [u8]) -> usize {
-        let n = out.len().min(self.plain_in.len());
-        out[..n].copy_from_slice(&self.plain_in[..n]);
-        self.plain_in.drain(..n);
-        n
-    }
+    pub fn receive(&mut self, out: &mut [u8]) -> usize { self.plain_in.read_into(out) }
     /// The application protocol the server chose by ALPN, once the handshake is done.
     pub fn alpn(&self) -> Option<&[u8]> {
         self.conn.as_ref().and_then(|c| c.alpn_protocol()).or(self.negotiated_alpn.as_deref())
@@ -974,6 +1163,88 @@ print('reused='+','.join(map(str,reused)),flush=True)
         out.read_line(&mut summary).unwrap();
         assert_eq!(summary.trim(), "reused=0,1,1,1", "server and client agree on which connections resumed");
         let _ = peer.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls12_compatibility_fallback_recovers_when_tls13_rejected() {
+        let host = "tls12only.sexos.test";
+        let dir = std::env::temp_dir().join(format!("sexos-tls12-fb-{}", std::process::id()));
+        chain(&dir, host, "ec:P-256");
+        let seconds = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as u32 + 1;
+        // 1. Simulated middlebox/legacy server that rejects TLS 1.3 ClientHello with handshake_failure alert.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let reject_port = listener.local_addr().unwrap().port();
+        let reject_peer = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hello = [0u8; 2048];
+            let _ = s.read(&mut hello);
+            // TLS fatal handshake_failure alert (21, 3.3, len 2, fatal=2, handshake_failure=40).
+            let _ = s.write_all(&[21, 3, 3, 0, 2, 2, 40]);
+        });
+        let cache = ClientCache::new();
+        let mut s1 = TcpStream::connect(("127.0.0.1", reject_port)).unwrap();
+        s1.set_nonblocking(true).unwrap();
+        let mut session = Session::start_http_with_cache(host, &mut [21; 32], seconds, &cache).unwrap();
+        assert_eq!(session.protocol_profile(), TlsVersionProfile::Auto);
+        let began = Instant::now();
+        while !matches!(session.stage(), Stage::Failed(_)) {
+            let mut chunk = [0u8; 4096];
+            match s1.read(&mut chunk[..session.wire_room().min(4096)]) {
+                Ok(0) => session.peer_closed(),
+                Ok(k) => session.offer_wire(&chunk[..k]),
+                Err(_) => {}
+            }
+            session.poll();
+            let k = session.take_wire(&mut chunk);
+            if k > 0 { let _ = s1.write_all(&chunk[..k]); }
+            assert!(began.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(session.should_retry_tls12());
+        reject_peer.join().unwrap();
+
+        // 2. Retry against a real TLS 1.2-only OpenSSL server using start_tls12_fallback.
+        let (mut server, port) = s_server(&dir, &["-cert", "leaf.pem", "-key", "leaf.key", "-tls1_2", "-alpn", "http/1.1", "-naccept", "2"]);
+        let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s2.set_nonblocking(true).unwrap();
+        let mut fb = Session::start_tls12_fallback(host, &mut [22; 32], seconds, DEFAULT_HTTP_ALPN, &cache).unwrap();
+        assert_eq!(fb.protocol_profile(), TlsVersionProfile::Tls12Only);
+        let req = format!("GET / HTTP/1.0\r\nHost: {host}\r\n\r\n");
+        let (mut sent, mut got) = (false, Vec::new());
+        let began = Instant::now();
+        loop {
+            let mut chunk = [0u8; 4096];
+            match s2.read(&mut chunk[..fb.wire_room().min(4096)]) {
+                Ok(0) => fb.peer_closed(),
+                Ok(k) => fb.offer_wire(&chunk[..k]),
+                Err(_) => {}
+            }
+            fb.poll();
+            if fb.stage() == Stage::Ready && !sent {
+                assert_eq!(fb.agreed().map(|a| a.0), Some(rustls::ProtocolVersion::TLSv1_2));
+                assert_eq!(fb.alpn(), Some(&b"http/1.1"[..]));
+                fb.send(req.as_bytes());
+                fb.finish_request();
+                sent = true;
+            }
+            let k = fb.take_wire(&mut chunk);
+            if k > 0 { let _ = s2.write_all(&chunk[..k]); }
+            let k = fb.receive(&mut chunk);
+            got.extend_from_slice(&chunk[..k]);
+            assert!(!matches!(fb.stage(), Stage::Failed(_)), "{:?}", fb.stage());
+            if fb.drained() || got.windows(7).any(|w| w == b"</HTML>" || w == b"</html>") { break; }
+            assert!(began.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(String::from_utf8_lossy(&got).starts_with("HTTP/1.0 200"));
+
+        // 3. Subsequent connection to the same host automatically selects Tls12Only from cache.
+        let auto_cached = Session::start_http_with_cache(host, &mut [23; 32], seconds, &cache).unwrap();
+        assert_eq!(auto_cached.protocol_profile(), TlsVersionProfile::Tls12Only);
+
+        let _ = server.kill();
+        let _ = server.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

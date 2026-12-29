@@ -38,6 +38,7 @@ pub struct Dom {
     /// runs (the tree cannot change under it); selector matching uses it to turn
     /// most class tests and ancestor walks into a few integer compares.
     match_index: core::cell::RefCell<Option<MatchIndex>>,
+    has_match_index: core::cell::Cell<bool>,
 }
 
 /// See [`Dom::match_index`]. `filter[n]` has a bit for the tag, id and every class of
@@ -63,7 +64,12 @@ impl MatchIndex {
 
 /// Drops the styling pass's match index when the pass ends.
 pub struct MatchIndexGuard<'a>(&'a Dom);
-impl Drop for MatchIndexGuard<'_> { fn drop(&mut self) { *self.0.match_index.borrow_mut() = None; } }
+impl Drop for MatchIndexGuard<'_> {
+    fn drop(&mut self) {
+        self.0.has_match_index.set(false);
+        *self.0.match_index.borrow_mut() = None;
+    }
+}
 
 impl Dom {
     pub const ROOT: NodeId = 0;
@@ -96,7 +102,13 @@ impl Dom {
     }
 
     pub fn new() -> Self {
-        Self { match_index: Default::default(), query_cache: Default::default(), adopted_styles: Default::default(), nodes: alloc::vec![Node { kind: Kind::Document, parent: None, children: Vec::new() }], clickable: Default::default(), values: Default::default(), caret: None, hover: None, scope: Default::default() }
+        Self::with_capacity(1)
+    }
+
+    pub(crate) fn with_capacity(nodes: usize) -> Self {
+        let mut v = Vec::with_capacity(nodes.max(1));
+        v.push(Node { kind: Kind::Document, parent: None, children: Vec::new() });
+        Self { match_index: Default::default(), has_match_index: core::cell::Cell::new(false), query_cache: Default::default(), adopted_styles: Default::default(), nodes: v, clickable: Default::default(), values: Default::default(), caret: None, hover: None, scope: Default::default() }
     }
 
     pub fn style_scope(&self, mut node: NodeId) -> NodeId {
@@ -125,6 +137,17 @@ impl Dom {
         self.add(parent, Kind::Text(String::from(text)));
     }
 
+    /// Adds owned text without an extra allocation when creating a new text node.
+    pub(crate) fn add_text_owned(&mut self, parent: NodeId, text: String) {
+        if let Some(&last) = self.nodes[parent].children.last() {
+            if let Kind::Text(s) = &mut self.nodes[last].kind {
+                s.push_str(&text);
+                return;
+            }
+        }
+        self.add(parent, Kind::Text(text));
+    }
+
     pub fn tag(&self, id: NodeId) -> Option<&str> {
         match &self.nodes[id].kind { Kind::Element { tag, .. } => Some(tag), _ => None }
     }
@@ -141,8 +164,14 @@ impl Dom {
         match self.tag(id) {
             Some("a") if self.attr(id, "href").is_some() => true,
             Some("button") | Some("summary") => true,
-            Some("input") => matches!(self.attr(id, "type").map(|t| t.to_ascii_lowercase()).as_deref(), Some("button" | "submit" | "reset" | "checkbox" | "radio")),
-            Some(_) => self.attr(id, "onclick").is_some() || self.clickable.contains(&id),
+            Some("input") => self.attr(id, "type").is_some_and(|t| {
+                t.eq_ignore_ascii_case("button")
+                    || t.eq_ignore_ascii_case("submit")
+                    || t.eq_ignore_ascii_case("reset")
+                    || t.eq_ignore_ascii_case("checkbox")
+                    || t.eq_ignore_ascii_case("radio")
+            }),
+            Some(_) => self.attr(id, "onclick").is_some() || (!self.clickable.is_empty() && self.clickable.contains(&id)),
             None => false,
         }
     }
@@ -155,13 +184,19 @@ impl Dom {
     }
 
     pub fn has_class(&self, id: NodeId, class: &str) -> bool {
-        if let Some(ix) = &*self.match_index.borrow() {
-            if ix.known.get(id).copied().unwrap_or(false) {
-                let key = MatchIndex::key(b'.', class);
-                if !ix.class_keys[ix.class_at[id] as usize..ix.class_at[id + 1] as usize].contains(&key) { return false; }
+        if class.is_empty() || class.bytes().any(|b| b.is_ascii_whitespace()) { return false; }
+        if self.has_match_index.get() {
+            if let Some(ix) = &*self.match_index.borrow() {
+                if ix.known.get(id).copied().unwrap_or(false) {
+                    let key = MatchIndex::key(b'.', class);
+                    if !ix.class_keys[ix.class_at[id] as usize..ix.class_at[id + 1] as usize].contains(&key) { return false; }
+                }
             }
         }
-        self.attr(id, "class").map_or(false, |c| c.split_ascii_whitespace().any(|c| c == class))
+        let Some(c) = self.attr(id, "class") else { return false };
+        if c.len() == class.len() { return c == class; }
+        if c.len() < class.len() { return false; }
+        c.split_ascii_whitespace().any(|w| w == class)
     }
 
     /// Builds the match index for a styling pass over `order` (the document's nodes,
@@ -196,12 +231,14 @@ impl Dom {
             ix.filter[id] = bits;
         }
         *self.match_index.borrow_mut() = Some(ix);
+        self.has_match_index.set(true);
         MatchIndexGuard(self)
     }
 
     /// True when no ancestor of `id` can match a selector part with this tag, id and
     /// classes (only ever true inside a styling pass; false means "look").
     pub fn no_ancestor_has(&self, id: NodeId, tag: Option<&str>, elem_id: Option<&str>, classes: &[alloc::string::String]) -> bool {
+        if !self.has_match_index.get() { return false; }
         let guard = self.match_index.borrow();
         let Some(ix) = &*guard else { return false };
         if !ix.known.get(id).copied().unwrap_or(false) { return false; }
@@ -228,7 +265,16 @@ impl Dom {
 
     /// First element with this tag in document order.
     pub fn find(&self, tag: &str) -> Option<NodeId> {
-        self.descendants(Self::ROOT).into_iter().find(|&i| self.tag(i) == Some(tag))
+        let mut stack = Vec::with_capacity(32);
+        stack.push(Self::ROOT);
+        while let Some(n) = stack.pop() {
+            if self.tag(n) == Some(tag) { return Some(n); }
+            let kids = &self.nodes[n].children;
+            if !kids.is_empty() {
+                stack.extend(kids.iter().rev().copied());
+            }
+        }
+        None
     }
 
     /// All text below `id`, concatenated.
@@ -314,11 +360,16 @@ impl Dom {
 
     /// Nodes in document order from `id`, `id` first.
     pub fn descendants(&self, id: NodeId) -> Vec<NodeId> {
-        let mut out = Vec::new();
-        let mut stack = alloc::vec![id];
+        let cap = if id == Self::ROOT { self.nodes.len() } else { 16.min(self.nodes.len()) };
+        let mut out = Vec::with_capacity(cap);
+        let mut stack = Vec::with_capacity(if id == Self::ROOT { 64 } else { 16 });
+        stack.push(id);
         while let Some(n) = stack.pop() {
             out.push(n);
-            stack.extend(self.nodes[n].children.iter().rev().copied());
+            let kids = &self.nodes[n].children;
+            if !kids.is_empty() {
+                stack.extend(kids.iter().rev().copied());
+            }
         }
         out
     }
