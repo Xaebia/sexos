@@ -240,6 +240,9 @@ pub fn spawn(program: &[u8], words: &[&[u8]], network: bool, windowed: bool) -> 
 
 /// [`spawn`], handing over what `handed` says; the relay slot too, for a pipe run.
 pub fn spawn_with(program: &[u8], words: &[&[u8]], network: bool, windowed: bool, handed: &Handed) -> Result<(u32, u32, Option<u8>), i32> {
+    spawn_with_auto(program, words, network, windowed, handed, 0)
+}
+fn spawn_with_auto(program: &[u8], words: &[&[u8]], network: bool, windowed: bool, handed: &Handed, auto_pump: u8) -> Result<(u32, u32, Option<u8>), i32> {
     // A file in this run's folder (`./path` to Files), a granted file, or a store name.
     let own_file;
     let name: &[u8] = if program.starts_with(b"@/") { program }
@@ -290,8 +293,8 @@ pub fn spawn_with(program: &[u8], words: &[&[u8]], network: bool, windowed: bool
             release_ended();
             match slots::take_or_ending() {
                 Ok(s) => break s,
-                // Event::Done arrives before Files sees live_run == false; keep polling
-                // Ending slots instead of returning EAGAIN immediately when running() == 0.
+                // Event::Done arrives before Files releases the slot or an auto pump drains
+                // inherited std streams; keep waiting instead of returning EAGAIN at running()==0.
                 Err(true) => {
                     if sex_pdx::get_ticks().saturating_sub(began) > ROOM_WAIT_MS { return Err(errno::EAGAIN); }
                     round += 1;
@@ -310,7 +313,9 @@ pub fn spawn_with(program: &[u8], words: &[&[u8]], network: bool, windowed: bool
         Ok((cookie, task)) => {
             // The run holds the slot until it is forgotten, each piped stream until closed.
             if let Some(s) = slot {
-                slots::hold(s, 1 + (0..3).filter(|n| c::stream(handed.stdio, *n) == c::PIPED).count() as u8);
+                let piped_n = (0..3).filter(|n| c::stream(handed.stdio, *n) == c::PIPED).count() as u8;
+                let auto = auto_pump.min(piped_n);
+                slots::hold(s, 1 + (piped_n - auto), auto);
                 if let Some(run) = runs().iter_mut().find(|r| r.cookie == cookie) { run.held = true; }
             }
             Ok((cookie, task, slot))
@@ -476,35 +481,43 @@ mod slots {
     use super::c;
     use std::sync::Mutex;
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Slot { Free, Held(u8), Ending }
+    enum Slot { Free, Held { user: u8, auto: u8 }, Ending }
     static SLOTS: Mutex<[Slot; c::SLOTS]> = Mutex::new([Slot::Free; c::SLOTS]);
     fn table() -> std::sync::MutexGuard<'static, [Slot; c::SLOTS]> { SLOTS.lock().unwrap_or_else(|e| e.into_inner()) }
     /// Gives slot `s` back to Files; false while its run still runs.
     fn release(s: usize) -> bool { sex_app::files::direct::relay::release_at(s) != Err(sex_pdx::fs::PENDING) }
-    /// A free slot, now taken; otherwise whether any slot is `Ending` (waiting on Files).
+    /// A free slot, now taken; otherwise whether any slot is `Ending` (waiting on Files)
+    /// or held only by library auto-draining pumps (`user == 0 && auto > 0`).
     /// Releases `Ending` slots in the same lock so callers cannot miss the transition.
     pub fn take_or_ending() -> Result<u8, bool> {
         let mut t = table();
-        let mut ending = false;
+        let mut waitable = false;
         for s in 0..c::SLOTS {
             if t[s] == Slot::Ending && release(s) { t[s] = Slot::Free; }
-            if t[s] == Slot::Ending { ending = true; }
+            if matches!(t[s], Slot::Ending | Slot::Held { user: 0, auto: 1.. }) { waitable = true; }
         }
         if let Some(s) = t.iter().position(|x| *x == Slot::Free) {
-            t[s] = Slot::Held(0);
+            t[s] = Slot::Held { user: 0, auto: 0 };
             return Ok(s as u8);
         }
-        Err(ending)
+        Err(waitable)
     }
-    /// The run in `s` started: `holders` hold it.
-    pub fn hold(s: u8, holders: u8) { table()[s as usize] = Slot::Held(holders); }
-    /// One holder of `s` is gone (the start failed, the run was forgotten, a pipe closed).
-    pub fn give_back(s: u8) {
+    /// The run in `s` started: `user` caller/run/fd holders and `auto` inherited std pump holders.
+    pub fn hold(s: u8, user: u8, auto: u8) { table()[s as usize] = Slot::Held { user, auto }; }
+    fn give_back_kind(s: u8, is_auto: bool) {
         let mut t = table();
         let s = s as usize;
-        let left = match t[s] { Slot::Held(n) => n.saturating_sub(1), _ => return };
-        t[s] = if left > 0 { Slot::Held(left) } else if release(s) { Slot::Free } else { Slot::Ending };
+        let (user, auto) = match t[s] {
+            Slot::Held { user, auto } if is_auto => (user, auto.saturating_sub(1)),
+            Slot::Held { user, auto } => (user.saturating_sub(1), auto),
+            _ => return,
+        };
+        t[s] = if user > 0 || auto > 0 { Slot::Held { user, auto } } else if release(s) { Slot::Free } else { Slot::Ending };
     }
+    /// One caller/run/fd holder of `s` is gone (the start failed, the run was forgotten, a pipe closed).
+    pub fn give_back(s: u8) { give_back_kind(s, false); }
+    /// One library auto-draining pump holder (`Sink::Std` / `Source::Stdin`) of `s` is gone.
+    pub fn give_back_auto(s: u8) { give_back_kind(s, true); }
 }
 
 // ---- streams this run carries for a child -------------------------------------------------
@@ -624,8 +637,8 @@ mod pump {
                     Err(errno::EAGAIN) => {}
                     // Its end, or nobody takes it here any more.
                     _ => {
-                        if let Some(Sink::Fd(fd)) = sink.take() { crate::sys::sys_close(fd); }
-                        super::pipe_close(slot, if err { 2 } else { 1 });
+                        let auto = match sink.take() { Some(Sink::Fd(fd)) => { crate::sys::sys_close(fd); false } Some(Sink::Std(_)) => true, None => false };
+                        super::pipe_close_as(slot, if err { 2 } else { 1 }, auto);
                     }
                 }
             }
@@ -650,12 +663,13 @@ mod pump {
                     end = !matches!(relay::take_into(slot as usize, false, &mut []), Ok((status, _)) if matches!(status.state, c::RUNNING | c::STARTING));
                 }
                 if end {
-                    match plan.stdin.take() {
-                        Some(Source::Fd(fd)) => { crate::sys::sys_close(fd); }
-                        Some(Source::Child { slot, err }) => super::pipe_close(slot, if err { 2 } else { 1 }),
-                        _ => {}
-                    }
-                    super::pipe_close(slot, 0);
+                    let auto = match plan.stdin.take() {
+                        Some(Source::Stdin) => true,
+                        Some(Source::Fd(fd)) => { crate::sys::sys_close(fd); false }
+                        Some(Source::Child { slot, err }) => { super::pipe_close(slot, if err { 2 } else { 1 }); false }
+                        None => false,
+                    };
+                    super::pipe_close_as(slot, 0, auto);
                 }
             }
             // Quiet streams are looked at less and less often, up to every 20 ms: a long
@@ -681,13 +695,25 @@ pub fn spawn_io(program: &[u8], words: &[&[u8]], network: bool, windowed: bool, 
     let inherit = cwd.is_none() && share && crate::path::resolve(b".").is_ok_and(|here| !here.is_empty());
     let cwd = if inherit { Some(&b"."[..]) } else { cwd };
     let handed = Handed { stdio: word, env, cwd, share };
-    let (cookie, task, slot) = match spawn_with(program, words, network, windowed, &handed) {
+    let auto = matches!(plan.stdin, Some(pump::Source::Stdin)) as u8
+        + matches!(plan.out, Some(pump::Sink::Std(_))) as u8
+        + matches!(plan.err, Some(pump::Sink::Std(_))) as u8;
+    let pump_user = matches!(plan.stdin, Some(pump::Source::Fd(_) | pump::Source::Child { .. })) as u8
+        + matches!(plan.out, Some(pump::Sink::Fd(_))) as u8
+        + matches!(plan.err, Some(pump::Sink::Fd(_))) as u8;
+    let (cookie, task, slot) = match spawn_with_auto(program, words, network, windowed, &handed, auto) {
         Ok(started) => started,
         Err(e) => { plan.close(); return Err(e); }
     };
     // Another child's pipe handed on is this library's to close now, whatever happens.
     match (slot, plan.is_empty()) {
-        (Some(s), false) => { if pump::start(cookie, s, plan).is_err() { sex_pdx::serial_record!("[std.process.pump.failed] cookie={:#x}", cookie); } }
+        (Some(s), false) => {
+            if pump::start(cookie, s, plan).is_err() {
+                sex_pdx::serial_record!("[std.process.pump.failed] cookie={:#x}", cookie);
+                for _ in 0..auto { slots::give_back_auto(s); }
+                for _ in 0..pump_user { slots::give_back(s); }
+            }
+        }
         (_, false) => plan.close(),
         _ => {}
     }
@@ -725,10 +751,11 @@ pub fn pipe_write(slot: u8, bytes: &[u8]) -> Result<usize, i32> {
     }
 }
 /// This program is done with the child's stream `n` (0 stdin, 1 stdout, 2 stderr).
-pub fn pipe_close(slot: u8, n: u32) {
+pub fn pipe_close(slot: u8, n: u32) { pipe_close_as(slot, n, false); }
+fn pipe_close_as(slot: u8, n: u32, is_auto: bool) {
     use sex_app::files::direct::relay;
     let _ = match n { 0 => relay::hang_up_at(slot as usize), 1 => relay::close_read_at(slot as usize, 1), _ => relay::close_read_at(slot as usize, 2) };
-    slots::give_back(slot);
+    if is_auto { slots::give_back_auto(slot); } else { slots::give_back(slot); }
 }
 
 /// This run's task.
