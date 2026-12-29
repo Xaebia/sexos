@@ -179,6 +179,17 @@ impl<'a> Request<'a> {
 fn token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) }
 fn value_ok(s: &str) -> bool { !s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) }
 
+/// Whether `s` is a non-empty RFC 9110 token (valid HTTP method or header field name).
+pub fn valid_token(s: &str) -> bool {
+    token(s)
+}
+
+/// Whether `(name, value)` is a syntactically valid RFC 9110 header field (valid token
+/// name and no CR, LF, NUL, or control bytes other than HTAB).
+pub fn valid_header(name: &str, value: &str) -> bool {
+    token(name) && value_ok(value)
+}
+
 /// Headers a page's script may not set (the browser owns them).
 pub fn forbidden_header(name: &str) -> bool {
     const NAMES: &[&str] = &["host", "connection", "content-length", "transfer-encoding", "te", "trailer", "upgrade", "keep-alive", "cookie", "cookie2", "accept-encoding", "expect", "date", "via", "proxy-authorization", "origin", "referer"];
@@ -186,7 +197,9 @@ pub fn forbidden_header(name: &str) -> bool {
     NAMES.contains(&n.as_str()) || n.starts_with("proxy-") || n.starts_with("sec-")
 }
 
-fn is_browser_sec_header(name: &str) -> bool {
+/// Exact allowlist of browser-owned Client Hint (`Sec-CH-UA*`) and Fetch Metadata
+/// (`Sec-Fetch-*`) headers permitted on trusted browser requests.
+pub fn is_browser_sec_header(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "sec-ch-ua"

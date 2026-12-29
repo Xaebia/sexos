@@ -3736,15 +3736,28 @@ pub mod net {
     }
     fn numeric(host: &[u8]) -> Option<[Option<IpAddr>; 2]> { IpAddr::parse(host).map(|a| [Some(a), None]) }
     impl Exchange {
+        fn start_inner(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize, trusted_browser: bool) -> Result<Exchange, Error> {
+            let url = sex_fetch::Url::parse(req.url).map_err(|_| Error::Address)?;
+            let bytes = if trusted_browser {
+                sex_fetch::encode_trusted_browser(req, &url, cookie)
+            } else {
+                sex_fetch::encode(req, &url, cookie)
+            }.map_err(|_| Error::Address)?;
+            // Room for the head, the framing and the body; decoding checks `max` again.
+            let cap = max.saturating_add(sex_fetch::HEAD_MAX).saturating_add(max / 8 + 4096);
+            Self::raw(window, &url.host, url.port, url.secure, bytes, req.method.eq_ignore_ascii_case("HEAD"), cap, max)
+        }
         /// Takes a flow number for `req` (with `cookie`, the jar's value for its address)
         /// and returns at once: `poll` resolves, connects, encrypts, sends and then reads,
         /// one call per step. Bodies larger than `max` after decoding fail.
         pub fn start(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize) -> Result<Exchange, Error> {
-            let url = sex_fetch::Url::parse(req.url).map_err(|_| Error::Address)?;
-            let bytes = sex_fetch::encode(req, &url, cookie).map_err(|_| Error::Address)?;
-            // Room for the head, the framing and the body; decoding checks `max` again.
-            let cap = max.saturating_add(sex_fetch::HEAD_MAX).saturating_add(max / 8 + 4096);
-            Self::raw(window, &url.host, url.port, url.secure, bytes, req.method.eq_ignore_ascii_case("HEAD"), cap, max)
+            Self::start_inner(window, req, cookie, max, false)
+        }
+        /// Like [`Exchange::start`], for trusted browser callers (such as Kaleidoscope)
+        /// that attach browser-owned `Sec-CH-UA*` and `Sec-Fetch-*` headers after
+        /// stripping forbidden headers from untrusted page/script inputs.
+        pub fn start_trusted_browser(window: &mut Window, req: &sex_fetch::Request, cookie: Option<&str>, max: usize) -> Result<Exchange, Error> {
+            Self::start_inner(window, req, cookie, max, true)
         }
         /// As `start`, for a request whose head names Leeloo keychain entry `name` with
         /// `{{secret NAME}}` (a header such as `apikey: {{secret nexusmods.com}}`). The
