@@ -444,6 +444,10 @@ pub struct Scheduler {
 /// Remaining domain-registry slots to scan after a deferred (`QueueFull`) admission;
 /// 0 skips the 32-slot `DOMAIN_REGISTRY` scan on every normal switch.
 static ADMISSION_BACKLOG: AtomicU32 = AtomicU32::new(0);
+/// Global round-robin cursor across `DOMAIN_REGISTRY` so a persistently full core
+/// at high domain IDs cannot starve lower IDs when `ADMISSION_BACKLOG` re-arms.
+static RETRY_CURSOR: AtomicU32 = AtomicU32::new(0);
+const RETRY_BATCH: u32 = 32;
 /// Partners may take turns ahead of the queue this many times in a row; then
 /// everything queued gets its turn first.
 const HANDOFF_STREAK: u32 = 8;
@@ -714,7 +718,10 @@ impl Scheduler {
             }
             home.runqueue.try_push(task).inspect_err(|_| deferred = true)
         }) };
-        if deferred { ADMISSION_BACKLOG.fetch_max(crate::program_records::BASE + crate::program_records::count(), AR); }
+        if deferred {
+            let total = crate::program_records::BASE + crate::program_records::count();
+            ADMISSION_BACKLOG.fetch_max(total.saturating_add(RETRY_BATCH), AR);
+        }
         if admitted == Admission::Published && ((urgent && woken && home.running_normal()) || (due && !home.budget.running())) {
             crate::apic::send_to_core(home_core, crate::smp::PREEMPT_VECTOR);
         } else if admitted == Admission::Published && partner && home_core != self.core_id { kick(home_core, crate::smp::PREEMPT_VECTOR); }
@@ -759,11 +766,13 @@ impl Scheduler {
     }
 
     fn retry_admission(&self) {
-        const BATCH: u32 = 32;
         if ADMISSION_BACKLOG.load(A) == 0 { return; }
-        let Ok(cur) = ADMISSION_BACKLOG.try_update(AR, A, |v| (v > 0).then(|| v.saturating_sub(BATCH))) else { return };
-        for id in cur.saturating_sub(BATCH)..cur {
-            let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(id) else { continue };
+        if ADMISSION_BACKLOG.try_update(AR, A, |v| (v > 0).then(|| v.saturating_sub(RETRY_BATCH))).is_err() { return; }
+        let total = crate::program_records::BASE + crate::program_records::count();
+        if total == 0 { return; }
+        let start = RETRY_CURSOR.fetch_add(RETRY_BATCH, R);
+        for off in 0..RETRY_BATCH {
+            let Some(pd) = crate::ipc::DOMAIN_REGISTRY.get(start.wrapping_add(off) % total) else { continue };
             for t in [pd.main_task.load(A), pd.trampoline_task.load(A)] {
                 if !t.is_null() && unsafe { (*t).state.needs_admission() } { self.admit_task(t); }
             }

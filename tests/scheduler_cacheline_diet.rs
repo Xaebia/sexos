@@ -219,6 +219,7 @@ fn admission_backlog_gates_idle_scan_and_drains_deferred_tasks_under_concurrency
     const BATCH: u32 = 32;
     let queue: BoundedQueue<MockTask, 8> = BoundedQueue::new();
     let backlog = AtomicU32::new(0);
+    let cursor = AtomicU32::new(0);
     let registry_lookups = AtomicUsize::new(0);
 
     let mut tasks: Vec<Box<MockTask>> = (0..TOTAL).map(|i| Box::new(MockTask::new(i as u64 + 1))).collect();
@@ -235,7 +236,7 @@ fn admission_backlog_gates_idle_scan_and_drains_deferred_tasks_under_concurrency
             })
         };
         if deferred {
-            backlog.fetch_max(TOTAL as u32, AR);
+            backlog.fetch_max((TOTAL as u32).saturating_add(BATCH), AR);
         }
         adm
     };
@@ -244,10 +245,12 @@ fn admission_backlog_gates_idle_scan_and_drains_deferred_tasks_under_concurrency
         if backlog.load(A) == 0 {
             return;
         }
-        let Ok(cur) = backlog.try_update(AR, A, |v| (v > 0).then(|| v.saturating_sub(BATCH))) else {
+        if backlog.try_update(AR, A, |v| (v > 0).then(|| v.saturating_sub(BATCH))).is_err() {
             return;
-        };
-        for id in cur.saturating_sub(BATCH)..cur {
+        }
+        let start = cursor.fetch_add(BATCH, R);
+        for off in 0..BATCH {
+            let id = start.wrapping_add(off) % (TOTAL as u32);
             registry_lookups.fetch_add(1, R);
             let p = ptrs[id as usize].load(A);
             if unsafe { (*p).state.needs_admission() } {
@@ -272,10 +275,9 @@ fn admission_backlog_gates_idle_scan_and_drains_deferred_tasks_under_concurrency
         assert_eq!(admit(p), Admission::Deferred);
         assert!(unsafe { (*p).state.needs_admission() });
     }
-    assert_eq!(backlog.load(A), TOTAL as u32);
+    assert_eq!(backlog.load(A), TOTAL as u32 + BATCH);
 
-    // 3. While queue stays full, retry re-arms backlog whenever it hits a still-deferred task.
-    //    Drain the first 8 tasks and run 4 concurrent workers retrying + consuming until all 16 complete.
+    // 3. Run 4 concurrent workers retrying + consuming until all 16 complete.
     let consumed = AtomicUsize::new(0);
     thread::scope(|scope| {
         for _ in 0..4 {
@@ -316,6 +318,131 @@ fn admission_backlog_gates_idle_scan_and_drains_deferred_tasks_under_concurrency
     }
     assert_eq!(registry_lookups.load(R), after_drain, "zero scans after backlog reaches 0");
     let _ = PushError::Full;
+}
+
+#[test]
+fn persistently_full_high_id_queue_never_starves_low_id_domain() {
+    // Regression test for top-down cursor starvation: a persistently full high-ID core
+    // (e.g. guest_core running program_records >= 1024) re-arms ADMISSION_BACKLOG on every
+    // retry; a low-ID service (e.g. Core 0, id=5) on an empty queue MUST still be admitted
+    // within one round-robin lap (ceil(TOTAL / BATCH) ticks).
+    const TOTAL: usize = 96;
+    const BATCH: u32 = 32;
+    const LOW_ID: usize = 5;
+    const HIGH_ID: usize = 90;
+
+    // 1. Negative control: demonstrate the old coupled top-down cursor permanently starves id=5.
+    {
+        let q_low: BoundedQueue<MockTask, 4> = BoundedQueue::new();
+        let q_high: BoundedQueue<MockTask, 4> = BoundedQueue::new();
+        let mut fillers_hi: Vec<Box<MockTask>> = (0..4).map(|i| Box::new(MockTask::new(200 + i))).collect();
+        for f in &mut fillers_hi {
+            q_high.try_push(&mut **f as *mut MockTask).unwrap();
+        }
+        let mut tasks: Vec<Box<MockTask>> = (0..TOTAL).map(|i| Box::new(MockTask::new(i as u64))).collect();
+        let ptrs: Vec<*mut MockTask> = tasks.iter_mut().map(|t| &mut **t as *mut MockTask).collect();
+        assert!(unsafe { (*ptrs[LOW_ID]).state.activate() });
+        assert!(unsafe { (*ptrs[HIGH_ID]).state.activate() });
+
+        let backlog = AtomicU32::new(0);
+        let old_admit = |id: usize| -> Admission {
+            let p = ptrs[id];
+            let q = if id < 32 { &q_low } else { &q_high };
+            let mut deferred = false;
+            let adm = unsafe { (*p).state.try_admit(|| q.try_push(p).inspect_err(|_| deferred = true)) };
+            if deferred {
+                backlog.fetch_max(TOTAL as u32, AR);
+            }
+            adm
+        };
+        // Both id=5 (temporarily full) and id=90 (persistently full) are Deferred; then q_low empties.
+        let mut fillers_lo: Vec<Box<MockTask>> = (0..4).map(|i| Box::new(MockTask::new(300 + i))).collect();
+        for f in &mut fillers_lo {
+            q_low.try_push(&mut **f as *mut MockTask).unwrap();
+        }
+        assert_eq!(old_admit(LOW_ID), Admission::Deferred);
+        assert_eq!(old_admit(HIGH_ID), Admission::Deferred);
+        for _ in 0..4 {
+            assert!(!q_low.steal().is_null());
+        }
+        // Under the old top-down scan, 64 ticks keep bouncing in [64..96) and never reach id=5.
+        for _ in 0..64 {
+            let Ok(cur) = backlog.try_update(AR, A, |v| (v > 0).then(|| v.saturating_sub(BATCH))) else {
+                continue;
+            };
+            for id in cur.saturating_sub(BATCH)..cur {
+                if unsafe { (*ptrs[id as usize]).state.needs_admission() } {
+                    let _ = old_admit(id as usize);
+                }
+            }
+        }
+        assert!(
+            unsafe { (*ptrs[LOW_ID]).state.needs_admission() },
+            "negative control: old top-down cursor must starve id=5 when id=90 stays full"
+        );
+    }
+
+    // 2. Fixed round-robin RETRY_CURSOR + ADMISSION_BACKLOG admits id=5 in <= 3 ticks from any cursor.
+    for init_cursor in [0u32, 32, 64, 80, u32::MAX - 15] {
+        let q_low: BoundedQueue<MockTask, 4> = BoundedQueue::new();
+        let q_high: BoundedQueue<MockTask, 4> = BoundedQueue::new();
+        let mut fillers_hi: Vec<Box<MockTask>> = (0..4).map(|i| Box::new(MockTask::new(200 + i))).collect();
+        for f in &mut fillers_hi {
+            q_high.try_push(&mut **f as *mut MockTask).unwrap();
+        }
+        let mut tasks: Vec<Box<MockTask>> = (0..TOTAL).map(|i| Box::new(MockTask::new(i as u64))).collect();
+        let ptrs: Vec<*mut MockTask> = tasks.iter_mut().map(|t| &mut **t as *mut MockTask).collect();
+        assert!(unsafe { (*ptrs[LOW_ID]).state.activate() });
+        assert!(unsafe { (*ptrs[HIGH_ID]).state.activate() });
+
+        let backlog = AtomicU32::new(0);
+        let cursor = AtomicU32::new(init_cursor);
+        let admit = |id: usize| -> Admission {
+            let p = ptrs[id];
+            let q = if id < 32 { &q_low } else { &q_high };
+            let mut deferred = false;
+            let adm = unsafe { (*p).state.try_admit(|| q.try_push(p).inspect_err(|_| deferred = true)) };
+            if deferred {
+                backlog.fetch_max((TOTAL as u32).saturating_add(BATCH), AR);
+            }
+            adm
+        };
+
+        let mut fillers_lo: Vec<Box<MockTask>> = (0..4).map(|i| Box::new(MockTask::new(300 + i))).collect();
+        for f in &mut fillers_lo {
+            q_low.try_push(&mut **f as *mut MockTask).unwrap();
+        }
+        assert_eq!(admit(LOW_ID), Admission::Deferred);
+        assert_eq!(admit(HIGH_ID), Admission::Deferred);
+        for _ in 0..4 {
+            assert!(!q_low.steal().is_null());
+        }
+
+        let mut steps = 0u32;
+        while unsafe { (*ptrs[LOW_ID]).state.needs_admission() } {
+            steps += 1;
+            assert!(steps <= 4, "id=5 starved past one lap from init_cursor={init_cursor}");
+            if backlog.load(A) == 0 {
+                break;
+            }
+            if backlog.try_update(AR, A, |v| (v > 0).then(|| v.saturating_sub(BATCH))).is_err() {
+                continue;
+            }
+            let start = cursor.fetch_add(BATCH, R);
+            for off in 0..BATCH {
+                let id = start.wrapping_add(off) as usize % TOTAL;
+                if unsafe { (*ptrs[id]).state.needs_admission() } {
+                    let _ = admit(id);
+                }
+            }
+        }
+        assert_eq!(unsafe { (*ptrs[LOW_ID]).state.snapshot().phase }, Phase::Queued);
+        assert_eq!(q_low.steal(), ptrs[LOW_ID]);
+        assert!(
+            unsafe { (*ptrs[HIGH_ID]).state.needs_admission() },
+            "id=90 stays deferred on permanently full queue B"
+        );
+    }
 }
 
 #[test]
@@ -491,10 +618,12 @@ fn kernel_scheduler_source_preserves_cacheline_diet_and_dekker_invariants() {
     assert!(src.contains("for s in online_schedulers()"));
     assert!(!src.contains("for s in SCHEDULERS.iter()"), "unbounded 128-core scan must not return");
 
-    // 5. Admission backlog gate on retry_admission.
+    // 5. Admission backlog gate & independent round-robin cursor on retry_admission.
     assert!(src.contains("static ADMISSION_BACKLOG: AtomicU32 = AtomicU32::new(0);"));
+    assert!(src.contains("static RETRY_CURSOR: AtomicU32 = AtomicU32::new(0);"));
     assert!(src.contains("if ADMISSION_BACKLOG.load(A) == 0 { return; }"));
-    assert!(src.contains("ADMISSION_BACKLOG.fetch_max("));
+    assert!(src.contains("ADMISSION_BACKLOG.fetch_max(total.saturating_add(RETRY_BATCH), AR);"));
+    assert!(src.contains("let start = RETRY_CURSOR.fetch_add(RETRY_BATCH, R);"));
 
     // 6. Verified-dead bring-up code stays deleted; required anchors stay intact.
     for dead in [
