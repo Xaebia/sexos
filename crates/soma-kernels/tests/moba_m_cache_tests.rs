@@ -9,7 +9,7 @@ use soma_kernels::moba_m_cache::{
     should_use_rolling, RollingFootprint, RollingMemorCache, XnorBlockRouter, DEFAULT_HOT_CHUNKS,
     DEFAULT_XNOR_ROUTER_SEED, MIN_RECOMMENDED_ROLLING_CTX, MOBA_CHUNK_TOKENS,
 };
-use soma_kernels::{KernelError, TurboKvCodec, TurboKvMode};
+use soma_kernels::{KernelError, TurboKvMode};
 
 const MIB_F64: f64 = (1024 * 1024) as f64;
 
@@ -269,7 +269,12 @@ fn xnor_router_recall_and_speed_2048_chunks_128k() {
     );
 
     assert!(recall >= 0.90, "recall@4={:.2}% < 90%", recall * 100.0);
+    #[cfg(not(debug_assertions))]
     assert!(p50_us < 15.0, "XNOR router p50={p50_us:.2}us >= 15us");
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[LK-M17 XNOR 128K] debug build: skipping p50 < 15us latency gate (measured {p50_us:.2}us); run --release to enforce"
+    );
 }
 
 #[test]
@@ -444,8 +449,10 @@ fn rolling_cache_hit_miss_lru_eviction_roundtrip_and_nan_guards() {
     assert_eq!(cache.fetch_or_project_chunk(99, project).err(), Some(KernelError::InvalidParameter));
 }
 
+#[cfg(not(debug_assertions))]
 #[test]
 fn release_bench_32k_and_128k_hit_path_vs_full_tq3_scan() {
+    use soma_kernels::TurboKvCodec;
     const N_KV_HEADS: usize = 8;
     const HEAD_DIM: usize = 128;
     const HOT_TOKENS: usize = DEFAULT_HOT_CHUNKS * MOBA_CHUNK_TOKENS; // 256
