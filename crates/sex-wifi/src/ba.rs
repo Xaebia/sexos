@@ -39,8 +39,13 @@ pub const ADDBA_RESPONSE: u8 = 1;
 pub const DELBA: u8 = 2;
 pub const STATUS_SUCCESS: u16 = 0;
 pub const STATUS_REQUEST_DECLINED: u16 = 37;
-/// Our reorder window (the AP may ask for up to 256 on HE; 64 is iwx's).
-pub const WINDOW: usize = 64;
+/// Our reorder window (802.11ax HE 10-bit ADDBA buffer size supports up to 256;
+/// non-HE HT/VHT sessions remain capped at `HT_WINDOW`).
+pub const WINDOW: usize = 256;
+/// Maximum reorder window for legacy HT/VHT (802.11n/ac) sessions.
+pub const HT_WINDOW: usize = 64;
+const BITMAP_WORDS: usize = WINDOW / 64;
+const _: () = assert!(WINDOW.is_power_of_two() && WINDOW <= 4096 && WINDOW % 64 == 0);
 /// Receive block-ack sessions at once (one per TID; the firmware has 32 BAIDs).
 /// Four covers the four access categories; each costs a window of `Slots`.
 pub const SESSIONS: usize = 4;
@@ -92,6 +97,13 @@ pub fn parse_delba(frame: &[u8]) -> Option<(u8, bool)> {
 /// The window we answer with: the AP's (0 means "any"), at most ours.
 pub fn window_for(req: &AddbaRequest) -> u16 { if req.window == 0 { WINDOW as u16 } else { req.window.min(WINDOW as u16) } }
 
+/// Like `window_for`, capping non-HE (HT/VHT) sessions to `HT_WINDOW` (64)
+/// while letting Wi-Fi 6 HE sessions negotiate up to `WINDOW` (256).
+pub fn window_for_mode(req: &AddbaRequest, he: bool) -> u16 {
+    let cap = if he { WINDOW } else { HT_WINDOW } as u16;
+    if req.window == 0 { cap } else { req.window.min(cap) }
+}
+
 /// Reason code in our DELBA: unspecified, as mac80211 sends when the driver
 /// stops a receive session (`ieee80211_stop_rx_ba_session`).
 pub const REASON_UNSPECIFIED: u16 = 1;
@@ -115,6 +127,10 @@ pub fn delba(out: &mut [u8], bssid: &[u8; 6], me: &[u8; 6], seq: u16, tid: u8, r
 }
 
 /// The ADDBA response (no A-MSDU in A-MPDU, immediate policy, our window).
+/// Bit 0 (A-MSDU supported) stays 0 because `Slots` stores one `MAX_ETHERNET`
+/// frame per sequence number; advertising A-MSDU-in-A-MPDU would force out-of-
+/// order subframes past a held subframe 0 and trigger false CCMP replay drops.
+/// `link.rs` still transparently deaggregates any A-MSDU an AP sends anyway.
 pub fn addba_response(out: &mut [u8], bssid: &[u8; 6], me: &[u8; 6], seq: u16, req: &AddbaRequest, status: u16) -> usize {
     out[..2].copy_from_slice(&FC_ACTION.to_le_bytes());
     out[2..4].fill(0);
@@ -211,7 +227,7 @@ pub struct Session {
     pub baid: u8,
     pub window: u16,
     head: u16,
-    held: u64,
+    held: [u64; BITMAP_WORDS],
     valid: bool,
     /// Frames held now, passed straight through, released from the window, dropped.
     pub stored: u16,
@@ -228,16 +244,48 @@ pub struct Session {
 
 impl Session {
     pub fn new(tid: u8, baid: u8, ssn: u16, window: u16) -> Self {
-        Self { tid, baid, window: window.clamp(1, WINDOW as u16), head: ssn & 0xfff, held: 0, valid: false, stored: 0, passed: 0, released: 0, dropped: 0, consecutive_drops: 0 }
+        Self { tid, baid, window: window.clamp(1, WINDOW as u16), head: ssn & 0xfff, held: [0; BITMAP_WORDS], valid: false, stored: 0, passed: 0, released: 0, dropped: 0, consecutive_drops: 0 }
     }
     pub fn head(&self) -> u16 { self.head }
-    fn slot(&self, sn: u16) -> usize { (sn % self.window) as usize }
+    /// Ring slot for 12-bit sequence number `sn`. Because `WINDOW` is a power of
+    /// two dividing 4096, every SN in `[head, head + window) mod 4096` maps to a
+    /// distinct slot without wrap-around collisions even for non-power-of-two
+    /// negotiated windows.
+    #[inline]
+    fn slot(&self, sn: u16) -> usize { (sn as usize) & (WINDOW - 1) }
+    #[inline]
+    fn is_held(&self, slot: usize) -> bool { self.held[slot >> 6] & (1u64 << (slot & 63)) != 0 }
+    #[inline]
+    fn set_held(&mut self, slot: usize) { self.held[slot >> 6] |= 1u64 << (slot & 63); }
+    #[inline]
+    fn clear_held(&mut self, slot: usize) { self.held[slot >> 6] &= !(1u64 << (slot & 63)); }
+
+    /// If `reorder` carries a sequence number ahead of `[head, head + window)`
+    /// while older frames are held, returns the new head `(sn + 1 - window) & 0xfff`
+    /// that the caller should `release` up to before calling `frame`, keeping
+    /// strict in-order delivery and preventing slot aliasing on jumps.
+    #[inline]
+    pub fn window_shift_target(&self, reorder: u32, tid: u8) -> Option<u16> {
+        let baid = ((reorder >> REORDER_BAID_SHIFT) & 0x7f) as u8;
+        if baid == INVALID_BAID || baid != self.baid || tid != self.tid || !self.valid || self.stored == 0 {
+            return None;
+        }
+        if reorder & REORDER_OLD_SN != 0 { return None; }
+        let sn = ((reorder >> REORDER_SN_SHIFT) & 0xfff) as u16;
+        let dist = sn.wrapping_sub(self.head) & 0xfff;
+        if dist >= self.window && dist < 0x800 {
+            Some(sn.wrapping_add(1).wrapping_sub(self.window) & 0xfff)
+        } else {
+            None
+        }
+    }
 
     /// A unicast QoS data frame (or block-ack request, `bar`) with this
     /// descriptor `reorder` word, `tid`, and the firmware's duplicate bit.
     /// `amsdu`: for one subframe of an A-MSDU, its index and whether it is the
     /// last. Subframes share the sequence number; the head moves on the last one
     /// only (`iwl_mvm_reorder`).
+    #[inline]
     pub fn frame(&mut self, reorder: u32, tid: u8, duplicate: bool, bar: bool, amsdu: Option<(u8, bool)>) -> Verdict {
         let (index, last) = amsdu.unwrap_or((0, true));
         let baid = ((reorder >> REORDER_BAID_SHIFT) & 0x7f) as u8;
@@ -263,14 +311,40 @@ impl Session {
             self.passed += 1;
             return Verdict::Pass;
         }
-        // A later subframe of an A-MSDU whose first one already went up (or is
-        // held): up now, rather than lost (one slot holds one frame).
-        if index > 0 && (seq_lt(sn, self.head) || self.held & (1 << self.slot(sn)) != 0) { self.passed += 1; return Verdict::Pass; }
-        // Below the window: already released or given up on.
-        if seq_lt(sn, self.head) { self.dropped += 1; return Verdict::Drop; }
+        let dist = sn.wrapping_sub(self.head) & 0xfff;
+        // A later subframe of an A-MSDU whose first one already went up (strictly
+        // below `head`) or is held in-window: up now, rather than lost (one slot
+        // holds one frame). Guard `dist < self.window` so an out-of-window SN
+        // cannot alias a held slot, and exclude antipodal `dist == 0x800`.
+        if index > 0 && (dist > 0x800 || (dist < self.window && self.is_held(self.slot(sn)))) {
+            self.passed += 1;
+            return Verdict::Pass;
+        }
+        // Below the window or antipodal (`dist == 0x800`, IEEE 802.11-2020 §10.24.7.3):
+        // already released, given up on, or half a sequence space away.
+        if dist >= 0x800 { self.dropped += 1; return Verdict::Drop; }
+        // Ahead of `[head, head + window)`: shift the window forward so `sn`
+        // cannot alias an older held slot even if `frame` is called standalone.
+        if dist >= self.window {
+            let new_head = sn.wrapping_add(1).wrapping_sub(self.window) & 0xfff;
+            if self.stored == 0 {
+                self.head = new_head;
+            } else {
+                while seq_lt(self.head, new_head) {
+                    let s = self.slot(self.head);
+                    if self.is_held(s) {
+                        self.clear_held(s);
+                        self.stored -= 1;
+                        self.dropped += 1;
+                    }
+                    self.head = (self.head + 1) & 0xfff;
+                    if self.stored == 0 { self.head = new_head; break; }
+                }
+            }
+        }
         let slot = self.slot(sn);
-        if self.held & (1 << slot) != 0 { self.dropped += 1; return Verdict::Drop; }
-        self.held |= 1 << slot;
+        if self.is_held(slot) { self.dropped += 1; return Verdict::Drop; }
+        self.set_held(slot);
         self.stored += 1;
         Verdict::Hold(slot)
     }
@@ -280,13 +354,22 @@ impl Session {
 
     /// Releases held frames below `nssn`, in order, by slot.
     pub fn release(&mut self, nssn: u16, mut out: impl FnMut(usize)) {
+        let nssn = nssn & 0xfff;
+        if self.stored == 0 {
+            if seq_lt(self.head, nssn) { self.head = nssn; }
+            return;
+        }
         while seq_lt(self.head, nssn) {
             let slot = self.slot(self.head);
-            if self.held & (1 << slot) != 0 {
-                self.held &= !(1 << slot);
+            if self.is_held(slot) {
+                self.clear_held(slot);
                 self.stored -= 1;
                 self.released += 1;
                 out(slot);
+                if self.stored == 0 {
+                    self.head = nssn;
+                    return;
+                }
             }
             self.head = (self.head + 1) & 0xfff;
         }
@@ -298,7 +381,7 @@ impl Session {
         let mut last = self.head;
         let mut sn = self.head;
         for _ in 0..self.window {
-            if self.held & (1 << self.slot(sn)) != 0 { last = sn; }
+            if self.is_held(self.slot(sn)) { last = sn; }
             sn = (sn + 1) & 0xfff;
         }
         self.release((last + 1) & 0xfff, out);

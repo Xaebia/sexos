@@ -22,6 +22,18 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod exchange;
+pub mod wait_doorbell;
+
+pub use exchange::{
+    ExchangeDescriptor, ExchangeError, ExchangeHandle, ExchangePacket, ExchangePool, SlotState,
+    DEFAULT_EXCHANGE_SLOTS, DEFAULT_SLOT_STRIDE, EXCHANGE_PACKET_SQE_MAGIC,
+};
+pub use wait_doorbell::{
+    detect_wait_backend, detect_wait_backend_from_cpuid, probe_wait_backend_raw, DoorbellLine,
+    WaitBackend, WaitDoorbell, WaitOutcome, WaitPolicy, WaitTier,
+};
+
 use core::cell::UnsafeCell;
 use core::fmt;
 use core::marker::PhantomData;

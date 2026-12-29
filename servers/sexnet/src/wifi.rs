@@ -42,8 +42,12 @@ impl Pool {
 impl context::Dma for Pool {
     fn write(&mut self, offset: u64, bytes: &[u8]) {
         if !self.fits(offset, bytes.len() as u64) { return; }
-        // SAFETY: inside the pool (checked above), which this service maps alone.
-        unsafe { volatile_copy((self.base + offset) as *mut u8, bytes.as_ptr(), bytes.len()) }
+        // SAFETY: `offset..offset + bytes.len()` is bounds-checked inside the Wi-Fi DMA pool,
+        // mapped exclusively by sexnet as Write-Back cache-coherent RAM (`boot_memory.rs` `mmio=false`),
+        // and `bytes` is a disjoint non-DMA slice. The Release fence orders all payload/descriptor
+        // stores ahead of the subsequent MMIO doorbell write that hands ownership to the NIC.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), (self.base + offset) as *mut u8, bytes.len()) }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     }
     fn zero(&mut self, offset: u64, len: u64) {
         if !self.fits(offset, len) { return; }
@@ -55,22 +59,12 @@ impl context::DmaRead for Pool {
     fn read(&self, offset: u64, out: &mut [u8]) {
         if !self.fits(offset, out.len() as u64) { out.fill(0); return; }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
-        // SAFETY: as in `write`.
-        unsafe { volatile_copy(out.as_mut_ptr(), (self.base + offset) as *const u8, out.len()) }
+        // SAFETY: `offset..offset + out.len()` is bounds-checked inside the Wi-Fi DMA pool,
+        // mapped exclusively by sexnet as Write-Back cache-coherent RAM (`boot_memory.rs` `mmio=false`),
+        // and `out` is a disjoint non-DMA slice. The Acquire fence above orders the NIC's DMA
+        // descriptor/status read ahead of copying the received frame payload.
+        unsafe { core::ptr::copy_nonoverlapping((self.base + offset) as *const u8, out.as_mut_ptr(), out.len()) }
         crate::hw_trace::dma(offset, out);
-    }
-}
-/// Copies `n` bytes with volatile accesses, eight at a time where both sides allow:
-/// the pool may be mapped uncached, where each access is a bus transaction, and
-/// byte-wise copies made a received frame cost thousands of them.
-unsafe fn volatile_copy(dst: *mut u8, src: *const u8, n: usize) {
-    let mut i = 0;
-    unsafe {
-        if (dst as usize) % 8 == (src as usize) % 8 {
-            while i < n && (src as usize + i) % 8 != 0 { dst.add(i).write_volatile(src.add(i).read_volatile()); i += 1; }
-            while i + 8 <= n { (dst.add(i) as *mut u64).write_volatile((src.add(i) as *const u64).read_volatile()); i += 8; }
-        }
-        while i < n { dst.add(i).write_volatile(src.add(i).read_volatile()); i += 1; }
     }
 }
 
@@ -367,8 +361,10 @@ impl Wifi {
         };
         sex_pdx::serial_record!("[wifi.prepared] pool={} used={} rx_pages={} bus={:#x}",
             dma.length, bringup.layout.end, context::RX_BUFFERS, bus);
-        Some(Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
-            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE, irq_msix: false })
+        let w = Wifi { mmio, trace_next: false, device: identity.product, sub_device, pool, bringup, last: csr::Step::Ready, file, pnvm, hw_rev, rf_id, init: None, last_init: None, scan: None, scans: 0, enabled: true, join: None, joined_ssid: [0; 32], joined_ssid_len: 0, joined_bss: None, joined_rssi: 0, joined_channel: 0, joined_security: 0, dhcp_ip: None, assoc: None, rsna: None, password: [0; ws::PASSWORD_MAX], password_len: 0, link: None, rx: RxQueue::EMPTY, finished: false,
+            saved: None, restart_at: None, want_join: false, attempts: 0, restarts: 0, settle_until: 0, why: Why::NONE, irq_msix: false };
+        w.publish_state();
+        Some(w)
     }
 
     /// True while the chip is busy (starting, scanning, joining) or recovering.
@@ -376,7 +372,18 @@ impl Wifi {
         self.enabled && (!self.finished || self.restart_at.is_some() || self.link.as_ref().is_some_and(|l| !l.up()))
     }
 
+    /// Publishes the current `wifi_status::STATE` word for lock-free gate reads.
+    #[inline]
+    fn publish_state(&self) {
+        crate::gate_state::publish_wifi_state(self.state().word());
+    }
+
     pub fn advance(&mut self, now_ticks: u64) {
+        self.advance_step(now_ticks);
+        self.publish_state();
+    }
+
+    fn advance_step(&mut self, now_ticks: u64) {
         if !self.enabled { return; }
         if let Some(down) = self.link.as_ref().and_then(|l| l.down) { self.link_lost(down, now_ticks); }
         if let Some(at) = self.restart_at {
@@ -1070,6 +1077,7 @@ impl Wifi {
         if !up {
             sex_pdx::serial_record!("[wifi.link.down] reason={:?} sent={} received={} dropped={} overflow={}", l.down, l.sent, l.received, l.dropped, q.overflow);
             *q = RxQueue::EMPTY;
+            self.publish_state();
             return false;
         }
         if (l.tx_ok, l.tx_failed) != answered {
@@ -1261,8 +1269,8 @@ pub fn request(wifi: Option<&mut Wifi>, caller: u32, action: u64, a: u64, b: u64
             if spindle { w.log_link_now(); }
             w.state().word()
         }
-        (ws::SCAN, Some(w)) if caller != 6 => { w.rescan(now_ticks); w.state().word() }
-        (ws::RADIO, Some(w)) if caller != 6 => { w.set_enabled(a != 0, now_ticks); w.state().word() }
+        (ws::SCAN, Some(w)) if caller != 6 => { w.rescan(now_ticks); w.publish_state(); w.state().word() }
+        (ws::RADIO, Some(w)) if caller != 6 => { w.set_enabled(a != 0, now_ticks); w.publish_state(); w.state().word() }
         (ws::NETWORK, Some(w)) => w.network(a, b),
         (ws::ACTIVE, Some(w)) => match a {
             ws::ACTIVE_INFO => w.active_info(),
@@ -1273,9 +1281,10 @@ pub fn request(wifi: Option<&mut Wifi>, caller: u32, action: u64, a: u64, b: u64
         (ws::JOIN, Some(w)) if caller != 6 => {
             if w.needs_password(a) { return ws::NEEDS_PASSWORD; }
             w.request_join(a, now_ticks);
+            w.publish_state();
             w.state().word()
         }
-        (ws::LEAVE, Some(w)) if caller != 6 => { w.leave(now_ticks); w.state().word() }
+        (ws::LEAVE, Some(w)) if caller != 6 => { w.leave(now_ticks); w.publish_state(); w.state().word() }
         (ws::TUNE, Some(w)) if spindle => { w.tune(a, b != 0); w.state().word() }
         (ws::WHY, Some(w)) => w.why_part(a),
         (ws::PASSWORD, Some(w)) if caller != 6 => if w.password_part(a, b) { w.state().word() } else { ws::REFUSED },

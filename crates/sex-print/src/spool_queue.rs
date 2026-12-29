@@ -75,6 +75,11 @@ impl ColorMode {
     }
 }
 
+pub const MAX_PAGE_NUMBER: u32 = 100_000;
+pub const MAX_PAGE_RANGES: usize = 256;
+pub const MAX_EXPANDED_PAGES: usize = 10_000;
+pub const DEFAULT_MAX_AUDIT: usize = 4096;
+
 /// Inclusive 1-based page range (`start..=end`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PageRange {
@@ -84,7 +89,7 @@ pub struct PageRange {
 
 impl PageRange {
     pub fn new(start: u32, end: u32) -> Result<Self, SpoolError> {
-        if start == 0 || end == 0 || start > end {
+        if start == 0 || end == 0 || start > end || end > MAX_PAGE_NUMBER {
             return Err(SpoolError::InvalidPageRange);
         }
         Ok(Self { start, end })
@@ -95,10 +100,18 @@ impl PageRange {
     }
 }
 
+fn parse_strict_page(tok: &str) -> Result<u32, SpoolError> {
+    if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SpoolError::InvalidPageRange);
+    }
+    tok.parse::<u32>().map_err(|_| SpoolError::InvalidPageRange)
+}
+
 /// Parse a page-range specification such as `"1-3,5,8-10"` into inclusive 1-based ranges.
 ///
 /// Rejects empty strings, empty tokens (`"1,,2"`), zero pages, reversed ranges (`"5-3"`),
-/// and non-numeric tokens.
+/// non-numeric tokens, excessive range counts, pages above [`MAX_PAGE_NUMBER`], and specs
+/// whose total span exceeds [`MAX_EXPANDED_PAGES`].
 pub fn parse_page_ranges(spec: &str) -> Result<Vec<PageRange>, SpoolError> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
@@ -106,53 +119,83 @@ pub fn parse_page_ranges(spec: &str) -> Result<Vec<PageRange>, SpoolError> {
     }
 
     let mut out = Vec::new();
+    let mut total_span: u64 = 0;
     for part in trimmed.split(',') {
+        if out.len() >= MAX_PAGE_RANGES {
+            return Err(SpoolError::InvalidPageRange);
+        }
         let tok = part.trim();
         if tok.is_empty() {
             return Err(SpoolError::InvalidPageRange);
         }
-        if let Some((lhs, rhs)) = tok.split_once('-') {
+        let range = if let Some((lhs, rhs)) = tok.split_once('-') {
             // Reject multiple hyphens like "1-2-3".
             if rhs.contains('-') {
                 return Err(SpoolError::InvalidPageRange);
             }
-            let start = lhs
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| SpoolError::InvalidPageRange)?;
-            let end = rhs
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| SpoolError::InvalidPageRange)?;
-            out.push(PageRange::new(start, end)?);
+            let start = parse_strict_page(lhs.trim())?;
+            let end = parse_strict_page(rhs.trim())?;
+            PageRange::new(start, end)?
         } else {
-            let page = tok
-                .parse::<u32>()
-                .map_err(|_| SpoolError::InvalidPageRange)?;
-            out.push(PageRange::new(page, page)?);
+            let page = parse_strict_page(tok)?;
+            PageRange::new(page, page)?
+        };
+        let span = (range.end as u64 - range.start as u64) + 1;
+        total_span = total_span.saturating_add(span);
+        if total_span > MAX_EXPANDED_PAGES as u64 {
+            return Err(SpoolError::InvalidPageRange);
         }
+        out.push(range);
     }
 
     Ok(out)
 }
 
 /// Expand page ranges into a sorted, deduplicated list of 1-based page numbers,
-/// optionally clamped to `max_pages`.
+/// optionally clamped to `max_pages` and hard-capped at [`MAX_EXPANDED_PAGES`].
 pub fn expand_page_ranges(ranges: &[PageRange], max_pages: Option<u32>) -> Vec<u32> {
-    let mut pages = Vec::new();
+    let mut intervals: Vec<(u32, u32)> = Vec::new();
     for r in ranges {
+        if r.start == 0 {
+            continue;
+        }
         let upper = match max_pages {
             Some(limit) => r.end.min(limit),
             None => r.end,
         };
         if r.start <= upper {
-            for p in r.start..=upper {
-                pages.push(p);
-            }
+            intervals.push((r.start, upper));
         }
     }
-    pages.sort_unstable();
-    pages.dedup();
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (s, e) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1.saturating_add(1) {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+
+    let mut pages = Vec::new();
+    for (s, e) in merged {
+        let mut p = s;
+        loop {
+            if pages.len() >= MAX_EXPANDED_PAGES {
+                return pages;
+            }
+            pages.push(p);
+            if p == e {
+                break;
+            }
+            p += 1;
+        }
+    }
     pages
 }
 
@@ -376,6 +419,7 @@ pub struct PrintSpooler {
     retry_policy: RetryPolicy,
     next_job_id: u64,
     max_history: usize,
+    max_audit: usize,
 }
 
 impl Default for PrintSpooler {
@@ -393,6 +437,7 @@ impl PrintSpooler {
             retry_policy,
             next_job_id: 1,
             max_history: 256,
+            max_audit: DEFAULT_MAX_AUDIT,
         }
     }
 
@@ -421,6 +466,14 @@ impl PrintSpooler {
         if !(1..=100).contains(&priority) {
             return Err(SpoolError::InvalidPriority(priority));
         }
+        if let Some(ranges) = &options.page_ranges {
+            if ranges.is_empty() || ranges.len() > MAX_PAGE_RANGES {
+                return Err(SpoolError::InvalidPageRange);
+            }
+            for r in ranges {
+                PageRange::new(r.start, r.end)?;
+            }
+        }
 
         let id = self.next_job_id;
         self.next_job_id = self.next_job_id.saturating_add(1);
@@ -441,7 +494,7 @@ impl PrintSpooler {
         };
 
         self.active.push(job);
-        self.audit.push(AuditEntry {
+        self.push_audit(AuditEntry {
             job_id: id,
             timestamp_ms: now_ms,
             from_state: None,
@@ -469,7 +522,7 @@ impl PrintSpooler {
         let id = job.id;
         let attempt = job.attempts;
 
-        self.audit.push(AuditEntry {
+        self.push_audit(AuditEntry {
             job_id: id,
             timestamp_ms: now_ms,
             from_state: Some(prev),
@@ -492,7 +545,7 @@ impl PrintSpooler {
         }
         job.state = JobState::Held;
         job.updated_at_ms = now_ms;
-        self.audit.push(AuditEntry {
+        self.push_audit(AuditEntry {
             job_id,
             timestamp_ms: now_ms,
             from_state: Some(JobState::Pending),
@@ -514,7 +567,7 @@ impl PrintSpooler {
         }
         job.state = JobState::Pending;
         job.updated_at_ms = now_ms;
-        self.audit.push(AuditEntry {
+        self.push_audit(AuditEntry {
             job_id,
             timestamp_ms: now_ms,
             from_state: Some(JobState::Held),
@@ -540,7 +593,7 @@ impl PrintSpooler {
         job.last_error = None;
         self.push_history(job);
 
-        self.audit.push(AuditEntry {
+        self.push_audit(AuditEntry {
             job_id,
             timestamp_ms: now_ms,
             from_state: Some(JobState::Processing),
@@ -573,7 +626,10 @@ impl PrintSpooler {
         let reason = failure.reason().to_string();
         let retry_number = self.active[idx].attempts;
 
-        if failure.is_transient() && retry_number <= self.retry_policy.max_retries {
+        if failure.is_transient()
+            && retry_number < u32::MAX
+            && retry_number <= self.retry_policy.max_retries
+        {
             let delay_ms = self.retry_policy.backoff_ms(retry_number);
             let job = &mut self.active[idx];
             job.state = JobState::Pending;
@@ -581,7 +637,7 @@ impl PrintSpooler {
             job.next_retry_at_ms = now_ms.saturating_add(delay_ms);
             job.last_error = Some(reason.clone());
 
-            self.audit.push(AuditEntry {
+            self.push_audit(AuditEntry {
                 job_id,
                 timestamp_ms: now_ms,
                 from_state: Some(JobState::Processing),
@@ -600,7 +656,7 @@ impl PrintSpooler {
             job.last_error = Some(reason.clone());
             self.push_history(job);
 
-            self.audit.push(AuditEntry {
+            self.push_audit(AuditEntry {
                 job_id,
                 timestamp_ms: now_ms,
                 from_state: Some(JobState::Processing),
@@ -627,7 +683,7 @@ impl PrintSpooler {
             job.last_error = Some(reason_str.clone());
             self.push_history(job);
 
-            self.audit.push(AuditEntry {
+            self.push_audit(AuditEntry {
                 job_id,
                 timestamp_ms: now_ms,
                 from_state: Some(prev),
@@ -722,10 +778,20 @@ impl PrintSpooler {
         if self.max_history == 0 {
             return;
         }
-        if self.history.len() >= self.max_history {
+        while self.history.len() >= self.max_history {
             self.history.remove(0);
         }
         self.history.push(job);
+    }
+
+    fn push_audit(&mut self, entry: AuditEntry) {
+        if self.max_audit == 0 {
+            return;
+        }
+        while self.audit.len() >= self.max_audit {
+            self.audit.remove(0);
+        }
+        self.audit.push(entry);
     }
 }
 

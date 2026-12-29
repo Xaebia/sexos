@@ -29,17 +29,27 @@ static VIEWS: Mutex<[View; COUNT]> = Mutex::new([const { View { copies: Vec::new
 static ROOT: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static PCID: AtomicBool = AtomicBool::new(false);
 static INVPCID: AtomicBool = AtomicBool::new(false);
-/// Per local APIC id: the views that core must flush when it next enters them.
-static STALE: [AtomicU64; CORES] = [const { AtomicU64::new(!0) }; CORES];
-/// Per local APIC id: the views that core has entered (it may cache their translations).
-static ENTERED: [AtomicU64; CORES] = [const { AtomicU64::new(0) }; CORES];
-/// Per view: upgrade epoch (`open` only) and bitmask of cores currently running that view.
+/// Per view: upgrade epoch (`open` only) and cache-line-isolated bitmask of active cores.
 static VIEW_EPOCH: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
-static VIEW_ACTIVE_CORES: [[AtomicU64; ACTIVE_WORDS]; COUNT] = [const { [const { AtomicU64::new(0) }; ACTIVE_WORDS] }; COUNT];
-static LOCAL_EPOCH: [[AtomicU64; COUNT]; CORES] = [const { [const { AtomicU64::new(0) }; COUNT] }; CORES];
-static ACTIVE_VIEW: [AtomicU8; CORES] = [const { AtomicU8::new(u8::MAX) }; CORES];
-static SWITCHES: AtomicU64 = AtomicU64::new(0);
-static FLUSHED: AtomicU64 = AtomicU64::new(0);
+#[repr(align(64))]
+struct ActiveMask([AtomicU64; ACTIVE_WORDS]);
+static VIEW_ACTIVE_CORES: [ActiveMask; COUNT] = [const { ActiveMask([const { AtomicU64::new(0) }; ACTIVE_WORDS]) }; COUNT];
+/// Per local APIC id, cache-line-isolated (`n`: `[switches, flushed]`).
+#[repr(C, align(64))]
+struct CoreState {
+    active: AtomicU8,
+    stale: AtomicU64,
+    entered: AtomicU64,
+    n: [AtomicU64; 2],
+    epoch: [AtomicU64; COUNT],
+}
+static CORE: [CoreState; CORES] = [const { CoreState {
+    active: AtomicU8::new(u8::MAX),
+    stale: AtomicU64::new(!0),
+    entered: AtomicU64::new(1),
+    n: [const { AtomicU64::new(0) }; 2],
+    epoch: [const { AtomicU64::new(0) }; COUNT],
+} }; CORES];
 
 struct Hw(u64);
 impl Tables for Hw {
@@ -77,7 +87,7 @@ pub fn init() {
     for (v, slot) in ROOT.iter().enumerate().skip(1) {
         let copy = t.copy(root).expect("VIEWS_ROOT_COPY");
         slot.store(copy, L);
-        VIEWS.lock()[v].copies.push((root, copy, 3, 0));
+        crate::smp::tlb_spin_lock(&VIEWS)[v].copies.push((root, copy, 3, 0));
     }
     ROOT[0].store(root, L);
     let pcid = core::arch::x86_64::__cpuid(1).ecx & (1 << 17) != 0;
@@ -94,7 +104,7 @@ pub fn init() {
 pub fn open(view: usize, va: u64) -> bool {
     assert!(view != 0 && view < COUNT, "VIEWS_INDEX");
     let span = va & !(rules::SPAN - 1);
-    let mut views = VIEWS.lock();
+    let mut views = crate::smp::tlb_spin_lock(&VIEWS);
     let entry = &mut views[view];
     let mut made = Vec::new();
     let closed = rules::open(&mut hw(), root_table(), ROOT[view].load(A), span, &mut |l, c, p| made.push((c, p, l, span))).expect("VIEWS_SPAN_UNMAPPED");
@@ -114,15 +124,15 @@ pub fn flush_open(view: usize) {
     assert!(view != 0 && view < COUNT, "VIEWS_INDEX");
     let (ep, me) = (VIEW_EPOCH[view].fetch_add(1, SC).wrapping_add(1), core_id());
     let mask = |w: usize| if w == me / 64 { !(1u64 << (me & 63)) } else { !0 };
-    if (0..ACTIVE_WORDS).any(|w| VIEW_ACTIVE_CORES[view][w].load(SC) & mask(w) != 0) { flush_everywhere(); return; }
+    if (0..ACTIVE_WORDS).any(|w| VIEW_ACTIVE_CORES[view].0[w].load(SC) & mask(w) != 0) { flush_everywhere(); return; }
     x86_64::instructions::interrupts::without_interrupts(|| {
-        if ACTIVE_VIEW[me].load(R) as usize == view { unsafe { set_cr3(cr3() & !rules::NOFLUSH); } LOCAL_EPOCH[me][view].store(ep, R); }
+        if CORE[me].active.load(R) as usize == view { unsafe { set_cr3(cr3() & !rules::NOFLUSH); } CORE[me].epoch[view].store(ep, R); }
     });
 }
 
 /// The protection view currently active on this core (0 for canonical / before views).
 pub fn active_view() -> u32 {
-    let v = if ROOT[0].load(R) == 0 { COUNT } else { ACTIVE_VIEW[core_id()].load(R) as usize };
+    let v = if ROOT[0].load(R) == 0 { COUNT } else { CORE[core_id()].active.load(R) as usize };
     if v < COUNT { v as u32 } else { 0 }
 }
 
@@ -134,7 +144,7 @@ pub fn close(owner: usize, va: u64) {
     let before = t.read(table, i);
     if before & USER == 0 { return; }
     t.write(table, i, before & !USER);
-    let views = VIEWS.lock();
+    let views = crate::smp::tlb_spin_lock(&VIEWS);
     for (_, view) in views.iter().enumerate().filter(|(v, _)| *v != owner) {
         for &(_, p, _, _) in view.copies.iter().filter(|copy| copy.0 == table) { t.write(p, i, t.read(p, i) & !USER); }
     }
@@ -149,7 +159,7 @@ pub fn mirror(table: u64, index: usize) {
     if ROOT[0].load(A) == 0 { return; }
     let mut t = hw();
     let c = t.read(table, index);
-    for view in VIEWS.lock().iter() {
+    for view in crate::smp::tlb_spin_lock(&VIEWS).iter() {
         for &(_, p, _, _) in view.copies.iter().filter(|copy| copy.0 == table) {
             t.write(p, index, rules::merged(c, t.read(p, index)));
         }
@@ -161,7 +171,7 @@ pub fn mirror(table: u64, index: usize) {
 pub fn mapped(va: u64, bytes: u64) {
     if ROOT[0].load(A) == 0 { return; }
     let (mut t, end) = (hw(), va.saturating_add(bytes));
-    for view in VIEWS.lock().iter() {
+    for view in crate::smp::tlb_spin_lock(&VIEWS).iter() {
         for &(c, p, level, base) in &view.copies {
             for i in rules::reaching(level, base, va, end) { t.write(p, i, rules::merged(t.read(c, i), t.read(p, i))); }
         }
@@ -171,7 +181,7 @@ pub fn mapped(va: u64, bytes: u64) {
 /// Every private table takes what the canonical ones gained since it was copied.
 pub fn resync() {
     let mut t = hw();
-    for view in VIEWS.lock().iter() {
+    for view in crate::smp::tlb_spin_lock(&VIEWS).iter() {
         for &(c, p, _, _) in &view.copies {
             for i in 0..512 { t.write(p, i, rules::merged(t.read(c, i), t.read(p, i))); }
         }
@@ -185,31 +195,50 @@ pub fn enter(view: usize) {
     if root == 0 { return; }
     x86_64::instructions::interrupts::without_interrupts(|| {
         let core = core_id();
-        let cur = ACTIVE_VIEW[core].load(R) as usize;
+        let st = &CORE[core];
+        let cur = st.active.load(R) as usize;
         if cur != view {
             let bit = 1u64 << (core & 63);
-            if cur < COUNT { VIEW_ACTIVE_CORES[cur][core / 64].fetch_and(!bit, L); }
-            VIEW_ACTIVE_CORES[view][core / 64].fetch_or(bit, SC);
-            ACTIVE_VIEW[core].store(view as u8, R);
+            if cur < COUNT { VIEW_ACTIVE_CORES[cur].0[core / 64].fetch_and(!bit, L); }
+            VIEW_ACTIVE_CORES[view].0[core / 64].fetch_or(bit, SC);
+            st.active.store(view as u8, R);
         }
         let ep = VIEW_EPOCH[view].load(SC);
-        let epoch_stale = LOCAL_EPOCH[core][view].load(R) != ep;
-        let (now, pcid) = (cr3(), PCID.load(R));
-        if now == rules::cr3(root, view, pcid, true) && !epoch_stale { return; }
+        let epoch_stale = st.epoch[view].load(R) != ep;
+        // Fast path: once this core's active view matches `view` (or on initial boot entry
+        // to view 0, where CR3 is already `ROOT[0]`) and its epoch is current, CR3 already
+        // holds `rules::cr3(root, view, pcid, true)` — no other kernel path switches CR3
+        // to a different root/PCID, and `invalidate` flushes the active PCID in place.
+        if !epoch_stale && (cur == view || (cur >= COUNT && view == 0)) { return; }
+        let pcid = PCID.load(R);
         if pcid && !tagged() {
             use x86_64::registers::control::{Cr4, Cr4Flags};
-            assert_eq!(now, ROOT[0].load(R), "VIEWS_PCID_ENABLE_ROOT");
+            assert_eq!(cr3(), ROOT[0].load(R), "VIEWS_PCID_ENABLE_ROOT");
             unsafe { Cr4::update(|f| f.insert(Cr4Flags::PCID)); }
-            STALE[core].store(!1, L);
+            st.stale.store(!1, L);
         }
         let vbit = 1u64 << view;
-        let stale = (STALE[core].fetch_and(!vbit, AR) & vbit != 0) || epoch_stale;
+        let stale = (st.stale.fetch_and(!vbit, AR) & vbit != 0) || epoch_stale;
         unsafe { set_cr3(rules::cr3(root, view, pcid, stale)); }
-        LOCAL_EPOCH[core][view].store(ep, R);
-        if ENTERED[core].fetch_or(vbit, R) & vbit == 0 { crate::serial_println!("[views.first] view={} core={}", view, core); }
-        let n = SWITCHES.fetch_add(1, R) + 1;
-        let fl = FLUSHED.fetch_add((stale || !pcid) as u64, R) + (stale || !pcid) as u64;
+        st.epoch[view].store(ep, R);
+        if st.entered.fetch_or(vbit, L) & vbit == 0 { crate::serial_println!("[views.first] view={} core={}", view, core); }
+        let n = st.n[0].fetch_add(1, R).wrapping_add(1);
+        let fl = st.n[1].fetch_add((stale || !pcid) as u64, R).wrapping_add((stale || !pcid) as u64);
         if n.is_power_of_two() { crate::serial_println!("[views.switch] switches={} flushed={} view={} core={} pcid={}", n, fl, view, core, pcid as u8); }
+    });
+}
+
+/// Reset this core's view bookkeeping after ACPI S3 wake (trampoline loaded `ROOT[0]`
+/// with `CR4.PCID = 0`), forcing the next `enter(view)` to reload `CR3` and re-enable PCID.
+pub fn s3_reset_core() {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let core = core_id();
+        let st = &CORE[core];
+        let old = st.active.swap(u8::MAX, R) as usize;
+        if old < COUNT { VIEW_ACTIVE_CORES[old].0[core / 64].fetch_and(!(1u64 << (core & 63)), L); }
+        st.stale.store(!0, L);
+        st.entered.store(1, L);
+        for slot in &st.epoch { slot.store(0, R); }
     });
 }
 
@@ -233,9 +262,9 @@ pub fn invalidate(va: u64) {
         x86_64::instructions::tlb::flush(x86_64::VirtAddr::new(va));
     }
     if !tags { return; }
-    let (current, core) = ((cr3() & 0xFFF) as usize, core_id());
+    let (current, st) = ((cr3() & 0xFFF) as usize, &CORE[core_id()]);
     if precise {
-        let mut others = rules::invpcid_views(ENTERED[core].load(A), current);
+        let mut others = rules::invpcid_views(st.entered.load(A), current);
         while others != 0 {
             let v = others.trailing_zeros() as u64;
             others &= others - 1;
@@ -243,7 +272,9 @@ pub fn invalidate(va: u64) {
         }
         return;
     }
-    STALE[core].fetch_or(rules::stale_after_invalidate(current), AR);
+    st.stale.fetch_or(rules::stale_after_invalidate(current), AR);
 }
 
-pub fn census() -> (u64, u64) { (SWITCHES.load(R), FLUSHED.load(R)) }
+pub fn census() -> (u64, u64) {
+    CORE.iter().fold((0u64, 0u64), |a, c| (a.0.wrapping_add(c.n[0].load(R)), a.1.wrapping_add(c.n[1].load(R))))
+}

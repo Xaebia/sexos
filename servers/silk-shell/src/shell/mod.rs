@@ -30,6 +30,7 @@ mod click;
 mod late_input;
 mod pointer;
 mod input;
+mod bell_net_gate;
 mod tray;
 mod capture;
 mod notifications;

@@ -226,6 +226,7 @@ pub fn teardown_pd(pd: u32, status: u64) -> usize {
         }
     }
     OBJECTS.end_incarnation(pd);
+    crate::gate::revoke_pd(pd);
     woken
 }
 

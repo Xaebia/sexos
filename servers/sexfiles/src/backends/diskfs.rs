@@ -261,6 +261,31 @@ pub struct DiskFs;
 static DISKFS_STATE: RwLock<DiskFsState> = RwLock::new(ZERO_STATE);
 static NEXT_OBJECT_ID: AtomicU64 = AtomicU64::new(1);
 
+// Compile-time proof that the frozen block-opcode constants mirrored inside
+// `diskfs_block_call` (which host tests extract standalone) match both
+// `sex_pdx` and `crate::held_window`.
+const _: () = {
+    use crate::held_window as hw;
+    assert!(BLOCK_READ == hw::OP_READ);
+    assert!(BLOCK_WRITE == hw::OP_WRITE);
+    assert!(BLOCK_SYNC == hw::OP_SYNC);
+    assert!(sex_pdx::BLOCK_CAPACITY == hw::OP_CAPACITY);
+    assert!(sex_pdx::BLOCK_RAW_READ == hw::OP_RAW_READ);
+    assert!(sex_pdx::BLOCK_RAW_WRITE == hw::OP_RAW_WRITE);
+    assert!(sex_pdx::BLOCK_LAYOUT == hw::OP_LAYOUT);
+    assert!(BLOCK_SHUTDOWN == hw::OP_SHUTDOWN);
+    assert!(sex_pdx::BLOCK_READ_DEVICE == hw::OP_READ_DEVICE);
+    assert!(sex_pdx::fs::BLOCK_READ_DEVICE_RUNS == hw::OP_READ_DEVICE_RUNS);
+    assert!(sex_pdx::BLOCK_SD_STATUS == hw::OP_SD_STATUS);
+    assert!(sex_pdx::BLOCK_SD_READ == hw::OP_SD_READ);
+    assert!(sex_pdx::BLOCK_SD_WRITE == hw::OP_SD_WRITE);
+    assert!(sex_pdx::BLOCK_SD_SYNC == hw::OP_SD_SYNC);
+    assert!(sex_pdx::BLOCK_SD_EJECT == hw::OP_SD_EJECT);
+    assert!(sex_pdx::fs::BLOCK_SECOND == hw::OP_SECOND);
+    assert!(sex_pdx::fs::BLOCK_SECOND_READ == hw::OP_SECOND_READ);
+    assert!(sex_pdx::fs::BLOCK_SECOND_READ_RUNS == hw::OP_SECOND_READ_RUNS);
+};
+
 impl DiskFs {
     #[allow(dead_code)]
     pub const fn new() -> Self {
@@ -275,6 +300,21 @@ impl DiskFs {
     /// Proof markers emitted: call, reply — validated via serial_println trace.
     #[allow(dead_code)]
     pub fn diskfs_block_call(opcode: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 {
+        // Production PKU call gate fast path (SYS_GATE syscall 111, export 2):
+        // BLOCK_CAPACITY and BLOCK_LAYOUT are read-only metadata queries that do not
+        // touch SLOT_BLOCK_BUFFER, so reading SexDrive's lock-free atomic snapshot
+        // skips the Ring-0 pdx_call_recv round-trip (~54-173 TSC cycles vs ~2,075 ns)
+        // and preserves any read-ahead data held in the block buffer. Falls back
+        // transparently to pdx_call_recv when unavailable, still booting, or on sentinel.
+        if (opcode == sex_pdx::BLOCK_CAPACITY || opcode == sex_pdx::BLOCK_LAYOUT)
+            && arg0 == 0
+            && arg1 == 0
+            && arg2 == 0
+        {
+            if let Some(reply_val) = crate::gate_meta::try_query(opcode) {
+                return reply_val;
+            }
+        }
         if hot_log() { serial_println!("[sexfiles.ap24.provenance] head=COMPILE_TIME_UNKNOWN dirty=0 note=clean_diag"); }
         if opcode == BLOCK_READ || opcode == BLOCK_WRITE {
             let op = if opcode == BLOCK_READ { "READ" } else { "WRITE" };
@@ -298,14 +338,38 @@ impl DiskFs {
         // send again: a read reads the same sectors, a write writes the same bytes from
         // the same buffer, a flush flushes.
         // The device writes a read's bytes, and a write's bytes were put, at the start
-        // of the block buffer; file data kept further on stays good. A write over the
-        // kept sectors, or any other command, drops it.
+        // of the block buffer; file data kept further on stays good. Query/control
+        // commands that never map `SLOT_BLOCK_BUFFER` leave held data intact; writes
+        // overlapping kept primary-disk sectors, raw writes, shutdown, or unknown
+        // commands drop it.
+        const OP_CAPACITY: u64 = 4;
+        const OP_RAW_READ: u64 = 5;
+        const OP_LAYOUT: u64 = 7;
+        const OP_SD_STATUS: u64 = 11;
+        const OP_SD_READ: u64 = 12;
+        const OP_SD_WRITE: u64 = 13;
+        const OP_SD_SYNC: u64 = 14;
+        const OP_SD_EJECT: u64 = 15;
         match opcode {
-            BLOCK_READ => crate::fs_service::held::clobbered(arg1),
-            BLOCK_WRITE => { crate::fs_service::held::clobbered(arg1); crate::fs_service::held::written(arg0, arg1); }
-            BLOCK_SYNC | sex_pdx::BLOCK_READ_DEVICE => {}
+            BLOCK_READ | OP_RAW_READ | OP_SD_READ | OP_SD_WRITE | sex_pdx::fs::BLOCK_SECOND_READ => {
+                crate::fs_service::held::clobbered(arg1);
+            }
+            BLOCK_WRITE => {
+                crate::fs_service::held::clobbered(arg1);
+                crate::fs_service::held::written(arg0, arg1);
+            }
+            BLOCK_SYNC
+            | OP_CAPACITY
+            | OP_LAYOUT
+            | sex_pdx::BLOCK_READ_DEVICE
+            | OP_SD_STATUS
+            | OP_SD_SYNC
+            | OP_SD_EJECT
+            | sex_pdx::fs::BLOCK_SECOND => {}
             // The run list is written over the buffer's start.
-            sex_pdx::fs::BLOCK_READ_DEVICE_RUNS => crate::fs_service::held::clobbered(arg0 * 16),
+            sex_pdx::fs::BLOCK_READ_DEVICE_RUNS | sex_pdx::fs::BLOCK_SECOND_READ_RUNS => {
+                crate::fs_service::held::clobbered(arg0.saturating_mul(16));
+            }
             _ => crate::fs_service::held::drop_all(),
         }
         let began = sex_pdx::get_ticks();

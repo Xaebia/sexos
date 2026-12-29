@@ -48,21 +48,33 @@ pub struct Scan { pub entries: Vec<Entry>, pub next: usize }
 /// Windows file-name pattern match (`*` and `?`), without case. `<`, `>` and `"`, the
 /// DOS wildcards the Win32 layer may send, mean `*`, `?` and `.`.
 pub fn matches(pattern: &str, name: &str) -> bool {
-    fn go(p: &[char], n: &[char]) -> bool {
-        match p.split_first() {
-            None => n.is_empty(),
-            Some((&'*', rest)) | Some((&'<', rest)) => (0..=n.len()).any(|i| go(rest, &n[i..])),
-            Some((&'?', rest)) | Some((&'>', rest)) => !n.is_empty() && go(rest, &n[1..]),
-            Some((&c, rest)) => {
-                let c = if c == '"' { '.' } else { c };
-                n.first().is_some_and(|&x| x.to_ascii_lowercase() == c.to_ascii_lowercase()) && go(rest, &n[1..])
-            }
-        }
-    }
-    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
     // `*.*` matches names without a dot too, as it always has on Windows.
     if pattern == "*.*" { return true; }
-    go(&p, &n)
+    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ni = 0usize;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == '*' || p[pi] == '<') {
+            star_pi = Some(pi);
+            star_ni = ni;
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == '>' || {
+            let c = if p[pi] == '"' { '.' } else { p[pi] };
+            n[ni].to_ascii_lowercase() == c.to_ascii_lowercase()
+        }) {
+            pi += 1;
+            ni += 1;
+        } else if let Some(sp) = star_pi {
+            star_ni += 1;
+            ni = star_ni;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && (p[pi] == '*' || p[pi] == '<') { pi += 1; }
+    pi == p.len()
 }
 
 impl nt::NtState {

@@ -46,7 +46,14 @@ REMOTE = os.environ.get('X17_TRAIN_REMOTE', 'origin')
 REPO = os.environ.get('X17_TRAIN_REPO') or os.environ.get('GITHUB_REPOSITORY') or 'Xaebia/sexos'
 MERGED_DAYS = 14  # merged PRs stay in trains this long, until a proven base carries them
 FIXUPS = ['bash scripts/update_abi_hashes.sh']  # stale ABI pins fail the image's build gate
-REGENERATED = {'spec/abi_inputs.sha256'}  # clashes here resolve to the train's copy
+REGENERATED = {'spec/abi_inputs.sha256'}  # legacy pre-shard path
+REGENERATED_PREFIXES = ('spec/abi_inputs.d/',)  # clashes here resolve to the train's copy
+
+
+def _is_regenerated(path):
+    return path in REGENERATED or (
+        any(path.startswith(p) for p in REGENERATED_PREFIXES) and path.endswith('.sha256')
+    )
 VERSION_RE = re.compile(r'^test/x17-(\d+)$')
 
 
@@ -212,10 +219,14 @@ def apply_series(s, base, picked, ids):
         if r.returncode == 0:
             continue
         clashes = git('diff', '--name-only', '--diff-filter=U', check=False).split()
-        if clashes and set(clashes) <= REGENERATED:
+        if clashes and all(_is_regenerated(c) for c in clashes):
             # Files the fixups rewrite anyway (ABI pins): keep the train's, carry on.
-            git('checkout', '--ours', '--', *clashes)
-            git('add', '--', *clashes)
+            for c in clashes:
+                if subprocess.run(['git', 'checkout', '--ours', '--', c], cwd=ROOT,
+                                  capture_output=True).returncode != 0:
+                    git('rm', '-f', '--', c, check=False)
+                else:
+                    git('add', '--', c)
             if subprocess.run(['git', '-c', 'core.editor=true', 'cherry-pick', '--continue'], cwd=ROOT,
                               capture_output=True).returncode == 0:
                 continue

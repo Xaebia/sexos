@@ -15,81 +15,80 @@ struct Arena { pd: u32, base: u64, pages: usize, grown: usize, key: u8, holes: u
 static ARENAS: spin::Mutex<[Option<Arena>; MAX]> = spin::Mutex::new([None; MAX]);
 
 fn arena(pd: u32) -> Option<Arena> {
-    let g = smp::tlb_spin_lock(&ARENAS);
-    g.iter().flatten().find(|a| a.pd == pd).copied()
+    smp::tlb_spin_lock(&ARENAS).iter().flatten().find(|a| a.pd == pd).copied()
 }
 fn slot_at(va: u64) -> Option<&'static AtomicU64> {
     boot_memory::existing_leaf_address(va).map(|l| unsafe { &*(l as *const AtomicU64) })
 }
 fn add_holes(pd: u32, d: isize) {
-    let mut g = smp::tlb_spin_lock(&ARENAS);
-    if let Some(a) = g.iter_mut().flatten().find(|a| a.pd == pd) { a.holes = a.holes.wrapping_add_signed(d); }
+    if let Some(a) = smp::tlb_spin_lock(&ARENAS).iter_mut().flatten().find(|a| a.pd == pd) {
+        a.holes = a.holes.wrapping_add_signed(d);
+    }
 }
 
 /// BOOT only: gives service `pd_id` an arena. No page or table exists until it grows.
 pub fn reserve(pd_id: u32) {
     if pd_id == 0 { return; }
-    let key = crate::ipc::DOMAIN_REGISTRY.get(pd_id).expect("BOOT_SERVICE_ARENA_PD_MISSING").pku_key;
-    let (b, p) = boot_memory::reserve_arena(key);
+    let pd = crate::ipc::DOMAIN_REGISTRY.get(pd_id).expect("BOOT_SERVICE_ARENA_PD_MISSING");
+    let (base, pages) = crate::boot_memory::reserve_arena(pd.pku_key);
     let mut arenas = smp::tlb_spin_lock(&ARENAS);
     assert!(arenas.iter().flatten().all(|a| a.pd != pd_id), "BOOT_SERVICE_ARENA_TWICE");
-    *arenas.iter_mut().find(|a| a.is_none()).expect("BOOT_SERVICE_ARENA_FULL") =
-        Some(Arena { pd: pd_id, base: b, pages: p, grown: 0, key, holes: 0 });
-    crate::serial_println!("[boot.service.arena] pd={pd_id} base={b:#x} pages={p} key={key}");
+    let free = arenas.iter_mut().find(|a| a.is_none()).expect("BOOT_SERVICE_ARENA_FULL");
+    *free = Some(Arena { pd: pd_id, base, pages, grown: 0, key: pd.pku_key, holes: 0 });
+    crate::serial_println!("[boot.service.arena] pd={} base={:#x} pages={} key={}", pd_id, base, pages, pd.pku_key);
 }
 
 /// None when `pd_id` has no service arena; otherwise the reply SYS_PROGRAM_MEMORY gives.
 pub fn grow(pd_id: u32, want: u64) -> Option<[u64; 3]> {
     let mut arenas = smp::tlb_spin_lock(&ARENAS);
-    let a = arenas.iter_mut().flatten().find(|a| a.pd == pd_id)?;
-    Some(grow_in(a, want).unwrap_or_else(|e| [e, 0, 0]))
+    let arena = arenas.iter_mut().flatten().find(|a| a.pd == pd_id)?;
+    Some(grow_in(arena, want).unwrap_or_else(|e| [e, 0, 0]))
 }
 
-fn grow_in(a: &mut Arena, want: u64) -> Result<[u64; 3], u64> {
-    match want {
-        0 => return Ok([m::OK, a.base, a.grown as u64]),
-        w if w > m::MAX_PAGES_PER_CALL => return Err(m::INVALID),
-        w if a.grown + w as usize > a.pages => return Err(m::FULL),
-        _ => {}
-    }
+fn grow_in(arena: &mut Arena, want: u64) -> Result<[u64; 3], u64> {
+    if want > m::MAX_PAGES_PER_CALL { return Err(m::INVALID); }
     let want = want as usize;
-    const CAP: usize = m::MAX_PAGES_PER_CALL as usize;
-    let (mut leaves, mut frames) = ([0u64; CAP], [0u64; CAP]);
-    // All or none: every leaf checked and every frame taken before any page is mapped.
+    if want == 0 { return Ok([m::OK, arena.base, arena.grown as u64]); }
+    if arena.grown + want > arena.pages { return Err(m::FULL); }
+    let mut leaves = [0u64; m::MAX_PAGES_PER_CALL as usize];
+    for (i, index) in (arena.grown..arena.grown + want).enumerate() {
+        let leaf = crate::boot_memory::arena_leaf(arena.base + index as u64 * 4096, arena.key).ok_or(m::FULL)?;
+        if unsafe { core::ptr::read_volatile(leaf as *const u64) } != 0 { return Err(m::DENIED); }
+        leaves[i] = leaf;
+    }
+    // All or none: every frame is taken before any page is mapped.
+    let mut frames = [0u64; m::MAX_PAGES_PER_CALL as usize];
     for i in 0..want {
-        let va = a.base + (a.grown + i) as u64 * 4096;
-        let l = boot_memory::arena_leaf(va, a.key).filter(|&l| unsafe { (*(l as *const AtomicU64)).load(Acquire) } == 0);
-        let (Some(l), Some(f)) = (l, l.and_then(|_| program_frames::take())) else {
-            frames[..i].iter().for_each(|&f| program_frames::give(f));
-            return Err(if l.is_none() && boot_memory::existing_leaf_address(va).is_some() { m::DENIED } else { m::FULL });
-        };
-        (leaves[i], frames[i]) = (l, f);
+        match crate::program_frames::take() {
+            Some(f) => frames[i] = f,
+            None => { for &f in &frames[..i] { crate::program_frames::give(f); } return Err(m::FULL); }
+        }
     }
-    let flags = 7 | ((a.key as u64) << 59) | (1 << 63);
     for i in 0..want {
-        unsafe { (*(leaves[i] as *const AtomicU64)).store(frames[i] | flags, Release); }
-        x86_64::instructions::tlb::flush(VirtAddr::new(a.base + (a.grown + i) as u64 * 4096));
+        // Present, writable, user, no-execute, the service's own key.
+        let entry = frames[i] | 7 | ((arena.key as u64) << 59) | (1 << 63);
+        unsafe { core::ptr::write_volatile(leaves[i] as *mut u64, entry); }
+        // The leaf was clear, so no core holds a translation for it.
+        x86_64::instructions::tlb::flush(VirtAddr::new(arena.base + (arena.grown + i) as u64 * 4096));
     }
-    a.grown += want;
-    let (pd, n, f) = (a.pd, a.grown, program_frames::available());
-    if want > 1 || n % 1024 == 0 {
-        crate::serial_println!("[service.memory] pd={pd} granted={want} held={n} free_pages={f}");
-    }
-    Ok([m::OK, a.base, a.grown as u64])
+    arena.grown += want;
+    // A slab grows a page at a time: one line per 1024 pages keeps serial out of its way.
+    if want > 1 || arena.grown % 1024 == 0 { crate::serial_println!("[service.memory] pd={} granted={} held={} free_pages={}", arena.pd, want, arena.grown, crate::program_frames::available()); }
+    Ok([m::OK, arena.base, arena.grown as u64])
 }
 
 /// The frame behind page `va` of `pd`'s own arena, when it holds one (`app_resources::lend`).
 pub fn frame(pd_id: u32, va: u64) -> Option<u64> {
-    arena(pd_id).filter(|a| va & 0xFFF == 0 && va >= a.base && va < a.base + a.grown as u64 * 4096)?;
-    let e = slot_at(va)?.load(SeqCst);
-    (e & 1 != 0).then_some(e & PHYSICAL_MASK)
+    let a = arena(pd_id)?;
+    if va & 0xFFF != 0 || va < a.base || va >= a.base + a.grown as u64 * 4096 { return None; }
+    // SeqCst pairs with `drain_range`'s CAS and `app_resources::lend`'s `LENT.fetch_add`.
+    let entry = slot_at(va)?.load(SeqCst);
+    (entry & 1 != 0).then_some(entry & PHYSICAL_MASK)
 }
 
-/// Unmaps `[va, va + pages * 4096)` via CAS to `DRAINING` (non-present, non-zero),
-/// skips/restores lent frames, flushes TLB in bounded stack chunks outside `ARENAS`,
-/// updates `holes` before releasing `DRAINING -> 0`, and returns reclaimed frames.
+/// Unmaps `[va, va + pages * 4096)` in bounded 1 KiB stack chunks outside `ARENAS`.
 fn drain_range(pd_id: u32, va: u64, pages: u64, one: bool) -> (u64, u64) {
-    const CHUNK: usize = 512;
+    const CHUNK: usize = 64; // 1 KiB on 16 KiB guarded kernel stacks (vs 8 KiB at 512)
     const DRAINING: u64 = 1 << 9; // OS-available bit 9: PRESENT=0, non-zero (blocks refill/lend)
     let (mut batch, mut n, mut total, mut status) = ([(0u64, 0u64); CHUNK], 0usize, 0u64, m::OK);
     let mut flush = |b: &[(u64, u64)]| {
@@ -103,7 +102,13 @@ fn drain_range(pd_id: u32, va: u64, pages: u64, one: bool) -> (u64, u64) {
         let old = slot.load(Acquire);
         let f = old & PHYSICAL_MASK;
         let lent = old & 1 != 0 && app_resources::lent(pd_id, f) != Some(false);
-        // Atomic CAS claims the leaf once across concurrent callers; SeqCst pairs with `lend`.
+        // A page a program still sees keeps its frame: the service takes it back first.
+        // The leaf is cleared before the check and `lend` counts before it reads the
+        // leaf, so one of the two always sees the other. Here the transition is a SeqCst
+        // CAS to DRAINING (PRESENT=0, non-zero) rather than 0, preserving that ordering
+        // against `app_resources::lend` while also blocking concurrent refill (`fill`),
+        // `lend`, or a second drain until the post-CAS `lent()` check and TLB shootdown
+        // finish. If lent, `old` is restored; else `holes` updates before `DRAINING -> 0`.
         if old & 1 == 0 || lent || slot.compare_exchange(old, DRAINING, SeqCst, Acquire).is_err() {
             if one || lent { status = m::DENIED; }
             continue;
@@ -120,6 +125,7 @@ fn drain_range(pd_id: u32, va: u64, pages: u64, one: bool) -> (u64, u64) {
 /// Pages `[va, va + pages * 4096)` of `pd`'s arena below its mark: frames go back (`fill`
 /// false, batched shootdown outside `ARENAS`), or holes get fresh zeroed frames (`fill` true).
 pub fn hole_range(pd_id: u32, va: u64, pages: u64, fill: bool) -> u64 {
+    // A copy: no core may wait on this lock while a shootdown waits on it.
     let Some(a) = arena(pd_id) else { return m::DENIED };
     if pages == 0 || va & 0xFFF != 0 || va < a.base || va.saturating_add(pages.saturating_mul(4096)) > a.base + a.grown as u64 * 4096 {
         return m::INVALID;
@@ -143,12 +149,22 @@ pub fn hole_range(pd_id: u32, va: u64, pages: u64, fill: bool) -> u64 {
     status
 }
 
-/// Single-page `hole_range` (Denim RETURN / REFILL) and self-only Files (PD 11) DECOMMIT.
+/// A page of `pd`'s arena below its mark: its frame goes back (`fill` false), or a hole
+/// gets a fresh zeroed frame (`fill` true). The pages stay the service's to refill.
 pub fn hole(pd_id: u32, va: u64, fill: bool) -> u64 { hole_range(pd_id, va, 1, fill) }
+
+/// Self-only DECOMMIT for Files (PD 11)'s service arena.
 pub fn decommit(pd_id: u32, rdi: u64, va: u64, pages: u64) -> Option<[u64; 3]> {
     (pd_id == 11 && rdi == m::DECOMMIT << 56).then(|| [hole_range(pd_id, va, pages, false), 0, 0])
 }
+
 /// Pages `pd`'s arena holds now (grown, less the holes).
-pub fn present(pd_id: u32) -> u64 { arena(pd_id).map_or(0, |a| (a.grown - a.holes) as u64) }
-/// Every non-lent page of `pd`'s arena goes back, with batched shootdowns outside `ARENAS`.
-pub fn empty(pd_id: u32) -> u64 { arena(pd_id).map_or(0, |a| drain_range(pd_id, a.base, a.grown as u64, false).0) }
+pub fn present(pd_id: u32) -> u64 {
+    arena(pd_id).map_or(0, |a| (a.grown - a.holes) as u64)
+}
+
+/// Every non-lent page of `pd`'s arena goes back, with batched shootdowns outside `ARENAS`
+/// (a restarted Denim's old store).
+pub fn empty(pd_id: u32) -> u64 {
+    arena(pd_id).map_or(0, |a| drain_range(pd_id, a.base, a.grown as u64, false).0)
+}

@@ -33,6 +33,10 @@ Bit numbering starts at zero in the low 48-bit payload. Every omitted bit must b
 | 14 | End of that range (exclusive), in units of 4096 bytes. The range is nonempty and fits at least one binding. |
 | 15 | First capture/replay GPU address, in units of 4096 bytes. |
 | 16 | End of the capture/replay range (exclusive). It is nonempty and does not overlap the general range. |
+| 17 | Optional, as are 18 to 20: a service answers all four or none, and this decoder does not read them (`sexos_nvk_pdx.c` does). ZCULL region alignment in pixels, width [15:0] and height [31:16], and subregion count [47:32], 1 to 16. |
+| 18 | Pixel squares per aliquot [23:0], aliquots in total [47:24]. |
+| 19 | Region bytes per aliquot [15:0], region header bytes [31:16], subregion header bytes [47:32]. |
+| 20 | Subregion alignment in pixels, width [15:0] and height [31:16]. |
 
 Selectors 7–10 require exact page multiples; a producer must refuse a larger or unaligned byte value instead of truncating it. The largest representable span is `(2^48−1) × 4096` bytes. An authenticated zero heap size differs from an unknown heap size. Different limits refer to different address spaces; the aperture and GART sizes cannot be inferred from total VRAM. A size of zero or an empty engine/sync set is representable without granting any capability.
 

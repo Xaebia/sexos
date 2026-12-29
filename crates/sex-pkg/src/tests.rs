@@ -648,9 +648,11 @@ mod catalogue_and_journal_tests {
         assert!(rec.failed_rollbacks.is_empty());
         assert!(!engine.backend().exists("bin/ghost"));
         assert!(engine.execution_metadata("widget").is_some(), "committed WAL must never roll back");
-        assert_eq!(engine.cas_usage().2, 0);
-        // Clean corrupt WAL before final store-empty checks.
+        assert_eq!(engine.cas_usage().2, 12, "corrupt WAL must block orphan GC");
+        // Clean corrupt WAL before final GC and store-empty checks.
         engine.backend_mut().remove("journal/55.wal").unwrap();
+        engine.gc_orphans().unwrap();
+        assert_eq!(engine.cas_usage().2, 0);
 
         // JournalRecord::decode rejects path traversal in touch= / backup=.
         let bad_wal_body = "tx_id=1\nkind=install\nstate=prepared\nprogram=evil\nname=evil\ntouch=../escape\n";

@@ -32,7 +32,6 @@ const SHELL_PD: u32 = 3;
 struct Win { id: u64, x: i32, y: i32, w: u32, h: u32, r: u32, shadow: Shadow, focused: bool, fade: u8 }
 impl Win {
     const EMPTY: Self = Self { id: 0, x: 0, y: 0, w: 0, h: 0, r: 0, shadow: Shadow { spread: 0, offset_y: 0, alpha: 0 }, focused: false, fade: 255 };
-    fn holds(&self, x: i32, y: i32) -> bool { x >= self.x && y >= self.y && x < self.x + self.w as i32 && y < self.y + self.h as i32 }
     #[inline]
     fn cover(&self, x: i32, y: i32) -> u8 {
         let (lx, ly) = (x - self.x, y - self.y);
@@ -101,6 +100,7 @@ pub fn fade(surface: u64) -> u8 {
 }
 
 const WORDS: usize = crate::MAX_FB_W / 64;
+const _: () = assert!(MAX_SURFACES <= 64);
 
 /// CPU timestamp for the frame-cost report (0 where there is none).
 pub fn cycles_now() -> u64 {
@@ -128,7 +128,7 @@ fn decorate(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize, sc
     if !effects() || x0 >= x1 || x1 > w || w > crate::MAX_FB_W || y >= h { return; }
     let scale = scene.metrics.scale().max(1);
     let bar = scene.bar_visible_h as i32;
-    let yi = y as i32;
+    let (yi, x0i, x1i) = (y as i32, x0 as i32, x1 as i32);
     let t0 = cycles_now();
     // The windows and their shadows are the same for every row of a frame:
     // gathered once per frame (begin_frame), then filtered by row.
@@ -136,16 +136,29 @@ fn decorate(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize, sc
     let mut local = FrameWins::EMPTY;
     let frame = if cached.valid && cached.w == w && cached.h == h { cached } else { gather(&mut local, w, h, scale, bar, scene); &local };
     let overlay = frame.overlay;
-    let mut wins = [Win::EMPTY; MAX_SURFACES];
-    let mut n = 0;
-    for v in &frame.wins[..frame.n] {
-        let reach = v.shadow.reach() as i32;
-        if yi < v.y - reach || yi >= v.y + v.h as i32 + reach { continue; }
-        wins[n] = *v; n += 1;
+    if let Some(o) = overlay {
+        if yi >= o.y && yi < o.y + o.h as i32 && o.x <= x0i && o.x + o.w as i32 >= x1i {
+            split(0, t0);
+            return;
+        }
+    }
+    let mut row_idx = [0u8; MAX_SURFACES];
+    let mut n = 0usize;
+    for (i, v) in frame.wins[..frame.n].iter().enumerate() {
+        let in_body = yi >= v.y && yi < v.y + v.h as i32;
+        let sp = if v.shadow.alpha != 0 { v.shadow.spread as i32 } else { 0 };
+        let in_shadow = sp != 0
+            && yi >= v.y + v.shadow.offset_y - sp
+            && yi < v.y + v.h as i32 + v.shadow.offset_y + sp;
+        if !in_body && !in_shadow { continue; }
+        let h_pad = if in_shadow { sp } else { 0 };
+        if v.x + v.w as i32 + h_pad <= x0i || v.x - h_pad >= x1i { continue; }
+        row_idx[n] = i as u8;
+        n += 1;
     }
     split(0, t0);
     if n == 0 { return; }
-    decorate_row(fb, y, x0, x1, w, h, scene, &wins[..n], overlay);
+    decorate_row(fb, y, x0, x1, w, h, scene, &frame.wins[..frame.n], &row_idx[..n], overlay);
 }
 
 /// This frame's decorated windows in winner order (raised focus first).
@@ -201,187 +214,486 @@ fn gather(frame: &mut FrameWins, w: usize, h: usize, scale: u32, bar: i32, scene
     frame.n = n; frame.overlay = overlay; frame.w = w; frame.h = h; frame.valid = true;
 }
 
-fn decorate_row(fb: *mut u32, y: usize, x0: usize, x1: usize, w: usize, h: usize, scene: &crate::scene::SceneSnapshot, wins: &[Win], overlay: Option<Win>) {
+#[inline]
+fn set_range(bits: &mut [u64], word_lo: usize, a: i32, b: i32, x0i: i32, x1i: i32) {
+    let a = a.max(x0i) as usize;
+    let b = b.min(x1i).max(0) as usize;
+    if a >= b { return; }
+    let (w0, b0) = (a / 64 - word_lo, a % 64);
+    let (w1, b1) = ((b - 1) / 64 - word_lo, (b - 1) % 64);
+    if w0 == w1 {
+        let count = b1 - b0 + 1;
+        let mask = if count == 64 { !0u64 } else { ((1u64 << count) - 1) << b0 };
+        bits[w0] |= mask;
+    } else {
+        bits[w0] |= !0u64 << b0;
+        for w_idx in (w0 + 1)..w1 { bits[w_idx] = !0u64; }
+        bits[w1] |= if b1 == 63 { !0u64 } else { (1u64 << (b1 + 1)) - 1 };
+    }
+}
+
+#[inline]
+fn set_range_masked(bits: &mut [u64], mask_out: &[u64], word_lo: usize, a: i32, b: i32, x0i: i32, x1i: i32) {
+    let a = a.max(x0i) as usize;
+    let b = b.min(x1i).max(0) as usize;
+    if a >= b { return; }
+    let (w0, b0) = (a / 64 - word_lo, a % 64);
+    let (w1, b1) = ((b - 1) / 64 - word_lo, (b - 1) % 64);
+    if w0 == w1 {
+        let count = b1 - b0 + 1;
+        let mask = if count == 64 { !0u64 } else { ((1u64 << count) - 1) << b0 };
+        bits[w0] |= mask & !mask_out[w0];
+    } else {
+        bits[w0] |= (!0u64 << b0) & !mask_out[w0];
+        for w_idx in (w0 + 1)..w1 { bits[w_idx] |= !mask_out[w_idx]; }
+        let tail = if b1 == 63 { !0u64 } else { (1u64 << (b1 + 1)) - 1 };
+        bits[w1] |= tail & !mask_out[w1];
+    }
+}
+
+#[inline]
+fn clear_range(bits: &mut [u64], word_lo: usize, a: i32, b: i32, x0i: i32, x1i: i32) {
+    let a = a.max(x0i) as usize;
+    let b = b.min(x1i).max(0) as usize;
+    if a >= b { return; }
+    let (w0, b0) = (a / 64 - word_lo, a % 64);
+    let (w1, b1) = ((b - 1) / 64 - word_lo, (b - 1) % 64);
+    if w0 == w1 {
+        let count = b1 - b0 + 1;
+        let mask = if count == 64 { !0u64 } else { ((1u64 << count) - 1) << b0 };
+        bits[w0] &= !mask;
+    } else {
+        bits[w0] &= !(!0u64 << b0);
+        for w_idx in (w0 + 1)..w1 { bits[w_idx] = 0; }
+        bits[w1] &= !(if b1 == 63 { !0u64 } else { (1u64 << (b1 + 1)) - 1 });
+    }
+}
+
+#[inline]
+fn any_in_range(bits: &[u64], word_lo: usize, a: i32, b: i32, x0i: i32, x1i: i32) -> bool {
+    let a = a.max(x0i) as usize;
+    let b = b.min(x1i).max(0) as usize;
+    if a >= b { return false; }
+    let (w0, b0) = (a / 64 - word_lo, a % 64);
+    let (w1, b1) = ((b - 1) / 64 - word_lo, (b - 1) % 64);
+    if w0 == w1 {
+        let count = b1 - b0 + 1;
+        let mask = if count == 64 { !0u64 } else { ((1u64 << count) - 1) << b0 };
+        (bits[w0] & mask) != 0
+    } else {
+        if (bits[w0] & (!0u64 << b0)) != 0 { return true; }
+        for w_idx in (w0 + 1)..w1 {
+            if bits[w_idx] != 0 { return true; }
+        }
+        let tail = if b1 == 63 { !0u64 } else { (1u64 << (b1 + 1)) - 1 };
+        (bits[w1] & tail) != 0
+    }
+}
+
+#[inline]
+fn darken_fast(c: u32, alpha: u8) -> u32 {
+    if alpha == 0 { return c; }
+    let keep = 255 - alpha as u32;
+    let d255 = |v: u32| (v + 1 + (v >> 8)) >> 8;
+    let r = d255(((c >> 16) & 0xFF) * keep) << 16;
+    let g = d255(((c >> 8) & 0xFF) * keep) << 8;
+    let b = d255((c & 0xFF) * keep);
+    (c & 0xFF00_0000) | r | g | b
+}
+
+#[derive(Clone, Copy)]
+struct RowBody { idx: u8, x0: i32, x1: i32 }
+impl RowBody { const EMPTY: Self = Self { idx: 0, x0: 0, x1: 0 }; }
+
+#[derive(Clone, Copy)]
+struct RowCaster { idx: u8, x0: i32, x1: i32, flat_a: i32, flat_b: i32, flat_shade: u8 }
+impl RowCaster { const EMPTY: Self = Self { idx: 0, x0: 0, x1: 0, flat_a: 0, flat_b: 0, flat_shade: 0 }; }
+
+fn decorate_row(
+    fb: *mut u32,
+    y: usize,
+    x0: usize,
+    x1: usize,
+    w: usize,
+    h: usize,
+    scene: &crate::scene::SceneSnapshot,
+    all_wins: &[Win],
+    active: &[u8],
+    overlay: Option<Win>,
+) {
     let (yi, x0i, x1i) = (y as i32, x0 as i32, x1 as i32);
+    let (word_lo, word_hi) = (x0 / 64, (x1 - 1) / 64);
     let t1 = cycles_now();
-    // Mark the pixels that may change: shadow bands and corner arcs.
-    let mut mark = [0u64; WORDS];
-    let mut any = false;
-    let mut set = |a: i32, b: i32| {
-        let a = a.max(x0i) as usize;
-        let b = b.min(x1i).max(0) as usize;
-        if a >= b { return; }
-        any = true;
-        let (w0, b0) = (a / 64, a % 64);
-        let (w1, b1) = ((b - 1) / 64, (b - 1) % 64);
-        if w0 == w1 {
-            let count = b1 - b0 + 1;
-            let mask = if count == 64 { !0u64 } else { ((1u64 << count) - 1) << b0 };
-            mark[w0] |= mask;
-        } else {
-            mark[w0] |= !0u64 << b0;
-            for w_idx in (w0 + 1)..w1 { mark[w_idx] = !0u64; }
-            mark[w1] |= if b1 == 63 { !0u64 } else { (1u64 << (b1 + 1)) - 1 };
-        }
-    };
-    let clear_range = |mark: &mut [u64; WORDS], a: i32, b: i32| {
-        let a = a.max(x0i) as usize;
-        let b = b.min(x1i).max(0) as usize;
-        if a >= b { return; }
-        let (w0, b0) = (a / 64, a % 64);
-        let (w1, b1) = ((b - 1) / 64, (b - 1) % 64);
-        if w0 == w1 {
-            let count = b1 - b0 + 1;
-            let mask = if count == 64 { !0u64 } else { ((1u64 << count) - 1) << b0 };
-            mark[w0] &= !mask;
-        } else {
-            mark[w0] &= !(!0u64 << b0);
-            for w_idx in (w0 + 1)..w1 { mark[w_idx] = 0; }
-            mark[w1] &= !(if b1 == 63 { !0u64 } else { (1u64 << (b1 + 1)) - 1 });
-        }
-    };
-    let focused_caster = wins.iter().position(|v| v.focused && v.shadow.alpha != 0);
-    let f_bounds = focused_caster.map(|f| {
-        let v = &wins[f];
-        let r = v.shadow.reach() as i32;
-        (f, v.x - r, v.x + v.w as i32 + r)
-    });
+
+    // Pass 1: per-active-window row metadata, flat-shadow early-out for zero-alpha
+    // outer rows, and focused caster lookup.
     let mut row_insets = [0i32; MAX_SURFACES];
-    for (idx, v) in wins.iter().enumerate() {
-        let reach = v.shadow.reach() as i32;
+    let mut flat_shades = [0u8; MAX_SURFACES];
+    let mut in_body_mask = 0u64;
+    let mut in_shadow_mask = 0u64;
+    let mut focused_caster: Option<usize> = None;
+    let mut has_resting_shadow = false;
+    for (i, &wi) in active.iter().enumerate() {
+        let v = &all_wins[wi as usize];
         let ly = yi - v.y;
-        if ly < 0 || ly >= v.h as i32 {
-            if v.shadow.alpha != 0 { set(v.x - reach, v.x + v.w as i32 + reach); }
-        } else {
-            let inset = if v.fade < 255 {
+        let in_body = ly >= 0 && ly < v.h as i32;
+        if in_body {
+            in_body_mask |= 1u64 << i;
+            row_insets[i] = if v.fade < 255 {
                 v.w as i32 / 2 + 1
             } else {
                 crate::decor_lut::corner_row_inset(ly, v.w, v.h, v.r)
                     .unwrap_or_else(|| shape::row_inset(ly, v.w, v.h, v.r)) as i32
             };
-            row_insets[idx] = inset;
-            if v.shadow.alpha != 0 || inset != 0 {
-                set(v.x - reach, v.x + inset);
-                set(v.x + v.w as i32 - inset, v.x + v.w as i32 + reach);
-            }
         }
-    }
-    // Resting (unfocused) shadows never cast onto windows, so any opaque
-    // interior span of a non-fading window that is not overlapped by a higher
-    // window's body or the focused window's shadow cannot change.
-    for (idx, v) in wins.iter().enumerate() {
-        if v.fade < 255 { continue; }
-        let ly = yi - v.y;
-        if ly < 0 || ly >= v.h as i32 { continue; }
-        let inset = row_insets[idx];
-        let ia = v.x + inset;
-        let ib = v.x + v.w as i32 - inset;
-        if ia >= ib { continue; }
-        // Fast check: does any higher window's body or focused shadow overlap [ia, ib)?
-        let mut blocked = false;
-        if let Some((f, fx0, fx1)) = f_bounds {
-            if f < idx && fx0 < ib && fx1 > ia { blocked = true; }
-        }
-        if !blocked {
-            for u in &wins[..idx] {
-                if yi >= u.y && yi < u.y + u.h as i32 && u.x < ib && u.x + u.w as i32 > ia {
-                    blocked = true;
-                    break;
+        let sp = if v.shadow.alpha != 0 { v.shadow.spread as i32 } else { 0 };
+        if sp != 0 && yi >= v.y + v.shadow.offset_y - sp && yi < v.y + v.h as i32 + v.shadow.offset_y + sp {
+            if !in_body {
+                let vr = v.r.min(v.w / 2).min(v.h / 2) as i32;
+                let flat_a = v.x + vr;
+                let flat_b = v.x + v.w as i32 - vr;
+                if flat_a < flat_b {
+                    let fs = v.shade(flat_a, yi);
+                    // Within the exact 64x64 HYPOT_64 LUT domain (sp + vr <= 64),
+                    // straight-edge distance is strictly minimal on row `yi`, so
+                    // fs == 0 guarantees the entire row is 0.
+                    if fs == 0 && sp + vr <= 64 { continue; }
+                    flat_shades[i] = fs;
                 }
             }
-        }
-        if !blocked {
-            clear_range(&mut mark, ia, ib);
+            in_shadow_mask |= 1u64 << i;
+            if v.focused {
+                if focused_caster.is_none() { focused_caster = Some(i); }
+            } else {
+                has_resting_shadow = true;
+            }
         }
     }
+
+    let n_words = word_hi - word_lo + 1;
+    // Union of all non-fading window opaque interiors on this row: resting
+    // shadows only darken wallpaper, which can never show through any opaque interior.
+    // Only initialize active words [0..n_words] (sound under strict provenance / Miri).
+    let mut opaque_buf = [core::mem::MaybeUninit::<u64>::uninit(); WORDS];
+    let opaque: &mut [u64] = if has_resting_shadow {
+        for slot in &mut opaque_buf[..n_words] { slot.write(0); }
+        let slice = unsafe { core::slice::from_raw_parts_mut(opaque_buf.as_mut_ptr() as *mut u64, n_words) };
+        for (i, &wi) in active.iter().enumerate() {
+            if (in_body_mask & (1u64 << i)) == 0 { continue; }
+            let v = &all_wins[wi as usize];
+            if v.fade < 255 { continue; }
+            let inset = row_insets[i];
+            let ia = v.x + inset;
+            let ib = v.x + v.w as i32 - inset;
+            if ia < ib {
+                set_range(slice, word_lo, ia, ib, x0i, x1i);
+            }
+        }
+        slice
+    } else {
+        &mut []
+    };
+
+    // Pass 2: exact bottom-to-top mark construction.
+    // Every higher non-fading window's opaque interior [ia, ib) clears everything
+    // below it cleanly — even when partially overlapped by higher windows or shadows.
+    let mut mark_buf = [core::mem::MaybeUninit::<u64>::uninit(); WORDS];
+    for slot in &mut mark_buf[..n_words] { slot.write(0); }
+    let mark = unsafe { core::slice::from_raw_parts_mut(mark_buf.as_mut_ptr() as *mut u64, n_words) };
+    for i in (0..active.len()).rev() {
+        let v = &all_wins[active[i] as usize];
+        let in_body = (in_body_mask & (1u64 << i)) != 0;
+        let in_shadow = (in_shadow_mask & (1u64 << i)) != 0;
+        let sp = v.shadow.spread as i32;
+        if in_body {
+            if v.fade == 255 {
+                let inset = row_insets[i];
+                let ia = v.x + inset;
+                let ib = v.x + v.w as i32 - inset;
+                if ia < ib {
+                    clear_range(mark, word_lo, ia, ib, x0i, x1i);
+                }
+                if inset != 0 {
+                    set_range(mark, word_lo, v.x, ia, x0i, x1i);
+                    set_range(mark, word_lo, ib, v.x + v.w as i32, x0i, x1i);
+                }
+            } else {
+                set_range(mark, word_lo, v.x, v.x + v.w as i32, x0i, x1i);
+            }
+            if in_shadow {
+                if v.focused {
+                    set_range(mark, word_lo, v.x - sp, v.x, x0i, x1i);
+                    set_range(mark, word_lo, v.x + v.w as i32, v.x + v.w as i32 + sp, x0i, x1i);
+                } else {
+                    set_range_masked(mark, opaque, word_lo, v.x - sp, v.x, x0i, x1i);
+                    set_range_masked(mark, opaque, word_lo, v.x + v.w as i32, v.x + v.w as i32 + sp, x0i, x1i);
+                }
+            }
+        } else if in_shadow {
+            if v.focused {
+                set_range(mark, word_lo, v.x - sp, v.x + v.w as i32 + sp, x0i, x1i);
+            } else {
+                set_range_masked(mark, opaque, word_lo, v.x - sp, v.x + v.w as i32 + sp, x0i, x1i);
+            }
+        }
+    }
+    if let Some(o) = overlay {
+        if yi >= o.y && yi < o.y + o.h as i32 {
+            clear_range(mark, word_lo, o.x, o.x + o.w as i32, x0i, x1i);
+        }
+    }
+
+    let mut any_bits = 0u64;
+    for &m in mark.iter() { any_bits |= m; }
     split(1, t1);
-    if !any { return; }
-    if crate::organza_out::active() {
+    if any_bits == 0 { return; }
+
+    if crate::organza_out::pending() {
         // Window content still deferred to the GPU under marked pixels: copy it now.
+        // Skipped when nothing is deferred; empty mark words are stepped over whole.
         let mut x = x0;
         while x < x1 {
-            if mark[x / 64] >> (x % 64) & 1 == 0 { x += 1; continue; }
+            let mw = mark[x / 64 - word_lo];
+            if mw == 0 { x = (x / 64 + 1) * 64; continue; }
+            if mw >> (x % 64) & 1 == 0 { x += 1; continue; }
             let a = x;
-            while x < x1 && mark[x / 64] >> (x % 64) & 1 != 0 { x += 1; }
+            while x < x1 && mark[x / 64 - word_lo] >> (x % 64) & 1 != 0 { x += 1; }
             crate::organza_out::take(y, a, x);
         }
     }
+
     let t2 = cycles_now();
     crate::selected_row_start();
     let back = crate::bg(y, h);
     let marked = crate::wallpaper_mark::span(y, w, h).is_some();
     let wall = |x: usize| if marked { crate::wallpaper_mark::pixel(x, y, w, h, back) } else { back };
-    // Precompute per-window reaches and whether any lower window overlaps on this row.
-    let mut reaches = [0i32; MAX_SURFACES];
-    let mut has_below = 0u32;
-    for (i, v) in wins.iter().enumerate() {
-        reaches[i] = v.shadow.reach() as i32;
-        if yi >= v.y && yi < v.y + v.h as i32 {
-            for b in &wins[i + 1..] {
-                if yi >= b.y && yi < b.y + b.h as i32 && b.x < v.x + v.w as i32 && b.x + b.w as i32 > v.x {
-                    has_below |= 1u32 << i;
-                    break;
-                }
+
+    // Compact winner-ordered lists of bodies and shadow casters that actually
+    // overlap at least one marked pixel on this row.
+    let mut bodies = [RowBody::EMPTY; MAX_SURFACES];
+    let mut n_bodies = 0usize;
+    let mut casters = [RowCaster::EMPTY; MAX_SURFACES];
+    let mut n_casters = 0usize;
+    let mut focused_caster_slot: Option<usize> = None;
+
+    for (i, &wi) in active.iter().enumerate() {
+        let v = &all_wins[wi as usize];
+        let in_body = (in_body_mask & (1u64 << i)) != 0;
+        if in_body {
+            bodies[n_bodies] = RowBody { idx: i as u8, x0: v.x, x1: v.x + v.w as i32 };
+            n_bodies += 1;
+        }
+        if (in_shadow_mask & (1u64 << i)) != 0 {
+            let sp = v.shadow.spread as i32;
+            let (cx0, cx1) = if in_body {
+                let inset = row_insets[i].min(v.w as i32);
+                let la = v.x - sp;
+                let lb = v.x + inset;
+                let ra = v.x + v.w as i32 - inset;
+                let rb = v.x + v.w as i32 + sp;
+                let hit_l = any_in_range(mark, word_lo, la, lb, x0i, x1i);
+                let hit_r = any_in_range(mark, word_lo, ra, rb, x0i, x1i);
+                if !hit_l && !hit_r { continue; }
+                (if hit_l { la } else { ra }, if hit_r { rb } else { lb })
+            } else {
+                let sa = v.x - sp;
+                let sb = v.x + v.w as i32 + sp;
+                if !any_in_range(mark, word_lo, sa, sb, x0i, x1i) { continue; }
+                (sa, sb)
+            };
+            let (fa, fb, fs) = if !in_body {
+                let vr = v.r.min(v.w / 2).min(v.h / 2) as i32;
+                let flat_a = v.x + vr;
+                let flat_b = v.x + v.w as i32 - vr;
+                if flat_a < flat_b { (flat_a, flat_b, flat_shades[i]) } else { (0, 0, 0) }
+            } else {
+                (0, 0, 0)
+            };
+            if focused_caster == Some(i) { focused_caster_slot = Some(n_casters); }
+            casters[n_casters] = RowCaster {
+                idx: i as u8,
+                x0: cx0,
+                x1: cx1,
+                flat_a: fa,
+                flat_b: fb,
+                flat_shade: fs,
+            };
+            n_casters += 1;
+        }
+    }
+
+    // Track whether any lower window body overlaps body `bi` on this row (`u64` supports up to 64 surfaces).
+    let mut has_below = 0u64;
+    for bi in 0..n_bodies {
+        let a = bodies[bi];
+        for bj in (bi + 1)..n_bodies {
+            let b = bodies[bj];
+            if b.x0 < a.x1 && b.x1 > a.x0 {
+                has_below |= 1u64 << a.idx;
+                break;
             }
         }
     }
-    // Shadow on whatever lies under window `below` (None = wallpaper).
-    let shade_under = |x: i32, below: Option<usize>| -> u8 {
-        if let Some(b) = below {
-            // Over a window only the focused one (on top) casts: O(1) check.
-            if let Some((f, fx0, fx1)) = f_bounds {
-                if f < b && x >= fx0 && x < fx1 && wins[f].cover(x, yi) == 0 {
-                    return wins[f].shade(x, yi);
-                }
-            }
-            return 0;
+
+    let shade_caster = |c: &RowCaster, x: i32| -> u8 {
+        if x >= c.flat_a && x < c.flat_b {
+            c.flat_shade
+        } else {
+            all_wins[active[c.idx as usize] as usize].shade(x, yi)
         }
+    };
+
+    // Focused shadow on window `below` (O(1) check, with optional corner-coverage gate).
+    let shade_focused = |x: i32, below: usize, check_cover: bool| -> u8 {
+        let Some(slot) = focused_caster_slot else { return 0; };
+        let c = &casters[slot];
+        if (c.idx as usize) < below && x >= c.x0 && x < c.x1 {
+            if !check_cover || all_wins[active[c.idx as usize] as usize].cover(x, yi) == 0 {
+                return shade_caster(c, x);
+            }
+        }
+        0
+    };
+
+    // Combined shadow on wallpaper when a window holds `x` (must verify `v.cover == 0`).
+    let shade_wall = |x: i32| -> u8 {
         let mut a = 0u8;
-        for (i, v) in wins.iter().enumerate() {
-            if v.shadow.alpha == 0 { continue; }
-            let r = reaches[i];
-            if x < v.x - r || x >= v.x + v.w as i32 + r { continue; }
-            if v.cover(x, yi) == 0 { a = shape::stack(a, v.shade(x, yi)); }
+        for c in &casters[..n_casters] {
+            if x < c.x0 || x >= c.x1 { continue; }
+            if all_wins[active[c.idx as usize] as usize].cover(x, yi) == 0 {
+                a = shape::stack(a, shade_caster(c, x));
+            }
         }
         a
     };
+
+    // Combined shadow on bare wallpaper (no window holds `x`, so `v.cover == 0` for all casters).
+    let shade_wall_bare = |x: i32| -> u8 {
+        let mut a = 0u8;
+        for c in &casters[..n_casters] {
+            if x >= c.x0 && x < c.x1 {
+                a = shape::stack(a, shade_caster(c, x));
+            }
+        }
+        a
+    };
+
     let row_ptr = unsafe { fb.add(y * w) };
-    for word in x0 / 64..=(x1 - 1) / 64 {
-        let mut bits = mark[word];
+    // Monotonic left-to-right topmost-window cursor: O(1) amortized per pixel.
+    let mut span_top: Option<usize> = None;
+    let mut span_end: i32 = i32::MIN;
+
+    for word in word_lo..=word_hi {
+        let mut bits = mark[word - word_lo];
+        if bits == 0 { continue; }
+        // Fast 64-pixel word run for flat focused shadow over an opaque window interior.
+        if bits == !0u64 {
+            let wx0 = (word * 64) as i32;
+            let wx1 = wx0 + 64;
+            if wx0 >= span_end {
+                let mut found = None;
+                let mut next_end = x1i;
+                for bi in 0..n_bodies {
+                    let b = bodies[bi];
+                    if wx0 < b.x0 {
+                        if b.x0 < next_end { next_end = b.x0; }
+                    } else if wx0 < b.x1 {
+                        found = Some(bi);
+                        if b.x1 < next_end { next_end = b.x1; }
+                        break;
+                    }
+                }
+                span_top = found;
+                span_end = next_end;
+            }
+            if wx1 <= span_end {
+                if let (Some(bi), Some(slot)) = (span_top, focused_caster_slot) {
+                    let t = bodies[bi].idx as usize;
+                    let vt = &all_wins[active[t] as usize];
+                    let inset = row_insets[t];
+                    let fc = &casters[slot];
+                    if !vt.focused
+                        && vt.fade == 255
+                        && (fc.idx as usize) < t
+                        && wx0 >= vt.x + inset
+                        && wx1 <= vt.x + vt.w as i32 - inset
+                        && wx0 >= fc.flat_a
+                        && wx1 <= fc.flat_b
+                    {
+                        let alpha = fc.flat_shade;
+                        if alpha != 0 {
+                            let slice = unsafe { core::slice::from_raw_parts_mut(row_ptr.add(word * 64), 64) };
+                            for px in slice.iter_mut() {
+                                *px = darken_fast(*px, alpha);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
         while bits != 0 {
             let x = word * 64 + bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if x < x0 || x >= x1 { continue; }
             let xi = x as i32;
-            if overlay.is_some_and(|o| o.holds(xi, yi)) { continue; }
+            if xi >= span_end {
+                let mut found = None;
+                let mut next_end = x1i;
+                for bi in 0..n_bodies {
+                    let b = bodies[bi];
+                    if xi < b.x0 {
+                        if b.x0 < next_end { next_end = b.x0; }
+                    } else if xi < b.x1 {
+                        found = Some(bi);
+                        if b.x1 < next_end { next_end = b.x1; }
+                        break;
+                    }
+                }
+                span_top = found;
+                span_end = next_end;
+            }
             let cur = unsafe { *row_ptr.add(x) };
-            let top = wins.iter().position(|v| v.holds(xi, yi));
-            let out = match top {
-                None => shape::darken(cur, shade_under(xi, None)),
-                Some(t) => {
-                    let cover = (wins[t].cover(xi, yi) as u32 * wins[t].fade as u32 / 255) as u8;
-                    let over = if wins[t].focused { 0 } else { shade_under(xi, Some(t)) };
-                    if cover == 255 {
-                        if over == 0 { cur } else { shape::darken(cur, over) }
-                    } else if (has_below & (1u32 << t)) == 0 {
-                        let under = shape::darken(wall(x), shade_under(xi, None));
-                        shape::darken(shape::blend(cur, under, cover), over)
+            let out = match span_top {
+                None => darken_fast(cur, shade_wall_bare(xi)),
+                Some(bi) => {
+                    let t = bodies[bi].idx as usize;
+                    let vt = &all_wins[active[t] as usize];
+                    let inset = row_insets[t];
+                    if vt.fade == 255 && xi >= vt.x + inset && xi < vt.x + vt.w as i32 - inset {
+                        let over = if vt.focused { 0 } else { shade_focused(xi, t, false) };
+                        if over == 0 { cur } else { darken_fast(cur, over) }
                     } else {
-                        // Down the stack: each window below with its own corner coverage.
-                        let mut layers = [(0u32, 0u8); 4];
-                        let mut depth = 0;
-                        let mut from = t + 1;
-                        let mut under = loop {
-                            let Some(b) = wins[from..].iter().position(|v| v.holds(xi, yi)).map(|i| i + from) else {
-                                break shape::darken(wall(x), shade_under(xi, None));
+                        let cover = (vt.cover(xi, yi) as u32 * vt.fade as u32 / 255) as u8;
+                        let over = if vt.focused { 0 } else { shade_focused(xi, t, false) };
+                        if cover == 255 {
+                            if over == 0 { cur } else { darken_fast(cur, over) }
+                        } else if (has_below & (1u64 << t)) == 0 {
+                            let under = darken_fast(wall(x), shade_wall(xi));
+                            darken_fast(shape::blend(cur, under, cover), over)
+                        } else {
+                            // Down the stack: each window below with its own corner coverage.
+                            let mut layers = [(0u32, 0u8); 4];
+                            let mut depth = 0;
+                            let mut from_bi = bi + 1;
+                            let mut under = loop {
+                                let mut hit = None;
+                                for bj in from_bi..n_bodies {
+                                    let b = bodies[bj];
+                                    if xi >= b.x0 && xi < b.x1 { hit = Some(bj); break; }
+                                }
+                                let Some(bj) = hit else {
+                                    break darken_fast(wall(x), shade_wall(xi));
+                                };
+                                let b = bodies[bj].idx as usize;
+                                let vb = &all_wins[active[b] as usize];
+                                let c = darken_fast(crate::selected_pixel(x, y, w, h, vb.id, scene), shade_focused(xi, b, true));
+                                let k = (vb.cover(xi, yi) as u32 * vb.fade as u32 / 255) as u8;
+                                if k == 255 || depth == layers.len() { break c; }
+                                layers[depth] = (c, k); depth += 1; from_bi = bj + 1;
                             };
-                            let c = shape::darken(crate::selected_pixel(x, y, w, h, wins[b].id, scene), shade_under(xi, Some(b)));
-                            let k = (wins[b].cover(xi, yi) as u32 * wins[b].fade as u32 / 255) as u8;
-                            if k == 255 || depth == layers.len() { break c; }
-                            layers[depth] = (c, k); depth += 1; from = b + 1;
-                        };
-                        while depth > 0 { depth -= 1; let (c, k) = layers[depth]; under = shape::blend(c, under, k); }
-                        shape::darken(shape::blend(cur, under, cover), over)
+                            while depth > 0 { depth -= 1; let (c, k) = layers[depth]; under = shape::blend(c, under, k); }
+                            darken_fast(shape::blend(cur, under, cover), over)
+                        }
                     }
                 }
             };

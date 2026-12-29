@@ -28,6 +28,7 @@ pub mod hcmd;
 pub mod ieee80211;
 pub mod init;
 pub mod join;
+pub mod mt7925;
 pub mod tx;
 pub mod assoc;
 pub mod ax;

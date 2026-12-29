@@ -373,8 +373,22 @@ impl Screen {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (cols.clamp(2, MAX_COLS), rows.clamp(1, MAX_ROWS));
         if cols == self.cols && rows == self.rows { return; }
-        for line in self.lines.iter_mut().chain(self.history.iter_mut()) { line.cells.resize(cols, Cell::BLANK); }
-        if let Some((lines, _)) = self.saved_primary.as_mut() { for l in lines.iter_mut() { l.cells.resize(cols, Cell::BLANK); } }
+        if let Some((lines, saved)) = self.saved_primary.as_mut() {
+            for l in lines.iter_mut() {
+                l.cells.resize(cols, Cell::BLANK);
+                if let Some(last) = l.cells.last_mut() {
+                    if last.flags & WIDE != 0 { last.ch = ' '; last.flags &= !WIDE; }
+                }
+            }
+            saved.x = saved.x.min(cols - 1);
+            saved.y = saved.y.min(rows - 1);
+        }
+        for line in self.lines.iter_mut().chain(self.history.iter_mut()) {
+            line.cells.resize(cols, Cell::BLANK);
+            if let Some(last) = line.cells.last_mut() {
+                if last.flags & WIDE != 0 { last.ch = ' '; last.flags &= !WIDE; }
+            }
+        }
         while self.lines.len() > rows {
             // Drop blank rows below the cursor first, then push the top into the history.
             if self.y + 1 < self.lines.len() && self.lines.back().is_some_and(|l| l.text().is_empty()) { self.lines.pop_back(); continue; }
@@ -622,9 +636,14 @@ impl Screen {
     }
     fn erase_cells(&mut self, row: usize, from: usize, to: usize) {
         let blank = Cell::erased(&self.pen);
+        let to = to.min(self.lines[row].cells.len());
+        let from = from.min(to);
+        if from < to {
+            self.split_wide(row, from);
+            if to > from { self.split_wide(row, to - 1); }
+        }
         let line = &mut self.lines[row];
-        let to = to.min(line.cells.len());
-        for c in &mut line.cells[from.min(to)..to] { *c = blank; }
+        for c in &mut line.cells[from..to] { *c = blank; }
         if to == line.cells.len() { line.wrapped = false; }
         self.touch(row);
     }
@@ -647,7 +666,12 @@ impl Screen {
             self.view = 0;
         } else if let Some((lines, cursor)) = self.saved_primary.take() {
             self.lines = lines;
-            if save_cursor { self.x = cursor.x; self.y = cursor.y; self.pen = cursor.pen; self.origin = cursor.origin; }
+            if save_cursor {
+                self.x = cursor.x.min(self.cols - 1);
+                self.y = cursor.y.min(self.rows - 1);
+                self.pen = cursor.pen;
+                self.origin = cursor.origin;
+            }
         }
         self.pending_wrap = false;
         self.images_alt_switched();
@@ -666,6 +690,12 @@ impl Screen {
             1006 => self.mouse_sgr = on,
             2004 => self.bracketed_paste = on,
             _ => {}
+        }
+    }
+    /// Bounds queued replies so un-drained bursts cannot grow memory without limit.
+    pub(crate) fn push_reply(&mut self, bytes: &[u8]) {
+        if self.replies.len().saturating_add(bytes.len()) <= 64 * 1024 {
+            self.replies.extend_from_slice(bytes);
         }
     }
     fn save_cursor(&mut self) { self.saved = Saved { x: self.x, y: self.y, pen: self.pen, origin: self.origin }; }
@@ -735,9 +765,9 @@ impl Screen {
 /// `5;N` or `2;R;G;B` (with an optional colour-space id before R in the colon form).
 fn extended(p: &[u16]) -> Option<Color> {
     match p {
-        [5, n, ..] => Some(Color::Indexed(*n as u8)),
-        [2, _, r, g, b] => Some(Color::Rgb(*r as u8, *g as u8, *b as u8)),
-        [2, r, g, b, ..] => Some(Color::Rgb(*r as u8, *g as u8, *b as u8)),
+        [5, n, ..] if *n <= 255 => Some(Color::Indexed(*n as u8)),
+        [2, _, r, g, b] if *r <= 255 && *g <= 255 && *b <= 255 => Some(Color::Rgb(*r as u8, *g as u8, *b as u8)),
+        [2, r, g, b, ..] if *r <= 255 && *g <= 255 && *b <= 255 => Some(Color::Rgb(*r as u8, *g as u8, *b as u8)),
         _ => None,
     }
 }
@@ -799,17 +829,26 @@ impl vte::Perform for Performer<'_> {
             ('@', []) => {
                 let (x, y, cols, blank) = (s.x.min(s.cols - 1), s.y, s.cols, Cell::erased(&s.pen));
                 let n = a(0, 1).min(cols - x);
-                let row = &mut s.lines[y].cells;
-                row[x..].rotate_right(n);
-                row[x..x + n].fill(blank);
+                if n > 0 {
+                    // Only split when shifting inserts inside a wide pair; lead WIDE shifts intact.
+                    if s.lines[y].cells[x].ch == SPACER { s.split_wide(y, x); }
+                    let row = &mut s.lines[y].cells;
+                    row[x..].rotate_right(n);
+                    row[x..x + n].fill(blank);
+                    if row[cols - 1].flags & WIDE != 0 { row[cols - 1].ch = ' '; row[cols - 1].flags &= !WIDE; }
+                }
                 s.touch(y);
             }
             ('P', []) => {
                 let (x, y, cols, blank) = (s.x.min(s.cols - 1), s.y, s.cols, Cell::erased(&s.pen));
                 let n = a(0, 1).min(cols - x);
-                let row = &mut s.lines[y].cells;
-                row[x..].rotate_left(n);
-                row[cols - n..].fill(blank);
+                if n > 0 {
+                    s.split_wide(y, x);
+                    s.split_wide(y, x + n - 1);
+                    let row = &mut s.lines[y].cells;
+                    row[x..].rotate_left(n);
+                    row[cols - n..].fill(blank);
+                }
                 s.touch(y);
             }
             ('L', []) | ('M', []) => {
@@ -846,23 +885,23 @@ impl vte::Perform for Performer<'_> {
                 for p in params.iter() { s.mode(private, p[0], action == 'h'); }
             }
             ('n', []) => match arg(params, 0, 0) {
-                5 => s.replies.extend_from_slice(b"\x1b[0n"),
+                5 => s.push_reply(b"\x1b[0n"),
                 6 => {
                     let row = if s.origin { s.y.saturating_sub(s.top) } else { s.y } + 1;
                     let col = s.x.min(s.cols - 1) + 1;
-                    s.replies.extend_from_slice(alloc::format!("\x1b[{};{}R", row, col).as_bytes());
+                    s.push_reply(alloc::format!("\x1b[{};{}R", row, col).as_bytes());
                 }
                 _ => {}
             },
             // A VT220 with colour, which is what `TERM=xterm-256color` programs expect.
             // `4`: sixel graphics.
-            ('c', []) => s.replies.extend_from_slice(b"\x1b[?62;4;22c"),
+            ('c', []) => s.push_reply(b"\x1b[?62;4;22c"),
             ('S', [b'?']) => s.xtsmgraphics(params),
             ('t', []) if matches!(arg(params, 0, 0), 14 | 16) => s.report_pixels(arg(params, 0, 0)),
-            ('c', [b'>']) => s.replies.extend_from_slice(b"\x1b[>1;10;0c"),
+            ('c', [b'>']) => s.push_reply(b"\x1b[>1;10;0c"),
             ('t', []) if arg(params, 0, 0) == 18 => {
                 let (rows, cols) = (s.rows, s.cols);
-                s.replies.extend_from_slice(alloc::format!("\x1b[8;{};{}t", rows, cols).as_bytes());
+                s.push_reply(alloc::format!("\x1b[8;{};{}t", rows, cols).as_bytes());
             }
             _ => {}
         }
@@ -897,7 +936,11 @@ impl vte::Perform for Performer<'_> {
         let s = &mut *self.0;
         if let [kind, title, ..] = params {
             if *kind == b"0" || *kind == b"2" {
-                s.title = title.iter().copied().take(64).collect();
+                let mut end = title.len().min(64);
+                while end > 0 && core::str::from_utf8(&title[..end]).is_err() && end < title.len() && (title[end] & 0xC0) == 0x80 {
+                    end -= 1;
+                }
+                s.title = title[..end].to_vec();
                 s.title_changed = true;
             }
         }

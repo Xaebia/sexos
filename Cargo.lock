@@ -12093,6 +12093,7 @@ dependencies = [
  "sex-config",
  "sex-fetch",
  "sex-font",
+ "sex-http",
  "sex-pdx",
  "sex-scene-gpu",
  "sex-spell",
@@ -13389,6 +13390,7 @@ dependencies = [
  "linked_list_allocator",
  "organza",
  "sex-gpu-nv",
+ "sex-io-ring",
  "sex-pdx",
  "sha2 0.10.9",
 ]
@@ -13431,6 +13433,7 @@ dependencies = [
  "sex-print",
  "sex-rt",
  "sex-tls",
+ "sex-wg",
  "sex-wifi",
  "spin 0.9.9",
 ]

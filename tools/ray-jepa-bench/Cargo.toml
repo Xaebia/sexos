@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "ray-jepa-bench"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Pure-Rust multi-frame BVH path tracer & Ray-JEPA adaptive-SPP falsification benchmark"
+
+[dependencies]
+sex-soma-abi = { path = "../../crates/sex-soma-abi" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

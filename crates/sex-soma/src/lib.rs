@@ -25,6 +25,8 @@ pub mod contract;
 pub mod ed25519;
 pub mod error;
 pub mod jcs;
+pub mod odp_kv_pager;
+pub mod strata_pager;
 pub mod toml;
 
 pub use arena::{
@@ -48,4 +50,16 @@ pub use contract::{
 pub use ed25519::{build_signing_preimage, format_public_key, format_signature_hex};
 pub use error::SomaError;
 pub use jcs::{canonical_json, canonical_json_string, parse_json, JsonObject, JsonValue};
+pub use odp_kv_pager::{
+    plan_integrated_odp_pass, ChunkAlignment, CoalesceReport, CoalescedNvmeBurst, EvictionPolicy,
+    IntegratedOdpPlan, KvChunkEntry, KvTier, LayerKvRequest, LayerScheduleStep, LayerWorkload,
+    NvmeChunkAddr, OdpPipelinePlan, OdpPipelinePlanner, PagerError, PagerStats, PinPairSlot,
+    PrecisionMode, PrefixHash, PrefixLookupResult, SparseKvPageTable, ATTENTION_SCORE_ONE_Q16,
+    DEFAULT_MAX_COALESCE_BYTES, NVME_CHUNK_4KIB, NVME_CHUNK_64KIB,
+};
+pub use strata_pager::{
+    align_down_4k, align_up_4k, plan_coalesced_reads, schedule_expert_centric_prefill,
+    AdmitResult, CoalescedRead, ExpertBlockRequest, ExpertKey, ExpertPrefillGroup, KvBudgetHint,
+    TinyLfuExpertCache, TokenExpertRoute, TokenWeight, DEFAULT_MAX_GAP_BYTES, PAGE_BYTES,
+};
 pub use toml::parse_toml;

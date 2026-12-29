@@ -12,6 +12,7 @@
 //! The second drive is driven by the small controller below: polled, one I/O
 //! queue, reads through the same bounce lease as the first drive.
 
+use super::ioq;
 use sex_imsm::{Metadata, Volume, SECTOR, TAIL_SECTORS};
 use sex_pdx::{serial_println, BLOCK_ERR_BAD_LEN, BLOCK_ERR_NO_DEVICE, BLOCK_CMD_RUN};
 
@@ -173,41 +174,73 @@ fn second_read(offset: u64, size: u64, dst_va: u64) -> u64 {
     unsafe { (*core::ptr::addr_of_mut!(SECOND)).read(offset, size, dst_va) }
 }
 
-static mut LOOKED: bool = false;
-/// Whether [`look_at_second`] still has to run.
-pub fn look_due() -> bool { unsafe { !LOOKED } }
-/// Once, some time after boot: a second drive that is no part of a RAID volume. It is
-/// identified and its partition table read, for the log. [`Controller`] has no write
-/// command, so nothing can change what is on it.
-pub fn look_at_second(next: &mut Option<sex_pdx::PdxMessage>) {
-    const AFTER_MS: u64 = 20_000;
-    unsafe {
-        if LOOKED { return; }
-        if STATE != State::Plain || sex_pdx::memory_region_info(sex_pdx::SLOT_NVME_HOST_2).is_err() { LOOKED = true; return; }
-    }
-    // The service sleeps until a request comes, and an idle desktop sends none: until
-    // the look is done, sleep in bounded steps. Requests always go first.
-    while sex_pdx::get_ticks() < AFTER_MS {
-        if next.is_none() { *next = sex_pdx::pdx_try_listen_raw(0); }
-        if next.is_some() { return; }
-        if sex_pdx::sys_wait_self_ticks(sex_pdx::SELF_WAIT_MAX_TICKS).is_err() { return; }
-    }
-    unsafe { LOOKED = true; }
+/// Set when the second drive stopped answering and a controller reset did not help, or
+/// helped too often: it is left alone from then on, so it can't hold up the first drive's
+/// requests again.
+static mut SECOND_STUCK: bool = false;
+/// Resets after a command that never ended, since the last read that worked.
+static mut SECOND_RESETS: u32 = 0;
+const MOST_RESETS: u32 = 3;
+/// How long a command of the second drive may take, in ticks (ms). The first drive's
+/// requests wait behind it, so this is far less than the 30 s of the first drive.
+const SECOND_TICKS: u64 = 5_000;
+
+/// `BLOCK_SECOND`: the second drive when it is no part of a RAID volume. [`Controller`]
+/// has no write command, so nothing can change what is on it.
+pub fn second_drive(bring_up: bool) -> u64 {
+    if unsafe { STATE != State::Plain || SECOND_STUCK } || sex_pdx::memory_region_info(sex_pdx::SLOT_NVME_HOST_2).is_err() { return 0; }
+    if !bring_up { return 1; }
     let second = unsafe { &mut *core::ptr::addr_of_mut!(SECOND) };
-    let start = sex_pdx::get_ticks();
-    if !second.init(sex_pdx::SLOT_NVME_HOST_2) { return; }
-    serial_println!("[sexdrive.nvme2.up] ms={}", sex_pdx::get_ticks().saturating_sub(start));
-    report_partitions("nvme2", second.sectors, second_read);
-    // What one command after another gives: a floor, not the drive's speed.
-    const RUNS: u64 = 256;
-    static mut BUF: [u8; BLOCK_CMD_RUN as usize] = [0; BLOCK_CMD_RUN as usize];
-    let start = sex_pdx::get_ticks();
-    for i in 0..RUNS {
-        if (i + 1) * BLOCK_CMD_RUN > second.sectors * SECTOR as u64 { return; }
-        if second.read(i * BLOCK_CMD_RUN, BLOCK_CMD_RUN, core::ptr::addr_of_mut!(BUF) as u64) != 0 { return; }
+    if !second.ready {
+        let (start, first_time) = (sex_pdx::get_ticks(), second.sectors == 0);
+        if !second.init(sex_pdx::SLOT_NVME_HOST_2) { return 0; }
+        serial_println!("[sexdrive.nvme2.up] ms={}", sex_pdx::get_ticks().saturating_sub(start));
+        if first_time { report_partitions("nvme2", second.sectors, second_read); }
     }
-    serial_println!("[sexdrive.nvme2.read] mib={} ms={} writes=0", RUNS * BLOCK_CMD_RUN >> 20, sex_pdx::get_ticks().saturating_sub(start));
+    second.sectors
 }
+
+/// `BLOCK_SECOND_READ`. After sleep the drive has forgotten its queues: it is brought up
+/// again by the first read.
+pub fn second_drive_read(offset: u64, size: u64, dst_va: u64) -> u64 {
+    let sectors = second_drive(true);
+    if offset.checked_add(size).is_none_or(|end| end > sectors * SECTOR as u64) { return BLOCK_ERR_NO_DEVICE; }
+    let mut at = 0;
+    while at < size {
+        let len = (size - at).min(BLOCK_CMD_RUN);
+        let status = again_after_reset(|| second_read(offset + at, len, dst_va + at));
+        if status != 0 { return status; }
+        at += len;
+    }
+    0
+}
+
+/// `read`, and once more if the drive stopped answering during it and could be reset:
+/// nothing the first try asked for is still on its way then.
+fn again_after_reset(read: impl Fn() -> u64) -> u64 {
+    let before = unsafe { SECOND_RESETS };
+    let mut status = read();
+    if status != 0 && unsafe { SECOND_RESETS } != before && second_drive(true) != 0 { status = read(); }
+    if status == 0 { unsafe { SECOND_RESETS = 0; } }
+    status
+}
+
+/// `BLOCK_SECOND_READ_RUNS`: straight into the program memory Files lent to this
+/// driver's devices at `address`.
+pub fn second_drive_read_runs(runs: usize, place: &dyn Fn(usize) -> (u64, u64), size: u64, address: u64) -> u64 {
+    let bytes = second_drive(true) * SECTOR as u64;
+    if (0..runs).any(|i| place(i).0 + place(i).1 > bytes) { return BLOCK_ERR_NO_DEVICE; }
+    again_after_reset(|| unsafe { (*core::ptr::addr_of_mut!(SECOND)).read_runs(runs, place, size, address) })
+}
+
+/// Power is going: the drive hears it (CC.SHN), so it doesn't count an unsafe shutdown.
+pub fn second_shutdown() {
+    let second = unsafe { &*core::ptr::addr_of!(SECOND) };
+    if second.ready { second.w32(0x14, second.r32(0x14) & !(3 << 14) | 1 << 14); }
+}
+
+/// The machine sleeps or woke.
+pub fn second_asleep() { if unsafe { STATE } == State::Plain { unsafe { (*core::ptr::addr_of_mut!(SECOND)).ready = false; } } }
 
 /// Evidence for a bare-metal log: what is on the volume. Reads the first
 /// 16 KiB (the MBR, the GPT header and the first 120 entries) and the backup
@@ -252,17 +285,26 @@ fn report_partitions(of: &str, sectors: u64, read: fn(u64, u64, u64) -> u64) {
 
 // ── The second drive ───────────────────────────────────────────────────────
 
-const Q: u32 = 16;
+const Q: u32 = 32;
+/// Commands of one `read_runs` in flight, and the bytes of each one's PRP list: all of
+/// them in one page. 255 entries would take 1 MiB commands; the lists stop at 128 KiB.
+const LISTS: usize = 16;
+const LIST_BYTES: u64 = super::PAGE_SIZE / LISTS as u64;
+const _: () = assert!(BLOCK_CMD_RUN / super::PAGE_SIZE * 8 <= LIST_BYTES && LISTS < Q as usize);
 const CID_BASE: u16 = 0x8000;
 
 pub struct Controller {
     regs: u64, stride: u64, ready: bool,
-    asq: (u64, u64), acq: (u64, u64), sq: (u64, u64), cq: (u64, u64),
+    asq: (u64, u64), acq: (u64, u64), sq: (u64, u64), cq: (u64, u64), id: (u64, u64),
+    /// PRP lists of `read_runs`.
+    lists: (u64, u64),
     a_tail: u32, a_head: u32, a_phase: u32,
     tail: u32, head: u32, phase: u32, cid: u16,
     /// Most bytes one command may move (the drive's MDTS, at most BLOCK_CMD_RUN).
     run: u64,
     pub sectors: u64,
+    /// Direct reads so far: how many, bytes, TSC cycles.
+    direct: (u64, u64, u64),
     pub serial: [u8; 20],
 }
 
@@ -276,8 +318,8 @@ fn page() -> Option<(u64, u64)> {
 
 impl Controller {
     const fn empty() -> Self {
-        Controller { regs: 0, stride: 4, ready: false, asq: (0, 0), acq: (0, 0), sq: (0, 0), cq: (0, 0),
-            a_tail: 0, a_head: 0, a_phase: 1, tail: 0, head: 0, phase: 1, cid: CID_BASE, run: BLOCK_CMD_RUN, sectors: 0, serial: [0; 20] }
+        Controller { regs: 0, stride: 4, ready: false, asq: (0, 0), acq: (0, 0), sq: (0, 0), cq: (0, 0), id: (0, 0), lists: (0, 0),
+            a_tail: 0, a_head: 0, a_phase: 1, tail: 0, head: 0, phase: 1, cid: CID_BASE, run: BLOCK_CMD_RUN, sectors: 0, direct: (0, 0, 0), serial: [0; 20] }
     }
     fn r32(&self, at: u64) -> u32 { unsafe { core::ptr::read_volatile((self.regs + at) as *const u32) } }
     fn w32(&self, at: u64, v: u32) { unsafe { core::ptr::write_volatile((self.regs + at) as *mut u32, v) } }
@@ -287,11 +329,29 @@ impl Controller {
         let start = sex_pdx::get_ticks();
         loop {
             let csts = self.r32(0x1C);
-            if csts & 2 != 0 { return false; } // controller fatal status
+            if want && csts & 2 != 0 { return false; } // fatal status; disabling is what clears it
             if (csts & 1 != 0) == want { return true; }
             if sex_pdx::get_ticks().saturating_sub(start) > ticks { return false; }
             sex_pdx::sys_yield();
         }
+    }
+
+    /// A command ran out its time. Says what the drive looks like, then stops the
+    /// controller: true when it did stop, so nothing it was asked for still moves.
+    fn stopped(&mut self, what: &str, in_flight: usize) -> bool {
+        self.ready = false;
+        let (csts, seen) = (self.r32(0x1C), unsafe { core::ptr::read_volatile((self.cq.0 + self.head as u64 * 16 + 12) as *const u32) });
+        // All ones: the link to the drive is gone.
+        if csts != u32::MAX { self.w32(0x14, self.r32(0x14) & !1); }
+        let timeout = (self.r32(0) >> 24).max(1) as u64 * 500 + 500;
+        let stopped = csts != u32::MAX && self.wait_ready(false, timeout);
+        unsafe {
+            SECOND_RESETS += 1;
+            SECOND_STUCK = !stopped || SECOND_RESETS > MOST_RESETS;
+            serial_println!("[sexdrive.nvme2.{}.err] reason=timeout in_flight={} csts={:#x} tail={} head={} phase={} seen={:#x} stopped={} resets={}",
+                what, in_flight, csts, self.tail, self.head, self.phase, seen, stopped as u8, SECOND_RESETS);
+        }
+        stopped
     }
 
     /// Bring up the controller leased at `slot`: reset, admin queue, identify,
@@ -318,10 +378,14 @@ impl Controller {
         self.w32(0x0C, u32::MAX); // mask pin interrupts: this driver polls
         if self.r32(0x14) & 1 != 0 { self.w32(0x14, self.r32(0x14) & !1); }
         if !self.wait_ready(false, timeout) { serial_println!("[sexdrive.nvme2.err] reason=disable_timeout"); return false; }
-        let (Some(asq), Some(acq), Some(sq), Some(cq), Some(id)) = (page(), page(), page(), page(), page()) else {
-            serial_println!("[sexdrive.nvme2.err] reason=dma_pages"); return false;
-        };
-        (self.asq, self.acq, self.sq, self.cq) = (asq, acq, sq, cq);
+        // A drive that comes back after sleep gets the pages it had, cleared.
+        for p in [&mut self.asq, &mut self.acq, &mut self.sq, &mut self.cq, &mut self.id, &mut self.lists] {
+            if p.0 != 0 { unsafe { core::ptr::write_bytes(p.0 as *mut u8, 0, super::PAGE_SIZE as usize); } continue; }
+            let Some(new) = page() else { serial_println!("[sexdrive.nvme2.err] reason=dma_pages"); return false; };
+            *p = new;
+        }
+        let (asq, acq, sq, cq, id) = (self.asq, self.acq, self.sq, self.cq, self.id);
+        (self.a_tail, self.a_head, self.a_phase, self.tail, self.head, self.phase) = (0, 0, 1, 0, 0, 1);
         self.w32(0x24, (Q - 1) << 16 | (Q - 1));
         self.w64(0x28, asq.1);
         self.w64(0x30, acq.1);
@@ -370,12 +434,72 @@ impl Controller {
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         self.a_tail = (self.a_tail + 1) % Q;
         self.w32(0x1000, self.a_tail);
-        let wait = super::nvme_wait_completion(self.acq.0, self.a_head, cid, self.a_phase);
-        let done = wait.result.ok()?;
+        let wait = super::nvme_wait(self.acq.0, self.a_head, cid, self.a_phase, false);
+        let Ok(done) = wait.result else { unsafe { SECOND_STUCK = true; } return None; };
         self.a_head = (self.a_head + 1) % Q;
         if self.a_head == 0 { self.a_phase ^= 1; }
         self.w32(0x1000 + self.stride, self.a_head);
         Some((done.dw3 >> 17) & 0x7FFF)
+    }
+
+    /// Writes one read command into the queue; the doorbell is the caller's.
+    fn queue_read(&mut self, cid: u16, lba: u64, sectors: u64, prp1: u64, prp2: u64) {
+        let cmd = [0x02 | (cid as u32) << 16, 1, 0, 0, 0, 0, prp1 as u32, (prp1 >> 32) as u32, prp2 as u32, (prp2 >> 32) as u32,
+            lba as u32, (lba >> 32) as u32, (sectors - 1) as u32, 0, 0, 0];
+        let sqe = (self.sq.0 + self.tail as u64 * 64) as *mut u32;
+        for (i, w) in cmd.iter().enumerate() { unsafe { core::ptr::write_volatile(sqe.add(i), *w); } }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.tail = (self.tail + 1) % Q;
+    }
+
+    /// `runs` of device bytes one after another to device address `to`, with up to `LISTS`
+    /// commands in flight. `to` is program memory lent through the IOMMU: when a command
+    /// never ends and the controller can't be stopped, Files takes the loan back and what
+    /// the drive still writes goes nowhere. The PRP lists are not used again after that.
+    fn read_runs(&mut self, runs: usize, place: &dyn Fn(usize) -> (u64, u64), size: u64, to: u64) -> u64 {
+        if !self.ready { return BLOCK_ERR_NO_DEVICE; }
+        let sector = SECTOR as u64;
+        let began = unsafe { core::arch::x86_64::_rdtsc() };
+        let mut batch = ioq::Batch::new(ioq::Ring::idle(Q, self.tail, self.head, self.phase), ioq::run_pieces(runs, place, self.run), LISTS);
+        let mut cursor = ioq::Cursor::new();
+        while !batch.finished() {
+            let rung = self.tail;
+            while let Some((_, slot)) = batch.next_submit() {
+                let list = sex_pdx::dma_pool::DmaBuffer { virtual_address: self.lists.0 + slot as u64 * LIST_BYTES,
+                    physical_address: self.lists.1 + slot as u64 * LIST_BYTES, length: LIST_BYTES };
+                let next = cursor.next(runs, place, self.run).filter(|p| p.1 + p.2 <= size);
+                let Some((device, at, len, prp2)) = next.and_then(|(d, at, len)| Some((d, at, len, super::prp2_in_slot(&list, to + at, len)?))) else {
+                    batch.stop(); break;
+                };
+                let cid = self.cid; self.cid = self.cid.wrapping_add(1) | CID_BASE;
+                self.queue_read(cid, device / sector, len / sector, to + at, prp2);
+                batch.submitted(slot, cid);
+            }
+            // Only for new commands: writing the tail the drive already has is an invalid
+            // doorbell write (NVMe 2.0, "Invalid Doorbell Write Value").
+            if self.tail != rung { self.w32(0x1000 + 2 * self.stride, self.tail); }
+            if batch.finished() { break; }
+            let wait = super::nvme_wait_for(self.cq.0, batch.ring.cq_head, batch.ring.phase, None, false, SECOND_TICKS, |cid| batch.accepts(cid));
+            let Ok(done) = wait.result else {
+                self.stopped("runs", batch.flight.len());
+                return BLOCK_ERR_NO_DEVICE;
+            };
+            let _ = batch.complete(done.dw2, done.dw3);
+            (self.head, self.phase) = (batch.ring.cq_head, batch.ring.phase);
+            self.w32(0x1000 + 3 * self.stride, self.head);
+        }
+        if !batch.succeeded() {
+            serial_println!("[sexdrive.nvme2.runs.err] reason=status first={:x?} errors={}", batch.first_error(), batch.errors());
+            return BLOCK_ERR_NO_DEVICE;
+        }
+        self.direct.0 += 1;
+        self.direct.1 += size;
+        self.direct.2 += unsafe { core::arch::x86_64::_rdtsc() } - began;
+        if self.direct.0.is_power_of_two() {
+            sex_pdx::serial_record!("[sexdrive.nvme2.direct] reads={} total_mib={} total_mcycles={} runs={} commands={} in_flight_max={}",
+                self.direct.0, self.direct.1 >> 20, self.direct.2 >> 20, runs, batch.submitted_pieces(), batch.most_in_flight);
+        }
+        0
     }
 
     pub fn read(&mut self, offset: u64, size: u64, dst_va: u64) -> u64 {
@@ -399,18 +523,14 @@ impl Controller {
         let Some(prp2) = super::prp2_for(&transfer.buffer, size) else { return BLOCK_ERR_BAD_LEN };
         let (phys, va) = (transfer.buffer.physical_address, transfer.buffer.virtual_address);
         let lba = offset / sector;
-        let cmd = [0x02 | (cid as u32) << 16, 1, 0, 0, 0, 0, phys as u32, (phys >> 32) as u32, prp2 as u32, (prp2 >> 32) as u32,
-            lba as u32, (lba >> 32) as u32, (size / sector - 1) as u32, 0, 0, 0];
-        let sqe = (self.sq.0 + self.tail as u64 * 64) as *mut u32;
-        for (i, w) in cmd.iter().enumerate() { unsafe { core::ptr::write_volatile(sqe.add(i), *w); } }
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        self.tail = (self.tail + 1) % Q;
+        self.queue_read(cid, lba, size / sector, phys, prp2);
         if transfer.submit().is_err() { return BLOCK_ERR_NO_DEVICE; }
         self.w32(0x1000 + 2 * self.stride, self.tail);
-        let wait = super::nvme_wait_completion(self.cq.0, self.head, cid, self.phase);
+        let wait = super::nvme_wait_for(self.cq.0, self.head, self.phase, Some(cid), false, SECOND_TICKS, |seen| seen == cid);
         let Ok(done) = wait.result else {
-            self.ready = false;
-            serial_println!("[sexdrive.nvme2.read.err] reason=timeout cid={} lba={}", cid, lba);
+            // A stopped controller is done with the buffer, as after a completion. Without
+            // that the buffer is lost, and the first drive's queue with it.
+            if self.stopped("read", 1) { let _ = transfer.complete(cid, self.phase, self.phase); }
             return BLOCK_ERR_NO_DEVICE;
         };
         if transfer.complete((done.dw3 & 0xFFFF) as u16, (done.dw3 >> 16) & 1, self.phase).is_err() { return BLOCK_ERR_NO_DEVICE; }

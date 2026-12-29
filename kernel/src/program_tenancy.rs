@@ -64,7 +64,7 @@ fn note(row: &mut Row, view: usize, va: u64) -> bool {
 /// `f` on the row's pool entry; a span it opened reaches cores via lazy view epoch.
 fn with_row(target: u32, f: impl FnOnce(&mut Row, usize) -> bool) {
     let Some(view) = view_of(target) else { return };
-    let flush = f(&mut POOL.lock()[view - 1], view);
+    let flush = f(&mut crate::smp::tlb_spin_lock(&POOL)[view - 1], view);
     if flush { crate::views::flush_open(view); }
 }
 /// At BOOT: the row's arena, which no one else maps into.
@@ -76,7 +76,7 @@ pub fn arena(target: u32, base: u64, bytes: u64) {
 /// view at once if views exist (BOOT reserves successors after `claim_regions`).
 pub fn boot_pages(target: u32, pages: &[PrivatePage]) {
     let Some(view) = view_of(target) else { return };
-    let mut pool = POOL.lock();
+    let mut pool = crate::smp::tlb_spin_lock(&POOL);
     pool[view - 1].boot.extend_from_slice(pages);
     if crate::views::ready() && claim_boot(&mut pool, view) != 0 { drop(pool); crate::views::flush_open(view); }
 }
@@ -108,7 +108,7 @@ fn boot_span_alone(pool: &[Row], me: usize, span: u64) -> bool {
 /// closed everywhere but in its own view.
 pub fn claim_regions() {
     views::init();
-    let mut pool = POOL.lock();
+    let mut pool = crate::smp::tlb_spin_lock(&POOL);
     for (target, view) in INCARNATIONS.iter().filter_map(|r| view_of(r.target).map(|v| (r.target, v))) {
         let pd = crate::ipc::DOMAIN_REGISTRY.get(target).expect("PROGRAM_POOL_DOMAIN");
         let (mut pages, mut owned) = (0, Vec::new());

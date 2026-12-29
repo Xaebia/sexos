@@ -21,10 +21,14 @@ pub struct Contact {
 
 impl Contact {
     pub fn formatted(&self) -> String {
-        if self.name.is_empty() || self.name.eq_ignore_ascii_case(&self.email) {
-            self.email.clone()
+        let email = self.email.trim();
+        let clean = clean_display_name(&self.name, email);
+        if clean.is_empty() {
+            email.to_string()
+        } else if clean.contains([',', ';', ':', '<', '>', '@', '"', '(', ')', '\\', '.']) {
+            format!("\"{}\" <{}>", clean.replace('\\', "\\\\").replace('"', "\\\""), email)
         } else {
-            format!("{} <{}>", self.name, self.email)
+            format!("{clean} <{email}>")
         }
     }
 }
@@ -41,7 +45,7 @@ impl ContactCache {
 
     pub fn observe(&mut self, name: &str, email: &str, timestamp: i64) {
         let email_norm = email.trim().to_ascii_lowercase();
-        if !compose::valid_address(&email_norm) {
+        if email_norm.contains(['<', '>']) || !compose::valid_address(&email_norm) {
             return;
         }
         let clean_name = clean_display_name(name, &email_norm);
@@ -75,15 +79,15 @@ impl ContactCache {
 
     /// Parses comma-separated RFC 5322 addresses (`Alice <a@x.org>, b@x.org`).
     pub fn observe_header(&mut self, header: &str, timestamp: i64) {
+        if header.chars().any(char::is_control) {
+            return;
+        }
         for part in split_address_list(header) {
             let trimmed = part.trim();
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || !compose::valid_address(trimmed) {
                 continue;
             }
             let addr = message::address(trimmed);
-            if !compose::valid_address(addr) {
-                continue;
-            }
             let name = extract_display_name(trimmed);
             self.observe(&name, addr, timestamp);
         }
@@ -157,14 +161,41 @@ impl ContactCache {
             let name = f.next().map(unesc).unwrap_or_default();
             let count = f.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1).max(1);
             let last_seen = f.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-            if compose::valid_address(&email) {
-                cache.items.push(Contact {
-                    name,
-                    email: email.to_ascii_lowercase(),
-                    count,
-                    last_seen,
-                });
+            let email_norm = email.trim().to_ascii_lowercase();
+            if email_norm.contains(['<', '>']) || !compose::valid_address(&email_norm) {
+                continue;
             }
+            let clean_name = clean_display_name(&name, &email_norm);
+            if let Some(existing) = cache.items.iter_mut().find(|c| c.email == email_norm) {
+                existing.count = existing.count.saturating_add(count);
+                if last_seen > existing.last_seen {
+                    existing.last_seen = last_seen;
+                }
+                if existing.name.is_empty() && !clean_name.is_empty() {
+                    existing.name = clean_name;
+                }
+                continue;
+            }
+            if cache.items.len() >= MAX_CONTACTS {
+                if let Some((worst_idx, _)) = cache
+                    .items
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, c)| (c.count, c.last_seen))
+                {
+                    let worst = &cache.items[worst_idx];
+                    if (count, last_seen) <= (worst.count, worst.last_seen) {
+                        continue;
+                    }
+                    cache.items.swap_remove(worst_idx);
+                }
+            }
+            cache.items.push(Contact {
+                name: clean_name,
+                email: email_norm,
+                count,
+                last_seen,
+            });
         }
         cache
     }
@@ -236,7 +267,10 @@ fn extract_display_name(raw: &str) -> String {
 
 fn clean_display_name(name: &str, email: &str) -> String {
     let trimmed = name.trim().trim_matches('"').trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(email) || trimmed.contains(['\t', '\n', '\r']) {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(email)
+        || trimmed.chars().any(|c| c.is_control() || c == '<' || c == '>')
+    {
         String::new()
     } else {
         trimmed.to_string()

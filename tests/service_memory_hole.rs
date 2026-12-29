@@ -4,7 +4,7 @@
 //! - CAS single-winner prevents double-free across 2 racing threads (plus failing non-CAS mutant)
 //! - `app_resources::lent()` blocks freeing lent/unconfirmed frames in `hole`, `hole_range`, and `empty`
 //! - `DRAINING` sentinel blocks concurrent refill during `lent()` check AND during `flush_pages()`
-//! - `hole_range(512)` fires 1 batched `flush_pages` outside `ARENAS.lock()` (never 512 IPIs)
+//! - `hole_range(512)` fires 8 chunked (64-page / 1 KiB stack) `flush_pages` outside `ARENAS` (never 512 IPIs)
 //! - Multi-chunk 2048-page `hole_range` and `empty()` do ZERO heap allocations and strictly order every `give(frame)` after its chunk's `flush_pages`
 //! - Out-of-arena, cross-PD, misaligned, zero-length, and arithmetic-overflow ranges are rejected
 #![allow(dead_code)]
@@ -514,7 +514,7 @@ fn pre_flush_concurrent_refill_blocked_until_shootdown_completes() {
 }
 
 #[test]
-fn hole_range_512_fires_one_batched_flush_outside_arenas_lock() {
+fn hole_range_512_fires_chunked_flushes_outside_arenas_lock() {
     let _serial = TEST_LOCK.lock().unwrap();
     let (base, _) = init_arenas();
     ensure_grown(11, 512);
@@ -525,9 +525,10 @@ fn hole_range_512_fires_one_batched_flush_outside_arenas_lock() {
     // Route via Files self-only DECOMMIT entry point too!
     let reply = service_memory::decommit(11, program_memory::DECOMMIT << 56, base, 512).unwrap();
     assert_eq!(reply, [program_memory::OK, 0, 0]);
-    assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 1, "must call flush_pages ONCE for 512 pages");
-    assert_eq!(FLUSH_LAST_COUNT.load(Ordering::SeqCst), 512);
-    assert_eq!(FLUSH_IPIS.load(Ordering::SeqCst), 1, "512 pages must collapse to 1 EVERYTHING IPI, never 512");
+    assert_eq!(core::mem::size_of::<[(u64, u64); 64]>(), 1024, "CHUNK=64 keeps stack buffer to 1 KiB");
+    assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 8, "512 pages / CHUNK(64) = 8 batched flushes");
+    assert_eq!(FLUSH_LAST_COUNT.load(Ordering::SeqCst), 64);
+    assert_eq!(FLUSH_IPIS.load(Ordering::SeqCst), 8, "8 chunks of 64 collapse to 8 EVERYTHING IPIs, never 512");
     assert_eq!(service_memory::present(11), 0);
 
     {
@@ -559,22 +560,22 @@ fn multi_chunk_2048_pages_zero_heap_allocs_and_strict_flush_order() {
     // Pre-reserve test harness's FREED_LOG so any heap allocation observed comes strictly from `service_memory`.
     program_frames::FREED_LOG.lock().unwrap().reserve(4096);
 
-    // 1. `hole_range(2048)` across 4 stack chunks of 512 pages: 0 heap allocs, 4 EVERYTHING IPIs.
+    // 1. `hole_range(2048)` across 32 stack chunks of 64 pages (1 KiB): 0 heap allocs, 32 EVERYTHING IPIs.
     let e0 = FLUSH_EPOCH.load(Ordering::SeqCst);
     let allocs_before = ALLOC_CALLS.load(Ordering::SeqCst);
     assert_eq!(service_memory::hole_range(11, base, 2048, false), program_memory::OK);
     let allocs_after = ALLOC_CALLS.load(Ordering::SeqCst);
 
     assert_eq!(allocs_after, allocs_before, "drain_range must perform ZERO heap allocations");
-    assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 4, "2048 pages / CHUNK(512) = 4 batched flushes");
-    assert_eq!(FLUSH_IPIS.load(Ordering::SeqCst), 4, "4 chunks collapse to 4 EVERYTHING IPIs");
+    assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 32, "2048 pages / CHUNK(64) = 32 batched flushes");
+    assert_eq!(FLUSH_IPIS.load(Ordering::SeqCst), 32, "32 chunks collapse to 32 EVERYTHING IPIs");
     assert_eq!(service_memory::present(11), 0);
     {
         let log = program_frames::FREED_LOG.lock().unwrap();
         assert_eq!(log.len(), 2048);
-        for chunk in 0..4usize {
+        for chunk in 0..32usize {
             let expected_epoch = e0 + chunk + 1;
-            for &(_, ep) in &log[chunk * 512..(chunk + 1) * 512] {
+            for &(_, ep) in &log[chunk * 64..(chunk + 1) * 64] {
                 assert_eq!(ep, expected_epoch, "every frame in chunk {chunk} must be freed strictly after its chunk's flush_pages");
             }
         }
@@ -590,15 +591,15 @@ fn multi_chunk_2048_pages_zero_heap_allocs_and_strict_flush_order() {
     let allocs_after = ALLOC_CALLS.load(Ordering::SeqCst);
 
     assert_eq!(allocs_after, allocs_before, "empty() must perform ZERO heap allocations");
-    assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 4);
-    assert_eq!(FLUSH_IPIS.load(Ordering::SeqCst), 4);
+    assert_eq!(FLUSH_CALLS.load(Ordering::SeqCst), 32);
+    assert_eq!(FLUSH_IPIS.load(Ordering::SeqCst), 32);
     assert_eq!(service_memory::present(11), 0);
     {
         let log = program_frames::FREED_LOG.lock().unwrap();
         assert_eq!(log.len(), 2048);
-        for chunk in 0..4usize {
+        for chunk in 0..32usize {
             let expected_epoch = e1 + chunk + 1;
-            for &(_, ep) in &log[chunk * 512..(chunk + 1) * 512] {
+            for &(_, ep) in &log[chunk * 64..(chunk + 1) * 64] {
                 assert_eq!(ep, expected_epoch);
             }
         }

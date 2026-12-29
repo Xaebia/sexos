@@ -8,6 +8,8 @@ on:
     branches-ignore: [master]
     paths:
     - 'ports/jsc/**'
+    - 'scripts/jsc_gate.py'
+    - 'scripts/ci/publish_programs.sh'
     - 'crates/sex-libc/**'
     - 'crates/sex-std/**'
     - 'crates/sex-app/**'
@@ -27,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: jsc-${{ github.ref }}
@@ -34,9 +37,14 @@ concurrency:
 
 jobs:
   jsc:
-    name: jsc builds for SexOS
+    name: jsc builds for SexOS (${{ matrix.engine }})
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        # interpreter: the proven one. jit: baseline and DFG, code pages through SEAL/OPEN.
+        engine: [interpreter, jit]
     steps:
     - uses: actions/checkout@v4
     - name: Tools
@@ -65,6 +73,7 @@ jobs:
     - name: Build the sysroot (with ICU)
       run: SEXOS_SYSROOT_PACKAGES="icu" bash scripts/build_sysroot.sh
     - name: Port gate, sex-libc tests & Kaleidoscope check
+      if: matrix.engine == 'interpreter'
       run: |
         cargo test --locked -p sex-libc
         export __CARGO_TESTS_ONLY_SRC_ROOT="$(python3 scripts/sex_std_source.py)"
@@ -75,8 +84,9 @@ jobs:
     - name: Build jsc + sexos_jsc_bridge
       run: |
         set -o pipefail
-        JSC_KEEP_GOING=1 bash ports/jsc/build_jsc.sh "$RUNNER_TEMP/jsc" 2>&1 | tee "$RUNNER_TEMP/jsc-build.log" | tail -n 400
+        JSC_JIT=${{ matrix.engine == 'jit' && '1' || '0' }} JSC_KEEP_GOING=1 bash ports/jsc/build_jsc.sh "$RUNNER_TEMP/jsc" 2>&1 | tee "$RUNNER_TEMP/jsc-build.log" | tail -n 400
     - name: Link Kaleidoscope against real JavaScriptCore (cfg(sexos_jsc))
+      if: matrix.engine == 'interpreter'
       run: |
         export __CARGO_TESTS_ONLY_SRC_ROOT="$(python3 scripts/sex_std_source.py)"
         export SEXOS_JSC_LIB_DIR="$RUNNER_TEMP/jsc/build/lib"
@@ -102,10 +112,92 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: jsc-build
+        name: jsc-build-${{ matrix.engine }}
+        retention-days: 7
         path: |
           ${{ runner.temp }}/jsc-build.log
           ${{ runner.temp }}/jsc-errors.txt
           ${{ runner.temp }}/jsc/build/bin/jsc
           ${{ runner.temp }}/jsc/build/bin/jsc_smoke_eval
+        if-no-files-found: ignore
+
+  run:
+    # First runs of jsc on SexOS, under QEMU, on the newest image master's CI packed
+    # (jsc is one static program: it needs no rebuild of the system).
+    name: jsc runs on SexOS (QEMU, ${{ matrix.engine }})
+    runs-on: ubuntu-26.04
+    needs: jsc
+    if: ${{ !cancelled() }}
+    timeout-minutes: 150
+    permissions:
+      contents: write   # the program that ran is kept on a vendor/ branch (see the last step)
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [interpreter, jit]
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 40
+    - uses: ./.github/actions/setup
+      with:
+        media: "false"
+        target-cache: none
+        limine: "false"
+    - uses: actions/download-artifact@v4
+      with:
+        name: jsc-build-${{ matrix.engine }}
+        path: ${{ runner.temp }}/jsc-build
+    - name: The packed image of this system, else master's newest
+      # A branch that changes the system (kernel, libc calls) needs its own image: the
+      # pull request's CI run packs one per commit. Any commit back to the last one that
+      # changed something outside the jsc port and the C library (both are inside the one
+      # static jsc program, not in the image) has the same system, so its image serves.
+      run: |
+        got() { [ -f "$RUNNER_TEMP/sexos-image/image.tar.zst" ]; }
+        same=()
+        for c in $(git rev-list --first-parent -n 30 HEAD); do
+          if [ -n "$(git diff --name-only "$c" HEAD -- . ':!ports/jsc' ':!scripts/jsc_gate.py' ':!scripts/webshot_gate.py' ':!.github/workflows/jsc.yml' ':!docs' ':!crates/sex-libc' ':!crates/sex-std' ':!apps/cxxhello' ':!ports/webkit' ':!.github/workflows/webcore.yml' ':!apps/prism' ':!scripts/prism_gate.py' ':!scripts/big_program.py' ':!scripts/program_std_gate.py' ':!scripts/build_prism.sh' ':!scripts/ci/publish_programs.sh' ':!scripts/key_bytes_fix.py')" ]; then break; fi
+          same+=("$c")
+        done
+        echo "[jsc.run] commits with this system: ${same[*]}"
+        for try in $(seq 1 100); do
+          for c in "${same[@]}"; do
+            for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$c" --limit 5 --json databaseId --jq '.[].databaseId'); do
+              if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
+                echo "[jsc.run] image of this system (commit $c), from CI run $id"; break 2
+              fi
+            done
+          done
+          got && break
+          busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --limit 5 --json status --jq '[.[] | select(.status != "completed")] | length')
+          [ "$busy" = "0" ] && break
+          sleep 60
+        done
+        if ! got; then
+          for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch master --limit 30 --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
+              echo "[jsc.run] NOT this commit's system: image of master, from CI run $id"; break
+            fi
+          done
+        fi
+        got || { echo "no sexos-image artifact found for this commit or on master's recent CI runs (they are kept 2 days)"; exit 1; }
+        tar -I zstd -xf "$RUNNER_TEMP/sexos-image/image.tar.zst"
+        rm -rf "$RUNNER_TEMP/sexos-image"
+    - name: jsc runs
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-jsc.img"
+        python3 scripts/jsc_gate.py --iso sexos-v1.0.0.iso --jsc "$(find "$RUNNER_TEMP/jsc-build" -name jsc -type f | head -1)" \
+          --source-disk "$RUNNER_TEMP/blank-jsc.img" --out "$RUNNER_TEMP/jsc-run" ${{ matrix.engine == 'jit' && '--jit' || '' }}
+    - name: Keep the jsc that ran on vendor/jsc-${{ matrix.engine }}-programs-<commit>
+      # The x17 is fed from git: it cannot fetch CI artifacts.
+      run: bash scripts/ci/publish_programs.sh "jsc-${{ matrix.engine }}" "$(find "$RUNNER_TEMP/jsc-build" -name jsc -type f | head -1)"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: jsc-run-${{ matrix.engine }}
+        path: ${{ runner.temp }}/jsc-run/*.log
         if-no-files-found: ignore

@@ -80,7 +80,9 @@ pub struct Pick {
 }
 
 impl Pick {
-    pub fn fixup_name(&self) -> &'static str { FIXUPS[self.fixup as usize].name }
+    pub fn fixup_name(&self) -> &'static str {
+        FIXUPS.get(self.fixup as usize).map_or("unknown", |f| f.name)
+    }
 }
 
 fn quirk_match(vendor: u16, device: u16, q: &Quirk) -> bool {
@@ -92,7 +94,7 @@ fn pick_ssid(ids: &Ids, table: &'static [Quirk]) -> Option<(&'static Quirk, How)
     let (pv, pd) = ids.pci_ssid;
     let (cv, cd) = ((ids.codec_ssid >> 16) as u16, ids.codec_ssid as u16);
     for q in table {
-        if pv == 0 || pd == 0 || q.codec_ssid {
+        if pv == 0 || pv == 0xffff || pd == 0 || q.codec_ssid {
             if quirk_match(cv, cd, q) { return Some((q, How::CodecSsid)); }
         } else if quirk_match(pv, pd, q) {
             return Some((q, How::PciSsid));
@@ -103,6 +105,8 @@ fn pick_ssid(ids: &Ids, table: &'static [Quirk]) -> Option<(&'static Quirk, How)
 
 /// Linux's IGNORE_SEQ_ASSOC: everything but the sequence and association fields.
 const IGNORE_SEQ_ASSOC: u32 = !(0x0000_000f | 0x0000_00f0);
+/// Port connectivity mask (HDA 1.0a bits 31:30).
+const PORT_CONN_MASK: u32 = 0xc000_0000;
 /// Port connectivity "no physical connection" (bits 31:30 = 01).
 const NOT_CONNECTED: u32 = 0x4000_0000;
 
@@ -114,12 +118,12 @@ fn pins_match(codec_pins: &[(u8, u32)], table: &[(u8, u32)], match_all: bool) ->
             if tn != nid { continue; }
             found = true;
             if tv & IGNORE_SEQ_ASSOC == cfg & IGNORE_SEQ_ASSOC
-                || (cfg & 0xf000_0000 == NOT_CONNECTED && tv & 0xf000_0000 == NOT_CONNECTED) {
+                || (cfg & PORT_CONN_MASK == NOT_CONNECTED && tv & PORT_CONN_MASK == NOT_CONNECTED) {
                 break;
             }
             return false;
         }
-        if match_all && !found && cfg & 0xf000_0000 != NOT_CONNECTED { return false; }
+        if match_all && !found && cfg & PORT_CONN_MASK != NOT_CONNECTED { return false; }
     }
     true
 }
@@ -134,7 +138,9 @@ fn pick_pins(ids: &Ids, pins: &[(u8, u32)], table: &'static [PinQuirk], all: boo
 
 /// ALC282_FIXUP_ASUS_TX300's id: alc269_probe drops it on ALC294 (the ROG Strix
 /// G17 shares the TX300's subsystem id, bko#214101).
-fn is_tx300(fixup: u16) -> bool { FIXUPS[fixup as usize].name == "ALC282_FIXUP_ASUS_TX300" }
+fn is_tx300(fixup: u16) -> bool {
+    FIXUPS.get(fixup as usize).is_some_and(|f| f.name == "ALC282_FIXUP_ASUS_TX300")
+}
 
 /// Pick the fixup the way alc269_probe does: subsystem table, pin table, fallback
 /// pin table, vendor table. `pins`: every pin's (nid, default config) as the BIOS
@@ -160,11 +166,11 @@ pub fn walk(id: u16, f: &mut impl FnMut(&'static Fixup)) { walk_at(id, 0, f) }
 
 fn walk_at(mut id: u16, mut depth: u32, f: &mut impl FnMut(&'static Fixup)) {
     loop {
-        let fix = &FIXUPS[id as usize];
+        let Some(fix) = FIXUPS.get(id as usize) else { return; };
         depth += 1;
         if depth > 10 { return; }
         if fix.before {
-            if let Some(c) = fix.chain { walk_at(c, depth + 1, f); }
+            if let Some(c) = fix.chain { walk_at(c, depth, f); }
         }
         f(fix);
         match fix.chain {
@@ -239,6 +245,10 @@ impl Plan {
         let mut p = Plan::empty();
         p.pick = pick;
         let Some(pk) = pick else { return p };
+        if (pk.fixup as usize) >= FIXUPS.len() {
+            p.overflow = true;
+            return p;
+        }
         walk(pk.fixup, &mut |fix| p.add(fix));
         p
     }
@@ -288,9 +298,16 @@ impl Plan {
             Effect::MicPolarity(p) => self.mic_polarity = p,
             Effect::Gpio { mask, dir, data } => { self.gpio_mask |= mask; self.gpio_dir |= dir; self.gpio_data |= data; }
             Effect::Conn(nid, list) => {
-                if self.conn_count < self.conns.len() {
-                    let mut c = [0u8; 4];
-                    c[..list.len()].copy_from_slice(list);
+                if list.len() > 4 {
+                    self.overflow = true;
+                    return;
+                }
+                let mut c = [0u8; 4];
+                c[..list.len()].copy_from_slice(list);
+                let n = self.conn_count.min(self.conns.len());
+                if let Some(existing) = self.conns[..n].iter_mut().find(|e| e.0 == nid) {
+                    *existing = (nid, c, list.len() as u8);
+                } else if self.conn_count < self.conns.len() {
                     self.conns[self.conn_count] = (nid, c, list.len() as u8);
                     self.conn_count += 1;
                 } else { self.overflow = true; }
@@ -302,11 +319,11 @@ impl Plan {
         }
     }
 
-    pub fn pins(&self) -> &[(u8, u32)] { &self.pins[..self.pin_count] }
-    pub fn verbs(&self) -> &[(u8, u16, u16)] { &self.verbs[..self.verb_count] }
-    pub fn pinctls(&self) -> &[(u8, u8)] { &self.pinctls[..self.pinctl_count] }
+    pub fn pins(&self) -> &[(u8, u32)] { &self.pins[..self.pin_count.min(MAX_PINS)] }
+    pub fn verbs(&self) -> &[(u8, u16, u16)] { &self.verbs[..self.verb_count.min(MAX_VERBS)] }
+    pub fn pinctls(&self) -> &[(u8, u8)] { &self.pinctls[..self.pinctl_count.min(MAX_PINS)] }
     pub fn conn(&self, nid: u8) -> Option<&[u8]> {
-        self.conns[..self.conn_count].iter().find(|c| c.0 == nid).map(|c| &c.1[..c.2 as usize])
+        self.conns[..self.conn_count.min(self.conns.len())].iter().find(|c| c.0 == nid).map(|c| &c.1[..(c.2 as usize).min(4)])
     }
     pub fn is_empty(&self) -> bool { self.pick.is_none() }
 
@@ -317,7 +334,26 @@ impl Plan {
 
     /// Linux HDA_FIXUP_ACT_PROBE: fixup verbs and pin controls.
     pub fn apply_probe(&self, c: &mut impl Codec) {
-        for &(nid, v, p) in self.verbs() { c.write(nid, v as u32, p as u32); }
+        let mut coef_nids = [(0u8, false); 8];
+        let mut coef_count = 0usize;
+        for &(nid, v, p) in self.verbs() {
+            let v32 = v as u32;
+            if v32 == verb::SET_COEF_INDEX {
+                let ok = c.write_ok(nid, v32, p as u32);
+                if let Some(slot) = coef_nids[..coef_count].iter_mut().find(|s| s.0 == nid) {
+                    slot.1 = ok;
+                } else if coef_count < coef_nids.len() {
+                    coef_nids[coef_count] = (nid, ok);
+                    coef_count += 1;
+                }
+            } else if v32 == verb::SET_PROC_COEF {
+                if coef_nids[..coef_count].iter().find(|s| s.0 == nid).is_none_or(|s| s.1) {
+                    c.write(nid, v32, p as u32);
+                }
+            } else {
+                c.write(nid, v32, p as u32);
+            }
+        }
         for &(nid, ctl) in self.pinctls() { c.write(nid, verb::SET_PIN_WIDGET_CONTROL, ctl as u32); }
     }
 
@@ -348,16 +384,20 @@ fn led(c: &mut impl Codec, afg: u8, gpio_data: &mut u8, l: Led, polarity: bool, 
         }
         Led::Gpio { mask } => {
             // alc_update_gpio_led(mask, polarity, enabled = !lit): the bit is set
-            // when !enabled, after the polarity flip.
+            // when !enabled, after the polarity flip. Only commit gpio_data if
+            // the codec answered the write so state never desyncs on bus error.
             let enabled = !lit != polarity;
-            let old = *gpio_data;
-            if !enabled { *gpio_data |= mask } else { *gpio_data &= !mask }
-            if old != *gpio_data { c.write(afg, verb::SET_GPIO_DATA, *gpio_data as u32); }
+            let new = if !enabled { *gpio_data | mask } else { *gpio_data & !mask };
+            if new != *gpio_data && c.write_ok(afg, verb::SET_GPIO_DATA, new as u32) {
+                *gpio_data = new;
+            }
         }
         Led::Vref { pin } => {
             let on_ = lit != polarity;
-            let cur = c.verb(pin, verb::GET_PIN_WIDGET_CONTROL, 0).unwrap_or(0) & 0xff;
-            let v = (cur & !pinctl::VREFEN) | if on_ { pinctl::VREF_80 } else { pinctl::VREF_HIZ };
+            let Some(cur) = c.verb(pin, verb::GET_PIN_WIDGET_CONTROL, 0).filter(|&v| v != u32::MAX) else {
+                return;
+            };
+            let v = ((cur & 0xff) & !pinctl::VREFEN) | if on_ { pinctl::VREF_80 } else { pinctl::VREF_HIZ };
             c.write(pin, verb::SET_PIN_WIDGET_CONTROL, v);
         }
     }

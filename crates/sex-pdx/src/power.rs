@@ -200,6 +200,9 @@ pub const OP_DISPLAY_BACKLIGHT: u64 = 0x50F4;
 pub const BACKLIGHT_SET_PERCENT: u64 = 2;
 /// How long the kernel waits for Files, in timer ticks (about a millisecond each).
 pub const FLUSH_TICKS: u64 = 5000;
+/// How long the kernel waits for the ACPI service's `ready` after `OP_PREPARE` (it
+/// releases a running RTX first: GSP unload takes about 5.5 s).
+pub const FIRMWARE_TICKS: u64 = 10_000;
 
 pub const OK: u64 = 0;
 pub const DENIED: u64 = u64::MAX;
@@ -398,6 +401,11 @@ pub const FANS_LOW: u8 = 1;
 pub const FANS_MEDIUM: u8 = 2;
 pub const FANS_HIGH: u8 = 3;
 pub const FANS_COOL70: u8 = 4;
+/// Cap the CPU package's power (Intel PL1 and PL2) at `value` watts; 0 gives the firmware's
+/// limits back. Off (0) by default: a cap makes the machine cooler and slower under long
+/// loads. Handled in the kernel (MSR 0x610); refused (`DENIED`) when the firmware locked it.
+/// Logs `[acpi.cpu.cap]`. `PROFILE` right is enough (Spindle's `cpucap`). ABI 2026-12-25: new.
+pub const CTL_CPU_CAP: u64 = 11;
 pub const BUTTON_FALLBACK_TICKS: u64 = 10_000;
 pub const fn control_word(command: u64, value: u8) -> u64 { command | (value as u64) << 8 }
 
@@ -487,6 +495,7 @@ pub fn request(op: u64) -> Result<(), u64> {
 /// Files: restart in `seconds` unless called again (0 clears it), see [`TRIAL_WATCH`].
 pub fn trial_watch(seconds: u64) -> u64 { call(TRIAL_WATCH, seconds)[0] }
 /// Files: everything is on the disk (`flushed`), or it could not be (the kernel goes ahead).
+/// The ACPI service (`FIRMWARE` right): its devices are ready for the power change.
 pub fn ready(flushed: bool) -> u64 { call(READY, flushed as u64)[0] }
 /// Cuts the power now (`CUT`); returns only when refused.
 pub fn cut() -> u64 { call(CUT, CUT_CONFIRM)[0] }

@@ -671,5 +671,168 @@ fn repair_refuses_to_overwrite_currently_booted_active_slot() {
     assert!(d.0[store_range] == store_snap[..]);
 }
 
+#[test]
+fn hardened_install_guards_overflows_io_errors_and_menu_injection() {
+    struct ZeroDev(u64);
+    impl BlockDev for ZeroDev {
+        fn sectors(&self) -> u64 { self.0 }
+        fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error> {
+            if buf.len() % SECTOR != 0 { return Err(Error::Invalid); }
+            let n = (buf.len() / SECTOR) as u64;
+            if lba.checked_add(n).is_none_or(|e| e > self.0) { return Err(Error::Invalid); }
+            buf.fill(0);
+            Ok(())
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> Result<(), Error> { Err(Error::Io) }
+    }
+
+    // 1. FreeSpace(Some(u64::MAX)) and near-u64::MAX must return Invalid/NoSpace without panic.
+    let mut blank = ZeroDev(4 * 1024 * 2048); // 4 GiB virtual blank disk
+    assert_eq!(plan(&mut blank, Mode::FreeSpace(Some(u64::MAX)), &seeds(11)).unwrap_err(), Error::Invalid);
+    assert_eq!(
+        plan(&mut blank, Mode::FreeSpace(Some(u64::MAX - ALIGN + 1)), &seeds(11)).unwrap_err(),
+        Error::NoSpace
+    );
+
+    // 2. aligned_inside near u64::MAX returns None without panic.
+    assert_eq!(aligned_inside(u64::MAX, u64::MAX), None);
+    assert_eq!(aligned_inside(u64::MAX - 5, u64::MAX), None);
+
+    // 3. probe_store_sexfs must not truncate upper 32 bits of a future 64-bit version into v2.
+    let store_sectors = STORE_BASE_LBA + 32;
+    let mut store_dev = MemDev(vec![0u8; store_sectors as usize * SECTOR]);
+    let sb_off = STORE_BASE_LBA as usize * SECTOR;
+    let mut sb = [0u8; SECTOR];
+    sb[0..8].copy_from_slice(&SEXFS_MAGIC_SB.to_le_bytes());
+    let future_ver = (1u64 << 32) | (SEXFS_VERSION as u64);
+    sb[8..16].copy_from_slice(&future_ver.to_le_bytes());
+    sb[16..24].copy_from_slice(&7u64.to_le_bytes());
+    let sum = sexfs_checksum(&sb[..56]);
+    sb[56..64].copy_from_slice(&sum.to_le_bytes());
+    store_dev.0[sb_off..sb_off + SECTOR].copy_from_slice(&sb);
+    assert_eq!(
+        probe_store_sexfs(&mut store_dev, Extent { first: 0, sectors: store_sectors }).unwrap(),
+        StoreHealth::TooNew { version: u32::MAX }
+    );
+
+    // 4. Menu generation drops hostile loader paths with newlines/control chars and strips `:`/` ` prefix.
+    let img_cfg = "TIMEOUT=3\n:SexOS\n    PROTOCOL=limine\n    KERNEL_PATH=boot:///kernel\n";
+    let slot = Guid::random([9; 16]);
+    let rendered = menu(
+        img_cfg,
+        slot,
+        &[
+            Other { name: String::from("Evil"), loader: String::from("/EFI/A.EFI\n:Injected\n    PROTOCOL=limine") },
+            Other { name: String::from("::Windows"), loader: String::from("/EFI/Microsoft/Boot/bootmgfw.efi") },
+            Other { name: String::from(": :WindowsSpaced"), loader: String::from("/EFI/Microsoft/Boot/alt.efi") },
+            Other { name: String::from(": :"), loader: String::from("/EFI/BOOT/FALLBACK.EFI") },
+        ],
+    )
+    .unwrap();
+    let text = core::str::from_utf8(&rendered).unwrap();
+    assert!(!text.contains(":Injected"), "injected entry leaked into menu:\n{text}");
+    assert!(!text.contains("\n::"), "submenu header must never be injected:\n{text}");
+    assert!(text.contains("\n:Windows\n"), "leading colons should be stripped:\n{text}");
+    assert!(text.contains("\n:WindowsSpaced\n"), "alternating colon/space prefix must be stripped:\n{text}");
+    assert!(text.contains("\n:Other\n"), "colon/space-only name must fall back to Other:\n{text}");
+
+    // 5. compose rejects a submenu-only config (no top-level `:` entry).
+    let submenu_only = "TIMEOUT=3\n::Submenu\n    PROTOCOL=limine\n";
+    assert_eq!(
+        compose(submenu_only, slot, &[], &crate::update::State::fresh()).unwrap_err(),
+        Error::Corrupt
+    );
+
+    // 6. Error::Io during ESP fallback/directory probing must propagate, never silently set fallback_free.
+    struct SparseDisk {
+        total: u64,
+        head: Vec<u8>,
+        tail: Vec<u8>,
+        fail_lba: Option<u64>,
+    }
+    impl BlockDev for SparseDisk {
+        fn sectors(&self) -> u64 { self.total }
+        fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), Error> {
+            if buf.len() % SECTOR != 0 { return Err(Error::Invalid); }
+            let n = (buf.len() / SECTOR) as u64;
+            if lba.checked_add(n).is_none_or(|e| e > self.total) { return Err(Error::Invalid); }
+            if let Some(f) = self.fail_lba {
+                if lba <= f && f < lba + n { return Err(Error::Io); }
+            }
+            let head_secs = (self.head.len() / SECTOR) as u64;
+            let tail_secs = (self.tail.len() / SECTOR) as u64;
+            let tail_start = self.total - tail_secs;
+            if lba + n <= head_secs {
+                let s = lba as usize * SECTOR;
+                buf.copy_from_slice(&self.head[s..s + buf.len()]);
+            } else if lba >= tail_start {
+                let s = (lba - tail_start) as usize * SECTOR;
+                buf.copy_from_slice(&self.tail[s..s + buf.len()]);
+            } else {
+                buf.fill(0);
+            }
+            Ok(())
+        }
+        fn write(&mut self, lba: u64, buf: &[u8]) -> Result<(), Error> {
+            if buf.len() % SECTOR != 0 { return Err(Error::Invalid); }
+            let n = (buf.len() / SECTOR) as u64;
+            if lba.checked_add(n).is_none_or(|e| e > self.total) { return Err(Error::Invalid); }
+            let head_secs = (self.head.len() / SECTOR) as u64;
+            let tail_secs = (self.tail.len() / SECTOR) as u64;
+            let tail_start = self.total - tail_secs;
+            if lba + n <= head_secs {
+                let s = lba as usize * SECTOR;
+                self.head[s..s + buf.len()].copy_from_slice(buf);
+                Ok(())
+            } else if lba >= tail_start {
+                let s = (lba - tail_start) as usize * SECTOR;
+                self.tail[s..s + buf.len()].copy_from_slice(buf);
+                Ok(())
+            } else {
+                Err(Error::Io)
+            }
+        }
+    }
+
+    let esp_first = 2048u64;
+    let esp_sectors = 40 * 2048u64; // 40 MiB FAT32 ESP
+    let mut disk = SparseDisk {
+        total: 4 * 1024 * 2048,
+        head: vec![0u8; (esp_first + esp_sectors) as usize * SECTOR],
+        tail: vec![0u8; 64 * SECTOR],
+        fail_lba: None,
+    };
+    let mut g = Gpt::new_empty(disk.sectors(), Guid::random([15; 16])).unwrap();
+    g.add(TYPE_ESP, Guid::random([16; 16]), esp_first, esp_sectors, "EFI").unwrap();
+    g.write(&mut disk).unwrap();
+    let boot_dir_lba = {
+        let mut esp = Window::new(&mut disk, esp_first, esp_sectors).unwrap();
+        fat::format_fat32(&mut esp, b"EFI SYSTEM ").unwrap();
+        let f = Fat::open(&mut esp).unwrap();
+        f.mkdir_p(&mut esp, "/EFI/BOOT").unwrap();
+        f.write_file(&mut esp, FALLBACK_PATH, b"existing loader").unwrap();
+        let boot_dir = f.find(&mut esp, "/EFI/BOOT").unwrap();
+        esp_first + f.first_data_sector as u64 + (boot_dir.first_cluster as u64 - 2) * f.sectors_per_cluster as u64
+    };
+    // Sanity: without I/O error, plan succeeds with fallback_free == false.
+    let ok_plan = plan(&mut disk, Mode::FreeSpace(None), &seeds(12)).unwrap();
+    assert!(!ok_plan.fallback_free);
+    // Inject Error::Io when reading /EFI/BOOT: plan() must return Error::Io (not fallback_free = true!).
+    disk.fail_lba = Some(boot_dir_lba);
+    assert_eq!(plan(&mut disk, Mode::FreeSpace(None), &seeds(12)).unwrap_err(), Error::Io);
+    // And find_others() must propagate Error::Io on /EFI directory read failure.
+    let efi_dir_lba = {
+        disk.fail_lba = None;
+        let mut esp = Window::new(&mut disk, esp_first, esp_sectors).unwrap();
+        let f = Fat::open(&mut esp).unwrap();
+        let efi_dir = f.find(&mut esp, "/EFI").unwrap();
+        esp_first + f.first_data_sector as u64 + (efi_dir.first_cluster as u64 - 2) * f.sectors_per_cluster as u64
+    };
+    disk.fail_lba = Some(efi_dir_lba);
+    let mut esp = Window::new(&mut disk, esp_first, esp_sectors).unwrap();
+    let f = Fat::open(&mut esp).unwrap();
+    assert_eq!(find_others(&f, &mut esp).unwrap_err(), Error::Io);
+}
+
 
 
