@@ -277,6 +277,63 @@ pub fn class_of(pd: u64) -> usize {
 }
 /// Interactive tasks may run this many times in a row ahead of a waiting normal one.
 const URGENT_STREAK: u32 = 16;
+pub use sex_kernel_rules::advisory;
+const _: () = assert!(advisory::MAX_ADVISORY_STREAK == URGENT_STREAK);
+/// Default-`Off` runtime kill-switch for optional Soma advisory scheduling hints.
+/// Strictly zero-AI, zero-float, zero-alloc, zero-SSE; when `Off`, `tick()` and
+/// `take_queued()` execute the unchanged baseline path after one `Acquire` load.
+static SCHED_ADVISORY_SWITCH: advisory::AdvisorySwitch = advisory::AdvisorySwitch::off();
+struct SchedAdvisoryGlobal {
+    slot: advisory::AdvisorySlot,
+    consecutive_regressions: u32,
+    kill_tripped: bool,
+}
+static SCHED_ADVISORY_GLOBAL: spin::Mutex<SchedAdvisoryGlobal> = spin::Mutex::new(SchedAdvisoryGlobal {
+    slot: advisory::AdvisorySlot::disabled(),
+    consecutive_regressions: 0,
+    kill_tripped: false,
+});
+
+/// Read the current tri-state advisory mode.
+pub fn advisory_mode() -> advisory::AdvisoryMode { SCHED_ADVISORY_SWITCH.mode() }
+
+/// Update the advisory mode; refuses `On` while `kill_tripped` is latched.
+pub fn set_advisory_mode(mode: advisory::AdvisoryMode) -> bool {
+    let mut st = SCHED_ADVISORY_GLOBAL.lock();
+    if mode == advisory::AdvisoryMode::On && st.kill_tripped { return false; }
+    SCHED_ADVISORY_SWITCH.set_mode(mode);
+    true
+}
+
+/// Clear a latched advisory kill flag and regression counter (mode stays unchanged).
+pub fn reset_advisory_kill() {
+    let mut st = SCHED_ADVISORY_GLOBAL.lock();
+    st.consecutive_regressions = 0;
+    st.kill_tripped = false;
+}
+
+/// Update the shared advisory policy slot consumed by `Shadow`/`On` scheduler hooks.
+pub fn set_advisory_slot(slot: advisory::AdvisorySlot) {
+    SCHED_ADVISORY_GLOBAL.lock().slot = slot;
+}
+
+/// Record a paired advisory outcome (`stock_ns`, `soma_ns`, `violation`).
+/// Strictly gated on `On` mode so `Shadow` cannot poison `kill_tripped`.
+pub fn record_advisory_outcome(stock_ns: i64, soma_ns: i64, violation: bool) {
+    let mut st = SCHED_ADVISORY_GLOBAL.lock();
+    if !SCHED_ADVISORY_SWITCH.is_on() { return; }
+    let mut kill = violation || st.kill_tripped;
+    if soma_ns > stock_ns {
+        st.consecutive_regressions = st.consecutive_regressions.saturating_add(1);
+        if st.consecutive_regressions >= advisory::MAX_CONSECUTIVE_REGRESSIONS { kill = true; }
+    } else if !violation {
+        st.consecutive_regressions = 0;
+    }
+    if kill {
+        st.kill_tripped = true;
+        SCHED_ADVISORY_SWITCH.kill();
+    }
+}
 /// An interactive task whose time ran out keeps its class this many turns in a row,
 /// then waits behind the normal queue once: a long repaint gets most of its core, and
 /// services still get a fair share while the desktop draws (boot, busy screens).
@@ -338,6 +395,9 @@ pub struct Scheduler {
     steal_view: AtomicU32,
     steal_cursor: AtomicU32,
     urgent_streak: AtomicU32,
+    /// Bound strictly to `urgent_streak`; incremented only when an urgent task is dispatched.
+    advisory_streak: AtomicU32,
+    advisory: spin::Mutex<advisory::CoreAdvisoryState>,
     pub current_task: AtomicPtr<Task>,
     pending_outgoing: AtomicPtr<Task>,
     retry_cursor: AtomicU32,
@@ -391,6 +451,8 @@ impl Scheduler {
             steal_view: AtomicU32::new(0),
             steal_cursor: AtomicU32::new(0),
             urgent_streak: AtomicU32::new(0),
+            advisory_streak: AtomicU32::new(0),
+            advisory: spin::Mutex::new(advisory::CoreAdvisoryState::new()),
             current_task: AtomicPtr::new(ptr::null_mut()),
             pending_outgoing: AtomicPtr::new(ptr::null_mut()),
             retry_cursor: AtomicU32::new(0),
@@ -406,6 +468,34 @@ impl Scheduler {
             deadline: deadline::DeadlineSet::new(),
             budget: deadline::Budget::new(),
             core_id,
+        }
+    }
+
+    #[cold]
+    fn advisory_urgent_limit_on(&self) -> u32 {
+        if self.advisory_streak.load(R) >= advisory::MAX_ADVISORY_STREAK { return 0; }
+        let (slot, killed) = match SCHED_ADVISORY_GLOBAL.try_lock() {
+            Some(st) => (st.slot, st.kill_tripped),
+            None => return URGENT_STREAK,
+        };
+        if killed { SCHED_ADVISORY_SWITCH.kill(); return URGENT_STREAK; }
+        let now_tick = crate::interrupts::TICKS.load(R);
+        match slot.validate_defaults(now_tick, task_ownership::MAX_CORES as u16) {
+            Ok(_) => advisory::MAX_ADVISORY_STREAK,
+            Err(_) => URGENT_STREAK,
+        }
+    }
+
+    #[cold]
+    fn record_advisory_tick(&self, mode: advisory::AdvisoryMode, next_task: &Task) {
+        let slot = (mode == advisory::AdvisoryMode::Shadow)
+            .then(|| SCHED_ADVISORY_GLOBAL.try_lock().map(|st| st.slot))
+            .flatten();
+        let Some(mut core_adv) = self.advisory.try_lock() else { return; };
+        let now_tick = crate::interrupts::TICKS.load(R);
+        let _ = core_adv.record_tick(now_tick, next_task.id as u64);
+        if let Some(slot) = slot {
+            let _ = core_adv.evaluate_slot(&slot, now_tick, task_ownership::MAX_CORES as u16);
         }
     }
 
@@ -426,10 +516,25 @@ impl Scheduler {
         if !lean { self.retry_admission(); }
         let early = !self.budget.exhausted();
         let mut next_task = if early { self.deadline.take() } else { ptr::null_mut() };
+        let mut took_from_queue = false;
+        let mut took_urgent = false;
         if next_task.is_null() { next_task = self.take_handoff(); }
-        if next_task.is_null() { next_task = self.take_queued(); }
-        if next_task.is_null() && !early { next_task = self.deadline.take(); }
-        if next_task.is_null() { next_task = self.attempt_steal(); }
+        if next_task.is_null() {
+            let (t, u) = self.take_queued();
+            next_task = t;
+            took_from_queue = true;
+            took_urgent = u;
+        }
+        if next_task.is_null() && !early {
+            next_task = self.deadline.take();
+            took_from_queue = false;
+            took_urgent = false;
+        }
+        if next_task.is_null() {
+            next_task = self.attempt_steal();
+            took_from_queue = false;
+            took_urgent = false;
+        }
         let mut reject_guard = 0usize;
         while !next_task.is_null() {
             let addr = next_task as usize;
@@ -453,8 +558,24 @@ impl Scheduler {
                 next_task = ptr::null_mut();
                 break;
             }
-            next_task = self.take_queued();
-            if next_task.is_null() { next_task = self.attempt_steal(); }
+            let (t, u) = self.take_queued();
+            next_task = t;
+            took_from_queue = true;
+            took_urgent = u;
+            if next_task.is_null() {
+                next_task = self.attempt_steal();
+                took_from_queue = false;
+                took_urgent = false;
+            }
+        }
+        if took_from_queue {
+            if !next_task.is_null() && took_urgent {
+                let streak = self.urgent_streak.fetch_add(1, R).saturating_add(1);
+                self.advisory_streak.store(streak, R);
+            } else {
+                self.urgent_streak.store(0, R);
+                self.advisory_streak.store(0, R);
+            }
         }
         let cur = self.current_task.load(A);
         let phase = unsafe { crate::ipc::BOOT_CONTROLLER.phase() as u8 };
@@ -464,6 +585,10 @@ impl Scheduler {
                 else { serial_println!("sched.no_runnable.preserve core={} phase={} runqueue_empty=true task={:#x}", self.core_id, phase, cur as u64); }
             }
             return ScheduleDecision::NoRunnable;
+        }
+        let adv_mode = SCHED_ADVISORY_SWITCH.mode();
+        if adv_mode != advisory::AdvisoryMode::Off {
+            self.record_advisory_tick(adv_mode, unsafe { &*next_task });
         }
         note_latency(unsafe { &*next_task });
         let pd = unsafe { (*next_task).context.pd_id };
@@ -499,12 +624,17 @@ impl Scheduler {
     }
 
 
-    fn take_queued(&self) -> *mut Task {
-        if self.urgent_streak.load(R) < URGENT_STREAK {
+    /// Returns `(task, counted_as_urgent)`. Streaks are updated by `tick()` only after
+    /// the returned task passes validation, never when `urgent` is empty or rejected.
+    fn take_queued(&self) -> (*mut Task, bool) {
+        let urgent_limit = match SCHED_ADVISORY_SWITCH.mode() {
+            advisory::AdvisoryMode::On => self.advisory_urgent_limit_on(),
+            advisory::AdvisoryMode::Off | advisory::AdvisoryMode::Shadow => URGENT_STREAK,
+        };
+        if self.urgent_streak.load(R) < urgent_limit {
             let t = self.urgent.steal();
-            if !t.is_null() { self.urgent_streak.fetch_add(1, R); return t; }
+            if !t.is_null() { return (t, true); }
         }
-        self.urgent_streak.store(0, R);
         // Programs and everything else take turns. A service that computes for seconds goes
         // back to `runqueue` at every tick, so a fixed order kept the programs here waiting
         // as long (x17 v653: a game stood still for 1 to 4 s at a time).
@@ -515,7 +645,14 @@ impl Scheduler {
             let t = self.runqueue.steal();
             if t.is_null() { self.stealable.steal() } else { t }
         };
-        if t.is_null() { self.urgent.steal() } else { self.kept.store(0, R); t }
+        if t.is_null() {
+            (self.urgent.steal(), false)
+        } else {
+            self.kept.store(0, R);
+            self.urgent_streak.store(0, R);
+            self.advisory_streak.store(0, R);
+            (t, false)
+        }
     }
 
     fn take_handoff(&self) -> *mut Task {

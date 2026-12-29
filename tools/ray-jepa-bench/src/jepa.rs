@@ -9,13 +9,9 @@ use crate::scene::FrameState;
 pub const LATENT_DIM: usize = 12;
 pub const ACTION_DIM: usize = 12;
 
-/// Matches `crates/sex-soma-abi::JepaDomain::RayHouse` (retained verbatim for 6-way ABI parity).
-pub const JEPA_DOMAIN_RAY_HOUSE: u16 = 6;
-/// Matches `crates/sex-soma-abi::VERIFY_RAY_ENERGY_CONSERVED` (`1 << 3`, retained for 6-way ABI parity).
-pub const VERIFY_RAY_ENERGY_CONSERVED: u16 = 1 << 3;
-
-const _: () = assert!(JEPA_DOMAIN_RAY_HOUSE == crate::abi::JepaDomain::RayHouse as u16);
-const _: () = assert!(VERIFY_RAY_ENERGY_CONSERVED == crate::abi::VERIFY_RAY_ENERGY_CONSERVED);
+/// Canonical `sex_soma_abi::JepaDomain::RayHouse` numeric ID (`6`).
+pub const JEPA_DOMAIN_RAY_HOUSE: u16 = sex_soma_abi::JepaDomain::RayHouse as u16;
+pub use sex_soma_abi::VERIFY_RAY_ENERGY_CONSERVED;
 
 pub use crate::abi::{
     LightPulseKind, BLIND_SPOT_CLAMPED, BLIND_SPOT_DISOCCLUSION, BLIND_SPOT_ENERGY_DRIFT,

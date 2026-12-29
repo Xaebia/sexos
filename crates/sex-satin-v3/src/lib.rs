@@ -20,8 +20,16 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{fence, Ordering};
+use core::mem::{align_of, offset_of, size_of};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 use sex_pdx::nvidia_gpu::{ring_v3 as ring, v3, GPU_PD, SWEEP_SLOT};
+
+const _: () = {
+    assert!(size_of::<AtomicU32>() == size_of::<u32>());
+    assert!(align_of::<AtomicU32>() == align_of::<u32>());
+    assert!(offset_of!(ring::Ring, tail) % align_of::<AtomicU32>() == 0);
+    assert!(offset_of!(ring::Status, awake) % align_of::<AtomicU32>() == 0);
+};
 
 /// First GPU address handed out: the bottom of the v3 usable range.
 pub const VA_START: u64 = 0x1_2000_0000;
@@ -137,12 +145,17 @@ where
     }
 }
 
-/// Writes `records` followed by an `OP_SEAL` for `point` into `ring` and advances
-/// `ring.tail` with wrapping `u32` arithmetic (matching `ServiceRings::copy` on wraparound).
+/// Writes `records` followed by an `OP_SEAL` for `point` into `ring` and publishes
+/// `ring.tail` with `Ordering::Release` using wrapping `u32` arithmetic (matching
+/// `ServiceRings::copy` on wraparound).
+///
+/// Must be paired with [`dekker_needs_kick`] / [`submit_with_dekker_kick`]
+/// (`fence(Ordering::SeqCst)` + `Status.awake.load(Ordering::SeqCst)`) before
+/// omitting `Call::Kick`.
 ///
 /// # Safety
-/// `ring` and `status` must point to valid shared ring/status pages; caller must be the
-/// sole producer of `ring`.
+/// `ring` and `status` must point to valid, aligned shared ring/status pages; caller
+/// must be the sole producer of `ring`.
 unsafe fn push_sealed_records(
     ring: *mut ring::Ring,
     status: *const ring::Status,
@@ -150,8 +163,9 @@ unsafe fn push_sealed_records(
     point: u64,
 ) -> Result<(), &'static str> {
     const _: () = assert!(ring::RECORDS <= 64);
-    let tail = core::ptr::addr_of!((*ring).tail).read_volatile();
-    let head = core::ptr::addr_of!((*status).head).read_volatile();
+    let tail_atom = AtomicU32::from_ptr(&raw mut (*ring).tail);
+    let tail = tail_atom.load(Ordering::Relaxed);
+    let head = (&raw const (*status).head).read_volatile();
     fence(Ordering::Acquire);
     let used = tail.wrapping_sub(head) as usize;
     let Some(count) = records.len().checked_add(1) else {
@@ -182,10 +196,71 @@ unsafe fn push_sealed_records(
     let seal = ring::Record { op: ring::OP_SEAL, flags: 0, w: [point, 0, 0, 0, 0, 0, 0] };
     for (i, r) in records.iter().chain(core::iter::once(&seal)).enumerate() {
         let slot = tail.wrapping_add(i as u32) as usize % ring::RECORDS;
-        core::ptr::addr_of_mut!((*ring).records[slot]).write_volatile(*r);
+        (&raw mut (*ring).records[slot]).write_volatile(*r);
     }
-    fence(Ordering::Release);
-    core::ptr::addr_of_mut!((*ring).tail).write_volatile(new_tail);
+    tail_atom.store(new_tail, Ordering::Release);
+    Ok(())
+}
+
+/// Producer side of the two-sided `SeqCst` Dekker `Status.awake` handshake.
+///
+/// Must be called immediately after [`push_sealed_records`] publishes `Ring.tail`
+/// with `Ordering::Release`. Issues `fence(Ordering::SeqCst)` so the prior `Ring.tail`
+/// store cannot be reordered after the `Status.awake` load on x86_64 (where a
+/// `Release` store emits no store-load barrier), then atomically loads `Status.awake`
+/// with `Ordering::SeqCst` through a read-only `&AtomicU32` reference.
+///
+/// Returns `true` iff `awake == 0` and the caller must send `Call::Kick`.
+/// Services that leave `Status.awake == 0` always trigger `Call::Kick` unchanged.
+///
+/// # Safety
+/// `status` must point to a valid, aligned, readable `ring::Status` for the call.
+#[inline]
+unsafe fn dekker_needs_kick(status: *const ring::Status) -> bool {
+    fence(Ordering::SeqCst);
+    // `Status.awake` is 4-byte aligned (asserted above) and `AtomicU32` matches `u32`
+    // layout; using `*const AtomicU32` avoids fabricating a `*mut u32` into the
+    // service's read-only status mapping.
+    let awake = &*(&raw const (*status).awake as *const AtomicU32);
+    awake.load(Ordering::SeqCst) == 0
+}
+
+/// Pushes `records` sealed with `next_point` onto `ring`, executes the two-sided
+/// `SeqCst` Dekker `Status.awake` check, and calls `kick_fn` iff the context is not
+/// lost and `awake == 0`.
+///
+/// Checks `status.lost != 0` before pushing and on the cold `awake == 0` path before
+/// calling `kick_fn` (and normalizes a `kick_fn` error to `Err("lost")` if
+/// `status.lost != 0`).
+///
+/// # Safety
+/// `ring` and `status` must point to valid, aligned shared ring/status pages; the
+/// caller must be the sole producer of `ring`.
+unsafe fn submit_with_dekker_kick<K>(
+    ring: *mut ring::Ring,
+    status: *const ring::Status,
+    records: &[ring::Record],
+    next_point: u64,
+    mut kick_fn: K,
+) -> Result<(), &'static str>
+where
+    K: FnMut() -> Result<(), &'static str>,
+{
+    if (&raw const (*status).lost).read_volatile() != 0 {
+        return Err("lost");
+    }
+    push_sealed_records(ring, status, records, next_point)?;
+    if dekker_needs_kick(status) {
+        if (&raw const (*status).lost).read_volatile() != 0 {
+            return Err("lost");
+        }
+        if let Err(e) = kick_fn() {
+            if (&raw const (*status).lost).read_volatile() != 0 {
+                return Err("lost");
+            }
+            return Err(e);
+        }
+    }
     Ok(())
 }
 
@@ -301,18 +376,23 @@ impl Context {
         self.wait(p)
     }
 
-    /// Queues `records` and a seal and kicks; returns the seal's point.
+    /// Queues `records` and a seal, kicks only if `Status.awake == 0` under the
+    /// two-sided `SeqCst` Dekker handshake, and returns the seal's point.
     fn start(&mut self, records: &[ring::Record]) -> Result<u64, &'static str> {
         let next_point = self.point + 1;
         // SAFETY: the service lent this program the ring (read/write) and status (read)
         // pages; only this context writes the ring, and never over a record the service
         // has not consumed (`head`).
-        unsafe { push_sealed_records(self.ring, self.status, records, next_point)? };
-        self.point = next_point;
-        fence(Ordering::SeqCst);
-        // `servers/sexgpu-nv` always writes `Status.awake = 0` and has no two-sided SeqCst
-        // Dekker sleep handshake yet, so `Call::Kick` cannot be skipped safely.
-        call(v3::Call::Kick { context: self.token })?;
+        let res = unsafe {
+            submit_with_dekker_kick(self.ring, self.status, records, next_point, || {
+                call(v3::Call::Kick { context: self.token }).map(|_| ())
+            })
+        };
+        // Advance past the pushed seal even if Kick returns a transient error so points stay monotonic.
+        if !matches!(res, Err("ring_full") | Err("lost")) {
+            self.point = next_point;
+        }
+        res?;
         Ok(self.point)
     }
 
@@ -755,5 +835,260 @@ mod tests {
         };
         assert_eq!(unblocked, Ok(()));
         assert_eq!(unsafe { (*wrap_cell.get()).tail }, 1);
+    }
+
+    #[test]
+    fn dekker_needs_kick_reads_awake_atomically() {
+        let status_cell = status_with(0, 0, 0);
+        let status_ptr = status_cell.get() as *const ring::Status;
+        let awake = unsafe { AtomicU32::from_ptr(&raw mut (*status_cell.get()).awake) };
+
+        awake.store(0, Ordering::SeqCst);
+        assert!(unsafe { dekker_needs_kick(status_ptr) });
+
+        awake.store(1, Ordering::SeqCst);
+        assert!(!unsafe { dekker_needs_kick(status_ptr) });
+
+        awake.store(u32::MAX, Ordering::SeqCst);
+        assert!(!unsafe { dekker_needs_kick(status_ptr) });
+    }
+
+    #[test]
+    fn submit_with_dekker_kick_skips_when_awake_and_kicks_on_sleep() {
+        let ring_cell = zero_ring(0);
+        let status_cell = status_with(0, 0, 0);
+        let status_ptr = status_cell.get() as *const ring::Status;
+        let awake = unsafe { AtomicU32::from_ptr(&raw mut (*status_cell.get()).awake) };
+        let r0 = ring::Record { op: ring::OP_EXEC, flags: 0, w: [0x1_2000_0000, 16, 0, 0, 0, 0, 0] };
+        let r1 = ring::Record { op: ring::OP_EXEC, flags: 0, w: [0x1_2000_1000, 32, 0, 0, 0, 0, 0] };
+
+        // awake == 0 -> kicks exactly once (1 IPC), tail advances by 2.
+        awake.store(0, Ordering::SeqCst);
+        let mut kicks = 0u32;
+        let res = unsafe {
+            submit_with_dekker_kick(ring_cell.get(), status_ptr, &[r0], 1, || {
+                kicks += 1;
+                Ok(())
+            })
+        };
+        assert_eq!(res, Ok(()));
+        assert_eq!(kicks, 1);
+        assert_eq!(unsafe { (*ring_cell.get()).tail }, 2);
+        assert_eq!(unsafe { (*ring_cell.get()).records[0] }, r0);
+        assert_eq!(
+            unsafe { (*ring_cell.get()).records[1] },
+            ring::Record { op: ring::OP_SEAL, flags: 0, w: [1, 0, 0, 0, 0, 0, 0] }
+        );
+
+        // awake == 1 -> 0 kicks (0 IPCs!), tail advances and records are visible.
+        awake.store(1, Ordering::SeqCst);
+        let res = unsafe {
+            submit_with_dekker_kick(ring_cell.get(), status_ptr, &[r1], 2, || {
+                kicks += 1;
+                Ok(())
+            })
+        };
+        assert_eq!(res, Ok(()));
+        assert_eq!(kicks, 1);
+        assert_eq!(unsafe { (*ring_cell.get()).tail }, 4);
+        assert_eq!(unsafe { (*ring_cell.get()).records[2] }, r1);
+        assert_eq!(
+            unsafe { (*ring_cell.get()).records[3] },
+            ring::Record { op: ring::OP_SEAL, flags: 0, w: [2, 0, 0, 0, 0, 0, 0] }
+        );
+
+        // awake == 1 -> 0 transition -> next submit kicks exactly once again.
+        awake.store(0, Ordering::SeqCst);
+        let res = unsafe {
+            submit_with_dekker_kick(ring_cell.get(), status_ptr, &[], 3, || {
+                kicks += 1;
+                Ok(())
+            })
+        };
+        assert_eq!(res, Ok(()));
+        assert_eq!(kicks, 2);
+        assert_eq!(unsafe { (*ring_cell.get()).tail }, 5);
+        assert_eq!(
+            unsafe { (*ring_cell.get()).records[4] },
+            ring::Record { op: ring::OP_SEAL, flags: 0, w: [3, 0, 0, 0, 0, 0, 0] }
+        );
+    }
+
+    #[test]
+    fn submit_with_dekker_kick_handles_lost_and_ring_full() {
+        let ring_cell = zero_ring(0);
+        let status_cell = status_with(0, ring::LOST_FAULT, 0);
+        let status_ptr = status_cell.get() as *const ring::Status;
+        let mut kicks = 0u32;
+
+        // Already lost -> Err("lost"), ring tail untouched, 0 kicks.
+        let res = unsafe {
+            submit_with_dekker_kick(ring_cell.get(), status_ptr, &[], 1, || {
+                kicks += 1;
+                Ok(())
+            })
+        };
+        assert_eq!(res, Err("lost"));
+        assert_eq!(kicks, 0);
+        assert_eq!(unsafe { (*ring_cell.get()).tail }, 0);
+
+        // Full ring -> Err("ring_full"), 0 kicks, tail untouched.
+        let full_ring = zero_ring(ring::RECORDS as u32);
+        let live_status = status_with(0, 0, 0);
+        let res = unsafe {
+            submit_with_dekker_kick(
+                full_ring.get(),
+                live_status.get() as *const ring::Status,
+                &[],
+                1,
+                || {
+                    kicks += 1;
+                    Ok(())
+                },
+            )
+        };
+        assert_eq!(res, Err("ring_full"));
+        assert_eq!(kicks, 0);
+        assert_eq!(unsafe { (*full_ring.get()).tail }, ring::RECORDS as u32);
+
+        // Kick error while lost becomes nonzero normalizes to Err("lost").
+        let race_ring = zero_ring(0);
+        let race_status = status_with(0, 0, 0);
+        let race_ptr = race_status.get();
+        let res = unsafe {
+            submit_with_dekker_kick(race_ring.get(), race_ptr as *const ring::Status, &[], 1, || {
+                (&raw mut (*race_ptr).lost).write_volatile(ring::LOST_EPOCH);
+                Err("timeout")
+            })
+        };
+        assert_eq!(res, Err("lost"));
+    }
+
+    #[test]
+    fn dekker_two_thread_stress_zero_lost_wakeups() {
+        extern crate std;
+        use std::sync::{Arc, Barrier, Condvar, Mutex};
+        use std::thread;
+        use std::time::Duration;
+
+        struct Shared {
+            ring: UnsafeCell<ring::Ring>,
+            status: UnsafeCell<ring::Status>,
+            wake_lock: Mutex<bool>,
+            wake_cv: Condvar,
+            ready: Barrier,
+        }
+        // SAFETY: SPSC NVK v3 contract — producer writes ring records/tail (Release) and reads
+        // status head/awake (volatile/SeqCst); consumer writes status head/awake (volatile/SeqCst)
+        // and reads ring records/tail (volatile/SeqCst).
+        unsafe impl Sync for Shared {}
+
+        let shared = Arc::new(Shared {
+            ring: zero_ring(0),
+            status: status_with(0, 0, 0),
+            wake_lock: Mutex::new(false),
+            wake_cv: Condvar::new(),
+            ready: Barrier::new(2),
+        });
+
+        const SUBMITS: u64 = 20_000;
+        let producer_shared = Arc::clone(&shared);
+        let producer = thread::spawn(move || -> u64 {
+            let ring_ptr = producer_shared.ring.get();
+            let status_ptr = producer_shared.status.get() as *const ring::Status;
+            producer_shared.ready.wait();
+            let mut kicks = 0u64;
+            for point in 1..=SUBMITS {
+                let rec = ring::Record {
+                    op: ring::OP_EXEC,
+                    flags: 0,
+                    w: [0x1_2000_0000 + point * 4, 4, 0, 0, 0, 0, 0],
+                };
+                loop {
+                    let res = unsafe {
+                        submit_with_dekker_kick(ring_ptr, status_ptr, &[rec], point, || {
+                            kicks += 1;
+                            let mut guard = producer_shared.wake_lock.lock().unwrap();
+                            *guard = true;
+                            producer_shared.wake_cv.notify_one();
+                            Ok(())
+                        })
+                    };
+                    match res {
+                        Ok(()) => break,
+                        Err("ring_full") => thread::yield_now(),
+                        Err(e) => panic!("unexpected submit error: {e}"),
+                    }
+                }
+            }
+            kicks
+        });
+
+        // Consumer mirrors servers/sexgpu-nv/src/nvk_v3_fixture/dekker.rs exactly.
+        let ring_ptr = shared.ring.get();
+        let status_ptr = shared.status.get();
+        let tail_atom = unsafe { &*(&raw const (*ring_ptr).tail as *const AtomicU32) };
+        let awake_atom = unsafe { AtomicU32::from_ptr(&raw mut (*status_ptr).awake) };
+        let mut head = 0u32;
+        let mut seen_points = 0u64;
+
+        awake_atom.store(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        shared.ready.wait();
+
+        while seen_points < SUBMITS {
+            let tail = tail_atom.load(Ordering::SeqCst);
+            if tail != head {
+                let count = tail.wrapping_sub(head);
+                assert_eq!(count % 2, 0, "expected EXEC+SEAL pairs, got {count} records");
+                for i in 0..(count / 2) {
+                    let exec_slot = head.wrapping_add(i * 2) as usize % ring::RECORDS;
+                    let seal_slot = head.wrapping_add(i * 2 + 1) as usize % ring::RECORDS;
+                    let exec = unsafe { (&raw const (*ring_ptr).records[exec_slot]).read_volatile() };
+                    let seal = unsafe { (&raw const (*ring_ptr).records[seal_slot]).read_volatile() };
+                    let expected = seen_points + 1;
+                    assert_eq!(exec.op, ring::OP_EXEC);
+                    assert_eq!(exec.w[0], 0x1_2000_0000 + expected * 4);
+                    assert_eq!(seal.op, ring::OP_SEAL);
+                    assert_eq!(seal.w[0], expected);
+                    seen_points = expected;
+                }
+                head = tail;
+                unsafe { (&raw mut (*status_ptr).head).write_volatile(head) };
+                continue;
+            }
+
+            // Two-sided SeqCst Dekker sleep handshake: awake = 0 -> fence(SeqCst) -> re-read tail.
+            awake_atom.store(0, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            if tail_atom.load(Ordering::SeqCst) != head {
+                awake_atom.store(1, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+                continue;
+            }
+
+            let mut guard = shared.wake_lock.lock().unwrap();
+            while !*guard {
+                let (next, timeout) =
+                    shared.wake_cv.wait_timeout(guard, Duration::from_secs(10)).unwrap();
+                assert!(
+                    !timeout.timed_out(),
+                    "lost wakeup detected at seen_points={seen_points}/{SUBMITS}, head={head}"
+                );
+                guard = next;
+            }
+            *guard = false;
+            drop(guard);
+
+            awake_atom.store(1, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+        }
+
+        let kicks = producer.join().unwrap();
+        assert_eq!(seen_points, SUBMITS);
+        assert!(
+            kicks < SUBMITS,
+            "expected kick coalescing while consumer awake (kicks={kicks}, submits={SUBMITS})"
+        );
     }
 }

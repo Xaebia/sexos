@@ -13390,6 +13390,7 @@ dependencies = [
  "linked_list_allocator",
  "organza",
  "sex-gpu-nv",
+ "sex-io-ring",
  "sex-pdx",
  "sha2 0.10.9",
 ]

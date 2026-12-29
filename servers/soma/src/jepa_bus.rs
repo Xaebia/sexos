@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Native SexOS `JEPA-Bus` dispatcher, Hybrid-Loss blind-spot gate, and advisory publisher.
 //!
-//! Wires `crate::abi_layout` (exact `sex-soma-abi` mirror) (`TelepathyPacket`, `SurpriseEvent`, `AdvisoryPolicySlot`,
+//! Wires `sex_soma_abi` (`TelepathyPacket`, `SurpriseEvent`, `AdvisoryPolicySlot`,
 //! `CsrRegluGate`, `JepaDomain`, `VERIFY_*`, `AtomicPolicySlot`, `TelepathyRing`,
 //! `SurpriseRing`) into `servers/soma` with zero duplicate crypto or wire structs,
 //! zero heap allocations on the hot path, and `#![forbid(unsafe_code)]`.
 
-use crate::abi_layout::{
+use sex_soma_abi::{
     blake3_single_block, AdvisoryPolicySlot, AtomicPolicySlot, BurstClass, CsrRegluGate,
     DecodedTelepathy, DvfsPhase, GateFrame, JepaDomain, SurpriseEvent, SurpriseRing,
     TelepathyPacket, TelepathyRing, FAULT_ANCHOR, FAULT_CAPS, FAULT_SERVICE,
@@ -22,7 +22,7 @@ use crate::staging::{
 };
 use crate::thermal::{AcpiPowerProfile, AcpiThermalTelemetry, NightlyThermalPolicy};
 
-/// Maximum `domain_salt` length accepted by `crate::abi_layout::tag32_header12` (single BLAKE3 block).
+/// Maximum `domain_salt` length accepted by `sex_soma_abi::tag32_header12` (single BLAKE3 block).
 pub const MAX_DOMAIN_SALT_LEN: usize = 52;
 
 /// Number of [`JepaDomain`] variants (`0..=7`).
@@ -48,7 +48,7 @@ const ALL_DOMAINS: [JepaDomain; DOMAIN_COUNT] = [
 ];
 
 /// Derive a 32-byte per-domain BLAKE3 salt from `master_salt` and `domain` with zero extra wire
-/// bytes using [`crate::abi_layout::blake3_single_block`].
+/// bytes using [`sex_soma_abi::blake3_single_block`].
 ///
 /// Cryptographically isolates domains (e.g. `VoiceUrsula (4)` vs `AudioPms (3)`) even for
 /// unregistered services. Returns `None` if `master_salt` is empty or longer than
