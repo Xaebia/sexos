@@ -1050,11 +1050,14 @@ impl H2Mux {
             }
 
             let mut chunk = Vec::with_capacity(budget);
-            for _ in 0..budget {
-                if let Some(b) = stream.pending_data.pop_front() {
-                    chunk.push(b);
-                }
+            let (head, tail) = stream.pending_data.as_slices();
+            let first = budget.min(head.len());
+            chunk.extend_from_slice(&head[..first]);
+            let rem = budget - first;
+            if rem > 0 {
+                chunk.extend_from_slice(&tail[..rem]);
             }
+            stream.pending_data.drain(..budget);
             stream.deficit -= chunk.len() as i64;
             stream.send_window -= chunk.len() as i64;
             self.conn_send_window -= chunk.len() as i64;
