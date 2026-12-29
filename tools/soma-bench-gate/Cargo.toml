@@ -1,0 +1,11 @@
+[package]
+name = "soma-bench-gate"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Zero-dependency anti-benchmark-theater, IP-firewall, and ABI-parity gate for SexOS/Soma"
+
+# Standalone host factory tool: kept out of the SexOS workspace.
+[workspace]
+
+[dependencies]
