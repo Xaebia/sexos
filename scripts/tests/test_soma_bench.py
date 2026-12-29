@@ -9,6 +9,8 @@ import math
 import os
 from pathlib import Path
 import platform
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -258,6 +260,134 @@ class SomaBenchCompareAndValidationTests(unittest.TestCase):
             with self.assertRaises(soma_bench.BenchError):
                 soma_bench.run_abi_parity(fake_repo / "gate", fake_repo)
 
+    def test_compare_reports_rejects_delta_pct_overflow(self) -> None:
+        baseline = _make_report(p50_ns=1e-308)
+        current = _make_report(p50_ns=1e308)
+        with self.assertRaises(soma_bench.BenchError):
+            soma_bench.compare_reports(baseline, current, max_regression_pct=15.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = Path(tmp) / "base.json"
+            curr_path = Path(tmp) / "curr.json"
+            base_path.write_text(json.dumps(baseline), encoding="utf-8")
+            curr_path.write_text(json.dumps(current), encoding="utf-8")
+            target_dir = Path("/tmp") / f"soma-bench-overflow-{os.getpid()}"
+            fake_gate = Path(tmp) / "gate"
+            fake_gate.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            def fake_run(
+                cmd: list[str], cwd: Path, env: dict[str, str] | None = None, timeout: int = 300
+            ) -> subprocess.CompletedProcess[str]:
+                if "check-abi-parity" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        json.dumps(
+                            {
+                                "passed": True,
+                                "checked_sources": ["rust-abi"],
+                                "skipped_sources": [],
+                                "mismatches": [],
+                            }
+                        ),
+                        "",
+                    )
+                if "check-report" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        json.dumps({"passed": True, "failures": [], "warnings": []}),
+                        "",
+                    )
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            fake_repo = Path(tmp) / "repo"
+            for rel in (
+                soma_bench.RUST_ABI_REL,
+                soma_bench.C_HEADER_REL,
+                soma_bench.KERNEL_ADVISORY_REL,
+                *(rel for _, rel in soma_bench.REQUIRED_MIRROR_RELS),
+            ):
+                p = fake_repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("// fixture\n", encoding="utf-8")
+
+            with (
+                mock.patch.dict(os.environ, {"SOMA_BENCH_TARGET_DIR": str(target_dir)}),
+                mock.patch.object(soma_bench, "_build_binary", return_value=fake_gate),
+                mock.patch.object(soma_bench, "_run_cmd", side_effect=fake_run),
+            ):
+                rc = soma_bench.main(
+                    [
+                        "--repo",
+                        str(fake_repo),
+                        "--from-json",
+                        str(curr_path),
+                        "--compare",
+                        str(base_path),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+
+    def test_check_e2e_safety_invariants_rejects_missing_zero_keys(self) -> None:
+        for key in soma_bench.SAFETY_ZERO_KEYS:
+            report = _make_report()
+            del report[key]
+            failures = soma_bench.check_e2e_safety_invariants(report)
+            self.assertTrue(failures, msg=f"expected failure when `{key}` is missing")
+            self.assertTrue(any(key in f for f in failures), msg=failures)
+
+    def test_load_json_object_rejects_oversized_file(self) -> None:
+        self.assertEqual(soma_bench.MAX_JSON_BYTES, 16 * 1024 * 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            big = Path(tmp) / "oversized.json"
+            with big.open("wb") as f:
+                f.truncate(soma_bench.MAX_JSON_BYTES + 1)
+            with self.assertRaises(soma_bench.BenchError):
+                soma_bench.load_json_object(big, "oversized")
+
+            # Also verify bounded read rejects files that grow past stat().st_size
+            fake_stat = mock.MagicMock(st_size=10, st_mode=stat.S_IFREG | 0o644)
+            with mock.patch.object(Path, "stat", return_value=fake_stat):
+                with self.assertRaisesRegex(soma_bench.BenchError, r"> 16777216 bytes"):
+                    soma_bench.load_json_object(big, "grown")
+
+    def test_run_e2e_multi_unlinks_stale_outputs_before_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target_dir = Path(tmp)
+            stale_warmup = target_dir / "wave2_e2e_warmup.json"
+            stale_run0 = target_dir / "wave2_e2e_run_0.json"
+            stale_warmup.write_text(json.dumps(_make_report()), encoding="utf-8")
+            stale_run0.write_text(json.dumps(_make_report()), encoding="utf-8")
+
+            observed_warmup_exists: list[bool] = []
+            observed_run0_exists: list[bool] = []
+
+            def fake_run(
+                cmd: list[str], cwd: Path, env: dict[str, str] | None = None, timeout: int = 300
+            ) -> subprocess.CompletedProcess[str]:
+                out_path = Path(cmd[cmd.index("--out") + 1])
+                if out_path == stale_warmup:
+                    observed_warmup_exists.append(out_path.exists())
+                elif out_path == stale_run0:
+                    observed_run0_exists.append(out_path.exists())
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(soma_bench, "_run_cmd", side_effect=fake_run):
+                with self.assertRaises(soma_bench.BenchError):
+                    soma_bench._run_e2e_multi(
+                        e2e_bin=target_dir / "soma-os-e2e",
+                        repo_root=target_dir,
+                        target_dir=target_dir,
+                        env={},
+                        runs=1,
+                        warmup=1,
+                    )
+
+            self.assertEqual(observed_warmup_exists, [False])
+            self.assertEqual(observed_run0_exists, [False])
+
     def test_no_stale_hardcoded_opt_level_2(self) -> None:
         src = SOMA_BENCH_PY.read_text(encoding="utf-8")
         self.assertNotIn('"opt_level": "2"', src)
@@ -296,6 +426,89 @@ class SomaQemuGateTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 2, msg=f"args={args} stderr={proc.stderr}")
+
+    def _run_gate_with_log(self, log_bytes: bytes) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            logs = root / "logs"
+            scripts.mkdir()
+            logs.mkdir()
+            gate = scripts / "soma_qemu_gate.sh"
+            shutil.copy2(SOMA_QEMU_GATE_SH, gate)
+            gate.chmod(0o755)
+            log_file = logs / "qemu-latest.log"
+            log_file.write_bytes(log_bytes)
+            harness = scripts / "qemu_harness.sh"
+            harness.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            harness.chmod(0o755)
+            return subprocess.run(
+                [str(gate), "--timeout", "5"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+    def test_valid_log_passes(self) -> None:
+        log = (
+            b"[kernel.spawn.soma] id=80\n"
+            b"[boot.soma.advisory] ok\n"
+            b"[soma.ready] pd=80 advisory_va=0xdeadbeef\n"
+        )
+        proc = self._run_gate_with_log(log)
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertIn("[soma.qemu.gate] PASS", proc.stdout)
+
+    def test_anchored_pd_and_id_rejects_800(self) -> None:
+        bad_id = (
+            b"[kernel.spawn.soma] id=800\n"
+            b"[boot.soma.advisory] ok\n"
+            b"[soma.ready] pd=80 advisory_va=0x1000\n"
+        )
+        proc = self._run_gate_with_log(bad_id)
+        self.assertNotEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+        bad_pd = (
+            b"[kernel.spawn.soma] id=80\n"
+            b"[boot.soma.advisory] ok\n"
+            b"[soma.ready] pd=800 advisory_va=0x1000\n"
+        )
+        proc = self._run_gate_with_log(bad_pd)
+        self.assertNotEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+    def test_second_soma_ready_line_zero_advisory_va_fails(self) -> None:
+        log = (
+            b"[kernel.spawn.soma] id=80\n"
+            b"[boot.soma.advisory] ok\n"
+            b"[soma.ready] pd=80 advisory_va=0x1000\n"
+            b"[soma.ready] pd=80 advisory_va=0x0\n"
+        )
+        proc = self._run_gate_with_log(log)
+        self.assertNotEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+        self.assertIn("null", proc.stderr)
+
+    def test_nul_bytes_in_serial_log_handled_as_text(self) -> None:
+        good_with_nul = (
+            b"\x00\x00[kernel.spawn.soma] id=80\x00\n"
+            b"[boot.soma.advisory]\x00ok\n"
+            b"[soma.ready] pd=80\x00advisory_va=0x1234\n"
+        )
+        proc = self._run_gate_with_log(good_with_nul)
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+        bad_with_nul_panic = good_with_nul + b"\x00PANIC: boom\n"
+        proc2 = self._run_gate_with_log(bad_with_nul_panic)
+        self.assertNotEqual(proc2.returncode, 0, msg=proc2.stdout + proc2.stderr)
+        self.assertIn("PANIC", proc2.stderr)
+
+        null_va_split_by_nul = (
+            b"[kernel.spawn.soma] id=80\n"
+            b"[boot.soma.advisory] ok\n"
+            b"[soma.ready] pd=80 advisory_va=0x0\x001\n"
+        )
+        proc3 = self._run_gate_with_log(null_va_split_by_nul)
+        self.assertNotEqual(proc3.returncode, 0, msg=proc3.stdout + proc3.stderr)
+        self.assertIn("null", proc3.stderr)
 
 
 if __name__ == "__main__":

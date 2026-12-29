@@ -84,10 +84,15 @@ if [[ ! -s "$LOG_FILE" ]]; then
   exit 1
 fi
 
-REQUIRED_MARKERS=(
+REQUIRED_LABELS=(
   "[kernel.spawn.soma] id=80"
   "[boot.soma.advisory]"
   "[soma.ready] pd=80"
+)
+REQUIRED_PATTERNS=(
+  '\[kernel\.spawn\.soma\] id=80([^0-9]|$)'
+  '\[boot\.soma\.advisory\]'
+  '\[soma\.ready\] pd=80([^0-9]|$)'
 )
 
 FORBIDDEN_MARKERS=(
@@ -100,17 +105,19 @@ FAILED=0
 
 echo "=== [soma.qemu.gate] Marker Verification ($LOG_FILE) ==="
 
-for marker in "${REQUIRED_MARKERS[@]}"; do
-  if grep -Fq -- "$marker" "$LOG_FILE"; then
-    line="$(grep -Fn -- "$marker" "$LOG_FILE" | head -n 1)"
+for idx in "${!REQUIRED_LABELS[@]}"; do
+  label="${REQUIRED_LABELS[$idx]}"
+  pattern="${REQUIRED_PATTERNS[$idx]}"
+  if grep -aEq -- "$pattern" "$LOG_FILE"; then
+    line="$(grep -aEn -- "$pattern" "$LOG_FILE" | head -n 1 | tr '\000' ' ')"
     echo "  [OK]   required:  $line"
   else
-    echo "  [MISS] required:  $marker" >&2
+    echo "  [MISS] required:  $label" >&2
     FAILED=1
   fi
 done
 
-# Parse `[soma.ready] pd=80` and enforce a present, valid, non-zero 64-bit `advisory_va=0x<hex>`.
+# Parse every `[soma.ready] pd=80` line and enforce a present, valid, non-zero 64-bit `advisory_va=0x<hex>`.
 check_soma_ready_advisory_va() {
   local ready_line="$1"
   ready_line="${ready_line//$'\r'/}"
@@ -131,20 +138,23 @@ check_soma_ready_advisory_va() {
   return 1
 }
 
-ready_line="$(grep -Fm 1 -- "[soma.ready] pd=80" "$LOG_FILE" || true)"
-if [[ -n "$ready_line" ]]; then
+ready_count=0
+while IFS= read -r ready_line; do
+  ready_count=$((ready_count + 1))
   if ! check_soma_ready_advisory_va "$ready_line"; then
     FAILED=1
   fi
-else
+done < <(grep -aE -- '\[soma\.ready\] pd=80([^0-9]|$)' "$LOG_FILE" | tr '\000' ' ' || true)
+
+if (( ready_count == 0 )); then
   echo "  [FAIL] missing [soma.ready] pd=80 line for advisory_va check" >&2
   FAILED=1
 fi
 
 for forbidden in "${FORBIDDEN_MARKERS[@]}"; do
-  hits="$(grep -Fc -- "$forbidden" "$LOG_FILE" || true)"
+  hits="$(grep -aFc -- "$forbidden" "$LOG_FILE" || true)"
   if [[ "$hits" -gt 0 ]]; then
-    sample="$(grep -Fn -- "$forbidden" "$LOG_FILE" | head -n 3)"
+    sample="$(grep -aFn -- "$forbidden" "$LOG_FILE" | head -n 3 | tr '\000' ' ')"
     echo "  [FAIL] forbidden ($hits hit(s)): $forbidden" >&2
     printf '%s\n' "$sample" >&2
     FAILED=1

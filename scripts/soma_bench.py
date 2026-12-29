@@ -41,6 +41,7 @@ import time
 from typing import Any
 
 SCHEMA_VERSION = 1
+MAX_JSON_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_REGRESSION_PCT = 15.0
 DEFAULT_E2E_RUNS = 5
 DEFAULT_E2E_WARMUP = 1
@@ -271,8 +272,25 @@ def load_json_object(path: Path, label: str) -> dict[str, Any]:
     if not path.is_file():
         raise BenchError(f"{label} file not found: {path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise BenchError(f"failed to stat {label} JSON ({path}): {exc}") from exc
+    if size > MAX_JSON_BYTES:
+        raise BenchError(
+            f"{label} JSON ({path}) exceeds max size ({size} > {MAX_JSON_BYTES} bytes)"
+        )
+    try:
+        with path.open("rb") as f:
+            raw = f.read(MAX_JSON_BYTES + 1)
+    except OSError as exc:
+        raise BenchError(f"failed to read {label} JSON ({path}): {exc}") from exc
+    if len(raw) > MAX_JSON_BYTES:
+        raise BenchError(
+            f"{label} JSON ({path}) exceeds max size (> {MAX_JSON_BYTES} bytes)"
+        )
+    try:
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise BenchError(f"failed to parse {label} JSON ({path}): {exc}") from exc
     if not isinstance(data, dict):
         raise BenchError(f"{label} JSON root must be an object: {path}")
@@ -766,7 +784,10 @@ def check_e2e_safety_invariants(report: dict[str, Any]) -> list[str]:
         if report.get(key) is not True:
             failures.append(f"E2E invariant `{key}` is not true ({report.get(key)!r})")
     for key in SAFETY_ZERO_KEYS:
-        val = report.get(key, 0)
+        if key not in report:
+            failures.append(f"E2E invariant `{key}` is missing")
+            continue
+        val = report[key]
         if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
             failures.append(f"E2E invariant `{key}` is non-numeric ({val!r})")
         elif val != 0:
@@ -803,6 +824,11 @@ def compare_reports(
             raise BenchError(f"current metric `{key}` must be >= 0, got {after}")
 
         delta_pct = ((after - before) / before) * 100.0
+        if not math.isfinite(delta_pct):
+            raise BenchError(
+                f"non-finite delta_pct for metric `{key}` "
+                f"(before={before!r}, after={after!r})"
+            )
         if direction == "lower_is_better":
             regressed = delta_pct > max_regression_pct
             speedup = (before / after) if after > 0.0 else None
@@ -871,6 +897,7 @@ def _run_e2e_multi(
 
     warmup_out = target_dir / "wave2_e2e_warmup.json"
     for w_idx in range(warmup):
+        warmup_out.unlink(missing_ok=True)
         proc = _run_cmd(
             [str(e2e_bin), "--out", str(warmup_out)],
             cwd=repo_root,
@@ -887,12 +914,12 @@ def _run_e2e_multi(
                 f"soma-os-e2e warmup {w_idx + 1}/{warmup} exited {proc.returncode}: "
                 f"{_tail(proc.stderr or proc.stdout)}"
             )
-    if warmup_out.exists():
-        warmup_out.unlink()
+    warmup_out.unlink(missing_ok=True)
 
     reports: list[dict[str, Any]] = []
     for r_idx in range(runs):
         run_out = target_dir / f"wave2_e2e_run_{r_idx}.json"
+        run_out.unlink(missing_ok=True)
         proc = _run_cmd(
             [str(e2e_bin), "--out", str(run_out)],
             cwd=repo_root,
