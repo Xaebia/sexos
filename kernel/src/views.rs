@@ -26,16 +26,6 @@ const WRITABLE: u64 = 1 << 1;
 /// `copies`: (canonical, private, level, an address the table covers).
 struct View { copies: Vec<(u64, u64, u32, u64)>, spans: Vec<u64> }
 static VIEWS: Mutex<[View; COUNT]> = Mutex::new([const { View { copies: Vec::new(), spans: Vec::new() } }; COUNT]);
-/// Acquire `VIEWS` safely under `IF=0`: pump pending TLB shootdowns in the pre-acquire
-/// spin loop so a holder waiting on a shootdown never deadlocks with a contending core.
-/// Never call `smp::tlb::service()` while holding the guard.
-fn lock_views() -> spin::MutexGuard<'static, [View; COUNT]> {
-    loop {
-        if let Some(held) = VIEWS.try_lock() { return held; }
-        crate::smp::tlb::service();
-        core::hint::spin_loop();
-    }
-}
 static ROOT: [AtomicU64; COUNT] = [const { AtomicU64::new(0) }; COUNT];
 static PCID: AtomicBool = AtomicBool::new(false);
 static INVPCID: AtomicBool = AtomicBool::new(false);
@@ -97,7 +87,7 @@ pub fn init() {
     for (v, slot) in ROOT.iter().enumerate().skip(1) {
         let copy = t.copy(root).expect("VIEWS_ROOT_COPY");
         slot.store(copy, L);
-        lock_views()[v].copies.push((root, copy, 3, 0));
+        crate::smp::tlb_spin_lock(&VIEWS)[v].copies.push((root, copy, 3, 0));
     }
     ROOT[0].store(root, L);
     let pcid = core::arch::x86_64::__cpuid(1).ecx & (1 << 17) != 0;
@@ -114,7 +104,7 @@ pub fn init() {
 pub fn open(view: usize, va: u64) -> bool {
     assert!(view != 0 && view < COUNT, "VIEWS_INDEX");
     let span = va & !(rules::SPAN - 1);
-    let mut views = lock_views();
+    let mut views = crate::smp::tlb_spin_lock(&VIEWS);
     let entry = &mut views[view];
     let mut made = Vec::new();
     let closed = rules::open(&mut hw(), root_table(), ROOT[view].load(A), span, &mut |l, c, p| made.push((c, p, l, span))).expect("VIEWS_SPAN_UNMAPPED");
@@ -154,7 +144,7 @@ pub fn close(owner: usize, va: u64) {
     let before = t.read(table, i);
     if before & USER == 0 { return; }
     t.write(table, i, before & !USER);
-    let views = lock_views();
+    let views = crate::smp::tlb_spin_lock(&VIEWS);
     for (_, view) in views.iter().enumerate().filter(|(v, _)| *v != owner) {
         for &(_, p, _, _) in view.copies.iter().filter(|copy| copy.0 == table) { t.write(p, i, t.read(p, i) & !USER); }
     }
@@ -169,7 +159,7 @@ pub fn mirror(table: u64, index: usize) {
     if ROOT[0].load(A) == 0 { return; }
     let mut t = hw();
     let c = t.read(table, index);
-    for view in lock_views().iter() {
+    for view in crate::smp::tlb_spin_lock(&VIEWS).iter() {
         for &(_, p, _, _) in view.copies.iter().filter(|copy| copy.0 == table) {
             t.write(p, index, rules::merged(c, t.read(p, index)));
         }
@@ -181,7 +171,7 @@ pub fn mirror(table: u64, index: usize) {
 pub fn mapped(va: u64, bytes: u64) {
     if ROOT[0].load(A) == 0 { return; }
     let (mut t, end) = (hw(), va.saturating_add(bytes));
-    for view in lock_views().iter() {
+    for view in crate::smp::tlb_spin_lock(&VIEWS).iter() {
         for &(c, p, level, base) in &view.copies {
             for i in rules::reaching(level, base, va, end) { t.write(p, i, rules::merged(t.read(c, i), t.read(p, i))); }
         }
@@ -191,7 +181,7 @@ pub fn mapped(va: u64, bytes: u64) {
 /// Every private table takes what the canonical ones gained since it was copied.
 pub fn resync() {
     let mut t = hw();
-    for view in lock_views().iter() {
+    for view in crate::smp::tlb_spin_lock(&VIEWS).iter() {
         for &(c, p, _, _) in &view.copies {
             for i in 0..512 { t.write(p, i, rules::merged(t.read(c, i), t.read(p, i))); }
         }

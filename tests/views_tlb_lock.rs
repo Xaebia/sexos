@@ -12,8 +12,8 @@
 //! 2. Source-wiring audit:
 //!    - Zero raw `VIEWS.lock()` / `POOL.lock()` calls remain in `kernel/src/views.rs` or
 //!      `kernel/src/program_tenancy.rs`.
-//!    - `lock_views()` and `lock_pool()` pump `crate::smp::tlb::service()` strictly in the
-//!      pre-acquire `try_lock()` spin loop (never while holding the guard).
+//!    - `views.rs` and `program_tenancy.rs` delegate to the single `crate::smp::tlb_spin_lock`
+//!      helper, which pumps `tlb::service()` strictly in its pre-acquire `try_lock()` loop.
 //!
 //! Compile & run:
 //!   rustc --edition=2021 --test tests/views_tlb_lock.rs -o /tmp/mw10-b-tlb && /tmp/mw10-b-tlb
@@ -245,51 +245,35 @@ fn kernel_source_has_zero_raw_views_or_pool_locks_and_pumps_tlb_only_pre_acquire
         "kernel/src/program_tenancy.rs must contain zero raw .lock() calls"
     );
 
-    // Helper functions exist and use `try_lock()` + `crate::smp::tlb::service()`.
-    let lock_views_body = views_code
-        .split("fn lock_views()")
+    // Single shared helper in `kernel/src/smp.rs` uses `try_lock()` + `tlb::service()`.
+    let smp_src = std::fs::read_to_string("kernel/src/smp.rs").expect("read smp.rs");
+    let smp_code = strip_line_comments(&smp_src);
+    let helper_body = smp_code
+        .split("fn tlb_spin_lock")
         .nth(1)
-        .expect("fn lock_views() must exist in views.rs")
+        .expect("fn tlb_spin_lock must exist in smp.rs")
         .split("\n}")
         .next()
         .unwrap();
-    assert!(lock_views_body.contains("VIEWS.try_lock()"));
-    assert!(lock_views_body.contains("crate::smp::tlb::service()"));
-    assert!(lock_views_body.contains("core::hint::spin_loop()"));
+    assert!(helper_body.contains("m.try_lock()"));
+    assert!(helper_body.contains("tlb::service()"));
+    assert!(helper_body.contains("core::hint::spin_loop()"));
 
-    let lock_pool_body = tenancy_code
-        .split("fn lock_pool()")
-        .nth(1)
-        .expect("fn lock_pool() must exist in program_tenancy.rs")
-        .split("\n}")
-        .next()
-        .unwrap();
-    assert!(lock_pool_body.contains("POOL.try_lock()"));
-    assert!(lock_pool_body.contains("crate::smp::tlb::service()"));
-    assert!(lock_pool_body.contains("core::hint::spin_loop()"));
+    // Duplicate helpers and direct `tlb::service()` loops are gone from both callers.
+    assert!(!views_code.contains("fn lock_views("), "duplicate lock_views must be removed");
+    assert!(!tenancy_code.contains("fn lock_pool("), "duplicate lock_pool must be removed");
+    assert_eq!(views_code.matches("tlb::service()").count(), 0);
+    assert_eq!(tenancy_code.matches("tlb::service()").count(), 0);
 
-    // `tlb::service()` appears ONLY once in each file (strictly inside the pre-acquire helper).
+    // Verify all acquisition sites use the shared helper (6 in views.rs, 3 in program_tenancy.rs).
     assert_eq!(
-        views_code.matches("tlb::service()").count(),
-        1,
-        "views.rs must call tlb::service() only inside lock_views() pre-acquire loop"
+        views_code.matches("crate::smp::tlb_spin_lock(&VIEWS)").count(),
+        6,
+        "expected 6 call sites of crate::smp::tlb_spin_lock(&VIEWS) in views.rs"
     );
     assert_eq!(
-        tenancy_code.matches("tlb::service()").count(),
-        1,
-        "program_tenancy.rs must call tlb::service() only inside lock_pool() pre-acquire loop"
-    );
-
-    // Verify all acquisition sites use the helpers (6 in views.rs, 3 in program_tenancy.rs).
-    // +1 for the `fn lock_*()` definition itself.
-    assert_eq!(
-        views_code.matches("lock_views()").count(),
-        7,
-        "expected 1 def + 6 call sites of lock_views() in views.rs"
-    );
-    assert_eq!(
-        tenancy_code.matches("lock_pool()").count(),
-        4,
-        "expected 1 def + 3 call sites of lock_pool() in program_tenancy.rs"
+        tenancy_code.matches("crate::smp::tlb_spin_lock(&POOL)").count(),
+        3,
+        "expected 3 call sites of crate::smp::tlb_spin_lock(&POOL) in program_tenancy.rs"
     );
 }

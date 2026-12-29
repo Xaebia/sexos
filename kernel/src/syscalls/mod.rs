@@ -278,10 +278,13 @@ pub fn dispatch(regs: &mut SyscallRegs) -> u64 {
         81 => { // SYS_PROGRAM_MEMORY: self-only, pages from the caller's own row window.
             let pd = current_pd();
             // A BOOT service with an arena grows there; a program row in its window.
-            // The top byte names a call other than GROW: RESERVE, DECOMMIT (program rows only).
+            // The top byte names a call other than GROW: RESERVE, DECOMMIT (program rows,
+            // plus self-only DECOMMIT for Files' service arena).
             let (op, pages) = (rdi >> 56, if rdi >> 56 == 1 { rdi << 8 >> 8 } else { rdx });
             let reply = if op != 0 {
-                crate::app_resources::lazy(pd, op, rsi, pages).map_or_else(|e| [e, 0, 0], |base| [0, base, 0])
+                crate::service_memory::decommit(pd.id, rdi, rsi, pages).unwrap_or_else(|| {
+                    crate::app_resources::lazy(pd, op, rsi, pages).map_or_else(|e| [e, 0, 0], |base| [0, base, 0])
+                })
             } else {
                 crate::service_memory::grow(pd.id, rdi).unwrap_or_else(|| crate::app_resources::grow(pd, rdi))
             };
