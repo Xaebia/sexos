@@ -28,7 +28,7 @@
 //! | `sexbell`, `cufflinks` | `PostDesktop` (Wave 1) | `sexusb` |
 //! | `tether` | `PostDesktop` (App) | `silk-shell`, `sexnet` |
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -198,6 +198,7 @@ pub struct TantalizeScheduler {
     nodes: BTreeMap<String, Node>,
     desktop_shown_at_ms: Option<u64>,
     created_at_ms: u64,
+    pending_count: usize,
 }
 
 impl TantalizeScheduler {
@@ -260,10 +261,12 @@ impl TantalizeScheduler {
             );
         }
 
+        let pending_count = nodes.len();
         Ok(Self {
             nodes,
             desktop_shown_at_ms: None,
             created_at_ms: now_ms,
+            pending_count,
         })
     }
 
@@ -303,33 +306,93 @@ impl TantalizeScheduler {
             || now_ms.saturating_sub(self.created_at_ms) >= POST_DESKTOP_FALLBACK_MS
     }
 
+    fn deps_ready(&self, node: &Node) -> bool {
+        node.after.iter().all(|dep| {
+            self.nodes
+                .get(dep)
+                .is_some_and(|d| d.status == NodeStatus::Ready)
+        })
+    }
+
+    /// Returns `true` if [`Self::poll_ready`] at `now_ms` would launch at least
+    /// one service, without allocating.
+    pub fn has_pending_transitions(&self, now_ms: u64) -> bool {
+        if self.pending_count == 0 {
+            return false;
+        }
+        let post_open = self.post_desktop_unlocked(now_ms);
+        self.nodes.values().any(|n| {
+            n.status == NodeStatus::Pending
+                && (n.stage != BootStage::PostDesktop || post_open)
+                && self.deps_ready(n)
+        })
+    }
+
+    /// Returns the earliest timestamp (`>= now_ms`) at which [`Self::poll_ready`]
+    /// will have at least one runnable service to launch.
+    ///
+    /// - Returns `Some(now_ms)` if any pending service is already runnable now
+    ///   (or if the `PostDesktop` safety fallback deadline is due/overdue).
+    /// - Returns `Some(created_at_ms + POST_DESKTOP_FALLBACK_MS)` if one or more
+    ///   `PostDesktop` services have all dependencies satisfied and are waiting
+    ///   only on `[boot.desktop.shown]` or the safety fallback timer.
+    /// - Returns `None` when no timer-driven transition remains (all services
+    ///   launched/ready, or remaining pending services are blocked purely on
+    ///   dependency readiness events).
+    pub fn next_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        if self.pending_count == 0 {
+            return None;
+        }
+        let post_open = self.post_desktop_unlocked(now_ms);
+        let fallback_at = self.created_at_ms.saturating_add(POST_DESKTOP_FALLBACK_MS);
+        let mut earliest: Option<u64> = None;
+        for n in self.nodes.values() {
+            if n.status != NodeStatus::Pending || !self.deps_ready(n) {
+                continue;
+            }
+            if n.stage != BootStage::PostDesktop || post_open {
+                return Some(now_ms);
+            }
+            let due = fallback_at.max(now_ms);
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(due),
+                None => due,
+            });
+        }
+        earliest
+    }
+
     /// Returns all currently runnable services (whose `after` dependencies are all `Ready`
     /// and whose stage is unlocked), ordered with Display & Spindle critical path first,
     /// and marks them `Launched`.
     pub fn poll_ready(&mut self, now_ms: u64) -> Vec<TantalizeLaunch> {
+        if self.pending_count == 0 {
+            return Vec::new();
+        }
         let post_open = self.post_desktop_unlocked(now_ms);
-        let ready_set: BTreeSet<String> = self
-            .nodes
-            .iter()
-            .filter_map(|(k, n)| (n.status == NodeStatus::Ready).then(|| k.clone()))
-            .collect();
 
-        let mut runnable: Vec<(BootStage, u8, String)> = self
-            .nodes
-            .values()
-            .filter(|n| {
-                n.status == NodeStatus::Pending
-                    && (n.stage != BootStage::PostDesktop || post_open)
-                    && n.after.iter().all(|dep| ready_set.contains(dep))
-            })
-            .map(|n| (n.stage, n.priority, n.name.clone()))
-            .collect();
+        let mut runnable: Vec<(BootStage, u8, String)> = Vec::new();
+        for n in self.nodes.values() {
+            if n.status == NodeStatus::Pending
+                && (n.stage != BootStage::PostDesktop || post_open)
+                && self.deps_ready(n)
+            {
+                runnable.push((n.stage, n.priority, n.name.clone()));
+            }
+        }
+
+        if runnable.is_empty() {
+            return Vec::new();
+        }
 
         runnable.sort();
 
         let mut out = Vec::with_capacity(runnable.len());
         for (stage, priority, name) in runnable {
             if let Some(node) = self.nodes.get_mut(&name) {
+                if node.status == NodeStatus::Pending {
+                    self.pending_count = self.pending_count.saturating_sub(1);
+                }
                 node.status = NodeStatus::Launched;
                 node.launched_at_ms = Some(now_ms);
             }
@@ -347,6 +410,9 @@ impl TantalizeScheduler {
         let Some(node) = self.nodes.get_mut(name) else {
             return false;
         };
+        if node.status == NodeStatus::Pending {
+            self.pending_count = self.pending_count.saturating_sub(1);
+        }
         if node.launched_at_ms.is_none() {
             node.launched_at_ms = Some(now_ms);
         }
@@ -376,6 +442,7 @@ impl TantalizeScheduler {
             node.launched_at_ms = None;
             node.ready_at_ms = None;
         }
+        sim.pending_count = sim.nodes.len();
         let (prewarm_count, essential_count, post_desktop_count) = sim.counts_by_stage();
 
         // Legacy sequential startup sums all services in the boot path before desktop.

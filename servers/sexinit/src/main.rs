@@ -8,8 +8,9 @@
 //! - Holds the live declarative [`ServiceTable`] (seeded from `default_sexos_table()`,
 //!   self-healed via [`Doctor::fix`] on startup).
 //! - Computes validated topological parallel boot waves (`plan_boot_waves`).
-//! - Runs the [`Supervisor`] exponential-backoff + quarantine state machine at 20 Hz
-//!   (50 ms idle ticks, zero busy-spin).
+//! - Runs the [`Supervisor`] exponential-backoff + quarantine state machine
+//!   event-driven with exact deadline scheduling (0 Hz when steady/idle, instant
+//!   IPC wake, bounded delta sleep toward pending backoff or Tantalize fallback).
 //! - Serves typed PDX control messages (`OP_PING`, `OP_STATUS_SUMMARY`, `OP_DOCTOR`,
 //!   `OP_FIX`, `OP_REPORT_EXIT`, `OP_RESTART`, `OP_UNQUARANTINE`) for `silk-shell`
 //!   and `sv`.
@@ -28,7 +29,7 @@ use sex_init::{
 };
 use sex_pdx::{
     display_boot, get_ticks, pdx_reply, pdx_try_listen_raw, serial_println, sys_set_state,
-    sys_wait_self_ticks, SVC_STATE_LISTENING,
+    sys_wait_self, sys_wait_self_ticks, SELF_WAIT_MAX_TICKS, SVC_STATE_LISTENING,
 };
 
 // ── Heap ───────────────────────────────────────────────────────────────────
@@ -53,8 +54,21 @@ fn panic(info: &PanicInfo) -> ! {
 
 /// Own listen slot (standard self-inbox slot 0).
 const LISTEN_SLOT: u64 = 0;
-/// Supervisor timer cadence: 50 ms (20 Hz), zero busy-spin.
-const TICK_INTERVAL_MS: u64 = 50;
+
+/// Compute the earliest pending supervision or Tantalize boot-stage deadline.
+fn next_wakeup_deadline_ms(
+    sup: &Supervisor,
+    tantalize: Option<&TantalizeScheduler>,
+    now_ms: u64,
+) -> Option<u64> {
+    match (
+        sup.next_deadline_ms(now_ms),
+        tantalize.and_then(|s| s.next_deadline_ms(now_ms)),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
 
 /// Map well-known SexOS Protection Domain IDs (`kernel/src/init.rs`) to service names.
 fn pd_to_name(pd_id: u32) -> Option<&'static str> {
@@ -311,13 +325,15 @@ pub extern "C" fn _start() -> ! {
         // Release any newly-unblocked concurrent boot wave items (or PostDesktop
         // background services once desktop_shown or fallback deadline is reached).
         if let Some(sched) = tantalize.as_mut() {
-            for item in sched.poll_ready(now_ms) {
-                serial_println!(
-                    "[sexinit.tantalize.launch] service={} stage={} prio={}",
-                    item.name,
-                    item.stage.as_str(),
-                    item.priority
-                );
+            if sched.has_pending_transitions(now_ms) {
+                for item in sched.poll_ready(now_ms) {
+                    serial_println!(
+                        "[sexinit.tantalize.launch] service={} stage={} prio={}",
+                        item.name,
+                        item.stage.as_str(),
+                        item.priority
+                    );
+                }
             }
         }
 
@@ -328,6 +344,17 @@ pub extern "C" fn _start() -> ! {
             }
         }
 
-        let _ = sys_wait_self_ticks(TICK_INTERVAL_MS);
+        // Event-driven sleep: park indefinitely (0 Hz) when no backoff or fallback
+        // timer is armed, otherwise sleep exact bounded delta toward earliest deadline.
+        let post_ms = get_ticks();
+        match next_wakeup_deadline_ms(&sup, tantalize.as_ref(), post_ms) {
+            None => sys_wait_self(),
+            Some(deadline) => {
+                if deadline > post_ms {
+                    let wait = (deadline - post_ms).clamp(1, SELF_WAIT_MAX_TICKS);
+                    let _ = sys_wait_self_ticks(wait);
+                }
+            }
+        }
     }
 }
