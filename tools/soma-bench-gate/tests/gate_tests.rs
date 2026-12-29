@@ -1603,3 +1603,202 @@ fn g9_strict_mirrors_fails_when_skipped_sources_nonzero() {
     let parsed = json::parse(std::str::from_utf8(&out.stdout).unwrap()).expect("valid json");
     assert_eq!(parsed.get("passed").and_then(|v| v.as_bool()), Some(false));
 }
+
+#[test]
+fn p2_2_char_literal_quote_does_not_mask_reexport_or_drift() {
+    let tmp = TempDir::new("abi-p2-2-char-quote");
+    let (rust_abi, c_header, k_adv, _, _) = synthetic_abi_fixtures(&tmp);
+    let fixed_k = tmp.write(
+        "advisory_ok.rs",
+        &fs::read_to_string(&k_adv)
+            .unwrap()
+            .replace("offset_of!(AdvisorySlot, flags) == 30", "offset_of!(AdvisorySlot, flags) == 28"),
+    );
+
+    // Char literal `'"'` before a drifted VERIFY_* const and duplicate struct MUST NOT
+    // start a fake string literal that hides drift behind `pub use sex_soma_abi::*;`.
+    let char_quote_drift = tmp.write(
+        "char_quote_drift.rs",
+        concat!(
+            "pub use sex_soma_abi::*;\n",
+            "const Q: char = '\"';\n",
+            "pub const B: u8 = b'\"';\n",
+            "pub fn f<'a>(x: &'a str) -> char { 'é' }\n",
+            "pub const VERIFY_PKU_BOUNDS: u16 = 999;\n",
+            "pub struct TelepathyPacket(pub [u8; 32]);\n",
+        ),
+    );
+    let parsed_drift = abi_parity::parse_rust_abi(
+        "char-quote-drift",
+        &fs::read_to_string(&char_quote_drift).unwrap(),
+    );
+    assert_eq!(parsed_drift.reexport_kind, abi_parity::SomaAbiReexport::Glob);
+    assert!(parsed_drift.has_telepathy_struct);
+    assert_eq!(parsed_drift.verify_flags.get("VERIFY_PKU_BOUNDS"), Some(&999));
+
+    let drift_res = abi_parity::check_abi_parity_with_mirrors(
+        &rust_abi,
+        &c_header,
+        Some(&fixed_k),
+        &[&char_quote_drift],
+    )
+    .expect("char quote drift check");
+    assert!(!drift_res.passed, "char literal '\"' masked drift: {:?}", drift_res.checked_sources);
+    assert!(
+        drift_res.mismatches.iter().any(|m| m.contains("VERIFY_PKU_BOUNDS") && m.contains("999")),
+        "{:?}",
+        drift_res.mismatches
+    );
+    assert!(
+        drift_res.mismatches.iter().any(|m| m.contains("TelepathyPacket")),
+        "{:?}",
+        drift_res.mismatches
+    );
+
+    // Char literal `'"'` before a glob re-export MUST still recognize the re-export cleanly.
+    let char_quote_reexport = tmp.write(
+        "char_quote_reexport.rs",
+        concat!(
+            "const Q: char = '\"';\n",
+            "const E: char = '\\'';\n",
+            "pub use sex_soma_abi::*;\n",
+        ),
+    );
+    let ok_res = abi_parity::check_abi_parity_with_mirrors(
+        &rust_abi,
+        &c_header,
+        Some(&fixed_k),
+        &[&char_quote_reexport],
+    )
+    .expect("char quote reexport");
+    assert!(ok_res.passed, "mismatches={:?}", ok_res.mismatches);
+    assert!(
+        ok_res
+            .checked_sources
+            .iter()
+            .any(|s| s.contains("char_quote_reexport.rs (re-exported from sex_soma_abi)")),
+        "checked_sources={:?}",
+        ok_res.checked_sources
+    );
+}
+
+#[test]
+fn p2_2_glob_vs_partial_reexport_distinction_and_fail_closed() {
+    let tmp = TempDir::new("abi-p2-2-reexport");
+    let (rust_abi, c_header, k_adv, _, _) = synthetic_abi_fixtures(&tmp);
+    let fixed_k = tmp.write(
+        "advisory_ok.rs",
+        &fs::read_to_string(&k_adv)
+            .unwrap()
+            .replace("offset_of!(AdvisorySlot, flags) == 30", "offset_of!(AdvisorySlot, flags) == 28"),
+    );
+
+    // Parser classification matrix.
+    assert_eq!(
+        abi_parity::parse_rust_abi("glob", "pub use sex_soma_abi::*;").reexport_kind,
+        abi_parity::SomaAbiReexport::Glob
+    );
+    assert_eq!(
+        abi_parity::parse_rust_abi("abs-glob", "pub use ::sex_soma_abi::* ;").reexport_kind,
+        abi_parity::SomaAbiReexport::Glob
+    );
+    assert_eq!(
+        abi_parity::parse_rust_abi("single", "pub use sex_soma_abi::Foo;").reexport_kind,
+        abi_parity::SomaAbiReexport::Partial
+    );
+    assert_eq!(
+        abi_parity::parse_rust_abi("group", "pub use sex_soma_abi::{Foo, Bar};").reexport_kind,
+        abi_parity::SomaAbiReexport::Partial
+    );
+    assert_eq!(
+        abi_parity::parse_rust_abi("submod-glob", "pub use sex_soma_abi::sub::*;").reexport_kind,
+        abi_parity::SomaAbiReexport::Partial
+    );
+    // Earlier partial must not mask a later crate-root glob.
+    assert_eq!(
+        abi_parity::parse_rust_abi(
+            "partial-then-glob",
+            "pub use sex_soma_abi::Foo;\npub use sex_soma_abi::*;\n"
+        )
+        .reexport_kind,
+        abi_parity::SomaAbiReexport::Glob
+    );
+    // Private import or unrelated crate name must be None.
+    assert_eq!(
+        abi_parity::parse_rust_abi("priv", "use sex_soma_abi::*;").reexport_kind,
+        abi_parity::SomaAbiReexport::None
+    );
+    assert_eq!(
+        abi_parity::parse_rust_abi("other", "pub use sex_soma_abi_extra::*;").reexport_kind,
+        abi_parity::SomaAbiReexport::None
+    );
+
+    // Lone single-item `pub use sex_soma_abi::Foo;` MUST fail closed.
+    let single_only = tmp.write("single_only.rs", "pub use sex_soma_abi::Foo;\n");
+    let single_res = abi_parity::check_abi_parity_with_mirrors(
+        &rust_abi,
+        &c_header,
+        Some(&fixed_k),
+        &[&single_only],
+    )
+    .expect("single-item reexport");
+    assert!(!single_res.passed);
+    assert!(
+        single_res
+            .mismatches
+            .iter()
+            .any(|m| m.contains("partial sex_soma_abi re-export")),
+        "{:?}",
+        single_res.mismatches
+    );
+
+    // Single-item re-export paired with a canonical alias passes and is labeled as partial.
+    let partial_with_alias = tmp.write(
+        "partial_with_alias.rs",
+        concat!(
+            "pub use sex_soma_abi::VERIFY_RAY_ENERGY_CONSERVED;\n",
+            "pub const JEPA_DOMAIN_RAY_HOUSE: u16 = sex_soma_abi::JepaDomain::RayHouse as u16;\n",
+        ),
+    );
+    let partial_ok = abi_parity::check_abi_parity_with_mirrors(
+        &rust_abi,
+        &c_header,
+        Some(&fixed_k),
+        &[&partial_with_alias],
+    )
+    .expect("partial with alias");
+    assert!(partial_ok.passed, "mismatches={:?}", partial_ok.mismatches);
+    assert!(
+        partial_ok
+            .checked_sources
+            .iter()
+            .any(|s| s.contains("partial_with_alias.rs (partial re-export from sex_soma_abi)")),
+        "checked_sources={:?}",
+        partial_ok.checked_sources
+    );
+
+    // Single-item re-export paired with drifted duplicate const MUST fail closed.
+    let partial_drift = tmp.write(
+        "partial_drift.rs",
+        concat!(
+            "pub use sex_soma_abi::VERIFY_RAY_ENERGY_CONSERVED;\n",
+            "pub const VERIFY_PKU_BOUNDS: u16 = 777;\n",
+        ),
+    );
+    let pd_res = abi_parity::check_abi_parity_with_mirrors(
+        &rust_abi,
+        &c_header,
+        Some(&fixed_k),
+        &[&partial_drift],
+    )
+    .expect("partial drift");
+    assert!(!pd_res.passed);
+    assert!(
+        pd_res
+            .mismatches
+            .iter()
+            .any(|m| m.contains("VERIFY_PKU_BOUNDS") && m.contains("777")),
+        "{:?}",
+        pd_res.mismatches
+    );
+}
