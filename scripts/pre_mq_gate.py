@@ -1705,6 +1705,7 @@ def check_x17_budgets(
         rc != 0
         or raw_status != "PASS"
         or checked_count <= 0
+        or passed_count != checked_count
         or failed_count != 0
         or missing_count != 0
         or forbid_hits
