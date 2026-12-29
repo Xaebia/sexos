@@ -188,8 +188,118 @@ use program_code::*;
         }
     }
 
+    /// Exhaustive 2-byte SWAR verification across all 65,536 `(b0, b1)` pairs, all 8 lanes
+    /// (including 8B and 32B chunk boundaries), bit-7 twins, borrow traps, and multi-chunk splits.
+    #[test]
+    fn exhaustive_two_byte_swar_pairs_traps_and_splits() {
+        // 1. Every (b0, b1) in 0..=255 x 0..=255 across lanes 0..=7 and lane 31 (crossing 32B boundary),
+        //    surrounded by 0x0F/0x0E borrow-trap neighbours.
+        let mut buf = [0x90u8; 40];
+        for lane in [0usize, 1, 2, 3, 4, 5, 6, 7, 15, 23, 31, 32] {
+            for b0 in 0u8..=255 {
+                for b1 in 0u8..=255 {
+                    let b2 = match b1 {
+                        0xAE => 0x28,
+                        0xC7 => 0x18,
+                        _ => 0xEF,
+                    };
+                    buf.fill(0x90);
+                    if lane > 0 {
+                        buf[lane - 1] = 0x0F;
+                    }
+                    buf[lane] = b0;
+                    buf[lane + 1] = b1;
+                    buf[lane + 2] = b2;
+                    let want = if lane > 0 && refused(b0, b1) {
+                        Some((lane - 1) as i64)
+                    } else if b0 == 0x0F && refused(b1, b2) {
+                        Some(lane as i64)
+                    } else {
+                        None
+                    };
+                    assert_eq!(
+                        Scan::new().feed(&buf, false),
+                        want,
+                        "pair ({b0:#04x}, {b1:#04x}, {b2:#04x}) at lane {lane}"
+                    );
+                }
+            }
+        }
+
+        // 2. Exhaustive (b1, b2) after 0x0F at 8B boundary (lane 7) and 32B boundary (lane 31).
+        for lane in [7usize, 31] {
+            let mut b = [0x90u8; 40];
+            b[lane] = 0x0F;
+            for b1 in 0u8..=255 {
+                b[lane + 1] = b1;
+                for b2 in 0u8..=255 {
+                    b[lane + 2] = b2;
+                    let want = if refused(b1, b2) { Some(lane as i64) } else { None };
+                    assert_eq!(
+                        Scan::new().feed(&b, false),
+                        want,
+                        "0x0F ({b1:#04x}, {b2:#04x}) at lane {lane}"
+                    );
+                }
+            }
+        }
+
+        // 3. Bit-7 flip twins ({0x0F, 0x8F} x {0x01, 0x81, 0xAE, 0x2E, 0xC7, 0x47}) and
+        //    borrow-trap inputs at every offset 0..=34.
+        let trap_inputs: &[&[u8]] = &[
+            &[0x0F, 0x0E, 0x01, 0xEF],
+            &[0x00, 0x0F, 0x01, 0xEF],
+            &[0xFF, 0x0F, 0xAE, 0x00],
+            &[0xFF, 0x0F, 0xAE, 0x28],
+            &[0x7F, 0x0F, 0xC7, 0x18],
+            &[0x80, 0x0F, 0x01, 0xEF],
+            &[0x0F, 0x0F, 0x0E, 0xAE, 0x28],
+            &[0x8F, 0x01, 0xEF],
+            &[0x8F, 0xAE, 0x28],
+            &[0x8F, 0xC7, 0x18],
+            &[0x0F, 0x81, 0xEF],
+            &[0x0F, 0x2E, 0x28],
+            &[0x0F, 0x47, 0x18],
+            &[0x0F, 0xAE, 0xE8, 0x0F, 0x01, 0xEE, 0x0F, 0xC7, 0x08, 0x0F, 0x01, 0xEF],
+        ];
+        for &pat in trap_inputs {
+            for pos in 0..=(44 - pat.len()) {
+                let mut b = [0x90u8; 44];
+                b[pos..pos + pat.len()].copy_from_slice(pat);
+                let want = ScalarScan::new().feed(&b, false);
+                assert_eq!(Scan::new().feed(&b, false), want, "trap {pat:02x?} at {pos}");
+                // Check every 2-way split offset on this buffer.
+                for cut in 0..=b.len() {
+                    let mut s = Scan::new();
+                    let got = s.feed(&b[..cut], false).or_else(|| s.feed(&b[cut..], false));
+                    assert_eq!(got, want, "trap {pat:02x?} at {pos} split {cut}");
+                }
+            }
+        }
+
+        // 4. Exhaustive 3-way splits on a tricky 44-byte buffer containing near-misses + borrow traps + refused tail.
+        let mut tricky = [0x90u8; 44];
+        tricky[6..10].copy_from_slice(&[0x0F, 0x0E, 0x01, 0xEF]);
+        tricky[14..17].copy_from_slice(&[0x0F, 0xAE, 0xE8]); // LFENCE across 16B boundary
+        tricky[22..25].copy_from_slice(&[0x0F, 0x01, 0xEE]); // RDPKRU across 24B boundary
+        tricky[30..33].copy_from_slice(&[0x0F, 0xC7, 0x08]); // CMPXCHG16B across 32B boundary
+        tricky[39..42].copy_from_slice(&[0x0F, 0xC7, 0x18]); // XRSTORS near tail
+        let want_tricky = ScalarScan::new().feed(&tricky, false);
+        assert_eq!(want_tricky, Some(39));
+        for c1 in 0..=tricky.len() {
+            for c2 in c1..=tricky.len() {
+                let mut s = Scan::new();
+                let got = s
+                    .feed(&tricky[..c1], false)
+                    .or_else(|| s.feed(&tricky[c1..c2], false))
+                    .or_else(|| s.feed(&tricky[c2..], false));
+                assert_eq!(got, want_tricky, "3-way split ({c1}, {c2})");
+            }
+        }
+    }
+
     /// Microbenchmark comparing pure scalar reference vs SWAR 64-bit Scan::feed on
-    /// 4 MiB realistic x86-64 code (~3% 0x0F density) and 4 MiB sparse code.
+    /// 4 MiB realistic x86-64 code (~3% and ~3.5% 0x0F density) and 4 MiB sparse code.
     #[test]
     fn bench_swar_vs_scalar() {
         use std::time::Instant;
@@ -203,9 +313,43 @@ use program_code::*;
             // (matching a valid ELF executable image).
             *b = if r % 33 == 0 { 0x0F } else { ((r >> 8) as u8 & 0x3F) | 0x40 };
         }
+        // Realistic x86-64 .text (~3.5% 0x0F escape opcodes, full 0x00..=0xFF byte range,
+        // 0x0F 0x0E borrow traps, and rare allowed lfence/rdpkru/cmpxchg16b near-misses).
+        let mut x86_text = vec![0x90u8; SIZE];
+        let common_0f_b1: [u8; 16] = [
+            0x84, 0x85, 0xB6, 0xBE, 0x1F, 0x44, 0x45, 0x94,
+            0xAF, 0x28, 0x10, 0x0E, 0x8E, 0x8F, 0xB7, 0x05,
+        ];
+        let mut idx = 0usize;
+        while idx + 3 < SIZE {
+            let r = next();
+            let roll = r % 20_000;
+            if roll < 700 {
+                x86_text[idx] = 0x0F;
+                x86_text[idx + 1] = common_0f_b1[((r >> 16) & 15) as usize];
+                x86_text[idx + 2] = (r >> 24) as u8;
+                idx += 3;
+            } else if roll == 700 {
+                let pat = match (r >> 16) % 3 {
+                    0 => [0x0F, 0xAE, 0xE8],
+                    1 => [0x0F, 0x01, 0xEE],
+                    _ => [0x0F, 0xC7, 0x08],
+                };
+                x86_text[idx..idx + 3].copy_from_slice(&pat);
+                idx += 3;
+            } else {
+                let b = (r >> 8) as u8;
+                x86_text[idx] = if b == 0x0F { 0x48 } else { b };
+                idx += 1;
+            }
+        }
         let sparse = vec![0x90u8; SIZE];
 
-        for (label, buf) in [("realistic_3pct_0f", &realistic), ("sparse_0pct_0f", &sparse)] {
+        for (label, buf) in [
+            ("realistic_3pct_0f", &realistic),
+            ("x86_text_3p5pct_0f", &x86_text),
+            ("sparse_0pct_0f", &sparse),
+        ] {
             // Verify bit-exact parity and full-buffer scan first
             let r_fast = Scan::new().feed(buf, false);
             let r_slow = ScalarScan::new().feed(buf, false);
