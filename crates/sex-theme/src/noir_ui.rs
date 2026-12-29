@@ -7,7 +7,10 @@
 //! elevated glass cards, segmented controls, pill toggles, sidebar rows, search bars,
 //! and Geist Medium / SemiBold linear-light text drawers when the `font` feature is on).
 
-use crate::candy_ui::{clip_rect, draw_candy_button, draw_candy_selection_row, draw_candy_surface};
+use crate::candy_ui::{
+    blend_const_rgb_span, clip_rect, draw_candy_button, draw_candy_selection_row,
+    draw_candy_surface,
+};
 pub use crate::candy_ui::{
     button_text_color, fill_rounded_rect, mix_rgb, rgb, ButtonState, ButtonStyle, CandyPalette,
     CandyPalette as NoirPalette,
@@ -24,18 +27,38 @@ pub use crate::candy_ui::draw_candy_toggle as draw_noir_toggle;
 pub use crate::candy_ui::draw_candy_toolbar as draw_noir_toolbar;
 
 /// Pure integer floor square root (`#![no_std]`, zero `libm` dependency).
+///
+/// Seeds Newton-Raphson from `leading_zeros` (`1 << ((32 - lz + 1) / 2) >= isqrt(n)`),
+/// converging in 1-3 iterations for every `u32` without overflow.
 #[inline]
-const fn isqrt_u32(n: u32) -> u32 {
+pub(crate) const fn isqrt_u32(n: u32) -> u32 {
     if n < 2 {
         return n;
     }
-    let mut x = n;
-    let mut y = (x + 1) / 2;
-    while y < x {
+    let mut x = 1u32 << ((32 - n.leading_zeros() + 1) >> 1);
+    loop {
+        let y = (x + n / x) >> 1;
+        if y >= x {
+            return x;
+        }
         x = y;
-        y = (x + n / x) / 2;
     }
-    x
+}
+
+/// Pure integer floor square root for `u64` (seeded via `leading_zeros`, zero `libm`).
+#[inline]
+const fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = 1u64 << ((64 - n.leading_zeros() + 1) >> 1);
+    loop {
+        let y = (x + n / x) >> 1;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
 }
 
 /// Draws a soft rounded macOS Noir drop shadow beneath rectangle `(x, y, w, h)`.
@@ -53,6 +76,9 @@ pub fn draw_noir_shadow(
     spread: i32,
     strength: u8,
 ) {
+    const SHADOW_COL: u32 = 0x0002_0305;
+    const LUT_LEN: usize = 128;
+
     if w <= 0 || h <= 0 || spread <= 0 || strength == 0 || buf.len() < stride.saturating_mul(buf_h) {
         return;
     }
@@ -68,48 +94,182 @@ pub fn draw_noir_shadow(
     let r = radius.clamp(0, w.min(h) / 2);
     let r2 = r * 2;
     let max_d = (spread * 2).max(1);
+    let max_d_sq = max_d * max_d;
 
-    for py in y0..y1 {
-        let row = py as usize * stride;
-        let py2 = (py - sy) * 2 + 1;
-        let dy = if py2 < r2 {
-            r2 - py2
-        } else if py2 > h * 2 - r2 {
-            py2 - (h * 2 - r2)
+    // Precompute quadratic falloff LUT (eliminating per-pixel division for all typical spreads).
+    let mut lut = [0u8; LUT_LEN];
+    lut[0] = strength;
+    let lut_fill = (max_d as usize).min(LUT_LEN);
+    let mut d = 1usize;
+    while d < lut_fill {
+        let fall = max_d - d as i32;
+        let q = (fall * fall * strength as i32) / max_d_sq;
+        lut[d] = q.clamp(0, 255) as u8;
+        d += 1;
+    }
+
+    // Tighten effective outer distance when the entire falloff fits in the LUT, skipping
+    // zero-alpha outer shadow pixels while preserving 0-LSB bit-exact output.
+    let eff_max_d = if (max_d as usize) <= LUT_LEN {
+        let mut eff = max_d as usize;
+        while eff > 1 && lut[eff - 1] == 0 {
+            eff -= 1;
+        }
+        eff as i32
+    } else {
+        max_d
+    };
+
+    let falloff = |dist: i32| -> u8 {
+        if dist <= 0 {
+            strength
+        } else if (dist as usize) < LUT_LEN {
+            lut[dist as usize]
+        } else if dist < max_d {
+            let fall = max_d - dist;
+            ((fall * fall * strength as i32) / max_d_sq).clamp(0, 255) as u8
+        } else {
+            0
+        }
+    };
+
+    let inner_x0 = (x + r).clamp(x0, x1);
+    let inner_x1 = (x + w - r).clamp(inner_x0, x1);
+    let inner_y0 = (sy + r).clamp(y0, y1);
+    let inner_y1 = (sy + h - r).clamp(inner_y0, y1);
+
+    let lim = (r2 + eff_max_d) as u64;
+    let lim_sq = lim * lim;
+    let solid = (r2 + 1) as u64;
+    let solid_sq = solid * solid;
+
+    // 3x3 band decomposition: top & bottom bands blend straight center spans at constant
+    // row alpha and restrict `isqrt_u32` strictly to the curved corner rings.
+    let draw_tb_row = |buf: &mut [u32], py: i32, dy: i32| {
+        let dy_u64 = dy as u64;
+        if dy_u64 >= lim {
+            return;
+        }
+        let dy2_u64 = dy_u64 * dy_u64;
+        let outer_half = (isqrt_u64(lim_sq - 1 - dy2_u64) as i32 + 1) / 2;
+        let inner_half = if dy2_u64 < solid_sq {
+            (isqrt_u64(solid_sq - 1 - dy2_u64) as i32 + 1) / 2
         } else {
             0
         };
-        for px in x0..x1 {
-            let px2 = (px - x) * 2 + 1;
-            let dx = if px2 < r2 {
-                r2 - px2
-            } else if px2 > w * 2 - r2 {
-                px2 - (w * 2 - r2)
-            } else {
-                0
-            };
+        let lx_outer = (x + r - outer_half).clamp(x0, inner_x0);
+        let lx_solid = (x + r - inner_half).clamp(lx_outer, inner_x0);
+        let rx_solid = (x + w - r + inner_half).clamp(inner_x1, x1);
+        let rx_outer = (x + w - r + outer_half).clamp(rx_solid, x1);
+        let row = py as usize * stride;
 
-            let dist = if dx == 0 && dy == 0 {
-                0
-            } else {
-                isqrt_u32((dx * dx + dy * dy) as u32) as i32 - r2
-            };
-            if dist >= max_d {
-                continue;
-            }
-            let a = if dist <= 0 {
-                strength
-            } else {
-                let fall = max_d - dist;
-                // Quadratic falloff gives a realistic Gaussian-like soft macOS shadow.
-                let q = (fall * fall * strength as i32) / (max_d * max_d);
-                q.clamp(0, 255) as u8
-            };
-            if a > 0 {
-                let idx = row + px as usize;
-                buf[idx] = mix_rgb(buf[idx], 0x0002_0305, a);
+        // Left corner curved shadow ring: incremental monotonic isqrt (0 hw divs in loop).
+        if lx_outer < lx_solid {
+            let mut dx = 2 * (x + r - lx_outer) - 1;
+            let mut s = isqrt_u64((dx as u64) * (dx as u64) + dy2_u64);
+            let mut s_sq = s * s;
+            for px in lx_outer..lx_solid {
+                let d2 = (dx as u64) * (dx as u64) + dy2_u64;
+                while s_sq > d2 {
+                    s_sq -= 2 * s - 1;
+                    s -= 1;
+                }
+                let a = falloff(s as i32 - r2);
+                if a > 0 {
+                    let idx = row + px as usize;
+                    buf[idx] = mix_rgb(buf[idx], SHADOW_COL, a);
+                }
+                dx -= 2;
             }
         }
+
+        // Solid interior (merged across corner solid + center when `dy <= r2`) or straight
+        // horizontal edge shadow span (constant alpha across the whole span).
+        if dy2_u64 < solid_sq {
+            if lx_solid < rx_solid {
+                blend_const_rgb_span(
+                    &mut buf[row + lx_solid as usize..row + rx_solid as usize],
+                    SHADOW_COL,
+                    strength,
+                );
+            }
+        } else if inner_x0 < inner_x1 {
+            let a = falloff(dy - r2);
+            if a > 0 {
+                blend_const_rgb_span(
+                    &mut buf[row + inner_x0 as usize..row + inner_x1 as usize],
+                    SHADOW_COL,
+                    a,
+                );
+            }
+        }
+
+        // Right corner curved shadow ring: incremental monotonic isqrt (0 hw divs in loop).
+        if rx_solid < rx_outer {
+            let mut dx = 2 * (rx_solid - (x + w - r)) + 1;
+            let mut s = isqrt_u64((dx as u64) * (dx as u64) + dy2_u64);
+            let mut next_sq = (s + 1) * (s + 1);
+            for px in rx_solid..rx_outer {
+                let d2 = (dx as u64) * (dx as u64) + dy2_u64;
+                while next_sq <= d2 {
+                    s += 1;
+                    next_sq += 2 * s + 1;
+                }
+                let a = falloff(s as i32 - r2);
+                if a > 0 {
+                    let idx = row + px as usize;
+                    buf[idx] = mix_rgb(buf[idx], SHADOW_COL, a);
+                }
+                dx += 2;
+            }
+        }
+    };
+
+    // Top band (`dy > 0`).
+    for py in y0..inner_y0 {
+        let dy = 2 * (sy + r - py) - 1;
+        draw_tb_row(buf, py, dy);
+    }
+
+    // Middle band (`dy == 0`): zero `isqrt`, 1D LUT fringes on left/right, constant SWAR fill inside.
+    let mid_half = eff_max_d / 2;
+    let x_solid_l = x.clamp(x0, inner_x0);
+    let x_solid_r = (x + w).clamp(inner_x1, x1);
+    let lx_mid = (x - mid_half).clamp(x0, x_solid_l);
+    let rx_mid = (x + w + mid_half).clamp(x_solid_r, x1);
+    for py in inner_y0..inner_y1 {
+        let row = py as usize * stride;
+        let mut dist = 2 * (x - lx_mid) - 1;
+        for px in lx_mid..x_solid_l {
+            let a = falloff(dist);
+            if a > 0 {
+                let idx = row + px as usize;
+                buf[idx] = mix_rgb(buf[idx], SHADOW_COL, a);
+            }
+            dist -= 2;
+        }
+        if x_solid_l < x_solid_r {
+            blend_const_rgb_span(
+                &mut buf[row + x_solid_l as usize..row + x_solid_r as usize],
+                SHADOW_COL,
+                strength,
+            );
+        }
+        let mut dist = 2 * (x_solid_r - (x + w)) + 1;
+        for px in x_solid_r..rx_mid {
+            let a = falloff(dist);
+            if a > 0 {
+                let idx = row + px as usize;
+                buf[idx] = mix_rgb(buf[idx], SHADOW_COL, a);
+            }
+            dist += 2;
+        }
+    }
+
+    // Bottom band (`dy > 0`).
+    for py in inner_y1..y1 {
+        let dy = 2 * (py - (sy + h - r)) + 1;
+        draw_tb_row(buf, py, dy);
     }
 }
 
@@ -372,23 +532,22 @@ pub fn blit_glyph_coverage(
         return;
     }
     let fg = rgb(fg);
-    for gy in 0..gh {
-        let py = dst_y + gy as i32;
-        if py < 0 || py >= buf_h as i32 {
-            continue;
-        }
-        let row = py as usize * stride;
+    let gy0 = (-dst_y).max(0) as usize;
+    let gy1 = (buf_h as i32 - dst_y).clamp(0, gh as i32) as usize;
+    let gx0 = (-dst_x).max(0) as usize;
+    let gx1 = (stride as i32 - dst_x).clamp(0, gw as i32) as usize;
+    if gy0 >= gy1 || gx0 >= gx1 {
+        return;
+    }
+    for gy in gy0..gy1 {
+        let row = (dst_y + gy as i32) as usize * stride;
         let grow = gy * gw;
-        for gx in 0..gw {
+        for gx in gx0..gx1 {
             let a = cov[grow + gx];
             if a == 0 {
                 continue;
             }
-            let px = dst_x + gx as i32;
-            if px < 0 || px >= stride as i32 {
-                continue;
-            }
-            let idx = row + px as usize;
+            let idx = row + (dst_x + gx as i32) as usize;
             buf[idx] = if a == 255 {
                 fg
             } else {
@@ -573,6 +732,42 @@ mod tests {
         assert_ne!(buf[63 * 200 + (sx + sw / 2) as usize], pal.bg);
         // Drop shadow outside card top-left slightly darkens background.
         assert_ne!(buf[18 * 200 + 8], pal.bg);
+    }
+
+    #[test]
+    fn isqrt_u32_and_u64_match_exact_floor_sqrt() {
+        let ref_u32 = |n: u32| -> u32 {
+            if n < 2 {
+                return n;
+            }
+            let mut x = n;
+            let mut y = (x + 1) / 2;
+            while y < x {
+                x = y;
+                y = (x + n / x) / 2;
+            }
+            x
+        };
+        for n in 0..=65_536u32 {
+            assert_eq!(isqrt_u32(n), ref_u32(n), "isqrt_u32({n})");
+            assert_eq!(isqrt_u64(n as u64), ref_u32(n) as u64, "isqrt_u64({n})");
+        }
+        // Every exact square transition across the entire u32 range: k^2 - 1, k^2, k^2 + 1.
+        for k in 1..=65_535u32 {
+            let sq = k * k;
+            assert_eq!(isqrt_u32(sq - 1), k - 1);
+            assert_eq!(isqrt_u32(sq), k);
+            if sq < u32::MAX {
+                assert_eq!(isqrt_u32(sq + 1), k);
+            }
+            assert_eq!(isqrt_u64((sq - 1) as u64), (k - 1) as u64);
+            assert_eq!(isqrt_u64(sq as u64), k as u64);
+        }
+        assert_eq!(isqrt_u32(u32::MAX), 65_535);
+        assert_eq!(isqrt_u64(u32::MAX as u64), 65_535);
+        assert_eq!(isqrt_u64(u64::MAX), 4_294_967_295);
+        assert_eq!(isqrt_u64(1u64 << 62), 1u64 << 31);
+        assert_eq!(isqrt_u64((1u64 << 62) - 1), (1u64 << 31) - 1);
     }
 
     #[test]
