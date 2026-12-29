@@ -165,33 +165,35 @@ impl PolicyGate {
     }
 
     /// Returns `true` when both `min_surprise_for_forage` and
-    /// `ticket.surprise_score` are finite and `surprise_score` meets or
-    /// exceeds `min_surprise_for_forage`.
+    /// `ticket.surprise_score` are finite, `min_surprise_for_forage >= 0.0`,
+    /// and `surprise_score` meets or exceeds `min_surprise_for_forage`.
     pub fn should_forage(&self, ticket: &CuriosityTicket) -> bool {
         self.min_surprise_for_forage.is_finite()
+            && self.min_surprise_for_forage >= 0.0
             && ticket.surprise_score.is_finite()
             && ticket.surprise_score >= self.min_surprise_for_forage
     }
 
-    /// Checks whether `domain` is an exact lowercase host match or strict
-    /// subdomain match (e.g. `raw.github.com` matches `github.com`, while
-    /// `evil-github.com` is rejected).
+    /// Checks whether `domain` is an exact ASCII case-insensitive host match or
+    /// strict subdomain match (e.g. `raw.github.com` matches `github.com`,
+    /// while `evil-github.com` is rejected) without heap allocation.
     pub fn is_domain_allowed(&self, domain: &str) -> bool {
-        let host = domain.to_ascii_lowercase();
-        if !is_valid_host(&host) {
+        if !is_valid_host(domain) {
             return false;
         }
 
         self.allowed_domains.iter().any(|entry| {
-            let allowed = entry.to_ascii_lowercase();
-            if !is_valid_host(&allowed) {
+            if !is_valid_host(entry) {
                 return false;
             }
-            if host == allowed {
+            if domain.eq_ignore_ascii_case(entry) {
                 return true;
             }
-            host.strip_suffix(&allowed)
-                .is_some_and(|prefix| prefix.ends_with('.'))
+            let d_len = domain.len();
+            let e_len = entry.len();
+            d_len > e_len
+                && domain.as_bytes()[d_len - e_len - 1] == b'.'
+                && domain[d_len - e_len..].eq_ignore_ascii_case(entry)
         })
     }
 
@@ -203,6 +205,14 @@ impl PolicyGate {
         candidate: &CapsuleMetadata,
         sim_report: &SimVerdict,
     ) -> PolicyDecision {
+        if parse_blake3(&ticket.subgraph_hash).is_err() {
+            return signoff("ticket subgraph_hash must be a valid blake3:<64-hex> digest");
+        }
+
+        if !ticket.surprise_score.is_finite() {
+            return signoff("ticket surprise_score must be finite");
+        }
+
         let expected_id = CuriosityTicket::compute_id(
             &ticket.subgraph_hash,
             &ticket.failure_signature,
@@ -311,7 +321,7 @@ fn is_valid_host(host: &str) -> bool {
             && !label.ends_with('-')
             && label
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     })
 }
 

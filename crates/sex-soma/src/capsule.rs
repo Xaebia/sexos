@@ -13,6 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::blake3::{format_blake3, parse_blake3, Blake3Hasher};
+use crate::ed25519::{parse_public_key, parse_signature_hex};
 
 /// Schema identifier for `soma.capsule/0.1` documents.
 pub const CAPSULE_SCHEMA: &str = "soma.capsule/0.1";
@@ -70,8 +71,15 @@ impl VerifiedKnowledgeCapsule {
         format_blake3(&hasher.finalize())
     }
 
-    /// Fail-closed validation of capsule schema, identifier, canonical EGM
-    /// `blake3:<64-hex>` digest, and passing trace proof requirement.
+    /// Fail-closed format validation of capsule schema, identifiers, Ed25519
+    /// `publisher_key` and `signature_hex` encodings, canonical EGM
+    /// `blake3:<64-hex>` digest, and requirement that `verified_traces` is
+    /// non-empty and **all** entries are valid passing proofs.
+    ///
+    /// # Caller precondition
+    /// Callers must cryptographically verify `signature_hex` against
+    /// `publisher_key` over [`VerifiedKnowledgeCapsule::content_hash`] before
+    /// trusting the capsule.
     pub fn validate(&self) -> Result<(), String> {
         if self.schema != CAPSULE_SCHEMA {
             return Err(format!(
@@ -87,27 +95,38 @@ impl VerifiedKnowledgeCapsule {
                 "invalid capsule: source_arch must be non-empty",
             ));
         }
-        if self.publisher_key.trim().is_empty() {
-            return Err(String::from(
-                "invalid capsule: publisher_key must be non-empty",
-            ));
-        }
+        parse_public_key(&self.publisher_key).map_err(|_| {
+            format!(
+                "invalid capsule: publisher_key {:?} is not a valid ed25519:<64-hex> public key",
+                self.publisher_key
+            )
+        })?;
+        parse_signature_hex(&self.signature_hex).map_err(|_| {
+            String::from(
+                "invalid capsule: signature_hex must be a 128-char lowercase hex Ed25519 signature",
+            )
+        })?;
         if parse_blake3(&self.egm_16kb_hash).is_err() {
             return Err(format!(
                 "invalid capsule: egm_16kb_hash {:?} is not a valid blake3:<64-hex> digest",
                 self.egm_16kb_hash
             ));
         }
-        let has_valid_passing_trace = self.verified_traces.iter().any(|t| {
-            t.verdict_passed
-                && !t.suite_id.trim().is_empty()
-                && parse_blake3(&t.input_hash).is_ok()
-                && parse_blake3(&t.trace_hash).is_ok()
-        });
-        if !has_valid_passing_trace {
+        if self.verified_traces.is_empty() {
             return Err(String::from(
                 "invalid capsule: at least one passing TraceProof with valid blake3 digests and suite_id is required",
             ));
+        }
+        for (idx, t) in self.verified_traces.iter().enumerate() {
+            if !t.verdict_passed
+                || t.suite_id.trim().is_empty()
+                || parse_blake3(&t.input_hash).is_err()
+                || parse_blake3(&t.trace_hash).is_err()
+            {
+                return Err(format!(
+                    "invalid capsule: TraceProof[{idx}] must pass with valid blake3 digests and non-empty suite_id"
+                ));
+            }
         }
         Ok(())
     }
@@ -190,38 +209,88 @@ impl ReplayWitness {
 }
 
 /// Evaluates the [`PromotionStage`] of `capsule_hash` from independent replay
-/// witnesses by counting **distinct** non-empty trimmed `auditor_id`s whose
-/// `capsule_hash` matches and `reproduced_pass_bps` is within `0..=10000` and
-/// at least `min_pass_bps`:
-/// - `0` distinct auditors -> [`PromotionStage::Canary`]
-/// - `1..=2` distinct auditors -> [`PromotionStage::Beta`]
-/// - `>= 3` distinct auditors -> [`PromotionStage::Stable`]
+/// witnesses.
+///
+/// # Caller precondition
+/// [`ReplayWitness`] does not embed the auditor's public key. Callers MUST
+/// cryptographically verify each witness's Ed25519 `signature_hex` over
+/// [`ReplayWitness::witness_hash`] against their trusted auditor registry
+/// before invoking this function.
+///
+/// This function validates witness formatting (`capsule_hash`, `receipt_hash`,
+/// Ed25519 `signature_hex` hex encoding, non-empty `hardware_profile` and
+/// `sandbox_kind`, and `0 < min_pass_bps <= 10_000`), normalizes `auditor_id`
+/// to ASCII lowercase (rejecting empty, non-ASCII, control, zero-width, and
+/// interior-whitespace characters), deduplicates `receipt_hash`, and scans the
+/// full witness slice so a conflicting failing vote disqualifies that auditor
+/// across all entries:
+/// - `0` distinct non-disqualified passing auditors -> [`PromotionStage::Canary`]
+/// - `1..=2` distinct non-disqualified passing auditors -> [`PromotionStage::Beta`]
+/// - `>= 3` distinct non-disqualified passing auditors -> [`PromotionStage::Stable`]
 pub fn evaluate_quorum_stage(
     witnesses: &[ReplayWitness],
     capsule_hash: &str,
     min_pass_bps: u32,
 ) -> PromotionStage {
-    if parse_blake3(capsule_hash).is_err() || min_pass_bps > 10_000 {
+    if parse_blake3(capsule_hash).is_err() || min_pass_bps == 0 || min_pass_bps > 10_000 {
         return PromotionStage::Canary;
     }
-    let mut distinct_auditors: BTreeSet<&str> = BTreeSet::new();
+
+    let mut passing_auditors: BTreeSet<String> = BTreeSet::new();
+    let mut disqualified_auditors: BTreeSet<String> = BTreeSet::new();
+    let mut seen_receipts: BTreeSet<&str> = BTreeSet::new();
+
     for witness in witnesses {
-        let auditor = witness.auditor_id.trim();
-        if witness.capsule_hash == capsule_hash
-            && !auditor.is_empty()
-            && parse_blake3(&witness.receipt_hash).is_ok()
-            && witness.reproduced_pass_bps <= 10_000
-            && witness.reproduced_pass_bps >= min_pass_bps
+        if witness.capsule_hash != capsule_hash
+            || witness.hardware_profile.trim().is_empty()
+            || witness.sandbox_kind.trim().is_empty()
+            || parse_blake3(&witness.receipt_hash).is_err()
+            || parse_signature_hex(&witness.signature_hex).is_err()
         {
-            distinct_auditors.insert(auditor);
+            continue;
         }
+        let Some(auditor) = normalize_auditor_id(&witness.auditor_id) else {
+            continue;
+        };
+
+        // Disqualify any auditor that casts a conflicting out-of-range or
+        // failing vote anywhere in the slice (even after a passing vote).
+        if witness.reproduced_pass_bps > 10_000 || witness.reproduced_pass_bps < min_pass_bps {
+            passing_auditors.remove(&auditor);
+            disqualified_auditors.insert(auditor);
+            seen_receipts.insert(witness.receipt_hash.as_str());
+            continue;
+        }
+
+        if disqualified_auditors.contains(&auditor) {
+            continue;
+        }
+
+        if !seen_receipts.insert(witness.receipt_hash.as_str()) {
+            continue;
+        }
+
+        passing_auditors.insert(auditor);
     }
 
-    match distinct_auditors.len() {
+    match passing_auditors.len() {
         0 => PromotionStage::Canary,
         1 | 2 => PromotionStage::Beta,
         _ => PromotionStage::Stable,
     }
+}
+
+/// Normalize an `auditor_id` to ASCII lowercase after trimming surrounding
+/// ASCII whitespace. Rejects empty strings, non-ASCII characters (including
+/// zero-width spaces and homoglyphs), control characters, and interior
+/// whitespace.
+#[inline]
+fn normalize_auditor_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_ascii();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
 }
 
 #[inline]

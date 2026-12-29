@@ -108,7 +108,7 @@ fn sample_capsule() -> VerifiedKnowledgeCapsule {
             verdict_passed: true,
             suite_id: "repr_c_layout_v1".into(),
         }],
-        publisher_key: "ed25519:pub_m5_ultra_01".into(),
+        publisher_key: format!("ed25519:{}", "11".repeat(32)),
         signature_hex: "aa".repeat(64),
     }
 }
@@ -261,7 +261,7 @@ fn egm_tensor_operations_streaming_blake3_and_overflow_safety() {
     assert!(tiny.l2_norm() > 0.0 && tiny.l2_norm().is_finite());
 
     t.clear();
-    assert_eq!(t, EgmTensor::zeros(1, 2));
+    assert_eq!(t, EgmTensor::try_zeros(1, 2).unwrap());
     assert_eq!(t.l2_norm(), 0.0);
     assert_ne!(t.blake3_hash(), h1);
 }
@@ -610,6 +610,8 @@ fn kintsugi_hardening_untrusted_inputs_and_overflow_bounds() {
         EgmTensor::try_zeros(usize::MAX / 2, 1),
         Err(EgmError::InvalidState("tensor allocation failed"))
     );
+    // Test legacy deprecated zeros() fallback explicitly.
+    #[allow(deprecated)]
     let overflow_zero = EgmTensor::zeros(usize::MAX, 2);
     assert_eq!(overflow_zero.rows, 0);
     assert_eq!(overflow_zero.cols, 0);
@@ -662,11 +664,13 @@ fn kintsugi_hardening_untrusted_inputs_and_overflow_bounds() {
         PromotionStage::Beta
     );
 
-    // PolicyGate: non-finite min_surprise_for_forage fails closed; RFC host label bounds.
+    // PolicyGate: non-finite or negative min_surprise_for_forage fails closed; RFC host label bounds.
     let mut bad_gate = PolicyGate::new();
     bad_gate.min_surprise_for_forage = f32::NEG_INFINITY;
     assert!(!bad_gate.should_forage(&sample_curiosity_ticket()));
     bad_gate.min_surprise_for_forage = f32::NAN;
+    assert!(!bad_gate.should_forage(&sample_curiosity_ticket()));
+    bad_gate.min_surprise_for_forage = -0.1;
     assert!(!bad_gate.should_forage(&sample_curiosity_ticket()));
 
     let gate = PolicyGate::new();
@@ -676,4 +680,154 @@ fn kintsugi_hardening_untrusted_inputs_and_overflow_bounds() {
     assert!(!gate.is_domain_allowed(&overlong_label));
     let overlong_host = format!("{}.github.com", "a.".repeat(125));
     assert!(!gate.is_domain_allowed(&overlong_host));
+}
+
+#[test]
+fn gap_auditor_w4_1_kintsugi_regressions() {
+    let cap_hash = sample_capsule().content_hash();
+
+    // P1-1: receipt replay across distinct auditors must only count once.
+    let mut r2 = sample_witness(&cap_hash, "auditor-2", 9500);
+    let r1 = sample_witness(&cap_hash, "auditor-1", 9500);
+    r2.receipt_hash = r1.receipt_hash.clone();
+    let r3 = sample_witness(&cap_hash, "auditor-3", 9500);
+    assert_eq!(
+        evaluate_quorum_stage(&[r1.clone(), r2, r3.clone()], &cap_hash, 9000),
+        PromotionStage::Beta
+    );
+
+    // P1-1: empty / malformed Ed25519 signature_hex rejected.
+    let mut empty_sig = sample_witness(&cap_hash, "auditor-4", 9500);
+    empty_sig.signature_hex.clear();
+    let mut short_sig = sample_witness(&cap_hash, "auditor-5", 9500);
+    short_sig.signature_hex = "bb".repeat(32);
+    let mut upper_sig = sample_witness(&cap_hash, "auditor-6", 9500);
+    upper_sig.signature_hex = "BB".repeat(64);
+    assert_eq!(
+        evaluate_quorum_stage(
+            &[r1.clone(), empty_sig, short_sig, upper_sig],
+            &cap_hash,
+            9000
+        ),
+        PromotionStage::Beta
+    );
+
+    // P1-1: case / zero-width / control / interior-whitespace Sybil attempts cannot inflate quorum.
+    let sybil_variants = vec![
+        sample_witness(&cap_hash, "auditor-1", 9500),
+        sample_witness(&cap_hash, "AUDITOR-1", 9500),
+        sample_witness(&cap_hash, "auditor-1\u{200b}", 9500),
+        sample_witness(&cap_hash, "auditor-1\x00", 9500),
+        sample_witness(&cap_hash, "auditor 1", 9500),
+    ];
+    assert_eq!(
+        evaluate_quorum_stage(&sybil_variants, &cap_hash, 9000),
+        PromotionStage::Beta
+    );
+
+    // P1-1: conflicting failing vote after quorum threshold #3 disqualifies auditor.
+    let a1_pass = sample_witness(&cap_hash, "auditor-1", 9500);
+    let a2_pass = sample_witness(&cap_hash, "auditor-2", 9500);
+    let a3_pass = sample_witness(&cap_hash, "auditor-3", 9500);
+    let mut a1_fail = sample_witness(&cap_hash, "AUDITOR-1", 5000);
+    a1_fail.receipt_hash = hash_bytes(b"auditor-1-conflict-receipt");
+    assert_eq!(
+        evaluate_quorum_stage(
+            &[a1_pass.clone(), a2_pass.clone(), a3_pass.clone(), a1_fail.clone()],
+            &cap_hash,
+            9000
+        ),
+        PromotionStage::Beta
+    );
+    // Reverse order (fail before pass) also stays disqualified.
+    assert_eq!(
+        evaluate_quorum_stage(&[a1_fail, a1_pass, a2_pass.clone(), a3_pass.clone()], &cap_hash, 9000),
+        PromotionStage::Beta
+    );
+
+    // P1-1: empty hardware_profile or sandbox_kind rejected.
+    let mut empty_hw = sample_witness(&cap_hash, "auditor-hw", 9500);
+    empty_hw.hardware_profile = "  ".into();
+    let mut empty_sb = sample_witness(&cap_hash, "auditor-sb", 9500);
+    empty_sb.sandbox_kind = "".into();
+    assert_eq!(
+        evaluate_quorum_stage(&[empty_hw, empty_sb, a2_pass.clone(), a3_pass.clone()], &cap_hash, 9000),
+        PromotionStage::Beta
+    );
+
+    // P2-2: min_pass_bps == 0 fails closed to Canary.
+    assert_eq!(
+        evaluate_quorum_stage(&[r1, a2_pass, a3_pass], &cap_hash, 0),
+        PromotionStage::Canary
+    );
+
+    // P1-2: invalid publisher_key or signature_hex rejected in VerifiedKnowledgeCapsule::validate.
+    for bad_pk in [
+        "ed25519:pub_m5_ultra_01".to_string(),
+        format!("ed25519:{}", "11".repeat(16)),
+        format!("ed25519:{}", "AA".repeat(32)),
+        "11".repeat(32),
+    ] {
+        let mut c = sample_capsule();
+        c.publisher_key = bad_pk;
+        assert!(c.validate().is_err());
+    }
+    for bad_sig in ["", &"aa".repeat(63), &"AA".repeat(64), &"zz".repeat(64)] {
+        let mut c = sample_capsule();
+        c.signature_hex = bad_sig.into();
+        assert!(c.validate().is_err());
+    }
+
+    // P1-2: mixed valid + failing or malformed TraceProof list must be rejected.
+    let mut mixed_fail = sample_capsule();
+    mixed_fail.verified_traces.push(TraceProof {
+        input_hash: hash_bytes(b"input-02"),
+        trace_hash: hash_bytes(b"trace-02"),
+        verdict_passed: false,
+        suite_id: "suite_v2".into(),
+    });
+    assert!(mixed_fail.validate().is_err());
+
+    let mut mixed_bad_hash = sample_capsule();
+    mixed_bad_hash.verified_traces.push(TraceProof {
+        input_hash: "not-blake3".into(),
+        trace_hash: hash_bytes(b"trace-03"),
+        verdict_passed: true,
+        suite_id: "suite_v3".into(),
+    });
+    assert!(mixed_bad_hash.validate().is_err());
+
+    // P2-3: PolicyGate::evaluate rejects invalid ticket subgraph_hash and non-finite surprise_score.
+    let gate = PolicyGate::new();
+    let candidate = sample_candidate();
+    let sim = sample_sim_ok();
+
+    let bad_subgraph_ticket = CuriosityTicket::new(
+        SourceTier::Tier1JepaSurprise,
+        0.72,
+        String::from("not-a-blake3-hash"),
+        String::from("panic:alignment-mismatch"),
+        String::from("epoch-0042"),
+        vec![String::from("rust")],
+        VerifierKind::CargoTest,
+    );
+    assert_eq!(
+        gate.evaluate(&bad_subgraph_ticket, &candidate, &sim).tier,
+        ApprovalTier::RequireHumanSignoff
+    );
+
+    for bad_score in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut bad_surprise = sample_curiosity_ticket();
+        bad_surprise.surprise_score = bad_score;
+        assert_eq!(
+            gate.evaluate(&bad_surprise, &candidate, &sim).tier,
+            ApprovalTier::RequireHumanSignoff
+        );
+    }
+
+    // P2-1: zero-alloc case-insensitive host and strict subdomain matching still work.
+    assert!(gate.is_domain_allowed("GITHUB.COM"));
+    assert!(gate.is_domain_allowed("Raw.GitHub.Com"));
+    assert!(!gate.is_domain_allowed("evil-GITHUB.COM"));
+    assert!(!gate.is_domain_allowed("git\u{017f}hub.com"));
 }

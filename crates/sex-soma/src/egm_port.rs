@@ -140,6 +140,7 @@ impl EgmTensor {
     /// Returns an empty `0 x 0` tensor if `rows * cols` overflows `usize` or
     /// allocation fails. Prefer [`EgmTensor::try_zeros`] to handle errors
     /// explicitly when dimensions come from untrusted input.
+    #[deprecated(note = "use try_zeros to avoid conflating overflow/OOM with 0x0")]
     pub fn zeros(rows: usize, cols: usize) -> Self {
         match Self::try_zeros(rows, cols) {
             Ok(tensor) => tensor,
