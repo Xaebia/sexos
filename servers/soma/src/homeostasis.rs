@@ -5,8 +5,6 @@
 //! surprise EWMA, consecutive instability ticks, cumulative L2 drift, and rollback
 //! recommendations to prevent runaway plasticity or unstable `.craft` updates.
 
-use crate::spectral_craft::sqrt_f32;
-
 /// Default EWMA smoothing factor for incoming surprise values.
 pub const DEFAULT_EWMA_ALPHA: f32 = 0.25;
 /// Default surprise threshold above which updates are damped (`1.0` in Q16.16 = `65_536`).
@@ -281,40 +279,47 @@ impl HomeostasisGuard {
     /// Clamp a candidate delta/coefficient slice inside the active trust region and
     /// accumulate its applied L2 norm into `cumulative_drift_l2`.
     ///
-    /// Returns `(applied_l2_norm, was_clipped)`. Non-finite inputs are zeroed and
-    /// trigger [`HomeostasisAction::Rollback`].
+    /// Returns `(applied_l2_norm, was_clipped)`. Accumulates in `f64` to avoid `f32`
+    /// overflow on extreme finite inputs; non-finite inputs or overflowing norms/drifts
+    /// fail closed by zeroing `coeffs` and triggering [`HomeostasisAction::Rollback`].
     pub fn clamp_delta_l2(&mut self, coeffs: &mut [f32]) -> (f32, bool) {
-        let mut sq = 0.0_f32;
+        let mut sq = 0.0_f64;
         for &v in coeffs.iter() {
             if !v.is_finite() {
-                coeffs.fill(0.0);
-                self.last_action = HomeostasisAction::Rollback;
-                self.consecutive_instability_ticks =
-                    self.consecutive_instability_ticks.saturating_add(1);
-                self.rollback_recommendations = self.rollback_recommendations.saturating_add(1);
-                return (0.0, true);
+                return self.fail_closed_clamp(coeffs);
             }
-            sq += v * v;
+            let vd = v as f64;
+            sq += vd * vd;
         }
-        let raw_norm = sqrt_f32(sq);
+        let raw_norm = sqrt_f64(sq);
+        if !raw_norm.is_finite() {
+            return self.fail_closed_clamp(coeffs);
+        }
         if raw_norm == 0.0 {
             return (0.0, false);
         }
 
         let mut scale = match self.last_action {
-            HomeostasisAction::Nominal => 1.0,
-            HomeostasisAction::Dampen => 0.5,
-            HomeostasisAction::Rollback => 0.0,
+            HomeostasisAction::Nominal => 1.0_f64,
+            HomeostasisAction::Dampen => 0.5_f64,
+            HomeostasisAction::Rollback => 0.0_f64,
         };
 
-        if self.last_action != HomeostasisAction::Rollback && raw_norm > self.policy.max_delta_l2 {
-            let l2_scale = self.policy.max_delta_l2 / raw_norm;
+        let max_delta = self.policy.max_delta_l2 as f64;
+        let max_total = self.policy.max_total_drift_l2 as f64;
+        let cur_drift = self.cumulative_drift_l2 as f64;
+        if !max_delta.is_finite() || !max_total.is_finite() || !cur_drift.is_finite() {
+            return self.fail_closed_clamp(coeffs);
+        }
+
+        if self.last_action != HomeostasisAction::Rollback && raw_norm > max_delta {
+            let l2_scale = max_delta / raw_norm;
             if l2_scale < scale {
                 scale = l2_scale;
             }
         }
 
-        let remaining = (self.policy.max_total_drift_l2 - self.cumulative_drift_l2).max(0.0);
+        let remaining = (max_total - cur_drift).max(0.0);
         if raw_norm * scale > remaining {
             scale = remaining / raw_norm;
             if remaining == 0.0 {
@@ -323,15 +328,37 @@ impl HomeostasisGuard {
             }
         }
 
+        if !scale.is_finite() || scale < 0.0 {
+            return self.fail_closed_clamp(coeffs);
+        }
+
+        let applied_norm = (raw_norm * scale) as f32;
+        let next_drift = self.cumulative_drift_l2 + applied_norm;
+        if !applied_norm.is_finite() || !next_drift.is_finite() {
+            return self.fail_closed_clamp(coeffs);
+        }
+
         let clipped = scale < 1.0;
         if clipped {
             for v in coeffs.iter_mut() {
-                *v *= scale;
+                let scaled = ((*v as f64) * scale) as f32;
+                if !scaled.is_finite() {
+                    return self.fail_closed_clamp(coeffs);
+                }
+                *v = scaled;
             }
         }
-        let applied_norm = raw_norm * scale;
-        self.cumulative_drift_l2 += applied_norm;
+        self.cumulative_drift_l2 = next_drift;
         (applied_norm, clipped)
+    }
+
+    #[cold]
+    fn fail_closed_clamp(&mut self, coeffs: &mut [f32]) -> (f32, bool) {
+        coeffs.fill(0.0);
+        self.last_action = HomeostasisAction::Rollback;
+        self.consecutive_instability_ticks = self.consecutive_instability_ticks.saturating_add(1);
+        self.rollback_recommendations = self.rollback_recommendations.saturating_add(1);
+        (0.0, true)
     }
 
     /// Decay EWMA surprise and cumulative drift toward baseline after a verified pass.
@@ -358,4 +385,29 @@ impl HomeostasisGuard {
         self.cumulative_drift_l2 = 0.0;
         self.last_action = HomeostasisAction::Nominal;
     }
+}
+
+/// Pure-Rust `#![no_std]` IEEE-754 `f64` square root (handles subnormals via scaling).
+#[inline]
+pub(crate) fn sqrt_f64(x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    if x < 0.0 || x.is_nan() {
+        return f64::NAN;
+    }
+    if !x.is_finite() {
+        return f64::INFINITY;
+    }
+    let (xs, scale) = if x < 2.225_073_858_507_201_4e-308_f64 {
+        const TWO_POW_54: f64 = 1.801_439_850_948_198_4e16;
+        (x * (TWO_POW_54 * TWO_POW_54), 1.0 / TWO_POW_54)
+    } else {
+        (x, 1.0)
+    };
+    let mut g = f64::from_bits((xs.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
+    for _ in 0..6 {
+        g = 0.5 * (g + xs / g);
+    }
+    g * scale
 }

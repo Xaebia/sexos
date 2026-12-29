@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use core::mem;
 
 use crate::error::SomaDaemonError;
+use crate::homeostasis::sqrt_f64;
 use crate::spectral_craft::{abs_f32, exp_f32, ln_1p_f32, sqrt_f32, validate_finite_slice, Cursor};
 
 /// Nested clock periods (in step counts) for the 4 HOPE continuum bands.
@@ -1572,39 +1573,82 @@ fn sigmoid(x: f32) -> f32 {
 }
 
 #[inline]
+fn dot_f64(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x as f64) * (y as f64))
+        .sum()
+}
+
+#[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
-    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+    dot_f64(a, b) as f32
 }
 
 #[inline]
 fn normalize_vec(v: &[f32]) -> (Vec<f32>, f32) {
-    let norm = sqrt_f32(dot(v, v));
-    if !norm.is_finite() || norm <= EPS {
+    if !v.iter().all(|x| x.is_finite()) {
         return (vec![0.0; v.len()], 0.0);
     }
-    let inv = 1.0 / norm;
-    (v.iter().map(|&x| x * inv).collect(), norm)
+    let norm = sqrt_f64(dot_f64(v, v));
+    if !norm.is_finite() || norm <= EPS as f64 {
+        return (vec![0.0; v.len()], 0.0);
+    }
+    let inv = 1.0_f64 / norm;
+    let out = v.iter().map(|&x| ((x as f64) * inv) as f32).collect();
+    (out, norm.min(f32::MAX as f64) as f32)
 }
 
 #[inline]
 fn l2_diff(a: &[f32], b: &[f32]) -> f32 {
-    let sum_sq: f32 = a
+    let sum_sq: f64 = a
         .iter()
         .zip(b.iter())
         .map(|(&x, &y)| {
-            let d = x - y;
+            let d = (x as f64) - (y as f64);
             d * d
         })
         .sum();
-    sqrt_f32(sum_sq)
+    let norm = sqrt_f64(sum_sq);
+    if norm.is_finite() {
+        norm.min(f32::MAX as f64) as f32
+    } else {
+        norm as f32
+    }
 }
 
 fn clamp_l2(v: &mut [f32], max_norm: f32) {
-    let norm = sqrt_f32(dot(v, v));
-    if norm.is_finite() && norm > max_norm && max_norm > 0.0 {
-        let scale = max_norm / norm;
+    if v.is_empty() {
+        return;
+    }
+    if !max_norm.is_finite() || max_norm <= 0.0 {
+        v.fill(0.0);
+        return;
+    }
+    let mut sq = 0.0_f64;
+    for &x in v.iter() {
+        if !x.is_finite() {
+            v.fill(0.0);
+            return;
+        }
+        let xd = x as f64;
+        sq += xd * xd;
+    }
+    let norm = sqrt_f64(sq);
+    if !norm.is_finite() {
+        v.fill(0.0);
+        return;
+    }
+    let max_n = max_norm as f64;
+    if norm > max_n {
+        let scale = max_n / norm;
         for x in v.iter_mut() {
-            *x *= scale;
+            let scaled = ((*x as f64) * scale) as f32;
+            if !scaled.is_finite() {
+                v.fill(0.0);
+                return;
+            }
+            *x = scaled;
         }
     }
 }
@@ -1643,4 +1687,79 @@ fn read_finite_vec(
         out.push(read_finite_f32(cur, label)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f64_vec_helpers_handle_extreme_and_non_finite_inputs() {
+        let huge = [1e20_f32; 4];
+
+        // dot accumulates in f64 (1e40 * 4 overflows f32, exact in f64).
+        let expected_dot = 4.0_f64 * (huge[0] as f64) * (huge[0] as f64);
+        let got_dot = dot_f64(&huge, &huge);
+        assert!(
+            got_dot.is_finite() && (got_dot - expected_dot).abs() <= expected_dot * 1e-12,
+            "got_dot={got_dot} expected_dot={expected_dot}"
+        );
+        let d_small = dot(&[1e20_f32, -1e20_f32, 3.0, 4.0], &[1e20_f32, 1e20_f32, 1.0, 1.0]);
+        assert!((d_small - 7.0).abs() < 1e-5, "d_small={d_small}");
+
+        // normalize_vec succeeds on [1e20; 4] and [f32::MAX; 4], zeroes non-finite.
+        let (unit, norm) = normalize_vec(&huge);
+        assert!((norm - 2e20_f32).abs() / 2e20_f32 < 1e-6, "norm={norm}");
+        for &c in &unit {
+            assert!((c - 0.5).abs() < 1e-6, "c={c}");
+        }
+        let (unit_max, norm_max) = normalize_vec(&[f32::MAX; 4]);
+        assert!(norm_max.is_finite() && norm_max == f32::MAX);
+        for &c in &unit_max {
+            assert!((c - 0.5).abs() < 1e-6, "c={c}");
+        }
+        let (z, zn) = normalize_vec(&[1.0, f32::NAN, 0.0, 0.0]);
+        assert_eq!(z, vec![0.0; 4]);
+        assert_eq!(zn, 0.0);
+
+        // l2_diff computes exact norm on [1e20; 4] vs zeros.
+        let diff = l2_diff(&huge, &[0.0; 4]);
+        assert!((diff - 2e20_f32).abs() / 2e20_f32 < 1e-6, "diff={diff}");
+        assert!(l2_diff(&[f32::MAX; 4], &[-f32::MAX; 4]).is_finite());
+
+        // clamp_l2 never silently skips clamping on [1e20; 4], [f32::MAX; 4], or non-finite.
+        let mut c1 = huge;
+        clamp_l2(&mut c1, 4.0);
+        for &x in &c1 {
+            assert!((x - 2.0).abs() < 1e-5, "x={x}");
+        }
+        let mut c2 = [f32::MAX; 4];
+        clamp_l2(&mut c2, 4.0);
+        for &x in &c2 {
+            assert!((x - 2.0).abs() < 1e-5, "x={x}");
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut cb = [1.0, bad, 2.0, 3.0];
+            clamp_l2(&mut cb, 4.0);
+            assert_eq!(cb, [0.0; 4]);
+        }
+        let mut c0 = [3.0, 4.0];
+        clamp_l2(&mut c0, 0.0);
+        assert_eq!(c0, [0.0; 2]);
+        let mut cnan = [3.0, 4.0];
+        clamp_l2(&mut cnan, f32::NAN);
+        assert_eq!(cnan, [0.0; 2]);
+
+        // sqrt_f64 accuracy across range.
+        assert_eq!(sqrt_f64(0.0), 0.0);
+        assert!(sqrt_f64(-1.0).is_nan());
+        assert!(sqrt_f64(f64::NAN).is_nan());
+        assert_eq!(sqrt_f64(f64::INFINITY), f64::INFINITY);
+        for &v in &[1e-320_f64, 1e-308, 1.0, 2.0, 4e40, f64::MAX] {
+            let got = sqrt_f64(v);
+            let exp = v.sqrt();
+            let rel = (got - exp).abs() / exp;
+            assert!(rel < 1e-14, "v={v} got={got} exp={exp} rel={rel}");
+        }
+    }
 }

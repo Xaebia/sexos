@@ -3,9 +3,13 @@
 
 use soma::crypto::blake3_hash;
 use soma::curvature::{DiagonalCurvature, DEFAULT_CURVATURE_DECAY, DEFAULT_CURVATURE_EPS};
-use soma::homeostasis::HomeostasisAction;
+use soma::homeostasis::{HomeostasisAction, HomeostasisGuard, HomeostasisPolicy};
 use soma::proof_certificate::{
     CertificateChain, ProofCertificate, GENESIS_PREV_HASH, PROOF_CERT_WIRE_LEN,
+};
+use soma::{
+    BaseModelSlot, ClusterNode, CompartmentPolicy, HostProfile, NightlyThermalPolicy, SkillCode,
+    SomaDaemon, SomaDaemonConfig, Sxp9Request, Sxp9Response, SKILL_M,
 };
 
 #[test]
@@ -292,4 +296,140 @@ fn curvature_guards_nan_inf_negative_zero_div_and_overflow() {
     assert!(empty.protected_mask(5).is_empty());
     assert!(empty.normalized_sensitivities().is_empty());
     assert_eq!(empty.weighted_drift(&[], &[]).expect("empty drift"), 0.0);
+}
+
+fn boot_daemon_for_g1() -> SomaDaemon {
+    let cfg = SomaDaemonConfig {
+        local_node: ClusterNode::AmdTufA14,
+        session_id: 77,
+        cluster_secret: vec![0x5A; 32],
+        cap_id: 0x0002_0077,
+        compartment_policy: CompartmentPolicy::default(),
+        nightly_policy: NightlyThermalPolicy::default(),
+    };
+    let base = BaseModelSlot::seal_ro(
+        "qwen2.5-coder-32b-q4k",
+        "Q4_K",
+        32,
+        0x2000_0000,
+        1,
+        HostProfile::AmdTufA14Unified32G,
+        vec![0x11; 4096],
+    )
+    .expect("seal base model");
+    SomaDaemon::boot(cfg, base, 1_765_432_000_000).expect("boot daemon")
+}
+
+#[test]
+fn homeostasis_clamp_delta_l2_f64_prevents_overflow_and_fails_closed() {
+    // 1. [1e20_f32, 1.0] overflows f32 sq; f64 accumulation clamps cleanly without NaN drift.
+    let mut guard = HomeostasisGuard::default();
+    let mut v = [1e20_f32, 1.0_f32];
+    let (applied, clipped) = guard.clamp_delta_l2(&mut v);
+    assert!(clipped);
+    assert!(applied.is_finite() && (applied - 4.0).abs() < 1e-4, "applied={applied}");
+    assert!(guard.cumulative_drift_l2().is_finite());
+    assert_eq!(guard.last_action(), HomeostasisAction::Nominal);
+    assert!(v.iter().all(|c| c.is_finite()));
+    let norm = ((v[0] as f64) * (v[0] as f64) + (v[1] as f64) * (v[1] as f64)).sqrt();
+    assert!((norm - 4.0).abs() < 1e-4, "norm={norm}");
+
+    // 2. [f32::MAX, f32::MAX] still finite in f64; clamps cleanly without poisoning drift.
+    let mut guard_max = HomeostasisGuard::default();
+    let mut vmax = [f32::MAX, f32::MAX];
+    let (applied_max, clipped_max) = guard_max.clamp_delta_l2(&mut vmax);
+    assert!(clipped_max);
+    assert!(
+        applied_max.is_finite() && (applied_max - 4.0).abs() < 1e-4,
+        "applied_max={applied_max}"
+    );
+    assert!(guard_max.cumulative_drift_l2().is_finite());
+    assert!(vmax.iter().all(|c| c.is_finite()));
+
+    // 3. Non-finite elements fail closed: zeroed, Rollback, (0.0, true), drift remains finite.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut g = HomeostasisGuard::default();
+        let mut vb = [1.0_f32, bad];
+        let (a, c) = g.clamp_delta_l2(&mut vb);
+        assert_eq!((a, c), (0.0, true));
+        assert_eq!(vb, [0.0, 0.0]);
+        assert_eq!(g.last_action(), HomeostasisAction::Rollback);
+        assert!(g.cumulative_drift_l2().is_finite());
+        assert_eq!(g.cumulative_drift_l2(), 0.0);
+    }
+
+    // 4. Huge trust-region policy (f32::MAX) clamps [f32::MAX, f32::MAX] finitely to f32::MAX,
+    //    then fails closed to Rollback on the next delta without overflowing cumulative_drift_l2.
+    let mut g_huge = HomeostasisGuard::new(HomeostasisPolicy {
+        max_delta_l2: f32::MAX,
+        max_total_drift_l2: f32::MAX,
+        ..HomeostasisPolicy::default()
+    });
+    let mut v_huge = [f32::MAX, f32::MAX];
+    let (a_huge, c_huge) = g_huge.clamp_delta_l2(&mut v_huge);
+    assert!(c_huge);
+    assert!(a_huge.is_finite() && a_huge == f32::MAX);
+    assert!(v_huge.iter().all(|c| c.is_finite()));
+    assert!(g_huge.cumulative_drift_l2().is_finite());
+    assert_eq!(g_huge.cumulative_drift_l2(), f32::MAX);
+
+    let mut v_next = [1.0_f32, 0.0_f32];
+    let (a_next, c_next) = g_huge.clamp_delta_l2(&mut v_next);
+    assert_eq!((a_next, c_next), (0.0, true));
+    assert_eq!(v_next, [0.0, 0.0]);
+    assert_eq!(g_huge.last_action(), HomeostasisAction::Rollback);
+    assert!(g_huge.cumulative_drift_l2().is_finite());
+    assert_eq!(g_huge.cumulative_drift_l2(), f32::MAX);
+}
+
+#[test]
+fn craft_compose_bf16_max_scale_never_poisons_homeostasis_drift() {
+    // Case A: bf16_scale_bits = 0x7F7F with coords_i4 = [1; 12] produces finite ~3.39e38 coeffs
+    // whose f32 sum-of-squares overflows to Inf.
+    let mut daemon_a = boot_daemon_for_g1();
+    let code_a = SkillCode::from_quantized([1; SKILL_M], 0x7F7F).expect("valid finite bf16 code");
+    let resp_a = daemon_a.handle_sxp9(Sxp9Request::CraftCompose {
+        request_id: 1,
+        craft_name: String::from("max-finite-bf16"),
+        skill_code: code_a.to_bytes(),
+        surprise_q16: 0,
+    });
+    match resp_a {
+        Sxp9Response::CraftComposeOk {
+            homeostasis_action, ..
+        } => {
+            assert_eq!(homeostasis_action, HomeostasisAction::Nominal as u8);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    assert!(
+        daemon_a.homeostasis().cumulative_drift_l2().is_finite(),
+        "drift poisoned: {}",
+        daemon_a.homeostasis().cumulative_drift_l2()
+    );
+    assert!(daemon_a.homeostasis().cumulative_drift_l2() <= 4.0 + 1e-4);
+
+    // Case B: bf16_scale_bits = 0x7F7F with coords_i4 = [2; 12] overflows dequantize to +Inf;
+    // must fail closed to Rollback with zero output and finite drift.
+    let mut daemon_b = boot_daemon_for_g1();
+    let code_b = SkillCode::from_quantized([2; SKILL_M], 0x7F7F).expect("valid finite bf16 code");
+    let resp_b = daemon_b.handle_sxp9(Sxp9Request::CraftCompose {
+        request_id: 2,
+        craft_name: String::from("overflow-dequant-bf16"),
+        skill_code: code_b.to_bytes(),
+        surprise_q16: 0,
+    });
+    match resp_b {
+        Sxp9Response::CraftComposeOk {
+            homeostasis_action,
+            output_q16,
+            ..
+        } => {
+            assert_eq!(homeostasis_action, HomeostasisAction::Rollback as u8);
+            assert_eq!(output_q16, [0; SKILL_M]);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+    assert!(daemon_b.homeostasis().cumulative_drift_l2().is_finite());
+    assert_eq!(daemon_b.homeostasis().cumulative_drift_l2(), 0.0);
 }

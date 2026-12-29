@@ -576,3 +576,56 @@ fn cms_decode_bytes_rejects_oversized_dim_and_truncated_headers_before_alloc() {
     let enc = zero.encode_bytes().expect("encode dim=0");
     assert_eq!(ContinuumMemorySystem::decode_bytes(&enc).expect("decode dim=0"), zero);
 }
+
+#[test]
+fn continuum_step_observe_extreme_magnitude_clamps_in_f64_without_poison() {
+    let dim = 4;
+    let mut cms = ContinuumMemorySystem::new(dim);
+    let huge = [1e20_f32; 4];
+
+    let stats = cms.step_observe(&huge, &huge, 0.9);
+    assert!(
+        stats.fast_updated,
+        "extreme finite [1e20; 4] key must not be dropped by f32 norm overflow"
+    );
+    assert!(stats.pre_recall_error.is_finite());
+    assert!(stats.post_recall_error.is_finite());
+    assert!(cms.fast.fast_weights.iter().all(|w| w.is_finite()));
+    assert!(cms.fast.w_write.iter().all(|w| w.is_finite()));
+    assert!(cms.fast.w_erase.iter().all(|w| w.is_finite()));
+    assert!(cms.fast.b_write.is_finite());
+    assert!(cms.fast.b_erase.is_finite());
+
+    let frob_sq: f64 = cms
+        .fast
+        .fast_weights
+        .iter()
+        .map(|&w| (w as f64) * (w as f64))
+        .sum();
+    let frob = frob_sq.sqrt();
+    assert!(
+        frob.is_finite() && frob <= 64.0 + 1e-3,
+        "fast_weights frobenius norm exceeded cap: {frob}"
+    );
+
+    let ww_norm = cms
+        .fast
+        .w_write
+        .iter()
+        .map(|&w| (w as f64) * (w as f64))
+        .sum::<f64>()
+        .sqrt();
+    let we_norm = cms
+        .fast
+        .w_erase
+        .iter()
+        .map(|&w| (w as f64) * (w as f64))
+        .sum::<f64>()
+        .sqrt();
+    assert!(ww_norm <= 4.0 + 1e-3, "w_write norm exceeded cap: {ww_norm}");
+    assert!(we_norm <= 4.0 + 1e-3, "w_erase norm exceeded cap: {we_norm}");
+
+    let q = cms.query(&huge);
+    assert_eq!(q.len(), dim);
+    assert!(q.iter().all(|x| x.is_finite()));
+}
