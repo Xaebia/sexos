@@ -105,7 +105,7 @@ fn denied(requester:u32){assert!(matches!(read_ticket(7,requester,&mut[]).0,Prog
         self.assertIn('bound_sender(caller, caller_task, b.task, r.kind == w::PREPARE)', handle)
         request = function(source, 'fn handle_request(')
         self.assertIn('current_ticket_owner(caller)', request)
-        self.assertIn('run(fs, r, path, data, owner)', request)
+        self.assertIn('run(fs, r, path, data, owner, run_hint)', request)
         prepare = function(source, 'fn prepare(')
         self.assertIn('PREPARED_OWNER = owner', prepare)
         # Every PREPARE sets its context afresh, so a refused one leaves nothing for the next.
