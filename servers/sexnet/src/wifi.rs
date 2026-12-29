@@ -165,9 +165,10 @@ fn pause(attempt: u8) -> u64 { (1000u64 << attempt.saturating_sub(1).min(5)).min
 const SETTLE_TICKS: u64 = 10;
 
 /// Received Ethernet frames held for the IP stack, oldest first: the air delivers
-/// a burst at a time (up to the chip's 256 receive pages between two polls), the
-/// stack takes a burst per turn. Full means dropped, which TCP reads as congestion.
-const RX_FRAMES: usize = 256;
+/// a burst at a time (up to a full HE BA-256 reorder release plus residual frames
+/// between two polls), the stack takes a burst per turn. Full means dropped, which
+/// TCP reads as congestion.
+const RX_FRAMES: usize = 512;
 /// The chip's .ucode, inflated from the firmware pack (the largest is 1.75 MB).
 static mut FIRMWARE: [u8; 2 << 20] = [0; 2 << 20];
 /// Stage X2: frames the block-ack sessions hold until the gap before them fills
@@ -908,6 +909,12 @@ impl Wifi {
     pub fn link_up(&self) -> bool { self.link.as_ref().is_some_and(|l| l.up()) }
     pub fn link_mac(&self) -> Option<[u8; 6]> { self.link.as_ref().map(|l| l.me()) }
     pub fn link_ready(&self) -> bool { self.link.as_ref().is_some_and(|l| l.ready()) }
+    /// Free TX ring slots available on the active Wi-Fi link (up to `TX_SLOTS`).
+    pub fn link_tx_room(&self) -> usize {
+        self.link.as_ref().map_or(0, |l| {
+            if l.up() { sex_wifi::context::TX_SLOTS.saturating_sub(l.tx.queued as usize) } else { 0 }
+        })
+    }
     pub fn has_rx_queued(&self) -> bool { self.rx.count > 0 }
 
     /// Arms MSI-X (`msix = true`) or MSI (`msix = false`) interrupts on the chip.
@@ -1002,27 +1009,113 @@ impl Wifi {
         }
         sex_pdx::serial_record!("[wifi.tune] knob={} on={} ba_bypass={} replay_check={}", knob, on as u8, l.ba_bypass as u8, l.replay_check as u8);
     }
-    /// Sends one Ethernet frame over the air.
-    pub fn link_send(&mut self, ethernet: &[u8]) -> bool {
-        let Some(l) = self.link.as_mut() else { return false };
-        // DHCP requests ask for broadcast replies (BOOTP flag 0x8000, RFC 2131
-        // 4.1). On the x17 the router's broadcast OFFERs to other clients came in
-        // but no unicast reply to us ever did; broadcast replies come under the
-        // group key, which is known to work here.
+    #[cold]
+    #[inline(never)]
+    fn send_dhcp_patched(&mut self, ethernet: &[u8]) -> bool {
         let mut patched = [0u8; wlink::MAX_ETHERNET];
-        let ethernet = match dhcp_broadcast(ethernet, &mut patched) { Some(n) => &patched[..n], None => ethernet };
+        let frame = match dhcp_broadcast(ethernet, &mut patched) {
+            Some(n) => &patched[..n],
+            None => ethernet,
+        };
+        self.send_one_raw(frame, 3)
+    }
+    fn send_one_raw(&mut self, ethernet: &[u8], kind: u8) -> bool {
+        let Some(l) = self.link.as_mut() else { return false };
         match l.send(&self.bringup, &mut self.mmio, &mut self.pool, ethernet) {
             Ok(()) => {
                 let q = &mut self.rx;
-                match ip_kind(ethernet) { 1 => q.tx_v4 += 1, 2 => q.tx_arp += 1, 3 => { q.tx_dhcp += 1; if q.tx_dhcp <= 24 { log_dhcp("out", ethernet); } } _ => {} }
-                if l.sent <= 16 || l.sent.is_power_of_two() { sex_pdx::serial_record!("[wifi.link.tx] frames={} length={}", l.sent, ethernet.len()); } true }
+                match kind {
+                    1 => q.tx_v4 += 1,
+                    2 => q.tx_arp += 1,
+                    3 => { q.tx_dhcp += 1; if q.tx_dhcp <= 24 { log_dhcp("out", ethernet); } }
+                    _ => {}
+                }
+                if l.sent <= 16 || l.sent.is_power_of_two() {
+                    sex_pdx::serial_record!("[wifi.link.tx] frames={} length={}", l.sent, ethernet.len());
+                }
+                true
+            }
             Err(e) => {
                 let q = &mut self.rx;
                 q.tx_full += 1;
-                if q.tx_full <= 8 || q.tx_full.is_power_of_two() { sex_pdx::serial_record!("[wifi.link.tx.failed] error={:?} times={}", e, q.tx_full); }
+                if q.tx_full <= 8 || q.tx_full.is_power_of_two() {
+                    sex_pdx::serial_record!("[wifi.link.tx.failed] error={:?} times={}", e, q.tx_full);
+                }
                 false
             }
         }
+    }
+    /// Sends one Ethernet frame over the air.
+    pub fn link_send(&mut self, ethernet: &[u8]) -> bool {
+        if self.link.is_none() { return false; }
+        // DHCP requests ask for broadcast replies (BOOTP flag 0x8000, RFC 2131
+        // 4.1). Only allocate the patch buffer on the cold DHCP path so normal
+        // data frames avoid a 1,514-byte stack zero-init per TX frame.
+        let kind = ip_kind(ethernet);
+        if kind == 3 {
+            return self.send_dhcp_patched(ethernet);
+        }
+        self.send_one_raw(ethernet, kind)
+    }
+    /// Sends a batch of Ethernet frames over the air using `Link::send_batch`
+    /// (coalesced byte-count DMA writes, one `SeqCst` fence, and one `TARG_WRPTR`
+    /// doorbell per up to `TX_SLOTS` frames). Single frames keep identical latency.
+    pub fn link_send_batch(&mut self, frames: &[&[u8]]) -> usize {
+        if frames.is_empty() || self.link.is_none() { return 0; }
+        if frames.len() == 1 {
+            return usize::from(self.link_send(frames[0]));
+        }
+        let mut total_sent = 0usize;
+        let mut idx = 0usize;
+        while idx < frames.len() {
+            if ip_kind(frames[idx]) == 3 {
+                if !self.send_dhcp_patched(frames[idx]) { break; }
+                total_sent += 1;
+                idx += 1;
+                continue;
+            }
+            let start = idx;
+            let limit = (start + sex_wifi::context::TX_SLOTS).min(frames.len());
+            while idx < limit && ip_kind(frames[idx]) != 3 {
+                idx += 1;
+            }
+            let chunk = &frames[start..idx];
+            if chunk.len() == 1 {
+                let kind = ip_kind(chunk[0]);
+                if !self.send_one_raw(chunk[0], kind) { break; }
+                total_sent += 1;
+                continue;
+            }
+            let Some(l) = self.link.as_mut() else { break };
+            let prev_sent = l.sent;
+            match l.send_batch(&self.bringup, &mut self.mmio, &mut self.pool, chunk) {
+                Ok(n) => {
+                    let q = &mut self.rx;
+                    for (k, &eth) in chunk[..n].iter().enumerate() {
+                        match ip_kind(eth) {
+                            1 => q.tx_v4 += 1,
+                            2 => q.tx_arp += 1,
+                            _ => {}
+                        }
+                        let seq = prev_sent + (k as u64) + 1;
+                        if seq <= 16 || seq.is_power_of_two() {
+                            sex_pdx::serial_record!("[wifi.link.tx] frames={} length={}", seq, eth.len());
+                        }
+                    }
+                    total_sent += n;
+                    if n < chunk.len() { break; }
+                }
+                Err(e) => {
+                    let q = &mut self.rx;
+                    q.tx_full += 1;
+                    if q.tx_full <= 8 || q.tx_full.is_power_of_two() {
+                        sex_pdx::serial_record!("[wifi.link.tx.failed] error={:?} times={}", e, q.tx_full);
+                    }
+                    break;
+                }
+            }
+        }
+        total_sent
     }
     /// Reads the air into the receive queue, then offers queued frames, oldest
     /// first, to `submit` (the IP stack) until it refuses one; each leaves the queue

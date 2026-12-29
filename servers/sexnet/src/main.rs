@@ -6,7 +6,7 @@ use sex_pdx::{pdx_listen_raw, pdx_reply, serial_println};
 /// Most frames moved between the NIC and the protocol engine in one service turn.
 const NET_BURST:u32=32;
 /// Frames the IP stack takes from the Wi-Fi link in one turn, and sends back.
-const WIFI_BURST:usize=32;
+const WIFI_BURST:usize=64;
 static mut TRANSPORT_RX:[u8;sex_net::FLOW_BYTES]=[0;sex_net::FLOW_BYTES];
 static mut TRANSPORT_TX:[u8;sex_net::FLOW_BYTES]=[0;sex_net::FLOW_BYTES];
 static mut CLIENT_RX:[u8;sex_net::FLOW_BYTES]=[0;sex_net::FLOW_BYTES];
@@ -561,6 +561,7 @@ pub extern "C" fn _start() -> ! {
     let mut pending_packet:Option<sex_net::Frame>=None;
     let mut transport:Option<sex_net::Engine<'static>>=None;
     let mut wifi_transport=false;
+    let mut vpn_active=false;
     let mut wired_asleep=false;
     let mut system_asleep=false;
     let mut transport_changes=0u64;
@@ -764,22 +765,72 @@ pub extern "C" fn _start() -> ! {
                 outbound.advance(now,&mut ClientWire(Some(&mut *engine),duplex));
                 dns.advance(now,&mut DnsWire(Some(&mut *engine)));
                 if engine.failure().is_some(){pending_packet=None;}
-                else if pending_packet.is_none(){pending_packet=engine.take_frame();}
                 if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;}
-                // Everything the stack has to send goes out this turn; a frame the
-                // TX ring had no room for waits for the next.
+                // Drain stack TX into the Wi-Fi ring using batched `Link::send_batch`
+                // (up to `TX_SLOTS` frames per doorbell, zero 1,520 B `Frame` copies).
                 while w.link_ready(){
                     // The tunnel's own datagrams (handshakes, sealed packets) go first.
                     if let Some(out)=vpn::get().take_out(){
                         if w.link_send(&out){progressed=true;continue;}
                         vpn::get().put_back(out);link_tx_full+=1;break;
                     }
-                    if pending_packet.is_none(){pending_packet=engine.take_frame();}
-                    if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;continue;}
-                    let Some(packet)=pending_packet.take() else{break};
-                    if !vpn::get().egress(&packet.bytes[..packet.length]){progressed=true;continue;}
-                    if w.link_send(&packet.bytes[..packet.length]){progressed=true;}else{pending_packet=Some(packet);link_tx_full+=1;break;}
+                    if let Some(packet)=pending_packet.take(){
+                        if !packet_owned_live(&packet,&outbound,&dns,network_config.as_ref()){continue;}
+                        if !vpn::get().egress(&packet.bytes[..packet.length]){progressed=true;continue;}
+                        if w.link_send(&packet.bytes[..packet.length]){progressed=true;continue;}
+                        pending_packet=Some(packet);link_tx_full+=1;break;
+                    }
+                    if engine.failure().is_some(){break;}
+                    while let Some(frame)=engine.peek_tx_frame(0){
+                        if !packet_owned_live(frame,&outbound,&dns,network_config.as_ref()){
+                            engine.consume_tx_frames(1);
+                            continue;
+                        }
+                        break;
+                    }
+                    // When WireGuard is active, never look ahead past frame 0 with
+                    // state-mutating `vpn::get().egress()` so a partial TX batch can
+                    // never re-encrypt a frame on the next turn.
+                    if vpn_active{
+                        let Some(frame)=engine.peek_tx_frame(0) else{break};
+                        let slice=&frame.bytes[..frame.length];
+                        if !vpn::get().egress(slice){
+                            engine.consume_tx_frames(1);
+                            progressed=true;
+                            continue;
+                        }
+                        if w.link_send(slice){
+                            engine.consume_tx_frames(1);
+                            progressed=true;
+                            continue;
+                        }
+                        link_tx_full+=1;
+                        break;
+                    }
+                    const BATCH_MAX:usize=sex_wifi::context::TX_SLOTS;
+                    let room=w.link_tx_room().min(BATCH_MAX);
+                    if room==0{break;}
+                    let mut batch:[&[u8];BATCH_MAX]=[&[];BATCH_MAX];
+                    let mut count=0usize;
+                    while count<room{
+                        let Some(frame)=engine.peek_tx_frame(count) else{break};
+                        if !packet_owned_live(frame,&outbound,&dns,network_config.as_ref()){break;}
+                        batch[count]=&frame.bytes[..frame.length];
+                        count+=1;
+                    }
+                    if count>0{
+                        let sent=w.link_send_batch(&batch[..count]);
+                        if sent>0{
+                            engine.consume_tx_frames(sent);
+                            progressed=true;
+                        }
+                        if sent<count{
+                            link_tx_full+=1;
+                            break;
+                        }
+                    }else{break;}
                 }
+                if !w.link_ready()&&engine.has_frame(){link_tx_full+=1;}
                 wifi::note_turn(wifi::tsc().wrapping_sub(turn_began));
                 wifi_soon_timer=engine.poll_within_ms(now,irq_wait::QUIET_TICKS);
                 wifi_active=irq_wait::wifi_is_active(
@@ -1056,7 +1107,11 @@ pub extern "C" fn _start() -> ! {
         if app_custody.is_retired(req.caller_pd) {continue}
         if req.type_id==sex_pdx::vpn::OP&&req.arg0>=sex_pdx::vpn::BASE{
             // WireGuard (Spindle's `vpn`): one word, answered at once.
-            reply_fast!(req.caller_pd,vpn::get().request(req.caller_pd as u32,req.arg0,req.arg1,req.arg2,network_config.as_ref()));
+            let reply=vpn::get().request(req.caller_pd as u32,req.arg0,req.arg1,req.arg2,network_config.as_ref());
+            if matches!(req.arg0,sex_pdx::vpn::UP|sex_pdx::vpn::DOWN)&&reply!=sex_pdx::vpn::REFUSED&&reply!=sex_pdx::vpn::MISSING{
+                vpn_active=sex_pdx::vpn::State::of(reply).phase!=sex_pdx::vpn::DOWN_PHASE;
+            }
+            reply_fast!(req.caller_pd,reply);
             continue;
         }
         if req.type_id==sex_pdx::wifi_status::OP{
