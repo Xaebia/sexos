@@ -1,7 +1,7 @@
 //! Standalone regression test for SexFiles block-buffer bulk-copy helpers and zero-heap `direct::read`.
 //!
 //! Run with:
-//!   rustc --edition=2021 --test -D warnings tests/sexfiles_block_copy_noalloc.rs -o /tmp/t && /tmp/t
+//!   rustc --edition=2021 --test -D warnings -D dangerous_implicit_autorefs tests/sexfiles_block_copy_noalloc.rs -o /tmp/t && /tmp/t
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,27 @@ fn extract_fn(source: &str, signature_prefix: &str) -> String {
         }
     }
     assert_eq!(depth, 0, "unbalanced braces for `{signature_prefix}`");
+    source[start..end].to_string()
+}
+
+fn extract_stmt(source: &str, prefix: &str) -> String {
+    let start = source
+        .find(prefix)
+        .unwrap_or_else(|| panic!("missing `{prefix}`"));
+    let mut depth = 0usize;
+    let mut end = None;
+    for (offset, ch) in source[start..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => {
+                end = Some(start + offset + 1);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let end = end.unwrap_or_else(|| panic!("unterminated statement for `{prefix}`"));
     source[start..end].to_string()
 }
 
@@ -107,7 +128,13 @@ fn direct_read_is_zero_heap_and_preserves_own_guard() {
     );
 
     let direct_read = extract_fn(&fs_service, "pub fn read<D: Device>(");
-    for forbidden in ["Vec::new", "try_reserve_exact", ".resize(", "runs_of("] {
+    for forbidden in [
+        "Vec::new",
+        "try_reserve_exact",
+        ".resize(",
+        "runs_of(",
+        "(*core::ptr::addr_of_mut!(DIRECT_",
+    ] {
         assert!(
             !direct_read.contains(forbidden),
             "direct::read must not contain `{forbidden}`"
@@ -115,6 +142,8 @@ fn direct_read_is_zero_heap_and_preserves_own_guard() {
     }
     assert!(direct_read.contains("DIRECT_MAP"));
     assert!(direct_read.contains("DIRECT_RUNS"));
+    assert!(direct_read.contains("assert!(want <= MAX_DIRECT_BLOCKS);"));
+    assert!(direct_read.contains("core::slice::from_raw_parts_mut"));
     assert!(direct_read.contains("runs_into("));
     assert!(direct_read.contains("n > map.len()"));
     assert!(direct_read.contains("super::OWN"));
@@ -130,6 +159,9 @@ fn compiled_production_helpers_behave_correctly() {
     let copy_to = extract_fn(&diskfs, "pub(crate) unsafe fn copy_to_block_buf(");
     let fill = extract_fn(&diskfs, "pub(crate) unsafe fn fill_block_buf(");
     let runs_into = extract_fn(&fs_service, "pub fn runs_into<'a>(");
+    let direct_read = extract_fn(&fs_service, "pub fn read<D: Device>(");
+    let map_slice_stmt = extract_stmt(&direct_read, "let map = ");
+    let runs_slice_stmt = extract_stmt(&direct_read, "let runs_buf = ");
 
     let harness = format!(
         r#"
@@ -137,12 +169,33 @@ use core::sync::atomic::Ordering;
 const BLOCK: usize = 4096;
 const DIRECT_MAX: u64 = 32 << 20;
 const MAX_DIRECT_BLOCKS: usize = (DIRECT_MAX / BLOCK as u64) as usize;
+static mut DIRECT_MAP: [(u64, u64); MAX_DIRECT_BLOCKS] = [(0, 0); MAX_DIRECT_BLOCKS];
+static mut DIRECT_RUNS: [(u64, u64); MAX_DIRECT_BLOCKS] = [(0, 0); MAX_DIRECT_BLOCKS];
 static mut RUNS: u64 = 0;
 
 {copy_from}
 {copy_to}
 {fill}
 {runs_into}
+
+#[test]
+fn direct_static_slices_compile_without_autoref_and_work() {{
+    unsafe {{ RUNS = 0; }}
+    for want in [1usize, 6, MAX_DIRECT_BLOCKS] {{
+        assert!(want <= MAX_DIRECT_BLOCKS);
+        {map_slice_stmt}
+        assert_eq!(map.len(), want);
+        for (i, slot) in map.iter_mut().enumerate() {{
+            *slot = ((i as u64) * 2, i as u64);
+        }}
+        {runs_slice_stmt}
+        assert_eq!(runs_buf.len(), MAX_DIRECT_BLOCKS);
+        let got = runs_into(map, runs_buf, |b| Some(b * BLOCK as u64)).unwrap();
+        assert_eq!(got.len(), want);
+        assert_eq!(got[0], (0, BLOCK as u64));
+        assert_eq!(got[want - 1], (((want - 1) as u64 * 2) * BLOCK as u64, BLOCK as u64));
+    }}
+}}
 
 #[test]
 fn bulk_copy_and_fill_roundtrip_with_canaries() {{
@@ -234,15 +287,30 @@ fn runs_into_coalesces_splits_and_bounds_checks() {{
     fs::write(&src_path, harness).unwrap();
 
     let status = Command::new("rustc")
-        .args(["--edition=2021", "--test", "-D", "warnings"])
+        .args([
+            "--edition=2021",
+            "--test",
+            "-D",
+            "warnings",
+            "-D",
+            "dangerous_implicit_autorefs",
+            "-D",
+            "static_mut_refs",
+        ])
         .arg(&src_path)
         .arg("-o")
         .arg(&bin_path)
         .status()
         .expect("run rustc");
-    assert!(status.success(), "extracted helpers failed to compile");
+    if !status.success() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        panic!("extracted helpers failed to compile");
+    }
 
-    let run = Command::new(&bin_path).status().expect("run extracted tests");
+    let run = Command::new(&bin_path)
+        .arg("--test-threads=1")
+        .status()
+        .expect("run extracted tests");
     let _ = fs::remove_dir_all(&tmp_dir);
     assert!(run.success(), "extracted helper tests failed");
 }

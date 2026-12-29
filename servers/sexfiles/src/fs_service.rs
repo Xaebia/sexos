@@ -679,7 +679,16 @@ pub(crate) mod direct {
         if want == 0 { return None; }
         let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
         let t0 = tsc();
-        let map = unsafe { &mut (*core::ptr::addr_of_mut!(DIRECT_MAP))[..want] };
+        assert!(want <= MAX_DIRECT_BLOCKS);
+        // SAFETY: `sexfiles` serves requests single-threaded (matching `super::OWN`),
+        // `want <= MAX_DIRECT_BLOCKS` is enforced above, and `DIRECT_MAP` is a statically
+        // initialized `[(u64, u64); MAX_DIRECT_BLOCKS]` buffer with no other live alias.
+        let map = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(DIRECT_MAP).cast::<(u64, u64)>(),
+                want,
+            )
+        };
         // The ordinary-read staging buffer is private to this one Files
         // request. Direct DMA leaves it free for SexFS tree read-ahead.
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(super::OWN) };
@@ -689,7 +698,14 @@ pub(crate) mod direct {
         let device_address = lend(client, va, n as u64 * block)?;
         let t2 = tsc();
         // The file's blocks as runs of side-by-side blocks on the disk.
-        let runs_buf = unsafe { &mut *core::ptr::addr_of_mut!(DIRECT_RUNS) };
+        // SAFETY: single-threaded request ownership; `DIRECT_RUNS` holds `MAX_DIRECT_BLOCKS`
+        // initialized `(u64, u64)` entries and is disjoint from `DIRECT_MAP` and `super::OWN`.
+        let runs_buf = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(DIRECT_RUNS).cast::<(u64, u64)>(),
+                MAX_DIRECT_BLOCKS,
+            )
+        };
         let runs = runs_into(&map[..n], runs_buf, |b| fs.device().direct_offset(b));
         let mut status = runs.map_or(u64::MAX, |r| read_runs(r, n as u64 * block, device_address));
         if status == u64::MAX {
