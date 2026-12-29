@@ -984,6 +984,19 @@ fn bt_was_on() -> bool { unsafe { *core::ptr::addr_of!(BT_ON) } }
 /// The master volume for Cufflinks (a headset with absolute volume follows it).
 fn bt_publish() { if let Some(b) = bt_ring() { let m = settings(); b.set_master(m.master, m.muted); } }
 
+/// Publishes the packed `sound_mixer::STATE` snapshot for lock-free gate reads.
+/// Uses `player().is_some()` directly rather than `present()` to avoid re-entering `usb_check()`.
+fn publish_mixer_state() {
+    let m = settings();
+    crate::gate_state::publish_mixer_state(mixer::state_with_mic(
+        m.master,
+        m.muted,
+        player().is_some(),
+        m.mic_volume,
+        m.mic_muted,
+    ));
+}
+
 fn bt_init() {
     use sex_pdx::bt_audio as b;
     let ok = sex_pdx::memory_region_info(b::SLOT).ok().filter(|i| i.region_id == b::REGION_ID && i.length == b::BYTES
@@ -1006,6 +1019,7 @@ pub fn init() {
         }
         Err(reason) => sex_pdx::serial_record!("[bell.sound.absent] reason={}", reason),
     }
+    publish_mixer_state();
 }
 
 fn player_with(card: Card) -> Player {
@@ -1302,6 +1316,7 @@ fn usb_check() {
     let Some(link) = usb_link() else { return };
     let seen = unsafe { &mut *core::ptr::addr_of_mut!(USB_SEEN) };
     let parked = unsafe { &mut *core::ptr::addr_of_mut!(PARKED) };
+    let mut card_changed = false;
     match link.card() {
         Some(c) if c.generation != *seen => {
             *seen = c.generation;
@@ -1334,6 +1349,7 @@ fn usb_check() {
                     }
                 }
             }
+            card_changed = true;
             sex_pdx::serial_record!("[bell.usb.card] vendor={:#06x} product={:#06x} uac={} generation={} parked={}",
                 c.vendor, c.product, c.class, c.generation, parked.is_some() as u8);
         }
@@ -1355,8 +1371,12 @@ fn usb_check() {
                 );
             }
             *seen = 0;
+            card_changed = true;
         }
         _ => {}
+    }
+    if card_changed {
+        publish_mixer_state();
     }
 }
 
@@ -1663,6 +1683,7 @@ pub fn mixer_request(action: u64, a: u64, b: u64, write: bool) -> u64 {
         _ => return mixer::REFUSED,
     };
     bt_publish();
+    publish_mixer_state();
     sex_pdx::serial_record!("[bell.mixer] action={} master={} muted={} mic={} mic_muted={} reply={:#x}", action, m.master, m.muted as u8, m.mic_volume, m.mic_muted as u8, reply);
     reply
 }
