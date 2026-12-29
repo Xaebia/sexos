@@ -379,11 +379,87 @@ class TestEnforceX17Budgets(unittest.TestCase):
             self.assertLess(boot_row["delta_vs_compare_pct"], -80.0)
 
     def test_has_perf_markers_distinguishes_perf_and_bringup_logs(self) -> None:
-        self.assertTrue(gate.has_perf_markers("score boot firmware_ms=100 kernel_to_desktop_ms=894"))
-        self.assertTrue(gate.has_perf_markers("remote> sweep sched\n  null_sys p50=76"))
-        self.assertTrue(gate.has_perf_markers("sweep ipc\n  pdx102 p50=2075"))
-        self.assertFalse(gate.has_perf_markers("[pci] 00:02.0 Intel display\n[wifi] connected\n"))
+        raw_prefixed = """\
+score boot firmware_ms=4100 kernel_to_desktop_ms=894 desktop_ms=4994 tsc_mhz=2304
+[spindle.sweep.line]   null_sys   p50=   175 (   76ns) p95=   200 p99=   240 (  104ns) max=   350
+[spindle.sweep.line]   sys_yield  p50=   908 (  394ns) p95=   980 p99=  1050 (  455ns) max=  1400
+[spindle.sweep.line]   pdx102     p50=  4780 ( 2075ns) p95=  5000 p99=  5400 ( 2343ns) max=  7100
+score mem free_mib=30257 kernel_heap_kib=4096
+score idle pct_x10=932 cores=16 over_ms=2000
+"""
+        self.assertTrue(gate.has_perf_markers(VALID_LIVE_SERIAL_LOG))
+        self.assertTrue(gate.has_perf_markers(VALID_COMPACT_SERIAL_LOG))
+        self.assertTrue(gate.has_perf_markers(raw_prefixed))
+        self.assertTrue(
+            gate.has_perf_markers(
+                "kernel_to_desktop_ms=894\n[spindle.sweep.sched] null_sys_ns=76\n"
+            )
+        )
+        # False positives that must stay skipped:
+        self.assertFalse(
+            gate.has_perf_markers(
+                "Usage: sweep sched [N] | sweep ipc [N] | sweep nvme [PATH] | sweep all [PATH]\n"
+            )
+        )
+        self.assertFalse(
+            gate.has_perf_markers(
+                "score boot firmware_ms=800 kernel_to_desktop_ms=1400 desktop_ms=2200 tsc_mhz=2304\n"
+            )
+        )
+        self.assertFalse(
+            gate.has_perf_markers("note: run score boot and sweep sched after reboot\n")
+        )
         self.assertFalse(gate.has_perf_markers("underscore_score_boot_note\n"))
+        sample_fixture = REPO_ROOT / "scripts" / "tests" / "fixtures" / "hw_report_x17_sample.txt"
+        self.assertTrue(sample_fixture.is_file())
+        self.assertFalse(gate.has_perf_markers(sample_fixture.read_text(encoding="utf-8")))
+
+    def test_spindle_sweep_line_prefixed_serial_log_passes_and_fails_closed(self) -> None:
+        raw_prefixed = """\
+score boot firmware_ms=4100 kernel_to_desktop_ms=894 desktop_ms=4994 tsc_mhz=2304
+[spindle.sweep.line]   null_sys   p50=   175 (   76ns) p95=   200 p99=   240 (  104ns) max=   350
+[spindle.sweep.line]   sys_yield  p50=   908 (  394ns) p95=   980 p99=  1050 (  455ns) max=  1400
+[spindle.sweep.line]   pdx102     p50=  4780 ( 2075ns) p95=  5000 p99=  5400 ( 2343ns) max=  7100
+score mem free_mib=30257 kernel_heap_kib=4096
+score idle pct_x10=932 cores=16 over_ms=2000
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_path = Path(tmp) / "prefixed_ok.log"
+            ok_path.write_text(raw_prefixed, encoding="utf-8")
+            proc_ok = _run_cli("--serial-log", str(ok_path), "--json")
+            self.assertEqual(proc_ok.returncode, 0, msg=proc_ok.stdout + proc_ok.stderr)
+            payload_ok = json.loads(proc_ok.stdout)
+            self.assertEqual(payload_ok["status"], "PASS")
+            self.assertEqual(payload_ok["passed_count"], 6)
+            self.assertEqual(payload_ok["missing_count"], 0)
+            by_key = {r["key"]: r["value"] for r in payload_ok["results"]}
+            self.assertEqual(by_key["null_syscall_ns"], 76.0)
+            self.assertEqual(by_key["yield_ns"], 394.0)
+            self.assertEqual(by_key["ipc_roundtrip_ns"], 2075.0)
+
+            bad_path = Path(tmp) / "prefixed_bad.log"
+            bad_path.write_text(
+                raw_prefixed.replace("pdx102     p50=  4780 ( 2075ns)", "pdx102     p50= 11520 ( 5000ns)"),
+                encoding="utf-8",
+            )
+            proc_bad = _run_cli("--serial-log", str(bad_path), "--json")
+            self.assertEqual(proc_bad.returncode, 1, msg=proc_bad.stdout + proc_bad.stderr)
+            payload_bad = json.loads(proc_bad.stdout)
+            self.assertEqual(payload_bad["status"], "FAIL")
+            self.assertTrue(any("ipc_roundtrip_ns: 5000" in f for f in payload_bad["failures"]))
+
+            # Bonus ^-anchored sweep disk/save lines also accept [spindle.sweep.line] prefix.
+            ext_path = Path(tmp) / "prefixed_ext.log"
+            ext_path.write_text(
+                raw_prefixed
+                + "[spindle.sweep.line]   whole 4096 KiB in 6ms -> 611840 KiB/s\n"
+                + "[spindle.sweep.line]   save 1655 / 2000 us\n",
+                encoding="utf-8",
+            )
+            obs, forbid_hits, _ = gate.parse_serial_log(ext_path)
+            self.assertEqual(forbid_hits, [])
+            self.assertEqual(obs["disk_read_shared_mib_s"], 597.5)
+            self.assertEqual(obs["small_save_us"], 1655.0)
 
     def test_pre_mq_gate_registers_and_triggers_x17_budgets(self) -> None:
         pre_mq = _load_module("pre_mq_gate_x17_test", PRE_MQ_SCRIPT)
@@ -485,6 +561,16 @@ class TestEnforceX17Budgets(unittest.TestCase):
             self.assertEqual(contra_chk["status"], "FAIL", msg=contra_chk)
             self.assertIn("ipc bad", contra_chk["summary"])
 
+            # passed_count != checked_count on exit 0 with status=PASS -> FAIL closed.
+            (repo / "scripts" / "perf" / "enforce_x17_budgets.py").write_text(
+                "import json\nprint(json.dumps({'status': 'PASS', 'checked_count': 6, 'passed_count': 5, "
+                "'failed_count': 0, 'missing_count': 0, 'forbid_hits': [], 'failures': []}))\n",
+                encoding="utf-8",
+            )
+            mismatch_rep = pre_mq.run_gates(repo, base_ref="master", head_ref="touch_toml")
+            mismatch_chk = {c["name"]: c for c in mismatch_rep["checks"]}["x17_budgets"]
+            self.assertEqual(mismatch_chk["status"], "FAIL", msg=mismatch_chk)
+
     def test_run_checks_mw5_n14_speed_race_enforces_numeric_budgets(self) -> None:
         run_checks = _load_module("x17_run_checks_budget_test", RUN_CHECKS_SCRIPT)
         toml_text = SPEED_RACE_TOML.read_text(encoding="utf-8")
@@ -552,6 +638,29 @@ class TestEnforceX17Budgets(unittest.TestCase):
             self.assertEqual(miss_res["result"], "fail", msg=miss_res)
             self.assertIn("budget gate file not found", miss_res["detail"])
 
+            # Strict JSON parsing rejects duplicate keys and NaN; passed_count != checked_count fails closed.
+            with self.assertRaises(ValueError):
+                run_checks._strict_json_loads('{"status": "PASS", "status": "FAIL"}')
+            with self.assertRaises(ValueError):
+                run_checks._strict_json_loads('{"status": "PASS", "val": NaN}')
+            fake_root = out / "fake_repo"
+            (fake_root / "scripts" / "perf").mkdir(parents=True)
+            (fake_root / "docs" / "perf" / "x17").mkdir(parents=True)
+            (fake_root / "docs" / "perf" / "x17" / "baseline_budgets.json").write_text("{}", encoding="utf-8")
+            (fake_root / "scripts" / "perf" / "enforce_x17_budgets.py").write_text(
+                "import json\nprint(json.dumps({'status': 'PASS', 'checked_count': 6, 'passed_count': 5, "
+                "'failed_count': 0, 'missing_count': 0, 'forbid_hits': [], 'failures': []}))\n",
+                encoding="utf-8",
+            )
+            old_root = run_checks.ROOT
+            try:
+                run_checks.ROOT = fake_root
+                ok_mm, detail_mm = run_checks.run_budget_gate("docs/perf/x17/baseline_budgets.json", "x\n")
+            finally:
+                run_checks.ROOT = old_root
+            self.assertFalse(ok_mm)
+            self.assertIn("budget gate FAIL", detail_mm)
+
     def test_driver_fuzz_workflow_wires_x17_perf_budgets(self) -> None:
         raw = DRIVER_FUZZ_YML.read_text(encoding="utf-8")
         ruby = shutil.which("ruby")
@@ -574,6 +683,7 @@ class TestEnforceX17Budgets(unittest.TestCase):
                 paths = doc["on"][event]["paths"]
                 self.assertIn("docs/perf/x17/**", paths, event)
                 self.assertIn("scripts/perf/enforce_x17_budgets.py", paths, event)
+                self.assertIn("scripts/tests/test_enforce_x17_budgets.py", paths, event)
             steps = doc["jobs"]["hw-report"]["steps"]
             budget_steps = [s for s in steps if s.get("name") == "Enforce x17 numeric perf budgets"]
             self.assertEqual(len(budget_steps), 1)
@@ -581,11 +691,60 @@ class TestEnforceX17Budgets(unittest.TestCase):
         else:
             self.assertEqual(raw.count("docs/perf/x17/**"), 2)
             self.assertEqual(raw.count("scripts/perf/enforce_x17_budgets.py"), 2)
+            self.assertEqual(raw.count("scripts/tests/test_enforce_x17_budgets.py"), 3)
             run_body = raw
         self.assertIn("scripts/tests/test_enforce_x17_budgets.py", run_body)
         self.assertIn("--budgets docs/perf/x17/baseline_budgets.json --history docs/perf/x17/history.jsonl", run_body)
+        self.assertIn("${GITHUB_STEP_SUMMARY:-/dev/null}", run_body)
         self.assertIn("gate.has_perf_markers", run_body)
         self.assertIn("--serial-log", run_body)
+        self.assertIn("failed = []", run_body)
+        self.assertIn("failing x17 perf reports:", run_body)
+
+        # Replay the exact embedded hw-reports scan snippet against multiple failing + non-perf files.
+        marker = "PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'\n"
+        self.assertIn(marker, run_body)
+        py_snippet = run_body.split(marker, 1)[1].split("\nPY", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            hw = troot / "hw-reports" / "x17r1"
+            hw.mkdir(parents=True)
+            shutil.copytree(REPO_ROOT / "scripts" / "perf", troot / "scripts" / "perf")
+            (troot / "docs" / "perf" / "x17").mkdir(parents=True)
+            shutil.copy2(BUDGETS_PATH, troot / "docs" / "perf" / "x17" / "baseline_budgets.json")
+            (hw / "usage_only.txt").write_text(
+                "Usage: sweep sched [N] | sweep ipc [N]\n", encoding="utf-8"
+            )
+            (hw / "p18_partial.txt").write_text(
+                "score boot firmware_ms=800 kernel_to_desktop_ms=1400\n", encoding="utf-8"
+            )
+            (hw / "bad_one.txt").write_text(
+                VALID_COMPACT_SERIAL_LOG.replace("pdx102 p50=2075", "pdx102 p50=9999"),
+                encoding="utf-8",
+            )
+            (hw / "bad_two.txt").write_text(
+                VALID_COMPACT_SERIAL_LOG.replace("kernel_to_desktop_ms=894", "kernel_to_desktop_ms=2500"),
+                encoding="utf-8",
+            )
+            summary_path = troot / "step_summary.md"
+            env = {**__import__("os").environ, "GITHUB_STEP_SUMMARY": str(summary_path)}
+            replay = subprocess.run(
+                [sys.executable, "-c", py_snippet],
+                cwd=str(troot),
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(replay.returncode, 1, msg=replay.stdout + replay.stderr)
+            self.assertIn("2 report(s) checked, 2 failed", replay.stdout)
+            self.assertIn("skip non-perf report: hw-reports/x17r1/usage_only.txt", replay.stdout)
+            self.assertIn("skip non-perf report: hw-reports/x17r1/p18_partial.txt", replay.stdout)
+            self.assertIn("bad_one.txt", replay.stderr)
+            self.assertIn("bad_two.txt", replay.stderr)
+            summary_txt = summary_path.read_text(encoding="utf-8")
+            self.assertIn("bad_one.txt", summary_txt)
+            self.assertIn("bad_two.txt", summary_txt)
 
 
 if __name__ == "__main__":

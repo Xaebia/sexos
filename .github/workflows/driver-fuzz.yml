@@ -36,6 +36,7 @@ name: Driver fuzzing
       - 'scripts/hw_report.py'
       - 'docs/perf/x17/**'
       - 'scripts/perf/enforce_x17_budgets.py'
+      - 'scripts/tests/test_enforce_x17_budgets.py'
       - '.github/workflows/driver-fuzz.yml'
   push:
     branches: [master]
@@ -62,6 +63,7 @@ name: Driver fuzzing
       - 'scripts/hw_report.py'
       - 'docs/perf/x17/**'
       - 'scripts/perf/enforce_x17_budgets.py'
+      - 'scripts/tests/test_enforce_x17_budgets.py'
       - '.github/workflows/driver-fuzz.yml'
   schedule:
     - cron: '45 2 * * *'
@@ -136,33 +138,56 @@ jobs:
       run: |
         set -euo pipefail
         PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/tests/test_enforce_x17_budgets.py
-        python3 scripts/perf/enforce_x17_budgets.py --budgets docs/perf/x17/baseline_budgets.json --history docs/perf/x17/history.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
+        python3 scripts/perf/enforce_x17_budgets.py --budgets docs/perf/x17/baseline_budgets.json --history docs/perf/x17/history.jsonl | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
         PYTHONDONTWRITEBYTECODE=1 python3 - <<'PY'
+        import os, subprocess, sys
         from pathlib import Path
-        import subprocess, sys
         sys.path.insert(0, "scripts/perf")
         import enforce_x17_budgets as gate
 
         root = Path("hw-reports")
         checked = 0
+        failed = []
+        outputs = []
         for report in sorted(root.rglob("*.txt")) if root.is_dir() else []:
             text = report.read_text(encoding="utf-8", errors="replace")
             if not gate.has_perf_markers(text):
                 print(f"skip non-perf report: {report}")
                 continue
             print(f"checking x17 perf report: {report}")
-            rc = subprocess.call([
-                sys.executable,
-                "scripts/perf/enforce_x17_budgets.py",
-                "--budgets",
-                "docs/perf/x17/baseline_budgets.json",
-                "--serial-log",
-                str(report),
-            ])
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "scripts/perf/enforce_x17_budgets.py",
+                    "--budgets",
+                    "docs/perf/x17/baseline_budgets.json",
+                    "--serial-log",
+                    str(report),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
             checked += 1
-            if rc != 0:
-                sys.exit(rc)
-        print(f"x17 perf serial-log scan complete: {checked} report(s) checked")
+            if proc.stdout:
+                print(proc.stdout, end="")
+                outputs.append(f"### {report}\n```\n{proc.stdout.rstrip()}\n```")
+            if proc.stderr:
+                print(proc.stderr, end="", file=sys.stderr)
+                outputs.append(f"### {report} (stderr)\n```\n{proc.stderr.rstrip()}\n```")
+            if proc.returncode != 0:
+                failed.append((str(report), proc.returncode))
+        summary_line = f"x17 perf serial-log scan complete: {checked} report(s) checked, {len(failed)} failed"
+        print(summary_line)
+        summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_file:
+            with open(summary_file, "a", encoding="utf-8") as sf:
+                sf.write(f"\n{summary_line}\n")
+                for block in outputs:
+                    sf.write(f"\n{block}\n")
+        if failed:
+            print("failing x17 perf reports: " + ", ".join(f"{p} (exit {rc})" for p, rc in failed), file=sys.stderr)
+            sys.exit(1)
         PY
 
   targets:
