@@ -14,7 +14,8 @@ use crate::math::Vec3;
 use crate::physics::whitewater::{WhitewaterKind, WhitewaterParticle};
 use crate::render::{self, RenderSettings};
 use crate::scene::{Image, Scene};
-use core::mem::{offset_of, size_of};
+use core::mem::{align_of, offset_of, size_of};
+use core::sync::atomic::{fence, AtomicU32, Ordering};
 use std::time::Instant;
 
 /// GPU virtual addresses and byte lengths for a Satin path-trace dispatch.
@@ -188,6 +189,30 @@ pub const PDX_RING_OP_UNBIND: u32 = 3;
 pub const PDX_RING_OP_SEAL: u32 = 6;
 const PDX_PAGE_BYTES: usize = 4096;
 const SATIN_ARENA_GPU_VA: u64 = 0x0001_0000_0000;
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "hermit", target_os = "none"))),
+    allow(dead_code)
+)]
+const PDX_WAIT_DONE: u64 = 0;
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "hermit", target_os = "none"))),
+    allow(dead_code)
+)]
+const PDX_WAIT_AGAIN: u64 = 1;
+/// Short userspace spin window before falling back to a `WaitPoint` IPC (~2-5 us on x17):
+/// catches fast RTX 3070 dispatches and synchronous `OP_BIND`/`OP_UNBIND` completions
+/// without paying a synchronous IPC round-trip.
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "hermit", target_os = "none"))),
+    allow(dead_code)
+)]
+const FAST_SPIN_ITERS: u32 = 512;
+/// Maximum `Call::WaitPoint` fallback rounds before timing out.
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "hermit", target_os = "none"))),
+    allow(dead_code)
+)]
+const PDX_WAIT_ROUNDS: u32 = 64;
 
 /// Exact ABI mirror of `sex_pdx::nvidia_gpu::ring_v3::Record` (64 bytes).
 #[repr(C)]
@@ -234,15 +259,232 @@ pub struct PdxStatusPage {
 }
 
 const _: () = {
+    assert!(PDX_RING_RECORDS <= 64);
     assert!(size_of::<PdxRingRecord>() == 64);
     assert!(size_of::<PdxRingPage>() == PDX_PAGE_BYTES);
+    assert!(offset_of!(PdxRingPage, tail) == 0);
     assert!(offset_of!(PdxRingPage, records) == 64);
     assert!(size_of::<PdxStatusPage>() == 56);
     assert!(offset_of!(PdxStatusPage, head) == 24);
     assert!(offset_of!(PdxStatusPage, awake) == 28);
     assert!(offset_of!(PdxStatusPage, completed) == 32);
     assert!(offset_of!(PdxStatusPage, lost) == 40);
+    assert!(size_of::<AtomicU32>() == size_of::<u32>());
+    assert!(align_of::<AtomicU32>() == align_of::<u32>());
+    assert!(offset_of!(PdxRingPage, tail) % align_of::<AtomicU32>() == 0);
+    assert!(offset_of!(PdxStatusPage, awake) % align_of::<AtomicU32>() == 0);
 };
+
+#[cfg(all(target_arch = "x86_64", any(target_os = "hermit", target_os = "none")))]
+const _: () = {
+    assert!(PDX_WAIT_DONE == sex_pdx::nvidia_gpu::v3::WAIT_DONE);
+    assert!(PDX_WAIT_AGAIN == sex_pdx::nvidia_gpu::v3::WAIT_AGAIN);
+};
+
+/// Outcome of polling a context's shared read-only `PdxStatusPage` without an IPC syscall.
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "hermit", target_os = "none"))),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PdxStatusPoll {
+    /// `status.completed >= point` observed (with `Ordering::Acquire` fence).
+    Done,
+    /// `status.lost != 0` observed.
+    Lost,
+    /// Still pending after the bounded spin window; caller must fall back to `WaitPoint`.
+    Pending,
+}
+
+/// Appends `recs` to `ring` and publishes `Ring.tail` with `Ordering::Release`,
+/// checking capacity against `Status.head` and guarding the `u32` wraparound
+/// slot-aliasing hazard (`PDX_RING_RECORDS = 63`, `2^32 % 63 == 4`).
+///
+/// Must be paired with [`dekker_needs_kick`] / [`dekker_kick_and_wait_with`]
+/// (`fence(Ordering::SeqCst)` + `Status.awake.load(Ordering::SeqCst)`) before
+/// deciding whether to omit `Call::Kick`.
+///
+/// # Safety
+/// `ring` and `status` must point to valid, aligned `PdxRingPage` and
+/// `PdxStatusPage` shared memory; the caller must be the sole producer of `ring`.
+unsafe fn push_pdx_ring_records(
+    ring: *mut PdxRingPage,
+    status: *const PdxStatusPage,
+    recs: &[PdxRingRecord],
+) -> Result<u32, &'static str> {
+    let tail_atom = AtomicU32::from_ptr(&raw mut (*ring).tail);
+    let tail = tail_atom.load(Ordering::Relaxed);
+    let head = (&raw const (*status).head).read_volatile();
+    fence(Ordering::Acquire);
+
+    let used = tail.wrapping_sub(head) as usize;
+    if used > PDX_RING_RECORDS || used.saturating_add(recs.len()) > PDX_RING_RECORDS {
+        return Err("PD53 ring full");
+    }
+    if recs.is_empty() {
+        return Ok(tail);
+    }
+    let count = recs.len();
+    let new_tail = tail.wrapping_add(count as u32);
+
+    // `PDX_RING_RECORDS` (63) does not divide `2^32` (`2^32 % 63 == 4`), so indices
+    // `0xffff_fffc..=0xffff_ffff` alias slots `0..=3` across `u32::MAX -> 0`.
+    // On the rare wrap-crossing cold path, reject any write that would collide with an
+    // unconsumed slot in `[head, tail)` or self-clobber an earlier slot in this batch.
+    if tail < head || new_tail < tail {
+        let mut occupied = 0u64;
+        for j in 0..used {
+            let slot = (head.wrapping_add(j as u32) as usize) % PDX_RING_RECORDS;
+            occupied |= 1u64 << slot;
+        }
+        for i in 0..count {
+            let slot = (tail.wrapping_add(i as u32) as usize) % PDX_RING_RECORDS;
+            if (occupied & (1u64 << slot)) != 0 {
+                return Err("PD53 ring full");
+            }
+            occupied |= 1u64 << slot;
+        }
+    }
+
+    for (i, rec) in recs.iter().enumerate() {
+        let slot = (tail.wrapping_add(i as u32) as usize) % PDX_RING_RECORDS;
+        (&raw mut (*ring).records[slot]).write_volatile(*rec);
+    }
+    tail_atom.store(new_tail, Ordering::Release);
+    Ok(new_tail)
+}
+
+/// Producer side of the two-sided `SeqCst` Dekker `Status.awake` handshake.
+///
+/// Issues `fence(Ordering::SeqCst)` so the prior `Ring.tail` store cannot be
+/// reordered after the `Status.awake` load on x86_64 (where `Ordering::Release`
+/// emits no store-load barrier), then atomically loads `Status.awake` with
+/// `Ordering::SeqCst` (matching `sexgpu-nv`'s `dekker.rs` and `doorbell.rs`).
+///
+/// Returns `true` iff `awake == 0` and the caller must issue `Call::Kick`.
+///
+/// # Safety
+/// `status` must point to a valid, aligned `PdxStatusPage` readable for the call.
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "hermit", target_os = "none"))),
+    allow(dead_code)
+)]
+#[inline]
+unsafe fn dekker_needs_kick(status: *const PdxStatusPage) -> bool {
+    fence(Ordering::SeqCst);
+    AtomicU32::from_ptr(&raw const (*status).awake as *mut u32).load(Ordering::SeqCst) == 0
+}
+
+/// Polls `status` for `completed >= point` (or `lost != 0`) over up to `spin_iters`
+/// backoff iterations, issuing `fence(Ordering::Acquire)` before returning
+/// [`PdxStatusPoll::Done`] so subsequent CPU reads of GPU output buffers cannot
+/// reorder before completion.
+///
+/// # Safety
+/// `status` must point to a valid, readable `PdxStatusPage` for the duration of the call.
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "hermit", target_os = "none"))),
+    allow(dead_code)
+)]
+unsafe fn poll_status_point_with<S>(
+    status: *const PdxStatusPage,
+    point: u64,
+    spin_iters: u32,
+    mut on_spin: S,
+) -> PdxStatusPoll
+where
+    S: FnMut(u32),
+{
+    for iter in 0..=spin_iters {
+        if (&raw const (*status).lost).read_volatile() != 0 {
+            return PdxStatusPoll::Lost;
+        }
+        if (&raw const (*status).completed).read_volatile() >= point {
+            fence(Ordering::Acquire);
+            return PdxStatusPoll::Done;
+        }
+        if iter < spin_iters {
+            on_spin(iter);
+        }
+    }
+    PdxStatusPoll::Pending
+}
+
+/// Completes a ring submission with the `SeqCst` Dekker kick handshake, a bounded
+/// userspace status-page spin (`spin_iters`), and a `Call::WaitPoint` IPC fallback
+/// that re-checks `status` between `WAIT_AGAIN` rounds.
+///
+/// Guarantees:
+/// - `fence(Ordering::SeqCst)` + `AtomicU32::load(Ordering::SeqCst)` on `Status.awake`
+///   after the caller's `Ring.tail` store (prevents x86_64 store-load reordering hangs).
+/// - `fence(Ordering::Acquire)` before every `Ok(())` return (both fast-path status
+///   completion and `WAIT_DONE`), ordering subsequent CPU reads of GPU DMA output.
+/// - Immediate `Err("PD53 GPU context lost")` on `status.lost != 0` with zero wasted IPCs.
+///
+/// # Safety
+/// `status` must point to a valid, aligned, readable `PdxStatusPage` for the call.
+#[cfg_attr(
+    not(all(target_arch = "x86_64", any(target_os = "hermit", target_os = "none"))),
+    allow(dead_code)
+)]
+unsafe fn dekker_kick_and_wait_with<K, W, S>(
+    status: *const PdxStatusPage,
+    point: u64,
+    spin_iters: u32,
+    wait_rounds: u32,
+    mut on_spin: S,
+    mut kick: K,
+    mut wait_point: W,
+) -> Result<(), &'static str>
+where
+    S: FnMut(u32),
+    K: FnMut() -> Result<(), &'static str>,
+    W: FnMut() -> Result<u64, &'static str>,
+{
+    if (&raw const (*status).lost).read_volatile() != 0 {
+        return Err("PD53 GPU context lost");
+    }
+    if dekker_needs_kick(status) {
+        if let Err(e) = kick() {
+            if (&raw const (*status).lost).read_volatile() != 0 {
+                return Err("PD53 GPU context lost");
+            }
+            return Err(e);
+        }
+    }
+
+    match poll_status_point_with(status, point, spin_iters, &mut on_spin) {
+        PdxStatusPoll::Done => return Ok(()),
+        PdxStatusPoll::Lost => return Err("PD53 GPU context lost"),
+        PdxStatusPoll::Pending => {}
+    }
+
+    for _ in 0..wait_rounds {
+        match wait_point() {
+            Ok(PDX_WAIT_DONE) => {
+                fence(Ordering::Acquire);
+                return Ok(());
+            }
+            Ok(PDX_WAIT_AGAIN) => match poll_status_point_with(status, point, 0, |_| {}) {
+                PdxStatusPoll::Done => return Ok(()),
+                PdxStatusPoll::Lost => return Err("PD53 GPU context lost"),
+                PdxStatusPoll::Pending => continue,
+            },
+            Ok(_) => return Err("PD53 WaitPoint unexpected reply"),
+            Err(e) => {
+                if (&raw const (*status).lost).read_volatile() != 0 {
+                    return Err("PD53 GPU context lost");
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    if (&raw const (*status).lost).read_volatile() != 0 {
+        return Err("PD53 GPU context lost");
+    }
+    Err("PD53 WaitPoint timed out")
+}
 
 /// Active `nvk_v3` GPU compute channel handle and lent control pages.
 #[derive(Clone, Copy, Debug)]
@@ -435,32 +677,28 @@ impl PdxComputeBridge for SexosKernelPdxBridge {
     }
 
     fn kick_and_wait(&mut self, channel: &PdxChannel, point: u64) -> Result<(), &'static str> {
-        use sex_pdx::nvidia_gpu::v3::{Call, WAIT_AGAIN, WAIT_DONE};
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        let awake = unsafe { core::ptr::read_volatile(&(*channel.status_ptr).awake) };
-        if awake == 0 {
-            Self::call_v3(Call::Kick {
-                context: channel.context,
-            })?;
-        }
-        for _ in 0..64 {
-            let status = unsafe { core::ptr::read_volatile(channel.status_ptr) };
-            if status.lost != 0 {
-                return Err("PD53 GPU context lost");
-            }
-            if status.completed >= point {
-                return Ok(());
-            }
-            match Self::call_v3(Call::WaitPoint {
-                context: channel.context,
+        use sex_pdx::nvidia_gpu::v3::Call;
+        unsafe {
+            dekker_kick_and_wait_with(
+                channel.status_ptr,
                 point,
-            })? {
-                WAIT_DONE => return Ok(()),
-                WAIT_AGAIN => continue,
-                _ => return Err("PD53 WaitPoint unexpected reply"),
-            }
+                FAST_SPIN_ITERS,
+                PDX_WAIT_ROUNDS,
+                |_| core::hint::spin_loop(),
+                || {
+                    Self::call_v3(Call::Kick {
+                        context: channel.context,
+                    })
+                    .map(|_| ())
+                },
+                || {
+                    Self::call_v3(Call::WaitPoint {
+                        context: channel.context,
+                        point,
+                    })
+                },
+            )
         }
-        Err("PD53 WaitPoint timed out")
     }
 
     fn close_channel(&mut self, channel: &PdxChannel) {
@@ -602,7 +840,7 @@ impl<B: PdxComputeBridge> SexosPdxTransport<B> {
 
     fn ensure_channel(&mut self) -> Result<PdxChannel, &'static str> {
         if let Some(ch) = self.channel {
-            let lost = unsafe { core::ptr::read_volatile(&(*ch.status_ptr).lost) };
+            let lost = unsafe { (&raw const (*ch.status_ptr).lost).read_volatile() };
             if lost == 0 {
                 return Ok(ch);
             }
@@ -611,21 +849,16 @@ impl<B: PdxComputeBridge> SexosPdxTransport<B> {
         }
         let ch = self.bridge.open_channel()?;
         self.channel = Some(ch);
+        // Fresh `nvk_v3` contexts start at `sealed == 0`; the first `OP_SEAL` must be 1.
+        self.next_point = 1;
         Ok(ch)
     }
 
-    fn push_ring_records(channel: &PdxChannel, recs: &[PdxRingRecord]) {
-        unsafe {
-            let ring = &mut *channel.ring_ptr;
-            let mut tail = core::ptr::read_volatile(&ring.tail);
-            for rec in recs {
-                let slot = (tail as usize) % PDX_RING_RECORDS;
-                core::ptr::write_volatile(&mut ring.records[slot], *rec);
-                tail = tail.wrapping_add(1);
-            }
-            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-            core::ptr::write_volatile(&mut ring.tail, tail);
-        }
+    fn push_ring_records(
+        channel: &PdxChannel,
+        recs: &[PdxRingRecord],
+    ) -> Result<u32, &'static str> {
+        unsafe { push_pdx_ring_records(channel.ring_ptr, channel.status_ptr, recs) }
     }
 
     fn submit_arena(
@@ -640,7 +873,6 @@ impl<B: PdxComputeBridge> SexosPdxTransport<B> {
             .pin_host_pages(ch.epoch, arena.as_mut_ptr(), arena.pages)?;
         let total_bytes = arena.pages * PDX_PAGE_BYTES as u64;
         let point = self.next_point.max(1);
-        self.next_point = point.wrapping_add(1).max(1);
 
         let bind_rec = PdxRingRecord {
             op: PDX_RING_OP_BIND,
@@ -665,23 +897,31 @@ impl<B: PdxComputeBridge> SexosPdxTransport<B> {
             flags: 0,
             w: [point, 0, 0, 0, 0, 0, 0],
         };
-        Self::push_ring_records(&ch, &[bind_rec, exec_rec, seal_rec]);
+        if let Err(e) = Self::push_ring_records(&ch, &[bind_rec, exec_rec, seal_rec]) {
+            self.bridge.unpin_host_pages(ch.epoch, object);
+            return Err(e);
+        }
+        self.next_point = point.wrapping_add(1).max(1);
         let wait_res = self.bridge.kick_and_wait(&ch, point);
 
-        let unbind_rec = PdxRingRecord {
-            op: PDX_RING_OP_UNBIND,
-            flags: 0,
-            w: [SATIN_ARENA_GPU_VA, 0, 0, total_bytes, 0, 0, 0],
-        };
-        let unbind_point = self.next_point.max(1);
-        self.next_point = unbind_point.wrapping_add(1).max(1);
-        let unbind_seal = PdxRingRecord {
-            op: PDX_RING_OP_SEAL,
-            flags: 0,
-            w: [unbind_point, 0, 0, 0, 0, 0, 0],
-        };
-        Self::push_ring_records(&ch, &[unbind_rec, unbind_seal]);
-        let _ = self.bridge.kick_and_wait(&ch, unbind_point);
+        let lost = unsafe { (&raw const (*ch.status_ptr).lost).read_volatile() };
+        if lost == 0 {
+            let unbind_rec = PdxRingRecord {
+                op: PDX_RING_OP_UNBIND,
+                flags: 0,
+                w: [SATIN_ARENA_GPU_VA, 0, 0, total_bytes, 0, 0, 0],
+            };
+            let unbind_point = self.next_point.max(1);
+            let unbind_seal = PdxRingRecord {
+                op: PDX_RING_OP_SEAL,
+                flags: 0,
+                w: [unbind_point, 0, 0, 0, 0, 0, 0],
+            };
+            if Self::push_ring_records(&ch, &[unbind_rec, unbind_seal]).is_ok() {
+                self.next_point = unbind_point.wrapping_add(1).max(1);
+                let _ = self.bridge.kick_and_wait(&ch, unbind_point);
+            }
+        }
         self.bridge.unpin_host_pages(ch.epoch, object);
         wait_res
     }
@@ -1429,5 +1669,803 @@ mod tests {
         backend.advect_whitewater(&mut particles, Vec3::new(0.0, -9.8, 0.0), 0.0, 2.0, 0.0, 0.1);
         assert!((particles[0].age - 0.1).abs() < 1e-5);
         assert!(particles[0].pos.y > 5.0);
+    }
+
+    fn status_cell(completed: u64, lost: u32, head: u32, awake: u32) -> core::cell::UnsafeCell<PdxStatusPage> {
+        core::cell::UnsafeCell::new(PdxStatusPage {
+            magic: 0x334b_564e,
+            version: 3,
+            epoch: 1,
+            context: 1,
+            head,
+            awake,
+            completed,
+            lost,
+            reserved: 1,
+            release_va: 0,
+        })
+    }
+
+    fn ring_cell(tail: u32) -> core::cell::UnsafeCell<PdxRingPage> {
+        let mut page = PdxRingPage::default();
+        page.tail = tail;
+        core::cell::UnsafeCell::new(page)
+    }
+
+    #[test]
+    fn dekker_awake_skips_kick_and_fast_spin_uses_zero_ipcs() {
+        // Already completed + awake == 1 -> 0 kicks, 0 spins, 0 WaitPoint IPCs.
+        let status = status_cell(7, 0, 0, 1);
+        let ptr = status.get() as *const PdxStatusPage;
+        assert!(!unsafe { dekker_needs_kick(ptr) });
+
+        let mut spins = 0u32;
+        let mut kicks = 0u32;
+        let mut waits = 0u32;
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                ptr,
+                7,
+                FAST_SPIN_ITERS,
+                PDX_WAIT_ROUNDS,
+                |_| spins += 1,
+                || {
+                    kicks += 1;
+                    Ok(())
+                },
+                || {
+                    waits += 1;
+                    Ok(PDX_WAIT_DONE)
+                },
+            )
+        };
+        assert_eq!(res, Ok(()));
+        assert_eq!(kicks, 0);
+        assert_eq!(spins, 0);
+        assert_eq!(waits, 0);
+
+        // Completes mid-spin + awake == 1 -> 0 kicks, 8 spins, 0 WaitPoint IPCs.
+        let status = status_cell(7, 0, 0, 1);
+        let mut_ptr = status.get();
+        let mut spins = 0u32;
+        let mut kicks = 0u32;
+        let mut waits = 0u32;
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                mut_ptr as *const PdxStatusPage,
+                8,
+                32,
+                PDX_WAIT_ROUNDS,
+                |iter| {
+                    spins += 1;
+                    if iter == 7 {
+                        (&raw mut (*mut_ptr).completed).write_volatile(8);
+                    }
+                },
+                || {
+                    kicks += 1;
+                    Ok(())
+                },
+                || {
+                    waits += 1;
+                    Ok(PDX_WAIT_DONE)
+                },
+            )
+        };
+        assert_eq!(res, Ok(()));
+        assert_eq!(kicks, 0);
+        assert_eq!(spins, 8);
+        assert_eq!(waits, 0);
+    }
+
+    #[test]
+    fn dekker_asleep_sends_kick_and_fast_spin_catches_completion() {
+        // awake == 0, kick completes work synchronously -> 1 kick, 0 spins, 0 WaitPoint IPCs.
+        let status = status_cell(0, 0, 0, 0);
+        let mut_ptr = status.get();
+        assert!(unsafe { dekker_needs_kick(mut_ptr as *const PdxStatusPage) });
+
+        let mut spins = 0u32;
+        let mut kicks = 0u32;
+        let mut waits = 0u32;
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                mut_ptr as *const PdxStatusPage,
+                1,
+                FAST_SPIN_ITERS,
+                PDX_WAIT_ROUNDS,
+                |_| spins += 1,
+                || {
+                    kicks += 1;
+                    (&raw mut (*mut_ptr).completed).write_volatile(1);
+                    Ok(())
+                },
+                || {
+                    waits += 1;
+                    Ok(PDX_WAIT_DONE)
+                },
+            )
+        };
+        assert_eq!(res, Ok(()));
+        assert_eq!(kicks, 1);
+        assert_eq!(spins, 0);
+        assert_eq!(waits, 0);
+
+        // awake == 0, kick wakes service and GPU completes on spin iter 3 -> 1 kick, 4 spins, 0 waits.
+        let status = status_cell(1, 0, 0, 0);
+        let mut_ptr = status.get();
+        let mut spins = 0u32;
+        let mut kicks = 0u32;
+        let mut waits = 0u32;
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                mut_ptr as *const PdxStatusPage,
+                2,
+                32,
+                PDX_WAIT_ROUNDS,
+                |iter| {
+                    spins += 1;
+                    if iter == 3 {
+                        (&raw mut (*mut_ptr).completed).write_volatile(2);
+                    }
+                },
+                || {
+                    kicks += 1;
+                    Ok(())
+                },
+                || {
+                    waits += 1;
+                    Ok(PDX_WAIT_DONE)
+                },
+            )
+        };
+        assert_eq!(res, Ok(()));
+        assert_eq!(kicks, 1);
+        assert_eq!(spins, 4);
+        assert_eq!(waits, 0);
+    }
+
+    #[test]
+    fn dekker_lost_status_returns_err_immediately_with_zero_ipcs() {
+        // Already lost at entry (even with awake == 0) -> 0 kicks, 0 spins, 0 WaitPoint IPCs.
+        let status = status_cell(0, 2, 0, 0);
+        let ptr = status.get() as *const PdxStatusPage;
+        let mut kicks = 0u32;
+        let mut spins = 0u32;
+        let mut waits = 0u32;
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                ptr,
+                1,
+                FAST_SPIN_ITERS,
+                PDX_WAIT_ROUNDS,
+                |_| spins += 1,
+                || {
+                    kicks += 1;
+                    Ok(())
+                },
+                || {
+                    waits += 1;
+                    Ok(PDX_WAIT_DONE)
+                },
+            )
+        };
+        assert_eq!(res, Err("PD53 GPU context lost"));
+        assert_eq!(kicks, 0);
+        assert_eq!(spins, 0);
+        assert_eq!(waits, 0);
+
+        // Lost reported during kick error -> surfaces context lost.
+        let status = status_cell(0, 0, 0, 0);
+        let mut_ptr = status.get();
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                mut_ptr as *const PdxStatusPage,
+                1,
+                4,
+                4,
+                |_| {},
+                || {
+                    (&raw mut (*mut_ptr).lost).write_volatile(3);
+                    Err("PD53 nvk_v3 returned error status")
+                },
+                || Ok(PDX_WAIT_DONE),
+            )
+        };
+        assert_eq!(res, Err("PD53 GPU context lost"));
+
+        // Lost appears mid-spin -> aborts with 0 WaitPoint IPCs.
+        let status = status_cell(0, 0, 0, 1);
+        let mut_ptr = status.get();
+        let mut waits = 0u32;
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                mut_ptr as *const PdxStatusPage,
+                1,
+                16,
+                4,
+                |iter| {
+                    if iter == 2 {
+                        (&raw mut (*mut_ptr).lost).write_volatile(4);
+                    }
+                },
+                || Ok(()),
+                || {
+                    waits += 1;
+                    Ok(PDX_WAIT_DONE)
+                },
+            )
+        };
+        assert_eq!(res, Err("PD53 GPU context lost"));
+        assert_eq!(waits, 0);
+    }
+
+    #[test]
+    fn dekker_waitpoint_fallback_rechecks_status_and_handles_timeout_and_errors() {
+        // Completes on status page during WAIT_AGAIN -> exits after 1 WaitPoint IPC.
+        let status = status_cell(0, 0, 0, 1);
+        let mut_ptr = status.get();
+        let mut spins = 0u32;
+        let mut waits = 0u32;
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                mut_ptr as *const PdxStatusPage,
+                9,
+                4,
+                10,
+                |_| spins += 1,
+                || Ok(()),
+                || {
+                    waits += 1;
+                    (&raw mut (*mut_ptr).completed).write_volatile(9);
+                    Ok(PDX_WAIT_AGAIN)
+                },
+            )
+        };
+        assert_eq!(res, Ok(()));
+        assert_eq!(spins, 4);
+        assert_eq!(waits, 1);
+
+        // Lost observed after WAIT_AGAIN -> aborts immediately without burning remaining rounds.
+        let status = status_cell(0, 0, 0, 1);
+        let mut_ptr = status.get();
+        let mut waits = 0u32;
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                mut_ptr as *const PdxStatusPage,
+                9,
+                2,
+                10,
+                |_| {},
+                || Ok(()),
+                || {
+                    waits += 1;
+                    (&raw mut (*mut_ptr).lost).write_volatile(4);
+                    Ok(PDX_WAIT_AGAIN)
+                },
+            )
+        };
+        assert_eq!(res, Err("PD53 GPU context lost"));
+        assert_eq!(waits, 1);
+
+        // WAIT_AGAIN then WAIT_DONE -> Ok(()) after 2 IPCs.
+        let status = status_cell(0, 0, 0, 1);
+        let ptr = status.get() as *const PdxStatusPage;
+        let mut waits = 0u32;
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                ptr,
+                9,
+                2,
+                10,
+                |_| {},
+                || Ok(()),
+                || {
+                    waits += 1;
+                    Ok(if waits == 1 { PDX_WAIT_AGAIN } else { PDX_WAIT_DONE })
+                },
+            )
+        };
+        assert_eq!(res, Ok(()));
+        assert_eq!(waits, 2);
+
+        // Exhausted WAIT_AGAIN rounds with lost == 0 -> timed out.
+        let mut waits = 0u32;
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                ptr,
+                9,
+                2,
+                3,
+                |_| {},
+                || Ok(()),
+                || {
+                    waits += 1;
+                    Ok(PDX_WAIT_AGAIN)
+                },
+            )
+        };
+        assert_eq!(res, Err("PD53 WaitPoint timed out"));
+        assert_eq!(waits, 3);
+
+        // Unexpected WaitPoint reply -> protocol error.
+        let res = unsafe {
+            dekker_kick_and_wait_with(ptr, 9, 0, 3, |_| {}, || Ok(()), || Ok(99))
+        };
+        assert_eq!(res, Err("PD53 WaitPoint unexpected reply"));
+
+        // Transport error with lost == 0 preserves transport error; with lost != 0 reports lost.
+        let res = unsafe {
+            dekker_kick_and_wait_with(ptr, 9, 0, 3, |_| {}, || Ok(()), || Err("ipc down"))
+        };
+        assert_eq!(res, Err("ipc down"));
+
+        let status = status_cell(0, 0, 0, 1);
+        let mut_ptr = status.get();
+        let res = unsafe {
+            dekker_kick_and_wait_with(
+                mut_ptr as *const PdxStatusPage,
+                9,
+                0,
+                3,
+                |_| {},
+                || Ok(()),
+                || {
+                    (&raw mut (*mut_ptr).lost).write_volatile(2);
+                    Err("PD53 nvk_v3 returned error status")
+                },
+            )
+        };
+        assert_eq!(res, Err("PD53 GPU context lost"));
+    }
+
+    #[test]
+    fn push_pdx_ring_records_handles_capacity_and_u32_wraparound_aliasing() {
+        let r0 = PdxRingRecord {
+            op: PDX_RING_OP_EXEC,
+            flags: 0,
+            w: [0x1_2000_0000, 16, 0, 0, 0, 0, 0],
+        };
+        let r1 = PdxRingRecord {
+            op: PDX_RING_OP_EXEC,
+            flags: 0,
+            w: [0x1_2000_1000, 32, 0, 0, 0, 0, 0],
+        };
+        let r2 = PdxRingRecord {
+            op: PDX_RING_OP_EXEC,
+            flags: 0,
+            w: [0x1_2000_2000, 64, 0, 0, 0, 0, 0],
+        };
+        let seal42 = PdxRingRecord {
+            op: PDX_RING_OP_SEAL,
+            flags: 0,
+            w: [42, 0, 0, 0, 0, 0, 0],
+        };
+        let seal43 = PdxRingRecord {
+            op: PDX_RING_OP_SEAL,
+            flags: 0,
+            w: [43, 0, 0, 0, 0, 0, 0],
+        };
+
+        // Full ring rejection (used == 63) and corrupt head ahead of tail rejection.
+        let full_ring = ring_cell(63);
+        let full_status = status_cell(0, 0, 0, 1);
+        assert_eq!(
+            unsafe {
+                push_pdx_ring_records(
+                    full_ring.get(),
+                    full_status.get() as *const PdxStatusPage,
+                    &[r0],
+                )
+            },
+            Err("PD53 ring full")
+        );
+        assert_eq!(unsafe { (*full_ring.get()).tail }, 63);
+
+        let bad_ring = ring_cell(10);
+        let bad_status = status_cell(0, 0, 11, 1);
+        assert_eq!(
+            unsafe {
+                push_pdx_ring_records(
+                    bad_ring.get(),
+                    bad_status.get() as *const PdxStatusPage,
+                    &[r0],
+                )
+            },
+            Err("PD53 ring full")
+        );
+
+        // Wrap across u32::MAX - 1: indices [0xffff_fffe, 0xffff_ffff, 0] -> slots [2, 3, 0], tail -> 1.
+        let start = u32::MAX - 1;
+        let ring = ring_cell(start);
+        let status = status_cell(0, 0, start, 1);
+        assert_eq!(
+            unsafe {
+                push_pdx_ring_records(
+                    ring.get(),
+                    status.get() as *const PdxStatusPage,
+                    &[r0, r1, seal42],
+                )
+            },
+            Ok(1)
+        );
+        unsafe {
+            let r = &*ring.get();
+            assert_eq!(r.tail, 1);
+            assert_eq!(r.records[2], r0);
+            assert_eq!(r.records[3], r1);
+            assert_eq!(r.records[0], seal42);
+        }
+
+        // While head is still u32::MAX - 1, pushing [1, 2] collides with unconsumed slot 2
+        // (`0xffff_fffe % 63 == 2`) and must fail cleanly without clobbering records or tail.
+        assert_eq!(
+            unsafe {
+                push_pdx_ring_records(
+                    ring.get(),
+                    status.get() as *const PdxStatusPage,
+                    &[r2, seal43],
+                )
+            },
+            Err("PD53 ring full")
+        );
+        unsafe {
+            let r = &*ring.get();
+            assert_eq!(r.tail, 1);
+            assert_eq!(r.records[2], r0);
+            assert_eq!(r.records[3], r1);
+            assert_eq!(r.records[0], seal42);
+        }
+
+        // Once head advances past u32::MAX to 1, [2, 3, 0] are consumed and [1, 2] succeeds.
+        unsafe { (&raw mut (*status.get()).head).write_volatile(1) };
+        assert_eq!(
+            unsafe {
+                push_pdx_ring_records(
+                    ring.get(),
+                    status.get() as *const PdxStatusPage,
+                    &[r2, seal43],
+                )
+            },
+            Ok(3)
+        );
+        unsafe {
+            let r = &*ring.get();
+            assert_eq!(r.tail, 3);
+            assert_eq!(r.records[1], r2);
+            assert_eq!(r.records[2], seal43);
+        }
+
+        // Single batch of >= 5 records at 0xffff_fffc self-clobbers slot 0
+        // (`0xffff_fffc % 63 == 0` and `0 % 63 == 0`) and must be rejected.
+        let wrap_ring = ring_cell(0xffff_fffc);
+        let wrap_status = status_cell(0, 0, 0xffff_fffc, 1);
+        assert_eq!(
+            unsafe {
+                push_pdx_ring_records(
+                    wrap_ring.get(),
+                    wrap_status.get() as *const PdxStatusPage,
+                    &[r0, r0, r0, r0, seal42],
+                )
+            },
+            Err("PD53 ring full")
+        );
+        assert_eq!(unsafe { (*wrap_ring.get()).tail }, 0xffff_fffc);
+
+        // 4-record batch at 0xffff_fffc..=0xffff_ffff touches distinct slots [0, 1, 2, 3].
+        assert_eq!(
+            unsafe {
+                push_pdx_ring_records(
+                    wrap_ring.get(),
+                    wrap_status.get() as *const PdxStatusPage,
+                    &[r0, r0, r0, seal42],
+                )
+            },
+            Ok(0)
+        );
+        // Next record at index 0 aliases unconsumed slot 0 until head advances past 0xffff_fffc.
+        assert_eq!(
+            unsafe {
+                push_pdx_ring_records(
+                    wrap_ring.get(),
+                    wrap_status.get() as *const PdxStatusPage,
+                    &[seal43],
+                )
+            },
+            Err("PD53 ring full")
+        );
+        unsafe { (&raw mut (*wrap_status.get()).head).write_volatile(0xffff_fffd) };
+        assert_eq!(
+            unsafe {
+                push_pdx_ring_records(
+                    wrap_ring.get(),
+                    wrap_status.get() as *const PdxStatusPage,
+                    &[seal43],
+                )
+            },
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn dekker_two_thread_stress_zero_lost_wakeups() {
+        use core::cell::UnsafeCell;
+        use core::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        struct SharedHarness {
+            ring: UnsafeCell<PdxRingPage>,
+            status: UnsafeCell<PdxStatusPage>,
+            dma_payload: UnsafeCell<u64>,
+            kick_lock: Mutex<bool>,
+            kick_cv: Condvar,
+            done_lock: Mutex<u64>,
+            done_cv: Condvar,
+            stop: AtomicBool,
+        }
+        unsafe impl Sync for SharedHarness {}
+
+        let shared = Arc::new(SharedHarness {
+            ring: ring_cell(0),
+            status: status_cell(0, 0, 0, 1),
+            dma_payload: UnsafeCell::new(0),
+            kick_lock: Mutex::new(false),
+            kick_cv: Condvar::new(),
+            done_lock: Mutex::new(0),
+            done_cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+        });
+
+        let consumer_shared = Arc::clone(&shared);
+        let consumer = std::thread::spawn(move || {
+            let ring = consumer_shared.ring.get();
+            let status = consumer_shared.status.get();
+            let mut head = 0u32;
+            let mut idle_spins = 0u32;
+            let mut dekker_aborts = 0u64;
+
+            // Mirror sexgpu-nv `dekker.rs` consumer side: awake=1 -> drain ->
+            // (awake=0; fence(SeqCst); load_tail(SeqCst); if tail != head restore awake=1 else sleep).
+            unsafe {
+                AtomicU32::from_ptr(&raw mut (*status).awake).store(1, Ordering::SeqCst);
+                fence(Ordering::SeqCst);
+            }
+
+            while !consumer_shared.stop.load(Ordering::Acquire) {
+                let tail = unsafe {
+                    AtomicU32::from_ptr(&raw const (*ring).tail as *mut u32).load(Ordering::SeqCst)
+                };
+                if tail != head {
+                    idle_spins = 0;
+                    while head != tail {
+                        let slot = (head as usize) % PDX_RING_RECORDS;
+                        let rec = unsafe { (&raw const (*ring).records[slot]).read_volatile() };
+                        head = head.wrapping_add(1);
+                        if rec.op == PDX_RING_OP_SEAL {
+                            let pt = rec.w[0];
+                            unsafe {
+                                // Write GPU DMA payload before publishing completed point.
+                                consumer_shared
+                                    .dma_payload
+                                    .get()
+                                    .write_volatile(pt.wrapping_mul(7).wrapping_add(3));
+                                fence(Ordering::Release);
+                                (&raw mut (*status).head).write_volatile(head);
+                                (&raw mut (*status).completed).write_volatile(pt);
+                            }
+                            let mut g = consumer_shared.done_lock.lock().unwrap();
+                            *g = pt;
+                            consumer_shared.done_cv.notify_all();
+                        }
+                    }
+                    continue;
+                }
+
+                // Alternate brief awake polling and full Dekker sleep transitions so both
+                // 0-Kick fast paths and Dekker-window races are exercised heavily.
+                idle_spins += 1;
+                if idle_spins < 8 {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                idle_spins = 0;
+
+                unsafe {
+                    AtomicU32::from_ptr(&raw mut (*status).awake).store(0, Ordering::SeqCst);
+                    fence(Ordering::SeqCst);
+                    let recheck_tail =
+                        AtomicU32::from_ptr(&raw const (*ring).tail as *mut u32).load(Ordering::SeqCst);
+                    if recheck_tail != head {
+                        dekker_aborts += 1;
+                        AtomicU32::from_ptr(&raw mut (*status).awake).store(1, Ordering::SeqCst);
+                        fence(Ordering::SeqCst);
+                        continue;
+                    }
+                }
+
+                let mut kicked = consumer_shared.kick_lock.lock().unwrap();
+                while !*kicked && !consumer_shared.stop.load(Ordering::Acquire) {
+                    kicked = consumer_shared.kick_cv.wait(kicked).unwrap();
+                }
+                *kicked = false;
+                drop(kicked);
+
+                unsafe {
+                    AtomicU32::from_ptr(&raw mut (*status).awake).store(1, Ordering::SeqCst);
+                    fence(Ordering::SeqCst);
+                }
+            }
+            dekker_aborts
+        });
+
+        const ITERS: u64 = 10_000;
+        let mut kicks = 0u64;
+        let mut wait_ipcs = 0u64;
+        for pt in 1..=ITERS {
+            let seal = PdxRingRecord {
+                op: PDX_RING_OP_SEAL,
+                flags: 0,
+                w: [pt, 0, 0, 0, 0, 0, 0],
+            };
+            unsafe {
+                push_pdx_ring_records(
+                    shared.ring.get(),
+                    shared.status.get() as *const PdxStatusPage,
+                    &[seal],
+                )
+                .expect("single-in-flight push fits");
+            }
+            let res = unsafe {
+                dekker_kick_and_wait_with(
+                    shared.status.get() as *const PdxStatusPage,
+                    pt,
+                    FAST_SPIN_ITERS,
+                    1_000,
+                    |_| core::hint::spin_loop(),
+                    || {
+                        kicks += 1;
+                        let mut k = shared.kick_lock.lock().unwrap();
+                        *k = true;
+                        shared.kick_cv.notify_one();
+                        Ok(())
+                    },
+                    || {
+                        wait_ipcs += 1;
+                        let mut g = shared.done_lock.lock().unwrap();
+                        if *g >= pt {
+                            return Ok(PDX_WAIT_DONE);
+                        }
+                        let (guard, _) = shared
+                            .done_cv
+                            .wait_timeout(g, Duration::from_millis(2))
+                            .unwrap();
+                        g = guard;
+                        if *g >= pt {
+                            Ok(PDX_WAIT_DONE)
+                        } else {
+                            Ok(PDX_WAIT_AGAIN)
+                        }
+                    },
+                )
+            };
+            assert_eq!(res, Ok(()), "lost wakeup or timeout at point {pt}");
+            // Verify Acquire fence made consumer's prior DMA payload visible.
+            let observed = unsafe { shared.dma_payload.get().read_volatile() };
+            assert_eq!(observed, pt.wrapping_mul(7).wrapping_add(3));
+        }
+
+        shared.stop.store(true, Ordering::Release);
+        {
+            let mut k = shared.kick_lock.lock().unwrap();
+            *k = true;
+            shared.kick_cv.notify_all();
+        }
+        let _dekker_aborts = consumer.join().unwrap();
+        // Verify fast paths actually executed (0-Kick coalescing and/or fast-spin zero-WaitPoint).
+        assert!(
+            kicks < ITERS,
+            "expected Dekker awake==1 to skip kicks (kicks={kicks}, iters={ITERS})"
+        );
+        assert!(
+            wait_ipcs < ITERS,
+            "expected fast spin to eliminate WaitPoint IPCs (waits={wait_ipcs}, iters={ITERS})"
+        );
+    }
+
+    #[test]
+    fn reopening_lost_channel_resets_seal_point_to_one() {
+        struct ReopenBridge {
+            info: SatinDeviceInfo,
+            ring: Box<PdxRingPage>,
+            status: Box<PdxStatusPage>,
+            opens: u32,
+            last_sealed: u64,
+            sealed_history: Vec<(u32, u64)>,
+        }
+
+        impl PdxComputeBridge for ReopenBridge {
+            fn probe_identity(&self) -> Option<SatinDeviceInfo> {
+                Some(self.info.clone())
+            }
+            fn open_channel(&mut self) -> Result<PdxChannel, &'static str> {
+                self.opens += 1;
+                *self.ring = PdxRingPage::default();
+                *self.status = PdxStatusPage {
+                    magic: 0x334b_564e,
+                    version: 3,
+                    epoch: u64::from(self.opens),
+                    context: u64::from(self.opens),
+                    head: 0,
+                    awake: 1,
+                    completed: 0,
+                    lost: 0,
+                    reserved: 1,
+                    release_va: 0,
+                };
+                self.last_sealed = 0;
+                Ok(PdxChannel {
+                    epoch: u64::from(self.opens),
+                    context: u64::from(self.opens),
+                    ring_ptr: (&mut *self.ring) as *mut PdxRingPage,
+                    status_ptr: (&*self.status) as *const PdxStatusPage,
+                })
+            }
+            fn pin_host_pages(&mut self, _epoch: u64, _ptr: *mut u8, _pages: u64) -> Result<u64, &'static str> {
+                Ok(1)
+            }
+            fn unpin_host_pages(&mut self, _epoch: u64, _object: u64) {}
+            fn kick_and_wait(&mut self, _channel: &PdxChannel, point: u64) -> Result<(), &'static str> {
+                while self.status.head != self.ring.tail {
+                    let slot = (self.status.head as usize) % PDX_RING_RECORDS;
+                    let rec = self.ring.records[slot];
+                    if rec.op == PDX_RING_OP_SEAL {
+                        assert_eq!(
+                            rec.w[0],
+                            self.last_sealed + 1,
+                            "fresh nvk_v3 context must restart OP_SEAL at 1"
+                        );
+                        self.last_sealed = rec.w[0];
+                        self.status.completed = rec.w[0];
+                        self.sealed_history.push((self.opens, rec.w[0]));
+                    }
+                    self.status.head = self.status.head.wrapping_add(1);
+                }
+                assert!(self.status.completed >= point);
+                Ok(())
+            }
+            fn close_channel(&mut self, _channel: &PdxChannel) {}
+        }
+
+        let bridge = ReopenBridge {
+            info: SatinDeviceInfo {
+                arch: "Sim".into(),
+                vendor_id: 0x10de,
+                device_id: 0x2204,
+                chipset: 0x172,
+                service_epoch: 1,
+                max_storage_buffer_bytes: 1 << 20,
+                workgroup_size: [8, 8, 1],
+            },
+            ring: Box::new(PdxRingPage::default()),
+            status: Box::new(PdxStatusPage::default()),
+            opens: 0,
+            last_sealed: 0,
+            sealed_history: Vec::new(),
+        };
+        let mut transport = SexosPdxTransport::with_bridge_probe(bridge).unwrap();
+        let mut arena = PageAlignedArena::new(4096);
+        assert_eq!(transport.submit_arena(&mut arena, 0, 16), Ok(()));
+        assert_eq!(transport.bridge().opens, 1);
+        assert_eq!(transport.bridge().sealed_history, vec![(1, 1), (1, 2)]);
+
+        // Simulate context fault on channel 1 -> next submit must reopen channel 2 and seal point 1.
+        transport.bridge.status.lost = 2;
+        assert_eq!(transport.submit_arena(&mut arena, 0, 16), Ok(()));
+        assert_eq!(transport.bridge().opens, 2);
+        assert_eq!(
+            transport.bridge().sealed_history,
+            vec![(1, 1), (1, 2), (2, 1), (2, 2)]
+        );
     }
 }
