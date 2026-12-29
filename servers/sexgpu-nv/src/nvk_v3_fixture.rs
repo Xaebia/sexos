@@ -868,9 +868,17 @@ impl<'a> Service<'a> {
                 break;
             }
             let alive = !self.dead && self.queues.lost(c.slot).unwrap_or(1) == 0;
+            // SAFETY: ring_page and status_page derive non-null aligned pointers
+            // into this service's owned arena pages for active slot `self.page_base + k`.
+            let (ring_tail, status_awake) = unsafe {
+                (
+                    addr_of!((*ring_page(self.page_base + k)).tail),
+                    addr_of_mut!((*status_page(self.page_base + k)).awake),
+                )
+            };
             out[used] = dekker::DekkerSlot {
-                ring_tail: addr_of!((*ring_page(self.page_base + k)).tail),
-                status_awake: addr_of_mut!((*status_page(self.page_base + k)).awake),
+                ring_tail,
+                status_awake,
                 expected_tail: self.expected_tail(k, c.slot),
                 alive,
             };
