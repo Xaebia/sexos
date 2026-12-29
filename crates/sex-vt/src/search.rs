@@ -626,8 +626,8 @@ mod swar_tests {
             assert_eq!(got_ci, naive_ci(&all, &lo), "ci byte {b:#x}");
         }
         // Lengths spanning 0..40 tails, overlaps, ASCII alpha borders, and adversarial KMP.
-        let rep = format!("{}b", "a".repeat(20_000));
-        let pat = format!("{}b", "a".repeat(512));
+        let rep = alloc::format!("{}b", "a".repeat(20_000));
+        let pat = alloc::format!("{}b", "a".repeat(512));
         for n in ["x", "xy", "aa", "aaa", "abab", "AZaz@[`{", "needle", pat.as_str()] {
             let nb = n.as_bytes();
             let nl: Vec<u8> = nb.iter().map(|b| b.to_ascii_lowercase()).collect();
