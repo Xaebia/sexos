@@ -155,22 +155,56 @@ impl BidiRun {
     /// and omitting UAX #9 X9 directional formatting characters.
     pub fn visual_chars(&self, input: &str) -> Vec<char> {
         let s = self.slice(input);
-        let iter = s.chars().filter(|&ch| !classify_char(ch).is_x9_removed());
-        if self.is_rtl() {
-            iter.collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .map(|ch| mirror_bracket(ch).unwrap_or(ch))
-                .collect()
-        } else {
-            iter.collect()
+        if !self.is_rtl() && is_printable_ascii_swar(s.as_bytes()) {
+            return s.bytes().map(|b| b as char).collect();
         }
+        let mut chars: Vec<char> = s
+            .chars()
+            .filter(|&ch| !classify_char(ch).is_x9_removed())
+            .collect();
+        if self.is_rtl() {
+            chars.reverse();
+            for ch in &mut chars {
+                if let Some(m) = mirror_bracket(*ch) {
+                    *ch = m;
+                }
+            }
+        }
+        chars
     }
 }
+
+const fn classify_ascii_byte(b: u8) -> BidiClass {
+    match b {
+        0x00..=0x08 | 0x0E..=0x1B | 0x7F => BidiClass::BN,
+        0x09 | 0x0B | 0x1F => BidiClass::S,
+        0x0A | 0x0D | 0x1C..=0x1E => BidiClass::B,
+        0x0C | 0x20 => BidiClass::WS,
+        0x23 | 0x24 | 0x25 => BidiClass::ET,
+        0x2B | 0x2D => BidiClass::ES,
+        0x2C | 0x2E | 0x2F | 0x3A => BidiClass::CS,
+        0x30..=0x39 => BidiClass::EN,
+        0x41..=0x5A | 0x61..=0x7A => BidiClass::L,
+        _ => BidiClass::ON,
+    }
+}
+
+const ASCII_BIDI_CLASS: [BidiClass; 128] = {
+    let mut table = [BidiClass::ON; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        table[i] = classify_ascii_byte(i as u8);
+        i += 1;
+    }
+    table
+};
 
 /// Classifies a Unicode scalar into its UAX #9 [`BidiClass`].
 pub const fn classify_char(ch: char) -> BidiClass {
     let cp = ch as u32;
+    if cp < 128 {
+        return ASCII_BIDI_CLASS[cp as usize];
+    }
     match cp {
         // Explicit directional embeddings & overrides (UAX #9 X2-X5, X7)
         0x202A => BidiClass::LRE,
@@ -374,25 +408,198 @@ struct StatusEntry {
     is_isolate: bool,
 }
 
+/// Returns `true` iff every byte in `w` is printable ASCII (`0x20..=0x7E`),
+/// using a borrowless 8-byte SWAR check (zero `unsafe`, zero lane carries).
+#[inline]
+const fn swar_all_printable_ascii(w: u64) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO_MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const ONE: u64 = 0x0101_0101_0101_0101;
+    const LO_ADD: u64 = 0x6060_6060_6060_6060;
+    // Mask bit 7 so no byte lane can carry into the next lane on addition:
+    // - `w & HI`: rejects any byte >= 0x80
+    // - `(m + ONE) & HI`: rejects `m == 0x7F` (DEL)
+    // - `!(m + LO_ADD) & HI`: rejects `m < 0x20` (C0 controls)
+    let m = w & LO_MASK;
+    ((w | (m + ONE) | !(m + LO_ADD)) & HI) == 0
+}
+
+/// Returns `true` iff every byte in `bytes` is printable ASCII (`0x20..=0x7E`).
+#[inline]
+fn is_printable_ascii_swar(bytes: &[u8]) -> bool {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        if !swar_all_printable_ascii(w) {
+            return false;
+        }
+    }
+    for &b in chunks.remainder() {
+        if !(0x20..=0x7E).contains(&b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` if a non-ASCII scalar `ch` is guaranteed UAX #9 level-0 safe under
+/// `BaseDirection::Ltr` or `BaseDirection::Auto`: not `R`, `AL`, `AN`, `BN`, `S`, `B`,
+/// or any explicit embedding/override/isolate formatting character.
+#[inline]
+const fn is_fast_ltr_non_ascii(ch: char) -> bool {
+    let cp = ch as u32;
+    // Reject C1 controls (0x80..=0x9F: BN/B) and soft hyphen (0xAD: BN).
+    if cp < 0x00A0 || cp == 0x00AD {
+        return false;
+    }
+    // Latin-1..Armenian (0x00A0..=0x058F excluding 0x00AD): all L/EN/ET/CS/NSM/ON.
+    if cp < 0x0590 {
+        return true;
+    }
+    // Hebrew, Arabic, Syriac, Thaana, NKo, etc. (R, AL, AN).
+    if cp <= 0x08FF {
+        return false;
+    }
+    // Indic, Thai, Georgian, Latin/Greek Ext, General Punctuation before 0x200B.
+    if cp < 0x200B {
+        return true;
+    }
+    // 0x200B..=0x206F contains BN (200B..=200D, 2060..=2065), RLM (200F),
+    // B (2029), LRE..RLO (202A..=202E), LRI..PDI (2066..=2069).
+    if cp <= 0x206F {
+        return cp == 0x200E || (cp >= 0x2010 && cp <= 0x2028) || (cp >= 0x202F && cp <= 0x205F);
+    }
+    // Currency, arrows, math, CJK, Kana, Hangul before Hebrew Presentation Forms.
+    if cp < 0xFB1D {
+        return true;
+    }
+    // Hebrew/Arabic Presentation Forms (R, AL) and BOM (0xFEFF: BN).
+    if cp <= 0xFDFF || (cp >= 0xFE70 && cp <= 0xFEFF) {
+        return false;
+    }
+    // SMP RTL blocks (0x10800..=0x10BFF) and Arabic Mathematical Alphabetic Symbols (AL).
+    if (cp >= 0x10800 && cp <= 0x10BFF) || (cp >= 0x1EE00 && cp <= 0x1EEFF) {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` iff `text` contains only characters provably resolving to a single
+/// level-0 LTR run under `BaseDirection::Ltr` or `BaseDirection::Auto`:
+/// no RTL (`R`/`AL`), no Arabic numbers (`AN`), no explicit embeddings/overrides/isolates,
+/// and no `BN`/`S`/`B` control characters.
+#[inline]
+fn is_fast_ltr_str(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        if !swar_all_printable_ascii(w) {
+            break;
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (0x20..=0x7E).contains(&b) {
+            i += 1;
+            while i + 8 <= bytes.len() {
+                let w = u64::from_ne_bytes([
+                    bytes[i],
+                    bytes[i + 1],
+                    bytes[i + 2],
+                    bytes[i + 3],
+                    bytes[i + 4],
+                    bytes[i + 5],
+                    bytes[i + 6],
+                    bytes[i + 7],
+                ]);
+                if !swar_all_printable_ascii(w) {
+                    break;
+                }
+                i += 8;
+            }
+        } else if b < 0x80 {
+            // Control character (< 0x20) or DEL (0x7F): fall back to full UAX #9.
+            return false;
+        } else {
+            let Some(ch) = text[i..].chars().next() else {
+                return false;
+            };
+            if !is_fast_ltr_non_ascii(ch) {
+                return false;
+            }
+            i += ch.len_utf8();
+        }
+    }
+    true
+}
+
 /// Computes the paragraph base embedding level (`0` for LTR, `1` for RTL) per P2/P3.
 pub fn resolve_base_level(text: &str, base_dir: BaseDirection) -> u8 {
     match base_dir {
         BaseDirection::Ltr => 0,
         BaseDirection::Rtl => 1,
-        BaseDirection::Auto => {
-            let classes: Vec<BidiClass> = text.chars().map(classify_char).collect();
-            first_strong_level(&classes, 0, classes.len())
-        }
+        BaseDirection::Auto => first_strong_level_str(text),
     }
 }
 
-/// Scans `classes[start..end]` skipping over isolate spans (`LRI`/`RLI`/`FSI`..`PDI`)
+/// Streaming zero-allocation P2/P3 scan over `text`, skipping isolate spans.
+fn first_strong_level_str(text: &str) -> u8 {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut isolate_depth: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if isolate_depth == 0 && b.is_ascii_alphabetic() {
+                return 0;
+            }
+            i += 1;
+        } else {
+            let Some(ch) = text[i..].chars().next() else {
+                break;
+            };
+            let cls = classify_char(ch);
+            if cls.is_isolate_initiator() {
+                isolate_depth += 1;
+            } else if cls == BidiClass::PDI {
+                if isolate_depth > 0 {
+                    isolate_depth -= 1;
+                } else {
+                    break;
+                }
+            } else if isolate_depth == 0 {
+                match cls {
+                    BidiClass::L => return 0,
+                    BidiClass::R | BidiClass::AL => return 1,
+                    _ => {}
+                }
+            }
+            i += ch.len_utf8();
+        }
+    }
+    0
+}
+
+/// Scans `items[start..end]` skipping over isolate spans (`LRI`/`RLI`/`FSI`..`PDI`)
 /// and returns `1` if the first strong character is `R`/`AL`, otherwise `0`.
-fn first_strong_level(classes: &[BidiClass], start: usize, end: usize) -> u8 {
+fn first_strong_level_items(items: &[CharInfo], start: usize, end: usize) -> u8 {
     let mut isolate_depth: usize = 0;
     let mut i = start;
     while i < end {
-        let cls = classes[i];
+        let cls = items[i].orig_class;
         if cls.is_isolate_initiator() {
             isolate_depth += 1;
         } else if cls == BidiClass::PDI {
@@ -412,6 +619,36 @@ fn first_strong_level(classes: &[BidiClass], start: usize, end: usize) -> u8 {
         i += 1;
     }
     0
+}
+
+/// Abstraction over an isolating run sequence's character index mapping.
+trait SeqMap {
+    fn len(&self) -> usize;
+    fn idx(&self, pos: usize) -> usize;
+}
+
+impl SeqMap for Range<usize> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.end - self.start
+    }
+
+    #[inline]
+    fn idx(&self, pos: usize) -> usize {
+        self.start + pos
+    }
+}
+
+impl SeqMap for &[usize] {
+    #[inline]
+    fn len(&self) -> usize {
+        <[usize]>::len(self)
+    }
+
+    #[inline]
+    fn idx(&self, pos: usize) -> usize {
+        self[pos]
+    }
 }
 
 #[inline]
@@ -440,35 +677,91 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
         return Vec::new();
     }
 
-    let mut items: Vec<CharInfo> = text
-        .char_indices()
-        .map(|(idx, ch)| {
-            let cls = classify_char(ch);
-            CharInfo {
-                ch,
-                byte_start: idx,
-                byte_end: idx + ch.len_utf8(),
-                orig_class: cls,
-                class: cls,
-                level: 0,
-            }
-        })
-        .collect();
+    // Fast path: under Ltr or Auto base direction, printable ASCII and non-RTL UTF-8
+    // without explicit formatting/control characters always resolve to a single level-0 run.
+    if base_dir != BaseDirection::Rtl && is_fast_ltr_str(text) {
+        return vec![BidiRun {
+            byte_range: 0..text.len(),
+            level: 0,
+        }];
+    }
 
-    let classes_snapshot: Vec<BidiClass> = items.iter().map(|it| it.orig_class).collect();
+    let mut has_explicit = false;
+    let mut items: Vec<CharInfo> = Vec::with_capacity(text.len());
+    for (idx, ch) in text.char_indices() {
+        let cls = classify_char(ch);
+        if cls.is_x9_removed() || cls.is_isolate_initiator() || cls == BidiClass::PDI {
+            has_explicit = true;
+        }
+        items.push(CharInfo {
+            ch,
+            byte_start: idx,
+            byte_end: idx + ch.len_utf8(),
+            orig_class: cls,
+            class: cls,
+            level: 0,
+        });
+    }
+
     let base_level = match base_dir {
         BaseDirection::Ltr => 0,
         BaseDirection::Rtl => 1,
-        BaseDirection::Auto => first_strong_level(&classes_snapshot, 0, classes_snapshot.len()),
+        BaseDirection::Auto => first_strong_level_items(&items, 0, items.len()),
     };
 
+    if !has_explicit {
+        // Fast plain-bidi path: no explicit embeddings, overrides, isolates, or BN characters.
+        // Every character starts at `base_level` in a single isolating run sequence `0..items.len()`.
+        for item in &mut items {
+            item.level = base_level;
+        }
+        let seq = 0..items.len();
+        let border = dir_for_level(base_level);
+        resolve_weak_types(&mut items, seq.clone(), border);
+        resolve_paired_brackets(&mut items, seq.clone(), base_level, border);
+        resolve_neutral_types(&mut items, seq.clone(), base_level, border, border);
+        resolve_implicit_levels(&mut items, seq, base_level);
+
+        // L1: Reset S/B and any WS preceding S/B or end of paragraph to base_level.
+        let mut reset_run = true;
+        for item in items.iter_mut().rev() {
+            let cls = item.orig_class;
+            if matches!(cls, BidiClass::S | BidiClass::B) {
+                item.level = base_level;
+                reset_run = true;
+            } else if reset_run && cls == BidiClass::WS {
+                item.level = base_level;
+            } else {
+                reset_run = false;
+            }
+        }
+
+        let mut runs: Vec<BidiRun> = Vec::new();
+        let mut cur_start = 0usize;
+        for i in 1..items.len() {
+            if items[i].level != items[cur_start].level {
+                runs.push(BidiRun {
+                    byte_range: items[cur_start].byte_start..items[i - 1].byte_end,
+                    level: items[cur_start].level,
+                });
+                cur_start = i;
+            }
+        }
+        runs.push(BidiRun {
+            byte_range: items[cur_start].byte_start..items[items.len() - 1].byte_end,
+            level: items[cur_start].level,
+        });
+        reorder_runs_l2(&mut runs);
+        return runs;
+    }
+
     // X1–X8: Resolve explicit embedding, override, and isolate levels.
-    let mut stack: Vec<StatusEntry> = Vec::with_capacity(16);
-    stack.push(StatusEntry {
+    let mut stack = [StatusEntry {
         level: base_level,
         override_dir: None,
         is_isolate: false,
-    });
+    }; MAX_BIDI_DEPTH as usize + 2];
+    let mut stack_len: usize = 1;
     let mut overflow_isolate_count: usize = 0;
     let mut overflow_embedding_count: usize = 0;
     let mut valid_isolate_count: usize = 0;
@@ -488,7 +781,7 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
                     BidiClass::RLO => Some(BidiClass::R),
                     _ => None,
                 };
-                let current_level = stack.last().map_or(base_level, |e| e.level);
+                let current_level = stack[stack_len - 1].level;
                 let next_level = if is_rtl {
                     least_greater_odd(current_level)
                 } else {
@@ -498,11 +791,12 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
                     && overflow_isolate_count == 0
                     && overflow_embedding_count == 0
                 {
-                    stack.push(StatusEntry {
+                    stack[stack_len] = StatusEntry {
                         level: next_level,
                         override_dir: ovr,
                         is_isolate: false,
-                    });
+                    };
+                    stack_len += 1;
                 } else if overflow_isolate_count == 0 {
                     overflow_embedding_count += 1;
                 }
@@ -512,14 +806,14 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
                 if overflow_isolate_count == 0 {
                     if overflow_embedding_count > 0 {
                         overflow_embedding_count -= 1;
-                    } else if stack.len() >= 2 && !stack.last().is_some_and(|e| e.is_isolate) {
-                        stack.pop();
+                    } else if stack_len >= 2 && !stack[stack_len - 1].is_isolate {
+                        stack_len -= 1;
                     }
                 }
-                items[i].level = stack.last().map_or(base_level, |e| e.level);
+                items[i].level = stack[stack_len - 1].level;
             }
             BidiClass::LRI | BidiClass::RLI | BidiClass::FSI => {
-                let top = *stack.last().unwrap();
+                let top = stack[stack_len - 1];
                 items[i].level = top.level;
                 if let Some(d) = top.override_dir {
                     items[i].class = d;
@@ -528,7 +822,7 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
                 let want_rtl = match cls {
                     BidiClass::LRI => false,
                     BidiClass::RLI => true,
-                    BidiClass::FSI => first_strong_level(&classes_snapshot, i + 1, items.len()) == 1,
+                    BidiClass::FSI => first_strong_level_items(&items, i + 1, items.len()) == 1,
                     _ => false,
                 };
                 let next_level = if want_rtl {
@@ -542,11 +836,12 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
                     && overflow_embedding_count == 0
                 {
                     valid_isolate_count += 1;
-                    stack.push(StatusEntry {
+                    stack[stack_len] = StatusEntry {
                         level: next_level,
                         override_dir: None,
                         is_isolate: true,
-                    });
+                    };
+                    stack_len += 1;
                     isolate_open_stack.push(i);
                 } else {
                     overflow_isolate_count += 1;
@@ -557,8 +852,9 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
                     overflow_isolate_count -= 1;
                 } else if valid_isolate_count > 0 {
                     overflow_embedding_count = 0;
-                    while let Some(top) = stack.pop() {
-                        if top.is_isolate {
+                    while stack_len > 0 {
+                        stack_len -= 1;
+                        if stack[stack_len].is_isolate {
                             break;
                         }
                     }
@@ -568,17 +864,17 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
                         matching_initiator[i] = Some(open_idx);
                     }
                 }
-                let top = *stack.last().unwrap();
+                let top = stack[stack_len - 1];
                 items[i].level = top.level;
                 if let Some(d) = top.override_dir {
                     items[i].class = d;
                 }
             }
             BidiClass::BN => {
-                items[i].level = stack.last().map_or(base_level, |e| e.level);
+                items[i].level = stack[stack_len - 1].level;
             }
             _ => {
-                let top = *stack.last().unwrap();
+                let top = stack[stack_len - 1];
                 items[i].level = top.level;
                 if let Some(d) = top.override_dir {
                     items[i].class = d;
@@ -686,10 +982,10 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
         let sos = dir_for_level(prev_level.max(seq_level));
         let eos = dir_for_level(next_level.max(seq_level));
 
-        resolve_weak_types(&mut items, &seq_indices, sos);
-        resolve_paired_brackets(&mut items, &seq_indices, seq_level, sos);
-        resolve_neutral_types(&mut items, &seq_indices, seq_level, sos, eos);
-        resolve_implicit_levels(&mut items, &seq_indices, seq_level);
+        resolve_weak_types(&mut items, seq_indices.as_slice(), sos);
+        resolve_paired_brackets(&mut items, seq_indices.as_slice(), seq_level, sos);
+        resolve_neutral_types(&mut items, seq_indices.as_slice(), seq_level, sos, eos);
+        resolve_implicit_levels(&mut items, seq_indices.as_slice(), seq_level);
     }
 
     // L1: Reset S/B and any WS/isolate formatting chars preceding S/B or end of paragraph to base_level.
@@ -729,7 +1025,12 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
         level: items[active[cur_start]].level,
     });
 
-    // L2: Reverse contiguous sequences of runs at levels from max_level down to min_odd_level.
+    reorder_runs_l2(&mut runs);
+    runs
+}
+
+/// UAX #9 L2: Reverse contiguous sequences of runs from `max_level` down to `min_odd_level`.
+fn reorder_runs_l2(runs: &mut [BidiRun]) {
     let max_level = runs.iter().map(|r| r.level).max().unwrap_or(0);
     let min_odd_level = runs
         .iter()
@@ -758,14 +1059,18 @@ pub fn resolve_bidi_runs(text: &str, base_dir: BaseDirection) -> Vec<BidiRun> {
             lvl -= 1;
         }
     }
-
-    runs
 }
 
 /// Convenience helper that resolves `text` into visually-ordered runs and
 /// renders the visual left-to-right string (with RTL characters reversed and
 /// paired brackets mirrored).
 pub fn visual_reorder_text(text: &str, base_dir: BaseDirection) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    if base_dir != BaseDirection::Rtl && is_fast_ltr_str(text) {
+        return String::from(text);
+    }
     let runs = resolve_bidi_runs(text, base_dir);
     let mut out = String::with_capacity(text.len());
     for run in &runs {
@@ -786,6 +1091,20 @@ pub fn shape_and_reorder_bidi(text: &str, base_dir: BaseDirection) -> String {
 /// Returns the logical UTF-8 byte range in `text` for each visually-ordered character
 /// left to right across the resolved [`BidiRun`]s (excluding X9 formatting controls).
 pub fn visual_byte_ranges(text: &str, base_dir: BaseDirection) -> Vec<Range<usize>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if base_dir != BaseDirection::Rtl {
+        if is_printable_ascii_swar(text.as_bytes()) {
+            return (0..text.len()).map(|i| i..(i + 1)).collect();
+        }
+        if is_fast_ltr_str(text) {
+            return text
+                .char_indices()
+                .map(|(off, ch)| off..(off + ch.len_utf8()))
+                .collect();
+        }
+    }
     let runs = resolve_bidi_runs(text, base_dir);
     let mut out = Vec::new();
     for run in &runs {
@@ -817,6 +1136,14 @@ pub fn logical_to_visual_cursor(text: &str, base_dir: BaseDirection, logical_byt
     let mut byte = logical_byte.min(text.len());
     while byte > 0 && !text.is_char_boundary(byte) {
         byte -= 1;
+    }
+    if base_dir != BaseDirection::Rtl {
+        if is_printable_ascii_swar(text.as_bytes()) {
+            return byte;
+        }
+        if is_fast_ltr_str(text) {
+            return text[..byte].chars().count();
+        }
     }
     let runs = resolve_bidi_runs(text, base_dir);
     if runs.is_empty() {
@@ -852,6 +1179,17 @@ pub fn logical_to_visual_cursor(text: &str, base_dir: BaseDirection, logical_byt
 pub fn visual_to_logical_cursor(text: &str, base_dir: BaseDirection, visual_char_pos: usize) -> usize {
     if text.is_empty() {
         return 0;
+    }
+    if base_dir != BaseDirection::Rtl {
+        if is_printable_ascii_swar(text.as_bytes()) {
+            return visual_char_pos.min(text.len());
+        }
+        if is_fast_ltr_str(text) {
+            return text
+                .char_indices()
+                .nth(visual_char_pos)
+                .map_or(text.len(), |(o, _)| o);
+        }
     }
     let runs = resolve_bidi_runs(text, base_dir);
     if runs.is_empty() {
@@ -923,10 +1261,13 @@ pub fn logical_to_visual_shaped_cursor(
 }
 
 /// UAX #9 W1–W7: Weak type resolution on an isolating run sequence.
-fn resolve_weak_types(items: &mut [CharInfo], seq: &[usize], sos: BidiClass) {
+fn resolve_weak_types<S: SeqMap>(items: &mut [CharInfo], seq: S, sos: BidiClass) {
+    let n = seq.len();
+
     // W1: NSM takes the type of the preceding char (or ON if isolate initiator/PDI, or sos at start).
     let mut prev_w1 = sos;
-    for &idx in seq {
+    for pos in 0..n {
+        let idx = seq.idx(pos);
         let cls = items[idx].class;
         if cls == BidiClass::NSM {
             let resolved = if prev_w1.is_isolate_initiator() || prev_w1 == BidiClass::PDI {
@@ -944,7 +1285,8 @@ fn resolve_weak_types(items: &mut [CharInfo], seq: &[usize], sos: BidiClass) {
     // W2: Search backward from each EN until the first strong type (L, R, AL, or sos).
     // If AL is found, change EN to AN.
     let mut last_strong = sos;
-    for &idx in seq {
+    for pos in 0..n {
+        let idx = seq.idx(pos);
         match items[idx].class {
             BidiClass::L | BidiClass::R | BidiClass::AL => {
                 last_strong = items[idx].class;
@@ -959,26 +1301,27 @@ fn resolve_weak_types(items: &mut [CharInfo], seq: &[usize], sos: BidiClass) {
     }
 
     // W3: Change all ALs to R.
-    for &idx in seq {
+    for pos in 0..n {
+        let idx = seq.idx(pos);
         if items[idx].class == BidiClass::AL {
             items[idx].class = BidiClass::R;
         }
     }
 
     // W4: Single ES between two EN -> EN; single CS between two EN or two AN -> EN/AN.
-    for pos in 1..seq.len().saturating_sub(1) {
-        let prev = items[seq[pos - 1]].class;
-        let curr = items[seq[pos]].class;
-        let next = items[seq[pos + 1]].class;
+    for pos in 1..n.saturating_sub(1) {
+        let prev = items[seq.idx(pos - 1)].class;
+        let curr = items[seq.idx(pos)].class;
+        let next = items[seq.idx(pos + 1)].class;
         match curr {
             BidiClass::ES if prev == BidiClass::EN && next == BidiClass::EN => {
-                items[seq[pos]].class = BidiClass::EN;
+                items[seq.idx(pos)].class = BidiClass::EN;
             }
             BidiClass::CS if prev == BidiClass::EN && next == BidiClass::EN => {
-                items[seq[pos]].class = BidiClass::EN;
+                items[seq.idx(pos)].class = BidiClass::EN;
             }
             BidiClass::CS if prev == BidiClass::AN && next == BidiClass::AN => {
-                items[seq[pos]].class = BidiClass::AN;
+                items[seq.idx(pos)].class = BidiClass::AN;
             }
             _ => {}
         }
@@ -986,17 +1329,17 @@ fn resolve_weak_types(items: &mut [CharInfo], seq: &[usize], sos: BidiClass) {
 
     // W5: Sequence of ET adjacent to EN changes to all EN.
     let mut pos = 0;
-    while pos < seq.len() {
-        if items[seq[pos]].class == BidiClass::ET {
+    while pos < n {
+        if items[seq.idx(pos)].class == BidiClass::ET {
             let start = pos;
-            while pos < seq.len() && items[seq[pos]].class == BidiClass::ET {
+            while pos < n && items[seq.idx(pos)].class == BidiClass::ET {
                 pos += 1;
             }
-            let prev_is_en = start > 0 && items[seq[start - 1]].class == BidiClass::EN;
-            let next_is_en = pos < seq.len() && items[seq[pos]].class == BidiClass::EN;
+            let prev_is_en = start > 0 && items[seq.idx(start - 1)].class == BidiClass::EN;
+            let next_is_en = pos < n && items[seq.idx(pos)].class == BidiClass::EN;
             if prev_is_en || next_is_en {
-                for &idx in &seq[start..pos] {
-                    items[idx].class = BidiClass::EN;
+                for p in start..pos {
+                    items[seq.idx(p)].class = BidiClass::EN;
                 }
             }
         } else {
@@ -1005,7 +1348,8 @@ fn resolve_weak_types(items: &mut [CharInfo], seq: &[usize], sos: BidiClass) {
     }
 
     // W6: Remaining ES, ET, CS become ON.
-    for &idx in seq {
+    for pos in 0..n {
+        let idx = seq.idx(pos);
         if matches!(items[idx].class, BidiClass::ES | BidiClass::ET | BidiClass::CS) {
             items[idx].class = BidiClass::ON;
         }
@@ -1014,7 +1358,8 @@ fn resolve_weak_types(items: &mut [CharInfo], seq: &[usize], sos: BidiClass) {
     // W7: Search backward from each EN until the first strong type (L, R, or sos).
     // If L is found, change EN to L.
     let mut last_strong = sos;
-    for &idx in seq {
+    for pos in 0..n {
+        let idx = seq.idx(pos);
         match items[idx].class {
             BidiClass::L | BidiClass::R => {
                 last_strong = items[idx].class;
@@ -1039,30 +1384,57 @@ const fn effective_strong_dir(cls: BidiClass) -> Option<BidiClass> {
     }
 }
 
-/// UAX #9 N0 (BD16): Paired-bracket resolution.
-fn resolve_paired_brackets(items: &mut [CharInfo], seq: &[usize], seq_level: u8, sos: BidiClass) {
-    let mut stack: Vec<(usize, char)> = Vec::new();
+/// UAX #9 N0 (BD16): O(N) paired-bracket resolution.
+///
+/// Uses a stack-allocated 63-entry BD16 stack, precomputed strong-direction prefix sums
+/// for O(1) interior checks (sound because laminar bracket pairs sorted by ascending
+/// `open_pos` never mutate any character strictly inside a subsequent pair), and a
+/// monotonic `prev_strong` cursor for O(1)-amortized preceding context lookup.
+fn resolve_paired_brackets<S: SeqMap>(
+    items: &mut [CharInfo],
+    seq: S,
+    seq_level: u8,
+    sos: BidiClass,
+) {
+    let n = seq.len();
+    let mut stack = [(0usize, '\0'); MAX_BRACKET_STACK];
+    let mut stack_len = 0usize;
     let mut pairs: Vec<(usize, usize)> = Vec::new();
 
-    for (pos, &idx) in seq.iter().enumerate() {
+    for pos in 0..n {
+        let idx = seq.idx(pos);
         if items[idx].class != BidiClass::ON {
             continue;
         }
         let ch = canonical_bracket(items[idx].ch);
         if let Some(expected_close) = opening_to_closing(ch) {
-            if stack.len() >= MAX_BRACKET_STACK {
+            if stack_len >= MAX_BRACKET_STACK {
                 // Per BD16, stop scanning if the bracket stack overflows.
                 break;
             }
-            stack.push((pos, expected_close));
+            stack[stack_len] = (pos, expected_close);
+            stack_len += 1;
         } else if is_closing_bracket(ch) {
             // Search stack from top for matching opening bracket.
-            if let Some(found) = stack.iter().rposition(|&(_, close)| close == ch) {
+            let mut found = None;
+            let mut s = stack_len;
+            while s > 0 {
+                s -= 1;
+                if stack[s].1 == ch {
+                    found = Some(s);
+                    break;
+                }
+            }
+            if let Some(found) = found {
                 let (open_pos, _) = stack[found];
                 pairs.push((open_pos, pos));
-                stack.truncate(found);
+                stack_len = found;
             }
         }
+    }
+
+    if pairs.is_empty() {
+        return;
     }
 
     // Sort pairs by opening bracket position ascending per BD16.
@@ -1075,32 +1447,50 @@ fn resolve_paired_brackets(items: &mut [CharInfo], seq: &[usize], seq_level: u8,
         BidiClass::L
     };
 
-    for (open_pos, close_pos) in pairs {
-        let mut found_embed = false;
-        let mut found_opposite = false;
-        for &idx in &seq[(open_pos + 1)..close_pos] {
-            if let Some(d) = effective_strong_dir(items[idx].class) {
-                if d == embed_dir {
-                    found_embed = true;
-                    break;
-                } else {
-                    found_opposite = true;
-                }
+    // Prefix counts of pre-N0 `embed_dir` and `opposite_dir` strong chars.
+    // Small sequences stay entirely on the stack (zero heap allocation).
+    let mut stack_prefix = [(0usize, 0usize); 33];
+    let mut heap_prefix: Vec<(usize, usize)> = Vec::new();
+    let prefix: &mut [(usize, usize)] = if n < stack_prefix.len() {
+        &mut stack_prefix[..=n]
+    } else {
+        heap_prefix.resize(n + 1, (0, 0));
+        &mut heap_prefix
+    };
+
+    let mut emb_acc = 0usize;
+    let mut opp_acc = 0usize;
+    prefix[0] = (0, 0);
+    for pos in 0..n {
+        if let Some(d) = effective_strong_dir(items[seq.idx(pos)].class) {
+            if d == embed_dir {
+                emb_acc += 1;
+            } else {
+                opp_acc += 1;
             }
         }
+        prefix[pos + 1] = (emb_acc, opp_acc);
+    }
+
+    // Monotonic cursor tracking the most recent effective strong direction before `open_pos`.
+    // Each pair only mutates positions >= `open_pos`, so positions < `scan_pos` never change.
+    let mut scan_pos = 0usize;
+    let mut prev_strong = sos;
+
+    for (open_pos, close_pos) in pairs {
+        let found_embed = prefix[close_pos].0 > prefix[open_pos + 1].0;
+        let found_opposite = !found_embed && prefix[close_pos].1 > prefix[open_pos + 1].1;
 
         let resolved = if found_embed {
             Some(embed_dir)
         } else if found_opposite {
-            // Look backward before open_pos for the context strong direction (falling back to sos).
-            let mut context_dir = sos;
-            for &idx in seq[..open_pos].iter().rev() {
-                if let Some(d) = effective_strong_dir(items[idx].class) {
-                    context_dir = d;
-                    break;
+            while scan_pos < open_pos {
+                if let Some(d) = effective_strong_dir(items[seq.idx(scan_pos)].class) {
+                    prev_strong = d;
                 }
+                scan_pos += 1;
             }
-            if context_dir == opposite_dir {
+            if prev_strong == opposite_dir {
                 Some(opposite_dir)
             } else {
                 Some(embed_dir)
@@ -1110,13 +1500,13 @@ fn resolve_paired_brackets(items: &mut [CharInfo], seq: &[usize], seq_level: u8,
         };
 
         if let Some(dir) = resolved {
-            items[seq[open_pos]].class = dir;
-            items[seq[close_pos]].class = dir;
+            items[seq.idx(open_pos)].class = dir;
+            items[seq.idx(close_pos)].class = dir;
             // N0 bullet c: any NSM immediately following a resolved bracket inherits `dir`.
             for pos in [open_pos, close_pos] {
                 let mut k = pos + 1;
-                while k < seq.len() && items[seq[k]].orig_class == BidiClass::NSM {
-                    items[seq[k]].class = dir;
+                while k < n && items[seq.idx(k)].orig_class == BidiClass::NSM {
+                    items[seq.idx(k)].class = dir;
                     k += 1;
                 }
             }
@@ -1125,30 +1515,31 @@ fn resolve_paired_brackets(items: &mut [CharInfo], seq: &[usize], seq_level: u8,
 }
 
 /// UAX #9 N1 & N2: Neutral and isolate formatting resolution.
-fn resolve_neutral_types(
+fn resolve_neutral_types<S: SeqMap>(
     items: &mut [CharInfo],
-    seq: &[usize],
+    seq: S,
     seq_level: u8,
     sos: BidiClass,
     eos: BidiClass,
 ) {
+    let n = seq.len();
     let embed_dir = dir_for_level(seq_level);
     let mut pos = 0;
-    while pos < seq.len() {
-        if items[seq[pos]].class.is_neutral_or_isolate() {
+    while pos < n {
+        if items[seq.idx(pos)].class.is_neutral_or_isolate() {
             let start = pos;
-            while pos < seq.len() && items[seq[pos]].class.is_neutral_or_isolate() {
+            while pos < n && items[seq.idx(pos)].class.is_neutral_or_isolate() {
                 pos += 1;
             }
             let leading = if start == 0 {
                 sos
             } else {
-                effective_strong_dir(items[seq[start - 1]].class).unwrap_or(embed_dir)
+                effective_strong_dir(items[seq.idx(start - 1)].class).unwrap_or(embed_dir)
             };
-            let trailing = if pos >= seq.len() {
+            let trailing = if pos >= n {
                 eos
             } else {
-                effective_strong_dir(items[seq[pos]].class).unwrap_or(embed_dir)
+                effective_strong_dir(items[seq.idx(pos)].class).unwrap_or(embed_dir)
             };
             // N1 if leading == trailing, else N2 (embed_dir).
             let resolved = if leading == trailing {
@@ -1156,8 +1547,8 @@ fn resolve_neutral_types(
             } else {
                 embed_dir
             };
-            for &idx in &seq[start..pos] {
-                items[idx].class = resolved;
+            for p in start..pos {
+                items[seq.idx(p)].class = resolved;
             }
         } else {
             pos += 1;
@@ -1166,9 +1557,11 @@ fn resolve_neutral_types(
 }
 
 /// UAX #9 I1 & I2: Implicit embedding level resolution.
-fn resolve_implicit_levels(items: &mut [CharInfo], seq: &[usize], seq_level: u8) {
+fn resolve_implicit_levels<S: SeqMap>(items: &mut [CharInfo], seq: S, seq_level: u8) {
+    let n = seq.len();
     let is_even = (seq_level & 1) == 0;
-    for &idx in seq {
+    for pos in 0..n {
+        let idx = seq.idx(pos);
         let cls = items[idx].class;
         if is_even {
             match cls {
