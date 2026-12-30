@@ -1,3 +1,3 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# targeted TLB shootdown with odd/even GENERATION seqlock; no timed-wait change, 2026-12-29
-PIN = ('timed', 'kernel/src/smp.rs', 'eff5039d4364c05688c232e26e77c92cc7fabddc6a451e354d6166b5ff4b199b')
+# targeted TLB shootdown with odd/even GENERATION seqlock; lossless smp.rs diet (-47 fmt lines), no wait change, 2026-12-30
+PIN = ('timed', 'kernel/src/smp.rs', '295b2895606ceb3bc3ea03cf0858680fab93c1d9d7454206645687ba620666d7')
