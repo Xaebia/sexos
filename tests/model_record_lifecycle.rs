@@ -133,7 +133,7 @@ proptest! {
         prop_assert_eq!(TENANT.load(Ordering::Relaxed),if kinds[tenant]==3 {0} else {tenant+1});
         let mut unmapped=UNMAPPED.with_borrow(Clone::clone);
         unmapped.sort_unstable();
-        prop_assert_eq!(unmapped,kinds.iter().enumerate().filter_map(|(i,&k)|(k==3).then_some(i)).collect::<Vec<_>>());
+        prop_assert_eq!(unmapped,if kinds[tenant]==3 {vec![tenant]} else {Vec::new()});
         for (i,row) in rows.iter().enumerate() {
             let freed=kinds[i]==3;
             prop_assert_eq!(row.state==State::Free,freed);
