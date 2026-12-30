@@ -5,7 +5,8 @@
 //! - Stale/reused reply tokens, incarnation wraparound, and task replacement
 //! - Strictly one-shot double-reply rejection and cross-PD spoofing rejection
 //! - Concurrent `reply()` vs `revoke()`/cancel/teardown stress (zero misdelivery/deadlock)
-//! - Colliding-key tombstone churn stress (verifies backward tombstone coalescing)
+//! - Colliding-key & 4,096-step sliding-window Knuth backward-shift churn (zero tombstones)
+//! - 2,048+ pair async exhaustion isolation (never starves/bricks sync `call_recv`)
 //! - Exact error codes (`ERR_CAP_INVALID`, `ERR_SERVICE_NOT_READY`) on every edge case
 #![allow(dead_code)]
 extern crate self as sex_pdx;
@@ -29,8 +30,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::time::Instant;
 
 static SERIAL: Mutex<()> = Mutex::new(());
-static DOMAINS: [AtomicPtr<capability::ProtectionDomain>; 256] =
-    [const { AtomicPtr::new(core::ptr::null_mut()) }; 256];
+static DOMAINS: [AtomicPtr<capability::ProtectionDomain>; 4096] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; 4096];
 
 thread_local! {
     static CURRENT: Cell<*const capability::ProtectionDomain> = const { Cell::new(core::ptr::null()) };
@@ -46,7 +47,7 @@ mod capability {
     pub struct Table;
     impl Table {
         pub fn find(&self, slot: u32) -> Option<Capability> {
-            (1..=250).contains(&slot).then_some(Capability { data: CapabilityData::Domain(slot) })
+            (1..=4095).contains(&slot).then_some(Capability { data: CapabilityData::Domain(slot) })
         }
     }
     pub struct ProtectionDomain {
@@ -112,7 +113,9 @@ fn domain(id: u32) -> &'static capability::ProtectionDomain {
         main_task: AtomicPtr::new(Box::into_raw(Box::new(scheduler::Task { pd: id }))),
     }));
     DOMAINS[id as usize].store(pd as *const _ as *mut _, Ordering::Release);
-    mailbox::HOST_INC[id as usize & 63].store(1, Ordering::Release);
+    if id < 64 {
+        mailbox::HOST_INC[id as usize & 63].store(1, Ordering::Release);
+    }
     pd
 }
 
@@ -126,7 +129,7 @@ fn set_inc(pd: u32, gen: u32, task: u32) {
 }
 
 fn reset_world() {
-    for id in 0..256u32 {
+    for id in 0..4096u32 {
         DOMAINS[id as usize].store(core::ptr::null_mut(), Ordering::Release);
         if id < 64 {
             mailbox::revoke(0, id, 0, false);
@@ -244,7 +247,7 @@ fn incarnation_wraparound_stale_token_and_double_reply_rejected() {
 
     // Closed/retired receiver & invalid capability return exact error codes.
     running(client, 401);
-    assert_eq!(mailbox::call(251, 0x62, 0, 0, 0), Err(ERR_CAP_INVALID));
+    assert_eq!(mailbox::call(4096, 0x62, 0, 0, 0), Err(ERR_CAP_INVALID));
     app_resources::RETIRED.store(server.id, Ordering::Release);
     assert_eq!(mailbox::send(server.id, 0x63, [0; 3], 1), Err(ERR_SERVICE_NOT_READY));
     app_resources::RETIRED.store(0, Ordering::Release);
@@ -450,4 +453,265 @@ fn concurrent_reply_vs_revoke_and_teardown_stress_is_race_free() {
     while recv_take_event(c2)[0] != 0 {}
 
     assert!(delivered.load(Ordering::Relaxed) > 1_000, "expected substantial live sync traffic");
+}
+
+/// Exact inverse of `((c * 37) ^ t) & 2047 == bucket`: since `37 * 941 == 17 * 2048 + 1`,
+/// `c = (((bucket ^ t) * 941) & 2047)` (+2048 when `< 64`) lands at `bucket` with `c in 64..=2111`.
+fn server_for_bucket(bucket: usize, caller_id: u32) -> u32 {
+    let mut c = (((bucket ^ caller_id as usize) * 941) & 2047) as u32;
+    if c < 64 {
+        c += 2048;
+    }
+    assert_eq!(((c as usize * 37) ^ caller_id as usize) & 2047, bucket & 2047);
+    c
+}
+
+#[test]
+fn async_2048_pair_exhaustion_never_bricks_sync_call_recv() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    reset_world();
+
+    // 60 unique callers (1..=60, unique HOST_INC slots) x 40 servers (65..=104) = 2,400 pairs (> 2048).
+    let callers: Vec<_> = (1..=60u32).map(domain).collect();
+    let servers: Vec<_> = (65..=104u32).map(domain).collect();
+
+    // Part A: 2,400 distinct drained async pairs must all succeed and never leak slots.
+    for (si, &sv) in servers.iter().enumerate() {
+        for (ci, &cl) in callers.iter().enumerate() {
+            let val = 0x5000 + (si * 60 + ci) as u64;
+            running(cl, 300 + cl.id);
+            assert_eq!(mailbox::call(sv.id, 0xA0, val, 0, 0), Ok(sv.id));
+            let _ = sv.inbox.take();
+            running(sv, 400 + sv.id);
+            assert!(mailbox::reply(cl.id, val));
+            let ev = recv_take_event(cl);
+            assert_eq!(ev[0], 1);
+            assert_eq!(ev[1], sv.id as u64);
+            assert_eq!(ev[2], val);
+        }
+    }
+
+    // Part B: Flood 2,400 distinct UN-REPLIED async pairs. Async must cap cleanly at 1,024
+    // (preserving >= 512 empty buckets) and NEVER brick sync `call_recv`.
+    let mut accepted_async = 0usize;
+    let mut rejected_async = 0usize;
+    for &sv in &servers {
+        for &cl in &callers {
+            running(cl, 300 + cl.id);
+            match mailbox::call(sv.id, 0xA1, 0, 0, 0) {
+                Ok(id) => {
+                    assert_eq!(id, sv.id);
+                    let _ = sv.inbox.take();
+                    accepted_async += 1;
+                }
+                Err(e) => {
+                    assert_eq!(e, ERR_SERVICE_NOT_READY);
+                    rejected_async += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(accepted_async, 1024, "async table must cap cleanly at 1024 live pairs");
+    assert_eq!(rejected_async, 2400 - 1024);
+
+    // Re-calling an already-live async pair must still coalesce without failing.
+    running(callers[0], 301);
+    assert_eq!(mailbox::call(servers[0].id, 0xA2, 0, 0, 0), Ok(servers[0].id));
+    let _ = servers[0].inbox.take();
+
+    // While ALL 1,024 live async entries remain active, ALL 512 sync `call_recv` slots MUST succeed!
+    let sync_servers: Vec<_> = (120..=135u32).map(domain).collect(); // 16 servers x 32 callers = 512
+    for (si, &sv) in sync_servers.iter().enumerate() {
+        for ci in 0..32usize {
+            let cl = callers[ci];
+            running(cl, 300 + cl.id);
+            assert_eq!(
+                mailbox::send(sv.id, 0xB0, [(si * 32 + ci) as u64, 0, 0], 1),
+                Ok(sv.id),
+                "sync slot {} failed while 1024 async entries were active",
+                si * 32 + ci
+            );
+            let _ = sv.inbox.take();
+        }
+    }
+    // 513th sync call must fail closed at the exact 512 sync cap.
+    running(callers[59], 360);
+    assert_eq!(mailbox::send(sync_servers[0].id, 0xB1, [0; 3], 1), Err(ERR_SERVICE_NOT_READY));
+
+    // Answer & drain all 512 sync calls and verify every reply lands intact.
+    for (si, &sv) in sync_servers.iter().enumerate() {
+        running(sv, 500 + sv.id);
+        for ci in 0..32usize {
+            let cl = callers[ci];
+            let expected = 0x7000 + (si * 32 + ci) as u64;
+            assert!(mailbox::reply(cl.id, expected));
+            let ev = recv_take_event(cl);
+            assert_eq!(ev[0], 1);
+            assert_eq!(ev[1], sv.id as u64);
+            assert_eq!(ev[2], expected);
+        }
+    }
+
+    // Part C: Orphan all 1,024 active async entries (simulating server restart / inbox clear)
+    // and verify saturation sweep reclaims them so fresh async pairs succeed immediately.
+    for &sv in &servers {
+        sv.inbox.clear();
+    }
+    let fresh_servers: Vec<_> = (140..=159u32).map(domain).collect(); // 20 x 60 = 1,200 pairs
+    let mut fresh_ok = 0usize;
+    for &sv in &fresh_servers {
+        for &cl in &callers {
+            running(cl, 300 + cl.id);
+            if mailbox::call(sv.id, 0xA3, 0, 0, 0).is_ok() {
+                let _ = sv.inbox.take();
+                fresh_ok += 1;
+            }
+        }
+    }
+    assert_eq!(fresh_ok, 1024, "orphaned async entries must be reclaimed on saturation");
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn sliding_window_4096_steps_and_wraparound_knuth_deletion_stay_o1() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    reset_world();
+
+    let hot_cl = domain(1);
+    let hot_sv = domain(server_for_bucket(0, hot_cl.id));
+    let measure = |rounds: usize| {
+        let t0 = Instant::now();
+        for i in 0..rounds as u64 {
+            running(hot_cl, 901);
+            assert_eq!(mailbox::send(hot_sv.id, 0xC0, [i, 0, 0], 1), Ok(hot_sv.id));
+            let _ = hot_sv.inbox.take();
+            running(hot_sv, 902);
+            assert!(mailbox::reply(hot_cl.id, 0xC000 + i));
+            let ev = recv_take_event(hot_cl);
+            assert_eq!(ev[2], 0xC000 + i);
+        }
+        t0.elapsed()
+    };
+
+    let _ = measure(200);
+    let before_dt = measure(2_000);
+
+    // Part A: 4,096-step sliding window of 2 live entries over EVERY consecutive bucket 0..2047
+    // twice (wrapping 2047 -> 0 twice!). With tombstones this saturates all 2,048 buckets; with
+    // Knuth Algorithm R backward-shift deletion there are ZERO tombstones ever.
+    let win_cl = domain(2);
+    let mut win_svs: Vec<&'static capability::ProtectionDomain> = Vec::with_capacity(2048);
+    for b in 0..2048usize {
+        let sid = server_for_bucket(b, win_cl.id);
+        let pd = ipc::DOMAIN_REGISTRY.get(sid).unwrap_or_else(|| domain(sid));
+        win_svs.push(pd);
+    }
+
+    // Insert K_0 at bucket 0.
+    running(win_cl, 910);
+    assert_eq!(mailbox::send(win_svs[0].id, 0xC1, [0; 3], 1), Ok(win_svs[0].id));
+    let _ = win_svs[0].inbox.take();
+
+    for m in 1..4096usize {
+        let cur_sv = win_svs[m & 2047];
+        let prev_sv = win_svs[(m - 1) & 2047];
+        // Insert K_m while K_{m-1} is still live (2 live entries in adjacent buckets!).
+        running(win_cl, 910);
+        assert_eq!(mailbox::send(cur_sv.id, 0xC1, [m as u64, 0, 0], 1), Ok(cur_sv.id));
+        let _ = cur_sv.inbox.take();
+        // Delete K_{m-1}.
+        running(prev_sv, 920 + prev_sv.id);
+        assert!(mailbox::reply(win_cl.id, 0xD000 + (m - 1) as u64));
+        let ev = recv_take_event(win_cl);
+        assert_eq!(ev[0], 1);
+        assert_eq!(ev[1], prev_sv.id as u64);
+        assert_eq!(ev[2], 0xD000 + (m - 1) as u64);
+    }
+    // Delete K_4095.
+    let last_sv = win_svs[4095 & 2047];
+    running(last_sv, 920 + last_sv.id);
+    assert!(mailbox::reply(win_cl.id, 0xD000 + 4095));
+    assert_eq!(recv_take_event(win_cl)[2], 0xD000 + 4095);
+
+    // O(1) lookup latency AFTER 4,096 sliding-window deletions must stay flat (no tombstone drag!).
+    let after_dt = measure(2_000);
+    let ratio = after_dt.as_secs_f64() / before_dt.as_secs_f64().max(1e-9);
+    assert!(
+        ratio < 3.5,
+        "sliding-window deletion degraded O(1) lookup: before={before_dt:?}, after={after_dt:?}, ratio={ratio:.2}x"
+    );
+
+    // Part B: Exhaustive wraparound cluster [2046, 2047, 0, 1] middle-deletion reachability.
+    // 6 distinct pairs whose home buckets span [2046, 2046, 2047, 0, 0, 2046] -> fill 2046..=3!
+    let homes = [2046usize, 2046, 2047, 0, 0, 2046];
+    let cls: Vec<_> = (10..16u32).map(domain).collect();
+    let svs: Vec<_> = homes
+        .iter()
+        .enumerate()
+        .map(|(idx, &b)| {
+            let sid = server_for_bucket(b, cls[idx].id);
+            ipc::DOMAIN_REGISTRY.get(sid).unwrap_or_else(|| domain(sid))
+        })
+        .collect();
+
+    // Test 6 distinct middle-first deletion permutations across wraparound [2046, 2047, 0, 1, 2, 3].
+    let perms: [[usize; 6]; 6] = [
+        [0, 1, 2, 3, 4, 5],
+        [1, 2, 0, 4, 3, 5],
+        [2, 0, 3, 1, 5, 4],
+        [3, 1, 4, 0, 2, 5],
+        [5, 2, 0, 4, 1, 3],
+        [1, 3, 0, 5, 2, 4],
+    ];
+    for (pi, perm) in perms.iter().enumerate() {
+        for idx in 0..6 {
+            running(cls[idx], 950 + idx as u32);
+            assert_eq!(mailbox::send(svs[idx].id, 0xC2, [idx as u64, 0, 0], 1), Ok(svs[idx].id));
+            let _ = svs[idx].inbox.take();
+        }
+        for &idx in perm {
+            let expected = 0xE000 + (pi * 16 + idx) as u64;
+            running(svs[idx], 960 + idx as u32);
+            assert!(
+                mailbox::reply(cls[idx].id, expected),
+                "wraparound perm {pi} lost key idx={idx} (home={})",
+                homes[idx]
+            );
+            let ev = recv_take_event(cls[idx]);
+            assert_eq!(ev[0], 1);
+            assert_eq!(ev[1], svs[idx].id as u64);
+            assert_eq!(ev[2], expected);
+        }
+    }
+
+    // Part C: Knuth-shift-safe reply() rollback across wraparound [2046, 2047, 0, 1].
+    // Fill cls[5]'s answer ring so reply() fails and rolls back, while deleting cls[0] at 2046!
+    for idx in [0usize, 5] {
+        running(cls[idx], 950 + idx as u32);
+        assert_eq!(mailbox::send(svs[idx].id, 0xC3, [0; 3], 1), Ok(svs[idx].id));
+        let _ = svs[idx].inbox.take();
+    }
+    // Fill cls[5]'s inbox answer ring to force reply() rollback.
+    let mut dummy_answers = 0usize;
+    while cls[5].inbox.answer([1, 99, 0xBEEF, 0, 0, 0]) {
+        dummy_answers += 1;
+    }
+    assert!(dummy_answers > 0);
+    // Delete key 0 at 2046 (shifts key 5 from 2047 -> 2046 via Knuth Algorithm R!).
+    running(svs[0], 960);
+    assert!(mailbox::reply(cls[0].id, 0xF001));
+    assert_eq!(recv_take_event(cls[0])[2], 0xF001);
+    // Now reply to key 5 -> fails because inbox full, must roll back cleanly at its shifted slot!
+    running(svs[5], 965);
+    assert!(!mailbox::reply(cls[5].id, 0xF005));
+    // Drain dummy answers from cls[5], retry reply -> MUST succeed!
+    for _ in 0..dummy_answers {
+        let ev = recv_take_event(cls[5]);
+        assert_eq!(ev[2], 0xBEEF);
+    }
+    running(svs[5], 965);
+    assert!(mailbox::reply(cls[5].id, 0xF005));
+    assert_eq!(recv_take_event(cls[5])[2], 0xF005);
+
+    assert_eq!(mailbox::STALE_REJECTED.load(Ordering::Acquire), 0);
 }
