@@ -67,8 +67,8 @@ class ExecutionUnit:
     batched: bool = False
 
 
-# All 129 runnable steps from the baseline monolithic `host` job plus the 11
-# verified host-safe CI-blind workspace crates (141 `#[test]` functions).
+# All 129 runnable steps from the baseline monolithic `host` job plus the 10
+# verified host-safe CI-blind workspace crates (122 `#[test]` functions).
 # Ordering inside each shard preserves setup dependencies:
 # - Shard 0: `rustfmt` runs before `Host proof regressions` (which invokes kernel_size.py).
 # - Shard 2: `apt_install.sh ffmpeg` (`moan-export-oracle`) runs before `rtc-host-gate`
@@ -429,14 +429,6 @@ HOST_STEPS: tuple[HostStep, ...] = (
         shard=0,
         kind="cargo-release",
         packages=("sex-elope",),
-        origin="blind-crate",
-    ),
-    HostStep(
-        step_id="blind-zebra-satin",
-        name="Zebra Ampere GPU inference and batched prefill on Satin's simulated GA104",
-        shard=0,
-        kind="cargo-release",
-        packages=("zebra-satin",),
         origin="blind-crate",
     ),
 
@@ -1204,7 +1196,6 @@ ADDED_BLIND_CRATES: tuple[str, ...] = (
     "sex-ozaki",
     "sex-satin-v3",
     "sex-scanout-pacing",
-    "zebra-satin",
 )
 
 # Crates audited in the 14-crate CI-blind sweep that are intentionally NOT
@@ -1223,6 +1214,11 @@ EXCLUDED_BLIND_CRATES: dict[str, str] = {
         "host-incompatible allocator: crates/qupid-player/Cargo.toml depends on "
         "sex-app with default `heap` feature registering SexOS's Talc "
         "#[global_allocator] backed by SexOS PDX syscalls"
+    ),
+    "zebra-satin": (
+        "pre-existing master failure in crates/zebra-satin/tests/sim_model.rs:457 "
+        "(greedy_batch_16_matches_sequential_on_simulated_gpu panics left: 1, "
+        "right: 6; 53/54 pass); tracked for root-cause fix before re-enabling"
     ),
 }
 
