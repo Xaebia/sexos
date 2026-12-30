@@ -104,12 +104,31 @@ impl Sha256 {
         Self { state: SHA256_H0, buf: [0u8; 64], buf_len: 0, total_len: 0 }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 16];
+        let mut w = [0u32; 64];
         for i in 0..16 {
             let o = i * 4;
             w[i] = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
+        }
+        // On x86_64, LLVM lowers `rotate_right(17)` to `rol r32, 0x0f` (`c1 c* 0f`),
+        // which adjacent to `add edi, ebp` (`01 ef`) forms the WRPKRU opcode
+        // (`0f 01 ef`) rejected by SexOS's PKU code scanner (`scripts/key_bytes.py`).
+        // Hoisting an opaque shift count emits `ror r32, cl` instead (zero `0x0f`
+        // immediates across all opt-levels) while non-x86_64 keeps a constant shift.
+        #[cfg(target_arch = "x86_64")]
+        let rot17 = core::hint::black_box(17u32);
+        #[cfg(not(target_arch = "x86_64"))]
+        let rot17 = 17u32;
+        for i in 16..64 {
+            let w15 = w[i - 15];
+            let w2 = w[i - 2];
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(rot17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
@@ -131,87 +150,22 @@ impl Sha256 {
             }};
         }
 
-        macro_rules! sched_val {
-            ($j:expr) => {{
-                let w1 = w[($j + 1) & 15];
-                let w14 = w[($j + 14) & 15];
-                let s0 = w1.rotate_right(7) ^ w1.rotate_right(18) ^ (w1 >> 3);
-                let s1 = w14.rotate_right(17) ^ w14.rotate_right(19) ^ (w14 >> 10);
-                w[$j]
-                    .wrapping_add(s0)
-                    .wrapping_add(w[($j + 9) & 15])
-                    .wrapping_add(s1)
-            }};
+        // 8-round unrolled compression eliminates register shifts; none of the
+        // compression rotate constants (2, 6, 11, 13, 22, 25) emit `0x0f`.
+        let mut r = 0usize;
+        while r < 64 {
+            let k = &SHA256_K[r..r + 8];
+            let wr = &w[r..r + 8];
+            round!(a, b, c, d, e, f, g, h, k[0], wr[0]);
+            round!(h, a, b, c, d, e, f, g, k[1], wr[1]);
+            round!(g, h, a, b, c, d, e, f, k[2], wr[2]);
+            round!(f, g, h, a, b, c, d, e, k[3], wr[3]);
+            round!(e, f, g, h, a, b, c, d, k[4], wr[4]);
+            round!(d, e, f, g, h, a, b, c, k[5], wr[5]);
+            round!(c, d, e, f, g, h, a, b, k[6], wr[6]);
+            round!(b, c, d, e, f, g, h, a, k[7], wr[7]);
+            r += 8;
         }
-
-        macro_rules! sched {
-            ($j:expr) => {{
-                let v = sched_val!($j);
-                w[$j] = v;
-                v
-            }};
-        }
-
-        // Rounds 0..16 (initial 16 words directly from `w`)
-        round!(a, b, c, d, e, f, g, h, SHA256_K[0], w[0]);
-        round!(h, a, b, c, d, e, f, g, SHA256_K[1], w[1]);
-        round!(g, h, a, b, c, d, e, f, SHA256_K[2], w[2]);
-        round!(f, g, h, a, b, c, d, e, SHA256_K[3], w[3]);
-        round!(e, f, g, h, a, b, c, d, SHA256_K[4], w[4]);
-        round!(d, e, f, g, h, a, b, c, SHA256_K[5], w[5]);
-        round!(c, d, e, f, g, h, a, b, SHA256_K[6], w[6]);
-        round!(b, c, d, e, f, g, h, a, SHA256_K[7], w[7]);
-
-        round!(a, b, c, d, e, f, g, h, SHA256_K[8], w[8]);
-        round!(h, a, b, c, d, e, f, g, SHA256_K[9], w[9]);
-        round!(g, h, a, b, c, d, e, f, SHA256_K[10], w[10]);
-        round!(f, g, h, a, b, c, d, e, SHA256_K[11], w[11]);
-        round!(e, f, g, h, a, b, c, d, SHA256_K[12], w[12]);
-        round!(d, e, f, g, h, a, b, c, SHA256_K[13], w[13]);
-        round!(c, d, e, f, g, h, a, b, SHA256_K[14], w[14]);
-        round!(b, c, d, e, f, g, h, a, SHA256_K[15], w[15]);
-
-        // Rounds 16..64 (fully unrolled compile-time constant indices so all
-        // 16 `w` words and 8 state variables remain in CPU registers).
-        macro_rules! round16 {
-            ($off:expr) => {{
-                let w0 = sched!(0);  round!(a, b, c, d, e, f, g, h, SHA256_K[$off + 0], w0);
-                let w1 = sched!(1);  round!(h, a, b, c, d, e, f, g, SHA256_K[$off + 1], w1);
-                let w2 = sched!(2);  round!(g, h, a, b, c, d, e, f, SHA256_K[$off + 2], w2);
-                let w3 = sched!(3);  round!(f, g, h, a, b, c, d, e, SHA256_K[$off + 3], w3);
-                let w4 = sched!(4);  round!(e, f, g, h, a, b, c, d, SHA256_K[$off + 4], w4);
-                let w5 = sched!(5);  round!(d, e, f, g, h, a, b, c, SHA256_K[$off + 5], w5);
-                let w6 = sched!(6);  round!(c, d, e, f, g, h, a, b, SHA256_K[$off + 6], w6);
-                let w7 = sched!(7);  round!(b, c, d, e, f, g, h, a, SHA256_K[$off + 7], w7);
-                let w8 = sched!(8);  round!(a, b, c, d, e, f, g, h, SHA256_K[$off + 8], w8);
-                let w9 = sched!(9);  round!(h, a, b, c, d, e, f, g, SHA256_K[$off + 9], w9);
-                let w10 = sched!(10); round!(g, h, a, b, c, d, e, f, SHA256_K[$off + 10], w10);
-                let w11 = sched!(11); round!(f, g, h, a, b, c, d, e, SHA256_K[$off + 11], w11);
-                let w12 = sched!(12); round!(e, f, g, h, a, b, c, d, SHA256_K[$off + 12], w12);
-                let w13 = sched!(13); round!(d, e, f, g, h, a, b, c, SHA256_K[$off + 13], w13);
-                let w14 = sched!(14); round!(c, d, e, f, g, h, a, b, SHA256_K[$off + 14], w14);
-                let w15 = sched!(15); round!(b, c, d, e, f, g, h, a, SHA256_K[$off + 15], w15);
-            }};
-        }
-        round16!(16);
-        round16!(32);
-        // Final 16 rounds: last two words are never read again.
-        let w0 = sched!(0);  round!(a, b, c, d, e, f, g, h, SHA256_K[48], w0);
-        let w1 = sched!(1);  round!(h, a, b, c, d, e, f, g, SHA256_K[49], w1);
-        let w2 = sched!(2);  round!(g, h, a, b, c, d, e, f, SHA256_K[50], w2);
-        let w3 = sched!(3);  round!(f, g, h, a, b, c, d, e, SHA256_K[51], w3);
-        let w4 = sched!(4);  round!(e, f, g, h, a, b, c, d, SHA256_K[52], w4);
-        let w5 = sched!(5);  round!(d, e, f, g, h, a, b, c, SHA256_K[53], w5);
-        let w6 = sched!(6);  round!(c, d, e, f, g, h, a, b, SHA256_K[54], w6);
-        let w7 = sched!(7);  round!(b, c, d, e, f, g, h, a, SHA256_K[55], w7);
-        let w8 = sched!(8);  round!(a, b, c, d, e, f, g, h, SHA256_K[56], w8);
-        let w9 = sched!(9);  round!(h, a, b, c, d, e, f, g, SHA256_K[57], w9);
-        let w10 = sched!(10); round!(g, h, a, b, c, d, e, f, SHA256_K[58], w10);
-        let w11 = sched!(11); round!(f, g, h, a, b, c, d, e, SHA256_K[59], w11);
-        let w12 = sched!(12); round!(e, f, g, h, a, b, c, d, SHA256_K[60], w12);
-        let w13 = sched!(13); round!(d, e, f, g, h, a, b, c, SHA256_K[61], w13);
-        let w14 = sched_val!(14); round!(c, d, e, f, g, h, a, b, SHA256_K[62], w14);
-        let w15 = sched_val!(15); round!(b, c, d, e, f, g, h, a, SHA256_K[63], w15);
 
         state[0] = state[0].wrapping_add(a);
         state[1] = state[1].wrapping_add(b);
