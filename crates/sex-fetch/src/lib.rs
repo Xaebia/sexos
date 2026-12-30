@@ -379,7 +379,94 @@ impl Head {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing { Empty, Length(u64), Chunked, UntilClose }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> { hay.windows(needle.len()).position(|w| w == needle) }
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+#[inline(always)]
+fn has_zero_byte(x: u64) -> u64 {
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+#[inline(always)]
+fn load_u64_le(s: &[u8]) -> u64 {
+    u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+}
+
+#[inline]
+fn first_byte_swar(hay: &[u8], b: u8) -> Option<usize> {
+    let splat = (b as u64).wrapping_mul(SWAR_LO);
+    let chunks = hay.chunks_exact(8);
+    let rem_start = chunks.len() * 8;
+    for (idx, chunk) in chunks.enumerate() {
+        let m = has_zero_byte(load_u64_le(chunk) ^ splat);
+        if m != 0 {
+            return Some(idx * 8 + ((m.trailing_zeros() as usize) >> 3));
+        }
+    }
+    let mut i = rem_start;
+    while i < hay.len() {
+        if hay[i] == b {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Fast SWAR byte-subslice search matching `hay.windows(needle.len()).position(|w| w == needle)`
+/// (and returning `Some(0)` on an empty needle without panicking).
+#[inline]
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > hay.len() {
+        return None;
+    }
+    let b0 = needle[0];
+    if nlen == 1 {
+        return first_byte_swar(hay, b0);
+    }
+    let last = nlen - 1;
+    let b1 = needle[last];
+    let splat0 = (b0 as u64).wrapping_mul(SWAR_LO);
+    let splat1 = (b1 as u64).wrapping_mul(SWAR_LO);
+    let limit = hay.len() - nlen;
+    let s0 = &hay[..limit + 1];
+    let s1 = &hay[last..];
+    let chunks0 = s0.chunks_exact(8);
+    let chunks1 = s1.chunks_exact(8);
+    let mut i = 0usize;
+    for (c0, c1) in chunks0.zip(chunks1) {
+        let m = has_zero_byte(load_u64_le(c0) ^ splat0)
+            & has_zero_byte(load_u64_le(c1) ^ splat1);
+        if m != 0 {
+            let mut bits = m;
+            while bits != 0 {
+                let off = (bits.trailing_zeros() as usize) >> 3;
+                let cand = i + off;
+                if &hay[cand..cand + nlen] == needle {
+                    return Some(cand);
+                }
+                bits &= bits - 1;
+            }
+        }
+        i += 8;
+    }
+    while i <= limit {
+        if hay[i] == b0 && hay[i + last] == b1 && &hay[i..i + nlen] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[doc(hidden)]
+pub fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    find(hay, needle)
+}
 
 /// Reads the head at the start of `bytes`. `Ok(None)` while it is incomplete; on
 /// success, the head and where the body starts. Interim 1xx replies are skipped.
