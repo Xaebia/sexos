@@ -255,6 +255,9 @@ const MAX_SIZE: i32 = 96;
 /// Direct-mapped text width cache slots inside [`Fonts`].
 const TEXT_WIDTH_SLOTS: usize = 512;
 const TEXT_WIDTH_MAX_LEN: usize = 64;
+/// Direct-mapped kerning and advance caches for fast repeated text painting.
+const KERN_CACHE_SLOTS: usize = 2048;
+const ADV_CACHE_SLOTS: usize = 1024;
 
 #[inline]
 fn hash_font_text(text: &str, font: FontKey) -> u64 {
@@ -277,7 +280,14 @@ pub struct Fonts {
     cache: Box<Cache>,
     acc: Vec<i32>,
     /// Reusable scratch buffer for `text_run` so painting avoids per-run Vec allocations.
-    glyph_scratch: Vec<(u8, GlyphId, char, i32)>,
+    glyph_scratch: Vec<(u8, GlyphId, char, i32, i32)>,
+    /// Pre-resolved ASCII `0x20..=0x7F` glyph IDs for `sans` and `mono` (avoids per-char cmap search).
+    sans_ascii: [Option<GlyphId>; 96],
+    mono_ascii: [Option<GlyphId>; 96],
+    /// Direct-mapped kerning cache: `(face, left_gid, right_gid, size64, kern_fx)`. `size64 == 0` is empty.
+    kern_cache: Vec<(u8, u16, u16, u32, i32)>,
+    /// Direct-mapped advance cache: `(face, gid, size64, adv_fx)`. `size64 == 0` is empty.
+    adv_cache: Vec<(u8, u16, u32, i32)>,
     /// Direct-mapped cache for `Host::text_width`.
     width_cache: core::cell::RefCell<Vec<Option<(u64, FontKey, String, i32)>>>,
     /// Decoded pictures by address, for layout sizes and painting.
@@ -315,6 +325,13 @@ impl Fonts {
             if ptr.is_null() { return None; }
             Box::from_raw(ptr)
         };
+        let mut sans_ascii = [None; 96];
+        let mut mono_ascii = [None; 96];
+        for i in 0..96 {
+            let scalar = (i + 0x20) as u32;
+            sans_ascii[i] = sans.glyph(scalar);
+            mono_ascii[i] = mono.glyph(scalar);
+        }
         Some(Fonts {
             sans,
             mono,
@@ -322,6 +339,10 @@ impl Fonts {
             cache,
             acc: alloc::vec![0; sex_font::raster::scratch_len(256, 256)],
             glyph_scratch: Vec::with_capacity(64),
+            sans_ascii,
+            mono_ascii,
+            kern_cache: alloc::vec![(0, 0, 0, 0, 0); KERN_CACHE_SLOTS],
+            adv_cache: alloc::vec![(0, 0, 0, 0); ADV_CACHE_SLOTS],
             width_cache: core::cell::RefCell::new(alloc::vec![None; TEXT_WIDTH_SLOTS]),
             images: Vec::new(),
             svgs: Vec::new(),
@@ -349,8 +370,81 @@ impl Fonts {
 
     fn draw_size(size: i32) -> i32 { size.clamp(1, MAX_SIZE) }
 
-    fn advances(&self, text: &str, font: FontKey, each: impl FnMut(char, Option<(u8, GlyphId)>, i32)) -> i32 {
+    fn advances(&self, text: &str, font: FontKey, each: impl FnMut(char, Option<(u8, GlyphId)>, i32, i32)) -> i32 {
         self.faces().advances(text, font, each)
+    }
+
+    /// Cached pen advances for painting: avoids repeated TTF `cmap`, `GPOS`/`kern`, and `hmtx`
+    /// lookups across frames while remaining 100% bit-exact with [`Faces::advances`].
+    fn advances_cached(&mut self, text: &str, font: FontKey, mut each: impl FnMut(char, Option<(u8, GlyphId)>, i32, i32)) -> i32 {
+        let size = (Fonts::draw_size(font.size) * 64) as u32;
+        let scale = |v: i32| if font.size > MAX_SIZE { v * font.size / MAX_SIZE } else { v };
+        let bold = if font.bold { font.size * 256 / 24 } else { 0 };
+        let faces = Faces { sans: &self.sans, mono: &self.mono, web: &self.web };
+        let use_ascii_fast = font.face == 0 || (font.face as usize) > self.web.len();
+        let mut pen = 0;
+        let mut prev: Option<(u8, GlyphId)> = None;
+        for c in text.chars() {
+            if c == '\u{AD}' || c == '\u{200B}' || c == '\u{200C}' || c == '\u{200D}' || c == '\u{FE0F}' { continue; }
+            let g = if use_ascii_fast && (' '..='\x7f').contains(&c) {
+                let idx = (c as u8 - b' ') as usize;
+                let (primary, pcode, secondary, scode) = if font.mono {
+                    (&self.mono_ascii, MONO, &self.sans_ascii, SANS)
+                } else {
+                    (&self.sans_ascii, SANS, &self.mono_ascii, MONO)
+                };
+                if let Some(id) = primary[idx] {
+                    Some((pcode, id))
+                } else if let Some(id) = secondary[idx] {
+                    Some((scode, id))
+                } else {
+                    faces.glyph(c, font)
+                }
+            } else {
+                faces.glyph(c, font)
+            };
+            let (raw_adv, adv) = match g {
+                Some((f, id)) => {
+                    let kern = match prev {
+                        Some((pf, pid)) if pf == f => {
+                            let slot = (((f as usize).wrapping_mul(131))
+                                ^ ((pid.0 as usize).wrapping_mul(2_654_435_761))
+                                ^ ((id.0 as usize).wrapping_mul(40_503))
+                                ^ ((size as usize).wrapping_mul(17)))
+                                & (KERN_CACHE_SLOTS - 1);
+                            let entry = self.kern_cache[slot];
+                            if entry.3 == size && entry.0 == f && entry.1 == pid.0 && entry.2 == id.0 {
+                                entry.4
+                            } else {
+                                let k = faces.face(f).kerning(pid, id, size);
+                                self.kern_cache[slot] = (f, pid.0, id.0, size, k);
+                                k
+                            }
+                        }
+                        _ => 0,
+                    };
+                    pen += scale(kern);
+                    let aslot = (((f as usize).wrapping_mul(131))
+                        ^ ((id.0 as usize).wrapping_mul(2_654_435_761))
+                        ^ ((size as usize).wrapping_mul(17)))
+                        & (ADV_CACHE_SLOTS - 1);
+                    let aentry = self.adv_cache[aslot];
+                    let raw = if aentry.2 == size && aentry.0 == f && aentry.1 == id.0 {
+                        aentry.3
+                    } else {
+                        let a = faces.face(f).advance(id, size);
+                        self.adv_cache[aslot] = (f, id.0, size, a);
+                        a
+                    };
+                    (raw, scale(raw) + bold)
+                }
+                None => (0, font.size * 256 * 6 / 10),
+            };
+            each(c, g, pen, raw_adv);
+            pen += adv;
+            prev = g;
+        }
+        pen
     }
 }
 
@@ -365,7 +459,7 @@ pub fn measure(text: &str, font: FontKey) -> i32 {
     let (Some(sans), Some(mono)) = (sex_font::resolve_font(false, sex_font::Weight::Regular, false), sex_font::resolve_font(true, sex_font::Weight::Regular, false)) else { return 0 };
     let faces = Faces { sans: &sans, mono: &mono, web: &[] };
     let mut any = false;
-    let pen = faces.advances(text, font, |_, _, _| any = true);
+    let pen = faces.advances(text, font, |_, _, _, _| any = true);
     let bold = if font.bold && any { font.size * 256 / 24 } else { 0 };
     (pen - bold + 255) / 256
 }
@@ -407,7 +501,7 @@ impl<'a> Faces<'a> {
 
     /// Pen advances, in 1/256 pixel, for each character of `text`: what layout measures
     /// and where painting puts glyphs.
-    fn advances(&self, text: &str, font: FontKey, mut each: impl FnMut(char, Option<(u8, GlyphId)>, i32)) -> i32 {
+    fn advances(&self, text: &str, font: FontKey, mut each: impl FnMut(char, Option<(u8, GlyphId)>, i32, i32)) -> i32 {
         let size = (Fonts::draw_size(font.size) * 64) as u32;
         let scale = |v: i32| if font.size > MAX_SIZE { v * font.size / MAX_SIZE } else { v };
         let bold = if font.bold { font.size * 256 / 24 } else { 0 };
@@ -416,16 +510,17 @@ impl<'a> Faces<'a> {
         for c in text.chars() {
             if c == '\u{AD}' || c == '\u{200B}' || c == '\u{200C}' || c == '\u{200D}' || c == '\u{FE0F}' { continue; }
             let g = self.glyph(c, font);
-            let adv = match g {
+            let (raw_adv, adv) = match g {
                 Some((f, id)) => {
                     let face = self.face(f);
                     let kern = match prev { Some((pf, pid)) if pf == f => face.kerning(pid, id, size), _ => 0 };
                     pen += scale(kern);
-                    scale(face.advance(id, size)) + bold
+                    let raw = face.advance(id, size);
+                    (raw, scale(raw) + bold)
                 }
-                None => font.size * 256 * 6 / 10,
+                None => (0, font.size * 256 * 6 / 10),
             };
-            each(c, g, pen);
+            each(c, g, pen, raw_adv);
             pen += adv;
             prev = g;
         }
@@ -448,7 +543,7 @@ impl Host for Fonts {
                 }
             }
             let mut any = false;
-            let pen = self.advances(text, font, |_, _, _| any = true);
+            let pen = self.advances(text, font, |_, _, _, _| any = true);
             let bold = if font.bold && any { font.size * 256 / 24 } else { 0 };
             let w = (pen - bold + 255) / 256;
             self.width_cache.borrow_mut()[slot] = Some((hash, font, String::from(text), w));
@@ -456,7 +551,7 @@ impl Host for Fonts {
         }
         // Synthetic bold widens each glyph's advance; the last one needs no room after it.
         let mut any = false;
-        let pen = self.advances(text, font, |_, _, _| any = true);
+        let pen = self.advances(text, font, |_, _, _, _| any = true);
         let bold = if font.bold && any { font.size * 256 / 24 } else { 0 };
         (pen - bold + 255) / 256
     }
@@ -491,19 +586,121 @@ pub struct Target<'a> {
     pub stride: i32,
 }
 
-/// Source-over onto a premultiplied word, alpha included (canvas surfaces).
-fn blend_premul(dst: u32, src: u32, alpha: u32) -> u32 {
-    if alpha == 0 { return dst; }
-    let src = (src & 0x00FF_FFFF) | 0xFF00_0000;
-    let mix = |s: u32| ((((src >> s) & 0xFF) * alpha + ((dst >> s) & 0xFF) * (255 - alpha) + 127) / 255) << s;
-    mix(24) | mix(16) | mix(8) | mix(0)
+/// Exact integer division by 255 for all `t in 0..=65534` (`(t + 1 + (t >> 8)) >> 8 == t / 255`).
+#[inline(always)]
+fn div255(t: u32) -> u32 {
+    (t + 1 + (t >> 8)) >> 8
 }
 
+/// Source-over onto a premultiplied word, alpha included (canvas surfaces).
+/// Division-free SWAR packed RB+AG: bit-exact with `(src*a + dst*(255-a) + 127) / 255`
+/// across all `256^3` `(dst, src, alpha)` channel triples.
+#[inline(always)]
+fn blend_premul(dst: u32, src: u32, alpha: u32) -> u32 {
+    if alpha == 0 { return dst; }
+    if alpha >= 255 { return (src & 0x00FF_FFFF) | 0xFF00_0000; }
+    let inv = 255 - alpha;
+    let rb = (src & 0x00FF_00FF) * alpha + (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let out_rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let src_ag = ((src >> 8) & 0x0000_00FF) | 0x00FF_0000;
+    let ag = src_ag * alpha + ((dst >> 8) & 0x00FF_00FF) * inv + 0x0080_0080;
+    let out_ag = (ag + ((ag >> 8) & 0x00FF_00FF)) & 0xFF00_FF00;
+    out_ag | out_rb
+}
+
+/// Division-free SWAR packed RB+G source-over onto an opaque `0x00RRGGBB` pixel.
+/// Bit-exact with `(src*a + dst*(255-a) + 127) / 255` across all `256^3` triples.
+#[inline(always)]
 fn blend(dst: u32, src: u32, alpha: u32) -> u32 {
     if alpha >= 255 { return src & 0x00FF_FFFF; }
     if alpha == 0 { return dst; }
-    let mix = |s: u32| ((((src >> s) & 0xFF) * alpha + ((dst >> s) & 0xFF) * (255 - alpha) + 127) / 255) << s;
-    mix(16) | mix(8) | mix(0)
+    let inv = 255 - alpha;
+    let rb = (src & 0x00FF_00FF) * alpha + (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let out_rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g = ((src >> 8) & 0xFF) * alpha + ((dst >> 8) & 0xFF) * inv + 128;
+    let out_g = (g + (g >> 8)) & 0xFF00;
+    out_rb | out_g
+}
+
+#[inline(always)]
+fn blend_unpacked(dst: u32, src_rb: u32, src_g: u32, alpha: u32) -> u32 {
+    let inv = 255 - alpha;
+    let rb = src_rb * alpha + (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let g = src_g * alpha + ((dst >> 8) & 0xFF) * inv + 128;
+    (((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF) | ((g + (g >> 8)) & 0xFF00)
+}
+
+#[inline(always)]
+fn blend_premul_unpacked(dst: u32, src_rb: u32, src_ag: u32, alpha: u32) -> u32 {
+    let inv = 255 - alpha;
+    let rb = src_rb * alpha + (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let ag = src_ag * alpha + ((dst >> 8) & 0x00FF_00FF) * inv + 0x0080_0080;
+    (((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF)
+        | ((ag + ((ag >> 8) & 0x00FF_00FF)) & 0xFF00_FF00)
+}
+
+#[inline(always)]
+fn blend_span_const(dst: &mut [u32], color: u32, alpha: u32) {
+    let inv = 255 - alpha;
+    let src_rb = (color & 0x00FF_00FF) * alpha + 0x0080_0080;
+    let src_g = ((color >> 8) & 0xFF) * alpha + 128;
+    for p in dst {
+        let d = *p;
+        let rb = src_rb + (d & 0x00FF_00FF) * inv;
+        let g = src_g + ((d >> 8) & 0xFF) * inv;
+        *p = (((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF) | ((g + (g >> 8)) & 0xFF00);
+    }
+}
+
+#[inline(always)]
+fn blend_premul_span_const(dst: &mut [u32], color: u32, alpha: u32) {
+    let inv = 255 - alpha;
+    let src_rb = (color & 0x00FF_00FF) * alpha + 0x0080_0080;
+    let src_ag = (((color >> 8) & 0x0000_00FF) | 0x00FF_0000) * alpha + 0x0080_0080;
+    for p in dst {
+        let d = *p;
+        let rb = src_rb + (d & 0x00FF_00FF) * inv;
+        let ag = src_ag + ((d >> 8) & 0x00FF_00FF) * inv;
+        *p = (((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF)
+            | ((ag + ((ag >> 8) & 0x00FF_00FF)) & 0xFF00_FF00);
+    }
+}
+
+/// Bit-exact 4-tap bilinear interpolation on premultiplied `0xAARRGGBB` words using
+/// two 32-bit-lane `u64` SWAR accumulators (RB and AG).
+#[inline(always)]
+fn bilinear_u64_exact(p00: u32, p10: u32, p01: u32, p11: u32, fu: u32, fv: u32) -> u32 {
+    let ifu = 256 - fu;
+    let ifv = 256 - fv;
+    let w00 = (ifu * ifv) as u64;
+    let w10 = (fu * ifv) as u64;
+    let w01 = (ifu * fv) as u64;
+    let w11 = (fu * fv) as u64;
+    let pack_rb = |p: u32| (p as u64 & 0xFF) | ((p as u64 & 0x00FF_0000) << 16);
+    let pack_ag = |p: u32| ((p as u64 >> 8) & 0xFF) | ((p as u64 & 0xFF00_0000) << 8);
+    let rb = pack_rb(p00) * w00 + pack_rb(p10) * w10 + pack_rb(p01) * w01 + pack_rb(p11) * w11;
+    let ag = pack_ag(p00) * w00 + pack_ag(p10) * w10 + pack_ag(p01) * w01 + pack_ag(p11) * w11;
+    let b = ((rb >> 16) & 0xFF) as u32;
+    let r = ((rb >> 48) & 0xFF) as u32;
+    let g = ((ag >> 16) & 0xFF) as u32;
+    let a = ((ag >> 48) & 0xFF) as u32;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+/// Composites premultiplied `src` (`0xAARRGGBB`) over opaque `dst` (`0x00RRGGBB`),
+/// bit-exact with `(s + d * (255 - sa) / 255).min(255)` per channel and division-free.
+#[inline(always)]
+fn composite_premul_over_rgb(dst: u32, src: u32) -> u32 {
+    let sa = src >> 24;
+    if sa >= 255 { return src & 0x00FF_FFFF; }
+    let inv = 255 - sa;
+    let rb_d = (dst & 0x00FF_00FF) * inv;
+    let rb_d = ((rb_d + 0x0001_0001 + ((rb_d >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g_d = div255(((dst >> 8) & 0xFF) * inv);
+    let r = (((rb_d >> 16) & 0xFF) + ((src >> 16) & 0xFF)).min(255);
+    let g = (g_d + ((src >> 8) & 0xFF)).min(255);
+    let b = ((rb_d & 0xFF) + (src & 0xFF)).min(255);
+    (r << 16) | (g << 8) | b
 }
 
 impl Target<'_> {
@@ -528,29 +725,25 @@ impl Target<'_> {
         if x0 >= x1 || y0 >= y1 { return; }
         let r = radius.min(w / 2).min(h / 2).max(0);
         let opaque_rgb = color & 0x00FF_FFFF;
+        let opaque_premul = opaque_rgb | 0xFF00_0000;
         let premul = self.premul;
         if r == 0 {
-            if a == 255 && !premul {
-                let (ux0, ux1) = (x0 as usize, x1 as usize);
+            let (ux0, ux1) = (x0 as usize, x1 as usize);
+            if a == 255 {
+                let fill_word = if premul { opaque_premul } else { opaque_rgb };
                 for py in y0..y1 {
                     let row = (py * self.stride) as usize;
-                    self.pixels[row + ux0..row + ux1].fill(opaque_rgb);
+                    self.pixels[row + ux0..row + ux1].fill(fill_word);
                 }
             } else if !premul {
-                let (ux0, ux1) = (x0 as usize, x1 as usize);
                 for py in y0..y1 {
                     let row = (py * self.stride) as usize;
-                    for p in &mut self.pixels[row + ux0..row + ux1] {
-                        *p = blend(*p, color, a);
-                    }
+                    blend_span_const(&mut self.pixels[row + ux0..row + ux1], color, a);
                 }
             } else {
-                let (ux0, ux1) = (x0 as usize, x1 as usize);
                 for py in y0..y1 {
                     let row = (py * self.stride) as usize;
-                    for p in &mut self.pixels[row + ux0..row + ux1] {
-                        *p = blend_premul(*p, color, a);
-                    }
+                    blend_premul_span_const(&mut self.pixels[row + ux0..row + ux1], color, a);
                 }
             }
             return;
@@ -559,16 +752,17 @@ impl Target<'_> {
         let mid_y1 = (y + h - r).clamp(mid_y0, y1);
         let left_x1 = (x + r).clamp(x0, x1);
         let right_x0 = (x + w - r).clamp(left_x1, x1);
+        let fill_word = if premul { opaque_premul } else { opaque_rgb };
         for py in y0..y1 {
             let row = (py * self.stride) as usize;
             if py >= mid_y0 && py < mid_y1 {
                 let (ux0, ux1) = (x0 as usize, x1 as usize);
-                if a == 255 && !premul {
-                    self.pixels[row + ux0..row + ux1].fill(opaque_rgb);
+                if a == 255 {
+                    self.pixels[row + ux0..row + ux1].fill(fill_word);
                 } else if !premul {
-                    for p in &mut self.pixels[row + ux0..row + ux1] { *p = blend(*p, color, a); }
+                    blend_span_const(&mut self.pixels[row + ux0..row + ux1], color, a);
                 } else {
-                    for p in &mut self.pixels[row + ux0..row + ux1] { *p = blend_premul(*p, color, a); }
+                    blend_premul_span_const(&mut self.pixels[row + ux0..row + ux1], color, a);
                 }
                 continue;
             }
@@ -578,18 +772,19 @@ impl Target<'_> {
                 let dx = x + r - px;
                 let cover = corner_cover(dx, dy, r);
                 if cover == 0 { continue; }
+                let ca = (a * cover) >> 4;
                 let p = &mut self.pixels[row + px as usize];
-                *p = if premul { blend_premul(*p, color, a * cover / 16) } else { blend(*p, color, a * cover / 16) };
+                *p = if premul { blend_premul(*p, color, ca) } else { blend(*p, color, ca) };
             }
             // Flat middle span between corners.
             if left_x1 < right_x0 {
                 let (ux0, ux1) = (left_x1 as usize, right_x0 as usize);
-                if a == 255 && !premul {
-                    self.pixels[row + ux0..row + ux1].fill(opaque_rgb);
+                if a == 255 {
+                    self.pixels[row + ux0..row + ux1].fill(fill_word);
                 } else if !premul {
-                    for p in &mut self.pixels[row + ux0..row + ux1] { *p = blend(*p, color, a); }
+                    blend_span_const(&mut self.pixels[row + ux0..row + ux1], color, a);
                 } else {
-                    for p in &mut self.pixels[row + ux0..row + ux1] { *p = blend_premul(*p, color, a); }
+                    blend_premul_span_const(&mut self.pixels[row + ux0..row + ux1], color, a);
                 }
             }
             // Right corner arc.
@@ -597,8 +792,9 @@ impl Target<'_> {
                 let dx = px - (x + w - r) + 1;
                 let cover = corner_cover(dx, dy, r);
                 if cover == 0 { continue; }
+                let ca = (a * cover) >> 4;
                 let p = &mut self.pixels[row + px as usize];
-                *p = if premul { blend_premul(*p, color, a * cover / 16) } else { blend(*p, color, a * cover / 16) };
+                *p = if premul { blend_premul(*p, color, ca) } else { blend(*p, color, ca) };
             }
         }
     }
@@ -613,28 +809,224 @@ impl Target<'_> {
         let gy1 = (by1 - y).min(h as i32);
         if gy0 >= gy1 { return; }
         let premul = self.premul;
+        let opaque_rgb = color & 0x00FF_FFFF;
+        let opaque_premul = opaque_rgb | 0xFF00_0000;
+        let src_rb = color & 0x00FF_00FF;
+        let src_g = (color >> 8) & 0xFF;
+        let src_ag = src_g | 0x00FF_0000;
+
         if smear == 0 {
+            match (premul, a == 255) {
+                (false, true) => {
+                    for gy in gy0..gy1 {
+                        let rx = x + slant.map_or(0, |base| (((base - gy) * 13) >> 6) - ((base * 13) >> 7));
+                        let gx0 = (bx0 - rx).max(0);
+                        let gx1 = (bx1 - rx).min(w as i32);
+                        if gx0 >= gx1 { continue; }
+                        let row = ((y + gy) * self.stride) as usize;
+                        let brow = gy as usize * w;
+                        let cov_row = &bits[brow + gx0 as usize..brow + gx1 as usize];
+                        let dst_row = &mut self.pixels[row + (rx + gx0) as usize..row + (rx + gx1) as usize];
+                        let mut cov_chunks = cov_row.chunks_exact(8);
+                        let mut dst_chunks = dst_row.chunks_exact_mut(8);
+                        for (cc, dc) in cov_chunks.by_ref().zip(dst_chunks.by_ref()) {
+                            if u64::from_ne_bytes([cc[0], cc[1], cc[2], cc[3], cc[4], cc[5], cc[6], cc[7]]) == 0 {
+                                continue;
+                            }
+                            for (dst, &c) in dc.iter_mut().zip(cc) {
+                                if c != 0 {
+                                    *dst = if c == 255 {
+                                        opaque_rgb
+                                    } else {
+                                        blend_unpacked(*dst, src_rb, src_g, c as u32)
+                                    };
+                                }
+                            }
+                        }
+                        for (dst, &c) in dst_chunks.into_remainder().iter_mut().zip(cov_chunks.remainder()) {
+                            if c != 0 {
+                                *dst = if c == 255 {
+                                    opaque_rgb
+                                } else {
+                                    blend_unpacked(*dst, src_rb, src_g, c as u32)
+                                };
+                            }
+                        }
+                    }
+                }
+                (false, false) => {
+                    for gy in gy0..gy1 {
+                        let rx = x + slant.map_or(0, |base| (((base - gy) * 13) >> 6) - ((base * 13) >> 7));
+                        let gx0 = (bx0 - rx).max(0);
+                        let gx1 = (bx1 - rx).min(w as i32);
+                        if gx0 >= gx1 { continue; }
+                        let row = ((y + gy) * self.stride) as usize;
+                        let brow = gy as usize * w;
+                        let cov_row = &bits[brow + gx0 as usize..brow + gx1 as usize];
+                        let dst_row = &mut self.pixels[row + (rx + gx0) as usize..row + (rx + gx1) as usize];
+                        let mut cov_chunks = cov_row.chunks_exact(8);
+                        let mut dst_chunks = dst_row.chunks_exact_mut(8);
+                        for (cc, dc) in cov_chunks.by_ref().zip(dst_chunks.by_ref()) {
+                            if u64::from_ne_bytes([cc[0], cc[1], cc[2], cc[3], cc[4], cc[5], cc[6], cc[7]]) == 0 {
+                                continue;
+                            }
+                            for (dst, &c) in dc.iter_mut().zip(cc) {
+                                if c != 0 {
+                                    let alpha = if c == 255 { a } else { div255(c as u32 * a) };
+                                    if alpha != 0 {
+                                        *dst = blend_unpacked(*dst, src_rb, src_g, alpha);
+                                    }
+                                }
+                            }
+                        }
+                        for (dst, &c) in dst_chunks.into_remainder().iter_mut().zip(cov_chunks.remainder()) {
+                            if c != 0 {
+                                let alpha = if c == 255 { a } else { div255(c as u32 * a) };
+                                if alpha != 0 {
+                                    *dst = blend_unpacked(*dst, src_rb, src_g, alpha);
+                                }
+                            }
+                        }
+                    }
+                }
+                (true, true) => {
+                    for gy in gy0..gy1 {
+                        let rx = x + slant.map_or(0, |base| (((base - gy) * 13) >> 6) - ((base * 13) >> 7));
+                        let gx0 = (bx0 - rx).max(0);
+                        let gx1 = (bx1 - rx).min(w as i32);
+                        if gx0 >= gx1 { continue; }
+                        let row = ((y + gy) * self.stride) as usize;
+                        let brow = gy as usize * w;
+                        let cov_row = &bits[brow + gx0 as usize..brow + gx1 as usize];
+                        let dst_row = &mut self.pixels[row + (rx + gx0) as usize..row + (rx + gx1) as usize];
+                        let mut cov_chunks = cov_row.chunks_exact(8);
+                        let mut dst_chunks = dst_row.chunks_exact_mut(8);
+                        for (cc, dc) in cov_chunks.by_ref().zip(dst_chunks.by_ref()) {
+                            if u64::from_ne_bytes([cc[0], cc[1], cc[2], cc[3], cc[4], cc[5], cc[6], cc[7]]) == 0 {
+                                continue;
+                            }
+                            for (dst, &c) in dc.iter_mut().zip(cc) {
+                                if c != 0 {
+                                    *dst = if c == 255 {
+                                        opaque_premul
+                                    } else {
+                                        blend_premul_unpacked(*dst, src_rb, src_ag, c as u32)
+                                    };
+                                }
+                            }
+                        }
+                        for (dst, &c) in dst_chunks.into_remainder().iter_mut().zip(cov_chunks.remainder()) {
+                            if c != 0 {
+                                *dst = if c == 255 {
+                                    opaque_premul
+                                } else {
+                                    blend_premul_unpacked(*dst, src_rb, src_ag, c as u32)
+                                };
+                            }
+                        }
+                    }
+                }
+                (true, false) => {
+                    for gy in gy0..gy1 {
+                        let rx = x + slant.map_or(0, |base| (((base - gy) * 13) >> 6) - ((base * 13) >> 7));
+                        let gx0 = (bx0 - rx).max(0);
+                        let gx1 = (bx1 - rx).min(w as i32);
+                        if gx0 >= gx1 { continue; }
+                        let row = ((y + gy) * self.stride) as usize;
+                        let brow = gy as usize * w;
+                        let cov_row = &bits[brow + gx0 as usize..brow + gx1 as usize];
+                        let dst_row = &mut self.pixels[row + (rx + gx0) as usize..row + (rx + gx1) as usize];
+                        let mut cov_chunks = cov_row.chunks_exact(8);
+                        let mut dst_chunks = dst_row.chunks_exact_mut(8);
+                        for (cc, dc) in cov_chunks.by_ref().zip(dst_chunks.by_ref()) {
+                            if u64::from_ne_bytes([cc[0], cc[1], cc[2], cc[3], cc[4], cc[5], cc[6], cc[7]]) == 0 {
+                                continue;
+                            }
+                            for (dst, &c) in dc.iter_mut().zip(cc) {
+                                if c != 0 {
+                                    let alpha = if c == 255 { a } else { div255(c as u32 * a) };
+                                    if alpha != 0 {
+                                        *dst = blend_premul_unpacked(*dst, src_rb, src_ag, alpha);
+                                    }
+                                }
+                            }
+                        }
+                        for (dst, &c) in dst_chunks.into_remainder().iter_mut().zip(cov_chunks.remainder()) {
+                            if c != 0 {
+                                let alpha = if c == 255 { a } else { div255(c as u32 * a) };
+                                if alpha != 0 {
+                                    *dst = blend_premul_unpacked(*dst, src_rb, src_ag, alpha);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if smear == 1 {
             for gy in gy0..gy1 {
-                let py = y + gy;
                 let rx = x + slant.map_or(0, |base| (((base - gy) * 13) >> 6) - ((base * 13) >> 7));
                 let gx0 = (bx0 - rx).max(0);
-                let gx1 = (bx1 - rx).min(w as i32);
+                let gx1 = (bx1 - rx).min(w as i32 + 1);
                 if gx0 >= gx1 { continue; }
-                let row = (py * self.stride) as usize;
+                let row = ((y + gy) * self.stride) as usize;
                 let brow = gy as usize * w;
-                if !premul {
-                    for gx in gx0..gx1 {
-                        let c = bits[brow + gx as usize] as u32;
+                let dst_row = &mut self.pixels[row + (rx + gx0) as usize..row + (rx + gx1) as usize];
+                let mut prev = if gx0 > 0 && ((gx0 - 1) as usize) < w {
+                    bits[brow + (gx0 - 1) as usize]
+                } else {
+                    0
+                };
+                if !premul && a == 255 {
+                    for (i, dst) in dst_row.iter_mut().enumerate() {
+                        let gx = gx0 as usize + i;
+                        let cur = if gx < w { bits[brow + gx] } else { 0 };
+                        let c = prev.max(cur);
+                        prev = cur;
                         if c == 0 { continue; }
-                        let p = &mut self.pixels[row + (rx + gx) as usize];
-                        *p = blend(*p, color, c * a / 255);
+                        if c == 255 {
+                            *dst = opaque_rgb;
+                        } else {
+                            *dst = blend_unpacked(*dst, src_rb, src_g, c as u32);
+                        }
+                    }
+                } else if !premul {
+                    for (i, dst) in dst_row.iter_mut().enumerate() {
+                        let gx = gx0 as usize + i;
+                        let cur = if gx < w { bits[brow + gx] } else { 0 };
+                        let c = prev.max(cur);
+                        prev = cur;
+                        if c == 0 { continue; }
+                        let alpha = if c == 255 { a } else { div255(c as u32 * a) };
+                        if alpha != 0 {
+                            *dst = blend_unpacked(*dst, src_rb, src_g, alpha);
+                        }
+                    }
+                } else if a == 255 {
+                    for (i, dst) in dst_row.iter_mut().enumerate() {
+                        let gx = gx0 as usize + i;
+                        let cur = if gx < w { bits[brow + gx] } else { 0 };
+                        let c = prev.max(cur);
+                        prev = cur;
+                        if c == 0 { continue; }
+                        if c == 255 {
+                            *dst = opaque_premul;
+                        } else {
+                            *dst = blend_premul_unpacked(*dst, src_rb, src_ag, c as u32);
+                        }
                     }
                 } else {
-                    for gx in gx0..gx1 {
-                        let c = bits[brow + gx as usize] as u32;
+                    for (i, dst) in dst_row.iter_mut().enumerate() {
+                        let gx = gx0 as usize + i;
+                        let cur = if gx < w { bits[brow + gx] } else { 0 };
+                        let c = prev.max(cur);
+                        prev = cur;
                         if c == 0 { continue; }
-                        let p = &mut self.pixels[row + (rx + gx) as usize];
-                        *p = blend_premul(*p, color, c * a / 255);
+                        let alpha = if c == 255 { a } else { div255(c as u32 * a) };
+                        if alpha != 0 {
+                            *dst = blend_premul_unpacked(*dst, src_rb, src_ag, alpha);
+                        }
                     }
                 }
             }
@@ -656,8 +1048,14 @@ impl Target<'_> {
                     c = c.max(bits[brow + (gx - s) as usize] as u32);
                 }
                 if c == 0 { continue; }
+                let alpha = if a == 255 { c } else if c == 255 { a } else { div255(c * a) };
+                if alpha == 0 { continue; }
                 let p = &mut self.pixels[row + (rx + gx) as usize];
-                *p = if premul { blend_premul(*p, color, c * a / 255) } else { blend(*p, color, c * a / 255) };
+                *p = if premul {
+                    if alpha == 255 { opaque_premul } else { blend_premul_unpacked(*p, src_rb, src_ag, alpha) }
+                } else {
+                    if alpha == 255 { opaque_rgb } else { blend_unpacked(*p, src_rb, src_g, alpha) }
+                };
             }
         }
     }
@@ -858,30 +1256,186 @@ fn paint_turned(page: &Page, fonts: &mut Fonts, target: &mut Target, run: core::
         }
     }
     let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= sw || y >= sh { 0 } else { layer[(y * sw + x) as usize] };
+
+    // Incremental 43.20 fixed-point affine stepping (zero per-pixel floorf or float inverse).
+    // Guard extreme coordinates/scales so `i64` fixed-point arithmetic can never overflow.
+    const FP_SHIFT: u32 = 20;
+    const FP_SCALE: f64 = (1u64 << FP_SHIFT) as f64;
+    const FP_LIMIT: f64 = 1.0e15;
+    let inv0 = inv[0] as f64;
+    let inv1 = inv[1] as f64;
+    let inv2 = inv[2] as f64;
+    let inv3 = inv[3] as f64;
+    let e64 = e as f64;
+    let f64_t = f as f64;
+    let sx0_off = sx0 as f64 + 0.5;
+    let sy0_off = sy0 as f64 + 0.5;
+    let du_dx_f = inv0 * FP_SCALE;
+    let dv_dx_f = inv1 * FP_SCALE;
+    let du_dy_f = inv2 * FP_SCALE;
+    let dv_dy_f = inv3 * FP_SCALE;
+    let u_base_f = (inv0 * (dx0 as f64 + 0.5 - e64) + inv2 * (dy0 as f64 + 0.5 - f64_t) - sx0_off) * FP_SCALE;
+    let v_base_f = (inv1 * (dx0 as f64 + 0.5 - e64) + inv3 * (dy0 as f64 + 0.5 - f64_t) - sy0_off) * FP_SCALE;
+    let span_w = (dx1 - dx0) as f64;
+    let span_h = (dy1 - dy0) as f64;
+    let max_u = u_base_f.abs() + du_dx_f.abs() * span_w + du_dy_f.abs() * span_h;
+    let max_v = v_base_f.abs() + dv_dx_f.abs() * span_w + dv_dy_f.abs() * span_h;
+    let fp_safe = max_u.is_finite() && max_v.is_finite() && max_u < FP_LIMIT && max_v < FP_LIMIT;
+
+    if !fp_safe {
+        for py in dy0..dy1 {
+            let ty = py - target.scroll + target.top;
+            let row = (ty * target.stride) as usize;
+            for px in dx0..dx1 {
+                let (u, v) = unmap(px as f32 + 0.5, py as f32 + 0.5);
+                let (u, v) = (u - sx0 as f32 - 0.5, v - sy0 as f32 - 0.5);
+                let (iu, iv) = (libm::floorf(u) as i32, libm::floorf(v) as i32);
+                if iu < -1 || iv < -1 || iu >= sw || iv >= sh { continue; }
+                let (fu, fv) = (((u - iu as f32) * 256.0) as u32, ((v - iv as f32) * 256.0) as u32);
+                let (p00, p10, p01, p11) = (at(iu, iv), at(iu + 1, iv), at(iu, iv + 1), at(iu + 1, iv + 1));
+                if p00 | p10 | p01 | p11 == 0 { continue; }
+                let sampled = bilinear_u64_exact(p00, p10, p01, p11, fu, fv);
+                if sampled >> 24 == 0 { continue; }
+                let dst = &mut target.pixels[row + px as usize];
+                *dst = composite_premul_over_rgb(*dst, sampled);
+            }
+        }
+        return;
+    }
+
+    let du_dx = libm::round(du_dx_f) as i64;
+    let dv_dx = libm::round(dv_dx_f) as i64;
+    let span_len = dx1 - dx0;
+    let sw_u = sw as usize;
+    let u_act_lo = -1i64 << FP_SHIFT;
+    let u_act_hi = (sw as i64) << FP_SHIFT;
+    let v_act_lo = -1i64 << FP_SHIFT;
+    let v_act_hi = (sh as i64) << FP_SHIFT;
+    let u_in_hi = ((sw - 1) as i64) << FP_SHIFT;
+    let v_in_hi = ((sh - 1) as i64) << FP_SHIFT;
+    let has_interior = sw >= 2 && sh >= 2;
+
+    let sample_edge = |dst: &mut u32, u_fp: i64, v_fp: i64| {
+        let iu = (u_fp >> FP_SHIFT) as i32;
+        let iv = (v_fp >> FP_SHIFT) as i32;
+        let p00 = at(iu, iv);
+        let p10 = at(iu + 1, iv);
+        let p01 = at(iu, iv + 1);
+        let p11 = at(iu + 1, iv + 1);
+        if (p00 | p10 | p01 | p11) == 0 { return; }
+        let fu = ((u_fp >> (FP_SHIFT - 8)) & 0xFF) as u32;
+        let fv = ((v_fp >> (FP_SHIFT - 8)) & 0xFF) as u32;
+        let sampled = bilinear_u64_exact(p00, p10, p01, p11, fu, fv);
+        let sa = sampled >> 24;
+        if sa == 0 { return; }
+        *dst = if sa == 255 {
+            sampled & 0x00FF_FFFF
+        } else {
+            composite_premul_over_rgb(*dst, sampled)
+        };
+    };
+
     for py in dy0..dy1 {
         let ty = py - target.scroll + target.top;
         let row = (ty * target.stride) as usize;
-        for px in dx0..dx1 {
-            let (u, v) = unmap(px as f32 + 0.5, py as f32 + 0.5);
-            let (u, v) = (u - sx0 as f32 - 0.5, v - sy0 as f32 - 0.5);
-            let (iu, iv) = (libm::floorf(u) as i32, libm::floorf(v) as i32);
-            if iu < -1 || iv < -1 || iu >= sw || iv >= sh { continue; }
-            let (fu, fv) = (((u - iu as f32) * 256.0) as u32, ((v - iv as f32) * 256.0) as u32);
-            let (p00, p10, p01, p11) = (at(iu, iv), at(iu + 1, iv), at(iu, iv + 1), at(iu + 1, iv + 1));
-            if p00 | p10 | p01 | p11 == 0 { continue; }
-            let lerp = |s: u32| {
-                let ch = |p: u32| (p >> s) & 0xFF;
-                let top = ch(p00) * (256 - fu) + ch(p10) * fu;
-                let low = ch(p01) * (256 - fu) + ch(p11) * fu;
-                ((top * (256 - fv) + low * fv) >> 16) & 0xFF
-            };
-            let (sa, sr, sg, sb) = (lerp(24), lerp(16), lerp(8), lerp(0));
-            if sa == 0 { continue; }
-            let dst = &mut target.pixels[row + px as usize];
-            let mix = |d: u32, s: u32| (s + d * (255 - sa) / 255).min(255);
-            *dst = mix((*dst >> 16) & 0xFF, sr) << 16 | mix((*dst >> 8) & 0xFF, sg) << 8 | mix(*dst & 0xFF, sb);
+        let py_off = (py - dy0) as f64;
+        let u_row = libm::round(u_base_f + py_off * du_dy_f) as i64;
+        let v_row = libm::round(v_base_f + py_off * dv_dy_f) as i64;
+
+        let (a0, a1) = clip_linear_range(0, span_len, u_row, du_dx, u_act_lo, u_act_hi);
+        let (a0, a1) = clip_linear_range(a0, a1, v_row, dv_dx, v_act_lo, v_act_hi);
+        if a0 >= a1 { continue; }
+
+        let (in0, in1) = if has_interior {
+            let (i0, i1) = clip_linear_range(a0, a1, u_row, du_dx, 0, u_in_hi);
+            clip_linear_range(i0, i1, v_row, dv_dx, 0, v_in_hi)
+        } else {
+            (a1, a1)
+        };
+
+        // Left border (at most 1-2 pixels overlapping layer edge).
+        let left_end = in0.min(a1);
+        if a0 < left_end {
+            let mut u_fp = u_row + a0 as i64 * du_dx;
+            let mut v_fp = v_row + a0 as i64 * dv_dx;
+            for dst in &mut target.pixels[row + (dx0 + a0) as usize..row + (dx0 + left_end) as usize] {
+                sample_edge(dst, u_fp, v_fp);
+                u_fp += du_dx;
+                v_fp += dv_dx;
+            }
+        }
+
+        // Interior span: all 4 taps guaranteed in-bounds, zero boundary checks,
+        // branchless uniform-quad skip (solid backgrounds/panels).
+        if in0 < in1 {
+            let mut u_fp = u_row + in0 as i64 * du_dx;
+            let mut v_fp = v_row + in0 as i64 * dv_dx;
+            for dst in &mut target.pixels[row + (dx0 + in0) as usize..row + (dx0 + in1) as usize] {
+                let iu = (u_fp >> FP_SHIFT) as usize;
+                let iv = (v_fp >> FP_SHIFT) as usize;
+                let idx = iv * sw_u + iu;
+                let r0 = &layer[idx..idx + 2];
+                let r1 = &layer[idx + sw_u..idx + sw_u + 2];
+                let (p00, p10, p01, p11) = (r0[0], r0[1], r1[0], r1[1]);
+                if ((p00 ^ p10) | (p00 ^ p01) | (p00 ^ p11)) == 0 {
+                    let sa = p00 >> 24;
+                    if sa == 255 {
+                        *dst = p00 & 0x00FF_FFFF;
+                    } else if sa != 0 {
+                        *dst = composite_premul_over_rgb(*dst, p00);
+                    }
+                } else {
+                    let fu = ((u_fp >> (FP_SHIFT - 8)) & 0xFF) as u32;
+                    let fv = ((v_fp >> (FP_SHIFT - 8)) & 0xFF) as u32;
+                    let sampled = bilinear_u64_exact(p00, p10, p01, p11, fu, fv);
+                    let sa = sampled >> 24;
+                    if sa == 255 {
+                        *dst = sampled & 0x00FF_FFFF;
+                    } else if sa != 0 {
+                        *dst = composite_premul_over_rgb(*dst, sampled);
+                    }
+                }
+                u_fp += du_dx;
+                v_fp += dv_dx;
+            }
+        }
+
+        // Right border (at most 1-2 pixels overlapping layer edge).
+        let right_start = if in0 < in1 { in1 } else { left_end };
+        if right_start < a1 {
+            let mut u_fp = u_row + right_start as i64 * du_dx;
+            let mut v_fp = v_row + right_start as i64 * dv_dx;
+            for dst in &mut target.pixels[row + (dx0 + right_start) as usize..row + (dx0 + a1) as usize] {
+                sample_edge(dst, u_fp, v_fp);
+                u_fp += du_dx;
+                v_fp += dv_dx;
+            }
         }
     }
+}
+
+/// Narrows `k in [k0, k1)` to indices where `lo <= start + k * step < hi_excl`.
+#[inline]
+fn clip_linear_range(k0: i32, k1: i32, start: i64, step: i64, lo: i64, hi_excl: i64) -> (i32, i32) {
+    if k0 >= k1 || lo >= hi_excl {
+        return (k1, k1);
+    }
+    if step == 0 {
+        return if start >= lo && start < hi_excl { (k0, k1) } else { (k1, k1) };
+    }
+    let (new_lo, new_hi) = if step > 0 {
+        let min_k = -((start - lo).div_euclid(step));
+        let max_k = (hi_excl - 1 - start).div_euclid(step) + 1;
+        (min_k, max_k)
+    } else {
+        let neg = -step;
+        let min_k = -((hi_excl - 1 - start).div_euclid(neg));
+        let max_k = (start - lo).div_euclid(neg) + 1;
+        (min_k, max_k)
+    };
+    let a = (k0 as i64).max(new_lo).min(k1 as i64) as i32;
+    let b = (k1 as i64).min(new_hi).max(a as i64) as i32;
+    (a, b)
 }
 
 /// Draws one item.
@@ -993,18 +1547,395 @@ fn paint_image_as(target: &mut Target, img: &Image, x: i32, y: i32, w: i32, h: i
     if tx0 >= tx1 || ty0 >= ty1 { return; }
     let premul = target.premul;
     let w64 = w as i64;
+    let h64 = h as i64;
     // A scaled picture is filtered (videos, canvases, photos) unless the page asks
     // for hard pixels.
-    if !pixelated && (w64 != iw || h as i64 != ih) {
-        let columns: Vec<_> = (tx0..tx1).map(|tx| filter_axis(tx - x, iw, w)).collect();
+    if !pixelated && (w64 != iw || h64 != ih) {
+        const TILE_SRC: usize = 512;
+        let iw_last = img.width - 1;
+        let ih_last = img.height - 1;
+        let max_y_pos = (ih - 1) * 256;
+        let y_start_num = (2 * (ty0 - sy0) as i64 + 1) * ih * 128;
+        let mut y_q = y_start_num / h64;
+        let mut y_r = y_start_num % h64;
+        let y_step_q = (ih * 256) / h64;
+        let y_step_r = (ih * 256) % h64;
+
+        // 32.32 fixed-point horizontal stepper: single `u += step_u` per pixel, zero heap Vec.
+        let step_u: i64 = ((((iw as i128) << 32) + (w64 as i128 / 2)) / (w64 as i128)) as i64;
+        let u0_raw: i64 =
+            ((((2 * (tx0 - x) as i128 + 1) * ((iw as i128) << 31)) / (w64 as i128)) - (1i128 << 31)) as i64;
+        let max_u: i64 = (iw - 1) << 32;
+        let span = (tx1 - tx0) as usize;
+        // Precompute exact unclamped interior span `[mid_start, mid_end)` once per image.
+        let (mid_start_i, mid_end_i) = if iw >= 2 {
+            clip_linear_range(0, span as i32, u0_raw, step_u, 0, max_u)
+        } else {
+            (span as i32, span as i32)
+        };
+        let mid_start = mid_start_i as usize;
+        let mid_end = mid_end_i as usize;
+
+        // Separable stack-tiled vertical+horizontal SWAR is optimal for upscales & mild downscales.
+        let use_tiled = iw <= w64 * 2;
+        let max_dst_tile = if use_tiled {
+            (((TILE_SRC - 2) as i64 * w64) / iw).max(1) as usize
+        } else {
+            0
+        };
+        let mut vbuf = [0u32; TILE_SRC];
+        let mut v_ag = [0u32; TILE_SRC];
+        let mut maybe_opaque = true;
+        let alpha_mask = if premul { 0xFF00_0000u32 } else { 0 };
+        let exact_2x = w64 == iw * 2 && iw >= 2;
+
         for ty in ty0..ty1 {
-            let (y0, y1, fy) = filter_axis(ty - sy0, ih, h);
+            let y_pos = (y_q - 128).clamp(0, max_y_pos);
+            let y0 = (y_pos >> 8) as usize;
+            let y1 = (y0 + 1).min(ih_last);
+            let fy = (y_pos & 255) as u32;
+            y_r += y_step_r;
+            let y_carry = (y_r >= h64) as i64;
+            y_r -= y_carry * h64;
+            y_q += y_step_q + y_carry;
+
             let row0 = &img.pixels[y0 * img.width..][..img.width];
             let row1 = &img.pixels[y1 * img.width..][..img.width];
             let start = (ty * target.stride + tx0) as usize;
-            for (dst, &(x0, x1, fx)) in target.pixels[start..].iter_mut().zip(&columns) {
-                let src = filtered_pixel([row0[x0], row0[x1], row1[x0], row1[x1]], fx, fy);
-                *dst = if premul { blend_premul(*dst, src, src >> 24) } else { blend(*dst, src, src >> 24) };
+            let dst_row = &mut target.pixels[start..start + span];
+
+            if use_tiled {
+                // Left clamped edge (at most a couple pixels where u < 0).
+                if mid_start > 0 {
+                    let edge = blend_filtered_taps(dst_row[0], [row0[0], row0[0], row1[0], row1[0]], 0, fy, premul);
+                    if (row0[0] & row1[0]) >= 0xFF00_0000 {
+                        dst_row[..mid_start].fill(edge);
+                    } else {
+                        for dst in &mut dst_row[..mid_start] {
+                            *dst = blend_filtered_taps(*dst, [row0[0], row0[0], row1[0], row1[0]], 0, fy, premul);
+                        }
+                    }
+                }
+
+                // Unclamped interior span `[mid_start, mid_end)`: zero clamping, zero `.min`, tiled in L1.
+                let mut offset = mid_start;
+                while offset < mid_end {
+                    let tile_len = (mid_end - offset).min(max_dst_tile);
+                    let u_start = u0_raw + offset as i64 * step_u;
+                    let u_last = u0_raw + (offset + tile_len - 1) as i64 * step_u;
+                    let s_lo = (u_start >> 32) as usize;
+                    let s_hi = ((u_last >> 32) as usize + 1).min(iw_last);
+                    let s_len = s_hi - s_lo + 1;
+                    debug_assert!(s_len <= TILE_SRC);
+                    let r0 = &row0[s_lo..=s_hi];
+                    let r1 = &row1[s_lo..=s_hi];
+
+                    if maybe_opaque {
+                        let mut and_alpha = 0xFF00_0000u32;
+                        if fy == 0 {
+                            for (&p, out) in r0.iter().zip(&mut vbuf[..s_len]) {
+                                and_alpha &= p;
+                                *out = p & 0x00FF_FFFF;
+                            }
+                        } else {
+                            let ify = 256 - fy;
+                            for ((&p0, &p1), out) in r0.iter().zip(r1).zip(&mut vbuf[..s_len]) {
+                                and_alpha &= p0 & p1;
+                                let rb = (((p0 & 0x00FF_00FF) * ify + (p1 & 0x00FF_00FF) * fy + 0x0080_0080) >> 8)
+                                    & 0x00FF_00FF;
+                                let g = (((p0 & 0x0000_FF00) * ify + (p1 & 0x0000_FF00) * fy + 0x0000_8000) >> 8)
+                                    & 0x0000_FF00;
+                                *out = rb | g;
+                            }
+                        }
+                        if and_alpha >= 0xFF00_0000 {
+                            let vb = &vbuf[..s_len];
+                            let dst_tile = &mut dst_row[offset..offset + tile_len];
+                            // Fast exact-2x horizontal pass (auto-vectorizes 4-wide, zero multiplies,
+                            // bit-identical to fx=64/192: (3*p0+p1+2)>>2 and (p0+3*p1+2)>>2).
+                            let u_rel0 = (u_start - ((s_lo as i64) << 32)) as u64;
+                            if exact_2x && (u_rel0 >> 24) == 64 && tile_len >= 2 {
+                                let pairs = (tile_len / 2).min(s_len.saturating_sub(1));
+                                for (dc, pair) in dst_tile[..pairs * 2].chunks_exact_mut(2).zip(vb.windows(2)) {
+                                    let p0 = pair[0];
+                                    let p1 = pair[1];
+                                    let rb0 = p0 & 0x00FF_00FF;
+                                    let rb1 = p1 & 0x00FF_00FF;
+                                    let g0 = p0 & 0x0000_FF00;
+                                    let g1 = p1 & 0x0000_FF00;
+                                    let out0_rb = ((rb0 * 3 + rb1 + 0x0002_0002) >> 2) & 0x00FF_00FF;
+                                    let out0_g = ((g0 * 3 + g1 + 0x0000_0200) >> 2) & 0x0000_FF00;
+                                    let out1_rb = ((rb0 + rb1 * 3 + 0x0002_0002) >> 2) & 0x00FF_00FF;
+                                    let out1_g = ((g0 + g1 * 3 + 0x0000_0200) >> 2) & 0x0000_FF00;
+                                    dc[0] = alpha_mask | out0_rb | out0_g;
+                                    dc[1] = alpha_mask | out1_rb | out1_g;
+                                }
+                                let done = pairs * 2;
+                                if done < tile_len {
+                                    let mut u = u_rel0 + done as u64 * step_u as u64;
+                                    for dst in &mut dst_tile[done..] {
+                                        let lo = (u >> 32) as usize;
+                                        let fx = ((u >> 24) & 0xFF) as u32;
+                                        let ifx = 256 - fx;
+                                        let pair = &vb[lo..lo + 2];
+                                        let (p0, p1) = (pair[0], pair[1]);
+                                        let rb = (((p0 & 0x00FF_00FF) * ifx + (p1 & 0x00FF_00FF) * fx + 0x0080_0080) >> 8)
+                                            & 0x00FF_00FF;
+                                        let g = (((p0 & 0x0000_FF00) * ifx + (p1 & 0x0000_FF00) * fx + 0x0000_8000) >> 8)
+                                            & 0x0000_FF00;
+                                        *dst = alpha_mask | rb | g;
+                                        u += step_u as u64;
+                                    }
+                                }
+                            } else {
+                                let mut u = u_rel0;
+                                let step_u64 = step_u as u64;
+                                for dst in dst_tile {
+                                    let lo = (u >> 32) as usize;
+                                    let fx = ((u >> 24) & 0xFF) as u32;
+                                    let ifx = 256 - fx;
+                                    let pair = &vb[lo..lo + 2];
+                                    let (p0, p1) = (pair[0], pair[1]);
+                                    let rb = (((p0 & 0x00FF_00FF) * ifx + (p1 & 0x00FF_00FF) * fx + 0x0080_0080) >> 8)
+                                        & 0x00FF_00FF;
+                                    let g = (((p0 & 0x0000_FF00) * ifx + (p1 & 0x0000_FF00) * fx + 0x0000_8000) >> 8)
+                                        & 0x0000_FF00;
+                                    *dst = alpha_mask | rb | g;
+                                    u += step_u64;
+                                }
+                            }
+                            offset += tile_len;
+                            continue;
+                        }
+                        // Discovered transparency: switch directly to separable alpha path on subsequent rows.
+                        maybe_opaque = false;
+                    }
+
+                    // Separable premultiplied alpha vertical+horizontal SWAR (zero divisions!).
+                    let ify = 256 - fy;
+                    for (((&p0, &p1), out_rb), out_ag) in r0
+                        .iter()
+                        .zip(r1)
+                        .zip(&mut vbuf[..s_len])
+                        .zip(&mut v_ag[..s_len])
+                    {
+                        let wa0 = (p0 >> 24) * ify;
+                        let wa1 = (p1 >> 24) * fy;
+                        let a_v = wa0 + wa1;
+                        if a_v == 0 {
+                            *out_rb = 0;
+                            *out_ag = 0;
+                        } else {
+                            let r_v = (((p0 >> 16) & 0xFF) * wa0 + ((p1 >> 16) & 0xFF) * wa1) >> 8;
+                            let g_v = (((p0 >> 8) & 0xFF) * wa0 + ((p1 >> 8) & 0xFF) * wa1) >> 8;
+                            let b_v = ((p0 & 0xFF) * wa0 + (p1 & 0xFF) * wa1) >> 8;
+                            *out_rb = (r_v << 16) | b_v;
+                            *out_ag = (a_v << 16) | g_v;
+                        }
+                    }
+
+                    let v_rb = &vbuf[..s_len];
+                    let v_ag_s = &v_ag[..s_len];
+                    let u_rel0 = (u_start - ((s_lo as i64) << 32)) as u64;
+                    let dst_tile = &mut dst_row[offset..offset + tile_len];
+                    if exact_2x && (u_rel0 >> 24) == 64 && tile_len >= 2 {
+                        let pairs = (tile_len / 2).min(s_len.saturating_sub(1));
+                        if !premul {
+                            for ((dc, ag_pair), rb_pair) in dst_tile[..pairs * 2]
+                                .chunks_exact_mut(2)
+                                .zip(v_ag_s.windows(2))
+                                .zip(v_rb.windows(2))
+                            {
+                                let (ag0, ag1) = (ag_pair[0], ag_pair[1]);
+                                let (rb0, rb1) = (rb_pair[0], rb_pair[1]);
+                                let (a0, a1) = (ag0 >> 16, ag1 >> 16);
+                                let (g0, g1) = (ag0 & 0xFFFF, ag1 & 0xFFFF);
+                                let (r0, r1) = (rb0 >> 16, rb1 >> 16);
+                                let (b0, b1) = (rb0 & 0xFFFF, rb1 & 0xFFFF);
+
+                                let alpha0 = (a0 * 3 + a1 + 512) >> 10;
+                                let pr0 = (r0 * 3 + r1 + 2) >> 2;
+                                let pb0 = (b0 * 3 + b1 + 2) >> 2;
+                                let pg0 = (g0 * 3 + g1 + 2) >> 2;
+                                let inv0 = 255 - alpha0;
+                                let d0 = dc[0];
+                                let rb_m0 = ((pr0 << 16) | pb0) + (d0 & 0x00FF_00FF) * inv0 + 0x0080_0080;
+                                let out_rb0 = ((rb_m0 + ((rb_m0 >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                                let g_m0 = pg0 + ((d0 >> 8) & 0xFF) * inv0 + 128;
+                                let out0 = out_rb0 | ((g_m0 + (g_m0 >> 8)) & 0xFF00);
+                                dc[0] = if alpha0 == 0 { d0 } else { out0 };
+
+                                let alpha1 = (a0 + a1 * 3 + 512) >> 10;
+                                let pr1 = (r0 + r1 * 3 + 2) >> 2;
+                                let pb1 = (b0 + b1 * 3 + 2) >> 2;
+                                let pg1 = (g0 + g1 * 3 + 2) >> 2;
+                                let inv1 = 255 - alpha1;
+                                let d1 = dc[1];
+                                let rb_m1 = ((pr1 << 16) | pb1) + (d1 & 0x00FF_00FF) * inv1 + 0x0080_0080;
+                                let out_rb1 = ((rb_m1 + ((rb_m1 >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                                let g_m1 = pg1 + ((d1 >> 8) & 0xFF) * inv1 + 128;
+                                let out1 = out_rb1 | ((g_m1 + (g_m1 >> 8)) & 0xFF00);
+                                dc[1] = if alpha1 == 0 { d1 } else { out1 };
+                            }
+                        } else {
+                            for ((dc, ag_pair), rb_pair) in dst_tile[..pairs * 2]
+                                .chunks_exact_mut(2)
+                                .zip(v_ag_s.windows(2))
+                                .zip(v_rb.windows(2))
+                            {
+                                let (ag0, ag1) = (ag_pair[0], ag_pair[1]);
+                                let (rb0, rb1) = (rb_pair[0], rb_pair[1]);
+                                let (a0, a1) = (ag0 >> 16, ag1 >> 16);
+                                let (g0, g1) = (ag0 & 0xFFFF, ag1 & 0xFFFF);
+                                let (r0, r1) = (rb0 >> 16, rb1 >> 16);
+                                let (b0, b1) = (rb0 & 0xFFFF, rb1 & 0xFFFF);
+
+                                let alpha0 = (a0 * 3 + a1 + 512) >> 10;
+                                let pr0 = (r0 * 3 + r1 + 2) >> 2;
+                                let pb0 = (b0 * 3 + b1 + 2) >> 2;
+                                let pg0 = (g0 * 3 + g1 + 2) >> 2;
+                                let inv0 = 255 - alpha0;
+                                let d0 = dc[0];
+                                let rb_m0 = ((pr0 << 16) | pb0) + (d0 & 0x00FF_00FF) * inv0 + 0x0080_0080;
+                                let out_rb0 = ((rb_m0 + ((rb_m0 >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                                let ag_m0 = (((255 * alpha0) << 16) | pg0)
+                                    + ((d0 >> 8) & 0x00FF_00FF) * inv0
+                                    + 0x0080_0080;
+                                let out0 = ((ag_m0 + ((ag_m0 >> 8) & 0x00FF_00FF)) & 0xFF00_FF00) | out_rb0;
+                                dc[0] = if alpha0 == 0 { d0 } else { out0 };
+
+                                let alpha1 = (a0 + a1 * 3 + 512) >> 10;
+                                let pr1 = (r0 + r1 * 3 + 2) >> 2;
+                                let pb1 = (b0 + b1 * 3 + 2) >> 2;
+                                let pg1 = (g0 + g1 * 3 + 2) >> 2;
+                                let inv1 = 255 - alpha1;
+                                let d1 = dc[1];
+                                let rb_m1 = ((pr1 << 16) | pb1) + (d1 & 0x00FF_00FF) * inv1 + 0x0080_0080;
+                                let out_rb1 = ((rb_m1 + ((rb_m1 >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                                let ag_m1 = (((255 * alpha1) << 16) | pg1)
+                                    + ((d1 >> 8) & 0x00FF_00FF) * inv1
+                                    + 0x0080_0080;
+                                let out1 = ((ag_m1 + ((ag_m1 >> 8) & 0x00FF_00FF)) & 0xFF00_FF00) | out_rb1;
+                                dc[1] = if alpha1 == 0 { d1 } else { out1 };
+                            }
+                        }
+                        let done = pairs * 2;
+                        if done < tile_len {
+                            let mut u = u_rel0 + done as u64 * step_u as u64;
+                            let step_u64 = step_u as u64;
+                            for dst in &mut dst_tile[done..] {
+                                let lo = (u >> 32) as usize;
+                                let fx = ((u >> 24) & 0xFF) as u32;
+                                let ifx = 256 - fx;
+                                let ag_pair = &v_ag_s[lo..lo + 2];
+                                let (ag0, ag1) = (ag_pair[0], ag_pair[1]);
+                                let a_sum = (ag0 >> 16) * ifx + (ag1 >> 16) * fx;
+                                let alpha = (a_sum + 32768) >> 16;
+                                if alpha != 0 {
+                                    let rb_pair = &v_rb[lo..lo + 2];
+                                    let (rb0, rb1) = (rb_pair[0], rb_pair[1]);
+                                    let pr = ((rb0 >> 16) * ifx + (rb1 >> 16) * fx + 128) >> 8;
+                                    let pb = ((rb0 & 0xFFFF) * ifx + (rb1 & 0xFFFF) * fx + 128) >> 8;
+                                    let pg = ((ag0 & 0xFFFF) * ifx + (ag1 & 0xFFFF) * fx + 128) >> 8;
+                                    let inv = 255 - alpha;
+                                    let d = *dst;
+                                    let rb = ((pr << 16) | pb) + (d & 0x00FF_00FF) * inv + 0x0080_0080;
+                                    let out_rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                                    *dst = if !premul {
+                                        let g = pg + ((d >> 8) & 0xFF) * inv + 128;
+                                        out_rb | ((g + (g >> 8)) & 0xFF00)
+                                    } else {
+                                        let ag = (((255 * alpha) << 16) | pg)
+                                            + ((d >> 8) & 0x00FF_00FF) * inv
+                                            + 0x0080_0080;
+                                        ((ag + ((ag >> 8) & 0x00FF_00FF)) & 0xFF00_FF00) | out_rb
+                                    };
+                                }
+                                u += step_u64;
+                            }
+                        }
+                    } else if !premul {
+                        let mut u = u_rel0;
+                        let step_u64 = step_u as u64;
+                        for dst in dst_tile {
+                            let lo = (u >> 32) as usize;
+                            let fx = ((u >> 24) & 0xFF) as u32;
+                            let ifx = 256 - fx;
+                            let ag_pair = &v_ag_s[lo..lo + 2];
+                            let (ag0, ag1) = (ag_pair[0], ag_pair[1]);
+                            let a_sum = (ag0 >> 16) * ifx + (ag1 >> 16) * fx;
+                            let alpha = (a_sum + 32768) >> 16;
+                            if alpha != 0 {
+                                let rb_pair = &v_rb[lo..lo + 2];
+                                let (rb0, rb1) = (rb_pair[0], rb_pair[1]);
+                                let pr = ((rb0 >> 16) * ifx + (rb1 >> 16) * fx + 128) >> 8;
+                                let pb = ((rb0 & 0xFFFF) * ifx + (rb1 & 0xFFFF) * fx + 128) >> 8;
+                                let pg = ((ag0 & 0xFFFF) * ifx + (ag1 & 0xFFFF) * fx + 128) >> 8;
+                                let inv = 255 - alpha;
+                                let d = *dst;
+                                let rb = ((pr << 16) | pb) + (d & 0x00FF_00FF) * inv + 0x0080_0080;
+                                let out_rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                                let g = pg + ((d >> 8) & 0xFF) * inv + 128;
+                                *dst = out_rb | ((g + (g >> 8)) & 0xFF00);
+                            }
+                            u += step_u64;
+                        }
+                    } else {
+                        let mut u = u_rel0;
+                        let step_u64 = step_u as u64;
+                        for dst in dst_tile {
+                            let lo = (u >> 32) as usize;
+                            let fx = ((u >> 24) & 0xFF) as u32;
+                            let ifx = 256 - fx;
+                            let ag_pair = &v_ag_s[lo..lo + 2];
+                            let (ag0, ag1) = (ag_pair[0], ag_pair[1]);
+                            let a_sum = (ag0 >> 16) * ifx + (ag1 >> 16) * fx;
+                            let alpha = (a_sum + 32768) >> 16;
+                            if alpha != 0 {
+                                let rb_pair = &v_rb[lo..lo + 2];
+                                let (rb0, rb1) = (rb_pair[0], rb_pair[1]);
+                                let pr = ((rb0 >> 16) * ifx + (rb1 >> 16) * fx + 128) >> 8;
+                                let pb = ((rb0 & 0xFFFF) * ifx + (rb1 & 0xFFFF) * fx + 128) >> 8;
+                                let pg = ((ag0 & 0xFFFF) * ifx + (ag1 & 0xFFFF) * fx + 128) >> 8;
+                                let inv = 255 - alpha;
+                                let d = *dst;
+                                let rb = ((pr << 16) | pb) + (d & 0x00FF_00FF) * inv + 0x0080_0080;
+                                let out_rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+                                let ag = (((255 * alpha) << 16) | pg)
+                                    + ((d >> 8) & 0x00FF_00FF) * inv
+                                    + 0x0080_0080;
+                                *dst = ((ag + ((ag >> 8) & 0x00FF_00FF)) & 0xFF00_FF00) | out_rb;
+                            }
+                            u += step_u64;
+                        }
+                    }
+                    offset += tile_len;
+                }
+
+                // Right clamped edge (at most a couple pixels where u >= max_u).
+                if mid_end < span {
+                    let last0 = row0[iw_last];
+                    let last1 = row1[iw_last];
+                    let edge = blend_filtered_taps(dst_row[mid_end], [last0, last0, last1, last1], 0, fy, premul);
+                    if (last0 & last1) >= 0xFF00_0000 {
+                        dst_row[mid_end..].fill(edge);
+                    } else {
+                        for dst in &mut dst_row[mid_end..] {
+                            *dst = blend_filtered_taps(*dst, [last0, last0, last1, last1], 0, fy, premul);
+                        }
+                    }
+                }
+            } else {
+                // Heavy downscale (`iw > 2 * w`): 1-pass zero-alloc 32.32 fixed-point + SWAR bilinear.
+                let mut u = u0_raw;
+                for dst in dst_row {
+                    let uc = u.clamp(0, max_u) as u64;
+                    let x0 = (uc >> 32) as usize;
+                    let x1 = (x0 + 1).min(iw_last);
+                    let fx = ((uc >> 24) & 0xFF) as u32;
+                    *dst = blend_filtered_taps(*dst, [row0[x0], row0[x1], row1[x0], row1[x1]], fx, fy, premul);
+                    u += step_u;
+                }
             }
         }
         return;
@@ -1012,19 +1943,53 @@ fn paint_image_as(target: &mut Target, img: &Image, x: i32, y: i32, w: i32, h: i
     if w64 == iw {
         let sx_off = (tx0 - x) as usize;
         let span = (tx1 - tx0) as usize;
+        let one_to_one_y = h64 == ih;
         for ty in ty0..ty1 {
-            let srow = ((ty - sy0) as i64 * ih / h as i64) as usize * img.width + sx_off;
+            let sy = if one_to_one_y { (ty - sy0) as usize } else { ((ty - sy0) as i64 * ih / h64) as usize };
+            let srow = sy * img.width + sx_off;
             let row = (ty * target.stride) as usize + tx0 as usize;
             let src_slice = &img.pixels[srow..srow + span];
             let dst_slice = &mut target.pixels[row..row + span];
             if !premul {
-                for (dst, &s) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                let mut dst_chunks = dst_slice.chunks_exact_mut(4);
+                let mut src_chunks = src_slice.chunks_exact(4);
+                for (dc, sc) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+                    let (s0, s1, s2, s3) = (sc[0], sc[1], sc[2], sc[3]);
+                    if (s0 & s1 & s2 & s3) >= 0xFF00_0000 {
+                        dc[0] = s0 & 0x00FF_FFFF;
+                        dc[1] = s1 & 0x00FF_FFFF;
+                        dc[2] = s2 & 0x00FF_FFFF;
+                        dc[3] = s3 & 0x00FF_FFFF;
+                    } else {
+                        for (dst, &s) in dc.iter_mut().zip(sc.iter()) {
+                            let a = s >> 24;
+                            if a == 255 { *dst = s & 0x00FF_FFFF; }
+                            else if a != 0 { *dst = blend(*dst, s, a); }
+                        }
+                    }
+                }
+                for (dst, &s) in dst_chunks.into_remainder().iter_mut().zip(src_chunks.remainder()) {
                     let a = s >> 24;
                     if a == 255 { *dst = s & 0x00FF_FFFF; }
                     else if a != 0 { *dst = blend(*dst, s, a); }
                 }
             } else {
-                for (dst, &s) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                let mut dst_chunks = dst_slice.chunks_exact_mut(4);
+                let mut src_chunks = src_slice.chunks_exact(4);
+                for (dc, sc) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+                    let (s0, s1, s2, s3) = (sc[0], sc[1], sc[2], sc[3]);
+                    if (s0 & s1 & s2 & s3) >= 0xFF00_0000 {
+                        dc[0] = s0 | 0xFF00_0000;
+                        dc[1] = s1 | 0xFF00_0000;
+                        dc[2] = s2 | 0xFF00_0000;
+                        dc[3] = s3 | 0xFF00_0000;
+                    } else {
+                        for (dst, &s) in dc.iter_mut().zip(sc.iter()) {
+                            *dst = blend_premul(*dst, s, s >> 24);
+                        }
+                    }
+                }
+                for (dst, &s) in dst_chunks.into_remainder().iter_mut().zip(src_chunks.remainder()) {
                     *dst = blend_premul(*dst, s, s >> 24);
                 }
             }
@@ -1037,7 +2002,7 @@ fn paint_image_as(target: &mut Target, img: &Image, x: i32, y: i32, w: i32, h: i
     let step_q = (iw / w64) as usize;
     let step_r = iw % w64;
     for ty in ty0..ty1 {
-        let srow = ((ty - sy0) as i64 * ih / h as i64) as usize * img.width;
+        let srow = ((ty - sy0) as i64 * ih / h64) as usize * img.width;
         let row = (ty * target.stride) as usize;
         let mut sx = sx_start;
         let mut rem = rem_start;
@@ -1068,35 +2033,64 @@ fn paint_image_as(target: &mut Target, img: &Image, x: i32, y: i32, w: i32, h: i
     }
 }
 
-// Map destination pixel centers to source centers in 8-bit fixed point.
-fn filter_axis(offset: i32, source: i64, dest: i32) -> (usize, usize, u32) {
-    let pos = (((2 * offset as i64 + 1) * source * 128 / dest as i64) - 128)
-        .clamp(0, (source - 1) * 256);
-    let lo = pos / 256;
-    (lo as usize, (lo + 1).min(source - 1) as usize, (pos % 256) as u32)
-}
-
-fn filtered_pixel(taps: [u32; 4], fx: u32, fy: u32) -> u32 {
-    let mut weights = [(256 - fx) * (256 - fy), fx * (256 - fy), (256 - fx) * fy, fx * fy];
-    // Video frames and JPEGs have full coverage. Fixed-point normalization saves
-    // three variable divisions per output pixel and keeps the same rounding.
-    if taps[0] & taps[1] & taps[2] & taps[3] >= 0xff00_0000 {
-        let channel = |shift: u32| -> u32 {
-            let total: u32 = (0..4).map(|i| ((taps[i] >> shift) & 255) * weights[i]).sum();
-            (total + 32768) >> 16
-        };
-        return 0xff00_0000 | (channel(16) << 16) | (channel(8) << 8) | channel(0);
+/// Fused bilinear 4-tap filter + source-over composite in SWAR with zero integer divisions.
+/// Avoids unpremultiplying by coverage sum only to re-multiply by alpha in `blend`/`blend_premul`.
+#[inline(always)]
+fn blend_filtered_taps(dst: u32, taps: [u32; 4], fx: u32, fy: u32, premul: bool) -> u32 {
+    let ifx = 256 - fx;
+    let ify = 256 - fy;
+    let w00 = ifx * ify;
+    let w10 = fx * ify;
+    let w01 = ifx * fy;
+    let w11 = fx * fy;
+    if (taps[0] & taps[1] & taps[2] & taps[3]) >= 0xFF00_0000 {
+        let pack_rb = |p: u32| (p as u64 & 0xFF) | ((p as u64 & 0x00FF_0000) << 16);
+        let rb = pack_rb(taps[0]) * w00 as u64
+            + pack_rb(taps[1]) * w10 as u64
+            + pack_rb(taps[2]) * w01 as u64
+            + pack_rb(taps[3]) * w11 as u64
+            + 0x0000_8000_0000_8000;
+        let g = ((taps[0] >> 8) & 0xFF) * w00
+            + ((taps[1] >> 8) & 0xFF) * w10
+            + ((taps[2] >> 8) & 0xFF) * w01
+            + ((taps[3] >> 8) & 0xFF) * w11
+            + 32768;
+        let rgb = (((rb >> 48) as u32) << 16) | (((g >> 16) & 0xFF) << 8) | ((rb >> 16) as u32 & 0xFF);
+        return if premul { 0xFF00_0000 | rgb } else { rgb };
     }
-    // Weight colors by coverage so a transparent texel cannot introduce a fringe.
-    for (weight, pixel) in weights.iter_mut().zip(taps) { *weight *= pixel >> 24; }
-    let sum: u32 = weights.iter().sum();
-    if sum == 0 { return 0; }
+    let wa00 = w00 * (taps[0] >> 24);
+    let wa10 = w10 * (taps[1] >> 24);
+    let wa01 = w01 * (taps[2] >> 24);
+    let wa11 = w11 * (taps[3] >> 24);
+    let sum = wa00 + wa10 + wa01 + wa11;
+    if sum == 0 { return dst; }
     let alpha = (sum + 32768) >> 16;
-    let channel = |shift: u32| -> u32 {
-        let total: u32 = (0..4).map(|i| ((taps[i] >> shift) & 255) * weights[i]).sum();
-        (total + sum / 2) / sum
-    };
-    (alpha << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+    if alpha == 0 { return dst; }
+    let pack_rb = |p: u32| (p as u64 & 0xFF) | ((p as u64 & 0x00FF_0000) << 16);
+    let rb_tot = pack_rb(taps[0]) * wa00 as u64
+        + pack_rb(taps[1]) * wa10 as u64
+        + pack_rb(taps[2]) * wa01 as u64
+        + pack_rb(taps[3]) * wa11 as u64
+        + 0x0000_8000_0000_8000;
+    let pr = ((rb_tot >> 48) & 0xFFFF) as u32;
+    let pb = ((rb_tot >> 16) & 0xFFFF) as u32;
+    let g_tot = ((taps[0] >> 8) & 0xFF) * wa00
+        + ((taps[1] >> 8) & 0xFF) * wa10
+        + ((taps[2] >> 8) & 0xFF) * wa01
+        + ((taps[3] >> 8) & 0xFF) * wa11;
+    let pg = (g_tot + 32768) >> 16;
+    let inv = 255 - alpha;
+    let rb = ((pr << 16) | pb) + (dst & 0x00FF_00FF) * inv + 0x0080_0080;
+    let out_rb = ((rb + ((rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    if !premul {
+        let g = pg + ((dst >> 8) & 0xFF) * inv + 128;
+        let out_g = (g + (g >> 8)) & 0xFF00;
+        out_rb | out_g
+    } else {
+        let ag = ((255 * alpha) << 16 | pg) + ((dst >> 8) & 0x00FF_00FF) * inv + 0x0080_0080;
+        let out_ag = (ag + ((ag >> 8) & 0x00FF_00FF)) & 0xFF00_FF00;
+        out_ag | out_rb
+    }
 }
 
 /// Draws `text` with its pen starting at page (`x`, `baseline`).
@@ -1119,10 +2113,10 @@ fn text_run_measured(target: &mut Target, fonts: &mut Fonts, x: i32, baseline: i
     let mut glyphs = core::mem::take(&mut fonts.glyph_scratch);
     glyphs.clear();
     let mut any = false;
-    let pen = fonts.advances(text, font, |c, g, pen| {
+    let pen = fonts.advances_cached(text, font, |c, g, pen, raw_adv| {
         any = true;
         if let Some((f, id)) = g {
-            if !c.is_whitespace() { glyphs.push((f, id, c, pen)); }
+            if !c.is_whitespace() { glyphs.push((f, id, c, pen, raw_adv)); }
         }
     });
     let bold_extra = if font.bold && any { font.size * 256 / 24 } else { 0 };
@@ -1131,11 +2125,10 @@ fn text_run_measured(target: &mut Target, fonts: &mut Fonts, x: i32, baseline: i
     let size64 = (size * 64) as u32;
     let slant = font.italic.then_some(asc + pad);
     let italic_pad = if font.italic { ((asc + pad) * 13) >> 6 } else { 0 };
-    for &(f, id, c, gpen) in &glyphs {
+    for &(f, id, c, gpen, raw_adv) in &glyphs {
         let at = x256 + gpen;
         let gx = (at >> 8) - pad;
-        let face = fonts.faces().face(f);
-        let adv = (face.advance(id, size64) + 255) / 256;
+        let adv = (raw_adv + 255) / 256;
         let w = (adv + 2 * pad).clamp(1, 255) as usize;
         if gx + w as i32 + smear + italic_pad <= bx0 || gx - italic_pad >= bx1 { continue; }
         let phase = ((at & 255) / 64) as u8;
@@ -1399,5 +2392,458 @@ mod strip_tests {
         assert_eq!(group_name("http://10.0.2.2:8080/p/a"), "10.0.2.2");
         assert_eq!(group_name("about:blank"), "");
         assert_eq!(group_name("https://www.bbc.co.uk/news"), "bbc");
+    }
+}
+
+#[cfg(test)]
+mod swar_paint_tests {
+    use super::*;
+
+    fn blend_ref(dst: u32, src: u32, alpha: u32) -> u32 {
+        if alpha >= 255 { return src & 0x00FF_FFFF; }
+        if alpha == 0 { return dst; }
+        let mix = |s: u32| ((((src >> s) & 0xFF) * alpha + ((dst >> s) & 0xFF) * (255 - alpha) + 127) / 255) << s;
+        mix(16) | mix(8) | mix(0)
+    }
+
+    fn blend_premul_ref(dst: u32, src: u32, alpha: u32) -> u32 {
+        if alpha == 0 { return dst; }
+        let src = (src & 0x00FF_FFFF) | 0xFF00_0000;
+        let mix = |s: u32| ((((src >> s) & 0xFF) * alpha + ((dst >> s) & 0xFF) * (255 - alpha) + 127) / 255) << s;
+        mix(24) | mix(16) | mix(8) | mix(0)
+    }
+
+    fn filter_axis_ref(offset: i32, source: i64, dest: i32) -> (usize, usize, u32) {
+        let pos = (((2 * offset as i64 + 1) * source * 128 / dest as i64) - 128)
+            .clamp(0, (source - 1) * 256);
+        let lo = pos / 256;
+        (lo as usize, (lo + 1).min(source - 1) as usize, (pos % 256) as u32)
+    }
+
+    fn filtered_pixel_ref(taps: [u32; 4], fx: u32, fy: u32) -> u32 {
+        let mut weights = [(256 - fx) * (256 - fy), fx * (256 - fy), (256 - fx) * fy, fx * fy];
+        if taps[0] & taps[1] & taps[2] & taps[3] >= 0xff00_0000 {
+            let channel = |shift: u32| -> u32 {
+                let total: u32 = (0..4).map(|i| ((taps[i] >> shift) & 255) * weights[i]).sum();
+                (total + 32768) >> 16
+            };
+            return 0xff00_0000 | (channel(16) << 16) | (channel(8) << 8) | channel(0);
+        }
+        for (weight, pixel) in weights.iter_mut().zip(taps) { *weight *= pixel >> 24; }
+        let sum: u32 = weights.iter().sum();
+        if sum == 0 { return 0; }
+        let alpha = (sum + 32768) >> 16;
+        let channel = |shift: u32| -> u32 {
+            let total: u32 = (0..4).map(|i| ((taps[i] >> shift) & 255) * weights[i]).sum();
+            (total + sum / 2) / sum
+        };
+        (alpha << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+    }
+
+    fn paint_image_ref(target: &mut Target, img: &Image, x: i32, y: i32, w: i32, h: i32) {
+        let (iw, ih) = (img.width as i64, img.height as i64);
+        let sy0 = y - target.scroll + target.top;
+        let (bx0, by0, bx1, by1) = target.bounds();
+        let (ty0, ty1) = (sy0.max(by0), (sy0 + h).min(by1));
+        let (tx0, tx1) = (x.max(bx0), (x + w).min(bx1));
+        if tx0 >= tx1 || ty0 >= ty1 { return; }
+        let columns: Vec<_> = (tx0..tx1).map(|tx| filter_axis_ref(tx - x, iw, w)).collect();
+        for ty in ty0..ty1 {
+            let (y0, y1, fy) = filter_axis_ref(ty - sy0, ih, h);
+            let row0 = &img.pixels[y0 * img.width..][..img.width];
+            let row1 = &img.pixels[y1 * img.width..][..img.width];
+            let start = (ty * target.stride + tx0) as usize;
+            for (dst, &(x0, x1, fx)) in target.pixels[start..].iter_mut().zip(&columns) {
+                let src = filtered_pixel_ref([row0[x0], row0[x1], row1[x0], row1[x1]], fx, fy);
+                *dst = if target.premul {
+                    blend_premul_ref(*dst, src, src >> 24)
+                } else {
+                    blend_ref(*dst, src, src >> 24)
+                };
+            }
+        }
+    }
+
+    fn max_channel_diff(a: &[u32], b: &[u32]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        let mut worst = 0u8;
+        for (&pa, &pb) in a.iter().zip(b.iter()) {
+            for shift in [0u32, 8, 16, 24] {
+                let ca = ((pa >> shift) & 0xFF) as i32;
+                let cb = ((pb >> shift) & 0xFF) as i32;
+                worst = worst.max((ca - cb).unsigned_abs() as u8);
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn div255_is_bit_exact_for_all_valid_inputs() {
+        for t in 0u32..=65534 {
+            assert_eq!(div255(t), t / 255, "div255 mismatch at t={t}");
+        }
+    }
+
+    #[test]
+    fn blend_and_blend_premul_are_0_lsb_bit_exact_across_all_16m_triples() {
+        // Exhaustively verify ALL 256 x 256 x 256 (dst, src, alpha) combinations across
+        // R, G, B (and A for premul), with distinct channel values in each lane to catch
+        // any cross-lane SWAR carry bug.
+        for alpha in 0u32..=255 {
+            for src_c in 0u32..=255 {
+                let src_r = src_c;
+                let src_g = (src_c.wrapping_mul(3) ^ 0x5A) & 0xFF;
+                let src_b = 255 - src_c;
+                let src = (src_r << 16) | (src_g << 8) | src_b;
+                for dst_c in 0u32..=255 {
+                    let dst_a = (dst_c ^ 0xA5) & 0xFF;
+                    let dst_r = dst_c;
+                    let dst_g = 255 - dst_c;
+                    let dst_b = (dst_c.wrapping_mul(5) + 17) & 0xFF;
+                    let dst = (dst_a << 24) | (dst_r << 16) | (dst_g << 8) | dst_b;
+                    assert_eq!(
+                        blend(dst, src, alpha),
+                        blend_ref(dst, src, alpha),
+                        "blend mismatch at dst=0x{dst:08x} src=0x{src:08x} a={alpha}"
+                    );
+                    assert_eq!(
+                        blend_premul(dst, src, alpha),
+                        blend_premul_ref(dst, src, alpha),
+                        "blend_premul mismatch at dst=0x{dst:08x} src=0x{src:08x} a={alpha}"
+                    );
+                }
+            }
+        }
+        // Verify span helpers match scalar reference on every alpha 1..=254.
+        let base: Vec<u32> = (0u32..256)
+            .map(|i| ((i ^ 0x3C) << 24) | (i << 16) | ((255 - i) << 8) | ((i * 7) & 0xFF))
+            .collect();
+        for alpha in 1u32..=254 {
+            let color = (alpha << 24) | ((alpha ^ 0xFF) << 16) | (((alpha * 3) & 0xFF) << 8) | alpha;
+            let mut got = base.clone();
+            blend_span_const(&mut got, color, alpha);
+            for (i, &p) in got.iter().enumerate() {
+                assert_eq!(p, blend_ref(base[i], color, alpha));
+            }
+            let mut got_p = base.clone();
+            blend_premul_span_const(&mut got_p, color, alpha);
+            for (i, &p) in got_p.iter().enumerate() {
+                assert_eq!(p, blend_premul_ref(base[i], color, alpha));
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_is_0_lsb_bit_exact_across_all_modes() {
+        let (w, h) = (37usize, 19usize);
+        let mut bits = alloc::vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                bits[y * w + x] = match (x + y * 3) % 9 {
+                    0 | 1 | 2 => 0,
+                    3 => 255,
+                    4 => 1,
+                    5 => 254,
+                    _ => ((x * 29 + y * 47) & 0xFF) as u8,
+                };
+            }
+        }
+        let (tw, th) = (64i32, 48i32);
+        let init: Vec<u32> = (0..(tw * th) as u32)
+            .map(|i| ((i.wrapping_mul(17) & 0xFF) << 24) | (i.wrapping_mul(0x0103_0507) & 0x00FF_FFFF))
+            .collect();
+
+        for premul in [false, true] {
+            for a in [0u32, 1, 17, 128, 254, 255] {
+                let color = (a << 24) | 0x003A_9CE4;
+                for smear in [0i32, 1, 2] {
+                    for slant in [None, Some(12)] {
+                        let mut got = init.clone();
+                        let mut expected = init.clone();
+                        let mut t = Target {
+                            pixels: &mut got,
+                            width: tw,
+                            height: th,
+                            scroll: 0,
+                            top: 0,
+                            premul,
+                            clip: Some([5, 4, 48, 36]),
+                            stride: tw,
+                        };
+                        t.coverage(9, 7, w, h, &bits, color, smear, slant);
+
+                        // Scalar reference coverage
+                        let (bx0, by0, bx1, by1) = (5i32, 4i32, 53i32, 40i32);
+                        if a != 0 {
+                            let gy0 = (by0 - 7).max(0);
+                            let gy1 = (by1 - 7).min(h as i32);
+                            for gy in gy0..gy1 {
+                                let py = 7 + gy;
+                                let rx = 9 + slant.map_or(0, |base| (((base - gy) * 13) >> 6) - ((base * 13) >> 7));
+                                let gx0 = (bx0 - rx).max(0);
+                                let gx1 = (bx1 - rx).min(w as i32 + smear);
+                                if gx0 >= gx1 { continue; }
+                                let row = (py * tw) as usize;
+                                let brow = gy as usize * w;
+                                for gx in gx0..gx1 {
+                                    let mut c = 0u32;
+                                    let s0 = (gx - (w as i32 - 1)).max(0);
+                                    let s1 = smear.min(gx);
+                                    for s in s0..=s1 {
+                                        c = c.max(bits[brow + (gx - s) as usize] as u32);
+                                    }
+                                    if c == 0 { continue; }
+                                    let p = &mut expected[row + (rx + gx) as usize];
+                                    *p = if premul {
+                                        blend_premul_ref(*p, color, c * a / 255)
+                                    } else {
+                                        blend_ref(*p, color, c * a / 255)
+                                    };
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            got, expected,
+                            "coverage mismatch premul={premul} a={a} smear={smear} slant={slant:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bilinear_u64_and_composite_premul_are_0_lsb_exact() {
+        // Exhaustive check of composite_premul_over_rgb across all (dst_c, sa) pairs.
+        for sa in 0u32..=255 {
+            for d in 0u32..=255 {
+                let s = (d * sa / 255).min(sa);
+                let src = (sa << 24) | (s << 16) | ((sa - s) << 8) | (s ^ (sa & 0xF)).min(255);
+                let dst = (d << 16) | ((255 - d) << 8) | ((d.wrapping_mul(3)) & 0xFF);
+                let mix = |dc: u32, sc: u32| (sc + dc * (255 - sa) / 255).min(255);
+                let expected = mix((dst >> 16) & 0xFF, (src >> 16) & 0xFF) << 16
+                    | mix((dst >> 8) & 0xFF, (src >> 8) & 0xFF) << 8
+                    | mix(dst & 0xFF, src & 0xFF);
+                assert_eq!(composite_premul_over_rgb(dst, src), expected);
+            }
+        }
+        // Bilinear u64 exactness across corners, midpoints, and pseudo-random quads.
+        let quads = [
+            [0x0000_0000u32, 0xFFFF_FFFF, 0x8040_2010, 0xFF12_3456],
+            [0xFFFE_FDFC, 0x0102_0304, 0x7F80_8182, 0xAABB_CCDD],
+            [0xFFFF_00FF, 0x00FF_FF00, 0xFF00_FF00, 0x8080_8080],
+        ];
+        for &[p00, p10, p01, p11] in &quads {
+            for fu in [0u32, 1, 64, 127, 128, 192, 255] {
+                for fv in [0u32, 1, 64, 127, 128, 192, 255] {
+                    let lerp = |s: u32| {
+                        let ch = |p: u32| (p >> s) & 0xFF;
+                        let top = ch(p00) * (256 - fu) + ch(p10) * fu;
+                        let low = ch(p01) * (256 - fu) + ch(p11) * fu;
+                        ((top * (256 - fv) + low * fv) >> 16) & 0xFF
+                    };
+                    let expected = (lerp(24) << 24) | (lerp(16) << 16) | (lerp(8) << 8) | lerp(0);
+                    assert_eq!(bilinear_u64_exact(p00, p10, p01, p11, fu, fv), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paint_image_as_parity_within_1_lsb_across_scales_and_alpha() {
+        let make_img = |w: usize, h: usize, opaque: bool| {
+            let mut pixels = Vec::with_capacity(w * h);
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x * 255 / w.max(1)) ^ ((y & 15) * 13)) as u32 & 0xFF;
+                    let g = ((y * 255 / h.max(1)) + ((x & 7) * 19)) as u32 & 0xFF;
+                    let b = ((x + y * 5) * 7) as u32 & 0xFF;
+                    let a = if opaque { 0xFF } else { ((x * 37 + y * 53) % 256) as u32 };
+                    pixels.push((a << 24) | (r << 16) | (g << 8) | b);
+                }
+            }
+            Image { width: w, height: h, pixels }
+        };
+
+        let cases = [
+            // (src_w, src_h, dst_w, dst_h, opaque, premul, clip)
+            (64, 36, 128, 72, true, false, None),
+            (64, 36, 128, 72, false, false, None),
+            (64, 36, 128, 72, false, true, None),
+            (73, 41, 197, 113, true, false, Some([11, 7, 160, 90])),
+            (73, 41, 197, 113, false, false, Some([11, 7, 160, 90])),
+            (137, 89, 91, 53, true, false, None),
+            (137, 89, 91, 53, false, true, None),
+            (200, 120, 40, 30, true, false, None),  // heavy downscale (>2x)
+            (200, 120, 40, 30, false, false, None), // heavy downscale alpha
+        ];
+
+        for (sw, sh, dw, dh, opaque, premul, clip) in cases {
+            let img = make_img(sw, sh, opaque);
+            let bg = if premul { 0x8033_5577u32 } else { 0x0033_5577u32 };
+            let mut got = alloc::vec![bg; (dw * dh) as usize];
+            let mut expected = alloc::vec![bg; (dw * dh) as usize];
+            {
+                let mut t = Target {
+                    pixels: &mut got,
+                    width: dw,
+                    height: dh,
+                    scroll: 0,
+                    top: 0,
+                    premul,
+                    clip,
+                    stride: dw,
+                };
+                paint_image_as(&mut t, &img, 0, 0, dw, dh, false);
+            }
+            {
+                let mut t = Target {
+                    pixels: &mut expected,
+                    width: dw,
+                    height: dh,
+                    scroll: 0,
+                    top: 0,
+                    premul,
+                    clip,
+                    stride: dw,
+                };
+                paint_image_ref(&mut t, &img, 0, 0, dw, dh);
+            }
+            let worst = max_channel_diff(&got, &expected);
+            assert!(
+                worst <= 1,
+                "paint_image_as exceeded 1 LSB ({worst}) for {sw}x{sh}->{dw}x{dh} opaque={opaque} premul={premul}"
+            );
+        }
+    }
+
+    #[test]
+    fn clip_linear_range_matches_brute_force() {
+        for step in [-7i64, -3, -1, 0, 1, 2, 5] {
+            for start in [-20i64, -5, 0, 4, 15] {
+                for (lo, hi) in [(-4i64, 12i64), (0, 8), (5, 5)] {
+                    let (a, b) = clip_linear_range(0, 20, start, step, lo, hi);
+                    for k in 0..20 {
+                        let v = start + k as i64 * step;
+                        let inside = v >= lo && v < hi;
+                        assert_eq!(
+                            k >= a && k < b,
+                            inside,
+                            "clip_linear_range mismatch step={step} start={start} [{lo},{hi}) k={k} -> ({a},{b})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reference scalar implementation of `paint_turned` resampling (exact pre-SWAR formula)
+    /// to prove our 43.20 fixed-point + scanline-clipped + SWAR path stays within <= 1 LSB.
+    fn paint_turned_ref(
+        page: &Page,
+        fonts: &mut Fonts,
+        target: &mut Target,
+        run: core::ops::Range<usize>,
+        m: [f32; 6],
+        outer: Option<[i32; 4]>,
+    ) {
+        let [a, b, c, d, e, f] = m;
+        let det = a * d - b * c;
+        if det.abs() < 1e-6 { return; }
+        let inv = [d / det, -b / det, -c / det, a / det];
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for item in &page.items[run.clone()] {
+            let (p, q, r, s) = item_extent(fonts, item);
+            x0 = x0.min(p); y0 = y0.min(q); x1 = x1.max(r); y1 = y1.max(s);
+        }
+        if x0 >= x1 || y0 >= y1 { return; }
+        let map = |x: f32, y: f32| (a * x + c * y + e, b * x + d * y + f);
+        let unmap = |x: f32, y: f32| { let (x, y) = (x - e, y - f); (inv[0] * x + inv[2] * y, inv[1] * x + inv[3] * y) };
+        let corners = [map(x0 as f32, y0 as f32), map(x1 as f32, y0 as f32), map(x0 as f32, y1 as f32), map(x1 as f32, y1 as f32)];
+        let (vx0, vy0, vx1, vy1) = target.bounds();
+        let to_page = |v: i32| v + target.scroll - target.top;
+        let (mut px0, mut py0, mut px1, mut py1) = (vx0 as f32, to_page(vy0) as f32, vx1 as f32, to_page(vy1) as f32);
+        if let Some([cx, cy, cw, ch]) = outer {
+            px0 = px0.max(cx as f32); py0 = py0.max(cy as f32);
+            px1 = px1.min((cx + cw) as f32); py1 = py1.min((cy + ch) as f32);
+        }
+        let dx0 = libm::floorf(corners.iter().map(|p| p.0).fold(f32::MAX, f32::min).max(px0)) as i32;
+        let dx1 = libm::ceilf(corners.iter().map(|p| p.0).fold(f32::MIN, f32::max).min(px1)) as i32;
+        let dy0 = libm::floorf(corners.iter().map(|p| p.1).fold(f32::MAX, f32::min).max(py0)) as i32;
+        let dy1 = libm::ceilf(corners.iter().map(|p| p.1).fold(f32::MIN, f32::max).min(py1)) as i32;
+        if dx0 >= dx1 || dy0 >= dy1 { return; }
+        let back = [unmap(dx0 as f32, dy0 as f32), unmap(dx1 as f32, dy0 as f32), unmap(dx0 as f32, dy1 as f32), unmap(dx1 as f32, dy1 as f32)];
+        let sx0 = (libm::floorf(back.iter().map(|p| p.0).fold(f32::MAX, f32::min)) as i32 - 1).max(x0);
+        let sx1 = (libm::ceilf(back.iter().map(|p| p.0).fold(f32::MIN, f32::max)) as i32 + 1).min(x1);
+        let sy0 = (libm::floorf(back.iter().map(|p| p.1).fold(f32::MAX, f32::min)) as i32 - 1).max(y0);
+        let sy1 = (libm::ceilf(back.iter().map(|p| p.1).fold(f32::MIN, f32::max)) as i32 + 1).min(y1);
+        let (sw, sh) = (sx1 - sx0, sy1 - sy0);
+        if sw <= 0 || sh <= 0 || sw as i64 * sh as i64 > 16 << 20 { return; }
+        let mut layer = alloc::vec![0u32; (sw * sh) as usize];
+        {
+            let mut t = Target { pixels: &mut layer, width: sw, height: sh, scroll: 0, top: 0, premul: true, clip: None, stride: sw };
+            for i in run.clone() {
+                let mut item = page.items[i].clone();
+                item.offset(-sx0, -sy0);
+                t.clip = page.clip_of(i).map(|[x, y, w, h]| [x - sx0, y - sy0, w, h]);
+                draw_item(&mut t, fonts, &item, 0);
+            }
+        }
+        let at = |x: i32, y: i32| if x < 0 || y < 0 || x >= sw || y >= sh { 0 } else { layer[(y * sw + x) as usize] };
+        for py in dy0..dy1 {
+            let ty = py - target.scroll + target.top;
+            let row = (ty * target.stride) as usize;
+            for px in dx0..dx1 {
+                let (u, v) = unmap(px as f32 + 0.5, py as f32 + 0.5);
+                let (u, v) = (u - sx0 as f32 - 0.5, v - sy0 as f32 - 0.5);
+                let (iu, iv) = (libm::floorf(u) as i32, libm::floorf(v) as i32);
+                if iu < -1 || iv < -1 || iu >= sw || iv >= sh { continue; }
+                let (fu, fv) = (((u - iu as f32) * 256.0) as u32, ((v - iv as f32) * 256.0) as u32);
+                let (p00, p10, p01, p11) = (at(iu, iv), at(iu + 1, iv), at(iu, iv + 1), at(iu + 1, iv + 1));
+                if p00 | p10 | p01 | p11 == 0 { continue; }
+                let lerp = |s: u32| {
+                    let ch = |p: u32| (p >> s) & 0xFF;
+                    let top = ch(p00) * (256 - fu) + ch(p10) * fu;
+                    let low = ch(p01) * (256 - fu) + ch(p11) * fu;
+                    ((top * (256 - fv) + low * fv) >> 16) & 0xFF
+                };
+                let (sa, sr, sg, sb) = (lerp(24), lerp(16), lerp(8), lerp(0));
+                if sa == 0 { continue; }
+                let dst = &mut target.pixels[row + px as usize];
+                let mix = |d: u32, s: u32| (s + d * (255 - sa) / 255).min(255);
+                *dst = mix((*dst >> 16) & 0xFF, sr) << 16 | mix((*dst >> 8) & 0xFF, sg) << 8 | mix(*dst & 0xFF, sb);
+            }
+        }
+    }
+
+    #[test]
+    fn paint_turned_parity_within_1_lsb_across_rotations_scales_and_skews() {
+        let mut fonts = Fonts::new().expect("bundled fonts");
+        let htmls = [
+            "<body style='margin:0;background:#eef2f7'><div style='margin:70px 0 0 70px;width:120px;height:100px;background:#1e3a5f;border-radius:10px;transform:rotate(23deg);padding:8px;color:#fff'><b>Rotated 23</b></div></body>",
+            "<body style='margin:0;background:#ffffff'><div style='margin:60px 0 0 60px;width:100px;height:60px;background:rgba(210,30,80,0.7);transform:rotate(-37deg) scale(1.3)'></div></body>",
+            "<body style='margin:0;background:#f0f4f8'><div style='margin:70px 0 0 70px;width:90px;height:70px;background:rgba(40,140,220,0.85);transform:skew(15deg,-10deg)'></div></body>",
+        ];
+        for (idx, html) in htmls.iter().enumerate() {
+            let page = sex_html::render(html, 280, 280, &fonts);
+            let k = page.item_transform.iter().copied().find(|&t| t != 0).expect("transform");
+            let start = page.item_transform.iter().position(|&t| t == k).unwrap();
+            let end = (start..page.items.len())
+                .find(|&j| page.item_transform[j] != k)
+                .unwrap_or(page.items.len());
+            let m = page.transforms[k as usize];
+            let mut got = alloc::vec![0x00EE_F2F7u32; 280 * 280];
+            let mut expected = got.clone();
+            {
+                let mut t = Target { pixels: &mut got, width: 280, height: 280, scroll: 0, top: 0, premul: false, clip: None, stride: 280 };
+                paint_turned(&page, &mut fonts, &mut t, start..end, m, None);
+            }
+            {
+                let mut t = Target { pixels: &mut expected, width: 280, height: 280, scroll: 0, top: 0, premul: false, clip: None, stride: 280 };
+                paint_turned_ref(&page, &mut fonts, &mut t, start..end, m, None);
+            }
+            let worst = max_channel_diff(&got, &expected);
+            assert!(worst <= 1, "paint_turned case {idx} exceeded 1 LSB: max diff = {worst}");
+        }
     }
 }
