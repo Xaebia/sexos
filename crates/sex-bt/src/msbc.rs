@@ -9,10 +9,11 @@
 //!   frame carrying 120 PCM samples = 7.5 ms). Over HCI transparent synchronous links
 //!   each frame travels in a 60-byte packet: 2-byte H2 header `[0x01, seq]` with `seq`
 //!   cycling `[0x08, 0x38, 0xC8, 0xF8]`, 57-byte mSBC frame, and 1 zero padding byte.
-//! - Reuses `sbc::{WINDOW8, MATRIX8, allocate, crc8}` (A2DP 1.3 Appendix B) directly so
-//!   no duplicate filter tables are stored.
+//! - Reuses `sbc::{WINDOW8, allocate, crc8_bytes, BitWriter, analyse8_window,
+//!   matrix8_synthesise, scale_from_max}` (A2DP 1.3 Appendix B) directly so no duplicate
+//!   filter tables or transform logic are stored.
 
-use crate::sbc::{self, Allocation, Config, Mode, MATRIX8, WINDOW8};
+use crate::sbc::{self, Allocation, BitWriter, Config, Mode, WINDOW8};
 
 /// mSBC frame syncword (HFP 1.7 Appendix A).
 pub const SYNCWORD: u8 = 0xAD;
@@ -46,17 +47,32 @@ const ALLOC_CFG: Config = Config {
     bitpool: BITPOOL,
 };
 
+const fn build_recip_levels() -> [u64; 17] {
+    let mut tbl = [0u64; 17];
+    let mut n = 2usize;
+    while n <= 16 {
+        let d = ((1u32 << n) - 1) as u128;
+        let q = (1u128 << 64) / d;
+        let r = (1u128 << 64) % d;
+        tbl[n] = (q + if r != 0 { 1 } else { 0 }) as u64;
+        n += 1;
+    }
+    tbl
+}
+
+/// Exact `ceil(2^64 / (2^n - 1))` reciprocals for `n in 2..=16`.
+/// For any `num < 2^48` and `d = 2^n - 1 < 2^16`, `((num as u128 * RECIP_LEVELS[n]) >> 64)`
+/// equals `num / d` exactly. mSBC reconstruction has `num <= (2 * 65535 + 1) << 24 < 2^42`.
+const RECIP_LEVELS: [u64; 17] = build_recip_levels();
+
 /// Compute the mSBC CRC-8 over header bytes 1..=2 (`0x00, 0x00`) and the 8 scale factors.
 /// Returns `0` when `frame` is shorter than 8 bytes (never panics).
 pub fn frame_crc(frame: &[u8]) -> u8 {
     if frame.len() < 8 {
         return 0;
     }
-    let mut buf = [0u8; 6];
-    buf[0] = frame[1];
-    buf[1] = frame[2];
-    buf[2..6].copy_from_slice(&frame[4..8]);
-    sbc::crc8(&buf, 48)
+    let crc = sbc::crc8_bytes(0x0F, &frame[1..3]);
+    sbc::crc8_bytes(crc, &frame[4..8])
 }
 
 /// Validate an mSBC frame's length, syncword, reserved header bytes, and CRC-8.
@@ -68,43 +84,68 @@ pub fn check_frame(frame: &[u8]) -> bool {
         && frame_crc(frame) == frame[3]
 }
 
-struct BitWriter<'a> {
-    out: &'a mut [u8],
-    at: usize,
-}
-
-impl BitWriter<'_> {
-    fn put(&mut self, value: u32, n: u32) {
-        for i in (0..n).rev() {
-            let bit = ((value >> i) & 1) as u8;
-            if let Some(b) = self.out.get_mut(self.at / 8) {
-                *b |= bit << (7 - self.at % 8);
-            }
-            self.at += 1;
-        }
-    }
-}
-
+/// Buffered MSB-first bit reader loading 32-bit big-endian words on refill.
 struct BitReader<'a> {
     src: &'a [u8],
-    at: usize,
+    acc: u64,
+    bits: u32,
+    pos: usize,
 }
 
-impl BitReader<'_> {
-    fn get(&mut self, n: u32) -> Option<u32> {
-        let mut v = 0u32;
-        for _ in 0..n {
-            let bit = (*self.src.get(self.at / 8)? >> (7 - self.at % 8)) & 1;
-            v = (v << 1) | bit as u32;
-            self.at += 1;
+impl<'a> BitReader<'a> {
+    #[inline]
+    fn new(src: &'a [u8]) -> Self {
+        Self { src, acc: 0, bits: 0, pos: 0 }
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        if self.bits <= 31 && self.pos + 4 <= self.src.len() {
+            let word = u32::from_be_bytes([
+                self.src[self.pos],
+                self.src[self.pos + 1],
+                self.src[self.pos + 2],
+                self.src[self.pos + 3],
+            ]);
+            self.acc = (self.acc << 32) | word as u64;
+            self.pos += 4;
+            self.bits += 32;
+        } else {
+            while self.bits <= 56 && self.pos < self.src.len() {
+                self.acc = (self.acc << 8) | self.src[self.pos] as u64;
+                self.pos += 1;
+                self.bits += 8;
+            }
         }
+    }
+
+    #[inline]
+    fn get(&mut self, n: u32) -> Option<u32> {
+        if n == 0 {
+            return Some(0);
+        }
+        if n > 32 {
+            return None;
+        }
+        if self.bits < n {
+            self.refill();
+            if self.bits < n {
+                return None;
+            }
+        }
+        self.bits -= n;
+        let mask = if n == 32 { u32::MAX } else { (1u32 << n) - 1 };
+        let v = ((self.acc >> self.bits) as u32) & mask;
+        self.acc &= (1u64 << self.bits) - 1;
         Some(v)
     }
 }
 
 /// Pure-integer mSBC encoder (16 kHz mono, 120 samples -> 57-byte frame).
 pub struct MsbcEncoder {
-    x: [i32; 80],
+    /// Mirrored circular analysis history (`2 * 80`), newest sample at `x_pos`.
+    x: [i32; 160],
+    x_pos: usize,
     seq: usize,
 }
 
@@ -116,72 +157,56 @@ impl Default for MsbcEncoder {
 
 impl MsbcEncoder {
     pub const fn new() -> Self {
-        Self { x: [0; 80], seq: 0 }
+        Self { x: [0; 160], x_pos: 0, seq: 0 }
     }
 
     pub fn reset(&mut self) {
-        self.x = [0; 80];
+        self.x = [0; 160];
+        self.x_pos = 0;
         self.seq = 0;
-    }
-
-    fn analyse(&mut self, input: &[i32; SUBBANDS]) -> [i32; SUBBANDS] {
-        let m = SUBBANDS;
-        let l = 10 * m;
-        self.x.copy_within(0..l - m, m);
-        for (i, &s) in input.iter().enumerate() {
-            self.x[m - 1 - i] = s;
-        }
-        let mut y = [0i64; 16];
-        for (k, yk) in y.iter_mut().enumerate() {
-            let mut acc = 0i64;
-            for j in 0..5 {
-                let i = k + j * 2 * m;
-                acc += WINDOW8[i] as i64 * self.x[i] as i64;
-            }
-            *yk = acc >> 8; // Q16
-        }
-        let mut s = [0i32; SUBBANDS];
-        for (i, si) in s.iter_mut().enumerate() {
-            let mut acc = 0i64;
-            for (k, &yk) in y.iter().enumerate() {
-                acc += MATRIX8[i * 2 * m + k] as i64 * yk;
-            }
-            *si = (acc >> 23) as i32; // Q31 -> Q8
-        }
-        s
     }
 
     /// Encode exactly 120 mono 16 kHz PCM samples into a 57-byte mSBC frame.
     pub fn encode_frame(&mut self, pcm: &[i16; FRAME_SAMPLES], frame: &mut [u8; FRAME_BYTES]) {
         let mut sb = [[0i32; SUBBANDS]; BLOCKS];
-        for blk in 0..BLOCKS {
-            let mut input = [0i32; SUBBANDS];
-            for (i, slot) in input.iter_mut().enumerate() {
-                *slot = pcm[blk * SUBBANDS + i] as i32;
+        for (blk, blk_sb) in sb.iter_mut().enumerate() {
+            let pos = if self.x_pos == 0 { 72 } else { self.x_pos - 8 };
+            self.x_pos = pos;
+            let src = &pcm[blk * SUBBANDS..(blk + 1) * SUBBANDS];
+            for (i, &s) in src.iter().enumerate() {
+                let idx = pos + 7 - i;
+                let v = s as i32;
+                self.x[idx] = v;
+                self.x[idx + 80] = v;
             }
-            sb[blk] = self.analyse(&input);
+            let win: &[i32; 80] = (&self.x[pos..pos + 80]).try_into().unwrap();
+            *blk_sb = sbc::analyse8_window(win);
         }
         let mut scf = [[0u8; 8]; 2];
-        for s in 0..SUBBANDS {
-            let max = (0..BLOCKS)
-                .map(|b| sb[b][s].unsigned_abs())
-                .max()
-                .unwrap_or(0);
-            let mut f = 0u8;
-            while f < 15 && max >= 1u32 << (f as u32 + 9) {
-                f += 1;
+        for (s, scf_slot) in scf[0].iter_mut().enumerate() {
+            let mut max = 0u32;
+            for block in &sb {
+                let a = block[s].unsigned_abs();
+                if a > max {
+                    max = a;
+                }
             }
-            scf[0][s] = f;
+            *scf_slot = sbc::scale_from_max(max);
         }
         let bits = sbc::allocate(&ALLOC_CFG, &scf);
+        let mut qparams = [(0i64, 0i64, 0u32); SUBBANDS];
+        for s in 0..SUBBANDS {
+            let n = bits[0][s] as u32;
+            if n != 0 {
+                let f = scf[0][s] as u32;
+                qparams[s] = ((1i64 << n) - 1, 1i64 << (f + 9), f + 10);
+            }
+        }
         frame.fill(0);
         frame[0] = SYNCWORD;
-        let mut w = BitWriter {
-            out: &mut frame[4..],
-            at: 0,
-        };
-        for s in 0..SUBBANDS {
-            w.put(scf[0][s] as u32, 4);
+        let mut w = BitWriter::new(&mut frame[4..]);
+        for &v in &scf[0] {
+            w.put(v as u32, 4);
         }
         for block in &sb {
             for s in 0..SUBBANDS {
@@ -189,12 +214,12 @@ impl MsbcEncoder {
                 if n == 0 {
                     continue;
                 }
-                let levels = (1i64 << n) - 1;
-                let f = scf[0][s] as u32;
-                let q = ((block[s] as i64 + (1i64 << (f + 9))) * levels) >> (f + 10);
+                let (levels, bias, shift) = qparams[s];
+                let q = ((block[s] as i64 + bias) * levels) >> shift;
                 w.put(q.clamp(0, levels - 1) as u32, n);
             }
         }
+        w.flush();
         frame[3] = frame_crc(frame);
     }
 
@@ -205,9 +230,8 @@ impl MsbcEncoder {
         pkt[0] = H2_SYNC_BYTE;
         pkt[1] = H2_SEQ_BYTES[self.seq & 3];
         self.seq = self.seq.wrapping_add(1);
-        let mut frame = [0u8; FRAME_BYTES];
-        self.encode_frame(pcm, &mut frame);
-        pkt[2..2 + FRAME_BYTES].copy_from_slice(&frame);
+        let frame: &mut [u8; FRAME_BYTES] = (&mut pkt[2..2 + FRAME_BYTES]).try_into().unwrap();
+        self.encode_frame(pcm, frame);
         pkt
     }
 }
@@ -215,7 +239,9 @@ impl MsbcEncoder {
 /// Pure-integer mSBC decoder with packet-loss concealment (PLC) using smooth decay over
 /// the previous decoded frame.
 pub struct MsbcDecoder {
-    v: [i32; 160],
+    /// Mirrored circular synthesis state (`2 * 160`), newest block at `v_pos`.
+    v: [i32; 320],
+    v_pos: usize,
     last_good: [i16; FRAME_SAMPLES],
     plc_streak: u32,
 }
@@ -229,44 +255,38 @@ impl Default for MsbcDecoder {
 impl MsbcDecoder {
     pub const fn new() -> Self {
         Self {
-            v: [0; 160],
+            v: [0; 320],
+            v_pos: 0,
             last_good: [0; FRAME_SAMPLES],
             plc_streak: 0,
         }
     }
 
     pub fn reset(&mut self) {
-        self.v = [0; 160];
+        self.v = [0; 320];
+        self.v_pos = 0;
         self.last_good = [0; FRAME_SAMPLES];
         self.plc_streak = 0;
     }
 
+    #[inline]
     fn synthesise(&mut self, s: &[i32; SUBBANDS], out: &mut [i16]) {
-        let m = SUBBANDS;
-        self.v.copy_within(0..20 * m - 2 * m, 2 * m);
-        for k in 0..2 * m {
+        let pos = if self.v_pos == 0 { 144 } else { self.v_pos - 16 };
+        self.v_pos = pos;
+        let row = sbc::matrix8_synthesise(s);
+        self.v[pos..pos + 16].copy_from_slice(&row);
+        self.v[pos + 160..pos + 176].copy_from_slice(&row);
+        let v: &[i32; 160] = (&self.v[pos..pos + 160]).try_into().unwrap();
+
+        // Fused polyphase windowing + sum (eliminates temporary `u[80]` and `w[80]` buffers).
+        // window(i) = -8 * WINDOW8[i] / 2^24; u[i] is Q8 -> shift 8 + 24 - 3 = 29.
+        for (j, sample) in out.iter_mut().enumerate().take(SUBBANDS) {
             let mut acc = 0i64;
-            for (i, &si) in s.iter().enumerate() {
-                acc += MATRIX8[i * 2 * m + k] as i64 * si as i64;
-            }
-            self.v[k] = (acc >> 15) as i32; // Q8
-        }
-        let mut u = [0i32; 80];
-        for i in 0..5 {
-            for j in 0..m {
-                u[i * 2 * m + j] = self.v[i * 4 * m + j];
-                u[i * 2 * m + j + m] = self.v[i * 4 * m + j + 3 * m];
-            }
-        }
-        let mut w = [0i64; 80];
-        for i in 0..10 * m {
-            // window(i) = -8 * WINDOW8[i] / 2^24; u[i] is Q8 -> shift 8 + 24 - 3 = 29.
-            w[i] = -(u[i] as i64) * (WINDOW8[i] as i64);
-        }
-        for (j, sample) in out.iter_mut().enumerate().take(m) {
-            let mut acc = 0i64;
-            for i in 0..10 {
-                acc += w[j + m * i];
+            for i in 0..5 {
+                let bv = i * 32 + j;
+                let bw = i * 16 + j;
+                acc -= v[bv] as i64 * WINDOW8[bw] as i64;
+                acc -= v[bv + 24] as i64 * WINDOW8[bw + 8] as i64;
             }
             let rounded = if acc >= 0 {
                 (acc + (1i64 << 28)) >> 29
@@ -283,16 +303,21 @@ impl MsbcDecoder {
         if !check_frame(frame) {
             return false;
         }
-        let mut r = BitReader {
-            src: &frame[4..FRAME_BYTES],
-            at: 0,
-        };
+        let mut r = BitReader::new(&frame[4..FRAME_BYTES]);
         let mut scf = [[0u8; 8]; 2];
-        for s in 0..SUBBANDS {
+        for slot in &mut scf[0] {
             let Some(v) = r.get(4) else { return false };
-            scf[0][s] = v as u8;
+            *slot = v as u8;
         }
         let bits = sbc::allocate(&ALLOC_CFG, &scf);
+        let mut rparams = [(0u32, 0i64, 0u64); SUBBANDS];
+        for s in 0..SUBBANDS {
+            let n = bits[0][s] as usize;
+            if n != 0 {
+                let shift = scf[0][s] as u32 + 9;
+                rparams[s] = (shift, 1i64 << shift, RECIP_LEVELS[n]);
+            }
+        }
         let mut sb = [[0i32; SUBBANDS]; BLOCKS];
         for block in &mut sb {
             for s in 0..SUBBANDS {
@@ -301,13 +326,15 @@ impl MsbcDecoder {
                     continue;
                 }
                 let Some(q) = r.get(n) else { return false };
-                let levels = (1i64 << n) - 1;
-                let shift = scf[0][s] as u32;
-                let num = (2 * q as i64 + 1) << (shift + 9);
-                let recon = (num / levels) - (1i64 << (shift + 9));
+                let (shift, bias, recip) = rparams[s];
+                let num = ((2 * q as u64 + 1) << shift) as u128;
+                let div = if n == 1 {
+                    num as i64
+                } else {
+                    ((num * recip as u128) >> 64) as i64
+                };
                 // `recon` is in Q8 over full-scale S16 (`2^(scf+1) * ((2q+1)/L - 1)`).
-                // Scale factor represents `2^(scf+1)` in Q8 -> `shift + 9` above.
-                // Check: when q = L - 1, (2L - 1)/L - 1 ~ +1 -> +2^(scf+9).
+                let recon = div - bias;
                 block[s] = recon.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
             }
         }
