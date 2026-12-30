@@ -114,10 +114,48 @@ pub fn named(name: &str) -> Option<char> {
     named_bytes(name.as_bytes())
 }
 
+/// Carry-free, borrow-free 32-byte-unrolled SWAR scan for `b'&'` (self-contained so
+/// `apps/kaleidoscope/src/html_text.rs` can include `entities.rs` via `#[path]`).
+#[inline]
+fn find_amp(hay: &[u8]) -> Option<usize> {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const AMP: u64 = 0x2626_2626_2626_2626;
+    #[inline(always)]
+    fn mask(w: u64) -> u64 {
+        let x = w ^ AMP;
+        !(((x & LO7).wrapping_add(LO7)) | x | LO7)
+    }
+    let len = hay.len();
+    let mut i = 0;
+    while i + 32 <= len {
+        let m0 = mask(u64::from_le_bytes(hay[i..i + 8].try_into().unwrap()));
+        let m1 = mask(u64::from_le_bytes(hay[i + 8..i + 16].try_into().unwrap()));
+        let m2 = mask(u64::from_le_bytes(hay[i + 16..i + 24].try_into().unwrap()));
+        let m3 = mask(u64::from_le_bytes(hay[i + 24..i + 32].try_into().unwrap()));
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 { return Some(i + (m0.trailing_zeros() >> 3) as usize); }
+            if m1 != 0 { return Some(i + 8 + (m1.trailing_zeros() >> 3) as usize); }
+            if m2 != 0 { return Some(i + 16 + (m2.trailing_zeros() >> 3) as usize); }
+            return Some(i + 24 + (m3.trailing_zeros() >> 3) as usize);
+        }
+        i += 32;
+    }
+    while i + 8 <= len {
+        let m = mask(u64::from_le_bytes(hay[i..i + 8].try_into().unwrap()));
+        if m != 0 { return Some(i + (m.trailing_zeros() >> 3) as usize); }
+        i += 8;
+    }
+    while i < len {
+        if hay[i] == b'&' { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
 /// Replaces character references (`&amp;`, `&#38;`, `&#x26;` and the common named ones).
 pub fn decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
-    let Some(mut at) = crate::parse::find_byte(bytes, b'&') else {
+    let Some(mut at) = find_amp(bytes) else {
         return String::from(raw);
     };
     let mut out = String::with_capacity(raw.len());
@@ -138,7 +176,7 @@ pub fn decode(raw: &str) -> String {
             }
         };
         emitted = next_scan;
-        match crate::parse::find_byte(&bytes[next_scan..], b'&') {
+        match find_amp(&bytes[next_scan..]) {
             Some(rel) => at = next_scan + rel,
             None => break,
         }
