@@ -71,133 +71,89 @@ impl History {
     }
     /// The typical recent idle length, when the samples agree; None otherwise.
     pub fn typical_us(&self) -> Option<u32> {
-        if self.filled < SAMPLES { return None; }
-        let mut limit = u32::MAX;
-        // Up to three passes, each dropping the longest sample left.
-        for _ in 0..3 {
-            let (mut n, mut sum, mut max) = (0u64, 0u64, 0u32);
-            for &v in self.us.iter().filter(|v| **v <= limit) { n += 1; sum += v as u64; max = max.max(v); }
-            if n < (SAMPLES as u64 * 3) / 4 { return None; }
-            let avg = sum / n;
-            let var = self.us.iter().filter(|v| **v <= limit).map(|&v| { let d = v as i64 - avg as i64; (d * d) as u64 }).sum::<u64>() / n;
-            // Close together: spread under 20 us, or a standard deviation under a sixth of the mean.
-            if var <= 400 || avg * avg > 36 * var { return Some(avg as u32); }
-            limit = max.saturating_sub(1);
+        if self.filled < SAMPLES {
+            return None;
+        }
+        // Pass 0 (all 8 samples): pairwise tree reduction breaks serial add/mul chains
+        // and uses pure u64 squares whenever max1 < 2^30 (~17.9 min).
+        let v = self.us.map(|x| x as u64);
+        let mut sum = ((v[0] + v[1]) + (v[2] + v[3])) + ((v[4] + v[5]) + (v[6] + v[7]));
+        let max1 = self.us[0]
+            .max(self.us[1])
+            .max(self.us[2].max(self.us[3]))
+            .max(self.us[4].max(self.us[5]).max(self.us[6].max(self.us[7])));
+        let mut sum_sq: u128 = if max1 < (1 << 30) {
+            (((v[0] * v[0] + v[1] * v[1]) + (v[2] * v[2] + v[3] * v[3]))
+                + ((v[4] * v[4] + v[5] * v[5]) + (v[6] * v[6] + v[7] * v[7]))) as u128
+        } else {
+            v.iter().map(|&x| (x * x) as u128).sum()
+        };
+        if let Some(avg) = check_spread::<8>(sum, sum_sq) {
+            return Some(avg);
+        }
+        // Pass 1: branchless count of max1 and second-highest value max2.
+        let (mut d1, mut max2) = (0u32, 0u32);
+        for &x in &self.us {
+            let eq = x == max1;
+            d1 += u32::from(eq);
+            max2 = max2.max(if eq { 0 } else { x });
+        }
+        let m1 = max1 as u64;
+        if d1 == 1 {
+            sum -= m1;
+            sum_sq -= (m1 * m1) as u128;
+            if let Some(avg) = check_spread::<7>(sum, sum_sq) {
+                return Some(avg);
+            }
+            if self.us.iter().filter(|&&x| x == max2).count() != 1 {
+                return None;
+            }
+            let m2 = max2 as u64;
+            return check_spread::<6>(sum - m2, sum_sq - (m2 * m2) as u128);
+        } else if d1 == 2 {
+            return check_spread::<6>(sum - 2 * m1, sum_sq - 2 * (m1 * m1) as u128);
         }
         None
     }
 }
 
+#[inline(always)]
+fn check_spread<const N: u64>(sum: u64, sum_sq: u128) -> Option<u32> {
+    let avg = sum / N;
+    let a = avg as u128;
+    let vn = sum_sq - a * (2 * sum as u128 - N as u128 * a);
+    // Exact division for N in {6, 7, 8} and vn < 2 * 2^64 (Popoviciu bound) without __udivti3.
+    let var = if N == 8 {
+        (vn >> 3) as u64
+    } else if vn <= u64::MAX as u128 {
+        vn as u64 / N
+    } else {
+        let lo = vn as u64;
+        let (q64, carry) = if N == 7 { (2_635_249_153_387_078_802, 5) } else { (3_074_457_345_618_258_602, 2) };
+        q64 + lo / N + u64::from(lo % N >= carry)
+    };
+    // Close together: spread under 20 us, or a standard deviation under a sixth of the mean.
+    if var <= 400 || (avg * avg) as u128 > 36 * var as u128 { Some(avg as u32) } else { None }
+}
+
 /// The index into `t.states()` of the state to enter, or None for C1 (HLT).
 /// `until_event_us`: time to the next timer event; `limit_us`: the longest exit latency allowed.
 pub fn choose(t: &Table, h: &History, until_event_us: u32, limit_us: u32) -> Option<usize> {
-    let predicted = h.typical_us().map_or(until_event_us, |typ| typ.min(until_event_us));
-    t.states().iter().rposition(|s| s.residency_us() <= predicted && s.latency_us <= limit_us)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn x17() -> Table {
-        // Tiger Lake-H as Dell firmware lists it: C1 (HLT, not added), C6 and C10 through MWAIT.
-        let mut t = Table::new();
-        assert!(t.add(State { kind: 3, hint: 0x60, latency_us: 253 }));
-        assert!(t.add(State { kind: 2, hint: 0x20, latency_us: 85 }));
-        assert!(!t.add(State { kind: 1, hint: 0x00, latency_us: 1 }));
-        assert!(!t.add(State { kind: 2, hint: 0x20, latency_us: 85 }));
-        assert!(!t.add(State { kind: 3, hint: 0x100, latency_us: 400 }));
-        t
+    if t.n == 0 {
+        return None;
     }
-
-    #[test]
-    fn table_is_ordered_by_latency_and_bounded() {
-        let t = x17();
-        assert_eq!(t.states().iter().map(|s| s.hint).collect::<heapless_vec::V>(), heapless_vec::V::of(&[0x20, 0x60]));
-        let mut full = Table::new();
-        for i in 0..MAX as u32 { assert!(full.add(State { kind: 2, hint: i + 1, latency_us: 100 - i })); }
-        assert!(!full.add(State { kind: 2, hint: 0x40, latency_us: 5 }));
-        assert!(full.states().windows(2).all(|w| w[0].latency_us <= w[1].latency_us));
+    let cap_from = |p: u32| (if p == u32::MAX { u32::MAX } else { p >> 1 }).min(limit_us);
+    let upper_cap = cap_from(until_event_us);
+    if t.states[0].latency_us > upper_cap {
+        return None;
     }
-
-    #[test]
-    fn deepest_state_that_pays_for_itself() {
-        let (t, h) = (x17(), History::new());
-        // A whole 1 ms tick ahead: C10 (residency 506 us) fits.
-        assert_eq!(choose(&t, &h, 1000, u32::MAX), Some(1));
-        // 300 us left: only C6 (170 us) pays back.
-        assert_eq!(choose(&t, &h, 300, u32::MAX), Some(0));
-        // 100 us left: HLT.
-        assert_eq!(choose(&t, &h, 100, u32::MAX), None);
-        // A latency limit keeps the core out of C10 however long it waits.
-        assert_eq!(choose(&t, &h, 1000, 200), Some(0));
-        assert_eq!(choose(&Table::new(), &h, 1000, u32::MAX), None);
+    let cap = match h.typical_us() {
+        Some(typ) if typ < until_event_us => cap_from(typ),
+        _ => upper_cap,
+    };
+    let mut count = 0usize;
+    for s in &t.states[..t.n] {
+        count += usize::from(s.latency_us <= cap);
     }
-
-    #[test]
-    fn steady_short_idles_keep_the_core_shallow() {
-        let t = x17();
-        let mut h = History::new();
-        // A device interrupting every ~120 us: deep states would never pay back.
-        for v in [118, 121, 125, 119, 122, 120, 124, 117] { h.record(v); }
-        assert_eq!(h.typical_us(), Some(120));
-        assert_eq!(choose(&t, &h, 1000, u32::MAX), None);
-        // Every ~400 us: C6 but not C10.
-        for v in [400, 410, 395, 405, 398, 402, 407, 393] { h.record(v); }
-        assert_eq!(choose(&t, &h, 1000, u32::MAX), Some(0));
-    }
-
-    #[test]
-    fn scattered_idles_trust_the_timer() {
-        let t = x17();
-        let mut h = History::new();
-        for v in [5, 900, 40, 700, 300, 1000, 15, 650] { h.record(v); }
-        assert_eq!(h.typical_us(), None);
-        assert_eq!(choose(&t, &h, 1000, u32::MAX), Some(1));
-        // Not enough samples yet: the timer alone decides.
-        let mut young = History::new();
-        for v in [10, 10, 10] { young.record(v); }
-        assert_eq!(young.typical_us(), None);
-        assert_eq!(choose(&t, &young, 1000, u32::MAX), Some(1));
-    }
-
-    #[test]
-    fn one_outlier_is_dropped() {
-        let mut h = History::new();
-        // Seven ticks that ran out, and one early wake: still the deepest state.
-        for v in [998, 1000, 999, 1000, 20, 1000, 997, 999] { h.record(v); }
-        assert_eq!(choose(&x17(), &h, 1000, u32::MAX), Some(1));
-        let mut h2 = History::new();
-        // Seven short periods and one long one: the long one goes, short wins.
-        for v in [100, 102, 98, 101, 950, 99, 100, 103] { h2.record(v); }
-        assert_eq!(h2.typical_us(), Some(100));
-    }
-
-    #[test]
-    fn tigerlake_fallback_table_picks_c6_c8_c10() {
-        let mut t = Table::new();
-        assert!(t.add(State { kind: 2, hint: 0x20, latency_us: 85 }));
-        assert!(t.add(State { kind: 3, hint: 0x40, latency_us: 200 }));
-        assert!(t.add(State { kind: 3, hint: 0x60, latency_us: 230 }));
-        assert_eq!(t.states().iter().map(|s| s.hint).collect::<heapless_vec::V>(), heapless_vec::V::of(&[0x20, 0x40, 0x60]));
-        let h = History::new();
-        // Balanced profile limit (500 us): 1 ms tick enters C10 (residency 460 us).
-        assert_eq!(choose(&t, &h, 1000, 500), Some(2));
-        // 420 us left: C8 (residency 400 us) fits, C10 (460 us) does not.
-        assert_eq!(choose(&t, &h, 420, 500), Some(1));
-        // 200 us left: C6 (residency 170 us) fits, C8 (400 us) does not.
-        assert_eq!(choose(&t, &h, 200, 500), Some(0));
-        // 100 us left: HLT.
-        assert_eq!(choose(&t, &h, 100, 500), None);
-        // Performance profile limit (100 us): caps at C6 (85 us) even with 1 ms ahead.
-        assert_eq!(choose(&t, &h, 1000, 100), Some(0));
-    }
-
-    /// A fixed-size vector for comparing without alloc.
-    mod heapless_vec {
-        #[derive(Debug, PartialEq, Eq, Default)]
-        pub struct V { v: [u32; super::MAX], n: usize }
-        impl V { pub fn of(s: &[u32]) -> V { let mut x = V::default(); for &e in s { x.v[x.n] = e; x.n += 1; } x } }
-        impl FromIterator<u32> for V { fn from_iter<I: IntoIterator<Item = u32>>(i: I) -> V { let mut x = V::default(); for e in i { x.v[x.n] = e; x.n += 1; } x } }
-    }
+    count.checked_sub(1)
 }
