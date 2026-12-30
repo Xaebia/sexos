@@ -1344,6 +1344,7 @@ pub extern "C" fn _start() -> ! {
     let mut gov_thermal_override = false;
     let mut gov_low_battery = false;
     let mut gov_saved_kind: Option<sex_laptop::awcc::Kind> = None;
+    let mut soma_bst_tracker = power_governor::BstPairTracker::new();
 
     let run_sleep_cycle = |enter: bool,
                            target: sleep_state::SleepTarget,
@@ -1511,6 +1512,7 @@ pub extern "C" fn _start() -> ! {
             last_gov_tick = now;
             let has_temp = s.hottest_decikelvin.is_some();
             let temp_mc = s.hottest_decikelvin.map_or(25 * power_governor::MC_PER_C, |dk| ((dk as i32) - 2732) * 100);
+            let soma_mode_before = governor.soma_mode();
             let tick = governor.update(
                 power_governor::GovernorInput {
                     now_ms: now,
@@ -1570,6 +1572,49 @@ pub extern "C" fn _start() -> ! {
                     target_kind.map_or("none", sex_laptop::awcc::kind_name), applied_ok as u8,
                     if rapl[0] == w::OK { rapl[1] & 0xFFFF_FFFF } else { 0 }
                 );
+            }
+            if soma_mode_before != power_governor::AdvisoryMode::Off
+                && governor.soma_mode() == power_governor::AdvisoryMode::Off
+            {
+                let gate = governor.soma_gate();
+                serial_println!(
+                    "[soma.acpi] mode=0 reverted=1 pairs={} therm_v={} kill={}",
+                    gate.pairs, gate.thermal_violations, gate.kill_tripped
+                );
+            } else {
+                let soma_bst = soma_bst_tracker.observe(
+                    &mut governor,
+                    (bat_tel.rate_mw > 0).then_some(bat_tel.rate_mw),
+                    !s.charging && s.on_ac == Some(false),
+                    snap.thermal_critical_override || gov_thermal_override || s.thermal_critical,
+                );
+                if soma_bst_tracker.should_log(now, soma_bst) {
+                    let gate = governor.soma_gate();
+                    match soma_bst {
+                        power_governor::BstPairOutcome::Recorded {
+                            stock_mw,
+                            soma_mw,
+                            mode_after,
+                            thermal_violation,
+                            ..
+                        } => {
+                            serial_println!(
+                                "[soma.acpi] mode={} stock_mw={} soma_mw={} pairs={} wins={} reg={} therm={} kill={} mean_mw={}",
+                                mode_after.as_u8(), stock_mw, soma_mw, gate.pairs, gate.wins,
+                                gate.regressions, thermal_violation as u8, gate.kill_tripped,
+                                gate.mean_regret_mw().unwrap_or(0)
+                            );
+                        }
+                        power_governor::BstPairOutcome::Skipped { mode, thermal_tripped } => {
+                            serial_println!(
+                                "[soma.acpi] mode={} skip=1 base_mw={} pairs={} therm_trip={} kill={}",
+                                mode.as_u8(), soma_bst_tracker.soma_stock_baseline_mw.unwrap_or(0),
+                                gate.pairs, thermal_tripped as u8, gate.kill_tripped
+                            );
+                        }
+                        power_governor::BstPairOutcome::OffBaseline { .. } => {}
+                    }
+                }
             }
             if let power_governor::GovernorAction::EnteredSleep { target, reason, .. } = tick.action {
                 serial_println!("[sexacpi.governor.sleep] target={:?} reason={:?}", target, reason);
