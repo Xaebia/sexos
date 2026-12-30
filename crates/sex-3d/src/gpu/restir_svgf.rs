@@ -55,6 +55,284 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
+/// Fast `exp(-x)` with Chebyshev degree-5 minimax polynomial on `r in [-0.5, 0.5]`
+/// (`max_rel_err <= 2.11e-7` for `0 <= x < 87.0`, exact `1.0` at `x == 0.0`,
+/// exact `0.0` for `x >= 87.0`). Falls back cleanly for negative/NaN inputs.
+#[inline]
+fn fast_exp_neg(x: f32) -> f32 {
+    if !(x >= 0.0 && x < 87.0) {
+        return if x >= 87.0 {
+            0.0
+        } else if x < 0.0 {
+            (-x).exp()
+        } else {
+            f32::NAN
+        };
+    }
+    let t = x * std::f32::consts::LOG2_E;
+    let k = (t + 0.5) as i32;
+    let r = (k as f32) - t;
+    let p = ((((1.340_043_2e-3_f32 * r + 9.676_037e-3) * r + 5.550_327_2e-2) * r
+        + 2.402_210_7e-1)
+        * r
+        + 6.931_472e-1)
+        * r
+        + 1.0;
+    let scale = f32::from_bits(((127 - k) as u32) << 23);
+    p * scale
+}
+
+/// Fast `log2(x)` for positive finite `x` via IEEE-754 exponent extraction and
+/// degree-3 odd-term polynomial in `t = (m - 1) / (m + 1)` on `[sqrt(0.5), sqrt(2)]`
+/// (`max_abs_err <= 4.3e-8`).
+#[inline]
+fn fast_log2_pos(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let mut exp = ((bits >> 23) & 0xFF) as i32 - 127;
+    let mut m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    if m > std::f32::consts::SQRT_2 {
+        m *= 0.5;
+        exp += 1;
+    }
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let poly = ((t2 * (1.0 / 7.0) + (1.0 / 5.0)) * t2 + (1.0 / 3.0)) * t2 + 1.0;
+    (exp as f32) + (2.0 * std::f32::consts::LOG2_E) * t * poly
+}
+
+/// Fast `2^y` using centered range reduction and Chebyshev degree-5 polynomial
+/// (`max_rel_err <= 2.11e-7` for `-125.5 < y < 127.5`).
+#[inline]
+fn fast_exp2(y: f32) -> f32 {
+    if !(y > -125.5 && y < 127.5) {
+        return if y <= -125.5 {
+            0.0
+        } else if y >= 127.5 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        };
+    }
+    let k = (y + 128.5) as i32 - 128;
+    let r = y - (k as f32);
+    let p = ((((1.340_043_2e-3_f32 * r + 9.676_037e-3) * r + 5.550_327_2e-2) * r
+        + 2.402_210_7e-1)
+        * r
+        + 6.931_472e-1)
+        * r
+        + 1.0;
+    let scale = f32::from_bits(((k + 127) as u32) << 23);
+    p * scale
+}
+
+/// Fast `base.powf(exp)` for `base >= 0.0`.
+#[inline]
+fn fast_pow_pos(base: f32, exp: f32) -> f32 {
+    if base == 0.0 {
+        return if exp > 0.0 {
+            0.0
+        } else if exp == 0.0 {
+            1.0
+        } else {
+            f32::INFINITY
+        };
+    }
+    if base == 1.0 || exp == 0.0 {
+        return 1.0;
+    }
+    if !base.is_finite() || !exp.is_finite() {
+        return base.powf(exp);
+    }
+    if base < 1.175_494_4e-38 {
+        // Subnormal inputs: fall back to exact libm `powf`.
+        return base.powf(exp);
+    }
+    fast_exp2(exp * fast_log2_pos(base))
+}
+
+/// Pre-classified normal edge-stopping exponent (`sigma_n`) so inner loops
+/// dispatch once per frame instead of calling `powf` per neighbor tap.
+#[derive(Clone, Copy, Debug)]
+enum NormalPow {
+    One,
+    Sqrt,
+    Identity,
+    Pow2,
+    Pow4,
+    Pow8,
+    Pow16,
+    Pow32,
+    Pow64,
+    Pow128,
+    Pow256,
+    Int(u32),
+    General(f32),
+}
+
+impl NormalPow {
+    #[inline]
+    fn new(sigma_n: f32) -> Self {
+        if sigma_n == 0.0 {
+            Self::One
+        } else if sigma_n == 0.5 {
+            Self::Sqrt
+        } else if sigma_n == 1.0 {
+            Self::Identity
+        } else if sigma_n == 2.0 {
+            Self::Pow2
+        } else if sigma_n == 4.0 {
+            Self::Pow4
+        } else if sigma_n == 8.0 {
+            Self::Pow8
+        } else if sigma_n == 16.0 {
+            Self::Pow16
+        } else if sigma_n == 32.0 {
+            Self::Pow32
+        } else if sigma_n == 64.0 {
+            Self::Pow64
+        } else if sigma_n == 128.0 {
+            Self::Pow128
+        } else if sigma_n == 256.0 {
+            Self::Pow256
+        } else if sigma_n.is_finite()
+            && sigma_n > 0.0
+            && sigma_n <= 65_536.0
+            && sigma_n.fract() == 0.0
+        {
+            Self::Int(sigma_n as u32)
+        } else {
+            Self::General(sigma_n)
+        }
+    }
+
+    #[inline]
+    fn eval(self, x: f32) -> f32 {
+        match self {
+            Self::One => 1.0,
+            Self::Sqrt => x.sqrt(),
+            Self::Identity => x,
+            Self::Pow2 => x * x,
+            Self::Pow4 => {
+                let x2 = x * x;
+                x2 * x2
+            }
+            Self::Pow8 => {
+                let x2 = x * x;
+                let x4 = x2 * x2;
+                x4 * x4
+            }
+            Self::Pow16 => {
+                let x2 = x * x;
+                let x4 = x2 * x2;
+                let x8 = x4 * x4;
+                x8 * x8
+            }
+            Self::Pow32 => {
+                let x2 = x * x;
+                let x4 = x2 * x2;
+                let x8 = x4 * x4;
+                let x16 = x8 * x8;
+                x16 * x16
+            }
+            Self::Pow64 => {
+                let x2 = x * x;
+                let x4 = x2 * x2;
+                let x8 = x4 * x4;
+                let x16 = x8 * x8;
+                let x32 = x16 * x16;
+                x32 * x32
+            }
+            Self::Pow128 => {
+                let x2 = x * x;
+                let x4 = x2 * x2;
+                let x8 = x4 * x4;
+                let x16 = x8 * x8;
+                let x32 = x16 * x16;
+                let x64 = x32 * x32;
+                x64 * x64
+            }
+            Self::Pow256 => {
+                let x2 = x * x;
+                let x4 = x2 * x2;
+                let x8 = x4 * x4;
+                let x16 = x8 * x8;
+                let x32 = x16 * x16;
+                let x64 = x32 * x32;
+                let x128 = x64 * x64;
+                x128 * x128
+            }
+            Self::Int(mut e) => {
+                let mut base = x;
+                let mut acc = 1.0f32;
+                while e != 0 {
+                    if (e & 1) != 0 {
+                        acc *= base;
+                    }
+                    e >>= 1;
+                    if e != 0 {
+                        base *= base;
+                    }
+                }
+                acc
+            }
+            Self::General(e) => fast_pow_pos(x, e),
+        }
+    }
+}
+
+/// Evaluate `n_dot_l * attenuation * FRAC_1_PI`, returning `0.0` early for
+/// back-facing / occluded lights before expensive `sqrt`/division/cone math.
+#[inline]
+fn evaluate_light_factor(surface: &RestirSurfaceSample, light: &GpuLight) -> f32 {
+    if !surface.valid {
+        return 0.0;
+    }
+    let n = surface.normal;
+    if light.pos_kind[3] > 0.5 {
+        let l_raw = Vec3::new(light.pos_kind[0], light.pos_kind[1], light.pos_kind[2]);
+        let ndl_raw = n.dot(l_raw);
+        if !(ndl_raw > 0.0) {
+            return 0.0;
+        }
+        let len_sq = l_raw.length_squared();
+        if len_sq <= 0.0 {
+            return 0.0;
+        }
+        let n_dot_l = ndl_raw / len_sq.sqrt();
+        if !(n_dot_l > 0.0) {
+            return 0.0;
+        }
+        return n_dot_l * FRAC_1_PI;
+    }
+
+    let light_pos = Vec3::new(light.pos_kind[0], light.pos_kind[1], light.pos_kind[2]);
+    let to_light = light_pos - surface.world_pos;
+    let ndl_unnorm = n.dot(to_light);
+    if !(ndl_unnorm > 0.0) {
+        return 0.0;
+    }
+    let dist_sq = to_light.length_squared();
+    let dist = dist_sq.sqrt().max(1e-4);
+    let inv_dist = 1.0 / dist;
+
+    let cos_spot = light.dir_spot[3];
+    if cos_spot > -0.99 {
+        let spot_dir = Vec3::new(light.dir_spot[0], light.dir_spot[1], light.dir_spot[2]);
+        let spot_len_sq = spot_dir.length_squared();
+        if spot_len_sq > 1e-8 {
+            let cos_theta = -(to_light.dot(spot_dir)) * (inv_dist / spot_len_sq.sqrt());
+            if cos_theta < cos_spot {
+                return 0.0;
+            }
+        }
+    }
+
+    let radius = light.color_radius[3].max(0.0);
+    let attenuation = 1.0 / (dist_sq + radius * radius + 1e-4);
+    let n_dot_l = ndl_unnorm * inv_dist;
+    n_dot_l * attenuation * FRAC_1_PI
+}
+
 /// Reproject a world-space point into continuous pixel coordinates `(px, py)`
 /// using the previous frame's right-handed column-major `view_proj` matrix.
 /// Pixel centers live at `(x, y)` (corresponding to NDC via `u = (x + 0.5) / w`).
@@ -96,43 +374,10 @@ fn reproject_world_to_pixel(
 /// Evaluate unshadowed direct diffuse radiance from a single `GpuLight` at a surface sample.
 #[inline]
 pub fn evaluate_light_radiance(surface: &RestirSurfaceSample, light: &GpuLight) -> [f32; 3] {
-    if !surface.valid {
+    let factor = evaluate_light_factor(surface, light);
+    if !(factor > 0.0) {
         return [0.0; 3];
     }
-    let n = surface.normal;
-    let is_sun = light.pos_kind[3] > 0.5;
-    let (l_dir, attenuation) = if is_sun {
-        let dir = Vec3::new(light.pos_kind[0], light.pos_kind[1], light.pos_kind[2]).normalize();
-        (dir, 1.0)
-    } else {
-        let light_pos = Vec3::new(light.pos_kind[0], light.pos_kind[1], light.pos_kind[2]);
-        let to_light = light_pos - surface.world_pos;
-        let dist_sq = to_light.length_squared();
-        let dist = dist_sq.sqrt().max(1e-4);
-        let dir = to_light / dist;
-        let radius = light.color_radius[3].max(0.0);
-        let mut atten = 1.0 / (dist_sq + radius * radius + 1e-4);
-
-        // Optional spotlight cone attenuation when `cos_spot > -0.99`.
-        let cos_spot = light.dir_spot[3];
-        if cos_spot > -0.99 {
-            let spot_dir = Vec3::new(light.dir_spot[0], light.dir_spot[1], light.dir_spot[2]);
-            let spot_len = spot_dir.length();
-            if spot_len > 1e-4 {
-                let cos_theta = (-dir).dot(spot_dir / spot_len);
-                if cos_theta < cos_spot {
-                    atten = 0.0;
-                }
-            }
-        }
-        (dir, atten)
-    };
-
-    let n_dot_l = n.dot(l_dir).max(0.0);
-    if n_dot_l <= 0.0 || attenuation <= 0.0 {
-        return [0.0; 3];
-    }
-    let factor = n_dot_l * attenuation * FRAC_1_PI;
     [
         surface.albedo[0] * light.color_radius[0] * factor,
         surface.albedo[1] * light.color_radius[1] * factor,
@@ -143,7 +388,13 @@ pub fn evaluate_light_radiance(surface: &RestirSurfaceSample, light: &GpuLight) 
 /// Evaluate ReSTIR target PDF `p_hat(x, light)` = luminance of unshadowed direct radiance.
 #[inline]
 pub fn evaluate_target_pdf(surface: &RestirSurfaceSample, light: &GpuLight) -> f32 {
-    luminance(evaluate_light_radiance(surface, light)).max(0.0)
+    let factor = evaluate_light_factor(surface, light);
+    if !(factor > 0.0) {
+        return 0.0;
+    }
+    let a = surface.albedo;
+    let c = light.color_radius;
+    ((0.2126 * a[0] * c[0] + 0.7152 * a[1] * c[1] + 0.0722 * a[2] * c[2]) * factor).max(0.0)
 }
 
 // ============================================================================
@@ -342,6 +593,9 @@ impl RestirFrameState {
 pub struct RestirEngine {
     pub config: RestirConfig,
     pub state: RestirFrameState,
+    scratch_res_a: Vec<Reservoir>,
+    scratch_res_b: Vec<Reservoir>,
+    scratch_accepted: Vec<(usize, u32)>,
 }
 
 impl Default for RestirEngine {
@@ -355,6 +609,9 @@ impl RestirEngine {
         Self {
             config,
             state: RestirFrameState::default(),
+            scratch_res_a: Vec::new(),
+            scratch_res_b: Vec::new(),
+            scratch_accepted: Vec::new(),
         }
     }
 
@@ -390,34 +647,49 @@ impl RestirEngine {
 
         let light_count = lights.len();
         if light_count == 0 {
-            self.update_history(
-                vec![Reservoir::empty(); pixel_count],
-                surfaces,
-                view_proj,
-                width,
-                height,
-            );
+            self.scratch_res_a.clear();
+            self.scratch_res_a.resize(pixel_count, Reservoir::empty());
+            let mut empty_buf = std::mem::take(&mut self.scratch_res_a);
+            self.update_history(&mut empty_buf, surfaces, view_proj, width, height);
+            self.scratch_res_a = empty_buf;
             return vec![[0.0; 3]; pixel_count];
         }
 
         let inv_source_pdf = light_count as f32;
+        let light_count_f = light_count as f32;
+        let light_last = light_count - 1;
         let candidates = self.config.initial_candidates.max(1);
         let frame_seed = seed.wrapping_add(self.state.frame_index.wrapping_mul(1_664_525));
+        let init_seed = frame_seed.wrapping_mul(747_796_405);
+        let temporal_seed = frame_seed.wrapping_mul(2_246_822_519);
+        let normal_threshold = self.config.normal_threshold;
+        let depth_threshold = self.config.depth_threshold;
+        let w_usize = width as usize;
+        let width_i = width as i32;
+        let height_i = height as i32;
+
+        // Reuse ping-pong reservoir scratch buffers across frames.
+        let mut res_a = std::mem::take(&mut self.scratch_res_a);
+        if res_a.len() < pixel_count {
+            res_a.resize(pixel_count, Reservoir::empty());
+        } else {
+            res_a.truncate(pixel_count);
+        }
 
         // --------------------------------------------------------------------
         // Pass 1: Initial Candidate Sampling (O(1) per pixel w.r.t. light_count)
         // --------------------------------------------------------------------
-        let mut initial_reservoirs = vec![Reservoir::empty(); pixel_count];
         for idx in 0..pixel_count {
             let surf = &surfaces[idx];
             if !surf.valid {
+                res_a[idx] = Reservoir::empty();
                 continue;
             }
-            let mut rng = pcg_hash((idx as u32) ^ frame_seed.wrapping_mul(747_796_405));
+            let mut rng = pcg_hash((idx as u32) ^ init_seed);
             let mut res = Reservoir::empty();
             for _ in 0..candidates {
                 let u_pick = rand01(&mut rng);
-                let l_idx = ((u_pick * (light_count as f32)) as usize).min(light_count - 1);
+                let l_idx = ((u_pick * light_count_f) as usize).min(light_last);
                 let p_hat = evaluate_target_pdf(surf, &lights[l_idx]);
                 let weight = p_hat * inv_source_pdf;
                 let u_accept = rand01(&mut rng);
@@ -430,13 +702,12 @@ impl RestirEngine {
             if res.is_valid() {
                 res.m = 1;
             }
-            initial_reservoirs[idx] = res;
+            res_a[idx] = res;
         }
 
         // --------------------------------------------------------------------
         // Pass 2: Temporal Reuse
         // --------------------------------------------------------------------
-        let mut temporal_reservoirs = initial_reservoirs;
         let can_temporal = self.config.enable_temporal
             && self.state.prev_view_proj.is_some()
             && self.state.width == width
@@ -446,41 +717,46 @@ impl RestirEngine {
         if can_temporal {
             let prev_vp = self.state.prev_view_proj.unwrap();
             let m_cap = self.config.temporal_m_cap.max(1);
+            let prev_reservoirs = &self.state.prev_reservoirs;
+            let prev_normals = &self.state.prev_normals;
+            let prev_depths = &self.state.prev_depths;
 
             for idx in 0..pixel_count {
                 let surf = &surfaces[idx];
                 if !surf.valid {
                     continue;
                 }
-                let Some((px, py)) = reproject_world_to_pixel(surf.world_pos, &prev_vp, width, height)
+                let Some((px, py)) =
+                    reproject_world_to_pixel(surf.world_pos, &prev_vp, width, height)
                 else {
                     continue;
                 };
                 let rx = px.round() as i32;
                 let ry = py.round() as i32;
-                if rx < 0 || ry < 0 || rx >= width as i32 || ry >= height as i32 {
+                if rx < 0 || ry < 0 || rx >= width_i || ry >= height_i {
                     continue;
                 }
-                let prev_idx = (ry as usize) * (width as usize) + (rx as usize);
-                let prev_n = self.state.prev_normals[prev_idx];
-                let prev_d = self.state.prev_depths[prev_idx];
-                if !self.geometry_compatible(surf.normal, surf.depth, prev_n, prev_d) {
+                let prev_idx = (ry as usize) * w_usize + (rx as usize);
+                if !geometry_compatible(
+                    surf.normal,
+                    surf.depth,
+                    prev_normals[prev_idx],
+                    prev_depths[prev_idx],
+                    normal_threshold,
+                    depth_threshold,
+                ) {
                     continue;
                 }
 
-                let mut prev_res = self.state.prev_reservoirs[prev_idx];
+                let mut prev_res = prev_reservoirs[prev_idx];
                 if prev_res.m == 0 || prev_res.light_idx as usize >= light_count {
                     continue;
                 }
                 prev_res.m = prev_res.m.min(m_cap);
 
-                let cur_res = temporal_reservoirs[idx];
+                let cur_res = res_a[idx];
                 let mut combined = Reservoir::empty();
-                let mut rng = pcg_hash(
-                    (idx as u32)
-                        .wrapping_add(0x9E37_79B9)
-                        ^ frame_seed.wrapping_mul(2_246_822_519),
-                );
+                let mut rng = pcg_hash((idx as u32).wrapping_add(0x9E37_79B9) ^ temporal_seed);
 
                 // Merge current pixel's initial reservoir.
                 let cur_p_hat = if cur_res.light_idx != RESTIR_INVALID_LIGHT {
@@ -494,138 +770,240 @@ impl RestirEngine {
                 let prev_p_hat = evaluate_target_pdf(surf, &lights[prev_res.light_idx as usize]);
                 combined.merge(&prev_res, prev_p_hat, rand01(&mut rng));
                 combined.finalize();
-                temporal_reservoirs[idx] = combined;
+                res_a[idx] = combined;
             }
         }
 
         // --------------------------------------------------------------------
         // Pass 3: Spatial Reuse (with unbiased MIS Z-normalization)
         // --------------------------------------------------------------------
-        let mut current_reservoirs = temporal_reservoirs;
+        let mut res_b = std::mem::take(&mut self.scratch_res_b);
+        let mut current_is_a = true;
+
         if self.config.enable_spatial && self.config.spatial_neighbors > 0 {
             let iterations = self.config.spatial_iterations.max(1);
-            let mut next_reservoirs = vec![Reservoir::empty(); pixel_count];
+            let spatial_neighbors = self.config.spatial_neighbors as usize;
+            let spatial_radius = self.config.spatial_radius_px;
+            if res_b.len() < pixel_count {
+                res_b.resize(pixel_count, Reservoir::empty());
+            } else {
+                res_b.truncate(pixel_count);
+            }
+            let mut accepted_heap = std::mem::take(&mut self.scratch_accepted);
 
             for iter in 0..iterations {
                 let iter_seed = frame_seed.wrapping_add((iter + 1).wrapping_mul(374_761_393));
-                for y in 0..height {
-                    for x in 0..width {
-                        let idx = (y as usize) * (width as usize) + (x as usize);
-                        let surf = &surfaces[idx];
-                        if !surf.valid {
-                            next_reservoirs[idx] = Reservoir::empty();
-                            continue;
-                        }
+                let (src, dst) = if current_is_a {
+                    (&res_a[..pixel_count], &mut res_b[..pixel_count])
+                } else {
+                    (&res_b[..pixel_count], &mut res_a[..pixel_count])
+                };
 
-                        let mut rng = pcg_hash((idx as u32) ^ iter_seed);
-                        let center_res = current_reservoirs[idx];
-                        let mut combined = Reservoir::empty();
-                        let center_p_hat = if center_res.light_idx != RESTIR_INVALID_LIGHT {
-                            center_res.target_pdf
-                        } else {
-                            0.0
-                        };
-                        combined.merge(&center_res, center_p_hat, rand01(&mut rng));
-
-                        // Keep track of accepted neighbors (index, m) for unbiased Z-normalization.
-                        let mut accepted_neighbors: Vec<(usize, u32)> =
-                            Vec::with_capacity(self.config.spatial_neighbors as usize + 1);
-                        accepted_neighbors.push((idx, center_res.m));
-
-                        for _ in 0..self.config.spatial_neighbors {
-                            let angle = rand01(&mut rng) * TAU;
-                            let radius = rand01(&mut rng).sqrt() * self.config.spatial_radius_px;
-                            let nx = (x as f32 + angle.cos() * radius).round() as i32;
-                            let ny = (y as f32 + angle.sin() * radius).round() as i32;
-                            if nx < 0 || ny < 0 || nx >= width as i32 || ny >= height as i32 {
-                                continue;
-                            }
-                            let n_idx = (ny as usize) * (width as usize) + (nx as usize);
-                            if n_idx == idx {
-                                continue;
-                            }
-                            let n_surf = &surfaces[n_idx];
-                            if !n_surf.valid {
-                                continue;
-                            }
-                            if !self.geometry_compatible(
-                                surf.normal,
-                                surf.depth,
-                                n_surf.normal,
-                                n_surf.depth,
-                            ) {
+                if spatial_neighbors < 16 {
+                    let mut accepted_stack = [(0usize, 0u32); 16];
+                    for y in 0..height {
+                        let yf = y as f32;
+                        let row_off = (y as usize) * w_usize;
+                        for x in 0..width {
+                            let idx = row_off + (x as usize);
+                            let surf = &surfaces[idx];
+                            if !surf.valid {
+                                dst[idx] = Reservoir::empty();
                                 continue;
                             }
 
-                            let n_res = current_reservoirs[n_idx];
-                            if n_res.m == 0 || n_res.light_idx as usize >= light_count {
-                                continue;
-                            }
+                            let mut rng = pcg_hash((idx as u32) ^ iter_seed);
+                            let center_res = src[idx];
+                            let mut combined = Reservoir::empty();
+                            let center_p_hat = if center_res.light_idx != RESTIR_INVALID_LIGHT {
+                                center_res.target_pdf
+                            } else {
+                                0.0
+                            };
+                            combined.merge(&center_res, center_p_hat, rand01(&mut rng));
 
-                            let p_hat_here =
-                                evaluate_target_pdf(surf, &lights[n_res.light_idx as usize]);
-                            combined.merge(&n_res, p_hat_here, rand01(&mut rng));
-                            accepted_neighbors.push((n_idx, n_res.m));
-                        }
+                            accepted_stack[0] = (idx, center_res.m);
+                            let mut accepted_len = 1usize;
+                            let xf = x as f32;
 
-                        // Unbiased MIS Z-normalization: sum `m` only over neighbors where the
-                        // winning light has non-zero target PDF.
-                        if combined.light_idx != RESTIR_INVALID_LIGHT
-                            && (combined.light_idx as usize) < light_count
-                        {
-                            let winning_light = &lights[combined.light_idx as usize];
-                            let mut z: u32 = 0;
-                            for &(n_idx, n_m) in &accepted_neighbors {
-                                if evaluate_target_pdf(&surfaces[n_idx], winning_light) > 1e-8 {
-                                    z = z.saturating_add(n_m);
+                            for _ in 0..spatial_neighbors {
+                                let angle = rand01(&mut rng) * TAU;
+                                let radius = rand01(&mut rng).sqrt() * spatial_radius;
+                                let (sin_a, cos_a) = angle.sin_cos();
+                                let nx = (xf + cos_a * radius).round() as i32;
+                                let ny = (yf + sin_a * radius).round() as i32;
+                                if nx < 0 || ny < 0 || nx >= width_i || ny >= height_i {
+                                    continue;
                                 }
-                            }
-                            combined.finalize_with_z(z);
-                        } else {
-                            combined.w_y = 0.0;
-                        }
+                                let n_idx = (ny as usize) * w_usize + (nx as usize);
+                                if n_idx == idx {
+                                    continue;
+                                }
+                                let n_surf = &surfaces[n_idx];
+                                if !n_surf.valid {
+                                    continue;
+                                }
+                                if !geometry_compatible(
+                                    surf.normal,
+                                    surf.depth,
+                                    n_surf.normal,
+                                    n_surf.depth,
+                                    normal_threshold,
+                                    depth_threshold,
+                                ) {
+                                    continue;
+                                }
 
-                        next_reservoirs[idx] = combined;
+                                let n_res = src[n_idx];
+                                if n_res.m == 0 || n_res.light_idx as usize >= light_count {
+                                    continue;
+                                }
+
+                                let p_hat_here =
+                                    evaluate_target_pdf(surf, &lights[n_res.light_idx as usize]);
+                                combined.merge(&n_res, p_hat_here, rand01(&mut rng));
+                                accepted_stack[accepted_len] = (n_idx, n_res.m);
+                                accepted_len += 1;
+                            }
+
+                            if combined.light_idx != RESTIR_INVALID_LIGHT
+                                && (combined.light_idx as usize) < light_count
+                            {
+                                let winning_light = &lights[combined.light_idx as usize];
+                                let mut z: u32 = 0;
+                                for &(n_idx, n_m) in &accepted_stack[..accepted_len] {
+                                    if evaluate_target_pdf(&surfaces[n_idx], winning_light) > 1e-8 {
+                                        z = z.saturating_add(n_m);
+                                    }
+                                }
+                                combined.finalize_with_z(z);
+                            } else {
+                                combined.w_y = 0.0;
+                            }
+
+                            dst[idx] = combined;
+                        }
+                    }
+                } else {
+                    accepted_heap.reserve((spatial_neighbors + 1).saturating_sub(accepted_heap.capacity()));
+                    for y in 0..height {
+                        let yf = y as f32;
+                        let row_off = (y as usize) * w_usize;
+                        for x in 0..width {
+                            let idx = row_off + (x as usize);
+                            let surf = &surfaces[idx];
+                            if !surf.valid {
+                                dst[idx] = Reservoir::empty();
+                                continue;
+                            }
+
+                            let mut rng = pcg_hash((idx as u32) ^ iter_seed);
+                            let center_res = src[idx];
+                            let mut combined = Reservoir::empty();
+                            let center_p_hat = if center_res.light_idx != RESTIR_INVALID_LIGHT {
+                                center_res.target_pdf
+                            } else {
+                                0.0
+                            };
+                            combined.merge(&center_res, center_p_hat, rand01(&mut rng));
+
+                            accepted_heap.clear();
+                            accepted_heap.push((idx, center_res.m));
+                            let xf = x as f32;
+
+                            for _ in 0..spatial_neighbors {
+                                let angle = rand01(&mut rng) * TAU;
+                                let radius = rand01(&mut rng).sqrt() * spatial_radius;
+                                let (sin_a, cos_a) = angle.sin_cos();
+                                let nx = (xf + cos_a * radius).round() as i32;
+                                let ny = (yf + sin_a * radius).round() as i32;
+                                if nx < 0 || ny < 0 || nx >= width_i || ny >= height_i {
+                                    continue;
+                                }
+                                let n_idx = (ny as usize) * w_usize + (nx as usize);
+                                if n_idx == idx {
+                                    continue;
+                                }
+                                let n_surf = &surfaces[n_idx];
+                                if !n_surf.valid {
+                                    continue;
+                                }
+                                if !geometry_compatible(
+                                    surf.normal,
+                                    surf.depth,
+                                    n_surf.normal,
+                                    n_surf.depth,
+                                    normal_threshold,
+                                    depth_threshold,
+                                ) {
+                                    continue;
+                                }
+
+                                let n_res = src[n_idx];
+                                if n_res.m == 0 || n_res.light_idx as usize >= light_count {
+                                    continue;
+                                }
+
+                                let p_hat_here =
+                                    evaluate_target_pdf(surf, &lights[n_res.light_idx as usize]);
+                                combined.merge(&n_res, p_hat_here, rand01(&mut rng));
+                                accepted_heap.push((n_idx, n_res.m));
+                            }
+
+                            if combined.light_idx != RESTIR_INVALID_LIGHT
+                                && (combined.light_idx as usize) < light_count
+                            {
+                                let winning_light = &lights[combined.light_idx as usize];
+                                let mut z: u32 = 0;
+                                for &(n_idx, n_m) in &accepted_heap {
+                                    if evaluate_target_pdf(&surfaces[n_idx], winning_light) > 1e-8 {
+                                        z = z.saturating_add(n_m);
+                                    }
+                                }
+                                combined.finalize_with_z(z);
+                            } else {
+                                combined.w_y = 0.0;
+                            }
+
+                            dst[idx] = combined;
+                        }
                     }
                 }
-                std::mem::swap(&mut current_reservoirs, &mut next_reservoirs);
+                current_is_a = !current_is_a;
             }
+            self.scratch_accepted = accepted_heap;
         }
 
         // --------------------------------------------------------------------
         // Pass 4: Final Shading
         // --------------------------------------------------------------------
-        let mut shaded = vec![[0.0; 3]; pixel_count];
+        let final_res = if current_is_a {
+            &mut res_a
+        } else {
+            &mut res_b
+        };
+        let mut shaded = Vec::with_capacity(pixel_count);
         for idx in 0..pixel_count {
-            let res = &current_reservoirs[idx];
+            let res = &final_res[idx];
             if !res.is_valid() || (res.light_idx as usize) >= light_count {
+                shaded.push([0.0; 3]);
                 continue;
             }
             let rad = evaluate_light_radiance(&surfaces[idx], &lights[res.light_idx as usize]);
-            shaded[idx] = [rad[0] * res.w_y, rad[1] * res.w_y, rad[2] * res.w_y];
+            shaded.push([rad[0] * res.w_y, rad[1] * res.w_y, rad[2] * res.w_y]);
         }
 
-        // Store temporal history for the next frame.
-        self.update_history(current_reservoirs, surfaces, view_proj, width, height);
+        // Store temporal history in place (zero per-frame alloc after warmup).
+        self.update_history(final_res, surfaces, view_proj, width, height);
+        self.scratch_res_a = res_a;
+        self.scratch_res_b = res_b;
 
         shaded
     }
 
-    #[inline]
-    fn geometry_compatible(&self, n0: Vec3, d0: f32, n1: Vec3, d1: f32) -> bool {
-        if d0 <= 0.0 || d1 <= 0.0 {
-            return false;
-        }
-        if n0.dot(n1) < self.config.normal_threshold {
-            return false;
-        }
-        let rel_depth = (d0 - d1).abs() / d0.abs().max(1e-3);
-        rel_depth <= self.config.depth_threshold
-    }
-
     fn update_history(
         &mut self,
-        reservoirs: Vec<Reservoir>,
+        reservoirs: &mut Vec<Reservoir>,
         surfaces: &[RestirSurfaceSample],
         view_proj: Mat4,
         width: u32,
@@ -634,12 +1012,39 @@ impl RestirEngine {
         let pixel_count = (width as usize).saturating_mul(height as usize);
         self.state.width = width;
         self.state.height = height;
-        self.state.prev_reservoirs = reservoirs;
-        self.state.prev_normals = surfaces[..pixel_count].iter().map(|s| s.normal).collect();
-        self.state.prev_depths = surfaces[..pixel_count].iter().map(|s| s.depth).collect();
+        std::mem::swap(&mut self.state.prev_reservoirs, reservoirs);
+        self.state.prev_normals.clear();
+        self.state.prev_normals.reserve(pixel_count);
+        self.state
+            .prev_normals
+            .extend(surfaces[..pixel_count].iter().map(|s| s.normal));
+        self.state.prev_depths.clear();
+        self.state.prev_depths.reserve(pixel_count);
+        self.state
+            .prev_depths
+            .extend(surfaces[..pixel_count].iter().map(|s| s.depth));
         self.state.prev_view_proj = Some(view_proj);
         self.state.frame_index = self.state.frame_index.wrapping_add(1);
     }
+}
+
+#[inline]
+fn geometry_compatible(
+    n0: Vec3,
+    d0: f32,
+    n1: Vec3,
+    d1: f32,
+    normal_threshold: f32,
+    depth_threshold: f32,
+) -> bool {
+    if d0 <= 0.0 || d1 <= 0.0 {
+        return false;
+    }
+    if n0.dot(n1) < normal_threshold {
+        return false;
+    }
+    let rel_depth = (d0 - d1).abs() / d0.abs().max(1e-3);
+    rel_depth <= depth_threshold
 }
 
 // ============================================================================
@@ -725,6 +1130,16 @@ impl SvgfHistory {
 pub struct SvgfDenoiser {
     pub config: SvgfConfig,
     pub history: SvgfHistory,
+    scratch_color_a: Vec<[f32; 3]>,
+    scratch_color_b: Vec<[f32; 3]>,
+    scratch_moments: Vec<[f32; 2]>,
+    scratch_hist_len: Vec<u32>,
+    scratch_var_a: Vec<f32>,
+    scratch_var_b: Vec<f32>,
+    scratch_filt_var: Vec<f32>,
+    scratch_depth_grad: Vec<f32>,
+    scratch_lum_a: Vec<f32>,
+    scratch_lum_b: Vec<f32>,
 }
 
 impl Default for SvgfDenoiser {
@@ -738,6 +1153,16 @@ impl SvgfDenoiser {
         Self {
             config,
             history: SvgfHistory::default(),
+            scratch_color_a: Vec::new(),
+            scratch_color_b: Vec::new(),
+            scratch_moments: Vec::new(),
+            scratch_hist_len: Vec::new(),
+            scratch_var_a: Vec::new(),
+            scratch_var_b: Vec::new(),
+            scratch_filt_var: Vec::new(),
+            scratch_depth_grad: Vec::new(),
+            scratch_lum_a: Vec::new(),
+            scratch_lum_b: Vec::new(),
         }
     }
 
@@ -769,361 +1194,854 @@ impl SvgfDenoiser {
 
         let w = width as usize;
         let h = height as usize;
+        let width_i = width as i32;
+        let height_i = height as i32;
+
+        let ensure_f32 = |v: &mut Vec<f32>| {
+            if v.len() < pixel_count {
+                v.resize(pixel_count, 0.0);
+            } else {
+                v.truncate(pixel_count);
+            }
+        };
+        if self.scratch_color_a.len() < pixel_count {
+            self.scratch_color_a.resize(pixel_count, [0.0; 3]);
+        } else {
+            self.scratch_color_a.truncate(pixel_count);
+        }
+        if self.scratch_moments.len() < pixel_count {
+            self.scratch_moments.resize(pixel_count, [0.0; 2]);
+        } else {
+            self.scratch_moments.truncate(pixel_count);
+        }
+        if self.scratch_hist_len.len() < pixel_count {
+            self.scratch_hist_len.resize(pixel_count, 0);
+        } else {
+            self.scratch_hist_len.truncate(pixel_count);
+        }
+        ensure_f32(&mut self.scratch_var_a);
+        ensure_f32(&mut self.scratch_lum_a);
 
         // --------------------------------------------------------------------
         // Step 1: Temporal Reprojection & Accumulation
         // --------------------------------------------------------------------
-        let mut accum_color = vec![[0.0; 3]; pixel_count];
-        let mut accum_moments = vec![[0.0; 2]; pixel_count];
-        let mut new_history_len = vec![0u32; pixel_count];
-
         let has_history = self.history.prev_view_proj.is_some()
             && self.history.width == width
             && self.history.height == height
             && self.history.prev_color.len() == pixel_count;
+        let prev_vp = self.history.prev_view_proj.unwrap_or_default();
+        let max_history_len = self.config.max_history_len.max(1);
+        let min_alpha = self.config.min_alpha;
+        let min_moments_alpha = self.config.min_moments_alpha;
+        let disocc_n = self.config.disocclusion_normal_threshold;
+        let disocc_d = self.config.disocclusion_depth_threshold;
+        let inv_disocc_d = 1.0 / disocc_d.max(1e-3);
 
-        for idx in 0..pixel_count {
-            let cur_c = noisy_color[idx];
-            let lum = luminance(cur_c).max(0.0);
-            let gp = &gbuf[idx];
+        let mut any_short_history = false;
+        {
+            let accum_color = &mut self.scratch_color_a[..pixel_count];
+            let accum_moments = &mut self.scratch_moments[..pixel_count];
+            let new_history_len = &mut self.scratch_hist_len[..pixel_count];
+            let lum_buf = &mut self.scratch_lum_a[..pixel_count];
+            let prev_color = &self.history.prev_color;
+            let prev_moments = &self.history.prev_moments;
+            let prev_hlen = &self.history.history_len;
+            let prev_normal = &self.history.prev_normal;
+            let prev_depth = &self.history.prev_depth;
 
-            if !gp.valid {
-                accum_color[idx] = cur_c;
-                accum_moments[idx] = [lum, lum * lum];
-                new_history_len[idx] = 0;
-                continue;
-            }
+            for idx in 0..pixel_count {
+                let cur_c = noisy_color[idx];
+                let lum = luminance(cur_c).max(0.0);
+                let gp = &gbuf[idx];
 
-            let mut reprojected = false;
-            if has_history {
-                let prev_vp = self.history.prev_view_proj.unwrap();
-                if let Some((px, py)) = reproject_world_to_pixel(gp.world_pos, &prev_vp, width, height)
-                {
-                    let x0 = px.floor() as i32;
-                    let y0 = py.floor() as i32;
-                    let fx = (px - x0 as f32).clamp(0.0, 1.0);
-                    let fy = (py - y0 as f32).clamp(0.0, 1.0);
-                    let taps = [
-                        (x0, y0, (1.0 - fx) * (1.0 - fy)),
-                        (x0 + 1, y0, fx * (1.0 - fy)),
-                        (x0, y0 + 1, (1.0 - fx) * fy),
-                        (x0 + 1, y0 + 1, fx * fy),
-                    ];
+                if !gp.valid {
+                    accum_color[idx] = cur_c;
+                    accum_moments[idx] = [lum, lum * lum];
+                    new_history_len[idx] = 0;
+                    lum_buf[idx] = luminance(cur_c);
+                    continue;
+                }
 
-                    let mut w_sum = 0.0f32;
-                    let mut c_sum = [0.0f32; 3];
-                    let mut m_sum = [0.0f32; 2];
-                    let mut h_sum = 0.0f32;
-
-                    for &(tx, ty, tw) in &taps {
-                        if tw <= 1e-6 || tx < 0 || ty < 0 || tx >= width as i32 || ty >= height as i32
-                        {
-                            continue;
-                        }
-                        let tidx = (ty as usize) * w + (tx as usize);
-                        let prev_h = self.history.history_len[tidx];
-                        if prev_h == 0 {
-                            continue;
-                        }
-                        if !self.temporal_consistent(
-                            gp.normal,
-                            gp.depth,
-                            self.history.prev_normal[tidx],
-                            self.history.prev_depth[tidx],
-                        ) {
-                            continue;
-                        }
-                        let pc = self.history.prev_color[tidx];
-                        let pm = self.history.prev_moments[tidx];
-                        c_sum[0] += pc[0] * tw;
-                        c_sum[1] += pc[1] * tw;
-                        c_sum[2] += pc[2] * tw;
-                        m_sum[0] += pm[0] * tw;
-                        m_sum[1] += pm[1] * tw;
-                        h_sum += (prev_h as f32) * tw;
-                        w_sum += tw;
-                    }
-
-                    if w_sum > 1e-4 {
-                        let inv_w = 1.0 / w_sum;
-                        let prev_c = [c_sum[0] * inv_w, c_sum[1] * inv_w, c_sum[2] * inv_w];
-                        let prev_m = [m_sum[0] * inv_w, m_sum[1] * inv_w];
-                        let hist_len = ((h_sum * inv_w).round() as u32)
-                            .saturating_add(1)
-                            .clamp(1, self.config.max_history_len.max(1));
-
-                        let alpha = (1.0 / (hist_len as f32)).max(self.config.min_alpha);
-                        let alpha_m =
-                            (1.0 / (hist_len as f32)).max(self.config.min_moments_alpha);
-
-                        accum_color[idx] = lerp3(prev_c, cur_c, alpha);
-                        accum_moments[idx] = [
-                            lerp(prev_m[0], lum, alpha_m),
-                            lerp(prev_m[1], lum * lum, alpha_m),
+                let mut reprojected = false;
+                if has_history {
+                    if let Some((px, py)) =
+                        reproject_world_to_pixel(gp.world_pos, &prev_vp, width, height)
+                    {
+                        let x0 = px.floor() as i32;
+                        let y0 = py.floor() as i32;
+                        let fx = (px - x0 as f32).clamp(0.0, 1.0);
+                        let fy = (py - y0 as f32).clamp(0.0, 1.0);
+                        let ifx = 1.0 - fx;
+                        let ify = 1.0 - fy;
+                        let taps = [
+                            (x0, y0, ifx * ify),
+                            (x0 + 1, y0, fx * ify),
+                            (x0, y0 + 1, ifx * fy),
+                            (x0 + 1, y0 + 1, fx * fy),
                         ];
-                        new_history_len[idx] = hist_len;
-                        reprojected = true;
+
+                        let mut w_sum = 0.0f32;
+                        let mut c_sum = [0.0f32; 3];
+                        let mut m_sum = [0.0f32; 2];
+                        let mut h_sum = 0.0f32;
+
+                        for &(tx, ty, tw) in &taps {
+                            if tw <= 1e-6 || tx < 0 || ty < 0 || tx >= width_i || ty >= height_i {
+                                continue;
+                            }
+                            let tidx = (ty as usize) * w + (tx as usize);
+                            let prev_h = prev_hlen[tidx];
+                            if prev_h == 0 {
+                                continue;
+                            }
+                            if !temporal_consistent_fn(
+                                gp.normal,
+                                gp.depth,
+                                prev_normal[tidx],
+                                prev_depth[tidx],
+                                disocc_n,
+                                disocc_d,
+                            ) {
+                                continue;
+                            }
+                            let pc = prev_color[tidx];
+                            let pm = prev_moments[tidx];
+                            c_sum[0] += pc[0] * tw;
+                            c_sum[1] += pc[1] * tw;
+                            c_sum[2] += pc[2] * tw;
+                            m_sum[0] += pm[0] * tw;
+                            m_sum[1] += pm[1] * tw;
+                            h_sum += (prev_h as f32) * tw;
+                            w_sum += tw;
+                        }
+
+                        if w_sum > 1e-4 {
+                            let inv_w = 1.0 / w_sum;
+                            let prev_c = [c_sum[0] * inv_w, c_sum[1] * inv_w, c_sum[2] * inv_w];
+                            let prev_m = [m_sum[0] * inv_w, m_sum[1] * inv_w];
+                            let hist_len = ((h_sum * inv_w).round() as u32)
+                                .saturating_add(1)
+                                .clamp(1, max_history_len);
+
+                            let inv_h = 1.0 / (hist_len as f32);
+                            let alpha = inv_h.max(min_alpha);
+                            let alpha_m = inv_h.max(min_moments_alpha);
+
+                            let ac = lerp3(prev_c, cur_c, alpha);
+                            accum_color[idx] = ac;
+                            accum_moments[idx] = [
+                                lerp(prev_m[0], lum, alpha_m),
+                                lerp(prev_m[1], lum * lum, alpha_m),
+                            ];
+                            new_history_len[idx] = hist_len;
+                            lum_buf[idx] = luminance(ac);
+                            if hist_len < 4 {
+                                any_short_history = true;
+                            }
+                            reprojected = true;
+                        }
                     }
                 }
-            }
 
-            if !reprojected {
-                accum_color[idx] = cur_c;
-                accum_moments[idx] = [lum, lum * lum];
-                new_history_len[idx] = 1;
+                if !reprojected {
+                    accum_color[idx] = cur_c;
+                    accum_moments[idx] = [lum, lum * lum];
+                    new_history_len[idx] = 1;
+                    lum_buf[idx] = luminance(cur_c);
+                    any_short_history = true;
+                }
             }
         }
 
         // --------------------------------------------------------------------
         // Step 2: Variance Estimation (spatial 3x3 boost when history_len < 4)
         // --------------------------------------------------------------------
-        let mut variance = vec![0.0f32; pixel_count];
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                let gp = &gbuf[idx];
-                if !gp.valid {
-                    continue;
-                }
-                let m = accum_moments[idx];
-                let temp_var = (m[1] - m[0] * m[0]).max(0.0);
+        let normal_pow = NormalPow::new(self.config.sigma_n);
+        {
+            let accum_moments = &self.scratch_moments[..pixel_count];
+            let new_history_len = &self.scratch_hist_len[..pixel_count];
+            let lum_buf = &self.scratch_lum_a[..pixel_count];
+            let variance = &mut self.scratch_var_a[..pixel_count];
 
-                if new_history_len[idx] < 4 {
-                    let mut sum_w = 0.0f32;
-                    let mut sum_m1 = 0.0f32;
-                    let mut sum_m2 = 0.0f32;
-                    for dy in -1i32..=1 {
-                        let ny = y as i32 + dy;
-                        if ny < 0 || ny >= height as i32 {
+            if !any_short_history {
+                for idx in 0..pixel_count {
+                    if !gbuf[idx].valid {
+                        variance[idx] = 0.0;
+                        continue;
+                    }
+                    let m = accum_moments[idx];
+                    variance[idx] = (m[1] - m[0] * m[0]).max(0.0);
+                }
+            } else {
+                for y in 0..h {
+                    let row_off = y * w;
+                    for x in 0..w {
+                        let idx = row_off + x;
+                        let gp = &gbuf[idx];
+                        if !gp.valid {
+                            variance[idx] = 0.0;
                             continue;
                         }
-                        for dx in -1i32..=1 {
-                            let nx = x as i32 + dx;
-                            if nx < 0 || nx >= width as i32 {
-                                continue;
+                        let m = accum_moments[idx];
+                        let temp_var = (m[1] - m[0] * m[0]).max(0.0);
+
+                        if new_history_len[idx] < 4 {
+                            let inv_depth_scale = inv_disocc_d / gp.depth.abs().max(1e-3);
+                            let mut sum_w = 0.0f32;
+                            let mut sum_m1 = 0.0f32;
+                            let mut sum_m2 = 0.0f32;
+                            let y0 = y.saturating_sub(1);
+                            let y1 = (y + 1).min(h - 1);
+                            let x0 = x.saturating_sub(1);
+                            let x1 = (x + 1).min(w - 1);
+                            for ny in y0..=y1 {
+                                let nrow = ny * w;
+                                for nx in x0..=x1 {
+                                    let nidx = nrow + nx;
+                                    let ng = &gbuf[nidx];
+                                    if !ng.valid {
+                                        continue;
+                                    }
+                                    let nd = gp.normal.dot(ng.normal).max(0.0);
+                                    let wn = normal_pow.eval(nd);
+                                    if wn <= 1e-6 {
+                                        continue;
+                                    }
+                                    let wz =
+                                        fast_exp_neg((gp.depth - ng.depth).abs() * inv_depth_scale);
+                                    let weight = wn * wz;
+                                    if weight > 1e-6 {
+                                        let nl = lum_buf[nidx].max(0.0);
+                                        sum_m1 += weight * nl;
+                                        sum_m2 += weight * nl * nl;
+                                        sum_w += weight;
+                                    }
+                                }
                             }
-                            let nidx = (ny as usize) * w + (nx as usize);
-                            let ng = &gbuf[nidx];
-                            if !ng.valid {
-                                continue;
-                            }
-                            let wn = gp
-                                .normal
-                                .dot(ng.normal)
-                                .max(0.0)
-                                .powf(self.config.sigma_n);
-                            let rel_dz = (gp.depth - ng.depth).abs() / gp.depth.abs().max(1e-3);
-                            let wz = (-rel_dz / self.config.disocclusion_depth_threshold.max(1e-3))
-                                .exp();
-                            let weight = wn * wz;
-                            if weight > 1e-6 {
-                                let nl = luminance(accum_color[nidx]).max(0.0);
-                                sum_m1 += weight * nl;
-                                sum_m2 += weight * nl * nl;
-                                sum_w += weight;
-                            }
+                            let spatial_var = if sum_w > 1e-6 {
+                                let inv_sw = 1.0 / sum_w;
+                                let mean = sum_m1 * inv_sw;
+                                let mean_sq = sum_m2 * inv_sw;
+                                (mean_sq - mean * mean).max(0.0)
+                            } else {
+                                temp_var
+                            };
+                            variance[idx] = spatial_var.max(temp_var);
+                        } else {
+                            variance[idx] = temp_var;
                         }
                     }
-                    let spatial_var = if sum_w > 1e-6 {
-                        let mean = sum_m1 / sum_w;
-                        let mean_sq = sum_m2 / sum_w;
-                        (mean_sq - mean * mean).max(0.0)
-                    } else {
-                        temp_var
-                    };
-                    variance[idx] = spatial_var.max(temp_var);
-                } else {
-                    variance[idx] = temp_var;
                 }
-            }
-        }
-
-        // Precompute min-abs depth gradients for sharp depth edge-stopping.
-        let mut depth_grad = vec![0.0f32; pixel_count];
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                if !gbuf[idx].valid {
-                    continue;
-                }
-                let z = gbuf[idx].depth;
-                let gx_l = if x > 0 && gbuf[idx - 1].valid {
-                    (z - gbuf[idx - 1].depth).abs()
-                } else {
-                    f32::INFINITY
-                };
-                let gx_r = if x + 1 < w && gbuf[idx + 1].valid {
-                    (gbuf[idx + 1].depth - z).abs()
-                } else {
-                    f32::INFINITY
-                };
-                let gy_u = if y > 0 && gbuf[idx - w].valid {
-                    (z - gbuf[idx - w].depth).abs()
-                } else {
-                    f32::INFINITY
-                };
-                let gy_d = if y + 1 < h && gbuf[idx + w].valid {
-                    (gbuf[idx + w].depth - z).abs()
-                } else {
-                    f32::INFINITY
-                };
-                let gx = gx_l.min(gx_r);
-                let gy = gy_u.min(gy_d);
-                let gx_clean = if gx.is_finite() { gx } else { 0.0 };
-                let gy_clean = if gy.is_finite() { gy } else { 0.0 };
-                depth_grad[idx] = gx_clean.max(gy_clean);
             }
         }
 
         // Persist temporal history BEFORE spatial A-Trous passes to avoid
-        // recursive over-blurring across frames.
+        // recursive over-blurring across frames. Zero allocations after warmup.
         self.history.width = width;
         self.history.height = height;
-        self.history.prev_color = accum_color.clone();
-        self.history.prev_moments = accum_moments;
-        self.history.history_len = new_history_len;
-        self.history.prev_normal = gbuf[..pixel_count].iter().map(|g| g.normal).collect();
-        self.history.prev_depth = gbuf[..pixel_count].iter().map(|g| g.depth).collect();
+        self.history.prev_color.clear();
+        self.history
+            .prev_color
+            .extend_from_slice(&self.scratch_color_a[..pixel_count]);
+        std::mem::swap(&mut self.history.prev_moments, &mut self.scratch_moments);
+        std::mem::swap(&mut self.history.history_len, &mut self.scratch_hist_len);
+        self.history.prev_normal.clear();
+        self.history.prev_normal.reserve(pixel_count);
+        self.history
+            .prev_normal
+            .extend(gbuf[..pixel_count].iter().map(|g| g.normal));
+        self.history.prev_depth.clear();
+        self.history.prev_depth.reserve(pixel_count);
+        self.history
+            .prev_depth
+            .extend(gbuf[..pixel_count].iter().map(|g| g.depth));
         self.history.prev_view_proj = Some(view_proj);
+
+        let iters = self.config.atrous_iterations;
+        if iters == 0 {
+            return self.scratch_color_a[..pixel_count].to_vec();
+        }
+
+        // Precompute min-abs depth gradients for sharp depth edge-stopping.
+        ensure_f32(&mut self.scratch_depth_grad);
+        {
+            let depth_grad = &mut self.scratch_depth_grad[..pixel_count];
+            for y in 0..h {
+                let row_off = y * w;
+                let has_u = y > 0;
+                let has_d = y + 1 < h;
+                if has_u && has_d && w >= 3 {
+                    // Left border pixel
+                    depth_grad[row_off] = compute_depth_grad_border(gbuf, 0, y, w, h);
+                    // Interior pixels: zero y-bounds checks and zero x-bounds checks
+                    for x in 1..(w - 1) {
+                        let idx = row_off + x;
+                        let gp = &gbuf[idx];
+                        if !gp.valid {
+                            depth_grad[idx] = 0.0;
+                            continue;
+                        }
+                        let z = gp.depth;
+                        let gx_l = if gbuf[idx - 1].valid {
+                            (z - gbuf[idx - 1].depth).abs()
+                        } else {
+                            f32::INFINITY
+                        };
+                        let gx_r = if gbuf[idx + 1].valid {
+                            (gbuf[idx + 1].depth - z).abs()
+                        } else {
+                            f32::INFINITY
+                        };
+                        let gy_u = if gbuf[idx - w].valid {
+                            (z - gbuf[idx - w].depth).abs()
+                        } else {
+                            f32::INFINITY
+                        };
+                        let gy_d = if gbuf[idx + w].valid {
+                            (gbuf[idx + w].depth - z).abs()
+                        } else {
+                            f32::INFINITY
+                        };
+                        let gx = gx_l.min(gx_r);
+                        let gy = gy_u.min(gy_d);
+                        let gx_clean = if gx.is_finite() { gx } else { 0.0 };
+                        let gy_clean = if gy.is_finite() { gy } else { 0.0 };
+                        depth_grad[idx] = gx_clean.max(gy_clean);
+                    }
+                    // Right border pixel
+                    depth_grad[row_off + (w - 1)] =
+                        compute_depth_grad_border(gbuf, w - 1, y, w, h);
+                } else {
+                    for x in 0..w {
+                        depth_grad[row_off + x] = compute_depth_grad_border(gbuf, x, y, w, h);
+                    }
+                }
+            }
+        }
 
         // --------------------------------------------------------------------
         // Step 3: Variance-Guided A-Trous Wavelet Passes (step sizes 1, 2, 4, ...)
         // --------------------------------------------------------------------
-        const KERNEL_1D: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
-        const GAUSS_3X3: [f32; 3] = [1.0 / 4.0, 1.0 / 2.0, 1.0 / 4.0];
+        if self.scratch_color_b.len() < pixel_count {
+            self.scratch_color_b.resize(pixel_count, [0.0; 3]);
+        } else {
+            self.scratch_color_b.truncate(pixel_count);
+        }
+        ensure_f32(&mut self.scratch_var_b);
+        ensure_f32(&mut self.scratch_filt_var);
+        ensure_f32(&mut self.scratch_lum_b);
 
-        let mut src_color = accum_color;
-        let mut dst_color = vec![[0.0; 3]; pixel_count];
-        let mut src_var = variance;
-        let mut dst_var = vec![0.0f32; pixel_count];
-        let mut filt_var = vec![0.0f32; pixel_count];
+        let inv_sigma_z = 1.0 / self.config.sigma_z.max(1e-4);
+        let sigma_l = self.config.sigma_l;
+        let can_prune = sigma_l >= 0.0;
+        let depth_grad = &self.scratch_depth_grad[..pixel_count];
+        let filt_var = &mut self.scratch_filt_var[..pixel_count];
 
-        for iter in 0..self.config.atrous_iterations {
+        let mut src_c = std::mem::take(&mut self.scratch_color_a);
+        let mut dst_c = std::mem::take(&mut self.scratch_color_b);
+        let mut src_v = std::mem::take(&mut self.scratch_var_a);
+        let mut dst_v = std::mem::take(&mut self.scratch_var_b);
+        let mut src_l = std::mem::take(&mut self.scratch_lum_a);
+        let mut dst_l = std::mem::take(&mut self.scratch_lum_b);
+
+        for iter in 0..iters {
             let step = 1i32 << iter;
+            let is_last = iter + 1 == iters;
 
             // 3x3 Gaussian pre-filter of variance for stable luminance edge-stopping.
-            for y in 0..h {
-                for x in 0..w {
-                    let idx = y * w + x;
-                    if !gbuf[idx].valid {
-                        filt_var[idx] = 0.0;
-                        continue;
-                    }
-                    let mut v_sum = 0.0f32;
-                    let mut w_sum = 0.0f32;
-                    for dy in -1i32..=1 {
-                        let ny = (y as i32 + dy).clamp(0, height as i32 - 1) as usize;
-                        let wy = GAUSS_3X3[(dy + 1) as usize];
-                        for dx in -1i32..=1 {
-                            let nx = (x as i32 + dx).clamp(0, width as i32 - 1) as usize;
-                            let wx = GAUSS_3X3[(dx + 1) as usize];
-                            let nidx = ny * w + nx;
-                            if gbuf[nidx].valid {
-                                let kw = wx * wy;
-                                v_sum += src_var[nidx] * kw;
-                                w_sum += kw;
-                            }
-                        }
-                    }
-                    filt_var[idx] = if w_sum > 0.0 { v_sum / w_sum } else { src_var[idx] };
-                }
+            prefilter_variance_3x3(gbuf, &src_v[..pixel_count], filt_var, w, h);
+
+            // Dispatch once per iteration so default `sigma_n = 128.0` compiles to
+            // straight-line 7 squarings with zero per-tap branch or transcendental call.
+            match normal_pow {
+                NormalPow::Pow128 => atrous_pass(
+                    gbuf,
+                    depth_grad,
+                    filt_var,
+                    &src_c[..pixel_count],
+                    &src_v[..pixel_count],
+                    &src_l[..pixel_count],
+                    &mut dst_c[..pixel_count],
+                    &mut dst_v[..pixel_count],
+                    &mut dst_l[..pixel_count],
+                    w,
+                    h,
+                    step,
+                    inv_sigma_z,
+                    sigma_l,
+                    can_prune,
+                    !is_last,
+                    |x| {
+                        let x2 = x * x;
+                        let x4 = x2 * x2;
+                        let x8 = x4 * x4;
+                        let x16 = x8 * x8;
+                        let x32 = x16 * x16;
+                        let x64 = x32 * x32;
+                        x64 * x64
+                    },
+                ),
+                other => atrous_pass(
+                    gbuf,
+                    depth_grad,
+                    filt_var,
+                    &src_c[..pixel_count],
+                    &src_v[..pixel_count],
+                    &src_l[..pixel_count],
+                    &mut dst_c[..pixel_count],
+                    &mut dst_v[..pixel_count],
+                    &mut dst_l[..pixel_count],
+                    w,
+                    h,
+                    step,
+                    inv_sigma_z,
+                    sigma_l,
+                    can_prune,
+                    !is_last,
+                    |x| other.eval(x),
+                ),
             }
 
-            for y in 0..h {
-                for x in 0..w {
-                    let idx = y * w + x;
-                    let gp = &gbuf[idx];
-                    if !gp.valid {
-                        dst_color[idx] = src_color[idx];
-                        dst_var[idx] = 0.0;
-                        continue;
-                    }
-
-                    let c0 = src_color[idx];
-                    let lum0 = luminance(c0);
-                    let sigma_lum = self.config.sigma_l * filt_var[idx].max(0.0).sqrt() + 1e-4;
-                    let grad_z = depth_grad[idx];
-
-                    let mut c_sum = [0.0f32; 3];
-                    let mut v_sum = 0.0f32;
-                    let mut w_sum = 0.0f32;
-
-                    for dy in -2i32..=2 {
-                        let ny = y as i32 + dy * step;
-                        if ny < 0 || ny >= height as i32 {
-                            continue;
-                        }
-                        let ky = KERNEL_1D[(dy + 2) as usize];
-                        for dx in -2i32..=2 {
-                            let nx = x as i32 + dx * step;
-                            if nx < 0 || nx >= width as i32 {
-                                continue;
-                            }
-                            let nidx = (ny as usize) * w + (nx as usize);
-                            let ng = &gbuf[nidx];
-                            if !ng.valid {
-                                continue;
-                            }
-
-                            let kw = KERNEL_1D[(dx + 2) as usize] * ky;
-                            let weight = if dx == 0 && dy == 0 {
-                                kw
-                            } else {
-                                let wn = gp
-                                    .normal
-                                    .dot(ng.normal)
-                                    .max(0.0)
-                                    .powf(self.config.sigma_n);
-                                let dist_px = (((dx * step) * (dx * step)
-                                    + (dy * step) * (dy * step)) as f32)
-                                    .sqrt();
-                                let dz_denom =
-                                    self.config.sigma_z.max(1e-4) * (grad_z * dist_px + 1e-3);
-                                let wz = (-(gp.depth - ng.depth).abs() / dz_denom).exp();
-                                let lum_q = luminance(src_color[nidx]);
-                                let wl = (-(lum0 - lum_q).abs() / sigma_lum).exp();
-                                kw * wn * wz * wl
-                            };
-
-                            if weight > 1e-8 {
-                                let cq = src_color[nidx];
-                                c_sum[0] += cq[0] * weight;
-                                c_sum[1] += cq[1] * weight;
-                                c_sum[2] += cq[2] * weight;
-                                v_sum += src_var[nidx] * weight * weight;
-                                w_sum += weight;
-                            }
-                        }
-                    }
-
-                    if w_sum > 1e-8 {
-                        let inv_w = 1.0 / w_sum;
-                        dst_color[idx] = [c_sum[0] * inv_w, c_sum[1] * inv_w, c_sum[2] * inv_w];
-                        dst_var[idx] = v_sum * inv_w * inv_w;
-                    } else {
-                        dst_color[idx] = c0;
-                        dst_var[idx] = src_var[idx];
-                    }
-                }
-            }
-
-            std::mem::swap(&mut src_color, &mut dst_color);
-            std::mem::swap(&mut src_var, &mut dst_var);
+            std::mem::swap(&mut src_c, &mut dst_c);
+            std::mem::swap(&mut src_v, &mut dst_v);
+            std::mem::swap(&mut src_l, &mut dst_l);
         }
 
-        src_color
+        let out = src_c[..pixel_count].to_vec();
+        self.scratch_color_a = src_c;
+        self.scratch_color_b = dst_c;
+        self.scratch_var_a = src_v;
+        self.scratch_var_b = dst_v;
+        self.scratch_lum_a = src_l;
+        self.scratch_lum_b = dst_l;
+        out
+    }
+}
+
+#[inline]
+fn temporal_consistent_fn(
+    n0: Vec3,
+    d0: f32,
+    n1: Vec3,
+    d1: f32,
+    normal_threshold: f32,
+    depth_threshold: f32,
+) -> bool {
+    if d0 <= 0.0 || d1 <= 0.0 {
+        return false;
+    }
+    if n0.dot(n1) < normal_threshold {
+        return false;
+    }
+    let rel_depth = (d0 - d1).abs() / d0.abs().max(1e-3);
+    rel_depth <= depth_threshold
+}
+
+#[inline]
+fn compute_depth_grad_border(gbuf: &[SvgfGbufferPixel], x: usize, y: usize, w: usize, h: usize) -> f32 {
+    let idx = y * w + x;
+    let gp = &gbuf[idx];
+    if !gp.valid {
+        return 0.0;
+    }
+    let z = gp.depth;
+    let gx_l = if x > 0 && gbuf[idx - 1].valid {
+        (z - gbuf[idx - 1].depth).abs()
+    } else {
+        f32::INFINITY
+    };
+    let gx_r = if x + 1 < w && gbuf[idx + 1].valid {
+        (gbuf[idx + 1].depth - z).abs()
+    } else {
+        f32::INFINITY
+    };
+    let gy_u = if y > 0 && gbuf[idx - w].valid {
+        (z - gbuf[idx - w].depth).abs()
+    } else {
+        f32::INFINITY
+    };
+    let gy_d = if y + 1 < h && gbuf[idx + w].valid {
+        (gbuf[idx + w].depth - z).abs()
+    } else {
+        f32::INFINITY
+    };
+    let gx = gx_l.min(gx_r);
+    let gy = gy_u.min(gy_d);
+    let gx_clean = if gx.is_finite() { gx } else { 0.0 };
+    let gy_clean = if gy.is_finite() { gy } else { 0.0 };
+    gx_clean.max(gy_clean)
+}
+
+fn prefilter_variance_3x3(
+    gbuf: &[SvgfGbufferPixel],
+    src_var: &[f32],
+    filt_var: &mut [f32],
+    w: usize,
+    h: usize,
+) {
+    const GAUSS_3X3: [f32; 3] = [0.25, 0.5, 0.25];
+
+    let border_pixel = |x: usize, y: usize| -> f32 {
+        let idx = y * w + x;
+        if !gbuf[idx].valid {
+            return 0.0;
+        }
+        let mut v_sum = 0.0f32;
+        let mut w_sum = 0.0f32;
+        let hi = h as i32 - 1;
+        let wi = w as i32 - 1;
+        for dy in -1i32..=1 {
+            let ny = (y as i32 + dy).clamp(0, hi) as usize;
+            let wy = GAUSS_3X3[(dy + 1) as usize];
+            let nrow = ny * w;
+            for dx in -1i32..=1 {
+                let nx = (x as i32 + dx).clamp(0, wi) as usize;
+                let nidx = nrow + nx;
+                if gbuf[nidx].valid {
+                    let kw = GAUSS_3X3[(dx + 1) as usize] * wy;
+                    v_sum += src_var[nidx] * kw;
+                    w_sum += kw;
+                }
+            }
+        }
+        if w_sum > 0.0 {
+            v_sum / w_sum
+        } else {
+            src_var[idx]
+        }
+    };
+
+    if w < 3 || h < 3 {
+        for y in 0..h {
+            let row_off = y * w;
+            for x in 0..w {
+                filt_var[row_off + x] = border_pixel(x, y);
+            }
+        }
+        return;
     }
 
-    #[inline]
-    fn temporal_consistent(&self, n0: Vec3, d0: f32, n1: Vec3, d1: f32) -> bool {
-        if d0 <= 0.0 || d1 <= 0.0 {
-            return false;
+    // Top row
+    for x in 0..w {
+        filt_var[x] = border_pixel(x, 0);
+    }
+    // Interior rows: zero clamp/bounds checks
+    for y in 1..(h - 1) {
+        let row_off = y * w;
+        filt_var[row_off] = border_pixel(0, y);
+        for x in 1..(w - 1) {
+            let idx = row_off + x;
+            if !gbuf[idx].valid {
+                filt_var[idx] = 0.0;
+                continue;
+            }
+            let r0 = idx - w;
+            let r2 = idx + w;
+            let mut v_sum = 0.0f32;
+            let mut w_sum = 0.0f32;
+            let taps = [
+                (r0 - 1, 0.0625f32),
+                (r0, 0.125),
+                (r0 + 1, 0.0625),
+                (idx - 1, 0.125),
+                (idx, 0.25),
+                (idx + 1, 0.125),
+                (r2 - 1, 0.0625),
+                (r2, 0.125),
+                (r2 + 1, 0.0625),
+            ];
+            for &(nidx, kw) in &taps {
+                if gbuf[nidx].valid {
+                    v_sum += src_var[nidx] * kw;
+                    w_sum += kw;
+                }
+            }
+            filt_var[idx] = if w_sum > 0.0 {
+                v_sum / w_sum
+            } else {
+                src_var[idx]
+            };
         }
-        if n0.dot(n1) < self.config.disocclusion_normal_threshold {
-            return false;
+        filt_var[row_off + w - 1] = border_pixel(w - 1, y);
+    }
+    // Bottom row
+    let last_row = (h - 1) * w;
+    for x in 0..w {
+        filt_var[last_row + x] = border_pixel(x, h - 1);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn atrous_pass<F: Fn(f32) -> f32 + Copy>(
+    gbuf: &[SvgfGbufferPixel],
+    depth_grad: &[f32],
+    filt_var: &[f32],
+    src_color: &[[f32; 3]],
+    src_var: &[f32],
+    src_lum: &[f32],
+    dst_color: &mut [[f32; 3]],
+    dst_var: &mut [f32],
+    dst_lum: &mut [f32],
+    w: usize,
+    h: usize,
+    step: i32,
+    inv_sigma_z: f32,
+    sigma_l: f32,
+    can_prune: bool,
+    write_lum: bool,
+    pow_fn: F,
+) {
+    // Center weight (3/8)^2 = 9/64 and the 24 non-center offsets grouped into
+    // the 5 distinct Euclidean radii of the 5x5 B-spline kernel.
+    const KW_CENTER: f32 = 9.0 / 64.0;
+    const OFFSETS_24: [(i32, i32, f32, usize); 24] = [
+        // r = 1 * step
+        (-1, 0, 3.0 / 32.0, 0),
+        (1, 0, 3.0 / 32.0, 0),
+        (0, -1, 3.0 / 32.0, 0),
+        (0, 1, 3.0 / 32.0, 0),
+        // r = sqrt(2) * step
+        (-1, -1, 1.0 / 16.0, 1),
+        (1, -1, 1.0 / 16.0, 1),
+        (-1, 1, 1.0 / 16.0, 1),
+        (1, 1, 1.0 / 16.0, 1),
+        // r = 2 * step
+        (-2, 0, 3.0 / 128.0, 2),
+        (2, 0, 3.0 / 128.0, 2),
+        (0, -2, 3.0 / 128.0, 2),
+        (0, 2, 3.0 / 128.0, 2),
+        // r = sqrt(5) * step
+        (-2, -1, 1.0 / 64.0, 3),
+        (2, -1, 1.0 / 64.0, 3),
+        (-1, -2, 1.0 / 64.0, 3),
+        (1, -2, 1.0 / 64.0, 3),
+        (-2, 1, 1.0 / 64.0, 3),
+        (2, 1, 1.0 / 64.0, 3),
+        (-1, 2, 1.0 / 64.0, 3),
+        (1, 2, 1.0 / 64.0, 3),
+        // r = sqrt(8) * step
+        (-2, -2, 1.0 / 256.0, 4),
+        (2, -2, 1.0 / 256.0, 4),
+        (-2, 2, 1.0 / 256.0, 4),
+        (2, 2, 1.0 / 256.0, 4),
+    ];
+
+    let step_f = step as f32;
+    let step_d = [
+        step_f,
+        step_f * std::f32::consts::SQRT_2,
+        step_f * 2.0,
+        step_f * 5.0f32.sqrt(),
+        step_f * 8.0f32.sqrt(),
+    ];
+    let flat_inv_dz = [inv_sigma_z * 1000.0; 5];
+    let width_i = w as i32;
+    let height_i = h as i32;
+    let wi = w as isize;
+    let step_is = step as isize;
+    let mut interior_offsets = [(0isize, 0.0f32, 0usize); 24];
+    for i in 0..24 {
+        let (dx, dy, kw, rc) = OFFSETS_24[i];
+        interior_offsets[i] = ((dy as isize) * step_is * wi + (dx as isize) * step_is, kw, rc);
+    }
+
+    let eval_border = |x: usize, y: usize, dst_c: &mut [[f32; 3]], dst_v: &mut [f32], dst_l: &mut [f32]| {
+        let idx = y * w + x;
+        let gp = &gbuf[idx];
+        if !gp.valid {
+            let c0 = src_color[idx];
+            dst_c[idx] = c0;
+            dst_v[idx] = 0.0;
+            if write_lum {
+                dst_l[idx] = src_lum[idx];
+            }
+            return;
         }
-        let rel_depth = (d0 - d1).abs() / d0.abs().max(1e-3);
-        rel_depth <= self.config.disocclusion_depth_threshold
+        let c0 = src_color[idx];
+        let lum0 = src_lum[idx];
+        let inv_sigma_lum = 1.0 / (sigma_l * filt_var[idx].max(0.0).sqrt() + 1e-4);
+        let grad_z = depth_grad[idx];
+        let inv_dz_r = if grad_z == 0.0 {
+            flat_inv_dz
+        } else {
+            [
+                inv_sigma_z / (grad_z * step_d[0] + 1e-3),
+                inv_sigma_z / (grad_z * step_d[1] + 1e-3),
+                inv_sigma_z / (grad_z * step_d[2] + 1e-3),
+                inv_sigma_z / (grad_z * step_d[3] + 1e-3),
+                inv_sigma_z / (grad_z * step_d[4] + 1e-3),
+            ]
+        };
+        let gn = gp.normal;
+        let gz = gp.depth;
+
+        let mut c_sum = [c0[0] * KW_CENTER, c0[1] * KW_CENTER, c0[2] * KW_CENTER];
+        let mut v_sum = src_var[idx] * (KW_CENTER * KW_CENTER);
+        let mut w_sum = KW_CENTER;
+
+        let xi = x as i32;
+        let yi = y as i32;
+        for &(dx, dy, kw, rc) in &OFFSETS_24 {
+            let nx = xi + dx * step;
+            let ny = yi + dy * step;
+            if nx < 0 || ny < 0 || nx >= width_i || ny >= height_i {
+                continue;
+            }
+            let nidx = (ny as usize) * w + (nx as usize);
+            let ng = &gbuf[nidx];
+            if !ng.valid {
+                continue;
+            }
+            let wn = pow_fn(gn.dot(ng.normal).max(0.0));
+            let kwn = kw * wn;
+            if can_prune && kwn <= 1e-8 {
+                continue;
+            }
+            let wz = fast_exp_neg((gz - ng.depth).abs() * inv_dz_r[rc]);
+            let kwnz = kwn * wz;
+            if can_prune && kwnz <= 1e-8 {
+                continue;
+            }
+            let wl = fast_exp_neg((lum0 - src_lum[nidx]).abs() * inv_sigma_lum);
+            let weight = kwnz * wl;
+            if weight > 1e-8 {
+                let cq = src_color[nidx];
+                c_sum[0] += cq[0] * weight;
+                c_sum[1] += cq[1] * weight;
+                c_sum[2] += cq[2] * weight;
+                v_sum += src_var[nidx] * weight * weight;
+                w_sum += weight;
+            }
+        }
+
+        if w_sum > 1e-8 {
+            let inv_w = 1.0 / w_sum;
+            let out_c = [c_sum[0] * inv_w, c_sum[1] * inv_w, c_sum[2] * inv_w];
+            dst_c[idx] = out_c;
+            dst_v[idx] = v_sum * inv_w * inv_w;
+            if write_lum {
+                dst_l[idx] = luminance(out_c);
+            }
+        } else {
+            dst_c[idx] = c0;
+            dst_v[idx] = src_var[idx];
+            if write_lum {
+                dst_l[idx] = lum0;
+            }
+        }
+    };
+
+    let pad = (step as usize) * 2;
+    if w <= pad * 2 || h <= pad * 2 {
+        for y in 0..h {
+            for x in 0..w {
+                eval_border(x, y, dst_color, dst_var, dst_lum);
+            }
+        }
+        return;
+    }
+
+    // Top border band
+    for y in 0..pad {
+        for x in 0..w {
+            eval_border(x, y, dst_color, dst_var, dst_lum);
+        }
+    }
+
+    // Interior rows: all 24 taps guaranteed in bounds, zero bounds checks.
+    for y in pad..(h - pad) {
+        for x in 0..pad {
+            eval_border(x, y, dst_color, dst_var, dst_lum);
+        }
+        let row_off = y * w;
+        for x in pad..(w - pad) {
+            let idx = row_off + x;
+            let gp = &gbuf[idx];
+            if !gp.valid {
+                dst_color[idx] = src_color[idx];
+                dst_var[idx] = 0.0;
+                if write_lum {
+                    dst_lum[idx] = src_lum[idx];
+                }
+                continue;
+            }
+
+            let c0 = src_color[idx];
+            let lum0 = src_lum[idx];
+            let inv_sigma_lum = 1.0 / (sigma_l * filt_var[idx].max(0.0).sqrt() + 1e-4);
+            let grad_z = depth_grad[idx];
+            let inv_dz_r = if grad_z == 0.0 {
+                flat_inv_dz
+            } else {
+                [
+                    inv_sigma_z / (grad_z * step_d[0] + 1e-3),
+                    inv_sigma_z / (grad_z * step_d[1] + 1e-3),
+                    inv_sigma_z / (grad_z * step_d[2] + 1e-3),
+                    inv_sigma_z / (grad_z * step_d[3] + 1e-3),
+                    inv_sigma_z / (grad_z * step_d[4] + 1e-3),
+                ]
+            };
+            let gn = gp.normal;
+            let gz = gp.depth;
+
+            let mut c_sum = [c0[0] * KW_CENTER, c0[1] * KW_CENTER, c0[2] * KW_CENTER];
+            let mut v_sum = src_var[idx] * (KW_CENTER * KW_CENTER);
+            let mut w_sum = KW_CENTER;
+
+            for &(off, kw, rc) in &interior_offsets {
+                let nidx = idx.wrapping_add_signed(off);
+                let ng = &gbuf[nidx];
+                if !ng.valid {
+                    continue;
+                }
+                let wn = pow_fn(gn.dot(ng.normal).max(0.0));
+                let kwn = kw * wn;
+                if can_prune && kwn <= 1e-8 {
+                    continue;
+                }
+                let wz = fast_exp_neg((gz - ng.depth).abs() * inv_dz_r[rc]);
+                let kwnz = kwn * wz;
+                if can_prune && kwnz <= 1e-8 {
+                    continue;
+                }
+                let wl = fast_exp_neg((lum0 - src_lum[nidx]).abs() * inv_sigma_lum);
+                let weight = kwnz * wl;
+                if weight > 1e-8 {
+                    let cq = src_color[nidx];
+                    c_sum[0] += cq[0] * weight;
+                    c_sum[1] += cq[1] * weight;
+                    c_sum[2] += cq[2] * weight;
+                    v_sum += src_var[nidx] * weight * weight;
+                    w_sum += weight;
+                }
+            }
+
+            if w_sum > 1e-8 {
+                let inv_w = 1.0 / w_sum;
+                let out_c = [c_sum[0] * inv_w, c_sum[1] * inv_w, c_sum[2] * inv_w];
+                dst_color[idx] = out_c;
+                dst_var[idx] = v_sum * inv_w * inv_w;
+                if write_lum {
+                    dst_lum[idx] = luminance(out_c);
+                }
+            } else {
+                dst_color[idx] = c0;
+                dst_var[idx] = src_var[idx];
+                if write_lum {
+                    dst_lum[idx] = lum0;
+                }
+            }
+        }
+        for x in (w - pad)..w {
+            eval_border(x, y, dst_color, dst_var, dst_lum);
+        }
+    }
+
+    // Bottom border band
+    for y in (h - pad)..h {
+        for x in 0..w {
+            eval_border(x, y, dst_color, dst_var, dst_lum);
+        }
     }
 }
 
