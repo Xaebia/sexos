@@ -375,14 +375,27 @@ pub struct Lod {
 #[inline(always)]
 fn sample_op(op: &Op, get: impl Fn(u32) -> u32, tex: &dyn Textures, grad: Option<[f32; 4]>) -> [f32; 4] {
     let &Op::Sample { image, coord, cn, array, array_f, lod, lod_exact, dref, .. } = op else { return [0.0; 4] };
-    let mut c = [0f32; 4];
-    for j in 0..cn.min(4) { c[j as usize] = f32::from_bits(get(coord + j)); }
+    let c = match cn {
+        2 => [f32::from_bits(get(coord)), f32::from_bits(get(coord + 1)), 0.0, 0.0],
+        3 => [f32::from_bits(get(coord)), f32::from_bits(get(coord + 1)), f32::from_bits(get(coord + 2)), 0.0],
+        1 => [f32::from_bits(get(coord)), 0.0, 0.0, 0.0],
+        _ => {
+            let mut c = [0f32; 4];
+            for j in 0..cn.min(4) { c[j as usize] = f32::from_bits(get(coord + j)); }
+            c
+        }
+    };
+    let mut c = c;
     if let Some(a) = array {
         let v = get(a);
         c[cn.min(3) as usize] = if array_f { f32::from_bits(v) } else { v as i32 as f32 };
     }
-    let v = lod.map_or(0.0, |s| f32::from_bits(get(s)));
-    let lod = if lod_exact { Lod { exact: Some(v), ..Lod::default() } } else { Lod { exact: None, bias: v, grad } };
+    let lod = if lod.is_none() && !lod_exact {
+        Lod { exact: None, bias: 0.0, grad }
+    } else {
+        let v = lod.map_or(0.0, |s| f32::from_bits(get(s)));
+        if lod_exact { Lod { exact: Some(v), ..Lod::default() } } else { Lod { exact: None, bias: v, grad } }
+    };
     tex.sample(get(image), c, lod, dref.map(|s| f32::from_bits(get(s))))
 }
 #[derive(Clone, Copy, Default)]
@@ -839,7 +852,7 @@ impl StageCode {
         let mut pc = 0usize;
         while pc < steps.len() {
             match &steps[pc] {
-                Step::Op(op) => self.run_op(m, op, u, tex),
+                Step::Op(op) => Self::run_op_slices(&mut m.regs, &mut m.mem, op, u, tex),
                 &Step::Eval { code, h } => {
                     let (c, f) = self.code(code as usize);
                     self.eval(m, c, &f.expressions, h, u, tex);
@@ -853,9 +866,12 @@ impl StageCode {
                 }
                 &Step::ToMem { off, src, n } | &Step::StoreAt { off, val: src, n } => {
                     let (o, s, n) = (off as usize, src as usize, n as usize);
-                    m.mem[o..o + n].copy_from_slice(&m.regs[s..s + n]);
+                    if n == 1 { m.mem[o] = m.regs[s]; } else { m.mem[o..o + n].copy_from_slice(&m.regs[s..s + n]); }
                 }
-                &Step::Zero { off, n } => m.mem[off as usize..(off + n) as usize].fill(0),
+                &Step::Zero { off, n } => {
+                    let (o, n) = (off as usize, n as usize);
+                    if n == 1 { m.mem[o] = 0; } else { m.mem[o..o + n].fill(0); }
+                }
                 &Step::Jump(to) => { pc = to as usize; continue; }
                 &Step::JumpIfZero { cond, to } => if m.regs[cond as usize] == 0 { pc = to as usize; continue; },
                 &Step::JumpIfNonZero { cond, to } => if m.regs[cond as usize] != 0 { pc = to as usize; continue; },
@@ -973,23 +989,71 @@ impl StageCode {
         }).collect()
     }
 
-    /// Runs a prepared operation.
+    /// Runs a prepared operation directly on register and private-memory slices.
     #[inline(always)]
-    fn run_op(&self, m: &mut Machine, op: &Op, u: &[u32], tex: &dyn Textures) {
-        let r = &mut m.regs;
-        let f = |r: &[u32], i: u32| f32::from_bits(r[i as usize]);
+    fn run_op_slices(r: &mut [u32], mem: &mut [u32], op: &Op, u: &[u32], tex: &dyn Textures) {
+        let f = |r: &[u32], i: usize| f32::from_bits(r[i]);
         match op {
-            &Op::Sample { dst, n, .. } => {
-                let px = sample_op(op, |x| r[x as usize], tex, None);
-                for j in 0..n.min(4) { r[(dst + j) as usize] = px[j as usize].to_bits(); }
+            &Op::Sample { dst, n, image, coord, cn, array, lod, lod_exact, dref, .. } => {
+                let px = if cn == 2 && array.is_none() && lod.is_none() && !lod_exact && dref.is_none() {
+                    let c = [f(r, coord as usize), f(r, coord as usize + 1), 0.0, 0.0];
+                    tex.sample(r[image as usize], c, Lod::default(), None)
+                } else {
+                    sample_op(op, |x| r[x as usize], tex, None)
+                };
+                let d = dst as usize;
+                match n {
+                    4 => {
+                        r[d] = px[0].to_bits();
+                        r[d + 1] = px[1].to_bits();
+                        r[d + 2] = px[2].to_bits();
+                        r[d + 3] = px[3].to_bits();
+                    }
+                    3 => {
+                        r[d] = px[0].to_bits();
+                        r[d + 1] = px[1].to_bits();
+                        r[d + 2] = px[2].to_bits();
+                    }
+                    2 => {
+                        r[d] = px[0].to_bits();
+                        r[d + 1] = px[1].to_bits();
+                    }
+                    1 => r[d] = px[0].to_bits(),
+                    _ => for j in 0..n.min(4) as usize { r[d + j] = px[j].to_bits(); },
+                }
             }
             &Op::Deriv { dst, n, .. } => r[dst as usize..(dst + n) as usize].fill(0),
             Op::Generic => {}
             &Op::Copy { dst, src, n } => lanes(r, src as usize, dst as usize, n as usize),
-            &Op::Splat { dst, src, n } => { let v = r[src as usize]; r[dst as usize..(dst + n) as usize].fill(v); }
+            &Op::Splat { dst, src, n } => {
+                let v = r[src as usize];
+                let d = dst as usize;
+                match n {
+                    1 => r[d] = v,
+                    2 => { r[d] = v; r[d + 1] = v; }
+                    3 => { r[d] = v; r[d + 1] = v; r[d + 2] = v; }
+                    4 => { r[d] = v; r[d + 1] = v; r[d + 2] = v; r[d + 3] = v; }
+                    _ => r[d..d + n as usize].fill(v),
+                }
+            }
             &Op::Swizzle { dst, src, pat, n } => {
-                let tmp = [r[src as usize + pat[0] as usize], r[src as usize + pat[1] as usize], r[src as usize + pat[2] as usize], r[src as usize + pat[3] as usize]];
-                r[dst as usize..(dst + n) as usize].copy_from_slice(&tmp[..n as usize]);
+                let (d, s) = (dst as usize, src as usize);
+                match n {
+                    1 => r[d] = r[s + pat[0] as usize],
+                    2 => {
+                        let tmp = [r[s + pat[0] as usize], r[s + pat[1] as usize]];
+                        r[d] = tmp[0]; r[d + 1] = tmp[1];
+                    }
+                    3 => {
+                        let tmp = [r[s + pat[0] as usize], r[s + pat[1] as usize], r[s + pat[2] as usize]];
+                        r[d] = tmp[0]; r[d + 1] = tmp[1]; r[d + 2] = tmp[2];
+                    }
+                    4 => {
+                        let tmp = [r[s + pat[0] as usize], r[s + pat[1] as usize], r[s + pat[2] as usize], r[s + pat[3] as usize]];
+                        r[d] = tmp[0]; r[d + 1] = tmp[1]; r[d + 2] = tmp[2]; r[d + 3] = tmp[3];
+                    }
+                    _ => {}
+                }
             }
             Op::Compose { dst, parts } => {
                 let mut at = *dst as usize;
@@ -1002,7 +1066,7 @@ impl StageCode {
             &Op::Load { dst, ptr, n } => {
                 let (space, off) = (r[ptr as usize], r[ptr as usize + 1] as usize);
                 let (d, n) = (dst as usize, n as usize);
-                let from: &[u32] = if space == SPACE_UNIFORM { u } else { &m.mem };
+                let from: &[u32] = if space == SPACE_UNIFORM { u } else { mem };
                 if off + n <= from.len() {
                     if n == 1 { r[d] = from[off]; } else { r[d..d + n].copy_from_slice(&from[off..off + n]); }
                 } else if space == SPACE_UNIFORM {
@@ -1021,85 +1085,272 @@ impl StageCode {
                 }
             }
             &Op::FBin { op, dst, a, b, n, sa, sb } => {
-                for j in 0..n {
-                    let x = f(r, if sa { a } else { a + j });
-                    let y = f(r, if sb { b } else { b + j });
-                    r[(dst + j) as usize] = match op {
-                        B::Add => (x + y).to_bits(),
-                        B::Subtract => (x - y).to_bits(),
-                        B::Multiply => (x * y).to_bits(),
-                        B::Divide => (x / y).to_bits(),
-                        B::Less => (x < y) as u32,
-                        B::LessEqual => (x <= y) as u32,
-                        B::Greater => (x > y) as u32,
-                        B::GreaterEqual => (x >= y) as u32,
-                        B::Equal => (x == y) as u32,
-                        _ => (x != y) as u32,
-                    };
+                let (d, a, b, n) = (dst as usize, a as usize, b as usize, n as usize);
+                macro_rules! run_fbin {
+                    ($fn:expr) => {{
+                        if n == 1 {
+                            r[d] = $fn(f(r, a), f(r, b));
+                        } else if !sa && !sb {
+                            for j in 0..n { r[d + j] = $fn(f(r, a + j), f(r, b + j)); }
+                        } else if sb && !sa {
+                            let y = f(r, b);
+                            for j in 0..n { r[d + j] = $fn(f(r, a + j), y); }
+                        } else if sa && !sb {
+                            let x = f(r, a);
+                            for j in 0..n { r[d + j] = $fn(x, f(r, b + j)); }
+                        } else {
+                            let v = $fn(f(r, a), f(r, b));
+                            r[d..d + n].fill(v);
+                        }
+                    }};
+                }
+                match op {
+                    B::Add => run_fbin!(|x: f32, y: f32| (x + y).to_bits()),
+                    B::Subtract => run_fbin!(|x: f32, y: f32| (x - y).to_bits()),
+                    B::Multiply => run_fbin!(|x: f32, y: f32| (x * y).to_bits()),
+                    B::Divide => run_fbin!(|x: f32, y: f32| (x / y).to_bits()),
+                    B::Less => run_fbin!(|x: f32, y: f32| (x < y) as u32),
+                    B::LessEqual => run_fbin!(|x: f32, y: f32| (x <= y) as u32),
+                    B::Greater => run_fbin!(|x: f32, y: f32| (x > y) as u32),
+                    B::GreaterEqual => run_fbin!(|x: f32, y: f32| (x >= y) as u32),
+                    B::Equal => run_fbin!(|x: f32, y: f32| (x == y) as u32),
+                    _ => run_fbin!(|x: f32, y: f32| (x != y) as u32),
                 }
             }
             &Op::FMatVec { dst, m: mt, v, rows, cols } => {
-                let mut out = [0f32; 4];
-                for row in 0..rows.min(4) {
-                    let mut s = 0.0;
-                    for k in 0..cols { s += f(r, mt + k * rows + row) * f(r, v + k); }
-                    out[row as usize] = s;
+                let (d, m0, v0) = (dst as usize, mt as usize, v as usize);
+                match (rows, cols) {
+                    (4, 4) => {
+                        let (vx, vy, vz, vw) = (f(r, v0), f(r, v0 + 1), f(r, v0 + 2), f(r, v0 + 3));
+                        let o0 = f(r, m0) * vx + f(r, m0 + 4) * vy + f(r, m0 + 8) * vz + f(r, m0 + 12) * vw;
+                        let o1 = f(r, m0 + 1) * vx + f(r, m0 + 5) * vy + f(r, m0 + 9) * vz + f(r, m0 + 13) * vw;
+                        let o2 = f(r, m0 + 2) * vx + f(r, m0 + 6) * vy + f(r, m0 + 10) * vz + f(r, m0 + 14) * vw;
+                        let o3 = f(r, m0 + 3) * vx + f(r, m0 + 7) * vy + f(r, m0 + 11) * vz + f(r, m0 + 15) * vw;
+                        r[d] = o0.to_bits();
+                        r[d + 1] = o1.to_bits();
+                        r[d + 2] = o2.to_bits();
+                        r[d + 3] = o3.to_bits();
+                    }
+                    (3, 3) => {
+                        let (vx, vy, vz) = (f(r, v0), f(r, v0 + 1), f(r, v0 + 2));
+                        let o0 = f(r, m0) * vx + f(r, m0 + 3) * vy + f(r, m0 + 6) * vz;
+                        let o1 = f(r, m0 + 1) * vx + f(r, m0 + 4) * vy + f(r, m0 + 7) * vz;
+                        let o2 = f(r, m0 + 2) * vx + f(r, m0 + 5) * vy + f(r, m0 + 8) * vz;
+                        r[d] = o0.to_bits();
+                        r[d + 1] = o1.to_bits();
+                        r[d + 2] = o2.to_bits();
+                    }
+                    (2, 2) => {
+                        let (vx, vy) = (f(r, v0), f(r, v0 + 1));
+                        let o0 = f(r, m0) * vx + f(r, m0 + 2) * vy;
+                        let o1 = f(r, m0 + 1) * vx + f(r, m0 + 3) * vy;
+                        r[d] = o0.to_bits();
+                        r[d + 1] = o1.to_bits();
+                    }
+                    _ => {
+                        let (rows, cols) = (rows as usize, cols as usize);
+                        let mut out = [0f32; 4];
+                        for row in 0..rows.min(4) {
+                            let mut s = 0.0;
+                            for k in 0..cols { s += f(r, m0 + k * rows + row) * f(r, v0 + k); }
+                            out[row] = s;
+                        }
+                        for row in 0..rows.min(4) { r[d + row] = out[row].to_bits(); }
+                    }
                 }
-                for row in 0..rows.min(4) { r[(dst + row) as usize] = out[row as usize].to_bits(); }
             }
             &Op::Dot { dst, a, b, n } => {
-                let mut s = 0.0;
-                for j in 0..n { s += f(r, a + j) * f(r, b + j); }
-                r[dst as usize] = s.to_bits();
+                let (d, a, b) = (dst as usize, a as usize, b as usize);
+                let s = match n {
+                    2 => f(r, a) * f(r, b) + f(r, a + 1) * f(r, b + 1),
+                    3 => f(r, a) * f(r, b) + f(r, a + 1) * f(r, b + 1) + f(r, a + 2) * f(r, b + 2),
+                    4 => f(r, a) * f(r, b) + f(r, a + 1) * f(r, b + 1) + f(r, a + 2) * f(r, b + 2) + f(r, a + 3) * f(r, b + 3),
+                    _ => {
+                        let mut acc = 0.0;
+                        for j in 0..n as usize { acc += f(r, a + j) * f(r, b + j); }
+                        acc
+                    }
+                };
+                r[d] = s.to_bits();
             }
             &Op::Normalize { dst, a, n } => {
-                let mut s = 0.0;
-                for j in 0..n { let v = f(r, a + j); s += v * v; }
-                let k = 1.0 / libm::sqrtf(s);
-                for j in 0..n { r[(dst + j) as usize] = (f(r, a + j) * k).to_bits(); }
+                let (d, a) = (dst as usize, a as usize);
+                match n {
+                    3 => {
+                        let (x, y, z) = (f(r, a), f(r, a + 1), f(r, a + 2));
+                        let k = 1.0 / libm::sqrtf(x * x + y * y + z * z);
+                        r[d] = (x * k).to_bits();
+                        r[d + 1] = (y * k).to_bits();
+                        r[d + 2] = (z * k).to_bits();
+                    }
+                    2 => {
+                        let (x, y) = (f(r, a), f(r, a + 1));
+                        let k = 1.0 / libm::sqrtf(x * x + y * y);
+                        r[d] = (x * k).to_bits();
+                        r[d + 1] = (y * k).to_bits();
+                    }
+                    4 => {
+                        let (x, y, z, w) = (f(r, a), f(r, a + 1), f(r, a + 2), f(r, a + 3));
+                        let k = 1.0 / libm::sqrtf(x * x + y * y + z * z + w * w);
+                        r[d] = (x * k).to_bits();
+                        r[d + 1] = (y * k).to_bits();
+                        r[d + 2] = (z * k).to_bits();
+                        r[d + 3] = (w * k).to_bits();
+                    }
+                    _ => {
+                        let mut s = 0.0;
+                        for j in 0..n as usize { let v = f(r, a + j); s += v * v; }
+                        let k = 1.0 / libm::sqrtf(s);
+                        for j in 0..n as usize { r[d + j] = (f(r, a + j) * k).to_bits(); }
+                    }
+                }
             }
-            &Op::FMax { dst, a, b, n, sb } => for j in 0..n {
-                let (x, y) = (f(r, a + j), f(r, if sb { b } else { b + j }));
-                r[(dst + j) as usize] = x.max(y).to_bits();
-            },
-            &Op::FMin { dst, a, b, n, sb } => for j in 0..n {
-                let (x, y) = (f(r, a + j), f(r, if sb { b } else { b + j }));
-                r[(dst + j) as usize] = x.min(y).to_bits();
-            },
-            &Op::Clamp { dst, a, lo, hi, n, s } => for j in 0..n {
-                let k = if s { 0 } else { j };
-                let (x, l, h) = (f(r, a + j), f(r, lo + k), f(r, hi + k));
-                r[(dst + j) as usize] = x.max(l).min(h).to_bits();
-            },
-            &Op::Mix { dst, a, b, t, n, st } => for j in 0..n {
-                let (x, y, w) = (f(r, a + j), f(r, b + j), f(r, if st { t } else { t + j }));
-                r[(dst + j) as usize] = (x * (1.0 - w) + y * w).to_bits();
-            },
-            &Op::Bin { op, k, dst, a, b, n, sa, sb } => for j in 0..n {
-                let (x, y) = (r[(if sa { a } else { a + j }) as usize], r[(if sb { b } else { b + j }) as usize]);
-                r[(dst + j) as usize] = bin_lane(k, op, x, y);
-            },
+            &Op::FMax { dst, a, b, n, sb } => {
+                let (d, a, b, n) = (dst as usize, a as usize, b as usize, n as usize);
+                if n == 1 {
+                    r[d] = f(r, a).max(f(r, b)).to_bits();
+                } else if sb {
+                    let y = f(r, b);
+                    for j in 0..n { r[d + j] = f(r, a + j).max(y).to_bits(); }
+                } else {
+                    for j in 0..n { r[d + j] = f(r, a + j).max(f(r, b + j)).to_bits(); }
+                }
+            }
+            &Op::FMin { dst, a, b, n, sb } => {
+                let (d, a, b, n) = (dst as usize, a as usize, b as usize, n as usize);
+                if n == 1 {
+                    r[d] = f(r, a).min(f(r, b)).to_bits();
+                } else if sb {
+                    let y = f(r, b);
+                    for j in 0..n { r[d + j] = f(r, a + j).min(y).to_bits(); }
+                } else {
+                    for j in 0..n { r[d + j] = f(r, a + j).min(f(r, b + j)).to_bits(); }
+                }
+            }
+            &Op::Clamp { dst, a, lo, hi, n, s } => {
+                let (d, a, lo, hi, n) = (dst as usize, a as usize, lo as usize, hi as usize, n as usize);
+                if n == 1 {
+                    r[d] = f(r, a).max(f(r, lo)).min(f(r, hi)).to_bits();
+                } else if s {
+                    let (l, h) = (f(r, lo), f(r, hi));
+                    for j in 0..n { r[d + j] = f(r, a + j).max(l).min(h).to_bits(); }
+                } else {
+                    for j in 0..n { r[d + j] = f(r, a + j).max(f(r, lo + j)).min(f(r, hi + j)).to_bits(); }
+                }
+            }
+            &Op::Mix { dst, a, b, t, n, st } => {
+                let (d, a, b, t, n) = (dst as usize, a as usize, b as usize, t as usize, n as usize);
+                if n == 1 {
+                    let (x, y, w) = (f(r, a), f(r, b), f(r, t));
+                    r[d] = (x * (1.0 - w) + y * w).to_bits();
+                } else if st {
+                    let w = f(r, t);
+                    let iw = 1.0 - w;
+                    for j in 0..n { r[d + j] = (f(r, a + j) * iw + f(r, b + j) * w).to_bits(); }
+                } else {
+                    for j in 0..n {
+                        let w = f(r, t + j);
+                        r[d + j] = (f(r, a + j) * (1.0 - w) + f(r, b + j) * w).to_bits();
+                    }
+                }
+            }
+            &Op::Bin { op, k, dst, a, b, n, sa, sb } => {
+                let (d, a, b, n) = (dst as usize, a as usize, b as usize, n as usize);
+                if n == 1 {
+                    r[d] = bin_lane(k, op, r[a], r[b]);
+                } else if !sa && !sb {
+                    for j in 0..n { r[d + j] = bin_lane(k, op, r[a + j], r[b + j]); }
+                } else if sb && !sa {
+                    let y = r[b];
+                    for j in 0..n { r[d + j] = bin_lane(k, op, r[a + j], y); }
+                } else if sa && !sb {
+                    let x = r[a];
+                    for j in 0..n { r[d + j] = bin_lane(k, op, x, r[b + j]); }
+                } else {
+                    let v = bin_lane(k, op, r[a], r[b]);
+                    r[d..d + n].fill(v);
+                }
+            }
             &Op::LoadAt { dst, space, off, n } => {
                 let (d, o, n) = (dst as usize, off as usize, n as usize);
                 if space == SPACE_UNIFORM {
-                    if o + n <= u.len() { r[d..d + n].copy_from_slice(&u[o..o + n]); } else { r[d..d + n].fill(0); }
+                    if o + n <= u.len() {
+                        if n == 1 { r[d] = u[o]; } else { r[d..d + n].copy_from_slice(&u[o..o + n]); }
+                    } else if n == 1 {
+                        r[d] = 0;
+                    } else {
+                        r[d..d + n].fill(0);
+                    }
+                } else if n == 1 {
+                    r[d] = mem[o];
                 } else {
-                    r[d..d + n].copy_from_slice(&m.mem[o..o + n]);
+                    r[d..d + n].copy_from_slice(&mem[o..o + n]);
                 }
             }
-            &Op::Un { op, k, dst, a, n } => for j in 0..n { r[(dst + j) as usize] = un_lane(op, k, r[(a + j) as usize]); },
-            &Op::Conv { from, to, convert, dst, a, n } => for j in 0..n { r[(dst + j) as usize] = as_lane(from, to, convert, r[(a + j) as usize]); },
-            &Op::FMath { fun, dst, a, b, c, n, sa, sb, sc } => for j in 0..n {
-                let (x, y, z) = (f(r, if sa { a } else { a + j }), f(r, if sb { b } else { b + j }), f(r, if sc { c } else { c + j }));
-                r[(dst + j) as usize] = fmath_lane(fun, x, y, z).to_bits();
-            },
-            &Op::Select { dst, cond, a, r: rj, n, sc } => {
-                let mut tmp = [0u32; 16];
-                for j in 0..n.min(16) {
-                    let pick = r[(if sc { cond } else { cond + j }) as usize] != 0;
-                    tmp[j as usize] = r[(if pick { a } else { rj } + j) as usize];
+            &Op::Un { op, k, dst, a, n } => {
+                let (d, a, n) = (dst as usize, a as usize, n as usize);
+                if n == 1 { r[d] = un_lane(op, k, r[a]); } else { for j in 0..n { r[d + j] = un_lane(op, k, r[a + j]); } }
+            }
+            &Op::Conv { from, to, convert, dst, a, n } => {
+                let (d, a, n) = (dst as usize, a as usize, n as usize);
+                if n == 1 { r[d] = as_lane(from, to, convert, r[a]); } else { for j in 0..n { r[d + j] = as_lane(from, to, convert, r[a + j]); } }
+            }
+            &Op::FMath { fun, dst, a, b, c, n, sa, sb, sc } => {
+                let (d, a, b, c, n) = (dst as usize, a as usize, b as usize, c as usize, n as usize);
+                let arity = fmath_arity(fun);
+                if n == 1 {
+                    let x = f(r, a);
+                    let y = if arity >= 2 { f(r, b) } else { 0.0 };
+                    let z = if arity >= 3 { f(r, c) } else { 0.0 };
+                    r[d] = fmath_lane(fun, x, y, z).to_bits();
+                } else {
+                    match arity {
+                        1 => {
+                            if sa {
+                                let v = fmath_lane(fun, f(r, a), 0.0, 0.0).to_bits();
+                                r[d..d + n].fill(v);
+                            } else {
+                                for j in 0..n { r[d + j] = fmath_lane(fun, f(r, a + j), 0.0, 0.0).to_bits(); }
+                            }
+                        }
+                        2 => {
+                            let y0 = if sb { f(r, b) } else { 0.0 };
+                            let x0 = if sa { f(r, a) } else { 0.0 };
+                            for j in 0..n {
+                                let x = if sa { x0 } else { f(r, a + j) };
+                                let y = if sb { y0 } else { f(r, b + j) };
+                                r[d + j] = fmath_lane(fun, x, y, 0.0).to_bits();
+                            }
+                        }
+                        _ => {
+                            let x0 = if sa { f(r, a) } else { 0.0 };
+                            let y0 = if sb { f(r, b) } else { 0.0 };
+                            let z0 = if sc { f(r, c) } else { 0.0 };
+                            for j in 0..n {
+                                let x = if sa { x0 } else { f(r, a + j) };
+                                let y = if sb { y0 } else { f(r, b + j) };
+                                let z = if sc { z0 } else { f(r, c + j) };
+                                r[d + j] = fmath_lane(fun, x, y, z).to_bits();
+                            }
+                        }
+                    }
                 }
-                r[dst as usize..(dst + n.min(16)) as usize].copy_from_slice(&tmp[..n.min(16) as usize]);
+            }
+            &Op::Select { dst, cond, a, r: rj, n, sc } => {
+                let (d, cond, a, rj) = (dst as usize, cond as usize, a as usize, rj as usize);
+                if n == 1 {
+                    r[d] = if r[cond] != 0 { r[a] } else { r[rj] };
+                } else if sc {
+                    let src = if r[cond] != 0 { a } else { rj };
+                    lanes(r, src, d, n as usize);
+                } else {
+                    let count = n.min(16) as usize;
+                    let mut tmp = [0u32; 16];
+                    for j in 0..count {
+                        tmp[j] = if r[cond + j] != 0 { r[a + j] } else { r[rj + j] };
+                    }
+                    r[d..d + count].copy_from_slice(&tmp[..count]);
+                }
             }
         }
     }
@@ -1430,15 +1681,18 @@ impl StageCode {
             }
             M::Determinant => {
                 let s = c.slot[a.index()] as usize;
-                let x: Vec<f32> = (0..an).map(|j| f32::from_bits(m.regs[s + j])).collect();
-                m.regs[dst] = det(&x, at.cols as usize).to_bits();
+                let mut x = [0f32; 16];
+                for j in 0..an.min(16) { x[j] = f32::from_bits(m.regs[s + j]); }
+                m.regs[dst] = det(&x[..an.min(16)], at.cols as usize).to_bits();
                 return;
             }
             M::Inverse => {
                 let s = c.slot[a.index()] as usize;
-                let x: Vec<f32> = (0..an).map(|j| f32::from_bits(m.regs[s + j])).collect();
-                let inv = inverse(&x, at.cols as usize);
-                for j in 0..n { m.regs[dst + j] = inv[j].to_bits(); }
+                let mut x = [0f32; 16];
+                for j in 0..an.min(16) { x[j] = f32::from_bits(m.regs[s + j]); }
+                let mut out = [0f32; 16];
+                inverse_into(&x[..an.min(16)], at.cols as usize, &mut out);
+                for j in 0..n.min(16) { m.regs[dst + j] = out[j].to_bits(); }
                 return;
             }
             _ => {}
@@ -1573,6 +1827,15 @@ pub(crate) fn fmath_covers(fun: M) -> bool {
         | M::SmoothStep | M::Sqrt | M::InverseSqrt | M::QuantizeToF16)
 }
 
+#[inline(always)]
+fn fmath_arity(fun: M) -> u8 {
+    match fun {
+        M::Min | M::Max | M::Atan2 | M::Pow | M::Step => 2,
+        M::Clamp | M::Fma | M::Mix | M::SmoothStep => 3,
+        _ => 1,
+    }
+}
+
 /// One lane of a componentwise float function of up to three arguments.
 #[inline(always)]
 pub(crate) fn fmath_lane(fun: M, x: f32, y: f32, z: f32) -> f32 {
@@ -1606,7 +1869,23 @@ pub(crate) fn fmath_lane(fun: M, x: f32, y: f32, z: f32) -> f32 {
         M::Exp2 => libm::exp2f(x),
         M::Log => libm::logf(x),
         M::Log2 => libm::log2f(x),
-        M::Pow => libm::powf(x, y),
+        M::Pow => {
+            if y == 2.0 {
+                x * x
+            } else if y == 3.0 {
+                x * x * x
+            } else if y == 4.0 {
+                let x2 = x * x;
+                x2 * x2
+            } else if y == 5.0 {
+                let x2 = x * x;
+                x2 * x2 * x
+            } else if y == 0.5 && x > 0.0 {
+                libm::sqrtf(x)
+            } else {
+                libm::powf(x, y)
+            }
+        }
         M::Sign => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 },
         M::Fma => x * y + z,
         M::Mix => x * (1.0 - z) + y * z,
@@ -1646,26 +1925,40 @@ fn det(x: &[f32], n: usize) -> f32 {
     }
 }
 
-fn inverse(x: &[f32], n: usize) -> Vec<f32> {
-    // Gauss-Jordan on a row-major copy.
-    let mut a = vec![0f32; n * 2 * n];
-    for r in 0..n { for c in 0..n { a[r * 2 * n + c] = x[c * n + r]; } a[r * 2 * n + n + r] = 1.0; }
+fn inverse_into(x: &[f32], n: usize, out: &mut [f32; 16]) {
+    // Gauss-Jordan on a stack-allocated row-major augmented copy (n <= 4).
+    let n = n.min(4);
+    let stride = 2 * n;
+    let mut a = [0f32; 32];
+    for r in 0..n {
+        for c in 0..n { a[r * stride + c] = x[c * n + r]; }
+        a[r * stride + n + r] = 1.0;
+    }
     for col in 0..n {
         let mut piv = col;
-        for r in col + 1..n { if libm::fabsf(a[r * 2 * n + col]) > libm::fabsf(a[piv * 2 * n + col]) { piv = r; } }
-        if a[piv * 2 * n + col] == 0.0 { return vec![0.0; n * n]; }
-        if piv != col { for k in 0..2 * n { a.swap(piv * 2 * n + k, col * 2 * n + k); } }
-        let p = a[col * 2 * n + col];
-        for k in 0..2 * n { a[col * 2 * n + k] /= p; }
+        for r in col + 1..n {
+            if libm::fabsf(a[r * stride + col]) > libm::fabsf(a[piv * stride + col]) { piv = r; }
+        }
+        if a[piv * stride + col] == 0.0 {
+            out[..n * n].fill(0.0);
+            return;
+        }
+        if piv != col {
+            for k in 0..stride { a.swap(piv * stride + k, col * stride + k); }
+        }
+        let inv_p = 1.0 / a[col * stride + col];
+        for k in 0..stride { a[col * stride + k] *= inv_p; }
         for r in 0..n {
             if r == col { continue; }
-            let f = a[r * 2 * n + col];
-            if f != 0.0 { for k in 0..2 * n { a[r * 2 * n + k] -= f * a[col * 2 * n + k]; } }
+            let f = a[r * stride + col];
+            if f != 0.0 {
+                for k in 0..stride { a[r * stride + k] -= f * a[col * stride + k]; }
+            }
         }
     }
-    let mut out = vec![0f32; n * n];
-    for r in 0..n { for c in 0..n { out[c * n + r] = a[r * 2 * n + n + c]; } }
-    out
+    for r in 0..n {
+        for c in 0..n { out[c * n + r] = a[r * stride + n + c]; }
+    }
 }
 
 fn mark(b: &naga::Block, emitted: &mut [bool], results: &mut [bool]) {
