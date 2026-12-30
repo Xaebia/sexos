@@ -60,9 +60,9 @@ const FLAG_KNOWN_MASK: u8 = FLAG_TRIAL_ACTIVE | FLAG_HAS_FALLBACK;
 
 const CRC_OFFSET: usize = SECTOR_SIZE - 4;
 
-/// IEEE 802.3 CRC32 lookup table (polynomial `0xEDB8_8320`), generated at compile time.
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// IEEE 802.3 CRC32 slicing-by-4 lookup tables (polynomial `0xEDB8_8320`), generated at compile time.
+const CRC32_SLICE4: [[u32; 256]; 4] = {
+    let mut tables = [[0u32; 256]; 4];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -75,10 +75,20 @@ const CRC32_TABLE: [u32; 256] = {
             }
             j += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 4 {
+        let mut idx = 0usize;
+        while idx < 256 {
+            let prev = tables[t - 1][idx];
+            tables[t][idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            idx += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
 /// Computes the standard IEEE 802.3 CRC32 checksum with zero heap allocations.
@@ -86,9 +96,18 @@ const CRC32_TABLE: [u32; 256] = {
 pub const fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     let mut i = 0usize;
+    while i + 4 <= data.len() {
+        let word = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        crc ^= word;
+        crc = CRC32_SLICE4[3][(crc & 0xFF) as usize]
+            ^ CRC32_SLICE4[2][((crc >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE4[1][((crc >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE4[0][((crc >> 24) & 0xFF) as usize];
+        i += 4;
+    }
     while i < data.len() {
         let idx = ((crc ^ (data[i] as u32)) & 0xFF) as usize;
-        crc = CRC32_TABLE[idx] ^ (crc >> 8);
+        crc = CRC32_SLICE4[0][idx] ^ (crc >> 8);
         i += 1;
     }
     !crc
@@ -513,10 +532,20 @@ pub fn load_or_fail_closed(
 fn is_all_zero(buf: &[u8; SECTOR_SIZE]) -> bool {
     let mut i = 0;
     while i < SECTOR_SIZE {
-        if buf[i] != 0 {
+        let word = u64::from_ne_bytes([
+            buf[i],
+            buf[i + 1],
+            buf[i + 2],
+            buf[i + 3],
+            buf[i + 4],
+            buf[i + 5],
+            buf[i + 6],
+            buf[i + 7],
+        ]);
+        if word != 0 {
             return false;
         }
-        i += 1;
+        i += 8;
     }
     true
 }

@@ -23,6 +23,7 @@
 //! picture is checked before it is shown. `description` is percent-encoded (`%20` a space,
 //! `%0A` a new line, `%25` a percent sign) so a line stays one line.
 use crate::{valid_name, valid_rel, Error, Version, GRANTS};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -45,12 +46,25 @@ impl Asset {
         if !valid_rel(file) || !is_picture(file) { return None; }
         Some(Asset { file: file.into(), sha256: crate::unhex::<32>(hash.as_bytes())? })
     }
-    fn text(&self) -> String { alloc::format!("{}:{}", self.file, crate::hex(&self.sha256)) }
+    fn push_text(&self, out: &mut String) {
+        out.push_str(&self.file);
+        out.push(':');
+        crate::push_hex_32(out, &self.sha256);
+    }
+}
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let sufb = suffix.as_bytes();
+    sb.len() >= sufb.len() && sb[sb.len() - sufb.len()..].eq_ignore_ascii_case(sufb)
 }
 /// The picture kinds the store shows (what `sex-image` decodes).
 pub fn is_picture(file: &str) -> bool {
-    let lower = file.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".webp", ".gif"].iter().any(|x| lower.ends_with(x))
+    ends_with_ignore_ascii_case(file, ".png")
+        || ends_with_ignore_ascii_case(file, ".jpg")
+        || ends_with_ignore_ascii_case(file, ".jpeg")
+        || ends_with_ignore_ascii_case(file, ".webp")
+        || ends_with_ignore_ascii_case(file, ".gif")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -76,19 +90,47 @@ impl Item {
 /// `description` as it goes into a line: every byte that is not plain printable ASCII
 /// (and `%`, `=`, space) as `%XX`.
 pub fn encode(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        if b.is_ascii_graphic() && b != b'%' && b != b'=' { out.push(b as char); } else { let _ = write!(out, "%{b:02X}"); }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if !(b.is_ascii_graphic() && b != b'%' && b != b'=') {
+            if start < i {
+                out.push_str(&s[start..i]);
+            }
+            let esc = [
+                b'%',
+                crate::HEX_UPPER[(b >> 4) as usize],
+                crate::HEX_UPPER[(b & 0x0F) as usize],
+            ];
+            out.push_str(core::str::from_utf8(&esc).expect("hex escape is ASCII"));
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out
 }
 pub fn decode(s: &str) -> String {
     let b = s.as_bytes();
+    if !b.contains(&b'%') {
+        if b.len() <= DESCRIPTION_MAX && !b.iter().any(|&c| (c < 0x20 && c != b'\n') || c >= 0x7F) {
+            return String::from(s);
+        }
+        return s.chars().filter(|c| *c == '\n' || !c.is_control()).take(DESCRIPTION_MAX).collect();
+    }
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Some(x) = crate::unhex::<1>(&b[i + 1..i + 3]) { out.push(x[0]); i += 3; continue; }
+            let hi = crate::HEX_DECODE_LUT[b[i + 1] as usize];
+            let lo = crate::HEX_DECODE_LUT[b[i + 2] as usize];
+            if ((hi | lo) & 0xF0) == 0 {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
         }
         out.push(b[i]);
         i += 1;
@@ -98,25 +140,36 @@ pub fn decode(s: &str) -> String {
 }
 fn category_ok(v: &str) -> bool { valid_name(v) }
 
-/// One line's fields: everything before ` summary=` as key/value pairs, and the summary.
-pub fn fields(line: &str) -> Result<(Vec<(&str, &str)>, &str), Error> {
-    let (head, summary) = match line.find(" summary=") { Some(i) => (&line[..i], line[i + 9..].trim()), None => match line.strip_prefix("summary=") { Some(s) => ("", s.trim()), None => (line, "") } };
-    let mut out = Vec::new();
+pub(crate) fn fields_into<'a>(line: &'a str, out: &mut Vec<(&'a str, &'a str)>) -> Result<&'a str, Error> {
+    out.clear();
+    let (head, summary) = match line.find(" summary=") {
+        Some(i) => (&line[..i], line[i + 9..].trim()),
+        None => match line.strip_prefix("summary=") {
+            Some(s) => ("", s.trim()),
+            None => (line, ""),
+        },
+    };
     for kv in head.split_ascii_whitespace() {
         out.push(kv.split_once('=').ok_or(Error::Manifest("A catalog field has no '='."))?);
     }
+    Ok(summary)
+}
+
+/// One line's fields: everything before ` summary=` as key/value pairs, and the summary.
+pub fn fields(line: &str) -> Result<(Vec<(&str, &str)>, &str), Error> {
+    let mut out = Vec::new();
+    let summary = fields_into(line, &mut out)?;
     Ok((out, summary))
 }
 
-/// One catalog line, already split by [`fields`].
-pub fn item(kvs: &[(&str, &str)], summary: &str) -> Result<Item, Error> {
+fn item_with_name<'a>(kvs: &[(&'a str, &'a str)], summary: &str) -> Result<(Item, &'a str), Error> {
     let (mut name, mut version, mut file, mut bytes, mut sha) = (None, None, None, None, None);
     let mut it = Item::default();
     for &(k, v) in kvs {
         match k {
-            "name" if valid_name(v) => name = Some(v.to_string()),
+            "name" if valid_name(v) => name = Some(v),
             "version" => version = Version::parse(v),
-            "file" if valid_rel(v) && v.ends_with(".sexpkg") => file = Some(v.to_string()),
+            "file" if valid_rel(v) && v.ends_with(".sexpkg") => file = Some(v),
             "bytes" => bytes = v.parse::<u64>().ok(),
             "sha256" => sha = crate::unhex::<32>(v.as_bytes()),
             "grants" => {
@@ -135,20 +188,33 @@ pub fn item(kvs: &[(&str, &str)], summary: &str) -> Result<Item, Error> {
             _ => {}
         }
     }
-    let (Some(name), Some(version), Some(file), Some(bytes), Some(sha256)) = (name, version, file, bytes, sha) else {
+    let (Some(name_ref), Some(version), Some(file_ref), Some(bytes), Some(sha256)) = (name, version, file, bytes, sha) else {
         return Err(Error::Manifest("A catalog line lacks name, version, file, bytes or sha256."));
     };
-    it.name = name; it.version = version; it.file = file; it.bytes = bytes; it.sha256 = sha256;
+    it.name = name_ref.to_string();
+    it.version = version;
+    it.file = file_ref.to_string();
+    it.bytes = bytes;
+    it.sha256 = sha256;
     it.summary = summary.chars().filter(|c| !c.is_control()).take(120).collect();
-    Ok(it)
+    Ok((it, name_ref))
+}
+
+/// One catalog line, already split by [`fields`].
+pub fn item(kvs: &[(&str, &str)], summary: &str) -> Result<Item, Error> {
+    item_with_name(kvs, summary).map(|(it, _)| it)
 }
 
 pub fn parse(text: &str) -> Result<Vec<Item>, Error> {
     let mut items: Vec<Item> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    let mut kvs: Vec<(&str, &str)> = Vec::with_capacity(16);
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let (kvs, summary) = fields(line)?;
-        let i = item(&kvs, summary)?;
-        if items.iter().any(|o| o.name == i.name) { return Err(Error::Manifest("The catalog names one package twice.")); }
+        let summary = fields_into(line, &mut kvs)?;
+        let (i, name_ref) = item_with_name(&kvs, summary)?;
+        if !seen.insert(name_ref) {
+            return Err(Error::Manifest("The catalog names one package twice."));
+        }
         items.push(i);
     }
     Ok(items)
@@ -175,25 +241,86 @@ pub fn sign(text: &[u8], seed: [u8; 32]) -> [u8; 64] {
     out
 }
 pub fn grant_words(grants: u32) -> String {
-    let words: Vec<&str> = GRANTS.iter().filter(|g| grants & g.0 != 0).map(|g| g.1).collect();
-    if words.is_empty() { "none".to_string() } else { words.join(",") }
+    String::from(crate::grant_words_str(grants))
+}
+fn push_head(item: &Item, s: &mut String) {
+    let _ = write!(
+        s,
+        "name={} version={} file={} bytes={} sha256=",
+        item.name, item.version, item.file, item.bytes
+    );
+    crate::push_hex_32(s, &item.sha256);
+    s.push_str(" grants=");
+    s.push_str(crate::grant_words_str(item.grants));
+    if !item.category.is_empty() {
+        s.push_str(" category=");
+        s.push_str(&item.category);
+    }
+    if item.featured {
+        s.push_str(" featured=1");
+    }
+    if let Some(i) = &item.icon {
+        s.push_str(" icon=");
+        i.push_text(s);
+    }
+    for a in &item.screenshots {
+        s.push_str(" screenshot=");
+        a.push_text(s);
+    }
+    if !item.description.is_empty() {
+        s.push_str(" description=");
+        s.push_str(&encode(&item.description));
+    }
 }
 /// The fields of an entry before `summary=`, without a trailing space.
 pub fn head(item: &Item) -> String {
-    let mut s = alloc::format!("name={} version={} file={} bytes={} sha256={} grants={}", item.name, item.version, item.file, item.bytes, crate::hex(&item.sha256), grant_words(item.grants));
-    if !item.category.is_empty() { let _ = write!(s, " category={}", item.category); }
-    if item.featured { s.push_str(" featured=1"); }
-    if let Some(i) = &item.icon { let _ = write!(s, " icon={}", i.text()); }
-    for a in &item.screenshots { let _ = write!(s, " screenshot={}", a.text()); }
-    if !item.description.is_empty() { let _ = write!(s, " description={}", encode(&item.description)); }
+    let mut s = String::with_capacity(140 + item.name.len() + item.file.len() + item.description.len());
+    push_head(item, &mut s);
     s
 }
 /// Lines for a catalog entry, as `sexpkg index` writes them. An entry with only the
 /// original fields is written exactly as before.
 pub fn line(item: &Item) -> String {
-    let summary: String = item.summary.chars().filter(|c| !c.is_control()).collect();
-    alloc::format!("{} summary={}\n", head(item), summary)
+    let mut s = String::with_capacity(
+        160 + item.name.len() + item.file.len() + item.description.len() + item.summary.len(),
+    );
+    push_head(item, &mut s);
+    s.push_str(" summary=");
+    if !item.summary.bytes().any(|b| b < 0x20 || b >= 0x7F) {
+        s.push_str(&item.summary);
+    } else {
+        for c in item.summary.chars().filter(|c| !c.is_control()) {
+            s.push(c);
+        }
+    }
+    s.push('\n');
+    s
 }
+
+#[inline]
+fn contains_ascii_lower(hay: &str, needle_lower: &str) -> bool {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = hay.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let first_upper = if first.is_ascii_lowercase() { first - 32 } else { first };
+    let limit = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= limit {
+        let b = hb[i];
+        if (b == first || b == first_upper) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Words matching every word of `query` (case-insensitive) in the name, summary,
 /// category or description. `category:WORD` keeps one category; `is:featured` keeps the
 /// featured ones.
@@ -202,18 +329,54 @@ pub fn search<'a>(items: &'a [Item], query: &str) -> Vec<&'a Item> {
     items.iter().filter(|i| matches(i, &q)).collect()
 }
 pub fn matches(i: &Item, q: &[String]) -> bool {
-    let hay = alloc::format!("{} {} {} {}", i.name, i.summary, i.category(), i.description).to_ascii_lowercase();
-    q.iter().all(|w| match w.strip_prefix("category:") {
-        Some(c) => i.category() == c,
-        None if w == "is:featured" => i.featured,
-        None => hay.contains(w.as_str()),
-    })
+    let cat = i.category();
+    let mut hay_fallback: Option<String> = None;
+    for w in q {
+        if let Some(c) = w.strip_prefix("category:") {
+            if cat != c {
+                return false;
+            }
+            continue;
+        }
+        if w == "is:featured" {
+            if !i.featured {
+                return false;
+            }
+            continue;
+        }
+        if w.bytes().any(|b| b.is_ascii_uppercase()) {
+            return false;
+        }
+        if w.as_bytes().contains(&b' ') {
+            let hay = hay_fallback.get_or_insert_with(|| {
+                alloc::format!("{} {} {} {}", i.name, i.summary, cat, i.description)
+                    .to_ascii_lowercase()
+            });
+            if !hay.contains(w.as_str()) {
+                return false;
+            }
+        } else if !(contains_ascii_lower(&i.name, w)
+            || contains_ascii_lower(&i.summary, w)
+            || contains_ascii_lower(cat, w)
+            || contains_ascii_lower(&i.description, w))
+        {
+            return false;
+        }
+    }
+    true
 }
 /// The categories present, in first-seen order, each with its count.
 pub fn categories(items: &[Item]) -> Vec<(String, usize)> {
     let mut out: Vec<(String, usize)> = Vec::new();
+    let mut idx: BTreeMap<&str, usize> = BTreeMap::new();
     for i in items {
-        match out.iter_mut().find(|c| c.0 == i.category()) { Some(c) => c.1 += 1, None => out.push((i.category().into(), 1)) }
+        let cat = i.category();
+        if let Some(&pos) = idx.get(cat) {
+            out[pos].1 += 1;
+        } else {
+            idx.insert(cat, out.len());
+            out.push((cat.into(), 1));
+        }
     }
     out
 }

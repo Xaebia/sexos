@@ -63,27 +63,12 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// Encodes `bytes` as lowercase hexadecimal.
 pub fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
+    crate::hex(bytes)
 }
 
 /// Decodes a fixed-size hexadecimal string into `[u8; N]`.
 pub fn hex_decode<const N: usize>(s: &str) -> Option<[u8; N]> {
-    let s = s.trim();
-    if s.len() != N * 2 {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut out = [0u8; N];
-    for i in 0..N {
-        let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
-        let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
-        out[i] = (hi << 4) | lo;
-    }
-    Some(out)
+    crate::unhex::<N>(s.as_bytes())
 }
 
 // ============================================================================
@@ -447,11 +432,22 @@ impl SemVer {
 }
 
 fn parse_u32_strict(s: &str) -> Result<u32, SemVerError> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
         return Err(SemVerError::InvalidNumber(s.to_string()));
     }
-    s.parse::<u32>()
-        .map_err(|_| SemVerError::InvalidNumber(s.to_string()))
+    let mut acc = 0u32;
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return Err(SemVerError::InvalidNumber(s.to_string()));
+        }
+        acc = acc
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(d as u32))
+            .ok_or_else(|| SemVerError::InvalidNumber(s.to_string()))?;
+    }
+    Ok(acc)
 }
 
 impl fmt::Display for SemVer {
@@ -722,15 +718,19 @@ impl ResolvedLockfile {
 
     /// Renders a deterministic human-readable lockfile representation.
     pub fn to_canonical_text(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(128 + self.packages.len() * 192);
         let _ = writeln!(out, "schema_version={}", self.schema_version);
-        let _ = writeln!(out, "lockfile_sha256={}", hex_encode(&self.lockfile_sha256));
+        out.push_str("lockfile_sha256=");
+        crate::push_hex_32(&mut out, &self.lockfile_sha256);
+        out.push('\n');
         for pkg in &self.packages {
-            let _ = writeln!(out, "\n[[package]]");
-            let _ = writeln!(out, "name={}", pkg.name);
-            let _ = writeln!(out, "version={}", pkg.version);
-            let _ = writeln!(out, "sha256={}", hex_encode(&pkg.sha256));
-            let _ = writeln!(out, "artifact_path={}", pkg.artifact_path);
+            out.push_str("\n[[package]]\nname=");
+            out.push_str(&pkg.name);
+            let _ = write!(out, "\nversion={}\nsha256=", pkg.version);
+            crate::push_hex_32(&mut out, &pkg.sha256);
+            out.push_str("\nartifact_path=");
+            out.push_str(&pkg.artifact_path);
+            out.push('\n');
             for (dep_name, dep_ver) in &pkg.dependencies {
                 let _ = writeln!(out, "dep={dep_name}@{dep_ver}");
             }
@@ -817,15 +817,16 @@ impl RegistryIndex {
 
     /// Resolves `roots` into a deterministic, acyclic, SHA-256-pinned [`ResolvedLockfile`].
     pub fn resolve(&self, roots: &[DependencySpec]) -> Result<ResolvedLockfile, ResolveError> {
-        let mut constraints: BTreeMap<String, Vec<(String, VersionReq)>> = BTreeMap::new();
+        let mut constraints: BTreeMap<&str, Vec<(ConstraintSource<'_>, &VersionReq)>> =
+            BTreeMap::new();
         for root in roots {
             constraints
-                .entry(root.name.clone())
+                .entry(root.name.as_str())
                 .or_default()
-                .push((String::from("root"), root.req.clone()));
+                .push((ConstraintSource::Root, &root.req));
         }
 
-        let mut selected: BTreeMap<String, PackageManifest> = BTreeMap::new();
+        let mut selected: BTreeMap<&str, &PackageManifest> = BTreeMap::new();
         let mut best_error: Option<ResolveError> = None;
 
         if self.solve_recursive(&mut selected, &mut constraints, &mut best_error) {
@@ -833,7 +834,7 @@ impl RegistryIndex {
             for manifest in selected.values() {
                 let mut resolved_deps = Vec::with_capacity(manifest.dependencies.len());
                 for dep in &manifest.dependencies {
-                    if let Some(dep_manifest) = selected.get(&dep.name) {
+                    if let Some(dep_manifest) = selected.get(dep.name.as_str()) {
                         resolved_deps.push((dep.name.clone(), dep_manifest.version));
                     }
                 }
@@ -855,17 +856,17 @@ impl RegistryIndex {
         }))
     }
 
-    fn solve_recursive(
-        &self,
-        selected: &mut BTreeMap<String, PackageManifest>,
-        constraints: &mut BTreeMap<String, Vec<(String, VersionReq)>>,
+    fn solve_recursive<'a>(
+        &'a self,
+        selected: &mut BTreeMap<&'a str, &'a PackageManifest>,
+        constraints: &mut BTreeMap<&'a str, Vec<(ConstraintSource<'a>, &'a VersionReq)>>,
         best_error: &mut Option<ResolveError>,
     ) -> bool {
         // Pick the lexicographically first unresolved package with active constraints.
-        let next_pkg = constraints
+        let next_pkg: Option<&'a str> = constraints
             .keys()
-            .find(|name| !selected.contains_key(*name))
-            .cloned();
+            .copied()
+            .find(|name| !selected.contains_key(name));
 
         let Some(pkg_name) = next_pkg else {
             // Every constrained package has a consistent selection. A cyclic
@@ -878,85 +879,83 @@ impl RegistryIndex {
             return true;
         };
 
-        let active_constraints = constraints.get(&pkg_name).cloned().unwrap_or_default();
-
-        let Some(available) = self.packages.get(&pkg_name) else {
-            let required_by = active_constraints
-                .first()
-                .map(|(r, _)| r.clone())
-                .unwrap_or_else(|| String::from("root"));
-            record_error(
-                best_error,
-                ResolveError::MissingPackage {
-                    name: pkg_name,
+        let Some(available) = self.packages.get(pkg_name) else {
+            if error_rank(best_error.as_ref()) < 2 {
+                let required_by = constraints
+                    .get(pkg_name)
+                    .and_then(|list| list.first())
+                    .map(|(r, _)| r.to_label())
+                    .unwrap_or_else(|| String::from("root"));
+                *best_error = Some(ResolveError::MissingPackage {
+                    name: pkg_name.to_string(),
                     required_by,
-                },
-            );
+                });
+            }
             return false;
         };
 
         // Candidates are already sorted descending (highest SemVer first).
-        let candidates: Vec<&PackageManifest> = available
-            .iter()
-            .filter(|m| !m.yanked)
-            .filter(|m| active_constraints.iter().all(|(_, req)| req.matches(m.version)))
-            .collect();
+        let candidates: Vec<&'a PackageManifest> = {
+            let active_constraints = constraints.get(pkg_name).map(Vec::as_slice).unwrap_or(&[]);
+            available
+                .iter()
+                .filter(|m| !m.yanked)
+                .filter(|m| active_constraints.iter().all(|(_, req)| req.matches(m.version)))
+                .collect()
+        };
 
         if candidates.is_empty() {
+            let active_constraints = constraints.get(pkg_name).map(Vec::as_slice).unwrap_or(&[]);
             if active_constraints.len() > 1 {
-                let mut pairs: Vec<(String, String)> = active_constraints
-                    .iter()
-                    .map(|(src, req)| (src.clone(), req.to_string()))
-                    .collect();
-                pairs.sort();
-                record_error(
-                    best_error,
-                    ResolveError::DiamondConflict {
-                        name: pkg_name,
+                if error_rank(best_error.as_ref()) < 3 {
+                    let mut pairs: Vec<(String, String)> = active_constraints
+                        .iter()
+                        .map(|(src, req)| (src.to_label(), req.to_string()))
+                        .collect();
+                    pairs.sort();
+                    *best_error = Some(ResolveError::DiamondConflict {
+                        name: pkg_name.to_string(),
                         constraints: pairs,
-                    },
-                );
-            } else {
+                    });
+                }
+            } else if error_rank(best_error.as_ref()) < 1 {
                 let (required_by, req_str) = active_constraints
                     .first()
-                    .map(|(r, q)| (r.clone(), q.to_string()))
+                    .map(|(r, q)| (r.to_label(), q.to_string()))
                     .unwrap_or_else(|| (String::from("root"), String::new()));
-                record_error(
-                    best_error,
-                    ResolveError::NoMatchingVersion {
-                        name: pkg_name,
-                        req: req_str,
-                        required_by,
-                    },
-                );
+                *best_error = Some(ResolveError::NoMatchingVersion {
+                    name: pkg_name.to_string(),
+                    req: req_str,
+                    required_by,
+                });
             }
             return false;
         }
 
+        let mut added_keys: Vec<&'a str> = Vec::new();
         for candidate in candidates {
-            let source_label = format!("{}@{}", candidate.name, candidate.version);
+            let source = ConstraintSource::Pkg(candidate.name.as_str(), candidate.version);
 
             // Check immediate compatibility with already-selected packages.
             let mut compatible = true;
             for dep in &candidate.dependencies {
-                if let Some(existing) = selected.get(&dep.name) {
+                if let Some(existing) = selected.get(dep.name.as_str()) {
                     if !dep.req.matches(existing.version) {
-                        let mut pairs: Vec<(String, String)> = constraints
-                            .get(&dep.name)
-                            .cloned()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|(src, req)| (src, req.to_string()))
-                            .collect();
-                        pairs.push((source_label.clone(), dep.req.to_string()));
-                        pairs.sort();
-                        record_error(
-                            best_error,
-                            ResolveError::DiamondConflict {
+                        if error_rank(best_error.as_ref()) < 3 {
+                            let mut pairs: Vec<(String, String)> = constraints
+                                .get(dep.name.as_str())
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[])
+                                .iter()
+                                .map(|(src, req)| (src.to_label(), req.to_string()))
+                                .collect();
+                            pairs.push((source.to_label(), dep.req.to_string()));
+                            pairs.sort();
+                            *best_error = Some(ResolveError::DiamondConflict {
                                 name: dep.name.clone(),
                                 constraints: pairs,
-                            },
-                        );
+                            });
+                        }
                         compatible = false;
                         break;
                     }
@@ -967,14 +966,15 @@ impl RegistryIndex {
             }
 
             // Tentatively select this candidate and push its dependency constraints.
-            selected.insert(pkg_name.clone(), candidate.clone());
-            let mut added_keys = Vec::new();
+            selected.insert(pkg_name, candidate);
+            added_keys.clear();
             for dep in &candidate.dependencies {
+                let dep_name = dep.name.as_str();
                 constraints
-                    .entry(dep.name.clone())
+                    .entry(dep_name)
                     .or_default()
-                    .push((source_label.clone(), dep.req.clone()));
-                added_keys.push(dep.name.clone());
+                    .push((source, &dep.req));
+                added_keys.push(dep_name);
             }
 
             if self.solve_recursive(selected, constraints, best_error) {
@@ -982,53 +982,65 @@ impl RegistryIndex {
             }
 
             // Backtrack: remove tentative constraints and selection.
-            for key in added_keys {
-                if let Some(list) = constraints.get_mut(&key) {
+            for &key in &added_keys {
+                if let Some(list) = constraints.get_mut(key) {
                     list.pop();
                     if list.is_empty() {
-                        constraints.remove(&key);
+                        constraints.remove(key);
                     }
                 }
             }
-            selected.remove(&pkg_name);
+            selected.remove(pkg_name);
         }
 
         false
     }
 }
 
+#[derive(Clone, Copy)]
+enum ConstraintSource<'a> {
+    Root,
+    Pkg(&'a str, SemVer),
+}
+
+impl ConstraintSource<'_> {
+    fn to_label(self) -> String {
+        match self {
+            Self::Root => String::from("root"),
+            Self::Pkg(name, ver) => format!("{name}@{ver}"),
+        }
+    }
+}
+
+#[inline]
+fn error_rank(err: Option<&ResolveError>) -> u8 {
+    match err {
+        None => 0,
+        Some(ResolveError::NoMatchingVersion { .. }) => 1,
+        Some(ResolveError::MissingPackage { .. }) => 2,
+        Some(ResolveError::DiamondConflict { .. }) => 3,
+        Some(ResolveError::CycleDetected { .. }) => 4,
+    }
+}
+
 /// Keeps the most specific diagnostic error encountered during backtracking.
 fn record_error(slot: &mut Option<ResolveError>, candidate: ResolveError) {
-    let rank = |e: &ResolveError| match e {
-        ResolveError::CycleDetected { .. } => 4,
-        ResolveError::DiamondConflict { .. } => 3,
-        ResolveError::MissingPackage { .. } => 2,
-        ResolveError::NoMatchingVersion { .. } => 1,
-    };
-    let replace = match slot {
-        None => true,
-        Some(existing) => rank(&candidate) > rank(existing),
-    };
-    if replace {
+    if error_rank(Some(&candidate)) > error_rank(slot.as_ref()) {
         *slot = Some(candidate);
     }
 }
 
 /// Deterministic DFS cycle detector over the resolved dependency graph.
-fn detect_cycle(selected: &BTreeMap<String, PackageManifest>) -> Option<Vec<String>> {
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    let mut stack: Vec<&str> = Vec::new();
-    let mut on_stack: BTreeSet<&str> = BTreeSet::new();
+fn detect_cycle(selected: &BTreeMap<&str, &PackageManifest>) -> Option<Vec<String>> {
+    let nodes: Vec<(&str, &PackageManifest)> = selected.iter().map(|(&k, &v)| (k, v)).collect();
+    let n = nodes.len();
+    // 0 = unvisited, 1 = on current DFS stack, 2 = completely visited
+    let mut state = alloc::vec![0u8; n];
+    let mut stack: Vec<usize> = Vec::with_capacity(n);
 
-    for name in selected.keys() {
-        if !visited.contains(name.as_str()) {
-            if let Some(cycle) = dfs_cycle(
-                name.as_str(),
-                selected,
-                &mut visited,
-                &mut stack,
-                &mut on_stack,
-            ) {
+    for idx in 0..n {
+        if state[idx] == 0 {
+            if let Some(cycle) = dfs_cycle(idx, &nodes, &mut state, &mut stack) {
                 return Some(cycle);
             }
         }
@@ -1036,41 +1048,60 @@ fn detect_cycle(selected: &BTreeMap<String, PackageManifest>) -> Option<Vec<Stri
     None
 }
 
-fn dfs_cycle<'a>(
-    node: &'a str,
-    selected: &'a BTreeMap<String, PackageManifest>,
-    visited: &mut BTreeSet<&'a str>,
-    stack: &mut Vec<&'a str>,
-    on_stack: &mut BTreeSet<&'a str>,
+fn dfs_cycle(
+    idx: usize,
+    nodes: &[(&str, &PackageManifest)],
+    state: &mut [u8],
+    stack: &mut Vec<usize>,
 ) -> Option<Vec<String>> {
-    visited.insert(node);
-    stack.push(node);
-    on_stack.insert(node);
+    state[idx] = 1;
+    stack.push(idx);
 
-    if let Some(manifest) = selected.get(node) {
-        let mut deps: Vec<&str> = manifest
-            .dependencies
-            .iter()
-            .map(|d| d.name.as_str())
-            .collect();
-        deps.sort_unstable();
-        for dep in deps {
-            if on_stack.contains(dep) {
-                let start = stack.iter().position(|&n| n == dep).unwrap_or(0);
-                let mut cycle: Vec<String> = stack[start..].iter().map(|&s| s.to_string()).collect();
-                cycle.push(dep.to_string());
-                return Some(cycle);
-            }
-            if !visited.contains(dep) {
-                if let Some(cycle) = dfs_cycle(dep, selected, visited, stack, on_stack) {
+    let deps_slice = &nodes[idx].1.dependencies;
+    if deps_slice.len() <= 1 || deps_slice.windows(2).all(|w| w[0].name <= w[1].name) {
+        for dep in deps_slice {
+            if let Ok(dep_idx) = nodes.binary_search_by_key(&dep.name.as_str(), |&(name, _)| name) {
+                if state[dep_idx] == 1 {
+                    let start = stack.iter().position(|&k| k == dep_idx).unwrap_or(0);
+                    let mut cycle: Vec<String> = stack[start..]
+                        .iter()
+                        .map(|&k| nodes[k].0.to_string())
+                        .collect();
+                    cycle.push(nodes[dep_idx].0.to_string());
                     return Some(cycle);
+                }
+                if state[dep_idx] == 0 {
+                    if let Some(cycle) = dfs_cycle(dep_idx, nodes, state, stack) {
+                        return Some(cycle);
+                    }
+                }
+            }
+        }
+    } else {
+        let mut dep_names: Vec<&str> = deps_slice.iter().map(|d| d.name.as_str()).collect();
+        dep_names.sort_unstable();
+        for dep_name in dep_names {
+            if let Ok(dep_idx) = nodes.binary_search_by_key(&dep_name, |&(name, _)| name) {
+                if state[dep_idx] == 1 {
+                    let start = stack.iter().position(|&k| k == dep_idx).unwrap_or(0);
+                    let mut cycle: Vec<String> = stack[start..]
+                        .iter()
+                        .map(|&k| nodes[k].0.to_string())
+                        .collect();
+                    cycle.push(nodes[dep_idx].0.to_string());
+                    return Some(cycle);
+                }
+                if state[dep_idx] == 0 {
+                    if let Some(cycle) = dfs_cycle(dep_idx, nodes, state, stack) {
+                        return Some(cycle);
+                    }
                 }
             }
         }
     }
 
     stack.pop();
-    on_stack.remove(node);
+    state[idx] = 2;
     None
 }
 
@@ -1302,7 +1333,10 @@ impl AirGapBundle {
         }
 
         let (lockfile, blobs) = parse_airgap_body(&body[8..])?;
-        let bundle_sha256 = hash_airgap_body(AIRGAP_MAGIC, &lockfile, &blobs)?;
+        let mut h = Sha256Hasher::new();
+        h.update(&AIRGAP_MAGIC);
+        h.update(&body[8..]);
+        let bundle_sha256 = h.finalize();
 
         Ok((
             Self {
@@ -1589,7 +1623,16 @@ fn try_encode_airgap_body(
         return Err(AirGapError::LimitExceeded);
     }
     let pkg_count = u32::try_from(lockfile.packages.len()).map_err(|_| AirGapError::LimitExceeded)?;
-    let mut out = Vec::new();
+    let mut cap = 8usize + 4 + 32 + 4 + AIRGAP_SIG_TRAILER;
+    for pkg in &lockfile.packages {
+        let payload = blobs.get(&pkg.name).ok_or_else(|| AirGapError::MissingBlob {
+            package: pkg.name.clone(),
+        })?;
+        let deps_bytes: usize = pkg.dependencies.iter().map(|(n, _)| 2 + n.len() + 12).sum();
+        cap = cap
+            .saturating_add(2 + pkg.name.len() + 12 + 2 + pkg.artifact_path.len() + 32 + 2 + deps_bytes + 8 + payload.len());
+    }
+    let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&magic);
     out.extend_from_slice(&lockfile.schema_version.to_le_bytes());
     out.extend_from_slice(&lockfile.lockfile_sha256);

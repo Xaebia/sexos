@@ -16,7 +16,6 @@
 //! specification-exact BLAKE3-256 implementation with zero external dependencies.
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -44,7 +43,28 @@ const BLAKE3_IV: [u32; 8] = [
 
 const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
-#[inline]
+/// Precomputed 7-round message schedule derived at compile time from [`MSG_PERMUTATION`],
+/// eliminating 6 per-block array permutations inside the BLAKE3 compression function.
+const MSG_SCHEDULE: [[usize; 16]; 7] = {
+    let mut sched = [[0usize; 16]; 7];
+    let mut i = 0;
+    while i < 16 {
+        sched[0][i] = i;
+        i += 1;
+    }
+    let mut r = 1;
+    while r < 7 {
+        let mut j = 0;
+        while j < 16 {
+            sched[r][j] = sched[r - 1][MSG_PERMUTATION[j]];
+            j += 1;
+        }
+        r += 1;
+    }
+    sched
+};
+
+#[inline(always)]
 fn blake3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
     state[a] = state[a].wrapping_add(state[b]).wrapping_add(mx);
     state[d] = (state[d] ^ state[a]).rotate_right(16);
@@ -56,36 +76,29 @@ fn blake3_g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u
     state[b] = (state[b] ^ state[c]).rotate_right(7);
 }
 
-#[inline]
-fn blake3_round(state: &mut [u32; 16], m: &[u32; 16]) {
+#[inline(always)]
+fn blake3_round(state: &mut [u32; 16], m: &[u32; 16], round: usize) {
+    let s = &MSG_SCHEDULE[round];
     // Columns
-    blake3_g(state, 0, 4, 8, 12, m[0], m[1]);
-    blake3_g(state, 1, 5, 9, 13, m[2], m[3]);
-    blake3_g(state, 2, 6, 10, 14, m[4], m[5]);
-    blake3_g(state, 3, 7, 11, 15, m[6], m[7]);
+    blake3_g(state, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+    blake3_g(state, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+    blake3_g(state, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+    blake3_g(state, 3, 7, 11, 15, m[s[6]], m[s[7]]);
     // Diagonals
-    blake3_g(state, 0, 5, 10, 15, m[8], m[9]);
-    blake3_g(state, 1, 6, 11, 12, m[10], m[11]);
-    blake3_g(state, 2, 7, 8, 13, m[12], m[13]);
-    blake3_g(state, 3, 4, 9, 14, m[14], m[15]);
+    blake3_g(state, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+    blake3_g(state, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+    blake3_g(state, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+    blake3_g(state, 3, 4, 9, 14, m[s[14]], m[s[15]]);
 }
 
 #[inline]
-fn permute(m: &mut [u32; 16]) {
-    let mut permuted = [0u32; 16];
-    for i in 0..16 {
-        permuted[i] = m[MSG_PERMUTATION[i]];
-    }
-    *m = permuted;
-}
-
-fn compress(
+fn compress_cv(
     chaining_value: &[u32; 8],
     block_words: &[u32; 16],
     counter: u64,
     block_len: u32,
     flags: u32,
-) -> [u32; 16] {
+) -> [u32; 8] {
     let mut state = [
         chaining_value[0],
         chaining_value[1],
@@ -104,43 +117,94 @@ fn compress(
         block_len,
         flags,
     ];
-    let mut block = *block_words;
 
-    blake3_round(&mut state, &block);
-    permute(&mut block);
-    blake3_round(&mut state, &block);
-    permute(&mut block);
-    blake3_round(&mut state, &block);
-    permute(&mut block);
-    blake3_round(&mut state, &block);
-    permute(&mut block);
-    blake3_round(&mut state, &block);
-    permute(&mut block);
-    blake3_round(&mut state, &block);
-    permute(&mut block);
-    blake3_round(&mut state, &block);
+    blake3_round(&mut state, block_words, 0);
+    blake3_round(&mut state, block_words, 1);
+    blake3_round(&mut state, block_words, 2);
+    blake3_round(&mut state, block_words, 3);
+    blake3_round(&mut state, block_words, 4);
+    blake3_round(&mut state, block_words, 5);
+    blake3_round(&mut state, block_words, 6);
 
-    for i in 0..8 {
-        state[i] ^= state[i + 8];
-        state[i + 8] ^= chaining_value[i];
-    }
-    state
-}
-
-#[inline]
-fn first_8_words(out: [u32; 16]) -> [u32; 8] {
     [
-        out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+        state[0] ^ state[8],
+        state[1] ^ state[9],
+        state[2] ^ state[10],
+        state[3] ^ state[11],
+        state[4] ^ state[12],
+        state[5] ^ state[13],
+        state[6] ^ state[14],
+        state[7] ^ state[15],
     ]
 }
 
-#[inline]
+#[inline(always)]
 fn words_from_le_bytes(bytes: &[u8; BLAKE3_BLOCK_LEN]) -> [u32; 16] {
-    let mut out = [0u32; 16];
-    for (i, chunk) in bytes.chunks_exact(4).enumerate() {
-        out[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    [
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+        u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+        u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]),
+        u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]),
+        u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]),
+        u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]),
+        u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
+        u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]),
+        u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]),
+        u32::from_le_bytes([bytes[48], bytes[49], bytes[50], bytes[51]]),
+        u32::from_le_bytes([bytes[52], bytes[53], bytes[54], bytes[55]]),
+        u32::from_le_bytes([bytes[56], bytes[57], bytes[58], bytes[59]]),
+        u32::from_le_bytes([bytes[60], bytes[61], bytes[62], bytes[63]]),
+    ]
+}
+
+#[inline(always)]
+fn words_from_le_slice(bytes: &[u8]) -> [u32; 16] {
+    let block: &[u8; BLAKE3_BLOCK_LEN] = bytes[..BLAKE3_BLOCK_LEN].try_into().unwrap();
+    words_from_le_bytes(block)
+}
+
+#[inline(always)]
+fn words_to_out_bytes(words: [u32; 8]) -> [u8; BLAKE3_OUT_LEN] {
+    let mut out = [0u8; BLAKE3_OUT_LEN];
+    for (i, word) in words.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
     }
     out
+}
+
+#[inline]
+fn compress_full_chunk(
+    key_words: &[u32; 8],
+    chunk: &[u8],
+    chunk_counter: u64,
+    flags: u32,
+) -> [u32; 8] {
+    let mut cv = *key_words;
+    let first = words_from_le_slice(&chunk[0..BLAKE3_BLOCK_LEN]);
+    cv = compress_cv(
+        &cv,
+        &first,
+        chunk_counter,
+        BLAKE3_BLOCK_LEN as u32,
+        flags | FLAG_CHUNK_START,
+    );
+    let mut off = BLAKE3_BLOCK_LEN;
+    while off < BLAKE3_CHUNK_LEN - BLAKE3_BLOCK_LEN {
+        let words = words_from_le_slice(&chunk[off..off + BLAKE3_BLOCK_LEN]);
+        cv = compress_cv(&cv, &words, chunk_counter, BLAKE3_BLOCK_LEN as u32, flags);
+        off += BLAKE3_BLOCK_LEN;
+    }
+    let last = words_from_le_slice(&chunk[BLAKE3_CHUNK_LEN - BLAKE3_BLOCK_LEN..BLAKE3_CHUNK_LEN]);
+    compress_cv(
+        &cv,
+        &last,
+        chunk_counter,
+        BLAKE3_BLOCK_LEN as u32,
+        flags | FLAG_CHUNK_END,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -154,28 +218,24 @@ struct Blake3Output {
 
 impl Blake3Output {
     fn chaining_value(&self) -> [u32; 8] {
-        first_8_words(compress(
+        compress_cv(
             &self.input_chaining_value,
             &self.block_words,
             self.counter,
             self.block_len,
             self.flags,
-        ))
+        )
     }
 
     fn root_hash_bytes(&self) -> [u8; BLAKE3_OUT_LEN] {
-        let words = first_8_words(compress(
+        let words = compress_cv(
             &self.input_chaining_value,
             &self.block_words,
             0,
             self.block_len,
             self.flags | FLAG_ROOT,
-        ));
-        let mut out = [0u8; BLAKE3_OUT_LEN];
-        for (i, word) in words.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
-        }
-        out
+        );
+        words_to_out_bytes(words)
     }
 }
 
@@ -213,19 +273,46 @@ impl ChunkState {
     }
 
     fn update(&mut self, mut input: &[u8]) {
-        while !input.is_empty() {
-            if self.block_len as usize == BLAKE3_BLOCK_LEN {
-                let block_words = words_from_le_bytes(&self.block);
-                self.chaining_value = first_8_words(compress(
+        // Fast path: compress full 64-byte blocks directly from `input` without staging into `self.block`.
+        if self.block_len == 0 {
+            while input.len() > BLAKE3_BLOCK_LEN {
+                let block_words = words_from_le_slice(&input[..BLAKE3_BLOCK_LEN]);
+                self.chaining_value = compress_cv(
                     &self.chaining_value,
                     &block_words,
                     self.chunk_counter,
                     BLAKE3_BLOCK_LEN as u32,
                     self.flags | self.start_flag(),
-                ));
+                );
+                self.blocks_compressed += 1;
+                input = &input[BLAKE3_BLOCK_LEN..];
+            }
+        }
+        while !input.is_empty() {
+            if self.block_len as usize == BLAKE3_BLOCK_LEN {
+                let block_words = words_from_le_bytes(&self.block);
+                self.chaining_value = compress_cv(
+                    &self.chaining_value,
+                    &block_words,
+                    self.chunk_counter,
+                    BLAKE3_BLOCK_LEN as u32,
+                    self.flags | self.start_flag(),
+                );
                 self.blocks_compressed += 1;
                 self.block = [0u8; BLAKE3_BLOCK_LEN];
                 self.block_len = 0;
+                while input.len() > BLAKE3_BLOCK_LEN {
+                    let block_words = words_from_le_slice(&input[..BLAKE3_BLOCK_LEN]);
+                    self.chaining_value = compress_cv(
+                        &self.chaining_value,
+                        &block_words,
+                        self.chunk_counter,
+                        BLAKE3_BLOCK_LEN as u32,
+                        self.flags | self.start_flag(),
+                    );
+                    self.blocks_compressed += 1;
+                    input = &input[BLAKE3_BLOCK_LEN..];
+                }
             }
 
             let want = BLAKE3_BLOCK_LEN - self.block_len as usize;
@@ -332,6 +419,21 @@ impl Blake3Hasher {
                 self.chunk_state = ChunkState::new(self.key_words, total_chunks, self.flags);
             }
 
+            if self.chunk_state.len() == 0 && input.len() > BLAKE3_CHUNK_LEN {
+                while input.len() > BLAKE3_CHUNK_LEN {
+                    let chunk_cv = compress_full_chunk(
+                        &self.key_words,
+                        &input[..BLAKE3_CHUNK_LEN],
+                        self.chunk_state.chunk_counter,
+                        self.flags,
+                    );
+                    let total_chunks = self.chunk_state.chunk_counter + 1;
+                    self.add_chunk_chaining_value(chunk_cv, total_chunks);
+                    self.chunk_state.chunk_counter = total_chunks;
+                    input = &input[BLAKE3_CHUNK_LEN..];
+                }
+            }
+
             let want = BLAKE3_CHUNK_LEN - self.chunk_state.len();
             let take = want.min(input.len());
             self.chunk_state.update(&input[..take]);
@@ -358,6 +460,30 @@ impl Blake3Hasher {
 
 /// Computes the BLAKE3-256 digest of `data`.
 pub fn blake3(data: &[u8]) -> Blake3Digest {
+    if data.len() <= BLAKE3_CHUNK_LEN {
+        // Single-chunk fast path: avoids initializing the 1,728-byte Merkle CV stack.
+        let mut cv = BLAKE3_IV;
+        let mut off = 0usize;
+        let mut flags = FLAG_CHUNK_START;
+        while data.len() - off > BLAKE3_BLOCK_LEN {
+            let words = words_from_le_slice(&data[off..off + BLAKE3_BLOCK_LEN]);
+            cv = compress_cv(&cv, &words, 0, BLAKE3_BLOCK_LEN as u32, flags);
+            flags = 0;
+            off += BLAKE3_BLOCK_LEN;
+        }
+        let tail = &data[off..];
+        let mut block = [0u8; BLAKE3_BLOCK_LEN];
+        block[..tail.len()].copy_from_slice(tail);
+        let words = words_from_le_bytes(&block);
+        let root_words = compress_cv(
+            &cv,
+            &words,
+            0,
+            tail.len() as u32,
+            flags | FLAG_CHUNK_END | FLAG_ROOT,
+        );
+        return Blake3Digest(words_to_out_bytes(root_words));
+    }
     let mut hasher = Blake3Hasher::new();
     hasher.update(data);
     hasher.finalize()
@@ -394,26 +520,34 @@ impl Blake3Digest {
 
     /// Formats the canonical `hash://blake3:<64 lowercase hex>` URI.
     pub fn to_uri(&self) -> String {
-        format!("{HASH_URI_PREFIX}{}", self.to_hex())
+        let mut buf = [0u8; HASH_URI_PREFIX.len() + BLAKE3_OUT_LEN * 2];
+        buf[..HASH_URI_PREFIX.len()].copy_from_slice(HASH_URI_PREFIX.as_bytes());
+        buf[HASH_URI_PREFIX.len()..].copy_from_slice(&crate::hex_encode_32(&self.0));
+        String::from(core::str::from_utf8(&buf).expect("URI is ASCII"))
+    }
+
+    /// Appends the canonical `hash://blake3:<64 lowercase hex>` URI into `out` without
+    /// intermediate allocations.
+    #[inline]
+    pub(crate) fn push_uri(&self, out: &mut String) {
+        out.push_str(HASH_URI_PREFIX);
+        crate::push_hex_32(out, &self.0);
     }
 
     /// Parses a `hash://blake3:<64 hex>` URI into a [`Blake3Digest`].
     pub fn parse_uri(uri: &str) -> Result<Self, CasError> {
         let hex = uri.strip_prefix(HASH_URI_PREFIX).ok_or(CasError::InvalidUri)?;
-        if hex.len() != BLAKE3_OUT_LEN * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(CasError::InvalidUri);
-        }
-        Self::from_hex(hex).ok_or(CasError::InvalidUri)
+        crate::unhex_exact::<BLAKE3_OUT_LEN>(hex.as_bytes())
+            .map(Self)
+            .ok_or(CasError::InvalidUri)
     }
 }
 
 impl fmt::Display for Blake3Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(HASH_URI_PREFIX)?;
-        for b in &self.0 {
-            write!(f, "{b:02x}")?;
-        }
-        Ok(())
+        let hex = crate::hex_encode_32(&self.0);
+        f.write_str(core::str::from_utf8(&hex).expect("hex table is ASCII"))
     }
 }
 
@@ -448,6 +582,16 @@ impl CasNamespace {
             CasNamespace::Patchwork => "patchwork",
             CasNamespace::Sexbuild => "sexbuild",
             CasNamespace::SomaCraft => "soma-craft",
+        }
+    }
+
+    #[inline]
+    const fn index(self) -> usize {
+        match self {
+            CasNamespace::Kaleidoscope => 0,
+            CasNamespace::Patchwork => 1,
+            CasNamespace::Sexbuild => 2,
+            CasNamespace::SomaCraft => 3,
         }
     }
 }
@@ -582,7 +726,10 @@ pub struct CasStats {
 #[derive(Clone, Debug, Default)]
 pub struct Blake3CasIndex {
     objects: BTreeMap<Blake3Digest, CasRecord>,
-    named_refs: BTreeMap<CasRefKey, Blake3Digest>,
+    /// Per-namespace named bindings so lookups/unbinds borrow `&str` with zero heap allocation.
+    named_refs: [BTreeMap<String, Blake3Digest>; 4],
+    /// Secondary LRU index of currently collectible (`refcount == 0 && pin_count == 0`) objects.
+    collectible: BTreeSet<(u64, Blake3Digest)>,
     total_bytes: u64,
     max_bytes: Option<u64>,
     tick: u64,
@@ -663,12 +810,17 @@ impl Blake3CasIndex {
         payload: &[u8],
     ) -> Result<Blake3Digest, CasError> {
         let digest = blake3(payload);
-        let ref_key = CasRefKey::new(namespace, key);
+        let key = key.into();
+        let ns_idx = namespace.index();
 
-        if let Some(&existing) = self.named_refs.get(&ref_key) {
+        if let Some(&existing) = self.named_refs[ns_idx].get(&key) {
             if existing == digest {
                 let tick = self.next_tick();
                 if let Some(rec) = self.objects.get_mut(&digest) {
+                    if rec.meta.is_collectible() {
+                        self.collectible.remove(&(rec.meta.last_accessed_tick, digest));
+                        self.collectible.insert((tick, digest));
+                    }
                     rec.meta.last_accessed_tick = tick;
                     self.dedup_hits = self.dedup_hits.saturating_add(1);
                     self.bytes_saved_by_dedup =
@@ -682,7 +834,7 @@ impl Blake3CasIndex {
         // any previous binding intact.
         self.insert_with_digest(namespace, digest, payload)?;
 
-        if let Some(prev) = self.named_refs.insert(ref_key, digest) {
+        if let Some(prev) = self.named_refs[ns_idx].insert(key, digest) {
             let _ = self.decrement_ref(prev, Some(namespace));
         }
 
@@ -697,9 +849,10 @@ impl Blake3CasIndex {
         uri: &str,
     ) -> Result<Blake3Digest, CasError> {
         let digest = Blake3Digest::parse_uri(uri)?;
-        let ref_key = CasRefKey::new(namespace, key);
+        let key = key.into();
+        let ns_idx = namespace.index();
 
-        if let Some(&existing) = self.named_refs.get(&ref_key) {
+        if let Some(&existing) = self.named_refs[ns_idx].get(&key) {
             if existing == digest {
                 if !self.objects.contains_key(&digest) {
                     return Err(CasError::NotFound);
@@ -709,7 +862,7 @@ impl Blake3CasIndex {
         }
 
         self.retain(digest, namespace)?;
-        if let Some(prev) = self.named_refs.insert(ref_key, digest) {
+        if let Some(prev) = self.named_refs[ns_idx].insert(key, digest) {
             let _ = self.decrement_ref(prev, Some(namespace));
         }
         Ok(digest)
@@ -717,17 +870,16 @@ impl Blake3CasIndex {
 
     /// Removes a logical `(namespace, key)` binding and decrements the object's refcount.
     pub fn unbind_named(&mut self, namespace: CasNamespace, key: &str) -> Result<Blake3Digest, CasError> {
-        let ref_key = CasRefKey::new(namespace, key);
-        let digest = self.named_refs.remove(&ref_key).ok_or(CasError::NotFound)?;
+        let digest = self.named_refs[namespace.index()]
+            .remove(key)
+            .ok_or(CasError::NotFound)?;
         self.decrement_ref(digest, Some(namespace))?;
         Ok(digest)
     }
 
     /// Looks up the digest bound to `(namespace, key)`.
     pub fn resolve_named(&self, namespace: CasNamespace, key: &str) -> Option<Blake3Digest> {
-        self.named_refs
-            .get(&CasRefKey::new(namespace, String::from(key)))
-            .copied()
+        self.named_refs[namespace.index()].get(key).copied()
     }
 
     /// Looks up metadata for a `hash://blake3:<hex>` URI without reading the payload.
@@ -763,6 +915,10 @@ impl Blake3CasIndex {
             });
         }
         let rec = self.objects.get_mut(digest).ok_or(CasError::NotFound)?;
+        if rec.meta.is_collectible() {
+            self.collectible.remove(&(rec.meta.last_accessed_tick, *digest));
+            self.collectible.insert((tick, *digest));
+        }
         rec.meta.last_accessed_tick = tick;
         Ok(rec.payload.as_slice())
     }
@@ -788,11 +944,16 @@ impl Blake3CasIndex {
     pub fn retain(&mut self, digest: Blake3Digest, namespace: CasNamespace) -> Result<u32, CasError> {
         let tick = self.next_tick();
         let rec = self.objects.get_mut(&digest).ok_or(CasError::NotFound)?;
+        let was_collectible = rec.meta.is_collectible();
+        let old_tick = rec.meta.last_accessed_tick;
         let new_rc = rec.meta.refcount.checked_add(1).ok_or(CasError::RefOverflow)?;
         let ns_entry = rec.meta.namespace_refs.entry(namespace).or_insert(0);
         *ns_entry = ns_entry.checked_add(1).ok_or(CasError::RefOverflow)?;
         rec.meta.refcount = new_rc;
         rec.meta.last_accessed_tick = tick;
+        if was_collectible {
+            self.collectible.remove(&(old_tick, digest));
+        }
         Ok(new_rc)
     }
 
@@ -809,8 +970,13 @@ impl Blake3CasIndex {
     /// `refcount` reaches `0`. Returns the new pin count.
     pub fn pin(&mut self, digest: Blake3Digest) -> Result<u32, CasError> {
         let rec = self.objects.get_mut(&digest).ok_or(CasError::NotFound)?;
+        let was_collectible = rec.meta.is_collectible();
+        let old_tick = rec.meta.last_accessed_tick;
         let next = rec.meta.pin_count.checked_add(1).ok_or(CasError::RefOverflow)?;
         rec.meta.pin_count = next;
+        if was_collectible {
+            self.collectible.remove(&(old_tick, digest));
+        }
         Ok(next)
     }
 
@@ -825,6 +991,9 @@ impl Blake3CasIndex {
         let rec = self.objects.get_mut(&digest).ok_or(CasError::NotFound)?;
         let next = rec.meta.pin_count.checked_sub(1).ok_or(CasError::RefUnderflow)?;
         rec.meta.pin_count = next;
+        if rec.meta.is_collectible() {
+            self.collectible.insert((rec.meta.last_accessed_tick, digest));
+        }
         Ok(next)
     }
 
@@ -877,15 +1046,9 @@ impl Blake3CasIndex {
     /// Reclaims all objects that are both unreferenced (`refcount == 0`) and
     /// unpinned (`pin_count == 0`).
     pub fn gc(&mut self) -> CasGcReport {
-        let candidates: Vec<Blake3Digest> = self
-            .objects
-            .iter()
-            .filter_map(|(&d, r)| r.meta.is_collectible().then_some(d))
-            .collect();
-
         let mut collected_objects = 0usize;
         let mut freed_bytes = 0u64;
-        for digest in candidates {
+        while let Some((_, digest)) = self.collectible.pop_first() {
             if let Some(rec) = self.objects.remove(&digest) {
                 self.total_bytes = self.total_bytes.saturating_sub(rec.meta.size_bytes);
                 collected_objects += 1;
@@ -920,23 +1083,12 @@ impl Blake3CasIndex {
             };
         }
 
-        let mut candidates: Vec<(u64, Blake3Digest)> = self
-            .objects
-            .iter()
-            .filter_map(|(&d, r)| {
-                r.meta
-                    .is_collectible()
-                    .then_some((r.meta.last_accessed_tick, d))
-            })
-            .collect();
-        candidates.sort_unstable();
-
         let mut collected_objects = 0usize;
         let mut freed_bytes = 0u64;
-        for (_, digest) in candidates {
-            if self.total_bytes <= target_bytes {
+        while self.total_bytes > target_bytes {
+            let Some((_, digest)) = self.collectible.pop_first() else {
                 break;
-            }
+            };
             if let Some(rec) = self.objects.remove(&digest) {
                 self.total_bytes = self.total_bytes.saturating_sub(rec.meta.size_bytes);
                 collected_objects += 1;
@@ -999,7 +1151,7 @@ impl Blake3CasIndex {
 
         CasStats {
             object_count: self.objects.len(),
-            named_ref_count: self.named_refs.len(),
+            named_ref_count: self.named_refs.iter().map(BTreeMap::len).sum(),
             total_bytes: self.total_bytes,
             max_bytes: self.max_bytes,
             pinned_objects,
@@ -1023,11 +1175,16 @@ impl Blake3CasIndex {
     ) -> Result<(), CasError> {
         let tick = self.next_tick();
         if let Some(rec) = self.objects.get_mut(&digest) {
+            let was_collectible = rec.meta.is_collectible();
+            let old_tick = rec.meta.last_accessed_tick;
             let new_rc = rec.meta.refcount.checked_add(1).ok_or(CasError::RefOverflow)?;
             let ns_entry = rec.meta.namespace_refs.entry(namespace).or_insert(0);
             *ns_entry = ns_entry.checked_add(1).ok_or(CasError::RefOverflow)?;
             rec.meta.refcount = new_rc;
             rec.meta.last_accessed_tick = tick;
+            if was_collectible {
+                self.collectible.remove(&(old_tick, digest));
+            }
             self.dedup_hits = self.dedup_hits.saturating_add(1);
             self.bytes_saved_by_dedup =
                 self.bytes_saved_by_dedup.saturating_add(payload.len() as u64);
@@ -1087,6 +1244,9 @@ impl Blake3CasIndex {
             }
         }
         rec.meta.refcount = next_rc;
+        if rec.meta.is_collectible() {
+            self.collectible.insert((rec.meta.last_accessed_tick, digest));
+        }
         Ok(next_rc)
     }
 
@@ -1103,7 +1263,7 @@ impl Blake3CasIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
+    use alloc::{format, vec};
 
     /// Generates the official BLAKE3 test input pattern: `input[i] = (i % 251) as u8`.
     fn official_input(len: usize) -> Vec<u8> {

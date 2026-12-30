@@ -16,7 +16,7 @@
 //! An installed package remembers the repository it came from, and an upgrade from
 //! another repository is refused: one repository cannot take over another's package.
 use crate::index::Item;
-use crate::{hex, unhex, valid_name, Version};
+use crate::{unhex, valid_name, Version};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -48,8 +48,16 @@ pub fn parse(text: &[u8]) -> Vec<Repo> {
     out
 }
 pub fn text(repos: &[Repo]) -> String {
-    let mut s = String::from("# SexOS package repositories: name url key\n");
-    for r in repos { s.push_str(&alloc::format!("{} {} {}\n", r.name, r.url, hex(&r.key))); }
+    let mut s = String::with_capacity(48 + repos.len() * 128);
+    s.push_str("# SexOS package repositories: name url key\n");
+    for r in repos {
+        s.push_str(&r.name);
+        s.push(' ');
+        s.push_str(&r.url);
+        s.push(' ');
+        crate::push_hex_32(&mut s, &r.key);
+        s.push('\n');
+    }
     s
 }
 /// Parses `NAME URL KEY` as typed (`pkg repo add`); a URL without its final `/` gets one.
@@ -122,11 +130,81 @@ pub fn select(sources: &[Source], have: &[Have], want: &str) -> Option<Pick> {
     if let Some(h) = have.iter().find(|h| h.name == name) { return in_repo(&h.repo); }
     in_repo(MAIN).or_else(|| sources.iter().find_map(|s| in_repo(&s.repo)))
 }
+enum RepoLookup<'a> {
+    /// `source.items` is strictly sorted by `name` (zero heap allocation).
+    DirectSorted,
+    /// Unsorted unique names: one flat sorted index `(name, item_idx)`.
+    SortedIndex(Vec<(&'a str, usize)>),
+    /// Source contains duplicate item names: fall back to first-match linear scan.
+    Linear,
+}
+
 /// Every installed package whose own repository has a newer version.
 pub fn upgrades(sources: &[Source], have: &[Have]) -> Vec<Pick> {
-    have.iter().filter_map(|h| {
-        let s = sources.iter().find(|s| s.repo == h.repo)?;
-        let i = s.items.iter().find(|i| i.name == h.name && i.version > h.version)?;
-        Some(Pick { repo: s.repo.clone(), url: s.url.clone(), item: i.clone() })
-    }).collect()
+    if have.is_empty() || sources.is_empty() {
+        return Vec::new();
+    }
+    if have.len() < 4 {
+        return have
+            .iter()
+            .filter_map(|h| {
+                let s = sources.iter().find(|s| s.repo == h.repo)?;
+                let i = s.items.iter().find(|i| i.name == h.name && i.version > h.version)?;
+                Some(Pick { repo: s.repo.clone(), url: s.url.clone(), item: i.clone() })
+            })
+            .collect();
+    }
+
+    // Deduplicate sources by first-seen repo name (at most ~9 repos) and lazily index items.
+    let mut repo_index: Vec<(&str, &Source, Option<RepoLookup<'_>>)> = Vec::with_capacity(sources.len());
+    for s in sources {
+        if !repo_index.iter().any(|(r, _, _)| *r == s.repo.as_str()) {
+            repo_index.push((s.repo.as_str(), s, None));
+        }
+    }
+
+    let mut out = Vec::new();
+    for h in have {
+        let Some((_, s, lookup_slot)) = repo_index.iter_mut().find(|(r, _, _)| *r == h.repo.as_str()) else {
+            continue;
+        };
+        let lookup = lookup_slot.get_or_insert_with(|| {
+            if s.items.len() < 16 {
+                RepoLookup::Linear
+            } else if s.items.windows(2).all(|w| w[0].name < w[1].name) {
+                RepoLookup::DirectSorted
+            } else {
+                let mut idx: Vec<(&str, usize)> = s
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| (it.name.as_str(), i))
+                    .collect();
+                idx.sort_unstable_by_key(|&(n, _)| n);
+                if idx.windows(2).any(|w| w[0].0 == w[1].0) {
+                    RepoLookup::Linear
+                } else {
+                    RepoLookup::SortedIndex(idx)
+                }
+            }
+        });
+        let found = match lookup {
+            RepoLookup::DirectSorted => s
+                .items
+                .binary_search_by(|i| i.name.as_str().cmp(h.name.as_str()))
+                .ok()
+                .map(|pos| &s.items[pos])
+                .filter(|i| i.version > h.version),
+            RepoLookup::SortedIndex(idx) => idx
+                .binary_search_by_key(&h.name.as_str(), |&(n, _)| n)
+                .ok()
+                .map(|pos| &s.items[idx[pos].1])
+                .filter(|i| i.version > h.version),
+            RepoLookup::Linear => s.items.iter().find(|i| i.name == h.name && i.version > h.version),
+        };
+        if let Some(i) = found {
+            out.push(Pick { repo: s.repo.clone(), url: s.url.clone(), item: i.clone() });
+        }
+    }
+    out
 }
