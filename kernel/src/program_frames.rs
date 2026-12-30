@@ -7,8 +7,8 @@
 //! Programs never take the last of memory: `FLOOR` pages stay for the kernel and its
 //! services, so a program that asks for too much is refused, and nothing else breaks.
 use crate::memory::allocator::GLOBAL_ALLOCATOR as BUDDY;
-use core::sync::atomic::AtomicU64;
-use core::sync::atomic::Ordering::Relaxed as R;
+use core::sync::atomic::{AtomicU64, Ordering};
+use Ordering::Relaxed as R;
 
 /// 16 MiB kept back from programs.
 pub const FLOOR: u64 = 4096;
@@ -68,15 +68,40 @@ pub const CRITICAL: u64 = sex_pdx::program_memory::PRESSURE_CRITICAL;
 /// Most pages programs could take at once: the free count before they took any.
 static BASE: AtomicU64 = AtomicU64::new(0);
 static LEVEL: AtomicU64 = AtomicU64::new(NORMAL);
+/// Highest pressure level already notified to Denim; rearms silently as pressure drops
+/// so Denim wakes once per escalation edge (`NORMAL -> LOW`, `LOW -> CRITICAL`, `NORMAL -> CRITICAL`)
+/// without notification storms under sustained pressure.
+static DENIM_NOTIFIED: AtomicU64 = AtomicU64::new(NORMAL);
 
 fn level_of(free: u64, base: u64) -> u64 {
     if free < (base / 32).max(2048) { CRITICAL } else if free < (base / 8).max(8192) { LOW } else { NORMAL }
 }
+fn notify_denim(mut level: u64, free: u64) {
+    use Ordering::{Acquire as A, SeqCst as S};
+    loop {
+        let prev = DENIM_NOTIFIED.load(A);
+        if level == prev { return; }
+        let d = if level > prev {
+            let Some(d) = crate::ipc::DOMAIN_REGISTRY.get(sex_pdx::denim::DENIM_PD) else { return };
+            Some(d)
+        } else { None };
+        if DENIM_NOTIFIED.compare_exchange(prev, level, S, A).is_err() { continue; }
+        if let Some(d) = d {
+            if !crate::ipc::notify(d, sex_pdx::program_memory::OP_PRESSURE, [level, free, 0]) {
+                let _ = DENIM_NOTIFIED.compare_exchange(level, prev, Ordering::Release, R);
+            }
+            return;
+        }
+        let now = LEVEL.load(S);
+        if now <= level { return; }
+        level = now;
+    }
+}
 fn update_pressure(free: u64) -> u64 {
     let base = BASE.fetch_max(free, R).max(free);
-    let now = LEVEL.load(R);
+    let now = LEVEL.load(Ordering::Acquire);
     let level = level_of(free, base).max(now.min(level_of(free - free / 5, base)));
-    if level != now && LEVEL.compare_exchange(now, level, R, R).is_ok() {
+    if level != now && LEVEL.compare_exchange(now, level, Ordering::SeqCst, Ordering::Acquire).is_ok() {
         crate::serial_println!("[memory.pressure] level={} free_pages={} base_pages={}", level, free, base);
         if level == CRITICAL {
             if let Some(s) = crate::ipc::DOMAIN_REGISTRY.get(sex_pdx::uiir::SHELL_PD) {
@@ -84,6 +109,7 @@ fn update_pressure(free: u64) -> u64 {
             }
         }
     }
+    notify_denim(LEVEL.load(Ordering::Acquire), free);
     level
 }
 /// The current level. It rises as soon as free memory crosses a mark, and falls only
