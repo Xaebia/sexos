@@ -42,7 +42,12 @@ pub enum LayoutError {
 }
 
 /// A compiled plugin, ready to be asked for layouts.
-pub struct LayoutPlugin { engine: Engine, module: Module, limits: LayoutLimits }
+pub struct LayoutPlugin {
+    engine: Engine,
+    linker: wasmi::Linker<StoreLimits>,
+    module: Module,
+    limits: LayoutLimits,
+}
 
 impl LayoutPlugin {
     /// Validates and compiles `wasm`. Refuses any import: plugins get no host calls.
@@ -57,7 +62,8 @@ impl LayoutPlugin {
         let has = |name: &str| module.exports().any(|e| e.name() == name);
         if !has("memory") { return Err(LayoutError::Module("exports no `memory`".into())); }
         if !has("layout") { return Err(LayoutError::Module("exports no `layout` function".into())); }
-        Ok(Self { engine, module, limits })
+        let linker = wasmi::Linker::<StoreLimits>::new(&engine);
+        Ok(Self { engine, linker, module, limits })
     }
 
     /// `n` rectangles for a work area `w` by `h`, from a fresh instance.
@@ -73,8 +79,7 @@ impl LayoutPlugin {
         let mut store: Store<StoreLimits> = Store::new(&self.engine, store_limits);
         store.limiter(|s| s);
         store.set_fuel(self.limits.fuel_per_call).map_err(|_| LayoutError::OutOfFuel)?;
-        let linker = wasmi::Linker::<StoreLimits>::new(&self.engine);
-        let instance = linker.instantiate_and_start(&mut store, &self.module).map_err(trap)?;
+        let instance = self.linker.instantiate_and_start(&mut store, &self.module).map_err(trap)?;
         let memory = instance.get_memory(&store, "memory").ok_or_else(|| LayoutError::Module("`memory` is not a memory".into()))?;
         let func = instance
             .get_typed_func::<(i32, i32, i32), i32>(&store, "layout")
@@ -89,13 +94,15 @@ impl LayoutPlugin {
             .ok_or(LayoutError::BadResult)?;
         let end = start.checked_add(total_bytes).ok_or(LayoutError::BadResult)?;
         let bytes = data.get(start..end).ok_or(LayoutError::BadResult)?;
-        let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
-        Ok((0..n as usize)
-            .map(|i| {
-                let at = i * RECT_BYTES;
-                [word(at) as i32 as i64, word(at + 4) as i32 as i64, word(at + 8) as i64, word(at + 12) as i64]
-            })
-            .collect())
+        let mut out = Vec::with_capacity(n as usize);
+        for chunk in bytes.chunks_exact(RECT_BYTES) {
+            let x = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as i64;
+            let y = i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as i64;
+            let rw = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) as i64;
+            let rh = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]) as i64;
+            out.push([x, y, rw, rh]);
+        }
+        Ok(out)
     }
 }
 

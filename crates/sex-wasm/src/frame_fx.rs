@@ -18,7 +18,6 @@
 use alloc::{
     collections::BTreeMap,
     string::String,
-    vec::Vec,
 };
 use wasmi::{
     Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TrapCode,
@@ -103,11 +102,18 @@ struct HostState {
     store_limits: StoreLimits,
 }
 
+/// Compiled plugin entry cached in [`FrameFxHost`].
+struct CachedPlugin {
+    version_tag: u64,
+    module: Module,
+}
+
 /// Fuel-metered, zero-authority host for WASM video frame-effect plugins.
 pub struct FrameFxHost {
     engine: Engine,
+    linker: Linker<HostState>,
     limits: FxLimits,
-    modules: BTreeMap<(String, u64), Module>,
+    modules: BTreeMap<String, CachedPlugin>,
 }
 
 impl Default for FrameFxHost {
@@ -122,8 +128,53 @@ impl FrameFxHost {
         let mut config = Config::default();
         config.consume_fuel(true);
         let engine = Engine::new(&config);
+
+        // Pre-build the immutable zero-ambient-authority linker once for all frames:
+        // strictly two pure imports under `"env"`: `env::log` and `env::get_time_us`.
+        let mut linker = Linker::<HostState>::new(&engine);
+        let _ = linker.func_wrap(
+            "env",
+            "log",
+            |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| {
+                if ptr < 0 || len <= 0 {
+                    return;
+                }
+                let current_len = caller.data().log_buf.len();
+                if current_len >= MAX_LOG_BYTES {
+                    return;
+                }
+                let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return;
+                };
+                let (data, state) = memory.data_and_store_mut(&mut caller);
+                let ptr = ptr as usize;
+                if ptr >= data.len() {
+                    return;
+                }
+                let available = MAX_LOG_BYTES - current_len;
+                let take_len = (len as usize).min(available);
+                let Some(end) = ptr.checked_add(take_len) else {
+                    return;
+                };
+                let slice = &data[ptr..end.min(data.len())];
+                let valid_str = match core::str::from_utf8(slice) {
+                    Ok(s) => s,
+                    Err(e) if e.valid_up_to() > 0 => {
+                        // SAFETY: from_utf8 verified validity up to e.valid_up_to()
+                        unsafe { core::str::from_utf8_unchecked(&slice[..e.valid_up_to()]) }
+                    }
+                    _ => return,
+                };
+                state.log_buf.push_str(valid_str);
+            },
+        );
+        let _ = linker.func_wrap("env", "get_time_us", |caller: Caller<'_, HostState>| -> i64 {
+            caller.data().timestamp_us
+        });
+
         Self {
             engine,
+            linker,
             limits,
             modules: BTreeMap::new(),
         }
@@ -144,27 +195,26 @@ impl FrameFxHost {
     /// Any older `version_tag`s for this `plugin_id` are evicted from the cache.
     pub fn register_wasm(&mut self, plugin_id: &str, version_tag: u64, wasm_bytes: &[u8]) -> Result<(), FxError> {
         let module = Module::new(&self.engine, wasm_bytes).map_err(|_| FxError::InvalidModule)?;
-
-        // Evict older versions for this plugin_id
-        let to_remove: Vec<(String, u64)> = self
-            .modules
-            .keys()
-            .filter(|(id, ver)| id == plugin_id && *ver != version_tag)
-            .cloned()
-            .collect();
-        for k in to_remove {
-            self.modules.remove(&k);
+        if let Some(entry) = self.modules.get_mut(plugin_id) {
+            entry.version_tag = version_tag;
+            entry.module = module;
+        } else {
+            self.modules.insert(
+                String::from(plugin_id),
+                CachedPlugin {
+                    version_tag,
+                    module,
+                },
+            );
         }
-
-        self.modules.insert((String::from(plugin_id), version_tag), module);
         Ok(())
     }
 
     /// Returns `true` if the exact `(plugin_id, version_tag)` pair is present in the cache.
     pub fn is_cached(&self, plugin_id: &str, version_tag: u64) -> bool {
         self.modules
-            .iter()
-            .any(|((id, ver), _)| id == plugin_id && *ver == version_tag)
+            .get(plugin_id)
+            .is_some_and(|entry| entry.version_tag == version_tag)
     }
 
     /// Process a single RGBA/BGRA video frame through a registered plugin.
@@ -183,14 +233,12 @@ impl FrameFxHost {
         params_f32: &[f32],
         timestamp_us: i64,
     ) -> Result<FxCallReport, FxError> {
-        // Find latest registered module for plugin_id
-        let module = self
+        // O(log N) lookup of latest registered module for plugin_id (no Module clone).
+        let module = &self
             .modules
-            .iter()
-            .rev()
-            .find(|((id, _), _)| id == plugin_id)
-            .map(|(_, m)| m.clone())
-            .ok_or(FxError::InvalidModule)?;
+            .get(plugin_id)
+            .ok_or(FxError::InvalidModule)?
+            .module;
 
         // Calculate frame size
         let frame_size = (width as usize)
@@ -231,55 +279,10 @@ impl FrameFxHost {
             .set_fuel(self.limits.fuel_per_frame)
             .map_err(|_| FxError::FuelExhausted)?;
 
-        // Link ONLY the two pure zero-ambient-authority imports: env::log and env::get_time_us
-        let mut linker = Linker::<HostState>::new(&self.engine);
-
-        linker
-            .func_wrap("env", "log", |mut caller: Caller<'_, HostState>, ptr: i32, len: i32| {
-                if ptr < 0 || len <= 0 {
-                    return;
-                }
-                let (ptr, len) = (ptr as usize, len as usize);
-                // Cap extraction length to MAX_LOG_BYTES to avoid large allocations
-                let take_len = len.min(MAX_LOG_BYTES);
-                let raw_bytes: Option<Vec<u8>> = (|| {
-                    let memory = caller.get_export("memory")?.into_memory()?;
-                    let data = memory.data(&caller);
-                    let end = ptr.checked_add(take_len)?;
-                    if ptr >= data.len() {
-                        return None;
-                    }
-                    Some(data[ptr..end.min(data.len())].to_vec())
-                })();
-                let Some(bytes) = raw_bytes else {
-                    return;
-                };
-                let valid_str = match core::str::from_utf8(&bytes) {
-                    Ok(s) => s,
-                    Err(e) if e.valid_up_to() > 0 => {
-                        // SAFETY: from_utf8 verified validity up to e.valid_up_to()
-                        unsafe { core::str::from_utf8_unchecked(&bytes[..e.valid_up_to()]) }
-                    }
-                    _ => return,
-                };
-                let current_len = caller.data().log_buf.len();
-                if current_len < MAX_LOG_BYTES {
-                    let available = MAX_LOG_BYTES - current_len;
-                    let take = take_utf8_prefix(valid_str, available);
-                    caller.data_mut().log_buf.push_str(take);
-                }
-            })
-            .map_err(|_| FxError::InvalidModule)?;
-
-        linker
-            .func_wrap("env", "get_time_us", |caller: Caller<'_, HostState>| -> i64 {
-                caller.data().timestamp_us
-            })
-            .map_err(|_| FxError::InvalidModule)?;
-
-        // Instantiate guest
-        let instance = linker
-            .instantiate_and_start(&mut store, &module)
+        // Instantiate guest using the pre-built zero-ambient-authority linker.
+        let instance = self
+            .linker
+            .instantiate_and_start(&mut store, module)
             .map_err(|e| match e.as_trap_code() {
                 Some(TrapCode::OutOfFuel) => FxError::FuelExhausted,
                 Some(TrapCode::MemoryOutOfBounds) => FxError::MemoryOutOfBounds,
@@ -322,9 +325,11 @@ impl FrameFxHost {
                 return Err(FxError::MemoryOutOfBounds);
             }
             mem_data[in_ptr..in_ptr + frame_size].copy_from_slice(frame_in);
-            for (i, &param) in params_f32.iter().enumerate() {
-                let off = params_ptr + i * 4;
-                mem_data[off..off + 4].copy_from_slice(&param.to_le_bytes());
+            for (dst, &param) in mem_data[params_ptr..params_ptr + params_bytes_len]
+                .chunks_exact_mut(4)
+                .zip(params_f32.iter())
+            {
+                dst.copy_from_slice(&param.to_le_bytes());
             }
         }
 
@@ -363,7 +368,7 @@ impl FrameFxHost {
 
         let remaining_fuel = store.get_fuel().unwrap_or(0);
         let fuel_consumed = self.limits.fuel_per_frame.saturating_sub(remaining_fuel);
-        let log = store.data().log_buf.clone();
+        let log = core::mem::take(&mut store.data_mut().log_buf);
 
         Ok(FxCallReport {
             fuel_consumed,
@@ -402,17 +407,6 @@ impl FrameFxHost {
     }
 }
 
-/// Takes the longest UTF-8 prefix of `s` that does not exceed `max_bytes` without slicing chars.
-fn take_utf8_prefix(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
 
 #[cfg(test)]
 mod tests {

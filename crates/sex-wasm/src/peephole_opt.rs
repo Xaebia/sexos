@@ -101,12 +101,25 @@ pub fn optimize_peephole(input: &[WasmIrOp]) -> PeepholeResult {
     };
 
     for &op in input {
-        if op == WasmIrOp::Nop {
-            stats.eliminated_nops += 1;
-            continue;
+        match op {
+            WasmIrOp::Nop => {
+                stats.eliminated_nops += 1;
+            }
+            WasmIrOp::I32Const(_)
+            | WasmIrOp::I64Const(_)
+            | WasmIrOp::LocalSet(_)
+            | WasmIrOp::LocalTee(_)
+            | WasmIrOp::LocalAddConst { .. }
+            | WasmIrOp::LocalSubConst { .. }
+            | WasmIrOp::LocalMulConst { .. }
+            | WasmIrOp::Barrier(_) => {
+                out.push(op);
+            }
+            _ => {
+                out.push(op);
+                while reduce_tail(&mut out, &mut stats) {}
+            }
         }
-        out.push(op);
-        while reduce_tail(&mut out, &mut stats) {}
     }
 
     stats.output_ops = out.len();
@@ -117,6 +130,7 @@ pub fn optimize_peephole(input: &[WasmIrOp]) -> PeepholeResult {
 ///
 /// Invariant: every `true` return strictly reduces `out.len()` by at least 1,
 /// guaranteeing total reduction steps across the whole pass are `< input.len()`.
+#[inline]
 fn reduce_tail(out: &mut Vec<WasmIrOp>, stats: &mut PeepholeStats) -> bool {
     use WasmIrOp::*;
 
@@ -125,172 +139,208 @@ fn reduce_tail(out: &mut Vec<WasmIrOp>, stats: &mut PeepholeStats) -> bool {
         return false;
     }
 
-    // 1. Dead-stack elimination on `Drop`.
-    if out[len - 1] == Drop {
-        match out[len - 2] {
+    // Dispatch directly on the top instruction so non-reducing ops (Const, LocalSet,
+    // LocalTee, fused superinstructions, Barrier) exit in a single branch.
+    let top = out[len - 1];
+    match top {
+        // 1. Dead-stack elimination on `Drop`.
+        Drop => match out[len - 2] {
             op if op.is_pure_single_push() => {
                 out.truncate(len - 2);
                 stats.eliminated_drops += 1;
-                return true;
+                true
             }
             LocalTee(idx) => {
-                out.truncate(len - 2);
-                out.push(LocalSet(idx));
+                out[len - 2] = LocalSet(idx);
+                out.truncate(len - 1);
                 stats.eliminated_drops += 1;
-                return true;
+                true
             }
-            _ => return false,
-        }
-    }
+            _ => false,
+        },
 
-    // 2. `LocalSet(i); LocalGet(i) -> LocalTee(i)` fusion.
-    if let (LocalSet(a), LocalGet(b)) = (out[len - 2], out[len - 1]) {
-        if a == b {
-            out.truncate(len - 2);
-            out.push(LocalTee(a));
-            stats.fused_local_tees += 1;
-            stats.fused_superops += 1;
-            return true;
-        }
-    }
-
-    // 3. Binary constant folding (`Const; Const; BinOp -> Const`).
-    if len >= 3 {
-        if let (I32Const(a), I32Const(b), op) = (out[len - 3], out[len - 2], out[len - 1]) {
-            if let Some(folded) = fold_i32_binop(a, b, op) {
-                out.truncate(len - 3);
-                out.push(I32Const(folded));
-                stats.folded_consts += 1;
-                return true;
-            }
-        }
-        if let (I64Const(a), I64Const(b), op) = (out[len - 3], out[len - 2], out[len - 1]) {
-            if let Some(folded) = fold_i64_binop(a, b, op) {
-                out.truncate(len - 3);
-                out.push(I64Const(folded));
-                stats.folded_consts += 1;
-                return true;
-            }
-        }
-    }
-
-    // 4. Right-hand algebraic identities (`x + 0 -> x`, `x * 1 -> x`, `x << 0 -> x`, etc.).
-    match (out[len - 2], out[len - 1]) {
-        (I32Const(0), I32Add | I32Sub | I32Or | I32Xor)
-        | (I32Const(1), I32Mul)
-        | (I32Const(-1), I32And)
-        | (I64Const(0), I64Add | I64Sub | I64Or | I64Xor)
-        | (I64Const(1), I64Mul)
-        | (I64Const(-1), I64And) => {
-            out.truncate(len - 2);
-            stats.identity_simplifications += 1;
-            stats.folded_consts += 1;
-            return true;
-        }
-        (I32Const(shift), I32Shl | I32ShrS | I32ShrU) if ((shift as u32) & 31) == 0 => {
-            out.truncate(len - 2);
-            stats.identity_simplifications += 1;
-            stats.folded_consts += 1;
-            return true;
-        }
-        // Right-hand zero annihilation (`x * 0 -> 0`, `x & 0 -> 0`).
-        (I32Const(0), I32Mul | I32And) => {
-            return simplify_zero_annihilation(out, stats, I32Const(0));
-        }
-        (I64Const(0), I64Mul | I64And) => {
-            return simplify_zero_annihilation(out, stats, I64Const(0));
-        }
-        _ => {}
-    }
-
-    // 5. Three-op patterns: left-hand commutative identities, self-cancellation,
-    //    and superinstruction fusion.
-    if len >= 3 {
-        match (out[len - 3], out[len - 2], out[len - 1]) {
-            // Left-hand commutative identity on `LocalGet(i)`.
-            (I32Const(0), LocalGet(i), I32Add | I32Or | I32Xor)
-            | (I32Const(1), LocalGet(i), I32Mul)
-            | (I32Const(-1), LocalGet(i), I32And) => {
-                out.truncate(len - 3);
-                out.push(LocalGet(i));
-                stats.identity_simplifications += 1;
-                stats.folded_consts += 1;
-                return true;
-            }
-            (I32Const(0), LocalGet(_), I32Mul | I32And) => {
-                out.truncate(len - 3);
-                out.push(I32Const(0));
-                stats.identity_simplifications += 1;
-                stats.folded_consts += 1;
-                return true;
-            }
-            (I64Const(0), LocalGet(i), I64Add | I64Or | I64Xor)
-            | (I64Const(1), LocalGet(i), I64Mul)
-            | (I64Const(-1), LocalGet(i), I64And) => {
-                out.truncate(len - 3);
-                out.push(LocalGet(i));
-                stats.identity_simplifications += 1;
-                stats.folded_consts += 1;
-                return true;
-            }
-            (I64Const(0), LocalGet(_), I64Mul | I64And) => {
-                out.truncate(len - 3);
-                out.push(I64Const(0));
-                stats.identity_simplifications += 1;
-                stats.folded_consts += 1;
-                return true;
-            }
-            // Self-cancellation: `LocalGet(i); LocalGet(i); I32Sub | I32Xor -> I32Const(0)`.
-            (LocalGet(a), LocalGet(b), I32Sub | I32Xor) if a == b => {
-                out.truncate(len - 3);
-                out.push(I32Const(0));
-                stats.identity_simplifications += 1;
-                stats.folded_consts += 1;
-                return true;
-            }
-            // Superinstruction fusion: `LocalGet(i); I32Const(c); I32Add -> LocalAddConst(i, c)`.
-            (LocalGet(local), I32Const(imm), I32Add)
-            | (I32Const(imm), LocalGet(local), I32Add) => {
-                out.truncate(len - 3);
-                out.push(LocalAddConst { local, imm });
-                stats.fused_superops += 1;
-                return true;
-            }
-            // Superinstruction fusion: `LocalGet(i); I32Const(c); I32Sub -> LocalSubConst(i, c)`.
-            (LocalGet(local), I32Const(imm), I32Sub) => {
-                out.truncate(len - 3);
-                out.push(LocalSubConst { local, imm });
-                stats.fused_superops += 1;
-                return true;
-            }
-            // Superinstruction fusion: `LocalGet(i); I32Const(c); I32Mul -> LocalMulConst(i, c)`.
-            (LocalGet(local), I32Const(imm), I32Mul)
-            | (I32Const(imm), LocalGet(local), I32Mul) => {
-                out.truncate(len - 3);
-                out.push(LocalMulConst { local, imm });
-                stats.fused_superops += 1;
-                return true;
-            }
-            // Chained constant add on fused superinstruction:
-            // `LocalAddConst(i, c1); I32Const(c2); I32Add -> LocalAddConst(i, c1 + c2)` (or `LocalGet(i)` if 0).
-            (LocalAddConst { local, imm: c1 }, I32Const(c2), I32Add) => {
-                out.truncate(len - 3);
-                let sum = c1.wrapping_add(c2);
-                if sum == 0 {
-                    out.push(LocalGet(local));
-                    stats.identity_simplifications += 1;
-                } else {
-                    out.push(LocalAddConst { local, imm: sum });
+        // 2. `LocalSet(i); LocalGet(i) -> LocalTee(i)` fusion.
+        LocalGet(b) => {
+            if let LocalSet(a) = out[len - 2] {
+                if a == b {
+                    out[len - 2] = LocalTee(a);
+                    out.truncate(len - 1);
+                    stats.fused_local_tees += 1;
                     stats.fused_superops += 1;
+                    return true;
                 }
-                stats.folded_consts += 1;
-                return true;
             }
-            _ => {}
+            false
         }
-    }
 
-    false
+        // 3. i32 binary operations: constant folding, identities, zero annihilation,
+        //    self-cancellation, and superinstruction fusion.
+        I32Add | I32Sub | I32Mul | I32And | I32Or | I32Xor | I32Shl | I32ShrS | I32ShrU => {
+            let prev = out[len - 2];
+
+            // Binary constant folding (`I32Const; I32Const; BinOp -> I32Const`).
+            if len >= 3 {
+                if let (I32Const(a), I32Const(b)) = (out[len - 3], prev) {
+                    if let Some(folded) = fold_i32_binop(a, b, top) {
+                        out[len - 3] = I32Const(folded);
+                        out.truncate(len - 2);
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                }
+            }
+
+            // Right-hand algebraic identities & zero annihilation.
+            if let I32Const(c) = prev {
+                match (c, top) {
+                    (0, I32Add | I32Sub | I32Or | I32Xor) | (1, I32Mul) | (-1, I32And) => {
+                        out.truncate(len - 2);
+                        stats.identity_simplifications += 1;
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                    (shift, I32Shl | I32ShrS | I32ShrU) if ((shift as u32) & 31) == 0 => {
+                        out.truncate(len - 2);
+                        stats.identity_simplifications += 1;
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                    (0, I32Mul | I32And) => {
+                        return simplify_zero_annihilation(out, stats, I32Const(0));
+                    }
+                    _ => {}
+                }
+            }
+
+            // Three-op patterns.
+            if len >= 3 {
+                match (out[len - 3], prev, top) {
+                    // Left-hand commutative identity on `LocalGet(i)`.
+                    (I32Const(0), LocalGet(i), I32Add | I32Or | I32Xor)
+                    | (I32Const(1), LocalGet(i), I32Mul)
+                    | (I32Const(-1), LocalGet(i), I32And) => {
+                        out[len - 3] = LocalGet(i);
+                        out.truncate(len - 2);
+                        stats.identity_simplifications += 1;
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                    (I32Const(0), LocalGet(_), I32Mul | I32And) => {
+                        out[len - 3] = I32Const(0);
+                        out.truncate(len - 2);
+                        stats.identity_simplifications += 1;
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                    // Self-cancellation: `LocalGet(i); LocalGet(i); I32Sub | I32Xor -> I32Const(0)`.
+                    (LocalGet(a), LocalGet(b), I32Sub | I32Xor) if a == b => {
+                        out[len - 3] = I32Const(0);
+                        out.truncate(len - 2);
+                        stats.identity_simplifications += 1;
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                    // Superinstruction fusion: `LocalGet(i); I32Const(c); I32Add -> LocalAddConst(i, c)`.
+                    (LocalGet(local), I32Const(imm), I32Add)
+                    | (I32Const(imm), LocalGet(local), I32Add) => {
+                        out[len - 3] = LocalAddConst { local, imm };
+                        out.truncate(len - 2);
+                        stats.fused_superops += 1;
+                        return true;
+                    }
+                    // Superinstruction fusion: `LocalGet(i); I32Const(c); I32Sub -> LocalSubConst(i, c)`.
+                    (LocalGet(local), I32Const(imm), I32Sub) => {
+                        out[len - 3] = LocalSubConst { local, imm };
+                        out.truncate(len - 2);
+                        stats.fused_superops += 1;
+                        return true;
+                    }
+                    // Superinstruction fusion: `LocalGet(i); I32Const(c); I32Mul -> LocalMulConst(i, c)`.
+                    (LocalGet(local), I32Const(imm), I32Mul)
+                    | (I32Const(imm), LocalGet(local), I32Mul) => {
+                        out[len - 3] = LocalMulConst { local, imm };
+                        out.truncate(len - 2);
+                        stats.fused_superops += 1;
+                        return true;
+                    }
+                    // Chained constant add on fused superinstruction:
+                    // `LocalAddConst(i, c1); I32Const(c2); I32Add -> LocalAddConst(i, c1 + c2)` (or `LocalGet(i)` if 0).
+                    (LocalAddConst { local, imm: c1 }, I32Const(c2), I32Add) => {
+                        let sum = c1.wrapping_add(c2);
+                        if sum == 0 {
+                            out[len - 3] = LocalGet(local);
+                            stats.identity_simplifications += 1;
+                        } else {
+                            out[len - 3] = LocalAddConst { local, imm: sum };
+                            stats.fused_superops += 1;
+                        }
+                        out.truncate(len - 2);
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        // 4. i64 binary operations: constant folding, identities, zero annihilation.
+        I64Add | I64Sub | I64Mul | I64And | I64Or | I64Xor => {
+            let prev = out[len - 2];
+
+            if len >= 3 {
+                if let (I64Const(a), I64Const(b)) = (out[len - 3], prev) {
+                    if let Some(folded) = fold_i64_binop(a, b, top) {
+                        out[len - 3] = I64Const(folded);
+                        out.truncate(len - 2);
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                }
+            }
+
+            if let I64Const(c) = prev {
+                match (c, top) {
+                    (0, I64Add | I64Sub | I64Or | I64Xor) | (1, I64Mul) | (-1, I64And) => {
+                        out.truncate(len - 2);
+                        stats.identity_simplifications += 1;
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                    (0, I64Mul | I64And) => {
+                        return simplify_zero_annihilation(out, stats, I64Const(0));
+                    }
+                    _ => {}
+                }
+            }
+
+            if len >= 3 {
+                match (out[len - 3], prev, top) {
+                    (I64Const(0), LocalGet(i), I64Add | I64Or | I64Xor)
+                    | (I64Const(1), LocalGet(i), I64Mul)
+                    | (I64Const(-1), LocalGet(i), I64And) => {
+                        out[len - 3] = LocalGet(i);
+                        out.truncate(len - 2);
+                        stats.identity_simplifications += 1;
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                    (I64Const(0), LocalGet(_), I64Mul | I64And) => {
+                        out[len - 3] = I64Const(0);
+                        out.truncate(len - 2);
+                        stats.identity_simplifications += 1;
+                        stats.folded_consts += 1;
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        // All other ops (Const, LocalSet, LocalTee, Superops, Barrier, Nop) cannot trigger a reduction.
+        _ => false,
+    }
 }
 
 /// Simplifies `[..., x, Const(0), Mul|And]` while preserving exact stack balance.
@@ -303,16 +353,16 @@ fn simplify_zero_annihilation(
     if len >= 3 {
         match out[len - 3] {
             op if op.is_pure_single_push() => {
-                out.truncate(len - 3);
-                out.push(zero_op);
+                out[len - 3] = zero_op;
+                out.truncate(len - 2);
                 stats.identity_simplifications += 1;
                 stats.folded_consts += 1;
                 return true;
             }
             WasmIrOp::LocalTee(idx) => {
-                out.truncate(len - 3);
-                out.push(WasmIrOp::LocalSet(idx));
-                out.push(zero_op);
+                out[len - 3] = WasmIrOp::LocalSet(idx);
+                out[len - 2] = zero_op;
+                out.truncate(len - 1);
                 stats.identity_simplifications += 1;
                 stats.folded_consts += 1;
                 stats.eliminated_drops += 1;
@@ -323,9 +373,8 @@ fn simplify_zero_annihilation(
     }
     // Non-pure producer on stack: replace `Const(0); Mul|And` with `Drop; Const(0)`.
     // Returns `false` because `out.len()` is unchanged and `Drop` cannot cancel a non-pure op.
-    out.truncate(len - 2);
-    out.push(WasmIrOp::Drop);
-    out.push(zero_op);
+    out[len - 2] = WasmIrOp::Drop;
+    out[len - 1] = zero_op;
     stats.identity_simplifications += 1;
     stats.folded_consts += 1;
     false
