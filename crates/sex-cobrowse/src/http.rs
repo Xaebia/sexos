@@ -9,6 +9,59 @@ pub const HEAD_MAX: usize = 16 * 1024;
 /// The most a request body may take (tool arguments are small).
 pub const BODY_MAX: usize = 1 << 20;
 
+#[inline]
+fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 4 { return None; }
+    let mut i = 0;
+    for c in buf.chunks_exact(16) {
+        let mut any = false;
+        for &x in c { any |= x == b'\r'; }
+        if any {
+            for (k, &x) in c.iter().enumerate() {
+                if x == b'\r' {
+                    let p = i + k;
+                    if p + 3 < buf.len() && buf[p + 1] == b'\n' && buf[p + 2] == b'\r' && buf[p + 3] == b'\n' {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        i += 16;
+    }
+    for (k, &x) in buf[i..].iter().enumerate() {
+        if x == b'\r' {
+            let p = i + k;
+            if p + 3 < buf.len() && buf[p + 1] == b'\n' && buf[p + 2] == b'\r' && buf[p + 3] == b'\n' {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn lower_trimmed(s: &str) -> String {
+    let t = s.trim();
+    let mut out = String::from(t);
+    if out.as_bytes().iter().any(|b| b.is_ascii_uppercase()) {
+        out.make_ascii_lowercase();
+    }
+    out
+}
+
+#[inline]
+fn push_usize(out: &mut Vec<u8>, mut v: usize) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 { break; }
+    }
+    out.extend_from_slice(&tmp[i..]);
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub method: String,
@@ -47,7 +100,8 @@ pub enum Parse {
 
 /// Reads one request from the start of `buf`.
 pub fn parse(buf: &[u8]) -> Parse {
-    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let scan_len = buf.len().min(HEAD_MAX.saturating_add(4));
+    let Some(end) = find_crlfcrlf(&buf[..scan_len]) else {
         return if buf.len() > HEAD_MAX { Parse::Bad(431) } else { Parse::More };
     };
     if end > HEAD_MAX { return Parse::Bad(431); }
@@ -55,11 +109,11 @@ pub fn parse(buf: &[u8]) -> Parse {
     let mut lines = head.split("\r\n");
     let mut first = lines.next().unwrap_or("").split(' ');
     let (Some(method), Some(target), Some(version)) = (first.next(), first.next(), first.next()) else { return Parse::Bad(400) };
-    if !version.starts_with("HTTP/1.") || method.is_empty() { return Parse::Bad(400); }
-    let mut headers = Vec::new();
+    if !version.starts_with("HTTP/1.") || method.is_empty() { return Parse::Bad(400) };
+    let mut headers = Vec::with_capacity(8);
     for l in lines {
         let Some((n, v)) = l.split_once(':') else { return Parse::Bad(400) };
-        headers.push((n.trim().to_ascii_lowercase(), String::from(v.trim())));
+        headers.push((lower_trimmed(n), String::from(v.trim())));
     }
     let mut req = Request { method: String::from(method), path: String::from(target.split('?').next().unwrap_or("")), headers, body: Vec::new() };
     if req.header("transfer-encoding").is_some() { return Parse::Bad(411); }
@@ -69,9 +123,10 @@ pub fn parse(buf: &[u8]) -> Parse {
     };
     if len > BODY_MAX { return Parse::Bad(413); }
     let start = end + 4;
-    if buf.len() < start + len { return Parse::More; }
-    req.body = buf[start..start + len].to_vec();
-    Parse::Done(req, start + len)
+    let Some(total) = start.checked_add(len) else { return Parse::Bad(413) };
+    if buf.len() < total { return Parse::More; }
+    req.body = buf[start..total].to_vec();
+    Parse::Done(req, total)
 }
 
 pub fn reason(status: u16) -> &'static str {
@@ -85,9 +140,30 @@ pub fn reason(status: u16) -> &'static str {
 
 /// A complete reply.
 pub fn response(status: u16, content_type: &str, extra: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
-    let mut out = alloc::format!("HTTP/1.1 {} {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n", status, reason(status), body.len()).into_bytes();
-    if !content_type.is_empty() { out.extend_from_slice(alloc::format!("Content-Type: {content_type}\r\n").as_bytes()); }
-    for (n, v) in extra { out.extend_from_slice(alloc::format!("{n}: {v}\r\n").as_bytes()); }
+    let why = reason(status);
+    let mut cap = 68 + why.len() + if content_type.is_empty() { 0 } else { 16 + content_type.len() } + body.len();
+    for (n, v) in extra {
+        cap = cap.saturating_add(n.len()).saturating_add(v.len()).saturating_add(4);
+    }
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(b"HTTP/1.1 ");
+    push_usize(&mut out, status as usize);
+    out.push(b' ');
+    out.extend_from_slice(why.as_bytes());
+    out.extend_from_slice(b"\r\nContent-Length: ");
+    push_usize(&mut out, body.len());
+    out.extend_from_slice(b"\r\nCache-Control: no-store\r\n");
+    if !content_type.is_empty() {
+        out.extend_from_slice(b"Content-Type: ");
+        out.extend_from_slice(content_type.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    for (n, v) in extra {
+        out.extend_from_slice(n.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(v.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
     out.extend_from_slice(b"\r\n");
     out.extend_from_slice(body);
     out
@@ -124,6 +200,27 @@ mod tests {
         let mut big = alloc::vec![b'a'; HEAD_MAX + 1];
         big.extend_from_slice(b"\r\n");
         assert_eq!(parse(&big), Parse::Bad(431));
+        let mut exact = alloc::vec![b'x'; HEAD_MAX];
+        exact.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(parse(&exact), Parse::Bad(400));
+        let mut over = alloc::vec![b'x'; HEAD_MAX + 1];
+        over.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(parse(&over), Parse::Bad(431));
+        for pad in 12..20 {
+            let mut msg = alloc::vec![b'a'; pad];
+            msg[0] = b'\r';
+            msg.extend_from_slice(b"\r\n\r\n");
+            assert_eq!(find_crlfcrlf(&msg), Some(pad));
+        }
+        let mut split = alloc::vec![b'a'; 15];
+        split.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(find_crlfcrlf(&split), Some(15));
+        let mut false_cr = alloc::vec![b'a'; 30];
+        false_cr[5] = b'\r';
+        false_cr[15] = b'\r';
+        false_cr[16] = b'\n';
+        false_cr.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(find_crlfcrlf(&false_cr), Some(30));
     }
     #[test]
     fn only_local_origins() {
