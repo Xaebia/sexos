@@ -87,52 +87,112 @@ impl QuicCipherSuite {
 // HKDF (RFC 5869 + RFC 8446 Section 7.1 + RFC 9001 Section 5.1)
 // ---------------------------------------------------------------------------
 
-pub fn hkdf_extract(suite: QuicCipherSuite, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+fn hkdf_extract_array(suite: QuicCipherSuite, salt: &[u8], ikm: &[u8]) -> ([u8; 48], usize) {
+    let mut out = [0u8; 48];
     match suite {
         QuicCipherSuite::Aes256GcmSha384 => {
             let zero = [0u8; 48];
             let s = if salt.is_empty() { &zero[..] } else { salt };
             let mut m = <Hmac<Sha384> as Mac>::new_from_slice(s).expect("hmac");
             m.update(ikm);
-            m.finalize().into_bytes().to_vec()
+            let res = m.finalize().into_bytes();
+            out[..48].copy_from_slice(&res);
+            (out, 48)
         }
         QuicCipherSuite::Aes128GcmSha256 | QuicCipherSuite::ChaCha20Poly1305Sha256 => {
             let zero = [0u8; 32];
             let s = if salt.is_empty() { &zero[..] } else { salt };
             let mut m = <Hmac<Sha256> as Mac>::new_from_slice(s).expect("hmac");
             m.update(ikm);
-            m.finalize().into_bytes().to_vec()
+            let res = m.finalize().into_bytes();
+            out[..32].copy_from_slice(&res);
+            (out, 32)
         }
     }
 }
 
-pub fn hkdf_expand(suite: QuicCipherSuite, prk: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(out_len);
-    let mut prev = Vec::new();
+pub fn hkdf_extract(suite: QuicCipherSuite, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    let (mut buf, len) = hkdf_extract_array(suite, salt, ikm);
+    let out = buf[..len].to_vec();
+    crate::erase(&mut buf);
+    out
+}
+
+fn hkdf_expand_into(suite: QuicCipherSuite, prk: &[u8], info: &[u8], out: &mut [u8]) {
+    let mut prev = [0u8; 48];
+    let mut prev_len = 0usize;
+    let mut written = 0usize;
     let mut counter = 1u8;
-    while out.len() < out_len {
-        let block = match suite {
+    while written < out.len() {
+        let mut block = [0u8; 48];
+        let blen = match suite {
             QuicCipherSuite::Aes256GcmSha384 => {
                 let mut m = <Hmac<Sha384> as Mac>::new_from_slice(prk).expect("hmac");
-                m.update(&prev);
+                m.update(&prev[..prev_len]);
                 m.update(info);
                 m.update(&[counter]);
-                m.finalize().into_bytes().to_vec()
+                let res = m.finalize().into_bytes();
+                block[..48].copy_from_slice(&res);
+                48
             }
             QuicCipherSuite::Aes128GcmSha256 | QuicCipherSuite::ChaCha20Poly1305Sha256 => {
                 let mut m = <Hmac<Sha256> as Mac>::new_from_slice(prk).expect("hmac");
-                m.update(&prev);
+                m.update(&prev[..prev_len]);
                 m.update(info);
                 m.update(&[counter]);
-                m.finalize().into_bytes().to_vec()
+                let res = m.finalize().into_bytes();
+                block[..32].copy_from_slice(&res);
+                32
             }
         };
-        let take = (out_len - out.len()).min(block.len());
-        out.extend_from_slice(&block[..take]);
-        prev = block;
+        let take = (out.len() - written).min(blen);
+        out[written..written + take].copy_from_slice(&block[..take]);
+        written += take;
+        prev[..blen].copy_from_slice(&block[..blen]);
+        prev_len = blen;
+        crate::erase(&mut block);
         counter = counter.wrapping_add(1);
     }
+    crate::erase(&mut prev);
+}
+
+pub fn hkdf_expand(suite: QuicCipherSuite, prk: &[u8], info: &[u8], out_len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; out_len];
+    hkdf_expand_into(suite, prk, info, &mut out);
     out
+}
+
+fn hkdf_expand_label_into(
+    suite: QuicCipherSuite,
+    secret: &[u8],
+    label: &[u8],
+    context: &[u8],
+    out: &mut [u8],
+) {
+    let full_label_len = 6 + label.len();
+    let info_len = 4 + full_label_len + context.len();
+    if info_len <= 128 {
+        let mut info = [0u8; 128];
+        let len_be = (out.len() as u16).to_be_bytes();
+        info[0] = len_be[0];
+        info[1] = len_be[1];
+        info[2] = full_label_len as u8;
+        info[3..9].copy_from_slice(b"tls13 ");
+        info[9..9 + label.len()].copy_from_slice(label);
+        let ctx_pos = 9 + label.len();
+        info[ctx_pos] = context.len() as u8;
+        info[ctx_pos + 1..info_len].copy_from_slice(context);
+        hkdf_expand_into(suite, secret, &info[..info_len], out);
+    } else {
+        let mut info = Vec::with_capacity(info_len);
+        info.extend_from_slice(&(out.len() as u16).to_be_bytes());
+        info.push(full_label_len as u8);
+        info.extend_from_slice(b"tls13 ");
+        info.extend_from_slice(label);
+        info.push(context.len() as u8);
+        info.extend_from_slice(context);
+        hkdf_expand_into(suite, secret, &info, out);
+    }
 }
 
 pub fn hkdf_expand_label(
@@ -142,30 +202,35 @@ pub fn hkdf_expand_label(
     context: &[u8],
     out_len: usize,
 ) -> Vec<u8> {
-    let full_label_len = 6 + label.len();
-    let mut info = Vec::with_capacity(4 + full_label_len + context.len());
-    info.extend_from_slice(&(out_len as u16).to_be_bytes());
-    info.push(full_label_len as u8);
-    info.extend_from_slice(b"tls13 ");
-    info.extend_from_slice(label);
-    info.push(context.len() as u8);
-    info.extend_from_slice(context);
-    hkdf_expand(suite, secret, &info, out_len)
+    let mut out = vec![0u8; out_len];
+    hkdf_expand_label_into(suite, secret, label, context, &mut out);
+    out
 }
 
-fn hmac_sign(suite: QuicCipherSuite, key: &[u8], data: &[u8]) -> Vec<u8> {
+fn hmac_sign_array(suite: QuicCipherSuite, key: &[u8], data: &[u8]) -> ([u8; 48], usize) {
+    let mut out = [0u8; 48];
     match suite {
         QuicCipherSuite::Aes256GcmSha384 => {
             let mut m = <Hmac<Sha384> as Mac>::new_from_slice(key).expect("hmac");
             m.update(data);
-            m.finalize().into_bytes().to_vec()
+            let res = m.finalize().into_bytes();
+            out[..48].copy_from_slice(&res);
+            (out, 48)
         }
         QuicCipherSuite::Aes128GcmSha256 | QuicCipherSuite::ChaCha20Poly1305Sha256 => {
             let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("hmac");
             m.update(data);
-            m.finalize().into_bytes().to_vec()
+            let res = m.finalize().into_bytes();
+            out[..32].copy_from_slice(&res);
+            (out, 32)
         }
     }
+}
+
+#[cfg(test)]
+fn hmac_sign(suite: QuicCipherSuite, key: &[u8], data: &[u8]) -> Vec<u8> {
+    let (buf, len) = hmac_sign_array(suite, key, data);
+    buf[..len].to_vec()
 }
 
 #[inline]
@@ -185,62 +250,120 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
+enum QuicCipherState {
+    Aes128 {
+        aead: Aes128Gcm,
+        hp: aes_gcm::aes::Aes128,
+    },
+    Aes256 {
+        aead: Aes256Gcm,
+        hp: aes_gcm::aes::Aes256,
+    },
+    ChaCha {
+        aead: ChaCha20Poly1305,
+        hp: [u8; 32],
+    },
+}
+
+#[derive(Clone)]
 pub struct QuicTrafficKeys {
     pub suite: QuicCipherSuite,
     pub key: Vec<u8>,
     pub iv: [u8; 12],
     pub hp: Vec<u8>,
+    cipher: QuicCipherState,
+}
+
+impl Drop for QuicTrafficKeys {
+    fn drop(&mut self) {
+        crate::erase(&mut self.key);
+        crate::erase(&mut self.iv);
+        crate::erase(&mut self.hp);
+        if let QuicCipherState::ChaCha { ref mut hp, .. } = self.cipher {
+            crate::erase(hp);
+        }
+    }
 }
 
 impl QuicTrafficKeys {
     pub fn from_secret(suite: QuicCipherSuite, secret: &[u8]) -> Self {
         let key_len = suite.key_len();
-        let key = hkdf_expand_label(suite, secret, b"quic key", b"", key_len);
-        let iv_vec = hkdf_expand_label(suite, secret, b"quic iv", b"", 12);
+        let mut key_buf = [0u8; 32];
         let mut iv = [0u8; 12];
-        iv.copy_from_slice(&iv_vec);
-        let hp = hkdf_expand_label(suite, secret, b"quic hp", b"", key_len);
-        Self { suite, key, iv, hp }
+        let mut hp_buf = [0u8; 32];
+        hkdf_expand_label_into(suite, secret, b"quic key", b"", &mut key_buf[..key_len]);
+        hkdf_expand_label_into(suite, secret, b"quic iv", b"", &mut iv);
+        hkdf_expand_label_into(suite, secret, b"quic hp", b"", &mut hp_buf[..key_len]);
+        let cipher = match suite {
+            QuicCipherSuite::Aes128GcmSha256 => QuicCipherState::Aes128 {
+                aead: Aes128Gcm::new_from_slice(&key_buf[..16]).expect("aes128 key"),
+                hp: aes_gcm::aes::Aes128::new_from_slice(&hp_buf[..16]).expect("aes128 hp"),
+            },
+            QuicCipherSuite::Aes256GcmSha384 => QuicCipherState::Aes256 {
+                aead: Aes256Gcm::new_from_slice(&key_buf[..32]).expect("aes256 key"),
+                hp: aes_gcm::aes::Aes256::new_from_slice(&hp_buf[..32]).expect("aes256 hp"),
+            },
+            QuicCipherSuite::ChaCha20Poly1305Sha256 => QuicCipherState::ChaCha {
+                aead: ChaCha20Poly1305::new_from_slice(&key_buf[..32]).expect("chacha key"),
+                hp: hp_buf,
+            },
+        };
+        let key = key_buf[..key_len].to_vec();
+        let hp = hp_buf[..key_len].to_vec();
+        crate::erase(&mut key_buf);
+        crate::erase(&mut hp_buf);
+        Self { suite, key, iv, hp, cipher }
     }
 
+    #[inline]
     pub fn hp_mask(&self, sample: &[u8]) -> Result<[u8; 5], QuicCryptoError> {
         if sample.len() != 16 {
             return Err(QuicCryptoError::InvalidPacket);
         }
-        match self.suite {
-            QuicCipherSuite::Aes128GcmSha256 => {
-                let cipher = aes_gcm::aes::Aes128::new_from_slice(&self.key_hp_checked(16)?)
-                    .map_err(|_| QuicCryptoError::EncryptFailed)?;
+        match &self.cipher {
+            QuicCipherState::Aes128 { hp, .. } => {
                 let mut blk = GenericArray::clone_from_slice(sample);
-                cipher.encrypt_block(&mut blk);
+                hp.encrypt_block(&mut blk);
                 Ok([blk[0], blk[1], blk[2], blk[3], blk[4]])
             }
-            QuicCipherSuite::Aes256GcmSha384 => {
-                let cipher = aes_gcm::aes::Aes256::new_from_slice(&self.key_hp_checked(32)?)
-                    .map_err(|_| QuicCryptoError::EncryptFailed)?;
+            QuicCipherState::Aes256 { hp, .. } => {
                 let mut blk = GenericArray::clone_from_slice(sample);
-                cipher.encrypt_block(&mut blk);
+                hp.encrypt_block(&mut blk);
                 Ok([blk[0], blk[1], blk[2], blk[3], blk[4]])
             }
-            QuicCipherSuite::ChaCha20Poly1305Sha256 => {
-                let hp = self.key_hp_checked(32)?;
-                let mut k = [0u8; 32];
-                k.copy_from_slice(hp);
+            QuicCipherState::ChaCha { hp, .. } => {
                 let counter = u32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]);
                 let mut nonce = [0u8; 12];
                 nonce.copy_from_slice(&sample[4..16]);
-                let blk = chacha20_block(&k, counter, &nonce);
+                let blk = chacha20_block(hp, counter, &nonce);
                 Ok([blk[0], blk[1], blk[2], blk[3], blk[4]])
             }
         }
     }
 
-    fn key_hp_checked(&self, expected: usize) -> Result<&[u8], QuicCryptoError> {
-        if self.hp.len() != expected {
-            Err(QuicCryptoError::KeyMissing)
-        } else {
-            Ok(&self.hp)
-        }
+    #[inline]
+    pub fn encrypt_in_place_detached(
+        &self,
+        pn: u64,
+        aad: &[u8],
+        body: &mut [u8],
+    ) -> Result<[u8; 16], QuicCryptoError> {
+        let nonce = quic_nonce(&self.iv, pn);
+        let nonce_ga = GenericArray::from_slice(&nonce);
+        let tag = match &self.cipher {
+            QuicCipherState::Aes128 { aead, .. } => aead
+                .encrypt_in_place_detached(nonce_ga, aad, body)
+                .map_err(|_| QuicCryptoError::EncryptFailed)?,
+            QuicCipherState::Aes256 { aead, .. } => aead
+                .encrypt_in_place_detached(nonce_ga, aad, body)
+                .map_err(|_| QuicCryptoError::EncryptFailed)?,
+            QuicCipherState::ChaCha { aead, .. } => aead
+                .encrypt_in_place_detached(nonce_ga, aad, body)
+                .map_err(|_| QuicCryptoError::EncryptFailed)?,
+        };
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&tag);
+        Ok(out)
     }
 
     pub fn encrypt_in_place(
@@ -249,32 +372,12 @@ impl QuicTrafficKeys {
         aad: &[u8],
         payload: &mut Vec<u8>,
     ) -> Result<(), QuicCryptoError> {
-        let nonce = quic_nonce(&self.iv, pn);
-        let nonce_ga = GenericArray::from_slice(&nonce);
-        let tag = match self.suite {
-            QuicCipherSuite::Aes128GcmSha256 => {
-                let c = Aes128Gcm::new_from_slice(&self.key)
-                    .map_err(|_| QuicCryptoError::EncryptFailed)?;
-                c.encrypt_in_place_detached(nonce_ga, aad, payload)
-                    .map_err(|_| QuicCryptoError::EncryptFailed)?
-            }
-            QuicCipherSuite::Aes256GcmSha384 => {
-                let c = Aes256Gcm::new_from_slice(&self.key)
-                    .map_err(|_| QuicCryptoError::EncryptFailed)?;
-                c.encrypt_in_place_detached(nonce_ga, aad, payload)
-                    .map_err(|_| QuicCryptoError::EncryptFailed)?
-            }
-            QuicCipherSuite::ChaCha20Poly1305Sha256 => {
-                let c = ChaCha20Poly1305::new_from_slice(&self.key)
-                    .map_err(|_| QuicCryptoError::EncryptFailed)?;
-                c.encrypt_in_place_detached(nonce_ga, aad, payload)
-                    .map_err(|_| QuicCryptoError::EncryptFailed)?
-            }
-        };
+        let tag = self.encrypt_in_place_detached(pn, aad, payload)?;
         payload.extend_from_slice(&tag);
         Ok(())
     }
 
+    #[inline]
     pub fn decrypt_in_place(
         &self,
         pn: u64,
@@ -289,25 +392,16 @@ impl QuicTrafficKeys {
         let nonce = quic_nonce(&self.iv, pn);
         let nonce_ga = GenericArray::from_slice(&nonce);
         let tag_ga = GenericArray::from_slice(tag);
-        match self.suite {
-            QuicCipherSuite::Aes128GcmSha256 => {
-                let c = Aes128Gcm::new_from_slice(&self.key)
-                    .map_err(|_| QuicCryptoError::DecryptFailed)?;
-                c.decrypt_in_place_detached(nonce_ga, aad, body, tag_ga)
-                    .map_err(|_| QuicCryptoError::DecryptFailed)?;
-            }
-            QuicCipherSuite::Aes256GcmSha384 => {
-                let c = Aes256Gcm::new_from_slice(&self.key)
-                    .map_err(|_| QuicCryptoError::DecryptFailed)?;
-                c.decrypt_in_place_detached(nonce_ga, aad, body, tag_ga)
-                    .map_err(|_| QuicCryptoError::DecryptFailed)?;
-            }
-            QuicCipherSuite::ChaCha20Poly1305Sha256 => {
-                let c = ChaCha20Poly1305::new_from_slice(&self.key)
-                    .map_err(|_| QuicCryptoError::DecryptFailed)?;
-                c.decrypt_in_place_detached(nonce_ga, aad, body, tag_ga)
-                    .map_err(|_| QuicCryptoError::DecryptFailed)?;
-            }
+        match &self.cipher {
+            QuicCipherState::Aes128 { aead, .. } => aead
+                .decrypt_in_place_detached(nonce_ga, aad, body, tag_ga)
+                .map_err(|_| QuicCryptoError::DecryptFailed)?,
+            QuicCipherState::Aes256 { aead, .. } => aead
+                .decrypt_in_place_detached(nonce_ga, aad, body, tag_ga)
+                .map_err(|_| QuicCryptoError::DecryptFailed)?,
+            QuicCipherState::ChaCha { aead, .. } => aead
+                .decrypt_in_place_detached(nonce_ga, aad, body, tag_ga)
+                .map_err(|_| QuicCryptoError::DecryptFailed)?,
         }
         Ok(at)
     }
@@ -321,25 +415,167 @@ pub struct QuicKeyPair {
 
 /// Derives RFC 9001 Section 5.2 Initial keys for a client destination connection ID.
 pub fn initial_keys(dcid: &[u8]) -> QuicKeyPair {
-    let initial_secret = hkdf_extract(QuicCipherSuite::Aes128GcmSha256, &INITIAL_SALT_V1, dcid);
-    let client_in = hkdf_expand_label(
+    let (mut initial_secret, ilen) = hkdf_extract_array(QuicCipherSuite::Aes128GcmSha256, &INITIAL_SALT_V1, dcid);
+    let mut client_in = [0u8; 32];
+    let mut server_in = [0u8; 32];
+    hkdf_expand_label_into(
         QuicCipherSuite::Aes128GcmSha256,
-        &initial_secret,
+        &initial_secret[..ilen],
         b"client in",
         b"",
-        32,
+        &mut client_in,
     );
-    let server_in = hkdf_expand_label(
+    hkdf_expand_label_into(
         QuicCipherSuite::Aes128GcmSha256,
-        &initial_secret,
+        &initial_secret[..ilen],
         b"server in",
         b"",
-        32,
+        &mut server_in,
     );
-    QuicKeyPair {
+    let pair = QuicKeyPair {
         client: QuicTrafficKeys::from_secret(QuicCipherSuite::Aes128GcmSha256, &client_in),
         server: QuicTrafficKeys::from_secret(QuicCipherSuite::Aes128GcmSha256, &server_in),
+    };
+    crate::erase(&mut initial_secret);
+    crate::erase(&mut client_in);
+    crate::erase(&mut server_in);
+    pair
+}
+
+#[inline]
+const fn quic_varint_len(v: u64) -> usize {
+    if v < (1 << 6) {
+        1
+    } else if v < (1 << 14) {
+        2
+    } else if v < (1 << 30) {
+        4
+    } else {
+        8
     }
+}
+
+/// Encrypts and header-protects a single QUIC packet directly into `out` (reusing its capacity,
+/// zero intermediate header/AAD/payload copies).
+pub fn seal_packet_into(
+    header: &PacketHeader,
+    pn: u64,
+    pn_len: usize,
+    plaintext: &[u8],
+    keys: &QuicTrafficKeys,
+    min_total_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), QuicCryptoError> {
+    if !(1..=4).contains(&pn_len) {
+        return Err(QuicCryptoError::InvalidPacket);
+    }
+    let (base_hdr_len, has_payload_len) = match header {
+        PacketHeader::Long { packet_type, dcid, scid, token, .. } => {
+            if dcid.len() > 20 || scid.len() > 20 {
+                return Err(QuicCryptoError::InvalidPacket);
+            }
+            let mut n = 1 + 4 + 1 + dcid.len() + 1 + scid.len();
+            if *packet_type == LongPacketType::Initial {
+                n += quic_varint_len(token.len() as u64) + token.len();
+            }
+            (n, *packet_type != LongPacketType::Retry)
+        }
+        PacketHeader::Short { dcid, .. } => {
+            if dcid.len() > 20 {
+                return Err(QuicCryptoError::InvalidPacket);
+            }
+            (1 + dcid.len(), false)
+        }
+    };
+
+    let min_pt_for_sample = 4usize.saturating_sub(pn_len);
+    let mut pt_len = plaintext.len().max(min_pt_for_sample);
+    if min_total_len > 0 {
+        let min_pt = pt_len;
+        loop {
+            let payload_len = (pn_len + pt_len + 16) as u64;
+            let hdr_len = base_hdr_len + if has_payload_len { quic_varint_len(payload_len) } else { 0 };
+            let total = hdr_len + pn_len + pt_len + 16;
+            if total >= min_total_len {
+                let excess = total - min_total_len;
+                if excess > 0 && pt_len >= min_pt + excess {
+                    let cand_pt = pt_len - excess;
+                    let cand_plen = (pn_len + cand_pt + 16) as u64;
+                    let cand_hdr =
+                        base_hdr_len + if has_payload_len { quic_varint_len(cand_plen) } else { 0 };
+                    if cand_hdr + pn_len + cand_pt + 16 == min_total_len {
+                        pt_len = cand_pt;
+                    }
+                }
+                break;
+            }
+            pt_len += min_total_len - total;
+        }
+    }
+
+    let payload_len = (pn_len + pt_len + 16) as u64;
+    let hdr_len = base_hdr_len + if has_payload_len { quic_varint_len(payload_len) } else { 0 };
+    let total = hdr_len + pn_len + pt_len + 16;
+
+    out.clear();
+    out.reserve(total);
+    match header {
+        PacketHeader::Long { packet_type, version, dcid, scid, token, .. } => {
+            let first = 0x80 | 0x40 | ((*packet_type as u8) << 4) | ((pn_len - 1) as u8);
+            out.push(first);
+            out.extend_from_slice(&version.to_be_bytes());
+            out.push(dcid.len() as u8);
+            out.extend_from_slice(dcid);
+            out.push(scid.len() as u8);
+            out.extend_from_slice(scid);
+            if *packet_type == LongPacketType::Initial {
+                sex_http::h3::varint::encode(token.len() as u64, out)
+                    .map_err(|_| QuicCryptoError::InvalidPacket)?;
+                out.extend_from_slice(token);
+            }
+            if *packet_type != LongPacketType::Retry {
+                sex_http::h3::varint::encode(payload_len, out)
+                    .map_err(|_| QuicCryptoError::InvalidPacket)?;
+            }
+        }
+        PacketHeader::Short { spin, key_phase, dcid } => {
+            let first = 0x40
+                | if *spin { 0x20 } else { 0 }
+                | if *key_phase { 0x04 } else { 0 }
+                | ((pn_len - 1) as u8);
+            out.push(first);
+            out.extend_from_slice(dcid);
+        }
+    }
+
+    let pn_offset = out.len();
+    let pn_be = pn.to_be_bytes();
+    out.extend_from_slice(&pn_be[8 - pn_len..8]);
+    let aad_len = out.len();
+
+    out.extend_from_slice(plaintext);
+    if pt_len > plaintext.len() {
+        out.resize(aad_len + pt_len, 0);
+    }
+    out.extend_from_slice(&[0u8; 16]);
+
+    let (aad, body_and_tag) = out.split_at_mut(aad_len);
+    let (body, tag_slot) = body_and_tag.split_at_mut(pt_len);
+    let tag = keys.encrypt_in_place_detached(pn, aad, body)?;
+    tag_slot.copy_from_slice(&tag);
+
+    let sample_start = pn_offset + 4;
+    let sample_end = sample_start + 16;
+    if out.len() < sample_end {
+        return Err(QuicCryptoError::EncryptFailed);
+    }
+    let mask = keys.hp_mask(&out[sample_start..sample_end])?;
+    let hdr_mask = if (out[0] & 0x80) != 0 { 0x0f } else { 0x1f };
+    out[0] ^= mask[0] & hdr_mask;
+    for i in 0..pn_len {
+        out[pn_offset + i] ^= mask[1 + i];
+    }
+    Ok(())
 }
 
 /// Encrypts and header-protects a single QUIC packet (Long or Short header).
@@ -354,75 +590,78 @@ pub fn seal_packet(
     keys: &QuicTrafficKeys,
     min_total_len: usize,
 ) -> Result<Vec<u8>, QuicCryptoError> {
-    if !(1..=4).contains(&pn_len) {
+    let mut out = Vec::new();
+    seal_packet_into(header, pn, pn_len, plaintext, keys, min_total_len, &mut out)?;
+    Ok(out)
+}
+
+#[inline]
+fn decrypt_unmasked_into(
+    input: &[u8],
+    pn_offset: usize,
+    pkt_end: usize,
+    largest_pn: u64,
+    keys: &QuicTrafficKeys,
+    out: &mut Vec<u8>,
+) -> Result<u64, QuicCryptoError> {
+    if pkt_end > input.len() || pn_offset.checked_add(20).map_or(true, |end| end > pkt_end) {
         return Err(QuicCryptoError::InvalidPacket);
     }
-    let min_pt_for_sample = 4usize.saturating_sub(pn_len);
-    let mut pt = Vec::with_capacity(plaintext.len().max(min_pt_for_sample));
-    pt.extend_from_slice(plaintext);
-    while pt.len() < min_pt_for_sample {
-        pt.push(0);
+    let mask = keys.hp_mask(&input[pn_offset + 4..pn_offset + 20])?;
+    let hdr_mask = if (input[0] & 0x80) != 0 { 0x0f } else { 0x1f };
+    let first = input[0] ^ (mask[0] & hdr_mask);
+    let pn_len = (first & 0x03) as usize + 1;
+    let aad_len = pn_offset + pn_len;
+    if aad_len + 16 > pkt_end {
+        return Err(QuicCryptoError::DecryptFailed);
     }
-
-    // Determine exact header length and pad payload if `min_total_len` is requested.
-    let build_hdr = |payload_len: u64| -> Result<Vec<u8>, QuicCryptoError> {
-        let mut h = Vec::new();
-        let adj = match header {
-            PacketHeader::Long { packet_type, version, dcid, scid, token, .. } => {
-                PacketHeader::Long {
-                    packet_type: *packet_type,
-                    version: *version,
-                    dcid: dcid.clone(),
-                    scid: scid.clone(),
-                    token: token.clone(),
-                    payload_len,
-                }
-            }
-            PacketHeader::Short { .. } => header.clone(),
-        };
-        adj.encode(&mut h).map_err(|_| QuicCryptoError::InvalidPacket)?;
-        h[0] = (h[0] & !0x03) | ((pn_len - 1) as u8);
-        Ok(h)
-    };
-
-    if min_total_len > 0 {
-        loop {
-            let payload_len = (pn_len + pt.len() + 16) as u64;
-            let hdr_len = build_hdr(payload_len)?.len();
-            let total = hdr_len + pn_len + pt.len() + 16;
-            if total >= min_total_len {
-                break;
-            }
-            pt.resize(pt.len() + (min_total_len - total), 0);
-        }
-    }
-
-    let payload_len = (pn_len + pt.len() + 16) as u64;
-    let mut out = build_hdr(payload_len)?;
-    let pn_offset = out.len();
-    let pn_be = pn.to_be_bytes();
-    out.extend_from_slice(&pn_be[8 - pn_len..8]);
-    let aad = out.clone();
-
-    let mut enc = pt;
-    keys.encrypt_in_place(pn, &aad, &mut enc)?;
-    out.extend_from_slice(&enc);
-
-    let sample_start = pn_offset + 4;
-    let sample_end = sample_start + 16;
-    if out.len() < sample_end {
-        return Err(QuicCryptoError::EncryptFailed);
-    }
-    let mut sample = [0u8; 16];
-    sample.copy_from_slice(&out[sample_start..sample_end]);
-    let mask = keys.hp_mask(&sample)?;
-
-    let hdr_mask = if (out[0] & 0x80) != 0 { 0x0f } else { 0x1f };
-    out[0] ^= mask[0] & hdr_mask;
+    let mut trunc_pn = 0u64;
+    let mut unmasked_pn = [0u8; 4];
     for i in 0..pn_len {
-        out[pn_offset + i] ^= mask[1 + i];
+        let b = input[pn_offset + i] ^ mask[1 + i];
+        unmasked_pn[i] = b;
+        trunc_pn = (trunc_pn << 8) | (b as u64);
     }
-    Ok(out)
+    let pn = decode_packet_number(largest_pn, trunc_pn, pn_len * 8);
+
+    out.clear();
+    out.extend_from_slice(&input[aad_len..pkt_end]);
+    let pt_len = if aad_len <= 256 {
+        let mut aad = [0u8; 256];
+        aad[..aad_len].copy_from_slice(&input[..aad_len]);
+        aad[0] = first;
+        aad[pn_offset..aad_len].copy_from_slice(&unmasked_pn[..pn_len]);
+        keys.decrypt_in_place(pn, &aad[..aad_len], out)?
+    } else {
+        let mut aad = input[..aad_len].to_vec();
+        aad[0] = first;
+        aad[pn_offset..aad_len].copy_from_slice(&unmasked_pn[..pn_len]);
+        keys.decrypt_in_place(pn, &aad, out)?
+    };
+    out.truncate(pt_len);
+    Ok(pn)
+}
+
+/// Removes header protection and AEAD-decrypts a single QUIC packet directly into `out`.
+/// Returns `(unmasked_header, full_packet_number, total_consumed_bytes)`.
+pub fn open_packet_into(
+    input: &[u8],
+    short_dcid_len: usize,
+    largest_pn: u64,
+    keys: &QuicTrafficKeys,
+    out: &mut Vec<u8>,
+) -> Result<(PacketHeader, u64, usize), QuicCryptoError> {
+    let (hdr, pn_offset) = PacketHeader::decode(input, short_dcid_len)
+        .map_err(|_| QuicCryptoError::InvalidPacket)?;
+    let pkt_end = match &hdr {
+        PacketHeader::Long { payload_len, .. } => {
+            let plen = usize::try_from(*payload_len).map_err(|_| QuicCryptoError::InvalidPacket)?;
+            pn_offset.checked_add(plen).ok_or(QuicCryptoError::InvalidPacket)?
+        }
+        PacketHeader::Short { .. } => input.len(),
+    };
+    let pn = decrypt_unmasked_into(input, pn_offset, pkt_end, largest_pn, keys, out)?;
+    Ok((hdr, pn, pkt_end))
 }
 
 /// Removes header protection and AEAD-decrypts a single QUIC packet at the front of `input`.
@@ -433,41 +672,64 @@ pub fn open_packet(
     largest_pn: u64,
     keys: &QuicTrafficKeys,
 ) -> Result<(PacketHeader, u64, Vec<u8>, usize), QuicCryptoError> {
-    let (hdr, pn_offset) = PacketHeader::decode(input, short_dcid_len)
-        .map_err(|_| QuicCryptoError::InvalidPacket)?;
-    let pkt_end = match &hdr {
-        PacketHeader::Long { payload_len, .. } => {
-            let plen = usize::try_from(*payload_len).map_err(|_| QuicCryptoError::InvalidPacket)?;
-            pn_offset.checked_add(plen).ok_or(QuicCryptoError::InvalidPacket)?
-        }
-        PacketHeader::Short { .. } => input.len(),
-    };
-    if pkt_end > input.len() || pn_offset + 4 + 16 > pkt_end {
+    let mut out = Vec::new();
+    let (hdr, pn, pkt_end) = open_packet_into(input, short_dcid_len, largest_pn, keys, &mut out)?;
+    Ok((hdr, pn, out, pkt_end))
+}
+
+/// Zero-allocation header boundary parser for `QuicSession::offer_datagram`.
+/// Returns `(pn_offset, pkt_end, optional_long_scid_slice)`.
+fn parse_packet_bounds(
+    input: &[u8],
+    short_dcid_len: usize,
+) -> Result<(usize, usize, Option<&[u8]>), QuicCryptoError> {
+    let first = *input.first().ok_or(QuicCryptoError::InvalidPacket)?;
+    if (first & 0x40) == 0 {
         return Err(QuicCryptoError::InvalidPacket);
     }
-
-    let mut pkt = input[..pkt_end].to_vec();
-    let sample: [u8; 16] = pkt[pn_offset + 4..pn_offset + 20]
-        .try_into()
-        .map_err(|_| QuicCryptoError::InvalidPacket)?;
-    let mask = keys.hp_mask(&sample)?;
-
-    let hdr_mask = if (pkt[0] & 0x80) != 0 { 0x0f } else { 0x1f };
-    pkt[0] ^= mask[0] & hdr_mask;
-    let pn_len = (pkt[0] & 0x03) as usize + 1;
-    if pn_offset + pn_len + 16 > pkt_end {
-        return Err(QuicCryptoError::DecryptFailed);
+    if (first & 0x80) != 0 {
+        if input.len() < 7 {
+            return Err(QuicCryptoError::InvalidPacket);
+        }
+        let packet_type = (first >> 4) & 0x03;
+        let mut at = 5usize; // first + 4-byte version
+        let dcid_len = *input.get(at).ok_or(QuicCryptoError::InvalidPacket)? as usize;
+        if dcid_len > 20 {
+            return Err(QuicCryptoError::InvalidPacket);
+        }
+        at = at.checked_add(1 + dcid_len).ok_or(QuicCryptoError::InvalidPacket)?;
+        let scid_len = *input.get(at).ok_or(QuicCryptoError::InvalidPacket)? as usize;
+        if scid_len > 20 {
+            return Err(QuicCryptoError::InvalidPacket);
+        }
+        at += 1;
+        let scid = input.get(at..at + scid_len).ok_or(QuicCryptoError::InvalidPacket)?;
+        at += scid_len;
+        if packet_type == 0 {
+            let (tlen, used) = sex_http::h3::varint::decode(input.get(at..).ok_or(QuicCryptoError::InvalidPacket)?)
+                .map_err(|_| QuicCryptoError::InvalidPacket)?;
+            at += used;
+            let tlen = usize::try_from(tlen).map_err(|_| QuicCryptoError::InvalidPacket)?;
+            at = at.checked_add(tlen).ok_or(QuicCryptoError::InvalidPacket)?;
+            if at > input.len() {
+                return Err(QuicCryptoError::InvalidPacket);
+            }
+        }
+        if packet_type == 3 {
+            return Err(QuicCryptoError::InvalidPacket);
+        }
+        let (plen, used) = sex_http::h3::varint::decode(input.get(at..).ok_or(QuicCryptoError::InvalidPacket)?)
+            .map_err(|_| QuicCryptoError::InvalidPacket)?;
+        at += used;
+        let plen = usize::try_from(plen).map_err(|_| QuicCryptoError::InvalidPacket)?;
+        let pkt_end = at.checked_add(plen).ok_or(QuicCryptoError::InvalidPacket)?;
+        Ok((at, pkt_end, Some(scid)))
+    } else {
+        if short_dcid_len > 20 || 1 + short_dcid_len > input.len() {
+            return Err(QuicCryptoError::InvalidPacket);
+        }
+        Ok((1 + short_dcid_len, input.len(), None))
     }
-    let mut trunc_pn = 0u64;
-    for i in 0..pn_len {
-        pkt[pn_offset + i] ^= mask[1 + i];
-        trunc_pn = (trunc_pn << 8) | (pkt[pn_offset + i] as u64);
-    }
-    let pn = decode_packet_number(largest_pn, trunc_pn, pn_len * 8);
-
-    let (aad, ct) = pkt.split_at_mut(pn_offset + pn_len);
-    let pt_len = keys.decrypt_in_place(pn, aad, ct)?;
-    Ok((hdr, pn, ct[..pt_len].to_vec(), pkt_end))
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +788,11 @@ enum TlsClientStage {
     Connected,
 }
 
+const MAX_CRYPTO_BUF: usize = 128 * 1024;
+const MAX_CRYPTO_OOO_BYTES: usize = 64 * 1024;
+const MAX_STREAM_OOO_BYTES: usize = 256 * 1024;
+const MAX_OOO_FRAGS: usize = 128;
+
 pub struct QuicTlsClient {
     host: alloc::string::String,
     seconds: u32,
@@ -539,15 +806,26 @@ pub struct QuicTlsClient {
     suite: Option<QuicCipherSuite>,
     c_hs_secret: Vec<u8>,
     s_hs_secret: Vec<u8>,
+    master_secret: Vec<u8>,
     pub handshake_keys: Option<QuicKeyPair>,
     pub app_keys: Option<QuicKeyPair>,
-    hs_buf: Vec<u8>,
+    hs_buf: super::CursorBuf,
+    hs_msg_scratch: Vec<u8>,
     rx_certs: Vec<Vec<u8>>,
     pub negotiated_alpn: Option<Vec<u8>>,
     pub peer_tp: Option<TransportParams>,
     pub tx_initial_crypto: Vec<u8>,
     pub tx_handshake_crypto: Vec<u8>,
     did_hrr: bool,
+}
+
+impl Drop for QuicTlsClient {
+    fn drop(&mut self) {
+        crate::erase(&mut self.ecdhe_priv);
+        crate::erase(&mut self.c_hs_secret);
+        crate::erase(&mut self.s_hs_secret);
+        crate::erase(&mut self.master_secret);
+    }
 }
 
 const HRR_RANDOM: [u8; 32] = [
@@ -565,9 +843,7 @@ impl QuicTlsClient {
         seed: &mut [u8; 32],
     ) -> Result<Self, QuicCryptoError> {
         reseed(seed);
-        for b in seed.iter_mut() {
-            unsafe { core::ptr::write_volatile(b, 0); }
-        }
+        crate::erase(seed);
         let mut client_random = [0u8; 32];
         let mut ecdhe_priv = [0u8; 32];
         super::provider::fill_random_bytes(&mut client_random)
@@ -590,9 +866,11 @@ impl QuicTlsClient {
             suite: None,
             c_hs_secret: Vec::new(),
             s_hs_secret: Vec::new(),
+            master_secret: Vec::new(),
             handshake_keys: None,
             app_keys: None,
-            hs_buf: Vec::new(),
+            hs_buf: super::CursorBuf::new(),
+            hs_msg_scratch: Vec::new(),
             rx_certs: Vec::new(),
             negotiated_alpn: None,
             peer_tp: None,
@@ -682,23 +960,32 @@ impl QuicTlsClient {
     }
 
     pub fn feed_crypto(&mut self, level: EncLevel, data: &[u8]) -> Result<(), QuicCryptoError> {
+        if self.hs_buf.len().saturating_add(data.len()) > MAX_CRYPTO_BUF {
+            return Err(QuicCryptoError::TlsHandshake("crypto buffer overflow"));
+        }
         self.hs_buf.extend_from_slice(data);
         while self.hs_buf.len() >= 4 {
-            let msg_type = self.hs_buf[0];
-            let msg_len = ((self.hs_buf[1] as usize) << 16)
-                | ((self.hs_buf[2] as usize) << 8)
-                | (self.hs_buf[3] as usize);
+            let slice = self.hs_buf.as_slice();
+            let msg_type = slice[0];
+            let msg_len = ((slice[1] as usize) << 16)
+                | ((slice[2] as usize) << 8)
+                | (slice[3] as usize);
             if msg_len > 65_536 {
                 return Err(QuicCryptoError::TlsHandshake("handshake message too large"));
             }
-            if self.hs_buf.len() < 4 + msg_len {
+            let total = 4 + msg_len;
+            if slice.len() < total {
                 break;
             }
-            let full_msg = self.hs_buf[..4 + msg_len].to_vec();
-            self.hs_buf.drain(..4 + msg_len);
-            let body = &full_msg[4..];
-            self.process_hs_message(level, msg_type, body, &full_msg)?;
+            let mut full_msg = core::mem::take(&mut self.hs_msg_scratch);
+            full_msg.clear();
+            full_msg.extend_from_slice(&slice[..total]);
+            self.hs_buf.advance_lazy(total);
+            let res = self.process_hs_message(level, msg_type, &full_msg[4..], &full_msg);
+            self.hs_msg_scratch = full_msg;
+            res?;
         }
+        self.hs_buf.maybe_compact();
         Ok(())
     }
 
@@ -833,42 +1120,42 @@ impl QuicTlsClient {
         }
 
         let server_pub = peer_pub.ok_or(QuicCryptoError::TlsHandshake("missing ServerHello key_share"))?;
-        let shared = x25519::x25519(&self.ecdhe_priv, &server_pub);
+        let mut shared = x25519::x25519(&self.ecdhe_priv, &server_pub);
         if shared.iter().fold(0u8, |a, b| a | b) == 0 {
+            crate::erase(&mut shared);
             return Err(QuicCryptoError::TlsHandshake("weak X25519 shared secret"));
         }
-        for b in self.ecdhe_priv.iter_mut() {
-            unsafe { core::ptr::write_volatile(b, 0); }
-        }
+        crate::erase(&mut self.ecdhe_priv);
 
         self.transcript.update(full_msg);
         let h_ch_sh = self.transcript.finish_with(suite);
         let hlen = suite.hash_len();
-        let zeros = vec![0u8; hlen];
-        let early_secret = hkdf_extract(suite, &zeros, &zeros);
+        let zeros = [0u8; 48];
+        let (mut early_secret, _) = hkdf_extract_array(suite, &zeros[..hlen], &zeros[..hlen]);
         let empty_hash = Transcript::new().finish_with(suite);
-        let derived = hkdf_expand_label(suite, &early_secret, b"derived", &empty_hash, hlen);
-        let hs_secret = hkdf_extract(suite, &derived, &shared);
+        let mut derived = [0u8; 48];
+        hkdf_expand_label_into(suite, &early_secret[..hlen], b"derived", &empty_hash, &mut derived[..hlen]);
+        let (mut hs_secret, _) = hkdf_extract_array(suite, &derived[..hlen], &shared);
+        crate::erase(&mut shared);
+        crate::erase(&mut early_secret);
+        crate::erase(&mut derived);
 
-        self.c_hs_secret = hkdf_expand_label(suite, &hs_secret, b"c hs traffic", &h_ch_sh, hlen);
-        self.s_hs_secret = hkdf_expand_label(suite, &hs_secret, b"s hs traffic", &h_ch_sh, hlen);
+        self.c_hs_secret = hkdf_expand_label(suite, &hs_secret[..hlen], b"c hs traffic", &h_ch_sh, hlen);
+        self.s_hs_secret = hkdf_expand_label(suite, &hs_secret[..hlen], b"s hs traffic", &h_ch_sh, hlen);
 
-        // Save hs_secret cleanly for Finished -> Master Secret by storing derived handshake pair
-        // and reusing c_hs_secret/s_hs_secret plus a helper master extract on handshake_secret.
         self.handshake_keys = Some(QuicKeyPair {
             client: QuicTrafficKeys::from_secret(suite, &self.c_hs_secret),
             server: QuicTrafficKeys::from_secret(suite, &self.s_hs_secret),
         });
-        // Stash hs_secret in c_hs_secret? No — keep `c_hs_secret` & `s_hs_secret`, and derive master_secret
-        // cleanly by storing `hs_secret` inside `tx_handshake_crypto`? Better: add a field!
-        // Look below: let's store `hs_secret` in `hs_master_base` or derive from `hs_secret` directly:
-        // Wait: `master_secret` = `HKDF-Extract(Derive-Secret(hs_secret, "derived", ""), 0^hlen)`.
-        // We can compute `derived_hs = hkdf_expand_label(suite, &hs_secret, b"derived", &empty_hash, hlen)` right now
-        // and store it inside `master_secret`!
-        let derived_hs = hkdf_expand_label(suite, &hs_secret, b"derived", &empty_hash, hlen);
-        let master = hkdf_extract(suite, &derived_hs, &zeros);
+        let mut derived_hs = [0u8; 48];
+        hkdf_expand_label_into(suite, &hs_secret[..hlen], b"derived", &empty_hash, &mut derived_hs[..hlen]);
+        let (mut master_arr, _) = hkdf_extract_array(suite, &derived_hs[..hlen], &zeros[..hlen]);
+        crate::erase(&mut hs_secret);
+        crate::erase(&mut derived_hs);
+        self.master_secret.clear();
+        self.master_secret.extend_from_slice(&master_arr[..hlen]);
+        crate::erase(&mut master_arr);
         self.rx_certs.clear();
-        self.rx_certs.push(master); // slot 0 temporarily holds master_secret until Certificate replaces rx_certs!
         self.suite = Some(suite);
         self.stage = TlsClientStage::AwaitEncryptedExtensions;
         Ok(())
@@ -917,8 +1204,6 @@ impl QuicTlsClient {
     }
 
     fn handle_certificate(&mut self, body: &[u8]) -> Result<(), QuicCryptoError> {
-        // Stashed master_secret is at rx_certs[0]
-        let master = self.rx_certs.drain(..).next().unwrap_or_default();
         if body.len() < 4 {
             return Err(QuicCryptoError::TlsHandshake("short Certificate"));
         }
@@ -950,9 +1235,6 @@ impl QuicTlsClient {
         verify_quic_server_cert(&self.host, self.seconds, &refs)
             .map_err(QuicCryptoError::TlsHandshake)?;
         self.rx_certs = chain;
-        // Put master back in slot 0 after leaf? No — keep leaf in rx_certs[0], master in rx_certs[1] temporarily?
-        // Cleanly: push master at the end and pop in handle_server_finished!
-        self.rx_certs.push(master);
         Ok(())
     }
 
@@ -967,12 +1249,12 @@ impl QuicTlsClient {
         let leaf = self.rx_certs.first().ok_or(QuicCryptoError::TlsHandshake("missing leaf"))?;
 
         let thash = self.transcript.finish_with(suite);
-        let mut signed = Vec::with_capacity(64 + 34 + thash.len());
-        signed.extend_from_slice(&[0x20u8; 64]);
-        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-        signed.extend_from_slice(&thash);
+        let mut signed = [0x20u8; 64 + 34 + 48];
+        let signed_len = 64 + 34 + thash.len();
+        signed[64..98].copy_from_slice(b"TLS 1.3, server CertificateVerify\0");
+        signed[98..signed_len].copy_from_slice(&thash);
 
-        verify_quic_cert_verify(leaf, scheme, &signed, sig)
+        verify_quic_cert_verify(leaf, scheme, &signed[..signed_len], sig)
             .map_err(QuicCryptoError::TlsHandshake)?;
         self.transcript.update(full_msg);
         Ok(())
@@ -981,30 +1263,41 @@ impl QuicTlsClient {
     fn handle_server_finished(&mut self, body: &[u8], full_msg: &[u8]) -> Result<(), QuicCryptoError> {
         let suite = self.suite.ok_or(QuicCryptoError::TlsHandshake("no suite"))?;
         let hlen = suite.hash_len();
-        let master = self.rx_certs.pop().ok_or(QuicCryptoError::TlsHandshake("missing master"))?;
-        let fin_key = hkdf_expand_label(suite, &self.s_hs_secret, b"finished", b"", hlen);
+        if self.master_secret.len() != hlen {
+            return Err(QuicCryptoError::TlsHandshake("missing master"));
+        }
+        let mut fin_key = [0u8; 48];
+        hkdf_expand_label_into(suite, &self.s_hs_secret, b"finished", b"", &mut fin_key[..hlen]);
         let thash = self.transcript.finish_with(suite);
-        let expected = hmac_sign(suite, &fin_key, &thash);
-        if !ct_eq(body, &expected) {
+        let (expected, elen) = hmac_sign_array(suite, &fin_key[..hlen], &thash);
+        crate::erase(&mut fin_key);
+        if !ct_eq(body, &expected[..elen]) {
             return Err(QuicCryptoError::TlsHandshake("server Finished verify_data mismatch"));
         }
 
         self.transcript.update(full_msg);
         let h_ch_sf = self.transcript.finish_with(suite);
-        let c_ap = hkdf_expand_label(suite, &master, b"c ap traffic", &h_ch_sf, hlen);
-        let s_ap = hkdf_expand_label(suite, &master, b"s ap traffic", &h_ch_sf, hlen);
+        let mut c_ap = [0u8; 48];
+        let mut s_ap = [0u8; 48];
+        hkdf_expand_label_into(suite, &self.master_secret, b"c ap traffic", &h_ch_sf, &mut c_ap[..hlen]);
+        hkdf_expand_label_into(suite, &self.master_secret, b"s ap traffic", &h_ch_sf, &mut s_ap[..hlen]);
         self.app_keys = Some(QuicKeyPair {
-            client: QuicTrafficKeys::from_secret(suite, &c_ap),
-            server: QuicTrafficKeys::from_secret(suite, &s_ap),
+            client: QuicTrafficKeys::from_secret(suite, &c_ap[..hlen]),
+            server: QuicTrafficKeys::from_secret(suite, &s_ap[..hlen]),
         });
+        crate::erase(&mut c_ap);
+        crate::erase(&mut s_ap);
+        crate::erase(&mut self.master_secret);
+        self.master_secret.clear();
 
-        let c_fin_key = hkdf_expand_label(suite, &self.c_hs_secret, b"finished", b"", hlen);
-        let c_verify = hmac_sign(suite, &c_fin_key, &h_ch_sf);
-        let mut fin_msg = Vec::with_capacity(4 + c_verify.len());
-        fin_msg.push(20);
-        fin_msg.extend_from_slice(&(c_verify.len() as u32).to_be_bytes()[1..4]);
-        fin_msg.extend_from_slice(&c_verify);
-        self.tx_handshake_crypto.extend_from_slice(&fin_msg);
+        let mut c_fin_key = [0u8; 48];
+        hkdf_expand_label_into(suite, &self.c_hs_secret, b"finished", b"", &mut c_fin_key[..hlen]);
+        let (c_verify, clen) = hmac_sign_array(suite, &c_fin_key[..hlen], &h_ch_sf);
+        crate::erase(&mut c_fin_key);
+        self.tx_handshake_crypto.reserve(4 + clen);
+        self.tx_handshake_crypto.push(20);
+        self.tx_handshake_crypto.extend_from_slice(&(clen as u32).to_be_bytes()[1..4]);
+        self.tx_handshake_crypto.extend_from_slice(&c_verify[..clen]);
         Ok(())
     }
 }
@@ -1022,38 +1315,84 @@ fn push_ext(out: &mut Vec<u8>, id: u16, data: &[u8]) {
 #[derive(Default)]
 struct StreamReassembler {
     next_off: u64,
+    buffered_bytes: usize,
     frags: BTreeMap<u64, Vec<u8>>,
 }
 
 impl StreamReassembler {
-    fn push(&mut self, mut off: u64, mut data: &[u8]) -> Vec<u8> {
+    fn push_with<F>(
+        &mut self,
+        mut off: u64,
+        mut data: &[u8],
+        max_ooo_bytes: usize,
+        mut on_ready: F,
+    ) -> Result<bool, QuicCryptoError>
+    where
+        F: FnMut(&[u8], bool) -> Result<(), QuicCryptoError>,
+    {
         if off < self.next_off {
             let skip = (self.next_off - off) as usize;
             if skip >= data.len() {
-                return Vec::new();
+                return Ok(false);
             }
             data = &data[skip..];
             off = self.next_off;
         }
+        if off == self.next_off && self.frags.is_empty() {
+            if data.is_empty() {
+                return Ok(false);
+            }
+            self.next_off = self
+                .next_off
+                .checked_add(data.len() as u64)
+                .ok_or(QuicCryptoError::Protocol("stream offset overflow"))?;
+            on_ready(data, true)?;
+            return Ok(true);
+        }
         if !data.is_empty() {
-            let entry = self.frags.entry(off).or_default();
-            if data.len() > entry.len() {
-                *entry = data.to_vec();
+            match self.frags.get_mut(&off) {
+                Some(entry) => {
+                    if data.len() > entry.len() {
+                        let delta = data.len() - entry.len();
+                        if self.buffered_bytes.saturating_add(delta) > max_ooo_bytes {
+                            return Err(QuicCryptoError::Protocol("reassembler buffer limit exceeded"));
+                        }
+                        entry.clear();
+                        entry.extend_from_slice(data);
+                        self.buffered_bytes += delta;
+                    }
+                }
+                None => {
+                    if self.frags.len() >= MAX_OOO_FRAGS
+                        || self.buffered_bytes.saturating_add(data.len()) > max_ooo_bytes
+                    {
+                        return Err(QuicCryptoError::Protocol("reassembler buffer limit exceeded"));
+                    }
+                    self.buffered_bytes += data.len();
+                    self.frags.insert(off, data.to_vec());
+                }
             }
         }
-        let mut ready = Vec::new();
+        let mut delivered = false;
         while let Some((&k, _)) = self.frags.iter().next() {
             if k > self.next_off {
                 break;
             }
             let seg = self.frags.remove(&k).unwrap();
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(seg.len());
             let skip = (self.next_off - k) as usize;
             if skip < seg.len() {
-                ready.extend_from_slice(&seg[skip..]);
-                self.next_off += (seg.len() - skip) as u64;
+                let ready = &seg[skip..];
+                self.next_off = self
+                    .next_off
+                    .checked_add(ready.len() as u64)
+                    .ok_or(QuicCryptoError::Protocol("stream offset overflow"))?;
+                let no_more = self.frags.is_empty();
+                on_ready(ready, no_more)?;
+                delivered = true;
             }
         }
-        ready
+        Ok(delivered)
     }
 }
 
@@ -1081,6 +1420,8 @@ pub struct QuicSession {
     stream_rx: BTreeMap<u64, (StreamReassembler, bool)>,
     pending_path_responses: Vec<[u8; 8]>,
     pending_tx_dgrams: VecDeque<Vec<u8>>,
+    rx_scratch: Vec<u8>,
+    tx_frame_scratch: Vec<u8>,
     pub closed_error: Option<alloc::string::String>,
 }
 
@@ -1111,6 +1452,8 @@ impl QuicSession {
             stream_rx: BTreeMap::new(),
             pending_path_responses: Vec::new(),
             pending_tx_dgrams: VecDeque::new(),
+            rx_scratch: Vec::with_capacity(QUIC_MAX_DGRAM),
+            tx_frame_scratch: Vec::new(),
             closed_error: None,
         };
         sess.flush_tx()?;
@@ -1154,90 +1497,77 @@ impl QuicSession {
         out
     }
 
+    fn decrypt_one_packet(&mut self, level: EncLevel, slice: &[u8], scratch: &mut Vec<u8>) -> Result<Option<(u64, usize)>, QuicCryptoError> {
+        let keys = match level {
+            EncLevel::Initial => Some(&self.initial_keys.server),
+            EncLevel::Handshake => self.tls.handshake_keys.as_ref().map(|k| &k.server),
+            EncLevel::Application => self.tls.app_keys.as_ref().map(|k| &k.server),
+        };
+        let Some(keys) = keys else {
+            return Ok(None);
+        };
+        let (pn_offset, pkt_end, scid_opt) = parse_packet_bounds(slice, self.scid.len())?;
+        let largest = self.spaces[level as usize].largest_rx_pn.unwrap_or(0);
+        let pn = decrypt_unmasked_into(slice, pn_offset, pkt_end, largest, keys, scratch)?;
+        if let Some(scid) = scid_opt {
+            if self.peer_scid.is_empty() && !scid.is_empty() {
+                self.peer_scid = scid.to_vec();
+                self.tls.set_expected_server_scid(self.peer_scid.clone());
+            }
+        }
+        let space = &mut self.spaces[level as usize];
+        space.largest_rx_pn = Some(space.largest_rx_pn.map_or(pn, |l| l.max(pn)));
+        space.ack_pending = true;
+        Ok(Some((pn, pkt_end)))
+    }
+
     /// Unprotects and processes an incoming UDP datagram (supporting coalesced packets).
     pub fn offer_datagram(&mut self, mut dgram: &[u8]) -> Result<(), QuicCryptoError> {
-        let mut deferred: Vec<Vec<u8>> = Vec::new();
-        while !dgram.is_empty() {
-            let first = dgram[0];
-            if (first & 0x40) == 0 {
-                break;
-            }
-            let level = if (first & 0x80) != 0 {
-                match (first >> 4) & 0x03 {
-                    0 => EncLevel::Initial,
-                    2 => EncLevel::Handshake,
-                    _ => return Err(QuicCryptoError::InvalidPacket),
+        let mut deferred: Vec<&[u8]> = Vec::new();
+        let mut scratch = core::mem::take(&mut self.rx_scratch);
+        let res = (|| -> Result<(), QuicCryptoError> {
+            while !dgram.is_empty() {
+                let first = dgram[0];
+                if (first & 0x40) == 0 {
+                    break;
                 }
-            } else {
-                EncLevel::Application
-            };
-
-            let keys = match level {
-                EncLevel::Initial => Some(self.initial_keys.server.clone()),
-                EncLevel::Handshake => self.tls.handshake_keys.as_ref().map(|k| k.server.clone()),
-                EncLevel::Application => self.tls.app_keys.as_ref().map(|k| k.server.clone()),
-            };
-            let Some(keys) = keys else {
-                // Coalesced higher-level packet arrived in the same datagram before keys were derived.
-                deferred.push(dgram.to_vec());
-                break;
-            };
-            let largest = self.spaces[level as usize].largest_rx_pn.unwrap_or(0);
-            let (hdr, pn, plaintext, used) =
-                open_packet(dgram, self.scid.len(), largest, &keys)?;
-            if let PacketHeader::Long { scid, .. } = &hdr {
-                if self.peer_scid.is_empty() && !scid.is_empty() {
-                    self.peer_scid = scid.clone();
-                    self.tls.set_expected_server_scid(scid.clone());
-                }
-            }
-            let space = &mut self.spaces[level as usize];
-            space.largest_rx_pn = Some(space.largest_rx_pn.map_or(pn, |l| l.max(pn)));
-            space.ack_pending = true;
-            dgram = &dgram[used..];
-
-            self.process_frames(level, &plaintext)?;
-        }
-
-        for tail in deferred {
-            if !tail.is_empty() {
-                let first = tail[0];
                 let level = if (first & 0x80) != 0 {
-                    if ((first >> 4) & 0x03) == 2 { EncLevel::Handshake } else { continue }
+                    match (first >> 4) & 0x03 {
+                        0 => EncLevel::Initial,
+                        2 => EncLevel::Handshake,
+                        _ => return Err(QuicCryptoError::InvalidPacket),
+                    }
                 } else {
                     EncLevel::Application
                 };
-                if let Some(keys) = match level {
-                    EncLevel::Handshake => self.tls.handshake_keys.as_ref().map(|k| k.server.clone()),
-                    EncLevel::Application => self.tls.app_keys.as_ref().map(|k| k.server.clone()),
-                    EncLevel::Initial => None,
-                } {
-                    let mut slice = tail.as_slice();
-                    while !slice.is_empty() && (slice[0] & 0x40) != 0 {
-                        let lvl = if (slice[0] & 0x80) != 0 {
-                            if ((slice[0] >> 4) & 0x03) == 2 { EncLevel::Handshake } else { break }
-                        } else {
-                            EncLevel::Application
-                        };
-                        let k = match lvl {
-                            EncLevel::Handshake => self.tls.handshake_keys.as_ref().map(|p| &p.server),
-                            EncLevel::Application => self.tls.app_keys.as_ref().map(|p| &p.server),
-                            EncLevel::Initial => None,
-                        };
-                        let Some(k) = k else { break };
-                        let largest = self.spaces[lvl as usize].largest_rx_pn.unwrap_or(0);
-                        let (_hdr, pn, plaintext, used) = open_packet(slice, self.scid.len(), largest, k)?;
-                        let space = &mut self.spaces[lvl as usize];
-                        space.largest_rx_pn = Some(space.largest_rx_pn.map_or(pn, |l| l.max(pn)));
-                        space.ack_pending = true;
-                        slice = &slice[used..];
-                        self.process_frames(lvl, &plaintext)?;
-                    }
-                    let _ = keys;
+
+                let Some((_pn, used)) = self.decrypt_one_packet(level, dgram, &mut scratch)? else {
+                    // Coalesced higher-level packet arrived in the same datagram before keys were derived.
+                    deferred.push(dgram);
+                    break;
+                };
+                dgram = &dgram[used..];
+                self.process_frames(level, &scratch)?;
+            }
+
+            for mut slice in deferred {
+                while !slice.is_empty() && (slice[0] & 0x40) != 0 {
+                    let lvl = if (slice[0] & 0x80) != 0 {
+                        if ((slice[0] >> 4) & 0x03) == 2 { EncLevel::Handshake } else { break }
+                    } else {
+                        EncLevel::Application
+                    };
+                    let Some((_pn, used)) = self.decrypt_one_packet(lvl, slice, &mut scratch)? else {
+                        break;
+                    };
+                    slice = &slice[used..];
+                    self.process_frames(lvl, &scratch)?;
                 }
             }
-        }
-
+            Ok(())
+        })();
+        self.rx_scratch = scratch;
+        res?;
         self.flush_tx()?;
         Ok(())
     }
@@ -1254,10 +1584,10 @@ impl QuicSession {
                         EncLevel::Handshake => 1,
                         EncLevel::Application => return Err(QuicCryptoError::Protocol("CRYPTO in 1-RTT")),
                     };
-                    let ready = self.crypto_rx[idx].push(offset, &bytes);
-                    if !ready.is_empty() {
-                        self.tls.feed_crypto(level, &ready)?;
-                    }
+                    let tls = &mut self.tls;
+                    self.crypto_rx[idx].push_with(offset, &bytes, MAX_CRYPTO_OOO_BYTES, |chunk, _| {
+                        tls.feed_crypto(level, chunk)
+                    })?;
                 }
                 QuicFrame::Stream { stream_id, offset, fin, data: bytes } => {
                     if level != EncLevel::Application {
@@ -1267,11 +1597,20 @@ impl QuicSession {
                     if fin {
                         *fin_seen = true;
                     }
-                    let ready = re.push(offset, &bytes);
-                    if !ready.is_empty() || *fin_seen {
-                        let send_fin = *fin_seen && re.frags.is_empty();
+                    let is_fin = *fin_seen;
+                    let mut fin_delivered = false;
+                    let h3 = &mut self.h3;
+                    re.push_with(offset, &bytes, MAX_STREAM_OOO_BYTES, |chunk, drained| {
+                        let send_fin = is_fin && drained;
+                        if send_fin {
+                            fin_delivered = true;
+                        }
+                        h3.receive_stream(stream_id, chunk, send_fin)
+                            .map_err(|_| QuicCryptoError::Protocol("H3 stream error"))
+                    })?;
+                    if is_fin && !fin_delivered && re.frags.is_empty() {
                         self.h3
-                            .receive_stream(stream_id, &ready, send_fin)
+                            .receive_stream(stream_id, &[], true)
                             .map_err(|_| QuicCryptoError::Protocol("H3 stream error"))?;
                     }
                 }
@@ -1364,8 +1703,9 @@ impl QuicSession {
             }
         }
 
-        // 3. 1-RTT Application STREAM / ACK / PATH_RESPONSE
-        if let Some(app_client_key) = self.tls.app_keys.as_ref().map(|k| k.client.clone()) {
+        // 3. 1-RTT Application STREAM / ACK / PATH_RESPONSE (borrows keys without cloning)
+        if let Some(app_pair) = &self.tls.app_keys {
+            let app_client_key = &app_pair.client;
             let mut frames = Vec::new();
             while let Some(f) = self.h3.poll_send() {
                 frames.push(f);
@@ -1373,7 +1713,7 @@ impl QuicSession {
             let mut path_resps = core::mem::take(&mut self.pending_path_responses);
             let need_ack = self.spaces[2].ack_pending;
             if !frames.is_empty() || !path_resps.is_empty() || need_ack {
-                let mut pt = Vec::new();
+                let mut pt = Vec::with_capacity(QUIC_MAX_DGRAM);
                 if let Some(largest) = self.spaces[2].largest_rx_pn.filter(|_| need_ack) {
                     QuicFrame::Ack { largest_acked: largest, ack_delay: 0, first_ack_range: 0, ranges: Vec::new() }
                         .encode(&mut pt)
@@ -1385,30 +1725,52 @@ impl QuicSession {
                         .encode(&mut pt)
                         .map_err(|_| QuicCryptoError::EncryptFailed)?;
                 }
+                let fbytes = &mut self.tx_frame_scratch;
                 for frame in frames.drain(..) {
-                    let mut fbytes = Vec::new();
-                    frame.encode(&mut fbytes).map_err(|_| QuicCryptoError::EncryptFailed)?;
+                    fbytes.clear();
+                    frame.encode(fbytes).map_err(|_| QuicCryptoError::EncryptFailed)?;
                     if !pt.is_empty() && pt.len() + fbytes.len() > QUIC_MAX_DGRAM - 48 {
-                        self.seal_app_packet(&pt, &app_client_key)?;
+                        Self::seal_app_packet_fields(
+                            &mut self.spaces[2],
+                            &self.dcid,
+                            &self.peer_scid,
+                            &mut self.pending_tx_dgrams,
+                            &pt,
+                            app_client_key,
+                        )?;
                         pt.clear();
                     }
-                    pt.extend_from_slice(&fbytes);
+                    pt.extend_from_slice(fbytes);
                 }
                 if !pt.is_empty() {
-                    self.seal_app_packet(&pt, &app_client_key)?;
+                    Self::seal_app_packet_fields(
+                        &mut self.spaces[2],
+                        &self.dcid,
+                        &self.peer_scid,
+                        &mut self.pending_tx_dgrams,
+                        &pt,
+                        app_client_key,
+                    )?;
                 }
             }
         }
         Ok(())
     }
 
-    fn seal_app_packet(&mut self, pt: &[u8], key: &QuicTrafficKeys) -> Result<(), QuicCryptoError> {
-        let pn = self.spaces[2].next_tx_pn;
-        self.spaces[2].next_tx_pn += 1;
-        let target_dcid = if self.peer_scid.is_empty() { self.dcid.clone() } else { self.peer_scid.clone() };
+    fn seal_app_packet_fields(
+        space: &mut PnSpaceState,
+        dcid: &[u8],
+        peer_scid: &[u8],
+        pending_tx_dgrams: &mut VecDeque<Vec<u8>>,
+        pt: &[u8],
+        key: &QuicTrafficKeys,
+    ) -> Result<(), QuicCryptoError> {
+        let pn = space.next_tx_pn;
+        space.next_tx_pn += 1;
+        let target_dcid = if peer_scid.is_empty() { dcid.to_vec() } else { peer_scid.to_vec() };
         let hdr = PacketHeader::Short { spin: false, key_phase: false, dcid: target_dcid };
         let pkt = seal_packet(&hdr, pn, 2, pt, key, 0)?;
-        self.pending_tx_dgrams.push_back(pkt);
+        pending_tx_dgrams.push_back(pkt);
         Ok(())
     }
 }
