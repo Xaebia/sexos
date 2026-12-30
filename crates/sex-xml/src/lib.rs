@@ -274,9 +274,6 @@ pub fn collapse(s: &str) -> String {
     out
 }
 
-/// HTML's elements without content. `link` and `meta` only with attributes: RSS has a
-/// `<link>` holding text.
-const VOID: &[&str] = &["br", "img", "hr", "input", "area", "base", "col", "embed", "wbr"];
 
 /// The deepest the tree goes. Deeper elements are still read, but their contents land in
 /// the element at this depth, so walking or dropping a tree never recurses further than
@@ -454,9 +451,10 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'<' {
-            let end = memchr(b'<', &b[i..]).map_or(b.len(), |n| i + n);
+            let (rel, saw_amp) = scan_lt_or_amp(&b[i..]);
+            let end = i + rel;
             let slice = &text[i..end];
-            if slice.contains('&') {
+            if saw_amp {
                 push_text(&mut stack, &decode(slice));
             } else {
                 push_text(&mut stack, slice);
@@ -466,13 +464,13 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
         }
         let rest = &text[i..];
         if rest.starts_with("<!--") {
-            i = rest[4..].find("-->").map_or(b.len(), |n| i + 4 + n + 3);
+            i = find_bytes3(&b[i + 4..], *b"-->").map_or(b.len(), |n| i + 4 + n + 3);
         } else if rest.starts_with("<![CDATA[") {
-            let end = rest[9..].find("]]>").map_or(rest.len(), |n| 9 + n);
+            let end = find_bytes3(&b[i + 9..], *b"]]>").map_or(rest.len(), |n| 9 + n);
             push_text(&mut stack, &rest[9..end]);
             i += end.saturating_add(3).min(rest.len());
         } else if rest.starts_with("<?") {
-            i = rest[2..].find("?>").map_or(b.len(), |n| i + 2 + n + 2);
+            i = find_bytes2(&b[i + 2..], *b"?>").map_or(b.len(), |n| i + 2 + n + 2);
         } else if rest.starts_with("<!") {
             // A doctype, perhaps with an internal subset in brackets. Custom entities are
             // never expanded, so DTD billion-laughs payloads cannot amplify. Track quotes
@@ -491,13 +489,11 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
                     continue;
                 }
                 if rb[j..].starts_with(b"<!--") {
-                    j = rb[j + 4..].windows(3).position(|w| w == b"-->")
-                        .map_or(rb.len(), |n| j + 4 + n + 3);
+                    j = find_bytes3(&rb[j + 4..], *b"-->").map_or(rb.len(), |n| j + 4 + n + 3);
                     continue;
                 }
                 if rb[j..].starts_with(b"<?") {
-                    j = rb[j + 2..].windows(2).position(|w| w == b"?>")
-                        .map_or(rb.len(), |n| j + 2 + n + 2);
+                    j = find_bytes2(&rb[j + 2..], *b"?>").map_or(rb.len(), |n| j + 2 + n + 2);
                     continue;
                 }
                 match rb[j] {
@@ -558,8 +554,12 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
                     if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
                         let q = b[j];
                         let v0 = j + 1;
-                        let v1 = memchr(q, &b[v0..]).map_or(b.len(), |n| v0 + n);
-                        if store { value = decode(&text[v0..v1]); }
+                        let (rel, saw_amp) = scan_byte_or_amp(&b[v0..], q);
+                        let v1 = v0 + rel;
+                        if store {
+                            let raw = &text[v0..v1];
+                            value = if saw_amp { decode(raw) } else { String::from(raw) };
+                        }
                         j = (v1 + 1).min(b.len());
                     } else {
                         let v0 = j;
@@ -570,7 +570,7 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
                 if !key.is_empty() {
                     empty = false;
                     has_attrs = true;
-                    if store { attrs.push((String::from(key), value)); }
+                    if store { if attrs.is_empty() { attrs.reserve(4); } attrs.push((String::from(key), value)); }
                 } else if j < b.len() {
                     // Skip the stray character whole: stepping one byte could land inside
                     // a UTF-8 sequence and the next slice would panic (issue #261).
@@ -580,15 +580,14 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
                 }
             }
             i = j.min(b.len());
-            let void = VOID.iter().any(|v| v.eq_ignore_ascii_case(lower))
-                || (has_attrs && (lower.eq_ignore_ascii_case("link") || lower.eq_ignore_ascii_case("meta")));
+            let void = is_void_tag(lower, has_attrs);
             if empty || void {
                 if keep_node {
                     nodes += 1;
                     let node = Node { name: String::from(name), attrs, children: Vec::new() };
                     stack.last_mut().unwrap().children.push(Child::Element(node));
                 }
-            } else if lower.eq_ignore_ascii_case("script") || lower.eq_ignore_ascii_case("style") {
+            } else if is_raw_tag(lower) {
                 // Raw text up to the end tag, kept so a caller may look but never parsed.
                 let end = find_raw_end_tag(&text[i..], name).map_or(b.len(), |n| i + n);
                 if keep_node {
@@ -621,7 +620,152 @@ pub fn parse_with_limits(text: &str, limits: Limits) -> Node {
     stack.pop().unwrap()
 }
 
-fn memchr(c: u8, b: &[u8]) -> Option<usize> { b.iter().position(|x| *x == c) }
+/// Borrow-free 8-lane SWAR byte equality mask (exact for all `0x00..=0xFF`).
+#[inline(always)]
+fn swar_eq(word: u64, splat: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let x = word ^ splat;
+    !(((x & LO7).wrapping_add(LO7)) | x | LO7)
+}
+
+#[inline(always)]
+fn load_u64_le(bytes: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap())
+}
+
+/// 32-byte-unrolled borrow-free SWAR single-byte search.
+#[inline]
+fn memchr(c: u8, b: &[u8]) -> Option<usize> {
+    let splat = u64::from_ne_bytes([c; 8]);
+    let mut i = 0usize;
+    while i + 32 <= b.len() {
+        let m0 = swar_eq(load_u64_le(b, i), splat);
+        let m1 = swar_eq(load_u64_le(b, i + 8), splat);
+        let m2 = swar_eq(load_u64_le(b, i + 16), splat);
+        let m3 = swar_eq(load_u64_le(b, i + 24), splat);
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 { return Some(i + (m0.trailing_zeros() >> 3) as usize); }
+            if m1 != 0 { return Some(i + 8 + (m1.trailing_zeros() >> 3) as usize); }
+            if m2 != 0 { return Some(i + 16 + (m2.trailing_zeros() >> 3) as usize); }
+            return Some(i + 24 + (m3.trailing_zeros() >> 3) as usize);
+        }
+        i += 32;
+    }
+    while i + 8 <= b.len() {
+        let m = swar_eq(load_u64_le(b, i), splat);
+        if m != 0 { return Some(i + (m.trailing_zeros() >> 3) as usize); }
+        i += 8;
+    }
+    while i < b.len() {
+        if b[i] == c { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+/// Single-pass 32-byte SWAR scan returning `(end_offset, saw_amp)` up to `stop` or `b.len()`.
+#[inline]
+fn scan_byte_or_amp(b: &[u8], stop: u8) -> (usize, bool) {
+    let s_stop = u64::from_ne_bytes([stop; 8]);
+    let s_amp = u64::from_ne_bytes([b'&'; 8]);
+    let mut i = 0usize;
+    let mut saw_amp = false;
+    while i + 32 <= b.len() {
+        let w0 = load_u64_le(b, i);
+        let w1 = load_u64_le(b, i + 8);
+        let w2 = load_u64_le(b, i + 16);
+        let w3 = load_u64_le(b, i + 24);
+        let m0 = swar_eq(w0, s_stop);
+        let m1 = swar_eq(w1, s_stop);
+        let m2 = swar_eq(w2, s_stop);
+        let m3 = swar_eq(w3, s_stop);
+        let stop_any = m0 | m1 | m2 | m3;
+        if stop_any != 0 {
+            let (off, word, ms) = if m0 != 0 { (0, w0, m0) }
+                else if m1 != 0 { (8, w1, m1) }
+                else if m2 != 0 { (16, w2, m2) }
+                else { (24, w3, m3) };
+            let lane = (ms.trailing_zeros() >> 3) as usize;
+            if !saw_amp {
+                let prefix_amp = if off == 0 { 0 }
+                    else if off == 8 { swar_eq(w0, s_amp) }
+                    else if off == 16 { swar_eq(w0, s_amp) | swar_eq(w1, s_amp) }
+                    else { swar_eq(w0, s_amp) | swar_eq(w1, s_amp) | swar_eq(w2, s_amp) };
+                let cur_amp = swar_eq(word, s_amp) & (ms.wrapping_sub(1));
+                saw_amp = (prefix_amp | cur_amp) != 0;
+            }
+            return (i + off + lane, saw_amp);
+        }
+        if !saw_amp {
+            saw_amp = (swar_eq(w0, s_amp) | swar_eq(w1, s_amp) | swar_eq(w2, s_amp) | swar_eq(w3, s_amp)) != 0;
+        }
+        i += 32;
+    }
+    while i + 8 <= b.len() {
+        let w = load_u64_le(b, i);
+        let ms = swar_eq(w, s_stop);
+        if ms != 0 {
+            let lane = (ms.trailing_zeros() >> 3) as usize;
+            if !saw_amp {
+                saw_amp = (swar_eq(w, s_amp) & ms.wrapping_sub(1)) != 0;
+            }
+            return (i + lane, saw_amp);
+        }
+        if !saw_amp { saw_amp = swar_eq(w, s_amp) != 0; }
+        i += 8;
+    }
+    while i < b.len() {
+        let byte = b[i];
+        if byte == stop { return (i, saw_amp); }
+        if byte == b'&' { saw_amp = true; }
+        i += 1;
+    }
+    (b.len(), saw_amp)
+}
+
+#[inline(always)]
+fn scan_lt_or_amp(b: &[u8]) -> (usize, bool) { scan_byte_or_amp(b, b'<') }
+
+#[inline]
+fn find_bytes2(hay: &[u8], needle: [u8; 2]) -> Option<usize> {
+    let mut pos = 0usize;
+    while pos + 2 <= hay.len() {
+        let rel = memchr(needle[0], &hay[pos..hay.len() - 1])?;
+        let at = pos + rel;
+        if hay[at + 1] == needle[1] { return Some(at); }
+        pos = at + 1;
+    }
+    None
+}
+
+#[inline]
+fn find_bytes3(hay: &[u8], needle: [u8; 3]) -> Option<usize> {
+    let mut pos = 0usize;
+    while pos + 3 <= hay.len() {
+        let rel = memchr(needle[0], &hay[pos..hay.len() - 2])?;
+        let at = pos + rel;
+        if hay[at + 1] == needle[1] && hay[at + 2] == needle[2] { return Some(at); }
+        pos = at + 1;
+    }
+    None
+}
+
+#[inline]
+fn is_void_tag(lower: &str, has_attrs: bool) -> bool {
+    match lower.len() {
+        2 => lower.eq_ignore_ascii_case("br") || lower.eq_ignore_ascii_case("hr"),
+        3 => lower.eq_ignore_ascii_case("img") || lower.eq_ignore_ascii_case("col") || lower.eq_ignore_ascii_case("wbr"),
+        4 => lower.eq_ignore_ascii_case("area") || lower.eq_ignore_ascii_case("base")
+            || (has_attrs && (lower.eq_ignore_ascii_case("link") || lower.eq_ignore_ascii_case("meta"))),
+        5 => lower.eq_ignore_ascii_case("input") || lower.eq_ignore_ascii_case("embed"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_raw_tag(lower: &str) -> bool {
+    matches!(lower.len(), 5 | 6) && (lower.eq_ignore_ascii_case("script") || lower.eq_ignore_ascii_case("style"))
+}
 fn find_raw_end_tag(hay: &str, name: &str) -> Option<usize> {
     let h = hay.as_bytes();
     let n = name.as_bytes();
@@ -648,23 +792,42 @@ fn find_raw_end_tag(hay: &str, name: &str) -> Option<usize> {
 }
 
 /// Entities replaced by their characters; an unknown one stays as written.
+/// Finds the first entity delimiter (`;`, `&`, `<`, or any Unicode whitespace) inside `s`.
+#[inline]
+fn entity_delim(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if matches!(b, b';' | b'&' | b'<' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0b' | b'\x0c') {
+                return Some(i);
+            }
+            i += 1;
+        } else {
+            return s[i..].find(|c: char| c == ';' || c == '&' || c.is_whitespace() || c == '<').map(|n| i + n);
+        }
+    }
+    None
+}
+
 pub fn decode(s: &str) -> String {
-    if !s.contains('&') { return String::from(s); }
+    let Some(first) = memchr(b'&', s.as_bytes()) else { return String::from(s) };
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
-    while let Some(at) = rest.find('&') {
+    let mut next = Some(first);
+    while let Some(at) = next {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let end = rest[1..].find(|c: char| c == ';' || c == '&' || c.is_whitespace() || c == '<').map(|n| n + 1);
+        let end = entity_delim(&rest[1..]).map(|n| n + 1);
         match end.filter(|e| rest.as_bytes().get(*e) == Some(&b';')) {
-            Some(e) => {
-                match entity(&rest[1..e]) {
-                    Some(c) => { out.push(c); rest = &rest[e + 1..]; }
-                    None => { out.push('&'); rest = &rest[1..]; }
-                }
-            }
+            Some(e) => match entity(&rest[1..e]) {
+                Some(c) => { out.push(c); rest = &rest[e + 1..]; }
+                None => { out.push('&'); rest = &rest[1..]; }
+            },
             None => { out.push('&'); rest = &rest[1..]; }
         }
+        next = memchr(b'&', rest.as_bytes());
     }
     out.push_str(rest);
     out
@@ -678,19 +841,38 @@ fn entity(name: &str) -> Option<char> {
         };
         return Some(char::from_u32(v).filter(|c| *c != '\0').unwrap_or('\u{FFFD}'));
     }
-    Some(match name {
-        "amp" => '&', "lt" => '<', "gt" => '>', "quot" => '"', "apos" => '\'',
-        "nbsp" => '\u{A0}', "shy" => '\u{AD}', "copy" => '\u{A9}', "reg" => '\u{AE}', "trade" => '\u{2122}',
-        "mdash" => '\u{2014}', "ndash" => '\u{2013}', "hellip" => '\u{2026}', "bull" => '\u{2022}', "middot" => '\u{B7}',
-        "lsquo" => '\u{2018}', "rsquo" => '\u{2019}', "ldquo" => '\u{201C}', "rdquo" => '\u{201D}', "sbquo" => '\u{201A}', "bdquo" => '\u{201E}',
-        "laquo" => '\u{AB}', "raquo" => '\u{BB}', "lsaquo" => '\u{2039}', "rsaquo" => '\u{203A}',
-        "deg" => '\u{B0}', "times" => '\u{D7}', "divide" => '\u{F7}', "minus" => '\u{2212}', "plusmn" => '\u{B1}',
-        "euro" => '\u{20AC}', "pound" => '\u{A3}', "yen" => '\u{A5}', "cent" => '\u{A2}', "sect" => '\u{A7}', "para" => '\u{B6}',
-        "eacute" => '\u{E9}', "egrave" => '\u{E8}', "ecirc" => '\u{EA}', "euml" => '\u{EB}', "aacute" => '\u{E1}', "agrave" => '\u{E0}',
-        "acirc" => '\u{E2}', "auml" => '\u{E4}', "aring" => '\u{E5}', "ccedil" => '\u{E7}', "iacute" => '\u{ED}', "iuml" => '\u{EF}',
-        "oacute" => '\u{F3}', "ocirc" => '\u{F4}', "ouml" => '\u{F6}', "uacute" => '\u{FA}', "uuml" => '\u{FC}', "ntilde" => '\u{F1}',
-        "szlig" => '\u{DF}', "Auml" => '\u{C4}', "Ouml" => '\u{D6}', "Uuml" => '\u{DC}', "Eacute" => '\u{C9}', "thinsp" => '\u{2009}',
-        "ensp" => '\u{2002}', "emsp" => '\u{2003}', "zwnj" => '\u{200C}', "zwj" => '\u{200D}',
+    let b = name.as_bytes();
+    Some(match b.len() {
+        2 => match b {
+            b"lt" => '<', b"gt" => '>', _ => return None,
+        },
+        3 => match b {
+            b"amp" => '&', b"shy" => '\u{AD}', b"reg" => '\u{AE}', b"deg" => '\u{B0}',
+            b"yen" => '\u{A5}', b"zwj" => '\u{200D}', _ => return None,
+        },
+        4 => match b {
+            b"quot" => '"', b"apos" => '\'', b"nbsp" => '\u{A0}', b"copy" => '\u{A9}',
+            b"bull" => '\u{2022}', b"euro" => '\u{20AC}', b"cent" => '\u{A2}', b"sect" => '\u{A7}',
+            b"para" => '\u{B6}', b"euml" => '\u{EB}', b"auml" => '\u{E4}', b"iuml" => '\u{EF}',
+            b"ouml" => '\u{F6}', b"uuml" => '\u{FC}', b"Auml" => '\u{C4}', b"Ouml" => '\u{D6}',
+            b"Uuml" => '\u{DC}', b"ensp" => '\u{2002}', b"emsp" => '\u{2003}', b"zwnj" => '\u{200C}',
+            _ => return None,
+        },
+        5 => match b {
+            b"trade" => '\u{2122}', b"mdash" => '\u{2014}', b"ndash" => '\u{2013}',
+            b"lsquo" => '\u{2018}', b"rsquo" => '\u{2019}', b"ldquo" => '\u{201C}', b"rdquo" => '\u{201D}',
+            b"sbquo" => '\u{201A}', b"bdquo" => '\u{201E}', b"laquo" => '\u{AB}', b"raquo" => '\u{BB}',
+            b"times" => '\u{D7}', b"minus" => '\u{2212}', b"pound" => '\u{A3}',
+            b"ecirc" => '\u{EA}', b"acirc" => '\u{E2}', b"aring" => '\u{E5}', b"ocirc" => '\u{F4}',
+            b"szlig" => '\u{DF}', _ => return None,
+        },
+        6 => match b {
+            b"hellip" => '\u{2026}', b"middot" => '\u{B7}', b"lsaquo" => '\u{2039}', b"rsaquo" => '\u{203A}',
+            b"divide" => '\u{F7}', b"plusmn" => '\u{B1}', b"eacute" => '\u{E9}', b"egrave" => '\u{E8}',
+            b"aacute" => '\u{E1}', b"agrave" => '\u{E0}', b"ccedil" => '\u{E7}', b"iacute" => '\u{ED}',
+            b"oacute" => '\u{F3}', b"uacute" => '\u{FA}', b"ntilde" => '\u{F1}', b"Eacute" => '\u{C9}',
+            b"thinsp" => '\u{2009}', _ => return None,
+        },
         _ => return None,
     })
 }
@@ -841,6 +1023,33 @@ mod tests {
         let messy = "<a =\"\"\"é ='x'ü \"ä\" b=ö/>текст<p 日本=\"語\" \"\"\"€>x</p>";
         for (n, _) in messy.char_indices() { let _ = parse(&messy[..n]); }
         let _ = parse(messy);
+    }
+
+    #[test]
+    fn swar_memchr_and_scan_or_amp_match_scalar() {
+        let mut all: Vec<u8> = (0u8..=255).collect();
+        for b in 0u8..=255 { all.push(b); all.push(b ^ 1); }
+        for b in 0u8..=255 {
+            assert_eq!(memchr(b, &all), all.iter().position(|&x| x == b), "memchr {b:#x}");
+        }
+        for pad in 0..48usize {
+            for amp_pos in [None, Some(0usize), Some(pad), Some(pad + 7), Some(pad + 31)] {
+                let mut buf = alloc::vec![b'a'; pad + 40];
+                let stop_at = pad + 33;
+                buf[stop_at] = b'<';
+                let mut expected_amp = false;
+                if let Some(ap) = amp_pos {
+                    buf[ap] = b'&';
+                    expected_amp = ap < stop_at;
+                }
+                assert_eq!(scan_lt_or_amp(&buf), (stop_at, expected_amp), "pad={pad} amp={amp_pos:?}");
+            }
+        }
+        assert_eq!(find_bytes2(b"abc?>def", *b"?>"), Some(3));
+        assert_eq!(find_bytes3(b"x-->y", *b"-->"), Some(1));
+        assert_eq!(find_bytes3(b"ab]]]]>", *b"]]>"), Some(4));
+        assert_eq!(decode("a&amp;b &unknown; c\u{00A0}&lt;d&gt; &copy;\u{2003}&mdash;"), "a&b &unknown; c\u{00A0}<d> \u{A9}\u{2003}\u{2014}");
+        assert_eq!(entity_delim("amp\u{00A0};"), Some(3));
     }
 
     #[test]
