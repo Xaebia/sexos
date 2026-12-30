@@ -34,7 +34,33 @@ pub const MAX_BAND_DB: i8 = 8;
 
 const PI: f32 = core::f32::consts::PI;
 const HALF_PI: f32 = core::f32::consts::FRAC_PI_2;
+const INV_I16: f32 = 1.0 / 32768.0;
+const I16_MAX_F32: f32 = 32767.0;
+const NORM_TO_I16: f32 = I16_MAX_F32 * INV_I16;
+
 const LIMITER_KNEE: f32 = 0.84;
+const LIMITER_HEADROOM: f32 = 1.0 - LIMITER_KNEE;
+const INV_LIMITER_HEADROOM: f32 = 1.0 / LIMITER_HEADROOM;
+const LIMITER_KNEE_I16: f32 = LIMITER_KNEE * I16_MAX_F32;
+const LIMITER_HEADROOM_I16: f32 = LIMITER_HEADROOM * I16_MAX_F32;
+const INV_LIMITER_HEADROOM_I16: f32 = 1.0 / LIMITER_HEADROOM_I16;
+
+// Dialogue DRC constants.
+const DRC_GATE: f32 = 0.0020;
+const DRC_GATE_INV_WIDTH: f32 = 1.0 / 0.018;
+const DRC_LIFT_TOP: f32 = 0.12;
+const DRC_LIFT_SLOPE: f32 = 1.10 / 0.12;
+const DRC_COMP_THRESH: f32 = 0.50;
+// `(0.50 + (env - 0.50) * 0.45) / env == 0.45 + 0.275 / env`.
+const DRC_COMP_BASE: f32 = 0.45;
+const DRC_COMP_NUM: f32 = 0.275;
+
+// Pre-scaled 5.1 / 7.1 surround downmix constants (`FC` lifted `+3.2 dB`: `1.02` vs `0.7071`).
+// Keeping the exact `f32` per-channel weights and folding `INV_I16 * I16_MAX_F32` into the
+// final normalize scale removes 6–8 multiplies/frame while matching `origin/master` mantissas
+// (since `INV_I16 = 2^-15` is exponent-only in IEEE-754).
+const SCALE_51_I16: f32 = 0.54 * NORM_TO_I16;
+const SCALE_71_I16: f32 = 0.50 * NORM_TO_I16;
 
 /// `10^(dB / 40)` for integer `dB` in `-12..=12` (index `(db + 12) as usize`).
 const DB_QUARTER_AMP: [f32; 25] = [
@@ -228,6 +254,13 @@ struct BiquadCoeffs {
     bypass: bool,
 }
 
+impl BiquadCoeffs {
+    #[inline]
+    const fn from_df2t(b0: f32, b1: f32, b2: f32, a1: f32, a2: f32) -> Self {
+        Self { b0, b1, b2, a1, a2, bypass: false }
+    }
+}
+
 impl Default for BiquadCoeffs {
     fn default() -> Self {
         Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, bypass: true }
@@ -246,16 +279,120 @@ impl BiquadState {
         self.z1 = [0.0; 2];
         self.z2 = [0.0; 2];
     }
+}
+
+#[derive(Clone, Copy)]
+struct ActiveBand {
+    slot: u8,
+    c: BiquadCoeffs,
+    z1: [f32; 2],
+    z2: [f32; 2],
+}
+
+impl ActiveBand {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            slot: 0,
+            c: BiquadCoeffs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, bypass: true },
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
+    }
 
     #[inline]
-    fn tick(&mut self, ch: usize, x: f32, c: &BiquadCoeffs) -> f32 {
-        if c.bypass {
-            return x;
-        }
-        let y = c.b0 * x + self.z1[ch];
-        self.z1[ch] = c.b1 * x - c.a1 * y + self.z2[ch];
-        self.z2[ch] = c.b2 * x - c.a2 * y;
-        y
+    fn from_pair(slot: u8, c: BiquadCoeffs, st: BiquadState) -> Self {
+        Self { slot, c, z1: st.z1, z2: st.z2 }
+    }
+}
+
+#[inline(always)]
+fn biquad_step(
+    x: f32,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: &mut f32,
+    z2: &mut f32,
+) -> f32 {
+    let y = b0 * x + *z1;
+    *z1 = b1 * x - a1 * y + *z2;
+    *z2 = b2 * x - a2 * y;
+    y
+}
+
+#[inline(always)]
+fn drc_step(env: &mut f32, attack: f32, release: f32, l: f32, r: f32) -> f32 {
+    let peak = abs_f32(l).max(abs_f32(r));
+    let e = *env;
+    let coeff = if peak > e { attack } else { release };
+    let e = e + coeff * (peak - e);
+    *env = e;
+    if e > DRC_COMP_THRESH {
+        // Downward taming above -6 dBFS (`0.50`): `(0.50 + (e - 0.50) * 0.45) / e`.
+        DRC_COMP_BASE + DRC_COMP_NUM / e
+    } else {
+        // Branchless -54 dBFS noise gate + upward dialogue lift + 0.12..=0.50 deadzone.
+        let gate_ramp = ((e - DRC_GATE) * DRC_GATE_INV_WIDTH).max(0.0).min(1.0);
+        let lift_delta = (DRC_LIFT_TOP - e).max(0.0) * DRC_LIFT_SLOPE;
+        1.0 + gate_ramp * lift_delta
+    }
+}
+
+#[inline(always)]
+fn round_f32_to_i16_unclamped(scaled: f32) -> i16 {
+    // IEEE-754 branchless round-half-away-from-zero: copy sign of `scaled` onto `0.5`.
+    let half = f32::from_bits(0x3f00_0000 | (scaled.to_bits() & 0x8000_0000));
+    (scaled + half) as i32 as i16
+}
+
+/// Branchless NaN-safe Padé `tanh` soft limiter directly in output `i16` scale.
+/// Used in data-parallel loops (`gain >= 0.84` fallback, 5.1/7.1 downmix) so LLVM auto-vectorizes.
+#[inline(always)]
+fn soft_limit_i16_simd(x_i16: f32) -> i16 {
+    let ax = if x_i16.is_nan() { 0.0 } else { abs_f32(x_i16) };
+    let u = ((ax - LIMITER_KNEE_I16) * INV_LIMITER_HEADROOM_I16).max(0.0).min(3.0);
+    let u2 = u * u;
+    let shaped = (u * (27.0 + u2)) / (27.0 + 9.0 * u2);
+    let mag_i16 = ax.min(LIMITER_KNEE_I16) + LIMITER_HEADROOM_I16 * shaped;
+    let sign = x_i16.to_bits() & 0x8000_0000;
+    let signed = f32::from_bits(mag_i16.to_bits() | sign);
+    let half = f32::from_bits(0x3f00_0000 | sign);
+    (signed + half) as i32 as i16
+}
+
+/// Fast-path Padé `tanh` soft limiter for scalar loop-carried paths (EQ / DRC):
+/// skips the Padé division completely whenever `|x| <= 0.84` full-scale.
+#[inline(always)]
+fn soft_limit_i16_scalar(x_i16: f32) -> i16 {
+    let ax = abs_f32(x_i16);
+    if ax <= LIMITER_KNEE_I16 {
+        // NaN fails `<=`; |x_i16| <= 27524.28 fits in i16 without clamp.
+        return round_f32_to_i16_unclamped(x_i16);
+    }
+    soft_limit_i16_over_knee(x_i16, ax)
+}
+
+#[inline]
+fn soft_limit_i16_over_knee(x_i16: f32, ax_i16: f32) -> i16 {
+    if ax_i16.is_nan() {
+        return 0;
+    }
+    let u = (ax_i16 - LIMITER_KNEE_I16) * INV_LIMITER_HEADROOM_I16;
+    let mag_i16 = if u >= 3.0 {
+        I16_MAX_F32
+    } else {
+        let u2 = u * u;
+        let shaped = (u * (27.0 + u2)) / (27.0 + 9.0 * u2);
+        LIMITER_KNEE_I16 + LIMITER_HEADROOM_I16 * shaped
+    };
+    let rounded = ((mag_i16 + 0.5) as i32).min(32767);
+    if (x_i16.to_bits() & 0x8000_0000) != 0 {
+        (-rounded) as i16
+    } else {
+        rounded as i16
     }
 }
 
@@ -370,33 +507,112 @@ impl AudioDsp {
         }
 
         let gain_step = (self.target_gain - self.current_gain) / (frames.len() as f32);
-        let eq_active = !self.bass.bypass || !self.voice.bypass || !self.treble.bypass;
+        let ramped = self.current_gain != self.target_gain;
         let drc_active = self.cfg.dialogue_drc;
+        let (mut active, n_active) = self.pack_active_bands();
 
-        for frame in frames.iter_mut() {
-            self.current_gain += gain_step;
-            let mut l = frame[0] as f32 * (1.0 / 32768.0);
-            let mut r = frame[1] as f32 * (1.0 / 32768.0);
+        let gain_i16 = self.current_gain * I16_MAX_F32;
+        let step_i16 = gain_step * I16_MAX_F32;
+        let mut env = self.env;
+        let attack = self.drc_attack;
+        let release = self.drc_release;
 
-            if eq_active {
-                l = self.bass_state.tick(0, l, &self.bass);
-                l = self.voice_state.tick(0, l, &self.voice);
-                l = self.treble_state.tick(0, l, &self.treble);
-
-                r = self.bass_state.tick(1, r, &self.bass);
-                r = self.voice_state.tick(1, r, &self.voice);
-                r = self.treble_state.tick(1, r, &self.treble);
+        match (n_active, drc_active, ramped) {
+            (0, false, false) => process_stereo_gain_only_settled(frames, self.current_gain),
+            (0, false, true) => {
+                process_stereo_gain_only_ramped(frames, self.current_gain * NORM_TO_I16, gain_step * NORM_TO_I16);
             }
-
-            let mut gain = self.current_gain;
-            if drc_active {
-                gain *= self.compute_drc_gain(l, r);
+            (0, true, false) => {
+                process_stereo_drc_only::<false>(frames, gain_i16, 0.0, &mut env, attack, release);
             }
-
-            frame[0] = float_to_i16_soft_limited(l * gain);
-            frame[1] = float_to_i16_soft_limited(r * gain);
+            (0, true, true) => {
+                process_stereo_drc_only::<true>(frames, gain_i16, step_i16, &mut env, attack, release);
+            }
+            (1, false, false) => {
+                process_stereo_eq1::<false, false>(frames, &mut active[0], gain_i16, 0.0, &mut env, attack, release);
+            }
+            (1, false, true) => {
+                process_stereo_eq1::<false, true>(frames, &mut active[0], gain_i16, step_i16, &mut env, attack, release);
+            }
+            (1, true, false) => {
+                process_stereo_eq1::<true, false>(frames, &mut active[0], gain_i16, 0.0, &mut env, attack, release);
+            }
+            (1, true, true) => {
+                process_stereo_eq1::<true, true>(frames, &mut active[0], gain_i16, step_i16, &mut env, attack, release);
+            }
+            (2, false, false) => {
+                let (first, rest) = active.split_at_mut(1);
+                process_stereo_eq2::<false, false>(frames, &mut first[0], &mut rest[0], gain_i16, 0.0, &mut env, attack, release);
+            }
+            (2, false, true) => {
+                let (first, rest) = active.split_at_mut(1);
+                process_stereo_eq2::<false, true>(frames, &mut first[0], &mut rest[0], gain_i16, step_i16, &mut env, attack, release);
+            }
+            (2, true, false) => {
+                let (first, rest) = active.split_at_mut(1);
+                process_stereo_eq2::<true, false>(frames, &mut first[0], &mut rest[0], gain_i16, 0.0, &mut env, attack, release);
+            }
+            (2, true, true) => {
+                let (first, rest) = active.split_at_mut(1);
+                process_stereo_eq2::<true, true>(frames, &mut first[0], &mut rest[0], gain_i16, step_i16, &mut env, attack, release);
+            }
+            (_, false, false) => {
+                let (a, bc) = active.split_at_mut(1);
+                let (b, c) = bc.split_at_mut(1);
+                process_stereo_eq3::<false, false>(frames, &mut a[0], &mut b[0], &mut c[0], gain_i16, 0.0, &mut env, attack, release);
+            }
+            (_, false, true) => {
+                let (a, bc) = active.split_at_mut(1);
+                let (b, c) = bc.split_at_mut(1);
+                process_stereo_eq3::<false, true>(frames, &mut a[0], &mut b[0], &mut c[0], gain_i16, step_i16, &mut env, attack, release);
+            }
+            (_, true, false) => {
+                let (a, bc) = active.split_at_mut(1);
+                let (b, c) = bc.split_at_mut(1);
+                process_stereo_eq3::<true, false>(frames, &mut a[0], &mut b[0], &mut c[0], gain_i16, 0.0, &mut env, attack, release);
+            }
+            (_, true, true) => {
+                let (a, bc) = active.split_at_mut(1);
+                let (b, c) = bc.split_at_mut(1);
+                process_stereo_eq3::<true, true>(frames, &mut a[0], &mut b[0], &mut c[0], gain_i16, step_i16, &mut env, attack, release);
+            }
         }
+
+        self.store_active_bands(&active[..n_active]);
+        self.env = env;
         self.current_gain = self.target_gain;
+    }
+
+    #[inline]
+    fn pack_active_bands(&self) -> ([ActiveBand; 3], usize) {
+        let mut active = [ActiveBand::empty(); 3];
+        let mut n = 0usize;
+        if !self.bass.bypass {
+            active[n] = ActiveBand::from_pair(0, self.bass, self.bass_state);
+            n += 1;
+        }
+        if !self.voice.bypass {
+            active[n] = ActiveBand::from_pair(1, self.voice, self.voice_state);
+            n += 1;
+        }
+        if !self.treble.bypass {
+            active[n] = ActiveBand::from_pair(2, self.treble, self.treble_state);
+            n += 1;
+        }
+        (active, n)
+    }
+
+    #[inline]
+    fn store_active_bands(&mut self, active: &[ActiveBand]) {
+        for band in active {
+            let st = match band.slot {
+                0 => &mut self.bass_state,
+                1 => &mut self.voice_state,
+                _ => &mut self.treble_state,
+            };
+            st.z1 = band.z1;
+            st.z2 = band.z2;
+        }
     }
 
     /// Processes interleaved mono (`channels == 1`) or stereo (`channels == 2`) `i16` PCM.
@@ -413,39 +629,91 @@ impl AudioDsp {
             return;
         }
         let gain_step = (self.target_gain - self.current_gain) / (n_frames as f32);
-        let eq_active = !self.bass.bypass || !self.voice.bypass || !self.treble.bypass;
+        let ramped = self.current_gain != self.target_gain;
         let drc_active = self.cfg.dialogue_drc;
+        let (mut active, n_active) = self.pack_active_bands();
+        let gain_i16 = self.current_gain * I16_MAX_F32;
+        let step_i16 = gain_step * I16_MAX_F32;
+        let mut env = self.env;
+        let attack = self.drc_attack;
+        let release = self.drc_release;
 
         if channels == 2 {
-            for pair in samples.chunks_exact_mut(2) {
-                self.current_gain += gain_step;
-                let mut l = pair[0] as f32 * (1.0 / 32768.0);
-                let mut r = pair[1] as f32 * (1.0 / 32768.0);
-                if eq_active {
-                    l = self.treble_state.tick(0, self.voice_state.tick(0, self.bass_state.tick(0, l, &self.bass), &self.voice), &self.treble);
-                    r = self.treble_state.tick(1, self.voice_state.tick(1, self.bass_state.tick(1, r, &self.bass), &self.voice), &self.treble);
+            let mut g_i16 = gain_i16;
+            if n_active == 0 && !drc_active {
+                let mut scale_i16 = self.current_gain * NORM_TO_I16;
+                let s_step = gain_step * NORM_TO_I16;
+                if !ramped && self.current_gain < LIMITER_KNEE {
+                    for pair in samples.chunks_exact_mut(2) {
+                        pair[0] = round_f32_to_i16_unclamped(pair[0] as f32 * scale_i16);
+                        pair[1] = round_f32_to_i16_unclamped(pair[1] as f32 * scale_i16);
+                    }
+                } else {
+                    for pair in samples.chunks_exact_mut(2) {
+                        if ramped {
+                            scale_i16 += s_step;
+                        }
+                        pair[0] = soft_limit_i16_simd(pair[0] as f32 * scale_i16);
+                        pair[1] = soft_limit_i16_simd(pair[1] as f32 * scale_i16);
+                    }
                 }
-                let mut gain = self.current_gain;
-                if drc_active {
-                    gain *= self.compute_drc_gain(l, r);
+            } else {
+                for pair in samples.chunks_exact_mut(2) {
+                    if ramped {
+                        g_i16 += step_i16;
+                    }
+                    let mut l = pair[0] as f32 * INV_I16;
+                    let mut r = pair[1] as f32 * INV_I16;
+                    for band in &mut active[..n_active] {
+                        l = biquad_step(l, band.c.b0, band.c.b1, band.c.b2, band.c.a1, band.c.a2, &mut band.z1[0], &mut band.z2[0]);
+                        r = biquad_step(r, band.c.b0, band.c.b1, band.c.b2, band.c.a1, band.c.a2, &mut band.z1[1], &mut band.z2[1]);
+                    }
+                    let total = if drc_active {
+                        g_i16 * drc_step(&mut env, attack, release, l, r)
+                    } else {
+                        g_i16
+                    };
+                    pair[0] = soft_limit_i16_scalar(l * total);
+                    pair[1] = soft_limit_i16_scalar(r * total);
                 }
-                pair[0] = float_to_i16_soft_limited(l * gain);
-                pair[1] = float_to_i16_soft_limited(r * gain);
             }
         } else {
-            for s in samples.iter_mut() {
-                self.current_gain += gain_step;
-                let mut x = *s as f32 * (1.0 / 32768.0);
-                if eq_active {
-                    x = self.treble_state.tick(0, self.voice_state.tick(0, self.bass_state.tick(0, x, &self.bass), &self.voice), &self.treble);
+            let mut g_i16 = gain_i16;
+            if n_active == 0 && !drc_active {
+                let mut scale_i16 = self.current_gain * NORM_TO_I16;
+                let s_step = gain_step * NORM_TO_I16;
+                if !ramped && self.current_gain < LIMITER_KNEE {
+                    for s in samples.iter_mut() {
+                        *s = round_f32_to_i16_unclamped(*s as f32 * scale_i16);
+                    }
+                } else {
+                    for s in samples.iter_mut() {
+                        if ramped {
+                            scale_i16 += s_step;
+                        }
+                        *s = soft_limit_i16_simd(*s as f32 * scale_i16);
+                    }
                 }
-                let mut gain = self.current_gain;
-                if drc_active {
-                    gain *= self.compute_drc_gain(x, x);
+            } else {
+                for s in samples.iter_mut() {
+                    if ramped {
+                        g_i16 += step_i16;
+                    }
+                    let mut x = *s as f32 * INV_I16;
+                    for band in &mut active[..n_active] {
+                        x = biquad_step(x, band.c.b0, band.c.b1, band.c.b2, band.c.a1, band.c.a2, &mut band.z1[0], &mut band.z2[0]);
+                    }
+                    let total = if drc_active {
+                        g_i16 * drc_step(&mut env, attack, release, x, x)
+                    } else {
+                        g_i16
+                    };
+                    *s = soft_limit_i16_scalar(x * total);
                 }
-                *s = float_to_i16_soft_limited(x * gain);
             }
         }
+        self.store_active_bands(&active[..n_active]);
+        self.env = env;
         self.current_gain = self.target_gain;
     }
 
@@ -464,76 +732,229 @@ impl AudioDsp {
             return 0;
         }
         let count = (interleaved_src.len() / channels).min(out_frames.len());
-        const INV_I16: f32 = 1.0 / 32768.0;
-        // FC lifted +3.2 dB above -3 dB pan (`1.02` vs `0.7071`), normalized by `0.54`
-        // so full-scale 5.1/7.1 bursts stay clean before user amplification.
-        for (i, out) in out_frames[..count].iter_mut().enumerate() {
-            let base = i * channels;
-            let (l, r) = match channels {
-                1 => {
-                    let m = interleaved_src[base];
-                    (m, m)
+        let out = &mut out_frames[..count];
+        match channels {
+            1 => {
+                for (&m, dst) in interleaved_src[..count].iter().zip(out.iter_mut()) {
+                    *dst = [m, m];
                 }
-                2 => (interleaved_src[base], interleaved_src[base + 1]),
-                6 => {
-                    let fl = interleaved_src[base] as f32 * INV_I16;
-                    let fr = interleaved_src[base + 1] as f32 * INV_I16;
-                    let fc = interleaved_src[base + 2] as f32 * INV_I16;
-                    let lfe = interleaved_src[base + 3] as f32 * INV_I16;
-                    let bl = interleaved_src[base + 4] as f32 * INV_I16;
-                    let br = interleaved_src[base + 5] as f32 * INV_I16;
-                    let center_lfe = fc * 1.02 + lfe * 0.22;
-                    let dl = (fl * 0.82 + center_lfe + bl * 0.50) * 0.54;
-                    let dr = (fr * 0.82 + center_lfe + br * 0.50) * 0.54;
-                    (float_to_i16_soft_limited(dl), float_to_i16_soft_limited(dr))
+            }
+            2 => {
+                for (src, dst) in interleaved_src.chunks_exact(2).zip(out.iter_mut()) {
+                    *dst = [src[0], src[1]];
                 }
-                8 => {
-                    let fl = interleaved_src[base] as f32 * INV_I16;
-                    let fr = interleaved_src[base + 1] as f32 * INV_I16;
-                    let fc = interleaved_src[base + 2] as f32 * INV_I16;
-                    let lfe = interleaved_src[base + 3] as f32 * INV_I16;
-                    let bl = interleaved_src[base + 4] as f32 * INV_I16;
-                    let br = interleaved_src[base + 5] as f32 * INV_I16;
-                    let sl = interleaved_src[base + 6] as f32 * INV_I16;
-                    let sr = interleaved_src[base + 7] as f32 * INV_I16;
-                    let center_lfe = fc * 1.02 + lfe * 0.22;
-                    let dl = (fl * 0.80 + center_lfe + (bl + sl) * 0.38) * 0.50;
-                    let dr = (fr * 0.80 + center_lfe + (br + sr) * 0.38) * 0.50;
-                    (float_to_i16_soft_limited(dl), float_to_i16_soft_limited(dr))
+            }
+            6 => downmix_51_to_stereo(interleaved_src, out),
+            8 => downmix_71_to_stereo(interleaved_src, out),
+            _ => {
+                let r_idx = 1.min(channels - 1);
+                for (src, dst) in interleaved_src.chunks_exact(channels).zip(out.iter_mut()) {
+                    *dst = [src[0], src[r_idx]];
                 }
-                _ => {
-                    let l = interleaved_src[base];
-                    let r = interleaved_src[base + 1.min(channels - 1)];
-                    (l, r)
-                }
-            };
-            *out = [l, r];
+            }
         }
-        self.process_stereo_frames(&mut out_frames[..count]);
+        self.process_stereo_frames(out);
         count
     }
+}
 
-    #[inline]
-    fn compute_drc_gain(&mut self, l: f32, r: f32) -> f32 {
-        let peak = abs_f32(l).max(abs_f32(r));
-        let coeff = if peak > self.env { self.drc_attack } else { self.drc_release };
-        self.env += coeff * (peak - self.env);
-        // -54 dBFS noise gate (`0.0020`): never pump room hiss during silent pauses.
-        if self.env < 0.0020 {
-            1.0
-        } else if self.env < 0.12 {
-            // Smooth upward dialogue lift up to ~2.1x (+6.4 dB) on quiet speech,
-            // ramping cleanly from 1.0 at the -54 dBFS gate up to peak lift around -28 dBFS.
-            let gate_ramp = ((self.env - 0.0020) * (1.0 / 0.018)).clamp(0.0, 1.0);
-            let lift = 1.0 + (0.12 - self.env) * (1.10 / 0.12);
-            1.0 + gate_ramp * (lift - 1.0)
-        } else if self.env > 0.50 {
-            // Gentle downward taming on sudden explosions above -6 dBFS.
-            // Output level 0.50 + 0.45 * (env - 0.50), as a gain: 1.0 at the threshold.
-            (0.50 + (self.env - 0.50) * 0.45) / self.env
-        } else {
-            1.0
+fn downmix_51_to_stereo(src: &[i16], out: &mut [[i16; 2]]) {
+    let src = &src[..out.len() * 6];
+    for (s, d) in src.chunks_exact(6).zip(out.iter_mut()) {
+        let fl = s[0] as f32;
+        let fr = s[1] as f32;
+        let fc = s[2] as f32;
+        let lfe = s[3] as f32;
+        let bl = s[4] as f32;
+        let br = s[5] as f32;
+        let center_lfe = fc * 1.02 + lfe * 0.22;
+        let dl = (fl * 0.82 + center_lfe + bl * 0.50) * SCALE_51_I16;
+        let dr = (fr * 0.82 + center_lfe + br * 0.50) * SCALE_51_I16;
+        *d = [soft_limit_i16_simd(dl), soft_limit_i16_simd(dr)];
+    }
+}
+
+fn downmix_71_to_stereo(src: &[i16], out: &mut [[i16; 2]]) {
+    let src = &src[..out.len() * 8];
+    for (s, d) in src.chunks_exact(8).zip(out.iter_mut()) {
+        let fl = s[0] as f32;
+        let fr = s[1] as f32;
+        let fc = s[2] as f32;
+        let lfe = s[3] as f32;
+        let bl = s[4] as f32;
+        let br = s[5] as f32;
+        let sl = s[6] as f32;
+        let sr = s[7] as f32;
+        let center_lfe = fc * 1.02 + lfe * 0.22;
+        let dl = (fl * 0.80 + center_lfe + (bl + sl) * 0.38) * SCALE_71_I16;
+        let dr = (fr * 0.80 + center_lfe + (br + sr) * 0.38) * SCALE_71_I16;
+        *d = [soft_limit_i16_simd(dl), soft_limit_i16_simd(dr)];
+    }
+}
+
+fn process_stereo_gain_only_settled(frames: &mut [[i16; 2]], gain: f32) {
+    let scale_i16 = gain * NORM_TO_I16;
+    if gain < LIMITER_KNEE {
+        for frame in frames.iter_mut() {
+            frame[0] = round_f32_to_i16_unclamped(frame[0] as f32 * scale_i16);
+            frame[1] = round_f32_to_i16_unclamped(frame[1] as f32 * scale_i16);
         }
+    } else {
+        // Conservative bitwise-OR upper bound on peak magnitude per 32-frame chunk:
+        // quiet chunks bypass the Padé limiter completely and auto-vectorize cleanly.
+        let knee_i16 = (LIMITER_KNEE_I16 / scale_i16 - 1.0).max(0.0) as u32;
+        for chunk in frames.chunks_mut(32) {
+            let mut or_peak = 0u32;
+            for frame in chunk.iter() {
+                or_peak |= frame[0].unsigned_abs() as u32 | frame[1].unsigned_abs() as u32;
+            }
+            if or_peak <= knee_i16 {
+                for frame in chunk.iter_mut() {
+                    frame[0] = round_f32_to_i16_unclamped(frame[0] as f32 * scale_i16);
+                    frame[1] = round_f32_to_i16_unclamped(frame[1] as f32 * scale_i16);
+                }
+            } else {
+                for frame in chunk.iter_mut() {
+                    frame[0] = soft_limit_i16_simd(frame[0] as f32 * scale_i16);
+                    frame[1] = soft_limit_i16_simd(frame[1] as f32 * scale_i16);
+                }
+            }
+        }
+    }
+}
+
+fn process_stereo_gain_only_ramped(frames: &mut [[i16; 2]], mut scale_i16: f32, step_i16: f32) {
+    for frame in frames.iter_mut() {
+        scale_i16 += step_i16;
+        frame[0] = soft_limit_i16_simd(frame[0] as f32 * scale_i16);
+        frame[1] = soft_limit_i16_simd(frame[1] as f32 * scale_i16);
+    }
+}
+
+fn process_stereo_drc_only<const RAMPED: bool>(
+    frames: &mut [[i16; 2]],
+    mut gain_i16: f32,
+    step_i16: f32,
+    env: &mut f32,
+    attack: f32,
+    release: f32,
+) {
+    let mut e = *env;
+    for frame in frames.iter_mut() {
+        if RAMPED {
+            gain_i16 += step_i16;
+        }
+        let l = frame[0] as f32 * INV_I16;
+        let r = frame[1] as f32 * INV_I16;
+        let total = gain_i16 * drc_step(&mut e, attack, release, l, r);
+        frame[0] = soft_limit_i16_scalar(l * total);
+        frame[1] = soft_limit_i16_scalar(r * total);
+    }
+    *env = e;
+}
+
+fn process_stereo_eq1<const HAS_DRC: bool, const RAMPED: bool>(
+    frames: &mut [[i16; 2]],
+    a: &mut ActiveBand,
+    mut gain_i16: f32,
+    step_i16: f32,
+    env: &mut f32,
+    attack: f32,
+    release: f32,
+) {
+    let (ab0, ab1, ab2, aa1, aa2) = (a.c.b0, a.c.b1, a.c.b2, a.c.a1, a.c.a2);
+    let (mut az1l, mut az2l, mut az1r, mut az2r) = (a.z1[0], a.z2[0], a.z1[1], a.z2[1]);
+    let mut e = *env;
+    for frame in frames.iter_mut() {
+        if RAMPED {
+            gain_i16 += step_i16;
+        }
+        let l = biquad_step(frame[0] as f32 * INV_I16, ab0, ab1, ab2, aa1, aa2, &mut az1l, &mut az2l);
+        let r = biquad_step(frame[1] as f32 * INV_I16, ab0, ab1, ab2, aa1, aa2, &mut az1r, &mut az2r);
+        let t = if HAS_DRC { gain_i16 * drc_step(&mut e, attack, release, l, r) } else { gain_i16 };
+        *frame = [soft_limit_i16_scalar(l * t), soft_limit_i16_scalar(r * t)];
+    }
+    a.z1 = [az1l, az1r];
+    a.z2 = [az2l, az2r];
+    if HAS_DRC {
+        *env = e;
+    }
+}
+
+fn process_stereo_eq2<const HAS_DRC: bool, const RAMPED: bool>(
+    frames: &mut [[i16; 2]],
+    a: &mut ActiveBand,
+    b: &mut ActiveBand,
+    mut gain_i16: f32,
+    step_i16: f32,
+    env: &mut f32,
+    attack: f32,
+    release: f32,
+) {
+    let (ab0, ab1, ab2, aa1, aa2) = (a.c.b0, a.c.b1, a.c.b2, a.c.a1, a.c.a2);
+    let (bb0, bb1, bb2, ba1, ba2) = (b.c.b0, b.c.b1, b.c.b2, b.c.a1, b.c.a2);
+    let (mut az1l, mut az2l, mut az1r, mut az2r) = (a.z1[0], a.z2[0], a.z1[1], a.z2[1]);
+    let (mut bz1l, mut bz2l, mut bz1r, mut bz2r) = (b.z1[0], b.z2[0], b.z1[1], b.z2[1]);
+    let mut e = *env;
+    for frame in frames.iter_mut() {
+        if RAMPED {
+            gain_i16 += step_i16;
+        }
+        let l = biquad_step(frame[0] as f32 * INV_I16, ab0, ab1, ab2, aa1, aa2, &mut az1l, &mut az2l);
+        let l = biquad_step(l, bb0, bb1, bb2, ba1, ba2, &mut bz1l, &mut bz2l);
+        let r = biquad_step(frame[1] as f32 * INV_I16, ab0, ab1, ab2, aa1, aa2, &mut az1r, &mut az2r);
+        let r = biquad_step(r, bb0, bb1, bb2, ba1, ba2, &mut bz1r, &mut bz2r);
+        let t = if HAS_DRC { gain_i16 * drc_step(&mut e, attack, release, l, r) } else { gain_i16 };
+        *frame = [soft_limit_i16_scalar(l * t), soft_limit_i16_scalar(r * t)];
+    }
+    a.z1 = [az1l, az1r];
+    a.z2 = [az2l, az2r];
+    b.z1 = [bz1l, bz1r];
+    b.z2 = [bz2l, bz2r];
+    if HAS_DRC {
+        *env = e;
+    }
+}
+
+fn process_stereo_eq3<const HAS_DRC: bool, const RAMPED: bool>(
+    frames: &mut [[i16; 2]],
+    a: &mut ActiveBand,
+    b: &mut ActiveBand,
+    c: &mut ActiveBand,
+    mut gain_i16: f32,
+    step_i16: f32,
+    env: &mut f32,
+    attack: f32,
+    release: f32,
+) {
+    let (ab0, ab1, ab2, aa1, aa2) = (a.c.b0, a.c.b1, a.c.b2, a.c.a1, a.c.a2);
+    let (bb0, bb1, bb2, ba1, ba2) = (b.c.b0, b.c.b1, b.c.b2, b.c.a1, b.c.a2);
+    let (cb0, cb1, cb2, ca1, ca2) = (c.c.b0, c.c.b1, c.c.b2, c.c.a1, c.c.a2);
+    let (mut az1l, mut az2l, mut az1r, mut az2r) = (a.z1[0], a.z2[0], a.z1[1], a.z2[1]);
+    let (mut bz1l, mut bz2l, mut bz1r, mut bz2r) = (b.z1[0], b.z2[0], b.z1[1], b.z2[1]);
+    let (mut cz1l, mut cz2l, mut cz1r, mut cz2r) = (c.z1[0], c.z2[0], c.z1[1], c.z2[1]);
+    let mut e = *env;
+    for frame in frames.iter_mut() {
+        if RAMPED {
+            gain_i16 += step_i16;
+        }
+        let l = biquad_step(frame[0] as f32 * INV_I16, ab0, ab1, ab2, aa1, aa2, &mut az1l, &mut az2l);
+        let l = biquad_step(l, bb0, bb1, bb2, ba1, ba2, &mut bz1l, &mut bz2l);
+        let l = biquad_step(l, cb0, cb1, cb2, ca1, ca2, &mut cz1l, &mut cz2l);
+        let r = biquad_step(frame[1] as f32 * INV_I16, ab0, ab1, ab2, aa1, aa2, &mut az1r, &mut az2r);
+        let r = biquad_step(r, bb0, bb1, bb2, ba1, ba2, &mut bz1r, &mut bz2r);
+        let r = biquad_step(r, cb0, cb1, cb2, ca1, ca2, &mut cz1r, &mut cz2r);
+        let t = if HAS_DRC { gain_i16 * drc_step(&mut e, attack, release, l, r) } else { gain_i16 };
+        *frame = [soft_limit_i16_scalar(l * t), soft_limit_i16_scalar(r * t)];
+    }
+    a.z1 = [az1l, az1r];
+    a.z2 = [az2l, az2r];
+    b.z1 = [bz1l, bz1r];
+    b.z2 = [bz2l, bz2r];
+    c.z1 = [cz1l, cz1r];
+    c.z2 = [cz2l, cz2r];
+    if HAS_DRC {
+        *env = e;
     }
 }
 
@@ -593,14 +1014,13 @@ fn design_low_shelf(fs: f32, f0: f32, gain_db: i8) -> BiquadCoeffs {
     let am1 = a - 1.0;
     let a0 = ap1 + am1 * cos_w0 + two_sqrt_a_alpha;
     let inv_a0 = 1.0 / a0;
-    BiquadCoeffs {
-        b0: a * (ap1 - am1 * cos_w0 + two_sqrt_a_alpha) * inv_a0,
-        b1: 2.0 * a * (am1 - ap1 * cos_w0) * inv_a0,
-        b2: a * (ap1 - am1 * cos_w0 - two_sqrt_a_alpha) * inv_a0,
-        a1: -2.0 * (am1 + ap1 * cos_w0) * inv_a0,
-        a2: (ap1 + am1 * cos_w0 - two_sqrt_a_alpha) * inv_a0,
-        bypass: false,
-    }
+    BiquadCoeffs::from_df2t(
+        a * (ap1 - am1 * cos_w0 + two_sqrt_a_alpha) * inv_a0,
+        2.0 * a * (am1 - ap1 * cos_w0) * inv_a0,
+        a * (ap1 - am1 * cos_w0 - two_sqrt_a_alpha) * inv_a0,
+        -2.0 * (am1 + ap1 * cos_w0) * inv_a0,
+        (ap1 + am1 * cos_w0 - two_sqrt_a_alpha) * inv_a0,
+    )
 }
 
 fn design_peaking(fs: f32, f0: f32, q: f32, gain_db: i8) -> BiquadCoeffs {
@@ -613,14 +1033,13 @@ fn design_peaking(fs: f32, f0: f32, q: f32, gain_db: i8) -> BiquadCoeffs {
     let alpha = sin_w0 / (2.0 * q);
     let a0 = 1.0 + alpha / a;
     let inv_a0 = 1.0 / a0;
-    BiquadCoeffs {
-        b0: (1.0 + alpha * a) * inv_a0,
-        b1: (-2.0 * cos_w0) * inv_a0,
-        b2: (1.0 - alpha * a) * inv_a0,
-        a1: (-2.0 * cos_w0) * inv_a0,
-        a2: (1.0 - alpha / a) * inv_a0,
-        bypass: false,
-    }
+    BiquadCoeffs::from_df2t(
+        (1.0 + alpha * a) * inv_a0,
+        (-2.0 * cos_w0) * inv_a0,
+        (1.0 - alpha * a) * inv_a0,
+        (-2.0 * cos_w0) * inv_a0,
+        (1.0 - alpha / a) * inv_a0,
+    )
 }
 
 fn design_high_shelf(fs: f32, f0: f32, gain_db: i8) -> BiquadCoeffs {
@@ -635,38 +1054,25 @@ fn design_high_shelf(fs: f32, f0: f32, gain_db: i8) -> BiquadCoeffs {
     let am1 = a - 1.0;
     let a0 = ap1 - am1 * cos_w0 + two_sqrt_a_alpha;
     let inv_a0 = 1.0 / a0;
-    BiquadCoeffs {
-        b0: a * (ap1 + am1 * cos_w0 + two_sqrt_a_alpha) * inv_a0,
-        b1: -2.0 * a * (am1 + ap1 * cos_w0) * inv_a0,
-        b2: a * (ap1 + am1 * cos_w0 - two_sqrt_a_alpha) * inv_a0,
-        a1: 2.0 * (am1 - ap1 * cos_w0) * inv_a0,
-        a2: (ap1 - am1 * cos_w0 - two_sqrt_a_alpha) * inv_a0,
-        bypass: false,
-    }
+    BiquadCoeffs::from_df2t(
+        a * (ap1 + am1 * cos_w0 + two_sqrt_a_alpha) * inv_a0,
+        -2.0 * a * (am1 + ap1 * cos_w0) * inv_a0,
+        a * (ap1 + am1 * cos_w0 - two_sqrt_a_alpha) * inv_a0,
+        2.0 * (am1 - ap1 * cos_w0) * inv_a0,
+        (ap1 - am1 * cos_w0 - two_sqrt_a_alpha) * inv_a0,
+    )
 }
 
 /// Linear below `0.84` full-scale; smooth `C^1` Padé `tanh` knee above `0.84` into `[-32767, 32767]`.
 #[inline]
 pub fn float_to_i16_soft_limited(x: f32) -> i16 {
-    if x.is_nan() {
-        return 0;
-    }
-    let ax = abs_f32(x);
-    let y = if ax <= LIMITER_KNEE {
-        x
-    } else {
-        let headroom = 1.0 - LIMITER_KNEE;
-        let u = (ax - LIMITER_KNEE) / headroom;
-        let shaped = if u >= 3.0 {
-            1.0
-        } else {
-            let u2 = u * u;
-            u * (27.0 + u2) / (27.0 + 9.0 * u2)
-        };
-        let mag = LIMITER_KNEE + headroom * shaped;
-        if x < 0.0 { -mag } else { mag }
-    };
-    let scaled = y * 32767.0;
-    let rounded = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 };
-    (rounded as i32).clamp(-32767, 32767) as i16
+    let ax = if x.is_nan() { 0.0 } else { abs_f32(x) };
+    let u = ((ax - LIMITER_KNEE) * INV_LIMITER_HEADROOM).max(0.0).min(3.0);
+    let u2 = u * u;
+    let shaped = (u * (27.0 + u2)) / (27.0 + 9.0 * u2);
+    let mag_i16 = (ax.min(LIMITER_KNEE) + LIMITER_HEADROOM * shaped) * I16_MAX_F32;
+    let sign = x.to_bits() & 0x8000_0000;
+    let signed = f32::from_bits(mag_i16.to_bits() | sign);
+    let half = f32::from_bits(0x3f00_0000 | sign);
+    (signed + half) as i32 as i16
 }
