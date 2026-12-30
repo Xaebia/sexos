@@ -20,7 +20,10 @@ use crate::authorized::AuthorizedKey;
 use crate::hybrid::{self, Method};
 use crate::keys::{self, Ed25519};
 use crate::wire::{Reader, Writer};
-use crate::{Cipher, Error, Keys};
+use crate::{
+    decode_frame_into, frame_packet_into, ByteQueue, Cipher, Error, FrameError, Keys,
+    MAX_RX_BUFFERED,
+};
 use aes_gcm::aead::KeyInit;
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
 use alloc::collections::{BTreeMap, VecDeque};
@@ -72,13 +75,14 @@ enum Stage { Version, Kex, Auth, Connected, Done }
 
 struct Kex { ours: Vec<u8>, theirs: Option<Vec<u8>>, method: Option<Method>, cipher: &'static str, skip_guess: bool }
 
-struct Channel { remote: u32, our_window: u32, their_window: u32, their_max: u32, held: Vec<u8>, eof_sent: bool, close_sent: bool, started: bool, pty: bool }
+struct Channel { remote: u32, our_window: u32, their_window: u32, their_max: u32, held: ByteQueue, eof_sent: bool, close_sent: bool, started: bool, pty: bool }
 
 pub struct Server {
     config: Config,
     stage: Stage,
     out: Vec<u8>,
-    input: Vec<u8>,
+    input: ByteQueue,
+    rx_scratch: Vec<u8>,
     events: VecDeque<ServerEvent>,
     client_version: Vec<u8>,
     send_keys: Option<Keys>,
@@ -107,7 +111,7 @@ fn utf8(b: &[u8]) -> Result<&str, Error> { core::str::from_utf8(b).map_err(|_| E
 impl Server {
     pub fn new(config: Config, rng: alloc::boxed::Box<dyn FnMut(&mut [u8])>) -> Self {
         let mut s = Self {
-            config, stage: Stage::Version, out: Vec::new(), input: Vec::new(), events: VecDeque::new(), client_version: Vec::new(),
+            config, stage: Stage::Version, out: Vec::new(), input: ByteQueue::new(), rx_scratch: Vec::new(), events: VecDeque::new(), client_version: Vec::new(),
             send_keys: None, recv_keys: None, pending_recv: None, session_id: None, kex: None, deferred: Vec::new(), strict: false, first_kex: true, received: 0,
             auth_tries: 0, user: String::new(), key: None, channels: BTreeMap::new(), rng,
         };
@@ -125,20 +129,26 @@ impl Server {
     /// The exchange hash of the first key exchange: a stable id for this connection.
     pub fn session_id(&self) -> Option<[u8; 32]> { self.session_id }
 
-    fn kex_names(&self) -> Vec<&'static str> {
-        let mut v = alloc::vec![hybrid::MLKEM];
-        if self.config.allow_classic_kex { v.push(hybrid::CURVE); v.push(hybrid::CURVE_LIBSSH); }
-        v
+    fn kex_names(&self) -> &'static [&'static str] {
+        if self.config.allow_classic_kex {
+            &[hybrid::MLKEM, hybrid::CURVE, hybrid::CURVE_LIBSSH]
+        } else {
+            &[hybrid::MLKEM]
+        }
     }
 
     fn send_kexinit(&mut self) {
         let mut cookie = [0u8; 16];
         (self.rng)(&mut cookie);
-        let mut kex = self.kex_names().join(",");
-        if self.first_kex { kex.push_str(",kex-strict-s-v00@openssh.com"); }
-        let mut w = Writer::new();
-        w.byte(20).raw(&cookie).string(kex.as_bytes()).string(b"ssh-ed25519")
-            .string(CIPHERS.join(",").as_bytes()).string(CIPHERS.join(",").as_bytes())
+        let kex: &[u8] = match (self.config.allow_classic_kex, self.first_kex) {
+            (false, true) => b"mlkem768x25519-sha256,kex-strict-s-v00@openssh.com",
+            (false, false) => b"mlkem768x25519-sha256",
+            (true, true) => b"mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org,kex-strict-s-v00@openssh.com",
+            (true, false) => b"mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org",
+        };
+        let mut w = Writer::with_capacity(256);
+        w.byte(20).raw(&cookie).string(kex).string(b"ssh-ed25519")
+            .string(b"aes256-gcm@openssh.com").string(b"aes256-gcm@openssh.com")
             .string(b"hmac-sha2-256").string(b"hmac-sha2-256").string(b"none").string(b"none").string(b"").string(b"").byte(0).u32(0);
         let payload = w.finish();
         self.kex = Some(Kex { ours: payload.clone(), theirs: None, method: None, cipher: "", skip_guess: false });
@@ -146,23 +156,9 @@ impl Server {
     }
 
     /// Frames one payload: padded and, once keys are set, sealed with AES-GCM.
+    #[inline]
     fn raw_packet(&mut self, payload: &[u8]) {
-        let keyed = self.send_keys.is_some();
-        let block = if keyed { 16 } else { 8 };
-        let unpadded = if keyed { 1 + payload.len() } else { 5 + payload.len() };
-        let mut pad = block - unpadded % block;
-        if pad < 4 { pad += block; }
-        let len = (1 + payload.len() + pad) as u32;
-        let mut body = Vec::with_capacity(len as usize + 16);
-        body.push(pad as u8);
-        body.extend_from_slice(payload);
-        let mut padding = alloc::vec![0u8; pad];
-        (self.rng)(&mut padding);
-        body.extend_from_slice(&padding);
-        let lb = len.to_be_bytes();
-        self.out.extend_from_slice(&lb);
-        if let Some(k) = self.send_keys.as_mut() { k.seal(&lb, &mut body); }
-        self.out.extend_from_slice(&body);
+        frame_packet_into(&mut self.out, &mut self.send_keys, &mut *self.rng, payload, &[]);
     }
 
     /// Sends a non-KEX message, or holds it while a re-key is under way.
@@ -170,8 +166,18 @@ impl Server {
         if self.kex.is_some() && self.session_id.is_some() { self.deferred.push(payload); } else { self.raw_packet(&payload); }
     }
 
+    /// Sends a small borrowed non-KEX message without heap allocation unless re-keying.
+    #[inline]
+    fn packet_slice(&mut self, payload: &[u8]) {
+        if self.kex.is_some() && self.session_id.is_some() {
+            self.deferred.push(payload.to_vec());
+        } else {
+            self.raw_packet(payload);
+        }
+    }
+
     fn disconnect(&mut self, code: u32, why: &str) -> Error {
-        let mut w = Writer::new();
+        let mut w = Writer::with_capacity(13 + why.len());
         w.byte(1).u32(code).string(why.as_bytes()).string(b"");
         let m = w.finish();
         self.raw_packet(&m);
@@ -182,46 +188,111 @@ impl Server {
 
     /// Takes bytes from the client. An `Err` means the connection is finished; any
     /// goodbye for the client is already in `output`.
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub fn receive(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
         if self.stage == Stage::Done { return Err(Error::Protocol); }
-        self.input.extend_from_slice(bytes);
         if self.stage == Stage::Version {
-            let Some(end) = self.input.iter().position(|b| *b == b'\n') else {
-                if self.input.len() > 255 { self.stage = Stage::Done; return Err(Error::Protocol); }
-                return Ok(());
-            };
-            let mut line: Vec<u8> = self.input.drain(..=end).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') { line.pop(); }
-            if !line.starts_with(b"SSH-2.0-") { self.stage = Stage::Done; return Err(Error::Protocol); }
-            self.client_version = line;
-            self.stage = Stage::Kex;
-        }
-        while self.stage != Stage::Done {
-            let Some(payload) = self.next_packet()? else { break };
-            if let Err(e) = self.handle(&payload) {
-                if self.stage != Stage::Done { return Err(self.disconnect(2, "protocol error")); }
-                return Err(e);
+            if self.input.is_empty() {
+                let scan_len = bytes.len().min(256);
+                let Some(nl) = bytes[..scan_len].iter().position(|&b| b == b'\n') else {
+                    if bytes.len() > 255 { self.stage = Stage::Done; return Err(Error::Protocol); }
+                    self.input.push_slice(bytes);
+                    return Ok(());
+                };
+                let line_end = if nl > 0 && bytes[nl - 1] == b'\r' { nl - 1 } else { nl };
+                let line = &bytes[..line_end];
+                bytes = &bytes[nl + 1..];
+                if !line.starts_with(b"SSH-2.0-") { self.stage = Stage::Done; return Err(Error::Protocol); }
+                self.client_version = line.to_vec();
+                self.stage = Stage::Kex;
+            } else {
+                let room = 256usize.saturating_sub(self.input.len());
+                let take = bytes.len().min(room);
+                self.input.push_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                let slice = self.input.as_slice();
+                let Some(nl) = slice.iter().position(|&b| b == b'\n') else {
+                    if self.input.len() > 255 { self.stage = Stage::Done; return Err(Error::Protocol); }
+                    return Ok(());
+                };
+                let line_end = if nl > 0 && slice[nl - 1] == b'\r' { nl - 1 } else { nl };
+                let line = slice[..line_end].to_vec();
+                self.input.consume(nl + 1);
+                if !line.starts_with(b"SSH-2.0-") { self.stage = Stage::Done; return Err(Error::Protocol); }
+                self.client_version = line;
+                self.stage = Stage::Kex;
             }
         }
-        Ok(())
-    }
 
-    fn next_packet(&mut self) -> Result<Option<Vec<u8>>, Error> {
-        if self.input.len() < 4 { return Ok(None); }
-        let len = u32::from_be_bytes(self.input[..4].try_into().unwrap()) as usize;
-        if !(5..=MAX_INCOMING).contains(&len) { return Err(self.disconnect(2, "bad packet length")); }
-        let tag = if self.recv_keys.is_some() { 16 } else { 0 };
-        if self.input.len() < 4 + len + tag { return Ok(None); }
-        let mut body = self.input[4..4 + len].to_vec();
-        if let Some(k) = self.recv_keys.as_mut() {
-            let (lb, t) = (self.input[..4].to_vec(), self.input[4 + len..4 + len + 16].to_vec());
-            if k.open(&lb, &mut body, &t).is_err() { return Err(self.disconnect(2, "packet failed authentication")); }
-        } else if (4 + len) % 8 != 0 { return Err(self.disconnect(2, "bad padding")); }
-        self.input.drain(..4 + len + tag);
-        let pad = body[0] as usize;
-        if pad < 4 || pad + 1 > body.len() { return Err(self.disconnect(2, "bad padding")); }
-        Ok(Some(body[1..body.len() - pad].to_vec()))
+        let mut scratch = core::mem::take(&mut self.rx_scratch);
+        let res = (|| -> Result<(), Error> {
+            while self.stage != Stage::Done {
+                if !self.input.is_empty() {
+                    if self.input.len() < 4 {
+                        let need = (4 - self.input.len()).min(bytes.len());
+                        self.input.push_slice(&bytes[..need]);
+                        bytes = &bytes[need..];
+                        if self.input.len() < 4 { return Ok(()); }
+                    }
+                    let slice = self.input.as_slice();
+                    let len = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+                    if !(5..=MAX_INCOMING).contains(&len) { return Err(self.disconnect(2, "bad packet length")); }
+                    let tag = if self.recv_keys.is_some() { 16 } else { 0 };
+                    let frame_len = 4 + len + tag;
+                    if self.input.len() < frame_len {
+                        let need = (frame_len - self.input.len()).min(bytes.len());
+                        if self.input.len().saturating_add(need) > MAX_RX_BUFFERED {
+                            return Err(self.disconnect(2, "receive buffer limit exceeded"));
+                        }
+                        self.input.push_slice(&bytes[..need]);
+                        bytes = &bytes[need..];
+                        if self.input.len() < frame_len { return Ok(()); }
+                    }
+                    let frame = &self.input.as_slice()[..frame_len];
+                    let range = match decode_frame_into(frame, len, &mut self.recv_keys, &mut scratch) {
+                        Ok(r) => r,
+                        Err(FrameError::Integrity) => return Err(self.disconnect(2, "packet failed authentication")),
+                        Err(FrameError::BadPadding) => return Err(self.disconnect(2, "bad padding")),
+                    };
+                    self.input.consume(frame_len);
+                    if let Err(e) = self.handle(&scratch[range]) {
+                        if self.stage != Stage::Done { return Err(self.disconnect(2, "protocol error")); }
+                        return Err(e);
+                    }
+                    continue;
+                }
+
+                // Zero-copy direct-slice fast path when `self.input` is empty.
+                if bytes.len() < 4 {
+                    if !bytes.is_empty() { self.input.push_slice(bytes); }
+                    return Ok(());
+                }
+                let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+                if !(5..=MAX_INCOMING).contains(&len) { return Err(self.disconnect(2, "bad packet length")); }
+                let tag = if self.recv_keys.is_some() { 16 } else { 0 };
+                let frame_len = 4 + len + tag;
+                if bytes.len() < frame_len {
+                    self.input.push_slice(bytes);
+                    return Ok(());
+                }
+                let frame = &bytes[..frame_len];
+                bytes = &bytes[frame_len..];
+                let range = match decode_frame_into(frame, len, &mut self.recv_keys, &mut scratch) {
+                    Ok(r) => r,
+                    Err(FrameError::Integrity) => return Err(self.disconnect(2, "packet failed authentication")),
+                    Err(FrameError::BadPadding) => return Err(self.disconnect(2, "bad padding")),
+                };
+                if let Err(e) = self.handle(&scratch[range]) {
+                    if self.stage != Stage::Done { return Err(self.disconnect(2, "protocol error")); }
+                    return Err(e);
+                }
+            }
+            Ok(())
+        })();
+        if scratch.capacity() > 64 * 1024 {
+            scratch.shrink_to(64 * 1024);
+        }
+        self.rx_scratch = scratch;
+        res
     }
 
     fn handle(&mut self, p: &[u8]) -> Result<(), Error> {
@@ -241,23 +312,25 @@ impl Server {
                 // Our own NEWKEYS went out in `kex_init`; the exchange is complete.
                 self.kex = None;
                 for m in core::mem::take(&mut self.deferred) { self.raw_packet(&m); }
-                for ch in self.channels.keys().copied().collect::<Vec<_>>() { self.flush(ch); }
+                if !self.channels.is_empty() {
+                    for ch in self.channels.keys().copied().collect::<Vec<_>>() { self.flush(ch); }
+                }
             }
             _ if self.kex.as_ref().is_some_and(|k| k.theirs.is_some()) => return Err(Error::Protocol),
             5 => {
                 let service = r.string()?;
                 if service != b"ssh-userauth" || self.stage != Stage::Auth { return Err(Error::Protocol); }
-                let mut w = Writer::new();
+                let mut w = Writer::with_capacity(17);
                 w.byte(6).string(b"ssh-userauth");
                 self.packet(w.finish());
-                if let Some(b) = self.config.banner.clone() { let mut w = Writer::new(); w.byte(53).string(b.as_bytes()).string(b""); self.packet(w.finish()); }
+                if let Some(b) = self.config.banner.clone() { let mut w = Writer::with_capacity(9 + b.len()); w.byte(53).string(b.as_bytes()).string(b""); self.packet(w.finish()); }
             }
             50 if self.stage == Stage::Auth => self.userauth(p)?,
             50 => {} // Already logged in: RFC 4252 says ignore.
             _ if self.stage != Stage::Connected => return Err(Error::Protocol),
             80 => {
                 let _name = r.string()?;
-                if r.bool()? { self.packet(alloc::vec![82]); }
+                if r.bool()? { self.packet_slice(&[82]); }
             }
             90 => self.channel_open(&mut r)?,
             93 => {
@@ -269,21 +342,33 @@ impl Server {
             94 | 95 => {
                 let ch = r.u32()?;
                 if kind == 95 { r.u32()?; }
-                let data = r.string()?.to_vec();
+                let data_slice = r.string()?;
                 let c = self.channels.get_mut(&ch).ok_or(Error::Protocol)?;
                 // A client that ignores our window is broken or hostile.
-                if data.len() as u32 > c.our_window { return Err(Error::Protocol); }
-                c.our_window -= data.len() as u32;
+                if data_slice.len() as u32 > c.our_window { return Err(Error::Protocol); }
+                c.our_window -= data_slice.len() as u32;
                 let refill = (c.our_window < WINDOW / 2).then(|| { let add = WINDOW - c.our_window; c.our_window = WINDOW; (c.remote, add) });
-                if let Some((remote, add)) = refill { let mut w = Writer::new(); w.byte(93).u32(remote).u32(add); self.packet(w.finish()); }
-                if kind == 94 { self.events.push_back(ServerEvent::Data { channel: ch, bytes: data }); }
+                let event_data = (kind == 94).then(|| data_slice.to_vec());
+                if let Some((remote, add)) = refill {
+                    let mut buf = [0u8; 9];
+                    buf[0] = 93;
+                    buf[1..5].copy_from_slice(&remote.to_be_bytes());
+                    buf[5..9].copy_from_slice(&add.to_be_bytes());
+                    self.packet_slice(&buf);
+                }
+                if let Some(bytes) = event_data { self.events.push_back(ServerEvent::Data { channel: ch, bytes }); }
             }
             96 => { let ch = r.u32()?; if self.channels.contains_key(&ch) { self.events.push_back(ServerEvent::Eof { channel: ch }); } }
             97 => {
                 let ch = r.u32()?;
                 let c = self.channels.get_mut(&ch).ok_or(Error::Protocol)?;
                 let (remote, sent) = (c.remote, c.close_sent);
-                if !sent { let mut w = Writer::new(); w.byte(97).u32(remote); self.packet(w.finish()); }
+                if !sent {
+                    let mut buf = [0u8; 5];
+                    buf[0] = 97;
+                    buf[1..5].copy_from_slice(&remote.to_be_bytes());
+                    self.packet_slice(&buf);
+                }
                 self.channels.remove(&ch);
                 self.events.push_back(ServerEvent::ChannelClosed { channel: ch });
             }
@@ -291,9 +376,7 @@ impl Server {
             99 | 100 => {}
             _ => {
                 // Unknown message: tell the client which one (RFC 4253 section 11.4).
-                let mut w = Writer::new();
-                w.byte(3).u32(0);
-                self.packet(w.finish());
+                self.packet_slice(&[3, 0, 0, 0, 0]);
             }
         }
         Ok(())
@@ -314,7 +397,7 @@ impl Server {
         let guess = r.bool()?;
         if !comp.0.split(',').any(|a| a == "none") || !comp.1.split(',').any(|a| a == "none") { return Err(self.no_algorithm()); }
         let names = self.kex_names();
-        let Some(method) = pick_theirs(&names, kex).and_then(Method::from_name) else { return Err(self.no_algorithm()) };
+        let Some(method) = pick_theirs(names, kex).and_then(Method::from_name) else { return Err(self.no_algorithm()) };
         if !hosts.split(',').any(|h| h == "ssh-ed25519") { return Err(self.no_algorithm()); }
         let Some(cipher) = pick_theirs(CIPHERS, c2s).filter(|c| s2c.split(',').any(|s| s == *c)) else { return Err(self.no_algorithm()) };
         if self.first_kex && kex.split(',').any(|k| k == "kex-strict-c-v00@openssh.com") {
@@ -345,13 +428,19 @@ impl Server {
         let h: [u8; 32] = Sha256::digest(hw.finish()).into();
         let sig = self.config.host_key.sign(&h);
         let session_id = *self.session_id.get_or_insert(h);
-        let n = if k.cipher.starts_with("aes256") { 32 } else { 16 };
-        let make = |iv: Vec<u8>, key: Vec<u8>| Keys {
-            cipher: if n == 32 { Cipher::A256(Aes256Gcm::new_from_slice(&key).unwrap()) } else { Cipher::A128(Aes128Gcm::new_from_slice(&key).unwrap()) },
-            iv: iv.try_into().unwrap(),
+        let aes256 = k.cipher.starts_with("aes256");
+        let make = |iv_letter: u8, key_letter: u8| Keys {
+            cipher: if aes256 {
+                let key = hybrid::derive_fixed::<32>(&kbytes, &h, &session_id, key_letter);
+                Cipher::A256(Aes256Gcm::new_from_slice(&key).unwrap())
+            } else {
+                let key = hybrid::derive_fixed::<16>(&kbytes, &h, &session_id, key_letter);
+                Cipher::A128(Aes128Gcm::new_from_slice(&key).unwrap())
+            },
+            iv: hybrid::derive_fixed::<12>(&kbytes, &h, &session_id, iv_letter),
         };
-        let send = make(hybrid::derive(&kbytes, &h, &session_id, b'B', 12), hybrid::derive(&kbytes, &h, &session_id, b'D', n));
-        self.pending_recv = Some(make(hybrid::derive(&kbytes, &h, &session_id, b'A', 12), hybrid::derive(&kbytes, &h, &session_id, b'C', n)));
+        let send = make(b'B', b'D');
+        self.pending_recv = Some(make(b'A', b'C'));
         let mut w = Writer::new();
         w.byte(31).string(&host).string(&q_s).string(&sig);
         let m = w.finish();
@@ -373,25 +462,25 @@ impl Server {
         if method == b"publickey" {
             let signed = r.bool()?;
             let alg = r.string()?;
-            let blob = r.string()?.to_vec();
-            let found = (alg == b"ssh-ed25519").then(|| self.config.authorized.iter().position(|k| k.blob == blob)).flatten();
+            let blob = r.string()?;
+            let found = (alg == b"ssh-ed25519").then(|| self.config.authorized.iter().position(|k| k.blob.as_slice() == blob)).flatten();
             match (found, signed) {
                 (Some(_), false) => {
-                    let mut w = Writer::new();
-                    w.byte(60).string(alg).string(&blob);
+                    let mut w = Writer::with_capacity(9 + alg.len() + blob.len());
+                    w.byte(60).string(alg).string(blob);
                     self.packet(w.finish());
                     return Ok(());
                 }
                 (Some(i), true) => {
                     let before_sig = p.len() - r.rest().len();
                     let sig = r.string()?;
-                    let mut data = Writer::new();
+                    let mut data = Writer::with_capacity(36 + before_sig);
                     data.string(&self.session_id.ok_or(Error::Protocol)?).raw(&p[..before_sig]);
-                    if keys::verify_host("ssh-ed25519", &blob, sig, &data.finish()).is_ok() {
+                    if keys::verify_host("ssh-ed25519", blob, sig, &data.finish()).is_ok() {
                         self.user = user;
                         self.key = Some(i);
                         self.stage = Stage::Connected;
-                        self.packet(alloc::vec![52]);
+                        self.packet_slice(&[52]);
                         self.events.push_back(ServerEvent::Authenticated { user: self.user.clone(), key: i });
                         return Ok(());
                     }
@@ -409,35 +498,39 @@ impl Server {
     }
 
     fn channel_open(&mut self, r: &mut Reader) -> Result<(), Error> {
-        let kind = r.string()?.to_vec();
+        let kind = r.string()?;
         let remote = r.u32()?;
         let their_window = r.u32()?;
         let their_max = r.u32()?.clamp(1024, MAX_PACKET * 8);
         if kind != b"session" || self.channels.len() >= MAX_CHANNELS {
             // 1 = administratively prohibited: forwarding is never offered.
-            let mut w = Writer::new();
+            let mut w = Writer::with_capacity(48);
             w.byte(92).u32(remote).u32(1).string(b"only session channels are offered").string(b"");
             self.packet(w.finish());
             return Ok(());
         }
         let ours = (0..).find(|n| !self.channels.contains_key(n)).unwrap();
-        self.channels.insert(ours, Channel { remote, our_window: WINDOW, their_window, their_max, held: Vec::new(), eof_sent: false, close_sent: false, started: false, pty: false });
-        let mut w = Writer::new();
-        w.byte(91).u32(remote).u32(ours).u32(WINDOW).u32(MAX_PACKET);
-        self.packet(w.finish());
+        self.channels.insert(ours, Channel { remote, our_window: WINDOW, their_window, their_max, held: ByteQueue::new(), eof_sent: false, close_sent: false, started: false, pty: false });
+        let mut buf = [0u8; 17];
+        buf[0] = 91;
+        buf[1..5].copy_from_slice(&remote.to_be_bytes());
+        buf[5..9].copy_from_slice(&ours.to_be_bytes());
+        buf[9..13].copy_from_slice(&WINDOW.to_be_bytes());
+        buf[13..17].copy_from_slice(&MAX_PACKET.to_be_bytes());
+        self.packet_slice(&buf);
         self.events.push_back(ServerEvent::ChannelOpen { channel: ours });
         Ok(())
     }
 
     fn channel_request(&mut self, r: &mut Reader) -> Result<(), Error> {
         let ch = r.u32()?;
-        let name = r.string()?.to_vec();
+        let name = r.string()?;
         let want = r.bool()?;
         let no_pty = self.authorized_key().is_some_and(|k| k.no_pty);
         let forced = self.authorized_key().and_then(|k| k.command.clone());
         let c = self.channels.get_mut(&ch).ok_or(Error::Protocol)?;
         let remote = c.remote;
-        let ok = match &name[..] {
+        let ok = match name {
             b"pty-req" if !no_pty && !c.pty => {
                 let term = utf8(r.string()?)?.into();
                 let (cols, rows) = (r.u32()?, r.u32()?);
@@ -447,7 +540,7 @@ impl Server {
             }
             b"shell" | b"exec" | b"subsystem" if !c.started => {
                 c.started = true;
-                let event = match (&forced, &name[..]) {
+                let event = match (&forced, name) {
                     (Some(cmd), _) => ServerEvent::Exec { channel: ch, command: cmd.as_bytes().to_vec() },
                     (None, b"shell") => ServerEvent::Shell { channel: ch },
                     (None, b"exec") => ServerEvent::Exec { channel: ch, command: r.string()?.to_vec() },
@@ -465,30 +558,73 @@ impl Server {
             // auth-agent-req@openssh.com, x11-req, env and anything else: no.
             _ => false,
         };
-        if want { let mut w = Writer::new(); w.byte(if ok { 99 } else { 100 }).u32(remote); self.packet(w.finish()); }
+        if want {
+            let mut buf = [0u8; 5];
+            buf[0] = if ok { 99 } else { 100 };
+            buf[1..5].copy_from_slice(&remote.to_be_bytes());
+            self.packet_slice(&buf);
+        }
         Ok(())
     }
 
     fn flush(&mut self, ch: u32) {
         if self.kex.is_some() { return; }
-        loop {
-            let Some(c) = self.channels.get_mut(&ch) else { return };
-            if c.held.is_empty() || c.their_window == 0 || c.close_sent { return; }
-            let n = c.held.len().min(c.their_window as usize).min(c.their_max as usize - 64);
-            let chunk: Vec<u8> = c.held.drain(..n).collect();
+        let Some(c) = self.channels.get_mut(&ch) else { return };
+        let max_chunk = c.their_max as usize - 64;
+        while !c.held.is_empty() && c.their_window > 0 && !c.close_sent {
+            let n = c.held.len().min(c.their_window as usize).min(max_chunk);
+            let mut hdr = [0u8; 9];
+            hdr[0] = 94;
+            hdr[1..5].copy_from_slice(&c.remote.to_be_bytes());
+            hdr[5..9].copy_from_slice(&(n as u32).to_be_bytes());
+            frame_packet_into(
+                &mut self.out,
+                &mut self.send_keys,
+                &mut *self.rng,
+                &hdr,
+                &c.held.as_slice()[..n],
+            );
+            c.held.consume(n);
             c.their_window -= n as u32;
-            let remote = c.remote;
-            let mut w = Writer::new();
-            w.byte(94).u32(remote).string(&chunk);
-            let m = w.finish();
-            self.raw_packet(&m);
         }
     }
 
     /// Output for the client on `channel` (stdout, or the PTY). Held while its window is full.
-    pub fn send(&mut self, channel: u32, bytes: &[u8]) {
-        if let Some(c) = self.channels.get_mut(&channel) { if !c.eof_sent { c.held.extend_from_slice(bytes); } }
-        self.flush(channel);
+    pub fn send(&mut self, channel: u32, mut bytes: &[u8]) {
+        if self.kex.is_none() {
+            if let Some(c) = self.channels.get_mut(&channel) {
+                if c.eof_sent { return; }
+                if c.held.is_empty() && !c.close_sent && c.their_window > 0 && !bytes.is_empty() {
+                    let max_chunk = c.their_max as usize - 64;
+                    while !bytes.is_empty() && c.their_window > 0 {
+                        let n = bytes.len().min(c.their_window as usize).min(max_chunk);
+                        let mut hdr = [0u8; 9];
+                        hdr[0] = 94;
+                        hdr[1..5].copy_from_slice(&c.remote.to_be_bytes());
+                        hdr[5..9].copy_from_slice(&(n as u32).to_be_bytes());
+                        frame_packet_into(
+                            &mut self.out,
+                            &mut self.send_keys,
+                            &mut *self.rng,
+                            &hdr,
+                            &bytes[..n],
+                        );
+                        c.their_window -= n as u32;
+                        bytes = &bytes[n..];
+                    }
+                    if !bytes.is_empty() {
+                        c.held.push_slice(bytes);
+                    }
+                    return;
+                }
+                c.held.push_slice(bytes);
+            } else {
+                return;
+            }
+            self.flush(channel);
+            return;
+        }
+        if let Some(c) = self.channels.get_mut(&channel) { if !c.eof_sent { c.held.push_slice(bytes); } }
     }
     /// Bytes still waiting for the client's window on `channel`.
     pub fn pending(&self, channel: u32) -> usize { self.channels.get(&channel).map_or(0, |c| c.held.len()) }
@@ -498,9 +634,19 @@ impl Server {
         let n = bytes.len().min(c.their_window as usize).min(c.their_max as usize - 64);
         if n == 0 { return; }
         c.their_window -= n as u32;
-        let mut w = Writer::new();
-        w.byte(95).u32(c.remote).u32(1).string(&bytes[..n]);
-        self.packet(w.finish());
+        let remote = c.remote;
+        if self.kex.is_some() && self.session_id.is_some() {
+            let mut w = Writer::with_capacity(13 + n);
+            w.byte(95).u32(remote).u32(1).string(&bytes[..n]);
+            self.deferred.push(w.finish());
+        } else {
+            let mut hdr = [0u8; 13];
+            hdr[0] = 95;
+            hdr[1..5].copy_from_slice(&remote.to_be_bytes());
+            hdr[5..9].copy_from_slice(&1u32.to_be_bytes());
+            hdr[9..13].copy_from_slice(&(n as u32).to_be_bytes());
+            frame_packet_into(&mut self.out, &mut self.send_keys, &mut *self.rng, &hdr, &bytes[..n]);
+        }
     }
     /// The program on `channel` finished with `status`: sends EOF, the status and CLOSE
     /// once the held output has gone out (call again after `receive` if `pending` > 0).
@@ -512,15 +658,22 @@ impl Server {
         let remote = c.remote;
         c.eof_sent = true;
         c.close_sent = true;
-        let mut w = Writer::new();
-        w.byte(96).u32(remote);
-        self.packet(w.finish());
-        let mut w = Writer::new();
-        w.byte(98).u32(remote).string(b"exit-status").byte(0).u32(status);
-        self.packet(w.finish());
-        let mut w = Writer::new();
-        w.byte(97).u32(remote);
-        self.packet(w.finish());
+        let mut eof = [0u8; 5];
+        eof[0] = 96;
+        eof[1..5].copy_from_slice(&remote.to_be_bytes());
+        self.packet_slice(&eof);
+        let mut st = [0u8; 25];
+        st[0] = 98;
+        st[1..5].copy_from_slice(&remote.to_be_bytes());
+        st[5..9].copy_from_slice(&11u32.to_be_bytes());
+        st[9..20].copy_from_slice(b"exit-status");
+        st[20] = 0;
+        st[21..25].copy_from_slice(&status.to_be_bytes());
+        self.packet_slice(&st);
+        let mut close = [0u8; 5];
+        close[0] = 97;
+        close[1..5].copy_from_slice(&remote.to_be_bytes());
+        self.packet_slice(&close);
         true
     }
     /// Ends the whole connection politely.
