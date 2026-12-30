@@ -13,6 +13,205 @@ use alloc::vec::Vec;
 
 use crate::message::{self, Message};
 
+const ONES: u64 = 0x0101_0101_0101_0101;
+const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Borrow-free SWAR byte-equality mask: bit 7 of each matching lane is set, zero false positives.
+#[inline(always)]
+fn eq_mask_u64(word: u64, splat: u64) -> u64 {
+    let x = word ^ splat;
+    !(((x & LOW7).wrapping_add(LOW7)) | x | LOW7)
+}
+
+#[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let splat = (needle as u64) * ONES;
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let m = eq_mask_u64(w, splat);
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn find_escape(bytes: &[u8]) -> Option<usize> {
+    const TAB: u64 = (b'\t' as u64) * ONES;
+    const LF: u64 = (b'\n' as u64) * ONES;
+    const CR: u64 = (b'\r' as u64) * ONES;
+    const BS: u64 = (b'\\' as u64) * ONES;
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let m = eq_mask_u64(w, TAB) | eq_mask_u64(w, LF) | eq_mask_u64(w, CR) | eq_mask_u64(w, BS);
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if matches!(bytes[i], b'\t' | b'\n' | b'\r' | b'\\') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn push_u64(mut v: u64, out: &mut String) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_i64(v: i64, out: &mut String) {
+    if v < 0 {
+        out.push('-');
+        push_u64(v.unsigned_abs(), out);
+    } else {
+        push_u64(v as u64, out);
+    }
+}
+
+#[inline(always)]
+fn eq_ascii_ci(a: &[u8], lower: &[u8]) -> bool {
+    a.len() == lower.len()
+        && a.iter()
+            .zip(lower)
+            .all(|(&x, &y)| x == y || (y.is_ascii_lowercase() && x == y - 32))
+}
+
+#[inline(always)]
+fn starts_with_ascii_ci(hay: &[u8], lower_prefix: &[u8]) -> bool {
+    hay.len() >= lower_prefix.len() && eq_ascii_ci(&hay[..lower_prefix.len()], lower_prefix)
+}
+
+#[inline(always)]
+fn is_ascii_ws(b: u8) -> bool {
+    b <= b' ' && matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+#[inline]
+fn trim_tag(raw: &str) -> &[u8] {
+    let bytes = raw.as_bytes();
+    let mut lo = 0;
+    let mut hi = bytes.len();
+    while lo < hi && is_ascii_ws(bytes[lo]) {
+        lo += 1;
+    }
+    while hi > lo && is_ascii_ws(bytes[hi - 1]) {
+        hi -= 1;
+    }
+    let slice = &bytes[lo..hi];
+    if slice.first().is_some_and(|&b| b >= 0x80) || slice.last().is_some_and(|&b| b >= 0x80) {
+        raw.trim().as_bytes()
+    } else {
+        slice
+    }
+}
+
+#[inline]
+fn is_block_tag(tag: &[u8]) -> bool {
+    const BLOCKS: [&[u8]; 10] = [
+        b"br", b"p", b"/p", b"div", b"/div", b"tr", b"li", b"h1", b"h2", b"h3",
+    ];
+    for &t in &BLOCKS {
+        if tag.len() >= t.len()
+            && eq_ascii_ci(&tag[..t.len()], t)
+            && (tag.len() == t.len() || tag[t.len()] == b' ' || tag[t.len()] == b'/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Decodes the 6 HTML entities matching the original chained `.replace()` calls identically.
+fn decode_html_entities(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let Some(first) = find_byte(bytes, b'&') else {
+        return src.to_string();
+    };
+    let mut out = String::with_capacity(src.len());
+    let mut start = 0;
+    let mut i = first;
+    loop {
+        out.push_str(&src[start..i]);
+        let tail = &bytes[i + 1..];
+        if tail.starts_with(b"nbsp;") {
+            out.push(' ');
+            start = i + 6;
+        } else if tail.starts_with(b"amp;") {
+            let after = &tail[4..];
+            if after.starts_with(b"lt;")
+                || after.starts_with(b"gt;")
+                || after.starts_with(b"quot;")
+                || after.starts_with(b"#39;")
+            {
+                return src
+                    .replace("&nbsp;", " ")
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&#39;", "'");
+            }
+            out.push('&');
+            start = i + 5;
+        } else if tail.starts_with(b"lt;") {
+            out.push('<');
+            start = i + 4;
+        } else if tail.starts_with(b"gt;") {
+            out.push('>');
+            start = i + 4;
+        } else if tail.starts_with(b"quot;") {
+            out.push('"');
+            start = i + 6;
+        } else if tail.starts_with(b"#39;") {
+            out.push('\'');
+            start = i + 5;
+        } else {
+            out.push('&');
+            start = i + 1;
+        }
+        match find_byte(&bytes[start..], b'&') {
+            Some(off) => i = start + off,
+            None => {
+                out.push_str(&src[start..]);
+                return out;
+            }
+        }
+    }
+}
+
 /// The flags Valentine shows and changes.
 pub mod flag {
     pub const SEEN: u8 = 1;
@@ -63,7 +262,15 @@ impl Role {
         match self { Role::Inbox => "inbox", Role::Drafts => "drafts", Role::Sent => "sent", Role::Archive => "archive", Role::Junk => "junk", Role::Trash => "trash", Role::Other => "other" }
     }
     fn from_word(w: &str) -> Role {
-        [Role::Inbox, Role::Drafts, Role::Sent, Role::Archive, Role::Junk, Role::Trash].into_iter().find(|r| r.word() == w).unwrap_or(Role::Other)
+        match w {
+            "inbox" => Role::Inbox,
+            "drafts" => Role::Drafts,
+            "sent" => Role::Sent,
+            "archive" => Role::Archive,
+            "junk" => Role::Junk,
+            "trash" => Role::Trash,
+            _ => Role::Other,
+        }
     }
     /// The name Valentine shows for the folder.
     pub fn label(self) -> Option<&'static str> {
@@ -179,36 +386,75 @@ pub const SNIPPET_CHARS: usize = 600;
 /// One line of up to `n` characters from a message's text, quoted lines and
 /// signature skipped.
 pub fn snippet(m: &Message, n: usize) -> String {
-    let text = m.text.clone().or_else(|| m.html.as_deref().map(strip_html)).unwrap_or_default();
+    let html_owned;
+    let text = match m.text.as_deref() {
+        Some(t) => t,
+        None => match m.html.as_deref() {
+            Some(h) => { html_owned = strip_html(h); html_owned.as_str() }
+            None => "",
+        },
+    };
     let mut out = String::new();
+    let mut chars = 0usize;
     for line in text.lines() {
         let l = line.trim();
         if l == "--" || l == "-- " { break; }
         if l.is_empty() || l.starts_with('>') { continue; }
-        if !out.is_empty() { out.push(' '); }
+        if !out.is_empty() { out.push(' '); chars += 1; }
         out.push_str(l);
-        if out.chars().count() >= n { break; }
+        chars += l.chars().count();
+        if chars >= n { break; }
     }
-    out.chars().take(n).collect()
+    if chars <= n { out } else { out.chars().take(n).collect() }
 }
 
 /// The visible text of HTML, roughly: tags dropped, common entities decoded, script
 /// and style skipped.
 pub fn strip_html(h: &str) -> String {
-    let mut out = String::new();
-    let mut rest = h;
-    let mut skip_until: Option<&str> = None;
-    while let Some(lt) = rest.find('<') {
-        if skip_until.is_none() { out.push_str(&rest[..lt]); }
-        let Some(gt) = rest[lt..].find('>') else { rest = ""; break };
-        let tag = rest[lt + 1..lt + gt].trim().to_ascii_lowercase();
-        rest = &rest[lt + gt + 1..];
-        if let Some(end) = skip_until { if tag.starts_with(end) { skip_until = None; } continue; }
-        if tag.starts_with("script") { skip_until = Some("/script"); } else if tag.starts_with("style") { skip_until = Some("/style"); }
-        if ["br", "p", "/p", "div", "/div", "tr", "li", "h1", "h2", "h3"].iter().any(|t| tag == *t || tag.starts_with(&format!("{t} ")) || tag.starts_with(&format!("{t}/"))) { out.push('\n'); }
+    let bytes = h.as_bytes();
+    let mut out = String::with_capacity(h.len());
+    let mut pos = 0usize;
+    let mut skip_until: Option<&'static [u8]> = None;
+    let mut has_amp = false;
+    while let Some(rel) = find_byte(&bytes[pos..], b'<') {
+        let lt = pos + rel;
+        if skip_until.is_none() && lt > pos {
+            let chunk = &h[pos..lt];
+            if !has_amp && find_byte(chunk.as_bytes(), b'&').is_some() {
+                has_amp = true;
+            }
+            out.push_str(chunk);
+        }
+        let Some(gt_rel) = find_byte(&bytes[lt..], b'>') else {
+            pos = bytes.len();
+            break;
+        };
+        let gt = lt + gt_rel;
+        let tag = trim_tag(&h[lt + 1..gt]);
+        pos = gt + 1;
+        if let Some(end) = skip_until {
+            if starts_with_ascii_ci(tag, end) {
+                skip_until = None;
+            }
+            continue;
+        }
+        if starts_with_ascii_ci(tag, b"script") {
+            skip_until = Some(b"/script");
+        } else if starts_with_ascii_ci(tag, b"style") {
+            skip_until = Some(b"/style");
+        }
+        if is_block_tag(tag) {
+            out.push('\n');
+        }
     }
-    if skip_until.is_none() { out.push_str(rest); }
-    out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'")
+    if skip_until.is_none() && pos < bytes.len() {
+        let chunk = &h[pos..];
+        if !has_amp && find_byte(chunk.as_bytes(), b'&').is_some() {
+            has_amp = true;
+        }
+        out.push_str(chunk);
+    }
+    if has_amp { decode_html_entities(&out) } else { out }
 }
 
 impl Summary {
@@ -281,21 +527,104 @@ pub fn folder_dir(account: &str, folder: &str, uid_validity: u32) -> String {
 fn safe(s: &str) -> String { s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect() }
 fn fnv(b: &[u8]) -> u32 { b.iter().fold(0x811c_9dc5u32, |h, c| (h ^ *c as u32).wrapping_mul(0x0100_0193)) }
 
+#[inline]
 fn esc(s: &str, out: &mut String) {
-    for c in s.chars() { match c { '\t' => out.push_str("\\t"), '\n' => out.push_str("\\n"), '\r' => {}, '\\' => out.push_str("\\\\"), c => out.push(c) } }
-}
-fn unesc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut it = s.chars();
-    while let Some(c) = it.next() {
-        if c != '\\' { out.push(c); continue; }
-        match it.next() { Some('t') => out.push('\t'), Some('n') => out.push('\n'), Some(c) => out.push(c), None => {} }
+    let bytes = s.as_bytes();
+    let Some(mut i) = find_escape(bytes) else {
+        out.push_str(s);
+        return;
+    };
+    let mut start = 0;
+    loop {
+        out.push_str(&s[start..i]);
+        match bytes[i] {
+            b'\t' => out.push_str("\\t"),
+            b'\n' => out.push_str("\\n"),
+            b'\\' => out.push_str("\\\\"),
+            _ => {}
+        }
+        start = i + 1;
+        match find_escape(&bytes[start..]) {
+            Some(off) => i = start + off,
+            None => {
+                out.push_str(&s[start..]);
+                return;
+            }
+        }
     }
+}
+
+#[inline]
+fn unesc_into(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let Some(mut i) = find_byte(bytes, b'\\') else {
+        out.push_str(s);
+        return;
+    };
+    let mut start = 0;
+    loop {
+        out.push_str(&s[start..i]);
+        let next = i + 1;
+        if next >= bytes.len() {
+            return;
+        }
+        match bytes[next] {
+            b't' => { out.push('\t'); start = next + 1; }
+            b'n' => { out.push('\n'); start = next + 1; }
+            b if b < 128 => { out.push(b as char); start = next + 1; }
+            _ => {
+                let Some(c) = s[next..].chars().next() else { return };
+                out.push(c);
+                start = next + c.len_utf8();
+            }
+        }
+        match find_byte(&bytes[start..], b'\\') {
+            Some(off) => i = start + off,
+            None => {
+                out.push_str(&s[start..]);
+                return;
+            }
+        }
+    }
+}
+
+#[inline]
+fn unesc_owned(s: &str) -> String {
+    if find_byte(s.as_bytes(), b'\\').is_none() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    unesc_into(s, &mut out);
     out
 }
-fn line(out: &mut String, fields: &[&str]) {
-    for (i, f) in fields.iter().enumerate() { if i > 0 { out.push('\t'); } esc(f, out); }
-    out.push('\n');
+
+#[inline]
+fn unesc_borrow<'a>(s: &'a str, scratch: &'a mut String) -> &'a str {
+    if find_byte(s.as_bytes(), b'\\').is_none() {
+        return s;
+    }
+    scratch.clear();
+    scratch.reserve(s.len());
+    unesc_into(s, scratch);
+    scratch.as_str()
+}
+
+#[inline(always)]
+fn tab_esc(out: &mut String, s: &str) {
+    out.push('\t');
+    esc(s, out);
+}
+
+#[inline(always)]
+fn tab_u64(out: &mut String, v: u64) {
+    out.push('\t');
+    push_u64(v, out);
+}
+
+#[inline(always)]
+fn tab_i64(out: &mut String, v: i64) {
+    out.push('\t');
+    push_i64(v, out);
 }
 
 impl Mailstore {
@@ -327,17 +656,60 @@ impl Mailstore {
     }
 
     pub fn to_text(&self) -> String {
-        let mut out = String::from("# Valentine mail store 1\n");
+        let mut est = 24usize;
         for a in &self.accounts {
-            let (ip, sp) = (a.imap_port.to_string(), a.smtp_port.to_string());
-            line(&mut out, &["account", &a.id, &a.name, &a.email, &a.user, &a.imap_host, &ip, &a.smtp_host, &sp, if a.sign_in == SignIn::OAuth { "oauth" } else { "password" }, &a.entry, &a.signature]);
+            est += 32 + a.id.len() + a.name.len() + a.email.len() + a.user.len()
+                + a.imap_host.len() + a.smtp_host.len() + a.entry.len() + a.signature.len();
         }
         for f in &self.folders {
-            let (v, n) = (f.uid_validity.to_string(), f.uid_next.to_string());
-            line(&mut out, &["folder", &f.account, &f.name, f.role.map_or("", Role::word), &v, &n]);
+            est += 32 + f.account.len() + f.name.len();
             for m in &f.mail {
-                let (uid, fl, d, sz, at) = (m.uid.to_string(), m.flags.to_string(), m.date.to_string(), m.size.to_string(), m.attachments.to_string());
-                line(&mut out, &["mail", &uid, &fl, &d, &m.from, &m.to, &m.cc, &m.subject, &m.message_id, &m.in_reply_to, &m.references, &sz, &m.snippet, &at, if m.cached { "1" } else { "0" }]);
+                est += 48 + m.from.len() + m.to.len() + m.cc.len() + m.subject.len()
+                    + m.message_id.len() + m.in_reply_to.len() + m.references.len() + m.snippet.len();
+            }
+        }
+        let mut out = String::with_capacity(est);
+        out.push_str("# Valentine mail store 1\n");
+        for a in &self.accounts {
+            out.push_str("account");
+            tab_esc(&mut out, &a.id);
+            tab_esc(&mut out, &a.name);
+            tab_esc(&mut out, &a.email);
+            tab_esc(&mut out, &a.user);
+            tab_esc(&mut out, &a.imap_host);
+            tab_u64(&mut out, a.imap_port as u64);
+            tab_esc(&mut out, &a.smtp_host);
+            tab_u64(&mut out, a.smtp_port as u64);
+            out.push_str(if a.sign_in == SignIn::OAuth { "\toauth" } else { "\tpassword" });
+            tab_esc(&mut out, &a.entry);
+            tab_esc(&mut out, &a.signature);
+            out.push('\n');
+        }
+        for f in &self.folders {
+            out.push_str("folder");
+            tab_esc(&mut out, &f.account);
+            tab_esc(&mut out, &f.name);
+            out.push('\t');
+            out.push_str(f.role.map_or("", Role::word));
+            tab_u64(&mut out, f.uid_validity as u64);
+            tab_u64(&mut out, f.uid_next as u64);
+            out.push('\n');
+            for m in &f.mail {
+                out.push_str("mail");
+                tab_u64(&mut out, m.uid as u64);
+                tab_u64(&mut out, m.flags as u64);
+                tab_i64(&mut out, m.date);
+                tab_esc(&mut out, &m.from);
+                tab_esc(&mut out, &m.to);
+                tab_esc(&mut out, &m.cc);
+                tab_esc(&mut out, &m.subject);
+                tab_esc(&mut out, &m.message_id);
+                tab_esc(&mut out, &m.in_reply_to);
+                tab_esc(&mut out, &m.references);
+                tab_u64(&mut out, m.size as u64);
+                tab_esc(&mut out, &m.snippet);
+                tab_u64(&mut out, m.attachments as u64);
+                out.push_str(if m.cached { "\t1\n" } else { "\t0\n" });
             }
         }
         out
@@ -345,23 +717,82 @@ impl Mailstore {
 
     pub fn parse(text: &str) -> Mailstore {
         let mut s = Mailstore::default();
+        let mut scratch = String::new();
         for l in text.lines() {
-            let f: Vec<String> = l.split('\t').map(unesc).collect();
-            let g = |i: usize| f.get(i).cloned().unwrap_or_default();
-            match f[0].as_str() {
-                "account" if f.len() >= 11 => s.accounts.push(Account {
-                    id: g(1), name: g(2), email: g(3), user: g(4), imap_host: g(5), imap_port: g(6).parse().unwrap_or(993), smtp_host: g(7), smtp_port: g(8).parse().unwrap_or(465),
-                    sign_in: if g(9) == "oauth" { SignIn::OAuth } else { SignIn::Password }, entry: g(10), signature: g(11),
-                }),
-                "folder" if f.len() >= 6 => s.folders.push(Folder {
-                    account: g(1), name: g(2), role: if g(3).is_empty() { None } else { Some(Role::from_word(&g(3))) }, uid_validity: g(4).parse().unwrap_or(0), uid_next: g(5).parse().unwrap_or(0), mail: Vec::new(),
-                }),
-                "mail" if f.len() >= 15 => if let Some(folder) = s.folders.last_mut() {
-                    folder.put(Summary {
-                        uid: g(1).parse().unwrap_or(0), flags: g(2).parse().unwrap_or(0), date: g(3).parse().unwrap_or(0), from: g(4), to: g(5), cc: g(6), subject: g(7),
-                        message_id: g(8), in_reply_to: g(9), references: g(10), size: g(11).parse().unwrap_or(0), snippet: g(12), attachments: g(13).parse().unwrap_or(0), cached: g(14) == "1",
+            let mut raw = [""; 15];
+            let mut nf = 0usize;
+            for part in l.split('\t') {
+                if nf < 15 {
+                    raw[nf] = part;
+                }
+                nf += 1;
+            }
+            if nf == 0 {
+                continue;
+            }
+            let tag = unesc_borrow(raw[0], &mut scratch);
+            match tag {
+                "mail" if nf >= 15 => {
+                    if let Some(folder) = s.folders.last_mut() {
+                        let uid = unesc_borrow(raw[1], &mut scratch).parse().unwrap_or(0);
+                        let flags = unesc_borrow(raw[2], &mut scratch).parse().unwrap_or(0);
+                        let date = unesc_borrow(raw[3], &mut scratch).parse().unwrap_or(0);
+                        let from = unesc_owned(raw[4]);
+                        let to = unesc_owned(raw[5]);
+                        let cc = unesc_owned(raw[6]);
+                        let subject = unesc_owned(raw[7]);
+                        let message_id = unesc_owned(raw[8]);
+                        let in_reply_to = unesc_owned(raw[9]);
+                        let references = unesc_owned(raw[10]);
+                        let size = unesc_borrow(raw[11], &mut scratch).parse().unwrap_or(0);
+                        let snippet = unesc_owned(raw[12]);
+                        let attachments = unesc_borrow(raw[13], &mut scratch).parse().unwrap_or(0);
+                        let cached = unesc_borrow(raw[14], &mut scratch) == "1";
+                        let summary = Summary {
+                            uid, flags, date, from, to, cc, subject, message_id,
+                            in_reply_to, references, size, snippet, attachments, cached,
+                        };
+                        if folder.mail.last().is_none_or(|m| m.uid < uid) {
+                            folder.mail.push(summary);
+                        } else {
+                            folder.put(summary);
+                        }
+                    }
+                }
+                "folder" if nf >= 6 => {
+                    let account = unesc_owned(raw[1]);
+                    let name = unesc_owned(raw[2]);
+                    let role = {
+                        let w = unesc_borrow(raw[3], &mut scratch);
+                        if w.is_empty() { None } else { Some(Role::from_word(w)) }
+                    };
+                    let uid_validity = unesc_borrow(raw[4], &mut scratch).parse().unwrap_or(0);
+                    let uid_next = unesc_borrow(raw[5], &mut scratch).parse().unwrap_or(0);
+                    s.folders.push(Folder {
+                        account, name, role, uid_validity, uid_next, mail: Vec::new(),
                     });
-                },
+                }
+                "account" if nf >= 11 => {
+                    let id = unesc_owned(raw[1]);
+                    let name = unesc_owned(raw[2]);
+                    let email = unesc_owned(raw[3]);
+                    let user = unesc_owned(raw[4]);
+                    let imap_host = unesc_owned(raw[5]);
+                    let imap_port = unesc_borrow(raw[6], &mut scratch).parse().unwrap_or(993);
+                    let smtp_host = unesc_owned(raw[7]);
+                    let smtp_port = unesc_borrow(raw[8], &mut scratch).parse().unwrap_or(465);
+                    let sign_in = if unesc_borrow(raw[9], &mut scratch) == "oauth" {
+                        SignIn::OAuth
+                    } else {
+                        SignIn::Password
+                    };
+                    let entry = unesc_owned(raw[10]);
+                    let signature = if nf >= 12 { unesc_owned(raw[11]) } else { String::new() };
+                    s.accounts.push(Account {
+                        id, name, email, user, imap_host, imap_port, smtp_host, smtp_port,
+                        sign_in, entry, signature,
+                    });
+                }
                 _ => {}
             }
         }
@@ -397,5 +828,29 @@ mod tests {
         assert_eq!(Role::of("INBOX.Spam", &[]), Role::Junk);
         assert!(body_path(&a.id, "INBOX", 7, 3).ends_with("-7/3.eml"));
         assert_eq!(strip_html("<p>Hi&nbsp;<b>you</b></p><style>x{}</style><script>bad()</script>ok"), "\nHi you\nok");
+    }
+
+    #[test]
+    fn fast_paths_match_edge_cases() {
+        // Escaped record tag, UTF-8 after backslash, trailing backslash, negative timestamp,
+        // out-of-order and duplicate UIDs.
+        let raw = "\
+# comment\n\
+\\mail\t9\t1\t-42\tA\\é\tB\t\tSub\\tLine\\nEnd\tM9\t\t\t7\tS\\\t0\t1\n";
+        let mut s = Mailstore::default();
+        s.folders.push(Folder { account: "a".into(), name: "INBOX".into(), ..Folder::default() });
+        let with_folder = format!("folder\ta\tINBOX\tinbox\t1\t10\n{raw}mail\t3\t2\t5\tf\tt\t\ts\tm\t\t\t1\ts\t0\t0\nmail\t9\t4\t99\tf2\tt2\t\ts2\tm2\t\t\t2\ts2\t1\t1\n");
+        let parsed = Mailstore::parse(&with_folder);
+        assert_eq!(parsed.folders[0].mail.len(), 2);
+        assert_eq!(parsed.folders[0].mail[0].uid, 3);
+        assert_eq!(parsed.folders[0].mail[1].uid, 9);
+        assert_eq!(parsed.folders[0].mail[1].date, 99);
+        assert_eq!(parsed.folders[0].mail[1].flags, 4);
+        assert_eq!(Mailstore::parse(&parsed.to_text()), parsed);
+
+        // Chained &amp; entities + uppercase SCRIPT/STYLE + split tag + trailing unclosed tag.
+        assert_eq!(strip_html("&amp;lt;x&amp;gt; &amp;nbsp; &amp;quot; &amp;#39;"), "<x> &nbsp; \" '");
+        assert_eq!(strip_html("<DIV class=\"a\">one<BR/>two</DIV><SCRIPT>ignore</SCRIPT>three<unclosed"), "\none\ntwo\nthree");
+        assert_eq!(strip_html("plain no tags"), "plain no tags");
     }
 }
