@@ -35,11 +35,14 @@ fn canonical_f32_nan() -> f32 {
 
 #[inline]
 fn canonicalize_f32(x: f32) -> f32 {
-    if x.is_nan() {
-        canonical_f32_nan()
+    // Perform the select in integer bit space so LLVM cannot fold away NaN payload canonicalization.
+    let bits = x.to_bits();
+    let clean = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        CANONICAL_F32_NAN_BITS
     } else {
-        x
-    }
+        bits
+    };
+    f32::from_bits(clean)
 }
 
 /// Exact IEEE-754 round-to-nearest-even `f32` square root in pure `#![no_std]` Rust.
@@ -50,112 +53,157 @@ fn canonicalize_f32(x: f32) -> f32 {
 /// - `sqrt(x < 0.0)` -> canonical quiet NaN
 /// - `sqrt(+inf)` -> `+inf`
 /// - Finite positive `x` (normal or subnormal) -> correctly rounded `f32`.
+#[inline]
 pub fn f32_sqrt(x: f32) -> f32 {
-    if x.is_nan() {
-        return canonical_f32_nan();
-    }
-    let bits = x.to_bits();
-    // Preserve sign of +0.0 and -0.0.
-    if (bits & 0x7fff_ffff) == 0 {
-        return x;
-    }
-    // Any negative non-zero value (including -inf) yields NaN.
-    if (bits & 0x8000_0000) != 0 {
-        return canonical_f32_nan();
-    }
-    // +inf -> +inf.
-    if bits == 0x7f80_0000 {
-        return x;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: ARMv8 NEON `fsqrt` is unconditionally available on `aarch64` and
+        // computes IEEE-754 round-to-nearest-even `sqrt` (preserving `±0.0` and `+inf`).
+        let r = unsafe {
+            use core::arch::aarch64::{vdup_n_f32, vget_lane_f32, vsqrt_f32};
+            vget_lane_f32::<0>(vsqrt_f32(vdup_n_f32(x)))
+        };
+        return canonicalize_f32(r);
     }
 
-    let mut ix = bits as i32;
-    let mut m = ix >> 23;
-    if m == 0 {
-        // Subnormal: effective biased exponent is 1 before normalization.
-        m = 1;
-        while (ix & 0x0080_0000) == 0 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+    {
+        // SAFETY: SSE `sqrtss` is available under `target_feature = "sse"` and computes
+        // IEEE-754 round-to-nearest-even `sqrt`.
+        let r = unsafe {
+            use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+            _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x)))
+        };
+        return canonicalize_f32(r);
+    }
+
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "sse")
+    )))]
+    {
+        if x.is_nan() {
+            return canonical_f32_nan();
+        }
+        let bits = x.to_bits();
+        // Preserve sign of +0.0 and -0.0.
+        if (bits & 0x7fff_ffff) == 0 {
+            return x;
+        }
+        // Any negative non-zero value (including -inf) yields NaN.
+        if (bits & 0x8000_0000) != 0 {
+            return canonical_f32_nan();
+        }
+        // +inf -> +inf.
+        if bits == 0x7f80_0000 {
+            return x;
+        }
+
+        let mut ix = bits as i32;
+        let mut m = ix >> 23;
+        if m == 0 {
+            // Subnormal: effective biased exponent is 1 before normalization.
+            m = 1;
+            while (ix & 0x0080_0000) == 0 {
+                ix <<= 1;
+                m -= 1;
+            }
+        }
+        // Unbias exponent.
+        m -= 127;
+        ix = (ix & 0x007f_ffff) | 0x0080_0000;
+        if (m & 1) != 0 {
             ix <<= 1;
-            m -= 1;
         }
-    }
-    // Unbias exponent.
-    m -= 127;
-    ix = (ix & 0x007f_ffff) | 0x0080_0000;
-    if (m & 1) != 0 {
-        ix <<= 1;
-    }
-    m >>= 1;
+        m >>= 1;
 
-    // Bit-by-bit square root producing 25 bits (24 significand + 1 round bit)
-    // with exact non-zero remainder in `ix` acting as the sticky bit.
-    ix <<= 1;
-    let mut q: i32 = 0;
-    let mut s: i32 = 0;
-    let mut r: i32 = 0x0100_0000;
-    while r != 0 {
-        let t = s + r;
-        if t <= ix {
-            s = t + r;
-            ix -= t;
-            q += r;
+        // Bit-by-bit square root producing 25 bits (24 significand + 1 round bit)
+        // with exact non-zero remainder in `ix` acting as the sticky bit.
+        ix <<= 1;
+        let mut q: i32 = 0;
+        let mut s: i32 = 0;
+        let mut r: i32 = 0x0100_0000;
+        while r != 0 {
+            let t = s + r;
+            if t <= ix {
+                s = t + r;
+                ix -= t;
+                q += r;
+            }
+            ix <<= 1;
+            r >>= 1;
         }
-        ix <<= 1;
-        r >>= 1;
-    }
 
-    // Round to nearest, ties to even.
-    let round_bit = q & 1;
-    let sticky = ix != 0;
-    let mut mant = q >> 1;
-    if round_bit != 0 && (sticky || (mant & 1) != 0) {
-        mant += 1;
-    }
+        // Round to nearest, ties to even.
+        let round_bit = q & 1;
+        let sticky = ix != 0;
+        let mut mant = q >> 1;
+        if round_bit != 0 && (sticky || (mant & 1) != 0) {
+            mant += 1;
+        }
 
-    // Reassemble biased exponent + mantissa (any mantissa carry into bit 24
-    // naturally increments the biased exponent by 1).
-    let biased_exp = m + 127;
-    let out_bits = ((biased_exp << 23) + (mant - 0x0080_0000)) as u32;
-    f32::from_bits(out_bits)
+        // Reassemble biased exponent + mantissa (any mantissa carry into bit 24
+        // naturally increments the biased exponent by 1).
+        let biased_exp = m + 127;
+        let out_bits = ((biased_exp << 23) + (mant - 0x0080_0000)) as u32;
+        f32::from_bits(out_bits)
+    }
 }
 
 /// Exact IEEE-754 single-rounding `f32` fused multiply-add (`a * b + c`) in pure `#![no_std]` Rust.
 ///
-/// Uses exact `f64` product (24 + 24 = 48 <= 53 bits) combined with Dekker/Knuth `TwoSum`
-/// and Boldo-Melquiond round-to-odd in `f64` to eliminate double rounding when narrowing to `f32`.
+/// Uses hardware IEEE-754 single-rounding FMA on `aarch64`, or exact `f64` product
+/// (24 + 24 = 48 <= 53 bits) combined with Dekker/Knuth `TwoSum` and Boldo-Melquiond
+/// round-to-odd in `f64` elsewhere to eliminate double rounding when narrowing to `f32`.
+#[inline]
 pub fn f32_fma(a: f32, b: f32, c: f32) -> f32 {
-    if a.is_nan() || b.is_nan() || c.is_nan() {
-        return canonical_f32_nan();
-    }
-    if a.is_infinite() || b.is_infinite() || c.is_infinite() {
-        return canonicalize_f32(((a as f64) * (b as f64) + (c as f64)) as f32);
-    }
-
-    let p = (a as f64) * (b as f64);
-    let cd = c as f64;
-
-    // Exact signed-zero rule: (-0.0) + (-0.0) = -0.0, otherwise +0.0.
-    if p == 0.0 && cd == 0.0 {
-        return (p + cd) as f32;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: ARMv8 NEON `fmla` is unconditionally available on `aarch64` and computes
+        // IEEE-754 single-rounding `c + a * b`.
+        let r = unsafe {
+            use core::arch::aarch64::{vdup_n_f32, vfma_f32, vget_lane_f32};
+            vget_lane_f32::<0>(vfma_f32(vdup_n_f32(c), vdup_n_f32(a), vdup_n_f32(b)))
+        };
+        return canonicalize_f32(r);
     }
 
-    // Error-free transformation (TwoSum): s + err == p + cd exactly.
-    let mut s = p + cd;
-    let v = s - p;
-    let err = (p - (s - v)) + (cd - v);
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        if a.is_nan() || b.is_nan() || c.is_nan() {
+            return canonical_f32_nan();
+        }
+        if a.is_infinite() || b.is_infinite() || c.is_infinite() {
+            return canonicalize_f32(((a as f64) * (b as f64) + (c as f64)) as f32);
+        }
 
-    // Round-to-odd in f64 ensures casting `s as f32` has zero double-rounding error.
-    if err != 0.0 && s != 0.0 && s.is_finite() {
-        let bits = s.to_bits();
-        if (bits & 1) == 0 {
-            if (err > 0.0) == (s > 0.0) {
-                s = f64::from_bits(bits + 1);
-            } else {
-                s = f64::from_bits(bits - 1);
+        let p = (a as f64) * (b as f64);
+        let cd = c as f64;
+
+        // Exact signed-zero rule: (-0.0) + (-0.0) = -0.0, otherwise +0.0.
+        if p == 0.0 && cd == 0.0 {
+            return (p + cd) as f32;
+        }
+
+        // Error-free transformation (TwoSum): s + err == p + cd exactly.
+        let mut s = p + cd;
+        let v = s - p;
+        let err = (p - (s - v)) + (cd - v);
+
+        // Round-to-odd in f64 ensures casting `s as f32` has zero double-rounding error.
+        if err != 0.0 && s != 0.0 && s.is_finite() {
+            let bits = s.to_bits();
+            if (bits & 1) == 0 {
+                if (err > 0.0) == (s > 0.0) {
+                    s = f64::from_bits(bits + 1);
+                } else {
+                    s = f64::from_bits(bits - 1);
+                }
             }
         }
-    }
 
-    canonicalize_f32(s as f32)
+        canonicalize_f32(s as f32)
+    }
 }
 
 /// Exact Wasm `f32.min` / `f32x4.min` lane semantics.
@@ -454,19 +502,23 @@ impl V128 {
 
     #[inline]
     pub fn i16x8_extract_lane_s(self, lane: usize) -> i16 {
-        self.to_i16x8()[lane]
+        let off = lane * 2;
+        i16::from_le_bytes([self.0[off], self.0[off + 1]])
     }
 
     #[inline]
     pub fn i16x8_extract_lane_u(self, lane: usize) -> u16 {
-        self.to_u16x8()[lane]
+        let off = lane * 2;
+        u16::from_le_bytes([self.0[off], self.0[off + 1]])
     }
 
     #[inline]
-    pub fn i16x8_replace_lane(self, lane: usize, val: i16) -> Self {
-        let mut lanes = self.to_i16x8();
-        lanes[lane] = val;
-        Self::from_i16x8(lanes)
+    pub fn i16x8_replace_lane(mut self, lane: usize, val: i16) -> Self {
+        let off = lane * 2;
+        let b = val.to_le_bytes();
+        self.0[off] = b[0];
+        self.0[off + 1] = b[1];
+        self
     }
 
     #[inline]
@@ -476,26 +528,30 @@ impl V128 {
 
     #[inline]
     pub fn u16x8_extract_lane(self, lane: usize) -> u16 {
-        self.to_u16x8()[lane]
+        let off = lane * 2;
+        u16::from_le_bytes([self.0[off], self.0[off + 1]])
     }
 
     #[inline]
-    pub fn u16x8_replace_lane(self, lane: usize, val: u16) -> Self {
-        let mut lanes = self.to_u16x8();
-        lanes[lane] = val;
-        Self::from_u16x8(lanes)
+    pub fn u16x8_replace_lane(mut self, lane: usize, val: u16) -> Self {
+        let off = lane * 2;
+        let b = val.to_le_bytes();
+        self.0[off] = b[0];
+        self.0[off + 1] = b[1];
+        self
     }
 
     #[inline]
     pub fn i32x4_extract_lane(self, lane: usize) -> i32 {
-        self.to_i32x4()[lane]
+        let off = lane * 4;
+        i32::from_le_bytes([self.0[off], self.0[off + 1], self.0[off + 2], self.0[off + 3]])
     }
 
     #[inline]
-    pub fn i32x4_replace_lane(self, lane: usize, val: i32) -> Self {
-        let mut lanes = self.to_i32x4();
-        lanes[lane] = val;
-        Self::from_i32x4(lanes)
+    pub fn i32x4_replace_lane(mut self, lane: usize, val: i32) -> Self {
+        let off = lane * 4;
+        self.0[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        self
     }
 
     #[inline]
@@ -505,14 +561,15 @@ impl V128 {
 
     #[inline]
     pub fn u32x4_extract_lane(self, lane: usize) -> u32 {
-        self.to_u32x4()[lane]
+        let off = lane * 4;
+        u32::from_le_bytes([self.0[off], self.0[off + 1], self.0[off + 2], self.0[off + 3]])
     }
 
     #[inline]
-    pub fn u32x4_replace_lane(self, lane: usize, val: u32) -> Self {
-        let mut lanes = self.to_u32x4();
-        lanes[lane] = val;
-        Self::from_u32x4(lanes)
+    pub fn u32x4_replace_lane(mut self, lane: usize, val: u32) -> Self {
+        let off = lane * 4;
+        self.0[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        self
     }
 
     #[inline]
@@ -522,26 +579,34 @@ impl V128 {
 
     #[inline]
     pub fn i64x2_extract_lane(self, lane: usize) -> i64 {
-        self.to_i64x2()[lane]
+        let off = lane * 8;
+        i64::from_le_bytes([
+            self.0[off],
+            self.0[off + 1],
+            self.0[off + 2],
+            self.0[off + 3],
+            self.0[off + 4],
+            self.0[off + 5],
+            self.0[off + 6],
+            self.0[off + 7],
+        ])
     }
 
     #[inline]
-    pub fn i64x2_replace_lane(self, lane: usize, val: i64) -> Self {
-        let mut lanes = self.to_i64x2();
-        lanes[lane] = val;
-        Self::from_i64x2(lanes)
+    pub fn i64x2_replace_lane(mut self, lane: usize, val: i64) -> Self {
+        let off = lane * 8;
+        self.0[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        self
     }
 
     #[inline]
     pub fn f32x4_extract_lane(self, lane: usize) -> f32 {
-        self.to_f32x4()[lane]
+        f32::from_bits(self.u32x4_extract_lane(lane))
     }
 
     #[inline]
     pub fn f32x4_replace_lane(self, lane: usize, val: f32) -> Self {
-        let mut lanes = self.to_f32x4();
-        lanes[lane] = val;
-        Self::from_f32x4(lanes)
+        self.u32x4_replace_lane(lane, val.to_bits())
     }
 
     #[inline]
@@ -551,14 +616,24 @@ impl V128 {
 
     #[inline]
     pub fn f64x2_extract_lane(self, lane: usize) -> f64 {
-        self.to_f64x2()[lane]
+        let off = lane * 8;
+        f64::from_bits(u64::from_le_bytes([
+            self.0[off],
+            self.0[off + 1],
+            self.0[off + 2],
+            self.0[off + 3],
+            self.0[off + 4],
+            self.0[off + 5],
+            self.0[off + 6],
+            self.0[off + 7],
+        ]))
     }
 
     #[inline]
-    pub fn f64x2_replace_lane(self, lane: usize, val: f64) -> Self {
-        let mut lanes = self.to_f64x2();
-        lanes[lane] = val;
-        Self::from_f64x2(lanes)
+    pub fn f64x2_replace_lane(mut self, lane: usize, val: f64) -> Self {
+        let off = lane * 8;
+        self.0[off..off + 8].copy_from_slice(&val.to_bits().to_le_bytes());
+        self
     }
 
     // --- Linear memory v128 load / store ---
@@ -637,53 +712,153 @@ impl V128 {
     /// `f32x4.add`: lane-wise IEEE-754 addition with canonical NaN propagation.
     #[inline]
     pub fn f32x4_add(self, rhs: Self) -> Self {
-        let a = self.to_f32x4();
-        let b = rhs.to_f32x4();
-        Self::from_f32x4([
-            canonicalize_f32(a[0] + b[0]),
-            canonicalize_f32(a[1] + b[1]),
-            canonicalize_f32(a[2] + b[2]),
-            canonicalize_f32(a[3] + b[3]),
-        ])
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{
+                    vaddq_f32, vbslq_u32, vceqq_f32, vdupq_n_u32, vld1q_f32, vreinterpretq_u32_f32,
+                    vst1q_u32,
+                };
+                let r = vaddq_f32(
+                    vld1q_f32(self.0.as_ptr().cast()),
+                    vld1q_f32(rhs.0.as_ptr().cast()),
+                );
+                let clean = vbslq_u32(
+                    vceqq_f32(r, r),
+                    vreinterpretq_u32_f32(r),
+                    vdupq_n_u32(CANONICAL_F32_NAN_BITS),
+                );
+                let mut out = Self::ZERO;
+                vst1q_u32(out.0.as_mut_ptr().cast(), clean);
+                out
+            };
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let a = self.to_f32x4();
+            let b = rhs.to_f32x4();
+            Self::from_f32x4([
+                canonicalize_f32(a[0] + b[0]),
+                canonicalize_f32(a[1] + b[1]),
+                canonicalize_f32(a[2] + b[2]),
+                canonicalize_f32(a[3] + b[3]),
+            ])
+        }
     }
 
     /// `f32x4.sub`: lane-wise IEEE-754 subtraction with canonical NaN propagation.
     #[inline]
     pub fn f32x4_sub(self, rhs: Self) -> Self {
-        let a = self.to_f32x4();
-        let b = rhs.to_f32x4();
-        Self::from_f32x4([
-            canonicalize_f32(a[0] - b[0]),
-            canonicalize_f32(a[1] - b[1]),
-            canonicalize_f32(a[2] - b[2]),
-            canonicalize_f32(a[3] - b[3]),
-        ])
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{
+                    vbslq_u32, vceqq_f32, vdupq_n_u32, vld1q_f32, vreinterpretq_u32_f32,
+                    vst1q_u32, vsubq_f32,
+                };
+                let r = vsubq_f32(
+                    vld1q_f32(self.0.as_ptr().cast()),
+                    vld1q_f32(rhs.0.as_ptr().cast()),
+                );
+                let clean = vbslq_u32(
+                    vceqq_f32(r, r),
+                    vreinterpretq_u32_f32(r),
+                    vdupq_n_u32(CANONICAL_F32_NAN_BITS),
+                );
+                let mut out = Self::ZERO;
+                vst1q_u32(out.0.as_mut_ptr().cast(), clean);
+                out
+            };
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let a = self.to_f32x4();
+            let b = rhs.to_f32x4();
+            Self::from_f32x4([
+                canonicalize_f32(a[0] - b[0]),
+                canonicalize_f32(a[1] - b[1]),
+                canonicalize_f32(a[2] - b[2]),
+                canonicalize_f32(a[3] - b[3]),
+            ])
+        }
     }
 
     /// `f32x4.mul`: lane-wise IEEE-754 multiplication with canonical NaN propagation.
     #[inline]
     pub fn f32x4_mul(self, rhs: Self) -> Self {
-        let a = self.to_f32x4();
-        let b = rhs.to_f32x4();
-        Self::from_f32x4([
-            canonicalize_f32(a[0] * b[0]),
-            canonicalize_f32(a[1] * b[1]),
-            canonicalize_f32(a[2] * b[2]),
-            canonicalize_f32(a[3] * b[3]),
-        ])
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{
+                    vbslq_u32, vceqq_f32, vdupq_n_u32, vld1q_f32, vmulq_f32, vreinterpretq_u32_f32,
+                    vst1q_u32,
+                };
+                let r = vmulq_f32(
+                    vld1q_f32(self.0.as_ptr().cast()),
+                    vld1q_f32(rhs.0.as_ptr().cast()),
+                );
+                let clean = vbslq_u32(
+                    vceqq_f32(r, r),
+                    vreinterpretq_u32_f32(r),
+                    vdupq_n_u32(CANONICAL_F32_NAN_BITS),
+                );
+                let mut out = Self::ZERO;
+                vst1q_u32(out.0.as_mut_ptr().cast(), clean);
+                out
+            };
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let a = self.to_f32x4();
+            let b = rhs.to_f32x4();
+            Self::from_f32x4([
+                canonicalize_f32(a[0] * b[0]),
+                canonicalize_f32(a[1] * b[1]),
+                canonicalize_f32(a[2] * b[2]),
+                canonicalize_f32(a[3] * b[3]),
+            ])
+        }
     }
 
     /// `f32x4.div`: lane-wise IEEE-754 division with canonical NaN propagation.
     #[inline]
     pub fn f32x4_div(self, rhs: Self) -> Self {
-        let a = self.to_f32x4();
-        let b = rhs.to_f32x4();
-        Self::from_f32x4([
-            canonicalize_f32(a[0] / b[0]),
-            canonicalize_f32(a[1] / b[1]),
-            canonicalize_f32(a[2] / b[2]),
-            canonicalize_f32(a[3] / b[3]),
-        ])
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{
+                    vbslq_u32, vceqq_f32, vdivq_f32, vdupq_n_u32, vld1q_f32, vreinterpretq_u32_f32,
+                    vst1q_u32,
+                };
+                let r = vdivq_f32(
+                    vld1q_f32(self.0.as_ptr().cast()),
+                    vld1q_f32(rhs.0.as_ptr().cast()),
+                );
+                let clean = vbslq_u32(
+                    vceqq_f32(r, r),
+                    vreinterpretq_u32_f32(r),
+                    vdupq_n_u32(CANONICAL_F32_NAN_BITS),
+                );
+                let mut out = Self::ZERO;
+                vst1q_u32(out.0.as_mut_ptr().cast(), clean);
+                out
+            };
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let a = self.to_f32x4();
+            let b = rhs.to_f32x4();
+            Self::from_f32x4([
+                canonicalize_f32(a[0] / b[0]),
+                canonicalize_f32(a[1] / b[1]),
+                canonicalize_f32(a[2] / b[2]),
+                canonicalize_f32(a[3] / b[3]),
+            ])
+        }
     }
 
     /// `f32x4.min`: lane-wise Wasm minimum (NaN-propagating, `-0.0 < +0.0`).
@@ -715,37 +890,68 @@ impl V128 {
     /// `f32x4.sqrt`: lane-wise exact IEEE-754 square root.
     #[inline]
     pub fn f32x4_sqrt(self) -> Self {
-        let a = self.to_f32x4();
-        Self::from_f32x4([
-            f32_sqrt(a[0]),
-            f32_sqrt(a[1]),
-            f32_sqrt(a[2]),
-            f32_sqrt(a[3]),
-        ])
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON `fsqrt` is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{
+                    vbslq_u32, vceqq_f32, vdupq_n_u32, vld1q_f32, vreinterpretq_u32_f32,
+                    vsqrtq_f32, vst1q_u32,
+                };
+                let r = vsqrtq_f32(vld1q_f32(self.0.as_ptr().cast()));
+                let clean = vbslq_u32(
+                    vceqq_f32(r, r),
+                    vreinterpretq_u32_f32(r),
+                    vdupq_n_u32(CANONICAL_F32_NAN_BITS),
+                );
+                let mut out = Self::ZERO;
+                vst1q_u32(out.0.as_mut_ptr().cast(), clean);
+                out
+            };
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; SSE2 is available under `sse2`.
+            return unsafe {
+                use core::arch::x86_64::{
+                    _mm_and_si128, _mm_andnot_si128, _mm_castps_si128, _mm_cmpeq_ps, _mm_loadu_ps,
+                    _mm_or_si128, _mm_set1_epi32, _mm_sqrt_ps, _mm_storeu_si128,
+                };
+                let r = _mm_sqrt_ps(_mm_loadu_ps(self.0.as_ptr().cast()));
+                let not_nan = _mm_castps_si128(_mm_cmpeq_ps(r, r));
+                let r_bits = _mm_castps_si128(r);
+                let canon = _mm_set1_epi32(CANONICAL_F32_NAN_BITS as i32);
+                let clean = _mm_or_si128(_mm_and_si128(not_nan, r_bits), _mm_andnot_si128(not_nan, canon));
+                let mut out = Self::ZERO;
+                _mm_storeu_si128(out.0.as_mut_ptr().cast(), clean);
+                out
+            };
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            let a = self.to_f32x4();
+            Self::from_f32x4([
+                f32_sqrt(a[0]),
+                f32_sqrt(a[1]),
+                f32_sqrt(a[2]),
+                f32_sqrt(a[3]),
+            ])
+        }
     }
 
     /// `f32x4.abs`: lane-wise IEEE-754 absolute value (clears sign bit).
     #[inline]
     pub fn f32x4_abs(self) -> Self {
-        let bits = self.to_u32x4();
-        Self::from_u32x4([
-            bits[0] & 0x7fff_ffff,
-            bits[1] & 0x7fff_ffff,
-            bits[2] & 0x7fff_ffff,
-            bits[3] & 0x7fff_ffff,
-        ])
+        Self::from_u128(self.to_u128() & 0x7fff_ffff_7fff_ffff_7fff_ffff_7fff_ffff_u128)
     }
 
     /// `f32x4.neg`: lane-wise IEEE-754 negation (flips sign bit).
     #[inline]
     pub fn f32x4_neg(self) -> Self {
-        let bits = self.to_u32x4();
-        Self::from_u32x4([
-            bits[0] ^ 0x8000_0000,
-            bits[1] ^ 0x8000_0000,
-            bits[2] ^ 0x8000_0000,
-            bits[3] ^ 0x8000_0000,
-        ])
+        Self::from_u128(self.to_u128() ^ 0x8000_0000_8000_0000_8000_0000_8000_0000_u128)
     }
 
     /// `f32x4.pmin`: lane-wise WebAssembly pseudo-minimum (`if b < a { b } else { a }`).
@@ -783,15 +989,41 @@ impl V128 {
     /// `f32x4.fma` (`self * b + c`): lane-wise single-rounding fused multiply-add.
     #[inline]
     pub fn f32x4_fma(self, b: Self, c: Self) -> Self {
-        let va = self.to_f32x4();
-        let vb = b.to_f32x4();
-        let vc = c.to_f32x4();
-        Self::from_f32x4([
-            f32_fma(va[0], vb[0], vc[0]),
-            f32_fma(va[1], vb[1], vc[1]),
-            f32_fma(va[2], vb[2], vc[2]),
-            f32_fma(va[3], vb[3], vc[3]),
-        ])
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON `fmla` is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{
+                    vbslq_u32, vceqq_f32, vdupq_n_u32, vfmaq_f32, vld1q_f32, vreinterpretq_u32_f32,
+                    vst1q_u32,
+                };
+                let r = vfmaq_f32(
+                    vld1q_f32(c.0.as_ptr().cast()),
+                    vld1q_f32(self.0.as_ptr().cast()),
+                    vld1q_f32(b.0.as_ptr().cast()),
+                );
+                let clean = vbslq_u32(
+                    vceqq_f32(r, r),
+                    vreinterpretq_u32_f32(r),
+                    vdupq_n_u32(CANONICAL_F32_NAN_BITS),
+                );
+                let mut out = Self::ZERO;
+                vst1q_u32(out.0.as_mut_ptr().cast(), clean);
+                out
+            };
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let va = self.to_f32x4();
+            let vb = b.to_f32x4();
+            let vc = c.to_f32x4();
+            Self::from_f32x4([
+                f32_fma(va[0], vb[0], vc[0]),
+                f32_fma(va[1], vb[1], vc[1]),
+                f32_fma(va[2], vb[2], vc[2]),
+                f32_fma(va[3], vb[3], vc[3]),
+            ])
+        }
     }
 
     /// 4-lane `f32x4` dot product `a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3]`.
@@ -902,26 +1134,57 @@ impl V128 {
     /// Lane `i` computes `((a[2*i] as i32) * (b[2*i] as i32)).wrapping_add((a[2*i+1] as i32) * (b[2*i+1] as i32))`.
     #[inline]
     pub fn i32x4_dot_i16x8_s(self, rhs: Self) -> Self {
-        let a = self.to_i16x8();
-        let b = rhs.to_i16x8();
-        let mut out = [0i32; 4];
-        for i in 0..4 {
-            let p0 = (a[i * 2] as i32).wrapping_mul(b[i * 2] as i32);
-            let p1 = (a[i * 2 + 1] as i32).wrapping_mul(b[i * 2 + 1] as i32);
-            out[i] = p0.wrapping_add(p1);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{
+                    vget_low_s16, vld1q_s16, vmull_high_s16, vmull_s16, vpaddq_s32, vst1q_s32,
+                };
+                let va = vld1q_s16(self.0.as_ptr().cast());
+                let vb = vld1q_s16(rhs.0.as_ptr().cast());
+                let lo = vmull_s16(vget_low_s16(va), vget_low_s16(vb));
+                let hi = vmull_high_s16(va, vb);
+                let res = vpaddq_s32(lo, hi);
+                let mut out = Self::ZERO;
+                vst1q_s32(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_i32x4(out)
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let a = self.to_i16x8();
+            let b = rhs.to_i16x8();
+            let mut out = [0i32; 4];
+            for i in 0..4 {
+                let p0 = (a[i * 2] as i32).wrapping_mul(b[i * 2] as i32);
+                let p1 = (a[i * 2 + 1] as i32).wrapping_mul(b[i * 2 + 1] as i32);
+                out[i] = p0.wrapping_add(p1);
+            }
+            Self::from_i32x4(out)
+        }
     }
 
     /// `i32x4.bitmask`: extracts the MSB of each `i32` lane into bits `0..4` of a `u32`.
     #[inline]
     pub fn i32x4_bitmask(self) -> u32 {
-        let lanes = self.to_u32x4();
-        let mut mask = 0u32;
-        for i in 0..4 {
-            mask |= ((lanes[i] >> 31) & 1) << i;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse"))]
+        {
+            // SAFETY: SSE is available under `target_feature = "sse"`.
+            return unsafe {
+                use core::arch::x86_64::{_mm_loadu_ps, _mm_movemask_ps};
+                _mm_movemask_ps(_mm_loadu_ps(self.0.as_ptr().cast())) as u32
+            };
         }
-        mask
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse")))]
+        {
+            let [lo, hi] = self.to_u64x2();
+            let b0 = (lo >> 31) & 1;
+            let b1 = (lo >> 62) & 2;
+            let b2 = (hi >> 29) & 4;
+            let b3 = (hi >> 60) & 8;
+            (b0 | b1 | b2 | b3) as u32
+        }
     }
 
     // =========================================================================
@@ -938,12 +1201,26 @@ impl V128 {
     /// otherwise writes `0` (exact Wasm SIMD128 out-of-range zeroing semantics).
     #[inline]
     pub fn u8x16_swizzle(self, indices: Self) -> Self {
-        let mut out = [0u8; 16];
-        for i in 0..16 {
-            let idx = indices.0[i];
-            out[i] = if idx < 16 { self.0[idx as usize] } else { 0 };
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON `vqtbl1q_u8` returns 0 for any index >= 16, matching Wasm exactly.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
+                let res = vqtbl1q_u8(vld1q_u8(self.0.as_ptr()), vld1q_u8(indices.0.as_ptr()));
+                let mut out = Self::ZERO;
+                vst1q_u8(out.0.as_mut_ptr(), res);
+                out
+            };
         }
-        Self(out)
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                let idx = indices.0[i];
+                out[i] = if idx < 16 { self.0[idx as usize] } else { 0 };
+            }
+            Self(out)
+        }
     }
 
     /// `i8x16.swizzle` alias matching the Wasm SIMD128 instruction name.
@@ -958,30 +1235,79 @@ impl V128 {
     /// out-of-range index (`>= 32`) produces `0`.
     #[inline]
     pub fn i8x16_shuffle(self, rhs: Self, lanes: [u8; 16]) -> Self {
-        let mut out = [0u8; 16];
-        for i in 0..16 {
-            let idx = lanes[i];
-            out[i] = if idx < 16 {
-                self.0[idx as usize]
-            } else if idx < 32 {
-                rhs.0[(idx - 16) as usize]
-            } else {
-                0
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON `vqtbl2q_u8` selects across 32 bytes and zeros indices >= 32.
+            return unsafe {
+                use core::arch::aarch64::{uint8x16x2_t, vld1q_u8, vqtbl2q_u8, vst1q_u8};
+                let tbl = uint8x16x2_t(vld1q_u8(self.0.as_ptr()), vld1q_u8(rhs.0.as_ptr()));
+                let res = vqtbl2q_u8(tbl, vld1q_u8(lanes.as_ptr()));
+                let mut out = Self::ZERO;
+                vst1q_u8(out.0.as_mut_ptr(), res);
+                out
             };
         }
-        Self(out)
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                let idx = lanes[i];
+                out[i] = if idx < 16 {
+                    self.0[idx as usize]
+                } else if idx < 32 {
+                    rhs.0[(idx - 16) as usize]
+                } else {
+                    0
+                };
+            }
+            Self(out)
+        }
     }
 
     /// `i8x16.add_sat_s`: lane-wise signed saturating addition (clamped to `[-128, 127]`).
     #[inline]
     pub fn i8x16_add_sat_s(self, rhs: Self) -> Self {
-        let a = self.to_i8x16();
-        let b = rhs.to_i8x16();
-        let mut out = [0i8; 16];
-        for i in 0..16 {
-            out[i] = a[i].saturating_add(b[i]);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_s8, vqaddq_s8, vst1q_s8};
+                let res = vqaddq_s8(
+                    vld1q_s8(self.0.as_ptr().cast()),
+                    vld1q_s8(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                vst1q_s8(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_i8x16(out)
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 is available under `target_feature = "sse2"`.
+            return unsafe {
+                use core::arch::x86_64::{_mm_adds_epi8, _mm_loadu_si128, _mm_storeu_si128};
+                let res = _mm_adds_epi8(
+                    _mm_loadu_si128(self.0.as_ptr().cast()),
+                    _mm_loadu_si128(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                _mm_storeu_si128(out.0.as_mut_ptr().cast(), res);
+                out
+            };
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            let a = self.to_i8x16();
+            let b = rhs.to_i8x16();
+            let mut out = [0i8; 16];
+            for i in 0..16 {
+                out[i] = a[i].saturating_add(b[i]);
+            }
+            Self::from_i8x16(out)
+        }
     }
 
     /// `i8x16.add_sat_u`: lane-wise unsigned saturating addition (clamped at `255`).
@@ -993,13 +1319,47 @@ impl V128 {
     /// `i8x16.sub_sat_s`: lane-wise signed saturating subtraction (clamped to `[-128, 127]`).
     #[inline]
     pub fn i8x16_sub_sat_s(self, rhs: Self) -> Self {
-        let a = self.to_i8x16();
-        let b = rhs.to_i8x16();
-        let mut out = [0i8; 16];
-        for i in 0..16 {
-            out[i] = a[i].saturating_sub(b[i]);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_s8, vqsubq_s8, vst1q_s8};
+                let res = vqsubq_s8(
+                    vld1q_s8(self.0.as_ptr().cast()),
+                    vld1q_s8(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                vst1q_s8(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_i8x16(out)
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 is available under `target_feature = "sse2"`.
+            return unsafe {
+                use core::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128, _mm_subs_epi8};
+                let res = _mm_subs_epi8(
+                    _mm_loadu_si128(self.0.as_ptr().cast()),
+                    _mm_loadu_si128(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                _mm_storeu_si128(out.0.as_mut_ptr().cast(), res);
+                out
+            };
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            let a = self.to_i8x16();
+            let b = rhs.to_i8x16();
+            let mut out = [0i8; 16];
+            for i in 0..16 {
+                out[i] = a[i].saturating_sub(b[i]);
+            }
+            Self::from_i8x16(out)
+        }
     }
 
     /// `i8x16.sub_sat_u`: lane-wise unsigned saturating subtraction (clamped at `0`).
@@ -1011,41 +1371,149 @@ impl V128 {
     /// `i8x16.bitmask`: extracts the MSB of each byte lane into bits `0..16` of a `u32`.
     #[inline]
     pub fn i8x16_bitmask(self) -> u32 {
-        let mut mask = 0u32;
-        for i in 0..16 {
-            mask |= (((self.0[i] >> 7) & 1) as u32) << i;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 is available under `target_feature = "sse2"`.
+            return unsafe {
+                use core::arch::x86_64::{_mm_loadu_si128, _mm_movemask_epi8};
+                _mm_movemask_epi8(_mm_loadu_si128(self.0.as_ptr().cast())) as u32
+            };
         }
-        mask
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        {
+            // Portable SWAR bit-gather: for each 8-byte half, isolating byte MSBs at bit 8*k
+            // and multiplying by sum_{j=0..8} 2^(56-7*j) packs bit k into bit 56+k with
+            // zero cross-bit collisions below bit 56.
+            let [lo, hi] = self.to_u64x2();
+            let m_lo =
+                ((lo >> 7) & 0x0101_0101_0101_0101_u64).wrapping_mul(0x0102_0408_1020_4080_u64) >> 56;
+            let m_hi =
+                ((hi >> 7) & 0x0101_0101_0101_0101_u64).wrapping_mul(0x0102_0408_1020_4080_u64) >> 56;
+            (m_lo | (m_hi << 8)) as u32
+        }
     }
 
     /// `i8x16.add_sat_u`: lane-wise unsigned saturating addition (clamped at `255`).
     #[inline]
     pub fn u8x16_add_sat(self, rhs: Self) -> Self {
-        let mut out = [0u8; 16];
-        for i in 0..16 {
-            out[i] = self.0[i].saturating_add(rhs.0[i]);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_u8, vqaddq_u8, vst1q_u8};
+                let res = vqaddq_u8(vld1q_u8(self.0.as_ptr()), vld1q_u8(rhs.0.as_ptr()));
+                let mut out = Self::ZERO;
+                vst1q_u8(out.0.as_mut_ptr(), res);
+                out
+            };
         }
-        Self(out)
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 is available under `target_feature = "sse2"`.
+            return unsafe {
+                use core::arch::x86_64::{_mm_adds_epu8, _mm_loadu_si128, _mm_storeu_si128};
+                let res = _mm_adds_epu8(
+                    _mm_loadu_si128(self.0.as_ptr().cast()),
+                    _mm_loadu_si128(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                _mm_storeu_si128(out.0.as_mut_ptr().cast(), res);
+                out
+            };
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                out[i] = self.0[i].saturating_add(rhs.0[i]);
+            }
+            Self(out)
+        }
     }
 
     /// `i8x16.sub_sat_u`: lane-wise unsigned saturating subtraction (clamped at `0`).
     #[inline]
     pub fn u8x16_sub_sat(self, rhs: Self) -> Self {
-        let mut out = [0u8; 16];
-        for i in 0..16 {
-            out[i] = self.0[i].saturating_sub(rhs.0[i]);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_u8, vqsubq_u8, vst1q_u8};
+                let res = vqsubq_u8(vld1q_u8(self.0.as_ptr()), vld1q_u8(rhs.0.as_ptr()));
+                let mut out = Self::ZERO;
+                vst1q_u8(out.0.as_mut_ptr(), res);
+                out
+            };
         }
-        Self(out)
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 is available under `target_feature = "sse2"`.
+            return unsafe {
+                use core::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128, _mm_subs_epu8};
+                let res = _mm_subs_epu8(
+                    _mm_loadu_si128(self.0.as_ptr().cast()),
+                    _mm_loadu_si128(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                _mm_storeu_si128(out.0.as_mut_ptr().cast(), res);
+                out
+            };
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            let mut out = [0u8; 16];
+            for i in 0..16 {
+                out[i] = self.0[i].saturating_sub(rhs.0[i]);
+            }
+            Self(out)
+        }
     }
 
     /// `i8x16.avgr_u`: lane-wise unsigned rounding average `((a as u16 + b as u16 + 1) >> 1) as u8`.
     #[inline]
     pub fn u8x16_avgr(self, rhs: Self) -> Self {
-        let mut out = [0u8; 16];
-        for i in 0..16 {
-            out[i] = ((self.0[i] as u16 + rhs.0[i] as u16 + 1) >> 1) as u8;
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON `vrhaddq_u8` computes `((a + b + 1) >> 1)` across 16 unsigned bytes.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_u8, vrhaddq_u8, vst1q_u8};
+                let res = vrhaddq_u8(vld1q_u8(self.0.as_ptr()), vld1q_u8(rhs.0.as_ptr()));
+                let mut out = Self::ZERO;
+                vst1q_u8(out.0.as_mut_ptr(), res);
+                out
+            };
         }
-        Self(out)
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 `pavgb` computes `((a + b + 1) >> 1)` across 16 unsigned bytes.
+            return unsafe {
+                use core::arch::x86_64::{_mm_avg_epu8, _mm_loadu_si128, _mm_storeu_si128};
+                let res = _mm_avg_epu8(
+                    _mm_loadu_si128(self.0.as_ptr().cast()),
+                    _mm_loadu_si128(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                _mm_storeu_si128(out.0.as_mut_ptr().cast(), res);
+                out
+            };
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            // Portable borrow-free SWAR: (a + b + 1) >> 1 == (a | b) - ((a ^ b) >> 1).
+            let a = self.to_u128();
+            let b = rhs.to_u128();
+            let avg = (a | b) - (((a ^ b) & 0xfefe_fefe_fefe_fefe_fefe_fefe_fefe_fefe_u128) >> 1);
+            Self::from_u128(avg)
+        }
     }
 
     // =========================================================================
@@ -1061,93 +1529,294 @@ impl V128 {
     /// `i16x8.add_sat_s`: lane-wise signed saturating addition (clamped to `[-32768, 32767]`).
     #[inline]
     pub fn i16x8_add_sat_s(self, rhs: Self) -> Self {
-        let a = self.to_i16x8();
-        let b = rhs.to_i16x8();
-        let mut out = [0i16; 8];
-        for i in 0..8 {
-            out[i] = a[i].saturating_add(b[i]);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_s16, vqaddq_s16, vst1q_s16};
+                let res = vqaddq_s16(
+                    vld1q_s16(self.0.as_ptr().cast()),
+                    vld1q_s16(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                vst1q_s16(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_i16x8(out)
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 is available under `target_feature = "sse2"`.
+            return unsafe {
+                use core::arch::x86_64::{_mm_adds_epi16, _mm_loadu_si128, _mm_storeu_si128};
+                let res = _mm_adds_epi16(
+                    _mm_loadu_si128(self.0.as_ptr().cast()),
+                    _mm_loadu_si128(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                _mm_storeu_si128(out.0.as_mut_ptr().cast(), res);
+                out
+            };
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            let a = self.to_i16x8();
+            let b = rhs.to_i16x8();
+            let mut out = [0i16; 8];
+            for i in 0..8 {
+                out[i] = a[i].saturating_add(b[i]);
+            }
+            Self::from_i16x8(out)
+        }
     }
 
     /// `i16x8.add_sat_u`: lane-wise unsigned saturating addition (clamped at `65535`).
     #[inline]
     pub fn i16x8_add_sat_u(self, rhs: Self) -> Self {
-        let a = self.to_u16x8();
-        let b = rhs.to_u16x8();
-        let mut out = [0u16; 8];
-        for i in 0..8 {
-            out[i] = a[i].saturating_add(b[i]);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_u16, vqaddq_u16, vst1q_u16};
+                let res = vqaddq_u16(
+                    vld1q_u16(self.0.as_ptr().cast()),
+                    vld1q_u16(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                vst1q_u16(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_u16x8(out)
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 is available under `target_feature = "sse2"`.
+            return unsafe {
+                use core::arch::x86_64::{_mm_adds_epu16, _mm_loadu_si128, _mm_storeu_si128};
+                let res = _mm_adds_epu16(
+                    _mm_loadu_si128(self.0.as_ptr().cast()),
+                    _mm_loadu_si128(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                _mm_storeu_si128(out.0.as_mut_ptr().cast(), res);
+                out
+            };
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            let a = self.to_u16x8();
+            let b = rhs.to_u16x8();
+            let mut out = [0u16; 8];
+            for i in 0..8 {
+                out[i] = a[i].saturating_add(b[i]);
+            }
+            Self::from_u16x8(out)
+        }
     }
 
     /// `i16x8.sub_sat_s`: lane-wise signed saturating subtraction (clamped to `[-32768, 32767]`).
     #[inline]
     pub fn i16x8_sub_sat_s(self, rhs: Self) -> Self {
-        let a = self.to_i16x8();
-        let b = rhs.to_i16x8();
-        let mut out = [0i16; 8];
-        for i in 0..8 {
-            out[i] = a[i].saturating_sub(b[i]);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_s16, vqsubq_s16, vst1q_s16};
+                let res = vqsubq_s16(
+                    vld1q_s16(self.0.as_ptr().cast()),
+                    vld1q_s16(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                vst1q_s16(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_i16x8(out)
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 is available under `target_feature = "sse2"`.
+            return unsafe {
+                use core::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128, _mm_subs_epi16};
+                let res = _mm_subs_epi16(
+                    _mm_loadu_si128(self.0.as_ptr().cast()),
+                    _mm_loadu_si128(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                _mm_storeu_si128(out.0.as_mut_ptr().cast(), res);
+                out
+            };
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            let a = self.to_i16x8();
+            let b = rhs.to_i16x8();
+            let mut out = [0i16; 8];
+            for i in 0..8 {
+                out[i] = a[i].saturating_sub(b[i]);
+            }
+            Self::from_i16x8(out)
+        }
     }
 
     /// `i16x8.sub_sat_u`: lane-wise unsigned saturating subtraction (clamped at `0`).
     #[inline]
     pub fn i16x8_sub_sat_u(self, rhs: Self) -> Self {
-        let a = self.to_u16x8();
-        let b = rhs.to_u16x8();
-        let mut out = [0u16; 8];
-        for i in 0..8 {
-            out[i] = a[i].saturating_sub(b[i]);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_u16, vqsubq_u16, vst1q_u16};
+                let res = vqsubq_u16(
+                    vld1q_u16(self.0.as_ptr().cast()),
+                    vld1q_u16(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                vst1q_u16(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_u16x8(out)
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            // SAFETY: SSE2 is available under `target_feature = "sse2"`.
+            return unsafe {
+                use core::arch::x86_64::{_mm_loadu_si128, _mm_storeu_si128, _mm_subs_epu16};
+                let res = _mm_subs_epu16(
+                    _mm_loadu_si128(self.0.as_ptr().cast()),
+                    _mm_loadu_si128(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                _mm_storeu_si128(out.0.as_mut_ptr().cast(), res);
+                out
+            };
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_endian = "little"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )))]
+        {
+            let a = self.to_u16x8();
+            let b = rhs.to_u16x8();
+            let mut out = [0u16; 8];
+            for i in 0..8 {
+                out[i] = a[i].saturating_sub(b[i]);
+            }
+            Self::from_u16x8(out)
+        }
     }
 
     /// `i16x8.extmul_low_i8x16_s`: widens low 8 signed `i8` lanes to `i16` and multiplies.
     #[inline]
     pub fn i16x8_extmul_low_s(self, rhs: Self) -> Self {
-        let a = self.to_i8x16();
-        let b = rhs.to_i8x16();
-        let mut out = [0i16; 8];
-        for i in 0..8 {
-            out[i] = (a[i] as i16) * (b[i] as i16);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vget_low_s8, vld1q_s8, vmull_s8, vst1q_s16};
+                let res = vmull_s8(
+                    vget_low_s8(vld1q_s8(self.0.as_ptr().cast())),
+                    vget_low_s8(vld1q_s8(rhs.0.as_ptr().cast())),
+                );
+                let mut out = Self::ZERO;
+                vst1q_s16(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_i16x8(out)
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let a = self.to_i8x16();
+            let b = rhs.to_i8x16();
+            let mut out = [0i16; 8];
+            for i in 0..8 {
+                out[i] = (a[i] as i16) * (b[i] as i16);
+            }
+            Self::from_i16x8(out)
+        }
     }
 
     /// `i16x8.extmul_high_i8x16_s`: widens high 8 signed `i8` lanes to `i16` and multiplies.
     #[inline]
     pub fn i16x8_extmul_high_s(self, rhs: Self) -> Self {
-        let a = self.to_i8x16();
-        let b = rhs.to_i8x16();
-        let mut out = [0i16; 8];
-        for i in 0..8 {
-            out[i] = (a[i + 8] as i16) * (b[i + 8] as i16);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_s8, vmull_high_s8, vst1q_s16};
+                let res = vmull_high_s8(
+                    vld1q_s8(self.0.as_ptr().cast()),
+                    vld1q_s8(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                vst1q_s16(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_i16x8(out)
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let a = self.to_i8x16();
+            let b = rhs.to_i8x16();
+            let mut out = [0i16; 8];
+            for i in 0..8 {
+                out[i] = (a[i + 8] as i16) * (b[i + 8] as i16);
+            }
+            Self::from_i16x8(out)
+        }
     }
 
     /// `i16x8.extmul_low_i8x16_u`: widens low 8 unsigned `u8` lanes to `u16` and multiplies.
     #[inline]
     pub fn i16x8_extmul_low_u(self, rhs: Self) -> Self {
-        let mut out = [0u16; 8];
-        for i in 0..8 {
-            out[i] = (self.0[i] as u16) * (rhs.0[i] as u16);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vget_low_u8, vld1q_u8, vmull_u8, vst1q_u16};
+                let res = vmull_u8(
+                    vget_low_u8(vld1q_u8(self.0.as_ptr())),
+                    vget_low_u8(vld1q_u8(rhs.0.as_ptr())),
+                );
+                let mut out = Self::ZERO;
+                vst1q_u16(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_u16x8(out)
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let mut out = [0u16; 8];
+            for i in 0..8 {
+                out[i] = (self.0[i] as u16) * (rhs.0[i] as u16);
+            }
+            Self::from_u16x8(out)
+        }
     }
 
     /// `i16x8.extmul_high_i8x16_u`: widens high 8 unsigned `u8` lanes to `u16` and multiplies.
     #[inline]
     pub fn i16x8_extmul_high_u(self, rhs: Self) -> Self {
-        let mut out = [0u16; 8];
-        for i in 0..8 {
-            out[i] = (self.0[i + 8] as u16) * (rhs.0[i + 8] as u16);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON is baseline on `aarch64`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_u8, vmull_high_u8, vst1q_u16};
+                let res = vmull_high_u8(vld1q_u8(self.0.as_ptr()), vld1q_u8(rhs.0.as_ptr()));
+                let mut out = Self::ZERO;
+                vst1q_u16(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_u16x8(out)
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let mut out = [0u16; 8];
+            for i in 0..8 {
+                out[i] = (self.0[i + 8] as u16) * (rhs.0[i + 8] as u16);
+            }
+            Self::from_u16x8(out)
+        }
     }
 
     /// `i16x8.q15mulr_sat_s`: saturating Q15 fixed-point rounding multiply.
@@ -1156,14 +1825,32 @@ impl V128 {
     /// Notably, `(-32768, -32768)` saturates to `32767` (`i16::MAX`).
     #[inline]
     pub fn i16x8_q15mulr_sat(self, rhs: Self) -> Self {
-        let a = self.to_i16x8();
-        let b = rhs.to_i16x8();
-        let mut out = [0i16; 8];
-        for i in 0..8 {
-            let prod = ((a[i] as i32) * (b[i] as i32) + 0x4000) >> 15;
-            out[i] = prod.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            // SAFETY: `V128` is 16-byte aligned; NEON `sqrdmulh` computes exact Q15 saturating
+            // rounding multiply `clamp((2*a*b + 2^15) >> 16, i16::MIN, i16::MAX)`.
+            return unsafe {
+                use core::arch::aarch64::{vld1q_s16, vqrdmulhq_s16, vst1q_s16};
+                let res = vqrdmulhq_s16(
+                    vld1q_s16(self.0.as_ptr().cast()),
+                    vld1q_s16(rhs.0.as_ptr().cast()),
+                );
+                let mut out = Self::ZERO;
+                vst1q_s16(out.0.as_mut_ptr().cast(), res);
+                out
+            };
         }
-        Self::from_i16x8(out)
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            let a = self.to_i16x8();
+            let b = rhs.to_i16x8();
+            let mut out = [0i16; 8];
+            for i in 0..8 {
+                let prod = ((a[i] as i32) * (b[i] as i32) + 0x4000) >> 15;
+                out[i] = prod.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            }
+            Self::from_i16x8(out)
+        }
     }
 }
 
@@ -1729,57 +2416,78 @@ impl AtomicLinearMemory {
     }
 
     /// `i32.atomic.rmw.add`: atomically adds `val`, returning the previous value.
+    #[inline]
     pub fn i32_atomic_rmw_add(&mut self, addr: usize, val: i32) -> Result<i32, Trap> {
-        let old = self.read_i32_checked(addr)?;
-        self.write_i32_checked(addr, old.wrapping_add(val))?;
+        let end = self.check_atomic_range(addr, 4)?;
+        let slot = &mut self.bytes[addr..end];
+        let old = i32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+        slot.copy_from_slice(&old.wrapping_add(val).to_le_bytes());
         Ok(old)
     }
 
     /// `i32.atomic.rmw.sub`: atomically subtracts `val`, returning the previous value.
+    #[inline]
     pub fn i32_atomic_rmw_sub(&mut self, addr: usize, val: i32) -> Result<i32, Trap> {
-        let old = self.read_i32_checked(addr)?;
-        self.write_i32_checked(addr, old.wrapping_sub(val))?;
+        let end = self.check_atomic_range(addr, 4)?;
+        let slot = &mut self.bytes[addr..end];
+        let old = i32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+        slot.copy_from_slice(&old.wrapping_sub(val).to_le_bytes());
         Ok(old)
     }
 
     /// `i32.atomic.rmw.and`: atomically bitwise-ANDs `val`, returning the previous value.
+    #[inline]
     pub fn i32_atomic_rmw_and(&mut self, addr: usize, val: i32) -> Result<i32, Trap> {
-        let old = self.read_i32_checked(addr)?;
-        self.write_i32_checked(addr, old & val)?;
+        let end = self.check_atomic_range(addr, 4)?;
+        let slot = &mut self.bytes[addr..end];
+        let old = i32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+        slot.copy_from_slice(&(old & val).to_le_bytes());
         Ok(old)
     }
 
     /// `i32.atomic.rmw.or`: atomically bitwise-ORs `val`, returning the previous value.
+    #[inline]
     pub fn i32_atomic_rmw_or(&mut self, addr: usize, val: i32) -> Result<i32, Trap> {
-        let old = self.read_i32_checked(addr)?;
-        self.write_i32_checked(addr, old | val)?;
+        let end = self.check_atomic_range(addr, 4)?;
+        let slot = &mut self.bytes[addr..end];
+        let old = i32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+        slot.copy_from_slice(&(old | val).to_le_bytes());
         Ok(old)
     }
 
     /// `i32.atomic.rmw.xor`: atomically bitwise-XORs `val`, returning the previous value.
+    #[inline]
     pub fn i32_atomic_rmw_xor(&mut self, addr: usize, val: i32) -> Result<i32, Trap> {
-        let old = self.read_i32_checked(addr)?;
-        self.write_i32_checked(addr, old ^ val)?;
+        let end = self.check_atomic_range(addr, 4)?;
+        let slot = &mut self.bytes[addr..end];
+        let old = i32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+        slot.copy_from_slice(&(old ^ val).to_le_bytes());
         Ok(old)
     }
 
     /// `i32.atomic.rmw.xchg`: atomically exchanges with `val`, returning the previous value.
+    #[inline]
     pub fn i32_atomic_rmw_xchg(&mut self, addr: usize, val: i32) -> Result<i32, Trap> {
-        let old = self.read_i32_checked(addr)?;
-        self.write_i32_checked(addr, val)?;
+        let end = self.check_atomic_range(addr, 4)?;
+        let slot = &mut self.bytes[addr..end];
+        let old = i32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+        slot.copy_from_slice(&val.to_le_bytes());
         Ok(old)
     }
 
     /// `i32.atomic.rmw.cmpxchg`: if `*addr == expected`, stores `replacement`; always returns old value.
+    #[inline]
     pub fn i32_atomic_rmw_cmpxchg(
         &mut self,
         addr: usize,
         expected: i32,
         replacement: i32,
     ) -> Result<i32, Trap> {
-        let old = self.read_i32_checked(addr)?;
+        let end = self.check_atomic_range(addr, 4)?;
+        let slot = &mut self.bytes[addr..end];
+        let old = i32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
         if old == expected {
-            self.write_i32_checked(addr, replacement)?;
+            slot.copy_from_slice(&replacement.to_le_bytes());
         }
         Ok(old)
     }
@@ -1787,25 +2495,32 @@ impl AtomicLinearMemory {
     // --- i64 atomic operations (8-byte natural alignment) ---
 
     /// `i64.atomic.load`: loads an 8-byte aligned `i64`.
+    #[inline]
     pub fn i64_atomic_load(&self, addr: usize) -> Result<i64, Trap> {
         self.read_i64_checked(addr)
     }
 
     /// `i64.atomic.store`: stores an 8-byte aligned `i64`.
+    #[inline]
     pub fn i64_atomic_store(&mut self, addr: usize, val: i64) -> Result<(), Trap> {
         self.write_i64_checked(addr, val)
     }
 
     /// `i64.atomic.rmw.cmpxchg`: if `*addr == expected`, stores `replacement`; always returns old value.
+    #[inline]
     pub fn i64_atomic_rmw_cmpxchg(
         &mut self,
         addr: usize,
         expected: i64,
         replacement: i64,
     ) -> Result<i64, Trap> {
-        let old = self.read_i64_checked(addr)?;
+        let end = self.check_atomic_range(addr, 8)?;
+        let slot = &mut self.bytes[addr..end];
+        let old = i64::from_le_bytes([
+            slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
+        ]);
         if old == expected {
-            self.write_i64_checked(addr, replacement)?;
+            slot.copy_from_slice(&replacement.to_le_bytes());
         }
         Ok(old)
     }
