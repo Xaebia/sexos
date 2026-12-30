@@ -88,7 +88,7 @@ class ExactTicketSourceContract(unittest.TestCase):
    ('PREPARED_OWNER } != owner || row != asker','PREPARED_OWNER }.is_some() && row != asker'),
    ('PREPARED_OWNER } != owner || row != asker','PREPARED_OWNER } != owner'),
    ('unsafe { PREPARED_OWNER = None; }','unsafe { PREPARED_OWNER = owner; }'),
-   ('let result = run(fs, r, path, data, owner);','let result = run(fs, r, path, data, None);'),
+   ('let result = run(fs, r, path, data, owner, run_hint);','let result = run(fs, r, path, data, None, run_hint);'),
    ('PREPARED_OWNER = owner; PREPARED_LAUNCHER = (relay, row);','PREPARED_OWNER = None; PREPARED_LAUNCHER = (relay, row);'),
    ('PREPARED_OWNER = owner; PREPARED_LAUNCHER = (relay, row);','PREPARED_OWNER = owner; PREPARED_LAUNCHER = (relay, None);'),
   ]
