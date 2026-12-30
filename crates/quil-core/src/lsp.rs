@@ -133,49 +133,6 @@ pub fn apply_quickfix(text: &str, fix: &QuickFix) -> Option<(usize, usize, Strin
     Some((start, end, fix.replacement.clone()))
 }
 
-const RUST_DECLS: &[(&str, u32, bool)] = &[
-    ("pub(crate) async fn ", 12, false),
-    ("pub(super) async fn ", 12, false),
-    ("pub(crate) const fn ", 12, false),
-    ("pub(crate) unsafe fn ", 12, false),
-    ("pub(crate) fn ", 12, false),
-    ("pub(super) fn ", 12, false),
-    ("pub extern \"C\" fn ", 12, true),
-    ("extern \"C\" fn ", 12, false),
-    ("pub async fn ", 12, true),
-    ("pub const fn ", 12, true),
-    ("pub unsafe fn ", 12, true),
-    ("async fn ", 12, false),
-    ("const fn ", 12, false),
-    ("unsafe fn ", 12, false),
-    ("pub fn ", 12, true),
-    ("fn ", 12, false),
-    ("pub(crate) struct ", 23, false),
-    ("pub(super) struct ", 23, false),
-    ("pub struct ", 23, true),
-    ("struct ", 23, false),
-    ("pub(crate) enum ", 10, false),
-    ("pub(super) enum ", 10, false),
-    ("pub enum ", 10, true),
-    ("enum ", 10, false),
-    ("pub(crate) trait ", 11, false),
-    ("pub trait ", 11, true),
-    ("trait ", 11, false),
-    ("pub(crate) const ", 13, false),
-    ("pub const ", 13, true),
-    ("const ", 13, false),
-    ("pub(crate) static ", 14, false),
-    ("pub static ", 14, true),
-    ("static ", 14, false),
-    ("pub(crate) type ", 26, false),
-    ("pub type ", 26, true),
-    ("type ", 26, false),
-    ("impl ", 5, false),
-    ("pub(crate) mod ", 2, false),
-    ("pub mod ", 2, true),
-    ("mod ", 2, false),
-];
-
 /// A bounded outline for Quil's bundled service. This recognizes declaration
 /// heads, not full language syntax; the client still uses LSP documentSymbol.
 pub fn symbols(text: &str, language: &str) -> Vec<Symbol> {
@@ -183,6 +140,146 @@ pub fn symbols(text: &str, language: &str) -> Vec<Symbol> {
         .into_iter()
         .map(|(s, _, _)| s)
         .collect()
+}
+
+const ONES: u64 = 0x0101_0101_0101_0101;
+const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Borrow-free SWAR byte-equality mask: bit 7 of each matching lane is set, zero false positives.
+#[inline(always)]
+fn eq_mask_u64(word: u64, splat: u64) -> u64 {
+    let x = word ^ splat;
+    !(((x & LOW7).wrapping_add(LOW7)) | x | LOW7)
+}
+
+#[inline]
+fn find_crlfcrlf(bytes: &[u8]) -> Option<usize> {
+    let cr = (b'\r' as u64) * ONES;
+    let mut i = 0;
+    while i + 32 <= bytes.len() {
+        let w0 = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let w1 = u64::from_le_bytes([
+            bytes[i + 8], bytes[i + 9], bytes[i + 10], bytes[i + 11],
+            bytes[i + 12], bytes[i + 13], bytes[i + 14], bytes[i + 15],
+        ]);
+        let w2 = u64::from_le_bytes([
+            bytes[i + 16], bytes[i + 17], bytes[i + 18], bytes[i + 19],
+            bytes[i + 20], bytes[i + 21], bytes[i + 22], bytes[i + 23],
+        ]);
+        let w3 = u64::from_le_bytes([
+            bytes[i + 24], bytes[i + 25], bytes[i + 26], bytes[i + 27],
+            bytes[i + 28], bytes[i + 29], bytes[i + 30], bytes[i + 31],
+        ]);
+        let m0 = eq_mask_u64(w0, cr);
+        let m1 = eq_mask_u64(w1, cr);
+        let m2 = eq_mask_u64(w2, cr);
+        let m3 = eq_mask_u64(w3, cr);
+        if (m0 | m1 | m2 | m3) != 0 {
+            for (k, mut m) in [(0, m0), (8, m1), (16, m2), (24, m3)] {
+                while m != 0 {
+                    let pos = i + k + (m.trailing_zeros() as usize >> 3);
+                    if bytes.get(pos + 1..pos + 4) == Some(b"\n\r\n") {
+                        return Some(pos);
+                    }
+                    m &= m - 1;
+                }
+            }
+        }
+        i += 32;
+    }
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let mut m = eq_mask_u64(w, cr);
+        while m != 0 {
+            let pos = i + (m.trailing_zeros() as usize >> 3);
+            if bytes.get(pos + 1..pos + 4) == Some(b"\n\r\n") {
+                return Some(pos);
+            }
+            m &= m - 1;
+        }
+        i += 8;
+    }
+    while i + 4 <= bytes.len() {
+        if bytes[i] == b'\r' && &bytes[i + 1..i + 4] == b"\n\r\n" {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn fmt_usize(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = 20usize;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+#[inline]
+fn match_rust_decl(head: &str) -> Option<(&'static str, u32, bool)> {
+    let b0 = *head.as_bytes().first()?;
+    let candidates: &[(&str, u32, bool)] = match b0 {
+        b'p' => {
+            if let Some(rest) = head.strip_prefix("pub ") {
+                match rest.as_bytes().first().copied() {
+                    Some(b'f') if rest.starts_with("fn ") => return Some(("pub fn ", 12, true)),
+                    Some(b's') if rest.starts_with("struct ") => return Some(("pub struct ", 23, true)),
+                    Some(b's') if rest.starts_with("static ") => return Some(("pub static ", 14, true)),
+                    Some(b'e') if rest.starts_with("enum ") => return Some(("pub enum ", 10, true)),
+                    Some(b'e') if rest.starts_with("extern \"C\" fn ") => return Some(("pub extern \"C\" fn ", 12, true)),
+                    Some(b'c') if rest.starts_with("const fn ") => return Some(("pub const fn ", 12, true)),
+                    Some(b'c') if rest.starts_with("const ") => return Some(("pub const ", 13, true)),
+                    Some(b't') if rest.starts_with("trait ") => return Some(("pub trait ", 11, true)),
+                    Some(b't') if rest.starts_with("type ") => return Some(("pub type ", 26, true)),
+                    Some(b'm') if rest.starts_with("mod ") => return Some(("pub mod ", 2, true)),
+                    Some(b'a') if rest.starts_with("async fn ") => return Some(("pub async fn ", 12, true)),
+                    Some(b'u') if rest.starts_with("unsafe fn ") => return Some(("pub unsafe fn ", 12, true)),
+                    _ => return None,
+                }
+            }
+            &[
+                ("pub(crate) async fn ", 12, false),
+                ("pub(super) async fn ", 12, false),
+                ("pub(crate) const fn ", 12, false),
+                ("pub(crate) unsafe fn ", 12, false),
+                ("pub(crate) fn ", 12, false),
+                ("pub(super) fn ", 12, false),
+                ("pub(crate) struct ", 23, false),
+                ("pub(super) struct ", 23, false),
+                ("pub(crate) enum ", 10, false),
+                ("pub(super) enum ", 10, false),
+                ("pub(crate) trait ", 11, false),
+                ("pub(crate) const ", 13, false),
+                ("pub(crate) static ", 14, false),
+                ("pub(crate) type ", 26, false),
+                ("pub(crate) mod ", 2, false),
+            ]
+        }
+        b'a' => &[("async fn ", 12, false)],
+        b'c' => &[("const fn ", 12, false), ("const ", 13, false)],
+        b'u' => &[("unsafe fn ", 12, false)],
+        b'f' => &[("fn ", 12, false)],
+        b's' => &[("struct ", 23, false), ("static ", 14, false)],
+        b'e' => &[("extern \"C\" fn ", 12, false), ("enum ", 10, false)],
+        b't' => &[("trait ", 11, false), ("type ", 26, false)],
+        b'i' => &[("impl ", 5, false)],
+        b'm' => &[("mod ", 2, false)],
+        _ => return None,
+    };
+    candidates.iter().copied().find(|(p, _, _)| head.starts_with(p))
 }
 
 /// Like [`symbols`], also returning visibility (`is_pub`) and a concise signature snippet.
@@ -193,53 +290,64 @@ pub fn symbols_with_meta(text: &str, language: &str, limit: usize) -> Vec<(Symbo
             break;
         }
         let head = source.trim_start();
-        let column = source.len() - head.len();
+        if head.is_empty() {
+            continue;
+        }
         let matched: Option<(&str, u32, bool)> = match language {
-            "rust" => RUST_DECLS.iter().copied().find(|(p, _, _)| head.starts_with(p)),
-            "python" => [
-                ("async def ", 12, true),
-                ("def ", 12, true),
-                ("class ", 5, true),
-            ]
-            .into_iter()
-            .find(|(p, _, _)| head.starts_with(p)),
-            "javascript" => [
-                ("export async function ", 12, true),
-                ("export function ", 12, true),
-                ("async function ", 12, false),
-                ("function ", 12, false),
-                ("export class ", 5, true),
-                ("class ", 5, false),
-                ("export interface ", 11, true),
-                ("interface ", 11, false),
-                ("export type ", 26, true),
-                ("export const ", 13, true),
-            ]
-            .into_iter()
-            .find(|(p, _, _)| head.starts_with(p)),
+            "rust" => match_rust_decl(head),
+            "python" => match head.as_bytes()[0] {
+                b'a' if head.starts_with("async def ") => Some(("async def ", 12, true)),
+                b'd' if head.starts_with("def ") => Some(("def ", 12, true)),
+                b'c' if head.starts_with("class ") => Some(("class ", 5, true)),
+                _ => None,
+            },
+            "javascript" => match head.as_bytes()[0] {
+                b'e' => [
+                    ("export async function ", 12, true),
+                    ("export function ", 12, true),
+                    ("export class ", 5, true),
+                    ("export interface ", 11, true),
+                    ("export type ", 26, true),
+                    ("export const ", 13, true),
+                ].into_iter().find(|(p, _, _)| head.starts_with(p)),
+                b'a' if head.starts_with("async function ") => Some(("async function ", 12, false)),
+                b'f' if head.starts_with("function ") => Some(("function ", 12, false)),
+                b'c' if head.starts_with("class ") => Some(("class ", 5, false)),
+                b'i' if head.starts_with("interface ") => Some(("interface ", 11, false)),
+                _ => None,
+            },
             _ => None,
         };
         let Some((prefix, kind, is_pub)) = matched else { continue };
-        let rest = &head[prefix.len()..];
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .take(64)
-            .collect();
-        if name.is_empty()
-            || !name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[0] != b'_'
-        {
+        let column = source.len() - head.len();
+        let rest_b = head[prefix.len()..].as_bytes();
+        let mut nlen = 0usize;
+        let max_n = rest_b.len().min(64);
+        while nlen < max_n && (rest_b[nlen].is_ascii_alphanumeric() || rest_b[nlen] == b'_') {
+            nlen += 1;
+        }
+        if nlen == 0 || (!rest_b[0].is_ascii_alphabetic() && rest_b[0] != b'_') {
             continue;
         }
+        let name = String::from(&head[prefix.len()..prefix.len() + nlen]);
         let sig_raw = head.trim_end();
-        let sig: String = sig_raw.chars().take(96).collect();
-        let character = (source[..column].encode_utf16().count() + prefix.len()) as u32;
+        let sig = if sig_raw.is_ascii() {
+            String::from(&sig_raw[..sig_raw.len().min(96)])
+        } else {
+            sig_raw.chars().take(96).collect()
+        };
+        let col_prefix = &source[..column];
+        let col_units = if col_prefix.is_ascii() {
+            col_prefix.len()
+        } else {
+            col_prefix.encode_utf16().count()
+        };
         out.push((
             Symbol {
                 name,
                 kind,
                 line: line as u32,
-                character,
+                character: (col_units + prefix.len()) as u32,
             },
             is_pub,
             sig,
@@ -370,14 +478,20 @@ pub fn offset_at_position(text: &str, line: u64, character: u64) -> Option<usize
 }
 
 pub fn frame(body: &[u8]) -> Vec<u8> {
-    let mut out = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+    let mut nbuf = [0u8; 20];
+    let len_bytes = fmt_usize(body.len(), &mut nbuf);
+    let mut out = Vec::with_capacity(16 + len_bytes.len() + 4 + body.len());
+    out.extend_from_slice(b"Content-Length: ");
+    out.extend_from_slice(len_bytes);
+    out.extend_from_slice(b"\r\n\r\n");
     out.extend_from_slice(body);
     out
 }
 
 /// Takes exactly one JSON-RPC body, leaving later frames buffered. Refuses huge input.
 pub fn take_frame(input: &mut Vec<u8>) -> Result<Option<Vec<u8>>, &'static str> {
-    let Some(header_end) = input.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let search = &input[..input.len().min(MAX_HEADER + 4)];
+    let Some(header_end) = find_crlfcrlf(search) else {
         return if input.len() > MAX_HEADER {
             Err("LSP header is too long")
         } else {
@@ -407,7 +521,7 @@ pub fn take_frame(input: &mut Vec<u8>) -> Result<Option<Vec<u8>>, &'static str> 
         return Err("LSP message is too large");
     }
     let body_start = header_end + 4;
-    let end = body_start + length;
+    let end = body_start.checked_add(length).ok_or("LSP message is too large")?;
     if input.len() < end {
         return Ok(None);
     }
