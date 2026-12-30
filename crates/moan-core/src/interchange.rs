@@ -6,10 +6,12 @@
 
 use crate::{dsp_math::round_f32, Track, RATE};
 use alloc::{
+    borrow::Cow,
     format,
     string::String,
     vec::Vec,
 };
+use core::fmt::Write as _;
 
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_JSON_DEPTH: usize = 32;
@@ -223,134 +225,146 @@ impl InterchangeTimeline {
 
     pub fn to_otio_json(&self) -> String {
         let sr = self.sample_rate.max(1);
-        let mut tracks_json = String::new();
+        let total_clips: usize = self.tracks.iter().map(|t| t.clips.len()).sum();
+        let mut out = String::with_capacity(256 + self.tracks.len() * 192 + total_clips * 448);
+        out.push_str("{\"OTIO_SCHEMA\":\"Timeline.1\",\"name\":\"");
+        json_escape_into(&mut out, &self.name);
+        out.push_str("\",\"global_start_time\":{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":");
+        push_u64(&mut out, sr as u64);
+        out.push_str(".0,\"value\":");
+        push_i64(&mut out, self.video_sync_offset_frames);
+        out.push_str(".0},\"metadata\":{\"moan_interchange\":{\"sample_rate\":");
+        push_u64(&mut out, sr as u64);
+        out.push_str(",\"fps_num\":");
+        push_u64(&mut out, self.fps_num.max(1) as u64);
+        out.push_str(",\"fps_den\":");
+        push_u64(&mut out, self.fps_den.max(1) as u64);
+        out.push_str(",\"video_sync_offset_frames\":");
+        push_i64(&mut out, self.video_sync_offset_frames);
+        out.push_str(",\"loudness\":{\"integrated_lufs\":");
+        push_opt_f32_json(&mut out, self.loudness.integrated_lufs);
+        out.push_str(",\"true_peak_dbtp\":");
+        push_opt_f32_json(&mut out, self.loudness.true_peak_dbtp);
+        out.push_str(",\"loudness_range_lu\":");
+        push_opt_f32_json(&mut out, self.loudness.loudness_range_lu);
+        out.push_str(",\"target_lufs\":");
+        push_opt_f32_json(&mut out, self.loudness.target_lufs);
+        out.push_str("}}},\"tracks\":{\"OTIO_SCHEMA\":\"Stack.1\",\"name\":\"tracks\",\"children\":[");
 
+        let mut order: Vec<usize> = Vec::new();
         for (ti, track) in self.tracks.iter().enumerate() {
             if ti > 0 {
-                tracks_json.push(',');
+                out.push(',');
             }
-            let mut sorted = track.clips.clone();
-            sorted.sort_by_key(|c| c.timeline_start_frame);
+            order.clear();
+            order.extend(0..track.clips.len());
+            if order.windows(2).any(|w| {
+                track.clips[w[0]].timeline_start_frame > track.clips[w[1]].timeline_start_frame
+            }) {
+                order.sort_by_key(|&i| track.clips[i].timeline_start_frame);
+            }
 
-            let mut children = String::new();
+            let kind = match track.kind {
+                InterchangeTrackKind::Audio => "Audio",
+                InterchangeTrackKind::Video => "Video",
+            };
+            out.push_str("{\"OTIO_SCHEMA\":\"Track.1\",\"name\":\"");
+            json_escape_into(&mut out, &track.name);
+            out.push_str("\",\"kind\":\"");
+            out.push_str(kind);
+            out.push_str("\",\"children\":[");
+
             let mut cursor = 0u64;
             let mut first_child = true;
-
-            for clip in &sorted {
+            for &ci in &order {
+                let clip = &track.clips[ci];
                 if clip.timeline_start_frame > cursor {
                     let gap_dur = clip.timeline_start_frame - cursor;
                     if !first_child {
-                        children.push(',');
+                        out.push(',');
                     }
                     first_child = false;
-                    children.push_str(&format!(
-                        "{{\"OTIO_SCHEMA\":\"Gap.1\",\"name\":\"\",\"source_range\":{}}}",
-                        otio_time_range(0, gap_dur, sr)
-                    ));
+                    out.push_str("{\"OTIO_SCHEMA\":\"Gap.1\",\"name\":\"\",\"source_range\":");
+                    push_otio_time_range(&mut out, 0, gap_dur, sr);
+                    out.push('}');
                 }
                 if !first_child {
-                    children.push(',');
+                    out.push(',');
                 }
                 first_child = false;
 
-                let mut markers_json = String::new();
-                for (mi, m) in clip.markers.iter().enumerate() {
-                    if mi > 0 {
-                        markers_json.push(',');
-                    }
-                    markers_json.push_str(&otio_marker_json(m, sr));
-                }
-
-                let mut effects_json = String::new();
+                out.push_str("{\"OTIO_SCHEMA\":\"Clip.2\",\"name\":\"");
+                json_escape_into(&mut out, &clip.name);
+                out.push_str("\",\"source_range\":");
+                push_otio_time_range(&mut out, clip.source_start_frame, clip.duration_frames, sr);
+                out.push_str(",\"media_references\":{\"DEFAULT_MEDIA\":{\"OTIO_SCHEMA\":\"ExternalReference.1\",\"target_url\":\"");
+                json_escape_into(&mut out, &clip.media_url);
+                out.push_str("\"}},\"active_media_reference_key\":\"DEFAULT_MEDIA\",\"effects\":[");
                 let mut has_eff = false;
                 if clip.fade_in_frames > 0 {
-                    effects_json.push_str(&format!(
-                        "{{\"OTIO_SCHEMA\":\"Effect.1\",\"name\":\"FadeIn\",\"effect_name\":\"FadeIn\",\"metadata\":{{\"frames\":{}}}}}",
-                        clip.fade_in_frames
-                    ));
+                    out.push_str("{\"OTIO_SCHEMA\":\"Effect.1\",\"name\":\"FadeIn\",\"effect_name\":\"FadeIn\",\"metadata\":{\"frames\":");
+                    push_u64(&mut out, clip.fade_in_frames);
+                    out.push_str("}}");
                     has_eff = true;
                 }
                 if clip.fade_out_frames > 0 {
                     if has_eff {
-                        effects_json.push(',');
+                        out.push(',');
                     }
-                    effects_json.push_str(&format!(
-                        "{{\"OTIO_SCHEMA\":\"Effect.1\",\"name\":\"FadeOut\",\"effect_name\":\"FadeOut\",\"metadata\":{{\"frames\":{}}}}}",
-                        clip.fade_out_frames
-                    ));
+                    out.push_str("{\"OTIO_SCHEMA\":\"Effect.1\",\"name\":\"FadeOut\",\"effect_name\":\"FadeOut\",\"metadata\":{\"frames\":");
+                    push_u64(&mut out, clip.fade_out_frames);
+                    out.push_str("}}");
                 }
-
-                children.push_str(&format!(
-                    "{{\"OTIO_SCHEMA\":\"Clip.2\",\"name\":\"{}\",\"source_range\":{},\"media_references\":{{\"DEFAULT_MEDIA\":{{\"OTIO_SCHEMA\":\"ExternalReference.1\",\"target_url\":\"{}\"}}}},\"active_media_reference_key\":\"DEFAULT_MEDIA\",\"effects\":[{}],\"markers\":[{}],\"metadata\":{{\"moan_interchange\":{{\"timeline_start_frame\":{},\"fade_in_frames\":{},\"fade_out_frames\":{},\"gain_percent\":{},\"muted\":{}}}}}}}",
-                    json_escape(&clip.name),
-                    otio_time_range(clip.source_start_frame, clip.duration_frames, sr),
-                    json_escape(&clip.media_url),
-                    effects_json,
-                    markers_json,
-                    clip.timeline_start_frame,
-                    clip.fade_in_frames,
-                    clip.fade_out_frames,
-                    clip.gain_percent,
-                    clip.muted
-                ));
+                out.push_str("],\"markers\":[");
+                for (mi, m) in clip.markers.iter().enumerate() {
+                    if mi > 0 {
+                        out.push(',');
+                    }
+                    push_otio_marker(&mut out, m, sr);
+                }
+                out.push_str("],\"metadata\":{\"moan_interchange\":{\"timeline_start_frame\":");
+                push_u64(&mut out, clip.timeline_start_frame);
+                out.push_str(",\"fade_in_frames\":");
+                push_u64(&mut out, clip.fade_in_frames);
+                out.push_str(",\"fade_out_frames\":");
+                push_u64(&mut out, clip.fade_out_frames);
+                out.push_str(",\"gain_percent\":");
+                push_u64(&mut out, clip.gain_percent as u64);
+                out.push_str(",\"muted\":");
+                out.push_str(if clip.muted { "true" } else { "false" });
+                out.push_str("}}}");
                 cursor = clip
                     .timeline_start_frame
                     .saturating_add(clip.duration_frames);
             }
 
-            let mut trk_markers = String::new();
+            out.push_str("],\"markers\":[");
             for (mi, m) in track.markers.iter().enumerate() {
                 if mi > 0 {
-                    trk_markers.push(',');
+                    out.push(',');
                 }
-                trk_markers.push_str(&otio_marker_json(m, sr));
+                push_otio_marker(&mut out, m, sr);
             }
-            let kind = match track.kind {
-                InterchangeTrackKind::Audio => "Audio",
-                InterchangeTrackKind::Video => "Video",
-            };
-            tracks_json.push_str(&format!(
-                "{{\"OTIO_SCHEMA\":\"Track.1\",\"name\":\"{}\",\"kind\":\"{}\",\"children\":[{}],\"markers\":[{}],\"metadata\":{{\"moan_interchange\":{{\"volume_percent\":{},\"pan\":{},\"muted\":{},\"solo\":{}}}}}}}",
-                json_escape(&track.name),
-                kind,
-                children,
-                trk_markers,
-                track.volume_percent,
-                track.pan,
-                track.muted,
-                track.solo
-            ));
+            out.push_str("],\"metadata\":{\"moan_interchange\":{\"volume_percent\":");
+            push_u64(&mut out, track.volume_percent as u64);
+            out.push_str(",\"pan\":");
+            push_i64(&mut out, track.pan as i64);
+            out.push_str(",\"muted\":");
+            out.push_str(if track.muted { "true" } else { "false" });
+            out.push_str(",\"solo\":");
+            out.push_str(if track.solo { "true" } else { "false" });
+            out.push_str("}}}");
         }
 
-        let mut stack_markers = String::new();
+        out.push_str("],\"markers\":[");
         for (mi, m) in self.markers.iter().enumerate() {
             if mi > 0 {
-                stack_markers.push(',');
+                out.push(',');
             }
-            stack_markers.push_str(&otio_marker_json(m, sr));
+            push_otio_marker(&mut out, m, sr);
         }
-
-        let loudness_json = format!(
-            "{{\"integrated_lufs\":{},\"true_peak_dbtp\":{},\"loudness_range_lu\":{},\"target_lufs\":{}}}",
-            json_opt_f32(self.loudness.integrated_lufs),
-            json_opt_f32(self.loudness.true_peak_dbtp),
-            json_opt_f32(self.loudness.loudness_range_lu),
-            json_opt_f32(self.loudness.target_lufs)
-        );
-
-        format!(
-            "{{\"OTIO_SCHEMA\":\"Timeline.1\",\"name\":\"{}\",\"global_start_time\":{{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":{}.0,\"value\":{}.0}},\"metadata\":{{\"moan_interchange\":{{\"sample_rate\":{},\"fps_num\":{},\"fps_den\":{},\"video_sync_offset_frames\":{},\"loudness\":{}}}}},\"tracks\":{{\"OTIO_SCHEMA\":\"Stack.1\",\"name\":\"tracks\",\"children\":[{}],\"markers\":[{}]}}}}",
-            json_escape(&self.name),
-            sr,
-            self.video_sync_offset_frames,
-            sr,
-            self.fps_num.max(1),
-            self.fps_den.max(1),
-            self.video_sync_offset_frames,
-            loudness_json,
-            tracks_json,
-            stack_markers
-        )
+        out.push_str("]}}");
+        out
     }
 
     pub fn from_otio_json(json: &str) -> Result<Self, InterchangeError> {
@@ -865,79 +879,77 @@ impl InterchangeTimeline {
     // -------------------------------------------------------------------------
 
     pub fn to_aaf_xml(&self) -> String {
-        let mut out = String::new();
-        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-        out.push_str(&format!(
-            "<AAFExchangeSummary version=\"1.0\" name=\"{}\" sampleRate=\"{}\" fpsNum=\"{}\" fpsDen=\"{}\" videoSyncOffsetFrames=\"{}\">\n",
-            xml_escape(&self.name),
-            self.sample_rate.max(1),
-            self.fps_num.max(1),
-            self.fps_den.max(1),
-            self.video_sync_offset_frames
-        ));
-        out.push_str(&format!(
-            "  <Loudness integratedLufs=\"{}\" truePeakDbtp=\"{}\" loudnessRangeLu=\"{}\" targetLufs=\"{}\"/>\n",
-            opt_f32_str(self.loudness.integrated_lufs),
-            opt_f32_str(self.loudness.true_peak_dbtp),
-            opt_f32_str(self.loudness.loudness_range_lu),
-            opt_f32_str(self.loudness.target_lufs)
-        ));
-        out.push_str("  <Markers>\n");
+        let total_clips: usize = self.tracks.iter().map(|t| t.clips.len()).sum();
+        let mut out = String::with_capacity(256 + self.tracks.len() * 128 + total_clips * 256);
+        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<AAFExchangeSummary version=\"1.0\" name=\"");
+        xml_escape_into(&mut out, &self.name);
+        out.push_str("\" sampleRate=\"");
+        push_u64(&mut out, self.sample_rate.max(1) as u64);
+        out.push_str("\" fpsNum=\"");
+        push_u64(&mut out, self.fps_num.max(1) as u64);
+        out.push_str("\" fpsDen=\"");
+        push_u64(&mut out, self.fps_den.max(1) as u64);
+        out.push_str("\" videoSyncOffsetFrames=\"");
+        push_i64(&mut out, self.video_sync_offset_frames);
+        out.push_str("\">\n  <Loudness integratedLufs=\"");
+        push_opt_f32_xml(&mut out, self.loudness.integrated_lufs);
+        out.push_str("\" truePeakDbtp=\"");
+        push_opt_f32_xml(&mut out, self.loudness.true_peak_dbtp);
+        out.push_str("\" loudnessRangeLu=\"");
+        push_opt_f32_xml(&mut out, self.loudness.loudness_range_lu);
+        out.push_str("\" targetLufs=\"");
+        push_opt_f32_xml(&mut out, self.loudness.target_lufs);
+        out.push_str("\"/>\n  <Markers>\n");
         for m in &self.markers {
-            out.push_str(&format!(
-                "    <Marker name=\"{}\" startFrame=\"{}\" durationFrames=\"{}\" color=\"{}\" comment=\"{}\"/>\n",
-                xml_escape(&m.name),
-                m.start_frame,
-                m.duration_frames,
-                xml_escape(&m.color),
-                xml_escape(&m.comment)
-            ));
+            push_xml_marker(&mut out, "    ", m);
         }
-        out.push_str("  </Markers>\n");
-        out.push_str("  <Tracks>\n");
+        out.push_str("  </Markers>\n  <Tracks>\n");
         for track in &self.tracks {
             let kind = match track.kind {
                 InterchangeTrackKind::Audio => "Audio",
                 InterchangeTrackKind::Video => "Video",
             };
-            out.push_str(&format!(
-                "    <Track name=\"{}\" kind=\"{}\" volumePercent=\"{}\" pan=\"{}\" muted=\"{}\" solo=\"{}\">\n",
-                xml_escape(&track.name),
-                kind,
-                track.volume_percent,
-                track.pan,
-                track.muted,
-                track.solo
-            ));
+            out.push_str("    <Track name=\"");
+            xml_escape_into(&mut out, &track.name);
+            out.push_str("\" kind=\"");
+            out.push_str(kind);
+            out.push_str("\" volumePercent=\"");
+            push_u64(&mut out, track.volume_percent as u64);
+            out.push_str("\" pan=\"");
+            push_i64(&mut out, track.pan as i64);
+            out.push_str("\" muted=\"");
+            out.push_str(if track.muted { "true" } else { "false" });
+            out.push_str("\" solo=\"");
+            out.push_str(if track.solo { "true" } else { "false" });
+            out.push_str("\">\n");
             for clip in &track.clips {
-                out.push_str(&format!(
-                    "      <Clip name=\"{}\" mediaUrl=\"{}\" timelineStartFrame=\"{}\" sourceStartFrame=\"{}\" durationFrames=\"{}\" fadeInFrames=\"{}\" fadeOutFrames=\"{}\" gainPercent=\"{}\" muted=\"{}\">\n",
-                    xml_escape(&clip.name),
-                    xml_escape(&clip.media_url),
-                    clip.timeline_start_frame,
-                    clip.source_start_frame,
-                    clip.duration_frames,
-                    clip.fade_in_frames,
-                    clip.fade_out_frames,
-                    clip.gain_percent,
-                    clip.muted
-                ));
+                out.push_str("      <Clip name=\"");
+                xml_escape_into(&mut out, &clip.name);
+                out.push_str("\" mediaUrl=\"");
+                xml_escape_into(&mut out, &clip.media_url);
+                out.push_str("\" timelineStartFrame=\"");
+                push_u64(&mut out, clip.timeline_start_frame);
+                out.push_str("\" sourceStartFrame=\"");
+                push_u64(&mut out, clip.source_start_frame);
+                out.push_str("\" durationFrames=\"");
+                push_u64(&mut out, clip.duration_frames);
+                out.push_str("\" fadeInFrames=\"");
+                push_u64(&mut out, clip.fade_in_frames);
+                out.push_str("\" fadeOutFrames=\"");
+                push_u64(&mut out, clip.fade_out_frames);
+                out.push_str("\" gainPercent=\"");
+                push_u64(&mut out, clip.gain_percent as u64);
+                out.push_str("\" muted=\"");
+                out.push_str(if clip.muted { "true" } else { "false" });
+                out.push_str("\">\n");
                 for m in &clip.markers {
-                    out.push_str(&format!(
-                        "        <Marker name=\"{}\" startFrame=\"{}\" durationFrames=\"{}\" color=\"{}\" comment=\"{}\"/>\n",
-                        xml_escape(&m.name),
-                        m.start_frame,
-                        m.duration_frames,
-                        xml_escape(&m.color),
-                        xml_escape(&m.comment)
-                    ));
+                    push_xml_marker(&mut out, "        ", m);
                 }
                 out.push_str("      </Clip>\n");
             }
             out.push_str("    </Track>\n");
         }
-        out.push_str("  </Tracks>\n");
-        out.push_str("</AAFExchangeSummary>\n");
+        out.push_str("  </Tracks>\n</AAFExchangeSummary>\n");
         out
     }
 
@@ -949,15 +961,13 @@ impl InterchangeTimeline {
         let mut found_root = false;
         let mut cur_track: Option<InterchangeTrack> = None;
         let mut cur_clip: Option<InterchangeClip> = None;
+        let mut attrs: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(12);
 
         let bytes = xml.as_bytes();
         let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] != b'<' {
-                i += 1;
-                continue;
-            }
-            let Some(end_rel) = xml[i + 1..].find('>') else {
+        while let Some(rel_lt) = find_byte(&bytes[i..], b'<') {
+            i += rel_lt;
+            let Some(end_rel) = find_byte(&bytes[i + 1..], b'>') else {
                 return Err(InterchangeError::InvalidXml);
             };
             let tag = xml[i + 1..i + 1 + end_rel].trim();
@@ -966,8 +976,8 @@ impl InterchangeTimeline {
             if tag.starts_with('?') || tag.starts_with('!') {
                 continue;
             }
-            if tag.starts_with('/') {
-                let name = tag[1..].trim();
+            if let Some(rest) = tag.strip_prefix('/') {
+                let name = rest.trim();
                 if name == "Clip" {
                     if let (Some(c), Some(t)) = (cur_clip.take(), cur_track.as_mut()) {
                         t.clips.push(c);
@@ -987,60 +997,60 @@ impl InterchangeTimeline {
 
             let self_closing = tag.ends_with('/');
             let tag_inner = tag.trim_end_matches('/').trim();
-            let (tag_name, attr_str) = match tag_inner.find(|c: char| c.is_ascii_whitespace()) {
+            let (tag_name, attr_str) = match tag_inner.as_bytes().iter().position(|b| b.is_ascii_whitespace()) {
                 Some(idx) => (&tag_inner[..idx], &tag_inner[idx..]),
                 None => (tag_inner, ""),
             };
-            let attrs = parse_xml_attrs(attr_str)?;
+            parse_xml_attrs_into(attr_str, &mut attrs)?;
 
             match tag_name {
                 "AAFExchangeSummary" => {
                     found_root = true;
-                    if let Some(n) = xml_attr(&attrs, "name") {
-                        tl.name = n;
+                    if let Some(n) = xml_attr_cow(attr_str, &attrs, "name") {
+                        tl.name = n.into_owned();
                     }
-                    if let Some(sr) = xml_attr(&attrs, "sampleRate").and_then(|s| s.parse::<u32>().ok()) {
+                    if let Some(sr) = xml_attr_cow(attr_str, &attrs, "sampleRate").and_then(|s| s.parse::<u32>().ok()) {
                         tl.sample_rate = sr.clamp(8000, 192_000);
                     }
-                    if let Some(fn_) = xml_attr(&attrs, "fpsNum").and_then(|s| s.parse::<u32>().ok()) {
+                    if let Some(fn_) = xml_attr_cow(attr_str, &attrs, "fpsNum").and_then(|s| s.parse::<u32>().ok()) {
                         tl.fps_num = fn_.max(1);
                     }
-                    if let Some(fd) = xml_attr(&attrs, "fpsDen").and_then(|s| s.parse::<u32>().ok()) {
+                    if let Some(fd) = xml_attr_cow(attr_str, &attrs, "fpsDen").and_then(|s| s.parse::<u32>().ok()) {
                         tl.fps_den = fd.max(1);
                     }
                     if let Some(off) =
-                        xml_attr(&attrs, "videoSyncOffsetFrames").and_then(|s| s.parse::<i64>().ok())
+                        xml_attr_cow(attr_str, &attrs, "videoSyncOffsetFrames").and_then(|s| s.parse::<i64>().ok())
                     {
                         tl.video_sync_offset_frames = off;
                     }
                 }
                 "Loudness" => {
                     tl.loudness = InterchangeLoudness {
-                        integrated_lufs: xml_attr(&attrs, "integratedLufs").and_then(parse_opt_f32),
-                        true_peak_dbtp: xml_attr(&attrs, "truePeakDbtp").and_then(parse_opt_f32),
-                        loudness_range_lu: xml_attr(&attrs, "loudnessRangeLu").and_then(parse_opt_f32),
-                        target_lufs: xml_attr(&attrs, "targetLufs").and_then(parse_opt_f32),
+                        integrated_lufs: xml_attr_cow(attr_str, &attrs, "integratedLufs").and_then(|s| parse_opt_f32(&s)),
+                        true_peak_dbtp: xml_attr_cow(attr_str, &attrs, "truePeakDbtp").and_then(|s| parse_opt_f32(&s)),
+                        loudness_range_lu: xml_attr_cow(attr_str, &attrs, "loudnessRangeLu").and_then(|s| parse_opt_f32(&s)),
+                        target_lufs: xml_attr_cow(attr_str, &attrs, "targetLufs").and_then(|s| parse_opt_f32(&s)),
                     };
                 }
                 "Track" => {
-                    let tname = xml_attr(&attrs, "name").unwrap_or_else(|| String::from("Track"));
-                    let kind = match xml_attr(&attrs, "kind").as_deref() {
+                    let tname = xml_attr_cow(attr_str, &attrs, "name").map_or_else(|| String::from("Track"), Cow::into_owned);
+                    let kind = match xml_attr_cow(attr_str, &attrs, "kind").as_deref() {
                         Some("Video") => InterchangeTrackKind::Video,
                         _ => InterchangeTrackKind::Audio,
                     };
                     let trk = InterchangeTrack {
                         name: tname,
                         kind,
-                        volume_percent: xml_attr(&attrs, "volumePercent")
+                        volume_percent: xml_attr_cow(attr_str, &attrs, "volumePercent")
                             .and_then(|s| s.parse::<u16>().ok())
                             .unwrap_or(100)
                             .min(400),
-                        pan: xml_attr(&attrs, "pan")
+                        pan: xml_attr_cow(attr_str, &attrs, "pan")
                             .and_then(|s| s.parse::<i16>().ok())
                             .unwrap_or(0)
                             .clamp(-100, 100),
-                        muted: xml_attr(&attrs, "muted").is_some_and(|s| s == "true"),
-                        solo: xml_attr(&attrs, "solo").is_some_and(|s| s == "true"),
+                        muted: xml_attr_cow(attr_str, &attrs, "muted").is_some_and(|s| s == "true"),
+                        solo: xml_attr_cow(attr_str, &attrs, "solo").is_some_and(|s| s == "true"),
                         clips: Vec::new(),
                         markers: Vec::new(),
                     };
@@ -1052,28 +1062,28 @@ impl InterchangeTimeline {
                 }
                 "Clip" => {
                     let c = InterchangeClip {
-                        name: xml_attr(&attrs, "name").unwrap_or_default(),
-                        media_url: xml_attr(&attrs, "mediaUrl").unwrap_or_default(),
-                        timeline_start_frame: xml_attr(&attrs, "timelineStartFrame")
+                        name: xml_attr_cow(attr_str, &attrs, "name").map_or_else(String::new, Cow::into_owned),
+                        media_url: xml_attr_cow(attr_str, &attrs, "mediaUrl").map_or_else(String::new, Cow::into_owned),
+                        timeline_start_frame: xml_attr_cow(attr_str, &attrs, "timelineStartFrame")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0),
-                        source_start_frame: xml_attr(&attrs, "sourceStartFrame")
+                        source_start_frame: xml_attr_cow(attr_str, &attrs, "sourceStartFrame")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0),
-                        duration_frames: xml_attr(&attrs, "durationFrames")
+                        duration_frames: xml_attr_cow(attr_str, &attrs, "durationFrames")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0),
-                        fade_in_frames: xml_attr(&attrs, "fadeInFrames")
+                        fade_in_frames: xml_attr_cow(attr_str, &attrs, "fadeInFrames")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0),
-                        fade_out_frames: xml_attr(&attrs, "fadeOutFrames")
+                        fade_out_frames: xml_attr_cow(attr_str, &attrs, "fadeOutFrames")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0),
-                        gain_percent: xml_attr(&attrs, "gainPercent")
+                        gain_percent: xml_attr_cow(attr_str, &attrs, "gainPercent")
                             .and_then(|s| s.parse::<u16>().ok())
                             .unwrap_or(100)
                             .min(400),
-                        muted: xml_attr(&attrs, "muted").is_some_and(|s| s == "true"),
+                        muted: xml_attr_cow(attr_str, &attrs, "muted").is_some_and(|s| s == "true"),
                         markers: Vec::new(),
                     };
                     if self_closing {
@@ -1086,15 +1096,15 @@ impl InterchangeTimeline {
                 }
                 "Marker" => {
                     let m = InterchangeMarker {
-                        name: xml_attr(&attrs, "name").unwrap_or_default(),
-                        start_frame: xml_attr(&attrs, "startFrame")
+                        name: xml_attr_cow(attr_str, &attrs, "name").map_or_else(String::new, Cow::into_owned),
+                        start_frame: xml_attr_cow(attr_str, &attrs, "startFrame")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0),
-                        duration_frames: xml_attr(&attrs, "durationFrames")
+                        duration_frames: xml_attr_cow(attr_str, &attrs, "durationFrames")
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(0),
-                        color: xml_attr(&attrs, "color").unwrap_or_else(|| String::from("GREEN")),
-                        comment: xml_attr(&attrs, "comment").unwrap_or_default(),
+                        color: xml_attr_cow(attr_str, &attrs, "color").map_or_else(|| String::from("GREEN"), Cow::into_owned),
+                        comment: xml_attr_cow(attr_str, &attrs, "comment").map_or_else(String::new, Cow::into_owned),
                     };
                     if let Some(c) = cur_clip.as_mut() {
                         c.markers.push(m);
@@ -1115,40 +1125,160 @@ impl InterchangeTimeline {
     }
 }
 
-// --- OTIO / SMPTE / Formatting helpers ---
+// --- Borrow-free 32B SWAR + OTIO / SMPTE / Formatting helpers ---
 
-fn otio_time_range(start: u64, dur: u64, sample_rate: u32) -> String {
-    format!(
-        "{{\"OTIO_SCHEMA\":\"TimeRange.1\",\"start_time\":{{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":{}.0,\"value\":{}.0}},\"duration\":{{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":{}.0,\"value\":{}.0}}}}",
-        sample_rate, start, sample_rate, dur
+const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+const HI3: u64 = 0xE0E0_E0E0_E0E0_E0E0;
+const QUOT_SPLAT: u64 = 0x2222_2222_2222_2222;
+const BSL_SPLAT: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+const AMP_SPLAT: u64 = 0x2626_2626_2626_2626;
+const LT_SPLAT: u64 = 0x3C3C_3C3C_3C3C_3C3C;
+const GT_SPLAT: u64 = 0x3E3E_3E3E_3E3E_3E3E;
+const APOS_SPLAT: u64 = 0x2727_2727_2727_2727;
+
+#[inline(always)]
+fn eq_mask(word: u64, splat: u64) -> u64 {
+    let x = word ^ splat;
+    !(((x & LO7).wrapping_add(LO7)) | x | LO7)
+}
+
+#[inline(always)]
+fn find_mask<F: Fn(u64) -> u64, G: Fn(u8) -> bool>(hay: &[u8], mask_fn: F, byte_fn: G) -> Option<usize> {
+    let len = hay.len();
+    let mut i = 0;
+    while i + 32 <= len {
+        let m0 = mask_fn(u64::from_le_bytes(hay[i..i + 8].try_into().unwrap()));
+        let m1 = mask_fn(u64::from_le_bytes(hay[i + 8..i + 16].try_into().unwrap()));
+        let m2 = mask_fn(u64::from_le_bytes(hay[i + 16..i + 24].try_into().unwrap()));
+        let m3 = mask_fn(u64::from_le_bytes(hay[i + 24..i + 32].try_into().unwrap()));
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 { return Some(i + (m0.trailing_zeros() >> 3) as usize); }
+            if m1 != 0 { return Some(i + 8 + (m1.trailing_zeros() >> 3) as usize); }
+            if m2 != 0 { return Some(i + 16 + (m2.trailing_zeros() >> 3) as usize); }
+            return Some(i + 24 + (m3.trailing_zeros() >> 3) as usize);
+        }
+        i += 32;
+    }
+    while i + 8 <= len {
+        let m = mask_fn(u64::from_le_bytes(hay[i..i + 8].try_into().unwrap()));
+        if m != 0 { return Some(i + (m.trailing_zeros() >> 3) as usize); }
+        i += 8;
+    }
+    while i < len {
+        if byte_fn(hay[i]) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from_ne_bytes([needle; 8]);
+    find_mask(hay, |w| eq_mask(w, splat), |b| b == needle)
+}
+
+#[inline]
+fn find_json_escape(hay: &[u8]) -> Option<usize> {
+    find_mask(
+        hay,
+        |w| eq_mask(w & HI3, 0) | eq_mask(w, QUOT_SPLAT) | eq_mask(w, BSL_SPLAT),
+        |b| b < 0x20 || b == b'"' || b == b'\\',
     )
 }
 
-fn otio_marker_json(m: &InterchangeMarker, sample_rate: u32) -> String {
-    format!(
-        "{{\"OTIO_SCHEMA\":\"Marker.2\",\"name\":\"{}\",\"color\":\"{}\",\"marked_range\":{},\"metadata\":{{\"comment\":\"{}\"}}}}",
-        json_escape(&m.name),
-        json_escape(if m.color.is_empty() { "GREEN" } else { &m.color }),
-        otio_time_range(m.start_frame, m.duration_frames, sample_rate),
-        json_escape(&m.comment)
+#[inline]
+fn find_xml_escape(hay: &[u8]) -> Option<usize> {
+    find_mask(
+        hay,
+        |w| eq_mask(w, AMP_SPLAT) | eq_mask(w, LT_SPLAT) | eq_mask(w, GT_SPLAT) | eq_mask(w, QUOT_SPLAT) | eq_mask(w, APOS_SPLAT),
+        |b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''),
     )
 }
 
-fn json_opt_f32(v: Option<f32>) -> String {
+#[inline]
+fn push_u64(out: &mut String, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 { break; }
+    }
+    out.push_str(core::str::from_utf8(&buf[i..]).unwrap());
+}
+
+#[inline]
+fn push_i64(out: &mut String, v: i64) {
+    if v < 0 { out.push('-'); }
+    push_u64(out, v.unsigned_abs());
+}
+
+#[inline]
+fn push_otio_time_range(out: &mut String, start: u64, dur: u64, sample_rate: u32) {
+    out.push_str("{\"OTIO_SCHEMA\":\"TimeRange.1\",\"start_time\":{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":");
+    push_u64(out, sample_rate as u64);
+    out.push_str(".0,\"value\":");
+    push_u64(out, start);
+    out.push_str(".0},\"duration\":{\"OTIO_SCHEMA\":\"RationalTime.1\",\"rate\":");
+    push_u64(out, sample_rate as u64);
+    out.push_str(".0,\"value\":");
+    push_u64(out, dur);
+    out.push_str(".0}}");
+}
+
+#[inline]
+fn push_otio_marker(out: &mut String, m: &InterchangeMarker, sample_rate: u32) {
+    out.push_str("{\"OTIO_SCHEMA\":\"Marker.2\",\"name\":\"");
+    json_escape_into(out, &m.name);
+    out.push_str("\",\"color\":\"");
+    json_escape_into(out, if m.color.is_empty() { "GREEN" } else { &m.color });
+    out.push_str("\",\"marked_range\":");
+    push_otio_time_range(out, m.start_frame, m.duration_frames, sample_rate);
+    out.push_str(",\"metadata\":{\"comment\":\"");
+    json_escape_into(out, &m.comment);
+    out.push_str("\"}}");
+}
+
+#[inline]
+fn push_xml_marker(out: &mut String, indent: &str, m: &InterchangeMarker) {
+    out.push_str(indent);
+    out.push_str("<Marker name=\"");
+    xml_escape_into(out, &m.name);
+    out.push_str("\" startFrame=\"");
+    push_u64(out, m.start_frame);
+    out.push_str("\" durationFrames=\"");
+    push_u64(out, m.duration_frames);
+    out.push_str("\" color=\"");
+    xml_escape_into(out, &m.color);
+    out.push_str("\" comment=\"");
+    xml_escape_into(out, &m.comment);
+    out.push_str("\"/>\n");
+}
+
+#[inline]
+fn push_opt_f32_json(out: &mut String, v: Option<f32>) {
     match v {
-        Some(x) if x.is_finite() => format!("{:.3}", x),
-        _ => String::from("null"),
+        Some(x) if x.is_finite() => { let _ = write!(out, "{:.3}", x); }
+        _ => out.push_str("null"),
+    }
+}
+
+#[inline]
+fn push_opt_f32_xml(out: &mut String, v: Option<f32>) {
+    match v {
+        Some(x) if x.is_finite() => { let _ = write!(out, "{:.3}", x); }
+        _ => out.push_str("NONE"),
     }
 }
 
 fn opt_f32_str(v: Option<f32>) -> String {
-    match v {
-        Some(x) if x.is_finite() => format!("{:.3}", x),
-        _ => String::from("NONE"),
-    }
+    let mut s = String::new();
+    push_opt_f32_xml(&mut s, v);
+    s
 }
 
-fn parse_opt_f32(s: String) -> Option<f32> {
+fn parse_opt_f32(s: &str) -> Option<f32> {
     if s == "NONE" || s.is_empty() {
         None
     } else {
@@ -1156,96 +1286,110 @@ fn parse_opt_f32(s: String) -> Option<f32> {
     }
 }
 
-fn json_escape(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\r' => o.push_str("\\r"),
-            '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
-            c => o.push(c),
+#[inline]
+fn json_escape_into(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let Some(rel) = find_json_escape(&bytes[start..]) else {
+            out.push_str(&s[start..]);
+            break;
+        };
+        let at = start + rel;
+        if at > start { out.push_str(&s[start..at]); }
+        let b = bytes[at];
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let esc = [b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xF) as usize]];
+                out.push_str(core::str::from_utf8(&esc).unwrap());
+            }
         }
+        start = at + 1;
     }
-    o
 }
 
-fn xml_escape(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => o.push_str("&amp;"),
-            '<' => o.push_str("&lt;"),
-            '>' => o.push_str("&gt;"),
-            '"' => o.push_str("&quot;"),
-            '\'' => o.push_str("&apos;"),
-            c => o.push(c),
+#[inline]
+fn xml_escape_into(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let Some(rel) = find_xml_escape(&bytes[start..]) else {
+            out.push_str(&s[start..]);
+            break;
+        };
+        let at = start + rel;
+        if at > start { out.push_str(&s[start..at]); }
+        match bytes[at] {
+            b'&' => out.push_str("&amp;"),
+            b'<' => out.push_str("&lt;"),
+            b'>' => out.push_str("&gt;"),
+            b'"' => out.push_str("&quot;"),
+            _ => out.push_str("&apos;"),
         }
+        start = at + 1;
     }
-    o
 }
 
-fn xml_unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(idx) = rest.find('&') {
-        out.push_str(&rest[..idx]);
+#[inline]
+fn xml_unescape_cow(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let Some(first) = find_byte(bytes, b'&') else { return Cow::Borrowed(s); };
+    let mut out = String::with_capacity(bytes.len());
+    out.push_str(&s[..first]);
+    let mut rest = &s[first..];
+    while let Some(idx) = find_byte(rest.as_bytes(), b'&') {
+        if idx > 0 { out.push_str(&rest[..idx]); }
         let after = &rest[idx..];
-        if let Some(r) = after.strip_prefix("&amp;") {
-            out.push('&');
-            rest = r;
-        } else if let Some(r) = after.strip_prefix("&lt;") {
-            out.push('<');
-            rest = r;
-        } else if let Some(r) = after.strip_prefix("&gt;") {
-            out.push('>');
-            rest = r;
-        } else if let Some(r) = after.strip_prefix("&quot;") {
-            out.push('"');
-            rest = r;
-        } else if let Some(r) = after.strip_prefix("&apos;") {
-            out.push('\'');
-            rest = r;
-        } else {
-            out.push('&');
-            rest = &after[1..];
-        }
+        if let Some(r) = after.strip_prefix("&amp;") { out.push('&'); rest = r; }
+        else if let Some(r) = after.strip_prefix("&lt;") { out.push('<'); rest = r; }
+        else if let Some(r) = after.strip_prefix("&gt;") { out.push('>'); rest = r; }
+        else if let Some(r) = after.strip_prefix("&quot;") { out.push('"'); rest = r; }
+        else if let Some(r) = after.strip_prefix("&apos;") { out.push('\''); rest = r; }
+        else { out.push('&'); rest = &after[1..]; }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
-fn parse_xml_attrs(mut s: &str) -> Result<Vec<(String, String)>, InterchangeError> {
-    let mut attrs = Vec::new();
-    loop {
-        s = s.trim_start();
-        if s.is_empty() {
-            break;
-        }
-        let Some(eq) = s.find('=') else {
-            return Err(InterchangeError::InvalidXml);
-        };
-        let key = s[..eq].trim();
-        s = s[eq + 1..].trim_start();
-        let quote = s.as_bytes().first().copied().ok_or(InterchangeError::InvalidXml)?;
+#[inline]
+fn parse_xml_attrs_into(s: &str, attrs: &mut Vec<(usize, usize, usize, usize)>) -> Result<(), InterchangeError> {
+    attrs.clear();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        if i >= bytes.len() { break; }
+        let eq_rel = find_byte(&bytes[i..], b'=').ok_or(InterchangeError::InvalidXml)?;
+        let k_start = i;
+        let mut k_end = i + eq_rel;
+        while k_end > k_start && bytes[k_end - 1].is_ascii_whitespace() { k_end -= 1; }
+        i = i + eq_rel + 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        let quote = *bytes.get(i).ok_or(InterchangeError::InvalidXml)?;
         if quote != b'"' && quote != b'\'' {
             return Err(InterchangeError::InvalidXml);
         }
-        s = &s[1..];
-        let Some(end_q) = s.find(quote as char) else {
-            return Err(InterchangeError::InvalidXml);
-        };
-        let val = xml_unescape(&s[..end_q]);
-        attrs.push((String::from(key), val));
-        s = &s[end_q + 1..];
+        let v_start = i + 1;
+        let end_rel = find_byte(&bytes[v_start..], quote).ok_or(InterchangeError::InvalidXml)?;
+        let v_end = v_start + end_rel;
+        attrs.push((k_start, k_end, v_start, v_end));
+        i = v_end + 1;
     }
-    Ok(attrs)
+    Ok(())
 }
 
-fn xml_attr(attrs: &[(String, String)], key: &str) -> Option<String> {
-    attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+#[inline]
+fn xml_attr_cow<'a>(s: &'a str, attrs: &[(usize, usize, usize, usize)], key: &str) -> Option<Cow<'a, str>> {
+    attrs
+        .iter()
+        .find(|&&(ks, ke, _, _)| &s[ks..ke] == key)
+        .map(|&(_, _, vs, ve)| xml_unescape_cow(&s[vs..ve]))
 }
 
 fn sanitize_line(s: &str) -> String {
@@ -1344,13 +1488,13 @@ fn rational_to_signed_frames(value: f64, rate: f64, target_sr: u32) -> i64 {
     round_f32(frames as f32) as i64
 }
 
-fn parse_rational_time(obj: &[(String, JsonValue)]) -> Option<(f64, f64)> {
+fn parse_rational_time(obj: &[(Cow<'_, str>, JsonValue<'_>)]) -> Option<(f64, f64)> {
     let value = json_f64(obj, "value")?;
     let rate = json_f64(obj, "rate").unwrap_or(24.0);
     Some((value, rate))
 }
 
-fn parse_time_range(obj: &[(String, JsonValue)], target_sr: u32) -> (u64, u64) {
+fn parse_time_range(obj: &[(Cow<'_, str>, JsonValue<'_>)], target_sr: u32) -> (u64, u64) {
     let start = json_obj(obj, "start_time")
         .and_then(parse_rational_time)
         .map(|(v, r)| rational_to_u64_frames(v, r, target_sr))
@@ -1362,7 +1506,7 @@ fn parse_time_range(obj: &[(String, JsonValue)], target_sr: u32) -> (u64, u64) {
     (start, dur)
 }
 
-fn parse_otio_marker(val: &JsonValue, target_sr: u32) -> Option<InterchangeMarker> {
+fn parse_otio_marker(val: &JsonValue<'_>, target_sr: u32) -> Option<InterchangeMarker> {
     let obj = val.as_object()?;
     let name = json_str(obj, "name").unwrap_or("");
     let color = json_str(obj, "color").unwrap_or("GREEN");
@@ -1381,33 +1525,33 @@ fn parse_otio_marker(val: &JsonValue, target_sr: u32) -> Option<InterchangeMarke
     })
 }
 
-fn extract_media_url(clip: &[(String, JsonValue)]) -> Option<&str> {
+fn extract_media_url<'a>(clip: &'a [(Cow<'a, str>, JsonValue<'a>)]) -> Option<&'a str> {
     let refs = json_obj(clip, "media_references")?;
     let key = json_str(clip, "active_media_reference_key").unwrap_or("DEFAULT_MEDIA");
     let media = json_obj(refs, key).or_else(|| json_obj(refs, "DEFAULT_MEDIA"))?;
     json_str(media, "target_url")
 }
 
-// --- Pure no_std bounded recursive-descent JSON parser ---
+// --- Pure no_std zero-copy bounded recursive-descent JSON parser ---
 
 #[derive(Clone, Debug)]
-enum JsonValue {
+enum JsonValue<'a> {
     Null,
     Bool(bool),
     Number(f64),
-    Str(String),
-    Array(Vec<JsonValue>),
-    Object(Vec<(String, JsonValue)>),
+    Str(Cow<'a, str>),
+    Array(Vec<JsonValue<'a>>),
+    Object(Vec<(Cow<'a, str>, JsonValue<'a>)>),
 }
 
-impl JsonValue {
-    fn as_object(&self) -> Option<&[(String, JsonValue)]> {
+impl<'a> JsonValue<'a> {
+    fn as_object(&self) -> Option<&[(Cow<'a, str>, JsonValue<'a>)]> {
         match self {
             Self::Object(o) => Some(o),
             _ => None,
         }
     }
-    fn as_array(&self) -> Option<&[JsonValue]> {
+    fn as_array(&self) -> Option<&[JsonValue<'a>]> {
         match self {
             Self::Array(a) => Some(a),
             _ => None,
@@ -1415,7 +1559,7 @@ impl JsonValue {
     }
     fn as_str(&self) -> Option<&str> {
         match self {
-            Self::Str(s) => Some(s),
+            Self::Str(s) => Some(s.as_ref()),
             _ => None,
         }
     }
@@ -1433,22 +1577,28 @@ impl JsonValue {
     }
 }
 
-fn json_get<'a>(obj: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
-    obj.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+#[inline]
+fn json_get<'a>(obj: &'a [(Cow<'a, str>, JsonValue<'a>)], key: &str) -> Option<&'a JsonValue<'a>> {
+    obj.iter().find(|(k, _)| k.as_ref() == key).map(|(_, v)| v)
 }
-fn json_str<'a>(obj: &'a [(String, JsonValue)], key: &str) -> Option<&'a str> {
+#[inline]
+fn json_str<'a>(obj: &'a [(Cow<'a, str>, JsonValue<'a>)], key: &str) -> Option<&'a str> {
     json_get(obj, key)?.as_str()
 }
-fn json_f64(obj: &[(String, JsonValue)], key: &str) -> Option<f64> {
+#[inline]
+fn json_f64(obj: &[(Cow<'_, str>, JsonValue<'_>)], key: &str) -> Option<f64> {
     json_get(obj, key)?.as_f64()
 }
-fn json_bool(obj: &[(String, JsonValue)], key: &str) -> Option<bool> {
+#[inline]
+fn json_bool(obj: &[(Cow<'_, str>, JsonValue<'_>)], key: &str) -> Option<bool> {
     json_get(obj, key)?.as_bool()
 }
-fn json_obj<'a>(obj: &'a [(String, JsonValue)], key: &str) -> Option<&'a [(String, JsonValue)]> {
+#[inline]
+fn json_obj<'a>(obj: &'a [(Cow<'a, str>, JsonValue<'a>)], key: &str) -> Option<&'a [(Cow<'a, str>, JsonValue<'a>)]> {
     json_get(obj, key)?.as_object()
 }
-fn json_arr<'a>(obj: &'a [(String, JsonValue)], key: &str) -> Option<&'a [JsonValue]> {
+#[inline]
+fn json_arr<'a>(obj: &'a [(Cow<'a, str>, JsonValue<'a>)], key: &str) -> Option<&'a [JsonValue<'a>]> {
     json_get(obj, key)?.as_array()
 }
 
@@ -1458,20 +1608,25 @@ struct JsonParser<'a> {
 }
 
 impl<'a> JsonParser<'a> {
+    #[inline]
     fn skip_ws(&mut self) {
-        while self.pos < self.src.len()
-            && matches!(self.src[self.pos], b' ' | b'\t' | b'\n' | b'\r')
-        {
+        let src = self.src;
+        while self.pos < src.len() {
+            let b = src[self.pos];
+            if b > b' ' || !matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                break;
+            }
             self.pos += 1;
         }
     }
 
+    #[inline]
     fn peek(&mut self) -> Option<u8> {
         self.skip_ws();
         self.src.get(self.pos).copied()
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<JsonValue, InterchangeError> {
+    fn parse_value(&mut self, depth: usize) -> Result<JsonValue<'a>, InterchangeError> {
         if depth > MAX_JSON_DEPTH {
             return Err(InterchangeError::NestingTooDeep);
         }
@@ -1488,6 +1643,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    #[inline]
     fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), InterchangeError> {
         self.skip_ws();
         if self.src.get(self.pos..self.pos + lit.len()) == Some(lit) {
@@ -1498,7 +1654,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_object(&mut self, depth: usize) -> Result<JsonValue, InterchangeError> {
+    fn parse_object(&mut self, depth: usize) -> Result<JsonValue<'a>, InterchangeError> {
         self.pos += 1; // '{'
         let mut pairs = Vec::new();
         if self.peek() == Some(b'}') {
@@ -1528,7 +1684,7 @@ impl<'a> JsonParser<'a> {
         Ok(JsonValue::Object(pairs))
     }
 
-    fn parse_array(&mut self, depth: usize) -> Result<JsonValue, InterchangeError> {
+    fn parse_array(&mut self, depth: usize) -> Result<JsonValue<'a>, InterchangeError> {
         self.pos += 1; // '['
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
@@ -1549,7 +1705,8 @@ impl<'a> JsonParser<'a> {
         Ok(JsonValue::Array(items))
     }
 
-    fn parse_string(&mut self) -> Result<String, InterchangeError> {
+    #[inline]
+    fn parse_string(&mut self) -> Result<Cow<'a, str>, InterchangeError> {
         self.skip_ws();
         if self.src.get(self.pos) != Some(&b'"') {
             return Err(InterchangeError::InvalidJson);
@@ -1557,113 +1714,149 @@ impl<'a> JsonParser<'a> {
         self.pos += 1;
         let mut out = String::new();
         while self.pos < self.src.len() {
-            let b = self.src[self.pos];
+            let start = self.pos;
+            let rel = find_json_escape(&self.src[start..]).ok_or(InterchangeError::InvalidJson)?;
+            let at = start + rel;
+            let b = self.src[at];
             if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
+                let slice = core::str::from_utf8(&self.src[start..at])
+                    .map_err(|_| InterchangeError::InvalidJson)?;
+                self.pos = at + 1;
+                if out.is_empty() {
+                    return Ok(Cow::Borrowed(slice));
+                }
+                out.push_str(slice);
+                return Ok(Cow::Owned(out));
             }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self.src.get(self.pos).ok_or(InterchangeError::InvalidJson)?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.src.get(self.pos..self.pos + 2) == Some(b"\\u") {
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if (0xDC00..=0xDFFF).contains(&low) {
-                                    let combined =
-                                        0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
-                                    let ch = char::from_u32(combined)
-                                        .ok_or(InterchangeError::InvalidJson)?;
-                                    out.push(ch);
-                                } else {
-                                    return Err(InterchangeError::InvalidJson);
-                                }
+            if b < 0x20 {
+                return Err(InterchangeError::InvalidJson);
+            }
+            if at > start {
+                let slice = core::str::from_utf8(&self.src[start..at])
+                    .map_err(|_| InterchangeError::InvalidJson)?;
+                out.push_str(slice);
+            }
+            self.pos = at + 1;
+            let esc = *self.src.get(self.pos).ok_or(InterchangeError::InvalidJson)?;
+            self.pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0c'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let code = self.parse_hex4()?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if self.src.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                let combined =
+                                    0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                let ch = char::from_u32(combined)
+                                    .ok_or(InterchangeError::InvalidJson)?;
+                                out.push(ch);
                             } else {
                                 return Err(InterchangeError::InvalidJson);
                             }
                         } else {
-                            let ch = char::from_u32(code).ok_or(InterchangeError::InvalidJson)?;
-                            out.push(ch);
+                            return Err(InterchangeError::InvalidJson);
                         }
+                    } else {
+                        let ch = char::from_u32(code).ok_or(InterchangeError::InvalidJson)?;
+                        out.push(ch);
                     }
-                    _ => return Err(InterchangeError::InvalidJson),
                 }
-            } else if b < 0x20 {
-                return Err(InterchangeError::InvalidJson);
-            } else if b < 0x80 {
-                out.push(b as char);
-                self.pos += 1;
-            } else {
-                let s = core::str::from_utf8(&self.src[self.pos..])
-                    .map_err(|_| InterchangeError::InvalidJson)?;
-                let ch = s.chars().next().ok_or(InterchangeError::InvalidJson)?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                _ => return Err(InterchangeError::InvalidJson),
             }
         }
         Err(InterchangeError::InvalidJson)
     }
 
+    #[inline]
     fn parse_hex4(&mut self) -> Result<u32, InterchangeError> {
         let slice = self
             .src
             .get(self.pos..self.pos + 4)
             .ok_or(InterchangeError::InvalidJson)?;
         self.pos += 4;
-        let s = core::str::from_utf8(slice).map_err(|_| InterchangeError::InvalidJson)?;
-        u32::from_str_radix(s, 16).map_err(|_| InterchangeError::InvalidJson)
+        let mut val = 0u32;
+        for &b in slice {
+            let d = match b {
+                b'0'..=b'9' => (b - b'0') as u32,
+                b'a'..=b'f' => (b - b'a' + 10) as u32,
+                b'A'..=b'F' => (b - b'A' + 10) as u32,
+                _ => return Err(InterchangeError::InvalidJson),
+            };
+            val = (val << 4) | d;
+        }
+        Ok(val)
     }
 
+    #[inline]
     fn parse_number(&mut self) -> Result<f64, InterchangeError> {
         self.skip_ws();
         let start = self.pos;
-        if self.src.get(self.pos) == Some(&b'-') {
+        let neg = self.src.get(self.pos) == Some(&b'-');
+        if neg {
             self.pos += 1;
         }
-        let mut has_digits = false;
-        while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
-            has_digits = true;
+        let mut int_val = 0u64;
+        let mut int_digits = 0usize;
+        let mut exact_int = true;
+        while self.pos < self.src.len() {
+            let d = self.src[self.pos].wrapping_sub(b'0');
+            if d > 9 { break; }
+            int_digits += 1;
+            if int_digits <= 18 {
+                int_val = int_val * 10 + d as u64;
+            } else {
+                exact_int = false;
+            }
             self.pos += 1;
         }
-        if !has_digits {
+        if int_digits == 0 {
             return Err(InterchangeError::InvalidJson);
         }
+        let mut has_frac = false;
+        let mut frac_zero = true;
         if self.src.get(self.pos) == Some(&b'.') {
+            has_frac = true;
             self.pos += 1;
-            let mut frac_digits = false;
-            while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
-                frac_digits = true;
+            let mut frac_digits = 0usize;
+            while self.pos < self.src.len() {
+                let d = self.src[self.pos].wrapping_sub(b'0');
+                if d > 9 { break; }
+                frac_digits += 1;
+                if d != 0 { frac_zero = false; }
                 self.pos += 1;
             }
-            if !frac_digits {
+            if frac_digits == 0 {
                 return Err(InterchangeError::InvalidJson);
             }
         }
-        if matches!(self.src.get(self.pos), Some(b'e' | b'E')) {
+        let has_exp = matches!(self.src.get(self.pos), Some(b'e' | b'E'));
+        if has_exp {
             self.pos += 1;
             if matches!(self.src.get(self.pos), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            let mut exp_digits = false;
+            let mut exp_digits = 0usize;
             while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
-                exp_digits = true;
+                exp_digits += 1;
                 self.pos += 1;
             }
-            if !exp_digits {
+            if exp_digits == 0 {
                 return Err(InterchangeError::InvalidJson);
             }
+        }
+        if exact_int && !has_exp && (!has_frac || frac_zero) {
+            let f = int_val as f64;
+            return Ok(if neg { -f } else { f });
         }
         let s = core::str::from_utf8(&self.src[start..self.pos])
             .map_err(|_| InterchangeError::InvalidJson)?;
@@ -1671,7 +1864,7 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-fn parse_json(input: &str) -> Result<JsonValue, InterchangeError> {
+fn parse_json(input: &str) -> Result<JsonValue<'_>, InterchangeError> {
     if input.len() > MAX_INPUT_BYTES {
         return Err(InterchangeError::InputTooLarge);
     }
@@ -1685,4 +1878,73 @@ fn parse_json(input: &str) -> Result<JsonValue, InterchangeError> {
         return Err(InterchangeError::InvalidJson);
     }
     Ok(val)
+}
+
+#[cfg(test)]
+mod perf_edge_tests {
+    use super::{find_byte, find_json_escape, find_xml_escape, InterchangeClip, InterchangeMarker, InterchangeTimeline, InterchangeTrack};
+    use alloc::vec;
+
+    #[test]
+    fn swar_borrow_pairs_and_interchange_roundtrip_edges() {
+        for needle in 0u8..=255 {
+            let pair = needle ^ 1;
+            for len in 0..72 {
+                let mut buf = vec![needle.wrapping_add(23); len];
+                assert_eq!(find_byte(&buf, needle), None);
+                if len >= 2 {
+                    for pos in 0..len - 1 {
+                        buf[pos] = pair;
+                        buf[pos + 1] = needle.wrapping_add(7);
+                        assert_eq!(find_byte(&buf, needle), None);
+                        buf[pos + 1] = needle;
+                        assert_eq!(find_byte(&buf, needle), Some(pos + 1));
+                        buf[pos] = needle.wrapping_add(23);
+                        buf[pos + 1] = needle.wrapping_add(23);
+                    }
+                }
+            }
+        }
+        for len in 0..72 {
+            let mut buf = vec![b'a'; len];
+            assert_eq!(find_json_escape(&buf), None);
+            assert_eq!(find_xml_escape(&buf), None);
+            for pos in 0..len {
+                for b in [0x00u8, 0x08, 0x1F, b'"', b'\\', 0x20, 0x5D, 0x7F, 0x80, 0xFF] {
+                    buf[pos] = b;
+                    assert_eq!(find_json_escape(&buf), (b < 0x20 || b == b'"' || b == b'\\').then_some(pos));
+                }
+                for b in [b'&', b'<', b'>', b'"', b'\'', b'\'', b'&' ^ 1, b'<' ^ 1, b'>' ^ 1] {
+                    buf[pos] = b;
+                    assert_eq!(find_xml_escape(&buf), matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'').then_some(pos));
+                }
+                buf[pos] = b'a';
+            }
+        }
+        let mut tl = InterchangeTimeline::new("Café \"Mix\" & <Stem>\\n\t");
+        tl.video_sync_offset_frames = -123;
+        let mut trk = InterchangeTrack::audio("A & B 'C'");
+        let mut c2 = InterchangeClip::new("Second", "moan://2", 96000, 0, 24000);
+        c2.fade_in_frames = 128;
+        c2.fade_out_frames = 256;
+        let mut m = InterchangeMarker::new("Cue & 1", 96000);
+        m.comment = "Line1\n\"quoted\" <tag>".into();
+        c2.markers.push(m);
+        let c1 = InterchangeClip::new("First 🚀", "moan://1", 0, 100, 48000);
+        trk.clips.push(c2);
+        trk.clips.push(c1);
+        tl.tracks.push(trk);
+
+        let otio = tl.to_otio_json();
+        let back_otio = InterchangeTimeline::from_otio_json(&otio).unwrap();
+        assert_eq!(back_otio.name, tl.name);
+        assert_eq!(back_otio.tracks[0].clips[0].name, "First 🚀");
+        assert_eq!(back_otio.tracks[0].clips[1].markers[0].comment, "Line1\n\"quoted\" <tag>");
+
+        let xml = tl.to_aaf_xml();
+        let back_xml = InterchangeTimeline::from_aaf_xml(&xml).unwrap();
+        assert_eq!(back_xml.name, tl.name);
+        assert_eq!(back_xml.tracks[0].name, tl.tracks[0].name);
+        assert_eq!(back_xml.tracks[0].clips[0].markers[0].comment, "Line1\n\"quoted\" <tag>");
+    }
 }
