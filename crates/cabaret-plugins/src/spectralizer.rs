@@ -12,91 +12,228 @@ use core::f32::consts::{FRAC_1_SQRT_2, PI};
 use cabaret_core::compositor::{CompositorError, FrameBuffer, LinearRgba};
 
 use crate::util::{
-    absf, ceilf, clamp01, cosf, deg_to_rad, floorf, lerp, log10f, powf, sinf, sqrtf,
+    clamp01, cosf, deg_to_rad, draw_line, fill_circle, fill_rect_i64, fill_rounded_rect, floorf,
+    lerp, log10f, powf, sinf, sqrtf,
 };
 
-/// Pure-Rust in-place radix-2 Cooley-Tukey FFT (`no_std`).
+/// Pure-Rust in-place radix-2/radix-4 Cooley-Tukey FFT (`no_std`).
 pub fn fft_radix2(re: &mut [f32], im: &mut [f32], inverse: bool) {
     let n = re.len().min(im.len());
     if n <= 1 || !n.is_power_of_two() {
         return;
     }
+    let re = &mut re[..n];
+    let im = &mut im[..n];
 
-    let mut j = 0_usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
+    if n == 2 {
+        let tr = re[1];
+        let ti = im[1];
+        re[1] = re[0] - tr;
+        im[1] = im[0] - ti;
+        re[0] += tr;
+        im[0] += ti;
+        if inverse {
+            re[0] *= 0.5;
+            im[0] *= 0.5;
+            re[1] *= 0.5;
+            im[1] *= 0.5;
         }
-        j ^= bit;
+        return;
+    }
+
+    // Branchless bit-reversal permutation.
+    let shift = usize::BITS - n.trailing_zeros();
+    for i in 1..n {
+        let j = i.reverse_bits() >> shift;
         if i < j {
             re.swap(i, j);
             im.swap(i, j);
         }
     }
 
-    // Stage len = 2 (no trig needed).
-    for (rc, ic) in re[..n].chunks_exact_mut(2).zip(im[..n].chunks_exact_mut(2)) {
-        let tr = rc[1];
-        let ti = ic[1];
-        rc[1] = rc[0] - tr;
-        ic[1] = ic[0] - ti;
-        rc[0] += tr;
-        ic[0] += ti;
-    }
+    // Fused stages len = 2 and len = 4 (zero trig, single pass).
+    for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+        let a0r = rc[0];
+        let a0i = ic[0];
+        let a1r = rc[1];
+        let a1i = ic[1];
+        let a2r = rc[2];
+        let a2i = ic[2];
+        let a3r = rc[3];
+        let a3i = ic[3];
 
-    // Stage len = 4 (twiddles are 1 and ±i).
-    if n >= 4 {
-        let sign4 = if inverse { 1.0_f32 } else { -1.0_f32 };
-        for (rc, ic) in re[..n].chunks_exact_mut(4).zip(im[..n].chunks_exact_mut(4)) {
-            let tr0 = rc[2];
-            let ti0 = ic[2];
-            rc[2] = rc[0] - tr0;
-            ic[2] = ic[0] - ti0;
-            rc[0] += tr0;
-            ic[0] += ti0;
+        let t0r = a0r + a1r;
+        let t0i = a0i + a1i;
+        let t1r = a0r - a1r;
+        let t1i = a0i - a1i;
+        let t2r = a2r + a3r;
+        let t2i = a2i + a3i;
+        let t3r = a2r - a3r;
+        let t3i = a2i - a3i;
 
-            let tr1 = -sign4 * ic[3];
-            let ti1 = sign4 * rc[3];
-            rc[3] = rc[1] - tr1;
-            ic[3] = ic[1] - ti1;
-            rc[1] += tr1;
-            ic[1] += ti1;
+        rc[0] = t0r + t2r;
+        ic[0] = t0i + t2i;
+        rc[2] = t0r - t2r;
+        ic[2] = t0i - t2i;
+        if inverse {
+            rc[1] = t1r - t3i;
+            ic[1] = t1i + t3r;
+            rc[3] = t1r + t3i;
+            ic[3] = t1i - t3r;
+        } else {
+            rc[1] = t1r + t3i;
+            ic[1] = t1i - t3r;
+            rc[3] = t1r - t3i;
+            ic[3] = t1i + t3r;
         }
     }
 
+    // Radix-4 stages for len = 16, 64, 256, ... with k-outer f64 twiddle recurrence.
     let sign = if inverse { 1.0_f64 } else { -1.0_f64 };
-    let mut len = 8_usize;
+    let mut len = 16_usize;
     while len <= n {
-        let ang = sign * 2.0_f64 * core::f64::consts::PI / len as f64;
-        let wlen_r = libm::cos(ang) as f32;
-        let wlen_i = libm::sin(ang) as f32;
+        let q = len >> 2;
         let half = len >> 1;
+        let q3 = q + half;
+        let ang = sign * 2.0_f64 * core::f64::consts::PI / len as f64;
+        let wstep_r = libm::cos(ang);
+        let wstep_i = libm::sin(ang);
+        let mut wr64 = 1.0_f64;
+        let mut wi64 = 0.0_f64;
 
-        for (rc, ic) in re[..n].chunks_exact_mut(len).zip(im[..n].chunks_exact_mut(len)) {
-            let (re0, re1) = rc.split_at_mut(half);
-            let (im0, im1) = ic.split_at_mut(half);
-            let mut wr = 1.0_f32;
-            let mut wi = 0.0_f32;
-            for k in 0..half {
-                let o_re = re1[k];
-                let o_im = im1[k];
-                let tr = o_re * wr - o_im * wi;
-                let ti = o_re * wi + o_im * wr;
-                let e_re = re0[k];
-                let e_im = im0[k];
-                re1[k] = e_re - tr;
-                im1[k] = e_im - ti;
-                re0[k] = e_re + tr;
-                im0[k] = e_im + ti;
+        for k in 0..q {
+            let w1r = wr64 as f32;
+            let w1i = wi64 as f32;
+            let w2r64 = wr64 * wr64 - wi64 * wi64;
+            let w2i64 = 2.0_f64 * wr64 * wi64;
+            let w2r = w2r64 as f32;
+            let w2i = w2i64 as f32;
+            let w3r = (w2r64 * wr64 - w2i64 * wi64) as f32;
+            let w3i = (w2r64 * wi64 + w2i64 * wr64) as f32;
 
-                let next_wr = wr * wlen_r - wi * wlen_i;
-                wi = wr * wlen_i + wi * wlen_r;
-                wr = next_wr;
+            let mut start = k;
+            if inverse {
+                while start < n {
+                    let i1 = start + q;
+                    let i2 = start + half;
+                    let i3 = start + q3;
+
+                    let ar = re[start];
+                    let ai = im[start];
+                    let x1r = re[i1];
+                    let x1i = im[i1];
+                    let x2r = re[i2];
+                    let x2i = im[i2];
+                    let x3r = re[i3];
+                    let x3i = im[i3];
+
+                    let cr = x1r * w2r - x1i * w2i;
+                    let ci = x1r * w2i + x1i * w2r;
+                    let br = x2r * w1r - x2i * w1i;
+                    let bi = x2r * w1i + x2i * w1r;
+                    let dr = x3r * w3r - x3i * w3i;
+                    let di = x3r * w3i + x3i * w3r;
+
+                    let t0r = ar + cr;
+                    let t0i = ai + ci;
+                    let t1r = ar - cr;
+                    let t1i = ai - ci;
+                    let t2r = br + dr;
+                    let t2i = bi + di;
+                    let t3r = br - dr;
+                    let t3i = bi - di;
+
+                    re[start] = t0r + t2r;
+                    im[start] = t0i + t2i;
+                    re[i2] = t0r - t2r;
+                    im[i2] = t0i - t2i;
+                    re[i1] = t1r - t3i;
+                    im[i1] = t1i + t3r;
+                    re[i3] = t1r + t3i;
+                    im[i3] = t1i - t3r;
+
+                    start += len;
+                }
+            } else {
+                while start < n {
+                    let i1 = start + q;
+                    let i2 = start + half;
+                    let i3 = start + q3;
+
+                    let ar = re[start];
+                    let ai = im[start];
+                    let x1r = re[i1];
+                    let x1i = im[i1];
+                    let x2r = re[i2];
+                    let x2i = im[i2];
+                    let x3r = re[i3];
+                    let x3i = im[i3];
+
+                    let cr = x1r * w2r - x1i * w2i;
+                    let ci = x1r * w2i + x1i * w2r;
+                    let br = x2r * w1r - x2i * w1i;
+                    let bi = x2r * w1i + x2i * w1r;
+                    let dr = x3r * w3r - x3i * w3i;
+                    let di = x3r * w3i + x3i * w3r;
+
+                    let t0r = ar + cr;
+                    let t0i = ai + ci;
+                    let t1r = ar - cr;
+                    let t1i = ai - ci;
+                    let t2r = br + dr;
+                    let t2i = bi + di;
+                    let t3r = br - dr;
+                    let t3i = bi - di;
+
+                    re[start] = t0r + t2r;
+                    im[start] = t0i + t2i;
+                    re[i2] = t0r - t2r;
+                    im[i2] = t0i - t2i;
+                    re[i1] = t1r + t3i;
+                    im[i1] = t1i - t3r;
+                    re[i3] = t1r - t3i;
+                    im[i3] = t1i + t3r;
+
+                    start += len;
+                }
             }
+
+            let next_wr = wr64 * wstep_r - wi64 * wstep_i;
+            wi64 = wr64 * wstep_i + wi64 * wstep_r;
+            wr64 = next_wr;
         }
-        len <<= 1;
+        len <<= 2;
+    }
+
+    // Optional final radix-2 stage when log2(n) is odd (e.g. 8, 32, 128, 512, 2048).
+    if (len >> 2) < n {
+        let half = n >> 1;
+        let ang = sign * 2.0_f64 * core::f64::consts::PI / n as f64;
+        let wstep_r = libm::cos(ang);
+        let wstep_i = libm::sin(ang);
+        let mut wr64 = 1.0_f64;
+        let mut wi64 = 0.0_f64;
+
+        let (re0, re1) = re.split_at_mut(half);
+        let (im0, im1) = im.split_at_mut(half);
+        for k in 0..half {
+            let wr = wr64 as f32;
+            let wi = wi64 as f32;
+            let o_re = re1[k];
+            let o_im = im1[k];
+            let tr = o_re * wr - o_im * wi;
+            let ti = o_re * wi + o_im * wr;
+            let e_re = re0[k];
+            let e_im = im0[k];
+            re1[k] = e_re - tr;
+            im1[k] = e_im - ti;
+            re0[k] = e_re + tr;
+            im0[k] = e_im + ti;
+
+            let next_wr = wr64 * wstep_r - wi64 * wstep_i;
+            wi64 = wr64 * wstep_i + wi64 * wstep_r;
+            wr64 = next_wr;
+        }
     }
 
     if inverse {
@@ -108,67 +245,123 @@ pub fn fft_radix2(re: &mut [f32], im: &mut [f32], inverse: bool) {
     }
 }
 
-/// Forward in-place radix-2 FFT operating on already bit-reversed buffers with precomputed twiddles.
+/// Forward in-place radix-4 (plus optional final radix-2) FFT operating on already
+/// bit-reversed buffers with precomputed contiguous twiddles.
 fn fft_radix2_planned_forward(
     re: &mut [f32],
     im: &mut [f32],
-    tw_re: &[f32],
-    tw_im: &[f32],
+    r4_tw: &[[f32; 6]],
+    final_tw_re: &[f32],
+    final_tw_im: &[f32],
 ) {
     let n = re.len();
     debug_assert_eq!(n, im.len());
     debug_assert!(n >= 4 && n.is_power_of_two());
 
-    for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
-        let tr = rc[1];
-        let ti = ic[1];
-        rc[1] = rc[0] - tr;
-        ic[1] = ic[0] - ti;
-        rc[0] += tr;
-        ic[0] += ti;
-    }
-
+    // Fused stages len = 2 and len = 4 (zero trig, single pass).
     for (rc, ic) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
-        let tr0 = rc[2];
-        let ti0 = ic[2];
-        rc[2] = rc[0] - tr0;
-        ic[2] = ic[0] - ti0;
-        rc[0] += tr0;
-        ic[0] += ti0;
+        let a0r = rc[0];
+        let a0i = ic[0];
+        let a1r = rc[1];
+        let a1i = ic[1];
+        let a2r = rc[2];
+        let a2i = ic[2];
+        let a3r = rc[3];
+        let a3i = ic[3];
 
-        let tr1 = ic[3];
-        let ti1 = -rc[3];
-        rc[3] = rc[1] - tr1;
-        ic[3] = ic[1] - ti1;
-        rc[1] += tr1;
-        ic[1] += ti1;
+        let t0r = a0r + a1r;
+        let t0i = a0i + a1i;
+        let t1r = a0r - a1r;
+        let t1i = a0i - a1i;
+        let t2r = a2r + a3r;
+        let t2i = a2i + a3i;
+        let t3r = a2r - a3r;
+        let t3i = a2i - a3i;
+
+        rc[0] = t0r + t2r;
+        ic[0] = t0i + t2i;
+        rc[2] = t0r - t2r;
+        ic[2] = t0i - t2i;
+        rc[1] = t1r + t3i;
+        ic[1] = t1i - t3r;
+        rc[3] = t1r - t3i;
+        ic[3] = t1i + t3r;
     }
 
-    let mut len = 8_usize;
+    let mut len = 16_usize;
+    let mut tw_base = 0_usize;
     while len <= n {
+        let q = len >> 2;
         let half = len >> 1;
-        let tw_base = half - 1;
-        let twr = &tw_re[tw_base..tw_base + half];
-        let twi = &tw_im[tw_base..tw_base + half];
+        let tw = &r4_tw[tw_base..tw_base + q];
+        tw_base += q;
+
         for (rc, ic) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
-            let (re0, re1) = rc.split_at_mut(half);
-            let (im0, im1) = ic.split_at_mut(half);
-            for k in 0..half {
-                let wr = twr[k];
-                let wi = twi[k];
-                let o_re = re1[k];
-                let o_im = im1[k];
-                let tr = o_re * wr - o_im * wi;
-                let ti = o_re * wi + o_im * wr;
-                let e_re = re0[k];
-                let e_im = im0[k];
-                re1[k] = e_re - tr;
-                im1[k] = e_im - ti;
-                re0[k] = e_re + tr;
-                im0[k] = e_im + ti;
+            let (re01, re23) = rc.split_at_mut(half);
+            let (re0, re1) = re01.split_at_mut(q);
+            let (re2, re3) = re23.split_at_mut(q);
+            let (im01, im23) = ic.split_at_mut(half);
+            let (im0, im1) = im01.split_at_mut(q);
+            let (im2, im3) = im23.split_at_mut(q);
+
+            for k in 0..q {
+                let [w1r, w1i, w2r, w2i, w3r, w3i] = tw[k];
+                let ar = re0[k];
+                let ai = im0[k];
+                let x1r = re1[k];
+                let x1i = im1[k];
+                let x2r = re2[k];
+                let x2i = im2[k];
+                let x3r = re3[k];
+                let x3i = im3[k];
+
+                let cr = x1r * w2r - x1i * w2i;
+                let ci = x1r * w2i + x1i * w2r;
+                let br = x2r * w1r - x2i * w1i;
+                let bi = x2r * w1i + x2i * w1r;
+                let dr = x3r * w3r - x3i * w3i;
+                let di = x3r * w3i + x3i * w3r;
+
+                let t0r = ar + cr;
+                let t0i = ai + ci;
+                let t1r = ar - cr;
+                let t1i = ai - ci;
+                let t2r = br + dr;
+                let t2i = bi + di;
+                let t3r = br - dr;
+                let t3i = bi - di;
+
+                re0[k] = t0r + t2r;
+                im0[k] = t0i + t2i;
+                re2[k] = t0r - t2r;
+                im2[k] = t0i - t2i;
+                re1[k] = t1r + t3i;
+                im1[k] = t1i - t3r;
+                re3[k] = t1r - t3i;
+                im3[k] = t1i + t3r;
             }
         }
-        len <<= 1;
+        len <<= 2;
+    }
+
+    if (len >> 2) < n {
+        let half = n >> 1;
+        let (re0, re1) = re.split_at_mut(half);
+        let (im0, im1) = im.split_at_mut(half);
+        for k in 0..half {
+            let wr = final_tw_re[k];
+            let wi = final_tw_im[k];
+            let o_re = re1[k];
+            let o_im = im1[k];
+            let tr = o_re * wr - o_im * wi;
+            let ti = o_re * wi + o_im * wr;
+            let e_re = re0[k];
+            let e_im = im0[k];
+            re1[k] = e_re - tr;
+            im1[k] = e_im - ti;
+            re0[k] = e_re + tr;
+            im0[k] = e_im + ti;
+        }
     }
 }
 
@@ -285,6 +478,8 @@ pub struct SpectrumAnalyzer {
     pub config: SpectrumConfig,
     window: Vec<f32>,
     inv_window_sum: f32,
+    log_inv_wsum_20db: f32,
+    silent_sq_thresh: f32,
     pub levels_mono: Vec<f32>,
     pub levels_left: Vec<f32>,
     pub levels_right: Vec<f32>,
@@ -297,6 +492,7 @@ pub struct SpectrumAnalyzer {
     eff_fft_size: usize,
     eff_num_bins: usize,
     bit_rev: Vec<u16>,
+    r4_tw: Vec<[f32; 6]>,
     twiddles_re: Vec<f32>,
     twiddles_im: Vec<f32>,
     band_bounds: Vec<BandBound>,
@@ -318,6 +514,8 @@ impl SpectrumAnalyzer {
             config,
             window: Vec::new(),
             inv_window_sum: 1.0,
+            log_inv_wsum_20db: 0.0,
+            silent_sq_thresh: 1e-14,
             levels_mono: Vec::new(),
             levels_left: Vec::new(),
             levels_right: Vec::new(),
@@ -334,6 +532,7 @@ impl SpectrumAnalyzer {
             eff_fft_size: 0,
             eff_num_bins: usize::MAX,
             bit_rev: Vec::new(),
+            r4_tw: Vec::new(),
             twiddles_re: Vec::new(),
             twiddles_im: Vec::new(),
             band_bounds: Vec::new(),
@@ -359,6 +558,9 @@ impl SpectrumAnalyzer {
             self.window = hann_window(fft_size);
             let w_sum = self.window.iter().sum::<f32>().max(1e-6);
             self.inv_window_sum = 1.0 / w_sum;
+            self.log_inv_wsum_20db = 20.0 * log10f(self.inv_window_sum);
+            let thresh_lin = 1e-7 * w_sum;
+            self.silent_sq_thresh = thresh_lin * thresh_lin;
 
             let log2_n = fft_size.trailing_zeros();
             self.bit_rev.resize(fft_size, 0);
@@ -366,20 +568,42 @@ impl SpectrumAnalyzer {
                 *slot = ((i as u32).reverse_bits() >> (32 - log2_n)) as u16;
             }
 
-            let tw_len = fft_size.saturating_sub(1);
-            self.twiddles_re.resize(tw_len, 0.0);
-            self.twiddles_im.resize(tw_len, 0.0);
-            let mut len = 2_usize;
+            // Precompute contiguous radix-4 twiddle tuples for stages 16, 64, 256, ...
+            self.r4_tw.clear();
+            let mut len = 16_usize;
             while len <= fft_size {
-                let h = len >> 1;
-                let base = h - 1;
+                let q = len >> 2;
                 let angle_step = -2.0_f64 * core::f64::consts::PI / len as f64;
-                for k in 0..h {
-                    let ang = angle_step * k as f64;
-                    self.twiddles_re[base + k] = libm::cos(ang) as f32;
-                    self.twiddles_im[base + k] = libm::sin(ang) as f32;
+                self.r4_tw.reserve(q);
+                for k in 0..q {
+                    let a1 = angle_step * k as f64;
+                    let a2 = a1 * 2.0;
+                    let a3 = a1 * 3.0;
+                    self.r4_tw.push([
+                        libm::cos(a1) as f32,
+                        libm::sin(a1) as f32,
+                        libm::cos(a2) as f32,
+                        libm::sin(a2) as f32,
+                        libm::cos(a3) as f32,
+                        libm::sin(a3) as f32,
+                    ]);
                 }
-                len <<= 1;
+                len <<= 2;
+            }
+
+            // Final radix-2 stage twiddles only when log2(fft_size) is odd.
+            if (log2_n & 1) != 0 {
+                self.twiddles_re.resize(half, 0.0);
+                self.twiddles_im.resize(half, 0.0);
+                let angle_step = -2.0_f64 * core::f64::consts::PI / fft_size as f64;
+                for k in 0..half {
+                    let ang = angle_step * k as f64;
+                    self.twiddles_re[k] = libm::cos(ang) as f32;
+                    self.twiddles_im[k] = libm::sin(ang) as f32;
+                }
+            } else {
+                self.twiddles_re.clear();
+                self.twiddles_im.clear();
             }
 
             self.fft_re.resize(fft_size, 0.0);
@@ -500,9 +724,10 @@ impl SpectrumAnalyzer {
             0.0
         };
 
+        const FLOOR_DB: f32 = -140.0; // 20.0 * log10(1e-7)
         let n_fft = self.eff_fft_size;
         let take = stereo_samples.len().min(n_fft);
-        let floor_level = clamp01((20.0 * log10f(1e-7) - min_db) * inv_db_span);
+        let floor_level = clamp01((FLOOR_DB - min_db) * inv_db_span);
 
         // Fast-path: no samples or invalid sample rate -> decay cleanly toward the noise floor.
         if take == 0 || self.band_bounds.len() != num_bins {
@@ -558,6 +783,7 @@ impl SpectrumAnalyzer {
         fft_radix2_planned_forward(
             fft_re,
             fft_im,
+            &self.r4_tw,
             &self.twiddles_re,
             &self.twiddles_im,
         );
@@ -585,7 +811,8 @@ impl SpectrumAnalyzer {
         }
 
         let inv_wsum = self.inv_window_sum;
-        let silent_sq_thresh = (1e-7 * (1.0 / inv_wsum)) * (1e-7 * (1.0 / inv_wsum));
+        let log_inv_wsum_20db = self.log_inv_wsum_20db;
+        let silent_sq_thresh = self.silent_sq_thresh;
 
         for b in 0..num_bins {
             let bound = self.band_bounds[b];
@@ -628,9 +855,9 @@ impl SpectrumAnalyzer {
                     }
                 }
                 (
-                    Self::mag_sq_to_level(max_sq_m, inv_wsum, silent_sq_thresh, floor_level, min_db, inv_db_span),
-                    Self::mag_sq_to_level(max_sq_l, inv_wsum, silent_sq_thresh, floor_level, min_db, inv_db_span),
-                    Self::mag_sq_to_level(max_sq_r, inv_wsum, silent_sq_thresh, floor_level, min_db, inv_db_span),
+                    Self::mag_sq_to_level(max_sq_m, log_inv_wsum_20db, silent_sq_thresh, floor_level, min_db, inv_db_span),
+                    Self::mag_sq_to_level(max_sq_l, log_inv_wsum_20db, silent_sq_thresh, floor_level, min_db, inv_db_span),
+                    Self::mag_sq_to_level(max_sq_r, log_inv_wsum_20db, silent_sq_thresh, floor_level, min_db, inv_db_span),
                 )
             };
 
@@ -660,7 +887,7 @@ impl SpectrumAnalyzer {
     #[inline(always)]
     fn mag_sq_to_level(
         mag_sq: f32,
-        inv_wsum: f32,
+        log_inv_wsum_20db: f32,
         silent_sq_thresh: f32,
         floor_level: f32,
         min_db: f32,
@@ -669,8 +896,8 @@ impl SpectrumAnalyzer {
         if mag_sq <= silent_sq_thresh {
             return floor_level;
         }
-        let mag = sqrtf(mag_sq) * inv_wsum;
-        let db = 20.0 * log10f(mag.max(1e-7));
+        // 20 * log10(sqrt(mag_sq) * inv_wsum) == 10 * log10(mag_sq) + 20 * log10(inv_wsum).
+        let db = 10.0 * log10f(mag_sq) + log_inv_wsum_20db;
         clamp01((db - min_db) * inv_db_span)
     }
 
@@ -713,316 +940,7 @@ impl SpectrumAnalyzer {
     }
 }
 
-// =========================================================================
-// Fast pixel-exact linear-RGBA raster helpers (no_std, zero heap allocs)
-// =========================================================================
-
-#[inline(always)]
-fn blend_over_linear(dst: &mut LinearRgba, src: LinearRgba) {
-    let sa = clamp01(src[3]);
-    if sa <= 1e-6 {
-        return;
-    }
-    if sa >= 1.0 {
-        *dst = [src[0].max(0.0), src[1].max(0.0), src[2].max(0.0), 1.0];
-        return;
-    }
-    let da = clamp01(dst[3]);
-    let out_a = sa + da * (1.0 - sa);
-    if out_a <= 1e-6 {
-        *dst = [0.0, 0.0, 0.0, 0.0];
-        return;
-    }
-    let k_dst = da * (1.0 - sa);
-    let inv_out_a = 1.0 / out_a;
-    dst[0] = ((sa * src[0] + k_dst * dst[0]) * inv_out_a).max(0.0);
-    dst[1] = ((sa * src[1] + k_dst * dst[1]) * inv_out_a).max(0.0);
-    dst[2] = ((sa * src[2] + k_dst * dst[2]) * inv_out_a).max(0.0);
-    dst[3] = out_a;
-}
-
-fn fill_rect_fast(fb: &mut FrameBuffer, x: i64, y: i64, w: i64, h: i64, color: LinearRgba) {
-    if w <= 0 || h <= 0 || color[3] <= 0.0 || !color[3].is_finite() {
-        return;
-    }
-    let fb_w = fb.width as i64;
-    let fb_h = fb.height as i64;
-    let x0 = x.clamp(0, fb_w);
-    let y0 = y.clamp(0, fb_h);
-    let x1 = x.saturating_add(w).clamp(x0, fb_w);
-    let y1 = y.saturating_add(h).clamp(y0, fb_h);
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-    let stride = fb.width as usize;
-    let ux0 = x0 as usize;
-    let ux1 = x1 as usize;
-    if color[3] >= 1.0 {
-        let opaque = [color[0].max(0.0), color[1].max(0.0), color[2].max(0.0), 1.0];
-        for py in y0 as usize..y1 as usize {
-            fb.pixels[py * stride + ux0..py * stride + ux1].fill(opaque);
-        }
-    } else {
-        for py in y0 as usize..y1 as usize {
-            for dst in &mut fb.pixels[py * stride + ux0..py * stride + ux1] {
-                blend_over_linear(dst, color);
-            }
-        }
-    }
-}
-
-fn fill_rounded_rect_fast(
-    fb: &mut FrameBuffer,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    radius: f32,
-    color: LinearRgba,
-) {
-    if !x.is_finite()
-        || !y.is_finite()
-        || !w.is_finite()
-        || !h.is_finite()
-        || w <= 0.0
-        || h <= 0.0
-        || !color[3].is_finite()
-        || color[3] <= 0.0
-    {
-        return;
-    }
-    let rad = if radius.is_finite() { radius } else { 0.0 };
-    let r = rad.clamp(0.0, (0.5 * w.min(h)).max(0.0));
-    let fb_w = fb.width as i64;
-    let fb_h = fb.height as i64;
-    let x0 = (floorf(x) as i64).clamp(0, fb_w) as i32;
-    let y0 = (floorf(y) as i64).clamp(0, fb_h) as i32;
-    let x1 = (ceilf(x + w) as i64).clamp(x0 as i64, fb_w) as i32;
-    let y1 = (ceilf(y + h) as i64).clamp(y0 as i64, fb_h) as i32;
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-
-    let cx = x + w * 0.5;
-    let cy = y + h * 0.5;
-    if !cx.is_finite() || !cy.is_finite() {
-        return;
-    }
-    let hx = (w * 0.5 - r).max(0.0);
-    let hy = (h * 0.5 - r).max(0.0);
-    let stride = fb.width as usize;
-    let opaque = color[3] >= 1.0;
-    let opaque_col = [color[0].max(0.0), color[1].max(0.0), color[2].max(0.0), 1.0];
-
-    let inner_x0 = (ceilf(cx - hx - 0.5) as i64).clamp(x0 as i64, x1 as i64) as i32;
-    let inner_x1 = (floorf(cx + hx - 0.5) as i64)
-        .saturating_add(1)
-        .clamp(inner_x0 as i64, x1 as i64) as i32;
-
-    for py in y0..y1 {
-        let fy = py as f32 + 0.5;
-        let qy = (absf(fy - cy) - hy).max(0.0);
-        let row = &mut fb.pixels[py as usize * stride..py as usize * stride + stride];
-
-        for px in x0..inner_x0 {
-            let fx = px as f32 + 0.5;
-            let qx = (absf(fx - cx) - hx).max(0.0);
-            let dist = sqrtf(qx * qx + qy * qy) - r;
-            let cov = clamp01(0.5 - dist);
-            if cov > 0.0 {
-                let mut c = color;
-                c[3] *= cov;
-                blend_over_linear(&mut row[px as usize], c);
-            }
-        }
-
-        if inner_x0 < inner_x1 {
-            let cov = clamp01(0.5 + r - qy);
-            if cov >= 1.0 {
-                if opaque {
-                    row[inner_x0 as usize..inner_x1 as usize].fill(opaque_col);
-                } else {
-                    for dst in &mut row[inner_x0 as usize..inner_x1 as usize] {
-                        blend_over_linear(dst, color);
-                    }
-                }
-            } else if cov > 0.0 {
-                let mut c = color;
-                c[3] *= cov;
-                for dst in &mut row[inner_x0 as usize..inner_x1 as usize] {
-                    blend_over_linear(dst, c);
-                }
-            }
-        }
-
-        for px in inner_x1..x1 {
-            let fx = px as f32 + 0.5;
-            let qx = (absf(fx - cx) - hx).max(0.0);
-            let dist = sqrtf(qx * qx + qy * qy) - r;
-            let cov = clamp01(0.5 - dist);
-            if cov > 0.0 {
-                let mut c = color;
-                c[3] *= cov;
-                blend_over_linear(&mut row[px as usize], c);
-            }
-        }
-    }
-}
-
-fn fill_circle_fast(
-    fb: &mut FrameBuffer,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    color: LinearRgba,
-) {
-    if !radius.is_finite()
-        || radius <= 0.0
-        || !color[3].is_finite()
-        || color[3] <= 0.0
-        || !cx.is_finite()
-        || !cy.is_finite()
-    {
-        return;
-    }
-    let outer_r = radius + 0.5;
-    let outer_r_sq = outer_r * outer_r;
-    let inner_r = (radius - 0.5).max(0.0);
-    let inner_r_sq = inner_r * inner_r;
-    let fb_w = fb.width as i64;
-    let fb_h = fb.height as i64;
-    let x0 = (floorf(cx - radius - 1.0) as i64).clamp(0, fb_w) as i32;
-    let y0 = (floorf(cy - radius - 1.0) as i64).clamp(0, fb_h) as i32;
-    let x1 = (ceilf(cx + radius + 1.0) as i64).clamp(x0 as i64, fb_w) as i32;
-    let y1 = (ceilf(cy + radius + 1.0) as i64).clamp(y0 as i64, fb_h) as i32;
-    if x0 >= x1 || y0 >= y1 {
-        return;
-    }
-
-    let stride = fb.width as usize;
-    for py in y0..y1 {
-        let dy = (py as f32 + 0.5) - cy;
-        let dy2 = dy * dy;
-        if dy2 >= outer_r_sq {
-            continue;
-        }
-        let span = sqrtf(outer_r_sq - dy2);
-        let rx0 = ((cx - span - 1.0) as i64).clamp(x0 as i64, x1 as i64) as i32;
-        let rx1 = ((cx + span + 1.0) as i64)
-            .saturating_add(1)
-            .clamp(rx0 as i64, x1 as i64) as i32;
-        let row = &mut fb.pixels[py as usize * stride..py as usize * stride + stride];
-        for px in rx0..rx1 {
-            let dx = (px as f32 + 0.5) - cx;
-            let dist_sq = dx * dx + dy2;
-            if dist_sq < outer_r_sq {
-                if radius >= 0.5 && dist_sq <= inner_r_sq {
-                    blend_over_linear(&mut row[px as usize], color);
-                } else {
-                    let cov = clamp01(outer_r - sqrtf(dist_sq));
-                    if cov > 0.0 {
-                        let mut c = color;
-                        c[3] *= cov;
-                        blend_over_linear(&mut row[px as usize], c);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn draw_line_fast(
-    fb: &mut FrameBuffer,
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    thickness: f32,
-    color: LinearRgba,
-) {
-    if !color[3].is_finite()
-        || color[3] <= 0.0
-        || !thickness.is_finite()
-        || thickness <= 0.0
-        || !x0.is_finite()
-        || !y0.is_finite()
-        || !x1.is_finite()
-        || !y1.is_finite()
-    {
-        return;
-    }
-    let half_t = (thickness * 0.5).max(0.5);
-    let outer_r = half_t + 0.5;
-    let outer_r_sq = outer_r * outer_r;
-    let inner_r = (outer_r - 1.0).max(0.0);
-    let inner_r_sq = inner_r * inner_r;
-    let fb_w = fb.width as i64;
-    let fb_h = fb.height as i64;
-    let min_x = (floorf(x0.min(x1) - half_t - 1.0) as i64).clamp(0, fb_w) as i32;
-    let min_y = (floorf(y0.min(y1) - half_t - 1.0) as i64).clamp(0, fb_h) as i32;
-    let max_x = (ceilf(x0.max(x1) + half_t + 1.0) as i64).clamp(min_x as i64, fb_w) as i32;
-    let max_y = (ceilf(y0.max(y1) + half_t + 1.0) as i64).clamp(min_y as i64, fb_h) as i32;
-    if min_x >= max_x || min_y >= max_y {
-        return;
-    }
-
-    let vx = x1 - x0;
-    let vy = y1 - y0;
-    let len2 = vx * vx + vy * vy;
-    if !len2.is_finite() || len2 <= 1e-6 {
-        if len2 <= 1e-6 {
-            fill_circle_fast(fb, x0, y0, half_t, color);
-        }
-        return;
-    }
-
-    let inv_len2 = 1.0 / len2;
-    let stride = fb.width as usize;
-    let has_y_slope = absf(vy) > 1e-4;
-    let inv_vy = if has_y_slope { 1.0 / vy } else { 0.0 };
-
-    for py in min_y..max_y {
-        let fy = py as f32 + 0.5;
-        let (rx0, rx1) = if has_y_slope {
-            let t_a = ((fy - outer_r - y0) * inv_vy).clamp(0.0, 1.0);
-            let t_b = ((fy + outer_r - y0) * inv_vy).clamp(0.0, 1.0);
-            let xa = x0 + t_a * vx;
-            let xb = x0 + t_b * vx;
-            let lo = ((xa.min(xb) - outer_r - 1.0) as i64).clamp(min_x as i64, max_x as i64) as i32;
-            let hi = ((xa.max(xb) + outer_r + 1.0) as i64)
-                .saturating_add(1)
-                .clamp(lo as i64, max_x as i64) as i32;
-            (lo, hi)
-        } else {
-            (min_x, max_x)
-        };
-        if rx0 >= rx1 {
-            continue;
-        }
-        let dy0 = fy - y0;
-        let row = &mut fb.pixels[py as usize * stride..py as usize * stride + stride];
-        for px in rx0..rx1 {
-            let fx = px as f32 + 0.5;
-            let dx0 = fx - x0;
-            let t = clamp01((dx0 * vx + dy0 * vy) * inv_len2);
-            let dx = dx0 - t * vx;
-            let dy = dy0 - t * vy;
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq < outer_r_sq {
-                if inner_r > 0.0 && dist_sq <= inner_r_sq {
-                    blend_over_linear(&mut row[px as usize], color);
-                } else {
-                    let cov = clamp01(outer_r - sqrtf(dist_sq));
-                    if cov > 0.0 {
-                        let mut c = color;
-                        c[3] *= cov;
-                        blend_over_linear(&mut row[px as usize], c);
-                    }
-                }
-            }
-        }
-    }
-}
+// Raster helpers live in `crate::util` (division-free opaque/empty-dst blending, zero allocs).
 
 /// Configuration for rendering a logarithmic bar spectrum (`BarSpectrum`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1100,15 +1018,15 @@ pub fn render_bar_spectrum(
             let lh = clamp01(l_lvl) * half_span;
             let rh = clamp01(r_lvl) * half_span;
             if lh > 0.5 {
-                fill_rounded_rect_fast(&mut fb, bx, mid - lh, bar_w, lh, cfg.corner_radius_px, col);
+                fill_rounded_rect(&mut fb, bx, mid - lh, bar_w, lh, cfg.corner_radius_px, col);
             }
             if rh > 0.5 {
-                fill_rounded_rect_fast(&mut fb, bx, mid, bar_w, rh, cfg.corner_radius_px, col);
+                fill_rounded_rect(&mut fb, bx, mid, bar_w, rh, cfg.corner_radius_px, col);
             }
             if cfg.show_peak_caps {
                 let cap = analyzer.peak_caps.get(i).copied().unwrap_or(0.0);
                 let p = clamp01(cap) * half_span;
-                fill_rect_fast(
+                fill_rect_i64(
                     &mut fb,
                     bx_i,
                     (mid - p - 2.0) as i64,
@@ -1116,7 +1034,7 @@ pub fn render_bar_spectrum(
                     2,
                     cfg.peak_cap_color,
                 );
-                fill_rect_fast(
+                fill_rect_i64(
                     &mut fb,
                     bx_i,
                     (mid + p) as i64,
@@ -1128,7 +1046,7 @@ pub fn render_bar_spectrum(
         } else {
             let h_bar = clamp01(analyzer.levels_mono[i]) * max_bar_h;
             if h_bar > 0.5 {
-                fill_rounded_rect_fast(
+                fill_rounded_rect(
                     &mut fb,
                     bx,
                     hf - h_bar,
@@ -1141,7 +1059,7 @@ pub fn render_bar_spectrum(
             if cfg.show_peak_caps {
                 let cap = analyzer.peak_caps.get(i).copied().unwrap_or(0.0);
                 let py = (hf - clamp01(cap) * max_bar_h - 2.0).clamp(0.0, max_py);
-                fill_rect_fast(
+                fill_rect_i64(
                     &mut fb,
                     bx_i,
                     py as i64,
@@ -1237,7 +1155,7 @@ pub fn render_circular_spectrum(
         };
         let len = clamp01(analyzer.levels_mono[i]) * max_len;
         let r1 = r0 + len.max(1.5);
-        draw_line_fast(
+        draw_line(
             &mut fb,
             cx + dx * r0,
             cy + dy * r0,
@@ -1250,7 +1168,7 @@ pub fn render_circular_spectrum(
         if cfg.show_peak_caps {
             let cap = analyzer.peak_caps.get(i).copied().unwrap_or(0.0);
             let rp = r0 + clamp01(cap) * max_len + 2.0;
-            fill_circle_fast(
+            fill_circle(
                 &mut fb,
                 cx + dx * rp,
                 cy + dy * rp,
@@ -1346,12 +1264,12 @@ pub fn render_goniometer(
 
     if cfg.show_reticle {
         // Horizontal S axis and Vertical M axis.
-        draw_line_fast(&mut fb, cx - rad, cy, cx + rad, cy, 1.0, cfg.reticle_color);
-        draw_line_fast(&mut fb, cx, cy - rad, cx, cy + rad, 1.0, cfg.reticle_color);
+        draw_line(&mut fb, cx - rad, cy, cx + rad, cy, 1.0, cfg.reticle_color);
+        draw_line(&mut fb, cx, cy - rad, cx, cy + rad, 1.0, cfg.reticle_color);
         // L (-45 deg) and R (+45 deg) stereo axes.
         let d = rad * FRAC_1_SQRT_2;
-        draw_line_fast(&mut fb, cx - d, cy - d, cx + d, cy + d, 1.0, cfg.reticle_color);
-        draw_line_fast(&mut fb, cx + d, cy - d, cx - d, cy + d, 1.0, cfg.reticle_color);
+        draw_line(&mut fb, cx - d, cy - d, cx + d, cy + d, 1.0, cfg.reticle_color);
+        draw_line(&mut fb, cx + d, cy - d, cx - d, cy + d, 1.0, cfg.reticle_color);
     }
 
     let project = |l: f32, r: f32| -> (f32, f32) {
@@ -1364,12 +1282,12 @@ pub fn render_goniometer(
 
     if stereo_samples.len() == 1 {
         let (px, py) = project(stereo_samples[0][0], stereo_samples[0][1]);
-        fill_circle_fast(&mut fb, px, py, cfg.trace_thickness_px, cfg.trace_color);
+        fill_circle(&mut fb, px, py, cfg.trace_thickness_px, cfg.trace_color);
     } else if stereo_samples.len() >= 2 {
         let (mut prev_x, mut prev_y) = project(stereo_samples[0][0], stereo_samples[0][1]);
         for &[l, r] in &stereo_samples[1..] {
             let (nx, ny) = project(l, r);
-            draw_line_fast(
+            draw_line(
                 &mut fb,
                 prev_x,
                 prev_y,
