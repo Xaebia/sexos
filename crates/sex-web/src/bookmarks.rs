@@ -56,36 +56,297 @@ pub struct Bookmark {
     pub updated_ms: u64,
 }
 
+#[derive(Clone, Copy)]
+enum NormalizedUrl<'a> {
+    NoScheme(&'a str),
+    WithScheme {
+        scheme: &'a str,
+        authority: &'a str,
+        tail: &'a str,
+    },
+}
+
+impl<'a> NormalizedUrl<'a> {
+    #[inline]
+    fn parse(raw: &'a str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::NoScheme("");
+        }
+        let Some(scheme_end) = trimmed.find("://") else {
+            return Self::NoScheme(trimmed);
+        };
+        let scheme = &trimmed[..scheme_end];
+        let rest = &trimmed[scheme_end + 3..];
+        let authority_end = rest
+            .as_bytes()
+            .iter()
+            .position(|&b| matches!(b, b'/' | b'?' | b'#'))
+            .unwrap_or(rest.len());
+        let mut authority = &rest[..authority_end];
+        if scheme.eq_ignore_ascii_case("http") && authority.ends_with(":80") {
+            authority = &authority[..authority.len() - 3];
+        } else if scheme.eq_ignore_ascii_case("https") && authority.ends_with(":443") {
+            authority = &authority[..authority.len() - 4];
+        }
+        let tail = &rest[authority_end..];
+        let tail = if tail == "/" { "" } else { tail };
+        Self::WithScheme {
+            scheme,
+            authority,
+            tail,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::NoScheme(""))
+    }
+
+    #[inline]
+    fn hash_fnv1a(&self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut h = FNV_OFFSET;
+        match *self {
+            Self::NoScheme(s) => {
+                for &b in s.as_bytes() {
+                    h ^= b.to_ascii_lowercase() as u64;
+                    h = h.wrapping_mul(FNV_PRIME);
+                }
+            }
+            Self::WithScheme {
+                scheme,
+                authority,
+                tail,
+            } => {
+                for &b in scheme.as_bytes() {
+                    h ^= b.to_ascii_lowercase() as u64;
+                    h = h.wrapping_mul(FNV_PRIME);
+                }
+                for &b in b"://" {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(FNV_PRIME);
+                }
+                for &b in authority.as_bytes() {
+                    h ^= b.to_ascii_lowercase() as u64;
+                    h = h.wrapping_mul(FNV_PRIME);
+                }
+                for &b in tail.as_bytes() {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(FNV_PRIME);
+                }
+            }
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^ (h >> 33)
+    }
+
+    #[inline]
+    fn eq_normalized(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::NoScheme(a), Self::NoScheme(b)) => a.eq_ignore_ascii_case(b),
+            (
+                Self::WithScheme {
+                    scheme: s1,
+                    authority: a1,
+                    tail: t1,
+                },
+                Self::WithScheme {
+                    scheme: s2,
+                    authority: a2,
+                    tail: t2,
+                },
+            ) => t1 == t2 && a1.eq_ignore_ascii_case(a2) && s1.eq_ignore_ascii_case(s2),
+            _ => false,
+        }
+    }
+}
+
+#[inline]
+fn push_ascii_lowercase(out: &mut String, s: &str) {
+    if !s.as_bytes().iter().any(|b| b.is_ascii_uppercase()) {
+        out.push_str(s);
+    } else {
+        for ch in s.chars() {
+            out.push(ch.to_ascii_lowercase());
+        }
+    }
+}
+
+/// Compact `no_std` open-addressing hash table mapping canonical URL keys to entry indices.
+struct UrlIndex {
+    buckets: Vec<(u32, u32)>,
+    len: usize,
+}
+
+impl UrlIndex {
+    fn with_capacity(expected: usize) -> Self {
+        let cap = (expected.saturating_mul(10) / 7 + 1)
+            .next_power_of_two()
+            .max(16);
+        Self {
+            buckets: vec![(0, u32::MAX); cap],
+            len: 0,
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.buckets.len().saturating_mul(2).max(16);
+        let mask = new_cap - 1;
+        let mut next = vec![(0u32, u32::MAX); new_cap];
+        for &(tag, idx) in &self.buckets {
+            if idx != u32::MAX {
+                let mut slot = (tag as usize) & mask;
+                while next[slot].1 != u32::MAX {
+                    slot = (slot + 1) & mask;
+                }
+                next[slot] = (tag, idx);
+            }
+        }
+        self.buckets = next;
+    }
+
+    #[inline]
+    fn find_or_insert(
+        &mut self,
+        hash: u64,
+        mut eq: impl FnMut(usize) -> bool,
+        new_idx: u32,
+    ) -> Option<usize> {
+        if (self.len + 1).saturating_mul(10) >= self.buckets.len().saturating_mul(7) {
+            self.grow();
+        }
+        let tag = (hash ^ (hash >> 32)) as u32;
+        let mask = self.buckets.len() - 1;
+        let mut slot = (tag as usize) & mask;
+        loop {
+            let (bt, bidx) = self.buckets[slot];
+            if bidx == u32::MAX {
+                self.buckets[slot] = (tag, new_idx);
+                self.len += 1;
+                return None;
+            }
+            if bt == tag && eq(bidx as usize) {
+                return Some(bidx as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+/// Compact `no_std` open-addressing hash set for `u64` folder IDs.
+struct U64Set {
+    buckets: Vec<u64>,
+    len: usize,
+    has_max: bool,
+}
+
+impl U64Set {
+    fn with_capacity(expected: usize) -> Self {
+        let cap = (expected.saturating_mul(2)).next_power_of_two().max(16);
+        Self {
+            buckets: vec![u64::MAX; cap],
+            len: 0,
+            has_max: false,
+        }
+    }
+
+    #[inline]
+    fn hash_u64(v: u64) -> usize {
+        let mut x = v.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        (x ^ (x >> 33)) as usize
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.buckets.len().saturating_mul(2).max(16);
+        let mask = new_cap - 1;
+        let mut next = vec![u64::MAX; new_cap];
+        for &k in &self.buckets {
+            if k != u64::MAX {
+                let mut slot = Self::hash_u64(k) & mask;
+                while next[slot] != u64::MAX {
+                    slot = (slot + 1) & mask;
+                }
+                next[slot] = k;
+            }
+        }
+        self.buckets = next;
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64) -> bool {
+        if key == u64::MAX {
+            let was = self.has_max;
+            self.has_max = true;
+            return !was;
+        }
+        if (self.len + 1).saturating_mul(10) >= self.buckets.len().saturating_mul(7) {
+            self.grow();
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = Self::hash_u64(key) & mask;
+        loop {
+            let cur = self.buckets[slot];
+            if cur == u64::MAX {
+                self.buckets[slot] = key;
+                self.len += 1;
+                return true;
+            }
+            if cur == key {
+                return false;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn contains(&self, key: u64) -> bool {
+        if key == u64::MAX {
+            return self.has_max;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = Self::hash_u64(key) & mask;
+        loop {
+            let cur = self.buckets[slot];
+            if cur == u64::MAX {
+                return false;
+            }
+            if cur == key {
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
 /// Canonical key for URL deduplication:
 /// trims whitespace, lowercases scheme and host, strips default `:80`/`:443` ports,
 /// and removes a lone trailing `/` when there is no query or fragment.
 pub fn normalize_url_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
+    match NormalizedUrl::parse(raw) {
+        NormalizedUrl::NoScheme("") => String::new(),
+        NormalizedUrl::NoScheme(s) => {
+            let mut out = String::with_capacity(s.len());
+            push_ascii_lowercase(&mut out, s);
+            out
+        }
+        NormalizedUrl::WithScheme {
+            scheme,
+            authority,
+            tail,
+        } => {
+            let mut out = String::with_capacity(scheme.len() + 3 + authority.len() + tail.len());
+            push_ascii_lowercase(&mut out, scheme);
+            out.push_str("://");
+            push_ascii_lowercase(&mut out, authority);
+            out.push_str(tail);
+            out
+        }
     }
-    let Some(scheme_end) = trimmed.find("://") else {
-        return trimmed.to_ascii_lowercase();
-    };
-    let scheme = trimmed[..scheme_end].to_ascii_lowercase();
-    let rest = &trimmed[scheme_end + 3..];
-    let authority_end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
-        .unwrap_or(rest.len());
-    let mut authority = rest[..authority_end].to_ascii_lowercase();
-    if scheme == "http" && authority.ends_with(":80") {
-        authority.truncate(authority.len() - 3);
-    } else if scheme == "https" && authority.ends_with(":443") {
-        authority.truncate(authority.len() - 4);
-    }
-    let tail = &rest[authority_end..];
-    let normalized_tail = if tail == "/" { "" } else { tail };
-    let mut out = String::with_capacity(scheme.len() + 3 + authority.len() + normalized_tail.len());
-    out.push_str(&scheme);
-    out.push_str("://");
-    out.push_str(&authority);
-    out.push_str(normalized_tail);
-    out
 }
 
 fn normalize_tags(tags: &[&str]) -> Vec<String> {
@@ -173,13 +434,13 @@ impl BookmarkStore {
 
     /// Looks up a bookmark by URL (using canonical URL matching).
     pub fn find_by_url(&self, url: &str) -> Option<&Bookmark> {
-        let key = normalize_url_key(url);
+        let key = NormalizedUrl::parse(url);
         if key.is_empty() {
             return None;
         }
         self.bookmarks
             .iter()
-            .find(|b| normalize_url_key(&b.url) == key)
+            .find(|b| NormalizedUrl::parse(&b.url).eq_normalized(&key))
     }
 
     /// Returns `true` if a bookmark with this URL (canonicalized) exists.
@@ -354,11 +615,11 @@ impl BookmarkStore {
         if self.folder(folder_id).is_none() {
             return Err(BookmarkError::FolderNotFound(folder_id));
         }
-        let key = normalize_url_key(trimmed_url);
+        let key = NormalizedUrl::parse(trimmed_url);
         if let Some(existing) = self
             .bookmarks
             .iter_mut()
-            .find(|b| normalize_url_key(&b.url) == key)
+            .find(|b| NormalizedUrl::parse(&b.url).eq_normalized(&key))
         {
             existing.folder_id = folder_id;
             let trimmed_title = title.trim();
@@ -402,14 +663,14 @@ impl BookmarkStore {
 
     /// Removes a bookmark by canonical URL.
     pub fn remove_by_url(&mut self, url: &str) -> bool {
-        let key = normalize_url_key(url);
+        let key = NormalizedUrl::parse(url);
         if key.is_empty() {
             return false;
         }
         if let Some(pos) = self
             .bookmarks
             .iter()
-            .position(|b| normalize_url_key(&b.url) == key)
+            .position(|b| NormalizedUrl::parse(&b.url).eq_normalized(&key))
         {
             self.bookmarks.remove(pos);
             true
@@ -578,10 +839,15 @@ impl BookmarkStore {
             .ok_or_else(|| BookmarkError::InvalidJson(String::from("root must be a JSON object")))?;
 
         let mut folders = Vec::new();
+        let mut seen_folders = U64Set::with_capacity(16);
         if let Some(folders_val) = obj_get(obj, "folders") {
             let arr = folders_val.as_array().ok_or_else(|| {
                 BookmarkError::InvalidJson(String::from("\"folders\" must be an array"))
             })?;
+            folders.reserve(arr.len());
+            if arr.len() > 8 {
+                seen_folders = U64Set::with_capacity(arr.len() + 1);
+            }
             for item in arr {
                 let fo = item.as_object().ok_or_else(|| {
                     BookmarkError::InvalidJson(String::from("folder entry must be an object"))
@@ -598,7 +864,7 @@ impl BookmarkStore {
                 };
                 let name = obj_get_str(fo, "name")?;
                 let created_ms = obj_get_opt_u64(fo, "created_ms")?.unwrap_or(0);
-                if !folders.iter().any(|f: &BookmarkFolder| f.id == id) {
+                if seen_folders.insert(id) {
                     folders.push(BookmarkFolder {
                         id,
                         parent_id,
@@ -609,7 +875,7 @@ impl BookmarkStore {
             }
         }
 
-        if !folders.iter().any(|f| f.id == ROOT_FOLDER_ID) {
+        if seen_folders.insert(ROOT_FOLDER_ID) {
             folders.insert(
                 0,
                 BookmarkFolder {
@@ -628,12 +894,11 @@ impl BookmarkStore {
             }
         }
         // Sanitize dangling folder parent references to root.
-        let valid_folder_ids: Vec<FolderId> = folders.iter().map(|f| f.id).collect();
         for f in &mut folders {
             if f.id == ROOT_FOLDER_ID {
                 f.parent_id = None;
             } else if let Some(pid) = f.parent_id {
-                if !valid_folder_ids.contains(&pid) || pid == f.id {
+                if !seen_folders.contains(pid) || pid == f.id {
                     f.parent_id = Some(ROOT_FOLDER_ID);
                 }
             } else {
@@ -647,13 +912,17 @@ impl BookmarkStore {
             let arr = bm_val.as_array().ok_or_else(|| {
                 BookmarkError::InvalidJson(String::from("\"bookmarks\" must be an array"))
             })?;
+            bookmarks.reserve(arr.len());
+            let mut norm_keys: Vec<NormalizedUrl<'_>> = Vec::with_capacity(arr.len());
+            let mut url_index = UrlIndex::with_capacity(arr.len());
+            let mut raw_tags: Vec<&str> = Vec::new();
             for item in arr {
                 let bo = item.as_object().ok_or_else(|| {
                     BookmarkError::InvalidJson(String::from("bookmark entry must be an object"))
                 })?;
                 let id = obj_get_u64(bo, "id")?;
                 let raw_folder = obj_get_opt_u64(bo, "folder_id")?.unwrap_or(ROOT_FOLDER_ID);
-                let folder_id = if valid_folder_ids.contains(&raw_folder) {
+                let folder_id = if seen_folders.contains(raw_folder) {
                     raw_folder
                 } else {
                     ROOT_FOLDER_ID
@@ -663,7 +932,7 @@ impl BookmarkStore {
                     continue;
                 }
                 let title = obj_get_str(bo, "title").unwrap_or(url).trim();
-                let mut raw_tags = Vec::new();
+                raw_tags.clear();
                 if let Some(tags_val) = obj_get(bo, "tags") {
                     let tarr = tags_val.as_array().ok_or_else(|| {
                         BookmarkError::InvalidJson(String::from("\"tags\" must be an array"))
@@ -678,11 +947,13 @@ impl BookmarkStore {
                 let created_ms = obj_get_opt_u64(bo, "created_ms")?.unwrap_or(0);
                 let updated_ms = obj_get_opt_u64(bo, "updated_ms")?.unwrap_or(created_ms);
 
-                let key = normalize_url_key(url);
-                if let Some(existing) = bookmarks
-                    .iter_mut()
-                    .find(|b| normalize_url_key(&b.url) == key)
+                let key = NormalizedUrl::parse(url);
+                let key_hash = key.hash_fnv1a();
+                let new_idx = bookmarks.len() as u32;
+                if let Some(existing_idx) =
+                    url_index.find_or_insert(key_hash, |i| norm_keys[i].eq_normalized(&key), new_idx)
                 {
+                    let existing = &mut bookmarks[existing_idx];
                     merge_tags(&mut existing.tags, &raw_tags);
                     if updated_ms >= existing.updated_ms {
                         if !title.is_empty() {
@@ -695,6 +966,7 @@ impl BookmarkStore {
                     if id > max_bookmark_id {
                         max_bookmark_id = id;
                     }
+                    norm_keys.push(key);
                     bookmarks.push(Bookmark {
                         id,
                         folder_id,
@@ -1170,11 +1442,11 @@ impl OmniboxIndex {
         if trimmed.is_empty() {
             return;
         }
-        let key = normalize_url_key(trimmed);
+        let key = NormalizedUrl::parse(trimmed);
         if let Some(entry) = self
             .history
             .iter_mut()
-            .find(|h| normalize_url_key(&h.url) == key)
+            .find(|h| NormalizedUrl::parse(&h.url).eq_normalized(&key))
         {
             entry.visit_count = entry.visit_count.saturating_add(1);
             if typed {
@@ -1219,9 +1491,9 @@ impl OmniboxIndex {
             return Vec::new();
         }
 
-        // Merge bookmarks and history by canonical URL key.
+        // Merge bookmarks and history by canonical URL key in O(B + H) with zero key allocations.
         struct Candidate<'a> {
-            key: String,
+            key: NormalizedUrl<'a>,
             url: &'a str,
             title: &'a str,
             tags: &'a [String],
@@ -1232,11 +1504,14 @@ impl OmniboxIndex {
             has_history: bool,
         }
 
-        let mut candidates: Vec<Candidate<'_>> =
-            Vec::with_capacity(self.bookmarks.len() + self.history.len());
+        let total_cap = self.bookmarks.len() + self.history.len();
+        let mut candidates: Vec<Candidate<'_>> = Vec::with_capacity(total_cap);
+        let mut url_index = UrlIndex::with_capacity(total_cap);
 
         for bm in &self.bookmarks {
-            let key = normalize_url_key(&bm.url);
+            let key = NormalizedUrl::parse(&bm.url);
+            let hash = key.hash_fnv1a();
+            let idx = candidates.len() as u32;
             candidates.push(Candidate {
                 key,
                 url: bm.url.as_str(),
@@ -1248,11 +1523,22 @@ impl OmniboxIndex {
                 is_bookmarked: true,
                 has_history: false,
             });
+            // Keep first-wins behavior if bookmarks ever contained duplicate keys.
+            let _ = url_index.find_or_insert(
+                hash,
+                |i| candidates[i].key.eq_normalized(&key),
+                idx,
+            );
         }
 
         for h in &self.history {
-            let key = normalize_url_key(&h.url);
-            if let Some(existing) = candidates.iter_mut().find(|c| c.key == key) {
+            let key = NormalizedUrl::parse(&h.url);
+            let hash = key.hash_fnv1a();
+            let new_idx = candidates.len() as u32;
+            if let Some(existing_idx) =
+                url_index.find_or_insert(hash, |i| candidates[i].key.eq_normalized(&key), new_idx)
+            {
+                let existing = &mut candidates[existing_idx];
                 existing.visit_count = h.visit_count;
                 existing.typed_count = h.typed_count;
                 existing.last_visit_ms = h.last_visit_ms;
@@ -1281,8 +1567,15 @@ impl OmniboxIndex {
             .filter(|t| !t.is_empty())
             .collect();
 
-        let mut scored: Vec<OmniboxSuggestion> = Vec::new();
-        for c in candidates {
+        #[derive(Clone, Copy)]
+        struct ScoredIdx {
+            score: i64,
+            frecency: u32,
+            idx: u32,
+        }
+
+        let mut scored: Vec<ScoredIdx> = Vec::with_capacity(candidates.len().min(limit.saturating_mul(4).max(32)));
+        for (idx, c) in candidates.iter().enumerate() {
             let frecency = compute_frecency(
                 c.visit_count,
                 c.typed_count,
@@ -1300,75 +1593,241 @@ impl OmniboxIndex {
                 match_score * 10 + frecency as i64
             };
 
+            scored.push(ScoredIdx {
+                score: total_score,
+                frecency,
+                idx: idx as u32,
+            });
+        }
+
+        let cmp = |a: &ScoredIdx, b: &ScoredIdx| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| b.frecency.cmp(&a.frecency))
+                .then_with(|| candidates[a.idx as usize].url.cmp(candidates[b.idx as usize].url))
+                .then_with(|| a.idx.cmp(&b.idx))
+        };
+
+        if scored.len() > limit {
+            scored.select_nth_unstable_by(limit, cmp);
+            scored.truncate(limit);
+        }
+        scored.sort_unstable_by(cmp);
+
+        let mut out = Vec::with_capacity(scored.len());
+        for s in scored {
+            let c = &candidates[s.idx as usize];
             let source = match (c.is_bookmarked, c.has_history) {
                 (true, true) => OmniboxSource::BookmarkAndHistory,
                 (true, false) => OmniboxSource::Bookmark,
                 (false, _) => OmniboxSource::History,
             };
-
-            scored.push(OmniboxSuggestion {
+            out.push(OmniboxSuggestion {
                 url: String::from(c.url),
                 title: String::from(c.title),
                 tags: c.tags.to_vec(),
                 source,
-                score: total_score,
-                frecency,
+                score: s.score,
+                frecency: s.frecency,
                 is_bookmarked: c.is_bookmarked,
             });
         }
-
-        scored.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| b.frecency.cmp(&a.frecency))
-                .then_with(|| a.url.cmp(&b.url))
-        });
-        scored.truncate(limit);
-        scored
+        out
     }
 }
 
-fn strip_url_prefix(url_lower: &str) -> &str {
-    let s = url_lower
-        .strip_prefix("https://")
-        .or_else(|| url_lower.strip_prefix("http://"))
-        .unwrap_or(url_lower);
-    s.strip_prefix("www.").unwrap_or(s)
+#[inline]
+fn starts_with_ascii_ci_lower(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < needle_lower.len() {
+        let nc = needle_lower[i];
+        let hb = haystack[i];
+        if nc.is_ascii_lowercase() {
+            if (hb | 0x20) != nc {
+                return false;
+            }
+        } else if hb != nc {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[inline]
+fn strip_url_prefix_bytes(url: &[u8]) -> (&[u8], &[u8]) {
+    let mut off = 0usize;
+    if starts_with_ascii_ci_lower(url, b"https://") {
+        off = 8;
+    } else if starts_with_ascii_ci_lower(url, b"http://") {
+        off = 7;
+    }
+    if starts_with_ascii_ci_lower(&url[off..], b"www.") {
+        off += 4;
+    }
+    (&url[..off], &url[off..])
+}
+
+#[inline]
+fn prefix_contains_byte_ci_lower(prefix: &[u8], b_lower: u8) -> bool {
+    if b_lower.is_ascii_lowercase() {
+        prefix.iter().any(|&p| (p | 0x20) == b_lower)
+    } else {
+        prefix.contains(&b_lower)
+    }
+}
+
+/// Searches for `needle_lower` ASCII-case-insensitively in `haystack` using 8-byte SWAR.
+/// Returns `Ok(pos)` on substring match, or `Err(first_byte_pos)` with the earliest index
+/// matching `needle_lower[0]` (`None` if `needle_lower[0]` never appears in `0..=limit`).
+#[inline]
+fn find_ascii_ci_swar(haystack: &[u8], needle_lower: &[u8]) -> Result<usize, Option<usize>> {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Ok(0);
+    }
+    if haystack.len() < nlen {
+        return Err(None);
+    }
+    let first = needle_lower[0];
+    let first_is_alpha = first.is_ascii_lowercase();
+    let first_splat = u64::from_le_bytes([first; 8]);
+    let case_mask = if first_is_alpha {
+        0x2020_2020_2020_2020u64
+    } else {
+        0u64
+    };
+    let last = needle_lower[nlen - 1];
+    let last_is_alpha = last.is_ascii_lowercase();
+    let rest = if nlen > 2 {
+        &needle_lower[1..nlen - 1]
+    } else {
+        &[]
+    };
+    let limit = haystack.len() - nlen;
+    let mut first_seen: Option<usize> = None;
+    let mut i = 0usize;
+
+    while i + 7 <= limit {
+        let word = u64::from_le_bytes([
+            haystack[i],
+            haystack[i + 1],
+            haystack[i + 2],
+            haystack[i + 3],
+            haystack[i + 4],
+            haystack[i + 5],
+            haystack[i + 6],
+            haystack[i + 7],
+        ]);
+        let diff = (word | case_mask) ^ first_splat;
+        let mut hits = diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080;
+        while hits != 0 {
+            let lane = (hits.trailing_zeros() >> 3) as usize;
+            hits &= hits - 1;
+            let pos = i + lane;
+            if first_seen.is_none() {
+                first_seen = Some(pos);
+            }
+            if nlen == 1 {
+                return Ok(pos);
+            }
+            let lb = haystack[pos + nlen - 1];
+            let last_ok = if last_is_alpha {
+                (lb | 0x20) == last
+            } else {
+                lb == last
+            };
+            if last_ok && (nlen == 2 || starts_with_ascii_ci_lower(&haystack[pos + 1..], rest)) {
+                return Ok(pos);
+            }
+        }
+        i += 8;
+    }
+
+    while i <= limit {
+        let b = haystack[i];
+        let first_ok = if first_is_alpha {
+            (b | 0x20) == first
+        } else {
+            b == first
+        };
+        if first_ok {
+            if first_seen.is_none() {
+                first_seen = Some(i);
+            }
+            if nlen == 1 {
+                return Ok(i);
+            }
+            let lb = haystack[i + nlen - 1];
+            let last_ok = if last_is_alpha {
+                (lb | 0x20) == last
+            } else {
+                lb == last
+            };
+            if last_ok && (nlen == 2 || starts_with_ascii_ci_lower(&haystack[i + 1..], rest)) {
+                return Ok(i);
+            }
+        }
+        i += 1;
+    }
+    Err(first_seen)
 }
 
 fn score_tokens(tokens: &[String], title: &str, url: &str, tags: &[String]) -> Option<i64> {
-    let title_lower = title.to_ascii_lowercase();
-    let url_lower = url.to_ascii_lowercase();
-    let host_and_path = strip_url_prefix(&url_lower);
+    let title_bytes = title.as_bytes();
+    let url_bytes = url.as_bytes();
+    let (url_prefix, host_and_path) = strip_url_prefix_bytes(url_bytes);
 
     let mut total = 0i64;
     for tok in tokens {
+        let tok_bytes = tok.as_bytes();
         let mut best: Option<i64> = None;
-        let mut consider = |val: Option<i64>| {
+        let update_best = |best: &mut Option<i64>, val: Option<i64>| {
             if let Some(v) = val {
-                best = Some(best.map_or(v, |cur| cur.max(v)));
+                *best = Some(best.map_or(v, |cur| cur.max(v)));
             }
         };
 
-        let title_score = score_field(&title_lower, tok, 1000, 700, 460);
-        let host_score = score_field(host_and_path, tok, 950, 650, 420);
-        let url_score = score_field(&url_lower, tok, 880, 600, 380);
-        consider(title_score);
-        consider(host_score);
-        consider(url_score);
+        let title_score = score_field_ascii_ci(title_bytes, tok_bytes, 1000, 700, 460);
+        let host_is_prefix =
+            !tok_bytes.is_empty() && starts_with_ascii_ci_lower(host_and_path, tok_bytes);
+        let host_score = if host_is_prefix {
+            Some(950)
+        } else {
+            score_field_ascii_ci_no_prefix(host_and_path, tok_bytes, 650, 420)
+        };
+        update_best(&mut best, title_score);
+        update_best(&mut best, host_score);
 
-        for tag in tags {
-            if tag == tok {
-                consider(Some(680));
-            } else if tag.starts_with(tok.as_str()) {
-                consider(Some(500));
-            } else if tag.contains(tok.as_str()) {
-                consider(Some(360));
+        // When `tok[0]` does not appear in `url_prefix` (e.g. "https://www."), `url_score`
+        // is strictly bounded above by `host_score`, so scanning `url_bytes` is redundant.
+        if !url_prefix.is_empty()
+            && !tok_bytes.is_empty()
+            && prefix_contains_byte_ci_lower(url_prefix, tok_bytes[0])
+        {
+            let url_score = score_field_ascii_ci(url_bytes, tok_bytes, 880, 600, 380);
+            update_best(&mut best, url_score);
+        }
+
+        // Tag scores are bounded by 680; skip tag scan if already at or above 680.
+        if best.map_or(true, |b| b < 680) {
+            for tag in tags {
+                if tag == tok {
+                    update_best(&mut best, Some(680));
+                    break;
+                } else if tag.starts_with(tok.as_str()) {
+                    update_best(&mut best, Some(500));
+                } else if tag.contains(tok.as_str()) {
+                    update_best(&mut best, Some(360));
+                }
             }
         }
 
         // Bonus when both title and host prefix match the token (e.g. "rust" -> rust-lang.org).
-        if title_score.is_some() && host_and_path.starts_with(tok.as_str()) {
+        if title_score.is_some() && host_is_prefix {
             if let Some(b) = best.as_mut() {
                 *b += 150;
             }
@@ -1379,6 +1838,7 @@ fn score_tokens(tokens: &[String], title: &str, url: &str, tags: &[String]) -> O
     Some(total)
 }
 
+#[inline]
 fn is_word_boundary(b: u8) -> bool {
     matches!(
         b,
@@ -1386,66 +1846,94 @@ fn is_word_boundary(b: u8) -> bool {
     )
 }
 
-fn score_field(
-    haystack: &str,
-    needle: &str,
+#[inline]
+fn score_field_ascii_ci(
+    haystack: &[u8],
+    needle_lower: &[u8],
     prefix_score: i64,
     boundary_score: i64,
     substring_score: i64,
 ) -> Option<i64> {
-    if needle.is_empty() || haystack.is_empty() {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
         return None;
     }
-    if haystack.starts_with(needle) {
+    if starts_with_ascii_ci_lower(haystack, needle_lower) {
         return Some(prefix_score);
     }
-    if let Some(pos) = haystack.find(needle) {
-        let at_boundary = pos == 0 || is_word_boundary(haystack.as_bytes()[pos - 1]);
-        let base = if at_boundary {
-            boundary_score
-        } else {
-            substring_score
-        };
-        let pos_penalty = (pos as i64).min(60);
-        return Some(base - pos_penalty);
-    }
-    fuzzy_subsequence_score(haystack, needle)
+    score_field_ascii_ci_no_prefix(haystack, needle_lower, boundary_score, substring_score)
 }
 
-/// Ordered fuzzy subsequence match with consecutive-run and word-boundary bonuses.
-fn fuzzy_subsequence_score(haystack: &str, needle: &str) -> Option<i64> {
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
+#[inline]
+fn score_field_ascii_ci_no_prefix(
+    haystack: &[u8],
+    needle_lower: &[u8],
+    boundary_score: i64,
+    substring_score: i64,
+) -> Option<i64> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
+    }
+    match find_ascii_ci_swar(haystack, needle_lower) {
+        Ok(pos) => {
+            let at_boundary = pos == 0 || is_word_boundary(haystack[pos - 1]);
+            let base = if at_boundary {
+                boundary_score
+            } else {
+                substring_score
+            };
+            let pos_penalty = (pos as i64).min(60);
+            Some(base - pos_penalty)
+        }
+        Err(Some(first_pos)) => fuzzy_subsequence_score_from(haystack, needle_lower, first_pos),
+        Err(None) => None,
+    }
+}
+
+/// Ordered fuzzy subsequence match with consecutive-run and word-boundary bonuses,
+/// starting from the already-located earliest match `first_pos` of `n[0]`.
+fn fuzzy_subsequence_score_from(h: &[u8], n: &[u8], first_pos: usize) -> Option<i64> {
     if n.len() > h.len() || n.is_empty() {
         return None;
     }
-    let mut hi = 0usize;
-    let mut prev_match: Option<usize> = None;
     let mut score = 140i64;
+    if first_pos == 0 || is_word_boundary(h[first_pos - 1]) {
+        score += 20;
+    }
+    let mut hi = first_pos + 1;
+    let mut prev_match = first_pos;
     let mut total_gaps = 0i64;
 
-    for &nc in n {
+    for &nc in &n[1..] {
         let mut found = None;
-        while hi < h.len() {
-            if h[hi] == nc {
-                found = Some(hi);
+        if nc.is_ascii_lowercase() {
+            while hi < h.len() {
+                if (h[hi] | 0x20) == nc {
+                    found = Some(hi);
+                    hi += 1;
+                    break;
+                }
                 hi += 1;
-                break;
             }
-            hi += 1;
+        } else {
+            while hi < h.len() {
+                if h[hi] == nc {
+                    found = Some(hi);
+                    hi += 1;
+                    break;
+                }
+                hi += 1;
+            }
         }
         let pos = found?;
-        if let Some(prev) = prev_match {
-            if pos == prev + 1 {
-                score += 24;
-            } else {
-                total_gaps += (pos - prev - 1) as i64;
-            }
+        if pos == prev_match + 1 {
+            score += 24;
+        } else {
+            total_gaps += (pos - prev_match - 1) as i64;
         }
         if pos == 0 || is_word_boundary(h[pos - 1]) {
             score += 20;
         }
-        prev_match = Some(pos);
+        prev_match = pos;
     }
 
     let final_score = (score - total_gaps.min(100)).max(20);
