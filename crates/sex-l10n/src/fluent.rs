@@ -24,6 +24,92 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write;
 
+const LO: u64 = 0x0101_0101_0101_0101;
+const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+const HI: u64 = 0x8080_8080_8080_8080;
+
+#[inline(always)]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let splat = (needle as u64) * LO;
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let x = w ^ splat;
+        let m = !(((x & LOW7).wrapping_add(LOW7)) | x) & HI;
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if bytes[i] == needle { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+/// Zero-allocation line cursor matching `str::lines()` identically with 2-line lookahead.
+struct LineCursor<'a> {
+    s: &'a str,
+    pos: usize,
+    buf: [Option<&'a str>; 2],
+    len: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        Self { s, pos: 0, buf: [None, None], len: 0 }
+    }
+
+    #[inline]
+    fn raw_next(&mut self) -> Option<&'a str> {
+        let b = self.s.as_bytes();
+        if self.pos >= b.len() {
+            return None;
+        }
+        match find_byte(&b[self.pos..], b'\n') {
+            Some(rel) => {
+                let nl = self.pos + rel;
+                let end = if nl > self.pos && b[nl - 1] == b'\r' { nl - 1 } else { nl };
+                let line = &self.s[self.pos..end];
+                self.pos = nl + 1;
+                Some(line)
+            }
+            None => {
+                let line = &self.s[self.pos..];
+                self.pos = b.len();
+                Some(line)
+            }
+        }
+    }
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a str> {
+        if self.len > 0 {
+            let item = self.buf[0];
+            self.buf[0] = self.buf[1];
+            self.buf[1] = None;
+            self.len -= 1;
+            return item;
+        }
+        self.raw_next()
+    }
+
+    #[inline]
+    fn peek(&mut self, idx: usize) -> Option<&'a str> {
+        while self.len <= idx {
+            let n = self.raw_next()?;
+            self.buf[self.len] = Some(n);
+            self.len += 1;
+        }
+        self.buf[idx]
+    }
+}
+
 /// A value given to a message.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Arg<'a> { Str(&'a str), Num(f64) }
@@ -50,52 +136,89 @@ pub struct Catalog { messages: BTreeMap<String, Message> }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Problem { pub line: usize, pub what: &'static str }
 
+#[inline]
+fn is_cont_line(cur: &mut LineCursor<'_>) -> bool {
+    let Some(l) = cur.peek(0) else { return false };
+    let t = l.trim_start();
+    if l.trim() == "}" {
+        return true;
+    }
+    if (l.starts_with(' ') || l.starts_with('\t')) && !t.starts_with('.') {
+        return true;
+    }
+    if l.trim().is_empty() {
+        return cur
+            .peek(1)
+            .is_some_and(|x| x.starts_with(' ') && !x.trim_start().starts_with('.'));
+    }
+    false
+}
+
 impl Catalog {
     /// Reads an `.ftl` text; returns the problems it skipped.
     pub fn add_ftl(&mut self, ftl: &str) -> Vec<Problem> {
         let mut problems = Vec::new();
-        let lines: Vec<&str> = ftl.lines().collect();
-        let mut i = 0;
-        let mut current: Option<String> = None;
-        while i < lines.len() {
-            let line = lines[i];
-            let n = i + 1;
-            i += 1;
-            if line.trim().is_empty() || line.starts_with('#') { if !line.starts_with(' ') { current = if line.trim().is_empty() { current } else { None }; } continue; }
+        let mut cur = LineCursor::new(ftl);
+        let mut line_no = 0usize;
+        let mut current: Option<&str> = None;
+        let mut body_buf = String::new();
+        while let Some(line) = cur.next() {
+            line_no += 1;
+            let n = line_no;
+            if line.trim().is_empty() || line.starts_with('#') {
+                if !line.starts_with(' ') {
+                    current = if line.trim().is_empty() { current } else { None };
+                }
+                continue;
+            }
             let indented = line.starts_with(' ') || line.starts_with('\t');
-            // Collect continuation lines (indented, not starting a variant or attribute
-            // at the message level).
-            let mut body = String::new();
-            let (key, first) = if indented {
+            let (is_attr, key, first) = if indented {
                 let t = line.trim_start();
                 if let Some(rest) = t.strip_prefix('.') {
-                    match rest.split_once('=') { Some((k, v)) => (Some(String::from(".") + k.trim()), v), None => { problems.push(Problem { line: n, what: "attribute without =" }); continue; } }
-                } else { problems.push(Problem { line: n, what: "indented line outside a message" }); continue; }
+                    match rest.split_once('=') {
+                        Some((k, v)) => (true, k.trim(), v),
+                        None => { problems.push(Problem { line: n, what: "attribute without =" }); continue; }
+                    }
+                } else {
+                    problems.push(Problem { line: n, what: "indented line outside a message" });
+                    continue;
+                }
             } else {
-                match line.split_once('=') { Some((k, v)) => (Some(k.trim().to_string()), v), None => { problems.push(Problem { line: n, what: "line without =" }); continue; } }
+                match line.split_once('=') {
+                    Some((k, v)) => (false, k.trim(), v),
+                    None => { problems.push(Problem { line: n, what: "line without =" }); continue; }
+                }
             };
-            body.push_str(first.trim_start());
-            while i < lines.len() {
-                let l = lines[i];
-                let t = l.trim_start();
-                let cont = l.trim() == "}" || (l.starts_with(' ') || l.starts_with('\t')) && !t.starts_with('.') || l.trim().is_empty() && lines.get(i + 1).map_or(false, |x| x.starts_with(' ') && !x.trim_start().starts_with('.'));
-                if !cont { break; }
-                body.push('\n');
-                body.push_str(t);
-                i += 1;
-            }
-            let body = body.trim_end().to_string();
-            let key = key.unwrap();
-            let Some(pattern) = parse_pattern(&body) else { problems.push(Problem { line: n, what: "bad placeable" }); continue };
-            if let Some(attr) = key.strip_prefix('.') {
-                match current.as_ref().and_then(|c| self.messages.get_mut(c)) {
-                    Some(m) => { m.attrs.insert(attr.to_string(), pattern); }
+            let first_trimmed = first.trim_start();
+            let body: &str = if is_cont_line(&mut cur) {
+                body_buf.clear();
+                body_buf.push_str(first_trimmed);
+                while is_cont_line(&mut cur) {
+                    let l = cur.next().unwrap();
+                    line_no += 1;
+                    body_buf.push('\n');
+                    body_buf.push_str(l.trim_start());
+                }
+                body_buf.trim_end()
+            } else {
+                first_trimmed.trim_end()
+            };
+            let Some(pattern) = parse_pattern(body) else {
+                problems.push(Problem { line: n, what: "bad placeable" });
+                continue;
+            };
+            if is_attr {
+                match current.and_then(|c| self.messages.get_mut(c)) {
+                    Some(m) => { m.attrs.insert(key.to_string(), pattern); }
                     None => problems.push(Problem { line: n, what: "attribute without a message" }),
                 }
             } else {
-                if !valid_id(&key) { problems.push(Problem { line: n, what: "bad identifier" }); continue; }
+                if !valid_id(key) {
+                    problems.push(Problem { line: n, what: "bad identifier" });
+                    continue;
+                }
                 let value = if body.is_empty() { None } else { Some(pattern) };
-                self.messages.insert(key.clone(), Message { value, attrs: BTreeMap::new() });
+                self.messages.insert(key.to_string(), Message { value, attrs: BTreeMap::new() });
                 current = Some(key);
             }
         }
@@ -106,43 +229,59 @@ impl Catalog {
     pub fn is_empty(&self) -> bool { self.messages.is_empty() }
 }
 
+#[inline]
 fn valid_id(s: &str) -> bool {
     let s = s.strip_prefix('-').unwrap_or(s);
-    s.chars().next().map_or(false, |c| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    let b = s.as_bytes();
+    b.first().is_some_and(u8::is_ascii_alphabetic)
+        && b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
 fn parse_pattern(s: &str) -> Option<Pattern> {
-    let mut parts = Vec::new();
-    let mut text = String::new();
     let b = s.as_bytes();
+    let Some(first) = find_byte(b, b'{') else {
+        let mut parts = Vec::new();
+        if !s.is_empty() {
+            parts.push(Part::Text(s.to_string()));
+        }
+        return Some(Pattern(parts));
+    };
+    let mut parts = Vec::new();
     let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'{' {
-            // Find the matching brace.
-            let mut depth = 0;
-            let mut j = i;
-            let mut in_str = false;
-            while j < b.len() {
-                match b[j] {
-                    b'"' => in_str = !in_str,
-                    b'{' if !in_str => depth += 1,
-                    b'}' if !in_str => { depth -= 1; if depth == 0 { break; } }
-                    _ => {}
+    let mut open = first;
+    loop {
+        // Find the matching brace.
+        let mut depth = 0usize;
+        let mut j = open;
+        let mut in_str = false;
+        while j < b.len() {
+            match b[j] {
+                b'"' => in_str = !in_str,
+                b'{' if !in_str => depth += 1,
+                b'}' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 { break; }
                 }
-                j += 1;
+                _ => {}
             }
-            if j >= b.len() { return None; }
-            if !text.is_empty() { parts.push(Part::Text(core::mem::take(&mut text))); }
-            parts.push(parse_placeable(s[i + 1..j].trim())?);
-            i = j + 1;
-        } else {
-            let ch = s[i..].chars().next()?;
-            text.push(ch);
-            i += ch.len_utf8();
+            j += 1;
+        }
+        if j >= b.len() { return None; }
+        if open > i {
+            parts.push(Part::Text(s[i..open].to_string()));
+        }
+        parts.push(parse_placeable(s[open + 1..j].trim())?);
+        i = j + 1;
+        match find_byte(&b[i..], b'{') {
+            Some(rel) => open = i + rel,
+            None => {
+                if i < b.len() {
+                    parts.push(Part::Text(s[i..].to_string()));
+                }
+                return Some(Pattern(parts));
+            }
         }
     }
-    if !text.is_empty() { parts.push(Part::Text(text)); }
-    Some(Pattern(parts))
 }
 
 fn parse_placeable(s: &str) -> Option<Part> {
@@ -266,12 +405,26 @@ impl Default for Strings {
     fn default() -> Self { Strings::new("en") }
 }
 
+#[inline(always)]
+fn tag_byte_eq_ci(a: u8, b: u8) -> bool {
+    let na = if a == b'_' { b'-' } else { a.to_ascii_lowercase() };
+    let nb = if b == b'_' { b'-' } else { b.to_ascii_lowercase() };
+    na == nb
+}
+
 /// True when a catalogue tagged `catalog` serves language `language`: the same tag, or
 /// a less specific one (`pt` serves `pt-BR`; `zh-Hans` does not serve `zh-Hant-TW`).
+#[inline]
 pub fn serves(catalog: &str, language: &str) -> bool {
-    let c = catalog.replace('_', "-");
-    let l = language.replace('_', "-");
-    l.eq_ignore_ascii_case(&c) || (l.len() > c.len() && l.as_bytes()[c.len()] == b'-' && l[..c.len()].eq_ignore_ascii_case(&c))
+    let cb = catalog.as_bytes();
+    let lb = language.as_bytes();
+    if lb.len() < cb.len() {
+        return false;
+    }
+    if lb.len() > cb.len() && lb[cb.len()] != b'-' && lb[cb.len()] != b'_' {
+        return false;
+    }
+    cb.iter().zip(lb).all(|(&a, &b)| tag_byte_eq_ci(a, b))
 }
 
 impl Strings {
@@ -326,13 +479,18 @@ impl Strings {
         crate::more(&self.language).or_else(|| crate::language(&self.language)).map_or(crate::Direction::Ltr, |l| l.direction)
     }
 
+    #[inline]
     fn find(&self, id: &str) -> Option<(&Pattern, &Catalog)> {
         let (msg, attr) = match id.split_once('.') { Some((m, a)) => (m, Some(a)), None => (id, None) };
-        for cat in [&self.local, &self.english] {
-            if let Some(m) = cat.messages.get(msg) {
+        if !self.local.messages.is_empty() {
+            if let Some(m) = self.local.messages.get(msg) {
                 let p = match attr { Some(a) => m.attrs.get(a), None => m.value.as_ref() };
-                if let Some(p) = p { return Some((p, cat)); }
+                if let Some(p) = p { return Some((p, &self.local)); }
             }
+        }
+        if let Some(m) = self.english.messages.get(msg) {
+            let p = match attr { Some(a) => m.attrs.get(a), None => m.value.as_ref() };
+            if let Some(p) = p { return Some((p, &self.english)); }
         }
         None
     }
@@ -361,10 +519,16 @@ impl Strings {
                 Part::Select { selector, variants, default } => {
                     let chosen = match args.iter().find(|(k, _)| k == selector) {
                         Some((_, Arg::Num(n))) => {
-                            let mut exact = String::new();
-                            number(&mut exact, *n);
+                            let mut buf = [0u8; 24];
+                            let mut exact_owned = String::new();
+                            let exact: &str = if is_exact_int(*n) {
+                                fmt_i64_stack(*n as i64, &mut buf)
+                            } else {
+                                number(&mut exact_owned, *n);
+                                exact_owned.as_str()
+                            };
                             let cat = crate::plural::plural(&self.language, *n);
-                            variants.iter().position(|(k, _)| *k == exact).or_else(|| variants.iter().position(|(k, _)| k == cat))
+                            variants.iter().position(|(k, _)| k == exact).or_else(|| variants.iter().position(|(k, _)| k == cat))
                         }
                         Some((_, Arg::Str(s))) => variants.iter().position(|(k, _)| k == s),
                         None => None,
@@ -381,7 +545,66 @@ impl Strings {
 /// The most text one message formats to (64 KiB): far above any real string.
 pub const MAX_FORMATTED: usize = 64 << 10;
 
-fn number(out: &mut String, n: f64) {
-    if (n - libm::trunc(n)) == 0.0 && n.abs() < 1e15 { let _ = write!(out, "{}", n as i64); } else { let _ = write!(out, "{}", n); }
+#[inline(always)]
+fn is_exact_int(n: f64) -> bool {
+    (n - libm::trunc(n)) == 0.0 && n.abs() < 1e15
 }
 
+#[inline]
+fn fmt_i64_stack(v: i64, buf: &mut [u8; 24]) -> &str {
+    let mut pos = buf.len();
+    let mut u = v.unsigned_abs();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    core::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
+#[inline]
+fn number(out: &mut String, n: f64) {
+    if is_exact_int(n) {
+        let mut buf = [0u8; 24];
+        out.push_str(fmt_i64_stack(n as i64, &mut buf));
+    } else {
+        let _ = write!(out, "{}", n);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_paths_match_fluent_edge_cases() {
+        assert!(serves("pt", "pt-BR"));
+        assert!(serves("zh_Hans", "zh-Hans-CN"));
+        assert!(!serves("zh-Hans", "zh-Hant-TW"));
+        assert!(serves("en_US", "en-us"));
+        assert!(!serves("de", "de2"));
+
+        let ftl = "-brand = SexOS\r\n\r\nmsg = Hi { $who }\r\n    .tip = Open { -brand }\r\n\r\nfiles = { $n ->\r\n    [0] none\r\n    [one] one\r\n   *[other] { $n } files\r\n}\r\n";
+        let mut s = Strings::new("en");
+        assert!(s.add("en", ftl).is_empty());
+        assert_eq!(s.format("msg", &[("who", "Ada".into())]), "Hi Ada");
+        assert_eq!(s.get("msg.tip"), "Open SexOS");
+        assert_eq!(s.format("files", &[("n", 0usize.into())]), "none");
+        assert_eq!(s.format("files", &[("n", 1i64.into())]), "one");
+        assert_eq!(s.format("files", &[("n", (-0.0f64).into())]), "none");
+        assert_eq!(s.format("files", &[("n", 1.5f64.into())]), "1.5 files");
+        assert_eq!(s.format("files", &[("n", (-3i64).into())]), "-3 files");
+        // Fuzz prefix panic-freedom sanity.
+        for (idx, _) in ftl.char_indices() {
+            let mut c = Catalog::default();
+            let _ = c.add_ftl(&ftl[..idx]);
+        }
+    }
+}
