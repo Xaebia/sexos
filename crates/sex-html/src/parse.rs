@@ -129,12 +129,21 @@ pub fn parse(src: &str) -> Dom {
     b.dom
 }
 
+/// Incremental scan cursor for [`StreamingParser`], preventing quadratic re-scans
+/// across split raw-text blocks, start tags, and comments.
+enum ScanState {
+    Idle,
+    Raw { tag: String, pos: usize },
+    StartTag { pos: usize, quote: Option<u8> },
+    Comment { pos: usize },
+}
+
 /// Incremental HTML parser supporting chunked HTTP streaming (`push_str` / `push_bytes`),
 /// progressive DOM access (`dom()`), and preload discovery via [`crate::html5_tree_builder::PreloadScanner`].
 pub struct StreamingParser {
     builder: Builder,
     pending: String,
-    raw_tag: Option<String>,
+    scan: ScanState,
     preloaded_end: usize,
 }
 
@@ -147,7 +156,7 @@ impl StreamingParser {
         Self {
             builder: Builder { dom: Dom::new(), stack: Vec::new(), head: None, body: None, open_p: 0, open_foreign: 0 },
             pending: String::new(),
-            raw_tag: None,
+            scan: ScanState::Idle,
             preloaded_end: 0,
         }
     }
@@ -183,11 +192,11 @@ impl StreamingParser {
     /// Completes parsing at EOF, flushes any remaining raw/text tail, and returns the final DOM.
     pub fn finish(mut self) -> Dom {
         self.pump(true);
-        if let Some(tag) = self.raw_tag.take() {
+        if let ScanState::Raw { tag, .. } = core::mem::replace(&mut self.scan, ScanState::Idle) {
             if !self.pending.is_empty() {
                 if let Some(&parent) = self.builder.stack.last() {
-                    if tag == "textarea" || tag == "title" {
-                        self.builder.dom.add_text(parent, &decode(&self.pending));
+                    if (tag == "textarea" || tag == "title") && find_byte(self.pending.as_bytes(), b'&').is_some() {
+                        self.builder.dom.add_text_owned(parent, decode(&self.pending));
                     } else {
                         self.builder.dom.add_text(parent, &self.pending);
                     }
@@ -208,69 +217,93 @@ impl StreamingParser {
         loop {
             let rest = &self.pending[consumed..];
             let bytes = rest.as_bytes();
-            if let Some(raw) = self.raw_tag.clone() {
-                if let Some((close_start, close_end)) = find_close_complete(bytes, 0, &raw) {
-                    let body = &rest[..close_start];
-                    if !body.is_empty() {
-                        if let Some(&parent) = self.builder.stack.last() {
-                            if raw == "textarea" || raw == "title" {
-                                self.builder.dom.add_text(parent, &decode(body));
-                            } else {
-                                self.builder.dom.add_text(parent, body);
+            if let ScanState::Raw { tag, pos } = core::mem::replace(&mut self.scan, ScanState::Idle) {
+                match find_close_complete_from(bytes, pos, &tag) {
+                    CloseScan::Found(close_start, close_end) => {
+                        let body = &rest[..close_start];
+                        if !body.is_empty() {
+                            if let Some(&parent) = self.builder.stack.last() {
+                                if (tag == "textarea" || tag == "title") && find_byte(body.as_bytes(), b'&').is_some() {
+                                    self.builder.dom.add_text_owned(parent, decode(body));
+                                } else {
+                                    self.builder.dom.add_text(parent, body);
+                                }
                             }
                         }
+                        self.builder.end(&tag);
+                        consumed += close_end;
+                        continue;
                     }
-                    self.builder.end(&raw);
-                    self.raw_tag = None;
-                    consumed += close_end;
-                    continue;
-                } else if eof {
-                    if !rest.is_empty() {
-                        if let Some(&parent) = self.builder.stack.last() {
-                            if raw == "textarea" || raw == "title" {
-                                self.builder.dom.add_text(parent, &decode(rest));
-                            } else {
-                                self.builder.dom.add_text(parent, rest);
+                    CloseScan::Resume(_) if eof => {
+                        if !rest.is_empty() {
+                            if let Some(&parent) = self.builder.stack.last() {
+                                if (tag == "textarea" || tag == "title") && find_byte(rest.as_bytes(), b'&').is_some() {
+                                    self.builder.dom.add_text_owned(parent, decode(rest));
+                                } else {
+                                    self.builder.dom.add_text(parent, rest);
+                                }
                             }
                         }
+                        self.builder.end(&tag);
+                        consumed += rest.len();
+                        break;
                     }
-                    self.builder.end(&raw);
-                    self.raw_tag = None;
-                    consumed += rest.len();
-                    break;
-                } else {
-                    break;
+                    CloseScan::Resume(next_pos) => {
+                        self.scan = ScanState::Raw { tag, pos: next_pos };
+                        break;
+                    }
                 }
             }
 
-            let mut i = 0;
-            while i < bytes.len() && bytes[i] != b'<' { i += 1; }
+            let i = find_byte(bytes, b'<').unwrap_or(bytes.len());
             if i > 0 {
-                self.builder.text(&rest[..i]);
-                consumed += i;
-                continue;
+                self.scan = ScanState::Idle;
+                let emit = if !eof && i == bytes.len() {
+                    incomplete_entity_start(&bytes[..i]).unwrap_or(i)
+                } else {
+                    i
+                };
+                if emit > 0 {
+                    self.builder.text(&rest[..emit]);
+                    consumed += emit;
+                    if emit == i { continue; }
+                }
+                break;
             }
-            if bytes.is_empty() { break; }
+            if bytes.is_empty() {
+                self.scan = ScanState::Idle;
+                break;
+            }
             if bytes.len() == 1 {
+                self.scan = ScanState::Idle;
                 if eof { self.builder.text("<"); consumed += 1; }
                 break;
             }
             let after = &bytes[1..];
             let starts_tag = after[0].is_ascii_alphabetic() || matches!(after[0], b'/' | b'!' | b'?');
             if !starts_tag {
+                self.scan = ScanState::Idle;
                 self.builder.text("<");
                 consumed += 1;
                 continue;
             }
             if after.starts_with(b"!--") {
-                if let Some(end) = find(bytes, 4, b"-->") {
+                let start = match self.scan {
+                    ScanState::Comment { pos } => pos,
+                    _ => 4,
+                };
+                self.scan = ScanState::Idle;
+                if let Some(end) = find(bytes, start, b"-->") {
                     consumed += end + 3;
                     continue;
                 } else if eof {
                     consumed += bytes.len();
+                } else {
+                    self.scan = ScanState::Comment { pos: bytes.len().saturating_sub(2).max(4) };
                 }
                 break;
             } else if after[0] == b'!' || after[0] == b'?' {
+                self.scan = ScanState::Idle;
                 if let Some(end) = find(bytes, 1, b">") {
                     consumed += end + 1;
                     continue;
@@ -279,6 +312,7 @@ impl StreamingParser {
                 }
                 break;
             } else if after[0] == b'/' {
+                self.scan = ScanState::Idle;
                 let (name, name_end) = tag_name(rest, 2);
                 if let Some(end) = find(bytes, name_end, b">") {
                     if !name.is_empty() { self.builder.end(&name); }
@@ -290,16 +324,22 @@ impl StreamingParser {
                 }
                 break;
             } else {
+                let (prev_pos, mut quote) = match self.scan {
+                    ScanState::StartTag { pos, quote } => (pos, quote),
+                    _ => (0, None),
+                };
+                self.scan = ScanState::Idle;
                 let (name, name_end) = tag_name(rest, 1);
                 let name = name.into_owned();
-                if !eof && !tag_has_closing_gt(bytes, name_end) {
+                if !eof && !tag_has_closing_gt_from(bytes, name_end.max(prev_pos), &mut quote) {
+                    self.scan = ScanState::StartTag { pos: bytes.len(), quote };
                     break;
                 }
                 let (attrs, end, self_closing) = attributes(rest, name_end);
                 consumed += end;
                 if is_raw(&name) {
                     self.builder.start(Cow::Borrowed(name.as_str()), attrs);
-                    self.raw_tag = Some(name);
+                    self.scan = ScanState::Raw { tag: name, pos: 0 };
                 } else {
                     let foreign = self_closing && (matches!(name.as_str(), "svg" | "math") || self.builder.open_foreign > 0);
                     self.builder.start(Cow::Borrowed(name.as_str()), attrs);
@@ -313,64 +353,142 @@ impl StreamingParser {
     }
 }
 
-fn tag_has_closing_gt(bytes: &[u8], mut i: usize) -> bool {
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        match quote {
-            Some(q) => if bytes[i] == q { quote = None; },
-            None => match bytes[i] {
-                b'"' | b'\'' => quote = Some(bytes[i]),
-                b'>' => return true,
-                _ => {}
-            }
+/// If `bytes` ends with a potentially incomplete character reference (`&` followed by
+/// up to 32 ASCII alphanumeric or `#` bytes), returns the index of that `&` so streaming
+/// chunk boundaries never split `&mdash;` or `&#x20AC;`.
+#[inline]
+fn incomplete_entity_start(bytes: &[u8]) -> Option<usize> {
+    let start = bytes.len().saturating_sub(33);
+    let mut j = bytes.len();
+    while j > start {
+        j -= 1;
+        let b = bytes[j];
+        if b == b'&' {
+            return Some(j);
         }
-        i += 1;
-    }
-    false
-}
-
-/// Complete `</name ...>` end-tag span inside `bytes` when both `</name` and its `>` have arrived.
-fn find_close_complete(bytes: &[u8], from: usize, name: &str) -> Option<(usize, usize)> {
-    let n = name.len();
-    let mut i = from;
-    while i + 2 + n < bytes.len() {
-        if bytes[i] == b'<' && bytes[i + 1] == b'/' && bytes[i + 2..i + 2 + n].eq_ignore_ascii_case(name.as_bytes()) {
-            let after = bytes[i + 2 + n];
-            if matches!(after, b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') {
-                if let Some(end) = find(bytes, i + 2 + n, b">") {
-                    return Some((i, end + 1));
-                }
-                return None;
-            }
+        if !(b.is_ascii_alphanumeric() || b == b'#') {
+            return None;
         }
-        i += 1;
     }
     None
 }
 
-/// SWAR 8-byte-at-a-time search for `needle` in `hay`.
-#[inline]
-fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
+fn tag_has_closing_gt_from(bytes: &[u8], mut i: usize, quote: &mut Option<u8>) -> bool {
+    while i < bytes.len() {
+        match *quote {
+            Some(q) => match find_byte(&bytes[i..], q) {
+                Some(rel) => {
+                    *quote = None;
+                    i += rel + 1;
+                }
+                None => return false,
+            },
+            None => match find_any3(&bytes[i..], b'>', b'"', b'\'') {
+                Some(rel) => {
+                    let at = i + rel;
+                    match bytes[at] {
+                        b'>' => return true,
+                        q => {
+                            *quote = Some(q);
+                            i = at + 1;
+                        }
+                    }
+                }
+                None => return false,
+            },
+        }
+    }
+    false
+}
+
+enum CloseScan {
+    Found(usize, usize),
+    Resume(usize),
+}
+
+/// Complete `</name ...>` end-tag span inside `bytes`, starting at `from` and returning
+/// a safe resume cursor when no complete closing tag has arrived yet.
+fn find_close_complete_from(bytes: &[u8], from: usize, name: &str) -> CloseScan {
+    let n = name.len();
+    let name_bytes = name.as_bytes();
+    let mut i = from;
+    while i + 2 + n < bytes.len() {
+        let Some(rel) = find_byte(&bytes[i..bytes.len() - 2 - n], b'<') else { break };
+        i += rel;
+        if bytes[i + 1] == b'/' && bytes[i + 2..i + 2 + n].eq_ignore_ascii_case(name_bytes) {
+            let after = bytes[i + 2 + n];
+            if matches!(after, b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/') {
+                if let Some(end) = find(bytes, i + 2 + n, b">") {
+                    return CloseScan::Found(i, end + 1);
+                }
+                return CloseScan::Resume(i);
+            }
+        }
+        i += 1;
+    }
+    CloseScan::Resume(bytes.len().saturating_sub(2 + n).max(from))
+}
+
+/// Carry-free and borrow-free lane-equality mask: bit 7 is set iff the corresponding
+/// byte in `word` equals the byte splatted in `splat`. Safe to bitwise-OR across masks.
+const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+
+#[inline(always)]
+fn eq_mask(word: u64, splat: u64) -> u64 {
+    let x = word ^ splat;
+    !(((x & LO7).wrapping_add(LO7)) | x | LO7)
+}
+
+#[inline(always)]
+fn find_mask<F: Fn(u64) -> u64, G: Fn(u8) -> bool>(hay: &[u8], mask_fn: F, byte_fn: G) -> Option<usize> {
     let len = hay.len();
     let mut i = 0;
-    let splat = u64::from_ne_bytes([needle; 8]);
+    while i + 32 <= len {
+        let w0 = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
+        let w1 = u64::from_le_bytes(hay[i + 8..i + 16].try_into().unwrap());
+        let w2 = u64::from_le_bytes(hay[i + 16..i + 24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(hay[i + 24..i + 32].try_into().unwrap());
+        let m0 = mask_fn(w0);
+        let m1 = mask_fn(w1);
+        let m2 = mask_fn(w2);
+        let m3 = mask_fn(w3);
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 { return Some(i + (m0.trailing_zeros() >> 3) as usize); }
+            if m1 != 0 { return Some(i + 8 + (m1.trailing_zeros() >> 3) as usize); }
+            if m2 != 0 { return Some(i + 16 + (m2.trailing_zeros() >> 3) as usize); }
+            return Some(i + 24 + (m3.trailing_zeros() >> 3) as usize);
+        }
+        i += 32;
+    }
     while i + 8 <= len {
-        let word = u64::from_le_bytes([
-            hay[i], hay[i + 1], hay[i + 2], hay[i + 3],
-            hay[i + 4], hay[i + 5], hay[i + 6], hay[i + 7],
-        ]);
-        let x = word ^ splat;
-        let m = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        let w = u64::from_le_bytes(hay[i..i + 8].try_into().unwrap());
+        let m = mask_fn(w);
         if m != 0 {
             return Some(i + (m.trailing_zeros() >> 3) as usize);
         }
         i += 8;
     }
     while i < len {
-        if hay[i] == needle { return Some(i); }
+        if byte_fn(hay[i]) { return Some(i); }
         i += 1;
     }
     None
+}
+
+/// 32-byte-unrolled borrow-free SWAR search for `needle` in `hay`.
+#[inline]
+pub(crate) fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from_ne_bytes([needle; 8]);
+    find_mask(hay, |w| eq_mask(w, splat), |b| b == needle)
+}
+
+/// 32-byte-unrolled borrow-free SWAR search for the first occurrence of `a`, `b`, or `c`.
+#[inline]
+fn find_any3(hay: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
+    let sa = u64::from_ne_bytes([a; 8]);
+    let sb = u64::from_ne_bytes([b; 8]);
+    let sc = u64::from_ne_bytes([c; 8]);
+    find_mask(hay, |w| eq_mask(w, sa) | eq_mask(w, sb) | eq_mask(w, sc), |x| x == a || x == b || x == c)
 }
 
 fn find(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
@@ -690,3 +808,137 @@ impl Builder {
 }
 
 pub use crate::entities::decode;
+
+#[cfg(test)]
+mod swar_and_entity_tests {
+    use super::{find_any3, find_byte, parse, StreamingParser};
+    use crate::entities;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn find_byte_and_find_any3_match_scalar_including_borrow_pairs() {
+        for needle in 0u8..=255 {
+            let pair = needle ^ 1;
+            for len in 0..72 {
+                let mut buf = vec![needle.wrapping_add(37); len];
+                assert_eq!(find_byte(&buf, needle), buf.iter().position(|&b| b == needle));
+                if len >= 2 {
+                    // Place adjacent (b, b^1) pairs at every offset to catch subtraction-borrow false positives.
+                    for pos in 0..len - 1 {
+                        buf[pos] = pair;
+                        buf[pos + 1] = needle.wrapping_add(17);
+                        assert_eq!(find_byte(&buf, needle), None);
+                        buf[pos + 1] = needle;
+                        assert_eq!(find_byte(&buf, needle), Some(pos + 1));
+                        buf[pos] = needle.wrapping_add(37);
+                        buf[pos + 1] = needle.wrapping_add(37);
+                    }
+                }
+            }
+        }
+        for len in 0..72 {
+            let mut buf = vec![b'a'; len];
+            assert_eq!(find_any3(&buf, b'>', b'"', b'\''), None);
+            for pos in 0..len {
+                for &ch in &[b'>', b'"', b'\'', b'?' /* '>' ^ 1 */, b'#' /* '"' ^ 1 */, b'&' /* '\'' ^ 1 */] {
+                    buf[pos] = ch;
+                    let expected = buf.iter().position(|&x| matches!(x, b'>' | b'"' | b'\''));
+                    assert_eq!(find_any3(&buf, b'>', b'"', b'\''), expected);
+                    buf[pos] = b'a';
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn entities_named_decode_and_bytes_edge_cases() {
+        assert_eq!(entities::named("amp"), Some('&'));
+        assert_eq!(entities::named("AMP"), Some('&'));
+        assert_eq!(entities::named("lt"), Some('<'));
+        assert_eq!(entities::named("gt"), Some('>'));
+        assert_eq!(entities::named("quot"), Some('"'));
+        assert_eq!(entities::named("apos"), Some('\''));
+        assert_eq!(entities::named("Agrave"), Some('\u{C0}'));
+        assert_eq!(entities::named("times"), Some('\u{D7}'));
+        assert_eq!(entities::named("divide"), Some('\u{F7}'));
+        assert_eq!(entities::named("yuml"), Some('\u{FF}'));
+        assert_eq!(entities::named("alpha"), Some('\u{3B1}'));
+        assert_eq!(entities::named("sigmaf"), Some('\u{3C2}'));
+        assert_eq!(entities::named("Sigmaf"), None);
+        assert_eq!(entities::named("Alpha"), Some('\u{391}'));
+        assert_eq!(entities::named("Omega"), Some('\u{3A9}'));
+        assert_eq!(entities::named("epsilon"), Some('\u{3B5}'));
+        assert_eq!(entities::named("Upsilon"), Some('\u{3A5}'));
+        assert_eq!(entities::named(""), None);
+        assert_eq!(entities::named("a"), None);
+        assert_eq!(entities::named("abcdefgh"), None);
+        assert_eq!(entities::named("unknown"), None);
+        assert_eq!(
+            entities::decode("plain &amp; &#65; &#x20AC; &#x80; &#xFFFFFFFF; &Sigmaf; &nope; &;"),
+            "plain & A € € \u{FFFD} &Sigmaf; &nope; &;"
+        );
+        let mut out = [0u8; 4];
+        assert_eq!(entities::decode_entity_bytes(b"nbsp;x", &mut out), Some((1, 5)));
+        assert_eq!(out[0], b' ');
+        assert_eq!(entities::decode_entity_bytes(b"shy;", &mut out), Some((0, 4)));
+        assert_eq!(entities::decode_entity_bytes(b"#x20AC;", &mut out), Some((3, 7)));
+        assert_eq!(&out[..3], "€".as_bytes());
+        assert_eq!(entities::decode_entity_bytes(b"Sigmaf;", &mut out), None);
+        assert_eq!(entities::decode_entity_bytes(b"1234567890123;", &mut out), None);
+    }
+
+    #[test]
+    fn streaming_parser_incremental_boundaries_match_parse() {
+        let doc = concat!(
+            "<!-- split - -- comment -->",
+            "<div data-a=\"hello world\" data-b='x>y'>",
+            "<title>T &amp; B</title>",
+            "<script>let s = \"</scripty>\"; let t = 1 < 2; </script attr=\"ok\">",
+            "<p>plain text &mdash; tail</p></div>"
+        );
+        let expected = parse(doc);
+        for chunk_size in [1usize, 2, 3, 5, 7, 11, 17, 32] {
+            let mut sp = StreamingParser::new();
+            let bytes = doc.as_bytes();
+            let mut off = 0;
+            while off < bytes.len() {
+                let end = (off + chunk_size).min(bytes.len());
+                sp.push_str(&doc[off..end]);
+                off = end;
+            }
+            let got = sp.finish();
+            assert_eq!(
+                got.text_content(got.find("div").unwrap()),
+                expected.text_content(expected.find("div").unwrap()),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                got.text_content(got.find("script").unwrap()),
+                expected.text_content(expected.find("script").unwrap()),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                got.text_content(got.find("title").unwrap()),
+                expected.text_content(expected.find("title").unwrap()),
+                "chunk_size={chunk_size}"
+            );
+            let g_div = got.find("div").unwrap();
+            assert_eq!(got.attr(g_div, "data-a"), Some("hello world"));
+            assert_eq!(got.attr(g_div, "data-b"), Some("x>y"));
+        }
+        // Unterminated raw tag and comment at EOF.
+        let mut raw_eof = StreamingParser::new();
+        raw_eof.push_str("<textarea>a &amp; ");
+        raw_eof.push_str("b");
+        let d = raw_eof.finish();
+        assert_eq!(d.text_content(d.find("textarea").unwrap()), "a & b");
+
+        // Ensure multi-byte chunk splitting handles push_bytes cleanly.
+        let mut pb = StreamingParser::new();
+        let utf8_doc: Vec<u8> = "<p>café</p>".as_bytes().to_vec();
+        pb.push_bytes(&utf8_doc);
+        let d2 = pb.finish();
+        assert_eq!(d2.text_content(d2.find("p").unwrap()), "café");
+    }
+}
