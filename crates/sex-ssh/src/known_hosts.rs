@@ -9,10 +9,13 @@
 //! - Fail-closed handling on key mismatch, algorithm downgrade, revoked key,
 //!   malformed entry for the queried host, and unknown host under [`StrictHostKeyMode::Strict`].
 
-use crate::keys::{base64, fingerprint, unbase64};
+use crate::keys::{base64, fingerprint, fingerprint_from_digest, unbase64_into};
 use crate::wire::Reader;
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrictHostKeyMode {
@@ -98,28 +101,161 @@ fn glob_match_ci(pattern: &[u8], text: &[u8]) -> bool {
     pi == pattern.len()
 }
 
-fn pattern_matches(pattern: &str, target: &str) -> bool {
-    let p = pattern.trim();
-    if p.is_empty() || p.starts_with('!') {
-        return false;
+/// SWAR 8-byte-at-a-time search for `needle` in `haystack`.
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0usize;
+    let len = haystack.len();
+    let mask = u64::from_ne_bytes([needle; 8]);
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes([
+            haystack[i],
+            haystack[i + 1],
+            haystack[i + 2],
+            haystack[i + 3],
+            haystack[i + 4],
+            haystack[i + 5],
+            haystack[i + 6],
+            haystack[i + 7],
+        ]);
+        let x = word ^ mask;
+        let has_zero = x.wrapping_sub(LO) & !x & HI;
+        if has_zero != 0 {
+            #[cfg(target_endian = "little")]
+            let offset = (has_zero.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let offset = (has_zero.leading_zeros() >> 3) as usize;
+            return Some(i + offset);
+        }
+        i += 8;
     }
-    glob_match_ci(p.as_bytes(), target.as_bytes())
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
-fn host_field_matches(field: &str, target: &str) -> bool {
+/// Matches a whitespace-free ASCII host-field (`host[,alias,!neg,...]`) against lowercase `target`.
+#[inline]
+fn host_field_matches_ascii(field: &[u8], target: &[u8]) -> bool {
+    let mut matched = false;
+    let mut pos = 0usize;
+    let len = field.len();
+    let t0 = target.first().copied();
+    while pos < len {
+        let end = match find_byte(&field[pos..], b',') {
+            Some(off) => pos + off,
+            None => len,
+        };
+        let tok = &field[pos..end];
+        pos = end + 1;
+        if tok.is_empty() {
+            continue;
+        }
+        let first = tok[0];
+        if first == b'!' {
+            let neg = &tok[1..];
+            if !neg.is_empty() {
+                let n0 = neg[0];
+                if n0 == b'*' || n0 == b'?' || t0.is_some_and(|tb| n0.eq_ignore_ascii_case(&tb)) {
+                    if glob_match_ci(neg, target) {
+                        return false;
+                    }
+                }
+            }
+        } else if !matched {
+            if first == b'*'
+                || first == b'?'
+                || t0.is_some_and(|tb| first.eq_ignore_ascii_case(&tb))
+            {
+                if glob_match_ci(tok, target) {
+                    matched = true;
+                }
+            }
+        }
+    }
+    matched
+}
+
+fn host_field_matches(field: &str, ascii_token: bool, target: &[u8]) -> bool {
+    if ascii_token {
+        return host_field_matches_ascii(field.as_bytes(), target);
+    }
     // Exclude negated host tokens (`!bad.example`), while supporting `*` and `?` wildcards.
     let mut matched = false;
     for tok in field.split(',') {
         let t = tok.trim();
         if let Some(neg) = t.strip_prefix('!') {
-            if glob_match_ci(neg.as_bytes(), target.as_bytes()) {
+            if glob_match_ci(neg.as_bytes(), target) {
                 return false;
             }
-        } else if pattern_matches(t, target) {
+        } else if !t.is_empty() && glob_match_ci(t.as_bytes(), target) {
             matched = true;
         }
     }
     matched
+}
+
+/// Fast SWAR ASCII token splitter for `known_hosts` lines.
+/// Returns `Some((token, is_ascii_token, rest))`.
+/// Falls back to Unicode `str::trim_start`/`split_whitespace` if any non-ASCII byte appears
+/// before the end of the token.
+#[inline]
+fn split_next_token(raw: &str) -> Option<(&str, bool, &str)> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= len {
+        return None;
+    }
+    if bytes[i] >= 0x80 {
+        let trimmed = raw.trim_start();
+        let first = trimmed.split_whitespace().next()?;
+        let rest = &trimmed[first.len()..];
+        return Some((first, false, rest));
+    }
+    let start = i;
+    // Fast 8-byte SWAR scan: advance 8 bytes at a time while all bytes are printable
+    // ASCII (> 0x20 and < 0x80), guaranteeing neither whitespace nor non-ASCII UTF-8.
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const THRESH: u64 = 0x2121_2121_2121_2121; // byte <= 0x20 triggers borrow on `word - 0x21`
+    while i + 8 <= len {
+        let word = u64::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        // Any byte >= 0x80 sets a bit in `word & HI`; any byte <= 0x20 sets the high bit
+        // of `(word.wrapping_sub(THRESH) & !word & HI)` (since `word & HI == 0` is checked).
+        let special = (word & HI) | (word.wrapping_sub(THRESH) & !word & HI);
+        if special != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < len && !bytes[i].is_ascii_whitespace() {
+        if bytes[i] >= 0x80 {
+            let trimmed = raw.trim_start();
+            let first = trimmed.split_whitespace().next()?;
+            let rest = &trimmed[first.len()..];
+            return Some((first, false, rest));
+        }
+        i += 1;
+    }
+    Some((&raw[start..i], true, &raw[i..]))
 }
 
 fn validate_blob(algorithm: &str, blob: &[u8]) -> bool {
@@ -164,111 +300,193 @@ pub fn check_host_key(
     blob: &[u8],
     mode: StrictHostKeyMode,
 ) -> HostKeyCheck {
-    let target = format_host_name(host, port);
-    let presented_fp = fingerprint(blob);
+    let trimmed_host = host.trim();
+    let target: Cow<'_, str> = if port == 22 && !trimmed_host.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed_host)
+    } else {
+        Cow::Owned(format_host_name(host, port))
+    };
 
     if !validate_blob(algorithm, blob) {
-        return HostKeyCheck::Malformed { host: target, line: 0 };
+        return HostKeyCheck::Malformed {
+            host: target.into_owned(),
+            line: 0,
+        };
     }
+
+    let target_bytes = target.as_bytes();
+    let mut presented_digest: Option<[u8; 32]> = None;
+    let mut presented_fp: Option<String> = None;
+    let mut entry_blob = Vec::new();
 
     let mut trusted = false;
     let mut first_mismatch: Option<(String, String)> = None;
     let mut malformed_line: Option<usize> = None;
 
-    for (idx, raw) in known_hosts_text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
+    let text_bytes = known_hosts_text.as_bytes();
+    let mut cursor = 0usize;
+    let mut idx = 0usize;
+    while cursor < text_bytes.len() {
+        let line_end = match find_byte(&text_bytes[cursor..], b'\n') {
+            Some(off) => cursor + off,
+            None => text_bytes.len(),
+        };
+        let raw_end = if line_end > cursor && text_bytes[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        let raw = &known_hosts_text[cursor..raw_end];
+        cursor = if line_end < text_bytes.len() {
+            line_end + 1
+        } else {
+            text_bytes.len()
+        };
+        let line_num = idx + 1;
+        idx += 1;
+
+        let Some((first, first_ascii, after_first)) = split_next_token(raw) else {
+            continue;
+        };
+        if first.starts_with('#') {
             continue;
         }
-        let mut parts = line.split_whitespace();
-        let Some(first) = parts.next() else { continue };
 
-        let (revoked, host_field) = if first == "@revoked" {
-            let Some(h) = parts.next() else { continue };
-            (true, h)
+        let (revoked, host_field, host_ascii, after_host) = if first == "@revoked" {
+            let Some((h, h_ascii, rest)) = split_next_token(after_first) else {
+                continue;
+            };
+            (true, h, h_ascii, rest)
         } else if first.starts_with('@') {
             // Other OpenSSH markers (e.g. @cert-authority) are not supported; skip if unrelated.
-            if let Some(h) = parts.next() {
-                if host_field_matches(h, &target) {
-                    malformed_line.get_or_insert(idx + 1);
+            if let Some((h, h_ascii, _)) = split_next_token(after_first) {
+                if host_field_matches(h, h_ascii, target_bytes) {
+                    malformed_line.get_or_insert(line_num);
                 }
             }
             continue;
         } else {
-            (false, first)
+            (false, first, first_ascii, after_first)
         };
 
-        if !host_field_matches(host_field, &target) {
+        if !host_field_matches(host_field, host_ascii, target_bytes) {
             continue;
         }
 
+        let mut parts = after_host.split_whitespace();
         let (Some(entry_alg), Some(entry_key)) = (parts.next(), parts.next()) else {
             if revoked {
-                return HostKeyCheck::Malformed { host: target, line: idx + 1 };
+                return HostKeyCheck::Malformed {
+                    host: target.into_owned(),
+                    line: line_num,
+                };
             }
-            malformed_line.get_or_insert(idx + 1);
+            malformed_line.get_or_insert(line_num);
             continue;
         };
 
         // Match either canonical OpenSSH base64 key blob OR legacy SexOS `SHA256:...` fingerprint.
-        let (entry_fp, key_exact) = if entry_key.starts_with("SHA256:") {
+        if entry_key.starts_with("SHA256:") {
             let norm = entry_key.trim_end_matches('=');
-            (norm.to_string(), entry_alg == algorithm && norm == presented_fp)
+            let pfp = presented_fp.get_or_insert_with(|| {
+                let d = *presented_digest.get_or_insert_with(|| Sha256::digest(blob).into());
+                fingerprint_from_digest(&d)
+            });
+            let fp_matches = norm == pfp.as_str();
+            let key_exact = entry_alg == algorithm && fp_matches;
+            if revoked {
+                if fp_matches {
+                    return HostKeyCheck::Revoked {
+                        host: target.into_owned(),
+                        fingerprint: presented_fp.unwrap(),
+                    };
+                }
+                continue;
+            }
+            if key_exact {
+                trusted = true;
+            } else if first_mismatch.is_none() {
+                first_mismatch = Some((entry_alg.to_string(), norm.to_string()));
+            }
         } else {
-            let Some(entry_blob) = unbase64(entry_key) else {
+            if unbase64_into(entry_key, &mut entry_blob).is_none()
+                || !validate_blob(entry_alg, &entry_blob)
+            {
                 if revoked {
-                    return HostKeyCheck::Malformed { host: target, line: idx + 1 };
+                    return HostKeyCheck::Malformed {
+                        host: target.into_owned(),
+                        line: line_num,
+                    };
                 }
-                malformed_line.get_or_insert(idx + 1);
-                continue;
-            };
-            if !validate_blob(entry_alg, &entry_blob) {
-                if revoked {
-                    return HostKeyCheck::Malformed { host: target, line: idx + 1 };
-                }
-                malformed_line.get_or_insert(idx + 1);
+                malformed_line.get_or_insert(line_num);
                 continue;
             }
-            let fp = fingerprint(&entry_blob);
-            (fp, entry_alg == algorithm && entry_blob == blob)
-        };
 
-        if revoked {
-            if key_exact || entry_fp == presented_fp {
-                return HostKeyCheck::Revoked { host: target, fingerprint: presented_fp };
+            let blob_matches = entry_blob.as_slice() == blob;
+            if revoked {
+                let is_revoked = if blob_matches {
+                    true
+                } else {
+                    let pd = *presented_digest.get_or_insert_with(|| Sha256::digest(blob).into());
+                    let ed: [u8; 32] = Sha256::digest(&entry_blob).into();
+                    ed == pd
+                };
+                if is_revoked {
+                    let pfp = presented_fp.unwrap_or_else(|| {
+                        let d = *presented_digest.get_or_insert_with(|| Sha256::digest(blob).into());
+                        fingerprint_from_digest(&d)
+                    });
+                    return HostKeyCheck::Revoked {
+                        host: target.into_owned(),
+                        fingerprint: pfp,
+                    };
+                }
+                continue;
             }
-            continue;
-        }
 
-        if key_exact {
-            trusted = true;
-        } else if first_mismatch.is_none() {
-            first_mismatch = Some((entry_alg.to_string(), entry_fp));
+            if entry_alg == algorithm && blob_matches {
+                trusted = true;
+            } else if first_mismatch.is_none() {
+                first_mismatch = Some((entry_alg.to_string(), fingerprint(&entry_blob)));
+            }
         }
     }
 
     // Fail closed if ANY matching line (including a malformed entry alongside a valid one) is corrupt.
     if let Some(line) = malformed_line {
-        return HostKeyCheck::Malformed { host: target, line };
+        return HostKeyCheck::Malformed {
+            host: target.into_owned(),
+            line,
+        };
     }
     if trusted {
         return HostKeyCheck::Trusted;
     }
     if let Some((expected_alg, expected_fingerprint)) = first_mismatch {
+        let pfp = presented_fp.unwrap_or_else(|| {
+            let d = *presented_digest.get_or_insert_with(|| Sha256::digest(blob).into());
+            fingerprint_from_digest(&d)
+        });
         return HostKeyCheck::Mismatch {
-            host: target,
+            host: target.into_owned(),
             expected_alg,
             expected_fingerprint,
             presented_alg: algorithm.to_string(),
-            presented_fingerprint: presented_fp,
+            presented_fingerprint: pfp,
         };
     }
     match mode {
-        StrictHostKeyMode::Strict => HostKeyCheck::Unknown {
-            host: target,
-            algorithm: algorithm.to_string(),
-            fingerprint: presented_fp,
-        },
+        StrictHostKeyMode::Strict => {
+            let pfp = presented_fp.unwrap_or_else(|| {
+                let d = *presented_digest.get_or_insert_with(|| Sha256::digest(blob).into());
+                fingerprint_from_digest(&d)
+            });
+            HostKeyCheck::Unknown {
+                host: target.into_owned(),
+                algorithm: algorithm.to_string(),
+                fingerprint: pfp,
+            }
+        }
         StrictHostKeyMode::AcceptNew => HostKeyCheck::AcceptedNew {
             entry: format_openssh_entry(host, port, algorithm, blob),
         },

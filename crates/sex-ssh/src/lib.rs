@@ -32,11 +32,149 @@ use wire::{Reader, Writer};
 
 pub const VERSION: &[u8] = b"SSH-2.0-SexOS_1.0";
 const KEX: &[&str] = &[hybrid::MLKEM, hybrid::CURVE, hybrid::CURVE_LIBSSH];
+const KEX_FIRST_LIST: &[u8] = b"mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com";
+const KEX_RENEW_LIST: &[u8] = b"mlkem768x25519-sha256,curve25519-sha256,curve25519-sha256@libssh.org";
 const HOST_KEYS: &[&str] = &["ssh-ed25519", "ecdsa-sha2-nistp256", "rsa-sha2-512", "rsa-sha2-256"];
+const HOST_KEYS_LIST: &[u8] = b"ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256";
 const CIPHERS: &[&str] = &["aes256-gcm@openssh.com", "aes128-gcm@openssh.com"];
+const CIPHERS_LIST: &[u8] = b"aes256-gcm@openssh.com,aes128-gcm@openssh.com";
 const WINDOW: u32 = 2 << 20;
 const MAX_PACKET: u32 = 32768;
 const MAX_INCOMING: usize = 256 * 1024;
+/// Hard cap on unread/incomplete buffered RX bytes (strictly larger than the maximum valid
+/// single SSH packet `4 + MAX_INCOMING + 16`, while bounding memory under slowloris or
+/// paused-handshake DoS).
+pub(crate) const MAX_RX_BUFFERED: usize = MAX_INCOMING + 4 + 16 + 64 * 1024;
+
+/// Amortized O(1) cursor-based byte queue without O(N^2) `Vec::drain` front shifts.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ByteQueue {
+    buf: Vec<u8>,
+    head: usize,
+}
+
+impl ByteQueue {
+    #[inline]
+    pub fn new() -> Self {
+        Self { buf: Vec::new(), head: 0 }
+    }
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.buf.len() - self.head
+    }
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.head == self.buf.len()
+    }
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.buf[self.head..]
+    }
+    #[inline]
+    pub fn push_slice(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else {
+            let rem = self.buf.len() - self.head;
+            if self.head >= rem && self.buf.capacity() - self.buf.len() < data.len() {
+                self.buf.copy_within(self.head.., 0);
+                self.buf.truncate(rem);
+                self.head = 0;
+            }
+        }
+        self.buf.extend_from_slice(data);
+    }
+    #[inline]
+    pub fn consume(&mut self, n: usize) {
+        debug_assert!(n <= self.len());
+        self.head += n;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+            if self.buf.capacity() > 512 * 1024 {
+                self.buf.shrink_to(64 * 1024);
+            }
+        } else if self.head >= 64 * 1024 && self.head >= (self.buf.len() - self.head) {
+            let rem = self.buf.len() - self.head;
+            self.buf.copy_within(self.head.., 0);
+            self.buf.truncate(rem);
+            self.head = 0;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameError {
+    Integrity,
+    BadPadding,
+}
+
+/// Frames and optionally seals one SSH packet directly into `out` with zero intermediate
+/// heap allocations (supports a split `header + body_part` payload).
+#[inline]
+pub(crate) fn frame_packet_into(
+    out: &mut Vec<u8>,
+    send_keys: &mut Option<Keys>,
+    rng: &mut dyn FnMut(&mut [u8]),
+    header: &[u8],
+    body_part: &[u8],
+) {
+    let payload_len = header.len() + body_part.len();
+    let keyed = send_keys.is_some();
+    let block = if keyed { 16 } else { 8 };
+    let unpadded = if keyed { 1 + payload_len } else { 5 + payload_len };
+    let mut pad = block - unpadded % block;
+    if pad < 4 {
+        pad += block;
+    }
+    let len = (1 + payload_len + pad) as u32;
+    let lb = len.to_be_bytes();
+    let tag_len = if keyed { 16 } else { 0 };
+
+    out.reserve(4 + len as usize + tag_len);
+    out.extend_from_slice(&lb);
+    let body_start = out.len();
+    out.push(pad as u8);
+    out.extend_from_slice(header);
+    out.extend_from_slice(body_part);
+    let pad_start = out.len();
+    out.resize(pad_start + pad, 0);
+    rng(&mut out[pad_start..]);
+    if let Some(k) = send_keys.as_mut() {
+        let tag = k.seal_in_place(&lb, &mut out[body_start..]);
+        out.extend_from_slice(&tag);
+    }
+}
+
+/// Decrypts (if keyed) and validates padding for one complete SSH packet frame into `scratch`,
+/// returning the payload range `1..len - pad` inside `scratch`.
+#[inline]
+pub(crate) fn decode_frame_into(
+    frame: &[u8],
+    len: usize,
+    recv_keys: &mut Option<Keys>,
+    scratch: &mut Vec<u8>,
+) -> Result<core::ops::Range<usize>, FrameError> {
+    if recv_keys.is_none() && (4 + len) % 8 != 0 {
+        return Err(FrameError::BadPadding);
+    }
+    scratch.clear();
+    scratch.extend_from_slice(&frame[4..4 + len]);
+    if let Some(k) = recv_keys.as_mut() {
+        let lb = &frame[..4];
+        let tag = &frame[4 + len..4 + len + 16];
+        k.open(lb, scratch, tag).map_err(|_| FrameError::Integrity)?;
+    }
+    let pad = scratch[0] as usize;
+    if pad < 4 || pad + 1 > len {
+        return Err(FrameError::BadPadding);
+    }
+    Ok(1..len - pad)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -95,11 +233,17 @@ enum Stage { Version, Kex, HostKey, Auth, Open, Session, Done }
 struct Keys { cipher: Cipher, iv: [u8; 12] }
 enum Cipher { A128(Aes128Gcm), A256(Aes256Gcm) }
 impl Keys {
-    fn seal(&mut self, len: &[u8; 4], body: &mut Vec<u8>) {
-        let tag = match &self.cipher { Cipher::A128(c) => c.encrypt_in_place_detached((&self.iv).into(), len, body), Cipher::A256(c) => c.encrypt_in_place_detached((&self.iv).into(), len, body) }.expect("size");
-        body.extend_from_slice(&tag);
+    #[inline]
+    fn seal_in_place(&mut self, len: &[u8; 4], body: &mut [u8]) -> [u8; 16] {
+        let tag = match &self.cipher {
+            Cipher::A128(c) => c.encrypt_in_place_detached((&self.iv).into(), len, body),
+            Cipher::A256(c) => c.encrypt_in_place_detached((&self.iv).into(), len, body),
+        }
+        .expect("size");
         self.bump();
+        tag.into()
     }
+    #[inline]
     fn open(&mut self, len: &[u8], body: &mut [u8], tag: &[u8]) -> Result<(), Error> {
         let r = match &self.cipher { Cipher::A128(c) => c.decrypt_in_place_detached((&self.iv).into(), len, body, tag.into()), Cipher::A256(c) => c.decrypt_in_place_detached((&self.iv).into(), len, body, tag.into()) };
         r.map_err(|_| Error::Integrity)?;
@@ -107,6 +251,7 @@ impl Keys {
         Ok(())
     }
     /// RFC 5647: the last 8 bytes of the nonce count packets.
+    #[inline]
     fn bump(&mut self) { let c = u64::from_be_bytes(self.iv[4..].try_into().unwrap()).wrapping_add(1); self.iv[4..].copy_from_slice(&c.to_be_bytes()); }
 }
 
@@ -115,7 +260,8 @@ struct Kex { ours: Vec<u8>, theirs: Vec<u8>, secret: Option<hybrid::ClientSecret
 pub struct Client {
     stage: Stage,
     out: Vec<u8>,
-    input: Vec<u8>,
+    input: ByteQueue,
+    rx_scratch: Vec<u8>,
     events: VecDeque<Event>,
     server_version: Vec<u8>,
     send_keys: Option<Keys>,
@@ -137,7 +283,7 @@ pub struct Client {
     our_window: u32,
     their_window: u32,
     their_max: u32,
-    held: Vec<u8>,
+    held: ByteQueue,
     eof_sent: bool,
     /// EOF asked for while input was still held for the window: sent after it.
     eof_wanted: bool,
@@ -170,9 +316,9 @@ impl Client {
     /// `rng` fills buffers with random bytes.
     pub fn new(user: &str, auth: Vec<Auth>, run: Option<Run>, rng: alloc::boxed::Box<dyn FnMut(&mut [u8])>) -> Self {
         let mut c = Self {
-            stage: Stage::Version, out: Vec::new(), input: Vec::new(), events: VecDeque::new(), server_version: Vec::new(),
+            stage: Stage::Version, out: Vec::new(), input: ByteQueue::new(), rx_scratch: Vec::new(), events: VecDeque::new(), server_version: Vec::new(),
             send_keys: None, recv_keys: None, pending_send: None, pending_recv: None, session_id: None, kex: None, strict: false, first_kex: true, received: 0,
-            user: user.into(), auth, run, rng, remote_channel: 0, our_window: WINDOW, their_window: 0, their_max: 0, held: Vec::new(), eof_sent: false, eof_wanted: false, host_key_ok: None, last_pty_size: None,
+            user: user.into(), auth, run, rng, remote_channel: 0, our_window: WINDOW, their_window: 0, their_max: 0, held: ByteQueue::new(), eof_sent: false, eof_wanted: false, host_key_ok: None, last_pty_size: None,
         };
         c.out.extend_from_slice(VERSION);
         c.out.extend_from_slice(b"\r\n");
@@ -186,11 +332,10 @@ impl Client {
     fn send_kexinit(&mut self) {
         let mut cookie = [0u8; 16];
         (self.rng)(&mut cookie);
-        let mut w = Writer::new();
-        w.byte(20).raw(&cookie);
-        let mut kex = KEX.join(",");
-        if self.first_kex { kex.push_str(",ext-info-c,kex-strict-c-v00@openssh.com"); }
-        w.string(kex.as_bytes()).string(HOST_KEYS.join(",").as_bytes()).string(CIPHERS.join(",").as_bytes()).string(CIPHERS.join(",").as_bytes())
+        let mut w = Writer::with_capacity(384);
+        let kex = if self.first_kex { KEX_FIRST_LIST } else { KEX_RENEW_LIST };
+        w.byte(20).raw(&cookie)
+            .string(kex).string(HOST_KEYS_LIST).string(CIPHERS_LIST).string(CIPHERS_LIST)
             .string(b"hmac-sha2-256").string(b"hmac-sha2-256").string(b"none").string(b"none").string(b"").string(b"").byte(0).u32(0);
         let payload = w.finish();
         self.kex = Some(Kex { ours: payload.clone(), theirs: Vec::new(), secret: None, q_c: Vec::new(), cipher: "", strict: false, host_alg: "" });
@@ -198,69 +343,129 @@ impl Client {
     }
 
     /// Frames one payload: padded and, once keys are set, sealed with AES-GCM.
+    #[inline]
     fn packet(&mut self, payload: &[u8]) {
-        let block = if self.send_keys.is_some() { 16 } else { 8 };
-        let unpadded = if self.send_keys.is_some() { 1 + payload.len() } else { 5 + payload.len() };
-        let mut pad = block - unpadded % block;
-        if pad < 4 { pad += block; }
-        let len = (1 + payload.len() + pad) as u32;
-        let mut body = Vec::with_capacity(len as usize + 16);
-        body.push(pad as u8);
-        body.extend_from_slice(payload);
-        let mut padding = alloc::vec![0u8; pad];
-        (self.rng)(&mut padding);
-        body.extend_from_slice(&padding);
-        let lb = len.to_be_bytes();
-        self.out.extend_from_slice(&lb);
-        if let Some(k) = self.send_keys.as_mut() { k.seal(&lb, &mut body); }
-        self.out.extend_from_slice(&body);
+        frame_packet_into(&mut self.out, &mut self.send_keys, &mut *self.rng, payload, &[]);
     }
 
     /// Takes bytes from the server.
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub fn receive(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
         if self.host_key_ok == Some(false) { return Err(Error::HostKeyRejected); }
-        self.input.extend_from_slice(bytes);
-        if self.stage == Stage::Version {
+        while self.stage == Stage::Version {
             // Lines before the version line are allowed (RFC 4253 section 4.2).
-            loop {
-                let Some(end) = self.input.windows(2).position(|w| w == b"\r\n").or_else(|| self.input.iter().position(|b| *b == b'\n')) else {
+            if self.input.is_empty() {
+                let scan_len = bytes.len().min(8193);
+                let Some(nl) = bytes[..scan_len].iter().position(|&b| b == b'\n') else {
+                    if bytes.len() > 8192 { return Err(Error::Protocol); }
+                    self.input.push_slice(bytes);
+                    return Ok(());
+                };
+                let line_end = if nl > 0 && bytes[nl - 1] == b'\r' { nl - 1 } else { nl };
+                let line = &bytes[..line_end];
+                bytes = &bytes[nl + 1..];
+                if line.starts_with(b"SSH-") {
+                    if !(line.starts_with(b"SSH-2.0-") || line.starts_with(b"SSH-1.99-")) { return Err(Error::Protocol); }
+                    self.server_version = line.to_vec();
+                    self.stage = Stage::Kex;
+                    break;
+                }
+            } else {
+                let room = 8193usize.saturating_sub(self.input.len());
+                let take = bytes.len().min(room);
+                self.input.push_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                let slice = self.input.as_slice();
+                let Some(nl) = slice.iter().position(|&b| b == b'\n') else {
                     if self.input.len() > 8192 { return Err(Error::Protocol); }
                     return Ok(());
                 };
-                let line: Vec<u8> = self.input[..end].to_vec();
-                let skip = if self.input.get(end) == Some(&b'\r') { end + 2 } else { end + 1 };
-                self.input.drain(..skip);
-                if line.starts_with(b"SSH-") {
+                let line_end = if nl > 0 && slice[nl - 1] == b'\r' { nl - 1 } else { nl };
+                let is_ssh = slice[..line_end].starts_with(b"SSH-");
+                if is_ssh {
+                    let line = slice[..line_end].to_vec();
+                    self.input.consume(nl + 1);
                     if !(line.starts_with(b"SSH-2.0-") || line.starts_with(b"SSH-1.99-")) { return Err(Error::Protocol); }
                     self.server_version = line;
                     self.stage = Stage::Kex;
                     break;
                 }
+                self.input.consume(nl + 1);
             }
         }
-        while let Some(payload) = self.next_packet()? {
-            self.handle(&payload)?;
-            if self.stage == Stage::HostKey && self.host_key_ok.is_none() { break; }
-        }
-        Ok(())
-    }
 
-    fn next_packet(&mut self) -> Result<Option<Vec<u8>>, Error> {
-        if self.stage == Stage::HostKey && self.host_key_ok.is_none() { return Ok(None); }
-        if self.input.len() < 4 { return Ok(None); }
-        let len = u32::from_be_bytes(self.input[..4].try_into().unwrap()) as usize;
-        if !(5..=MAX_INCOMING).contains(&len) { return Err(Error::Protocol); }
-        let tag = if self.recv_keys.is_some() { 16 } else { 0 };
-        if self.input.len() < 4 + len + tag { return Ok(None); }
-        let mut body = self.input[4..4 + len].to_vec();
-        if let Some(k) = self.recv_keys.as_mut() {
-            let (lb, t) = (self.input[..4].to_vec(), self.input[4 + len..4 + len + 16].to_vec());
-            k.open(&lb, &mut body, &t)?;
-        } else if (4 + len) % 8 != 0 { return Err(Error::Protocol); }
-        self.input.drain(..4 + len + tag);
-        let pad = body[0] as usize;
-        if pad < 4 || pad + 1 > body.len() { return Err(Error::Protocol); }
-        Ok(Some(body[1..body.len() - pad].to_vec()))
+        let mut scratch = core::mem::take(&mut self.rx_scratch);
+        let res = (|| -> Result<(), Error> {
+            loop {
+                if self.stage == Stage::HostKey && self.host_key_ok.is_none() {
+                    if !bytes.is_empty() {
+                        if self.input.len().saturating_add(bytes.len()) > MAX_RX_BUFFERED {
+                            return Err(Error::Protocol);
+                        }
+                        self.input.push_slice(bytes);
+                    }
+                    return Ok(());
+                }
+
+                if !self.input.is_empty() {
+                    if self.input.len() < 4 {
+                        let need = (4 - self.input.len()).min(bytes.len());
+                        self.input.push_slice(&bytes[..need]);
+                        bytes = &bytes[need..];
+                        if self.input.len() < 4 { return Ok(()); }
+                    }
+                    let slice = self.input.as_slice();
+                    let len = u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+                    if !(5..=MAX_INCOMING).contains(&len) { return Err(Error::Protocol); }
+                    let tag = if self.recv_keys.is_some() { 16 } else { 0 };
+                    let frame_len = 4 + len + tag;
+                    if self.input.len() < frame_len {
+                        let need = (frame_len - self.input.len()).min(bytes.len());
+                        if self.input.len().saturating_add(need) > MAX_RX_BUFFERED {
+                            return Err(Error::Protocol);
+                        }
+                        self.input.push_slice(&bytes[..need]);
+                        bytes = &bytes[need..];
+                        if self.input.len() < frame_len { return Ok(()); }
+                    }
+                    let frame = &self.input.as_slice()[..frame_len];
+                    let range = decode_frame_into(frame, len, &mut self.recv_keys, &mut scratch)
+                        .map_err(|e| match e {
+                            FrameError::Integrity => Error::Integrity,
+                            FrameError::BadPadding => Error::Protocol,
+                        })?;
+                    self.input.consume(frame_len);
+                    self.handle(&scratch[range])?;
+                    continue;
+                }
+
+                // Zero-copy direct-slice fast path when `self.input` is empty.
+                if bytes.len() < 4 {
+                    if !bytes.is_empty() { self.input.push_slice(bytes); }
+                    return Ok(());
+                }
+                let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+                if !(5..=MAX_INCOMING).contains(&len) { return Err(Error::Protocol); }
+                let tag = if self.recv_keys.is_some() { 16 } else { 0 };
+                let frame_len = 4 + len + tag;
+                if bytes.len() < frame_len {
+                    self.input.push_slice(bytes);
+                    return Ok(());
+                }
+                let frame = &bytes[..frame_len];
+                bytes = &bytes[frame_len..];
+                let range = decode_frame_into(frame, len, &mut self.recv_keys, &mut scratch)
+                    .map_err(|e| match e {
+                        FrameError::Integrity => Error::Integrity,
+                        FrameError::BadPadding => Error::Protocol,
+                    })?;
+                self.handle(&scratch[range])?;
+            }
+        })();
+        if scratch.capacity() > 64 * 1024 {
+            scratch.shrink_to(64 * 1024);
+        }
+        self.rx_scratch = scratch;
+        res
     }
 
     fn handle(&mut self, p: &[u8]) -> Result<(), Error> {
@@ -319,10 +524,11 @@ impl Client {
                 let data = r.string()?.to_vec();
                 self.our_window = self.our_window.saturating_sub(data.len() as u32);
                 if self.our_window < WINDOW / 2 {
-                    let mut w = Writer::new();
-                    w.byte(93).u32(self.remote_channel).u32(WINDOW - self.our_window);
-                    let m = w.finish();
-                    self.packet(&m);
+                    let mut buf = [0u8; 9];
+                    buf[0] = 93;
+                    buf[1..5].copy_from_slice(&self.remote_channel.to_be_bytes());
+                    buf[5..9].copy_from_slice(&(WINDOW - self.our_window).to_be_bytes());
+                    self.packet(&buf);
                     self.our_window = WINDOW;
                 }
                 self.events.push_back(Event::Data { bytes: data, stderr });
@@ -330,27 +536,29 @@ impl Client {
             96 => {}
             97 => {
                 if self.stage != Stage::Done {
-                    let mut w = Writer::new();
-                    w.byte(97).u32(self.remote_channel);
-                    let m = w.finish();
-                    self.packet(&m);
+                    let mut buf = [0u8; 5];
+                    buf[0] = 97;
+                    buf[1..5].copy_from_slice(&self.remote_channel.to_be_bytes());
+                    self.packet(&buf);
                 }
                 self.stage = Stage::Done;
                 self.events.push_back(Event::Closed);
             }
             98 => {
                 let _ = r.u32()?;
-                let name = r.string()?.to_vec();
+                let name = r.string()?;
                 let want = r.bool()?;
                 if name == b"exit-status" { let s = r.u32()?; self.events.push_back(Event::ExitStatus(s)); }
-                if want { let mut w = Writer::new(); w.byte(100).u32(self.remote_channel); let m = w.finish(); self.packet(&m); }
+                if want {
+                    let mut buf = [0u8; 5];
+                    buf[0] = 100;
+                    buf[1..5].copy_from_slice(&self.remote_channel.to_be_bytes());
+                    self.packet(&buf);
+                }
             }
             99 | 100 | 81 | 82 => {}
             _ => {
-                let mut w = Writer::new();
-                w.byte(3).u32(0);
-                let m = w.finish();
-                self.packet(&m);
+                self.packet(&[3, 0, 0, 0, 0]);
             }
         }
         Ok(())
@@ -404,19 +612,19 @@ impl Client {
         let h = hash(&[&hw.finish()]);
         keys::verify_host(k.host_alg, &host, &sig, &h)?;
         let session_id = *self.session_id.get_or_insert(h);
-        let derive = |x: u8, n: usize| -> Vec<u8> {
-            let mut v = hash(&[&kbytes, &h, &[x], &session_id]).to_vec();
-            while v.len() < n { let more = hash(&[&kbytes, &h, &v]); v.extend_from_slice(&more); }
-            v.truncate(n);
-            v
+        let aes256 = k.cipher.starts_with("aes256");
+        let make = |iv_letter: u8, key_letter: u8| Keys {
+            cipher: if aes256 {
+                let key = hybrid::derive_fixed::<32>(&kbytes, &h, &session_id, key_letter);
+                Cipher::A256(Aes256Gcm::new_from_slice(&key).unwrap())
+            } else {
+                let key = hybrid::derive_fixed::<16>(&kbytes, &h, &session_id, key_letter);
+                Cipher::A128(Aes128Gcm::new_from_slice(&key).unwrap())
+            },
+            iv: hybrid::derive_fixed::<12>(&kbytes, &h, &session_id, iv_letter),
         };
-        let n = if k.cipher.starts_with("aes256") { 32 } else { 16 };
-        let make = |iv: Vec<u8>, key: Vec<u8>| Keys {
-            cipher: if n == 32 { Cipher::A256(Aes256Gcm::new_from_slice(&key).unwrap()) } else { Cipher::A128(Aes128Gcm::new_from_slice(&key).unwrap()) },
-            iv: iv.try_into().unwrap(),
-        };
-        self.pending_send = Some(make(derive(b'A', 12), derive(b'C', n)));
-        self.pending_recv = Some(make(derive(b'B', 12), derive(b'D', n)));
+        self.pending_send = Some(make(b'A', b'C'));
+        self.pending_recv = Some(make(b'B', b'D'));
         self.packet(&[21]);
         self.send_keys = self.pending_send.take();
         if self.first_kex {
@@ -501,17 +709,47 @@ impl Client {
     pub fn run(&mut self, run: Run) { if self.stage == Stage::Session { self.start(run); } else { self.run = Some(run); } }
 
     /// Input for the command or shell (keystrokes). Held while the server's window is full.
-    pub fn send(&mut self, bytes: &[u8]) { self.held.extend_from_slice(bytes); self.flush_held(); }
+    pub fn send(&mut self, mut bytes: &[u8]) {
+        if self.stage == Stage::Session && self.held.is_empty() && self.their_window > 0 && !bytes.is_empty() {
+            let max_chunk = self.their_max as usize - 64;
+            while !bytes.is_empty() && self.their_window > 0 {
+                let n = bytes.len().min(self.their_window as usize).min(max_chunk);
+                let mut hdr = [0u8; 9];
+                hdr[0] = 94;
+                hdr[1..5].copy_from_slice(&self.remote_channel.to_be_bytes());
+                hdr[5..9].copy_from_slice(&(n as u32).to_be_bytes());
+                frame_packet_into(&mut self.out, &mut self.send_keys, &mut *self.rng, &hdr, &bytes[..n]);
+                self.their_window -= n as u32;
+                bytes = &bytes[n..];
+            }
+            if !bytes.is_empty() {
+                self.held.push_slice(bytes);
+            }
+            return;
+        }
+        self.held.push_slice(bytes);
+        self.flush_held();
+    }
 
     fn flush_held(&mut self) {
-        while self.stage == Stage::Session && !self.held.is_empty() && self.their_window > 0 {
-            let n = self.held.len().min(self.their_window as usize).min(self.their_max as usize - 64);
-            let chunk: Vec<u8> = self.held.drain(..n).collect();
-            self.their_window -= n as u32;
-            let mut w = Writer::new();
-            w.byte(94).u32(self.remote_channel).string(&chunk);
-            let m = w.finish();
-            self.packet(&m);
+        if self.stage == Stage::Session && !self.held.is_empty() && self.their_window > 0 {
+            let max_chunk = self.their_max as usize - 64;
+            while !self.held.is_empty() && self.their_window > 0 {
+                let n = self.held.len().min(self.their_window as usize).min(max_chunk);
+                let mut hdr = [0u8; 9];
+                hdr[0] = 94;
+                hdr[1..5].copy_from_slice(&self.remote_channel.to_be_bytes());
+                hdr[5..9].copy_from_slice(&(n as u32).to_be_bytes());
+                frame_packet_into(
+                    &mut self.out,
+                    &mut self.send_keys,
+                    &mut *self.rng,
+                    &hdr,
+                    &self.held.as_slice()[..n],
+                );
+                self.held.consume(n);
+                self.their_window -= n as u32;
+            }
         }
         if self.eof_wanted && self.held.is_empty() { self.eof(); }
     }
@@ -528,7 +766,7 @@ impl Client {
             return;
         }
         self.last_pty_size = Some((cols, rows));
-        let mut w = Writer::new();
+        let mut w = Writer::with_capacity(40);
         w.byte(98).u32(self.remote_channel).string(b"window-change").byte(0).u32(cols).u32(rows).u32(0).u32(0);
         let m = w.finish();
         self.packet(&m);
@@ -537,7 +775,13 @@ impl Client {
     pub fn eof(&mut self) {
         self.eof_wanted = true;
         // Input still waiting for the server's window goes first, or it would be cut off.
-        if self.held.is_empty() && !self.eof_sent && self.stage == Stage::Session { self.eof_sent = true; let mut w = Writer::new(); w.byte(96).u32(self.remote_channel); let m = w.finish(); self.packet(&m); }
+        if self.held.is_empty() && !self.eof_sent && self.stage == Stage::Session {
+            self.eof_sent = true;
+            let mut buf = [0u8; 5];
+            buf[0] = 96;
+            buf[1..5].copy_from_slice(&self.remote_channel.to_be_bytes());
+            self.packet(&buf);
+        }
     }
     pub fn closed(&self) -> bool { self.stage == Stage::Done }
 }
