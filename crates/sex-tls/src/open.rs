@@ -27,45 +27,63 @@ const QUEUE: usize = 128 * 1024;
 /// Minimum consumed prefix before `CursorBuf` compacts remaining bytes down to index 0.
 const COMPACT_THRESHOLD: usize = 4096;
 
-/// Zero-copy head-offset cursor buffer replacing O(N) `Vec::drain(..n)` on hot TLS queues.
-/// Resets in O(1) via `clear()` when fully drained (`head == buf.len()`) and compacts only
-/// when `head >= buf.len() / 2 && head >= COMPACT_THRESHOLD` (or before capacity growth).
+/// Zero-copy head-offset cursor buffer with initialized high-water mark, replacing
+/// O(N) `Vec::drain(..n)` and per-record `Vec::resize(..., 0)` zero-fills on hot TLS queues.
+/// Invariant: `0 <= head <= tail <= buf.len()`.
+/// Resets in O(1) when fully drained (`head == tail`) without discarding initialized backing,
+/// and compacts only when `head >= tail / 2 && head >= COMPACT_THRESHOLD` (or before growth).
 #[derive(Default, Debug)]
 pub struct CursorBuf {
     buf: Vec<u8>,
     head: usize,
+    tail: usize,
 }
 impl CursorBuf {
-    pub const fn new() -> Self { Self { buf: Vec::new(), head: 0 } }
+    pub const fn new() -> Self { Self { buf: Vec::new(), head: 0, tail: 0 } }
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), alloc::collections::TryReserveError> {
-        self.buf.try_reserve_exact(additional)
+        let need = self.tail.saturating_add(additional).saturating_sub(self.buf.len());
+        self.buf.try_reserve_exact(need)
     }
-    pub fn len(&self) -> usize { self.buf.len() - self.head }
-    pub fn is_empty(&self) -> bool { self.head == self.buf.len() }
-    pub fn as_slice(&self) -> &[u8] { &self.buf[self.head..] }
-    pub fn as_mut_slice(&mut self) -> &mut [u8] { &mut self.buf[self.head..] }
+    #[inline]
+    pub fn len(&self) -> usize { self.tail - self.head }
+    #[inline]
+    pub fn is_empty(&self) -> bool { self.head == self.tail }
+    #[inline]
+    pub fn clear(&mut self) { self.head = 0; self.tail = 0; }
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] { &self.buf[self.head..self.tail] }
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] { &mut self.buf[self.head..self.tail] }
     pub fn extend_from_slice(&mut self, data: &[u8]) {
         if data.is_empty() { return; }
-        if self.head > 0 && self.buf.len() + data.len() > self.buf.capacity() {
+        if self.head > 0 && self.tail + data.len() > self.buf.capacity() {
             self.compact();
         }
-        self.buf.extend_from_slice(data);
+        let end = self.tail + data.len();
+        if end <= self.buf.len() {
+            self.buf[self.tail..end].copy_from_slice(data);
+            self.tail = end;
+        } else {
+            self.buf.truncate(self.tail);
+            self.buf.extend_from_slice(data);
+            self.tail = self.buf.len();
+        }
     }
     pub fn consume(&mut self, n: usize) {
         self.advance_lazy(n);
         self.maybe_compact();
     }
-    fn advance_lazy(&mut self, n: usize) {
+    pub(crate) fn advance_lazy(&mut self, n: usize) {
         let take = n.min(self.len());
         if take == 0 { return; }
         self.head += take;
-        if self.head == self.buf.len() {
-            self.buf.clear();
+        if self.head == self.tail {
             self.head = 0;
+            self.tail = 0;
         }
     }
-    fn maybe_compact(&mut self) {
-        if self.head >= self.buf.len() / 2 && self.head >= COMPACT_THRESHOLD {
+    pub(crate) fn maybe_compact(&mut self) {
+        if self.head >= self.tail / 2 && self.head >= COMPACT_THRESHOLD {
             self.compact();
         }
     }
@@ -79,25 +97,35 @@ impl CursorBuf {
     }
     fn compact(&mut self) {
         if self.head == 0 { return; }
-        let rem = self.buf.len() - self.head;
-        if rem == 0 {
-            self.buf.clear();
-        } else {
-            self.buf.copy_within(self.head.., 0);
-            self.buf.truncate(rem);
+        let rem = self.tail - self.head;
+        if rem > 0 {
+            self.buf.copy_within(self.head..self.tail, 0);
         }
         self.head = 0;
+        self.tail = rem;
     }
     fn prepare_tail(&mut self, extra: usize) -> (usize, &mut [u8]) {
-        if self.head > 0 && self.buf.len() + extra > self.buf.capacity() {
+        if self.head > 0
+            && self.tail + extra > self.buf.len()
+            && (self.tail - self.head) + extra <= self.buf.capacity()
+        {
             self.compact();
         }
-        let at = self.buf.len();
-        self.buf.resize(at + extra, 0);
-        (at, &mut self.buf[at..])
+        let at = self.tail;
+        let end = at + extra;
+        if end > self.buf.len() {
+            self.buf.resize(end, 0);
+        }
+        (at, &mut self.buf[at..end])
     }
+    #[inline]
     fn commit_tail(&mut self, raw_start: usize, written: usize) {
-        self.buf.truncate(raw_start + written);
+        self.tail = raw_start + written;
+    }
+    fn scrub(&mut self) {
+        crate::erase(&mut self.buf);
+        self.head = 0;
+        self.tail = 0;
     }
 }
 /// Encrypted bytes from the site: room for four maximum-size TLS 1.3 records
@@ -197,14 +225,30 @@ fn roots() -> &'static [rustls_pki_types::TrustAnchor<'static>] {
     webpki_roots::TLS_SERVER_ROOTS
 }
 #[cfg(not(test))]
+const HEX_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        t[b'0' as usize + i] = i as u8;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 6 {
+        t[b'a' as usize + j] = (10 + j) as u8;
+        t[b'A' as usize + j] = (10 + j) as u8;
+        j += 1;
+    }
+    t
+};
+
+#[cfg(not(test))]
 fn with_gate_root(hex: &str) -> &'static [rustls_pki_types::TrustAnchor<'static>] {
     use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
     static ROOTS: AtomicPtr<rustls_pki_types::TrustAnchor<'static>> = AtomicPtr::new(core::ptr::null_mut());
     static LEN: AtomicUsize = AtomicUsize::new(0);
     let made = ROOTS.load(Ordering::Acquire);
     if !made.is_null() { return unsafe { core::slice::from_raw_parts(made, LEN.load(Ordering::Acquire)) }; }
-    let digit = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
-    let der: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|p| digit(p[0]) << 4 | digit(p[1])).collect();
+    let der: Vec<u8> = hex.as_bytes().chunks_exact(2).map(|p| (HEX_LUT[p[0] as usize] << 4) | HEX_LUT[p[1] as usize]).collect();
     let der: &'static rustls_pki_types::CertificateDer<'static> = alloc::boxed::Box::leak(alloc::boxed::Box::new(rustls_pki_types::CertificateDer::from(alloc::boxed::Box::leak(der.into_boxed_slice()) as &'static [u8])));
     let mut all = webpki_roots::TLS_SERVER_ROOTS.to_vec();
     if let Ok(anchor) = webpki::anchor_from_trusted_cert(der) { all.push(anchor); }
@@ -216,8 +260,6 @@ fn with_gate_root(hex: &str) -> &'static [rustls_pki_types::TrustAnchor<'static>
 /// Host tests check a peer against a root of their own; the program never can.
 #[cfg(test)]
 static TEST_ROOTS: std::sync::Mutex<Vec<rustls_pki_types::TrustAnchor<'static>>> = std::sync::Mutex::new(Vec::new());
-#[cfg(test)]
-fn roots() -> &'static [rustls_pki_types::TrustAnchor<'static>] { std::boxed::Box::leak(TEST_ROOTS.lock().unwrap().clone().into_boxed_slice()) }
 
 pub(super) fn verify_quic_server_cert(
     host: &str,
@@ -232,6 +274,7 @@ pub(super) fn verify_quic_server_cert(
         .map(|d| rustls_pki_types::CertificateDer::from(*d))
         .collect();
     let now = UnixTime::since_unix_epoch(core::time::Duration::from_secs(seconds as u64));
+    #[cfg(not(test))]
     end.verify_for_usage(
         ALGORITHMS,
         roots(),
@@ -242,6 +285,20 @@ pub(super) fn verify_quic_server_cert(
         None,
     )
     .map_err(|_| "certificate chain verification failed")?;
+    #[cfg(test)]
+    {
+        let guard = TEST_ROOTS.lock().unwrap();
+        end.verify_for_usage(
+            ALGORITHMS,
+            &guard,
+            &intermediates,
+            now,
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map_err(|_| "certificate chain verification failed")?;
+    }
     let sni = ServerName::try_from(host).map_err(|_| "invalid server name")?;
     end.verify_is_valid_for_subject_name(&sni)
         .map_err(|_| "certificate hostname mismatch")?;
@@ -523,12 +580,51 @@ impl ClientCache {
     }
 }
 
+struct SharedTlsBase {
+    #[cfg(test)]
+    root_count: usize,
+    base: Option<(Arc<rustls::crypto::CryptoProvider>, Arc<WebPkiServerVerifier>)>,
+}
+
+static SHARED_BASE: SpinLock<SharedTlsBase> = SpinLock::new(SharedTlsBase {
+    #[cfg(test)]
+    root_count: 0,
+    base: None,
+});
+
+fn shared_provider_and_verifier() -> Result<(Arc<rustls::crypto::CryptoProvider>, Arc<WebPkiServerVerifier>), rustls::Error> {
+    #[cfg(test)]
+    let cur_roots = TEST_ROOTS.lock().unwrap().len();
+    SHARED_BASE.with(|state| {
+        #[cfg(test)]
+        let valid = state.base.is_some() && state.root_count == cur_roots;
+        #[cfg(not(test))]
+        let valid = state.base.is_some();
+        if valid {
+            let (p, v) = state.base.as_ref().unwrap();
+            return Ok((p.clone(), v.clone()));
+        }
+        let provider = Arc::new(provider::provider(SUPPORTED));
+        let mut roots_store = RootCertStore::empty();
+        #[cfg(not(test))]
+        roots_store.extend(roots().iter().cloned());
+        #[cfg(test)]
+        {
+            let guard = TEST_ROOTS.lock().unwrap();
+            roots_store.extend(guard.iter().cloned());
+        }
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots_store), provider.clone())
+            .build()
+            .map_err(|_| rustls::Error::General("no roots".into()))?;
+        #[cfg(test)]
+        { state.root_count = cur_roots; }
+        state.base = Some((provider.clone(), verifier.clone()));
+        Ok((provider, verifier))
+    })
+}
+
 fn build_config(clock: Arc<core::sync::atomic::AtomicU32>, store: Arc<ResumptionStore>, alpn: &[&[u8]], profile: TlsVersionProfile) -> Result<ClientConfig, rustls::Error> {
-    let provider = Arc::new(provider::provider(SUPPORTED));
-    let mut roots_store = RootCertStore::empty();
-    roots_store.extend(roots().iter().cloned());
-    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots_store), provider.clone()).build()
-        .map_err(|_| rustls::Error::General("no roots".into()))?;
+    let (provider, verifier) = shared_provider_and_verifier()?;
     let versions: &[&rustls::SupportedProtocolVersion] = match profile {
         TlsVersionProfile::Auto => &[&rustls::version::TLS13, &rustls::version::TLS12],
         TlsVersionProfile::Tls12Only => &[&rustls::version::TLS12],
@@ -570,6 +666,13 @@ pub struct Session {
     negotiated_alpn: Option<Vec<u8>>,
     profile: TlsVersionProfile,
     reached_ready: bool,
+    handshake_meta_captured: bool,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.plain_in.scrub();
+        self.plain_out.scrub();
+    }
 }
 impl Session {
     /// Starts the handshake with `host`. The kernel-seeded `seed` is mixed into the
@@ -610,7 +713,7 @@ impl Session {
         let name = ServerName::try_from(host).map_err(|_| crate::Error::Policy)?.to_owned();
         let config = cache.config_for_profile(seconds, alpn, profile).map_err(|_| crate::Error::Policy)?;
         let conn = UnbufferedClientConnection::new(config, name).map_err(|_| crate::Error::Policy)?;
-        let mut session = Self { conn: Some(conn), wire_in: CursorBuf::new(), wire_out: CursorBuf::new(), plain_out: CursorBuf::new(), plain_in: CursorBuf::new(), peer_closed: false, stage: Stage::Handshake, resumed: false, negotiated_alpn: None, profile, reached_ready: false };
+        let mut session = Self { conn: Some(conn), wire_in: CursorBuf::new(), wire_out: CursorBuf::new(), plain_out: CursorBuf::new(), plain_in: CursorBuf::new(), peer_closed: false, stage: Stage::Handshake, resumed: false, negotiated_alpn: None, profile, reached_ready: false, handshake_meta_captured: false };
         session.wire_in.try_reserve_exact(WIRE_IN).map_err(|_| crate::Error::Memory)?;
         Ok(session)
     }
@@ -632,7 +735,8 @@ impl Session {
                     break;
                 }
                 Ok(ConnectionState::ReadTraffic(mut traffic)) => {
-                    while let Some(record) = traffic.next_record() {
+                    while self.plain_in.len() < QUEUE {
+                        let Some(record) = traffic.next_record() else { break };
                         match record {
                             Ok(record) => { discard += record.discard; self.plain_in.extend_from_slice(record.payload); }
                             Err(error) => { let f = Failure::from_rustls(&error); drop(traffic); self.fail(Some(f)); self.wire_in.maybe_compact(); return self.stage; }
@@ -665,15 +769,20 @@ impl Session {
                     self.stage = Stage::Ready;
                     self.reached_ready = true;
                     more = false;
-                    // Plaintext goes out in records of up to 16 KiB while there's room.
-                    if !self.plain_out.is_empty() && self.wire_out.len() < QUEUE {
+                    // Batch-encrypt queued plaintext in records of up to 16 KiB while there's room.
+                    let mut wrote_any = false;
+                    while !self.plain_out.is_empty() && self.wire_out.len() < QUEUE {
                         let take = self.plain_out.len().min(16384);
                         let (at, dst) = self.wire_out.prepare_tail(take + 64);
                         match write.encrypt(&self.plain_out.as_slice()[..take], dst) {
-                            Ok(n) => { self.wire_out.commit_tail(at, n); self.plain_out.consume(take); more = true; }
-                            Err(_) => { self.wire_out.commit_tail(at, 0); drop(write); self.fail(Some(Failure::Application)); self.wire_in.maybe_compact(); return self.stage; }
+                            Ok(n) => { self.wire_out.commit_tail(at, n); self.plain_out.advance_lazy(take); wrote_any = true; }
+                            Err(_) => { self.wire_out.commit_tail(at, 0); drop(write); self.plain_out.maybe_compact(); self.fail(Some(Failure::Application)); self.wire_in.maybe_compact(); return self.stage; }
                         }
-                    } else if self.peer_closed && discard == 0 && !rx_paused {
+                    }
+                    if wrote_any {
+                        self.plain_out.maybe_compact();
+                    }
+                    if self.plain_out.is_empty() && self.peer_closed && discard == 0 && !rx_paused {
                         // The site closed and no complete record could be decoded; any
                         // partial record left behind is cut short.
                         drop(write);
@@ -686,10 +795,15 @@ impl Session {
                 Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => { more = false; self.conn = None; self.stage = Stage::Finished; }
                 Ok(_) => { more = false; }
             }
-            if let Some(conn) = self.conn.as_ref() {
-                if matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed)) { self.resumed = true; }
-                if self.negotiated_alpn.is_none() {
-                    if let Some(proto) = conn.alpn_protocol() { self.negotiated_alpn = Some(proto.to_vec()); }
+            if !self.handshake_meta_captured {
+                if let Some(conn) = self.conn.as_ref() {
+                    if matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed)) { self.resumed = true; }
+                    if self.negotiated_alpn.is_none() {
+                        if let Some(proto) = conn.alpn_protocol() { self.negotiated_alpn = Some(proto.to_vec()); }
+                    }
+                    if self.reached_ready {
+                        self.handshake_meta_captured = true;
+                    }
                 }
             }
             self.wire_in.advance_lazy(discard);
