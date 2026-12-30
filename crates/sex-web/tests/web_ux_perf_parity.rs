@@ -720,6 +720,45 @@ impl Host for FixedHost {
     }
 }
 
+/// Non-additive host mirroring `sex_web::Fonts::text_width` (`(pen - bold + 255) / 256`
+/// with fractional 1/256-px advances, cross-pair kerning, and synthetic bold adjustment).
+struct SubpixelKernBoldHost;
+
+impl Host for SubpixelKernBoldHost {
+    fn text_width(&self, text: &str, font: FontKey) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let bold = if font.bold { font.size * 256 / 24 } else { 0 };
+        let mut pen = 0i32;
+        let mut prev: Option<char> = None;
+        let mut any = false;
+        for ch in text.chars() {
+            any = true;
+            // Fractional 1/256-px kerning across adjacent glyph boundaries.
+            if let Some(p) = prev {
+                if (p == 'f' && ch == 'o') || (p == 'o' && ch == ' ') || (p == ' ' && ch == 'f') {
+                    pen -= 48;
+                }
+            }
+            let raw = match ch {
+                ' ' => font.size * 90,
+                'i' | 'l' => font.size * 77,
+                'W' | 'M' => font.size * 213,
+                _ => font.size * 149 + ((ch as i32) & 0x1F) * 3,
+            };
+            pen += raw + bold;
+            prev = Some(ch);
+        }
+        let tail_bold = if font.bold && any { bold } else { 0 };
+        (pen - tail_bold + 255) / 256
+    }
+
+    fn metrics(&self, font: FontKey) -> (i32, i32) {
+        (font.size * 4 / 5, font.size / 5)
+    }
+}
+
 fn ref_find_search(page: &Page, host: &dyn Host, query: &str) -> Vec<FindMatch> {
     if query.is_empty() {
         return Vec::new();
@@ -1069,6 +1108,50 @@ fn find_in_page_exact_parity_ascii_swar_and_unicode() {
         let want = ref_find_search(&page, &host, q);
         assert_eq!(count, want.len(), "count mismatch for query={q:?}");
         assert_eq!(state.matches(), want.as_slice(), "matches mismatch for query={q:?}");
+    }
+
+    // Non-additive `Fonts::text_width`-formula parity guard (fractional 1/256-px advances,
+    // cross-boundary kerning, and synthetic bold): must stay 0-px exact across repeated matches.
+    let subpixel_host = SubpixelKernBoldHost;
+    for bold in [false, true] {
+        let f = FontKey {
+            size: 24,
+            bold,
+            italic: false,
+            mono: false,
+            face: 0,
+        };
+        let repeated = "foo bar ".repeat(12);
+        let non_add_page = blank_page(vec![
+            Item::Text {
+                x: 20,
+                baseline: 40,
+                font: f,
+                color: 0xFF00_0000,
+                text: repeated,
+                underline: false,
+                strike: false,
+            },
+            Item::Text {
+                x: 20,
+                baseline: 72,
+                font: f,
+                color: 0xFF00_0000,
+                text: String::from("FOO bar foo BAR Café foo — FOO!"),
+                underline: false,
+                strike: false,
+            },
+        ]);
+        for q in ["foo", "bar", "o ", "café"] {
+            let count = state.search(&non_add_page, &subpixel_host, q);
+            let want = ref_find_search(&non_add_page, &subpixel_host, q);
+            assert_eq!(count, want.len(), "subpixel count mismatch bold={bold} q={q:?}");
+            assert_eq!(
+                state.matches(),
+                want.as_slice(),
+                "subpixel 0-px parity mismatch bold={bold} q={q:?}"
+            );
+        }
     }
 }
 

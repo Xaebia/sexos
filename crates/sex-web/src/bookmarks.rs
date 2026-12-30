@@ -1605,6 +1605,7 @@ impl OmniboxIndex {
                 .cmp(&a.score)
                 .then_with(|| b.frecency.cmp(&a.frecency))
                 .then_with(|| candidates[a.idx as usize].url.cmp(candidates[b.idx as usize].url))
+                .then_with(|| a.idx.cmp(&b.idx))
         };
 
         if scored.len() > limit {

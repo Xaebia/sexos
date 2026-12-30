@@ -161,8 +161,6 @@ impl FindState {
 
             let mut found_any = false;
             let (mut ascent, mut descent) = (0, 0);
-            let mut prev_byte = 0usize;
-            let mut prev_x_offset = 0i32;
 
             let mut push_match = |byte_start: usize, byte_end: usize, matches: &mut Vec<FindMatch>| {
                 if !found_any {
@@ -179,10 +177,13 @@ impl FindState {
                     }
                     found_any = true;
                 }
-                if byte_start > prev_byte {
-                    prev_x_offset += host.text_width(&text[prev_byte..byte_start], *font);
-                }
-                let prefix_w = prev_x_offset;
+                // Measure the exact full prefix so non-additive `Host` implementations
+                // (fractional 1/256-px advances, kerning, synthetic bold) stay 0-px exact.
+                let prefix_w = if byte_start == 0 {
+                    0
+                } else {
+                    host.text_width(&text[..byte_start], *font)
+                };
                 let match_slice = &text[byte_start..byte_end];
                 let match_bytes = match_slice.as_bytes();
                 let match_raw_w = if cached_match_len != 0
@@ -199,8 +200,6 @@ impl FindState {
                     }
                     w
                 };
-                prev_x_offset += match_raw_w;
-                prev_byte = byte_end;
 
                 let match_w = match_raw_w.max(1);
                 let mx = *x + prefix_w;
