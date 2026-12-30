@@ -22,6 +22,7 @@ use super::TaskId;
 
 const POOL: usize = 128;
 const fn wait_tag(kind: u16, entry: usize) -> u16 { kind * POOL as u16 + entry as u16 + 1 }
+const REPLY_WAIT: u16 = wait_tag(3, 0);
 static ENDPOINTS: [Endpoint; POOL] = [const { Endpoint::new() }; POOL];
 static NOTIFICATIONS: [Notification; POOL] = [const { Notification::new() }; POOL];
 /// Object id + 1 using each pool entry (0: free), indexed by `ep as usize` (0: notify, 1: endpoint).
@@ -41,7 +42,7 @@ pub struct TaskIpc {
     /// It slept in a wait: `deliver` writes `result` into its frame.
     parked: AtomicBool,
     /// Tracked wait-queue membership (0: none, 1..=POOL: ep recv, +POOL: ep send,
-    /// +2*POOL: notify). Fits in the padding before `outbox` (zero Task growth).
+    /// +2*POOL: notify, REPLY_WAIT: reply cap held). Fits in padding (zero Task growth).
     blocked_on: AtomicU16,
     /// Its own message while it is queued on an endpoint: info, payload.
     outbox: [AtomicU64; 4],
@@ -95,12 +96,12 @@ fn arm_wait(me: TaskId, tag: u16) -> bool {
 /// self-detaching if teardown or close raced in between.
 unsafe fn park_or_abort(r: &mut SyscallRegs, me: TaskId, tag: u16, cap: Option<&ObjectCap>) -> u64 {
     fence(SeqCst);
-    let state = ipc(me);
-    if state.blocked_on.load(Acquire) != tag {
+    let cur = ipc(me).blocked_on.load(Acquire);
+    if cur != tag && cur != REPLY_WAIT {
         detach_tag(me, tag);
-        return take_ready(r, state).unwrap_or(E_AGAIN);
+        return take_ready(r, me).unwrap_or(E_AGAIN);
     }
-    if cap.is_some_and(|c| !OBJECTS.live(c)) && detach_tag(me, tag) {
+    if cur == tag && cap.is_some_and(|c| !OBJECTS.live(c)) && detach_tag(me, tag) {
         clear_tag(me, tag);
         return E_CLOSED;
     }
@@ -126,14 +127,20 @@ fn set_regs(regs: &mut SyscallRegs, r: [u64; 5]) {
     (regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8) = (r[0], r[1], r[2], r[3], r[4]);
 }
 
-fn take_result(state: &TaskIpc) -> Option<[u64; 6]> {
+fn take_result(tid: TaskId) -> Option<[u64; 6]> {
+    let state = ipc(tid);
     if !state.ready.swap(false, AcqRel) { return None; }
-    state.blocked_on.store(0, Release);
-    Some(state.result.each_ref().map(|w| w.load(Relaxed)))
+    let r = state.result.each_ref().map(|w| w.load(Relaxed));
+    let old = state.blocked_on.load(Acquire);
+    if old != 0 {
+        if old != REPLY_WAIT { detach_tag(tid, old); }
+        clear_tag(tid, old);
+    }
+    Some(r)
 }
 
-fn take_ready(regs: &mut SyscallRegs, state: &TaskIpc) -> Option<u64> {
-    take_result(state).map(|r| { set_regs(regs, [r[1], r[2], r[3], r[4], r[5]]); r[0] })
+fn take_ready(regs: &mut SyscallRegs, me: TaskId) -> Option<u64> {
+    take_result(me).map(|r| { set_regs(regs, [r[1], r[2], r[3], r[4], r[5]]); r[0] })
 }
 
 /// Waits for this task's result. A wake with no result returns E_AGAIN; the caller
@@ -144,7 +151,7 @@ unsafe fn wait(regs: &mut SyscallRegs, me: TaskId) -> u64 {
     state.parked.store(true, Release);
     scheduler::park_current_unless(regs as *const _, || state.ready.load(Acquire));
     state.parked.store(false, Relaxed);
-    take_ready(regs, state).unwrap_or_else(|| { count(3); E_AGAIN })
+    take_ready(regs, me).unwrap_or_else(|| { count(3); E_AGAIN })
 }
 
 /// Called as `task` is about to run (from `ipc::recv::deliver`): a task that slept in
@@ -155,7 +162,7 @@ pub unsafe fn deliver(task: *mut Task) {
     // blocked clears `parked` itself), so this is where slept and spurious wakes count.
     if !state.parked.swap(false, AcqRel) { return; }
     count(2);
-    let Some(r) = take_result(state) else { count(3); return; };
+    let Some(r) = take_result(task as TaskId) else { count(3); return; };
     let frame = (*task).context.kstack_top as *mut u64;
     for (o, w) in [0, 6, 5, 3, 9, 7].into_iter().zip(r) { *frame.add(o) = w; }
 }
@@ -336,17 +343,15 @@ unsafe fn send(regs: &mut SyscallRegs, slot: u32, me: TaskId, call: bool) -> Res
     let sender = Sender { task: me, badge: cap.badge, generation: OBJECTS.incarnation(pd_of(me)), kind };
     let out = ENDPOINTS[entry].send(sender);
     if out == SendOutcome::Queued { count(1); return Ok(park_or_abort(regs, me, tag, None)); }
-    state.blocked_on.store(0, Release);
-    match out {
-        SendOutcome::Rendezvous { receiver } => {
-            if call { count(0); }
-            if let Some(cap) = ReplyCap::for_sender(&sender) { let _ = ipc(receiver).reply.install(cap); }
-            complete(receiver, [0, sender.badge, w0, w1, w2, w3], call);
-            Ok(if call { wait(regs, me) } else { 0 })
-        }
-        SendOutcome::Full => Err(E_FULL),
-        _ => Err(E_CLOSED),
-    }
+    let SendOutcome::Rendezvous { receiver } = out else {
+        state.blocked_on.store(0, Release);
+        return Err(if out == SendOutcome::Full { E_FULL } else { E_CLOSED });
+    };
+    state.blocked_on.store(if call { REPLY_WAIT } else { 0 }, Release);
+    if call { count(0); }
+    if let Some(cap) = ReplyCap::for_sender(&sender) { let _ = ipc(receiver).reply.install(cap); }
+    complete(receiver, [0, sender.badge, w0, w1, w2, w3], call);
+    Ok(if call { wait(regs, me) } else { 0 })
 }
 
 /// Answers the call this task holds, if any (OP_REPLY, and the first half of REPLY_RECV).
@@ -361,15 +366,14 @@ fn reply(regs: &SyscallRegs, me: TaskId) -> Result<u64, u64> {
 type PoolRef = (ObjectCap, usize);
 
 unsafe fn begin_wait(r: &mut SyscallRegs, slot: u32, ep: bool, me: TaskId) -> Result<PoolRef, u64> {
-    let state = ipc(me);
     let res = object(slot, if ep { rights::RECEIVE } else { rights::READ }, ep);
     if res.is_ok() || res == Err(E_CLOSED) {
-        if let Some(st) = take_ready(r, state) { return Err(st); }
+        if let Some(st) = take_ready(r, me) { return Err(st); }
     }
     let (cap, entry) = res?;
     let tag = wait_tag((!ep as u16) * 2, entry);
-    if state.blocked_on.load(Acquire) == tag { return Err(wait(r, me)); }
-    if !arm_wait(me, tag) { return Err(take_ready(r, state).unwrap_or(E_AGAIN)); }
+    if ipc(me).blocked_on.load(Acquire) == tag { return Err(wait(r, me)); }
+    if !arm_wait(me, tag) { return Err(take_ready(r, me).unwrap_or(E_AGAIN)); }
     Ok((cap, entry))
 }
 
@@ -388,8 +392,12 @@ unsafe fn recv(regs: &mut SyscallRegs, slot: u32, me: TaskId) -> Result<u64, u64
     state.blocked_on.store(0, Release);
     let RecvOutcome::Message(s) = out else { return Err([E_CLOSED, E_BUSY][(out == RecvOutcome::Busy) as usize]); };
     let w = ipc(s.task).outbox.each_ref().map(|w| w.load(Relaxed));
-    if let Some(cap) = ReplyCap::for_sender(&s) { let _ = state.reply.install(cap); }
-    else { complete(s.task, [0; 6], false); }
+    if let Some(cap) = ReplyCap::for_sender(&s) {
+        let _ = ipc(s.task).blocked_on.compare_exchange(wait_tag(1, entry), REPLY_WAIT, AcqRel, Relaxed);
+        let _ = state.reply.install(cap);
+    } else {
+        complete(s.task, [0; 6], false);
+    }
     set_regs(regs, [s.badge, w[0], w[1], w[2], w[3]]);
     Ok(0)
 }
@@ -435,7 +443,7 @@ unsafe fn dispatch(regs: &mut SyscallRegs, ep: bool) -> u64 {
         (true, OP_RECV) => recv(regs, slot, me),
         (true, OP_REPLY) => reply(regs, me),
         (true, OP_REPLY_RECV) => { let _ = reply(regs, me); recv(regs, slot, me) }
-        (true, OP_WAIT) => Ok(take_ready(regs, ipc(me)).unwrap_or_else(|| wait(regs, me))),
+        (true, OP_WAIT) => Ok(take_ready(regs, me).unwrap_or_else(|| wait(regs, me))),
         (true, OP_STATS) => {
             let c = COUNTS.each_ref().map(|c| c.load(Relaxed));
             set_regs(regs, [scheduler::HANDOFFS.load(Relaxed), c[0], c[1], c[2], c[3]]);
