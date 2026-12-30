@@ -447,13 +447,36 @@ fn greedy_batch_16_matches_sequential_on_simulated_gpu() {
     assert_eq!(t.tokens, steps);
     assert_eq!(bat.take_timing(), zebra::model::StepTiming::default());
 
-    // Stop-token truncation mid-batch matches sequential up to the stop token.
-    let stop_tok = want[5];
+    // Stop-token truncation mid-batch: pick the first token in `want` that does not
+    // appear earlier (random tiny_llama weights repeat want[0] across several steps,
+    // so picking an arbitrary index like want[5] without checking uniqueness stops at
+    // step 0 instead of mid-batch).
+    let (stop_idx, &stop_tok) = want
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|&(i, tok)| !want[..i].contains(tok))
+        .expect("16-step decode must emit at least one distinct token after step 0");
+    assert!(stop_idx > 0 && stop_idx < steps);
     let mut bat2 = State::with_accel(&m, ctx, SatinModel::new(&m, Sim { q: sim::SimQueue(sim::Gpu::new()), next: sim::VA }).expect("onto the GPU").seq(ctx).expect("seq"));
     m.prefill(&Serial, &mut bat2, &prompt);
+    bat2.set_timing(true);
     let mut got2 = Vec::with_capacity(steps);
     let res2 = bat2.run_greedy_batch(prompt.len(), first, steps, &[stop_tok], &mut got2).expect("batch supported");
     assert!(res2.stopped);
-    assert_eq!(res2.ran, 6);
-    assert_eq!(got2, &want[..5]);
+    assert_eq!(res2.ran, stop_idx + 1);
+    assert_eq!(got2, &want[..stop_idx]);
+    let t2 = bat2.take_timing();
+    assert_eq!(t2.batches, 1);
+    assert_eq!(t2.tokens, stop_idx + 1);
+
+    // Stop-token at step 0 stops immediately with ran == 1 and zero emitted tokens.
+    let mut got0 = Vec::with_capacity(4);
+    let res0 = bat2.run_greedy_batch(prompt.len(), first, 4, &[want[0]], &mut got0).expect("batch supported");
+    assert!(res0.stopped);
+    assert_eq!(res0.ran, 1);
+    assert!(got0.is_empty());
+    let t0 = bat2.take_timing();
+    assert_eq!(t0.batches, 1);
+    assert_eq!(t0.tokens, 1);
 }
