@@ -607,7 +607,8 @@ action = "cargo_manifest"
 target = "x86_64-sex-std.json"
 build_std = "std,panic_abort"
 manifest = "apps/stdnet/Cargo.toml"
-source_artifact = "target/x86_64-sex-std/release/stdnet"
+profile = "lean"
+source_artifact = "target/x86_64-sex-std/lean/stdnet"
 dest_artifact = "iso_root/programs/stdnet"
 
 # Async Rust (tokio over mio, hyper) in an ordinary program: vendor/tokio-1.54.1, vendor/socket2-0.6.5.
@@ -627,7 +628,8 @@ action = "cargo_manifest"
 target = "x86_64-sex-std.json"
 build_std = "std,panic_abort"
 manifest = "apps/zebra/Cargo.toml"
-source_artifact = "target/x86_64-sex-std/release/zebra"
+profile = "lean-fast"
+source_artifact = "target/x86_64-sex-std/lean-fast/zebra"
 dest_artifact = "iso_root/programs/zebra"
 
 # egui's own demo app, unmodified, on the egui backend (crates/sex-egui).
@@ -801,7 +803,8 @@ action = "cargo_manifest"
 target = "x86_64-sex-std.json"
 build_std = "std,panic_abort"
 manifest = "apps/lua/Cargo.toml"
-source_artifact = "target/x86_64-sex-std/release/lua"
+profile = "lean"
+source_artifact = "target/x86_64-sex-std/lean/lua"
 dest_artifact = "iso_root/programs/lua"
 
 # Whisper's voice: eSpeak NG 1.52.0 (vendor/espeak-ng-1.52.0, GPL-3.0-or-later) with its
@@ -846,7 +849,8 @@ action = "cargo_manifest"
 target = "x86_64-sex-std.json"
 build_std = "std,panic_abort"
 manifest = "apps/rg/Cargo.toml"
-source_artifact = "target/x86_64-sex-std/release/rg"
+profile = "lean"
+source_artifact = "target/x86_64-sex-std/lean/rg"
 dest_artifact = "iso_root/programs/rg"
 
 [[stage]]
@@ -855,7 +859,8 @@ action = "cargo_manifest"
 target = "x86_64-sex-std.json"
 build_std = "std,panic_abort"
 manifest = "apps/fd/Cargo.toml"
-source_artifact = "target/x86_64-sex-std/release/fd"
+profile = "lean"
+source_artifact = "target/x86_64-sex-std/lean/fd"
 dest_artifact = "iso_root/programs/fd"
 
 # bat 0.26.1 (vendor/bat-0.26.1), upstream source on the published bat library with
@@ -866,7 +871,8 @@ action = "cargo_manifest"
 target = "x86_64-sex-std.json"
 build_std = "std,panic_abort"
 manifest = "apps/bat/Cargo.toml"
-source_artifact = "target/x86_64-sex-std/release/bat"
+profile = "lean"
+source_artifact = "target/x86_64-sex-std/lean/bat"
 dest_artifact = "iso_root/programs/bat"
 
 # Rust command-line ports, pack 1 (lane L20): upstream sources vendored, SexOS lines marked
@@ -985,7 +991,8 @@ action = "cargo_manifest"
 target = "x86_64-sex-std.json"
 build_std = "std,panic_abort"
 manifest = "apps/python/Cargo.toml"
-source_artifact = "target/x86_64-sex-std/release/python"
+profile = "lean"
+source_artifact = "target/x86_64-sex-std/lean/python"
 dest_artifact = "iso_root/programs/python"
 
 # SDL2 (vendor/SDL2-2.30.9, crates/sex-sdl): a C SDL program, window, sound and keys.
