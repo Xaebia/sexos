@@ -263,9 +263,14 @@ unsafe fn send_icr(max: u32, hi: Option<u32>, lo: u32) {
 pub fn send_to_others(vector: u8) { unsafe { send_icr(u32::MAX, None, (0b11 << 18) | (1 << 14) | vector as u32); } }
 pub fn stop_others() { unsafe { send_icr(1_000_000, None, (0b11 << 18) | (1 << 14) | (0b100 << 8)); } }
 
+/// Sends a fixed edge-triggered IPI to xAPIC ID `lapic_id` (`< 256`).
+pub fn send_to_lapic(lapic_id: u32, vector: u8) {
+    if lapic_id < 256 {
+        x86_64::instructions::interrupts::without_interrupts(|| unsafe { send_icr(u32::MAX, Some(lapic_id << 24), (1 << 14) | vector as u32); });
+    }
+}
 pub fn send_to_core(core: u32, vector: u8) {
-    let Some(id) = crate::smp::local_apic_of(core) else { return };
-    x86_64::instructions::interrupts::without_interrupts(|| unsafe { send_icr(u32::MAX, Some(id << 24), (1 << 14) | vector as u32); });
+    if let Some(id) = crate::smp::local_apic_of(core) { send_to_lapic(id, vector); }
 }
 
 /// Saves or restores up to 24 RTEs per IOAPIC across ACPI S3.
