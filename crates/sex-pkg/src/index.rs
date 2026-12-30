@@ -115,7 +115,7 @@ pub fn encode(s: &str) -> String {
 pub fn decode(s: &str) -> String {
     let b = s.as_bytes();
     if !b.contains(&b'%') {
-        if b.len() <= DESCRIPTION_MAX && !b.iter().any(|&c| (c < 0x20 && c != b'\n') || c == 0x7F) {
+        if b.len() <= DESCRIPTION_MAX && !b.iter().any(|&c| (c < 0x20 && c != b'\n') || c >= 0x7F) {
             return String::from(s);
         }
         return s.chars().filter(|c| *c == '\n' || !c.is_control()).take(DESCRIPTION_MAX).collect();
@@ -286,7 +286,7 @@ pub fn line(item: &Item) -> String {
     );
     push_head(item, &mut s);
     s.push_str(" summary=");
-    if !item.summary.bytes().any(|b| b < 0x20 || b == 0x7F) {
+    if !item.summary.bytes().any(|b| b < 0x20 || b >= 0x7F) {
         s.push_str(&item.summary);
     } else {
         for c in item.summary.chars().filter(|c| !c.is_control()) {

@@ -157,7 +157,7 @@ impl Manifest {
     }
     pub fn to_text(&self) -> String {
         fn push_clean(out: &mut String, v: &str) {
-            if !v.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            if !v.bytes().any(|b| b < 0x20 || b >= 0x7F) {
                 out.push_str(v);
             } else {
                 for c in v.chars().filter(|c| !c.is_control()) {

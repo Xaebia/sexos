@@ -1067,6 +1067,75 @@ fn security_cas_build_cache_catalogue_and_airgap_tamper_and_rollback() {
 }
 
 #[test]
+fn security_c1_control_chars_stripped_across_manifest_catalogue_and_index() {
+    // Unicode C1 control characters U+0085 (NEL) and U+009B (CSI) plus U+007F (DEL)
+    // must never bypass char::is_control() sanitization, while valid UTF-8 stays intact.
+    let dirty = "caf\u{00e9}\u{0085}ok\u{009b}31m\u{007f}\u{65e5}\u{672c}\u{8a9e}";
+    let expected_no_ctrl = "caf\u{00e9}ok31m\u{65e5}\u{672c}\u{8a9e}";
+
+    // 1. Manifest::to_text (`lib.rs` push_clean)
+    let mut m = Manifest::new("app", "1.0.0");
+    m.summary = dirty.into();
+    m.license = format!("MIT\u{009b}0m\u{0085}");
+    let m_txt = m.to_text();
+    assert!(!m_txt.chars().any(|c| c != '\n' && c.is_control()));
+    assert!(m_txt.contains(&format!("summary={expected_no_ctrl}\n")));
+    assert!(m_txt.contains("license=MIT0m\n"));
+
+    // 2. CatalogueEntry::format_line_into & CatalogueManifest::parse (`catalogue.rs`)
+    let pk = public_key([0x55; 32]);
+    let b3 = blake3(b"pkg").to_uri();
+    let entry = CatalogueEntry {
+        name: "app".into(),
+        program: "app".into(),
+        version: Version([1, 0, 0, 0]),
+        file: "app-1.0.sexpkg".into(),
+        bytes: 128,
+        sha256: [0x11; 32],
+        blake3_uri: b3.clone(),
+        grants: 0,
+        license: "MIT".into(),
+        category: "tools".into(),
+        depends: Vec::new(),
+        icon: None,
+        min_epoch: 1,
+        summary: dirty.into(),
+    };
+    let cat = CatalogueManifest::new("repo", 1, pk, vec![entry]);
+    let cat_txt = cat.to_canonical_text();
+    assert!(!cat_txt.chars().any(|c| c != '\n' && c.is_control()));
+    assert!(cat_txt.contains(&format!("summary={expected_no_ctrl}\n")));
+
+    let raw_cat = format!(
+        "repo=repo\nepoch=1\npublisher={}\nentry name=app version=1.0 program=app file=app-1.0.sexpkg bytes=128 sha256={} blake3={} grants=none summary={}\n",
+        hex(&pk),
+        hex(&[0x11; 32]),
+        b3,
+        dirty
+    );
+    let parsed_cat = CatalogueManifest::parse(&raw_cat).unwrap();
+    assert_eq!(parsed_cat.entries[0].summary, expected_no_ctrl);
+
+    // 3. index::decode (no '%' fast path) & index::line (`index.rs`)
+    let dirty_desc = format!("line1\n{dirty}");
+    let expected_desc = format!("line1\n{expected_no_ctrl}");
+    assert_eq!(index::decode(&dirty_desc), expected_desc);
+
+    let item = index::Item {
+        name: "app".into(),
+        version: Version([1, 0, 0, 0]),
+        file: "app-1.0.sexpkg".into(),
+        bytes: 128,
+        sha256: [0x11; 32],
+        summary: dirty.into(),
+        ..Default::default()
+    };
+    let idx_line = index::line(&item);
+    assert!(!idx_line.chars().any(|c| c != '\n' && c.is_control()));
+    assert!(idx_line.contains(&format!("summary={expected_no_ctrl}\n")));
+}
+
+#[test]
 fn bench_before_after_release_black_box() {
     fn speedup(before_ns: u128, after_ns: u128) -> f64 {
         before_ns as f64 / (after_ns.max(1) as f64)

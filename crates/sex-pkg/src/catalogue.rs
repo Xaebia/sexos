@@ -267,7 +267,7 @@ impl CatalogueEntry {
             let _ = write!(s, " min_epoch={}", self.min_epoch);
         }
         s.push_str(" summary=");
-        if !self.summary.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        if !self.summary.bytes().any(|b| b < 0x20 || b >= 0x7F) {
             s.push_str(&self.summary);
         } else {
             for c in self.summary.chars().filter(|c| !c.is_control()) {
@@ -354,7 +354,7 @@ impl CatalogueEntry {
             ));
         };
         let prog_ref = program.unwrap_or(name_ref);
-        let summary = if summary.len() <= 120 && !summary.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        let summary = if summary.len() <= 120 && !summary.bytes().any(|b| b < 0x20 || b >= 0x7F) {
             summary.to_string()
         } else {
             summary
