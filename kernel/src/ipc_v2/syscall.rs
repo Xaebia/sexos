@@ -79,16 +79,15 @@ fn detach_tag(tid: TaskId, tag: u16) -> bool {
 }
 
 /// Publishes `tag` before enqueueing `me` so a concurrent `teardown_task(me)` never
-/// misses an in-flight block. If `me` held a prior wait `old`, attempts to cancel it;
-/// returns `false` (clearing `blocked_on` to 0) if a peer already claimed `me` on
-/// `old`, so the caller does not enqueue on `tag` while that completion is in flight.
+/// misses an in-flight block. If `me` held a prior wait `old`, cancels it before
+/// touching `blocked_on`; returns `false` (leaving `old` intact) when a peer already
+/// claimed `me`, so subsequent retries keep blocking enqueue until completion drains.
 fn arm_wait(me: TaskId, tag: u16) -> bool {
     let slot = &ipc(me).blocked_on;
-    if slot.load(Relaxed) == 0 { slot.store(tag, Release); return true; }
-    let old = slot.swap(tag, SeqCst);
-    if old == 0 || detach_tag(me, old) { return true; }
-    clear_tag(me, tag);
-    false
+    let old = slot.load(Acquire);
+    if old == 0 { slot.store(tag, Release); return true; }
+    if !detach_tag(me, old) { return false; }
+    slot.compare_exchange(old, tag, SeqCst, Acquire).is_ok()
 }
 
 /// Dekker post-check paired with `teardown_task` and `close_entry`: `fence(SeqCst)`
@@ -96,11 +95,14 @@ fn arm_wait(me: TaskId, tag: u16) -> bool {
 /// self-detaching if teardown or close raced in between.
 unsafe fn park_or_abort(r: &mut SyscallRegs, me: TaskId, tag: u16, cap: Option<&ObjectCap>) -> u64 {
     fence(SeqCst);
-    let (state, dead) = (ipc(me), cap.is_some_and(|c| !OBJECTS.live(c)));
-    if dead || state.blocked_on.load(Acquire) != tag {
-        let fallback = [E_AGAIN, E_CLOSED][(detach_tag(me, tag) && dead) as usize];
+    let state = ipc(me);
+    if state.blocked_on.load(Acquire) != tag {
+        detach_tag(me, tag);
+        return take_ready(r, state).unwrap_or(E_AGAIN);
+    }
+    if cap.is_some_and(|c| !OBJECTS.live(c)) && detach_tag(me, tag) {
         clear_tag(me, tag);
-        return take_ready(r, state).unwrap_or(fallback);
+        return E_CLOSED;
     }
     wait(r, me)
 }
@@ -328,10 +330,10 @@ unsafe fn send(regs: &mut SyscallRegs, slot: u32, me: TaskId, call: bool) -> Res
     let (cap, entry) = object(slot, rights::CALL, true)?;
     let words @ [w0, w1, w2, w3] = message(regs)?;
     let (state, tag) = (ipc(me), wait_tag(1, entry));
+    if state.ready.load(Acquire) || !arm_wait(me, tag) { return Err(E_BUSY); }
+    for (slot, word) in state.outbox.iter().zip(words) { slot.store(word, Relaxed); }
     let kind = [CallKind::Send, CallKind::Call][call as usize];
     let sender = Sender { task: me, badge: cap.badge, generation: OBJECTS.incarnation(pd_of(me)), kind };
-    for (slot, word) in state.outbox.iter().zip(words) { slot.store(word, Relaxed); }
-    if state.ready.load(Acquire) || !arm_wait(me, tag) { return Err(E_BUSY); }
     let out = ENDPOINTS[entry].send(sender);
     if out == SendOutcome::Queued { count(1); return Ok(park_or_abort(regs, me, tag, None)); }
     state.blocked_on.store(0, Release);
@@ -404,11 +406,7 @@ unsafe fn notify_wait(regs: &mut SyscallRegs, slot: u32, me: TaskId) -> Result<u
 
 fn signal_entry(entry: usize, bits: u64) {
     let n = &NOTIFICATIONS[entry];
-    let SignalOutcome::Wake(t) = n.signal(bits) else { return };
-    match n.poll() {
-        0 => { clear_tag(t, wait_tag(2, entry)); scheduler::unpark_thread(t as *mut Task); }
-        w => complete(t, [0, 0, w, 0, 0, 0], false),
-    }
+    if let SignalOutcome::Wake(t) = n.signal(bits) { complete(t, [0, 0, n.poll(), 0, 0, 0], false); }
 }
 
 /// A notification the caller may signal, for a device vector to signal from now on
