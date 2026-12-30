@@ -22,6 +22,7 @@
 
 use crate::blake3_cas::{Blake3CasIndex, Blake3Digest, HASH_URI_PREFIX};
 use crate::{hex, unhex, valid_name, valid_rel, Error, Layout, Manifest, Version, GRANTS};
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -142,12 +143,16 @@ impl CatalogueAsset {
         Ok(Self { file, sha256, blake3_uri })
     }
 
-    fn encode(&self) -> String {
+    fn push_encoded(&self, out: &mut String) {
         let b3_hex = self
             .blake3_uri
             .strip_prefix(HASH_URI_PREFIX)
             .unwrap_or(self.blake3_uri.as_str());
-        format!("{}:{}:{}", self.file, hex(&self.sha256), b3_hex)
+        out.push_str(&self.file);
+        out.push(':');
+        crate::push_hex_32(out, &self.sha256);
+        out.push(':');
+        out.push_str(b3_hex);
     }
 
     fn parse(raw: &str) -> Result<Self, CatalogueError> {
@@ -226,41 +231,58 @@ impl CatalogueEntry {
         })
     }
 
-    fn format_line(&self) -> String {
-        let mut s = format!(
-            "entry name={} version={} program={} file={} bytes={} sha256={} blake3={} grants={}",
-            self.name,
-            self.version,
-            self.program,
-            self.file,
-            self.bytes,
-            hex(&self.sha256),
-            self.blake3_uri,
-            crate::index::grant_words(self.grants),
+    fn format_line_into(&self, s: &mut String) {
+        let _ = write!(
+            s,
+            "entry name={} version={} program={} file={} bytes={} sha256=",
+            self.name, self.version, self.program, self.file, self.bytes,
         );
+        crate::push_hex_32(s, &self.sha256);
+        s.push_str(" blake3=");
+        s.push_str(&self.blake3_uri);
+        s.push_str(" grants=");
+        s.push_str(crate::grant_words_str(self.grants));
         if !self.license.is_empty() {
-            let _ = write!(s, " license={}", crate::index::encode(&self.license));
+            s.push_str(" license=");
+            s.push_str(&crate::index::encode(&self.license));
         }
         if !self.category.is_empty() {
-            let _ = write!(s, " category={}", self.category);
+            s.push_str(" category=");
+            s.push_str(&self.category);
         }
         if !self.depends.is_empty() {
-            let _ = write!(s, " depends={}", self.depends.join(","));
+            s.push_str(" depends=");
+            for (idx, dep) in self.depends.iter().enumerate() {
+                if idx > 0 {
+                    s.push(',');
+                }
+                s.push_str(dep);
+            }
         }
         if let Some(icon) = &self.icon {
-            let _ = write!(s, " icon={}", icon.encode());
+            s.push_str(" icon=");
+            icon.push_encoded(s);
         }
         if self.min_epoch > 0 {
             let _ = write!(s, " min_epoch={}", self.min_epoch);
         }
-        let summary: String = self.summary.chars().filter(|c| !c.is_control()).collect();
-        let _ = write!(s, " summary={}\n", summary);
-        s
+        s.push_str(" summary=");
+        if !self.summary.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            s.push_str(&self.summary);
+        } else {
+            for c in self.summary.chars().filter(|c| !c.is_control()) {
+                s.push(c);
+            }
+        }
+        s.push('\n');
     }
 
-    fn parse_line(rest: &str) -> Result<Self, CatalogueError> {
-        let (kvs, summary) =
-            crate::index::fields(rest).map_err(|_| CatalogueError::Malformed("Catalogue entry field lacks '='."))?;
+    fn parse_line_into<'a>(
+        rest: &'a str,
+        kvs: &mut Vec<(&'a str, &'a str)>,
+    ) -> Result<(Self, &'a str, &'a str), CatalogueError> {
+        let summary = crate::index::fields_into(rest, kvs)
+            .map_err(|_| CatalogueError::Malformed("Catalogue entry field lacks '='."))?;
         let mut name = None;
         let mut program = None;
         let mut version = None;
@@ -275,20 +297,20 @@ impl CatalogueEntry {
         let mut icon = None;
         let mut min_epoch = 0u64;
 
-        for (k, v) in kvs {
+        for &(k, v) in kvs.iter() {
             match k {
-                "name" if valid_name(v) => name = Some(v.to_string()),
-                "program" if valid_name(v) => program = Some(v.to_string()),
+                "name" if valid_name(v) => name = Some(v),
+                "program" if valid_name(v) => program = Some(v),
                 "version" => {
                     version = Version::parse(v);
                 }
-                "file" if valid_rel(v) && v.ends_with(".sexpkg") => file = Some(v.to_string()),
+                "file" if valid_rel(v) && v.ends_with(".sexpkg") => file = Some(v),
                 "bytes" => bytes = v.parse::<u64>().ok().filter(|&n| n > 0),
                 "sha256" => sha256 = unhex::<32>(v.as_bytes()),
                 "blake3" => {
                     Blake3Digest::parse_uri(v)
                         .map_err(|_| CatalogueError::Malformed("Catalogue entry has invalid hash://blake3: URI."))?;
-                    blake3_uri = Some(v.to_string());
+                    blake3_uri = Some(v);
                 }
                 "grants" => {
                     for g in v.split(',').filter(|g| *g != "none" && !g.is_empty()) {
@@ -324,35 +346,43 @@ impl CatalogueEntry {
             }
         }
 
-        let (Some(name), Some(version), Some(file), Some(bytes), Some(sha256), Some(blake3_uri)) =
+        let (Some(name_ref), Some(version), Some(file_ref), Some(bytes), Some(sha256), Some(b3_ref)) =
             (name, version, file, bytes, sha256, blake3_uri)
         else {
             return Err(CatalogueError::Malformed(
                 "Catalogue entry lacks name, version, file, bytes, sha256, or blake3.",
             ));
         };
-        let program = program.unwrap_or_else(|| name.clone());
-        let summary = summary
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(120)
-            .collect();
-        Ok(Self {
-            name,
-            program,
-            version,
-            file,
-            bytes,
-            sha256,
-            blake3_uri,
-            grants,
-            license,
-            category,
-            depends,
-            icon,
-            min_epoch,
-            summary,
-        })
+        let prog_ref = program.unwrap_or(name_ref);
+        let summary = if summary.len() <= 120 && !summary.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            summary.to_string()
+        } else {
+            summary
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect()
+        };
+        Ok((
+            Self {
+                name: name_ref.to_string(),
+                program: prog_ref.to_string(),
+                version,
+                file: file_ref.to_string(),
+                bytes,
+                sha256,
+                blake3_uri: b3_ref.to_string(),
+                grants,
+                license,
+                category,
+                depends,
+                icon,
+                min_epoch,
+                summary,
+            },
+            name_ref,
+            prog_ref,
+        ))
     }
 }
 
@@ -383,16 +413,25 @@ impl CatalogueManifest {
 
     /// Serializes the manifest in deterministic canonical form (entries sorted by name).
     pub fn to_canonical_text(&self) -> String {
-        let mut out = format!(
-            "# SexOS signed catalogue v1\nrepo={}\nepoch={}\npublisher={}\n",
-            self.repo,
-            self.epoch,
-            hex(&self.publisher)
+        let mut out = String::with_capacity(128 + self.entries.len() * 256);
+        let _ = write!(
+            out,
+            "# SexOS signed catalogue v1\nrepo={}\nepoch={}\npublisher=",
+            self.repo, self.epoch
         );
-        let mut sorted: Vec<&CatalogueEntry> = self.entries.iter().collect();
-        sorted.sort_by(|a, b| a.name.cmp(&b.name));
-        for e in sorted {
-            out.push_str(&e.format_line());
+        crate::push_hex_32(&mut out, &self.publisher);
+        out.push('\n');
+        let already_sorted = self.entries.windows(2).all(|w| w[0].name <= w[1].name);
+        if already_sorted {
+            for e in &self.entries {
+                e.format_line_into(&mut out);
+            }
+        } else {
+            let mut sorted: Vec<&CatalogueEntry> = self.entries.iter().collect();
+            sorted.sort_by(|a, b| a.name.cmp(&b.name));
+            for e in sorted {
+                e.format_line_into(&mut out);
+            }
         }
         out
     }
@@ -408,6 +447,9 @@ impl CatalogueManifest {
         let mut epoch = None;
         let mut publisher = None;
         let mut entries: Vec<CatalogueEntry> = Vec::new();
+        let mut seen_names: BTreeSet<&str> = BTreeSet::new();
+        let mut seen_programs: BTreeSet<&str> = BTreeSet::new();
+        let mut kvs: Vec<(&str, &str)> = Vec::with_capacity(16);
         for line in text
             .lines()
             .map(str::trim)
@@ -417,8 +459,8 @@ impl CatalogueManifest {
                 if entries.len() >= CATALOGUE_ENTRIES_MAX {
                     return Err(CatalogueError::TooLarge);
                 }
-                let entry = CatalogueEntry::parse_line(rest)?;
-                if entries.iter().any(|o| o.name == entry.name || o.program == entry.program) {
+                let (entry, name_ref, prog_ref) = CatalogueEntry::parse_line_into(rest, &mut kvs)?;
+                if !seen_names.insert(name_ref) || !seen_programs.insert(prog_ref) {
                     return Err(CatalogueError::Malformed("Catalogue names one package or program twice."));
                 }
                 entries.push(entry);
@@ -601,11 +643,7 @@ fn verify_hybrid_catalogue(
     if hex_body.len() != sex_crypt::hybrid::HYBRID_SIG_LEN * 2 {
         return Err(CatalogueError::InvalidSignature);
     }
-    let mut raw = Vec::with_capacity(sex_crypt::hybrid::HYBRID_SIG_LEN);
-    for pair in hex_body.as_bytes().chunks(2) {
-        let b = unhex::<1>(pair).ok_or(CatalogueError::InvalidSignature)?;
-        raw.push(b[0]);
-    }
+    let raw = crate::unhex_vec(hex_body.as_bytes()).ok_or(CatalogueError::InvalidSignature)?;
     let sig = sex_crypt::hybrid::HybridSignature::from_bytes(&raw)
         .map_err(|_| CatalogueError::InvalidSignature)?;
     let manifest = CatalogueManifest::parse(text)?;

@@ -81,10 +81,21 @@ pub struct Version(pub [u32; 4]);
 impl Version {
     pub fn parse(s: &str) -> Option<Self> {
         let mut v = [0u32; 4];
-        let mut n = 0;
+        let mut n = 0usize;
         for part in s.split('.') {
-            if n == 4 || part.is_empty() || part.len() > 9 || !part.bytes().all(|b| b.is_ascii_digit()) { return None; }
-            v[n] = part.parse().ok()?;
+            let bytes = part.as_bytes();
+            if n == 4 || bytes.is_empty() || bytes.len() > 9 {
+                return None;
+            }
+            let mut acc = 0u32;
+            for &b in bytes {
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    return None;
+                }
+                acc = acc * 10 + d as u32;
+            }
+            v[n] = acc;
             n += 1;
         }
         Some(Version(v))
@@ -145,17 +156,58 @@ impl Manifest {
         Ok(Manifest { name, version, summary, program, grants, license })
     }
     pub fn to_text(&self) -> String {
-        let clean = |v: &str| -> String { v.chars().filter(|c| !c.is_control()).collect() };
-        let mut s = String::new();
-        let _ = write!(s, "name={}\nversion={}\nprogram={}\n", clean(&self.name), self.version, clean(&self.program));
-        if !self.summary.is_empty() { let _ = writeln!(s, "summary={}", clean(&self.summary)); }
-        if !self.license.is_empty() { let _ = writeln!(s, "license={}", clean(&self.license)); }
-        for (bit, word) in GRANTS { if self.grants & bit != 0 { let _ = writeln!(s, "grant={word}"); } }
+        fn push_clean(out: &mut String, v: &str) {
+            if !v.bytes().any(|b| b < 0x20 || b == 0x7F) {
+                out.push_str(v);
+            } else {
+                for c in v.chars().filter(|c| !c.is_control()) {
+                    out.push(c);
+                }
+            }
+        }
+        let cap = 32
+            + self.name.len()
+            + self.program.len()
+            + self.summary.len()
+            + self.license.len()
+            + 32;
+        let mut s = String::with_capacity(cap);
+        s.push_str("name=");
+        push_clean(&mut s, &self.name);
+        let _ = write!(s, "\nversion={}\nprogram=", self.version);
+        push_clean(&mut s, &self.program);
+        s.push('\n');
+        if !self.summary.is_empty() {
+            s.push_str("summary=");
+            push_clean(&mut s, &self.summary);
+            s.push('\n');
+        }
+        if !self.license.is_empty() {
+            s.push_str("license=");
+            push_clean(&mut s, &self.license);
+            s.push('\n');
+        }
+        for (bit, word) in GRANTS {
+            if self.grants & bit != 0 {
+                s.push_str("grant=");
+                s.push_str(word);
+                s.push('\n');
+            }
+        }
         s
     }
     pub fn grant_words(&self) -> String {
-        let words: Vec<&str> = GRANTS.iter().filter(|g| self.grants & g.0 != 0).map(|g| g.1).collect();
-        if words.is_empty() { "none".into() } else { words.join(",") }
+        String::from(grant_words_str(self.grants))
+    }
+}
+
+#[inline]
+pub(crate) fn grant_words_str(grants: u32) -> &'static str {
+    match grants & (GRANT_NETWORK | GRANT_MICROPHONE) {
+        0 => "none",
+        GRANT_NETWORK => "network",
+        GRANT_MICROPHONE => "microphone",
+        _ => "network,microphone",
     }
 }
 
@@ -256,8 +308,10 @@ pub fn layout<E>(total: u64, mut read: impl FnMut(u64, &mut [u8]) -> Result<(), 
     let text = core::str::from_utf8(&text).map_err(|_| Ok(Error::Manifest("The manifest is not UTF-8.")))?;
     let manifest = Manifest::parse(text).map_err(Ok)?;
     let mut at = (HEAD + mlen) as u64;
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
+    let max_possible = (body.saturating_sub(at) / (ENTRY_HEAD as u64 + 1)) as usize;
+    let mut entries: Vec<Entry> = Vec::with_capacity((count as usize).min(max_possible));
+    let mut name_buf = [0u8; ENTRY_NAME_MAX + 5];
+    let mut has_program = false;
     for _ in 0..count {
         if at.checked_add(ENTRY_HEAD as u64).is_none_or(|end| end > body) { return Err(Ok(Error::Short)); }
         let mut eh = [0u8; ENTRY_HEAD];
@@ -265,24 +319,41 @@ pub fn layout<E>(total: u64, mut read: impl FnMut(u64, &mut [u8]) -> Result<(), 
         let (nlen, size) = parse_entry_head(&eh).map_err(Ok)?;
         at += ENTRY_HEAD as u64;
         if at.checked_add(nlen as u64).is_none_or(|end| end > body) { return Err(Ok(Error::Short)); }
-        let mut name = alloc::vec![0u8; nlen];
-        read(at, &mut name).map_err(Err)?;
+        let name_slice = &mut name_buf[..nlen];
+        read(at, name_slice).map_err(Err)?;
         at += nlen as u64;
-        let name = String::from_utf8(name).map_err(|_| Ok(Error::Entry("A file name in the package is not UTF-8.")))?;
-        if seen.contains(&name) { return Err(Ok(Error::Entry("The package names one file twice."))); }
-        let t = target(&name, &manifest).map_err(Ok)?;
-        if t == Target::Program && size > PROGRAM_MAX { return Err(Ok(Error::TooLarge)); }
+        let name = core::str::from_utf8(name_slice).map_err(|_| Ok(Error::Entry("A file name in the package is not UTF-8.")))?;
+        let t = target(name, &manifest).map_err(Ok)?;
+        if t == Target::Program {
+            if has_program {
+                return Err(Ok(Error::Entry("The package names one file twice.")));
+            }
+            if size > PROGRAM_MAX { return Err(Ok(Error::TooLarge)); }
+            has_program = true;
+        }
         if at.checked_add(size).is_none_or(|end| end > body) { return Err(Ok(Error::Short)); }
         entries.push(Entry { target: t, offset: at, size });
-        seen.push(name);
         at += size;
     }
-    if at != body { return Err(Ok(Error::Entry("The package has bytes no file accounts for."))); }
-    if entries.iter().filter(|e| e.target == Target::Program).count() != 1 { return Err(Ok(Error::Entry("A package holds exactly one program, bin/PROGRAM."))); }
-    // A data file may not sit where another needs a folder: `a` and `a/b`.
+    let mut data_paths: Vec<&str> = Vec::with_capacity(entries.len());
     for e in &entries {
         if let Target::Data(p) = &e.target {
-            if entries.iter().any(|o| matches!(&o.target, Target::Data(q) if q.len() > p.len() && q.starts_with(p.as_str()) && q.as_bytes()[p.len()] == b'/')) {
+            data_paths.push(p.as_str());
+        }
+    }
+    data_paths.sort_unstable();
+    for pair in data_paths.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(Ok(Error::Entry("The package names one file twice.")));
+        }
+    }
+    if at != body { return Err(Ok(Error::Entry("The package has bytes no file accounts for."))); }
+    if !has_program { return Err(Ok(Error::Entry("A package holds exactly one program, bin/PROGRAM."))); }
+    // A data file may not sit where another needs a folder: `a` and `a/b`.
+    for &path in &data_paths {
+        let bytes = path.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'/' && data_paths.binary_search(&&path[..i]).is_ok() {
                 return Err(Ok(Error::Entry("A package file is also another file's folder.")));
             }
         }
@@ -315,11 +386,7 @@ pub fn build(manifest: &Manifest, files: &[(&str, &[u8])], seed: [u8; 32]) -> Re
     if files.is_empty() || files.len() > ENTRIES_MAX as usize {
         return Err(Error::Entry("A package holds 1 to 4096 files."));
     }
-    let mut out = Vec::new();
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
+    let mut total_cap = HEAD + text.len() + TRAILER;
     for (name, data) in files {
         target(name, manifest)?;
         if name.is_empty() || name.len() > ENTRY_NAME_MAX + 5 {
@@ -328,6 +395,16 @@ pub fn build(manifest: &Manifest, files: &[(&str, &[u8])], seed: [u8; 32]) -> Re
         if (data.len() as u64) > FILE_MAX {
             return Err(Error::TooLarge);
         }
+        total_cap = total_cap
+            .checked_add(ENTRY_HEAD + name.len() + data.len())
+            .ok_or(Error::TooLarge)?;
+    }
+    let mut out = Vec::with_capacity(total_cap);
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+    for (name, data) in files {
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&(data.len() as u64).to_le_bytes());
         out.extend_from_slice(name.as_bytes());
@@ -354,16 +431,91 @@ pub fn public_key(seed: [u8; 32]) -> [u8; 32] {
     k
 }
 
-pub fn hex(bytes: &[u8]) -> String { let mut s = String::new(); for b in bytes { let _ = write!(s, "{b:02x}"); } s }
-pub fn unhex<const N: usize>(s: &[u8]) -> Option<[u8; N]> {
-    let s = s.trim_ascii();
-    if s.len() != 2 * N { return None; }
+pub(crate) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+pub(crate) const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+pub(crate) const HEX_DECODE_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 10 {
+        t[(b'0' + i) as usize] = i;
+        i += 1;
+    }
+    let mut j = 0u8;
+    while j < 6 {
+        t[(b'a' + j) as usize] = 10 + j;
+        t[(b'A' + j) as usize] = 10 + j;
+        j += 1;
+    }
+    t
+};
+
+#[inline]
+pub(crate) fn hex_encode_32(bytes: &[u8; 32]) -> [u8; 64] {
+    let mut buf = [0u8; 64];
+    let mut i = 0;
+    while i < 32 {
+        let b = bytes[i];
+        buf[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX_LOWER[(b & 0x0F) as usize];
+        i += 1;
+    }
+    buf
+}
+
+#[inline]
+pub(crate) fn push_hex_32(out: &mut String, bytes: &[u8; 32]) {
+    let buf = hex_encode_32(bytes);
+    out.push_str(core::str::from_utf8(&buf).expect("hex table is ASCII"));
+}
+
+#[inline]
+pub(crate) fn unhex_exact<const N: usize>(s: &[u8]) -> Option<[u8; N]> {
+    if s.len() != 2 * N {
+        return None;
+    }
     let mut out = [0u8; N];
-    for (i, pair) in s.chunks(2).enumerate() {
-        let d = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-        out[i] = d(pair[0])? << 4 | d(pair[1])?;
+    let mut invalid = 0u8;
+    for (dst, pair) in out.iter_mut().zip(s.chunks_exact(2)) {
+        let hi = HEX_DECODE_LUT[pair[0] as usize];
+        let lo = HEX_DECODE_LUT[pair[1] as usize];
+        invalid |= hi | lo;
+        *dst = (hi << 4) | lo;
+    }
+    if (invalid & 0xF0) != 0 {
+        return None;
     }
     Some(out)
+}
+
+#[cfg(feature = "pq")]
+pub(crate) fn unhex_vec(s: &[u8]) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = alloc::vec![0u8; s.len() / 2];
+    let mut invalid = 0u8;
+    for (dst, pair) in out.iter_mut().zip(s.chunks_exact(2)) {
+        let hi = HEX_DECODE_LUT[pair[0] as usize];
+        let lo = HEX_DECODE_LUT[pair[1] as usize];
+        invalid |= hi | lo;
+        *dst = (hi << 4) | lo;
+    }
+    if (invalid & 0xF0) != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    let mut out = alloc::vec![0u8; bytes.len() * 2];
+    for (&b, dst) in bytes.iter().zip(out.chunks_exact_mut(2)) {
+        dst[0] = HEX_LOWER[(b >> 4) as usize];
+        dst[1] = HEX_LOWER[(b & 0x0F) as usize];
+    }
+    String::from_utf8(out).expect("hex table is ASCII")
+}
+pub fn unhex<const N: usize>(s: &[u8]) -> Option<[u8; N]> {
+    unhex_exact(s.trim_ascii())
 }
 /// Keys from a trust file: one 64-digit hex key per line, `#` comments.
 pub fn parse_keys(text: &[u8]) -> Vec<[u8; 32]> {
