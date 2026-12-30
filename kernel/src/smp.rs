@@ -272,7 +272,7 @@ pub mod tlb {
     pub fn sent() -> u64 { SENT.load(Ordering::Relaxed) }
 }
 
-fn wait_deadline(mut done: impl FnMut() -> bool) {
+fn spin_until(mut done: impl FnMut() -> bool) {
     let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(500_000_000);
     while !done() && unsafe { core::arch::x86_64::_rdtsc() } < deadline { core::hint::spin_loop(); }
 }
@@ -284,7 +284,7 @@ pub fn park_aps() -> u32 {
     AP_PARKED_CORES.store(0, O::Release);
     AP_PARK_REQUEST.store(true, O::Release);
     crate::apic::send_to_others(PARK_VECTOR);
-    wait_deadline(|| AP_PARKED_CORES.load(O::Acquire) >= others);
+    spin_until(|| AP_PARKED_CORES.load(O::Acquire) >= others);
     AP_PARKED_CORES.load(O::Acquire)
 }
 
@@ -292,7 +292,7 @@ pub fn park_aps() -> u32 {
 pub fn unpark_aps() {
     if !AP_PARK_REQUEST.swap(false, O::AcqRel) || ONLINE.load(O::Acquire) <= 1 { return; }
     crate::apic::send_to_others(WAKE_VECTOR);
-    wait_deadline(|| AP_PARKED_CORES.load(O::Acquire) == 0);
+    spin_until(|| AP_PARKED_CORES.load(O::Acquire) == 0);
 }
 
 /// Called from `PARK_VECTOR` interrupt handler on APs.
@@ -381,7 +381,7 @@ pub fn s3_reset_aps(wake_phys: u64, wake_va: u64) {
         }
         send(apic_id, 0x0000_4500, 10_000);
         for _ in 0..2 { send(apic_id, 0x0000_4600 | sipi_vec, 200); }
-        wait_deadline(|| AP_S3_ACK.load(O::Acquire) == core);
+        spin_until(|| AP_S3_ACK.load(O::Acquire) == core);
     }
     unsafe { core::ptr::write_volatile((wake_va + 0x100) as *mut u64, 0); }
 }
