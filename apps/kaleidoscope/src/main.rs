@@ -694,12 +694,17 @@ impl Browser {
         unsafe{assert!(CLIPBOARD.bind(sex_pdx::clipboard::Participant::from_catalog(identity).expect("BROWSER_CLIPBOARD_POLICY")));}
         #[cfg(app_resource_cleanup_proof)]
         if selected.is_original(){full_resource_cleanup_proof();}
-        Self { identity,viewport_sequence:0,viewport_ready:true,web:unsafe{&mut *core::ptr::addr_of_mut!(web_page::WEB)},reader:document_reader::Reader::new(),selection:sex_pdx::text_selection::Selection::new(),selection_generation:0,selection_body:None,clipboard_view:sex_pdx::clipboard_client::View::Idle,ui_last_selection:(0,0),reading:false,reading_https:false,https_panel:false,page_html:false,page_path:None,page_links:alloc::boxed::Box::new([(0,0);16]),find:None,page_history:alloc::boxed::Box::new([None;8]),page_depth:0,https_view:tls_exchange::View::Idle,https_progress_logged:0,
+        let text_region = sex_pdx::text_region_client().ok();
+        let mut app = Self { identity,viewport_sequence:0,viewport_ready:true,web:unsafe{&mut *core::ptr::addr_of_mut!(web_page::WEB)},reader:document_reader::Reader::new(),selection:sex_pdx::text_selection::Selection::new(),selection_generation:0,selection_body:None,clipboard_view:sex_pdx::clipboard_client::View::Idle,ui_last_selection:(0,0),reading:false,reading_https:false,https_panel:false,page_html:false,page_path:None,page_links:alloc::boxed::Box::new([(0,0);16]),find:None,page_history:alloc::boxed::Box::new([None;8]),page_depth:0,https_view:tls_exchange::View::Idle,https_progress_logged:0,
             asset_panel:false,asset_png:false,asset_ticket:0,asset_status:asset_view::Status::Cleared,asset_peer_view:tls_exchange::View::Idle,image:asset_decode::Image::new(),bitmap:bitmap_delivery::Outbox::new(selected),asset_presentation:asset_presentation::Presentation::new(),asset_fenced:false,
             importer:document_import::Client::new(),import_source:None,import_editor:import_view::Editor::new(),import_status:import_view::Status::NoDocument,import_panel:false,import_ticket:0,import_viewport:(0,0),workspace:sex_pdx::document_view::WorkspaceRefresh::new(identity.target_pd,identity.task_id),files_pending:false,
             live_text,live_len,probe:network_probe::Probe::new(),probe_view:network_probe::View::Pending,
             dns:dns_probe::Client::new(),dns_view:dns_probe::View::Idle,seed:entropy_probe::Client::new(),seed_view:entropy_probe::View::Idle,clock:clock_probe::Client::new(),clock_view:clock_probe::View::Idle,clock_panel:false,trust:trust_probe::Client::new(),trust_view:trust_probe::View::Idle,tls:tls_probe::Probe::new(),tls_view:tls_probe::View::Idle,tls_panel:false,exchange:{let mut e=tls_exchange::Client::new();e.set_page_text(page_text);e},peer_view:tls_exchange::View::Idle,peer_panel:false,peer_generation:0,peer_sequence:0,peer_ticket_logged:0,http:http_probe::Client::new(),http_view:http_probe::View::Idle,
-            intent:None,app_turn:0,resources_last:None,navigation:http_navigation::Navigation::new(),preview,ui:unsafe{let ui=&mut *core::ptr::addr_of_mut!(BROWSER_UI);ui.bind_atomic(surface);if let Ok(region)=sex_pdx::text_region_client(){ui.use_region(region);}ui},ui_last:unsafe{&mut *core::ptr::addr_of_mut!(BROWSER_UI_LAST)},ui_last_len:0,ui_metadata:None,ui_dirty:true,ui_failed:false,ui_retries:0 }
+            intent:None,app_turn:0,resources_last:None,navigation:http_navigation::Navigation::new(),preview,ui:unsafe{let ui=&mut *core::ptr::addr_of_mut!(BROWSER_UI);ui.bind_atomic(surface);if let Some(region)=text_region{ui.use_region(region);}ui},ui_last:unsafe{&mut *core::ptr::addr_of_mut!(BROWSER_UI_LAST)},ui_last_len:0,ui_metadata:None,ui_dirty:true,ui_failed:false,ui_retries:0 };
+        if let Some(region) = text_region {
+            app.bitmap.use_region(region, sex_pdx::text_region::BYTES as usize);
+        }
+        app
 
     }
 
@@ -937,7 +942,7 @@ impl Browser {
                 }else{self.fence_asset("clipped_clear_sequence");}
             }
         }
-        if !self.asset_fenced{
+        if !self.asset_fenced && (!self.ui.pending() || self.bitmap.region_busy()){
         let bitmap_poll=self.bitmap.poll(self.image.pixels(),4,|request|{
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_DISPLAY,request.opcode,request.surface,request.packed,request.control){Ok(_)=>bitmap_delivery::Admission::Accepted,Err(sex_pdx::ERR_SERVICE_NOT_READY)=>bitmap_delivery::Admission::Full,Err(error)=>bitmap_delivery::Admission::Rejected(error)}
         });
@@ -947,11 +952,13 @@ impl Browser {
         }
         }
         self.compose_ui();
+        if !self.bitmap.region_busy(){
         if let text_delivery::Poll::Rejected(error)=self.ui.poll(128,|op|{
             match sex_pdx::pdx_call_checked(sex_pdx::SLOT_DISPLAY,op.opcode,op.surface,op.packed,op.control){
                 Ok(_)=>text_delivery::Admission::Accepted,Err(sex_pdx::ERR_SERVICE_NOT_READY)=>text_delivery::Admission::Full,Err(e)=>text_delivery::Admission::Rejected(e),
             }
         }){self.ui.cancel();self.ui_dirty=true;self.ui_retries=self.ui_retries.saturating_add(1);self.ui_failed=self.ui_retries>=3;sex_pdx::serial_record!("[browser.view.rejected] error={} attempts={} terminal={} accepted_network_replay=0",error,self.ui_retries,self.ui_failed as u8);}
+        }
         if self.clipboard_progress()||self.image.pending()||self.bitmap.pending()||self.importer.busy()||self.workspace.pending()||self.files_pending||self.viewport_ready||self.probe.busy()||self.dns.busy()||self.http.busy()||self.seed.busy()||self.clock.busy()||self.trust.busy()||self.tls.polling()||self.exchange.busy()||self.ui.pending()||(self.ui_dirty&&!self.ui_failed)||self.intent.is_some(){sex_pdx::sys_wait_self_ticks(2).expect("BROWSER_SELF_WAIT_AUTHORITY");}
         true
     }

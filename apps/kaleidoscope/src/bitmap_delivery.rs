@@ -6,7 +6,7 @@
 //! its pixels. Accepted COMMIT/CLEAR wait for their original exact Applied;
 //! that receipt describes historical state publication, never current pixels.
 use crate::incarnation::Identity;
-use sex_pdx::bitmap_batch::{hash, Applied, Geometry, Request};
+use sex_pdx::bitmap_batch::{hash, region_fill_count, write_to_region, Applied, Geometry, Request};
 
 pub const SENDS_PER_TURN: usize = 4;
 
@@ -62,6 +62,7 @@ pub enum Poll {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Begin,
+    Fill,
     Chunk(usize),
     Commit,
     Clear,
@@ -73,6 +74,7 @@ struct Batch {
     receipt: Receipt,
     phase: Phase,
     unsent: Option<Request>,
+    used_region: bool,
 }
 
 fn erase_cached(batch: &mut Option<Batch>) {
@@ -96,6 +98,8 @@ pub struct Outbox {
     desired: Option<Batch>,
     sequence: u32,
     closed: bool,
+    region: u64,
+    region_bytes: usize,
 }
 
 impl Outbox {
@@ -112,7 +116,31 @@ impl Outbox {
             desired: None,
             sequence,
             closed: false,
+            region: 0,
+            region_bytes: 0,
         }
+    }
+
+    /// Attach a caller-owned shared region (`region`, `bytes`) so pixel payloads
+    /// transfer via bulk `bitmap_batch::FILL` instead of per-pair `CHUNK` IPCs.
+    /// Passing `region == 0` or `bytes < 4` disables region fills and falls back
+    /// to register chunks.
+    pub fn use_region(&mut self, region: u64, bytes: usize) {
+        if region == 0 || bytes < core::mem::size_of::<u32>() {
+            self.region = 0;
+            self.region_bytes = 0;
+        } else {
+            self.region = region;
+            self.region_bytes = bytes;
+        }
+    }
+
+    /// True while the active transaction has written pixels to the attached
+    /// shared region and awaits Display's `Applied` completion (or abandonment).
+    /// Callers sharing one BOOT region across text and bitmap outboxes must not
+    /// write to the shared region while this is true.
+    pub fn region_busy(&self) -> bool {
+        self.region != 0 && self.active.as_ref().is_some_and(|b| b.used_region)
     }
 
     /// Captures one immutable image description. Reflows coalesce only the
@@ -161,6 +189,7 @@ impl Outbox {
             },
             phase: Phase::Begin,
             unsent: None,
+            used_region: false,
         };
         if self.active.is_none() {
             self.active = Some(batch);
@@ -222,6 +251,7 @@ impl Outbox {
             },
             phase: Phase::Clear,
             unsent: None,
+            used_region: false,
         };
         if waiting {
             self.desired = Some(batch);
@@ -279,9 +309,9 @@ impl Outbox {
         if batch.phase == Phase::Awaiting {
             return Poll::Pending;
         }
-        // Validate once per turn, including an unsent cached chunk after Full.
+        // Validate once per turn, including an unsent cached fill/chunk after Full.
         // This remains bounded by the supported 2,304-pixel asset, not input IO.
-        if matches!(batch.phase, Phase::Begin | Phase::Chunk(_)) {
+        if matches!(batch.phase, Phase::Begin | Phase::Fill | Phase::Chunk(_)) {
             let geometry = batch.receipt.geometry.unwrap();
             if pixels.len() != geometry.len() || hash(pixels) != batch.receipt.hash {
                 erase_cached(&mut self.active);
@@ -303,6 +333,40 @@ impl Outbox {
                             sequence,
                             geometry: batch.receipt.geometry.unwrap(),
                         },
+                        Phase::Fill => {
+                            let fill_count = if self.region != 0 {
+                                region_fill_count(pixels.len(), self.region_bytes)
+                            } else {
+                                0
+                            };
+                            if fill_count > 0
+                                && unsafe {
+                                    write_to_region(
+                                        self.region as *mut u8,
+                                        self.region_bytes,
+                                        &pixels[..fill_count],
+                                    )
+                                }
+                            {
+                                batch.used_region = true;
+                                Request::Fill {
+                                    sequence,
+                                    offset: 0,
+                                    count: fill_count,
+                                }
+                            } else {
+                                batch.phase = Phase::Chunk(0);
+                                let count = pixels.len().min(2);
+                                let mut pair = [0; 2];
+                                pair[..count].copy_from_slice(&pixels[..count]);
+                                Request::Chunk {
+                                    sequence,
+                                    offset: 0,
+                                    count,
+                                    pixels: pair,
+                                }
+                            }
+                        }
                         Phase::Chunk(offset) => {
                             let count = (pixels.len() - offset).min(2);
                             let mut pair = [0; 2];
@@ -341,8 +405,16 @@ impl Outbox {
                 Admission::Accepted => {
                     batch.unsent = None;
                     batch.phase = match request {
-                        Request::Begin { .. } => Phase::Chunk(0),
-                        Request::Chunk { offset, count, .. } => {
+                        Request::Begin { geometry, .. } => {
+                            let total = geometry.len();
+                            if self.region != 0 && region_fill_count(total, self.region_bytes) > 0 {
+                                Phase::Fill
+                            } else {
+                                Phase::Chunk(0)
+                            }
+                        }
+                        Request::Fill { offset, count, .. }
+                        | Request::Chunk { offset, count, .. } => {
                             let next = offset + count;
                             if next == batch.receipt.geometry.unwrap().len() {
                                 Phase::Commit
