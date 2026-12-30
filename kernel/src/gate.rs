@@ -164,13 +164,6 @@ fn set_matrix(matrix: u64, id: u32, state: u8) {
     unsafe { AtomicU8::from_ptr((matrix + hhdm() + id as u64) as *mut u8).store(state, Ordering::SeqCst) };
 }
 
-fn activate_matrix(matrix: u64, id: u32) -> Result<u8, u8> {
-    unsafe {
-        AtomicU8::from_ptr((matrix + hhdm() + id as u64) as *mut u8)
-            .compare_exchange(MATRIX_UNSET, MATRIX_ACTIVE, Ordering::SeqCst, Ordering::SeqCst)
-    }
-}
-
 /// Revokes every gate stub targeting `pd` without taking `STATE`.
 /// Called from `ipc_v2::syscall::teardown_pd` right after `OBJECTS.end_incarnation(pd)`
 /// (including from timer IRQ during service restart / `GaveUp`), before `apply_swap` or BSS zeroing.
@@ -274,51 +267,49 @@ fn bind(slot: u32, route: Option<u64>) -> Result<u64, u64> {
     }).flatten();
     if exact.is_none() && reuse.is_none() && st.stubs.len() >= MAX_STUBS { return Err(E_FULL); }
     area(&mut st, areas, caller, callee)?;
-    let (id, reused) = match (exact, reuse) {
-        (Some(i), _) => (i as u32 + 1, false),
-        (None, Some(i)) => {
-            if !live(cap.object, cap.generation) { return Err(E_CLOSED); }
-            let id = i as u32 + 1;
-            st.stubs[i] = Bound { object: cap.object, generation: cap.generation, caller: caller.id, callee: callee.id, entry };
-            STUB_CALLEE[id as usize - 1].store(callee.id, Ordering::Release);
-            (id, true)
-        }
-        (None, None) => {
-            let id = st.stubs.len() as u32 + 1;
-            let at = STUBS + (id as u64 - 1) * STUB_BYTES;
-            let code = sex_gate::build(&sex_gate::Stub {
-                at, matrix: MATRIX + id as u64, id, frame_key: FRAME_KEY,
-                caller_pkru: caller.base_pkru_mask, callee_pkru: callee.base_pkru_mask,
-                caller: caller.id, callee: callee.id, entry, areas,
-            }).map_err(|_| E_RIGHTS)?;
-            let index = ((at - STUBS) / PAGE) as usize;
-            while st.pages.len() <= index {
-                let va = STUBS + st.pages.len() as u64 * PAGE;
-                let frame = page(va, 0, F::empty(), 0xCC)?; // int3 between stubs
-                st.pages.push(frame);
+    let (id, reused) = if let Some(i) = exact {
+        (i as u32 + 1, false)
+    } else {
+        let bound = Bound { object: cap.object, generation: cap.generation, caller: caller.id, callee: callee.id, entry };
+        let (id, reused) = match reuse {
+            Some(i) => {
+                if !live(cap.object, cap.generation) { return Err(E_CLOSED); }
+                st.stubs[i] = bound;
+                (i as u32 + 1, true)
             }
-            unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), (st.pages[index] + hhdm() + at % PAGE) as *mut u8, code.len()) };
-            st.stubs.push(Bound { object: cap.object, generation: cap.generation, caller: caller.id, callee: callee.id, entry });
-            STUB_CALLEE[id as usize - 1].store(callee.id, Ordering::Release);
-            STUB_COUNT.store(st.stubs.len(), Ordering::Release);
-            (id, false)
-        }
+            None => {
+                let id = st.stubs.len() as u32 + 1;
+                let at = STUBS + (id as u64 - 1) * STUB_BYTES;
+                let code = sex_gate::build(&sex_gate::Stub {
+                    at, matrix: MATRIX + id as u64, id, frame_key: FRAME_KEY,
+                    caller_pkru: caller.base_pkru_mask, callee_pkru: callee.base_pkru_mask,
+                    caller: caller.id, callee: callee.id, entry, areas,
+                }).map_err(|_| E_RIGHTS)?;
+                let index = ((at - STUBS) / PAGE) as usize;
+                while st.pages.len() <= index {
+                    let va = STUBS + st.pages.len() as u64 * PAGE;
+                    let frame = page(va, 0, F::empty(), 0xCC)?; // int3 between stubs
+                    st.pages.push(frame);
+                }
+                unsafe { core::ptr::copy_nonoverlapping(code.as_ptr(), (st.pages[index] + hhdm() + at % PAGE) as *mut u8, code.len()) };
+                st.stubs.push(bound);
+                STUB_COUNT.store(st.stubs.len(), Ordering::Release);
+                (id, false)
+            }
+        };
+        STUB_CALLEE[id as usize - 1].store(callee.id, Ordering::Release);
+        (id, reused)
     };
     ON.store(true, Ordering::Release);
     if reused { set_matrix(st.matrix, id, MATRIX_UNSET); }
     // Dekker-paired with `end_incarnation` + `fence(SeqCst)` in `revoke_pd`: check liveness
     // before CAS(0 -> 1) and after so teardown neither flashes `1` nor leaks a dead stub.
     core::sync::atomic::fence(Ordering::SeqCst);
-    if !live(cap.object, cap.generation) {
-        set_matrix(st.matrix, id, MATRIX_REVOKED);
-        return Err(E_CLOSED);
-    }
-    if activate_matrix(st.matrix, id) == Err(MATRIX_REVOKED) { return Err(E_CLOSED); }
+    if !live(cap.object, cap.generation) { set_matrix(st.matrix, id, MATRIX_REVOKED); return Err(E_CLOSED); }
+    let cas = unsafe { AtomicU8::from_ptr((st.matrix + hhdm() + id as u64) as *mut u8).compare_exchange(MATRIX_UNSET, MATRIX_ACTIVE, Ordering::SeqCst, Ordering::SeqCst) };
+    if cas == Err(MATRIX_REVOKED) { return Err(E_CLOSED); }
     core::sync::atomic::fence(Ordering::SeqCst);
-    if !live(cap.object, cap.generation) {
-        set_matrix(st.matrix, id, MATRIX_REVOKED);
-        return Err(E_CLOSED);
-    }
+    if !live(cap.object, cap.generation) { set_matrix(st.matrix, id, MATRIX_REVOKED); return Err(E_CLOSED); }
     Ok(STUBS + (id as u64 - 1) * STUB_BYTES)
 }
 
@@ -333,24 +324,20 @@ fn area(st: &mut State, areas: u64, caller: &ProtectionDomain, callee: &Protecti
     if st.areas.is_empty() { st.areas.push(Area { mask: !0, frame: 0, slots: [0; 64], task: 0 }); }
     if ctx.gate_aux == 0 {
         let free = (1..st.areas.len()).find(|&i| unsafe { (*(st.areas[i].task as *const crate::scheduler::Task)).context.gate_aux } != i as u64);
-        if let Some(index) = free {
-            st.areas[index].task = task as usize;
-            let (frame, index) = (st.areas[index].frame, index as u64);
-            put(frame, sex_gate::frame::DEPTH as u64, 0);
-            put(frame, sex_gate::frame::CUR as u64, caller.base_pkru_mask as u64);
-            put(frame, sex_gate::frame::ACTIVE as u64, 1 << caller.id);
-            ctx.gate_aux = index;
-            unsafe { x86_64::registers::model_specific::Msr::new(TSC_AUX).write(index) };
-        }
-    }
-    if ctx.gate_aux == 0 {
-        let index = st.areas.len() as u64;
-        if index > MAX_AREAS { return Err(E_FULL); }
-        let frame = page(areas + (index << sex_gate::AREA_SHIFT), FRAME_KEY, F::WRITABLE | F::NO_EXECUTE, 0)?;
+        let (index, frame) = if let Some(i) = free {
+            st.areas[i].task = task as usize;
+            (i as u64, st.areas[i].frame)
+        } else {
+            let i = st.areas.len() as u64;
+            if i > MAX_AREAS { return Err(E_FULL); }
+            let frame = page(areas + (i << sex_gate::AREA_SHIFT), FRAME_KEY, F::WRITABLE | F::NO_EXECUTE, 0)?;
+            st.areas.push(Area { mask: 0, frame, slots: [0; 64], task: task as usize });
+            FRAME_OF[i as usize].store(frame, Ordering::Release);
+            (i, frame)
+        };
+        put(frame, sex_gate::frame::DEPTH as u64, 0);
         put(frame, sex_gate::frame::CUR as u64, caller.base_pkru_mask as u64);
         put(frame, sex_gate::frame::ACTIVE as u64, 1 << caller.id);
-        st.areas.push(Area { mask: 0, frame, slots: [0; 64], task: task as usize });
-        FRAME_OF[index as usize].store(frame, Ordering::Release);
         ctx.gate_aux = index;
         unsafe { x86_64::registers::model_specific::Msr::new(TSC_AUX).write(index) };
     }
