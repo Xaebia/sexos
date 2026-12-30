@@ -1,10 +1,12 @@
 //! Pure-Rust `#![no_std]` + `alloc` POSIX USTAR + PAX (`.tar`) encoder and
 //! streaming decoder with unconditional Zip-Slip refusal and bomb guards.
 
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
+
+use crate::path::find_byte;
+use crate::tar::{header_sum_unsigned, is_all_zero_512};
 
 const BLOCK_SIZE: usize = 512;
 const USTAR_NAME_MAX: usize = 100;
@@ -117,37 +119,69 @@ pub struct TarEntry {
 /// - Empty paths (including `.` or `./`)
 ///
 /// Returns the normalized `/`-separated relative path on success.
-pub fn validate_safe_archive_path(raw: &str) -> Result<String, TarError> {
-    if raw.is_empty() || raw.contains('\0') || raw.starts_with('/') || raw.starts_with('\\') {
-        return Err(TarError::UnsafePath(raw.to_string()));
+/// Zero-allocation check for whether `raw` is a valid safe archive path.
+/// Returns `Some(true)` if already clean (no normalization needed),
+/// `Some(false)` if valid after normalization, or `None` if unsafe/empty.
+fn classify_safe_archive_path(raw: &str) -> Option<bool> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'/' || bytes[0] == b'\\' {
+        return None;
     }
-
-    let mut normalized = String::with_capacity(raw.len());
+    let mut seg_start = 0usize;
     let mut first = true;
-
-    for comp in raw.split(['/', '\\']) {
-        if comp.is_empty() || comp == "." {
-            continue;
+    let mut clean = true;
+    let mut non_empty = false;
+    let mut i = 0usize;
+    let len = bytes.len();
+    while i <= len {
+        let b = if i < len { bytes[i] } else { b'/' };
+        if b == 0 {
+            return None;
         }
-        if comp == ".." {
-            return Err(TarError::UnsafePath(raw.to_string()));
+        if b == b'/' || b == b'\\' {
+            if i < len && b == b'\\' {
+                clean = false;
+            }
+            let seg = &bytes[seg_start..i];
+            if seg.is_empty() || seg == b"." {
+                clean = false;
+            } else {
+                if seg == b".." {
+                    return None;
+                }
+                if first && seg.len() >= 2 && seg[0].is_ascii_alphabetic() && seg[1] == b':' {
+                    return None;
+                }
+                first = false;
+                non_empty = true;
+            }
+            seg_start = i + 1;
         }
-        let bytes = comp.as_bytes();
-        if first && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return Err(TarError::UnsafePath(raw.to_string()));
-        }
-        if !first {
-            normalized.push('/');
-        }
-        normalized.push_str(comp);
-        first = false;
+        i += 1;
     }
+    if non_empty { Some(clean) } else { None }
+}
 
-    if normalized.is_empty() {
-        return Err(TarError::UnsafePath(raw.to_string()));
+pub fn validate_safe_archive_path(raw: &str) -> Result<String, TarError> {
+    match classify_safe_archive_path(raw) {
+        None => Err(TarError::UnsafePath(raw.to_string())),
+        Some(true) => Ok(String::from(raw)),
+        Some(false) => {
+            let mut normalized = String::with_capacity(raw.len());
+            let mut first = true;
+            for comp in raw.split(['/', '\\']) {
+                if comp.is_empty() || comp == "." {
+                    continue;
+                }
+                if !first {
+                    normalized.push('/');
+                }
+                normalized.push_str(comp);
+                first = false;
+            }
+            Ok(normalized)
+        }
     }
-
-    Ok(normalized)
 }
 
 /// Unconditionally validates that a symlink at `entry_path` pointing to `target`
@@ -164,11 +198,8 @@ pub fn validate_safe_symlink_target(entry_path: &str, target: &str) -> Result<()
         target: target.to_string(),
     };
 
-    if target.is_empty()
-        || target.contains('\0')
-        || target.starts_with('/')
-        || target.starts_with('\\')
-    {
+    let tb = target.as_bytes();
+    if tb.is_empty() || tb[0] == b'/' || tb[0] == b'\\' || find_byte(tb, 0).is_some() {
         return Err(err());
     }
 
@@ -178,7 +209,9 @@ pub fn validate_safe_symlink_target(entry_path: &str, target: &str) -> Result<()
         return Err(err());
     }
 
-    validate_safe_archive_path(entry_path).map_err(|_| err())?;
+    if classify_safe_archive_path(entry_path).is_none() {
+        return Err(err());
+    }
 
     if target.split(['/', '\\']).any(|comp| comp == "..") {
         return Err(err());
@@ -190,15 +223,7 @@ pub fn validate_safe_symlink_target(entry_path: &str, target: &str) -> Result<()
 /// Computes the POSIX USTAR unsigned header checksum over a 512-byte block,
 /// treating checksum bytes `148..156` as ASCII spaces (`0x20`).
 pub fn compute_header_checksum(header: &[u8; BLOCK_SIZE]) -> u32 {
-    let mut sum: u32 = 0;
-    for (i, &b) in header.iter().enumerate() {
-        if (148..156).contains(&i) {
-            sum += b' ' as u32;
-        } else {
-            sum += b as u32;
-        }
-    }
-    sum
+    header_sum_unsigned(header)
 }
 
 /// Pure-Rust POSIX USTAR + PAX `.tar` encoder.
@@ -221,9 +246,17 @@ impl TarBuilder {
         mode: u32,
         mtime: u64,
     ) -> Result<(), TarError> {
-        let safe_path = validate_safe_archive_path(path)?;
+        let owned;
+        let safe_path: &str = match classify_safe_archive_path(path) {
+            None => return Err(TarError::UnsafePath(path.to_string())),
+            Some(true) => path,
+            Some(false) => {
+                owned = validate_safe_archive_path(path)?;
+                &owned
+            }
+        };
         self.write_entry(
-            &safe_path,
+            safe_path,
             TarEntryKind::Regular,
             mode,
             mtime,
@@ -237,8 +270,8 @@ impl TarBuilder {
 
     /// Appends a directory entry.
     pub fn add_dir(&mut self, path: &str, mode: u32, mtime: u64) -> Result<(), TarError> {
-        let safe_path = validate_safe_archive_path(path)?;
-        let dir_path = format!("{safe_path}/");
+        let mut dir_path = validate_safe_archive_path(path)?;
+        dir_path.push('/');
         self.write_entry(&dir_path, TarEntryKind::Directory, mode, mtime, 0, None)?;
         Ok(())
     }
@@ -288,22 +321,24 @@ impl TarBuilder {
             .unwrap_or(false);
 
         if need_pax_path || need_pax_size || need_pax_link {
-            let mut pax_payload = Vec::new();
+            let mut pax_payload = Vec::with_capacity(path.len() + 32);
             if need_pax_path {
                 append_pax_record(&mut pax_payload, "path", path);
             }
             if need_pax_size {
-                let s = format!("{size}");
-                append_pax_record(&mut pax_payload, "size", &s);
+                let mut sb = [0u8; 20];
+                let s = fmt_u64_stack(size, &mut sb);
+                append_pax_record(&mut pax_payload, "size", s);
             }
             if let Some(t) = link_target {
                 if need_pax_link {
                     append_pax_record(&mut pax_payload, "linkpath", t);
                 }
             }
-            let pax_name = pax_header_name(path);
+            let mut pax_name_buf = [0u8; USTAR_NAME_MAX];
+            let pax_name = pax_header_name_stack(path, &mut pax_name_buf);
             let pax_hdr = build_ustar_header(
-                &pax_name,
+                pax_name,
                 "",
                 b'x',
                 0o644,
@@ -345,6 +380,20 @@ impl TarBuilder {
     }
 }
 
+fn fmt_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // Always valid ASCII digits.
+    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
 fn append_pax_record(out: &mut Vec<u8>, key: &str, value: &str) {
     // Record format: "<total_len> <key>=<value>\n"
     let body_len = 1 + key.len() + 1 + value.len() + 1;
@@ -353,8 +402,15 @@ fn append_pax_record(out: &mut Vec<u8>, key: &str, value: &str) {
         let total = digits + body_len;
         let actual_digits = decimal_digits(total);
         if actual_digits == digits {
-            let line = format!("{total} {key}={value}\n");
-            out.extend_from_slice(line.as_bytes());
+            let mut tmp = [0u8; 20];
+            let s = fmt_u64_stack(total as u64, &mut tmp);
+            out.reserve(total);
+            out.extend_from_slice(s.as_bytes());
+            out.push(b' ');
+            out.extend_from_slice(key.as_bytes());
+            out.push(b'=');
+            out.extend_from_slice(value.as_bytes());
+            out.push(b'\n');
             return;
         }
         digits = actual_digits;
@@ -370,16 +426,19 @@ fn decimal_digits(mut n: usize) -> usize {
     d
 }
 
-fn pax_header_name(path: &str) -> String {
+fn pax_header_name_stack<'a>(path: &str, buf: &'a mut [u8; USTAR_NAME_MAX]) -> &'a str {
     let base = path
         .trim_end_matches('/')
         .rsplit('/')
         .next()
         .unwrap_or("entry");
-    let prefix = "PaxHeaders.0/";
-    let max_base = USTAR_NAME_MAX.saturating_sub(prefix.len());
+    let prefix = b"PaxHeaders.0/";
+    let max_base = USTAR_NAME_MAX - prefix.len();
     let short_base = truncate_ascii_bytes(base, max_base);
-    format!("{prefix}{short_base}")
+    let total = prefix.len() + short_base.len();
+    buf[..prefix.len()].copy_from_slice(prefix);
+    buf[prefix.len()..total].copy_from_slice(short_base.as_bytes());
+    core::str::from_utf8(&buf[..total]).unwrap_or("PaxHeaders.0/entry")
 }
 
 fn truncate_ascii_bytes(s: &str, max_len: usize) -> &str {
@@ -534,7 +593,7 @@ impl<'a> TarReader<'a> {
                 .map_err(|_| TarError::UnexpectedEof)?;
 
             // All-zero block signals end of archive.
-            if hdr.iter().all(|&b| b == 0) {
+            if is_all_zero_512(hdr) {
                 self.offset += BLOCK_SIZE;
                 return Ok(None);
             }
@@ -585,11 +644,15 @@ impl<'a> TarReader<'a> {
                 p
             } else {
                 let name = parse_cstr(&hdr[0..100])?;
-                let prefix = parse_cstr(&hdr[345..500])?;
+                let prefix = if hdr[345] == 0 { "" } else { parse_cstr(&hdr[345..500])? };
                 if prefix.is_empty() {
-                    name.to_string()
+                    String::from(name)
                 } else {
-                    format!("{prefix}/{name}")
+                    let mut combined = String::with_capacity(prefix.len() + 1 + name.len());
+                    combined.push_str(prefix);
+                    combined.push('/');
+                    combined.push_str(name);
+                    combined
                 }
             };
 
@@ -631,8 +694,13 @@ impl<'a> TarReader<'a> {
                 }
             };
 
-            // Unconditional Zip-Slip path-traversal refusal.
-            let safe_path = validate_safe_archive_path(&raw_path)?;
+            // Unconditional Zip-Slip path-traversal refusal (reuses `raw_path`
+            // allocation when already clean).
+            let safe_path = match classify_safe_archive_path(&raw_path) {
+                None => return Err(TarError::UnsafePath(raw_path)),
+                Some(true) => raw_path,
+                Some(false) => validate_safe_archive_path(&raw_path)?,
+            };
 
             // Unconditional escaping symlink refusal.
             let link_target = if kind == TarEntryKind::Symlink {
@@ -740,7 +808,7 @@ fn round_up_block(n: usize) -> Option<usize> {
 }
 
 fn parse_cstr(field: &[u8]) -> Result<&str, TarError> {
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let end = find_byte(field, 0).unwrap_or(field.len());
     core::str::from_utf8(&field[..end]).map_err(|_| TarError::InvalidHeader("non-UTF-8 string"))
 }
 
@@ -781,19 +849,30 @@ fn parse_size(field: &[u8]) -> Result<u64, TarError> {
     parse_octal(field).ok_or(TarError::InvalidHeader("malformed size field"))
 }
 
+fn parse_ascii_u64(b: &[u8]) -> Option<u64> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add(d as u64)?;
+    }
+    Some(v)
+}
+
 fn parse_pax_records(data: &[u8], out: &mut PaxOverrides) -> Result<(), TarError> {
     let mut pos = 0;
     while pos < data.len() {
         let rest = &data[pos..];
-        let space = rest
-            .iter()
-            .position(|&b| b == b' ')
+        let space = find_byte(rest, b' ')
             .ok_or(TarError::InvalidPax("missing length delimiter"))?;
-        let len_str =
-            core::str::from_utf8(&rest[..space]).map_err(|_| TarError::InvalidPax("bad length"))?;
-        let rec_len: usize = len_str
-            .parse()
-            .map_err(|_| TarError::InvalidPax("invalid record length"))?;
+        let rec_len: usize = parse_ascii_u64(&rest[..space])
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or(TarError::InvalidPax("invalid record length"))?;
         if rec_len < space + 3 || rec_len > rest.len() {
             return Err(TarError::InvalidPax("record length out of bounds"));
         }
@@ -802,9 +881,7 @@ fn parse_pax_records(data: &[u8], out: &mut PaxOverrides) -> Result<(), TarError
             return Err(TarError::InvalidPax("missing record newline"));
         }
         let body = &rec[..rec.len() - 1];
-        let eq = body
-            .iter()
-            .position(|&b| b == b'=')
+        let eq = find_byte(body, b'=')
             .ok_or(TarError::InvalidPax("missing '=' in record"))?;
         let key =
             core::str::from_utf8(&body[..eq]).map_err(|_| TarError::InvalidPax("bad key UTF-8"))?;
@@ -815,15 +892,14 @@ fn parse_pax_records(data: &[u8], out: &mut PaxOverrides) -> Result<(), TarError
             "path" => out.path = Some(val.to_string()),
             "linkpath" => out.linkpath = Some(val.to_string()),
             "size" => {
-                let parsed: u64 = val
-                    .parse()
-                    .map_err(|_| TarError::InvalidPax("invalid PAX size"))?;
+                let parsed = parse_ascii_u64(val.as_bytes())
+                    .ok_or(TarError::InvalidPax("invalid PAX size"))?;
                 out.size = Some(parsed);
             }
             "mtime" => {
                 // PAX mtime may have fractional seconds (e.g. "1700000000.123").
                 let secs_str = val.split('.').next().unwrap_or(val);
-                if let Ok(secs) = secs_str.parse::<u64>() {
+                if let Some(secs) = parse_ascii_u64(secs_str.as_bytes()) {
                     out.mtime = Some(secs);
                 }
             }
@@ -838,6 +914,7 @@ fn parse_pax_records(data: &[u8], out: &mut PaxOverrides) -> Result<(), TarError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     /// Helper that crafts a raw USTAR tar bypassing `TarBuilder` validation,
     /// used to verify `TarReader` unconditionally rejects malicious archives.

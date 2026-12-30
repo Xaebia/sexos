@@ -244,7 +244,15 @@ pub(crate) struct SrcReader<'a, S: ByteSource + ?Sized> {
 
 impl<'a, S: ByteSource + ?Sized> SrcReader<'a, S> {
     pub fn new(src: &'a S, start: u64, end: u64) -> Self {
-        Self { src, pos: start, end, buf: vec![0; SRC_BUF], buf_pos: 0, buf_len: 0 }
+        let cap = end.saturating_sub(start).min(SRC_BUF as u64) as usize;
+        Self { src, pos: start, end, buf: vec![0; cap], buf_pos: 0, buf_len: 0 }
+    }
+
+    /// Zero-allocation reader that delegates directly to `src.read_at`.
+    /// Ideal when wrapped by an outer buffered reader (`BufIn`) or pumped
+    /// directly into a caller-managed chunk buffer.
+    pub fn unbuffered(src: &'a S, start: u64, end: u64) -> Self {
+        Self { src, pos: start, end, buf: Vec::new(), buf_pos: 0, buf_len: 0 }
     }
 }
 
@@ -254,7 +262,19 @@ impl<S: ByteSource + ?Sized> Input for SrcReader<'_, S> {
             if self.pos >= self.end || out.is_empty() {
                 return Ok(0);
             }
-            let want = ((self.end - self.pos).min(SRC_BUF as u64)) as usize;
+            let rem = self.end - self.pos;
+            // Bypass internal buffer for large or unbuffered reads to avoid
+            // an extra copy through `self.buf`.
+            if out.len() >= self.buf.len() {
+                let want = rem.min(out.len() as u64) as usize;
+                let n = self.src.read_at(self.pos, &mut out[..want]).map_err(Error::Source)?;
+                if n == 0 {
+                    return Err(Error::Corrupt("archive is truncated"));
+                }
+                self.pos += n as u64;
+                return Ok(n);
+            }
+            let want = rem.min(self.buf.len() as u64) as usize;
             let n = self.src.read_at(self.pos, &mut self.buf[..want]).map_err(Error::Source)?;
             if n == 0 {
                 return Err(Error::Corrupt("archive is truncated"));
