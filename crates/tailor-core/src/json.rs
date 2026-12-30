@@ -3,9 +3,81 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write;
 
 const MAX_DEPTH: usize = 64;
+const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+const HI3: u64 = 0xE0E0_E0E0_E0E0_E0E0;
+const QUOT_SPLAT: u64 = 0x2222_2222_2222_2222;
+const BSL_SPLAT: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+#[inline(always)]
+fn eq_mask(word: u64, splat: u64) -> u64 {
+    let x = word ^ splat;
+    !(((x & LO7).wrapping_add(LO7)) | x | LO7)
+}
+
+#[inline(always)]
+fn find_mask<F: Fn(u64) -> u64, G: Fn(u8) -> bool>(hay: &[u8], mask_fn: F, byte_fn: G) -> Option<usize> {
+    let len = hay.len();
+    let mut i = 0;
+    while i + 32 <= len {
+        let m0 = mask_fn(u64::from_le_bytes(hay[i..i + 8].try_into().unwrap()));
+        let m1 = mask_fn(u64::from_le_bytes(hay[i + 8..i + 16].try_into().unwrap()));
+        let m2 = mask_fn(u64::from_le_bytes(hay[i + 16..i + 24].try_into().unwrap()));
+        let m3 = mask_fn(u64::from_le_bytes(hay[i + 24..i + 32].try_into().unwrap()));
+        if (m0 | m1 | m2 | m3) != 0 {
+            if m0 != 0 { return Some(i + (m0.trailing_zeros() >> 3) as usize); }
+            if m1 != 0 { return Some(i + 8 + (m1.trailing_zeros() >> 3) as usize); }
+            if m2 != 0 { return Some(i + 16 + (m2.trailing_zeros() >> 3) as usize); }
+            return Some(i + 24 + (m3.trailing_zeros() >> 3) as usize);
+        }
+        i += 32;
+    }
+    while i + 8 <= len {
+        let m = mask_fn(u64::from_le_bytes(hay[i..i + 8].try_into().unwrap()));
+        if m != 0 { return Some(i + (m.trailing_zeros() >> 3) as usize); }
+        i += 8;
+    }
+    while i < len {
+        if byte_fn(hay[i]) { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+/// 32-byte-unrolled borrow-free SWAR search for `needle` in `hay` (shared with `sse`).
+#[inline]
+pub(crate) fn find_byte(hay: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from_ne_bytes([needle; 8]);
+    find_mask(hay, |w| eq_mask(w, splat), |b| b == needle)
+}
+
+/// 32-byte-unrolled borrow-free SWAR scan for JSON-escaped bytes (`"`, `\`, or `< 0x20`).
+#[inline]
+fn find_json_escape(hay: &[u8]) -> Option<usize> {
+    find_mask(
+        hay,
+        |w| eq_mask(w & HI3, 0) | eq_mask(w, QUOT_SPLAT) | eq_mask(w, BSL_SPLAT),
+        |b| b < 0x20 || b == b'"' || b == b'\\',
+    )
+}
+
+#[inline]
+fn format_u64(mut n: u64, neg: bool) -> String {
+    let mut buf = [0u8; 24];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 { break; }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    String::from(core::str::from_utf8(&buf[i..]).unwrap())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsonError {
@@ -33,15 +105,11 @@ impl JsonValue {
     }
 
     pub fn int(n: i64) -> Self {
-        let mut s = String::new();
-        let _ = write!(&mut s, "{}", n);
-        Self::Number(s)
+        Self::Number(format_u64(n.unsigned_abs(), n < 0))
     }
 
     pub fn uint(n: u64) -> Self {
-        let mut s = String::new();
-        let _ = write!(&mut s, "{}", n);
-        Self::Number(s)
+        Self::Number(format_u64(n, false))
     }
 
     pub fn object(entries: Vec<(String, JsonValue)>) -> Self {
@@ -125,21 +193,34 @@ impl JsonValue {
 }
 
 pub fn escape_string(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let Some(rel) = find_json_escape(&bytes[start..]) else {
+            out.push_str(&s[start..]);
+            break;
+        };
+        let at = start + rel;
+        if at > start {
+            out.push_str(&s[start..at]);
         }
+        let b = bytes[at];
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            _ => {
+                let esc = [b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xF) as usize]];
+                out.push_str(core::str::from_utf8(&esc).unwrap());
+            }
+        }
+        start = at + 1;
     }
     out.push('"');
 }
@@ -210,12 +291,13 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
+        let bytes = self.bytes;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if b > b' ' || !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 break;
             }
+            self.pos += 1;
         }
     }
 
@@ -272,65 +354,65 @@ impl<'a> Parser<'a> {
             return Err(JsonError::UnexpectedChar(self.pos));
         }
         let mut out = String::new();
-        while let Some(b) = self.peek() {
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(out);
+        while self.pos < self.bytes.len() {
+            let start = self.pos;
+            let rel = find_json_escape(&self.bytes[start..]).ok_or(JsonError::UnexpectedEof)?;
+            let at = start + rel;
+            let b = self.bytes[at];
+            if b == b'"' {
+                let slice = core::str::from_utf8(&self.bytes[start..at])
+                    .map_err(|_| JsonError::UnexpectedChar(start))?;
+                self.pos = at + 1;
+                if out.is_empty() {
+                    return Ok(String::from(slice));
                 }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc_pos = self.pos;
-                    let esc = self.next().ok_or(JsonError::UnexpectedEof)?;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{08}'),
-                        b'f' => out.push('\u{0C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            if (0xD800..=0xDBFF).contains(&code) {
-                                // High surrogate: must be followed by \uXXXX low surrogate.
-                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                    return Err(JsonError::InvalidEscape(esc_pos));
-                                }
-                                self.pos += 2;
-                                let low = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&low) {
-                                    return Err(JsonError::InvalidEscape(esc_pos));
-                                }
-                                let cp = 0x10000
-                                    + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
-                                let ch =
-                                    char::from_u32(cp).ok_or(JsonError::InvalidEscape(esc_pos))?;
-                                out.push(ch);
-                            } else {
-                                let ch = char::from_u32(code as u32)
-                                    .ok_or(JsonError::InvalidEscape(esc_pos))?;
-                                out.push(ch);
-                            }
+                out.push_str(slice);
+                return Ok(out);
+            }
+            if b < 0x20 {
+                return Err(JsonError::UnexpectedChar(at));
+            }
+            if at > start {
+                let slice = core::str::from_utf8(&self.bytes[start..at])
+                    .map_err(|_| JsonError::UnexpectedChar(start))?;
+                out.push_str(slice);
+            }
+            self.pos = at + 1;
+            let esc_pos = self.pos;
+            let esc = self.next().ok_or(JsonError::UnexpectedEof)?;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{08}'),
+                b'f' => out.push('\u{0C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let code = self.parse_hex4()?;
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        // High surrogate: must be followed by \uXXXX low surrogate.
+                        if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                            return Err(JsonError::InvalidEscape(esc_pos));
                         }
-                        _ => return Err(JsonError::InvalidEscape(esc_pos)),
+                        self.pos += 2;
+                        let low = self.parse_hex4()?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return Err(JsonError::InvalidEscape(esc_pos));
+                        }
+                        let cp = 0x10000
+                            + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                        let ch =
+                            char::from_u32(cp).ok_or(JsonError::InvalidEscape(esc_pos))?;
+                        out.push(ch);
+                    } else {
+                        let ch = char::from_u32(code as u32)
+                            .ok_or(JsonError::InvalidEscape(esc_pos))?;
+                        out.push(ch);
                     }
                 }
-                c if c < 0x20 => return Err(JsonError::UnexpectedChar(self.pos)),
-                _ => {
-                    // Copy a contiguous run of valid unescaped UTF-8 bytes.
-                    let start = self.pos;
-                    while let Some(ch_b) = self.peek() {
-                        if ch_b == b'"' || ch_b == b'\\' || ch_b < 0x20 {
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                    let slice = core::str::from_utf8(&self.bytes[start..self.pos])
-                        .map_err(|_| JsonError::UnexpectedChar(start))?;
-                    out.push_str(slice);
-                }
+                _ => return Err(JsonError::InvalidEscape(esc_pos)),
             }
         }
         Err(JsonError::UnexpectedEof)
@@ -479,5 +561,50 @@ mod tests {
             s.push(']');
         }
         assert_eq!(parse(&s), Err(JsonError::DepthExceeded));
+    }
+
+    #[test]
+    fn swar_escape_borrow_pairs_controls_and_int_bounds() {
+        for needle in 0u8..=255 {
+            let pair = needle ^ 1;
+            for len in 0..72 {
+                let mut buf = vec![needle.wrapping_add(31); len];
+                assert_eq!(find_byte(&buf, needle), None);
+                if len >= 2 {
+                    for pos in 0..len - 1 {
+                        buf[pos] = pair;
+                        buf[pos + 1] = needle.wrapping_add(13);
+                        assert_eq!(find_byte(&buf, needle), None);
+                        buf[pos + 1] = needle;
+                        assert_eq!(find_byte(&buf, needle), Some(pos + 1));
+                        buf[pos] = needle.wrapping_add(31);
+                        buf[pos + 1] = needle.wrapping_add(31);
+                    }
+                }
+            }
+        }
+        for len in 0..72 {
+            let mut buf = vec![b'a'; len];
+            assert_eq!(find_json_escape(&buf), None);
+            for pos in 0..len {
+                for b in [0x00u8, 0x08, 0x0C, 0x1F, b'"', b'\\', 0x20, 0x23, 0x5D, 0x7F, 0x80, 0xFF] {
+                    buf[pos] = b;
+                    let expected = (b < 0x20 || b == b'"' || b == b'\\').then_some(pos);
+                    assert_eq!(find_json_escape(&buf), expected);
+                }
+                buf[pos] = b'a';
+            }
+        }
+        let mut all_ctrl = String::new();
+        for b in 0u8..0x20 {
+            all_ctrl.push(b as char);
+        }
+        let enc = encode(&JsonValue::str(all_ctrl.as_str()));
+        assert!(enc.contains("\\u0000") && enc.contains("\\b") && enc.contains("\\f") && enc.contains("\\u001f"));
+        assert_eq!(parse(&enc).unwrap().as_str(), Some(all_ctrl.as_str()));
+        assert_eq!(JsonValue::int(i64::MIN).as_i64(), Some(i64::MIN));
+        assert_eq!(JsonValue::int(0).as_i64(), Some(0));
+        assert_eq!(JsonValue::uint(u64::MAX).as_u64(), Some(u64::MAX));
+        assert_eq!(parse("\"raw\x01ctrl\""), Err(JsonError::UnexpectedChar(4)));
     }
 }
