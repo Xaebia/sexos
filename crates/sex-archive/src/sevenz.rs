@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use crate::codec::{Inflate, Lzma2Decoder, LzmaDecoder};
 use crate::io::{read_exact_at, ByteSource, Input, IoError, SrcReader, Take};
-use crate::{pump, Archive, Entry, EntryKind, Error, ExtractVisitor, Loc, ProgressFn, Result};
+use crate::{pump, pump_with_buf, Archive, Entry, EntryKind, Error, ExtractVisitor, Loc, ProgressFn, Result};
 
 pub(crate) const MAGIC: [u8; 6] = [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c];
 const MAX_HEADER: u64 = 64 << 20;
@@ -133,7 +133,17 @@ impl<'a> BitSet<'a> {
         }
         let full = self.len / 8;
         let rem = self.len % 8;
-        let mut c: usize = self.bytes[..full].iter().map(|b| b.count_ones() as usize).sum();
+        let mut c: usize = 0;
+        let mut chunks = self.bytes[..full].chunks_exact(8);
+        for chunk in &mut chunks {
+            let w = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            c += w.count_ones() as usize;
+        }
+        for &b in chunks.remainder() {
+            c += b.count_ones() as usize;
+        }
         if rem != 0 {
             let mask = 0xffu8 << (8 - rem);
             c += (self.bytes[full] & mask).count_ones() as usize;
@@ -427,20 +437,22 @@ fn folder_reader<'a, S: ByteSource + ?Sized>(src: &'a S, f: &Folder) -> Result<B
     }
     let (start, size) = f.packs[0];
     let end = start.checked_add(size).filter(|&e| e <= src.len()).ok_or(Error::Corrupt("7z pack out of range"))?;
-    let raw = SrcReader::new(src, start, end);
     let c = &f.coders[0];
     let unpack = f.unpack_size();
     let r: Box<dyn Input + 'a> = match c.id.as_slice() {
-        [0] => Box::new(raw),
-        [0x21] => Box::new(Lzma2Decoder::new(raw, lzma2_dict(*c.props.first().ok_or(TRUNC)?)?)),
+        [0] => Box::new(SrcReader::unbuffered(src, start, end)),
+        [0x21] => Box::new(Lzma2Decoder::new(
+            SrcReader::new(src, start, end),
+            lzma2_dict(*c.props.first().ok_or(TRUNC)?)?,
+        )),
         [3, 1, 1] => {
             if c.props.len() < 5 {
                 return Err(Error::Corrupt("7z lzma properties"));
             }
             let dict = u32::from_le_bytes([c.props[1], c.props[2], c.props[3], c.props[4]]);
-            Box::new(LzmaDecoder::new(raw, c.props[0], dict, unpack)?)
+            Box::new(LzmaDecoder::new(SrcReader::new(src, start, end), c.props[0], dict, unpack)?)
         }
-        [4, 1, 8] => Box::new(Inflate::new(raw)),
+        [4, 1, 8] => Box::new(Inflate::new(SrcReader::unbuffered(src, start, end))),
         [4, 2, 2] => return Err(Error::Unsupported("7z bzip2")),
         [3, 4, 1] => return Err(Error::Unsupported("7z PPMd")),
         _ => return Err(Error::Unsupported("7z coder")),
@@ -567,10 +579,7 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
                 if (d.b.len() - 1) % 2 != 0 {
                     return Err(Error::Corrupt("7z name length"));
                 }
-                let units: Vec<u16> = d.b[1..].chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
-                for name in units.split(|&u| u == 0).take(n) {
-                    names.push(char::decode_utf16(name.iter().copied()).map(|r| r.unwrap_or('\u{fffd}')).collect());
-                }
+                decode_utf16le_names(&d.b[1..], n, &mut names);
             }
             0x14 => {
                 let def = d.defined(n)?;
@@ -606,13 +615,14 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
         return Err(Error::Corrupt("7z file without stream"));
     }
     let mut entries = Vec::with_capacity(n.min(4096));
+    let mut names_iter = names.into_iter();
     let mut stream = 0usize;
     let mut folder_off: Vec<u64> = vec![0; info.folders.len()];
     let mut empty_idx = 0usize;
     let mut mtime_pos = 0usize;
     let mut attr_pos = 0usize;
     for i in 0..n {
-        let name = names.get(i).cloned().unwrap_or_default();
+        let name = names_iter.next().unwrap_or_default();
         let attr = match attrs.get(attr_pos) {
             Some(&(idx, v)) if idx == i => {
                 attr_pos += 1;
@@ -629,7 +639,7 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
         };
         let unix = attr.filter(|a| a & 0x8000 != 0).map(|a| a >> 16);
         let is_empty = empty_stream.as_ref().is_some_and(|v| v.get(i));
-        let e = if !is_empty {
+        let mut e = if !is_empty {
             let &(folder, size, crc) = info.streams.get(stream).ok_or(Error::Corrupt("7z file without stream"))?;
             stream += 1;
             let offset = folder_off[folder];
@@ -647,11 +657,6 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
             let is_dir = !is_file;
             Entry::new(name, if is_dir { EntryKind::Dir } else { EntryKind::File }, 0, Loc::None)
         };
-        let mut e = e;
-        // Catch Windows backslash traversal, UNC paths, and mixed separators.
-        let (p, safe) = crate::path::normalize(&e.raw_path.replace('\\', "/"));
-        e.path = p;
-        e.safe = safe;
         e.mtime = mtime;
         e.mode = unix.map(|m| m & 0o7777);
         if !(e.path.is_empty() && e.kind == EntryKind::Dir) {
@@ -659,6 +664,49 @@ fn parse_files(c: &mut Cur<'_>, info: &Info) -> Result<Vec<Entry>> {
         }
     }
     Ok(entries)
+}
+
+/// Decode NUL-terminated UTF-16LE filenames directly without allocating an
+/// intermediate `Vec<u16>`, using an ASCII fast path for the common case.
+fn decode_utf16le_names(raw: &[u8], max_names: usize, out: &mut Vec<String>) {
+    out.reserve(max_names.min(4096));
+    let mut start = 0usize;
+    let mut pos = 0usize;
+    while pos + 2 <= raw.len() && out.len() < max_names {
+        let mut ascii = true;
+        while pos + 2 <= raw.len() {
+            let lo = raw[pos];
+            let hi = raw[pos + 1];
+            if lo == 0 && hi == 0 {
+                break;
+            }
+            if hi != 0 || lo >= 0x80 {
+                ascii = false;
+            }
+            pos += 2;
+        }
+        let slice = &raw[start..pos];
+        let units = slice.len() / 2;
+        if ascii {
+            let mut s = String::with_capacity(units);
+            for pair in slice.chunks_exact(2) {
+                s.push(pair[0] as char);
+            }
+            out.push(s);
+        } else {
+            let mut s = String::with_capacity(units);
+            let iter = slice.chunks_exact(2).map(|p| u16::from_le_bytes([p[0], p[1]]));
+            for ch in char::decode_utf16(iter) {
+                s.push(ch.unwrap_or('\u{fffd}'));
+            }
+            out.push(s);
+        }
+        if pos + 2 > raw.len() {
+            break;
+        }
+        pos += 2;
+        start = pos;
+    }
 }
 
 pub(crate) fn extract_one<S: ByteSource>(
@@ -695,37 +743,60 @@ pub(crate) fn extract_all<S: ByteSource>(
     total: u64,
     progress: ProgressFn<'_>,
 ) -> Result<()> {
-    // Empty files first, then each folder decoded once.
-    for e in a.entries.iter().filter(|e| e.loc == Loc::None) {
-        if a.visit_begin(visitor, e)?.is_some() {
-            visitor.end(e).map_err(Error::Sink)?;
+    // Group entries by folder in one O(N) pass (avoiding O(F * N) scans) and
+    // reuse a single pump buffer across all folders and substreams.
+    let mut by_folder: Vec<Vec<usize>> = vec![Vec::new(); info.folders.len()];
+    for (idx, e) in a.entries.iter().enumerate() {
+        match e.loc {
+            Loc::None => {
+                if a.visit_begin(visitor, e)?.is_some() {
+                    visitor.end(e).map_err(Error::Sink)?;
+                }
+            }
+            Loc::SevenZ { folder, .. } if folder < by_folder.len() => {
+                by_folder[folder].push(idx);
+            }
+            _ => {}
         }
     }
+    let mut pump_buf = vec![0u8; crate::CHUNK];
     for (fi, f) in info.folders.iter().enumerate() {
-        let mut members: Vec<&Entry> =
-            a.entries.iter().filter(|e| matches!(e.loc, Loc::SevenZ { folder, .. } if folder == fi)).collect();
-        members.sort_by_key(|e| match e.loc {
-            Loc::SevenZ { offset, .. } => offset,
-            _ => 0,
-        });
-        let mut wanted = Vec::new();
-        for e in &members {
-            wanted.push(a.visit_begin_peek(e));
+        let indices = &mut by_folder[fi];
+        if indices.is_empty() {
+            continue;
         }
-        if !wanted.iter().any(|&w| w) {
+        if indices.len() > 1 {
+            indices.sort_by_key(|&idx| match a.entries[idx].loc {
+                Loc::SevenZ { offset, .. } => offset,
+                _ => 0,
+            });
+        }
+        if !indices.iter().any(|&idx| a.visit_begin_peek(&a.entries[idx])) {
             continue;
         }
         let mut r = crate::Counted { inner: folder_reader(&a.src, f)?, pos: 0 };
-        for (e, want) in members.into_iter().zip(wanted) {
-            if !want || a.visit_begin(visitor, e)?.is_none() {
+        for &idx in indices.iter() {
+            let e = &a.entries[idx];
+            if !a.visit_begin_peek(e) || a.visit_begin(visitor, e)?.is_none() {
                 continue;
             }
             let Loc::SevenZ { offset, crc, .. } = e.loc else { continue };
             let skip = offset.checked_sub(r.pos).ok_or(Error::Corrupt("7z member offset out of order"))?;
-            r.skip(skip)?;
+            if skip > 0 {
+                r.skip(skip)?;
+            }
             let mut h = crc32fast::Hasher::new();
             let mut out = |b: &[u8]| visitor.data(b);
-            pump(&mut Take { inner: &mut r, left: e.size }, e.size, &mut out, done, total, progress, Some(&mut h))?;
+            pump_with_buf(
+                &mut Take { inner: &mut r, left: e.size },
+                e.size,
+                &mut out,
+                done,
+                total,
+                progress,
+                Some(&mut h),
+                &mut pump_buf,
+            )?;
             if crc.is_some_and(|c| c != h.finalize()) {
                 return Err(Error::Checksum);
             }

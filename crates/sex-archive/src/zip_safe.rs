@@ -2,9 +2,16 @@
 //! parser and Stored/Deflate writer with CRC32 validation, unconditional Zip-Slip
 //! refusal, and Zip-Bomb ratio/size caps.
 
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
+
+use miniz_oxide::deflate::core::{
+    compress, create_comp_flags_from_zip_params, CompressorOxide, TDEFLFlush, TDEFLStatus,
+};
+use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+use miniz_oxide::inflate::TINFLStatus;
 
 use crate::tar_ustar_pax::{validate_safe_archive_path, validate_safe_symlink_target};
 
@@ -193,10 +200,21 @@ struct CdRecord {
 }
 
 /// Pure-Rust `.zip` archive writer supporting Stored and Deflate entries.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ZipWriter {
     buf: Vec<u8>,
     records: Vec<CdRecord>,
+    compressor: Option<Box<CompressorOxide>>,
+    deflate_scratch: Vec<u8>,
+}
+
+impl fmt::Debug for ZipWriter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ZipWriter")
+            .field("buf_len", &self.buf.len())
+            .field("records", &self.records)
+            .finish()
+    }
 }
 
 impl ZipWriter {
@@ -204,6 +222,41 @@ impl ZipWriter {
         Self {
             buf: Vec::new(),
             records: Vec::new(),
+            compressor: None,
+            deflate_scratch: Vec::new(),
+        }
+    }
+
+    fn deflate_into_scratch(&mut self, data: &[u8]) -> usize {
+        let flags = create_comp_flags_from_zip_params(6, 0, 0);
+        let comp = match self.compressor.as_mut() {
+            Some(c) => {
+                c.reset();
+                c
+            }
+            None => self.compressor.insert(Box::new(CompressorOxide::new(flags))),
+        };
+        let min_cap = (data.len() / 2).max(64);
+        if self.deflate_scratch.len() < min_cap {
+            self.deflate_scratch.resize(min_cap, 0);
+        }
+        let mut rem = data;
+        let mut out_pos = 0usize;
+        loop {
+            let (status, bytes_in, bytes_out) =
+                compress(comp, rem, &mut self.deflate_scratch[out_pos..], TDEFLFlush::Finish);
+            out_pos += bytes_out;
+            match status {
+                TDEFLStatus::Done => return out_pos,
+                TDEFLStatus::Okay if bytes_in <= rem.len() => {
+                    rem = &rem[bytes_in..];
+                    if self.deflate_scratch.len().saturating_sub(out_pos) < 64 {
+                        let new_len = self.deflate_scratch.len().saturating_mul(2).max(128);
+                        self.deflate_scratch.resize(new_len, 0);
+                    }
+                }
+                _ => return out_pos,
+            }
         }
     }
 
@@ -217,19 +270,31 @@ impl ZipWriter {
         let safe_path =
             validate_safe_archive_path(path).map_err(|_| ZipError::UnsafePath(path.to_string()))?;
         let crc = crc32fast::hash(data);
-        let compressed = match compression {
-            ZipCompression::Stored => data.to_vec(),
-            ZipCompression::Deflate => miniz_oxide::deflate::compress_to_vec(data, 6),
-        };
         let attrs = (S_IFREG | 0o644) << 16;
-        self.write_entry(
-            safe_path.as_bytes(),
-            compression.method_id(),
-            crc,
-            &compressed,
-            data.len(),
-            attrs,
-        )
+        match compression {
+            ZipCompression::Stored => self.write_entry(
+                safe_path.as_bytes(),
+                METHOD_STORED,
+                crc,
+                data,
+                data.len(),
+                attrs,
+            ),
+            ZipCompression::Deflate => {
+                let comp_len = self.deflate_into_scratch(data);
+                let scratch = core::mem::take(&mut self.deflate_scratch);
+                let res = self.write_entry(
+                    safe_path.as_bytes(),
+                    METHOD_DEFLATE,
+                    crc,
+                    &scratch[..comp_len],
+                    data.len(),
+                    attrs,
+                );
+                self.deflate_scratch = scratch;
+                res
+            }
+        }
     }
 
     /// Adds a directory entry.
@@ -267,45 +332,36 @@ impl ZipWriter {
 
     /// Writes the Central Directory and EOCD and returns the complete `.zip` bytes.
     pub fn finish(mut self) -> Vec<u8> {
+        let cd_bytes: usize = self.records.iter().map(|r| 46 + r.name.len()).sum();
+        self.buf.reserve(cd_bytes + 22);
         let cd_offset = self.buf.len() as u32;
         for rec in &self.records {
-            self.buf.extend_from_slice(&SIG_CDH);
-            self.buf
-                .extend_from_slice(&VERSION_MADE_BY_UNIX.to_le_bytes());
-            self.buf.extend_from_slice(&VERSION_NEEDED.to_le_bytes());
-            self.buf.extend_from_slice(&FLAG_UTF8.to_le_bytes());
-            self.buf.extend_from_slice(&rec.method.to_le_bytes());
-            self.buf.extend_from_slice(&0u16.to_le_bytes()); // mtime
-            self.buf.extend_from_slice(&0u16.to_le_bytes()); // mdate
-            self.buf.extend_from_slice(&rec.crc32.to_le_bytes());
-            self.buf
-                .extend_from_slice(&rec.compressed_size.to_le_bytes());
-            self.buf
-                .extend_from_slice(&rec.uncompressed_size.to_le_bytes());
-            self.buf
-                .extend_from_slice(&(rec.name.len() as u16).to_le_bytes());
-            self.buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            self.buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
-            self.buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
-            self.buf.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-            self.buf
-                .extend_from_slice(&rec.external_attrs.to_le_bytes());
-            self.buf
-                .extend_from_slice(&rec.local_header_offset.to_le_bytes());
+            let mut cdh = [0u8; 46];
+            cdh[0..4].copy_from_slice(&SIG_CDH);
+            cdh[4..6].copy_from_slice(&VERSION_MADE_BY_UNIX.to_le_bytes());
+            cdh[6..8].copy_from_slice(&VERSION_NEEDED.to_le_bytes());
+            cdh[8..10].copy_from_slice(&FLAG_UTF8.to_le_bytes());
+            cdh[10..12].copy_from_slice(&rec.method.to_le_bytes());
+            cdh[16..20].copy_from_slice(&rec.crc32.to_le_bytes());
+            cdh[20..24].copy_from_slice(&rec.compressed_size.to_le_bytes());
+            cdh[24..28].copy_from_slice(&rec.uncompressed_size.to_le_bytes());
+            cdh[28..30].copy_from_slice(&(rec.name.len() as u16).to_le_bytes());
+            cdh[38..42].copy_from_slice(&rec.external_attrs.to_le_bytes());
+            cdh[42..46].copy_from_slice(&rec.local_header_offset.to_le_bytes());
+            self.buf.extend_from_slice(&cdh);
             self.buf.extend_from_slice(&rec.name);
         }
         let cd_size = (self.buf.len() as u32).saturating_sub(cd_offset);
         let count = self.records.len() as u16;
 
         // End of Central Directory (22 bytes, no comment).
-        self.buf.extend_from_slice(&SIG_EOCD);
-        self.buf.extend_from_slice(&0u16.to_le_bytes()); // disk number
-        self.buf.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
-        self.buf.extend_from_slice(&count.to_le_bytes()); // entries on disk
-        self.buf.extend_from_slice(&count.to_le_bytes()); // total entries
-        self.buf.extend_from_slice(&cd_size.to_le_bytes());
-        self.buf.extend_from_slice(&cd_offset.to_le_bytes());
-        self.buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&SIG_EOCD);
+        eocd[8..10].copy_from_slice(&count.to_le_bytes());
+        eocd[10..12].copy_from_slice(&count.to_le_bytes());
+        eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+        self.buf.extend_from_slice(&eocd);
 
         self.buf
     }
@@ -329,17 +385,17 @@ impl ZipWriter {
             .map_err(|_| ZipError::InvalidArchive("archive exceeds 32-bit zip limit"))?;
 
         // Local File Header (30 bytes + name + payload).
-        self.buf.extend_from_slice(&SIG_LFH);
-        self.buf.extend_from_slice(&VERSION_NEEDED.to_le_bytes());
-        self.buf.extend_from_slice(&FLAG_UTF8.to_le_bytes());
-        self.buf.extend_from_slice(&method.to_le_bytes());
-        self.buf.extend_from_slice(&0u16.to_le_bytes()); // mtime
-        self.buf.extend_from_slice(&0u16.to_le_bytes()); // mdate
-        self.buf.extend_from_slice(&crc32.to_le_bytes());
-        self.buf.extend_from_slice(&csize.to_le_bytes());
-        self.buf.extend_from_slice(&usize_32.to_le_bytes());
-        self.buf.extend_from_slice(&name_len.to_le_bytes());
-        self.buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        let mut lfh = [0u8; 30];
+        lfh[0..4].copy_from_slice(&SIG_LFH);
+        lfh[4..6].copy_from_slice(&VERSION_NEEDED.to_le_bytes());
+        lfh[6..8].copy_from_slice(&FLAG_UTF8.to_le_bytes());
+        lfh[8..10].copy_from_slice(&method.to_le_bytes());
+        lfh[14..18].copy_from_slice(&crc32.to_le_bytes());
+        lfh[18..22].copy_from_slice(&csize.to_le_bytes());
+        lfh[22..26].copy_from_slice(&usize_32.to_le_bytes());
+        lfh[26..28].copy_from_slice(&name_len.to_le_bytes());
+        self.buf.reserve(30 + name.len() + compressed.len());
+        self.buf.extend_from_slice(&lfh);
         self.buf.extend_from_slice(name);
         self.buf.extend_from_slice(compressed);
 
@@ -518,6 +574,14 @@ impl<'a> ZipReader<'a> {
     /// decompressing with bomb-limit enforcement, validating CRC32, and
     /// verifying symlink targets against Zip-Slip escapes.
     pub fn extract(&self, index: usize) -> Result<Vec<u8>, ZipError> {
+        self.extract_with_state(index, None)
+    }
+
+    fn extract_with_state(
+        &self,
+        index: usize,
+        mut decomp_state: Option<&mut Option<Box<DecompressorOxide>>>,
+    ) -> Result<Vec<u8>, ZipError> {
         let entry = self
             .entries
             .get(index)
@@ -574,17 +638,21 @@ impl<'a> ZipReader<'a> {
             return Err(ZipError::UnexpectedEof);
         }
 
-        let local_raw_name = core::str::from_utf8(&self.data[local_name_start..local_name_end])
+        let local_name_bytes = &self.data[local_name_start..local_name_end];
+        let local_raw_name = core::str::from_utf8(local_name_bytes)
             .map_err(|_| ZipError::InvalidArchive("non-UTF-8 local zip filename"))?;
         let local_to_check = if entry.is_dir {
             local_raw_name.trim_end_matches('/')
         } else {
             local_raw_name
         };
-        let local_safe = validate_safe_archive_path(local_to_check)
-            .map_err(|_| ZipError::UnsafePath(local_raw_name.to_string()))?;
-        if local_safe != entry.path {
-            return Err(ZipError::InvalidArchive("local header filename mismatch"));
+        // Fast path: `entry.path` was already validated by `validate_safe_archive_path`.
+        if local_to_check != entry.path {
+            let local_safe = validate_safe_archive_path(local_to_check)
+                .map_err(|_| ZipError::UnsafePath(local_raw_name.to_string()))?;
+            if local_safe != entry.path {
+                return Err(ZipError::InvalidArchive("local header filename mismatch"));
+            }
         }
 
         let payload = &self.data[data_start..data_end];
@@ -603,17 +671,33 @@ impl<'a> ZipReader<'a> {
             }
             ZipCompression::Deflate => {
                 let limit = usize::try_from(self.policy.max_entry_bytes).unwrap_or(usize::MAX);
-                miniz_oxide::inflate::decompress_to_vec_with_limit(payload, limit).map_err(|e| {
-                    match e.status {
-                        miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
-                            ZipError::BombEntryTooLarge {
-                                limit: self.policy.max_entry_bytes,
-                                actual: self.policy.max_entry_bytes.saturating_add(1),
-                            }
+                if let Some(slot) = decomp_state.as_deref_mut() {
+                    let decomp = match slot.as_mut() {
+                        Some(d) => {
+                            d.init();
+                            d
                         }
-                        _ => ZipError::DecompressionFailed,
-                    }
-                })?
+                        None => slot.insert(Box::new(DecompressorOxide::new())),
+                    };
+                    decompress_direct_with_limit(
+                        decomp,
+                        payload,
+                        entry.uncompressed_size,
+                        entry.compressed_size,
+                        limit,
+                        self.policy.max_entry_bytes,
+                    )?
+                } else {
+                    let mut decomp = Box::new(DecompressorOxide::new());
+                    decompress_direct_with_limit(
+                        &mut decomp,
+                        payload,
+                        entry.uncompressed_size,
+                        entry.compressed_size,
+                        limit,
+                        self.policy.max_entry_bytes,
+                    )?
+                }
             }
         };
 
@@ -659,9 +743,10 @@ impl<'a> ZipReader<'a> {
     pub fn extract_all(&self) -> Result<Vec<(ZipEntry, Vec<u8>)>, ZipError> {
         let mut results = Vec::with_capacity(self.entries.len());
         let mut total_extracted: u64 = 0;
+        let mut decomp_state: Option<Box<DecompressorOxide>> = None;
 
         for (i, entry) in self.entries.iter().enumerate() {
-            let bytes = self.extract(i)?;
+            let bytes = self.extract_with_state(i, Some(&mut decomp_state))?;
             total_extracted =
                 total_extracted
                     .checked_add(bytes.len() as u64)
@@ -679,6 +764,55 @@ impl<'a> ZipReader<'a> {
         }
 
         Ok(results)
+    }
+}
+
+/// Zero-intermediate-copy raw deflate directly into the output `Vec<u8>`
+/// reusing a single [`DecompressorOxide`] while enforcing `max_entry_bytes`.
+fn decompress_direct_with_limit(
+    decomp: &mut DecompressorOxide,
+    mut input: &[u8],
+    declared_uncomp: u64,
+    comp_size: u64,
+    limit: usize,
+    max_entry_bytes: u64,
+) -> Result<Vec<u8>, ZipError> {
+    // Bomb-safe initial sizing: exact declared size when small and consistent
+    // with compressed input, capped so a lying header cannot over-allocate.
+    let init_len = (comp_size.saturating_mul(8).max(256))
+        .min(declared_uncomp.max(1))
+        .min(limit as u64)
+        .min(1 << 20) as usize;
+    let mut out = alloc::vec![0u8; init_len];
+    let mut out_pos = 0usize;
+    let flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    loop {
+        let (status, in_consumed, out_written) = decompress(decomp, input, &mut out, out_pos, flags);
+        input = &input[in_consumed..];
+        out_pos += out_written;
+        match status {
+            TINFLStatus::Done => {
+                out.truncate(out_pos);
+                return Ok(out);
+            }
+            TINFLStatus::HasMoreOutput => {
+                if out_pos >= limit {
+                    return Err(ZipError::BombEntryTooLarge {
+                        limit: max_entry_bytes,
+                        actual: max_entry_bytes.saturating_add(1),
+                    });
+                }
+                let next_len = out.len().saturating_mul(2).max(256).min(limit);
+                if next_len <= out.len() {
+                    return Err(ZipError::BombEntryTooLarge {
+                        limit: max_entry_bytes,
+                        actual: max_entry_bytes.saturating_add(1),
+                    });
+                }
+                out.resize(next_len, 0);
+            }
+            _ => return Err(ZipError::DecompressionFailed),
+        }
     }
 }
 

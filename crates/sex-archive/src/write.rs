@@ -8,7 +8,9 @@ use alloc::vec::Vec;
 use crate::codec::{DeflateEncoder, GzEncoder};
 use crate::io::{Input, IoError, ItemReader, Sink};
 use crate::path::sanitize_path;
-use crate::zip::{central_record, data_descriptor, end_records, local_header, CdRecord};
+use crate::zip::{
+    data_descriptor_bytes, write_central_record, write_end_records, write_local_header, CdRecord,
+};
 use crate::{tar, EntryKind, Error, Flow, Progress, ProgressFn, Result};
 
 /// Formats [`ArchiveBuilder`] can write.
@@ -177,16 +179,17 @@ fn tick(progress: &mut dyn FnMut(Progress) -> Flow, done: u64, total: u64) -> Re
     }
 }
 
-/// Read exactly `size` bytes from an item, handing chunks to `f`.
+/// Read exactly `size` bytes from an item, handing chunks to `f` via a
+/// caller-owned reusable buffer.
 fn read_item(
     reader: &mut dyn ItemReader,
     size: u64,
+    buf: &mut [u8],
     done: &mut u64,
     total: u64,
     progress: &mut dyn FnMut(Progress) -> Flow,
     f: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let mut buf = vec![0u8; CHUNK.min(size as usize + 1)];
     let mut left = size;
     loop {
         tick(progress, *done, total)?;
@@ -214,19 +217,23 @@ fn write_zip(
 ) -> Result<()> {
     let mut cd: Vec<CdRecord> = Vec::with_capacity(items.len());
     let mut done = 0u64;
+    let mut hdr_buf = Vec::with_capacity(256);
+    let mut read_buf = vec![0u8; CHUNK];
+    let mut enc: Option<DeflateEncoder> = None;
     for it in items.iter_mut() {
         let is_dir = it.kind == EntryKind::Dir;
-        let mut name = it.path.clone().into_bytes();
+        let mut name = core::mem::take(&mut it.path).into_bytes();
         if is_dir {
             name.push(b'/');
         }
         if name.len() > 0xFFFF {
-            return Err(Error::InvalidName(it.path.clone()));
+            return Err(Error::InvalidName(String::from_utf8_lossy(&name).into_owned()));
         }
         let offset = sink.n;
         let zip64 = !is_dir && (force64 || it.size >= 0xFFFF_0000);
         let method = if is_dir { 0 } else { 8 };
-        sink.write_all(&local_header(&name, it.mtime, method, zip64, is_dir)).map_err(Error::Sink)?;
+        write_local_header(&mut hdr_buf, &name, it.mtime, method, zip64, is_dir);
+        sink.write_all(&hdr_buf).map_err(Error::Sink)?;
         let mut rec = CdRecord {
             name,
             is_dir,
@@ -240,30 +247,39 @@ fn write_zip(
             zip64_local: zip64,
         };
         if let Some(reader) = it.reader.as_mut() {
-            let mut enc = DeflateEncoder::new(level);
+            let encoder = match enc.as_mut() {
+                Some(e) => {
+                    e.reset(level);
+                    e
+                }
+                None => enc.insert(DeflateEncoder::new(level)),
+            };
             let mut crc = crc32fast::Hasher::new();
-            read_item(&mut **reader, it.size, &mut done, total, progress, &mut |b| {
+            read_item(&mut **reader, it.size, &mut read_buf, &mut done, total, progress, &mut |b| {
                 crc.update(b);
-                enc.write(b, sink)
+                encoder.write(b, sink)
             })?;
-            enc.finish(sink)?;
+            encoder.finish(sink)?;
             rec.crc = crc.finalize();
-            rec.csize = enc.compressed;
+            rec.csize = encoder.compressed;
             rec.usize = it.size;
             if !zip64 && (rec.csize >= 0xFFFF_FFFF || rec.usize >= 0xFFFF_FFFF) {
                 return Err(Error::TooLarge);
             }
-            sink.write_all(&data_descriptor(rec.crc, rec.csize, rec.usize, zip64)).map_err(Error::Sink)?;
+            let (dd, dd_len) = data_descriptor_bytes(rec.crc, rec.csize, rec.usize, zip64);
+            sink.write_all(&dd[..dd_len]).map_err(Error::Sink)?;
         }
         cd.push(rec);
     }
     tick(progress, done, total)?;
     let cd_offset = sink.n;
     for r in &cd {
-        sink.write_all(&central_record(r, force64)).map_err(Error::Sink)?;
+        write_central_record(&mut hdr_buf, r, force64);
+        sink.write_all(&hdr_buf).map_err(Error::Sink)?;
     }
     let cd_size = sink.n - cd_offset;
-    sink.write_all(&end_records(cd.len() as u64, cd_offset, cd_size, force64)).map_err(Error::Sink)?;
+    write_end_records(&mut hdr_buf, cd.len() as u64, cd_offset, cd_size, force64);
+    sink.write_all(&hdr_buf).map_err(Error::Sink)?;
     Ok(())
 }
 
@@ -319,7 +335,9 @@ impl Input for TarStream<'_, '_, '_> {
                 }
                 self.items[i].reader = None; // close it early
                 self.cur = None;
-                self.pending = vec![0u8; tar::padding(self.items[i].size)];
+                let pad_len = tar::padding(self.items[i].size);
+                self.pending.clear();
+                self.pending.resize(pad_len, 0);
                 self.ppos = 0;
                 continue;
             }
@@ -327,7 +345,8 @@ impl Input for TarStream<'_, '_, '_> {
                 let i = self.next;
                 self.next += 1;
                 let it = &self.items[i];
-                self.pending = tar::member_headers(&it.path, it.kind, it.size, it.mtime, it.mode);
+                self.pending.clear();
+                tar::write_member_headers(&mut self.pending, &it.path, it.kind, it.size, it.mtime, it.mode);
                 self.ppos = 0;
                 if it.kind == EntryKind::File {
                     self.cur = Some(i);
@@ -338,7 +357,8 @@ impl Input for TarStream<'_, '_, '_> {
             if !self.finished {
                 self.finished = true;
                 tick(self.progress, self.done, self.total)?;
-                self.pending = vec![0u8; 1024];
+                self.pending.clear();
+                self.pending.resize(1024, 0);
                 self.ppos = 0;
                 continue;
             }
