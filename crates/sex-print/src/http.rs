@@ -2,7 +2,6 @@
 //! The HTTP/1.1 Needle needs: one request per connection (`Connection: close`),
 //! bodies by `Content-Length`, `chunked`, or the end of the connection.
 use crate::url::Url;
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -11,6 +10,111 @@ pub const MAX_HEADERS: usize = 128;
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_INTERIM_RESPONSES: usize = 8;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
+
+#[inline]
+fn find_crlf(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 2 { return None; }
+    let mut i = 0;
+    for c in buf.chunks_exact(16) {
+        let mut any = false;
+        for &x in c { any |= x == b'\r'; }
+        if any {
+            for (k, &x) in c.iter().enumerate() {
+                if x == b'\r' {
+                    let p = i + k;
+                    if p + 1 < buf.len() && buf[p + 1] == b'\n' {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        i += 16;
+    }
+    for (k, &x) in buf[i..].iter().enumerate() {
+        if x == b'\r' {
+            let p = i + k;
+            if p + 1 < buf.len() && buf[p + 1] == b'\n' {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 4 { return None; }
+    let mut i = 0;
+    for c in buf.chunks_exact(16) {
+        let mut any = false;
+        for &x in c { any |= x == b'\r'; }
+        if any {
+            for (k, &x) in c.iter().enumerate() {
+                if x == b'\r' {
+                    let p = i + k;
+                    if p + 3 < buf.len() && buf[p + 1] == b'\n' && buf[p + 2] == b'\r' && buf[p + 3] == b'\n' {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        i += 16;
+    }
+    for (k, &x) in buf[i..].iter().enumerate() {
+        if x == b'\r' {
+            let p = i + k;
+            if p + 3 < buf.len() && buf[p + 1] == b'\n' && buf[p + 2] == b'\r' && buf[p + 3] == b'\n' {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+fn push_usize(out: &mut Vec<u8>, mut v: usize) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 { break; }
+    }
+    out.extend_from_slice(&tmp[i..]);
+}
+
+#[inline]
+fn build_request(method: &str, path: &str, host: &str, content_type: Option<&str>, body: &[u8]) -> Vec<u8> {
+    let need_len = content_type.is_some() || !body.is_empty() || method == "POST" || method == "PUT";
+    let mut cap = 68 + method.len() + path.len() + host.len() + body.len();
+    if let Some(t) = content_type {
+        cap = cap.saturating_add(16).saturating_add(t.len());
+    }
+    if need_len {
+        cap = cap.saturating_add(38);
+    }
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(method.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(path.as_bytes());
+    out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    out.extend_from_slice(host.as_bytes());
+    out.extend_from_slice(b"\r\nUser-Agent: Needle/0.1 (SexOS)\r\nConnection: close\r\n");
+    if let Some(t) = content_type {
+        out.extend_from_slice(b"Content-Type: ");
+        out.extend_from_slice(t.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if need_len {
+        out.extend_from_slice(b"Content-Length: ");
+        push_usize(&mut out, body.len());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body);
+    out
+}
 
 fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()
@@ -45,8 +149,21 @@ fn sanitize_token(s: &str, fallback: &str) -> String {
 }
 
 fn sanitize_target(s: &str) -> String {
-    let clean: String = s.chars().filter(|&c| c.is_ascii() && (c as u8) > 0x20 && (c as u8) < 0x7F).collect();
-    if clean.starts_with('/') { clean } else { format!("/{clean}") }
+    let mut clean = String::with_capacity(s.len() + 1);
+    let mut first = true;
+    for c in s.chars() {
+        if c.is_ascii() && (c as u8) > 0x20 && (c as u8) < 0x7F {
+            if first && c != '/' {
+                clean.push('/');
+            }
+            first = false;
+            clean.push(c);
+        }
+    }
+    if first {
+        clean.push('/');
+    }
+    clean
 }
 
 fn sanitize_header_value(s: &str) -> String {
@@ -75,20 +192,7 @@ pub fn try_request(method: &str, url: &Url, content_type: Option<&str>, body: &[
     if !is_valid_header_value(&host_hdr) {
         return Err(Error::Malformed);
     }
-    let mut head = format!(
-        "{method} {} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Needle/0.1 (SexOS)\r\nConnection: close\r\n",
-        url.path
-    );
-    if let Some(t) = content_type {
-        head.push_str(&format!("Content-Type: {t}\r\n"));
-    }
-    if content_type.is_some() || !body.is_empty() || method == "POST" || method == "PUT" {
-        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    head.push_str("\r\n");
-    let mut out = head.into_bytes();
-    out.extend_from_slice(body);
-    Ok(out)
+    Ok(build_request(method, &url.path, &host_hdr, content_type, body))
 }
 
 /// A request's bytes. `body` with a `content_type` gets a Content-Length.
@@ -105,22 +209,8 @@ pub fn request(method: &str, url: &Url, content_type: Option<&str>, body: &[u8])
         .chars()
         .filter(|&c| !c.is_ascii_whitespace())
         .collect::<String>();
-    let mut head = format!(
-        "{clean_method} {clean_path} HTTP/1.1\r\nHost: {clean_host}\r\nUser-Agent: Needle/0.1 (SexOS)\r\nConnection: close\r\n"
-    );
-    if let Some(t) = content_type {
-        let ct = sanitize_header_value(t);
-        if !ct.is_empty() {
-            head.push_str(&format!("Content-Type: {ct}\r\n"));
-        }
-    }
-    if content_type.is_some() || !body.is_empty() || clean_method == "POST" || clean_method == "PUT" {
-        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    head.push_str("\r\n");
-    let mut out = head.into_bytes();
-    out.extend_from_slice(body);
-    out
+    let clean_ct = content_type.map(sanitize_header_value).filter(|ct| !ct.is_empty());
+    build_request(&clean_method, &clean_path, &clean_host, clean_ct.as_deref(), body)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,7 +234,7 @@ pub fn parse_response(mut data: &[u8], eof: bool) -> Result<Option<Response>, Er
     let mut interim_count = 0usize;
     loop {
         let search_len = data.len().min(MAX_HEADER_BYTES.saturating_add(4));
-        let Some(end) = data[..search_len].windows(4).position(|w| w == b"\r\n\r\n") else {
+        let Some(end) = find_crlfcrlf(&data[..search_len]) else {
             if data.len() > MAX_HEADER_BYTES {
                 return Err(Error::TooLarge);
             }
@@ -173,7 +263,7 @@ pub fn parse_response(mut data: &[u8], eof: bool) -> Result<Option<Response>, Er
             return Err(Error::Malformed);
         }
 
-        let mut headers = Vec::new();
+        let mut headers = Vec::with_capacity(8);
         for l in lines {
             if headers.len() >= MAX_HEADERS {
                 return Err(Error::TooLarge);
@@ -239,7 +329,7 @@ pub fn parse_response(mut data: &[u8], eof: bool) -> Result<Option<Response>, Er
             loop {
                 let tail = &rest[at..];
                 let line_search = tail.len().min(MAX_CHUNK_LINE_BYTES.saturating_add(2));
-                let Some(nl) = tail[..line_search].windows(2).position(|w| w == b"\r\n") else {
+                let Some(nl) = find_crlf(&tail[..line_search]) else {
                     if tail.len() > MAX_CHUNK_LINE_BYTES {
                         return Err(Error::TooLarge);
                     }
@@ -271,7 +361,7 @@ pub fn parse_response(mut data: &[u8], eof: bool) -> Result<Option<Response>, Er
                         return Err(Error::Malformed);
                     }
                     let tr_search = trailer.len().min(MAX_HEADER_BYTES.saturating_add(4));
-                    if trailer[..tr_search].windows(4).any(|w| w == b"\r\n\r\n") {
+                    if find_crlfcrlf(&trailer[..tr_search]).is_some() {
                         return Ok(Some(r));
                     }
                     if trailer.len() > MAX_HEADER_BYTES {
@@ -340,5 +430,29 @@ mod tests {
         assert_eq!((r.status, r.header("location"), r.body.as_slice()), (201, Some("/eSCL/ScanJobs/7"), &b"xy"[..]));
         let cont = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
         assert_eq!(parse_response(cont, false).unwrap().unwrap().status, 404);
+    }
+
+    #[test]
+    fn boundary_and_split_edges() {
+        for pad in 12..20 {
+            let mut msg = alloc::vec![b'a'; pad];
+            msg[0] = b'\r';
+            msg.extend_from_slice(b"\r\n\r\n");
+            assert_eq!(find_crlfcrlf(&msg), Some(pad));
+            assert_eq!(find_crlf(&msg), Some(pad));
+        }
+        let mut exact = alloc::vec![b'x'; MAX_HEADER_BYTES];
+        exact.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(parse_response(&exact, false), Err(Error::Malformed));
+        let mut over = alloc::vec![b'x'; MAX_HEADER_BYTES + 1];
+        over.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(parse_response(&over, false), Err(Error::TooLarge));
+        let mut trailer = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nX-A: 1".to_vec();
+        assert_eq!(parse_response(&trailer, false), Ok(None));
+        trailer.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(parse_response(&trailer, false).unwrap().unwrap().body, b"hi");
+        let bad_url = Url { scheme: alloc::string::String::from("http"), host: alloc::string::String::from("h"), port: 8080, path: alloc::string::String::from("no-slash\r\n") };
+        assert_eq!(try_request("GET", &bad_url, None, b""), Err(Error::Malformed));
+        assert!(request("GET", &bad_url, None, b"").starts_with(b"GET /no-slash HTTP/1.1\r\n"));
     }
 }
