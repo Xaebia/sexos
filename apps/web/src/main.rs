@@ -304,7 +304,7 @@ const PICTURES_PARALLEL: usize = 8;
 const LATE_PICTURE_FIT: (usize, usize) = (640, 640);
 /// `send`'s word that the service has no flow free right now.
 const BUSY: &[u8] = b"busy";
-fn pause() { let until = sex_pdx::get_ticks() + 5; while sex_pdx::get_ticks() < until { sex_pdx::sys_yield(); } }
+fn pause() { if sex_pdx::sys_wait_self_ticks(5).is_err() { sex_pdx::sys_yield(); } }
 fn failed(url: &str) -> Loaded { Loaded { url: String::from(url), status: 0, headers: String::new(), body: Vec::new() } }
 
 /// A request on its way: where it is now (after any redirects) and what to send there.
