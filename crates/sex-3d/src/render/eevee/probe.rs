@@ -7,12 +7,14 @@
 //! Material Preview.
 use crate::math::Vec3;
 use crate::render::parallel_for_each;
-use core::f32::consts::{PI, TAU};
+use crate::render::raster::ffloor;
+use core::f32::consts::{FRAC_1_PI, PI, TAU};
 
 /// Roughness levels of the prefiltered chain (0, 0.2, .. 1).
 const LEVELS: usize = 6;
 const BASE_W: usize = 256;
 const BASE_H: usize = 128;
+const INV_TAU: f32 = 1.0 / TAU;
 
 /// An equirectangular map, row 0 at the top (+Z).
 #[derive(Clone, Debug)]
@@ -26,8 +28,8 @@ pub(crate) struct EqMap {
 /// (u, v) with v = 0 at the bottom.
 #[inline]
 pub(crate) fn dir_to_uv(d: Vec3) -> (f32, f32) {
-    let u = -fast_atan2(d.y, d.x) / TAU + 0.5;
-    let v = fast_atan2(d.z, (d.x * d.x + d.y * d.y).sqrt()) / PI + 0.5;
+    let u = -fast_atan2(d.y, d.x) * INV_TAU + 0.5;
+    let v = fast_atan2(d.z, (d.x * d.x + d.y * d.y).sqrt()) * FRAC_1_PI + 0.5;
     (u, v)
 }
 
@@ -58,62 +60,96 @@ pub(crate) fn fast_atan2(y: f32, x: f32) -> f32 {
     }
 }
 
-#[inline]
-fn uv_to_dir(u: f32, v: f32) -> Vec3 {
-    let phi = (0.5 - u) * TAU;
-    let el = (v - 0.5) * PI;
-    Vec3::new(phi.cos() * el.cos(), phi.sin() * el.cos(), el.sin())
+/// Precompute `(cos(phi), sin(phi))` for every column of a width-`w` map.
+fn col_sincos(w: usize) -> Vec<(f32, f32)> {
+    let inv_w = 1.0 / w as f32;
+    (0..w)
+        .map(|x| {
+            let u = (x as f32 + 0.5) * inv_w;
+            let (s, c) = ((0.5 - u) * TAU).sin_cos();
+            (c, s)
+        })
+        .collect()
+}
+
+/// Precompute `(cos(el), sin(el))` for every row of a height-`h` map.
+fn row_sincos(h: usize) -> Vec<(f32, f32)> {
+    let inv_h = 1.0 / h as f32;
+    (0..h)
+        .map(|y| {
+            let v = 1.0 - (y as f32 + 0.5) * inv_h;
+            let (s, c) = ((v - 0.5) * PI).sin_cos();
+            (c, s)
+        })
+        .collect()
 }
 
 impl EqMap {
-    /// Direction of the centre of texel (`x`, `y`).
-    fn texel_dir(&self, x: usize, y: usize) -> Vec3 {
-        uv_to_dir((x as f32 + 0.5) / self.w as f32, 1.0 - (y as f32 + 0.5) / self.h as f32)
-    }
-
     pub fn capture(w: usize, h: usize, threads: usize, f: &(dyn Fn(Vec3) -> Vec3 + Sync)) -> EqMap {
+        if w == 0 || h == 0 {
+            return EqMap { w, h, px: Vec::new() };
+        }
+        let cols = col_sincos(w);
+        let rows = row_sincos(h);
         let mut m = EqMap { w, h, px: vec![Vec3::ZERO; w * h] };
-        let probe = EqMap { w, h, px: Vec::new() };
         parallel_for_each(m.px.chunks_mut(w).enumerate(), threads, |(y, row)| {
-            for (x, p) in row.iter_mut().enumerate() {
-                let c = f(probe.texel_dir(x, y));
+            let (cos_el, sin_el) = rows[y];
+            for (p, &(cos_phi, sin_phi)) in row.iter_mut().zip(&cols) {
+                let c = f(Vec3::new(cos_phi * cos_el, sin_phi * cos_el, sin_el));
                 *p = if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c.max(Vec3::ZERO) } else { Vec3::ZERO };
             }
         });
         m
     }
 
+    /// Bilinear lookup at precomputed equirectangular `(u, v)`, wrapping in u
+    /// and clamping in v.
+    #[inline(always)]
+    fn sample_uv(&self, u: f32, v: f32) -> Vec3 {
+        let x = u * self.w as f32 - 0.5;
+        let y = (1.0 - v) * self.h as f32 - 0.5;
+        let x0 = ffloor(x);
+        let y0 = ffloor(y).clamp(0.0, self.h as f32 - 1.0);
+        let fx = x - x0;
+        let fy = (y - y0).clamp(0.0, 1.0);
+        let wi = self.w as isize;
+        let x0i = x0 as isize;
+        let xa = if (0..wi).contains(&x0i) { x0i as usize } else { x0i.rem_euclid(wi) as usize };
+        let xb = if xa + 1 < self.w { xa + 1 } else { 0 };
+        let ya = y0 as usize;
+        let yb = (ya + 1).min(self.h - 1);
+        let ra = &self.px[ya * self.w..];
+        let rb = &self.px[yb * self.w..];
+        let om_fx = 1.0 - fx;
+        let a = ra[xa] * om_fx + ra[xb] * fx;
+        let b = rb[xa] * om_fx + rb[xb] * fx;
+        a * (1.0 - fy) + b * fy
+    }
+
     /// Bilinear lookup, wrapping in u and clamping in v.
     #[inline]
     pub fn sample(&self, d: Vec3) -> Vec3 {
         let (u, v) = dir_to_uv(d);
-        let x = u * self.w as f32 - 0.5;
-        let y = (1.0 - v) * self.h as f32 - 0.5;
-        let x0 = x.floor();
-        let y0 = y.floor().clamp(0.0, self.h as f32 - 1.0);
-        let (fx, fy) = (x - x0, (y - y0).clamp(0.0, 1.0));
-        let xi = |k: f32| (k as i64).rem_euclid(self.w as i64) as usize;
-        let (xa, xb) = (xi(x0), xi(x0 + 1.0));
-        let ya = y0 as usize;
-        let yb = (ya + 1).min(self.h - 1);
-        let p = |xx: usize, yy: usize| self.px[yy * self.w + xx];
-        (p(xa, ya) * (1.0 - fx) + p(xb, ya) * fx) * (1.0 - fy) + (p(xa, yb) * (1.0 - fx) + p(xb, yb) * fx) * fy
+        self.sample_uv(u, v)
     }
 
     /// Half resolution: 2 x 2 texels averaged by solid angle, so the mean
     /// radiance is kept.
     fn half(&self) -> EqMap {
         let (w, h) = ((self.w / 2).max(1), (self.h / 2).max(1));
-        let row_w = |y: usize| ((y as f32 + 0.5) / self.h as f32 * PI).sin();
+        let inv_h = PI / self.h as f32;
+        let row_w = |y: usize| ((y as f32 + 0.5) * inv_h).sin();
         let mut px = Vec::with_capacity(w * h);
         for y in 0..h {
             let (ya, yb) = ((y * 2).min(self.h - 1), (y * 2 + 1).min(self.h - 1));
             let (wa, wb) = (row_w(ya), row_w(yb));
             let norm = 0.5 / (wa + wb).max(1e-12);
+            let (wa_n, wb_n) = (wa * norm, wb * norm);
+            let ra = &self.px[ya * self.w..];
+            let rb = &self.px[yb * self.w..];
             for x in 0..w {
                 let (xa, xb) = ((x * 2).min(self.w - 1), (x * 2 + 1).min(self.w - 1));
-                let s = (self.px[ya * self.w + xa] + self.px[ya * self.w + xb]) * wa + (self.px[yb * self.w + xa] + self.px[yb * self.w + xb]) * wb;
-                px.push(s * norm);
+                px.push((ra[xa] + ra[xb]) * wa_n + (rb[xa] + rb[xb]) * wb_n);
             }
         }
         EqMap { w, h, px }
@@ -124,11 +160,15 @@ impl EqMap {
     pub fn mean(&self) -> Vec3 {
         let mut s = Vec3::ZERO;
         let mut wsum = 0.0;
+        let inv_h = PI / self.h as f32;
         for y in 0..self.h {
-            let wgt = ((y as f32 + 0.5) / self.h as f32 * PI).sin();
-            for x in 0..self.w {
-                s += self.px[y * self.w + x] * wgt;
+            let wgt = ((y as f32 + 0.5) * inv_h).sin();
+            let row = &self.px[y * self.w..(y + 1) * self.w];
+            let mut rs = Vec3::ZERO;
+            for &p in row {
+                rs += p;
             }
+            s += rs * wgt;
             wsum += wgt * self.w as f32;
         }
         s / wsum.max(1e-12)
@@ -158,6 +198,17 @@ fn radical_inverse(mut b: u32) -> f32 {
     b as f32 * 2.328_306_4e-10
 }
 
+#[derive(Clone, Copy)]
+struct GgxSample {
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    l0: usize,
+    l1: usize,
+    t_lod: f32,
+    omt_lod: f32,
+}
+
 impl Probe {
     /// Capture `radiance` (world direction to radiance) and prefilter it.
     pub fn build(threads: usize, radiance: &(dyn Fn(Vec3) -> Vec3 + Sync)) -> Probe {
@@ -166,78 +217,136 @@ impl Probe {
     }
 
     pub fn from_map(base: EqMap, threads: usize) -> Probe {
-        // Box-filtered pyramid for filtered importance sampling.
-        let mut pyramid = vec![base.clone()];
+        let base_w = base.w;
+        let base_h = base.h;
+        // Box-filtered pyramid for filtered importance sampling (move base in;
+        // swap it back out for levels[0] after prefiltering to avoid cloning).
+        let mut pyramid = vec![base];
         while pyramid.last().is_some_and(|m| m.w > 8) {
-            let next = pyramid.last().map(EqMap::half).unwrap_or_else(|| base.clone());
+            let next = pyramid.last().unwrap().half();
             pyramid.push(next);
         }
-        let texel_sa0 = 4.0 * PI / (base.w * base.h) as f32;
-        let lookup = |d: Vec3, lod: f32| -> Vec3 {
-            let lod = lod.clamp(0.0, (pyramid.len() - 1) as f32);
-            let l0 = lod.floor() as usize;
-            let l1 = (l0 + 1).min(pyramid.len() - 1);
-            let t = lod - l0 as f32;
-            pyramid[l0].sample(d) * (1.0 - t) + pyramid[l1].sample(d) * t
-        };
-        let mut levels = vec![base.clone()];
+        let max_lod_idx = pyramid.len() - 1;
+        let max_lod = max_lod_idx as f32;
+        let texel_sa0 = 4.0 * PI / (base_w * base_h).max(1) as f32;
         const SAMPLES: u32 = 256;
+        let inv_samples = 1.0 / SAMPLES as f32;
+        // Precompute the base azimuthal sample angles once across all levels.
+        let mut base_sincos = [(0.0f32, 0.0f32); SAMPLES as usize];
+        for (i, slot) in base_sincos.iter_mut().enumerate() {
+            let (sp, cp) = (TAU * radical_inverse(i as u32)).sin_cos();
+            *slot = (cp, sp);
+        }
+        let mut levels = Vec::with_capacity(LEVELS);
+        // Placeholder replaced by `pyramid.swap_remove(0)` after SH projection.
+        levels.push(EqMap { w: 0, h: 0, px: Vec::new() });
+        let mut samples = [GgxSample { lx: 0.0, ly: 0.0, lz: 0.0, l0: 0, l1: 0, t_lod: 0.0, omt_lod: 1.0 }; SAMPLES as usize];
         for k in 1..LEVELS {
             let rough = k as f32 / (LEVELS - 1) as f32;
             let a = (rough * rough).max(1e-3);
             let a2 = a * a;
+            let a2_m1 = a2 - 1.0;
+            // Precompute all texel-invariant GGX sample directions, weights, and LODs.
+            let mut nsamp = 0usize;
+            let mut wsum = 0.0f32;
+            for i in 0..SAMPLES as usize {
+                let u1 = (i as f32 + 0.5) * inv_samples;
+                let cos_t = ((1.0 - u1) / (1.0 + a2_m1 * u1)).sqrt();
+                let ct2 = cos_t * cos_t;
+                let lz = 2.0 * ct2 - 1.0;
+                if lz <= 0.0 {
+                    continue;
+                }
+                let sin_t = (1.0 - ct2).max(0.0).sqrt();
+                let two_ct_st = 2.0 * cos_t * sin_t;
+                let (cp, sp) = base_sincos[i];
+                let denom = ct2 * a2_m1 + 1.0;
+                let d = a2 / (PI * denom * denom);
+                let sa = 4.0 / (SAMPLES as f32 * d.max(1e-6));
+                let lod = (0.5 * (sa / texel_sa0).log2() + 1.0).clamp(0.0, max_lod);
+                let l0 = lod.floor() as usize;
+                let l1 = (l0 + 1).min(max_lod_idx);
+                let t_lod = lod - l0 as f32;
+                samples[nsamp] = GgxSample { lx: two_ct_st * cp, ly: two_ct_st * sp, lz, l0, l1, t_lod, omt_lod: 1.0 - t_lod };
+                nsamp += 1;
+                wsum += lz;
+            }
+            let inv_wsum = 1.0 / wsum.max(1e-6);
+            let active = &samples[..nsamp];
             let (w, h) = ((BASE_W >> k).max(32), (BASE_H >> k).max(16));
+            let cols = col_sincos(w);
+            let rows = row_sincos(h);
             let mut m = EqMap { w, h, px: vec![Vec3::ZERO; w * h] };
-            let dirs = EqMap { w, h, px: Vec::new() };
             parallel_for_each(m.px.chunks_mut(w).enumerate(), threads, |(y, row)| {
-                for (x, out) in row.iter_mut().enumerate() {
-                    let n = dirs.texel_dir(x, y);
+                let (cos_el, sin_el) = rows[y];
+                let yw = y * w;
+                for (x, (out, &(cos_phi, sin_phi))) in row.iter_mut().zip(&cols).enumerate() {
+                    let n = Vec3::new(cos_phi * cos_el, sin_phi * cos_el, sin_el);
                     let (t, b) = crate::render::sampling::onb(n);
+                    // Per-texel Cranley-Patterson rotation folded into (t, b).
+                    let rot = radical_inverse((yw + x) as u32 ^ 0x9E37_79B9);
+                    let (sr, cr) = (TAU * rot).sin_cos();
+                    let tr = t * cr + b * sr;
+                    let br = b * cr - t * sr;
                     let mut sum = Vec3::ZERO;
-                    let mut wsum = 0.0;
-                    // Per-texel rotation of the point set (Cranley-Patterson)
-                    // so neighbouring texels do not alias the same way.
-                    let rot = radical_inverse((y * w + x) as u32 ^ 0x9E37_79B9);
-                    for i in 0..SAMPLES {
-                        let (u1, u2) = ((i as f32 + 0.5) / SAMPLES as f32, (radical_inverse(i) + rot).fract());
-                        // GGX half vector around n (n = v = r).
-                        let cos_t = ((1.0 - u1) / (1.0 + (a2 - 1.0) * u1)).sqrt();
-                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
-                        let phi = TAU * u2;
-                        let hv = t * (sin_t * phi.cos()) + b * (sin_t * phi.sin()) + n * cos_t;
-                        let l = hv * (2.0 * n.dot(hv)) - n;
-                        let ndl = n.dot(l);
-                        if ndl <= 0.0 {
-                            continue;
-                        }
-                        // pdf of l = D(h) / 4 (n = v); lod from its solid angle.
-                        let d = a2 / (PI * (cos_t * cos_t * (a2 - 1.0) + 1.0).powi(2));
-                        let sa = 4.0 / (SAMPLES as f32 * d.max(1e-6));
-                        let lod = 0.5 * (sa / texel_sa0).log2() + 1.0;
-                        sum += lookup(l, lod) * ndl;
-                        wsum += ndl;
+                    for s in active {
+                        let l = Vec3::new(
+                            tr.x * s.lx + br.x * s.ly + n.x * s.lz,
+                            tr.y * s.lx + br.y * s.ly + n.y * s.lz,
+                            tr.z * s.lx + br.z * s.ly + n.z * s.lz,
+                        );
+                        // Compute equirectangular (u, v) once for both mip levels.
+                        let (u, v) = dir_to_uv(l);
+                        let c = if s.l0 == s.l1 {
+                            pyramid[s.l0].sample_uv(u, v)
+                        } else {
+                            pyramid[s.l0].sample_uv(u, v) * s.omt_lod + pyramid[s.l1].sample_uv(u, v) * s.t_lod
+                        };
+                        sum += c * s.lz;
                     }
-                    *out = sum / wsum.max(1e-6);
+                    *out = sum * inv_wsum;
                 }
             });
             levels.push(m);
         }
-        // Irradiance SH from a small map.
-        let small = &pyramid[2.min(pyramid.len() - 1)];
+        // Separable order-2 SH projection from a small mip map.
+        let small = &pyramid[2.min(max_lod_idx)];
+        let s_cols = col_sincos(small.w);
+        let s_rows = row_sincos(small.h);
+        let d_sa = (PI / small.h as f32) * (TAU / small.w as f32);
         let mut l = [Vec3::ZERO; 9];
         for y in 0..small.h {
-            let theta = (y as f32 + 0.5) / small.h as f32 * PI;
-            let sa = theta.sin() * (PI / small.h as f32) * (TAU / small.w as f32);
-            for x in 0..small.w {
-                let d = small.texel_dir(x, y);
-                let c = small.px[y * small.w + x] * sa;
-                for (k, y) in sh_basis(d).iter().enumerate() {
-                    l[k] += c * *y;
-                }
+            let (cos_el, sin_el) = s_rows[y];
+            // sin((y + 0.5) / h * PI) == cos((v - 0.5) * PI) == cos_el.
+            let sa = cos_el * d_sa;
+            let row = &small.px[y * small.w..(y + 1) * small.w];
+            let mut m0 = Vec3::ZERO;
+            let mut mc = Vec3::ZERO;
+            let mut ms = Vec3::ZERO;
+            let mut m2c = Vec3::ZERO;
+            let mut m2s = Vec3::ZERO;
+            for (&c, &(cp, sp)) in row.iter().zip(&s_cols) {
+                m0 += c;
+                mc += c * cp;
+                ms += c * sp;
+                m2c += c * (cp * cp - sp * sp);
+                m2s += c * (cp * sp);
             }
+            let c2 = cos_el * cos_el;
+            let sc = sin_el * cos_el;
+            l[0] += m0 * (sa * 0.282_095);
+            l[1] += ms * (sa * 0.488_603 * cos_el);
+            l[2] += m0 * (sa * 0.488_603 * sin_el);
+            l[3] += mc * (sa * 0.488_603 * cos_el);
+            l[4] += m2s * (sa * 1.092_548 * c2);
+            l[5] += ms * (sa * 1.092_548 * sc);
+            l[6] += m0 * (sa * 0.315_392 * (3.0 * sin_el * sin_el - 1.0));
+            l[7] += mc * (sa * 1.092_548 * sc);
+            l[8] += m2c * (sa * 0.546_274 * c2);
         }
         let band = [PI, 2.0 * PI / 3.0, 2.0 * PI / 3.0, 2.0 * PI / 3.0, PI / 4.0, PI / 4.0, PI / 4.0, PI / 4.0, PI / 4.0];
         let sh = core::array::from_fn(|k| l[k] * band[k]);
+        levels[0] = pyramid.swap_remove(0);
         Probe { levels, sh }
     }
 
@@ -251,7 +360,8 @@ impl Probe {
         if t <= 1e-4 || l0 == l1 {
             return self.levels[l0].sample(d);
         }
-        self.levels[l0].sample(d) * (1.0 - t) + self.levels[l1].sample(d) * t
+        let (u, v) = dir_to_uv(d);
+        self.levels[l0].sample_uv(u, v) * (1.0 - t) + self.levels[l1].sample_uv(u, v) * t
     }
 
     /// Irradiance (cosine-weighted incoming radiance) around normal `n`;
@@ -329,22 +439,209 @@ pub(crate) fn studio(d: Vec3) -> Vec3 {
     let floor = Vec3::new(0.16, 0.145, 0.13);
     let mut c = if up >= 0.0 { horizon + (sky - horizon) * up.powf(0.6) } else { horizon + (floor - horizon) * (-up).powf(0.35) };
     let soft = |axis: Vec3, radius: f32, edge: f32| {
-        let cos = d.dot(axis.normalize());
+        let cos = d.dot(axis);
         let ang = cos.clamp(-1.0, 1.0).acos();
         1.0 - ((ang - radius) / edge).clamp(0.0, 1.0)
     };
+    // Pre-normalized softbox axes matching Vec3::new(...).normalize().
+    const KEY_AXIS: Vec3 = Vec3::new(-0.549_862_55, 0.619_845_06, 0.559_860_05);
+    const FILL_AXIS: Vec3 = Vec3::new(0.852_133_0, 0.150_376_41, 0.501_254_7);
+    const RIM_AXIS: Vec3 = Vec3::new(0.249_377_33, 0.548_630_1, -0.798_007_47);
     // Key: above left in front.
-    c += Vec3::new(1.0, 0.97, 0.92) * (6.0 * soft(Vec3::new(-0.55, 0.62, 0.56), 0.28, 0.12));
+    c += Vec3::new(1.0, 0.97, 0.92) * (6.0 * soft(KEY_AXIS, 0.28, 0.12));
     // Fill: right, lower, cooler.
-    c += Vec3::new(0.8, 0.86, 1.0) * (1.6 * soft(Vec3::new(0.85, 0.15, 0.5), 0.35, 0.2));
+    c += Vec3::new(0.8, 0.86, 1.0) * (1.6 * soft(FILL_AXIS, 0.35, 0.2));
     // Rim strip behind, above.
-    c += Vec3::new(1.0, 1.0, 1.0) * (3.5 * soft(Vec3::new(0.25, 0.55, -0.8), 0.16, 0.08));
+    c += Vec3::new(1.0, 1.0, 1.0) * (3.5 * soft(RIM_AXIS, 0.16, 0.08));
     c
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn oracle_uv_to_dir(u: f32, v: f32) -> Vec3 {
+        let phi = (0.5 - u) * TAU;
+        let el = (v - 0.5) * PI;
+        Vec3::new(phi.cos() * el.cos(), phi.sin() * el.cos(), el.sin())
+    }
+
+    fn oracle_texel_dir(w: usize, h: usize, x: usize, y: usize) -> Vec3 {
+        oracle_uv_to_dir((x as f32 + 0.5) / w as f32, 1.0 - (y as f32 + 0.5) / h as f32)
+    }
+
+    fn oracle_sample(m: &EqMap, d: Vec3) -> Vec3 {
+        let (u, v) = dir_to_uv(d);
+        let x = u * m.w as f32 - 0.5;
+        let y = (1.0 - v) * m.h as f32 - 0.5;
+        let x0 = x.floor();
+        let y0 = y.floor().clamp(0.0, m.h as f32 - 1.0);
+        let (fx, fy) = (x - x0, (y - y0).clamp(0.0, 1.0));
+        let xi = |k: f32| (k as i64).rem_euclid(m.w as i64) as usize;
+        let (xa, xb) = (xi(x0), xi(x0 + 1.0));
+        let ya = y0 as usize;
+        let yb = (ya + 1).min(m.h - 1);
+        let p = |xx: usize, yy: usize| m.px[yy * m.w + xx];
+        (p(xa, ya) * (1.0 - fx) + p(xb, ya) * fx) * (1.0 - fy) + (p(xa, yb) * (1.0 - fx) + p(xb, yb) * fx) * fy
+    }
+
+    fn oracle_from_map(base: EqMap) -> Probe {
+        let mut pyramid = vec![base.clone()];
+        while pyramid.last().is_some_and(|m| m.w > 8) {
+            let src = pyramid.last().unwrap();
+            let (w, h) = ((src.w / 2).max(1), (src.h / 2).max(1));
+            let row_w = |y: usize| ((y as f32 + 0.5) / src.h as f32 * PI).sin();
+            let mut px = Vec::with_capacity(w * h);
+            for y in 0..h {
+                let (ya, yb) = ((y * 2).min(src.h - 1), (y * 2 + 1).min(src.h - 1));
+                let (wa, wb) = (row_w(ya), row_w(yb));
+                let norm = 0.5 / (wa + wb).max(1e-12);
+                for x in 0..w {
+                    let (xa, xb) = ((x * 2).min(src.w - 1), (x * 2 + 1).min(src.w - 1));
+                    let s = (src.px[ya * src.w + xa] + src.px[ya * src.w + xb]) * wa + (src.px[yb * src.w + xa] + src.px[yb * src.w + xb]) * wb;
+                    px.push(s * norm);
+                }
+            }
+            pyramid.push(EqMap { w, h, px });
+        }
+        let texel_sa0 = 4.0 * PI / (base.w * base.h) as f32;
+        let lookup = |d: Vec3, lod: f32| -> Vec3 {
+            let lod = lod.clamp(0.0, (pyramid.len() - 1) as f32);
+            let l0 = lod.floor() as usize;
+            let l1 = (l0 + 1).min(pyramid.len() - 1);
+            let t = lod - l0 as f32;
+            oracle_sample(&pyramid[l0], d) * (1.0 - t) + oracle_sample(&pyramid[l1], d) * t
+        };
+        let mut levels = vec![base.clone()];
+        const SAMPLES: u32 = 256;
+        for k in 1..LEVELS {
+            let rough = k as f32 / (LEVELS - 1) as f32;
+            let a = (rough * rough).max(1e-3);
+            let a2 = a * a;
+            let (w, h) = ((BASE_W >> k).max(32), (BASE_H >> k).max(16));
+            let mut m = EqMap { w, h, px: vec![Vec3::ZERO; w * h] };
+            for y in 0..h {
+                for x in 0..w {
+                    let n = oracle_texel_dir(w, h, x, y);
+                    let (t, b) = crate::render::sampling::onb(n);
+                    let mut sum = Vec3::ZERO;
+                    let mut wsum = 0.0;
+                    let rot = radical_inverse((y * w + x) as u32 ^ 0x9E37_79B9);
+                    for i in 0..SAMPLES {
+                        let (u1, u2) = ((i as f32 + 0.5) / SAMPLES as f32, (radical_inverse(i) + rot).fract());
+                        let cos_t = ((1.0 - u1) / (1.0 + (a2 - 1.0) * u1)).sqrt();
+                        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+                        let phi = TAU * u2;
+                        let hv = t * (sin_t * phi.cos()) + b * (sin_t * phi.sin()) + n * cos_t;
+                        let l = hv * (2.0 * n.dot(hv)) - n;
+                        let ndl = n.dot(l);
+                        if ndl <= 0.0 {
+                            continue;
+                        }
+                        let d = a2 / (PI * (cos_t * cos_t * (a2 - 1.0) + 1.0).powi(2));
+                        let sa = 4.0 / (SAMPLES as f32 * d.max(1e-6));
+                        let lod = 0.5 * (sa / texel_sa0).log2() + 1.0;
+                        sum += lookup(l, lod) * ndl;
+                        wsum += ndl;
+                    }
+                    m.px[y * w + x] = sum / wsum.max(1e-6);
+                }
+            }
+            levels.push(m);
+        }
+        let small = &pyramid[2.min(pyramid.len() - 1)];
+        let mut l = [Vec3::ZERO; 9];
+        for y in 0..small.h {
+            let theta = (y as f32 + 0.5) / small.h as f32 * PI;
+            let sa = theta.sin() * (PI / small.h as f32) * (TAU / small.w as f32);
+            for x in 0..small.w {
+                let d = oracle_texel_dir(small.w, small.h, x, y);
+                let c = small.px[y * small.w + x] * sa;
+                for (k, y) in sh_basis(d).iter().enumerate() {
+                    l[k] += c * *y;
+                }
+            }
+        }
+        let band = [PI, 2.0 * PI / 3.0, 2.0 * PI / 3.0, 2.0 * PI / 3.0, PI / 4.0, PI / 4.0, PI / 4.0, PI / 4.0, PI / 4.0];
+        let sh = core::array::from_fn(|k| l[k] * band[k]);
+        Probe { levels, sh }
+    }
+
+    #[test]
+    fn studio_axes_match_normalized_constants() {
+        let check = |raw: Vec3, c: Vec3| {
+            assert!((raw.normalize() - c).abs().max_elem() < 1e-6, "{:?} vs {:?}", raw.normalize(), c);
+        };
+        check(Vec3::new(-0.55, 0.62, 0.56), Vec3::new(-0.549_862_55, 0.619_845_06, 0.559_860_05));
+        check(Vec3::new(0.85, 0.15, 0.5), Vec3::new(0.852_133_0, 0.150_376_41, 0.501_254_7));
+        check(Vec3::new(0.25, 0.55, -0.8), Vec3::new(0.249_377_33, 0.548_630_1, -0.798_007_47));
+    }
+
+    #[test]
+    fn capture_sample_and_prefilter_match_oracle() {
+        // 0x0 and 1x1 edge cases.
+        assert_eq!(EqMap::capture(0, 0, 1, &|_| Vec3::ONE).px.len(), 0);
+        let one = EqMap::capture(1, 1, 1, &|_| Vec3::new(0.5, -1.0, f32::NAN));
+        assert_eq!(one.px, vec![Vec3::ZERO]);
+        assert_eq!(one.sample(Vec3::X), Vec3::ZERO);
+        let one_pos = EqMap::capture(1, 1, 1, &|_| Vec3::new(0.5, -1.0, 2.0));
+        assert_eq!(one_pos.px, vec![Vec3::new(0.5, 0.0, 2.0)]);
+        assert_eq!(one_pos.sample(Vec3::X), Vec3::new(0.5, 0.0, 2.0));
+        let p_one = Probe::from_map(one_pos, 1);
+        assert!(p_one.irradiance(Vec3::Z).x.is_finite());
+
+        // Capture parity + non-finite filtering.
+        let env = |d: Vec3| {
+            if d.x > 0.99 && d.z > 0.1 {
+                Vec3::new(f32::NAN, f32::INFINITY, -5.0)
+            } else {
+                studio(d)
+            }
+        };
+        let got = EqMap::capture(64, 32, 2, &env);
+        let got1 = EqMap::capture(64, 32, 1, &env);
+        assert_eq!(got.px, got1.px);
+        let mut worst_cap = 0.0f32;
+        for y in 0..32 {
+            for x in 0..64 {
+                let c = env(oracle_texel_dir(64, 32, x, y));
+                let want = if c.x.is_finite() && c.y.is_finite() && c.z.is_finite() { c.max(Vec3::ZERO) } else { Vec3::ZERO };
+                worst_cap = worst_cap.max((got.px[y * 64 + x] - want).abs().max_elem());
+            }
+        }
+        assert!(worst_cap < 1e-6, "capture worst={worst_cap}");
+
+        // Wrap/clamp seams in sample().
+        for d in [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z, Vec3::new(-1.0, 1e-6, 0.0).normalize(), Vec3::new(-1.0, -1e-6, 0.0).normalize()] {
+            let a = got.sample(d);
+            let b = oracle_sample(&got, d);
+            assert!((a - b).abs().max_elem() < 1e-6, "sample seam {d:?}: {a:?} vs {b:?}");
+        }
+        let nan_s = got.sample(Vec3::new(f32::NAN, 0.0, 1.0));
+        assert!(nan_s.x.is_nan());
+
+        // Full Probe::from_map parity (levels + SH + specular + irradiance).
+        let base = EqMap::capture(64, 32, 1, &studio);
+        let got_p = Probe::from_map(base.clone(), 2);
+        let got_p1 = Probe::from_map(base.clone(), 1);
+        for k in 0..LEVELS {
+            assert_eq!(got_p.levels[k].px, got_p1.levels[k].px, "thread determinism level {k}");
+        }
+        assert_eq!(got_p.sh, got_p1.sh);
+        let want_p = oracle_from_map(base);
+        let mut worst_lvl = 0.0f32;
+        for k in 0..LEVELS {
+            for (a, b) in got_p.levels[k].px.iter().zip(&want_p.levels[k].px) {
+                worst_lvl = worst_lvl.max(((*a) - (*b)).abs().max_elem());
+            }
+        }
+        let mut worst_sh = 0.0f32;
+        for k in 0..9 {
+            worst_sh = worst_sh.max((got_p.sh[k] - want_p.sh[k]).abs().max_elem());
+        }
+        assert!(worst_lvl < 2e-3, "prefilter level worst={worst_lvl}");
+        assert!(worst_sh < 5e-5, "sh worst={worst_sh}");
+    }
 
     #[test]
     fn constant_world_irradiance_and_energy() {
