@@ -79,6 +79,17 @@ wsi_target_for(uint32_t surface_id)
    return NULL;
 }
 
+/* SEXOS_PRESENT_WAIT set: every present waits for Display's answer, as before
+ * presents went out without waiting (for before/after measurements). */
+static bool
+present_wait(void)
+{
+   static int wait = -1;
+   if (wait < 0)
+      wait = getenv("SEXOS_PRESENT_WAIT") != NULL;
+   return wait == 1;
+}
+
 static bool
 wsi_transport_send(void *user, uint64_t opcode, const uint64_t words[3])
 {
@@ -94,7 +105,7 @@ wsi_transport_send(void *user, uint64_t opcode, const uint64_t words[3])
    /* Display composes this swapchain: don't wait for its answer (about 3 ms);
     * it is read at the next present. */
    if (wsi_sc && opcode == SEXOS_SWAPCHAIN_OP_PRESENT && wsi_sc->composed &&
-       g_ops.display_send && g_ops.display_answers) {
+       g_ops.display_send && g_ops.display_answers && !present_wait()) {
       if (g_ops.display_send(opcode, words)) {
          wsi_sc->last_reply = SEXOS_NVK_WSI_PRESENT_COMPOSED;
          wsi_sc->awaiting = true;
