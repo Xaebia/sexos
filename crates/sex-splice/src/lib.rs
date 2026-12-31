@@ -245,7 +245,8 @@ impl Timeline {
 
     /// The end of the last clip on any track.
     pub fn duration(&self) -> Micros {
-        self.tracks.iter().flat_map(|t| t.clips.iter()).map(Clip::end).max().unwrap_or(0)
+        // Track clips are sorted by `at` and non-overlapping, so the last clip ends latest.
+        self.tracks.iter().filter_map(|t| t.clips.last()).map(Clip::end).max().unwrap_or(0)
     }
 
     /// The id the next added clip will get; suggestions use it to name clips in advance.
@@ -369,10 +370,15 @@ impl Timeline {
     fn place(&mut self, ti: usize, clip: Clip) -> Result<(), EditError> {
         let t = &mut self.tracks[ti];
         let span = clip.span();
-        if let Some(other) = t.clips.iter().find(|c| c.span().overlaps(&span)) {
-            return Err(EditError::Overlap { track: t.id, clip: other.id });
-        }
+        // `t.clips` is sorted by `at` and non-overlapping: only the immediate neighbors around
+        // the insertion point can overlap `span` (`O(log C)` vs `O(C)` linear scan).
         let i = t.clips.partition_point(|c| c.at < clip.at);
+        if i > 0 && t.clips[i - 1].span().overlaps(&span) {
+            return Err(EditError::Overlap { track: t.id, clip: t.clips[i - 1].id });
+        }
+        if i < t.clips.len() && t.clips[i].span().overlaps(&span) {
+            return Err(EditError::Overlap { track: t.id, clip: t.clips[i].id });
+        }
         t.clips.insert(i, clip);
         Ok(())
     }

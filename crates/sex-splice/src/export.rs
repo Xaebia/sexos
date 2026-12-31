@@ -41,7 +41,14 @@ pub fn frame_time(tl: &Timeline, n: u64) -> Micros {
 /// tracks draw over earlier ones), as `(media, source time)`, or `None` for black.
 pub fn picture_at(tl: &Timeline, t: Micros) -> Option<(u32, Micros)> {
     tl.tracks.iter().rev().filter(|tr| tr.kind == TrackKind::Video).find_map(|tr| {
-        tr.clips.iter().find(|c| c.enabled && c.at <= t && t < c.end()).map(|c| (c.media, c.source_at(t)))
+        // Clips are sorted by `at` and non-overlapping: binary-search the unique candidate.
+        let idx = tr.clips.partition_point(|c| c.at <= t);
+        let c = idx.checked_sub(1).map(|i| &tr.clips[i])?;
+        if c.enabled && t < c.end() {
+            Some((c.media, c.source_at(t)))
+        } else {
+            None
+        }
     })
 }
 

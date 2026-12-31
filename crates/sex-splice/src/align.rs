@@ -66,20 +66,53 @@ impl LevelEnvelope {
         while start < pcm.len() {
             let raw_end = (((b + 1) * bus * sr) / sec) as usize;
             let end = raw_end.max(start + 1).min(pcm.len());
+            let slice = &pcm[start..end];
+            let count = slice.len();
 
-            let mut sum_sq: u128 = 0;
-            let mut max_abs: u16 = 0;
-            for &s in &pcm[start..end] {
-                let a = s.unsigned_abs();
-                if a > max_abs {
-                    max_abs = a;
+            let (bucket_rms, max_abs) = if count <= (1usize << 32) {
+                let mut s0: u64 = 0;
+                let mut s1: u64 = 0;
+                let mut s2: u64 = 0;
+                let mut s3: u64 = 0;
+                let mut m0: u16 = 0;
+                let mut m1: u16 = 0;
+                let mut m2: u16 = 0;
+                let mut m3: u16 = 0;
+                let mut chunks = slice.chunks_exact(4);
+                for c in chunks.by_ref() {
+                    let a0 = c[0].unsigned_abs();
+                    let a1 = c[1].unsigned_abs();
+                    let a2 = c[2].unsigned_abs();
+                    let a3 = c[3].unsigned_abs();
+                    if a0 > m0 { m0 = a0; }
+                    if a1 > m1 { m1 = a1; }
+                    if a2 > m2 { m2 = a2; }
+                    if a3 > m3 { m3 = a3; }
+                    s0 += (a0 as u32 * a0 as u32) as u64;
+                    s1 += (a1 as u32 * a1 as u32) as u64;
+                    s2 += (a2 as u32 * a2 as u32) as u64;
+                    s3 += (a3 as u32 * a3 as u32) as u64;
                 }
-                let au = a as u128;
-                sum_sq += au * au;
-            }
+                let mut sum_sq = s0 + s1 + s2 + s3;
+                let mut max_a = m0.max(m1).max(m2.max(m3));
+                for &s in chunks.remainder() {
+                    let a = s.unsigned_abs();
+                    if a > max_a { max_a = a; }
+                    sum_sq += (a as u32 * a as u32) as u64;
+                }
+                ((sum_sq / count as u64).isqrt() as u16, max_a)
+            } else {
+                let mut sum_sq: u128 = 0;
+                let mut max_a: u16 = 0;
+                for &s in slice {
+                    let a = s.unsigned_abs();
+                    if a > max_a { max_a = a; }
+                    let au = a as u128;
+                    sum_sq += au * au;
+                }
+                ((sum_sq / count as u128).isqrt() as u16, max_a)
+            };
 
-            let count = (end - start) as u128;
-            let bucket_rms = (sum_sq / count).isqrt() as u16;
             rms.push(bucket_rms);
             peak.push(max_abs);
 
@@ -121,23 +154,48 @@ impl LevelEnvelope {
         while start < pcm.len() {
             let raw_end = (((b + 1) * bus * sr) / sec) as usize;
             let end = raw_end.max(start + 1).min(pcm.len());
+            let slice = &pcm[start..end];
+            let count = slice.len();
 
-            let mut sum_sq: u128 = 0;
-            let mut max_abs: u16 = 0;
-            for &[l, r] in &pcm[start..end] {
-                let al = l.unsigned_abs();
-                let ar = r.unsigned_abs();
-                let m = al.max(ar);
-                if m > max_abs {
-                    max_abs = m;
+            let (bucket_rms, max_abs) = if count <= (1usize << 31) {
+                let mut s0: u64 = 0;
+                let mut s1: u64 = 0;
+                let mut m0: u16 = 0;
+                let mut m1: u16 = 0;
+                let mut chunks = slice.chunks_exact(2);
+                for c in chunks.by_ref() {
+                    let al0 = c[0][0].unsigned_abs();
+                    let ar0 = c[0][1].unsigned_abs();
+                    let al1 = c[1][0].unsigned_abs();
+                    let ar1 = c[1][1].unsigned_abs();
+                    m0 = m0.max(al0.max(ar0));
+                    m1 = m1.max(al1.max(ar1));
+                    s0 += (al0 as u32 * al0 as u32) as u64 + (ar0 as u32 * ar0 as u32) as u64;
+                    s1 += (al1 as u32 * al1 as u32) as u64 + (ar1 as u32 * ar1 as u32) as u64;
                 }
-                let alu = al as u128;
-                let aru = ar as u128;
-                sum_sq += alu * alu + aru * aru;
-            }
+                let mut sum_sq = s0 + s1;
+                let mut max_a = m0.max(m1);
+                for &[l, r] in chunks.remainder() {
+                    let al = l.unsigned_abs();
+                    let ar = r.unsigned_abs();
+                    max_a = max_a.max(al.max(ar));
+                    sum_sq += (al as u32 * al as u32) as u64 + (ar as u32 * ar as u32) as u64;
+                }
+                ((sum_sq / (count as u64 * 2)).isqrt() as u16, max_a)
+            } else {
+                let mut sum_sq: u128 = 0;
+                let mut max_a: u16 = 0;
+                for &[l, r] in slice {
+                    let al = l.unsigned_abs();
+                    let ar = r.unsigned_abs();
+                    max_a = max_a.max(al.max(ar));
+                    let alu = al as u128;
+                    let aru = ar as u128;
+                    sum_sq += alu * alu + aru * aru;
+                }
+                ((sum_sq / (count as u128 * 2)).isqrt() as u16, max_a)
+            };
 
-            let denom = (end - start) as u128 * 2;
-            let bucket_rms = (sum_sq / denom).isqrt() as u16;
             rms.push(bucket_rms);
             peak.push(max_abs);
 
@@ -153,16 +211,58 @@ impl LevelEnvelope {
     }
 
     /// Adaptive room-tone noise floor adapted from Scarlet's `gap-sound.ts`:
-    /// sorts a copy of `self.rms` and selects the quietest 20th-percentile bucket
-    /// capped at the 50th-quietest bucket (index `49`), clamped to at least `32`.
+    /// selects the quietest 20th-percentile bucket capped at the 50th-quietest bucket
+    /// (index `49`), clamped to at least `32`, using a zero-allocation `O(N)` 50-element
+    /// stack max-heap.
     pub fn noise_floor(&self) -> u16 {
-        if self.rms.is_empty() {
+        let len = self.rms.len();
+        if len == 0 {
             return MIN_NOISE_FLOOR;
         }
-        let mut sorted = self.rms.clone();
-        sorted.sort_unstable();
-        let idx = (sorted.len() / 5).min(49).min(sorted.len() - 1);
-        sorted[idx].max(MIN_NOISE_FLOOR)
+        let idx = (len / 5).min(49).min(len - 1);
+        let k = idx + 1;
+        if k == 1 {
+            return self.rms.iter().copied().min().unwrap_or(0).max(MIN_NOISE_FLOOR);
+        }
+
+        #[inline(always)]
+        fn sift_down(heap: &mut [u16; 50], len: usize, mut i: usize) {
+            let val = heap[i];
+            loop {
+                let left = i * 2 + 1;
+                if left >= len {
+                    break;
+                }
+                let right = left + 1;
+                let largest = if right < len && heap[right] > heap[left] {
+                    right
+                } else {
+                    left
+                };
+                if heap[largest] <= val {
+                    break;
+                }
+                heap[i] = heap[largest];
+                i = largest;
+            }
+            heap[i] = val;
+        }
+
+        let mut heap = [0u16; 50];
+        heap[..k].copy_from_slice(&self.rms[..k]);
+        for p in (0..k / 2).rev() {
+            sift_down(&mut heap, k, p);
+        }
+
+        let mut top = heap[0];
+        for &v in &self.rms[k..] {
+            if v < top {
+                heap[0] = v;
+                sift_down(&mut heap, k, 0);
+                top = heap[0];
+            }
+        }
+        top.max(MIN_NOISE_FLOOR)
     }
 
     /// Adaptive RMS threshold above which buckets are treated as active speech.
@@ -319,6 +419,47 @@ fn collect_quiet_runs(env: &LevelEnvelope, quiet_threshold: u16) -> Vec<QuietRun
     runs
 }
 
+/// Collects full contiguous quiet runs overlapping `[win_lo, win_hi]` in `O(window)` time
+/// without scanning the entire envelope.
+fn collect_quiet_runs_in_window(
+    env: &LevelEnvelope,
+    quiet_threshold: u16,
+    win_lo: Micros,
+    win_hi: Micros,
+) -> Vec<QuietRun> {
+    let mut runs = Vec::new();
+    if env.rms.is_empty() || env.bucket_us <= 0 {
+        return runs;
+    }
+    let len = env.rms.len();
+    let scan_lo = ((win_lo.max(0) / env.bucket_us) as usize).saturating_sub(1).min(len);
+    let scan_hi = (((win_hi.max(0) / env.bucket_us) as usize) + 2).min(len);
+
+    let mut i = scan_lo;
+    while i < scan_hi {
+        if env.rms[i] <= quiet_threshold {
+            let mut b0 = i;
+            while b0 > 0 && env.rms[b0 - 1] <= quiet_threshold {
+                b0 -= 1;
+            }
+            let mut b1 = i + 1;
+            while b1 < len && env.rms[b1] <= quiet_threshold {
+                b1 += 1;
+            }
+            runs.push(QuietRun {
+                b0,
+                b1,
+                start_us: b0 as Micros * env.bucket_us,
+                end_us: b1 as Micros * env.bucket_us,
+            });
+            i = b1;
+        } else {
+            i += 1;
+        }
+    }
+    runs
+}
+
 /// Local RMS around candidate time `t_f` clamped inside `run`.
 fn valley_rms_at(env: &LevelEnvelope, run: &QuietRun, t_f: Micros) -> u16 {
     let b_right = ((t_f / env.bucket_us) as usize).clamp(run.b0, run.b1 - 1);
@@ -347,25 +488,9 @@ fn snap_single_edge(
 ) -> Result<Micros, AudibleEdgeRefusal> {
     let env_end = env.duration_us();
 
-    // Keep quiet runs that overlap `[win_lo, win_hi]` with positive overlap (or touch when
-    // the window collapses at a boundary).
-    let overlapping: Vec<&QuietRun> = runs
-        .iter()
-        .filter(|r| {
-            let lo = r.start_us.max(win_lo);
-            let hi = r.end_us.min(win_hi);
-            hi > lo || (win_lo == win_hi && r.start_us <= win_lo && win_lo <= r.end_us)
-        })
-        .collect();
-
-    if overlapping.is_empty() {
-        return Err(AudibleEdgeRefusal {
-            at_source: edge_us,
-            is_end_edge,
-            rms_at_edge: env.rms_at(edge_us),
-            quiet_threshold,
-        });
-    }
+    // `runs` is sorted and disjoint: binary-search the first run with `end_us >= win_lo`
+    // and walk directly until `start_us > win_hi` (zero allocation, `O(log R + hits)`).
+    let first = runs.partition_point(|r| r.end_us < win_lo);
 
     // Score whole-frame boundaries `t_f` inside each overlapping quiet run.
     // Lower cost wins:
@@ -375,8 +500,19 @@ fn snap_single_edge(
     //   3. Minimize local valley RMS (`valley_rms * 1000`), breaking flat room-tone ties by
     //      proximity to `edge_us`.
     let mut best: Option<(i64, Micros)> = None;
+    let mut any_overlap = false;
 
-    for run in &overlapping {
+    for run in &runs[first..] {
+        if run.start_us > win_hi {
+            break;
+        }
+        let lo = run.start_us.max(win_lo);
+        let hi = run.end_us.min(win_hi);
+        if !(hi > lo || (win_lo == win_hi && run.start_us <= win_lo && win_lo <= run.end_us)) {
+            continue;
+        }
+        any_overlap = true;
+
         let k_start = ceil_frame_idx(run.start_us, fps_num, fps_den);
         let k_end = floor_frame_idx(run.end_us, fps_num, fps_den);
 
@@ -433,6 +569,15 @@ fn snap_single_edge(
         }
     }
 
+    if !any_overlap {
+        return Err(AudibleEdgeRefusal {
+            at_source: edge_us,
+            is_end_edge,
+            rms_at_edge: env.rms_at(edge_us),
+            quiet_threshold,
+        });
+    }
+
     best.map(|(_, t_f)| t_f).ok_or(AudibleEdgeRefusal {
         at_source: edge_us,
         is_end_edge,
@@ -441,49 +586,18 @@ fn snap_single_edge(
     })
 }
 
-/// Snaps both edges of `cut` into the quietest room-tone valley within `±max_search_us`,
-/// placing both edges on exact whole-frame boundaries (`frame_idx * fps_den * SECOND / fps_num`)
-/// inside the quiet run so inward rounding never leaves a frame of a cut word sounding at
-/// the join (`edgeOnFrame` from Scarlet).
-///
-/// Returns `Err(AudibleEdgeRefusal)` if either edge sits in continuous loud speech with no
-/// quiet bucket within `max_search_us`.
-pub fn snap_cut_to_quiet_frames(
+fn snap_cut_with_precomputed(
     env: &LevelEnvelope,
+    runs: Option<&[QuietRun]>,
+    quiet_threshold: u16,
     fps_num: u32,
     fps_den: u32,
     cut: SourceCut,
     max_search_us: Micros,
 ) -> Result<(SourceCut, EdgeSnapReport), AudibleEdgeRefusal> {
-    let fps_num = fps_num.max(1);
-    let fps_den = fps_den.max(1);
     let search = max_search_us.max(0);
     let original = cut.range;
-
-    if env.rms.is_empty() || env.bucket_us <= 0 {
-        let s_idx = floor_frame_idx(original.start.max(0), fps_num, fps_den);
-        let e_idx = ceil_frame_idx(original.end.max(0), fps_num, fps_den).max(s_idx + 1);
-        let snapped = Range::new(
-            frame_time_us(s_idx, fps_num, fps_den),
-            frame_time_us(e_idx, fps_num, fps_den),
-        );
-        return Ok((
-            SourceCut {
-                media: cut.media,
-                range: snapped,
-            },
-            EdgeSnapReport {
-                original,
-                snapped,
-                start_moved_us: snapped.start - original.start,
-                end_moved_us: snapped.end - original.end,
-            },
-        ));
-    }
-
-    let quiet_threshold = (env.noise_floor() as u32 * 2).max(180).min(u16::MAX as u32) as u16;
     let env_end = env.duration_us();
-    let runs = collect_quiet_runs(env, quiet_threshold);
 
     // Prevent `start` from jumping forward over the loud cut body into post-cut silence,
     // and prevent `end` from jumping backward over the loud cut body into pre-cut silence.
@@ -495,8 +609,6 @@ pub fn snap_cut_to_quiet_frames(
         if let (Some(fl), Some(ll)) = (first_loud, last_loud) {
             let loud_end_us = (ll + 1) as Micros * env.bucket_us;
             let loud_start_us = fl as Micros * env.bucket_us;
-            // Cap `start` strictly before the end of the last loud run in `cut`, and `end`
-            // strictly after the start of the first loud run in `cut`.
             start_hi_cap = start_hi_cap.min(loud_end_us);
             end_lo_cap = end_lo_cap.max(loud_start_us);
         }
@@ -505,9 +617,18 @@ pub fn snap_cut_to_quiet_frames(
     let start_lo = (original.start - search).max(0).min(env_end);
     let start_hi = (original.start + search).clamp(start_lo, start_hi_cap.max(start_lo));
 
+    let local_start_runs;
+    let start_runs = match runs {
+        Some(r) => r,
+        None => {
+            local_start_runs = collect_quiet_runs_in_window(env, quiet_threshold, start_lo, start_hi);
+            &local_start_runs
+        }
+    };
+
     let snapped_start = snap_single_edge(
         env,
-        &runs,
+        start_runs,
         fps_num,
         fps_den,
         original.start,
@@ -521,9 +642,18 @@ pub fn snap_cut_to_quiet_frames(
     let end_lo_raw = (original.end - search).max(end_lo_cap).max(0).min(env_end);
     let end_hi = (original.end + search).max(end_lo_raw).min(env_end);
 
+    let local_end_runs;
+    let end_runs = match runs {
+        Some(r) => r,
+        None => {
+            local_end_runs = collect_quiet_runs_in_window(env, quiet_threshold, end_lo_raw, end_hi);
+            &local_end_runs
+        }
+    };
+
     let snapped_end = snap_single_edge(
         env,
-        &runs,
+        end_runs,
         fps_num,
         fps_den,
         original.end,
@@ -550,7 +680,52 @@ pub fn snap_cut_to_quiet_frames(
     ))
 }
 
+/// Snaps both edges of `cut` into the quietest room-tone valley within `±max_search_us`,
+/// placing both edges on exact whole-frame boundaries (`frame_idx * fps_den * SECOND / fps_num`)
+/// inside the quiet run so inward rounding never leaves a frame of a cut word sounding at
+/// the join (`edgeOnFrame` from Scarlet).
+///
+/// Returns `Err(AudibleEdgeRefusal)` if either edge sits in continuous loud speech with no
+/// quiet bucket within `max_search_us`.
+pub fn snap_cut_to_quiet_frames(
+    env: &LevelEnvelope,
+    fps_num: u32,
+    fps_den: u32,
+    cut: SourceCut,
+    max_search_us: Micros,
+) -> Result<(SourceCut, EdgeSnapReport), AudibleEdgeRefusal> {
+    let fps_num = fps_num.max(1);
+    let fps_den = fps_den.max(1);
+    let original = cut.range;
+
+    if env.rms.is_empty() || env.bucket_us <= 0 {
+        let s_idx = floor_frame_idx(original.start.max(0), fps_num, fps_den);
+        let e_idx = ceil_frame_idx(original.end.max(0), fps_num, fps_den).max(s_idx + 1);
+        let snapped = Range::new(
+            frame_time_us(s_idx, fps_num, fps_den),
+            frame_time_us(e_idx, fps_num, fps_den),
+        );
+        return Ok((
+            SourceCut {
+                media: cut.media,
+                range: snapped,
+            },
+            EdgeSnapReport {
+                original,
+                snapped,
+                start_moved_us: snapped.start - original.start,
+                end_moved_us: snapped.end - original.end,
+            },
+        ));
+    }
+
+    let quiet_threshold = (env.noise_floor() as u32 * 2).max(180).min(u16::MAX as u32) as u16;
+    snap_cut_with_precomputed(env, None, quiet_threshold, fps_num, fps_den, cut, max_search_us)
+}
+
 /// Batch helper applying [`snap_cut_to_quiet_frames`] to a slice of [`SourceCut`]s.
+///
+/// Precomputes the adaptive room-tone floor and quiet-run index once across the entire batch.
 pub fn snap_cut_edges(
     env: &LevelEnvelope,
     fps_num: u32,
@@ -559,9 +734,25 @@ pub fn snap_cut_edges(
     max_search_us: Micros,
 ) -> Result<Vec<(SourceCut, EdgeSnapReport)>, AudibleEdgeRefusal> {
     let mut out = Vec::with_capacity(cuts.len());
+    if cuts.is_empty() {
+        return Ok(out);
+    }
+    if env.rms.is_empty() || env.bucket_us <= 0 {
+        for &cut in cuts {
+            out.push(snap_cut_to_quiet_frames(env, fps_num, fps_den, cut, max_search_us)?);
+        }
+        return Ok(out);
+    }
+
+    let fps_num = fps_num.max(1);
+    let fps_den = fps_den.max(1);
+    let quiet_threshold = (env.noise_floor() as u32 * 2).max(180).min(u16::MAX as u32) as u16;
+    let runs = collect_quiet_runs(env, quiet_threshold);
     for &cut in cuts {
-        out.push(snap_cut_to_quiet_frames(
+        out.push(snap_cut_with_precomputed(
             env,
+            Some(&runs),
+            quiet_threshold,
             fps_num,
             fps_den,
             cut,
@@ -587,6 +778,22 @@ pub const CTC_ALPHABET: &[u8] = b"ETAONIHSRDLUMWCFGYPBVK'XJQZ";
 /// Default wav2vec2 acoustic frame stride (`20 ms` = `20_000` µs, 50 Hz).
 pub const DEFAULT_CTC_FRAME_US: Micros = 20_000;
 
+/// O(1) compile-time ASCII -> CTC class lookup (`5..32`, or `0` if unmapped).
+const CTC_ASCII_LUT: [u8; 128] = {
+    let mut lut = [0u8; 128];
+    let mut i = 0usize;
+    while i < CTC_ALPHABET.len() {
+        let ch = CTC_ALPHABET[i];
+        let cls = (5 + i) as u8;
+        lut[ch as usize] = cls;
+        if ch >= b'A' && ch <= b'Z' {
+            lut[(ch + 32) as usize] = cls;
+        }
+        i += 1;
+    }
+    lut
+};
+
 /// Converts a transcript word into wav2vec2 CTC class indices (`5 + idx` in [`CTC_ALPHABET`]).
 ///
 /// Keeps ASCII letters (uppercased) and internal apostrophes (`'` flanked by letters, such
@@ -603,31 +810,35 @@ pub fn word_ctc_labels(text: &str) -> Option<Vec<usize>> {
         return None;
     }
 
-    // Collect normalized ASCII letters and candidate apostrophes first so we can keep
-    // only internal apostrophes (`'` preceded and followed by at least one ASCII letter).
-    let mut cleaned: Vec<u8> = Vec::with_capacity(trimmed.len());
-    for ch in trimmed.chars() {
+    // Track last ASCII letter byte offset to keep internal apostrophes in a single pass
+    // without allocating an intermediate `cleaned` Vec.
+    let mut last_letter_end = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
         if ch.is_ascii_alphabetic() {
-            cleaned.push(ch.to_ascii_uppercase() as u8);
-        } else if ch == '\'' || ch == '\u{2019}' {
-            cleaned.push(b'\'');
+            last_letter_end = idx;
         }
     }
+    if !trimmed.as_bytes().iter().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
 
-    let mut out = Vec::with_capacity(cleaned.len());
-    let mut seen_letter = false;
-    for (i, &b) in cleaned.iter().enumerate() {
-        if b == b'\'' {
-            let prev_is_letter = seen_letter && i > 0 && cleaned[i - 1].is_ascii_alphabetic();
-            let has_later_letter = cleaned[i + 1..].iter().any(|c| c.is_ascii_alphabetic());
-            if !prev_is_letter || !has_later_letter {
-                continue;
+    let mut out = Vec::with_capacity(trimmed.len());
+    let mut prev_was_letter = false;
+    for (idx, ch) in trimmed.char_indices() {
+        if ch.is_ascii_alphabetic() {
+            let cls = CTC_ASCII_LUT[ch as usize];
+            if cls != 0 {
+                out.push(cls as usize);
             }
-        } else {
-            seen_letter = true;
-        }
-        if let Some(pos) = CTC_ALPHABET.iter().position(|&a| a == b) {
-            out.push(5 + pos);
+            prev_was_letter = true;
+        } else if ch == '\'' || ch == '\u{2019}' {
+            if prev_was_letter && idx < last_letter_end {
+                let cls = CTC_ASCII_LUT[b'\'' as usize];
+                if cls != 0 {
+                    out.push(cls as usize);
+                }
+            }
+            prev_was_letter = false;
         }
     }
 
@@ -638,12 +849,18 @@ pub fn word_ctc_labels(text: &str) -> Option<Vec<usize>> {
     }
 }
 
-/// Trims trailing room-tone silence buckets off a word's `Range` without collapsing the word.
-fn trim_trailing_silence(range: Range, min_len_us: Micros, env: &LevelEnvelope) -> Range {
+/// Trims trailing room-tone silence buckets off a word's `Range` using a precomputed
+/// `quiet_thresh`, avoiding per-word `noise_floor()` recomputation.
+#[inline]
+fn trim_trailing_silence_with_thresh(
+    range: Range,
+    min_len_us: Micros,
+    env: &LevelEnvelope,
+    quiet_thresh: u16,
+) -> Range {
     if range.is_empty() || env.rms.is_empty() || env.bucket_us <= 0 {
         return range;
     }
-    let quiet_thresh = (env.noise_floor() as u32 * 2).max(180).min(u16::MAX as u32) as u16;
     let Some((b0, b1)) = env.bucket_bounds(range) else {
         return range;
     };
@@ -679,26 +896,31 @@ pub fn ctc_align_words(
         };
     }
 
-    // Build `(class_idx, Option<word_idx>)` for every alignable word separated by `CTC_SEP`.
-    let mut raw_tokens: Vec<(usize, Option<usize>)> = Vec::new();
-    let mut alignable_indices: Vec<usize> = Vec::new();
+    let env_quiet_thresh = env.map(|e| (e.noise_floor() as u32 * 2).max(180).min(u16::MAX as u32) as u16);
+
+    // Build compact `(class_u8, owner_word_idx)` arrays for alignable words separated by `CTC_SEP`.
+    let mut tok_class: Vec<u8> = Vec::with_capacity(words.len() * 6);
+    let mut tok_owner: Vec<u32> = Vec::with_capacity(words.len() * 6);
+    let mut any_alignable = false;
     for (wi, w) in words.iter().enumerate() {
         if let Some(labels) = word_ctc_labels(&w.text) {
-            if !alignable_indices.is_empty() {
-                raw_tokens.push((CTC_SEP, None));
+            if any_alignable {
+                tok_class.push(CTC_SEP as u8);
+                tok_owner.push(u32::MAX);
             }
-            alignable_indices.push(wi);
+            any_alignable = true;
             for c in labels {
-                raw_tokens.push((c, Some(wi)));
+                tok_class.push(c as u8);
+                tok_owner.push(wi as u32);
             }
         }
     }
 
-    if raw_tokens.is_empty() {
+    if tok_class.is_empty() {
         let mut fallback = words.to_vec();
-        if let Some(e) = env {
+        if let (Some(e), Some(qt)) = (env, env_quiet_thresh) {
             for w in &mut fallback {
-                w.source = trim_trailing_silence(w.source, frame_us, e);
+                w.source = trim_trailing_silence_with_thresh(w.source, frame_us, e, qt);
             }
         }
         return Transcript {
@@ -709,9 +931,16 @@ pub fn ctc_align_words(
 
     // Minimum frames needed by CTC: 1 per token plus 1 mandatory blank frame between
     // identical adjacent non-blank tokens.
+    let k_len = tok_class.len();
     let mut min_frames = 1usize;
-    for pair in raw_tokens.windows(2) {
-        min_frames += if pair[0].0 == pair[1].0 { 2 } else { 1 };
+    let mut can_skip = vec![false; k_len];
+    for k in 1..k_len {
+        if tok_class[k] == tok_class[k - 1] {
+            min_frames += 2;
+        } else {
+            min_frames += 1;
+            can_skip[k] = true;
+        }
     }
     let t_len = log_probs.len();
     if t_len < min_frames {
@@ -722,51 +951,145 @@ pub fn ctc_align_words(
     }
 
     // Expanded CTC state graph: `[BLANK, tok_0, BLANK, tok_1, ..., tok_{K-1}, BLANK]`.
-    let l_len = raw_tokens.len() * 2 + 1;
-    let mut states: Vec<(usize, Option<usize>)> = Vec::with_capacity(l_len);
-    states.push((CTC_BLANK, None));
-    for &(tok, owner) in &raw_tokens {
-        states.push((tok, owner));
-        states.push((CTC_BLANK, None));
+    // Even states `2*k` are always `CTC_BLANK`; odd states `2*k + 1` hold `tok_class[k]`.
+    let l_len = k_len * 2 + 1;
+
+    // Exact suffix minimum steps `min_rem[s]` needed to reach valid end states `{l_len - 2, l_len - 1}`.
+    // Prunes all unreachable lower-left DP cells while preserving exact Viterbi optimality.
+    let mut min_rem = vec![0usize; l_len];
+    if l_len >= 3 {
+        for s in (0..l_len - 2).rev() {
+            let mut best_next = min_rem[s + 1];
+            if (s & 1) == 1 && s + 2 < l_len && can_skip[(s + 2) >> 1] {
+                best_next = best_next.min(min_rem[s + 2]);
+            }
+            min_rem[s] = best_next + 1;
+        }
     }
 
     const NEG_INF: i64 = i64::MIN / 4;
+    const REACHABLE_FLOOR: i64 = NEG_INF / 2;
     let mut prev_dp = vec![NEG_INF; l_len];
     let mut curr_dp = vec![NEG_INF; l_len];
     // Backpointer `bp[t * l_len + s]` stores `s - prev_s` in `{0, 1, 2}`.
     let mut bp = vec![0u8; t_len * l_len];
 
-    prev_dp[0] = log_probs[0][states[0].0] as i64;
+    prev_dp[0] = log_probs[0][CTC_BLANK] as i64;
     if l_len > 1 {
-        prev_dp[1] = log_probs[0][states[1].0] as i64;
+        prev_dp[1] = log_probs[0][tok_class[0] as usize] as i64;
     }
 
+    let mut s_min = 0usize;
     for t in 1..t_len {
         let probs = &log_probs[t];
-        // States beyond `2 * t + 1` cannot be reached yet; states that cannot reach `l_len - 2`
-        // in the remaining `t_len - 1 - t` steps can still be pruned naturally or evaluated.
+        let rem = t_len - 1 - t;
+        while s_min < l_len && min_rem[s_min] > rem {
+            s_min += 1;
+        }
         let s_max = (2 * t + 1).min(l_len - 1);
-        curr_dp[..=s_max].fill(NEG_INF);
-        for s in 0..=s_max {
-            let mut best = prev_dp[s];
-            let mut step = 0u8;
+        if s_min > s_max {
+            break;
+        }
 
-            if s >= 1 && prev_dp[s - 1] > best {
-                best = prev_dp[s - 1];
+        // Keep guard cells immediately outside `[s_min..=s_max]` poisoned with `NEG_INF`
+        // so the next iteration never reads stale scores from two steps ago.
+        let guard_lo = s_min.saturating_sub(2);
+        for g in &mut curr_dp[guard_lo..s_min] {
+            *g = NEG_INF;
+        }
+        let guard_hi = (s_max + 3).min(l_len);
+        for g in &mut curr_dp[(s_max + 1)..guard_hi] {
+            *g = NEG_INF;
+        }
+
+        let bp_row = &mut bp[t * l_len..(t + 1) * l_len];
+        let emit_blank = probs[CTC_BLANK] as i64;
+
+        let mut s = s_min;
+        if s == 0 {
+            let p0 = prev_dp[0];
+            curr_dp[0] = if p0 > REACHABLE_FLOOR { p0 + emit_blank } else { NEG_INF };
+            bp_row[0] = 0;
+            s = 1;
+        }
+
+        // Align loop to even/odd pairs when starting on an odd state.
+        if s <= s_max && (s & 1) == 1 {
+            let k = s >> 1;
+            let p0 = prev_dp[s];
+            let p1 = prev_dp[s - 1];
+            let mut best = p0;
+            let mut step = 0u8;
+            if p1 > best {
+                best = p1;
                 step = 1;
             }
-            // Skipping a blank (`s - 2 -> s`) is allowed ONLY when entering a non-blank
-            // token (`s` odd) that differs from the preceding non-blank token (`s - 2`).
-            if s >= 2 && (s & 1) == 1 && states[s].0 != states[s - 2].0 && prev_dp[s - 2] > best {
-                best = prev_dp[s - 2];
-                step = 2;
+            if can_skip[k] {
+                let p2 = prev_dp[s - 2];
+                if p2 > best {
+                    best = p2;
+                    step = 2;
+                }
             }
-
-            if best > NEG_INF / 2 {
-                curr_dp[s] = best + probs[states[s].0] as i64;
-                bp[t * l_len + s] = step;
-            }
+            curr_dp[s] = if best > REACHABLE_FLOOR {
+                best + probs[tok_class[k] as usize] as i64
+            } else {
+                NEG_INF
+            };
+            bp_row[s] = step;
+            s += 1;
         }
+
+        // Process `(even blank, odd token)` pairs together inside the diagonal band.
+        while s + 1 <= s_max {
+            // Even state `s` (always `CTC_BLANK`, transitions from `s` or `s - 1`).
+            let pe0 = prev_dp[s];
+            let pe1 = prev_dp[s - 1];
+            let (e_best, e_step) = if pe1 > pe0 { (pe1, 1u8) } else { (pe0, 0u8) };
+            curr_dp[s] = if e_best > REACHABLE_FLOOR {
+                e_best + emit_blank
+            } else {
+                NEG_INF
+            };
+            bp_row[s] = e_step;
+
+            // Odd state `s + 1` (`tok_class[k]`, transitions from `s + 1`, `s`, or `s - 1`).
+            let so = s + 1;
+            let k = so >> 1;
+            let po0 = prev_dp[so];
+            let mut o_best = po0;
+            let mut o_step = 0u8;
+            if pe0 > o_best {
+                o_best = pe0;
+                o_step = 1;
+            }
+            if can_skip[k] && pe1 > o_best {
+                o_best = pe1;
+                o_step = 2;
+            }
+            curr_dp[so] = if o_best > REACHABLE_FLOOR {
+                o_best + probs[tok_class[k] as usize] as i64
+            } else {
+                NEG_INF
+            };
+            bp_row[so] = o_step;
+
+            s += 2;
+        }
+
+        // Trailing even state if `s_max` is even.
+        if s == s_max {
+            let pe0 = prev_dp[s];
+            let pe1 = prev_dp[s - 1];
+            let (e_best, e_step) = if pe1 > pe0 { (pe1, 1u8) } else { (pe0, 0u8) };
+            curr_dp[s] = if e_best > REACHABLE_FLOOR {
+                e_best + emit_blank
+            } else {
+                NEG_INF
+            };
+            bp_row[s] = e_step;
+        }
+
         core::mem::swap(&mut prev_dp, &mut curr_dp);
     }
 
@@ -775,7 +1098,7 @@ pub fn ctc_align_words(
     } else {
         l_len - 1
     };
-    if prev_dp[end_state] <= NEG_INF / 2 {
+    if prev_dp[end_state] <= REACHABLE_FLOOR {
         return Transcript {
             media,
             words: words.to_vec(),
@@ -787,9 +1110,13 @@ pub fn ctc_align_words(
 
     let mut s = end_state;
     for t in (0..t_len).rev() {
-        if let Some(wi) = states[s].1 {
-            first_frame[wi] = Some(first_frame[wi].map_or(t, |f| f.min(t)));
-            last_frame[wi] = Some(last_frame[wi].map_or(t, |l| l.max(t)));
+        if (s & 1) == 1 {
+            let owner = tok_owner[s >> 1];
+            if owner != u32::MAX {
+                let wi = owner as usize;
+                first_frame[wi] = Some(first_frame[wi].map_or(t, |f| f.min(t)));
+                last_frame[wi] = Some(last_frame[wi].map_or(t, |l| l.max(t)));
+            }
         }
         if t > 0 {
             s -= bp[t * l_len + s] as usize;
@@ -802,8 +1129,8 @@ pub fn ctc_align_words(
             (Some(f0), Some(f1)) => Range::new(f0 as Micros * frame_us, (f1 + 1) as Micros * frame_us),
             _ => w.source,
         };
-        if let Some(e) = env {
-            range = trim_trailing_silence(range, frame_us, e);
+        if let (Some(e), Some(qt)) = (env, env_quiet_thresh) {
+            range = trim_trailing_silence_with_thresh(range, frame_us, e, qt);
         }
         aligned_words.push(Word {
             text: w.text.clone(),
@@ -811,7 +1138,15 @@ pub fn ctc_align_words(
         });
     }
 
-    // Keep unaligned tags (e.g. `[music]`) monotonic and non-overlapping with neighbors.
+    // Keep unaligned tags (e.g. `[music]`) monotonic and non-overlapping with neighbors in O(W).
+    let mut next_aligned_start: Option<Micros> = None;
+    let mut hi_bound: Vec<Option<Micros>> = vec![None; aligned_words.len()];
+    for wi in (0..aligned_words.len()).rev() {
+        hi_bound[wi] = next_aligned_start;
+        if first_frame[wi].is_some() {
+            next_aligned_start = Some(aligned_words[wi].source.start);
+        }
+    }
     for wi in 0..aligned_words.len() {
         if first_frame[wi].is_none() {
             let lo = if wi > 0 {
@@ -819,15 +1154,11 @@ pub fn ctc_align_words(
             } else {
                 0
             };
-            let hi = aligned_words[wi + 1..]
-                .iter()
-                .enumerate()
-                .find_map(|(off, nw)| first_frame[wi + 1 + off].map(|_| nw.source.start));
             let mut r = aligned_words[wi].source;
             if r.start < lo {
                 r.start = lo;
             }
-            if let Some(max_end) = hi {
+            if let Some(max_end) = hi_bound[wi] {
                 if r.end > max_end {
                     r.end = max_end;
                 }
@@ -1006,12 +1337,14 @@ pub fn detect_acoustic_hesitations(
                         .min(pcm.len());
 
                     if s1 > s0 + 1 {
-                        // Zero-crossing rate check: steady vowel/nasal < sample_rate / 6.
+                        // Branchless sign-bit XOR zero-crossing rate check:
+                        // `(a >= 0 && b < 0) || (a < 0 && b >= 0)` <=> `((a ^ b) < 0)`.
+                        let seg = &pcm[s0..s1];
                         let mut crossings: u64 = 0;
-                        for w in pcm[s0..s1].windows(2) {
-                            if (w[0] >= 0 && w[1] < 0) || (w[0] < 0 && w[1] >= 0) {
-                                crossings += 1;
-                            }
+                        let mut prev = seg[0];
+                        for &cur in &seg[1..] {
+                            crossings += (((prev ^ cur) as u16) >> 15) as u64;
+                            prev = cur;
                         }
                         let zcr = crossings * sample_rate as u64 / (s1 - s0) as u64;
 
@@ -1063,17 +1396,28 @@ pub fn detect_acoustic_hesitations(
 // ============================================================================
 
 /// Resamples an envelope's RMS series onto `step_us` buckets when two envelopes use
-/// different bucket widths.
+/// different bucket widths, using an `O(1)` prefix-sum query per output bucket.
 fn resample_rms(env: &LevelEnvelope, step_us: Micros) -> Vec<u16> {
     if env.bucket_us == step_us || env.rms.is_empty() || step_us <= 0 {
         return env.rms.clone();
     }
     let total_us = env.duration_us();
     let count = ((total_us + step_us - 1) / step_us) as usize;
+    let mut prefix = Vec::with_capacity(env.rms.len() + 1);
+    prefix.push(0u64);
+    let mut acc = 0u64;
+    for &v in &env.rms {
+        acc += v as u64;
+        prefix.push(acc);
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let r = Range::new(i as Micros * step_us, (i as Micros + 1) * step_us);
-        out.push(env.mean_rms_in(r));
+        let mean = match env.bucket_bounds(r) {
+            Some((b0, b1)) => ((prefix[b1] - prefix[b0]) / (b1 - b0) as u64) as u16,
+            None => 0,
+        };
+        out.push(mean);
     }
     out
 }

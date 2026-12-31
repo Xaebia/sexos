@@ -11,7 +11,7 @@
 //! breath gap — never veto the edit; they return `AuditOutcome::ApplyWithEvidence` so the edit
 //! applies as decided alongside structured evidence.
 
-use crate::edges::{Levels, QUIET_DECIBELS, RUN_ON_GAP, TROUGH_DEPTH};
+use crate::edges::{Bars, Levels, QUIET_DECIBELS, RUN_ON_GAP, TROUGH_DEPTH};
 use crate::rebase::source_to_timeline_spans;
 use crate::restarts::restart_key;
 use crate::suggest::{RiskTier, Suggestion, Suggestions};
@@ -60,14 +60,18 @@ impl AuditOutcome {
 
 /// Whether `edge_us` slices inside a word's timing or between two run-on words (`< RUN_ON_GAP`).
 fn is_tight_or_midword_transcript_point(transcript: &Transcript, edge_us: Micros) -> bool {
-    if transcript
-        .words
-        .iter()
-        .any(|w| w.source.start < edge_us && edge_us < w.source.end)
-    {
+    let words = &transcript.words;
+    if words.is_empty() {
+        return false;
+    }
+    // `words` are in spoken order, non-overlapping: binary-search around `edge_us`.
+    let p = words.partition_point(|w| w.source.start < edge_us);
+    if p > 0 && words[p - 1].source.start < edge_us && edge_us < words[p - 1].source.end {
         return true;
     }
-    transcript.words.windows(2).any(|pair| {
+    let lo = p.saturating_sub(2);
+    let hi = (p + 2).min(words.len());
+    words[lo..hi].windows(2).any(|pair| {
         let (l, r) = (&pair[0], &pair[1]);
         r.source.start - l.source.end < RUN_ON_GAP
             && edge_us >= l.source.start
@@ -79,6 +83,7 @@ fn is_tight_or_midword_transcript_point(transcript: &Transcript, edge_us: Micros
 fn check_acoustic_edge(
     transcript: &Transcript,
     levels: &Levels,
+    bars: &Bars,
     edge_us: Micros,
 ) -> Option<i16> {
     if levels.step <= 0 || levels.db.is_empty() || edge_us < levels.from {
@@ -89,7 +94,6 @@ fn check_acoustic_edge(
         return None;
     }
 
-    let bars = levels.bars();
     let db = levels.db[idx];
 
     // Room tone or a genuine waveform trough (>= 10 dB below surrounding speech) is always clean.
@@ -199,25 +203,28 @@ pub fn audit_cut_join(
         let levels_end = lv.from + (lv.db.len() as Micros) * lv.step.max(0);
         let has_kept_before = cut.range.start > lv.from.max(0)
             || (cut.media == transcript.media
-                && transcript.words.iter().any(|w| w.source.start < cut.range.start));
+                && transcript.words.first().is_some_and(|w| w.source.start < cut.range.start));
         let has_kept_after = cut.range.end < levels_end
             || (cut.media == transcript.media
-                && transcript.words.iter().any(|w| w.source.end > cut.range.end));
+                && transcript.words.last().is_some_and(|w| w.source.end > cut.range.end));
 
-        if has_kept_before {
-            if let Some(db) = check_acoustic_edge(transcript, lv, cut.range.start) {
-                return AuditOutcome::RefuseAcousticClip {
-                    at_source: cut.range.start,
-                    db,
-                };
+        if has_kept_before || has_kept_after {
+            let bars = lv.bars();
+            if has_kept_before {
+                if let Some(db) = check_acoustic_edge(transcript, lv, &bars, cut.range.start) {
+                    return AuditOutcome::RefuseAcousticClip {
+                        at_source: cut.range.start,
+                        db,
+                    };
+                }
             }
-        }
-        if has_kept_after {
-            if let Some(db) = check_acoustic_edge(transcript, lv, cut.range.end) {
-                return AuditOutcome::RefuseAcousticClip {
-                    at_source: cut.range.end,
-                    db,
-                };
+            if has_kept_after {
+                if let Some(db) = check_acoustic_edge(transcript, lv, &bars, cut.range.end) {
+                    return AuditOutcome::RefuseAcousticClip {
+                        at_source: cut.range.end,
+                        db,
+                    };
+                }
             }
         }
     }
@@ -226,24 +233,17 @@ pub fn audit_cut_join(
         return AuditOutcome::ApplyWithEvidence(Vec::new());
     }
 
-    let mut last_before: Option<usize> = None;
-    let mut removed_first: Option<usize> = None;
-    let mut removed_last: Option<usize> = None;
-    let mut first_after: Option<usize> = None;
+    let word_mid = |w: &crate::transcript::Word| w.source.start + (w.source.end - w.source.start) / 2;
+    let p1 = transcript.words.partition_point(|w| word_mid(w) < cut.range.start);
+    let p2 = p1 + transcript.words[p1..].partition_point(|w| word_mid(w) < cut.range.end);
 
-    for (i, w) in transcript.words.iter().enumerate() {
-        let mid = w.source.start + (w.source.end - w.source.start) / 2;
-        if mid < cut.range.start {
-            last_before = Some(i);
-        } else if mid < cut.range.end {
-            if removed_first.is_none() {
-                removed_first = Some(i);
-            }
-            removed_last = Some(i);
-        } else if first_after.is_none() {
-            first_after = Some(i);
-        }
-    }
+    let last_before = p1.checked_sub(1);
+    let (removed_first, removed_last) = if p2 > p1 {
+        (Some(p1), Some(p2 - 1))
+    } else {
+        (None, None)
+    };
+    let first_after = (p2 < transcript.words.len()).then_some(p2);
 
     let mut findings = Vec::new();
 

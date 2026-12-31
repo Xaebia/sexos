@@ -18,8 +18,8 @@
 
 use crate::transcript::{norm, SourceCut, Transcript};
 use crate::{Micros, SECOND};
-use alloc::collections::BTreeSet;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 /// `length` words from `at`, said again from `next`. `again` is the second saying's length
@@ -83,8 +83,13 @@ pub fn restart_key(text: &str) -> String {
     }
 }
 
-fn distinct(keys: &[String]) -> usize {
-    keys.iter().collect::<BTreeSet<_>>().len()
+/// Zero-allocation check for whether `keys` contains at least two distinct entries.
+#[inline]
+fn has_two_distinct(keys: &[String]) -> bool {
+    let Some((first, rest)) = keys.split_first() else {
+        return false;
+    };
+    rest.iter().any(|k| k != first)
 }
 
 /// Phrases said twice within a moment, in spoken order. `keys` are [`restart_key`]s (an
@@ -101,14 +106,14 @@ pub fn find_restarts_with(keys: &[String], starts: &[Micros], ends: &[Micros], c
     let n = keys.len().min(starts.len()).min(ends.len());
     let same = |a: usize, b: usize| !keys[a].is_empty() && keys[a] == keys[b];
     let mut found = Vec::new();
-    let mut paired = BTreeSet::new();
+    let mut paired = vec![false; n];
     let mut i = 0;
     while i + 1 < n {
         let mut best: Option<Restart> = None;
         if !keys[i].is_empty() {
             let mut j = i + 2;
             while j < n && j <= i + 2 * RESTART_WITHIN_WORDS + 2 {
-                if !same(i, j) || paired.contains(&j) {
+                if !same(i, j) || paired[j] {
                     j += 1;
                     continue;
                 }
@@ -123,10 +128,10 @@ pub fn find_restarts_with(keys: &[String], starts: &[Micros], ends: &[Micros], c
                     }
                 }
                 let between = j - (i + length);
-                let d = distinct(&keys[i..i + length]);
+                let two_distinct = has_two_distinct(&keys[i..i + length]);
                 if between <= RESTART_WITHIN_WORDS
                     && starts[j] - ends[i + length - 1] <= RESTART_WITHIN_SECONDS
-                    && ((length >= 3 && d >= 2) || (length == 2 && d == 2 && between <= 1))
+                    && ((length >= 3 && two_distinct) || (length == 2 && two_distinct && between <= 1))
                 {
                     if best.map_or(true, |b| length > b.length) {
                         best = Some(Restart { at: i, length, next: j, again: None });
@@ -145,7 +150,7 @@ pub fn find_restarts_with(keys: &[String], starts: &[Micros], ends: &[Micros], c
                     if a != j
                         || length + more < 3
                         || more < 1
-                        || distinct(&keys[i..j]) < 2
+                        || !has_two_distinct(&keys[i..j])
                         || starts[j] - ends[j - 1] > RESTART_WITHIN_SECONDS
                     {
                         continue;
@@ -161,7 +166,7 @@ pub fn find_restarts_with(keys: &[String], starts: &[Micros], ends: &[Micros], c
         match best {
             Some(r) => {
                 found.push(r);
-                paired.insert(r.next);
+                paired[r.next] = true;
                 i = r.at + r.length;
             }
             None => i += 1,
