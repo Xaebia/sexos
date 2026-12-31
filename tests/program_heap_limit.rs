@@ -16,6 +16,13 @@ pub mod program_memory{
  pub fn grow(pages:u64)->Result<Memory,u64>{WORLD.with(|w|{let mut w=w.borrow_mut();w.calls.push(pages);if pages>0{if w.reject_after.is_some_and(|n|w.accepted>=n)||w.held+pages>w.capacity{return Err(6)}w.held+=pages;w.accepted+=1;}
  let reported=if pages>0&&w.bad_span{w.held+1024}else{w.held};Ok(Memory{base:if pages>0{w.growth_base.or(w.reported_base).unwrap_or(w.base)}else{w.reported_base.unwrap_or(w.base)},pages:reported})})}
 }
+/// The kernel's wait and wake, with a sleep that only a wake ends.
+pub mod program_threads{
+ use std::sync::{Condvar,Mutex,atomic::{AtomicU32,AtomicUsize,Ordering}};
+ static SLEEPERS:Mutex<(u64,u64)>=Mutex::new((0,0));static WOKEN:Condvar=Condvar::new();pub static SLEPT:AtomicUsize=AtomicUsize::new(0);
+ pub fn wait(at:*const u32,expected:u32)->bool{let mut s=SLEEPERS.lock().unwrap();if unsafe{&*(at as *const AtomicU32)}.load(Ordering::SeqCst)!=expected{return true;}SLEPT.fetch_add(1,Ordering::Relaxed);s.0+=1;while s.1==0{s=WOKEN.wait(s).unwrap();}s.1-=1;s.0-=1;true}
+ pub fn wake(_:*const u32,count:u64)->u64{let mut s=SLEEPERS.lock().unwrap();let n=count.min(s.0-s.1);s.1+=n;WOKEN.notify_all();n}
+}
 #[path="../crates/sex-app/src/heap.rs"]mod heap;
 fn bounded(pages:usize)->heap::Heap{let a=heap::Heap::new(heap::Window::new());a.lock().source.set_limit(pages*4096).unwrap();a}
 #[test]fn ordinary_source_retains_existing_growth_calls(){
@@ -75,4 +82,17 @@ fn bounded(pages:usize)->heap::Heap{let a=heap::Heap::new(heap::Window::new());a
  let l=Layout::from_size_align(100,8).unwrap();assert!(unsafe{a.alloc(l)}.is_null());assert_eq!(program_memory::WORLD.with(|w|w.borrow().held),0);
  assert_eq!(a.lock().source.set_limit(65536),Err(heap::LimitError::Started));
  program_memory::WORLD.with(|w|w.borrow_mut().reject_after=None);let p=unsafe{a.alloc(l)};assert!(!p.is_null(),"ordinary allocation behavior must remain recoverable after OOM");unsafe{a.dealloc(p,l)};
+}
+
+#[test]
+fn a_taken_lock_sleeps_and_nobody_is_forgotten(){
+ use talc::lock_api::RawMutex;use std::sync::atomic::{AtomicU64,Ordering};
+ static LOCK:heap::Lock=heap::Lock::INIT;static SUM:AtomicU64=AtomicU64::new(0);
+ LOCK.lock();
+ std::thread::scope(|s|{
+  for _ in 0..8{s.spawn(||for _ in 0..20_000{LOCK.lock();let n=SUM.load(Ordering::Relaxed);if n%64==0{std::thread::yield_now();}SUM.store(n+1,Ordering::Relaxed);unsafe{LOCK.unlock()};});}
+  while program_threads::SLEPT.load(Ordering::Relaxed)==0{std::thread::yield_now();}
+  unsafe{LOCK.unlock()};
+ });
+ assert_eq!(SUM.load(Ordering::Relaxed),160_000);assert!(LOCK.try_lock());
 }
