@@ -264,6 +264,11 @@ mod tests {
         assert_eq!(wrap("ééééé  ààà", 5), alloc::vec![(0, String::from("ééééé")), (7, String::from("ààà"))]);
         assert_eq!(wrap("a bbbbbb", 4), alloc::vec![(0, String::from("a")), (2, String::from("bbbb")), (6, String::from("bb"))]);
         let book = Book {
+            format: crate::Format::Epub,
+            title: String::new(),
+            author: String::new(),
+            toc: alloc::vec![],
+            images: alloc::vec![],
             chapters: alloc::vec![
                 Chapter { title: String::from("0"), blocks: alloc::vec![] },
                 Chapter {
