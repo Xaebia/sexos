@@ -21,7 +21,7 @@ sex-gpu-amd = { path = "../../crates/sex-gpu-amd", default-features = false }
 organza = { path = "../../crates/organza" }
 
 [features]
-default = ["no_std"]
+default = ["no_std", "organza-desktop"]
 no_std = []
 # Window content copied by the RTX 2D engine (CPU copy when the GPU link is off).
 organza-desktop = []
