@@ -58,6 +58,90 @@ pub(crate) fn dimensions(b: &[u8]) -> Result<(usize, usize), Error> {
     Ok((u16_at(b, 6)?, u16_at(b, 8)?))
 }
 
+/// Decodes the first frame of a GIF into a freshly allocated buffer with zero
+/// `Vec<FrameAt>` heap allocation and zero double-zeroing, preserving all
+/// validation and frame-bomb DoS guards of [`Gif::open`].
+pub(crate) fn decode_first(b: &[u8], limits: &Limits) -> Result<(usize, usize, Vec<u32>), Error> {
+    let (width, height) = dimensions(b)?;
+    let count = limits.admit(width, height)?;
+    let flags = b[10];
+    let mut at = 13;
+    let global = if flags & 0x80 != 0 {
+        let n = 2usize << (flags & 7);
+        let p = (at, n);
+        at += 3 * n;
+        Some(p)
+    } else {
+        None
+    };
+    let (mut transparent, mut disposal, mut delay_ms) = (None, 0, 0);
+    let mut first: Option<FrameAt> = None;
+    let mut max_pal_end = 0usize;
+    loop {
+        match *b.get(at).ok_or(Error::Gif)? {
+            0x3B => break,
+            0x21 => {
+                let label = *b.get(at + 1).ok_or(Error::Gif)?;
+                let block = at + 2;
+                if first.is_none() && label == 0xF9 && b.get(block) == Some(&4) {
+                    let f = *b.get(block + 1).ok_or(Error::Gif)?;
+                    disposal = (f >> 2) & 7;
+                    let cs = u16_at(b, block + 2)? as u32;
+                    delay_ms = if cs <= 1 { 100 } else { cs * 10 };
+                    transparent = if f & 1 != 0 { Some(*b.get(block + 4).ok_or(Error::Gif)?) } else { None };
+                }
+                at = skip_blocks(b, block)?;
+            }
+            0x2C => {
+                let (left, top) = (u16_at(b, at + 1)?, u16_at(b, at + 3)?);
+                let (w, h) = (u16_at(b, at + 5)?, u16_at(b, at + 7)?);
+                if w > limits.max_width
+                    || h > limits.max_height
+                    || w.checked_mul(h).map_or(true, |p| p > limits.max_pixels)
+                {
+                    return Err(Error::TooLarge);
+                }
+                let f = *b.get(at + 9).ok_or(Error::Gif)?;
+                at += 10;
+                let palette = if f & 0x80 != 0 {
+                    let n = 2usize << (f & 7);
+                    let p = (at, n);
+                    at += 3 * n;
+                    p
+                } else {
+                    global.unwrap_or((0, 0))
+                };
+                max_pal_end = max_pal_end.max(palette.0 + 3 * palette.1);
+                let data = at;
+                at = skip_blocks(b, at + 1)?;
+                if first.is_none() {
+                    first = Some(FrameAt {
+                        left,
+                        top,
+                        width: w,
+                        height: h,
+                        interlaced: f & 0x40 != 0,
+                        palette,
+                        transparent,
+                        disposal,
+                        delay_ms,
+                        data,
+                    });
+                }
+                (transparent, disposal, delay_ms) = (None, 0, 0);
+            }
+            _ => return Err(Error::Gif),
+        }
+    }
+    let frame = first.ok_or(Error::Gif)?;
+    if b.len() < max_pal_end {
+        return Err(Error::Gif);
+    }
+    let mut canvas = reserve_pixels(count)?;
+    draw_frame(b, width, height, frame, &mut canvas)?;
+    Ok((width, height, canvas))
+}
+
 impl Gif {
     pub(crate) fn open(b: &[u8], limits: &Limits) -> Result<Self, Error> {
         let (width, height) = dimensions(b)?;
@@ -99,6 +183,14 @@ impl Gif {
                 0x2C => {
                     let (left, top) = (u16_at(b, at + 1)?, u16_at(b, at + 3)?);
                     let (w, h) = (u16_at(b, at + 5)?, u16_at(b, at + 7)?);
+                    // Reject frame-level LZW decompression bombs (e.g. 1x1 logical screen
+                    // hiding a 65535x65535 frame descriptor). 0x0 frames remain admitted.
+                    if w > limits.max_width
+                        || h > limits.max_height
+                        || w.checked_mul(h).map_or(true, |p| p > limits.max_pixels)
+                    {
+                        return Err(Error::TooLarge);
+                    }
                     let f = *b.get(at + 9).ok_or(Error::Gif)?;
                     at += 10;
                     let palette = if f & 0x80 != 0 {
@@ -171,17 +263,40 @@ impl Gif {
     }
 
     fn draw(&self, b: &[u8], f: FrameAt, canvas: &mut [u32]) -> Result<(), Error> {
-        let mut colours = [0u32; 256];
-        for (i, c) in colours.iter_mut().enumerate().take(f.palette.1) {
-            let p = f.palette.0 + 3 * i;
-            *c = 0xFF00_0000 | (b[p] as u32) << 16 | (b[p + 1] as u32) << 8 | b[p + 2] as u32;
-        }
-        if let Some(t) = f.transparent {
-            colours[t as usize] = 0;
-        }
-        let mut blitter = FrameBlitter::new(canvas, self.width, self.height, f, &colours);
-        lzw(b, f.data, f.width * f.height, &mut blitter)
+        draw_frame(b, self.width, self.height, f, canvas)
     }
+}
+
+fn draw_frame(
+    b: &[u8],
+    cw: usize,
+    ch: usize,
+    f: FrameAt,
+    canvas: &mut [u32],
+) -> Result<(), Error> {
+    let mut colours = [0u32; 256];
+    let pal_bytes = &b[f.palette.0..f.palette.0 + 3 * f.palette.1];
+    for (c, rgb) in colours.iter_mut().zip(pal_bytes.chunks_exact(3)) {
+        *c = 0xFF00_0000 | ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32);
+    }
+    if let Some(t) = f.transparent {
+        colours[t as usize] = 0;
+    }
+    let limit = f.width * f.height;
+    if limit == 0 {
+        return Ok(());
+    }
+    if !f.interlaced && f.left == 0 && f.width == cw && f.top < ch {
+        let vis_h = (f.top + f.height).min(ch) - f.top;
+        let start = f.top * cw;
+        let dst = &mut canvas[start..start + vis_h * cw];
+        if f.transparent.is_none() && dst.len() == limit {
+            return lzw_direct_opaque(b, f.data, dst, &colours);
+        }
+        return lzw_direct(b, f.data, limit, dst, &colours, f.transparent);
+    }
+    let mut blitter = FrameBlitter::new(canvas, cw, ch, f, &colours);
+    lzw_blitter(b, f.data, limit, &mut blitter)
 }
 
 /// Fast row-oriented pixel blitter for GIF frames (non-interlaced & interlaced,
@@ -316,38 +431,103 @@ impl<'a> FrameBlitter<'a> {
     }
 }
 
-/// Decodes the LZW image data at `at` (code size byte, then sub-blocks),
-/// writing decoded palette-index runs into `blitter`, at most `limit` pixels.
-/// A file that ends early leaves the rest of the frame as it was, as browsers do.
-fn lzw(b: &[u8], at: usize, limit: usize, blitter: &mut FrameBlitter<'_>) -> Result<(), Error> {
+/// Packed LZW entry format (`u32`):
+/// - bits `0..8`:   `suffix` byte
+/// - bits `8..20`:  `prefix` code (`0..4095`)
+/// - bits `20..32`: `len - 1` (`0..4095`, string length minus one)
+#[inline(always)]
+const fn pack_lzw(prefix: u32, suffix: u8, len_minus_1: u32) -> u32 {
+    (len_minus_1 << 20) | ((prefix & 0xFFF) << 8) | (suffix as u32)
+}
+
+/// Refills the 64-bit LSB-first LZW bit accumulator from GIF sub-blocks.
+/// Returns `Ok(true)` if at least `size` bits are available, `Ok(false)` on clean
+/// sub-block terminator or EOF (leaving remaining pixels untouched, as browsers do).
+#[inline(always)]
+fn refill_bits(
+    b: &[u8],
+    pos: &mut usize,
+    block_end: &mut usize,
+    acc: &mut u64,
+    bits: &mut u32,
+    size: u32,
+) -> Result<bool, Error> {
+    if *pos + 8 <= *block_end {
+        let p = *pos;
+        let k = ((63 - *bits) >> 3) as usize;
+        let byte_mask = (1u64 << (k * 8)) - 1;
+        let chunk = u64::from_le_bytes([
+            b[p],
+            b[p + 1],
+            b[p + 2],
+            b[p + 3],
+            b[p + 4],
+            b[p + 5],
+            b[p + 6],
+            b[p + 7],
+        ]) & byte_mask;
+        *acc |= chunk << *bits;
+        *pos = p + k;
+        *bits += (k as u32) * 8;
+        return Ok(true);
+    }
+    while *bits < size {
+        if *pos >= *block_end {
+            let n = match b.get(*pos) {
+                Some(&n) => n as usize,
+                None => return Ok(false),
+            };
+            *pos += 1;
+            if n == 0 {
+                return Ok(false);
+            }
+            *block_end = (*pos + n).min(b.len());
+            if *pos >= *block_end {
+                return Err(Error::Gif);
+            }
+        }
+        *acc |= (*b.get(*pos).ok_or(Error::Gif)? as u64) << *bits;
+        *pos += 1;
+        *bits += 8;
+    }
+    Ok(true)
+}
+
+/// Ultra-fast direct-to-canvas opaque LZW decoder (`!interlaced`, full-width,
+/// no transparency, `dst.len() == limit`): keeps bit-buffer state in registers,
+/// eliminates transparency & clipping branches, and writes directly to `dst`.
+fn lzw_direct_opaque(
+    b: &[u8],
+    at: usize,
+    dst: &mut [u32],
+    colours: &[u32; 256],
+) -> Result<(), Error> {
     let min = *b.get(at).ok_or(Error::Gif)? as u32;
     if !(1..=11).contains(&min) {
         return Err(Error::Gif);
     }
     const MAX: usize = 4096;
-    let mut prefix = [0u16; MAX];
-    let mut suffix = [0u8; MAX];
+    let mut table = [0u32; MAX];
     let mut first = [0u8; MAX];
-    let mut stack = [0u8; MAX];
     let clear = 1u32 << min;
     let end = clear + 1;
     for i in 0..clear as usize {
-        suffix[i] = i as u8;
+        table[i] = (i & 0xFF) as u32;
         first[i] = i as u8;
     }
     let mut size = min + 1;
     let mut mask = (1u64 << size) - 1;
     let mut next = end + 1;
-    let mut old: Option<u32> = None;
+    let mut prev = u32::MAX;
     let (mut acc, mut bits) = (0u64, 0u32);
     let mut out = 0usize;
+    let limit = dst.len();
     let mut pos = at + 1;
-    let mut left = 0usize;
+    let mut block_end = pos;
+
     loop {
         if bits < size {
-            if left >= 8 && pos + 8 <= b.len() {
-                // Fast multi-byte refill: pull 6 or 7 whole bytes in one LE u64 load,
-                // keeping all upper bits above `bits` strictly zero.
+            if pos + 8 <= block_end {
                 let k = ((63 - bits) >> 3) as usize;
                 let byte_mask = (1u64 << (k * 8)) - 1;
                 let chunk = u64::from_le_bytes([
@@ -362,26 +542,323 @@ fn lzw(b: &[u8], at: usize, limit: usize, blitter: &mut FrameBlitter<'_>) -> Res
                 ]) & byte_mask;
                 acc |= chunk << bits;
                 pos += k;
-                left -= k;
                 bits += (k as u32) * 8;
+            } else if !refill_bits(b, &mut pos, &mut block_end, &mut acc, &mut bits, size)? {
+                return Ok(());
+            }
+        }
+        let code = (acc & mask) as u32;
+        acc >>= size;
+        bits -= size;
+        if code == clear {
+            size = min + 1;
+            mask = (1u64 << size) - 1;
+            next = end + 1;
+            prev = u32::MAX;
+            continue;
+        }
+        if code == end {
+            return Ok(());
+        }
+        if prev == u32::MAX {
+            if code >= clear {
+                return Err(Error::Gif);
+            }
+            dst[out] = colours[(code & 0xFF) as usize];
+            out += 1;
+            prev = code;
+            if out >= limit {
+                return Ok(());
+            }
+            continue;
+        }
+
+        let head = if code < clear {
+            let idx = (code & 0xFF) as usize;
+            dst[out] = colours[idx];
+            out += 1;
+            idx as u8
+        } else {
+            let (entry, kwkwk, run_len) = if code < next {
+                let e = table[(code as usize) & 0xFFF];
+                (e, false, ((e >> 20) as usize) + 1)
+            } else if code == next {
+                let pe = table[(prev as usize) & 0xFFF];
+                (pe, true, ((pe >> 20) as usize) + 2)
             } else {
-                while bits < size {
-                    if left == 0 {
-                        left = match b.get(pos) {
-                            Some(&n) => n as usize,
-                            None => return Ok(()),
-                        };
-                        pos += 1;
-                        if left == 0 {
-                            return Ok(());
+                return Err(Error::Gif);
+            };
+            let f0 = first[(prev as usize) & 0xFFF];
+            let head_byte = if kwkwk { f0 } else { first[(code as usize) & 0xFFF] };
+            let end_out = out + run_len;
+            if end_out <= limit {
+                if !kwkwk && run_len == 2 {
+                    dst[out] = colours[((entry >> 8) & 0xFF) as usize];
+                    dst[out + 1] = colours[(entry & 0xFF) as usize];
+                } else {
+                    let seg = &mut dst[out..end_out];
+                    let mut k = run_len;
+                    if kwkwk {
+                        k -= 1;
+                        seg[k] = colours[f0 as usize];
+                    }
+                    let mut cur = entry;
+                    while k > 1 {
+                        k -= 1;
+                        seg[k] = colours[(cur & 0xFF) as usize];
+                        cur = table[((cur >> 8) & 0xFFF) as usize];
+                    }
+                    seg[0] = colours[(cur & 0xFF) as usize];
+                }
+            } else {
+                let mut k = run_len;
+                if kwkwk {
+                    k -= 1;
+                    if out + k < limit {
+                        dst[out + k] = colours[f0 as usize];
+                    }
+                }
+                let mut cur = entry;
+                while k > 1 {
+                    k -= 1;
+                    if out + k < limit {
+                        dst[out + k] = colours[(cur & 0xFF) as usize];
+                    }
+                    cur = table[((cur >> 8) & 0xFFF) as usize];
+                }
+                dst[out] = colours[(cur & 0xFF) as usize];
+            }
+            out = end_out;
+            head_byte
+        };
+
+        if (next as usize) < MAX {
+            let ni = (next as usize) & 0xFFF;
+            let pi = (prev as usize) & 0xFFF;
+            table[ni] = pack_lzw(prev, head, (table[pi] >> 20) + 1);
+            first[ni] = first[pi];
+            next += 1;
+            if next == 1 << size && size < 12 {
+                size += 1;
+                mask = (1u64 << size) - 1;
+            }
+        }
+        prev = code;
+        if out >= limit {
+            return Ok(());
+        }
+    }
+}
+
+/// Direct-to-canvas LZW decoder for full-width non-interlaced frames.
+/// Writes decoded `0xAARRGGBB` pixels directly into `dst` backwards from each
+/// code's known string length, eliminating intermediate stack copies.
+fn lzw_direct(
+    b: &[u8],
+    at: usize,
+    limit: usize,
+    dst: &mut [u32],
+    colours: &[u32; 256],
+    transparent: Option<u8>,
+) -> Result<(), Error> {
+    let min = *b.get(at).ok_or(Error::Gif)? as u32;
+    if !(1..=11).contains(&min) {
+        return Err(Error::Gif);
+    }
+    const MAX: usize = 4096;
+    let mut table = [0u32; MAX];
+    let mut first = [0u8; MAX];
+    let clear = 1u32 << min;
+    let end = clear + 1;
+    for i in 0..clear as usize {
+        table[i] = (i & 0xFF) as u32;
+        first[i] = i as u8;
+    }
+    let mut size = min + 1;
+    let mut mask = (1u64 << size) - 1;
+    let mut next = end + 1;
+    let mut old: Option<u32> = None;
+    let (mut acc, mut bits) = (0u64, 0u32);
+    let mut out = 0usize;
+    let mut pos = at + 1;
+    let mut block_end = pos;
+    let vis_limit = dst.len().min(limit);
+
+    loop {
+        if bits < size && !refill_bits(b, &mut pos, &mut block_end, &mut acc, &mut bits, size)? {
+            return Ok(());
+        }
+        let code = (acc & mask) as u32;
+        acc >>= size;
+        bits -= size;
+        if code == clear {
+            size = min + 1;
+            mask = (1u64 << size) - 1;
+            next = end + 1;
+            old = None;
+            continue;
+        }
+        if code == end {
+            return Ok(());
+        }
+        let Some(prev) = old else {
+            if code >= clear {
+                return Err(Error::Gif);
+            }
+            let idx = code as u8;
+            if out < vis_limit && transparent != Some(idx) {
+                dst[out] = colours[idx as usize];
+            }
+            out += 1;
+            old = Some(code);
+            if out >= limit {
+                return Ok(());
+            }
+            continue;
+        };
+
+        let head = if code < clear {
+            let idx = code as u8;
+            if out < vis_limit && transparent != Some(idx) {
+                dst[out] = colours[idx as usize];
+            }
+            out += 1;
+            idx
+        } else {
+            let (entry, kwkwk, run_len) = if code < next {
+                let e = table[code as usize];
+                (e, false, ((e >> 20) as usize) + 1)
+            } else if code == next {
+                let pe = table[prev as usize];
+                (pe, true, ((pe >> 20) as usize) + 2)
+            } else {
+                return Err(Error::Gif);
+            };
+
+            let f0 = first[prev as usize];
+            let head_byte = if kwkwk { f0 } else { first[code as usize] };
+
+            if out + run_len <= vis_limit {
+                match transparent {
+                    None => {
+                        if !kwkwk && run_len == 2 {
+                            let p = ((entry >> 8) & 0xFF) as usize;
+                            dst[out] = colours[p];
+                            dst[out + 1] = colours[(entry & 0xFF) as usize];
+                        } else {
+                            let seg = &mut dst[out..out + run_len];
+                            let mut k = run_len;
+                            if kwkwk {
+                                k -= 1;
+                                seg[k] = colours[f0 as usize];
+                            }
+                            let mut cur = entry;
+                            while k > 1 {
+                                k -= 1;
+                                seg[k] = colours[(cur & 0xFF) as usize];
+                                cur = table[((cur >> 8) & 0xFFF) as usize];
+                            }
+                            seg[0] = colours[(cur & 0xFF) as usize];
                         }
                     }
-                    acc |= (*b.get(pos).ok_or(Error::Gif)? as u64) << bits;
-                    pos += 1;
-                    left -= 1;
-                    bits += 8;
+                    Some(t) => {
+                        let seg = &mut dst[out..out + run_len];
+                        let mut k = run_len;
+                        if kwkwk {
+                            k -= 1;
+                            if f0 != t {
+                                seg[k] = colours[f0 as usize];
+                            }
+                        }
+                        let mut cur = entry;
+                        while k > 1 {
+                            k -= 1;
+                            let s = (cur & 0xFF) as u8;
+                            if s != t {
+                                seg[k] = colours[s as usize];
+                            }
+                            cur = table[((cur >> 8) & 0xFFF) as usize];
+                        }
+                        let s0 = (cur & 0xFF) as u8;
+                        if s0 != t {
+                            seg[0] = colours[s0 as usize];
+                        }
+                    }
+                }
+            } else if out < vis_limit {
+                // Clipped final run: only write indices `< vis_limit`.
+                let mut k = run_len;
+                if kwkwk {
+                    k -= 1;
+                    let idx = out + k;
+                    if idx < vis_limit && transparent != Some(f0) {
+                        dst[idx] = colours[f0 as usize];
+                    }
+                }
+                let mut cur = entry;
+                while k > 1 {
+                    k -= 1;
+                    let idx = out + k;
+                    let s = (cur & 0xFF) as u8;
+                    if idx < vis_limit && transparent != Some(s) {
+                        dst[idx] = colours[s as usize];
+                    }
+                    cur = table[((cur >> 8) & 0xFFF) as usize];
+                }
+                let s0 = (cur & 0xFF) as u8;
+                if transparent != Some(s0) {
+                    dst[out] = colours[s0 as usize];
                 }
             }
+            out += run_len;
+            head_byte
+        };
+
+        if (next as usize) < MAX {
+            let ni = (next as usize) & 0xFFF;
+            let prev_len_m1 = table[(prev as usize) & 0xFFF] >> 20;
+            table[ni] = pack_lzw(prev, head, prev_len_m1 + 1);
+            first[ni] = first[(prev as usize) & 0xFFF];
+            next += 1;
+            if next == 1 << size && size < 12 {
+                size += 1;
+                mask = (1u64 << size) - 1;
+            }
+        }
+        old = Some(code);
+        if out >= limit {
+            return Ok(());
+        }
+    }
+}
+
+/// Decodes LZW image data through `FrameBlitter` for interlaced or sub-rect frames.
+fn lzw_blitter(b: &[u8], at: usize, limit: usize, blitter: &mut FrameBlitter<'_>) -> Result<(), Error> {
+    let min = *b.get(at).ok_or(Error::Gif)? as u32;
+    if !(1..=11).contains(&min) {
+        return Err(Error::Gif);
+    }
+    const MAX: usize = 4096;
+    let mut table = [0u32; MAX];
+    let mut first = [0u8; MAX];
+    let mut stack = [0u8; MAX];
+    let clear = 1u32 << min;
+    let end = clear + 1;
+    for i in 0..clear as usize {
+        table[i] = (i & 0xFF) as u32;
+        first[i] = i as u8;
+    }
+    let mut size = min + 1;
+    let mut mask = (1u64 << size) - 1;
+    let mut next = end + 1;
+    let mut old: Option<u32> = None;
+    let (mut acc, mut bits) = (0u64, 0u32);
+    let mut out = 0usize;
+    let mut pos = at + 1;
+    let mut block_end = pos;
+    loop {
+        if bits < size && !refill_bits(b, &mut pos, &mut block_end, &mut acc, &mut bits, size)? {
+            return Ok(());
         }
         let code = (acc & mask) as u32;
         acc >>= size;
@@ -403,10 +880,12 @@ fn lzw(b: &[u8], at: usize, limit: usize, blitter: &mut FrameBlitter<'_>) -> Res
             blitter.put_one(code as u8);
             out += 1;
             old = Some(code);
+            if out >= limit {
+                return Ok(());
+            }
             continue;
         };
         let head = if code < clear {
-            // Single-pixel literal fast-path: skip stack unwind & slice dispatch.
             blitter.put_one(code as u8);
             out += 1;
             code as u8
@@ -416,16 +895,15 @@ fn lzw(b: &[u8], at: usize, limit: usize, blitter: &mut FrameBlitter<'_>) -> Res
                 if code > next {
                     return Err(Error::Gif);
                 }
-                // The KwKwK case: the new code is prev + first(prev).
                 sp -= 1;
                 stack[sp] = first[(prev as usize) & 0xFFF];
                 c = prev;
             }
             while c > end {
-                let ci = (c as usize) & 0xFFF;
+                let e = table[(c as usize) & 0xFFF];
                 sp -= 1;
-                stack[sp] = suffix[ci];
-                c = prefix[ci] as u32;
+                stack[sp] = (e & 0xFF) as u8;
+                c = (e >> 8) & 0xFFF;
             }
             sp -= 1;
             stack[sp] = c as u8;
@@ -436,8 +914,8 @@ fn lzw(b: &[u8], at: usize, limit: usize, blitter: &mut FrameBlitter<'_>) -> Res
         };
         if (next as usize) < MAX {
             let ni = (next as usize) & 0xFFF;
-            prefix[ni] = prev as u16;
-            suffix[ni] = head;
+            let prev_len_m1 = table[(prev as usize) & 0xFFF] >> 20;
+            table[ni] = pack_lzw(prev, head, prev_len_m1 + 1);
             first[ni] = first[(prev as usize) & 0xFFF];
             next += 1;
             if next == 1 << size && size < 12 {

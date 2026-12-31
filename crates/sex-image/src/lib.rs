@@ -133,18 +133,80 @@ impl Image {
         if max_width == 0 || max_height == 0 {
             return Err(Error::TooLarge);
         }
+        let src_pixels = self.width.checked_mul(self.height).ok_or(Error::TooLarge)?;
+        if self.pixels.len() < src_pixels {
+            return Err(Error::TooLarge);
+        }
         if self.width <= max_width && self.height <= max_height {
             return Ok(self);
         }
         // Scale by the tighter of the two ratios, rounding to at least 1.
-        let (w, h) = if self.width * max_height >= self.height * max_width {
-            (max_width, (self.height * max_width / self.width).max(1))
+        // Use `u128` so extreme `max_width`/`max_height` values can never overflow.
+        let (w, h) = if (self.width as u128) * (max_height as u128)
+            >= (self.height as u128) * (max_width as u128)
+        {
+            let nh = ((self.height as u128) * (max_width as u128) / (self.width as u128)) as usize;
+            (max_width, nh.max(1))
         } else {
-            ((self.width * max_height / self.height).max(1), max_height)
+            let nw = ((self.width as u128) * (max_height as u128) / (self.height as u128)) as usize;
+            (nw.max(1), max_height)
         };
-        let mut out = reserve_pixels(w * h)?;
+        let out_count = w.checked_mul(h).ok_or(Error::TooLarge)?;
+        let mut out = reserve_pixels(out_count)?;
         let src_w = self.width;
         let src_h = self.height;
+
+        let q = src_w / w;
+        let uniform_bw = src_w % w == 0;
+        let bh_q = src_h / h;
+        let uniform_bh = src_h % h == 0;
+
+        // Zero-scratch fused fast path for exact 4x4 downscales.
+        if uniform_bw && q == 4 && uniform_bh && bh_q == 4 {
+            let mut saw_alpha = false;
+            for oy in 0..h {
+                let y0 = oy * 4;
+                let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
+                let r2 = &self.pixels[(y0 + 2) * src_w..(y0 + 3) * src_w];
+                let r3 = &self.pixels[(y0 + 3) * src_w..(y0 + 4) * src_w];
+                let out_row = &mut out[oy * w..(oy + 1) * w];
+                let try_opaque = !saw_alpha
+                    || (simd::row_is_opaque(r0)
+                        && simd::row_is_opaque(r1)
+                        && simd::row_is_opaque(r2)
+                        && simd::row_is_opaque(r3));
+                if try_opaque {
+                    if simd::downsample_opaque_4x4(r0, r1, r2, r3, out_row) {
+                        continue;
+                    }
+                    saw_alpha = true;
+                }
+                simd::downsample_alpha_4x4(r0, r1, r2, r3, out_row);
+            }
+            return Ok(Image { width: w, height: h, pixels: out });
+        }
+
+        // Zero-scratch fused fast path for exact 2x2 downscales.
+        if uniform_bw && q == 2 && uniform_bh && bh_q == 2 {
+            let mut saw_alpha = false;
+            for oy in 0..h {
+                let y0 = oy * 2;
+                let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
+                let out_row = &mut out[oy * w..(oy + 1) * w];
+                let try_opaque = !saw_alpha
+                    || (simd::row_is_opaque(r0) && simd::row_is_opaque(r1));
+                if try_opaque {
+                    if simd::downsample_opaque_2x2(r0, r1, out_row) {
+                        continue;
+                    }
+                    saw_alpha = true;
+                }
+                simd::downsample_alpha_2x2(r0, r1, out_row);
+            }
+            return Ok(Image { width: w, height: h, pixels: out });
+        }
 
         // Precompute horizontal span boundaries once (`w <= src_w`, so every span
         // `[x_bounds[ox]..x_bounds[ox + 1])` has width `q` or `q + 1`, with `q >= 1`).
@@ -154,8 +216,6 @@ impl Image {
             x_bounds.push(ox * src_w / w);
         }
 
-        let q = src_w / w;
-        let uniform_bw = src_w % w == 0;
         let max_bw = if uniform_bw { q } else { q + 1 };
         let max_bh = (src_h + h - 1) / h;
         let max_box_n = (max_bw as u64).saturating_mul(max_bh as u64);
@@ -167,10 +227,10 @@ impl Image {
             return Ok(Image { width: w, height: h, pixels: out });
         }
 
-        let mut strip_r = reserve_pixels(w)?;
-        let mut strip_g = reserve_pixels(w)?;
-        let mut strip_b = reserve_pixels(w)?;
-        // Lazily allocated only if any strip contains non-opaque pixels.
+        // Lazily allocated so fused opaque/alpha strips perform zero scratch allocs.
+        let mut strip_r: Vec<u32> = Vec::new();
+        let mut strip_g: Vec<u32> = Vec::new();
+        let mut strip_b: Vec<u32> = Vec::new();
         let mut strip_a: Vec<u32> = Vec::new();
         let mut strip64_a: Vec<u64> = Vec::new();
         let mut strip64_r: Vec<u64> = Vec::new();
@@ -198,57 +258,110 @@ impl Image {
             }
 
             if try_opaque {
-                strip_r.fill(0);
-                strip_g.fill(0);
-                strip_b.fill(0);
-                let mut all_opaque = true;
-                for y in y0..y1 {
-                    let row = &self.pixels[y * src_w..(y + 1) * src_w];
-                    let row_ok = if uniform_bw && q == 4 {
-                        simd::accum_opaque_row_x4(row, &mut strip_r, &mut strip_g, &mut strip_b)
-                    } else if uniform_bw && q == 2 {
-                        simd::accum_opaque_row_x2(row, &mut strip_r, &mut strip_g, &mut strip_b)
-                    } else {
-                        accum_opaque_row_spans(
-                            row,
-                            &x_bounds,
-                            max_bw,
-                            &mut strip_r,
-                            &mut strip_g,
-                            &mut strip_b,
-                        )
-                    };
-                    if !row_ok {
-                        all_opaque = false;
-                        break;
+                if uniform_bw && q == 4 && bh == 4 {
+                    let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                    let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
+                    let r2 = &self.pixels[(y0 + 2) * src_w..(y0 + 3) * src_w];
+                    let r3 = &self.pixels[(y0 + 3) * src_w..(y0 + 4) * src_w];
+                    if simd::downsample_opaque_4x4(r0, r1, r2, r3, out_row) {
+                        continue;
                     }
+                    saw_alpha = true;
+                } else if uniform_bw && q == 2 && bh == 2 {
+                    let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                    let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
+                    if simd::downsample_opaque_2x2(r0, r1, out_row) {
+                        continue;
+                    }
+                    saw_alpha = true;
+                } else if max_bw == 2 && bh == 1 {
+                    let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                    if downsample_opaque_bw2_h1(r0, &x_bounds, out_row) {
+                        continue;
+                    }
+                    saw_alpha = true;
+                } else if max_bw == 2 && bh == 2 {
+                    let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                    let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
+                    if downsample_opaque_bw2_h2(r0, r1, &x_bounds, out_row) {
+                        continue;
+                    }
+                    saw_alpha = true;
+                } else {
+                    if strip_r.is_empty() {
+                        strip_r = reserve_pixels(w)?;
+                        strip_g = reserve_pixels(w)?;
+                        strip_b = reserve_pixels(w)?;
+                    } else {
+                        strip_r.fill(0);
+                        strip_g.fill(0);
+                        strip_b.fill(0);
+                    }
+                    let mut all_opaque = true;
+                    for y in y0..y1 {
+                        let row = &self.pixels[y * src_w..(y + 1) * src_w];
+                        let row_ok = if uniform_bw && q == 4 {
+                            simd::accum_opaque_row_x4(row, &mut strip_r, &mut strip_g, &mut strip_b)
+                        } else if uniform_bw && q == 2 {
+                            simd::accum_opaque_row_x2(row, &mut strip_r, &mut strip_g, &mut strip_b)
+                        } else {
+                            accum_opaque_row_spans(
+                                row,
+                                &x_bounds,
+                                max_bw,
+                                &mut strip_r,
+                                &mut strip_g,
+                                &mut strip_b,
+                            )
+                        };
+                        if !row_ok {
+                            all_opaque = false;
+                            break;
+                        }
+                    }
+                    if all_opaque {
+                        finalize_opaque_row(
+                            out_row,
+                            &strip_r,
+                            &strip_g,
+                            &strip_b,
+                            &x_bounds,
+                            bh,
+                            q as u64,
+                            uniform_bw,
+                        );
+                        continue;
+                    }
+                    saw_alpha = true;
                 }
-                if all_opaque {
-                    finalize_opaque_row(
-                        out_row,
-                        &strip_r,
-                        &strip_g,
-                        &strip_b,
-                        &x_bounds,
-                        bh,
-                        q as u64,
-                        uniform_bw,
-                    );
-                    continue;
-                }
-                saw_alpha = true;
             }
 
             // Alpha-weighted strip path.
-            if max_box_n <= MAX_ALPHA_U32_BOX {
+            if uniform_bw && q == 4 && bh == 4 {
+                let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
+                let r2 = &self.pixels[(y0 + 2) * src_w..(y0 + 3) * src_w];
+                let r3 = &self.pixels[(y0 + 3) * src_w..(y0 + 4) * src_w];
+                simd::downsample_alpha_4x4(r0, r1, r2, r3, out_row);
+            } else if uniform_bw && q == 2 && bh == 2 {
+                let r0 = &self.pixels[y0 * src_w..(y0 + 1) * src_w];
+                let r1 = &self.pixels[(y0 + 1) * src_w..(y0 + 2) * src_w];
+                simd::downsample_alpha_2x2(r0, r1, out_row);
+            } else if max_box_n <= MAX_ALPHA_U32_BOX {
+                if strip_r.is_empty() {
+                    strip_r = reserve_pixels(w)?;
+                    strip_g = reserve_pixels(w)?;
+                    strip_b = reserve_pixels(w)?;
+                } else {
+                    strip_r.fill(0);
+                    strip_g.fill(0);
+                    strip_b.fill(0);
+                }
                 if strip_a.is_empty() {
                     strip_a = reserve_pixels(w)?;
                 } else {
                     strip_a.fill(0);
                 }
-                strip_r.fill(0);
-                strip_g.fill(0);
-                strip_b.fill(0);
                 for y in y0..y1 {
                     let row = &self.pixels[y * src_w..(y + 1) * src_w];
                     if uniform_bw && q == 4 {
@@ -348,6 +461,60 @@ fn reserve_u64s(count: usize) -> Result<Vec<u64>, Error> {
     v.try_reserve_exact(count).map_err(|_| Error::OutOfMemory)?;
     v.resize(count, 0);
     Ok(v)
+}
+
+/// Fused branchless SWAR opaque downscale for `max_bw == 2, bh == 1`
+/// (1- or 2-pixel horizontal spans on a single row, e.g. 1200->800, 1920->1280).
+/// Uses the exact identity `(a + b + 1) >> 1 == (a | b) - (((a ^ b) & 0xFEFE_FEFE) >> 1)`
+/// which reduces identically to `a` when `b == a` (width-1 spans).
+#[inline]
+fn downsample_opaque_bw2_h1(row: &[u32], x_bounds: &[usize], out_row: &mut [u32]) -> bool {
+    let mut all_a = 0xFF00_0000u32;
+    let mut x0 = x_bounds[0];
+    for (out, &x_next) in out_row.iter_mut().zip(&x_bounds[1..]) {
+        let p0 = row[x0];
+        let p1 = row[x_next - 1];
+        x0 = x_next;
+        all_a &= p0 & p1;
+        *out = (p0 | p1) - (((p0 ^ p1) & 0xFEFE_FEFE) >> 1);
+    }
+    (all_a >> 24) == 0xFF
+}
+
+/// Fused branchless SWAR opaque downscale for `max_bw == 2, bh == 2`
+/// (1x2 and 2x2 boxes across two rows, e.g. 1200x900->800x600, 1920x1080->1280x720).
+/// When a span has width 1 (`x1 == x0`), `(a + a + b + b + 2) >> 2 == (a + b + 1) >> 1`
+/// identically, so both 1x2 and 2x2 boxes share one branchless SWAR kernel.
+#[inline]
+fn downsample_opaque_bw2_h2(
+    r0: &[u32],
+    r1: &[u32],
+    x_bounds: &[usize],
+    out_row: &mut [u32],
+) -> bool {
+    let mut all_a = 0xFF00_0000u32;
+    let mut x0 = x_bounds[0];
+    for (out, &x_next) in out_row.iter_mut().zip(&x_bounds[1..]) {
+        let x1 = x_next - 1;
+        let p00 = r0[x0];
+        let p01 = r0[x1];
+        let p10 = r1[x0];
+        let p11 = r1[x1];
+        x0 = x_next;
+        all_a &= p00 & p01 & p10 & p11;
+        let rb = (p00 & 0x00FF_00FF)
+            + (p01 & 0x00FF_00FF)
+            + (p10 & 0x00FF_00FF)
+            + (p11 & 0x00FF_00FF)
+            + 0x0002_0002;
+        let g = (p00 & 0x0000_FF00)
+            + (p01 & 0x0000_FF00)
+            + (p10 & 0x0000_FF00)
+            + (p11 & 0x0000_FF00)
+            + 0x0000_0200;
+        *out = 0xFF00_0000 | ((rb >> 2) & 0x00FF_00FF) | ((g >> 2) & 0x0000_FF00);
+    }
+    (all_a >> 24) == 0xFF
 }
 
 #[inline]
@@ -550,8 +717,12 @@ fn finalize_alpha_row_u32(
     q: u64,
     uniform_bw: bool,
 ) {
-    let w = out_row.len();
     let n_lo = bh * q;
+    if uniform_bw && simd::finalize_alpha_uniform_u32(out_row, strip_a, strip_r, strip_g, strip_b, n_lo) {
+        return;
+    }
+
+    let w = out_row.len();
     let half_lo = n_lo >> 1;
     let recip_lo = ceil_recip(n_lo);
     let a_full_lo = 255 * n_lo;
@@ -567,6 +738,8 @@ fn finalize_alpha_row_u32(
         0
     };
     let q_usize = q as usize;
+    let mut last_a = 0u64;
+    let mut last_recip = 0u64;
 
     for ox in 0..w {
         let a = strip_a[ox] as u64;
@@ -588,7 +761,14 @@ fn finalize_alpha_row_u32(
                 (((strip_b[ox] as u64 + half_a) * recip_full) >> RECIP_SHIFT) as u32,
             )
         } else if a <= MAX_RECIP_DENOM {
-            let recip_a = ceil_recip(a);
+            let recip_a = if a == last_a {
+                last_recip
+            } else {
+                let r = ceil_recip(a);
+                last_a = a;
+                last_recip = r;
+                r
+            };
             (
                 (((strip_r[ox] as u64 + half_a) * recip_a) >> RECIP_SHIFT) as u32,
                 (((strip_g[ox] as u64 + half_a) * recip_a) >> RECIP_SHIFT) as u32,
@@ -755,9 +935,76 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Image, Error> {
     if bytes.len() > limits.max_input_bytes {
         return Err(Error::InputTooLarge);
     }
-    let (_, width, height) = dimensions(bytes)?;
-    let mut pixels = reserve_pixels(limits.admit(width, height)?)?;
-    decode_into(bytes, limits, &mut pixels)?;
+    match sniff(bytes).ok_or(Error::UnknownFormat)? {
+        Format::Png => decode_png(bytes, limits),
+        Format::Jpeg => decode_jpeg(bytes, limits),
+        Format::Webp => decode_webp(bytes, limits),
+        Format::Gif => decode_gif(bytes, limits),
+    }
+}
+
+#[inline(never)]
+fn decode_png(bytes: &[u8], limits: &Limits) -> Result<Image, Error> {
+    let mut decoder = zune_png::PngDecoder::new_with_options(ZCursor::new(bytes), png_options());
+    decoder.decode_headers().map_err(|_| Error::Png)?;
+    let (width, height) = decoder.dimensions().ok_or(Error::Png)?;
+    let count = limits.admit(width, height)?;
+    let colorspace = decoder.colorspace().ok_or(Error::Png)?;
+    let size = decoder.output_buffer_size().ok_or(Error::Png)?;
+    if size > count.saturating_mul(4) {
+        return Err(Error::Unsupported);
+    }
+    let mut pixels = reserve_pixels(count)?;
+    let bytes_out = as_bytes(&mut pixels);
+    decoder.decode_into(&mut bytes_out[..size]).map_err(|_| Error::Png)?;
+    expand_in_place(bytes_out, count, colorspace)?;
+    Ok(Image { width, height, pixels })
+}
+
+#[inline(never)]
+fn decode_jpeg(bytes: &[u8], limits: &Limits) -> Result<Image, Error> {
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), jpeg_options());
+    decoder.decode_headers().map_err(|_| Error::Jpeg)?;
+    let info = decoder.info().ok_or(Error::Jpeg)?;
+    let (width, height) = (info.width as usize, info.height as usize);
+    let count = limits.admit(width, height)?;
+    let colorspace = decoder.output_colorspace().ok_or(Error::Jpeg)?;
+    let size = decoder.output_buffer_size().ok_or(Error::Jpeg)?;
+    if size > count.saturating_mul(4) {
+        return Err(Error::Unsupported);
+    }
+    let mut pixels = reserve_pixels(count)?;
+    let bytes_out = as_bytes(&mut pixels);
+    decoder.decode_into(&mut bytes_out[..size]).map_err(|_| Error::Jpeg)?;
+    expand_in_place(bytes_out, count, colorspace)?;
+    Ok(Image { width, height, pixels })
+}
+
+#[inline(never)]
+fn decode_webp(bytes: &[u8], limits: &Limits) -> Result<Image, Error> {
+    let mut decoder = webp_decoder(bytes)?;
+    let (w, h) = decoder.dimensions();
+    let (width, height) = (w as usize, h as usize);
+    let count = limits.admit(width, height)?;
+    let size = decoder.output_buffer_size().ok_or(Error::TooLarge)?;
+    if size > count.saturating_mul(4) {
+        return Err(Error::Unsupported);
+    }
+    let colorspace = if decoder.has_alpha() { ColorSpace::RGBA } else { ColorSpace::RGB };
+    let mut pixels = reserve_pixels(count)?;
+    let bytes_out = as_bytes(&mut pixels);
+    if decoder.is_animated() {
+        decoder.read_frame(&mut bytes_out[..size]).map_err(|_| Error::Webp)?;
+    } else {
+        decoder.read_image(&mut bytes_out[..size]).map_err(|_| Error::Webp)?;
+    }
+    expand_in_place(bytes_out, count, colorspace)?;
+    Ok(Image { width, height, pixels })
+}
+
+#[inline(never)]
+fn decode_gif(bytes: &[u8], limits: &Limits) -> Result<Image, Error> {
+    let (width, height, pixels) = gif::decode_first(bytes, limits)?;
     Ok(Image { width, height, pixels })
 }
 
