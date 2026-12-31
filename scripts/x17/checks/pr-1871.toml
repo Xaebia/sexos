@@ -1,0 +1,40 @@
+# PR 1871: Fans in sleep: no floor while asleep, heat curves stay. Close the lid with nothing
+# running for 1 min (or `sleep` in Spindle if it has one), open it, then read the lines.
+name = "pr-1871"
+about = "fan floor off in sleep, back after wake"
+proof = "P3"
+
+[[step]]
+send = "hw sexacpi.awcc.fans"
+wait = 6
+expect = ['\[sexacpi\.awcc\.fans\] mode=cool70 asleep=1', '\[sexacpi\.awcc\.fans\] mode=cool70 asleep=0']
+forbid = ['(?i)panic']
+
+# asleep: the balanced fan table, the person's own profile back on wake (from performance)
+[[step]]
+send = "hw sexacpi.awcc.set"
+wait = 6
+expect = ['why=sleep enter=1 ok=1', 'why=sleep enter=0 ok=1']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "hw sexacpi.awcc.boost"
+wait = 6
+expect = ['\[sexacpi\.awcc\.boost\] fan=\w+ from=\d+ to=0 ']
+forbid = ['(?i)panic', 'awcc\.boost\] .* ok=0']
+
+# with the lid shut and a load still running (e.g. Zebra started just before closing),
+# the fans must come up with heat: boost above 0 at 50 C or more
+[[step]]
+send = "hw sexacpi.awcc.boost"
+wait = 6
+expect = ['\[sexacpi\.awcc\.boost\] fan=\w+ from=\d+ to=(1[2-9]\d|2\d\d) cpu=([5-9]\d|1\d\d) ']
+forbid = ['(?i)panic']
+
+# a restart that finds G-Mode left on by a rescue takes it as a rescue in progress and
+# goes back to balanced once cool (a minute at least)
+[[step]]
+send = "hw sexacpi.awcc.rescue"
+wait = 6
+expect = ['\[sexacpi\.awcc\.rescue\] step=(adopt|leave)']
+forbid = ['(?i)panic', 'awcc\.rescue\] .* ok=0']

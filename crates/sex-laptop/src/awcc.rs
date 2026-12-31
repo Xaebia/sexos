@@ -360,8 +360,29 @@ fn boosts(mode: Fans, profile: Option<u8>) -> bool {
     if mode == Fans::Firmware { steers(profile) } else { !quiet_on_purpose(profile) }
 }
 
-/// [`steer`] for a fan mode: the floor, then the mode's curves above it.
-pub fn steer_fans(inv: &Inventory, r: &Reading, last: &[u8], mode: Fans) -> [u8; MAX_RESOURCES] {
+/// Asleep, the floor goes at sleep entry, comes back once CPU or GPU reaches
+/// `SLEEP_FLOOR_ON_C` and goes again below `SLEEP_FLOOR_OFF_C` (v660: a single 50 °C
+/// threshold flipped it every reading at 49-50 °C). A missing reading brings it back.
+pub const SLEEP_FLOOR_ON_C: u8 = 60;
+pub const SLEEP_FLOOR_OFF_C: u8 = 52;
+
+/// Whether the floor holds while asleep, given the hotter of CPU and GPU and whether it held.
+pub fn sleep_floor(hottest: Option<u8>, on: bool) -> bool {
+    match hottest {
+        None => true,
+        Some(c) => c >= SLEEP_FLOOR_ON_C || (on && c >= SLEEP_FLOOR_OFF_C),
+    }
+}
+
+/// The hotter of CPU and GPU.
+pub fn hottest(inv: &Inventory, r: &Reading) -> Option<u8> {
+    let temp = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|i| r.celsius[i]);
+    temp(0x01).max(temp(0x06))
+}
+
+/// [`steer`] for a fan mode: the floor, then the mode's curves above it. `asleep`: no
+/// floor (see [`sleep_floor`] for when sexacpi asks for that); the curves still answer heat.
+pub fn steer_fans(inv: &Inventory, r: &Reading, last: &[u8], mode: Fans, asleep: bool) -> [u8; MAX_RESOURCES] {
     if mode == Fans::Firmware { return steer(inv, r, last); }
     let mut out = [0u8; MAX_RESOURCES];
     if !boosts(mode, r.profile) { return out; }
@@ -369,7 +390,7 @@ pub fn steer_fans(inv: &Inventory, r: &Reading, last: &[u8], mode: Fans) -> [u8;
     let temp = |id: u8| inv.sensors().iter().position(|s| *s == id).and_then(|i| r.celsius[i]);
     for (i, _) in inv.fans().iter().enumerate() {
         let hold = last.get(i).copied().unwrap_or(0);
-        out[i] = curve_with_hold(temp(0x01), cpu, hold).max(curve_with_hold(temp(0x06), gpu, hold)).max(mode.floor());
+        out[i] = curve_with_hold(temp(0x01), cpu, hold).max(curve_with_hold(temp(0x06), gpu, hold)).max(if asleep { 0 } else { mode.floor() });
     }
     out
 }
@@ -586,29 +607,41 @@ mod tests {
         // Never silent: the floor at rest, in balanced, performance and G-Mode.
         for p in [PROFILE_USTT_BALANCED, PROFILE_USTT_PERFORMANCE, PROFILE_GMODE] {
             r.profile = Some(p);
-            assert_eq!(&steer_fans(&inv, &r, &[0, 0], Fans::Cool70)[..2], &[128, 128]);
-            assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Low)[0], 64);
-            assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::High)[0], 192);
+            assert_eq!(&steer_fans(&inv, &r, &[0, 0], Fans::Cool70, false)[..2], &[128, 128]);
+            assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Low, false)[0], 64);
+            assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::High, false)[0], 192);
         }
         // Firmware mode is PR 1836's balanced-only boost.
-        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Firmware)[0], 0);
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Firmware, false)[0], 0);
         // Quiet on purpose: nothing added.
         r.profile = Some(PROFILE_USTT_QUIET);
-        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70)[0], 0);
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70, false)[0], 0);
         // Cool70 is at full boost by 72 C CPU, 70 C GPU.
         r.profile = Some(PROFILE_USTT_BALANCED);
         r.celsius[0] = Some(72);
-        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70)[0], 255);
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70, false)[0], 255);
         r.celsius[0] = Some(40); r.celsius[1] = Some(70);
-        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70)[0], 255);
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70, false)[0], 255);
         // Missing readings keep the floor.
         r.celsius[0] = None; r.celsius[1] = None;
-        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Medium)[0], 128);
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Medium, false)[0], 128);
         assert_eq!(Fans::from_name(b"cool70"), Some(Fans::Cool70));
         assert_eq!(Fans::from_u8(4), Some(Fans::Cool70));
         assert_eq!(Fans::from_u8(5), None);
         // The x17's list has no G-Mode entry (v649): two fans are enough.
         assert_eq!(default_fans(&inv), Fans::Cool70);
+        // Asleep: no floor, but heat still drives them.
+        r.celsius[0] = Some(40); r.celsius[1] = Some(40);
+        assert_eq!(steer_fans(&inv, &r, &[128, 128], Fans::Cool70, true)[0], 0);
+        r.celsius[0] = Some(80);
+        assert_eq!(steer_fans(&inv, &r, &[0, 0], Fans::Cool70, true)[0], 255);
+        // The sleep floor: on at 60, off below 52, no flipping at 49/50 (v660).
+        assert!(!sleep_floor(Some(54), false));
+        assert!(!sleep_floor(Some(59), false));
+        assert!(sleep_floor(Some(60), false));
+        assert!(sleep_floor(Some(52), true));
+        assert!(!sleep_floor(Some(51), true));
+        assert!(sleep_floor(None, false));
     }
 
     #[test]
