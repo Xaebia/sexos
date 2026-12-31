@@ -1064,7 +1064,47 @@ pub extern "C" fn _start() -> ! {
         fine
     };
     if targets_ok { passed += 1; }
-    let total = cases.len() + 11 - skipped;
+    // Rays sent by drawing shaders: against the compute shader that sends the same, then
+    // what the cores gain there, by turns.
+    let drawn_ok = {
+        use sex_satin::rays_check::{drawn, picture, unlike, By};
+        let t0 = sex_pdx::get_ticks();
+        let own = gpu.own;
+        let mut fine = own.is_ok();
+        if fine {
+            let put = |dev: &mut Device<&mut V3Queue>| dev.add_local(OWN_VA, LOCAL_AREA_BYTES);
+            let (want, why) = on_device(&mut gpu, "satin_drawn_rays", LOCAL_AREA_BYTES, |dev| { put(dev)?; Ok(picture(dev, 256, 2, false, &mut |_| false)?.pixels) });
+            fine = why == "none";
+            for by in [By::Pixels { across: 1 }, By::Pixels { across: 61 }, By::Pixels { across: 256 }, By::Vertices] {
+                for on_cores in [false, true] {
+                    let (got, why) = on_device(&mut gpu, "satin_drawn_rays", LOCAL_AREA_BYTES, |dev| { put(dev)?; drawn(dev, 256, 2, by, on_cores, &mut |_| false) });
+                    // Rounding may send a ray past the other side of an edge.
+                    let (near, far) = (unlike(&want, &got, 1), unlike(&want, &got, 8));
+                    let good = why == "none" && far * 200 <= want.len();
+                    sex_pdx::serial_record!("[bobbinsuite] drawn_rays by={:?} on_cores={} good={} differ={} differ_much={} error={}", by, on_cores, good, near, far, why);
+                    fine &= good;
+                }
+            }
+            for round in 0..2 {
+                for on_cores in [false, true] {
+                    for (across, sky) in [(1, 0), (1, 8), (128, 0), (512, 0)] {
+                        let (ns, why) = on_device(&mut gpu, "satin_drawn_rays", LOCAL_AREA_BYTES, |dev| {
+                            put(dev)?;
+                            let mut ns = 0;
+                            drawn(dev, 1024, sky, By::Pixels { across }, on_cores, &mut |t| { ns = t; false })?;
+                            Ok(ns)
+                        });
+                        sex_pdx::serial_record!("[bobbinsuite] drawn_rays round={} on_cores={} across={} sky={} us={} error={}", round, on_cores, across, sky, ns / 1000, why);
+                        fine &= why == "none";
+                    }
+                }
+            }
+        }
+        sex_pdx::serial_record!("[bobbinsuite] case=satin_drawn_rays result={} own={:?} ms={}", if fine { "pass" } else { "fail" }, own, sex_pdx::get_ticks().saturating_sub(t0));
+        fine
+    };
+    if drawn_ok { passed += 1; }
+    let total = cases.len() + 12 - skipped;
     sex_pdx::serial_record!("[bobbinsuite] complete passed={}/{} skipped={} ms={}", passed, total, skipped, sex_pdx::get_ticks().saturating_sub(started));
     sex_pdx::task_finish(if passed == total { 0 } else { 3 });
 }

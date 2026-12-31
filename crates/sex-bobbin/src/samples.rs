@@ -1181,6 +1181,12 @@ built! {
     ray_slots,
     /// A picture made of rays: camera, shadows, open sky.
     ray_picture,
+    /// The same picture, its rays sent by the fragment shaders of a grid of squares.
+    ray_drawn_vert,
+    ray_drawn_frag,
+    /// And by their vertex shaders, a square a pixel.
+    ray_vertex_vert,
+    ray_vertex_frag,
     /// Words from one buffer to another.
     copy_words,
     /// Texture samples and little else, to time them.

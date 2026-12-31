@@ -36,9 +36,11 @@ pub enum Test {
     Texture,
     /// A picture of `across` x `across` squares, two triangles each, with depth.
     Model { across: u32 },
+    /// `Picture`, its rays sent by the fragment shaders of as many squares.
+    Drawn { sky: u32, across: u32 },
 }
 
-const TESTS: [(&str, Test); 10] = [
+const TESTS: [(&str, Test); 13] = [
     ("picture", Test::Picture { sky: 0 }),
     ("picture_sky8", Test::Picture { sky: 8 }),
     ("rays_past", Test::Rays { kind: 0 }),
@@ -49,6 +51,9 @@ const TESTS: [(&str, Test); 10] = [
     ("model_512", Test::Model { across: 16 }),
     ("model_32768", Test::Model { across: 128 }),
     ("model_524288", Test::Model { across: 512 }),
+    ("drawn_2", Test::Drawn { sky: 0, across: 1 }),
+    ("drawn_2_sky8", Test::Drawn { sky: 8, across: 1 }),
+    ("drawn_32768", Test::Drawn { sky: 0, across: 128 }),
 ];
 
 pub trait Side {

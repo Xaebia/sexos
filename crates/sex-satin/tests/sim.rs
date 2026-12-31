@@ -2350,6 +2350,22 @@ fn rays_draw_a_picture() {
     assert!(colors.len() > 100, "{}", colors.len());
 }
 
+/// Drawing shaders send the same rays as a compute shader, in software and on the cores.
+#[test]
+fn drawing_shaders_send_rays() {
+    use sex_satin::rays_check::{drawn, picture, unlike, By};
+    let setup = push::ComputeSetup { local_memory: VA + (6 << 20), local_memory_bytes: 1 << 20, local_per_tpc: 0, max_sm_count: 40 };
+    let mut dev = sex_satin::device::Device::new(SimQueue(Gpu::new()), VA, 6 << 20, setup).unwrap();
+    for on_cores in [false, true] {
+        let want = picture(&mut dev, 32, 2, on_cores, &mut |_| false).unwrap().pixels;
+        for by in [By::Pixels { across: 1 }, By::Pixels { across: 13 }, By::Vertices] {
+            let got = drawn(&mut dev, 32, 2, by, on_cores, &mut |_| false).unwrap();
+            // The target rounds a color its own way.
+            assert_eq!(unlike(&want, &got, 1), 0, "{by:?} cores {on_cores}");
+        }
+    }
+}
+
 /// The simulator's ray tracing cores and the software walk agree on every scene.
 #[test]
 fn the_ray_cores_find_what_the_walk_finds() {

@@ -114,8 +114,13 @@ impl Draw<'_> {
 }
 
 impl<Q: Queue> Device<Q> {
+    /// Ray queries go to the ray tracing cores.
     pub fn create_graphics_pipeline(&mut self, vertex: &[u32], fragment: &[u32], state: State) -> Result<GraphicsPipeline, Error> {
-        let (v, f) = sex_bobbin::compile_pair(vertex, fragment, &Options::default()).map_err(|_| Error::Compile)?;
+        self.create_graphics_pipeline_with(vertex, fragment, state, &Options { ray_cores: true, ..Options::default() })
+    }
+
+    pub fn create_graphics_pipeline_with(&mut self, vertex: &[u32], fragment: &[u32], state: State, how: &Options) -> Result<GraphicsPipeline, Error> {
+        let (v, f) = sex_bobbin::compile_pair(vertex, fragment, how).map_err(|_| Error::Compile)?;
         self.graphics_pipeline_from((v, f), state)
     }
 

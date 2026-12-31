@@ -11,6 +11,10 @@ type Result<T> = std::result::Result<T, String>;
 
 const COLOR: vk::Format = vk::Format::R8G8B8A8_UNORM;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
+/// Every stage sees the bindings and the root words.
+const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
+    vk::ShaderStageFlags::COMPUTE.as_raw() | vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw(),
+);
 
 #[derive(Clone, Copy)]
 struct Buffer {
@@ -275,12 +279,11 @@ impl Side {
 
     /// Set 0 with `kinds` bound from 0 on, and room for the root words.
     fn layout(&self, kinds: &[vk::DescriptorType]) -> Result<(vk::PipelineLayout, vk::DescriptorSet)> {
-        let every = vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX;
-        let slots: Vec<_> = kinds.iter().enumerate().map(|(i, k)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(*k).descriptor_count(1).stage_flags(every)).collect();
+        let slots: Vec<_> = kinds.iter().enumerate().map(|(i, k)| vk::DescriptorSetLayoutBinding::default().binding(i as u32).descriptor_type(*k).descriptor_count(1).stage_flags(STAGES)).collect();
         let sizes: Vec<_> = kinds.iter().map(|k| vk::DescriptorPoolSize { ty: *k, descriptor_count: 1 }).collect();
         unsafe {
             let set = [self.dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&slots), None).map_err(e("set layout"))?];
-            let push = [vk::PushConstantRange { stage_flags: every, offset: 0, size: 68 }];
+            let push = [vk::PushConstantRange { stage_flags: STAGES, offset: 0, size: 68 }];
             let layout = self.dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set).push_constant_ranges(&push), None).map_err(e("layout"))?;
             let pool = self.dev.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(e("pool"))?;
             let sets = self.dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&set)).map_err(e("set"))?;
@@ -312,19 +315,23 @@ impl Side {
         while again(self.run(&|d, c| unsafe {
             d.cmd_bind_pipeline(c, vk::PipelineBindPoint::COMPUTE, p.pipeline);
             d.cmd_bind_descriptor_sets(c, vk::PipelineBindPoint::COMPUTE, p.layout, 0, &[p.set], &[]);
-            d.cmd_push_constants(c, p.layout, vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX, 0, &push);
+            d.cmd_push_constants(c, p.layout, STAGES, 0, &push);
             d.cmd_dispatch(c, SIDE.div_ceil(8), SIDE.div_ceil(8), 1);
         })?) {}
         self.words(&|d, c, to| unsafe { d.cmd_copy_buffer(c, out.buffer, to, &[vk::BufferCopy::default().size(u64::from(SIDE * SIDE) * 4)]) })
     }
 
-    fn rays(&self, words: &[u32], push: &[u32], again: rays_check::Again) -> Result<Vec<u32>> {
-        let p = self.compute(words, &[vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, vk::DescriptorType::STORAGE_BUFFER])?;
+    fn bind_scene(&self, set: vk::DescriptorSet) {
         let trees = [self.scene.tree];
         let mut scene = vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(&trees);
-        let mut w = vk::WriteDescriptorSet::default().dst_set(p.set).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).push_next(&mut scene);
+        let mut w = vk::WriteDescriptorSet::default().dst_set(set).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).push_next(&mut scene);
         w.descriptor_count = 1;
         unsafe { self.dev.update_descriptor_sets(&[w], &[]) };
+    }
+
+    fn rays(&self, words: &[u32], push: &[u32], again: rays_check::Again) -> Result<Vec<u32>> {
+        let p = self.compute(words, &[vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, vk::DescriptorType::STORAGE_BUFFER])?;
+        self.bind_scene(p.set);
         let out = self.buffer(u64::from(SIDE * SIDE) * 4, false)?;
         self.bind(p.set, 1, &out);
         self.dispatch(&p, push, &out, again)
@@ -352,14 +359,28 @@ impl Side {
     }
 
     fn model(&self, across: u32, again: rays_check::Again) -> Result<Vec<u32>> {
-        use vk::{ImageAspectFlags as A, ImageLayout as L, ImageUsageFlags as U};
         let vertices = self.filled(&bytes(&place_check::corners(across)))?;
-        let color = self.image(COLOR, U::COLOR_ATTACHMENT | U::TRANSFER_SRC, A::COLOR)?;
-        let depth = self.image(DEPTH, U::DEPTH_STENCIL_ATTACHMENT, A::DEPTH)?;
         let (layout, set) = self.layout(&[vk::DescriptorType::STORAGE_BUFFER])?;
         self.bind(set, 0, &vertices);
+        self.draw([&samples::scene_vert(), &samples::scene_frag()], (layout, set), &place_check::view(), 6 * across * across, true, again)
+    }
+
+    /// The picture made of rays, by the fragment shaders of `across` x `across` squares.
+    fn drawn(&self, sky: u32, across: u32, again: rays_check::Again) -> Result<Vec<u32>> {
+        let (layout, set) = self.layout(&[vk::DescriptorType::ACCELERATION_STRUCTURE_KHR])?;
+        self.bind_scene(set);
+        let mut push = [across; 17];
+        push[..16].copy_from_slice(&rays_check::camera(SIDE, sky));
+        self.draw([&samples::ray_drawn_vert(), &samples::ray_drawn_frag()], (layout, set), &push, 6 * across * across, false, again)
+    }
+
+    /// What `count` vertices leave on a picture.
+    fn draw(&self, shaders: [&[u32]; 2], (layout, set): (vk::PipelineLayout, vk::DescriptorSet), push: &[u32], count: u32, deep: bool, again: rays_check::Again) -> Result<Vec<u32>> {
+        use vk::{ImageAspectFlags as A, ImageLayout as L, ImageUsageFlags as U};
+        let color = self.image(COLOR, U::COLOR_ATTACHMENT | U::TRANSFER_SRC, A::COLOR)?;
+        let depth = self.image(DEPTH, U::DEPTH_STENCIL_ATTACHMENT, A::DEPTH)?;
         let stage = |words: &[u32], stage| Ok::<_, String>(vk::PipelineShaderStageCreateInfo::default().stage(stage).module(self.module(words)?).name(c"main"));
-        let stages = [stage(&samples::scene_vert(), vk::ShaderStageFlags::VERTEX)?, stage(&samples::scene_frag(), vk::ShaderStageFlags::FRAGMENT)?];
+        let stages = [stage(shaders[0], vk::ShaderStageFlags::VERTEX)?, stage(shaders[1], vk::ShaderStageFlags::FRAGMENT)?];
         let inputs = vk::PipelineVertexInputStateCreateInfo::default();
         let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: SIDE, height: SIDE } };
@@ -367,10 +388,13 @@ impl Side {
         let view = vk::PipelineViewportStateCreateInfo::default().viewports(&views).scissors(&cuts);
         let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
         let samples_each = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let test = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(true).depth_compare_op(vk::CompareOp::LESS);
+        let test = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(deep).depth_write_enable(deep).depth_compare_op(vk::CompareOp::LESS);
         let keep = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&keep);
-        let mut targets = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&[COLOR]).depth_attachment_format(DEPTH);
+        let mut targets = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&[COLOR]);
+        if deep {
+            targets = targets.depth_attachment_format(DEPTH);
+        }
         let info = vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&inputs).input_assembly_state(&assembly).viewport_state(&view)
             .rasterization_state(&raster).multisample_state(&samples_each).depth_stencil_state(&test).color_blend_state(&blend).layout(layout).push_next(&mut targets);
         let pipeline = unsafe { self.dev.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None) }.map_err(e("pipeline"))?[0];
@@ -378,18 +402,21 @@ impl Side {
             Self::turn(d, c, color.image, A::COLOR, L::UNDEFINED, L::COLOR_ATTACHMENT_OPTIMAL);
             Self::turn(d, c, depth.image, A::DEPTH, L::UNDEFINED, L::DEPTH_ATTACHMENT_OPTIMAL);
         })?;
-        let push = bytes(&place_check::view());
+        let push = bytes(push);
         let clear = |view, layout, value| vk::RenderingAttachmentInfo::default().image_view(view).image_layout(layout)
             .load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::STORE).clear_value(value);
         let colors = [clear(color.view, L::COLOR_ATTACHMENT_OPTIMAL, vk::ClearValue::default())];
         let far = clear(depth.view, L::DEPTH_ATTACHMENT_OPTIMAL, vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
-        let pass = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&colors).depth_attachment(&far);
+        let mut pass = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&colors);
+        if deep {
+            pass = pass.depth_attachment(&far);
+        }
         while again(self.run(&|d, c| unsafe {
             d.cmd_begin_rendering(c, &pass);
             d.cmd_bind_pipeline(c, vk::PipelineBindPoint::GRAPHICS, pipeline);
             d.cmd_bind_descriptor_sets(c, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
-            d.cmd_push_constants(c, layout, vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::VERTEX, 0, &push);
-            d.cmd_draw(c, 6 * across * across, 1, 0, 0);
+            d.cmd_push_constants(c, layout, STAGES, 0, &push);
+            d.cmd_draw(c, count, 1, 0, 0);
             d.cmd_end_rendering(c);
         })?) {}
         self.words(&|d, c, to| {
@@ -406,6 +433,7 @@ impl crate::Side for Side {
             Test::Rays { kind } => self.rays(&samples::ray_speed(), &[kind, SIDE, rays_check::RAYS_EACH], again),
             Test::Texture => self.texture(again),
             Test::Model { across } => self.model(across, again),
+            Test::Drawn { sky, across } => self.drawn(sky, across, again),
         }
     }
 }

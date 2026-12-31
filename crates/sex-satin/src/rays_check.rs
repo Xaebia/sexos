@@ -8,8 +8,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::device::{Bound, Device, Error, Queue};
-use crate::tune::time;
+use crate::draw::State;
 use crate::rays::{flags, inverse, Bounds, Geometry, Instance, RayShape, Scene};
+use crate::tune::time;
+use sex_bobbin::samples;
 
 const RAY_WORDS: usize = 12;
 const HIT_WORDS: usize = 24;
@@ -567,4 +569,37 @@ pub fn picture<Q: Queue>(dev: &mut Device<Q>, size: u32, sky: u32, on_cores: boo
     }
     dev.destroy_pipeline(pipeline)?;
     Ok(Picture { pixels, triangles: 2 + FIELD * FIELD * 12 * BALL * BALL })
+}
+
+/// Which shaders send the rays of [`drawn`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    /// Fragment shaders, on this many squares in a row.
+    Pixels { across: u32 },
+    /// Vertex shaders, a square a pixel.
+    Vertices,
+}
+
+/// What [`picture`] shows, drawn.
+pub fn drawn<Q: Queue>(dev: &mut Device<Q>, size: u32, sky: u32, by: By, on_cores: bool, again: Again) -> Result<Vec<u32>, Error> {
+    let (scene, [ball, floor]) = build(dev, &field())?;
+    let (vertex, fragment, across) = match by {
+        By::Pixels { across } => (samples::ray_drawn_vert(), samples::ray_drawn_frag(), across),
+        By::Vertices => (samples::ray_vertex_vert(), samples::ray_vertex_frag(), size),
+    };
+    let pipeline = dev.create_graphics_pipeline_with(&vertex, &fragment, State::default(), &how(on_cores))?;
+    let mut push = [across; 17];
+    push[..16].copy_from_slice(&camera(size, sky));
+    let pixels = crate::place_check::drawn(dev, size, &pipeline, &[Bound::Buffer(&scene.buffer)], &push, 6 * across * across, again)?;
+    dev.destroy_graphics_pipeline(pipeline)?;
+    for b in [scene.buffer, ball.buffer, floor.buffer] {
+        dev.destroy_buffer(b)?;
+    }
+    Ok(pixels)
+}
+
+/// How many pixels of two pictures differ by more than `far` in some channel.
+pub fn unlike(a: &[u32], b: &[u32], far: u8) -> usize {
+    let differ = |(a, b): (&u32, &u32)| a.to_le_bytes().iter().zip(b.to_le_bytes()).any(|(a, b)| a.abs_diff(b) > far);
+    a.len().abs_diff(b.len()) + a.iter().zip(b).filter(|x| differ(*x)).count()
 }

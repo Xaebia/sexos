@@ -88,3 +88,16 @@ fn the_resolve_shaders_compile() {
     keep("resolve_frag", &f);
     assert_eq!((v.io.outputs.len(), f.io.colors), (4, 1));
 }
+
+#[test]
+fn drawing_shaders_ask_the_ray_tracing_cores() {
+    for ray_cores in [false, true] {
+        let how = Options { ray_cores, ..Options::default() };
+        let (_, f) = compile_pair(&samples::ray_drawn_vert(), &samples::ray_drawn_frag(), &how).unwrap();
+        let (v, _) = compile_pair(&samples::ray_vertex_vert(), &samples::ray_vertex_frag(), &how).unwrap();
+        for (name, k) in [("ray_drawn_frag", &f), ("ray_vertex_vert", &v)] {
+            keep(&format!("{name}_{ray_cores}"), k);
+            assert_eq!(k.code.iter().any(|i| matches!(i.op, sm86::Op::TtuGo)), ray_cores, "{name}");
+        }
+    }
+}

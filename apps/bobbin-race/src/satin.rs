@@ -37,6 +37,7 @@ impl crate::Side for Side {
             Test::Rays { kind } => rays_check::speed(dev, SIDE, kind, self.on_cores, again),
             Test::Texture => place_check::textures(dev, SIDE, again),
             Test::Model { across } => place_check::model(dev, SIDE, across, again),
+            Test::Drawn { sky, across } => rays_check::drawn(dev, SIDE, sky, rays_check::By::Pixels { across }, self.on_cores, again),
         }
         .map_err(|e| format!("{e:?}"))
     }

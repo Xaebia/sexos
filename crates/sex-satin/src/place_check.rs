@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::device::{Bound, Device, Error, Queue};
 use crate::draw::{Compare, State};
 use crate::image::{Format, Sampler};
-use crate::render::{Color, Draw, Pass};
+use crate::render::{Color, Draw, GraphicsPipeline, Pass};
 use crate::tiled::Shape;
 use crate::tune::time;
 use crate::rays_check::Again;
@@ -83,17 +83,28 @@ pub fn model<Q: Queue>(dev: &mut Device<Q>, side: u32, across: u32, again: Again
     let vertices = dev.create_local_buffer(4 * words.len() as u64)?;
     dev.write(&vertices, 0, &words)?;
     drop(words);
-    let target = dev.create_target(shape(side, 37)?)?;
-    let depth = dev.create_target(shape(side, 100)?)?;
     let state = State { depth: Some(Compare::Less), ..State::default() };
     let pipeline = dev.create_graphics_pipeline(&samples::scene_vert(), &samples::scene_frag(), state)?;
+    let got = drawn(dev, side, &pipeline, &[Bound::Buffer(&vertices)], &view(), 6 * across * across, again)?;
+    dev.destroy_graphics_pipeline(pipeline)?;
+    dev.destroy_buffer(vertices)?;
+    Ok(got)
+}
+
+/// What `count` vertices leave on `side` x `side` pixels, with a depth where `pipeline`
+/// compares one.
+pub fn drawn<Q: Queue>(dev: &mut Device<Q>, side: u32, pipeline: &GraphicsPipeline, set: &[Bound], push: &[u32], count: u32, again: Again) -> Result<Vec<u32>, Error> {
+    let target = dev.create_target(shape(side, 37)?)?;
+    let depth = match pipeline.state.depth {
+        Some(_) => Some(dev.create_target(shape(side, 100)?)?),
+        None => None,
+    };
     let clock = dev.create_buffer(32)?;
-    let push = view();
     loop {
         let mut c = dev.commands();
         c.timestamp(&clock, 0)?;
-        c.begin(&Pass { colors: &[Color { target: (&target).into(), clear: Some([0; 4]) }], depth: Some((&depth).into()), clear_depth: Some(1.0), ..Pass::default() })?;
-        c.draw(dev, &pipeline, &[&[Bound::Buffer(&vertices)]], &push, Draw::vertices(6 * across * across))?;
+        c.begin(&Pass { colors: &[Color { target: (&target).into(), clear: Some([0; 4]) }], depth: depth.as_ref().map(Into::into), clear_depth: depth.as_ref().map(|_| 1.0), ..Pass::default() })?;
+        c.draw(dev, pipeline, &[set], push, Draw::vertices(count))?;
         c.end()?;
         c.timestamp(&clock, 16)?;
         dev.submit(c)?;
@@ -106,10 +117,8 @@ pub fn model<Q: Queue>(dev: &mut Device<Q>, side: u32, across: u32, again: Again
     }
     let mut got = vec![0u8; (side * side * 4) as usize];
     dev.read_level(&target, 0, 0, &mut got)?;
-    dev.destroy_graphics_pipeline(pipeline)?;
     dev.destroy_image(target)?;
-    dev.destroy_image(depth)?;
-    dev.destroy_buffer(vertices)?;
+    depth.map_or(Ok(()), |d| dev.destroy_image(d))?;
     dev.destroy_buffer(clock)?;
     Ok(got.chunks(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
 }
