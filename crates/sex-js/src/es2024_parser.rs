@@ -646,21 +646,105 @@ pub enum Expr {
 }
 
 // ===========================================================================
-// Lexer
+// Lexer (256-byte ASCII class LUT + SWAR 8-byte scanning + zero-copy tokens)
 // ===========================================================================
 
-#[derive(Clone, Debug, PartialEq)]
-enum TokenKind {
-    Ident(String),
-    PrivateIdent(String),
-    Number(f64),
-    BigInt(BigIntLit),
-    String(String),
-    NoSubTemplate(String),
-    TemplateHead(String),
-    TemplateMiddle(String),
-    TemplateTail(String),
-    // Keywords
+const CC_IDENT_START: u8 = 1 << 0;
+const CC_IDENT_CONT: u8 = 1 << 1;
+const CC_HWS: u8 = 1 << 2;
+
+const CHAR_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let mut flags = 0u8;
+        if b == b' ' || b == b'\t' || b == 0x0B || b == 0x0C {
+            flags |= CC_HWS;
+        }
+        if b >= b'0' && b <= b'9' {
+            flags |= CC_IDENT_CONT;
+        }
+        if (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || b == b'_'
+            || b == b'$'
+            || b >= 0x80
+        {
+            flags |= CC_IDENT_START | CC_IDENT_CONT;
+        }
+        table[i] = flags;
+        i += 1;
+    }
+    table
+};
+
+const HEX_TABLE: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        table[b'0' as usize + i] = i as u8;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 6 {
+        table[b'a' as usize + j] = (10 + j) as u8;
+        table[b'A' as usize + j] = (10 + j) as u8;
+        j += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn is_ident_start(b: u8) -> bool {
+    (CHAR_CLASS[b as usize] & CC_IDENT_START) != 0
+}
+
+#[inline(always)]
+fn is_ident_continue(b: u8) -> bool {
+    (CHAR_CLASS[b as usize] & CC_IDENT_CONT) != 0
+}
+
+#[inline(always)]
+fn hex_val(b: u8) -> Option<u32> {
+    let v = HEX_TABLE[b as usize];
+    if v == 0xFF {
+        None
+    } else {
+        Some(v as u32)
+    }
+}
+
+#[inline(always)]
+fn has_zero_byte(v: u64) -> bool {
+    (v.wrapping_sub(0x0101_0101_0101_0101) & !v & 0x8080_8080_8080_8080) != 0
+}
+
+#[inline(always)]
+fn has_byte(v: u64, b: u8) -> bool {
+    has_zero_byte(v ^ (0x0101_0101_0101_0101u64 * (b as u64)))
+}
+
+#[inline(always)]
+fn load_u64(bytes: &[u8], pos: usize) -> u64 {
+    let chunk: [u8; 8] = bytes[pos..pos + 8].try_into().unwrap();
+    u64::from_ne_bytes(chunk)
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenTag {
+    Eof = 0,
+    Ident,
+    PrivateIdent,
+    Number,
+    BigInt,
+    String,
+    NoSubTemplate,
+    TemplateHead,
+    TemplateMiddle,
+    TemplateTail,
+    // Keywords (contiguous block: KwBreak..=KwYield)
     KwBreak,
     KwCase,
     KwCatch,
@@ -698,7 +782,24 @@ enum TokenKind {
     KwWhile,
     KwWith,
     KwYield,
-    // Punctuators
+    // Assignment operators (contiguous block: Eq..=NullishAssign)
+    Eq,
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PercentAssign,
+    StarStarAssign,
+    AmpAssign,
+    PipeAssign,
+    CaretAssign,
+    ShlAssign,
+    ShrAssign,
+    UShrAssign,
+    AmpAmpAssign,
+    PipePipeAssign,
+    NullishAssign,
+    // Other punctuators
     LParen,
     RParen,
     LBrace,
@@ -713,7 +814,6 @@ enum TokenKind {
     Question,
     QuestionDot,
     Nullish,
-    NullishAssign,
     Arrow,
     Plus,
     Minus,
@@ -725,7 +825,6 @@ enum TokenKind {
     MinusMinus,
     Bang,
     Tilde,
-    Eq,
     EqEq,
     EqEqEq,
     BangEq,
@@ -742,309 +841,683 @@ enum TokenKind {
     Caret,
     AmpAmp,
     PipePipe,
-    PlusAssign,
-    MinusAssign,
-    StarAssign,
-    StarStarAssign,
-    SlashAssign,
-    PercentAssign,
-    ShlAssign,
-    ShrAssign,
-    UShrAssign,
-    AmpAssign,
-    PipeAssign,
-    CaretAssign,
-    AmpAmpAssign,
-    PipePipeAssign,
-    Eof,
 }
 
-#[derive(Clone, Debug)]
+const KW_FIRST: u8 = TokenTag::KwBreak as u8;
+const KW_LAST: u8 = TokenTag::KwYield as u8;
+
+const KEYWORD_STRS: [&str; 37] = [
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "let",
+    "new",
+    "null",
+    "return",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
+
+const ASSIGN_FIRST: u8 = TokenTag::Eq as u8;
+const ASSIGN_LAST: u8 = TokenTag::NullishAssign as u8;
+
+const ASSIGN_OPS: [AssignOp; 16] = [
+    AssignOp::Assign,
+    AssignOp::AddAssign,
+    AssignOp::SubAssign,
+    AssignOp::MulAssign,
+    AssignOp::DivAssign,
+    AssignOp::ModAssign,
+    AssignOp::ExpAssign,
+    AssignOp::BitAndAssign,
+    AssignOp::BitOrAssign,
+    AssignOp::BitXorAssign,
+    AssignOp::ShlAssign,
+    AssignOp::ShrAssign,
+    AssignOp::UShrAssign,
+    AssignOp::AndAssign,
+    AssignOp::OrAssign,
+    AssignOp::NullishAssign,
+];
+
+const FLAG_NEWLINE_BEFORE: u8 = 1 << 0;
+const FLAG_ESCAPED: u8 = 1 << 1;
+const FLAG_RADIX_SHIFT: u8 = 2;
+
+#[derive(Clone, Copy)]
 struct Token {
-    kind: TokenKind,
-    span: Span,
-    had_newline_before: bool,
+    kind: TokenTag,
+    flags: u8,
+    start: u32,
+    end: u32,
+    aux: u32,
+}
+
+impl Token {
+    #[inline(always)]
+    fn had_newline_before(self) -> bool {
+        (self.flags & FLAG_NEWLINE_BEFORE) != 0
+    }
+
+    #[inline(always)]
+    fn is_escaped(self) -> bool {
+        (self.flags & FLAG_ESCAPED) != 0
+    }
+
+    #[inline(always)]
+    fn bigint_radix(self) -> u8 {
+        match (self.flags >> FLAG_RADIX_SHIFT) & 3 {
+            0 => 10,
+            1 => 16,
+            2 => 2,
+            _ => 8,
+        }
+    }
+}
+
+#[inline(always)]
+fn encode_radix_flag(radix: u8) -> u8 {
+    let code = match radix {
+        10 => 0u8,
+        16 => 1u8,
+        2 => 2u8,
+        _ => 3u8,
+    };
+    code << FLAG_RADIX_SHIFT
+}
+
+struct TokenBuf<'a> {
+    src: &'a str,
+    tokens: Vec<Token>,
+    eof_idx: usize,
+    numbers: Vec<f64>,
+    escaped_strings: Vec<String>,
+    line_starts: Vec<u32>,
 }
 
 struct Lexer<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    line: usize,
-    col: usize,
+    line_starts: Vec<u32>,
+    numbers: Vec<f64>,
+    escaped_strings: Vec<String>,
     template_brace_depths: Vec<usize>,
 }
 
 impl<'a> Lexer<'a> {
     fn new(src: &'a str) -> Self {
+        let mut line_starts = Vec::with_capacity((src.len() / 40).clamp(8, 65_536));
+        line_starts.push(0);
         Self {
+            src,
             bytes: src.as_bytes(),
             pos: 0,
-            line: 1,
-            col: 1,
+            line_starts,
+            numbers: Vec::new(),
+            escaped_strings: Vec::new(),
             template_brace_depths: Vec::new(),
         }
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+    #[cold]
+    fn line_col(&self, pos: usize) -> (usize, usize) {
+        let idx = self
+            .line_starts
+            .partition_point(|&s| (s as usize) <= pos)
+            .saturating_sub(1);
+        let line_start = self.line_starts[idx] as usize;
+        (idx + 1, (pos - line_start) + 1)
     }
 
-    fn peek_at(&self, offset: usize) -> Option<u8> {
-        self.bytes.get(self.pos + offset).copied()
+    #[inline(always)]
+    fn push_number(&mut self, val: f64) -> u32 {
+        let idx = self.numbers.len() as u32;
+        self.numbers.push(val);
+        idx
     }
 
-    fn bump(&mut self) -> Option<u8> {
-        let b = self.bytes.get(self.pos).copied()?;
-        self.pos += 1;
-        if b == b'\n' {
-            self.line += 1;
-            self.col = 1;
-        } else {
-            self.col += 1;
-        }
-        Some(b)
+    #[inline(always)]
+    fn push_escaped_string(&mut self, s: String) -> u32 {
+        let idx = self.escaped_strings.len() as u32;
+        self.escaped_strings.push(s);
+        idx
     }
 
+    #[inline]
     fn skip_ws_and_comments(&mut self) -> Result<bool, ParseError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
         let mut saw_newline = false;
+
         loop {
-            match self.peek() {
-                Some(b' ' | b'\t' | 0x0B | 0x0C) => {
-                    self.bump();
+            if pos >= len {
+                break;
+            }
+            let b = bytes[pos];
+            if b == b' ' {
+                pos += 1;
+                while pos + 8 <= len && load_u64(bytes, pos) == 0x2020_2020_2020_2020 {
+                    pos += 8;
                 }
-                Some(b'\r') => {
-                    self.bump();
-                    if self.peek() == Some(b'\n') {
-                        self.bump();
+                while pos < len && (CHAR_CLASS[bytes[pos] as usize] & CC_HWS) != 0 {
+                    pos += 1;
+                }
+                continue;
+            }
+            if b == b'\n' {
+                pos += 1;
+                self.line_starts.push(pos as u32);
+                saw_newline = true;
+                continue;
+            }
+            if b == b'\r' {
+                pos += 1;
+                if pos < len && bytes[pos] == b'\n' {
+                    pos += 1;
+                    self.line_starts.push(pos as u32);
+                }
+                saw_newline = true;
+                continue;
+            }
+            if (CHAR_CLASS[b as usize] & CC_HWS) != 0 {
+                pos += 1;
+                while pos < len && (CHAR_CLASS[bytes[pos] as usize] & CC_HWS) != 0 {
+                    pos += 1;
+                }
+                continue;
+            }
+            if b == b'/' && pos + 1 < len {
+                let next = bytes[pos + 1];
+                if next == b'/' {
+                    pos += 2;
+                    while pos + 8 <= len {
+                        let w = load_u64(bytes, pos);
+                        if !has_byte(w, b'\n') && !has_byte(w, b'\r') {
+                            pos += 8;
+                        } else {
+                            break;
+                        }
                     }
-                    saw_newline = true;
-                }
-                Some(b'\n') => {
-                    self.bump();
-                    saw_newline = true;
-                }
-                Some(b'/') if self.peek_at(1) == Some(b'/') => {
-                    self.bump();
-                    self.bump();
-                    while let Some(c) = self.peek() {
+                    while pos < len {
+                        let c = bytes[pos];
                         if c == b'\n' || c == b'\r' {
                             break;
                         }
-                        self.bump();
+                        pos += 1;
                     }
+                    continue;
                 }
-                Some(b'/') if self.peek_at(1) == Some(b'*') => {
-                    let start_line = self.line;
-                    let start_col = self.col;
-                    self.bump();
-                    self.bump();
+                if next == b'*' {
+                    let comment_start = pos;
+                    pos += 2;
                     let mut closed = false;
-                    while let Some(c) = self.bump() {
-                        if c == b'\n' || c == b'\r' {
-                            saw_newline = true;
+                    while pos < len {
+                        while pos + 8 <= len {
+                            let w = load_u64(bytes, pos);
+                            if !has_byte(w, b'*') && !has_byte(w, b'\n') && !has_byte(w, b'\r') {
+                                pos += 8;
+                            } else {
+                                break;
+                            }
                         }
-                        if c == b'*' && self.peek() == Some(b'/') {
-                            self.bump();
+                        if pos >= len {
+                            break;
+                        }
+                        let c = bytes[pos];
+                        pos += 1;
+                        if c == b'\n' {
+                            self.line_starts.push(pos as u32);
+                            saw_newline = true;
+                        } else if c == b'\r' {
+                            saw_newline = true;
+                        } else if c == b'*' && pos < len && bytes[pos] == b'/' {
+                            pos += 1;
                             closed = true;
                             break;
                         }
                     }
                     if !closed {
-                        return Err(ParseError::UnterminatedComment {
-                            line: start_line,
-                            col: start_col,
-                        });
+                        self.pos = pos;
+                        let (line, col) = self.line_col(comment_start);
+                        return Err(ParseError::UnterminatedComment { line, col });
                     }
+                    continue;
                 }
-                _ => break,
             }
+            break;
         }
+        self.pos = pos;
         Ok(saw_newline)
     }
 
-    fn tokenize_all(&mut self) -> Result<Vec<Token>, ParseError> {
-        let mut out = Vec::new();
-        loop {
-            let had_newline = self.skip_ws_and_comments()?;
-            let start = self.pos;
-            let line = self.line;
-            let col = self.col;
-
-            let Some(b) = self.peek() else {
-                out.push(Token {
-                    kind: TokenKind::Eof,
-                    span: Span {
-                        start,
-                        end: start,
-                        line,
-                        col,
-                    },
-                    had_newline_before: had_newline,
-                });
-                break;
-            };
-
-            let kind = match b {
-                b'"' | b'\'' => self.lex_string(b)?,
-                b'`' => {
-                    self.bump();
-                    self.lex_template_chunk(true, line, col)?
-                }
-                b'{' => {
-                    self.bump();
-                    if let Some(top) = self.template_brace_depths.last_mut() {
-                        *top += 1;
-                    }
-                    TokenKind::LBrace
-                }
-                b'}' => {
-                    self.bump();
-                    if let Some(top) = self.template_brace_depths.last_mut() {
-                        if *top > 0 {
-                            *top -= 1;
-                            TokenKind::RBrace
-                        } else {
-                            self.template_brace_depths.pop();
-                            self.lex_template_chunk(false, line, col)?
-                        }
-                    } else {
-                        TokenKind::RBrace
-                    }
-                }
-                b'#' => {
-                    self.bump();
-                    let name = self.lex_ident_raw(line, col)?;
-                    TokenKind::PrivateIdent(name)
-                }
-                b'0'..=b'9' => self.lex_number(line, col)?,
-                b'.' if matches!(self.peek_at(1), Some(b'0'..=b'9')) => {
-                    self.lex_number(line, col)?
-                }
-                c if is_ident_start(c) => {
-                    let word = self.lex_ident_raw(line, col)?;
-                    keyword_or_ident(word)
-                }
-                _ => self.lex_punct(line, col)?,
-            };
-
-            let end = self.pos;
-            out.push(Token {
-                kind,
-                span: Span {
-                    start,
-                    end,
-                    line,
-                    col,
-                },
-                had_newline_before: had_newline,
+    fn tokenize_all(mut self) -> Result<TokenBuf<'a>, ParseError> {
+        if self.bytes.len() > u32::MAX as usize {
+            return Err(ParseError::InvalidSyntax {
+                line: 1,
+                col: 1,
+                message: "source exceeds 4 GiB limit".to_string(),
             });
         }
-        Ok(out)
-    }
+        let mut out = Vec::with_capacity((self.bytes.len() / 4).clamp(16, 1 << 20));
+        let len = self.bytes.len();
 
-    fn lex_ident_raw(&mut self, line: usize, col: usize) -> Result<String, ParseError> {
-        let start = self.pos;
-        match self.peek() {
-            Some(c) if is_ident_start(c) => {
-                self.bump();
-            }
-            _ => {
-                return Err(ParseError::InvalidSyntax {
-                    line,
-                    col,
-                    message: "expected identifier".to_string(),
+        loop {
+            let had_newline = self.skip_ws_and_comments()?;
+            let nl_flag = if had_newline { FLAG_NEWLINE_BEFORE } else { 0 };
+            let start = self.pos;
+
+            if start >= len {
+                let eof_idx = out.len();
+                let eof_tok = Token {
+                    kind: TokenTag::Eof,
+                    flags: nl_flag,
+                    start: start as u32,
+                    end: start as u32,
+                    aux: 0,
+                };
+                // 3 sentinel Eof tokens allow direct indexing for cur(), peek1(), peek2().
+                out.push(eof_tok);
+                out.push(eof_tok);
+                out.push(eof_tok);
+                return Ok(TokenBuf {
+                    src: self.src,
+                    tokens: out,
+                    eof_idx,
+                    numbers: self.numbers,
+                    escaped_strings: self.escaped_strings,
+                    line_starts: self.line_starts,
                 });
             }
-        }
-        while let Some(c) = self.peek() {
-            if is_ident_continue(c) {
-                self.bump();
+
+            let b = self.bytes[start];
+            let tok = if is_ident_start(b) {
+                let mut pos = start + 1;
+                let bytes = self.bytes;
+                while pos < len && is_ident_continue(bytes[pos]) {
+                    pos += 1;
+                }
+                self.pos = pos;
+                let kind = keyword_or_ident(&bytes[start..pos]);
+                Token {
+                    kind,
+                    flags: nl_flag,
+                    start: start as u32,
+                    end: pos as u32,
+                    aux: 0,
+                }
             } else {
-                break;
-            }
+                match b {
+                    b'"' | b'\'' => self.lex_string(b, nl_flag, start)?,
+                    b'`' => {
+                        self.pos = start + 1;
+                        self.lex_template_chunk(true, nl_flag, start)?
+                    }
+                    b'{' => {
+                        self.pos = start + 1;
+                        if let Some(top) = self.template_brace_depths.last_mut() {
+                            *top += 1;
+                        }
+                        Token {
+                            kind: TokenTag::LBrace,
+                            flags: nl_flag,
+                            start: start as u32,
+                            end: (start + 1) as u32,
+                            aux: 0,
+                        }
+                    }
+                    b'}' => {
+                        self.pos = start + 1;
+                        if let Some(top) = self.template_brace_depths.last_mut() {
+                            if *top > 0 {
+                                *top -= 1;
+                                Token {
+                                    kind: TokenTag::RBrace,
+                                    flags: nl_flag,
+                                    start: start as u32,
+                                    end: (start + 1) as u32,
+                                    aux: 0,
+                                }
+                            } else {
+                                self.template_brace_depths.pop();
+                                self.lex_template_chunk(false, nl_flag, start)?
+                            }
+                        } else {
+                            Token {
+                                kind: TokenTag::RBrace,
+                                flags: nl_flag,
+                                start: start as u32,
+                                end: (start + 1) as u32,
+                                aux: 0,
+                            }
+                        }
+                    }
+                    b'#' => {
+                        self.pos = start + 1;
+                        if self.pos >= len || !is_ident_start(self.bytes[self.pos]) {
+                            let (line, col) = self.line_col(start);
+                            return Err(ParseError::InvalidSyntax {
+                                line,
+                                col,
+                                message: "expected identifier".to_string(),
+                            });
+                        }
+                        let mut pos = self.pos + 1;
+                        let bytes = self.bytes;
+                        while pos < len && is_ident_continue(bytes[pos]) {
+                            pos += 1;
+                        }
+                        self.pos = pos;
+                        Token {
+                            kind: TokenTag::PrivateIdent,
+                            flags: nl_flag,
+                            start: start as u32,
+                            end: pos as u32,
+                            aux: 0,
+                        }
+                    }
+                    b'0'..=b'9' => self.lex_number(nl_flag, start)?,
+                    b'.' if start + 1 < len && self.bytes[start + 1].is_ascii_digit() => {
+                        self.lex_number(nl_flag, start)?
+                    }
+                    _ => self.lex_punct(nl_flag, start)?,
+                }
+            };
+            out.push(tok);
         }
-        let s = core::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| {
-            ParseError::InvalidSyntax {
-                line,
-                col,
-                message: "invalid UTF-8 in identifier".to_string(),
-            }
-        })?;
-        Ok(s.to_string())
     }
 
-    fn lex_string(&mut self, quote: u8) -> Result<TokenKind, ParseError> {
-        let start_line = self.line;
-        let start_col = self.col;
-        self.bump(); // opening quote
-        let mut buf = String::new();
-        while let Some(c) = self.bump() {
-            if c == quote {
-                return Ok(TokenKind::String(buf));
+    #[inline]
+    fn lex_string(&mut self, quote: u8, nl_flag: u8, start: usize) -> Result<Token, ParseError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let content_start = start + 1;
+        let mut pos = content_start;
+
+        // Fast unescaped path: SWAR 8-byte scan, zero heap allocations.
+        loop {
+            while pos + 8 <= len {
+                let w = load_u64(bytes, pos);
+                if !has_byte(w, quote)
+                    && !has_byte(w, b'\\')
+                    && !has_byte(w, b'\n')
+                    && !has_byte(w, b'\r')
+                {
+                    pos += 8;
+                } else {
+                    break;
+                }
             }
-            if c == b'\n' || c == b'\r' {
-                return Err(ParseError::UnterminatedString {
-                    line: start_line,
-                    col: start_col,
+            if pos >= len {
+                let (line, col) = self.line_col(start);
+                return Err(ParseError::UnterminatedString { line, col });
+            }
+            let c = bytes[pos];
+            if c == quote {
+                let end = pos + 1;
+                self.pos = end;
+                return Ok(Token {
+                    kind: TokenTag::String,
+                    flags: nl_flag,
+                    start: start as u32,
+                    end: end as u32,
+                    aux: 0,
                 });
             }
             if c == b'\\' {
-                self.lex_escape(&mut buf, start_line, start_col)?;
-            } else {
-                buf.push(c as char);
+                break;
+            }
+            if c == b'\n' || c == b'\r' {
+                let (line, col) = self.line_col(start);
+                return Err(ParseError::UnterminatedString { line, col });
+            }
+            pos += 1;
+        }
+
+        // Slow escaped path: copy prefix slice and decode escapes chunk-by-chunk.
+        let mut buf = String::with_capacity((pos - content_start) + 16);
+        buf.push_str(&self.src[content_start..pos]);
+        self.pos = pos;
+
+        loop {
+            self.pos += 1; // skip `\`
+            self.lex_escape(&mut buf, start)?;
+            let seg_start = self.pos;
+            let mut p = seg_start;
+            loop {
+                while p + 8 <= len {
+                    let w = load_u64(bytes, p);
+                    if !has_byte(w, quote)
+                        && !has_byte(w, b'\\')
+                        && !has_byte(w, b'\n')
+                        && !has_byte(w, b'\r')
+                    {
+                        p += 8;
+                    } else {
+                        break;
+                    }
+                }
+                if p >= len {
+                    let (line, col) = self.line_col(start);
+                    return Err(ParseError::UnterminatedString { line, col });
+                }
+                let c = bytes[p];
+                if c == quote {
+                    buf.push_str(&self.src[seg_start..p]);
+                    let end = p + 1;
+                    self.pos = end;
+                    let aux = self.push_escaped_string(buf);
+                    return Ok(Token {
+                        kind: TokenTag::String,
+                        flags: nl_flag | FLAG_ESCAPED,
+                        start: start as u32,
+                        end: end as u32,
+                        aux,
+                    });
+                }
+                if c == b'\\' {
+                    buf.push_str(&self.src[seg_start..p]);
+                    self.pos = p;
+                    break;
+                }
+                if c == b'\n' || c == b'\r' {
+                    let (line, col) = self.line_col(start);
+                    return Err(ParseError::UnterminatedString { line, col });
+                }
+                p += 1;
             }
         }
-        Err(ParseError::UnterminatedString {
-            line: start_line,
-            col: start_col,
-        })
     }
 
+    #[inline]
     fn lex_template_chunk(
         &mut self,
         is_head: bool,
-        start_line: usize,
-        start_col: usize,
-    ) -> Result<TokenKind, ParseError> {
-        let mut buf = String::new();
-        while let Some(c) = self.bump() {
-            if c == b'`' {
-                return Ok(if is_head {
-                    TokenKind::NoSubTemplate(buf)
+        nl_flag: u8,
+        start: usize,
+    ) -> Result<Token, ParseError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let content_start = self.pos;
+        let mut pos = content_start;
+
+        // Fast unescaped path: handles multi-line templates with zero allocation.
+        loop {
+            while pos + 8 <= len {
+                let w = load_u64(bytes, pos);
+                if !has_byte(w, b'`')
+                    && !has_byte(w, b'$')
+                    && !has_byte(w, b'\\')
+                    && !has_byte(w, b'\n')
+                {
+                    pos += 8;
                 } else {
-                    TokenKind::TemplateTail(buf)
+                    break;
+                }
+            }
+            if pos >= len {
+                let (line, col) = self.line_col(start);
+                return Err(ParseError::UnterminatedTemplate { line, col });
+            }
+            let c = bytes[pos];
+            if c == b'`' {
+                let end = pos + 1;
+                self.pos = end;
+                let kind = if is_head {
+                    TokenTag::NoSubTemplate
+                } else {
+                    TokenTag::TemplateTail
+                };
+                return Ok(Token {
+                    kind,
+                    flags: nl_flag,
+                    start: start as u32,
+                    end: end as u32,
+                    aux: 0,
                 });
             }
-            if c == b'$' && self.peek() == Some(b'{') {
-                self.bump();
+            if c == b'$' && pos + 1 < len && bytes[pos + 1] == b'{' {
+                let end = pos + 2;
+                self.pos = end;
                 self.template_brace_depths.push(0);
-                return Ok(if is_head {
-                    TokenKind::TemplateHead(buf)
+                let kind = if is_head {
+                    TokenTag::TemplateHead
                 } else {
-                    TokenKind::TemplateMiddle(buf)
+                    TokenTag::TemplateMiddle
+                };
+                return Ok(Token {
+                    kind,
+                    flags: nl_flag,
+                    start: start as u32,
+                    end: end as u32,
+                    aux: 0,
                 });
             }
             if c == b'\\' {
-                self.lex_escape(&mut buf, start_line, start_col)?;
-            } else {
-                buf.push(c as char);
+                break;
+            }
+            pos += 1;
+            if c == b'\n' {
+                self.line_starts.push(pos as u32);
             }
         }
-        Err(ParseError::UnterminatedTemplate {
-            line: start_line,
-            col: start_col,
-        })
+
+        // Slow escaped path
+        let mut buf = String::with_capacity((pos - content_start) + 16);
+        buf.push_str(&self.src[content_start..pos]);
+        self.pos = pos;
+
+        loop {
+            self.pos += 1; // skip `\`
+            self.lex_escape(&mut buf, start)?;
+            let seg_start = self.pos;
+            let mut p = seg_start;
+            loop {
+                while p + 8 <= len {
+                    let w = load_u64(bytes, p);
+                    if !has_byte(w, b'`')
+                        && !has_byte(w, b'$')
+                        && !has_byte(w, b'\\')
+                        && !has_byte(w, b'\n')
+                    {
+                        p += 8;
+                    } else {
+                        break;
+                    }
+                }
+                if p >= len {
+                    let (line, col) = self.line_col(start);
+                    return Err(ParseError::UnterminatedTemplate { line, col });
+                }
+                let c = bytes[p];
+                if c == b'`' {
+                    buf.push_str(&self.src[seg_start..p]);
+                    let end = p + 1;
+                    self.pos = end;
+                    let aux = self.push_escaped_string(buf);
+                    let kind = if is_head {
+                        TokenTag::NoSubTemplate
+                    } else {
+                        TokenTag::TemplateTail
+                    };
+                    return Ok(Token {
+                        kind,
+                        flags: nl_flag | FLAG_ESCAPED,
+                        start: start as u32,
+                        end: end as u32,
+                        aux,
+                    });
+                }
+                if c == b'$' && p + 1 < len && bytes[p + 1] == b'{' {
+                    buf.push_str(&self.src[seg_start..p]);
+                    let end = p + 2;
+                    self.pos = end;
+                    self.template_brace_depths.push(0);
+                    let aux = self.push_escaped_string(buf);
+                    let kind = if is_head {
+                        TokenTag::TemplateHead
+                    } else {
+                        TokenTag::TemplateMiddle
+                    };
+                    return Ok(Token {
+                        kind,
+                        flags: nl_flag | FLAG_ESCAPED,
+                        start: start as u32,
+                        end: end as u32,
+                        aux,
+                    });
+                }
+                if c == b'\\' {
+                    buf.push_str(&self.src[seg_start..p]);
+                    self.pos = p;
+                    break;
+                }
+                p += 1;
+                if c == b'\n' {
+                    self.line_starts.push(p as u32);
+                }
+            }
+        }
     }
 
-    fn lex_escape(
-        &mut self,
-        buf: &mut String,
-        line: usize,
-        col: usize,
-    ) -> Result<(), ParseError> {
-        let Some(esc) = self.bump() else {
+    fn lex_escape(&mut self, buf: &mut String, tok_start: usize) -> Result<(), ParseError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        if self.pos >= len {
+            let (line, col) = self.line_col(tok_start);
             return Err(ParseError::UnterminatedString { line, col });
-        };
+        }
+        let esc = bytes[self.pos];
+        self.pos += 1;
         match esc {
             b'n' => buf.push('\n'),
             b'r' => buf.push('\r'),
@@ -1055,22 +1528,36 @@ impl<'a> Lexer<'a> {
             b'`' => buf.push('`'),
             b'$' => buf.push('$'),
             b'0' => buf.push('\0'),
-            b'\n' => {}
+            b'\n' => {
+                self.line_starts.push(self.pos as u32);
+            }
             b'\r' => {
-                if self.peek() == Some(b'\n') {
-                    self.bump();
+                if self.pos < len && bytes[self.pos] == b'\n' {
+                    self.pos += 1;
+                    self.line_starts.push(self.pos as u32);
                 }
             }
             b'x' => {
                 let mut val: u32 = 0;
                 for _ in 0..2 {
-                    let d = self.bump().and_then(hex_val).ok_or_else(|| {
-                        ParseError::InvalidSyntax {
+                    if self.pos >= len {
+                        let (line, col) = self.line_col(tok_start);
+                        return Err(ParseError::InvalidSyntax {
                             line,
                             col,
                             message: "invalid hex escape".to_string(),
-                        }
-                    })?;
+                        });
+                    }
+                    let b = bytes[self.pos];
+                    self.pos += 1;
+                    let Some(d) = hex_val(b) else {
+                        let (line, col) = self.line_col(tok_start);
+                        return Err(ParseError::InvalidSyntax {
+                            line,
+                            col,
+                            message: "invalid hex escape".to_string(),
+                        });
+                    };
                     val = (val << 4) | d;
                 }
                 if let Some(ch) = char::from_u32(val) {
@@ -1078,23 +1565,29 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'u' => {
-                if self.peek() == Some(b'{') {
-                    self.bump();
+                if self.pos < len && bytes[self.pos] == b'{' {
+                    self.pos += 1;
                     let mut val: u32 = 0;
-                    let mut count = 0;
-                    while let Some(c) = self.bump() {
+                    let mut count = 0usize;
+                    while self.pos < len {
+                        let c = bytes[self.pos];
+                        self.pos += 1;
                         if c == b'}' {
                             break;
                         }
-                        let d = hex_val(c).ok_or_else(|| ParseError::InvalidSyntax {
-                            line,
-                            col,
-                            message: "invalid unicode escape".to_string(),
-                        })?;
+                        let Some(d) = hex_val(c) else {
+                            let (line, col) = self.line_col(tok_start);
+                            return Err(ParseError::InvalidSyntax {
+                                line,
+                                col,
+                                message: "invalid unicode escape".to_string(),
+                            });
+                        };
                         val = (val << 4) | d;
                         count += 1;
                     }
                     if count == 0 {
+                        let (line, col) = self.line_col(tok_start);
                         return Err(ParseError::InvalidSyntax {
                             line,
                             col,
@@ -1107,13 +1600,24 @@ impl<'a> Lexer<'a> {
                 } else {
                     let mut val: u32 = 0;
                     for _ in 0..4 {
-                        let d = self.bump().and_then(hex_val).ok_or_else(|| {
-                            ParseError::InvalidSyntax {
+                        if self.pos >= len {
+                            let (line, col) = self.line_col(tok_start);
+                            return Err(ParseError::InvalidSyntax {
                                 line,
                                 col,
                                 message: "invalid unicode escape".to_string(),
-                            }
-                        })?;
+                            });
+                        }
+                        let b = bytes[self.pos];
+                        self.pos += 1;
+                        let Some(d) = hex_val(b) else {
+                            let (line, col) = self.line_col(tok_start);
+                            return Err(ParseError::InvalidSyntax {
+                                line,
+                                col,
+                                message: "invalid unicode escape".to_string(),
+                            });
+                        };
                         val = (val << 4) | d;
                     }
                     if let Some(ch) = char::from_u32(val) {
@@ -1121,61 +1625,230 @@ impl<'a> Lexer<'a> {
                     }
                 }
             }
-            other => buf.push(other as char),
+            other if other < 0x80 => buf.push(other as char),
+            _ => {
+                // Multi-byte UTF-8 character after backslash: decode full scalar cleanly.
+                if let Some(ch) = self.src[self.pos - 1..].chars().next() {
+                    self.pos += ch.len_utf8() - 1;
+                    buf.push(ch);
+                }
+            }
         }
         Ok(())
     }
 
-    fn lex_number(&mut self, line: usize, col: usize) -> Result<TokenKind, ParseError> {
-        // Check prefixed integer: 0x, 0b, 0o
-        if self.peek() == Some(b'0') {
-            if let Some(prefix @ (b'x' | b'X' | b'b' | b'B' | b'o' | b'O')) = self.peek_at(1) {
-                self.bump();
-                self.bump();
-                let radix: u8 = match prefix {
+    #[inline]
+    fn scan_digits_radix(
+        &mut self,
+        radix: u8,
+        tok_start: usize,
+    ) -> Result<(usize, bool, u128, bool), ParseError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        let mut count = 0usize;
+        let mut has_sep = false;
+        let mut prev_sep = false;
+        let mut acc: u128 = 0;
+        let mut overflow = false;
+        let radix_u128 = radix as u128;
+
+        while pos < len {
+            let c = bytes[pos];
+            if c == b'_' {
+                if count == 0 || prev_sep {
+                    self.pos = pos;
+                    let (line, col) = self.line_col(tok_start);
+                    return Err(ParseError::InvalidNumber {
+                        line,
+                        col,
+                        message: "invalid numeric separator placement".to_string(),
+                    });
+                }
+                has_sep = true;
+                prev_sep = true;
+                pos += 1;
+                continue;
+            }
+            let d = HEX_TABLE[c as usize];
+            if d < radix {
+                prev_sep = false;
+                count += 1;
+                if !overflow {
+                    match acc.checked_mul(radix_u128).and_then(|v| v.checked_add(d as u128)) {
+                        Some(v) => acc = v,
+                        None => overflow = true,
+                    }
+                }
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.pos = pos;
+        if prev_sep {
+            let (line, col) = self.line_col(tok_start);
+            return Err(ParseError::InvalidNumber {
+                line,
+                col,
+                message: "trailing numeric separator".to_string(),
+            });
+        }
+        Ok((count, has_sep, acc, overflow))
+    }
+
+    #[inline]
+    fn scan_dec_digits(&mut self, tok_start: usize) -> Result<(usize, bool, u64), ParseError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut pos = self.pos;
+        let mut count = 0usize;
+        let mut has_sep = false;
+        let mut prev_sep = false;
+        let mut acc: u64 = 0;
+
+        while pos < len {
+            let c = bytes[pos];
+            if c.is_ascii_digit() {
+                prev_sep = false;
+                count += 1;
+                if count <= 15 {
+                    acc = acc * 10 + (c - b'0') as u64;
+                }
+                pos += 1;
+            } else if c == b'_' {
+                if count == 0 || prev_sep {
+                    self.pos = pos;
+                    let (line, col) = self.line_col(tok_start);
+                    return Err(ParseError::InvalidNumber {
+                        line,
+                        col,
+                        message: "invalid numeric separator placement".to_string(),
+                    });
+                }
+                has_sep = true;
+                prev_sep = true;
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.pos = pos;
+        if prev_sep {
+            let (line, col) = self.line_col(tok_start);
+            return Err(ParseError::InvalidNumber {
+                line,
+                col,
+                message: "trailing numeric separator".to_string(),
+            });
+        }
+        Ok((count, has_sep, acc))
+    }
+
+    fn lex_number(&mut self, nl_flag: u8, start: usize) -> Result<Token, ParseError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+
+        // Prefixed integer: 0x, 0b, 0o
+        if bytes[start] == b'0' && start + 1 < len {
+            let p = bytes[start + 1];
+            if matches!(p, b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+                self.pos = start + 2;
+                let radix: u8 = match p {
                     b'x' | b'X' => 16,
                     b'b' | b'B' => 2,
                     _ => 8,
                 };
-                let digits = self.lex_digits(radix, line, col)?;
-                if digits.is_empty() {
+                let digits_start = self.pos;
+                let (count, has_sep, acc, overflow) = self.scan_digits_radix(radix, start)?;
+                let digits_end = self.pos;
+                if count == 0 {
+                    let (line, col) = self.line_col(start);
                     return Err(ParseError::InvalidNumber {
                         line,
                         col,
                         message: "expected digits after radix prefix".to_string(),
                     });
                 }
-                if self.peek() == Some(b'n') {
-                    self.bump();
-                    return Ok(TokenKind::BigInt(BigIntLit { digits, radix }));
+                if self.pos < len && bytes[self.pos] == b'n' {
+                    self.pos += 1;
+                    let rflag = encode_radix_flag(radix);
+                    if !has_sep {
+                        return Ok(Token {
+                            kind: TokenTag::BigInt,
+                            flags: nl_flag | rflag,
+                            start: start as u32,
+                            end: self.pos as u32,
+                            aux: 0,
+                        });
+                    }
+                    let mut cleaned = String::with_capacity(count);
+                    for &ch in &bytes[digits_start..digits_end] {
+                        if ch != b'_' {
+                            cleaned.push(ch as char);
+                        }
+                    }
+                    let aux = self.push_escaped_string(cleaned);
+                    return Ok(Token {
+                        kind: TokenTag::BigInt,
+                        flags: nl_flag | rflag | FLAG_ESCAPED,
+                        start: start as u32,
+                        end: self.pos as u32,
+                        aux,
+                    });
                 }
-                let val = u128::from_str_radix(&digits, radix as u32).map_err(|_| {
-                    ParseError::InvalidNumber {
+                if overflow {
+                    let (line, col) = self.line_col(start);
+                    return Err(ParseError::InvalidNumber {
                         line,
                         col,
                         message: "integer literal overflow".to_string(),
-                    }
-                })?;
-                return Ok(TokenKind::Number(val as f64));
+                    });
+                }
+                let aux = self.push_number(acc as f64);
+                return Ok(Token {
+                    kind: TokenTag::Number,
+                    flags: nl_flag,
+                    start: start as u32,
+                    end: self.pos as u32,
+                    aux,
+                });
             }
         }
 
-        let mut num_str = String::new();
+        let mut has_sep = false;
         let mut is_float = false;
+        let mut int_count = 0usize;
+        let mut int_acc = 0u64;
 
-        if self.peek() != Some(b'.') {
-            let int_part = self.lex_digits(10, line, col)?;
-            num_str.push_str(&int_part);
+        if bytes[start] != b'.' {
+            let (c, sep, acc) = self.scan_dec_digits(start)?;
+            int_count = c;
+            has_sep |= sep;
+            int_acc = acc;
         }
 
-        if self.peek() == Some(b'.') {
+        // Fast path: plain decimal integer <= 15 digits (exact in IEEE-754 f64, zero parse/alloc).
+        let next = if self.pos < len { bytes[self.pos] } else { 0 };
+        if next != b'.' && next != b'e' && next != b'E' && next != b'n' && int_count > 0 && int_count <= 15 {
+            let aux = self.push_number(int_acc as f64);
+            return Ok(Token {
+                kind: TokenTag::Number,
+                flags: nl_flag,
+                start: start as u32,
+                end: self.pos as u32,
+                aux,
+            });
+        }
+
+        if self.pos < len && bytes[self.pos] == b'.' {
             is_float = true;
-            self.bump();
-            num_str.push('.');
-            if matches!(self.peek(), Some(b'0'..=b'9')) {
-                let frac = self.lex_digits(10, line, col)?;
-                num_str.push_str(&frac);
-            } else if self.peek() == Some(b'_') {
+            self.pos += 1;
+            if self.pos < len && bytes[self.pos].is_ascii_digit() {
+                let (_, sep, _) = self.scan_dec_digits(start)?;
+                has_sep |= sep;
+            } else if self.pos < len && bytes[self.pos] == b'_' {
+                let (line, col) = self.line_col(start);
                 return Err(ParseError::InvalidNumber {
                     line,
                     col,
@@ -1184,289 +1857,268 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        if matches!(self.peek(), Some(b'e' | b'E')) {
+        if self.pos < len && matches!(bytes[self.pos], b'e' | b'E') {
             is_float = true;
-            self.bump();
-            num_str.push('e');
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                num_str.push(self.bump().unwrap() as char);
+            self.pos += 1;
+            if self.pos < len && matches!(bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
             }
-            let exp = self.lex_digits(10, line, col)?;
-            if exp.is_empty() {
+            let (exp_count, sep, _) = self.scan_dec_digits(start)?;
+            has_sep |= sep;
+            if exp_count == 0 {
+                let (line, col) = self.line_col(start);
                 return Err(ParseError::InvalidNumber {
                     line,
                     col,
                     message: "missing exponent digits".to_string(),
                 });
             }
-            num_str.push_str(&exp);
         }
 
-        if self.peek() == Some(b'n') {
+        let num_end = self.pos;
+
+        if self.pos < len && bytes[self.pos] == b'n' {
             if is_float {
+                let (line, col) = self.line_col(start);
                 return Err(ParseError::InvalidNumber {
                     line,
                     col,
                     message: "BigInt literal cannot have fractional or exponent part".to_string(),
                 });
             }
-            self.bump();
-            return Ok(TokenKind::BigInt(BigIntLit {
-                digits: num_str,
-                radix: 10,
-            }));
-        }
-
-        let val: f64 = num_str.parse().map_err(|_| ParseError::InvalidNumber {
-            line,
-            col,
-            message: format!("failed to parse number `{}`", num_str),
-        })?;
-        Ok(TokenKind::Number(val))
-    }
-
-    fn lex_digits(&mut self, radix: u8, line: usize, col: usize) -> Result<String, ParseError> {
-        let mut digits = String::new();
-        let mut prev_sep = false;
-        while let Some(c) = self.peek() {
-            if c == b'_' {
-                if digits.is_empty() || prev_sep {
-                    return Err(ParseError::InvalidNumber {
-                        line,
-                        col,
-                        message: "invalid numeric separator placement".to_string(),
-                    });
+            self.pos += 1;
+            if !has_sep {
+                return Ok(Token {
+                    kind: TokenTag::BigInt,
+                    flags: nl_flag,
+                    start: start as u32,
+                    end: self.pos as u32,
+                    aux: 0,
+                });
+            }
+            let mut cleaned = String::with_capacity(int_count);
+            for &ch in &bytes[start..num_end] {
+                if ch != b'_' {
+                    cleaned.push(ch as char);
                 }
-                prev_sep = true;
-                self.bump();
-                continue;
             }
-            let valid = match radix {
-                2 => matches!(c, b'0' | b'1'),
-                8 => matches!(c, b'0'..=b'7'),
-                10 => c.is_ascii_digit(),
-                16 => c.is_ascii_hexdigit(),
-                _ => false,
-            };
-            if valid {
-                prev_sep = false;
-                digits.push(c as char);
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        if prev_sep {
-            return Err(ParseError::InvalidNumber {
-                line,
-                col,
-                message: "trailing numeric separator".to_string(),
+            let aux = self.push_escaped_string(cleaned);
+            return Ok(Token {
+                kind: TokenTag::BigInt,
+                flags: nl_flag | FLAG_ESCAPED,
+                start: start as u32,
+                end: self.pos as u32,
+                aux,
             });
         }
-        Ok(digits)
+
+        let val: f64 = if !has_sep {
+            let slice = &self.src[start..num_end];
+            slice.parse().map_err(|_| {
+                let (line, col) = self.line_col(start);
+                ParseError::InvalidNumber {
+                    line,
+                    col,
+                    message: format!("failed to parse number `{}`", slice),
+                }
+            })?
+        } else {
+            let raw = &bytes[start..num_end];
+            if raw.len() <= 64 {
+                let mut stack_buf = [0u8; 64];
+                let mut n = 0usize;
+                for &ch in raw {
+                    if ch != b'_' {
+                        stack_buf[n] = ch;
+                        n += 1;
+                    }
+                }
+                let s = core::str::from_utf8(&stack_buf[..n]).unwrap();
+                s.parse().map_err(|_| {
+                    let (line, col) = self.line_col(start);
+                    ParseError::InvalidNumber {
+                        line,
+                        col,
+                        message: format!("failed to parse number `{}`", s),
+                    }
+                })?
+            } else {
+                let mut cleaned = String::with_capacity(raw.len());
+                for &ch in raw {
+                    if ch != b'_' {
+                        cleaned.push(ch as char);
+                    }
+                }
+                cleaned.parse().map_err(|_| {
+                    let (line, col) = self.line_col(start);
+                    ParseError::InvalidNumber {
+                        line,
+                        col,
+                        message: format!("failed to parse number `{}`", cleaned),
+                    }
+                })?
+            }
+        };
+
+        let aux = self.push_number(val);
+        Ok(Token {
+            kind: TokenTag::Number,
+            flags: nl_flag,
+            start: start as u32,
+            end: num_end as u32,
+            aux,
+        })
     }
 
-    fn lex_punct(&mut self, line: usize, col: usize) -> Result<TokenKind, ParseError> {
-        let b = self.bump().unwrap();
-        let kind = match b {
-            b'(' => TokenKind::LParen,
-            b')' => TokenKind::RParen,
-            b'[' => TokenKind::LBracket,
-            b']' => TokenKind::RBracket,
-            b';' => TokenKind::Semi,
-            b',' => TokenKind::Comma,
-            b':' => TokenKind::Colon,
-            b'~' => TokenKind::Tilde,
+    #[inline]
+    fn lex_punct(&mut self, nl_flag: u8, start: usize) -> Result<Token, ParseError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let b = bytes[start];
+        let b1 = if start + 1 < len { bytes[start + 1] } else { 0 };
+        let b2 = if start + 2 < len { bytes[start + 2] } else { 0 };
+        let b3 = if start + 3 < len { bytes[start + 3] } else { 0 };
+
+        let (kind, width): (TokenTag, usize) = match b {
+            b'(' => (TokenTag::LParen, 1),
+            b')' => (TokenTag::RParen, 1),
+            b'[' => (TokenTag::LBracket, 1),
+            b']' => (TokenTag::RBracket, 1),
+            b';' => (TokenTag::Semi, 1),
+            b',' => (TokenTag::Comma, 1),
+            b':' => (TokenTag::Colon, 1),
+            b'~' => (TokenTag::Tilde, 1),
             b'.' => {
-                if self.peek() == Some(b'.') && self.peek_at(1) == Some(b'.') {
-                    self.bump();
-                    self.bump();
-                    TokenKind::Ellipsis
+                if b1 == b'.' && b2 == b'.' {
+                    (TokenTag::Ellipsis, 3)
                 } else {
-                    TokenKind::Dot
+                    (TokenTag::Dot, 1)
                 }
             }
-            b'?' => match self.peek() {
-                Some(b'?') => {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokenKind::NullishAssign
+            b'?' => match b1 {
+                b'?' => {
+                    if b2 == b'=' {
+                        (TokenTag::NullishAssign, 3)
                     } else {
-                        TokenKind::Nullish
+                        (TokenTag::Nullish, 2)
                     }
                 }
-                Some(b'.') if !matches!(self.peek_at(1), Some(b'0'..=b'9')) => {
-                    self.bump();
-                    TokenKind::QuestionDot
-                }
-                _ => TokenKind::Question,
+                b'.' if !(b2 >= b'0' && b2 <= b'9') => (TokenTag::QuestionDot, 2),
+                _ => (TokenTag::Question, 1),
             },
-            b'+' => match self.peek() {
-                Some(b'+') => {
-                    self.bump();
-                    TokenKind::PlusPlus
-                }
-                Some(b'=') => {
-                    self.bump();
-                    TokenKind::PlusAssign
-                }
-                _ => TokenKind::Plus,
+            b'+' => match b1 {
+                b'+' => (TokenTag::PlusPlus, 2),
+                b'=' => (TokenTag::PlusAssign, 2),
+                _ => (TokenTag::Plus, 1),
             },
-            b'-' => match self.peek() {
-                Some(b'-') => {
-                    self.bump();
-                    TokenKind::MinusMinus
-                }
-                Some(b'=') => {
-                    self.bump();
-                    TokenKind::MinusAssign
-                }
-                _ => TokenKind::Minus,
+            b'-' => match b1 {
+                b'-' => (TokenTag::MinusMinus, 2),
+                b'=' => (TokenTag::MinusAssign, 2),
+                _ => (TokenTag::Minus, 1),
             },
-            b'*' => match self.peek() {
-                Some(b'*') => {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokenKind::StarStarAssign
+            b'*' => match b1 {
+                b'*' => {
+                    if b2 == b'=' {
+                        (TokenTag::StarStarAssign, 3)
                     } else {
-                        TokenKind::StarStar
+                        (TokenTag::StarStar, 2)
                     }
                 }
-                Some(b'=') => {
-                    self.bump();
-                    TokenKind::StarAssign
-                }
-                _ => TokenKind::Star,
+                b'=' => (TokenTag::StarAssign, 2),
+                _ => (TokenTag::Star, 1),
             },
             b'/' => {
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokenKind::SlashAssign
+                if b1 == b'=' {
+                    (TokenTag::SlashAssign, 2)
                 } else {
-                    TokenKind::Slash
+                    (TokenTag::Slash, 1)
                 }
             }
             b'%' => {
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokenKind::PercentAssign
+                if b1 == b'=' {
+                    (TokenTag::PercentAssign, 2)
                 } else {
-                    TokenKind::Percent
+                    (TokenTag::Percent, 1)
                 }
             }
-            b'=' => match self.peek() {
-                Some(b'>') => {
-                    self.bump();
-                    TokenKind::Arrow
-                }
-                Some(b'=') => {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokenKind::EqEqEq
+            b'=' => match b1 {
+                b'>' => (TokenTag::Arrow, 2),
+                b'=' => {
+                    if b2 == b'=' {
+                        (TokenTag::EqEqEq, 3)
                     } else {
-                        TokenKind::EqEq
+                        (TokenTag::EqEq, 2)
                     }
                 }
-                _ => TokenKind::Eq,
+                _ => (TokenTag::Eq, 1),
             },
-            b'!' => match self.peek() {
-                Some(b'=') => {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokenKind::BangEqEq
+            b'!' => match b1 {
+                b'=' => {
+                    if b2 == b'=' {
+                        (TokenTag::BangEqEq, 3)
                     } else {
-                        TokenKind::BangEq
+                        (TokenTag::BangEq, 2)
                     }
                 }
-                _ => TokenKind::Bang,
+                _ => (TokenTag::Bang, 1),
             },
-            b'<' => match self.peek() {
-                Some(b'<') => {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokenKind::ShlAssign
+            b'<' => match b1 {
+                b'<' => {
+                    if b2 == b'=' {
+                        (TokenTag::ShlAssign, 3)
                     } else {
-                        TokenKind::Shl
+                        (TokenTag::Shl, 2)
                     }
                 }
-                Some(b'=') => {
-                    self.bump();
-                    TokenKind::LtEq
-                }
-                _ => TokenKind::Lt,
+                b'=' => (TokenTag::LtEq, 2),
+                _ => (TokenTag::Lt, 1),
             },
-            b'>' => match self.peek() {
-                Some(b'>') => {
-                    self.bump();
-                    match self.peek() {
-                        Some(b'>') => {
-                            self.bump();
-                            if self.peek() == Some(b'=') {
-                                self.bump();
-                                TokenKind::UShrAssign
-                            } else {
-                                TokenKind::UShr
-                            }
+            b'>' => match b1 {
+                b'>' => match b2 {
+                    b'>' => {
+                        if b3 == b'=' {
+                            (TokenTag::UShrAssign, 4)
+                        } else {
+                            (TokenTag::UShr, 3)
                         }
-                        Some(b'=') => {
-                            self.bump();
-                            TokenKind::ShrAssign
-                        }
-                        _ => TokenKind::Shr,
                     }
-                }
-                Some(b'=') => {
-                    self.bump();
-                    TokenKind::GtEq
-                }
-                _ => TokenKind::Gt,
+                    b'=' => (TokenTag::ShrAssign, 3),
+                    _ => (TokenTag::Shr, 2),
+                },
+                b'=' => (TokenTag::GtEq, 2),
+                _ => (TokenTag::Gt, 1),
             },
-            b'&' => match self.peek() {
-                Some(b'&') => {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokenKind::AmpAmpAssign
+            b'&' => match b1 {
+                b'&' => {
+                    if b2 == b'=' {
+                        (TokenTag::AmpAmpAssign, 3)
                     } else {
-                        TokenKind::AmpAmp
+                        (TokenTag::AmpAmp, 2)
                     }
                 }
-                Some(b'=') => {
-                    self.bump();
-                    TokenKind::AmpAssign
-                }
-                _ => TokenKind::Amp,
+                b'=' => (TokenTag::AmpAssign, 2),
+                _ => (TokenTag::Amp, 1),
             },
-            b'|' => match self.peek() {
-                Some(b'|') => {
-                    self.bump();
-                    if self.peek() == Some(b'=') {
-                        self.bump();
-                        TokenKind::PipePipeAssign
+            b'|' => match b1 {
+                b'|' => {
+                    if b2 == b'=' {
+                        (TokenTag::PipePipeAssign, 3)
                     } else {
-                        TokenKind::PipePipe
+                        (TokenTag::PipePipe, 2)
                     }
                 }
-                Some(b'=') => {
-                    self.bump();
-                    TokenKind::PipeAssign
-                }
-                _ => TokenKind::Pipe,
+                b'=' => (TokenTag::PipeAssign, 2),
+                _ => (TokenTag::Pipe, 1),
             },
             b'^' => {
-                if self.peek() == Some(b'=') {
-                    self.bump();
-                    TokenKind::CaretAssign
+                if b1 == b'=' {
+                    (TokenTag::CaretAssign, 2)
                 } else {
-                    TokenKind::Caret
+                    (TokenTag::Caret, 1)
                 }
             }
             other => {
+                let (line, col) = self.line_col(start);
                 return Err(ParseError::InvalidSyntax {
                     line,
                     col,
@@ -1474,67 +2126,81 @@ impl<'a> Lexer<'a> {
                 });
             }
         };
-        Ok(kind)
+
+        let end = start + width;
+        self.pos = end;
+        Ok(Token {
+            kind,
+            flags: nl_flag,
+            start: start as u32,
+            end: end as u32,
+            aux: 0,
+        })
     }
 }
 
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-fn is_ident_continue(b: u8) -> bool {
-    is_ident_start(b) || b.is_ascii_digit()
-}
-
-fn hex_val(b: u8) -> Option<u32> {
-    match b {
-        b'0'..=b'9' => Some((b - b'0') as u32),
-        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
-        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
-        _ => None,
-    }
-}
-
-fn keyword_or_ident(word: String) -> TokenKind {
-    match word.as_str() {
-        "break" => TokenKind::KwBreak,
-        "case" => TokenKind::KwCase,
-        "catch" => TokenKind::KwCatch,
-        "class" => TokenKind::KwClass,
-        "const" => TokenKind::KwConst,
-        "continue" => TokenKind::KwContinue,
-        "debugger" => TokenKind::KwDebugger,
-        "default" => TokenKind::KwDefault,
-        "delete" => TokenKind::KwDelete,
-        "do" => TokenKind::KwDo,
-        "else" => TokenKind::KwElse,
-        "export" => TokenKind::KwExport,
-        "extends" => TokenKind::KwExtends,
-        "false" => TokenKind::KwFalse,
-        "finally" => TokenKind::KwFinally,
-        "for" => TokenKind::KwFor,
-        "function" => TokenKind::KwFunction,
-        "if" => TokenKind::KwIf,
-        "import" => TokenKind::KwImport,
-        "in" => TokenKind::KwIn,
-        "instanceof" => TokenKind::KwInstanceOf,
-        "let" => TokenKind::KwLet,
-        "new" => TokenKind::KwNew,
-        "null" => TokenKind::KwNull,
-        "return" => TokenKind::KwReturn,
-        "super" => TokenKind::KwSuper,
-        "switch" => TokenKind::KwSwitch,
-        "this" => TokenKind::KwThis,
-        "throw" => TokenKind::KwThrow,
-        "true" => TokenKind::KwTrue,
-        "try" => TokenKind::KwTry,
-        "typeof" => TokenKind::KwTypeOf,
-        "var" => TokenKind::KwVar,
-        "void" => TokenKind::KwVoid,
-        "while" => TokenKind::KwWhile,
-        "with" => TokenKind::KwWith,
-        "yield" => TokenKind::KwYield,
-        _ => TokenKind::Ident(word),
+#[inline]
+fn keyword_or_ident(word: &[u8]) -> TokenTag {
+    match word.len() {
+        2 => match word {
+            b"do" => TokenTag::KwDo,
+            b"if" => TokenTag::KwIf,
+            b"in" => TokenTag::KwIn,
+            _ => TokenTag::Ident,
+        },
+        3 => match word {
+            b"for" => TokenTag::KwFor,
+            b"let" => TokenTag::KwLet,
+            b"new" => TokenTag::KwNew,
+            b"try" => TokenTag::KwTry,
+            b"var" => TokenTag::KwVar,
+            _ => TokenTag::Ident,
+        },
+        4 => match word {
+            b"case" => TokenTag::KwCase,
+            b"else" => TokenTag::KwElse,
+            b"null" => TokenTag::KwNull,
+            b"this" => TokenTag::KwThis,
+            b"true" => TokenTag::KwTrue,
+            b"void" => TokenTag::KwVoid,
+            b"with" => TokenTag::KwWith,
+            _ => TokenTag::Ident,
+        },
+        5 => match word {
+            b"break" => TokenTag::KwBreak,
+            b"catch" => TokenTag::KwCatch,
+            b"class" => TokenTag::KwClass,
+            b"const" => TokenTag::KwConst,
+            b"false" => TokenTag::KwFalse,
+            b"super" => TokenTag::KwSuper,
+            b"throw" => TokenTag::KwThrow,
+            b"while" => TokenTag::KwWhile,
+            b"yield" => TokenTag::KwYield,
+            _ => TokenTag::Ident,
+        },
+        6 => match word {
+            b"delete" => TokenTag::KwDelete,
+            b"export" => TokenTag::KwExport,
+            b"import" => TokenTag::KwImport,
+            b"return" => TokenTag::KwReturn,
+            b"switch" => TokenTag::KwSwitch,
+            b"typeof" => TokenTag::KwTypeOf,
+            _ => TokenTag::Ident,
+        },
+        7 => match word {
+            b"default" => TokenTag::KwDefault,
+            b"extends" => TokenTag::KwExtends,
+            b"finally" => TokenTag::KwFinally,
+            _ => TokenTag::Ident,
+        },
+        8 => match word {
+            b"continue" => TokenTag::KwContinue,
+            b"debugger" => TokenTag::KwDebugger,
+            b"function" => TokenTag::KwFunction,
+            _ => TokenTag::Ident,
+        },
+        10 if word == b"instanceof" => TokenTag::KwInstanceOf,
+        _ => TokenTag::Ident,
     }
 }
 
@@ -1552,21 +2218,19 @@ enum LogicalKind {
 
 /// ES2024 Parser.
 pub struct Es2024Parser {
-    tokens: Vec<Token>,
-    pos: usize,
-    depth: usize,
-    source_type: SourceType,
+    _private: (),
 }
 
 impl Es2024Parser {
     /// Parses an ES2024 script or module from source text.
     pub fn parse(src: &str, source_type: SourceType) -> Result<Program, ParseError> {
-        let mut lexer = Lexer::new(src);
-        let tokens = lexer.tokenize_all()?;
-        let mut parser = Self {
-            tokens,
+        let buf = Lexer::new(src).tokenize_all()?;
+        let mut parser = Parser {
+            buf,
             pos: 0,
             depth: 0,
+            speculative: 0,
+            last_line_idx: 0,
             source_type,
         };
         parser.parse_program()
@@ -1581,7 +2245,19 @@ impl Es2024Parser {
     pub fn parse_module(src: &str) -> Result<Program, ParseError> {
         Self::parse(src, SourceType::Module)
     }
+}
 
+struct Parser<'a> {
+    buf: TokenBuf<'a>,
+    pos: usize,
+    depth: usize,
+    speculative: usize,
+    last_line_idx: usize,
+    source_type: SourceType,
+}
+
+impl<'a> Parser<'a> {
+    #[inline(always)]
     fn enter_depth(&mut self) -> Result<(), ParseError> {
         self.depth += 1;
         if self.depth > MAX_PARSE_DEPTH {
@@ -1595,165 +2271,271 @@ impl Es2024Parser {
         Ok(())
     }
 
+    #[inline(always)]
     fn leave_depth(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
 
-    fn cur(&self) -> &Token {
-        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    #[inline(always)]
+    fn cur(&self) -> Token {
+        self.buf.tokens[self.pos]
     }
 
-    fn peek(&self, offset: usize) -> &Token {
-        let idx = (self.pos + offset).min(self.tokens.len() - 1);
-        &self.tokens[idx]
+    #[inline(always)]
+    fn peek1(&self) -> Token {
+        self.buf.tokens[self.pos + 1]
     }
 
-    fn cur_span(&self) -> Span {
-        self.cur().span
+    #[inline(always)]
+    fn peek2(&self) -> Token {
+        self.buf.tokens[self.pos + 2]
     }
 
-    fn at(&self, kind: &TokenKind) -> bool {
-        &self.cur().kind == kind
+    #[inline]
+    fn span_of(&mut self, tok: Token) -> Span {
+        let start = tok.start as usize;
+        let end = tok.end as usize;
+        let ls = &self.buf.line_starts;
+        let len = ls.len();
+        let mut idx = self.last_line_idx;
+        if !(start >= ls[idx] as usize && (idx + 1 == len || start < ls[idx + 1] as usize)) {
+            if idx + 1 < len
+                && start >= ls[idx + 1] as usize
+                && (idx + 2 == len || start < ls[idx + 2] as usize)
+            {
+                idx += 1;
+            } else {
+                idx = ls
+                    .partition_point(|&s| (s as usize) <= start)
+                    .saturating_sub(1);
+            }
+            self.last_line_idx = idx;
+        }
+        Span {
+            start,
+            end,
+            line: idx + 1,
+            col: (start - ls[idx] as usize) + 1,
+        }
     }
 
+    #[inline]
+    fn cur_span(&mut self) -> Span {
+        let tok = self.cur();
+        self.span_of(tok)
+    }
+
+    #[inline(always)]
+    fn at(&self, kind: TokenTag) -> bool {
+        self.cur().kind == kind
+    }
+
+    #[inline(always)]
     fn at_eof(&self) -> bool {
-        matches!(self.cur().kind, TokenKind::Eof)
+        self.cur().kind == TokenTag::Eof
     }
 
+    #[inline(always)]
+    fn ident_slice(&self, tok: Token) -> &'a str {
+        &self.buf.src[tok.start as usize..tok.end as usize]
+    }
+
+    #[inline(always)]
+    fn private_ident_slice(&self, tok: Token) -> &'a str {
+        &self.buf.src[(tok.start as usize + 1)..tok.end as usize]
+    }
+
+    #[inline(always)]
+    fn take_escaped(&mut self, idx: usize) -> String {
+        if self.speculative == 0 {
+            core::mem::take(&mut self.buf.escaped_strings[idx])
+        } else {
+            self.buf.escaped_strings[idx].clone()
+        }
+    }
+
+    #[inline(always)]
+    fn string_value(&mut self, tok: Token) -> String {
+        if tok.is_escaped() {
+            self.take_escaped(tok.aux as usize)
+        } else {
+            self.buf.src[(tok.start as usize + 1)..(tok.end as usize - 1)].to_string()
+        }
+    }
+
+    #[inline(always)]
+    fn template_value(&mut self, tok: Token) -> String {
+        if tok.is_escaped() {
+            self.take_escaped(tok.aux as usize)
+        } else {
+            let trim_end = match tok.kind {
+                TokenTag::TemplateHead | TokenTag::TemplateMiddle => 2,
+                _ => 1,
+            };
+            self.buf.src[(tok.start as usize + 1)..(tok.end as usize - trim_end)].to_string()
+        }
+    }
+
+    #[inline(always)]
+    fn bigint_value(&mut self, tok: Token) -> BigIntLit {
+        let radix = tok.bigint_radix();
+        let digits = if tok.is_escaped() {
+            self.take_escaped(tok.aux as usize)
+        } else {
+            let prefix_len = if radix == 10 { 0 } else { 2 };
+            self.buf.src[(tok.start as usize + prefix_len)..(tok.end as usize - 1)].to_string()
+        };
+        BigIntLit { digits, radix }
+    }
+
+    #[inline(always)]
+    fn number_value(&self, tok: Token) -> f64 {
+        self.buf.numbers[tok.aux as usize]
+    }
+
+    #[inline(always)]
     fn at_contextual(&self, name: &str) -> bool {
-        matches!(&self.cur().kind, TokenKind::Ident(s) if s == name)
+        let tok = self.cur();
+        tok.kind == TokenTag::Ident && self.ident_slice(tok) == name
     }
 
-    fn advance(&mut self) -> Token {
-        let tok = self.cur().clone();
-        if self.pos + 1 < self.tokens.len() {
+    #[inline(always)]
+    fn bump(&mut self) {
+        if self.pos < self.buf.eof_idx {
             self.pos += 1;
         }
-        tok
     }
 
-    fn eat(&mut self, kind: &TokenKind) -> bool {
-        if self.at(kind) {
-            self.advance();
+    #[inline(always)]
+    fn eat(&mut self, kind: TokenTag) -> bool {
+        if self.cur().kind == kind {
+            self.bump();
             true
         } else {
             false
         }
     }
 
-    fn expect(&mut self, kind: &TokenKind, label: &str) -> Result<Token, ParseError> {
-        if self.at(kind) {
-            Ok(self.advance())
-        } else {
-            let t = self.cur();
-            if matches!(t.kind, TokenKind::Eof) {
-                Err(ParseError::UnexpectedEof {
-                    line: t.span.line,
-                    col: t.span.col,
-                    expected: label.to_string(),
-                })
-            } else {
-                Err(ParseError::UnexpectedToken {
-                    line: t.span.line,
-                    col: t.span.col,
-                    found: format!("{:?}", t.kind),
-                    expected: label.to_string(),
-                })
+    #[cold]
+    fn format_token_debug(&self, tok: Token) -> String {
+        match tok.kind {
+            TokenTag::Ident => format!("Ident({:?})", self.ident_slice(tok)),
+            TokenTag::PrivateIdent => format!("PrivateIdent({:?})", self.private_ident_slice(tok)),
+            TokenTag::Number => format!("Number({:?})", self.number_value(tok)),
+            TokenTag::BigInt => {
+                let radix = tok.bigint_radix();
+                let digits = if tok.is_escaped() {
+                    self.buf.escaped_strings[tok.aux as usize].clone()
+                } else {
+                    let prefix_len = if radix == 10 { 0 } else { 2 };
+                    self.buf.src[(tok.start as usize + prefix_len)..(tok.end as usize - 1)]
+                        .to_string()
+                };
+                format!("BigInt({:?})", BigIntLit { digits, radix })
             }
+            TokenTag::String => {
+                let s = if tok.is_escaped() {
+                    self.buf.escaped_strings[tok.aux as usize].as_str()
+                } else {
+                    &self.buf.src[(tok.start as usize + 1)..(tok.end as usize - 1)]
+                };
+                format!("String({:?})", s)
+            }
+            TokenTag::NoSubTemplate
+            | TokenTag::TemplateHead
+            | TokenTag::TemplateMiddle
+            | TokenTag::TemplateTail => {
+                let s = if tok.is_escaped() {
+                    self.buf.escaped_strings[tok.aux as usize].as_str()
+                } else {
+                    let trim_end = match tok.kind {
+                        TokenTag::TemplateHead | TokenTag::TemplateMiddle => 2,
+                        _ => 1,
+                    };
+                    &self.buf.src[(tok.start as usize + 1)..(tok.end as usize - trim_end)]
+                };
+                format!("{:?}({:?})", tok.kind, s)
+            }
+            other => format!("{:?}", other),
         }
     }
 
+    #[cold]
+    fn unexpected_token(&mut self, tok: Token, expected: &str) -> ParseError {
+        let sp = self.span_of(tok);
+        let found = self.format_token_debug(tok);
+        ParseError::UnexpectedToken {
+            line: sp.line,
+            col: sp.col,
+            found,
+            expected: expected.to_string(),
+        }
+    }
+
+    #[inline]
+    fn expect(&mut self, kind: TokenTag, label: &str) -> Result<Token, ParseError> {
+        let tok = self.cur();
+        if tok.kind == kind {
+            self.bump();
+            Ok(tok)
+        } else if tok.kind == TokenTag::Eof {
+            let sp = self.span_of(tok);
+            Err(ParseError::UnexpectedEof {
+                line: sp.line,
+                col: sp.col,
+                expected: label.to_string(),
+            })
+        } else {
+            Err(self.unexpected_token(tok, label))
+        }
+    }
+
+    #[inline]
     fn expect_ident(&mut self) -> Result<String, ParseError> {
-        match &self.cur().kind {
-            TokenKind::Ident(s) => {
-                let name = s.clone();
-                self.advance();
+        let tok = self.cur();
+        match tok.kind {
+            TokenTag::Ident => {
+                let name = self.ident_slice(tok).to_string();
+                self.bump();
                 Ok(name)
             }
-            TokenKind::KwLet => {
-                self.advance();
+            TokenTag::KwLet => {
+                self.bump();
                 Ok("let".to_string())
             }
-            TokenKind::KwYield => {
-                self.advance();
+            TokenTag::KwYield => {
+                self.bump();
                 Ok("yield".to_string())
             }
-            _ => {
-                let t = self.cur();
-                Err(ParseError::UnexpectedToken {
-                    line: t.span.line,
-                    col: t.span.col,
-                    found: format!("{:?}", t.kind),
-                    expected: "identifier".to_string(),
-                })
-            }
+            _ => Err(self.unexpected_token(tok, "identifier")),
         }
     }
 
+    #[inline]
     fn expect_property_name_str(&mut self) -> Result<String, ParseError> {
-        let tok = self.advance();
-        match tok.kind {
-            TokenKind::Ident(s) => Ok(s),
-            TokenKind::KwBreak => Ok("break".to_string()),
-            TokenKind::KwCase => Ok("case".to_string()),
-            TokenKind::KwCatch => Ok("catch".to_string()),
-            TokenKind::KwClass => Ok("class".to_string()),
-            TokenKind::KwConst => Ok("const".to_string()),
-            TokenKind::KwContinue => Ok("continue".to_string()),
-            TokenKind::KwDebugger => Ok("debugger".to_string()),
-            TokenKind::KwDefault => Ok("default".to_string()),
-            TokenKind::KwDelete => Ok("delete".to_string()),
-            TokenKind::KwDo => Ok("do".to_string()),
-            TokenKind::KwElse => Ok("else".to_string()),
-            TokenKind::KwExport => Ok("export".to_string()),
-            TokenKind::KwExtends => Ok("extends".to_string()),
-            TokenKind::KwFalse => Ok("false".to_string()),
-            TokenKind::KwFinally => Ok("finally".to_string()),
-            TokenKind::KwFor => Ok("for".to_string()),
-            TokenKind::KwFunction => Ok("function".to_string()),
-            TokenKind::KwIf => Ok("if".to_string()),
-            TokenKind::KwImport => Ok("import".to_string()),
-            TokenKind::KwIn => Ok("in".to_string()),
-            TokenKind::KwInstanceOf => Ok("instanceof".to_string()),
-            TokenKind::KwLet => Ok("let".to_string()),
-            TokenKind::KwNew => Ok("new".to_string()),
-            TokenKind::KwNull => Ok("null".to_string()),
-            TokenKind::KwReturn => Ok("return".to_string()),
-            TokenKind::KwSuper => Ok("super".to_string()),
-            TokenKind::KwSwitch => Ok("switch".to_string()),
-            TokenKind::KwThis => Ok("this".to_string()),
-            TokenKind::KwThrow => Ok("throw".to_string()),
-            TokenKind::KwTrue => Ok("true".to_string()),
-            TokenKind::KwTry => Ok("try".to_string()),
-            TokenKind::KwTypeOf => Ok("typeof".to_string()),
-            TokenKind::KwVar => Ok("var".to_string()),
-            TokenKind::KwVoid => Ok("void".to_string()),
-            TokenKind::KwWhile => Ok("while".to_string()),
-            TokenKind::KwWith => Ok("with".to_string()),
-            TokenKind::KwYield => Ok("yield".to_string()),
-            other => Err(ParseError::UnexpectedToken {
-                line: tok.span.line,
-                col: tok.span.col,
-                found: format!("{:?}", other),
-                expected: "property name".to_string(),
-            }),
+        let tok = self.cur();
+        self.bump();
+        if tok.kind == TokenTag::Ident {
+            return Ok(self.ident_slice(tok).to_string());
         }
+        let disc = tok.kind as u8;
+        if disc >= KW_FIRST && disc <= KW_LAST {
+            return Ok(KEYWORD_STRS[(disc - KW_FIRST) as usize].to_string());
+        }
+        Err(self.unexpected_token(tok, "property name"))
     }
 
+    #[inline]
     fn consume_semi(&mut self) -> Result<(), ParseError> {
-        if self.eat(&TokenKind::Semi) {
+        let tok = self.cur();
+        if tok.kind == TokenTag::Semi {
+            self.bump();
             return Ok(());
         }
-        if self.at_eof() || self.at(&TokenKind::RBrace) || self.cur().had_newline_before {
+        if tok.kind == TokenTag::Eof || tok.kind == TokenTag::RBrace || tok.had_newline_before() {
             return Ok(());
         }
-        let t = self.cur();
-        Err(ParseError::UnexpectedToken {
-            line: t.span.line,
-            col: t.span.col,
-            found: format!("{:?}", t.kind),
-            expected: "`;` or newline".to_string(),
-        })
+        Err(self.unexpected_token(tok, "`;` or newline"))
     }
 
     // -----------------------------------------------------------------------
@@ -1761,7 +2543,8 @@ impl Es2024Parser {
     // -----------------------------------------------------------------------
 
     fn parse_program(&mut self) -> Result<Program, ParseError> {
-        let mut body = Vec::new();
+        let cap = (self.buf.eof_idx / 16).clamp(4, 1024);
+        let mut body = Vec::with_capacity(cap);
         while !self.at_eof() {
             body.push(self.parse_stmt()?);
         }
@@ -1782,66 +2565,75 @@ impl Es2024Parser {
     }
 
     fn parse_stmt_inner(&mut self) -> Result<Stmt, ParseError> {
-        match &self.cur().kind {
-            TokenKind::Semi => {
-                self.advance();
+        let tok = self.cur();
+        match tok.kind {
+            TokenTag::Semi => {
+                self.bump();
                 Ok(Stmt::Empty)
             }
-            TokenKind::LBrace => {
+            TokenTag::LBrace => {
                 let stmts = self.parse_block_stmts()?;
                 Ok(Stmt::Block(stmts))
             }
-            TokenKind::KwVar => self.parse_var_stmt(VarKind::Var),
-            TokenKind::KwLet => self.parse_var_stmt(VarKind::Let),
-            TokenKind::KwConst => self.parse_var_stmt(VarKind::Const),
-            TokenKind::KwIf => self.parse_if_stmt(),
-            TokenKind::KwWhile => self.parse_while_stmt(),
-            TokenKind::KwDo => self.parse_do_while_stmt(),
-            TokenKind::KwFor => self.parse_for_stmt(),
-            TokenKind::KwSwitch => self.parse_switch_stmt(),
-            TokenKind::KwReturn => self.parse_return_stmt(),
-            TokenKind::KwBreak => self.parse_break_stmt(),
-            TokenKind::KwContinue => self.parse_continue_stmt(),
-            TokenKind::KwThrow => self.parse_throw_stmt(),
-            TokenKind::KwTry => self.parse_try_stmt(),
-            TokenKind::KwFunction => {
+            TokenTag::KwVar => self.parse_var_stmt(VarKind::Var),
+            TokenTag::KwLet => self.parse_var_stmt(VarKind::Let),
+            TokenTag::KwConst => self.parse_var_stmt(VarKind::Const),
+            TokenTag::KwIf => self.parse_if_stmt(),
+            TokenTag::KwWhile => self.parse_while_stmt(),
+            TokenTag::KwDo => self.parse_do_while_stmt(),
+            TokenTag::KwFor => self.parse_for_stmt(),
+            TokenTag::KwSwitch => self.parse_switch_stmt(),
+            TokenTag::KwReturn => self.parse_return_stmt(),
+            TokenTag::KwBreak => self.parse_break_stmt(),
+            TokenTag::KwContinue => self.parse_continue_stmt(),
+            TokenTag::KwThrow => self.parse_throw_stmt(),
+            TokenTag::KwTry => self.parse_try_stmt(),
+            TokenTag::KwFunction => {
                 let f = self.parse_func_decl(false)?;
                 Ok(Stmt::FuncDecl(f))
             }
-            TokenKind::KwClass => {
+            TokenTag::KwClass => {
                 let c = self.parse_class(true)?;
                 Ok(Stmt::ClassDecl(c))
             }
-            TokenKind::KwImport if !matches!(self.peek(1).kind, TokenKind::LParen | TokenKind::Dot) => {
+            TokenTag::KwImport
+                if !matches!(self.peek1().kind, TokenTag::LParen | TokenTag::Dot) =>
+            {
                 let imp = self.parse_import_decl()?;
                 Ok(Stmt::Import(imp))
             }
-            TokenKind::KwExport => {
+            TokenTag::KwExport => {
                 let exp = self.parse_export_decl()?;
                 Ok(Stmt::Export(exp))
             }
-            TokenKind::KwDebugger => {
-                self.advance();
+            TokenTag::KwDebugger => {
+                self.bump();
                 self.consume_semi()?;
                 Ok(Stmt::Debugger)
             }
-            TokenKind::Ident(s)
-                if s == "async"
-                    && matches!(self.peek(1).kind, TokenKind::KwFunction)
-                    && !self.peek(1).had_newline_before =>
-            {
-                self.advance(); // consume `async`
-                let f = self.parse_func_decl(true)?;
-                Ok(Stmt::FuncDecl(f))
-            }
-            TokenKind::Ident(_) if matches!(self.peek(1).kind, TokenKind::Colon) => {
-                let label = self.expect_ident()?;
-                self.advance(); // `:`
-                let body = self.parse_stmt()?;
-                Ok(Stmt::Labeled {
-                    label,
-                    body: Box::new(body),
-                })
+            TokenTag::Ident => {
+                let next = self.peek1();
+                if next.kind == TokenTag::KwFunction
+                    && !next.had_newline_before()
+                    && self.ident_slice(tok) == "async"
+                {
+                    self.bump(); // consume `async`
+                    let f = self.parse_func_decl(true)?;
+                    return Ok(Stmt::FuncDecl(f));
+                }
+                if next.kind == TokenTag::Colon {
+                    let label = self.ident_slice(tok).to_string();
+                    self.bump(); // ident
+                    self.bump(); // `:`
+                    let body = self.parse_stmt()?;
+                    return Ok(Stmt::Labeled {
+                        label,
+                        body: Box::new(body),
+                    });
+                }
+                let expr = self.parse_expr()?;
+                self.consume_semi()?;
+                Ok(Stmt::Expr(expr))
             }
             _ => {
                 let expr = self.parse_expr()?;
@@ -1854,12 +2646,15 @@ impl Es2024Parser {
     fn parse_block_stmts(&mut self) -> Result<Vec<Stmt>, ParseError> {
         self.enter_depth()?;
         let res = (|| {
-            self.expect(&TokenKind::LBrace, "`{`")?;
-            let mut stmts = Vec::new();
-            while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+            self.expect(TokenTag::LBrace, "`{`")?;
+            if self.eat(TokenTag::RBrace) {
+                return Ok(Vec::new());
+            }
+            let mut stmts = Vec::with_capacity(4);
+            while !self.at(TokenTag::RBrace) && !self.at_eof() {
                 stmts.push(self.parse_stmt()?);
             }
-            self.expect(&TokenKind::RBrace, "`}`")?;
+            self.expect(TokenTag::RBrace, "`}`")?;
             Ok(stmts)
         })();
         self.leave_depth();
@@ -1868,24 +2663,24 @@ impl Es2024Parser {
 
     fn parse_var_stmt(&mut self, kind: VarKind) -> Result<Stmt, ParseError> {
         let span = self.cur_span();
-        self.advance(); // var / let / const
+        self.bump(); // var / let / const
         let decls = self.parse_var_declarators(true)?;
         self.consume_semi()?;
         Ok(Stmt::VarDecl { kind, decls, span })
     }
 
     fn parse_var_declarators(&mut self, allow_in: bool) -> Result<Vec<VarDeclarator>, ParseError> {
-        let mut decls = Vec::new();
+        let mut decls = Vec::with_capacity(1);
         loop {
             let span = self.cur_span();
             let id = self.parse_pattern()?;
-            let init = if self.eat(&TokenKind::Eq) {
+            let init = if self.eat(TokenTag::Eq) {
                 Some(self.parse_assignment_expr(allow_in)?)
             } else {
                 None
             };
             decls.push(VarDeclarator { id, init, span });
-            if !self.eat(&TokenKind::Comma) {
+            if !self.eat(TokenTag::Comma) {
                 break;
             }
         }
@@ -1893,12 +2688,12 @@ impl Es2024Parser {
     }
 
     fn parse_if_stmt(&mut self) -> Result<Stmt, ParseError> {
-        self.advance(); // `if`
-        self.expect(&TokenKind::LParen, "`(`")?;
+        self.bump(); // `if`
+        self.expect(TokenTag::LParen, "`(`")?;
         let test = self.parse_expr()?;
-        self.expect(&TokenKind::RParen, "`)`")?;
+        self.expect(TokenTag::RParen, "`)`")?;
         let consequent = Box::new(self.parse_stmt()?);
-        let alternate = if self.eat(&TokenKind::KwElse) {
+        let alternate = if self.eat(TokenTag::KwElse) {
             Some(Box::new(self.parse_stmt()?))
         } else {
             None
@@ -1911,34 +2706,34 @@ impl Es2024Parser {
     }
 
     fn parse_while_stmt(&mut self) -> Result<Stmt, ParseError> {
-        self.advance(); // `while`
-        self.expect(&TokenKind::LParen, "`(`")?;
+        self.bump(); // `while`
+        self.expect(TokenTag::LParen, "`(`")?;
         let test = self.parse_expr()?;
-        self.expect(&TokenKind::RParen, "`)`")?;
+        self.expect(TokenTag::RParen, "`)`")?;
         let body = Box::new(self.parse_stmt()?);
         Ok(Stmt::While { test, body })
     }
 
     fn parse_do_while_stmt(&mut self) -> Result<Stmt, ParseError> {
-        self.advance(); // `do`
+        self.bump(); // `do`
         let body = Box::new(self.parse_stmt()?);
-        self.expect(&TokenKind::KwWhile, "`while`")?;
-        self.expect(&TokenKind::LParen, "`(`")?;
+        self.expect(TokenTag::KwWhile, "`while`")?;
+        self.expect(TokenTag::LParen, "`(`")?;
         let test = self.parse_expr()?;
-        self.expect(&TokenKind::RParen, "`)`")?;
-        let _ = self.eat(&TokenKind::Semi);
+        self.expect(TokenTag::RParen, "`)`")?;
+        let _ = self.eat(TokenTag::Semi);
         Ok(Stmt::DoWhile { body, test })
     }
 
     fn parse_for_stmt(&mut self) -> Result<Stmt, ParseError> {
-        self.advance(); // `for`
+        self.bump(); // `for`
         let is_await = if self.at_contextual("await") {
-            self.advance();
+            self.bump();
             true
         } else {
             false
         };
-        self.expect(&TokenKind::LParen, "`(`")?;
+        self.expect(TokenTag::LParen, "`(`")?;
 
         if is_await {
             let left = self.parse_for_each_left()?;
@@ -1950,9 +2745,9 @@ impl Es2024Parser {
                     message: "`for await` requires `of`".to_string(),
                 });
             }
-            self.advance(); // `of`
+            self.bump(); // `of`
             let right = self.parse_assignment_expr(true)?;
-            self.expect(&TokenKind::RParen, "`)`")?;
+            self.expect(TokenTag::RParen, "`)`")?;
             let body = Box::new(self.parse_stmt()?);
             return Ok(Stmt::ForOf {
                 is_await: true,
@@ -1963,57 +2758,77 @@ impl Es2024Parser {
         }
 
         // Empty init: `for (; ...)`
-        if self.eat(&TokenKind::Semi) {
+        if self.eat(TokenTag::Semi) {
             return self.finish_classic_for(None);
         }
 
-        // `for (var/let/const ...)`
+        // `for (var/let/const ...)` — single-pass pattern parse, zero backtrack/re-parse!
         if matches!(
             self.cur().kind,
-            TokenKind::KwVar | TokenKind::KwLet | TokenKind::KwConst
+            TokenTag::KwVar | TokenTag::KwLet | TokenTag::KwConst
         ) {
-            let kind = match self.advance().kind {
-                TokenKind::KwVar => VarKind::Var,
-                TokenKind::KwLet => VarKind::Let,
+            let kind = match self.cur().kind {
+                TokenTag::KwVar => VarKind::Var,
+                TokenTag::KwLet => VarKind::Let,
                 _ => VarKind::Const,
             };
-            let saved = self.pos;
-            if let Ok(pat) = self.parse_pattern() {
-                if self.eat(&TokenKind::KwIn) {
-                    let right = self.parse_expr()?;
-                    self.expect(&TokenKind::RParen, "`)`")?;
-                    let body = Box::new(self.parse_stmt()?);
-                    return Ok(Stmt::ForIn {
-                        left: ForEachLeft::VarDecl { kind, id: pat },
-                        right,
-                        body,
-                    });
-                }
-                if self.at_contextual("of") {
-                    self.advance();
-                    let right = self.parse_assignment_expr(true)?;
-                    self.expect(&TokenKind::RParen, "`)`")?;
-                    let body = Box::new(self.parse_stmt()?);
-                    return Ok(Stmt::ForOf {
-                        is_await: false,
-                        left: ForEachLeft::VarDecl { kind, id: pat },
-                        right,
-                        body,
-                    });
-                }
+            self.bump();
+            let first_span = self.cur_span();
+            let pat = self.parse_pattern()?;
+            if self.eat(TokenTag::KwIn) {
+                let right = self.parse_expr()?;
+                self.expect(TokenTag::RParen, "`)`")?;
+                let body = Box::new(self.parse_stmt()?);
+                return Ok(Stmt::ForIn {
+                    left: ForEachLeft::VarDecl { kind, id: pat },
+                    right,
+                    body,
+                });
             }
-            self.pos = saved;
-            let decls = self.parse_var_declarators(false)?;
-            self.expect(&TokenKind::Semi, "`;`")?;
+            if self.at_contextual("of") {
+                self.bump();
+                let right = self.parse_assignment_expr(true)?;
+                self.expect(TokenTag::RParen, "`)`")?;
+                let body = Box::new(self.parse_stmt()?);
+                return Ok(Stmt::ForOf {
+                    is_await: false,
+                    left: ForEachLeft::VarDecl { kind, id: pat },
+                    right,
+                    body,
+                });
+            }
+            let first_init = if self.eat(TokenTag::Eq) {
+                Some(self.parse_assignment_expr(false)?)
+            } else {
+                None
+            };
+            let mut decls = Vec::with_capacity(1);
+            decls.push(VarDeclarator {
+                id: pat,
+                init: first_init,
+                span: first_span,
+            });
+            while self.eat(TokenTag::Comma) {
+                let span = self.cur_span();
+                let id = self.parse_pattern()?;
+                let init = if self.eat(TokenTag::Eq) {
+                    Some(self.parse_assignment_expr(false)?)
+                } else {
+                    None
+                };
+                decls.push(VarDeclarator { id, init, span });
+            }
+            self.expect(TokenTag::Semi, "`;`")?;
             return self.finish_classic_for(Some(ForInit::VarDecl { kind, decls }));
         }
 
         // Expression or destructuring target
         let expr = self.parse_expr_no_in()?;
-        if self.eat(&TokenKind::KwIn) {
-            let pat = expr_to_pattern(expr, self.cur_span())?;
+        if self.eat(TokenTag::KwIn) {
+            let sp = self.cur_span();
+            let pat = expr_to_pattern(expr, sp)?;
             let right = self.parse_expr()?;
-            self.expect(&TokenKind::RParen, "`)`")?;
+            self.expect(TokenTag::RParen, "`)`")?;
             let body = Box::new(self.parse_stmt()?);
             return Ok(Stmt::ForIn {
                 left: ForEachLeft::Pattern(pat),
@@ -2022,10 +2837,11 @@ impl Es2024Parser {
             });
         }
         if self.at_contextual("of") {
-            self.advance();
-            let pat = expr_to_pattern(expr, self.cur_span())?;
+            self.bump();
+            let sp = self.cur_span();
+            let pat = expr_to_pattern(expr, sp)?;
             let right = self.parse_assignment_expr(true)?;
-            self.expect(&TokenKind::RParen, "`)`")?;
+            self.expect(TokenTag::RParen, "`)`")?;
             let body = Box::new(self.parse_stmt()?);
             return Ok(Stmt::ForOf {
                 is_await: false,
@@ -2034,20 +2850,21 @@ impl Es2024Parser {
                 body,
             });
         }
-        self.expect(&TokenKind::Semi, "`;`")?;
+        self.expect(TokenTag::Semi, "`;`")?;
         self.finish_classic_for(Some(ForInit::Expr(expr)))
     }
 
     fn parse_for_each_left(&mut self) -> Result<ForEachLeft, ParseError> {
         if matches!(
             self.cur().kind,
-            TokenKind::KwVar | TokenKind::KwLet | TokenKind::KwConst
+            TokenTag::KwVar | TokenTag::KwLet | TokenTag::KwConst
         ) {
-            let kind = match self.advance().kind {
-                TokenKind::KwVar => VarKind::Var,
-                TokenKind::KwLet => VarKind::Let,
+            let kind = match self.cur().kind {
+                TokenTag::KwVar => VarKind::Var,
+                TokenTag::KwLet => VarKind::Let,
                 _ => VarKind::Const,
             };
+            self.bump();
             let id = self.parse_pattern()?;
             Ok(ForEachLeft::VarDecl { kind, id })
         } else {
@@ -2057,18 +2874,18 @@ impl Es2024Parser {
     }
 
     fn finish_classic_for(&mut self, init: Option<ForInit>) -> Result<Stmt, ParseError> {
-        let test = if !self.at(&TokenKind::Semi) {
+        let test = if !self.at(TokenTag::Semi) {
             Some(self.parse_expr()?)
         } else {
             None
         };
-        self.expect(&TokenKind::Semi, "`;`")?;
-        let update = if !self.at(&TokenKind::RParen) {
+        self.expect(TokenTag::Semi, "`;`")?;
+        let update = if !self.at(TokenTag::RParen) {
             Some(self.parse_expr()?)
         } else {
             None
         };
-        self.expect(&TokenKind::RParen, "`)`")?;
+        self.expect(TokenTag::RParen, "`)`")?;
         let body = Box::new(self.parse_stmt()?);
         Ok(Stmt::For {
             init,
@@ -2079,32 +2896,32 @@ impl Es2024Parser {
     }
 
     fn parse_switch_stmt(&mut self) -> Result<Stmt, ParseError> {
-        self.advance(); // `switch`
-        self.expect(&TokenKind::LParen, "`(`")?;
+        self.bump(); // `switch`
+        self.expect(TokenTag::LParen, "`(`")?;
         let discriminant = self.parse_expr()?;
-        self.expect(&TokenKind::RParen, "`)`")?;
-        self.expect(&TokenKind::LBrace, "`{`")?;
-        let mut cases = Vec::new();
-        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-            let test = if self.eat(&TokenKind::KwCase) {
+        self.expect(TokenTag::RParen, "`)`")?;
+        self.expect(TokenTag::LBrace, "`{`")?;
+        let mut cases = Vec::with_capacity(4);
+        while !self.at(TokenTag::RBrace) && !self.at_eof() {
+            let test = if self.eat(TokenTag::KwCase) {
                 let e = self.parse_expr()?;
-                self.expect(&TokenKind::Colon, "`:`")?;
+                self.expect(TokenTag::Colon, "`:`")?;
                 Some(e)
             } else {
-                self.expect(&TokenKind::KwDefault, "`case` or `default`")?;
-                self.expect(&TokenKind::Colon, "`:`")?;
+                self.expect(TokenTag::KwDefault, "`case` or `default`")?;
+                self.expect(TokenTag::Colon, "`:`")?;
                 None
             };
             let mut consequent = Vec::new();
             while !matches!(
                 self.cur().kind,
-                TokenKind::KwCase | TokenKind::KwDefault | TokenKind::RBrace | TokenKind::Eof
+                TokenTag::KwCase | TokenTag::KwDefault | TokenTag::RBrace | TokenTag::Eof
             ) {
                 consequent.push(self.parse_stmt()?);
             }
             cases.push(SwitchCase { test, consequent });
         }
-        self.expect(&TokenKind::RBrace, "`}`")?;
+        self.expect(TokenTag::RBrace, "`}`")?;
         Ok(Stmt::Switch {
             discriminant,
             cases,
@@ -2112,13 +2929,16 @@ impl Es2024Parser {
     }
 
     fn parse_return_stmt(&mut self) -> Result<Stmt, ParseError> {
-        self.advance(); // `return`
-        if self.at(&TokenKind::Semi)
-            || self.at(&TokenKind::RBrace)
-            || self.at_eof()
-            || self.cur().had_newline_before
+        self.bump(); // `return`
+        let tok = self.cur();
+        if tok.kind == TokenTag::Semi
+            || tok.kind == TokenTag::RBrace
+            || tok.kind == TokenTag::Eof
+            || tok.had_newline_before()
         {
-            let _ = self.eat(&TokenKind::Semi);
+            if tok.kind == TokenTag::Semi {
+                self.bump();
+            }
             return Ok(Stmt::Return(None));
         }
         let expr = self.parse_expr()?;
@@ -2127,11 +2947,12 @@ impl Es2024Parser {
     }
 
     fn parse_break_stmt(&mut self) -> Result<Stmt, ParseError> {
-        self.advance(); // `break`
-        let label = if !self.cur().had_newline_before
-            && matches!(self.cur().kind, TokenKind::Ident(_))
-        {
-            Some(self.expect_ident()?)
+        self.bump(); // `break`
+        let tok = self.cur();
+        let label = if !tok.had_newline_before() && tok.kind == TokenTag::Ident {
+            let name = self.ident_slice(tok).to_string();
+            self.bump();
+            Some(name)
         } else {
             None
         };
@@ -2140,11 +2961,12 @@ impl Es2024Parser {
     }
 
     fn parse_continue_stmt(&mut self) -> Result<Stmt, ParseError> {
-        self.advance(); // `continue`
-        let label = if !self.cur().had_newline_before
-            && matches!(self.cur().kind, TokenKind::Ident(_))
-        {
-            Some(self.expect_ident()?)
+        self.bump(); // `continue`
+        let tok = self.cur();
+        let label = if !tok.had_newline_before() && tok.kind == TokenTag::Ident {
+            let name = self.ident_slice(tok).to_string();
+            self.bump();
+            Some(name)
         } else {
             None
         };
@@ -2153,8 +2975,8 @@ impl Es2024Parser {
     }
 
     fn parse_throw_stmt(&mut self) -> Result<Stmt, ParseError> {
-        self.advance(); // `throw`
-        if self.cur().had_newline_before {
+        self.bump(); // `throw`
+        if self.cur().had_newline_before() {
             let sp = self.cur_span();
             return Err(ParseError::InvalidSyntax {
                 line: sp.line,
@@ -2168,14 +2990,14 @@ impl Es2024Parser {
     }
 
     fn parse_try_stmt(&mut self) -> Result<Stmt, ParseError> {
-        self.advance(); // `try`
+        self.bump(); // `try`
         let block = self.parse_block_stmts()?;
-        let handler = if self.at(&TokenKind::KwCatch) {
+        let handler = if self.at(TokenTag::KwCatch) {
             let span = self.cur_span();
-            self.advance(); // `catch`
-            let param = if self.eat(&TokenKind::LParen) {
+            self.bump(); // `catch`
+            let param = if self.eat(TokenTag::LParen) {
                 let p = self.parse_pattern()?;
-                self.expect(&TokenKind::RParen, "`)`")?;
+                self.expect(TokenTag::RParen, "`)`")?;
                 Some(p)
             } else {
                 None
@@ -2185,7 +3007,7 @@ impl Es2024Parser {
         } else {
             None
         };
-        let finalizer = if self.eat(&TokenKind::KwFinally) {
+        let finalizer = if self.eat(TokenTag::KwFinally) {
             Some(self.parse_block_stmts()?)
         } else {
             None
@@ -2211,8 +3033,8 @@ impl Es2024Parser {
 
     fn parse_func_decl(&mut self, is_async: bool) -> Result<FuncDecl, ParseError> {
         let span = self.cur_span();
-        self.expect(&TokenKind::KwFunction, "`function`")?;
-        let is_generator = self.eat(&TokenKind::Star);
+        self.expect(TokenTag::KwFunction, "`function`")?;
+        let is_generator = self.eat(TokenTag::Star);
         let name = self.expect_ident()?;
         let params = self.parse_param_list()?;
         let body = self.parse_block_stmts()?;
@@ -2227,13 +3049,16 @@ impl Es2024Parser {
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<Param>, ParseError> {
-        self.expect(&TokenKind::LParen, "`(`")?;
-        let mut params = Vec::new();
-        while !self.at(&TokenKind::RParen) && !self.at_eof() {
+        self.expect(TokenTag::LParen, "`(`")?;
+        if self.eat(TokenTag::RParen) {
+            return Ok(Vec::new());
+        }
+        let mut params = Vec::with_capacity(2);
+        while !self.at(TokenTag::RParen) && !self.at_eof() {
             let span = self.cur_span();
-            let is_rest = self.eat(&TokenKind::Ellipsis);
+            let is_rest = self.eat(TokenTag::Ellipsis);
             let pattern = self.parse_pattern()?;
-            let default = if !is_rest && self.eat(&TokenKind::Eq) {
+            let default = if !is_rest && self.eat(TokenTag::Eq) {
                 Some(self.parse_assignment_expr(true)?)
             } else {
                 None
@@ -2245,7 +3070,7 @@ impl Es2024Parser {
                 span,
             });
             if is_rest {
-                if self.at(&TokenKind::Comma) {
+                if self.at(TokenTag::Comma) {
                     let sp = self.cur_span();
                     return Err(ParseError::InvalidSyntax {
                         line: sp.line,
@@ -2255,11 +3080,11 @@ impl Es2024Parser {
                 }
                 break;
             }
-            if !self.eat(&TokenKind::Comma) {
+            if !self.eat(TokenTag::Comma) {
                 break;
             }
         }
-        self.expect(&TokenKind::RParen, "`)`")?;
+        self.expect(TokenTag::RParen, "`)`")?;
         Ok(params)
     }
 
@@ -2267,8 +3092,8 @@ impl Es2024Parser {
         self.enter_depth()?;
         let res = (|| {
             let span = self.cur_span();
-            self.expect(&TokenKind::KwClass, "`class`")?;
-            let name = if matches!(self.cur().kind, TokenKind::Ident(_)) {
+            self.expect(TokenTag::KwClass, "`class`")?;
+            let name = if self.at(TokenTag::Ident) {
                 Some(self.expect_ident()?)
             } else if require_name {
                 return Err(ParseError::InvalidSyntax {
@@ -2279,20 +3104,20 @@ impl Es2024Parser {
             } else {
                 None
             };
-            let super_class = if self.eat(&TokenKind::KwExtends) {
+            let super_class = if self.eat(TokenTag::KwExtends) {
                 Some(Box::new(self.parse_lhs_expr()?))
             } else {
                 None
             };
-            self.expect(&TokenKind::LBrace, "`{`")?;
-            let mut members = Vec::new();
-            while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-                if self.eat(&TokenKind::Semi) {
+            self.expect(TokenTag::LBrace, "`{`")?;
+            let mut members = Vec::with_capacity(4);
+            while !self.at(TokenTag::RBrace) && !self.at_eof() {
+                if self.eat(TokenTag::Semi) {
                     continue;
                 }
                 members.push(self.parse_class_member()?);
             }
-            self.expect(&TokenKind::RBrace, "`}`")?;
+            self.expect(TokenTag::RBrace, "`}`")?;
             Ok(ClassDecl {
                 name,
                 super_class,
@@ -2308,50 +3133,50 @@ impl Es2024Parser {
         let span = self.cur_span();
 
         // `static { ... }` initialization block
-        if self.at_contextual("static") && matches!(self.peek(1).kind, TokenKind::LBrace) {
-            self.advance();
+        if self.at_contextual("static") && self.peek1().kind == TokenTag::LBrace {
+            self.bump();
             let stmts = self.parse_block_stmts()?;
             return Ok(ClassMember::StaticBlock(stmts));
         }
 
         let is_static = if self.at_contextual("static")
             && !matches!(
-                self.peek(1).kind,
-                TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
+                self.peek1().kind,
+                TokenTag::LParen | TokenTag::Eq | TokenTag::Semi | TokenTag::RBrace
             ) {
-            self.advance();
+            self.bump();
             true
         } else {
             false
         };
 
-        // Check `async`, `get`, `set`, `*`
         let mut is_async = false;
         let mut is_generator = false;
         let mut kind = MethodKind::Method;
 
         if self.at_contextual("async")
-            && !self.peek(1).had_newline_before
+            && !self.peek1().had_newline_before()
             && !matches!(
-                self.peek(1).kind,
-                TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
+                self.peek1().kind,
+                TokenTag::LParen | TokenTag::Eq | TokenTag::Semi | TokenTag::RBrace
             )
         {
-            self.advance();
+            self.bump();
             is_async = true;
         }
 
-        if self.eat(&TokenKind::Star) {
+        if self.eat(TokenTag::Star) {
             is_generator = true;
         } else if !is_async
             && (self.at_contextual("get") || self.at_contextual("set"))
             && !matches!(
-                self.peek(1).kind,
-                TokenKind::LParen | TokenKind::Eq | TokenKind::Semi | TokenKind::RBrace
+                self.peek1().kind,
+                TokenTag::LParen | TokenTag::Eq | TokenTag::Semi | TokenTag::RBrace
             )
         {
-            let kw = self.expect_ident()?;
-            kind = if kw == "get" {
+            let is_get = self.ident_slice(self.cur()) == "get";
+            self.bump();
+            kind = if is_get {
                 MethodKind::Get
             } else {
                 MethodKind::Set
@@ -2360,7 +3185,7 @@ impl Es2024Parser {
 
         let key = self.parse_property_key()?;
 
-        if self.at(&TokenKind::LParen) {
+        if self.at(TokenTag::LParen) {
             if !is_static
                 && !is_async
                 && !is_generator
@@ -2389,7 +3214,7 @@ impl Es2024Parser {
                     message: "expected `(` for class method".to_string(),
                 });
             }
-            let init = if self.eat(&TokenKind::Eq) {
+            let init = if self.eat(TokenTag::Eq) {
                 Some(self.parse_assignment_expr(true)?)
             } else {
                 None
@@ -2405,26 +3230,27 @@ impl Es2024Parser {
     }
 
     fn parse_property_key(&mut self) -> Result<PropertyKey, ParseError> {
-        match &self.cur().kind {
-            TokenKind::LBracket => {
-                self.advance();
+        let tok = self.cur();
+        match tok.kind {
+            TokenTag::LBracket => {
+                self.bump();
                 let expr = self.parse_assignment_expr(true)?;
-                self.expect(&TokenKind::RBracket, "`]`")?;
+                self.expect(TokenTag::RBracket, "`]`")?;
                 Ok(PropertyKey::Computed(Box::new(expr)))
             }
-            TokenKind::PrivateIdent(name) => {
-                let n = name.clone();
-                self.advance();
+            TokenTag::PrivateIdent => {
+                let n = self.private_ident_slice(tok).to_string();
+                self.bump();
                 Ok(PropertyKey::Private(n))
             }
-            TokenKind::String(s) => {
-                let v = s.clone();
-                self.advance();
+            TokenTag::String => {
+                let v = self.string_value(tok);
+                self.bump();
                 Ok(PropertyKey::String(v))
             }
-            TokenKind::Number(n) => {
-                let v = *n;
-                self.advance();
+            TokenTag::Number => {
+                let v = self.number_value(tok);
+                self.bump();
                 Ok(PropertyKey::Number(v))
             }
             _ => {
@@ -2440,12 +3266,12 @@ impl Es2024Parser {
 
     fn parse_import_decl(&mut self) -> Result<ImportDecl, ParseError> {
         let span = self.cur_span();
-        self.expect(&TokenKind::KwImport, "`import`")?;
+        self.expect(TokenTag::KwImport, "`import`")?;
 
-        // Side-effect import: `import "mod";`
-        if let TokenKind::String(src) = &self.cur().kind {
-            let source = src.clone();
-            self.advance();
+        let tok = self.cur();
+        if tok.kind == TokenTag::String {
+            let source = self.string_value(tok);
+            self.bump();
             self.consume_semi()?;
             return Ok(ImportDecl {
                 specifiers: Vec::new(),
@@ -2454,11 +3280,11 @@ impl Es2024Parser {
             });
         }
 
-        let mut specifiers = Vec::new();
-        if matches!(self.cur().kind, TokenKind::Ident(_)) {
+        let mut specifiers = Vec::with_capacity(2);
+        if self.at(TokenTag::Ident) {
             let local = self.expect_ident()?;
             specifiers.push(ImportSpecifier::Default(local));
-            if self.eat(&TokenKind::Comma) {
+            if self.eat(TokenTag::Comma) {
                 self.parse_import_clause_tail(&mut specifiers)?;
             }
         } else {
@@ -2479,25 +3305,25 @@ impl Es2024Parser {
         &mut self,
         specifiers: &mut Vec<ImportSpecifier>,
     ) -> Result<(), ParseError> {
-        if self.eat(&TokenKind::Star) {
+        if self.eat(TokenTag::Star) {
             self.expect_contextual("as")?;
             let local = self.expect_ident()?;
             specifiers.push(ImportSpecifier::Namespace(local));
-        } else if self.eat(&TokenKind::LBrace) {
-            while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+        } else if self.eat(TokenTag::LBrace) {
+            while !self.at(TokenTag::RBrace) && !self.at_eof() {
                 let imported = self.expect_property_name_str()?;
                 let local = if self.at_contextual("as") {
-                    self.advance();
+                    self.bump();
                     self.expect_ident()?
                 } else {
                     imported.clone()
                 };
                 specifiers.push(ImportSpecifier::Named { imported, local });
-                if !self.eat(&TokenKind::Comma) {
+                if !self.eat(TokenTag::Comma) {
                     break;
                 }
             }
-            self.expect(&TokenKind::RBrace, "`}`")?;
+            self.expect(TokenTag::RBrace, "`}`")?;
         } else {
             let sp = self.cur_span();
             return Err(ParseError::InvalidSyntax {
@@ -2510,22 +3336,22 @@ impl Es2024Parser {
     }
 
     fn parse_export_decl(&mut self) -> Result<ExportDecl, ParseError> {
-        self.expect(&TokenKind::KwExport, "`export`")?;
+        self.expect(TokenTag::KwExport, "`export`")?;
 
-        if self.eat(&TokenKind::KwDefault) {
-            if self.at(&TokenKind::KwFunction) {
+        if self.eat(TokenTag::KwDefault) {
+            if self.at(TokenTag::KwFunction) {
                 let f = self.parse_func_decl_opt_name(false)?;
                 return Ok(ExportDecl::DefaultFunc(f));
             }
             if self.at_contextual("async")
-                && matches!(self.peek(1).kind, TokenKind::KwFunction)
-                && !self.peek(1).had_newline_before
+                && self.peek1().kind == TokenTag::KwFunction
+                && !self.peek1().had_newline_before()
             {
-                self.advance();
+                self.bump();
                 let f = self.parse_func_decl_opt_name(true)?;
                 return Ok(ExportDecl::DefaultFunc(f));
             }
-            if self.at(&TokenKind::KwClass) {
+            if self.at(TokenTag::KwClass) {
                 let c = self.parse_class(false)?;
                 return Ok(ExportDecl::DefaultClass(c));
             }
@@ -2534,9 +3360,9 @@ impl Es2024Parser {
             return Ok(ExportDecl::DefaultExpr(expr));
         }
 
-        if self.eat(&TokenKind::Star) {
+        if self.eat(TokenTag::Star) {
             let exported = if self.at_contextual("as") {
-                self.advance();
+                self.bump();
                 Some(self.expect_property_name_str()?)
             } else {
                 None
@@ -2547,24 +3373,24 @@ impl Es2024Parser {
             return Ok(ExportDecl::All { exported, source });
         }
 
-        if self.eat(&TokenKind::LBrace) {
-            let mut specifiers = Vec::new();
-            while !self.at(&TokenKind::RBrace) && !self.at_eof() {
+        if self.eat(TokenTag::LBrace) {
+            let mut specifiers = Vec::with_capacity(2);
+            while !self.at(TokenTag::RBrace) && !self.at_eof() {
                 let local = self.expect_property_name_str()?;
                 let exported = if self.at_contextual("as") {
-                    self.advance();
+                    self.bump();
                     self.expect_property_name_str()?
                 } else {
                     local.clone()
                 };
                 specifiers.push(ExportSpecifier { local, exported });
-                if !self.eat(&TokenKind::Comma) {
+                if !self.eat(TokenTag::Comma) {
                     break;
                 }
             }
-            self.expect(&TokenKind::RBrace, "`}`")?;
+            self.expect(TokenTag::RBrace, "`}`")?;
             let source = if self.at_contextual("from") {
-                self.advance();
+                self.bump();
                 Some(self.expect_string()?)
             } else {
                 None
@@ -2579,9 +3405,9 @@ impl Es2024Parser {
 
     fn parse_func_decl_opt_name(&mut self, is_async: bool) -> Result<FuncDecl, ParseError> {
         let span = self.cur_span();
-        self.expect(&TokenKind::KwFunction, "`function`")?;
-        let is_generator = self.eat(&TokenKind::Star);
-        let name = if matches!(self.cur().kind, TokenKind::Ident(_)) {
+        self.expect(TokenTag::KwFunction, "`function`")?;
+        let is_generator = self.eat(TokenTag::Star);
+        let name = if self.at(TokenTag::Ident) {
             self.expect_ident()?
         } else {
             "default".to_string()
@@ -2600,32 +3426,29 @@ impl Es2024Parser {
 
     fn expect_contextual(&mut self, word: &str) -> Result<(), ParseError> {
         if self.at_contextual(word) {
-            self.advance();
+            self.bump();
             Ok(())
         } else {
-            let t = self.cur();
+            let tok = self.cur();
+            let sp = self.span_of(tok);
+            let found = self.format_token_debug(tok);
             Err(ParseError::UnexpectedToken {
-                line: t.span.line,
-                col: t.span.col,
-                found: format!("{:?}", t.kind),
+                line: sp.line,
+                col: sp.col,
+                found,
                 expected: format!("`{}`", word),
             })
         }
     }
 
     fn expect_string(&mut self) -> Result<String, ParseError> {
-        if let TokenKind::String(s) = &self.cur().kind {
-            let v = s.clone();
-            self.advance();
+        let tok = self.cur();
+        if tok.kind == TokenTag::String {
+            let v = self.string_value(tok);
+            self.bump();
             Ok(v)
         } else {
-            let t = self.cur();
-            Err(ParseError::UnexpectedToken {
-                line: t.span.line,
-                col: t.span.col,
-                found: format!("{:?}", t.kind),
-                expected: "string literal".to_string(),
-            })
+            Err(self.unexpected_token(tok, "string literal"))
         }
     }
 
@@ -2635,31 +3458,28 @@ impl Es2024Parser {
 
     fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
         self.enter_depth()?;
-        let res = match &self.cur().kind {
-            TokenKind::LBracket => self.parse_array_pattern(),
-            TokenKind::LBrace => self.parse_object_pattern(),
-            _ => {
-                let name = self.expect_ident()?;
-                Ok(Pattern::Ident(name))
-            }
+        let res = match self.cur().kind {
+            TokenTag::LBracket => self.parse_array_pattern(),
+            TokenTag::LBrace => self.parse_object_pattern(),
+            _ => self.expect_ident().map(Pattern::Ident),
         };
         self.leave_depth();
         res
     }
 
     fn parse_array_pattern(&mut self) -> Result<Pattern, ParseError> {
-        self.expect(&TokenKind::LBracket, "`[`")?;
-        let mut elements = Vec::new();
+        self.expect(TokenTag::LBracket, "`[`")?;
+        let mut elements = Vec::with_capacity(2);
         let mut rest = None;
-        while !self.at(&TokenKind::RBracket) && !self.at_eof() {
-            if self.eat(&TokenKind::Comma) {
+        while !self.at(TokenTag::RBracket) && !self.at_eof() {
+            if self.eat(TokenTag::Comma) {
                 elements.push(None);
                 continue;
             }
-            if self.eat(&TokenKind::Ellipsis) {
+            if self.eat(TokenTag::Ellipsis) {
                 let r = self.parse_pattern()?;
                 rest = Some(Box::new(r));
-                if self.at(&TokenKind::Comma) {
+                if self.at(TokenTag::Comma) {
                     let sp = self.cur_span();
                     return Err(ParseError::InvalidSyntax {
                         line: sp.line,
@@ -2671,23 +3491,23 @@ impl Es2024Parser {
             }
             let pat = self.parse_pattern_with_default()?;
             elements.push(Some(pat));
-            if !self.eat(&TokenKind::Comma) {
+            if !self.eat(TokenTag::Comma) {
                 break;
             }
         }
-        self.expect(&TokenKind::RBracket, "`]`")?;
+        self.expect(TokenTag::RBracket, "`]`")?;
         Ok(Pattern::Array { elements, rest })
     }
 
     fn parse_object_pattern(&mut self) -> Result<Pattern, ParseError> {
-        self.expect(&TokenKind::LBrace, "`{`")?;
-        let mut props = Vec::new();
+        self.expect(TokenTag::LBrace, "`{`")?;
+        let mut props = Vec::with_capacity(2);
         let mut rest = None;
-        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-            if self.eat(&TokenKind::Ellipsis) {
+        while !self.at(TokenTag::RBrace) && !self.at_eof() {
+            if self.eat(TokenTag::Ellipsis) {
                 let r = self.parse_pattern()?;
                 rest = Some(Box::new(r));
-                if self.at(&TokenKind::Comma) {
+                if self.at(TokenTag::Comma) {
                     let sp = self.cur_span();
                     return Err(ParseError::InvalidSyntax {
                         line: sp.line,
@@ -2698,7 +3518,7 @@ impl Es2024Parser {
                 break;
             }
             let key = self.parse_property_key()?;
-            if self.eat(&TokenKind::Colon) {
+            if self.eat(TokenTag::Colon) {
                 let value = self.parse_pattern_with_default()?;
                 props.push(ObjectPatProp {
                     key,
@@ -2718,7 +3538,7 @@ impl Es2024Parser {
                     }
                 };
                 let mut value = Pattern::Ident(name);
-                if self.eat(&TokenKind::Eq) {
+                if self.eat(TokenTag::Eq) {
                     let default = self.parse_assignment_expr(true)?;
                     value = Pattern::Assign {
                         left: Box::new(value),
@@ -2731,17 +3551,17 @@ impl Es2024Parser {
                     shorthand: true,
                 });
             }
-            if !self.eat(&TokenKind::Comma) {
+            if !self.eat(TokenTag::Comma) {
                 break;
             }
         }
-        self.expect(&TokenKind::RBrace, "`}`")?;
+        self.expect(TokenTag::RBrace, "`}`")?;
         Ok(Pattern::Object { props, rest })
     }
 
     fn parse_pattern_with_default(&mut self) -> Result<Pattern, ParseError> {
         let pat = self.parse_pattern()?;
-        if self.eat(&TokenKind::Eq) {
+        if self.eat(TokenTag::Eq) {
             let right = self.parse_assignment_expr(true)?;
             Ok(Pattern::Assign {
                 left: Box::new(pat),
@@ -2758,11 +3578,12 @@ impl Es2024Parser {
 
     fn parse_expr(&mut self) -> Result<Expr, ParseError> {
         let first = self.parse_assignment_expr(true)?;
-        if !self.at(&TokenKind::Comma) {
+        if !self.at(TokenTag::Comma) {
             return Ok(first);
         }
-        let mut items = vec![first];
-        while self.eat(&TokenKind::Comma) {
+        let mut items = Vec::with_capacity(2);
+        items.push(first);
+        while self.eat(TokenTag::Comma) {
             items.push(self.parse_assignment_expr(true)?);
         }
         Ok(Expr::Sequence(items))
@@ -2770,14 +3591,38 @@ impl Es2024Parser {
 
     fn parse_expr_no_in(&mut self) -> Result<Expr, ParseError> {
         let first = self.parse_assignment_expr(false)?;
-        if !self.at(&TokenKind::Comma) {
+        if !self.at(TokenTag::Comma) {
             return Ok(first);
         }
-        let mut items = vec![first];
-        while self.eat(&TokenKind::Comma) {
+        let mut items = Vec::with_capacity(2);
+        items.push(first);
+        while self.eat(TokenTag::Comma) {
             items.push(self.parse_assignment_expr(false)?);
         }
         Ok(Expr::Sequence(items))
+    }
+
+    #[inline]
+    fn has_arrow_after_paren(&self, lparen_pos: usize) -> bool {
+        let tokens = &self.buf.tokens;
+        let eof = self.buf.eof_idx;
+        let mut i = lparen_pos + 1;
+        let mut depth: usize = 1;
+        while i < eof {
+            match tokens[i].kind {
+                TokenTag::LParen => depth += 1,
+                TokenTag::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let next = tokens[i + 1];
+                        return next.kind == TokenTag::Arrow && !next.had_newline_before();
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
     }
 
     fn parse_assignment_expr(&mut self, allow_in: bool) -> Result<Expr, ParseError> {
@@ -2788,54 +3633,111 @@ impl Es2024Parser {
     }
 
     fn parse_assignment_expr_inner(&mut self, allow_in: bool) -> Result<Expr, ParseError> {
-        // `yield` / `yield*`
-        if self.at(&TokenKind::KwYield) {
-            self.advance();
-            if self.cur().had_newline_before
-                || matches!(
-                    self.cur().kind,
-                    TokenKind::Semi
-                        | TokenKind::RBrace
-                        | TokenKind::RParen
-                        | TokenKind::RBracket
-                        | TokenKind::Comma
-                        | TokenKind::Colon
-                        | TokenKind::Eof
-                )
-            {
+        let cur = self.cur();
+        match cur.kind {
+            TokenTag::KwYield => {
+                self.bump();
+                let next = self.cur();
+                if next.had_newline_before()
+                    || matches!(
+                        next.kind,
+                        TokenTag::Semi
+                            | TokenTag::RBrace
+                            | TokenTag::RParen
+                            | TokenTag::RBracket
+                            | TokenTag::Comma
+                            | TokenTag::Colon
+                            | TokenTag::Eof
+                    )
+                {
+                    return Ok(Expr::Yield {
+                        arg: None,
+                        delegate: false,
+                    });
+                }
+                let delegate = self.eat(TokenTag::Star);
+                let arg = self.parse_assignment_expr(allow_in)?;
                 return Ok(Expr::Yield {
-                    arg: None,
-                    delegate: false,
+                    arg: Some(Box::new(arg)),
+                    delegate,
                 });
             }
-            let delegate = self.eat(&TokenKind::Star);
-            let arg = self.parse_assignment_expr(allow_in)?;
-            return Ok(Expr::Yield {
-                arg: Some(Box::new(arg)),
-                delegate,
-            });
-        }
-
-        // Arrow function lookahead:
-        // 1. `async (params) => ...` or `async x => ...`
-        if self.at_contextual("async") && !self.peek(1).had_newline_before {
-            if let Some(arrow) = self.try_parse_arrow(true, allow_in)? {
-                return Ok(arrow);
+            TokenTag::Ident => {
+                let p1 = self.peek1();
+                // Fast zero-alloc check for single-param arrow: `x => ...`
+                if p1.kind == TokenTag::Arrow && !p1.had_newline_before() {
+                    let span = self.span_of(cur);
+                    let name = self.ident_slice(cur).to_string();
+                    self.bump(); // ident
+                    self.bump(); // `=>`
+                    let body = if self.at(TokenTag::LBrace) {
+                        ArrowBody::Block(self.parse_block_stmts()?)
+                    } else {
+                        ArrowBody::Expr(Box::new(self.parse_assignment_expr(allow_in)?))
+                    };
+                    return Ok(Expr::Arrow {
+                        params: vec![Param {
+                            pattern: Pattern::Ident(name),
+                            default: None,
+                            is_rest: false,
+                            span,
+                        }],
+                        body,
+                        is_async: false,
+                    });
+                }
+                // Check `async x => ...` or `async (...) => ...`
+                if !p1.had_newline_before()
+                    && (p1.kind == TokenTag::LParen || p1.kind == TokenTag::Ident)
+                    && self.ident_slice(cur) == "async"
+                {
+                    if p1.kind == TokenTag::Ident {
+                        let p2 = self.peek2();
+                        if p2.kind == TokenTag::Arrow && !p2.had_newline_before() {
+                            self.bump(); // `async`
+                            let span = self.span_of(p1);
+                            let name = self.ident_slice(p1).to_string();
+                            self.bump(); // ident
+                            self.bump(); // `=>`
+                            let body = if self.at(TokenTag::LBrace) {
+                                ArrowBody::Block(self.parse_block_stmts()?)
+                            } else {
+                                ArrowBody::Expr(Box::new(self.parse_assignment_expr(allow_in)?))
+                            };
+                            return Ok(Expr::Arrow {
+                                params: vec![Param {
+                                    pattern: Pattern::Ident(name),
+                                    default: None,
+                                    is_rest: false,
+                                    span,
+                                }],
+                                body,
+                                is_async: true,
+                            });
+                        }
+                    } else if self.has_arrow_after_paren(self.pos + 1) {
+                        if let Some(arrow) = self.try_parse_paren_arrow(true, allow_in)? {
+                            return Ok(arrow);
+                        }
+                    }
+                }
             }
-        }
-        // 2. `(params) => ...` or `x => ...`
-        if matches!(self.cur().kind, TokenKind::LParen | TokenKind::Ident(_)) {
-            if let Some(arrow) = self.try_parse_arrow(false, allow_in)? {
-                return Ok(arrow);
+            TokenTag::LParen => {
+                if self.has_arrow_after_paren(self.pos) {
+                    if let Some(arrow) = self.try_parse_paren_arrow(false, allow_in)? {
+                        return Ok(arrow);
+                    }
+                }
             }
+            _ => {}
         }
 
         let (lhs, _) = self.parse_binary_bp(0, allow_in)?;
 
         // Ternary `test ? cons : alt`
-        if self.eat(&TokenKind::Question) {
+        if self.eat(TokenTag::Question) {
             let consequent = self.parse_assignment_expr(true)?;
-            self.expect(&TokenKind::Colon, "`:`")?;
+            self.expect(TokenTag::Colon, "`:`")?;
             let alternate = self.parse_assignment_expr(allow_in)?;
             return Ok(Expr::Conditional {
                 test: Box::new(lhs),
@@ -2845,9 +3747,9 @@ impl Es2024Parser {
         }
 
         // Assignment operators (`=`, `+=`, `??=`, `||=`, `&&=`, ...)
-        if let Some(op) = token_to_assign_op(&self.cur().kind) {
+        if let Some(op) = token_to_assign_op(self.cur().kind) {
             let op_span = self.cur_span();
-            self.advance();
+            self.bump();
             let right = self.parse_assignment_expr(allow_in)?;
             let left = match lhs {
                 Expr::Array(_) | Expr::Object(_) => {
@@ -2872,50 +3774,38 @@ impl Es2024Parser {
         Ok(lhs)
     }
 
-    fn try_parse_arrow(
+    #[inline(never)]
+    fn try_parse_paren_arrow(
         &mut self,
         is_async: bool,
         allow_in: bool,
     ) -> Result<Option<Expr>, ParseError> {
         let saved = self.pos;
+        self.speculative += 1;
         if is_async {
-            self.advance(); // consume `async`
+            self.bump(); // consume `async`
         }
-
-        let params = if self.at(&TokenKind::LParen) {
-            match self.parse_param_list() {
-                Ok(p) => p,
-                Err(_) => {
-                    self.pos = saved;
-                    return Ok(None);
-                }
+        let params = match self.parse_param_list() {
+            Ok(p) => p,
+            Err(_) => {
+                self.speculative -= 1;
+                self.pos = saved;
+                return Ok(None);
             }
-        } else if matches!(self.cur().kind, TokenKind::Ident(_)) {
-            let span = self.cur_span();
-            let name = self.expect_ident()?;
-            vec![Param {
-                pattern: Pattern::Ident(name),
-                default: None,
-                is_rest: false,
-                span,
-            }]
-        } else {
-            self.pos = saved;
-            return Ok(None);
         };
-
-        if !self.at(&TokenKind::Arrow) || self.cur().had_newline_before {
+        let tok = self.cur();
+        if tok.kind != TokenTag::Arrow || tok.had_newline_before() {
+            self.speculative -= 1;
             self.pos = saved;
             return Ok(None);
         }
-        self.advance(); // `=>`
-
-        let body = if self.at(&TokenKind::LBrace) {
+        self.speculative -= 1;
+        self.bump(); // `=>`
+        let body = if self.at(TokenTag::LBrace) {
             ArrowBody::Block(self.parse_block_stmts()?)
         } else {
             ArrowBody::Expr(Box::new(self.parse_assignment_expr(allow_in)?))
         };
-
         Ok(Some(Expr::Arrow {
             params,
             body,
@@ -2940,24 +3830,24 @@ impl Es2024Parser {
         min_bp: u8,
         allow_in: bool,
     ) -> Result<(Expr, LogicalKind), ParseError> {
-        let lhs_starts_with_paren = self.at(&TokenKind::LParen);
+        let lhs_starts_with_paren = self.at(TokenTag::LParen);
         let mut lhs = self.parse_unary_expr()?;
         let mut lhs_log = LogicalKind::None;
 
         loop {
-            let Some((l_bp, r_bp, op_kind)) = infix_bp(&self.cur().kind, allow_in) else {
-                break;
-            };
-            if l_bp < min_bp {
+            let tag = self.cur().kind;
+            let (l_bp, r_bp, op_code) = INFIX_BP_TABLE[tag as usize];
+            if l_bp == 0 || l_bp < min_bp || (tag == TokenTag::KwIn && !allow_in) {
                 break;
             }
-            let op_span = self.cur_span();
+            let op_tok = self.cur();
 
             // ES2016: unary operator cannot be unparenthesized LHS of `**`
-            if matches!(op_kind, InfixOp::Binary(BinaryOp::Exp))
+            if tag == TokenTag::StarStar
                 && !lhs_starts_with_paren
                 && matches!(lhs, Expr::Unary { .. } | Expr::Await(_))
             {
+                let op_span = self.span_of(op_tok);
                 return Err(ParseError::InvalidSyntax {
                     line: op_span.line,
                     col: op_span.col,
@@ -2966,45 +3856,46 @@ impl Es2024Parser {
                 });
             }
 
-            self.advance();
+            self.bump();
             let (rhs, rhs_log) = self.parse_binary_bp(r_bp, allow_in)?;
 
-            match op_kind {
-                InfixOp::Binary(op) => {
-                    lhs = Expr::Binary {
-                        op,
-                        left: Box::new(lhs),
-                        right: Box::new(rhs),
-                    };
-                    lhs_log = LogicalKind::None;
-                }
-                InfixOp::Logical(op) => {
-                    match op {
-                        LogicalOp::Nullish => {
-                            if lhs_log == LogicalKind::OrAnd || rhs_log == LogicalKind::OrAnd {
-                                return Err(ParseError::InvalidNullishMix {
-                                    line: op_span.line,
-                                    col: op_span.col,
-                                });
-                            }
-                            lhs_log = LogicalKind::Nullish;
+            if op_code < LOGICAL_OP_BASE {
+                let op = BINARY_OPS[op_code as usize];
+                lhs = Expr::Binary {
+                    op,
+                    left: Box::new(lhs),
+                    right: Box::new(rhs),
+                };
+                lhs_log = LogicalKind::None;
+            } else {
+                let op = LOGICAL_OPS[(op_code - LOGICAL_OP_BASE) as usize];
+                match op {
+                    LogicalOp::Nullish => {
+                        if lhs_log == LogicalKind::OrAnd || rhs_log == LogicalKind::OrAnd {
+                            let op_span = self.span_of(op_tok);
+                            return Err(ParseError::InvalidNullishMix {
+                                line: op_span.line,
+                                col: op_span.col,
+                            });
                         }
-                        LogicalOp::Or | LogicalOp::And => {
-                            if lhs_log == LogicalKind::Nullish || rhs_log == LogicalKind::Nullish {
-                                return Err(ParseError::InvalidNullishMix {
-                                    line: op_span.line,
-                                    col: op_span.col,
-                                });
-                            }
-                            lhs_log = LogicalKind::OrAnd;
-                        }
+                        lhs_log = LogicalKind::Nullish;
                     }
-                    lhs = Expr::Logical {
-                        op,
-                        left: Box::new(lhs),
-                        right: Box::new(rhs),
-                    };
+                    LogicalOp::Or | LogicalOp::And => {
+                        if lhs_log == LogicalKind::Nullish || rhs_log == LogicalKind::Nullish {
+                            let op_span = self.span_of(op_tok);
+                            return Err(ParseError::InvalidNullishMix {
+                                line: op_span.line,
+                                col: op_span.col,
+                            });
+                        }
+                        lhs_log = LogicalKind::OrAnd;
+                    }
                 }
+                lhs = Expr::Logical {
+                    op,
+                    left: Box::new(lhs),
+                    right: Box::new(rhs),
+                };
             }
         }
 
@@ -3013,99 +3904,98 @@ impl Es2024Parser {
 
     fn parse_unary_expr(&mut self) -> Result<Expr, ParseError> {
         self.enter_depth()?;
-        let res = (|| {
-            if self.at_contextual("await") {
-                self.advance();
-                let arg = self.parse_unary_expr()?;
-                return Ok(Expr::Await(Box::new(arg)));
+        let res = match self.cur().kind {
+            TokenTag::Ident if self.ident_slice(self.cur()) == "await" => {
+                self.bump();
+                self.parse_unary_expr().map(|arg| Expr::Await(Box::new(arg)))
             }
-            match self.cur().kind {
-                TokenKind::Bang => {
-                    self.advance();
-                    Ok(Expr::Unary {
-                        op: UnaryOp::Not,
-                        arg: Box::new(self.parse_unary_expr()?),
-                    })
-                }
-                TokenKind::Tilde => {
-                    self.advance();
-                    Ok(Expr::Unary {
-                        op: UnaryOp::BitNot,
-                        arg: Box::new(self.parse_unary_expr()?),
-                    })
-                }
-                TokenKind::Plus => {
-                    self.advance();
-                    Ok(Expr::Unary {
-                        op: UnaryOp::Plus,
-                        arg: Box::new(self.parse_unary_expr()?),
-                    })
-                }
-                TokenKind::Minus => {
-                    self.advance();
-                    Ok(Expr::Unary {
-                        op: UnaryOp::Neg,
-                        arg: Box::new(self.parse_unary_expr()?),
-                    })
-                }
-                TokenKind::KwTypeOf => {
-                    self.advance();
-                    Ok(Expr::Unary {
-                        op: UnaryOp::TypeOf,
-                        arg: Box::new(self.parse_unary_expr()?),
-                    })
-                }
-                TokenKind::KwVoid => {
-                    self.advance();
-                    Ok(Expr::Unary {
-                        op: UnaryOp::Void,
-                        arg: Box::new(self.parse_unary_expr()?),
-                    })
-                }
-                TokenKind::KwDelete => {
-                    self.advance();
-                    Ok(Expr::Unary {
-                        op: UnaryOp::Delete,
-                        arg: Box::new(self.parse_unary_expr()?),
-                    })
-                }
-                TokenKind::PlusPlus => {
-                    self.advance();
-                    Ok(Expr::Update {
-                        op: UpdateOp::Inc,
-                        arg: Box::new(self.parse_unary_expr()?),
-                        prefix: true,
-                    })
-                }
-                TokenKind::MinusMinus => {
-                    self.advance();
-                    Ok(Expr::Update {
-                        op: UpdateOp::Dec,
-                        arg: Box::new(self.parse_unary_expr()?),
-                        prefix: true,
-                    })
-                }
-                _ => self.parse_postfix_expr(),
+            TokenTag::Bang => {
+                self.bump();
+                self.parse_unary_expr().map(|arg| Expr::Unary {
+                    op: UnaryOp::Not,
+                    arg: Box::new(arg),
+                })
             }
-        })();
+            TokenTag::Tilde => {
+                self.bump();
+                self.parse_unary_expr().map(|arg| Expr::Unary {
+                    op: UnaryOp::BitNot,
+                    arg: Box::new(arg),
+                })
+            }
+            TokenTag::Plus => {
+                self.bump();
+                self.parse_unary_expr().map(|arg| Expr::Unary {
+                    op: UnaryOp::Plus,
+                    arg: Box::new(arg),
+                })
+            }
+            TokenTag::Minus => {
+                self.bump();
+                self.parse_unary_expr().map(|arg| Expr::Unary {
+                    op: UnaryOp::Neg,
+                    arg: Box::new(arg),
+                })
+            }
+            TokenTag::KwTypeOf => {
+                self.bump();
+                self.parse_unary_expr().map(|arg| Expr::Unary {
+                    op: UnaryOp::TypeOf,
+                    arg: Box::new(arg),
+                })
+            }
+            TokenTag::KwVoid => {
+                self.bump();
+                self.parse_unary_expr().map(|arg| Expr::Unary {
+                    op: UnaryOp::Void,
+                    arg: Box::new(arg),
+                })
+            }
+            TokenTag::KwDelete => {
+                self.bump();
+                self.parse_unary_expr().map(|arg| Expr::Unary {
+                    op: UnaryOp::Delete,
+                    arg: Box::new(arg),
+                })
+            }
+            TokenTag::PlusPlus => {
+                self.bump();
+                self.parse_unary_expr().map(|arg| Expr::Update {
+                    op: UpdateOp::Inc,
+                    arg: Box::new(arg),
+                    prefix: true,
+                })
+            }
+            TokenTag::MinusMinus => {
+                self.bump();
+                self.parse_unary_expr().map(|arg| Expr::Update {
+                    op: UpdateOp::Dec,
+                    arg: Box::new(arg),
+                    prefix: true,
+                })
+            }
+            _ => self.parse_postfix_expr(),
+        };
         self.leave_depth();
         res
     }
 
+    #[inline]
     fn parse_postfix_expr(&mut self) -> Result<Expr, ParseError> {
         let expr = self.parse_lhs_expr()?;
-        if !self.cur().had_newline_before {
-            match self.cur().kind {
-                TokenKind::PlusPlus => {
-                    self.advance();
+        let tok = self.cur();
+        if !tok.had_newline_before() {
+            match tok.kind {
+                TokenTag::PlusPlus => {
+                    self.bump();
                     return Ok(Expr::Update {
                         op: UpdateOp::Inc,
                         arg: Box::new(expr),
                         prefix: false,
                     });
                 }
-                TokenKind::MinusMinus => {
-                    self.advance();
+                TokenTag::MinusMinus => {
+                    self.bump();
                     return Ok(Expr::Update {
                         op: UpdateOp::Dec,
                         arg: Box::new(expr),
@@ -3119,16 +4009,16 @@ impl Es2024Parser {
     }
 
     fn parse_lhs_expr(&mut self) -> Result<Expr, ParseError> {
-        let mut expr = if self.at(&TokenKind::KwNew) {
+        let mut expr = if self.at(TokenTag::KwNew) {
             self.parse_new_expr()?
         } else {
             self.parse_primary_expr()?
         };
 
         loop {
-            match &self.cur().kind {
-                TokenKind::Dot => {
-                    self.advance();
+            match self.cur().kind {
+                TokenTag::Dot => {
+                    self.bump();
                     let property = self.parse_member_prop_after_dot()?;
                     expr = Expr::Member {
                         object: Box::new(expr),
@@ -3136,18 +4026,17 @@ impl Es2024Parser {
                         optional: false,
                     };
                 }
-                TokenKind::QuestionDot => {
-                    self.advance();
-                    if self.at(&TokenKind::LBracket) {
-                        self.advance();
+                TokenTag::QuestionDot => {
+                    self.bump();
+                    if self.eat(TokenTag::LBracket) {
                         let index = self.parse_expr()?;
-                        self.expect(&TokenKind::RBracket, "`]`")?;
+                        self.expect(TokenTag::RBracket, "`]`")?;
                         expr = Expr::Member {
                             object: Box::new(expr),
                             property: MemberProp::Computed(Box::new(index)),
                             optional: true,
                         };
-                    } else if self.at(&TokenKind::LParen) {
+                    } else if self.at(TokenTag::LParen) {
                         let args = self.parse_call_args()?;
                         expr = Expr::Call {
                             callee: Box::new(expr),
@@ -3163,17 +4052,17 @@ impl Es2024Parser {
                         };
                     }
                 }
-                TokenKind::LBracket => {
-                    self.advance();
+                TokenTag::LBracket => {
+                    self.bump();
                     let index = self.parse_expr()?;
-                    self.expect(&TokenKind::RBracket, "`]`")?;
+                    self.expect(TokenTag::RBracket, "`]`")?;
                     expr = Expr::Member {
                         object: Box::new(expr),
                         property: MemberProp::Computed(Box::new(index)),
                         optional: false,
                     };
                 }
-                TokenKind::LParen => {
+                TokenTag::LParen => {
                     let args = self.parse_call_args()?;
                     expr = Expr::Call {
                         callee: Box::new(expr),
@@ -3181,7 +4070,7 @@ impl Es2024Parser {
                         optional: false,
                     };
                 }
-                TokenKind::NoSubTemplate(_) | TokenKind::TemplateHead(_) => {
+                TokenTag::NoSubTemplate | TokenTag::TemplateHead => {
                     let parts = self.parse_template_parts()?;
                     expr = Expr::Template {
                         tag: Some(Box::new(expr)),
@@ -3195,10 +4084,12 @@ impl Es2024Parser {
         Ok(expr)
     }
 
+    #[inline]
     fn parse_member_prop_after_dot(&mut self) -> Result<MemberProp, ParseError> {
-        if let TokenKind::PrivateIdent(name) = &self.cur().kind {
-            let n = name.clone();
-            self.advance();
+        let tok = self.cur();
+        if tok.kind == TokenTag::PrivateIdent {
+            let n = self.private_ident_slice(tok).to_string();
+            self.bump();
             Ok(MemberProp::Private(n))
         } else {
             let name = self.expect_property_name_str()?;
@@ -3209,16 +4100,16 @@ impl Es2024Parser {
     fn parse_new_expr(&mut self) -> Result<Expr, ParseError> {
         self.enter_depth()?;
         let res = (|| {
-            self.expect(&TokenKind::KwNew, "`new`")?;
-            let mut callee = if self.at(&TokenKind::KwNew) {
+            self.expect(TokenTag::KwNew, "`new`")?;
+            let mut callee = if self.at(TokenTag::KwNew) {
                 self.parse_new_expr()?
             } else {
                 self.parse_primary_expr()?
             };
             loop {
                 match self.cur().kind {
-                    TokenKind::Dot => {
-                        self.advance();
+                    TokenTag::Dot => {
+                        self.bump();
                         let property = self.parse_member_prop_after_dot()?;
                         callee = Expr::Member {
                             object: Box::new(callee),
@@ -3226,10 +4117,10 @@ impl Es2024Parser {
                             optional: false,
                         };
                     }
-                    TokenKind::LBracket => {
-                        self.advance();
+                    TokenTag::LBracket => {
+                        self.bump();
                         let index = self.parse_expr()?;
-                        self.expect(&TokenKind::RBracket, "`]`")?;
+                        self.expect(TokenTag::RBracket, "`]`")?;
                         callee = Expr::Member {
                             object: Box::new(callee),
                             property: MemberProp::Computed(Box::new(index)),
@@ -3239,7 +4130,7 @@ impl Es2024Parser {
                     _ => break,
                 }
             }
-            let args = if self.at(&TokenKind::LParen) {
+            let args = if self.at(TokenTag::LParen) {
                 self.parse_call_args()?
             } else {
                 Vec::new()
@@ -3254,21 +4145,24 @@ impl Es2024Parser {
     }
 
     fn parse_call_args(&mut self) -> Result<Vec<CallArg>, ParseError> {
-        self.expect(&TokenKind::LParen, "`(`")?;
-        let mut args = Vec::new();
-        while !self.at(&TokenKind::RParen) && !self.at_eof() {
-            if self.eat(&TokenKind::Ellipsis) {
+        self.expect(TokenTag::LParen, "`(`")?;
+        if self.eat(TokenTag::RParen) {
+            return Ok(Vec::new());
+        }
+        let mut args = Vec::with_capacity(2);
+        while !self.at(TokenTag::RParen) && !self.at_eof() {
+            if self.eat(TokenTag::Ellipsis) {
                 let expr = self.parse_assignment_expr(true)?;
                 args.push(CallArg::Spread(expr));
             } else {
                 let expr = self.parse_assignment_expr(true)?;
                 args.push(CallArg::Expr(expr));
             }
-            if !self.eat(&TokenKind::Comma) {
+            if !self.eat(TokenTag::Comma) {
                 break;
             }
         }
-        self.expect(&TokenKind::RParen, "`)`")?;
+        self.expect(TokenTag::RParen, "`)`")?;
         Ok(args)
     }
 
@@ -3280,182 +4174,171 @@ impl Es2024Parser {
     }
 
     fn parse_primary_expr_inner(&mut self) -> Result<Expr, ParseError> {
-        match &self.cur().kind {
-            TokenKind::KwNull => {
-                self.advance();
-                Ok(Expr::Null)
+        let tok = self.cur();
+        match tok.kind {
+            TokenTag::Ident => {
+                let next = self.peek1();
+                if next.kind == TokenTag::KwFunction
+                    && !next.had_newline_before()
+                    && self.ident_slice(tok) == "async"
+                {
+                    self.bump();
+                    return self.parse_func_expr(true);
+                }
+                let v = self.ident_slice(tok).to_string();
+                self.bump();
+                Ok(Expr::Ident(v))
             }
-            TokenKind::KwTrue => {
-                self.advance();
-                Ok(Expr::Bool(true))
-            }
-            TokenKind::KwFalse => {
-                self.advance();
-                Ok(Expr::Bool(false))
-            }
-            TokenKind::KwThis => {
-                self.advance();
-                Ok(Expr::This)
-            }
-            TokenKind::KwSuper => {
-                self.advance();
-                Ok(Expr::Super)
-            }
-            TokenKind::Number(n) => {
-                let v = *n;
-                self.advance();
+            TokenTag::Number => {
+                let v = self.number_value(tok);
+                self.bump();
                 Ok(Expr::Number(v))
             }
-            TokenKind::BigInt(b) => {
-                let v = b.clone();
-                self.advance();
-                Ok(Expr::BigInt(v))
-            }
-            TokenKind::String(s) => {
-                let v = s.clone();
-                self.advance();
+            TokenTag::String => {
+                let v = self.string_value(tok);
+                self.bump();
                 Ok(Expr::String(v))
             }
-            TokenKind::PrivateIdent(s) => {
-                let v = s.clone();
-                self.advance();
+            TokenTag::KwThis => {
+                self.bump();
+                Ok(Expr::This)
+            }
+            TokenTag::KwNull => {
+                self.bump();
+                Ok(Expr::Null)
+            }
+            TokenTag::KwTrue => {
+                self.bump();
+                Ok(Expr::Bool(true))
+            }
+            TokenTag::KwFalse => {
+                self.bump();
+                Ok(Expr::Bool(false))
+            }
+            TokenTag::KwSuper => {
+                self.bump();
+                Ok(Expr::Super)
+            }
+            TokenTag::BigInt => {
+                let v = self.bigint_value(tok);
+                self.bump();
+                Ok(Expr::BigInt(v))
+            }
+            TokenTag::PrivateIdent => {
+                let v = self.private_ident_slice(tok).to_string();
+                self.bump();
                 Ok(Expr::PrivateIdent(v))
             }
-            TokenKind::NoSubTemplate(_) | TokenKind::TemplateHead(_) => {
+            TokenTag::NoSubTemplate | TokenTag::TemplateHead => {
                 let parts = self.parse_template_parts()?;
                 Ok(Expr::Template { tag: None, parts })
             }
-            TokenKind::LParen => {
-                self.advance();
+            TokenTag::LParen => {
+                self.bump();
                 let expr = self.parse_expr()?;
-                self.expect(&TokenKind::RParen, "`)`")?;
+                self.expect(TokenTag::RParen, "`)`")?;
                 Ok(expr)
             }
-            TokenKind::LBracket => self.parse_array_literal(),
-            TokenKind::LBrace => self.parse_object_literal(),
-            TokenKind::KwFunction => self.parse_func_expr(false),
-            TokenKind::Ident(s)
-                if s == "async"
-                    && matches!(self.peek(1).kind, TokenKind::KwFunction)
-                    && !self.peek(1).had_newline_before =>
-            {
-                self.advance(); // `async`
-                self.parse_func_expr(true)
-            }
-            TokenKind::KwClass => {
+            TokenTag::LBracket => self.parse_array_literal(),
+            TokenTag::LBrace => self.parse_object_literal(),
+            TokenTag::KwFunction => self.parse_func_expr(false),
+            TokenTag::KwClass => {
                 let c = self.parse_class(false)?;
                 Ok(Expr::Class(c))
             }
-            TokenKind::KwImport if matches!(self.peek(1).kind, TokenKind::LParen) => {
-                self.advance(); // `import`
-                self.advance(); // `(`
+            TokenTag::KwImport if self.peek1().kind == TokenTag::LParen => {
+                self.bump(); // `import`
+                self.bump(); // `(`
                 let spec = self.parse_assignment_expr(true)?;
-                let _ = self.eat(&TokenKind::Comma);
-                self.expect(&TokenKind::RParen, "`)`")?;
+                let _ = self.eat(TokenTag::Comma);
+                self.expect(TokenTag::RParen, "`)`")?;
                 Ok(Expr::ImportCall(Box::new(spec)))
             }
-            TokenKind::Ident(s) => {
-                let v = s.clone();
-                self.advance();
-                Ok(Expr::Ident(v))
-            }
-            TokenKind::KwLet => {
-                self.advance();
+            TokenTag::KwLet => {
+                self.bump();
                 Ok(Expr::Ident("let".to_string()))
             }
-            other => {
-                let sp = self.cur_span();
-                Err(ParseError::UnexpectedToken {
-                    line: sp.line,
-                    col: sp.col,
-                    found: format!("{:?}", other),
-                    expected: "expression".to_string(),
-                })
-            }
+            _ => Err(self.unexpected_token(tok, "expression")),
         }
     }
 
     fn parse_template_parts(&mut self) -> Result<Vec<TemplatePart>, ParseError> {
-        let mut parts = Vec::new();
-        match &self.cur().kind {
-            TokenKind::NoSubTemplate(s) => {
-                let v = s.clone();
-                self.advance();
-                parts.push(TemplatePart::Cooked(v));
-                Ok(parts)
+        let tok = self.cur();
+        match tok.kind {
+            TokenTag::NoSubTemplate => {
+                let v = self.template_value(tok);
+                self.bump();
+                Ok(vec![TemplatePart::Cooked(v)])
             }
-            TokenKind::TemplateHead(s) => {
-                let v = s.clone();
-                self.advance();
+            TokenTag::TemplateHead => {
+                let mut parts = Vec::with_capacity(3);
+                let v = self.template_value(tok);
+                self.bump();
                 parts.push(TemplatePart::Cooked(v));
                 loop {
                     let expr = self.parse_expr()?;
                     parts.push(TemplatePart::Expr(expr));
-                    match &self.cur().kind {
-                        TokenKind::TemplateMiddle(m) => {
-                            let mv = m.clone();
-                            self.advance();
+                    let next = self.cur();
+                    match next.kind {
+                        TokenTag::TemplateMiddle => {
+                            let mv = self.template_value(next);
+                            self.bump();
                             parts.push(TemplatePart::Cooked(mv));
                         }
-                        TokenKind::TemplateTail(t) => {
-                            let tv = t.clone();
-                            self.advance();
+                        TokenTag::TemplateTail => {
+                            let tv = self.template_value(next);
+                            self.bump();
                             parts.push(TemplatePart::Cooked(tv));
                             break;
                         }
-                        other => {
-                            let sp = self.cur_span();
-                            return Err(ParseError::UnexpectedToken {
-                                line: sp.line,
-                                col: sp.col,
-                                found: format!("{:?}", other),
-                                expected: "template continuation or closing `` ` ``".to_string(),
-                            });
+                        _ => {
+                            return Err(self.unexpected_token(
+                                next,
+                                "template continuation or closing `` ` ``",
+                            ));
                         }
                     }
                 }
                 Ok(parts)
             }
-            other => {
-                let sp = self.cur_span();
-                Err(ParseError::UnexpectedToken {
-                    line: sp.line,
-                    col: sp.col,
-                    found: format!("{:?}", other),
-                    expected: "template literal".to_string(),
-                })
-            }
+            _ => Err(self.unexpected_token(tok, "template literal")),
         }
     }
 
     fn parse_array_literal(&mut self) -> Result<Expr, ParseError> {
-        self.expect(&TokenKind::LBracket, "`[`")?;
-        let mut elements = Vec::new();
-        while !self.at(&TokenKind::RBracket) && !self.at_eof() {
-            if self.eat(&TokenKind::Comma) {
+        self.expect(TokenTag::LBracket, "`[`")?;
+        if self.eat(TokenTag::RBracket) {
+            return Ok(Expr::Array(Vec::new()));
+        }
+        let mut elements = Vec::with_capacity(4);
+        while !self.at(TokenTag::RBracket) && !self.at_eof() {
+            if self.eat(TokenTag::Comma) {
                 elements.push(None);
                 continue;
             }
-            if self.eat(&TokenKind::Ellipsis) {
+            if self.eat(TokenTag::Ellipsis) {
                 let expr = self.parse_assignment_expr(true)?;
                 elements.push(Some(ArrayElement::Spread(expr)));
             } else {
                 let expr = self.parse_assignment_expr(true)?;
                 elements.push(Some(ArrayElement::Expr(expr)));
             }
-            if !self.eat(&TokenKind::Comma) {
+            if !self.eat(TokenTag::Comma) {
                 break;
             }
         }
-        self.expect(&TokenKind::RBracket, "`]`")?;
+        self.expect(TokenTag::RBracket, "`]`")?;
         Ok(Expr::Array(elements))
     }
 
     fn parse_object_literal(&mut self) -> Result<Expr, ParseError> {
-        self.expect(&TokenKind::LBrace, "`{`")?;
-        let mut props = Vec::new();
-        while !self.at(&TokenKind::RBrace) && !self.at_eof() {
-            if self.eat(&TokenKind::Ellipsis) {
+        self.expect(TokenTag::LBrace, "`{`")?;
+        if self.eat(TokenTag::RBrace) {
+            return Ok(Expr::Object(Vec::new()));
+        }
+        let mut props = Vec::with_capacity(4);
+        while !self.at(TokenTag::RBrace) && !self.at_eof() {
+            if self.eat(TokenTag::Ellipsis) {
                 let expr = self.parse_assignment_expr(true)?;
                 props.push(ObjectProp::Spread(expr));
             } else {
@@ -3465,26 +4348,27 @@ impl Es2024Parser {
                 let mut method_kind = MethodKind::Method;
 
                 if self.at_contextual("async")
-                    && !self.peek(1).had_newline_before
+                    && !self.peek1().had_newline_before()
                     && !matches!(
-                        self.peek(1).kind,
-                        TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace | TokenKind::LParen
+                        self.peek1().kind,
+                        TokenTag::Colon | TokenTag::Comma | TokenTag::RBrace | TokenTag::LParen
                     )
                 {
-                    self.advance();
+                    self.bump();
                     is_async = true;
                 }
-                if self.eat(&TokenKind::Star) {
+                if self.eat(TokenTag::Star) {
                     is_generator = true;
                 } else if !is_async
                     && (self.at_contextual("get") || self.at_contextual("set"))
                     && !matches!(
-                        self.peek(1).kind,
-                        TokenKind::Colon | TokenKind::Comma | TokenKind::RBrace | TokenKind::LParen
+                        self.peek1().kind,
+                        TokenTag::Colon | TokenTag::Comma | TokenTag::RBrace | TokenTag::LParen
                     )
                 {
-                    let kw = self.expect_ident()?;
-                    method_kind = if kw == "get" {
+                    let is_get = self.ident_slice(self.cur()) == "get";
+                    self.bump();
+                    method_kind = if is_get {
                         MethodKind::Get
                     } else {
                         MethodKind::Set
@@ -3492,7 +4376,7 @@ impl Es2024Parser {
                 }
 
                 let key = self.parse_property_key()?;
-                if self.at(&TokenKind::LParen) {
+                if self.at(TokenTag::LParen) {
                     let params = self.parse_param_list()?;
                     let body = self.parse_block_stmts()?;
                     props.push(ObjectProp::Method(MethodDef {
@@ -3505,12 +4389,11 @@ impl Es2024Parser {
                         body,
                         span,
                     }));
-                } else if self.eat(&TokenKind::Colon) {
+                } else if self.eat(TokenTag::Colon) {
                     let value = self.parse_assignment_expr(true)?;
                     props.push(ObjectProp::KeyValue { key, value });
                 } else if let PropertyKey::Ident(name) = key {
-                    if self.eat(&TokenKind::Eq) {
-                        // CoverInitializedName for object destructuring assignment `({ a = 1 } = x)`
+                    if self.eat(TokenTag::Eq) {
                         let default = self.parse_assignment_expr(true)?;
                         props.push(ObjectProp::KeyValue {
                             key: PropertyKey::Ident(name.clone()),
@@ -3531,18 +4414,18 @@ impl Es2024Parser {
                     });
                 }
             }
-            if !self.eat(&TokenKind::Comma) {
+            if !self.eat(TokenTag::Comma) {
                 break;
             }
         }
-        self.expect(&TokenKind::RBrace, "`}`")?;
+        self.expect(TokenTag::RBrace, "`}`")?;
         Ok(Expr::Object(props))
     }
 
     fn parse_func_expr(&mut self, is_async: bool) -> Result<Expr, ParseError> {
-        self.expect(&TokenKind::KwFunction, "`function`")?;
-        let is_generator = self.eat(&TokenKind::Star);
-        let name = if matches!(self.cur().kind, TokenKind::Ident(_)) {
+        self.expect(TokenTag::KwFunction, "`function`")?;
+        let is_generator = self.eat(TokenTag::Star);
+        let name = if self.at(TokenTag::Ident) {
             Some(self.expect_ident()?)
         } else {
             None
@@ -3559,63 +4442,73 @@ impl Es2024Parser {
     }
 }
 
-#[derive(Clone, Copy)]
-enum InfixOp {
-    Binary(BinaryOp),
-    Logical(LogicalOp),
-}
+const LOGICAL_OP_BASE: u8 = 22;
 
-fn infix_bp(kind: &TokenKind, allow_in: bool) -> Option<(u8, u8, InfixOp)> {
-    match kind {
-        TokenKind::Nullish => Some((4, 5, InfixOp::Logical(LogicalOp::Nullish))),
-        TokenKind::PipePipe => Some((4, 5, InfixOp::Logical(LogicalOp::Or))),
-        TokenKind::AmpAmp => Some((6, 7, InfixOp::Logical(LogicalOp::And))),
-        TokenKind::Pipe => Some((8, 9, InfixOp::Binary(BinaryOp::BitOr))),
-        TokenKind::Caret => Some((10, 11, InfixOp::Binary(BinaryOp::BitXor))),
-        TokenKind::Amp => Some((12, 13, InfixOp::Binary(BinaryOp::BitAnd))),
-        TokenKind::EqEq => Some((14, 15, InfixOp::Binary(BinaryOp::Eq))),
-        TokenKind::BangEq => Some((14, 15, InfixOp::Binary(BinaryOp::Neq))),
-        TokenKind::EqEqEq => Some((14, 15, InfixOp::Binary(BinaryOp::StrictEq))),
-        TokenKind::BangEqEq => Some((14, 15, InfixOp::Binary(BinaryOp::StrictNeq))),
-        TokenKind::Lt => Some((16, 17, InfixOp::Binary(BinaryOp::Lt))),
-        TokenKind::LtEq => Some((16, 17, InfixOp::Binary(BinaryOp::Lte))),
-        TokenKind::Gt => Some((16, 17, InfixOp::Binary(BinaryOp::Gt))),
-        TokenKind::GtEq => Some((16, 17, InfixOp::Binary(BinaryOp::Gte))),
-        TokenKind::KwInstanceOf => Some((16, 17, InfixOp::Binary(BinaryOp::InstanceOf))),
-        TokenKind::KwIn if allow_in => Some((16, 17, InfixOp::Binary(BinaryOp::In))),
-        TokenKind::Shl => Some((18, 19, InfixOp::Binary(BinaryOp::Shl))),
-        TokenKind::Shr => Some((18, 19, InfixOp::Binary(BinaryOp::Shr))),
-        TokenKind::UShr => Some((18, 19, InfixOp::Binary(BinaryOp::UShr))),
-        TokenKind::Plus => Some((20, 21, InfixOp::Binary(BinaryOp::Add))),
-        TokenKind::Minus => Some((20, 21, InfixOp::Binary(BinaryOp::Sub))),
-        TokenKind::Star => Some((22, 23, InfixOp::Binary(BinaryOp::Mul))),
-        TokenKind::Slash => Some((22, 23, InfixOp::Binary(BinaryOp::Div))),
-        TokenKind::Percent => Some((22, 23, InfixOp::Binary(BinaryOp::Mod))),
-        // Right-associative exponentiation
-        TokenKind::StarStar => Some((25, 24, InfixOp::Binary(BinaryOp::Exp))),
-        _ => None,
-    }
-}
+const BINARY_OPS: [BinaryOp; 22] = [
+    BinaryOp::Add,
+    BinaryOp::Sub,
+    BinaryOp::Mul,
+    BinaryOp::Div,
+    BinaryOp::Mod,
+    BinaryOp::Exp,
+    BinaryOp::Eq,
+    BinaryOp::Neq,
+    BinaryOp::StrictEq,
+    BinaryOp::StrictNeq,
+    BinaryOp::Lt,
+    BinaryOp::Lte,
+    BinaryOp::Gt,
+    BinaryOp::Gte,
+    BinaryOp::BitAnd,
+    BinaryOp::BitOr,
+    BinaryOp::BitXor,
+    BinaryOp::Shl,
+    BinaryOp::Shr,
+    BinaryOp::UShr,
+    BinaryOp::In,
+    BinaryOp::InstanceOf,
+];
 
-fn token_to_assign_op(kind: &TokenKind) -> Option<AssignOp> {
-    match kind {
-        TokenKind::Eq => Some(AssignOp::Assign),
-        TokenKind::PlusAssign => Some(AssignOp::AddAssign),
-        TokenKind::MinusAssign => Some(AssignOp::SubAssign),
-        TokenKind::StarAssign => Some(AssignOp::MulAssign),
-        TokenKind::SlashAssign => Some(AssignOp::DivAssign),
-        TokenKind::PercentAssign => Some(AssignOp::ModAssign),
-        TokenKind::StarStarAssign => Some(AssignOp::ExpAssign),
-        TokenKind::AmpAssign => Some(AssignOp::BitAndAssign),
-        TokenKind::PipeAssign => Some(AssignOp::BitOrAssign),
-        TokenKind::CaretAssign => Some(AssignOp::BitXorAssign),
-        TokenKind::ShlAssign => Some(AssignOp::ShlAssign),
-        TokenKind::ShrAssign => Some(AssignOp::ShrAssign),
-        TokenKind::UShrAssign => Some(AssignOp::UShrAssign),
-        TokenKind::AmpAmpAssign => Some(AssignOp::AndAssign),
-        TokenKind::PipePipeAssign => Some(AssignOp::OrAssign),
-        TokenKind::NullishAssign => Some(AssignOp::NullishAssign),
-        _ => None,
+const LOGICAL_OPS: [LogicalOp; 3] = [LogicalOp::And, LogicalOp::Or, LogicalOp::Nullish];
+
+// Table indexed by `TokenTag as usize`: (left_bp, right_bp, op_code). l_bp == 0 => not infix.
+const INFIX_BP_TABLE: [(u8, u8, u8); 128] = {
+    let mut t = [(0u8, 0u8, 0u8); 128];
+    t[TokenTag::Nullish as usize] = (4, 5, LOGICAL_OP_BASE + 2);
+    t[TokenTag::PipePipe as usize] = (4, 5, LOGICAL_OP_BASE + 1);
+    t[TokenTag::AmpAmp as usize] = (6, 7, LOGICAL_OP_BASE);
+    t[TokenTag::Pipe as usize] = (8, 9, 15);
+    t[TokenTag::Caret as usize] = (10, 11, 16);
+    t[TokenTag::Amp as usize] = (12, 13, 14);
+    t[TokenTag::EqEq as usize] = (14, 15, 6);
+    t[TokenTag::BangEq as usize] = (14, 15, 7);
+    t[TokenTag::EqEqEq as usize] = (14, 15, 8);
+    t[TokenTag::BangEqEq as usize] = (14, 15, 9);
+    t[TokenTag::Lt as usize] = (16, 17, 10);
+    t[TokenTag::LtEq as usize] = (16, 17, 11);
+    t[TokenTag::Gt as usize] = (16, 17, 12);
+    t[TokenTag::GtEq as usize] = (16, 17, 13);
+    t[TokenTag::KwInstanceOf as usize] = (16, 17, 21);
+    t[TokenTag::KwIn as usize] = (16, 17, 20);
+    t[TokenTag::Shl as usize] = (18, 19, 17);
+    t[TokenTag::Shr as usize] = (18, 19, 18);
+    t[TokenTag::UShr as usize] = (18, 19, 19);
+    t[TokenTag::Plus as usize] = (20, 21, 0);
+    t[TokenTag::Minus as usize] = (20, 21, 1);
+    t[TokenTag::Star as usize] = (22, 23, 2);
+    t[TokenTag::Slash as usize] = (22, 23, 3);
+    t[TokenTag::Percent as usize] = (22, 23, 4);
+    t[TokenTag::StarStar as usize] = (25, 24, 5);
+    t
+};
+
+#[inline(always)]
+fn token_to_assign_op(kind: TokenTag) -> Option<AssignOp> {
+    let disc = kind as u8;
+    if disc >= ASSIGN_FIRST && disc <= ASSIGN_LAST {
+        Some(ASSIGN_OPS[(disc - ASSIGN_FIRST) as usize])
+    } else {
+        None
     }
 }
 
@@ -3638,9 +4531,9 @@ fn expr_to_pattern(expr: Expr, span: Span) -> Result<Pattern, ParseError> {
             })
         }
         Expr::Array(elems) => {
-            let mut out = Vec::new();
-            let mut rest = None;
             let len = elems.len();
+            let mut out = Vec::with_capacity(len);
+            let mut rest = None;
             for (idx, item) in elems.into_iter().enumerate() {
                 match item {
                     None => out.push(None),
@@ -3664,9 +4557,9 @@ fn expr_to_pattern(expr: Expr, span: Span) -> Result<Pattern, ParseError> {
             })
         }
         Expr::Object(props) => {
-            let mut out = Vec::new();
-            let mut rest = None;
             let len = props.len();
+            let mut out = Vec::with_capacity(len);
+            let mut rest = None;
             for (idx, prop) in props.into_iter().enumerate() {
                 match prop {
                     ObjectProp::Shorthand(name) => out.push(ObjectPatProp {
@@ -3843,6 +4736,11 @@ pub struct ScopeAnalyzer {
     errors: Vec<ScopeError>,
 }
 
+enum FunctionBody<'a> {
+    Block(&'a [Stmt]),
+    ArrowExpr(&'a Expr),
+}
+
 impl ScopeAnalyzer {
     /// Analyzes a parsed [`Program`] and returns its [`ScopeTree`] and diagnostics.
     pub fn analyze(program: &Program) -> ScopeTree {
@@ -3850,17 +4748,19 @@ impl ScopeAnalyzer {
             SourceType::Script => ScopeKind::Global,
             SourceType::Module => ScopeKind::Module,
         };
+        let mut scopes = Vec::with_capacity(program.body.len().saturating_mul(2).clamp(8, 2048));
+        scopes.push(Scope {
+            id: 0,
+            parent: None,
+            kind: root_kind,
+            strict: program.strict,
+            bindings: BTreeMap::new(),
+            hoisted_vars: Vec::new(),
+            captures: Vec::new(),
+            children: Vec::new(),
+        });
         let mut analyzer = Self {
-            scopes: vec![Scope {
-                id: 0,
-                parent: None,
-                kind: root_kind,
-                strict: program.strict,
-                bindings: BTreeMap::new(),
-                hoisted_vars: Vec::new(),
-                captures: Vec::new(),
-                children: Vec::new(),
-            }],
+            scopes,
             errors: Vec::new(),
         };
         analyzer.analyze_stmt_list(0, &program.body, true);
@@ -3887,6 +4787,7 @@ impl ScopeAnalyzer {
         id
     }
 
+    #[inline]
     fn nearest_var_scope(&self, mut scope: ScopeId) -> ScopeId {
         loop {
             match self.scopes[scope].kind {
@@ -3902,6 +4803,7 @@ impl ScopeAnalyzer {
         }
     }
 
+    #[inline]
     fn nearest_function_scope(&self, mut scope: ScopeId) -> Option<ScopeId> {
         loop {
             if self.scopes[scope].kind == ScopeKind::Function {
@@ -3911,10 +4813,12 @@ impl ScopeAnalyzer {
         }
     }
 
+    #[inline(always)]
     fn is_strict(&self, scope: ScopeId) -> bool {
         self.scopes[scope].strict
     }
 
+    #[inline]
     fn check_strict_binding_name(&mut self, scope: ScopeId, name: &str) {
         if self.is_strict(scope) && is_strict_forbidden_binding(name) {
             self.errors.push(ScopeError::StrictReservedName {
@@ -3924,12 +4828,17 @@ impl ScopeAnalyzer {
         }
     }
 
-    fn declare_binding(&mut self, scope: ScopeId, name: &str, kind: BindingKind, initialized: bool) {
+    fn declare_binding(
+        &mut self,
+        scope: ScopeId,
+        name: &str,
+        kind: BindingKind,
+        initialized: bool,
+    ) {
         self.check_strict_binding_name(scope, name);
 
         if kind == BindingKind::Var {
             let var_scope = self.nearest_var_scope(scope);
-            // Check for lexical conflict along the chain from `scope` up to `var_scope`
             let mut cur = scope;
             loop {
                 if let Some(existing) = self.scopes[cur].bindings.get(name) {
@@ -3953,20 +4862,27 @@ impl ScopeAnalyzer {
             if !target.hoisted_vars.iter().any(|v| v == name) {
                 target.hoisted_vars.push(name.to_string());
             }
-            target.bindings.entry(name.to_string()).or_insert(BindingInfo {
-                name: name.to_string(),
-                kind: BindingKind::Var,
-                initialized: true,
-                captured: false,
-            });
+            if !target.bindings.contains_key(name) {
+                let owned = name.to_string();
+                target.bindings.insert(
+                    owned.clone(),
+                    BindingInfo {
+                        name: owned,
+                        kind: BindingKind::Var,
+                        initialized: true,
+                        captured: false,
+                    },
+                );
+            }
             return;
         }
 
-        // Lexical / function / param / catch / import binding
         if let Some(existing) = self.scopes[scope].bindings.get(name) {
             let conflict = kind.is_lexical()
                 || existing.kind.is_lexical()
-                || (kind == BindingKind::Function && existing.kind == BindingKind::Function && self.is_strict(scope));
+                || (kind == BindingKind::Function
+                    && existing.kind == BindingKind::Function
+                    && self.is_strict(scope));
             if conflict {
                 self.errors.push(ScopeError::DuplicateDeclaration {
                     scope,
@@ -3975,10 +4891,11 @@ impl ScopeAnalyzer {
                 return;
             }
         }
+        let owned = name.to_string();
         self.scopes[scope].bindings.insert(
-            name.to_string(),
+            owned.clone(),
             BindingInfo {
-                name: name.to_string(),
+                name: owned,
                 kind,
                 initialized,
                 captured: false,
@@ -3986,30 +4903,31 @@ impl ScopeAnalyzer {
         );
     }
 
+    #[inline]
     fn mark_initialized(&mut self, scope: ScopeId, name: &str) {
         if let Some(b) = self.scopes[scope].bindings.get_mut(name) {
             b.initialized = true;
         }
     }
 
-    fn collect_pattern_names(pat: &Pattern, out: &mut Vec<String>) {
+    fn for_each_pattern_name<'a, F: FnMut(&'a str)>(pat: &'a Pattern, f: &mut F) {
         match pat {
-            Pattern::Ident(n) => out.push(n.clone()),
-            Pattern::Assign { left, .. } => Self::collect_pattern_names(left, out),
+            Pattern::Ident(n) => f(n.as_str()),
+            Pattern::Assign { left, .. } => Self::for_each_pattern_name(left, f),
             Pattern::Array { elements, rest } => {
                 for el in elements.iter().flatten() {
-                    Self::collect_pattern_names(el, out);
+                    Self::for_each_pattern_name(el, f);
                 }
                 if let Some(r) = rest {
-                    Self::collect_pattern_names(r, out);
+                    Self::for_each_pattern_name(r, f);
                 }
             }
             Pattern::Object { props, rest } => {
                 for p in props {
-                    Self::collect_pattern_names(&p.value, out);
+                    Self::for_each_pattern_name(&p.value, f);
                 }
                 if let Some(r) = rest {
-                    Self::collect_pattern_names(r, out);
+                    Self::for_each_pattern_name(r, f);
                 }
             }
             Pattern::Member(_) => {}
@@ -4018,42 +4936,30 @@ impl ScopeAnalyzer {
 
     /// Pass 1 (hoisting & TDZ pre-registration) + Pass 2 (ordered traversal) on a statement list.
     fn analyze_stmt_list(&mut self, scope: ScopeId, stmts: &[Stmt], defer_func_bodies: bool) {
-        // Pre-pass: register hoisted `var`, `function`, `import`, and uninitialized TDZ lexical bindings
         for stmt in stmts {
             self.predeclare_stmt(scope, stmt);
         }
-
-        // Main pass: walk statements in execution order
         for stmt in stmts {
             self.visit_stmt(scope, stmt, defer_func_bodies);
         }
     }
 
+    fn predeclare_var_decl(&mut self, scope: ScopeId, kind: VarKind, decls: &[VarDeclarator]) {
+        let (bk, init) = match kind {
+            VarKind::Var => (BindingKind::Var, true),
+            VarKind::Let => (BindingKind::Let, false),
+            VarKind::Const => (BindingKind::Const, false),
+        };
+        for d in decls {
+            Self::for_each_pattern_name(&d.id, &mut |n| {
+                self.declare_binding(scope, n, bk, init);
+            });
+        }
+    }
+
     fn predeclare_stmt(&mut self, scope: ScopeId, stmt: &Stmt) {
         match stmt {
-            Stmt::VarDecl { kind, decls, .. } => {
-                let mut names = Vec::new();
-                for d in decls {
-                    Self::collect_pattern_names(&d.id, &mut names);
-                }
-                match kind {
-                    VarKind::Var => {
-                        for n in names {
-                            self.declare_binding(scope, &n, BindingKind::Var, true);
-                        }
-                    }
-                    VarKind::Let => {
-                        for n in names {
-                            self.declare_binding(scope, &n, BindingKind::Let, false);
-                        }
-                    }
-                    VarKind::Const => {
-                        for n in names {
-                            self.declare_binding(scope, &n, BindingKind::Const, false);
-                        }
-                    }
-                }
-            }
+            Stmt::VarDecl { kind, decls, .. } => self.predeclare_var_decl(scope, *kind, decls),
             Stmt::FuncDecl(f) => {
                 self.declare_binding(scope, &f.name, BindingKind::Function, true);
             }
@@ -4085,7 +4991,6 @@ impl ScopeAnalyzer {
                     self.declare_binding(scope, name, BindingKind::Class, false);
                 }
             }
-            // Hoist nested `var` declarations from blocks / control flow
             Stmt::Block(inner) => {
                 for s in inner {
                     self.hoist_vars_only(scope, s);
@@ -4110,12 +5015,10 @@ impl ScopeAnalyzer {
                     decls,
                 }) = init
                 {
-                    let mut names = Vec::new();
                     for d in decls {
-                        Self::collect_pattern_names(&d.id, &mut names);
-                    }
-                    for n in names {
-                        self.declare_binding(scope, &n, BindingKind::Var, true);
+                        Self::for_each_pattern_name(&d.id, &mut |n| {
+                            self.declare_binding(scope, n, BindingKind::Var, true);
+                        });
                     }
                 }
                 self.hoist_vars_only(scope, body);
@@ -4126,11 +5029,9 @@ impl ScopeAnalyzer {
                     id,
                 } = left
                 {
-                    let mut names = Vec::new();
-                    Self::collect_pattern_names(id, &mut names);
-                    for n in names {
-                        self.declare_binding(scope, &n, BindingKind::Var, true);
-                    }
+                    Self::for_each_pattern_name(id, &mut |n| {
+                        self.declare_binding(scope, n, BindingKind::Var, true);
+                    });
                 }
                 self.hoist_vars_only(scope, body);
             }
@@ -4171,12 +5072,10 @@ impl ScopeAnalyzer {
                 decls,
                 ..
             } => {
-                let mut names = Vec::new();
                 for d in decls {
-                    Self::collect_pattern_names(&d.id, &mut names);
-                }
-                for n in names {
-                    self.declare_binding(scope, &n, BindingKind::Var, true);
+                    Self::for_each_pattern_name(&d.id, &mut |n| {
+                        self.declare_binding(scope, n, BindingKind::Var, true);
+                    });
                 }
             }
             Stmt::Block(stmts) => {
@@ -4232,6 +5131,28 @@ impl ScopeAnalyzer {
         }
     }
 
+    fn visit_var_decl(&mut self, scope: ScopeId, kind: VarKind, decls: &[VarDeclarator]) {
+        for d in decls {
+            if kind == VarKind::Const && d.init.is_none() {
+                Self::for_each_pattern_name(&d.id, &mut |n| {
+                    self.errors.push(ScopeError::ConstMissingInitializer {
+                        scope,
+                        name: n.to_string(),
+                    });
+                });
+            }
+            self.visit_pattern_defaults(scope, &d.id);
+            if let Some(init) = &d.init {
+                self.visit_expr(scope, init);
+            }
+            if kind != VarKind::Var {
+                Self::for_each_pattern_name(&d.id, &mut |n| {
+                    self.mark_initialized(scope, n);
+                });
+            }
+        }
+    }
+
     fn visit_stmt(&mut self, scope: ScopeId, stmt: &Stmt, _defer: bool) {
         match stmt {
             Stmt::Empty | Stmt::Debugger | Stmt::Import(_) => {}
@@ -4240,32 +5161,7 @@ impl ScopeAnalyzer {
                 self.analyze_stmt_list(block_scope, stmts, true);
             }
             Stmt::Expr(expr) => self.visit_expr(scope, expr),
-            Stmt::VarDecl { kind, decls, .. } => {
-                for d in decls {
-                    if *kind == VarKind::Const && d.init.is_none() {
-                        let mut names = Vec::new();
-                        Self::collect_pattern_names(&d.id, &mut names);
-                        for n in names {
-                            self.errors.push(ScopeError::ConstMissingInitializer {
-                                scope,
-                                name: n,
-                            });
-                        }
-                    }
-                    // Visit default expressions inside pattern & initializer BEFORE marking initialized (TDZ!)
-                    self.visit_pattern_defaults(scope, &d.id);
-                    if let Some(init) = &d.init {
-                        self.visit_expr(scope, init);
-                    }
-                    if *kind != VarKind::Var {
-                        let mut names = Vec::new();
-                        Self::collect_pattern_names(&d.id, &mut names);
-                        for n in names {
-                            self.mark_initialized(scope, &n);
-                        }
-                    }
-                }
-            }
+            Stmt::VarDecl { kind, decls, .. } => self.visit_var_decl(scope, *kind, decls),
             Stmt::If {
                 test,
                 consequent,
@@ -4295,13 +5191,8 @@ impl ScopeAnalyzer {
                 if let Some(init) = init {
                     match init {
                         ForInit::VarDecl { kind, decls } => {
-                            let s = Stmt::VarDecl {
-                                kind: *kind,
-                                decls: decls.clone(),
-                                span: Span::default(),
-                            };
-                            self.predeclare_stmt(for_scope, &s);
-                            self.visit_stmt(for_scope, &s, true);
+                            self.predeclare_var_decl(for_scope, *kind, decls);
+                            self.visit_var_decl(for_scope, *kind, decls);
                         }
                         ForInit::Expr(e) => self.visit_expr(for_scope, e),
                     }
@@ -4319,16 +5210,14 @@ impl ScopeAnalyzer {
                 self.visit_expr(scope, right);
                 match left {
                     ForEachLeft::VarDecl { kind, id } => {
-                        let mut names = Vec::new();
-                        Self::collect_pattern_names(id, &mut names);
                         let bk = match kind {
                             VarKind::Var => BindingKind::Var,
                             VarKind::Let => BindingKind::Let,
                             VarKind::Const => BindingKind::Const,
                         };
-                        for n in names {
-                            self.declare_binding(loop_scope, &n, bk, true);
-                        }
+                        Self::for_each_pattern_name(id, &mut |n| {
+                            self.declare_binding(loop_scope, n, bk, true);
+                        });
                     }
                     ForEachLeft::Pattern(p) => self.visit_pattern_assign(loop_scope, p),
                 }
@@ -4366,11 +5255,9 @@ impl ScopeAnalyzer {
                 if let Some(h) = handler {
                     let catch_scope = self.push_scope(scope, ScopeKind::Catch, false);
                     if let Some(p) = &h.param {
-                        let mut names = Vec::new();
-                        Self::collect_pattern_names(p, &mut names);
-                        for n in names {
-                            self.declare_binding(catch_scope, &n, BindingKind::CatchParam, true);
-                        }
+                        Self::for_each_pattern_name(p, &mut |n| {
+                            self.declare_binding(catch_scope, n, BindingKind::CatchParam, true);
+                        });
                     }
                     self.analyze_stmt_list(catch_scope, &h.body, true);
                 }
@@ -4380,7 +5267,7 @@ impl ScopeAnalyzer {
                 }
             }
             Stmt::FuncDecl(f) => {
-                self.analyze_function(scope, None, &f.params, &f.body);
+                self.analyze_function_body(scope, None, &f.params, FunctionBody::Block(&f.body));
             }
             Stmt::ClassDecl(c) => {
                 self.analyze_class(scope, c);
@@ -4390,7 +5277,9 @@ impl ScopeAnalyzer {
             }
             Stmt::Export(exp) => match exp {
                 ExportDecl::DefaultExpr(e) => self.visit_expr(scope, e),
-                ExportDecl::DefaultFunc(f) => self.analyze_function(scope, None, &f.params, &f.body),
+                ExportDecl::DefaultFunc(f) => {
+                    self.analyze_function_body(scope, None, &f.params, FunctionBody::Block(&f.body))
+                }
                 ExportDecl::DefaultClass(c) => {
                     self.analyze_class(scope, c);
                     if let Some(name) = &c.name {
@@ -4411,48 +5300,77 @@ impl ScopeAnalyzer {
         }
     }
 
-    fn analyze_function(
+    fn analyze_function_body<'a>(
         &mut self,
         parent: ScopeId,
         expr_name: Option<&str>,
-        params: &[Param],
-        body: &[Stmt],
+        params: &'a [Param],
+        body: FunctionBody<'a>,
     ) {
-        let strict = self.is_strict(parent) || has_use_strict_directive(body);
+        let body_strict = match body {
+            FunctionBody::Block(stmts) => has_use_strict_directive(stmts),
+            FunctionBody::ArrowExpr(_) => false,
+        };
+        let strict = self.is_strict(parent) || body_strict;
         let fn_scope = self.push_scope(parent, ScopeKind::Function, strict);
 
         if let Some(name) = expr_name {
             self.declare_binding(fn_scope, name, BindingKind::Function, true);
         }
 
-        let has_non_simple_params = params
-            .iter()
-            .any(|p| p.is_rest || p.default.is_some() || !matches!(p.pattern, Pattern::Ident(_)));
+        let check_dups = strict
+            || params.iter().any(|p| {
+                p.is_rest || p.default.is_some() || !matches!(p.pattern, Pattern::Ident(_))
+            });
 
-        let mut seen_params = BTreeSet::new();
+        // Fast stack-allocated duplicate check for <= 16 parameters (zero heap allocs);
+        // spills to BTreeSet<&str> only for unusually wide parameter lists.
+        let mut small_seen: [&'a str; 16] = [""; 16];
+        let mut small_len: usize = 0;
+        let mut overflow_seen: Option<BTreeSet<&'a str>> = None;
+
         for p in params {
             self.visit_pattern_defaults(fn_scope, &p.pattern);
             if let Some(def) = &p.default {
                 self.visit_expr(fn_scope, def);
             }
-            let mut names = Vec::new();
-            Self::collect_pattern_names(&p.pattern, &mut names);
-            for n in names {
-                if (strict || has_non_simple_params) && !seen_params.insert(n.clone()) {
-                    self.errors.push(ScopeError::DuplicateParameter {
-                        scope: fn_scope,
-                        name: n.clone(),
-                    });
+            Self::for_each_pattern_name(&p.pattern, &mut |n: &'a str| {
+                if check_dups {
+                    let is_dup = if let Some(set) = overflow_seen.as_mut() {
+                        !set.insert(n)
+                    } else if small_seen[..small_len].contains(&n) {
+                        true
+                    } else if small_len < small_seen.len() {
+                        small_seen[small_len] = n;
+                        small_len += 1;
+                        false
+                    } else {
+                        let mut set = BTreeSet::new();
+                        for &s in &small_seen {
+                            set.insert(s);
+                        }
+                        let dup = !set.insert(n);
+                        overflow_seen = Some(set);
+                        dup
+                    };
+                    if is_dup {
+                        self.errors.push(ScopeError::DuplicateParameter {
+                            scope: fn_scope,
+                            name: n.to_string(),
+                        });
+                    }
                 }
-                self.declare_binding(fn_scope, &n, BindingKind::Param, true);
-            }
+                self.declare_binding(fn_scope, n, BindingKind::Param, true);
+            });
         }
 
-        self.analyze_stmt_list(fn_scope, body, true);
+        match body {
+            FunctionBody::Block(stmts) => self.analyze_stmt_list(fn_scope, stmts, true),
+            FunctionBody::ArrowExpr(e) => self.visit_expr(fn_scope, e),
+        }
     }
 
     fn analyze_class(&mut self, parent: ScopeId, class: &ClassDecl) {
-        // Class bodies are always strict mode in ES6+
         let class_scope = self.push_scope(parent, ScopeKind::Class, true);
         if let Some(name) = &class.name {
             self.declare_binding(class_scope, name, BindingKind::Class, true);
@@ -4466,7 +5384,12 @@ impl ScopeAnalyzer {
                     if let PropertyKey::Computed(e) = &m.key {
                         self.visit_expr(class_scope, e);
                     }
-                    self.analyze_function(class_scope, None, &m.params, &m.body);
+                    self.analyze_function_body(
+                        class_scope,
+                        None,
+                        &m.params,
+                        FunctionBody::Block(&m.body),
+                    );
                 }
                 ClassMember::Field(f) => {
                     if let PropertyKey::Computed(e) = &f.key {
@@ -4587,7 +5510,12 @@ impl ScopeAnalyzer {
                             if let PropertyKey::Computed(e) = &m.key {
                                 self.visit_expr(scope, e);
                             }
-                            self.analyze_function(scope, None, &m.params, &m.body);
+                            self.analyze_function_body(
+                                scope,
+                                None,
+                                &m.params,
+                                FunctionBody::Block(&m.body),
+                            );
                         }
                         ObjectProp::Spread(e) => self.visit_expr(scope, e),
                     }
@@ -4596,14 +5524,19 @@ impl ScopeAnalyzer {
             Expr::Function {
                 name, params, body, ..
             } => {
-                self.analyze_function(scope, name.as_deref(), params, body);
+                self.analyze_function_body(
+                    scope,
+                    name.as_deref(),
+                    params,
+                    FunctionBody::Block(body),
+                );
             }
             Expr::Arrow { params, body, .. } => {
-                let stmts = match body {
-                    ArrowBody::Block(s) => s.clone(),
-                    ArrowBody::Expr(e) => vec![Stmt::Return(Some((**e).clone()))],
+                let fb = match body {
+                    ArrowBody::Block(s) => FunctionBody::Block(s),
+                    ArrowBody::Expr(e) => FunctionBody::ArrowExpr(e),
                 };
-                self.analyze_function(scope, None, params, &stmts);
+                self.analyze_function_body(scope, None, params, fb);
             }
             Expr::Class(c) => self.analyze_class(scope, c),
             Expr::Unary { op, arg } => {
@@ -4691,43 +5624,47 @@ impl ScopeAnalyzer {
         let mut cur = from_scope;
         let mut crossed_function = false;
         loop {
-            if let Some(binding) = self.scopes[cur].bindings.get(name).cloned() {
-                // TDZ check: synchronous access in same function/block before initializer
-                if !crossed_function && binding.kind.is_lexical() && !binding.initialized {
-                    self.errors.push(ScopeError::TdzViolation {
-                        scope: from_scope,
-                        name: name.to_string(),
-                    });
-                }
+            if !self.scopes[cur].bindings.is_empty() {
+                if let Some(binding) = self.scopes[cur].bindings.get(name) {
+                    let kind = binding.kind;
+                    let initialized = binding.initialized;
 
-                // Const / import reassignment check
-                if is_write && binding.kind.is_immutable() {
-                    self.errors.push(ScopeError::ConstReassignment {
-                        scope: from_scope,
-                        name: name.to_string(),
-                    });
-                }
-
-                // Closure capture: crossed at least one function boundary and target is not global
-                if crossed_function && self.scopes[cur].kind != ScopeKind::Global {
-                    if let Some(b) = self.scopes[cur].bindings.get_mut(name) {
-                        b.captured = true;
-                    }
-                    let capture_owner = self.nearest_function_scope(from_scope).unwrap_or(from_scope);
-                    let already = self.scopes[capture_owner]
-                        .captures
-                        .iter()
-                        .any(|c| c.name == name && c.from_scope == cur);
-                    if !already {
-                        self.scopes[capture_owner].captures.push(CapturedVar {
+                    if !crossed_function && kind.is_lexical() && !initialized {
+                        self.errors.push(ScopeError::TdzViolation {
+                            scope: from_scope,
                             name: name.to_string(),
-                            from_scope: cur,
-                            to_scope: capture_owner,
-                            is_mutable: !binding.kind.is_immutable(),
                         });
                     }
+
+                    if is_write && kind.is_immutable() {
+                        self.errors.push(ScopeError::ConstReassignment {
+                            scope: from_scope,
+                            name: name.to_string(),
+                        });
+                    }
+
+                    if crossed_function && self.scopes[cur].kind != ScopeKind::Global {
+                        if let Some(b) = self.scopes[cur].bindings.get_mut(name) {
+                            b.captured = true;
+                        }
+                        let capture_owner = self
+                            .nearest_function_scope(from_scope)
+                            .unwrap_or(from_scope);
+                        let already = self.scopes[capture_owner]
+                            .captures
+                            .iter()
+                            .any(|c| c.name == name && c.from_scope == cur);
+                        if !already {
+                            self.scopes[capture_owner].captures.push(CapturedVar {
+                                name: name.to_string(),
+                                from_scope: cur,
+                                to_scope: capture_owner,
+                                is_mutable: !kind.is_immutable(),
+                            });
+                        }
+                    }
+                    return;
                 }
-                return;
             }
 
             if self.scopes[cur].kind == ScopeKind::Function {
