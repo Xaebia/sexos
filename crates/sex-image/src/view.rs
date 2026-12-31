@@ -33,11 +33,7 @@ pub fn rotate_into(src: &[u32], (w, h): (usize, usize), turns: u8, dst: &mut [u3
     match turns {
         0 => dst.copy_from_slice(src),
         1 => rotate_90_cw(src, w, h, dst),
-        2 => {
-            for (d, &s) in dst.iter_mut().zip(src.iter().rev()) {
-                *d = s;
-            }
-        }
+        2 => crate::simd::reverse_u32s(src, dst),
         _ => rotate_270_cw(src, w, h, dst),
     }
     (ow, oh)
@@ -57,7 +53,6 @@ fn rotate_90_cw(src: &[u32], w: usize, h: usize, dst: &mut [u32]) {
         let mut tx = 0;
         while tx < w4 {
             let tx_end = (tx + ROTATE_TILE).min(w4);
-            let tile_w = tx_end - tx;
             let dst_band = &mut dst[tx * h..tx_end * h];
             let mut y = ty;
             while y < ty_end {
@@ -66,19 +61,9 @@ fn rotate_90_cw(src: &[u32], w: usize, h: usize, dst: &mut [u32]) {
                 let r1_strip = &src[(y + 1) * w + tx..(y + 1) * w + tx_end];
                 let r2_strip = &src[(y + 2) * w + tx..(y + 2) * w + tx_end];
                 let r3_strip = &src[(y + 3) * w + tx..(y + 3) * w + tx_end];
-                let mut x_off = 0;
-                while x_off < tile_w {
-                    let r0 = &r0_strip[x_off..x_off + 4];
-                    let r1 = &r1_strip[x_off..x_off + 4];
-                    let r2 = &r2_strip[x_off..x_off + 4];
-                    let r3 = &r3_strip[x_off..x_off + 4];
-                    let d0 = x_off * h + dst_x;
-                    dst_band[d0..d0 + 4].copy_from_slice(&[r3[0], r2[0], r1[0], r0[0]]);
-                    dst_band[d0 + h..d0 + h + 4].copy_from_slice(&[r3[1], r2[1], r1[1], r0[1]]);
-                    dst_band[d0 + 2 * h..d0 + 2 * h + 4].copy_from_slice(&[r3[2], r2[2], r1[2], r0[2]]);
-                    dst_band[d0 + 3 * h..d0 + 3 * h + 4].copy_from_slice(&[r3[3], r2[3], r1[3], r0[3]]);
-                    x_off += 4;
-                }
+                crate::simd::rotate_90_cw_strip4(
+                    r0_strip, r1_strip, r2_strip, r3_strip, dst_band, h, dst_x,
+                );
                 y += 4;
             }
             tx = tx_end;
@@ -117,7 +102,6 @@ fn rotate_270_cw(src: &[u32], w: usize, h: usize, dst: &mut [u32]) {
         let mut tx = 0;
         while tx < w4 {
             let tx_end = (tx + ROTATE_TILE).min(w4);
-            let tile_w = tx_end - tx;
             let dst_row_base = w - tx_end;
             let dst_band = &mut dst[dst_row_base * h..(w - tx) * h];
             let mut y = ty;
@@ -126,19 +110,9 @@ fn rotate_270_cw(src: &[u32], w: usize, h: usize, dst: &mut [u32]) {
                 let r1_strip = &src[(y + 1) * w + tx..(y + 1) * w + tx_end];
                 let r2_strip = &src[(y + 2) * w + tx..(y + 2) * w + tx_end];
                 let r3_strip = &src[(y + 3) * w + tx..(y + 3) * w + tx_end];
-                let mut x_off = 0;
-                while x_off < tile_w {
-                    let r0 = &r0_strip[x_off..x_off + 4];
-                    let r1 = &r1_strip[x_off..x_off + 4];
-                    let r2 = &r2_strip[x_off..x_off + 4];
-                    let r3 = &r3_strip[x_off..x_off + 4];
-                    let d0 = (tile_w - x_off - 4) * h + y;
-                    dst_band[d0..d0 + 4].copy_from_slice(&[r0[3], r1[3], r2[3], r3[3]]);
-                    dst_band[d0 + h..d0 + h + 4].copy_from_slice(&[r0[2], r1[2], r2[2], r3[2]]);
-                    dst_band[d0 + 2 * h..d0 + 2 * h + 4].copy_from_slice(&[r0[1], r1[1], r2[1], r3[1]]);
-                    dst_band[d0 + 3 * h..d0 + 3 * h + 4].copy_from_slice(&[r0[0], r1[0], r2[0], r3[0]]);
-                    x_off += 4;
-                }
+                crate::simd::rotate_270_cw_strip4(
+                    r0_strip, r1_strip, r2_strip, r3_strip, dst_band, h, y,
+                );
                 y += 4;
             }
             tx = tx_end;
@@ -223,6 +197,127 @@ pub fn view_into(src: &[u32], (w, h): (usize, usize), pct: u32, pan: (usize, usi
             }
             if copy_w < ow {
                 dst_row[copy_w..].fill(row[max_x]);
+            }
+        }
+        return (ow, oh);
+    }
+
+    // Exact 3/4 horizontal scale (`pct == 75`, `sw * 4 == w * 3`): streaming 16->12 SIMD shuffle.
+    if sw.checked_mul(4) == w.checked_mul(3) {
+        let lead = ((3 - (pan.0 % 3)) % 3).min(ow);
+        let s0 = ((pan.0 + lead) / 3).saturating_mul(4);
+        let groups = ((ow - lead) / 12).min(w.saturating_sub(s0) / 16);
+        let body_end = lead + groups * 12;
+        let mut prev_sy = usize::MAX;
+        for oy in 0..oh {
+            let sy = ((pan.1 + oy) * h / sh).min(max_y);
+            if oy > 0 && sy == prev_sy {
+                let (head, tail) = out.split_at_mut(oy * ow);
+                tail[..ow].copy_from_slice(&head[(oy - 1) * ow..oy * ow]);
+                continue;
+            }
+            prev_sy = sy;
+            let row = &src[sy * w..sy * w + w];
+            let dst_row = &mut out[oy * ow..oy * ow + ow];
+            for ox in 0..lead {
+                dst_row[ox] = row[((pan.0 + ox) * w / sw).min(max_x)];
+            }
+            if groups > 0 {
+                crate::simd::resample_row_3_of_4(
+                    &row[s0..s0 + groups * 16],
+                    &mut dst_row[lead..body_end],
+                );
+            }
+            for ox in body_end..ow {
+                dst_row[ox] = row[((pan.0 + ox) * w / sw).min(max_x)];
+            }
+        }
+        return (ow, oh);
+    }
+
+    // Exact 3/2 horizontal scale (`pct == 150`, `sw * 2 == w * 3`): streaming 8->12 SIMD shuffle.
+    if sw.checked_mul(2) == w.checked_mul(3) {
+        let lead = ((3 - (pan.0 % 3)) % 3).min(ow);
+        let s0 = ((pan.0 + lead) / 3).saturating_mul(2);
+        let groups = ((ow - lead) / 12).min(w.saturating_sub(s0) / 8);
+        let body_end = lead + groups * 12;
+        let mut prev_sy = usize::MAX;
+        for oy in 0..oh {
+            let sy = ((pan.1 + oy) * h / sh).min(max_y);
+            if oy > 0 && sy == prev_sy {
+                let (head, tail) = out.split_at_mut(oy * ow);
+                tail[..ow].copy_from_slice(&head[(oy - 1) * ow..oy * ow]);
+                continue;
+            }
+            prev_sy = sy;
+            let row = &src[sy * w..sy * w + w];
+            let dst_row = &mut out[oy * ow..oy * ow + ow];
+            for ox in 0..lead {
+                dst_row[ox] = row[((pan.0 + ox) * w / sw).min(max_x)];
+            }
+            if groups > 0 {
+                crate::simd::resample_row_3_of_2(
+                    &row[s0..s0 + groups * 8],
+                    &mut dst_row[lead..body_end],
+                );
+            }
+            for ox in body_end..ow {
+                dst_row[ox] = row[((pan.0 + ox) * w / sw).min(max_x)];
+            }
+        }
+        return (ow, oh);
+    }
+
+    // Exact 2x horizontal scale (`pct == 200`, `sw == 2 * w`): streaming pixel duplicate.
+    if sw == w.saturating_mul(2) {
+        let lead = (pan.0 & 1).min(ow);
+        let s0 = (pan.0 + lead) / 2;
+        let pairs = ((ow - lead) / 2).min(w.saturating_sub(s0));
+        let body_end = lead + pairs * 2;
+        let mut prev_sy = usize::MAX;
+        for oy in 0..oh {
+            let sy = ((pan.1 + oy) * h / sh).min(max_y);
+            if oy > 0 && sy == prev_sy {
+                let (head, tail) = out.split_at_mut(oy * ow);
+                tail[..ow].copy_from_slice(&head[(oy - 1) * ow..oy * ow]);
+                continue;
+            }
+            prev_sy = sy;
+            let row = &src[sy * w..sy * w + w];
+            let dst_row = &mut out[oy * ow..oy * ow + ow];
+            if lead == 1 {
+                dst_row[0] = row[(pan.0 / 2).min(max_x)];
+            }
+            if pairs > 0 {
+                crate::simd::resample_row_x2(&row[s0..s0 + pairs], &mut dst_row[lead..body_end]);
+            }
+            for ox in body_end..ow {
+                dst_row[ox] = row[((pan.0 + ox) / 2).min(max_x)];
+            }
+        }
+        return (ow, oh);
+    }
+
+    // Exact 0.5x horizontal scale (`pct == 50`, `sw * 2 == w`): streaming even-pixel decimation.
+    if sw.checked_mul(2) == Some(w) {
+        let s0 = pan.0.saturating_mul(2);
+        let count = ow.min(w.saturating_sub(s0) / 2);
+        let mut prev_sy = usize::MAX;
+        for oy in 0..oh {
+            let sy = ((pan.1 + oy) * h / sh).min(max_y);
+            if oy > 0 && sy == prev_sy {
+                let (head, tail) = out.split_at_mut(oy * ow);
+                tail[..ow].copy_from_slice(&head[(oy - 1) * ow..oy * ow]);
+                continue;
+            }
+            prev_sy = sy;
+            let row = &src[sy * w..sy * w + w];
+            let dst_row = &mut out[oy * ow..oy * ow + ow];
+            if count > 0 {
+                crate::simd::resample_row_half(&row[s0..s0 + count * 2], &mut dst_row[..count]);
+            }
+            if count < ow {
+                dst_row[count..].fill(row[max_x]);
             }
         }
         return (ow, oh);
