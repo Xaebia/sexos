@@ -474,7 +474,7 @@ int main(void)
    nvkmd_mem_unref(again);
    assert(map_count == maps_with);
    assert(nvkmd_dev_alloc_mem(dev, NULL, 1u << 20, 0, NVKMD_MEM_LOCAL | NVKMD_MEM_CAN_MAP, &again) == VK_SUCCESS);
-   assert(again->va->addr == again_addr && map_count == maps_with);
+   assert(again->va->addr == again_addr && map_count == maps_with && again->zeroed);
    assert(nvkmd_mem_map(again, NULL, NVKMD_MEM_MAP_RDWR, NULL, &again_map) == VK_SUCCESS);
    assert(((const uint8_t *)again_map)[0] == 0 && ((const uint8_t *)again_map)[(1u << 20) - 1] == 0);
    nvkmd_mem_unref(again);
@@ -499,6 +499,39 @@ int main(void)
       if (round % 4)
          usleep(round % 4 * 200);
    }
+
+   /* An application's block that nobody asked to be zero comes back as it was left,
+    * and is never cleared; asked for, it is zero. */
+   const enum nvkmd_mem_flags theirs = NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP | NVKMD_MEM_CLIENT;
+   struct sexos_nvk_memory_trace cost;
+   sexos_nvk_memory_trace_take(&cost);
+   assert(cost.washes != 0 && cost.reused != 0);
+   for (unsigned round = 0; round < 50; round++) {
+      struct nvkmd_mem *m;
+      void *map;
+      assert(nvkmd_dev_alloc_mem(dev, NULL, 2u << 20, 0, theirs, &m) == VK_SUCCESS);
+      assert(m->flags == (theirs | NVKMD_MEM_COHERENT) && !m->zeroed);
+      assert(nvkmd_mem_map(m, NULL, NVKMD_MEM_MAP_RDWR, NULL, &map) == VK_SUCCESS);
+      assert(((const uint8_t *)map)[(2u << 20) - 1] == (round ? 0x5a : 0));
+      memset((uint8_t *)map + (2u << 20) - 64, 0x5a, 64);
+      nvkmd_mem_unref(m);
+   }
+   sexos_nvk_memory_trace_take(&cost);
+   assert(cost.washes == 0 && cost.cleared_bytes == 0 && cost.fresh == 1 && cost.reused == 49);
+   for (unsigned round = 0; round < 8; round++) {
+      struct nvkmd_mem *m;
+      void *map;
+      assert(nvkmd_dev_alloc_mem(dev, NULL, 2u << 20, 0, theirs | NVKMD_MEM_ZERO, &m) == VK_SUCCESS);
+      assert(m->flags == (theirs | NVKMD_MEM_COHERENT) && m->zeroed);
+      assert(nvkmd_mem_map(m, NULL, NVKMD_MEM_MAP_RDWR, NULL, &map) == VK_SUCCESS);
+      assert(((const uint8_t *)map)[(2u << 20) - 1] == 0 && ((const uint8_t *)map)[0] == 0);
+      memset(map, 0x5a, 2u << 20);
+      nvkmd_mem_unref(m);
+      if (round % 2)
+         usleep(20000);
+   }
+   sexos_nvk_memory_trace_take(&cost);
+   assert(cost.cleared_bytes >= 2u << 20 && cost.fresh == 0);
 
    /* Large device-local memory nobody maps lives in VRAM, 16 MiB a piece;
     * short of VRAM it falls back to system memory, giving every piece back. */
