@@ -584,9 +584,8 @@ impl CoWSlideJournal {
         }
         let target_pos = self
             .commits
-            .iter()
-            .position(|c| c.tx_id == target_tx_id)
-            .ok_or(JournalError::UnknownTransaction(target_tx_id))?;
+            .binary_search_by_key(&target_tx_id, |c| c.tx_id)
+            .map_err(|_| JournalError::UnknownTransaction(target_tx_id))?;
 
         let mut state = MaterializedState::empty();
         let mut expected_parent_tx = 0u64;
@@ -614,7 +613,10 @@ impl CoWSlideJournal {
         if self.commits.is_empty() {
             return Err(JournalError::EmptyJournal);
         }
-        let Some(target_pos) = self.commits.iter().position(|c| c.tx_id == target_tx_id) else {
+        let Ok(target_pos) = self
+            .commits
+            .binary_search_by_key(&target_tx_id, |c| c.tx_id)
+        else {
             return Err(JournalError::InvalidRollbackTarget(target_tx_id));
         };
 
@@ -663,7 +665,7 @@ impl CoWSlideJournal {
     /// Return the raw WAL frame bytes for a single committed `tx_id`
     /// (for O(delta) append-only persistence to SexOS `sexstore` / block logs).
     pub fn append_record_wal_bytes(&self, tx_id: u64) -> Option<&[u8]> {
-        let pos = self.commits.iter().position(|c| c.tx_id == tx_id)?;
+        let pos = self.commits.binary_search_by_key(&tx_id, |c| c.tx_id).ok()?;
         self.wal_frames.get(pos).map(|v| v.as_slice())
     }
 
@@ -961,6 +963,19 @@ fn apply_ops_readonly(
     header_blobs: &BTreeMap<ContentDigest, (Arc<DeckHeader>, Vec<u8>)>,
     slide_blobs: &BTreeMap<ContentDigest, (Arc<Slide>, Vec<u8>)>,
 ) -> Result<(), JournalError> {
+    // Use O(log N) slide_id -> index map when batch has many ops (eliminates O(N^2) scans).
+    let use_index = ops.len() > 8 || state.slides.len() > 16;
+    let mut id_to_idx: BTreeMap<u64, usize> = if use_index {
+        state
+            .slides
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, _))| (id, i))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
     for op in ops {
         match op {
             SlideDeltaOp::UpdateDeckHeader { header_digest, .. } => {
@@ -975,7 +990,12 @@ fn apply_ops_readonly(
                 if !slide_blobs.contains_key(digest) {
                     return Err(JournalError::MissingBlob);
                 }
-                if state.slides.iter().any(|(id, _)| *id == *slide_id) {
+                if use_index {
+                    if id_to_idx.contains_key(slide_id) {
+                        return Err(JournalError::CorruptRecord);
+                    }
+                    id_to_idx.insert(*slide_id, state.slides.len());
+                } else if state.slides.iter().any(|(id, _)| *id == *slide_id) {
                     return Err(JournalError::CorruptRecord);
                 }
                 state.slides.push((*slide_id, *digest));
@@ -989,11 +1009,16 @@ fn apply_ops_readonly(
                 if !slide_blobs.contains_key(new_digest) {
                     return Err(JournalError::MissingBlob);
                 }
-                let entry = state
-                    .slides
-                    .iter_mut()
-                    .find(|(id, _)| *id == *slide_id)
-                    .ok_or(JournalError::CorruptRecord)?;
+                let entry = if use_index {
+                    let &pos = id_to_idx.get(slide_id).ok_or(JournalError::CorruptRecord)?;
+                    &mut state.slides[pos]
+                } else {
+                    state
+                        .slides
+                        .iter_mut()
+                        .find(|(id, _)| *id == *slide_id)
+                        .ok_or(JournalError::CorruptRecord)?
+                };
                 if entry.1 != *old_digest {
                     return Err(JournalError::ContentDigestMismatch);
                 }
@@ -1003,15 +1028,24 @@ fn apply_ops_readonly(
                 slide_id,
                 old_digest,
             } => {
-                let pos = state
-                    .slides
-                    .iter()
-                    .position(|(id, _)| *id == *slide_id)
-                    .ok_or(JournalError::CorruptRecord)?;
+                let pos = if use_index {
+                    id_to_idx.remove(slide_id).ok_or(JournalError::CorruptRecord)?
+                } else {
+                    state
+                        .slides
+                        .iter()
+                        .position(|(id, _)| *id == *slide_id)
+                        .ok_or(JournalError::CorruptRecord)?
+                };
                 if state.slides[pos].1 != *old_digest {
                     return Err(JournalError::ContentDigestMismatch);
                 }
                 state.slides.remove(pos);
+                if use_index {
+                    for (new_idx, &(id, _)) in state.slides.iter().enumerate().skip(pos) {
+                        id_to_idx.insert(id, new_idx);
+                    }
+                }
             }
             SlideDeltaOp::ReorderSlides { slide_ids } => {
                 if slide_ids.len() != state.slides.len() {
@@ -1027,6 +1061,12 @@ fn apply_ops_readonly(
                     reordered.push((id, d));
                 }
                 state.slides = reordered;
+                if use_index {
+                    id_to_idx.clear();
+                    for (i, &(id, _)) in state.slides.iter().enumerate() {
+                        id_to_idx.insert(id, i);
+                    }
+                }
             }
         }
     }
@@ -1041,6 +1081,18 @@ fn apply_ops_mut(
     slide_blobs: &mut BTreeMap<ContentDigest, (Arc<Slide>, Vec<u8>)>,
     dedup_hits: &mut u64,
 ) -> Result<(), JournalError> {
+    let use_index = ops.len() > 8 || state.slides.len() > 16;
+    let mut id_to_idx: BTreeMap<u64, usize> = if use_index {
+        state
+            .slides
+            .iter()
+            .enumerate()
+            .map(|(i, &(id, _))| (id, i))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
     for op in ops {
         match op {
             SlideDeltaOp::UpdateDeckHeader {
@@ -1076,7 +1128,12 @@ fn apply_ops_mut(
                 } else {
                     return Err(JournalError::MissingBlob);
                 }
-                if state.slides.iter().any(|(id, _)| *id == *slide_id) {
+                if use_index {
+                    if id_to_idx.contains_key(slide_id) {
+                        return Err(JournalError::CorruptRecord);
+                    }
+                    id_to_idx.insert(*slide_id, state.slides.len());
+                } else if state.slides.iter().any(|(id, _)| *id == *slide_id) {
                     return Err(JournalError::CorruptRecord);
                 }
                 state.slides.push((*slide_id, *digest));
@@ -1098,11 +1155,16 @@ fn apply_ops_mut(
                 } else {
                     return Err(JournalError::MissingBlob);
                 }
-                let entry = state
-                    .slides
-                    .iter_mut()
-                    .find(|(id, _)| *id == *slide_id)
-                    .ok_or(JournalError::CorruptRecord)?;
+                let entry = if use_index {
+                    let &pos = id_to_idx.get(slide_id).ok_or(JournalError::CorruptRecord)?;
+                    &mut state.slides[pos]
+                } else {
+                    state
+                        .slides
+                        .iter_mut()
+                        .find(|(id, _)| *id == *slide_id)
+                        .ok_or(JournalError::CorruptRecord)?
+                };
                 if entry.1 != *old_digest {
                     return Err(JournalError::ContentDigestMismatch);
                 }
@@ -1112,15 +1174,24 @@ fn apply_ops_mut(
                 slide_id,
                 old_digest,
             } => {
-                let pos = state
-                    .slides
-                    .iter()
-                    .position(|(id, _)| *id == *slide_id)
-                    .ok_or(JournalError::CorruptRecord)?;
+                let pos = if use_index {
+                    id_to_idx.remove(slide_id).ok_or(JournalError::CorruptRecord)?
+                } else {
+                    state
+                        .slides
+                        .iter()
+                        .position(|(id, _)| *id == *slide_id)
+                        .ok_or(JournalError::CorruptRecord)?
+                };
                 if state.slides[pos].1 != *old_digest {
                     return Err(JournalError::ContentDigestMismatch);
                 }
                 state.slides.remove(pos);
+                if use_index {
+                    for (new_idx, &(id, _)) in state.slides.iter().enumerate().skip(pos) {
+                        id_to_idx.insert(id, new_idx);
+                    }
+                }
             }
             SlideDeltaOp::ReorderSlides { slide_ids } => {
                 if slide_ids.len() != state.slides.len() {
@@ -1136,6 +1207,12 @@ fn apply_ops_mut(
                     reordered.push((id, d));
                 }
                 state.slides = reordered;
+                if use_index {
+                    id_to_idx.clear();
+                    for (i, &(id, _)) in state.slides.iter().enumerate() {
+                        id_to_idx.insert(id, i);
+                    }
+                }
             }
         }
     }

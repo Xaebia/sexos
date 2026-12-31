@@ -10,7 +10,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use sex_canvas::{Canvas, Color, Rect};
 use sex_font::Weight;
@@ -18,7 +17,8 @@ use sex_font::Weight;
 pub use crate::animation::{BuildEffect, BuildStep, BuildTrigger};
 use crate::deck::{Deck, Slide};
 use crate::elements::SlideElement;
-use crate::render::{draw_text_run, render_slide};
+use crate::glyph_cache::TextScratch;
+use crate::render::{draw_text_run_with_scratch, render_slide, resolved_font_id};
 
 /// Normalized trigger kind for the under-slide build timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -524,6 +524,8 @@ pub fn render_light_table(
     canvas.clear(bg);
 
     let sans = sex_font::resolve_font(false, Weight::Regular, false);
+    let sans_id = sans.as_ref().map(|f| resolved_font_id(false, f)).unwrap_or(0);
+    let mut text_scratch = TextScratch::new();
     let w = width as f32;
     let h = height as f32;
 
@@ -536,8 +538,9 @@ pub fn render_light_table(
             deck.slide_count(),
             visible_slide_indices(deck).len()
         );
-        draw_text_run(
+        draw_text_run_with_scratch(
             font,
+            sans_id,
             &header,
             13.0,
             12.0,
@@ -548,6 +551,7 @@ pub fn render_light_table(
             canvas.pixels_mut(),
             width,
             height,
+            &mut text_scratch,
         );
     }
 
@@ -573,6 +577,7 @@ pub fn render_light_table(
         thumb_w = thumb_h * ratio;
     }
 
+    let mut tbuf = Vec::new();
     for (idx, slide) in deck.slides.iter().enumerate() {
         let c = idx % cols;
         let r = idx / cols;
@@ -601,27 +606,33 @@ pub fn render_light_table(
         let th = (thumb_h as u32).max(8);
 
         if let Some(tlen) = (tw as usize).checked_mul(th as usize) {
-            let mut tbuf = vec![0u32; tlen];
-            render_slide(slide, &deck.theme, deck.aspect_ratio, &mut tbuf, tw, th);
+            if tbuf.len() < tlen {
+                tbuf.resize(tlen, 0);
+            }
+            let slice = &mut tbuf[..tlen];
+            slice.fill(0);
+            render_slide(slide, &deck.theme, deck.aspect_ratio, slice, tw, th);
             if slide.hidden {
-                // Dim skipped slides by 55%
-                for px in &mut tbuf {
-                    let a = (*px >> 24) & 0xFF;
-                    let r_ch = ((*px >> 16) & 0xFF) * 45 / 100;
-                    let g_ch = ((*px >> 8) & 0xFF) * 45 / 100;
-                    let b_ch = (*px & 0xFF) * 45 / 100;
-                    *px = (a << 24) | (r_ch << 16) | (g_ch << 8) | b_ch;
+                // Dim skipped slides by 55% (exact division-free: (c * 45) / 100 == (c * 9 * 3277) >> 16)
+                for px in slice.iter_mut() {
+                    let v = *px;
+                    let a = v & 0xFF00_0000;
+                    let r_ch = (((v >> 16) & 0xFF) * (9 * 3277)) >> 16;
+                    let g_ch = (((v >> 8) & 0xFF) * (9 * 3277)) >> 16;
+                    let b_ch = ((v & 0xFF) * (9 * 3277)) >> 16;
+                    *px = a | (r_ch << 16) | (g_ch << 8) | b_ch;
                 }
             }
-            blit_rect(canvas.pixels_mut(), width, height, tx as u32, ty as u32, &tbuf, tw, th);
+            blit_rect(canvas.pixels_mut(), width, height, tx as u32, ty as u32, slice, tw, th);
         }
 
         if slide.hidden {
             let badge_r = Rect::new(tx + 4.0, ty + 4.0, (thumb_w - 8.0).min(64.0), 16.0);
             canvas.fill_round_rect(badge_r, 3.0, skip_badge);
             if let Some(ref font) = sans {
-                draw_text_run(
+                draw_text_run_with_scratch(
                     font,
+                    sans_id,
                     "SKIP",
                     10.0,
                     badge_r.x + 6.0,
@@ -632,6 +643,7 @@ pub fn render_light_table(
                     canvas.pixels_mut(),
                     width,
                     height,
+                    &mut text_scratch,
                 );
             }
         }
@@ -643,8 +655,9 @@ pub fn render_light_table(
                 let short: String = slide.title.chars().take(16).collect();
                 format!("{}. {}", idx + 1, short)
             };
-            draw_text_run(
+            draw_text_run_with_scratch(
                 font,
+                sans_id,
                 &title_preview,
                 11.0,
                 cx + 6.0,
@@ -655,6 +668,7 @@ pub fn render_light_table(
                 canvas.pixels_mut(),
                 width,
                 height,
+                &mut text_scratch,
             );
         }
     }
@@ -692,11 +706,15 @@ pub fn render_build_timeline_strip(
     let tl = BuildTimeline::from_slide(slide);
     let sans = sex_font::resolve_font(false, Weight::Regular, false);
     let mono = sex_font::resolve_font(true, Weight::Regular, false);
+    let sans_id = sans.as_ref().map(|f| resolved_font_id(false, f)).unwrap_or(0);
+    let mono_id = mono.as_ref().map(|f| resolved_font_id(true, f)).unwrap_or(0);
+    let mut text_scratch = TextScratch::new();
 
     if tl.items.is_empty() {
         if let Some(ref font) = sans {
-            draw_text_run(
+            draw_text_run_with_scratch(
                 font,
+                sans_id,
                 "BUILD TIMELINE: No build steps on this slide (Click 'Add Build')",
                 12.0,
                 12.0,
@@ -707,6 +725,7 @@ pub fn render_build_timeline_strip(
                 canvas.pixels_mut(),
                 width,
                 height,
+                &mut text_scratch,
             );
         }
         return;
@@ -719,8 +738,9 @@ pub fn render_build_timeline_strip(
 
     if let Some(ref font) = sans {
         let hdr = format!("BUILDS ({}/{})", active_step.min(tl.items.len()), tl.items.len());
-        draw_text_run(
+        draw_text_run_with_scratch(
             font,
+            sans_id,
             &hdr,
             11.5,
             10.0,
@@ -731,6 +751,7 @@ pub fn render_build_timeline_strip(
             canvas.pixels_mut(),
             width,
             height,
+            &mut text_scratch,
         );
     }
 
@@ -754,8 +775,9 @@ pub fn render_build_timeline_strip(
 
         if let Some(ref font) = mono {
             let tag = format!("{} {}ms", item.effect.name(), item.duration_ms);
-            draw_text_run(
+            draw_text_run_with_scratch(
                 font,
+                mono_id,
                 &tag,
                 10.0,
                 bar_rect.x + 4.0,
@@ -766,6 +788,7 @@ pub fn render_build_timeline_strip(
                 canvas.pixels_mut(),
                 width,
                 height,
+                &mut text_scratch,
             );
         }
     }
@@ -781,19 +804,18 @@ fn blit_rect(
     src_w: u32,
     src_h: u32,
 ) {
-    for y in 0..src_h {
-        let ty = oy + y;
-        if ty >= dst_h {
-            break;
-        }
-        let d_row = ty as usize * dst_w as usize;
-        let s_row = y as usize * src_w as usize;
-        for x in 0..src_w {
-            let tx = ox + x;
-            if tx >= dst_w {
-                break;
-            }
-            dst[d_row + tx as usize] = src[s_row + x as usize];
-        }
+    if ox >= dst_w || oy >= dst_h {
+        return;
+    }
+    let copy_w = (src_w.min(dst_w - ox)) as usize;
+    let copy_h = (src_h.min(dst_h - oy)) as usize;
+    let dw = dst_w as usize;
+    let sw = src_w as usize;
+    let ox_u = ox as usize;
+    let oy_u = oy as usize;
+    for y in 0..copy_h {
+        let d_off = (oy_u + y) * dw + ox_u;
+        let s_off = y * sw;
+        dst[d_off..d_off + copy_w].copy_from_slice(&src[s_off..s_off + copy_w]);
     }
 }

@@ -191,9 +191,12 @@ impl JsonValue {
                 if !n.is_finite() {
                     out.push_str("null");
                 } else if libm::trunc(*n) == *n && libm::fabs(*n) < 1e15 {
-                    out.push_str(&format!("{}", *n as i64));
+                    let _ = core::fmt::write(out, format_args!("{}", *n as i64));
                 } else {
-                    let s = format!("{:.4}", n);
+                    let mut tmp = [0u8; 32];
+                    let mut w = StackStrWriter::new(&mut tmp);
+                    let _ = core::fmt::write(&mut w, format_args!("{:.4}", n));
+                    let s = w.as_str();
                     let trimmed = s.trim_end_matches('0').trim_end_matches('.');
                     if trimmed.is_empty() || trimmed == "-0" {
                         out.push('0');
@@ -372,9 +375,36 @@ impl<'a> JsonParser<'a> {
             return Err(self.err("expected '\"'"));
         }
         self.pos += 1;
-        let mut out = String::new();
-        while !self.eof() {
-            let b = self.bytes[self.pos];
+        let bytes = self.bytes;
+        let len = bytes.len();
+
+        // Fast path: scan unescaped prefix directly. If closing '"' is reached before any '\',
+        // allocate and copy the entire string in a single pass with zero per-char UTF-8 decoding.
+        let fast_start = self.pos;
+        while self.pos < len {
+            let b = bytes[self.pos];
+            if b == b'"' {
+                let s = String::from(&self.src[fast_start..self.pos]);
+                self.pos += 1;
+                return Ok(s);
+            }
+            if b == b'\\' {
+                break;
+            }
+            if b < 0x20 {
+                return Err(self.err("unescaped control character in JSON string"));
+            }
+            self.pos += 1;
+        }
+        if self.pos >= len {
+            return Err(self.err("unterminated JSON string"));
+        }
+
+        // Slow path: string contains escape sequences; bulk-copy unescaped spans between escapes.
+        let mut out = String::with_capacity((self.pos - fast_start) + 16);
+        out.push_str(&self.src[fast_start..self.pos]);
+        while self.pos < len {
+            let b = bytes[self.pos];
             if b == b'"' {
                 self.pos += 1;
                 return Ok(out);
@@ -419,12 +449,16 @@ impl<'a> JsonParser<'a> {
             } else if b < 0x20 {
                 return Err(self.err("unescaped control character in JSON string"));
             } else {
-                let ch = self.src[self.pos..]
-                    .chars()
-                    .next()
-                    .ok_or_else(|| self.err("invalid UTF-8 in JSON string"))?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                let span_start = self.pos;
+                self.pos += 1;
+                while self.pos < len {
+                    let nb = bytes[self.pos];
+                    if nb == b'"' || nb == b'\\' || nb < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                out.push_str(&self.src[span_start..self.pos]);
             }
         }
         Err(self.err("unterminated JSON string"))
@@ -443,18 +477,27 @@ impl<'a> JsonParser<'a> {
 
     fn parse_number(&mut self) -> core::result::Result<JsonValue, JsonError> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let neg = if self.peek() == Some(b'-') {
             self.pos += 1;
-        }
+            true
+        } else {
+            false
+        };
         let mut digits = 0usize;
-        while let Some(b'0'..=b'9') = self.peek() {
+        let mut int_acc = 0u64;
+        while let Some(b @ b'0'..=b'9') = self.peek() {
             self.pos += 1;
             digits += 1;
+            if digits <= 15 {
+                int_acc = int_acc * 10 + (b - b'0') as u64;
+            }
         }
         if digits == 0 {
             return Err(self.err("invalid JSON number"));
         }
+        let mut is_float = false;
         if self.peek() == Some(b'.') {
+            is_float = true;
             self.pos += 1;
             let mut frac_digits = 0usize;
             while let Some(b'0'..=b'9') = self.peek() {
@@ -466,6 +509,7 @@ impl<'a> JsonParser<'a> {
             }
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
@@ -478,6 +522,10 @@ impl<'a> JsonParser<'a> {
             if exp_digits == 0 {
                 return Err(self.err("expected exponent digits in JSON number"));
             }
+        }
+        if !is_float && digits <= 15 {
+            let val = if neg { -(int_acc as f64) } else { int_acc as f64 };
+            return Ok(JsonValue::Number(val));
         }
         let slice = &self.src[start..self.pos];
         let val = slice.parse::<f64>().map_err(|_| self.err("invalid f64 literal"))?;
@@ -812,11 +860,43 @@ pub fn inspect_deck_json(deck: &Deck) -> String {
     root.insert("slides", slides_arr);
 
     let review = review_deck(deck);
-    if let Ok(review_val) = JsonValue::parse(&review.to_json()) {
-        root.insert("review", review_val);
+    let mut out = String::with_capacity(512 + deck.slides.len() * 384);
+    root.write_json(&mut out);
+    // Append `"review":<review.to_json()>` directly without serializing + reparsing JsonValue.
+    if out.ends_with('}') {
+        out.pop();
+        out.push_str(",\"review\":");
+        out.push_str(&review.to_json());
+        out.push('}');
+    }
+    out
+}
+
+struct StackStrWriter<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl<'a> StackStrWriter<'a> {
+    #[inline]
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
     }
 
-    root.to_json()
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for StackStrWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let b = s.as_bytes();
+        let take = b.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + take].copy_from_slice(&b[..take]);
+        self.len += take;
+        Ok(())
+    }
 }
 
 /// Error returned when applying headless JSON operations to a [`Deck`].

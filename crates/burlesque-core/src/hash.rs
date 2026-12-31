@@ -31,6 +31,8 @@ const fn pow_u64(mut base: u64, mut exp: u32) -> u64 {
 
 /// `FNV1A_64_PRIME^8 mod 2^64` for collapsing 8 consecutive zero bytes in 1 multiply.
 const FNV_PRIME_POW8: u64 = pow_u64(FNV1A_64_PRIME, 8);
+/// `FNV1A_64_PRIME^16 mod 2^64` for collapsing 4 consecutive zero `u32` words (16 bytes) in 1 multiply.
+const FNV_PRIME_POW16: u64 = pow_u64(FNV1A_64_PRIME, 16);
 
 /// Streaming FNV-1a 64-bit hasher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,10 +86,14 @@ impl Fnv1a64Hasher {
         let mut h = self.state;
         let mut chunks = words.chunks_exact(4);
         for c in chunks.by_ref() {
-            h = Self::step_u32_le(h, c[0]);
-            h = Self::step_u32_le(h, c[1]);
-            h = Self::step_u32_le(h, c[2]);
-            h = Self::step_u32_le(h, c[3]);
+            if (c[0] | c[1] | c[2] | c[3]) == 0 {
+                h = h.wrapping_mul(FNV_PRIME_POW16);
+            } else {
+                h = Self::step_u32_le(h, c[0]);
+                h = Self::step_u32_le(h, c[1]);
+                h = Self::step_u32_le(h, c[2]);
+                h = Self::step_u32_le(h, c[3]);
+            }
         }
         for &w in chunks.remainder() {
             h = Self::step_u32_le(h, w);
