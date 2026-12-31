@@ -13,7 +13,9 @@ A continuous working session repeated for hours with three mandatory workload pi
    hourly canaries across segments, and deletes scratch files to prevent disk exhaustion.
 
 Also features rigorous memory leak & key latency analysis (SoakAnalyzer):
-- Samples free_pages from Mesh/Monitor ([monitor.sample] ... free_pages=(\d+)) every round.
+- Samples quiescent free_pages from Swatch ([swatch.sample] ... free_pages=(\d+)) after
+  Mesh/Monitor closes and releases its pixel pages every round (retaining open_free_pages
+  and monitor_pixel_pages as diagnostics).
 - Tracks post-warmup baseline, maximum drop (--leak-pages, default 256 pages = 1 MiB),
   and ordinary-least-squares linear regression slope (pages/hour and pages/round).
 - Measures key-to-pixel latency (key_ms, failing if > --max-key-ms).
@@ -85,6 +87,31 @@ KEYS = {
     '+': 'equal',
     '*': '8',
 }
+
+
+SWATCH_SAMPLE_RE = (
+    r'\[swatch\.sample\] heap_used=(\d+) heap_mapped=\d+ '
+    r'heap_blocks=(\d+) heap_peak=\d+ free_frames=(\d+) free_pages=(\d+)'
+)
+
+
+def parse_swatch_sample(text):
+    """Parse quiescent memory metrics from a Swatch [swatch.sample] line."""
+    m = re.search(SWATCH_SAMPLE_RE, text)
+    if not m:
+        raise ValueError(f'missing swatch.sample free_pages in: {text!r}')
+    return {
+        'heap_used': int(m[1]),
+        'heap_blocks': int(m[2]),
+        'free_frames': int(m[3]),
+        'free_pages': int(m[4]),
+    }
+
+
+def parse_pixel_release(text, target):
+    """Sum [pixel.pages.release] page counts emitted while closing target."""
+    hits = re.findall(rf'\[pixel\.pages\.release\] target={re.escape(str(target))} pages=(\d+)', text)
+    return sum(int(h) for h in hits) if hits else None
 
 
 class SoakAnalyzer:
@@ -320,7 +347,7 @@ def main():
     if not resumed and progs_dir.exists():
         from install_program import install
         to_install = []
-        for name in ['jot', 'fortune', 'hum', mesh_name, 'qupid', 'abacus', 'pdf', 'view']:
+        for name in ['jot', 'fortune', 'hum', mesh_name, 'swatch', 'qupid', 'abacus', 'pdf', 'view']:
             p_bin = progs_dir / name
             if p_bin.exists():
                 to_install.append((name, p_bin.read_bytes()))
@@ -330,7 +357,7 @@ def main():
     # Populate HTTP server files
     if progs_dir.exists():
         with FILES_LOCK:
-            for name in ['jot', 'fortune', 'hum', mesh_name, 'qupid', 'abacus', 'pdf', 'view']:
+            for name in ['jot', 'fortune', 'hum', mesh_name, 'swatch', 'qupid', 'abacus', 'pdf', 'view']:
                 p_bin = progs_dir / name
                 if p_bin.exists():
                     FILES['/' + name] = p_bin.read_bytes()
@@ -408,13 +435,19 @@ def main():
         m_launch = g['wait'](r'\[shell\.program\.launch\] target=(\d+) task=(\d+) surface=(\d+)', s, 60)
         target, task, sid = m_launch[1], m_launch[2], int(m_launch[3])
         m_samp = g['wait'](r'\[monitor\.sample\] [^\n]*free_pages=(\d+)', s, 60)
-        pages = int(m_samp[1])
+        open_pages = int(m_samp[1])
         g['focus'](sid)
         time.sleep(0.2)
         s_close = len(t())
         q.key('f11')
         g['wait'](rf'\[app\.private\.retired\] target={target} task={task} ', s_close, 90)
-        return pages
+        return open_pages, parse_pixel_release(t()[s_close:], target)
+
+    def sample_swatch_memory():
+        # Swatch (background, ends itself) runs after Mesh closes: quiescent free_pages, heap, and frames.
+        m_swatch = expect('spawn swatch 1', SWATCH_SAMPLE_RE, 60)
+        time.sleep(1.5)
+        return parse_swatch_sample(m_swatch[0])
 
     def run_workload_app(app_name, round_n):
         s = len(t())
@@ -608,8 +641,10 @@ def main():
             # Pillar 3: Copy & Verify Files
             file_hash = run_file_ops(n, cur_elapsed)
 
-            # Telemetry: Memory sample from Mesh/Monitor + Key latency
-            free_mem = sample_free_pages()
+            # Telemetry: Mesh open/close diagnostic + quiescent post-close Swatch sample + key latency
+            open_free_mem, monitor_pixel_pages = sample_free_pages()
+            swatch_mem = sample_swatch_memory()
+            free_mem = swatch_mem['free_pages']
             lat_ms = key_ms()
 
             round_duration = round(time.monotonic() - r0, 2)
@@ -620,6 +655,11 @@ def main():
                 'elapsed_s': round(cur_elapsed, 1),
                 'round_s': round_duration,
                 'free_pages': free_mem,
+                'open_free_pages': open_free_mem,
+                'monitor_pixel_pages': monitor_pixel_pages,
+                'heap_used': swatch_mem['heap_used'],
+                'heap_blocks': swatch_mem['heap_blocks'],
+                'free_frames': swatch_mem['free_frames'],
                 'key_ms': lat_ms,
                 'app': tested_app,
                 'audio': audio_result,
@@ -645,7 +685,8 @@ def main():
             save_state(ok=True, why="", completed=False)
 
             drop_from_baseline = (analyzer.baseline_pages - free_mem) if analyzer.baseline_pages is not None else 0
-            print(f"[long-soak] round={n} duration={round_duration}s free_pages={free_mem} drop={drop_from_baseline} "
+            print(f"[long-soak] round={n} duration={round_duration}s free_pages={free_mem} "
+                  f"open_free_pages={open_free_mem} pixel_pages={monitor_pixel_pages} drop={drop_from_baseline} "
                   f"key_ms={lat_ms} elapsed_min={round(cur_elapsed/60.0, 1)} app={tested_app}", flush=True)
 
         # Successful completion of segment / full run
