@@ -20,6 +20,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::fast_vm::{ConstIdx, FastFunction, FastOp, FastVm, FuncId, IcSlot, Reg, VmError, VmValue};
+use crate::string_intern::fnv1a_64;
 
 // ---------------------------------------------------------------------------
 // Public Compiler & Runtime Data Structures
@@ -269,10 +270,17 @@ impl CompiledChunk {
         if let Some(idx) = ctor_idx {
             let ctor_chunk = &self.nested_chunks[idx];
             let fid = self.register_chunk_with_siblings(vm, ctor_chunk);
-            let mut full_args = Vec::with_capacity(1 + args.len());
-            full_args.push(VmValue::Obj(obj));
-            full_args.extend_from_slice(args);
-            let _ = vm.call(fid, &full_args)?;
+            if args.len() < 8 {
+                let mut stack_args = [VmValue::Undefined; 8];
+                stack_args[0] = VmValue::Obj(obj);
+                stack_args[1..1 + args.len()].copy_from_slice(args);
+                let _ = vm.call(fid, &stack_args[..1 + args.len()])?;
+            } else {
+                let mut full_args = Vec::with_capacity(1 + args.len());
+                full_args.push(VmValue::Obj(obj));
+                full_args.extend_from_slice(args);
+                let _ = vm.call(fid, &full_args)?;
+            }
         }
         Ok(VmValue::Obj(obj))
     }
@@ -291,10 +299,17 @@ impl CompiledChunk {
         };
         let method_chunk = &self.nested_chunks[chunk_idx];
         let fid = self.register_chunk_with_siblings(vm, method_chunk);
-        let mut full_args = Vec::with_capacity(1 + args.len());
-        full_args.push(obj);
-        full_args.extend_from_slice(args);
-        vm.call(fid, &full_args)
+        if args.len() < 8 {
+            let mut stack_args = [VmValue::Undefined; 8];
+            stack_args[0] = obj;
+            stack_args[1..1 + args.len()].copy_from_slice(args);
+            vm.call(fid, &stack_args[..1 + args.len()])
+        } else {
+            let mut full_args = Vec::with_capacity(1 + args.len());
+            full_args.push(obj);
+            full_args.extend_from_slice(args);
+            vm.call(fid, &full_args)
+        }
     }
 
     /// Invokes a static method on `class_name` using prototype chain resolution.
@@ -314,6 +329,10 @@ impl CompiledChunk {
     }
 
     fn register_chunk_with_siblings(&self, vm: &mut FastVm, target: &CompiledChunk) -> FuncId {
+        let has_func_const = target.consts.iter().any(|c| matches!(c, VmValue::Func(_)));
+        if !has_func_const {
+            return vm.add_function(target.to_fast_function());
+        }
         // Register all sibling chunks so `super(...)` / `super.method(...)` references resolve.
         let mut sibling_ids = Vec::with_capacity(self.nested_chunks.len());
         for sibling in &self.nested_chunks {
@@ -338,13 +357,22 @@ impl CompiledChunk {
         captured: &[VmValue],
     ) -> Result<VmValue, VmError> {
         let fid = self.register_on_vm(vm);
-        let mut full_args = vec![VmValue::Undefined; self.param_count as usize + self.upvalues.len()];
+        let total = self.param_count as usize + self.upvalues.len();
         let copy_args = args.len().min(self.param_count as usize);
-        full_args[..copy_args].copy_from_slice(&args[..copy_args]);
         let copy_up = captured.len().min(self.upvalues.len());
-        full_args[self.param_count as usize..self.param_count as usize + copy_up]
-            .copy_from_slice(&captured[..copy_up]);
-        vm.call(fid, &full_args)
+        if total <= 8 {
+            let mut stack_args = [VmValue::Undefined; 8];
+            stack_args[..copy_args].copy_from_slice(&args[..copy_args]);
+            stack_args[self.param_count as usize..self.param_count as usize + copy_up]
+                .copy_from_slice(&captured[..copy_up]);
+            vm.call(fid, &stack_args[..total])
+        } else {
+            let mut full_args = vec![VmValue::Undefined; total];
+            full_args[..copy_args].copy_from_slice(&args[..copy_args]);
+            full_args[self.param_count as usize..self.param_count as usize + copy_up]
+                .copy_from_slice(&captured[..copy_up]);
+            vm.call(fid, &full_args)
+        }
     }
 }
 
@@ -361,13 +389,58 @@ pub enum ExecOutcome {
     UncaughtThrow(VmValue),
 }
 
+#[inline]
+fn find_throw_site(sites: &[ThrowSite], pc: u32, sorted: bool) -> Option<&ThrowSite> {
+    if sites.is_empty() {
+        return None;
+    }
+    if sorted {
+        sites
+            .binary_search_by_key(&pc, |s| s.pc)
+            .ok()
+            .map(|i| &sites[i])
+    } else {
+        sites.iter().find(|s| s.pc == pc)
+    }
+}
+
+#[inline]
+fn find_yield_site(sites: &[YieldSite], pc: u32, sorted: bool) -> Option<&YieldSite> {
+    if sites.is_empty() {
+        return None;
+    }
+    if sorted {
+        sites
+            .binary_search_by_key(&pc, |y| y.pc)
+            .ok()
+            .map(|i| &sites[i])
+    } else {
+        sites.iter().find(|y| y.pc == pc)
+    }
+}
+
 /// Executes `chunk` on `vm` with full `try / catch / finally` exception table unwinding.
 pub fn execute_chunk_with_exceptions(
     vm: &mut FastVm,
     chunk: &CompiledChunk,
     args: &[VmValue],
 ) -> Result<ExecOutcome, VmError> {
-    let mut regs = vec![VmValue::Undefined; chunk.num_regs.max(1) as usize];
+    let reg_count = chunk.num_regs.max(1) as usize;
+    if reg_count <= 64 {
+        let mut inline_regs = [VmValue::Undefined; 64];
+        execute_chunk_with_exceptions_regs(vm, chunk, args, &mut inline_regs[..reg_count])
+    } else {
+        let mut heap_regs = vec![VmValue::Undefined; reg_count];
+        execute_chunk_with_exceptions_regs(vm, chunk, args, &mut heap_regs)
+    }
+}
+
+fn execute_chunk_with_exceptions_regs(
+    vm: &mut FastVm,
+    chunk: &CompiledChunk,
+    args: &[VmValue],
+    regs: &mut [VmValue],
+) -> Result<ExecOutcome, VmError> {
     let copy_n = args.len().min(chunk.param_count as usize).min(regs.len());
     regs[..copy_n].copy_from_slice(&args[..copy_n]);
     let mut pc: usize = 0;
@@ -380,7 +453,16 @@ pub fn execute_chunk_with_exceptions(
         Rethrow(VmValue),
     }
 
-    let mut active_finally_end: Option<u32> = None;
+    let code = chunk.code.as_slice();
+    let consts = chunk.consts.as_slice();
+    let throw_sites = chunk.throw_sites.as_slice();
+    let all_throws_on_return = throw_sites
+        .iter()
+        .all(|s| matches!(code.get(s.pc as usize), Some(FastOp::Return { .. })));
+    let throws_sorted = throw_sites.windows(2).all(|w| w[0].pc < w[1].pc);
+
+    // Sentinel `u32::MAX` means no active pending `finally` block (single integer compare per op).
+    let mut active_finally_end: u32 = u32::MAX;
     let mut pending = PendingAfterFinally::None;
     let mut fuel = vm.config().fuel_budget;
 
@@ -390,64 +472,86 @@ pub fn execute_chunk_with_exceptions(
         }
 
         // Check if we just exited a `finally` block that had a pending abrupt completion.
-        if let Some(end_pc) = active_finally_end {
-            if pc as u32 >= end_pc {
-                active_finally_end = None;
-                match pending {
-                    PendingAfterFinally::None => {}
-                    PendingAfterFinally::Return(v) => return Ok(ExecOutcome::Returned(v)),
-                    PendingAfterFinally::Rethrow(err_val) => {
-                        pending = PendingAfterFinally::None;
-                        // Unwind to any enclosing handler.
-                        if let Some(handler) = chunk.find_handler(end_pc.saturating_sub(1)) {
-                            if let Some(catch_pc) = handler.catch_pc {
-                                if let Some(cr) = handler.catch_reg {
-                                    regs[cr as usize] = err_val;
-                                }
-                                pc = catch_pc as usize;
-                                continue;
-                            } else if let Some(fin_pc) = handler.finally_pc {
-                                active_finally_end = Some(handler.end_pc);
-                                pending = PendingAfterFinally::Rethrow(err_val);
-                                pc = fin_pc as usize;
-                                continue;
+        if (pc as u32) >= active_finally_end {
+            let end_pc = active_finally_end;
+            active_finally_end = u32::MAX;
+            match pending {
+                PendingAfterFinally::None => {}
+                PendingAfterFinally::Return(v) => return Ok(ExecOutcome::Returned(v)),
+                PendingAfterFinally::Rethrow(err_val) => {
+                    pending = PendingAfterFinally::None;
+                    // Unwind to any enclosing handler.
+                    if let Some(handler) = chunk.find_handler(end_pc.saturating_sub(1)) {
+                        if let Some(catch_pc) = handler.catch_pc {
+                            if let Some(cr) = handler.catch_reg {
+                                regs[cr as usize] = err_val;
                             }
+                            pc = catch_pc as usize;
+                            continue;
+                        } else if let Some(fin_pc) = handler.finally_pc {
+                            active_finally_end = handler.end_pc;
+                            pending = PendingAfterFinally::Rethrow(err_val);
+                            pc = fin_pc as usize;
+                            continue;
                         }
-                        return Ok(ExecOutcome::UncaughtThrow(err_val));
                     }
+                    return Ok(ExecOutcome::UncaughtThrow(err_val));
                 }
             }
         }
 
-        let Some(&op) = chunk.code.get(pc) else {
+        let Some(&op) = code.get(pc) else {
             return Ok(ExecOutcome::Returned(VmValue::Undefined));
         };
-        let cur_pc = pc as u32;
 
-        // Check if this PC is a `throw` site.
-        if let Some(throw_site) = chunk.throw_sites.iter().find(|s| s.pc == cur_pc) {
-            let err_val = regs[throw_site.value_reg as usize];
-            if let Some(handler) = chunk.find_handler(cur_pc) {
-                if let Some(catch_pc) = handler.catch_pc {
-                    if let Some(cr) = handler.catch_reg {
-                        regs[cr as usize] = err_val;
+        if !all_throws_on_return {
+            let cur_pc = pc as u32;
+            if let Some(throw_site) = find_throw_site(throw_sites, cur_pc, throws_sorted) {
+                let err_val = regs[throw_site.value_reg as usize];
+                if let Some(handler) = chunk.find_handler(cur_pc) {
+                    if let Some(catch_pc) = handler.catch_pc {
+                        if let Some(cr) = handler.catch_reg {
+                            regs[cr as usize] = err_val;
+                        }
+                        pc = catch_pc as usize;
+                        continue;
+                    } else if let Some(fin_pc) = handler.finally_pc {
+                        active_finally_end = handler.end_pc;
+                        pending = PendingAfterFinally::Rethrow(err_val);
+                        pc = fin_pc as usize;
+                        continue;
                     }
-                    pc = catch_pc as usize;
-                    continue;
-                } else if let Some(fin_pc) = handler.finally_pc {
-                    active_finally_end = Some(handler.end_pc);
-                    pending = PendingAfterFinally::Rethrow(err_val);
-                    pc = fin_pc as usize;
-                    continue;
                 }
+                return Ok(ExecOutcome::UncaughtThrow(err_val));
             }
-            return Ok(ExecOutcome::UncaughtThrow(err_val));
         }
 
-        // Check if this PC is a `Return` inside a `try` or `catch` with a `finally` block.
+        // Compiler always encodes `throw` at a `Return` site, so non-Return ops skip throw_sites completely!
         if let FastOp::Return { src } = op {
+            let cur_pc = pc as u32;
+            if all_throws_on_return {
+                if let Some(throw_site) = find_throw_site(throw_sites, cur_pc, throws_sorted) {
+                    let err_val = regs[throw_site.value_reg as usize];
+                    if let Some(handler) = chunk.find_handler(cur_pc) {
+                        if let Some(catch_pc) = handler.catch_pc {
+                            if let Some(cr) = handler.catch_reg {
+                                regs[cr as usize] = err_val;
+                            }
+                            pc = catch_pc as usize;
+                            continue;
+                        } else if let Some(fin_pc) = handler.finally_pc {
+                            active_finally_end = handler.end_pc;
+                            pending = PendingAfterFinally::Rethrow(err_val);
+                            pc = fin_pc as usize;
+                            continue;
+                        }
+                    }
+                    return Ok(ExecOutcome::UncaughtThrow(err_val));
+                }
+            }
+
             let ret_val = regs[src as usize];
-            if active_finally_end.is_none() {
+            if active_finally_end == u32::MAX && !chunk.exception_handlers.is_empty() {
                 if let Some(handler) = chunk
                     .exception_handlers
                     .iter()
@@ -458,7 +562,7 @@ pub fn execute_chunk_with_exceptions(
                     })
                     .min_by_key(|h| h.end_pc - h.try_start)
                 {
-                    active_finally_end = Some(handler.end_pc);
+                    active_finally_end = handler.end_pc;
                     pending = PendingAfterFinally::Return(ret_val);
                     pc = handler.finally_pc.unwrap() as usize;
                     continue;
@@ -469,7 +573,7 @@ pub fn execute_chunk_with_exceptions(
 
         pc += 1;
         fuel -= 1;
-        exec_single_op(vm, chunk, op, &mut regs, &mut pc)?;
+        exec_single_op(vm, consts, op, regs, &mut pc)?;
     }
 }
 
@@ -503,6 +607,9 @@ pub struct GeneratorState {
     pc: usize,
     regs: Vec<VmValue>,
     pending_resume_dst: Option<Reg>,
+    all_special_on_return: bool,
+    yields_sorted: bool,
+    throws_sorted: bool,
 }
 
 impl GeneratorState {
@@ -511,12 +618,25 @@ impl GeneratorState {
         let mut regs = vec![VmValue::Undefined; chunk.num_regs.max(1) as usize];
         let copy_n = args.len().min(chunk.param_count as usize).min(regs.len());
         regs[..copy_n].copy_from_slice(&args[..copy_n]);
+        let all_special_on_return = chunk
+            .yield_sites
+            .iter()
+            .all(|y| matches!(chunk.code.get(y.pc as usize), Some(FastOp::Return { .. })))
+            && chunk
+                .throw_sites
+                .iter()
+                .all(|t| matches!(chunk.code.get(t.pc as usize), Some(FastOp::Return { .. })));
+        let yields_sorted = chunk.yield_sites.windows(2).all(|w| w[0].pc < w[1].pc);
+        let throws_sorted = chunk.throw_sites.windows(2).all(|w| w[0].pc < w[1].pc);
         Self {
             chunk,
             status: GeneratorStatus::SuspendedStart,
             pc: 0,
             regs,
             pending_resume_dst: None,
+            all_special_on_return,
+            yields_sorted,
+            throws_sorted,
         }
     }
 
@@ -569,6 +689,7 @@ impl GeneratorState {
                     self.pc = fin_pc as usize;
                     let end_pc = handler.end_pc as usize;
                     let mut fuel = vm.config().fuel_budget;
+                    let consts = self.chunk.consts.as_slice();
                     while self.pc < end_pc {
                         if fuel == 0 {
                             return Err(VmError::FuelExhausted);
@@ -585,7 +706,7 @@ impl GeneratorState {
                         }
                         self.pc += 1;
                         fuel -= 1;
-                        exec_single_op(vm, &self.chunk, op, &mut self.regs, &mut self.pc)?;
+                        exec_single_op(vm, consts, op, &mut self.regs, &mut self.pc)?;
                     }
                 }
             }
@@ -644,6 +765,9 @@ impl GeneratorState {
 
     fn resume_loop(&mut self, vm: &mut FastVm) -> Result<GeneratorResult, VmError> {
         let mut fuel = vm.config().fuel_budget;
+        let all_special_on_return = self.all_special_on_return;
+        let yields_sorted = self.yields_sorted;
+        let throws_sorted = self.throws_sorted;
         loop {
             if fuel == 0 {
                 return Err(VmError::FuelExhausted);
@@ -655,37 +779,67 @@ impl GeneratorState {
                     done: true,
                 });
             };
-            let cur_pc = self.pc as u32;
 
-            // Check for `yield` suspension site.
-            if let Some(ys) = self.chunk.yield_sites.iter().find(|y| y.pc == cur_pc) {
-                let yielded = self.regs[ys.yield_reg as usize];
-                self.pc = ys.resume_pc as usize;
-                self.pending_resume_dst = Some(ys.resume_dst);
-                self.status = GeneratorStatus::SuspendedYield;
-                return Ok(GeneratorResult {
-                    value: yielded,
-                    done: false,
-                });
-            }
-
-            // Check for `throw` site inside generator.
-            if let Some(ts) = self.chunk.throw_sites.iter().find(|t| t.pc == cur_pc) {
-                let err_val = self.regs[ts.value_reg as usize];
-                if let Some(handler) = self.chunk.find_handler(cur_pc) {
-                    if let Some(catch_pc) = handler.catch_pc {
-                        if let Some(cr) = handler.catch_reg {
-                            self.regs[cr as usize] = err_val;
-                        }
-                        self.pc = catch_pc as usize;
-                        continue;
-                    }
+            if !all_special_on_return {
+                let cur_pc = self.pc as u32;
+                if let Some(ys) = find_yield_site(&self.chunk.yield_sites, cur_pc, yields_sorted) {
+                    let yielded = self.regs[ys.yield_reg as usize];
+                    self.pc = ys.resume_pc as usize;
+                    self.pending_resume_dst = Some(ys.resume_dst);
+                    self.status = GeneratorStatus::SuspendedYield;
+                    return Ok(GeneratorResult {
+                        value: yielded,
+                        done: false,
+                    });
                 }
-                self.status = GeneratorStatus::Completed;
-                return Err(VmError::TypeError("Uncaught exception in generator"));
+                if let Some(ts) = find_throw_site(&self.chunk.throw_sites, cur_pc, throws_sorted) {
+                    let err_val = self.regs[ts.value_reg as usize];
+                    if let Some(handler) = self.chunk.find_handler(cur_pc) {
+                        if let Some(catch_pc) = handler.catch_pc {
+                            if let Some(cr) = handler.catch_reg {
+                                self.regs[cr as usize] = err_val;
+                            }
+                            self.pc = catch_pc as usize;
+                            continue;
+                        }
+                    }
+                    self.status = GeneratorStatus::Completed;
+                    return Err(VmError::TypeError("Uncaught exception in generator"));
+                }
             }
 
             if let FastOp::Return { src } = op {
+                let cur_pc = self.pc as u32;
+                if all_special_on_return {
+                    if let Some(ys) =
+                        find_yield_site(&self.chunk.yield_sites, cur_pc, yields_sorted)
+                    {
+                        let yielded = self.regs[ys.yield_reg as usize];
+                        self.pc = ys.resume_pc as usize;
+                        self.pending_resume_dst = Some(ys.resume_dst);
+                        self.status = GeneratorStatus::SuspendedYield;
+                        return Ok(GeneratorResult {
+                            value: yielded,
+                            done: false,
+                        });
+                    }
+                    if let Some(ts) =
+                        find_throw_site(&self.chunk.throw_sites, cur_pc, throws_sorted)
+                    {
+                        let err_val = self.regs[ts.value_reg as usize];
+                        if let Some(handler) = self.chunk.find_handler(cur_pc) {
+                            if let Some(catch_pc) = handler.catch_pc {
+                                if let Some(cr) = handler.catch_reg {
+                                    self.regs[cr as usize] = err_val;
+                                }
+                                self.pc = catch_pc as usize;
+                                continue;
+                            }
+                        }
+                        self.status = GeneratorStatus::Completed;
+                        return Err(VmError::TypeError("Uncaught exception in generator"));
+                    }
+                }
                 let ret_val = self.regs[src as usize];
                 self.status = GeneratorStatus::Completed;
                 return Ok(GeneratorResult {
@@ -696,25 +850,29 @@ impl GeneratorState {
 
             self.pc += 1;
             fuel -= 1;
-            exec_single_op(vm, &self.chunk, op, &mut self.regs, &mut self.pc)?;
+            exec_single_op(
+                vm,
+                self.chunk.consts.as_slice(),
+                op,
+                &mut self.regs,
+                &mut self.pc,
+            )?;
         }
     }
 }
 
 /// Executes a single non-terminating [`FastOp`] against `vm` and `regs`.
+#[inline(always)]
 fn exec_single_op(
     vm: &mut FastVm,
-    chunk: &CompiledChunk,
+    consts: &[VmValue],
     op: FastOp,
     regs: &mut [VmValue],
     pc: &mut usize,
 ) -> Result<(), VmError> {
     match op {
         FastOp::LoadConst { dst, idx } => {
-            let v = *chunk
-                .consts
-                .get(idx as usize)
-                .ok_or(VmError::InvalidConst(idx))?;
+            let v = *consts.get(idx as usize).ok_or(VmError::InvalidConst(idx))?;
             regs[dst as usize] = v;
         }
         FastOp::Move { dst, src } => {
@@ -727,13 +885,11 @@ fn exec_single_op(
                 (VmValue::Int(a), VmValue::Float(b)) => VmValue::Float(a as f64 + b),
                 (VmValue::Float(a), VmValue::Int(b)) => VmValue::Float(a + b as f64),
                 (VmValue::Str(sa), VmValue::Str(sb)) => {
-                    let mut combined = String::new();
-                    if let Some(s) = vm.resolve_str(sa) {
-                        combined.push_str(s);
-                    }
-                    if let Some(s) = vm.resolve_str(sb) {
-                        combined.push_str(s);
-                    }
+                    let s1 = vm.resolve_str(sa).unwrap_or("");
+                    let s2 = vm.resolve_str(sb).unwrap_or("");
+                    let mut combined = String::with_capacity(s1.len() + s2.len());
+                    combined.push_str(s1);
+                    combined.push_str(s2);
                     VmValue::Str(vm.intern_str(&combined))
                 }
                 _ => return Err(VmError::TypeError("Add expects numeric or string operands")),
@@ -800,11 +956,15 @@ fn exec_single_op(
             let VmValue::Func(fid) = regs[func as usize] else {
                 return Err(VmError::TypeError("Call expects a function handle"));
             };
-            let mut call_args = Vec::with_capacity(argc as usize);
-            for i in 0..argc {
-                call_args.push(regs[(arg_base + i as u16) as usize]);
-            }
-            regs[dst as usize] = vm.call(fid, &call_args)?;
+            let call_args: &[VmValue] = if argc == 0 {
+                &[]
+            } else {
+                let base = arg_base as usize;
+                let end = base + argc as usize;
+                &regs[base..end]
+            };
+            let result = vm.call(fid, call_args)?;
+            regs[dst as usize] = result;
         }
         FastOp::Jump { target } => {
             *pc = target as usize;
@@ -839,12 +999,13 @@ fn exec_single_op(
 // Lexer
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum TokenKind {
-    Ident(String),
+    Ident(u32, u32),
     Int(i64),
     Float(f64),
-    Str(String),
+    StrSlice(u32, u32),
+    StrEscaped(u32),
     // Keywords
     Const,
     Let,
@@ -903,18 +1064,63 @@ enum TokenKind {
     Eof,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Token {
     kind: TokenKind,
     line: usize,
 }
 
-fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
+#[inline]
+fn fmt_usize_stack(mut n: usize, buf: &mut [u8; 24]) -> &str {
+    if n == 0 {
+        buf[23] = b'0';
+        return core::str::from_utf8(&buf[23..24]).unwrap();
+    }
+    let mut idx = 24;
+    while n > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    core::str::from_utf8(&buf[idx..24]).unwrap()
+}
+
+#[inline]
+fn fmt_i64_stack(n: i64, buf: &mut [u8; 24]) -> &str {
+    let neg = n < 0;
+    let mut mag = n.unsigned_abs();
+    if mag == 0 {
+        buf[23] = b'0';
+        return core::str::from_utf8(&buf[23..24]).unwrap();
+    }
+    let mut idx = 24;
+    while mag > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    if neg {
+        idx -= 1;
+        buf[idx] = b'-';
+    }
+    core::str::from_utf8(&buf[idx..24]).unwrap()
+}
+
+fn tokenize(
+    source: &str,
+    tokens: &mut Vec<Token>,
+    escaped_strings: &mut Vec<String>,
+) -> Result<(), CompileError> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut line = 1usize;
-    let mut tokens = Vec::new();
+    tokens.clear();
+    escaped_strings.clear();
+    let est = len / 4 + 1;
+    if tokens.capacity() < est {
+        tokens.reserve(est - tokens.len());
+    }
 
     while i < len {
         let b = bytes[i];
@@ -945,23 +1151,18 @@ fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
             b'"' | b'\'' | b'`' => {
                 let quote = b;
                 i += 1;
-                let mut s = String::new();
+                let content_start = i;
+                let mut has_escape = false;
                 while i < len && bytes[i] != quote {
                     if bytes[i] == b'\\' && i + 1 < len {
-                        i += 1;
-                        match bytes[i] {
-                            b'n' => s.push('\n'),
-                            b't' => s.push('\t'),
-                            b'r' => s.push('\r'),
-                            other => s.push(other as char),
-                        }
+                        has_escape = true;
+                        i += 2;
                     } else {
                         if bytes[i] == b'\n' {
                             line += 1;
                         }
-                        s.push(bytes[i] as char);
+                        i += 1;
                     }
-                    i += 1;
                 }
                 if i >= len {
                     return Err(CompileError::InvalidSyntax {
@@ -969,11 +1170,32 @@ fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
                         message: String::from("unterminated string literal"),
                     });
                 }
+                let content_end = i;
                 i += 1;
-                tokens.push(Token {
-                    kind: TokenKind::Str(s),
-                    line,
-                });
+                let kind = if !has_escape {
+                    TokenKind::StrSlice(content_start as u32, content_end as u32)
+                } else {
+                    let mut s = String::with_capacity(content_end - content_start);
+                    let mut j = content_start;
+                    while j < content_end {
+                        if bytes[j] == b'\\' && j + 1 < content_end {
+                            j += 1;
+                            match bytes[j] {
+                                b'n' => s.push('\n'),
+                                b't' => s.push('\t'),
+                                b'r' => s.push('\r'),
+                                other => s.push(other as char),
+                            }
+                        } else {
+                            s.push(bytes[j] as char);
+                        }
+                        j += 1;
+                    }
+                    let idx = escaped_strings.len() as u32;
+                    escaped_strings.push(s);
+                    TokenKind::StrEscaped(idx)
+                };
+                tokens.push(Token { kind, line });
             }
             b'0'..=b'9' => {
                 let start = i;
@@ -988,8 +1210,8 @@ fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
                         i += 1;
                     }
                 }
-                let slice = &source[start..i];
                 if is_float {
+                    let slice = &source[start..i];
                     let f = slice.parse::<f64>().map_err(|_| CompileError::InvalidSyntax {
                         line,
                         message: format!("invalid float literal: {}", slice),
@@ -999,10 +1221,28 @@ fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
                         line,
                     });
                 } else {
-                    let n = slice.parse::<i64>().map_err(|_| CompileError::InvalidSyntax {
-                        line,
-                        message: format!("invalid integer literal: {}", slice),
-                    })?;
+                    let mut acc: i64 = 0;
+                    let mut overflow = false;
+                    for &d in &bytes[start..i] {
+                        if let Some(v) = acc
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add((d - b'0') as i64))
+                        {
+                            acc = v;
+                        } else {
+                            overflow = true;
+                            break;
+                        }
+                    }
+                    let n = if !overflow {
+                        acc
+                    } else {
+                        let slice = &source[start..i];
+                        slice.parse::<i64>().map_err(|_| CompileError::InvalidSyntax {
+                            line,
+                            message: format!("invalid integer literal: {}", slice),
+                        })?
+                    };
                     tokens.push(Token {
                         kind: TokenKind::Int(n),
                         line,
@@ -1011,6 +1251,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => {
                 let start = i;
+                i += 1;
                 while i < len
                     && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
                 {
@@ -1042,7 +1283,7 @@ fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
                     "false" => TokenKind::False,
                     "null" => TokenKind::Null,
                     "undefined" => TokenKind::Undefined,
-                    other => TokenKind::Ident(String::from(other)),
+                    _ => TokenKind::Ident(start as u32, i as u32),
                 };
                 tokens.push(Token { kind, line });
             }
@@ -1211,37 +1452,72 @@ fn tokenize(source: &str) -> Result<Vec<Token>, CompileError> {
         kind: TokenKind::Eof,
         line,
     });
-    Ok(tokens)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Compiler Scope & Codegen State
 // ---------------------------------------------------------------------------
 
+const LOCAL_BUCKET_EMPTY: u32 = u32::MAX;
+const CONST_SLOT_EMPTY: u16 = u16::MAX;
+
+#[inline]
+fn hash_vm_value(val: VmValue) -> Option<usize> {
+    let (tag, payload): (u64, u64) = match val {
+        VmValue::Undefined => (0, 0),
+        VmValue::Null => (1, 0),
+        VmValue::Bool(b) => (2, b as u64),
+        VmValue::Int(n) => (3, n as u64),
+        VmValue::Float(f) => {
+            if f.is_nan() {
+                return None;
+            } else if f == 0.0 {
+                (4, 0)
+            } else {
+                (4, f.to_bits())
+            }
+        }
+        VmValue::Str(s) => (5, s.0 as u64),
+        VmValue::Obj(r) => (6, ((r.index() as u64) << 32) | (r.epoch() as u64)),
+        VmValue::Promise(p) => (7, p.0 as u64),
+        VmValue::Func(f) => (8, f as u64),
+        VmValue::Regex(rx) => (9, rx as u64),
+    };
+    let mut h = tag.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ payload.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    Some((h ^ (h >> 31)) as usize)
+}
+
 #[derive(Clone, Debug)]
-struct LocalBinding {
-    name: String,
+struct LocalBinding<'a> {
+    name: &'a str,
+    name_hash: u64,
+    prev_in_bucket: u32,
     reg: Reg,
     depth: usize,
     /// Optional compile-time shape metadata for literal arrays/objects (enables spread/rest lowering).
     known_array_len: Option<usize>,
-    known_object_keys: Option<Vec<String>>,
+    known_object_keys: Option<Vec<&'a str>>,
 }
 
-struct FunctionState {
+struct FunctionState<'a> {
     name: String,
     param_count: u8,
     rest_param: Option<(String, Reg)>,
     is_generator: bool,
-    enclosing_class: Option<String>,
-    enclosing_super: Option<String>,
+    enclosing_class: Option<&'a str>,
+    enclosing_super: Option<&'a str>,
     next_reg: u16,
     max_regs: u16,
     scope_depth: usize,
-    locals: Vec<LocalBinding>,
+    locals: Vec<LocalBinding<'a>>,
+    local_buckets: Vec<u32>,
     upvalues: Vec<UpvalueDesc>,
+    upvalue_hashes: Vec<u64>,
     code: Vec<FastOp>,
     consts: Vec<VmValue>,
+    const_table: Vec<u16>,
     ic_count: usize,
     exception_handlers: Vec<ExceptionHandler>,
     throw_sites: Vec<ThrowSite>,
@@ -1250,7 +1526,7 @@ struct FunctionState {
     nested_chunks: Vec<CompiledChunk>,
 }
 
-impl FunctionState {
+impl<'a> FunctionState<'a> {
     fn new(name: impl Into<String>, is_generator: bool) -> Self {
         Self {
             name: name.into(),
@@ -1263,9 +1539,12 @@ impl FunctionState {
             max_regs: 1,
             scope_depth: 0,
             locals: Vec::new(),
+            local_buckets: Vec::new(),
             upvalues: Vec::new(),
+            upvalue_hashes: Vec::new(),
             code: Vec::new(),
             consts: Vec::new(),
+            const_table: Vec::new(),
             ic_count: 0,
             exception_handlers: Vec::new(),
             throw_sites: Vec::new(),
@@ -1293,15 +1572,63 @@ impl FunctionState {
         slot
     }
 
+    fn rebuild_const_table(&mut self, new_cap: usize) {
+        self.const_table.clear();
+        self.const_table.resize(new_cap, CONST_SLOT_EMPTY);
+        let mask = new_cap - 1;
+        for (pos, &val) in self.consts.iter().enumerate() {
+            if let Some(h) = hash_vm_value(val) {
+                let mut slot = h & mask;
+                while self.const_table[slot] != CONST_SLOT_EMPTY {
+                    slot = (slot + 1) & mask;
+                }
+                self.const_table[slot] = pos as u16;
+            }
+        }
+    }
+
     fn add_const(&mut self, val: VmValue) -> Result<ConstIdx, CompileError> {
-        if let Some(pos) = self.consts.iter().position(|&v| v == val) {
-            return Ok(pos as ConstIdx);
+        if let Some(h) = hash_vm_value(val) {
+            if self.const_table.is_empty() {
+                if let Some(pos) = self.consts.iter().position(|&v| v == val) {
+                    return Ok(pos as ConstIdx);
+                }
+            } else {
+                let mask = self.const_table.len() - 1;
+                let mut slot = h & mask;
+                loop {
+                    let existing = self.const_table[slot];
+                    if existing == CONST_SLOT_EMPTY {
+                        break;
+                    }
+                    if self.consts[existing as usize] == val {
+                        return Ok(existing);
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
         }
         if self.consts.len() >= u16::MAX as usize {
             return Err(CompileError::TooManyConstants);
         }
         let idx = self.consts.len() as ConstIdx;
         self.consts.push(val);
+
+        if self.const_table.is_empty() {
+            if self.consts.len() >= 8 {
+                self.rebuild_const_table(32);
+            }
+        } else if (self.consts.len() + 1) * 2 > self.const_table.len() {
+            let new_cap = (self.const_table.len() * 2).max(32);
+            self.rebuild_const_table(new_cap);
+        } else if let Some(h) = hash_vm_value(val) {
+            let mask = self.const_table.len() - 1;
+            let mut slot = h & mask;
+            while self.const_table[slot] != CONST_SLOT_EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            self.const_table[slot] = idx;
+        }
         Ok(idx)
     }
 
@@ -1311,24 +1638,88 @@ impl FunctionState {
         pc
     }
 
-    fn declare_local(&mut self, name: String) -> Result<Reg, CompileError> {
+    fn rebuild_local_buckets(&mut self, new_cap: usize) {
+        self.local_buckets.clear();
+        self.local_buckets.resize(new_cap, LOCAL_BUCKET_EMPTY);
+        let mask = new_cap - 1;
+        for (idx, l) in self.locals.iter_mut().enumerate() {
+            let b = (l.name_hash as usize) & mask;
+            l.prev_in_bucket = self.local_buckets[b];
+            self.local_buckets[b] = idx as u32;
+        }
+    }
+
+    fn declare_local(&mut self, name: &'a str) -> Result<Reg, CompileError> {
         let reg = self.alloc_reg()?;
+        let name_hash = fnv1a_64(name.as_bytes());
+        let idx = self.locals.len();
+        let mut prev_in_bucket = LOCAL_BUCKET_EMPTY;
+        if !self.local_buckets.is_empty() {
+            if idx >= self.local_buckets.len() {
+                self.locals.push(LocalBinding {
+                    name,
+                    name_hash,
+                    prev_in_bucket: LOCAL_BUCKET_EMPTY,
+                    reg,
+                    depth: self.scope_depth,
+                    known_array_len: None,
+                    known_object_keys: None,
+                });
+                let new_cap = (self.local_buckets.len() * 2).max(32);
+                self.rebuild_local_buckets(new_cap);
+                return Ok(reg);
+            }
+            let mask = self.local_buckets.len() - 1;
+            let b = (name_hash as usize) & mask;
+            prev_in_bucket = self.local_buckets[b];
+            self.local_buckets[b] = idx as u32;
+        }
         self.locals.push(LocalBinding {
             name,
+            name_hash,
+            prev_in_bucket,
             reg,
             depth: self.scope_depth,
             known_array_len: None,
             known_object_keys: None,
         });
+        if self.local_buckets.is_empty() && self.locals.len() >= 12 {
+            self.rebuild_local_buckets(32);
+        }
         Ok(reg)
     }
 
-    fn lookup_local(&self, name: &str) -> Option<&LocalBinding> {
-        self.locals.iter().rev().find(|l| l.name == name)
+    #[inline]
+    fn lookup_local_index(&self, name: &str, h: u64) -> Option<usize> {
+        if self.local_buckets.is_empty() {
+            return self
+                .locals
+                .iter()
+                .rposition(|l| l.name_hash == h && l.name == name);
+        }
+        let mask = self.local_buckets.len() - 1;
+        let mut cur = self.local_buckets[(h as usize) & mask];
+        while cur != LOCAL_BUCKET_EMPTY {
+            let l = &self.locals[cur as usize];
+            if l.name_hash == h && l.name == name {
+                return Some(cur as usize);
+            }
+            cur = l.prev_in_bucket;
+        }
+        None
     }
 
-    fn lookup_local_mut(&mut self, name: &str) -> Option<&mut LocalBinding> {
-        self.locals.iter_mut().rev().find(|l| l.name == name)
+    #[inline]
+    fn lookup_local(&self, name: &str) -> Option<&LocalBinding<'a>> {
+        let h = fnv1a_64(name.as_bytes());
+        self.lookup_local_index(name, h).map(|i| &self.locals[i])
+    }
+
+    #[inline]
+    fn lookup_local_mut(&mut self, name: &str) -> Option<&mut LocalBinding<'a>> {
+        let h = fnv1a_64(name.as_bytes());
+        self.lookup_local_index(name, h)
+            .map(move |i| &mut self.locals[i])
     }
 
     fn begin_scope(&mut self) {
@@ -1336,9 +1727,15 @@ impl FunctionState {
     }
 
     fn end_scope(&mut self) {
+        let has_buckets = !self.local_buckets.is_empty();
+        let mask = self.local_buckets.len().wrapping_sub(1);
         while let Some(last) = self.locals.last() {
             if last.depth == self.scope_depth {
-                self.locals.pop();
+                let popped = self.locals.pop().unwrap();
+                if has_buckets {
+                    let b = (popped.name_hash as usize) & mask;
+                    self.local_buckets[b] = popped.prev_in_bucket;
+                }
             } else {
                 break;
             }
@@ -1461,17 +1858,16 @@ impl FunctionState {
 const UPVALUE_REG_BASE: Reg = 0x8000;
 
 #[derive(Clone, Debug)]
-struct ExprMeta {
+struct ExprMeta<'a> {
     reg: Reg,
     known_array_len: Option<usize>,
-    known_object_keys: Option<Vec<String>>,
+    known_object_keys: Option<Vec<&'a str>>,
 }
 
 /// ES2022 source-to-bytecode compiler targeting [`FastVm`].
 pub struct Es2022Compiler {
     tokens: Vec<Token>,
-    pos: usize,
-    scopes: Vec<FunctionState>,
+    escaped_strings: Vec<String>,
 }
 
 impl Default for Es2022Compiler {
@@ -1484,8 +1880,7 @@ impl Es2022Compiler {
     pub fn new() -> Self {
         Self {
             tokens: Vec::new(),
-            pos: 0,
-            scopes: Vec::new(),
+            escaped_strings: Vec::new(),
         }
     }
 
@@ -1496,11 +1891,28 @@ impl Es2022Compiler {
         source: &str,
         vm: &mut FastVm,
     ) -> Result<CompiledChunk, CompileError> {
-        self.tokens = tokenize(source)?;
-        self.pos = 0;
-        self.scopes.clear();
-        self.scopes.push(FunctionState::new("<script>", false));
+        tokenize(source, &mut self.tokens, &mut self.escaped_strings)?;
+        let mut parser = Parser {
+            source,
+            tokens: &self.tokens,
+            escaped: &self.escaped_strings,
+            pos: 0,
+            scopes: vec![FunctionState::new("<script>", false)],
+        };
+        parser.compile_program(vm)
+    }
+}
 
+struct Parser<'a> {
+    source: &'a str,
+    tokens: &'a [Token],
+    escaped: &'a [String],
+    pos: usize,
+    scopes: Vec<FunctionState<'a>>,
+}
+
+impl<'a> Parser<'a> {
+    fn compile_program(&mut self, vm: &mut FastVm) -> Result<CompiledChunk, CompileError> {
         while !self.check(&TokenKind::Eof) {
             self.compile_stmt(vm)?;
         }
@@ -1517,34 +1929,46 @@ impl Es2022Compiler {
         Ok(self.scopes.pop().unwrap().finish())
     }
 
-    fn cur(&self) -> &FunctionState {
+    #[inline]
+    fn slice(&self, start: u32, end: u32) -> &'a str {
+        &self.source[start as usize..end as usize]
+    }
+
+    #[inline]
+    fn cur(&self) -> &FunctionState<'a> {
         self.scopes.last().unwrap()
     }
 
-    fn cur_mut(&mut self) -> &mut FunctionState {
+    #[inline]
+    fn cur_mut(&mut self) -> &mut FunctionState<'a> {
         self.scopes.last_mut().unwrap()
     }
 
-    fn peek(&self) -> &Token {
-        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    #[inline]
+    fn peek(&self) -> Token {
+        self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
 
-    fn peek_next(&self) -> &Token {
-        &self.tokens[(self.pos + 1).min(self.tokens.len() - 1)]
+    #[inline]
+    fn peek_next(&self) -> Token {
+        self.tokens[(self.pos + 1).min(self.tokens.len() - 1)]
     }
 
+    #[inline]
     fn advance(&mut self) -> Token {
-        let tok = self.peek().clone();
+        let tok = self.peek();
         if self.pos + 1 < self.tokens.len() {
             self.pos += 1;
         }
         tok
     }
 
+    #[inline]
     fn check(&self, kind: &TokenKind) -> bool {
         &self.peek().kind == kind
     }
 
+    #[inline]
     fn consume_if(&mut self, kind: &TokenKind) -> bool {
         if self.check(kind) {
             self.advance();
@@ -1558,7 +1982,7 @@ impl Es2022Compiler {
         if self.check(kind) {
             Ok(self.advance())
         } else {
-            let t = self.peek().clone();
+            let t = self.peek();
             Err(CompileError::UnexpectedToken {
                 line: t.line,
                 message: format!("expected {:?}, got {:?}", kind, t.kind),
@@ -1566,10 +1990,10 @@ impl Es2022Compiler {
         }
     }
 
-    fn expect_ident(&mut self) -> Result<String, CompileError> {
+    fn expect_ident(&mut self) -> Result<&'a str, CompileError> {
         let t = self.advance();
         match t.kind {
-            TokenKind::Ident(s) => Ok(s),
+            TokenKind::Ident(s, e) => Ok(self.slice(s, e)),
             other => Err(CompileError::UnexpectedToken {
                 line: t.line,
                 message: format!("expected identifier, got {:?}", other),
@@ -1579,51 +2003,58 @@ impl Es2022Compiler {
 
     /// Resolves `name` in the current function or captures it as an upvalue from outer scopes.
     fn resolve_variable(&mut self, name: &str) -> Result<Reg, CompileError> {
-        if let Some(local) = self.cur().lookup_local(name) {
-            return Ok(local.reg);
+        let h = fnv1a_64(name.as_bytes());
+        if let Some(idx) = self.cur().lookup_local_index(name, h) {
+            return Ok(self.cur().locals[idx].reg);
         }
         let depth = self.scopes.len();
         if depth > 1 {
-            if let Some(up_idx) = self.resolve_upvalue_recursive(depth - 1, name) {
+            if let Some(up_idx) = self.resolve_upvalue_recursive(depth - 1, name, h) {
                 return Ok(UPVALUE_REG_BASE + up_idx);
             }
         }
         Err(CompileError::UndefinedVariable(String::from(name)))
     }
 
-    fn resolve_upvalue_recursive(&mut self, scope_idx: usize, name: &str) -> Option<u16> {
+    fn resolve_upvalue_recursive(&mut self, scope_idx: usize, name: &str, h: u64) -> Option<u16> {
         if scope_idx == 0 {
             return None;
         }
         // Check if already captured in `scopes[scope_idx]`.
-        if let Some(pos) = self.scopes[scope_idx]
-            .upvalues
-            .iter()
-            .position(|u| u.name == name)
         {
-            return Some(pos as u16);
+            let scope = &self.scopes[scope_idx];
+            for (pos, (&uh, u)) in scope
+                .upvalue_hashes
+                .iter()
+                .zip(scope.upvalues.iter())
+                .enumerate()
+            {
+                if uh == h && u.name == name {
+                    return Some(pos as u16);
+                }
+            }
         }
         // Check immediately enclosing scope's locals.
-        if let Some(local_reg) = self.scopes[scope_idx - 1]
-            .lookup_local(name)
-            .map(|l| l.reg)
-        {
+        if let Some(local_idx) = self.scopes[scope_idx - 1].lookup_local_index(name, h) {
+            let local_reg = self.scopes[scope_idx - 1].locals[local_idx].reg;
             let up_idx = self.scopes[scope_idx].upvalues.len() as u16;
             self.scopes[scope_idx].upvalues.push(UpvalueDesc {
                 is_local: true,
                 index: local_reg,
                 name: String::from(name),
             });
+            self.scopes[scope_idx].upvalue_hashes.push(h);
             return Some(up_idx);
         }
         // Recursively chain from grandparent scope.
-        let parent_up = self.resolve_upvalue_recursive(scope_idx - 1, name)?;
+        let parent_up = self.resolve_upvalue_recursive(scope_idx - 1, name, h)?;
         let up_idx = self.scopes[scope_idx].upvalues.len() as u16;
         self.scopes[scope_idx].upvalues.push(UpvalueDesc {
             is_local: false,
             index: parent_up,
             name: String::from(name),
         });
+        self.scopes[scope_idx].upvalue_hashes.push(h);
         Some(up_idx)
     }
 
@@ -1632,7 +2063,7 @@ impl Es2022Compiler {
     // -----------------------------------------------------------------------
 
     fn compile_stmt(&mut self, vm: &mut FastVm) -> Result<(), CompileError> {
-        match self.peek().kind.clone() {
+        match self.peek().kind {
             TokenKind::Const | TokenKind::Let | TokenKind::Var => self.compile_var_decl(vm),
             TokenKind::Function => self.compile_function_decl(vm),
             TokenKind::Class => self.compile_class_decl(vm),
@@ -1668,12 +2099,13 @@ impl Es2022Compiler {
 
     fn compile_var_decl(&mut self, vm: &mut FastVm) -> Result<(), CompileError> {
         self.advance(); // const / let / var
-        match self.peek().kind.clone() {
+        match self.peek().kind {
             TokenKind::LBrace => self.compile_object_destructuring(vm),
             TokenKind::LBracket => self.compile_array_destructuring(vm),
-            TokenKind::Ident(name) => {
+            TokenKind::Ident(s, e) => {
                 self.advance();
-                let reg = self.cur_mut().declare_local(name.clone())?;
+                let name = self.slice(s, e);
+                let reg = self.cur_mut().declare_local(name)?;
                 if self.consume_if(&TokenKind::Assign) {
                     let rhs = self.compile_expr(vm)?;
                     if rhs.reg != reg {
@@ -1682,7 +2114,7 @@ impl Es2022Compiler {
                             src: rhs.reg,
                         });
                     }
-                    if let Some(binding) = self.cur_mut().lookup_local_mut(&name) {
+                    if let Some(binding) = self.cur_mut().lookup_local_mut(name) {
                         binding.known_array_len = rhs.known_array_len;
                         binding.known_object_keys = rhs.known_object_keys;
                     }
@@ -1703,13 +2135,13 @@ impl Es2022Compiler {
     /// Compiles `const { a, b: alias, c = default, ...rest } = expr;`.
     fn compile_object_destructuring(&mut self, vm: &mut FastVm) -> Result<(), CompileError> {
         self.expect(&TokenKind::LBrace)?;
-        struct ObjFieldPat {
-            prop_name: String,
-            local_name: String,
+        struct ObjFieldPat<'a> {
+            prop_name: &'a str,
+            local_name: &'a str,
             default_tokens: Option<(usize, usize)>,
         }
-        let mut fields = Vec::new();
-        let mut rest_name: Option<String> = None;
+        let mut fields: Vec<ObjFieldPat<'a>> = Vec::new();
+        let mut rest_name: Option<&'a str> = None;
 
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             if self.consume_if(&TokenKind::Ellipsis) {
@@ -1721,7 +2153,7 @@ impl Es2022Compiler {
             let local_name = if self.consume_if(&TokenKind::Colon) {
                 self.expect_ident()?
             } else {
-                prop_name.clone()
+                prop_name
             };
             let default_tokens = if self.consume_if(&TokenKind::Assign) {
                 let start = self.pos;
@@ -1756,11 +2188,11 @@ impl Es2022Compiler {
         self.consume_if(&TokenKind::Semicolon);
         let resume_pos = self.pos;
 
-        let mut extracted_keys = Vec::with_capacity(fields.len());
+        let mut extracted_keys: Vec<&'a str> = Vec::with_capacity(fields.len());
         for f in fields {
-            extracted_keys.push(f.prop_name.clone());
+            extracted_keys.push(f.prop_name);
             let dst = self.cur_mut().declare_local(f.local_name)?;
-            let key = vm.intern_key(&f.prop_name);
+            let key = vm.intern_key(f.prop_name);
             let ic = self.cur_mut().alloc_ic();
             self.cur_mut().emit(FastOp::GetPropIc {
                 dst,
@@ -1775,13 +2207,13 @@ impl Es2022Compiler {
         }
 
         if let Some(rname) = rest_name {
-            let rest_reg = self.cur_mut().declare_local(rname.clone())?;
+            let rest_reg = self.cur_mut().declare_local(rname)?;
             self.cur_mut().emit(FastOp::NewObject { dst: rest_reg });
-            let mut rest_keys = Vec::new();
+            let mut rest_keys: Vec<&'a str> = Vec::new();
             if let Some(src_keys) = src.known_object_keys {
                 for k in src_keys {
                     if !extracted_keys.contains(&k) {
-                        let key = vm.intern_key(&k);
+                        let key = vm.intern_key(k);
                         let tmp = self.cur_mut().alloc_reg()?;
                         let get_ic = self.cur_mut().alloc_ic();
                         let set_ic = self.cur_mut().alloc_ic();
@@ -1801,7 +2233,7 @@ impl Es2022Compiler {
                     }
                 }
             }
-            if let Some(b) = self.cur_mut().lookup_local_mut(&rname) {
+            if let Some(b) = self.cur_mut().lookup_local_mut(rname) {
                 b.known_object_keys = Some(rest_keys);
             }
         }
@@ -1812,13 +2244,13 @@ impl Es2022Compiler {
     /// Compiles `const [x, y = default, ...rest] = expr;`.
     fn compile_array_destructuring(&mut self, vm: &mut FastVm) -> Result<(), CompileError> {
         self.expect(&TokenKind::LBracket)?;
-        struct ArrElemPat {
+        struct ArrElemPat<'a> {
             index: usize,
-            local_name: Option<String>,
+            local_name: Option<&'a str>,
             default_start: Option<usize>,
         }
-        let mut elems = Vec::new();
-        let mut rest_pat: Option<(usize, String)> = None;
+        let mut elems: Vec<ArrElemPat<'a>> = Vec::new();
+        let mut rest_pat: Option<(usize, &'a str)> = None;
         let mut idx = 0usize;
 
         while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
@@ -1873,11 +2305,12 @@ impl Es2022Compiler {
         self.consume_if(&TokenKind::Semicolon);
         let resume_pos = self.pos;
 
+        let mut num_buf = [0u8; 24];
         for e in elems {
             if let Some(name) = e.local_name {
                 let dst = self.cur_mut().declare_local(name)?;
-                let key_str = format!("{}", e.index);
-                let key = vm.intern_key(&key_str);
+                let key_str = fmt_usize_stack(e.index, &mut num_buf);
+                let key = vm.intern_key(key_str);
                 let ic = self.cur_mut().alloc_ic();
                 self.cur_mut().emit(FastOp::GetPropIc {
                     dst,
@@ -1893,13 +2326,14 @@ impl Es2022Compiler {
         }
 
         if let Some((start_idx, rname)) = rest_pat {
-            let rest_reg = self.cur_mut().declare_local(rname.clone())?;
+            let rest_reg = self.cur_mut().declare_local(rname)?;
             self.cur_mut().emit(FastOp::NewObject { dst: rest_reg });
             let total_len = src.known_array_len.unwrap_or(0);
             let rest_len = total_len.saturating_sub(start_idx);
+            let mut dst_buf = [0u8; 24];
             for offset in 0..rest_len {
-                let src_key = vm.intern_key(&format!("{}", start_idx + offset));
-                let dst_key = vm.intern_key(&format!("{}", offset));
+                let src_key = vm.intern_key(fmt_usize_stack(start_idx + offset, &mut num_buf));
+                let dst_key = vm.intern_key(fmt_usize_stack(offset, &mut dst_buf));
                 let tmp = self.cur_mut().alloc_reg()?;
                 let get_ic = self.cur_mut().alloc_ic();
                 let set_ic = self.cur_mut().alloc_ic();
@@ -1930,7 +2364,7 @@ impl Es2022Compiler {
                 val: len_reg,
                 ic: len_ic,
             });
-            if let Some(b) = self.cur_mut().lookup_local_mut(&rname) {
+            if let Some(b) = self.cur_mut().lookup_local_mut(rname) {
                 b.known_array_len = Some(rest_len);
             }
         }
@@ -1978,8 +2412,9 @@ impl Es2022Compiler {
         self.expect(&TokenKind::Function)?;
         let is_gen = self.consume_if(&TokenKind::Star);
         let name = self.expect_ident()?;
-        let local_reg = self.cur_mut().declare_local(name.clone())?;
-        let chunk_idx = self.compile_function_body(name, is_gen, false, None, None, vm)?;
+        let local_reg = self.cur_mut().declare_local(name)?;
+        let chunk_idx =
+            self.compile_function_body(String::from(name), is_gen, false, None, None, vm)?;
         let const_idx = self.cur_mut().add_const(VmValue::Func(chunk_idx as u16))?;
         self.cur_mut().emit(FastOp::LoadConst {
             dst: local_reg,
@@ -1993,13 +2428,13 @@ impl Es2022Compiler {
         name: String,
         is_generator: bool,
         bind_this: bool,
-        enclosing_class: Option<String>,
-        enclosing_super: Option<String>,
+        enclosing_class: Option<&'a str>,
+        enclosing_super: Option<&'a str>,
         vm: &mut FastVm,
     ) -> Result<usize, CompileError> {
         self.expect(&TokenKind::LParen)?;
-        let mut params = Vec::new();
-        let mut rest_param_name: Option<String> = None;
+        let mut params: Vec<&'a str> = Vec::new();
+        let mut rest_param_name: Option<&'a str> = None;
         while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
             if self.consume_if(&TokenKind::Ellipsis) {
                 rest_param_name = Some(self.expect_ident()?);
@@ -2017,14 +2452,14 @@ impl Es2022Compiler {
         fstate.enclosing_class = enclosing_class;
         fstate.enclosing_super = enclosing_super;
         if bind_this {
-            let _ = fstate.declare_local(String::from("this"))?;
+            let _ = fstate.declare_local("this")?;
         }
-        for p in &params {
-            let _ = fstate.declare_local(p.clone())?;
+        for &p in &params {
+            let _ = fstate.declare_local(p)?;
         }
         if let Some(rn) = rest_param_name {
-            let r_reg = fstate.declare_local(rn.clone())?;
-            fstate.rest_param = Some((rn, r_reg));
+            let r_reg = fstate.declare_local(rn)?;
+            fstate.rest_param = Some((String::from(rn), r_reg));
         }
         fstate.param_count = fstate.next_reg as u8;
 
@@ -2059,8 +2494,8 @@ impl Es2022Compiler {
         };
 
         let mut desc = ClassDescriptor {
-            name: class_name.clone(),
-            super_class: super_class.clone(),
+            name: String::from(class_name),
+            super_class: super_class.map(String::from),
             constructor_chunk: None,
             methods: BTreeMap::new(),
             static_methods: BTreeMap::new(),
@@ -2077,25 +2512,28 @@ impl Es2022Compiler {
             let member_name = self.expect_ident()?;
 
             if self.check(&TokenKind::LParen) {
-                let full_name = format!("{}.{}", class_name, member_name);
+                let mut full_name = String::with_capacity(class_name.len() + 1 + member_name.len());
+                full_name.push_str(class_name);
+                full_name.push('.');
+                full_name.push_str(member_name);
                 let chunk_idx = self.compile_function_body(
                     full_name,
                     is_gen,
                     !is_static,
-                    Some(class_name.clone()),
-                    super_class.clone(),
+                    Some(class_name),
+                    super_class,
                     vm,
                 )?;
                 if !is_static && member_name == "constructor" {
                     desc.constructor_chunk = Some(chunk_idx);
                 } else if is_static {
-                    desc.static_methods.insert(member_name, chunk_idx);
+                    desc.static_methods.insert(String::from(member_name), chunk_idx);
                 } else {
-                    desc.methods.insert(member_name, chunk_idx);
+                    desc.methods.insert(String::from(member_name), chunk_idx);
                 }
             } else {
                 // Class field declaration: `field = init;` or `field;`
-                desc.fields.push(member_name);
+                desc.fields.push(String::from(member_name));
                 if self.consume_if(&TokenKind::Assign) {
                     let _ = self.compile_expr(vm)?;
                 }
@@ -2319,7 +2757,7 @@ impl Es2022Compiler {
     // Expressions
     // -----------------------------------------------------------------------
 
-    fn compile_expr(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_expr(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         if self.consume_if(&TokenKind::Yield) {
             let yield_val = if self.check(&TokenKind::Semicolon)
                 || self.check(&TokenKind::RBrace)
@@ -2349,21 +2787,22 @@ impl Es2022Compiler {
         self.compile_assignment(vm)
     }
 
-    fn compile_assignment(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_assignment(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         // Detect arrow function: `(a, b) => ...` or `x => ...`
         if self.is_arrow_function() {
             return self.compile_arrow_function(vm);
         }
 
         // Check `ident = expr`, `ident += expr`, `ident -= expr`.
-        if let TokenKind::Ident(name) = self.peek().kind.clone() {
+        if let TokenKind::Ident(s, e) = self.peek().kind {
             if matches!(
                 self.peek_next().kind,
                 TokenKind::Assign | TokenKind::PlusAssign | TokenKind::MinusAssign
             ) {
                 self.advance();
                 let op = self.advance().kind;
-                let dst = self.resolve_variable(&name)?;
+                let name = self.slice(s, e);
+                let dst = self.resolve_variable(name)?;
                 let rhs = self.compile_assignment(vm)?;
                 match op {
                     TokenKind::Assign => {
@@ -2395,22 +2834,26 @@ impl Es2022Compiler {
 
         // Check property assignment `this.x = expr` or `obj.x = expr`.
         let saved_pos = self.pos;
-        if matches!(self.peek().kind, TokenKind::This | TokenKind::Ident(_))
+        if matches!(self.peek().kind, TokenKind::This | TokenKind::Ident(..))
             && self.peek_next().kind == TokenKind::Dot
         {
             let obj_tok = self.advance();
             self.advance(); // '.'
-            if let TokenKind::Ident(prop_name) = self.peek().kind.clone() {
+            if let TokenKind::Ident(ps, pe) = self.peek().kind {
                 if self.peek_next().kind == TokenKind::Assign {
                     self.advance(); // prop
                     self.advance(); // '='
+                    let prop_name = self.slice(ps, pe);
                     let obj_reg = match obj_tok.kind {
                         TokenKind::This => self.resolve_variable("this")?,
-                        TokenKind::Ident(n) => self.resolve_variable(&n)?,
+                        TokenKind::Ident(os, oe) => {
+                            let oname = self.slice(os, oe);
+                            self.resolve_variable(oname)?
+                        }
                         _ => unreachable!(),
                     };
                     let val = self.compile_assignment(vm)?;
-                    let key = vm.intern_key(&prop_name);
+                    let key = vm.intern_key(prop_name);
                     let ic = self.cur_mut().alloc_ic();
                     self.cur_mut().emit(FastOp::SetPropIc {
                         obj: obj_reg,
@@ -2428,7 +2871,7 @@ impl Es2022Compiler {
     }
 
     fn is_arrow_function(&self) -> bool {
-        if matches!(self.peek().kind, TokenKind::Ident(_))
+        if matches!(self.peek().kind, TokenKind::Ident(..))
             && self.peek_next().kind == TokenKind::Arrow
         {
             return true;
@@ -2450,12 +2893,12 @@ impl Es2022Compiler {
         false
     }
 
-    fn compile_arrow_function(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
-        let mut params = Vec::new();
-        let mut rest_param_name = None;
-        if let TokenKind::Ident(p) = self.peek().kind.clone() {
+    fn compile_arrow_function(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
+        let mut params: Vec<&'a str> = Vec::new();
+        let mut rest_param_name: Option<&'a str> = None;
+        if let TokenKind::Ident(s, e) = self.peek().kind {
             self.advance();
-            params.push(p);
+            params.push(self.slice(s, e));
         } else {
             self.expect(&TokenKind::LParen)?;
             while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
@@ -2474,12 +2917,12 @@ impl Es2022Compiler {
         self.expect(&TokenKind::Arrow)?;
 
         let mut fstate = FunctionState::new("<arrow>", false);
-        for p in &params {
-            let _ = fstate.declare_local(p.clone())?;
+        for &p in &params {
+            let _ = fstate.declare_local(p)?;
         }
         if let Some(rn) = rest_param_name {
-            let r = fstate.declare_local(rn.clone())?;
-            fstate.rest_param = Some((rn, r));
+            let r = fstate.declare_local(rn)?;
+            fstate.rest_param = Some((String::from(rn), r));
         }
         fstate.param_count = fstate.next_reg as u8;
         self.scopes.push(fstate);
@@ -2514,7 +2957,7 @@ impl Es2022Compiler {
         })
     }
 
-    fn compile_logical_or(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_logical_or(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         let mut lhs = self.compile_logical_and(vm)?;
         while self.consume_if(&TokenKind::OrOr) {
             let dst = self.cur_mut().alloc_reg()?;
@@ -2549,7 +2992,7 @@ impl Es2022Compiler {
         Ok(lhs)
     }
 
-    fn compile_logical_and(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_logical_and(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         let mut lhs = self.compile_equality(vm)?;
         while self.consume_if(&TokenKind::AndAnd) {
             let dst = self.cur_mut().alloc_reg()?;
@@ -2574,7 +3017,7 @@ impl Es2022Compiler {
         Ok(lhs)
     }
 
-    fn compile_equality(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_equality(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         let mut lhs = self.compile_comparison(vm)?;
         loop {
             let is_eq = match self.peek().kind {
@@ -2617,7 +3060,7 @@ impl Es2022Compiler {
         Ok(lhs)
     }
 
-    fn compile_comparison(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_comparison(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         let mut lhs = self.compile_additive(vm)?;
         loop {
             let op = match self.peek().kind {
@@ -2692,7 +3135,7 @@ impl Es2022Compiler {
         Ok(lhs)
     }
 
-    fn compile_additive(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_additive(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         let mut lhs = self.compile_multiplicative(vm)?;
         loop {
             let op = match self.peek().kind {
@@ -2727,7 +3170,7 @@ impl Es2022Compiler {
         Ok(lhs)
     }
 
-    fn compile_multiplicative(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_multiplicative(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         let mut lhs = self.compile_unary(vm)?;
         while self.consume_if(&TokenKind::Star) {
             let rhs = self.compile_unary(vm)?;
@@ -2746,7 +3189,7 @@ impl Es2022Compiler {
         Ok(lhs)
     }
 
-    fn compile_unary(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_unary(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         if self.consume_if(&TokenKind::Minus) {
             let val = self.compile_unary(vm)?;
             let zero = self.cur_mut().alloc_reg()?;
@@ -2790,12 +3233,13 @@ impl Es2022Compiler {
         self.compile_postfix(vm)
     }
 
-    fn compile_postfix(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_postfix(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         let mut expr = self.compile_primary(vm)?;
+        let mut num_buf = [0u8; 24];
         loop {
             if self.consume_if(&TokenKind::Dot) {
                 let prop = self.expect_ident()?;
-                let key = vm.intern_key(&prop);
+                let key = vm.intern_key(prop);
                 let dst = self.cur_mut().alloc_reg()?;
                 let ic = self.cur_mut().alloc_ic();
                 self.cur_mut().emit(FastOp::GetPropIc {
@@ -2811,9 +3255,10 @@ impl Es2022Compiler {
                 };
             } else if self.consume_if(&TokenKind::LBracket) {
                 let idx_tok = self.advance();
-                let key_str = match idx_tok.kind {
-                    TokenKind::Int(n) => format!("{}", n),
-                    TokenKind::Str(s) => s,
+                let key = match idx_tok.kind {
+                    TokenKind::Int(n) => vm.intern_key(fmt_i64_stack(n, &mut num_buf)),
+                    TokenKind::StrSlice(s, e) => vm.intern_key(self.slice(s, e)),
+                    TokenKind::StrEscaped(idx) => vm.intern_key(&self.escaped[idx as usize]),
                     other => {
                         return Err(CompileError::UnexpectedToken {
                             line: idx_tok.line,
@@ -2822,7 +3267,6 @@ impl Es2022Compiler {
                     }
                 };
                 self.expect(&TokenKind::RBracket)?;
-                let key = vm.intern_key(&key_str);
                 let dst = self.cur_mut().alloc_reg()?;
                 let ic = self.cur_mut().alloc_ic();
                 self.cur_mut().emit(FastOp::GetPropIc {
@@ -2843,7 +3287,7 @@ impl Es2022Compiler {
                         let spread = self.compile_expr(vm)?;
                         let len = spread.known_array_len.unwrap_or(0);
                         for i in 0..len {
-                            let key = vm.intern_key(&format!("{}", i));
+                            let key = vm.intern_key(fmt_usize_stack(i, &mut num_buf));
                             let r = self.cur_mut().alloc_reg()?;
                             let ic = self.cur_mut().alloc_ic();
                             self.cur_mut().emit(FastOp::GetPropIc {
@@ -2888,8 +3332,8 @@ impl Es2022Compiler {
         Ok(expr)
     }
 
-    fn compile_primary(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
-        let tok = self.peek().clone();
+    fn compile_primary(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
+        let tok = self.peek();
         match tok.kind {
             TokenKind::Int(n) => {
                 self.advance();
@@ -2913,10 +3357,22 @@ impl Es2022Compiler {
                     known_object_keys: None,
                 })
             }
-            TokenKind::Str(s) => {
+            TokenKind::StrSlice(s, e) => {
                 self.advance();
                 let dst = self.cur_mut().alloc_reg()?;
-                let sid = vm.intern_str(&s);
+                let sid = vm.intern_str(self.slice(s, e));
+                let idx = self.cur_mut().add_const(VmValue::Str(sid))?;
+                self.cur_mut().emit(FastOp::LoadConst { dst, idx });
+                Ok(ExprMeta {
+                    reg: dst,
+                    known_array_len: None,
+                    known_object_keys: None,
+                })
+            }
+            TokenKind::StrEscaped(idx_s) => {
+                self.advance();
+                let dst = self.cur_mut().alloc_reg()?;
+                let sid = vm.intern_str(&self.escaped[idx_s as usize]);
                 let idx = self.cur_mut().add_const(VmValue::Str(sid))?;
                 self.cur_mut().emit(FastOp::LoadConst { dst, idx });
                 Ok(ExprMeta {
@@ -2969,12 +3425,13 @@ impl Es2022Compiler {
                 })
             }
             TokenKind::Super => self.compile_super_expr(vm),
-            TokenKind::Ident(name) => {
+            TokenKind::Ident(s, e) => {
                 self.advance();
-                let reg = self.resolve_variable(&name)?;
+                let name = self.slice(s, e);
+                let reg = self.resolve_variable(name)?;
                 let (known_array_len, known_object_keys) = self
                     .cur()
-                    .lookup_local(&name)
+                    .lookup_local(name)
                     .map(|l| (l.known_array_len, l.known_object_keys.clone()))
                     .unwrap_or((None, None));
                 Ok(ExprMeta {
@@ -2994,9 +3451,9 @@ impl Es2022Compiler {
             TokenKind::Function => {
                 self.advance();
                 let is_gen = self.consume_if(&TokenKind::Star);
-                let name = if let TokenKind::Ident(n) = self.peek().kind.clone() {
+                let name = if let TokenKind::Ident(s, e) = self.peek().kind {
                     self.advance();
-                    n
+                    String::from(self.slice(s, e))
                 } else {
                     String::from("<anon>")
                 };
@@ -3017,9 +3474,9 @@ impl Es2022Compiler {
         }
     }
 
-    fn compile_super_expr(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_super_expr(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         self.expect(&TokenKind::Super)?;
-        let super_name = self.cur().enclosing_super.clone().ok_or_else(|| {
+        let super_name = self.cur().enclosing_super.ok_or_else(|| {
             CompileError::InvalidSyntax {
                 line: self.peek().line,
                 message: String::from("'super' used outside a derived class"),
@@ -3034,14 +3491,14 @@ impl Es2022Compiler {
             .iter()
             .find(|c| c.name == super_name)
             .cloned()
-            .ok_or_else(|| CompileError::UndefinedVariable(super_name.clone()))?;
+            .ok_or_else(|| CompileError::UndefinedVariable(String::from(super_name)))?;
 
         let target_chunk_idx = if self.consume_if(&TokenKind::Dot) {
             let method = self.expect_ident()?;
             *super_desc
                 .methods
-                .get(&method)
-                .ok_or_else(|| CompileError::UndefinedVariable(method))?
+                .get(method)
+                .ok_or_else(|| CompileError::UndefinedVariable(String::from(method)))?
         } else {
             super_desc
                 .constructor_chunk
@@ -3086,19 +3543,21 @@ impl Es2022Compiler {
         })
     }
 
-    fn compile_array_literal(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_array_literal(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         self.expect(&TokenKind::LBracket)?;
         let dst = self.cur_mut().alloc_reg()?;
         self.cur_mut().emit(FastOp::NewObject { dst });
         let mut out_len = 0usize;
+        let mut src_buf = [0u8; 24];
+        let mut dst_buf = [0u8; 24];
 
         while !self.check(&TokenKind::RBracket) && !self.check(&TokenKind::Eof) {
             if self.consume_if(&TokenKind::Ellipsis) {
                 let spread = self.compile_expr(vm)?;
                 let spread_len = spread.known_array_len.unwrap_or(0);
                 for i in 0..spread_len {
-                    let src_key = vm.intern_key(&format!("{}", i));
-                    let dst_key = vm.intern_key(&format!("{}", out_len));
+                    let src_key = vm.intern_key(fmt_usize_stack(i, &mut src_buf));
+                    let dst_key = vm.intern_key(fmt_usize_stack(out_len, &mut dst_buf));
                     let tmp = self.cur_mut().alloc_reg()?;
                     let get_ic = self.cur_mut().alloc_ic();
                     let set_ic = self.cur_mut().alloc_ic();
@@ -3118,7 +3577,7 @@ impl Es2022Compiler {
                 }
             } else {
                 let elem = self.compile_expr(vm)?;
-                let key = vm.intern_key(&format!("{}", out_len));
+                let key = vm.intern_key(fmt_usize_stack(out_len, &mut dst_buf));
                 let ic = self.cur_mut().alloc_ic();
                 self.cur_mut().emit(FastOp::SetPropIc {
                     obj: dst,
@@ -3156,18 +3615,18 @@ impl Es2022Compiler {
         })
     }
 
-    fn compile_object_literal(&mut self, vm: &mut FastVm) -> Result<ExprMeta, CompileError> {
+    fn compile_object_literal(&mut self, vm: &mut FastVm) -> Result<ExprMeta<'a>, CompileError> {
         self.expect(&TokenKind::LBrace)?;
         let dst = self.cur_mut().alloc_reg()?;
         self.cur_mut().emit(FastOp::NewObject { dst });
-        let mut keys = Vec::new();
+        let mut keys: Vec<&'a str> = Vec::new();
 
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             if self.consume_if(&TokenKind::Ellipsis) {
                 let spread = self.compile_expr(vm)?;
                 if let Some(spread_keys) = spread.known_object_keys {
                     for k in spread_keys {
-                        let key = vm.intern_key(&k);
+                        let key = vm.intern_key(k);
                         let tmp = self.cur_mut().alloc_reg()?;
                         let get_ic = self.cur_mut().alloc_ic();
                         let set_ic = self.cur_mut().alloc_ic();
@@ -3189,8 +3648,9 @@ impl Es2022Compiler {
                     }
                 }
             } else {
-                let prop_name = match self.advance().kind {
-                    TokenKind::Ident(s) | TokenKind::Str(s) => s,
+                let prop_name: &'a str = match self.advance().kind {
+                    TokenKind::Ident(s, e) | TokenKind::StrSlice(s, e) => self.slice(s, e),
+                    TokenKind::StrEscaped(idx) => &self.escaped[idx as usize],
                     other => {
                         return Err(CompileError::UnexpectedToken {
                             line: self.peek().line,
@@ -3202,9 +3662,9 @@ impl Es2022Compiler {
                     self.compile_expr(vm)?.reg
                 } else {
                     // Shorthand property: `{ a }`
-                    self.resolve_variable(&prop_name)?
+                    self.resolve_variable(prop_name)?
                 };
-                let key = vm.intern_key(&prop_name);
+                let key = vm.intern_key(prop_name);
                 let ic = self.cur_mut().alloc_ic();
                 self.cur_mut().emit(FastOp::SetPropIc {
                     obj: dst,
