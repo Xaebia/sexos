@@ -27,6 +27,7 @@ list(APPEND WebCore_SOURCES
     platform/sexos/DesktopSexOS.cpp
     platform/sexos/EditorSexOS.cpp
     platform/sexos/GraphicsLayerSexOS.cpp
+    platform/sexos/MediaControlIconsSexOS.cpp
     platform/sexos/PasteboardSexOS.cpp
     platform/sexos/PublicSuffixStoreSexOS.cpp
 
