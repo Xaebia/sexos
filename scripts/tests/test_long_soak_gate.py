@@ -17,7 +17,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.long_soak_gate import SoakAnalyzer, generate_summary_markdown
+from scripts.long_soak_gate import (
+    SoakAnalyzer,
+    generate_summary_markdown,
+    parse_pixel_release,
+    parse_swatch_sample,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -257,6 +262,55 @@ class TestWorkflowConfiguration(unittest.TestCase):
         self.assertEqual(jobs['soak-segment-1'].get('needs'), ['build-iso'])
         self.assertEqual(sorted(jobs['soak-segment-2'].get('needs', [])), ['build-iso', 'soak-segment-1'])
         self.assertEqual(sorted(jobs['soak-segment-3'].get('needs', [])), ['build-iso', 'soak-segment-2'])
+
+
+class TestQuiescentMemoryParsing(unittest.TestCase):
+    def test_parse_swatch_sample(self):
+        line = (
+            "[swatch.sample] heap_used=17528976 heap_mapped=33554432 "
+            "heap_blocks=2519 heap_peak=17552480 free_frames=47962 "
+            "free_pages=43866 rows=4 row_pages=1680 denim_packed=0 denim_store=1"
+        )
+        self.assertEqual(
+            parse_swatch_sample(line),
+            {
+                'heap_used': 17528976,
+                'heap_blocks': 2519,
+                'free_frames': 47962,
+                'free_pages': 43866,
+            },
+        )
+
+    def test_parse_swatch_sample_missing_raises(self):
+        with self.assertRaises(ValueError):
+            parse_swatch_sample("[swatch.sample] heap_used=1 heap_mapped=2 heap_blocks=3 heap_peak=4 free_frames=5")
+
+    def test_parse_pixel_release(self):
+        log = (
+            "[pixel.pages.release] target=99 pages=10 free_pages=40000\n"
+            "[pixel.pages.release] target=42 pages=438 free_pages=43751\n"
+            "[app.private.retired] target=42 task=1073741831 pages=131 reusable=1\n"
+        )
+        self.assertEqual(parse_pixel_release(log, '42'), 438)
+        self.assertIsNone(parse_pixel_release(log, '7'))
+
+    def test_analyzer_ignores_open_pixel_swing_but_catches_real_drop(self):
+        analyzer = SoakAnalyzer(warmup=3, leak_pages=256, max_key_ms=3000.0)
+        for r in (
+            {'n': 1, 'elapsed_s': 60, 'free_pages': 43867, 'open_free_pages': 43596, 'monitor_pixel_pages': 156, 'key_ms': 15.0},
+            {'n': 2, 'elapsed_s': 120, 'free_pages': 43866, 'open_free_pages': 43313, 'monitor_pixel_pages': 438, 'key_ms': 17.0},
+            {'n': 3, 'elapsed_s': 180, 'free_pages': 43866, 'open_free_pages': 43595, 'monitor_pixel_pages': 156, 'key_ms': 16.0},
+            {'n': 4, 'elapsed_s': 240, 'free_pages': 43866, 'open_free_pages': 43313, 'monitor_pixel_pages': 438, 'key_ms': 14.0},
+        ):
+            analyzer.record_round(r)
+            ok, reason = analyzer.check_round_health(r)
+            self.assertTrue(ok, reason)
+
+        leak = {'n': 5, 'elapsed_s': 300, 'free_pages': 43584, 'open_free_pages': 43313, 'monitor_pixel_pages': 438, 'key_ms': 14.0}
+        analyzer.record_round(leak)
+        ok, reason = analyzer.check_round_health(leak)
+        self.assertFalse(ok)
+        self.assertIn("dropped 283 pages below baseline 43867", reason)
 
 
 if __name__ == '__main__':
