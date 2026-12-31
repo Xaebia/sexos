@@ -25,6 +25,7 @@ const TFHD_DEFAULT_SAMPLE_DURATION_PRESENT: u32 = 0x0000_0008;
 const TFHD_DEFAULT_SAMPLE_SIZE_PRESENT: u32 = 0x0000_0010;
 const TFHD_DEFAULT_SAMPLE_FLAGS_PRESENT: u32 = 0x0000_0020;
 const TFHD_DURATION_IS_EMPTY: u32 = 0x0001_0000;
+#[cfg(test)]
 const TFHD_DEFAULT_BASE_IS_MOOF: u32 = 0x0002_0000;
 
 // `trun` flags (ISO/IEC 14496-12 §8.8.8).
@@ -117,11 +118,12 @@ impl Mp4BoxHeader {
 ///
 /// Handles 32-bit `size`, 64-bit `largesize` (`size == 1`), `size == 0`
 /// (extends to end of `data`), and `uuid` extended box headers.
+#[inline]
 pub fn parse_box_header(data: &[u8]) -> Result<Mp4BoxHeader, DemuxError> {
     if data.len() < 8 {
         return Err(DemuxError::TruncatedBox);
     }
-    let raw_size = read_u32_be(data, 0)?;
+    let raw_size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
     let box_type = [data[4], data[5], data[6], data[7]];
 
     let (mut header_size, total_size, is_largesize, extends_to_eof) = match raw_size {
@@ -130,7 +132,9 @@ pub fn parse_box_header(data: &[u8]) -> Result<Mp4BoxHeader, DemuxError> {
             if data.len() < 16 {
                 return Err(DemuxError::TruncatedBox);
             }
-            let large = read_u64_be(data, 8)?;
+            let large = u64::from_be_bytes([
+                data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+            ]);
             if large < 16 {
                 return Err(DemuxError::InvalidBoxSize);
             }
@@ -342,7 +346,6 @@ struct PendingMoof {
 struct ParsedTraf {
     track_id: u32,
     base_data_offset: Option<u64>,
-    default_base_is_moof: bool,
     default_sample_duration: Option<u32>,
     default_sample_size: Option<u32>,
     default_sample_flags: Option<u32>,
@@ -355,15 +358,38 @@ struct ParsedTraf {
 struct ParsedTrun {
     data_offset: Option<i32>,
     first_sample_flags: Option<u32>,
-    samples: Vec<TrunSampleEntry>,
+    has_duration: bool,
+    has_size: bool,
+    has_flags: bool,
+    has_cts: bool,
+    version_is_zero: bool,
+    samples: TrunSamples,
+}
+
+impl ParsedTrun {
+    #[inline]
+    fn sample_count(&self) -> usize {
+        match &self.samples {
+            TrunSamples::DefaultsOnly(n) => *n,
+            TrunSamples::SizesOnly(v) => v.len(),
+            TrunSamples::Entries(v) => v.len(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum TrunSamples {
+    DefaultsOnly(usize),
+    SizesOnly(Vec<u32>),
+    Entries(Vec<TrunSampleEntry>),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct TrunSampleEntry {
-    duration: Option<u32>,
-    size: Option<u32>,
-    flags: Option<u32>,
-    cts_offset: i64,
+    duration: u32,
+    size: u32,
+    flags: u32,
+    cts_raw: u32,
 }
 
 struct DemuxState {
@@ -371,7 +397,7 @@ struct DemuxState {
     ftyp: Option<FtypBox>,
     movie_header: Option<MovieHeader>,
     tracks: Vec<TrackInitInfo>,
-    track_dts_cursor: Vec<(u32, u64)>,
+    track_dts_cursor: Vec<u64>,
     pending_moof: Option<PendingMoof>,
     samples: VecDeque<MediaSample>,
 }
@@ -384,6 +410,8 @@ struct DemuxState {
 pub struct Fmp4Demuxer {
     max_buffer_bytes: usize,
     buffer: Vec<u8>,
+    read_pos: usize,
+    pending_box_size: Option<usize>,
     stream_offset: u64,
     state: DemuxState,
 }
@@ -405,6 +433,8 @@ impl Fmp4Demuxer {
         Self {
             max_buffer_bytes,
             buffer: Vec::new(),
+            read_pos: 0,
+            pending_box_size: None,
             stream_offset: 0,
             state: DemuxState {
                 max_samples_per_trun,
@@ -459,13 +489,16 @@ impl Fmp4Demuxer {
     }
 
     /// Number of unparsed bytes currently buffered awaiting completion of a box.
+    #[inline]
     pub fn buffered_bytes(&self) -> usize {
-        self.buffer.len()
+        self.buffer.len().saturating_sub(self.read_pos)
     }
 
     /// Clears all state, buffered bytes, tracks, and pending samples.
     pub fn reset(&mut self) {
         self.buffer.clear();
+        self.read_pos = 0;
+        self.pending_box_size = None;
         self.stream_offset = 0;
         self.state.ftyp = None;
         self.state.movie_header = None;
@@ -475,30 +508,228 @@ impl Fmp4Demuxer {
         self.state.samples.clear();
     }
 
+    #[inline]
+    fn compact_if_needed(&mut self, incoming: usize) {
+        let unread = self.buffer.len() - self.read_pos;
+        if unread == 0 {
+            self.buffer.clear();
+            self.read_pos = 0;
+            return;
+        }
+        if self.read_pos > 0
+            && (self.buffer.len().saturating_add(incoming) > self.max_buffer_bytes
+                || (self.buffer.len().saturating_add(incoming) > self.buffer.capacity()
+                    && self.read_pos >= self.buffer.len() / 2))
+        {
+            self.buffer.copy_within(self.read_pos.., 0);
+            self.buffer.truncate(unread);
+            self.read_pos = 0;
+        }
+    }
+
     /// Appends `bytes` to the streaming demuxer and parses all complete top-level boxes.
     ///
     /// Returns the number of newly extracted [`MediaSample`]s produced by this call.
     pub fn push(&mut self, bytes: &[u8]) -> Result<usize, DemuxError> {
-        let new_len = self
-            .buffer
-            .len()
-            .checked_add(bytes.len())
-            .ok_or(DemuxError::BoxTooLarge)?;
-        if new_len > self.max_buffer_bytes {
-            return Err(DemuxError::BoxTooLarge);
+        if bytes.is_empty() {
+            return Ok(0);
         }
-        self.buffer.extend_from_slice(bytes);
 
         let before = self.state.samples.len();
-        self.process_buffer(false)?;
+        let mut input = bytes;
+
+        // If a partial box is currently buffered, complete only that single box first
+        // so any subsequent complete boxes in `bytes` can be parsed zero-copy.
+        if self.buffered_bytes() > 0 {
+            if self.pending_box_size.is_none() {
+                if self.buffered_bytes() < 8 {
+                    let take = (8 - self.buffered_bytes()).min(input.len());
+                    if self.buffered_bytes().saturating_add(take) > self.max_buffer_bytes {
+                        return Err(DemuxError::BoxTooLarge);
+                    }
+                    self.compact_if_needed(take);
+                    self.buffer.extend_from_slice(&input[..take]);
+                    input = &input[take..];
+                    if self.buffered_bytes() < 8 {
+                        return Ok(0);
+                    }
+                }
+
+                let head = &self.buffer[self.read_pos..];
+                let raw_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+                let is_uuid = &head[4..8] == b"uuid";
+
+                match raw_size {
+                    0 => {
+                        let new_len = self
+                            .buffered_bytes()
+                            .checked_add(input.len())
+                            .ok_or(DemuxError::BoxTooLarge)?;
+                        if new_len > self.max_buffer_bytes {
+                            return Err(DemuxError::BoxTooLarge);
+                        }
+                        self.compact_if_needed(input.len());
+                        self.buffer.extend_from_slice(input);
+                        return Ok(0);
+                    }
+                    2..=7 => return Err(DemuxError::InvalidBoxSize),
+                    1 => {
+                        if self.buffered_bytes() < 16 {
+                            let take = (16 - self.buffered_bytes()).min(input.len());
+                            if self.buffered_bytes().saturating_add(take) > self.max_buffer_bytes {
+                                return Err(DemuxError::BoxTooLarge);
+                            }
+                            self.compact_if_needed(take);
+                            self.buffer.extend_from_slice(&input[..take]);
+                            input = &input[take..];
+                            if self.buffered_bytes() < 16 {
+                                return Ok(0);
+                            }
+                        }
+                        let head16 = &self.buffer[self.read_pos..];
+                        let large = u64::from_be_bytes([
+                            head16[8], head16[9], head16[10], head16[11], head16[12], head16[13],
+                            head16[14], head16[15],
+                        ]);
+                        let min_hdr = if is_uuid { 32u64 } else { 16u64 };
+                        if large < min_hdr {
+                            return Err(DemuxError::InvalidBoxSize);
+                        }
+                        let target = usize::try_from(large).map_err(|_| DemuxError::BoxTooLarge)?;
+                        if target > self.max_buffer_bytes {
+                            return Err(DemuxError::BoxTooLarge);
+                        }
+                        self.pending_box_size = Some(target);
+                    }
+                    n => {
+                        let min_hdr = if is_uuid { 24u32 } else { 8u32 };
+                        if n < min_hdr {
+                            return Err(DemuxError::InvalidBoxSize);
+                        }
+                        let target = usize::try_from(n).map_err(|_| DemuxError::BoxTooLarge)?;
+                        if target > self.max_buffer_bytes {
+                            return Err(DemuxError::BoxTooLarge);
+                        }
+                        self.pending_box_size = Some(target);
+                    }
+                }
+            }
+
+            if let Some(target) = self.pending_box_size {
+                let unread = self.buffered_bytes();
+                let need = target.saturating_sub(unread);
+                if input.len() < need {
+                    self.compact_if_needed(input.len());
+                    self.buffer.extend_from_slice(input);
+                    return Ok(0);
+                }
+                if need > 0 {
+                    self.compact_if_needed(need);
+                    self.buffer.extend_from_slice(&input[..need]);
+                    input = &input[need..];
+                }
+
+                // Buffer now holds the exact pending box at `read_pos..read_pos + target`.
+                let box_slice = &self.buffer[self.read_pos..self.read_pos + target];
+                let header = parse_box_header(box_slice)?;
+                let header_usize = usize::try_from(header.header_size)
+                    .map_err(|_| DemuxError::InvalidBoxSize)?;
+                let payload = box_slice
+                    .get(header_usize..target)
+                    .ok_or(DemuxError::TruncatedBox)?;
+                let box_offset = self.stream_offset;
+                let res = self
+                    .state
+                    .handle_top_level_box(header, payload, box_offset);
+                self.read_pos += target;
+                self.pending_box_size = None;
+                self.stream_offset = self
+                    .stream_offset
+                    .checked_add(target as u64)
+                    .ok_or(DemuxError::ArithmeticOverflow)?;
+                if self.read_pos >= self.buffer.len() {
+                    self.buffer.clear();
+                    self.read_pos = 0;
+                } else if self.read_pos >= self.buffer.len() / 2 {
+                    let rem = self.buffer.len() - self.read_pos;
+                    self.buffer.copy_within(self.read_pos.., 0);
+                    self.buffer.truncate(rem);
+                    self.read_pos = 0;
+                }
+                res?;
+            }
+        }
+
+        // Zero-copy direct slice fast path for remaining input when buffer is empty.
+        if !input.is_empty() {
+            let mut offset: usize = 0;
+            let mut trailing_box_size: Option<usize> = None;
+
+            while offset < input.len() {
+                let remaining = &input[offset..];
+                if remaining.len() < 8 {
+                    break;
+                }
+
+                let header = match parse_box_header(remaining) {
+                    Ok(h) => h,
+                    Err(DemuxError::TruncatedBox) => break,
+                    Err(e) => return Err(e),
+                };
+
+                if header.extends_to_eof {
+                    break;
+                }
+
+                let box_size_usize =
+                    usize::try_from(header.total_size).map_err(|_| DemuxError::BoxTooLarge)?;
+                if box_size_usize > self.max_buffer_bytes {
+                    return Err(DemuxError::BoxTooLarge);
+                }
+                if remaining.len() < box_size_usize {
+                    trailing_box_size = Some(box_size_usize);
+                    break;
+                }
+
+                let header_usize = usize::try_from(header.header_size)
+                    .map_err(|_| DemuxError::InvalidBoxSize)?;
+                let payload = remaining
+                    .get(header_usize..box_size_usize)
+                    .ok_or(DemuxError::TruncatedBox)?;
+
+                let box_offset = self.stream_offset;
+                self.state
+                    .handle_top_level_box(header, payload, box_offset)?;
+
+                offset = offset
+                    .checked_add(box_size_usize)
+                    .ok_or(DemuxError::ArithmeticOverflow)?;
+                self.stream_offset = self
+                    .stream_offset
+                    .checked_add(box_size_usize as u64)
+                    .ok_or(DemuxError::ArithmeticOverflow)?;
+            }
+
+            let tail = &input[offset..];
+            if !tail.is_empty() {
+                if tail.len() > self.max_buffer_bytes {
+                    return Err(DemuxError::BoxTooLarge);
+                }
+                self.buffer.clear();
+                self.read_pos = 0;
+                self.buffer.extend_from_slice(tail);
+                self.pending_box_size = trailing_box_size;
+            }
+        }
+
         Ok(self.state.samples.len().saturating_sub(before))
     }
 
     /// Signals end-of-stream. Resolves any `size == 0` trailing box and validates
     /// that no truncated box or orphan `moof` remains.
     pub fn finish(&mut self) -> Result<(), DemuxError> {
-        self.process_buffer(true)?;
-        if !self.buffer.is_empty() {
+        self.process_buffer_eof()?;
+        if self.buffered_bytes() > 0 {
             return Err(DemuxError::TruncatedBox);
         }
         if self.state.pending_moof.is_some() {
@@ -507,42 +738,28 @@ impl Fmp4Demuxer {
         Ok(())
     }
 
-    fn process_buffer(&mut self, is_eof: bool) -> Result<(), DemuxError> {
+    fn process_buffer_eof(&mut self) -> Result<(), DemuxError> {
         let mut consumed: usize = 0;
+        let base = self.read_pos;
 
         loop {
-            let remaining = match self.buffer.get(consumed..) {
+            let remaining = match self.buffer.get(base + consumed..) {
                 Some(slice) if !slice.is_empty() => slice,
                 _ => break,
             };
 
             if remaining.len() < 8 {
-                if is_eof {
-                    return Err(DemuxError::TruncatedBox);
-                }
-                break;
+                return Err(DemuxError::TruncatedBox);
             }
 
-            let header = match parse_box_header(remaining) {
-                Ok(h) => h,
-                Err(DemuxError::TruncatedBox) if !is_eof => break,
-                Err(e) => return Err(e),
-            };
-
-            if header.extends_to_eof && !is_eof {
-                break;
-            }
-
+            let header = parse_box_header(remaining)?;
             let box_size_usize =
                 usize::try_from(header.total_size).map_err(|_| DemuxError::BoxTooLarge)?;
             if box_size_usize > self.max_buffer_bytes {
                 return Err(DemuxError::BoxTooLarge);
             }
             if remaining.len() < box_size_usize {
-                if is_eof {
-                    return Err(DemuxError::TruncatedBox);
-                }
-                break;
+                return Err(DemuxError::TruncatedBox);
             }
 
             let box_stream_offset = self
@@ -564,7 +781,12 @@ impl Fmp4Demuxer {
         }
 
         if consumed > 0 {
-            self.buffer.drain(..consumed);
+            self.read_pos += consumed;
+            self.pending_box_size = None;
+            if self.read_pos >= self.buffer.len() {
+                self.buffer.clear();
+                self.read_pos = 0;
+            }
             self.stream_offset = self
                 .stream_offset
                 .checked_add(consumed as u64)
@@ -593,11 +815,9 @@ impl DemuxState {
             b"moov" => {
                 let (mvhd, tracks) = parse_moov(payload, 1)?;
                 self.movie_header = Some(mvhd);
-                self.tracks = tracks;
                 self.track_dts_cursor.clear();
-                for t in &self.tracks {
-                    self.track_dts_cursor.push((t.track_id, 0));
-                }
+                self.track_dts_cursor.resize(tracks.len(), 0);
+                self.tracks = tracks;
                 self.pending_moof = None;
             }
             b"moof" => {
@@ -636,111 +856,204 @@ impl DemuxState {
             .ok_or(DemuxError::ArithmeticOverflow)?;
 
         for traf in &moof.trafs {
-            let track = self
+            let track_idx = self
                 .tracks
                 .iter()
-                .find(|t| t.track_id == traf.track_id)
-                .cloned()
+                .position(|t| t.track_id == traf.track_id)
                 .ok_or(DemuxError::UnknownTrack(traf.track_id))?;
 
-            let default_duration = traf
-                .default_sample_duration
-                .unwrap_or(track.default_sample_duration);
-            let default_size = traf.default_sample_size.unwrap_or(track.default_sample_size);
-            let default_flags = traf
-                .default_sample_flags
-                .unwrap_or(track.default_sample_flags);
+            let (track_timescale, trex_dur, trex_size, trex_flags) = {
+                let t = &self.tracks[track_idx];
+                (
+                    t.timescale,
+                    t.default_sample_duration,
+                    t.default_sample_size,
+                    t.default_sample_flags,
+                )
+            };
+
+            let default_duration = traf.default_sample_duration.unwrap_or(trex_dur);
+            let default_size = traf.default_sample_size.unwrap_or(trex_size);
+            let default_flags = traf.default_sample_flags.unwrap_or(trex_flags);
 
             let mut dts: u64 = match traf.base_media_decode_time {
                 Some(t) => t,
-                None => self
-                    .track_dts_cursor
-                    .iter()
-                    .find(|(id, _)| *id == traf.track_id)
-                    .map(|(_, cur)| *cur)
-                    .unwrap_or(0),
+                None => self.track_dts_cursor[track_idx],
             };
 
             if traf.duration_is_empty && traf.truns.is_empty() {
                 continue;
             }
 
-            let base_offset: u64 = if let Some(bdo) = traf.base_data_offset {
-                bdo
-            } else if traf.default_base_is_moof {
-                moof.moof_stream_offset
-            } else {
-                moof.moof_stream_offset
-            };
-
+            let base_offset: u64 = traf.base_data_offset.unwrap_or(moof.moof_stream_offset);
             let mut implicit_cursor = mdat_payload_offset;
+            let default_is_kf = sample_flags_is_keyframe(default_flags);
 
             for trun in &traf.truns {
-                let mut sample_cursor: u64 = match trun.data_offset {
+                let sample_cursor: u64 = match trun.data_offset {
                     Some(rel) => checked_add_i32(base_offset, rel)?,
                     None => implicit_cursor,
                 };
 
-                for (idx, entry) in trun.samples.iter().enumerate() {
-                    let duration = entry.duration.unwrap_or(default_duration);
-                    let size = entry.size.unwrap_or(default_size);
-                    let flags = if idx == 0 {
-                        trun.first_sample_flags
-                            .or(entry.flags)
-                            .unwrap_or(default_flags)
-                    } else {
-                        entry.flags.unwrap_or(default_flags)
-                    };
-
-                    let sample_end = sample_cursor
-                        .checked_add(u64::from(size))
-                        .ok_or(DemuxError::InvalidSampleOffset)?;
-
-                    if sample_cursor < mdat_payload_offset || sample_end > mdat_end_offset {
-                        return Err(DemuxError::InvalidSampleOffset);
-                    }
-
-                    let rel_start = usize::try_from(sample_cursor - mdat_payload_offset)
-                        .map_err(|_| DemuxError::InvalidSampleOffset)?;
-                    let rel_end = usize::try_from(sample_end - mdat_payload_offset)
-                        .map_err(|_| DemuxError::InvalidSampleOffset)?;
-
-                    let sample_bytes = mdat_payload
-                        .get(rel_start..rel_end)
-                        .ok_or(DemuxError::InvalidSampleOffset)?;
-
-                    let dts_i64 = i64::try_from(dts).map_err(|_| DemuxError::ArithmeticOverflow)?;
-                    let pts_i64 = dts_i64
-                        .checked_add(entry.cts_offset)
-                        .ok_or(DemuxError::ArithmeticOverflow)?;
-
-                    self.samples.push_back(MediaSample {
-                        track_id: traf.track_id,
-                        sequence_number: moof.sequence_number,
-                        dts: dts_i64,
-                        pts: pts_i64,
-                        duration,
-                        timescale: track.timescale,
-                        is_keyframe: sample_flags_is_keyframe(flags),
-                        data: sample_bytes.to_vec(),
-                    });
-
-                    sample_cursor = sample_end;
-                    dts = dts
-                        .checked_add(u64::from(duration))
-                        .ok_or(DemuxError::ArithmeticOverflow)?;
+                let sample_count = trun.sample_count();
+                if sample_count == 0 {
+                    implicit_cursor = sample_cursor;
+                    continue;
                 }
 
-                implicit_cursor = sample_cursor;
+                if sample_cursor < mdat_payload_offset || sample_cursor > mdat_end_offset {
+                    return Err(DemuxError::InvalidSampleOffset);
+                }
+
+                let mut rel_cursor = usize::try_from(sample_cursor - mdat_payload_offset)
+                    .map_err(|_| DemuxError::InvalidSampleOffset)?;
+
+                // Clamp pre-reservation to avoid memory amplification on malformed tiny mdat.
+                self.samples
+                    .reserve(sample_count.min(mdat_payload.len().max(64)));
+
+                match &trun.samples {
+                    TrunSamples::DefaultsOnly(count) => {
+                        let first_is_kf = trun
+                            .first_sample_flags
+                            .map(sample_flags_is_keyframe)
+                            .unwrap_or(default_is_kf);
+                        let size_usize = usize::try_from(default_size)
+                            .map_err(|_| DemuxError::InvalidSampleOffset)?;
+                        for idx in 0..*count {
+                            let rel_end = rel_cursor
+                                .checked_add(size_usize)
+                                .ok_or(DemuxError::InvalidSampleOffset)?;
+                            let sample_bytes = mdat_payload
+                                .get(rel_cursor..rel_end)
+                                .ok_or(DemuxError::InvalidSampleOffset)?;
+                            let dts_i64 =
+                                i64::try_from(dts).map_err(|_| DemuxError::ArithmeticOverflow)?;
+                            self.samples.push_back(MediaSample {
+                                track_id: traf.track_id,
+                                sequence_number: moof.sequence_number,
+                                dts: dts_i64,
+                                pts: dts_i64,
+                                duration: default_duration,
+                                timescale: track_timescale,
+                                is_keyframe: if idx == 0 { first_is_kf } else { default_is_kf },
+                                data: sample_bytes.to_vec(),
+                            });
+                            rel_cursor = rel_end;
+                            dts = dts
+                                .checked_add(u64::from(default_duration))
+                                .ok_or(DemuxError::ArithmeticOverflow)?;
+                        }
+                    }
+                    TrunSamples::SizesOnly(sizes) => {
+                        let first_is_kf = trun
+                            .first_sample_flags
+                            .map(sample_flags_is_keyframe)
+                            .unwrap_or(default_is_kf);
+                        for (idx, &size) in sizes.iter().enumerate() {
+                            let size_usize = usize::try_from(size)
+                                .map_err(|_| DemuxError::InvalidSampleOffset)?;
+                            let rel_end = rel_cursor
+                                .checked_add(size_usize)
+                                .ok_or(DemuxError::InvalidSampleOffset)?;
+                            let sample_bytes = mdat_payload
+                                .get(rel_cursor..rel_end)
+                                .ok_or(DemuxError::InvalidSampleOffset)?;
+                            let dts_i64 =
+                                i64::try_from(dts).map_err(|_| DemuxError::ArithmeticOverflow)?;
+                            self.samples.push_back(MediaSample {
+                                track_id: traf.track_id,
+                                sequence_number: moof.sequence_number,
+                                dts: dts_i64,
+                                pts: dts_i64,
+                                duration: default_duration,
+                                timescale: track_timescale,
+                                is_keyframe: if idx == 0 { first_is_kf } else { default_is_kf },
+                                data: sample_bytes.to_vec(),
+                            });
+                            rel_cursor = rel_end;
+                            dts = dts
+                                .checked_add(u64::from(default_duration))
+                                .ok_or(DemuxError::ArithmeticOverflow)?;
+                        }
+                    }
+                    TrunSamples::Entries(entries) => {
+                        let has_duration = trun.has_duration;
+                        let has_size = trun.has_size;
+                        let has_flags = trun.has_flags;
+                        let has_cts = trun.has_cts;
+                        let version_is_zero = trun.version_is_zero;
+
+                        for (idx, entry) in entries.iter().enumerate() {
+                            let duration = if has_duration {
+                                entry.duration
+                            } else {
+                                default_duration
+                            };
+                            let size = if has_size { entry.size } else { default_size };
+                            let is_keyframe = if idx == 0 {
+                                if let Some(ff) = trun.first_sample_flags {
+                                    sample_flags_is_keyframe(ff)
+                                } else if has_flags {
+                                    sample_flags_is_keyframe(entry.flags)
+                                } else {
+                                    default_is_kf
+                                }
+                            } else if has_flags {
+                                sample_flags_is_keyframe(entry.flags)
+                            } else {
+                                default_is_kf
+                            };
+
+                            let size_usize = usize::try_from(size)
+                                .map_err(|_| DemuxError::InvalidSampleOffset)?;
+                            let rel_end = rel_cursor
+                                .checked_add(size_usize)
+                                .ok_or(DemuxError::InvalidSampleOffset)?;
+                            let sample_bytes = mdat_payload
+                                .get(rel_cursor..rel_end)
+                                .ok_or(DemuxError::InvalidSampleOffset)?;
+
+                            let dts_i64 =
+                                i64::try_from(dts).map_err(|_| DemuxError::ArithmeticOverflow)?;
+                            let pts_i64 = if has_cts {
+                                let cts_offset = if version_is_zero {
+                                    i64::from(entry.cts_raw)
+                                } else {
+                                    i64::from(entry.cts_raw as i32)
+                                };
+                                dts_i64
+                                    .checked_add(cts_offset)
+                                    .ok_or(DemuxError::ArithmeticOverflow)?
+                            } else {
+                                dts_i64
+                            };
+
+                            self.samples.push_back(MediaSample {
+                                track_id: traf.track_id,
+                                sequence_number: moof.sequence_number,
+                                dts: dts_i64,
+                                pts: pts_i64,
+                                duration,
+                                timescale: track_timescale,
+                                is_keyframe,
+                                data: sample_bytes.to_vec(),
+                            });
+
+                            rel_cursor = rel_end;
+                            dts = dts
+                                .checked_add(u64::from(duration))
+                                .ok_or(DemuxError::ArithmeticOverflow)?;
+                        }
+                    }
+                }
+
+                implicit_cursor = mdat_payload_offset
+                    .checked_add(rel_cursor as u64)
+                    .ok_or(DemuxError::ArithmeticOverflow)?;
             }
 
-            if let Some((_, cur)) = self
-                .track_dts_cursor
-                .iter_mut()
-                .find(|(id, _)| *id == traf.track_id)
-            {
-                *cur = dts;
-            }
+            self.track_dts_cursor[track_idx] = dts;
         }
 
         Ok(())
@@ -763,16 +1076,11 @@ fn parse_ftyp(payload: &[u8]) -> Result<FtypBox, DemuxError> {
         return Err(DemuxError::MalformedBox("ftyp"));
     }
     let major_brand = [payload[0], payload[1], payload[2], payload[3]];
-    let minor_version = read_u32_be(payload, 4)?;
+    let minor_version = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
     let brand_count = (payload.len() - 8) / 4;
     let mut compatible_brands = Vec::with_capacity(brand_count);
-    let mut off = 8usize;
-    while off < payload.len() {
-        let b = payload
-            .get(off..off + 4)
-            .ok_or(DemuxError::MalformedBox("ftyp"))?;
+    for b in payload[8..].chunks_exact(4) {
         compatible_brands.push([b[0], b[1], b[2], b[3]]);
-        off += 4;
     }
     Ok(FtypBox {
         major_brand,
@@ -1220,7 +1528,6 @@ fn parse_traf(
     Ok(ParsedTraf {
         track_id: tfhd.track_id,
         base_data_offset: tfhd.base_data_offset,
-        default_base_is_moof: tfhd.default_base_is_moof,
         default_sample_duration: tfhd.default_sample_duration,
         default_sample_size: tfhd.default_sample_size,
         default_sample_flags: tfhd.default_sample_flags,
@@ -1233,7 +1540,6 @@ fn parse_traf(
 struct TfhdParsed {
     track_id: u32,
     base_data_offset: Option<u64>,
-    default_base_is_moof: bool,
     default_sample_duration: Option<u32>,
     default_sample_size: Option<u32>,
     default_sample_flags: Option<u32>,
@@ -1295,7 +1601,6 @@ fn parse_tfhd(payload: &[u8]) -> Result<TfhdParsed, DemuxError> {
     Ok(TfhdParsed {
         track_id,
         base_data_offset,
-        default_base_is_moof: (flags & TFHD_DEFAULT_BASE_IS_MOOF) != 0,
         default_sample_duration,
         default_sample_size,
         default_sample_flags,
@@ -1346,10 +1651,15 @@ fn parse_trun(payload: &[u8], max_samples_per_trun: usize) -> Result<ParsedTrun,
         None
     };
 
-    let per_sample_bytes = (usize::from((flags & TRUN_SAMPLE_DURATION_PRESENT) != 0)
-        + usize::from((flags & TRUN_SAMPLE_SIZE_PRESENT) != 0)
-        + usize::from((flags & TRUN_SAMPLE_FLAGS_PRESENT) != 0)
-        + usize::from((flags & TRUN_SAMPLE_CTS_PRESENT) != 0))
+    let has_duration = (flags & TRUN_SAMPLE_DURATION_PRESENT) != 0;
+    let has_size = (flags & TRUN_SAMPLE_SIZE_PRESENT) != 0;
+    let has_flags = (flags & TRUN_SAMPLE_FLAGS_PRESENT) != 0;
+    let has_cts = (flags & TRUN_SAMPLE_CTS_PRESENT) != 0;
+
+    let per_sample_bytes = (usize::from(has_duration)
+        + usize::from(has_size)
+        + usize::from(has_flags)
+        + usize::from(has_cts))
         * 4;
 
     let required_bytes = sample_count
@@ -1360,52 +1670,107 @@ fn parse_trun(payload: &[u8], max_samples_per_trun: usize) -> Result<ParsedTrun,
         return Err(DemuxError::TruncatedBox);
     }
 
-    let mut samples = Vec::with_capacity(sample_count);
-    for _ in 0..sample_count {
-        let duration = if (flags & TRUN_SAMPLE_DURATION_PRESENT) != 0 {
-            let v = read_u32_be(payload, cursor)?;
-            cursor += 4;
-            Some(v)
-        } else {
-            None
-        };
-        let size = if (flags & TRUN_SAMPLE_SIZE_PRESENT) != 0 {
-            let v = read_u32_be(payload, cursor)?;
-            cursor += 4;
-            Some(v)
-        } else {
-            None
-        };
-        let sample_flags = if (flags & TRUN_SAMPLE_FLAGS_PRESENT) != 0 {
-            let v = read_u32_be(payload, cursor)?;
-            cursor += 4;
-            Some(v)
-        } else {
-            None
-        };
-        let cts_offset = if (flags & TRUN_SAMPLE_CTS_PRESENT) != 0 {
-            let raw = read_u32_be(payload, cursor)?;
-            cursor += 4;
-            if version == 0 {
-                i64::from(raw)
-            } else {
-                i64::from(raw as i32)
-            }
-        } else {
-            0
-        };
+    let table = &payload[cursor..required_bytes];
+    let entry_mask = flags
+        & (TRUN_SAMPLE_DURATION_PRESENT
+            | TRUN_SAMPLE_SIZE_PRESENT
+            | TRUN_SAMPLE_FLAGS_PRESENT
+            | TRUN_SAMPLE_CTS_PRESENT);
 
-        samples.push(TrunSampleEntry {
-            duration,
-            size,
-            flags: sample_flags,
-            cts_offset,
-        });
-    }
+    let samples = match entry_mask {
+        0 => TrunSamples::DefaultsOnly(sample_count),
+        TRUN_SAMPLE_SIZE_PRESENT => {
+            let mut sizes = Vec::with_capacity(sample_count);
+            for c in table.chunks_exact(4) {
+                sizes.push(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+            }
+            TrunSamples::SizesOnly(sizes)
+        }
+        0x0000_0F00 => {
+            let mut entries = Vec::with_capacity(sample_count);
+            for c in table.chunks_exact(16) {
+                entries.push(TrunSampleEntry {
+                    duration: u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
+                    size: u32::from_be_bytes([c[4], c[5], c[6], c[7]]),
+                    flags: u32::from_be_bytes([c[8], c[9], c[10], c[11]]),
+                    cts_raw: u32::from_be_bytes([c[12], c[13], c[14], c[15]]),
+                });
+            }
+            TrunSamples::Entries(entries)
+        }
+        0x0000_0300 => {
+            let mut entries = Vec::with_capacity(sample_count);
+            for c in table.chunks_exact(8) {
+                entries.push(TrunSampleEntry {
+                    duration: u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
+                    size: u32::from_be_bytes([c[4], c[5], c[6], c[7]]),
+                    flags: 0,
+                    cts_raw: 0,
+                });
+            }
+            TrunSamples::Entries(entries)
+        }
+        0x0000_0700 => {
+            let mut entries = Vec::with_capacity(sample_count);
+            for c in table.chunks_exact(12) {
+                entries.push(TrunSampleEntry {
+                    duration: u32::from_be_bytes([c[0], c[1], c[2], c[3]]),
+                    size: u32::from_be_bytes([c[4], c[5], c[6], c[7]]),
+                    flags: u32::from_be_bytes([c[8], c[9], c[10], c[11]]),
+                    cts_raw: 0,
+                });
+            }
+            TrunSamples::Entries(entries)
+        }
+        _ => {
+            let mut entries = Vec::with_capacity(sample_count);
+            for c in table.chunks_exact(per_sample_bytes) {
+                let mut off = 0usize;
+                let duration = if has_duration {
+                    let v = u32::from_be_bytes([c[off], c[off + 1], c[off + 2], c[off + 3]]);
+                    off += 4;
+                    v
+                } else {
+                    0
+                };
+                let size = if has_size {
+                    let v = u32::from_be_bytes([c[off], c[off + 1], c[off + 2], c[off + 3]]);
+                    off += 4;
+                    v
+                } else {
+                    0
+                };
+                let sample_flags = if has_flags {
+                    let v = u32::from_be_bytes([c[off], c[off + 1], c[off + 2], c[off + 3]]);
+                    off += 4;
+                    v
+                } else {
+                    0
+                };
+                let cts_raw = if has_cts {
+                    u32::from_be_bytes([c[off], c[off + 1], c[off + 2], c[off + 3]])
+                } else {
+                    0
+                };
+                entries.push(TrunSampleEntry {
+                    duration,
+                    size,
+                    flags: sample_flags,
+                    cts_raw,
+                });
+            }
+            TrunSamples::Entries(entries)
+        }
+    };
 
     Ok(ParsedTrun {
         data_offset,
         first_sample_flags,
+        has_duration,
+        has_size,
+        has_flags,
+        has_cts,
+        version_is_zero: version == 0,
         samples,
     })
 }
@@ -1430,14 +1795,12 @@ impl<'a> BoxIter<'a> {
 impl<'a> Iterator for BoxIter<'a> {
     type Item = Result<(Mp4BoxHeader, &'a [u8]), DemuxError>;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         if self.failed || self.offset >= self.data.len() {
             return None;
         }
-        let rem = match self.data.get(self.offset..) {
-            Some(s) if !s.is_empty() => s,
-            _ => return None,
-        };
+        let rem = &self.data[self.offset..];
         let hdr = match parse_box_header(rem) {
             Ok(h) => h,
             Err(e) => {
@@ -1463,13 +1826,7 @@ impl<'a> Iterator for BoxIter<'a> {
             self.failed = true;
             return Some(Err(DemuxError::TruncatedBox));
         }
-        let body = match rem.get(header_len..total) {
-            Some(b) => b,
-            None => {
-                self.failed = true;
-                return Some(Err(DemuxError::TruncatedBox));
-            }
-        };
+        let body = &rem[header_len..total];
         self.offset = match self.offset.checked_add(total) {
             Some(next) => next,
             None => {
@@ -1481,6 +1838,7 @@ impl<'a> Iterator for BoxIter<'a> {
     }
 }
 
+#[inline]
 fn read_u16_be(data: &[u8], offset: usize) -> Result<u16, DemuxError> {
     let bytes = data
         .get(offset..offset.checked_add(2).ok_or(DemuxError::ArithmeticOverflow)?)
@@ -1488,6 +1846,7 @@ fn read_u16_be(data: &[u8], offset: usize) -> Result<u16, DemuxError> {
     Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
 }
 
+#[inline]
 fn read_u24_be(data: &[u8], offset: usize) -> Result<u32, DemuxError> {
     let bytes = data
         .get(offset..offset.checked_add(3).ok_or(DemuxError::ArithmeticOverflow)?)
@@ -1495,6 +1854,7 @@ fn read_u24_be(data: &[u8], offset: usize) -> Result<u32, DemuxError> {
     Ok(u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]))
 }
 
+#[inline]
 fn read_u32_be(data: &[u8], offset: usize) -> Result<u32, DemuxError> {
     let bytes = data
         .get(offset..offset.checked_add(4).ok_or(DemuxError::ArithmeticOverflow)?)
@@ -1502,6 +1862,7 @@ fn read_u32_be(data: &[u8], offset: usize) -> Result<u32, DemuxError> {
     Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
+#[inline]
 fn read_u64_be(data: &[u8], offset: usize) -> Result<u64, DemuxError> {
     let bytes = data
         .get(offset..offset.checked_add(8).ok_or(DemuxError::ArithmeticOverflow)?)
@@ -1511,6 +1872,7 @@ fn read_u64_be(data: &[u8], offset: usize) -> Result<u64, DemuxError> {
     ]))
 }
 
+#[inline]
 fn checked_add_i32(base: u64, delta: i32) -> Result<u64, DemuxError> {
     if delta >= 0 {
         base.checked_add(delta as u64)
