@@ -4,7 +4,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use libm::{floorf, roundf};
+use libm::roundf;
 use sex_image::Image;
 
 use crate::frame::{LinearFrame, RgbaF32};
@@ -56,6 +56,38 @@ impl CubeLut {
     }
 }
 
+#[inline(always)]
+fn domain_scales(min: [f32; 3], max: [f32; 3], max_idx: f32) -> [f32; 3] {
+    let s0 = max[0] - min[0];
+    let s1 = max[1] - min[1];
+    let s2 = max[2] - min[2];
+    [
+        if s0 > 1e-12 { max_idx / s0 } else { 0.0 },
+        if s1 > 1e-12 { max_idx / s1 } else { 0.0 },
+        if s2 > 1e-12 { max_idx / s2 } else { 0.0 },
+    ]
+}
+
+#[inline(always)]
+fn eval_1d_channel(
+    v: f32,
+    min: f32,
+    scale: f32,
+    max_idx: f32,
+    last: usize,
+    table: &[[f32; 3]],
+    ch: usize,
+) -> f32 {
+    let x = if v.is_finite() { v } else { 0.0 };
+    let pos = ((x - min) * scale).max(0.0).min(max_idx);
+    let i0 = (pos as usize).min(last);
+    let i1 = (i0 + 1).min(last);
+    let f = pos - i0 as f32;
+    let a = table[i0][ch];
+    let b = table[i1][ch];
+    a + (b - a) * f
+}
+
 /// 1D per-channel lookup table (`size` RGB triplets across `[domain_min, domain_max]`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lut1D {
@@ -98,32 +130,35 @@ impl Lut1D {
     /// Evaluates the 1D LUT using piecewise linear interpolation per channel.
     #[inline]
     pub fn eval(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let max_idx = (self.size - 1) as f32;
-        let mut out = [0.0f32; 3];
-        for c in 0..3 {
-            let v = if rgb[c].is_finite() { rgb[c] } else { 0.0 };
-            let span = self.domain_max[c] - self.domain_min[c];
-            let norm = if span > 1e-12 {
-                ((v - self.domain_min[c]) / span).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let pos = norm * max_idx;
-            let i0 = (floorf(pos) as usize).min(self.size - 1);
-            let i1 = (i0 + 1).min(self.size - 1);
-            let f = pos - i0 as f32;
-            let a = self.table[i0][c];
-            let b = self.table[i1][c];
-            out[c] = a + (b - a) * f;
-        }
-        out
+        let last = self.size - 1;
+        let max_idx = last as f32;
+        let scale = domain_scales(self.domain_min, self.domain_max, max_idx);
+        let table = &self.table[..self.size];
+        [
+            eval_1d_channel(rgb[0], self.domain_min[0], scale[0], max_idx, last, table, 0),
+            eval_1d_channel(rgb[1], self.domain_min[1], scale[1], max_idx, last, table, 1),
+            eval_1d_channel(rgb[2], self.domain_min[2], scale[2], max_idx, last, table, 2),
+        ]
     }
 
     /// Applies this 1D LUT in place to every pixel in `frame` (preserving alpha).
     pub fn apply_frame(&self, frame: &mut LinearFrame) {
+        if self.size < 2 || self.table.len() < self.size {
+            return;
+        }
+        let last = self.size - 1;
+        let max_idx = last as f32;
+        let min0 = self.domain_min[0];
+        let min1 = self.domain_min[1];
+        let min2 = self.domain_min[2];
+        let [s0, s1, s2] = domain_scales(self.domain_min, self.domain_max, max_idx);
+        let table = &self.table[..self.size];
+
         for px in &mut frame.pixels {
-            let rgb = self.eval(px.rgb());
-            *px = RgbaF32::from_rgb(rgb, px.0[3]);
+            let r = eval_1d_channel(px.0[0], min0, s0, max_idx, last, table, 0);
+            let g = eval_1d_channel(px.0[1], min1, s1, max_idx, last, table, 1);
+            let b = eval_1d_channel(px.0[2], min2, s2, max_idx, last, table, 2);
+            *px = RgbaF32::from_rgb([r, g, b], px.0[3]);
         }
     }
 
@@ -146,6 +181,138 @@ impl Lut1D {
             out.push_str(&format!("{r:.6} {g:.6} {b:.6}\n"));
         }
         out
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreparedLut3D<'a> {
+    table: &'a [[f32; 3]],
+    stride_g: usize,
+    stride_b: usize,
+    cell_span: usize,
+    off_c111: usize,
+    max_lo: usize,
+    max_idx: f32,
+    min: [f32; 3],
+    scale: [f32; 3],
+}
+
+impl<'a> PreparedLut3D<'a> {
+    #[inline]
+    fn new(lut: &'a Lut3D) -> Option<Self> {
+        let size = lut.size;
+        if size < 2 {
+            return None;
+        }
+        let stride_g = size;
+        let stride_b = size.checked_mul(size)?;
+        let cube_len = stride_b.checked_mul(size)?;
+        if lut.table.len() < cube_len {
+            return None;
+        }
+        let max_idx = (size - 1) as f32;
+        let off_c111 = stride_b + stride_g + 1;
+        Some(Self {
+            table: &lut.table[..cube_len],
+            stride_g,
+            stride_b,
+            cell_span: off_c111 + 1,
+            off_c111,
+            max_lo: size - 2,
+            max_idx,
+            min: lut.domain_min,
+            scale: domain_scales(lut.domain_min, lut.domain_max, max_idx),
+        })
+    }
+
+    #[inline(always)]
+    fn coords(&self, rgb: [f32; 3]) -> (usize, f32, f32, f32) {
+        let r = if rgb[0].is_finite() { rgb[0] } else { 0.0 };
+        let g = if rgb[1].is_finite() { rgb[1] } else { 0.0 };
+        let b = if rgb[2].is_finite() { rgb[2] } else { 0.0 };
+
+        let pr = ((r - self.min[0]) * self.scale[0]).max(0.0).min(self.max_idx);
+        let pg = ((g - self.min[1]) * self.scale[1]).max(0.0).min(self.max_idx);
+        let pb = ((b - self.min[2]) * self.scale[2]).max(0.0).min(self.max_idx);
+
+        let r0 = (pr as usize).min(self.max_lo);
+        let g0 = (pg as usize).min(self.max_lo);
+        let b0 = (pb as usize).min(self.max_lo);
+
+        let fr = pr - r0 as f32;
+        let fg = pg - g0 as f32;
+        let fb = pb - b0 as f32;
+
+        let base = b0 * self.stride_b + g0 * self.stride_g + r0;
+        (base, fr, fg, fb)
+    }
+
+    #[inline(always)]
+    fn eval_trilinear(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let (base, fr, fg, fb) = self.coords(rgb);
+        let sg = self.stride_g;
+        let sb = self.stride_b;
+        let cell = &self.table[base..base + self.cell_span];
+
+        let c000 = cell[0];
+        let c100 = cell[1];
+        let c010 = cell[sg];
+        let c110 = cell[sg + 1];
+        let c001 = cell[sb];
+        let c101 = cell[sb + 1];
+        let c011 = cell[sb + sg];
+        let c111 = cell[self.off_c111];
+
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let c00 = c000[c] + (c100[c] - c000[c]) * fr;
+            let c10 = c010[c] + (c110[c] - c010[c]) * fr;
+            let c01 = c001[c] + (c101[c] - c001[c]) * fr;
+            let c11 = c011[c] + (c111[c] - c011[c]) * fr;
+            let c0 = c00 + (c10 - c00) * fg;
+            let c1 = c01 + (c11 - c01) * fg;
+            out[c] = c0 + (c1 - c0) * fb;
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn eval_tetrahedral(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let (base, fr, fg, fb) = self.coords(rgb);
+        let cell = &self.table[base..base + self.cell_span];
+        let c000 = cell[0];
+        let c111 = cell[self.off_c111];
+
+        // Branchless 3-element sorting network over (frac, stride) pairs:
+        // produces a >= b >= c with intermediate vertices at cell[da] and cell[da + db].
+        let (mut a, mut da) = (fr, 1usize);
+        let (mut b, mut db) = (fg, self.stride_g);
+        let (mut c, mut dc) = (fb, self.stride_b);
+        if a < b {
+            core::mem::swap(&mut a, &mut b);
+            core::mem::swap(&mut da, &mut db);
+        }
+        if b < c {
+            core::mem::swap(&mut b, &mut c);
+            core::mem::swap(&mut db, &mut dc);
+        }
+        if a < b {
+            core::mem::swap(&mut a, &mut b);
+            core::mem::swap(&mut da, &mut db);
+        }
+
+        let v1 = cell[da.min(self.off_c111)];
+        let v2 = cell[(da + db).min(self.off_c111)];
+        let w0 = 1.0 - a;
+        let w1 = a - b;
+        let w2 = b - c;
+        let w3 = c;
+
+        [
+            w0 * c000[0] + w1 * v1[0] + w2 * v2[0] + w3 * c111[0],
+            w0 * c000[1] + w1 * v1[1] + w2 * v2[1] + w3 * c111[1],
+            w0 * c000[2] + w1 * v1[2] + w2 * v2[2] + w3 * c111[2],
+        ]
     }
 }
 
@@ -280,35 +447,6 @@ impl Lut3D {
         })
     }
 
-    #[inline]
-    fn sample(&self, r: usize, g: usize, b: usize) -> [f32; 3] {
-        self.table[(b * self.size + g) * self.size + r]
-    }
-
-    #[inline]
-    fn cell_coords(&self, rgb: [f32; 3]) -> ([usize; 3], [usize; 3], [f32; 3]) {
-        let max_idx = (self.size - 1) as f32;
-        let mut i0 = [0usize; 3];
-        let mut i1 = [0usize; 3];
-        let mut f = [0.0f32; 3];
-        for c in 0..3 {
-            let v = if rgb[c].is_finite() { rgb[c] } else { 0.0 };
-            let span = self.domain_max[c] - self.domain_min[c];
-            let norm = if span > 1e-12 {
-                ((v - self.domain_min[c]) / span).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let pos = norm * max_idx;
-            let lo = (floorf(pos) as usize).min(self.size - 2);
-            let hi = lo + 1;
-            i0[c] = lo;
-            i1[c] = hi;
-            f[c] = (pos - lo as f32).clamp(0.0, 1.0);
-        }
-        (i0, i1, f)
-    }
-
     /// Evaluates the 3D LUT using [`InterpMode::Trilinear`] or [`InterpMode::Tetrahedral`].
     #[inline]
     pub fn eval(&self, rgb: [f32; 3], mode: InterpMode) -> [f32; 3] {
@@ -320,27 +458,10 @@ impl Lut3D {
 
     /// Evaluates the 3D LUT with 8-corner trilinear interpolation.
     pub fn eval_trilinear(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let ([r0, g0, b0], [r1, g1, b1], [fr, fg, fb]) = self.cell_coords(rgb);
-        let c000 = self.sample(r0, g0, b0);
-        let c100 = self.sample(r1, g0, b0);
-        let c010 = self.sample(r0, g1, b0);
-        let c110 = self.sample(r1, g1, b0);
-        let c001 = self.sample(r0, g0, b1);
-        let c101 = self.sample(r1, g0, b1);
-        let c011 = self.sample(r0, g1, b1);
-        let c111 = self.sample(r1, g1, b1);
-
-        let mut out = [0.0f32; 3];
-        for c in 0..3 {
-            let c00 = c000[c] + (c100[c] - c000[c]) * fr;
-            let c10 = c010[c] + (c110[c] - c010[c]) * fr;
-            let c01 = c001[c] + (c101[c] - c001[c]) * fr;
-            let c11 = c011[c] + (c111[c] - c011[c]) * fr;
-            let c0 = c00 + (c10 - c00) * fg;
-            let c1 = c01 + (c11 - c01) * fg;
-            out[c] = c0 + (c1 - c0) * fb;
+        match PreparedLut3D::new(self) {
+            Some(prep) => prep.eval_trilinear(rgb),
+            None => [0.0, 0.0, 0.0],
         }
-        out
     }
 
     /// Evaluates the 3D LUT with exact 6-tetrahedra simplex interpolation.
@@ -348,86 +469,30 @@ impl Lut3D {
     /// Partitions each unit cube along the main `(0,0,0) -> (1,1,1)` neutral axis into
     /// 6 non-overlapping tetrahedra, preventing neutral-gray contamination from chromatic corners.
     pub fn eval_tetrahedral(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let ([r0, g0, b0], [r1, g1, b1], [fr, fg, fb]) = self.cell_coords(rgb);
-        let c000 = self.sample(r0, g0, b0);
-        let c111 = self.sample(r1, g1, b1);
-
-        let (w0, w1, v1, w2, v2, w3) = if fr >= fg {
-            if fg >= fb {
-                // fr >= fg >= fb
-                (
-                    1.0 - fr,
-                    fr - fg,
-                    self.sample(r1, g0, b0),
-                    fg - fb,
-                    self.sample(r1, g1, b0),
-                    fb,
-                )
-            } else if fr >= fb {
-                // fr >= fb > fg
-                (
-                    1.0 - fr,
-                    fr - fb,
-                    self.sample(r1, g0, b0),
-                    fb - fg,
-                    self.sample(r1, g0, b1),
-                    fg,
-                )
-            } else {
-                // fb > fr >= fg
-                (
-                    1.0 - fb,
-                    fb - fr,
-                    self.sample(r0, g0, b1),
-                    fr - fg,
-                    self.sample(r1, g0, b1),
-                    fg,
-                )
-            }
-        } else if fb > fg {
-            // fb > fg > fr
-            (
-                1.0 - fb,
-                fb - fg,
-                self.sample(r0, g0, b1),
-                fg - fr,
-                self.sample(r0, g1, b1),
-                fr,
-            )
-        } else if fb > fr {
-            // fg >= fb > fr
-            (
-                1.0 - fg,
-                fg - fb,
-                self.sample(r0, g1, b0),
-                fb - fr,
-                self.sample(r0, g1, b1),
-                fr,
-            )
-        } else {
-            // fg > fr >= fb
-            (
-                1.0 - fg,
-                fg - fr,
-                self.sample(r0, g1, b0),
-                fr - fb,
-                self.sample(r1, g1, b0),
-                fb,
-            )
-        };
-
-        [
-            w0 * c000[0] + w1 * v1[0] + w2 * v2[0] + w3 * c111[0],
-            w0 * c000[1] + w1 * v1[1] + w2 * v2[1] + w3 * c111[1],
-            w0 * c000[2] + w1 * v1[2] + w2 * v2[2] + w3 * c111[2],
-        ]
+        match PreparedLut3D::new(self) {
+            Some(prep) => prep.eval_tetrahedral(rgb),
+            None => [0.0, 0.0, 0.0],
+        }
     }
 
     /// Applies this 3D LUT in place across every pixel in `frame` (preserving alpha).
     pub fn apply_frame(&self, frame: &mut LinearFrame, mode: InterpMode) {
-        for px in &mut frame.pixels {
-            let rgb = self.eval(px.rgb(), mode);
-            *px = RgbaF32::from_rgb(rgb, px.0[3]);
+        let Some(prep) = PreparedLut3D::new(self) else {
+            return;
+        };
+        match mode {
+            InterpMode::Trilinear => {
+                for px in &mut frame.pixels {
+                    let rgb = prep.eval_trilinear(px.rgb());
+                    *px = RgbaF32::from_rgb(rgb, px.0[3]);
+                }
+            }
+            InterpMode::Tetrahedral => {
+                for px in &mut frame.pixels {
+                    let rgb = prep.eval_tetrahedral(px.rgb());
+                    *px = RgbaF32::from_rgb(rgb, px.0[3]);
+                }
+            }
         }
     }
 
