@@ -42,6 +42,7 @@ use sex_gpu_nv::{
         MAX_PIN_PAGES, PAGE, VA_OWN_END, VA_OWN_START, VA_REPLAY_END, VA_REPLAY_START, VA_USABLE_END, VA_USABLE_START,
     },
 };
+use sex_io_ring::WaitDoorbell;
 use sex_pdx::{
     device, dma_lend,
     nvidia_gpu::{self as n, ring_v3 as ring, v3},
@@ -169,6 +170,8 @@ struct Waiter {
 
 #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
 mod wash;
+pub(super) mod dekker;
+mod wait_poll;
 
 pub(super) struct Service<'a> {
     channel: V3FixtureChannel<'a>,
@@ -180,6 +183,13 @@ pub(super) struct Service<'a> {
     waiters: [Option<Waiter>; MAX_CLIENTS],
     /// The serve loop keeps status pages current (ring::STATUS_LIVE).
     live: bool,
+    /// Whether this service currently advertises `Status.awake = 1` on active,
+    /// non-lost contexts (cleared under the SeqCst Dekker handshake before sleep).
+    awake: bool,
+    /// Last unconsumed `Ring.tail` observed on context `k` when a drain returned
+    /// `Consumed(0)` (unsealed partial batch) or `Parked`, so Dekker sleep checks
+    /// do not spin on the same tail until new records arrive or parked work resumes.
+    stalled_tail: [Option<u32>; MAX_CONTEXTS],
     /// The last sleep ran out without a completion interrupt.
     slept_out: bool,
     /// Some context has work that could not go to the GPU yet; `resume_parked` retries.
@@ -200,6 +210,10 @@ pub(super) struct Service<'a> {
     next_ctx_seq: u32,
     /// Optional armed Graphics non-stall MSI for `WaitPoint`.
     irq: Option<NonstallIrq>,
+    /// Cached Ring-3 low-power wait HAL (`TPAUSE` C0.1 on Intel WAITPKG,
+    /// `MONITORX`/`MWAITX` on AMD Zen, bounded `PAUSE` fallback on QEMU).
+    /// Probed once via `CPUID` in `Service::boxed` so `WaitPoint` never runs `CPUID`.
+    wait_doorbell: WaitDoorbell,
     /// Optional local GDDR6 VRAM pool for `DEVICE_LOCAL` allocations.
     vram: Option<(SharedVram, ProgramSlot)>,
     /// The lane's program slot, once it serves programs: faults are attributed by it.
@@ -275,7 +289,7 @@ impl Rings for ServiceRings<'_> {
     fn tail(&self, slot: usize) -> u32 {
         let Some(k) = self.index_for_slot(slot) else { return 0 };
         // SAFETY: the page is this service's; the program writes it through its loan.
-        unsafe { addr_of!((*ring_page(self.page_base + k)).tail).read_volatile() }
+        unsafe { dekker::load_tail(addr_of!((*ring_page(self.page_base + k)).tail)) }
     }
 
     fn copy(&self, slot: usize, index: u32) -> Option<Op> {
@@ -625,10 +639,9 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             return Err(());
         }
         self.unbound.note(va, va + bytes);
-        let pins = &self.pins;
         let result = unsafe {
             self.vas
-                .unmap_range(self.bar0, self.clock, va, bytes / PAGE, |p| pins.is_sparse(p))
+                .unmap_range_pinned(self.bar0, self.clock, va, bytes / PAGE, self.pins)
         };
         log!(
             "{} phase=unbind va={:#x} bytes={:#x} result={:?}",
@@ -649,10 +662,9 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             log!("{} phase=sparse_refused va={:#x} bytes={:#x} on={}", LABEL, va, bytes, on as u8);
             return Err(());
         }
-        let pins = &self.pins;
         let result = unsafe {
             self.vas
-                .apply_sparse(self.bar0, self.clock, va, bytes / PAGE, on, |p| pins.is_mapped(p))
+                .apply_sparse_pinned(self.bar0, self.clock, va, bytes / PAGE, on, self.pins)
         };
         log!(
             "{} phase=sparse va={:#x} bytes={:#x} on={} result={:?}",
@@ -693,6 +705,7 @@ impl<'a> Service<'a> {
         };
         // Advertise ENGINE_BIND in NVK_DEVICE_INFO so Mesa NVK admits the device.
         super::NVK_DEVICE_INFO.enable_bind_engine();
+        let wait_doorbell = WaitDoorbell::detect();
         log!(
             "{} phase=ready epoch={} usable={:#x}..{:#x} bind={:#x}..{:#x} release_va={:#x} put={} tables={:#x}..{:#x} root={:#x} dynamic_vas={} msi={} large_window={}",
             LABEL,
@@ -711,8 +724,8 @@ impl<'a> Service<'a> {
             dma_lend::LARGE_PDS.contains(&n::GPU_PD) as u8
         );
         log!(
-            "{} phase=engines hardware={:#x} bind=1 max_contexts={} max_clients={}",
-            LABEL, hardware, MAX_CONTEXTS, MAX_CLIENTS
+            "{} phase=engines hardware={:#x} bind=1 max_contexts={} max_clients={} wait_backend={:?}",
+            LABEL, hardware, MAX_CONTEXTS, MAX_CLIENTS, wait_doorbell.backend()
         );
         alloc::boxed::Box::new(Self {
             channel,
@@ -726,6 +739,7 @@ impl<'a> Service<'a> {
             released: [0; MAX_CONTEXTS],
             next_ctx_seq: 1,
             irq,
+            wait_doorbell,
             vram: None,
             wash: None,
             caching: false,
@@ -761,6 +775,8 @@ impl<'a> Service<'a> {
             unbound: Unbound { ranges: [(0, 0, 0); UNBOUND_KEPT], next: 0 },
             waiters: [None; MAX_CLIENTS],
             live: false,
+            awake: false,
+            stalled_tail: [None; MAX_CONTEXTS],
             slept_out: false,
             behind: false,
             park_get: u32::MAX,
@@ -824,15 +840,141 @@ impl<'a> Service<'a> {
         for k in 0..MAX_CONTEXTS {
             let Some(c) = &self.contexts[k] else { continue };
             let s = status_page(self.page_base + k);
+            let lost = if self.dead { LOST_FAULT } else { self.queues.lost(c.slot).unwrap_or(0) };
+            let awake = if lost == 0 && self.awake {
+                dekker::AWAKE_ACTIVE
+            } else {
+                dekker::AWAKE_SLEEPING
+            };
             // SAFETY: the status page is written only here; the program's alias is read-only.
             unsafe {
                 addr_of_mut!((*s).head).write_volatile(self.queues.head(c.slot).unwrap_or(0));
                 addr_of_mut!((*s).completed).write_volatile(self.completed(k));
-                addr_of_mut!((*s).lost).write_volatile(
-                    if self.dead { LOST_FAULT } else { self.queues.lost(c.slot).unwrap_or(0) });
-                addr_of_mut!((*s).awake).write_volatile(0);
+                addr_of_mut!((*s).lost).write_volatile(lost);
+                dekker::store_awake(addr_of_mut!((*s).awake), awake);
             }
         }
+    }
+
+    fn ring_tail(&self, k: usize) -> u32 {
+        // SAFETY: the ring page belongs to this service's arena; the program writes `tail` via its loan.
+        unsafe { dekker::load_tail(addr_of!((*ring_page(self.page_base + k)).tail)) }
+    }
+
+    fn expected_tail(&self, k: usize, slot: usize) -> u32 {
+        self.stalled_tail[k].unwrap_or_else(|| self.queues.head(slot).unwrap_or(0))
+    }
+
+    /// Appends every active context's Dekker ring/status descriptor on this lane to
+    /// `out[used..]` and returns the new length.
+    pub(super) fn push_dekker_slots(&self, out: &mut [dekker::DekkerSlot], mut used: usize) -> usize {
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = &self.contexts[k] else { continue };
+            if used >= out.len() {
+                break;
+            }
+            let alive = !self.dead && self.queues.lost(c.slot).unwrap_or(1) == 0;
+            // SAFETY: ring_page and status_page derive non-null aligned pointers
+            // into this service's owned arena pages for active slot `self.page_base + k`.
+            let (ring_tail, status_awake) = unsafe {
+                (
+                    addr_of!((*ring_page(self.page_base + k)).tail),
+                    addr_of_mut!((*status_page(self.page_base + k)).awake),
+                )
+            };
+            out[used] = dekker::DekkerSlot {
+                ring_tail,
+                status_awake,
+                expected_tail: self.expected_tail(k, c.slot),
+                alive,
+            };
+            used += 1;
+        }
+        used
+    }
+
+    pub(super) fn set_awake_flag(&mut self, awake: bool) {
+        self.awake = awake && !self.dead;
+    }
+
+    /// Publish `Status.awake = 1` (`SeqCst`) on every live context of this lane
+    /// (and `0` on any dead/lost context).
+    pub(super) fn mark_awake(&mut self) {
+        self.set_awake_flag(true);
+        let mut slots = [dekker::DekkerSlot::EMPTY; MAX_CONTEXTS];
+        let n = self.push_dekker_slots(&mut slots, 0);
+        // SAFETY: every slot points to this lane's owned arena ring/status pages.
+        unsafe { dekker::dekker_mark_awake(&slots[..n]) };
+    }
+
+    /// Clear `Status.awake = 0` (`SeqCst`) + `fence(SeqCst)` before an internal
+    /// blocking wait (e.g. `wait_step` during `WaitPoint` or `CtxDestroy`).
+    pub(super) fn disarm_awake(&mut self) {
+        if !self.awake {
+            return;
+        }
+        self.set_awake_flag(false);
+        let mut slots = [dekker::DekkerSlot::EMPTY; MAX_CONTEXTS];
+        let n = self.push_dekker_slots(&mut slots, 0);
+        // SAFETY: every slot points to this lane's owned arena ring/status pages.
+        unsafe { dekker::dekker_arm_sleep(&slots[..n]) };
+    }
+
+    /// Single-lane `SeqCst` Dekker sleep handshake. Returns `SleepDecision::HasWork`
+    /// (with `Status.awake = 1` restored) if any live context has new ring records.
+    pub(super) fn prepare_sleep(&mut self) -> dekker::SleepDecision {
+        let mut slots = [dekker::DekkerSlot::EMPTY; MAX_CONTEXTS];
+        let n = self.push_dekker_slots(&mut slots, 0);
+        // SAFETY: every slot points to this lane's owned arena ring/status pages.
+        let decision = unsafe { dekker::dekker_prepare_sleep(&slots[..n]) };
+        self.set_awake_flag(decision == dekker::SleepDecision::HasWork);
+        decision
+    }
+
+    #[cfg_attr(all(feature = "nvk-submit-service", not(feature = "nvk-program-service")), allow(dead_code))]
+    pub(super) fn is_caching(&self) -> bool {
+        self.caching
+    }
+
+    /// Whether any active, non-lost context on this lane has unconsumed ring records.
+    #[cfg_attr(all(feature = "nvk-submit-service", not(feature = "nvk-program-service")), allow(dead_code))]
+    pub(super) fn has_pending_ring(&self) -> bool {
+        if self.dead {
+            return false;
+        }
+        (0..MAX_CONTEXTS).any(|k| {
+            self.contexts[k].is_some_and(|c| {
+                self.queues.lost(c.slot).unwrap_or(1) == 0
+                    && self.ring_tail(k) != self.expected_tail(k, c.slot)
+            })
+        })
+    }
+
+    /// Poll and drain every active, non-lost context whose `Ring.tail` advanced past
+    /// its last consumed/observed index (handling 0-`Kick` submissions while `awake == 1`).
+    pub(super) fn poll_rings(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+    ) -> bool {
+        if self.dead {
+            return false;
+        }
+        let mut drained_any = false;
+        for k in 0..MAX_CONTEXTS {
+            let Some(c) = self.contexts[k] else { continue };
+            if self.queues.lost(c.slot).unwrap_or(1) != 0 {
+                continue;
+            }
+            let tail = self.ring_tail(k);
+            let expected = self.expected_tail(k, c.slot);
+            if tail != expected {
+                drained_any = true;
+                let _ = self.kick(session, bar0, clock, c.owner_pd, c.slot);
+            }
+        }
+        drained_any
     }
 
     /// Republishes every context's status page from the GPU's release words, for
@@ -902,8 +1044,17 @@ impl<'a> Service<'a> {
 
     /// Takes a WAIT_POINT that must wait; `finish_waits` replies to it. False:
     /// not such a call, or it can be answered now, so [`Self::handle`] takes it.
+    /// Drains any unconsumed 0-`Kick` ring records for the target context first so
+    /// sealed work submitted while `awake == 1` is deferred cleanly without a false
+    /// `kick_missed` or spurious `WAIT_AGAIN`.
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
-    pub(super) fn defer_wait(&mut self, m: &PdxMessage) -> bool {
+    pub(super) fn defer_wait(
+        &mut self,
+        session: &mut Session<'_, '_>,
+        bar0: &mut Bar0,
+        clock: &mut GuardClock,
+        m: &PdxMessage,
+    ) -> bool {
         let Ok(call) = v3::Call::decode(v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] }) else {
             return false;
         };
@@ -912,6 +1063,12 @@ impl<'a> Service<'a> {
             return false;
         }
         let Some((k, c)) = self.context_for(m, context) else { return false };
+        if self.queues.lost(c.slot).unwrap_or(1) == 0
+            && point > self.queues.sealed(c.slot).unwrap_or(0)
+            && self.ring_tail(k) != self.expected_tail(k, c.slot)
+        {
+            let _ = self.kick(session, bar0, clock, c.owner_pd, c.slot);
+        }
         if self.queues.lost(c.slot).unwrap_or(1) != 0
             || (point > self.queues.sealed(c.slot).unwrap_or(0) && !self.behind)
             || self.completed(k) >= point
@@ -959,8 +1116,11 @@ impl<'a> Service<'a> {
         }
         self.behind = false;
         for slot in order.into_iter().flatten() {
-            let Some(c) = self.contexts.iter().flatten().find(|c| c.slot == slot).copied() else { continue };
+            let Some((k, c)) = (0..MAX_CONTEXTS).find_map(|k| self.contexts[k].filter(|c| c.slot == slot).map(|c| (k, c))) else {
+                continue;
+            };
             if self.queues.lost(slot).unwrap_or(1) == 0 {
+                self.stalled_tail[k] = None;
                 self.drain_slot(session, bar0, clock, c.owner_pd, slot);
             }
         }
@@ -1012,6 +1172,7 @@ impl<'a> Service<'a> {
     #[cfg_attr(not(feature = "nvk-program-service"), allow(dead_code))]
     pub(super) fn mark_dead(&mut self) {
         self.dead = true;
+        self.awake = false;
         self.publish_status();
     }
 
@@ -1083,6 +1244,18 @@ impl<'a> Service<'a> {
 
     fn client_idx(&self, caller: u32) -> Option<usize> {
         self.clients.iter().position(|c| c.is_some_and(|c| c.pd == caller))
+    }
+
+    /// Any program with a session here; not PD53's own (the desktop's).
+    pub(super) fn any_client(&self) -> Option<u32> {
+        self.clients.iter().flatten().map(|c| c.pd).find(|&pd| pd != INTERNAL)
+    }
+
+    /// Ends one program's session: its contexts drain for at most EXIT_DRAIN_MS each,
+    /// then pins, binds and the boost go.
+    pub(super) fn close_client(&mut self, session: &mut Session<'_, '_>, bar0: &mut Bar0,
+        clock: &mut GuardClock, pd: u32, why: &str) {
+        self.close_session(session, bar0, clock, pd, why);
     }
 
     /// App clients only: PD53's own internal session (Organza) never keeps the GPU
@@ -1260,20 +1433,17 @@ impl<'a> Service<'a> {
                 let Some((k, c)) = self.context_for(&m, context) else {
                     return v3::STALE;
                 };
-                // A point this service has not seen, with records waiting in the ring: the
-                // KICK did not get here (Mesa cannot tell), so the ring is read now.
-                if self.live
-                    && point > self.queues.sealed(c.slot).unwrap_or(0)
-                    && self.queues.head(c.slot).is_some_and(|head| {
-                        ServiceRings { contexts: &self.contexts, page_base: self.page_base }.tail(c.slot) != head
-                    })
+                // Drain any unconsumed 0-Kick records waiting in this context's ring
+                // before waiting or reporting WAIT_AGAIN, so submissions made while
+                // `Status.awake == 1` are never misclassified as `kick_missed`.
+                if !self.dead
+                    && self.queues.lost(c.slot).unwrap_or(1) == 0
+                    && self.ring_tail(k) != self.expected_tail(k, c.slot)
                 {
-                    log!("{} phase=kick_missed context={} point={} sealed={:?}", LABEL, k, point,
-                        self.queues.sealed(c.slot));
-                    return match self.kick(session, bar0, clock, c.owner_pd, c.slot) {
-                        0 => v3::WAIT_AGAIN,
-                        refused => refused,
-                    };
+                    let kicked = self.kick(session, bar0, clock, c.owner_pd, c.slot);
+                    if kicked != 0 {
+                        return kicked;
+                    }
                 }
                 let started = sex_pdx::get_ticks();
                 let answer = self.wait(session, bar0, clock, k, point);
@@ -1331,6 +1501,7 @@ impl<'a> Service<'a> {
                     return v3::UNSUPPORTED;
                 }
                 log!("[nvidia.reset] phase=forced by={} lanes_open={}", m.caller_pd, (self.epoch != 0) as u8);
+                self.disarm_awake();
                 let _ = sex_pdx::pdx_reply(m.caller_pd, 0);
                 sex_pdx::task_finish(9)
             }
@@ -1391,6 +1562,10 @@ impl<'a> Service<'a> {
             addr_of_mut!((*s).context).write_volatile(token);
             addr_of_mut!((*s).reserved).write_volatile(ring::STATUS_CACHED_BINDS | if self.live { ring::STATUS_LIVE } else { 0 });
             addr_of_mut!((*s).release_va).write_volatile(release_va);
+            dekker::store_awake(
+                addr_of_mut!((*s).awake),
+                if self.awake && !self.dead { dekker::AWAKE_ACTIVE } else { dekker::AWAKE_SLEEPING },
+            );
         }
         use sex_pdx::app_lifecycle as life;
         let lent = self.ensure_watch(caller).map_err(|e| ("watch", e)).and_then(|task| {
@@ -1420,6 +1595,7 @@ impl<'a> Service<'a> {
                     is_bind,
                     base,
                 });
+                self.stalled_tail[k] = None;
                 if let Some(idx) = self.client_idx(caller) {
                     if let Some(client) = self.clients[idx].as_mut() {
                         client.active_contexts = client.active_contexts.saturating_add(1);
@@ -1467,10 +1643,22 @@ impl<'a> Service<'a> {
         k: usize,
         c: Context,
     ) {
+        self.disarm_awake();
+        // Flush any 0-Kick sealed batches sitting in this context's ring before
+        // draining GPU completion, so work submitted while `awake == 1` is never lost.
+        if !self.dead
+            && self.queues.lost(c.slot).unwrap_or(1) == 0
+            && self.ring_tail(k) != self.expected_tail(k, c.slot)
+        {
+            let _ = self.kick(session, bar0, clock, c.owner_pd, c.slot);
+        }
         let drained = self.drain_context_idx(session, bar0, clock, k, EXIT_DRAIN_MS);
         self.publish_status();
+        // SAFETY: status page belongs to this lane's arena; clear awake before revoking the loan.
+        unsafe { dekker::store_awake(addr_of_mut!((*status_page(self.page_base + k)).awake), dekker::AWAKE_SLEEPING) };
         self.queues.destroy(c.slot);
         self.contexts[k] = None;
+        self.stalled_tail[k] = None;
         take_context_back(&c);
         if let Some(idx) = self.client_idx(c.owner_pd) {
             if let Some(client) = self.clients[idx].as_mut() {
@@ -1690,6 +1878,10 @@ impl<'a> Service<'a> {
         caller_pd: u32,
         slot: usize,
     ) -> u64 {
+        // Cached-bind unbinds invoke `empty_l2`, which may call `clock.pause_for(1)`.
+        if self.caching {
+            self.disarm_awake();
+        }
         if let Err(error) = lane_events(session, bar0, clock, self.slot) {
             log!("{} phase=kick_events reason={:?}", LABEL, error);
             return v3::LOST;
@@ -1783,6 +1975,9 @@ impl<'a> Service<'a> {
                 sealed[k] = self.queues.sealed(c.slot).unwrap_or(0);
             }
         }
+        let ctx_idx = self.contexts.iter().position(|c| c.is_some_and(|c| c.slot == slot));
+        let tail_before = ctx_idx.map(|k| self.ring_tail(k));
+        let head_before = ctx_idx.map(|_| self.queues.head(slot).unwrap_or(0));
         let mut gpu = ServiceGpu {
             caller_pd,
             session,
@@ -1802,6 +1997,17 @@ impl<'a> Service<'a> {
         };
         let started = sex_pdx::get_ticks();
         let drained = self.queues.drain(slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
+        if let Some(k) = ctx_idx {
+            let head_after = self.queues.head(slot).unwrap_or(0);
+            if matches!(drained, Drain::Consumed(0) | Drain::Parked)
+                && head_before == Some(head_after)
+                && tail_before.is_some_and(|tail| tail != head_after)
+            {
+                self.stalled_tail[k] = tail_before;
+            } else {
+                self.stalled_tail[k] = None;
+            }
+        }
         let spent = sex_pdx::get_ticks().wrapping_sub(started);
         if self.contexts.iter().flatten().any(|c| c.slot == slot && c.is_bind) {
             self.time_bind_ms += spent;
@@ -1842,7 +2048,18 @@ impl<'a> Service<'a> {
         for k in 0..MAX_CONTEXTS {
             let Some(c) = self.contexts[k] else { continue };
             if c.is_bind && c.slot != slot && c.owner_pd == caller_pd {
-                let _ = self.queues.drain(c.slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
+                let bind_tail_before = unsafe { dekker::load_tail(addr_of!((*ring_page(self.page_base + k)).tail)) };
+                let bind_head_before = self.queues.head(c.slot).unwrap_or(0);
+                let bind_drained = self.queues.drain(c.slot, &ServiceRings { contexts: &self.contexts, page_base: self.page_base }, &mut gpu);
+                let bind_head = self.queues.head(c.slot).unwrap_or(0);
+                if matches!(bind_drained, Drain::Consumed(0) | Drain::Parked)
+                    && bind_head == bind_head_before
+                    && bind_tail_before != bind_head
+                {
+                    self.stalled_tail[k] = Some(bind_tail_before);
+                } else {
+                    self.stalled_tail[k] = None;
+                }
             }
         }
         self.behind |= matches!(drained, Drain::Parked)
@@ -1859,6 +2076,7 @@ impl<'a> Service<'a> {
     /// vkQueuePresentKHR and Fernbank's waits), and no sleep lasts longer than
     /// WAIT_SLEEP_MS, so a lost wakeup costs at most that.
     fn wait_step(&mut self, bar0: &mut Bar0, clock: &mut GuardClock, max_ms: u64) -> Option<bool> {
+        self.disarm_awake();
         let Some(irq) = self.irq else {
             // Lanes without an MSI poll; GuardClock::wait's 10 ms slice made two
             // of them a 20 ms present (x17 v618).
@@ -1923,24 +2141,30 @@ impl<'a> Service<'a> {
         let Some(c) = self.contexts[k] else { return v3::STALE };
         let slot = c.slot;
         let started = sex_pdx::get_ticks();
-        // Adaptive sub-millisecond spin (~150 us) before entering kernel MSI sleep:
-        // RTX 3070 frames at P0 boost typically retire in 15-50 us, avoiding a
-        // full scheduler sleep/wakeup roundtrip on every frame.
+        // Two-tier adaptive sub-millisecond wait (~130 us @ 3 GHz) before entering
+        // kernel MSI sleep: RTX 3070 frames at P0 boost typically retire in 15-50 us.
+        // Tier 1 runs a short PAUSE burst for immediate (<2 us) hits; Tier 2 issues
+        // bounded WaitDoorbell::timed_pause quanta (TPAUSE C0.1 on Intel WAITPKG,
+        // stack-local MONITORX/MWAITX on AMD Zen, bounded PAUSE fallback on QEMU).
+        // Uses timed_pause rather than UMONITOR on the release semaphore because GPU
+        // semaphores may live in WC/uncacheable BAR or PCIe-coherent DMA memory, where
+        // TPAUSE works identically on any memory type with zero missed-snoop or #GP risk.
         if self.queues.lost(slot).unwrap_or(0) == 0 {
-            for i in 0..4096u32 {
-                if (i & 15) == 0 && self.completed(k) >= point {
-                    self.publish_status();
-                    self.wait_done_count = self.wait_done_count.wrapping_add(1);
-                    if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
-                        let word = self.channel.release_word_for(k).unwrap_or(0);
-                        log!(
-                            "{} phase=completed context={} point={} word={:#x} fast_spin={} n={}",
-                            LABEL, k, point, word, i, self.wait_done_count
-                        );
-                    }
-                    return v3::WAIT_DONE;
+            if let Some(steps) = wait_poll::poll_until_done(
+                wait_poll::DEFAULT_BUDGET,
+                || self.completed(k) >= point,
+                |delta| self.wait_doorbell.timed_pause(delta),
+            ) {
+                self.publish_status();
+                self.wait_done_count = self.wait_done_count.wrapping_add(1);
+                if self.wait_done_count <= 4 || self.wait_done_count % 256 == 0 {
+                    let word = self.channel.release_word_for(k).unwrap_or(0);
+                    log!(
+                        "{} phase=completed context={} point={} word={:#x} fast_spin={} n={}",
+                        LABEL, k, point, word, steps, self.wait_done_count
+                    );
                 }
-                core::hint::spin_loop();
+                return v3::WAIT_DONE;
             }
         }
         loop {
@@ -2008,9 +2232,22 @@ impl<'a> Service<'a> {
         caller: u32,
         why: &str,
     ) {
+        self.disarm_awake();
         for w in &mut self.waiters {
             if w.is_some_and(|w| w.caller == caller) {
                 *w = None;
+            }
+        }
+        // Flush any 0-Kick sealed batches submitted before Close/owner_exit so
+        // they are never silently dropped before draining and unmapping.
+        if !self.dead {
+            for k in 0..MAX_CONTEXTS {
+                let Some(c) = self.contexts[k].filter(|c| c.owner_pd == caller) else { continue };
+                if self.queues.lost(c.slot).unwrap_or(1) == 0
+                    && self.ring_tail(k) != self.expected_tail(k, c.slot)
+                {
+                    let _ = self.kick(session, bar0, clock, c.owner_pd, c.slot);
+                }
             }
         }
         let started = sex_pdx::get_ticks();
@@ -2056,15 +2293,14 @@ impl<'a> Service<'a> {
         }
         if all_drained {
             while let Some((start, end)) = self.pins.pop_caller_sparse(caller) {
-                let pins = &self.pins;
                 let result = unsafe {
-                    self.vas.apply_sparse(
+                    self.vas.apply_sparse_pinned(
                         bar0,
                         clock,
                         start,
                         (end - start) / PAGE,
                         false,
-                        |p| pins.is_mapped(p),
+                        &self.pins,
                     )
                 };
                 log!(
@@ -2076,14 +2312,13 @@ impl<'a> Service<'a> {
                 }
             }
             while let Some((start, end)) = self.pins.pop_caller_mapping(caller) {
-                let pins = &self.pins;
                 let result = unsafe {
-                    self.vas.unmap_range(
+                    self.vas.unmap_range_pinned(
                         bar0,
                         clock,
                         start,
                         (end - start) / PAGE,
-                        |p| pins.is_sparse(p),
+                        &self.pins,
                     )
                 };
                 log!(
@@ -2151,6 +2386,9 @@ impl<'a> Service<'a> {
         for k in 0..MAX_CONTEXTS {
             if self.contexts[k].is_some_and(|c| c.owner_pd == caller) {
                 if let Some(c) = self.contexts[k].take() {
+                    // SAFETY: status page belongs to this lane's arena; clear awake before revoking.
+                    unsafe { dekker::store_awake(addr_of_mut!((*status_page(self.page_base + k)).awake), dekker::AWAKE_SLEEPING) };
+                    self.stalled_tail[k] = None;
                     self.queues.destroy(c.slot);
                     take_context_back(&c);
                 }
@@ -2244,8 +2482,37 @@ pub(super) fn serve_lanes(
 ) -> ! {
     use sex_pdx::app_lifecycle as life;
     loop {
+        let mut slots = [dekker::DekkerSlot::EMPTY; MAX_LANES * MAX_CONTEXTS];
+        let mut n = 0;
+        for service in lanes.iter_mut().flatten() {
+            service.set_awake_flag(true);
+            n = service.push_dekker_slots(&mut slots, n);
+        }
+        // SAFETY: every slot points to owned arena ring/status pages.
+        unsafe { dekker::dekker_mark_awake(&slots[..n]) };
+
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
             if m.type_id == v3::OP {
+                let call = v3::Call::decode(v3::Wire { opcode: m.type_id, args: [m.arg0, m.arg1, m.arg2] });
+                let may_block = matches!(
+                    call,
+                    Ok(v3::Call::Close { .. }
+                        | v3::Call::CtxDestroy { .. }
+                        | v3::Call::WaitPoint { .. }
+                        | v3::Call::MemUnpin { .. }
+                        | v3::Call::VramFree { .. }
+                        | v3::Call::Reset { .. })
+                ) || (matches!(call, Ok(v3::Call::Kick { .. }))
+                    && lanes.iter().flatten().any(|s| s.is_caching()));
+                if may_block {
+                    let mut disarm_n = 0;
+                    for service in lanes.iter_mut().flatten() {
+                        service.set_awake_flag(false);
+                        disarm_n = service.push_dekker_slots(&mut slots, disarm_n);
+                    }
+                    // SAFETY: every slot points to owned arena ring/status pages.
+                    unsafe { dekker::dekker_arm_sleep(&slots[..disarm_n]) };
+                }
                 let value = match lane_for(lanes, &m) {
                     Some(i) => match lanes[i].as_mut() {
                         Some(service) => service.handle(session, bar0, clock, m),
@@ -2265,6 +2532,13 @@ pub(super) fn serve_lanes(
                 && m.arg1 != 0
                 && m.arg1 <= u64::from(u32::MAX)
             {
+                let mut disarm_n = 0;
+                for service in lanes.iter_mut().flatten() {
+                    service.set_awake_flag(false);
+                    disarm_n = service.push_dekker_slots(&mut slots, disarm_n);
+                }
+                // SAFETY: every slot points to owned arena ring/status pages.
+                unsafe { dekker::dekker_arm_sleep(&slots[..disarm_n]) };
                 let target = m.arg0 as u32;
                 let i = (0..lanes.len())
                     .find(|&i| lanes[i].as_ref().is_some_and(|s| s.client_idx(target).is_some()))
@@ -2275,6 +2549,31 @@ pub(super) fn serve_lanes(
             } else {
                 super::reply_or_reject(m);
             }
+        }
+        if lanes.iter().flatten().any(|s| s.is_caching() && s.has_pending_ring()) {
+            let mut disarm_n = 0;
+            for service in lanes.iter_mut().flatten() {
+                service.set_awake_flag(false);
+                disarm_n = service.push_dekker_slots(&mut slots, disarm_n);
+            }
+            // SAFETY: every slot points to owned arena ring/status pages.
+            unsafe { dekker::dekker_arm_sleep(&slots[..disarm_n]) };
+        }
+        for service in lanes.iter_mut().flatten() {
+            service.poll_rings(session, bar0, clock);
+        }
+        n = 0;
+        for service in lanes.iter().flatten() {
+            n = service.push_dekker_slots(&mut slots, n);
+        }
+        // SAFETY: every slot points to owned arena ring/status pages.
+        let decision = unsafe { dekker::dekker_prepare_sleep(&slots[..n]) };
+        let has_work = decision == dekker::SleepDecision::HasWork;
+        for service in lanes.iter_mut().flatten() {
+            service.set_awake_flag(has_work);
+        }
+        if has_work {
+            continue;
         }
         sex_pdx::sys_wait_self();
     }
@@ -2292,9 +2591,11 @@ pub(super) fn serve(
     use sex_pdx::app_lifecycle as life;
     loop {
         if !super::reset::check_bar0_health(bar0) {
+            service.disarm_awake();
             let _ = super::reset::handle_device_fault(super::reset::FaultKind::Bar0Lost, bar0);
             super::park();
         }
+        service.mark_awake();
         #[cfg(feature = "nvk-submit-service")]
         queue.retry_ack();
         while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
@@ -2322,6 +2623,10 @@ pub(super) fn serve(
             } else {
                 super::reply_or_reject(m);
             }
+        }
+        service.poll_rings(session, bar0, clock);
+        if service.prepare_sleep() == dekker::SleepDecision::HasWork {
+            continue;
         }
         #[cfg(feature = "nvk-submit-service")]
         queue.wait_for_activity();
@@ -2471,9 +2776,8 @@ impl Service<'_> {
         -> Result<(), &'static str> {
         let Some(pin) = self.lent_frame(object) else { return Ok(()) };
         let bytes = pin.pages * PAGE;
-        let pins = &self.pins;
         // SAFETY: the serve loop owns PRAMIN; the invalidate ends before the loan does.
-        unsafe { self.vas.unmap_range(bar0, clock, pin.address, pin.pages, |page| pins.is_sparse(page)) }?;
+        unsafe { self.vas.unmap_range_pinned(bar0, clock, pin.address, pin.pages, &self.pins) }?;
         self.pins.record_unbind_for(INTERNAL, pin.address, bytes).map_err(|()| "table")?;
         self.pins.remove_if_unbound(object).map(|_| ()).map_err(|_| "bound")
     }

@@ -48,13 +48,13 @@ class TrainTest(unittest.TestCase):
         # The x17 tree: master plus an x17-only commit.
         sh(w, 'git', 'checkout', '-q', '-b', 'x17')
         commit(w, 'x17.txt', 'tree\n', 'x17 only')
-        commit(w, 'spec/abi_inputs.sha256', 'x17 pins\n', 'x17 pins')
+        commit(w, 'spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256', 'x17 pins\n', 'x17 pins')
         sh(w, 'git', 'push', '-q', 'origin', 'x17:refs/heads/test/x17-5')
         # Series 1 (PR 11): a master PR that applies; carries its own check file.
         sh(w, 'git', 'checkout', '-q', '-b', 'pr11', 'master')
         commit(w, 'b.txt', 'b\n', 'pr11 adds b')
         commit(w, 'scripts/x17/checks/pr-11.toml', '[[step]]\nsleep = 0\n', 'pr11 check')
-        commit(w, 'spec/abi_inputs.sha256', 'pr11 pins\n', 'pr11 pins clash, resolved to the train copy')
+        commit(w, 'spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256', 'pr11 pins\n', 'pr11 pins clash, resolved to the train copy')
         sh(w, 'git', 'push', '-q', 'origin', 'pr11:refs/pull/11/head')
         # Series 2 (PR 12): clashes with the x17 tree.
         sh(w, 'git', 'checkout', '-q', '-b', 'pr12', 'master')
@@ -92,7 +92,7 @@ class TrainTest(unittest.TestCase):
         sh(w, 'git', 'fetch', '-q', 'origin', 'test/x17-6')
         self.assertEqual(sh(w, 'git', 'show', 'FETCH_HEAD:x17.txt'), 'tree\nport')
         self.assertEqual(sh(w, 'git', 'show', 'FETCH_HEAD:b.txt'), 'b')
-        self.assertEqual(sh(w, 'git', 'show', 'FETCH_HEAD:spec/abi_inputs.sha256'), 'x17 pins')
+        self.assertEqual(sh(w, 'git', 'show', 'FETCH_HEAD:spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256'), 'x17 pins')
         self.assertEqual(json.loads(sh(w, 'git', 'show', 'FETCH_HEAD:.x17-train.json'))['version'], 6)
         # Back on the starting branch, tree clean.
         self.assertEqual(sh(w, 'git', 'rev-parse', '--abbrev-ref', 'HEAD'), 'master')

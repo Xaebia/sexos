@@ -19,9 +19,6 @@ pub const FIR_WEIGHTS: [u32; 5] = [1, 4, 6, 4, 1];
 /// Sum of [`FIR_WEIGHTS`] (`1 + 4 + 6 + 4 + 1 = 16`, exact shift by 4).
 pub const FIR_SUM: u32 = 16;
 
-/// Fixed-point 1.0 in Q16.16.
-const Q16_ONE: u32 = 1 << 16;
-
 /// Exact 256-entry IEC 61966-2-1 sRGB EOTF table (`u8 -> Q16.16` linear).
 const SRGB_TO_LINEAR_Q16: [u32; 256] = [
         0,    20,    40,    60,    80,    99,   119,   139,   159,   179,   199,   219,   241,   264,   288,   313,
@@ -97,39 +94,69 @@ impl Rgba32 {
     }
 }
 
+/// Exact round-up threshold in Q16.16 for each sRGB codepoint `v < 255`:
+/// a linear Q16.16 value rounds to `v + 1` iff `linear_q16 >= SRGB_ROUND_THRESH_Q16[v]`.
+/// Entry `255` is `u32::MAX` so `linear_to_srgb_u8` is completely branchless.
+const SRGB_ROUND_THRESH_Q16: [u32; 256] = {
+    let mut t = [u32::MAX; 256];
+    let mut i = 0usize;
+    while i < 255 {
+        t[i] = ((SRGB_TO_LINEAR_Q16[i] + SRGB_TO_LINEAR_Q16[i + 1]) >> 1) + 1;
+        i += 1;
+    }
+    t
+};
+
+/// 4097-entry base LUT indexed by `linear_q16.min(65536) >> 4` (bucket width 16,
+/// entry `4096` handles exact `65536 -> 255`).
+///
+/// Since `min(SRGB_TO_LINEAR_Q16[i + 1] - SRGB_TO_LINEAR_Q16[i]) == 19 > 15`,
+/// every 16-wide bucket contains at most one rounding threshold, so one
+/// branchless compare against [`SRGB_ROUND_THRESH_Q16`] gives 0-LSB exact parity
+/// with binary search across the entire `0..=65536` domain.
+const LINEAR_TO_SRGB_LUT_4097: [u8; 4097] = {
+    let mut lut = [0u8; 4097];
+    let mut v = 0usize;
+    let mut b = 0usize;
+    while b < 4097 {
+        let x = (b as u32) << 4;
+        while v < 255 && x >= SRGB_ROUND_THRESH_Q16[v] {
+            v += 1;
+        }
+        lut[b] = v as u8;
+        b += 1;
+    }
+    lut
+};
+
+/// Exact `(v + 127) / 255` for `v in 0..=65_025` (`255 * 255`), zero division.
+#[inline(always)]
+const fn div255_u16_round(v: u32) -> u32 {
+    let t = v + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Exact `(v + 127) / 255` for `v in 0..=16_711_680` (`65536 * 255`), zero division.
+///
+/// Proof: `255 * 0x0101_0102 = 2^32 + 254`, so for all `n = v + 127 < 16_909_320`,
+/// `floor((n * 0x0101_0102) / 2^32) == floor(n / 255)` with 0-LSB error.
+#[inline(always)]
+const fn div255_u24_round(v: u32) -> u32 {
+    (((v as u64) + 127) * 0x0101_0102u64 >> 32) as u32
+}
+
 /// Converts an 8-bit sRGB channel to linear Q16.16 (`0..=65536`).
-#[inline]
+#[inline(always)]
 const fn srgb_to_linear_q16(srgb: u8) -> u32 {
     SRGB_TO_LINEAR_Q16[srgb as usize]
 }
 
-/// Converts linear Q16.16 (`0..=65536`) to 8-bit sRGB via 8-step binary search.
-#[inline]
-fn linear_to_srgb_u8(linear_q16: u32) -> u8 {
-    if linear_q16 == 0 {
-        return 0;
-    }
-    if linear_q16 >= Q16_ONE {
-        return 255;
-    }
-    let mut lo: usize = 0;
-    let mut hi: usize = 255;
-    while lo < hi {
-        let mid = (lo + hi + 1) >> 1;
-        if SRGB_TO_LINEAR_Q16[mid] <= linear_q16 {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if lo < 255 {
-        let d_lo = linear_q16 - SRGB_TO_LINEAR_Q16[lo];
-        let d_hi = SRGB_TO_LINEAR_Q16[lo + 1] - linear_q16;
-        if d_hi < d_lo {
-            lo += 1;
-        }
-    }
-    lo as u8
+/// Converts linear Q16.16 (`0..=65536`) to 8-bit sRGB in O(1) via 4097-entry
+/// bucket LUT + single branchless exact threshold correction (0-LSB exact).
+#[inline(always)]
+const fn linear_to_srgb_u8(linear_q16: u32) -> u8 {
+    let v = LINEAR_TO_SRGB_LUT_4097[(linear_q16 >> 4) as usize];
+    v + (linear_q16 >= SRGB_ROUND_THRESH_Q16[v as usize]) as u8
 }
 
 /// Evaluates the unrounded 5-tap FIR numerator (`* 16`) at signed subpixel index `idx`
@@ -162,31 +189,98 @@ pub fn fir_5tap_sample(src: &[u8], idx: usize) -> u8 {
 /// Writes `min(src.len(), dst.len())` filtered subpixel coverage samples into `dst`.
 pub fn filter_subpixel_row(src: &[u8], dst: &mut [u8]) {
     let n = src.len().min(dst.len());
-    let mut i = 0;
+    if n == 0 {
+        return;
+    }
+    let lead = n.min(2);
+    let mut i = 0usize;
+    while i < lead {
+        dst[i] = fir_5tap_sample(src, i);
+        i += 1;
+    }
+    // Interior samples where `i >= 2` and `i + 2 < src.len()` need zero border checks.
+    let inner_end = src.len().saturating_sub(2).min(n);
+    while i < inner_end {
+        let s0 = src[i - 2] as u32;
+        let s1 = src[i - 1] as u32;
+        let s2 = src[i] as u32;
+        let s3 = src[i + 1] as u32;
+        let s4 = src[i + 2] as u32;
+        dst[i] = ((s0 + (s1 << 2) + s2 * 6 + (s3 << 2) + s4 + 8) >> 4) as u8;
+        i += 1;
+    }
     while i < n {
         dst[i] = fir_5tap_sample(src, i);
         i += 1;
     }
 }
 
+/// Branchless gamma-aware linear-light blend of a single sRGB channel with pre-fetched
+/// linear foreground value `fg_lin` and coverage `cov` (`0..=255`).
+///
+/// Endpoints (`cov == 0` -> `dst_srgb`, `cov == 255` -> `fg_srgb`) are 0-LSB exact
+/// without branches because `div255_u24_round(0) == 0`, `div255_u24_round(diff * 255) == diff`,
+/// and `linear_to_srgb_u8(srgb_to_linear_q16(v)) == v` for all `v in 0..=255`.
+#[inline(always)]
+const fn blend_channel_gamma_aware_lin(dst_srgb: u8, fg_lin: i32, cov: u8) -> u8 {
+    let dst_lin = srgb_to_linear_q16(dst_srgb) as i32;
+    let delta = fg_lin - dst_lin;
+    let sign = delta >> 31;
+    let abs_delta = ((delta ^ sign) - sign) as u32;
+    let step = div255_u24_round(abs_delta * (cov as u32)) as i32;
+    let blended = (dst_lin + ((step ^ sign) - sign)) as u32;
+    linear_to_srgb_u8(blended)
+}
+
 /// Gamma-aware linear-light blend of a single sRGB channel with coverage `cov` (`0..=255`).
 #[inline]
 pub fn blend_channel_gamma_aware(dst_srgb: u8, fg_srgb: u8, cov: u8) -> u8 {
-    if cov == 0 {
-        return dst_srgb;
-    }
-    if cov == 255 {
-        return fg_srgb;
-    }
-    let dst_lin = srgb_to_linear_q16(dst_srgb) as i64;
-    let fg_lin = srgb_to_linear_q16(fg_srgb) as i64;
-    let delta = fg_lin - dst_lin;
-    let blended = if delta >= 0 {
-        dst_lin + (delta * (cov as i64) + 127) / 255
-    } else {
-        dst_lin - ((-delta) * (cov as i64) + 127) / 255
+    blend_channel_gamma_aware_lin(dst_srgb, srgb_to_linear_q16(fg_srgb) as i32, cov)
+}
+
+/// Blends one [`Rgba32`] destination pixel with pre-fetched foreground linear values
+/// and already-ordered `(cov_r, cov_g, cov_b)` coverages (branchless).
+#[inline(always)]
+const fn blend_pixel_rgb_covs(
+    dst: Rgba32,
+    fg_r_lin: i32,
+    fg_g_lin: i32,
+    fg_b_lin: i32,
+    cov_r: u8,
+    cov_g: u8,
+    cov_b: u8,
+) -> Rgba32 {
+    let out_r = blend_channel_gamma_aware_lin(dst.r(), fg_r_lin, cov_r);
+    let out_g = blend_channel_gamma_aware_lin(dst.g(), fg_g_lin, cov_g);
+    let out_b = blend_channel_gamma_aware_lin(dst.b(), fg_b_lin, cov_b);
+    Rgba32::from_rgba(out_r, out_g, out_b, dst.a())
+}
+
+/// Blends one [`Rgba32`] destination pixel with pre-fetched foreground linear values.
+#[inline(always)]
+const fn blend_pixel_subpixel_pre(
+    dst: Rgba32,
+    fg_a: u32,
+    fg_r_lin: i32,
+    fg_g_lin: i32,
+    fg_b_lin: i32,
+    sub_cov: [u8; 3],
+    order: SubpixelOrder,
+) -> Rgba32 {
+    let (raw_r, raw_g, raw_b) = match order {
+        SubpixelOrder::Rgb => (sub_cov[0], sub_cov[1], sub_cov[2]),
+        SubpixelOrder::Bgr => (sub_cov[2], sub_cov[1], sub_cov[0]),
     };
-    linear_to_srgb_u8(blended.clamp(0, Q16_ONE as i64) as u32)
+    let (cov_r, cov_g, cov_b) = if fg_a == 255 {
+        (raw_r, raw_g, raw_b)
+    } else {
+        (
+            div255_u16_round((raw_r as u32) * fg_a) as u8,
+            div255_u16_round((raw_g as u32) * fg_a) as u8,
+            div255_u16_round((raw_b as u32) * fg_a) as u8,
+        )
+    };
+    blend_pixel_rgb_covs(dst, fg_r_lin, fg_g_lin, fg_b_lin, cov_r, cov_g, cov_b)
 }
 
 /// Blends one [`Rgba32`] destination pixel with a foreground color and 3 filtered
@@ -200,30 +294,19 @@ pub fn blend_pixel_subpixel(
     sub_cov: [u8; 3],
     order: SubpixelOrder,
 ) -> Rgba32 {
-    if (sub_cov[0] | sub_cov[1] | sub_cov[2]) == 0 || fg.a() == 0 {
+    let fg_a = fg.a() as u32;
+    if (sub_cov[0] | sub_cov[1] | sub_cov[2]) == 0 || fg_a == 0 {
         return dst;
     }
-
-    let (raw_r, raw_g, raw_b) = match order {
-        SubpixelOrder::Rgb => (sub_cov[0], sub_cov[1], sub_cov[2]),
-        SubpixelOrder::Bgr => (sub_cov[2], sub_cov[1], sub_cov[0]),
-    };
-
-    let alpha = fg.a() as u32;
-    let (cov_r, cov_g, cov_b) = if alpha == 255 {
-        (raw_r, raw_g, raw_b)
-    } else {
-        (
-            ((raw_r as u32 * alpha + 127) / 255) as u8,
-            ((raw_g as u32 * alpha + 127) / 255) as u8,
-            ((raw_b as u32 * alpha + 127) / 255) as u8,
-        )
-    };
-
-    let out_r = blend_channel_gamma_aware(dst.r(), fg.r(), cov_r);
-    let out_g = blend_channel_gamma_aware(dst.g(), fg.g(), cov_g);
-    let out_b = blend_channel_gamma_aware(dst.b(), fg.b(), cov_b);
-    Rgba32::from_rgba(out_r, out_g, out_b, dst.a())
+    blend_pixel_subpixel_pre(
+        dst,
+        fg_a,
+        srgb_to_linear_q16(fg.r()) as i32,
+        srgb_to_linear_q16(fg.g()) as i32,
+        srgb_to_linear_q16(fg.b()) as i32,
+        sub_cov,
+        order,
+    )
 }
 
 /// Streams a 3x oversampled subpixel glyph coverage row through the 5-tap FIR
@@ -236,21 +319,96 @@ pub fn blend_subpixel_scanline(
     fg: Rgba32,
     order: SubpixelOrder,
 ) -> usize {
-    if fg.a() == 0 {
+    let fg_a = fg.a() as u32;
+    if fg_a == 0 {
         return 0;
     }
     let pixel_count = dst.len().min(subpixel_coverage_3x.len() / 3);
-    let mut x = 0;
+    if pixel_count == 0 {
+        return 0;
+    }
+
+    let fg_r_lin = srgb_to_linear_q16(fg.r()) as i32;
+    let fg_g_lin = srgb_to_linear_q16(fg.g()) as i32;
+    let fg_b_lin = srgb_to_linear_q16(fg.b()) as i32;
+
+    {
+        let c0 = fir_5tap_sample(subpixel_coverage_3x, 0);
+        let c1 = fir_5tap_sample(subpixel_coverage_3x, 1);
+        let c2 = fir_5tap_sample(subpixel_coverage_3x, 2);
+        if (c0 | c1 | c2) != 0 {
+            dst[0] = blend_pixel_subpixel_pre(
+                dst[0], fg_a, fg_r_lin, fg_g_lin, fg_b_lin, [c0, c1, c2], order,
+            );
+        }
+    }
+
+    let inner_end = if subpixel_coverage_3x.len() >= 5 {
+        ((subpixel_coverage_3x.len() - 5) / 3 + 1).min(pixel_count)
+    } else {
+        1
+    };
+
+    if fg_a == 255 {
+        let is_bgr = matches!(order, SubpixelOrder::Bgr);
+        let mut x = 1usize;
+        while x < inner_end {
+            let base = x * 3;
+            let w = &subpixel_coverage_3x[base - 2..base + 5];
+            if (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6]) != 0 {
+                let s0 = w[0] as u32;
+                let s1 = w[1] as u32;
+                let s2 = w[2] as u32;
+                let s3 = w[3] as u32;
+                let s4 = w[4] as u32;
+                let s5 = w[5] as u32;
+                let s6 = w[6] as u32;
+                let c0 = ((s0 + (s1 << 2) + s2 * 6 + (s3 << 2) + s4 + 8) >> 4) as u8;
+                let c1 = ((s1 + (s2 << 2) + s3 * 6 + (s4 << 2) + s5 + 8) >> 4) as u8;
+                let c2 = ((s2 + (s3 << 2) + s4 * 6 + (s5 << 2) + s6 + 8) >> 4) as u8;
+                let (cr, cb) = if is_bgr { (c2, c0) } else { (c0, c2) };
+                dst[x] = blend_pixel_rgb_covs(dst[x], fg_r_lin, fg_g_lin, fg_b_lin, cr, c1, cb);
+            }
+            x += 1;
+        }
+    } else {
+        let mut x = 1usize;
+        while x < inner_end {
+            let base = x * 3;
+            let w = &subpixel_coverage_3x[base - 2..base + 5];
+            if (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6]) != 0 {
+                let s0 = w[0] as u32;
+                let s1 = w[1] as u32;
+                let s2 = w[2] as u32;
+                let s3 = w[3] as u32;
+                let s4 = w[4] as u32;
+                let s5 = w[5] as u32;
+                let s6 = w[6] as u32;
+                let c0 = ((s0 + (s1 << 2) + s2 * 6 + (s3 << 2) + s4 + 8) >> 4) as u8;
+                let c1 = ((s1 + (s2 << 2) + s3 * 6 + (s4 << 2) + s5 + 8) >> 4) as u8;
+                let c2 = ((s2 + (s3 << 2) + s4 * 6 + (s5 << 2) + s6 + 8) >> 4) as u8;
+                dst[x] = blend_pixel_subpixel_pre(
+                    dst[x], fg_a, fg_r_lin, fg_g_lin, fg_b_lin, [c0, c1, c2], order,
+                );
+            }
+            x += 1;
+        }
+    }
+
+    let mut x = inner_end.max(1);
     while x < pixel_count {
         let base = x * 3;
         let c0 = fir_5tap_sample(subpixel_coverage_3x, base);
         let c1 = fir_5tap_sample(subpixel_coverage_3x, base + 1);
         let c2 = fir_5tap_sample(subpixel_coverage_3x, base + 2);
         if (c0 | c1 | c2) != 0 {
-            dst[x] = blend_pixel_subpixel(dst[x], fg, [c0, c1, c2], order);
+            dst[x] = blend_pixel_subpixel_pre(
+                dst[x], fg_a, fg_r_lin, fg_g_lin, fg_b_lin, [c0, c1, c2], order,
+            );
         }
         x += 1;
     }
+
     pixel_count
 }
 
@@ -261,21 +419,102 @@ pub fn blend_subpixel_scanline_u32(
     fg: Rgba32,
     order: SubpixelOrder,
 ) -> usize {
-    if fg.a() == 0 {
+    let fg_a = fg.a() as u32;
+    if fg_a == 0 {
         return 0;
     }
     let pixel_count = dst.len().min(subpixel_coverage_3x.len() / 3);
-    let mut x = 0;
+    if pixel_count == 0 {
+        return 0;
+    }
+
+    let fg_r_lin = srgb_to_linear_q16(fg.r()) as i32;
+    let fg_g_lin = srgb_to_linear_q16(fg.g()) as i32;
+    let fg_b_lin = srgb_to_linear_q16(fg.b()) as i32;
+
+    {
+        let c0 = fir_5tap_sample(subpixel_coverage_3x, 0);
+        let c1 = fir_5tap_sample(subpixel_coverage_3x, 1);
+        let c2 = fir_5tap_sample(subpixel_coverage_3x, 2);
+        if (c0 | c1 | c2) != 0 {
+            dst[0] = blend_pixel_subpixel_pre(
+                Rgba32(dst[0]), fg_a, fg_r_lin, fg_g_lin, fg_b_lin, [c0, c1, c2], order,
+            )
+            .as_u32();
+        }
+    }
+
+    let inner_end = if subpixel_coverage_3x.len() >= 5 {
+        ((subpixel_coverage_3x.len() - 5) / 3 + 1).min(pixel_count)
+    } else {
+        1
+    };
+
+    if fg_a == 255 {
+        let is_bgr = matches!(order, SubpixelOrder::Bgr);
+        let mut x = 1usize;
+        while x < inner_end {
+            let base = x * 3;
+            let w = &subpixel_coverage_3x[base - 2..base + 5];
+            if (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6]) != 0 {
+                let s0 = w[0] as u32;
+                let s1 = w[1] as u32;
+                let s2 = w[2] as u32;
+                let s3 = w[3] as u32;
+                let s4 = w[4] as u32;
+                let s5 = w[5] as u32;
+                let s6 = w[6] as u32;
+                let c0 = ((s0 + (s1 << 2) + s2 * 6 + (s3 << 2) + s4 + 8) >> 4) as u8;
+                let c1 = ((s1 + (s2 << 2) + s3 * 6 + (s4 << 2) + s5 + 8) >> 4) as u8;
+                let c2 = ((s2 + (s3 << 2) + s4 * 6 + (s5 << 2) + s6 + 8) >> 4) as u8;
+                let (cr, cb) = if is_bgr { (c2, c0) } else { (c0, c2) };
+                dst[x] = blend_pixel_rgb_covs(
+                    Rgba32(dst[x]), fg_r_lin, fg_g_lin, fg_b_lin, cr, c1, cb,
+                )
+                .as_u32();
+            }
+            x += 1;
+        }
+    } else {
+        let mut x = 1usize;
+        while x < inner_end {
+            let base = x * 3;
+            let w = &subpixel_coverage_3x[base - 2..base + 5];
+            if (w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6]) != 0 {
+                let s0 = w[0] as u32;
+                let s1 = w[1] as u32;
+                let s2 = w[2] as u32;
+                let s3 = w[3] as u32;
+                let s4 = w[4] as u32;
+                let s5 = w[5] as u32;
+                let s6 = w[6] as u32;
+                let c0 = ((s0 + (s1 << 2) + s2 * 6 + (s3 << 2) + s4 + 8) >> 4) as u8;
+                let c1 = ((s1 + (s2 << 2) + s3 * 6 + (s4 << 2) + s5 + 8) >> 4) as u8;
+                let c2 = ((s2 + (s3 << 2) + s4 * 6 + (s5 << 2) + s6 + 8) >> 4) as u8;
+                dst[x] = blend_pixel_subpixel_pre(
+                    Rgba32(dst[x]), fg_a, fg_r_lin, fg_g_lin, fg_b_lin, [c0, c1, c2], order,
+                )
+                .as_u32();
+            }
+            x += 1;
+        }
+    }
+
+    let mut x = inner_end.max(1);
     while x < pixel_count {
         let base = x * 3;
         let c0 = fir_5tap_sample(subpixel_coverage_3x, base);
         let c1 = fir_5tap_sample(subpixel_coverage_3x, base + 1);
         let c2 = fir_5tap_sample(subpixel_coverage_3x, base + 2);
         if (c0 | c1 | c2) != 0 {
-            dst[x] = blend_pixel_subpixel(Rgba32(dst[x]), fg, [c0, c1, c2], order).as_u32();
+            dst[x] = blend_pixel_subpixel_pre(
+                Rgba32(dst[x]), fg_a, fg_r_lin, fg_g_lin, fg_b_lin, [c0, c1, c2], order,
+            )
+            .as_u32();
         }
         x += 1;
     }
+
     pixel_count
 }
 

@@ -13,6 +13,8 @@ zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 sex-pdx = { path = "../sex-pdx" }
 sex-theme = { path = "../sex-theme" }
 sex-fetch = { path = "../sex-fetch" }
+# HTTP/2 for `net::Exchange::prefer_h2`.
+sex-http = { path = "../sex-http" }
 sex-spell = { path = "../sex-spell" }
 sex-textedit = { path = "../sex-textedit" }
 sex-font = { path = "../sex-font", default-features = false }

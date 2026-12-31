@@ -144,8 +144,11 @@ class PkuCallgateInvariants(unittest.TestCase):
         self.assertIn("page(va, 0, F::empty(), 0xCC)", src)
         # Matrix page mapped under key 0, non-writable, non-executable.
         self.assertIn("page(MATRIX, 0, F::NO_EXECUTE, 0)", src)
-        # Revocation clears matrix byte in O(1) via volatile write of 0.
-        self.assertIn("write_volatile(0)", src)
+        # Revocation clears matrix bytes in O(1) via atomic SeqCst store of 0 (and lock-free revoke_pd).
+        self.assertIn("AtomicU8::from_ptr", src)
+        self.assertIn("store(allow, Ordering::SeqCst)", src)
+        self.assertIn("pub fn revoke_pd(pd: u32)", src)
+        self.assertIn("set_matrix(matrix, i as u32 + 1, 0)", src)
         # Trusted-domain predicate forbids key 0, FRAME_KEY, RECORD_KEY, and UNTRUSTED.
         self.assertIn("k != 0 && k != FRAME_KEY && k != RECORD_KEY", src)
         self.assertIn("crate::pku::UNTRUSTED", src)

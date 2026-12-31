@@ -177,6 +177,7 @@ class PreMqGateTests(unittest.TestCase):
                 "mesa_check_wire",
                 "x17_pr_check",
                 "tls_platform",
+                "x17_budgets",
                 "merge_queue",
                 "pr_overlap",
             ):
@@ -679,6 +680,7 @@ class PreMqGateTests(unittest.TestCase):
                     "mesa_check_wire",
                     "x17_pr_check",
                     "tls_platform",
+                    "x17_budgets",
                     "merge_base",
                     "merge_queue",
                     "pr_overlap",

@@ -96,7 +96,8 @@ pub struct Account {
 impl Account {
     /// `Name <email>` for From.
     pub fn from_header(&self) -> String {
-        if self.name.is_empty() { self.email.clone() } else { format!("{} <{}>", message::encode_word(&self.name), self.email) }
+        let email = message::sanitize_header(&self.email);
+        if self.name.is_empty() { email } else { format!("{} <{email}>", message::encode_word(&self.name)) }
     }
     /// The hosts the keychain entry must allow.
     pub fn hosts(&self) -> String {

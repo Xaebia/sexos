@@ -129,20 +129,71 @@ pub(crate) unsafe fn tray_publish() {
     let (status, _) = pdx_call(SLOT_DISPLAY, tray::OP_TRAY, TRAY.wire(), tray::label_wire(label.as_bytes()), TRAY_VIEW.wire());
     sex_pdx::serial_record!("[shell.tray] menu={} offset={} volume={} muted={} battery={} wifi={} layout={} status={:#x}", TRAY_VIEW.wire() & 0xFF, TRAY_VIEW.month_offset, TRAY.volume, TRAY.muted as u8, TRAY.battery.map_or(-1, |b| b as i32), TRAY.wifi, label, status);
 }
+/// Applies a validated `sound_mixer::STATE` word (from either SYS_GATE or IPC reply).
+unsafe fn apply_mixer_reply(word: u64) {
+    use sex_pdx::sound_mixer as mixer;
+    // A click still waiting to go to Bell keeps what it shows.
+    if TRAY_OWED_VOLUME.is_none() { TRAY.volume = mixer::state_volume(word).min(100); }
+    if TRAY_OWED_MUTE.is_none() { TRAY.muted = mixer::state_muted(word); }
+    TRAY.sound = true;
+    meta_hub_glue::sync_mixer_word(word);
+}
+/// Applies a validated `wifi_status::STATE` word (from either SYS_GATE or IPC reply).
+/// Only clears `TRAY_WIFI_ASKED` when an in-flight IPC reply actually arrived, so a
+/// gate hit during a transient fallback->rebind window never claims an in-flight
+/// `sexnet` reply has drained from Shell's single reply slot.
+unsafe fn apply_wifi_reply(word: u64, clear_asked: bool) {
+    if clear_asked { TRAY_WIFI_ASKED = None; }
+    TRAY_WIFI_LOST = 0;
+    TRAY.wifi = sex_pdx::wifi_status::State::of(word).phase;
+}
 /// Asks Bell and sexnet again and reads the battery; answers republish.
 pub(crate) unsafe fn tray_refresh() {
     use sex_pdx::sound_mixer as mixer;
     TRAY_REFRESHED = Some(sex_pdx::get_ticks());
-    if let Ok(p) = sex_pdx::power::sensors() { TRAY.battery = p.battery_percent; TRAY.charging = p.charging; TRAY.on_ac = p.on_ac; }
+    if let Ok(p) = power_now() { TRAY.battery = p.battery_percent; TRAY.charging = p.charging; TRAY.on_ac = p.on_ac; }
     TRAY_WIFI_DUE = true; TRAY_WIFI_LOST = 0;
+    // Fast path: lock-free SYS_GATE read avoids occupying Shell's single reply slot.
+    if let Some(word) = super::bell_net_gate::try_query_mixer() {
+        apply_mixer_reply(word);
+        tray_ask_wifi_inner(false);
+        tray_publish();
+        tray_send_owed();
+        return;
+    }
     // Bell first; its answer asks sexnet (tray_volume).
-    if !MEDIA_ASKS.pending() && pdx_call(SLOT_BELL, mixer::OP_MIXER, mixer::STATE, 0, 0).0 == 0 { MEDIA_ASKS.push(media_keys::Ask::Tray); }
-    else { tray_ask_wifi(); }
+    if !MEDIA_ASKS.pending() && pdx_call(SLOT_BELL, mixer::OP_MIXER, mixer::STATE, 0, 0).0 == 0 {
+        MEDIA_ASKS.push(media_keys::Ask::Tray);
+        // Lock-free Wi-Fi gate read does not use Shell's reply slot, so it cannot collide with Bell.
+        if let Some(wifi_word) = super::bell_net_gate::try_query_wifi() {
+            TRAY_WIFI_DUE = false;
+            apply_wifi_reply(wifi_word, false);
+        }
+    } else {
+        tray_ask_wifi_inner(false);
+    }
     tray_publish();
+    tray_send_owed();
 }
 unsafe fn tray_ask_wifi() {
+    tray_ask_wifi_inner(true);
+}
+unsafe fn tray_ask_wifi_inner(publish: bool) {
     let now = sex_pdx::get_ticks();
-    if !TRAY_WIFI_DUE || now < TRAY_WIFI_RETRY || MEDIA_ASKS.pending() || wifi_popover_glue::answer_owed() || net_time_owed() || TRAY_WIFI_ASKED.is_some_and(|t| now.saturating_sub(t) < 5_000) { return; }
+    if !TRAY_WIFI_DUE { return; }
+    // Fast path: lock-free SYS_GATE read does not consume Shell's one reply slot,
+    // eliminating reply-slot drops and 500 ms-5 s retries even while Bell,
+    // wifi_popover, or network_time owe an IPC reply.
+    if let Some(word) = super::bell_net_gate::try_query_wifi() {
+        TRAY_WIFI_DUE = false;
+        apply_wifi_reply(word, false);
+        if publish {
+            tray_publish();
+            tray_send_owed();
+        }
+        return;
+    }
+    if now < TRAY_WIFI_RETRY || MEDIA_ASKS.pending() || wifi_popover_glue::answer_owed() || net_time_owed() || TRAY_WIFI_ASKED.is_some_and(|t| now.saturating_sub(t) < 5_000) { return; }
     TRAY_WIFI_DUE = false;
     let status = pdx_call(sex_pdx::SLOT_NET, sex_pdx::wifi_status::OP, sex_pdx::wifi_status::STATE, 0, 0).0;
     TRAY_WIFI_ASKED = (status == 0).then_some(now);
@@ -170,20 +221,14 @@ pub(crate) unsafe fn tray_tick() {
     if TRAY_REFRESHED.map_or(true, |t| sex_pdx::get_ticks().saturating_sub(t) >= every) { tray_refresh(); }
 }
 unsafe fn tray_volume(word: u64) {
-    use sex_pdx::sound_mixer as mixer;
-    // A click still waiting to go to Bell keeps what it shows.
-    if TRAY_OWED_VOLUME.is_none() { TRAY.volume = mixer::state_volume(word).min(100); }
-    if TRAY_OWED_MUTE.is_none() { TRAY.muted = mixer::state_muted(word); }
-    TRAY.sound = true;
-    meta_hub_glue::sync_mixer_word(word);
+    apply_mixer_reply(word);
     tray_publish();
     tray_send_owed();
     tray_ask_wifi();
 }
 pub(crate) unsafe fn tray_receive(msg: &sex_pdx::PdxMessage) -> bool {
     if msg.type_id != 1 || TRAY_WIFI_ASKED.is_none() || msg.caller_pd != TRAY_SEXNET_PD || msg.arg0 >> 56 != sex_pdx::wifi_status::TAG >> 56 { return false; }
-    TRAY_WIFI_ASKED = None; TRAY_WIFI_LOST = 0;
-    TRAY.wifi = sex_pdx::wifi_status::State::of(msg.arg0).phase;
+    apply_wifi_reply(msg.arg0, true);
     tray_publish();
     tray_send_owed();
     true

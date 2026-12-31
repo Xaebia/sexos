@@ -392,9 +392,17 @@ impl GuestFsBackend for InMemoryFs {
     }
 
     fn truncate(&mut self, host_path: &str, size: u64) -> Result<(), FsError> {
+        const MAX_TRUNCATE_BYTES: usize = 64 << 20;
         self.reject_if_symlink(host_path)?;
+        let new_len = usize::try_from(size).map_err(|_| FsError::Io)?;
+        if new_len > MAX_TRUNCATE_BYTES {
+            return Err(FsError::Io);
+        }
         let (_, buf) = self.files.get_mut(host_path).ok_or(FsError::NotFound)?;
-        buf.resize(size as usize, 0);
+        if new_len > buf.len() {
+            buf.try_reserve(new_len - buf.len()).map_err(|_| FsError::Io)?;
+        }
+        buf.resize(new_len, 0);
         Ok(())
     }
 

@@ -82,7 +82,7 @@ def denial_sources(root):
    'ifletErr(status)=crate::console_relay::may_prepare(relay){returnw::reply(r.seq,status,0);}' in front and
    'sex_pdx::console_relay::plain_args(' in front),
   ('explicit owner forwarding',
-   'letowner=ifr.kind==w::PREPARE&&program.is_some(){letSome(owner)=current_ticket_owner(caller)else{returnw::reply(r.seq,w::DENIED,0);};Some(owner)}else{None};letresult=run(fs,r,path,data,owner);' in front and
+   'letowner=ifr.kind==w::PREPARE&&program.is_some(){letSome(owner)=current_ticket_owner(caller)else{returnw::reply(r.seq,w::DENIED,0);};Some(owner)}else{None};letresult=run(fs,r,path,data,owner,run_hint);' in front and
    'returnprepare(fs,r,path,data,owner);' in run),
   ('captured exact owner, preparing row and separate relay',
    'letrow=unsafe{core::mem::take(&mut*core::ptr::addr_of_mut!(PREPARING_ROW))};' in prepare and

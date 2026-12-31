@@ -190,7 +190,10 @@ pub fn head(item: &Item) -> String {
 }
 /// Lines for a catalog entry, as `sexpkg index` writes them. An entry with only the
 /// original fields is written exactly as before.
-pub fn line(item: &Item) -> String { alloc::format!("{} summary={}\n", head(item), item.summary) }
+pub fn line(item: &Item) -> String {
+    let summary: String = item.summary.chars().filter(|c| !c.is_control()).collect();
+    alloc::format!("{} summary={}\n", head(item), summary)
+}
 /// Words matching every word of `query` (case-insensitive) in the name, summary,
 /// category or description. `category:WORD` keeps one category; `is:featured` keeps the
 /// featured ones.

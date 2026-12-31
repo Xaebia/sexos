@@ -1034,3 +1034,193 @@ fn linear_frame_nv12_strided_and_convert_primaries() {
     assert_eq!(back.pixels[0].a(), 0.9);
 }
 
+// ===========================================================================
+// 7. Exact LUT & Fast Encode Parity Tests
+// ===========================================================================
+
+#[test]
+fn eotf_luts_8bit_and_10bit_are_zero_ulp_exact() {
+    use sex_color::space::{
+        hlg_eotf_u10, pq_eotf_u10, rec2020_to_linear_u10, rec2020_to_linear_u8,
+        rec601_to_linear_u10, rec601_to_linear_u8, rec709_to_linear_u10, rec709_to_linear_u8,
+        srgb_to_linear_u10, srgb_to_linear_u8,
+    };
+
+    for i in 0..=255u8 {
+        let v = i as f32 / 255.0;
+        assert_eq!(
+            srgb_to_linear_u8(i).to_bits(),
+            srgb_to_linear(v).to_bits(),
+            "sRGB u8 LUT mismatch at {i}"
+        );
+        assert_eq!(
+            rec709_to_linear_u8(i).to_bits(),
+            rec709_to_linear(v).to_bits(),
+            "Rec709 u8 LUT mismatch at {i}"
+        );
+        assert_eq!(
+            rec601_to_linear_u8(i).to_bits(),
+            rec601_to_linear(v).to_bits(),
+            "Rec601 u8 LUT mismatch at {i}"
+        );
+        assert_eq!(
+            rec2020_to_linear_u8(i).to_bits(),
+            rec2020_to_linear(v).to_bits(),
+            "Rec2020 u8 LUT mismatch at {i}"
+        );
+    }
+
+    for i in 0..=1023u16 {
+        let v = i as f32 / 1023.0;
+        assert_eq!(
+            srgb_to_linear_u10(i).to_bits(),
+            srgb_to_linear(v).to_bits(),
+            "sRGB u10 LUT mismatch at {i}"
+        );
+        assert_eq!(
+            rec709_to_linear_u10(i).to_bits(),
+            rec709_to_linear(v).to_bits(),
+            "Rec709 u10 LUT mismatch at {i}"
+        );
+        assert_eq!(
+            rec601_to_linear_u10(i).to_bits(),
+            rec601_to_linear(v).to_bits(),
+            "Rec601 u10 LUT mismatch at {i}"
+        );
+        assert_eq!(
+            rec2020_to_linear_u10(i).to_bits(),
+            rec2020_to_linear(v).to_bits(),
+            "Rec2020 u10 LUT mismatch at {i}"
+        );
+        assert_eq!(
+            pq_eotf_u10(i).to_bits(),
+            pq_eotf(v).to_bits(),
+            "PQ u10 LUT mismatch at {i}"
+        );
+        assert_eq!(
+            hlg_eotf_u10(i).to_bits(),
+            hlg_eotf(v).to_bits(),
+            "HLG u10 LUT mismatch at {i}"
+        );
+    }
+
+    // Out-of-range 10-bit indices clamp cleanly to 1023.
+    assert_eq!(pq_eotf_u10(4095).to_bits(), pq_eotf_u10(1023).to_bits());
+    assert_eq!(hlg_eotf_u10(u16::MAX).to_bits(), hlg_eotf_u10(1023).to_bits());
+}
+
+#[test]
+fn linear_to_srgb_u8_bit_exact_across_boundaries_and_120k_samples() {
+    use sex_color::space::linear_to_srgb_u8;
+    let ref_enc = |v: f32| libm::roundf(linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0) as u8;
+
+    for v in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -0.0,
+        0.0,
+        -2.5,
+        1.0e-7,
+        0.000_151_76,
+        0.003_130_7,
+        0.003_130_8,
+        0.003_130_9,
+        0.995_545_2,
+        0.995_545_3,
+        1.0,
+        1.5,
+        65_504.0,
+    ] {
+        assert_eq!(linear_to_srgb_u8(v), ref_enc(v), "special mismatch at {v}");
+    }
+
+    let mut prev = 0u8;
+    for i in 0..=120_000 {
+        let v = i as f32 / 120_000.0;
+        let got = linear_to_srgb_u8(v);
+        let want = ref_enc(v);
+        assert_eq!(got, want, "mismatch at i={i}, v={v}");
+        assert!(got >= prev, "non-monotonic at i={i}, v={v}: {got} < {prev}");
+        prev = got;
+    }
+
+    // Verify exact transition on every single 8-bit boundary (0.5..=254.5).
+    for k in 1..=255u8 {
+        let mut lo = 0u32;
+        let mut hi = 1.0f32.to_bits();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if ref_enc(f32::from_bits(mid)) >= k {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        for d in -4i32..=4 {
+            let bits = (lo as i64 + d as i64) as u32;
+            let v = f32::from_bits(bits);
+            assert_eq!(
+                linear_to_srgb_u8(v),
+                ref_enc(v),
+                "boundary mismatch at k={k}, d={d}, bits=0x{bits:08x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bgra8_argb_nv12_p010_cross_primaries_and_strip_encoding() {
+    // Include NaN, +/-inf, negative out-of-gamut, and HDR > 1.0 values across a 6x4 frame.
+    let mut pixels = Vec::with_capacity(24);
+    for i in 0..24 {
+        let px = match i {
+            0 => RgbaF32([f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN]),
+            1 => RgbaF32([-0.25, 1.5, 0.5, 1.25]),
+            2 => RgbaF32([0.0, 0.0, 0.0, -0.5]),
+            3 => RgbaF32([10.0, 2.03, 0.18, 0.5]),
+            _ => {
+                let t = i as f32 / 23.0;
+                RgbaF32([t, (t * 1.7) % 1.0, 1.0 - t, ((i * 11) % 256) as f32 / 255.0])
+            }
+        };
+        pixels.push(px);
+    }
+
+    // Verify Rec2020 -> BGRA8 / ARGB32 sRGB matches manual convert_primaries + roundf.
+    let f2020 = LinearFrame::from_pixels(6, 4, ColorPrimaries::Rec2020, pixels.clone()).unwrap();
+    let bgra = f2020.to_bgra8_srgb();
+    let argb = f2020.to_argb_u32_srgb();
+    for (i, &px) in f2020.pixels.iter().enumerate() {
+        let s = px.sanitize();
+        let rgb = convert_primaries(s.rgb(), ColorPrimaries::Rec2020, ColorPrimaries::Rec709);
+        let r = libm::roundf(linear_to_srgb(rgb[0].clamp(0.0, 1.0)) * 255.0) as u8;
+        let g = libm::roundf(linear_to_srgb(rgb[1].clamp(0.0, 1.0)) * 255.0) as u8;
+        let b = libm::roundf(linear_to_srgb(rgb[2].clamp(0.0, 1.0)) * 255.0) as u8;
+        let a = libm::roundf(s.a().clamp(0.0, 1.0) * 255.0) as u8;
+        assert_eq!(&bgra[i * 4..i * 4 + 4], &[b, g, r, a], "bgra mismatch at {i}");
+        assert_eq!(
+            argb[i],
+            ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32,
+            "argb mismatch at {i}"
+        );
+    }
+
+    // Verify odd-dimension rejection remains intact on NV12 and P010 encode.
+    let odd = LinearFrame::filled(3, 4, ColorPrimaries::Rec709, RgbaF32::WHITE).unwrap();
+    assert_eq!(
+        odd.to_nv12(YuvMatrix::Bt709, YuvRange::Limited, ColorSpace::Rec709),
+        Err(FrameError::InvalidDimensions)
+    );
+    assert_eq!(
+        odd.to_p010(YuvMatrix::Bt2020, YuvRange::Limited, ColorSpace::Hdr10Pq),
+        Err(FrameError::InvalidDimensions)
+    );
+
+    // Cross-primary NV12 (Rec2020 -> Rec709) and P010 (Rec709 -> Rec2020) roundtrip cleanly.
+    let nv12 = f2020.to_nv12(YuvMatrix::Bt709, YuvRange::Full, ColorSpace::Srgb).unwrap();
+    assert_eq!(nv12.len(), 6 * 4 + 6 * 2);
+    let p010 = f2020.to_p010(YuvMatrix::Bt2020, YuvRange::Full, ColorSpace::Hdr10Pq).unwrap();
+    assert_eq!(p010.len(), (6 * 4 + 6 * 2) * 2);
+}
+

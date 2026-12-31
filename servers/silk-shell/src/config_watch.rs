@@ -29,7 +29,7 @@ struct Watch {
     target: u64,
     asked: Asked,
     asked_at: u64,
-    last_poll: u64,
+    last_poll: Option<u64>,
     queue: [(u16, i32); QUEUE],
     queued: usize,
     /// The look from settings still has to reach Display.
@@ -50,6 +50,9 @@ struct Watch {
     mute_owed: bool,
     /// Network time on/off still has to reach sexnet.
     time_owed: bool,
+    /// Fan mode / CPU power cap still to reach the kernel (bit 0 fans, bit 1 cap).
+    power_owed: u8,
+    power_at: u64,
     /// Tatami's trackpad and mouse settings still have to reach Input.
     pointer_owed: bool,
     /// When the pointer settings were last sent (retries wait `POLL_TICKS`).
@@ -66,9 +69,10 @@ struct Watch {
 }
 
 static mut WATCH: Watch = Watch {
-    copy: Config::new(), seen: None, target: 0, asked: Asked::Nothing, asked_at: 0, last_poll: 0,
+    copy: Config::new(), seen: None, target: 0, asked: Asked::Nothing, asked_at: 0, last_poll: None,
     queue: [(0, 0); QUEUE], queued: 0, look_owed: false, motion_owed: false, scale_target: None, scale_target_pct: None, scale_prev: 0,
     zone_owed: false, volume_owed: false, mute_owed: false, time_owed: false, pointer_owed: false, pointer_at: 0,
+    power_owed: 0, power_at: 0,
     walked: false, rows: [0; ROWS], row_count: 0, present_owed: 0, absent: 0,
 };
 
@@ -134,6 +138,13 @@ fn ask(w: &mut Watch, asked: Asked, verb: u8, key: u16, arg1: u64) {
     if status == 0 { w.asked = asked; w.asked_at = sex_pdx::get_ticks(); }
 }
 
+const fn poll_due(last_poll: Option<u64>, now: u64) -> bool {
+    match last_poll {
+        None => true,
+        Some(last) => now.saturating_sub(last) >= POLL_TICKS,
+    }
+}
+
 /// Called each time the Shell wakes. Sends at most one request.
 pub fn poll() {
     let w = watch();
@@ -147,6 +158,7 @@ pub fn poll() {
     if w.time_owed { give_network_time(w); }
     // A refused send waits a poll interval (Input may still be starting).
     if w.pointer_owed && now.saturating_sub(w.pointer_at) >= POLL_TICKS { give_pointer(w); }
+    if w.power_owed != 0 && now.saturating_sub(w.power_at) >= POLL_TICKS { give_power(w, w.power_owed); }
     // Files restarted or lost the request: ask again after a while.
     if w.asked != Asked::Nothing && now.saturating_sub(w.asked_at) > 5 * POLL_TICKS { w.asked = Asked::Nothing; }
     if w.asked != Asked::Nothing { return; }
@@ -167,8 +179,8 @@ pub fn poll() {
         ask(w, Asked::Present, c::PRESENT, w.present_owed.trailing_zeros() as u16, 0);
         return;
     }
-    if now.saturating_sub(w.last_poll) < POLL_TICKS { return; }
-    w.last_poll = now;
+    if !poll_due(w.last_poll, now) { return; }
+    w.last_poll = Some(now);
     ask(w, Asked::Generation, c::GENERATION, 0, 0);
 }
 
@@ -205,6 +217,9 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
                     sex_pdx::serial_record!("[shell.desktop.memory] free_pages={}", sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages));
                     if w.copy.value(id::ANIMATIONS) == 0 { w.motion_owed = true; }
                     if w.copy.value(id::MUTE) != 0 { w.mute_owed = true; }
+                    // Only a choice the person made: "auto" and "off" leave the machine's defaults.
+                    let power = (w.copy.value(id::POWER_FANS) != 0) as u8 | ((w.copy.value(id::POWER_CPU_CAP) != 0) as u8) << 1;
+                    if power != 0 { give_power(w, power); }
                     if w.copy.value(id::SCALE) != 0 { request_scale(w); }
                     if w.copy.value(id::SILKBAR_AUTOHIDE) != 0 {
                         unsafe { crate::set_silkbar_autohide(true); }
@@ -238,7 +253,7 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
             if w.queued > 0 { w.queue.copy_within(1..w.queued, 0); w.queued -= 1; }
             if r.status == c::OK { let _ = w.copy.set(r.key, r.value); }
             // The change came from here; the next poll picks up its generation.
-            w.last_poll = 0;
+            w.last_poll = None;
         }
         _ => {}
     }
@@ -273,6 +288,8 @@ fn take(w: &mut Watch, key: u16, value: i32) {
             crate::meta_hub_glue::mark_dirty();
         },
         id::BLUETOOTH => crate::bt_panel::set_power(value != 0),
+        id::POWER_FANS => give_power(w, 1),
+        id::POWER_CPU_CAP => give_power(w, 2),
         id::TRACKPAD_SPEED | id::TRACKPAD_ACCEL | id::SCROLL_SPEED | id::NATURAL_SCROLL | id::TAP_TO_CLICK | id::GESTURES | id::MOUSE_SPEED => give_pointer(w),
         id::WIDGETS => unsafe { crate::widgets_glue::set(value != 0) },
         id::WEATHER => unsafe { crate::widgets_glue::weather(value != 0) },
@@ -302,6 +319,30 @@ fn take(w: &mut Watch, key: u16, value: i32) {
         | id::BOUNCE_MS => unsafe { crate::access_glue::setting(key, value) },
         _ => {}
     }
+}
+
+/// Fans (bit 0) and the CPU power cap (bit 1) to the kernel; a refusal is tried again
+/// a poll interval later (the ACPI service may still be starting).
+fn give_power(w: &mut Watch, which: u8) {
+    use sex_pdx::power as p;
+    let mut owed = w.power_owed & !which;
+    if which & 1 != 0 {
+        let v = w.copy.value(id::POWER_FANS);
+        // "auto" after another mode: back to this machine's default (cool70 where it applies).
+        let mode = if v == 0 { p::FANS_COOL70 } else { (v - 1).clamp(0, p::FANS_COOL70 as i32) as u8 };
+        let r = p::control(p::CTL_FANS, mode);
+        sex_pdx::serial_record!("[shell.power.fans] setting={} mode={} ok={}", v, mode, r.is_ok() as u8);
+        if r.is_err() { owed |= 1; }
+    }
+    if which & 2 != 0 {
+        let watts = w.copy.value(id::POWER_CPU_CAP).clamp(0, 90) as u8;
+        let r = p::control(p::CTL_CPU_CAP, watts);
+        sex_pdx::serial_record!("[shell.power.cpu_cap] watts={} ok={} status={:#x}", watts, r.is_ok() as u8, r.err().unwrap_or(0));
+        // Refused for good (locked, not Intel): don't keep asking.
+        if matches!(r, Err(e) if e == p::BUSY || e == p::UNAVAILABLE) { owed |= 2; }
+    }
+    w.power_owed = owed;
+    w.power_at = sex_pdx::get_ticks();
 }
 
 fn show_look(w: &mut Watch) {

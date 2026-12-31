@@ -1076,6 +1076,7 @@ pub const BLOCK_SD_WRITE: u64 = 13;
 pub const BLOCK_SD_SYNC: u64 = 14;
 /// Safe-eject SD card (sync and power down slot voltage cleanly).
 pub const BLOCK_SD_EJECT: u64 = 15;
+// 16 to 18 are the second drive's (`fs::BLOCK_SECOND*`).
 
 // Block protocol status codes — returned as pdx_reply value.
 pub const BLOCK_OK:           u64 = 0; // Success
@@ -1439,6 +1440,7 @@ pub mod fonts;
 pub mod sound_ring;
 pub mod sound_mixer;
 pub mod wifi_status;
+pub mod vpn;
 pub mod network_time;
 pub mod notify;
 pub mod desktop_look;

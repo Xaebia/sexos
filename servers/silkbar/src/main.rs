@@ -9,6 +9,7 @@ use silkbar_model::{
     SILKBAR_DEFAULT_ACTIVE_WORKSPACE_IDX, SILKBAR_WORKSPACE_IDX_MAX, DEFAULT_SILK_BAR,
 };
 use sex_pdx::{OP_BELL_LIST, OP_BELL_SUBSCRIBE, SLOT_BELL};
+mod bell_gate;
 mod civil_clock;
 mod idle_wake;
 // Status pill formatting; not drawn yet (host-tested by scripts/display_modules_host_gate.sh).
@@ -682,34 +683,62 @@ pub extern "C" fn _start() -> ! {
         }
 
         // ── Bell presence poll (every ~2 seconds) ──────────────────────────
-        // V2: Poll OP_BELL_SUBSCRIBE for generation counter.
-        // If generation changed since last poll, call OP_BELL_LIST.
-        // If SUBSCRIBE fails (no cap or Bell down), fall back to LIST.
-        // Existing LIST reply handler (type_id=1, caller_pd=1) covers both paths.
+        // Fast path: read SexBell's monotonic BELL_GENERATION over SYS_GATE
+        // (SLOT_BELL export 3) with zero Ring-0 IPC; only send OP_BELL_LIST
+        // when the generation actually changes. Fall back transparently to
+        // OP_BELL_SUBSCRIBE IPC if the gate is unavailable or returns a sentinel.
         if !degraded && loop_iter % 2 == 0 && !bell_pending_list {
-            let result = sex_pdx::pdx_call_checked(SLOT_BELL, OP_BELL_SUBSCRIBE, 0, 0, 0);
-            if let Err(e) = result {
-                // SUBSCRIBE failed — fall back to LIST.
-                unsafe {
-                    static mut BELL_GEN_FALLBACK_BUDGET: u32 = 8;
-                    let b = &mut BELL_GEN_FALLBACK_BUDGET;
-                    if *b > 0 {
-                        *b -= 1;
-                        sex_pdx::serial_println!("[silkbar.bell.gen.fallback] reason=cap_err err={:#x}", e);
+            if let Some(gen) = bell_gate::try_query_generation() {
+                let changed = if gen != bell_gen_cached { 1 } else { 0 };
+                if changed != 0 {
+                    unsafe {
+                        static mut BELL_GEN_GATE_CHANGED_BUDGET: u32 = 8;
+                        let b = &mut BELL_GEN_GATE_CHANGED_BUDGET;
+                        if *b > 0 {
+                            *b -= 1;
+                            sex_pdx::serial_println!("[silkbar.bell.gen.reply] gen={} changed={}", gen, changed);
+                        }
+                    }
+                    let list_args = 0xFFu64 | (1u64 << 8);
+                    if let Ok(_) = sex_pdx::pdx_call_checked(SLOT_BELL, OP_BELL_LIST, list_args, 0, 0) {
+                        bell_gen_cached = gen;
+                        bell_pending_list = true;
+                    }
+                } else {
+                    unsafe {
+                        static mut BELL_GEN_GATE_STEADY_BUDGET: u32 = 1;
+                        let b = &mut BELL_GEN_GATE_STEADY_BUDGET;
+                        if *b > 0 {
+                            *b -= 1;
+                            sex_pdx::serial_println!("[silkbar.bell.gen.reply] gen={} changed={}", gen, changed);
+                        }
                     }
                 }
-                let list_args = 0xFFu64 | (1u64 << 8);
-                if let Ok(_) = sex_pdx::pdx_call_checked(SLOT_BELL, OP_BELL_LIST, list_args, 0, 0) {
-                    bell_pending_list = true;
-                } else {
-                    send_update(SilkBarUpdate::new(
-                        UpdateKind::SetBellPresence as u32, 0, 0, 0,
-                    ));
+            } else {
+                let result = sex_pdx::pdx_call_checked(SLOT_BELL, OP_BELL_SUBSCRIBE, 0, 0, 0);
+                if let Err(e) = result {
+                    // SUBSCRIBE failed — fall back to LIST.
+                    unsafe {
+                        static mut BELL_GEN_FALLBACK_BUDGET: u32 = 8;
+                        let b = &mut BELL_GEN_FALLBACK_BUDGET;
+                        if *b > 0 {
+                            *b -= 1;
+                            sex_pdx::serial_println!("[silkbar.bell.gen.fallback] reason=cap_err err={:#x}", e);
+                        }
+                    }
+                    let list_args = 0xFFu64 | (1u64 << 8);
+                    if let Ok(_) = sex_pdx::pdx_call_checked(SLOT_BELL, OP_BELL_LIST, list_args, 0, 0) {
+                        bell_pending_list = true;
+                    } else {
+                        send_update(SilkBarUpdate::new(
+                            UpdateKind::SetBellPresence as u32, 0, 0, 0,
+                        ));
+                    }
                 }
             }
-            // If Ok: SUBSCRIBE enqueued. Reply with generation arrives
+            // If IPC Ok: SUBSCRIBE enqueued. Reply with generation arrives
             // asynchronously via pdx_try_listen_raw(0). Handled above
-            // in the type_id=1, caller_pd=1 branch (else: SUBSCRIBE).
+            // in the type_id=1, caller_pd=10 branch (else: SUBSCRIBE).
         }
 
         // Stage 2C: bounded internal status-chip stub (no new ABI, no floods).

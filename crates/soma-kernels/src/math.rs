@@ -13,15 +13,11 @@ pub fn f16_to_f32(bits: u16) -> f32 {
         if mant == 0 {
             sign
         } else {
-            // Subnormal FP16 -> normalized FP32.
-            let mut m = mant;
-            let mut e: i32 = -14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03ff;
-            let f32_exp = ((e + 127) as u32) << 23;
+            // Subnormal FP16 -> normalized FP32 (branchless `clz` avoids LLVM
+            // `HashRecognize::recognizeCRC` hang when `f16_to_f32` is inlined).
+            let shift = mant.leading_zeros() - 21;
+            let m = (mant << shift) & 0x03ff;
+            let f32_exp = (113 - shift) << 23;
             sign | f32_exp | (m << 13)
         }
     } else if exp == 0x1f {
@@ -146,20 +142,30 @@ pub fn round_f32(x: f32) -> f32 {
 
 /// Deterministic `#![no_std]` square root with full `f32` precision.
 pub fn sqrt_f32(x: f32) -> f32 {
-    if x <= 0.0 {
-        return if x == 0.0 { x } else { f32::NAN };
+    if x == 0.0 {
+        return 0.0;
     }
-    if !x.is_finite() {
-        return x;
+    if x < 0.0 || x.is_nan() {
+        return f32::NAN;
     }
-    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
+    if x.is_infinite() {
+        return f32::INFINITY;
+    }
+    // Normalize subnormal positive inputs by 2^24 before the bit-hack guess,
+    // then scale the converged result back by 2^-12.
+    let (v, scale_out) = if x < f32::MIN_POSITIVE {
+        (x * 16_777_216.0, 1.0 / 4096.0)
+    } else {
+        (x, 1.0)
+    };
+    let mut y = f32::from_bits((v.to_bits() >> 1) + 0x1fc0_0000);
     // 5 Newton-Raphson iterations converge to <= 1 ULP across all finite f32s.
     let mut i = 0;
     while i < 5 {
-        y = 0.5 * (y + x / y);
+        y = 0.5 * (y + v / y);
         i += 1;
     }
-    y
+    y * scale_out
 }
 
 /// Deterministic `#![no_std]` reciprocal square root `1 / sqrt(x)`.

@@ -282,6 +282,34 @@ impl Supervisor {
         actions
     }
 
+    /// Returns the earliest timestamp (`>= now_ms`) at which any supervised
+    /// service needs scheduled action (exiting [`ServiceState::Backoff`]).
+    ///
+    /// Returns `None` when all services are steady/idle (`Running`, `Starting`,
+    /// `Down`, `Quarantined`, `Dormant`, or `!desired_up`), allowing the
+    /// supervisor daemon to block indefinitely (0 Hz) until an IPC arrives.
+    /// Returns `Some(now_ms)` when at least one backoff timer is already due
+    /// or overdue.
+    pub fn next_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        for rec in self.records.values() {
+            if !rec.desired_up {
+                continue;
+            }
+            if let ServiceState::Backoff { retry_at_ms, .. } = rec.state {
+                let due = retry_at_ms.max(now_ms);
+                if due == now_ms {
+                    return Some(now_ms);
+                }
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(due),
+                    None => due,
+                });
+            }
+        }
+        earliest
+    }
+
     /// Clear quarantine on a service so it can be started again cleanly.
     pub fn unquarantine(&mut self, name: &str) -> bool {
         if let Some(rec) = self.records.get_mut(name) {

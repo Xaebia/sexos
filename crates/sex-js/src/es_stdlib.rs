@@ -321,15 +321,85 @@ impl PropertyDescriptor {
     }
 }
 
+/// Minimum live property count before lazily allocating an open-addressed lookup index.
+/// Small objects (`< 16` properties) pay zero extra heap allocation and scan linearly in L1.
+const JS_OBJECT_INDEX_THRESHOLD: usize = 16;
+/// Sentinel marking an unoccupied slot in `JsObject::index`.
+const JS_OBJECT_EMPTY_SLOT: u32 = u32::MAX;
+
+/// Fast avalanche-mixed 64-bit string key hash (`#![no_std]`, zero `unsafe`).
+#[inline]
+fn hash_property_key(key: &str) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let bytes = key.as_bytes();
+    let mut h: u64 = (bytes.len() as u64).wrapping_mul(K);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let w = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= (b as u64) << (i * 8);
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(K);
+    }
+    h ^= h >> 32;
+    h = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ (h >> 32)
+}
+
 /// ECMAScript ordinary object with insertion-ordered properties, descriptors,
 /// extensibility flag, and optional object identity for cycle detection.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 pub struct JsObject {
     /// Optional non-zero identity ID used by cycle detection in `JSON.stringify`
     /// and `SameValue` reference checks. `0` indicates an anonymous value object.
     pub id: u64,
-    properties: Vec<(String, PropertyDescriptor)>,
+    /// Insertion-ordered property storage; deleted slots become `None` (niche-optimized
+    /// to zero extra bytes) and are compacted amortized-O(1) to keep `delete` O(1).
+    entries: Vec<Option<(String, PropertyDescriptor)>>,
+    /// Lazy power-of-two open-addressed index (`entry_idx` or `JS_OBJECT_EMPTY_SLOT`),
+    /// allocated only once `live_len >= JS_OBJECT_INDEX_THRESHOLD`. Uses backward-shift
+    /// deletion so the table never accumulates tombstones.
+    index: Vec<u32>,
+    live_len: usize,
     extensible: bool,
+}
+
+impl PartialEq for JsObject {
+    fn eq(&self, other: &Self) -> bool {
+        if self.id != other.id
+            || self.extensible != other.extensible
+            || self.live_len != other.live_len
+        {
+            return false;
+        }
+        self.entries
+            .iter()
+            .flatten()
+            .eq(other.entries.iter().flatten())
+    }
+}
+
+impl fmt::Debug for JsObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct LiveProps<'a>(&'a [Option<(String, PropertyDescriptor)>]);
+        impl fmt::Debug for LiveProps<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.iter().flatten()).finish()
+            }
+        }
+        f.debug_struct("JsObject")
+            .field("id", &self.id)
+            .field("properties", &LiveProps(&self.entries))
+            .field("extensible", &self.extensible)
+            .finish()
+    }
 }
 
 impl Default for JsObject {
@@ -342,7 +412,9 @@ impl JsObject {
     pub fn new() -> Self {
         Self {
             id: 0,
-            properties: Vec::new(),
+            entries: Vec::new(),
+            index: Vec::new(),
+            live_len: 0,
             extensible: true,
         }
     }
@@ -350,7 +422,9 @@ impl JsObject {
     pub fn with_id(id: u64) -> Self {
         Self {
             id,
-            properties: Vec::new(),
+            entries: Vec::new(),
+            index: Vec::new(),
+            live_len: 0,
             extensible: true,
         }
     }
@@ -364,37 +438,163 @@ impl JsObject {
     }
 
     pub fn len(&self) -> usize {
-        self.properties.len()
+        self.live_len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.properties.is_empty()
+        self.live_len == 0
+    }
+
+    #[inline]
+    fn find_entry_idx(&self, key: &str) -> Option<usize> {
+        if self.index.is_empty() {
+            for (idx, entry) in self.entries.iter().enumerate() {
+                if let Some((k, _)) = entry {
+                    if k == key {
+                        return Some(idx);
+                    }
+                }
+            }
+            return None;
+        }
+        let mask = self.index.len() - 1;
+        let mut slot = (hash_property_key(key) as usize) & mask;
+        loop {
+            let entry_idx = self.index[slot];
+            if entry_idx == JS_OBJECT_EMPTY_SLOT {
+                return None;
+            }
+            let i = entry_idx as usize;
+            if let Some((k, _)) = &self.entries[i] {
+                if k == key {
+                    return Some(i);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Probes the open-addressed index for `key`. Returns `Ok((slot, entry_idx))` on hit,
+    /// or `Err(empty_slot)` pointing to the first empty slot on miss.
+    /// Caller must ensure `!self.index.is_empty()`.
+    #[inline]
+    fn probe_index(&self, key: &str) -> Result<(usize, usize), usize> {
+        let mask = self.index.len() - 1;
+        let mut slot = (hash_property_key(key) as usize) & mask;
+        loop {
+            let entry_idx = self.index[slot];
+            if entry_idx == JS_OBJECT_EMPTY_SLOT {
+                return Err(slot);
+            }
+            let i = entry_idx as usize;
+            if let Some((k, _)) = &self.entries[i] {
+                if k == key {
+                    return Ok((slot, i));
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn rebuild_index(&mut self) {
+        if self.entries.len() > self.live_len {
+            self.entries.retain(Option::is_some);
+        }
+        if self.live_len < JS_OBJECT_INDEX_THRESHOLD {
+            self.index.clear();
+            return;
+        }
+        let cap = (self.live_len.saturating_mul(2).saturating_add(1))
+            .next_power_of_two()
+            .max(32);
+        self.index.clear();
+        self.index.resize(cap, JS_OBJECT_EMPTY_SLOT);
+        let mask = cap - 1;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some((k, _)) = entry {
+                let mut slot = (hash_property_key(k) as usize) & mask;
+                while self.index[slot] != JS_OBJECT_EMPTY_SLOT {
+                    slot = (slot + 1) & mask;
+                }
+                self.index[slot] = idx as u32;
+            }
+        }
+    }
+
+    #[inline]
+    fn push_entry_with_slot(&mut self, key: String, desc: PropertyDescriptor, empty_slot: Option<usize>) {
+        let new_idx = self.entries.len();
+        self.entries.push(Some((key, desc)));
+        self.live_len += 1;
+
+        if self.index.is_empty() {
+            if self.entries.len() >= JS_OBJECT_INDEX_THRESHOLD {
+                if self.live_len < JS_OBJECT_INDEX_THRESHOLD {
+                    // Small object accumulated tombstones from delete/re-insert churn:
+                    // compact in place and keep zero index heap overhead.
+                    self.entries.retain(Option::is_some);
+                } else {
+                    self.rebuild_index();
+                }
+            }
+            return;
+        }
+
+        if self.live_len.saturating_mul(2) > self.index.len()
+            || (self.entries.len() >= 32
+                && self.entries.len() >= self.live_len.saturating_mul(2).saturating_add(16))
+        {
+            self.rebuild_index();
+            return;
+        }
+
+        if let Some(slot) = empty_slot {
+            self.index[slot] = new_idx as u32;
+        } else {
+            let mask = self.index.len() - 1;
+            if let Some((k, _)) = &self.entries[new_idx] {
+                let mut slot = (hash_property_key(k) as usize) & mask;
+                while self.index[slot] != JS_OBJECT_EMPTY_SLOT {
+                    slot = (slot + 1) & mask;
+                }
+                self.index[slot] = new_idx as u32;
+            }
+        }
     }
 
     /// Get property value if present.
     pub fn get(&self, key: &str) -> Option<&JsVal> {
-        self.properties
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, d)| &d.value)
+        let idx = self.find_entry_idx(key)?;
+        self.entries[idx].as_ref().map(|(_, d)| &d.value)
     }
 
     /// Check whether object has own property `key`.
     pub fn has_own(&self, key: &str) -> bool {
-        self.properties.iter().any(|(k, _)| k == key)
+        self.find_entry_idx(key).is_some()
     }
 
     /// Set property value respecting `writable` and `extensible` invariants.
     pub fn set(&mut self, key: impl Into<String>, value: JsVal) -> Result<(), JsError> {
         let key_str = key.into();
-        if let Some((_, desc)) = self.properties.iter_mut().find(|(k, _)| *k == key_str) {
-            if !desc.writable {
-                return Err(JsError::TypeError(format!(
-                    "Cannot assign to read only property '{}'",
-                    key_str
-                )));
+        let (found_idx, empty_slot) = if self.index.is_empty() {
+            (self.find_entry_idx(&key_str), None)
+        } else {
+            match self.probe_index(&key_str) {
+                Ok((_, idx)) => (Some(idx), None),
+                Err(slot) => (None, Some(slot)),
             }
-            desc.value = value;
+        };
+
+        if let Some(idx) = found_idx {
+            if let Some((_, desc)) = &mut self.entries[idx] {
+                if !desc.writable {
+                    return Err(JsError::TypeError(format!(
+                        "Cannot assign to read only property '{}'",
+                        key_str
+                    )));
+                }
+                desc.value = value;
+            }
             return Ok(());
         }
         if !self.extensible {
@@ -403,25 +603,132 @@ impl JsObject {
                 key_str
             )));
         }
-        self.properties
-            .push((key_str, PropertyDescriptor::data(value)));
+        self.push_entry_with_slot(key_str, PropertyDescriptor::data(value), empty_slot);
         Ok(())
     }
 
     /// Delete own property (strict mode semantics: returns `TypeError` if non-configurable).
     pub fn delete(&mut self, key: &str) -> Result<bool, JsError> {
-        if let Some(pos) = self.properties.iter().position(|(k, _)| k == key) {
-            if !self.properties[pos].1.configurable {
+        if self.index.is_empty() {
+            if let Some(pos) = self
+                .entries
+                .iter()
+                .position(|e| matches!(e, Some((k, _)) if k == key))
+            {
+                if let Some((_, desc)) = &self.entries[pos] {
+                    if !desc.configurable {
+                        return Err(JsError::TypeError(format!(
+                            "Cannot delete property '{}' of object",
+                            key
+                        )));
+                    }
+                }
+                self.entries[pos] = None;
+                self.live_len -= 1;
+            }
+            return Ok(true);
+        }
+
+        let Ok((del_slot, entry_idx)) = self.probe_index(key) else {
+            return Ok(true);
+        };
+        if let Some((_, desc)) = &self.entries[entry_idx] {
+            if !desc.configurable {
                 return Err(JsError::TypeError(format!(
                     "Cannot delete property '{}' of object",
                     key
                 )));
             }
-            self.properties.remove(pos);
-            Ok(true)
-        } else {
-            Ok(true)
         }
+
+        // Backward-shift deletion in open-addressed table (keeps table tombstone-free).
+        let mask = self.index.len() - 1;
+        let mut hole = del_slot;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let next_idx = self.index[cur];
+            if next_idx == JS_OBJECT_EMPTY_SLOT {
+                self.index[hole] = JS_OBJECT_EMPTY_SLOT;
+                break;
+            }
+            let home = match &self.entries[next_idx as usize] {
+                Some((k, _)) => (hash_property_key(k) as usize) & mask,
+                None => unreachable!("indexed property entry must be live"),
+            };
+            if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                self.index[hole] = next_idx;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+
+        self.entries[entry_idx] = None;
+        self.live_len -= 1;
+
+        if self.entries.len() >= 32
+            && self.entries.len() >= self.live_len.saturating_mul(2).saturating_add(16)
+        {
+            self.rebuild_index();
+        }
+        Ok(true)
+    }
+
+    fn define_own_property(
+        &mut self,
+        key: &str,
+        desc: PropertyDescriptor,
+    ) -> Result<(), JsError> {
+        let (found_idx, empty_slot) = if self.index.is_empty() {
+            (self.find_entry_idx(key), None)
+        } else {
+            match self.probe_index(key) {
+                Ok((_, idx)) => (Some(idx), None),
+                Err(slot) => (None, Some(slot)),
+            }
+        };
+
+        if let Some(idx) = found_idx {
+            if let Some((_, current)) = &mut self.entries[idx] {
+                if !current.configurable {
+                    if desc.configurable {
+                        return Err(JsError::TypeError(format!(
+                            "Cannot redefine property '{}': configurable cannot become true",
+                            key
+                        )));
+                    }
+                    if desc.enumerable != current.enumerable {
+                        return Err(JsError::TypeError(format!(
+                            "Cannot redefine property '{}': enumerable cannot change",
+                            key
+                        )));
+                    }
+                    if !current.writable {
+                        if desc.writable {
+                            return Err(JsError::TypeError(format!(
+                                "Cannot redefine property '{}': writable cannot become true",
+                                key
+                            )));
+                        }
+                        if !desc.value.same_value(&current.value) {
+                            return Err(JsError::TypeError(format!(
+                                "Cannot redefine non-writable property '{}'",
+                                key
+                            )));
+                        }
+                    }
+                }
+                *current = desc;
+            }
+            return Ok(());
+        }
+        if !self.extensible {
+            return Err(JsError::TypeError(format!(
+                "Cannot define property '{}', object is not extensible",
+                key
+            )));
+        }
+        self.push_entry_with_slot(String::from(key), desc, empty_slot);
+        Ok(())
     }
 
     /// Return own property indices in ECMAScript `OrdinaryOwnPropertyKeys` order:
@@ -429,8 +736,11 @@ impl JsObject {
     /// 2. Other string keys in chronological insertion order
     fn ordered_property_indices(&self, enumerable_only: bool) -> Vec<usize> {
         let mut array_indices: Vec<(u32, usize)> = Vec::new();
-        let mut string_indices: Vec<usize> = Vec::new();
-        for (idx, (k, d)) in self.properties.iter().enumerate() {
+        let mut string_indices: Vec<usize> = Vec::with_capacity(self.live_len);
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let Some((k, d)) = entry else {
+                continue;
+            };
             if enumerable_only && !d.enumerable {
                 continue;
             }
@@ -439,6 +749,9 @@ impl JsObject {
             } else {
                 string_indices.push(idx);
             }
+        }
+        if array_indices.is_empty() {
+            return string_indices;
         }
         array_indices.sort_by_key(|&(n, _)| n);
         let mut result = Vec::with_capacity(array_indices.len() + string_indices.len());
@@ -472,54 +785,13 @@ pub fn define_property(
     key: &str,
     desc: PropertyDescriptor,
 ) -> Result<(), JsError> {
-    if let Some((_, current)) = obj.properties.iter_mut().find(|(k, _)| k == key) {
-        if !current.configurable {
-            if desc.configurable {
-                return Err(JsError::TypeError(format!(
-                    "Cannot redefine property '{}': configurable cannot become true",
-                    key
-                )));
-            }
-            if desc.enumerable != current.enumerable {
-                return Err(JsError::TypeError(format!(
-                    "Cannot redefine property '{}': enumerable cannot change",
-                    key
-                )));
-            }
-            if !current.writable {
-                if desc.writable {
-                    return Err(JsError::TypeError(format!(
-                        "Cannot redefine property '{}': writable cannot become true",
-                        key
-                    )));
-                }
-                if !desc.value.same_value(&current.value) {
-                    return Err(JsError::TypeError(format!(
-                        "Cannot redefine non-writable property '{}'",
-                        key
-                    )));
-                }
-            }
-        }
-        *current = desc;
-        return Ok(());
-    }
-    if !obj.extensible {
-        return Err(JsError::TypeError(format!(
-            "Cannot define property '{}', object is not extensible",
-            key
-        )));
-    }
-    obj.properties.push((String::from(key), desc));
-    Ok(())
+    obj.define_own_property(key, desc)
 }
 
 /// `Object.getOwnPropertyDescriptor(obj, key)`.
 pub fn get_own_property_descriptor(obj: &JsObject, key: &str) -> Option<PropertyDescriptor> {
-    obj.properties
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, d)| d.clone())
+    let idx = obj.find_entry_idx(key)?;
+    obj.entries[idx].as_ref().map(|(_, d)| d.clone())
 }
 
 /// `Object.assign(target, ...sources)` — copies enumerable own properties in spec key order.
@@ -527,8 +799,9 @@ pub fn object_assign(target: &mut JsObject, sources: &[&JsObject]) -> Result<(),
     for src in sources {
         let indices = src.ordered_property_indices(true);
         for idx in indices {
-            let (k, d) = &src.properties[idx];
-            target.set(k.clone(), d.value.clone())?;
+            if let Some((k, d)) = &src.entries[idx] {
+                target.set(k.clone(), d.value.clone())?;
+            }
         }
     }
     Ok(())
@@ -538,7 +811,7 @@ pub fn object_assign(target: &mut JsObject, sources: &[&JsObject]) -> Result<(),
 pub fn object_keys(obj: &JsObject) -> Vec<String> {
     obj.ordered_property_indices(true)
         .into_iter()
-        .map(|idx| obj.properties[idx].0.clone())
+        .filter_map(|idx| obj.entries[idx].as_ref().map(|(k, _)| k.clone()))
         .collect()
 }
 
@@ -546,7 +819,7 @@ pub fn object_keys(obj: &JsObject) -> Vec<String> {
 pub fn object_values(obj: &JsObject) -> Vec<JsVal> {
     obj.ordered_property_indices(true)
         .into_iter()
-        .map(|idx| obj.properties[idx].1.value.clone())
+        .filter_map(|idx| obj.entries[idx].as_ref().map(|(_, d)| d.value.clone()))
         .collect()
 }
 
@@ -554,9 +827,10 @@ pub fn object_values(obj: &JsObject) -> Vec<JsVal> {
 pub fn object_entries(obj: &JsObject) -> Vec<(String, JsVal)> {
     obj.ordered_property_indices(true)
         .into_iter()
-        .map(|idx| {
-            let (k, d) = &obj.properties[idx];
-            (k.clone(), d.value.clone())
+        .filter_map(|idx| {
+            obj.entries[idx]
+                .as_ref()
+                .map(|(k, d)| (k.clone(), d.value.clone()))
         })
         .collect()
 }
@@ -573,7 +847,7 @@ pub fn object_from_entries(entries: &[(String, JsVal)]) -> JsObject {
 /// `Object.freeze(obj)` — prevents extensions and marks all own properties non-writable & non-configurable.
 pub fn object_freeze(obj: &mut JsObject) {
     obj.extensible = false;
-    for (_, d) in &mut obj.properties {
+    for (_, d) in obj.entries.iter_mut().flatten() {
         d.writable = false;
         d.configurable = false;
     }
@@ -582,7 +856,7 @@ pub fn object_freeze(obj: &mut JsObject) {
 /// `Object.seal(obj)` — prevents extensions and marks all own properties non-configurable.
 pub fn object_seal(obj: &mut JsObject) {
     obj.extensible = false;
-    for (_, d) in &mut obj.properties {
+    for (_, d) in obj.entries.iter_mut().flatten() {
         d.configurable = false;
     }
 }
@@ -591,14 +865,20 @@ pub fn object_seal(obj: &mut JsObject) {
 pub fn object_is_frozen(obj: &JsObject) -> bool {
     !obj.extensible
         && obj
-            .properties
+            .entries
             .iter()
+            .flatten()
             .all(|(_, d)| !d.configurable && !d.writable)
 }
 
 /// `Object.isSealed(obj)`.
 pub fn object_is_sealed(obj: &JsObject) -> bool {
-    !obj.extensible && obj.properties.iter().all(|(_, d)| !d.configurable)
+    !obj.extensible
+        && obj
+            .entries
+            .iter()
+            .flatten()
+            .all(|(_, d)| !d.configurable)
 }
 
 // ============================================================================
@@ -826,20 +1106,161 @@ fn resolve_index(index: isize, len: usize) -> usize {
     }
 }
 
+/// Compare two valid UTF-8 byte slices in ECMAScript UTF-16 code unit order.
+/// Fast-paths shared byte prefixes and ASCII divergence without UTF-16 decoding,
+/// falling back to exact `encode_utf16()` comparison only when a non-ASCII scalar diverges.
+#[inline]
+fn cmp_utf16_bytes(ab: &[u8], bb: &[u8]) -> Ordering {
+    if let (Some(&a0), Some(&b0)) = (ab.first(), bb.first()) {
+        if a0 != b0 && a0 < 0x80 && b0 < 0x80 {
+            return a0.cmp(&b0);
+        }
+    }
+    let min_len = ab.len().min(bb.len());
+    let mut i = 0usize;
+    while i + 8 <= min_len {
+        let wa = u64::from_ne_bytes([
+            ab[i], ab[i + 1], ab[i + 2], ab[i + 3], ab[i + 4], ab[i + 5], ab[i + 6], ab[i + 7],
+        ]);
+        let wb = u64::from_ne_bytes([
+            bb[i], bb[i + 1], bb[i + 2], bb[i + 3], bb[i + 4], bb[i + 5], bb[i + 6], bb[i + 7],
+        ]);
+        if wa != wb {
+            break;
+        }
+        i += 8;
+    }
+    while i < min_len && ab[i] == bb[i] {
+        i += 1;
+    }
+    if i == min_len {
+        return ab.len().cmp(&bb.len());
+    }
+    let ba = ab[i];
+    let bb_i = bb[i];
+    if ba < 0x80 && bb_i < 0x80 {
+        return ba.cmp(&bb_i);
+    }
+    // Back up at most 3 bytes to the start of the diverging UTF-8 scalar value.
+    // Because `ab[..i] == bb[..i]`, the resulting index is a char boundary in both slices.
+    while i > 0 && (ab[i] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    let sa = core::str::from_utf8(&ab[i..]).unwrap_or("");
+    let sb = core::str::from_utf8(&bb[i..]).unwrap_or("");
+    sa.encode_utf16().cmp(sb.encode_utf16())
+}
+
+/// Precomputed sort key for `array_sort_default` (Schwartzian transform).
+/// Eliminates per-comparison `to_js_string()` heap allocations: `Undefined`, `Null`,
+/// `Bool`, `Str`, `Object`, and finite integer `Number` (`|n| < 1e15`) allocate zero heap bytes.
+enum DefaultSortKey<'a> {
+    Borrowed(&'a str),
+    Inline { buf: [u8; 22], len: u8 },
+    Owned(String),
+    Undefined,
+}
+
+impl<'a> DefaultSortKey<'a> {
+    #[inline]
+    fn from_js_val(val: &'a JsVal) -> Self {
+        match val {
+            JsVal::Undefined => Self::Undefined,
+            JsVal::Null => Self::Borrowed("null"),
+            JsVal::Bool(true) => Self::Borrowed("true"),
+            JsVal::Bool(false) => Self::Borrowed("false"),
+            JsVal::Str(s) => Self::Borrowed(s.as_str()),
+            JsVal::Object(_) => Self::Borrowed("[object Object]"),
+            JsVal::Number(n) => {
+                let n = *n;
+                if n.is_nan() {
+                    Self::Borrowed("NaN")
+                } else if n == 0.0 {
+                    Self::Borrowed("0")
+                } else if n.is_infinite() {
+                    if n.is_sign_negative() {
+                        Self::Borrowed("-Infinity")
+                    } else {
+                        Self::Borrowed("Infinity")
+                    }
+                } else if f64_trunc(n) == n && f64_abs(n) < 1e15 {
+                    Self::from_i64(n as i64)
+                } else {
+                    Self::Owned(format!("{}", n))
+                }
+            }
+            JsVal::BigInt(n) => Self::Owned(format!("{}", n)),
+            JsVal::Symbol(_, _) | JsVal::Array(_) => Self::Owned(val.to_js_string()),
+        }
+    }
+
+    #[inline]
+    fn from_i64(v: i64) -> Self {
+        let mut rev = [0u8; 22];
+        let mut n = v.unsigned_abs();
+        let mut rlen = 0usize;
+        if n == 0 {
+            rev[0] = b'0';
+            rlen = 1;
+        } else {
+            while n > 0 {
+                rev[rlen] = b'0' + (n % 10) as u8;
+                n /= 10;
+                rlen += 1;
+            }
+        }
+        let mut buf = [0u8; 22];
+        let mut pos = 0usize;
+        if v < 0 {
+            buf[0] = b'-';
+            pos = 1;
+        }
+        for i in 0..rlen {
+            buf[pos + i] = rev[rlen - 1 - i];
+        }
+        Self::Inline {
+            buf,
+            len: (pos + rlen) as u8,
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Borrowed(s) => Some(s.as_bytes()),
+            Self::Inline { buf, len } => Some(&buf[..*len as usize]),
+            Self::Owned(s) => Some(s.as_bytes()),
+            Self::Undefined => None,
+        }
+    }
+
+    #[inline]
+    fn cmp_utf16(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Undefined, Self::Undefined) => Ordering::Equal,
+            (Self::Undefined, _) => Ordering::Greater,
+            (_, Self::Undefined) => Ordering::Less,
+            (
+                Self::Inline { buf: ab, len: al },
+                Self::Inline { buf: bb, len: bl },
+            ) => ab[..*al as usize].cmp(&bb[..*bl as usize]),
+            _ => {
+                let (Some(ab), Some(bb)) = (self.as_bytes(), other.as_bytes()) else {
+                    unreachable!("non-Undefined sort keys always have bytes");
+                };
+                cmp_utf16_bytes(ab, bb)
+            }
+        }
+    }
+}
+
 /// Default ECMAScript `Array.prototype.sort` comparator:
 /// `Undefined` elements are sorted to the end; all other values are compared by
 /// UTF-16 code unit order of their `ToString()` representation.
 pub fn default_js_compare(a: &JsVal, b: &JsVal) -> Ordering {
-    match (a, b) {
-        (JsVal::Undefined, JsVal::Undefined) => Ordering::Equal,
-        (JsVal::Undefined, _) => Ordering::Greater,
-        (_, JsVal::Undefined) => Ordering::Less,
-        _ => {
-            let sa = a.to_js_string();
-            let sb = b.to_js_string();
-            sa.encode_utf16().cmp(sb.encode_utf16())
-        }
-    }
+    let ka = DefaultSortKey::from_js_val(a);
+    let kb = DefaultSortKey::from_js_val(b);
+    ka.cmp_utf16(&kb)
 }
 
 /// Stable `Array.prototype.sort` using a pure-Rust **TimSort** (ES2019+ stability guarantee).
@@ -851,8 +1272,38 @@ where
 }
 
 /// Stable `Array.prototype.sort()` with default ECMAScript lexicographic UTF-16 comparator.
+/// Uses an `O(N)` Schwartzian transform to precompute sort keys once, sorts stably per ES2019+,
+/// and applies the resulting permutation in place in `<= N` swaps without cloning `JsVal`s.
 pub fn array_sort_default(arr: &mut [JsVal]) {
-    timsort(arr, &mut default_js_compare);
+    let n = arr.len();
+    if n < 2 {
+        return;
+    }
+    let mut keys: Vec<(DefaultSortKey<'_>, usize)> = Vec::with_capacity(n);
+    for (idx, val) in arr.iter().enumerate() {
+        keys.push((DefaultSortKey::from_js_val(val), idx));
+    }
+    keys.sort_by(|(ka, _), (kb, _)| ka.cmp_utf16(kb));
+
+    // Extract permutation and drop `keys` so borrows on `arr` are released before swapping.
+    let mut perm: Vec<usize> = keys.into_iter().map(|(_, orig_idx)| orig_idx).collect();
+
+    // Apply `perm[dst] = src` in place via cycle decomposition.
+    for i in 0..n {
+        if perm[i] == i {
+            continue;
+        }
+        let mut cur = i;
+        loop {
+            let next = perm[cur];
+            perm[cur] = cur;
+            if next == i {
+                break;
+            }
+            arr.swap(cur, next);
+            cur = next;
+        }
+    }
 }
 
 const TIMSORT_MIN_MERGE: usize = 32;
@@ -1354,7 +1805,7 @@ where
         }
         JsVal::Object(obj) => {
             let mut new_obj = JsObject::with_id(obj.id);
-            for (k, d) in obj.properties {
+            for (k, d) in obj.entries.into_iter().flatten() {
                 let revived = revive_walk(&k, d.value, reviver);
                 if !matches!(revived, JsVal::Undefined) {
                     let _ = new_obj.set(k, revived);
@@ -1367,7 +1818,54 @@ where
     reviver(key, transformed)
 }
 
+/// Scan forward in `bytes[start..]` for the first JSON string stop byte:
+/// any unescaped control byte (`< 0x20`), closing quote (`"`), or backslash (`\`).
+/// Returns `bytes.len()` if none is found. Because every stop byte is ASCII (`< 0x80`),
+/// the returned index is always a valid UTF-8 char boundary in the backing `&str`.
+#[inline]
+fn find_json_string_stop(bytes: &[u8], start: usize) -> usize {
+    const LO_01: u64 = 0x0101_0101_0101_0101;
+    const LO_20: u64 = 0x2020_2020_2020_2020;
+    const HI_80: u64 = 0x8080_8080_8080_8080;
+    const QUOT: u64 = 0x2222_2222_2222_2222;
+    const BSLH: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+
+    let mut pos = start;
+    let len = bytes.len();
+    while pos + 8 <= len {
+        let w = u64::from_le_bytes([
+            bytes[pos],
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        let lt20 = w.wrapping_sub(LO_20) & !w;
+        let q = w ^ QUOT;
+        let has_q = q.wrapping_sub(LO_01) & !q;
+        let s = w ^ BSLH;
+        let has_s = s.wrapping_sub(LO_01) & !s;
+        let mask = (lt20 | has_q | has_s) & HI_80;
+        if mask != 0 {
+            return pos + ((mask.trailing_zeros() as usize) >> 3);
+        }
+        pos += 8;
+    }
+    while pos < len {
+        let b = bytes[pos];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            return pos;
+        }
+        pos += 1;
+    }
+    len
+}
+
 struct JsonParser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -1375,6 +1873,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -1508,16 +2007,40 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_string(&mut self) -> Result<String, JsError> {
-        self.pos += 1; // opening '"'
+        self.pos += 1; // opening '"' (ASCII boundary)
         let mut out = String::new();
-        while let Some(b) = self.peek() {
+        let mut has_escapes = false;
+        let mut span_start = self.pos;
+
+        while self.pos < self.bytes.len() {
+            let stop = find_json_string_stop(self.bytes, self.pos);
+            self.pos = stop;
+            if stop >= self.bytes.len() {
+                break;
+            }
+            let b = self.bytes[stop];
             match b {
                 b'"' => {
-                    self.pos += 1;
+                    if !has_escapes {
+                        let s = String::from(&self.input[span_start..stop]);
+                        self.pos = stop + 1;
+                        return Ok(s);
+                    }
+                    if span_start < stop {
+                        out.push_str(&self.input[span_start..stop]);
+                    }
+                    self.pos = stop + 1;
                     return Ok(out);
                 }
                 b'\\' => {
-                    self.pos += 1;
+                    if !has_escapes {
+                        has_escapes = true;
+                        out.reserve((stop - span_start).saturating_add(16));
+                    }
+                    if span_start < stop {
+                        out.push_str(&self.input[span_start..stop]);
+                    }
+                    self.pos = stop + 1;
                     let esc = self.next_byte().ok_or_else(|| {
                         JsError::SyntaxError(String::from("Unterminated escape sequence"))
                     })?;
@@ -1569,6 +2092,7 @@ impl<'a> JsonParser<'a> {
                             )))
                         }
                     }
+                    span_start = self.pos;
                 }
                 0x00..=0x1F => {
                     return Err(JsError::SyntaxError(format!(
@@ -1576,17 +2100,7 @@ impl<'a> JsonParser<'a> {
                         b
                     )))
                 }
-                _ => {
-                    // Valid UTF-8 slice since input is &str
-                    let s = core::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| {
-                        JsError::SyntaxError(String::from("Invalid UTF-8 in JSON string"))
-                    })?;
-                    let ch = s.chars().next().ok_or_else(|| {
-                        JsError::SyntaxError(String::from("Unterminated JSON string"))
-                    })?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
+                _ => unreachable!("find_json_string_stop only stops on <0x20, '\"', or '\\\\'"),
             }
         }
         Err(JsError::SyntaxError(String::from(
@@ -1671,8 +2185,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let num_str = core::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| JsError::SyntaxError(String::from("Invalid number UTF-8")))?;
+        let num_str = &self.input[start..self.pos];
         num_str
             .parse::<f64>()
             .map_err(|_| JsError::SyntaxError(format!("Invalid number '{}'", num_str)))
@@ -1808,7 +2321,9 @@ where
             let indices = obj.ordered_property_indices(true);
             let mut entries_out: Vec<(String, String)> = Vec::new();
             for idx in indices {
-                let (k, d) = &obj.properties[idx];
+                let Some((k, d)) = &obj.entries[idx] else {
+                    continue;
+                };
                 let replaced;
                 let effective = match replacer.as_mut() {
                     Some(f) => {
@@ -2662,7 +3177,9 @@ fn structured_clone_val(val: &JsVal, active_ids: &mut BTreeSet<u64>) -> Result<J
             }
             let mut cloned = JsObject::new();
             for idx in obj.ordered_property_indices(true) {
-                let (k, d) = &obj.properties[idx];
+                let Some((k, d)) = &obj.entries[idx] else {
+                    continue;
+                };
                 let v = structured_clone_val(&d.value, active_ids)?;
                 let _ = cloned.set(k.clone(), v);
             }
@@ -3856,5 +4373,253 @@ mod tests {
         assert!(!JsDate::from_utc_parts(2020, 13, 1, 0, 0, 0, 0).is_valid());
         assert!(!JsDate::from_utc_parts(i64::MAX, 1, 1, 0, 0, 0, 0).is_valid());
         assert!(JsDate::from_utc_parts(2020, 2, 29, 0, 0, 0, 0).is_valid());
+    }
+
+    #[test]
+    fn test_json_parse_string_utf8_escapes_surrogates_and_control_rejection() {
+        // Empty string & pure unescaped ASCII/UTF-8 across 8-byte SWAR chunk boundaries
+        assert_eq!(json_parse(r#""""#).unwrap(), JsVal::Str(String::new()));
+        let utf8_unsec = "aé東京😀_0123456789_café_résumé_🚀_\u{007F}_end";
+        let raw = format!("\"{}\"", utf8_unsec);
+        assert_eq!(json_parse(&raw).unwrap(), JsVal::Str(String::from(utf8_unsec)));
+
+        // Mixed escapes + multi-byte UTF-8 + surrogate pairs + lone surrogates
+        let mixed = r#""pre_東京_\n\r\t\b\f\"\\\/_\u0041_\uD83D\uDE80_\uD83D\u0042_\uDC00_😀_post""#;
+        assert_eq!(
+            json_parse(mixed).unwrap(),
+            JsVal::Str(String::from(
+                "pre_東京_\n\r\t\u{0008}\u{000C}\"\\/_A_🚀_\u{FFFD}B_\u{FFFD}_😀_post"
+            ))
+        );
+
+        // Unescaped control characters 0x00..=0x1F at every offset within an 8-byte word
+        for ctrl in 0x00u8..=0x1Fu8 {
+            for prefix_len in 0..=9usize {
+                let mut payload = String::from("\"");
+                for _ in 0..prefix_len {
+                    payload.push('x');
+                }
+                payload.push(ctrl as char);
+                payload.push_str("tail\"");
+                let err = json_parse(&payload).unwrap_err();
+                assert!(
+                    matches!(err, JsError::SyntaxError(ref m) if m.contains("Unescaped control character")),
+                    "ctrl=0x{:02X} prefix_len={}: got {:?}",
+                    ctrl,
+                    prefix_len,
+                    err
+                );
+            }
+        }
+
+        // Unterminated strings and invalid escapes
+        assert!(matches!(json_parse(r#""unterminated"#), Err(JsError::SyntaxError(_))));
+        assert!(matches!(json_parse(r#""bad\"#), Err(JsError::SyntaxError(_))));
+        assert!(matches!(json_parse(r#""\x41""#), Err(JsError::SyntaxError(_))));
+        assert!(matches!(json_parse(r#""\uD83D\uZZZZ""#), Err(JsError::SyntaxError(_))));
+    }
+
+    #[test]
+    fn test_jsobject_lazy_index_transition_order_delete_reinsert_and_eq() {
+        let mut obj = JsObject::new();
+        let mut oracle: Vec<(String, PropertyDescriptor)> = Vec::new();
+
+        // Cross the <16 -> >=16 lazy-index transition, overwrite, delete, and re-insert
+        for i in 0..64usize {
+            let k = format!("k_{:03}", i);
+            let v = JsVal::Number(i as f64);
+            obj.set(k.clone(), v.clone()).unwrap();
+            oracle.push((k, PropertyDescriptor::data(v)));
+            if i < JS_OBJECT_INDEX_THRESHOLD - 1 {
+                assert!(obj.index.is_empty(), "small objects must stay unindexed");
+            } else {
+                assert!(!obj.index.is_empty(), "objects >= 16 keys must be indexed");
+            }
+        }
+        assert_eq!(obj.len(), 64);
+
+        // Overwrite existing keys: insertion order must NOT change
+        for i in (0..64usize).step_by(3) {
+            let k = format!("k_{:03}", i);
+            let v = JsVal::Number((i * 100) as f64);
+            obj.set(k.clone(), v.clone()).unwrap();
+            let pos = oracle.iter().position(|(ok, _)| *ok == k).unwrap();
+            oracle[pos].1.value = v;
+        }
+
+        // Delete every even key + verify backward-shift lookup integrity for all remaining keys
+        for i in (0..64usize).step_by(2) {
+            let k = format!("k_{:03}", i);
+            assert_eq!(obj.delete(&k), Ok(true));
+            let pos = oracle.iter().position(|(ok, _)| *ok == k).unwrap();
+            oracle.remove(pos);
+            assert!(!obj.has_own(&k));
+            assert_eq!(obj.get(&k), None);
+        }
+
+        // Re-insert subset of deleted keys -> must move to the END of insertion order
+        for i in (0..20usize).step_by(2) {
+            let k = format!("k_{:03}", i);
+            let v = JsVal::Str(format!("re_{i}"));
+            obj.set(k.clone(), v.clone()).unwrap();
+            oracle.push((k, PropertyDescriptor::data(v)));
+        }
+
+        // Verify exact key order, values, descriptors, and PartialEq against a fresh un-deleted object
+        let expected_keys: Vec<String> = oracle.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(object_keys(&obj), expected_keys);
+
+        let mut fresh = JsObject::new();
+        for (k, d) in &oracle {
+            define_property(&mut fresh, k, d.clone()).unwrap();
+            assert_eq!(obj.get(k), Some(&d.value));
+            assert_eq!(get_own_property_descriptor(&obj, k), Some(d.clone()));
+        }
+        assert_eq!(obj, fresh, "PartialEq must ignore tombstones & index layout");
+
+        // Shrink all the way below threshold via deletes, verifying compaction & PartialEq
+        for (k, _) in &oracle[5..] {
+            obj.delete(k).unwrap();
+        }
+        let mut small_fresh = JsObject::new();
+        for (k, d) in &oracle[..5] {
+            define_property(&mut small_fresh, k, d.clone()).unwrap();
+        }
+        assert_eq!(obj.len(), 5);
+        assert_eq!(obj, small_fresh);
+        assert_eq!(object_keys(&obj), object_keys(&small_fresh));
+    }
+
+    #[test]
+    fn test_jsobject_randomized_oracle_parity_with_churn() {
+        let mut obj = JsObject::new();
+        let mut oracle: Vec<(String, PropertyDescriptor)> = Vec::new();
+        let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for step in 0..1_200usize {
+            let r = next();
+            let key = match r % 10 {
+                0 => format!("{}", (r >> 8) % 25), // canonical array indices
+                _ => format!("p_{}", (r >> 8) % 80),
+            };
+            match (r >> 24) % 5 {
+                0 | 1 => {
+                    let val = JsVal::Number(step as f64);
+                    obj.set(key.clone(), val.clone()).unwrap();
+                    if let Some((_, d)) = oracle.iter_mut().find(|(k, _)| *k == key) {
+                        d.value = val;
+                    } else {
+                        oracle.push((key, PropertyDescriptor::data(val)));
+                    }
+                }
+                2 => {
+                    let _ = obj.delete(&key).unwrap();
+                    if let Some(pos) = oracle.iter().position(|(k, _)| *k == key) {
+                        oracle.remove(pos);
+                    }
+                }
+                3 => {
+                    let desc = PropertyDescriptor {
+                        value: JsVal::Str(format!("d_{step}")),
+                        writable: true,
+                        enumerable: (step % 3) != 0,
+                        configurable: true,
+                    };
+                    define_property(&mut obj, &key, desc.clone()).unwrap();
+                    if let Some((_, cur)) = oracle.iter_mut().find(|(k, _)| *k == key) {
+                        *cur = desc;
+                    } else {
+                        oracle.push((key, desc));
+                    }
+                }
+                _ => {
+                    let expected = oracle.iter().find(|(k, _)| *k == key).map(|(_, d)| &d.value);
+                    assert_eq!(obj.get(&key), expected);
+                    assert_eq!(obj.has_own(&key), expected.is_some());
+                }
+            }
+            assert_eq!(obj.len(), oracle.len());
+        }
+
+        // Check full parity on keys, values, descriptors, and equality
+        let mut rebuilt = JsObject::new();
+        for (k, d) in &oracle {
+            define_property(&mut rebuilt, k, d.clone()).unwrap();
+            assert_eq!(get_own_property_descriptor(&obj, k), Some(d.clone()));
+        }
+        assert_eq!(obj, rebuilt);
+        assert_eq!(object_keys(&obj), object_keys(&rebuilt));
+        assert_eq!(object_values(&obj), object_values(&rebuilt));
+        assert_eq!(object_entries(&obj), object_entries(&rebuilt));
+    }
+
+    #[test]
+    fn test_array_sort_default_stability_utf16_and_mixed_types() {
+        // 1. Stability for distinct JsVal variants that share the exact same ToString() key!
+        let mut obj1 = JsObject::with_id(1);
+        obj1.set("tag", JsVal::Number(1.0)).unwrap();
+        let mut obj2 = JsObject::with_id(2);
+        obj2.set("tag", JsVal::Number(2.0)).unwrap();
+
+        let mut arr = vec![
+            JsVal::Undefined,
+            JsVal::Str(String::from("42")),
+            JsVal::Number(42.0),
+            JsVal::Str(String::from("true")),
+            JsVal::Bool(true),
+            JsVal::Number(-0.0),
+            JsVal::Str(String::from("0")),
+            JsVal::Number(0.0),
+            JsVal::Object(obj1.clone()),
+            JsVal::Str(String::from("[object Object]")),
+            JsVal::Object(obj2.clone()),
+            JsVal::Null,
+            JsVal::Str(String::from("null")),
+            JsVal::Undefined,
+            JsVal::Str(String::from("\u{FFFD}")),
+            JsVal::Str(String::from("😀")), // U+1F600 -> [0xD83D, 0xDE00] < 0xFFFD in UTF-16!
+            JsVal::Number(f64::NAN),
+            JsVal::Number(f64::NEG_INFINITY),
+            JsVal::Number(f64::INFINITY),
+            JsVal::Number(-999_999_999_999_999.0),
+            JsVal::Number(999_999_999_999_999.0),
+        ];
+
+        // Compare Schwartzian array_sort_default against reference timsort + naive UTF-16 compare
+        let mut reference = arr.clone();
+        timsort(&mut reference, &mut |a, b| match (a, b) {
+            (JsVal::Undefined, JsVal::Undefined) => Ordering::Equal,
+            (JsVal::Undefined, _) => Ordering::Greater,
+            (_, JsVal::Undefined) => Ordering::Less,
+            _ => a.to_js_string().encode_utf16().cmp(b.to_js_string().encode_utf16()),
+        });
+
+        array_sort_default(&mut arr);
+
+        assert_eq!(arr.len(), reference.len());
+        for (i, (got, exp)) in arr.iter().zip(reference.iter()).enumerate() {
+            assert!(
+                got.same_value(exp),
+                "mismatch at index {}: got {:?}, expected {:?}",
+                i,
+                got,
+                exp
+            );
+        }
+
+        // Explicitly confirm UTF-16 ordering: "😀" (0xD83D) must precede "\u{FFFD}" (0xFFFD)
+        let pos_emoji = arr.iter().position(|v| v == &JsVal::Str(String::from("😀"))).unwrap();
+        let pos_fffd = arr.iter().position(|v| v == &JsVal::Str(String::from("\u{FFFD}"))).unwrap();
+        assert!(pos_emoji < pos_fffd);
+
+        // Explicitly confirm both Undefineds are at the end
+        assert_eq!(arr[arr.len() - 1], JsVal::Undefined);
+        assert_eq!(arr[arr.len() - 2], JsVal::Undefined);
     }
 }

@@ -3,6 +3,7 @@
 name = "mw5-n14-speed-race"
 about = "x17 speed race: score boot, sweep sched/ipc, score mem, score idle, and clean Spindle/Tantalize boot"
 proof = "P3"
+budget_gate = "docs/perf/x17/baseline_budgets.json"
 
 [[step]]
 send = "score boot"

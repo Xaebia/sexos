@@ -17,6 +17,8 @@ extern crate alloc;
 
 #[cfg(feature = "sexos")]
 pub mod sexos;
+pub mod acs;
+pub mod pin_pair;
 
 use alloc::collections::VecDeque;
 use alloc::vec;

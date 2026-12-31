@@ -14,3 +14,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "soma"
 path = "src/main.rs"
+
+[dependencies]
+sex-soma-abi = { path = "../../crates/sex-soma-abi" }

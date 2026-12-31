@@ -248,3 +248,218 @@ fn the_radius_follows_the_scale() {
     assert_eq!(glass::radius(9), 18, "at most the largest scale");
     assert_eq!(glass::margin(6), 12);
 }
+
+/// Naive column-major reference implementation using exact integer `/ d` division.
+fn box_line_ref(src: &[u32], dst: &mut [u32], r: usize) {
+    let n = src.len().min(dst.len());
+    if n == 0 { return; }
+    let d = 2 * r as u32 + 1;
+    let at = |i: isize| src[i.clamp(0, n as isize - 1) as usize];
+    let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+    for i in -(r as isize)..=(r as isize) {
+        let c = at(i);
+        sr += (c >> 16) & 0xFF; sg += (c >> 8) & 0xFF; sb += c & 0xFF;
+    }
+    for x in 0..n {
+        dst[x] = ((sr + d / 2) / d) << 16 | ((sg + d / 2) / d) << 8 | (sb + d / 2) / d;
+        let (inn, out) = (at(x as isize + r as isize + 1), at(x as isize - r as isize));
+        sr = sr + ((inn >> 16) & 0xFF) - ((out >> 16) & 0xFF);
+        sg = sg + ((inn >> 8) & 0xFF) - ((out >> 8) & 0xFF);
+        sb = sb + (inn & 0xFF) - (out & 0xFF);
+    }
+}
+
+fn frost_pixel_ref(blurred: u32, p: &Params) -> u32 {
+    let mix_ref = |a: u32, b: u32, t: u8| -> u32 {
+        let (t, u) = (t as u32, 255 - t as u32);
+        let m = |s: u32| ((((a >> s) & 0xFF) * u + ((b >> s) & 0xFF) * t + 127) / 255) << s;
+        m(16) | m(8) | m(0)
+    };
+    let mix256_ref = |a: u32, b: u32, k: u32| -> u32 {
+        let m = |s: u32| ((((a >> s) & 0xFF) * (256 - k) + ((b >> s) & 0xFF) * k + 128) >> 8) << s;
+        m(16) | m(8) | m(0)
+    };
+    let q = mix_ref(blurred, p.tint, p.alpha);
+    let ok = |c: u32| { let l = glass::luminance(c); p.floor <= l && l <= p.ceil };
+    if ok(q) { return q; }
+    let (mut bad, mut good) = (0u32, 256u32);
+    while good - bad > 8 {
+        let mid = (bad + good) / 2;
+        if ok(mix256_ref(q, p.tint, mid)) { good = mid } else { bad = mid }
+    }
+    mix256_ref(q, p.tint, good)
+}
+
+fn frost_ref(buf: &mut Buf, inner: glass::Rect, r: usize, bounds: (usize, usize, usize, usize), p: &Params) {
+    let (x0, y0, w, h) = inner;
+    if w == 0 || h == 0 { return; }
+    let (x1, y1) = (x0 + w, y0 + h);
+    let (rx0, ry0, rx1, ry1) = glass::region(inner, glass::margin(r), bounds);
+    let above = y0 - ry0;
+    let band_row = |y: usize| if y < y0 { y - ry0 } else { above + (y - y1) };
+    let mut band = vec![0u32; ((y0 - ry0) + (ry1 - y1)) * w];
+    let n = rx1 - rx0;
+    let ny = ry1 - ry0;
+    let line = n.max(ny);
+    let mut a = vec![0u32; line];
+    let mut b = vec![0u32; line];
+    for y in ry0..ry1 {
+        for i in 0..n { a[i] = buf.get(rx0 + i, y); }
+        box_line_ref(&a[..n], &mut b[..n], r);
+        box_line_ref(&b[..n], &mut a[..n], r);
+        let row = &a[x0 - rx0..x1 - rx0];
+        if y0 <= y && y < y1 {
+            for (i, &c) in row.iter().enumerate() { buf.set(x0 + i, y, c); }
+        } else {
+            let at = band_row(y) * w;
+            band[at..at + w].copy_from_slice(row);
+        }
+    }
+    for x in x0..x1 {
+        for (i, y) in (ry0..ry1).enumerate() {
+            a[i] = if y0 <= y && y < y1 { buf.get(x, y) } else { band[band_row(y) * w + (x - x0)] };
+        }
+        box_line_ref(&a[..ny], &mut b[..ny], r);
+        box_line_ref(&b[..ny], &mut a[..ny], r);
+        for y in y0..y1 { buf.set(x, y, frost_pixel_ref(a[y - ry0], p)); }
+    }
+}
+
+fn noisy_image(w: usize, h: usize, seed: u32) -> Vec<u32> {
+    let mut s = seed;
+    (0..w * h).map(|_| {
+        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+        s & 0x00FF_FFFF
+    }).collect()
+}
+
+#[test]
+fn reciprocal_div_and_mix_are_exhaustively_bit_exact() {
+    // 1. Verify exact reciprocal multiply-shift `(x * recip) >> 48 == x / d`
+    //    over the full `[0..=255*d + d/2]` range for all `d = 2*r + 1` up to `r = 256`
+    //    plus large odd divisors.
+    for r in (0usize..=256).chain([500, 1024, 4096, 32768]) {
+        let d = (2 * r + 1) as u32;
+        let recip = ((1u64 << 48) + d as u64 - 1) / d as u64;
+        let half = d / 2;
+        let max_sum = 255 * d;
+        // For r <= 64 check EVERY sum exhaustively; for larger r check all transition boundaries.
+        if r <= 64 {
+            for sum in 0..=max_sum {
+                let x = sum + half;
+                let fast = ((x as u64 * recip) >> 48) as u32;
+                let exact = x / d;
+                assert_eq!(fast, exact, "r={r} d={d} sum={sum}");
+            }
+        } else {
+            for q in 0..=255u32 {
+                for off in [0u32, 1, d / 2, d - 1] {
+                    let x = q * d + off;
+                    if x <= max_sum + half {
+                        let fast = ((x as u64 * recip) >> 48) as u32;
+                        assert_eq!(fast, x / d, "r={r} d={d} x={x}");
+                    }
+                }
+            }
+        }
+    }
+    // 2. Verify exact `div_255` identity `(v + 1 + (v >> 8)) >> 8 == v / 255` for all v in 0..=65534.
+    for v in 0..=65534u32 {
+        assert_eq!((v + 1 + (v >> 8)) >> 8, v / 255, "div255 mismatch at v={v}");
+    }
+    // 3. Verify `box_line` matches naive `box_line_ref` bit-for-bit across lengths, radii, and alpha bits.
+    let mut seed = 0xCAFE_BABEu32;
+    for &r in &[0usize, 1, 2, 3, 6, 12, 18, 32, 64, 127, 128] {
+        for &len in &[1usize, 2, 3, 5, 13, 14, 25, 37, 64, 200] {
+            let src: Vec<u32> = (0..len).map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed // includes non-zero top byte to verify XRGB masking even at r=0!
+            }).collect();
+            let mut fast = vec![0xDEAD_BEEFu32; len];
+            let mut want = vec![0xDEAD_BEEFu32; len];
+            glass::box_line(&src, &mut fast, r);
+            box_line_ref(&src, &mut want, r);
+            assert_eq!(fast, want, "box_line mismatch r={r} len={len}");
+        }
+    }
+    // 4. Verify `frost_pixel` matches naive `frost_pixel_ref` across themes and edge Params.
+    let mut params_list = vec![
+        PLAIN,
+        Params { tint: 0x0012_3456, alpha: 0, floor: 0, ceil: u32::MAX },
+        Params { tint: 0x00FE_DCBA, alpha: 255, floor: 0, ceil: 10000 },
+    ];
+    for mode in [Mode::Light, Mode::Dark] {
+        for accent in ACCENTS {
+            let d = desk(mode, accent);
+            params_list.push(glass::params(d.menu, &d.glass_inks(), false, false).unwrap());
+        }
+    }
+    for p in &params_list {
+        for bg in backgrounds() {
+            assert_eq!(glass::frost_pixel(bg, p), frost_pixel_ref(bg, p), "frost_pixel mismatch bg={bg:06x} p={p:?}");
+        }
+    }
+}
+
+#[test]
+fn row_major_fused_and_tiled_frost_match_naive_column_major_bit_for_bit() {
+    let dark = desk(Mode::Dark, DEFAULT_ACCENT);
+    let dark_p = glass::params(dark.menu, &dark.glass_inks(), false, false).unwrap();
+    let light = desk(Mode::Light, 0x3584E4);
+    let light_p = glass::params(light.menu, &light.glass_inks(), false, false).unwrap();
+
+    // Exercise all 4 execution tiers:
+    // - Tier 0: r = 0
+    // - Tier 1A: fused single-pass with sums in s.a / s.b
+    // - Tier 1B: fused single-pass with exact-length s.a / s.b and sums in s.band
+    // - Tier 2: 2-pass row-major tiled vertical (tight s.band == exact fits() minimum, including band == 0!)
+    // - Tier 3: 2-pass column-major fallback (r = 20 > MAX_SCALE radius, tight s.band)
+    let cases: &[(usize, usize, glass::Rect, (usize, usize, usize, usize), usize)] = &[
+        (80, 60, (12, 10, 48, 36), (0, 0, 80, 60), 0),
+        (80, 60, (12, 10, 48, 36), (0, 6, 80, 60), 1),
+        (80, 60, (12, 10, 48, 36), (0, 6, 80, 60), 6),
+        (120, 90, (20, 20, 64, 48), (0, 8, 120, 90), 12),
+        (140, 110, (10, 12, 95, 63), (0, 10, 140, 110), 18),
+        // Edge geometry: h = 1, ny = 1, ny < r, panel touching all bounds (band == 0!)
+        (64, 40, (0, 0, 64, 1), (0, 0, 64, 1), 6),
+        (64, 40, (0, 0, 64, 3), (0, 0, 64, 3), 6),
+        (64, 40, (0, 0, 17, 13), (0, 0, 64, 13), 6),
+        (64, 40, (5, 0, 33, 5), (0, 0, 64, 40), 18),
+        (64, 40, (0, 20, 31, 20), (0, 0, 64, 40), 12),
+        // Large radius Tier 3 fallback (r = 20 > radius(MAX_SCALE) = 18)
+        (100, 90, (10, 10, 40, 30), (0, 0, 100, 90), 20),
+    ];
+
+    for (idx, &(bw, bh, inner, bounds, r)) in cases.iter().enumerate() {
+        let base = noisy_image(bw, bh, 0x1357_9BDFu32.wrapping_add(idx as u32 * 997));
+        for p in [&PLAIN, &dark_p, &light_p] {
+            let mut want = Buf { w: bw, px: base.clone() };
+            frost_ref(&mut want, inner, r, bounds, p);
+
+            let (rx0, ry0, rx1, ry1) = glass::region(inner, glass::margin(r), bounds);
+            let min_band = ((inner.1 - ry0) + (ry1 - (inner.1 + inner.3))) * inner.2;
+            let min_line = (rx1 - rx0).max(ry1 - ry0);
+
+            // (a) Generous scratch (Display-like -> Tier 1A fused)
+            let mut got_a = Buf { w: bw, px: base.clone() };
+            let (mut band, mut a, mut b) = scratch(glass::BAND_LEN, 4096);
+            let mut s = Scratch { band: &mut band, a: &mut a, b: &mut b };
+            glass::frost(&mut got_a, inner, r, bounds, p, &mut s).unwrap();
+            assert_eq!(got_a.px, want.px, "tier1A mismatch case={idx} r={r}");
+
+            // (b) Tight line scratch, generous band (Tier 1B fused with sums in band)
+            let mut got_b = Buf { w: bw, px: base.clone() };
+            let (mut band, mut a, mut b) = scratch(glass::BAND_LEN, min_line);
+            let mut s = Scratch { band: &mut band, a: &mut a, b: &mut b };
+            glass::frost(&mut got_b, inner, r, bounds, p, &mut s).unwrap();
+            assert_eq!(got_b.px, want.px, "tier1B mismatch case={idx} r={r}");
+
+            // (c) Minimal exact scratch allowed by `fits()` (forces Tier 2 tiled for r<=18, Tier 3 for r>18!)
+            let mut got_c = Buf { w: bw, px: base.clone() };
+            let (mut band, mut a, mut b) = scratch(min_band, min_line);
+            let mut s = Scratch { band: &mut band, a: &mut a, b: &mut b };
+            glass::frost(&mut got_c, inner, r, bounds, p, &mut s).unwrap();
+            assert_eq!(got_c.px, want.px, "tier2/3 minimal-scratch mismatch case={idx} r={r}");
+        }
+    }
+}

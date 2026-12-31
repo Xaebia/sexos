@@ -123,16 +123,16 @@ pub unsafe extern "C" fn syscall_entry() {
         // that race. yield_and_switch reads user RSP from base+128, not gs:[24].
         "push qword ptr gs:[24]", // Save user RSP on per-task kernel stack
 
-        // 1. SAVE ALL STATE BEFORE CLOBBERING
-        "push r11",         // Save User RFLAGS
-        "push rcx",         // Save User RIP
-        "push rax",         // Save Syscall Number (rax)
-        "push rdi",         // Save Arg 0 (rdi)
-        "push rsi",         // Save Arg 1 (rsi)
-        "push rdx",         // Save Arg 2 (rdx)
-        "push r10",         // Save Arg 3 (r10)
-        "push r8",          // Save Arg 4 (r8)
-        "push r9",          // Save Arg 5 (r9)
+        // 1. SAVE VOLATILES IN REVERSE SyscallRegs ORDER (in-place SyscallRegs at [rbp+56..128])
+        "push r11",         // [rbp+120]: User RFLAGS  (offset 64)
+        "push rcx",         // [rbp+112]: User RIP     (offset 56)
+        "push r9",          // [rbp+104]: Arg 5 (r9)   (offset 48)
+        "push r8",          // [rbp+96]:  Arg 4 (r8)   (offset 40)
+        "push r10",         // [rbp+88]:  Arg 3 (r10)  (offset 32)
+        "push rdx",         // [rbp+80]:  Arg 2 (rdx)  (offset 24)
+        "push rsi",         // [rbp+72]:  Arg 1 (rsi)  (offset 16)
+        "push rdi",         // [rbp+64]:  Arg 0 (rdi)  (offset 8)
+        "push rax",         // [rbp+56]:  Syscall #    (offset 0)
 
         // 2. Read and Save User PKRU, then Enter God Mode (single PKU_ENABLED check)
         "cmp byte ptr [rip + {pku_enabled}], 0",
@@ -148,60 +148,25 @@ pub unsafe extern "C" fn syscall_entry() {
         "90:",
         "xor eax, eax",
         "91:",
-        "push rax",         // Save PKRU mask to stack
+        "push rax",         // [rbp+48]: Save PKRU mask to stack
 
         // 5. Save Callee-Saved Registers
         "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15",
         "mov rbp, rsp",
 
-        // 6. Build SyscallRegs (Volatiles + Args)
-        // Stack at this point (top down):
-        // [rbp+0..47]: r15-rbp (48)
-        // [rbp+48]: PKRU mask (8)
-        // [rbp+56]: r9 (8)
-        // [rbp+64]: r8 (8)
-        // [rbp+72]: r10 (8)
-        // [rbp+80]: rdx (8)
-        // [rbp+88]: rsi (8)
-        // [rbp+96]: rdi (8)
-        // [rbp+104]: rax (8)
-        // [rbp+112]: rcx (8) - RIP
-        // [rbp+120]: r11 (8) - RFLAGS
-        // [rbp+128]: user RSP (8) - pushed first, popped last via `pop rsp`
-
-        "push qword ptr [rbp + 120]", // r11
-        "push qword ptr [rbp + 112]", // rcx
-        "push qword ptr [rbp + 56]",  // r9
-        "push qword ptr [rbp + 64]",  // r8
-        "push qword ptr [rbp + 72]",  // r10
-        "push qword ptr [rbp + 80]",  // rdx
-        "push qword ptr [rbp + 88]",  // rsi
-        "push qword ptr [rbp + 96]",  // rdi
-        "push qword ptr [rbp + 104]", // rax
-
-        // Call Handler
-        "mov rdi, rsp",     // Pointer to SyscallRegs
+        // 6. Call Handler with in-place &mut SyscallRegs at [rbp + 56].
+        // Stack at this point (top down, 17 qwords = 136 bytes from 16B-aligned kstack top):
+        // [rbp+0..47]:   r15-rbp (48)
+        // [rbp+48]:      PKRU mask (8)
+        // [rbp+56..120]: SyscallRegs { rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11 } (72)
+        // [rbp+128]:     user RSP (8) - pushed first, popped last via `pop rsp`
+        "lea rdi, [rbp + 56]",
+        "sub rsp, 8",       // 17 + 1 = 18 qwords (144 bytes): 16B-align RSP before `call`
         "call syscall_handler",
         // A wait inside the call may have left IF set (idle is STI;HLT). An interrupt
         // after `pop rsp` below would push onto the caller's stack with the user GS.
         "cli",
-
-        // 6.5 Propagate modified regs back to original saved slots.
-        // dispatch may set regs.rdi/rsi/rdx/r10/r8 (PDX receive task and payload).
-        // Copy every output back to the saved slots used by the return path.
-        "mov rcx, [rsp + 8]",  // SyscallRegs.rdi (offset 8)
-        "mov [rbp + 96], rcx", // original saved RDI slot
-        "mov rcx, [rsp + 16]", // SyscallRegs.rsi (offset 16 in struct)
-        "mov [rbp + 88], rcx", // original saved RSI slot
-        "mov rcx, [rsp + 24]", // SyscallRegs.rdx (offset 24)
-        "mov [rbp + 80], rcx", // original saved RDX slot
-        "mov rcx, [rsp + 32]", // SyscallRegs.r10 (offset 32)
-        "mov [rbp + 72], rcx", // original saved R10 slot
-        "mov rcx, [rsp + 40]", // SyscallRegs.r8 (offset 40)
-        "mov [rbp + 64], rcx", // original saved R8 slot
-
-        // 7. RESTORE C-ABI VOLATILES
-        "add rsp, 72",      // Discard SyscallRegs
+        "add rsp, 8",
 
         // 8. Restore Callee-Saved Registers
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp",
@@ -220,15 +185,15 @@ pub unsafe extern "C" fn syscall_entry() {
         // SYSRET to a non-canonical RCX faults in ring 0 on the caller's RSP (CVE-2012-0217).
         // A SYSCALL as the last bytes below the hole is the only way to get one: send it to
         // address 0, where it faults in ring 3 and ends only that task.
-        "mov rdi, [rsp + 56]", // saved user RIP
+        "mov rdi, [rsp + 56]", // saved user RIP (SyscallRegs.rcx)
         "shr rdi, 47",
         "jz 94f",
         "mov qword ptr [rsp + 56], 0",
         "94:",
 
-        // 10. Restore Saved Volatiles
-        "pop r9", "pop r8", "pop r10", "pop rdx", "pop rsi", "pop rdi",
-        "add rsp, 8",       // Discard rax (return value already in rax)
+        // 10. Restore Saved Volatiles (in SyscallRegs order; outputs already in place)
+        "add rsp, 8",       // Discard saved rax (return value already in rax)
+        "pop rdi", "pop rsi", "pop rdx", "pop r10", "pop r8", "pop r9",
         "pop rcx",          // RIP
         "pop r11",          // RFLAGS
 

@@ -1443,38 +1443,138 @@ impl RangeAssembler {
             }
         }
 
-        let (mut merge_start, mut merge_end) = (start, new_end);
-        let (mut keys, mut existing_bytes) = (Vec::new(), 0usize);
-        for (&k, v) in &self.chunks {
-            let v_end = k + v.len() as u64;
-            if v_end < start {
-                continue;
+        // Because stored chunks are strictly non-overlapping and non-adjacent, at most one
+        // chunk with key <= `start` can overlap or touch `start`.
+        let prev_key = self
+            .chunks
+            .range(..=start)
+            .next_back()
+            .and_then(|(&k, v)| {
+                let v_end = k + v.len() as u64;
+                if v_end >= start { Some((k, v.len(), v_end)) } else { None }
+            });
+
+        if let Some((pk, prev_len, prev_end)) = prev_key {
+            let right_range = (
+                core::ops::Bound::Excluded(pk),
+                core::ops::Bound::Included(new_end),
+            );
+            // Fast path: no right-side chunks overlap or touch `new_end` (covers sequential
+            // 206 appends, tail overlaps, and fully-contained overwrites in O(data.len())).
+            if self.chunks.range(right_range).next().is_none() {
+                let merge_end = prev_end.max(new_end);
+                let merged_len = usize::try_from(merge_end - pk)
+                    .map_err(|_| RangeError::MemoryLimitExceeded)?;
+                let projected = (self.stored_bytes - prev_len)
+                    .checked_add(merged_len)
+                    .ok_or(RangeError::MemoryLimitExceeded)?;
+                if projected > self.max_total_bytes {
+                    return Err(RangeError::MemoryLimitExceeded);
+                }
+                if let Some(prev) = self.chunks.get_mut(&pk) {
+                    let new_off = (start - pk) as usize;
+                    if new_off == prev.len() {
+                        prev.extend_from_slice(data);
+                    } else {
+                        let overlap = prev.len().saturating_sub(new_off).min(data.len());
+                        prev[new_off..new_off + overlap].copy_from_slice(&data[..overlap]);
+                        if overlap < data.len() {
+                            prev.extend_from_slice(&data[overlap..]);
+                        }
+                    }
+                }
+                self.stored_bytes = projected;
+                return Ok(());
             }
-            if k > new_end {
-                break;
+
+            // Bridging path: `prev` merges with one or more right chunks through `data`.
+            let mut right_keys = Vec::new();
+            let mut existing_bytes = prev_len;
+            let mut merge_end = prev_end.max(new_end);
+            for (&k, v) in self.chunks.range(right_range) {
+                right_keys.push(k);
+                existing_bytes += v.len();
+                merge_end = merge_end.max(k + v.len() as u64);
             }
-            keys.push(k);
-            existing_bytes += v.len();
-            merge_start = merge_start.min(k);
-            merge_end = merge_end.max(v_end);
+            let merged_len = usize::try_from(merge_end - pk)
+                .map_err(|_| RangeError::MemoryLimitExceeded)?;
+            let projected = (self.stored_bytes - existing_bytes)
+                .checked_add(merged_len)
+                .ok_or(RangeError::MemoryLimitExceeded)?;
+            if projected > self.max_total_bytes {
+                return Err(RangeError::MemoryLimitExceeded);
+            }
+
+            // Every right chunk except possibly the last is fully covered by `[start, new_end)`.
+            let mut tail_chunk: Option<(u64, Vec<u8>)> = None;
+            let last_idx = right_keys.len() - 1;
+            for (i, k) in right_keys.into_iter().enumerate() {
+                if let Some(buf) = self.chunks.remove(&k) {
+                    if i == last_idx && k + buf.len() as u64 > new_end {
+                        tail_chunk = Some((k, buf));
+                    }
+                }
+            }
+            if let Some(prev) = self.chunks.get_mut(&pk) {
+                let new_off = (start - pk) as usize;
+                prev.truncate(new_off);
+                prev.extend_from_slice(data);
+                if let Some((last_k, last_buf)) = tail_chunk {
+                    let tail_off = (new_end - last_k) as usize;
+                    prev.extend_from_slice(&last_buf[tail_off..]);
+                }
+            }
+            self.stored_bytes = projected;
+            return Ok(());
         }
 
-        let merged_len = usize::try_from(merge_end - merge_start).map_err(|_| RangeError::MemoryLimitExceeded)?;
-        let projected = self.stored_bytes - existing_bytes + merged_len;
+        // No overlapping/adjacent chunk to the left (`pk <= start`).
+        if self.chunks.range(start..=new_end).next().is_none() {
+            let projected = self
+                .stored_bytes
+                .checked_add(data.len())
+                .ok_or(RangeError::MemoryLimitExceeded)?;
+            if projected > self.max_total_bytes {
+                return Err(RangeError::MemoryLimitExceeded);
+            }
+            self.chunks.insert(start, data.to_vec());
+            self.stored_bytes = projected;
+            return Ok(());
+        }
+
+        let mut right_keys = Vec::new();
+        let mut existing_bytes = 0usize;
+        let mut merge_end = new_end;
+        for (&k, v) in self.chunks.range(start..=new_end) {
+            right_keys.push(k);
+            existing_bytes += v.len();
+            merge_end = merge_end.max(k + v.len() as u64);
+        }
+        let merged_len = usize::try_from(merge_end - start)
+            .map_err(|_| RangeError::MemoryLimitExceeded)?;
+        let projected = (self.stored_bytes - existing_bytes)
+            .checked_add(merged_len)
+            .ok_or(RangeError::MemoryLimitExceeded)?;
         if projected > self.max_total_bytes {
             return Err(RangeError::MemoryLimitExceeded);
         }
 
-        let mut merged = vec![0u8; merged_len];
-        for k in &keys {
-            if let Some(old) = self.chunks.remove(k) {
-                let off = (*k - merge_start) as usize;
-                merged[off..off + old.len()].copy_from_slice(&old);
+        let mut tail_chunk: Option<(u64, Vec<u8>)> = None;
+        let last_idx = right_keys.len() - 1;
+        for (i, k) in right_keys.into_iter().enumerate() {
+            if let Some(buf) = self.chunks.remove(&k) {
+                if i == last_idx && k + buf.len() as u64 > new_end {
+                    tail_chunk = Some((k, buf));
+                }
             }
         }
-        let new_off = (start - merge_start) as usize;
-        merged[new_off..new_off + data.len()].copy_from_slice(data);
-        self.chunks.insert(merge_start, merged);
+        let mut merged = Vec::with_capacity(merged_len);
+        merged.extend_from_slice(data);
+        if let Some((last_k, last_buf)) = tail_chunk {
+            let tail_off = (new_end - last_k) as usize;
+            merged.extend_from_slice(&last_buf[tail_off..]);
+        }
+        self.chunks.insert(start, merged);
         self.stored_bytes = projected;
         Ok(())
     }

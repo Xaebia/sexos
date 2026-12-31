@@ -8,7 +8,8 @@ mod guest {
     extern crate alloc;
     extern crate sex_rt;
 
-    use sex_pdx::{pdx_listen_raw, pdx_reply, serial_println};
+    use sex_pdx::ipc_recv::pdx_reply_recv;
+    use sex_pdx::{pdx_listen_raw, serial_println};
     use sexstore::{EventSink, RamPageBackend, SexStore, StoreEvent};
     use spin::Mutex;
 
@@ -275,8 +276,17 @@ mod guest {
         serial_println!("[sexstore.status.mapping] KV_OK=0x00 KV_NOT_FOUND=0x01 KV_FULL=0x02 KV_INVALID_KEY=0x03 KV_INVALID_VALUE=0x04 KV_DENIED=0x05 REPLY_BIT=0x8000");
 
         serial_println!("[sexstore.ready]");
+        // Coalesce each reply with the next blocking receive on slot 0 (syscall 103:
+        // 4 -> 2 Ring-0 crossings per IPC in steady state).
+        let mut pending: Option<(u32, u64)> = None;
         loop {
-            let msg = pdx_listen_raw(0); // Slot 0 = self message_ring (all servers listen here)
+            let msg = match pending.take() {
+                Some((pd, val)) => match pdx_reply_recv(pd, val) {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) | Err(()) => pdx_listen_raw(0),
+                },
+                None => pdx_listen_raw(0),
+            };
             let reply = {
                 let mut store = STORE.lock();
                 store.handle_message(
@@ -288,7 +298,7 @@ mod guest {
                     &mut sink,
                 )
             };
-            pdx_reply(msg.caller_pd, reply);
+            pending = Some((msg.caller_pd, reply));
         }
     }
 }

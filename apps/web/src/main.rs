@@ -95,7 +95,12 @@ const BUILT_IN: &[(&str, &str)] = &[
     ("about:chess-engine.js", include_str!("games/chess-engine.js")),
     ("about:three.cjs", include_str!("games/three.cjs")),
 ];
-fn built_in(url: &str) -> Option<&'static str> { BUILT_IN.iter().find(|(a, _)| *a == url).map(|(_, p)| *p) }
+/// The built-in page at `url`; a `#fragment` names a place in it, not another page
+/// (`about:meet#auto` is about:meet, with `location.hash` "#auto").
+fn built_in(url: &str) -> Option<&'static str> {
+    let page = url.split('#').next().unwrap_or(url);
+    BUILT_IN.iter().find(|(a, _)| *a == page).map(|(_, p)| *p)
+}
 /// The page a run without arguments opens: this program is also built as `solitaire`
 /// `chess`, `maze`, `chess3d` and `pinball`, which start on their game.
 fn first_page() -> &'static str {
@@ -736,6 +741,10 @@ struct Browser {
     page_uses_webkit: bool,
     /// HTTP/2 + HTTP/3/QUIC multiplexer, WebTransport & SSE hub.
     http_mux: http_mux::HttpMux,
+    /// Per-origin browser identity overrides (`LinuxCompat` default, `NativeSexos` on `sexos.org`/loopback).
+    identity_overrides: sex_web::IdentityOverrides,
+    /// HTTPS-only `Accept-CH` opt-in store for high-entropy `Sec-CH-UA*` Client Hints.
+    accept_ch: sex_web::AcceptChStore,
     /// Service Worker, PWA Manifest, WebAuthn, Autofill, FedCM & HTTP Auth hub.
     pwa_auth: alloc::rc::Rc<core::cell::RefCell<pwa_auth::PwaAuthHub>>,
     /// Per-tab OOPIF, PKU sandbox, idle suspender, and memory compactor.
@@ -1986,11 +1995,22 @@ impl Browser {
                 Event::Pointer(p) if matches!(p.kind, sex_pdx::app_pointer::Kind::Move) => false,
                 _ => true,
             };
-            if keep && self.backlog.len() < 64 { self.backlog.push(event); }
+            if keep { self.keep_for_later(event); }
             if stop { break; }
         }
         if stop { sex_pdx::serial_record!("[web.stop] script=1 kept={}", self.backlog.len()); }
         stop
+    }
+
+    /// Keeps an event for the main loop. The backlog is bounded, but a close request is
+    /// never dropped: with a call running, scripts can fill the backlog for seconds and the
+    /// Shell then forces the program out instead of letting it save and close.
+    fn keep_for_later(&mut self, event: Event) {
+        if self.backlog.len() < 64 || matches!(event, Event::Close) {
+            self.backlog.push(event);
+        } else {
+            sex_pdx::serial_record!("[web.backlog.full] dropped=1 kept={}", self.backlog.len());
+        }
     }
 
     fn stop_asked(&mut self) -> bool {
@@ -2016,7 +2036,7 @@ impl Browser {
                 Event::Pointer(p) if matches!(p.kind, sex_pdx::app_pointer::Kind::Move) => (false, false),
                 _ => (false, true),
             };
-            if keep && self.backlog.len() < 64 { self.backlog.push(event); }
+            if keep { self.keep_for_later(event); }
             if stop {
                 self.stop = true;
                 web_record!("[web.stop] kept={}", self.backlog.len());
@@ -2150,11 +2170,19 @@ impl Browser {
             p.preflight = true;
             let acrh = acrh_list.join(", ");
             let req_method = p.method.to_ascii_uppercase();
-            let mut sent: Vec<(&str, &str)> = Vec::new();
-            sent.push(("Sec-GPC", "1"));
-            if let Some(o) = cross { sent.push(("Origin", o)); }
-            sent.push(("Access-Control-Request-Method", &req_method));
-            if !acrh.is_empty() { sent.push(("Access-Control-Request-Headers", &acrh)); }
+            let is_private = self.jarbox == profile::Jarbox::Private;
+            let owned = build_browser_headers(
+                &[],
+                &self.identity_overrides,
+                (!is_private).then_some(&self.accept_ch),
+                from,
+                &p.url,
+                kind,
+                true,
+                cross,
+                Some((&req_method, &acrh)),
+            );
+            let sent: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let req = sex_fetch::Request { method: "OPTIONS", url: &p.url, headers: &sent, body: &[], trusted_origin: true, referrer: referrer.as_deref() };
             p.begun = sex_pdx::get_ticks();
             return self.http_mux.start(&mut self.window, &req, None, PREFLIGHT_MAX, false)
@@ -2164,9 +2192,19 @@ impl Browser {
         let first = cookie_ok(&self.shields, &self.top_url(kind), &target, kind);
         let send_cookie = match cross { None => first, Some(_) => p.credentials && first };
         let cookie = if send_cookie { self.jar.borrow().header(&target, wall()) } else { None };
-        let mut sent: Vec<(&str, &str)> = p.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).filter(|(k, _)| !sex_fetch::forbidden_header(k)).collect();
-        sent.push(("Sec-GPC", "1"));
-        if let Some(o) = cross { sent.push(("Origin", o)); }
+        let is_private = self.jarbox == profile::Jarbox::Private;
+        let owned = build_browser_headers(
+            &p.headers,
+            &self.identity_overrides,
+            (!is_private).then_some(&self.accept_ch),
+            from,
+            &p.url,
+            kind,
+            p.script.is_some(),
+            cross,
+            None,
+        );
+        let sent: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let req = sex_fetch::Request { method: &p.method, url: &p.url, headers: &sent, body: &p.body, trusted_origin: cross.is_some(), referrer: referrer.as_deref() };
         p.begun = sex_pdx::get_ticks();
         let prefer_mux = !patient || kind == sex_shields::Kind::Document;
@@ -2175,7 +2213,7 @@ impl Browser {
     }
 
     /// Starts `p`'s current hop. `patient` waits while every flow is someone else's.
-    fn send(&mut self, p: &mut Pending, patient: bool) -> Result<net::Exchange, &'static [u8]> {
+    fn send(&mut self, p: &mut Pending, _patient: bool) -> Result<net::Exchange, &'static [u8]> {
         if p.hops >= MAX_REDIRECTS { return Err(b"Too many redirects."); }
         let target = sex_fetch::Url::parse(&p.url).map_err(|_| net::message(net::Error::Address))?;
         if p.hops == 0 && p.kind.is_none() {
@@ -2199,31 +2237,47 @@ impl Browser {
         // The page's own address, or while a page loads the one it was opened from.
         let from = match &self.nav_from { Some(loading) => loading.as_deref(), None => Some(self.url.as_str()) };
         let referrer = from.and_then(|f| sex_fetch::referrer(f, &target));
+        let is_private = self.jarbox == profile::Jarbox::Private;
         if let Some(acrh_list) = cross.filter(|_| !p.preflight_done).and_then(|_| cors_preflight_headers(&p.method, &p.headers)) {
             p.preflight = true;
             let acrh = acrh_list.join(", ");
             let req_method = p.method.to_ascii_uppercase();
-            let mut sent: Vec<(&str, &str)> = Vec::new();
-            sent.push(("Sec-GPC", "1"));
-            if let Some(o) = cross { sent.push(("Origin", o)); }
-            sent.push(("Access-Control-Request-Method", &req_method));
-            if !acrh.is_empty() { sent.push(("Access-Control-Request-Headers", &acrh)); }
+            let owned = build_browser_headers(
+                &[],
+                &self.identity_overrides,
+                (!is_private).then_some(&self.accept_ch),
+                from,
+                &p.url,
+                kind,
+                true,
+                cross,
+                Some((&req_method, &acrh)),
+            );
+            let sent: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let req = sex_fetch::Request { method: "OPTIONS", url: &p.url, headers: &sent, body: &[], trusted_origin: true, referrer: referrer.as_deref() };
             p.begun = sex_pdx::get_ticks();
-            let started = if patient { net::Exchange::start_patiently(&mut self.window, &req, None, PREFLIGHT_MAX) } else { net::Exchange::start(&mut self.window, &req, None, PREFLIGHT_MAX) };
+            let started = net::Exchange::start_trusted_browser(&mut self.window, &req, None, PREFLIGHT_MAX);
             return started.map_err(|e| if e == net::Error::Busy { BUSY } else { net::message(e) });
         }
         p.preflight = false;
         let first = cookie_ok(&self.shields, &self.top_url(kind), &target, kind);
         let send_cookie = match cross { None => first, Some(_) => p.credentials && first };
         let cookie = if send_cookie { self.jar.borrow().header(&target, wall()) } else { None };
-        let mut sent: Vec<(&str, &str)> = p.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).filter(|(k, _)| !sex_fetch::forbidden_header(k)).collect();
-        // Global Privacy Control, as Brave sends it: don't sell or share my data.
-        sent.push(("Sec-GPC", "1"));
-        if let Some(o) = cross { sent.push(("Origin", o)); }
+        let owned = build_browser_headers(
+            &p.headers,
+            &self.identity_overrides,
+            (!is_private).then_some(&self.accept_ch),
+            from,
+            &p.url,
+            kind,
+            p.script.is_some(),
+            cross,
+            None,
+        );
+        let sent: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let req = sex_fetch::Request { method: &p.method, url: &p.url, headers: &sent, body: &p.body, trusted_origin: cross.is_some(), referrer: referrer.as_deref() };
         p.begun = sex_pdx::get_ticks();
-        let started = if patient { net::Exchange::start_patiently(&mut self.window, &req, cookie.as_deref(), p.max) } else { net::Exchange::start(&mut self.window, &req, cookie.as_deref(), p.max) };
+        let started = net::Exchange::start_trusted_browser(&mut self.window, &req, cookie.as_deref(), p.max);
         started.map_err(|e| if e == net::Error::Busy { BUSY } else { net::message(e) })
     }
 
@@ -2285,6 +2339,14 @@ impl Browser {
         }
         if let Some(alt) = r.head.get("alt-svc") {
             self.http_mux.observe_alt_svc(&p.url, alt);
+        }
+        if let Some(ch) = r.head.get("accept-ch") {
+            let _ = record_accept_ch_if_allowed(
+                self.jarbox == profile::Jarbox::Private,
+                &mut self.accept_ch,
+                &p.url,
+                ch,
+            );
         }
         if p.method == "GET" && (200..300).contains(&r.head.status) {
             self.pwa_auth.borrow_mut().sw_cache_response(&p.url, r.head.status, r.head.content_type(), &r.body);
@@ -5498,7 +5560,7 @@ fn run_browser(mut window: BrowserWindow) -> ! {
         tabs: Vec::new(), active: 0, forward: Vec::new(), profile: Default::default(), code_store: Default::default(), http_cache: Default::default(), prefetched: Vec::new(), prefetch_going: Vec::new(), suggestions: Vec::new(), chosen: None,
         find: None, find_at: 0, marks: Vec::new(), finding: false, laid_zoom: 100, layout_pacing: Default::default(), stop: false, stop_looked: 0, backlog: Vec::new(), in_tick: false, sockets: Vec::new(), downloads: Vec::new(), download_resumes: Vec::new(), download_failures: Vec::new(), download_events: Vec::new(), download_queue: sex_web::downloads::DownloadManager::new(), pending_download_confirm: None, confirmed_downloads: Vec::new(), download_status: None, web_fonts: Vec::new(),
         shields: shields::Shields::empty(), site_scripts: Default::default(), extensions: Default::default(), blocked: 0, next_kind: None, http_ok: Vec::new(), last_selftest_failed: None, context_menu: None, ruffle: None, menu_target: (None, None), show_bookmarks_bar: false, vertical: false, split: None, groups: Vec::new(), panel: false, keep_session: env!("CARGO_BIN_NAME") == "web", visiting: false, naming: None, session_saved: String::new(), capture: capture::Capture::empty(), media_tally: 0, rtc: rtc::Rtc::new(), rtc_camera_seq: 0, rtc_screen_seq: 0, recorders: Default::default(), recorder_codecs: recorder::codecs(), webaudio: webaudio::WebAudio::new(), agent: Default::default(), gpu_diag: gpu_info::GpuDiagnostics::new(), engine: selection.mode, webkit: None, jsc: None, page_uses_webkit: false,
-        http_mux: http_mux::HttpMux::new(), pwa_auth: alloc::rc::Rc::new(core::cell::RefCell::new(pwa_auth::PwaAuthHub::new())), tab_isolation: tabs::TabIsolation::new(), streamed_dom: None, auth_prompt: None, watch_ui_force: given.split_ascii_whitespace().any(|a| a == "--watch-ui"), autofill: autofill::AutofillManager::new(), http_interstitial_url: None, ext_navigate: None, a11y_tree: None, a11y_walker: None, a11y_focus_dom: None, a11y_live_hint: None, a11y_dirty: false };
+        http_mux: http_mux::HttpMux::new(), identity_overrides: sex_web::IdentityOverrides::default_seed(), accept_ch: sex_web::AcceptChStore::default(), pwa_auth: alloc::rc::Rc::new(core::cell::RefCell::new(pwa_auth::PwaAuthHub::new())), tab_isolation: tabs::TabIsolation::new(), streamed_dom: None, auth_prompt: None, watch_ui_force: given.split_ascii_whitespace().any(|a| a == "--watch-ui"), autofill: autofill::AutofillManager::new(), http_interstitial_url: None, ext_navigate: None, a11y_tree: None, a11y_walker: None, a11y_focus_dom: None, a11y_live_hint: None, a11y_dirty: false };
     b.profile = profile::Profile::load(&mut b.window, wall());
     b.vertical = profile::vertical_tabs(&mut b.window);
     b.view = b.page_view();
@@ -5515,6 +5577,7 @@ fn run_browser(mut window: BrowserWindow) -> ! {
     b.extensions = extensions::Extensions::load(&mut b.window);
     let flag = |f: &str| given.split_ascii_whitespace().any(|a| a == f);
     b.capture = capture::Capture::new(&mut b.window, flag("--fake-media"), flag("--fake-screen"), b.jarbox == profile::Jarbox::Private);
+    b.capture.auto_grant = flag("--grant-media");
     b.capture.mic_tap = Some(b.webaudio.hub.clone());
     let first_tab = tabs::Tab::blank(&b);
     b.tabs.push(first_tab);
@@ -5573,7 +5636,15 @@ fn run_browser(mut window: BrowserWindow) -> ! {
     // after each key so the next key is taken at once, not behind page work
     // (for at most a second in a row, so the page is never starved).
     let (mut bar_until, mut bar_since) = (0u64, 0u64);
+    let mut loop_top = sex_pdx::get_ticks();
     loop {
+        // A turn of this loop that takes over a second means window events (Close too)
+        // waited that long: say how long and how much was waiting.
+        let top = sex_pdx::get_ticks();
+        if top.saturating_sub(loop_top) > 1000 {
+            sex_pdx::serial_record!("[web.slow.loop] ms={} backlog={}", top - loop_top, b.backlog.len());
+        }
+        loop_top = top;
         b.stop = false;
         SCRIPT_STOP.store(false, core::sync::atomic::Ordering::Relaxed);
         b.settle();
@@ -5604,7 +5675,7 @@ fn run_browser(mut window: BrowserWindow) -> ! {
         } };
         let began = sex_pdx::get_ticks();
         match event {
-            Event::Close => b.quit(),
+            Event::Close => { sex_pdx::serial_record!("[web.close.event] tick={}", sex_pdx::get_ticks()); b.quit() }
             Event::Key(key) => b.key(key),
             Event::Resize { .. } => {
                 b.sync_fullscreen();
@@ -5690,4 +5761,307 @@ enum WebMenuAct {
     NewTab(String),
     PrivateTab(String),
     Copy(String),
+}
+
+fn fetch_dest_and_mode(
+    kind: sex_shields::Kind,
+    is_script: bool,
+    cross_origin: Option<&str>,
+    is_preflight: bool,
+) -> (sex_web::FetchDest, sex_web::FetchMode, bool) {
+    if is_preflight {
+        return (sex_web::FetchDest::Empty, sex_web::FetchMode::Cors, false);
+    }
+    let dest = match kind {
+        sex_shields::Kind::Document => sex_web::FetchDest::Document,
+        sex_shields::Kind::Subdocument => sex_web::FetchDest::Iframe,
+        sex_shields::Kind::Script => sex_web::FetchDest::Script,
+        sex_shields::Kind::Stylesheet => sex_web::FetchDest::Style,
+        sex_shields::Kind::Image => sex_web::FetchDest::Image,
+        sex_shields::Kind::Font => sex_web::FetchDest::Font,
+        sex_shields::Kind::Media => sex_web::FetchDest::Media,
+        _ => sex_web::FetchDest::Empty,
+    };
+    let mode = match kind {
+        sex_shields::Kind::Document | sex_shields::Kind::Subdocument => sex_web::FetchMode::Navigate,
+        _ if is_script => {
+            if cross_origin.is_some() {
+                sex_web::FetchMode::Cors
+            } else {
+                sex_web::FetchMode::SameOrigin
+            }
+        }
+        _ => sex_web::FetchMode::NoCors,
+    };
+    let user_activated = kind == sex_shields::Kind::Document;
+    (dest, mode, user_activated)
+}
+
+/// Records an `Accept-CH` response header only in non-private browsing sessions so
+/// private tabs can never leak or persist Client Hint opt-ins across the normal profile.
+fn record_accept_ch_if_allowed(
+    is_private: bool,
+    accept_ch: &mut sex_web::AcceptChStore,
+    url: &str,
+    header_value: &str,
+) -> bool {
+    if is_private {
+        return false;
+    }
+    let Some(origin) = sex_web::Origin::parse(url) else {
+        return false;
+    };
+    accept_ch.record_accept_ch(&origin, header_value)
+}
+
+/// Builds coherent browser identity + Fetch Metadata + Client Hints headers for
+/// Kaleidoscope HTTP/1.1, HTTP/2, and HTTP/3 requests, while stripping all
+/// forbidden headers from caller/script `p_headers` and preserving safe caller
+/// headers without duplicating `User-Agent`, `Accept`, or `Accept-Language`.
+///
+/// Passing `accept_ch = None` (Private browsing) isolates the request from the
+/// normal `Accept-CH` store and enforces [`sex_web::client_hints_shields::ShieldLevel::Strict`].
+#[allow(clippy::too_many_arguments)]
+fn build_browser_headers(
+    p_headers: &[(String, String)],
+    identity_overrides: &sex_web::IdentityOverrides,
+    accept_ch: Option<&sex_web::AcceptChStore>,
+    from_url: Option<&str>,
+    target_url: &str,
+    kind: sex_shields::Kind,
+    is_script: bool,
+    cross_origin: Option<&str>,
+    preflight: Option<(&str, &str)>,
+) -> Vec<(String, String)> {
+    let caller_safe: Vec<(String, String)> = if preflight.is_some() {
+        Vec::new()
+    } else {
+        p_headers
+            .iter()
+            .filter(|(k, _)| !sex_fetch::forbidden_header(k))
+            .cloned()
+            .collect()
+    };
+    let caller_has = |name: &str| caller_safe.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+
+    let (dest, mode, user_activated) =
+        fetch_dest_and_mode(kind, is_script, cross_origin, preflight.is_some());
+    let req_origin = sex_web::Origin::parse(target_url);
+    let doc_origin = from_url.and_then(sex_web::Origin::parse);
+    let profile = req_origin.as_ref().map_or(sex_web::IdentityProfile::LinuxCompat, |o| {
+        sex_web::IdentityProfile::for_parsed_origin(
+            sex_web::IdentityProfile::LinuxCompat,
+            o,
+            identity_overrides,
+            sex_web::EngineKind::RustHtmlJs,
+        )
+    });
+
+    let empty_ch = sex_web::AcceptChStore::default();
+    let (ch_store, shield_level) = match accept_ch {
+        Some(store) => (store, sex_web::client_hints_shields::ShieldLevel::Standard),
+        None => (&empty_ch, sex_web::client_hints_shields::ShieldLevel::Strict),
+    };
+
+    let identity_headers = match req_origin.as_ref() {
+        Some(req_o) => profile.request_headers(
+            doc_origin.as_ref(),
+            req_o,
+            dest,
+            mode,
+            user_activated,
+            "en-US",
+            true,
+            ch_store,
+            None,
+            shield_level,
+        ),
+        None => alloc::vec![
+            (String::from("User-Agent"), String::from(profile.user_agent())),
+            (String::from("Accept"), String::from(profile.accept_for_dest(dest))),
+            (String::from("Accept-Language"), profile.accept_language("en-US")),
+            (String::from("Sec-GPC"), String::from("1")),
+        ],
+    };
+
+    let mut out = Vec::with_capacity(identity_headers.len() + caller_safe.len() + 3);
+    for (k, v) in identity_headers {
+        if !sex_fetch::forbidden_header(&k) && caller_has(&k) {
+            continue;
+        }
+        out.push((k, v));
+    }
+    out.extend(caller_safe);
+    if let Some(o) = cross_origin {
+        out.push((String::from("Origin"), String::from(o)));
+    }
+    if let Some((req_method, acrh)) = preflight {
+        out.push((String::from("Access-Control-Request-Method"), String::from(req_method)));
+        if !acrh.is_empty() {
+            out.push((String::from("Access-Control-Request-Headers"), String::from(acrh)));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod browser_identity_header_tests {
+    use super::*;
+
+    #[test]
+    fn document_navigation_attaches_linux_compat_identity_and_fetch_metadata() {
+        let overrides = sex_web::IdentityOverrides::default_seed();
+        let ch = sex_web::AcceptChStore::default();
+        let hdrs = build_browser_headers(
+            &[],
+            &overrides,
+            Some(&ch),
+            None,
+            "https://example.com/",
+            sex_shields::Kind::Document,
+            false,
+            None,
+            None,
+        );
+        let get = |name: &str| -> Vec<&str> {
+            hdrs.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(get("User-Agent"), alloc::vec![sex_web::CHROME_USER_AGENT]);
+        assert!(get("Accept")[0].starts_with("text/html,"));
+        assert_eq!(get("Accept-Language"), alloc::vec!["en-US,en;q=0.9"]);
+        assert_eq!(get("Sec-CH-UA").len(), 1);
+        assert_eq!(get("Sec-CH-UA-Mobile"), alloc::vec!["?0"]);
+        assert_eq!(get("Sec-CH-UA-Platform"), alloc::vec!["\"Linux\""]);
+        assert_eq!(get("Sec-Fetch-Site"), alloc::vec!["none"]);
+        assert_eq!(get("Sec-Fetch-Mode"), alloc::vec!["navigate"]);
+        assert_eq!(get("Sec-Fetch-Dest"), alloc::vec!["document"]);
+        assert_eq!(get("Sec-Fetch-User"), alloc::vec!["?1"]);
+        assert_eq!(get("Sec-GPC"), alloc::vec!["1"]);
+    }
+
+    #[test]
+    fn script_fetch_preserves_custom_accept_strips_spoofed_sec_and_respects_native_sexos() {
+        let overrides = sex_web::IdentityOverrides::default_seed();
+        let ch = sex_web::AcceptChStore::default();
+        let script_hdrs = alloc::vec![
+            (String::from("Accept"), String::from("application/json")),
+            (String::from("X-Custom"), String::from("ok")),
+            (String::from("Sec-Fetch-Site"), String::from("same-origin")),
+            (String::from("Sec-CH-UA"), String::from("spoof")),
+            (String::from("Host"), String::from("evil.example")),
+            (String::from("Origin"), String::from("https://spoof.example")),
+        ];
+        let hdrs = build_browser_headers(
+            &script_hdrs,
+            &overrides,
+            Some(&ch),
+            Some("https://app.example.com/"),
+            "https://api.other.test/v1",
+            sex_shields::Kind::Xhr,
+            true,
+            Some("https://app.example.com"),
+            None,
+        );
+        let get = |name: &str| -> Vec<&str> {
+            hdrs.iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(get("Accept"), alloc::vec!["application/json"]);
+        assert_eq!(get("X-Custom"), alloc::vec!["ok"]);
+        assert_eq!(get("Sec-Fetch-Site"), alloc::vec!["cross-site"]);
+        assert_eq!(get("Sec-Fetch-Mode"), alloc::vec!["cors"]);
+        assert_eq!(get("Sec-Fetch-Dest"), alloc::vec!["empty"]);
+        assert_eq!(get("Origin"), alloc::vec!["https://app.example.com"]);
+        assert!(get("Host").is_empty());
+        assert!(!get("Sec-CH-UA")[0].contains("spoof"));
+
+        // sexos.org keeps honest NativeSexos without Chromium Client Hints.
+        let native = build_browser_headers(
+            &[],
+            &overrides,
+            Some(&ch),
+            None,
+            "https://sexos.org/",
+            sex_shields::Kind::Document,
+            false,
+            None,
+            None,
+        );
+        assert!(native
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("User-Agent") && v == sex_web::NATIVE_SEXOS_USER_AGENT));
+        assert!(!native
+            .iter()
+            .any(|(k, _)| k.to_ascii_lowercase().starts_with("sec-ch-ua")));
+    }
+
+    #[test]
+    fn private_mode_never_reads_or_mutates_normal_accept_ch_store() {
+        let overrides = sex_web::IdentityOverrides::default_seed();
+        let mut normal_ch = sex_web::AcceptChStore::default();
+
+        // 1. Normal tab records high-entropy Accept-CH for tracker.example.
+        assert!(record_accept_ch_if_allowed(
+            false,
+            &mut normal_ch,
+            "https://tracker.example/page",
+            "Sec-CH-UA-Arch, Sec-CH-UA-Full-Version-List"
+        ));
+        // Normal tab sends those opted-in high-entropy hints.
+        let normal_hdrs = build_browser_headers(
+            &[],
+            &overrides,
+            Some(&normal_ch),
+            Some("https://tracker.example/page"),
+            "https://tracker.example/next",
+            sex_shields::Kind::Document,
+            false,
+            None,
+            None,
+        );
+        assert!(normal_hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Sec-CH-UA-Arch")));
+        assert!(normal_hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Sec-CH-UA-Full-Version-List")));
+
+        // 2. Private tab must NEVER read normal_ch high-entropy hints (no supercookie leak).
+        let private_hdrs = build_browser_headers(
+            &[],
+            &overrides,
+            None,
+            Some("https://tracker.example/page"),
+            "https://tracker.example/next",
+            sex_shields::Kind::Document,
+            false,
+            None,
+            None,
+        );
+        assert!(!private_hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Sec-CH-UA-Arch")));
+        assert!(!private_hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Sec-CH-UA-Full-Version-List")));
+        // Low-entropy Client Hints still work normally.
+        assert!(private_hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("Sec-CH-UA-Platform")));
+
+        // 3. Private tab must NEVER mutate normal_ch when receiving Accept-CH.
+        assert!(!record_accept_ch_if_allowed(
+            true,
+            &mut normal_ch,
+            "https://private-only.example/",
+            "Sec-CH-UA-Arch, Sec-CH-UA-Bitness"
+        ));
+        let private_origin = sex_web::Origin::parse("https://private-only.example/").unwrap();
+        assert!(normal_ch.opted_in_hints(&private_origin).is_empty());
+    }
 }

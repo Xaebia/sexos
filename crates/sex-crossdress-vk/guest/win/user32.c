@@ -199,6 +199,7 @@ BOOL WINAPI GetWindowRect(HWND h, LPRECT r)
 {
     struct window *w = find(h);
     if (!w || !r) { SetLastError(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (top_level((DWORD)w->style, w->parent, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top)) follow_display();
     *r = w->rect;
     return 1;
 }
@@ -207,6 +208,7 @@ BOOL WINAPI GetClientRect(HWND h, LPRECT r)
 {
     struct window *w = find(h);
     if (!w || !r) { SetLastError(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (top_level((DWORD)w->style, w->parent, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top)) follow_display();
     r->left = r->top = 0; r->right = w->rect.right - w->rect.left; r->bottom = w->rect.bottom - w->rect.top;
     return 1;
 }

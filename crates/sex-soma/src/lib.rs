@@ -21,10 +21,15 @@ extern crate alloc;
 
 pub mod arena;
 pub mod blake3;
+pub mod capsule;
 pub mod contract;
 pub mod ed25519;
+pub mod egm_port;
 pub mod error;
 pub mod jcs;
+pub mod odp_kv_pager;
+pub mod policy;
+pub mod strata_pager;
 pub mod toml;
 
 pub use arena::{
@@ -37,6 +42,10 @@ pub use blake3::{
     format_blake3, hash_bytes, hash_raw, parse_blake3, tree_hash_entries, Blake3Hasher,
     TreeFileEntry,
 };
+pub use capsule::{
+    evaluate_quorum_stage, PromotionStage, ReplayWitness, TensionTicket, TraceProof,
+    VerifiedKnowledgeCapsule, CAPSULE_SCHEMA, TENSION_TICKET_SCHEMA, WITNESS_SCHEMA,
+};
 pub use contract::{
     content_digest_raw, content_hash, evaluate_gate, kind_of, parse_and_validate_json,
     parse_and_validate_toml, sign_document_value, validate_value, verify_craft_bundle,
@@ -46,6 +55,23 @@ pub use contract::{
     SCHEMA_EVAL_REPORT, SCHEMA_MANIFEST, SCHEMA_RECEIPT,
 };
 pub use ed25519::{build_signing_preimage, format_public_key, format_signature_hex};
+pub use egm_port::{EgmError, EgmPort, EgmTensor, ModalityId, RelativityCoords};
 pub use error::SomaError;
 pub use jcs::{canonical_json, canonical_json_string, parse_json, JsonObject, JsonValue};
+pub use odp_kv_pager::{
+    plan_integrated_odp_pass, ChunkAlignment, CoalesceReport, CoalescedNvmeBurst, EvictionPolicy,
+    IntegratedOdpPlan, KvChunkEntry, KvTier, LayerKvRequest, LayerScheduleStep, LayerWorkload,
+    NvmeChunkAddr, OdpPipelinePlan, OdpPipelinePlanner, PagerError, PagerStats, PinPairSlot,
+    PrecisionMode, PrefixHash, PrefixLookupResult, SparseKvPageTable, ATTENTION_SCORE_ONE_Q16,
+    DEFAULT_MAX_COALESCE_BYTES, NVME_CHUNK_4KIB, NVME_CHUNK_64KIB,
+};
+pub use policy::{
+    ApprovalTier, CapsuleMetadata, CuriosityTicket, MutationScope, PolicyDecision, PolicyGate,
+    SimVerdict, SourceTier, VerifierKind,
+};
+pub use strata_pager::{
+    align_down_4k, align_up_4k, plan_coalesced_reads, schedule_expert_centric_prefill,
+    AdmitResult, CoalescedRead, ExpertBlockRequest, ExpertKey, ExpertPrefillGroup, KvBudgetHint,
+    TinyLfuExpertCache, TokenExpertRoute, TokenWeight, DEFAULT_MAX_GAP_BYTES, PAGE_BYTES,
+};
 pub use toml::parse_toml;

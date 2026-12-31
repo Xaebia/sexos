@@ -104,7 +104,7 @@ class Registry:
             for t in types.findall("type"):
                 if not api_ok(t):
                     continue
-                name = t.get("name") or (t.findtext("name"))
+                name = t.get("name") or t.findtext("name") or t.findtext("proto/name")
                 if not name:
                     continue
                 if t.get("alias"):

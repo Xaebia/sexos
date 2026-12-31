@@ -16,7 +16,8 @@ use collar::{
     OP_COLLAR_SESSION_LOCK, OP_COLLAR_SESSION_UNLOCK, SILK_SHELL_PD,
 };
 use sex_collar::Right;
-use sex_pdx::{pdx_listen_raw, pdx_reply, serial_record, sys_yield};
+use sex_pdx::ipc_recv::pdx_reply_recv;
+use sex_pdx::{pdx_listen_raw, serial_record, sys_yield};
 
 const HEAP_BYTES: usize = 64 * 1024;
 #[repr(align(4096))]
@@ -57,8 +58,17 @@ pub extern "C" fn _start() -> ! {
         agent_posture.active_sessions
     );
 
+    // Coalesce each reply with the next blocking receive on slot 0 (syscall 103:
+    // 4 -> 2 Ring-0 crossings per IPC in steady state).
+    let mut pending: Option<(u32, u64)> = None;
     loop {
-        let msg = pdx_listen_raw(0);
+        let msg = match pending.take() {
+            Some((pd, val)) => match pdx_reply_recv(pd, val) {
+                Ok(Some(msg)) => msg,
+                Ok(None) | Err(()) => pdx_listen_raw(0),
+            },
+            None => pdx_listen_raw(0),
+        };
         let now = sex_pdx::get_ticks() / 1000;
 
         if msg.type_id == sex_pdx::app_lifecycle::OP_APP_EXIT {
@@ -271,12 +281,12 @@ pub extern "C" fn _start() -> ! {
                             match agent_guard.session(msg.arg1) {
                                 Some(s) if s.agent_pd == msg.caller_pd => msg.arg1,
                                 _ => {
-                                    let _ = pdx_reply(
+                                    pending = Some((
                                         msg.caller_pd,
                                         encode_reply(ReplyStatus::Denied {
                                             reason: DenyReason::NotFound,
                                         }),
-                                    );
+                                    ));
                                     continue;
                                 }
                             }
@@ -308,12 +318,12 @@ pub extern "C" fn _start() -> ! {
                             match agent_guard.session(msg.arg1) {
                                 Some(s) if s.agent_pd == msg.caller_pd => msg.arg1,
                                 _ => {
-                                    let _ = pdx_reply(
+                                    pending = Some((
                                         msg.caller_pd,
                                         encode_reply(ReplyStatus::Denied {
                                             reason: DenyReason::NotFound,
                                         }),
-                                    );
+                                    ));
                                     continue;
                                 }
                             }
@@ -397,7 +407,7 @@ pub extern "C" fn _start() -> ! {
             _ => continue,
         };
 
-        let _ = pdx_reply(msg.caller_pd, reply);
+        pending = Some((msg.caller_pd, reply));
     }
 }
 

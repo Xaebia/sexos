@@ -1,0 +1,32 @@
+# Megawave 6 Lane P3 (#1557): unattended x17 boot check.
+# Exercises only boot-time and unattended steps that pass without a paired Bluetooth
+# headset. For interactive A2DP soak, HFP mSBC/CVSD voice, and route-switch checks,
+# run: scripts/x17/run_checks.py --check scripts/x17/checks/pr-1582-interactive.toml
+name = "pr-1582"
+about = "Unattended P3 check: Cufflinks audio route region, Moan 64f startup, clean crashes"
+proof = "P3"
+
+[[step]]
+send = "hw cufflinks.audio.route"
+wait = 6
+expect = ['ok=1 slot=1006']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "run moan"
+wait = 10
+forbid = ['moan\.fatal', '(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+sleep = 8
+
+[[step]]
+send = "hw moan.low_latency"
+wait = 6
+expect = ['\[moan\.low_latency\] mode=64f frames=64 budget_ms=1']
+forbid = ['moan\.fatal', '(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexbell', 'cufflinks', 'moan']

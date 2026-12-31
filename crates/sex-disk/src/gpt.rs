@@ -93,9 +93,34 @@ impl Header {
         let mut guid = [0u8; 16]; guid.copy_from_slice(&sector[56..72]);
         let h = Header { my_lba: u64_at(24), alternate_lba: u64_at(32), first_usable: u64_at(40), last_usable: u64_at(48),
             disk_guid: Guid(guid), entries_lba: u64_at(72), entry_count: u32_at(80), entry_size: u32_at(84), entries_crc: u32_at(88) };
-        if h.entry_size < 128 || h.entry_size % 8 != 0 || h.entry_size > 1024 || h.entry_count == 0 || h.entry_count > MAX_ENTRIES
+        if !matches!(h.entry_size, 128 | 256 | 512 | 1024) || h.entry_count == 0 || h.entry_count > MAX_ENTRIES
             || h.first_usable > h.last_usable { return Err(Error::Corrupt); }
         Ok(h)
+    }
+    /// Checks that this header, its entry array, and its usable LBA range fit inside a
+    /// device of `total_sectors` without overlapping the MBR, primary/backup headers, or
+    /// each other.
+    pub fn check_geometry(&self, total_sectors: u64, expected_lba: u64) -> Result<(), Error> {
+        if total_sectors < 6 { return Err(Error::Corrupt); }
+        if !matches!(self.entry_size, 128 | 256 | 512 | 1024)
+            || self.entry_count == 0
+            || self.entry_count > MAX_ENTRIES
+        {
+            return Err(Error::Corrupt);
+        }
+        let last_lba = total_sectors - 1;
+        if self.my_lba != expected_lba { return Err(Error::Corrupt); }
+        if self.first_usable < 2 || self.last_usable >= last_lba || self.first_usable > self.last_usable {
+            return Err(Error::Corrupt);
+        }
+        let entry_secs = self.entry_sectors();
+        if entry_secs == 0 { return Err(Error::Corrupt); }
+        let entries_end = self.entries_lba.checked_add(entry_secs).ok_or(Error::Corrupt)?;
+        if self.entries_lba < 2 || entries_end > last_lba { return Err(Error::Corrupt); }
+        if entries_end > self.first_usable && self.entries_lba <= self.last_usable {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
     }
     pub fn entry_sectors(&self) -> u64 { (self.entry_count as u64 * self.entry_size as u64).div_ceil(SECTOR as u64) }
     pub fn encode(&self) -> [u8; SECTOR] {
@@ -122,14 +147,25 @@ impl Header {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry { pub raw: Vec<u8> }
 impl Entry {
-    pub fn type_guid(&self) -> Guid { Guid(self.raw[0..16].try_into().unwrap()) }
-    pub fn part_guid(&self) -> Guid { Guid(self.raw[16..32].try_into().unwrap()) }
-    pub fn first(&self) -> u64 { u64::from_le_bytes(self.raw[32..40].try_into().unwrap()) }
-    pub fn last(&self) -> u64 { u64::from_le_bytes(self.raw[40..48].try_into().unwrap()) }
-    pub fn sectors(&self) -> u64 { self.last() - self.first() + 1 }
+    pub fn type_guid(&self) -> Guid {
+        self.raw.get(0..16).and_then(|s| s.try_into().ok()).map_or(Guid::ZERO, Guid)
+    }
+    pub fn part_guid(&self) -> Guid {
+        self.raw.get(16..32).and_then(|s| s.try_into().ok()).map_or(Guid::ZERO, Guid)
+    }
+    pub fn first(&self) -> u64 {
+        self.raw.get(32..40).and_then(|s| s.try_into().ok()).map_or(0, u64::from_le_bytes)
+    }
+    pub fn last(&self) -> u64 {
+        self.raw.get(40..48).and_then(|s| s.try_into().ok()).map_or(0, u64::from_le_bytes)
+    }
+    pub fn sectors(&self) -> u64 {
+        if self.raw.len() < 128 { return 0; }
+        self.last().checked_sub(self.first()).and_then(|d| d.checked_add(1)).unwrap_or(0)
+    }
     pub fn is_used(&self) -> bool { !self.type_guid().is_zero() }
     pub fn new(size: usize, type_guid: Guid, part_guid: Guid, first: u64, last: u64, name: &str) -> Self {
-        let mut raw = vec![0u8; size];
+        let mut raw = vec![0u8; size.max(128)];
         raw[0..16].copy_from_slice(&type_guid.0);
         raw[16..32].copy_from_slice(&part_guid.0);
         raw[32..40].copy_from_slice(&first.to_le_bytes());
@@ -139,6 +175,7 @@ impl Entry {
     }
     /// The UTF-16 name, as ASCII with `?` for anything else.
     pub fn name_ascii(&self, out: &mut [u8; 36]) -> usize {
+        if self.raw.len() < 128 { return 0; }
         let mut n = 0;
         for i in 0..36 {
             let u = u16::from_le_bytes([self.raw[56 + 2 * i], self.raw[57 + 2 * i]]);
@@ -163,9 +200,11 @@ pub struct Extent { pub first: u64, pub sectors: u64 }
 fn read_entries<D: BlockDev + ?Sized>(dev: &mut D, h: &Header) -> Result<Vec<Entry>, Error> {
     let n = h.entry_sectors();
     if h.entries_lba.checked_add(n).is_none_or(|end| end > dev.sectors()) { return Err(Error::Corrupt); }
-    let mut bytes = vec![0u8; n as usize * SECTOR];
+    let bytes_len = usize::try_from(n).ok().and_then(|s| s.checked_mul(SECTOR)).ok_or(Error::Corrupt)?;
+    let used = (h.entry_count as usize).checked_mul(h.entry_size as usize).ok_or(Error::Corrupt)?;
+    if used > bytes_len { return Err(Error::Corrupt); }
+    let mut bytes = vec![0u8; bytes_len];
     dev.read(h.entries_lba, &mut bytes)?;
-    let used = h.entry_count as usize * h.entry_size as usize;
     if crc32(&bytes[..used]) != h.entries_crc { return Err(Error::Corrupt); }
     Ok(bytes[..used].chunks(h.entry_size as usize).map(|c| Entry { raw: c.to_vec() }).collect())
 }
@@ -174,7 +213,7 @@ fn read_at<D: BlockDev + ?Sized>(dev: &mut D, lba: u64) -> Result<Gpt, Error> {
     let mut s = [0u8; SECTOR];
     dev.read(lba, &mut s)?;
     let header = Header::parse(&s)?;
-    if header.my_lba != lba || header.last_usable >= dev.sectors() { return Err(Error::Corrupt); }
+    header.check_geometry(dev.sectors(), lba)?;
     let entries = read_entries(dev, &header)?;
     Ok(Gpt { header, entries, from_backup: false })
 }
@@ -182,11 +221,13 @@ fn read_at<D: BlockDev + ?Sized>(dev: &mut D, lba: u64) -> Result<Gpt, Error> {
 impl Gpt {
     /// The primary table, or the backup at the last sector when the primary is damaged.
     pub fn read<D: BlockDev + ?Sized>(dev: &mut D) -> Result<Self, Error> {
+        let total = dev.sectors();
+        if total < 6 { return Err(Error::Corrupt); }
         match read_at(dev, 1) {
             Ok(g) => Ok(g),
             Err(Error::Io) => Err(Error::Io),
             Err(_) => {
-                let mut g = read_at(dev, dev.sectors() - 1)?;
+                let mut g = read_at(dev, total - 1)?;
                 g.from_backup = true;
                 Ok(g)
             }
@@ -206,9 +247,12 @@ impl Gpt {
 
     /// Every partition's range is inside the usable area and no two overlap.
     pub fn check(&self) -> Result<(), Error> {
+        if self.header.first_usable > self.header.last_usable { return Err(Error::Corrupt); }
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for (_, e) in self.used() {
-            if e.first() > e.last() || e.first() < self.header.first_usable || e.last() > self.header.last_usable { return Err(Error::Corrupt); }
+            if e.raw.len() < 128 || e.first() > e.last() || e.first() < self.header.first_usable || e.last() > self.header.last_usable {
+                return Err(Error::Corrupt);
+            }
             spans.push((e.first(), e.last()));
         }
         spans.sort_unstable();
@@ -219,20 +263,41 @@ impl Gpt {
     /// Unpartitioned space inside the usable area, each run starting on `align` sectors and
     /// cut to whole multiples of it, largest first.
     pub fn free(&self, align: u64) -> Vec<Extent> {
-        let mut spans: Vec<(u64, u64)> = self.used().map(|(_, e)| (e.first(), e.last())).collect();
+        if align == 0 || self.header.first_usable > self.header.last_usable {
+            return Vec::new();
+        }
+        let mut spans: Vec<(u64, u64)> = self
+            .used()
+            .filter_map(|(_, e)| {
+                let (a, b) = (e.first(), e.last());
+                (a <= b).then_some((a, b))
+            })
+            .collect();
         spans.sort_unstable();
         let mut out = Vec::new();
         let mut cursor = self.header.first_usable;
-        let end = self.header.last_usable + 1;
-        let mut push = |from: u64, to: u64| {
-            let first = from.next_multiple_of(align);
-            if to > first { let sectors = (to - first) / align * align; if sectors > 0 { out.push(Extent { first, sectors }); } }
+        let last_usable = self.header.last_usable;
+        let mut push = |from: u64, to_incl: u64| {
+            let Some(first) = from.checked_next_multiple_of(align) else { return };
+            if first <= to_incl {
+                let sectors = match (to_incl - first).checked_add(1) {
+                    Some(avail) => (avail / align) * align,
+                    None => (u64::MAX / align) * align,
+                };
+                if sectors > 0 { out.push(Extent { first, sectors }); }
+            }
         };
         for (a, b) in spans {
-            if a > cursor { push(cursor, a); }
+            if a > last_usable { break; }
+            if a > cursor { push(cursor, a - 1); }
+            if b >= last_usable {
+                // Usable range is completely covered through `last_usable`.
+                out.sort_by(|x, y| y.sectors.cmp(&x.sectors).then(x.first.cmp(&y.first)));
+                return out;
+            }
             cursor = cursor.max(b + 1);
         }
-        if end > cursor { push(cursor, end); }
+        if cursor <= last_usable { push(cursor, last_usable); }
         out.sort_by(|x, y| y.sectors.cmp(&x.sectors).then(x.first.cmp(&y.first)));
         out
     }
@@ -298,14 +363,30 @@ impl Gpt {
     /// backup goes first so that a failure in between leaves one valid table.
     pub fn write<D: BlockDev + ?Sized>(&mut self, dev: &mut D) -> Result<(), Error> {
         self.check()?;
+        if !matches!(self.header.entry_size, 128 | 256 | 512 | 1024)
+            || self.header.entry_count == 0
+            || self.header.entry_count > MAX_ENTRIES
+            || self.entries.len() != self.header.entry_count as usize
+            || self.entries.iter().any(|e| e.raw.len() != self.header.entry_size as usize)
+        {
+            return Err(Error::Corrupt);
+        }
         let total = dev.sectors();
         let n = self.header.entry_sectors();
-        let last_lba = total - 1;
-        let backup_entries = last_lba - n;
+        let last_lba = total.checked_sub(1).ok_or(Error::Corrupt)?;
+        let backup_entries = last_lba.checked_sub(n).ok_or(Error::Corrupt)?;
         let primary_entries = if self.from_backup { 2 } else { self.header.entries_lba };
-        if backup_entries <= self.header.last_usable || primary_entries + n > self.header.first_usable { return Err(Error::Corrupt); }
+        if primary_entries < 2
+            || backup_entries <= self.header.last_usable
+            || primary_entries.checked_add(n).is_none_or(|end| end > self.header.first_usable)
+        {
+            return Err(Error::Corrupt);
+        }
         let bytes = self.entry_bytes();
-        let used = self.header.entry_count as usize * self.header.entry_size as usize;
+        let used = (self.header.entry_count as usize)
+            .checked_mul(self.header.entry_size as usize)
+            .ok_or(Error::Corrupt)?;
+        if used > bytes.len() { return Err(Error::Corrupt); }
         let mut c = Crc32::new(); c.update(&bytes[..used]);
         self.header.entries_crc = c.finish();
         let backup = Header { my_lba: last_lba, alternate_lba: 1, entries_lba: backup_entries, ..self.header };
@@ -333,7 +414,7 @@ pub fn protective_mbr(mbr: &mut [u8; SECTOR], total: u64) {
     e[4] = 0xEE;
     e[5..8].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
     e[8..12].copy_from_slice(&1u32.to_le_bytes());
-    e[12..16].copy_from_slice(&((total - 1).min(0xFFFF_FFFF) as u32).to_le_bytes());
+    e[12..16].copy_from_slice(&(total.saturating_sub(1).min(0xFFFF_FFFF) as u32).to_le_bytes());
     mbr[510] = 0x55; mbr[511] = 0xAA;
 }
 
@@ -393,5 +474,149 @@ mod tests {
         let text = String::from_utf8_lossy(&p.stdout);
         assert!(text.contains("SexOS"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_hostile_tiny_devices_bad_geometry_and_overflows() {
+        // Tiny/empty devices must return Corrupt without underflow panic.
+        for secs in [0usize, 1, 2, 5] {
+            let mut d = MemDev(vec![0u8; secs * SECTOR]);
+            assert_eq!(Gpt::read(&mut d).unwrap_err(), Error::Corrupt);
+        }
+        // protective_mbr(total=0) must not underflow.
+        let mut mbr = [0u8; SECTOR];
+        protective_mbr(&mut mbr, 0);
+        assert_eq!(u32::from_le_bytes(mbr[446 + 12..446 + 16].try_into().unwrap()), 0);
+
+        // Non-power-of-2 entry_size (136) rejected per UEFI spec.
+        let mut h = Header {
+            my_lba: 1,
+            alternate_lba: 99,
+            first_usable: 34,
+            last_usable: 66,
+            disk_guid: Guid::random([1; 16]),
+            entries_lba: 2,
+            entry_count: 128,
+            entry_size: 136,
+            entries_crc: 0,
+        };
+        assert_eq!(Header::parse(&h.encode()).unwrap_err(), Error::Corrupt);
+
+        // Geometry overlapping MBR (first_usable < 2), backup header (last_usable >= total-1),
+        // or entry array overlapping usable area must all be rejected.
+        h.entry_size = 128;
+        assert!(h.check_geometry(100, 1).is_ok());
+        assert_eq!(Header { first_usable: 0, ..h }.check_geometry(100, 1), Err(Error::Corrupt));
+        assert_eq!(Header { first_usable: 1, ..h }.check_geometry(100, 1), Err(Error::Corrupt));
+        assert_eq!(Header { last_usable: 99, ..h }.check_geometry(100, 1), Err(Error::Corrupt));
+        assert_eq!(Header { first_usable: 10, ..h }.check_geometry(100, 1), Err(Error::Corrupt));
+        assert_eq!(Header { entries_lba: 1, ..h }.check_geometry(100, 1), Err(Error::Corrupt));
+
+        // Entry accessors and sectors() never panic on inverted, max-range, or short raw entries.
+        let inv = Entry::new(128, TYPE_ESP, Guid::random([2; 16]), 500, 100, "inv");
+        assert_eq!(inv.sectors(), 0);
+        let full = Entry::new(128, TYPE_ESP, Guid::random([3; 16]), 0, u64::MAX, "full");
+        assert_eq!(full.sectors(), 0);
+        let tiny = Entry::new(0, TYPE_ESP, Guid::random([4; 16]), 34, 40, "tiny");
+        assert_eq!(tiny.raw.len(), 128);
+        let empty_raw = Entry { raw: Vec::new() };
+        assert_eq!(empty_raw.type_guid(), Guid::ZERO);
+        assert_eq!(empty_raw.sectors(), 0);
+        let mut name_buf = [0u8; 36];
+        assert_eq!(empty_raw.name_ascii(&mut name_buf), 0);
+
+        // Gpt::free(0) and u64::MAX usable boundaries must never panic.
+        let mut g = Gpt::new_empty(4096, Guid::random([5; 16])).unwrap();
+        assert!(g.free(0).is_empty());
+        g.header.last_usable = u64::MAX;
+        let _ = g.free(2048);
+        g.entries[0] = Entry::new(128, TYPE_ESP, Guid::random([6; 16]), u64::MAX - 10, u64::MAX, "end");
+        let _ = g.free(2048);
+
+        // Gpt::write rejects undersized devices and malformed entry tables without panic.
+        let mut g2 = Gpt::new_empty(4096, Guid::random([7; 16])).unwrap();
+        let mut tiny_dev = MemDev(vec![0u8; 2 * SECTOR]);
+        assert_eq!(g2.write(&mut tiny_dev), Err(Error::Corrupt));
+        g2.entries.pop();
+        let mut ok_dev = MemDev(vec![0u8; 4096 * SECTOR]);
+        assert_eq!(g2.write(&mut ok_dev), Err(Error::Corrupt));
+    }
+
+    #[test]
+    fn hostile_gpt_and_mbr_fuzz_sweep_zero_panics() {
+        let mut seed = 0x5E05_CAFE_BEEF_1234u64;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for iter in 0..512u32 {
+            let sectors = match iter % 8 {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 5,
+                _ => 64 + (next_u64() % 64) as usize,
+            };
+            let mut raw = vec![0u8; sectors * SECTOR];
+            for chunk in raw.chunks_exact_mut(8) {
+                chunk.copy_from_slice(&next_u64().to_le_bytes());
+            }
+            if sectors >= 2 && iter % 2 == 0 {
+                // Plant protective MBR and a valid-CRC primary GPT header with hostile fields.
+                protective_mbr((&mut raw[..SECTOR]).try_into().unwrap(), sectors as u64);
+                let mut hdr = [0u8; SECTOR];
+                hdr[..8].copy_from_slice(SIGNATURE);
+                let h_size = match iter % 5 {
+                    0 => 0u32,
+                    1 => 91,
+                    2 => 92,
+                    3 => 512,
+                    _ => u32::MAX,
+                };
+                hdr[12..16].copy_from_slice(&h_size.to_le_bytes());
+                hdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+                hdr[32..40].copy_from_slice(&next_u64().to_le_bytes());
+                hdr[40..48].copy_from_slice(&(next_u64() % (sectors as u64 + 10)).to_le_bytes());
+                hdr[48..56].copy_from_slice(&(next_u64() % (sectors as u64 + 10)).to_le_bytes());
+                hdr[72..80].copy_from_slice(&(next_u64() % (sectors as u64 + 4)).to_le_bytes());
+                let ec = [0u32, 1, 4, 128, 1024, 1025, u32::MAX][(iter as usize) % 7];
+                let es = [0u32, 64, 128, 136, 256, 512, 1024, 2048][(iter as usize / 7) % 8];
+                hdr[80..84].copy_from_slice(&ec.to_le_bytes());
+                hdr[84..88].copy_from_slice(&es.to_le_bytes());
+                if sectors >= 6 && matches!(es, 128 | 256 | 512 | 1024) && (1..=MAX_ENTRIES).contains(&ec) {
+                    let elba = 2u64;
+                    hdr[72..80].copy_from_slice(&elba.to_le_bytes());
+                    let used = (ec as usize) * (es as usize);
+                    let start = elba as usize * SECTOR;
+                    if start + used <= raw.len() {
+                        let ecrc = crc32(&raw[start..start + used]);
+                        hdr[88..92].copy_from_slice(&ecrc.to_le_bytes());
+                    }
+                }
+                if (HEADER_BYTES..=SECTOR).contains(&(h_size as usize)) {
+                    let hcrc = crc32(&hdr[..h_size as usize]);
+                    hdr[16..20].copy_from_slice(&hcrc.to_le_bytes());
+                }
+                raw[SECTOR..2 * SECTOR].copy_from_slice(&hdr);
+            }
+            if raw.len() >= SECTOR {
+                let _ = Header::parse(&raw[..SECTOR]);
+            }
+            let mut d = MemDev(raw);
+            let _ = crate::probe::classify(&mut d);
+            if let Ok(g) = Gpt::read(&mut d) {
+                let _ = g.check();
+                let _ = g.free(0);
+                let _ = g.free(2048);
+                let mut name = [0u8; 36];
+                for (_, e) in g.used() {
+                    let _ = e.sectors();
+                    let _ = e.name_ascii(&mut name);
+                }
+            }
+        }
     }
 }

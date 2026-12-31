@@ -46,7 +46,7 @@ Check off every item with a linked PR, CI run, or x17 log receipt before tagging
 
 ## 5. Release Artifacts & Signing
 
-- [ ] Build the candidate image strictly via `make full` (`scripts/entrypoint_build.sh`) with clean `spec/abi_inputs.sha256`.
+- [ ] Build the candidate image strictly via `make full` (`scripts/entrypoint_build.sh`) with clean `spec/abi_inputs.d/`.
 - [ ] Publish assets to GitHub Release `v1.0-beta`:
   - [ ] `sexos-1.0-beta-x86_64.iso`
   - [ ] `sexos-1.0-beta-boot.img`

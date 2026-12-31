@@ -12,6 +12,7 @@
 pub mod als_autobright;
 pub mod asus;
 pub mod awcc;
+pub mod awcc_soma;
 pub mod backlight;
 pub mod battery;
 pub mod battery_health;
