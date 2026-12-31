@@ -53,6 +53,8 @@ struct Watch {
     /// Fan mode / CPU power cap still to reach the kernel (bit 0 fans, bit 1 cap).
     power_owed: u8,
     power_at: u64,
+    /// Sleep policy (`SLEEP_ON_LID_CLOSE`, `SLEEP_DOCKED_LID_OVERRIDE`, `SLEEP_TARGET`) still to reach ACPI.
+    sleep_policy_owed: bool,
     /// Tatami's trackpad and mouse settings still have to reach Input.
     pointer_owed: bool,
     /// When the pointer settings were last sent (retries wait `POLL_TICKS`).
@@ -71,7 +73,7 @@ struct Watch {
 static mut WATCH: Watch = Watch {
     copy: Config::new(), seen: None, target: 0, asked: Asked::Nothing, asked_at: 0, last_poll: None,
     queue: [(0, 0); QUEUE], queued: 0, look_owed: false, motion_owed: false, scale_target: None, scale_target_pct: None, scale_prev: 0,
-    zone_owed: false, volume_owed: false, mute_owed: false, time_owed: false, pointer_owed: false, pointer_at: 0,
+    zone_owed: false, volume_owed: false, mute_owed: false, time_owed: false, sleep_policy_owed: false, pointer_owed: false, pointer_at: 0,
     power_owed: 0, power_at: 0,
     walked: false, rows: [0; ROWS], row_count: 0, present_owed: 0, absent: 0,
 };
@@ -156,6 +158,7 @@ pub fn poll() {
     if w.volume_owed { give_volume(w); }
     if w.mute_owed { give_mute(w); }
     if w.time_owed { give_network_time(w); }
+    if w.sleep_policy_owed { give_sleep_policy(w); }
     // A refused send waits a poll interval (Input may still be starting).
     if w.pointer_owed && now.saturating_sub(w.pointer_at) >= POLL_TICKS { give_pointer(w); }
     if w.power_owed != 0 && now.saturating_sub(w.power_at) >= POLL_TICKS { give_power(w, w.power_owed); }
@@ -207,7 +210,7 @@ pub fn receive(msg: &sex_pdx::PdxMessage) -> bool {
             } else {
                 // A walk from the start (the first, or Files restarted): the keyboard
                 // settings hold even where none changed from their defaults.
-                if w.seen == Some(0) { keyboard(w); give_pointer(w); }
+                if w.seen == Some(0) { keyboard(w); give_pointer(w); give_sleep_policy(w); }
                 // The first walk: Display may hold another theme than the
                 // person's (the Shell restarted), so show the look once.
                 if !w.walked {
@@ -305,6 +308,7 @@ fn take(w: &mut Watch, key: u16, value: i32) {
             crate::set_silkbar_autohide(value != 0);
             crate::meta_hub_glue::mark_dirty();
         },
+        id::SLEEP_ON_LID_CLOSE | id::SLEEP_DOCKED_LID_OVERRIDE | id::SLEEP_TARGET => give_sleep_policy(w),
         id::MAGNIFIER_ZOOM
         | id::COLOUR_FILTER
         | id::STICKY_KEYS
@@ -407,6 +411,19 @@ fn give_animations(w: &mut Watch) {
     let on = w.copy.value(id::ANIMATIONS) != 0;
     w.motion_owed = !unsafe { crate::apply_animations_setting(on) };
     sex_pdx::serial_record!("[shell.animations.config] on={} ok={}", on as u8, !w.motion_owed as u8);
+}
+
+fn give_sleep_policy(w: &mut Watch) {
+    let on_lid = w.copy.value(id::SLEEP_ON_LID_CLOSE) != 0;
+    let docked_override = w.copy.value(id::SLEEP_DOCKED_LID_OVERRIDE) != 0;
+    let target = w.copy.value(id::SLEEP_TARGET).clamp(0, 2) as u8;
+    let packed = sex_pdx::power::pack_sleep_policy(on_lid, docked_override, target);
+    let ok = sex_pdx::power::control(sex_pdx::power::CTL_SLEEP_POLICY, packed).is_ok();
+    w.sleep_policy_owed = !ok;
+    sex_pdx::serial_record!(
+        "[shell.sleep.policy] lid_sleep={} docked_override={} target={} ok={}",
+        on_lid as u8, docked_override as u8, target, ok as u8
+    );
 }
 
 fn request_scale(w: &mut Watch) {

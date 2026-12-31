@@ -147,6 +147,12 @@ impl<const DOMAINS: usize> IrqRouter<DOMAINS> {
         (r >> 63 != 0).then_some((r as u32, 0x10 + 2 * (r >> 32 & 0xff) as u32, r >> 62 == 3))
     }
 
+    /// The domain a routed vector belongs to, bound or not.
+    pub fn route_pd(&self, index: usize) -> Option<u32> {
+        let r = self.route[index].load(O::Acquire);
+        (r >> 40 & 1 != 0).then_some(r as u32)
+    }
+
     pub fn take_pending(&self, pd: u32) -> u64 {
         self.pending[pd as usize].swap(0, O::AcqRel)
     }

@@ -4116,6 +4116,9 @@ fn device_sleep(asleep: bool) {
             let (mut sq, mut cq, mut ph) = (0u32, 0u32, 1u32);
             if rdy.outcome == controller_ready::Outcome::Ready {
                 let qsz = c.io_entries - 1;
+                // NVMe 1.4+ §5.21.1.7 / Linux nvme_set_queue_count: Set Number of Queues (1 SQ, 1 CQ)
+                // after every controller reset before issuing Create I/O CQ/SQ.
+                let _ = nvme_sleep_submit_admin(&c, &mut sq, &mut cq, &mut ph, 0x100, 0x09, 0, apst::FID_NUM_QUEUES, 0);
                 let cq_ok = nvme_sleep_submit_admin(&c, &mut sq, &mut cq, &mut ph, 0x101, 0x05, c.io_cq_phys, 1 | (qsz << 16), 1 | c.cq_ien);
                 let sq_ok = cq_ok && nvme_sleep_submit_admin(&c, &mut sq, &mut cq, &mut ph, 0x102, 0x01, c.io_sq_phys, 1 | (qsz << 16), (1 << 16) | 1);
                 if sq_ok && c.apst_phys != 0 {
@@ -4146,7 +4149,7 @@ fn device_sleep(asleep: bool) {
 
 fn service_next_request(next: &mut Option<sex_pdx::PdxMessage>){
     let msg = next.take().unwrap_or_else(|| pdx_listen_raw(0));
-    if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && msg.caller_pd == 0 { device_sleep(msg.arg0 == 1); return; }
+    if msg.type_id == sex_pdx::power::OP_DEVICE_SLEEP && sex_pdx::power::device_sleep_caller_allowed(msg.caller_pd) { device_sleep(msg.arg0 == 1); return; }
     // BLOCK_READ is numeric 1 in the public ABI, not a receipt kind.
     let cmd = msg.type_id;
     let offset = msg.arg0;

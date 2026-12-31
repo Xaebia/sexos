@@ -1,0 +1,2 @@
+change = 130
+reason = "Raised. Gemini's sleep soak (#1563, ported): the RTC alarm and PM1 wake enables are set inside the kernel's sleep commit, with the other cores parked and interrupts off, and undone on wake; the i8042 keyboard and PCI devices that lost power in S3 are brought back before any service runs. None of this can run in a server while the machine sleeps."

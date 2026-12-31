@@ -188,6 +188,11 @@ pub const POWER: &[Group] = &[
         row(id::POWER_FANS, "Fans", "Auto is this laptop's own choice (always on, aiming for 70 °C on Alienware). Low to High never stop", Ctl::Menu),
         row(id::POWER_CPU_CAP, "CPU power limit", "Off unless you set it. A limit in watts keeps long loads cooler and slower; the fans stay on", Ctl::Slider("Off", "90 W", Fmt::Level)),
     ] },
+    Group { title: "Lid & sleep", note: "", rows: &[
+        row(id::SLEEP_ON_LID_CLOSE, "Sleep when the lid closes", "", Ctl::Toggle),
+        row(id::SLEEP_DOCKED_LID_OVERRIDE, "Stay awake on an external display", "Keeps working with the lid closed while a monitor is plugged in", Ctl::Toggle),
+        row(id::SLEEP_TARGET, "Sleep mode", "Auto picks suspend-to-idle on Modern Standby laptops", Ctl::Seg(&["Auto", "S0ix", "S3"])),
+    ] },
 ];
 
 pub const DATE_TIME: &[Group] = &[
