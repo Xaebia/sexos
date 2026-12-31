@@ -87,15 +87,18 @@ pub struct Levels {
     pub db: Vec<i16>,
 }
 
-/// log2(x) in 16.16 fixed point, for x >= 1.
-fn log2_q16(x: u64) -> i64 {
+/// log2(x) in 16.16 fixed point, for x >= 1 (exact bit-by-bit reference).
+#[inline]
+const fn log2_q16_exact(x: u64) -> i64 {
     let int = 63 - x.leading_zeros() as i64;
     // Mantissa in [1, 2) as 1.31 fixed point; each squaring yields one fraction bit.
     let mut m: u64 = if int >= 31 { x >> (int - 31) } else { x << (31 - int) };
     let mut frac = 0i64;
-    for bit in (0..16).rev() {
+    let mut bit = 16i32;
+    while bit > 0 {
+        bit -= 1;
         m = (m * m) >> 31;
-        if m >= 1 << 32 {
+        if m >= (1u64 << 32) {
             m >>= 1;
             frac |= 1 << bit;
         }
@@ -103,13 +106,89 @@ fn log2_q16(x: u64) -> i64 {
     (int << 16) | frac
 }
 
+/// Compile-time 257-entry Q16 fractional `log2(1 + k / 256)` table (`k = 0..=256`).
+const LOG2_FRAC_LUT: [u32; 257] = {
+    let mut lut = [0u32; 257];
+    let mut k = 0usize;
+    while k < 256 {
+        let val = log2_q16_exact((256 + k) as u64) - (8 << 16);
+        lut[k] = val as u32;
+        k += 1;
+    }
+    lut[256] = 1 << 16;
+    lut
+};
+
+/// Sum of squared stereo samples (`l^2 + r^2`) over `chunk` using 4x unrolled widening
+/// `i32 -> u32 -> u64` arithmetic so LLVM auto-vectorizes without signed overflow at `i16::MIN`.
+#[inline]
+fn sum_sq_stereo(chunk: &[[i16; 2]]) -> u64 {
+    let mut s0: u64 = 0;
+    let mut s1: u64 = 0;
+    let mut s2: u64 = 0;
+    let mut s3: u64 = 0;
+    let mut chunks = chunk.chunks_exact(4);
+    for c in chunks.by_ref() {
+        let l0 = c[0][0] as i32;
+        let r0 = c[0][1] as i32;
+        s0 += (l0 * l0) as u32 as u64 + (r0 * r0) as u32 as u64;
+
+        let l1 = c[1][0] as i32;
+        let r1 = c[1][1] as i32;
+        s1 += (l1 * l1) as u32 as u64 + (r1 * r1) as u32 as u64;
+
+        let l2 = c[2][0] as i32;
+        let r2 = c[2][1] as i32;
+        s2 += (l2 * l2) as u32 as u64 + (r2 * r2) as u32 as u64;
+
+        let l3 = c[3][0] as i32;
+        let r3 = c[3][1] as i32;
+        s3 += (l3 * l3) as u32 as u64 + (r3 * r3) as u32 as u64;
+    }
+    let mut sum = s0 + s1 + s2 + s3;
+    for s in chunks.remainder() {
+        let l = s[0] as i32;
+        let r = s[1] as i32;
+        sum += (l * l) as u32 as u64 + (r * r) as u32 as u64;
+    }
+    sum
+}
+
 /// Mean square of 16-bit samples as tenths of a dB under full scale.
+#[inline]
 pub fn decibels(mean_square: u64) -> i16 {
     if mean_square == 0 {
         return SILENT_DECIBELS;
     }
-    // Full scale is 32768², 2^30. 10·log10(2) dB per doubling = 30.103 tenths per bit.
-    let tenths = (log2_q16(mean_square) - (30 << 16)) * 30_103 / (1000 << 16);
+    // Full scale is 32768², 2^30. Anything >= 2^30 clamps to 0.
+    if mean_square >= (1u64 << 30) {
+        return 0;
+    }
+
+    // Fast O(1) interpolated LUT estimate of `log2_q16(mean_square)` accurate to <= 2 ULP.
+    // Because 1 tenth-dB spans ~2177 Q16 ULP, >99.7% of inputs resolve directly from the LUT;
+    // inputs within 4 ULP of a rounding boundary fall back to `log2_q16_exact` for 100%
+    // bit-exact parity across all 2^64 inputs.
+    let int = 63 - mean_square.leading_zeros() as i64;
+    let shifted = if int >= 24 {
+        mean_square >> (int - 24)
+    } else {
+        mean_square << (24 - int)
+    };
+    let idx = ((shifted >> 16) & 0xFF) as usize;
+    let frac16 = (shifted & 0xFFFF) as u32;
+    let y0 = LOG2_FRAC_LUT[idx];
+    let y1 = LOG2_FRAC_LUT[idx + 1];
+    let est_frac = y0 + (((y1 - y0) * frac16) >> 16);
+    let est_q16 = (int << 16) | (est_frac as i64);
+
+    let lo = ((est_q16 - 4) - (30 << 16)) * 30_103 / (1000 << 16);
+    let hi = ((est_q16 + 4) - (30 << 16)) * 30_103 / (1000 << 16);
+    let tenths = if lo == hi {
+        lo
+    } else {
+        (log2_q16_exact(mean_square) - (30 << 16)) * 30_103 / (1000 << 16)
+    };
     tenths.clamp(SILENT_DECIBELS as i64, 0) as i16
 }
 
@@ -117,18 +196,66 @@ impl Levels {
     /// Levels of stereo samples at `rate` starting at source time `from`, in buckets of `step`.
     pub fn from_pcm(from: Micros, pcm: &[[i16; 2]], rate: u32, step: Micros) -> Levels {
         let mut db = Vec::new();
-        if rate > 0 && step > 0 {
+        if rate > 0 && step > 0 && !pcm.is_empty() {
             let per = ((step as i128 * rate as i128) / 1_000_000).max(1) as usize;
-            for chunk in pcm.chunks(per) {
-                let sum: u64 = chunk.iter().map(|s| ((s[0] as i64).pow(2) + (s[1] as i64).pow(2)) as u64).sum();
-                db.push(decibels(sum / (2 * chunk.len() as u64)));
+            db.reserve((pcm.len() + per - 1) / per);
+            let full_denom = 2 * per as u64;
+            let mut chunks = pcm.chunks_exact(per);
+            for chunk in chunks.by_ref() {
+                db.push(decibels(sum_sq_stereo(chunk) / full_denom));
+            }
+            let rem = chunks.remainder();
+            if !rem.is_empty() {
+                db.push(decibels(sum_sq_stereo(rem) / (2 * rem.len() as u64)));
             }
         }
         Levels { from, step, db }
     }
 
+    #[inline]
     fn centre(&self, i: usize) -> Micros {
         self.from + i as Micros * self.step + self.step / 2
+    }
+
+    /// O(1) half-open index slice `(start, end)` of all buckets whose `centre(i)` lies in
+    /// `from..=to`. Returns `(0, 0)` when empty.
+    #[inline]
+    fn centre_bounds(&self, from: Micros, to: Micros) -> (usize, usize) {
+        let len = self.db.len();
+        if len == 0 || from > to {
+            return (0, 0);
+        }
+        if self.step <= 0 {
+            // Degenerate non-positive step: fall back to full range.
+            return (0, len);
+        }
+        let step = self.step as i128;
+        let base = self.from as i128 + (self.step / 2) as i128;
+        let f = from as i128;
+        let t = to as i128;
+        if t < base {
+            return (0, 0);
+        }
+        let start = if f <= base {
+            0usize
+        } else {
+            let s = (f - base + step - 1) / step;
+            if s >= len as i128 {
+                return (0, 0);
+            }
+            s as usize
+        };
+        let end_inclusive = (t - base) / step;
+        let end = if end_inclusive >= len as i128 {
+            len
+        } else {
+            (end_inclusive as usize) + 1
+        };
+        if start >= end {
+            (0, 0)
+        } else {
+            (start, end)
+        }
     }
 
     /// How far bucket `i` lies under the loudest level within [`TROUGH_REACH`] on each side:
@@ -150,10 +277,60 @@ impl Levels {
         if self.step <= 0 || (self.db.len() as Micros) * self.step < crate::SECOND {
             return Bars::STUDIO;
         }
-        let mut sorted = self.db.clone();
-        sorted.sort_unstable();
-        let room = sorted[sorted.len() / 50].max(-800);
-        let speech = sorted[sorted.len() * 85 / 100];
+        let n = self.db.len();
+        let idx_room = n / 50;
+        let idx_speech = n * 85 / 100;
+
+        // Zero-allocation O(N) counting histogram when all levels lie in `SILENT_DECIBELS..=0`
+        // (1201 bins, always true for `decibels()` outputs). Falls back to O(N) selection for
+        // synthetic out-of-range test inputs.
+        const MIN_BIN: i16 = SILENT_DECIBELS;
+        const BINS: usize = (-MIN_BIN as usize) + 1;
+        let mut hist = [0u32; BINS];
+        let mut in_range = true;
+        for &v in &self.db {
+            if (MIN_BIN..=0).contains(&v) {
+                hist[(v - MIN_BIN) as usize] += 1;
+            } else {
+                in_range = false;
+                break;
+            }
+        }
+
+        let (room_raw, speech) = if in_range {
+            let mut acc = 0usize;
+            let mut room_val = MIN_BIN;
+            let mut speech_val = MIN_BIN;
+            let mut got_room = false;
+            for (b, &cnt) in hist.iter().enumerate() {
+                if cnt == 0 {
+                    continue;
+                }
+                acc += cnt as usize;
+                let db_val = MIN_BIN + b as i16;
+                if !got_room && acc > idx_room {
+                    room_val = db_val;
+                    got_room = true;
+                }
+                if acc > idx_speech {
+                    speech_val = db_val;
+                    break;
+                }
+            }
+            (room_val, speech_val)
+        } else {
+            let mut scratch = self.db.clone();
+            let (_, &mut r, rest) = scratch.select_nth_unstable(idx_room);
+            let s = if idx_speech == idx_room {
+                r
+            } else {
+                let (_, &mut sp, _) = rest.select_nth_unstable(idx_speech - idx_room - 1);
+                sp
+            };
+            (r, s)
+        };
+
+        let room = room_raw.max(-800);
         let sound = (speech - SPEECH_BELOW).max(QUIETEST_SOUND).max(((speech as i32 + room as i32) / 2) as i16);
         let room_tone = DIP_DECIBELS.max((room + ROOM_TONE_ABOVE_ROOM).min(sound - 30));
         Bars {
@@ -176,25 +353,50 @@ impl Levels {
 
     /// The lowest (or loudest) bucket whose centre lies in `from..=to`.
     fn extreme(&self, from: Micros, to: Micros, lowest: bool) -> Option<usize> {
-        let mut best: Option<usize> = None;
-        for i in 0..self.db.len() {
-            let at = self.centre(i);
-            if at < from {
-                continue;
+        let (start, end) = self.centre_bounds(from, to);
+        if start >= end {
+            return None;
+        }
+        if self.step <= 0 {
+            let mut best: Option<usize> = None;
+            for i in start..end {
+                let at = self.centre(i);
+                if at < from {
+                    continue;
+                }
+                if at > to {
+                    break;
+                }
+                let better = match best {
+                    None => true,
+                    Some(b) if lowest => self.db[i] < self.db[b],
+                    Some(b) => self.db[i] > self.db[b],
+                };
+                if better {
+                    best = Some(i);
+                }
             }
-            if at > to {
-                break;
+            return best;
+        }
+        let slice = &self.db[start..end];
+        let mut best_off = 0usize;
+        let mut best_val = slice[0];
+        if lowest {
+            for (off, &v) in slice.iter().enumerate().skip(1) {
+                if v < best_val {
+                    best_val = v;
+                    best_off = off;
+                }
             }
-            let better = match best {
-                None => true,
-                Some(b) if lowest => self.db[i] < self.db[b],
-                Some(b) => self.db[i] > self.db[b],
-            };
-            if better {
-                best = Some(i);
+        } else {
+            for (off, &v) in slice.iter().enumerate().skip(1) {
+                if v > best_val {
+                    best_val = v;
+                    best_off = off;
+                }
             }
         }
-        best
+        Some(start + best_off)
     }
 
     fn room(&self, first: usize, last: usize) -> Range {
@@ -212,19 +414,32 @@ impl Levels {
             Side::Start => (dip.end, kept.source.end),
             Side::End => (kept.source.start, dip.start),
         };
+        let (start, end) = self.centre_bounds(from, to);
+        if start >= end {
+            return false;
+        }
         let most = ((STILL_SPEAKING + self.step / 2) / self.step).max(1);
         let mut run = 0;
-        for i in 0..self.db.len() {
-            let at = self.centre(i);
-            if at < from {
-                continue;
+        if self.step > 0 {
+            for &db in &self.db[start..end] {
+                run = if db >= bar { run + 1 } else { 0 };
+                if run >= most {
+                    return true;
+                }
             }
-            if at > to {
-                break;
-            }
-            run = if self.db[i] >= bar { run + 1 } else { 0 };
-            if run >= most {
-                return true;
+        } else {
+            for i in start..end {
+                let at = self.centre(i);
+                if at < from {
+                    continue;
+                }
+                if at > to {
+                    break;
+                }
+                run = if self.db[i] >= bar { run + 1 } else { 0 };
+                if run >= most {
+                    return true;
+                }
             }
         }
         false
@@ -232,18 +447,38 @@ impl Levels {
 
     /// Runs of room tone whose centres lie in `from..=to`, in time order.
     fn quiet_runs(&self, bars: &Bars, from: Micros, to: Micros) -> Vec<(usize, usize)> {
+        let (start, end) = self.centre_bounds(from, to);
         let mut runs: Vec<(usize, usize)> = Vec::new();
-        for i in 0..self.db.len() {
-            let at = self.centre(i);
-            if at < from || self.db[i] > bars.room_tone {
-                continue;
+        if start >= end {
+            return runs;
+        }
+        if self.step > 0 {
+            let mut i = start;
+            while i < end {
+                if self.db[i] <= bars.room_tone {
+                    let first = i;
+                    i += 1;
+                    while i < end && self.db[i] <= bars.room_tone {
+                        i += 1;
+                    }
+                    runs.push((first, i - 1));
+                } else {
+                    i += 1;
+                }
             }
-            if at > to {
-                break;
-            }
-            match runs.last_mut() {
-                Some(r) if r.1 + 1 == i => r.1 = i,
-                _ => runs.push((i, i)),
+        } else {
+            for i in start..end {
+                let at = self.centre(i);
+                if at < from || self.db[i] > bars.room_tone {
+                    continue;
+                }
+                if at > to {
+                    break;
+                }
+                match runs.last_mut() {
+                    Some(r) if r.1 + 1 == i => r.1 = i,
+                    _ => runs.push((i, i)),
+                }
             }
         }
         runs
@@ -351,21 +586,48 @@ impl LevelMeter {
 
     /// Add stereo samples at `rate` starting at source time `at`.
     pub fn add(&mut self, at: Micros, pcm: &[[i16; 2]], rate: u32) {
-        if self.step <= 0 || rate == 0 {
+        if self.step <= 0 || rate == 0 || pcm.is_empty() {
             return;
         }
-        for (i, s) in pcm.iter().enumerate() {
-            let t = at + (i as i128 * 1_000_000 / rate as i128) as Micros;
-            if t < 0 {
-                continue;
+        let n = pcm.len();
+        let rate_i = rate as i128;
+        let step_i = self.step as i128;
+        let at_i = at as i128;
+
+        // First sample index with `at + floor(i * 1_000_000 / rate) >= 0`.
+        let mut i = if at_i >= 0 {
+            0usize
+        } else {
+            let need = (-at_i * rate_i + 999_999) / 1_000_000;
+            if need >= n as i128 {
+                return;
             }
-            let b = (t / self.step) as usize;
-            if b >= self.sums.len() {
-                self.sums.resize(b + 1, 0);
-                self.counts.resize(b + 1, 0);
-            }
-            self.sums[b] += ((s[0] as i64).pow(2) + (s[1] as i64).pow(2)) as u64;
-            self.counts[b] += 2;
+            need as usize
+        };
+
+        // Resize backing vectors once up to the bucket of the final sample.
+        let t_last = at_i + ((n - 1) as i128 * 1_000_000) / rate_i;
+        if t_last < 0 {
+            return;
+        }
+        let max_b = (t_last / step_i) as usize;
+        if max_b >= self.sums.len() {
+            self.sums.resize(max_b + 1, 0);
+            self.counts.resize(max_b + 1, 0);
+        }
+
+        // Accumulate one whole bucket slice at a time (0 per-sample divisions/resizes).
+        while i < n {
+            let t = at_i + (i as i128 * 1_000_000) / rate_i;
+            let b = (t / step_i) as usize;
+            let next_t = (b as i128 + 1) * step_i;
+            let delta = next_t - at_i;
+            let i_end = ((delta * rate_i + 999_999) / 1_000_000)
+                .min(n as i128) as usize;
+            let i_end = i_end.max(i + 1);
+            self.sums[b] += sum_sq_stereo(&pcm[i..i_end]);
+            self.counts[b] += (2 * (i_end - i)) as u32;
+            i = i_end;
         }
     }
 

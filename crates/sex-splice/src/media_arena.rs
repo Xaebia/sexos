@@ -82,9 +82,10 @@ pub const SXST_FLAG_RO_SEALED: u8 = 1 << 2;
 /// IEEE 802.3 CRC-32 reflected polynomial (`0xEDB8_8320`).
 const CRC32_POLY: u32 = 0xEDB8_8320;
 
-/// Compile-time 256-entry IEEE 802.3 CRC-32 lookup table (pure integer, `+soft-float` safe).
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+/// Compile-time Slice-by-8 IEEE 802.3 CRC-32 lookup tables (`8 x 256`, 8 KiB, pure integer,
+/// `#![forbid(unsafe_code)]`, `+soft-float` safe).
+const CRC32_SLICE8: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = i as u32;
@@ -97,22 +98,42 @@ const CRC32_TABLE: [u32; 256] = {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
-/// Computes the standard IEEE 802.3 CRC-32 checksum over `bytes`.
+/// Computes the standard IEEE 802.3 CRC-32 checksum over `bytes` using Slice-by-8 table lookups.
 ///
 /// Check value: `crc32_ieee(b"123456789") == 0xCBF4_3926`.
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let idx = ((crc ^ (bytes[i] as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ CRC32_TABLE[idx];
-        i += 1;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in chunks.by_ref() {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = CRC32_SLICE8[7][(lo & 0xFF) as usize]
+            ^ CRC32_SLICE8[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[4][(lo >> 24) as usize]
+            ^ CRC32_SLICE8[3][(hi & 0xFF) as usize]
+            ^ CRC32_SLICE8[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[0][(hi >> 24) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ CRC32_SLICE8[0][((crc ^ b as u32) & 0xFF) as usize];
     }
     !crc
 }
