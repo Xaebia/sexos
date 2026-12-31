@@ -10,7 +10,6 @@ use crate::descriptors::*;
 use crate::stream::{
     HEADER_INFO_EOF, HEADER_INFO_FID, HEADER_INFO_PTS,
 };
-use alloc::vec;
 use alloc::vec::Vec;
 
 pub const WIRE_MAGIC: [u8; 4] = *b"SUVC";
@@ -46,22 +45,35 @@ pub enum WireMessage {
 }
 
 impl WireMessage {
-    fn encode_parts(&self) -> (u8, Vec<u8>) {
+    fn payload_slice<'a>(&'a self, scratch: &'a mut [u8; 34]) -> (u8, &'a [u8]) {
         match self {
-            WireMessage::Descriptors(data) => (MSG_DESCRIPTORS, data.clone()),
-            WireMessage::ProbeReq(ctrl) => (MSG_PROBE_REQ, ctrl.encode(ctrl.has_uvc11_fields())),
-            WireMessage::ProbeResp(ctrl) => (MSG_PROBE_RESP, ctrl.encode(ctrl.has_uvc11_fields())),
-            WireMessage::CommitReq(ctrl) => (MSG_COMMIT_REQ, ctrl.encode(ctrl.has_uvc11_fields())),
-            WireMessage::CommitAck(status) => (MSG_COMMIT_ACK, vec![*status]),
-            WireMessage::StartStream => (MSG_START_STREAM, Vec::new()),
-            WireMessage::StopStream => (MSG_STOP_STREAM, Vec::new()),
-            WireMessage::UvcPacket(pkt) => (MSG_UVC_PACKET, pkt.clone()),
+            WireMessage::Descriptors(data) => (MSG_DESCRIPTORS, data.as_slice()),
+            WireMessage::ProbeReq(ctrl) => {
+                let len = ctrl.encode_to(scratch).unwrap_or(26);
+                (MSG_PROBE_REQ, &scratch[..len])
+            }
+            WireMessage::ProbeResp(ctrl) => {
+                let len = ctrl.encode_to(scratch).unwrap_or(26);
+                (MSG_PROBE_RESP, &scratch[..len])
+            }
+            WireMessage::CommitReq(ctrl) => {
+                let len = ctrl.encode_to(scratch).unwrap_or(26);
+                (MSG_COMMIT_REQ, &scratch[..len])
+            }
+            WireMessage::CommitAck(status) => {
+                scratch[0] = *status;
+                (MSG_COMMIT_ACK, &scratch[..1])
+            }
+            WireMessage::StartStream => (MSG_START_STREAM, &[]),
+            WireMessage::StopStream => (MSG_STOP_STREAM, &[]),
+            WireMessage::UvcPacket(pkt) => (MSG_UVC_PACKET, pkt.as_slice()),
         }
     }
 
     /// Fallibly encodes this wire message, rejecting payloads longer than `u16::MAX`.
     pub fn try_encode(&self) -> Result<Vec<u8>, WireError> {
-        let (msg_type, payload) = self.encode_parts();
+        let mut scratch = [0u8; 34];
+        let (msg_type, payload) = self.payload_slice(&mut scratch);
         let len = u16::try_from(payload.len()).map_err(|_| WireError::PayloadLengthExceeded)?;
         let mut out = Vec::new();
         out.try_reserve_exact(8 + payload.len())
@@ -70,14 +82,15 @@ impl WireMessage {
         out.push(msg_type);
         out.push(0); // reserved
         out.extend_from_slice(&len.to_be_bytes());
-        out.extend_from_slice(&payload);
+        out.extend_from_slice(payload);
         Ok(out)
     }
 
     /// Encodes this wire message, clamping oversized payloads to `u16::MAX` so
     /// the framed length field always matches the emitted payload bytes.
     pub fn encode(&self) -> Vec<u8> {
-        let (msg_type, payload) = self.encode_parts();
+        let mut scratch = [0u8; 34];
+        let (msg_type, payload) = self.payload_slice(&mut scratch);
         let bounded_len = payload.len().min(u16::MAX as usize);
         let len = bounded_len as u16;
         let mut out = Vec::with_capacity(8 + bounded_len);
@@ -385,28 +398,40 @@ impl SyntheticUvcDevice {
         }
         out.resize(total_bytes, 0u8);
 
-        // Animate color bars / gradients based on frame_num
-        let shift = frame_num.wrapping_mul(8) as u8;
+        // Animate color bars / gradients based on frame_num (exact integer DDA, zero per-pixel div)
+        let shift_phase = (frame_num.wrapping_mul(8) as u8) / 32;
         let width = self.width as usize;
         let pairs_per_row = width / 2;
-        for y in 0..self.height as usize {
-            for x in 0..pairs_per_row {
-                let idx = (y * width + x * 2) * 2;
-                let color_idx = ((x * 8) / pairs_per_row.max(1)) as u8;
+        let row_bytes = width * 2;
+        const PALETTE: [(u8, u8, u8); 4] = [
+            (128, 90, 240),  // Reddish
+            (180, 54, 34),   // Greenish
+            (80, 240, 110),  // Blueish
+            (220, 128, 128), // Bright White/Grey
+        ];
+        if pairs_per_row > 0 {
+            let denom = pairs_per_row;
+            let q_step = 8 / denom;
+            let r_step = 8 % denom;
+            for (y, row_out) in out.chunks_exact_mut(row_bytes).enumerate() {
+                let y_off = (y & 15) as u8;
+                let mut color_idx = 0usize;
+                let mut err = 0usize;
+                for dst in row_out[..pairs_per_row * 4].chunks_exact_mut(4) {
+                    let (yv, uv, vv) = PALETTE[((color_idx as u8).wrapping_add(shift_phase) & 3) as usize];
+                    let y_pix = yv.wrapping_add(y_off);
+                    dst[0] = y_pix;
+                    dst[1] = uv;
+                    dst[2] = y_pix;
+                    dst[3] = vv;
 
-                // Alternate colors: Red, Green, Blue, White, etc.
-                let (y_val, u_val, v_val): (u8, u8, u8) =
-                    match color_idx.wrapping_add(shift / 32) % 4 {
-                        0 => (128, 90, 240),  // Reddish
-                        1 => (180, 54, 34),   // Greenish
-                        2 => (80, 240, 110),  // Blueish
-                        _ => (220, 128, 128), // Bright White/Grey
-                    };
-
-                out[idx] = y_val.wrapping_add((y % 16) as u8);
-                out[idx + 1] = u_val;
-                out[idx + 2] = y_val.wrapping_add((y % 16) as u8);
-                out[idx + 3] = v_val;
+                    color_idx += q_step;
+                    err += r_step;
+                    if err >= denom {
+                        err -= denom;
+                        color_idx += 1;
+                    }
+                }
             }
         }
 

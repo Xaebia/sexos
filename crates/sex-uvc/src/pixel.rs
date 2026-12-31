@@ -16,20 +16,24 @@ pub enum PixelError {
 
 #[inline(always)]
 pub fn yuv_to_argb(y: u8, u: u8, v: u8) -> u32 {
-    let y = y as i32;
+    let c = y.saturating_sub(16) as i32;
     let u = u as i32 - 128;
     let v = v as i32 - 128;
-    let c = (y - 16).max(0);
+    let c298 = 298 * c;
 
-    let r = (298 * c + 409 * v + 128) >> 8;
-    let g = (298 * c - 100 * u - 208 * v + 128) >> 8;
-    let b = (298 * c + 516 * u + 128) >> 8;
-
-    let r = r.clamp(0, 255) as u32;
-    let g = g.clamp(0, 255) as u32;
-    let b = b.clamp(0, 255) as u32;
+    let r = ((c298 + 409 * v + 128) >> 8).clamp(0, 255) as u32;
+    let g = ((c298 - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u32;
+    let b = ((c298 + 516 * u + 128) >> 8).clamp(0, 255) as u32;
 
     0xFF00_0000 | (r << 16) | (g << 8) | b
+}
+
+#[inline(always)]
+fn pack_bt601_argb(c298: i32, dr: i32, dg: i32, db: i32) -> u32 {
+    let r = ((c298 + dr) >> 8).clamp(0, 255) as u8;
+    let g = ((c298 + dg) >> 8).clamp(0, 255) as u8;
+    let b = ((c298 + db) >> 8).clamp(0, 255) as u8;
+    u32::from_le_bytes([b, g, r, 0xFF])
 }
 
 /// Converts YUY2 (YUV 4:2:2, 2 bytes/pixel) to 0xFFRRGGBB.
@@ -48,17 +52,22 @@ pub fn yuy2_to_argb(yuy2: &[u8], width: usize, height: usize, out: &mut [u32]) -
         return Err(PixelError::BufferTooSmall);
     }
 
-    let pairs = total_pixels / 2;
-    for i in 0..pairs {
-        let src = i * 4;
-        let y0 = yuy2[src];
-        let u = yuy2[src + 1];
-        let y1 = yuy2[src + 2];
-        let v = yuy2[src + 3];
+    // 2-way chunks_exact zip eliminates all bounds checks and triggers full-width NEON ld4/st2.
+    for (src, dst) in yuy2[..needed_bytes]
+        .chunks_exact(4)
+        .zip(out[..total_pixels].chunks_exact_mut(2))
+    {
+        let c0 = 298 * (src[0] as i32 - 16).max(0);
+        let u = src[1] as i32 - 128;
+        let c1 = 298 * (src[2] as i32 - 16).max(0);
+        let v = src[3] as i32 - 128;
 
-        let dst = i * 2;
-        out[dst] = yuv_to_argb(y0, u, v);
-        out[dst + 1] = yuv_to_argb(y1, u, v);
+        let dr = 409 * v + 128;
+        let dg = -100 * u - 208 * v + 128;
+        let db = 516 * u + 128;
+
+        dst[0] = pack_bt601_argb(c0, dr, dg, db);
+        dst[1] = pack_bt601_argb(c1, dr, dg, db);
     }
 
     Ok(())
@@ -84,20 +93,29 @@ pub fn nv12_to_argb(nv12: &[u8], width: usize, height: usize, out: &mut [u32]) -
     }
 
     let y_plane = &nv12[..y_size];
-    let uv_plane = &nv12[y_size..y_size + uv_size];
+    let uv_plane = &nv12[y_size..total_needed];
+    let out_slice = &mut out[..total_pixels];
 
+    // 3-way chunks_exact zip per row eliminates all bounds checks and triggers full-width SIMD.
     for row in 0..height {
-        let uv_row = row / 2;
-        let y_row_start = row * width;
-        let uv_row_start = uv_row * width;
+        let y_row = &y_plane[row * width..(row + 1) * width];
+        let uv_row = &uv_plane[(row >> 1) * width..((row >> 1) + 1) * width];
+        let d_row = &mut out_slice[row * width..(row + 1) * width];
 
-        for col in 0..width {
-            let y_val = y_plane[y_row_start + col];
-            let uv_col = col & !1;
-            let u_val = uv_plane[uv_row_start + uv_col];
-            let v_val = uv_plane[uv_row_start + uv_col + 1];
-
-            out[y_row_start + col] = yuv_to_argb(y_val, u_val, v_val);
+        for ((y_pair, uv_pair), d_pair) in y_row
+            .chunks_exact(2)
+            .zip(uv_row.chunks_exact(2))
+            .zip(d_row.chunks_exact_mut(2))
+        {
+            let c0 = 298 * (y_pair[0] as i32 - 16).max(0);
+            let c1 = 298 * (y_pair[1] as i32 - 16).max(0);
+            let u = uv_pair[0] as i32 - 128;
+            let v = uv_pair[1] as i32 - 128;
+            let dr = 409 * v + 128;
+            let dg = -100 * u - 208 * v + 128;
+            let db = 516 * u + 128;
+            d_pair[0] = pack_bt601_argb(c0, dr, dg, db);
+            d_pair[1] = pack_bt601_argb(c1, dr, dg, db);
         }
     }
 
@@ -280,13 +298,72 @@ pub fn scale_argb_fit(
     };
     let ox = (dst_w - rw) / 2;
     let oy = (dst_h - rh) / 2;
+
+    // Precompute exact horizontal DDA source indices once when rw != src_w so inner
+    // row loops execute zero DDA arithmetic and zero divisions per pixel.
+    let y_step = src_h / rh;
+    let y_rem = src_h % rh;
+    let x_step = src_w / rw;
+    let x_rem = src_w % rw;
+
+    let mut x_map = alloc::vec::Vec::new();
+    let use_x_map = rw != src_w
+        && src_w <= u32::MAX as usize
+        && rh > 1
+        && x_map.try_reserve_exact(rw).is_ok();
+    if use_x_map {
+        let mut sx = 0usize;
+        let mut x_err = 0usize;
+        for _ in 0..rw {
+            x_map.push(sx as u32);
+            sx += x_step;
+            x_err += x_rem;
+            if x_err >= rw {
+                x_err -= rw;
+                sx += 1;
+            }
+        }
+    }
+
+    let mut sy = 0usize;
+    let mut y_err = 0usize;
+    let mut prev_sy = usize::MAX;
+    let mut prev_dst_row = 0usize;
+
     for dy in 0..rh {
-        let sy = ((dy as u128 * src_h as u128) / rh as u128) as usize;
-        let src_row = sy * src_w;
-        let dst_row = (oy + dy) * dst_w + ox;
-        for dx in 0..rw {
-            let sx = ((dx as u128 * src_w as u128) / rw as u128) as usize;
-            dst[dst_row + dx] = src[src_row + sx];
+        let dst_row_start = (oy + dy) * dst_w + ox;
+        if sy == prev_sy {
+            dst.copy_within(prev_dst_row..prev_dst_row + rw, dst_row_start);
+        } else {
+            let src_row = &src[sy * src_w..sy * src_w + src_w];
+            let dst_row = &mut dst[dst_row_start..dst_row_start + rw];
+            if rw == src_w {
+                dst_row.copy_from_slice(src_row);
+            } else if use_x_map {
+                for (d, &sx) in dst_row.iter_mut().zip(x_map.iter()) {
+                    *d = src_row[sx as usize];
+                }
+            } else {
+                let mut sx = 0usize;
+                let mut x_err = 0usize;
+                for d in dst_row.iter_mut() {
+                    *d = src_row[sx];
+                    sx += x_step;
+                    x_err += x_rem;
+                    if x_err >= rw {
+                        x_err -= rw;
+                        sx += 1;
+                    }
+                }
+            }
+            prev_sy = sy;
+            prev_dst_row = dst_row_start;
+        }
+        sy += y_step;
+        y_err += y_rem;
+        if y_err >= rh {
+            y_err -= rh;
+            sy += 1;
         }
     }
     (ox, oy, rw, rh)

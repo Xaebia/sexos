@@ -561,6 +561,7 @@ pub fn parse_descriptors(bytes: &[u8]) -> Result<UvcDeviceDescriptors, Descripto
                                 if length < needed {
                                     return Err(DescriptorError::Truncated);
                                 }
+                                intervals.reserve_exact(num_intervals);
                                 for i in 0..num_intervals {
                                     let idx = 26 + i * 4;
                                     let iv = u32::from_le_bytes([
@@ -636,6 +637,7 @@ pub fn parse_descriptors(bytes: &[u8]) -> Result<UvcDeviceDescriptors, Descripto
                                 return Err(DescriptorError::Truncated);
                             }
                             if let Some(stream) = current_streaming.as_mut() {
+                                stream.still_frames.reserve(num_patterns);
                                 for i in 0..num_patterns {
                                     let idx = 5 + i * 4;
                                     let w = u16::from_le_bytes([desc_data[idx], desc_data[idx + 1]]);
