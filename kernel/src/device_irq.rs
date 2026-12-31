@@ -676,9 +676,9 @@ fn fire(index: usize) {
     if let Some((addr, low, true)) = ROUTER.line_rte(index) {
         set_line_mask(addr, low, true);
     }
-    if let FireOutcome::Pending { pd, bit, first } =
-        ROUTER.dispatch(index, crate::ipc_v2::syscall::signal_bound)
-    {
+    // Every routed interrupt counts as a wake source, also one bound to a notification
+    // (a driver that waits on its notification still wakes the machine; #1563).
+    if let Some(pd) = ROUTER.route_pd(index) {
         let wake_bit = if matches!(pd, 4 | 5 | 53) {
             crate::hal::acpi::note_input_activity();
             sex_pdx::power::WAKE_HID as u8
@@ -686,6 +686,10 @@ fn fire(index: usize) {
             sex_pdx::power::WAKE_PME as u8
         };
         crate::hal::acpi::note_wake(wake_bit);
+    }
+    if let FireOutcome::Pending { pd, bit, first } =
+        ROUTER.dispatch(index, crate::ipc_v2::syscall::signal_bound)
+    {
         if first {
             serial_println!(
                 "[device.irq.first] vector={:#x} pd={} bit={}",

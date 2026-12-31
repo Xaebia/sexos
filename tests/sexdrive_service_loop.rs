@@ -5,7 +5,7 @@ use std::sync::{Mutex,mpsc};
 #[macro_export]macro_rules! serial_record{($($t:tt)*)=>{}}
 macro_rules! serial_println{($($t:tt)*)=>{}}
 include!(env!("SEXDRIVE_SERVICE_ABI_SOURCE"));
-pub mod power{pub const OP_DEVICE_SLEEP:u64=0x50F3;}
+pub mod power{pub const OP_DEVICE_SLEEP:u64=0x50F3;pub fn device_sleep_caller_allowed(caller_pd:u32)->bool{caller_pd==0}}
 pub mod fs{pub const BLOCK_READ_DEVICE_RUNS:u64=10;pub const BLOCK_SECOND:u64=16;pub const BLOCK_SECOND_READ:u64=17;pub const BLOCK_SECOND_READ_RUNS:u64=18;}
 const SLOT_NVME_HOST:u64=0;const NVME_LBA_BYTES:u64=BLOCK_SECTOR_SIZE;const WRITE_PROOF_LBA:u64=2047;
 #[derive(Clone,Copy)]struct RegionView{virtual_address:u64}
@@ -78,7 +78,7 @@ fn block_shutdown()->u64{EFFECTS.lock().unwrap().device.push((BLOCK_SHUTDOWN,0,0
 // sleep context is captured, so a wake without one acks failure.
 use std::sync::atomic::Ordering;
 #[path="../apps/sexdrive/src/controller_ready.rs"]mod controller_ready;
-mod apst{pub const FID_APST:u32=0x0C;}
+mod apst{pub const FID_APST:u32=0x0C;pub const FID_NUM_QUEUES:u32=0x07;}
 mod ahci{pub fn is_sleeping()->bool{false}pub fn sleep(_:bool)->bool{true}}
 pub mod device{pub const D0:u64=0;pub const D3HOT:u64=3;
  pub fn sleep_ack(_:bool,_:u64)->Result<(),u64>{Ok(())}pub fn set_power(_:u64,_:u64)->Result<u64,u64>{Ok(0)}
