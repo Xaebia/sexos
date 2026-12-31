@@ -33,65 +33,1162 @@ pub mod tree;
 use super::{decode_image, encode_png, Format, IoError, Resolver};
 use crate::armature::{mat3_vec_to_roll, Armature, Bone, PoseBone};
 use crate::math::{EulerOrder, Mat3, Mat4, Quat, Vec2, Vec3};
-use crate::mesh::{AttrDomain, ColorAttribute};
-use crate::mesh::{Face, Mesh};
+use crate::mesh::{AttrDomain, ColorAttribute, Face, Mesh};
 use crate::modifiers::Modifier;
 use crate::scene::{Camera, Light, LightKind, Material, Object, ObjectData, ParentType, Scene, Transform};
-use std::collections::{HashMap, HashSet};
-use tree::{object_name, Document, Node, Prop};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write as _};
+use tree::object_name;
 
 const F: Format = Format::Fbx;
+
+/// Security caps matching `tree.rs`.
+const MAX_ARRAY: usize = 16_000_000;
+const MAX_ARRAY_BYTES: usize = 128 << 20;
+const MAX_TOTAL_ARRAY_BYTES: usize = 256 << 20;
+const COMPRESS_MIN: usize = 128;
+
+const FOOT_ID: [u8; 16] = [0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66, 0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e];
+const FOOT_MAGIC: [u8; 16] = [0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e, 0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b];
 
 fn perr(m: impl Into<String>) -> IoError {
     IoError::Parse { format: F, line: None, message: m.into() }
 }
 
-// ---------------------------------------------------------------- shared
+// ---------------------------------------------------------------- fast hashing
 
-/// The `Properties70` entries of a node, by name.
-struct Props<'a>(HashMap<&'a str, &'a Node>);
+#[derive(Default, Clone, Copy)]
+struct FxBuildHasher;
 
-impl<'a> Props<'a> {
-    fn of(n: &'a Node) -> Props<'a> {
-        let mut m = HashMap::new();
-        if let Some(p) = n.child("Properties70") {
-            for c in p.children_named("P") {
-                if let Some(k) = c.str(0) {
-                    m.insert(k, c);
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.add(u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        }
+        let mut tail = 0u64;
+        for &b in chunks.remainder() {
+            tail = (tail << 8) | b as u64;
+        }
+        self.add(tail ^ ((bytes.len() as u64) << 56));
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+
+// ---------------------------------------------------------------- borrowed FBX tree
+
+#[derive(Clone, Copy)]
+struct BinArr<'a> {
+    ty: u8,
+    len: usize,
+    enc: u32,
+    raw: &'a [u8],
+}
+
+enum FProp<'a> {
+    Bool(bool),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Str(Cow<'a, str>),
+    Raw(&'a [u8]),
+    BinArr(BinArr<'a>),
+    ArrI64(Vec<i64>),
+    ArrF64(Vec<f64>),
+}
+
+impl<'a> FProp<'a> {
+    #[inline]
+    fn as_f64(&self) -> Option<f64> {
+        Some(match *self {
+            FProp::Bool(b) => b as i32 as f64,
+            FProp::I16(v) => v as f64,
+            FProp::I32(v) => v as f64,
+            FProp::I64(v) => v as f64,
+            FProp::F32(v) => v as f64,
+            FProp::F64(v) => v,
+            _ => return None,
+        })
+    }
+    #[inline]
+    fn as_i64(&self) -> Option<i64> {
+        Some(match *self {
+            FProp::Bool(b) => b as i64,
+            FProp::I16(v) => v as i64,
+            FProp::I32(v) => v as i64,
+            FProp::I64(v) => v,
+            FProp::F32(v) => v as i64,
+            FProp::F64(v) => v as i64,
+            _ => return None,
+        })
+    }
+    #[inline]
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            FProp::Str(s) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FNode<'a> {
+    name: Cow<'a, str>,
+    props: Vec<FProp<'a>>,
+    children: Vec<FNode<'a>>,
+}
+
+impl<'a> FNode<'a> {
+    #[inline]
+    fn child(&self, name: &str) -> Option<&FNode<'a>> {
+        self.children.iter().find(|c| c.name == name)
+    }
+    #[inline]
+    fn children_named<'b>(&'b self, name: &'b str) -> impl Iterator<Item = &'b FNode<'a>> + 'b {
+        self.children.iter().filter(move |c| c.name == name)
+    }
+    #[inline]
+    fn prop(&self, i: usize) -> Option<&FProp<'a>> {
+        self.props.get(i)
+    }
+    #[inline]
+    fn str(&self, i: usize) -> Option<&str> {
+        self.props.get(i).and_then(FProp::as_str)
+    }
+    #[inline]
+    fn i64(&self, i: usize) -> Option<i64> {
+        self.props.get(i).and_then(FProp::as_i64)
+    }
+    #[inline]
+    fn child_prop(&self, name: &str) -> Option<&FProp<'a>> {
+        self.child(name)?.props.first()
+    }
+    #[inline]
+    fn child_str(&self, name: &str) -> Option<&str> {
+        self.child(name)?.str(0)
+    }
+}
+
+struct FDoc<'a> {
+    version: u32,
+    nodes: Vec<FNode<'a>>,
+}
+
+impl<'a> FDoc<'a> {
+    #[inline]
+    fn get(&self, name: &str) -> Option<&FNode<'a>> {
+        self.nodes.iter().find(|n| n.name == name)
+    }
+}
+
+#[inline]
+fn bytes_to_cow(b: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(b) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(b),
+    }
+}
+
+fn parse_fast(bytes: &[u8]) -> Result<FDoc<'_>, String> {
+    if bytes.starts_with(tree::BINARY_MAGIC) {
+        parse_binary_fast(bytes)
+    } else {
+        parse_ascii_fast(bytes)
+    }
+}
+
+struct BinParser<'a> {
+    b: &'a [u8],
+    pos: usize,
+    wide: bool,
+    array_bytes_budget: usize,
+}
+
+impl<'a> BinParser<'a> {
+    #[inline]
+    fn take(&mut self, n: usize, limit: usize) -> Result<&'a [u8], String> {
+        let end = self.pos.checked_add(n).filter(|&e| e <= limit).ok_or_else(|| format!("truncated at byte {}", self.pos))?;
+        let s = &self.b[self.pos..end];
+        self.pos = end;
+        Ok(s)
+    }
+    #[inline]
+    fn u8(&mut self, limit: usize) -> Result<u8, String> {
+        Ok(self.take(1, limit)?[0])
+    }
+    #[inline]
+    fn u32(&mut self, limit: usize) -> Result<u32, String> {
+        let s = self.take(4, limit)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+    #[inline]
+    fn u64(&mut self, limit: usize) -> Result<u64, String> {
+        let s = self.take(8, limit)?;
+        Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    }
+    #[inline]
+    fn off(&mut self, limit: usize) -> Result<u64, String> {
+        if self.wide {
+            self.u64(limit)
+        } else {
+            self.u32(limit).map(u64::from)
+        }
+    }
+
+    fn node(&mut self, depth: usize, limit: usize) -> Result<Option<FNode<'a>>, String> {
+        if depth > 64 {
+            return Err("nodes nested too deeply".into());
+        }
+        let start = self.pos;
+        let end = self.off(limit)?;
+        let nprops = self.off(limit)?;
+        let _plen = self.off(limit)?;
+        let nlen = self.u8(limit)? as usize;
+        if end == 0 && nprops == 0 && nlen == 0 {
+            return Ok(None);
+        }
+        let name = bytes_to_cow(self.take(nlen, limit)?);
+        let end = usize::try_from(end).map_err(|_| "bad node offset")?;
+        if end < self.pos || end > limit {
+            return Err(format!("node at byte {start} has invalid end offset {end}"));
+        }
+        if nprops > ((end - self.pos) / 2) as u64 {
+            return Err(format!("node {name}: too many properties"));
+        }
+        let mut props = Vec::with_capacity((nprops as usize).min(4096));
+        for _ in 0..nprops {
+            props.push(self.prop(end)?);
+        }
+        let mut children = Vec::new();
+        while self.pos < end {
+            match self.node(depth + 1, end)? {
+                Some(c) => children.push(c),
+                None => break,
+            }
+        }
+        if self.pos > end {
+            return Err(format!("node {name}: payload overruns end offset {end}"));
+        }
+        self.pos = end;
+        Ok(Some(FNode { name, props, children }))
+    }
+
+    fn prop(&mut self, limit: usize) -> Result<FProp<'a>, String> {
+        let t = self.u8(limit)?;
+        Ok(match t {
+            b'C' => FProp::Bool(self.u8(limit)? != 0),
+            b'Y' => {
+                let s = self.take(2, limit)?;
+                FProp::I16(i16::from_le_bytes([s[0], s[1]]))
+            }
+            b'I' => FProp::I32(self.u32(limit)? as i32),
+            b'L' => FProp::I64(self.u64(limit)? as i64),
+            b'F' => FProp::F32(f32::from_bits(self.u32(limit)?)),
+            b'D' => FProp::F64(f64::from_bits(self.u64(limit)?)),
+            b'S' => {
+                let n = self.u32(limit)? as usize;
+                FProp::Str(bytes_to_cow(self.take(n, limit)?))
+            }
+            b'R' => {
+                let n = self.u32(limit)? as usize;
+                FProp::Raw(self.take(n, limit)?)
+            }
+            b'b' | b'c' | b'i' | b'l' | b'f' | b'd' => {
+                let len = self.u32(limit)? as usize;
+                let enc = self.u32(limit)?;
+                let clen = self.u32(limit)? as usize;
+                let elem = match t {
+                    b'b' | b'c' => 1,
+                    b'i' | b'f' => 4,
+                    _ => 8,
+                };
+                if len > MAX_ARRAY {
+                    return Err(format!("array of {len} elements is too large"));
+                }
+                let expected = len.checked_mul(elem).ok_or_else(|| format!("array of {len} elements overflows size"))?;
+                if expected > MAX_ARRAY_BYTES {
+                    return Err(format!("array of {expected} bytes exceeds limit ({MAX_ARRAY_BYTES})"));
+                }
+                let raw = self.take(clen, limit)?;
+                match enc {
+                    0 => {
+                        if raw.len() != expected {
+                            return Err(format!("array holds {} bytes, expected {expected}", raw.len()));
+                        }
+                        if expected > self.array_bytes_budget {
+                            return Err(format!("array data exceeds total document limit ({MAX_TOTAL_ARRAY_BYTES} bytes)"));
+                        }
+                        self.array_bytes_budget -= expected;
+                    }
+                    1 => {
+                        if expected > self.array_bytes_budget {
+                            return Err(format!("array data exceeds total document limit ({MAX_TOTAL_ARRAY_BYTES} bytes)"));
+                        }
+                        self.array_bytes_budget -= expected;
+                    }
+                    e => return Err(format!("unknown array encoding {e}")),
+                }
+                FProp::BinArr(BinArr { ty: t, len, enc, raw })
+            }
+            t => return Err(format!("unknown property type {:?} at byte {}", t as char, self.pos - 1)),
+        })
+    }
+}
+
+fn parse_binary_fast(bytes: &[u8]) -> Result<FDoc<'_>, String> {
+    if bytes.len() < 27 {
+        return Err("file too short".into());
+    }
+    let version = u32::from_le_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
+    let mut r = BinParser { b: bytes, pos: 27, wide: version >= 7500, array_bytes_budget: MAX_TOTAL_ARRAY_BYTES };
+    let mut nodes = Vec::new();
+    while r.pos < bytes.len() {
+        match r.node(0, bytes.len())? {
+            Some(n) => nodes.push(n),
+            None => break,
+        }
+    }
+    Ok(FDoc { version, nodes })
+}
+
+// ---------------------------------------------------------------- streaming binary array decoders
+
+#[inline]
+fn arr_elem_size(ty: u8) -> usize {
+    match ty {
+        b'b' | b'c' => 1,
+        b'i' | b'f' => 4,
+        _ => 8,
+    }
+}
+
+/// Stream raw or zlib-compressed binary FBX array bytes in exact `group_bytes`
+/// chunks (for `group_bytes <= 32`), enforcing exact decompressed byte count.
+fn stream_bin_arr<F>(arr: BinArr<'_>, group_bytes: usize, mut on_group: F) -> Result<(), String>
+where
+    F: FnMut(&[u8]) -> Result<(), String>,
+{
+    let elem = arr_elem_size(arr.ty);
+    let expected = arr.len.checked_mul(elem).ok_or_else(|| format!("array of {} elements overflows size", arr.len))?;
+    if arr.enc == 0 {
+        if arr.raw.len() != expected {
+            return Err(format!("array holds {} bytes, expected {expected}", arr.raw.len()));
+        }
+        for c in arr.raw.chunks_exact(group_bytes) {
+            on_group(c)?;
+        }
+        return Ok(());
+    }
+    let mut dec = flate2::read::ZlibDecoder::new(arr.raw);
+    let mut buf = [0u8; 32768];
+    let mut carry = [0u8; 32];
+    let mut carry_len = 0usize;
+    let mut total_read = 0usize;
+    loop {
+        let n = dec.read(&mut buf).map_err(|e| format!("bad compressed array: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.checked_add(n).ok_or("compressed array size overflow")?;
+        if total_read > expected {
+            return Err(format!("array holds more than expected {expected} bytes"));
+        }
+        let mut slice = &buf[..n];
+        if carry_len > 0 {
+            let need = group_bytes - carry_len;
+            if slice.len() < need {
+                carry[carry_len..carry_len + slice.len()].copy_from_slice(slice);
+                carry_len += slice.len();
+                continue;
+            }
+            carry[carry_len..group_bytes].copy_from_slice(&slice[..need]);
+            on_group(&carry[..group_bytes])?;
+            carry_len = 0;
+            slice = &slice[need..];
+        }
+        let chunks = slice.chunks_exact(group_bytes);
+        let rem = chunks.remainder();
+        for c in chunks {
+            on_group(c)?;
+        }
+        if !rem.is_empty() {
+            carry[..rem.len()].copy_from_slice(rem);
+            carry_len = rem.len();
+        }
+    }
+    if total_read != expected {
+        return Err(format!("array holds {total_read} bytes, expected {expected}"));
+    }
+    Ok(())
+}
+
+#[inline]
+fn init_arr_cap(arr: BinArr<'_>, group_elems: usize) -> usize {
+    let elem = arr_elem_size(arr.ty);
+    let items = arr.len / group_elems.max(1);
+    if arr.enc == 0 {
+        items
+    } else {
+        items.min(arr.raw.len().saturating_mul(8) / (elem * group_elems).max(1)).min(65_536)
+    }
+}
+
+fn decode_vertices(prop: &FProp<'_>) -> Result<Vec<Vec3>, IoError> {
+    match prop {
+        FProp::BinArr(arr) => {
+            let mut out = Vec::with_capacity(init_arr_cap(*arr, 3));
+            match arr.ty {
+                b'd' => stream_bin_arr(*arr, 24, |c| {
+                    let x = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32;
+                    let y = f64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]) as f32;
+                    let z = f64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]) as f32;
+                    out.push(Vec3::new(x, y, z));
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'f' => stream_bin_arr(*arr, 12, |c| {
+                    let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let y = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                    let z = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+                    out.push(Vec3::new(x, y, z));
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'i' => stream_bin_arr(*arr, 12, |c| {
+                    let x = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32;
+                    let y = i32::from_le_bytes([c[4], c[5], c[6], c[7]]) as f32;
+                    let z = i32::from_le_bytes([c[8], c[9], c[10], c[11]]) as f32;
+                    out.push(Vec3::new(x, y, z));
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'l' => stream_bin_arr(*arr, 24, |c| {
+                    let x = i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32;
+                    let y = i64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]) as f32;
+                    let z = i64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]) as f32;
+                    out.push(Vec3::new(x, y, z));
+                    Ok(())
+                })
+                .map_err(perr)?,
+                _ => stream_bin_arr(*arr, 3, |c| {
+                    out.push(Vec3::new((c[0] != 0) as i32 as f32, (c[1] != 0) as i32 as f32, (c[2] != 0) as i32 as f32));
+                    Ok(())
+                })
+                .map_err(perr)?,
+            }
+            Ok(out)
+        }
+        FProp::ArrF64(v) => Ok(v.chunks_exact(3).map(|c| Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32)).collect()),
+        FProp::ArrI64(v) => Ok(v.chunks_exact(3).map(|c| Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32)).collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn decode_pvi(prop: &FProp<'_>, nverts: usize, gname: &str) -> Result<(Vec<std::ops::Range<usize>>, Vec<u32>, Vec<u32>), IoError> {
+    let cap = match prop {
+        FProp::BinArr(arr) => init_arr_cap(*arr, 1),
+        FProp::ArrI64(v) => v.len(),
+        FProp::ArrF64(v) => v.len(),
+        _ => 0,
+    };
+    let mut polys: Vec<std::ops::Range<usize>> = Vec::with_capacity(cap / 4);
+    let mut corner_vert = Vec::with_capacity(cap);
+    let mut corner_poly = Vec::with_capacity(cap);
+    let mut start = 0usize;
+    let mut idx = 0usize;
+
+    let mut push_raw = |raw: i64| -> Result<(), String> {
+        let (v, end) = if raw < 0 { (!raw, true) } else { (raw, false) };
+        if v as usize >= nverts {
+            return Err(format!("{gname}: polygon vertex {v} out of range"));
+        }
+        corner_vert.push(v as u32);
+        corner_poly.push(polys.len() as u32);
+        idx += 1;
+        if end {
+            polys.push(start..idx);
+            start = idx;
+        }
+        Ok(())
+    };
+
+    match prop {
+        FProp::BinArr(arr) => match arr.ty {
+            b'i' => stream_bin_arr(*arr, 4, |c| push_raw(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64)).map_err(perr)?,
+            b'l' => stream_bin_arr(*arr, 8, |c| push_raw(i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))).map_err(perr)?,
+            b'd' => stream_bin_arr(*arr, 8, |c| push_raw(f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as i64)).map_err(perr)?,
+            b'f' => stream_bin_arr(*arr, 4, |c| push_raw(f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64)).map_err(perr)?,
+            _ => stream_bin_arr(*arr, 1, |c| push_raw((c[0] != 0) as i64)).map_err(perr)?,
+        },
+        FProp::ArrI64(v) => {
+            for &raw in v {
+                push_raw(raw).map_err(perr)?;
+            }
+        }
+        FProp::ArrF64(v) => {
+            for &raw in v {
+                push_raw(raw as i64).map_err(perr)?;
+            }
+        }
+        p => {
+            if let Some(raw) = p.as_i64() {
+                push_raw(raw).map_err(perr)?;
+            }
+        }
+    }
+    if start < corner_vert.len() {
+        corner_poly.truncate(start);
+        corner_vert.truncate(start);
+    }
+    Ok((polys, corner_vert, corner_poly))
+}
+
+fn decode_i64s(prop: &FProp<'_>) -> Result<Vec<i64>, IoError> {
+    match prop {
+        FProp::BinArr(arr) => {
+            let mut out = Vec::with_capacity(init_arr_cap(*arr, 1));
+            match arr.ty {
+                b'i' => stream_bin_arr(*arr, 4, |c| {
+                    out.push(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'l' => stream_bin_arr(*arr, 8, |c| {
+                    out.push(i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'd' => stream_bin_arr(*arr, 8, |c| {
+                    out.push(f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as i64);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'f' => stream_bin_arr(*arr, 4, |c| {
+                    out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                _ => stream_bin_arr(*arr, 1, |c| {
+                    out.push((c[0] != 0) as i64);
+                    Ok(())
+                })
+                .map_err(perr)?,
+            }
+            Ok(out)
+        }
+        FProp::ArrI64(v) => Ok(v.clone()),
+        FProp::ArrF64(v) => Ok(v.iter().map(|&x| x as i64).collect()),
+        p => Ok(p.as_i64().map_or_else(Vec::new, |v| vec![v])),
+    }
+}
+
+fn decode_i32s(prop: &FProp<'_>) -> Result<Vec<i32>, IoError> {
+    match prop {
+        FProp::BinArr(arr) => {
+            let mut out = Vec::with_capacity(init_arr_cap(*arr, 1));
+            match arr.ty {
+                b'i' => stream_bin_arr(*arr, 4, |c| {
+                    out.push(i32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'l' => stream_bin_arr(*arr, 8, |c| {
+                    out.push(i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as i32);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'd' => stream_bin_arr(*arr, 8, |c| {
+                    out.push(f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as i32);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'f' => stream_bin_arr(*arr, 4, |c| {
+                    out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i32);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                _ => stream_bin_arr(*arr, 1, |c| {
+                    out.push((c[0] != 0) as i32);
+                    Ok(())
+                })
+                .map_err(perr)?,
+            }
+            Ok(out)
+        }
+        FProp::ArrI64(v) => Ok(v.iter().map(|&x| x as i32).collect()),
+        FProp::ArrF64(v) => Ok(v.iter().map(|&x| x as i32).collect()),
+        p => Ok(p.as_i64().map_or_else(Vec::new, |v| vec![v as i32])),
+    }
+}
+
+fn decode_f32s(prop: &FProp<'_>) -> Result<Vec<f32>, IoError> {
+    match prop {
+        FProp::BinArr(arr) => {
+            let mut out = Vec::with_capacity(init_arr_cap(*arr, 1));
+            match arr.ty {
+                b'd' => stream_bin_arr(*arr, 8, |c| {
+                    out.push(f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'f' => stream_bin_arr(*arr, 4, |c| {
+                    out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'i' => stream_bin_arr(*arr, 4, |c| {
+                    out.push(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'l' => stream_bin_arr(*arr, 8, |c| {
+                    out.push(i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                _ => stream_bin_arr(*arr, 1, |c| {
+                    out.push((c[0] != 0) as i32 as f32);
+                    Ok(())
+                })
+                .map_err(perr)?,
+            }
+            Ok(out)
+        }
+        FProp::ArrF64(v) => Ok(v.iter().map(|&x| x as f32).collect()),
+        FProp::ArrI64(v) => Ok(v.iter().map(|&x| x as f32).collect()),
+        p => Ok(p.as_f64().map_or_else(Vec::new, |v| vec![v as f32])),
+    }
+}
+
+fn decode_vec2s(prop: &FProp<'_>) -> Result<Vec<Vec2>, IoError> {
+    match prop {
+        FProp::BinArr(arr) => {
+            let mut out = Vec::with_capacity(init_arr_cap(*arr, 2));
+            match arr.ty {
+                b'd' => stream_bin_arr(*arr, 16, |c| {
+                    let x = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32;
+                    let y = f64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]) as f32;
+                    out.push(Vec2::new(x, y));
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'f' => stream_bin_arr(*arr, 8, |c| {
+                    let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let y = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                    out.push(Vec2::new(x, y));
+                    Ok(())
+                })
+                .map_err(perr)?,
+                _ => {
+                    let fs = decode_f32s(prop)?;
+                    return Ok(fs.chunks_exact(2).map(|c| Vec2::new(c[0], c[1])).collect());
+                }
+            }
+            Ok(out)
+        }
+        FProp::ArrF64(v) => Ok(v.chunks_exact(2).map(|c| Vec2::new(c[0] as f32, c[1] as f32)).collect()),
+        FProp::ArrI64(v) => Ok(v.chunks_exact(2).map(|c| Vec2::new(c[0] as f32, c[1] as f32)).collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn decode_rgba(prop: &FProp<'_>) -> Result<Vec<[f32; 4]>, IoError> {
+    match prop {
+        FProp::BinArr(arr) => {
+            let mut out = Vec::with_capacity(init_arr_cap(*arr, 4));
+            match arr.ty {
+                b'd' => stream_bin_arr(*arr, 32, |c| {
+                    let r = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32;
+                    let g = f64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]) as f32;
+                    let b = f64::from_le_bytes([c[16], c[17], c[18], c[19], c[20], c[21], c[22], c[23]]) as f32;
+                    let a = f64::from_le_bytes([c[24], c[25], c[26], c[27], c[28], c[29], c[30], c[31]]) as f32;
+                    out.push([r, g, b, a]);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'f' => stream_bin_arr(*arr, 16, |c| {
+                    let r = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let g = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                    let b = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+                    let a = f32::from_le_bytes([c[12], c[13], c[14], c[15]]);
+                    out.push([r, g, b, a]);
+                    Ok(())
+                })
+                .map_err(perr)?,
+                _ => {
+                    let fs = decode_f32s(prop)?;
+                    return Ok(fs.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect());
+                }
+            }
+            Ok(out)
+        }
+        FProp::ArrF64(v) => Ok(v.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]).collect()),
+        FProp::ArrI64(v) => Ok(v.chunks_exact(4).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]).collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn decode_mat4(prop: &FProp<'_>) -> Result<Option<Mat4>, IoError> {
+    match prop {
+        FProp::BinArr(arr) if arr.len == 16 => {
+            let mut a = [0f32; 16];
+            let mut k = 0usize;
+            match arr.ty {
+                b'd' => stream_bin_arr(*arr, 8, |c| {
+                    a[k] = f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32;
+                    k += 1;
+                    Ok(())
+                })
+                .map_err(perr)?,
+                b'f' => stream_bin_arr(*arr, 4, |c| {
+                    a[k] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    k += 1;
+                    Ok(())
+                })
+                .map_err(perr)?,
+                _ => {
+                    let fs = decode_f32s(prop)?;
+                    if fs.len() != 16 {
+                        return Ok(None);
+                    }
+                    a.copy_from_slice(&fs);
+                }
+            }
+            Ok(Some(Mat4::from_cols_array(a)))
+        }
+        FProp::ArrF64(v) if v.len() == 16 => Ok(mat_from(v)),
+        FProp::ArrI64(v) if v.len() == 16 => {
+            let mut a = [0f32; 16];
+            for (dst, &src) in a.iter_mut().zip(v) {
+                *dst = src as f32;
+            }
+            Ok(Some(Mat4::from_cols_array(a)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn decode_first_i64(prop: &FProp<'_>) -> Option<i64> {
+    match prop {
+        FProp::ArrI64(v) => v.first().copied(),
+        FProp::ArrF64(v) => v.first().map(|&x| x as i64),
+        FProp::BinArr(arr) if arr.len >= 1 => decode_i64s(prop).ok()?.first().copied(),
+        p => p.as_i64(),
+    }
+}
+
+// ---------------------------------------------------------------- zero-copy streaming ASCII parser
+
+#[inline]
+fn parse_i64_fast(b: &[u8]) -> Option<i64> {
+    if b.is_empty() {
+        return None;
+    }
+    let (neg, digits) = match b[0] {
+        b'-' => (true, &b[1..]),
+        b'+' => (false, &b[1..]),
+        _ => (false, b),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    if neg {
+        let mut acc: i64 = 0;
+        for &c in digits {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            acc = acc.checked_mul(10)?.checked_sub((c - b'0') as i64)?;
+        }
+        Some(acc)
+    } else {
+        let mut acc: i64 = 0;
+        for &c in digits {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            acc = acc.checked_mul(10)?.checked_add((c - b'0') as i64)?;
+        }
+        Some(acc)
+    }
+}
+
+#[inline]
+fn parse_ascii_num(w: &str) -> Option<FProp<'static>> {
+    if let Some(v) = parse_i64_fast(w.as_bytes()) {
+        return Some(FProp::I64(v));
+    }
+    w.parse::<f64>().ok().map(FProp::F64)
+}
+
+struct AsciiParser<'a> {
+    s: &'a str,
+    b: &'a [u8],
+    pos: usize,
+    line: usize,
+}
+
+impl<'a> AsciiParser<'a> {
+    #[inline]
+    fn err(&self, m: &str) -> String {
+        format!("line {}: {m}", self.line)
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        let b = self.b;
+        let mut i = self.pos;
+        while i < b.len() {
+            match b[i] {
+                b'\n' => {
+                    self.line += 1;
+                    i += 1;
+                }
+                b' ' | b'\t' | b'\r' | 0x0b | 0x0c => i += 1,
+                b';' => {
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        self.pos = i;
+    }
+
+    #[inline]
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.b.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn is_word_byte(c: u8) -> bool {
+        !c.is_ascii_whitespace() && !matches!(c, b',' | b'{' | b'}' | b'"' | b';' | b':')
+    }
+
+    fn parse_string(&mut self) -> Result<Cow<'a, str>, String> {
+        self.pos += 1; // skip opening '"'
+        let start = self.pos;
+        let mut i = start;
+        let b = self.b;
+        let mut has_amp = false;
+        while i < b.len() && b[i] != b'"' {
+            if b[i] == b'\n' {
+                self.line += 1;
+            } else if b[i] == b'&' {
+                has_amp = true;
+            }
+            i += 1;
+        }
+        if i >= b.len() {
+            return Err(self.err("unterminated string"));
+        }
+        let raw = &self.s[start..i];
+        self.pos = i + 1;
+        if !has_amp {
+            Ok(Cow::Borrowed(raw))
+        } else {
+            Ok(Cow::Owned(raw.replace("&quot;", "\"").replace("&cr;", "\r").replace("&lf;", "\n")))
+        }
+    }
+
+    fn parse_word(&mut self) -> Result<&'a str, String> {
+        let start = self.pos;
+        let b = self.b;
+        let mut i = start;
+        while i < b.len() && Self::is_word_byte(b[i]) {
+            i += 1;
+        }
+        if i == start {
+            return Err(self.err(&format!("unexpected character {:?}", b[start] as char)));
+        }
+        self.pos = i;
+        Ok(&self.s[start..i])
+    }
+
+    fn parse_array(&mut self) -> Result<FProp<'a>, String> {
+        self.pos += 1; // skip '*'
+        let start = self.pos;
+        while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        let n = self.s[start..self.pos].parse::<usize>().map_err(|_| self.err("bad array count"))?;
+        if self.peek() != Some(b'{') {
+            return Err(self.err("expected { after array count"));
+        }
+        self.pos += 1;
+        // Expect `a:` (any key followed by `:`).
+        self.skip_ws();
+        let kstart = self.pos;
+        while self.pos < self.b.len() && Self::is_word_byte(self.b[self.pos]) {
+            self.pos += 1;
+        }
+        if self.pos == kstart || self.b.get(self.pos) != Some(&b':') {
+            return Err(self.err("expected a: in array"));
+        }
+        self.pos += 1;
+        if n > MAX_ARRAY {
+            return Err(self.err(&format!("array of {n} elements is too large")));
+        }
+        let rem = self.b.len().saturating_sub(self.pos);
+        let init_cap = n.min(rem / 2).min(65_536);
+        let mut ints: Vec<i64> = Vec::with_capacity(init_cap);
+        let mut floats: Option<Vec<f64>> = None;
+        loop {
+            self.skip_ws();
+            let Some(&c) = self.b.get(self.pos) else {
+                return Err(self.err("unterminated array"));
+            };
+            match c {
+                b',' => {
+                    self.pos += 1;
+                }
+                b'}' => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => {
+                    let w = self.parse_word()?;
+                    if let Some(v) = parse_i64_fast(w.as_bytes()) {
+                        match &mut floats {
+                            Some(f) => f.push(v as f64),
+                            None => ints.push(v),
+                        }
+                    } else if let Ok(v) = w.parse::<f64>() {
+                        let f = floats.get_or_insert_with(|| {
+                            let mut fv = Vec::with_capacity(ints.len().max(init_cap));
+                            fv.extend(ints.iter().map(|&i| i as f64));
+                            fv
+                        });
+                        f.push(v);
+                    } else {
+                        return Err(self.err(&format!("bad number {w:?} in array")));
+                    }
                 }
             }
         }
-        Props(m)
+        Ok(match floats {
+            Some(f) => FProp::ArrF64(f),
+            None => FProp::ArrI64(ints),
+        })
+    }
+
+    fn parse_value(&mut self) -> Result<FProp<'a>, String> {
+        let Some(c) = self.peek() else {
+            return Err(self.err("expected a value"));
+        };
+        match c {
+            b'"' => Ok(FProp::Str(self.parse_string()?)),
+            b'*' => self.parse_array(),
+            c if Self::is_word_byte(c) => {
+                let w = self.parse_word()?;
+                if self.b.get(self.pos) == Some(&b':') {
+                    return Err(self.err("expected a value"));
+                }
+                Ok(parse_ascii_num(w).unwrap_or(FProp::Str(Cow::Borrowed(w))))
+            }
+            _ => Err(self.err("expected a value")),
+        }
+    }
+
+    #[inline]
+    fn starts_value(&mut self) -> bool {
+        let Some(c) = self.peek() else { return false };
+        match c {
+            b'"' | b'*' => true,
+            c if Self::is_word_byte(c) => {
+                // Distinguish a word value from `Key:` (which starts the next node).
+                let mut i = self.pos;
+                while i < self.b.len() && Self::is_word_byte(self.b[i]) {
+                    i += 1;
+                }
+                self.b.get(i) != Some(&b':')
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_nodes(&mut self, nested: bool, depth: usize) -> Result<Vec<FNode<'a>>, String> {
+        if depth > 64 {
+            return Err(self.err("nodes nested too deeply"));
+        }
+        let mut out = Vec::new();
+        loop {
+            match self.peek() {
+                None if !nested => return Ok(out),
+                None => return Err("unexpected end of file (missing })".into()),
+                Some(b'}') if nested => {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                Some(c) if Self::is_word_byte(c) => {
+                    let key = self.parse_word()?;
+                    if self.b.get(self.pos) != Some(&b':') {
+                        return Err(self.err(&format!("unexpected {key:?}")));
+                    }
+                    self.pos += 1;
+                    let mut node = FNode { name: Cow::Borrowed(key), props: Vec::new(), children: Vec::new() };
+                    if self.starts_value() {
+                        node.props.push(self.parse_value()?);
+                        while self.peek() == Some(b',') {
+                            self.pos += 1;
+                            if self.starts_value() {
+                                node.props.push(self.parse_value()?);
+                            }
+                        }
+                    }
+                    if self.peek() == Some(b'{') {
+                        self.pos += 1;
+                        node.children = self.parse_nodes(true, depth + 1)?;
+                    }
+                    out.push(node);
+                }
+                Some(c) => return Err(self.err(&format!("unexpected {:?}", c as char))),
+            }
+        }
+    }
+}
+
+fn parse_ascii_fast(bytes: &[u8]) -> Result<FDoc<'_>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "neither a binary FBX nor UTF-8 text".to_string())?;
+    let mut p = AsciiParser { s: text, b: text.as_bytes(), pos: 0, line: 1 };
+    let nodes = p.parse_nodes(false, 0)?;
+    let version = nodes
+        .iter()
+        .find(|n| n.name == "FBXHeaderExtension")
+        .and_then(|h| h.child("FBXVersion"))
+        .and_then(|v| v.i64(0))
+        .unwrap_or(7400) as u32;
+    if nodes.is_empty() {
+        return Err("no FBX nodes".into());
+    }
+    Ok(FDoc { version, nodes })
+}
+
+// ---------------------------------------------------------------- shared
+
+/// The `Properties70` entries of a node, borrowed without allocation for typical nodes.
+enum Props<'a> {
+    Empty,
+    Slice(&'a [FNode<'a>]),
+    Map(FxHashMap<&'a str, &'a FNode<'a>>),
+}
+
+impl<'a> Props<'a> {
+    fn of(n: &'a FNode<'a>) -> Props<'a> {
+        let Some(p) = n.child("Properties70") else {
+            return Props::Empty;
+        };
+        if p.children.is_empty() {
+            Props::Empty
+        } else if p.children.len() <= 32 {
+            Props::Slice(&p.children)
+        } else {
+            let mut m = FxHashMap::with_capacity_and_hasher(p.children.len(), FxBuildHasher);
+            for c in &p.children {
+                if c.name == "P" {
+                    if let Some(k) = c.str(0) {
+                        m.insert(k, c);
+                    }
+                }
+            }
+            Props::Map(m)
+        }
+    }
+    #[inline]
+    fn get_node(&self, k: &str) -> Option<&'a FNode<'a>> {
+        match self {
+            Props::Empty => None,
+            Props::Slice(s) => s.iter().rev().find(|c| c.name == "P" && c.str(0) == Some(k)),
+            Props::Map(m) => m.get(k).copied(),
+        }
     }
     /// Values start after name, type, label and flags.
-    fn values(&self, k: &str) -> &'a [Prop] {
-        self.0.get(k).map_or(&[], |n| n.props.get(4..).unwrap_or(&[]))
+    #[inline]
+    fn values(&self, k: &str) -> &'a [FProp<'a>] {
+        self.get_node(k).map_or(&[], |n| n.props.get(4..).unwrap_or(&[]))
     }
+    #[inline]
     fn num(&self, k: &str, d: f64) -> f64 {
-        self.values(k).first().and_then(Prop::as_f64).unwrap_or(d)
+        self.values(k).first().and_then(FProp::as_f64).unwrap_or(d)
     }
+    #[inline]
     fn vec3(&self, k: &str, d: [f64; 3]) -> [f64; 3] {
         let v = self.values(k);
         if v.len() >= 3 {
-            [0, 1, 2].map(|i| v[i].as_f64().unwrap_or(d[i]))
+            [v[0].as_f64().unwrap_or(d[0]), v[1].as_f64().unwrap_or(d[1]), v[2].as_f64().unwrap_or(d[2])]
         } else {
             d
         }
     }
+    #[inline]
+    fn opt_vec3(&self, k: &str) -> Option<[f64; 3]> {
+        let v = self.values(k);
+        (v.len() >= 3).then(|| [v[0].as_f64().unwrap_or(0.0), v[1].as_f64().unwrap_or(0.0), v[2].as_f64().unwrap_or(0.0)])
+    }
+    #[inline]
     fn has(&self, k: &str) -> bool {
-        self.0.contains_key(k)
+        self.get_node(k).is_some()
     }
 }
 
+#[inline]
 fn v3(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32)
 }
 
+#[inline]
 fn mat3_to_mat4(m: Mat3) -> Mat4 {
     m.to_mat4()
 }
 
 /// FBX `RotationOrder` (XYZ, XZY, YZX, YXZ, ZXY, ZYX, SphericXYZ).
+#[inline]
 fn euler_order(fbx: i64) -> EulerOrder {
     match fbx {
         1 => EulerOrder::XZY,
@@ -103,41 +1200,80 @@ fn euler_order(fbx: i64) -> EulerOrder {
     }
 }
 
+#[inline]
 fn euler_deg(d: [f64; 3], order: EulerOrder) -> Mat4 {
     mat3_to_mat4(Mat3::from_euler([d[0].to_radians() as f32, d[1].to_radians() as f32, d[2].to_radians() as f32], order))
 }
 
 /// A Model's local matrix, in file axes and units:
 /// `T Roff Rp Rpre R Rpost⁻¹ Rp⁻¹ Soff Sp S Sp⁻¹`.
-fn model_local(p: &Props) -> Mat4 {
+fn model_local(p: &Props<'_>) -> Mat4 {
     let order = euler_order(p.num("RotationOrder", 0.0) as i64);
     let t = Mat4::translation(v3(p.vec3("Lcl Translation", [0.0; 3])));
     let r = euler_deg(p.vec3("Lcl Rotation", [0.0; 3]), order);
-    let s = Mat4::from_trs(Vec3::ZERO, Quat::IDENTITY, v3(p.vec3("Lcl Scaling", [1.0; 3])));
-    let roff = Mat4::translation(v3(p.vec3("RotationOffset", [0.0; 3])));
-    let rp = Mat4::translation(v3(p.vec3("RotationPivot", [0.0; 3])));
-    let soff = Mat4::translation(v3(p.vec3("ScalingOffset", [0.0; 3])));
-    let sp = Mat4::translation(v3(p.vec3("ScalingPivot", [0.0; 3])));
-    let pre = euler_deg(p.vec3("PreRotation", [0.0; 3]), EulerOrder::XYZ);
-    let post = euler_deg(p.vec3("PostRotation", [0.0; 3]), EulerOrder::XYZ);
-    t * roff * rp * pre * r * post.inverse() * rp.inverse() * soff * sp * s * sp.inverse()
+    let s_v = v3(p.vec3("Lcl Scaling", [1.0; 3]));
+    let s = Mat4::from_trs(Vec3::ZERO, Quat::IDENTITY, s_v);
+    let roff = p.opt_vec3("RotationOffset");
+    let rp = p.opt_vec3("RotationPivot");
+    let soff = p.opt_vec3("ScalingOffset");
+    let sp = p.opt_vec3("ScalingPivot");
+    let pre = p.opt_vec3("PreRotation");
+    let post = p.opt_vec3("PostRotation");
+    if roff.is_none() && rp.is_none() && soff.is_none() && sp.is_none() && pre.is_none() && post.is_none() {
+        return t * r * s;
+    }
+    let mut m = t;
+    if let Some(v) = roff {
+        m = m * Mat4::translation(v3(v));
+    }
+    if let Some(v) = rp {
+        m = m * Mat4::translation(v3(v));
+    }
+    if let Some(v) = pre {
+        m = m * euler_deg(v, EulerOrder::XYZ);
+    }
+    m = m * r;
+    if let Some(v) = post {
+        m = m * euler_deg(v, EulerOrder::XYZ).inverse();
+    }
+    if let Some(v) = rp {
+        m = m * Mat4::translation(-v3(v));
+    }
+    if let Some(v) = soff {
+        m = m * Mat4::translation(v3(v));
+    }
+    if let Some(v) = sp {
+        let spv = v3(v);
+        m = m * Mat4::translation(spv) * s * Mat4::translation(-spv);
+    } else {
+        m = m * s;
+    }
+    m
 }
 
 /// The geometric transform (object offset applied to the geometry only).
-fn geometric(p: &Props) -> Mat4 {
-    let t = v3(p.vec3("GeometricTranslation", [0.0; 3]));
-    let r = euler_deg(p.vec3("GeometricRotation", [0.0; 3]), EulerOrder::XYZ);
-    let s = v3(p.vec3("GeometricScaling", [1.0; 3]));
-    Mat4::translation(t) * r * Mat4::from_trs(Vec3::ZERO, Quat::IDENTITY, s)
+fn geometric(p: &Props<'_>) -> Option<Mat4> {
+    let gt = p.opt_vec3("GeometricTranslation");
+    let gr = p.opt_vec3("GeometricRotation");
+    let gs = p.opt_vec3("GeometricScaling");
+    if gt.is_none() && gr.is_none() && gs.is_none() {
+        return None;
+    }
+    let t = v3(gt.unwrap_or([0.0; 3]));
+    let r = euler_deg(gr.unwrap_or([0.0; 3]), EulerOrder::XYZ);
+    let s = v3(gs.unwrap_or([1.0; 3]));
+    Some(Mat4::translation(t) * r * Mat4::from_trs(Vec3::ZERO, Quat::IDENTITY, s))
 }
 
 /// Rotation turning scene camera axes (look -Z, up +Y) into FBX camera axes
 /// (look +X, up +Y): -90° about Y.
+#[inline]
 fn cam_fix() -> Mat4 {
     Mat4::from_trs(Vec3::ZERO, Quat::from_axis_angle(Vec3::Y, -core::f32::consts::FRAC_PI_2), Vec3::ONE)
 }
 
 /// Rotation turning scene light axes (-Z) into FBX light axes (-Y): -90° about X.
+#[inline]
 fn light_fix() -> Mat4 {
     Mat4::from_trs(Vec3::ZERO, Quat::from_axis_angle(Vec3::X, -core::f32::consts::FRAC_PI_2), Vec3::ONE)
 }
@@ -153,23 +1289,17 @@ fn mat_from(v: &[f64]) -> Option<Mat4> {
     })
 }
 
-fn mat_to(m: &Mat4) -> Vec<f64> {
-    m.to_cols_array().iter().map(|&x| x as f64).collect()
-}
-
 // ---------------------------------------------------------------- import
 
 /// The file-to-scene axis change as a signed permutation, from GlobalSettings.
-fn axis_matrix(gs: &Props) -> Mat3 {
+fn axis_matrix(gs: &Props<'_>) -> Mat3 {
     let axis = |k: &str, d: f64| (gs.num(k, d) as i64).clamp(0, 2) as usize;
     let sign = |k: &str| if gs.num(k, 1.0) < 0.0 { -1.0f32 } else { 1.0 };
     let (up, front, coord) = (axis("UpAxis", 1.0), axis("FrontAxis", 2.0), axis("CoordAxis", 0.0));
     let (us, fs, cs) = (sign("UpAxisSign"), sign("FrontAxisSign"), sign("CoordAxisSign"));
     if up == front || up == coord || front == coord {
-        // Inconsistent settings: assume the Y-up default.
-        return axis_matrix(&Props(HashMap::new()));
+        return axis_matrix(&Props::Empty);
     }
-    // Scene X = coord, Z = up, -Y = front. Column j is where file axis j goes.
     let mut cols = [Vec3::ZERO; 3];
     cols[coord] = Vec3::X * cs;
     cols[up] = Vec3::Z * us;
@@ -179,134 +1309,195 @@ fn axis_matrix(gs: &Props) -> Mat3 {
 
 struct ModelInfo<'a> {
     id: i64,
-    node: &'a Node,
-    name: String,
-    kind: String,
+    node: &'a FNode<'a>,
+    name: &'a str,
+    kind: &'a str,
     props: Props<'a>,
 }
 
 struct Ctx<'a> {
-    objects: HashMap<i64, &'a Node>,
+    objects: FxHashMap<i64, &'a FNode<'a>>,
     /// child -> [(parent, property)] in file order.
-    parents: HashMap<i64, Vec<(i64, Option<String>)>>,
+    parents: FxHashMap<i64, Vec<(i64, Option<&'a str>)>>,
     /// parent -> [(child, property)] in file order.
-    children: HashMap<i64, Vec<(i64, Option<String>)>>,
+    children: FxHashMap<i64, Vec<(i64, Option<&'a str>)>>,
 }
 
 impl<'a> Ctx<'a> {
+    #[inline]
     fn class(&self, id: i64) -> Option<&'a str> {
-        self.objects.get(&id).map(|n| n.name.as_str())
+        self.objects.get(&id).map(|n| n.name.as_ref())
     }
-    fn kids(&self, id: i64, class: &str) -> Vec<i64> {
-        self.children.get(&id).map_or_else(Vec::new, |v| v.iter().filter(|(c, _)| self.class(*c) == Some(class)).map(|(c, _)| *c).collect())
+    #[inline]
+    fn kids<'b>(&'b self, id: i64, class: &'b str) -> impl Iterator<Item = i64> + 'b {
+        self.children
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter(move |(c, _)| self.class(*c) == Some(class))
+            .map(|(c, _)| *c)
     }
-    fn kids_prop(&self, id: i64, class: &str) -> Vec<(i64, Option<String>)> {
-        self.children.get(&id).map_or_else(Vec::new, |v| v.iter().filter(|(c, _)| self.class(*c) == Some(class)).cloned().collect())
+    #[inline]
+    fn kids_prop<'b>(&'b self, id: i64, class: &'b str) -> impl Iterator<Item = (i64, Option<&'a str>)> + 'b {
+        self.children
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter(move |(c, _)| self.class(*c) == Some(class))
+            .copied()
     }
-    fn parents_of(&self, id: i64, class: &str) -> Vec<i64> {
-        self.parents.get(&id).map_or_else(Vec::new, |v| v.iter().filter(|(p, _)| self.class(*p) == Some(class)).map(|(p, _)| *p).collect())
+    #[inline]
+    fn parents_of<'b>(&'b self, id: i64, class: &'b str) -> impl Iterator<Item = i64> + 'b {
+        self.parents
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .filter(move |(p, _)| self.class(*p) == Some(class))
+            .map(|(p, _)| *p)
     }
 }
 
-/// Read a layer element's per-corner values as a flat `corner_vert.len() * stride`
-/// vector of numbers, for polygon corners `corner_vert` (control point of each
-/// corner) and polygon of each corner `corner_poly`.
-fn layer_values(le: &Node, data_name: &str, index_name: &str, stride: usize, corner_vert: &[u32], corner_poly: &[u32], nverts: usize) -> Option<Vec<f64>> {
-    let data = le.child_f64s(data_name)?;
-    let mapping = le.child_str("MappingInformationType").unwrap_or("ByPolygonVertex");
-    let reference = le.child_str("ReferenceInformationType").unwrap_or("Direct");
-    let index = if reference == "IndexToDirect" || reference == "Index" { le.child_i64s(index_name) } else { None };
-    let n = data.len() / stride;
-    let total = corner_vert.len().checked_mul(stride)?;
-    let mut out = Vec::with_capacity(total);
-    let push_at = |out: &mut Vec<f64>, i: usize| {
-        let j = match &index {
+#[derive(Clone, Copy)]
+enum LayerMap {
+    ByPolygonVertex,
+    ByVertex,
+    ByPolygon,
+    AllSame,
+}
+
+impl LayerMap {
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ByPolygonVertex" => Some(Self::ByPolygonVertex),
+            "ByVertice" | "ByVertex" | "ByControlPoint" => Some(Self::ByVertex),
+            "ByPolygon" => Some(Self::ByPolygon),
+            "AllSame" => Some(Self::AllSame),
+            _ => None,
+        }
+    }
+}
+
+struct LayerBuf<T> {
+    data: Vec<T>,
+    index: Option<Vec<i32>>,
+    mapping: LayerMap,
+}
+
+impl<T: Copy> LayerBuf<T> {
+    #[inline]
+    fn resolve(&self, i: usize, zero: T) -> T {
+        let j = match &self.index {
             Some(ix) => ix.get(i).copied().unwrap_or(-1),
-            None => i as i64,
+            None => i as i32,
         };
-        if j >= 0 && (j as usize) < n {
-            let base = j as usize * stride;
-            out.extend_from_slice(&data[base..base + stride]);
+        if j >= 0 && (j as usize) < self.data.len() {
+            self.data[j as usize]
         } else {
-            out.extend(std::iter::repeat_n(0.0, stride));
+            zero
         }
-    };
-    match mapping {
-        "ByPolygonVertex" => {
-            for i in 0..corner_vert.len() {
-                push_at(&mut out, i);
-            }
-        }
-        "ByVertice" | "ByVertex" | "ByControlPoint" => {
-            for &v in corner_vert {
-                if (v as usize) < nverts {
-                    push_at(&mut out, v as usize);
+    }
+    #[inline]
+    fn at_corner(&self, corner: usize, vert: u32, poly: usize, nverts: usize, zero: T) -> T {
+        match self.mapping {
+            LayerMap::ByPolygonVertex => self.resolve(corner, zero),
+            LayerMap::ByVertex => {
+                if (vert as usize) < nverts {
+                    self.resolve(vert as usize, zero)
                 } else {
-                    out.extend(std::iter::repeat_n(0.0, stride));
+                    zero
                 }
             }
+            LayerMap::ByPolygon => self.resolve(poly, zero),
+            LayerMap::AllSame => self.resolve(0, zero),
         }
-        "ByPolygon" => {
-            for &p in corner_poly {
-                push_at(&mut out, p as usize);
-            }
-        }
-        "AllSame" => {
-            let mut single = Vec::with_capacity(stride);
-            push_at(&mut single, 0);
-            for _ in 0..corner_vert.len() {
-                out.extend_from_slice(&single);
-            }
-        }
-        _ => return None,
     }
-    Some(out)
+}
+
+fn read_layer<T: Copy>(
+    le: &FNode<'_>,
+    data_name: &str,
+    index_name: &str,
+    decode_data: impl FnOnce(&FProp<'_>) -> Result<Vec<T>, IoError>,
+) -> Result<Option<LayerBuf<T>>, IoError> {
+    let Some(dp) = le.child_prop(data_name) else { return Ok(None) };
+    let Some(mapping) = LayerMap::parse(le.child_str("MappingInformationType").unwrap_or("ByPolygonVertex")) else {
+        return Ok(None);
+    };
+    let reference = le.child_str("ReferenceInformationType").unwrap_or("Direct");
+    let data = decode_data(dp)?;
+    let index = if reference == "IndexToDirect" || reference == "Index" {
+        match le.child_prop(index_name) {
+            Some(ip) => Some(decode_i32s(ip)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    Ok(Some(LayerBuf { data, index, mapping }))
+}
+
+enum MatLayer {
+    AllSame(u16),
+    PerPoly(Vec<i32>),
 }
 
 /// A geometry converted to a mesh in file axes (the caller transforms it).
-fn read_geometry(g: &Node) -> Result<Mesh, IoError> {
-    let verts = g.child_f64s("Vertices").unwrap_or_default();
-    let pvi = g.child_i64s("PolygonVertexIndex").unwrap_or_default();
-    let nverts = verts.len() / 3;
-    let mut mesh = Mesh::default();
-    mesh.positions = verts.chunks_exact(3).map(|c| Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32)).collect();
-    // Polygons and per-corner bookkeeping.
-    let mut polys: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut corner_vert = Vec::with_capacity(pvi.len());
-    let mut corner_poly = Vec::with_capacity(pvi.len());
-    let mut start = 0;
-    for (i, &raw) in pvi.iter().enumerate() {
-        // Two's complement `!raw` equals `-raw - 1` without overflowing on `i64::MIN`.
-        let (v, end) = if raw < 0 { (!raw, true) } else { (raw, false) };
-        if v as usize >= nverts {
-            return Err(perr(format!("{}: polygon vertex {v} out of range", object_name(g.str(1).unwrap_or("Geometry")))));
-        }
-        corner_vert.push(v as u32);
-        corner_poly.push(polys.len() as u32);
-        if end {
-            polys.push(start..i + 1);
-            start = i + 1;
-        }
-    }
-    if start < pvi.len() {
-        polys.push(start..pvi.len());
-        corner_poly.truncate(start);
-        corner_vert.truncate(start);
-        polys.pop();
-    }
-    let layer = |name: &'static str| g.children_named(name).next();
-    let uvs = layer("LayerElementUV").and_then(|le| layer_values(le, "UV", "UVIndex", 2, &corner_vert, &corner_poly, nverts));
-    let mats = layer("LayerElementMaterial").and_then(|le| {
-        let m = le.child_i64s("Materials")?;
-        let mapping = le.child_str("MappingInformationType").unwrap_or("AllSame");
-        Some(if mapping == "AllSame" { vec![m.first().copied().unwrap_or(0); polys.len()] } else { m })
-    });
-    let smoothing = layer("LayerElementSmoothing").and_then(|le| Some((le.child_i64s("Smoothing")?, le.child_str("MappingInformationType").unwrap_or("ByPolygon").to_string())));
-    let normals = layer("LayerElementNormal").and_then(|le| layer_values(le, "Normals", "NormalsIndex", 3, &corner_vert, &corner_poly, nverts));
-    let colors = layer("LayerElementColor").and_then(|le| layer_values(le, "Colors", "ColorIndex", 4, &corner_vert, &corner_poly, nverts));
+fn read_geometry(g: &FNode<'_>) -> Result<Mesh, IoError> {
+    let positions = match g.child_prop("Vertices") {
+        Some(p) => decode_vertices(p)?,
+        None => Vec::new(),
+    };
+    let nverts = positions.len();
+    let gname = object_name(g.str(1).unwrap_or("Geometry"));
+    let (polys, corner_vert, corner_poly) = match g.child_prop("PolygonVertexIndex") {
+        Some(p) => decode_pvi(p, nverts, gname)?,
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
 
+    let mut mesh = Mesh { positions, ..Default::default() };
+
+    let layer = |name: &'static str| g.children_named(name).next();
+    let uvs = match layer("LayerElementUV") {
+        Some(le) => read_layer(le, "UV", "UVIndex", decode_vec2s)?,
+        None => None,
+    };
+    let mats = match layer("LayerElementMaterial") {
+        Some(le) => match le.child_prop("Materials") {
+            Some(mp) => {
+                let mapping = le.child_str("MappingInformationType").unwrap_or("AllSame");
+                if mapping == "AllSame" {
+                    let m0 = decode_first_i64(mp).unwrap_or(0).clamp(0, u16::MAX as i64) as u16;
+                    Some(MatLayer::AllSame(m0))
+                } else {
+                    Some(MatLayer::PerPoly(decode_i32s(mp)?))
+                }
+            }
+            None => None,
+        },
+        None => None,
+    };
+    let smoothing = match layer("LayerElementSmoothing") {
+        Some(le) => match le.child_prop("Smoothing") {
+            Some(sp) => {
+                let mapping = le.child_str("MappingInformationType").unwrap_or("ByPolygon");
+                if mapping == "ByPolygon" || mapping == "ByEdge" {
+                    Some((decode_i32s(sp)?, mapping))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        },
+        None => None,
+    };
+
+    mesh.faces.reserve(polys.len());
     for (pi, r) in polys.iter().enumerate() {
-        if r.len() < 3 {
+        let len = r.len();
+        if len < 3 {
             for w in corner_vert[r.clone()].windows(2) {
                 mesh.loose_edges.push([w[0], w[1]]);
             }
@@ -314,17 +1505,28 @@ fn read_geometry(g: &Node) -> Result<Mesh, IoError> {
         }
         let mut f = Face::new(corner_vert[r.clone()].to_vec());
         if let Some(uv) = &uvs {
-            f.uvs = r.clone().map(|c| Vec2::new(uv[c * 2] as f32, uv[c * 2 + 1] as f32)).collect();
+            if matches!(uv.mapping, LayerMap::ByPolygonVertex) && uv.index.is_none() && r.end <= uv.data.len() {
+                f.uvs = uv.data[r.clone()].to_vec();
+            } else {
+                let mut fuv = Vec::with_capacity(len);
+                for c in r.clone() {
+                    fuv.push(uv.at_corner(c, corner_vert[c], pi, nverts, Vec2::ZERO));
+                }
+                f.uvs = fuv;
+            }
         }
         if let Some(m) = &mats {
-            f.material = m.get(pi).copied().unwrap_or(0).clamp(0, u16::MAX as i64) as u16;
+            f.material = match m {
+                MatLayer::AllSame(v) => *v,
+                MatLayer::PerPoly(v) => v.get(pi).copied().unwrap_or(0).clamp(0, u16::MAX as i32) as u16,
+            };
         }
         mesh.faces.push(f);
     }
-    // Shading.
-    let face_corners: Vec<std::ops::Range<usize>> = polys.iter().filter(|r| r.len() >= 3).cloned().collect();
+
+    // Shading: only decode `LayerElementNormal` when smoothing is absent!
     match smoothing {
-        Some((s, mapping)) if mapping == "ByPolygon" => {
+        Some((s, "ByPolygon")) => {
             let mut k = 0;
             for (pi, r) in polys.iter().enumerate() {
                 if r.len() >= 3 {
@@ -333,13 +1535,14 @@ fn read_geometry(g: &Node) -> Result<Mesh, IoError> {
                 }
             }
         }
-        Some((s, mapping)) if mapping == "ByEdge" => {
-            // Smooth faces, edges with 0 marked sharp. `Edges` lists the
-            // polygon-vertex index each edge starts at.
+        Some((s, "ByEdge")) => {
             for f in &mut mesh.faces {
                 f.smooth = true;
             }
-            let edges = g.child_i64s("Edges").unwrap_or_default();
+            let edges = match g.child_prop("Edges") {
+                Some(ep) => decode_i32s(ep)?,
+                None => Vec::new(),
+            };
             for (e, &pv) in edges.iter().enumerate() {
                 if s.get(e).copied().unwrap_or(1) != 0 || pv < 0 || pv as usize >= corner_vert.len() {
                     continue;
@@ -352,30 +1555,44 @@ fn read_geometry(g: &Node) -> Result<Mesh, IoError> {
             }
         }
         _ => {
-            if let Some(n) = &normals {
-                // Smooth when a corner normal leaves the face normal.
-                for (k, r) in face_corners.iter().enumerate() {
-                    let fnorm = mesh.face_normal(k);
-                    mesh.faces[k].smooth = r.clone().any(|c| {
-                        let v = Vec3::new(n[c * 3] as f32, n[c * 3 + 1] as f32, n[c * 3 + 2] as f32);
-                        v.length() > 1e-6 && v.normalize().dot(fnorm) < 0.9999
-                    });
+            if let Some(le) = layer("LayerElementNormal") {
+                if let Some(n) = read_layer(le, "Normals", "NormalsIndex", decode_vertices)? {
+                    let mut k = 0;
+                    for (pi, r) in polys.iter().enumerate() {
+                        if r.len() < 3 {
+                            continue;
+                        }
+                        let fnorm = mesh.face_normal(k);
+                        mesh.faces[k].smooth = r.clone().any(|c| {
+                            let v = n.at_corner(c, corner_vert[c], pi, nverts, Vec3::ZERO);
+                            v.length() > 1e-6 && v.normalize().dot(fnorm) < 0.9999
+                        });
+                        k += 1;
+                    }
                 }
             }
         }
     }
-    if let Some(c) = colors {
-        let data: Vec<[f32; 4]> = face_corners
-            .iter()
-            .flat_map(|r| r.clone())
-            .map(|i| [c[i * 4] as f32, c[i * 4 + 1] as f32, c[i * 4 + 2] as f32, c[i * 4 + 3] as f32])
-            .collect();
-        mesh.color_attributes.push(ColorAttribute { name: "Col".into(), domain: AttrDomain::Corner, data, byte: true });
+
+    if let Some(le) = layer("LayerElementColor") {
+        if let Some(col) = read_layer(le, "Colors", "ColorIndex", decode_rgba)? {
+            let total_face_corners: usize = polys.iter().filter(|r| r.len() >= 3).map(|r| r.len()).sum();
+            let mut data = Vec::with_capacity(total_face_corners);
+            for (pi, r) in polys.iter().enumerate() {
+                if r.len() < 3 {
+                    continue;
+                }
+                for c in r.clone() {
+                    data.push(col.at_corner(c, corner_vert[c], pi, nverts, [0.0; 4]));
+                }
+            }
+            mesh.color_attributes.push(ColorAttribute { name: "Col".into(), domain: AttrDomain::Corner, data, byte: true });
+        }
     }
     Ok(mesh)
 }
 
-fn read_material(n: &Node) -> Material {
+fn read_material(n: &FNode<'_>) -> Material {
     let p = Props::of(n);
     let mut m = Material { name: object_name(n.str(1).unwrap_or("Material")).to_string(), ..Default::default() };
     if m.name.is_empty() {
@@ -388,8 +1605,6 @@ fn read_material(n: &Node) -> Material {
     let ef = p.num("EmissiveFactor", 1.0);
     m.emission = v3(ec);
     m.emission_strength = if m.emission == Vec3::ZERO { 0.0 } else { ef as f32 };
-    // Blender: alpha from Opacity, else 1 - TransparencyFactor (only when
-    // TransparentColor is not black).
     let alpha = if p.has("Opacity") {
         p.num("Opacity", 1.0)
     } else {
@@ -409,7 +1624,7 @@ fn read_material(n: &Node) -> Material {
 }
 
 /// A camera attribute; `unit` converts file distances to metres.
-fn read_camera(attr: Option<&Node>, unit: f32) -> Camera {
+fn read_camera(attr: Option<&FNode<'_>>, unit: f32) -> Camera {
     let mut c = Camera::default();
     let Some(a) = attr else { return c };
     let p = Props::of(a);
@@ -428,7 +1643,6 @@ fn read_camera(attr: Option<&Node>, unit: f32) -> Camera {
     if p.has("FocalLength") {
         c.set_focal_length(p.num("FocalLength", 50.0) as f32, aspect);
     } else if p.has("FieldOfView") {
-        // Horizontal field of view in degrees.
         let fx = (p.num("FieldOfView", 40.0).to_radians() * 0.5).tan() as f32;
         c.fov_y = 2.0 * (fx / aspect).atan();
     }
@@ -440,7 +1654,7 @@ fn read_camera(attr: Option<&Node>, unit: f32) -> Camera {
     c
 }
 
-fn read_light(attr: Option<&Node>) -> Light {
+fn read_light(attr: Option<&FNode<'_>>) -> Light {
     let mut l = Light::default();
     let Some(a) = attr else { return l };
     let p = Props::of(a);
@@ -451,12 +1665,14 @@ fn read_light(attr: Option<&Node>) -> Light {
         2 => {
             let outer = p.num("OuterAngle", p.num("ConeAngle", 45.0)) as f32;
             let inner = p.num("InnerAngle", outer as f64) as f32;
-            LightKind::Spot { angle: outer.to_radians().clamp(1e-3, core::f32::consts::PI), blend: if outer > 0.0 { (1.0 - inner / outer).clamp(0.0, 1.0) } else { 0.0 } }
+            LightKind::Spot {
+                angle: outer.to_radians().clamp(1e-3, core::f32::consts::PI),
+                blend: if outer > 0.0 { (1.0 - inner / outer).clamp(0.0, 1.0) } else { 0.0 },
+            }
         }
         3 => LightKind::Area { size: 1.0 },
         _ => LightKind::Point,
     };
-    // Intensity 100 is "full": a 1.0 strength sun, a 1000 W lamp.
     l.power = match l.kind {
         LightKind::Sun => intensity / 100.0,
         _ => intensity * 10.0,
@@ -465,49 +1681,63 @@ fn read_light(attr: Option<&Node>) -> Light {
     l
 }
 
-fn resolve_texture(ctx: &Ctx, tex: i64, resolver: Resolver) -> Option<(String, Vec<u8>)> {
+fn resolve_texture<'a>(ctx: &Ctx<'a>, tex: i64, resolver: Resolver) -> Option<(String, Cow<'a, [u8]>)> {
     let tnode = ctx.objects.get(&tex)?;
-    let videos = ctx.kids(tex, "Video");
-    let mut names: Vec<String> = Vec::new();
-    for v in &videos {
-        let vn = ctx.objects[v];
-        if let Some(Prop::Raw(bytes)) = vn.child("Content").and_then(|c| c.prop(0)) {
+    let mut names: Vec<&'a str> = Vec::new();
+    for v in ctx.kids(tex, "Video") {
+        let vn = ctx.objects[&v];
+        if let Some(FProp::Raw(bytes)) = vn.child("Content").and_then(|c| c.prop(0)) {
             if !bytes.is_empty() {
-                return Some((vn.child_str("RelativeFilename").or(vn.child_str("Filename")).unwrap_or("texture").to_string(), bytes.clone()));
+                return Some((vn.child_str("RelativeFilename").or(vn.child_str("Filename")).unwrap_or("texture").to_string(), Cow::Borrowed(bytes)));
             }
         }
-        names.extend(vn.child_str("RelativeFilename").map(String::from));
-        names.extend(vn.child_str("Filename").map(String::from));
+        if let Some(s) = vn.child_str("RelativeFilename") {
+            names.push(s);
+        }
+        if let Some(s) = vn.child_str("Filename") {
+            names.push(s);
+        }
     }
-    names.extend(tnode.child_str("RelativeFilename").map(String::from));
-    names.extend(tnode.child_str("FileName").map(String::from));
-    for n in &names {
+    if let Some(s) = tnode.child_str("RelativeFilename") {
+        names.push(s);
+    }
+    if let Some(s) = tnode.child_str("FileName") {
+        names.push(s);
+    }
+    for n in names {
         if n.is_empty() {
             continue;
         }
-        let n = n.replace('\\', "/");
-        if let Some(b) = resolver(&n) {
-            return Some((n, b));
+        let norm: Cow<'_, str> = if n.contains('\\') { Cow::Owned(n.replace('\\', "/")) } else { Cow::Borrowed(n) };
+        if let Some(b) = resolver(&norm) {
+            return Some((norm.into_owned(), Cow::Owned(b)));
         }
-        let base = n.rsplit('/').next().unwrap_or(&n).to_string();
-        if let Some(b) = resolver(&base) {
-            return Some((base, b));
+        let base = norm.rsplit('/').next().unwrap_or(&norm);
+        if let Some(b) = resolver(base) {
+            return Some((base.to_string(), Cow::Owned(b)));
         }
     }
     None
 }
 
 pub fn import_into(scene: &mut Scene, bytes: &[u8], resolver: Resolver) -> Result<Vec<usize>, IoError> {
-    let doc = tree::parse(bytes).map_err(perr)?;
+    let doc = parse_fast(bytes).map_err(perr)?;
     import_doc(scene, &doc, resolver)
 }
 
-fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<Vec<usize>, IoError> {
+fn import_doc(scene: &mut Scene, doc: &FDoc<'_>, resolver: Resolver) -> Result<Vec<usize>, IoError> {
     if doc.version < 7000 {
-        return Err(IoError::Unsupported { format: F, message: format!("FBX {}.{} (only 7.x files are read; re-save as FBX 2011 or newer)", doc.version / 1000, doc.version % 1000 / 100) });
+        return Err(IoError::Unsupported {
+            format: F,
+            message: format!("FBX {}.{} (only 7.x files are read; re-save as FBX 2011 or newer)", doc.version / 1000, doc.version % 1000 / 100),
+        });
     }
     let objects_node = doc.get("Objects").ok_or_else(|| perr("no Objects section"))?;
-    let mut ctx = Ctx { objects: HashMap::new(), parents: HashMap::new(), children: HashMap::new() };
+    let mut ctx = Ctx {
+        objects: FxHashMap::with_capacity_and_hasher(objects_node.children.len(), FxBuildHasher),
+        parents: FxHashMap::with_capacity_and_hasher(objects_node.children.len(), FxBuildHasher),
+        children: FxHashMap::with_capacity_and_hasher(objects_node.children.len(), FxBuildHasher),
+    };
     for o in &objects_node.children {
         if let Some(id) = o.i64(0) {
             ctx.objects.insert(id, o);
@@ -516,15 +1746,15 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
     if let Some(conns) = doc.get("Connections") {
         for c in conns.children_named("C") {
             let (Some(child), Some(parent)) = (c.i64(1), c.i64(2)) else { continue };
-            let prop = if c.str(0) == Some("OP") { c.str(3).map(String::from) } else { None };
-            ctx.parents.entry(child).or_default().push((parent, prop.clone()));
+            let prop = if c.str(0) == Some("OP") { c.str(3) } else { None };
+            ctx.parents.entry(child).or_default().push((parent, prop));
             ctx.children.entry(parent).or_default().push((child, prop));
         }
     }
 
     // Axes and units.
     let gs_node = doc.get("GlobalSettings");
-    let empty = Node::default();
+    let empty = FNode::default();
     let gs = Props::of(gs_node.unwrap_or(&empty));
     let a3 = axis_matrix(&gs);
     let a = a3.to_mat4();
@@ -536,14 +1766,26 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
     let conj = |l: &Mat4| m * *l * m_inv;
 
     // Models, in file order.
-    let models: Vec<ModelInfo> = objects_node
+    let models: Vec<ModelInfo<'_>> = objects_node
         .children_named("Model")
         .filter_map(|n| {
-            Some(ModelInfo { id: n.i64(0)?, node: n, name: object_name(n.str(1).unwrap_or("Object")).to_string(), kind: n.str(2).unwrap_or("Null").to_string(), props: Props::of(n) })
+            Some(ModelInfo {
+                id: n.i64(0)?,
+                node: n,
+                name: object_name(n.str(1).unwrap_or("Object")),
+                kind: n.str(2).unwrap_or("Null"),
+                props: Props::of(n),
+            })
         })
         .collect();
-    let model_index: HashMap<i64, usize> = models.iter().enumerate().map(|(i, mi)| (mi.id, i)).collect();
-    let model_parent: Vec<Option<usize>> = models.iter().map(|mi| ctx.parents_of(mi.id, "Model").first().and_then(|p| model_index.get(p).copied())).collect();
+    let mut model_index = FxHashMap::with_capacity_and_hasher(models.len(), FxBuildHasher);
+    for (i, mi) in models.iter().enumerate() {
+        model_index.insert(mi.id, i);
+    }
+    let model_parent: Vec<Option<usize>> = models
+        .iter()
+        .map(|mi| ctx.parents_of(mi.id, "Model").next().and_then(|p| model_index.get(&p).copied()))
+        .collect();
     // File-axis world matrices of every model (current pose).
     let locals: Vec<Mat4> = models.iter().map(|mi| model_local(&mi.props)).collect();
     let mut world_f: Vec<Option<Mat4>> = vec![None; models.len()];
@@ -564,13 +1806,13 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
     let world_f: Vec<Mat4> = world_f.into_iter().map(|w| w.unwrap_or_default()).collect();
 
     // Materials and textures.
-    let mut material_ids: HashMap<i64, usize> = HashMap::new();
-    let mut image_cache: HashMap<String, usize> = HashMap::new();
+    let mut material_ids: FxHashMap<i64, usize> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut image_cache: FxHashMap<String, usize> = FxHashMap::with_hasher(FxBuildHasher);
     for n in objects_node.children_named("Material") {
         let Some(id) = n.i64(0) else { continue };
         let mut mat = read_material(n);
         for (tex, prop) in ctx.kids_prop(id, "Texture") {
-            let p = prop.as_deref().unwrap_or("");
+            let p = prop.unwrap_or("");
             if !(p == "DiffuseColor" || p == "Diffuse" || p.eq_ignore_ascii_case("Maya|baseColor") || p == "3dsMax|Parameters|base_color_map" || p.is_empty()) {
                 continue;
             }
@@ -579,13 +1821,13 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
                     Some(&i) => Some(i),
                     None => decode_image(&name, &data).ok().map(|img| {
                         scene.images.push(img);
-                        image_cache.insert(name.clone(), scene.images.len() - 1);
-                        scene.images.len() - 1
+                        let i = scene.images.len() - 1;
+                        image_cache.insert(name, i);
+                        i
                     }),
                 };
                 if idx.is_some() {
                     mat.base_color_texture = idx;
-                    // Blender multiplies nothing: the texture replaces the colour.
                     mat.base_color = [1.0, 1.0, 1.0, mat.base_color[3]];
                     break;
                 }
@@ -597,7 +1839,8 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
     // Skeletons: LimbNodes and every model a skin cluster links to.
     let mut is_bone = vec![false; models.len()];
     // geometry id -> [(bone model, indexes, weights, Transform, TransformLink)]
-    let mut clusters: HashMap<i64, Vec<(usize, Vec<i64>, Vec<f64>, Option<Mat4>, Option<Mat4>)>> = HashMap::new();
+    type ClusterEntry = (usize, Vec<i32>, Vec<f32>, Option<Mat4>, Option<Mat4>);
+    let mut clusters: FxHashMap<i64, Vec<ClusterEntry>> = FxHashMap::with_hasher(FxBuildHasher);
     for (i, mi) in models.iter().enumerate() {
         if mi.kind == "LimbNode" || mi.kind == "Root" {
             is_bone[i] = true;
@@ -608,47 +1851,69 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
             continue;
         }
         let Some(skin) = n.i64(0) else { continue };
-        let geoms = ctx.parents_of(skin, "Geometry");
+        let geoms: Vec<i64> = ctx.parents_of(skin, "Geometry").collect();
+        if geoms.is_empty() {
+            continue;
+        }
         for cl in ctx.kids(skin, "Deformer") {
             let cn = ctx.objects[&cl];
-            let Some(&bone) = ctx.kids(cl, "Model").first().and_then(|b| model_index.get(b)) else { continue };
+            let Some(&bone) = ctx.kids(cl, "Model").next().and_then(|b| model_index.get(&b)) else { continue };
             is_bone[bone] = true;
-            let idx = cn.child_i64s("Indexes").unwrap_or_default();
-            let w = cn.child_f64s("Weights").unwrap_or_default();
-            let t = cn.child_f64s("Transform").and_then(|v| mat_from(&v));
-            let tl = cn.child_f64s("TransformLink").and_then(|v| mat_from(&v));
-            for g in &geoms {
-                clusters.entry(*g).or_default().push((bone, idx.clone(), w.clone(), t, tl));
+            let idx = match cn.child_prop("Indexes") {
+                Some(p) => decode_i32s(p)?,
+                None => Vec::new(),
+            };
+            let w = match cn.child_prop("Weights") {
+                Some(p) => decode_f32s(p)?,
+                None => Vec::new(),
+            };
+            let t = match cn.child_prop("Transform") {
+                Some(p) => decode_mat4(p)?,
+                None => None,
+            };
+            let tl = match cn.child_prop("TransformLink") {
+                Some(p) => decode_mat4(p)?,
+                None => None,
+            };
+            if geoms.len() == 1 {
+                clusters.entry(geoms[0]).or_default().push((bone, idx, w, t, tl));
+            } else {
+                for &g in &geoms {
+                    clusters.entry(g).or_default().push((bone, idx.clone(), w.clone(), t, tl));
+                }
             }
         }
     }
     // Bind poses from the Pose node, for bones without a cluster.
-    let mut bind_pose: HashMap<usize, Mat4> = HashMap::new();
+    let mut bind_pose: Vec<Option<Mat4>> = vec![None; models.len()];
     for pose in objects_node.children_named("Pose") {
         for pn in pose.children_named("PoseNode") {
-            let (Some(node), Some(mat)) = (pn.child_i64s("Node").and_then(|v| v.first().copied()), pn.child_f64s("Matrix").and_then(|v| mat_from(&v))) else { continue };
-            if let Some(&i) = model_index.get(&node) {
-                bind_pose.entry(i).or_insert(mat);
+            let Some(node) = pn.child_prop("Node").and_then(decode_first_i64) else { continue };
+            let Some(&i) = model_index.get(&node) else { continue };
+            if bind_pose[i].is_some() {
+                continue;
+            }
+            if let Some(mat) = pn.child_prop("Matrix").and_then(|p| decode_mat4(p).ok().flatten()) {
+                bind_pose[i] = Some(mat);
             }
         }
     }
     for cl in clusters.values() {
         for (b, _, _, _, tl) in cl {
             if let Some(tl) = tl {
-                bind_pose.insert(*b, *tl);
+                bind_pose[*b] = Some(*tl);
             }
         }
     }
 
     // One armature per group of skeleton roots sharing a parent.
     let bone_parent = |i: usize| model_parent[i].filter(|&p| is_bone[p]);
-    let mut arm_of_root: HashMap<Option<usize>, usize> = HashMap::new(); // host model -> group
+    let mut arm_of_root: FxHashMap<Option<usize>, usize> = FxHashMap::with_hasher(FxBuildHasher);
     struct Group {
         host: Option<usize>,
         members: Vec<usize>,
     }
     let mut groups: Vec<Group> = Vec::new();
-    let mut bone_group: Vec<Option<usize>> = vec![None; models.len()];
     for i in 0..models.len() {
         if !is_bone[i] {
             continue;
@@ -668,15 +1933,13 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
             groups.len() - 1
         });
         groups[g].members.push(i);
-        bone_group[i] = Some(g);
     }
 
     // Scene objects for non-bone models.
-    let mut added = Vec::new();
+    let mut added = Vec::with_capacity(models.len());
     let mut model_object: Vec<Option<usize>> = vec![None; models.len()];
-    // Camera and light turns, all known before any child needs its parent's.
-    let model_attr = |mi: &ModelInfo| ctx.kids(mi.id, "NodeAttribute").first().map(|a| ctx.objects[a]);
-    let model_geom = |mi: &ModelInfo| ctx.kids(mi.id, "Geometry").into_iter().find(|g| ctx.objects[g].str(2).is_none_or(|t| t == "Mesh"));
+    let model_attr = |mi: &ModelInfo<'_>| ctx.kids(mi.id, "NodeAttribute").next().map(|a| ctx.objects[&a]);
+    let model_geom = |mi: &ModelInfo<'_>| ctx.kids(mi.id, "Geometry").find(|g| ctx.objects[g].str(2).is_none_or(|t| t == "Mesh"));
     let fix_of: Vec<Option<Mat4>> = models
         .iter()
         .enumerate()
@@ -684,15 +1947,15 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
             if is_bone[i] || model_geom(mi).is_some() {
                 return None;
             }
-            match (mi.kind.as_str(), model_attr(mi).and_then(|a| a.str(2))) {
+            match (mi.kind, model_attr(mi).and_then(|a| a.str(2))) {
                 ("Camera", _) | (_, Some("Camera")) => Some(a * cam_fix()),
                 ("Light", _) | (_, Some("Light")) => Some(a * light_fix()),
                 _ => None,
             }
         })
         .collect();
-    let mut geom_mesh: HashMap<i64, usize> = HashMap::new();
-    let mut mesh_object_geom: Vec<(usize, i64, usize)> = Vec::new(); // (object, geometry, model)
+    let mut geom_mesh: FxHashMap<i64, usize> = FxHashMap::with_hasher(FxBuildHasher);
+    let mut mesh_object_geom: Vec<(usize, i64, usize)> = Vec::new();
     for (i, mi) in models.iter().enumerate() {
         if is_bone[i] {
             continue;
@@ -701,19 +1964,23 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
         let geom = model_geom(mi);
         let fix = fix_of[i];
         let data = if let Some(gid) = geom {
-            let gm = geometric(&mi.props);
-            let plain = gm.approx_eq(&Mat4::IDENTITY, 1e-6);
+            let gm_opt = geometric(&mi.props);
+            let plain = gm_opt.as_ref().map_or(true, |gm| gm.approx_eq(&Mat4::IDENTITY, 1e-6));
             let mesh_idx = match geom_mesh.get(&gid) {
                 Some(&mi_) if plain => mi_,
                 _ => {
                     let gnode = ctx.objects[&gid];
                     let mut mesh = read_geometry(gnode)?;
-                    mesh.transform(&(m * gm));
+                    let xform = match gm_opt {
+                        Some(gm) => m * gm,
+                        None => m,
+                    };
+                    mesh.transform(&xform);
                     if mirrored {
                         mesh.flip_normals();
                     }
                     let name = object_name(gnode.str(1).unwrap_or("Mesh"));
-                    let idx = scene.add_mesh(if name.is_empty() { &mi.name } else { name }, mesh);
+                    let idx = scene.add_mesh(if name.is_empty() { mi.name } else { name }, mesh);
                     if plain {
                         geom_mesh.insert(gid, idx);
                     }
@@ -722,23 +1989,23 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
             };
             ObjectData::Mesh(mesh_idx)
         } else {
-            match (mi.kind.as_str(), attr.and_then(|a| a.str(2))) {
+            match (mi.kind, attr.and_then(|a| a.str(2))) {
                 ("Camera", _) | (_, Some("Camera")) => ObjectData::Camera(read_camera(attr, unit)),
                 ("Light", _) | (_, Some("Light")) => ObjectData::Light(read_light(attr)),
                 _ => ObjectData::Empty,
             }
         };
-        let mut o = Object::new(&mi.name, data);
-        // Children of a turned node undo its turn.
+        let mut o = Object::new(mi.name, data);
         let parent_fix = model_parent[i].and_then(|p| fix_of[p]).map(|f| f.inverse()).unwrap_or(Mat4::IDENTITY);
         let mut local = parent_fix * conj(&locals[i]);
         if let Some(f) = &fix {
             local = local * *f;
         }
         o.transform = Transform::from_matrix(&local);
-        o.visible = mi.props.num("Visibility", 1.0) != 0.0 && mi.node.child("Visibility").and_then(|v| v.prop(0)).and_then(Prop::as_f64).unwrap_or(1.0) != 0.0;
+        o.visible = mi.props.num("Visibility", 1.0) != 0.0
+            && mi.node.child("Visibility").and_then(|v| v.prop(0)).and_then(FProp::as_f64).unwrap_or(1.0) != 0.0;
         if let ObjectData::Mesh(_) = o.data {
-            o.materials = ctx.kids(mi.id, "Material").iter().filter_map(|mid| material_ids.get(mid).copied()).collect();
+            o.materials = ctx.kids(mi.id, "Material").filter_map(|mid| material_ids.get(&mid).copied()).collect();
         }
         let oi = scene.add_object(o);
         added.push(oi);
@@ -750,80 +2017,84 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
 
     // Armatures.
     let mut group_object: Vec<Option<usize>> = vec![None; groups.len()];
-    let mut model_bone: HashMap<usize, (usize, String, f32)> = HashMap::new(); // model -> (group, bone name, length)
-    for (g, grp) in groups.iter().enumerate() {
-        // Armature space: the host's world (scene axes).
-        let host_world = grp.host.map_or(Mat4::IDENTITY, |h| conj(&world_f[h]));
-        let host_inv = host_world.inverse();
-        let rest_of = |j: usize| host_inv * conj(bind_pose.get(&j).unwrap_or(&world_f[j]));
-        let pose_of = |j: usize| host_inv * conj(&world_f[j]);
-        // Parents first.
-        let mut order = Vec::new();
-        let mut done = HashSet::new();
-        while order.len() < grp.members.len() {
-            let before = order.len();
-            for &j in &grp.members {
-                if !done.contains(&j) && bone_parent(j).is_none_or(|p| done.contains(&p)) {
-                    done.insert(j);
-                    order.push(j);
+    let mut model_bone: Vec<Option<(usize, String, f32)>> = vec![None; models.len()];
+    if !groups.is_empty() {
+        let mut done = vec![false; models.len()];
+        let mut heads = vec![Vec3::ZERO; models.len()];
+        let mut bone_idx: Vec<Option<usize>> = vec![None; models.len()];
+        let mut lengths = vec![0.0f32; models.len()];
+        for (g, grp) in groups.iter().enumerate() {
+            let host_world = grp.host.map_or(Mat4::IDENTITY, |h| conj(&world_f[h]));
+            let host_inv = host_world.inverse();
+            let rest_of = |j: usize| host_inv * conj(bind_pose[j].as_ref().unwrap_or(&world_f[j]));
+            let pose_of = |j: usize| host_inv * conj(&world_f[j]);
+            let mut order = Vec::with_capacity(grp.members.len());
+            while order.len() < grp.members.len() {
+                let before = order.len();
+                for &j in &grp.members {
+                    if !done[j] && bone_parent(j).is_none_or(|p| done[p]) {
+                        done[j] = true;
+                        order.push(j);
+                    }
+                }
+                if order.len() == before {
+                    break;
                 }
             }
-            if order.len() == before {
-                break;
+            for &j in &order {
+                heads[j] = rest_of(j).translation_part();
             }
+            let mut arm = Armature::default();
+            for &j in &order {
+                let (head, r, _) = rest_of(j).to_loc_mat3_scale();
+                let child = order.iter().filter(|&&c| bone_parent(c) == Some(j)).map(|&c| heads[c].distance(head)).find(|&d| d > 1e-5);
+                let len = child.or_else(|| bone_parent(j).map(|p| lengths[p])).unwrap_or(0.1 * unit / 0.01).max(1e-4);
+                lengths[j] = len;
+                let v = r.mul_vec(Vec3::Y) * len;
+                let mut b = Bone::new(models[j].name, head, head + v);
+                b.roll = mat3_vec_to_roll(&r, v);
+                b.parent = bone_parent(j).and_then(|p| bone_idx[p]);
+                let bi = arm.add_bone(b);
+                bone_idx[j] = Some(bi);
+                model_bone[j] = Some((g, arm.bones[bi].name.clone(), len));
+            }
+            let mut pose_mats = vec![Mat4::IDENTITY; arm.bones.len()];
+            let mut pose = Vec::new();
+            for &j in &order {
+                let bi = bone_idx[j].unwrap();
+                let target = pose_of(j);
+                let pp = arm.parent(bi).map(|p| pose_mats[p]);
+                let chan = arm.parent_transform(bi, pp.as_ref()).inverse().apply(&target);
+                pose_mats[bi] = target;
+                if !chan.approx_eq(&Mat4::IDENTITY, 1e-5) {
+                    let mut pb = PoseBone::new(&arm.bones[bi].name);
+                    pb.set_from_matrix(&chan);
+                    pose.push(pb);
+                }
+            }
+            let host_obj = grp
+                .host
+                .and_then(|h| model_object[h])
+                .filter(|&o| matches!(scene.objects[o].data, ObjectData::Empty) && !groups.iter().enumerate().any(|(g2, x)| g2 < g && x.host == grp.host));
+            let name = grp.host.map_or("Armature", |h| models[h].name);
+            let ai = scene.add_armature(name, arm);
+            let oi = match host_obj {
+                Some(o) => {
+                    scene.objects[o].data = ObjectData::Armature(ai);
+                    scene.objects[o].pose = pose;
+                    o
+                }
+                None => {
+                    let mut o = Object::new(name, ObjectData::Armature(ai));
+                    o.pose = pose;
+                    o.parent = grp.host.and_then(|h| model_object[h]);
+                    let oi = scene.add_object(o);
+                    added.push(oi);
+                    oi
+                }
+            };
+            group_object[g] = Some(oi);
         }
-        let heads: HashMap<usize, Vec3> = order.iter().map(|&j| (j, rest_of(j).translation_part())).collect();
-        let mut arm = Armature::default();
-        let mut bone_idx: HashMap<usize, usize> = HashMap::new();
-        let mut lengths: HashMap<usize, f32> = HashMap::new();
-        for &j in &order {
-            let (head, r, _) = rest_of(j).to_loc_mat3_scale();
-            let child = order.iter().filter(|&&c| bone_parent(c) == Some(j)).map(|c| heads[c].distance(head)).find(|&d| d > 1e-5);
-            let len = child.or_else(|| bone_parent(j).and_then(|p| lengths.get(&p).copied())).unwrap_or(0.1 * unit / 0.01).max(1e-4);
-            lengths.insert(j, len);
-            let v = r.mul_vec(Vec3::Y) * len;
-            let mut b = Bone::new(&models[j].name, head, head + v);
-            b.roll = mat3_vec_to_roll(&r, v);
-            b.parent = bone_parent(j).and_then(|p| bone_idx.get(&p).copied());
-            let bi = arm.add_bone(b);
-            bone_idx.insert(j, bi);
-            model_bone.insert(j, (g, arm.bones[bi].name.clone(), len));
-        }
-        // Pose: each bone at its node's current transform.
-        let mut pose_mats = vec![Mat4::IDENTITY; arm.bones.len()];
-        let mut pose = Vec::new();
-        for &j in &order {
-            let bi = bone_idx[&j];
-            let target = pose_of(j);
-            let pp = arm.parent(bi).map(|p| pose_mats[p]);
-            let chan = arm.parent_transform(bi, pp.as_ref()).inverse().apply(&target);
-            pose_mats[bi] = target;
-            if !chan.approx_eq(&Mat4::IDENTITY, 1e-5) {
-                let mut pb = PoseBone::new(&arm.bones[bi].name);
-                pb.set_from_matrix(&chan);
-                pose.push(pb);
-            }
-        }
-        // The host Null becomes the armature object when it carries nothing else.
-        let host_obj = grp.host.and_then(|h| model_object[h]).filter(|&o| matches!(scene.objects[o].data, ObjectData::Empty) && !groups.iter().enumerate().any(|(g2, x)| g2 < g && x.host == grp.host));
-        let name = grp.host.map_or_else(|| "Armature".to_string(), |h| models[h].name.clone());
-        let ai = scene.add_armature(&name, arm);
-        let oi = match host_obj {
-            Some(o) => {
-                scene.objects[o].data = ObjectData::Armature(ai);
-                scene.objects[o].pose = pose;
-                o
-            }
-            None => {
-                let mut o = Object::new(&name, ObjectData::Armature(ai));
-                o.pose = pose;
-                o.parent = grp.host.and_then(|h| model_object[h]);
-                let oi = scene.add_object(o);
-                added.push(oi);
-                oi
-            }
-        };
-        group_object[g] = Some(oi);
     }
 
     // Parents: plain models, or bones (object hangs at the bone's tail).
@@ -834,40 +2105,36 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
             if po != oi {
                 scene.objects[oi].parent = Some(po);
             }
-        } else if let Some((g, name, len)) = model_bone.get(&p).cloned() {
+        } else if let Some((g, name, len)) = model_bone[p].as_ref() {
             let ob = &mut scene.objects[oi];
-            ob.parent = group_object[g];
+            ob.parent = group_object[*g];
             ob.parent_type = ParentType::Bone;
-            ob.parent_bone = name;
-            // The bone frame is the node frame moved to the tail.
-            ob.transform.location -= Vec3::Y * len;
+            ob.parent_bone = name.clone();
+            ob.transform.location -= Vec3::Y * *len;
         }
     }
 
     // Skinned meshes: weights, Armature modifier, parented to the armature.
-    let mut weighted: HashSet<usize> = HashSet::new();
+    let mut weighted = vec![false; scene.meshes.len()];
     for (oi, gid, mi) in mesh_object_geom {
         let Some(cl) = clusters.get(&gid) else { continue };
-        let Some(&(g, _, _)) = cl.first().and_then(|c| model_bone.get(&c.0)) else { continue };
-        let Some(ao) = group_object[g] else { continue };
+        let Some((g, _, _)) = cl.first().and_then(|c| model_bone[c.0].as_ref()) else { continue };
+        let Some(ao) = group_object[*g] else { continue };
         let ObjectData::Mesh(mesh_i) = scene.objects[oi].data else { continue };
-        if weighted.insert(mesh_i) {
+        if !weighted[mesh_i] {
+            weighted[mesh_i] = true;
             let mesh = &mut scene.meshes[mesh_i];
             let nv = mesh.positions.len();
             for (bone, idx, w, _, _) in cl {
-                let Some((_, name, _)) = model_bone.get(bone) else { continue };
+                let Some((_, name, _)) = model_bone[*bone].as_ref() else { continue };
                 let vg = mesh.ensure_vertex_group(name);
                 for (k, &v) in idx.iter().enumerate() {
                     if v >= 0 && (v as usize) < nv {
-                        mesh.set_weight(v as usize, vg, w.get(k).copied().unwrap_or(0.0) as f32);
+                        mesh.set_weight(v as usize, vg, w.get(k).copied().unwrap_or(0.0));
                     }
                 }
             }
         }
-        // Where the mesh sat at bind time. The FBX SDK reads `Transform` as
-        // the mesh's world matrix; Blender (and files it wrote) stores it
-        // relative to the bone (`TransformLink⁻¹ · mesh`). Take whichever
-        // reading lands nearer the mesh's current placement.
         let near = |m: &Mat4| m.to_cols_array().iter().zip(world_f[mi].to_cols_array()).map(|(a, b)| (a - b).abs()).sum::<f32>();
         let bind = cl
             .iter()
@@ -894,56 +2161,284 @@ fn import_doc(scene: &mut Scene, doc: &Document, resolver: Resolver) -> Result<V
     Ok(added)
 }
 
-// ---------------------------------------------------------------- export
+// ---------------------------------------------------------------- export (direct binary FBX 7.4 streaming writer)
 
 struct Ids(i64);
 impl Ids {
+    #[inline]
     fn next(&mut self) -> i64 {
         self.0 += 1;
         self.0
     }
 }
 
-fn s(v: &str) -> Prop {
-    Prop::Str(v.into())
+struct NodeMark {
+    start: usize,
+    pstart: usize,
+    nprops: u32,
+    plen: u32,
 }
 
-fn named(name: &str, class: &str) -> Prop {
-    Prop::Str(format!("{name}\0\u{1}{class}"))
+struct BinWriter {
+    out: Vec<u8>,
+    scratch: Vec<u8>,
+    patch_offsets: Vec<usize>,
 }
 
-fn p_int(name: &str, v: i32) -> Node {
-    Node::new("P", vec![s(name), s("int"), s("Integer"), s(""), Prop::I32(v)])
-}
-fn p_enum(name: &str, v: i32) -> Node {
-    Node::new("P", vec![s(name), s("enum"), s(""), s(""), Prop::I32(v)])
-}
-fn p_num(name: &str, v: f64) -> Node {
-    Node::new("P", vec![s(name), s("double"), s("Number"), s(""), Prop::F64(v)])
-}
-fn p_anim_num(name: &str, v: f64) -> Node {
-    Node::new("P", vec![s(name), s("Number"), s(""), s("A"), Prop::F64(v)])
-}
-fn p_vec(name: &str, ty: &str, label: &str, flags: &str, v: [f64; 3]) -> Node {
-    Node::new("P", vec![s(name), s(ty), s(label), s(flags), Prop::F64(v[0]), Prop::F64(v[1]), Prop::F64(v[2])])
-}
-fn p_color(name: &str, v: [f64; 3]) -> Node {
-    p_vec(name, "Color", "", "A", v)
-}
-fn p_str(name: &str, v: &str) -> Node {
-    Node::new("P", vec![s(name), s("KString"), s(""), s(""), s(v)])
-}
-fn props70(ps: Vec<Node>) -> Node {
-    Node { name: "Properties70".into(), props: vec![], children: ps }
-}
-fn leaf(name: &str, p: Prop) -> Node {
-    Node::new(name, vec![p])
-}
-fn conn(child: i64, parent: i64) -> Node {
-    Node::new("C", vec![s("OO"), Prop::I64(child), Prop::I64(parent)])
-}
-fn conn_prop(child: i64, parent: i64, prop: &str) -> Node {
-    Node::new("C", vec![s("OP"), Prop::I64(child), Prop::I64(parent), s(prop)])
+impl BinWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self { out: Vec::with_capacity(cap), scratch: Vec::new(), patch_offsets: Vec::with_capacity(256) }
+    }
+
+    #[inline]
+    fn begin_node(&mut self, name: &str) -> NodeMark {
+        let start = self.out.len();
+        self.patch_offsets.push(start);
+        self.out.extend_from_slice(&[0u8; 12]);
+        self.out.push(name.len() as u8);
+        self.out.extend_from_slice(name.as_bytes());
+        let pstart = self.out.len();
+        NodeMark { start, pstart, nprops: 0, plen: 0 }
+    }
+
+    #[inline]
+    fn finish_props(&mut self, mark: &mut NodeMark) {
+        mark.plen = (self.out.len() - mark.pstart) as u32;
+    }
+
+    #[inline]
+    fn end_node(&mut self, mut mark: NodeMark, has_children: bool) {
+        if !has_children {
+            mark.plen = (self.out.len() - mark.pstart) as u32;
+        }
+        if has_children || mark.nprops == 0 {
+            self.out.extend_from_slice(&[0u8; 13]);
+        }
+        let end = self.out.len() as u32;
+        self.out[mark.start..mark.start + 4].copy_from_slice(&end.to_le_bytes());
+        self.out[mark.start + 4..mark.start + 8].copy_from_slice(&mark.nprops.to_le_bytes());
+        self.out[mark.start + 8..mark.start + 12].copy_from_slice(&mark.plen.to_le_bytes());
+    }
+
+    #[inline]
+    fn prop_bool(&mut self, mark: &mut NodeMark, v: bool) {
+        mark.nprops += 1;
+        self.out.extend_from_slice(&[b'C', v as u8]);
+    }
+    #[inline]
+    fn prop_i32(&mut self, mark: &mut NodeMark, v: i32) {
+        mark.nprops += 1;
+        self.out.push(b'I');
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn prop_i64(&mut self, mark: &mut NodeMark, v: i64) {
+        mark.nprops += 1;
+        self.out.push(b'L');
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn prop_f64(&mut self, mark: &mut NodeMark, v: f64) {
+        mark.nprops += 1;
+        self.out.push(b'D');
+        self.out.extend_from_slice(&v.to_le_bytes());
+    }
+    #[inline]
+    fn prop_str(&mut self, mark: &mut NodeMark, s: &str) {
+        mark.nprops += 1;
+        self.out.push(b'S');
+        self.out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        self.out.extend_from_slice(s.as_bytes());
+    }
+    #[inline]
+    fn prop_named(&mut self, mark: &mut NodeMark, name: &str, class: &str) {
+        mark.nprops += 1;
+        let len = (name.len() + 2 + class.len()) as u32;
+        self.out.push(b'S');
+        self.out.extend_from_slice(&len.to_le_bytes());
+        self.out.extend_from_slice(name.as_bytes());
+        self.out.extend_from_slice(b"\0\x01");
+        self.out.extend_from_slice(class.as_bytes());
+    }
+    #[inline]
+    fn prop_raw(&mut self, mark: &mut NodeMark, r: &[u8]) {
+        mark.nprops += 1;
+        self.out.push(b'R');
+        self.out.extend_from_slice(&(r.len() as u32).to_le_bytes());
+        self.out.extend_from_slice(r);
+    }
+
+    fn prop_arr_from_slice(&mut self, mark: &mut NodeMark, ty: u8, count: usize, data: &[u8]) {
+        mark.nprops += 1;
+        self.out.push(ty);
+        self.out.extend_from_slice(&(count as u32).to_le_bytes());
+        if data.len() >= COMPRESS_MIN {
+            self.out.extend_from_slice(&1u32.to_le_bytes());
+            let clen_pos = self.out.len();
+            self.out.extend_from_slice(&0u32.to_le_bytes());
+            let start = self.out.len();
+            let mut z = flate2::write::ZlibEncoder::new(&mut self.out, flate2::Compression::fast());
+            z.write_all(data).expect("in-memory zlib");
+            z.finish().expect("in-memory zlib");
+            let clen = (self.out.len() - start) as u32;
+            self.out[clen_pos..clen_pos + 4].copy_from_slice(&clen.to_le_bytes());
+        } else {
+            self.out.extend_from_slice(&0u32.to_le_bytes());
+            self.out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            self.out.extend_from_slice(data);
+        }
+    }
+
+    fn prop_arr_from_scratch(&mut self, mark: &mut NodeMark, ty: u8, count: usize) {
+        mark.nprops += 1;
+        self.out.push(ty);
+        self.out.extend_from_slice(&(count as u32).to_le_bytes());
+        if self.scratch.len() >= COMPRESS_MIN {
+            self.out.extend_from_slice(&1u32.to_le_bytes());
+            let clen_pos = self.out.len();
+            self.out.extend_from_slice(&0u32.to_le_bytes());
+            let start = self.out.len();
+            let mut z = flate2::write::ZlibEncoder::new(&mut self.out, flate2::Compression::fast());
+            z.write_all(&self.scratch).expect("in-memory zlib");
+            z.finish().expect("in-memory zlib");
+            let clen = (self.out.len() - start) as u32;
+            self.out[clen_pos..clen_pos + 4].copy_from_slice(&clen.to_le_bytes());
+        } else {
+            self.out.extend_from_slice(&0u32.to_le_bytes());
+            self.out.extend_from_slice(&(self.scratch.len() as u32).to_le_bytes());
+            self.out.extend_from_slice(&self.scratch);
+        }
+    }
+
+    fn leaf_i32(&mut self, name: &str, v: i32) {
+        let mut m = self.begin_node(name);
+        self.prop_i32(&mut m, v);
+        self.end_node(m, false);
+    }
+    fn leaf_i64(&mut self, name: &str, v: i64) {
+        let mut m = self.begin_node(name);
+        self.prop_i64(&mut m, v);
+        self.end_node(m, false);
+    }
+    fn leaf_f64(&mut self, name: &str, v: f64) {
+        let mut m = self.begin_node(name);
+        self.prop_f64(&mut m, v);
+        self.end_node(m, false);
+    }
+    fn leaf_bool(&mut self, name: &str, v: bool) {
+        let mut m = self.begin_node(name);
+        self.prop_bool(&mut m, v);
+        self.end_node(m, false);
+    }
+    fn leaf_str(&mut self, name: &str, s: &str) {
+        let mut m = self.begin_node(name);
+        self.prop_str(&mut m, s);
+        self.end_node(m, false);
+    }
+    fn leaf_named(&mut self, name: &str, obj: &str, class: &str) {
+        let mut m = self.begin_node(name);
+        self.prop_named(&mut m, obj, class);
+        self.end_node(m, false);
+    }
+    fn leaf_raw(&mut self, name: &str, r: &[u8]) {
+        let mut m = self.begin_node(name);
+        self.prop_raw(&mut m, r);
+        self.end_node(m, false);
+    }
+    fn leaf_mat4(&mut self, name: &str, mat: &Mat4) {
+        self.scratch.clear();
+        for x in mat.to_cols_array() {
+            self.scratch.extend_from_slice(&(x as f64).to_le_bytes());
+        }
+        let mut m = self.begin_node(name);
+        self.prop_arr_from_scratch(&mut m, b'd', 16);
+        self.end_node(m, false);
+    }
+
+    fn p_int(&mut self, name: &str, v: i32) {
+        let mut m = self.begin_node("P");
+        self.prop_str(&mut m, name);
+        self.prop_str(&mut m, "int");
+        self.prop_str(&mut m, "Integer");
+        self.prop_str(&mut m, "");
+        self.prop_i32(&mut m, v);
+        self.end_node(m, false);
+    }
+    fn p_enum(&mut self, name: &str, v: i32) {
+        let mut m = self.begin_node("P");
+        self.prop_str(&mut m, name);
+        self.prop_str(&mut m, "enum");
+        self.prop_str(&mut m, "");
+        self.prop_str(&mut m, "");
+        self.prop_i32(&mut m, v);
+        self.end_node(m, false);
+    }
+    fn p_num(&mut self, name: &str, v: f64) {
+        let mut m = self.begin_node("P");
+        self.prop_str(&mut m, name);
+        self.prop_str(&mut m, "double");
+        self.prop_str(&mut m, "Number");
+        self.prop_str(&mut m, "");
+        self.prop_f64(&mut m, v);
+        self.end_node(m, false);
+    }
+    fn p_anim_num(&mut self, name: &str, v: f64) {
+        let mut m = self.begin_node("P");
+        self.prop_str(&mut m, name);
+        self.prop_str(&mut m, "Number");
+        self.prop_str(&mut m, "");
+        self.prop_str(&mut m, "A");
+        self.prop_f64(&mut m, v);
+        self.end_node(m, false);
+    }
+    fn p_vec(&mut self, name: &str, ty: &str, label: &str, flags: &str, v: [f64; 3]) {
+        let mut m = self.begin_node("P");
+        self.prop_str(&mut m, name);
+        self.prop_str(&mut m, ty);
+        self.prop_str(&mut m, label);
+        self.prop_str(&mut m, flags);
+        self.prop_f64(&mut m, v[0]);
+        self.prop_f64(&mut m, v[1]);
+        self.prop_f64(&mut m, v[2]);
+        self.end_node(m, false);
+    }
+    fn p_color(&mut self, name: &str, v: [f64; 3]) {
+        self.p_vec(name, "Color", "", "A", v);
+    }
+    fn p_str(&mut self, name: &str, v: &str) {
+        let mut m = self.begin_node("P");
+        self.prop_str(&mut m, name);
+        self.prop_str(&mut m, "KString");
+        self.prop_str(&mut m, "");
+        self.prop_str(&mut m, "");
+        self.prop_str(&mut m, v);
+        self.end_node(m, false);
+    }
+    fn conn(&mut self, child: i64, parent: i64) {
+        let mut m = self.begin_node("C");
+        self.prop_str(&mut m, "OO");
+        self.prop_i64(&mut m, child);
+        self.prop_i64(&mut m, parent);
+        self.end_node(m, false);
+    }
+    fn conn_prop(&mut self, child: i64, parent: i64, prop: &str) {
+        let mut m = self.begin_node("C");
+        self.prop_str(&mut m, "OP");
+        self.prop_i64(&mut m, child);
+        self.prop_i64(&mut m, parent);
+        self.prop_str(&mut m, prop);
+        self.end_node(m, false);
+    }
+
+    fn append_shifted(&mut self, mut sub: BinWriter) {
+        let base = self.out.len() as u32;
+        for &p in &sub.patch_offsets {
+            let old = u32::from_le_bytes([sub.out[p], sub.out[p + 1], sub.out[p + 2], sub.out[p + 3]]);
+            let new = old + base;
+            sub.out[p..p + 4].copy_from_slice(&new.to_le_bytes());
+        }
+        self.out.extend_from_slice(&sub.out);
+    }
 }
 
 /// Scene (Z-up metres) to file (Y-up) axes: (x, y, z) -> (x, z, -y).
@@ -951,138 +2446,326 @@ fn export_axes() -> Mat4 {
     Mat3::from_cols(Vec3::X, Vec3::new(0.0, 0.0, -1.0), Vec3::Y).to_mat4()
 }
 
-fn model_props(local_f: &Mat4) -> Node {
-    let (t, r, sc) = local_f.to_loc_mat3_scale();
-    let e = r.to_euler(EulerOrder::XYZ);
-    props70(vec![
-        p_enum("RotationOrder", 0),
-        p_int("DefaultAttributeIndex", 0),
-        p_enum("InheritType", 1),
-        p_vec("Lcl Translation", "Lcl Translation", "", "A", [t.x as f64, t.y as f64, t.z as f64]),
-        p_vec("Lcl Rotation", "Lcl Rotation", "", "A", e.map(|x| (x as f64).to_degrees())),
-        p_vec("Lcl Scaling", "Lcl Scaling", "", "A", [sc.x as f64, sc.y as f64, sc.z as f64]),
-    ])
-}
-
-fn model_node(id: i64, name: &str, kind: &str, local_f: &Mat4) -> Node {
-    Node { name: "Model".into(), props: vec![Prop::I64(id), named(name, "Model"), s(kind)], children: vec![leaf("Version", Prop::I32(232)), model_props(local_f), leaf("Shading", Prop::Bool(true)), leaf("Culling", s("CullingOff"))] }
-}
-
-fn geometry_node(id: i64, name: &str, mesh: &Mesh, axes: &Mat4) -> Node {
-    let mut verts = Vec::with_capacity(mesh.positions.len() * 3);
-    for p in &mesh.positions {
-        let q = axes.transform_point(*p);
-        verts.extend([q.x as f64, q.y as f64, q.z as f64]);
+fn write_model(w: &mut BinWriter, id: i64, name: &str, kind: &str, local_f: &Mat4) {
+    let mut m = w.begin_node("Model");
+    w.prop_i64(&mut m, id);
+    w.prop_named(&mut m, name, "Model");
+    w.prop_str(&mut m, kind);
+    w.finish_props(&mut m);
+    w.leaf_i32("Version", 232);
+    {
+        let (t, r, sc) = local_f.to_loc_mat3_scale();
+        let e = r.to_euler(EulerOrder::XYZ);
+        let mut pm = w.begin_node("Properties70");
+        w.finish_props(&mut pm);
+        w.p_enum("RotationOrder", 0);
+        w.p_int("DefaultAttributeIndex", 0);
+        w.p_enum("InheritType", 1);
+        w.p_vec("Lcl Translation", "Lcl Translation", "", "A", [t.x as f64, t.y as f64, t.z as f64]);
+        w.p_vec("Lcl Rotation", "Lcl Rotation", "", "A", e.map(|x| (x as f64).to_degrees()));
+        w.p_vec("Lcl Scaling", "Lcl Scaling", "", "A", [sc.x as f64, sc.y as f64, sc.z as f64]);
+        w.end_node(pm, true);
     }
-    let vnorm = mesh.vertex_normals();
-    let mut pvi = Vec::new();
-    let mut normals = Vec::new();
-    let mut uv_data: Vec<f64> = Vec::new();
-    let mut uv_index: Vec<i32> = Vec::new();
-    let mut uv_map: HashMap<[u32; 2], i32> = HashMap::new();
-    let has_uv = mesh.faces.iter().any(|f| !f.uvs.is_empty());
-    let mut smoothing = Vec::with_capacity(mesh.faces.len());
-    let mut mats = Vec::with_capacity(mesh.faces.len());
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        let fnorm = mesh.face_normal(fi);
+    w.leaf_bool("Shading", true);
+    w.leaf_str("Culling", "CullingOff");
+    w.end_node(m, true);
+}
+
+fn write_geometry(w: &mut BinWriter, id: i64, name: &str, mesh: &Mesh) {
+    let mut gm = w.begin_node("Geometry");
+    w.prop_i64(&mut gm, id);
+    w.prop_named(&mut gm, name, "Geometry");
+    w.prop_str(&mut gm, "Mesh");
+    w.finish_props(&mut gm);
+
+    // Empty Properties70.
+    let pm = w.begin_node("Properties70");
+    w.end_node(pm, false);
+    w.leaf_i32("GeometryVersion", 124);
+
+    // Vertices: (x, y, z) -> (x, z, -y) directly into scratch.
+    let nverts = mesh.positions.len();
+    w.scratch.clear();
+    w.scratch.reserve(nverts * 24);
+    for p in &mesh.positions {
+        w.scratch.extend_from_slice(&(p.x as f64).to_le_bytes());
+        w.scratch.extend_from_slice(&(p.z as f64).to_le_bytes());
+        w.scratch.extend_from_slice(&(-(p.y as f64)).to_le_bytes());
+    }
+    {
+        let mut vm = w.begin_node("Vertices");
+        w.prop_arr_from_scratch(&mut vm, b'd', nverts * 3);
+        w.end_node(vm, false);
+    }
+
+    let total_corners: usize = mesh.faces.iter().map(|f| f.verts.len()).sum();
+    let pvi_len = total_corners + mesh.loose_edges.len() * 2;
+    w.scratch.clear();
+    w.scratch.reserve(pvi_len * 4);
+    for f in &mesh.faces {
+        let last = f.verts.len().saturating_sub(1);
         for (k, &v) in f.verts.iter().enumerate() {
-            pvi.push(if k + 1 == f.verts.len() { -(v as i32) - 1 } else { v as i32 });
-            let n = if f.smooth { vnorm.get(v as usize).copied().unwrap_or(fnorm) } else { fnorm };
-            let n = axes.transform_vector(n);
-            normals.extend([n.x as f64, n.y as f64, n.z as f64]);
-            if has_uv {
-                let uv = f.uvs.get(k).copied().unwrap_or(Vec2::new(0.0, 0.0));
-                let key = [uv.x.to_bits(), uv.y.to_bits()];
-                let ix = *uv_map.entry(key).or_insert_with(|| {
-                    uv_data.extend([uv.x as f64, uv.y as f64]);
-                    (uv_data.len() / 2 - 1) as i32
-                });
-                uv_index.push(ix);
+            let idx = if k == last { -(v as i32) - 1 } else { v as i32 };
+            w.scratch.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+    for e in &mesh.loose_edges {
+        w.scratch.extend_from_slice(&(e[0] as i32).to_le_bytes());
+        w.scratch.extend_from_slice(&(-(e[1] as i32) - 1).to_le_bytes());
+    }
+    {
+        let mut pm = w.begin_node("PolygonVertexIndex");
+        w.prop_arr_from_scratch(&mut pm, b'i', pvi_len);
+        w.end_node(pm, false);
+    }
+
+    // Normals: skip computing vertex_normals() if all faces are flat.
+    let has_smooth = mesh.faces.iter().any(|f| f.smooth);
+    let vnorm = if has_smooth { mesh.vertex_normals() } else { Vec::new() };
+    w.scratch.clear();
+    w.scratch.reserve(total_corners * 24);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        if f.smooth {
+            let mut fnorm_cache = None;
+            for &v in &f.verts {
+                let n = match vnorm.get(v as usize) {
+                    Some(&vn) => vn,
+                    None => *fnorm_cache.get_or_insert_with(|| mesh.face_normal(fi)),
+                };
+                w.scratch.extend_from_slice(&(n.x as f64).to_le_bytes());
+                w.scratch.extend_from_slice(&(n.z as f64).to_le_bytes());
+                w.scratch.extend_from_slice(&(-(n.y as f64)).to_le_bytes());
+            }
+        } else {
+            let n = mesh.face_normal(fi);
+            let nx = (n.x as f64).to_le_bytes();
+            let ny = (n.z as f64).to_le_bytes();
+            let nz = (-(n.y as f64)).to_le_bytes();
+            for _ in 0..f.verts.len() {
+                w.scratch.extend_from_slice(&nx);
+                w.scratch.extend_from_slice(&ny);
+                w.scratch.extend_from_slice(&nz);
             }
         }
-        smoothing.push(f.smooth as i32);
-        mats.push(f.material as i32);
     }
-    let mut lone = Vec::new();
-    for e in &mesh.loose_edges {
-        lone.push(e[0] as i32);
-        lone.push(-(e[1] as i32) - 1);
+    {
+        let mut nm = w.begin_node("LayerElementNormal");
+        w.prop_i32(&mut nm, 0);
+        w.finish_props(&mut nm);
+        w.leaf_i32("Version", 101);
+        w.leaf_str("Name", "");
+        w.leaf_str("MappingInformationType", "ByPolygonVertex");
+        w.leaf_str("ReferenceInformationType", "Direct");
+        {
+            let mut am = w.begin_node("Normals");
+            w.prop_arr_from_scratch(&mut am, b'd', total_corners * 3);
+            w.end_node(am, false);
+        }
+        w.end_node(nm, true);
     }
-    pvi.extend(lone);
-    let layer_el = |name: &str, version: i32, mapping: &str, reference: &str| Node::new(name, vec![Prop::I32(0)]).with(leaf("Version", Prop::I32(version))).with(leaf("Name", s(""))).with(leaf("MappingInformationType", s(mapping))).with(leaf("ReferenceInformationType", s(reference)));
-    let mut g = Node::new("Geometry", vec![Prop::I64(id), named(name, "Geometry"), s("Mesh")]).with(props70(vec![])).with(leaf("GeometryVersion", Prop::I32(124))).with(leaf("Vertices", Prop::ArrF64(verts))).with(leaf("PolygonVertexIndex", Prop::ArrI32(pvi)));
-    g = g.with(layer_el("LayerElementNormal", 101, "ByPolygonVertex", "Direct").with(leaf("Normals", Prop::ArrF64(normals))));
-    let mut layer = Node::new("Layer", vec![Prop::I32(0)]).with(leaf("Version", Prop::I32(100)));
-    let le_ref = |ty: &str| Node::new("LayerElement", vec![]).with(leaf("Type", s(ty))).with(leaf("TypedIndex", Prop::I32(0)));
-    layer = layer.with(le_ref("LayerElementNormal"));
-    g = g.with(layer_el("LayerElementSmoothing", 102, "ByPolygon", "Direct").with(leaf("Smoothing", Prop::ArrI32(smoothing))));
-    layer = layer.with(le_ref("LayerElementSmoothing"));
+
+    // Smoothing.
+    let nfaces = mesh.faces.len();
+    w.scratch.clear();
+    w.scratch.reserve(nfaces * 4);
+    for f in &mesh.faces {
+        w.scratch.extend_from_slice(&(f.smooth as i32).to_le_bytes());
+    }
+    {
+        let mut sm = w.begin_node("LayerElementSmoothing");
+        w.prop_i32(&mut sm, 0);
+        w.finish_props(&mut sm);
+        w.leaf_i32("Version", 102);
+        w.leaf_str("Name", "");
+        w.leaf_str("MappingInformationType", "ByPolygon");
+        w.leaf_str("ReferenceInformationType", "Direct");
+        {
+            let mut am = w.begin_node("Smoothing");
+            w.prop_arr_from_scratch(&mut am, b'i', nfaces);
+            w.end_node(am, false);
+        }
+        w.end_node(sm, true);
+    }
+
+    // UVs (if any).
+    let has_uv = mesh.faces.iter().any(|f| !f.uvs.is_empty());
     if has_uv {
-        let mut uvl = layer_el("LayerElementUV", 101, "ByPolygonVertex", "IndexToDirect").with(leaf("UV", Prop::ArrF64(uv_data))).with(leaf("UVIndex", Prop::ArrI32(uv_index)));
-        uvl.children[1] = leaf("Name", s("UVMap"));
-        g = g.with(uvl);
-        layer = layer.with(le_ref("LayerElementUV"));
+        let mut uv_map: FxHashMap<[u32; 2], i32> = FxHashMap::with_capacity_and_hasher(nverts.min(total_corners), FxBuildHasher);
+        let mut uv_idx_bytes = Vec::with_capacity(total_corners * 4);
+        let mut uv_count = 0usize;
+        w.scratch.clear();
+        w.scratch.reserve(nverts.min(total_corners) * 16);
+        for f in &mesh.faces {
+            for k in 0..f.verts.len() {
+                let uv = f.uvs.get(k).copied().unwrap_or(Vec2::ZERO);
+                let key = [uv.x.to_bits(), uv.y.to_bits()];
+                let ix = *uv_map.entry(key).or_insert_with(|| {
+                    w.scratch.extend_from_slice(&(uv.x as f64).to_le_bytes());
+                    w.scratch.extend_from_slice(&(uv.y as f64).to_le_bytes());
+                    let i = uv_count as i32;
+                    uv_count += 1;
+                    i
+                });
+                uv_idx_bytes.extend_from_slice(&ix.to_le_bytes());
+            }
+        }
+        let mut uvm = w.begin_node("LayerElementUV");
+        w.prop_i32(&mut uvm, 0);
+        w.finish_props(&mut uvm);
+        w.leaf_i32("Version", 101);
+        w.leaf_str("Name", "UVMap");
+        w.leaf_str("MappingInformationType", "ByPolygonVertex");
+        w.leaf_str("ReferenceInformationType", "IndexToDirect");
+        {
+            let mut am = w.begin_node("UV");
+            w.prop_arr_from_scratch(&mut am, b'd', uv_count * 2);
+            w.end_node(am, false);
+        }
+        {
+            let mut im = w.begin_node("UVIndex");
+            w.prop_arr_from_slice(&mut im, b'i', total_corners, &uv_idx_bytes);
+            w.end_node(im, false);
+        }
+        w.end_node(uvm, true);
     }
-    g = g.with(layer_el("LayerElementMaterial", 101, "ByPolygon", "IndexToDirect").with(leaf("Materials", Prop::ArrI32(mats))));
-    layer = layer.with(le_ref("LayerElementMaterial"));
-    g.with(layer)
+
+    // Materials.
+    w.scratch.clear();
+    w.scratch.reserve(nfaces * 4);
+    for f in &mesh.faces {
+        w.scratch.extend_from_slice(&(f.material as i32).to_le_bytes());
+    }
+    {
+        let mut mm = w.begin_node("LayerElementMaterial");
+        w.prop_i32(&mut mm, 0);
+        w.finish_props(&mut mm);
+        w.leaf_i32("Version", 101);
+        w.leaf_str("Name", "");
+        w.leaf_str("MappingInformationType", "ByPolygon");
+        w.leaf_str("ReferenceInformationType", "IndexToDirect");
+        {
+            let mut am = w.begin_node("Materials");
+            w.prop_arr_from_scratch(&mut am, b'i', nfaces);
+            w.end_node(am, false);
+        }
+        w.end_node(mm, true);
+    }
+
+    // Layer references.
+    let write_le_ref = |w: &mut BinWriter, ty: &str| {
+        let mut lm = w.begin_node("LayerElement");
+        w.finish_props(&mut lm);
+        w.leaf_str("Type", ty);
+        w.leaf_i32("TypedIndex", 0);
+        w.end_node(lm, true);
+    };
+    let mut lm = w.begin_node("Layer");
+    w.prop_i32(&mut lm, 0);
+    w.finish_props(&mut lm);
+    w.leaf_i32("Version", 100);
+    write_le_ref(w, "LayerElementNormal");
+    write_le_ref(w, "LayerElementSmoothing");
+    if has_uv {
+        write_le_ref(w, "LayerElementUV");
+    }
+    write_le_ref(w, "LayerElementMaterial");
+    w.end_node(lm, true);
+
+    w.end_node(gm, true);
 }
 
-fn material_node(id: i64, m: &Material) -> Node {
+fn write_material(w: &mut BinWriter, id: i64, m: &Material) {
     let c = [m.base_color[0] as f64, m.base_color[1] as f64, m.base_color[2] as f64];
     let e = m.emission * m.emission_strength;
     let shin = ((1.0 - m.roughness as f64).clamp(0.0, 1.0) * 10.0).powi(2);
-    Node::new("Material", vec![Prop::I64(id), named(&m.name, "Material"), s("")]).with(leaf("Version", Prop::I32(102))).with(leaf("ShadingModel", s("Phong"))).with(leaf("MultiLayer", Prop::I32(0))).with(props70(vec![
-        p_str("ShadingModel", "Phong"),
-        p_color("DiffuseColor", c),
-        p_anim_num("DiffuseFactor", 1.0),
-        p_color("EmissiveColor", [e.x as f64, e.y as f64, e.z as f64]),
-        p_anim_num("EmissiveFactor", 1.0),
-        p_color("SpecularColor", [1.0; 3]),
-        p_anim_num("SpecularFactor", 0.5),
-        p_anim_num("ShininessExponent", shin),
-        p_anim_num("ReflectionFactor", m.metallic as f64),
-        p_color("TransparentColor", [1.0; 3]),
-        p_anim_num("TransparencyFactor", 1.0 - m.base_color[3] as f64),
-        p_anim_num("Opacity", m.base_color[3] as f64),
-    ]))
-}
-
-fn camera_attr(id: i64, name: &str, c: &Camera, aspect: f32) -> Node {
-    let mut ps = vec![
-        p_vec("Position", "Vector", "", "A", [0.0; 3]),
-        p_vec("UpVector", "Vector", "", "A", [0.0, 1.0, 0.0]),
-        p_vec("InterestPosition", "Vector", "", "A", [0.0; 3]),
-        p_num("FilmWidth", c.sensor_width as f64 / 25.4),
-        p_num("FilmHeight", c.sensor_height as f64 / 25.4),
-        p_enum("ApertureMode", 3),
-        p_num("FocalLength", c.focal_length(aspect) as f64),
-        p_num("NearPlane", c.near as f64),
-        p_num("FarPlane", c.far as f64),
-        p_num("AspectWidth", aspect as f64),
-        p_num("AspectHeight", 1.0),
-    ];
-    if let Some(o) = c.ortho_scale {
-        ps.push(p_enum("CameraProjectionType", 1));
-        ps.push(p_num("OrthoZoom", o as f64 / 2.0));
+    let mut mm = w.begin_node("Material");
+    w.prop_i64(&mut mm, id);
+    w.prop_named(&mut mm, &m.name, "Material");
+    w.prop_str(&mut mm, "");
+    w.finish_props(&mut mm);
+    w.leaf_i32("Version", 102);
+    w.leaf_str("ShadingModel", "Phong");
+    w.leaf_i32("MultiLayer", 0);
+    {
+        let mut pm = w.begin_node("Properties70");
+        w.finish_props(&mut pm);
+        w.p_str("ShadingModel", "Phong");
+        w.p_color("DiffuseColor", c);
+        w.p_anim_num("DiffuseFactor", 1.0);
+        w.p_color("EmissiveColor", [e.x as f64, e.y as f64, e.z as f64]);
+        w.p_anim_num("EmissiveFactor", 1.0);
+        w.p_color("SpecularColor", [1.0; 3]);
+        w.p_anim_num("SpecularFactor", 0.5);
+        w.p_anim_num("ShininessExponent", shin);
+        w.p_anim_num("ReflectionFactor", m.metallic as f64);
+        w.p_color("TransparentColor", [1.0; 3]);
+        w.p_anim_num("TransparencyFactor", 1.0 - m.base_color[3] as f64);
+        w.p_anim_num("Opacity", m.base_color[3] as f64);
+        w.end_node(pm, true);
     }
-    Node::new("NodeAttribute", vec![Prop::I64(id), named(name, "NodeAttribute"), s("Camera")]).with(props70(ps)).with(leaf("TypeFlags", s("Camera"))).with(leaf("GeometryVersion", Prop::I32(124)))
+    w.end_node(mm, true);
 }
 
-fn light_attr(id: i64, name: &str, l: &Light) -> Node {
+fn write_camera_attr(w: &mut BinWriter, id: i64, name: &str, c: &Camera, aspect: f32) {
+    let mut am = w.begin_node("NodeAttribute");
+    w.prop_i64(&mut am, id);
+    w.prop_named(&mut am, name, "NodeAttribute");
+    w.prop_str(&mut am, "Camera");
+    w.finish_props(&mut am);
+    {
+        let mut pm = w.begin_node("Properties70");
+        w.finish_props(&mut pm);
+        w.p_vec("Position", "Vector", "", "A", [0.0; 3]);
+        w.p_vec("UpVector", "Vector", "", "A", [0.0, 1.0, 0.0]);
+        w.p_vec("InterestPosition", "Vector", "", "A", [0.0; 3]);
+        w.p_num("FilmWidth", c.sensor_width as f64 / 25.4);
+        w.p_num("FilmHeight", c.sensor_height as f64 / 25.4);
+        w.p_enum("ApertureMode", 3);
+        w.p_num("FocalLength", c.focal_length(aspect) as f64);
+        w.p_num("NearPlane", c.near as f64);
+        w.p_num("FarPlane", c.far as f64);
+        w.p_num("AspectWidth", aspect as f64);
+        w.p_num("AspectHeight", 1.0);
+        if let Some(o) = c.ortho_scale {
+            w.p_enum("CameraProjectionType", 1);
+            w.p_num("OrthoZoom", o as f64 / 2.0);
+        }
+        w.end_node(pm, true);
+    }
+    w.leaf_str("TypeFlags", "Camera");
+    w.leaf_i32("GeometryVersion", 124);
+    w.end_node(am, true);
+}
+
+fn write_light_attr(w: &mut BinWriter, id: i64, name: &str, l: &Light) {
     let (ty, intensity) = match l.kind {
         LightKind::Point => (0, l.power / 10.0),
         LightKind::Sun => (1, l.power * 100.0),
         LightKind::Spot { .. } => (2, l.power / 10.0),
         LightKind::Area { .. } => (3, l.power / 10.0),
     };
-    let mut ps = vec![p_enum("LightType", ty), p_color("Color", [l.color.x as f64, l.color.y as f64, l.color.z as f64]), p_anim_num("Intensity", intensity as f64), p_int("CastShadows", l.cast_shadow as i32)];
-    if let LightKind::Spot { angle, blend } = l.kind {
-        let outer = (angle as f64).to_degrees();
-        ps.push(p_anim_num("OuterAngle", outer));
-        ps.push(p_anim_num("InnerAngle", outer * (1.0 - blend as f64)));
+    let mut am = w.begin_node("NodeAttribute");
+    w.prop_i64(&mut am, id);
+    w.prop_named(&mut am, name, "NodeAttribute");
+    w.prop_str(&mut am, "Light");
+    w.finish_props(&mut am);
+    {
+        let mut pm = w.begin_node("Properties70");
+        w.finish_props(&mut pm);
+        w.p_enum("LightType", ty);
+        w.p_color("Color", [l.color.x as f64, l.color.y as f64, l.color.z as f64]);
+        w.p_anim_num("Intensity", intensity as f64);
+        w.p_int("CastShadows", l.cast_shadow as i32);
+        if let LightKind::Spot { angle, blend } = l.kind {
+            let outer = (angle as f64).to_degrees();
+            w.p_anim_num("OuterAngle", outer);
+            w.p_anim_num("InnerAngle", outer * (1.0 - blend as f64));
+        }
+        w.end_node(pm, true);
     }
-    Node::new("NodeAttribute", vec![Prop::I64(id), named(name, "NodeAttribute"), s("Light")]).with(props70(ps)).with(leaf("TypeFlags", s("Light"))).with(leaf("GeometryVersion", Prop::I32(124)))
+    w.leaf_str("TypeFlags", "Light");
+    w.leaf_i32("GeometryVersion", 124);
+    w.end_node(am, true);
 }
 
 pub fn export(scene: &Scene) -> Vec<u8> {
@@ -1090,65 +2773,137 @@ pub fn export(scene: &Scene) -> Vec<u8> {
     let axes_inv = axes.inverse();
     let conj = |l: &Mat4| axes * *l * axes_inv;
     let mut ids = Ids(1_000_000);
-    let mut objects: Vec<Node> = Vec::new();
-    let mut conns: Vec<Node> = Vec::new();
-    let mut counts: Vec<(&str, usize)> = Vec::new();
+    let mut obj_w = BinWriter::with_capacity(65_536);
+    let mut conn_w = BinWriter::with_capacity(4_096);
+    let mut counts: Vec<(&'static str, usize)> = Vec::new();
     let count = |c: &mut Vec<(&'static str, usize)>, k: &'static str| match c.iter_mut().find(|x| x.0 == k) {
         Some(x) => x.1 += 1,
         None => c.push((k, 1)),
     };
     let aspect = 16.0 / 9.0;
 
+    let mut obj_root = obj_w.begin_node("Objects");
+    obj_w.finish_props(&mut obj_root);
+    let mut conn_root = conn_w.begin_node("Connections");
+    conn_w.finish_props(&mut conn_root);
+
     // Materials (by scene index) and their textures.
-    let mut mat_id: HashMap<usize, i64> = HashMap::new();
+    let mut mat_id: Vec<Option<i64>> = vec![None; scene.materials.len()];
     let used: Vec<usize> = {
-        let mut u: Vec<usize> = scene.objects.iter().filter(|o| matches!(o.data, ObjectData::Mesh(_))).flat_map(|o| o.materials.iter().copied()).filter(|&m| m < scene.materials.len()).collect();
+        let mut u: Vec<usize> = scene
+            .objects
+            .iter()
+            .filter(|o| matches!(o.data, ObjectData::Mesh(_)))
+            .flat_map(|o| o.materials.iter().copied())
+            .filter(|&m| m < scene.materials.len())
+            .collect();
         u.sort_unstable();
         u.dedup();
         u
     };
-    let mut tex_of_image: HashMap<usize, i64> = HashMap::new();
+    let mut tex_of_image: Vec<Option<i64>> = vec![None; scene.images.len()];
     for &mi in &used {
         let m = &scene.materials[mi];
         let id = ids.next();
-        objects.push(material_node(id, m));
+        write_material(&mut obj_w, id, m);
         count(&mut counts, "Material");
-        mat_id.insert(mi, id);
+        mat_id[mi] = Some(id);
         if let Some(img) = m.base_color_texture.filter(|&i| i < scene.images.len()) {
-            let tid = match tex_of_image.get(&img) {
-                Some(&t) => t,
+            let tid = match tex_of_image[img] {
+                Some(t) => t,
                 None => {
                     let image = &scene.images[img];
-                    let file = if image.name.to_ascii_lowercase().ends_with(".png") { image.name.clone() } else { format!("{}.png", image.name) };
+                    let file: Cow<'_, str> = if image.name.to_ascii_lowercase().ends_with(".png") {
+                        Cow::Borrowed(&image.name)
+                    } else {
+                        Cow::Owned(format!("{}.png", image.name))
+                    };
                     let (vid, tid) = (ids.next(), ids.next());
-                    objects.push(Node::new("Video", vec![Prop::I64(vid), named(&image.name, "Video"), s("Clip")]).with(leaf("Type", s("Clip"))).with(props70(vec![Node::new("P", vec![s("Path"), s("KString"), s("XRefUrl"), s(""), s(&file)])])).with(leaf("UseMipMap", Prop::I32(0))).with(leaf("Filename", s(&file))).with(leaf("RelativeFilename", s(&file))).with(leaf("Content", Prop::Raw(encode_png(image)))));
-                    objects.push(Node::new("Texture", vec![Prop::I64(tid), named(&image.name, "Texture"), s("")]).with(leaf("Type", s("TextureVideoClip"))).with(leaf("Version", Prop::I32(202))).with(leaf("TextureName", named(&image.name, "Texture"))).with(leaf("Media", named(&image.name, "Video"))).with(leaf("FileName", s(&file))).with(leaf("RelativeFilename", s(&file))).with(Node::new("ModelUVTranslation", vec![Prop::F64(0.0), Prop::F64(0.0)])).with(Node::new("ModelUVScaling", vec![Prop::F64(1.0), Prop::F64(1.0)])).with(leaf("Texture_Alpha_Source", s("None"))).with(Node::new("Cropping", vec![Prop::I32(0), Prop::I32(0), Prop::I32(0), Prop::I32(0)])));
+                    {
+                        let mut vm = obj_w.begin_node("Video");
+                        obj_w.prop_i64(&mut vm, vid);
+                        obj_w.prop_named(&mut vm, &image.name, "Video");
+                        obj_w.prop_str(&mut vm, "Clip");
+                        obj_w.finish_props(&mut vm);
+                        obj_w.leaf_str("Type", "Clip");
+                        {
+                            let mut pm = obj_w.begin_node("Properties70");
+                            obj_w.finish_props(&mut pm);
+                            let mut pp = obj_w.begin_node("P");
+                            obj_w.prop_str(&mut pp, "Path");
+                            obj_w.prop_str(&mut pp, "KString");
+                            obj_w.prop_str(&mut pp, "XRefUrl");
+                            obj_w.prop_str(&mut pp, "");
+                            obj_w.prop_str(&mut pp, &file);
+                            obj_w.end_node(pp, false);
+                            obj_w.end_node(pm, true);
+                        }
+                        obj_w.leaf_i32("UseMipMap", 0);
+                        obj_w.leaf_str("Filename", &file);
+                        obj_w.leaf_str("RelativeFilename", &file);
+                        let png = encode_png(image);
+                        obj_w.leaf_raw("Content", &png);
+                        obj_w.end_node(vm, true);
+                    }
+                    {
+                        let mut tm = obj_w.begin_node("Texture");
+                        obj_w.prop_i64(&mut tm, tid);
+                        obj_w.prop_named(&mut tm, &image.name, "Texture");
+                        obj_w.prop_str(&mut tm, "");
+                        obj_w.finish_props(&mut tm);
+                        obj_w.leaf_str("Type", "TextureVideoClip");
+                        obj_w.leaf_i32("Version", 202);
+                        obj_w.leaf_named("TextureName", &image.name, "Texture");
+                        obj_w.leaf_named("Media", &image.name, "Video");
+                        obj_w.leaf_str("FileName", &file);
+                        obj_w.leaf_str("RelativeFilename", &file);
+                        {
+                            let mut um = obj_w.begin_node("ModelUVTranslation");
+                            obj_w.prop_f64(&mut um, 0.0);
+                            obj_w.prop_f64(&mut um, 0.0);
+                            obj_w.end_node(um, false);
+                        }
+                        {
+                            let mut sm = obj_w.begin_node("ModelUVScaling");
+                            obj_w.prop_f64(&mut sm, 1.0);
+                            obj_w.prop_f64(&mut sm, 1.0);
+                            obj_w.end_node(sm, false);
+                        }
+                        obj_w.leaf_str("Texture_Alpha_Source", "None");
+                        {
+                            let mut cm = obj_w.begin_node("Cropping");
+                            for _ in 0..4 {
+                                obj_w.prop_i32(&mut cm, 0);
+                            }
+                            obj_w.end_node(cm, false);
+                        }
+                        obj_w.end_node(tm, true);
+                    }
                     count(&mut counts, "Video");
                     count(&mut counts, "Texture");
-                    conns.push(conn(vid, tid));
-                    tex_of_image.insert(img, tid);
+                    conn_w.conn(vid, tid);
+                    tex_of_image[img] = Some(tid);
                     tid
                 }
             };
-            conns.push(conn_prop(tid, id, "DiffuseColor"));
+            conn_w.conn_prop(tid, id, "DiffuseColor");
         }
     }
 
     // Models.
-    let mut obj_id: HashMap<usize, i64> = HashMap::new();
-    let mut fix_of: HashMap<usize, Mat4> = HashMap::new();
-    // armature object -> (bone model ids, bone file-world rest matrices)
-    let mut bones_of: HashMap<usize, Vec<(i64, Mat4)>> = HashMap::new();
-    let mut pose_nodes: Vec<Node> = Vec::new();
+    let n_objs = scene.objects.len();
+    let mut obj_id: Vec<i64> = Vec::with_capacity(n_objs);
+    let mut fix_of: Vec<Option<Mat4>> = vec![None; n_objs];
+    let mut bones_of: Vec<Option<Vec<(i64, Mat4)>>> = vec![None; n_objs];
+    let mut pose_entries: Vec<(i64, Mat4)> = Vec::new();
     for (oi, o) in scene.objects.iter().enumerate() {
-        obj_id.insert(oi, ids.next());
-        // The same turns import applies, with file-to-scene axes `axes⁻¹`.
+        obj_id.push(ids.next());
         match o.data {
             ObjectData::Camera(_) => {
-                fix_of.insert(oi, axes_inv * cam_fix());
+                fix_of[oi] = Some(axes_inv * cam_fix());
             }
             ObjectData::Light(_) => {
-                fix_of.insert(oi, axes_inv * light_fix());
+                fix_of[oi] = Some(axes_inv * light_fix());
             }
             ObjectData::Armature(ai) => {
                 let w = scene.world_matrix(oi);
@@ -1158,13 +2913,11 @@ pub fn export(scene: &Scene) -> Vec<u8> {
         }
     }
     for (oi, o) in scene.objects.iter().enumerate() {
-        let id = obj_id[&oi];
-        // Scene local -> file local: undo the parent's turn, add the
-        // bone's head-to-tail offset, remove this node's own turn.
+        let id = obj_id[oi];
         let mut local = o.transform.matrix();
         if o.parent_type != ParentType::Bone {
-            if let Some(p) = o.parent.and_then(|p| fix_of.get(&p)) {
-                local = *p * local;
+            if let Some(f) = o.parent.and_then(|p| fix_of.get(p).copied().flatten()) {
+                local = f * local;
             }
         }
         if o.parent_type == ParentType::Bone && !o.parent_bone.is_empty() {
@@ -1174,7 +2927,7 @@ pub fn export(scene: &Scene) -> Vec<u8> {
                 }
             }
         }
-        if let Some(f) = fix_of.get(&oi) {
+        if let Some(f) = fix_of[oi] {
             local = local * f.inverse();
         }
         let local_f = conj(&local);
@@ -1184,36 +2937,40 @@ pub fn export(scene: &Scene) -> Vec<u8> {
             ObjectData::Light(_) => "Light",
             _ => "Null",
         };
-        objects.push(model_node(id, &o.name, kind, &local_f));
+        write_model(&mut obj_w, id, &o.name, kind, &local_f);
         count(&mut counts, "Model");
         let parent_id = match (o.parent_type, o.parent) {
-            (ParentType::Bone, Some(p)) => match (&scene.objects[p].data, bones_of.get(&p)) {
-                (ObjectData::Armature(ai), Some(b)) => scene.armatures[*ai].find(&o.parent_bone).map_or(obj_id[&p], |bi| b[bi].0),
-                _ => obj_id.get(&p).copied().unwrap_or(0),
+            (ParentType::Bone, Some(p)) => match (&scene.objects[p].data, bones_of.get(p).and_then(|b| b.as_ref())) {
+                (ObjectData::Armature(ai), Some(b)) => scene.armatures[*ai].find(&o.parent_bone).map_or(obj_id[p], |bi| b[bi].0),
+                _ => obj_id.get(p).copied().unwrap_or(0),
             },
-            (_, Some(p)) => obj_id.get(&p).copied().unwrap_or(0),
+            (_, Some(p)) => obj_id.get(p).copied().unwrap_or(0),
             _ => 0,
         };
-        conns.push(conn(id, parent_id));
+        conn_w.conn(id, parent_id);
         match &o.data {
-            ObjectData::Mesh(_) => {
-                let stack: Vec<Modifier> = o.modifiers.iter().filter(|m| !matches!(m, Modifier::Armature { .. })).cloned().collect();
-                let ObjectData::Mesh(mi) = o.data else { unreachable!() };
-                let mesh = scene.apply_modifiers(oi, &scene.meshes[mi], &stack);
-                let gid = ids.next();
-                let gname = match o.data {
-                    ObjectData::Mesh(mi) => scene.mesh_names.get(mi).cloned().unwrap_or_else(|| o.name.clone()),
-                    _ => o.name.clone(),
+            ObjectData::Mesh(mi) => {
+                let mi = *mi;
+                let has_non_arm_mod = o.modifiers.iter().any(|m| !matches!(m, Modifier::Armature { .. }));
+                let owned_mesh;
+                let mesh: &Mesh = if !has_non_arm_mod && scene.meshes[mi].shape_keys.len() <= 1 {
+                    &scene.meshes[mi]
+                } else {
+                    let stack: Vec<Modifier> = o.modifiers.iter().filter(|m| !matches!(m, Modifier::Armature { .. })).cloned().collect();
+                    owned_mesh = scene.apply_modifiers(oi, &scene.meshes[mi], &stack);
+                    &owned_mesh
                 };
-                objects.push(geometry_node(gid, &gname, &mesh, &axes));
+                let gid = ids.next();
+                let gname = scene.mesh_names.get(mi).map(String::as_str).unwrap_or(o.name.as_str());
+                write_geometry(&mut obj_w, gid, gname, mesh);
                 count(&mut counts, "Geometry");
-                conns.push(conn(gid, id));
-                for m in &o.materials {
-                    if let Some(&mid) = mat_id.get(m) {
-                        conns.push(conn(mid, id));
+                conn_w.conn(gid, id);
+                for &m in &o.materials {
+                    if let Some(mid) = mat_id.get(m).copied().flatten() {
+                        conn_w.conn(mid, id);
                     }
                 }
-                // Skin.
+                // Skin (single-pass vertex weight bucketing).
                 if let Some(ao) = o.modifiers.iter().find_map(|m| match m {
                     Modifier::Armature { object, .. } => scene.find_object(object),
                     _ => None,
@@ -1222,58 +2979,103 @@ pub fn export(scene: &Scene) -> Vec<u8> {
                         let arm = &scene.armatures[ai];
                         let arm_world = scene.world_matrix(ao);
                         let mesh_world = scene.world_matrix(oi);
+                        let mesh_world_f = conj(&mesh_world);
                         let bone_ids = ensure_bones(&mut bones_of, ao, arm, &arm_world, &mut ids, &conj).clone();
                         let skin = ids.next();
-                        objects.push(Node::new("Deformer", vec![Prop::I64(skin), named(&o.name, "Deformer"), s("Skin")]).with(leaf("Version", Prop::I32(101))).with(leaf("Link_DeformAcuracy", Prop::F64(50.0))));
+                        {
+                            let mut dm = obj_w.begin_node("Deformer");
+                            obj_w.prop_i64(&mut dm, skin);
+                            obj_w.prop_named(&mut dm, &o.name, "Deformer");
+                            obj_w.prop_str(&mut dm, "Skin");
+                            obj_w.finish_props(&mut dm);
+                            obj_w.leaf_i32("Version", 101);
+                            obj_w.leaf_f64("Link_DeformAcuracy", 50.0);
+                            obj_w.end_node(dm, true);
+                        }
                         count(&mut counts, "Deformer");
-                        conns.push(conn(skin, gid));
-                        pose_nodes.push(Node::new("PoseNode", vec![]).with(leaf("Node", Prop::I64(id))).with(leaf("Matrix", Prop::ArrF64(mat_to(&conj(&mesh_world))))));
+                        conn_w.conn(skin, gid);
+                        pose_entries.push((id, mesh_world_f));
+
+                        let mut vg_to_slot: Vec<Option<usize>> = vec![None; mesh.vertex_groups.len()];
+                        let mut active_bones: Vec<usize> = Vec::new();
                         for (bi, b) in arm.bones.iter().enumerate() {
-                            let Some(vg) = mesh.vertex_group_index(&b.name) else { continue };
-                            let (mut ix, mut ws) = (Vec::new(), Vec::new());
-                            for v in 0..mesh.positions.len() {
-                                if let Some(w) = mesh.weight_opt(v, vg).filter(|&w| w > 0.0) {
-                                    ix.push(v as i32);
-                                    ws.push(w as f64);
+                            if let Some(vg) = mesh.vertex_group_index(&b.name) {
+                                let slot = active_bones.len();
+                                active_bones.push(bi);
+                                if vg < vg_to_slot.len() {
+                                    vg_to_slot[vg] = Some(slot);
                                 }
                             }
+                        }
+                        let mut ix_buckets: Vec<Vec<u8>> = vec![Vec::new(); active_bones.len()];
+                        let mut ws_buckets: Vec<Vec<u8>> = vec![Vec::new(); active_bones.len()];
+                        let mut cnt_buckets: Vec<usize> = vec![0; active_bones.len()];
+                        let mut last_v: Vec<usize> = vec![usize::MAX; active_bones.len()];
+                        for (v, vw) in mesh.weights.iter().take(mesh.positions.len()).enumerate() {
+                            for &(g, w) in vw {
+                                let gi = g as usize;
+                                if let Some(slot) = vg_to_slot.get(gi).copied().flatten() {
+                                    if last_v[slot] != v {
+                                        last_v[slot] = v;
+                                        if w > 0.0 {
+                                            ix_buckets[slot].extend_from_slice(&(v as i32).to_le_bytes());
+                                            ws_buckets[slot].extend_from_slice(&(w as f64).to_le_bytes());
+                                            cnt_buckets[slot] += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for (slot, &bi) in active_bones.iter().enumerate() {
+                            let b = &arm.bones[bi];
                             let cl = ids.next();
                             let (bid, bworld) = bone_ids[bi];
-                            objects.push(
-                                Node::new("Deformer", vec![Prop::I64(cl), named(&b.name, "SubDeformer"), s("Cluster")])
-                                    .with(leaf("Version", Prop::I32(100)))
-                                    .with(leaf("UserData", s("")))
-                                    .with(leaf("Indexes", Prop::ArrI32(ix)))
-                                    .with(leaf("Weights", Prop::ArrF64(ws)))
-                                    .with(leaf("Transform", Prop::ArrF64(mat_to(&(bworld.inverse() * conj(&mesh_world))))))
-                                    .with(leaf("TransformLink", Prop::ArrF64(mat_to(&bworld)))),
-                            );
+                            let mut cm = obj_w.begin_node("Deformer");
+                            obj_w.prop_i64(&mut cm, cl);
+                            obj_w.prop_named(&mut cm, &b.name, "SubDeformer");
+                            obj_w.prop_str(&mut cm, "Cluster");
+                            obj_w.finish_props(&mut cm);
+                            obj_w.leaf_i32("Version", 100);
+                            obj_w.leaf_str("UserData", "");
+                            {
+                                let mut im = obj_w.begin_node("Indexes");
+                                obj_w.prop_arr_from_slice(&mut im, b'i', cnt_buckets[slot], &ix_buckets[slot]);
+                                obj_w.end_node(im, false);
+                            }
+                            {
+                                let mut wm = obj_w.begin_node("Weights");
+                                obj_w.prop_arr_from_slice(&mut wm, b'd', cnt_buckets[slot], &ws_buckets[slot]);
+                                obj_w.end_node(wm, false);
+                            }
+                            obj_w.leaf_mat4("Transform", &(bworld.inverse() * mesh_world_f));
+                            obj_w.leaf_mat4("TransformLink", &bworld);
+                            obj_w.end_node(cm, true);
                             count(&mut counts, "Deformer");
-                            conns.push(conn(cl, skin));
-                            conns.push(conn(bid, cl));
+                            conn_w.conn(cl, skin);
+                            conn_w.conn(bid, cl);
                         }
                     }
                 }
             }
             ObjectData::Camera(c) => {
                 let aid = ids.next();
-                objects.push(camera_attr(aid, &o.name, c, aspect));
+                write_camera_attr(&mut obj_w, aid, &o.name, c, aspect);
                 count(&mut counts, "NodeAttribute");
-                conns.push(conn(aid, id));
+                conn_w.conn(aid, id);
             }
             ObjectData::Light(l) => {
                 let aid = ids.next();
-                objects.push(light_attr(aid, &o.name, l));
+                write_light_attr(&mut obj_w, aid, &o.name, l);
                 count(&mut counts, "NodeAttribute");
-                conns.push(conn(aid, id));
+                conn_w.conn(aid, id);
             }
             _ => {}
         }
     }
+
     // Bone models (rest pose), parented bone to bone, roots to the armature.
-    let mut arm_list: Vec<_> = bones_of.iter().collect();
-    arm_list.sort_by_key(|(k, _)| **k);
-    for (&ao, bones) in arm_list {
+    for (ao, bones_opt) in bones_of.iter().enumerate() {
+        let Some(bones) = bones_opt.as_ref() else { continue };
         let ObjectData::Armature(ai) = scene.objects[ao].data else { continue };
         let arm = &scene.armatures[ai];
         let arm_world_f = conj(&scene.world_matrix(ao));
@@ -1281,77 +3083,235 @@ pub fn export(scene: &Scene) -> Vec<u8> {
             let (bid, world) = bones[bi];
             let parent_world = b.parent.map_or(arm_world_f, |p| bones[p].1);
             let local = parent_world.inverse() * world;
-            objects.push(model_node(bid, &b.name, "LimbNode", &local));
+            write_model(&mut obj_w, bid, &b.name, "LimbNode", &local);
             count(&mut counts, "Model");
             let aid = ids.next();
-            objects.push(Node::new("NodeAttribute", vec![Prop::I64(aid), named(&b.name, "NodeAttribute"), s("LimbNode")]).with(props70(vec![p_num("Size", (b.length() * 100.0) as f64)])).with(leaf("TypeFlags", s("Skeleton"))));
+            {
+                let mut am = obj_w.begin_node("NodeAttribute");
+                obj_w.prop_i64(&mut am, aid);
+                obj_w.prop_named(&mut am, &b.name, "NodeAttribute");
+                obj_w.prop_str(&mut am, "LimbNode");
+                obj_w.finish_props(&mut am);
+                {
+                    let mut pm = obj_w.begin_node("Properties70");
+                    obj_w.finish_props(&mut pm);
+                    obj_w.p_num("Size", (b.length() * 100.0) as f64);
+                    obj_w.end_node(pm, true);
+                }
+                obj_w.leaf_str("TypeFlags", "Skeleton");
+                obj_w.end_node(am, true);
+            }
             count(&mut counts, "NodeAttribute");
-            conns.push(conn(aid, bid));
-            conns.push(conn(bid, b.parent.map_or(obj_id[&ao], |p| bones[p].0)));
-            pose_nodes.push(Node::new("PoseNode", vec![]).with(leaf("Node", Prop::I64(bid))).with(leaf("Matrix", Prop::ArrF64(mat_to(&world)))));
+            conn_w.conn(aid, bid);
+            conn_w.conn(bid, b.parent.map_or(obj_id[ao], |p| bones[p].0));
+            pose_entries.push((bid, world));
         }
     }
-    if !pose_nodes.is_empty() {
+    if !pose_entries.is_empty() {
         let pid = ids.next();
-        let n = pose_nodes.len();
-        let mut pose = Node::new("Pose", vec![Prop::I64(pid), named("BindPose", "Pose"), s("BindPose")]).with(leaf("Type", s("BindPose"))).with(leaf("Version", Prop::I32(100))).with(leaf("NbPoseNodes", Prop::I32(n as i32)));
-        pose.children.extend(pose_nodes);
-        objects.push(pose);
+        let n = pose_entries.len();
+        let mut pm = obj_w.begin_node("Pose");
+        obj_w.prop_i64(&mut pm, pid);
+        obj_w.prop_named(&mut pm, "BindPose", "Pose");
+        obj_w.prop_str(&mut pm, "BindPose");
+        obj_w.finish_props(&mut pm);
+        obj_w.leaf_str("Type", "BindPose");
+        obj_w.leaf_i32("Version", 100);
+        obj_w.leaf_i32("NbPoseNodes", n as i32);
+        for (nid, mat) in &pose_entries {
+            let mut pn = obj_w.begin_node("PoseNode");
+            obj_w.finish_props(&mut pn);
+            obj_w.leaf_i64("Node", *nid);
+            obj_w.leaf_mat4("Matrix", mat);
+            obj_w.end_node(pn, true);
+        }
+        obj_w.end_node(pm, true);
         count(&mut counts, "Pose");
     }
 
-    // Header, settings, definitions.
-    let header = Node::new("FBXHeaderExtension", vec![])
-        .with(leaf("FBXHeaderVersion", Prop::I32(1003)))
-        .with(leaf("FBXVersion", Prop::I32(7400)))
-        .with(leaf("EncryptionType", Prop::I32(0)))
-        .with(Node::new("CreationTimeStamp", vec![]).with(leaf("Version", Prop::I32(1000))).with(leaf("Year", Prop::I32(1970))).with(leaf("Month", Prop::I32(1))).with(leaf("Day", Prop::I32(1))).with(leaf("Hour", Prop::I32(10))).with(leaf("Minute", Prop::I32(0))).with(leaf("Second", Prop::I32(0))).with(leaf("Millisecond", Prop::I32(0))))
-        .with(leaf("Creator", s("Polyamour (SexOS) FBX 7.4 writer")));
-    let fps = if scene.fps > 0.0 { scene.fps as f64 } else { 24.0 };
-    let ticks = |f: i32| Prop::I64((f as f64 / fps * 46_186_158_000.0) as i64);
-    let gs = Node::new("GlobalSettings", vec![]).with(leaf("Version", Prop::I32(1000))).with(props70(vec![
-        p_int("UpAxis", 1),
-        p_int("UpAxisSign", 1),
-        p_int("FrontAxis", 2),
-        p_int("FrontAxisSign", 1),
-        p_int("CoordAxis", 0),
-        p_int("CoordAxisSign", 1),
-        p_int("OriginalUpAxis", 2),
-        p_int("OriginalUpAxisSign", 1),
-        p_num("UnitScaleFactor", 100.0),
-        p_num("OriginalUnitScaleFactor", 100.0),
-        p_enum("TimeMode", 14),
-        Node::new("P", vec![s("TimeSpanStart"), s("KTime"), s("Time"), s(""), ticks(scene.frame_start)]),
-        Node::new("P", vec![s("TimeSpanStop"), s("KTime"), s("Time"), s(""), ticks(scene.frame_end)]),
-        Node::new("P", vec![s("CustomFrameRate"), s("double"), s("Number"), s(""), Prop::F64(fps)]),
-    ]));
-    let doc_id = ids.next();
-    let documents = Node::new("Documents", vec![]).with(leaf("Count", Prop::I32(1))).with(Node::new("Document", vec![Prop::I64(doc_id), s("Scene"), s("Scene")]).with(props70(vec![Node::new("P", vec![s("SourceObject"), s("object"), s(""), s("")]), p_str("ActiveAnimStackName", "")])).with(leaf("RootNode", Prop::I64(0))));
-    let total: usize = counts.iter().map(|c| c.1).sum::<usize>() + 1;
-    let mut defs = Node::new("Definitions", vec![]).with(leaf("Version", Prop::I32(100))).with(leaf("Count", Prop::I32(total as i32))).with(Node::new("ObjectType", vec![s("GlobalSettings")]).with(leaf("Count", Prop::I32(1))));
-    for (k, n) in &counts {
-        defs = defs.with(Node::new("ObjectType", vec![s(k)]).with(leaf("Count", Prop::I32(*n as i32))));
+    let obj_has_children = obj_w.out.len() > obj_root.pstart;
+    obj_w.end_node(obj_root, obj_has_children);
+    let conn_has_children = conn_w.out.len() > conn_root.pstart;
+    conn_w.end_node(conn_root, conn_has_children);
+
+    // Assemble final FBX 7.4 binary file.
+    let version = 7400u32;
+    let mut main = BinWriter::with_capacity(obj_w.out.len() + conn_w.out.len() + 4096);
+    main.out.extend_from_slice(tree::BINARY_MAGIC);
+    main.out.extend_from_slice(&version.to_le_bytes());
+
+    // FBXHeaderExtension.
+    {
+        let mut hm = main.begin_node("FBXHeaderExtension");
+        main.finish_props(&mut hm);
+        main.leaf_i32("FBXHeaderVersion", 1003);
+        main.leaf_i32("FBXVersion", 7400);
+        main.leaf_i32("EncryptionType", 0);
+        {
+            let mut ts = main.begin_node("CreationTimeStamp");
+            main.finish_props(&mut ts);
+            main.leaf_i32("Version", 1000);
+            main.leaf_i32("Year", 1970);
+            main.leaf_i32("Month", 1);
+            main.leaf_i32("Day", 1);
+            main.leaf_i32("Hour", 10);
+            main.leaf_i32("Minute", 0);
+            main.leaf_i32("Second", 0);
+            main.leaf_i32("Millisecond", 0);
+            main.end_node(ts, true);
+        }
+        main.leaf_str("Creator", "Polyamour (SexOS) FBX 7.4 writer");
+        main.end_node(hm, true);
     }
-    let objects_node = Node { name: "Objects".into(), props: vec![], children: objects };
-    let conns_node = Node { name: "Connections".into(), props: vec![], children: conns };
-    let nodes = vec![
-        header,
-        leaf("FileId", tree::file_id()),
-        leaf("CreationTime", s("1970-01-01 10:00:00:000")),
-        leaf("Creator", s("Polyamour (SexOS) FBX 7.4 writer")),
-        gs,
-        documents,
-        Node::new("References", vec![]),
-        defs,
-        objects_node,
-        conns_node,
-        Node::new("Takes", vec![]).with(leaf("Current", s(""))),
-    ];
-    tree::write_binary(&nodes)
+    if let tree::Prop::Raw(fid) = tree::file_id() {
+        main.leaf_raw("FileId", &fid);
+    }
+    main.leaf_str("CreationTime", "1970-01-01 10:00:00:000");
+    main.leaf_str("Creator", "Polyamour (SexOS) FBX 7.4 writer");
+
+    // GlobalSettings.
+    let fps = if scene.fps > 0.0 { scene.fps as f64 } else { 24.0 };
+    let ticks = |f: i32| (f as f64 / fps * 46_186_158_000.0) as i64;
+    {
+        let mut gsm = main.begin_node("GlobalSettings");
+        main.finish_props(&mut gsm);
+        main.leaf_i32("Version", 1000);
+        {
+            let mut pm = main.begin_node("Properties70");
+            main.finish_props(&mut pm);
+            main.p_int("UpAxis", 1);
+            main.p_int("UpAxisSign", 1);
+            main.p_int("FrontAxis", 2);
+            main.p_int("FrontAxisSign", 1);
+            main.p_int("CoordAxis", 0);
+            main.p_int("CoordAxisSign", 1);
+            main.p_int("OriginalUpAxis", 2);
+            main.p_int("OriginalUpAxisSign", 1);
+            main.p_num("UnitScaleFactor", 100.0);
+            main.p_num("OriginalUnitScaleFactor", 100.0);
+            main.p_enum("TimeMode", 14);
+            {
+                let mut pp = main.begin_node("P");
+                main.prop_str(&mut pp, "TimeSpanStart");
+                main.prop_str(&mut pp, "KTime");
+                main.prop_str(&mut pp, "Time");
+                main.prop_str(&mut pp, "");
+                main.prop_i64(&mut pp, ticks(scene.frame_start));
+                main.end_node(pp, false);
+            }
+            {
+                let mut pp = main.begin_node("P");
+                main.prop_str(&mut pp, "TimeSpanStop");
+                main.prop_str(&mut pp, "KTime");
+                main.prop_str(&mut pp, "Time");
+                main.prop_str(&mut pp, "");
+                main.prop_i64(&mut pp, ticks(scene.frame_end));
+                main.end_node(pp, false);
+            }
+            main.p_num("CustomFrameRate", fps);
+            main.end_node(pm, true);
+        }
+        main.end_node(gsm, true);
+    }
+
+    // Documents.
+    let doc_id = ids.next();
+    {
+        let mut dm = main.begin_node("Documents");
+        main.finish_props(&mut dm);
+        main.leaf_i32("Count", 1);
+        {
+            let mut d = main.begin_node("Document");
+            main.prop_i64(&mut d, doc_id);
+            main.prop_str(&mut d, "Scene");
+            main.prop_str(&mut d, "Scene");
+            main.finish_props(&mut d);
+            {
+                let mut pm = main.begin_node("Properties70");
+                main.finish_props(&mut pm);
+                {
+                    let mut pp = main.begin_node("P");
+                    main.prop_str(&mut pp, "SourceObject");
+                    main.prop_str(&mut pp, "object");
+                    main.prop_str(&mut pp, "");
+                    main.prop_str(&mut pp, "");
+                    main.end_node(pp, false);
+                }
+                main.p_str("ActiveAnimStackName", "");
+                main.end_node(pm, true);
+            }
+            main.leaf_i64("RootNode", 0);
+            main.end_node(d, true);
+        }
+        main.end_node(dm, true);
+    }
+
+    // References.
+    {
+        let rm = main.begin_node("References");
+        main.end_node(rm, false);
+    }
+
+    // Definitions.
+    let total: usize = counts.iter().map(|c| c.1).sum::<usize>() + 1;
+    {
+        let mut defm = main.begin_node("Definitions");
+        main.finish_props(&mut defm);
+        main.leaf_i32("Version", 100);
+        main.leaf_i32("Count", total as i32);
+        {
+            let mut ot = main.begin_node("ObjectType");
+            main.prop_str(&mut ot, "GlobalSettings");
+            main.finish_props(&mut ot);
+            main.leaf_i32("Count", 1);
+            main.end_node(ot, true);
+        }
+        for &(k, n) in &counts {
+            let mut ot = main.begin_node("ObjectType");
+            main.prop_str(&mut ot, k);
+            main.finish_props(&mut ot);
+            main.leaf_i32("Count", n as i32);
+            main.end_node(ot, true);
+        }
+        main.end_node(defm, true);
+    }
+
+    // Objects & Connections (shifted to final file offsets).
+    main.append_shifted(obj_w);
+    main.append_shifted(conn_w);
+
+    // Takes.
+    {
+        let mut tm = main.begin_node("Takes");
+        main.finish_props(&mut tm);
+        main.leaf_str("Current", "");
+        main.end_node(tm, true);
+    }
+
+    // Footer.
+    main.out.extend_from_slice(&[0u8; 13]);
+    main.out.extend_from_slice(&FOOT_ID);
+    main.out.extend_from_slice(&[0u8; 4]);
+    let pad = (16 - main.out.len() % 16) % 16;
+    main.out.extend(std::iter::repeat_n(0u8, if pad == 0 { 16 } else { pad }));
+    main.out.extend_from_slice(&version.to_le_bytes());
+    main.out.extend_from_slice(&[0u8; 120]);
+    main.out.extend_from_slice(&FOOT_MAGIC);
+    main.out
 }
 
-fn ensure_bones<'a>(bones_of: &'a mut HashMap<usize, Vec<(i64, Mat4)>>, ao: usize, arm: &Armature, arm_world: &Mat4, ids: &mut Ids, conj: &dyn Fn(&Mat4) -> Mat4) -> &'a Vec<(i64, Mat4)> {
-    bones_of.entry(ao).or_insert_with(|| arm.bones.iter().map(|b| (ids.next(), conj(&(*arm_world * b.rest_matrix())))).collect())
+fn ensure_bones<'a>(
+    bones_of: &'a mut [Option<Vec<(i64, Mat4)>>],
+    ao: usize,
+    arm: &Armature,
+    arm_world: &Mat4,
+    ids: &mut Ids,
+    conj: &dyn Fn(&Mat4) -> Mat4,
+) -> &'a Vec<(i64, Mat4)> {
+    if bones_of[ao].is_none() {
+        bones_of[ao] = Some(arm.bones.iter().map(|b| (ids.next(), conj(&(*arm_world * b.rest_matrix())))).collect());
+    }
+    bones_of[ao].as_ref().unwrap()
 }
 
 #[cfg(test)]
