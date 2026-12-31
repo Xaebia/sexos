@@ -42,6 +42,10 @@ bool sexos_nvk_window_show_only(uint32_t w, uint32_t h);
 /* One swapchain message to Display, waiting briefly for its answer. False when
  * it was not delivered or no answer came: the caller keeps the copy path. */
 bool sexos_nvk_display_call(void *user, uint64_t opcode, const uint64_t words[3], uint64_t *out_reply);
+/* Sends to Display without waiting; its present answers are counted for
+ * sexos_nvk_display_answers (the newest in *last). */
+bool sexos_nvk_display_send(uint64_t opcode, const uint64_t words[3]);
+uint32_t sexos_nvk_display_answers(uint64_t *last);
 /* The same picture without the 16 ms pace: shows it at once if Display has taken the
  * last one. 1 shown, 0 Display is still busy (nothing copied), -1 the window closed. */
 int32_t sexos_nvk_window_show_bgra(const uint32_t *bgra, uint32_t w, uint32_t h);
