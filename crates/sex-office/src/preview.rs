@@ -82,8 +82,9 @@ struct BoundedVecSink {
 }
 
 impl BoundedVecSink {
-    fn new(limit: usize) -> Self {
-        Self { out: Vec::new(), limit }
+    fn with_hint(limit: usize, hint: usize) -> Self {
+        let cap = hint.min(16 * 1024).min(limit);
+        Self { out: Vec::with_capacity(cap), limit }
     }
 }
 
@@ -100,45 +101,54 @@ impl Sink for BoundedVecSink {
     }
 }
 
-fn lower_ext(name: &[u8]) -> Option<[u8; 8]> {
-    let base = name.rsplit(|b| *b == b'/').next().unwrap_or(name);
-    let dot = base.iter().rposition(|b| *b == b'.')?;
-    let ext = &base[dot + 1..];
-    if ext.is_empty() || ext.len() > 8 {
-        return None;
-    }
-    let mut buf = [0u8; 8];
-    for (dst, src) in buf[..ext.len()].iter_mut().zip(ext) {
-        *dst = src.to_ascii_lowercase();
-    }
-    Some(buf)
-}
-
+#[inline]
 fn ext_slice(name: &[u8]) -> &[u8] {
-    let base = name.rsplit(|b| *b == b'/').next().unwrap_or(name);
-    match base.iter().rposition(|b| *b == b'.') {
+    let base = match name.iter().rposition(|&b| b == b'/') {
+        Some(slash) => &name[slash + 1..],
+        None => name,
+    };
+    match base.iter().rposition(|&b| b == b'.') {
         Some(dot) => &base[dot + 1..],
         None => &[],
     }
 }
 
 pub fn format_from_extension(name: &[u8]) -> Option<OfficeFormat> {
-    let _ = lower_ext(name)?;
     let ext = ext_slice(name);
-    if ext.eq_ignore_ascii_case(b"docx") {
-        Some(OfficeFormat::Docx)
-    } else if ext.eq_ignore_ascii_case(b"xlsx") {
-        Some(OfficeFormat::Xlsx)
-    } else if ext.eq_ignore_ascii_case(b"pptx") {
-        Some(OfficeFormat::Pptx)
-    } else if ext.eq_ignore_ascii_case(b"odt") {
-        Some(OfficeFormat::Odt)
-    } else if ext.eq_ignore_ascii_case(b"ods") {
-        Some(OfficeFormat::Ods)
-    } else if ext.eq_ignore_ascii_case(b"odp") {
-        Some(OfficeFormat::Odp)
-    } else {
-        None
+    match ext.len() {
+        4 => {
+            if ext.eq_ignore_ascii_case(b"docx") {
+                Some(OfficeFormat::Docx)
+            } else if ext.eq_ignore_ascii_case(b"xlsx") {
+                Some(OfficeFormat::Xlsx)
+            } else if ext.eq_ignore_ascii_case(b"pptx") {
+                Some(OfficeFormat::Pptx)
+            } else {
+                None
+            }
+        }
+        3 => {
+            if ext.eq_ignore_ascii_case(b"odt") {
+                Some(OfficeFormat::Odt)
+            } else if ext.eq_ignore_ascii_case(b"ods") {
+                Some(OfficeFormat::Ods)
+            } else if ext.eq_ignore_ascii_case(b"odp") {
+                Some(OfficeFormat::Odp)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn read_member_by_idx(archive: &Archive<&[u8]>, idx: usize) -> Option<(Vec<u8>, bool)> {
+    let hint = archive.entries().get(idx).map_or(0, |e| e.size as usize);
+    let mut sink = BoundedVecSink::with_hint(MAX_MEMBER_BYTES, hint);
+    match archive.extract(idx, &mut sink, &mut no_progress) {
+        Ok(_) => Some((sink.out, false)),
+        Err(_) if !sink.out.is_empty() => Some((sink.out, true)),
+        Err(_) => None,
     }
 }
 
@@ -147,38 +157,48 @@ fn read_member(archive: &Archive<&[u8]>, path: &str) -> Option<(Vec<u8>, bool)> 
         .entries()
         .iter()
         .position(|e| e.safe && !e.is_dir() && e.path == path)?;
-    let mut sink = BoundedVecSink::new(MAX_MEMBER_BYTES);
-    match archive.extract(idx, &mut sink, &mut no_progress) {
-        Ok(_) => Some((sink.out, false)),
-        Err(_) if !sink.out.is_empty() => Some((sink.out, true)),
-        Err(_) => None,
-    }
+    read_member_by_idx(archive, idx)
 }
 
 fn detect_format_from_archive(name: &[u8], archive: &Archive<&[u8]>) -> Option<OfficeFormat> {
-    let has = |p: &str| archive.entries().iter().any(|e| e.safe && e.path == p);
-    if has("word/document.xml") {
-        return Some(OfficeFormat::Docx);
+    let mut has_xlsx = false;
+    let mut has_pptx = false;
+    let mut has_content = false;
+    let mut mimetype_idx = None;
+    for (idx, e) in archive.entries().iter().enumerate() {
+        if !e.safe {
+            continue;
+        }
+        match e.path.as_str() {
+            "word/document.xml" => return Some(OfficeFormat::Docx),
+            "xl/workbook.xml" | "xl/sharedStrings.xml" | "xl/worksheets/sheet1.xml" => has_xlsx = true,
+            "ppt/presentation.xml" | "ppt/slides/slide1.xml" => has_pptx = true,
+            "mimetype" if !e.is_dir() && mimetype_idx.is_none() => mimetype_idx = Some(idx),
+            "content.xml" => has_content = true,
+            _ => {}
+        }
     }
-    if has("xl/workbook.xml") || has("xl/sharedStrings.xml") || has("xl/worksheets/sheet1.xml") {
+    if has_xlsx {
         return Some(OfficeFormat::Xlsx);
     }
-    if has("ppt/presentation.xml") || has("ppt/slides/slide1.xml") {
+    if has_pptx {
         return Some(OfficeFormat::Pptx);
     }
-    if let Some((mime, _)) = read_member(archive, "mimetype") {
-        let m = core::str::from_utf8(&mime).unwrap_or("").trim();
-        if m.contains("opendocument.text") {
-            return Some(OfficeFormat::Odt);
-        }
-        if m.contains("opendocument.spreadsheet") {
-            return Some(OfficeFormat::Ods);
-        }
-        if m.contains("opendocument.presentation") {
-            return Some(OfficeFormat::Odp);
+    if let Some(idx) = mimetype_idx {
+        if let Some((mime, _)) = read_member_by_idx(archive, idx) {
+            let m = core::str::from_utf8(&mime).unwrap_or("").trim();
+            if m.contains("opendocument.text") {
+                return Some(OfficeFormat::Odt);
+            }
+            if m.contains("opendocument.spreadsheet") {
+                return Some(OfficeFormat::Ods);
+            }
+            if m.contains("opendocument.presentation") {
+                return Some(OfficeFormat::Odp);
+            }
         }
     }
-    if has("content.xml") {
+    if has_content {
         return match format_from_extension(name) {
             Some(f @ (OfficeFormat::Odt | OfficeFormat::Ods | OfficeFormat::Odp)) => Some(f),
             _ => Some(OfficeFormat::Odt),
@@ -222,20 +242,21 @@ pub fn extract_preview(name: &[u8], bytes: &[u8]) -> Option<OfficePreview> {
             let sheet_names = read_member(&archive, "xl/workbook.xml")
                 .map(|(xml, _)| extract_xlsx_sheet_names(&xml))
                 .unwrap_or_default();
-            let mut sheet_paths: Vec<(usize, &str)> = archive
+            let mut sheet_paths: Vec<(usize, usize, &str)> = archive
                 .entries()
                 .iter()
-                .filter(|e| e.safe && !e.is_dir() && e.path.starts_with("xl/worksheets/sheet") && e.path.ends_with(".xml"))
-                .filter_map(|e| {
+                .enumerate()
+                .filter(|(_, e)| e.safe && !e.is_dir() && e.path.starts_with("xl/worksheets/sheet") && e.path.ends_with(".xml"))
+                .filter_map(|(entry_idx, e)| {
                     let num_str = e.path.strip_prefix("xl/worksheets/sheet")?.strip_suffix(".xml")?;
                     let num = num_str.parse::<usize>().ok()?;
-                    Some((num, e.path.as_str()))
+                    Some((num, entry_idx, e.path.as_str()))
                 })
                 .collect();
-            sheet_paths.sort_by_key(|(n, _)| *n);
+            sheet_paths.sort_by_key(|(n, _, _)| *n);
             unit_count = sheet_paths.len().max(sheet_names.len());
-            for (idx, (_, path)) in sheet_paths.iter().take(8).enumerate() {
-                if let Some((xml, trunc)) = read_member(&archive, path) {
+            for (idx, (_, entry_idx, path)) in sheet_paths.iter().take(8).enumerate() {
+                if let Some((xml, trunc)) = read_member_by_idx(&archive, *entry_idx) {
                     truncated |= trunc;
                     let sname = sheet_names.get(idx).map(|s| s.as_str()).unwrap_or(*path);
                     push_capped(&mut full_text, &format!("[Sheet: {}]", sname), &mut truncated);
@@ -249,20 +270,21 @@ pub fn extract_preview(name: &[u8], bytes: &[u8]) -> Option<OfficePreview> {
             }
         }
         OfficeFormat::Pptx => {
-            let mut slide_paths: Vec<(usize, &str)> = archive
+            let mut slide_paths: Vec<(usize, usize)> = archive
                 .entries()
                 .iter()
-                .filter(|e| e.safe && !e.is_dir() && e.path.starts_with("ppt/slides/slide") && e.path.ends_with(".xml"))
-                .filter_map(|e| {
+                .enumerate()
+                .filter(|(_, e)| e.safe && !e.is_dir() && e.path.starts_with("ppt/slides/slide") && e.path.ends_with(".xml"))
+                .filter_map(|(entry_idx, e)| {
                     let num_str = e.path.strip_prefix("ppt/slides/slide")?.strip_suffix(".xml")?;
                     let num = num_str.parse::<usize>().ok()?;
-                    Some((num, e.path.as_str()))
+                    Some((num, entry_idx))
                 })
                 .collect();
             slide_paths.sort_by_key(|(n, _)| *n);
             unit_count = slide_paths.len();
-            for (num, path) in slide_paths.iter().take(32) {
-                if let Some((xml, trunc)) = read_member(&archive, path) {
+            for (num, entry_idx) in slide_paths.iter().take(32) {
+                if let Some((xml, trunc)) = read_member_by_idx(&archive, *entry_idx) {
                     truncated |= trunc;
                     let (_, slide_text, t_trunc) = extract_xml_paragraphs(&xml, &["a:p"], &["a:t"], 2048);
                     truncated |= t_trunc;
@@ -387,8 +409,21 @@ fn extract_core_metadata(archive: &Archive<&[u8]>, format: OfficeFormat) -> (Str
     (title, author)
 }
 
-fn decode_xml_entities(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+#[inline]
+fn trim_fast(s: &str) -> &str {
+    let b = s.as_bytes();
+    if let (Some(&first), Some(&last)) = (b.first(), b.last()) {
+        // Printable non-whitespace ASCII only (`0x21..=0x7E`): C0 controls, space, DEL (0x7F),
+        // and all multi-byte UTF-8 (including C1 U+0085 NEL and Unicode whitespace) fall back to `.trim()`.
+        if first > b' ' && first < 0x7F && last > b' ' && last < 0x7F {
+            return s;
+        }
+    }
+    s.trim()
+}
+
+fn decode_xml_entities_into(raw: &str, out: &mut String) {
+    out.clear();
     let mut rest = raw;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
@@ -419,38 +454,68 @@ fn decode_xml_entities(raw: &str) -> String {
         rest = after;
     }
     out.push_str(rest);
+}
+
+fn decode_xml_entities(raw: &str) -> String {
+    if !raw.as_bytes().contains(&b'&') {
+        return String::from(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    decode_xml_entities_into(raw, &mut out);
     out
 }
 
+#[inline]
 fn tag_name(token: &str) -> (&str, bool, bool) {
-    let t = token.trim();
+    let t = trim_fast(token);
     if let Some(name) = t.strip_prefix('/') {
-        let end = name.find(|c: char| c.is_ascii_whitespace()).unwrap_or(name.len());
+        let end = name
+            .as_bytes()
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(name.len());
         (&name[..end], true, false)
     } else {
         let self_closing = t.ends_with('/');
         let clean = if self_closing { &t[..t.len() - 1] } else { t };
-        let end = clean.find(|c: char| c.is_ascii_whitespace()).unwrap_or(clean.len());
+        let end = clean
+            .as_bytes()
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(clean.len());
         (&clean[..end], false, self_closing)
     }
 }
 
-fn attr_value<'a>(token: &'a str, attr: &str) -> Option<String> {
-    let needle_dq = format!("{}=\"", attr);
-    if let Some(pos) = token.find(&needle_dq) {
-        let val = &token[pos + needle_dq.len()..];
-        if let Some(end) = val.find('"') {
-            return Some(decode_xml_entities(&val[..end]));
-        }
+fn find_attr_raw<'a>(token: &'a str, attr: &str, quote: u8) -> Option<&'a str> {
+    let tb = token.as_bytes();
+    let ab = attr.as_bytes();
+    let nlen = ab.len() + 2;
+    if tb.len() < nlen {
+        return None;
     }
-    let needle_sq = format!("{}='", attr);
-    if let Some(pos) = token.find(&needle_sq) {
-        let val = &token[pos + needle_sq.len()..];
-        if let Some(end) = val.find('\'') {
-            return Some(decode_xml_entities(&val[..end]));
+    let mut start = 0usize;
+    while start + nlen <= tb.len() {
+        let rel = token[start..].find(attr)?;
+        let pos = start + rel;
+        if pos + nlen <= tb.len() && tb[pos + ab.len()] == b'=' && tb[pos + ab.len() + 1] == quote {
+            let val_start = pos + nlen;
+            let end = tb[val_start..].iter().position(|&b| b == quote)?;
+            return Some(&token[val_start..val_start + end]);
         }
+        let step = token[pos..].chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
     }
     None
+}
+
+#[inline]
+fn attr_value_raw<'a>(token: &'a str, attr: &str) -> Option<&'a str> {
+    find_attr_raw(token, attr, b'"').or_else(|| find_attr_raw(token, attr, b'\''))
+}
+
+fn attr_value(token: &str, attr: &str) -> Option<String> {
+    attr_value_raw(token, attr).map(decode_xml_entities)
 }
 
 fn extract_first_tag_text(xml: &[u8], wanted: &str) -> Option<String> {
@@ -500,6 +565,7 @@ fn extract_xml_paragraphs(
     let mut truncated = false;
     let mut text_depth = 0usize;
     let mut para_buf = String::new();
+    let mut dec_buf = String::new();
     let mut pos = 0usize;
 
     while let Some(lt) = s[pos..].find('<') {
@@ -521,11 +587,17 @@ fn extract_xml_paragraphs(
             if closing {
                 text_depth = text_depth.saturating_sub(1);
                 if text_depth == 0 {
-                    let decoded = decode_xml_entities(para_buf.trim());
-                    para_buf.clear();
+                    let trimmed = trim_fast(&para_buf);
+                    let decoded: &str = if trimmed.as_bytes().contains(&b'&') {
+                        decode_xml_entities_into(trimmed, &mut dec_buf);
+                        &dec_buf
+                    } else {
+                        trimmed
+                    };
                     if !decoded.is_empty() {
                         if out.len() >= max_chars {
                             truncated = true;
+                            para_buf.clear();
                             break;
                         }
                         if !out.is_empty() {
@@ -533,7 +605,7 @@ fn extract_xml_paragraphs(
                         }
                         let avail = max_chars - out.len();
                         if decoded.len() <= avail {
-                            out.push_str(&decoded);
+                            out.push_str(decoded);
                         } else {
                             let mut cut = avail;
                             while cut > 0 && !decoded.is_char_boundary(cut) {
@@ -541,9 +613,11 @@ fn extract_xml_paragraphs(
                             }
                             out.push_str(&decoded[..cut]);
                             truncated = true;
+                            para_buf.clear();
                             break;
                         }
                     }
+                    para_buf.clear();
                 } else {
                     para_buf.push(' ');
                 }
@@ -643,6 +717,7 @@ fn extract_xlsx_sheet_cells(
     let mut cell_inline = false;
     let mut in_val = false;
     let mut val_buf = String::new();
+    let mut dec_buf = String::new();
     let mut rows_done = 0usize;
 
     while let Some(lt) = s[pos..].find('<') {
@@ -673,9 +748,19 @@ fn extract_xlsx_sheet_cells(
                 }
             }
             "c" if in_row && !closing => {
-                let t_attr = attr_value(token, "t");
-                cell_is_shared = t_attr.as_deref() == Some("s");
-                cell_inline = t_attr.as_deref() == Some("inlineStr");
+                if let Some(raw) = attr_value_raw(token, "t") {
+                    let val: &str = if raw.as_bytes().contains(&b'&') {
+                        decode_xml_entities_into(raw, &mut dec_buf);
+                        &dec_buf
+                    } else {
+                        raw
+                    };
+                    cell_is_shared = val == "s";
+                    cell_inline = val == "inlineStr";
+                } else {
+                    cell_is_shared = false;
+                    cell_inline = false;
+                }
             }
             "c" if closing => {
                 cell_is_shared = false;
@@ -689,21 +774,24 @@ fn extract_xlsx_sheet_cells(
             }
             "v" | "t" if closing && in_val => {
                 in_val = false;
-                let resolved = if cell_is_shared && name == "v" {
-                    val_buf
-                        .trim()
+                let trimmed = trim_fast(&val_buf);
+                let resolved: &str = if cell_is_shared && name == "v" {
+                    trimmed
                         .parse::<usize>()
                         .ok()
-                        .and_then(|i| shared.get(i).cloned())
-                        .unwrap_or_default()
+                        .and_then(|i| shared.get(i).map(String::as_str))
+                        .unwrap_or("")
+                } else if trimmed.as_bytes().contains(&b'&') {
+                    decode_xml_entities_into(trimmed, &mut dec_buf);
+                    &dec_buf
                 } else {
-                    decode_xml_entities(val_buf.trim())
+                    trimmed
                 };
                 if !resolved.is_empty() {
                     if !row_buf.is_empty() {
                         row_buf.push_str(" | ");
                     }
-                    row_buf.push_str(&resolved);
+                    row_buf.push_str(resolved);
                 }
                 val_buf.clear();
             }
