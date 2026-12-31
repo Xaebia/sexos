@@ -20,12 +20,29 @@ whichever idle core looks first. The kernel did not know which cores are two thr
 - In `attempt_steal` an idle core whose twin runs a ready task leaves a waiting thread to a
   core whose physical core is idle as a whole, as long as there is one.
 
-Not covered: a thread that already runs alone on its core stays there when its twin becomes
-busy later. The first core of a program still follows from its number (`smp::logical_home`).
+## The first version was not enough
+
+x17 v676 with only the change above, four runs: 585, 580, 465 and 562 fps. In the slow run the
+game's thread was on core 13 again, 55 of 58 samples, beside the helper on core 5 (38 % busy).
+The helper sleeps and wakes about 580 times a second. When the game's thread looked for a core
+the helper was asleep, so core 13 looked free (from the code; the moment itself was not logged).
+Afterwards nothing moves either of them: each runs alone on its core and never waits.
+
+So a waking thread now looks too:
+
+- `scheduler_pair::home_for_wake` counts, per core, wakes beside a running twin against wakes
+  beside an idle one. At 32 more of the first kind the thread that wakes gets a home on a
+  physical core that is idle as a whole, if there is one, and logs `[sched.pair.part]`.
+- Only programs and apps move, by the same rules as `[sched.pair.move]`.
+
+A game's thread that never sleeps stays where it is; the helper beside it goes away.
 
 ## Checks
 
 `tests/views_epoch_s2c.rs`: with a busy thread on core 5 and the desktop on core 0, three of
-fourteen possible first lookers put the thread beside a busy one; with the new rule none does.
+fourteen possible first lookers put the thread beside a busy one; with the first rule none does.
+A helper that wakes beside a busy thread parts after 32 wakes, and one beside a thread that runs
+less than half of the time stays.
 
-x17: not run yet.
+x17: the second version has not run yet. Expected in every Doom run: no core with more than about
+10 % beside the game's core in `[crossdress.vk.cores]`, and 550 fps or more when hot.

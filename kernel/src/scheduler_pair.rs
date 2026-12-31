@@ -76,6 +76,42 @@ fn crowded(home: u32, to: u32) -> bool {
     mine * spare as usize > total && load(to) < mine
 }
 
+/// Per core: how much oftener a thread woke there beside a running twin than beside an
+/// idle one. At `PART_AT` the thread that wakes gets a physical core of its own.
+static BESIDE: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
+pub const PART_AT: u32 = 32;
+
+/// Next `BESIDE` count after a wake, and whether the thread should part from the twin.
+pub fn beside(count: u32, twin_runs: bool) -> (u32, bool) {
+    if !twin_runs { return (count.saturating_sub(1), false); }
+    if count + 1 >= PART_AT { (0, true) } else { (count + 1, false) }
+}
+
+/// A program core whose physical core is idle as a whole, looked for from `from` on.
+pub fn whole_idle(from: u32) -> Option<u32> {
+    let spare = crate::smp::program_cores().min((SCHEDULERS.len() - 2) as u32);
+    (0..spare).map(|i| 2 + (from + i) % spare).find(|&c| {
+        let s = &SCHEDULERS[c as usize];
+        !s.runs_ready() && !s.twin_runs()
+    })
+}
+
+/// The home for `task`, which wakes and has `home`. A thread that sleeps and wakes beside a
+/// busy twin again and again slows both, and no idle core ever takes it: it never waits.
+pub fn home_for_wake(task: &Task, home: u32) -> u32 {
+    if home < 2 { return home; }
+    let Some(count) = BESIDE.get(home as usize) else { return home };
+    let (now, busy, pd) = (count.load(Ordering::Relaxed), SCHEDULERS[home as usize].twin_runs(), task.context.pd_id);
+    if (now == 0 && !busy) || !movable(pd, home) { return home; }
+    let (next, due) = beside(now, busy);
+    count.store(next, Ordering::Relaxed);
+    let Some(to) = due.then(|| whole_idle(home - 1)).flatten() else { return home };
+    task.home.store(to, Ordering::Release);
+    let n = MOVES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= LOGGED_MOVES { crate::serial_println!("[sched.pair.part] pd={} from={} to={} moves={}", pd, home, to, n); }
+    to
+}
+
 /// `task` is woken by an answer from the task running on this core.
 pub fn note_answer(task: *mut Task) {
     if task.is_null() { return; }

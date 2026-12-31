@@ -696,6 +696,7 @@ impl Scheduler {
             u32::MAX => crate::smp::home_core(unsafe { (*task).context.pd_id }),
             core => core,
         };
+        let home_core = if woken { pair::home_for_wake(unsafe { &*task }, home_core) } else { home_core };
         let home = &SCHEDULERS[home_core as usize];
         let handoff = self.handoff_armed.load(R) && self.handoff_armed.swap(false, R);
         let (mut urgent, mut due, mut partner, mut deferred) = (false, false, false, false);
@@ -795,7 +796,7 @@ impl Scheduler {
         if !idle {
             let cur = self.current_task.load(A);
             if class_of(unsafe { (*cur).context.pd_id }) != CLASS_NORMAL || unsafe { (*cur).deadline_us.load(R) } != 0 { return ptr::null_mut(); }
-        } else if self.twin_runs() && (2..2 + spare).any(|c| { let s = &SCHEDULERS[c as usize]; !s.runs_ready() && !s.twin_runs() }) {
+        } else if self.twin_runs() && pair::whole_idle(self.core_id).is_some() {
             return ptr::null_mut();
         }
         let take = |v: &Scheduler| {
