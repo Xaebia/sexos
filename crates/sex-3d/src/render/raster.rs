@@ -169,8 +169,14 @@ impl RasterCamera {
     }
     #[inline(always)]
     pub(crate) fn svert(&self, v: Vec3) -> SVert {
-        let (x, y, z) = self.project(v).unwrap_or((0.0, 0.0, 0.0));
-        SVert { x, y, z, iw: self.inv_w(v) }
+        if self.ortho {
+            SVert { x: self.cx + v.x * self.scale, y: self.cy - v.y * self.scale, z: v.z, iw: 1.0 }
+        } else if v.z <= -self.near {
+            let iw = -1.0 / v.z;
+            SVert { x: self.cx + v.x * iw * self.scale, y: self.cy - v.y * iw * self.scale, z: iw, iw }
+        } else {
+            SVert { x: 0.0, y: 0.0, z: 0.0, iw: -1.0 / v.z }
+        }
     }
     /// 1/w for perspective-correct interpolation (1 in ortho).
     #[inline(always)]
@@ -186,6 +192,19 @@ impl RasterCamera {
         } else {
             let k = 1.0 / (self.scale * key);
             Vec3::new(px * k, py * k, -1.0 / key)
+        }
+    }
+    /// [`Self::unproject`] with a hoisted `inv_scale = 1.0 / self.scale`
+    /// (one division instead of two per pixel in hot screen-space loops).
+    #[inline(always)]
+    pub(crate) fn unproject_fast(&self, x: usize, y: usize, key: f32, inv_scale: f32) -> Vec3 {
+        let (px, py) = (x as f32 + 0.5 - self.cx, self.cy - (y as f32 + 0.5));
+        if self.ortho {
+            Vec3::new(px * inv_scale, py * inv_scale, key)
+        } else {
+            let inv_key = 1.0 / key;
+            let k = inv_key * inv_scale;
+            Vec3::new(px * k, py * k, -inv_key)
         }
     }
     /// Unit view-space direction from the eye through pixel (`x`, `y`)
@@ -242,22 +261,81 @@ impl RasterCamera {
     }
     /// Whether a world-space box can be seen (conservative frustum test).
     pub fn sees_box(&self, min: Vec3, max: Vec3) -> bool {
-        let corners: [Vec3; 8] = core::array::from_fn(|c| self.to_view(Vec3::new(if c & 1 == 0 { min.x } else { max.x }, if c & 2 == 0 { min.y } else { max.y }, if c & 4 == 0 { min.z } else { max.z })));
         let (w, h) = (self.width as f32, self.height as f32);
-        // Planes as "outside" tests on view-space points.
-        let out = |f: &dyn Fn(Vec3) -> bool| corners.iter().all(|&v| f(v));
         if self.ortho {
-            let sx = |v: Vec3| self.cx + v.x * self.scale;
-            let sy = |v: Vec3| self.cy - v.y * self.scale;
-            return !(out(&|v| sx(v) < 0.0) || out(&|v| sx(v) > w) || out(&|v| sy(v) < 0.0) || out(&|v| sy(v) > h));
+            let mut mask = 0u8;
+            for c in 0..8 {
+                let v = self.to_view(Vec3::new(
+                    if c & 1 == 0 { min.x } else { max.x },
+                    if c & 2 == 0 { min.y } else { max.y },
+                    if c & 4 == 0 { min.z } else { max.z },
+                ));
+                let sx = self.cx + v.x * self.scale;
+                let sy = self.cy - v.y * self.scale;
+                let mut m = 0u8;
+                if sx < 0.0 {
+                    m |= 1;
+                }
+                if sx > w {
+                    m |= 2;
+                }
+                if sy < 0.0 {
+                    m |= 4;
+                }
+                if sy > h {
+                    m |= 8;
+                }
+                if c == 0 {
+                    mask = m;
+                } else {
+                    mask &= m;
+                }
+                if mask == 0 {
+                    return true;
+                }
+            }
+            return mask == 0;
         }
         // x_pix = cx + x * scale / (-z): left of 0 when x * scale < -cx * (-z).
         let near = -self.near;
-        !(out(&|v| v.z > near)
-            || out(&|v| v.x * self.scale < -self.cx * -v.z)
-            || out(&|v| v.x * self.scale > (w - self.cx) * -v.z)
-            || out(&|v| -v.y * self.scale < -self.cy * -v.z)
-            || out(&|v| -v.y * self.scale > (h - self.cy) * -v.z))
+        let w_cx = w - self.cx;
+        let h_cy = h - self.cy;
+        let mut mask = 0u8;
+        for c in 0..8 {
+            let v = self.to_view(Vec3::new(
+                if c & 1 == 0 { min.x } else { max.x },
+                if c & 2 == 0 { min.y } else { max.y },
+                if c & 4 == 0 { min.z } else { max.z },
+            ));
+            let neg_z = -v.z;
+            let xs = v.x * self.scale;
+            let nys = -v.y * self.scale;
+            let mut m = 0u8;
+            if v.z > near {
+                m |= 1;
+            }
+            if xs < -self.cx * neg_z {
+                m |= 2;
+            }
+            if xs > w_cx * neg_z {
+                m |= 4;
+            }
+            if nys < -self.cy * neg_z {
+                m |= 8;
+            }
+            if nys > h_cy * neg_z {
+                m |= 16;
+            }
+            if c == 0 {
+                mask = m;
+            } else {
+                mask &= m;
+            }
+            if mask == 0 {
+                return true;
+            }
+        }
+        mask == 0
     }
 }
 
@@ -306,14 +384,16 @@ impl Plane {
     pub fn at(&self, x: usize, y: usize) -> f32 {
         self.a * x as f32 + self.b * y as f32 + self.c
     }
-    /// Through values `f` at the corners `v` (pixel space), for pixel centres.
-    fn new(v: &[SVert; 3], f: [f32; 3], inv_det: f32) -> Plane {
-        let (dx1, dy1, dx2, dy2) = (v[1].x - v[0].x, v[1].y - v[0].y, v[2].x - v[0].x, v[2].y - v[0].y);
+    #[inline(always)]
+    pub(crate) fn at_f32(&self, xf: f32, yf: f32) -> f32 {
+        self.a * xf + self.b * yf + self.c
+    }
+    #[inline(always)]
+    fn from_basis(f: [f32; 3], dx1: f32, dy1: f32, dx2: f32, dy2: f32, inv_det: f32, x0h: f32, y0h: f32) -> Plane {
         let (df1, df2) = (f[1] - f[0], f[2] - f[0]);
         let a = (df1 * dy2 - df2 * dy1) * inv_det;
         let b = (df2 * dx1 - df1 * dx2) * inv_det;
-        // Shift by half a pixel so integer coordinates mean pixel centres.
-        let c = f[0] - a * (v[0].x - 0.5) - b * (v[0].y - 0.5);
+        let c = f[0] - a * x0h - b * y0h;
         Plane { a, b, c }
     }
 }
@@ -344,9 +424,10 @@ impl SetupTri {
     /// Perspective-correct source barycentrics (b0, b1, b2) at a pixel.
     #[inline(always)]
     pub fn bary(&self, x: usize, y: usize) -> [f32; 3] {
-        let w = self.w.at(x, y);
+        let (xf, yf) = (x as f32, y as f32);
+        let w = self.w.at_f32(xf, yf);
         let inv = if w != 0.0 { 1.0 / w } else { 0.0 };
-        let (b1, b2) = (self.u.at(x, y) * inv, self.v.at(x, y) * inv);
+        let (b1, b2) = (self.u.at_f32(xf, yf) * inv, self.v.at_f32(xf, yf) * inv);
         [1.0 - b1 - b2, b1, b2]
     }
 }
@@ -414,61 +495,119 @@ impl<P: Copy> Piece<P> {
             return false;
         }
         let bounds = [x0 as i32, y0 as i32, x1 as i32, y1 as i32];
-        // Interpolation planes from the whole triangle.
-        let inv_det = 1.0 / area;
-        let z = Plane::new(&v, [v[0].z, v[1].z, v[2].z], inv_det);
-        let wp = Plane::new(&v, [v[0].iw, v[1].iw, v[2].iw], inv_det);
-        let u = Plane::new(&v, [v[0].iw * bary[0][0], v[1].iw * bary[1][0], v[2].iw * bary[2][0]], inv_det);
-        let vp = Plane::new(&v, [v[0].iw * bary[0][1], v[1].iw * bary[1][1], v[2].iw * bary[2][1]], inv_det);
+        let build_planes = || {
+            let inv_det = 1.0 / area;
+            let dx1 = v[1].x - v[0].x;
+            let dy1 = v[1].y - v[0].y;
+            let dx2 = v[2].x - v[0].x;
+            let dy2 = v[2].y - v[0].y;
+            let x0h = v[0].x - 0.5;
+            let y0h = v[0].y - 0.5;
+            let z = Plane::from_basis([v[0].z, v[1].z, v[2].z], dx1, dy1, dx2, dy2, inv_det, x0h, y0h);
+            let wp = Plane::from_basis([v[0].iw, v[1].iw, v[2].iw], dx1, dy1, dx2, dy2, inv_det, x0h, y0h);
+            let u = Plane::from_basis(
+                [v[0].iw * bary[0][0], v[1].iw * bary[1][0], v[2].iw * bary[2][0]],
+                dx1,
+                dy1,
+                dx2,
+                dy2,
+                inv_det,
+                x0h,
+                y0h,
+            );
+            let vp = Plane::from_basis(
+                [v[0].iw * bary[0][1], v[1].iw * bary[1][1], v[2].iw * bary[2][1]],
+                dx1,
+                dy1,
+                dx2,
+                dy2,
+                inv_det,
+                x0h,
+                y0h,
+            );
+            (z, wp, u, vp)
+        };
         if xmin >= -GUARD && ymin >= -GUARD && xmax <= GUARD && ymax <= GUARD {
-            return self.add(v.map(|s| (s.x, s.y)), bounds, z, wp, u, vp, data);
+            // Snap to 24.8 fixed point first so sub-pixel / degenerate
+            // triangles return before paying for the four plane setups.
+            let fx = [fround(v[0].x * SUB), fround(v[1].x * SUB), fround(v[2].x * SUB)];
+            let fy = [fround(v[0].y * SUB), fround(v[1].y * SUB), fround(v[2].y * SUB)];
+            let farea = (fx[1] - fx[0]) * (fy[2] - fy[0]) - (fx[2] - fx[0]) * (fy[1] - fy[0]);
+            if farea == 0 {
+                return false;
+            }
+            let (z, wp, u, vp) = build_planes();
+            return self.add_fixed(fx, fy, farea, bounds, z, wp, u, vp, data);
         }
-        // Clip to the guard band in 2D (the planes stay the whole triangle's).
-        let mut poly: Vec<(f32, f32)> = v.iter().map(|s| (s.x, s.y)).collect();
+        // Clip to the guard band in 2D on the stack (at most 7 vertices;
+        // the planes stay the whole triangle's).
+        let (z, wp, u, vp) = build_planes();
+        let mut buf_a = [(0.0f32, 0.0f32); 8];
+        let mut buf_b = [(0.0f32, 0.0f32); 8];
+        buf_a[0] = (v[0].x, v[0].y);
+        buf_a[1] = (v[1].x, v[1].y);
+        buf_a[2] = (v[2].x, v[2].y);
+        let mut n = 3usize;
         for (axis, lim, keep_below) in [(0, GUARD, true), (0, -GUARD, false), (1, GUARD, true), (1, -GUARD, false)] {
             let get = |p: (f32, f32)| if axis == 0 { p.0 } else { p.1 };
             let inside = |p: (f32, f32)| if keep_below { get(p) <= lim } else { get(p) >= lim };
-            let mut out = Vec::with_capacity(poly.len() + 2);
-            for i in 0..poly.len() {
-                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-                if inside(a) {
-                    out.push(a);
+            let mut m = 0usize;
+            for i in 0..n {
+                let a = buf_a[i];
+                let b = buf_a[if i + 1 == n { 0 } else { i + 1 }];
+                let ia = inside(a);
+                let ib = inside(b);
+                if ia && m < 8 {
+                    buf_b[m] = a;
+                    m += 1;
                 }
-                if inside(a) != inside(b) {
+                if ia != ib && m < 8 {
                     let t = (lim - get(a)) / (get(b) - get(a));
-                    out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+                    buf_b[m] = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                    m += 1;
                 }
             }
-            poly = out;
-            if poly.len() < 3 {
+            if m < 3 {
                 return false;
             }
+            buf_a[..m].copy_from_slice(&buf_b[..m]);
+            n = m;
         }
         let mut any = false;
-        for k in 1..poly.len() - 1 {
-            any |= self.add([poly[0], poly[k], poly[k + 1]], bounds, z, wp, u, vp, data);
+        for k in 1..n - 1 {
+            let p = [buf_a[0], buf_a[k], buf_a[k + 1]];
+            let fx = [fround(p[0].0 * SUB), fround(p[1].0 * SUB), fround(p[2].0 * SUB)];
+            let fy = [fround(p[0].1 * SUB), fround(p[1].1 * SUB), fround(p[2].1 * SUB)];
+            let farea = (fx[1] - fx[0]) * (fy[2] - fy[0]) - (fx[2] - fx[0]) * (fy[1] - fy[0]);
+            if farea != 0 {
+                any |= self.add_fixed(fx, fy, farea, bounds, z, wp, u, vp, data);
+            }
         }
         any
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn add(&mut self, p: [(f32, f32); 3], bounds: [i32; 4], z: Plane, w: Plane, u: Plane, v: Plane, data: P) -> bool {
-        let fx = p.map(|q| fround(q.0 * SUB));
-        let fy = p.map(|q| fround(q.1 * SUB));
-        let area = (fx[1] - fx[0]) * (fy[2] - fy[0]) - (fx[2] - fx[0]) * (fy[1] - fy[0]);
-        if area == 0 {
-            return false;
-        }
+    fn add_fixed(
+        &mut self,
+        fx: [i64; 3],
+        fy: [i64; 3],
+        area: i64,
+        bounds: [i32; 4],
+        z: Plane,
+        w: Plane,
+        u: Plane,
+        v: Plane,
+        data: P,
+    ) -> bool {
         // Positive orientation; edge k runs from corner k+1 to k+2.
-        let (ix, iy) = if area > 0 { ([0, 1, 2], [0, 1, 2]) } else { ([0, 2, 1], [0, 2, 1]) };
-        let (fx, fy) = (ix.map(|i| fx[i]), iy.map(|i| fy[i]));
+        let (fx, fy) = if area > 0 { (fx, fy) } else { ([fx[0], fx[2], fx[1]], [fy[0], fy[2], fy[1]]) };
         // Bounds of this (possibly guard-clipped) part.
         let half = (SUB as i64) / 2;
         let px = |f: i64| f >> SUB_BITS;
-        let xmin = fx.iter().copied().min().unwrap_or(0);
-        let xmax = fx.iter().copied().max().unwrap_or(0);
-        let ymin = fy.iter().copied().min().unwrap_or(0);
-        let ymax = fy.iter().copied().max().unwrap_or(0);
+        let xmin = fx[0].min(fx[1]).min(fx[2]);
+        let xmax = fx[0].max(fx[1]).max(fx[2]);
+        let ymin = fy[0].min(fy[1]).min(fy[2]);
+        let ymax = fy[0].max(fy[1]).max(fy[2]);
         let bx0 = (px(xmin - half + (1 << SUB_BITS) - 1) as i32).max(bounds[0]);
         let bx1 = (px(xmax - half) as i32).min(bounds[2]);
         let by0 = (px(ymin - half + (1 << SUB_BITS) - 1) as i32).max(bounds[1]);
@@ -494,12 +633,61 @@ impl<P: Copy> Piece<P> {
         if local >= 1 << LOCAL_BITS {
             return false;
         }
+        let l = self.layout;
+        let tx0 = bx0 as usize / TILE;
+        let tx1 = bx1 as usize / TILE;
+        let ty0 = by0 as usize / TILE;
+        let ty1 = by1 as usize / TILE;
+        if tx0 == tx1 && ty0 == ty1 {
+            // Single-tile fast path (most triangles in dense meshes).
+            let nx = (bx1 - bx0) as i64;
+            let ny = (by1 - by0) as i64;
+            let m0 = e0[0] + dx[0].max(0) * nx + dy[0].max(0) * ny;
+            let m1 = e0[1] + dx[1].max(0) * nx + dy[1].max(0) * ny;
+            let m2 = e0[2] + dx[2].max(0) * nx + dy[2].max(0) * ny;
+            if (m0 | m1 | m2) < 0 {
+                return false;
+            }
+            self.tris.push(SetupTri { e0, dx, dy, bx0, by0, bx1, by1, z, w, u, v });
+            self.data.push(data);
+            self.bins[ty0 * l.tx + tx0].push(local);
+            return true;
+        }
         self.tris.push(SetupTri { e0, dx, dy, bx0, by0, bx1, by1, z, w, u, v });
         self.data.push(data);
-        let l = self.layout;
-        for ty in by0 as usize / TILE..=by1 as usize / TILE {
-            for tx in bx0 as usize / TILE..=bx1 as usize / TILE {
-                self.bins[ty * l.tx + tx].push(local);
+        if tx0 == tx1 || ty0 == ty1 {
+            for ty in ty0..=ty1 {
+                let row_base = ty * l.tx;
+                for tx in tx0..=tx1 {
+                    self.bins[row_base + tx].push(local);
+                }
+            }
+        } else {
+            // Multi-tile 2D block: reject tiles completely outside any edge
+            // during binning so empty tiles never visit this triangle.
+            let dx_pos = [dx[0].max(0), dx[1].max(0), dx[2].max(0)];
+            let dy_pos = [dy[0].max(0), dy[1].max(0), dy[2].max(0)];
+            for ty in ty0..=ty1 {
+                let ry0 = by0.max((ty * TILE) as i32) as i64;
+                let ry1 = by1.min(((ty + 1) * TILE - 1) as i32) as i64;
+                let oy = ry0 - by0 as i64;
+                let ny = ry1 - ry0;
+                let base0 = e0[0] + dy[0] * oy + dy_pos[0] * ny;
+                let base1 = e0[1] + dy[1] * oy + dy_pos[1] * ny;
+                let base2 = e0[2] + dy[2] * oy + dy_pos[2] * ny;
+                let row_base = ty * l.tx;
+                for tx in tx0..=tx1 {
+                    let rx0 = bx0.max((tx * TILE) as i32) as i64;
+                    let rx1 = bx1.min(((tx + 1) * TILE - 1) as i32) as i64;
+                    let ox = rx0 - bx0 as i64;
+                    let nx = rx1 - rx0;
+                    let m0 = base0 + dx[0] * ox + dx_pos[0] * nx;
+                    let m1 = base1 + dx[1] * ox + dx_pos[1] * nx;
+                    let m2 = base2 + dx[2] * ox + dx_pos[2] * nx;
+                    if (m0 | m1 | m2) >= 0 {
+                        self.bins[row_base + tx].push(local);
+                    }
+                }
             }
         }
         true
@@ -568,13 +756,7 @@ impl<P: Copy + Send + Sync> Bins<P> {
             id.fill(NO_ID);
             let rect = l.tile_rect(t);
             self.for_tile(t, |tid, tri, _| {
-                raster_tile(tri, rect, |k, x, y| {
-                    let z = tri.z.at(x, y);
-                    if z > d[k] {
-                        d[k] = z;
-                        id[k] = tid;
-                    }
-                });
+                raster_tile_visibility(tri, rect, tid, d, id);
             });
         });
     }
@@ -587,56 +769,169 @@ impl<P: Copy + Send + Sync> Bins<P> {
             d.fill(f32::NEG_INFINITY);
             let rect = l.tile_rect(t);
             self.for_tile(t, |_, tri, _| {
-                raster_tile(tri, rect, |k, x, y| {
-                    let z = tri.z.at(x, y);
-                    if z > d[k] {
-                        d[k] = z;
-                    }
-                });
+                raster_tile_depth(tri, rect, d);
             });
         });
     }
+}
+
+/// Narrow `[lo, hi]` (inclusive x-offsets from `x0`) to the exact integer
+/// sub-interval where `r + dx * i >= 0`. Returns false when empty.
+#[inline(always)]
+fn clip_span_edge(r: i64, dx: i64, lo: &mut i64, hi: &mut i64) -> bool {
+    if dx > 0 {
+        if r + dx * *lo >= 0 {
+            return true;
+        }
+        if r + dx * *hi < 0 {
+            return false;
+        }
+        // Edge strictly crosses [lo, hi], so r < 0 and need <= hi.
+        *lo = (-r + dx - 1) / dx;
+        *lo <= *hi
+    } else if dx < 0 {
+        if r + dx * *hi >= 0 {
+            return true;
+        }
+        if r + dx * *lo < 0 {
+            return false;
+        }
+        // Edge strictly crosses [lo, hi], so r >= 0 and lim >= lo.
+        *hi = r / (-dx);
+        *lo <= *hi
+    } else {
+        r >= 0
+    }
+}
+
+/// Call `span(row_off, lx0, lx1, sx0, y)` for every non-empty horizontal
+/// scanline span of tile `rect` (x0, y0, x1, y1 exclusive) covered by `t`,
+/// where every pixel in `row_off + lx0..=row_off + lx1` is guaranteed inside
+/// the triangle (`sx0` is the screen x of `lx0`).
+#[inline(always)]
+fn raster_tile_spans(
+    t: &SetupTri,
+    rect: (usize, usize, usize, usize),
+    mut span: impl FnMut(usize, usize, usize, usize, usize),
+) {
+    let x0 = t.bx0.max(rect.0 as i32);
+    let x1 = t.bx1.min(rect.2 as i32 - 1);
+    let y0 = t.by0.max(rect.1 as i32);
+    let y1 = t.by1.min(rect.3 as i32 - 1);
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+    let x0 = x0 as usize;
+    let x1 = x1 as usize;
+    let y0 = y0 as usize;
+    let y1 = y1 as usize;
+    let ox = x0 as i64 - t.bx0 as i64;
+    let oy = y0 as i64 - t.by0 as i64;
+    let (dx0, dx1, dx2) = (t.dx[0], t.dx[1], t.dx[2]);
+    let (dy0, dy1, dy2) = (t.dy[0], t.dy[1], t.dy[2]);
+    let mut r0 = t.e0[0] + dx0 * ox + dy0 * oy;
+    let mut r1 = t.e0[1] + dx1 * ox + dy1 * oy;
+    let mut r2 = t.e0[2] + dx2 * ox + dy2 * oy;
+    let nx = (x1 - x0) as i64;
+    let ny = (y1 - y0) as i64;
+    // Whole-block trivial reject: any edge negative at its maximum corner.
+    let max0 = r0 + dx0.max(0) * nx + dy0.max(0) * ny;
+    let max1 = r1 + dx1.max(0) * nx + dy1.max(0) * ny;
+    let max2 = r2 + dx2.max(0) * nx + dy2.max(0) * ny;
+    if (max0 | max1 | max2) < 0 {
+        return;
+    }
+    // Whole-block trivial accept: all three edges >= 0 at their minimum corner.
+    let min0 = r0 + dx0.min(0) * nx + dy0.min(0) * ny;
+    let min1 = r1 + dx1.min(0) * nx + dy1.min(0) * ny;
+    let min2 = r2 + dx2.min(0) * nx + dy2.min(0) * ny;
+    let base_lx = x0 & (TILE - 1);
+    if (min0 | min1 | min2) >= 0 {
+        let lx1 = x1 & (TILE - 1);
+        for y in y0..=y1 {
+            span((y & (TILE - 1)) * TILE, base_lx, lx1, x0, y);
+        }
+        return;
+    }
+    // Partial coverage: compute the exact covered x-span on each scanline so
+    // zero outside-triangle pixels are ever tested or shaded.
+    for y in y0..=y1 {
+        let mut lo = 0i64;
+        let mut hi = nx;
+        if clip_span_edge(r0, dx0, &mut lo, &mut hi)
+            && clip_span_edge(r1, dx1, &mut lo, &mut hi)
+            && clip_span_edge(r2, dx2, &mut lo, &mut hi)
+        {
+            let lo_u = lo as usize;
+            let hi_u = hi as usize;
+            span((y & (TILE - 1)) * TILE, base_lx + lo_u, base_lx + hi_u, x0 + lo_u, y);
+        }
+        r0 += dy0;
+        r1 += dy1;
+        r2 += dy2;
+    }
+}
+
+/// Depth-only tile rasterizer (shadow maps): steps depth across exact
+/// covered scanline spans with contiguous tile-slice writes.
+#[inline(always)]
+pub(crate) fn raster_tile_depth(t: &SetupTri, rect: (usize, usize, usize, usize), depth: &mut [f32]) {
+    let z_a = t.z.a;
+    let z_b = t.z.b;
+    let z_c = t.z.c;
+    raster_tile_spans(t, rect, |row_off, lx0, lx1, sx0, y| {
+        let z_by = z_b * y as f32;
+        let mut xf = sx0 as f32;
+        for dz in &mut depth[row_off + lx0..=row_off + lx1] {
+            let z = (z_a * xf + z_by) + z_c;
+            if z > *dz {
+                *dz = z;
+            }
+            xf += 1.0;
+        }
+    });
+}
+
+/// Opaque visibility-buffer tile rasterizer: early-Z across exact covered
+/// scanline spans with contiguous tile-slice writes.
+#[inline(always)]
+pub(crate) fn raster_tile_visibility(
+    t: &SetupTri,
+    rect: (usize, usize, usize, usize),
+    tid: u32,
+    depth: &mut [f32],
+    ids: &mut [u32],
+) {
+    let z_a = t.z.a;
+    let z_b = t.z.b;
+    let z_c = t.z.c;
+    raster_tile_spans(t, rect, |row_off, lx0, lx1, sx0, y| {
+        let z_by = z_b * y as f32;
+        let mut xf = sx0 as f32;
+        let start = row_off + lx0;
+        let end = row_off + lx1;
+        for (dz, idz) in depth[start..=end].iter_mut().zip(&mut ids[start..=end]) {
+            let z = (z_a * xf + z_by) + z_c;
+            if z > *dz {
+                *dz = z;
+                *idz = tid;
+            }
+            xf += 1.0;
+        }
+    });
 }
 
 /// Call `f(local index in the tile, x, y)` for every pixel centre of tile
 /// `rect` (x0, y0, x1, y1 exclusive) covered by `t`.
 #[inline(always)]
 pub(crate) fn raster_tile(t: &SetupTri, rect: (usize, usize, usize, usize), mut f: impl FnMut(usize, usize, usize)) {
-    let x0 = (t.bx0.max(rect.0 as i32)) as usize;
-    let x1 = (t.bx1.min(rect.2 as i32 - 1)) as i64;
-    let y0 = (t.by0.max(rect.1 as i32)) as usize;
-    let y1 = (t.by1.min(rect.3 as i32 - 1)) as i64;
-    if (x1 as i32) < x0 as i32 || (y1 as i32) < y0 as i32 {
-        return;
-    }
-    let (ox, oy) = ((x0 as i64 - t.bx0 as i64), (y0 as i64 - t.by0 as i64));
-    let mut row = [0i64; 3];
-    for k in 0..3 {
-        row[k] = t.e0[k] + t.dx[k] * ox + t.dy[k] * oy;
-    }
-    // Reject the block when one edge is negative at all four corners.
-    let (nx, ny) = (x1 - x0 as i64, y1 - y0 as i64);
-    for k in 0..3 {
-        let c = [row[k], row[k] + t.dx[k] * nx, row[k] + t.dy[k] * ny, row[k] + t.dx[k] * nx + t.dy[k] * ny];
-        if c.iter().all(|&e| e < 0) {
-            return;
+    raster_tile_spans(t, rect, |row_off, lx0, lx1, sx0, y| {
+        let mut x = sx0;
+        for k in row_off + lx0..=row_off + lx1 {
+            f(k, x, y);
+            x += 1;
         }
-    }
-    for y in y0..=y1 as usize {
-        let base = (y % TILE) * TILE;
-        let (mut a, mut b, mut c) = (row[0], row[1], row[2]);
-        for x in x0..=x1 as usize {
-            if (a | b | c) >= 0 {
-                f(base + x % TILE, x, y);
-            }
-            a += t.dx[0];
-            b += t.dx[1];
-            c += t.dx[2];
-        }
-        row[0] += t.dy[0];
-        row[1] += t.dy[1];
-        row[2] += t.dy[2];
-    }
+    });
 }
 
 /// Split `ranges` (half-open index ranges, in order) into `pieces` runs of
@@ -736,5 +1031,109 @@ mod tests {
         let want: Vec<usize> = r.iter().flat_map(|&(a, b)| a..b).collect();
         assert_eq!(flat, want);
         assert!(s.iter().all(|p| p.iter().map(|r| r.1 - r.0).sum::<usize>() <= 4));
+    }
+
+    /// Verbatim reference edge-function rasterizer matching `origin/master`,
+    /// used to verify exact pixel-for-pixel coverage and depth parity.
+    fn ref_raster_tile(t: &SetupTri, rect: (usize, usize, usize, usize), mut f: impl FnMut(usize, usize, usize)) {
+        let x0 = (t.bx0.max(rect.0 as i32)) as usize;
+        let x1 = (t.bx1.min(rect.2 as i32 - 1)) as i64;
+        let y0 = (t.by0.max(rect.1 as i32)) as usize;
+        let y1 = (t.by1.min(rect.3 as i32 - 1)) as i64;
+        if (x1 as i32) < x0 as i32 || (y1 as i32) < y0 as i32 {
+            return;
+        }
+        let (ox, oy) = ((x0 as i64 - t.bx0 as i64), (y0 as i64 - t.by0 as i64));
+        let mut row = [0i64; 3];
+        for k in 0..3 {
+            row[k] = t.e0[k] + t.dx[k] * ox + t.dy[k] * oy;
+        }
+        for y in y0..=y1 as usize {
+            let base = (y % TILE) * TILE;
+            let (mut a, mut b, mut c) = (row[0], row[1], row[2]);
+            for x in x0..=x1 as usize {
+                if (a | b | c) >= 0 {
+                    f(base + x % TILE, x, y);
+                }
+                a += t.dx[0];
+                b += t.dx[1];
+                c += t.dx[2];
+            }
+            row[0] += t.dy[0];
+            row[1] += t.dy[1];
+            row[2] += t.dy[2];
+        }
+    }
+
+    #[test]
+    fn span_raster_and_binning_match_reference_pixel_for_pixel() {
+        let (w, h) = (137, 99);
+        let l = Layout::new(w, h);
+        let mut bins = Bins::<u32>::default();
+        bins.begin(l, 1);
+        let mut state = 0x1234_5678u32;
+        let mut next_f = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as f32 * (1.0 / 16_777_216.0)
+        };
+        // Mix of small, medium, large multi-tile, horizontal/vertical-edge,
+        // slivers, negative-area, and guard-band clipped triangles.
+        for i in 0..200u32 {
+            let tri = if i == 0 {
+                [
+                    SVert { x: -1e6, y: -1e6, z: 0.2, iw: 0.5 },
+                    SVert { x: 1e6, y: -1e6, z: 0.3, iw: 0.5 },
+                    SVert { x: 0.0, y: 1e6, z: 0.4, iw: 0.5 },
+                ]
+            } else if i == 1 {
+                // Exact horizontal & vertical edges
+                [
+                    SVert { x: 10.0, y: 10.0, z: 0.8, iw: 1.0 },
+                    SVert { x: 95.0, y: 10.0, z: 0.8, iw: 1.0 },
+                    SVert { x: 10.0, y: 75.0, z: 0.8, iw: 1.0 },
+                ]
+            } else {
+                let scale = if i % 4 == 0 { 160.0 } else if i % 4 == 1 { 40.0 } else { 8.0 };
+                let cx = next_f() * w as f32;
+                let cy = next_f() * h as f32;
+                let mut v = [SVert::default(); 3];
+                for p in &mut v {
+                    p.x = cx + (next_f() - 0.5) * scale;
+                    p.y = cy + (next_f() - 0.5) * scale;
+                    p.z = 0.1 + next_f() * 0.9;
+                    p.iw = 0.5 + next_f();
+                }
+                v
+            };
+            bins.pieces[0].push(tri, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], Facing::Both, i);
+        }
+        // Check exact pixel-for-pixel coverage & depth against reference across ALL tiles.
+        let mut opt_d = Vec::new();
+        let mut opt_ids = Vec::new();
+        bins.visibility(&mut opt_d, &mut opt_ids, 2);
+        let mut opt_depth_only = Vec::new();
+        bins.depth_only(&mut opt_depth_only, 2);
+
+        let mut ref_d = vec![f32::NEG_INFINITY; l.len()];
+        let mut ref_ids = vec![NO_ID; l.len()];
+        for t in 0..l.tiles() {
+            let rect = l.tile_rect(t);
+            let d = &mut ref_d[t * TILE_PX..(t + 1) * TILE_PX];
+            let id = &mut ref_ids[t * TILE_PX..(t + 1) * TILE_PX];
+            for (local, tri) in bins.pieces[0].tris.iter().enumerate() {
+                ref_raster_tile(tri, rect, |k, x, y| {
+                    let z = tri.z.at(x, y);
+                    if z > d[k] {
+                        d[k] = z;
+                        id[k] = local as u32;
+                    }
+                });
+            }
+        }
+        assert_eq!(opt_ids, ref_ids, "visibility IDs must match reference pixel-for-pixel");
+        for (idx, ((&a, &b), &c)) in opt_d.iter().zip(&ref_d).zip(&opt_depth_only).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "bit-exact depth mismatch at {idx}: {a} vs {b}");
+            assert_eq!(a.to_bits(), c.to_bits(), "depth_only must match visibility depth at {idx}");
+        }
     }
 }
