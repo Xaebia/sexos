@@ -264,9 +264,10 @@ int main(int argc, char** argv)
     printf("[webshot] video title=off\n");
     bool played = true;
 #endif
+    bool controlled = true;
 #if defined(SEXOS_WEB_VIDEO)
     // The engine's own controls on a paused video: their pictures are in the engine, and a
-    // click on the play button (bottom left) must reach the host. Told, not yet judged.
+    // click on the play button (bottom left) must start the video.
     static const char controlsPage[] =
         "<!doctype html><title>controls</title><body style='margin:0'>"
         "<video id=v controls muted width=320 height=120 src='https://seeded.test/clip.mp4' style='display:block'></video>"
@@ -307,9 +308,10 @@ int main(int argc, char** argv)
         at = x;
     }
     printf("[webshot] controls title=%s light=%u clicked_at=%d\n", title, light, at);
+    controlled = !strcmp(title, "controls played");
 #endif
     printf("[webshot] told titles=%d addresses=%d paints=%d\n", titles, addresses, paints);
 
     // The red square is 40x30 = 1200 pixels; text adds ink beyond it.
-    return red == 1200 && ink > 1200 && clicked && typed && stored && kept && chose && played ? 0 : 1;
+    return red == 1200 && ink > 1200 && clicked && typed && stored && kept && chose && played && controlled ? 0 : 1;
 }
