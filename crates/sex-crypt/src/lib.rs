@@ -12,7 +12,12 @@ extern crate alloc;
 #[cfg(feature = "hybrid")]
 pub mod hybrid;
 
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use aes::cipher::{
+    consts::U16,
+    inout::InOutBuf,
+    typenum::Unsigned,
+    BlockBackend, BlockClosure, BlockDecrypt, BlockEncrypt, BlockSizeUser, KeyInit,
+};
 use aes::{Aes256, Block};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -46,6 +51,154 @@ impl Cost {
     pub const SMALL: Cost = Cost { memory_kib: 16 * 1024, passes: 4, lanes: 1 };
 }
 
+/// Multiply a 128-bit little-endian XTS tweak `(lo, hi)` by `x` in GF(2^128)
+/// modulo `x^128 + x^7 + x^2 + x + 1` (IEEE 1619). Constant-time and branchless.
+#[inline(always)]
+fn mul_alpha((lo, hi): (u64, u64)) -> (u64, u64) {
+    let carry = ((hi as i64) >> 63) as u64;
+    let new_hi = (hi << 1) | (lo >> 63);
+    let new_lo = (lo << 1) ^ (carry & 0x87);
+    (new_lo, new_hi)
+}
+
+#[inline(always)]
+fn xor_to_block(src: &[u8], (lo, hi): (u64, u64), dst: &mut Block) {
+    let a = u64::from_le_bytes(src[..8].try_into().unwrap()) ^ lo;
+    let b = u64::from_le_bytes(src[8..16].try_into().unwrap()) ^ hi;
+    dst[..8].copy_from_slice(&a.to_le_bytes());
+    dst[8..16].copy_from_slice(&b.to_le_bytes());
+}
+
+#[inline(always)]
+fn xor_from_block(src: &Block, (lo, hi): (u64, u64), dst: &mut [u8]) {
+    let a = u64::from_le_bytes(src[..8].try_into().unwrap()) ^ lo;
+    let b = u64::from_le_bytes(src[8..16].try_into().unwrap()) ^ hi;
+    dst[..8].copy_from_slice(&a.to_le_bytes());
+    dst[8..16].copy_from_slice(&b.to_le_bytes());
+}
+
+#[inline(always)]
+fn proc_blocks<B: BlockBackend<BlockSize = U16>>(backend: &mut B, blocks: &mut [Block]) {
+    if B::ParBlocksSize::USIZE > 1 {
+        let (chunks, tail) = InOutBuf::from(blocks).into_chunks();
+        for chunk in chunks {
+            backend.proc_par_blocks(chunk);
+        }
+        if !tail.is_empty() {
+            backend.proc_tail_blocks(tail);
+        }
+    } else {
+        for block in blocks {
+            backend.proc_block_inplace(block);
+        }
+    }
+}
+
+#[inline(always)]
+fn run_tail<B: BlockBackend<BlockSize = U16>>(
+    backend: &mut B,
+    slice: &mut [u8],
+    t: &mut (u64, u64),
+    bufs: &mut [Block; 8],
+    tweaks_lo: &mut [u64; 8],
+    tweaks_hi: &mut [u64; 8],
+    pad_to: usize,
+) {
+    let n = slice.len() / 16;
+    for ((blk, buf), (t_lo, t_hi)) in slice
+        .chunks_exact(16)
+        .zip(&mut bufs[..n])
+        .zip(tweaks_lo[..n].iter_mut().zip(&mut tweaks_hi[..n]))
+    {
+        *t_lo = t.0;
+        *t_hi = t.1;
+        xor_to_block(blk, *t, buf);
+        *t = mul_alpha(*t);
+    }
+    for b in &mut bufs[n..pad_to] {
+        *b = Block::default();
+    }
+    proc_blocks(backend, &mut bufs[..pad_to]);
+    for ((blk, buf), (&t_lo, &t_hi)) in slice
+        .chunks_exact_mut(16)
+        .zip(&bufs[..n])
+        .zip(tweaks_lo[..n].iter().zip(&tweaks_hi[..n]))
+    {
+        xor_from_block(buf, (t_lo, t_hi), blk);
+    }
+}
+
+struct XtsRun<'a> {
+    tweak: (u64, u64),
+    data: &'a mut [u8],
+}
+
+impl BlockSizeUser for XtsRun<'_> {
+    type BlockSize = U16;
+}
+
+impl BlockClosure for XtsRun<'_> {
+    #[inline(always)]
+    fn call<B: BlockBackend<BlockSize = U16>>(self, backend: &mut B) {
+        let mut t = self.tweak;
+        let mut bufs = [Block::default(); 8];
+        let mut tweaks_lo = [0u64; 8];
+        let mut tweaks_hi = [0u64; 8];
+
+        // Main 8-block (128 B) loop: saturates both 4-wide fixslice64 (2x4)
+        // and 8-wide AES-NI / ARMv8 pipelines in a single backend entry.
+        let mut chunks = self.data.chunks_exact_mut(128);
+        for chunk in &mut chunks {
+            for ((blk, buf), (t_lo, t_hi)) in chunk
+                .chunks_exact(16)
+                .zip(&mut bufs)
+                .zip(tweaks_lo.iter_mut().zip(&mut tweaks_hi))
+            {
+                *t_lo = t.0;
+                *t_hi = t.1;
+                xor_to_block(blk, t, buf);
+                t = mul_alpha(t);
+            }
+            proc_blocks(backend, &mut bufs);
+            for ((blk, buf), (&t_lo, &t_hi)) in chunk
+                .chunks_exact_mut(16)
+                .zip(&bufs)
+                .zip(tweaks_lo.iter().zip(&tweaks_hi))
+            {
+                xor_from_block(buf, (t_lo, t_hi), blk);
+            }
+        }
+
+        let mut rem = chunks.into_remainder();
+        if !rem.is_empty() {
+            let n = rem.len() / 16;
+            if n >= 4 && B::ParBlocksSize::USIZE >= 8 {
+                run_tail(backend, rem, &mut t, &mut bufs, &mut tweaks_lo, &mut tweaks_hi, 8);
+            } else {
+                if rem.len() >= 64 {
+                    let (head4, tail) = rem.split_at_mut(64);
+                    run_tail(backend, head4, &mut t, &mut bufs, &mut tweaks_lo, &mut tweaks_hi, 4);
+                    rem = tail;
+                }
+                let k = rem.len() / 16;
+                if k > 0 {
+                    let pad = if k > 1 && B::ParBlocksSize::USIZE == 4 { 4 } else { k };
+                    run_tail(backend, rem, &mut t, &mut bufs, &mut tweaks_lo, &mut tweaks_hi, pad);
+                }
+            }
+        }
+
+        // Wipe temporary plaintext/ciphertext blocks and tweaks from stack.
+        for b in &mut bufs {
+            b.as_mut_slice().zeroize();
+        }
+        tweaks_lo.as_mut_slice().zeroize();
+        tweaks_hi.as_mut_slice().zeroize();
+        t.0.zeroize();
+        t.1.zeroize();
+    }
+}
+
 /// XTS-AES-256 with a 512-bit key: the first half encrypts, the second makes tweaks.
 /// Dropping it wipes the round keys (the `aes` crate's `zeroize` feature).
 pub struct Xts { data: Aes256, tweak: Aes256 }
@@ -54,28 +207,28 @@ impl Xts {
     pub fn new(key: &[u8; KEY]) -> Xts {
         Xts { data: Aes256::new_from_slice(&key[..32]).unwrap(), tweak: Aes256::new_from_slice(&key[32..]).unwrap() }
     }
-    fn first_tweak(&self, unit: u64) -> [u8; 16] {
-        let mut t = [0u8; 16];
-        t[..8].copy_from_slice(&unit.to_le_bytes());
-        let mut b = Block::from(t);
+    #[inline(always)]
+    fn first_tweak(&self, unit: u64) -> (u64, u64) {
+        let mut b = Block::default();
+        b[..8].copy_from_slice(&unit.to_le_bytes());
         self.tweak.encrypt_block(&mut b);
-        b.into()
+        let t = (
+            u64::from_le_bytes(b[..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..].try_into().unwrap()),
+        );
+        b.as_mut_slice().zeroize();
+        t
     }
     /// Encrypts one data unit (a block) in place; `data.len()` is a multiple of 16.
     pub fn encrypt(&self, unit: u64, data: &mut [u8]) { self.run(unit, data, true) }
     pub fn decrypt(&self, unit: u64, data: &mut [u8]) { self.run(unit, data, false) }
     fn run(&self, unit: u64, data: &mut [u8], enc: bool) {
         assert!(data.len() % 16 == 0 && !data.is_empty());
-        let mut t = self.first_tweak(unit);
-        for chunk in data.chunks_exact_mut(16) {
-            for (c, k) in chunk.iter_mut().zip(&t) { *c ^= k; }
-            let mut b = Block::clone_from_slice(chunk);
-            if enc { self.data.encrypt_block(&mut b) } else { self.data.decrypt_block(&mut b) }
-            for ((c, x), k) in chunk.iter_mut().zip(b.iter()).zip(&t) { *c = x ^ k; }
-            // Multiply the tweak by x in GF(2^128), little-endian.
-            let carry = t[15] >> 7;
-            for i in (1..16).rev() { t[i] = (t[i] << 1) | (t[i - 1] >> 7); }
-            t[0] = (t[0] << 1) ^ (carry * 0x87);
+        let runner = XtsRun { tweak: self.first_tweak(unit), data };
+        if enc {
+            self.data.encrypt_with_backend(runner);
+        } else {
+            self.data.decrypt_with_backend(runner);
         }
     }
 }
@@ -153,6 +306,52 @@ pub fn rewrap(h: &[u8], old: &[u8], new: &[u8], salt: &[u8; 32]) -> Result<[u8; 
 mod tests {
     use super::*;
     fn sha(b: &[u8]) -> String { Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect() }
+
+    #[test]
+    fn mul_alpha_matches_bytewise_gf128() {
+        fn bytewise(mut t: [u8; 16]) -> [u8; 16] {
+            let carry = t[15] >> 7;
+            for i in (1..16).rev() {
+                t[i] = (t[i] << 1) | (t[i - 1] >> 7);
+            }
+            t[0] = (t[0] << 1) ^ (carry * 0x87);
+            t
+        }
+        fn check_one(t: [u8; 16]) {
+            let lo = u64::from_le_bytes(t[..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(t[8..].try_into().unwrap());
+            let (nlo, nhi) = mul_alpha((lo, hi));
+            let mut got = [0u8; 16];
+            got[..8].copy_from_slice(&nlo.to_le_bytes());
+            got[8..].copy_from_slice(&nhi.to_le_bytes());
+            assert_eq!(got, bytewise(t), "mismatch for {t:02x?}");
+        }
+        // Corner cases: all-zeros, all-ones, bit 127 = 1, bit 63 = 1, both = 1.
+        check_one([0u8; 16]);
+        check_one([0xffu8; 16]);
+        let mut bit127 = [0u8; 16];
+        bit127[15] = 0x80;
+        check_one(bit127);
+        let mut bit63 = [0u8; 16];
+        bit63[7] = 0x80;
+        check_one(bit63);
+        let mut both = [0u8; 16];
+        both[7] = 0x80;
+        both[15] = 0x80;
+        check_one(both);
+        // Every single bit position 0..128.
+        for bit in 0..128 {
+            let mut single = [0u8; 16];
+            single[bit / 8] = 1u8 << (bit % 8);
+            check_one(single);
+        }
+        // Chained sequence exercising carries across 1024 consecutive multiplies.
+        let mut cur = [0x5au8; 16];
+        for _ in 0..1024 {
+            check_one(cur);
+            cur = bytewise(cur);
+        }
+    }
 
     #[test]
     fn xts_matches_an_independent_implementation() {

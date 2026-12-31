@@ -24,6 +24,25 @@ use base64::Engine;
 pub const LOOPBACK_REDIRECT_URI: &str = "http://127.0.0.1:48123/callback";
 /// Out-of-band / manual copy-paste redirect URI (`oob` mode).
 pub const OOB_REDIRECT_URI: &str = "urn:ietf:wg:oauth:2.0:oob";
+/// Upper bound on OAuth HTTP token responses to prevent OOM from hostile servers.
+pub const MAX_OAUTH_RESPONSE_BYTES: usize = 1 << 20;
+/// Upper bound on tokens loaded from a serialized `OAuthTokenStore`.
+const MAX_OAUTH_TOKENS: usize = 256;
+
+fn has_ctl(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OAuthProvider {
@@ -63,7 +82,7 @@ pub fn provider_for_email(email: &str) -> Option<&'static OAuthProvider> {
 }
 
 /// Active PKCE authorization session.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PkceSession {
     pub verifier: String,
     pub challenge: String,
@@ -76,7 +95,23 @@ pub struct PkceSession {
     pub login_hint: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl core::fmt::Debug for PkceSession {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PkceSession")
+            .field("verifier", &"[REDACTED]")
+            .field("challenge", &self.challenge)
+            .field("state", &self.state)
+            .field("redirect_uri", &self.redirect_uri)
+            .field("client_id", &self.client_id)
+            .field("auth_url", &self.auth_url)
+            .field("token_url", &self.token_url)
+            .field("scope", &self.scope)
+            .field("login_hint", &self.login_hint)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenResponse {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -84,8 +119,19 @@ pub struct TokenResponse {
     pub token_type: String,
 }
 
+impl core::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_in", &self.expires_in)
+            .field("token_type", &self.token_type)
+            .finish()
+    }
+}
+
 /// Persisted OAuth2 token bundle for a single account (sealed inside Valentine's vault).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct StoredOAuthToken {
     pub account_id: String,
     pub token_url: String,
@@ -93,6 +139,19 @@ pub struct StoredOAuthToken {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at_ms: u64,
+}
+
+impl core::fmt::Debug for StoredOAuthToken {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StoredOAuthToken")
+            .field("account_id", &self.account_id)
+            .field("token_url", &self.token_url)
+            .field("client_id", &self.client_id)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -146,6 +205,9 @@ impl OAuthTokenStore {
     pub fn parse(text: &str) -> Self {
         let mut tokens = Vec::new();
         for line in text.lines() {
+            if tokens.len() >= MAX_OAUTH_TOKENS {
+                break;
+            }
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -155,14 +217,23 @@ impl OAuthTokenStore {
                 continue;
             }
             let access_token = pct_decode(cols[3]);
-            if access_token.is_empty() {
+            if access_token.is_empty() || has_ctl(&access_token) {
                 continue;
             }
             let rt = pct_decode(cols[4]);
+            if has_ctl(&rt) {
+                continue;
+            }
+            let account_id = pct_decode(cols[0]);
+            let token_url = pct_decode(cols[1]);
+            let client_id = pct_decode(cols[2]);
+            if has_ctl(&account_id) || has_ctl(&token_url) || has_ctl(&client_id) {
+                continue;
+            }
             tokens.push(StoredOAuthToken {
-                account_id: pct_decode(cols[0]),
-                token_url: pct_decode(cols[1]),
-                client_id: pct_decode(cols[2]),
+                account_id,
+                token_url,
+                client_id,
                 access_token,
                 refresh_token: if rt.is_empty() { None } else { Some(rt) },
                 expires_at_ms: cols[5].parse::<u64>().unwrap_or(0),
@@ -175,6 +246,9 @@ impl OAuthTokenStore {
 /// Parses an HTTP/1.x response into its decoded body bytes (supporting `Transfer-Encoding: chunked`
 /// and `Content-Length`). Preserves JSON OAuth error payloads for [`parse_token_response`].
 pub fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.len() > MAX_OAUTH_RESPONSE_BYTES {
+        return Err(String::from("HTTP response too large"));
+    }
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -207,14 +281,28 @@ pub fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
                 is_chunked = true;
             }
         } else if key.eq_ignore_ascii_case("content-length") {
-            content_len = val.parse::<usize>().ok();
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| String::from("Invalid Content-Length header"))?;
+            if let Some(prev) = content_len {
+                if prev != parsed {
+                    return Err(String::from("Conflicting Content-Length headers"));
+                }
+            }
+            content_len = Some(parsed);
         }
     }
 
     let decoded = if is_chunked {
         decode_chunked(body)?
     } else if let Some(len) = content_len {
-        body[..body.len().min(len)].to_vec()
+        if len > MAX_OAUTH_RESPONSE_BYTES {
+            return Err(String::from("HTTP Content-Length too large"));
+        }
+        if body.len() < len {
+            return Err(String::from("Truncated HTTP response body"));
+        }
+        body[..len].to_vec()
     } else {
         body.to_vec()
     };
@@ -240,17 +328,30 @@ pub fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
         let line = core::str::from_utf8(&body[..crlf])
             .map_err(|_| String::from("Invalid chunk size line"))?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("Invalid chunk hex size: {size_hex}"));
+        }
         let size = usize::from_str_radix(size_hex, 16)
             .map_err(|_| format!("Invalid chunk hex size: {size_hex}"))?;
         body = &body[crlf + 2..];
         if size == 0 {
             break;
         }
-        if body.len() < size + 2 || &body[size..size + 2] != b"\r\n" {
+        let next_total = out
+            .len()
+            .checked_add(size)
+            .ok_or_else(|| String::from("HTTP chunked body too large"))?;
+        if next_total > MAX_OAUTH_RESPONSE_BYTES {
+            return Err(String::from("HTTP chunked body too large"));
+        }
+        let needed = size
+            .checked_add(2)
+            .ok_or_else(|| String::from("Truncated or invalid HTTP chunk payload"))?;
+        if body.len() < needed || &body[size..needed] != b"\r\n" {
             return Err(String::from("Truncated or invalid HTTP chunk payload"));
         }
         out.extend_from_slice(&body[..size]);
-        body = &body[size + 2..];
+        body = &body[needed..];
     }
     Ok(out)
 }
@@ -277,7 +378,13 @@ impl PkceSession {
         let cid = client_id
             .filter(|s| !s.trim().is_empty())
             .or_else(|| (!provider.default_client_id.trim().is_empty()).then_some(provider.default_client_id))
-            .ok_or(OAuthError::MissingClientId)?;
+            .ok_or(OAuthError::MissingClientId)?
+            .trim();
+        if has_ctl(cid) || cid.contains('|') {
+            return Err(OAuthError::MissingClientId);
+        }
+        let redirect_clean: String = redirect_uri.trim().chars().filter(|c| !c.is_control()).collect();
+        let hint_clean: String = email.trim().chars().filter(|c| !c.is_control()).collect();
         let verifier = URL_SAFE_NO_PAD.encode(&entropy[..32]);
         let challenge = s256_challenge(&verifier);
         let state = URL_SAFE_NO_PAD.encode(&entropy[32..48]);
@@ -285,12 +392,12 @@ impl PkceSession {
             verifier,
             challenge,
             state,
-            redirect_uri: redirect_uri.into(),
-            client_id: cid.trim().into(),
+            redirect_uri: redirect_clean,
+            client_id: cid.into(),
             auth_url: provider.auth_url.into(),
             token_url: provider.token_url.into(),
             scope: provider.scope.into(),
-            login_hint: email.trim().into(),
+            login_hint: hint_clean,
         })
     }
 
@@ -331,12 +438,16 @@ impl PkceSession {
 
     /// Parses either a full callback URL (`http://127.0.0.1:.../callback?code=...&state=...`)
     /// or a raw pasted authorization code (when no query string is present).
+    /// When a callback URL or query string is supplied, a matching `state` parameter is required.
     pub fn extract_code(&self, pasted: &str) -> Result<String, OAuthError> {
         let trimmed = pasted.trim();
         if trimmed.is_empty() {
             return Err(OAuthError::MissingCode);
         }
         if !trimmed.contains("://") && !trimmed.contains('?') && !trimmed.contains('&') && !trimmed.contains('=') {
+            if has_ctl(trimmed) {
+                return Err(OAuthError::MissingCode);
+            }
             return Ok(trimmed.to_string());
         }
         let query = trimmed
@@ -365,12 +476,13 @@ impl PkceSession {
         if let Some(error) = err {
             return Err(OAuthError::ProviderError { error, description: err_desc });
         }
-        if let Some(got_state) = state {
-            if got_state != self.state {
-                return Err(OAuthError::StateMismatch);
-            }
+        let Some(got_state) = state else {
+            return Err(OAuthError::StateMismatch);
+        };
+        if !ct_eq(got_state.as_bytes(), self.state.as_bytes()) {
+            return Err(OAuthError::StateMismatch);
         }
-        code.filter(|c| !c.is_empty()).ok_or(OAuthError::MissingCode)
+        code.filter(|c| !c.is_empty() && !has_ctl(c)).ok_or(OAuthError::MissingCode)
     }
 
     /// Builds the `application/x-www-form-urlencoded` body for the authorization-code
@@ -398,9 +510,15 @@ impl PkceSession {
     /// `{{secret <refresh_entry> url}}` on the checked TLS wire so the refresh token
     /// never enters the application's request buffer).
     pub fn refresh_token_keychain_body(client_id: &str, refresh_entry: &str) -> String {
+        let safe_entry: String = refresh_entry
+            .bytes()
+            .take(64)
+            .filter(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            .map(|b| b as char)
+            .collect();
         format!(
             "grant_type=refresh_token&refresh_token={{{{secret {} url}}}}&client_id={}",
-            refresh_entry,
+            safe_entry,
             pct_encode(client_id),
         )
     }
@@ -432,13 +550,44 @@ fn keychain_entry(prefix: &str, account_id: &str) -> String {
     s
 }
 
-/// Extracts the HTTPS host from an OAuth token URL (`https://oauth2.googleapis.com/token`
-/// -> `oauth2.googleapis.com`).
+/// Extracts and validates the HTTPS host from an OAuth token URL
+/// (`https://oauth2.googleapis.com/token` -> `oauth2.googleapis.com`).
+/// Rejects userinfo (`@`), commas (keychain host-list delimiter), control characters,
+/// whitespace, and invalid port numbers.
 pub fn token_host(token_url: &str) -> Option<&str> {
+    if has_ctl(token_url) || token_url.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
     let rest = token_url.strip_prefix("https://")?;
-    let host_port = rest.split('/').next()?;
-    let host = host_port.split(':').next()?;
-    (!host.is_empty()).then_some(host)
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+            {
+                return None;
+            }
+            h
+        }
+        None => authority,
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return None;
+    }
+    Some(host)
 }
 
 /// Non-secret OAuth2 metadata kept in memory / Leeloo Keychain `note` field (`<= 200` bytes).
@@ -454,20 +603,30 @@ pub struct OAuthMeta {
 
 impl OAuthMeta {
     pub fn to_note(&self) -> String {
+        let clean = |v: &str| -> String {
+            v.chars().filter(|&c| !c.is_control() && c != '|').collect()
+        };
         let mut s = format!(
             "{}|{}|{}|{}",
             self.expires_at_ms,
             self.has_refresh as u8,
-            self.client_id,
-            self.token_url
+            clean(&self.client_id),
+            clean(&self.token_url)
         );
         if s.len() > 200 {
-            s.truncate(200);
+            let mut end = 200;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
         }
         s
     }
 
     pub fn from_note(account_id: &str, note: &str) -> Option<Self> {
+        if has_ctl(note) {
+            return None;
+        }
         let mut p = note.splitn(4, '|');
         let expires_at_ms = p.next()?.parse::<u64>().ok()?;
         let has_refresh = p.next()? == "1";
@@ -681,22 +840,49 @@ pub fn s256_challenge(verifier: &str) -> String {
 
 /// Parses a standard RFC 6749 JSON token response without external JSON deps.
 pub fn parse_token_response(json_bytes: &[u8]) -> Result<TokenResponse, OAuthError> {
+    if json_bytes.len() > MAX_OAUTH_RESPONSE_BYTES {
+        return Err(OAuthError::InvalidJson);
+    }
     let text = core::str::from_utf8(json_bytes).map_err(|_| OAuthError::InvalidJson)?;
     let trimmed = text.trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
         return Err(OAuthError::InvalidJson);
     }
-    if let Some(error) = json_string_field(trimmed, "error") {
-        let description = json_string_field(trimmed, "error_description");
+    let fields = parse_top_level_object(trimmed).ok_or(OAuthError::InvalidJson)?;
+    let str_field = |k: &str| -> Option<String> {
+        fields.iter().find_map(|(key, val)| match val {
+            JsonVal::Str(s) if key == k => Some(s.clone()),
+            _ => None,
+        })
+    };
+    let u64_field = |k: &str| -> Option<u64> {
+        fields.iter().find_map(|(key, val)| match val {
+            JsonVal::Num(n) if key == k => *n,
+            _ => None,
+        })
+    };
+    if let Some(error) = str_field("error") {
+        let description = str_field("error_description");
         return Err(OAuthError::ProviderError { error, description });
     }
-    let access_token = json_string_field(trimmed, "access_token").ok_or(OAuthError::InvalidJson)?;
-    if access_token.is_empty() {
+    let access_token = str_field("access_token").ok_or(OAuthError::InvalidJson)?;
+    if access_token.is_empty() || has_ctl(&access_token) {
         return Err(OAuthError::InvalidJson);
     }
-    let refresh_token = json_string_field(trimmed, "refresh_token").filter(|s| !s.is_empty());
-    let token_type = json_string_field(trimmed, "token_type").unwrap_or_else(|| String::from("Bearer"));
-    let expires_in = json_u64_field(trimmed, "expires_in");
+    let refresh_token = match str_field("refresh_token") {
+        Some(rt) if !rt.is_empty() => {
+            if has_ctl(&rt) {
+                return Err(OAuthError::InvalidJson);
+            }
+            Some(rt)
+        }
+        _ => None,
+    };
+    let token_type = str_field("token_type").unwrap_or_else(|| String::from("Bearer"));
+    if has_ctl(&token_type) {
+        return Err(OAuthError::InvalidJson);
+    }
+    let expires_in = u64_field("expires_in");
     Ok(TokenResponse { access_token, refresh_token, expires_in, token_type })
 }
 
@@ -748,53 +934,137 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let mut pos = 0;
-    while let Some(idx) = json[pos..].find(&needle) {
-        let after_key = &json[pos + idx + needle.len()..];
-        let after_ws = after_key.trim_start();
-        if let Some(rest) = after_ws.strip_prefix(':') {
-            let val = rest.trim_start();
-            if let Some(mut s) = val.strip_prefix('"') {
-                let mut out = String::new();
-                while let Some(ch) = s.chars().next() {
-                    s = &s[ch.len_utf8()..];
-                    match ch {
-                        '"' => return Some(out),
-                        '\\' => {
-                            let esc = s.chars().next()?;
-                            s = &s[esc.len_utf8()..];
-                            match esc {
-                                '"' | '\\' | '/' => out.push(esc),
-                                'n' => out.push('\n'),
-                                'r' => out.push('\r'),
-                                't' => out.push('\t'),
-                                'u' if s.len() >= 4 => {
-                                    if let Ok(cp) = u32::from_str_radix(&s[..4], 16) {
-                                        if let Some(uc) = char::from_u32(cp) { out.push(uc); }
-                                    }
-                                    s = &s[4..];
-                                }
-                                _ => out.push(esc),
+enum JsonVal {
+    Str(String),
+    Num(Option<u64>),
+    Other,
+}
+
+fn parse_json_str<'a>(mut s: &'a str) -> Option<(String, &'a str)> {
+    s = s.strip_prefix('"')?;
+    let mut out = String::new();
+    while let Some(ch) = s.chars().next() {
+        s = &s[ch.len_utf8()..];
+        match ch {
+            '"' => return Some((out, s)),
+            '\\' => {
+                let esc = s.chars().next()?;
+                s = &s[esc.len_utf8()..];
+                match esc {
+                    '"' | '\\' | '/' => out.push(esc),
+                    'b' => out.push('\x08'),
+                    'f' => out.push('\x0c'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let hex = s.get(..4)?;
+                        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            return None;
+                        }
+                        if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                            if let Some(uc) = char::from_u32(cp) {
+                                out.push(uc);
                             }
                         }
-                        _ => out.push(ch),
+                        s = &s[4..];
                     }
+                    _ => return None,
                 }
             }
+            _ => out.push(ch),
         }
-        pos += idx + needle.len();
     }
     None
 }
 
-fn json_u64_field(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let idx = json.find(&needle)?;
-    let rest = json[idx + needle.len()..].trim_start().strip_prefix(':')?.trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+fn skip_json_value(mut s: &str, depth: usize) -> Option<(JsonVal, &str)> {
+    if depth > 32 {
+        return None;
+    }
+    s = s.trim_start();
+    let first = s.as_bytes().first().copied()?;
+    match first {
+        b'"' => {
+            let (v, rest) = parse_json_str(s)?;
+            Some((JsonVal::Str(v), rest))
+        }
+        b'{' | b'[' => {
+            let mut stack = [0u8; 32];
+            let mut top = 1usize;
+            stack[0] = if first == b'{' { b'}' } else { b']' };
+            s = &s[1..];
+            while !s.is_empty() {
+                let b = s.as_bytes()[0];
+                if b == b'"' {
+                    let (_, rest) = parse_json_str(s)?;
+                    s = rest;
+                    continue;
+                }
+                if !b.is_ascii() {
+                    return None;
+                }
+                s = &s[1..];
+                if b == b'{' || b == b'[' {
+                    if top >= stack.len() {
+                        return None;
+                    }
+                    stack[top] = if b == b'{' { b'}' } else { b']' };
+                    top += 1;
+                } else if b == b'}' || b == b']' {
+                    if top == 0 || stack[top - 1] != b {
+                        return None;
+                    }
+                    top -= 1;
+                    if top == 0 {
+                        return Some((JsonVal::Other, s));
+                    }
+                }
+            }
+            None
+        }
+        b'0'..=b'9' | b'-' => {
+            let end = s
+                .bytes()
+                .position(|b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'))
+                .unwrap_or(s.len());
+            let token = &s[..end];
+            let parsed = token.parse::<u64>().ok();
+            Some((JsonVal::Num(parsed), &s[end..]))
+        }
+        _ => {
+            let end = s
+                .bytes()
+                .position(|b| matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'))
+                .unwrap_or(s.len());
+            if end == 0 {
+                return None;
+            }
+            Some((JsonVal::Other, &s[end..]))
+        }
+    }
+}
+
+fn parse_top_level_object(json: &str) -> Option<Vec<(String, JsonVal)>> {
+    let mut s = json.trim().strip_prefix('{')?.trim_start();
+    let mut out = Vec::new();
+    if let Some(rest) = s.strip_prefix('}') {
+        return rest.trim().is_empty().then_some(out);
+    }
+    loop {
+        s = s.trim_start();
+        let (key, rest) = parse_json_str(s)?;
+        s = rest.trim_start().strip_prefix(':')?.trim_start();
+        let (val, rest) = skip_json_value(s, 0)?;
+        out.push((key, val));
+        s = rest.trim_start();
+        if let Some(rest) = s.strip_prefix(',') {
+            s = rest;
+            continue;
+        }
+        let rest = s.strip_prefix('}')?;
+        return rest.trim().is_empty().then_some(out);
+    }
 }
 
 /// Compact FIPS 180-4 SHA-256 (`no_std`).

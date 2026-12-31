@@ -6,7 +6,8 @@ use crate::{c_char, c_int, c_void};
 use core::ptr::null_mut;
 
 unsafe fn len(s: *const c_char) -> usize {
-    unsafe { crate::string::strnlen(s, usize::MAX) }
+    // SAFETY: caller guarantees `s` is a valid NUL-terminated C string.
+    unsafe { crate::string::len(s) }
 }
 
 /// Appends at most `n` characters of `s` to `d`, then a terminator.
@@ -67,36 +68,27 @@ pub unsafe extern "C" fn strlcat(d: *mut c_char, s: *const c_char, size: usize) 
 
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn strchrnul(s: *const c_char, c: c_int) -> *mut c_char {
-    let mut p = s;
-    unsafe {
-        while *p != 0 && *p as u8 != c as u8 {
-            p = p.add(1);
-        }
-    }
-    p as *mut c_char
+    // SAFETY: caller guarantees `s` is a valid NUL-terminated C string.
+    unsafe { crate::string::strchrnul_raw(s, c as u8) }
 }
 
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn strsep(sp: *mut *mut c_char, delim: *const c_char) -> *mut c_char {
+    // SAFETY: caller guarantees `sp` is a valid pointer to a `*mut c_char`.
     let s = unsafe { *sp };
     if s.is_null() {
         return null_mut();
     }
-    let delims = unsafe { crate::stdio::c_str(delim) };
-    let mut p = s;
+    // SAFETY: `s` and `delim` are valid C strings; `strcspn` uses SWAR for 0/1-byte
+    // delimiters and a 256-bit stack LUT for multi-byte delimiters.
+    let end = unsafe { s.add(crate::string::strcspn(s, delim)) };
+    // SAFETY: `end` points to either NUL or a delimiter byte inside the mutable string `s`.
     unsafe {
-        loop {
-            let c = *p as u8;
-            if c == 0 {
-                *sp = null_mut();
-                break;
-            }
-            if delims.contains(&c) {
-                *p = 0;
-                *sp = p.add(1);
-                break;
-            }
-            p = p.add(1);
+        if *end == 0 {
+            *sp = null_mut();
+        } else {
+            *end = 0;
+            *sp = end.add(1);
         }
     }
     s
@@ -104,43 +96,75 @@ pub unsafe extern "C" fn strsep(sp: *mut *mut c_char, delim: *const c_char) -> *
 
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn strcasestr(hay: *const c_char, needle: *const c_char) -> *mut c_char {
-    let (h, n) = unsafe { (crate::stdio::c_str(hay), crate::stdio::c_str(needle)) };
-    if n.is_empty() {
-        return hay as *mut c_char;
-    }
-    match h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n)) {
-        Some(i) => unsafe { hay.add(i) as *mut c_char },
-        None => null_mut(),
-    }
+    // SAFETY: caller guarantees `hay` and `needle` are valid NUL-terminated C strings.
+    unsafe { crate::string::strstr_impl::<true>(hay, needle) }
 }
 
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
-pub unsafe extern "C" fn memmem(hay: *const c_void, hl: usize, needle: *const c_void, nl: usize) -> *mut c_void {
+pub unsafe extern "C" fn memmem(
+    hay: *const c_void,
+    hl: usize,
+    needle: *const c_void,
+    nl: usize,
+) -> *mut c_void {
     if nl == 0 {
         return hay as *mut c_void;
     }
     if nl > hl {
         return null_mut();
     }
-    let h = unsafe { core::slice::from_raw_parts(hay as *const u8, hl) };
-    let n = unsafe { core::slice::from_raw_parts(needle as *const u8, nl) };
-    match h.windows(nl).position(|w| w == n) {
-        Some(i) => unsafe { (hay as *const u8).add(i) as *mut c_void },
+    let h_ptr = hay.cast::<u8>();
+    let n_ptr = needle.cast::<u8>();
+    if nl == 1 {
+        // SAFETY: `nl == 1 <= hl`; caller guarantees `needle` and `hay` are readable.
+        let b0 = unsafe { *n_ptr } as c_int;
+        return unsafe { crate::string::memchr(hay, b0, hl) };
+    }
+    // SAFETY: `nl <= hl` and both buffers are valid for their respective lengths.
+    let h = unsafe { core::slice::from_raw_parts(h_ptr, hl) };
+    let n = unsafe { core::slice::from_raw_parts(n_ptr, nl) };
+    if nl <= 4 {
+        // Short-needle SWAR fast path: jump straight to `n[0]` via SWAR `memchr`,
+        // then verify `n[1..nl]` (at most 3 bytes -> strictly O(hl)).
+        let b0 = n[0] as c_int;
+        let last_start = hl - nl;
+        let mut pos = 0;
+        while pos <= last_start {
+            // SAFETY: `pos <= last_start`, so `h_ptr.add(pos)` has `last_start - pos + 1`
+            // readable candidate start bytes within `h`.
+            let found = unsafe {
+                crate::string::memchr(h_ptr.add(pos).cast(), b0, last_start - pos + 1)
+            };
+            if found.is_null() {
+                return null_mut();
+            }
+            let idx = found as usize - h_ptr as usize;
+            if &h[idx + 1..idx + nl] == &n[1..] {
+                return found;
+            }
+            pos = idx + 1;
+        }
+        return null_mut();
+    }
+    match crate::string::twoway_bytes::<false>(h, n) {
+        // SAFETY: `i + nl <= hl`, so `h_ptr.add(i)` is within `hay`.
+        Some(i) => unsafe { h_ptr.add(i) as *mut c_void },
         None => null_mut(),
     }
 }
 
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn memrchr(s: *const c_void, c: c_int, n: usize) -> *mut c_void {
-    let b = unsafe { core::slice::from_raw_parts(s as *const u8, n) };
-    match b.iter().rposition(|&x| x == c as u8) {
-        Some(i) => unsafe { (s as *const u8).add(i) as *mut c_void },
-        None => null_mut(),
-    }
+    // SAFETY: caller guarantees `s` is readable for `n` bytes when `n > 0`.
+    unsafe { crate::string::memrchr_raw(s.cast::<u8>(), c as u8, n) as *mut c_void }
 }
 
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn mempcpy(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void {
+    if n == 0 {
+        return d;
+    }
+    // SAFETY: caller guarantees non-overlapping `s` and `d` of at least `n` bytes.
     unsafe {
         core::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, n);
         (d as *mut u8).add(n) as *mut c_void
@@ -150,16 +174,21 @@ pub unsafe extern "C" fn mempcpy(d: *mut c_void, s: *const c_void, n: usize) -> 
 /// Copies up to and including the first `c`; returns the byte after it, or null.
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn memccpy(d: *mut c_void, s: *const c_void, c: c_int, n: usize) -> *mut c_void {
-    let (d, s) = (d as *mut u8, s as *const u8);
-    for i in 0..n {
+    if n == 0 {
+        return null_mut();
+    }
+    // SAFETY: caller guarantees `s` is readable for `n` bytes and `d` is writable for `n` bytes.
+    let found = unsafe { crate::string::memchr(s, c, n) };
+    if !found.is_null() {
+        let k = (found as usize - s as usize) + 1;
+        // SAFETY: `k <= n`; copying up to and including `c` into non-overlapping `d`.
         unsafe {
-            let b = *s.add(i);
-            *d.add(i) = b;
-            if b == c as u8 {
-                return d.add(i + 1) as *mut c_void;
-            }
+            core::ptr::copy_nonoverlapping(s.cast::<u8>(), d.cast::<u8>(), k);
+            return d.cast::<u8>().add(k) as *mut c_void;
         }
     }
+    // SAFETY: `c` not found in `s[0..n]`; copy all `n` bytes into non-overlapping `d`.
+    unsafe { core::ptr::copy_nonoverlapping(s.cast::<u8>(), d.cast::<u8>(), n) };
     null_mut()
 }
 

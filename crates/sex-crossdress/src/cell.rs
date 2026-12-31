@@ -153,7 +153,10 @@ pub struct Cell {
     free_lend: Vec<(u64, u64)>,
 }
 
-fn overlaps(a: u64, alen: u64, b: u64, blen: u64) -> bool { a < b + blen && b < a + alen }
+fn overlaps(a: u64, alen: u64, b: u64, blen: u64) -> bool {
+    if alen == 0 || blen == 0 { return false; }
+    (a as u128) < (b as u128) + (blen as u128) && (b as u128) < (a as u128) + (alen as u128)
+}
 
 impl Cell {
     /// A cell over `ram`, with the ring-0 pieces in place.
@@ -195,6 +198,18 @@ impl Cell {
         Ok(table + 8 * ((va >> 12) & 511))
     }
 
+    /// The page-table entry for `va` only if all intermediate tables are already present.
+    fn pte_if_present(&self, va: u64) -> Option<u64> {
+        let mut table = self.guest_root;
+        for level in (1..4).rev() {
+            let slot = table + 8 * ((va >> (12 + 9 * level)) & 511);
+            let e = self.ram.read_u64(slot).ok()?;
+            if e & P == 0 { return None; }
+            table = e & ADDR;
+        }
+        Some(table + 8 * ((va >> 12) & 511))
+    }
+
     fn canonical(va: u64) -> bool { va <= 0x0000_7FFF_FFFF_FFFF || va >= 0xFFFF_8000_0000_0000 }
 
     /// Is any part of [va, va+bytes) mapped?
@@ -206,7 +221,10 @@ impl Cell {
         self.is_mapped(va, bytes) || self.reserved.iter().any(|&(r, n)| overlaps(va, bytes, r, n))
     }
     /// Is [va, va+bytes) inside one reservation?
-    pub fn in_reservation(&self, va: u64, bytes: u64) -> bool { self.reserved.iter().any(|&(r, n)| va >= r && va + bytes <= r + n) }
+    pub fn in_reservation(&self, va: u64, bytes: u64) -> bool {
+        let Some(end) = va.checked_add(bytes) else { return false };
+        self.reserved.iter().any(|&(r, n)| r.checked_add(n).is_some_and(|rend| va >= r && end <= rend))
+    }
 
     /// Maps `pages` fresh zeroed pages at `va`. Returns their first guest-physical address.
     pub fn map(&mut self, va: u64, pages: u64, access: Access) -> Result<u64, Error> {
@@ -268,6 +286,9 @@ impl Cell {
         if pages == 0 || va % PAGE != 0 || end > USER_TOP + 1 {
             return Err(Error::BadRange);
         }
+        if self.lent.iter().any(|l| overlaps(va, bytes, l.va, l.pages * PAGE)) {
+            return Err(Error::BadRange);
+        }
         let mut out = Vec::with_capacity(self.maps.len() + 2);
         for m in core::mem::take(&mut self.maps) {
             let m_end = m.va + m.pages * PAGE;
@@ -292,33 +313,47 @@ impl Cell {
         }
         self.maps = out;
         for i in 0..pages {
-            let slot = self.pte(va + i * PAGE)?;
-            self.ram.write_u64(slot, 0).map_err(|_| Error::OutOfMemory)?;
+            if let Some(slot) = self.pte_if_present(va + i * PAGE) {
+                self.ram.write_u64(slot, 0).map_err(|_| Error::OutOfMemory)?;
+            }
         }
         Ok(())
     }
 
-    /// Finds an unmapped/unreserved page-aligned range of `bytes` starting at or above `hint`.
-    pub fn find_free_va(&self, hint: u64, bytes: u64) -> Option<u64> {
-        let aligned_len = bytes.max(PAGE).next_multiple_of(PAGE);
-        let mut candidate = hint.max(0x0000_0001_0000_0000).next_multiple_of(PAGE);
+    /// Finds an unmapped/unreserved `align`-aligned range of `bytes` starting at or above `hint`.
+    pub fn find_free_va_aligned(&self, hint: u64, bytes: u64, align: u64) -> Option<u64> {
+        let align = align.max(PAGE);
+        if !align.is_power_of_two() { return None; }
+        let aligned_len = bytes.max(PAGE).checked_next_multiple_of(PAGE)?;
+        let mut candidate = hint.max(0x0000_0001_0000_0000).checked_next_multiple_of(align)?;
         while candidate.checked_add(aligned_len)? <= USER_TOP + 1 {
             if !self.is_taken(candidate, aligned_len) {
                 return Some(candidate);
             }
-            // Jump past the overlapping mapping or reservation.
             let next_m = self.maps.iter()
                 .filter(|m| overlaps(candidate, aligned_len, m.va, m.pages * PAGE))
-                .map(|m| (m.va + m.pages * PAGE).next_multiple_of(PAGE))
+                .filter_map(|m| m.va.checked_add(m.pages * PAGE)?.checked_next_multiple_of(align))
+                .max();
+            let next_l = self.lent.iter()
+                .filter(|l| overlaps(candidate, aligned_len, l.va, l.pages * PAGE))
+                .filter_map(|l| l.va.checked_add(l.pages * PAGE)?.checked_next_multiple_of(align))
                 .max();
             let next_r = self.reserved.iter()
                 .filter(|&&(r, n)| overlaps(candidate, aligned_len, r, n))
-                .map(|&(r, n)| (r + n).next_multiple_of(PAGE))
+                .filter_map(|&(r, n)| r.checked_add(n)?.checked_next_multiple_of(align))
                 .max();
-            let jump = next_m.into_iter().chain(next_r).max().unwrap_or(candidate + PAGE);
-            candidate = jump.max(candidate + PAGE);
+            let jump = [next_m, next_l, next_r].into_iter().flatten().max();
+            candidate = match jump {
+                Some(j) if j > candidate => j,
+                _ => candidate.checked_add(align)?,
+            };
         }
         None
+    }
+
+    /// Finds an unmapped/unreserved page-aligned range of `bytes` starting at or above `hint`.
+    pub fn find_free_va(&self, hint: u64, bytes: u64) -> Option<u64> {
+        self.find_free_va_aligned(hint, bytes, PAGE)
     }
 
     /// Lets user code in the cell reach `pages` pages of the host program at `host`

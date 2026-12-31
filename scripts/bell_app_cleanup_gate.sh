@@ -16,6 +16,7 @@ parts=[region('const BELL_QUEUE_CAPACITY:', '// ── Read-Cap Allowlist'),
 a=s.index('unsafe fn retire_app_resources(');brace=s.index('{',a);depth=1;i=brace+1
 while depth:
     depth+=(s[i]=='{')-(s[i]=='}');i+=1
+parts.insert(0,'mod gate_state { pub fn publish_generation(_: u64) {} }')
 parts.append(s[a:i]);out.write_text('\n'.join(parts))
 PY
 BELL_CLEANUP_SOURCE="$TEST_DIR/production.rs" rustc --edition=2021 --test "$ROOT_DIR/tests/bell_app_cleanup.rs" -o "$TEST_DIR/tests"

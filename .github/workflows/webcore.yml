@@ -1,0 +1,203 @@
+name: WebCore for SexOS
+
+# WebKit port, stage 2 (ports/webkit/README.md): WebKit's page engine built as static
+# libraries for SexOS from WebKit's own sources. Not part of the merge gate. A long run:
+# the full log and the list of distinct errors are kept as artifacts.
+on:
+  push:
+    branches-ignore: [master]
+    paths:
+    - 'ports/webkit/**'
+    - 'ports/jsc/sexos.py'
+    - 'scripts/sysroot_packages/**'
+    - 'scripts/webshot_gate.py'
+    - 'scripts/prism_gate.py'
+    - 'scripts/big_program.py'
+    - 'scripts/build_prism.sh'
+    - 'scripts/key_bytes_fix.py'
+    - 'scripts/ci/publish_programs.sh'
+    - 'apps/prism/**'
+    - '.github/workflows/webcore.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: webcore-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  webcore:
+    name: WebCore builds for SexOS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+    - uses: actions/checkout@v4
+    - name: Tools
+      run: |
+        bash scripts/ci/apt_install.sh \
+          clang-20 lld-20 llvm-20 clang lld llvm musl-dev cmake ninja-build meson pkgconf ruby perl gperf tcl
+        rustup show
+    - name: Rust std sources cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: sysroot
+    - name: libc++ cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          target/libcxx/lib
+          target/libcxx/bin
+          target/libcxx/include
+          target/libcxx/include-c
+        key: libcxx-${{ hashFiles('scripts/build_libcxx.sh', 'scripts/sexos_clang.sh') }}
+    - name: Sysroot packages cache
+      uses: actions/cache@v4
+      with:
+        path: target/sysroot-packages
+        key: sysroot-packages-${{ hashFiles('scripts/sysroot_packages/**', 'scripts/build_libcxx.sh', 'scripts/sexos_clang.sh') }}
+    - name: Build the sysroot (with ICU and the WebCore libraries)
+      run: SEXOS_SYSROOT_PACKAGES="icu webcore" bash scripts/build_sysroot.sh
+    - name: Build WebCore
+      run: |
+        set -o pipefail
+        WEBCORE_KEEP_GOING=1 bash ports/webkit/build_webcore.sh "$RUNNER_TEMP/webkit" 2>&1 | tee "$RUNNER_TEMP/webcore-build.log" | tail -n 400
+    - name: FFmpeg for programs (what the system's CI built; Prism's video and sound)
+      # Built by the next step when the cache has none.
+      id: ffmpeg
+      uses: actions/cache@v4
+      with:
+        path: |
+          target/ffmpeg/lib
+          target/ffmpeg/include
+          target/ffmpeg/include-c
+          target/ffmpeg/sexos-recording-v1
+          target/ffmpeg/sexos-audio-export-v1
+          target/ffmpeg/sexos-vp8-v1
+          target/ffmpeg/share/licenses
+          target/ffmpeg/source-pin
+          target/ffmpeg/sexos-build-scripts
+        key: ffmpeg-false-${{ hashFiles('scripts/build_ffmpeg.sh', 'scripts/build_dav1d.sh', 'scripts/build_shine.sh', 'scripts/build_libvpx.sh', 'scripts/build_libaom.sh', 'scripts/build_x264.sh') }}
+    - name: Build FFmpeg when the cache had none
+      if: steps.ffmpeg.outputs.cache-hit != 'true'
+      # Without it Prism still builds and tells pages no stream can play.
+      continue-on-error: true
+      run: |
+        bash scripts/ci/apt_install.sh nasm yasm
+        FFMPEG_RECORDING=0 bash scripts/build_ffmpeg.sh
+        cat scripts/build_ffmpeg.sh scripts/build_dav1d.sh scripts/build_shine.sh scripts/build_libvpx.sh scripts/build_libaom.sh scripts/build_x264.sh | sha256sum | cut -d' ' -f1 > target/ffmpeg/sexos-build-scripts
+    - name: Build Prism (the Rust window around the engine)
+      run: |
+        if [ -f target/ffmpeg/lib/libavcodec.a ]; then echo "[prism.build] with FFmpeg"; export SEXOS_FFMPEG_PROFILE=0; else echo "[prism.build] no FFmpeg restored: media is refused in this build"; fi
+        SEXOS_WEBKIT_BUILD="$RUNNER_TEMP/webkit/build" bash scripts/build_prism.sh
+        cp apps/prism/target/x86_64-sex-std/release/prism "$RUNNER_TEMP/webkit/build/bin/prism"
+    - name: Distinct errors
+      if: always()
+      run: |
+        log="$RUNNER_TEMP/webcore-build.log"
+        [ -f "$log" ] || exit 0
+        grep -E 'error:|undefined symbol|CMake Error' "$log" | sed -E 's#^.*/(Source|WebKit|DerivedSources)/#\1/#; s#:[0-9]+:[0-9]+:#:#' | sort | uniq -c | sort -rn > "$RUNNER_TEMP/webcore-errors.txt" || true
+        grep -E "error:" "$log" | sed -E 's#^.*error: ##' | sort | uniq -c | sort -rn > "$RUNNER_TEMP/webcore-error-kinds.txt" || true
+        echo "[webcore.steps] $(grep -oE '^\[[0-9]+/[0-9]+\]' "$log" | tail -n 1) reached, $(grep -c '^FAILED:' "$log") failed"
+        echo "[webcore.error-kinds] $(wc -l < "$RUNNER_TEMP/webcore-error-kinds.txt") distinct"; head -n 200 "$RUNNER_TEMP/webcore-error-kinds.txt"
+        echo "[webcore.errors] $(wc -l < "$RUNNER_TEMP/webcore-errors.txt") distinct"; head -n 100 "$RUNNER_TEMP/webcore-errors.txt"
+        { echo "### WebCore build: kinds of error"; echo '```'; head -n 80 "$RUNNER_TEMP/webcore-error-kinds.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: webcore-build
+        retention-days: 7
+        path: |
+          ${{ runner.temp }}/webcore-build.log
+          ${{ runner.temp }}/webcore-errors.txt
+          ${{ runner.temp }}/webcore-error-kinds.txt
+          ${{ runner.temp }}/webkit/build/bin/webshot
+          ${{ runner.temp }}/webkit/build/bin/prism
+        if-no-files-found: ignore
+
+  run:
+    # webshot (parse, script, layout, paint with WebCore) on SexOS under QEMU. It is one
+    # static program, so the image is found the way the jsc run finds it.
+    name: webshot and Prism run on SexOS (QEMU)
+    runs-on: ubuntu-26.04
+    needs: webcore
+    if: ${{ !cancelled() }}
+    timeout-minutes: 150
+    permissions:
+      contents: write   # the programs that ran are kept on a vendor/ branch (see the last step)
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 40
+    - uses: ./.github/actions/setup
+      with:
+        media: "false"
+        target-cache: none
+        limine: "false"
+    - uses: actions/download-artifact@v4
+      with:
+        name: webcore-build
+        path: ${{ runner.temp }}/webcore-build
+    - name: The packed image of this system, else master's newest
+      # A branch that changes the system (kernel, libc calls) needs its own image: the
+      # pull request's CI run packs one per commit. Any commit back to the last one that
+      # changed something outside the jsc port and the C library (both are inside the one
+      # static jsc program, not in the image) has the same system, so its image serves.
+      run: |
+        got() { [ -f "$RUNNER_TEMP/sexos-image/image.tar.zst" ]; }
+        same=()
+        for c in $(git rev-list --first-parent -n 30 HEAD); do
+          if [ -n "$(git diff --name-only "$c" HEAD -- . ':!ports/jsc' ':!scripts/jsc_gate.py' ':!scripts/webshot_gate.py' ':!.github/workflows/jsc.yml' ':!docs' ':!crates/sex-libc' ':!crates/sex-std' ':!apps/cxxhello' ':!ports/webkit' ':!.github/workflows/webcore.yml' ':!apps/prism' ':!scripts/prism_gate.py' ':!scripts/big_program.py' ':!scripts/program_std_gate.py' ':!scripts/build_prism.sh' ':!scripts/ci/publish_programs.sh' ':!scripts/key_bytes_fix.py')" ]; then break; fi
+          same+=("$c")
+        done
+        echo "[webshot.run] commits with this system: ${same[*]}"
+        for try in $(seq 1 100); do
+          for c in "${same[@]}"; do
+            for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$c" --limit 5 --json databaseId --jq '.[].databaseId'); do
+              if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
+                echo "[webshot.run] image of this system (commit $c), from CI run $id"; break 2
+              fi
+            done
+          done
+          got && break
+          busy=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --limit 5 --json status --jq '[.[] | select(.status != "completed")] | length')
+          [ "$busy" = "0" ] && break
+          sleep 60
+        done
+        if ! got; then
+          for id in $(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch master --limit 30 --json databaseId --jq '.[].databaseId'); do
+            if gh run download "$id" --repo "$GITHUB_REPOSITORY" -n sexos-image -D "$RUNNER_TEMP/sexos-image" 2>/dev/null; then
+              echo "[webshot.run] NOT this commit's system: image of master, from CI run $id"; break
+            fi
+          done
+        fi
+        got || { echo "no sexos-image artifact found for this commit or on master's recent CI runs (they are kept 2 days)"; exit 1; }
+        tar -I zstd -xf "$RUNNER_TEMP/sexos-image/image.tar.zst"
+        rm -rf "$RUNNER_TEMP/sexos-image"
+    - name: webshot runs
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-webshot.img"
+        python3 scripts/webshot_gate.py --iso sexos-v1.0.0.iso --webshot "$(find "$RUNNER_TEMP/webcore-build" -name webshot -type f | head -1)" \
+          --source-disk "$RUNNER_TEMP/blank-webshot.img" --out "$RUNNER_TEMP/webshot-run"
+    - name: Prism shows a page and takes keys
+      if: ${{ !cancelled() }}
+      run: |
+        truncate -s 1G "$RUNNER_TEMP/blank-prism.img"
+        python3 scripts/prism_gate.py --iso sexos-v1.0.0.iso --prism "$(find "$RUNNER_TEMP/webcore-build" -name prism -type f | head -1)" \
+          --source-disk "$RUNNER_TEMP/blank-prism.img" --out "$RUNNER_TEMP/prism-run"
+    - name: Keep the programs that ran on vendor/webkit-programs-<commit>
+      # The x17 is fed from git: it cannot fetch CI artifacts.
+      run: bash scripts/ci/publish_programs.sh webkit "$(find "$RUNNER_TEMP/webcore-build" -name webshot -type f | head -1)" "$(find "$RUNNER_TEMP/webcore-build" -name prism -type f | head -1)"
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: webshot-run
+        path: |
+          ${{ runner.temp }}/webshot-run/*.log
+          ${{ runner.temp }}/prism-run/*.log
+          ${{ runner.temp }}/prism-run/*.png
+        if-no-files-found: ignore

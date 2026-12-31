@@ -262,7 +262,8 @@ pub(crate) fn scan(input: &mut dyn Input) -> Result<Vec<Entry>> {
         // Catch Windows backslash traversal, UNC paths, and mixed separators.
         let (p, safe) = crate::path::normalize(&e.raw_path.replace('\\', "/"));
         e.path = p;
-        e.safe = safe;
+        // A non-directory member whose path normalizes to nothing (".", "", ".\\") has no place to go.
+        e.safe = safe && (kind == EntryKind::Dir || !e.path.is_empty());
         e.mtime = mtime;
         e.mode = mode;
         e.compressed_size = None;

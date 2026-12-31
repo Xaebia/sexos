@@ -22,15 +22,13 @@
 //!      fill when `ReducedMotion` or `LowPower` is active (and also skips drop
 //!      shadow blur in `LowPower` mode to maximize battery life).
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::damage_regions::DamageRect;
 use crate::liquid_glass::{
-    apply_liquid_glass_panel, blend_rgb_over, deterministic_grain_delta, dual_kawase_downsample,
-    dual_kawase_upsample, render_sdf_drop_shadow, sdf_rounded_rect_q8, shadow_alpha_from_sdf_q8,
-    DropShadowConfig, GlassPanelRect, LiquidGlassConfig, MAX_KAWASE_PASSES, MIN_KAWASE_PASSES,
-    SDF_Q8_HALF, SDF_Q8_ONE,
+    apply_liquid_glass_panel_clipped_with_scratch, blend_rgb_over, render_sdf_drop_shadow_clipped,
+    rounded_rect_corner_px, sdf_rounded_rect_q8, DropShadowConfig, GlassPanelRect,
+    LiquidGlassConfig, LiquidGlassScratch, SDF_Q8_HALF, SDF_Q8_ONE,
 };
 use crate::wallpaper_accent::{
     derive_wcag_accent_theme, theme_from_wallpaper, AccentTheme, PixelFormat, ThemeMode,
@@ -340,13 +338,15 @@ impl GlassPassStats {
 /// Live SexDisplay Liquid-Glass & Dynamic Accent Compositor Pass.
 ///
 /// Holds the wallpaper hash-keyed WCAG-AA [`WallpaperThemeCache`], active
-/// [`GlassQualityMode`], and reusable z-order index scratch buffer to avoid
-/// per-frame allocations on the hot path.
+/// [`GlassQualityMode`], reusable z-order index scratch buffer, and reusable
+/// Dual-Kawase ping-pong scratch buffers to eliminate per-frame/per-panel
+/// heap allocations on the hot path.
 #[derive(Clone, Debug)]
 pub struct GlassCompositorPass {
     theme_cache: WallpaperThemeCache,
     quality_mode: GlassQualityMode,
     order_scratch: Vec<usize>,
+    glass_scratch: LiquidGlassScratch,
     last_stats: GlassPassStats,
 }
 
@@ -360,6 +360,7 @@ impl GlassCompositorPass {
             theme_cache,
             quality_mode: GlassQualityMode::Full,
             order_scratch: Vec::new(),
+            glass_scratch: LiquidGlassScratch::new(),
             last_stats,
         }
     }
@@ -514,7 +515,8 @@ impl GlassCompositorPass {
                 if !skip_shadows {
                     if let Some(ref shadow_cfg) = win.shadow {
                         let spx = render_sdf_drop_shadow_clipped(
-                            fb, fb_w, fb_h, fb_stride, win.rect, shadow_cfg, clip,
+                            fb, fb_w, fb_h, fb_stride, win.rect, shadow_cfg, clip.x0, clip.y0,
+                            clip.x1, clip.y1,
                         );
                         win_shadow_px = win_shadow_px.saturating_add(spx as u64);
                     }
@@ -525,8 +527,18 @@ impl GlassCompositorPass {
                         fb, fb_w, fb_h, fb_stride, win.rect, &glass_cfg, clip,
                     )
                 } else {
-                    render_liquid_glass_panel_clipped(
-                        fb, fb_w, fb_h, fb_stride, win.rect, &glass_cfg, clip,
+                    apply_liquid_glass_panel_clipped_with_scratch(
+                        fb,
+                        fb_w,
+                        fb_h,
+                        fb_stride,
+                        win.rect,
+                        &glass_cfg,
+                        clip.x0,
+                        clip.y0,
+                        clip.x1,
+                        clip.y1,
+                        &mut self.glass_scratch,
                     )
                 };
                 win_glass_px = win_glass_px.saturating_add(gpx as u64);
@@ -587,249 +599,89 @@ fn clip_damage_to_fb(dmg: DamageRect, fb_w: usize, fb_h: usize) -> Option<Clippe
     })
 }
 
-/// Pure-integer channel clamp for grain application.
+/// Shades a full-coverage (`cov == 255`) fast-tint horizontal span with zero SDF calls.
 #[inline]
-const fn clamp_u8(v: i32) -> u32 {
-    if v < 0 {
-        0
-    } else if v > 255 {
-        255
+fn shade_fast_tint_full_cov_span(
+    fb_row: &mut [u32],
+    x0: usize,
+    x1: usize,
+    tint_rgb: u32,
+    tint_alpha: u8,
+    is_rim: bool,
+    rim_alpha: u8,
+) -> usize {
+    if x0 >= x1 {
+        return 0;
+    }
+    let dst = &mut fb_row[x0..x1];
+    if !is_rim {
+        if tint_alpha == 0 {
+            for px in dst.iter_mut() {
+                *px |= 0xFF00_0000;
+            }
+        } else if tint_alpha == 255 {
+            dst.fill(0xFF00_0000 | tint_rgb);
+        } else {
+            for px in dst.iter_mut() {
+                *px = blend_rgb_over(*px | 0xFF00_0000, tint_rgb, tint_alpha);
+            }
+        }
     } else {
-        v as u32
+        for px in dst.iter_mut() {
+            let out = blend_rgb_over(*px | 0xFF00_0000, tint_rgb, tint_alpha);
+            *px = blend_rgb_over(out, 0x00FF_FFFF, rim_alpha);
+        }
     }
+    x1 - x0
 }
 
+/// Shades a corner-box fast-tint horizontal span using exact Q8.8 rounded-rect SDF.
 #[inline]
-const fn apply_grain_argb(argb: u32, delta: i32) -> u32 {
-    if delta == 0 {
-        return argb;
-    }
-    let a = argb & 0xFF00_0000;
-    let r = clamp_u8(((argb >> 16) & 0xFF) as i32 + delta);
-    let g = clamp_u8(((argb >> 8) & 0xFF) as i32 + delta);
-    let b = clamp_u8((argb & 0xFF) as i32 + delta);
-    a | (r << 16) | (g << 8) | b
-}
-
-/// Renders a Q8.8 SDF rounded-rectangle drop shadow strictly clipped to `clip`.
-fn render_sdf_drop_shadow_clipped(
-    fb: &mut [u32],
-    fb_w: usize,
-    fb_h: usize,
-    fb_stride: usize,
-    rect: GlassPanelRect,
-    shadow: &DropShadowConfig,
-    clip: ClippedBounds,
-) -> usize {
-    if rect.is_empty() || shadow.max_alpha == 0 {
-        return 0;
-    }
-
-    let shifted = GlassPanelRect::new(
-        rect.x.saturating_add(shadow.offset_x),
-        rect.y.saturating_add(shadow.offset_y),
-        rect.width,
-        rect.height,
-    );
-    let pad = (shadow.spread_px.max(0) as i64) + (shadow.blur_radius as i64) + 2;
-    let bx0 = ((shifted.x as i64) - pad).max(0);
-    let by0 = ((shifted.y as i64) - pad).max(0);
-    let bx1 = ((shifted.x as i64) + (shifted.width as i64) + pad).min(fb_w as i64);
-    let by1 = ((shifted.y as i64) + (shifted.height as i64) + pad).min(fb_h as i64);
-    if bx1 <= bx0 || by1 <= by0 {
-        return 0;
-    }
-
-    // Fast path: if the damage rect completely covers the shadow bounding box,
-    // delegate directly to `liquid_glass::render_sdf_drop_shadow`.
-    if clip.x0 <= bx0 as usize
-        && clip.y0 <= by0 as usize
-        && clip.x1 >= bx1 as usize
-        && clip.y1 >= by1 as usize
-    {
-        return render_sdf_drop_shadow(fb, fb_w, fb_h, fb_stride, rect, shadow);
-    }
-
-    let cx0 = (bx0 as usize).max(clip.x0);
-    let cy0 = (by0 as usize).max(clip.y0);
-    let cx1 = (bx1 as usize).min(clip.x1);
-    let cy1 = (by1 as usize).min(clip.y1);
-    if cx1 <= cx0 || cy1 <= cy0 {
-        return 0;
-    }
-
-    let spread_q8 = (shadow.spread_px as i64) * (SDF_Q8_ONE as i64);
-    let mut shaded = 0usize;
-
-    for fy in cy0..cy1 {
-        let fb_row = fy * fb_stride;
-        for fx in cx0..cx1 {
-            if shadow.clip_interior {
-                let inner_d = sdf_rounded_rect_q8(fx as i32, fy as i32, rect, shadow.corner_radius);
-                if inner_d < 0 {
-                    continue;
-                }
-            }
-            let raw_d = sdf_rounded_rect_q8(fx as i32, fy as i32, shifted, shadow.corner_radius);
-            let adj_d = ((raw_d as i64) - spread_q8).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-            let alpha = shadow_alpha_from_sdf_q8(adj_d, shadow.blur_radius, shadow.max_alpha);
-            if alpha == 0 {
-                continue;
-            }
-            let idx = fb_row + fx;
-            fb[idx] = blend_rgb_over(fb[idx], shadow.color_rgb, alpha);
-            shaded += 1;
-        }
-    }
-
-    shaded
-}
-
-/// Renders a Dual-Kawase liquid-glass panel strictly clipped to `clip`.
-///
-/// When `clip` covers the entire panel, delegates directly to
-/// [`apply_liquid_glass_panel`]. When partially clipped, runs the Dual-Kawase
-/// pyramid only over the clipped sub-region plus a clamped halo margin, and
-/// evaluates rounded-corner SDF against the full `panel` geometry.
-fn render_liquid_glass_panel_clipped(
-    fb: &mut [u32],
-    fb_w: usize,
-    fb_h: usize,
-    fb_stride: usize,
+#[allow(clippy::too_many_arguments)]
+fn shade_fast_tint_sdf_span(
+    fb_row: &mut [u32],
+    x0: usize,
+    x1: usize,
+    fy: usize,
     panel: GlassPanelRect,
-    config: &LiquidGlassConfig,
-    clip: ClippedBounds,
+    corner_radius: u32,
+    tint_rgb: u32,
+    tint_alpha: u8,
+    rim_alpha: u8,
 ) -> usize {
-    let (px0, py0, pw, ph) = match panel.clip_to(fb_w, fb_h) {
-        Some(r) => r,
-        None => return 0,
-    };
-    let px1 = px0 + pw;
-    let py1 = py0 + ph;
-
-    // Fast path: full panel lies inside the damage rect.
-    if clip.x0 <= px0 && clip.y0 <= py0 && clip.x1 >= px1 && clip.y1 >= py1 {
-        return apply_liquid_glass_panel(fb, fb_w, fb_h, fb_stride, panel, config);
-    }
-
-    let cx0 = px0.max(clip.x0);
-    let cy0 = py0.max(clip.y0);
-    let cx1 = px1.min(clip.x1);
-    let cy1 = py1.min(clip.y1);
-    if cx1 <= cx0 || cy1 <= cy0 {
-        return 0;
-    }
-    let cw = cx1 - cx0;
-    let ch = cy1 - cy0;
-
-    let passes = config.passes.clamp(MIN_KAWASE_PASSES, MAX_KAWASE_PASSES) as usize;
-    let offset = config.offset.clamp(1, 4) as usize;
-
-    // Clamped halo margin around the clipped damage sub-region.
-    let halo = ((1usize << passes) * offset).min(32);
-    let hx0 = cx0.saturating_sub(halo);
-    let hy0 = cy0.saturating_sub(halo);
-    let hx1 = (cx1 + halo).min(fb_w);
-    let hy1 = (cy1 + halo).min(fb_h);
-    let hw = hx1 - hx0;
-    let hh = hy1 - hy0;
-
-    let mut dims: [(usize, usize); (MAX_KAWASE_PASSES as usize) + 1] = [(0, 0); 5];
-    dims[0] = (hw, hh);
-    for lvl in 1..=passes {
-        let (prev_w, prev_h) = dims[lvl - 1];
-        dims[lvl] = (prev_w.div_ceil(2).max(1), prev_h.div_ceil(2).max(1));
-    }
-
-    let mut cur: Vec<u32> = vec![0u32; hw * hh];
-    for row in 0..hh {
-        let src_start = (hy0 + row) * fb_stride + hx0;
-        let dst_start = row * hw;
-        cur[dst_start..dst_start + hw].copy_from_slice(&fb[src_start..src_start + hw]);
-    }
-
-    for lvl in 0..passes {
-        let (sw, sh) = dims[lvl];
-        let (dw, dh) = dims[lvl + 1];
-        let mut next = vec![0u32; dw * dh];
-        dual_kawase_downsample(&cur, sw, sh, &mut next, dw, dh, offset);
-        cur = next;
-    }
-
-    for lvl in (0..passes).rev() {
-        let (sw, sh) = dims[lvl + 1];
-        let (dw, dh) = dims[lvl];
-        let mut next = vec![0u32; dw * dh];
-        dual_kawase_upsample(&cur, sw, sh, &mut next, dw, dh, offset);
-        cur = next;
-    }
-
-    let tint_alpha = ((config.tint_argb >> 24) & 0xFF) as u8;
-    let tint_rgb = config.tint_argb & 0x00FF_FFFF;
-    let grain = config.dither_strength.min(12);
-    let rim_alpha = config.specular_rim_alpha;
-    let use_sdf = config.corner_radius > 0;
     let mut shaded = 0usize;
-
-    for row in 0..ch {
-        let fy = cy0 + row;
-        let by = fy - hy0;
-        let fb_row = fy * fb_stride;
-        let blur_row = by * hw;
-        for col in 0..cw {
-            let fx = cx0 + col;
-            let bx = fx - hx0;
-
-            let (cov, is_rim) = if use_sdf {
-                let d_q8 = sdf_rounded_rect_q8(fx as i32, fy as i32, panel, config.corner_radius);
-                if d_q8 >= SDF_Q8_HALF {
-                    continue;
-                }
-                let cov = if d_q8 <= -SDF_Q8_HALF {
-                    255u8
-                } else {
-                    (((SDF_Q8_HALF - d_q8) * 255 + 128) / SDF_Q8_ONE) as u8
-                };
-                let rim = rim_alpha > 0 && d_q8 > -SDF_Q8_ONE && d_q8 <= 0;
-                (cov, rim)
-            } else {
-                let rim = rim_alpha > 0 && fy as i32 == panel.y;
-                (255u8, rim)
-            };
-
-            if cov == 0 {
-                continue;
-            }
-
-            let blurred = cur[blur_row + bx];
-            let mut glass = blend_rgb_over(blurred | 0xFF00_0000, tint_rgb, tint_alpha);
-
-            if grain > 0 {
-                let delta =
-                    deterministic_grain_delta(fx as u32, fy as u32, config.dither_seed, grain);
-                glass = apply_grain_argb(glass, delta);
-            }
-
-            if is_rim {
-                glass = blend_rgb_over(glass, 0x00FF_FFFF, rim_alpha);
-            }
-
-            let dst_idx = fb_row + fx;
-            if cov == 255 {
-                fb[dst_idx] = glass;
-            } else {
-                fb[dst_idx] = blend_rgb_over(fb[dst_idx], glass & 0x00FF_FFFF, cov);
-            }
-            shaded += 1;
+    for fx in x0..x1 {
+        let d_q8 = sdf_rounded_rect_q8(fx as i32, fy as i32, panel, corner_radius);
+        if d_q8 >= SDF_Q8_HALF {
+            continue;
         }
+        let cov = if d_q8 <= -SDF_Q8_HALF {
+            255u8
+        } else {
+            (((SDF_Q8_HALF - d_q8) * 255 + 128) >> 8) as u8
+        };
+        if cov == 0 {
+            continue;
+        }
+        let is_rim = rim_alpha > 0 && d_q8 > -SDF_Q8_ONE && d_q8 <= 0;
+        let bg = fb_row[fx];
+        let mut out = blend_rgb_over(bg | 0xFF00_0000, tint_rgb, tint_alpha);
+        if is_rim {
+            out = blend_rgb_over(out, 0x00FF_FFFF, rim_alpha);
+        }
+        if cov == 255 {
+            fb_row[fx] = out;
+        } else {
+            fb_row[fx] = blend_rgb_over(bg, out & 0x00FF_FFFF, cov);
+        }
+        shaded += 1;
     }
-
     shaded
 }
 
 /// ReducedMotion / LowPower fast-tint fallback: zero heap allocation, skips
 /// Dual-Kawase blur pyramid, and blends a crisp translucent tint fill clipped
-/// to `clip` with exact Q8.8 SDF rounded corners and optional specular rim.
+/// to `clip` with exact corner-only Q8.8 SDF rounded corners and optional specular rim.
 fn render_fast_tint_panel_clipped(
     fb: &mut [u32],
     fb_w: usize,
@@ -863,42 +715,100 @@ fn render_fast_tint_panel_clipped(
     let use_sdf = config.corner_radius > 0;
     let mut shaded = 0usize;
 
+    if !use_sdf {
+        for fy in cy0..cy1 {
+            let fb_row = &mut fb[fy * fb_stride..(fy + 1) * fb_stride];
+            let is_rim = rim_alpha > 0 && fy as i32 == panel.y;
+            shaded += shade_fast_tint_full_cov_span(
+                fb_row, cx0, cx1, tint_rgb, tint_alpha, is_rim, rim_alpha,
+            );
+        }
+        return shaded;
+    }
+
+    let corner_px = rounded_rect_corner_px(panel, config.corner_radius);
+    let panel_x0 = panel.x as i64;
+    let panel_y0 = panel.y as i64;
+    let panel_x1 = panel_x0 + panel.width as i64;
+    let panel_y1 = panel_y0 + panel.height as i64;
+    let top_corner_end = panel_y0 + corner_px;
+    let bot_corner_start = panel_y1 - corner_px;
+    let left_corner_end = (panel_x0 + corner_px).clamp(cx0 as i64, cx1 as i64) as usize;
+    let right_corner_start =
+        (panel_x1 - corner_px).clamp(left_corner_end as i64, cx1 as i64) as usize;
+
     for fy in cy0..cy1 {
-        let fb_row = fy * fb_stride;
-        for fx in cx0..cx1 {
-            let (cov, is_rim) = if use_sdf {
-                let d_q8 = sdf_rounded_rect_q8(fx as i32, fy as i32, panel, config.corner_radius);
-                if d_q8 >= SDF_Q8_HALF {
-                    continue;
-                }
-                let cov = if d_q8 <= -SDF_Q8_HALF {
-                    255u8
-                } else {
-                    (((SDF_Q8_HALF - d_q8) * 255 + 128) / SDF_Q8_ONE) as u8
-                };
-                let rim = rim_alpha > 0 && d_q8 > -SDF_Q8_ONE && d_q8 <= 0;
-                (cov, rim)
-            } else {
-                let rim = rim_alpha > 0 && fy as i32 == panel.y;
-                (255u8, rim)
-            };
+        let fb_row = &mut fb[fy * fb_stride..(fy + 1) * fb_stride];
+        let fy64 = fy as i64;
+        let on_horiz_edge = fy64 == panel_y0 || fy64 == panel_y1 - 1;
 
-            if cov == 0 {
-                continue;
+        if fy64 < top_corner_end || fy64 >= bot_corner_start {
+            if cx0 < left_corner_end {
+                shaded += shade_fast_tint_sdf_span(
+                    fb_row,
+                    cx0,
+                    left_corner_end,
+                    fy,
+                    panel,
+                    config.corner_radius,
+                    tint_rgb,
+                    tint_alpha,
+                    rim_alpha,
+                );
             }
-
-            let idx = fb_row + fx;
-            let bg = fb[idx];
-            let mut out = blend_rgb_over(bg | 0xFF00_0000, tint_rgb, tint_alpha);
-            if is_rim {
-                out = blend_rgb_over(out, 0x00FF_FFFF, rim_alpha);
+            if left_corner_end < right_corner_start {
+                shaded += shade_fast_tint_full_cov_span(
+                    fb_row,
+                    left_corner_end,
+                    right_corner_start,
+                    tint_rgb,
+                    tint_alpha,
+                    rim_alpha > 0 && on_horiz_edge,
+                    rim_alpha,
+                );
             }
-            if cov == 255 {
-                fb[idx] = out;
-            } else {
-                fb[idx] = blend_rgb_over(bg, out & 0x00FF_FFFF, cov);
+            if right_corner_start < cx1 {
+                shaded += shade_fast_tint_sdf_span(
+                    fb_row,
+                    right_corner_start,
+                    cx1,
+                    fy,
+                    panel,
+                    config.corner_radius,
+                    tint_rgb,
+                    tint_alpha,
+                    rim_alpha,
+                );
             }
-            shaded += 1;
+        } else if rim_alpha == 0 {
+            shaded += shade_fast_tint_full_cov_span(
+                fb_row, cx0, cx1, tint_rgb, tint_alpha, false, 0,
+            );
+        } else if on_horiz_edge {
+            shaded += shade_fast_tint_full_cov_span(
+                fb_row, cx0, cx1, tint_rgb, tint_alpha, true, rim_alpha,
+            );
+        } else {
+            let mut span_x0 = cx0;
+            let mut span_x1 = cx1;
+            if span_x0 < span_x1 && (span_x0 as i64) == panel_x0 {
+                let out = blend_rgb_over(fb_row[span_x0] | 0xFF00_0000, tint_rgb, tint_alpha);
+                fb_row[span_x0] = blend_rgb_over(out, 0x00FF_FFFF, rim_alpha);
+                shaded += 1;
+                span_x0 += 1;
+            }
+            if span_x0 < span_x1 && ((span_x1 - 1) as i64) == panel_x1 - 1 {
+                let rx = span_x1 - 1;
+                let out = blend_rgb_over(fb_row[rx] | 0xFF00_0000, tint_rgb, tint_alpha);
+                fb_row[rx] = blend_rgb_over(out, 0x00FF_FFFF, rim_alpha);
+                shaded += 1;
+                span_x1 -= 1;
+            }
+            if span_x0 < span_x1 {
+                shaded += shade_fast_tint_full_cov_span(
+                    fb_row, span_x0, span_x1, tint_rgb, tint_alpha, false, rim_alpha,
+                );
+            }
         }
     }
 

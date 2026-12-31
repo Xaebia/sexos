@@ -33,3 +33,5 @@ pub mod pmc;
 pub mod pmf;
 pub mod sim;
 pub mod smn;
+pub mod soma_dvfs;
+pub mod strix_halo;

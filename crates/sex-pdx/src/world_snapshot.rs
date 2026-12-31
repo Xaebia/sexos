@@ -36,6 +36,7 @@ pub fn is_error(status: u64) -> bool {
 
 /// Syscall 112: rdi = op, rsi = tag (only RESTORE uses it). Returns the status, or
 /// for a restored SNAPSHOT call the tag written by RESTORE.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub unsafe fn sys_world(op: u64, tag: u64) -> u64 {
     let ret: u64;

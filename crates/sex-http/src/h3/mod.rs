@@ -74,6 +74,16 @@ pub fn parse_alt_svc(value: &[u8]) -> Option<AltSvcHint> {
     None
 }
 
+/// Maximum buffered bytes per bidirectional HTTP/3 request stream before DoS rejection.
+/// Accommodates a maximum-sized HTTP/3 frame payload plus varint frame header overhead.
+pub const MAX_STREAM_RX_BUF: usize = frame::MAX_H3_FRAME_PAYLOAD + 64;
+
+/// Maximum buffered bytes per unidirectional HTTP/3 stream (control/QPACK/unknown).
+pub const MAX_CONTROL_RX_BUF: usize = 64 * 1024;
+
+/// Maximum distinct peer unidirectional streams tracked concurrently by `H3Client`.
+pub const MAX_UNI_STREAMS: usize = 64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum H3Error {
     Frame(FrameError),
@@ -83,6 +93,8 @@ pub enum H3Error {
     UnexpectedFrame,
     DuplicateControlStream,
     InvalidStream,
+    BufferLimitExceeded,
+    StreamLimitExceeded,
 }
 
 impl From<FrameError> for H3Error {
@@ -112,14 +124,85 @@ enum UniStreamKind {
     Ignored,
 }
 
+struct RxBuf {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+impl RxBuf {
+    const fn new() -> Self {
+        Self { data: Vec::new(), pos: 0 }
+    }
+
+    #[inline]
+    fn unread(&self) -> &[u8] {
+        &self.data[self.pos..]
+    }
+
+    #[inline]
+    fn unread_len(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+
+    fn push_bounded(&mut self, bytes: &[u8], max_unread: usize) -> Result<(), H3Error> {
+        let needed = self
+            .unread_len()
+            .checked_add(bytes.len())
+            .ok_or(H3Error::BufferLimitExceeded)?;
+        if needed > max_unread {
+            return Err(H3Error::BufferLimitExceeded);
+        }
+        if self.pos > 0
+            && (self.pos == self.data.len()
+                || self.data.len().saturating_add(bytes.len()) > max_unread)
+        {
+            self.compact_now();
+        }
+        self.data.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.pos = self.pos.saturating_add(n).min(self.data.len());
+        if self.pos == self.data.len() {
+            self.data.clear();
+            self.pos = 0;
+        } else if self.pos >= 4096 && self.pos >= self.data.len() / 2 {
+            self.compact_now();
+        }
+    }
+
+    #[inline]
+    fn compact_now(&mut self) {
+        if self.pos > 0 {
+            let rem = self.data.len() - self.pos;
+            self.data.copy_within(self.pos.., 0);
+            self.data.truncate(rem);
+            self.pos = 0;
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.data.clear();
+        self.pos = 0;
+    }
+}
+
 struct UniStreamState {
     kind: UniStreamKind,
-    buf: Vec<u8>,
+    buf: RxBuf,
 }
 
 struct RequestStreamState {
     got_headers: bool,
-    buf: Vec<u8>,
+    buf: RxBuf,
 }
 
 /// Sans-I/O HTTP/3 client state machine (RFC 9114).
@@ -236,7 +319,7 @@ impl H3Client {
                 H3Frame::Data(b.to_vec()).encode(&mut stream_bytes)?;
             }
         }
-        self.requests.insert(stream_id, RequestStreamState { got_headers: false, buf: Vec::new() });
+        self.requests.insert(stream_id, RequestStreamState { got_headers: false, buf: RxBuf::new() });
         self.outbound.push_back(QuicFrame::Stream {
             stream_id,
             offset: 0,
@@ -280,131 +363,175 @@ impl H3Client {
     }
 
     fn receive_uni(&mut self, stream_id: u64, data: &[u8]) -> Result<(), H3Error> {
+        if !self.uni_streams.contains_key(&stream_id) && self.uni_streams.len() >= MAX_UNI_STREAMS {
+            return Err(H3Error::StreamLimitExceeded);
+        }
         let state = self.uni_streams.entry(stream_id).or_insert(UniStreamState {
             kind: UniStreamKind::Unknown,
-            buf: Vec::new(),
+            buf: RxBuf::new(),
         });
-        state.buf.extend_from_slice(data);
-        if state.kind == UniStreamKind::Unknown {
-            match varint::decode(&state.buf) {
-                Ok((stype, used)) => {
-                    state.buf.drain(..used);
-                    state.kind = match stype {
-                        STREAM_CONTROL => {
-                            if self.peer_control_stream.is_some() {
-                                return Err(H3Error::DuplicateControlStream);
-                            }
-                            self.peer_control_stream = Some(stream_id);
-                            UniStreamKind::Control
-                        }
-                        frame::STREAM_PUSH => UniStreamKind::Push,
-                        STREAM_QPACK_ENCODER => UniStreamKind::QpackEncoder,
-                        STREAM_QPACK_DECODER => UniStreamKind::QpackDecoder,
-                        _ => UniStreamKind::Ignored,
-                    };
-                }
-                Err(varint::VarintError::Incomplete) => return Ok(()),
-                Err(e) => return Err(H3Error::Frame(FrameError::from(e))),
-            }
-        }
-        if state.kind != UniStreamKind::Control {
+        if state.kind != UniStreamKind::Unknown && state.kind != UniStreamKind::Control {
             // Static-only QPACK and unknown/GREASE streams require no further framing here.
-            state.buf.clear();
             return Ok(());
         }
+        let mut remaining = data;
         loop {
-            let decoded = {
-                let st = self.uni_streams.get(&stream_id).unwrap();
-                if st.buf.is_empty() {
+            let avail = MAX_CONTROL_RX_BUF.saturating_sub(state.buf.unread_len());
+            if avail == 0 && !remaining.is_empty() {
+                return Err(H3Error::BufferLimitExceeded);
+            }
+            let take = remaining.len().min(avail);
+            if take > 0 {
+                state.buf.push_bounded(&remaining[..take], MAX_CONTROL_RX_BUF)?;
+                remaining = &remaining[take..];
+            }
+            let mut made_progress = false;
+            if state.kind == UniStreamKind::Unknown {
+                match varint::decode(state.buf.unread()) {
+                    Ok((stype, used)) => {
+                        made_progress = true;
+                        state.buf.consume(used);
+                        state.kind = match stype {
+                            STREAM_CONTROL => {
+                                if self.peer_control_stream.is_some() {
+                                    return Err(H3Error::DuplicateControlStream);
+                                }
+                                self.peer_control_stream = Some(stream_id);
+                                UniStreamKind::Control
+                            }
+                            frame::STREAM_PUSH => UniStreamKind::Push,
+                            STREAM_QPACK_ENCODER => UniStreamKind::QpackEncoder,
+                            STREAM_QPACK_DECODER => UniStreamKind::QpackDecoder,
+                            _ => UniStreamKind::Ignored,
+                        };
+                    }
+                    Err(varint::VarintError::Incomplete) => {
+                        if remaining.is_empty() {
+                            return Ok(());
+                        }
+                        return Err(H3Error::BufferLimitExceeded);
+                    }
+                    Err(e) => return Err(H3Error::Frame(FrameError::from(e))),
+                }
+            }
+            if state.kind != UniStreamKind::Control {
+                // Static-only QPACK and unknown/GREASE streams require no further framing here.
+                state.buf.clear();
+                return Ok(());
+            }
+            loop {
+                if state.buf.is_empty() {
                     break;
                 }
-                H3Frame::decode(&st.buf)
-            };
-            match decoded {
-                Ok((frame, used)) => {
-                    self.uni_streams.get_mut(&stream_id).unwrap().buf.drain(..used);
-                    match frame {
-                        H3Frame::Settings(pairs) => {
-                            if self.peer_settings.is_some() {
+                match H3Frame::decode(state.buf.unread()) {
+                    Ok((frame, used)) => {
+                        made_progress = true;
+                        state.buf.consume(used);
+                        match frame {
+                            H3Frame::Settings(pairs) => {
+                                if self.peer_settings.is_some() {
+                                    return Err(H3Error::UnexpectedFrame);
+                                }
+                                self.peer_settings = Some(pairs.clone());
+                                self.events.push_back(H3Event::Settings(pairs));
+                            }
+                            H3Frame::GoAway(id) => {
+                                if self.peer_settings.is_none() {
+                                    return Err(H3Error::MissingSettings);
+                                }
+                                self.going_away = Some(id);
+                                self.events.push_back(H3Event::GoAway { stream_id: id });
+                            }
+                            H3Frame::MaxPushId(_) | H3Frame::CancelPush(_) | H3Frame::Unknown { .. } => {
+                                if self.peer_settings.is_none() {
+                                    return Err(H3Error::MissingSettings);
+                                }
+                            }
+                            H3Frame::Data(_) | H3Frame::Headers(_) | H3Frame::PushPromise { .. } => {
                                 return Err(H3Error::UnexpectedFrame);
                             }
-                            self.peer_settings = Some(pairs.clone());
-                            self.events.push_back(H3Event::Settings(pairs));
-                        }
-                        H3Frame::GoAway(id) => {
-                            if self.peer_settings.is_none() {
-                                return Err(H3Error::MissingSettings);
-                            }
-                            self.going_away = Some(id);
-                            self.events.push_back(H3Event::GoAway { stream_id: id });
-                        }
-                        H3Frame::MaxPushId(_) | H3Frame::CancelPush(_) | H3Frame::Unknown { .. } => {
-                            if self.peer_settings.is_none() {
-                                return Err(H3Error::MissingSettings);
-                            }
-                        }
-                        H3Frame::Data(_) | H3Frame::Headers(_) | H3Frame::PushPromise { .. } => {
-                            return Err(H3Error::UnexpectedFrame);
                         }
                     }
+                    Err(FrameError::Incomplete) => break,
+                    Err(e) => return Err(H3Error::Frame(e)),
                 }
-                Err(FrameError::Incomplete) => break,
-                Err(e) => return Err(H3Error::Frame(e)),
+            }
+            if remaining.is_empty() {
+                break;
+            }
+            if !made_progress && state.buf.unread_len() >= MAX_CONTROL_RX_BUF {
+                return Err(H3Error::BufferLimitExceeded);
             }
         }
         Ok(())
     }
 
     fn receive_bidi(&mut self, stream_id: u64, data: &[u8], fin: bool) -> Result<(), H3Error> {
-        let Some(req) = self.requests.get_mut(&stream_id) else {
-            return Err(H3Error::InvalidStream);
-        };
-        req.buf.extend_from_slice(data);
+        let req = self.requests.get_mut(&stream_id).ok_or(H3Error::InvalidStream)?;
+        let mut remaining = data;
         loop {
-            let decoded = {
-                let r = self.requests.get(&stream_id).unwrap();
-                if r.buf.is_empty() {
+            let avail = MAX_STREAM_RX_BUF.saturating_sub(req.buf.unread_len());
+            if avail == 0 && !remaining.is_empty() {
+                return Err(H3Error::BufferLimitExceeded);
+            }
+            let take = remaining.len().min(avail);
+            if take > 0 {
+                req.buf.push_bounded(&remaining[..take], MAX_STREAM_RX_BUF)?;
+                remaining = &remaining[take..];
+            }
+            let mut decoded_any = false;
+            loop {
+                if req.buf.is_empty() {
                     break;
                 }
-                H3Frame::decode(&r.buf)
-            };
-            match decoded {
-                Ok((frame, used)) => {
-                    let r = self.requests.get_mut(&stream_id).unwrap();
-                    r.buf.drain(..used);
-                    match frame {
-                        H3Frame::Headers(block) => {
-                            let headers = qpack::decode_field_section(&block)?;
-                            let trailers = r.got_headers;
-                            let mut status = 0u16;
-                            if !trailers {
-                                r.got_headers = true;
-                                for (n, v) in &headers {
-                                    if n == b":status" {
-                                        if let Ok(s) = core::str::from_utf8(v) {
-                                            status = s.parse().unwrap_or(0);
+                match H3Frame::decode(req.buf.unread()) {
+                    Ok((frame, used)) => {
+                        decoded_any = true;
+                        req.buf.consume(used);
+                        match frame {
+                            H3Frame::Headers(block) => {
+                                let headers = qpack::decode_field_section(&block)?;
+                                let trailers = req.got_headers;
+                                let mut status = 0u16;
+                                if !trailers {
+                                    req.got_headers = true;
+                                    for (n, v) in &headers {
+                                        if n == b":status" {
+                                            if let Ok(s) = core::str::from_utf8(v) {
+                                                status = s.parse().unwrap_or(0);
+                                            }
                                         }
                                     }
                                 }
+                                self.events.push_back(H3Event::Headers { stream: stream_id, status, headers, trailers });
                             }
-                            self.events.push_back(H3Event::Headers { stream: stream_id, status, headers, trailers });
-                        }
-                        H3Frame::Data(bytes) => {
-                            if !r.got_headers {
-                                return Err(H3Error::UnexpectedFrame);
+                            H3Frame::Data(bytes) => {
+                                if !req.got_headers {
+                                    return Err(H3Error::UnexpectedFrame);
+                                }
+                                self.events.push_back(H3Event::Data { stream: stream_id, bytes });
                             }
-                            self.events.push_back(H3Event::Data { stream: stream_id, bytes });
+                            H3Frame::Unknown { .. } => {}
+                            _ => return Err(H3Error::UnexpectedFrame),
                         }
-                        H3Frame::Unknown { .. } => {}
-                        _ => return Err(H3Error::UnexpectedFrame),
                     }
+                    Err(FrameError::Incomplete) => break,
+                    Err(e) => return Err(H3Error::Frame(e)),
                 }
-                Err(FrameError::Incomplete) => break,
-                Err(e) => return Err(H3Error::Frame(e)),
+            }
+            if remaining.is_empty() {
+                break;
+            }
+            if !decoded_any && req.buf.unread_len() >= MAX_STREAM_RX_BUF {
+                return Err(H3Error::BufferLimitExceeded);
             }
         }
         if fin {
+            let has_trailing = !req.buf.is_empty();
             self.requests.remove(&stream_id);
+            if has_trailing {
+                return Err(H3Error::Frame(FrameError::Incomplete));
+            }
             self.events.push_back(H3Event::End { stream: stream_id });
         }
         Ok(())

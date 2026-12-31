@@ -28,16 +28,18 @@
 //! Once up, the link also tells the firmware to pass every multicast frame
 //! (MCAST_FILTER_CMD with pass_all, as `iwx_allow_mcast` does), so IPv6 neighbour
 //! discovery and mDNS arrive and not only broadcasts.
+use alloc::boxed::Box;
+use alloc::vec;
 use crate::bringup::Bringup;
 use crate::ccmp;
 use crate::cmdq::CommandQueue;
-use crate::context::{Dma, DmaRead};
+use crate::context::{Dma, DmaRead, TX_SLOTS};
 use crate::csr::{self, Registers};
 use crate::devices::Family;
 use crate::hcmd::{self as h, Packet};
 use crate::ieee80211 as w;
 use crate::init::Failure;
-use crate::join::Target;
+use crate::join::{MGMT_QUEUE, Target};
 use crate::scan::parse_mpdu;
 use crate::eapol;
 use crate::rsna::{Key, Rekey};
@@ -45,6 +47,21 @@ use crate::tx::{self, TxQueue};
 use crate::tlc;
 use crate::cmdq;
 use crate::ba;
+
+const LLC_SNAP: [u8; 6] = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00];
+const SCRATCH_MPDU_LEN: usize = 4096;
+const SCRATCH_ETH_LEN: usize = 4096;
+const SCRATCH_BYTES: usize = SCRATCH_MPDU_LEN + SCRATCH_ETH_LEN + eapol::MAX_FRAME;
+
+fn alloc_scratch() -> Box<[u8; SCRATCH_BYTES]> {
+    // Heap-allocate directly so no ~8.5 KiB array is constructed on the stack,
+    // and reuse across `poll_with` / `send` calls with zero per-call zeroing.
+    vec![0u8; SCRATCH_BYTES]
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .unwrap()
+}
 
 pub const MAX_ETHERNET: usize = 1514;
 const CCMP_HEADER: usize = 8;
@@ -315,6 +332,35 @@ pub struct Link {
     pub ba_sessions: u32,
     pub ba_declined: u32,
     pub ba_flushes: u32,
+    /// Reusable RX/TX scratch storage (mpdu de-pad, eth decap, EAPOL key frame, TX framing).
+    scratch: Box<[u8; SCRATCH_BYTES]>,
+}
+
+/// Core decapsulation shared by `decap` (single MSDU) and unsplit A-MSDU subframes
+/// so A-MSDU subframes and padded AX210 data frames are decapsulated directly
+/// without an intermediate 4 KiB de-padding or staging buffer copy.
+#[inline]
+fn decap_split(header: &[u8], iv: Option<&[u8]>, body: &[u8], status: u32, protected_link: bool, out: &mut [u8]) -> Result<(usize, usize, Option<(usize, u64)>), Drop> {
+    let fc = u16::from_le_bytes([header[0], header[1]]);
+    let tid = if fc & 0x0080 != 0 { (header[24 + if fc & 0x0300 == 0x0300 { 6 } else { 0 }] & 0x0f) as usize } else { 0 };
+    let pn = if fc & w::FC_PROTECTED != 0 {
+        // CCM and MIC OK is decrypted, as iwlwifi (`iwl_mvm_rx_crypto`) and iwx
+        // (`iwx_rx_hwdecrypt`) take it. Bit 11 is not required: frames without it
+        // (the x17's AP: the small high-priority ones, TCP ACKs) were all dropped.
+        if status & STATUS_SEC_MASK != STATUS_SEC_CCM || status & STATUS_MIC_OK == 0 {
+            return Err(Drop::NotDecrypted);
+        }
+        let iv = iv.ok_or(Drop::Malformed)?;
+        if iv.len() < CCMP_HEADER || iv[3] & 0x20 == 0 { return Err(Drop::Malformed); } // ExtIV
+        let pn = iv[0] as u64 | (iv[1] as u64) << 8 | (iv[4] as u64) << 16 | (iv[5] as u64) << 24 | (iv[6] as u64) << 32 | (iv[7] as u64) << 40;
+        Some(((iv[3] >> 6) as usize, pn))
+    } else {
+        // Once keys are in, unprotected data is only EAPOL (rekeying), handled elsewhere.
+        if protected_link { return Err(Drop::NotDecrypted); }
+        None
+    };
+    let n = w::to_ethernet(header, body, out).ok_or(Drop::Malformed)?;
+    Ok((declared(&out[..n]).ok_or(Drop::Malformed)?, tid, pn))
 }
 
 /// Ethernet frame out of a data frame body from the AP: checks and strips CCMP.
@@ -322,61 +368,99 @@ pub struct Link {
 pub fn decap(frame: &[u8], status: u32, protected_link: bool, out: &mut [u8]) -> Result<(usize, usize, Option<(usize, u64)>), Drop> {
     let hdr = w::data_header_len(frame).ok_or(Drop::Malformed)?;
     let fc = u16::from_le_bytes([frame[0], frame[1]]);
-    let tid = if fc & 0x0080 != 0 { (frame[24 + if fc & 0x0300 == 0x0300 { 6 } else { 0 }] & 0x0f) as usize } else { 0 };
-    let (body, pn) = if fc & w::FC_PROTECTED != 0 {
-        // CCM and MIC OK is decrypted, as iwlwifi (`iwl_mvm_rx_crypto`) and iwx
-        // (`iwx_rx_hwdecrypt`) take it. Bit 11 is not required: frames without it
-        // (the x17's AP: the small high-priority ones, TCP ACKs) were all dropped.
-        if status & STATUS_SEC_MASK != STATUS_SEC_CCM || status & STATUS_MIC_OK == 0 {
-            return Err(Drop::NotDecrypted);
-        }
-        let iv = frame.get(hdr..hdr + CCMP_HEADER).ok_or(Drop::Malformed)?;
-        if iv[3] & 0x20 == 0 { return Err(Drop::Malformed); } // ExtIV
-        let pn = iv[0] as u64 | (iv[1] as u64) << 8 | (iv[4] as u64) << 16 | (iv[5] as u64) << 24 | (iv[6] as u64) << 32 | (iv[7] as u64) << 40;
-        (&frame[hdr + CCMP_HEADER..], Some(((iv[3] >> 6) as usize, pn)))
+    if fc & w::FC_PROTECTED != 0 {
+        let iv = frame.get(hdr..hdr + CCMP_HEADER);
+        let body = if frame.len() >= hdr + CCMP_HEADER { &frame[hdr + CCMP_HEADER..] } else { &[] };
+        decap_split(&frame[..hdr], iv, body, status, protected_link, out)
     } else {
-        // Once keys are in, unprotected data is only EAPOL (rekeying), handled elsewhere.
-        if protected_link { return Err(Drop::NotDecrypted); }
-        (&frame[hdr..], None)
-    };
-    let n = w::to_ethernet(&frame[..hdr], body, out).ok_or(Drop::Malformed)?;
-    Ok((declared(&out[..n]).ok_or(Drop::Malformed)?, tid, pn))
+        decap_split(&frame[..hdr], None, &frame[hdr..], status, protected_link, out)
+    }
+}
+
+/// Software CCMP decryption fallback when the firmware passed a protected
+/// unicast frame up undecrypted. Kept `#[cold]` and `#[inline(never)]` so the
+/// 4 KiB decryption buffer is neither allocated nor zeroed on the hot RX path.
+#[cold]
+#[inline(never)]
+fn sw_decrypt(
+    tk: &[u8; 16],
+    f: &[u8],
+    raw: Option<&[u8]>,
+    hdr: usize,
+    protected: bool,
+    eth: &mut [u8],
+    stats: &mut RxStats,
+) -> Result<(usize, usize, Option<(usize, u64)>), Drop> {
+    let mut soft = [0u8; 4096];
+    if f.len() > soft.len() { return Err(Drop::NotDecrypted); }
+    let tries: [Option<usize>; 2] = [Some(hdr), Some(hdr + ccmp::HEADER_LEN)];
+    let count = if raw.is_some() { 2 } else { 1 };
+    for k in 0..count {
+        let n = match (raw, tries[k]) {
+            (Some(r), Some(at)) if r.len() >= at + 2 && r.len() <= soft.len() => {
+                soft[..at].copy_from_slice(&r[..at]);
+                soft[at..r.len() - 2].copy_from_slice(&r[at + 2..]);
+                r.len() - 2
+            }
+            (Some(_), _) => continue,
+            (None, _) => { soft[..f.len()].copy_from_slice(f); f.len() }
+        };
+        if let Ok((_, plain)) = ccmp::decrypt_frame(tk, &mut soft[..n], hdr) {
+            // Header, CCMP header, plaintext: the MIC is gone, as from the firmware.
+            let end = hdr + ccmp::HEADER_LEN + plain.len();
+            soft.copy_within(plain.start..plain.end, hdr + ccmp::HEADER_LEN);
+            stats.sw_ok += 1;
+            return decap(&soft[..end], STATUS_SEC_CCM | STATUS_DEC_DONE | STATUS_MIC_OK, protected, eth);
+        }
+    }
+    stats.sw_fail += 1;
+    Err(Drop::NotDecrypted)
 }
 
 /// Where the subframes of an unsplit A-MSDU sit in its frame.
 #[derive(Clone, Copy)]
-struct AmsduParts { head: usize, count: usize, at: [(u16, u16); MAX_SUBFRAMES] }
+struct AmsduParts { hdr: usize, head: usize, count: usize, at: [(u16, u16); MAX_SUBFRAMES] }
 const MAX_SUBFRAMES: usize = 16;
 impl AmsduParts {
-    /// Subframe `i` as a frame of its own (header with the A-MSDU bit cleared,
-    /// CCMP header, LLC payload) in `out`; its length and DA/SA.
-    fn frame(&self, f: &[u8], i: usize, out: &mut [u8; 4096]) -> (usize, [u8; 12]) {
+    /// First `MALFORMED_HEAD` bytes of subframe `i` for malformed-frame diagnostics.
+    #[cold]
+    fn diag_head(&self, f: &[u8], i: usize) -> ([u8; MALFORMED_HEAD], usize) {
         let (at, len) = (self.at[i].0 as usize, self.at[i].1 as usize);
-        out[..self.head].copy_from_slice(&f[..self.head]);
+        let mut head = [0u8; MALFORMED_HEAD];
+        let h = self.head.min(MALFORMED_HEAD);
+        head[..h].copy_from_slice(&f[..h]);
         let qos = 24 + if f[1] & 3 == 3 { 6 } else { 0 };
-        out[qos] &= !0x80;
-        out[self.head..self.head + len].copy_from_slice(&f[at + 14..at + 14 + len]);
-        let mut addrs = [0u8; 12];
-        addrs.copy_from_slice(&f[at..at + 12]);
-        (self.head + len, addrs)
+        if qos < h { head[qos] &= !0x80; }
+        if self.head < MALFORMED_HEAD {
+            let rem = (MALFORMED_HEAD - self.head).min(len);
+            head[self.head..self.head + rem].copy_from_slice(&f[at + 14..at + 14 + rem]);
+        }
+        (head, self.head + len)
     }
 }
 
 /// An A-MSDU (QoS A-MSDU bit set) whose body is subframes (DA, SA, length, LLC
 /// payload, padded to 4 bytes) rather than one LLC/SNAP payload. On the x17 the
 /// AP's TCP ACKs to us stopped arriving mid-stream, all dropped as malformed.
+#[inline]
 fn amsdu_parts(f: &[u8], status: u32) -> Option<AmsduParts> {
+    if f.len() < 26 || f[0] & 0x80 == 0 { return None; }
+    let qos = 24 + if f[1] & 3 == 3 { 6 } else { 0 };
+    if f.len() <= qos || f[qos] & 0x80 == 0 { return None; }
+    amsdu_parts_slow(f, status)
+}
+
+#[cold]
+#[inline(never)]
+fn amsdu_parts_slow(f: &[u8], status: u32) -> Option<AmsduParts> {
     let hdr = w::data_header_len(f)?;
     let fc = u16::from_le_bytes([f[0], f[1]]);
-    if fc & 0x0080 == 0 { return None; }
-    let qos = 24 + if fc & 0x0300 == 0x0300 { 6 } else { 0 };
-    if f[qos] & 0x80 == 0 { return None; }
     let protected = fc & w::FC_PROTECTED != 0 && status & STATUS_SEC_MASK == STATUS_SEC_CCM;
     let head = hdr + if protected { CCMP_HEADER } else { 0 };
     let body = f.get(head..)?;
     // Already one MSDU (the hardware split it and left the bit set).
     if body.len() >= 6 && body[..6] == [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00] { return None; }
-    let mut parts = AmsduParts { head, count: 0, at: [(0, 0); MAX_SUBFRAMES] };
+    let mut parts = AmsduParts { hdr, head, count: 0, at: [(0, 0); MAX_SUBFRAMES] };
     let mut at = head;
     while at + 14 <= f.len() && parts.count < MAX_SUBFRAMES {
         let len = u16::from_be_bytes([f[at + 12], f[at + 13]]) as usize;
@@ -413,7 +497,8 @@ impl Link {
         Self { tx, target, me, family, protected, seq: 0x400, qos: target.mode().qos, qos_seq: [0; 8], pn: [[None; 16]; 4], late: Late::EMPTY, sent: 0, tx_ok: 0, tx_failed: 0, tx_last_failure: 0, received: 0, dropped: 0, last_drop: None, malformed: None, malformed_count: 0, dup_flagged: 0, last_unicast: None, rx_stats: RxStats { tid_in: [0; 8], tid_not_decrypted: [0; 8], replays: [0; 8], sw_ok: 0, sw_fail: 0, last_other: None }, ba_bypass: false, replay_check: true, ba_gave_up: 0, down: None,
             rekey: None, rekey_messages: 0, rekeyed: 0, rekey_error: None, reply: None, rate_control: RateControl::Off, rate: DATA_RATE,
             multicast: Setup::Wanted, missed_beacons: 0,
-            ba: [None; ba::SESSIONS], ba_command: None, ba_step: BaStep::Idle, addba: [None; 8], ba_delba: None, ba_moved: [0; ba::SESSIONS], ba_sessions: 0, ba_declined: 0, ba_flushes: 0 }
+            ba: [None; ba::SESSIONS], ba_command: None, ba_step: BaStep::Idle, addba: [None; 8], ba_delba: None, ba_moved: [0; ba::SESSIONS], ba_sessions: 0, ba_declined: 0, ba_flushes: 0,
+            scratch: alloc_scratch() }
     }
     /// Answers later key messages with the handshake's state.
     pub fn with_rekey(mut self, r: Rekey) -> Self { self.rekey = Some(r); self }
@@ -439,30 +524,95 @@ impl Link {
     /// Room for another frame on the queue.
     pub fn ready(&self) -> bool { self.up() && (self.tx.queued as usize) < crate::context::TX_SLOTS }
 
-    /// Sends one Ethernet II frame to the AP.
-    pub fn send<D: Dma>(&mut self, b: &Bringup, r: &mut impl Registers, dma: &mut D, ethernet: &[u8]) -> Result<(), tx::Error> {
+    /// Encodes one Ethernet II frame directly into `self.scratch` as a contiguous
+    /// `[cmd_header | tx_cmd | 802.11_header | pad | LLC_SNAP | payload]` buffer,
+    /// avoiding a 1.5 KiB stack zero-init and double payload copy.
+    fn pack_tx(&mut self, ethernet: &[u8]) -> Result<(usize, usize, usize), tx::Error> {
         if ethernet.len() < 14 || ethernet.len() > MAX_ETHERNET { return Err(tx::Error::TooLong); }
-        let mut out = [0u8; 26 + 8 + MAX_ETHERNET];
-        let (hdr, total) = if self.qos {
+        if (self.tx.queued as usize) >= TX_SLOTS { return Err(tx::Error::Full); }
+        let mut hdr_buf = [0u8; 26];
+        let hdr_len = if self.qos {
             // EAPOL goes as voice, as wpa_supplicant and the kernel send it.
             let tid = if ethernet[12..14] == eapol::ETHERTYPE.to_be_bytes() { 7 } else { w::user_priority(ethernet) };
             let seq = &mut self.qos_seq[tid as usize];
             *seq = (*seq + 1) & 0xfff;
-            w::from_ethernet_qos(ethernet, &self.target.bssid, *seq, tid, &mut out)
+            hdr_buf[0..2].copy_from_slice(&(w::FC_QOS_DATA | w::FC_TO_DS).to_le_bytes());
+            hdr_buf[4..10].copy_from_slice(&self.target.bssid);
+            hdr_buf[10..16].copy_from_slice(&self.me);
+            hdr_buf[16..22].copy_from_slice(&ethernet[..6]);
+            hdr_buf[22..24].copy_from_slice(&(*seq << 4).to_le_bytes());
+            hdr_buf[24] = tid & 7;
+            26
         } else {
             self.seq = (self.seq + 1) & 0xfff;
-            w::from_ethernet(ethernet, &self.target.bssid, self.seq, &mut out)
-        }.ok_or(tx::Error::TooLong)?;
-        // Our own address as the source, whatever the stack wrote.
-        out[10..16].copy_from_slice(&self.me);
+            hdr_buf[0..2].copy_from_slice(&(w::FC_DATA | w::FC_TO_DS).to_le_bytes());
+            hdr_buf[4..10].copy_from_slice(&self.target.bssid);
+            hdr_buf[10..16].copy_from_slice(&self.me);
+            hdr_buf[16..22].copy_from_slice(&ethernet[..6]);
+            hdr_buf[22..24].copy_from_slice(&(self.seq << 4).to_le_bytes());
+            24
+        };
         let (rate_flag, rate) = if self.rate_control == RateControl::On { (0, 0) } else { (tx::FLAG_CMD_RATE, DATA_RATE) };
         let flags = if self.protected {
-            out[1] |= (w::FC_PROTECTED >> 8) as u8;
+            hdr_buf[1] |= (w::FC_PROTECTED >> 8) as u8;
             rate_flag
         } else { rate_flag | tx::FLAG_ENCRYPT_DIS };
-        self.tx.send(dma, r, &b.layout, b.base, &out[..total], hdr, flags, rate)?;
+        let payload = &ethernet[12..];
+        let body_len = LLC_SNAP.len() + payload.len();
+        let frame_len = hdr_len + body_len;
+        let buf = &mut *self.scratch;
+        buf[0] = h::TX_CMD;
+        buf[1] = 0;
+        buf[2] = self.tx.cur as u8;
+        buf[3] = MGMT_QUEUE as u8;
+        let cmd_len = tx::CMD_HEADER + tx::command(&mut buf[tx::CMD_HEADER..], self.family, frame_len, &hdr_buf[..hdr_len], flags, rate);
+        let total = cmd_len + body_len;
+        if total > crate::context::TX_BUFFER_BYTES as usize { return Err(tx::Error::TooLong); }
+        buf[cmd_len..cmd_len + LLC_SNAP.len()].copy_from_slice(&LLC_SNAP);
+        buf[cmd_len + LLC_SNAP.len()..total].copy_from_slice(payload);
+        Ok((cmd_len, total, frame_len))
+    }
+
+    /// Sends one Ethernet II frame to the AP.
+    pub fn send<D: Dma>(&mut self, b: &Bringup, r: &mut impl Registers, dma: &mut D, ethernet: &[u8]) -> Result<(), tx::Error> {
+        let (cmd_len, total, frame_len) = self.pack_tx(ethernet)?;
+        self.tx.enqueue_prebuilt(dma, &b.layout, b.base, &self.scratch[..total], cmd_len, frame_len, true)?;
+        self.tx.kick(r);
         self.sent += 1;
         Ok(())
+    }
+
+    /// Sends a batch of Ethernet II frames to the AP with coalesced byte-count
+    /// DMA writes, a single barrier, and a single `TARG_WRPTR` MMIO doorbell.
+    /// Stops when the TX ring fills and returns the number of frames sent (or
+    /// `Err` if the first frame could not be queued).
+    pub fn send_batch<D: Dma>(&mut self, b: &Bringup, r: &mut impl Registers, dma: &mut D, frames: &[&[u8]]) -> Result<usize, tx::Error> {
+        if frames.is_empty() { return Ok(0); }
+        let start = self.tx.cur;
+        let mut counts = [0u16; TX_SLOTS];
+        let mut queued = 0usize;
+        for &ethernet in frames {
+            if queued >= TX_SLOTS { break; }
+            let (cmd_len, total, frame_len) = match self.pack_tx(ethernet) {
+                Ok(v) => v,
+                Err(e) if queued == 0 => return Err(e),
+                Err(_) => break,
+            };
+            match self.tx.enqueue_prebuilt(dma, &b.layout, b.base, &self.scratch[..total], cmd_len, frame_len, false) {
+                Ok((_, bc)) => {
+                    counts[queued] = bc;
+                    queued += 1;
+                    self.sent += 1;
+                }
+                Err(e) if queued == 0 => return Err(e),
+                Err(_) => break,
+            }
+        }
+        if queued > 0 {
+            TxQueue::write_byte_counts(dma, &b.layout, start, &counts[..queued]);
+            self.tx.kick(r);
+        }
+        Ok(queued)
     }
 
     /// Reads the receive ring: every Ethernet frame from the AP goes to `deliver`,
@@ -492,7 +642,6 @@ impl Link {
         let (mut freed, mut gone, mut error, mut rate) = (None, None, None, None);
         let (mut tx_ok, mut tx_failed, mut tx_failure) = (0u64, 0u64, None);
         let mut missed = 0u32;
-        let mut pn = self.pn; let mut late = self.late;
         // A key's counters start over when the firmware takes it, in receive order:
         // frames after its answer are under the new key.
         let mut installing = self.rekey.as_ref().and_then(|k| k.keys.in_flight()).and_then(|k| match k {
@@ -500,23 +649,30 @@ impl Link {
             Key::Group(id, _) => Some(id as usize & 3),
             Key::Integrity(..) => None,
         });
-        let mut scratch = [0u8; 4096];
-        let mut eth = [0u8; 4096];
-        let mut key_frame = [0u8; eapol::MAX_FRAME];
+        let tk = self.rekey.as_ref().and_then(|k| k.sup.pairwise_tk());
+        let rekeying = self.rekey.is_some();
+        let ba_bypass = self.ba_bypass;
+        let replay = self.replay_check;
+        let has_slots = slots.is_some();
         let mut key_len = 0;
-        let mut sessions = if slots.is_some() { self.ba } else { [None; ba::SESSIONS] };
         let mut addba = [None; 8];
+        let mut any_addba = false;
         let mut delba = None;
         // Sessions whose window moved this call (bit n: session n).
         let mut moved = 0u32;
-        let (mut malformed, mut malformed_count) = (None, 0u64);
-        let (mut dup_flagged, mut last_status) = (0u64, None);
-        let ba_bypass = self.ba_bypass;
         let mut ba_gave_up = None;
-        let tk = self.rekey.as_ref().and_then(|k| k.sup.pairwise_tk());
-        let mut stats = self.rx_stats;
-        let mut soft = [0u8; 4096];
-        let mut intake = Intake { pn: &mut pn, late: &mut late, bssid, rekeying: self.rekey.is_some(), key_frame: &mut key_frame, key_len: &mut key_len, received: 0, dropped: 0, last_drop: None, replay: self.replay_check, tid_in: [0; 8], replays: [0; 8] };
+        let (scratch_mpdu, rest) = self.scratch.split_at_mut(SCRATCH_MPDU_LEN);
+        let scratch: &mut [u8; 4096] = scratch_mpdu.try_into().unwrap();
+        let (eth, key_rest) = rest.split_at_mut(SCRATCH_ETH_LEN);
+        let key_frame: &mut [u8; eapol::MAX_FRAME] = key_rest.try_into().unwrap();
+        let sessions = &mut self.ba;
+        let stats = &mut self.rx_stats;
+        let malformed_out = &mut self.malformed;
+        let malformed_count = &mut self.malformed_count;
+        let dup_flagged = &mut self.dup_flagged;
+        let last_unicast = &mut self.last_unicast;
+        let mut intake = Intake { pn: &mut self.pn, late: &mut self.late, bssid, rekeying, key_frame, key_len: &mut key_len, received: 0, dropped: 0, last_drop: None, replay, tid_in: [0; 8], replays: [0; 8] };
+        let desc_len = if family == Family::Ax210 { 64usize } else { 48usize };
         let result = b.receive(r, dma, |p: &Packet<'_>| {
             if cmdq.on_packet(p) {
                 if cmdq.answer.is_some_and(|a| !a.failed) { if let Some(id) = installing.take() { intake.pn[id] = [None; 16]; if id == 0 { intake.late.clear(); } } }
@@ -542,7 +698,91 @@ impl Link {
                 }
                 return;
             }
-            let Some(rx) = parse_mpdu(p, family, &mut scratch) else {
+            // Fast path for normal single-MSDU RX data MPDUs: skip the 2-byte
+            // hardware header/IV pad in place (`decap_split`) without copying the
+            // entire 1.5 KiB frame through `scratch`.
+            if p.is(h::LEGACY_GROUP, crate::scan::REPLY_RX_MPDU_CMD) && p.data.len() >= desc_len {
+                let d = p.data;
+                let len = u16::from_le_bytes([d[0], d[1]]) as usize;
+                let status = u32::from_le_bytes(d[12..16].try_into().unwrap());
+                if status & 3 != 3 || len < 24 || len > d.len() - desc_len { return; }
+                let body = &d[desc_len..desc_len + len];
+                if body[4..10] != me && body[4] & 1 == 0 { return; }
+                if body[0] & 0x0c == 0x08 {
+                    if body[10..16] != bssid || body[16..22] == me || body[0] & 0x40 != 0 { return; }
+                    if let Some(hdr) = w::data_header_len(body) {
+                        let is_qos = body[0] & 0x80 != 0;
+                        let qos_off = 24 + if body[1] & 3 == 3 { 6 } else { 0 };
+                        let amsdu_bit = is_qos && body[qos_off] & 0x80 != 0;
+                        let prot_bit = body[1] & 0x40 != 0;
+                        let ccm_ok = status & STATUS_SEC_MASK == STATUS_SEC_CCM && status & STATUS_MIC_OK != 0;
+                        if !amsdu_bit && ((prot_bit && ccm_ok) || (!prot_bit && !protected)) {
+                            let pad = if d[3] & 0x20 != 0 { 2usize } else { 0usize };
+                            let (iv, pay_off) = if prot_bit {
+                                (body.get(hdr..hdr + CCMP_HEADER), hdr + CCMP_HEADER + pad)
+                            } else {
+                                (None, hdr + pad)
+                            };
+                            if pay_off <= len {
+                                if let Ok((n, tid, number)) = decap_split(&body[..hdr], iv, &body[pay_off..len], status, protected, eth) {
+                                    let reorder = u32::from_le_bytes(d[16..20].try_into().unwrap());
+                                    let subframe_opt = (d[3] & 0x40 != 0).then_some(d[4] & 0x7f);
+                                    let last_subframe = d[4] & 0x80 != 0;
+                                    let subframe = (u16::from_le_bytes([body[22], body[23]]) >> 4, subframe_opt.unwrap_or(0));
+                                    let unicast = body[4] & 1 == 0;
+                                    if unicast { *last_unicast = Some((status, reorder)); }
+                                    let at = if has_slots { sessions.iter().position(|s| matches!(s, Some(s) if s.tid as usize == tid)) } else { None };
+                                    let verdict = match (at, is_qos && unicast) {
+                                        (Some(k), true) if !ba_bypass => {
+                                            let s = sessions[k].as_mut().unwrap();
+                                            let flagged = status & STATUS_DUPLICATE != 0;
+                                            if flagged { *dup_flagged += 1; }
+                                            let is_dup = flagged && body[1] & 0x08 != 0;
+                                            if !is_dup && s.stored > 0 {
+                                                if let Some(shift) = s.window_shift_target(reorder, tid as u8) {
+                                                    let sl = &mut slots.as_deref_mut().unwrap()[k];
+                                                    s.release(shift, |i| intake.take_slot(sl, i, tid, &mut deliver));
+                                                    moved |= 1 << k;
+                                                }
+                                            }
+                                            let amsdu = subframe_opt.map(|i| (i, last_subframe));
+                                            let v = s.frame(reorder, tid as u8, is_dup, false, amsdu);
+                                            let give_up = (2 * s.window as u32).min(BA_GIVE_UP_DROPS);
+                                            if s.consecutive_drops >= give_up { ba_gave_up = Some(s.tid); s.consecutive_drops = 0; }
+                                            v
+                                        }
+                                        _ => ba::Verdict::Outside,
+                                    };
+                                    match verdict {
+                                        ba::Verdict::Outside | ba::Verdict::Pass => intake.take(&eth[..n], tid, number, subframe, &mut deliver),
+                                        ba::Verdict::Drop => {}
+                                        ba::Verdict::Hold(i) => {
+                                            let k = at.unwrap();
+                                            let (s, sl) = (sessions[k].as_mut().unwrap(), &mut slots.as_deref_mut().unwrap()[k]);
+                                            if n <= sl.data[i].len() {
+                                                sl.data[i][..n].copy_from_slice(&eth[..n]);
+                                                sl.len[i] = n as u16;
+                                                sl.pn[i] = number;
+                                                sl.sub[i] = subframe;
+                                            } else {
+                                                sl.len[i] = 0;
+                                                sl.pn[i] = None;
+                                                sl.sub[i] = subframe;
+                                                intake.dropped += 1;
+                                                intake.last_drop = Some(Drop::Malformed);
+                                            }
+                                            s.release(ba::Session::nssn(reorder), |i| intake.take_slot(sl, i, tid, &mut deliver));
+                                            moved |= 1 << k;
+                                        }
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(rx) = parse_mpdu(p, family, scratch) else {
                 if let Some(e) = h::parse_error(p) { error = Some(e); }
                 return;
             };
@@ -552,7 +792,7 @@ impl Link {
                 // Protected (robust) action frames carry a CCMP header first: not ours to parse.
                 if f[16..22] == bssid && f[4..10] == me && f[1] & 0x40 == 0 {
                     if let Some(reason) = w::parse_disconnect(f) { gone = Some(reason); }
-                    if let Some(req) = ba::parse_addba_request(f) { addba[req.tid as usize & 7] = Some(req); }
+                    if let Some(req) = ba::parse_addba_request(f) { addba[req.tid as usize & 7] = Some(req); any_addba = true; }
                     if let Some((tid, _)) = ba::parse_delba(f) { delba = Some(tid); }
                 }
                 return;
@@ -561,148 +801,153 @@ impl Link {
             if f[0] & 0x0c != 0x08 || f[10..16] != bssid || f[16..22] == me { return; }
             // Null and QoS Null (subtype bit 2): no body, nothing to take or count.
             if f[0] & 0x40 != 0 { return; }
-            // An A-MSDU the hardware did not split: each subframe on its own, as
-            // the frame's header and CCMP header before the subframe's LLC payload.
+            // An A-MSDU the hardware did not split: each subframe is decapsulated
+            // directly from `f` via `decap_split` with zero 4 KiB staging buffer.
             let parts = amsdu_parts(f, rx.status);
             let count = parts.map_or(1, |p| p.count);
             for part in 0..count {
-            let mut sub = [0u8; 4096];
-            let (f, index, addrs) = match parts {
-                Some(p) => { let (n, a) = p.frame(f, part, &mut sub); (&sub[..n], part as u8, Some(a)) }
-                None => (f, rx.subframe.unwrap_or(0), None),
-            };
-            let mut result = decap(f, rx.status, protected, &mut eth);
-            // The firmware passed a protected unicast frame up without decrypting it
-            // (Linux's mac80211 then decrypts in software): do the same with the
-            // pairwise key, then take it as if the firmware had.
-            if let (Err(Drop::NotDecrypted), Some(tk), Some(hdr)) = (result, tk, w::data_header_len(f)) {
-                if f[1] & 0x40 != 0 && f[4] & 1 == 0 && f.len() <= soft.len() && parts.is_none() {
-                    // A padded frame: the two pad bytes after the header, or after the IV.
-                    // Without a pad, the frame as parsed (`None`).
-                    let tries: [Option<usize>; 2] = [Some(hdr), Some(hdr + ccmp::HEADER_LEN)];
-                    let count = if rx.raw.is_some() { 2 } else { 1 };
-                    let mut done = false;
-                    for k in 0..count {
-                        let n = match (rx.raw, tries[k]) {
-                            (Some(r), Some(at)) if r.len() >= at + 2 && r.len() <= soft.len() => {
-                                soft[..at].copy_from_slice(&r[..at]);
-                                soft[at..r.len() - 2].copy_from_slice(&r[at + 2..]);
-                                r.len() - 2
+                let (mut result, index, addrs) = match parts {
+                    Some(p) => {
+                        let (at, len) = (p.at[part].0 as usize, p.at[part].1 as usize);
+                        let iv = (p.head > p.hdr).then_some(&f[p.hdr..p.head]);
+                        let res = decap_split(&f[..p.hdr], iv, &f[at + 14..at + 14 + len], rx.status, protected, eth);
+                        let mut a = [0u8; 12];
+                        a.copy_from_slice(&f[at..at + 12]);
+                        (res, part as u8, Some(a))
+                    }
+                    None => (decap(f, rx.status, protected, eth), rx.subframe.unwrap_or(0), None),
+                };
+                // The firmware passed a protected unicast frame up without decrypting it
+                // (Linux's mac80211 then decrypts in software): do the same with the
+                // pairwise key, then take it as if the firmware had.
+                if let Err(Drop::NotDecrypted) = result {
+                    if let (Some(tk), Some(hdr)) = (tk, w::data_header_len(f)) {
+                        if f[1] & 0x40 != 0 && f[4] & 1 == 0 && parts.is_none() {
+                            result = sw_decrypt(&tk, f, rx.raw, hdr, protected, eth, stats);
+                        }
+                    }
+                }
+                match result {
+                    Ok((n, tid, number)) => {
+                        // The subframe's own addresses (in an A-MSDU, address 3 is the BSSID).
+                        if let Some(a) = addrs { eth[..12].copy_from_slice(&a); }
+                        let subframe = (u16::from_le_bytes([f[22], f[23]]) >> 4, index);
+                        let qos_unicast = f[0] & 0x80 != 0 && f[4] & 1 == 0;
+                        if f[4] & 1 == 0 { *last_unicast = Some((rx.status, rx.reorder)); }
+                        let at = if has_slots { sessions.iter().position(|s| matches!(s, Some(s) if s.tid as usize == tid)) } else { None };
+                        let verdict = match (at, qos_unicast) {
+                            (Some(k), true) if !ba_bypass => {
+                                let s = sessions[k].as_mut().unwrap();
+                                // A duplicate is a retry of a frame already taken. The bit
+                                // alone is not trusted: on newer firmware bits 16..31 of this
+                                // word are the A1 hash and filter status, and a set bit 22
+                                // there dropped good frames for no reason.
+                                let flagged = rx.status & STATUS_DUPLICATE != 0;
+                                if flagged { *dup_flagged += 1; }
+                                let is_dup = flagged && f[1] & 0x08 != 0;
+                                // If `sn` jumped past `[head, head + window)`, release strictly older
+                                // held frames in order first so the new frame cannot alias a slot.
+                                if !is_dup && s.stored > 0 {
+                                    if let Some(shift) = s.window_shift_target(rx.reorder, tid as u8) {
+                                        let sl = &mut slots.as_deref_mut().unwrap()[k];
+                                        s.release(shift, |i| intake.take_slot(sl, i, tid, &mut deliver));
+                                        moved |= 1 << k;
+                                    }
+                                }
+                                let amsdu = match parts {
+                                    Some(_) => Some((part as u8, part + 1 == count)),
+                                    None => rx.subframe.map(|i| (i, rx.last_subframe)),
+                                };
+                                let v = s.frame(rx.reorder, tid as u8, is_dup, false, amsdu);
+                                // A firmware window out of step with the AP: every frame comes
+                                // marked old and is dropped (`iwl_mvm_oldsn_workaround`). Hand
+                                // frames up unordered from now on rather than lose them all.
+                                let give_up = (2 * s.window as u32).min(BA_GIVE_UP_DROPS);
+                                if s.consecutive_drops >= give_up { ba_gave_up = Some(s.tid); s.consecutive_drops = 0; }
+                                v
                             }
-                            (Some(_), _) => continue,
-                            (None, _) => { soft[..f.len()].copy_from_slice(f); f.len() }
+                            _ => ba::Verdict::Outside,
                         };
-                        if let Ok((_, plain)) = ccmp::decrypt_frame(&tk, &mut soft[..n], hdr) {
-                            // Header, CCMP header, plaintext: the MIC is gone, as from the firmware.
-                            let end = hdr + ccmp::HEADER_LEN + plain.len();
-                            soft.copy_within(plain.start..plain.end, hdr + ccmp::HEADER_LEN);
-                            stats.sw_ok += 1;
-                            result = decap(&soft[..end], STATUS_SEC_CCM | STATUS_DEC_DONE | STATUS_MIC_OK, protected, &mut eth);
-                            done = true;
-                            break;
+                        match verdict {
+                            ba::Verdict::Outside | ba::Verdict::Pass => intake.take(&eth[..n], tid, number, subframe, &mut deliver),
+                            ba::Verdict::Drop => {}
+                            ba::Verdict::Hold(i) => {
+                                let k = at.unwrap();
+                                let (s, sl) = (sessions[k].as_mut().unwrap(), &mut slots.as_deref_mut().unwrap()[k]);
+                                if n <= sl.data[i].len() {
+                                    sl.data[i][..n].copy_from_slice(&eth[..n]);
+                                    sl.len[i] = n as u16;
+                                    sl.pn[i] = number;
+                                    sl.sub[i] = subframe;
+                                } else {
+                                    sl.len[i] = 0;
+                                    sl.pn[i] = None;
+                                    sl.sub[i] = subframe;
+                                    intake.dropped += 1;
+                                    intake.last_drop = Some(Drop::Malformed);
+                                }
+                                s.release(ba::Session::nssn(rx.reorder), |i| intake.take_slot(sl, i, tid, &mut deliver));
+                                moved |= 1 << k;
+                            }
                         }
                     }
-                    if !done { stats.sw_fail += 1; }
-                }
-            }
-            match result {
-                Ok((n, tid, number)) => {
-                    // The subframe's own addresses (in an A-MSDU, address 3 is the BSSID).
-                    if let Some(a) = addrs { eth[..12].copy_from_slice(&a); }
-                    let subframe = (u16::from_le_bytes([f[22], f[23]]) >> 4, index);
-                    let qos_unicast = f[0] & 0x80 != 0 && f[4] & 1 == 0;
-                    if f[4] & 1 == 0 { last_status = Some((rx.status, rx.reorder)); }
-                    let at = sessions.iter().position(|s| s.is_some_and(|s| s.tid as usize == tid));
-                    let verdict = match (at.and_then(|n| sessions[n].as_mut()), qos_unicast) {
-                        (Some(s), true) if !ba_bypass => {
-                            // A duplicate is a retry of a frame already taken. The bit
-                            // alone is not trusted: on newer firmware bits 16..31 of this
-                            // word are the A1 hash and filter status, and a set bit 22
-                            // there dropped good frames for no reason.
-                            let flagged = rx.status & STATUS_DUPLICATE != 0;
-                            if flagged { dup_flagged += 1; }
-                            let amsdu = match parts {
-                                Some(_) => Some((part as u8, part + 1 == count)),
-                                None => rx.subframe.map(|i| (i, rx.last_subframe)),
-                            };
-                            let v = s.frame(rx.reorder, tid as u8, flagged && f[1] & 0x08 != 0, false, amsdu);
-                            // A firmware window out of step with the AP: every frame comes
-                            // marked old and is dropped (`iwl_mvm_oldsn_workaround`). Hand
-                            // frames up unordered from now on rather than lose them all.
-                            if s.consecutive_drops >= BA_GIVE_UP_DROPS { ba_gave_up = Some(s.tid); s.consecutive_drops = 0; }
-                            v
-                        }
-                        _ => ba::Verdict::Outside,
-                    };
-                    match verdict {
-                        ba::Verdict::Outside | ba::Verdict::Pass => intake.take(&eth[..n], tid, number, subframe, &mut deliver),
-                        ba::Verdict::Drop => {}
-                        ba::Verdict::Hold(i) => {
-                            let k = at.unwrap();
-                            let (s, sl) = (sessions[k].as_mut().unwrap(), &mut slots.as_deref_mut().unwrap()[k]);
-                            sl.data[i][..n].copy_from_slice(&eth[..n]);
-                            sl.len[i] = n as u16;
-                            sl.pn[i] = number;
-                            sl.sub[i] = subframe;
-                            s.release(ba::Session::nssn(rx.reorder), |i| intake.take_slot(sl, i, tid, &mut deliver));
-                            moved |= 1 << k;
+                    // A frame with no payload (null data) is not an error.
+                    Err(Drop::Malformed) if parts.is_none() && w::data_header_len(f) == Some(f.len()) => {}
+                    Err(d) => {
+                        intake.dropped += 1;
+                        intake.last_drop = Some(d);
+                        let (head, diag_len) = match parts {
+                            Some(p) => p.diag_head(f, part),
+                            None => {
+                                let mut head = [0u8; MALFORMED_HEAD];
+                                let k = f.len().min(MALFORMED_HEAD);
+                                head[..k].copy_from_slice(&f[..k]);
+                                (head, f.len())
+                            }
+                        };
+                        if d != Drop::Malformed {
+                            let tid = if f[0] & 0x80 != 0 && f.len() > 24 { f[24] & 0x0f } else { 0 };
+                            if d == Drop::NotDecrypted { stats.tid_not_decrypted[(tid as usize).min(7)] += 1; }
+                            stats.last_other = Some(Dropped { kind: d, head, len: diag_len as u16, status: rx.status, tid });
+                        } else {
+                            *malformed_out = Some(Malformed { head, len: diag_len as u16, status: rx.status, subframe: rx.subframe });
+                            *malformed_count += 1;
                         }
                     }
                 }
-                // A frame with no payload (null data) is not an error.
-                Err(Drop::Malformed) if w::data_header_len(f) == Some(f.len()) => {}
-                Err(d) => {
-                    intake.dropped += 1;
-                    intake.last_drop = Some(d);
-                    if d != Drop::Malformed {
-                        let tid = if f[0] & 0x80 != 0 && f.len() > 24 { f[24] & 0x0f } else { 0 };
-                        if d == Drop::NotDecrypted { stats.tid_not_decrypted[(tid as usize).min(7)] += 1; }
-                        let mut head = [0u8; MALFORMED_HEAD];
-                        let k = f.len().min(MALFORMED_HEAD);
-                        head[..k].copy_from_slice(&f[..k]);
-                        stats.last_other = Some(Dropped { kind: d, head, len: f.len() as u16, status: rx.status, tid });
-                    }
-                    if d == Drop::Malformed {
-                        let mut head = [0u8; MALFORMED_HEAD];
-                        let k = f.len().min(MALFORMED_HEAD);
-                        head[..k].copy_from_slice(&f[..k]);
-                        malformed = Some(Malformed { head, len: f.len() as u16, status: rx.status, subframe: rx.subframe });
-                        malformed_count += 1;
-                    }
-                }
-            }
             }
         });
+        let (received, dropped, last_drop, tid_in, replays) = (intake.received, intake.dropped, intake.last_drop, intake.tid_in, intake.replays);
+        if received != 0 || dropped != 0 {
+            for t in 0..8 {
+                self.rx_stats.tid_in[t] += tid_in[t];
+                self.rx_stats.replays[t] += replays[t];
+            }
+        }
         if let Some(tid) = ba_gave_up { if self.ba_step == BaStep::Idle { self.ba_step = BaStep::Remove(tid, true); self.ba_gave_up += 1; } }
-        self.dup_flagged += dup_flagged;
-        if last_status.is_some() { self.last_unicast = last_status; }
-        if malformed.is_some() { self.malformed = malformed; }
-        self.malformed_count += malformed_count;
-        let (received, dropped, last_drop) = (intake.received, intake.dropped, intake.last_drop);
-        for t in 0..8 { stats.tid_in[t] += intake.tid_in[t]; stats.replays[t] += intake.replays[t]; }
-        self.rx_stats = stats;
-        self.pn = pn; self.late = late;
         self.received += received;
         self.dropped += dropped;
         if last_drop.is_some() { self.last_drop = last_drop; }
-        if slots.is_some() { self.ba = sessions; }
         // A window the firmware stopped moving (its own release timer should
         // fire first): give up on the holes after a while.
-        for n in 0..ba::SESSIONS {
-            if moved & (1 << n) != 0 || self.ba[n].is_none_or(|s| s.stored == 0) { self.ba_moved[n] = now; continue; }
-            if now.saturating_sub(self.ba_moved[n]) < BA_STUCK_US { continue; }
-            if let (Some(s), Some(all)) = (self.ba[n].as_mut(), slots.as_deref_mut()) {
-                let sl = &mut all[n];
-                let tid = s.tid as usize;
-                let mut pn = self.pn; let mut late = self.late;
-                let mut intake = Intake { pn: &mut pn, late: &mut late, bssid, rekeying: self.rekey.is_some(), key_frame: &mut key_frame, key_len: &mut key_len, received: 0, dropped: 0, last_drop: None, replay: self.replay_check, tid_in: [0; 8], replays: [0; 8] };
-                s.flush(|i| intake.take_slot(sl, i, tid, &mut deliver));
-                self.received += intake.received;
-                self.dropped += intake.dropped;
-                self.pn = pn; self.late = late;
-                self.ba_flushes += 1;
+        if has_slots {
+            for n in 0..ba::SESSIONS {
+                if moved & (1 << n) != 0 || self.ba[n].is_none_or(|s| s.stored == 0) { self.ba_moved[n] = now; continue; }
+                if now.saturating_sub(self.ba_moved[n]) < BA_STUCK_US { continue; }
+                if let (Some(s), Some(all)) = (self.ba[n].as_mut(), slots.as_deref_mut()) {
+                    let sl = &mut all[n];
+                    let tid = s.tid as usize;
+                    let kf: &mut [u8; eapol::MAX_FRAME] = (&mut self.scratch[SCRATCH_MPDU_LEN + SCRATCH_ETH_LEN..]).try_into().unwrap();
+                    let mut flush_key_len = 0;
+                    let mut intake = Intake { pn: &mut self.pn, late: &mut self.late, bssid, rekeying, key_frame: kf, key_len: &mut flush_key_len, received: 0, dropped: 0, last_drop: None, replay, tid_in: [0; 8], replays: [0; 8] };
+                    s.flush(|i| intake.take_slot(sl, i, tid, &mut deliver));
+                    self.received += intake.received;
+                    self.dropped += intake.dropped;
+                    if flush_key_len > 0 { key_len = flush_key_len; }
+                    self.ba_flushes += 1;
+                }
+                self.ba_moved[n] = now;
             }
-            self.ba_moved[n] = now;
         }
         if let Some(s) = freed { self.tx.release(dma, &b.layout, s); }
         self.tx_ok += tx_ok;
@@ -714,8 +959,14 @@ impl Link {
         self.missed_beacons = self.missed_beacons.max(missed);
         if missed > BEACON_LOSS { self.down = Some(Down::BeaconLoss(missed)); return false; }
         if let Some(rate) = rate { self.rate = rate; }
-        if key_len > 0 { self.on_key_message(&key_frame[..key_len]); }
-        for (waiting, req) in self.addba.iter_mut().zip(addba) { if req.is_some() { *waiting = req; } }
+        if key_len > 0 {
+            let mut kf = [0u8; eapol::MAX_FRAME];
+            kf[..key_len].copy_from_slice(&self.scratch[SCRATCH_MPDU_LEN + SCRATCH_ETH_LEN..SCRATCH_MPDU_LEN + SCRATCH_ETH_LEN + key_len]);
+            self.on_key_message(&kf[..key_len]);
+        }
+        if any_addba {
+            for (waiting, req) in self.addba.iter_mut().zip(addba) { if req.is_some() { *waiting = req; } }
+        }
         if let Some(tid) = delba { if self.session_of(tid).is_some() && self.ba_step == BaStep::Idle { self.ba_step = BaStep::Remove(tid, false); } }
         // One command at a time: rate control waits for keys, keys for rate control.
         if !self.rate_control_step(b, cmdq, r, dma, now) { return true; }
@@ -746,15 +997,18 @@ impl Link {
         if !matches!(self.rate_control, RateControl::Off | RateControl::On | RateControl::Refused) { return; }
         if matches!(self.multicast, Setup::Wanted | Setup::Sent(_)) { return; }
         let can = slots.is_some() && self.ba_command.is_some();
+        let he = self.target.mode().he;
         match self.ba_step {
             BaStep::Idle => {
                 // Best effort first (TID 0 and 3), then the rest in TID order.
                 let next = [0usize, 3, 1, 2, 4, 5, 6, 7].into_iter().find(|&t| self.addba[t].is_some());
-                if let Some(req) = next.and_then(|t| self.addba[t].take()) {
+                if let Some(mut req) = next.and_then(|t| self.addba[t].take()) {
+                    let window = ba::window_for_mode(&req, he);
+                    req.window = window;
                     // Already ours (a renewed request): accept at once, start over at its SSN.
                     if let Some(n) = self.session_of(req.tid).filter(|_| can) {
                         let s = self.ba[n].unwrap();
-                        self.ba[n] = Some(ba::Session::new(s.tid, s.baid, req.ssn, ba::window_for(&req)));
+                        self.ba[n] = Some(ba::Session::new(s.tid, s.baid, req.ssn, window));
                         self.ba_step = BaStep::Respond(req, ba::STATUS_SUCCESS);
                     } else if !can || self.ba.iter().all(|s| s.is_some()) {
                         self.ba_step = BaStep::Respond(req, ba::STATUS_REQUEST_DECLINED);
@@ -763,7 +1017,6 @@ impl Link {
                         return;
                     } else {
                         let version = self.ba_command.unwrap();
-                        let window = ba::window_for(&req);
                         let sent = if version > 0 {
                             let mut c = [0u8; ba::BAID_CONFIG_BYTES];
                             ba::baid_add(&mut c, req.tid, req.ssn, window);
@@ -792,7 +1045,7 @@ impl Link {
                         Some(baid) => {
                             // A free place was checked before the command went out.
                             let n = self.ba.iter().position(|s| s.is_none()).unwrap_or(0);
-                            self.ba[n] = Some(ba::Session::new(req.tid, baid, req.ssn, ba::window_for(&req)));
+                            self.ba[n] = Some(ba::Session::new(req.tid, baid, req.ssn, ba::window_for_mode(&req, he)));
                             self.ba_moved[n] = now;
                             self.ba_sessions += 1;
                             self.ba_step = BaStep::Respond(req, ba::STATUS_SUCCESS);
@@ -823,12 +1076,11 @@ impl Link {
                 if let Some(all) = slots {
                     let sl = &mut all[n];
                     let tid = s.tid as usize;
-                    let (mut key_frame, mut key_len) = ([0u8; eapol::MAX_FRAME], 0);
-                    let mut pn = self.pn; let mut late = self.late;
-                    let mut intake = Intake { pn: &mut pn, late: &mut late, bssid: self.target.bssid, rekeying: false, key_frame: &mut key_frame, key_len: &mut key_len, received: 0, dropped: 0, last_drop: None, replay: self.replay_check, tid_in: [0; 8], replays: [0; 8] };
+                    let kf: &mut [u8; eapol::MAX_FRAME] = (&mut self.scratch[SCRATCH_MPDU_LEN + SCRATCH_ETH_LEN..]).try_into().unwrap();
+                    let mut key_len = 0;
+                    let mut intake = Intake { pn: &mut self.pn, late: &mut self.late, bssid: self.target.bssid, rekeying: false, key_frame: kf, key_len: &mut key_len, received: 0, dropped: 0, last_drop: None, replay: self.replay_check, tid_in: [0; 8], replays: [0; 8] };
                     s.flush(|i| intake.take_slot(sl, i, tid, deliver));
                     self.received += intake.received;
-                    self.pn = pn; self.late = late;
                 }
                 let version = self.ba_command.unwrap_or(0);
                 let _ = if version > 0 {

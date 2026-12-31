@@ -13,7 +13,9 @@
 //!
 //! `--fake-media` (for gates, like Chrome's `--use-fake-device-for-media-stream`)
 //! gives a moving test pattern camera and a 440 Hz microphone, and lets plain http
-//! pages ask.
+//! pages ask. `--grant-media` (like Chrome's `--use-fake-ui-for-media-stream`) answers
+//! the card with Allow for unattended checks; it only works together with `--fake-media`,
+//! so a real camera or microphone always asks the person.
 //!
 //! Screen sharing (`getDisplayMedia`): the browser shows no card of its own; it asks
 //! the Shell (`sex_app::screen_share`), which lets the person pick a window or the
@@ -109,7 +111,12 @@ pub struct Capture {
     pub heard: Vec<[i16; 2]>,
     pub keep_heard: bool,
     fake_screen: bool,
+    /// `--grant-media`: test-pattern devices are allowed without the card.
+    pub auto_grant: bool,
     app_media_override: Option<(bool, bool)>,
+    /// The storage service's answer for this program, asked once per page request:
+    /// a second blocking call from `grant` hung the loop on the x17 (v644).
+    app_media: Option<(bool, bool)>,
     /// A `getDisplayMedia` waiting for the person's pick in the Shell.
     screen_ask: Option<(u64, CaptureAsk)>,
     screen: Option<Screen>,
@@ -131,7 +138,7 @@ impl Capture {
     pub fn empty() -> Capture {
         Capture { shared: Rc::new(RefCell::new(Shared::default())), asking: None, queue: Vec::new(), answers: Vec::new(), note: None, fake: false, keep: false,
             saved: String::new(), owner: 0, camera: None, mic: None, picture: None, seq: 0, using: (false, false), row: 0,
-            fake_screen: false, app_media_override: None, screen_ask: None, screen: None, screen_picture: None, screen_seq: 0, me: 0, heard: Vec::new(), keep_heard: false, mic_tap: None, heard_now: Vec::new() }
+            fake_screen: false, auto_grant: false, app_media_override: None, app_media: None, screen_ask: None, screen: None, screen_picture: None, screen_seq: 0, me: 0, heard: Vec::new(), keep_heard: false, mic_tap: None, heard_now: Vec::new() }
     }
 
     pub fn new(window: &mut Window, fake: bool, fake_screen: bool, private: bool) -> Capture {
@@ -143,7 +150,7 @@ impl Capture {
         let row = sex_pdx::sound_ring::index_of(window.target).unwrap_or(0);
         let mut c = Capture { shared: Rc::new(RefCell::new(shared)), asking: None, queue: Vec::new(), answers: Vec::new(), note: None, fake, keep: !private,
             saved, owner: 0, camera: None, mic: None, picture: None, seq: 0, using: (false, false), row,
-            fake_screen, app_media_override: None, screen_ask: None, screen: None, screen_picture: None, screen_seq: 0, me: window.target, heard: Vec::new(), keep_heard: false, mic_tap: None, heard_now: Vec::new() };
+            fake_screen, auto_grant: false, app_media_override: None, app_media: None, screen_ask: None, screen: None, screen_picture: None, screen_seq: 0, me: window.target, heard: Vec::new(), keep_heard: false, mic_tap: None, heard_now: Vec::new() };
         c.refresh_devices();
         sex_pdx::serial_record!("[web.capture.ready] fake={} sites={} camera={}", fake as u8, c.shared.borrow().sites.len(), c.camera_present() as u8);
         c
@@ -170,28 +177,15 @@ impl Capture {
     /// Checks `/system/app-permissions.cfg` (via `app_permissions::OP` `VERB_GET`) for
     /// Kaleidoscope's effective `(camera, microphone)` allowance before any capture begins.
     pub fn app_media_allowed(&self) -> (bool, bool) {
-        if let Some(ov) = self.app_media_override {
+        if let Some(ov) = self.app_media_override.or(self.app_media) {
             return ov;
         }
         #[cfg(target_os = "none")]
         {
-            let mut bytes = [0u8; 16];
-            let name = b"kaleidoscope";
-            bytes[..name.len()].copy_from_slice(name);
-            let arg0 = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-            let arg1 = u64::from_le_bytes(bytes[8..].try_into().unwrap());
-            let (status, reply) = sex_pdx::pdx_call_wait(
-                sex_pdx::SLOT_STORAGE,
-                sex_pdx::app_permissions::OP,
-                arg0,
-                arg1,
-                sex_pdx::app_permissions::VERB_GET,
-            );
-            if status == 0 {
-                if let Some(rep) = sex_pdx::app_permissions::decode_reply(reply) {
-                    if rep.ok {
-                        return (rep.effective_cam, rep.effective_mic);
-                    }
+            // Files' tagged answer, with a bounded wait (sex_app::permissions, #1837).
+            if let Some(rep) = sex_app::permissions::get(b"kaleidoscope") {
+                if rep.ok {
+                    return (rep.effective_cam, rep.effective_mic);
                 }
             }
         }
@@ -210,7 +204,11 @@ impl Capture {
     /// may not ask (no `allow=` delegation yet).
     pub fn take(&mut self, owner: u64, asks: Vec<CaptureAsk>, framed: bool) -> bool {
         let mut shown = false;
+        self.app_media = None;
+        sex_pdx::serial_record!("[web.capture.perm] asking");
         let (app_cam, app_mic) = self.app_media_allowed();
+        self.app_media = Some((app_cam, app_mic));
+        sex_pdx::serial_record!("[web.capture.perm] cam={} mic={}", app_cam as u8, app_mic as u8);
         for ask in asks {
             if ask.screen { self.take_screen(owner, ask, framed); continue; }
             sex_pdx::serial_record!("[web.capture.ask] id={} origin={} audio={} video={} framed={}", ask.id, ask.origin, ask.audio as u8, ask.video as u8, framed as u8);
@@ -227,6 +225,9 @@ impl Capture {
             if framed || !secure || wanted.iter().any(|(w, d)| *w && *d == Decision::Block) {
                 self.answer(owner, &ask, "denied");
             } else if wanted.iter().all(|(w, d)| !*w || *d == Decision::Allow) {
+                self.grant(owner, &ask);
+            } else if self.auto_grant && self.fake {
+                sex_pdx::serial_record!("[web.capture.auto] origin={} audio={} video={}", ask.origin, ask.audio as u8, ask.video as u8);
                 self.grant(owner, &ask);
             } else if self.asking.is_none() {
                 self.asking = Some((owner, ask));
@@ -435,6 +436,7 @@ impl Capture {
             self.start_mic();
             (a_id, a_label) = (d.id.clone(), d.label.clone());
         }
+        sex_pdx::serial_record!("[web.capture.started] camera={} mic={}", self.camera.is_some() as u8, self.mic.is_some() as u8);
         self.using = (self.camera.is_some(), self.mic.is_some());
         sex_pdx::serial_record!("[web.capture.result] id={} result=ok audio={} video={} size={}x{}", ask.id, ask.audio as u8, ask.video as u8, size.0, size.1);
         self.answers.push((owner, alloc::format!("capture\t{}\tok\t{a_label}\t{a_id}\t{v_label}\t{v_id}\t{}\t{}\t{}", ask.id, size.0, size.1, size.2)));

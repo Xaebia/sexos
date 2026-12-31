@@ -19,7 +19,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.setdefault('SEXOS_GATE_BOUND', '5400')
-from install_program import fits, install  # noqa: E402
+from install_program import LEGACY_END_LBA, fits, install  # noqa: E402
 from quil_autosave_gate import boot  # noqa: E402
 
 # The fifteen programs people open most; each must close with F11.
@@ -75,11 +75,12 @@ def main():
     tol = {'heap_bytes': a.tol_heap_bytes, 'heap_blocks': a.tol_blocks, 'frames': a.tol_frames, 'row_pages': 0}
     programs = [n for n in a.programs.split(',') if n]
     elfs = {n: (ROOT / 'iso_root/programs' / n).read_bytes() for n in ['swatch', *programs]}
-    # The disk program store ends where Files' file system begins (63 MiB): programs that
-    # do not all fit are measured over more than one boot, each with as many as fit.
+    # Keep each boot batch within the legacy 63 MiB budget: the guest program pool is ~188 MiB,
+    # and gestalt (~60.56 MiB ELF) peaks at ~173 MiB across IMAGE + kernel ImageCopy + arena, so
+    # sharing a boot with 7 prior programs that grew sexfiles' heap starves program_frames.
     batches = [[]]
     for n in programs:
-        if batches[-1] and not fits([(m, elfs[m]) for m in ['swatch', *batches[-1], n]]):
+        if batches[-1] and not fits([(m, elfs[m]) for m in ['swatch', *batches[-1], n]], end_lba=LEGACY_END_LBA):
             batches.append([])
         batches[-1].append(n)
     a.out.mkdir(parents=True, exist_ok=True)

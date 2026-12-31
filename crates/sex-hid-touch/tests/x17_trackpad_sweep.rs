@@ -340,3 +340,90 @@ fn malformed_and_glitch_packets_never_panic_and_pace_recovers_from_bad_irq() {
     let mut scratch = [0u8; MAX_REPORT_DESCRIPTOR];
     assert_eq!(Touchpad::probe(&mut pad, 0x0020, &mut scratch).err(), Some(ProbeError::ReportDescriptor));
 }
+
+#[test]
+fn hostile_fuzz_corpus_sweep_never_panics() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn byte(&mut self) -> u8 { (self.next() >> 24) as u8 }
+    }
+
+    let base_desc = dell_5finger_ptp_with_mouse_descriptor();
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+
+    // 1. Arbitrary & mutated descriptors + reports through parse/value/decode/Recognizer.
+    for case in 0..1024usize {
+        let len = (rng.next() as usize) % 320;
+        let mut buf = Vec::with_capacity(len);
+        if case % 3 == 0 && len > 0 {
+            let copy_len = len.min(base_desc.len());
+            buf.extend_from_slice(&base_desc[..copy_len]);
+            while buf.len() < len { buf.push(rng.byte()); }
+            let flips = 1 + (rng.next() as usize % 6);
+            for _ in 0..flips {
+                let idx = (rng.next() as usize) % buf.len();
+                buf[idx] ^= rng.byte();
+            }
+        } else {
+            for _ in 0..len { buf.push(rng.byte()); }
+        }
+
+        let _ = HidDescriptor::parse(&buf);
+        let _ = hid::input_payload(&buf);
+        if let Some(layout) = descriptor::parse(&buf) {
+            let ext = touch::extent(&layout);
+            let mut rec = Recognizer::new(Config::for_extent(ext.0));
+            for f in layout.fields() {
+                let _ = descriptor::value(f, &buf);
+            }
+            if let Some(frame) = touch::decode(&layout, &buf) {
+                let _ = frame.fingers();
+                rec.feed(&frame, (case as u64) * 8, |_| {});
+            }
+            let _ = touch::decode_mouse(&layout, &buf);
+        }
+    }
+
+    // 2. Hostile I2C bus bytes driving Touchpad::probe & poll_report.
+    struct HostileBus<'a> { bytes: &'a [u8], pos: usize }
+    impl Bus for HostileBus<'_> {
+        fn transfer(&mut self, _write: &[u8], read: &mut [u8]) -> bool {
+            if self.pos >= self.bytes.len() { return false; }
+            let flag = self.bytes[self.pos];
+            self.pos += 1;
+            if flag == 0xEE { return false; }
+            for b in read.iter_mut() {
+                if self.pos >= self.bytes.len() { *b = 0; } else { *b = self.bytes[self.pos]; self.pos += 1; }
+            }
+            true
+        }
+    }
+    for case in 0..256usize {
+        let len = 64 + ((rng.next() as usize) % 256);
+        let mut bus_bytes = Vec::with_capacity(len);
+        for _ in 0..len { bus_bytes.push(rng.byte()); }
+        let mut bus = HostileBus { bytes: &bus_bytes, pos: 0 };
+        let mut scratch = [0u8; MAX_REPORT_DESCRIPTOR];
+        if let Ok(mut tp) = Touchpad::probe(&mut bus, 0x0020, &mut scratch) {
+            for _ in 0..16 {
+                match tp.poll_report(&mut bus) {
+                    Ok(_) => {}
+                    Err(()) => break,
+                }
+            }
+            let _ = tp.sleep(&mut bus);
+            let _ = tp.wake(&mut bus);
+        }
+        let mut p = Pace::line(case % 2 == 0, u64::MAX - 10);
+        let _ = p.due(u64::MAX, true);
+        let _ = p.after(u64::MAX, Read::Report { touch: true });
+    }
+}

@@ -3,8 +3,8 @@
 # Merge the latest master into the current branch and settle the shared files
 # that are derived from other files, so nobody hand-merges a hash table:
 #
-#   spec/abi_inputs.sha256  regenerated (scripts/update_abi_hashes.sh) from the
-#                           merged ABI inputs, once those merged cleanly
+#   spec/abi_inputs.d/*.sha256  regenerated (scripts/update_abi_hashes.sh) from
+#                               the merged ABI inputs, once those merged cleanly
 #   Cargo.lock              master's copy, then cargo re-adds this branch's
 #                           workspace members without upgrading anything
 #
@@ -28,7 +28,9 @@ else
   abi=0
   for f in "${conflicted[@]}"; do
     case "$f" in
-      spec/abi_inputs.sha256) git checkout --theirs -- "$f"; abi=1 ;;
+      spec/abi_inputs.d/*.sha256|spec/abi_inputs.sha256)
+        git checkout --theirs -- "$f" 2>/dev/null || git rm -f -- "$f" >/dev/null 2>&1 || true
+        abi=1 ;;
       Cargo.lock)
         git checkout --theirs -- Cargo.lock
         cargo metadata --format-version 1 --offline >/dev/null 2>&1 || cargo metadata --format-version 1 >/dev/null
@@ -37,12 +39,15 @@ else
     esac
   done
   if (( ${#left[@]} )); then
-    [[ $abi = 1 ]] && echo "spec/abi_inputs.sha256: after fixing the files below, run scripts/update_abi_hashes.sh"
+    [[ $abi = 1 ]] && echo "spec/abi_inputs.d/: after fixing the files below, run scripts/update_abi_hashes.sh"
     printf 'resolve by hand, then commit:\n'; printf '  %s\n' "${left[@]}"
     exit 1
   fi
   if [[ $abi = 1 ]]; then
-    scripts/update_abi_hashes.sh; git add spec/abi_inputs.sha256
+    scripts/update_abi_hashes.sh; git add -- spec/abi_inputs.d
+    if [[ -e spec/abi_inputs.sha256 ]] || git ls-files --error-unmatch spec/abi_inputs.sha256 >/dev/null 2>&1; then
+      git rm -f -- spec/abi_inputs.sha256 >/dev/null 2>&1 || true
+    fi
   fi
   git commit -q --no-edit
   echo "merged $remote/$base; derived files regenerated"

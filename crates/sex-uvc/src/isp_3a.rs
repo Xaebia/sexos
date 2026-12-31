@@ -168,7 +168,21 @@ impl Isp3aController {
     /// Starts in `PrivacyShutterMode::Live` with `collar_lease_active = true`.
     /// Call [`Self::revoke_collar_lease`] (or [`Self::set_collar_lease(false)`])
     /// whenever the Collar capability broker revokes camera access.
-    pub fn new(config: Isp3aConfig) -> Self {
+    pub fn new(mut config: Isp3aConfig) -> Self {
+        // Normalize min/max invariants at construction so clamp() can never panic.
+        if config.max_exposure_us < config.min_exposure_us {
+            config.max_exposure_us = config.min_exposure_us;
+        }
+        if config.max_gain_q8 < config.min_gain_q8 {
+            config.max_gain_q8 = config.min_gain_q8;
+        }
+        if config.awb_max_gain_q8 < config.awb_min_gain_q8 {
+            config.awb_max_gain_q8 = config.awb_min_gain_q8;
+        }
+        if config.ae_exit_hysteresis < config.ae_enter_hysteresis {
+            config.ae_exit_hysteresis = config.ae_enter_hysteresis;
+        }
+
         let initial_exp = config
             .initial_exposure_us
             .clamp(config.min_exposure_us, config.max_exposure_us);
@@ -242,8 +256,12 @@ impl Isp3aController {
 
     /// Meters frame luminance and updates Auto-Exposure state with hysteresis.
     pub fn estimate_exposure(&mut self, rgba: &[u8], width: usize, height: usize) -> ExposureAdvice {
-        let pixel_count = width.saturating_mul(height);
-        let needed = pixel_count.saturating_mul(4);
+        let Some(pixel_count) = width.checked_mul(height) else {
+            return self.frozen_exposure_advice(0);
+        };
+        let Some(needed) = pixel_count.checked_mul(4) else {
+            return self.frozen_exposure_advice(0);
+        };
         if pixel_count == 0 || rgba.len() < needed {
             return self.frozen_exposure_advice(0);
         }
@@ -316,7 +334,9 @@ impl Isp3aController {
             self.gain_q8 = self.config.min_gain_q8;
         } else {
             self.exposure_time_us = self.config.max_exposure_us;
-            let needed_gain = ((new_total * 256) / self.config.max_exposure_us.max(1) as u64) as u16;
+            let needed_gain = ((new_total.saturating_mul(256))
+                / self.config.max_exposure_us.max(1) as u64)
+                .min(u16::MAX as u64) as u16;
             self.gain_q8 = needed_gain.clamp(self.config.min_gain_q8, self.config.max_gain_q8);
         }
 
@@ -341,8 +361,12 @@ impl Isp3aController {
         width: usize,
         height: usize,
     ) -> WhiteBalanceGains {
-        let pixel_count = width.saturating_mul(height);
-        let needed = pixel_count.saturating_mul(4);
+        let Some(pixel_count) = width.checked_mul(height) else {
+            return self.wb_gains;
+        };
+        let Some(needed) = pixel_count.checked_mul(4) else {
+            return self.wb_gains;
+        };
         if pixel_count == 0 || rgba.len() < needed {
             return self.wb_gains;
         }
@@ -365,9 +389,9 @@ impl Isp3aController {
         let min_g = self.config.awb_min_gain_q8 as u64;
         let max_g = self.config.awb_max_gain_q8 as u64;
 
-        let target_r = ((total_avg * 256) / r_sum.max(1)).clamp(min_g, max_g);
-        let target_g = ((total_avg * 256) / g_sum.max(1)).clamp(min_g, max_g);
-        let target_b = ((total_avg * 256) / b_sum.max(1)).clamp(min_g, max_g);
+        let target_r = (total_avg.saturating_mul(256) / r_sum.max(1)).clamp(min_g, max_g);
+        let target_g = (total_avg.saturating_mul(256) / g_sum.max(1)).clamp(min_g, max_g);
+        let target_b = (total_avg.saturating_mul(256) / b_sum.max(1)).clamp(min_g, max_g);
 
         let alpha = self.config.awb_alpha_q8.clamp(1, 256) as u64;
         let inv_alpha = 256 - alpha;
@@ -512,10 +536,10 @@ fn apply_blurred_mask_rgba8(
 
     let mut by = 0usize;
     while by < height {
-        let y_end = (by + bs).min(height);
+        let y_end = by.saturating_add(bs).min(height);
         let mut bx = 0usize;
         while bx < width {
-            let x_end = (bx + bs).min(width);
+            let x_end = bx.saturating_add(bs).min(width);
             let mut r_sum = 0u64;
             let mut g_sum = 0u64;
             let mut b_sum = 0u64;

@@ -173,6 +173,7 @@ class ClassifierTest(unittest.TestCase):
             (['kernel-arm64/src/main.rs'], 'kernel_change'),
             (['limine.cfg'], 'bootloader_limine'),
             (['bootloader/limine/boot.c'], 'bootloader_limine'),
+            (['spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256'], 'abi_pin'),
             (['spec/abi_inputs.sha256'], 'abi_pin'),
             (['crates/sex-pdx/src/crash_log.rs'], 'abi_crate:sex-pdx'),
             (['crates/organza/src/lib.rs'], 'abi_crate:organza'),

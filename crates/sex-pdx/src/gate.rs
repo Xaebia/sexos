@@ -37,6 +37,12 @@ pub const DENIED: u64 = u64::MAX;
 
 /// Export numbers in use. Each service picks from its own space.
 pub const EXPORT_PING: u64 = 1;
+/// Production block metadata (`apps/sexdrive/src/gate_meta.rs` -> `servers/sexfiles`).
+pub const EXPORT_BLOCK_META: u64 = 2;
+/// Lock-free Bell mixer state and notification generation (`servers/sexbell` -> `silk-shell`, `silkbar`).
+pub const EXPORT_BELL_STATE: u64 = 3;
+/// Lock-free Wi-Fi status snapshot (`servers/sexnet` -> `silk-shell`).
+pub const EXPORT_NET_WIFI_STATE: u64 = 4;
 /// In a build with `SEXOS_GATE_FAULT_PROBE=1`, SexDrive's ping faults on this argument,
 /// so Files can show that a dying callee hands back [`PEER_DIED`] and leaves it running.
 pub const PING_FAULT: u64 = 0xFA17_FA17;

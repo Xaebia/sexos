@@ -7,6 +7,7 @@
 //! symbols. Shaping and bidi (sex-shape) join later; interface strings are drawn in
 //! logical order with pair kerning.
 use alloc::collections::BTreeMap;
+#[cfg(feature = "color-emoji")]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -41,8 +42,138 @@ pub struct Glyph {
     pub coverage: Vec<u8>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// Borrowed view of a cached glyph backed directly by the contiguous arena.
+#[derive(Clone, Copy, Debug)]
+pub struct GlyphRef<'a> {
+    pub w: usize,
+    pub h: usize,
+    /// Pixels from the pen position to the bitmap's left edge (negative: left of it).
+    pub left: i32,
+    /// Pixels from the baseline up to the bitmap's top edge.
+    pub top: i32,
+    pub coverage: &'a [u8],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Key { font: u8, glyph: u16, size: u32, phase: u8, style: u8, dark: bool }
+
+const EMPTY_SLOT: u32 = u32::MAX;
+const INITIAL_SLOTS: usize = 256;
+
+#[inline]
+fn hash_key(k: Key) -> u64 {
+    let lo = (k.size as u64)
+        | ((k.glyph as u64) << 32)
+        | ((k.font as u64) << 48)
+        | ((k.phase as u64) << 56);
+    let hi = (k.style as u64) | ((k.dark as u64) << 8);
+    let mut h = lo ^ hi.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^ (h >> 31)
+}
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    key: Key,
+    offset: u32,
+    len: u32,
+    w: u32,
+    h: u32,
+    left: i32,
+    top: i32,
+}
+
+/// One generation of the flat open-addressed, contiguous-arena glyph cache.
+struct GlyphGen {
+    /// Power-of-two table mapping hash slot -> index in `entries` (or `EMPTY_SLOT`).
+    slots: Vec<u32>,
+    entries: Vec<CacheEntry>,
+    /// Single contiguous bitmap arena holding every cached glyph in this generation.
+    arena: Vec<u8>,
+}
+
+impl GlyphGen {
+    fn new() -> Self {
+        Self { slots: Vec::new(), entries: Vec::new(), arena: Vec::new() }
+    }
+
+    #[inline]
+    fn find_slot(&self, key: Key) -> (usize, Option<usize>) {
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash_key(key) as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot == EMPTY_SLOT {
+                return (idx, None);
+            }
+            let entry_idx = slot as usize;
+            if self.entries[entry_idx].key == key {
+                return (idx, Some(entry_idx));
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Grows `slots` if needed to keep load <= 70%. Returns `true` if `slots` changed.
+    fn ensure_room_for_one(&mut self) -> bool {
+        if self.slots.is_empty() {
+            self.slots.resize(INITIAL_SLOTS, EMPTY_SLOT);
+            return true;
+        }
+        if (self.entries.len() + 1) * 10 > self.slots.len() * 7 {
+            let new_cap = self.slots.len() * 2;
+            self.slots.clear();
+            self.slots.resize(new_cap, EMPTY_SLOT);
+            let mask = new_cap - 1;
+            for (ei, e) in self.entries.iter().enumerate() {
+                let mut idx = (hash_key(e.key) as usize) & mask;
+                while self.slots[idx] != EMPTY_SLOT {
+                    idx = (idx + 1) & mask;
+                }
+                self.slots[idx] = ei as u32;
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn insert_at(&mut self, slot_idx: usize, entry: CacheEntry) -> usize {
+        let ei = self.entries.len();
+        self.entries.push(entry);
+        self.slots[slot_idx] = ei as u32;
+        ei
+    }
+
+    fn insert(&mut self, entry: CacheEntry) -> usize {
+        self.ensure_room_for_one();
+        let (slot_idx, _) = self.find_slot(entry.key);
+        self.insert_at(slot_idx, entry)
+    }
+
+    #[inline]
+    fn get_ref(&self, entry_idx: usize) -> GlyphRef<'_> {
+        let e = &self.entries[entry_idx];
+        let start = e.offset as usize;
+        let end = start + e.len as usize;
+        GlyphRef {
+            w: e.w as usize,
+            h: e.h as usize,
+            left: e.left,
+            top: e.top,
+            coverage: &self.arena[start..end],
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.arena.clear();
+        self.slots.fill(EMPTY_SLOT);
+    }
+}
 
 /// Subpixel positions a glyph is drawn at: quarter pixels.
 const PHASES: i32 = 4;
@@ -50,8 +181,14 @@ const PHASES: i32 = 4;
 pub struct Fonts {
     /// The eight Geist faces, by [`Face::id`].
     geist: [Option<Font<'static>>; 8],
-    cache: BTreeMap<Key, Glyph>,
-    cached_bytes: usize,
+    /// Two-generation arena cache: bounded at `CACHE_BYTES` with smooth promotion
+    /// from `warm` to `hot` instead of clearing everything at once.
+    hot: GlyphGen,
+    warm: GlyphGen,
+    /// Scratch bitmap for rare glyphs larger than one generation (`GEN_BYTES`).
+    oversize: Vec<u8>,
+    /// Reusable buffer backing the legacy `Option<&Glyph>` methods.
+    last_glyph: Glyph,
     acc: Vec<i32>,
     /// Colour emoji (Noto Color Emoji), for characters no outline font has.
     #[cfg(feature = "color-emoji")]
@@ -61,9 +198,11 @@ pub struct Fonts {
     emoji_images: BTreeMap<(u32, u32), Vec<u32>>,
 }
 
-/// Glyph bitmaps kept before the cache starts over (a window of text at three sizes
-/// fits several times over).
+/// Total glyph bitmap budget across both generations (a window of text at three
+/// sizes fits several times over).
 const CACHE_BYTES: usize = 4 << 20;
+/// Budget per cache generation.
+const GEN_BYTES: usize = CACHE_BYTES / 2;
 
 impl Default for Fonts {
     fn default() -> Self { Self::new() }
@@ -72,6 +211,143 @@ impl Default for Fonts {
 /// Font ids from here up are faces of the shared stack (`sex_font::stack`).
 const STACK: u8 = 200;
 
+fn lookup_font<'a>(geist: &'a [Option<Font<'static>>; 8], id: u8) -> Option<&'a Font<'static>> {
+    match id {
+        0..=7 => geist[id as usize].as_ref(),
+        STACK.. => sex_font::stack::picked(id - STACK),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn glyph_for_ref_parts<'a>(
+    geist: &[Option<Font<'static>>; 8],
+    hot: &'a mut GlyphGen,
+    warm: &'a mut GlyphGen,
+    oversize: &'a mut Vec<u8>,
+    acc: &mut Vec<i32>,
+    id: u8,
+    g: GlyphId,
+    face: Face,
+    px: f32,
+    phase: u8,
+    ink: u32,
+) -> Option<GlyphRef<'a>> {
+    let size = Fonts::units(px);
+    let synth = Fonts::synth(id, face);
+    let render = Render::ui_for(ink);
+    let key = Key { font: id, glyph: g.0, size, phase, style: if id < 8 { 0 } else { face.style.index() as u8 }, dark: render.darken };
+
+    // Single open-addressed probe against the hot generation.
+    let hot_slot = if !hot.slots.is_empty() {
+        let (slot_idx, hit) = hot.find_slot(key);
+        if let Some(entry_idx) = hit {
+            return Some(hot.get_ref(entry_idx));
+        }
+        Some(slot_idx)
+    } else {
+        None
+    };
+
+    // On hot miss, check the warm generation and promote without re-rasterizing.
+    if !warm.slots.is_empty() {
+        if let (_, Some(entry_idx)) = warm.find_slot(key) {
+            let we = warm.entries[entry_idx];
+            let start = we.offset as usize;
+            let end = start + we.len as usize;
+            if hot.arena.len().checked_add(we.len as usize).is_some_and(|n| n <= GEN_BYTES) {
+                let off = hot.arena.len() as u32;
+                hot.arena.extend_from_slice(&warm.arena[start..end]);
+                let new_entry = CacheEntry { offset: off, ..we };
+                let new_idx = if let Some(slot_idx) = hot_slot {
+                    if hot.ensure_room_for_one() {
+                        let (s, _) = hot.find_slot(key);
+                        hot.insert_at(s, new_entry)
+                    } else {
+                        hot.insert_at(slot_idx, new_entry)
+                    }
+                } else {
+                    hot.insert(new_entry)
+                };
+                return Some(hot.get_ref(new_idx));
+            }
+            return Some(warm.get_ref(entry_idx));
+        }
+    }
+
+    let font = lookup_font(geist, id)?;
+    let asc = font.ascender(size) / 256 + 2;
+    let desc = -font.descender(size) / 256 + 2;
+    let adv = font.advance_synthetic(g, size, synth) / 256;
+    // Room for overhang, and for a synthetic lean (about a fifth of the ascent).
+    let pad = (px as i32) / 3 + 2 + if synth.slant != 0 { asc / 4 } else { 0 };
+    let w = (adv + 2 * pad).max(1) as usize;
+    let h = (asc + desc).max(1) as usize;
+    let need_len = w.checked_mul(h)?;
+    let need = sex_font::raster::scratch_len(w, h);
+    if acc.len() < need { acc.resize(need, 0); }
+    let x = pad * 256 + phase as i32 * 256 / PHASES;
+
+    if need_len > GEN_BYTES {
+        if oversize.len() < need_len {
+            oversize.resize(need_len, 0);
+        } else {
+            oversize[..need_len].fill(0);
+        }
+        let drawn = font.draw_rendered(g, size, x, asc * 256, w, h, &mut acc[..need], &mut oversize[..need_len], synth, render);
+        if !drawn { return None; }
+        return Some(GlyphRef { w, h, left: -pad, top: asc, coverage: &oversize[..need_len] });
+    }
+
+    let rotated = hot.arena.len() + need_len > GEN_BYTES;
+    if rotated {
+        core::mem::swap(hot, warm);
+        hot.clear();
+    }
+    let start = hot.arena.len();
+    hot.arena.resize(start + need_len, 0);
+    let drawn = font.draw_rendered(
+        g,
+        size,
+        x,
+        asc * 256,
+        w,
+        h,
+        &mut acc[..need],
+        &mut hot.arena[start..start + need_len],
+        synth,
+        render,
+    );
+    if !drawn {
+        hot.arena.truncate(start);
+        return None;
+    }
+    let entry = CacheEntry {
+        key,
+        offset: start as u32,
+        len: need_len as u32,
+        w: w as u32,
+        h: h as u32,
+        left: -pad,
+        top: asc,
+    };
+    let entry_idx = if !rotated {
+        if let Some(slot_idx) = hot_slot {
+            if hot.ensure_room_for_one() {
+                let (s, _) = hot.find_slot(key);
+                hot.insert_at(s, entry)
+            } else {
+                hot.insert_at(slot_idx, entry)
+            }
+        } else {
+            hot.insert(entry)
+        }
+    } else {
+        hot.insert(entry)
+    };
+    Some(hot.get_ref(entry_idx))
+}
+
 impl Fonts {
     pub fn new() -> Fonts {
         Fonts {
@@ -79,8 +355,10 @@ impl Fonts {
                 let style = Style { bold: i & 1 != 0, italic: i & 2 != 0 };
                 sex_font::resolve_geist_style(i >= 4, style).and_then(Font::new)
             }),
-            cache: BTreeMap::new(),
-            cached_bytes: 0,
+            hot: GlyphGen::new(),
+            warm: GlyphGen::new(),
+            oversize: Vec::new(),
+            last_glyph: Glyph { w: 0, h: 0, left: 0, top: 0, coverage: Vec::new() },
             acc: Vec::new(),
             #[cfg(feature = "color-emoji")]
             emoji: sex_font::fallback::ColorEmoji::embedded(),
@@ -125,12 +403,16 @@ impl Fonts {
 
     fn primary(&self, face: Face) -> Option<&Font<'static>> { self.geist[face.id() as usize].as_ref() }
 
+    #[inline]
+    fn has_emoji(&self, c: char) -> bool {
+        #[cfg(feature = "color-emoji")]
+        { self.emoji.as_ref().is_some_and(|e| e.has(c as u32)) }
+        #[cfg(not(feature = "color-emoji"))]
+        { let _ = c; false }
+    }
+
     fn font(&self, id: u8) -> Option<&Font<'static>> {
-        match id {
-            0..=7 => self.geist[id as usize].as_ref(),
-            STACK.. => sex_font::stack::picked(id - STACK),
-            _ => None,
-        }
+        lookup_font(&self.geist, id)
     }
 
     /// Which font draws `c` in `face`, and its glyph. Geist fonts come in every
@@ -178,72 +460,121 @@ impl Fonts {
         libm::ceilf((a + d) * 1.15)
     }
 
-    /// The advance of each character of `text` in pixels, kerning included.
-    /// Shapes Arabic contextual forms and Lam-Alef ligatures so advances match
-    /// rendered glyphs, while keeping `out.len() == text.chars().count()`.
-    pub fn advances(&self, face: Face, px: f32, text: &str, out: &mut Vec<f32>) {
+    /// Single-character advance in pixels with optional kerning against `prev`.
+    #[inline]
+    fn step_advance(
+        &self,
+        face: Face,
+        px: f32,
+        s: u32,
+        prev: &mut Option<(u8, GlyphId)>,
+        c: char,
+    ) -> f32 {
+        let r = self.resolve(face, c);
+        let (mut adv, font) = match r {
+            // Variation selectors and joiners take no room (emoji presentation is the default).
+            _ if Self::invisible(c) => (0, r.and_then(|(id, _)| self.font(id))),
+            Some((id, g)) => {
+                let font = self.font(id);
+                (font.map_or(0, |f| f.advance_synthetic(g, s, Self::synth(id, face))), font)
+            }
+            // An emoji takes its square and a little room.
+            None if self.has_emoji(c) => (((Self::emoji_side(px) as f32 + px * 0.1) * 256.0) as i32, None),
+            // Missing glyphs take the width of a box.
+            None => ((px * 0.6 * 256.0) as i32, None),
+        };
+        if let (Some((pi, pg)), Some((id, g))) = (*prev, r) {
+            if pi == id {
+                if let Some(f) = font {
+                    adv += f.kerning(pg, g, s);
+                }
+            }
+        }
+        *prev = r;
+        adv as f32 / 256.0
+    }
+
+    /// Visits `(byte_index, ch, advance_px)` for each logical character of `text`,
+    /// shaping Arabic contextual forms and Lam-Alef ligatures without allocating on
+    /// non-Arabic text.
+    #[inline]
+    pub fn visit_advances(&self, face: Face, px: f32, text: &str, mut f: impl FnMut(usize, char, f32)) {
         if sex_font::needs_arabic_shaping(text) {
             let (shaped, offsets) = sex_font::shape_arabic_with_offsets(text);
             let s = Self::units(px);
             let mut prev: Option<(u8, GlyphId)> = None;
-            let mut shaped_adv = Vec::with_capacity(offsets.len());
-            for c in shaped.chars() {
-                let r = self.resolve(face, c);
-                let mut adv = match r {
-                    _ if Self::invisible(c) => 0,
-                    Some((id, g)) => self.font(id).map_or(0, |f| f.advance_synthetic(g, s, Self::synth(id, face))),
-                    None if self.is_emoji(face, c) => ((Self::emoji_side(px) as f32 + px * 0.1) * 256.0) as i32,
-                    None => (px * 0.6 * 256.0) as i32,
-                };
-                if let (Some((pi, pg)), Some((id, g))) = (prev, r) {
-                    if pi == id { if let Some(f) = self.font(id) { adv += f.kerning(pg, g, s); } }
-                }
-                shaped_adv.push(adv as f32 / 256.0);
-                prev = r;
-            }
+            let mut shaped_chars = shaped.chars();
+            let mut off_idx = 0usize;
             // Map back to 1 advance per logical char (Lam-Alef assigns ligature width to Lam, 0 to Alef).
-            let mut si = 0usize;
-            for (byte_idx, _) in text.char_indices() {
-                let mut sum = 0.0;
-                while si < offsets.len() && offsets[si] == byte_idx {
-                    sum += shaped_adv[si];
-                    si += 1;
+            for (byte_idx, ch) in text.char_indices() {
+                let mut sum = 0.0f32;
+                while off_idx < offsets.len() && offsets[off_idx] == byte_idx {
+                    if let Some(sc) = shaped_chars.next() {
+                        sum += self.step_advance(face, px, s, &mut prev, sc);
+                    }
+                    off_idx += 1;
                 }
-                out.push(sum);
+                f(byte_idx, ch, sum);
             }
             return;
         }
-        self.advances_raw(face, px, text, out);
+        self.visit_advances_raw(face, px, text, f);
+    }
+
+    /// Visits `(byte_index, ch, advance_px)` for an already-shaped / visual string
+    /// with zero heap allocations.
+    #[inline]
+    pub fn visit_advances_raw(&self, face: Face, px: f32, text: &str, mut f: impl FnMut(usize, char, f32)) {
+        let s = Self::units(px);
+        let mut prev: Option<(u8, GlyphId)> = None;
+        for (byte_idx, c) in text.char_indices() {
+            let adv = self.step_advance(face, px, s, &mut prev, c);
+            f(byte_idx, c, adv);
+        }
+    }
+
+    /// The advance of each character of `text` in pixels, kerning included.
+    /// Shapes Arabic contextual forms and Lam-Alef ligatures so advances match
+    /// rendered glyphs, while keeping `out.len() == text.chars().count()`.
+    pub fn advances(&self, face: Face, px: f32, text: &str, out: &mut Vec<f32>) {
+        self.visit_advances(face, px, text, |_, _, a| out.push(a));
     }
 
     /// Raw advances for an already-shaped / visual string.
     pub fn advances_raw(&self, face: Face, px: f32, text: &str, out: &mut Vec<f32>) {
-        let s = Self::units(px);
-        let mut prev: Option<(u8, GlyphId)> = None;
-        for c in text.chars() {
-            let r = self.resolve(face, c);
-            let mut adv = match r {
-                // Variation selectors and joiners take no room (emoji presentation is the default).
-                _ if Self::invisible(c) => 0,
-                Some((id, g)) => self.font(id).map_or(0, |f| f.advance_synthetic(g, s, Self::synth(id, face))),
-                // An emoji takes its square and a little room.
-                None if self.is_emoji(face, c) => ((Self::emoji_side(px) as f32 + px * 0.1) * 256.0) as i32,
-                // Missing glyphs take the width of a box.
-                None => (px * 0.6 * 256.0) as i32,
-            };
-            if let (Some((pi, pg)), Some((id, g))) = (prev, r) {
-                if pi == id { if let Some(f) = self.font(id) { adv += f.kerning(pg, g, s); } }
-            }
-            out.push(adv as f32 / 256.0);
-            prev = r;
-        }
+        self.visit_advances_raw(face, px, text, |_, _, a| out.push(a));
     }
 
-    /// The width of `text` in pixels.
+    /// The width of `text` in pixels (zero heap allocations on non-Arabic text).
     pub fn measure(&self, face: Face, px: f32, text: &str) -> f32 {
-        let mut v = Vec::new();
-        self.advances(face, px, text, &mut v);
-        v.iter().sum()
+        let mut width = 0.0f32;
+        self.visit_advances(face, px, text, |_, _, a| width += a);
+        width
+    }
+
+    /// Borrowed glyph view for `c` at `px` with quarter-pixel `phase`, backed directly
+    /// by the contiguous glyph cache arena (dark ink).
+    pub fn glyph_ref(&mut self, face: Face, c: char, px: f32, phase: u8) -> Option<GlyphRef<'_>> {
+        self.glyph_for_ref(face, c, px, phase, 0)
+    }
+
+    /// [`Fonts::glyph_ref`] for ink of colour `ink` (`0xRRGGBB`), returning a direct
+    /// slice into the contiguous arena with zero per-glyph heap allocations.
+    pub fn glyph_for_ref(&mut self, face: Face, c: char, px: f32, phase: u8, ink: u32) -> Option<GlyphRef<'_>> {
+        let (id, g) = self.resolve(face, c)?;
+        glyph_for_ref_parts(
+            &self.geist,
+            &mut self.hot,
+            &mut self.warm,
+            &mut self.oversize,
+            &mut self.acc,
+            id,
+            g,
+            face,
+            px,
+            phase,
+            ink,
+        )
     }
 
     /// The glyph for `c` at `px` with the pen `phase` quarters of a pixel right of a
@@ -256,32 +587,26 @@ impl Fonts {
     /// sizes, and stem darkening only for dark ink (`sex_font::Render::ui_for`).
     pub fn glyph_for(&mut self, face: Face, c: char, px: f32, phase: u8, ink: u32) -> Option<&Glyph> {
         let (id, g) = self.resolve(face, c)?;
-        let size = Self::units(px);
-        let synth = Self::synth(id, face);
-        let render = Render::ui_for(ink);
-        let key = Key { font: id, glyph: g.0, size, phase, style: if id < 8 { 0 } else { face.style.index() as u8 }, dark: render.darken };
-        if !self.cache.contains_key(&key) {
-            if self.cached_bytes > CACHE_BYTES { self.cache.clear(); self.cached_bytes = 0; }
-            let font = self.font(id)?;
-            let asc = font.ascender(size) / 256 + 2;
-            let desc = -font.descender(size) / 256 + 2;
-            let adv = font.advance_synthetic(g, size, synth) / 256;
-            // Room for overhang, and for a synthetic lean (about a fifth of the ascent).
-            let pad = (px as i32) / 3 + 2 + if synth.slant != 0 { asc / 4 } else { 0 };
-            let w = (adv + 2 * pad).max(1) as usize;
-            let h = (asc + desc).max(1) as usize;
-            let need = sex_font::raster::scratch_len(w, h);
-            let mut acc = core::mem::take(&mut self.acc);
-            if acc.len() < need { acc.resize(need, 0); }
-            let mut coverage = vec![0u8; w * h];
-            let x = pad * 256 + phase as i32 * 256 / PHASES;
-            let drawn = self.font(id).map_or(false, |font| font.draw_rendered(g, size, x, asc * 256, w, h, &mut acc[..need], &mut coverage, synth, render));
-            self.acc = acc;
-            if !drawn { return None; }
-            self.cached_bytes += coverage.len() + 32;
-            self.cache.insert(key, Glyph { w, h, left: -pad, top: asc, coverage });
-        }
-        self.cache.get(&key)
+        let g = glyph_for_ref_parts(
+            &self.geist,
+            &mut self.hot,
+            &mut self.warm,
+            &mut self.oversize,
+            &mut self.acc,
+            id,
+            g,
+            face,
+            px,
+            phase,
+            ink,
+        )?;
+        self.last_glyph.w = g.w;
+        self.last_glyph.h = g.h;
+        self.last_glyph.left = g.left;
+        self.last_glyph.top = g.top;
+        self.last_glyph.coverage.clear();
+        self.last_glyph.coverage.extend_from_slice(g.coverage);
+        Some(&self.last_glyph)
     }
 
     pub fn phase_of(x: f32) -> (i32, u8) {
@@ -294,50 +619,87 @@ impl Fonts {
     /// at spaces and after hyphens; a word longer than the width is cut where it must be.
     pub fn wrap(&self, face: Face, px: f32, text: &str, width: f32) -> Vec<(usize, usize)> {
         let mut lines = Vec::new();
+        let mut pending: Vec<(usize, f32)> = Vec::new();
+        let emit_line = |lines: &mut Vec<(usize, usize)>, para_start: usize, para: &str, start: usize, cut: usize| {
+            let (mut a, mut b) = (start, cut);
+            // Spaces at a break belong to no line.
+            while b > a && para.as_bytes()[b - 1] == b' ' { b -= 1; }
+            while a < b && para.as_bytes()[a] == b' ' && start > 0 { a += 1; }
+            lines.push((para_start + a, para_start + b));
+        };
         for (para_start, para) in split_keep(text) {
-            let mut adv = Vec::new();
-            self.advances(face, px, para, &mut adv);
-            let idx: Vec<usize> = para.char_indices().map(|(i, _)| i).collect();
-            let mut start = 0usize; // char index
-            while start < idx.len() {
-                let mut x = 0.0;
-                let mut last_break: Option<usize> = None;
-                let mut end = start;
-                while end < idx.len() {
-                    let c = para[idx[end]..].chars().next().unwrap();
-                    if x + adv[end] > width && end > start {
-                        break;
-                    }
-                    x += adv[end];
-                    if c == ' ' || c == '-' { last_break = Some(end + 1); }
-                    end += 1;
-                }
-                let cut = if end >= idx.len() { idx.len() } else { last_break.filter(|b| *b > start).unwrap_or(end.max(start + 1)) };
-                let byte = |ci: usize| if ci >= idx.len() { para.len() } else { idx[ci] };
-                let (mut a, mut b) = (byte(start), byte(cut));
-                // Spaces at a break belong to no line.
-                while b > a && para.as_bytes()[b - 1] == b' ' { b -= 1; }
-                while a < b && para.as_bytes()[a] == b' ' && start > 0 { a += 1; }
-                lines.push((para_start + a, para_start + b));
-                start = cut;
+            if para.is_empty() {
+                lines.push((para_start, para_start));
+                continue;
             }
-            if para.is_empty() { lines.push((para_start, para_start)); }
+            pending.clear();
+            let mut start = 0usize;
+            let mut x = 0.0f32;
+            let mut line_len = 0usize;
+            let mut last_break: Option<usize> = None;
+            self.visit_advances(face, px, para, |byte_idx, c, adv| {
+                if line_len > 0 && x + adv > width {
+                    if let Some(brk) = last_break {
+                        emit_line(&mut lines, para_start, para, start, brk);
+                        start = brk;
+                        last_break = None;
+                        x = 0.0;
+                        line_len = 0;
+                        for &(pb, padv) in &pending {
+                            if line_len > 0 && x + padv > width {
+                                emit_line(&mut lines, para_start, para, start, pb);
+                                start = pb;
+                                x = padv;
+                                line_len = 1;
+                            } else {
+                                x += padv;
+                                line_len += 1;
+                            }
+                        }
+                        pending.clear();
+                        if line_len > 0 && x + adv > width {
+                            emit_line(&mut lines, para_start, para, start, byte_idx);
+                            start = byte_idx;
+                            x = 0.0;
+                            line_len = 0;
+                        }
+                    } else {
+                        emit_line(&mut lines, para_start, para, start, byte_idx);
+                        start = byte_idx;
+                        x = 0.0;
+                        line_len = 0;
+                    }
+                }
+                x += adv;
+                line_len += 1;
+                if c == ' ' || c == '-' {
+                    last_break = Some(byte_idx + 1);
+                    pending.clear();
+                } else if last_break.is_some() {
+                    pending.push((byte_idx, adv));
+                }
+            });
+            if line_len > 0 {
+                emit_line(&mut lines, para_start, para, start, para.len());
+            }
         }
         lines
     }
 
     /// `text` cut to `width` pixels with an ellipsis, as a byte length to keep.
+    /// Single-pass and zero heap allocations on non-Arabic text.
     pub fn fit(&self, face: Face, px: f32, text: &str, width: f32) -> Option<usize> {
-        if self.measure(face, px, text) <= width { return None; }
-        let ell = self.measure(face, px, "…");
-        let mut adv = Vec::new();
-        self.advances(face, px, text, &mut adv);
-        let mut x = 0.0;
-        for ((i, _), a) in text.char_indices().zip(adv) {
-            if x + a + ell > width { return Some(i); }
+        let mut ell_prev = None;
+        let ell = self.step_advance(face, px, Self::units(px), &mut ell_prev, '…');
+        let mut x = 0.0f32;
+        let mut cut: Option<usize> = None;
+        self.visit_advances(face, px, text, |i, _, a| {
+            if cut.is_none() && x + a + ell > width {
+                cut = Some(i);
+            }
             x += a;
-        }
-        Some(text.len())
+        });
+        if x <= width { None } else { Some(cut.unwrap_or(text.len())) }
     }
 }
 

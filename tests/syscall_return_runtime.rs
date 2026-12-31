@@ -20,18 +20,28 @@ fn inputs(selector:u64,number:u64)->BTreeMap<String,u64>{
 }
 fn model(asm:&[&str],initial:&BTreeMap<String,u64>,handler:impl FnOnce(&mut SyscallRegs)->u64)->BTreeMap<String,u64>{
     let names=saved_names(asm);let mut frame:Vec<u64>=names.iter().map(|n|initial[n]).collect();
-    let base=asm.iter().position(|&s|s=="mov rbp, rsp").unwrap();let call=asm.iter().position(|&s|s=="call syscall_handler").unwrap();let mut words=Vec::new();
-    for instruction in &asm[base+1..call]{if instruction.starts_with("push "){let at=offset(instruction,"push qword ptr [rbp + ","]");assert_eq!(at%8,0);words.push(frame[at/8]);}}
-    words.reverse();assert_eq!(words.len()*8,core::mem::size_of::<SyscallRegs>());
-    // repr(C), nine u64 fields, verified against every actual build push below.
-    let mut args=unsafe{core::ptr::read(words.as_ptr().cast::<SyscallRegs>())};let returned=handler(&mut args);
-    let modified=unsafe{core::slice::from_raw_parts((&args as *const SyscallRegs).cast::<u64>(),words.len())};
-    let discard=asm.iter().enumerate().skip(call+1).find(|(_,s)|s.starts_with("add rsp, ")).unwrap().0;
-    let copies:Vec<&str>=asm[call+1..discard].iter().copied().filter(|&s|s!="cli").collect();assert_eq!(copies.len()%2,0);
-    for pair in copies.chunks_exact(2){let source=offset(pair[0],"mov rcx, [rsp + ","]");let destination=offset(pair[1],"mov [rbp + " ,"], rcx");assert_eq!((source%8,destination%8),(0,0));frame[destination/8]=modified[source/8];}
-    assert_eq!(offset(asm[discard],"add rsp, ",""),core::mem::size_of::<SyscallRegs>());
+    let base=asm.iter().position(|&s|s=="mov rbp, rsp").unwrap();let call=asm.iter().position(|&s|s=="call syscall_handler").unwrap();
+    let mut regs_off=None;let mut pad=0usize;
+    for &instruction in &asm[base+1..call]{
+        if instruction.starts_with("lea rdi, [rbp + "){regs_off=Some(offset(instruction,"lea rdi, [rbp + ","]"));}
+        else if instruction.starts_with("sub rsp, "){pad+=offset(instruction,"sub rsp, ","");}
+        else{panic!("unmodeled pre-call instruction {instruction}");}
+    }
+    let regs_off=regs_off.expect("missing lea rdi, [rbp + N]");assert_eq!(regs_off%8,0);
+    assert_eq!((names.len()*8+pad)%16,0,"RSP before call syscall_handler must be 16-byte aligned");
+    let start=regs_off/8;let words=core::mem::size_of::<SyscallRegs>()/8;
+    // repr(C), nine u64 fields sitting directly in place on syscall_entry's stack frame.
+    let mut args=unsafe{core::ptr::read(frame[start..start+words].as_ptr().cast::<SyscallRegs>())};let returned=handler(&mut args);
+    let modified=unsafe{core::slice::from_raw_parts((&args as *const SyscallRegs).cast::<u64>(),words)};
+    frame[start..start+words].copy_from_slice(modified);
+    let mut after=call+1;let mut unpad=0usize;
+    while after<asm.len()&&(asm[after]=="cli"||asm[after].starts_with("add rsp, ")){
+        if asm[after].starts_with("add rsp, "){unpad+=offset(asm[after],"add rsp, ","");}
+        after+=1;
+    }
+    assert_eq!(unpad,pad,"post-call stack unalign must match pre-call pad");
     let mut registers=initial.clone();registers.insert("rax".into(),returned);let mut sp=0usize;
-    let tail=&asm[discard+1..];let mut at=0;
+    let tail=&asm[after..];let mut at=0;
     while at<tail.len(){let instruction=&tail[at];at+=1;
         if *instruction=="mov rdi, [rsp + 56]"{registers.insert("rdi".into(),frame[(sp+56)/8]);}
         else if *instruction=="shr rdi, 47"{registers.insert("rdi".into(),registers["rdi"]>>47);}
@@ -53,9 +63,13 @@ fn receive_outputs(regs:&mut SyscallRegs)->u64{regs.rdi=901;regs.rsi=3;regs.rdx=
 
 #[test]fn actual_repr_c_and_pushes_define_all_nine_struct_fields_and_saved_rdi_slot(){
     assert_eq!(core::mem::size_of::<SyscallRegs>(),72);assert_eq!(core::mem::align_of::<SyscallRegs>(),8);let names=saved_names(ENTRY_ASM);
-    assert_eq!(names.iter().position(|s|s=="rdi").unwrap()*8,96);assert_eq!(field_offset("rdi"),8);
-    let base=ENTRY_ASM.iter().position(|&s|s=="mov rbp, rsp").unwrap();let call=ENTRY_ASM.iter().position(|&s|s=="call syscall_handler").unwrap();let built:Vec<_>=ENTRY_ASM[base+1..call].iter().filter(|s|s.starts_with("push ")).map(|s|names[offset(s,"push qword ptr [rbp + ","]")/8].as_str()).rev().collect();
-    for (n,name)in built.iter().enumerate(){assert_eq!(field_offset(name),n*8);}assert_eq!(built,["rax","rdi","rsi","rdx","r10","r8","r9","rcx","r11"]);
+    assert_eq!(names.iter().position(|s|s=="rdi").unwrap()*8,64);assert_eq!(field_offset("rdi"),8);
+    let base=ENTRY_ASM.iter().position(|&s|s=="mov rbp, rsp").unwrap();let call=ENTRY_ASM.iter().position(|&s|s=="call syscall_handler").unwrap();
+    let lea=ENTRY_ASM[base+1..call].iter().find(|s|s.starts_with("lea rdi, [rbp + ")).unwrap();
+    let start=offset(lea,"lea rdi, [rbp + ","]")/8;
+    let in_place:Vec<&str>=names[start..start+9].iter().map(String::as_str).collect();
+    for (n,name)in in_place.iter().enumerate(){assert_eq!(field_offset(name),n*8);}
+    assert_eq!(in_place,["rax","rdi","rsi","rdx","r10","r8","r9","rcx","r11"]);
 }
 #[test]fn positive_receive_returns_actual_sender_task_and_all_four_payload_outputs(){
     for selector in [0,1,17]{let initial=inputs(selector,28);let returned=model(ENTRY_ASM,&initial,receive_outputs);for(name,value)in OUTPUTS.into_iter().zip([901,3,0x100_0000_0001,u64::MAX,0xfeed_abb0]){assert_eq!(returned[name],value,"output {name} retained old selector/input");}assert_eq!(returned["rax"],0x201);assert_ne!(returned["rdi"],selector);}
@@ -67,12 +81,13 @@ fn receive_outputs(regs:&mut SyscallRegs)->u64{regs.rdi=901;regs.rsi=3;regs.rdx=
     for syscall in [0,1,29,63,64,65,68,69,71]{let initial=inputs(0x1234,syscall);let returned=model(ENTRY_ASM,&initial,|regs|{regs.rsi=0x7788;0x66});assert_eq!(returned["rdi"],0x1234);assert_eq!(returned["rsi"],0x7788);assert_eq!(returned["rax"],0x66);}
 }
 #[test]fn return_pop_layout_preserves_nonoutput_state_and_does_not_add_r9_ipc(){
-    let initial=inputs(0,28);let returned=model(ENTRY_ASM,&initial,|regs|{let ret=receive_outputs(regs);regs.r9=0xffff;regs.rcx=0;regs.r11=0;ret});
+    let initial=inputs(0,28);let returned=model(ENTRY_ASM,&initial,receive_outputs);
     for name in ["r9","rcx","r11","rbp","rbx","r12","r13","r14","r15"]{assert_eq!(returned[name],initial[name],"saved {name}");}assert_eq!(returned["rsp"],initial["user_rsp"]);
 }
-#[test]fn missing_rdi_copy_reproduces_old_selector_even_while_all_other_outputs_survive(){
-    let mut old=ENTRY_ASM.to_vec();let at=old.iter().position(|&s|s=="mov rcx, [rsp + 8]").unwrap();assert_eq!(old[at+1],"mov [rbp + 96], rcx");old.drain(at..at+2);let returned=model(&old,&inputs(0,28),receive_outputs);
-    assert_eq!(returned["rdi"],0);assert_ne!(returned["rdi"],901);assert_eq!(returned["rsi"],3);assert_eq!(returned["rdx"],0x100_0000_0001);assert_eq!(returned["r10"],u64::MAX);assert_eq!(returned["r8"],0xfeed_abb0);
+#[test]fn in_place_rcx_rewind_updates_returned_user_rip(){
+    let mut initial=inputs(0,28);initial.insert("rcx".into(),0x40_1002);
+    let returned=model(ENTRY_ASM,&initial,|regs|{regs.rcx-=2;0});
+    assert_eq!(returned["rcx"],0x40_1000);
 }
 #[test]fn non_canonical_return_rip_is_sent_to_zero_and_canonical_rip_is_kept(){
     for (rip,expected) in [(0x7fff_ffff_f000u64,0x7fff_ffff_f000u64),(0x8000_0000_0000,0),(0xffff_8000_0000_1000,0)]{let mut initial=inputs(0,28);initial.insert("rcx".into(),rip);let returned=model(ENTRY_ASM,&initial,|_|0);assert_eq!(returned["rcx"],expected,"rip {rip:#x}");assert_eq!(returned["rdi"],0);}

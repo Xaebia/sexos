@@ -10,7 +10,6 @@
 use crate::bridge::{ClipboardBridge, HostClipboard};
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 pub const MAX_SURFACE_DIM: u32 = 4096;
@@ -611,19 +610,24 @@ impl DisplayBridge {
                     let wid = u32::from_le_bytes(req[4..8].try_into().unwrap());
                     let w = u16::from_le_bytes([req[16], req[17]]) as u32;
                     let h = u16::from_le_bytes([req[18], req[19]]) as u32;
-                    if w > 0 && h > 0 && w <= MAX_SURFACE_DIM && h <= MAX_SURFACE_DIM {
-                        self.committed.insert(
-                            wid,
-                            SurfaceFrame {
-                                surface_id: wid,
-                                title: String::from("X11 Window"),
-                                width: w,
-                                height: h,
-                                mapped: false,
-                                commits: 0,
-                                pixels: vec![0; (w * h) as usize],
-                            },
-                        );
+                    if w > 0 && h > 0 && w <= MAX_SURFACE_DIM && h <= MAX_SURFACE_DIM && (self.committed.len() < 64 || self.committed.contains_key(&wid)) {
+                        let Some(px_len) = (w as usize).checked_mul(h as usize) else { continue };
+                        let mut pixels = Vec::new();
+                        if pixels.try_reserve_exact(px_len).is_ok() {
+                            pixels.resize(px_len, 0);
+                            self.committed.insert(
+                                wid,
+                                SurfaceFrame {
+                                    surface_id: wid,
+                                    title: String::from("X11 Window"),
+                                    width: w,
+                                    height: h,
+                                    mapped: false,
+                                    commits: 0,
+                                    pixels,
+                                },
+                            );
+                        }
                     }
                 }
                 // MapWindow: wid @ 4
@@ -786,6 +790,7 @@ fn convert_shm_buffer(raw: &[u8], buf: &ShmBuffer) -> Option<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use crate::bridge::{ClipboardBridge, MemoryHostClipboard};
 
     fn wl_msg(obj: u32, op: u16, payload: &[u8]) -> Vec<u8> {

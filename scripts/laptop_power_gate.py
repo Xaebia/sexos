@@ -175,6 +175,14 @@ def main():
   fw=g['firmware']()
   if fw.count('B')<2:raise RuntimeError(f'_BCM did not run twice: {fw!r}')
   if fw.count('P')<2:raise RuntimeError(f'touchpad and controller _PS0 did not run: {fw!r}')
+  # Sleep from the launcher, with the lid open: the power button wakes it. The launcher is still open then.
+  s=len(g['text']());palette_select(key,'Sleep',commands);g['q'].key('ret')
+  g['wait'](r'\[shell\.sleep\] enter=1 by=launcher ok=1',s,30)
+  g['wait'](r'\[sexdrive\.sleep\] (?:disk=\S+ )?asleep=1 flush=0x0',s,30)
+  s=len(g['text']());g['q'].cmd('system_powerdown')
+  g['wait'](r'\[shell\.sleep\] enter=0 by=power_button ok=1',s,30)
+  g['wait'](r'\[sexdrive\.sleep\] (?:disk=\S+ )?asleep=0 ',s,30)
+  g['q'].key('esc');time.sleep(2)
   # The power button opens the power dialog; Enter shuts down cleanly.
   s=len(g['text']());g['q'].cmd('system_powerdown')
   g['wait'](r'\[acpi\.power_button\] pressed=1 to_desktop=1',s,30)

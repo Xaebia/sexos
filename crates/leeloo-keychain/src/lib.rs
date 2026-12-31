@@ -43,6 +43,29 @@ pub fn wipe(bytes: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
+pub(crate) struct ZeroVec(pub(crate) Vec<u8>);
+impl ZeroVec {
+    pub(crate) fn new() -> Self { Self(Vec::new()) }
+    pub(crate) fn with_capacity(cap: usize) -> Self { Self(Vec::with_capacity(cap)) }
+    pub(crate) fn extend_wiped(&mut self, data: &[u8]) {
+        let needed = self.0.len().checked_add(data.len()).expect("buffer size overflow");
+        if needed > self.0.capacity() {
+            let new_cap = needed.max(self.0.capacity().saturating_mul(2));
+            let mut next = Vec::with_capacity(new_cap);
+            next.extend_from_slice(&self.0);
+            wipe(&mut self.0);
+            self.0 = next;
+        }
+        self.0.extend_from_slice(data);
+    }
+    pub(crate) fn into_inner(mut self) -> Vec<u8> {
+        core::mem::take(&mut self.0)
+    }
+}
+impl Drop for ZeroVec {
+    fn drop(&mut self) { wipe(&mut self.0); }
+}
+
 /// What an entry holds. Cards always ask the person before each use (later).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { ApiKey, Password, Token, Card }
@@ -112,24 +135,24 @@ fn valid_label(l: &[u8]) -> bool {
     !l.is_empty() && l.len() <= 63 && l.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
         && l[0] != b'-' && l[l.len() - 1] != b'-'
 }
+fn valid_host(h: &[u8]) -> bool {
+    !h.is_empty() && h.len() <= HOST_MAX && h.split(|c| *c == b'.').all(valid_label)
+}
 /// A host name, or `*.` and a name with at least two labels (`*.example.com`, never
 /// `*.com` or a bare `*`).
 pub fn valid_pattern(p: &[u8]) -> bool {
     let (wild, name) = match p.strip_prefix(b"*.") { Some(rest) => (true, rest), None => (false, p) };
-    if name.is_empty() || name.len() > HOST_MAX { return false; }
-    let labels = name.split(|c| *c == b'.').count();
-    name.split(|c| *c == b'.').all(valid_label) && (!wild || labels >= 2)
+    valid_host(name) && (!wild || name.split(|c| *c == b'.').count() >= 2)
 }
 /// Whether `host` (a connection's TLS name) matches `pattern`. Case does not matter;
 /// `*.example.com` matches `a.example.com` and `a.b.example.com` but not
 /// `example.com`.
 pub fn host_matches(pattern: &[u8], host: &[u8]) -> bool {
-    if !valid_pattern(pattern) || host.is_empty() || host.len() > HOST_MAX { return false; }
+    if !valid_pattern(pattern) || !valid_host(host) { return false; }
     match pattern.strip_prefix(b"*.") {
         Some(domain) => host.len() > domain.len() + 1
             && host[host.len() - domain.len() - 1] == b'.'
-            && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain)
-            && valid_pattern(host),
+            && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain),
         None => host.eq_ignore_ascii_case(pattern),
     }
 }
@@ -176,31 +199,31 @@ fn next_placeholder(r: &[u8]) -> Option<(usize, usize, &'static [u8], &'static [
 /// or any with `%20` for the space, as in an address) replaced by
 /// `value`. Every placeholder must name this entry, and at least one must be there.
 pub fn fill(request: &[u8], name: &[u8], value: &[u8], max: usize) -> Result<Vec<u8>, FillError> {
-    let mut out = Vec::new();
+    let mut out = ZeroVec::new();
     let mut at = 0;
     let mut found = false;
-    let mut coded = Vec::new();
+    let mut coded = ZeroVec::new();
     while let Some((k, open, b64_suffix, url_suffix)) = next_placeholder(&request[at..]) {
         let start = at + k;
         let inner = start + open;
-        let Some(len) = find(&request[inner..], PLACEHOLDER_CLOSE) else { wipe(&mut out); wipe(&mut coded); return Err(FillError::Other) };
+        let Some(len) = find(&request[inner..], PLACEHOLDER_CLOSE) else { return Err(FillError::Other); };
         let said = &request[inner..inner + len];
         let v: &[u8] = if said == name { value }
-            else if said.strip_suffix(b64_suffix) == Some(name) { wipe(&mut coded); coded = base64(value); &coded }
-            else if said.strip_suffix(url_suffix) == Some(name) { wipe(&mut coded); coded = url_encode(value); &coded }
-            else if let Some(sasl) = sasl_form(said, name) { wipe(&mut coded); coded = sasl.encode(value); &coded }
-            else { wipe(&mut out); wipe(&mut coded); return Err(FillError::Other); };
-        if out.len() + (start - at) + v.len() > max { wipe(&mut out); wipe(&mut coded); return Err(FillError::TooLong); }
-        out.extend_from_slice(&request[at..start]);
-        out.extend_from_slice(v);
+            else if said.strip_suffix(b64_suffix) == Some(name) { coded = ZeroVec(base64(value)); &coded.0 }
+            else if said.strip_suffix(url_suffix) == Some(name) { coded = ZeroVec(url_encode(value)); &coded.0 }
+            else if let Some(sasl) = sasl_form(said, name) { coded = ZeroVec(sasl.encode(value)); &coded.0 }
+            else { return Err(FillError::Other); };
+        if out.0.len().saturating_add(start - at).saturating_add(v.len()) > max { return Err(FillError::TooLong); }
+        out.extend_wiped(&request[at..start]);
+        out.extend_wiped(v);
         at = inner + len + PLACEHOLDER_CLOSE.len();
         found = true;
     }
-    wipe(&mut coded);
+    drop(coded);
     if !found { return Err(FillError::Missing); }
-    if out.len() + request.len() - at > max { wipe(&mut out); return Err(FillError::TooLong); }
-    out.extend_from_slice(&request[at..]);
-    Ok(out)
+    if out.0.len().saturating_add(request.len() - at) > max { return Err(FillError::TooLong); }
+    out.extend_wiped(&request[at..]);
+    Ok(out.into_inner())
 }
 
 /// What a placeholder may add after the name for a mail sign-in (SASL, RFC 4616 and
@@ -215,14 +238,16 @@ pub const XOAUTH2_SUFFIX: &[u8] = b" xoauth2 ";
 enum Sasl<'a> { Plain(&'a [u8]), XOAuth2(&'a [u8]) }
 impl Sasl<'_> {
     fn encode(&self, value: &[u8]) -> Vec<u8> {
-        let mut raw = Vec::with_capacity(value.len() + 96);
+        let cap = match self {
+            Sasl::Plain(user) => 2 + user.len() + value.len(),
+            Sasl::XOAuth2(user) => 20 + user.len() + value.len(),
+        };
+        let mut raw = ZeroVec::with_capacity(cap);
         match self {
-            Sasl::Plain(user) => { raw.push(0); raw.extend_from_slice(user); raw.push(0); raw.extend_from_slice(value); }
-            Sasl::XOAuth2(user) => { raw.extend_from_slice(b"user="); raw.extend_from_slice(user); raw.extend_from_slice(b"\x01auth=Bearer "); raw.extend_from_slice(value); raw.extend_from_slice(b"\x01\x01"); }
+            Sasl::Plain(user) => { raw.0.push(0); raw.0.extend_from_slice(user); raw.0.push(0); raw.0.extend_from_slice(value); }
+            Sasl::XOAuth2(user) => { raw.0.extend_from_slice(b"user="); raw.0.extend_from_slice(user); raw.0.extend_from_slice(b"\x01auth=Bearer "); raw.0.extend_from_slice(value); raw.0.extend_from_slice(b"\x01\x01"); }
         }
-        let out = base64(&raw);
-        wipe(&mut raw);
-        out
+        base64(&raw.0)
     }
 }
 /// A user name a sign-in placeholder may carry: 1 to 254 printable bytes, no spaces
@@ -243,7 +268,10 @@ fn base64(data: &[u8]) -> Vec<u8> {
 }
 fn url_encode(data: &[u8]) -> Vec<u8> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = Vec::with_capacity(data.len());
+    let cap: usize = data.iter().map(|&b| {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { 1 } else { 3 }
+    }).sum();
+    let mut out = Vec::with_capacity(cap);
     for &b in data {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b);
@@ -273,7 +301,7 @@ impl Store {
         if let Some(old) = self.entries.iter_mut().find(|o| o.name == e.name) {
             e.created = old.created;
             core::mem::swap(old, &mut e);
-            if self.encode().len() > STORE_MAX {
+            if self.encoded_len() > STORE_MAX {
                 let old = self.entries.iter_mut().find(|o| o.name == e.name).unwrap();
                 core::mem::swap(old, &mut e);
                 return Err(Invalid::Full);
@@ -282,7 +310,7 @@ impl Store {
         }
         if self.entries.len() >= ENTRIES_MAX { return Err(Invalid::Full); }
         self.entries.push(e);
-        if self.encode().len() > STORE_MAX { self.entries.pop(); return Err(Invalid::Full); }
+        if self.encoded_len() > STORE_MAX { self.entries.pop(); return Err(Invalid::Full); }
         Ok(())
     }
     pub fn prune(&mut self, name: &[u8]) -> bool {
@@ -295,9 +323,22 @@ impl Store {
         self.entries.iter().filter(move |e| e.allows_program(program))
     }
 
+    /// Exact byte length that [`Self::encode`] will produce, without allocating or copying secrets.
+    pub(crate) fn encoded_len(&self) -> usize {
+        let mut n = STORE_MAGIC.len() + self.master.len() + 1;
+        for e in &self.entries {
+            n = n.saturating_add(2 + e.name.len() + 1 + 1);
+            for h in &e.hosts { n = n.saturating_add(2 + h.len()); }
+            n = n.saturating_add(1);
+            for p in &e.programs { n = n.saturating_add(2 + p.len()); }
+            n = n.saturating_add(2 + e.note.len() + 2 + e.value.len() + 8 + 8);
+        }
+        n
+    }
+
     /// The store as bytes: magic, master, then each entry.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256);
+        let mut out = Vec::with_capacity(self.encoded_len());
         out.extend_from_slice(STORE_MAGIC);
         out.extend_from_slice(&self.master);
         out.push(self.entries.len() as u8);
@@ -322,6 +363,7 @@ impl Store {
         let mut master = [0u8; 32];
         master.copy_from_slice(r.take(32)?);
         let mut store = Store::new(master);
+        wipe(&mut master);
         let n = r.byte()? as usize;
         if n > ENTRIES_MAX { return Err(Invalid::Damaged); }
         for _ in 0..n {
@@ -330,10 +372,10 @@ impl Store {
             let hosts = (0..r.byte()?).map(|_| r.text()).collect::<Result<Vec<_>, _>>()?;
             let programs = (0..r.byte()?).map(|_| r.text()).collect::<Result<Vec<_>, _>>()?;
             let note = r.text()?;
-            let value = r.bytes()?.to_vec();
+            let value = ZeroVec(r.bytes()?.to_vec());
             let created = r.u64()?;
             let last_used = r.u64()?;
-            let e = Entry { name, kind, hosts, programs, note, value, created, last_used };
+            let e = Entry { name, kind, hosts, programs, note, value: value.into_inner(), created, last_used };
             e.check()?;
             store.entries.push(e);
         }
@@ -367,7 +409,11 @@ impl<'a> Reader<'a> {
 fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
     for p in parts { m.update(p); }
-    m.finalize().into_bytes().into()
+    let mut bytes = m.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    wipe(&mut bytes);
+    out
 }
 /// The sealing key of `program`: the same on every computer holding this keychain.
 pub fn program_key(master: &[u8; 32], program: &[u8]) -> [u8; 32] {
@@ -375,9 +421,10 @@ pub fn program_key(master: &[u8; 32], program: &[u8]) -> [u8; 32] {
 }
 /// Names a sealing key without revealing it.
 pub fn key_id(key: &[u8; 32]) -> [u8; 8] {
-    let full = hmac(key, &[b"leeloo keychain v1 id"]);
+    let mut full = hmac(key, &[b"leeloo keychain v1 id"]);
     let mut id = [0; 8];
     id.copy_from_slice(&full[..8]);
+    wipe(&mut full);
     id
 }
 
@@ -409,6 +456,13 @@ fn nonce(prefix: &[u8; 16], counter: u64, last: bool) -> XNonce {
 
 /// Seals a file piece by piece.
 pub struct Sealer { cipher: XChaCha20Poly1305, header: [u8; SEAL_HEADER], counter: u64, done: bool }
+impl Drop for Sealer {
+    fn drop(&mut self) {
+        self.cipher = XChaCha20Poly1305::new(&[0u8; 32].into());
+        core::hint::black_box(&self.cipher);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
 impl Sealer {
     /// A sealer under `key` and 16 random bytes; the header goes first in the file.
     pub fn new(key: &[u8; 32], prefix: [u8; 16]) -> Sealer {
@@ -434,12 +488,19 @@ impl Sealer {
 /// The size of a sealed file holding `plain` bytes.
 pub fn sealed_size(plain: u64) -> u64 {
     let pieces = if plain == 0 { 1 } else { plain.div_ceil(CHUNK as u64) };
-    SEAL_HEADER as u64 + plain + pieces * TAG as u64
+    (SEAL_HEADER as u64).saturating_add(plain).saturating_add(pieces.saturating_mul(TAG as u64))
 }
 
 /// Opens a sealed file piece by piece; the caller knows where the file ends, so it
 /// says which piece is the last.
 pub struct Opener { cipher: XChaCha20Poly1305, header: [u8; SEAL_HEADER], counter: u64, done: bool }
+impl Drop for Opener {
+    fn drop(&mut self) {
+        self.cipher = XChaCha20Poly1305::new(&[0u8; 32].into());
+        core::hint::black_box(&self.cipher);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
 impl Opener {
     pub fn new(key: &[u8; 32], header: &[u8]) -> Result<Opener, SealError> {
         if header.len() != SEAL_HEADER || &header[..8] != SEAL_MAGIC { return Err(SealError::Damaged); }
@@ -448,7 +509,7 @@ impl Opener {
     }
     /// Opens the next sealed piece (at most `CHUNK + TAG` bytes).
     pub fn open(&mut self, sealed: &[u8], last: bool) -> Result<Vec<u8>, SealError> {
-        if self.done || sealed.len() < TAG || sealed.len() > CHUNK + TAG || (!last && sealed.len() != CHUNK + TAG) { return Err(SealError::Damaged); }
+        if self.done || sealed.len() < TAG || sealed.len() > CHUNK + TAG || (!last && sealed.len() != CHUNK + TAG) || self.counter >= LAST - 1 { return Err(SealError::Damaged); }
         let prefix: [u8; 16] = self.header[16..].try_into().unwrap();
         let out = self.cipher.decrypt(&nonce(&prefix, self.counter, last), Payload { msg: sealed, aad: &self.header }).map_err(|_| SealError::Damaged)?;
         self.counter += 1;

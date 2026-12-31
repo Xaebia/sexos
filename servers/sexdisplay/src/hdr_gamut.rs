@@ -179,40 +179,55 @@ impl ToneMapConfig {
     }
 }
 
+/// Exact round-up threshold in Q16.16 for each sRGB codepoint `v < 255`:
+/// a linear Q16.16 value rounds to `v + 1` iff `linear_q16 >= SRGB_ROUND_THRESH_Q16[v]`.
+/// Entry `255` is `u32::MAX` so `linear_to_srgb_u8` is completely branchless.
+const SRGB_ROUND_THRESH_Q16: [u32; 256] = {
+    let mut t = [u32::MAX; 256];
+    let mut i = 0usize;
+    while i < 255 {
+        t[i] = ((SRGB_TO_LINEAR_Q16[i] + SRGB_TO_LINEAR_Q16[i + 1]) >> 1) + 1;
+        i += 1;
+    }
+    t
+};
+
+/// 4097-entry base LUT indexed by `linear_q16.min(65536) >> 4` (bucket width 16,
+/// entry `4096` handles exact `65536 -> 255`).
+///
+/// Since `min(SRGB_TO_LINEAR_Q16[i + 1] - SRGB_TO_LINEAR_Q16[i]) == 19 > 15`,
+/// every 16-wide bucket contains at most one rounding threshold, so one
+/// branchless compare against [`SRGB_ROUND_THRESH_Q16`] gives 0-LSB exact parity
+/// with binary search across the entire `0..=65536` domain.
+const LINEAR_TO_SRGB_LUT_4097: [u8; 4097] = {
+    let mut lut = [0u8; 4097];
+    let mut v = 0usize;
+    let mut b = 0usize;
+    while b < 4097 {
+        let x = (b as u32) << 4;
+        while v < 255 && x >= SRGB_ROUND_THRESH_Q16[v] {
+            v += 1;
+        }
+        lut[b] = v as u8;
+        b += 1;
+    }
+    lut
+};
+
 /// Converts an 8-bit sRGB channel (`0..=255`) to linear Q16.16 (`0..=65536`).
 #[inline]
 pub const fn srgb_to_linear_q16(srgb: u8) -> u32 {
     SRGB_TO_LINEAR_Q16[srgb as usize]
 }
 
-/// Converts linear Q16.16 (`0..=65536`) to 8-bit sRGB (`0..=255`) via exact
-/// 8-step binary search over [`SRGB_TO_LINEAR_Q16`] (zero float, 0-LSB roundtrip).
+/// Converts linear Q16.16 (`0..=65536`) to 8-bit sRGB (`0..=255`) in O(1) via a
+/// 4097-entry bucket LUT + single branchless threshold correction (zero float,
+/// 0-LSB bit-exact across the full `0..=65536` domain).
 #[inline]
-pub fn linear_to_srgb_u8(linear_q16: u32) -> u8 {
-    if linear_q16 == 0 {
-        return 0;
-    }
-    if linear_q16 >= Q16_ONE {
-        return 255;
-    }
-    let mut lo: usize = 0;
-    let mut hi: usize = 255;
-    while lo < hi {
-        let mid = (lo + hi + 1) >> 1;
-        if SRGB_TO_LINEAR_Q16[mid] <= linear_q16 {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if lo < 255 {
-        let d_lo = linear_q16 - SRGB_TO_LINEAR_Q16[lo];
-        let d_hi = SRGB_TO_LINEAR_Q16[lo + 1] - linear_q16;
-        if d_hi < d_lo {
-            lo += 1;
-        }
-    }
-    lo as u8
+pub const fn linear_to_srgb_u8(linear_q16: u32) -> u8 {
+    let x = if linear_q16 > Q16_ONE { Q16_ONE } else { linear_q16 };
+    let v = LINEAR_TO_SRGB_LUT_4097[(x >> 4) as usize];
+    v + (x >= SRGB_ROUND_THRESH_Q16[v as usize]) as u8
 }
 
 /// Piecewise-linear interpolation over a 65-knot table for a `code` in `0..=max_code`.
@@ -411,14 +426,12 @@ pub const fn apply_matrix_q14(
 /// exact hue and exact luminance with maximum achievable saturation.
 #[inline]
 pub fn gamut_clip_preserve_saturation(r: i32, g: i32, b: i32) -> (u32, u32, u32) {
-    let max_val = Q16_ONE as i64;
-    if r >= 0 && r <= max_val as i32
-        && g >= 0 && g <= max_val as i32
-        && b >= 0 && b <= max_val as i32
-    {
+    let max_i32 = Q16_ONE as i32;
+    if r.min(g).min(b) >= 0 && r.max(g).max(b) <= max_i32 {
         return (r as u32, g as u32, b as u32);
     }
 
+    let max_val = Q16_ONE as i64;
     let r64 = r as i64;
     let g64 = g as i64;
     let b64 = b as i64;
@@ -433,10 +446,7 @@ pub fn gamut_clip_preserve_saturation(r: i32, g: i32, b: i32) -> (u32, u32, u32)
 
     // Find minimum uniform chroma scale t in Q16 so L + t * (c - L) in [0, max_val].
     let mut t_q16: i64 = max_val;
-    let channels = [r64, g64, b64];
-    let mut i = 0;
-    while i < 3 {
-        let c = channels[i];
+    let mut clamp_t = |c: i64| {
         if c < 0 {
             let denom = luma - c;
             if denom > 0 {
@@ -454,8 +464,10 @@ pub fn gamut_clip_preserve_saturation(r: i32, g: i32, b: i32) -> (u32, u32, u32)
                 }
             }
         }
-        i += 1;
-    }
+    };
+    clamp_t(r64);
+    clamp_t(g64);
+    clamp_t(b64);
 
     if t_q16 < 0 {
         t_q16 = 0;

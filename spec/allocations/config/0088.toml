@@ -1,0 +1,2 @@
+name = "POWER_FANS"
+note = "Laptop fan mode (auto = machine default; cool70 on Alienware gaming laptops)"

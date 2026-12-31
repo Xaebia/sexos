@@ -1,0 +1,40 @@
+# Megawave 6 lane P4 (#1557): WireGuard against a real peer. Not unattended: it needs a
+# WireGuard peer the x17 can reach. On the Mac (Homebrew wireguard-tools + wireguard-go):
+#   [Interface] PrivateKey = QBN/jRr2QWnWrllSEnnWC9A5exlng/78Z6iX6zNU3no=  (test key, not a secret)
+#               Address = 10.66.0.1/24   ListenPort = 51820
+#   [Peer]      PublicKey = 9k6OHL6gdqBGgeBfBTE8QRZDqSF+jshMgRn6ui4sX3o=  AllowedIPs = 10.66.0.2/32
+# and an HTTP server on the tunnel address (python3 -m http.server 8000 --bind 10.66.0.1),
+# then replace MAC_IP below with the Mac's LAN address and run
+#   scripts/x17/run_checks.py --check scripts/x17/checks/pr-1588-peer.toml
+# The proof: the handshake completes, packets come back, `[vpn.connected]` is in the log.
+name = "pr-1588-peer"
+about = "P4 WireGuard: handshake with a real peer on the Mac, traffic both ways"
+proof = "P4"
+
+[[step]]
+send = "vpn up WIA5OXSOllDbZEav7rjKxWkTv7CGKrqlIAeslJ1apns= HAa2sLX7k1sALR6RNc9v3NheJYRoZIRr9dH/MY9Wum0= MAC_IP:51820 10.66.0.2/32 keepalive=5"
+wait = 6
+expect = ['VPN: up']
+
+[[step]]
+sleep = 3
+
+[[step]]
+send = "fetch http://10.66.0.1:8000/ /tmp/vpn-peer.html"
+wait = 15
+forbid = ['(?i)panic']
+
+[[step]]
+send = "hw vpn.connected"
+wait = 6
+expect = ['\[vpn\.connected\]']
+
+[[step]]
+send = "vpn"
+wait = 6
+expect = ['VPN: connected', 'received [1-9]']
+
+[[step]]
+send = "vpn down"
+wait = 6
+expect = ['VPN: down']

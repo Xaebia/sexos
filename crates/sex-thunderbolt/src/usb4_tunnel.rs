@@ -59,6 +59,34 @@ impl RouterRouteString {
         Ok(Self(raw))
     }
 
+    /// Validate that this route string has contiguous non-zero ports in `1..=63`
+    /// and depth `<= MAX_ROUTER_DEPTH` with all higher bytes zero.
+    pub fn validate(self) -> Result<(), TunnelError> {
+        let mut ended = false;
+        for idx in 0..8u8 {
+            let port = ((self.0 >> (idx * 8)) & 0xff) as u8;
+            if port == 0 {
+                ended = true;
+            } else {
+                if ended {
+                    return Err(TunnelError::InvalidPort(0));
+                }
+                if idx >= MAX_ROUTER_DEPTH {
+                    return Err(TunnelError::RouteDepthExceeded);
+                }
+                if port > MAX_PORT_NUMBER {
+                    return Err(TunnelError::InvalidPort(port));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// True when this route string is structurally well-formed.
+    pub fn is_valid(self) -> bool {
+        self.validate().is_ok()
+    }
+
     /// Depth of this router in the topology (`0` for root, `1..=6` for downstream).
     pub fn depth(self) -> u8 {
         let mut d = 0u8;
@@ -70,6 +98,7 @@ impl RouterRouteString {
 
     /// Return the child router reachable through `port` (1..=63).
     pub fn child(self, port: u8) -> Result<Self, TunnelError> {
+        self.validate()?;
         if port == 0 || port > MAX_PORT_NUMBER {
             return Err(TunnelError::InvalidPort(port));
         }
@@ -82,6 +111,9 @@ impl RouterRouteString {
 
     /// Return the immediate upstream parent router, or `None` for the root router.
     pub fn parent(self) -> Option<Self> {
+        if !self.is_valid() {
+            return None;
+        }
         let d = self.depth();
         if d == 0 {
             return None;
@@ -93,6 +125,9 @@ impl RouterRouteString {
 
     /// True if `self` is equal to `ancestor` or sits downstream of `ancestor`.
     pub fn is_self_or_descendant_of(self, ancestor: Self) -> bool {
+        if !self.is_valid() || !ancestor.is_valid() {
+            return false;
+        }
         if ancestor.0 == 0 {
             return true;
         }
@@ -286,8 +321,7 @@ impl Usb4ConnectionManager {
         self.tunnels
             .values()
             .filter(|t| t.kind == kind)
-            .map(|t| t.bandwidth_mbps)
-            .sum()
+            .fold(0u32, |acc, t| acc.saturating_add(t.bandwidth_mbps))
     }
 
     /// Update the screen-lock state reported by Collar.
@@ -319,6 +353,10 @@ impl Usb4ConnectionManager {
         device_id: u16,
         uuid: [u8; 16],
     ) -> Result<(), TunnelError> {
+        route.validate()?;
+        if route == RouterRouteString::root() {
+            return Err(TunnelError::InvalidPort(0));
+        }
         if self.routers.contains_key(&route) {
             return Err(TunnelError::RouterAlreadyAttached(route));
         }
@@ -461,8 +499,13 @@ impl Usb4ConnectionManager {
             }
         };
 
-        let id = TunnelId(self.next_tunnel_id);
-        self.next_tunnel_id = self.next_tunnel_id.wrapping_add(1).max(1);
+        // Allocate a unique non-zero TunnelId (collision-free across u32 wraparound).
+        let mut cand = self.next_tunnel_id.max(1);
+        while self.tunnels.contains_key(&TunnelId(cand)) {
+            cand = cand.wrapping_add(1).max(1);
+        }
+        let id = TunnelId(cand);
+        self.next_tunnel_id = cand.wrapping_add(1).max(1);
 
         let tunnel = Tunnel {
             id,
@@ -472,7 +515,9 @@ impl Usb4ConnectionManager {
             egress_hop_id,
             bandwidth_mbps,
         };
-        self.allocated_bandwidth_mbps += bandwidth_mbps;
+        self.allocated_bandwidth_mbps = self
+            .allocated_bandwidth_mbps
+            .saturating_add(bandwidth_mbps);
         self.tunnels.insert(id, tunnel.clone());
         Ok(tunnel)
     }
@@ -530,7 +575,7 @@ impl Usb4ConnectionManager {
                 self.allocated_bandwidth_mbps = self
                     .allocated_bandwidth_mbps
                     .saturating_sub(t.bandwidth_mbps);
-                reclaimed_bandwidth_mbps += t.bandwidth_mbps;
+                reclaimed_bandwidth_mbps = reclaimed_bandwidth_mbps.saturating_add(t.bandwidth_mbps);
                 self.free_hop_id(t.ingress_hop_id);
                 self.free_hop_id(t.egress_hop_id);
                 freed_hop_ids.push(t.ingress_hop_id);
@@ -801,5 +846,36 @@ mod tests {
         let t2 = cm.open_tunnel(child, TunnelKind::DisplayPort, 10_000).unwrap();
         assert_eq!(t2.ingress_hop_id, 8);
         assert_eq!(t2.egress_hop_id, 9);
+    }
+
+    #[test]
+    fn malformed_raw_route_strings_and_root_attachment_are_rejected() {
+        let mut cm = Usb4ConnectionManager::new(SecurityLevel::UserApproval, LinkBandwidth::Gbps40);
+        // Root router cannot be attached as a downstream router.
+        assert_eq!(
+            cm.attach_router(RouterRouteString::root(), 0x8086, 0x15EF, DOCK_UUID),
+            Err(TunnelError::InvalidPort(0))
+        );
+        // Non-contiguous gap (byte 1 = 0, byte 2 = 2).
+        let gap = RouterRouteString::from_raw(0x0002_0001);
+        assert!(!gap.is_valid());
+        assert_eq!(gap.child(3), Err(TunnelError::InvalidPort(0)));
+        assert!(!gap.is_self_or_descendant_of(RouterRouteString::from_ports(&[1]).unwrap()));
+        assert_eq!(
+            cm.attach_router(gap, 0x8086, 0x15EF, DOCK_UUID),
+            Err(TunnelError::InvalidPort(0))
+        );
+        // Port number > 63.
+        let bad_port = RouterRouteString::from_raw(0x40);
+        assert_eq!(
+            cm.attach_router(bad_port, 0x8086, 0x15EF, DOCK_UUID),
+            Err(TunnelError::InvalidPort(0x40))
+        );
+        // Depth > 6 (7 hops).
+        let too_deep = RouterRouteString::from_raw(0x07_06_05_04_03_02_01);
+        assert_eq!(
+            cm.attach_router(too_deep, 0x8086, 0x15EF, DOCK_UUID),
+            Err(TunnelError::RouteDepthExceeded)
+        );
     }
 }

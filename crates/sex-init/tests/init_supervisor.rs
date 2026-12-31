@@ -683,3 +683,290 @@ fn spindle_and_tether_still_start_when_optional_services_fail_or_hang() {
         post1
     );
 }
+
+#[test]
+fn supervisor_next_deadline_ms_tracks_steady_earliest_overdue_and_disabled() {
+    let table = default_sexos_table();
+    let mut sup = Supervisor::from_table(&table);
+
+    // Steady states (Down/Dormant/Running/Starting) have no timer deadline -> 0 Hz idle.
+    assert_eq!(sup.next_deadline_ms(1_000), None);
+    sup.mark_running("sexnet", 13, 1_000);
+    sup.mark_running("sexusb", 5, 1_000);
+    let _ = sup.request_up("spindle");
+    assert_eq!(sup.next_deadline_ms(1_000), None);
+
+    // Crash sexnet (backoff 500 -> retry_at 2500) and sexusb (backoff 200 -> retry_at 2250).
+    let net_entry = ServiceEntry::new(
+        "sexnet",
+        ServiceKind::Service,
+        true,
+        RestartPolicy::Always,
+        &[],
+        3,
+        500,
+    );
+    let usb_entry = ServiceEntry::new(
+        "sexusb",
+        ServiceKind::Service,
+        true,
+        RestartPolicy::Always,
+        &[],
+        3,
+        200,
+    );
+    assert_eq!(sup.report_exit(&net_entry, 1, 2_000), None);
+    assert_eq!(sup.next_deadline_ms(2_000), Some(2_500));
+    assert_eq!(sup.next_deadline_ms(2_499), Some(2_500));
+
+    assert_eq!(sup.report_exit(&usb_entry, 1, 2_050), None);
+    // Earliest pending backoff wins.
+    assert_eq!(sup.next_deadline_ms(2_050), Some(2_250));
+    assert_eq!(sup.next_deadline_ms(2_249), Some(2_250));
+
+    // Exact deadline and overdue timestamps return Some(now_ms).
+    assert_eq!(sup.next_deadline_ms(2_250), Some(2_250));
+    assert_eq!(sup.next_deadline_ms(2_400), Some(2_400));
+
+    // Ticking fires sexusb; only sexnet's 2500 deadline remains.
+    let actions = sup.tick(2_400);
+    assert_eq!(
+        actions,
+        vec![SupervisorAction::Start {
+            name: "sexusb".to_string()
+        }]
+    );
+    assert_eq!(sup.next_deadline_ms(2_400), Some(2_500));
+
+    // Ticking at 2500 clears the last backoff -> back to None (0 Hz idle).
+    let actions2 = sup.tick(2_500);
+    assert_eq!(
+        actions2,
+        vec![SupervisorAction::Start {
+            name: "sexnet".to_string()
+        }]
+    );
+    assert_eq!(sup.next_deadline_ms(2_500), None);
+
+    // Backoff with desired_up == false or cleared via request_down/request_restart/quarantine -> None.
+    assert_eq!(sup.report_exit(&net_entry, 1, 3_000), None);
+    assert_eq!(sup.next_deadline_ms(3_000), Some(4_000));
+    sup.record_mut("sexnet").unwrap().desired_up = false;
+    assert_eq!(sup.next_deadline_ms(3_000), None);
+
+    sup.record_mut("sexnet").unwrap().desired_up = true;
+    assert_eq!(sup.next_deadline_ms(3_000), Some(4_000));
+    let _ = sup.request_restart("sexnet");
+    assert_eq!(sup.next_deadline_ms(3_000), None);
+
+    // Quarantined service produces no periodic wakeup.
+    let zero_retry = ServiceEntry::new(
+        "saddle",
+        ServiceKind::Service,
+        true,
+        RestartPolicy::Always,
+        &[],
+        0,
+        250,
+    );
+    sup.mark_running("saddle", 54, 3_000);
+    assert!(matches!(
+        sup.report_exit(&zero_retry, 1, 3_100),
+        Some(SupervisorAction::Quarantined { .. })
+    ));
+    assert_eq!(sup.next_deadline_ms(3_100), None);
+}
+
+#[test]
+fn tantalize_next_deadline_ms_and_zero_churn_steady_state() {
+    let table = default_sexos_table();
+    let created = 1_000;
+    let fallback_at = created + POST_DESKTOP_FALLBACK_MS;
+    let mut sched = TantalizeScheduler::from_table(&table, created).expect("valid schedule");
+
+    // Immediately after creation, Prewarm nodes are runnable now.
+    assert!(sched.has_pending_transitions(created));
+    assert_eq!(sched.next_deadline_ms(created), Some(created));
+
+    // After launching Prewarm, only PostDesktop roots have satisfied deps -> exact fallback deadline.
+    let w0 = sched.poll_ready(created);
+    assert_eq!(w0.len(), 3);
+    assert!(!sched.has_pending_transitions(created));
+    assert_eq!(sched.next_deadline_ms(created), Some(fallback_at));
+    assert_eq!(sched.next_deadline_ms(fallback_at - 1), Some(fallback_at));
+
+    // At exact fallback boundary or overdue, deadline collapses to Some(now_ms).
+    assert!(sched.has_pending_transitions(fallback_at));
+    assert_eq!(sched.next_deadline_ms(fallback_at), Some(fallback_at));
+    assert!(sched.has_pending_transitions(fallback_at + 4_321));
+    assert_eq!(
+        sched.next_deadline_ms(fallback_at + 4_321),
+        Some(fallback_at + 4_321)
+    );
+
+    // Desktop-shown arriving early unlocks PostDesktop roots immediately.
+    assert!(sched.on_desktop_shown(2_000));
+    assert!(sched.has_pending_transitions(2_000));
+    assert_eq!(sched.next_deadline_ms(2_000), Some(2_000));
+    let post_roots = sched.poll_ready(2_000);
+    assert!(!post_roots.is_empty());
+
+    // Remaining pending nodes are blocked on dependencies (event-driven, no timer needed).
+    assert!(!sched.has_pending_transitions(2_000));
+    assert_eq!(sched.next_deadline_ms(2_000), None);
+    assert!(sched.poll_ready(2_000).is_empty());
+
+    // Bring all dependencies up and drain remaining launches to steady state.
+    for name in [
+        "sexdisplay",
+        "sexdrive",
+        "sexinput",
+        "sexusb",
+        "sexfiles",
+        "silk-shell",
+        "silkbar",
+        "spindle",
+        "sexbell",
+        "cufflinks",
+        "sexnet",
+        "sexacpi",
+        "denim",
+        "saddle",
+    ] {
+        sched.mark_ready(name, 2_100);
+        let _ = sched.poll_ready(2_100);
+    }
+
+    // Steady state: 0 pending transitions, None deadline, repeated polls are no-ops.
+    for t in [2_100, 3_000, 10_000, 1_000_000] {
+        assert!(!sched.has_pending_transitions(t));
+        assert_eq!(sched.next_deadline_ms(t), None);
+        assert!(sched.poll_ready(t).is_empty());
+    }
+}
+
+#[test]
+fn tantalize_post_desktop_blocked_on_dep_and_sexinit_boot_reaches_zero_hz() {
+    // 1. Custom table where the only PostDesktop service depends on an Essential service:
+    //    no fallback wakeup until that dependency is ready.
+    let mut custom = ServiceTable::new();
+    custom.upsert(ServiceEntry::new(
+        "sexdisplay",
+        ServiceKind::Service,
+        true,
+        RestartPolicy::Always,
+        &[],
+        8,
+        250,
+    ));
+    custom.upsert(ServiceEntry::new(
+        "sexdrive",
+        ServiceKind::Service,
+        true,
+        RestartPolicy::Always,
+        &[],
+        8,
+        250,
+    ));
+    custom.upsert(ServiceEntry::new(
+        "sexfiles",
+        ServiceKind::Service,
+        true,
+        RestartPolicy::Always,
+        &["sexdrive"],
+        8,
+        250,
+    ));
+    custom.upsert(ServiceEntry::new(
+        "silk-shell",
+        ServiceKind::Service,
+        true,
+        RestartPolicy::Always,
+        &["sexdisplay", "sexfiles"],
+        8,
+        250,
+    ));
+    custom.upsert(ServiceEntry::new(
+        "late-bg",
+        ServiceKind::Service,
+        true,
+        RestartPolicy::Always,
+        &["silk-shell"],
+        4,
+        250,
+    ));
+
+    let mut sched = TantalizeScheduler::from_table(&custom, 1_000).expect("valid custom table");
+    let _ = sched.poll_ready(1_000); // launches sexdisplay, sexdrive
+    // late-bg depends on silk-shell (not ready) -> no timer deadline yet!
+    assert_eq!(sched.next_deadline_ms(1_000), None);
+
+    sched.mark_ready("sexdisplay", 1_050);
+    sched.mark_ready("sexdrive", 1_050);
+    let _ = sched.poll_ready(1_050); // launches sexfiles
+    sched.mark_ready("sexfiles", 1_100);
+    let _ = sched.poll_ready(1_100); // launches silk-shell
+    assert_eq!(sched.next_deadline_ms(1_100), None);
+
+    // Once silk-shell is ready before fallback, late-bg now arms the exact fallback deadline.
+    sched.mark_ready("silk-shell", 1_200);
+    assert_eq!(
+        sched.next_deadline_ms(1_200),
+        Some(1_000 + POST_DESKTOP_FALLBACK_MS)
+    );
+    let launched = sched.poll_ready(1_000 + POST_DESKTOP_FALLBACK_MS);
+    assert_eq!(
+        launched.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        vec!["late-bg"]
+    );
+    assert_eq!(
+        sched.next_deadline_ms(1_000 + POST_DESKTOP_FALLBACK_MS),
+        None
+    );
+
+    // 2. Replicate `sexinit`'s exact Stage-0 boot handoff and prove both Supervisor
+    //    and TantalizeScheduler reach None (0 Hz idle) once PostDesktop releases.
+    let table = default_sexos_table();
+    let boot_now = 500;
+    let mut sup = Supervisor::from_table(&table);
+    let mut boot_sched = TantalizeScheduler::from_table(&table, boot_now).expect("valid table");
+    let _ = boot_sched.poll_ready(boot_now);
+    for (pd_id, name) in [
+        (1u32, "sexdisplay"),
+        (2, "sexdrive"),
+        (3, "silk-shell"),
+        (4, "sexinput"),
+        (5, "sexusb"),
+        (6, "silkbar"),
+        (10, "sexbell"),
+        (11, "sexfiles"),
+        (13, "sexnet"),
+    ] {
+        sup.mark_running(name, pd_id, boot_now);
+        boot_sched.mark_ready(name, boot_now);
+    }
+    // First loop tick launches `spindle` immediately.
+    let ess = boot_sched.poll_ready(boot_now);
+    assert_eq!(
+        ess.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        vec!["spindle"]
+    );
+    // Next deadline is exact PostDesktop fallback.
+    assert_eq!(sup.next_deadline_ms(boot_now), None);
+    assert_eq!(
+        boot_sched.next_deadline_ms(boot_now),
+        Some(boot_now + POST_DESKTOP_FALLBACK_MS)
+    );
+    // OP_DESKTOP_SHOWN arrives -> launches sexacpi/denim/saddle/cufflinks -> permanent 0 Hz!
+    assert!(boot_sched.on_desktop_shown(boot_now + 120));
+    let post = boot_sched.poll_ready(boot_now + 120);
+    assert_eq!(post.len(), 4);
+    assert_eq!(sup.next_deadline_ms(boot_now + 120), None);
+    assert_eq!(boot_sched.next_deadline_ms(boot_now + 120), None);
+    assert!(!boot_sched.has_pending_transitions(boot_now + 120));
+
+    // 3. Saturating arithmetic near u64::MAX must never overflow.
+    let mut near_max = TantalizeScheduler::from_table(&table, u64::MAX - 10).expect("valid");
+    let _ = near_max.poll_ready(u64::MAX - 10);
+    assert_eq!(near_max.next_deadline_ms(u64::MAX - 5), Some(u64::MAX));
+}

@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "sex-ray-jepa"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+description = "Reusable #![no_std] WGSL/GPU-ready unbiased Ray-JEPA tile SPP scheduler emitting sex-soma-abi SurpriseEvents"
+
+[lib]
+name = "sex_ray_jepa"
+path = "src/lib.rs"
+
+[dependencies]
+sex-soma-abi = { path = "../sex-soma-abi" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

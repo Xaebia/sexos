@@ -6,7 +6,7 @@ use core::f32::consts::PI;
 
 use crate::math::{
     absf, bicubic_catmull_rom, clamp01, cosf, floorf, lanczos3_weight, lerp, linear_to_srgb,
-    linear_to_srgb_u8, sinf, srgb_to_linear, srgb_u8_to_linear,
+    linear_to_srgb_u8, sinf, srgb_to_linear, srgb_u8_to_linear, INV_255,
 };
 
 /// Linear-light RGBA pixel `[r, g, b, a]`.
@@ -94,14 +94,14 @@ impl FrameBuffer {
                 actual: bytes.len(),
             });
         }
-        let mut pixels = Vec::with_capacity(count);
-        for chunk in bytes.chunks_exact(4) {
-            pixels.push([
+        let mut pixels = vec![[0.0_f32; 4]; count];
+        for (dst, chunk) in pixels.iter_mut().zip(bytes.chunks_exact(4)) {
+            *dst = [
                 srgb_u8_to_linear(chunk[0]),
                 srgb_u8_to_linear(chunk[1]),
                 srgb_u8_to_linear(chunk[2]),
-                chunk[3] as f32 / 255.0,
-            ]);
+                chunk[3] as f32 * INV_255,
+            ];
         }
         Ok(Self {
             width,
@@ -130,29 +130,26 @@ impl FrameBuffer {
         }
         self.width = width;
         self.height = height;
-        self.pixels.clear();
-        if self.pixels.capacity() < count {
-            self.pixels.reserve(count - self.pixels.capacity());
-        }
-        for chunk in bytes.chunks_exact(4) {
-            self.pixels.push([
+        self.pixels.resize(count, [0.0_f32; 4]);
+        for (dst, chunk) in self.pixels.iter_mut().zip(bytes.chunks_exact(4)) {
+            *dst = [
                 srgb_u8_to_linear(chunk[0]),
                 srgb_u8_to_linear(chunk[1]),
                 srgb_u8_to_linear(chunk[2]),
-                chunk[3] as f32 / 255.0,
-            ]);
+                chunk[3] as f32 * INV_255,
+            ];
         }
         Ok(())
     }
 
     /// Encodes the linear FP32 surface into 8-bit sRGB straight RGBA bytes.
     pub fn to_srgb_rgba8(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.pixels.len() * 4);
-        for &p in &self.pixels {
-            out.push(linear_to_srgb_u8(p[0]));
-            out.push(linear_to_srgb_u8(p[1]));
-            out.push(linear_to_srgb_u8(p[2]));
-            out.push((clamp01(p[3]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8);
+        let mut out = vec![0_u8; self.pixels.len() * 4];
+        for (&p, dst) in self.pixels.iter().zip(out.chunks_exact_mut(4)) {
+            dst[0] = linear_to_srgb_u8(p[0]);
+            dst[1] = linear_to_srgb_u8(p[1]);
+            dst[2] = linear_to_srgb_u8(p[2]);
+            dst[3] = (clamp01(p[3]) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
         }
         out
     }
@@ -820,6 +817,22 @@ pub fn sample_linear(
     }
 }
 
+#[inline]
+fn from_premul_unit(acc: [f32; 4]) -> LinearRgba {
+    let a = clamp01(acc[3]);
+    if a <= 1e-6 {
+        [0.0, 0.0, 0.0, 0.0]
+    } else {
+        let inv = 1.0 / a;
+        [
+            (acc[0] * inv).max(0.0),
+            (acc[1] * inv).max(0.0),
+            (acc[2] * inv).max(0.0),
+            a,
+        ]
+    }
+}
+
 fn sample_separable_kernel(
     frame: &FrameBuffer,
     sx: f32,
@@ -834,28 +847,506 @@ fn sample_separable_kernel(
     let tx = fx - cx as f32;
     let ty = fy - cy as f32;
 
-    let mut acc = [0.0_f32; 4];
-    let mut wsum = 0.0_f32;
+    let src_w = frame.width as usize;
+    let max_x = frame.width as i32 - 1;
+    let max_y = frame.height as i32 - 1;
 
-    for dy in (1 - radius)..=radius {
+    // Hoist horizontal weights and clamped column indices outside the `dy` loop
+    // (cuts `lanczos3_weight` calls per pixel from 42 to 12 for rotated/arbitrary sampling).
+    let tap_count = (radius * 2) as usize;
+    let mut wx_arr = [0.0_f32; 6];
+    let mut ix_arr = [0_usize; 6];
+    let mut wsum_x = 0.0_f32;
+    for k in 0..tap_count {
+        let dx = (1 - radius) + k as i32;
+        let wx = kernel(dx as f32 - tx);
+        wx_arr[k] = wx;
+        ix_arr[k] = (cx + dx).clamp(0, max_x) as usize;
+        wsum_x += wx;
+    }
+
+    let mut acc = [0.0_f32; 4];
+    let mut wsum_y = 0.0_f32;
+    for k_y in 0..tap_count {
+        let dy = (1 - radius) + k_y as i32;
         let wy = kernel(dy as f32 - ty);
         if absf(wy) < 1e-7 {
             continue;
         }
-        for dx in (1 - radius)..=radius {
-            let wx = kernel(dx as f32 - tx);
-            let w = wx * wy;
-            if absf(w) < 1e-7 {
+        let iy = (cy + dy).clamp(0, max_y) as usize;
+        let row = &frame.pixels[iy * src_w..(iy + 1) * src_w];
+        let mut row_acc = [0.0_f32; 4];
+        for k_x in 0..tap_count {
+            let wx = wx_arr[k_x];
+            if absf(wx) < 1e-7 {
                 continue;
             }
-            let p = to_premul(frame.sample_clamped(cx + dx, cy + dy));
-            for c in 0..4 {
-                acc[c] += p[c] * w;
+            let p = to_premul(row[ix_arr[k_x]]);
+            row_acc[0] += p[0] * wx;
+            row_acc[1] += p[1] * wx;
+            row_acc[2] += p[2] * wx;
+            row_acc[3] += p[3] * wx;
+        }
+        acc[0] += row_acc[0] * wy;
+        acc[1] += row_acc[1] * wy;
+        acc[2] += row_acc[2] * wy;
+        acc[3] += row_acc[3] * wy;
+        wsum_y += wy;
+    }
+    from_premul(acc, wsum_x * wsum_y)
+}
+
+#[derive(Clone, Copy)]
+struct Tap4 {
+    idx: [usize; 4],
+    w: [f32; 4],
+}
+
+#[derive(Clone, Copy)]
+struct Tap6 {
+    idx: [usize; 6],
+    w: [f32; 6],
+}
+
+#[derive(Clone, Copy)]
+struct Tap2 {
+    i0: usize,
+    i1: usize,
+    t: f32,
+}
+
+#[derive(Clone, Copy)]
+struct AreaTap {
+    start: usize,
+    count: usize,
+    w_offset: usize,
+}
+
+fn build_taps_4<I: ExactSizeIterator<Item = f32>>(
+    coords: I,
+    src_len: usize,
+    kernel: fn(f32) -> f32,
+) -> Vec<Tap4> {
+    let max_i = src_len as i32 - 1;
+    let mut taps = Vec::with_capacity(coords.len());
+    for s in coords {
+        let f = s - 0.5;
+        let c = floorf(f) as i32;
+        let t = f - c as f32;
+        let mut idx = [0_usize; 4];
+        let mut w = [0.0_f32; 4];
+        let mut wsum = 0.0_f32;
+        for k in 0..4 {
+            let d = -1 + k as i32;
+            idx[k] = (c + d).clamp(0, max_i) as usize;
+            let wk = kernel(d as f32 - t);
+            w[k] = wk;
+            wsum += wk;
+        }
+        if absf(wsum) > 1e-7 {
+            let inv = 1.0 / wsum;
+            w[0] *= inv;
+            w[1] *= inv;
+            w[2] *= inv;
+            w[3] *= inv;
+        } else {
+            w = [0.0; 4];
+        }
+        taps.push(Tap4 { idx, w });
+    }
+    taps
+}
+
+fn build_taps_6<I: ExactSizeIterator<Item = f32>>(
+    coords: I,
+    src_len: usize,
+    kernel: fn(f32) -> f32,
+) -> Vec<Tap6> {
+    let max_i = src_len as i32 - 1;
+    let mut taps = Vec::with_capacity(coords.len());
+    for s in coords {
+        let f = s - 0.5;
+        let c = floorf(f) as i32;
+        let t = f - c as f32;
+        let mut idx = [0_usize; 6];
+        let mut w = [0.0_f32; 6];
+        let mut wsum = 0.0_f32;
+        for k in 0..6 {
+            let d = -2 + k as i32;
+            idx[k] = (c + d).clamp(0, max_i) as usize;
+            let wk = kernel(d as f32 - t);
+            w[k] = wk;
+            wsum += wk;
+        }
+        if absf(wsum) > 1e-7 {
+            let inv = 1.0 / wsum;
+            for wk in &mut w {
+                *wk *= inv;
             }
-            wsum += w;
+        } else {
+            w = [0.0; 6];
+        }
+        taps.push(Tap6 { idx, w });
+    }
+    taps
+}
+
+fn build_taps_2<I: ExactSizeIterator<Item = f32>>(coords: I, src_len: usize) -> Vec<Tap2> {
+    let max_i = src_len as i32 - 1;
+    let mut taps = Vec::with_capacity(coords.len());
+    for s in coords {
+        let f = s - 0.5;
+        let c = floorf(f) as i32;
+        let t = f - c as f32;
+        taps.push(Tap2 {
+            i0: c.clamp(0, max_i) as usize,
+            i1: (c + 1).clamp(0, max_i) as usize,
+            t,
+        });
+    }
+    taps
+}
+
+fn build_area_taps<I: ExactSizeIterator<Item = f32>>(
+    coords: I,
+    src_len: usize,
+    scale: f32,
+) -> (Vec<AreaTap>, Vec<(usize, f32)>) {
+    let inv = if absf(scale) > 1e-5 {
+        (1.0 / absf(scale)).max(1.0)
+    } else {
+        1.0
+    };
+    let half = 0.5 * inv;
+    let max_i = src_len as i32 - 1;
+    let mut taps = Vec::with_capacity(coords.len());
+    let mut weights: Vec<(usize, f32)> = Vec::with_capacity(coords.len() * (inv as usize + 2));
+
+    for s in coords {
+        let r0 = s - half;
+        let r1 = s + half;
+        let i0 = floorf(r0) as i32;
+        let i1 = floorf(r1 - 1e-5) as i32;
+        let w_offset = weights.len();
+        let mut wsum = 0.0_f32;
+        for ii in i0..=i1 {
+            let ov = (r1.min(ii as f32 + 1.0) - r0.max(ii as f32)).max(0.0);
+            if ov > 0.0 {
+                weights.push((ii.clamp(0, max_i) as usize, ov));
+                wsum += ov;
+            }
+        }
+        let count = weights.len() - w_offset;
+        if count > 0 && wsum > 1e-7 {
+            let inv_w = 1.0 / wsum;
+            for entry in &mut weights[w_offset..w_offset + count] {
+                entry.1 *= inv_w;
+            }
+        }
+        taps.push(AreaTap {
+            start: i0.clamp(0, max_i) as usize,
+            count,
+            w_offset,
+        });
+    }
+    (taps, weights)
+}
+
+#[inline]
+fn fill_premul_row(src_row: &[LinearRgba], dst_premul: &mut [[f32; 4]]) {
+    for (dst, &p) in dst_premul.iter_mut().zip(src_row.iter()) {
+        *dst = to_premul(p);
+    }
+}
+
+/// Runs 2-pass separable 4-tap (Bicubic) resampling in premultiplied linear light,
+/// delivering each completed output row `(y, row_slice)` to `emit_row`.
+fn run_separable_4<F: FnMut(usize, &[LinearRgba])>(
+    frame: &FrameBuffer,
+    x_taps: &[Tap4],
+    y_taps: &[Tap4],
+    mut emit_row: F,
+) {
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let dst_w = x_taps.len();
+    if dst_w == 0 || y_taps.is_empty() {
+        return;
+    }
+
+    // Compact map of only the source rows referenced by `y_taps`.
+    let mut row_map = vec![usize::MAX; src_h];
+    let mut used_rows = Vec::with_capacity(src_h.min(y_taps.len() * 4));
+    for tap in y_taps {
+        for &sy in &tap.idx {
+            if row_map[sy] == usize::MAX {
+                row_map[sy] = used_rows.len();
+                used_rows.push(sy);
+            }
         }
     }
-    from_premul(acc, wsum)
+
+    let mut tmp = vec![[0.0_f32; 4]; used_rows.len() * dst_w];
+    let mut src_premul = vec![[0.0_f32; 4]; src_w];
+
+    // Pass 1: Horizontal 4-tap filter in premultiplied linear RGBA.
+    for (compact_idx, &sy) in used_rows.iter().enumerate() {
+        let src_row = &frame.pixels[sy * src_w..(sy + 1) * src_w];
+        fill_premul_row(src_row, &mut src_premul);
+        let tmp_row = &mut tmp[compact_idx * dst_w..(compact_idx + 1) * dst_w];
+        for (dst, tap) in tmp_row.iter_mut().zip(x_taps.iter()) {
+            let p0 = src_premul[tap.idx[0]];
+            let p1 = src_premul[tap.idx[1]];
+            let p2 = src_premul[tap.idx[2]];
+            let p3 = src_premul[tap.idx[3]];
+            let [w0, w1, w2, w3] = tap.w;
+            *dst = [
+                p0[0] * w0 + p1[0] * w1 + p2[0] * w2 + p3[0] * w3,
+                p0[1] * w0 + p1[1] * w1 + p2[1] * w2 + p3[1] * w3,
+                p0[2] * w0 + p1[2] * w1 + p2[2] * w2 + p3[2] * w3,
+                p0[3] * w0 + p1[3] * w1 + p2[3] * w2 + p3[3] * w3,
+            ];
+        }
+    }
+
+    // Pass 2: Vertical 4-tap filter over contiguous stride-1 rows + unpremultiply.
+    let mut out_row = vec![[0.0_f32; 4]; dst_w];
+    for (y, tap) in y_taps.iter().enumerate() {
+        let r0 = &tmp[row_map[tap.idx[0]] * dst_w..][..dst_w];
+        let r1 = &tmp[row_map[tap.idx[1]] * dst_w..][..dst_w];
+        let r2 = &tmp[row_map[tap.idx[2]] * dst_w..][..dst_w];
+        let r3 = &tmp[row_map[tap.idx[3]] * dst_w..][..dst_w];
+        let [w0, w1, w2, w3] = tap.w;
+        for x in 0..dst_w {
+            let p0 = r0[x];
+            let p1 = r1[x];
+            let p2 = r2[x];
+            let p3 = r3[x];
+            let acc = [
+                p0[0] * w0 + p1[0] * w1 + p2[0] * w2 + p3[0] * w3,
+                p0[1] * w0 + p1[1] * w1 + p2[1] * w2 + p3[1] * w3,
+                p0[2] * w0 + p1[2] * w1 + p2[2] * w2 + p3[2] * w3,
+                p0[3] * w0 + p1[3] * w1 + p2[3] * w2 + p3[3] * w3,
+            ];
+            out_row[x] = from_premul_unit(acc);
+        }
+        emit_row(y, &out_row);
+    }
+}
+
+/// Runs 2-pass separable 6-tap (Lanczos3) resampling in premultiplied linear light,
+/// delivering each completed output row `(y, row_slice)` to `emit_row`.
+fn run_separable_6<F: FnMut(usize, &[LinearRgba])>(
+    frame: &FrameBuffer,
+    x_taps: &[Tap6],
+    y_taps: &[Tap6],
+    mut emit_row: F,
+) {
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let dst_w = x_taps.len();
+    if dst_w == 0 || y_taps.is_empty() {
+        return;
+    }
+
+    let mut row_map = vec![usize::MAX; src_h];
+    let mut used_rows = Vec::with_capacity(src_h.min(y_taps.len() * 6));
+    for tap in y_taps {
+        for &sy in &tap.idx {
+            if row_map[sy] == usize::MAX {
+                row_map[sy] = used_rows.len();
+                used_rows.push(sy);
+            }
+        }
+    }
+
+    let mut tmp = vec![[0.0_f32; 4]; used_rows.len() * dst_w];
+    let mut src_premul = vec![[0.0_f32; 4]; src_w];
+
+    // Pass 1: Horizontal 6-tap filter in premultiplied linear RGBA.
+    for (compact_idx, &sy) in used_rows.iter().enumerate() {
+        let src_row = &frame.pixels[sy * src_w..(sy + 1) * src_w];
+        fill_premul_row(src_row, &mut src_premul);
+        let tmp_row = &mut tmp[compact_idx * dst_w..(compact_idx + 1) * dst_w];
+        for (dst, tap) in tmp_row.iter_mut().zip(x_taps.iter()) {
+            let p0 = src_premul[tap.idx[0]];
+            let p1 = src_premul[tap.idx[1]];
+            let p2 = src_premul[tap.idx[2]];
+            let p3 = src_premul[tap.idx[3]];
+            let p4 = src_premul[tap.idx[4]];
+            let p5 = src_premul[tap.idx[5]];
+            let [w0, w1, w2, w3, w4, w5] = tap.w;
+            *dst = [
+                p0[0] * w0 + p1[0] * w1 + p2[0] * w2 + p3[0] * w3 + p4[0] * w4 + p5[0] * w5,
+                p0[1] * w0 + p1[1] * w1 + p2[1] * w2 + p3[1] * w3 + p4[1] * w4 + p5[1] * w5,
+                p0[2] * w0 + p1[2] * w1 + p2[2] * w2 + p3[2] * w3 + p4[2] * w4 + p5[2] * w5,
+                p0[3] * w0 + p1[3] * w1 + p2[3] * w2 + p3[3] * w3 + p4[3] * w4 + p5[3] * w5,
+            ];
+        }
+    }
+
+    // Pass 2: Vertical 6-tap filter over contiguous stride-1 rows + unpremultiply.
+    let mut out_row = vec![[0.0_f32; 4]; dst_w];
+    for (y, tap) in y_taps.iter().enumerate() {
+        let r0 = &tmp[row_map[tap.idx[0]] * dst_w..][..dst_w];
+        let r1 = &tmp[row_map[tap.idx[1]] * dst_w..][..dst_w];
+        let r2 = &tmp[row_map[tap.idx[2]] * dst_w..][..dst_w];
+        let r3 = &tmp[row_map[tap.idx[3]] * dst_w..][..dst_w];
+        let r4 = &tmp[row_map[tap.idx[4]] * dst_w..][..dst_w];
+        let r5 = &tmp[row_map[tap.idx[5]] * dst_w..][..dst_w];
+        let [w0, w1, w2, w3, w4, w5] = tap.w;
+        for x in 0..dst_w {
+            let p0 = r0[x];
+            let p1 = r1[x];
+            let p2 = r2[x];
+            let p3 = r3[x];
+            let p4 = r4[x];
+            let p5 = r5[x];
+            let acc = [
+                p0[0] * w0 + p1[0] * w1 + p2[0] * w2 + p3[0] * w3 + p4[0] * w4 + p5[0] * w5,
+                p0[1] * w0 + p1[1] * w1 + p2[1] * w2 + p3[1] * w3 + p4[1] * w4 + p5[1] * w5,
+                p0[2] * w0 + p1[2] * w1 + p2[2] * w2 + p3[2] * w3 + p4[2] * w4 + p5[2] * w5,
+                p0[3] * w0 + p1[3] * w1 + p2[3] * w2 + p3[3] * w3 + p4[3] * w4 + p5[3] * w5,
+            ];
+            out_row[x] = from_premul_unit(acc);
+        }
+        emit_row(y, &out_row);
+    }
+}
+
+/// Runs fast bilinear resampling with a 2-row premultiplied cache (zero full-frame scratch).
+fn run_separable_bilinear<F: FnMut(usize, &[LinearRgba])>(
+    frame: &FrameBuffer,
+    x_taps: &[Tap2],
+    y_taps: &[Tap2],
+    mut emit_row: F,
+) {
+    let src_w = frame.width as usize;
+    let dst_w = x_taps.len();
+    if dst_w == 0 || y_taps.is_empty() {
+        return;
+    }
+
+    let mut row_a = vec![[0.0_f32; 4]; src_w];
+    let mut row_b = vec![[0.0_f32; 4]; src_w];
+    let mut cached_a = usize::MAX;
+    let mut cached_b = usize::MAX;
+    let mut out_row = vec![[0.0_f32; 4]; dst_w];
+
+    for (y, yt) in y_taps.iter().enumerate() {
+        if cached_a != yt.i0 {
+            let s0 = &frame.pixels[yt.i0 * src_w..(yt.i0 + 1) * src_w];
+            fill_premul_row(s0, &mut row_a);
+            cached_a = yt.i0;
+        }
+        if yt.i1 == yt.i0 {
+            for (dst, xt) in out_row.iter_mut().zip(x_taps.iter()) {
+                let p0 = row_a[xt.i0];
+                let p1 = row_a[xt.i1];
+                let tx = xt.t;
+                let acc = [
+                    lerp(p0[0], p1[0], tx),
+                    lerp(p0[1], p1[1], tx),
+                    lerp(p0[2], p1[2], tx),
+                    lerp(p0[3], p1[3], tx),
+                ];
+                *dst = from_premul_unit(acc);
+            }
+        } else {
+            if cached_b != yt.i1 {
+                let s1 = &frame.pixels[yt.i1 * src_w..(yt.i1 + 1) * src_w];
+                fill_premul_row(s1, &mut row_b);
+                cached_b = yt.i1;
+            }
+            let ty = yt.t;
+            for (dst, xt) in out_row.iter_mut().zip(x_taps.iter()) {
+                let p00 = row_a[xt.i0];
+                let p10 = row_a[xt.i1];
+                let p01 = row_b[xt.i0];
+                let p11 = row_b[xt.i1];
+                let tx = xt.t;
+                let acc = [
+                    lerp(lerp(p00[0], p10[0], tx), lerp(p01[0], p11[0], tx), ty),
+                    lerp(lerp(p00[1], p10[1], tx), lerp(p01[1], p11[1], tx), ty),
+                    lerp(lerp(p00[2], p10[2], tx), lerp(p01[2], p11[2], tx), ty),
+                    lerp(lerp(p00[3], p10[3], tx), lerp(p01[3], p11[3], tx), ty),
+                ];
+                *dst = from_premul_unit(acc);
+            }
+        }
+        emit_row(y, &out_row);
+    }
+}
+
+/// Runs 2-pass separable box-area resampling in premultiplied linear light.
+fn run_separable_area<F: FnMut(usize, &[LinearRgba])>(
+    frame: &FrameBuffer,
+    x_taps: &[AreaTap],
+    x_weights: &[(usize, f32)],
+    y_taps: &[AreaTap],
+    y_weights: &[(usize, f32)],
+    mut emit_row: F,
+) {
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let dst_w = x_taps.len();
+    if dst_w == 0 || y_taps.is_empty() {
+        return;
+    }
+
+    let mut row_map = vec![usize::MAX; src_h];
+    let mut used_rows = Vec::with_capacity(src_h);
+    for tap in y_taps {
+        for &(sy, _) in &y_weights[tap.w_offset..tap.w_offset + tap.count] {
+            if row_map[sy] == usize::MAX {
+                row_map[sy] = used_rows.len();
+                used_rows.push(sy);
+            }
+        }
+    }
+
+    let mut tmp = vec![[0.0_f32; 4]; used_rows.len() * dst_w];
+    let mut src_premul = vec![[0.0_f32; 4]; src_w];
+
+    for (compact_idx, &sy) in used_rows.iter().enumerate() {
+        let src_row = &frame.pixels[sy * src_w..(sy + 1) * src_w];
+        fill_premul_row(src_row, &mut src_premul);
+        let tmp_row = &mut tmp[compact_idx * dst_w..(compact_idx + 1) * dst_w];
+        for (dst, tap) in tmp_row.iter_mut().zip(x_taps.iter()) {
+            let mut acc = [0.0_f32; 4];
+            if tap.count == 0 {
+                acc = src_premul[tap.start];
+            } else {
+                for &(ix, w) in &x_weights[tap.w_offset..tap.w_offset + tap.count] {
+                    let p = src_premul[ix];
+                    acc[0] += p[0] * w;
+                    acc[1] += p[1] * w;
+                    acc[2] += p[2] * w;
+                    acc[3] += p[3] * w;
+                }
+            }
+            *dst = acc;
+        }
+    }
+
+    let mut acc_row = vec![[0.0_f32; 4]; dst_w];
+    let mut out_row = vec![[0.0_f32; 4]; dst_w];
+    for (y, tap) in y_taps.iter().enumerate() {
+        acc_row.fill([0.0_f32; 4]);
+        for &(sy, wy) in &y_weights[tap.w_offset..tap.w_offset + tap.count] {
+            let src_r = &tmp[row_map[sy] * dst_w..(row_map[sy] + 1) * dst_w];
+            for (dst, p) in acc_row.iter_mut().zip(src_r.iter()) {
+                dst[0] += p[0] * wy;
+                dst[1] += p[1] * wy;
+                dst[2] += p[2] * wy;
+                dst[3] += p[3] * wy;
+            }
+        }
+        for (dst, &acc) in out_row.iter_mut().zip(acc_row.iter()) {
+            *dst = from_premul_unit(acc);
+        }
+        emit_row(y, &out_row);
+    }
 }
 
 /// Resizes `frame` to `dst_w` x `dst_h` in linear light using the specified `Scaler`.
@@ -873,13 +1364,75 @@ pub fn scale_frame(
         other => other,
     };
 
-    for y in 0..dst_h {
-        let sy = (y as f32 + 0.5) / sy_ratio;
-        for x in 0..dst_w {
-            let sx = (x as f32 + 0.5) / sx_ratio;
-            let p = sample_linear(frame, sx, sy, sx_ratio, sy_ratio, effective);
-            out.set_pixel(x, y, p);
+    let src_w = frame.width as usize;
+    let src_h = frame.height as usize;
+    let dw = dst_w as usize;
+    let inv_sx = 1.0 / sx_ratio;
+    let inv_sy = 1.0 / sy_ratio;
+
+    match effective {
+        Scaler::Point => {
+            let max_x = frame.width as i32 - 1;
+            let max_y = frame.height as i32 - 1;
+            let x_map: Vec<usize> = (0..dst_w)
+                .map(|x| (floorf((x as f32 + 0.5) * inv_sx) as i32).clamp(0, max_x) as usize)
+                .collect();
+            for y in 0..dst_h {
+                let sy = (floorf((y as f32 + 0.5) * inv_sy) as i32).clamp(0, max_y) as usize;
+                let src_row = &frame.pixels[sy * src_w..(sy + 1) * src_w];
+                let dst_row = &mut out.pixels[(y as usize) * dw..((y as usize) + 1) * dw];
+                for (dst, &sx) in dst_row.iter_mut().zip(x_map.iter()) {
+                    *dst = src_row[sx];
+                }
+            }
         }
+        Scaler::Bilinear => {
+            let x_taps = build_taps_2((0..dst_w).map(|x| (x as f32 + 0.5) * inv_sx), src_w);
+            let y_taps = build_taps_2((0..dst_h).map(|y| (y as f32 + 0.5) * inv_sy), src_h);
+            run_separable_bilinear(frame, &x_taps, &y_taps, |y, row| {
+                out.pixels[y * dw..(y + 1) * dw].copy_from_slice(row);
+            });
+        }
+        Scaler::Bicubic => {
+            let x_taps = build_taps_4(
+                (0..dst_w).map(|x| (x as f32 + 0.5) * inv_sx),
+                src_w,
+                bicubic_catmull_rom,
+            );
+            let y_taps = build_taps_4(
+                (0..dst_h).map(|y| (y as f32 + 0.5) * inv_sy),
+                src_h,
+                bicubic_catmull_rom,
+            );
+            run_separable_4(frame, &x_taps, &y_taps, |y, row| {
+                out.pixels[y * dw..(y + 1) * dw].copy_from_slice(row);
+            });
+        }
+        Scaler::Lanczos3 => {
+            let x_taps = build_taps_6(
+                (0..dst_w).map(|x| (x as f32 + 0.5) * inv_sx),
+                src_w,
+                lanczos3_weight,
+            );
+            let y_taps = build_taps_6(
+                (0..dst_h).map(|y| (y as f32 + 0.5) * inv_sy),
+                src_h,
+                lanczos3_weight,
+            );
+            run_separable_6(frame, &x_taps, &y_taps, |y, row| {
+                out.pixels[y * dw..(y + 1) * dw].copy_from_slice(row);
+            });
+        }
+        Scaler::Area => {
+            let (x_taps, x_weights) =
+                build_area_taps((0..dst_w).map(|x| (x as f32 + 0.5) * inv_sx), src_w, sx_ratio);
+            let (y_taps, y_weights) =
+                build_area_taps((0..dst_h).map(|y| (y as f32 + 0.5) * inv_sy), src_h, sy_ratio);
+            run_separable_area(frame, &x_taps, &x_weights, &y_taps, &y_weights, |y, row| {
+                out.pixels[y * dw..(y + 1) * dw].copy_from_slice(row);
+            });
+        }
+        Scaler::Auto => unreachable!(),
     }
     Ok(out)
 }
@@ -930,6 +1483,7 @@ fn blend_channel(s: f32, d: f32, mode: BlendMode) -> f32 {
 
 /// Blends straight RGBA `src` onto straight RGBA `dst` using Porter-Duff alpha
 /// and the chosen `BlendMode`, `opacity`, and `MixColorSpace`.
+#[inline]
 pub fn blend_pixel(
     dst: LinearRgba,
     src: LinearRgba,
@@ -1051,9 +1605,155 @@ impl Compositor {
         let ch = res.cropped_size[1];
         let inv_sx = 1.0 / res.effective_scale[0];
         let inv_sy = 1.0 / res.effective_scale[1];
+        let abs_inv_sx = absf(inv_sx);
+        let abs_inv_sy = absf(inv_sy);
+        let canvas_w = canvas.width as usize;
+
+        // Fast 2-pass separable axis-aligned path (rotation == 0 mod 360°):
+        // computes 1D tap tables once for the visible span instead of per-pixel 2D kernels.
+        if absf(s) < 1e-6 && absf(c - 1.0) < 1e-6 {
+            let mut vis_x_coords: Vec<f32> = Vec::with_capacity((max_x - min_x) as usize);
+            let mut vis_x0 = 0_usize;
+            for x in min_x..max_x {
+                let bx = (x as f32 + 0.5 - layer.transform.pos[0]) + ax;
+                if res.clip_to_box && (bx < 0.0 || bx >= res.box_size[0]) {
+                    continue;
+                }
+                let lx = (bx - res.inner_offset[0]) * abs_inv_sx;
+                if lx < 0.0 || lx >= cw {
+                    continue;
+                }
+                if vis_x_coords.is_empty() {
+                    vis_x0 = x as usize;
+                }
+                let u = if layer.transform.flip_h { cw - lx } else { lx };
+                vis_x_coords.push(crop_l + u);
+            }
+
+            let mut vis_y_coords: Vec<f32> = Vec::with_capacity((max_y - min_y) as usize);
+            let mut vis_y0 = 0_usize;
+            for y in min_y..max_y {
+                let by = (y as f32 + 0.5 - layer.transform.pos[1]) + ay;
+                if res.clip_to_box && (by < 0.0 || by >= res.box_size[1]) {
+                    continue;
+                }
+                let ly = (by - res.inner_offset[1]) * abs_inv_sy;
+                if ly < 0.0 || ly >= ch {
+                    continue;
+                }
+                if vis_y_coords.is_empty() {
+                    vis_y0 = y as usize;
+                }
+                let v = if layer.transform.flip_v { ch - ly } else { ly };
+                vis_y_coords.push(crop_t + v);
+            }
+
+            if vis_x_coords.is_empty() || vis_y_coords.is_empty() {
+                return;
+            }
+
+            let effective = match layer.scaler {
+                Scaler::Auto => {
+                    resolve_auto_scaler(res.effective_scale[0], res.effective_scale[1])
+                }
+                other => other,
+            };
+            let src_w = layer.frame.width as usize;
+            let src_h = layer.frame.height as usize;
+            let vis_w = vis_x_coords.len();
+            let blend_mode = layer.blend_mode;
+            let opacity = layer.opacity;
+            let mix_space = layer.mix_space;
+
+            match effective {
+                Scaler::Point => {
+                    let max_sx = layer.frame.width as i32 - 1;
+                    let max_sy = layer.frame.height as i32 - 1;
+                    let x_map: Vec<usize> = vis_x_coords
+                        .iter()
+                        .map(|&sx| (floorf(sx) as i32).clamp(0, max_sx) as usize)
+                        .collect();
+                    for (yi, &sy_f) in vis_y_coords.iter().enumerate() {
+                        let sy = (floorf(sy_f) as i32).clamp(0, max_sy) as usize;
+                        let src_row = &layer.frame.pixels[sy * src_w..(sy + 1) * src_w];
+                        let dst_off = (vis_y0 + yi) * canvas_w + vis_x0;
+                        let dst_row = &mut canvas.pixels[dst_off..dst_off + vis_w];
+                        for (dst, &sx) in dst_row.iter_mut().zip(x_map.iter()) {
+                            *dst = blend_pixel(*dst, src_row[sx], blend_mode, opacity, mix_space);
+                        }
+                    }
+                }
+                Scaler::Bilinear => {
+                    let x_taps = build_taps_2(vis_x_coords.iter().copied(), src_w);
+                    let y_taps = build_taps_2(vis_y_coords.iter().copied(), src_h);
+                    run_separable_bilinear(layer.frame, &x_taps, &y_taps, |yi, row| {
+                        let dst_off = (vis_y0 + yi) * canvas_w + vis_x0;
+                        let dst_row = &mut canvas.pixels[dst_off..dst_off + vis_w];
+                        for (dst, &sample) in dst_row.iter_mut().zip(row.iter()) {
+                            *dst = blend_pixel(*dst, sample, blend_mode, opacity, mix_space);
+                        }
+                    });
+                }
+                Scaler::Bicubic => {
+                    let x_taps =
+                        build_taps_4(vis_x_coords.iter().copied(), src_w, bicubic_catmull_rom);
+                    let y_taps =
+                        build_taps_4(vis_y_coords.iter().copied(), src_h, bicubic_catmull_rom);
+                    run_separable_4(layer.frame, &x_taps, &y_taps, |yi, row| {
+                        let dst_off = (vis_y0 + yi) * canvas_w + vis_x0;
+                        let dst_row = &mut canvas.pixels[dst_off..dst_off + vis_w];
+                        for (dst, &sample) in dst_row.iter_mut().zip(row.iter()) {
+                            *dst = blend_pixel(*dst, sample, blend_mode, opacity, mix_space);
+                        }
+                    });
+                }
+                Scaler::Lanczos3 => {
+                    let x_taps =
+                        build_taps_6(vis_x_coords.iter().copied(), src_w, lanczos3_weight);
+                    let y_taps =
+                        build_taps_6(vis_y_coords.iter().copied(), src_h, lanczos3_weight);
+                    run_separable_6(layer.frame, &x_taps, &y_taps, |yi, row| {
+                        let dst_off = (vis_y0 + yi) * canvas_w + vis_x0;
+                        let dst_row = &mut canvas.pixels[dst_off..dst_off + vis_w];
+                        for (dst, &sample) in dst_row.iter_mut().zip(row.iter()) {
+                            *dst = blend_pixel(*dst, sample, blend_mode, opacity, mix_space);
+                        }
+                    });
+                }
+                Scaler::Area => {
+                    let (x_taps, x_weights) = build_area_taps(
+                        vis_x_coords.iter().copied(),
+                        src_w,
+                        res.effective_scale[0],
+                    );
+                    let (y_taps, y_weights) = build_area_taps(
+                        vis_y_coords.iter().copied(),
+                        src_h,
+                        res.effective_scale[1],
+                    );
+                    run_separable_area(
+                        layer.frame,
+                        &x_taps,
+                        &x_weights,
+                        &y_taps,
+                        &y_weights,
+                        |yi, row| {
+                            let dst_off = (vis_y0 + yi) * canvas_w + vis_x0;
+                            let dst_row = &mut canvas.pixels[dst_off..dst_off + vis_w];
+                            for (dst, &sample) in dst_row.iter_mut().zip(row.iter()) {
+                                *dst = blend_pixel(*dst, sample, blend_mode, opacity, mix_space);
+                            }
+                        },
+                    );
+                }
+                Scaler::Auto => unreachable!(),
+            }
+            return;
+        }
 
         for y in min_y..max_y {
             let py = y as f32 + 0.5 - layer.transform.pos[1];
+            let row_off = (y as usize) * canvas_w;
             for x in min_x..max_x {
                 let px = x as f32 + 0.5 - layer.transform.pos[0];
 
@@ -1067,8 +1767,8 @@ impl Compositor {
                     continue;
                 }
 
-                let lx = (bx - res.inner_offset[0]) * absf(inv_sx);
-                let ly = (by - res.inner_offset[1]) * absf(inv_sy);
+                let lx = (bx - res.inner_offset[0]) * abs_inv_sx;
+                let ly = (by - res.inner_offset[1]) * abs_inv_sy;
 
                 if lx < 0.0 || lx >= cw || ly < 0.0 || ly >= ch {
                     continue;
@@ -1088,10 +1788,87 @@ impl Compositor {
                     layer.scaler,
                 );
 
-                let dst = canvas.get_pixel(x, y).unwrap_or([0.0, 0.0, 0.0, 0.0]);
-                let out = blend_pixel(dst, sample, layer.blend_mode, layer.opacity, layer.mix_space);
-                canvas.set_pixel(x, y, out);
+                let slot = &mut canvas.pixels[row_off + x as usize];
+                *slot = blend_pixel(*slot, sample, layer.blend_mode, layer.opacity, layer.mix_space);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_sample_separable_kernel(
+        frame: &FrameBuffer,
+        sx: f32,
+        sy: f32,
+        radius: i32,
+        kernel: fn(f32) -> f32,
+    ) -> LinearRgba {
+        let fx = sx - 0.5;
+        let fy = sy - 0.5;
+        let cx = floorf(fx) as i32;
+        let cy = floorf(fy) as i32;
+        let tx = fx - cx as f32;
+        let ty = fy - cy as f32;
+        let mut acc = [0.0_f32; 4];
+        let mut wsum = 0.0_f32;
+        for dy in (1 - radius)..=radius {
+            let wy = kernel(dy as f32 - ty);
+            if absf(wy) < 1e-7 {
+                continue;
+            }
+            for dx in (1 - radius)..=radius {
+                let wx = kernel(dx as f32 - tx);
+                let w = wx * wy;
+                if absf(w) < 1e-7 {
+                    continue;
+                }
+                let p = to_premul(frame.sample_clamped(cx + dx, cy + dy));
+                for c in 0..4 {
+                    acc[c] += p[c] * w;
+                }
+                wsum += w;
+            }
+        }
+        from_premul(acc, wsum)
+    }
+
+    #[test]
+    fn hoisted_sample_separable_kernel_parity() {
+        let mut fb = FrameBuffer::new(11, 9).unwrap();
+        for y in 0..9_u32 {
+            for x in 0..11_u32 {
+                fb.set_pixel(
+                    x,
+                    y,
+                    [
+                        x as f32 / 10.0,
+                        y as f32 / 8.0,
+                        ((x * 7 + y * 13) % 19) as f32 / 18.0,
+                        0.3 + 0.7 * ((x + y) % 5) as f32 / 4.0,
+                    ],
+                );
+            }
+        }
+        let mut max_err = 0.0_f32;
+        for sy_i in 0..20 {
+            for sx_i in 0..20 {
+                let sx = sx_i as f32 * 0.55;
+                let sy = sy_i as f32 * 0.45;
+                for (radius, kernel) in [
+                    (2_i32, bicubic_catmull_rom as fn(f32) -> f32),
+                    (3_i32, lanczos3_weight as fn(f32) -> f32),
+                ] {
+                    let got = sample_separable_kernel(&fb, sx, sy, radius, kernel);
+                    let want = ref_sample_separable_kernel(&fb, sx, sy, radius, kernel);
+                    for c in 0..4 {
+                        max_err = max_err.max(absf(got[c] - want[c]));
+                    }
+                }
+            }
+        }
+        assert!(max_err <= 1e-6, "hoisted kernel max_err={max_err}");
     }
 }

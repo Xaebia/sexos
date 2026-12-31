@@ -2,6 +2,7 @@
 /* The GPU service client against a model of the service behind the platform
  * calls: wire words, device facts, page handover, consent before pin. */
 #include "sexos_nvk_pdx.h"
+#include "sexos_nvk_late.h"
 #include "sexos_nvk_platform.h"
 #include "sexos_nvk_wire.h"
 
@@ -14,7 +15,7 @@
 
 /* The x17's real device facts (see ports/mesa-nvk/test_device_info_v2.c), with
  * the bind engine on as it will be when the service has its bind context. */
-static uint64_t facts_words[17] = {
+static uint64_t facts_words[21] = {
    UINT64_C(0xd200000000000007), UINT64_C(0xd201017424dd10de),
    UINT64_C(0xd20201a100010000), UINT64_C(0xd20300000000003f),
    UINT64_C(0xd204c797902dc7b5), UINT64_C(0xd2050000c7c0a140),
@@ -160,7 +161,7 @@ sexos_nvk_platform_call(uint64_t opcode, uint64_t a0, uint64_t a1, uint64_t a2,
    m.calls++;
    if (opcode == UINT64_C(0x4e564402)) { /* device facts: version, selector, epoch */
       assert(a0 == 2);
-      *reply = a1 < 17 && (a1 == 0 ? a2 == 0 || a2 == EPOCH : a2 == EPOCH) ? facts_words[a1] : 0;
+      *reply = a1 < 21 && (a1 == 0 ? a2 == 0 || a2 == EPOCH : a2 == EPOCH) ? facts_words[a1] : 0;
       return SEXOS_NVK_PLATFORM_OK;
    }
    assert(opcode == SEXOS_NVK3_CALL_OP && a0 >> 32 == SEXOS_NVK3_CALL_VERSION);
@@ -213,6 +214,19 @@ main(void)
    assert(f.epoch == EPOCH && f.device_id == 0x24dd && f.chipset == 0x174);
    assert(f.pci_bus == 1 && f.pci_revision == 0xa1 && f.sm == 86);
    assert(f.gpc_count == 6 && f.tpc_count == 20 && f.mp_per_tpc == 2 && f.max_warps_per_mp == 48);
+   assert(!f.has_zcull); /* a service that does not say */
+   /* The words the service's own test expects (nvk_device_info.rs). */
+   s->close(s->user);
+   facts_words[17] = UINT64_C(0xd211001000200140);
+   facts_words[18] = UINT64_C(0xd212003000001400);
+   facts_words[19] = UINT64_C(0xd21300c000600040);
+   facts_words[20] = UINT64_C(0xd214000000400140);
+   assert(s->open(s->user, &f) == SEXOS_NVK_OK && f.has_zcull);
+   assert(f.zcull.width_align == 0x140 && f.zcull.height_align == 0x20 && f.zcull.subregion_count == 16);
+   assert(f.zcull.pixel_squares_by_aliquots == 0x1400 && f.zcull.aliquot_total == 0x3000);
+   assert(f.zcull.region_byte_multiplier == 0x40 && f.zcull.region_header_size == 0x60 &&
+          f.zcull.subregion_header_size == 0xc0);
+   assert(f.zcull.subregion_width_align == 0x140 && f.zcull.subregion_height_align == 0x40);
    assert(f.cls_copy == 0xc7b5 && f.cls_eng2d == 0x902d && f.cls_eng3d == 0xc797);
    assert(f.cls_m2mf == 0xa140 && f.cls_compute == 0xc7c0);
    assert(f.vram_bytes == UINT64_C(8) << 30 && f.bar_bytes == 0);
@@ -243,19 +257,33 @@ main(void)
    assert(s->wait_point(s->user, 101, 1, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
    assert(s->wait_point(s->user, 101, 2, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT); /* ask again */
    assert(s->wait_point(s->user, 555, 1, UINT64_MAX) == SEXOS_NVK_WAIT_LOST);
-   /* A live status page: the wait watches it and makes no call. */
+   /* A live status page that shows the point answers without a call. */
    m.ctx[1].status->flags = SEXOS_NVK3_STATUS_LIVE;
+   m.ctx[1].status->completed = 2;
+   before = m.calls;
+   assert(s->wait_point(s->user, 101, 2, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
+   /* A longer wait asks the service soon and gives the core to nobody by hand. */
+   uint64_t began = now_ms;
+   assert(s->wait_point(s->user, 101, 3, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before + 1);
+   assert(now_ms == began);
+   /* With late input the wait keeps watching, which copies the samples. */
+   static struct sexos_nvk_late_page late_from, late_to;
+   sexos_nvk_late_attach_from(&late_from, &late_to);
+   sexos_nvk_late_put(&late_from, &(struct sexos_nvk_late_sample){ .seq = 1, .dx = 7 });
    finishing = m.ctx[1].status;
    finish_after = 5;
    before = m.calls;
-   assert(s->wait_point(s->user, 101, 2, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
+   assert(s->wait_point(s->user, 101, 3, UINT64_MAX) == SEXOS_NVK_WAIT_DONE && m.calls == before);
+   struct sexos_nvk_late_sample late;
+   assert(sexos_nvk_late_newest(&late_to, &late) && late.dx == 7);
    /* Its own deadline ends it, also without a call. */
-   assert(s->wait_point(s->user, 101, 3, 3000000) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before);
+   assert(s->wait_point(s->user, 101, 4, 3000000) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before);
    /* No progress for long: the service is asked, which is how a fault shows. */
-   assert(s->wait_point(s->user, 101, 3, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before + 1);
+   assert(s->wait_point(s->user, 101, 4, UINT64_MAX) == SEXOS_NVK_WAIT_TIMEOUT && m.calls == before + 1);
+   sexos_nvk_late_attach_from(NULL, NULL);
    /* A context that dies while watched is lost. */
    m.ctx[1].status->lost = SEXOS_NVK3_LOST_FAULT;
-   assert(s->wait_point(s->user, 101, 3, UINT64_MAX) == SEXOS_NVK_WAIT_LOST);
+   assert(s->wait_point(s->user, 101, 4, UINT64_MAX) == SEXOS_NVK_WAIT_LOST);
    m.ctx[1].status->lost = 0;
    assert(s->gpu_timestamp(s->user) == 123456789);
 

@@ -279,7 +279,7 @@ impl InstalledMeta {
                 }
                 "data" => {
                     let (rel, uri) = v
-                        .split_once('=')
+                        .rsplit_once('=')
                         .ok_or_else(|| StoreError::Backend("malformed data line in registry".into()))?;
                     if !valid_rel(rel) {
                         return Err(StoreError::Backend("unsafe relative path in registry".into()));
@@ -453,7 +453,7 @@ impl JournalRecord {
                 "touch" if valid_rel(v) => touched_paths.push(v.to_string()),
                 "backup" => {
                     let (p, h) = v
-                        .split_once('=')
+                        .rsplit_once('=')
                         .ok_or(StoreError::CorruptJournal { tx_id: tx_id_hint })?;
                     if !valid_rel(p) {
                         return Err(StoreError::CorruptJournal { tx_id: tx_id_hint });
@@ -705,9 +705,12 @@ impl<B: StoreBackend> StoreEngine<B> {
         sig_bytes: &[u8],
         mut policy: TrustPolicy,
     ) -> Result<CatalogueManifest, StoreError> {
-        if let Some(ref repo) = policy.expected_repo {
-            policy.min_epoch = policy.min_epoch.max(self.repo_epoch(repo));
-        }
+        let Some(ref repo) = policy.expected_repo else {
+            return Err(StoreError::Catalogue(CatalogueError::Malformed(
+                "TrustPolicy.expected_repo is required to record repository epochs.",
+            )));
+        };
+        policy.min_epoch = policy.min_epoch.max(self.repo_epoch(repo));
         let manifest = verify_catalogue(manifest_bytes, sig_bytes, &policy)
             .map_err(StoreError::Catalogue)?;
         let stored_floor = self.repo_epoch(&manifest.repo);
@@ -761,6 +764,56 @@ impl<B: StoreBackend> StoreEngine<B> {
     }
 
     /// Computes the exact set of CAS digests pinned by ALL live registry records and
+    /// rollback (`prev/meta.txt`) snapshots, failing closed on any unreadable/corrupt record.
+    fn checked_live_cas_refs(&self) -> Result<BTreeSet<Blake3Digest>, StoreError> {
+        let mut live = BTreeSet::new();
+        let reg_paths = self
+            .backend
+            .list_prefix("registry/")
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        for p in reg_paths {
+            let Some(rest) = p.strip_prefix("registry/") else { continue };
+            if !(rest.ends_with("/meta.txt") || rest.ends_with("/prev/meta.txt")) {
+                continue;
+            }
+            let bytes = self
+                .backend
+                .read(&p)
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let text = core::str::from_utf8(&bytes)
+                .map_err(|_| StoreError::Backend(format!("non-UTF8 metadata at {p}")))?;
+            let meta = InstalledMeta::parse(text)?;
+            live.extend(meta.referenced_digests());
+        }
+        let wal_paths = self
+            .backend
+            .list_prefix("journal/")
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        for p in wal_paths {
+            let Some(stem) = p.strip_prefix("journal/").and_then(|s| s.strip_suffix(".wal")) else {
+                continue;
+            };
+            let tx_id = stem
+                .parse::<u64>()
+                .ok()
+                .filter(|&id| stem == id.to_string())
+                .ok_or(StoreError::CorruptJournal { tx_id: 0 })?;
+            let bytes = self
+                .backend
+                .read(&p)
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let wal = JournalRecord::decode(tx_id, &bytes)?;
+            if wal.tx_id != tx_id {
+                return Err(StoreError::CorruptJournal { tx_id });
+            }
+            for (_, d) in wal.backup_files {
+                live.insert(d);
+            }
+        }
+        Ok(live)
+    }
+
+    /// Computes the exact set of CAS digests pinned by ALL live registry records and
     /// rollback (`prev/meta.txt`) snapshots.
     pub fn live_cas_refs(&self) -> BTreeSet<Blake3Digest> {
         let mut live = BTreeSet::new();
@@ -773,9 +826,10 @@ impl<B: StoreBackend> StoreEngine<B> {
         live
     }
 
-    /// Reclaims every CAS blob under `cas/` not referenced by any live or `prev/` record.
+    /// Reclaims every CAS blob under `cas/` not referenced by any live, `prev/`, or WAL backup record.
+    /// Fails closed (deletes nothing) if any registry metadata or WAL record fails to read or parse.
     pub fn gc_orphans(&mut self) -> Result<GcReport, StoreError> {
-        let live = self.live_cas_refs();
+        let live = self.checked_live_cas_refs()?;
         let paths = self
             .backend
             .list_prefix("cas/")
@@ -838,6 +892,11 @@ impl<B: StoreBackend> StoreEngine<B> {
         allow_downgrade: bool,
         keep_previous: bool,
     ) -> Result<TxReceipt, StoreError> {
+        if !valid_name(repo) {
+            return Err(StoreError::Catalogue(CatalogueError::Malformed(
+                "Repository name is invalid.",
+            )));
+        }
         let stored_floor = self.repo_epoch(repo);
         let min_required = stored_floor.max(entry.min_epoch);
         if epoch < min_required {
@@ -890,6 +949,20 @@ impl<B: StoreBackend> StoreEngine<B> {
         keep_previous: bool,
     ) -> Result<TxReceipt, StoreError> {
         let program = manifest.program.as_str();
+        if !valid_name(repo) || !valid_name(program) {
+            return Err(StoreError::Catalogue(CatalogueError::Malformed(
+                "Repository or program name is invalid.",
+            )));
+        }
+        for e in entries {
+            if let Target::Data(ref rel) = e.target {
+                if !valid_rel(rel) {
+                    return Err(StoreError::Catalogue(CatalogueError::Malformed(
+                        "Package entry has an invalid relative path.",
+                    )));
+                }
+            }
+        }
         if RESERVED_PROGRAMS.contains(&program) {
             return Err(StoreError::ReservedProgram(program.to_string()));
         }
@@ -898,6 +971,15 @@ impl<B: StoreBackend> StoreEngine<B> {
             return Err(StoreError::AlreadyClaimed {
                 path: format!("bin/{program}"),
             });
+        }
+        for e in entries {
+            if let Target::Data(ref rel) = e.target {
+                let dp = format!("data/{program}/{rel}");
+                let owned = existing.as_ref().is_some_and(|m| m.data_files.contains_key(rel));
+                if !owned && self.backend.exists(&dp) {
+                    return Err(StoreError::AlreadyClaimed { path: dp });
+                }
+            }
         }
         let kind = match check_app_upgrade(
             existing.as_ref().map(|e| e.name.as_str()),
@@ -993,11 +1075,11 @@ impl<B: StoreBackend> StoreEngine<B> {
             Ok(())
         })();
         if let Err(e) = prep_res {
-            let rolled_back = self.rollback_wal(&wal).is_ok();
+            let _ = self.gc_orphans();
             return Err(StoreError::ExtractFailed {
                 tx_id,
                 reason: e.to_string(),
-                rolled_back,
+                rolled_back: true,
             });
         }
 
@@ -1045,6 +1127,7 @@ impl<B: StoreBackend> StoreEngine<B> {
         })();
         if let Err(err) = apply_res {
             let rolled_back = self.rollback_wal(&wal).is_ok();
+            if rolled_back { let _ = self.gc_orphans(); }
             return Err(StoreError::ExtractFailed {
                 tx_id,
                 reason: err.to_string(),
@@ -1052,10 +1135,10 @@ impl<B: StoreBackend> StoreEngine<B> {
             });
         }
 
-        // Commit point: mark WAL Committed BEFORE cleaning dropped files or deleting WAL so a
+        // Commit point: persist Committed marker BEFORE cleaning dropped files or deleting WAL so a
         // post-commit crash or WAL-unlink error never rolls back a committed install.
         wal.state = TxState::Committed;
-        let _ = self.write_wal(&wal);
+        self.write_wal(&wal)?;
 
         if let Some(old_meta) = &existing {
             for old_rel in old_meta.data_files.keys() {
@@ -1100,6 +1183,12 @@ impl<B: StoreBackend> StoreEngine<B> {
             prev_data.push((rel.clone(), self.read_verified_cas(d)?));
         }
 
+        for (rel, _) in &prev_data {
+            let dp = format!("data/{program}/{rel}");
+            if !cur.data_files.contains_key(rel) && self.backend.exists(&dp) {
+                return Err(StoreError::AlreadyClaimed { path: dp });
+            }
+        }
         let tx_id = self.alloc_tx_id()?;
         let bin_path = format!("bin/{program}");
         let meta_path = Self::meta_path(program);
@@ -1140,11 +1229,11 @@ impl<B: StoreBackend> StoreEngine<B> {
             Ok(())
         })();
         if let Err(e) = prep_res {
-            let rolled_back = self.rollback_wal(&wal).is_ok();
+            let _ = self.gc_orphans();
             return Err(StoreError::ExtractFailed {
                 tx_id,
                 reason: e.to_string(),
-                rolled_back,
+                rolled_back: true,
             });
         }
         self.write_wal(&wal)?;
@@ -1163,6 +1252,7 @@ impl<B: StoreBackend> StoreEngine<B> {
         })();
         if let Err(err) = apply_res {
             let rolled_back = self.rollback_wal(&wal).is_ok();
+            if rolled_back { let _ = self.gc_orphans(); }
             return Err(StoreError::ExtractFailed {
                 tx_id,
                 reason: err.to_string(),
@@ -1171,7 +1261,7 @@ impl<B: StoreBackend> StoreEngine<B> {
         }
 
         wal.state = TxState::Committed;
-        let _ = self.write_wal(&wal);
+        self.write_wal(&wal)?;
 
         for old_rel in cur.data_files.keys() {
             if !prev.data_files.contains_key(old_rel) {
@@ -1246,11 +1336,11 @@ impl<B: StoreBackend> StoreEngine<B> {
             Ok(())
         })();
         if let Err(e) = prep_res {
-            let rolled_back = self.rollback_wal(&wal).is_ok();
+            let _ = self.gc_orphans();
             return Err(StoreError::ExtractFailed {
                 tx_id,
                 reason: e.to_string(),
-                rolled_back,
+                rolled_back: true,
             });
         }
         self.write_wal(&wal)?;
@@ -1264,6 +1354,7 @@ impl<B: StoreBackend> StoreEngine<B> {
         })();
         if let Err(err) = remove_res {
             let rolled_back = self.rollback_wal(&wal).is_ok();
+            if rolled_back { let _ = self.gc_orphans(); }
             return Err(StoreError::ExtractFailed {
                 tx_id,
                 reason: err.to_string(),
@@ -1272,7 +1363,7 @@ impl<B: StoreBackend> StoreEngine<B> {
         }
 
         wal.state = TxState::Committed;
-        let _ = self.write_wal(&wal);
+        self.write_wal(&wal)?;
         let _ = self.backend.remove(&Self::wal_path(tx_id));
         let gc = self.gc_orphans()?;
         Ok(TxReceipt {
@@ -1297,11 +1388,15 @@ impl<B: StoreBackend> StoreEngine<B> {
             .list_prefix("journal/")
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         let mut report = RecoveryReport::default();
+        let mut pending: Vec<(u64, String, JournalRecord)> = Vec::new();
         for p in paths {
             let Some(stem) = p.strip_prefix("journal/").and_then(|s| s.strip_suffix(".wal")) else {
                 continue;
             };
-            let tx_id = stem.parse::<u64>().unwrap_or(0);
+            let Some(tx_id) = stem.parse::<u64>().ok().filter(|&id| stem == id.to_string()) else {
+                report.corrupt.push(0);
+                continue;
+            };
             let bytes = match self.backend.read(&p) {
                 Ok(b) => b,
                 Err(_) => {
@@ -1310,8 +1405,8 @@ impl<B: StoreBackend> StoreEngine<B> {
                 }
             };
             let wal = match JournalRecord::decode(tx_id, &bytes) {
-                Ok(w) => w,
-                Err(_) => {
+                Ok(w) if w.tx_id == tx_id => w,
+                _ => {
                     report.corrupt.push(tx_id);
                     continue;
                 }
@@ -1327,10 +1422,7 @@ impl<B: StoreBackend> StoreEngine<B> {
                 }
             }
             match wal.state {
-                TxState::Prepared | TxState::Applied => match self.rollback_wal(&wal) {
-                    Ok(()) => report.recovered += 1,
-                    Err(e) => report.failed_rollbacks.push((wal.tx_id, e.to_string())),
-                },
+                TxState::Prepared | TxState::Applied => pending.push((wal.tx_id, p, wal)),
                 TxState::Committed | TxState::RolledBack => {
                     if self.backend.remove(&p).is_ok() {
                         report.cleaned_committed += 1;
@@ -1338,7 +1430,15 @@ impl<B: StoreBackend> StoreEngine<B> {
                 }
             }
         }
-        if report.failed_rollbacks.is_empty() {
+        // Roll back newest incomplete transactions first to restore consistent overlapping state.
+        pending.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, _, wal) in pending {
+            match self.rollback_wal(&wal) {
+                Ok(()) => report.recovered += 1,
+                Err(e) => report.failed_rollbacks.push((wal.tx_id, e.to_string())),
+            }
+        }
+        if report.failed_rollbacks.is_empty() && report.corrupt.is_empty() {
             let _ = self.gc_orphans()?;
         }
         Ok(report)
@@ -1363,8 +1463,8 @@ impl<B: StoreBackend> StoreEngine<B> {
     }
 
     /// Restores all backed-up files from CAS (verifying BLAKE3 digests), removes
-    /// touched paths that had no backup, and deletes the WAL + runs orphan GC ONLY
-    /// when every restore and removal succeeded.
+    /// touched paths that had no backup, and deletes the WAL ONLY when every restore
+    /// and removal succeeded. Callers run orphan GC after all pending rollbacks finish.
     fn rollback_wal(&mut self, wal: &JournalRecord) -> Result<(), BackendError> {
         let mut restored = BTreeSet::new();
         for (path, digest) in &wal.backup_files {
@@ -1381,7 +1481,6 @@ impl<B: StoreBackend> StoreEngine<B> {
             }
         }
         self.backend.remove(&Self::wal_path(wal.tx_id))?;
-        let _ = self.gc_orphans();
         Ok(())
     }
 }

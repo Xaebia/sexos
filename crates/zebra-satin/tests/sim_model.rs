@@ -407,3 +407,53 @@ fn agree(m: &Model<'_>, gpu: Arc<dyn GpuBackend>) {
         assert_eq!(argmax(&want), argmax(&got), "pos {pos}: greedy tokens differ");
     }
 }
+
+#[test]
+fn greedy_batch_16_matches_sequential_on_simulated_gpu() {
+    let bytes = tiny_llama([Q6_K, Q4_K, Q4_K, Q6_K, Q4_K, Q4_K, Q4_K, Q6_K]);
+    let g = Gguf::parse(&bytes).expect("gguf");
+    let m = Model::load(&g).expect("model");
+    let ctx = 64;
+    let prompt = [1u32, 300, 17, 42];
+    let steps = 16usize;
+    let argmax = |v: &[f32]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b]).then(b.cmp(&a))).unwrap() as u32;
+
+    // Sequential single-token GPU decode.
+    let gpu_seq = SatinModel::new(&m, Sim { q: sim::SimQueue(sim::Gpu::new()), next: sim::VA }).expect("onto the GPU");
+    let mut seq = State::with_accel(&m, ctx, gpu_seq.seq(ctx).expect("seq"));
+    let mut logits = m.prefill(&Serial, &mut seq, &prompt).to_vec();
+    let first = argmax(&logits);
+    let mut want = Vec::with_capacity(steps);
+    let mut cur = first;
+    for _ in 0..steps {
+        logits = m.forward(&Serial, &mut seq, cur).to_vec();
+        cur = argmax(&logits);
+        want.push(cur);
+    }
+
+    // Batched 16-token single-submit GPU decode + timing check.
+    let gpu_bat = SatinModel::new(&m, Sim { q: sim::SimQueue(sim::Gpu::new()), next: sim::VA }).expect("onto the GPU");
+    let mut bat = State::with_accel(&m, ctx, gpu_bat.seq(ctx).expect("seq"));
+    assert_eq!(bat.greedy_batch(), zebra::model::GREEDY_BATCH);
+    m.prefill(&Serial, &mut bat, &prompt);
+    bat.set_timing(true);
+    let mut got = Vec::with_capacity(steps);
+    let res = bat.run_greedy_batch(prompt.len(), first, steps, &[], &mut got).expect("batch supported");
+    assert_eq!(res.ran, steps);
+    assert!(!res.stopped);
+    assert_eq!(got, want, "16-token batched greedy output must match sequential GPU decode bit-for-bit");
+    let t = bat.take_timing();
+    assert_eq!(t.batches, 1);
+    assert_eq!(t.tokens, steps);
+    assert_eq!(bat.take_timing(), zebra::model::StepTiming::default());
+
+    // Stop-token truncation mid-batch matches sequential up to the stop token.
+    let stop_tok = want[5];
+    let mut bat2 = State::with_accel(&m, ctx, SatinModel::new(&m, Sim { q: sim::SimQueue(sim::Gpu::new()), next: sim::VA }).expect("onto the GPU").seq(ctx).expect("seq"));
+    m.prefill(&Serial, &mut bat2, &prompt);
+    let mut got2 = Vec::with_capacity(steps);
+    let res2 = bat2.run_greedy_batch(prompt.len(), first, steps, &[stop_tok], &mut got2).expect("batch supported");
+    assert!(res2.stopped);
+    assert_eq!(res2.ran, 6);
+    assert_eq!(got2, &want[..5]);
+}

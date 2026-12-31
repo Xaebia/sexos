@@ -553,20 +553,8 @@ fn lerp_table(t: &[i32], p: u32) -> i32 {
 }
 
 /// A wavetable (2048 steps, Q15) from Fourier coefficients, as `createPeriodicWave`.
-pub fn periodic_wave(real: &[f32], imag: &[f32], normalize: bool, t: &Tables) -> Vec<i32> {
-    let n = real.len().max(imag.len()).min(2048);
-    let mut acc = vec![0i64; 2048];
-    for h in 1..n {
-        let (a, b) = (real.get(h).copied().unwrap_or(0.0), imag.get(h).copied().unwrap_or(0.0));
-        if a == 0.0 && b == 0.0 { continue; }
-        let (qa, qb) = ((a * 32768.0) as i64, (b * 32768.0) as i64);
-        for (i, s) in acc.iter_mut().enumerate() {
-            let ph = ((i * h) % 2048) as u32 * (1 << 21);
-            *s += qa * t.sin(ph.wrapping_add(1 << 30)) as i64 + qb * t.sin(ph) as i64;
-        }
-    }
-    let peak = acc.iter().map(|x| x.abs()).max().unwrap_or(0).max(1);
-    acc.iter().map(|&x| if normalize { (x * 32767 / peak) as i32 } else { (x >> 15).clamp(-(1 << 24), 1 << 24) as i32 }).collect()
+pub fn periodic_wave(real: &[f32], imag: &[f32], normalize: bool, _t: &Tables) -> Vec<i32> {
+    crate::fft::periodic_wave_q15(real, imag, normalize)
 }
 
 impl Biquad {

@@ -45,7 +45,7 @@ make full
 2. `python3 scripts/check_nonunix_target.py`
 3. `python3 scripts/check_tls_platform.py`
 4. `sexos_contract.toml` SHA-256 against `sexos_build_spec.toml`
-5. Every file listed in `ABI_INPUTS` against `spec/abi_inputs.sha256`
+5. Every file listed in `ABI_INPUTS` against its shard in `spec/abi_inputs.d/*.sha256`
 6. Every stage defined in `sexos_build_spec.toml` (kernel, ring-3 servers, apps, firmware packs, font pack, `boot.img`, and `sexos-v1.0.0.iso`)
 
 > **Do not commit** ISOs, `target/` directories, or `.sync_*.db` files. See [`CONTRIBUTING.md`](../CONTRIBUTING.md).
@@ -121,11 +121,11 @@ python3 scripts/tests/test_pages_site.py
 ## 6. Changing an ABI File or Reserving an ID
 
 - **Config IDs & syscalls:** Claim the number first in `spec/allocations/config/NNNN.toml` or `spec/allocations/syscall/NNN.toml`, then verify with `python3 scripts/tests/test_allocations.py`.
-- **ABI inputs (`spec/abi_inputs.sha256`):** After a deliberate change to any file in `ABI_INPUTS` (listed in `scripts/entrypoint_build.sh`), re-pin with:
+- **ABI inputs (`spec/abi_inputs.d/*.sha256`):** After a deliberate change to any file in `ABI_INPUTS` (listed in `scripts/entrypoint_build.sh`), re-pin with:
   ```sh
   bash scripts/update_abi_hashes.sh
   ```
-  Note: `scripts/update_abi_hashes.sh` always rewrites `spec/abi_inputs.sha256`. To verify without rewriting, compare `grep -v '^$' spec/abi_inputs.sha256 | sort -k2` against `sha256sum <inputs> | sort -k2` (the exact check used by `scripts/entrypoint_build.sh`).
+  Note: `scripts/update_abi_hashes.sh` updates every shard `<path with "/" replaced by "__">.sha256` in `spec/abi_inputs.d/` and prunes stale shards. To verify without rewriting, run `python3 scripts/tests/test_abi_inputs_shards.py`.
 - **Hardware list (`docs/HARDWARE.md`):** Never hand-edit it. Update `crates/sex-hwdb` or add a report under `hw-reports/`, then run `python3 scripts/hardware_list.py`.
 - **Self-wait pins:** Check with `python3 scripts/self_wait_pin.py check`. Only run `self_wait_pin.py add` after actually reviewing the wait shape.
 

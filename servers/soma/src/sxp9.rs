@@ -2,8 +2,9 @@
 //! `SXP9` IPC frame codec and typed request/response protocol for `SomaDaemon`.
 //!
 //! Supports zero-dependency `#![no_std]` + `alloc` binary framing (`SXP9` v1)
-//! for all six daemon RPCs: `Infer`, `EpochStatus`, `StageCraft`,
-//! `VerifyAndFlip`, `Rollback`, and `ClusterSync`.
+//! for all ten daemon RPCs: `Infer`, `EpochStatus`, `StageCraft`,
+//! `VerifyAndFlip`, `Rollback`, `ClusterSync`, `EngramInsert`, `EngramQuery`,
+//! `CraftCompose`, and `JepaDispatch`.
 
 use alloc::format;
 use alloc::string::String;
@@ -11,6 +12,7 @@ use alloc::vec::Vec;
 
 use crate::cluster::ClusterNode;
 use crate::error::SomaDaemonError;
+use crate::spectral_craft::{SKILL_CODE_BYTES, SKILL_M};
 
 /// 4-byte `SXP9` IPC wire magic.
 pub const SXP9_MAGIC: [u8; 4] = *b"SXP9";
@@ -24,7 +26,7 @@ pub const SXP9_MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 /// `SXP9` frame flag indicating an error response.
 pub const SXP9_FLAG_ERROR: u8 = 1 << 0;
 
-/// Six canonical `SXP9` daemon IPC operations.
+/// Canonical `SXP9` daemon IPC operations.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sxp9Op {
@@ -34,6 +36,10 @@ pub enum Sxp9Op {
     VerifyAndFlip = 4,
     Rollback = 5,
     ClusterSync = 6,
+    EngramInsert = 7,
+    EngramQuery = 8,
+    CraftCompose = 9,
+    JepaDispatch = 10,
 }
 
 impl Sxp9Op {
@@ -45,6 +51,10 @@ impl Sxp9Op {
             4 => Some(Self::VerifyAndFlip),
             5 => Some(Self::Rollback),
             6 => Some(Self::ClusterSync),
+            7 => Some(Self::EngramInsert),
+            8 => Some(Self::EngramQuery),
+            9 => Some(Self::CraftCompose),
+            10 => Some(Self::JepaDispatch),
             _ => None,
         }
     }
@@ -160,6 +170,28 @@ pub enum Sxp9Request {
         request_id: u64,
         action: ClusterSyncAction,
     },
+    /// Bind UTF-8 `cue|value[|trap]` into `SomaDaemon`'s live `HolographicEngramBank`.
+    EngramInsert {
+        request_id: u64,
+        payload: String,
+    },
+    /// Query UTF-8 `cue|cand1,cand2,...` returning best candidate and Q16.16 score.
+    EngramQuery {
+        request_id: u64,
+        payload: String,
+    },
+    /// Compose an 8-byte `SkillCode` (12-scalar delta) through `SpectralCraftBank` + `ContinuumMemorySystem`.
+    CraftCompose {
+        request_id: u64,
+        craft_name: String,
+        skill_code: [u8; SKILL_CODE_BYTES],
+        surprise_q16: u32,
+    },
+    /// Dispatch a raw 64-byte `SurpriseEvent` through `JepaBusDispatcher` + `HomeostasisGuard`.
+    JepaDispatch {
+        request_id: u64,
+        event_bytes: [u8; 64],
+    },
 }
 
 impl Sxp9Request {
@@ -171,6 +203,10 @@ impl Sxp9Request {
             Self::VerifyAndFlip { .. } => Sxp9Op::VerifyAndFlip,
             Self::Rollback { .. } => Sxp9Op::Rollback,
             Self::ClusterSync { .. } => Sxp9Op::ClusterSync,
+            Self::EngramInsert { .. } => Sxp9Op::EngramInsert,
+            Self::EngramQuery { .. } => Sxp9Op::EngramQuery,
+            Self::CraftCompose { .. } => Sxp9Op::CraftCompose,
+            Self::JepaDispatch { .. } => Sxp9Op::JepaDispatch,
         }
     }
 
@@ -181,7 +217,11 @@ impl Sxp9Request {
             | Self::StageCraft { request_id, .. }
             | Self::VerifyAndFlip { request_id, .. }
             | Self::Rollback { request_id, .. }
-            | Self::ClusterSync { request_id, .. } => *request_id,
+            | Self::ClusterSync { request_id, .. }
+            | Self::EngramInsert { request_id, .. }
+            | Self::EngramQuery { request_id, .. }
+            | Self::CraftCompose { request_id, .. }
+            | Self::JepaDispatch { request_id, .. } => *request_id,
         }
     }
 
@@ -276,6 +316,29 @@ impl Sxp9Request {
                     payload.extend_from_slice(packet);
                 }
             },
+            Self::EngramInsert {
+                payload: engram_payload,
+                ..
+            }
+            | Self::EngramQuery {
+                payload: engram_payload,
+                ..
+            } => {
+                push_str_u32(&mut payload, engram_payload);
+            }
+            Self::CraftCompose {
+                craft_name,
+                skill_code,
+                surprise_q16,
+                ..
+            } => {
+                push_str_u16(&mut payload, craft_name);
+                payload.extend_from_slice(skill_code);
+                payload.extend_from_slice(&surprise_q16.to_le_bytes());
+            }
+            Self::JepaDispatch { event_bytes, .. } => {
+                payload.extend_from_slice(event_bytes);
+            }
         }
         wrap_frame(self.op(), 0, self.request_id(), &payload)
     }
@@ -390,6 +453,36 @@ impl Sxp9Request {
                 };
                 Self::ClusterSync { request_id, action }
             }
+            Sxp9Op::EngramInsert => Self::EngramInsert {
+                request_id,
+                payload: c.take_str_u32()?,
+            },
+            Sxp9Op::EngramQuery => Self::EngramQuery {
+                request_id,
+                payload: c.take_str_u32()?,
+            },
+            Sxp9Op::CraftCompose => {
+                let craft_name = c.take_str_u16()?;
+                let raw_code = c.take_bytes(SKILL_CODE_BYTES)?;
+                let mut skill_code = [0u8; SKILL_CODE_BYTES];
+                skill_code.copy_from_slice(raw_code);
+                let surprise_q16 = c.take_u32()?;
+                Self::CraftCompose {
+                    request_id,
+                    craft_name,
+                    skill_code,
+                    surprise_q16,
+                }
+            }
+            Sxp9Op::JepaDispatch => {
+                let raw_ev = c.take_bytes(64)?;
+                let mut event_bytes = [0u8; 64];
+                event_bytes.copy_from_slice(raw_ev);
+                Self::JepaDispatch {
+                    request_id,
+                    event_bytes,
+                }
+            }
         };
         if !c.is_exhausted() {
             return Err(SomaDaemonError::Sxp9ProtocolError(String::from(
@@ -451,6 +544,34 @@ pub enum Sxp9Response {
         ingested_hash_uri: Option<String>,
         peer_epoch_id: Option<u64>,
     },
+    EngramInsertOk {
+        request_id: u64,
+        block_idx: u8,
+        engram_count: u32,
+    },
+    EngramQueryOk {
+        request_id: u64,
+        best_candidate: Option<String>,
+        score_q16: i32,
+    },
+    CraftComposeOk {
+        request_id: u64,
+        homeostasis_action: u8,
+        output_q16: [i32; SKILL_M],
+        skill_count: u32,
+        cms_step: u64,
+    },
+    JepaDispatchOk {
+        request_id: u64,
+        outcome_tag: u8,
+        domain: u16,
+        route_port: u8,
+        verifier_flags: u16,
+        fault_bits: u8,
+        priority: u8,
+        homeostasis_action: u8,
+        policy_epoch: u64,
+    },
     Error {
         request_id: u64,
         op: Sxp9Op,
@@ -468,6 +589,10 @@ impl Sxp9Response {
             | Self::VerifyAndFlipOk { request_id, .. }
             | Self::RollbackOk { request_id, .. }
             | Self::ClusterSyncOk { request_id, .. }
+            | Self::EngramInsertOk { request_id, .. }
+            | Self::EngramQueryOk { request_id, .. }
+            | Self::CraftComposeOk { request_id, .. }
+            | Self::JepaDispatchOk { request_id, .. }
             | Self::Error { request_id, .. } => *request_id,
         }
     }
@@ -480,6 +605,10 @@ impl Sxp9Response {
             Self::VerifyAndFlipOk { .. } => Sxp9Op::VerifyAndFlip,
             Self::RollbackOk { .. } => Sxp9Op::Rollback,
             Self::ClusterSyncOk { .. } => Sxp9Op::ClusterSync,
+            Self::EngramInsertOk { .. } => Sxp9Op::EngramInsert,
+            Self::EngramQueryOk { .. } => Sxp9Op::EngramQuery,
+            Self::CraftComposeOk { .. } => Sxp9Op::CraftCompose,
+            Self::JepaDispatchOk { .. } => Sxp9Op::JepaDispatch,
             Self::Error { op, .. } => *op,
         }
     }
@@ -593,6 +722,56 @@ impl Sxp9Response {
                     }
                     None => payload.push(0),
                 }
+            }
+            Self::EngramInsertOk {
+                block_idx,
+                engram_count,
+                ..
+            } => {
+                payload.push(*block_idx);
+                payload.extend_from_slice(&engram_count.to_le_bytes());
+            }
+            Self::EngramQueryOk {
+                best_candidate,
+                score_q16,
+                ..
+            } => {
+                push_opt_str_u16(&mut payload, best_candidate.as_deref());
+                payload.extend_from_slice(&score_q16.to_le_bytes());
+            }
+            Self::CraftComposeOk {
+                homeostasis_action,
+                output_q16,
+                skill_count,
+                cms_step,
+                ..
+            } => {
+                payload.push(*homeostasis_action);
+                for v in output_q16 {
+                    payload.extend_from_slice(&v.to_le_bytes());
+                }
+                payload.extend_from_slice(&skill_count.to_le_bytes());
+                payload.extend_from_slice(&cms_step.to_le_bytes());
+            }
+            Self::JepaDispatchOk {
+                outcome_tag,
+                domain,
+                route_port,
+                verifier_flags,
+                fault_bits,
+                priority,
+                homeostasis_action,
+                policy_epoch,
+                ..
+            } => {
+                payload.push(*outcome_tag);
+                payload.extend_from_slice(&domain.to_le_bytes());
+                payload.push(*route_port);
+                payload.extend_from_slice(&verifier_flags.to_le_bytes());
+                payload.push(*fault_bits);
+                payload.push(*priority);
+                payload.push(*homeostasis_action);
+                payload.extend_from_slice(&policy_epoch.to_le_bytes());
             }
             Self::Error { code, message, .. } => {
                 flags |= SXP9_FLAG_ERROR;
@@ -748,6 +927,43 @@ impl Sxp9Response {
                     peer_epoch_id,
                 }
             }
+            Sxp9Op::EngramInsert => Self::EngramInsertOk {
+                request_id,
+                block_idx: c.take_u8()?,
+                engram_count: c.take_u32()?,
+            },
+            Sxp9Op::EngramQuery => Self::EngramQueryOk {
+                request_id,
+                best_candidate: c.take_opt_str_u16()?,
+                score_q16: c.take_u32()? as i32,
+            },
+            Sxp9Op::CraftCompose => {
+                let homeostasis_action = c.take_u8()?;
+                let mut output_q16 = [0i32; SKILL_M];
+                for slot in &mut output_q16 {
+                    *slot = c.take_u32()? as i32;
+                }
+                let skill_count = c.take_u32()?;
+                let cms_step = c.take_u64()?;
+                Self::CraftComposeOk {
+                    request_id,
+                    homeostasis_action,
+                    output_q16,
+                    skill_count,
+                    cms_step,
+                }
+            }
+            Sxp9Op::JepaDispatch => Self::JepaDispatchOk {
+                request_id,
+                outcome_tag: c.take_u8()?,
+                domain: c.take_u16()?,
+                route_port: c.take_u8()?,
+                verifier_flags: c.take_u16()?,
+                fault_bits: c.take_u8()?,
+                priority: c.take_u8()?,
+                homeostasis_action: c.take_u8()?,
+                policy_epoch: c.take_u64()?,
+            },
         };
         Ok(resp)
     }

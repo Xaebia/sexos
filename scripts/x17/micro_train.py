@@ -8,7 +8,7 @@ Classifies a PR's changed files strictly fail-closed:
     installed to `iso_root/programs/*` (pushed to `/bin/*`), plus their own tests,
     markdown docs under `docs/`, and `scripts/x17/checks/pr-<N>.toml`.
   - FULL_TRAIN (P3): ANY touch to `kernel/`, `kernel-arm64/`, `limine`,
-    `spec/abi_inputs.sha256`, `crates/sex-pdx/`, `crates/organza/`, bootloader, firmware,
+    `spec/abi_inputs.d/`, `crates/sex-pdx/`, `crates/organza/`, bootloader, firmware,
     Cargo lock/core manifests, non-hot-restartable servers (e.g. `silkbar`, `sexuvc`),
     boot-embedded non-restartable apps (e.g. `spindle`, `kaleidoscope`), unknown paths,
     invalid/traversal paths, or a missing/invalid check manifest.
@@ -148,6 +148,7 @@ P3_PREFIX_REASONS = (
     ('crates/sex-pdx/', 'abi_crate:sex-pdx'),
     ('crates/organza/', 'abi_crate:organza'),
     ('crates/sex-init/', 'boot_or_firmware'),
+    ('spec/abi_inputs.d/', 'abi_pin'),
     ('spec/', 'spec_change'),
     ('firmware/', 'boot_or_firmware'),
     ('bootloader/', 'boot_or_firmware'),

@@ -44,7 +44,7 @@ impl Theme {
 pub fn parse_color(s: &str) -> Option<u32> {
     let s = s.trim();
     let hex = s.strip_prefix('#').or_else(|| s.strip_prefix("0x")).unwrap_or(s);
-    if hex.len() != 6 { return None; }
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
     u32::from_str_radix(hex, 16).ok()
 }
 

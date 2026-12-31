@@ -46,19 +46,28 @@ pub trait Codec {
     fn verb(&mut self, nid: u8, verb: u32, payload: u32) -> Option<u32>;
     fn delay_ms(&mut self, ms: u32);
 
+    /// Send a verb and return true when the codec answered with a valid (non-`u32::MAX`) word.
+    fn write_ok(&mut self, nid: u8, verb: u32, payload: u32) -> bool {
+        matches!(self.verb(nid, verb, payload), Some(v) if v != u32::MAX)
+    }
+
     fn write(&mut self, nid: u8, verb: u32, payload: u32) {
         let _ = self.verb(nid, verb, payload);
     }
 
     /// Coefficient `idx` of node `nid`; None when the codec did not answer
-    /// (Linux's -1).
+    /// (Linux's -1) or returned `u32::MAX` (dead bus).
     fn coefex(&mut self, nid: u8, idx: u32) -> Option<u32> {
-        self.write(nid, verb::SET_COEF_INDEX, idx);
-        self.verb(nid, verb::GET_PROC_COEF, 0)
+        if !self.write_ok(nid, verb::SET_COEF_INDEX, idx) { return None; }
+        match self.verb(nid, verb::GET_PROC_COEF, 0) {
+            Some(v) if v != u32::MAX => Some(v),
+            _ => None,
+        }
     }
     fn write_coefex(&mut self, nid: u8, idx: u32, val: u32) {
-        self.write(nid, verb::SET_COEF_INDEX, idx);
-        self.write(nid, verb::SET_PROC_COEF, val & 0xffff);
+        if self.write_ok(nid, verb::SET_COEF_INDEX, idx) {
+            self.write(nid, verb::SET_PROC_COEF, val & 0xffff);
+        }
     }
     /// Read, clear `mask`, set `bits`, write back; nothing when the read fails.
     fn update_coefex(&mut self, nid: u8, idx: u32, mask: u32, bits: u32) {
@@ -70,14 +79,17 @@ pub trait Codec {
     fn write_coef(&mut self, idx: u32, val: u32) { self.write_coefex(COEF_NID, idx, val) }
     fn update_coef(&mut self, idx: u32, mask: u32, bits: u32) { self.update_coefex(COEF_NID, idx, mask, bits) }
 
-    /// Jack presence (pin sense bit 31).
+    /// Jack presence (pin sense bit 31); false on no answer or `u32::MAX` (dead bus).
     fn jack_present(&mut self, pin: u8) -> bool {
-        self.verb(pin, verb::GET_PIN_SENSE, 0).is_some_and(|v| v & 1 << 31 != 0)
+        self.verb(pin, verb::GET_PIN_SENSE, 0)
+            .is_some_and(|v| v != u32::MAX && (v & (1 << 31)) != 0)
     }
     /// Replace a pin's default configuration (what the BIOS wrote) with `cfg`.
     fn set_pin_config(&mut self, pin: u8, cfg: u32) {
         for b in 0..4 {
-            self.write(pin, verb::SET_CONFIG_DEFAULT_BYTES_0 + b, cfg >> (8 * b) & 0xff);
+            if !self.write_ok(pin, verb::SET_CONFIG_DEFAULT_BYTES_0 + b, cfg >> (8 * b) & 0xff) {
+                return;
+            }
         }
     }
 }

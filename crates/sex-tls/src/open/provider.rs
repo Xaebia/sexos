@@ -447,14 +447,51 @@ tls12!(ECDHE_RSA_AES128, TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256, &HashSha256, &Hm
 tls12!(ECDHE_RSA_AES256, TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, &HashSha384, &HmacSha384, RSA, &AES256, 1 << 23);
 tls12!(ECDHE_RSA_CHACHA, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256, &HashSha256, &HmacSha256, RSA, &CHACHA, u64::MAX);
 
-/// Preference order: TLS 1.3 first, AES-128-GCM first (cheapest), ChaCha20 for
-/// servers that prefer it.
+/// True when AES-GCM is forced onto scalar software backends (`aes::fixslice64` +
+/// `polyval::soft64`, e.g. SexOS `sexnet` compiled with `-mmx,-sse,-sse2`), where
+/// scalar ChaCha20-Poly1305 is ~3x-10x faster than software AES-GCM.
+#[allow(unexpected_cfgs)]
+pub const PREFER_CHACHA20: bool = cfg!(any(aes_force_soft, polyval_force_soft));
+
+/// Preference order for either soft-crypto (`prefer_chacha == true`) or hardware
+/// AES-NI/CLMUL (`prefer_chacha == false`) targets. TLS 1.3 always precedes TLS 1.2,
+/// and all strong AES-GCM and ChaCha20-Poly1305 suites remain enabled so AES-GCM-only
+/// servers negotiate seamlessly.
+pub fn suites_for(prefer_chacha: bool) -> Vec<SupportedCipherSuite> {
+    if prefer_chacha {
+        alloc::vec![
+            SupportedCipherSuite::Tls13(&TLS13_CHACHA20_POLY1305_SHA256),
+            SupportedCipherSuite::Tls13(&TLS13_AES_128_GCM_SHA256),
+            SupportedCipherSuite::Tls13(&TLS13_AES_256_GCM_SHA384),
+            SupportedCipherSuite::Tls12(&ECDHE_ECDSA_CHACHA),
+            SupportedCipherSuite::Tls12(&ECDHE_RSA_CHACHA),
+            SupportedCipherSuite::Tls12(&ECDHE_ECDSA_AES128),
+            SupportedCipherSuite::Tls12(&ECDHE_RSA_AES128),
+            SupportedCipherSuite::Tls12(&ECDHE_ECDSA_AES256),
+            SupportedCipherSuite::Tls12(&ECDHE_RSA_AES256),
+        ]
+    } else {
+        alloc::vec![
+            SupportedCipherSuite::Tls13(&TLS13_AES_128_GCM_SHA256),
+            SupportedCipherSuite::Tls13(&TLS13_CHACHA20_POLY1305_SHA256),
+            SupportedCipherSuite::Tls13(&TLS13_AES_256_GCM_SHA384),
+            SupportedCipherSuite::Tls12(&ECDHE_ECDSA_AES128),
+            SupportedCipherSuite::Tls12(&ECDHE_RSA_AES128),
+            SupportedCipherSuite::Tls12(&ECDHE_ECDSA_CHACHA),
+            SupportedCipherSuite::Tls12(&ECDHE_RSA_CHACHA),
+            SupportedCipherSuite::Tls12(&ECDHE_ECDSA_AES256),
+            SupportedCipherSuite::Tls12(&ECDHE_RSA_AES256),
+        ]
+    }
+}
+
+/// Preference order: TLS 1.3 first, then TLS 1.2.
+///
+/// Leads with ChaCha20-Poly1305 on soft-crypto builds (`aes_force_soft` or
+/// `polyval_force_soft`) where software AES-GCM is 3x-10x slower, and leads with
+/// AES-128-GCM when hardware AES-NI / CLMUL is active.
 pub fn suites() -> Vec<SupportedCipherSuite> {
-    alloc::vec![
-        SupportedCipherSuite::Tls13(&TLS13_AES_128_GCM_SHA256), SupportedCipherSuite::Tls13(&TLS13_CHACHA20_POLY1305_SHA256), SupportedCipherSuite::Tls13(&TLS13_AES_256_GCM_SHA384),
-        SupportedCipherSuite::Tls12(&ECDHE_ECDSA_AES128), SupportedCipherSuite::Tls12(&ECDHE_RSA_AES128), SupportedCipherSuite::Tls12(&ECDHE_ECDSA_CHACHA),
-        SupportedCipherSuite::Tls12(&ECDHE_RSA_CHACHA), SupportedCipherSuite::Tls12(&ECDHE_ECDSA_AES256), SupportedCipherSuite::Tls12(&ECDHE_RSA_AES256),
-    ]
+    suites_for(PREFER_CHACHA20)
 }
 static GROUPS: [&dyn SupportedKxGroup; 3] = [&X25519, &P256, &P384];
 
