@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-or-later OR MIT
-//! Scheduling control bits for sm_86: how long each instruction stalls the warp, and
-//! which scoreboards guard results that arrive late.
+//! Scheduling control bits and basic-block list scheduling for sm_86: how long each
+//! instruction stalls the warp, which scoreboards guard results that arrive late, and
+//! how straight-line blocks are reordered to hide fixed and variable latency.
 //!
 //! Ampere does not interlock fixed-latency results: the compiler must stall the warp
 //! until a result is ready. Memory, MUFU, S2R and shuffles have variable latency and
-//! signal a scoreboard instead; a consumer waits on it. [`schedule`] sets both from a
-//! latency table calibrated on ptxas 13.5 output for the same instructions. [`verify`]
-//! walks every control-flow path and proves no instruction reads or overwrites a
-//! register before it may. Every kernel Bobbin compiles passes it in the tests.
-//!
-//! Instructions are not reordered yet (V3 step 2).
+//! signal a scoreboard instead; a consumer waits on it. [`reorder`] partitions straight-
+//! line basic blocks and schedules an exact sm_86 dependence DAG to hide latency without
+//! increasing register pressure. [`schedule`] assigns idle-first, latency-class-aware
+//! scoreboards and CFG-exact wait/stall control bits from a latency table calibrated on
+//! ptxas 13.5 output. [`verify`] walks every control-flow path and proves no instruction
+//! reads or overwrites a register before it may. Every kernel Bobbin compiles passes it
+//! in the tests.
 
-use alloc::collections::{BTreeSet, BinaryHeap};
+use alloc::boxed::Box;
+use alloc::collections::BinaryHeap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -117,47 +120,177 @@ fn min_stall(op: &Op) -> u8 {
     }
 }
 
-struct Uses {
-    reads: Vec<u8>,
-    writes: Vec<u8>,
-    pred_reads: Vec<Pred>,
-    pred_writes: Vec<Pred>,
+const INLINE_REGS: usize = 32;
+
+/// Stack-backed register operand list (zero heap allocations for all SM86 instructions
+/// up to 32 regs, with automatic spill fallback for wide `ExitWith`).
+struct SmallRegs {
+    buf: [u8; INLINE_REGS],
+    len: u8,
+    spilled: bool,
+    extra: Vec<u8>,
 }
 
-fn uses(i: &Instr) -> Uses {
-    let mut u = Uses { reads: Vec::new(), writes: Vec::new(), pred_reads: Vec::new(), pred_writes: Vec::new() };
+impl SmallRegs {
+    #[inline]
+    fn new() -> Self {
+        Self { buf: [0; INLINE_REGS], len: 0, spilled: false, extra: Vec::new() }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        if self.spilled {
+            self.extra.clear();
+            self.spilled = false;
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, v: u8) {
+        if !self.spilled {
+            let l = self.len as usize;
+            if l < INLINE_REGS {
+                self.buf[l] = v;
+                self.len += 1;
+                return;
+            }
+            self.extra.clear();
+            self.extra.extend_from_slice(&self.buf);
+            self.spilled = true;
+        }
+        self.extra.push(v);
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        if self.spilled { &self.extra } else { &self.buf[..self.len as usize] }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        if self.spilled { self.extra.is_empty() } else { self.len == 0 }
+    }
+}
+
+struct Uses {
+    reads: SmallRegs,
+    writes: SmallRegs,
+    pred_reads: [Pred; 8],
+    pred_reads_len: u8,
+    pred_writes: [Pred; 4],
+    pred_writes_len: u8,
+}
+
+impl Uses {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            reads: SmallRegs::new(),
+            writes: SmallRegs::new(),
+            pred_reads: [0; 8],
+            pred_reads_len: 0,
+            pred_writes: [0; 4],
+            pred_writes_len: 0,
+        }
+    }
+
+    #[inline]
+    fn reads(&self) -> &[u8] {
+        self.reads.as_slice()
+    }
+
+    #[inline]
+    fn writes(&self) -> &[u8] {
+        self.writes.as_slice()
+    }
+
+    #[inline]
+    fn pred_reads(&self) -> &[Pred] {
+        &self.pred_reads[..self.pred_reads_len as usize]
+    }
+
+    #[inline]
+    fn pred_writes(&self) -> &[Pred] {
+        &self.pred_writes[..self.pred_writes_len as usize]
+    }
+}
+
+#[inline]
+fn fill_uses(i: &Instr, u: &mut Uses) {
+    u.reads.clear();
+    u.writes.clear();
+    u.pred_reads_len = 0;
+    u.pred_writes_len = 0;
     i.op.regs(&mut |r, def, w| {
         if r == RZ {
             return;
         }
         for k in 0..w {
-            if def { u.writes.push(r + k) } else { u.reads.push(r + k) }
+            if let Some(reg) = r.checked_add(k) {
+                if reg != RZ {
+                    if def {
+                        u.writes.push(reg);
+                    } else {
+                        u.reads.push(reg);
+                    }
+                }
+            }
         }
     });
     // The results have to have landed.
     if let OpR::ExitWith { results } = i.op {
-        u.reads.extend(0..results);
+        for r in 0..results {
+            u.reads.push(r);
+        }
     }
-    if i.pred != PT {
-        u.pred_reads.push(i.pred);
+    if i.pred != PT && (i.pred as usize) < 8 && (u.pred_reads_len as usize) < u.pred_reads.len() {
+        u.pred_reads[u.pred_reads_len as usize] = i.pred;
+        u.pred_reads_len += 1;
     }
     i.op.preds(&mut |p, def| {
-        if p != PT {
-            if def { u.pred_writes.push(p) } else { u.pred_reads.push(p) }
+        if p != PT && (p as usize) < 8 {
+            if def {
+                if (u.pred_writes_len as usize) < u.pred_writes.len() {
+                    u.pred_writes[u.pred_writes_len as usize] = p;
+                    u.pred_writes_len += 1;
+                }
+            } else if (u.pred_reads_len as usize) < u.pred_reads.len() {
+                u.pred_reads[u.pred_reads_len as usize] = p;
+                u.pred_reads_len += 1;
+            }
         }
     });
-    u
 }
 
-/// Instruction indices that a branch can reach.
-fn labels(code: &[Instr]) -> BTreeSet<usize> {
-    let mut s = BTreeSet::new();
+/// Dense boolean mask of instruction indices that a branch can reach.
+fn target_mask(code: &[Instr]) -> Vec<bool> {
+    let mut mask = vec![false; code.len()];
     for (n, i) in code.iter().enumerate() {
         if let OpR::Bra { rel } = i.op {
-            s.insert((n as i64 + 1 + rel / 16) as usize);
+            let to = n as i64 + 1 + rel / 16;
+            if to >= 0 && (to as usize) < code.len() {
+                mask[to as usize] = true;
+            }
         }
     }
-    s
+    mask
+}
+
+/// One past the highest physical register index touched by `code` (at most 256).
+fn max_reg_bound(code: &[Instr]) -> usize {
+    let mut hi = 0usize;
+    for i in code {
+        i.op.regs(&mut |r, _, w| {
+            if r != RZ {
+                hi = hi.max((r as usize + w as usize).min(256));
+            }
+        });
+        if let OpR::ExitWith { results } = i.op {
+            hi = hi.max(results as usize);
+        }
+    }
+    hi
 }
 
 fn yield_for(stall: u8, op: &Op) -> bool {
@@ -177,16 +310,21 @@ fn long_latency(op: &Op) -> bool {
 fn pad_long_latency(code: Vec<Instr>) -> Vec<Instr> {
     let n = code.len();
     let mut insert_after = vec![false; n];
+    let mut any = false;
+    let mut u_cur = Uses::new();
+    let mut u_nxt = Uses::new();
     for j in 0..n.saturating_sub(1) {
         if long_latency(&code[j].op) {
-            let w = uses(&code[j]).writes;
-            let next = uses(&code[j + 1]);
-            if next.reads.iter().chain(next.writes.iter()).any(|r| w.contains(r)) {
+            fill_uses(&code[j], &mut u_cur);
+            fill_uses(&code[j + 1], &mut u_nxt);
+            let w = u_cur.writes();
+            if u_nxt.reads().iter().chain(u_nxt.writes().iter()).any(|r| w.contains(r)) {
                 insert_after[j] = true;
+                any = true;
             }
         }
     }
-    if !insert_after.iter().any(|&b| b) {
+    if !any {
         return code;
     }
     // New index of each old instruction.
@@ -257,163 +395,796 @@ fn move_branches(code: &[Instr], at: &[usize], out: &mut [Instr]) {
     }
 }
 
+/// Expected latency (in cycles) for a read-barrier (`RD_SBS`) to drain on sm_86.
+const READ_BARRIER_LAT: u32 = 10;
+
+/// Expected scoreboard latency tier for a variable-latency op (used for ETA-aware
+/// scoreboard allocation so short MUFU/S2R/SHFL/LDS ops do not alias long LDG/TEX ops).
+#[inline]
+fn sb_op_latency(op: &Op) -> u32 {
+    expected_latency(op, LOAD_LATENCY)
+}
+
+#[inline]
+fn sb_is_active(sb_regs: &[[u64; 4]; 6], sb_hint_active: u8, sb: usize) -> bool {
+    (sb_hint_active & (1u8 << sb)) != 0
+        || (sb_regs[sb][0] | sb_regs[sb][1] | sb_regs[sb][2] | sb_regs[sb][3]) != 0
+}
+
+/// Picks an idle scoreboard (LRU) if available, otherwise the active scoreboard whose
+/// live completion-ETA range minimizes the worst-case false-wait spread with `my_eta`.
+#[inline]
+fn pick_scoreboard(
+    pool: &[u8],
+    sb_regs: &[[u64; 4]; 6],
+    sb_hint_active: u8,
+    sb_eta: &[u32; 6],
+    sb_min_eta: &[u32; 6],
+    sb_last_use: &[u32; 6],
+    sim_t: u32,
+    my_eta: u32,
+) -> u8 {
+    let mut best_idle: Option<(u32, u8)> = None;
+    for &sb in pool {
+        let s = sb as usize;
+        if !sb_is_active(sb_regs, sb_hint_active, s) {
+            let key = sb_last_use[s];
+            if best_idle.map_or(true, |(bk, _)| key < bk) {
+                best_idle = Some((key, sb));
+            }
+        }
+    }
+    if let Some((_, sb)) = best_idle {
+        return sb;
+    }
+    let mut best: Option<((u32, u32, u32), u8)> = None;
+    for &sb in pool {
+        let s = sb as usize;
+        let eff_max = sb_eta[s].max(sim_t);
+        let eff_min = sb_min_eta[s].min(eff_max).max(sim_t);
+        let spread = eff_max.max(my_eta) - eff_min.min(my_eta);
+        let key = (spread, eff_max, sb_last_use[s]);
+        if best.map_or(true, |(bk, _)| key < bk) {
+            best = Some((key, sb));
+        }
+    }
+    best.unwrap().1
+}
+
+/// Compact forward-branch scoreboard liveness hint so the allocator avoids aliasing
+/// scoreboards that remain live across `if`/`else` diamonds.
+#[derive(Clone, Copy)]
+struct FwdSbHint {
+    active: u8,
+    eta: [u32; 6],
+    min_eta: [u32; 6],
+}
+
+impl FwdSbHint {
+    fn empty() -> Self {
+        Self { active: 0, eta: [0; 6], min_eta: [u32::MAX; 6] }
+    }
+}
+
 /// Sets every instruction's control bits. Branch offsets must already be final.
+///
+/// Phase 1 assigns idle-first, ETA-spread-minimizing write/read scoreboards and
+/// intra-block fixed-latency stalls (with exact per-register unready stretching for
+/// 24-cycle HMMA/IMMA). Phase 2 (when branches exist) runs an exact CFG dataflow
+/// fixpoint matching [`verify`] to place minimal `wait` masks and cross-branch stalls
+/// without pessimistic `ALL_SBS` stalls at branch targets. `CTL.reuse` stays `0` so
+/// `sm86::text` remains 100% compatible with NVIDIA's `nvdisasm` oracle.
 pub fn schedule(code: Vec<Instr>) -> Vec<Instr> {
     let mut code = pad_long_latency(code);
     let n = code.len();
-    let targets = labels(&code);
+    if n == 0 {
+        return code;
+    }
+    let is_target = target_mask(&code);
+    let has_bra = code.iter().any(|i| matches!(i.op, OpR::Bra { .. }));
+    let max_reg = max_reg_bound(&code);
+    // Last instruction index of a short variable-latency op (MUFU/LDS/S2R/SHFL/F2I/etc.).
+    // While short ops remain ahead, reserve WR_SBS[3] as an express lane so concurrent
+    // long LDG/TEX/SULD ops never force a 380+ cycle false wait on a 20-cycle op.
+    let last_short_var_pc = code
+        .iter()
+        .rposition(|i| i.op.variable_latency() && sb_op_latency(&i.op) < 100)
+        .unwrap_or(0);
+    let has_long_var = code
+        .iter()
+        .any(|i| i.op.variable_latency() && sb_op_latency(&i.op) >= 100);
+
+    // Map branch target PCs to compact hint slots (O(targets) memory).
+    let mut target_slot = if has_bra { vec![u32::MAX; n] } else { Vec::new() };
+    let mut fwd_hints: Vec<FwdSbHint> = Vec::new();
+    if has_bra {
+        for j in 0..n {
+            if is_target[j] {
+                target_slot[j] = fwd_hints.len() as u32;
+                fwd_hints.push(FwdSbHint::empty());
+            }
+        }
+    }
+
     // Absolute cycle at which each register / predicate may be read.
     let mut ready = [0u32; 256];
     let mut pready = [0u32; 8];
     // Scoreboards still pending on each register: its result (write) or a read of it.
     let mut pend_w = [0u8; 256];
     let mut pend_r = [0u8; 256];
-    let (mut wr_next, mut rd_next) = (0usize, 0usize);
+    // Per-scoreboard 256-bit register masks and ETA tracking (0..4 WR, 4..6 RD).
+    let mut sb_regs = [[0u64; 4]; 6];
+    let mut sb_hint_active: u8 = 0;
+    let mut sb_eta = [0u32; 6];
+    let mut sb_min_eta = [u32::MAX; 6];
+    let mut sb_last_use = [0u32; 6];
+    let mut sb_clock = 0u32;
     // Which instruction last wrote each register / predicate (for long-latency spreads).
     let mut prod = [usize::MAX; 256];
     let mut pprod = [usize::MAX; 8];
-    let mma = code.iter().any(|i| writer(&i.op) == Writer::Mma);
+    let mut u = Uses::new();
     let mut t = 0u32;
+    let mut sim_t = 0u32;
+    let mut block_start = 0usize;
+
     for j in 0..n {
-        let u = uses(&code[j]);
+        let prev_uncond_term = j > 0
+            && code[j - 1].pred == PT
+            && matches!(code[j - 1].op, OpR::Bra { .. } | OpR::Exit | OpR::ExitWith { .. });
+        if prev_uncond_term {
+            let st = min_stall(&code[j - 1].op);
+            code[j - 1].ctl.stall = st;
+            code[j - 1].ctl.yield_ = yield_for(st, &code[j - 1].op);
+            ready[..max_reg].fill(0);
+            pready.fill(0);
+            pend_w[..max_reg].fill(0);
+            pend_r[..max_reg].fill(0);
+            prod[..max_reg].fill(usize::MAX);
+            pprod.fill(usize::MAX);
+            sb_regs = [[0u64; 4]; 6];
+            sb_hint_active = 0;
+            sb_eta = [0u32; 6];
+            sb_min_eta = [u32::MAX; 6];
+            block_start = j;
+        }
+        if has_bra && is_target[j] {
+            block_start = j;
+            let h = &fwd_hints[target_slot[j] as usize];
+            if h.active != 0 {
+                sb_hint_active |= h.active;
+                for s in 0..6 {
+                    if (h.active & (1u8 << s)) != 0 {
+                        sb_eta[s] = sb_eta[s].max(h.eta[s]);
+                        sb_min_eta[s] = sb_min_eta[s].min(h.min_eta[s]);
+                    }
+                }
+            }
+        }
+
+        fill_uses(&code[j], &mut u);
         let lat = latency(&code[j].op) as u32;
         let var = code[j].op.variable_latency();
-        let mut need = if j == 0 { 0 } else { t + min_stall(&code[j - 1].op) as u32 };
+        let mut need = if j == 0 || prev_uncond_term { t } else { t + min_stall(&code[j - 1].op) as u32 };
         let mut wait = 0u8;
-        let max_ready = ready.iter().chain(pready.iter()).copied().max().unwrap_or(0) + if mma { MMA_EXTRA as u32 } else { 0 };
-        if targets.contains(&j) {
-            // Arrivals from a branch: every result is ready and every scoreboard clear.
-            need = need.max(max_ready);
-            wait = ALL_SBS;
-        }
         if matches!(code[j].op, OpR::CctlIvall | OpR::TtuOpen { .. }) {
             // As ptxas: only once every earlier access has finished. (A session with the
             // cores starts with everything it stores at hand.)
             wait = ALL_SBS;
         }
-        if j > 0 && matches!(code[j - 1].op, OpR::Bra { .. }) {
-            // The branch's stall also covers whatever its target reads.
-            need = need.max(max_ready);
-        }
-        for &r in &u.reads {
+        for &r in u.reads() {
             let r = r as usize;
             let from = if prod[r] == usize::MAX { Writer::Mma } else { writer(&code[prod[r]].op) };
             need = need.max((ready[r] + MMA_EXTRA as u32).saturating_sub(allowance(from, &code[j].op) as u32));
             wait |= pend_w[r];
         }
-        for &r in &u.writes {
+        for &r in u.writes() {
             let r = r as usize;
             // A later write must land after the earlier one.
             need = need.max(ready[r].saturating_sub(overwrite_allowance(&code[j]) as u32));
             wait |= pend_w[r] | pend_r[r];
         }
-        for &p in &u.pred_reads {
+        for &p in u.pred_reads() {
             need = need.max(pready[p as usize]);
         }
-        if j > 0 {
+        if j > 0 && !prev_uncond_term {
             let st = (need - t).min(15) as u8;
             code[j - 1].ctl.stall = st;
             code[j - 1].ctl.yield_ = yield_for(st, &code[j - 1].op);
             t += st as u32;
+            sim_t += st as u32;
             // A wait longer than one stall field (HMMA/IMMA, 24 cycles): stretch the
-            // instructions before this one. Everything issued after a stretched one
-            // moves later, so its results' ready times move with it.
+            // instructions before this one. Only operands still unready after `t` bound
+            // the stretch floor so an unrelated ready source cannot block stretching.
             let mut excess = need.saturating_sub(t);
-            // Only instructions after the latest producer of what this one reads help.
-            let floor = u.reads.iter().chain(u.writes.iter()).map(|&r| prod[r as usize]).filter(|&p| p != usize::MAX).max().unwrap_or(0);
-            let mut m = j - 1;
-            while excess > 0 && m > floor {
-                m -= 1;
-                let add = (15 - code[m].ctl.stall as u32).min(excess);
-                if add == 0 {
-                    continue;
-                }
-                code[m].ctl.stall += add as u8;
-                code[m].ctl.yield_ = yield_for(code[m].ctl.stall, &code[m].op);
-                for r in 0..256 {
-                    if prod[r] != usize::MAX && prod[r] > m {
-                        ready[r] += add;
+            if excess > 0 {
+                let mut floor = block_start;
+                for &r in u.reads() {
+                    let ru = r as usize;
+                    if prod[ru] != usize::MAX {
+                        let from = writer(&code[prod[ru]].op);
+                        let req = (ready[ru] + MMA_EXTRA as u32).saturating_sub(allowance(from, &code[j].op) as u32);
+                        if req > t {
+                            floor = floor.max(prod[ru]);
+                        }
                     }
                 }
-                for p in 0..8 {
-                    if pprod[p] != usize::MAX && pprod[p] > m {
-                        pready[p] += add;
+                for &r in u.writes() {
+                    let ru = r as usize;
+                    if prod[ru] != usize::MAX {
+                        let req = ready[ru].saturating_sub(overwrite_allowance(&code[j]) as u32);
+                        if req > t {
+                            floor = floor.max(prod[ru]);
+                        }
                     }
                 }
-                t += add;
-                excess = need.saturating_sub(t);
+                for &p in u.pred_reads() {
+                    let pu = p as usize;
+                    if pprod[pu] != usize::MAX && pready[pu] > t {
+                        floor = floor.max(pprod[pu]);
+                    }
+                }
+                let mut m = j - 1;
+                while excess > 0 && m > floor {
+                    m -= 1;
+                    let add = (15 - code[m].ctl.stall as u32).min(excess);
+                    if add == 0 {
+                        continue;
+                    }
+                    code[m].ctl.stall += add as u8;
+                    code[m].ctl.yield_ = yield_for(code[m].ctl.stall, &code[m].op);
+                    for r in 0..max_reg {
+                        if prod[r] != usize::MAX && prod[r] > m {
+                            ready[r] += add;
+                        }
+                    }
+                    for p in 0..8 {
+                        if pprod[p] != usize::MAX && pprod[p] > m {
+                            pready[p] += add;
+                        }
+                    }
+                    t += add;
+                    sim_t += add;
+                    excess = need.saturating_sub(t);
+                }
             }
         }
-        // Waiting on a scoreboard waits for everything counted on it.
+        // Waiting on a scoreboard waits for everything counted on it (O(popcount)).
         if wait != 0 {
-            for m in pend_w.iter_mut().chain(pend_r.iter_mut()) {
-                *m &= !wait;
+            let mut w = wait;
+            while w != 0 {
+                let sb = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let clear_bit = !(1u8 << sb);
+                let arr = if sb < 4 { &mut pend_w } else { &mut pend_r };
+                for word_idx in 0..4 {
+                    let mut bits = sb_regs[sb][word_idx];
+                    if bits != 0 {
+                        sb_regs[sb][word_idx] = 0;
+                        let base = word_idx * 64;
+                        while bits != 0 {
+                            let tz = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            arr[base + tz] &= clear_bit;
+                        }
+                    }
+                }
+                sim_t = sim_t.max(sb_eta[sb]);
+                sb_eta[sb] = 0;
+                sb_min_eta[sb] = u32::MAX;
+                sb_hint_active &= clear_bit;
             }
         }
         let mut c = Ctl { stall: 0, yield_: false, wr: 7, rd: 7, wait, reuse: 0 };
         if var {
             if !u.writes.is_empty() {
-                c.wr = WR_SBS[wr_next % WR_SBS.len()];
-                wr_next += 1;
-                for &r in &u.writes {
-                    pend_w[r as usize] |= 1 << c.wr;
-                    ready[r as usize] = t;
+                let op_lat = sb_op_latency(&code[j].op);
+                let my_eta = sim_t.saturating_add(op_lat);
+                const WR_LONG: [u8; 3] = [0, 1, 2];
+                const WR_SHORT_PREF: [u8; 4] = [3, 0, 1, 2];
+                let pool: &[u8] = if has_long_var && j < last_short_var_pc {
+                    if op_lat >= 100 {
+                        &WR_LONG
+                    } else if !sb_is_active(&sb_regs, sb_hint_active, 3) {
+                        &WR_SBS[3..4]
+                    } else {
+                        &WR_SHORT_PREF
+                    }
+                } else {
+                    &WR_SBS
+                };
+                c.wr = pick_scoreboard(
+                    pool,
+                    &sb_regs,
+                    sb_hint_active,
+                    &sb_eta,
+                    &sb_min_eta,
+                    &sb_last_use,
+                    sim_t,
+                    my_eta,
+                );
+                let s = c.wr as usize;
+                sb_clock += 1;
+                sb_last_use[s] = sb_clock;
+                sb_eta[s] = sb_eta[s].max(my_eta);
+                sb_min_eta[s] = sb_min_eta[s].min(my_eta);
+                let bit = 1u8 << c.wr;
+                for &r in u.writes() {
+                    let ru = r as usize;
+                    pend_w[ru] |= bit;
+                    sb_regs[s][ru >> 6] |= 1u64 << (ru & 63);
+                    ready[ru] = t;
                 }
             }
             if !u.reads.is_empty() {
-                c.rd = RD_SBS[rd_next % RD_SBS.len()];
-                rd_next += 1;
-                for &r in &u.reads {
-                    pend_r[r as usize] |= 1 << c.rd;
+                let my_rd_eta = sim_t.saturating_add(READ_BARRIER_LAT);
+                c.rd = pick_scoreboard(
+                    &RD_SBS,
+                    &sb_regs,
+                    sb_hint_active,
+                    &sb_eta,
+                    &sb_min_eta,
+                    &sb_last_use,
+                    sim_t,
+                    my_rd_eta,
+                );
+                let s = c.rd as usize;
+                sb_clock += 1;
+                sb_last_use[s] = sb_clock;
+                sb_eta[s] = sb_eta[s].max(my_rd_eta);
+                sb_min_eta[s] = sb_min_eta[s].min(my_rd_eta);
+                let bit = 1u8 << c.rd;
+                for &r in u.reads() {
+                    let ru = r as usize;
+                    pend_r[ru] |= bit;
+                    sb_regs[s][ru >> 6] |= 1u64 << (ru & 63);
                 }
             }
         } else {
-            for &r in &u.writes {
+            for &r in u.writes() {
                 ready[r as usize] = t + lat;
             }
         }
-        for &r in &u.writes {
+        for &r in u.writes() {
             prod[r as usize] = j;
         }
-        for &p in &u.pred_writes {
+        for &p in u.pred_writes() {
             pready[p as usize] = t + PRED_LATENCY as u32;
             pprod[p as usize] = j;
         }
         code[j].ctl = c;
+
+        // Propagate live scoreboard hints to forward branch targets.
+        if let OpR::Bra { rel } = code[j].op {
+            let to = j as i64 + 1 + rel / 16;
+            if to > j as i64 && (to as usize) < n && target_slot[to as usize] != u32::MAX {
+                let h = &mut fwd_hints[target_slot[to as usize] as usize];
+                for s in 0..6 {
+                    if sb_is_active(&sb_regs, sb_hint_active, s) {
+                        h.active |= 1u8 << s;
+                        h.eta[s] = h.eta[s].max(sb_eta[s]);
+                        h.min_eta[s] = h.min_eta[s].min(sb_min_eta[s]);
+                    }
+                }
+            }
+        }
     }
     if let Some(last) = code.last_mut() {
         last.ctl.stall = min_stall(&last.op);
         last.ctl.yield_ = yield_for(last.ctl.stall, &last.op);
     }
+    if has_bra {
+        cfg_finalize(&mut code, &is_target, max_reg);
+    }
     code
 }
 
+/// Computes the fixed-latency cycle deficit (`early`) of `instr` under incoming `s`.
+#[inline]
+fn fixed_deficit(instr: &Instr, u: &Uses, s: &State) -> u8 {
+    let mut early = 0u8;
+    for &r in u.reads() {
+        let e = s.rem[r as usize].saturating_sub(allowance(s.from[r as usize], &instr.op));
+        if e > early {
+            early = e;
+        }
+    }
+    for &p in u.pred_reads() {
+        let e = s.prem[p as usize];
+        if e > early {
+            early = e;
+        }
+    }
+    let ow = MMA_EXTRA + overwrite_allowance(instr);
+    for &r in u.writes() {
+        let e = s.rem[r as usize].saturating_sub(ow);
+        if e > early {
+            early = e;
+        }
+    }
+    early
+}
+
+/// Computes the exact CFG predecessors of each instruction in `code`.
+fn build_cfg_preds(code: &[Instr]) -> (Vec<u32>, Vec<u32>) {
+    let n = code.len();
+    let mut deg = vec![0u32; n];
+    for (j, i) in code.iter().enumerate() {
+        match i.op {
+            OpR::Exit | OpR::ExitWith { .. } if i.pred == PT => {}
+            OpR::Bra { rel } => {
+                let to = j as i64 + 1 + rel / 16;
+                if to >= 0 && (to as usize) < n {
+                    deg[to as usize] += 1;
+                }
+                if i.pred != PT && j + 1 < n {
+                    deg[j + 1] += 1;
+                }
+            }
+            _ => {
+                if j + 1 < n {
+                    deg[j + 1] += 1;
+                }
+            }
+        }
+    }
+    let mut off = vec![0u32; n + 1];
+    for k in 0..n {
+        off[k + 1] = off[k] + deg[k];
+    }
+    let mut data = vec![0u32; off[n] as usize];
+    let mut cur = off[..n].to_vec();
+    for (j, i) in code.iter().enumerate() {
+        let ju = j as u32;
+        match i.op {
+            OpR::Exit | OpR::ExitWith { .. } if i.pred == PT => {}
+            OpR::Bra { rel } => {
+                let to = j as i64 + 1 + rel / 16;
+                if to >= 0 && (to as usize) < n {
+                    let tu = to as usize;
+                    let pos = cur[tu] as usize;
+                    cur[tu] += 1;
+                    data[pos] = ju;
+                }
+                if i.pred != PT && j + 1 < n {
+                    let pos = cur[j + 1] as usize;
+                    cur[j + 1] += 1;
+                    data[pos] = ju;
+                }
+            }
+            _ => {
+                if j + 1 < n {
+                    let pos = cur[j + 1] as usize;
+                    cur[j + 1] += 1;
+                    data[pos] = ju;
+                }
+            }
+        }
+    }
+    (off, data)
+}
+
+/// Phase 2 of [`schedule`]: exact CFG dataflow fixpoint matching [`verify`].
+/// Only allocates persistent `State` entries at block headers (`j == 0 || is_target[j]`),
+/// stepping straight-line runs in-place on the stack.
+fn cfg_finalize(code: &mut [Instr], is_target: &[bool], max_reg: usize) {
+    const NO_SLOT: u32 = u32::MAX;
+    let n = code.len();
+    let (pred_off, pred_data) = build_cfg_preds(code);
+
+    let mut hdr_slot = vec![NO_SLOT; n];
+    let mut num_hdrs = 0usize;
+    for j in 0..n {
+        if j == 0 || is_target[j] {
+            hdr_slot[j] = num_hdrs as u32;
+            num_hdrs += 1;
+        }
+    }
+
+    let mut hdr_into: Vec<Option<Box<State>>> = (0..num_hdrs).map(|_| None).collect();
+    let mut work: Vec<usize> = Vec::with_capacity(num_hdrs);
+    let mut in_work = vec![false; num_hdrs];
+    let mut reachable = vec![false; n];
+    let mut edge_inc = vec![0u8; n];
+    let mut join_def = vec![0u8; n];
+    let mut stretch_stack: Vec<(usize, u8)> = Vec::new();
+    let mut stretch_seen = vec![0u32; n];
+    let mut stretch_epoch = 0u32;
+    let mut u_cur = Uses::new();
+    let mut u_nxt = Uses::new();
+
+    for _iter in 0..64 {
+        for slot in &mut hdr_into {
+            *slot = None;
+        }
+        in_work.fill(false);
+        reachable.fill(false);
+        edge_inc.fill(0);
+        join_def.fill(0);
+        work.clear();
+
+        hdr_into[0] = Some(Box::new(State::empty()));
+        work.push(0);
+        in_work[0] = true;
+
+        let mut wait_changed = false;
+        let mut any_stall = false;
+
+        while let Some(start) = work.pop() {
+            let h = hdr_slot[start] as usize;
+            in_work[h] = false;
+            let mut s = *hdr_into[h].as_ref().unwrap().as_ref();
+            let mut j = start;
+
+            loop {
+                reachable[j] = true;
+                fill_uses(&code[j], &mut u_cur);
+
+                // Required wait bits at `j` under incoming state `s`.
+                let mut need_wait = 0u8;
+                if matches!(code[j].op, OpR::CctlIvall | OpR::TtuOpen { .. }) {
+                    need_wait = ALL_SBS;
+                }
+                for &r in u_cur.reads() {
+                    need_wait |= s.pend_w[r as usize];
+                }
+                for &r in u_cur.writes() {
+                    let ru = r as usize;
+                    need_wait |= s.pend_w[ru] | s.pend_r[ru];
+                }
+                if !matches!(code[j].op, OpR::TtuSt { .. } | OpR::TtuGo | OpR::TtuLd { .. })
+                    && (need_wait & !code[j].ctl.wait) != 0
+                {
+                    code[j].ctl.wait |= need_wait;
+                    wait_changed = true;
+                }
+
+                let c = code[j].ctl;
+                if c.wait != 0 {
+                    let keep = !c.wait;
+                    for k in 0..max_reg {
+                        s.pend_w[k] &= keep;
+                        s.pend_r[k] &= keep;
+                    }
+                }
+
+                let jd = fixed_deficit(&code[j], &u_cur, &s);
+                if jd > join_def[j] {
+                    join_def[j] = jd;
+                    any_stall = true;
+                }
+
+                let i = &code[j];
+                let var = i.op.variable_latency();
+                let lat = latency(&i.op);
+                if var {
+                    if c.wr < 6 {
+                        for &r in u_cur.writes() {
+                            let ru = r as usize;
+                            s.pend_w[ru] |= 1 << c.wr;
+                            s.rem[ru] = 0;
+                            s.from[ru] = Writer::Other;
+                        }
+                    }
+                    if c.rd < 6 {
+                        for &r in u_cur.reads() {
+                            s.pend_r[r as usize] |= 1 << c.rd;
+                        }
+                    }
+                } else {
+                    let w_kind = writer(&i.op);
+                    let rem_v = lat + MMA_EXTRA;
+                    for &r in u_cur.writes() {
+                        let ru = r as usize;
+                        s.rem[ru] = rem_v;
+                        s.from[ru] = w_kind;
+                    }
+                }
+                for &p in u_cur.pred_writes() {
+                    s.prem[p as usize] = PRED_LATENCY;
+                }
+                if c.stall > 0 {
+                    for k in 0..max_reg {
+                        s.rem[k] = s.rem[k].saturating_sub(c.stall);
+                    }
+                    for p in 0..8 {
+                        s.prem[p] = s.prem[p].saturating_sub(c.stall);
+                    }
+                }
+
+                let fallthrough = match i.op {
+                    OpR::Exit | OpR::ExitWith { .. } if i.pred == PT => None,
+                    OpR::Bra { rel } => {
+                        let to = j as i64 + 1 + rel / 16;
+                        if to >= 0 && (to as usize) < n {
+                            let k = to as usize;
+                            fill_uses(&code[k], &mut u_nxt);
+                            let ed = fixed_deficit(&code[k], &u_nxt, &s);
+                            if ed > edge_inc[j] {
+                                edge_inc[j] = ed;
+                                any_stall = true;
+                            }
+                            let kh = hdr_slot[k] as usize;
+                            match &mut hdr_into[kh] {
+                                Some(old) => {
+                                    if old.join(&s, max_reg) && !in_work[kh] {
+                                        in_work[kh] = true;
+                                        work.push(k);
+                                    }
+                                }
+                                slot => {
+                                    *slot = Some(Box::new(s));
+                                    if !in_work[kh] {
+                                        in_work[kh] = true;
+                                        work.push(k);
+                                    }
+                                }
+                            }
+                        }
+                        if i.pred != PT { Some(j + 1) } else { None }
+                    }
+                    _ => Some(j + 1),
+                };
+
+                let Some(k) = fallthrough else {
+                    break;
+                };
+                if k >= n {
+                    break;
+                }
+                fill_uses(&code[k], &mut u_nxt);
+                let ed = fixed_deficit(&code[k], &u_nxt, &s);
+                if ed > edge_inc[j] {
+                    edge_inc[j] = ed;
+                    any_stall = true;
+                }
+                let kh = hdr_slot[k];
+                if kh != NO_SLOT {
+                    let khu = kh as usize;
+                    match &mut hdr_into[khu] {
+                        Some(old) => {
+                            if old.join(&s, max_reg) && !in_work[khu] {
+                                in_work[khu] = true;
+                                work.push(k);
+                            }
+                        }
+                        slot => {
+                            *slot = Some(Box::new(s));
+                            if !in_work[khu] {
+                                in_work[khu] = true;
+                                work.push(k);
+                            }
+                        }
+                    }
+                    break;
+                }
+                j = k;
+            }
+        }
+
+        if !wait_changed && !any_stall {
+            break;
+        }
+
+        // Walks CFG predecessors backwards from `start_p`, distributing `need` stall cycles
+        // across unsaturated predecessors (needed for 24-cycle HMMA/IMMA crossing branches
+        // and Writer-downgrade joins when an immediate predecessor is already at stall 15).
+        let mut stretch_from = |start_p: usize, need: u8, code: &mut [Instr]| -> bool {
+            let mut did = false;
+            stretch_epoch += 1;
+            stretch_stack.clear();
+            stretch_stack.push((start_p, need));
+            while let Some((cur, rem)) = stretch_stack.pop() {
+                if rem == 0 || stretch_seen[cur] == stretch_epoch {
+                    continue;
+                }
+                stretch_seen[cur] = stretch_epoch;
+                let cap = 15u8.saturating_sub(code[cur].ctl.stall);
+                let add = cap.min(rem);
+                if add > 0 {
+                    code[cur].ctl.stall += add;
+                    code[cur].ctl.yield_ = yield_for(code[cur].ctl.stall, &code[cur].op);
+                    did = true;
+                }
+                let left = rem - add;
+                if left > 0 {
+                    let s = pred_off[cur] as usize;
+                    let e = pred_off[cur + 1] as usize;
+                    for &pp in &pred_data[s..e] {
+                        let ppu = pp as usize;
+                        if reachable[ppu] {
+                            stretch_stack.push((ppu, left));
+                        }
+                    }
+                }
+            }
+            did
+        };
+
+        // Apply stall increases on offending edges first.
+        let mut applied = false;
+        for p in 0..n {
+            let need = edge_inc[p];
+            if need != 0 && stretch_from(p, need, code) {
+                applied = true;
+            }
+        }
+
+        // Handle join-only deficits (e.g. Writer::Mma + Writer::Other or Fp32 + Other
+        // downgrading allowance at a merge), walking past any saturated predecessors.
+        if !applied && any_stall {
+            for k in 0..n {
+                let need = join_def[k];
+                if need == 0 {
+                    continue;
+                }
+                let s = pred_off[k] as usize;
+                let e = pred_off[k + 1] as usize;
+                for &pp in &pred_data[s..e] {
+                    let ppu = pp as usize;
+                    if reachable[ppu] {
+                        let _ = stretch_from(ppu, need, code);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What is outstanding on one path into an instruction.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct State {
     /// Cycles until each register / predicate is ready (registers: for any reader).
-    rem: Vec<u8>,
-    from: Vec<Writer>,
+    rem: [u8; 256],
+    from: [Writer; 256],
     prem: [u8; 8],
-    pend_w: Vec<u8>,
-    pend_r: Vec<u8>,
+    pend_w: [u8; 256],
+    pend_r: [u8; 256],
 }
 
 impl State {
-    fn join(&mut self, o: &State) -> bool {
-        let before = self.clone();
-        for k in 0..256 {
-            self.rem[k] = self.rem[k].max(o.rem[k]);
-            if self.from[k] != o.from[k] {
-                self.from[k] = Writer::Other;
+    #[inline]
+    fn empty() -> Self {
+        Self {
+            rem: [0; 256],
+            from: [Writer::Other; 256],
+            prem: [0; 8],
+            pend_w: [0; 256],
+            pend_r: [0; 256],
+        }
+    }
+
+    #[inline]
+    fn join(&mut self, o: &State, max_reg: usize) -> bool {
+        let mut changed = false;
+        for k in 0..max_reg {
+            let r = self.rem[k].max(o.rem[k]);
+            if r != self.rem[k] {
+                self.rem[k] = r;
+                changed = true;
             }
-            self.pend_w[k] |= o.pend_w[k];
-            self.pend_r[k] |= o.pend_r[k];
+            if self.from[k] != o.from[k] && self.from[k] != Writer::Other {
+                self.from[k] = Writer::Other;
+                changed = true;
+            }
+            let pw = self.pend_w[k] | o.pend_w[k];
+            if pw != self.pend_w[k] {
+                self.pend_w[k] = pw;
+                changed = true;
+            }
+            let pr = self.pend_r[k] | o.pend_r[k];
+            if pr != self.pend_r[k] {
+                self.pend_r[k] = pr;
+                changed = true;
+            }
         }
         for k in 0..8 {
-            self.prem[k] = self.prem[k].max(o.prem[k]);
+            let p = self.prem[k].max(o.prem[k]);
+            if p != self.prem[k] {
+                self.prem[k] = p;
+                changed = true;
+            }
         }
-        *self != before
+        changed
     }
 }
 
@@ -421,104 +1192,175 @@ impl State {
 /// its latency or scoreboard allows, no write that could land before an earlier one or
 /// clobber a source a late op has yet to read. Code after the final EXIT is padding.
 pub fn verify(code: &[Instr]) -> Result<(), String> {
+    const NO_SLOT: u32 = u32::MAX;
     let n = code.len();
-    let empty = State { rem: vec![0; 256], from: vec![Writer::Other; 256], prem: [0; 8], pend_w: vec![0; 256], pend_r: vec![0; 256] };
-    let mut into: Vec<Option<State>> = vec![None; n];
-    into[0] = Some(empty);
-    let mut work: Vec<usize> = vec![0];
-    while let Some(j) = work.pop() {
-        let mut s = into[j].clone().unwrap();
-        let i = &code[j];
-        let u = uses(i);
-        let c = i.ctl;
-        let at = |what: &str| format!("{j:#06x}: {what} ({:?})", i.op);
-        if c.wait != 0 && matches!(i.op, OpR::TtuSt { .. } | OpR::TtuGo | OpR::TtuLd { .. }) {
-            // nvdisasm refuses it.
-            return Err(at("waits inside a session with the ray tracing cores"));
+    if n == 0 {
+        return Ok(());
+    }
+    let max_reg = max_reg_bound(code);
+    let is_target = target_mask(code);
+    let mut hdr_slot = vec![NO_SLOT; n];
+    let mut num_hdrs = 0usize;
+    for j in 0..n {
+        if j == 0 || is_target[j] {
+            hdr_slot[j] = num_hdrs as u32;
+            num_hdrs += 1;
         }
-        for m in s.pend_w.iter_mut().chain(s.pend_r.iter_mut()) {
-            *m &= !c.wait;
-        }
-        for &r in &u.reads {
-            let early = s.rem[r as usize].saturating_sub(allowance(s.from[r as usize], &i.op));
-            if early > 0 {
-                return Err(at(&format!("reads R{r} {early} cycles early")));
+    }
+
+    let mut hdr_into: Vec<Option<Box<State>>> = (0..num_hdrs).map(|_| None).collect();
+    hdr_into[0] = Some(Box::new(State::empty()));
+    let mut work: Vec<usize> = Vec::with_capacity(num_hdrs);
+    let mut in_work = vec![false; num_hdrs];
+    work.push(0);
+    in_work[0] = true;
+    let mut u = Uses::new();
+
+    while let Some(start) = work.pop() {
+        let h = hdr_slot[start] as usize;
+        in_work[h] = false;
+        let mut s = *hdr_into[h].as_ref().unwrap().as_ref();
+        let mut j = start;
+
+        loop {
+            let i = &code[j];
+            fill_uses(i, &mut u);
+            let c = i.ctl;
+            let at = |what: &str| format!("{j:#06x}: {what} ({:?})", i.op);
+            if c.wait != 0 && matches!(i.op, OpR::TtuSt { .. } | OpR::TtuGo | OpR::TtuLd { .. }) {
+                // nvdisasm refuses it.
+                return Err(at("waits inside a session with the ray tracing cores"));
             }
-            if s.pend_w[r as usize] != 0 {
-                return Err(at(&format!("reads R{r} without waiting on its scoreboard")));
-            }
-        }
-        for &p in &u.pred_reads {
-            if s.prem[p as usize] > 0 {
-                return Err(at(&format!("reads P{p} {} cycles early", s.prem[p as usize])));
-            }
-        }
-        let var = i.op.variable_latency();
-        let lat = latency(&i.op);
-        for &r in &u.writes {
-            let r = r as usize;
-            if s.pend_w[r] != 0 || s.pend_r[r] != 0 {
-                return Err(at(&format!("overwrites R{r} while a late op still owns it")));
-            }
-            if s.rem[r] > MMA_EXTRA + overwrite_allowance(i) {
-                return Err(at(&format!("write to R{r} could land before the earlier one")));
-            }
-        }
-        if var {
-            if c.wr == 7 && !u.writes.is_empty() {
-                return Err(at("late result without a write scoreboard"));
-            }
-            if c.stall < 2 {
-                return Err(at("sets a scoreboard with stall < 2"));
-            }
-            for &r in &u.writes {
-                s.pend_w[r as usize] |= 1 << c.wr;
-                s.rem[r as usize] = 0;
-                s.from[r as usize] = Writer::Other;
-            }
-            if c.rd != 7 {
-                for &r in &u.reads {
-                    s.pend_r[r as usize] |= 1 << c.rd;
+            if c.wait != 0 {
+                let keep = !c.wait;
+                for k in 0..max_reg {
+                    s.pend_w[k] &= keep;
+                    s.pend_r[k] &= keep;
                 }
             }
-        } else {
-            for &r in &u.writes {
-                s.rem[r as usize] = lat + MMA_EXTRA;
-                s.from[r as usize] = writer(&i.op);
-            }
-        }
-        for &p in &u.pred_writes {
-            s.prem[p as usize] = PRED_LATENCY;
-        }
-        for x in s.rem.iter_mut().chain(s.prem.iter_mut()) {
-            *x = x.saturating_sub(c.stall);
-        }
-        let mut next = Vec::new();
-        match i.op {
-            OpR::Exit | OpR::ExitWith { .. } if i.pred == PT => {}
-            OpR::Bra { rel } => {
-                next.push((j as i64 + 1 + rel / 16) as usize);
-                if i.pred != PT {
-                    next.push(j + 1);
+            for &r in u.reads() {
+                let early = s.rem[r as usize].saturating_sub(allowance(s.from[r as usize], &i.op));
+                if early > 0 {
+                    return Err(at(&format!("reads R{r} {early} cycles early")));
+                }
+                if s.pend_w[r as usize] != 0 {
+                    return Err(at(&format!("reads R{r} without waiting on its scoreboard")));
                 }
             }
-            _ => next.push(j + 1),
-        }
-        for k in next {
+            for &p in u.pred_reads() {
+                if s.prem[p as usize] > 0 {
+                    return Err(at(&format!("reads P{p} {} cycles early", s.prem[p as usize])));
+                }
+            }
+            let var = i.op.variable_latency();
+            let lat = latency(&i.op);
+            let ow = MMA_EXTRA + overwrite_allowance(i);
+            for &r in u.writes() {
+                let r = r as usize;
+                if s.pend_w[r] != 0 || s.pend_r[r] != 0 {
+                    return Err(at(&format!("overwrites R{r} while a late op still owns it")));
+                }
+                if s.rem[r] > ow {
+                    return Err(at(&format!("write to R{r} could land before the earlier one")));
+                }
+            }
+            if var {
+                if c.wr >= 6 && !u.writes.is_empty() {
+                    return Err(at("late result without a write scoreboard"));
+                }
+                if c.stall < 2 {
+                    return Err(at("sets a scoreboard with stall < 2"));
+                }
+                if c.wr < 6 {
+                    for &r in u.writes() {
+                        let ru = r as usize;
+                        s.pend_w[ru] |= 1 << c.wr;
+                        s.rem[ru] = 0;
+                        s.from[ru] = Writer::Other;
+                    }
+                }
+                if c.rd < 6 {
+                    for &r in u.reads() {
+                        s.pend_r[r as usize] |= 1 << c.rd;
+                    }
+                }
+            } else {
+                let w_kind = writer(&i.op);
+                let rem_v = lat + MMA_EXTRA;
+                for &r in u.writes() {
+                    let ru = r as usize;
+                    s.rem[ru] = rem_v;
+                    s.from[ru] = w_kind;
+                }
+            }
+            for &p in u.pred_writes() {
+                s.prem[p as usize] = PRED_LATENCY;
+            }
+            if c.stall > 0 {
+                for k in 0..max_reg {
+                    s.rem[k] = s.rem[k].saturating_sub(c.stall);
+                }
+                for p in 0..8 {
+                    s.prem[p] = s.prem[p].saturating_sub(c.stall);
+                }
+            }
+
+            let fallthrough = match i.op {
+                OpR::Exit | OpR::ExitWith { .. } if i.pred == PT => None,
+                OpR::Bra { rel } => {
+                    let to = j as i64 + 1 + rel / 16;
+                    if to < 0 || (to as usize) >= n {
+                        return Err(at("falls off the end"));
+                    }
+                    let k = to as usize;
+                    let kh = hdr_slot[k] as usize;
+                    match &mut hdr_into[kh] {
+                        Some(old) => {
+                            if old.join(&s, max_reg) && !in_work[kh] {
+                                in_work[kh] = true;
+                                work.push(k);
+                            }
+                        }
+                        slot => {
+                            *slot = Some(Box::new(s));
+                            if !in_work[kh] {
+                                in_work[kh] = true;
+                                work.push(k);
+                            }
+                        }
+                    }
+                    if i.pred != PT { Some(j + 1) } else { None }
+                }
+                _ => Some(j + 1),
+            };
+
+            let Some(k) = fallthrough else {
+                break;
+            };
             if k >= n {
                 return Err(at("falls off the end"));
             }
-            match &mut into[k] {
-                Some(old) => {
-                    if old.join(&s) {
-                        work.push(k);
+            let kh = hdr_slot[k];
+            if kh != NO_SLOT {
+                let khu = kh as usize;
+                match &mut hdr_into[khu] {
+                    Some(old) => {
+                        if old.join(&s, max_reg) && !in_work[khu] {
+                            in_work[khu] = true;
+                            work.push(k);
+                        }
+                    }
+                    slot => {
+                        *slot = Some(Box::new(s));
+                        if !in_work[khu] {
+                            in_work[khu] = true;
+                            work.push(k);
+                        }
                     }
                 }
-                slot => {
-                    *slot = Some(s.clone());
-                    work.push(k);
-                }
+                break;
             }
+            j = k;
         }
     }
     Ok(())
@@ -563,7 +1405,8 @@ pub fn pinned_op<R>(op: &OpR<R>) -> bool {
     ) || is_fence(op)
 }
 
-/// Global (0) or shared (1) memory, and whether the op writes it.
+/// Global (0), shared (1), local (2), or vertex-attribute output (3) memory, and whether
+/// the op writes it.
 fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
     match op {
         OpR::Ldg { .. } => Some((0, false)),
@@ -577,6 +1420,7 @@ fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
         // Image texels may also be a buffer's bytes: one order for all of global memory.
         OpR::Tex { .. } | OpR::Suld { .. } => Some((0, false)),
         OpR::Sust { .. } | OpR::Suatom { .. } => Some((0, true)),
+        OpR::Ast { .. } => Some((3, true)),
         _ => None,
     }
 }
@@ -587,7 +1431,7 @@ fn memory<R>(op: &OpR<R>) -> Option<(u8, bool)> {
 /// (physical registers, after allocation). Block boundaries and branches stay put, so
 /// branch offsets do not change.
 pub fn reorder(code: Vec<Instr>, load_latency: u32) -> Vec<Instr> {
-    let targets = labels(&code);
+    let is_target = target_mask(&code);
     let mut out = Vec::with_capacity(code.len());
     let mut start = 0;
     while start < code.len() {
@@ -597,7 +1441,7 @@ pub fn reorder(code: Vec<Instr>, load_latency: u32) -> Vec<Instr> {
             continue;
         }
         let mut end = start + 1;
-        while end < code.len() && !pinned(&code[end]) && !targets.contains(&end) {
+        while end < code.len() && !pinned(&code[end]) && !is_target[end] {
             end += 1;
         }
         out.extend(reorder_block(&code[start..end], load_latency));
@@ -606,23 +1450,268 @@ pub fn reorder(code: Vec<Instr>, load_latency: u32) -> Vec<Instr> {
     out
 }
 
+/// Exact Ampere SM86 physical-register basic-block list scheduler.
+///
+/// Builds the dependence DAG directly on physical `u8` registers (`0..255`) and
+/// predicates (`0..7`) with zero `KeyInterner`/`Node` heap overhead, modeling:
+/// - Exact cross-pipe fixed RAW latencies (`latency + MMA_EXTRA - allowance`)
+/// - Exact WAW latencies (`overwrite_allowance`, variable-latency write-barrier WAW)
+/// - Read-barrier WAR latency (`READ_BARRIER_LAT = 10` after variable-latency readers)
+/// - Per-instruction `min_stall` issue advance (`2` for variable-latency ops)
 fn reorder_block(b: &[Instr], load_latency: u32) -> Vec<Instr> {
-    let g: Vec<Node> = b
-        .iter()
-        .map(|i| {
-            let u = uses(i);
-            Node {
-                reads: u.reads.iter().map(|&r| r as u64).collect(),
-                writes: u.writes.iter().map(|&r| r as u64).collect(),
-                pred_reads: u.pred_reads.iter().map(|&p| p as u64).collect(),
-                pred_writes: u.pred_writes.iter().map(|&p| p as u64).collect(),
-                predicated: i.pred != PT,
-                mem: memory(&i.op),
-                lat: expected_latency(&i.op, load_latency),
+    const NONE: u32 = u32::MAX;
+    let n = b.len();
+    if n < 2 {
+        return b.to_vec();
+    }
+
+    let mut reg_last_w = [NONE; 256];
+    let mut reg_read_head = [NONE; 256];
+    let mut reg_read_pool: Vec<(u32, u32)> = Vec::with_capacity(n.saturating_mul(2));
+
+    let mut pred_last_w = [NONE; 8];
+    let mut pred_read_head = [NONE; 8];
+    let mut pred_read_pool: Vec<(u32, u32)> = Vec::with_capacity(n);
+
+    // 4 memory spaces: 0 global/image, 1 shared, 2 local, 3 vertex AST.
+    let mut mem_last_w = [NONE; 4];
+    let mut mem_read_head = [NONE; 4];
+    let mut mem_read_pool: Vec<(u32, u32)> = Vec::new();
+
+    let mut pred_stamp = vec![0u32; n];
+    let mut pred_lat = vec![0u32; n];
+    let mut pred_list: Vec<u32> = Vec::with_capacity(16);
+
+    let mut out_deg = vec![0u32; n];
+    let mut preds = vec![0u32; n];
+    let mut edges: Vec<(u32, u32, u32)> = Vec::with_capacity(n.saturating_mul(3));
+
+    let mut u = Uses::new();
+    let raw_reg_lat = |i_idx: usize, j_idx: usize| -> u32 {
+        let src = &b[i_idx].op;
+        if src.variable_latency() {
+            expected_latency(src, load_latency)
+        } else {
+            (latency(src) + MMA_EXTRA).saturating_sub(allowance(writer(src), &b[j_idx].op)) as u32
+        }
+    };
+
+    for j in 0..n {
+        fill_uses(&b[j], &mut u);
+        let stamp = j as u32 + 1;
+        let j_pred = b[j].pred != PT;
+
+        let mut add_pred = |i_u32: u32, lat: u32| {
+            let i = i_u32 as usize;
+            if pred_stamp[i] != stamp {
+                pred_stamp[i] = stamp;
+                pred_lat[i] = lat;
+                pred_list.push(i_u32);
+            } else if lat > pred_lat[i] {
+                pred_lat[i] = lat;
             }
-        })
-        .collect();
-    order(&g).into_iter().map(|i| b[i]).collect()
+        };
+
+        // 1. Register RAW
+        for &r in u.reads() {
+            let w = reg_last_w[r as usize];
+            if w != NONE {
+                add_pred(w, raw_reg_lat(w as usize, j));
+            }
+        }
+        // 2. Register WAR + WAW + predicated partial-write RAW
+        for &r in u.writes() {
+            let ru = r as usize;
+            let mut cur = reg_read_head[ru];
+            while cur != NONE {
+                let (rd, nxt) = reg_read_pool[cur as usize];
+                let rdu = rd as usize;
+                let war_lat = if b[rdu].op.variable_latency() { READ_BARRIER_LAT } else { 1 };
+                add_pred(rd, war_lat);
+                cur = nxt;
+            }
+            let w = reg_last_w[ru];
+            if w != NONE {
+                let wu = w as usize;
+                let waw_lat = if j_pred {
+                    raw_reg_lat(wu, j)
+                } else if b[wu].op.variable_latency() {
+                    expected_latency(&b[wu].op, load_latency)
+                } else {
+                    latency(&b[wu].op).saturating_sub(overwrite_allowance(&b[j])).max(1) as u32
+                };
+                add_pred(w, waw_lat);
+            }
+        }
+        // 3. Predicate RAW
+        for &p in u.pred_reads() {
+            let w = pred_last_w[p as usize];
+            if w != NONE {
+                add_pred(w, PRED_LATENCY as u32);
+            }
+        }
+        // 4. Predicate WAR + WAW
+        for &p in u.pred_writes() {
+            let pu = p as usize;
+            let mut cur = pred_read_head[pu];
+            while cur != NONE {
+                let (rd, nxt) = pred_read_pool[cur as usize];
+                add_pred(rd, 1);
+                cur = nxt;
+            }
+            let w = pred_last_w[pu];
+            if w != NONE {
+                let pw_lat = if j_pred { PRED_LATENCY as u32 } else { 1 };
+                add_pred(w, pw_lat);
+            }
+        }
+        // 5. Memory ordering per address space
+        if let Some((sp, is_w)) = memory(&b[j].op) {
+            let spu = sp as usize;
+            let lw = mem_last_w[spu];
+            if lw != NONE {
+                add_pred(lw, min_stall(&b[lw as usize].op) as u32);
+            }
+            if is_w {
+                let mut cur = mem_read_head[spu];
+                while cur != NONE {
+                    let (rd, nxt) = mem_read_pool[cur as usize];
+                    add_pred(rd, min_stall(&b[rd as usize].op) as u32);
+                    cur = nxt;
+                }
+                mem_last_w[spu] = j as u32;
+                mem_read_head[spu] = NONE;
+            } else {
+                let h = mem_read_head[spu];
+                let idx = mem_read_pool.len() as u32;
+                mem_read_pool.push((j as u32, h));
+                mem_read_head[spu] = idx;
+            }
+        }
+
+        // 6. Emit deduplicated edges
+        preds[j] = pred_list.len() as u32;
+        for &i_u32 in &pred_list {
+            let i = i_u32 as usize;
+            edges.push((i_u32, j as u32, pred_lat[i]));
+            out_deg[i] += 1;
+        }
+        pred_list.clear();
+
+        // 7. Update last_readers / last_writer (writes override reads on the same resource)
+        let j_u32 = j as u32;
+        for &r in u.reads() {
+            let ru = r as usize;
+            let h = reg_read_head[ru];
+            if h == NONE || reg_read_pool[h as usize].0 != j_u32 {
+                let idx = reg_read_pool.len() as u32;
+                reg_read_pool.push((j_u32, h));
+                reg_read_head[ru] = idx;
+            }
+        }
+        for &r in u.writes() {
+            let ru = r as usize;
+            reg_last_w[ru] = j_u32;
+            reg_read_head[ru] = NONE;
+        }
+        for &p in u.pred_reads() {
+            let pu = p as usize;
+            let h = pred_read_head[pu];
+            if h == NONE || pred_read_pool[h as usize].0 != j_u32 {
+                let idx = pred_read_pool.len() as u32;
+                pred_read_pool.push((j_u32, h));
+                pred_read_head[pu] = idx;
+            }
+        }
+        for &p in u.pred_writes() {
+            let pu = p as usize;
+            pred_last_w[pu] = j_u32;
+            pred_read_head[pu] = NONE;
+        }
+    }
+
+    // Scatter into flat CSR.
+    let mut succ_off = vec![0u32; n + 1];
+    for i in 0..n {
+        succ_off[i + 1] = succ_off[i] + out_deg[i];
+    }
+    let total_e = succ_off[n] as usize;
+    let mut succ_to = vec![0u32; total_e];
+    let mut succ_lat = vec![0u32; total_e];
+    let mut cursor = succ_off[..n].to_vec();
+    for &(src, dst, lat) in &edges {
+        let pos = cursor[src as usize] as usize;
+        cursor[src as usize] += 1;
+        succ_to[pos] = dst;
+        succ_lat[pos] = lat;
+    }
+
+    // Critical-path height weighted by exact edge latencies and issue slots.
+    let mut height = vec![0u32; n];
+    for i in (0..n).rev() {
+        let s = succ_off[i] as usize;
+        let e = succ_off[i + 1] as usize;
+        let mut best = 0u32;
+        for k in s..e {
+            let h = succ_lat[k] + height[succ_to[k] as usize];
+            if h > best {
+                best = h;
+            }
+        }
+        height[i] = best + min_stall(&b[i].op) as u32;
+    }
+
+    // Two-heap latency-hiding list scheduler with exact `min_stall` issue advance.
+    let mut earliest = vec![0u32; n];
+    let mut out = Vec::with_capacity(n);
+    let mut avail: BinaryHeap<(u32, Reverse<u32>)> = BinaryHeap::with_capacity(n);
+    let mut pending: BinaryHeap<Reverse<(u32, Reverse<u32>, u32)>> = BinaryHeap::new();
+
+    for i in 0..n {
+        if preds[i] == 0 {
+            avail.push((height[i], Reverse(i as u32)));
+        }
+    }
+
+    let mut t = 0u32;
+    while out.len() < n {
+        while let Some(&Reverse((e, _, idx))) = pending.peek() {
+            if e <= t {
+                pending.pop();
+                avail.push((height[idx as usize], Reverse(idx)));
+            } else {
+                break;
+            }
+        }
+        let pick = if let Some((_, Reverse(idx))) = avail.pop() {
+            idx as usize
+        } else {
+            let Reverse((_, _, idx)) = pending.pop().unwrap();
+            idx as usize
+        };
+        let issue = t.max(earliest[pick]);
+        t = issue + min_stall(&b[pick].op) as u32;
+        out.push(b[pick]);
+
+        let s = succ_off[pick] as usize;
+        let e = succ_off[pick + 1] as usize;
+        for k in s..e {
+            let j = succ_to[k] as usize;
+            let next_e = issue + succ_lat[k];
+            if next_e > earliest[j] {
+                earliest[j] = next_e;
+            }
+            preds[j] -= 1;
+            if preds[j] == 0 {
+                if earliest[j] <= t {
+                    avail.push((height[j], Reverse(j as u32)));
+                } else {
+                    pending.push(Reverse((earliest[j], Reverse(height[j]), j as u32)));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One instruction as the list scheduler sees it: registers and predicates by any
