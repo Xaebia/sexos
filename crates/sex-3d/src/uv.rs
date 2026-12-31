@@ -15,7 +15,7 @@
 //! conjugate gradients, so no linear-algebra crate is needed.
 use crate::math::{Vec2, Vec3};
 use crate::mesh::{edge_key, Mesh};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 
 type P2 = [f64; 2];
@@ -81,8 +81,26 @@ impl UnionFind {
 
 /// Faces of `faces` that exist and have at least three corners, sorted and unique.
 fn valid_faces(m: &Mesh, faces: &[u32]) -> Vec<u32> {
-    let set: BTreeSet<u32> = faces.iter().copied().filter(|&f| m.faces.get(f as usize).is_some_and(|f| f.verts.len() >= 3)).collect();
-    set.into_iter().collect()
+    let nf = m.faces.len();
+    let mut out = Vec::with_capacity(faces.len().min(nf));
+    let mut sorted_unique = true;
+    let mut prev = 0u32;
+    for &f in faces {
+        if let Some(face) = m.faces.get(f as usize) {
+            if face.verts.len() >= 3 {
+                if !out.is_empty() && f <= prev {
+                    sorted_unique = false;
+                }
+                prev = f;
+                out.push(f);
+            }
+        }
+    }
+    if !sorted_unique {
+        out.sort_unstable();
+        out.dedup();
+    }
+    out
 }
 
 /// Give every face a full set of UVs ((0, 0) where it had none), like
@@ -95,20 +113,20 @@ pub fn ensure_uvs(m: &mut Mesh) {
     }
 }
 
-/// Signed area of a 2D polygon.
-fn poly_area(pts: &[P2]) -> f64 {
-    let n = pts.len();
+fn face_uv_area(m: &Mesh, f: u32) -> f64 {
+    let uvs = &m.faces[f as usize].uvs;
+    let n = uvs.len();
+    if n < 3 {
+        return 0.0;
+    }
     let mut a = 0.0;
-    for i in 0..n {
-        let (p, q) = (pts[i], pts[(i + 1) % n]);
-        a += p[0] * q[1] - q[0] * p[1];
+    let mut prev = uv2(uvs[n - 1]);
+    for &u in uvs {
+        let cur = uv2(u);
+        a += prev[0] * cur[1] - cur[0] * prev[1];
+        prev = cur;
     }
     a * 0.5
-}
-
-fn face_uv_area(m: &Mesh, f: u32) -> f64 {
-    let pts: Vec<P2> = m.faces[f as usize].uvs.iter().map(|&u| uv2(u)).collect();
-    poly_area(&pts)
 }
 
 // ---------------------------------------------------------------- sparse CG
@@ -118,87 +136,218 @@ struct Csr {
     start: Vec<usize>,
     cols: Vec<u32>,
     vals: Vec<f64>,
+    diag: Vec<f64>,
+}
+
+/// Reusable scratch buffers for O(N + M) bucket-sort CSR assembly.
+#[derive(Default)]
+struct CsrScratch {
+    counts: Vec<usize>,
+    cursor: Vec<usize>,
+    bucket: Vec<(u32, f64)>,
 }
 
 impl Csr {
-    fn from_triplets(n: usize, mut t: Vec<(u32, u32, f64)>) -> Csr {
-        t.sort_unstable_by_key(|e| (e.0, e.1));
-        let mut start = vec![0usize; n + 1];
-        let mut cols = Vec::with_capacity(t.len());
-        let mut vals: Vec<f64> = Vec::with_capacity(t.len());
-        let mut last: Option<(u32, u32)> = None;
-        for (r, c, v) in t {
-            if last == Some((r, c)) {
-                *vals.last_mut().expect("entry") += v;
-            } else {
-                cols.push(c);
-                vals.push(v);
-                start[r as usize + 1] += 1;
-                last = Some((r, c));
-            }
+    fn from_triplets_with_scratch(n: usize, t: &[(u32, u32, f64)], sc: &mut CsrScratch) -> Csr {
+        let mut start = Vec::with_capacity(n + 1);
+        start.push(0);
+        let mut diag = vec![0.0f64; n];
+        if n == 0 || t.is_empty() {
+            start.resize(n + 1, 0);
+            return Csr { start, cols: Vec::new(), vals: Vec::new(), diag };
+        }
+        sc.counts.clear();
+        sc.counts.resize(n + 1, 0);
+        for &(r, _, _) in t {
+            sc.counts[r as usize + 1] += 1;
         }
         for i in 0..n {
-            start[i + 1] += start[i];
+            sc.counts[i + 1] += sc.counts[i];
         }
-        Csr { start, cols, vals }
+        sc.cursor.clear();
+        sc.cursor.extend_from_slice(&sc.counts[..n]);
+        sc.bucket.resize(t.len(), (0, 0.0));
+        for &(r, c, v) in t {
+            let pos = sc.cursor[r as usize];
+            sc.cursor[r as usize] = pos + 1;
+            sc.bucket[pos] = (c, v);
+        }
+        let est_nnz = (t.len() / 3).max(n);
+        let mut cols = Vec::with_capacity(est_nnz);
+        let mut vals = Vec::with_capacity(est_nnz);
+        for r in 0..n {
+            let row = &mut sc.bucket[sc.counts[r]..sc.counts[r + 1]];
+            if !row.is_empty() {
+                row.sort_unstable_by_key(|e| e.0);
+                let mut cur_c = row[0].0;
+                let mut cur_v = row[0].1;
+                for &(c, v) in &row[1..] {
+                    if c == cur_c {
+                        cur_v += v;
+                    } else {
+                        cols.push(cur_c);
+                        vals.push(cur_v);
+                        if cur_c as usize == r {
+                            diag[r] = cur_v;
+                        }
+                        cur_c = c;
+                        cur_v = v;
+                    }
+                }
+                cols.push(cur_c);
+                vals.push(cur_v);
+                if cur_c as usize == r {
+                    diag[r] = cur_v;
+                }
+            }
+            start.push(cols.len());
+        }
+        Csr { start, cols, vals, diag }
     }
     fn n(&self) -> usize {
         self.start.len() - 1
     }
     fn mul(&self, x: &[f64], y: &mut [f64]) {
-        for (r, out) in y.iter_mut().enumerate() {
-            let mut s = 0.0;
-            for k in self.start[r]..self.start[r + 1] {
-                s += self.vals[k] * x[self.cols[k] as usize];
+        let cols = self.cols.as_slice();
+        let vals = self.vals.as_slice();
+        for (w, out) in self.start.windows(2).zip(y.iter_mut()) {
+            let cs = &cols[w[0]..w[1]];
+            let vs = &vals[w[0]..w[1]];
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0, 0.0, 0.0, 0.0);
+            let cc = cs.chunks_exact(4);
+            let vc = vs.chunks_exact(4);
+            let cr = cc.remainder();
+            let vr = vc.remainder();
+            for (c, v) in cc.zip(vc) {
+                a0 += v[0] * x[c[0] as usize];
+                a1 += v[1] * x[c[1] as usize];
+                a2 += v[2] * x[c[2] as usize];
+                a3 += v[3] * x[c[3] as usize];
+            }
+            let mut s = (a0 + a1) + (a2 + a3);
+            for (&c, &v) in cr.iter().zip(vr.iter()) {
+                s += v * x[c as usize];
             }
             *out = s;
         }
     }
-    fn diag(&self) -> Vec<f64> {
-        (0..self.n()).map(|r| (self.start[r]..self.start[r + 1]).find(|&k| self.cols[k] as usize == r).map_or(0.0, |k| self.vals[k])).collect()
+    fn mul_dot(&self, p: &[f64], ap: &mut [f64]) -> f64 {
+        let mut pap = 0.0;
+        let cols = self.cols.as_slice();
+        let vals = self.vals.as_slice();
+        for ((w, out), &pr) in self.start.windows(2).zip(ap.iter_mut()).zip(p.iter()) {
+            let cs = &cols[w[0]..w[1]];
+            let vs = &vals[w[0]..w[1]];
+            let (mut a0, mut a1, mut a2, mut a3) = (0.0, 0.0, 0.0, 0.0);
+            let cc = cs.chunks_exact(4);
+            let vc = vs.chunks_exact(4);
+            let cr = cc.remainder();
+            let vr = vc.remainder();
+            for (c, v) in cc.zip(vc) {
+                a0 += v[0] * p[c[0] as usize];
+                a1 += v[1] * p[c[1] as usize];
+                a2 += v[2] * p[c[2] as usize];
+                a3 += v[3] * p[c[3] as usize];
+            }
+            let mut s = (a0 + a1) + (a2 + a3);
+            for (&c, &v) in cr.iter().zip(vr.iter()) {
+                s += v * p[c as usize];
+            }
+            *out = s;
+            pap += pr * s;
+        }
+        pap
     }
+}
+
+#[derive(Default)]
+struct CgScratch {
+    inv: Vec<f64>,
+    r: Vec<f64>,
+    z: Vec<f64>,
+    p: Vec<f64>,
+    ap: Vec<f64>,
 }
 
 /// Jacobi-preconditioned conjugate gradients for `a x = b`, starting from
 /// `x`. Returns false if the iteration broke down (non-finite values).
-fn cg(a: &Csr, b: &[f64], x: &mut [f64], tol: f64, max_iter: usize) -> bool {
+fn cg(a: &Csr, b: &[f64], x: &mut [f64], tol: f64, max_iter: usize, sc: &mut CgScratch) -> bool {
     let n = a.n();
     if n == 0 {
         return true;
     }
-    let inv: Vec<f64> = a.diag().into_iter().map(|d| if d.abs() > 1e-300 { 1.0 / d } else { 1.0 }).collect();
-    let mut r = vec![0.0; n];
-    a.mul(x, &mut r);
-    for i in 0..n {
-        r[i] = b[i] - r[i];
+    sc.inv.clear();
+    sc.inv.extend(a.diag.iter().map(|&d| if d.abs() > 1e-300 { 1.0 / d } else { 1.0 }));
+    sc.r.resize(n, 0.0);
+    sc.z.resize(n, 0.0);
+    sc.p.resize(n, 0.0);
+    sc.ap.resize(n, 0.0);
+
+    let b = &b[..n];
+    let x = &mut x[..n];
+    let inv = &sc.inv[..n];
+    let r = &mut sc.r[..n];
+    let z = &mut sc.z[..n];
+    let p = &mut sc.p[..n];
+    let ap = &mut sc.ap[..n];
+
+    let x_nonzero = x.iter().any(|&v| v != 0.0);
+    if x_nonzero {
+        a.mul(x, r);
     }
-    let bn = b.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-300);
-    let mut z: Vec<f64> = (0..n).map(|i| r[i] * inv[i]).collect();
-    let mut p = z.clone();
-    let mut rz: f64 = (0..n).map(|i| r[i] * z[i]).sum();
-    let mut ap = vec![0.0; n];
+    let mut bn_sq = 0.0;
+    let mut rn_sq = 0.0;
+    let mut rz = 0.0;
+    if x_nonzero {
+        for i in 0..n {
+            let bi = b[i];
+            bn_sq += bi * bi;
+            let ri = bi - r[i];
+            r[i] = ri;
+            rn_sq += ri * ri;
+            let zi = ri * inv[i];
+            z[i] = zi;
+            p[i] = zi;
+            rz += ri * zi;
+        }
+    } else {
+        for i in 0..n {
+            let bi = b[i];
+            bn_sq += bi * bi;
+            r[i] = bi;
+            rn_sq += bi * bi;
+            let zi = bi * inv[i];
+            z[i] = zi;
+            p[i] = zi;
+            rz += bi * zi;
+        }
+    }
+    let tol_bn = tol * bn_sq.sqrt().max(1e-300);
     for _ in 0..max_iter {
-        let rn = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let rn = rn_sq.sqrt();
         if !rn.is_finite() {
             return false;
         }
-        if rn <= tol * bn {
+        if rn <= tol_bn {
             break;
         }
-        a.mul(&p, &mut ap);
-        let pap: f64 = (0..n).map(|i| p[i] * ap[i]).sum();
+        let pap = a.mul_dot(p, ap);
         if pap.abs() < 1e-300 {
             break;
         }
         let alpha = rz / pap;
+        let mut next_rn_sq = 0.0;
+        let mut rz2 = 0.0;
         for i in 0..n {
             x[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
+            let ri = r[i] - alpha * ap[i];
+            r[i] = ri;
+            next_rn_sq += ri * ri;
+            let zi = ri * inv[i];
+            z[i] = zi;
+            rz2 += ri * zi;
         }
-        for i in 0..n {
-            z[i] = r[i] * inv[i];
-        }
-        let rz2: f64 = (0..n).map(|i| r[i] * z[i]).sum();
+        rn_sq = next_rn_sq;
         let beta = rz2 / rz;
         rz = rz2;
         for i in 0..n {
@@ -206,6 +355,205 @@ fn cg(a: &Csr, b: &[f64], x: &mut [f64], tol: f64, max_iter: usize) -> bool {
         }
     }
     x.iter().all(|v| v.is_finite())
+}
+
+/// Complex Hermitian sparse matrix (2x2 conformal blocks `[[re, -im], [im, re]]`)
+/// for LSCM normal equations: 1/4 the column indices and 1/2 the value floats of
+/// an expanded scalar CSR.
+struct ComplexCsr {
+    start: Vec<usize>,
+    cols: Vec<u32>,
+    vals: Vec<P2>,
+    diag: Vec<f64>,
+}
+
+impl ComplexCsr {
+    fn from_triplets(n: usize, t: &[(u32, u32, f64, f64)]) -> ComplexCsr {
+        let mut start = Vec::with_capacity(n + 1);
+        start.push(0);
+        let mut diag = vec![0.0f64; n];
+        if n == 0 || t.is_empty() {
+            start.resize(n + 1, 0);
+            return ComplexCsr { start, cols: Vec::new(), vals: Vec::new(), diag };
+        }
+        let mut counts = vec![0usize; n + 1];
+        for &(r, _, _, _) in t {
+            counts[r as usize + 1] += 1;
+        }
+        for i in 0..n {
+            counts[i + 1] += counts[i];
+        }
+        let mut cursor = counts[..n].to_vec();
+        let mut bucket = vec![(0u32, 0.0f64, 0.0f64); t.len()];
+        for &(r, c, re, im) in t {
+            let pos = cursor[r as usize];
+            cursor[r as usize] = pos + 1;
+            bucket[pos] = (c, re, im);
+        }
+        let est_nnz = (t.len() / 2).max(n);
+        let mut cols = Vec::with_capacity(est_nnz);
+        let mut vals = Vec::with_capacity(est_nnz);
+        for r in 0..n {
+            let row = &mut bucket[counts[r]..counts[r + 1]];
+            if !row.is_empty() {
+                row.sort_unstable_by_key(|e| e.0);
+                let mut cur_c = row[0].0;
+                let mut cur_re = row[0].1;
+                let mut cur_im = row[0].2;
+                for &(c, re, im) in &row[1..] {
+                    if c == cur_c {
+                        cur_re += re;
+                        cur_im += im;
+                    } else {
+                        cols.push(cur_c);
+                        vals.push([cur_re, cur_im]);
+                        if cur_c as usize == r {
+                            diag[r] = cur_re;
+                        }
+                        cur_c = c;
+                        cur_re = re;
+                        cur_im = im;
+                    }
+                }
+                cols.push(cur_c);
+                vals.push([cur_re, cur_im]);
+                if cur_c as usize == r {
+                    diag[r] = cur_re;
+                }
+            }
+            start.push(cols.len());
+        }
+        ComplexCsr { start, cols, vals, diag }
+    }
+
+    fn mul(&self, x: &[P2], y: &mut [P2]) {
+        let cols = self.cols.as_slice();
+        let vals = self.vals.as_slice();
+        for (w, out) in self.start.windows(2).zip(y.iter_mut()) {
+            let cs = &cols[w[0]..w[1]];
+            let vs = &vals[w[0]..w[1]];
+            let (mut sx0, mut sy0, mut sx1, mut sy1) = (0.0, 0.0, 0.0, 0.0);
+            let cc = cs.chunks_exact(2);
+            let vc = vs.chunks_exact(2);
+            let cr = cc.remainder();
+            let vr = vc.remainder();
+            for (c, v) in cc.zip(vc) {
+                let p0 = x[c[0] as usize];
+                let p1 = x[c[1] as usize];
+                sx0 += v[0][0] * p0[0] - v[0][1] * p0[1];
+                sy0 += v[0][1] * p0[0] + v[0][0] * p0[1];
+                sx1 += v[1][0] * p1[0] - v[1][1] * p1[1];
+                sy1 += v[1][1] * p1[0] + v[1][0] * p1[1];
+            }
+            let (mut sx, mut sy) = (sx0 + sx1, sy0 + sy1);
+            for (&c, &v) in cr.iter().zip(vr.iter()) {
+                let p = x[c as usize];
+                sx += v[0] * p[0] - v[1] * p[1];
+                sy += v[1] * p[0] + v[0] * p[1];
+            }
+            *out = [sx, sy];
+        }
+    }
+
+    fn mul_dot(&self, p: &[P2], ap: &mut [P2]) -> f64 {
+        let mut pap = 0.0;
+        let cols = self.cols.as_slice();
+        let vals = self.vals.as_slice();
+        for ((w, out), &pr) in self.start.windows(2).zip(ap.iter_mut()).zip(p.iter()) {
+            let cs = &cols[w[0]..w[1]];
+            let vs = &vals[w[0]..w[1]];
+            let (mut sx0, mut sy0, mut sx1, mut sy1) = (0.0, 0.0, 0.0, 0.0);
+            let cc = cs.chunks_exact(2);
+            let vc = vs.chunks_exact(2);
+            let cr = cc.remainder();
+            let vr = vc.remainder();
+            for (c, v) in cc.zip(vc) {
+                let q0 = p[c[0] as usize];
+                let q1 = p[c[1] as usize];
+                sx0 += v[0][0] * q0[0] - v[0][1] * q0[1];
+                sy0 += v[0][1] * q0[0] + v[0][0] * q0[1];
+                sx1 += v[1][0] * q1[0] - v[1][1] * q1[1];
+                sy1 += v[1][1] * q1[0] + v[1][0] * q1[1];
+            }
+            let (mut sx, mut sy) = (sx0 + sx1, sy0 + sy1);
+            for (&c, &v) in cr.iter().zip(vr.iter()) {
+                let q = p[c as usize];
+                sx += v[0] * q[0] - v[1] * q[1];
+                sy += v[1] * q[0] + v[0] * q[1];
+            }
+            *out = [sx, sy];
+            pap += pr[0] * sx + pr[1] * sy;
+        }
+        pap
+    }
+}
+
+fn cg_complex(a: &ComplexCsr, b: &[P2], x: &mut [P2], tol: f64, max_iter: usize) -> bool {
+    let n = a.diag.len();
+    if n == 0 {
+        return true;
+    }
+    let inv: Vec<f64> = a.diag.iter().map(|&d| if d.abs() > 1e-300 { 1.0 / d } else { 1.0 }).collect();
+    let mut r = vec![[0.0; 2]; n];
+    a.mul(x, &mut r);
+    let mut bn_sq = 0.0;
+    let mut rn_sq = 0.0;
+    let mut rz = 0.0;
+    let mut z = vec![[0.0; 2]; n];
+    let mut p = vec![[0.0; 2]; n];
+    for i in 0..n {
+        let bi = b[i];
+        bn_sq += bi[0] * bi[0] + bi[1] * bi[1];
+        let ri = [bi[0] - r[i][0], bi[1] - r[i][1]];
+        r[i] = ri;
+        rn_sq += ri[0] * ri[0] + ri[1] * ri[1];
+        let d = inv[i];
+        let zi = [ri[0] * d, ri[1] * d];
+        z[i] = zi;
+        p[i] = zi;
+        rz += ri[0] * zi[0] + ri[1] * zi[1];
+    }
+    let tol_bn = tol * bn_sq.sqrt().max(1e-300);
+    let mut ap = vec![[0.0; 2]; n];
+    for _ in 0..max_iter {
+        let rn = rn_sq.sqrt();
+        if !rn.is_finite() {
+            return false;
+        }
+        if rn <= tol_bn {
+            break;
+        }
+        let pap = a.mul_dot(&p, &mut ap);
+        if pap.abs() < 1e-300 {
+            break;
+        }
+        let alpha = rz / pap;
+        let mut next_rn_sq = 0.0;
+        let mut rz2 = 0.0;
+        for i in 0..n {
+            let pi = p[i];
+            let api = ap[i];
+            x[i][0] += alpha * pi[0];
+            x[i][1] += alpha * pi[1];
+            let rx = r[i][0] - alpha * api[0];
+            let ry = r[i][1] - alpha * api[1];
+            r[i] = [rx, ry];
+            next_rn_sq += rx * rx + ry * ry;
+            let d = inv[i];
+            let zx = rx * d;
+            let zy = ry * d;
+            z[i] = [zx, zy];
+            rz2 += rx * zx + ry * zy;
+        }
+        rn_sq = next_rn_sq;
+        let beta = rz2 / rz;
+        rz = rz2;
+        for i in 0..n {
+            p[i][0] = z[i][0] + beta * p[i][0];
+            p[i][1] = z[i][1] + beta * p[i][1];
+        }
+    }
+    x.iter().all(|v| v[0].is_finite() && v[1].is_finite())
 }
 
 // ---------------------------------------------------------------- charts
@@ -226,79 +574,176 @@ struct Chart {
 /// edges to faces outside the set, non-manifold edges and edges between
 /// faces of opposite winding always do.
 fn build_charts(m: &Mesh, faces: &[u32], use_seams: bool) -> Vec<Chart> {
-    let mut start = vec![0usize; m.faces.len() + 1];
-    for (i, f) in m.faces.iter().enumerate() {
-        start[i + 1] = start[i] + f.verts.len();
+    if faces.is_empty() {
+        return Vec::new();
     }
-    let cid = |f: u32, c: usize| (start[f as usize] + c % m.faces[f as usize].verts.len()) as u32;
-    let mut ucorner = UnionFind::new(start[m.faces.len()]);
-    let mut uface = UnionFind::new(m.faces.len());
-    let mut edges: HashMap<(u32, u32), Vec<(u32, usize)>> = HashMap::new();
+    let nf = m.faces.len();
+    let nv = m.positions.len();
+    // Compact corner offsets only for selected faces.
+    let mut face_slot = vec![u32::MAX; nf];
+    let mut start = Vec::with_capacity(faces.len() + 1);
+    start.push(0usize);
+    let mut total_edges = 0usize;
+    let mut has_ngon = false;
+    for (slot, &f) in faces.iter().enumerate() {
+        face_slot[f as usize] = slot as u32;
+        let flen = m.faces[f as usize].verts.len();
+        if flen > 4 {
+            has_ngon = true;
+        }
+        total_edges += flen;
+        start.push(total_edges);
+    }
+    let cid = |slot: usize, c: usize, flen: usize| (start[slot] + c % flen) as u32;
+    let mut ucorner = UnionFind::new(total_edges);
+    let mut uface = UnionFind::new(faces.len());
+
+    // Bucket-sort undirected edges by low vertex id (0..nv): O(V + E).
+    let mut counts = vec![0usize; nv + 1];
     for &f in faces {
-        let face = &m.faces[f as usize];
-        for c in 0..face.verts.len() {
-            let (a, b) = (face.verts[c], face.verts[(c + 1) % face.verts.len()]);
+        let verts = &m.faces[f as usize].verts;
+        let flen = verts.len();
+        for c in 0..flen {
+            let (a, b) = (verts[c], verts[(c + 1) % flen]);
             if a != b {
-                edges.entry(edge_key(a, b)).or_default().push((f, c));
+                counts[a.min(b) as usize + 1] += 1;
             }
         }
     }
-    for (k, list) in &edges {
-        if list.len() != 2 || (use_seams && m.seams.contains(k)) {
-            continue;
-        }
-        let ((f, c), (g, d)) = (list[0], list[1]);
-        if f == g {
-            continue;
-        }
-        let (ff, gg) = (&m.faces[f as usize], &m.faces[g as usize]);
-        let (va, vb) = (ff.verts[c], ff.verts[(c + 1) % ff.len()]);
-        let (wa, wb) = (gg.verts[d], gg.verts[(d + 1) % gg.len()]);
-        if va != wb || vb != wa {
-            continue; // flipped neighbour: an implicit seam
-        }
-        ucorner.union(cid(f, c), cid(g, d + 1));
-        ucorner.union(cid(f, c + 1), cid(g, d));
-        uface.union(f, g);
+    for i in 0..nv {
+        counts[i + 1] += counts[i];
     }
+    let mut cursor = counts[..nv].to_vec();
+    let mut bucket = vec![(0u32, 0u32, 0u32); counts[nv]]; // (v_hi, face_slot, corner)
+    for (slot, &f) in faces.iter().enumerate() {
+        let verts = &m.faces[f as usize].verts;
+        let flen = verts.len();
+        for c in 0..flen {
+            let (a, b) = (verts[c], verts[(c + 1) % flen]);
+            if a != b {
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                let pos = cursor[lo as usize];
+                cursor[lo as usize] = pos + 1;
+                bucket[pos] = (hi, slot as u32, c as u32);
+            }
+        }
+    }
+    let check_seams = use_seams && !m.seams.is_empty();
+    for lo in 0..nv {
+        let s0 = counts[lo];
+        let s1 = counts[lo + 1];
+        if s1 - s0 < 2 {
+            continue;
+        }
+        let slice = &mut bucket[s0..s1];
+        if slice.len() > 2 {
+            slice.sort_unstable_by_key(|e| e.0);
+        }
+        let mut i = 0;
+        while i < slice.len() {
+            let hi = slice[i].0;
+            let mut j = i + 1;
+            while j < slice.len() && slice[j].0 == hi {
+                j += 1;
+            }
+            if j - i == 2 && (!check_seams || !m.seams.contains(&(lo as u32, hi))) {
+                let (sf, c) = (slice[i].1 as usize, slice[i].2 as usize);
+                let (sg, d) = (slice[i + 1].1 as usize, slice[i + 1].2 as usize);
+                if sf != sg {
+                    let ff = &m.faces[faces[sf] as usize];
+                    let gg = &m.faces[faces[sg] as usize];
+                    let (va, vb) = (ff.verts[c], ff.verts[(c + 1) % ff.len()]);
+                    let (wa, wb) = (gg.verts[d], gg.verts[(d + 1) % gg.len()]);
+                    if va == wb && vb == wa {
+                        ucorner.union(cid(sf, c, ff.len()), cid(sg, d + 1, gg.len()));
+                        ucorner.union(cid(sf, c + 1, ff.len()), cid(sg, d, gg.len()));
+                        uface.union(sf as u32, sg as u32);
+                    }
+                }
+            }
+            i = j;
+        }
+    }
+
     let mut groups: Vec<Vec<u32>> = Vec::new();
-    let mut gid: HashMap<u32, usize> = HashMap::new();
-    for &f in faces {
-        let r = uface.find(f);
-        let i = *gid.entry(r).or_insert_with(|| {
+    let mut gid = vec![u32::MAX; faces.len()];
+    for (slot, &f) in faces.iter().enumerate() {
+        let r = uface.find(slot as u32) as usize;
+        let gi = if gid[r] != u32::MAX {
+            gid[r] as usize
+        } else {
+            let idx = groups.len();
+            gid[r] = idx as u32;
             groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[i].push(f);
+            idx
+        };
+        groups[gi].push(f);
     }
-    // Triangles per face, in face corners.
-    let mut tris_of: HashMap<u32, Vec<[u16; 3]>> = HashMap::new();
-    let in_set: HashSet<u32> = faces.iter().copied().collect();
-    for t in m.triangulate() {
-        if in_set.contains(&t.face) {
-            tris_of.entry(t.face).or_default().push(t.corners);
+
+    // Only call full mesh triangulation when n-gons (> 4 verts) exist.
+    let mut ngon_tris: HashMap<u32, Vec<[u16; 3]>> = HashMap::new();
+    if has_ngon {
+        for t in m.triangulate() {
+            if face_slot[t.face as usize] != u32::MAX && m.faces[t.face as usize].verts.len() > 4 {
+                ngon_tris.entry(t.face).or_default().push(t.corners);
+            }
         }
     }
+
+    // Corner union-find roots are strictly disjoint across charts, so one flat
+    // table serves all charts with zero HashMap allocations and zero clearing.
+    let mut local = vec![u32::MAX; total_edges];
+    let mut lv: Vec<u32> = Vec::with_capacity(8);
     let mut out = Vec::with_capacity(groups.len());
     for g in groups {
-        let mut local: HashMap<u32, u32> = HashMap::new();
-        let mut ch = Chart { faces: g.clone(), verts: Vec::new(), corners: Vec::new(), tris: Vec::new() };
-        for &f in &g {
+        let mut ch = Chart {
+            faces: g,
+            verts: Vec::new(),
+            corners: Vec::new(),
+            tris: Vec::new(),
+        };
+        ch.corners.reserve(ch.faces.len() * 4);
+        ch.tris.reserve(ch.faces.len() * 2);
+        for &f in &ch.faces {
+            let slot = face_slot[f as usize] as usize;
             let face = &m.faces[f as usize];
-            let mut lv = Vec::with_capacity(face.len());
-            for c in 0..face.len() {
-                let r = ucorner.find(cid(f, c));
-                let l = *local.entry(r).or_insert_with(|| {
+            let flen = face.verts.len();
+            lv.clear();
+            for c in 0..flen {
+                let r = ucorner.find((start[slot] + c) as u32) as usize;
+                let l = if local[r] != u32::MAX {
+                    local[r]
+                } else {
+                    let id = ch.verts.len() as u32;
                     ch.verts.push(face.verts[c]);
-                    (ch.verts.len() - 1) as u32
-                });
+                    local[r] = id;
+                    id
+                };
                 ch.corners.push((f, c as u32, l));
                 lv.push(l);
             }
-            for t in tris_of.get(&f).map(|v| v.as_slice()).unwrap_or(&[]) {
-                let tri = t.map(|c| lv[c as usize]);
+            if flen == 3 {
+                let tri = [lv[0], lv[1], lv[2]];
                 if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
                     ch.tris.push(tri);
+                }
+            } else if flen == 4 {
+                let p0 = m.positions[face.verts[0] as usize];
+                let p1 = m.positions[face.verts[1] as usize];
+                let p2 = m.positions[face.verts[2] as usize];
+                let p3 = m.positions[face.verts[3] as usize];
+                let (c0, c1, c2, c3) = if p0.distance(p2) <= p1.distance(p3) { (0, 1, 2, 3) } else { (1, 2, 3, 0) };
+                for tri in [[lv[c0], lv[c1], lv[c2]], [lv[c0], lv[c2], lv[c3]]] {
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
+                        ch.tris.push(tri);
+                    }
+                }
+            } else if let Some(tris) = ngon_tris.get(&f) {
+                for t in tris {
+                    let tri = t.map(|c| lv[c as usize]);
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
+                        ch.tris.push(tri);
+                    }
                 }
             }
         }
@@ -307,54 +752,189 @@ fn build_charts(m: &Mesh, faces: &[u32], use_seams: bool) -> Vec<Chart> {
     out
 }
 
+/// Lightweight connected face grouping (for Smart UV Project), skipping corner
+/// union-find and triangulation when only face islands are needed.
+fn connected_face_groups(m: &Mesh, faces: &[u32], use_seams: bool) -> Vec<Vec<u32>> {
+    if faces.len() <= 1 {
+        return if faces.is_empty() { Vec::new() } else { vec![faces.to_vec()] };
+    }
+    let mut uface = UnionFind::new(faces.len());
+    let mut edges: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(faces.len() * 4);
+    for (slot, &f) in faces.iter().enumerate() {
+        let verts = &m.faces[f as usize].verts;
+        let flen = verts.len();
+        for c in 0..flen {
+            let (a, b) = (verts[c], verts[(c + 1) % flen]);
+            if a != b {
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                edges.push((lo, hi, slot as u32, c as u32));
+            }
+        }
+    }
+    edges.sort_unstable_by_key(|e| (e.0, e.1));
+    let check_seams = use_seams && !m.seams.is_empty();
+    let mut i = 0;
+    while i < edges.len() {
+        let (lo, hi) = (edges[i].0, edges[i].1);
+        let mut j = i + 1;
+        while j < edges.len() && edges[j].0 == lo && edges[j].1 == hi {
+            j += 1;
+        }
+        if j - i == 2 && (!check_seams || !m.seams.contains(&(lo, hi))) {
+            let (sf, c) = (edges[i].2 as usize, edges[i].3 as usize);
+            let (sg, d) = (edges[i + 1].2 as usize, edges[i + 1].3 as usize);
+            if sf != sg {
+                let ff = &m.faces[faces[sf] as usize];
+                let gg = &m.faces[faces[sg] as usize];
+                let (va, vb) = (ff.verts[c], ff.verts[(c + 1) % ff.len()]);
+                let (wa, wb) = (gg.verts[d], gg.verts[(d + 1) % gg.len()]);
+                if va == wb && vb == wa {
+                    uface.union(sf as u32, sg as u32);
+                }
+            }
+        }
+        i = j;
+    }
+    let mut groups: Vec<Vec<u32>> = Vec::new();
+    let mut gid = vec![u32::MAX; faces.len()];
+    for (slot, &f) in faces.iter().enumerate() {
+        let r = uface.find(slot as u32) as usize;
+        let gi = if gid[r] != u32::MAX {
+            gid[r] as usize
+        } else {
+            let idx = groups.len();
+            gid[r] = idx as u32;
+            groups.push(Vec::new());
+            idx
+        };
+        groups[gi].push(f);
+    }
+    groups
+}
+
 /// Boundary loops of a triangle set (vertex sequences following boundary
 /// half-edges) and which vertices are on a boundary.
 fn boundaries(nv: usize, tris: &[[u32; 3]]) -> (Vec<Vec<u32>>, Vec<bool>) {
-    let mut dir: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut on_b = vec![false; nv];
+    if nv == 0 || tris.is_empty() {
+        return (Vec::new(), on_b);
+    }
+    // Bucket-sort half-edges by min(a, b) in O(nv + nt).
+    let mut counts = vec![0usize; nv + 1];
     for t in tris {
         for k in 0..3 {
-            *dir.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            counts[a.min(b) as usize + 1] += 1;
         }
     }
-    let mut on_b = vec![false; nv];
-    let mut out_of: HashMap<u32, Vec<u32>> = HashMap::new();
-    let mut nb = 0;
-    for (&(a, b), &n) in &dir {
-        if n > 1 {
-            on_b[a as usize] = true;
-            on_b[b as usize] = true;
-        }
-        if !dir.contains_key(&(b, a)) {
-            on_b[a as usize] = true;
-            on_b[b as usize] = true;
-            out_of.entry(a).or_default().push(b);
-            nb += 1;
+    for i in 0..nv {
+        counts[i + 1] += counts[i];
+    }
+    let mut cursor = counts[..nv].to_vec();
+    // (v_hi, dir): dir = 0 for a < b (u -> v), 1 for a > b (v -> u), 2 for self-loop.
+    let mut bucket = vec![(0u32, 0u8); counts[nv]];
+    for t in tris {
+        for k in 0..3 {
+            let (a, b) = (t[k], t[(k + 1) % 3]);
+            let (lo, hi, dir) = if a < b {
+                (a, b, 0u8)
+            } else if a > b {
+                (b, a, 1u8)
+            } else {
+                (a, a, 2u8)
+            };
+            let pos = cursor[lo as usize];
+            cursor[lo as usize] = pos + 1;
+            bucket[pos] = (hi, dir);
         }
     }
-    for v in out_of.values_mut() {
-        v.sort_unstable();
+    let mut b_edges: Vec<(u32, u32)> = Vec::new();
+    for lo in 0..nv {
+        let s0 = counts[lo];
+        let s1 = counts[lo + 1];
+        if s0 == s1 {
+            continue;
+        }
+        let slice = &mut bucket[s0..s1];
+        if slice.len() > 1 {
+            slice.sort_unstable_by_key(|e| e.0);
+        }
+        let mut i = 0;
+        while i < slice.len() {
+            let hi = slice[i].0;
+            let mut fwd = 0u32;
+            let mut rev = 0u32;
+            let mut self_c = 0u32;
+            while i < slice.len() && slice[i].0 == hi {
+                match slice[i].1 {
+                    0 => fwd += 1,
+                    1 => rev += 1,
+                    _ => self_c += 1,
+                }
+                i += 1;
+            }
+            if self_c > 1 {
+                on_b[lo] = true;
+            }
+            if fwd > 1 || rev > 1 {
+                on_b[lo] = true;
+                on_b[hi as usize] = true;
+            }
+            if fwd > 0 && rev == 0 {
+                on_b[lo] = true;
+                on_b[hi as usize] = true;
+                b_edges.push((lo as u32, hi));
+            }
+            if rev > 0 && fwd == 0 {
+                on_b[lo] = true;
+                on_b[hi as usize] = true;
+                b_edges.push((hi, lo as u32));
+            }
+        }
     }
-    let mut starts: Vec<u32> = out_of.keys().copied().collect();
-    starts.sort_unstable();
+    let nb = b_edges.len();
+    if nb == 0 {
+        return (Vec::new(), on_b);
+    }
+    // Build compact CSR adjacency for boundary outgoing edges (sorted ascending
+    // per vertex so popping from the end matches the original `Vec::pop` order).
+    b_edges.sort_unstable();
+    let mut out_start = vec![0u32; nv];
+    let mut out_end = vec![0u32; nv];
+    let mut out_to = Vec::with_capacity(nb);
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i < nb {
+        let a = b_edges[i].0;
+        let s0 = out_to.len() as u32;
+        while i < nb && b_edges[i].0 == a {
+            out_to.push(b_edges[i].1);
+            i += 1;
+        }
+        out_start[a as usize] = s0;
+        out_end[a as usize] = out_to.len() as u32;
+        starts.push(a);
+    }
     let mut loops = Vec::new();
     let mut used = 0;
     for s in starts {
-        while let Some(first) = out_of.get_mut(&s).and_then(|v| v.pop()) {
+        while out_end[s as usize] > out_start[s as usize] {
+            out_end[s as usize] -= 1;
+            let first = out_to[out_end[s as usize] as usize];
             used += 1;
             let mut lp = vec![s];
             let mut cur = first;
             let mut ok = true;
             while cur != s {
                 lp.push(cur);
-                match out_of.get_mut(&cur).and_then(|v| v.pop()) {
-                    Some(n) => {
-                        used += 1;
-                        cur = n;
-                    }
-                    None => {
-                        ok = false;
-                        break;
-                    }
+                if out_end[cur as usize] > out_start[cur as usize] {
+                    out_end[cur as usize] -= 1;
+                    let n = out_to[out_end[cur as usize] as usize];
+                    used += 1;
+                    cur = n;
+                } else {
+                    ok = false;
+                    break;
                 }
                 if used > nb {
                     ok = false;
@@ -422,60 +1002,93 @@ fn abf(nv: usize, tris: &[[u32; 3]], angles3d: &[[f64; 3]], interior: &[bool]) -
         }
     }
     let w: Vec<[f64; 3]> = beta.iter().map(|b| b.map(|x| 1.0 / (x * x))).collect();
+    // Precompute per-triangle inverse weights and constant 3x3 symmetric P = diag(d) - d d^T / D.
+    let mut inv_w = Vec::with_capacity(nt);
+    let mut inv_dd = Vec::with_capacity(nt);
+    let mut p_tri = Vec::with_capacity(nt);
+    for wt in &w {
+        let d = [1.0 / wt[0], 1.0 / wt[1], 1.0 / wt[2]];
+        let idd = 1.0 / (d[0] + d[1] + d[2]);
+        inv_w.push(d);
+        inv_dd.push(idd);
+        p_tri.push([
+            [d[0] - d[0] * d[0] * idd, -d[0] * d[1] * idd, -d[0] * d[2] * idd],
+            [-d[1] * d[0] * idd, d[1] - d[1] * d[1] * idd, -d[1] * d[2] * idd],
+            [-d[2] * d[0] * idd, -d[2] * d[1] * idd, d[2] - d[2] * d[2] * idd],
+        ]);
+    }
+
     let mut alpha = beta.clone();
     let mut l_tri = vec![0.0; nt];
     let mut l2 = vec![0.0; 2 * ni];
+
+    // Hoisted per-iteration scratch buffers.
+    let mut cot = vec![[0.0f64; 3]; nt];
+    let mut pnext = vec![1.0f64; nv];
+    let mut pprev = vec![1.0f64; nv];
+    let mut wsum = vec![0.0f64; nv];
+    let mut ba = vec![[0.0f64; 3]; nt];
+    let mut b1 = vec![0.0f64; nt];
+    let mut q = vec![[0.0f64; 3]; nt];
+    let mut rhs = vec![0.0f64; 2 * ni];
+    let mut dl2 = vec![0.0f64; 2 * ni];
+    let mut trip: Vec<(u32, u32, f64)> = Vec::with_capacity(nt * 36 + 2 * ni);
+    let mut csr_sc = CsrScratch::default();
+    let mut cg_sc = CgScratch::default();
+
     for _iter in 0..20 {
-        let sines: Vec<[f64; 3]> = alpha.iter().map(|a| a.map(f64::sin)).collect();
-        let cosines: Vec<[f64; 3]> = alpha.iter().map(|a| a.map(f64::cos)).collect();
-        // Wheel sine products: next (angle after v) and prev (angle before v).
-        let mut pnext = vec![1.0f64; nv];
-        let mut pprev = vec![1.0f64; nv];
-        let mut wsum = vec![0.0f64; nv];
+        pnext.fill(1.0);
+        pprev.fill(1.0);
+        wsum.fill(0.0);
         for (t, tri) in tris.iter().enumerate() {
+            let (s0, c0) = alpha[t][0].sin_cos();
+            let (s1, c1) = alpha[t][1].sin_cos();
+            let (s2, c2) = alpha[t][2].sin_cos();
+            let st = [s0, s1, s2];
+            cot[t] = [
+                if s0.abs() > 1e-12 { c0 / s0 } else { 0.0 },
+                if s1.abs() > 1e-12 { c1 / s1 } else { 0.0 },
+                if s2.abs() > 1e-12 { c2 / s2 } else { 0.0 },
+            ];
             for k in 0..3 {
                 let v = tri[k] as usize;
                 if interior[v] {
-                    pnext[v] *= sines[t][(k + 1) % 3];
-                    pprev[v] *= sines[t][(k + 2) % 3];
+                    pnext[v] *= st[(k + 1) % 3];
+                    pprev[v] *= st[(k + 2) % 3];
                     wsum[v] += alpha[t][k];
                 }
             }
         }
-        // J2 entries of each angle: (row, coefficient).
-        let j2 = |t: usize, k: usize, out: &mut Vec<(u32, f64)>| {
-            out.clear();
+        // Stack-allocated J2 entries of angle (t, k): at most 3 entries.
+        let j2 = |t: usize, k: usize| -> ([(u32, f64); 3], usize) {
+            let mut out = [(0u32, 0.0f64); 3];
+            let mut len = 0usize;
             let tri = tris[t];
             let v = tri[k] as usize;
             if interior[v] {
-                out.push((row[v], 1.0));
+                out[len] = (row[v], 1.0);
+                len += 1;
             }
-            // As the "next" angle of the vertex before it in the triangle.
+            let ct = cot[t][k];
             let vp = tri[(k + 2) % 3] as usize;
             if interior[vp] {
-                let s = sines[t][k];
-                let d = if s.abs() > 1e-12 { pnext[vp] * cosines[t][k] / s } else { 0.0 };
-                out.push((ni as u32 + row[vp], d));
+                out[len] = (ni as u32 + row[vp], pnext[vp] * ct);
+                len += 1;
             }
-            // As the "prev" angle of the vertex after it.
             let vn = tri[(k + 1) % 3] as usize;
             if interior[vn] {
-                let s = sines[t][k];
-                let d = if s.abs() > 1e-12 { -pprev[vn] * cosines[t][k] / s } else { 0.0 };
-                out.push((ni as u32 + row[vn], d));
+                out[len] = (ni as u32 + row[vn], -pprev[vn] * ct);
+                len += 1;
             }
+            (out, len)
         };
-        // Residuals.
-        let mut ba = vec![[0.0f64; 3]; nt];
-        let mut b1 = vec![0.0f64; nt];
-        let mut b2 = vec![0.0f64; 2 * ni];
+        // Residuals and initial RHS = -b2.
         let mut norm = 0.0;
-        let mut ent = Vec::with_capacity(3);
         for t in 0..nt {
             for k in 0..3 {
                 let mut g = w[t][k] * (alpha[t][k] - beta[t][k]) + l_tri[t];
-                j2(t, k, &mut ent);
-                for &(r, c) in &ent {
+                let (ent, elen) = j2(t, k);
+                for &(r, c) in &ent[..elen] {
                     g += c * l2[r as usize];
                 }
                 ba[t][k] = -g;
@@ -490,8 +1103,9 @@ fn abf(nv: usize, tris: &[[u32; 3]], angles3d: &[[f64; 3]], interior: &[bool]) -
                 let r = row[v] as usize;
                 let cp = wsum[v] - 2.0 * PI;
                 let cl = pnext[v] - pprev[v];
-                b2[r] = -cp;
-                b2[ni + r] = -cl;
+                // rhs starts as -b2 = (cp, cl)
+                rhs[r] = cp;
+                rhs[ni + r] = cl;
                 norm += cp * cp + cl * cl;
             }
         }
@@ -501,66 +1115,64 @@ fn abf(nv: usize, tris: &[[u32; 3]], angles3d: &[[f64; 3]], interior: &[bool]) -
         if norm < 1e-14 {
             break;
         }
-        // Per triangle: d = 1/w, P = diag(d) - d d^T / D, q = P ba + d b1 / D.
-        let mut q = vec![[0.0f64; 3]; nt];
-        let mut trip: Vec<(u32, u32, f64)> = Vec::new();
-        let mut rhs = vec![0.0f64; 2 * ni];
-        let mut ents: [Vec<(u32, f64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        trip.clear();
         for t in 0..nt {
-            let d = [1.0 / w[t][0], 1.0 / w[t][1], 1.0 / w[t][2]];
-            let dd = d[0] + d[1] + d[2];
-            let p = |i: usize, j: usize| if i == j { d[i] - d[i] * d[i] / dd } else { -d[i] * d[j] / dd };
+            let d = inv_w[t];
+            let idd = inv_dd[t];
+            let pm = p_tri[t];
+            let bat = ba[t];
+            let b1_idd = b1[t] * idd;
             for i in 0..3 {
-                let mut s = 0.0;
-                for j in 0..3 {
-                    s += p(i, j) * ba[t][j];
-                }
-                q[t][i] = s + d[i] * b1[t] / dd;
+                q[t][i] = pm[i][0] * bat[0] + pm[i][1] * bat[1] + pm[i][2] * bat[2] + d[i] * b1_idd;
             }
-            for (k, e) in ents.iter_mut().enumerate() {
-                j2(t, k, e);
-            }
+            let e0 = j2(t, 0);
+            let e1 = j2(t, 1);
+            let e2 = j2(t, 2);
+            let ents = [e0, e1, e2];
             for i in 0..3 {
-                for &(r, c) in &ents[i] {
-                    rhs[r as usize] += c * q[t][i];
+                let (ei, li) = ents[i];
+                let qi = q[t][i];
+                for &(r, c) in &ei[..li] {
+                    rhs[r as usize] += c * qi;
                     for j in 0..3 {
-                        let pij = p(i, j);
-                        for &(r2, c2) in &ents[j] {
-                            trip.push((r, r2, c * pij * c2));
+                        let cp = c * pm[i][j];
+                        let (ej, lj) = ents[j];
+                        for &(r2, c2) in &ej[..lj] {
+                            trip.push((r, r2, cp * c2));
                         }
                     }
                 }
             }
         }
         for r in 0..2 * ni {
-            rhs[r] -= b2[r];
             trip.push((r as u32, r as u32, 1e-12));
         }
-        let mat = Csr::from_triplets(2 * ni, trip);
-        let mut dl2 = vec![0.0f64; 2 * ni];
-        if !cg(&mat, &rhs, &mut dl2, 1e-10, 2000 + 4 * ni) {
+        let mat = Csr::from_triplets_with_scratch(2 * ni, &trip, &mut csr_sc);
+        dl2.fill(0.0);
+        if !cg(&mat, &rhs, &mut dl2, 1e-10, 2000 + 4 * ni, &mut cg_sc) {
             return None;
         }
         // Back substitution.
         for t in 0..nt {
-            let d = [1.0 / w[t][0], 1.0 / w[t][1], 1.0 / w[t][2]];
-            let dd = d[0] + d[1] + d[2];
-            let p = |i: usize, j: usize| if i == j { d[i] - d[i] * d[i] / dd } else { -d[i] * d[j] / dd };
+            let d = inv_w[t];
+            let idd = inv_dd[t];
+            let pm = p_tri[t];
             let mut jt = [0.0f64; 3];
-            for (k, e) in ents.iter_mut().enumerate() {
-                j2(t, k, e);
-                jt[k] = e.iter().map(|&(r, c)| c * dl2[r as usize]).sum();
-            }
-            let mut dl1 = -b1[t];
-            for i in 0..3 {
-                dl1 += d[i] * (ba[t][i] - jt[i]);
-            }
-            l_tri[t] += dl1 / dd;
-            for i in 0..3 {
+            for k in 0..3 {
+                let (ek, lk) = j2(t, k);
                 let mut s = 0.0;
-                for j in 0..3 {
-                    s += p(i, j) * jt[j];
+                for &(r, c) in &ek[..lk] {
+                    s += c * dl2[r as usize];
                 }
+                jt[k] = s;
+            }
+            let dl1 = -b1[t]
+                + d[0] * (ba[t][0] - jt[0])
+                + d[1] * (ba[t][1] - jt[1])
+                + d[2] * (ba[t][2] - jt[2]);
+            l_tri[t] += dl1 * idd;
+            for i in 0..3 {
+                let s = pm[i][0] * jt[0] + pm[i][1] * jt[1] + pm[i][2] * jt[2];
                 alpha[t][i] = (alpha[t][i] + q[t][i] - s).clamp(amin, amax);
             }
         }
@@ -578,16 +1190,16 @@ fn abf(nv: usize, tris: &[[u32; 3]], angles3d: &[[f64; 3]], interior: &[bool]) -
 /// vertices are fixed; the rest solve the normal equations by CG.
 fn lscm(nv: usize, tris: &[[u32; 3]], angles: &[[f64; 3]], pinned: &[Option<P2>], init: &[P2]) -> Option<Vec<P2>> {
     let mut var = vec![u32::MAX; nv];
-    let mut n = 0u32;
+    let mut nfree = 0u32;
     for v in 0..nv {
         if pinned[v].is_none() {
-            var[v] = n;
-            n += 2;
+            var[v] = nfree;
+            nfree += 1;
         }
     }
-    let n = n as usize;
-    let mut trip: Vec<(u32, u32, f64)> = Vec::with_capacity(tris.len() * 72);
-    let mut rhs = vec![0.0f64; n];
+    let nfree = nfree as usize;
+    let mut trip: Vec<(u32, u32, f64, f64)> = Vec::with_capacity(tris.len() * 9);
+    let mut rhs = vec![[0.0f64; 2]; nfree];
     for (t, tri) in tris.iter().enumerate() {
         let mut v = *tri;
         let mut a = angles[t];
@@ -604,41 +1216,45 @@ fn lscm(nv: usize, tris: &[[u32; 3]], angles: &[[f64; 3]], pinned: &[Option<P2>]
         }
         let ratio = if s[2] == 0.0 { 1.0 } else { s[1] / s[2] };
         let (cosine, sine) = (a[0].cos() * ratio, s[0] * ratio);
-        // Coefficients on (x1, y1, x2, y2, x3, y3).
-        let rows = [[cosine - 1.0, -sine, -cosine, sine, 1.0, 0.0], [sine, cosine - 1.0, -sine, -cosine, 0.0, 1.0]];
-        for r in rows {
-            let mut free: Vec<(u32, f64)> = Vec::with_capacity(6);
-            let mut b = 0.0;
-            for (k, &c) in r.iter().enumerate() {
-                if c == 0.0 {
-                    continue;
+        // Complex coefficients z_k = (c_k, s_k) for vertices 0, 1, 2:
+        // row0: c_k * x_k - s_k * y_k,  row1: s_k * x_k + c_k * y_k.
+        let z = [(cosine - 1.0, sine), (-cosine, -sine), (1.0, 0.0)];
+        let mut free = [(0u32, 0.0f64, 0.0f64); 3];
+        let mut nf = 0usize;
+        let (mut b0, mut b1) = (0.0, 0.0);
+        for k in 0..3 {
+            let (ck, sk) = z[k];
+            let vi = v[k] as usize;
+            match pinned[vi] {
+                Some(p) => {
+                    b0 -= ck * p[0] - sk * p[1];
+                    b1 -= sk * p[0] + ck * p[1];
                 }
-                let vi = v[k / 2] as usize;
-                match pinned[vi] {
-                    Some(p) => b -= c * p[k % 2],
-                    None => free.push((var[vi] + (k % 2) as u32, c)),
-                }
-            }
-            for &(i, ci) in &free {
-                rhs[i as usize] += ci * b;
-                for &(j, cj) in &free {
-                    trip.push((i, j, ci * cj));
+                None => {
+                    free[nf] = (var[vi], ck, sk);
+                    nf += 1;
                 }
             }
         }
+        for &(i, ci, si) in &free[..nf] {
+            rhs[i as usize][0] += ci * b0 + si * b1;
+            rhs[i as usize][1] += -si * b0 + ci * b1;
+            for &(j, cj, sj) in &free[..nf] {
+                trip.push((i, j, ci * cj + si * sj, ci * sj - si * cj));
+            }
+        }
     }
-    let mat = Csr::from_triplets(n, trip);
-    let mut x = vec![0.0f64; n];
+    let mat = ComplexCsr::from_triplets(nfree, &trip);
+    let mut x = vec![[0.0f64; 2]; nfree];
     for v in 0..nv {
         if var[v] != u32::MAX {
-            x[var[v] as usize] = init[v][0];
-            x[var[v] as usize + 1] = init[v][1];
+            x[var[v] as usize] = init[v];
         }
     }
-    if !cg(&mat, &rhs, &mut x, 1e-11, 20000 + 10 * n) {
+    if !cg_complex(&mat, &rhs, &mut x, 1e-11, 20000 + 20 * nfree) {
         return None;
     }
-    Some((0..nv).map(|v| pinned[v].unwrap_or_else(|| [x[var[v] as usize], x[var[v] as usize + 1]])).collect())
+    Some((0..nv).map(|v| pinned[v].unwrap_or_else(|| x[var[v] as usize])).collect())
 }
 
 /// Blender's `p_chart_extrema_verts` + `p_chart_pin_positions`: pin the
@@ -721,10 +1337,11 @@ fn solve_chart(pos: &[P3], tris: &[[u32; 3]], pins: &[(u32, P2)], method: Unwrap
     if tris.is_empty() {
         return None;
     }
-    let (loops, _) = boundaries(nv0, tris);
+    let (loops, on_b0) = boundaries(nv0, tris);
     if loops.is_empty() {
         return None;
     }
+    let orig_nt = tris.len();
     let mut pos = pos.to_vec();
     let mut tris = tris.to_vec();
     if fill_holes && loops.len() > 1 {
@@ -751,7 +1368,7 @@ fn solve_chart(pos: &[P3], tris: &[[u32; 3]], pins: &[(u32, P2)], method: Unwrap
     let angles3d: Vec<[f64; 3]> = tris.iter().map(|t| tri_angles(pos[t[0] as usize], pos[t[1] as usize], pos[t[2] as usize])).collect();
     let angles = match method {
         UnwrapMethod::AngleBased => {
-            let (_, on_b) = boundaries(nv, &tris);
+            let on_b = if nv == nv0 && tris.len() == orig_nt { on_b0 } else { boundaries(nv, &tris).1 };
             let interior: Vec<bool> = on_b.iter().map(|b| !b).collect();
             abf(nv, &tris, &angles3d, &interior).unwrap_or(angles3d)
         }
@@ -831,10 +1448,13 @@ pub fn unwrap(m: &mut Mesh, faces: &[u32], opts: &UnwrapOptions) -> UnwrapReport
     for ch in &charts {
         let pos: Vec<P3> = ch.verts.iter().map(|&v| p3(m.positions[v as usize])).collect();
         let mut pins: Vec<(u32, P2)> = Vec::new();
-        let mut seen = HashSet::new();
-        for &(f, c, l) in &ch.corners {
-            if m.uv_pins.contains(&(f, c)) && seen.insert(l) {
-                pins.push((l, uv2(m.faces[f as usize].uvs[c as usize])));
+        if !m.uv_pins.is_empty() {
+            let mut seen = vec![false; ch.verts.len()];
+            for &(f, c, l) in &ch.corners {
+                if !seen[l as usize] && m.uv_pins.contains(&(f, c)) {
+                    seen[l as usize] = true;
+                    pins.push((l, uv2(m.faces[f as usize].uvs[c as usize])));
+                }
             }
         }
         match solve_chart(&pos, &ch.tris, &pins, opts.method, opts.fill_holes) {
@@ -861,44 +1481,94 @@ pub fn unwrap(m: &mut Mesh, faces: &[u32], opts: &UnwrapOptions) -> UnwrapReport
 /// both faces (Blender's UV island connectivity).
 pub fn uv_islands(m: &Mesh, faces: &[u32]) -> Vec<Vec<u32>> {
     let faces = valid_faces(m, faces);
-    let mut uf = UnionFind::new(m.faces.len());
-    let mut edges: HashMap<(u32, u32), Vec<(u32, usize)>> = HashMap::new();
+    if faces.is_empty() {
+        return Vec::new();
+    }
+    let nv = m.positions.len();
+    let mut uf = UnionFind::new(faces.len());
+    // Bucket-sort face edges by low vertex id (0..nv).
+    let mut counts = vec![0usize; nv + 1];
     for &f in &faces {
         let face = &m.faces[f as usize];
         if face.uvs.len() != face.verts.len() {
             continue;
         }
-        for c in 0..face.len() {
-            edges.entry(edge_key(face.verts[c], face.verts[(c + 1) % face.len()])).or_default().push((f, c));
+        let flen = face.verts.len();
+        for c in 0..flen {
+            let (a, b) = (face.verts[c], face.verts[(c + 1) % flen]);
+            counts[a.min(b) as usize + 1] += 1;
+        }
+    }
+    for i in 0..nv {
+        counts[i + 1] += counts[i];
+    }
+    let mut cursor = counts[..nv].to_vec();
+    let mut bucket = vec![(0u32, 0u32, 0u32); counts[nv]]; // (v_hi, face_slot, corner)
+    for (slot, &f) in faces.iter().enumerate() {
+        let face = &m.faces[f as usize];
+        if face.uvs.len() != face.verts.len() {
+            continue;
+        }
+        let flen = face.verts.len();
+        for c in 0..flen {
+            let (a, b) = (face.verts[c], face.verts[(c + 1) % flen]);
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            let pos = cursor[lo as usize];
+            cursor[lo as usize] = pos + 1;
+            bucket[pos] = (hi, slot as u32, c as u32);
         }
     }
     let close = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-5 && (a.y - b.y).abs() < 1e-5;
-    for list in edges.values() {
-        for i in 0..list.len() {
-            for j in i + 1..list.len() {
-                let ((f, c), (g, _)) = (list[i], list[j]);
-                let (ff, gg) = (&m.faces[f as usize], &m.faces[g as usize]);
-                let uv_at = |face: &crate::Face, v: u32| face.verts.iter().position(|&x| x == v).map(|k| face.uvs[k]);
-                let (a, b) = (ff.verts[c], ff.verts[(c + 1) % ff.len()]);
-                let ok = match (uv_at(gg, a), uv_at(gg, b)) {
-                    (Some(ga), Some(gb)) => close(ff.uvs[c], ga) && close(ff.uvs[(c + 1) % ff.len()], gb),
-                    _ => false,
-                };
-                if ok {
-                    uf.union(f, g);
+    for lo in 0..nv {
+        let s0 = counts[lo];
+        let s1 = counts[lo + 1];
+        if s1 - s0 < 2 {
+            continue;
+        }
+        let slice = &mut bucket[s0..s1];
+        if slice.len() > 2 {
+            slice.sort_unstable_by_key(|e| e.0);
+        }
+        let mut i = 0;
+        while i < slice.len() {
+            let hi = slice[i].0;
+            let mut j = i + 1;
+            while j < slice.len() && slice[j].0 == hi {
+                j += 1;
+            }
+            for p in i..j {
+                let (sf, c) = (slice[p].1 as usize, slice[p].2 as usize);
+                let ff = &m.faces[faces[sf] as usize];
+                let flen = ff.verts.len();
+                let (a, b) = (ff.verts[c], ff.verts[(c + 1) % flen]);
+                let (ua, ub) = (ff.uvs[c], ff.uvs[(c + 1) % flen]);
+                for q in p + 1..j {
+                    let sg = slice[q].1 as usize;
+                    let gg = &m.faces[faces[sg] as usize];
+                    let uv_at = |v: u32| gg.verts.iter().position(|&x| x == v).map(|k| gg.uvs[k]);
+                    if let (Some(ga), Some(gb)) = (uv_at(a), uv_at(b)) {
+                        if close(ua, ga) && close(ub, gb) {
+                            uf.union(sf as u32, sg as u32);
+                        }
+                    }
                 }
             }
+            i = j;
         }
     }
     let mut groups: Vec<Vec<u32>> = Vec::new();
-    let mut gid: HashMap<u32, usize> = HashMap::new();
-    for &f in &faces {
-        let r = uf.find(f);
-        let i = *gid.entry(r).or_insert_with(|| {
+    let mut gid = vec![u32::MAX; faces.len()];
+    for (slot, &f) in faces.iter().enumerate() {
+        let r = uf.find(slot as u32) as usize;
+        let gi = if gid[r] != u32::MAX {
+            gid[r] as usize
+        } else {
+            let idx = groups.len();
+            gid[r] = idx as u32;
             groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[i].push(f);
+            idx
+        };
+        groups[gi].push(f);
     }
     groups
 }
@@ -959,24 +1629,28 @@ pub fn average_islands_scale(m: &mut Mesh, faces: &[u32]) {
 // ---------------------------------------------------------------- packing
 
 fn convex_hull(mut pts: Vec<P2>) -> Vec<P2> {
-    pts.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    pts.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
     pts.dedup();
     if pts.len() < 3 {
         return pts;
     }
     let cross = |o: P2, a: P2, b: P2| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
     let mut h: Vec<P2> = Vec::with_capacity(pts.len() * 2);
-    for pass in 0..2 {
-        let start = h.len();
-        let it: Box<dyn Iterator<Item = &P2>> = if pass == 0 { Box::new(pts.iter()) } else { Box::new(pts.iter().rev()) };
-        for &p in it {
-            while h.len() >= start + 2 && cross(h[h.len() - 2], h[h.len() - 1], p) <= 0.0 {
-                h.pop();
-            }
-            h.push(p);
+    for &p in &pts {
+        while h.len() >= 2 && cross(h[h.len() - 2], h[h.len() - 1], p) <= 0.0 {
+            h.pop();
         }
-        h.pop();
+        h.push(p);
     }
+    h.pop();
+    let start = h.len();
+    for &p in pts.iter().rev() {
+        while h.len() >= start + 2 && cross(h[h.len() - 2], h[h.len() - 1], p) <= 0.0 {
+            h.pop();
+        }
+        h.push(p);
+    }
+    h.pop();
     h
 }
 
@@ -1015,32 +1689,65 @@ fn min_area_angle(hull: &[P2]) -> f64 {
     }
 }
 
-/// Skyline bottom-left placement of rectangles into a strip `width` wide.
-/// Returns positions and the height used.
-fn skyline(sizes: &[(f64, f64)], order: &[usize], width: f64) -> (Vec<(f64, f64)>, f64, f64) {
-    let mut sky: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, width)]; // x, y, w
-    let mut pos = vec![(0.0, 0.0); sizes.len()];
+/// Skyline bottom-left placement of rectangles into a strip `width` wide,
+/// reusing caller-supplied scratch buffers.
+fn skyline_into(
+    sizes: &[(f64, f64)],
+    order: &[usize],
+    width: f64,
+    pos: &mut [(f64, f64)],
+    sky: &mut Vec<(f64, f64, f64)>,
+    next: &mut Vec<(f64, f64, f64)>,
+) -> (f64, f64) {
+    sky.clear();
+    sky.push((0.0, 0.0, width)); // x, y, w
+    let w_lim = width + 1e-9 * width.max(1.0);
     let (mut top, mut right) = (0.0f64, 0.0f64);
     for &i in order {
         let (w, h) = sizes[i];
-        let mut best: Option<(f64, f64, usize)> = None; // y, x, seg
-        for s in 0..sky.len() {
+        let mut best: Option<(f64, f64)> = None; // (y, x)
+        let slen = sky.len();
+        for s in 0..slen {
             let x = sky[s].0;
-            if x + w > width + 1e-9 * width.max(1.0) {
+            if x + w > w_lim {
                 break;
             }
-            let mut y = 0.0f64;
-            let mut k = s;
-            while k < sky.len() && sky[k].0 < x + w - 1e-12 {
-                y = y.max(sky[k].1);
-                k += 1;
+            if let Some((by, _)) = best {
+                if sky[s].1 + h >= by + h - 1e-12 {
+                    continue;
+                }
             }
-            if best.is_none_or(|b| y + h < b.0 + h - 1e-12 || ((y - b.0).abs() <= 1e-12 && x < b.1)) {
-                best = Some((y, x, s));
+            let x_end = x + w - 1e-12;
+            let mut y = sky[s].1;
+            let mut k = s + 1;
+            let mut pruned = false;
+            if let Some((by, _)) = best {
+                // Segments have strictly increasing x, so later s can only win
+                // with strictly smaller y (by at least 1e-12).
+                let y_cut = by - 1e-12;
+                while k < slen && sky[k].0 < x_end {
+                    let sy = sky[k].1;
+                    if sy > y {
+                        y = sy;
+                        if y + h >= y_cut + h {
+                            pruned = true;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+            } else {
+                while k < slen && sky[k].0 < x_end {
+                    y = y.max(sky[k].1);
+                    k += 1;
+                }
+            }
+            if !pruned && best.is_none_or(|b| y + h < b.0 + h - 1e-12 || ((y - b.0).abs() <= 1e-12 && x < b.1)) {
+                best = Some((y, x));
             }
         }
         let (y, x) = match best {
-            Some((y, x, _)) => (y, x),
+            Some((y, x)) => (y, x),
             None => (sky.iter().map(|s| s.1).fold(0.0, f64::max), 0.0),
         };
         pos[i] = (x, y);
@@ -1048,9 +1755,9 @@ fn skyline(sizes: &[(f64, f64)], order: &[usize], width: f64) -> (Vec<(f64, f64)
         right = right.max(x + w);
         // Raise the skyline over [x, x + w).
         let (x0, x1) = (x, x + w);
-        let mut next: Vec<(f64, f64, f64)> = Vec::with_capacity(sky.len() + 2);
+        next.clear();
         let mut placed = false;
-        for &(sx, sy, sw) in &sky {
+        for &(sx, sy, sw) in sky.iter() {
             let se = sx + sw;
             if se <= x0 + 1e-12 || sx >= x1 - 1e-12 {
                 if sx >= x1 - 1e-12 && !placed {
@@ -1076,7 +1783,7 @@ fn skyline(sizes: &[(f64, f64)], order: &[usize], width: f64) -> (Vec<(f64, f64)
         }
         // Merge neighbours at the same height.
         sky.clear();
-        for s in next {
+        for &s in next.iter() {
             if let Some(l) = sky.last_mut() {
                 if (l.1 - s.1).abs() < 1e-12 {
                     l.2 = s.0 + s.2 - l.0;
@@ -1088,12 +1795,11 @@ fn skyline(sizes: &[(f64, f64)], order: &[usize], width: f64) -> (Vec<(f64, f64)
             }
         }
     }
-    (pos, right, top)
+    (right, top)
 }
 
-/// Simple shelf packing for many rectangles.
-fn shelves(sizes: &[(f64, f64)], order: &[usize], width: f64) -> (Vec<(f64, f64)>, f64, f64) {
-    let mut pos = vec![(0.0, 0.0); sizes.len()];
+/// Simple shelf packing for many rectangles, writing into `pos`.
+fn shelves_into(sizes: &[(f64, f64)], order: &[usize], width: f64, pos: &mut [(f64, f64)]) -> (f64, f64) {
     let (mut x, mut y, mut shelf_h, mut right) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for &i in order {
         let (w, h) = sizes[i];
@@ -1107,37 +1813,56 @@ fn shelves(sizes: &[(f64, f64)], order: &[usize], width: f64) -> (Vec<(f64, f64)
         right = right.max(x);
         shelf_h = shelf_h.max(h);
     }
-    (pos, right, y + shelf_h)
+    (right, y + shelf_h)
 }
 
-/// Pack rectangles into the smallest square found; returns positions and side.
-fn pack_rects(sizes: &[(f64, f64)]) -> (Vec<(f64, f64)>, f64) {
+/// Reusable scratch buffers for `pack_rects_with_order`.
+#[derive(Default)]
+struct PackScratch {
+    cur_pos: Vec<(f64, f64)>,
+    sky: Vec<(f64, f64, f64)>,
+    next: Vec<(f64, f64, f64)>,
+}
+
+/// Pack rectangles into the smallest square found using a pre-sorted `order`.
+fn pack_rects_with_order(sizes: &[(f64, f64)], order: &[usize], best_pos: &mut Vec<(f64, f64)>, sc: &mut PackScratch) -> f64 {
     if sizes.is_empty() {
-        return (Vec::new(), 1.0);
+        best_pos.clear();
+        return 1.0;
     }
-    let mut order: Vec<usize> = (0..sizes.len()).collect();
-    order.sort_by(|&a, &b| sizes[b].1.total_cmp(&sizes[a].1).then(sizes[b].0.total_cmp(&sizes[a].0)));
-    let area: f64 = sizes.iter().map(|s| s.0 * s.1).sum();
-    let maxw = sizes.iter().map(|s| s.0).fold(0.0, f64::max);
-    let sumw: f64 = sizes.iter().map(|s| s.0).sum();
+    let mut area = 0.0f64;
+    let mut maxw = 0.0f64;
+    let mut sumw = 0.0f64;
+    for &(w, h) in sizes {
+        area += w * h;
+        maxw = maxw.max(w);
+        sumw += w;
+    }
     let lo = area.sqrt().max(maxw).max(1e-12);
     let hi = sumw.max(lo);
     let many = sizes.len() > 1500;
-    let mut best: Option<(f64, Vec<(f64, f64)>)> = None;
     let steps = if many { 12 } else { 32 };
+    let mut best_side = f64::INFINITY;
+    best_pos.resize(sizes.len(), (0.0, 0.0));
+    sc.cur_pos.resize(sizes.len(), (0.0, 0.0));
+    let ratio = hi / lo;
     for k in 0..=steps {
-        let w = lo * (hi / lo).powf(k as f64 / steps as f64 * 0.35).min(hi / lo);
-        let (pos, right, top) = if many { shelves(sizes, &order, w) } else { skyline(sizes, &order, w) };
+        let w = lo * ratio.powf(k as f64 / steps as f64 * 0.35).min(ratio);
+        let (right, top) = if many {
+            shelves_into(sizes, order, w, &mut sc.cur_pos)
+        } else {
+            skyline_into(sizes, order, w, &mut sc.cur_pos, &mut sc.sky, &mut sc.next)
+        };
         let side = right.max(top);
-        if best.as_ref().is_none_or(|b| side < b.0) {
-            best = Some((side, pos));
+        if side < best_side {
+            best_side = side;
+            std::mem::swap(best_pos, &mut sc.cur_pos);
         }
         if w >= hi {
             break;
         }
     }
-    let (side, pos) = best.expect("one packing");
-    (pos, side.max(1e-12))
+    best_side.max(1e-12)
 }
 
 /// Pack the given face islands into 0..1. `margin` is the gap between
@@ -1150,12 +1875,23 @@ fn pack_island_list(m: &mut Mesh, islands: &[Vec<u32>], margin: f64, rotate: boo
     // Orient each island and find its box.
     let mut boxes = Vec::with_capacity(islands.len());
     for isl in islands {
-        let pts: Vec<P2> = isl.iter().flat_map(|&f| m.faces[f as usize].uvs.iter().map(|&u| uv2(u))).collect();
-        let ang = if rotate { min_area_angle(&convex_hull(pts.clone())) } else { 0.0 };
+        let mut pts: Vec<P2> = Vec::with_capacity(isl.len() * 4);
+        for &f in isl {
+            for &u in &m.faces[f as usize].uvs {
+                pts.push(uv2(u));
+            }
+        }
+        let (ang, hull_or_pts) = if rotate {
+            let hull = convex_hull(pts);
+            let ang = min_area_angle(&hull);
+            (ang, hull)
+        } else {
+            (0.0, pts)
+        };
         let (s, c) = ang.sin_cos();
         let mut mn = [f64::INFINITY; 2];
         let mut mx = [f64::NEG_INFINITY; 2];
-        for p in &pts {
+        for p in &hull_or_pts {
             let q = [p[0] * c - p[1] * s, p[0] * s + p[1] * c];
             mn = [mn[0].min(q[0]), mn[1].min(q[1])];
             mx = [mx[0].max(q[0]), mx[1].max(q[1])];
@@ -1167,15 +1903,25 @@ fn pack_island_list(m: &mut Mesh, islands: &[Vec<u32>], margin: f64, rotate: boo
         boxes.push((ang, mn, [mx[0] - mn[0], mx[1] - mn[1]]));
     }
     let tiny = boxes.iter().map(|b| b.2[0].max(b.2[1])).fold(0.0, f64::max) * 1e-6 + 1e-12;
-    let sized = |p: f64| boxes.iter().map(|b| (b.2[0].max(tiny) + 2.0 * p, b.2[1].max(tiny) + 2.0 * p)).collect::<Vec<_>>();
+    let mut sized_buf = Vec::with_capacity(boxes.len());
+    let fill_sized = |p: f64, buf: &mut Vec<(f64, f64)>| {
+        buf.clear();
+        buf.extend(boxes.iter().map(|b| (b.2[0].max(tiny) + 2.0 * p, b.2[1].max(tiny) + 2.0 * p)));
+    };
     let mut p = pad;
-    let (mut pos, mut side) = pack_rects(&sized(p));
+    fill_sized(p, &mut sized_buf);
+    // Adding constant padding `2 * p` to all widths and heights preserves the
+    // descending (height, width) sort order across all margin iterations.
+    let mut order: Vec<usize> = (0..sized_buf.len()).collect();
+    order.sort_unstable_by(|&a, &b| sized_buf[b].1.total_cmp(&sized_buf[a].1).then(sized_buf[b].0.total_cmp(&sized_buf[a].0)));
+    let mut pos = Vec::with_capacity(boxes.len());
+    let mut sc = PackScratch::default();
+    let mut side = pack_rects_with_order(&sized_buf, &order, &mut pos, &mut sc);
     if margin > 0.0 {
         for _ in 0..4 {
             p = pad + margin * side * 0.5;
-            let r = pack_rects(&sized(p));
-            pos = r.0;
-            side = r.1;
+            fill_sized(p, &mut sized_buf);
+            side = pack_rects_with_order(&sized_buf, &order, &mut pos, &mut sc);
         }
     }
     let inv = 1.0 / side;
@@ -1477,8 +2223,7 @@ pub fn smart_project(m: &mut Mesh, faces: &[u32], angle_limit: f32, island_margi
             }
         }
         // Islands: faces of this direction connected through edges.
-        let charts = build_charts(m, fs, false);
-        islands.extend(charts.into_iter().map(|c| c.faces));
+        islands.extend(connected_face_groups(m, fs, false));
     }
     pack_island_list(m, &islands, island_margin as f64, true, 0.0);
 }
