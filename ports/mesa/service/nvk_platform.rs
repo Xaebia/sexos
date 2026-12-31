@@ -199,15 +199,13 @@ pub unsafe extern "C" fn sexos_nvk_window_open(
     false
 }
 
-static mut LAST_PRESENT_MS: u64 = 0;
-
 /// # Safety
 /// `bgra` points to at least `w * h` readable `u32` pixels in `0xAARRGGBB`
 /// (`VK_FORMAT_B8G8R8A8_UNORM` little-endian) order.
 ///
 /// Uses mailbox cadence (`VK_PRESENT_MODE_MAILBOX_KHR` semantics): the GPU
 /// renders unthrottled (360+ FPS) while `sexdisplay` receives the freshest
-/// completed frame at panel cadence (~60 Hz, every 16 ms), eliminating the
+/// completed frame each time Display has taken the previous one, eliminating the
 /// synchronous compositor IPC stall between frames.
 #[no_mangle]
 pub unsafe extern "C" fn sexos_nvk_window_present_bgra(
@@ -220,12 +218,12 @@ pub unsafe extern "C" fn sexos_nvk_window_present_bgra(
     }
     let slot = &mut *core::ptr::addr_of_mut!(WINDOW);
     let Some(win) = slot.as_mut() else { return false };
-    let now = sex_pdx::get_ticks();
-    let last = *core::ptr::addr_of!(LAST_PRESENT_MS);
-    if last != 0 && now.wrapping_sub(last) < 16 {
+    // Mailbox: skip this frame only while Display has not yet taken the page
+    // shown last (no fixed 16 ms pace, so frames follow the panel, and the one
+    // shown is never older than the last Display took).
+    if !win.ready() {
         return true;
     }
-    *core::ptr::addr_of_mut!(LAST_PRESENT_MS) = now;
     let count = (w as usize).saturating_mul(h as usize);
     let dst = win.pixels();
     let copy_n = count.min(dst.len());
@@ -240,6 +238,69 @@ pub unsafe extern "C" fn sexos_nvk_window_present_bgra(
         }
     }
     true
+}
+
+/// # Safety
+/// Called from the presenting thread only, like the other window calls.
+#[no_mangle]
+pub unsafe extern "C" fn sexos_nvk_window_show_only(w: u32, h: u32) -> bool {
+    let slot = &mut *core::ptr::addr_of_mut!(WINDOW);
+    let Some(win) = slot.as_mut() else { return false };
+    if w == 0 || h == 0 || (w as usize) * (h as usize) > win.room() { return false; }
+    // Display already repaints on the present itself; this only tells it the
+    // window has content. Never wait for it (no fixed pace either).
+    if win.ready() { win.show_pixels(w as usize, h as usize); }
+    while let Some(ev) = win.poll() {
+        match ev {
+            sex_app::Event::Close => return false,
+            sex_app::Event::Key(k) if k.code == 0x1b => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Display's swapchain answers: OK (0), COMPOSED ("SWCC" tag) or an error (bit 63).
+const SWAPCHAIN_COMPOSED: u64 = 0x5357_4343_0000_0001;
+/// How long a present waits for Display's answer before taking the copy path.
+const DISPLAY_ANSWER_MS: u64 = 20;
+
+/// # Safety
+/// `words` points to 3 readable `u64`s and `out_reply` to a writable `u64` (or null).
+#[no_mangle]
+pub unsafe extern "C" fn sexos_nvk_display_call(
+    _user: *mut core::ffi::c_void,
+    opcode: u64,
+    words: *const u64,
+    out_reply: *mut u64,
+) -> bool {
+    if words.is_null() {
+        return false;
+    }
+    let w = core::slice::from_raw_parts(words, 3);
+    if sex_pdx::pdx_call_checked(sex_pdx::SLOT_DISPLAY, opcode, w[0], w[1], w[2]).is_err() {
+        return false;
+    }
+    let until = sex_pdx::get_ticks().saturating_add(DISPLAY_ANSWER_MS);
+    loop {
+        while let Some(m) = sex_pdx::pdx_try_listen_raw(0) {
+            let v = m.arg0;
+            if m.type_id == 1 && m.caller_pd == sex_pdx::display_ready::DISPLAY_PD_ID
+                && (v == 0 || v == SWAPCHAIN_COMPOSED || v >> 63 == 1)
+            {
+                if !out_reply.is_null() {
+                    out_reply.write(v);
+                }
+                return true;
+            }
+            // Keys, resizes and other answers stay for the window's own loop.
+            sex_app::mailbox::put(m);
+        }
+        if sex_pdx::get_ticks() >= until {
+            return false;
+        }
+        sex_pdx::sys_yield();
+    }
 }
 
 /// As `sexos_nvk_window_present_bgra` without its 16 ms pace: 1 shown, 0 Display is still

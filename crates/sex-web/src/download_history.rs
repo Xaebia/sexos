@@ -13,6 +13,8 @@ pub struct Record {
     pub url: String,
     /// Kept in the current window only; never written to the profile.
     pub private: bool,
+    /// Downloaded executable/script marked `"from the internet"` (requires confirmation to run/open).
+    pub from_internet: bool,
 }
 
 fn valid(r: &Record) -> bool {
@@ -42,7 +44,7 @@ pub fn encode(records: &[Record]) -> String {
     let mut out = String::from("v1\n");
     let durable: Vec<_> = records.iter().filter(|r| !r.private && valid(r)).rev().take(MAX_RECORDS).collect();
     for r in durable.into_iter().rev() {
-        out.push_str(&format!("{}\t{}\t{}\n", r.bytes, hex(r.path.as_bytes()), hex(r.url.as_bytes())));
+        out.push_str(&format!("{}\t{}\t{}\t{}\n", r.bytes, hex(r.path.as_bytes()), hex(r.url.as_bytes()), r.from_internet as u8));
     }
     out
 }
@@ -59,8 +61,14 @@ pub fn decode(text: &str) -> Result<Vec<Record>, ()> {
         let bytes = fields.next().ok_or(())?.parse().map_err(|_| ())?;
         let path = unhex(fields.next().ok_or(())?)?;
         let url = unhex(fields.next().ok_or(())?)?;
+        let from_internet = match fields.next() {
+            None => crate::downloads::is_executable_or_script(&path, None),
+            Some("0") => false,
+            Some("1") => true,
+            Some(_) => return Err(()),
+        };
         if fields.next().is_some() { return Err(()); }
-        let r = Record { path, bytes, url, private: false };
+        let r = Record { path, bytes, url, private: false, from_internet };
         if !valid(&r) { return Err(()); }
         records.push(r);
     }
@@ -74,12 +82,19 @@ mod tests {
     #[test]
     fn history_round_trip_bounds_and_excludes_private_urls() {
         let public = Record { path: "Downloads/report (2).pdf".into(), bytes: 4012,
-            url: "https://example.test/a?x=1&y=2".into(), private: false };
+            url: "https://example.test/a?x=1&y=2".into(), private: false, from_internet: false };
+        let script = Record { path: "Downloads/setup.sh".into(), bytes: 512,
+            url: "https://example.test/setup.sh".into(), private: false, from_internet: true };
         let secret = Record { path: "Downloads/private.pdf".into(), bytes: 7,
-            url: "https://secret.test/item".into(), private: true };
-        assert_eq!(decode(&encode(&[public.clone(), secret])).unwrap(), [public]);
+            url: "https://secret.test/item".into(), private: true, from_internet: false };
+        assert_eq!(decode(&encode(&[public.clone(), script.clone(), secret])).unwrap(), [public, script]);
+        // Legacy 3-column rows still decode and infer executable quarantine status.
+        let legacy = format!("v1\n512\t{}\t{}\n", hex(b"Downloads/run.elf"), hex(b"https://example.test/run.elf"));
+        let leg = decode(&legacy).unwrap();
+        assert_eq!(leg.len(), 1);
+        assert!(leg[0].from_internet);
         let many = (0..140).map(|i| Record { path: format!("Downloads/{i}.bin"), bytes: i,
-            url: "https://example.test/file".into(), private: false }).collect::<Vec<_>>();
+            url: "https://example.test/file".into(), private: false, from_internet: true }).collect::<Vec<_>>();
         let kept = decode(&encode(&many)).unwrap();
         assert_eq!(kept.len(), MAX_RECORDS);
         assert_eq!(kept.first().unwrap().path, "Downloads/12.bin");
@@ -93,7 +108,7 @@ mod tests {
             assert!(decode(text).is_err(), "{text}");
         }
         let bad = Record { path: "Downloads/evil\nname".into(), bytes: 1,
-            url: "https://example.test/".into(), private: false };
+            url: "https://example.test/".into(), private: false, from_internet: false };
         assert_eq!(decode(&encode(&[bad])).unwrap().len(), 0);
     }
 }

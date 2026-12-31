@@ -1,0 +1,60 @@
+# PR 1841: fans always on, aiming for about 70 C (Andreas 2026-12-25). Default cool70 on the x17.
+# Start from a normal restart, untouched, then the same all-core Zebra load as run A for
+# 3 minutes, then rest 3 minutes. Save the .fans, .boost, .rescue and .reading lines.
+name = "pr-1841"
+about = "fan floor from boot in every profile but quiet; cool70 aims near 70 C; boosts rewritten after a profile change"
+proof = "P3"
+
+# the default came up at boot
+[[step]]
+send = "hw sexacpi.awcc.fans"
+wait = 6
+expect = ['\[sexacpi\.awcc\.fans\] mode=cool70 why=default']
+forbid = ['(?i)panic']
+
+# at rest every fan has at least the floor (128) and it was taken
+[[step]]
+send = "hw sexacpi.awcc.boost"
+wait = 6
+expect = ['\[sexacpi\.awcc\.boost\] fan=\w+ from=\d+ to=(1[2-9]\d|2\d\d) .* ok=1']
+forbid = ['(?i)panic', 'awcc\.boost\] .* ok=0']
+
+# all four fans spin at rest (no 0 rpm); look at the reading line
+[[step]]
+send = "fan"
+wait = 6
+expect = ['\[sexacpi\.awcc\.reading\] rpm=']
+forbid = ['(?i)panic']
+
+# a profile change rewrites every boost (no silent moment); then back
+[[step]]
+send = "profile performance"
+wait = 6
+expect = ['profile: set performance']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "profile balanced"
+wait = 6
+expect = ['profile: set balanced']
+forbid = ['(?i)panic']
+
+# the mode can be changed live
+[[step]]
+send = "fan high"
+wait = 4
+expect = ['fan: high']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "fan cool70"
+wait = 4
+expect = ['fan: cool70']
+forbid = ['(?i)panic']
+
+# after the load: G-Mode fan table from 75 C, left at 65 C
+[[step]]
+send = "hw sexacpi.awcc.rescue"
+wait = 8
+expect = ['\[sexacpi\.awcc\.rescue\] step=enter']
+forbid = ['(?i)panic', 'awcc\.rescue\] .* ok=0']

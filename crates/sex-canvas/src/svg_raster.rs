@@ -256,6 +256,16 @@ pub fn arc_to_cubics(
     end: Point2D,
     path: &mut FastPath,
 ) {
+    if !start.x.is_finite()
+        || !start.y.is_finite()
+        || !end.x.is_finite()
+        || !end.y.is_finite()
+        || !rx_in.is_finite()
+        || !ry_in.is_finite()
+        || !x_axis_rotation_deg.is_finite()
+    {
+        return;
+    }
     let x1 = start.x as f64;
     let y1 = start.y as f64;
     let x2 = end.x as f64;

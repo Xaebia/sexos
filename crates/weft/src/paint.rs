@@ -200,16 +200,23 @@ impl<'a> Painter<'a> {
     /// Draws `text` on one line, its baseline at `baseline` and starting at `x`
     /// (layout units), at `size` units. Returns the advance in layout units.
     pub fn text(&mut self, fonts: &mut Fonts, face: Face, size: f32, x: f32, baseline: f32, text: &str, c: Color) -> f32 {
+        self.text_dir(fonts, face, size, x, baseline, text, c, false)
+    }
+
+    /// Draws `text` on one line with explicit base paragraph direction (`base_rtl`),
+    /// shaping Arabic contextual forms + Lam-Alef ligatures and applying UAX #9 BiDi.
+    pub fn text_dir(&mut self, fonts: &mut Fonts, face: Face, size: f32, x: f32, baseline: f32, text: &str, c: Color, base_rtl: bool) -> f32 {
         let s = self.scale;
         let px = size * s;
+        let visual = crate::text::visual_line(text, base_rtl);
         let mut adv = Vec::new();
-        fonts.advances(face, px, text, &mut adv);
+        fonts.advances_raw(face, px, &visual, &mut adv);
         let mut pen = x * s;
         let base = libm::roundf(baseline * s) as i32;
         let (cx0, cy0, cx1, cy1) = self.clip_ints();
         let ink = c.0 & 0xFF_FFFF;
         let k = sex_font::gamma::contrast_for(ink);
-        for (ch, a) in text.chars().zip(adv.iter()) {
+        for (ch, a) in visual.chars().zip(adv.iter()) {
             if pen > cx1 as f32 { break; }
             if ch != ' ' && !Fonts::invisible(ch) && pen + a >= cx0 as f32 - px {
                 let (whole, phase) = Fonts::phase_of(pen);

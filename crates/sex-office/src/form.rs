@@ -65,10 +65,10 @@ impl Form {
     /// The text of field `i` (empty for a choice).
     pub fn text(&self, i: usize) -> &str { match &self.fields[i].0 { Field::Text { value, .. } => value.trim(), _ => "" } }
     /// The word of field `i`'s chosen option.
-    pub fn word(&self, i: usize) -> &'static str { match &self.fields[i].0 { Field::Choice { options, at, .. } => options[*at].1, _ => "" } }
+    pub fn word(&self, i: usize) -> &'static str { match &self.fields[i].0 { Field::Choice { options, at, .. } => options.get(*at).map(|p| p.1).unwrap_or(""), _ => "" } }
     /// Which option field `i` has.
     pub fn at(&self, i: usize) -> usize { match &self.fields[i].0 { Field::Choice { at, .. } => *at, _ => 0 } }
-    pub fn set_at(&mut self, i: usize, to: usize) { if let Field::Choice { at, options, .. } = &mut self.fields[i].0 { *at = to.min(options.len() - 1); } }
+    pub fn set_at(&mut self, i: usize, to: usize) { if let Field::Choice { at, options, .. } = &mut self.fields[i].0 { if !options.is_empty() { *at = to.min(options.len() - 1); } } }
 
     fn shown(&self, i: usize) -> bool {
         match self.fields[i].1 { None => true, Some((f, opts)) => opts.contains(&self.at(f)) }
@@ -84,18 +84,20 @@ impl Form {
         match (key.code, nav(key)) {
             (ESC, _) => return Done::Cancel,
             (ENTER, _) => return self.submit(),
-            (TAB, _) if key.shift => self.focus = visible[(pos + visible.len() - 1) % visible.len()],
-            (TAB, _) | (_, Some(Nav::Down)) => self.focus = visible[(pos + 1) % visible.len()],
-            (_, Some(Nav::Up)) => self.focus = visible[(pos + visible.len() - 1) % visible.len()],
+            (TAB, _) if key.shift => if !visible.is_empty() { self.focus = visible[(pos + visible.len() - 1) % visible.len()]; },
+            (TAB, _) | (_, Some(Nav::Down)) => if !visible.is_empty() { self.focus = visible[(pos + 1) % visible.len()]; },
+            (_, Some(Nav::Up)) => if !visible.is_empty() { self.focus = visible[(pos + visible.len() - 1) % visible.len()]; },
             (_, Some(Nav::Left | Nav::Right)) => {
                 let right = nav(key) == Some(Nav::Right);
-                if let Field::Choice { options, at, .. } = &mut self.fields[self.focus].0 {
-                    *at = if right { (*at + 1) % options.len() } else { (*at + options.len() - 1) % options.len() };
+                if let Some((Field::Choice { options, at, .. }, _)) = self.fields.get_mut(self.focus) {
+                    if !options.is_empty() {
+                        *at = if right { (*at + 1) % options.len() } else { (*at + options.len() - 1) % options.len() };
+                    }
                 }
             }
-            (BACKSPACE, _) => if let Field::Text { value, .. } = &mut self.fields[self.focus].0 { value.pop(); },
-            _ if key.control && key.code == 0x1E => if let Field::Text { value, .. } = &mut self.fields[self.focus].0 { value.clear(); },
-            _ => if let (Field::Text { value, .. }, Some(ch)) = (&mut self.fields[self.focus].0, key.char()) {
+            (BACKSPACE, _) => if let Some((Field::Text { value, .. }, _)) = self.fields.get_mut(self.focus) { value.pop(); },
+            _ if key.control && key.code == 0x1E => if let Some((Field::Text { value, .. }, _)) = self.fields.get_mut(self.focus) { value.clear(); },
+            _ => if let (Some((Field::Text { value, .. }, _)), Some(ch)) = (self.fields.get_mut(self.focus), key.char()) {
                 if !ch.is_control() && value.chars().count() < 400 { value.push(ch); }
             },
         }
@@ -169,7 +171,7 @@ impl Form {
                     } else {
                         // Long text shows its end, where typing goes.
                         let mut shown: &str = value;
-                        while pen.measure(shown) > control_w - 20 { shown = &shown[shown.char_indices().nth(1).map_or(shown.len(), |(k, _)| k)..]; }
+                        while !shown.is_empty() && pen.measure(shown) > control_w - 20 { shown = &shown[shown.char_indices().nth(1).map_or(shown.len(), |(k, _)| k)..]; }
                         pen.text(canvas, fx + 8, ty, shown, c.ink, Some((fx + 4, control_w - 12)));
                         if focused { let tw = pen.measure(shown); canvas.fill(fx + 9 + tw, y + 6, 1, BOX_H - 12, c.ink); }
                     }

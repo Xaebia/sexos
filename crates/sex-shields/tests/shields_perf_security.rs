@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Performance, parity, and security (DoS / malformed / non-ASCII) tests for `sex-shields`.
+use core::hint::black_box;
+use sex_shields::{Engine, Kind, Request, Verdict};
+use std::time::{Duration, Instant};
+
+/// Builds a realistic EasyList-scale filter list:
+/// - `net_count` network rules (mix of `||domain^`, paths, options, exceptions)
+/// - `bad_count` `$badfilter` overrides disabling a subset of the network rules
+/// - `generic_cosmetic` generic class/id hiding selectors (`##.ad-slot-N`, `###ad-id-N`)
+/// - `generic_off` global cosmetic exceptions (`#@#.exempt-N`)
+/// - `specific_cosmetic` domain-specific cosmetic rules (`siteN.example##.promo-N`)
+fn build_easylist_scale(
+    net_count: usize,
+    bad_count: usize,
+    generic_cosmetic: usize,
+    generic_off: usize,
+    specific_cosmetic: usize,
+) -> String {
+    let mut s = String::with_capacity((net_count + bad_count + generic_cosmetic + specific_cosmetic) * 36);
+    for i in 0..net_count {
+        match i % 5 {
+            0 => s.push_str(&format!("||tracker{i}.adnet{}.example^\n", i % 97)),
+            1 => s.push_str(&format!("||cdn{i}.metrics{}.org^$script,third-party\n", i % 53)),
+            2 => s.push_str(&format!("/banner/slot_{i}/img.gif$image\n")),
+            3 => s.push_str(&format!(
+                "||pixel{i}.telemetry.net/collect?$ping,domain=news{}.com|~clean.news{}.com\n",
+                i % 41,
+                i % 41
+            )),
+            _ => s.push_str(&format!("@@||tracker{i}.adnet{}.example/safe/$image\n", i % 97)),
+        }
+    }
+    for i in 0..bad_count {
+        let target_idx = (i * 17) % net_count;
+        match target_idx % 5 {
+            0 => s.push_str(&format!("||tracker{target_idx}.adnet{}.example^$badfilter\n", target_idx % 97)),
+            1 => s.push_str(&format!(
+                "||cdn{target_idx}.metrics{}.org^$script,third-party,badfilter\n",
+                target_idx % 53
+            )),
+            2 => s.push_str(&format!("/banner/slot_{target_idx}/img.gif$image,badfilter\n")),
+            3 => s.push_str(&format!(
+                "||pixel{target_idx}.telemetry.net/collect?$ping,domain=news{}.com|~clean.news{}.com,badfilter\n",
+                target_idx % 41,
+                target_idx % 41
+            )),
+            _ => s.push_str(&format!(
+                "@@||tracker{target_idx}.adnet{}.example/safe/$image,badfilter\n",
+                target_idx % 97
+            )),
+        }
+    }
+    for i in 0..generic_cosmetic {
+        if i % 4 == 0 {
+            s.push_str(&format!("###ad-banner-slot-{i}\n"));
+        } else if i % 4 == 1 {
+            s.push_str(&format!("##.ad-widget-box-{i}\n"));
+        } else if i % 4 == 2 {
+            s.push_str(&format!("##div.sponsored-card-{i} > a.cta\n"));
+        } else {
+            s.push_str(&format!("##section#promo-rail-{i} .inner\n"));
+        }
+    }
+    for i in 0..generic_off {
+        s.push_str(&format!("#@#.ad-widget-box-{}\n", i * 4 + 1));
+    }
+    for i in 0..specific_cosmetic {
+        let dom = i % 500;
+        if i % 10 == 0 {
+            s.push_str(&format!("site{dom}.example#@#.ad-widget-box-1\n"));
+        } else {
+            s.push_str(&format!("site{dom}.example##.site-promo-{i}\n"));
+        }
+    }
+    s
+}
+
+#[test]
+fn bench_easylist_scale_load_and_cosmetic() {
+    let list_net_bad = build_easylist_scale(25_000, 1_000, 0, 0, 0);
+    let list_cosmetic = build_easylist_scale(0, 0, 15_000, 100, 5_000);
+    let list_full = build_easylist_scale(25_000, 1_000, 15_000, 100, 5_000);
+
+    // 1. Network + badfilters load time (best of 3)
+    let mut best_bad_us = u128::MAX;
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let mut e = Engine::new();
+        e.add_list(black_box(&list_net_bad));
+        best_bad_us = best_bad_us.min(t0.elapsed().as_micros());
+        assert_eq!(e.counts().network, 24_000);
+    }
+
+    // 2. Cosmetic load time (best of 3)
+    let mut best_cos_load_us = u128::MAX;
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let mut e = Engine::new();
+        e.add_list(black_box(&list_cosmetic));
+        best_cos_load_us = best_cos_load_us.min(t0.elapsed().as_micros());
+        assert_eq!(e.counts().cosmetic, 20_100);
+    }
+
+    // 3. Full EasyList-scale load time (best of 3)
+    let mut best_full_us = u128::MAX;
+    let mut full = Engine::new();
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let mut e = Engine::new();
+        e.add_list(black_box(&list_full));
+        best_full_us = best_full_us.min(t0.elapsed().as_micros());
+        full = e;
+    }
+
+    // 4. Per-page cosmetic hiding: realistic page with 200 active classes & 50 active IDs
+    let mut page_classes: Vec<String> = (0..195).map(|i| format!("app-layout-class-{i}")).collect();
+    page_classes.extend([
+        "ad-widget-box-1".into(),
+        "ad-widget-box-5".into(),
+        "ad-widget-box-9997".into(),
+        "sponsored-card-4002".into(),
+        "sponsored-card-14002".into(),
+    ]);
+    page_classes.sort();
+    let page_class_refs: Vec<&str> = page_classes.iter().map(String::as_str).collect();
+
+    let mut page_ids: Vec<String> = (0..47).map(|i| format!("app-root-node-{i}")).collect();
+    page_ids.extend([
+        "ad-banner-slot-0".into(),
+        "ad-banner-slot-8000".into(),
+        "promo-rail-12003".into(),
+    ]);
+    page_ids.sort();
+    let page_id_refs: Vec<&str> = page_ids.iter().map(String::as_str).collect();
+
+    let page = "https://www.site42.example/article/123";
+    let has_class = |c: &str| page_class_refs.binary_search(&c).is_ok();
+    let has_id = |i: &str| page_id_refs.binary_search(&i).is_ok();
+
+    // Parity check between `hidden` and `hidden_for` (and `css` vs `css_for`)
+    let res_closure = full.hidden(page, &has_class, &has_id);
+    let res_direct = full.hidden_for(page, &page_class_refs, &page_id_refs);
+    assert_eq!(res_direct, res_closure);
+    assert_eq!(
+        full.css_for(page, &page_class_refs, &page_id_refs),
+        full.css(page, &has_class, &has_id)
+    );
+    assert!(!res_direct.is_empty());
+
+    let iters = 100;
+    let t1 = Instant::now();
+    let mut hidden_sum = 0usize;
+    for _ in 0..iters {
+        hidden_sum += black_box(full.hidden(black_box(page), &has_class, &has_id)).len();
+    }
+    let hidden_closure_ns = t1.elapsed().as_nanos() / iters as u128;
+
+    let direct_iters = 5_000;
+    let t_dir = Instant::now();
+    let mut direct_sum = 0usize;
+    for _ in 0..direct_iters {
+        direct_sum += black_box(full.hidden_for(
+            black_box(page),
+            black_box(&page_class_refs),
+            black_box(&page_id_refs),
+        ))
+        .len();
+    }
+    let hidden_for_ns = t_dir.elapsed().as_nanos() / direct_iters as u128;
+
+    // 5. Network check throughput on 25k-rule engine
+    let urls = [
+        ("https://tracker100.adnet3.example/x.js", Kind::Script),
+        ("https://cdn501.metrics24.org/app.js", Kind::Script),
+        ("https://clean.example.org/assets/main.bundle.js", Kind::Script),
+        ("https://cdn.jsdelivr.net/npm/lib/index.min.js", Kind::Script),
+        ("https://static.example.org/images/hero-banner.webp", Kind::Image),
+        ("https://pixel303.telemetry.net/collect?v=2", Kind::Ping),
+    ];
+    let check_iters = 5_000;
+    let t2 = Instant::now();
+    let mut blocked_sum = 0usize;
+    for _ in 0..check_iters {
+        for &(u, k) in &urls {
+            blocked_sum += black_box(full.check(black_box(&Request { url: u, page, kind: k })).blocked()) as usize;
+        }
+    }
+    let check_ns = t2.elapsed().as_nanos() / (check_iters * urls.len()) as u128;
+
+    println!(
+        "EASYLIST_BENCH: load_25k_1kbad={}us load_20k_cosmetic={}us load_full={}us hidden_closure={}ns/page hidden_for={}ns/page check_25k={}ns/req hidden_len={} direct_len={} blocked_sum={}",
+        best_bad_us,
+        best_cos_load_us,
+        best_full_us,
+        hidden_closure_ns,
+        hidden_for_ns,
+        check_ns,
+        hidden_sum / iters,
+        direct_sum / direct_iters,
+        blocked_sum,
+    );
+    assert_eq!(hidden_sum / iters, direct_sum / direct_iters);
+}
+
+#[test]
+fn parity_hidden_for_and_css_for_all_cosmetic_modes() {
+    let mut e = Engine::new();
+    e.add_list(
+        "##.ad-box\n\
+         ###top-ad\n\
+         ##div[id^=\"gpt-\"]\n\
+         ##.promo > a.x\n\
+         ##.rare\n\
+         news.com##.paywall\n\
+         www.news.com##.sub-only\n\
+         ~shop.news.com##.subscribe\n\
+         news.com#@#.ad-box\n\
+         google.*,bing.com##.search-ad\n\
+         #@#.rare\n\
+         @@||clean.org^$elemhide\n\
+         @@||nogen.org^$generichide\n\
+         nogen.org##.site-only\n",
+    );
+
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("https://www.news.com/a", &["ad-box", "promo", "rare", "ad-box", ""], &["top-ad", ""]),
+        ("https://shop.news.com/", &["ad-box", "promo"], &["top-ad"]),
+        ("https://other.net/", &[], &[]),
+        ("https://images.google.co.uk/search", &["ad-box"], &["top-ad"]),
+        ("https://www.bing.com/search", &["ad-box"], &[]),
+        ("https://clean.org/home", &["ad-box"], &["top-ad"]),
+        ("https://nogen.org/page", &["ad-box"], &["top-ad"]),
+        ("not-a-valid-url", &["ad-box"], &["top-ad"]),
+    ];
+    for &(page, classes, ids) in cases {
+        let has_c = |c: &str| classes.contains(&c);
+        let has_i = |i: &str| ids.contains(&i);
+        assert_eq!(
+            e.hidden_for(page, classes, ids),
+            e.hidden(page, &has_c, &has_i),
+            "hidden parity failed on {page}"
+        );
+        assert_eq!(
+            e.css_for(page, classes, ids),
+            e.css(page, &has_c, &has_i),
+            "css parity failed on {page}"
+        );
+    }
+    // Verify multi-domain entity rule `google.*,bing.com##.search-ad` works on BOTH!
+    assert!(e.hidden_for("https://images.google.co.uk/", &[], &[]).contains(&".search-ad"));
+    assert!(e.hidden_for("https://www.bing.com/", &[], &[]).contains(&".search-ad"));
+    assert!(!e.hidden_for("https://yahoo.com/", &[], &[]).contains(&".search-ad"));
+}
+
+#[test]
+fn badfilter_order_independence_and_exception_cleanup() {
+    // 1. `$badfilter` loaded BEFORE target rule suppresses it cleanly.
+    let mut e = Engine::new();
+    e.add_list("||ads.example^$script,badfilter\n@@||trust.example^$document,badfilter");
+    assert_eq!(e.counts().network, 0);
+    e.add_list("||ads.example^$script\n||keep.example^$script\n@@||trust.example^$document");
+    assert_eq!(e.counts().network, 1);
+    assert!(!e.check(&Request { url: "https://ads.example/a.js", page: "https://p.org/", kind: Kind::Script }).blocked());
+    assert!(e.check(&Request { url: "https://keep.example/a.js", page: "https://p.org/", kind: Kind::Script }).blocked());
+    assert_eq!(e.page_exceptions("https://trust.example/"), (false, false, false));
+
+    // 2. `$badfilter` killing an existing `$document` exception restores blocking on that page.
+    let mut e2 = Engine::new();
+    e2.add_list("||tracker.example^\n@@||site.example^$document\n@@||tracker.example/ok/$script");
+    assert!(!e2.check(&Request { url: "https://tracker.example/x.js", page: "https://site.example/", kind: Kind::Script }).blocked());
+    assert!(matches!(
+        e2.check(&Request { url: "https://tracker.example/ok/x.js", page: "https://other.example/", kind: Kind::Script }),
+        Verdict::Excepted(_)
+    ));
+    e2.add_list("@@||site.example^$document,badfilter\n@@||tracker.example/ok/$script,badfilter");
+    assert_eq!(e2.counts().network, 1);
+    assert_eq!(e2.page_exceptions("https://site.example/"), (false, false, false));
+    assert!(e2.check(&Request { url: "https://tracker.example/x.js", page: "https://site.example/", kind: Kind::Script }).blocked());
+    assert!(e2.check(&Request { url: "https://tracker.example/ok/x.js", page: "https://other.example/", kind: Kind::Script }).blocked());
+}
+
+#[test]
+fn dos_wildcard_backtracking_and_host_dotflood_are_linear() {
+    let page = "https://p.com/";
+    let mut evil_url = String::from("https://x.com/");
+    evil_url.extend(std::iter::repeat('a').take(20_000));
+
+    // 1. Multi-star glob `a*a*a*...*b` + consecutive star storm `*****`
+    let mut e1 = Engine::new();
+    e1.add_list("a*a*a*a*a*a*a*a*a*a*a*a*b\na********************a********************b");
+    let t0 = Instant::now();
+    assert_eq!(e1.check(&Request { url: &evil_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_multistar = t0.elapsed();
+
+    // 2. Long repetitive glob segment `*aaaa...aaba*` (was 376.7ms quadratic!)
+    let mut pat_glob = String::from("https://x.com/*");
+    pat_glob.extend(std::iter::repeat('a').take(2_000));
+    pat_glob.push_str("ba");
+    let mut e2 = Engine::new();
+    e2.add_list(&pat_glob);
+    let t1 = Instant::now();
+    assert_eq!(e2.check(&Request { url: &evil_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_longseg = t1.elapsed();
+    // And verify true match succeeds!
+    let mut evil_hit = evil_url.clone();
+    evil_hit.push_str("ba");
+    assert!(e2.check(&Request { url: &evil_hit, page, kind: Kind::Script }).blocked());
+
+    // 3. Long repetitive PureSubstr needle `aaaa...aaba`
+    let mut pat_sub = String::new();
+    pat_sub.extend(std::iter::repeat('a').take(2_000));
+    pat_sub.push_str("ba");
+    let mut e_sub = Engine::new();
+    e_sub.add_list(&pat_sub);
+    let t_sub = Instant::now();
+    assert_eq!(e_sub.check(&Request { url: &evil_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_puresub = t_sub.elapsed();
+    assert!(e_sub.check(&Request { url: &evil_hit, page, kind: Kind::Script }).blocked());
+
+    // 4. Host-anchor dot flood `||a*zzzzzzzz` against 1,000-dot host (was 129.4ms!)
+    let mut e3 = Engine::new();
+    e3.add_list("||a*zzzzzzzz");
+    let mut dot_url = String::from("https://");
+    for _ in 0..1_000 { dot_url.push_str("a."); }
+    dot_url.push_str("com/");
+    dot_url.extend(std::iter::repeat('x').take(10_000));
+    let t2 = Instant::now();
+    assert_eq!(e3.check(&Request { url: &dot_url, page, kind: Kind::Script }), Verdict::Pass);
+    let d_dotflood = t2.elapsed();
+    let mut dot_hit = dot_url.clone();
+    dot_hit.push_str("zzzzzzzz");
+    assert!(e3.check(&Request { url: &dot_hit, page, kind: Kind::Script }).blocked());
+
+    println!(
+        "DOS_BENCH: multistar={:?} longseg={:?} puresub={:?} dotflood={:?}",
+        d_multistar, d_longseg, d_puresub, d_dotflood
+    );
+
+    // Guard against regressions (generous 20ms ceiling covers debug + contended CI)
+    let limit = Duration::from_millis(20);
+    assert!(d_multistar < limit, "multistar too slow: {:?}", d_multistar);
+    assert!(d_longseg < limit, "longseg too slow: {:?}", d_longseg);
+    assert!(d_puresub < limit, "puresub too slow: {:?}", d_puresub);
+    assert!(d_dotflood < limit, "dotflood too slow: {:?}", d_dotflood);
+}
+
+#[test]
+fn two_way_and_glob_differential_parity() {
+    // Verify Two-Way (>32B) and short (<=32B) substring + glob matching across periodic & tricky patterns.
+    let periodic_40 = "ab".repeat(20); // 40 bytes, periodic!
+    let periodic_42_end = format!("{}cd", "xy".repeat(20));
+    let case_40 = format!("{}XyZ", "pQ".repeat(19));
+    let host_periodic = "mn".repeat(20);
+
+    let rules = format!(
+        "{periodic_40}\n\
+         {periodic_42_end}|\n\
+         |https://case.example/{case_40}$match-case\n\
+         ||host.example/*{host_periodic}^end|\n\
+         /path/*/item^$script\n\
+         ^mid^$image\n"
+    );
+    let mut e = Engine::new();
+    e.add_list(&rules);
+    let p = "https://p.example/";
+
+    assert!(e.check(&Request { url: &format!("https://x.com/zz{}zz", periodic_40.to_uppercase()), page: p, kind: Kind::Other }).blocked());
+    assert!(!e.check(&Request { url: &format!("https://x.com/{}", "ab".repeat(19)), page: p, kind: Kind::Other }).blocked());
+
+    assert!(e.check(&Request { url: &format!("https://x.com/xyx{}", periodic_42_end), page: p, kind: Kind::Other }).blocked());
+    assert!(!e.check(&Request { url: &format!("https://x.com/{}z", periodic_42_end), page: p, kind: Kind::Other }).blocked());
+
+    assert!(e.check(&Request { url: &format!("https://case.example/{}", case_40), page: p, kind: Kind::Other }).blocked());
+    assert!(!e.check(&Request { url: &format!("https://case.example/{}", case_40.to_lowercase()), page: p, kind: Kind::Other }).blocked());
+
+    assert!(e.check(&Request { url: &format!("https://sub.host.example/foo/{}/end", host_periodic), page: p, kind: Kind::Other }).blocked());
+    assert!(!e.check(&Request { url: &format!("https://sub.host.example/foo/{}xend", host_periodic), page: p, kind: Kind::Other }).blocked());
+    assert!(!e.check(&Request { url: &format!("https://sub.host.example/foo/{}/end?q=1", host_periodic), page: p, kind: Kind::Other }).blocked());
+
+    assert!(e.check(&Request { url: "https://x.com/path/a/b/item", page: p, kind: Kind::Script }).blocked());
+    assert!(e.check(&Request { url: "https://x.com/path/a/b/item?k=1", page: p, kind: Kind::Script }).blocked());
+    assert!(!e.check(&Request { url: "https://x.com/path/a/b/items", page: p, kind: Kind::Script }).blocked());
+
+    assert!(e.check(&Request { url: "https://x.com/mid/", page: p, kind: Kind::Image }).blocked());
+    assert!(e.check(&Request { url: "https://x.com/mid", page: p, kind: Kind::Image }).blocked());
+    assert!(!e.check(&Request { url: "https://x.com/amid/", page: p, kind: Kind::Image }).blocked());
+}
+
+#[test]
+fn malformed_filters_and_non_ascii_domains_never_panic() {
+    let weird_lines = [
+        "",
+        "   ",
+        "!",
+        "[Adblock Plus 2.0]",
+        "$",
+        "$$$",
+        "$badfilter",
+        "@@$badfilter",
+        "~badfilter",
+        "||",
+        "|",
+        "|||",
+        "*",
+        "*****",
+        "||*",
+        "||^",
+        "||münchen.de^",
+        "||日本語.jp^$domain=ÜBER.DE|~sub.münchen.de",
+        "||💩.example^$to=💩.example",
+        "münchen.de##.広告-バナー",
+        "日本語.jp###réclame",
+        ".*##.bad-entity",
+        "~##.bad-neg",
+        "https://example.com/a.*##not-cosmetic",
+        "##.unclosed[attr=\"foo",
+        "##.trailing-escape\\",
+        "##.escape\\é.after",
+        "##] .unmatched-bracket",
+        "##",
+        "#@#",
+        "0.0.0.0 ",
+        "0.0.0.0 # comment",
+        "0.0.0.0 münchen.de # inline",
+        "||a.com^$domain=~|~|.*|",
+        "||a.com^$unknownopt=1",
+        "/regex$with/slash",
+    ];
+    let mut e = Engine::new();
+    for line in weird_lines {
+        let _ = e.add_filter(line);
+    }
+    e.add_list(&weird_lines.join("\n"));
+
+    // Out-of-bounds filter_text must not panic.
+    assert_eq!(e.filter_text(u32::MAX), "");
+
+    // Non-ASCII and malformed URLs must never panic in check/hidden/hidden_for/page_exceptions.
+    let weird_urls = [
+        "",
+        "://",
+        "http://",
+        "http:///",
+        "http://user@",
+        "http://user@:80/",
+        "http://[::1",
+        "http://[::1]:8080/path#frag",
+        "http://a..b./path",
+        "https://münchen.de/track.js",
+        "https://MÜNCHEN.DE/track.js",
+        "https://日本語.jp/a.js",
+        "https://💩.example/x",
+        "https://example.com/null\0byte/\x01\x7f",
+    ];
+    for &u in &weird_urls {
+        let _ = e.check(&Request { url: u, page: u, kind: Kind::Script });
+        let _ = e.page_exceptions(u);
+        let h1 = e.hidden(u, &|c| c == "広告-バナー", &|i| i == "réclame");
+        let h2 = e.hidden_for(u, &["広告-バナー"], &["réclame"]);
+        assert_eq!(h1, h2, "non-ascii parity failed on {u:?}");
+    }
+
+    // Verify `https://example.com/a.*##not-cosmetic` was NOT parsed as a cosmetic rule
+    let ex_hidden = e.hidden_for("https://example.com/", &[], &[]);
+    assert!(!ex_hidden.contains(&"not-cosmetic"));
+    // Verify malformed `~##.bad-neg` did NOT escalate to a global generic selector
+    assert!(!ex_hidden.contains(&".bad-neg"));
+    // Verify `.*##.bad-entity` does not match arbitrary domains
+    assert!(!e.hidden_for("https://any.com/", &[], &[]).contains(&".bad-entity"));
+    // Verify non-ASCII cosmetic rule works cleanly
+    assert!(e.hidden_for("https://münchen.de/", &[], &[]).contains(&".広告-バナー"));
+    assert!(e.hidden_for("https://日本語.jp/", &[], &[]).contains(&"#réclame"));
+    // Verify non-ASCII network rule works cleanly
+    assert!(e.check(&Request { url: "https://münchen.de/x.js", page: "https://other.org/", kind: Kind::Script }).blocked());
+}

@@ -1877,7 +1877,7 @@ std::thread_local! {
 
 fn run(p: &Prog, d: &Data, want: &(Vec<u32>, Vec<u32>)) -> Outcome {
     let words = spirv(p);
-    let opts = sex_bobbin::Options { max_regs: MAX_REGS.with(|m| m.get()), tuning: TUNING.with(|t| t.get()) };
+    let opts = sex_bobbin::Options { max_regs: MAX_REGS.with(|m| m.get()), tuning: TUNING.with(|t| t.get()), ..Default::default() };
     let result = std::panic::catch_unwind(|| {
         let k = match sex_bobbin::compile_with(&words, &opts) {
             Ok(k) => k,

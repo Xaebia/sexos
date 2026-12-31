@@ -293,6 +293,60 @@ impl<'a> SharedFontPool<'a> {
         Ok(pool)
     }
 
+    /// O(1) zero-copy bind for a pre-mapped read-only boot region whose `table_checksum`
+    /// already matched `expected_checksum` at system boot. Skips O(N) directory hashing
+    /// on every app launch while still enforcing header magic, version, bounds, and
+    /// expected checksum equality.
+    pub fn from_prevalidated_header(
+        data: &'a [u8],
+        expected_checksum: u64,
+    ) -> Result<Self, PoolError> {
+        if data.len() < HEADER_SIZE {
+            return Err(PoolError::BufferTooSmall);
+        }
+        let magic = [data[0], data[1], data[2], data[3]];
+        if magic != MAGIC {
+            return Err(PoolError::InvalidMagic);
+        }
+        let version = read_u16_le(data, 4);
+        if version != VERSION {
+            return Err(PoolError::UnsupportedVersion(version));
+        }
+        let flags = read_u16_le(data, 6);
+        let entry_count = read_u32_le(data, 8);
+        let reserved = read_u32_le(data, 12);
+        if flags != 0 || reserved != 0 {
+            return Err(PoolError::InvalidReservedField);
+        }
+        let total_len = read_u64_le(data, 16);
+        let table_checksum = read_u64_le(data, 24);
+        if table_checksum != expected_checksum {
+            return Err(PoolError::TableChecksumMismatch);
+        }
+        let total_usize = usize::try_from(total_len).map_err(|_| PoolError::Overflow)?;
+        let dir_end = HEADER_SIZE
+            .checked_add(
+                (entry_count as usize)
+                    .checked_mul(ENTRY_SIZE)
+                    .ok_or(PoolError::Overflow)?,
+            )
+            .ok_or(PoolError::Overflow)?;
+        if total_usize < dir_end || total_usize > data.len() {
+            return Err(PoolError::InvalidTotalLen);
+        }
+        Ok(Self {
+            data: &data[..total_usize],
+            header: PoolHeader {
+                magic,
+                version,
+                flags,
+                entry_count,
+                total_len,
+                table_checksum,
+            },
+        })
+    }
+
     /// Returns the decoded pool header.
     pub const fn header(&self) -> PoolHeader {
         self.header
@@ -750,4 +804,162 @@ mod tests {
         let mut too_small = vec![0u8; needed - 1];
         assert_eq!(pack_pool(&single, &mut too_small), Err(PoolError::BufferTooSmall));
     }
+
+    #[test]
+    fn prevalidated_header_binds_zero_copy_in_o1_and_rejects_mismatch() {
+        let payload = b"geist-sans-prevalidated-payload";
+        let specs = [FontSpec::new("Geist Sans", Weight::Regular, false, payload)];
+        let size = required_pool_size(&specs).unwrap();
+        let mut buf = vec![0u8; size];
+        pack_pool(&specs, &mut buf).unwrap();
+
+        let verified = SharedFontPool::from_bytes(&buf).unwrap();
+        let checksum = verified.header().table_checksum;
+
+        let fast = SharedFontPool::from_prevalidated_header(&buf, checksum).expect("O(1) bind");
+        assert_eq!(fast.get(FAMILY_GEIST_SANS, 400, false), Some(payload.as_slice()));
+        assert_eq!(
+            SharedFontPool::from_prevalidated_header(&buf, checksum ^ 1).unwrap_err(),
+            PoolError::TableChecksumMismatch
+        );
+    }
+
+    #[test]
+    fn premapped_theme_glyph_cache_roundtrip_and_tamper_detection() {
+        let snap = PreMappedThemeGlyphCache::new(
+            0xAABB_CCDD,
+            42,
+            1,
+            0xFFE5_487A,
+            0x1234_5678_9ABC_DEF0,
+        );
+        let bytes = snap.to_bytes();
+        let decoded = PreMappedThemeGlyphCache::from_bytes(&bytes).expect("valid snapshot");
+        assert_eq!(decoded, snap);
+
+        let mut bad = bytes;
+        bad[16] ^= 0x01;
+        assert!(PreMappedThemeGlyphCache::from_bytes(&bad).is_none());
+    }
+}
+
+/// Zero-copy pre-mapped shared theme & glyph-atlas snapshot (`SXTG` v1).
+///
+/// Allows Display / Shell to publish the active `(theme_mode, accent, generation)` and
+/// boot font-pack checksum into a read-only shared page so newly launched apps bind both
+/// theme tokens and `fonts.pack` in zero IPC round-trips.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreMappedThemeGlyphCache {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub theme_mode: u8,
+    pub reserved: u8,
+    pub generation: u64,
+    pub accent_argb: u32,
+    pub ascii_glyph_stamp: u32,
+    pub font_pack_checksum: u64,
+    pub snapshot_fnv64: u64,
+}
+
+impl PreMappedThemeGlyphCache {
+    pub const MAGIC: [u8; 4] = *b"SXTG";
+    pub const VERSION: u16 = 1;
+    pub const SIZE: usize = 40;
+
+    pub const fn new(
+        ascii_glyph_stamp: u32,
+        generation: u64,
+        theme_mode: u8,
+        accent_argb: u32,
+        font_pack_checksum: u64,
+    ) -> Self {
+        let mut out = Self {
+            magic: Self::MAGIC,
+            version: Self::VERSION,
+            theme_mode,
+            reserved: 0,
+            generation,
+            accent_argb,
+            ascii_glyph_stamp,
+            font_pack_checksum,
+            snapshot_fnv64: 0,
+        };
+        let bytes = out.to_bytes();
+        out.snapshot_fnv64 = fnv1a_64_slice(&bytes, 32);
+        out
+    }
+
+    pub const fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[0] = self.magic[0];
+        out[1] = self.magic[1];
+        out[2] = self.magic[2];
+        out[3] = self.magic[3];
+        let v = self.version.to_le_bytes();
+        out[4] = v[0];
+        out[5] = v[1];
+        out[6] = self.theme_mode;
+        out[7] = self.reserved;
+        let gen = self.generation.to_le_bytes();
+        let acc = self.accent_argb.to_le_bytes();
+        let gst = self.ascii_glyph_stamp.to_le_bytes();
+        let fpc = self.font_pack_checksum.to_le_bytes();
+        let chk = self.snapshot_fnv64.to_le_bytes();
+        let mut i = 0;
+        while i < 8 {
+            out[8 + i] = gen[i];
+            out[24 + i] = fpc[i];
+            out[32 + i] = chk[i];
+            i += 1;
+        }
+        let mut j = 0;
+        while j < 4 {
+            out[16 + j] = acc[j];
+            out[20 + j] = gst[j];
+            j += 1;
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::SIZE || bytes[0..4] != Self::MAGIC {
+            return None;
+        }
+        let version = read_u16_le(bytes, 4);
+        if version != Self::VERSION || bytes[7] != 0 {
+            return None;
+        }
+        let generation = read_u64_le(bytes, 8);
+        let accent_argb = read_u32_le(bytes, 16);
+        let ascii_glyph_stamp = read_u32_le(bytes, 20);
+        let font_pack_checksum = read_u64_le(bytes, 24);
+        let snapshot_fnv64 = read_u64_le(bytes, 32);
+        let expected = fnv1a_64(&bytes[..32]);
+        if snapshot_fnv64 != expected {
+            return None;
+        }
+        Some(Self {
+            magic: Self::MAGIC,
+            version,
+            theme_mode: bytes[6],
+            reserved: 0,
+            generation,
+            accent_argb,
+            ascii_glyph_stamp,
+            font_pack_checksum,
+            snapshot_fnv64,
+        })
+    }
+}
+
+const fn fnv1a_64_slice(bytes: &[u8; PreMappedThemeGlyphCache::SIZE], len: usize) -> u64 {
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut i = 0;
+    while i < len {
+        hash ^= bytes[i] as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        i += 1;
+    }
+    hash
 }

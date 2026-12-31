@@ -15,7 +15,7 @@
 //! On the host (tests, tools) faces missing from the pack come from `assets/fonts`
 //! when the `bundled-fonts` feature is on. On SexOS only the pack is used, so no
 //! program carries a copy of the CJK faces.
-use crate::shared_pool::{family_hash, SharedFontPool};
+use crate::shared_pool::{family_hash, PreMappedThemeGlyphCache, SharedFontPool};
 use crate::{Font, GlyphId};
 
 /// The faces of the stack, in the font pack under [`Face::family`] and [`Face::weight`].
@@ -166,6 +166,35 @@ impl Stack {
             Ok(p) => { self.pack = Some(p); self.tried &= self.found(); true }
             Err(_) => false,
         }
+    }
+    /// O(1) bind for an already kernel-mapped system font pack matching a previously
+    /// verified `expected_checksum` (`PoolHeader::table_checksum`).
+    pub fn set_pack_prevalidated(&mut self, bytes: &'static [u8], expected_checksum: u64) -> bool {
+        match SharedFontPool::from_prevalidated_header(bytes, expected_checksum) {
+            Ok(p) => { self.pack = Some(p); self.tried &= self.found(); true }
+            Err(_) => false,
+        }
+    }
+    /// Returns the loaded pool's `SXFP` header table checksum when a pack is bound.
+    pub fn pack_checksum(&self) -> Option<u64> {
+        self.pack.as_ref().map(|p| p.header().table_checksum)
+    }
+    /// Builds a validated `SXTG` theme-glyph snapshot tied to the bound font pack checksum.
+    pub fn theme_glyph_cache(
+        &self,
+        generation: u64,
+        theme_mode: u8,
+        accent_argb: u32,
+        ascii_glyph_stamp: u32,
+    ) -> Option<PreMappedThemeGlyphCache> {
+        let checksum = self.pack.as_ref()?.header().table_checksum;
+        Some(PreMappedThemeGlyphCache::new(
+            ascii_glyph_stamp,
+            generation,
+            theme_mode,
+            accent_argb,
+            checksum,
+        ))
     }
     /// True when a pack is in use.
     pub fn has_pack(&self) -> bool { self.pack.is_some() }
@@ -420,6 +449,30 @@ mod tests {
         assert!(s.set_pack(buf));
         assert_eq!(s.bytes(Face::Georgian).map(|b| b.len()), Some(geo.len()));
         assert_eq!(s.pick('ქ', false).map(|p| p.0), Some(Face::Georgian));
+    }
+
+    #[test]
+    fn stack_prevalidated_pack_and_theme_glyph_cache_roundtrip() {
+        extern crate std;
+        use crate::shared_pool::{pack_pool, required_pool_size, FontSpec, FAMILY_GEIST_SANS};
+        let sans = b"FAKE-GEIST-SANS-400";
+        let specs = [FontSpec { family_hash: FAMILY_GEIST_SANS, weight: 400, italic: false, data: sans }];
+        let n = required_pool_size(&specs).unwrap();
+        let buf: &'static mut [u8] = std::boxed::Box::leak(std::vec![0u8; n].into_boxed_slice());
+        pack_pool(&specs, buf).unwrap();
+
+        let mut s1 = Stack::new();
+        assert!(s1.set_pack(buf));
+        let checksum = s1.pack_checksum().expect("checksum present");
+        let snap = s1.theme_glyph_cache(7, 1, 0xFFE5007D, 0xABCD1234).expect("theme snapshot");
+        let encoded = snap.to_bytes();
+        let decoded = PreMappedThemeGlyphCache::from_bytes(&encoded).expect("valid SXTG");
+        assert_eq!(decoded.font_pack_checksum, checksum);
+
+        let mut s2 = Stack::new();
+        assert!(s2.set_pack_prevalidated(buf, checksum));
+        assert!(!s2.set_pack_prevalidated(buf, checksum ^ 1));
+        assert_eq!(s2.pack_bytes(FAMILY_GEIST_SANS, 400, false), Some(sans.as_slice()));
     }
 }
 

@@ -59,6 +59,9 @@ pub trait DavAccount {
     fn base_url(&self) -> &str;
     /// The Authorization header's value, if the account has credentials.
     fn auth_header(&self) -> Option<String>;
+    /// Optional Leeloo Keychain entry name when credentials live in Keychain
+    /// rather than `password=` (`Basic {{secret <entry> base64}}`).
+    fn keychain_entry(&self) -> Option<&str> { None }
 }
 
 /// An account written in the program's own folder:
@@ -69,8 +72,9 @@ pub trait DavAccount {
 /// password=secret
 /// email=me@example.org
 /// ```
+/// Or with Leeloo Keychain: `entry=calendar.dav.me` (value `user:password` in Keychain).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FileAccount { pub url: String, pub user: String, pub password: String, pub email: String }
+pub struct FileAccount { pub url: String, pub user: String, pub password: String, pub email: String, pub entry: String }
 
 impl FileAccount {
     pub fn parse(text: &str) -> Option<FileAccount> {
@@ -78,7 +82,7 @@ impl FileAccount {
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let v = String::from(v.trim());
-            match k.trim() { "url" => a.url = v, "user" => a.user = v, "password" => a.password = v, "email" => a.email = v, _ => {} }
+            match k.trim() { "url" => a.url = v, "user" => a.user = v, "password" => a.password = v, "email" => a.email = v, "entry" => a.entry = v, _ => {} }
         }
         if split_url(&a.url).is_some() { Some(a) } else { None }
     }
@@ -87,6 +91,9 @@ impl FileAccount {
 impl DavAccount for FileAccount {
     fn base_url(&self) -> &str { &self.url }
     fn auth_header(&self) -> Option<String> {
+        if !self.entry.is_empty() {
+            return Some(alloc::format!("Basic {{{{secret {} base64}}}}", self.entry));
+        }
         if self.user.is_empty() { return None; }
         let mut pair = String::from(&self.user);
         pair.push(':');
@@ -94,6 +101,9 @@ impl DavAccount for FileAccount {
         let mut out = String::from("Basic ");
         out.push_str(&base64(pair.as_bytes()));
         Some(out)
+    }
+    fn keychain_entry(&self) -> Option<&str> {
+        (!self.entry.is_empty()).then_some(self.entry.as_str())
     }
 }
 

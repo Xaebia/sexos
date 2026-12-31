@@ -16,8 +16,9 @@ use climax_core::charts::{
     render_benchmark_charts, render_linux_comparison_chart, render_torture_realtime_chart,
 };
 use climax_core::kernels::{
-    bench_crypto_arx, bench_dsp_f32, bench_pointer_chase_ladder, bench_sha256,
-    bench_stream, bench_tiled_gemm_f32, LatencyStep, StreamResult,
+    bench_crypto_arx, bench_dsp_f32, bench_launch_fastpath, bench_pointer_chase_ladder,
+    bench_sha256, bench_stream, bench_tiled_gemm_f32, LatencyStep, LaunchFastPathResult,
+    StreamResult,
 };
 use climax_core::linux_compare::LinuxComparisonDoc;
 use climax_core::report::SubsystemScores;
@@ -77,6 +78,9 @@ pub struct SuiteResult {
     pub ladder_hops: u64,
     pub ladder_hops_per_sec: f64,
     pub ladder_checksum: u64,
+
+    pub launch_fastpath: LaunchFastPathResult,
+    pub launch_fastpath_elapsed_ms: u64,
 
     pub scores: SubsystemScores,
     pub json_payload: String,
@@ -265,6 +269,9 @@ impl Climax {
                         res.stream_bytes_per_sec / (1024.0 * 1024.0), res.stream_res.bytes_processed, res.stream_elapsed_ms);
                     let _ = writeln!(s, "• Cache/TLB Sattolo Ladder : {:.1} Khops/s ({} hops across {} tiers in {}ms)",
                         res.ladder_hops_per_sec / 1e3, res.ladder_hops, res.ladder_steps.len(), res.ladder_elapsed_ms);
+                    let _ = writeln!(s, "• Launch Fast-Path Cache   : {} iters in {}ms ({} B cold -> {} B fast)",
+                        res.launch_fastpath.iterations, res.launch_fastpath_elapsed_ms,
+                        res.launch_fastpath.bytes_hashed_cold, res.launch_fastpath.bytes_touched_fast);
                     let _ = writeln!(s, "--------------------------------------------------------");
                     let _ = writeln!(s, "Composite Score: {} | CPU: {} | SHA: {} | GEMM: {} | DSP: {} | Mem: {} | Lat: {}",
                         res.scores.composite, res.scores.cpu_int, res.scores.sha256, res.scores.gemm_fp, res.scores.dsp_fp,
@@ -421,6 +428,12 @@ impl Climax {
         let ladder_ck: u64 = ladder_steps.iter().map(|s| s.checksum as u64).sum();
         let ladder_hops_per_sec = (ladder_hops as f64) / ((ladder_elapsed_ms.max(1) as f64) / 1000.0);
 
+        // 7. Zero-copy App Launch & Warm ELF/LUBE Fast Path
+        let t0 = now_ms();
+        let launch_fastpath = bench_launch_fastpath(1_000);
+        let t1 = now_ms();
+        let launch_fastpath_elapsed_ms = t1.saturating_sub(t0);
+
         let scores = SubsystemScores::compute(
             arx_ops,
             sha_ops,
@@ -466,6 +479,8 @@ impl Climax {
             ladder_hops,
             ladder_hops_per_sec,
             ladder_checksum: ladder_ck,
+            launch_fastpath,
+            launch_fastpath_elapsed_ms,
             scores,
             json_payload,
         };

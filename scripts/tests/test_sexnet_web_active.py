@@ -22,7 +22,8 @@ const RESOLVE_HOLD_TICKS: u64 = 5_000;
 #[derive(Clone, Copy, PartialEq, Eq)] enum OpenState { Opening, Open, PeerClosed, Closed }
 #[derive(Clone, Copy, PartialEq, Eq)] enum Stage { Handshake, Ready, Finished }
 #[derive(Clone, Copy, PartialEq, Eq)] enum SecurePhase { Connecting, Handshake, Exchange, Done }
-struct SecureResolve { phase: SecurePhase }
+struct SecureResolve { phase: SecurePhase, started_at: u64 }
+struct PlainResolveSlot { started_at: u64 }
 struct Session { stage: Stage, wire_room: usize, rx_offered: usize, to_emit: Vec<u8> }
 impl Session {
     fn stage(&self) -> Stage { self.stage }
@@ -80,8 +81,8 @@ impl Slot {
 }
 struct Service {
     slots: Vec<Slot>,
-    resolving: Option<(Identity, u64)>,
-    secure_resolve: Option<SecureResolve>,
+    plain_resolves: Vec<PlainResolveSlot>,
+    secure_resolves: Vec<SecureResolve>,
 }
 impl Service {
 ''' + active_fn + r'''
@@ -90,7 +91,7 @@ fn id() -> Identity { Identity { pd: 12, task: 1 } }
 #[test] fn idle_and_unowned_slots_stay_inactive() {
     let mut s = Slot::empty();
     s.owner = Some((id(), 0));
-    let svc = Service { slots: vec![Slot::empty(), s], resolving: None, secure_resolve: None };
+    let svc = Service { slots: vec![Slot::empty(), s], plain_resolves: vec![], secure_resolves: vec![] };
     let e = Engine { states: vec![OpenState::Closed, OpenState::Open], active: vec![true, false], rx: vec![], send_result: Ok(0), _p: core::marker::PhantomData };
     assert!(!svc.active(&e, 100));
 }
@@ -98,7 +99,7 @@ fn id() -> Identity { Identity { pd: 12, task: 1 } }
     let mut s = Slot::empty();
     s.owner = Some((id(), 0));
     s.last_active_at = Some(100);
-    let svc = Service { slots: vec![s], resolving: None, secure_resolve: None };
+    let svc = Service { slots: vec![s], plain_resolves: vec![], secure_resolves: vec![] };
     let e = Engine { states: vec![OpenState::Open], active: vec![true], rx: vec![], send_result: Ok(0), _p: core::marker::PhantomData };
     assert!(svc.active(&e, 100));
     assert!(svc.active(&e, 100 + RESOLVE_HOLD_TICKS - 1));
@@ -110,7 +111,7 @@ fn id() -> Identity { Identity { pd: 12, task: 1 } }
     s.tls = Some(Session { stage: Stage::Handshake, wire_room: 0, rx_offered: 0, to_emit: vec![] });
     s.tls_started_at = Some(50);
     s.last_active_at = Some(50);
-    let svc = Service { slots: vec![s], resolving: None, secure_resolve: None };
+    let svc = Service { slots: vec![s], plain_resolves: vec![], secure_resolves: vec![] };
     let e = Engine { states: vec![OpenState::Open], active: vec![false], rx: vec![], send_result: Ok(0), _p: core::marker::PhantomData };
     assert!(svc.active(&e, 50 + RESOLVE_HOLD_TICKS - 1));
     assert!(!svc.active(&e, 50 + RESOLVE_HOLD_TICKS));
@@ -122,7 +123,7 @@ fn id() -> Identity { Identity { pd: 12, task: 1 } }
     s.last_active_at = Some(100);
     s.out_at = 0;
     s.out_len = 16;
-    let svc = Service { slots: vec![s], resolving: None, secure_resolve: None };
+    let svc = Service { slots: vec![s], plain_resolves: vec![], secure_resolves: vec![] };
     for closed in [OpenState::PeerClosed, OpenState::Closed] {
         let e = Engine { states: vec![closed], active: vec![false], rx: vec![], send_result: Err(()), _p: core::marker::PhantomData };
         assert!(!svc.active(&e, 100));
@@ -146,19 +147,16 @@ fn id() -> Identity { Identity { pd: 12, task: 1 } }
 }
 #[test] fn secure_and_plain_resolve_respect_done_and_resolve_hold_ticks() {
     let e = Engine { states: vec![], active: vec![], rx: vec![], send_result: Ok(0), _p: core::marker::PhantomData };
-    let plain = Service { slots: vec![], resolving: Some((id(), 10)), secure_resolve: None };
+    let plain = Service { slots: vec![], plain_resolves: vec![PlainResolveSlot { started_at: 10 }], secure_resolves: vec![] };
     assert!(plain.active(&e, 10 + RESOLVE_HOLD_TICKS - 1));
     assert!(!plain.active(&e, 10 + RESOLVE_HOLD_TICKS));
 
-    let sec_live = Service { slots: vec![], resolving: Some((id(), 10)), secure_resolve: Some(SecureResolve { phase: SecurePhase::Handshake }) };
+    let sec_live = Service { slots: vec![], plain_resolves: vec![], secure_resolves: vec![SecureResolve { phase: SecurePhase::Handshake, started_at: 10 }] };
     assert!(sec_live.active(&e, 10 + RESOLVE_HOLD_TICKS - 1));
     assert!(!sec_live.active(&e, 10 + RESOLVE_HOLD_TICKS));
 
-    let sec_done = Service { slots: vec![], resolving: Some((id(), 10)), secure_resolve: Some(SecureResolve { phase: SecurePhase::Done }) };
+    let sec_done = Service { slots: vec![], plain_resolves: vec![], secure_resolves: vec![SecureResolve { phase: SecurePhase::Done, started_at: 10 }] };
     assert!(!sec_done.active(&e, 10));
-
-    let sec_orphan = Service { slots: vec![], resolving: None, secure_resolve: Some(SecureResolve { phase: SecurePhase::Exchange }) };
-    assert!(!sec_orphan.active(&e, 10));
 }
 '''
         with tempfile.TemporaryDirectory() as d:

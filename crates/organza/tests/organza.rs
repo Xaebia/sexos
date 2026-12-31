@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use organza::cpu::{self, channel_diff, mul255, over, scale};
 use organza::push::{inc_header, Push};
-use organza::scene::{encode, Item, Layer};
+use organza::scene::{encode, Item, Layer, Scaled};
 use organza::twod::{m, Format, Op, Rect, Surface, TwoD, SUBCHANNEL};
 
 /// (subchannel, method, data) triples back out of a pushbuffer.
@@ -140,10 +140,10 @@ fn wire_roundtrip_and_checks() {
     use organza::wire::*;
     let mut page = vec![0u8; PAGE_BYTES];
     let h = Header { sequence: 42, target: 1, clip: Rect::new(0, 0, 4000, 4000), sources: 0, items: 0 };
-    let src = [Source { kind: SourceKind::AppPage, row: 3, page: 1, opaque: true, width: 640, height: 400, pitch: 2560, va: 0x7000_0000, program: 77 }];
+    let src = [Source { kind: SourceKind::AppPage, row: 3, page: 1, opaque: true, width: 640, height: 400, pitch: 2560, va: 0x7000_0000, program: 77, offset: 0 }];
     let items = [
-        WireItem { source: 0, op: Op::Copy, alpha: 255, dst: Rect::new(0, 0, 1920, 36), sx: 0, sy: 0, color: 0xff181018 },
-        WireItem { source: 1, op: Op::Copy, alpha: 255, dst: Rect::new(-20, 100, 640, 400), sx: 0, sy: 0, color: 0 },
+        WireItem { source: 0, op: Op::Copy, alpha: 255, dst: Rect::new(0, 0, 1920, 36), sx: 0, sy: 0, color: 0xff181018, sw: 0, sh: 0 },
+        WireItem { source: 1, op: Op::Copy, alpha: 255, dst: Rect::new(-20, 100, 640, 400), sx: 0, sy: 0, color: 0, sw: 0, sh: 0 },
     ];
     assert!(Page::encode(&mut page, &h, &src, &items));
     let mut s = [None; MAX_SOURCES];
@@ -159,6 +159,26 @@ fn wire_roundtrip_and_checks() {
     assert!(Page::encode(&mut page, &h, &src, &bad));
     assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
     page[0] = 0;
+    assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
+}
+
+#[test]
+fn wire_client_image_roundtrip_and_checks() {
+    use organza::wire::*;
+    let mut page = vec![0u8; PAGE_BYTES];
+    let h = Header { sequence: 7, target: 0, clip: Rect::new(0, 0, 1920, 1080), sources: 0, items: 0 };
+    let img = Source { kind: SourceKind::ClientImage, row: 2, page: 0, opaque: true, width: 1280, height: 720,
+        pitch: 5120, va: 0x51, program: 61, offset: 0x40_0000 };
+    let items = [WireItem { source: 1, op: Op::Copy, alpha: 255, dst: Rect::new(100, 80, 1280, 720), sx: 0, sy: 0, color: 0, sw: 0, sh: 0 }];
+    let mut s = [None; MAX_SOURCES];
+    let mut it = [None; MAX_ITEMS];
+    assert!(Page::encode(&mut page, &h, &[img], &items));
+    assert_eq!(Page::decode(&page, 1920, 1080, &mut s, &mut it).unwrap().sources, 1);
+    assert_eq!(s[0], Some(img));
+    // A client image must name its program and a 4-byte aligned offset.
+    assert!(Page::encode(&mut page, &h, &[Source { program: 0, ..img }], &items));
+    assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
+    assert!(Page::encode(&mut page, &h, &[Source { offset: 2, ..img }], &items));
     assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
 }
 
@@ -240,5 +260,58 @@ mod deferred {
         }
         for y in 0..6 { for x in 0..100 { assert_eq!(cover[y][x], u8::from(!(y == 3 && (30..40).contains(&x)))); } }
         assert!(n <= 5);
+    }
+}
+
+#[test]
+fn scaled_image_upscales_in_one_copy() {
+    // A 1280x720 game image stretched to a 1920x1080 window at (100, 50);
+    // Display hands the visible part as a piece at stretched position (ox, oy).
+    let img = Surface { va: 0x3_0000_0000, pitch: 5120, width: 1280, height: 720, format: Format::Xrgb8888 };
+    let target = Surface::packed(0x1_0000_0000, 2560, 1440, Format::Xrgb8888);
+    let sc = Scaled { src: img, shown_w: 1920, shown_h: 1080, dst: Rect::new(100 + 960, 50, 960, 1080),
+        ox: 960, oy: 0, op: Op::Copy, alpha: 255 };
+    let mut words = [0u32; 512];
+    let mut p = Push::new(&mut words);
+    let mut e = TwoD::new();
+    encode(&mut e, &mut p, &target, Rect::new(0, 0, 2560, 1440), &[Item::Scaled(sc)]);
+    let s = decode(p.words());
+    let du = (1280u64 << 32) / 1920;
+    let dv = (720u64 << 32) / 1080;
+    assert_eq!(last(&s, m::SET_PIXELS_FROM_MEMORY_DU_DX_FRAC), Some(du as u32));
+    // Source x0 = 960 stretched pixels in = 640 image pixels (32.32), y0 = 0.
+    let x0 = 960 * du;
+    let at = s.iter().rposition(|t| t.1 == m::SET_PIXELS_FROM_MEMORY_SRC_X0_FRAC).unwrap();
+    assert_eq!((s[at].2, s[at + 1].2, s[at + 2].2, s[at + 3].2), (x0 as u32, (x0 >> 32) as u32, 0, 0));
+    assert_eq!(dv >> 32, 0);
+    // Clipping by the frame trims dst and moves the stretched origin with it.
+    let clip = Rect::new(0, 0, 1500, 1000);
+    assert_eq!(sc.placed(&clip), Some((Rect::new(1060, 50, 440, 950), 960, 0)));
+    let left = Scaled { dst: Rect::new(-20, 0, 960, 540), ox: 0, oy: 0, ..sc };
+    assert_eq!(left.placed(&clip), Some((Rect::new(0, 0, 940, 540), 20, 0)));
+    // CPU reference samples the image pixel under each centre: stretched x 1500
+    // of a 1.5x stretch is image x 1000.
+    let px = cpu::compose_pixel(&[Item::Scaled(sc)], &Rect::new(0, 0, 2560, 1440), 100 + 1500, 50, 0,
+        |_, u, v| (u as u32) << 8 | v as u32);
+    assert_eq!(px, 0xff00_0000 | 1000 << 8);
+}
+
+#[test]
+fn wire_scaled_item_roundtrip_and_checks() {
+    use organza::wire::*;
+    let mut page = vec![0u8; PAGE_BYTES];
+    let h = Header { sequence: 9, target: 0, clip: Rect::new(0, 0, 1920, 1080), sources: 0, items: 0 };
+    let img = Source { kind: SourceKind::ClientImage, row: 2, page: 0, opaque: true, width: 1280, height: 720,
+        pitch: 5120, va: 0x51, program: 61, offset: 0 };
+    let item = WireItem { source: 1, op: Op::Copy, alpha: 255, dst: Rect::new(0, 0, 1920, 1080), sx: 0, sy: 0, color: 0, sw: 1920, sh: 1080 };
+    let mut s = [None; MAX_SOURCES];
+    let mut it = [None; MAX_ITEMS];
+    assert!(Page::encode(&mut page, &h, &[img], &[item]));
+    Page::decode(&page, 1920, 1080, &mut s, &mut it).unwrap();
+    assert_eq!(it[0], Some(item));
+    // Only one of the two stretch sizes, or a stretched fill, is refused.
+    for bad in [WireItem { sh: 0, ..item }, WireItem { source: 0, ..item }] {
+        assert!(Page::encode(&mut page, &h, &[img], &[bad]));
+        assert!(Page::decode(&page, 1920, 1080, &mut s, &mut it).is_none());
     }
 }

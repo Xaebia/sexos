@@ -17,7 +17,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::sm86::{Ctl, Instr, Op, OpR, Pred, PT, RZ};
+use crate::sm86::{Ctl, Instr, Op, OpR, Pred, PT, RZ, TRACE_IN, TRACE_OUT};
 
 /// Cycles until a fixed-latency result may be read by most instructions: the slowest
 /// pair in NVIDIA's Ampere table, as Mesa publishes it (NAK sm80_instr_latencies.rs,
@@ -103,8 +103,10 @@ fn is_fence<R>(op: &OpR<R>) -> bool {
 /// The fewest cycles an instruction holds the issue slot (ptxas: branches, EXIT, BSYNC
 /// and BAR 5; ops that set a scoreboard 2, so the next instruction may wait on it).
 fn min_stall(op: &Op) -> u8 {
-    if matches!(op, OpR::Membar { .. }) {
+    if matches!(op, OpR::Membar { .. } | OpR::TtuOpen { .. }) {
         6
+    } else if matches!(op, OpR::TtuFuse { .. }) {
+        4
     } else if is_control(op) {
         5
     } else if op.variable_latency() {
@@ -194,22 +196,64 @@ fn pad_long_latency(code: Vec<Instr>) -> Vec<Instr> {
         k += 1 + insert_after[j] as usize;
     }
     at[n] = k;
-    let target = |j: usize, rel: i64| (j as i64 + 1 + rel / 16) as usize;
     let mut out = Vec::with_capacity(k);
-    for (j, mut i) in code.into_iter().enumerate() {
-        match &mut i.op {
-            OpR::Bra { rel } | OpR::Bssy { rel, .. } => {
-                let t = target(j, *rel);
-                *rel = (at[t] as i64 - at[j] as i64 - 1) * 16;
-            }
-            _ => {}
-        }
-        out.push(i);
+    for (j, i) in code.iter().enumerate() {
+        out.push(*i);
         if insert_after[j] {
             out.push(Instr::new(OpR::Nop));
         }
     }
+    move_branches(&code, &at, &mut out);
     out
+}
+
+/// Writes out every [`OpR::Trace`] as a session with the ray tracing cores.
+pub fn open_traces(code: Vec<Instr>) -> Vec<Instr> {
+    let mut at = Vec::with_capacity(code.len() + 1);
+    let mut out: Vec<Instr> = Vec::with_capacity(code.len());
+    for i in &code {
+        at.push(out.len());
+        let OpR::Trace { s, d, first } = i.op else {
+            out.push(*i);
+            continue;
+        };
+        let pair = |r: u8| if r == RZ { RZ } else { r + 2 };
+        let start = out.len();
+        out.push(Instr::new(OpR::TtuOpen { dual: s[3] != RZ }));
+        out.push(Instr::new(OpR::Nop));
+        out.push(Instr::new(OpR::TtuFuse { n: 0 }));
+        for (slot, a) in TRACE_IN.into_iter().zip(s).filter(|x| x.1 != RZ) {
+            let (pred, pred_not) = match slot {
+                0x10 | 0x18 | 0x19 => (first.0, !first.1),
+                0x20 => first,
+                _ => (PT, false),
+            };
+            out.push(Instr { pred, pred_not, ..Instr::new(OpR::TtuSt { slot, a, b: pair(a) }) });
+        }
+        out.push(Instr::new(OpR::TtuGo));
+        for (slot, d) in TRACE_OUT.into_iter().zip(d) {
+            let close = slot == 0x30;
+            if d != RZ || close {
+                out.push(Instr::new(OpR::TtuLd { d, d2: pair(d), slot, close }));
+            }
+        }
+        out[start + 2].op = OpR::TtuFuse { n: (out.len() - start - 3) as u8 };
+    }
+    at.push(out.len());
+    move_branches(&code, &at, &mut out);
+    out
+}
+
+/// Points the branches of `code` right again in `out`, where instruction `k` is at `at[k]`.
+fn move_branches(code: &[Instr], at: &[usize], out: &mut [Instr]) {
+    for (j, i) in code.iter().enumerate() {
+        if let OpR::Bra { rel } | OpR::Bssy { rel, .. } = i.op {
+            let to = at[(j as i64 + 1 + rel / 16) as usize];
+            if let OpR::Bra { rel } | OpR::Bssy { rel, .. } = &mut out[at[j]].op {
+                *rel = (to as i64 - at[j] as i64 - 1) * 16;
+            }
+        }
+    }
 }
 
 /// Sets every instruction's control bits. Branch offsets must already be final.
@@ -241,8 +285,9 @@ pub fn schedule(code: Vec<Instr>) -> Vec<Instr> {
             need = need.max(max_ready);
             wait = ALL_SBS;
         }
-        if matches!(code[j].op, OpR::CctlIvall) {
-            // As ptxas: only once every earlier access has finished.
+        if matches!(code[j].op, OpR::CctlIvall | OpR::TtuOpen { .. }) {
+            // As ptxas: only once every earlier access has finished. (A session with the
+            // cores starts with everything it stores at hand.)
             wait = ALL_SBS;
         }
         if j > 0 && matches!(code[j - 1].op, OpR::Bra { .. }) {
@@ -386,6 +431,10 @@ pub fn verify(code: &[Instr]) -> Result<(), String> {
         let u = uses(i);
         let c = i.ctl;
         let at = |what: &str| format!("{j:#06x}: {what} ({:?})", i.op);
+        if c.wait != 0 && matches!(i.op, OpR::TtuSt { .. } | OpR::TtuGo | OpR::TtuLd { .. }) {
+            // nvdisasm refuses it.
+            return Err(at("waits inside a session with the ray tracing cores"));
+        }
         for m in s.pend_w.iter_mut().chain(s.pend_r.iter_mut()) {
             *m &= !c.wait;
         }
@@ -509,6 +558,7 @@ pub fn pinned_op<R>(op: &OpR<R>) -> bool {
     matches!(
         op,
         OpR::Bra { .. } | OpR::Exit | OpR::ExitWith { .. } | OpR::Kil | OpR::MovOut { .. } | OpR::Bssy { .. } | OpR::Bsync { .. } | OpR::Break { .. } | OpR::BarSync
+            | OpR::Trace { .. } | OpR::TtuOpen { .. } | OpR::TtuFuse { .. } | OpR::TtuSt { .. } | OpR::TtuGo | OpR::TtuLd { .. }
     ) || is_fence(op)
 }
 

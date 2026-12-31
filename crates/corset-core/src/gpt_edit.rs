@@ -54,6 +54,9 @@ impl GptEditor {
     /// Recovers transparently from backup GPT if primary GPT is corrupted.
     pub fn open<D: BlockIo + ?Sized>(dev: &mut D) -> Result<Self, CorsetError> {
         let sector_size = dev.sector_size();
+        if sector_size == 0 || sector_size > 1024 * 1024 {
+            return Err(CorsetError::UnsupportedSectorSize(sector_size));
+        }
         let total_sectors = dev.sector_count();
         if total_sectors < 68 {
             return Err(CorsetError::InvalidParameter("device too small for GPT"));
@@ -119,6 +122,9 @@ impl GptEditor {
         disk_guid: Option<Guid>,
     ) -> Result<Self, CorsetError> {
         let sector_size = dev.sector_size();
+        if sector_size == 0 || sector_size > 1024 * 1024 {
+            return Err(CorsetError::UnsupportedSectorSize(sector_size));
+        }
         let total_sectors = dev.sector_count();
         if total_sectors < 68 + 2048 {
             return Err(CorsetError::InvalidParameter("device too small to initialize GPT"));
@@ -312,10 +318,7 @@ impl GptEditor {
 
     /// Grow a partition into adjacent trailing free space.
     pub fn grow_partition(&mut self, index: usize, additional_sectors: u64) -> Result<u64, CorsetError> {
-        if additional_sectors == 0 {
-            return Ok(self.entries[index].sector_count());
-        }
-        let (first, old_last) = {
+        let (first, old_last, current_sectors) = {
             let entry = self
                 .entries
                 .get(index)
@@ -323,8 +326,11 @@ impl GptEditor {
             if !entry.is_used() {
                 return Err(CorsetError::NotFound("partition slot is empty"));
             }
-            (entry.first_lba, entry.last_lba)
+            (entry.first_lba, entry.last_lba, entry.sector_count())
         };
+        if additional_sectors == 0 {
+            return Ok(current_sectors);
+        }
 
         let new_last = old_last
             .checked_add(additional_sectors)
@@ -363,10 +369,7 @@ impl GptEditor {
         reduce_by_sectors: u64,
         min_allowed_sectors: u64,
     ) -> Result<u64, CorsetError> {
-        if reduce_by_sectors == 0 {
-            return Ok(self.entries[index].sector_count());
-        }
-        let (first, old_last) = {
+        let (first, current_sectors) = {
             let entry = self
                 .entries
                 .get(index)
@@ -374,10 +377,12 @@ impl GptEditor {
             if !entry.is_used() {
                 return Err(CorsetError::NotFound("partition slot is empty"));
             }
-            (entry.first_lba, entry.last_lba)
+            (entry.first_lba, entry.sector_count())
         };
+        if reduce_by_sectors == 0 {
+            return Ok(current_sectors);
+        }
 
-        let current_sectors = old_last - first + 1;
         if reduce_by_sectors >= current_sectors {
             return Err(CorsetError::PartitionShrinkTooSmall {
                 requested: 0,

@@ -1,0 +1,37 @@
+# PR 1549: Accessibility end-to-end (persisted settings IDs 71-77, semantic high contrast,
+# dynamic font/cursor/fractional scaling, and Kaleidoscope Web DOM -> Whisper screen reader).
+name = "pr-1549"
+about = "Settings + Kaleidoscope launch cleanly under accessibility wiring without crashes on x17"
+proof = "P3"
+
+[[step]]
+send = "status"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+send = "run settings"
+wait = 8
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+# [settings.load] lands in the hw boot log, not the session log (x17 run v519).
+send = "hw settings.load"
+wait = 6
+expect = ['\[settings\.load\] generation=\d+ failed=0']
+
+[[step]]
+shot = "pr-1549-settings.png"
+
+[[step]]
+send = "run kaleidoscope data:text/html,%3Ctitle%3EA11y%3C/title%3E%3Cbutton%3EFocus%20me%3C/button%3E"
+wait = 10
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT']
+
+[[step]]
+shot = "pr-1549-kaleidoscope.png"
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'settings', 'kaleidoscope', 'sexdisplay', 'silk-shell']

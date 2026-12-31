@@ -90,20 +90,72 @@ impl XshConnection {
         for part in bytes.chunks(CHUNK) { self.send(&[Frame::Data { stream, lane, bytes: part.to_vec() }]); }
     }
 
+    fn max_frame_len(&self) -> usize {
+        match self.state { State::Hello => 4096, State::Auth(_) => 16 << 10, _ => MAX_RECORD }
+    }
+
     /// Takes bytes from the client. `Err` ends the connection (output may hold a goodbye).
-    pub fn receive(&mut self, bytes: &[u8]) -> Result<(), ()> {
-        self.input.extend_from_slice(bytes);
-        loop {
-            if self.closed() { return Err(()); }
-            if self.input.len() < 4 { return Ok(()); }
+    pub fn receive(&mut self, mut bytes: &[u8]) -> Result<(), ()> {
+        if self.closed() { return Err(()); }
+        if !self.input.is_empty() {
+            if self.input.len() < 4 {
+                let take = (4 - self.input.len()).min(bytes.len());
+                self.input.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if self.input.len() < 4 { return Ok(()); }
+            }
             let len = u32::from_be_bytes([self.input[0], self.input[1], self.input[2], self.input[3]]) as usize;
-            let most = match self.state { State::Hello => 4096, State::Auth(_) => 16 << 10, _ => MAX_RECORD };
-            if len > most { self.state = State::Closed; return Err(()); }
-            if self.input.len() < 4 + len { return Ok(()); }
-            let message: Vec<u8> = self.input[4..4 + len].to_vec();
-            self.input.drain(..4 + len);
-            self.step(&message);
+            if len > self.max_frame_len() {
+                self.input.clear();
+                self.state = State::Closed;
+                return Err(());
+            }
+            let Some(total) = 4usize.checked_add(len) else {
+                self.input.clear();
+                self.state = State::Closed;
+                return Err(());
+            };
+            let need = total.saturating_sub(self.input.len());
+            if bytes.len() < need {
+                self.input.extend_from_slice(bytes);
+                return Ok(());
+            }
+            self.input.extend_from_slice(&bytes[..need]);
+            bytes = &bytes[need..];
+            let message = std::mem::take(&mut self.input);
+            self.step(&message[4..total]);
+            if self.closed() { return Err(()); }
         }
+
+        while !bytes.is_empty() {
+            if self.closed() { self.input.clear(); return Err(()); }
+            if bytes.len() < 4 {
+                self.input.extend_from_slice(bytes);
+                return Ok(());
+            }
+            let len = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            if len > self.max_frame_len() {
+                self.input.clear();
+                self.state = State::Closed;
+                return Err(());
+            }
+            let Some(total) = 4usize.checked_add(len) else {
+                self.input.clear();
+                self.state = State::Closed;
+                return Err(());
+            };
+            if bytes.len() < total {
+                self.input.extend_from_slice(bytes);
+                return Ok(());
+            }
+            self.step(&bytes[4..total]);
+            if self.closed() {
+                self.input.clear();
+                return Err(());
+            }
+            bytes = &bytes[total..];
+        }
+        Ok(())
     }
 
     fn step(&mut self, message: &[u8]) {
@@ -220,6 +272,7 @@ impl XshConnection {
             Frame::Ping { number } => self.send(&[Frame::Pong { number }]),
             Frame::Bye { .. } => {
                 self.streams.clear();
+                self.input.clear();
                 self.state = State::Closed;
             }
             _ => {}

@@ -32,17 +32,229 @@ impl Lang {
     pub fn comment(self) -> &'static [u8] {
         match self { Lang::Python | Lang::Shell | Lang::Toml => b"#", Lang::Markdown | Lang::Plain => b"#", _ => b"//" }
     }
-    fn keywords(self) -> &'static [&'static str] {
+    fn is_keyword(self, word: &[u8]) -> bool {
+        let len = word.len();
+        if !(2..=11).contains(&len) {
+            return false;
+        }
+        let b0 = word[0];
         match self {
-            Lang::Rust => &["as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "yield"],
-            Lang::C => &["auto", "break", "case", "char", "class", "const", "continue", "default", "do", "double", "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "namespace", "new", "nullptr", "private", "public", "return", "short", "signed", "sizeof", "static", "struct", "switch", "template", "typedef", "union", "unsigned", "void", "volatile", "while", "#include", "#define", "#if", "#endif", "#ifdef", "#ifndef"],
-            Lang::Js => &["async", "await", "break", "case", "catch", "class", "const", "continue", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "interface", "let", "new", "null", "of", "return", "static", "super", "switch", "this", "throw", "true", "try", "type", "typeof", "undefined", "var", "void", "while", "yield"],
-            Lang::Python => &["and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "None", "nonlocal", "not", "or", "pass", "raise", "return", "True", "try", "while", "with", "yield"],
-            Lang::Shell => &["case", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function", "if", "in", "local", "return", "then", "until", "while"],
-            Lang::Go => &["break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch", "type", "var", "nil", "true", "false"],
-            Lang::Zig => &["const", "var", "fn", "pub", "return", "if", "else", "while", "for", "switch", "struct", "enum", "union", "try", "catch", "defer", "errdefer", "comptime", "true", "false", "null", "undefined"],
-            Lang::Toml => &["true", "false"],
-            _ => &[],
+            Lang::Rust => match (len, b0) {
+                (2, b'a') => word == b"as",
+                (2, b'f') => word == b"fn",
+                (2, b'i') => matches!(word, b"if" | b"in"),
+                (3, b'd') => word == b"dyn",
+                (3, b'f') => word == b"for",
+                (3, b'l') => word == b"let",
+                (3, b'm') => matches!(word, b"mod" | b"mut"),
+                (3, b'p') => word == b"pub",
+                (3, b'r') => word == b"ref",
+                (3, b'u') => word == b"use",
+                (4, b'e') => matches!(word, b"else" | b"enum"),
+                (4, b'i') => word == b"impl",
+                (4, b'l') => word == b"loop",
+                (4, b'm') => word == b"move",
+                (4, b's') => word == b"self",
+                (4, b'S') => word == b"Self",
+                (4, b't') => matches!(word, b"true" | b"type"),
+                (5, b'a') => matches!(word, b"async" | b"await"),
+                (5, b'b') => word == b"break",
+                (5, b'c') => matches!(word, b"const" | b"crate"),
+                (5, b'f') => word == b"false",
+                (5, b'm') => word == b"match",
+                (5, b's') => word == b"super",
+                (5, b't') => word == b"trait",
+                (5, b'w') => matches!(word, b"where" | b"while"),
+                (5, b'y') => word == b"yield",
+                (6, b'e') => word == b"extern",
+                (6, b'r') => word == b"return",
+                (6, b's') => matches!(word, b"static" | b"struct"),
+                (6, b'u') => word == b"unsafe",
+                (8, b'c') => word == b"continue",
+                _ => false,
+            },
+            Lang::C => match (len, b0) {
+                (2, b'd') => word == b"do",
+                (2, b'i') => word == b"if",
+                (3, b'f') => word == b"for",
+                (3, b'i') => word == b"int",
+                (3, b'n') => word == b"new",
+                (3, b'#') => word == b"#if",
+                (4, b'a') => word == b"auto",
+                (4, b'c') => matches!(word, b"case" | b"char"),
+                (4, b'e') => matches!(word, b"else" | b"enum"),
+                (4, b'g') => word == b"goto",
+                (4, b'l') => word == b"long",
+                (4, b'v') => word == b"void",
+                (5, b'b') => word == b"break",
+                (5, b'c') => matches!(word, b"class" | b"const"),
+                (5, b'f') => word == b"float",
+                (5, b's') => word == b"short",
+                (5, b'u') => word == b"union",
+                (5, b'w') => word == b"while",
+                (6, b'd') => word == b"double",
+                (6, b'e') => word == b"extern",
+                (6, b'i') => word == b"inline",
+                (6, b'p') => word == b"public",
+                (6, b'r') => word == b"return",
+                (6, b's') => matches!(word, b"signed" | b"sizeof" | b"static" | b"struct" | b"switch"),
+                (6, b'#') => matches!(word, b"#endif" | b"#ifdef"),
+                (7, b'd') => word == b"default",
+                (7, b'n') => word == b"nullptr",
+                (7, b'p') => word == b"private",
+                (7, b't') => word == b"typedef",
+                (7, b'#') => matches!(word, b"#define" | b"#ifndef"),
+                (8, b'c') => word == b"continue",
+                (8, b't') => word == b"template",
+                (8, b'u') => word == b"unsigned",
+                (8, b'v') => word == b"volatile",
+                (8, b'#') => word == b"#include",
+                (9, b'n') => word == b"namespace",
+                _ => false,
+            },
+            Lang::Js => match (len, b0) {
+                (2, b'd') => word == b"do",
+                (2, b'i') => matches!(word, b"if" | b"in"),
+                (2, b'o') => word == b"of",
+                (3, b'f') => word == b"for",
+                (3, b'l') => word == b"let",
+                (3, b'n') => word == b"new",
+                (3, b't') => word == b"try",
+                (3, b'v') => word == b"var",
+                (4, b'c') => word == b"case",
+                (4, b'e') => word == b"else",
+                (4, b'n') => word == b"null",
+                (4, b't') => matches!(word, b"this" | b"true" | b"type"),
+                (4, b'v') => word == b"void",
+                (5, b'a') => matches!(word, b"async" | b"await"),
+                (5, b'b') => word == b"break",
+                (5, b'c') => matches!(word, b"catch" | b"class" | b"const"),
+                (5, b'f') => word == b"false",
+                (5, b's') => word == b"super",
+                (5, b't') => word == b"throw",
+                (5, b'w') => word == b"while",
+                (5, b'y') => word == b"yield",
+                (6, b'd') => word == b"delete",
+                (6, b'e') => word == b"export",
+                (6, b'i') => word == b"import",
+                (6, b'r') => word == b"return",
+                (6, b's') => matches!(word, b"static" | b"switch"),
+                (6, b't') => word == b"typeof",
+                (7, b'd') => word == b"default",
+                (7, b'e') => word == b"extends",
+                (7, b'f') => word == b"finally",
+                (8, b'c') => word == b"continue",
+                (8, b'f') => word == b"function",
+                (9, b'i') => word == b"interface",
+                (9, b'u') => word == b"undefined",
+                (10, b'i') => word == b"instanceof",
+                _ => false,
+            },
+            Lang::Python => match (len, b0) {
+                (2, b'a') => word == b"as",
+                (2, b'i') => matches!(word, b"if" | b"in" | b"is"),
+                (2, b'o') => word == b"or",
+                (3, b'a') => word == b"and",
+                (3, b'd') => matches!(word, b"def" | b"del"),
+                (3, b'f') => word == b"for",
+                (3, b'n') => word == b"not",
+                (3, b't') => word == b"try",
+                (4, b'e') => matches!(word, b"elif" | b"else"),
+                (4, b'f') => word == b"from",
+                (4, b'N') => word == b"None",
+                (4, b'p') => word == b"pass",
+                (4, b'T') => word == b"True",
+                (4, b'w') => word == b"with",
+                (5, b'a') => matches!(word, b"async" | b"await"),
+                (5, b'b') => word == b"break",
+                (5, b'c') => word == b"class",
+                (5, b'F') => word == b"False",
+                (5, b'r') => word == b"raise",
+                (5, b'w') => word == b"while",
+                (5, b'y') => word == b"yield",
+                (6, b'a') => word == b"assert",
+                (6, b'e') => word == b"except",
+                (6, b'g') => word == b"global",
+                (6, b'i') => word == b"import",
+                (6, b'l') => word == b"lambda",
+                (6, b'r') => word == b"return",
+                (7, b'f') => word == b"finally",
+                (8, b'c') => word == b"continue",
+                (8, b'n') => word == b"nonlocal",
+                _ => false,
+            },
+            Lang::Shell => match (len, b0) {
+                (2, b'd') => word == b"do",
+                (2, b'f') => word == b"fi",
+                (2, b'i') => matches!(word, b"if" | b"in"),
+                (3, b'f') => word == b"for",
+                (4, b'c') => word == b"case",
+                (4, b'd') => word == b"done",
+                (4, b'e') => matches!(word, b"elif" | b"else" | b"esac"),
+                (4, b't') => word == b"then",
+                (5, b'l') => word == b"local",
+                (5, b'u') => word == b"until",
+                (5, b'w') => word == b"while",
+                (6, b'e') => word == b"export",
+                (6, b'r') => word == b"return",
+                (8, b'f') => word == b"function",
+                _ => false,
+            },
+            Lang::Go => match (len, b0) {
+                (2, b'g') => word == b"go",
+                (2, b'i') => word == b"if",
+                (3, b'f') => word == b"for",
+                (3, b'm') => word == b"map",
+                (3, b'n') => word == b"nil",
+                (3, b'v') => word == b"var",
+                (4, b'c') => matches!(word, b"case" | b"chan"),
+                (4, b'e') => word == b"else",
+                (4, b'f') => word == b"func",
+                (4, b'g') => word == b"goto",
+                (4, b't') => matches!(word, b"true" | b"type"),
+                (5, b'b') => word == b"break",
+                (5, b'c') => word == b"const",
+                (5, b'd') => word == b"defer",
+                (5, b'f') => word == b"false",
+                (5, b'r') => word == b"range",
+                (6, b'i') => word == b"import",
+                (6, b'r') => word == b"return",
+                (6, b's') => matches!(word, b"select" | b"struct" | b"switch"),
+                (7, b'd') => word == b"default",
+                (7, b'p') => word == b"package",
+                (8, b'c') => word == b"continue",
+                (9, b'i') => word == b"interface",
+                (11, b'f') => word == b"fallthrough",
+                _ => false,
+            },
+            Lang::Zig => match (len, b0) {
+                (2, b'f') => word == b"fn",
+                (2, b'i') => word == b"if",
+                (3, b'f') => word == b"for",
+                (3, b'p') => word == b"pub",
+                (3, b't') => word == b"try",
+                (3, b'v') => word == b"var",
+                (4, b'e') => matches!(word, b"else" | b"enum"),
+                (4, b'n') => word == b"null",
+                (4, b't') => word == b"true",
+                (5, b'c') => matches!(word, b"catch" | b"const"),
+                (5, b'd') => word == b"defer",
+                (5, b'f') => word == b"false",
+                (5, b'u') => word == b"union",
+                (5, b'w') => word == b"while",
+                (6, b'r') => word == b"return",
+                (6, b's') => matches!(word, b"struct" | b"switch"),
+                (8, b'c') => word == b"comptime",
+                (8, b'e') => word == b"errdefer",
+                (9, b'u') => word == b"undefined",
+                _ => false,
+            },
+            Lang::Toml => match (len, b0) {
+                (4, b't') => word == b"true",
+                (5, b'f') => word == b"false",
+                _ => false,
+            },
+            Lang::Plain | Lang::Markdown => false,
         }
     }
     fn block_comments(self) -> bool { matches!(self, Lang::Rust | Lang::C | Lang::Js | Lang::Go) }
@@ -62,12 +274,14 @@ fn rust_raw_string_start(text: &[u8], start: usize) -> Option<(usize, u8)> {
 
 fn rust_raw_string_end(text: &[u8], start: usize, hashes: u8) -> Option<usize> {
     let mut at = start;
-    while at < text.len() {
-        if text[at] == b'"' && text.get(at + 1..at + 1 + hashes as usize)
-            .is_some_and(|suffix| suffix.iter().all(|b| *b == b'#')) {
-            return Some(at + 1 + hashes as usize);
+    let h = hashes as usize;
+    while let Some(rel) = text.get(at..).and_then(|s| memchr::memchr(b'"', s)) {
+        let q = at + rel;
+        let end = q.checked_add(1 + h)?;
+        if text.get(q + 1..end).is_some_and(|suffix| suffix.iter().all(|b| *b == b'#')) {
+            return Some(end);
         }
-        at += 1;
+        at = q + 1;
     }
     None
 }
@@ -98,7 +312,10 @@ fn python_f_string_end(text: &[u8], start: usize) -> Option<usize> {
 /// Color simple references in a complete, one-line f-string. Escaped braces
 /// and expressions needing Python parsing stay within the string span.
 fn python_inline_f_string(text: &[u8], start: usize, end: usize, out: &mut Vec<(usize, usize, Kind)>) {
-    let quote = (start..end).find(|&at| matches!(text[at], b'\'' | b'"')).unwrap();
+    let Some(quote) = (start..end).find(|&at| matches!(text[at], b'\'' | b'"')) else {
+        if end > start { out.push((start, end, Kind::String)); }
+        return;
+    };
     let (mut at, mut segment) = (quote + 1, start);
     while at + 1 < end {
         if text[at] == b'\\' { at = (at + 2).min(end - 1); continue; }
@@ -112,8 +329,7 @@ fn python_inline_f_string(text: &[u8], start: usize, end: usize, out: &mut Vec<(
                 if after < end - 1 && text[after] == b'}' {
                     if at > segment { out.push((segment, at, Kind::String)); }
                     out.push((at, begin, Kind::Punct));
-                    let word = core::str::from_utf8(&text[begin..after]).unwrap_or("");
-                    let kind = if Lang::Python.keywords().contains(&word) { Kind::Keyword }
+                    let kind = if Lang::Python.is_keyword(&text[begin..after]) { Kind::Keyword }
                         else if text[begin].is_ascii_uppercase() { Kind::Type } else { Kind::Plain };
                     out.push((begin, after, kind));
                     out.push((after, after + 1, Kind::Punct));
@@ -150,8 +366,7 @@ fn js_inline_template(text: &[u8], start: usize, out: &mut Vec<(usize, usize, Ki
                 if after < end && text[after] == b'}' {
                     if i > segment { out.push((segment, i, Kind::String)); }
                     out.push((i, begin, Kind::Punct));
-                    let word = core::str::from_utf8(&text[begin..after]).unwrap_or("");
-                    let kind = if Lang::Js.keywords().contains(&word) { Kind::Keyword }
+                    let kind = if Lang::Js.is_keyword(&text[begin..after]) { Kind::Keyword }
                         else if text[begin].is_ascii_uppercase() { Kind::Type } else { Kind::Plain };
                     out.push((begin, after, kind));
                     out.push((after, after + 1, Kind::Punct));
@@ -167,34 +382,49 @@ fn js_inline_template(text: &[u8], start: usize, out: &mut Vec<(usize, usize, Ki
     Some(end + 1)
 }
 
+const IDENT_CONT: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        t[b] = (b as u8).is_ascii_alphanumeric() || b as u8 == b'_' || b >= 0x80;
+        b += 1;
+    }
+    t
+};
+
 /// Colours one line and returns the state carried into the next line.
 pub fn line_state(lang: Lang, text: &[u8], state: State, out: &mut Vec<(usize, usize, Kind)>) -> State {
     out.clear();
     let n = text.len();
     let mut i = 0;
-    let mut state = state;
-    let kws = lang.keywords();
     let push = |out: &mut Vec<(usize, usize, Kind)>, a: usize, b: usize, k: Kind| if b > a { out.push((a, b, k)) };
     if lang == Lang::Markdown {
         let k = if text.starts_with(b"#") { Kind::Keyword } else if text.starts_with(b"```") || text.starts_with(b"    ") { Kind::String } else if text.starts_with(b"> ") { Kind::Comment } else { Kind::Plain };
         push(out, 0, n, k);
         return State::Normal;
     }
+    match state {
+        State::RustRawString(hashes) => match rust_raw_string_end(text, 0, hashes) {
+            Some(end) => { push(out, 0, end, Kind::String); i = end; }
+            None => { push(out, 0, n, Kind::String); return state; }
+        },
+        State::BlockComment => match memchr::memmem::find(text, b"*/").map(|p| p + 2) {
+            Some(e) => { push(out, 0, e, Kind::Comment); i = e; }
+            None => { push(out, 0, n, Kind::Comment); return state; }
+        },
+        State::Normal => {}
+    }
+    let block_comments = lang.block_comments();
+    let is_plain = lang == Lang::Plain;
+    let hash_comment = matches!(lang, Lang::Python | Lang::Shell | Lang::Toml);
     while i < n {
-        if let State::RustRawString(hashes) = state {
-            match rust_raw_string_end(text, i, hashes) {
-                Some(end) => { push(out, i, end, Kind::String); i = end; state = State::Normal; }
-                None => { push(out, i, n, Kind::String); return state; }
-            }
-            continue;
-        }
-        if state == State::BlockComment {
-            let end = text[i..].windows(2).position(|w| w == b"*/").map(|p| i + p + 2);
-            match end { Some(e) => { push(out, i, e, Kind::Comment); i = e; state = State::Normal; } None => { push(out, i, n, Kind::Comment); return state; } }
-            continue;
-        }
         let c = text[i];
-        if lang == Lang::Rust {
+        if c <= b' ' {
+            i += 1;
+            while i < n && text[i] <= b' ' { i += 1; }
+            continue;
+        }
+        if lang == Lang::Rust && matches!(c, b'b' | b'r') {
             if let Some((body, hashes)) = rust_raw_string_start(text, i) {
                 match rust_raw_string_end(text, body, hashes) {
                     Some(end) => { push(out, i, end, Kind::String); i = end; }
@@ -203,7 +433,7 @@ pub fn line_state(lang: Lang, text: &[u8], state: State, out: &mut Vec<(usize, u
                 continue;
             }
         }
-        if lang == Lang::Python {
+        if lang == Lang::Python && matches!(c, b'f' | b'F' | b'r' | b'R') {
             if let Some(end) = python_f_string_end(text, i) {
                 python_inline_f_string(text, i, end, out);
                 i = end;
@@ -213,14 +443,20 @@ pub fn line_state(lang: Lang, text: &[u8], state: State, out: &mut Vec<(usize, u
         if lang == Lang::Js && c == b'`' {
             if let Some(end) = js_inline_template(text, i, out) { i = end; continue; }
         }
-        let line_comment = match lang {
-            Lang::Python | Lang::Shell | Lang::Toml => c == b'#',
-            Lang::Plain => false,
-            _ => text[i..].starts_with(b"//"),
-        };
-        if line_comment { push(out, i, n, Kind::Comment); return State::Normal; }
-        if lang.block_comments() && text[i..].starts_with(b"/*") { let s = i; i += 2; let end = text[i..].windows(2).position(|w| w == b"*/").map(|p| i + p + 2); match end { Some(e) => { push(out, s, e, Kind::Comment); i = e; } None => { push(out, s, n, Kind::Comment); return State::BlockComment; } } continue; }
-        if lang != Lang::Plain && (c == b'"' || c == b'\'' || c == b'`') {
+        if (hash_comment && c == b'#') || (!hash_comment && !is_plain && c == b'/' && text.get(i + 1) == Some(&b'/')) {
+            push(out, i, n, Kind::Comment);
+            return State::Normal;
+        }
+        if block_comments && c == b'/' && text.get(i + 1) == Some(&b'*') {
+            let s = i;
+            i += 2;
+            match memchr::memmem::find(&text[i..], b"*/").map(|p| i + p + 2) {
+                Some(e) => { push(out, s, e, Kind::Comment); i = e; }
+                None => { push(out, s, n, Kind::Comment); return State::BlockComment; }
+            }
+            continue;
+        }
+        if !is_plain && (c == b'"' || c == b'\'' || c == b'`') {
             // A Rust lifetime ('a) is not a string.
             if lang == Lang::Rust && c == b'\'' && text.get(i + 2).is_some_and(|b| *b != b'\'') && text.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic()) {
                 let s = i; i += 1; while i < n && (text[i].is_ascii_alphanumeric() || text[i] == b'_') { i += 1; } push(out, s, i, Kind::Type); continue;
@@ -237,23 +473,23 @@ pub fn line_state(lang: Lang, text: &[u8], state: State, out: &mut Vec<(usize, u
             push(out, s, i, Kind::Number);
             continue;
         }
-        if c.is_ascii_alphabetic() || c == b'_' || c == b'#' || c >= 0x80 {
+        if IDENT_CONT[c as usize] || c == b'#' {
             let s = i;
             i += 1;
-            while i < n && (text[i].is_ascii_alphanumeric() || text[i] == b'_' || text[i] >= 0x80) { i += 1; }
+            while i < n && IDENT_CONT[text[i] as usize] { i += 1; }
             if lang == Lang::Rust && text.get(i) == Some(&b'!') { i += 1; push(out, s, i, Kind::Function); continue; }
-            let word = core::str::from_utf8(&text[s..i]).unwrap_or("");
-            let kind = if kws.contains(&word) { Kind::Keyword }
-                else if lang != Lang::Plain && word.as_bytes()[0].is_ascii_uppercase() { Kind::Type }
-                else if lang != Lang::Plain && text.get(i) == Some(&b'(') { Kind::Function }
+            let word = &text[s..i];
+            let kind = if lang.is_keyword(word) { Kind::Keyword }
+                else if !is_plain && c.is_ascii_uppercase() { Kind::Type }
+                else if !is_plain && text.get(i) == Some(&b'(') { Kind::Function }
                 else { Kind::Plain };
             push(out, s, i, kind);
             continue;
         }
-        if lang != Lang::Plain && c.is_ascii_punctuation() { push(out, i, i + 1, Kind::Punct); }
+        if !is_plain && c.is_ascii_punctuation() { push(out, i, i + 1, Kind::Punct); }
         i += 1;
     }
-    state
+    State::Normal
 }
 
 /// Compatibility entry point for callers that only track block comments.
