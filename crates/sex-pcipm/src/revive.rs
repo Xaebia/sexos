@@ -4,12 +4,13 @@
 //! addresses. The port says so by itself: it has seen link training (Link Bandwidth
 //! Management Status) and still has no active link.
 //!
-//! [`revive`] holds such a port at 2.5 GT/s and trains again, then tries higher speeds
-//! one at a time and goes back when one fails. [`place`] opens the port's memory window
+//! [`start`] holds such a port at 2.5 GT/s and trains again, without waiting, so BOOT does
+//! other work meanwhile; [`finish`] waits for the link, then tries higher speeds one at a
+//! time and goes back when one fails. [`place`] opens the port's memory window
 //! and puts the device's memory BARs into it. The rule for spotting and restarting the
 //! link is Linux's (drivers/pci/quirks.c `pcie_failed_link_retrain`, read only); trying
 //! higher speeds again is ours.
-use crate::{exists, pcie, reg, update16, Bdf, Config};
+use crate::{exists, pcie, pcie_has_v2, read_ok, reg, update16, Bdf, Config};
 use sex_hotplug::plan::{self, Bar, Node, Placed, Window};
 
 const LNKCAP_REPORTS_ACTIVE: u32 = 1 << 20;
@@ -27,8 +28,6 @@ const NEXT_MS: u32 = 200;
 const BUSY_MS: u32 = 50;
 /// How long a device behind a link that is up may take to answer (Linux's 1 s).
 const ANSWER_MS: u32 = 1000;
-/// PCIe 6.6.1: no config request in the first 100 ms after the link came up.
-const SETTLE_US: u32 = 100_000;
 /// Fastest speed tried again. The x17's drive comes back at 8 GT/s; 16 GT/s fails again
 /// after 200 ms, and BOOT waits for it.
 const FASTEST: u32 = 3;
@@ -45,7 +44,8 @@ pub struct Revived {
 
 fn wait<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, mask: u32, want: u32, ms: u32) -> bool {
     for _ in 0..ms {
-        if c.read(port, at + reg::EXP_LNKCTL) & mask == want { return true; }
+        let Some(v) = read_ok(c, port, at + reg::EXP_LNKCTL) else { return false };
+        if v & mask == want { return true; }
         c.delay_us(1000);
     }
     false
@@ -53,57 +53,73 @@ fn wait<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, mask: u32, want: u32,
 
 /// Trains the link again with `gen` as its target speed; true when it is up after it.
 fn train<C: Config + ?Sized>(c: &mut C, port: Bdf, at: u16, gen: u32, ms: u32) -> bool {
-    update16(c, port, at + reg::EXP_LNKCTL2, 0xF, gen);
+    if update16(c, port, at + reg::EXP_LNKCTL2, 0xF, gen).is_none() { return false; }
     wait(c, port, at, TRAINING, 0, BUSY_MS);
-    let control = c.read(port, at + reg::EXP_LNKCTL) & 0xFFFF;
+    let Some(raw) = read_ok(c, port, at + reg::EXP_LNKCTL) else { return false };
     // The status half's 1 forgets the training seen so far.
-    c.write(port, at + reg::EXP_LNKCTL, control | RETRAIN | TRAINED_BEFORE);
+    c.write(port, at + reg::EXP_LNKCTL, (raw & 0xFFFF) | RETRAIN | TRAINED_BEFORE);
     // A link that is already up shows the training a little later.
     c.delay_us(10_000);
     wait(c, port, at, TRAINING | ACTIVE, ACTIVE, ms)
 }
 
-fn answers<C: Config + ?Sized>(c: &mut C, child: Bdf) -> bool {
-    for _ in 0..ANSWER_MS / 10 {
-        // 0xffff0001: the device is there and still busy (Configuration Request Retry).
-        if exists(c, child) && c.read(child, 0) & 0xFFFF != 1 { return true; }
-        c.delay_us(10_000);
+/// The device's id once it answers. It left reset at power-on, seconds ago, so the 100 ms
+/// PCIe 6.6.1 asks for after a reset have passed; Linux asks at once here too.
+fn answer<C: Config + ?Sized>(c: &mut C, child: Bdf) -> Option<u32> {
+    for _ in 0..ANSWER_MS {
+        let id = c.read(child, 0);
+        // All ones: not there yet. 0xffff0001: there and still busy (Request Retry).
+        if !matches!(id & 0xFFFF, 0 | 1 | 0xFFFF) { return Some(id); }
+        c.delay_us(1000);
     }
-    false
+    None
 }
 
-/// Brings up the link below `port` if it failed to train. None: nothing to do, or it
-/// stays down (its speed setting is then as it was).
-pub fn revive<C: Config + ?Sized>(c: &mut C, port: Bdf) -> Option<Revived> {
-    let (at, kind) = pcie(c, port)?;
-    if kind != reg::TYPE_ROOT_PORT && kind != reg::TYPE_DOWNSTREAM { return None; }
-    let cap = c.read(port, at + reg::EXP_LNKCAP);
-    let status = c.read(port, at + reg::EXP_LNKCTL);
-    if cap & LNKCAP_REPORTS_ACTIVE == 0 || status & (TRAINED_BEFORE | ACTIVE) != TRAINED_BEFORE { return None; }
-    let bus = (c.read(port, reg::SECONDARY_BUS) >> 8) as u8;
-    if bus <= port.bus { return None; }
-    let child = Bdf::new(bus, 0, 0);
-    let before = c.read(port, at + reg::EXP_LNKCTL2) & 0xF;
-    if !train(c, port, at, 1, FIRST_MS) {
+/// A port [`start`] trains again, and the target speed it had.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Started { pub port: Bdf, before: u32 }
+
+fn pcie_v2<C: Config + ?Sized>(c: &mut C, port: Bdf) -> Option<(u16, u8)> {
+    pcie(c, port).filter(|&(at, _)| pcie_has_v2(c, port, at))
+}
+
+/// Trains the link below `port` again if it failed to train. None: nothing to do.
+pub fn start<C: Config + ?Sized>(c: &mut C, port: Bdf) -> Option<Started> {
+    let (at, _) = pcie_v2(c, port).filter(|&(_, k)| k == reg::TYPE_ROOT_PORT || k == reg::TYPE_DOWNSTREAM)?;
+    let status = read_ok(c, port, at + reg::EXP_LNKCTL)?;
+    let cap = read_ok(c, port, at + reg::EXP_LNKCAP)?;
+    let sec = read_ok(c, port, reg::SECONDARY_BUS)?;
+    let before = read_ok(c, port, at + reg::EXP_LNKCTL2)? & 0xF;
+    if cap & LNKCAP_REPORTS_ACTIVE == 0 || status & (TRAINED_BEFORE | ACTIVE) != TRAINED_BEFORE || (sec >> 8) as u8 <= port.bus { return None; }
+    update16(c, port, at + reg::EXP_LNKCTL2, 0xF, 1)?;
+    // A port busy training may miss this: `finish` then asks again.
+    c.write(port, at + reg::EXP_LNKCTL, status & 0xFFFF | RETRAIN | TRAINED_BEFORE);
+    Some(Started { port, before })
+}
+
+/// Waits for the link [`start`] trains and makes it as fast as it can be. None: it stays
+/// down (its speed setting is then as it was).
+pub fn finish<C: Config + ?Sized>(c: &mut C, Started { port, before }: Started) -> Option<Revived> {
+    let (at, _) = pcie_v2(c, port)?;
+    let (cap, sec) = (read_ok(c, port, at + reg::EXP_LNKCAP)?, read_ok(c, port, reg::SECONDARY_BUS)?);
+    let child = Bdf::new((sec >> 8) as u8, 0, 0);
+    if !wait(c, port, at, TRAINING | ACTIVE, ACTIVE, BUSY_MS) && !train(c, port, at, 1, FIRST_MS) {
         train(c, port, at, before, 0);
         return None;
     }
-    c.delay_us(SETTLE_US);
-    if !answers(c, child) { return None; }
-    let id = c.read(child, 0);
+    let id = answer(c, child)?;
     let (mut good, mut failed_gen) = (1, 0);
     for gen in 3..=(cap & 0xF).min(FASTEST) {
         let up = train(c, port, at, gen, NEXT_MS);
-        let got = c.read(port, at + reg::EXP_LNKCTL) >> 16 & 0xF;
-        if up && got == gen && c.read(child, 0) == id { good = gen; continue; }
+        let got = read_ok(c, port, at + reg::EXP_LNKCTL).map_or(0, |r| r >> 16 & 0xF);
+        if up && got == gen && answer(c, child) == Some(id) { good = gen; continue; }
         failed_gen = gen;
         // The link may have gone down, and the device with it: both start again.
         if !train(c, port, at, good, NEXT_MS) && !train(c, port, at, 1, FIRST_MS) { return None; }
-        c.delay_us(SETTLE_US);
-        if !answers(c, child) { return None; }
+        answer(c, child)?;
         break;
     }
-    let status = c.read(port, at + reg::EXP_LNKCTL) >> 16;
+    let status = read_ok(c, port, at + reg::EXP_LNKCTL)? >> 16;
     Some(Revived { child, gen: status & 0xF, width: status >> 4 & 0x3F, failed_gen })
 }
 
@@ -113,6 +129,7 @@ pub fn revive<C: Config + ?Sized>(c: &mut C, port: Bdf) -> Option<Revived> {
 /// so none has to be probed.
 /// The host bridge's own range (`_CRS`) is not known this early: the place is a guess.
 pub fn free_window<C: Config + ?Sized>(c: &mut C, bus: u8, size: u64, claimed: impl Fn(u64, u64) -> bool) -> Option<Window> {
+    if size == 0 || !size.is_power_of_two() || size >= 1 << 32 { return None; }
     let mut taken = [Window::default(); 64];
     let (mut n, mut lowest) = (0, u64::MAX);
     let mut take = |w: Window| {
@@ -122,7 +139,8 @@ pub fn free_window<C: Config + ?Sized>(c: &mut C, bus: u8, size: u64, claimed: i
     for i in 0..=255u8 {
         let f = Bdf::new(bus, i >> 3, i & 7);
         if !exists(c, f) { continue; }
-        if c.read(f, reg::HEADER) >> 16 & 0x7F == 1 {
+        let Some(hdr) = read_ok(c, f, reg::HEADER) else { continue };
+        if hdr >> 16 & 0x7F == 1 {
             let (mem, pref) = plan::windows(c.read(f, 0x20), c.read(f, 0x24), c.read(f, 0x28), c.read(f, 0x2C));
             if mem.is_open() { lowest = lowest.min(mem.base); }
             take(mem)?;
@@ -130,10 +148,9 @@ pub fn free_window<C: Config + ?Sized>(c: &mut C, bus: u8, size: u64, claimed: i
         } else {
             let mut wide = false;
             for at in (0x10..0x28).step_by(4) {
-                let low = c.read(f, at);
-                let upper = wide;
-                wide = low & 7 == 4 && !upper;
-                if upper || low & 1 != 0 || low & !15 == 0 || (wide && c.read(f, at + 4) != 0) { continue; }
+                let (low, upper) = (c.read(f, at), wide);
+                wide = low != u32::MAX && low & 7 == 4 && !upper && at < 0x24;
+                if upper || low == u32::MAX || low & 1 != 0 || low & !15 == 0 || (wide && c.read(f, at + 4) != 0) { continue; }
                 let base = (low & !15) as u64;
                 take(Window { base, size: 1 << base.trailing_zeros() })?;
             }
@@ -141,8 +158,9 @@ pub fn free_window<C: Config + ?Sized>(c: &mut C, bus: u8, size: u64, claimed: i
     }
     let mut base = lowest.checked_sub(size).filter(|_| lowest < 1 << 32)? & !(size - 1);
     for _ in 0..256 {
+        let end = base.checked_add(size)?;
         if claimed(base, size) { return None; }
-        if !taken[..n].iter().any(|t| t.base < base + size && base < t.base + t.size) { return Some(Window { base, size }); }
+        if !taken[..n].iter().any(|t| t.base < end && base < t.base.saturating_add(t.size)) { return Some(Window { base, size }); }
         base = base.checked_sub(size)?;
     }
     None
@@ -160,18 +178,17 @@ pub fn place<C: Config + ?Sized>(c: &mut C, port: Bdf, child: Bdf, window: Optio
 }
 
 fn assign<C: Config + ?Sized>(c: &mut C, port: Bdf, child: Bdf, window: Window) -> bool {
-    if c.read(child, reg::HEADER) >> 16 & 0x7F != 0 { return false; }
+    if !exists(c, child) || !read_ok(c, child, reg::HEADER).is_some_and(|h| h >> 16 & 0x7F == 0) { return false; }
     c.write(child, reg::COMMAND, 0);
-    let mut bars = [Bar::default(); 6];
-    let mut i = 0;
+    let (mut bars, mut i) = ([Bar::default(); 6], 0);
     while i < 6 {
         let at = 0x10 + i as u16 * 4;
-        let low = c.read(child, at);
+        let Some(low) = read_ok(c, child, at) else { return false };
         let wide = low & 7 == 4 && i < 5;
         c.write(child, at, u32::MAX);
         if wide { c.write(child, at + 4, u32::MAX); }
-        let high = if wide { c.read(child, at + 4) } else { 0 };
-        bars[i] = plan::bar_size(low, c.read(child, at), high).unwrap_or_default();
+        let Some(probe_low) = read_ok(c, child, at) else { return false };
+        bars[i] = plan::bar_size(low, probe_low, if wide { c.read(child, at + 4) } else { 0 }).unwrap_or_default();
         c.write(child, at, 0);
         if wide { c.write(child, at + 4, 0); }
         i += if wide { 2 } else { 1 };

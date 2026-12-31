@@ -14,6 +14,10 @@ use std::rc::Rc;
 const DENIED: &str = "not allowed by this key's caps";
 /// The largest file `open` and friends read whole.
 const MAX_FILE: usize = 32 << 20;
+/// Cap initial pre-allocation in `read_file` so a sparse or forged `Meta.size`
+/// cannot trigger a 32 MiB upfront heap allocation before reading any bytes.
+const INITIAL_READ_CAP: usize = 64 << 10;
+const READ_CHUNK: usize = 1 << 20;
 const MAX_LINE: usize = 4096;
 const NO_PROGRAMS: &[u8] = b"programs cannot be started over xsh yet\n";
 
@@ -81,13 +85,17 @@ impl Host for CapHost {
         let files = self.files.borrow();
         let m = files.stat(path).map_err(why)?;
         if m.dir { return Err("that is a folder".to_string()); }
-        if m.size as usize > MAX_FILE { return Err("too large to read whole here (32 MiB at most); fetch it with xsh get".to_string()); }
-        let mut out = Vec::with_capacity(m.size as usize);
+        if m.size > MAX_FILE as u64 { return Err("too large to read whole here (32 MiB at most); fetch it with xsh get".to_string()); }
+        let initial_cap = usize::try_from(m.size).unwrap_or(INITIAL_READ_CAP).min(INITIAL_READ_CAP);
+        let mut out = Vec::new();
+        out.try_reserve(initial_cap).map_err(|_| "not enough memory to read file".to_string())?;
         loop {
-            let piece = files.read(path, out.len() as u64, 1 << 20).map_err(why)?;
+            let piece = files.read(path, out.len() as u64, READ_CHUNK).map_err(why)?;
             if piece.is_empty() { return Ok(out); }
+            let new_len = out.len().checked_add(piece.len()).ok_or_else(|| "too large to read whole here".to_string())?;
+            if new_len > MAX_FILE { return Err("too large to read whole here".to_string()); }
+            out.try_reserve(piece.len()).map_err(|_| "not enough memory to read file".to_string())?;
             out.extend_from_slice(&piece);
-            if out.len() > MAX_FILE { return Err("too large to read whole here".to_string()); }
         }
     }
     fn write_file(&mut self, path: &str, data: &[u8], append: bool) -> Result<(), String> {

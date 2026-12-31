@@ -6,12 +6,13 @@
 //!
 //! * may this request go out? ([`Engine::check`]): network filters (`||ads.example^`,
 //!   `/banner/*$image,third-party`, `@@` exceptions, `$domain=`, `$important`), found
-//!   through an open-addressed token index with zero per-request heap allocations on
-//!   the hot path;
-//! * what should a page hide? ([`Engine::hidden`], [`Engine::css`]): element hiding
-//!   (`##.ad-slot`, `example.com##.promo`, `#@#` exceptions). Generic selectors are
-//!   kept by the class or id they need, so only those whose class or id is on the
-//!   page are sent to its style sheets.
+//!   through an open-addressed load-balanced token index with zero per-request heap
+//!   allocations on the hot path;
+//! * what should a page hide? ([`Engine::hidden_for`], [`Engine::css_for`],
+//!   [`Engine::hidden`], [`Engine::css`]): element hiding (`##.ad-slot`,
+//!   `example.com##.promo`, `#@#` exceptions). Generic selectors are indexed in flat
+//!   open-addressed class and id maps backed by a contiguous arena, so only selectors
+//!   matching the page's active classes and ids are emitted.
 //!
 //! Kaleidoscope uses it for every request a page makes, Qupid for the media requests
 //! it makes. Both own their lists and settings; this crate only decides.
@@ -27,7 +28,6 @@ extern crate alloc;
 #[cfg(test)]
 mod tests;
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -154,7 +154,11 @@ impl Domains {
     fn parse(list: &str, sep: char) -> Domains {
         let mut d = Domains::default();
         for e in list.split(sep).map(str::trim).filter(|e| !e.is_empty()) {
-            match e.strip_prefix('~') { Some(n) => d.off.push(n.to_ascii_lowercase()), None => d.on.push(e.to_ascii_lowercase()) }
+            match e.strip_prefix('~') {
+                Some(n) if !n.is_empty() => d.off.push(n.to_ascii_lowercase()),
+                None => d.on.push(e.to_ascii_lowercase()),
+                _ => {}
+            }
         }
         d
     }
@@ -169,16 +173,269 @@ impl Domains {
 
 /// `host` is `d` or below it; `d` ending in `.*` is any public suffix (`google.*`).
 fn domain_matches(host: &str, d: &str) -> bool {
+    if d.is_empty() || host.is_empty() { return false; }
     if let Some(base) = d.strip_suffix(".*") {
+        if base.is_empty() { return false; }
         let Some(suffix) = psl::suffix_str(host) else { return false };
         let Some(rest) = host.strip_suffix(suffix).and_then(|r| r.strip_suffix('.')) else { return false };
-        return rest == base || rest.ends_with(base) && rest.as_bytes()[rest.len() - base.len() - 1] == b'.';
+        return rest == base || rest.len() > base.len() && rest.ends_with(base) && rest.as_bytes()[rest.len() - base.len() - 1] == b'.';
     }
     host == d || host.len() > d.len() && host.ends_with(d) && host.as_bytes()[host.len() - d.len() - 1] == b'.'
 }
 
-/// High bit in `Slot::val` indicates `val & !MULTI_BIT` indexes `TokenMap::overflow`.
+/// High bit in `Slot::val` / `StrEntry::val` indicates `val & !MULTI_BIT` indexes `overflow`.
 const MULTI_BIT: u32 = 0x8000_0000;
+
+/// Hard ingestion bounds so hostile filter lists cannot trigger OOM or `u32` truncation.
+const MAX_FILTER_LINE_BYTES: usize = 16 * 1024;
+const MAX_NETWORK_RULES: usize = 1_000_000;
+const MAX_COSMETIC_RULES: usize = 1_000_000;
+const MAX_TEXT_ARENA_BYTES: usize = 64 * 1024 * 1024;
+/// Duality cap: every `*`-free segment must have `<= DUAL_K` `^` wildcards OR `<= DUAL_K`
+/// literal separator bytes, guaranteeing provable O(DUAL_K * (|s| + |seg|)) matching.
+const DUAL_K: usize = 16;
+
+/// Returns `true` if any `*`-separated segment in `pattern` has both `> DUAL_K` `^`
+/// wildcards and `> DUAL_K` literal separator bytes (including UTF-8 bytes >= 0x80).
+fn exceeds_caret_lit_sep_duality(pattern: &[u8]) -> bool {
+    for seg in pattern.split(|&b| b == b'*') {
+        let (mut n_carets, mut n_lit_seps) = (0usize, 0usize);
+        for &b in seg {
+            if b == b'^' {
+                n_carets += 1;
+            } else if separator(b) {
+                n_lit_seps += 1;
+            }
+            if n_carets > DUAL_K && n_lit_seps > DUAL_K {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Byte span inside a contiguous `String` arena.
+#[derive(Clone, Copy, Default)]
+struct Span {
+    start: u32,
+    len: u32,
+}
+
+impl Span {
+    #[inline(always)]
+    fn slice<'a>(self, arena: &'a str) -> &'a str {
+        let s = self.start as usize;
+        &arena[s..s + self.len as usize]
+    }
+}
+
+#[inline]
+fn push_span(arena: &mut String, text: &str) -> Option<Span> {
+    let start = u32::try_from(arena.len()).ok()?;
+    let len = u32::try_from(text.len()).ok()?;
+    start.checked_add(len)?;
+    arena.push_str(text);
+    Some(Span { start, len })
+}
+
+#[inline]
+fn hash_exact(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &c in bytes {
+        h = (h ^ c as u32).wrapping_mul(0x0100_0193);
+    }
+    finalize_hash(h)
+}
+
+#[derive(Clone, Copy, Default)]
+struct SetSlot {
+    hash: u32,
+    span: Span,
+}
+
+/// Flat open-addressed exact-match string set backed by a contiguous arena (`no_std`).
+#[derive(Default)]
+struct FlatStrSet {
+    arena: String,
+    slots: Vec<SetSlot>,
+    len: usize,
+}
+
+impl FlatStrSet {
+    #[inline]
+    fn is_empty(&self) -> bool { self.len == 0 }
+
+    fn insert(&mut self, s: &str) -> bool {
+        if self.slots.is_empty() {
+            self.slots = vec![SetSlot::default(); 32];
+        } else if (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let h = hash_exact(s.as_bytes());
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.hash == 0 {
+                let Some(span) = push_span(&mut self.arena, s) else { return false };
+                self.slots[idx] = SetSlot { hash: h, span };
+                self.len += 1;
+                return true;
+            }
+            if slot.hash == h && slot.span.slice(&self.arena) == s {
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.slots.len() * 2;
+        let mut new_slots = vec![SetSlot::default(); new_cap];
+        let mask = new_cap - 1;
+        for &slot in &self.slots {
+            if slot.hash == 0 { continue; }
+            let mut idx = (slot.hash as usize) & mask;
+            while new_slots[idx].hash != 0 {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = slot;
+        }
+        self.slots = new_slots;
+    }
+
+    #[inline]
+    fn contains(&self, s: &str) -> bool {
+        if self.len == 0 { return false; }
+        let h = hash_exact(s.as_bytes());
+        let mask = self.slots.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.hash == 0 { return false; }
+            if slot.hash == h && slot.span.slice(&self.arena) == s {
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StrEntry {
+    key: Span,
+    val: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct StrBucket {
+    hash: u32,
+    entry: u32,
+}
+
+/// Flat open-addressed string -> `u32` multi-map with dense sequential iteration.
+/// Single-value keys store their ID inline without an overflow `Vec`.
+#[derive(Default)]
+struct StrIdMap {
+    keys: String,
+    entries: Vec<StrEntry>,
+    buckets: Vec<StrBucket>,
+    overflow: Vec<Vec<u32>>,
+}
+
+impl StrIdMap {
+    #[inline]
+    fn is_empty(&self) -> bool { self.entries.is_empty() }
+
+    fn insert(&mut self, key: &str, id: u32) {
+        if id & MULTI_BIT != 0 { return; }
+        if self.buckets.is_empty() {
+            self.buckets = vec![StrBucket::default(); 64];
+        } else if (self.entries.len() + 1) * 2 > self.buckets.len() {
+            self.grow();
+        }
+        let h = hash_exact(key.as_bytes());
+        let mask = self.buckets.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let b = self.buckets[idx];
+            if b.hash == 0 {
+                let Some(span) = push_span(&mut self.keys, key) else { return };
+                let Some(entry_idx) = u32::try_from(self.entries.len()).ok() else { return };
+                self.entries.push(StrEntry { key: span, val: id });
+                self.buckets[idx] = StrBucket { hash: h, entry: entry_idx };
+                return;
+            }
+            if b.hash == h {
+                let e = &mut self.entries[b.entry as usize];
+                if e.key.slice(&self.keys) == key {
+                    if e.val & MULTI_BIT == 0 {
+                        if e.val == id { return; }
+                        let Ok(oidx) = u32::try_from(self.overflow.len()) else { return };
+                        if oidx & MULTI_BIT != 0 { return; }
+                        self.overflow.push(vec![e.val, id]);
+                        e.val = MULTI_BIT | oidx;
+                    } else {
+                        let list = &mut self.overflow[(e.val & !MULTI_BIT) as usize];
+                        if list.last() != Some(&id) { list.push(id); }
+                    }
+                    return;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.buckets.len() * 2;
+        let mut new_buckets = vec![StrBucket::default(); new_cap];
+        let mask = new_cap - 1;
+        for &b in &self.buckets {
+            if b.hash == 0 { continue; }
+            let mut idx = (b.hash as usize) & mask;
+            while new_buckets[idx].hash != 0 {
+                idx = (idx + 1) & mask;
+            }
+            new_buckets[idx] = b;
+        }
+        self.buckets = new_buckets;
+    }
+
+    #[inline(always)]
+    fn entry_ids<'a>(&'a self, e: &'a StrEntry) -> &'a [u32] {
+        if e.val & MULTI_BIT == 0 {
+            core::slice::from_ref(&e.val)
+        } else {
+            &self.overflow[(e.val & !MULTI_BIT) as usize]
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &str) -> &[u32] {
+        if self.entries.is_empty() { return &[]; }
+        let h = hash_exact(key.as_bytes());
+        let mask = self.buckets.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let b = self.buckets[idx];
+            if b.hash == 0 { return &[]; }
+            if b.hash == h {
+                let e = &self.entries[b.entry as usize];
+                if e.key.slice(&self.keys) == key {
+                    return self.entry_ids(e);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn for_each_entry<'a>(&'a self, mut f: impl FnMut(&'a str, &'a [u32])) {
+        for e in &self.entries {
+            f(e.key.slice(&self.keys), self.entry_ids(e));
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Slot {
@@ -199,7 +456,27 @@ struct TokenMap {
 impl TokenMap {
     fn is_empty(&self) -> bool { self.len == 0 }
 
+    #[inline]
+    fn bucket_len(&self, key: u32) -> usize {
+        if self.slots.is_empty() { return 0; }
+        let mask = self.slots.len() - 1;
+        let mut idx = (key as usize) & mask;
+        loop {
+            let s = self.slots[idx];
+            if s.key == 0 { return 0; }
+            if s.key == key {
+                return if s.val & MULTI_BIT == 0 {
+                    1
+                } else {
+                    self.overflow[(s.val & !MULTI_BIT) as usize].len()
+                };
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
     fn insert(&mut self, key: u32, id: u32) {
+        if id & MULTI_BIT != 0 { return; }
         if self.slots.is_empty() {
             self.slots = vec![Slot::default(); 64];
         } else if (self.len + 1) * 3 > self.slots.len() {
@@ -217,12 +494,13 @@ impl TokenMap {
             if s.key == key {
                 if s.val & MULTI_BIT == 0 {
                     if s.val == id { return; }
-                    let oidx = self.overflow.len() as u32;
+                    let Ok(oidx) = u32::try_from(self.overflow.len()) else { return };
+                    if oidx & MULTI_BIT != 0 { return; }
                     self.overflow.push(vec![s.val, id]);
                     self.slots[idx].val = MULTI_BIT | oidx;
                 } else {
                     let list = &mut self.overflow[(s.val & !MULTI_BIT) as usize];
-                    if !list.contains(&id) { list.push(id); }
+                    if list.last() != Some(&id) { list.push(id); }
                 }
                 return;
             }
@@ -264,24 +542,39 @@ impl TokenMap {
         }
     }
 
-    fn retain_ids(&mut self, dead: &[u32]) {
+    fn retain_ids(&mut self, keep: impl Fn(u32) -> bool) {
         if self.len == 0 { return; }
         let old_slots = core::mem::take(&mut self.slots);
-        let old_overflow = core::mem::take(&mut self.overflow);
+        let mut old_overflow = core::mem::take(&mut self.overflow);
+        let cap = old_slots.len();
+        self.slots = vec![Slot::default(); cap];
         self.len = 0;
+        let mask = cap - 1;
         for s in old_slots {
             if s.key == 0 { continue; }
-            if s.val & MULTI_BIT == 0 {
-                if !dead.contains(&s.val) {
-                    self.insert(s.key, s.val);
-                }
+            let new_val = if s.val & MULTI_BIT == 0 {
+                if !keep(s.val) { continue; }
+                s.val
             } else {
-                for &id in &old_overflow[(s.val & !MULTI_BIT) as usize] {
-                    if !dead.contains(&id) {
-                        self.insert(s.key, id);
+                let mut list = core::mem::take(&mut old_overflow[(s.val & !MULTI_BIT) as usize]);
+                list.retain(|&id| keep(id));
+                match list.len() {
+                    0 => continue,
+                    1 => list[0],
+                    _ => {
+                        let Ok(oidx) = u32::try_from(self.overflow.len()) else { continue };
+                        if oidx & MULTI_BIT != 0 { continue; }
+                        self.overflow.push(list);
+                        MULTI_BIT | oidx
                     }
                 }
+            };
+            let mut idx = (s.key as usize) & mask;
+            while self.slots[idx].key != 0 {
+                idx = (idx + 1) & mask;
             }
+            self.slots[idx] = Slot { key: s.key, val: new_val };
+            self.len += 1;
         }
     }
 
@@ -300,7 +593,7 @@ impl TokenMap {
 }
 
 /// One element hiding rule that names its sites.
-struct Specific { domains: Domains, selector: String, exception: bool }
+struct Specific { domains: Domains, selector: Span, exception: bool }
 
 /// Filter counts, for a settings page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -310,7 +603,7 @@ pub struct Counts { pub network: usize, pub cosmetic: usize, pub skipped: usize 
 #[derive(Default)]
 pub struct Engine {
     nets: Vec<Net>,
-    /// Network filters by the hash of their rarest-looking token.
+    /// Network filters by the hash of their least-crowded whole token.
     index: TokenMap,
     /// Network filters with no usable token: tried on every request.
     untokened: Vec<u32>,
@@ -323,23 +616,32 @@ pub struct Engine {
     /// Filter texts, one string, for reporting which filter matched.
     texts: String,
     text_ends: Vec<u32>,
-    /// Generic hiding selectors keyed by a class (`.x`) or id (`#x`) they need.
-    generic_keyed: BTreeMap<String, Vec<String>>,
+    /// Contiguous arena for all cosmetic selector strings (generic & specific).
+    cosmetic_texts: String,
+    /// Spans of keyed generic selectors referenced by `generic_by_class` / `generic_by_id`.
+    generic_spans: Vec<Span>,
+    /// Generic hiding selectors keyed by class name (without leading `.`).
+    generic_by_class: StrIdMap,
+    /// Generic hiding selectors keyed by id name (without leading `#`).
+    generic_by_id: StrIdMap,
     /// Generic hiding selectors that need no particular class or id.
-    generic_always: Vec<String>,
-    /// Generic selectors excepted everywhere (`#@#.x`).
-    generic_off: Vec<String>,
+    generic_always: Vec<Span>,
+    /// Generic selectors excepted everywhere (`#@#.x`), indexed for O(1) lookup.
+    generic_off: FlatStrSet,
     /// Hiding rules naming sites, by each site named (`google.*` kept as written).
     specific: Vec<Specific>,
-    specific_by_domain: BTreeMap<String, Vec<u32>>,
+    specific_by_domain: StrIdMap,
     has_specific_entity: bool,
     /// Hiding rules naming only sites they don't apply on (`~a.com##.x`).
     specific_negated: Vec<u32>,
     counts: Counts,
-    badfilters: Vec<String>,
+    /// Newly added `$badfilter` targets awaiting application in [`Engine::apply_badfilters`].
+    pending_badfilters: Vec<String>,
+    /// Persistent set of all `$badfilter` targets already applied.
+    applied_badfilters: FlatStrSet,
 }
 
-const SEPARATORS: &[&str] = &["#@?#", "#@$#", "#@#", "#?#", "#$#", "#%#", "##"];
+const SEPARATORS: &[&str] = &["##", "#@#", "#@?#", "#@$#", "#?#", "#$#", "#%#"];
 
 impl Engine {
     pub fn new() -> Engine { Engine::default() }
@@ -356,11 +658,35 @@ impl Engine {
     pub fn add_filter(&mut self, line: &str) -> bool {
         let line = line.trim();
         if line.is_empty() || line.starts_with('!') || line.starts_with('[') { return false; }
-        // Hosts file lines: `0.0.0.0 tracker.example`.
-        if let Some(host) = line.strip_prefix("0.0.0.0 ").or_else(|| line.strip_prefix("127.0.0.1 ")) {
+        if line.len() > MAX_FILTER_LINE_BYTES {
+            self.counts.skipped += 1;
+            return false;
+        }
+        // Hosts file lines: `0.0.0.0 tracker.example` or `127.0.0.1\ttracker.example`.
+        if let Some(host) = line
+            .strip_prefix("0.0.0.0")
+            .or_else(|| line.strip_prefix("127.0.0.1"))
+            .filter(|rest| rest.starts_with([' ', '\t']))
+        {
             let host = host.split('#').next().unwrap_or("").trim();
-            if host.is_empty() || host.contains(char::is_whitespace) || host == "localhost" || host == "0.0.0.0" { return false; }
-            let mut f = String::from("||");
+            if host.is_empty()
+                || host == "."
+                || host == "localhost"
+                || host == "localhost.localdomain"
+                || host == "broadcasthost"
+                || host == "0.0.0.0"
+                || host == "127.0.0.1"
+                || host.contains(|c: char| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || matches!(c, '*' | '^' | '|' | '$' | '/' | '\\' | '@' | '?' | '#' | ':')
+                })
+            {
+                self.counts.skipped += 1;
+                return false;
+            }
+            let mut f = String::with_capacity(host.len() + 3);
+            f.push_str("||");
             f.push_str(host);
             f.push('^');
             return self.add_filter(&f);
@@ -373,18 +699,23 @@ impl Engine {
         ok
     }
 
-    fn keep_text(&mut self, text: &str) -> u32 {
+    fn keep_text(&mut self, text: &str) -> Option<u32> {
+        let new_len = self.texts.len().checked_add(text.len())?;
+        if new_len > MAX_TEXT_ARENA_BYTES { return None; }
+        let end = u32::try_from(new_len).ok()?;
+        let id = u32::try_from(self.text_ends.len()).ok()?;
         self.texts.push_str(text);
-        self.text_ends.push(self.texts.len() as u32);
-        self.text_ends.len() as u32 - 1
+        self.text_ends.push(end);
+        Some(id)
     }
 
     /// The text of the filter a [`Verdict`] names.
     pub fn filter_text(&self, id: u32) -> &str {
-        let net = &self.nets[id as usize];
+        let Some(net) = self.nets.get(id as usize) else { return "" };
         let i = net.text as usize;
+        let Some(&end) = self.text_ends.get(i) else { return "" };
         let start = if i == 0 { 0 } else { self.text_ends[i - 1] as usize };
-        &self.texts[start..self.text_ends[i] as usize]
+        self.texts.get(start..end as usize).unwrap_or("")
     }
 
     fn add_network(&mut self, line: &str) -> bool {
@@ -432,8 +763,16 @@ impl Engine {
                 match (key, neg) {
                     ("third-party" | "3p", false) | ("first-party" | "1p", true) => f.third = Some(true),
                     ("third-party" | "3p", true) | ("first-party" | "1p", false) => f.third = Some(false),
-                    ("domain" | "from", false) => f.domains = Domains::parse(value.unwrap_or(""), '|'),
-                    ("to", false) => f.to = Domains::parse(value.unwrap_or(""), '|'),
+                    ("domain" | "from", false) => {
+                        let parsed = Domains::parse(value.unwrap_or(""), '|');
+                        if parsed.is_empty() { return false; }
+                        f.domains = parsed;
+                    }
+                    ("to", false) => {
+                        let parsed = Domains::parse(value.unwrap_or(""), '|');
+                        if parsed.is_empty() { return false; }
+                        f.to = parsed;
+                    }
                     ("match-case", false) => f.match_case = true,
                     ("important", false) => f.important = true,
                     ("elemhide" | "ehide", false) if exception => f.elemhide = true,
@@ -449,9 +788,15 @@ impl Engine {
         }
         if badfilter {
             let mut target = String::from(&line[..line.len() - options.map_or(0, |o| o.len() + 1)]);
-            let kept: Vec<&str> = options.unwrap_or("").split(',').filter(|o| o.trim() != "badfilter").collect();
-            if !kept.is_empty() { target.push('$'); target.push_str(&kept.join(",")); }
-            self.badfilters.push(target);
+            let mut first_opt = true;
+            for o in options.unwrap_or("").split(',').filter(|o| o.trim() != "badfilter") {
+                target.push(if first_opt { '$' } else { ',' });
+                first_opt = false;
+                target.push_str(o);
+            }
+            if !self.applied_badfilters.contains(&target) {
+                self.pending_badfilters.push(target);
+            }
             return true;
         }
         f.kinds = if on != 0 { on & !off } else if off != 0 { (ALL_BUT_DOCUMENT | Kind::Document as u16) & !off & !(Kind::Document as u16) } else { ALL_BUT_DOCUMENT };
@@ -467,9 +812,42 @@ impl Engine {
         if let Some(p) = pattern.strip_suffix('|') { f.end_anchor = true; pattern = p; }
         let pattern = if f.host_anchor || f.start_anchor { pattern } else { pattern.trim_start_matches('*') };
         let pattern = if f.end_anchor { pattern } else { pattern.trim_end_matches('*') };
-        if pattern.is_empty() && f.domains.is_empty() && f.to.is_empty() && f.third.is_none() && !(f.elemhide || f.generichide) { return false; }
-        f.pattern = if f.match_case { Vec::from(pattern.as_bytes()) } else { pattern.as_bytes().to_ascii_lowercase() };
-        let token = best_token(&f.pattern, f.host_anchor || f.start_anchor, f.end_anchor);
+        if pattern.bytes().all(|b| b == b'*') && f.domains.is_empty() && f.to.is_empty() && f.third.is_none() && !(f.elemhide || f.generichide) { return false; }
+        // Suppress rules already cancelled by a previously applied `$badfilter`.
+        if !self.applied_badfilters.is_empty() && self.applied_badfilters.contains(line) {
+            return true;
+        }
+        // Lowercase (unless match_case) and collapse consecutive `*` wildcards in one pass.
+        f.pattern = Vec::with_capacity(pattern.len());
+        let mut prev_star = false;
+        for &b in pattern.as_bytes() {
+            if b == b'*' {
+                if prev_star { continue; }
+                prev_star = true;
+                f.pattern.push(b'*');
+            } else {
+                prev_star = false;
+                f.pattern.push(if f.match_case { b } else { b.to_ascii_lowercase() });
+            }
+        }
+        if f.pattern.iter().any(|&b| b == b'^') && exceeds_caret_lit_sep_duality(&f.pattern) {
+            return false;
+        }
+        let anchored_start = f.host_anchor || f.start_anchor;
+        let anchored_end = f.end_anchor;
+        let is_doc_exc = f.exception && (f.kinds & Kind::Document as u16) != 0;
+        let is_net_rule = !f.exception || (f.kinds & ALL_BUT_DOCUMENT) != 0;
+        // Select least-crowded whole token BEFORE stripping trailing `^` for PureDomain.
+        let doc_token = if is_doc_exc {
+            best_token(&f.pattern, anchored_start, anchored_end, &self.doc_index)
+        } else {
+            None
+        };
+        let net_token = if is_net_rule {
+            best_token(&f.pattern, anchored_start, anchored_end, &self.index)
+        } else {
+            None
+        };
         // Classify fast-path match modes.
         if f.host_anchor && !f.end_anchor && !f.match_case && f.pattern.len() >= 2 && f.pattern.ends_with(b"^") {
             let dom = &f.pattern[..f.pattern.len() - 1];
@@ -482,47 +860,81 @@ impl Engine {
         {
             f.mode = MatchMode::PureSubstr;
         }
-        let id = self.nets.len() as u32;
-        let is_doc_exc = f.exception && (f.kinds & Kind::Document as u16) != 0;
-        let is_net_rule = !f.exception || (f.kinds & ALL_BUT_DOCUMENT) != 0;
+        if self.nets.len() >= MAX_NETWORK_RULES { return false; }
+        let Ok(id) = u32::try_from(self.nets.len()) else { return false };
+        if id & MULTI_BIT != 0 { return false; }
+        let Some(text_id) = self.keep_text(line) else { return false };
         if is_doc_exc {
             self.has_doc_exceptions = true;
-            match token {
+            match doc_token {
                 Some(t) => self.doc_index.insert(t, id),
                 None => self.doc_untokened.push(id),
             }
         }
         if is_net_rule {
             if f.exception { self.has_net_exceptions = true; }
-            match token {
+            match net_token {
                 Some(t) => self.index.insert(t, id),
                 None => self.untokened.push(id),
             }
         }
-        f.text = self.keep_text(line);
+        f.text = text_id;
         self.nets.push(f);
         self.counts.network += 1;
         true
     }
 
     fn apply_badfilters(&mut self) {
-        if self.badfilters.is_empty() { return; }
-        let bad = core::mem::take(&mut self.badfilters);
-        let dead: Vec<u32> = (0..self.nets.len() as u32)
-            .filter(|&i| !self.nets[i as usize].dead && bad.iter().any(|b| b == self.filter_text(i)))
-            .collect();
-        if dead.is_empty() { return; }
-        for &id in &dead { self.nets[id as usize].dead = true; }
-        self.index.retain_ids(&dead);
-        self.untokened.retain(|i| !dead.contains(i));
-        self.doc_index.retain_ids(&dead);
-        self.doc_untokened.retain(|i| !dead.contains(i));
-        self.has_doc_exceptions = !self.doc_index.is_empty() || !self.doc_untokened.is_empty();
-        let mut has_net_exc = false;
-        self.index.for_each_id(|id| { if self.nets[id as usize].exception { has_net_exc = true; } });
-        for &id in &self.untokened { if self.nets[id as usize].exception { has_net_exc = true; } }
-        self.has_net_exceptions = has_net_exc;
-        self.counts.network -= dead.len();
+        if self.pending_badfilters.is_empty() { return; }
+        let pending = core::mem::take(&mut self.pending_badfilters);
+        let mut batch = FlatStrSet::default();
+        for target in &pending {
+            if self.applied_badfilters.insert(target) {
+                batch.insert(target);
+            }
+        }
+        if batch.is_empty() { return; }
+
+        let mut dead_count = 0usize;
+        let mut killed_net = false;
+        let mut killed_doc = false;
+        let mut killed_net_exc = false;
+        for i in 0..self.nets.len() {
+            if self.nets[i].dead { continue; }
+            let ti = self.nets[i].text as usize;
+            let start = if ti == 0 { 0 } else { self.text_ends[ti - 1] as usize };
+            let text = &self.texts[start..self.text_ends[ti] as usize];
+            if batch.contains(text) {
+                let f = &mut self.nets[i];
+                f.dead = true;
+                dead_count += 1;
+                if f.exception && (f.kinds & Kind::Document as u16) != 0 {
+                    killed_doc = true;
+                }
+                if !f.exception || (f.kinds & ALL_BUT_DOCUMENT) != 0 {
+                    killed_net = true;
+                    if f.exception { killed_net_exc = true; }
+                }
+            }
+        }
+        if dead_count == 0 { return; }
+        let nets = &self.nets;
+        if killed_net {
+            self.index.retain_ids(|id| !nets[id as usize].dead);
+            self.untokened.retain(|&id| !nets[id as usize].dead);
+            if killed_net_exc {
+                let mut has_net_exc = false;
+                self.index.for_each_id(|id| { if nets[id as usize].exception { has_net_exc = true; } });
+                for &id in &self.untokened { if nets[id as usize].exception { has_net_exc = true; } }
+                self.has_net_exceptions = has_net_exc;
+            }
+        }
+        if killed_doc {
+            self.doc_index.retain_ids(|id| !nets[id as usize].dead);
+            self.doc_untokened.retain(|&id| !nets[id as usize].dead);
+            self.has_doc_exceptions = !self.doc_index.is_empty() || !self.doc_untokened.is_empty();
+        }
+        self.counts.network -= dead_count;
     }
 
     fn add_cosmetic(&mut self, domains: &str, sep: &str, selector: &str) -> bool {
@@ -531,23 +943,43 @@ impl Engine {
         if sep != "##" && sep != "#@#" { return false; }
         let selector = selector.trim();
         if selector.is_empty() || selector.starts_with("+js(") || selector.starts_with('^') || !plain_selector(selector) { return false; }
+        let has_domain_text = !domains.trim().is_empty();
         let domains = Domains::parse(domains, ',');
-        self.counts.cosmetic += 1;
+        if has_domain_text && domains.is_empty() { return false; }
+        if self.counts.cosmetic >= MAX_COSMETIC_RULES { return false; }
         if domains.is_empty() {
-            if exception { self.generic_off.push(String::from(selector)); return true; }
-            match selector_key(selector) {
-                Some(key) => self.generic_keyed.entry(key).or_default().push(String::from(selector)),
-                None => self.generic_always.push(String::from(selector)),
+            if exception {
+                self.generic_off.insert(selector);
+                self.counts.cosmetic += 1;
+                return true;
             }
+            if let Some(key) = selector_key(selector) {
+                let Ok(sel_id) = u32::try_from(self.generic_spans.len()) else { return false };
+                if sel_id & MULTI_BIT != 0 { return false; }
+                let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return false };
+                self.generic_spans.push(span);
+                if key.as_bytes()[0] == b'.' {
+                    self.generic_by_class.insert(&key[1..], sel_id);
+                } else {
+                    self.generic_by_id.insert(&key[1..], sel_id);
+                }
+            } else {
+                let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return false };
+                self.generic_always.push(span);
+            }
+            self.counts.cosmetic += 1;
             return true;
         }
-        let id = self.specific.len() as u32;
+        let Ok(id) = u32::try_from(self.specific.len()) else { return false };
+        if id & MULTI_BIT != 0 { return false; }
+        let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return false };
         if domains.on.is_empty() { self.specific_negated.push(id); }
         for d in &domains.on {
             if d.ends_with(".*") { self.has_specific_entity = true; }
-            self.specific_by_domain.entry(d.clone()).or_default().push(id);
+            self.specific_by_domain.insert(d, id);
         }
-        self.specific.push(Specific { domains, selector: String::from(selector), exception });
+        self.specific.push(Specific { domains, selector: span, exception });
+        self.counts.cosmetic += 1;
         true
     }
 
@@ -662,8 +1094,7 @@ impl Engine {
         (all, elem, generic)
     }
 
-    /// The selectors to hide on `page`, given which classes and ids its document has.
-    pub fn hidden<'a>(&'a self, page: &str, has_class: &dyn Fn(&str) -> bool, has_id: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
+    fn hidden_impl<'a>(&'a self, page: &str, collect_generic: impl FnOnce(&mut Vec<&'a str>)) -> Vec<&'a str> {
         let Some(url) = ParsedUrl::parse(page) else { return Vec::new() };
         let (_, no_hiding, no_generic) = if self.has_doc_exceptions {
             self.page_exceptions_parsed(&url)
@@ -673,74 +1104,161 @@ impl Engine {
         if no_hiding { return Vec::new() };
         let host_buf = HostBuf::from_raw(url.raw_host());
         let host = host_buf.as_str();
-        let mut out: Vec<&str> = Vec::new();
-        let mut unhide: Vec<&str> = self.generic_off.iter().map(String::as_str).collect();
-        // Site rules: every suffix of the host, and the `name.*` forms.
-        let mut ids: Vec<u32> = self.specific_negated.clone();
-        if !self.specific_by_domain.is_empty() {
+        let mut out: Vec<&'a str> = Vec::new();
+        let mut site_unhide: Vec<&'a str> = Vec::new();
+
+        // Site rules with only negated domains (`~a.com##.x`) are disjoint from `specific_by_domain`.
+        for &id in &self.specific_negated {
+            let s = &self.specific[id as usize];
+            if !s.domains.applies(host) { continue; }
+            let sel = s.selector.slice(&self.cosmetic_texts);
+            if s.exception { site_unhide.push(sel); } else { out.push(sel); }
+        }
+
+        // Site rules naming domains: every suffix of `host`, and the `name.*` forms.
+        if !self.specific_by_domain.is_empty() && !host.is_empty() {
             let suffix = if self.has_specific_entity { psl::suffix_str(host).unwrap_or("") } else { "" };
             let mut entity_buf = [0u8; 256];
+            let mut first_slice: Option<&'a [u32]> = None;
+            let mut multi_ids: Vec<u32> = Vec::new();
+            let mut record_slice = |l: &'a [u32]| {
+                if l.is_empty() { return; }
+                if multi_ids.is_empty() {
+                    if let Some(prev) = first_slice {
+                        multi_ids.reserve(prev.len() + l.len());
+                        multi_ids.extend_from_slice(prev);
+                        multi_ids.extend_from_slice(l);
+                    } else {
+                        first_slice = Some(l);
+                    }
+                } else {
+                    multi_ids.extend_from_slice(l);
+                }
+            };
             let mut h = host;
             loop {
-                if let Some(l) = self.specific_by_domain.get(h) { ids.extend_from_slice(l); }
-                if self.has_specific_entity {
+                record_slice(self.specific_by_domain.get(h));
+                if self.has_specific_entity && !suffix.is_empty() {
                     if let Some(base) = h.strip_suffix(suffix).and_then(|b| b.strip_suffix('.')).filter(|b| !b.is_empty()) {
                         if base.len() + 2 <= entity_buf.len() {
                             entity_buf[..base.len()].copy_from_slice(base.as_bytes());
                             entity_buf[base.len()] = b'.';
                             entity_buf[base.len() + 1] = b'*';
                             if let Ok(entity) = core::str::from_utf8(&entity_buf[..base.len() + 2]) {
-                                if let Some(l) = self.specific_by_domain.get(entity) { ids.extend_from_slice(l); }
+                                record_slice(self.specific_by_domain.get(entity));
                             }
                         } else {
                             let mut entity = String::with_capacity(base.len() + 2);
                             entity.push_str(base);
                             entity.push_str(".*");
-                            if let Some(l) = self.specific_by_domain.get(entity.as_str()) { ids.extend_from_slice(l); }
+                            record_slice(self.specific_by_domain.get(entity.as_str()));
                         }
                     }
                 }
                 match h.find('.') { Some(i) => h = &h[i + 1..], None => break }
             }
-        }
-        if ids.len() > 1 {
-            ids.sort_unstable();
-            ids.dedup();
-        }
-        for id in ids {
-            let s = &self.specific[id as usize];
-            if !s.domains.applies(host) { continue; }
-            if s.exception { unhide.push(&s.selector) } else { out.push(&s.selector) }
-        }
-        if !no_generic {
-            out.extend(self.generic_always.iter().map(String::as_str));
-            for (key, sels) in &self.generic_keyed {
-                let present = match key.as_bytes()[0] { b'.' => has_class(&key[1..]), _ => has_id(&key[1..]) };
-                if present { out.extend(sels.iter().map(String::as_str)); }
+            let slice: &[u32] = if !multi_ids.is_empty() {
+                multi_ids.sort_unstable();
+                multi_ids.dedup();
+                &multi_ids
+            } else {
+                first_slice.unwrap_or(&[])
+            };
+            for &id in slice {
+                let s = &self.specific[id as usize];
+                if !s.domains.applies(host) { continue; }
+                let sel = s.selector.slice(&self.cosmetic_texts);
+                if s.exception { site_unhide.push(sel); } else { out.push(sel); }
             }
         }
-        if !unhide.is_empty() {
-            unhide.sort_unstable();
-            out.retain(|s| unhide.binary_search(s).is_err());
+
+        if !no_generic {
+            out.extend(self.generic_always.iter().map(|sp| sp.slice(&self.cosmetic_texts)));
+            collect_generic(&mut out);
+        }
+
+        let has_generic_off = !self.generic_off.is_empty();
+        let has_site_unhide = !site_unhide.is_empty();
+        if has_generic_off || has_site_unhide {
+            if has_site_unhide { site_unhide.sort_unstable(); }
+            out.retain(|s| {
+                if has_generic_off && self.generic_off.contains(s) { return false; }
+                if has_site_unhide && site_unhide.binary_search(s).is_ok() { return false; }
+                true
+            });
         }
         out.sort_unstable();
         out.dedup();
         out
     }
 
+    /// The selectors to hide on `page`, querying ONLY the page's active `classes` and `ids`
+    /// in O(|classes| + |ids|) time instead of scanning every generic cosmetic rule.
+    pub fn hidden_for<'a>(&'a self, page: &str, classes: &[&str], ids: &[&str]) -> Vec<&'a str> {
+        self.hidden_impl(page, |out| {
+            if !self.generic_by_class.is_empty() {
+                for &c in classes {
+                    if c.is_empty() { continue; }
+                    for &sel_id in self.generic_by_class.get(c) {
+                        out.push(self.generic_spans[sel_id as usize].slice(&self.cosmetic_texts));
+                    }
+                }
+            }
+            if !self.generic_by_id.is_empty() {
+                for &id in ids {
+                    if id.is_empty() { continue; }
+                    for &sel_id in self.generic_by_id.get(id) {
+                        out.push(self.generic_spans[sel_id as usize].slice(&self.cosmetic_texts));
+                    }
+                }
+            }
+        })
+    }
+
+    /// [`Engine::hidden_for`] as a style sheet: one rule per selector.
+    pub fn css_for(&self, page: &str, classes: &[&str], ids: &[&str]) -> String {
+        format_css(&self.hidden_for(page, classes, ids))
+    }
+
+    /// The selectors to hide on `page`, given which classes and ids its document has.
+    ///
+    /// Prefer [`Engine::hidden_for`] when the caller already has the page's active class
+    /// and id lists, to avoid scanning every generic rule in the engine.
+    pub fn hidden<'a>(&'a self, page: &str, has_class: &dyn Fn(&str) -> bool, has_id: &dyn Fn(&str) -> bool) -> Vec<&'a str> {
+        self.hidden_impl(page, |out| {
+            self.generic_by_class.for_each_entry(|key, sel_ids| {
+                if has_class(key) {
+                    for &sel_id in sel_ids {
+                        out.push(self.generic_spans[sel_id as usize].slice(&self.cosmetic_texts));
+                    }
+                }
+            });
+            self.generic_by_id.for_each_entry(|key, sel_ids| {
+                if has_id(key) {
+                    for &sel_id in sel_ids {
+                        out.push(self.generic_spans[sel_id as usize].slice(&self.cosmetic_texts));
+                    }
+                }
+            });
+        })
+    }
+
     /// [`Engine::hidden`] as a style sheet: one rule per selector, so a selector the
     /// page's style engine can't read drops only itself.
     pub fn css(&self, page: &str, has_class: &dyn Fn(&str) -> bool, has_id: &dyn Fn(&str) -> bool) -> String {
-        const RULE_SUFFIX: &str = "{display:none!important}\n";
-        let rules = self.hidden(page, has_class, has_id);
-        let cap: usize = rules.iter().map(|s| s.len() + RULE_SUFFIX.len()).sum();
-        let mut css = String::with_capacity(cap);
-        for s in rules {
-            css.push_str(s);
-            css.push_str(RULE_SUFFIX);
-        }
-        css
+        format_css(&self.hidden(page, has_class, has_id))
     }
+}
+
+fn format_css(rules: &[&str]) -> String {
+    const RULE_SUFFIX: &str = "{display:none!important}\n";
+    let cap: usize = rules.iter().map(|s| s.len() + RULE_SUFFIX.len()).sum();
+    let mut css = String::with_capacity(cap);
+    for &s in rules {
+        css.push_str(s);
+        css.push_str(RULE_SUFFIX);
+    }
+    css
 }
 
 /// Splits `domains##selector` at its separator, if the line is a cosmetic filter.
@@ -751,7 +1269,17 @@ fn cosmetic_split(line: &str) -> Option<(&str, &'static str, &str)> {
             if line[i..].starts_with(sep) {
                 let domains = &line[..i];
                 // Network filters may hold `#` in a URL; a domain list can't hold these.
-                if domains.contains(['/', '|', '$', '^', '*']) && !domains.ends_with(".*") { return None; }
+                if domains.contains(['/', '|', '$', '^']) { return None; }
+                // `*` is only legal in a cosmetic domain list as a trailing `.*` entity suffix.
+                if domains.contains('*')
+                    && !domains.split(',').map(str::trim).filter(|d| !d.is_empty()).all(|d| {
+                        let d = d.strip_prefix('~').unwrap_or(d);
+                        let body = d.strip_suffix(".*").unwrap_or(d);
+                        !body.is_empty() && !body.contains('*')
+                    })
+                {
+                    return None;
+                }
                 return Some((domains, sep, &line[i + sep.len()..]));
             }
         }
@@ -762,33 +1290,64 @@ fn cosmetic_split(line: &str) -> Option<(&str, &'static str, &str)> {
 
 /// Whether a hiding selector is plain CSS (no uBlock or Adblock Plus extensions).
 fn plain_selector(s: &str) -> bool {
-    const EXTENDED: &[&str] = &[":has(", ":has-text(", ":-abp-", ":xpath(", ":style(", ":matches-css", ":upward(", ":remove(", ":watch-attr(", ":min-text-length(", ":matches-path(", ":matches-attr(", ":others(", ":if(", ":if-not(", ":contains(", ":nth-ancestor(", ":remove-attr(", ":remove-class(", ":matches-media(", ":matches-prop("];
-    !s.contains('{') && !EXTENDED.iter().any(|e| s.contains(e))
+    const EXTENDED: &[&str] = &[
+        ":has(", ":has-text(", ":-abp-", ":xpath(", ":style(", ":matches-css",
+        ":upward(", ":remove(", ":watch-attr(", ":min-text-length(",
+        ":matches-path(", ":matches-attr(", ":others(", ":if(", ":if-not(",
+        ":contains(", ":nth-ancestor(", ":remove-attr(", ":remove-class(",
+        ":matches-media(", ":matches-prop(",
+    ];
+    let bytes = s.as_bytes();
+    let mut has_colon = false;
+    for &b in bytes {
+        if b == b'{' { return false; }
+        if b == b':' { has_colon = true; }
+    }
+    if !has_colon { return true; }
+    let mut i = 0;
+    while let Some(rel) = s[i..].find(':') {
+        let pos = i + rel;
+        let tail = &s[pos..];
+        if EXTENDED.iter().any(|e| {
+            tail.len() >= e.len() && tail.as_bytes()[..e.len()].eq_ignore_ascii_case(e.as_bytes())
+        }) {
+            return false;
+        }
+        i = pos + 1;
+    }
+    true
 }
 
 /// A class (`.x`) or id (`#x`) every element the selector matches needs to exist on
-/// the page: the first one outside brackets and parentheses.
-fn selector_key(s: &str) -> Option<String> {
+/// the page: the first one outside brackets and parentheses. Zero-copy slice of `s`.
+fn selector_key(s: &str) -> Option<&str> {
     let b = s.as_bytes();
     let (mut depth, mut i) = (0i32, 0);
-    let mut key: Option<String> = None;
+    let mut key: Option<&str> = None;
     while i < b.len() {
         match b[i] {
             b'[' | b'(' => depth += 1,
-            b']' | b')' => depth -= 1,
+            b']' | b')' => {
+                if depth == 0 { return None; }
+                depth -= 1;
+            }
             b'\\' => i += 1,
-            b'"' | b'\'' => { let q = b[i]; i += 1; while i < b.len() && b[i] != q { i += 1; } }
+            b'"' | b'\'' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q {
+                    if b[i] == b'\\' { i += 1; }
+                    if i < b.len() { i += 1; }
+                }
+            }
             b',' if depth == 0 => return None,
-            c @ (b'.' | b'#') if depth == 0 && key.is_none() => {
+            b'.' | b'#' if depth == 0 && key.is_none() => {
                 let start = i + 1;
                 let mut e = start;
                 while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'-' || b[e] == b'_' || b[e] >= 0x80) { e += 1; }
                 // An escape inside the name: the key would be wrong, so use none.
                 if e > start && b.get(e) != Some(&b'\\') {
-                    let mut k = String::with_capacity(1 + (e - start));
-                    k.push(c as char);
-                    k.push_str(&s[start..e]);
-                    key = Some(k);
+                    key = Some(&s[i..e]);
                     i = e;
                     continue;
                 }
@@ -811,22 +1370,44 @@ impl<'a> ParsedUrl<'a> {
     #[inline]
     fn parse(url: &'a str) -> Option<ParsedUrl<'a>> {
         let bytes = url.as_bytes();
-        let mut i = 0;
+        // Require a valid RFC 3986 scheme before `://` so relative paths, `javascript:`,
+        // and `data:` URLs cannot spoof a host via an embedded `://`.
+        if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() { return None; }
+        let mut i = 1;
         let scheme_end = loop {
             if i + 2 >= bytes.len() { return None; }
             let b = bytes[i];
-            if b == b'#' { return None; }
-            if b == b':' && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
-                break i;
+            if b == b':' {
+                if bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
+                    break i;
+                }
+                return None;
+            }
+            if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+                return None;
             }
             i += 1;
         };
-        let start = scheme_end + 3;
+        let mut start = scheme_end + 3;
+        let scheme = &bytes[..scheme_end];
+        // WHATWG URL special schemes ignore consecutive `/` and `\` immediately after `://`.
+        if scheme.eq_ignore_ascii_case(b"http")
+            || scheme.eq_ignore_ascii_case(b"https")
+            || scheme.eq_ignore_ascii_case(b"ws")
+            || scheme.eq_ignore_ascii_case(b"wss")
+            || scheme.eq_ignore_ascii_case(b"ftp")
+        {
+            while start < bytes.len() && matches!(bytes[start], b'/' | b'\\') {
+                start += 1;
+            }
+        }
         let mut end = start;
         let mut host_start = start;
         while end < bytes.len() {
             let b = bytes[end];
-            if b == b'/' || b == b'?' || b == b'#' { break; }
+            // Treat `\` as an authority terminator per WHATWG URL so `evil.com\good.com`
+            // and `good.com\@evil.com` cannot spoof hosts.
+            if b == b'/' || b == b'?' || b == b'#' || b == b'\\' { break; }
             if b == b'@' { host_start = end + 1; }
             end += 1;
         }
@@ -895,27 +1476,33 @@ impl<'a> HostBuf<'a> {
     }
 }
 
-/// Tiny (40-byte) lazy context for `third`, `$domain=`, and `$to=`.
+/// Tiny lazy context for `third`, `$domain=`, and `$to=`.
 /// Avoids placing 512B host buffers on `Engine::check`'s hot stack frame.
 struct MatchCtx<'a> {
     raw_url_host: &'a str,
     page: &'a str,
+    raw_page_host: Option<&'a str>,
     third: Option<bool>,
 }
 
 impl<'a> MatchCtx<'a> {
     #[inline(always)]
     fn new(raw_url_host: &'a str, page: &'a str) -> Self {
-        Self { raw_url_host, page, third: None }
+        Self { raw_url_host, page, raw_page_host: None, third: None }
+    }
+
+    #[inline]
+    fn raw_page_host(&mut self) -> &'a str {
+        *self.raw_page_host.get_or_insert_with(|| {
+            ParsedUrl::parse(self.page).map_or("", |p| p.raw_host())
+        })
     }
 
     #[inline(never)]
     fn is_third(&mut self) -> bool {
         if let Some(t) = self.third { return t; }
         let uh_buf = HostBuf::from_raw(self.raw_url_host);
-        let ph_buf = ParsedUrl::parse(self.page)
-            .map(|p| HostBuf::from_raw(p.raw_host()))
-            .unwrap_or(HostBuf::Borrowed(""));
+        let ph_buf = HostBuf::from_raw(self.raw_page_host());
         let uh = uh_buf.as_str();
         let ph = ph_buf.as_str();
         let t = if uh == ph {
@@ -931,10 +1518,8 @@ impl<'a> MatchCtx<'a> {
     }
 
     #[inline(never)]
-    fn domains_apply(&self, domains: &Domains) -> bool {
-        let ph_buf = ParsedUrl::parse(self.page)
-            .map(|p| HostBuf::from_raw(p.raw_host()))
-            .unwrap_or(HostBuf::Borrowed(""));
+    fn domains_apply(&mut self, domains: &Domains) -> bool {
+        let ph_buf = HostBuf::from_raw(self.raw_page_host());
         domains.applies(ph_buf.as_str())
     }
 
@@ -956,29 +1541,320 @@ fn matches_pure_domain(host: &[u8], dom: &[u8]) -> bool {
     host[hl - dl..].eq_ignore_ascii_case(dom)
 }
 
-#[inline]
-fn matches_pure_substr(haystack: &[u8], needle: &[u8]) -> bool {
-    let nl = needle.len();
-    if haystack.len() < nl { return false; }
-    let first = needle[0];
-    let last = needle[nl - 1];
-    let end = haystack.len() - nl;
-    let mut i = 0;
-    while i <= end {
-        if haystack[i].to_ascii_lowercase() == first
-            && haystack[i + nl - 1].to_ascii_lowercase() == last
-            && haystack[i..i + nl].eq_ignore_ascii_case(needle)
-        {
-            return true;
-        }
-        i += 1;
+#[inline(always)]
+fn norm<const MATCH_CASE: bool, const CANON_SEP: bool>(b: u8) -> u8 {
+    if CANON_SEP && separator(b) {
+        b'^'
+    } else if MATCH_CASE {
+        b
+    } else {
+        b.to_ascii_lowercase()
     }
-    false
 }
 
 #[inline(always)]
-fn eq_byte<const MATCH_CASE: bool>(s_byte: u8, p_byte: u8) -> bool {
-    if MATCH_CASE { s_byte == p_byte } else { s_byte.to_ascii_lowercase() == p_byte }
+fn eq_byte<const MATCH_CASE: bool, const CANON_SEP: bool>(s_byte: u8, p_byte: u8) -> bool {
+    if CANON_SEP {
+        norm::<MATCH_CASE, true>(s_byte) == norm::<MATCH_CASE, true>(p_byte)
+    } else if MATCH_CASE {
+        s_byte == p_byte
+    } else {
+        s_byte.to_ascii_lowercase() == p_byte
+    }
+}
+
+#[inline]
+fn eq_slice<const MATCH_CASE: bool, const CANON_SEP: bool>(a: &[u8], b: &[u8]) -> bool {
+    if CANON_SEP {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(&x, &y)| norm::<MATCH_CASE, true>(x) == norm::<MATCH_CASE, true>(y))
+    } else if MATCH_CASE {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
+    }
+}
+
+#[inline(always)]
+fn pat_byte<const DOT_PREFIX: bool>(needle: &[u8], idx: usize) -> u8 {
+    if DOT_PREFIX {
+        if idx == 0 { b'.' } else { needle[idx - 1] }
+    } else {
+        needle[idx]
+    }
+}
+
+#[inline(always)]
+fn pat_len<const DOT_PREFIX: bool>(needle: &[u8]) -> usize {
+    needle.len() + usize::from(DOT_PREFIX)
+}
+
+#[inline]
+fn eq_pat_slice<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREFIX: bool>(
+    haystack_slice: &[u8],
+    needle: &[u8],
+    n_start: usize,
+) -> bool {
+    if !DOT_PREFIX && n_start == 0 {
+        return eq_slice::<MATCH_CASE, CANON_SEP>(haystack_slice, needle);
+    }
+    haystack_slice.iter().enumerate().all(|(k, &hb)| {
+        eq_byte::<MATCH_CASE, CANON_SEP>(hb, pat_byte::<DOT_PREFIX>(needle, n_start + k))
+    })
+}
+
+/// Computes the maximal suffix `(left, period)` of `needle` for Crochemore-Perrin Two-Way.
+fn maximal_suffix<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREFIX: bool>(
+    needle: &[u8],
+    reverse: bool,
+) -> (usize, usize) {
+    let nl = pat_len::<DOT_PREFIX>(needle);
+    let mut left = 0usize;
+    let mut right = 1usize;
+    let mut offset = 0usize;
+    let mut period = 1usize;
+    while right + offset < nl {
+        let a = norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, right + offset));
+        let b = norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, left + offset));
+        if a == b {
+            if offset + 1 == period {
+                right += period;
+                offset = 0;
+            } else {
+                offset += 1;
+            }
+        } else if (a < b) ^ reverse {
+            right += offset + 1;
+            offset = 0;
+            period = right - left;
+        } else {
+            left = right;
+            right = left + 1;
+            offset = 0;
+            period = 1;
+        }
+    }
+    (left, period)
+}
+
+/// Guaranteed O(|haystack| + |needle|) time, O(1) space, zero-allocation substring search.
+/// Uses a fast first+last byte scan for short needles and Crochemore-Perrin Two-Way for
+/// longer needles so adversarial repetitive patterns cannot trigger quadratic blowup.
+/// When `CANON_SEP` is true, every separator byte (and `^`) maps to `b'^'`.
+#[inline]
+fn find_bytes<const MATCH_CASE: bool, const CANON_SEP: bool>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    find_bytes_impl::<MATCH_CASE, CANON_SEP, false>(haystack, needle)
+}
+
+#[inline]
+fn find_bytes_impl<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREFIX: bool>(
+    haystack: &[u8],
+    needle: &[u8],
+) -> Option<usize> {
+    let nl = pat_len::<DOT_PREFIX>(needle);
+    if nl == 0 { return Some(0); }
+    if haystack.len() < nl { return None; }
+    if nl == 1 {
+        let b0 = norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, 0));
+        return haystack.iter().position(|&b| eq_byte::<MATCH_CASE, CANON_SEP>(b, b0));
+    }
+    if nl <= 32 {
+        let first = norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, 0));
+        let last = norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, nl - 1));
+        let end = haystack.len() - nl;
+        let mut i = 0;
+        while i <= end {
+            if eq_byte::<MATCH_CASE, CANON_SEP>(haystack[i], first)
+                && eq_byte::<MATCH_CASE, CANON_SEP>(haystack[i + nl - 1], last)
+                && eq_pat_slice::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(&haystack[i..i + nl], needle, 0)
+            {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    two_way_find::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(haystack, needle)
+}
+
+/// Streaming Crochemore-Perrin Two-Way cursor: precomputes factorization once and
+/// advances monotonically through `haystack` with zero heap allocations.
+#[derive(Clone, Copy)]
+struct TwoWayCursor {
+    nl: usize,
+    crit_pos: usize,
+    period: usize,
+    long_period: usize,
+    is_periodic: bool,
+    pos: usize,
+    memory: usize,
+}
+
+impl TwoWayCursor {
+    #[inline]
+    fn new<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREFIX: bool>(
+        needle: &[u8],
+        start_pos: usize,
+    ) -> Self {
+        let nl = pat_len::<DOT_PREFIX>(needle);
+        let (ms1, p1) = maximal_suffix::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(needle, false);
+        let (ms2, p2) = maximal_suffix::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(needle, true);
+        let (crit_pos, period) = if ms1 >= ms2 { (ms1, p1) } else { (ms2, p2) };
+        let is_periodic = period + crit_pos <= nl
+            && (0..crit_pos).all(|k| {
+                norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, k))
+                    == norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, period + k))
+            });
+        let long_period = crit_pos.max(nl.saturating_sub(crit_pos)) + 1;
+        Self { nl, crit_pos, period, long_period, is_periodic, pos: start_pos, memory: 0 }
+    }
+
+    #[inline]
+    fn next_at_or_after<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREFIX: bool>(
+        &mut self,
+        haystack: &[u8],
+        needle: &[u8],
+        min_pos: usize,
+    ) -> Option<usize> {
+        let nl = self.nl;
+        if nl == 0 {
+            let p = self.pos.max(min_pos);
+            if p <= haystack.len() {
+                self.pos = p + 1;
+                return Some(p);
+            }
+            return None;
+        }
+        if min_pos > self.pos {
+            self.pos = min_pos;
+            self.memory = 0;
+        }
+        if self.is_periodic {
+            while self.pos + nl <= haystack.len() {
+                let mut i = self.crit_pos.max(self.memory);
+                while i < nl
+                    && eq_byte::<MATCH_CASE, CANON_SEP>(
+                        haystack[self.pos + i],
+                        norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, i)),
+                    )
+                {
+                    i += 1;
+                }
+                if i < nl {
+                    self.pos += i - self.crit_pos + 1;
+                    self.memory = 0;
+                } else {
+                    let mut j = self.crit_pos;
+                    while j > self.memory
+                        && eq_byte::<MATCH_CASE, CANON_SEP>(
+                            haystack[self.pos + j - 1],
+                            norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, j - 1)),
+                        )
+                    {
+                        j -= 1;
+                    }
+                    if j <= self.memory {
+                        let hit = self.pos;
+                        self.pos += self.period;
+                        self.memory = nl - self.period;
+                        return Some(hit);
+                    }
+                    self.pos += self.period;
+                    self.memory = nl - self.period;
+                }
+            }
+        } else {
+            while self.pos + nl <= haystack.len() {
+                let mut i = self.crit_pos;
+                while i < nl
+                    && eq_byte::<MATCH_CASE, CANON_SEP>(
+                        haystack[self.pos + i],
+                        norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, i)),
+                    )
+                {
+                    i += 1;
+                }
+                if i < nl {
+                    self.pos += i - self.crit_pos + 1;
+                } else {
+                    let mut j = self.crit_pos;
+                    while j > 0
+                        && eq_byte::<MATCH_CASE, CANON_SEP>(
+                            haystack[self.pos + j - 1],
+                            norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, j - 1)),
+                        )
+                    {
+                        j -= 1;
+                    }
+                    if j == 0 {
+                        let hit = self.pos;
+                        self.pos = hit + 1;
+                        return Some(hit);
+                    }
+                    self.pos += self.long_period;
+                }
+            }
+        }
+        None
+    }
+}
+
+#[inline(never)]
+fn two_way_find<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREFIX: bool>(
+    haystack: &[u8],
+    needle: &[u8],
+) -> Option<usize> {
+    TwoWayCursor::new::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(needle, 0)
+        .next_at_or_after::<MATCH_CASE, CANON_SEP, DOT_PREFIX>(haystack, needle, 0)
+}
+
+#[inline]
+fn matches_pure_substr(haystack: &[u8], needle: &[u8]) -> bool {
+    find_bytes::<false, false>(haystack, needle).is_some()
+}
+
+/// Finds the earliest match of `*`-free `seg` at a host boundary (`h_start` or immediately
+/// after a `.` inside `h_start..h_end`), returning its end offset in `s`.
+/// Provably O(DUAL_K * (|seg| + |s|)) with zero heap allocations via the K=16 duality theorem.
+#[inline]
+fn find_seg_host_aligned<const MATCH_CASE: bool>(
+    seg: &[u8],
+    s: &[u8],
+    h_start: usize,
+    h_end: usize,
+) -> Option<usize> {
+    if seg.is_empty() { return Some(h_start); }
+    if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, h_start) {
+        return Some(end_pos);
+    }
+    find_seg_dual::<MATCH_CASE, true>(seg, s, h_start, h_end).map(|(_, end_pos)| end_pos)
+}
+
+/// Checks whether `*`-free `seg` matches starting at a host boundary inside `[h_start, h_end)`
+/// and ending exactly at `s.len()`.
+#[inline]
+fn match_seg_end_host_aligned<const MATCH_CASE: bool>(
+    seg: &[u8],
+    s: &[u8],
+    h_start: usize,
+    h_end: usize,
+) -> bool {
+    let trailing = usize::from(seg.ends_with(b"^"));
+    let min_len = seg.len() - trailing;
+    if s.len() < min_len { return false; }
+    let lo = s.len().saturating_sub(seg.len()).max(h_start);
+    let hi = (s.len() - min_len).min(h_end.saturating_sub(1));
+    if lo > hi { return false; }
+    for pos in lo..=hi {
+        if (pos == h_start || (pos > h_start && s[pos - 1] == b'.'))
+            && match_seg_at::<MATCH_CASE>(seg, s, pos) == Some(s.len())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 impl Net {
@@ -1003,22 +1879,20 @@ impl Net {
         if self.start_anchor { return glob::<MATCH_CASE>(p, s, 0, self.end_anchor, false); }
         if self.host_anchor {
             let h = t.host.clone();
-            if glob::<MATCH_CASE>(p, s, h.start, self.end_anchor, false) { return true; }
-            let first = p.first().copied();
-            let mut i = h.start + 1;
-            while i < h.end {
-                if s[i - 1] == b'.' {
-                    if let Some(c) = first {
-                        if c != b'*' && c != b'^' && !eq_byte::<MATCH_CASE>(s[i], c) {
-                            i += 1;
-                            continue;
-                        }
-                    }
-                    if glob::<MATCH_CASE>(p, s, i, self.end_anchor, false) { return true; }
-                }
-                i += 1;
+            if let Some(star_pos) = p.iter().position(|&b| b == b'*') {
+                // Monotonicity: matching `first_seg` at the earliest host boundary maximizes
+                // the remaining suffix for `*rest`, so checking `*rest` once is exact.
+                let first_seg = &p[..star_pos];
+                let rest = &p[star_pos + 1..];
+                let Some(next) = find_seg_host_aligned::<MATCH_CASE>(first_seg, s, h.start, h.end) else {
+                    return false;
+                };
+                return glob::<MATCH_CASE>(rest, s, next, self.end_anchor, true);
             }
-            return false;
+            if self.end_anchor {
+                return match_seg_end_host_aligned::<MATCH_CASE>(p, s, h.start, h.end);
+            }
+            return find_seg_host_aligned::<MATCH_CASE>(p, s, h.start, h.end).is_some();
         }
         if p.is_empty() { return true; }
         glob::<MATCH_CASE>(p, s, 0, self.end_anchor, true)
@@ -1029,34 +1903,253 @@ impl Net {
 #[inline(always)]
 fn separator(c: u8) -> bool { !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'%')) }
 
-/// Whether pattern `p` matches `s` starting at `at` (to the end when `end`).
-/// When `unanchored` is true, behaves as if preceded by an implicit `*`, guaranteeing
-/// single-pass O(|p| * |s|) matching without outer-loop re-scanning.
-fn glob<const MATCH_CASE: bool>(p: &[u8], s: &[u8], at: usize, end: bool, unanchored: bool) -> bool {
-    let (mut pi, mut si) = (0, at);
-    // `(resume_pi, resume_si)` for the last `*` (or implicit leading `*` when `unanchored`).
-    let mut star: Option<(usize, usize)> = if unanchored { Some((0, at)) } else { None };
-    loop {
-        if pi == p.len() {
-            if !end || si == s.len() { return true; }
+#[inline(always)]
+fn seg_byte_matches<const MATCH_CASE: bool>(seg: &[u8], idx: usize, s: &[u8], si: usize) -> bool {
+    let c = seg[idx];
+    if c == b'^' {
+        if si < s.len() { separator(s[si]) } else { idx + 1 == seg.len() }
+    } else {
+        si < s.len() && eq_byte::<MATCH_CASE, false>(s[si], c)
+    }
+}
+
+/// Matches a `*`-free segment (may contain `^`) anchored at `s[at..]`.
+/// Only the final `^` of `seg` may match end-of-string; interior `^` require a real separator.
+/// Returns `Some(end_pos)` on match.
+#[inline]
+fn match_seg_at<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], at: usize) -> Option<usize> {
+    let mut si = at;
+    for (idx, &c) in seg.iter().enumerate() {
+        if c == b'^' {
+            if si < s.len() {
+                if !separator(s[si]) { return None; }
+                si += 1;
+            } else if idx + 1 != seg.len() {
+                return None;
+            }
+        } else if si < s.len() && eq_byte::<MATCH_CASE, false>(s[si], c) {
+            si += 1;
         } else {
-            match p[pi] {
-                b'*' => { pi += 1; star = Some((pi, si)); continue; }
-                b'^' if si == s.len() => { pi += 1; continue; }
-                b'^' if separator(s[si]) => { pi += 1; si += 1; continue; }
-                c if si < s.len() && eq_byte::<MATCH_CASE>(s[si], c) => { pi += 1; si += 1; continue; }
-                _ => {}
+            return None;
+        }
+    }
+    Some(si)
+}
+
+/// Exact K=16 duality matcher for `*`-free `seg` in `s`, with `pos` in `[from + DOT_PREFIX, max_start)`.
+/// Provably O(DUAL_K * (|s| + |seg|)) worst-case time, zero heap allocations, 100% sound.
+#[inline]
+fn find_seg_dual<const MATCH_CASE: bool, const DOT_PREFIX: bool>(
+    seg: &[u8],
+    s: &[u8],
+    from: usize,
+    max_start: usize,
+) -> Option<(usize, usize)> {
+    let prefix = usize::from(DOT_PREFIX);
+    let mut lit_seps = [0usize; DUAL_K];
+    let mut n_lit_seps = 0usize;
+    let mut carets = [0usize; DUAL_K];
+    let mut n_carets = 0usize;
+    for (i, &b) in seg.iter().enumerate() {
+        if b == b'^' {
+            if n_carets < DUAL_K { carets[n_carets] = i; }
+            n_carets += 1;
+        } else if separator(b) {
+            if n_lit_seps < DUAL_K { lit_seps[n_lit_seps] = i; }
+            n_lit_seps += 1;
+        }
+    }
+
+    // Fast path: no `^` wildcards at all -> single Two-Way scan.
+    if n_carets == 0 {
+        let off = find_bytes_impl::<MATCH_CASE, false, DOT_PREFIX>(&s[from..], seg)?;
+        let pos = from + off + prefix;
+        return if pos < max_start { Some((pos, pos + seg.len())) } else { None };
+    }
+
+    // Branch 1 (`n_lit_seps <= DUAL_K`): stream canonical-separator Two-Way cursor and
+    // verify ONLY the <= DUAL_K literal-separator indices.
+    if n_lit_seps <= DUAL_K {
+        let mut canon_cur = TwoWayCursor::new::<MATCH_CASE, true, DOT_PREFIX>(seg, from);
+        while let Some(hit) = canon_cur.next_at_or_after::<MATCH_CASE, true, DOT_PREFIX>(s, seg, from) {
+            let pos = hit + prefix;
+            if pos >= max_start { break; }
+            if lit_seps[..n_lit_seps]
+                .iter()
+                .all(|&idx| eq_byte::<MATCH_CASE, false>(s[pos + idx], seg[idx]))
+            {
+                return Some((pos, pos + seg.len()));
             }
         }
-        match star {
-            Some((sp, ss)) if ss < s.len() => {
-                let next_ss = ss + 1;
-                star = Some((sp, next_ss));
-                pi = sp;
-                si = next_ss;
+        if seg.ends_with(b"^") {
+            let min_pos = from.saturating_add(prefix);
+            if let Some(pos) = s.len().checked_sub(seg.len() - 1).filter(|&p| p >= min_pos && p < max_start) {
+                if !DOT_PREFIX || s[pos - 1] == b'.' {
+                    if let Some(end_pos) = match_seg_at::<MATCH_CASE>(seg, s, pos) {
+                        return Some((pos, end_pos));
+                    }
+                }
             }
-            _ => return false,
         }
+        return None;
+    }
+
+    // Branch 2 (`n_carets <= DUAL_K`): intersect <= DUAL_K + 1 `^`-free literal-chunk
+    // TwoWayCursors on stack and verify ONLY the <= DUAL_K `^` positions when aligned.
+    if n_carets <= DUAL_K {
+        let mut chunks = [(0usize, 0usize); DUAL_K + 1];
+        let mut n_chunks = 0usize;
+        let mut i = 0usize;
+        while i < seg.len() {
+            while i < seg.len() && seg[i] == b'^' { i += 1; }
+            let st = i;
+            while i < seg.len() && seg[i] != b'^' { i += 1; }
+            if i > st {
+                chunks[n_chunks] = (st, i);
+                n_chunks += 1;
+            }
+        }
+        let dummy = TwoWayCursor {
+            nl: 0, crit_pos: 0, period: 0, long_period: 1, is_periodic: false, pos: 0, memory: 0,
+        };
+        let mut cursors = [dummy; DUAL_K + 1];
+        let min_start = from.saturating_add(prefix);
+        for k in 0..n_chunks {
+            let (cs, ce) = chunks[k];
+            let chunk = &seg[cs..ce];
+            cursors[k] = if k == 0 && DOT_PREFIX && cs == 0 {
+                TwoWayCursor::new::<MATCH_CASE, false, true>(chunk, from)
+            } else {
+                TwoWayCursor::new::<MATCH_CASE, false, false>(chunk, min_start.saturating_add(cs))
+            };
+        }
+
+        let mut search = min_start;
+        let mut skip_k = usize::MAX;
+        while search < max_start {
+            let mut restarted = false;
+            for k in 0..n_chunks {
+                if k == skip_k { continue; }
+                let (cs, ce) = chunks[k];
+                let chunk = &seg[cs..ce];
+                let c_pos = if k == 0 && DOT_PREFIX && cs == 0 {
+                    let hit = cursors[k].next_at_or_after::<MATCH_CASE, false, true>(
+                        s,
+                        chunk,
+                        search.saturating_sub(1),
+                    )?;
+                    hit + 1
+                } else {
+                    let c_from = search.saturating_add(cs);
+                    if c_from + chunk.len() > s.len() { return None; }
+                    let hit = cursors[k].next_at_or_after::<MATCH_CASE, false, false>(s, chunk, c_from)?;
+                    hit - cs
+                };
+                if c_pos >= max_start { return None; }
+                if c_pos > search {
+                    search = c_pos;
+                    skip_k = k;
+                    restarted = true;
+                    break;
+                }
+            }
+            if restarted { continue; }
+            if DOT_PREFIX && chunks[0].0 != 0 && s[search - 1] != b'.' {
+                let rel = s[search..max_start].iter().position(|&b| b == b'.')?;
+                search += rel + 1;
+                skip_k = usize::MAX;
+                continue;
+            }
+            if carets[..n_carets]
+                .iter()
+                .all(|&idx| seg_byte_matches::<MATCH_CASE>(seg, idx, s, search + idx))
+            {
+                return Some((search, (search + seg.len()).min(s.len())));
+            }
+            search += 1;
+            skip_k = usize::MAX;
+        }
+        return None;
+    }
+
+    // Branch 3 (`n_carets > DUAL_K && n_lit_seps > DUAL_K`): rejected at ingestion in `add_network`.
+    debug_assert!(false, "segment exceeding DUAL_K duality must be rejected at ingestion");
+    None
+}
+
+/// Finds the earliest match of `*`-free `seg` at or after `from`, returning `(start, end)`.
+#[inline]
+fn find_seg_span<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], from: usize) -> Option<(usize, usize)> {
+    if seg.is_empty() { return Some((from, from)); }
+    let max_start = s.len().saturating_add(1);
+    find_seg_dual::<MATCH_CASE, false>(seg, s, from, max_start)
+}
+
+/// Finds the earliest match of `*`-free `seg` at or after `from`, returning its end offset.
+#[inline]
+fn find_seg<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], from: usize) -> Option<usize> {
+    find_seg_span::<MATCH_CASE>(seg, s, from).map(|(_, end_pos)| end_pos)
+}
+
+/// Checks whether `*`-free `seg` matches ending at `s.len()`, starting at `>= min_start`.
+#[inline]
+fn match_seg_end<const MATCH_CASE: bool>(seg: &[u8], s: &[u8], min_start: usize) -> bool {
+    let trailing = usize::from(seg.ends_with(b"^"));
+    let min_len = seg.len() - trailing;
+    if s.len() < min_len { return false; }
+    let lo = s.len().saturating_sub(seg.len()).max(min_start);
+    let hi = s.len() - min_len;
+    if lo > hi { return false; }
+    for pos in lo..=hi {
+        if match_seg_at::<MATCH_CASE>(seg, s, pos) == Some(s.len()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether pattern `p` matches `s` starting at `at` (to the end when `end`).
+/// Splits on `*` greedily and searches each segment via Two-Way, guaranteeing
+/// O(|p| + |s|) worst-case time with zero heap allocations.
+fn glob<const MATCH_CASE: bool>(p: &[u8], s: &[u8], at: usize, end: bool, unanchored: bool) -> bool {
+    if p.is_empty() {
+        return !end || unanchored || at == s.len();
+    }
+    let mut cur = at;
+    let mut p_idx = 0;
+    let mut is_first = true;
+    loop {
+        let seg_start = p_idx;
+        while p_idx < p.len() && p[p_idx] != b'*' {
+            p_idx += 1;
+        }
+        let seg = &p[seg_start..p_idx];
+        let has_more = p_idx < p.len();
+        let anchored_left = is_first && !unanchored;
+        let anchored_right = !has_more && end;
+
+        if anchored_left && anchored_right {
+            return match_seg_at::<MATCH_CASE>(seg, s, cur) == Some(s.len());
+        } else if anchored_left {
+            let Some(next) = match_seg_at::<MATCH_CASE>(seg, s, cur) else { return false };
+            cur = next;
+        } else if anchored_right {
+            return match_seg_end::<MATCH_CASE>(seg, s, cur);
+        } else {
+            let Some(next) = find_seg::<MATCH_CASE>(seg, s, cur) else { return false };
+            cur = next;
+        }
+
+        if !has_more {
+            return true;
+        }
+        while p_idx < p.len() && p[p_idx] == b'*' {
+            p_idx += 1;
+        }
+        if p_idx == p.len() {
+            return true;
+        }
+        is_first = false;
     }
 }
 
@@ -1135,16 +2228,25 @@ fn for_each_token_hash_no_frag(s: &[u8], mut f: impl FnMut(u32) -> bool) {
 }
 
 /// Common tokens are poor keys: nearly every address has them.
-const COMMON: &[&[u8]] = &[
-    b"http", b"https", b"www", b"com", b"js", b"css", b"html", b"php", b"net", b"org",
-    b"img", b"image", b"images", b"media", b"video", b"ad", b"ads", b"api", b"cdn",
-    b"static", b"assets", b"script", b"scripts", b"min", b"web", b"v1", b"v2",
-];
+#[inline]
+fn is_common_token(t: &[u8]) -> bool {
+    let list: &[&[u8]] = match t.len() {
+        2 => &[b"js", b"ad", b"v1", b"v2"],
+        3 => &[b"www", b"com", b"css", b"php", b"net", b"org", b"img", b"ads", b"api", b"cdn", b"min", b"web"],
+        4 => &[b"http", b"html"],
+        5 => &[b"https", b"image", b"media", b"video"],
+        6 => &[b"images", b"static", b"assets", b"script"],
+        7 => &[b"scripts"],
+        _ => return false,
+    };
+    list.iter().any(|&c| t.eq_ignore_ascii_case(c))
+}
 
-/// The filter's best index key: its longest whole token (one a matching address must
-/// hold exactly), avoiding the commonest. `None` if the pattern has no whole token.
-fn best_token(p: &[u8], anchored_start: bool, anchored_end: bool) -> Option<u32> {
-    let mut best: Option<(&[u8], i32)> = None;
+/// The filter's best index key: a whole token (one a matching address must hold exactly)
+/// chosen to minimize bucket crowding in `map`, breaking ties by length and specificity.
+/// `None` if the pattern has no whole token.
+fn best_token(p: &[u8], anchored_start: bool, anchored_end: bool, map: &TokenMap) -> Option<u32> {
+    let mut best: Option<(u32, usize, i32)> = None;
     let first_slash = p.iter().position(|&b| b == b'/');
     let mut i = 0;
     while i < p.len() {
@@ -1155,12 +2257,25 @@ fn best_token(p: &[u8], anchored_start: bool, anchored_end: bool) -> Option<u32>
         let whole_left = if start == 0 { anchored_start } else { p[start - 1] != b'*' };
         let whole_right = if i == p.len() { anchored_end } else { p[i] != b'*' };
         if !whole_left || !whole_right || t.len() < 2 { continue; }
-        let is_common = COMMON.iter().any(|&c| t.eq_ignore_ascii_case(c));
+        let is_common = is_common_token(t);
         let path_bonus = if !is_common && t.len() >= 5 && first_slash.is_some_and(|sl| start > sl) { 3 } else { 0 };
-        let score = t.len() as i32 + path_bonus - if is_common { 100 } else { 0 };
-        if best.is_none_or(|(_, s)| score > s) { best = Some((t, score)); }
+        let tie_score = t.len() as i32 + path_bonus - if is_common { 100 } else { 0 };
+        let h = hash(t);
+        let base_penalty = if is_common {
+            64
+        } else if t.len() == 2 {
+            6
+        } else if t.len() == 3 {
+            2
+        } else {
+            0
+        };
+        let cost = map.bucket_len(h) + base_penalty;
+        if best.is_none_or(|(_, bc, bs)| cost < bc || (cost == bc && tie_score > bs)) {
+            best = Some((h, cost, tie_score));
+        }
     }
-    best.map(|(t, _)| hash(t))
+    best.map(|(h, _, _)| h)
 }
 
 /// Shields' own small list, for before any list is downloaded: the commonest ad and

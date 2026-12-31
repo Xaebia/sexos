@@ -1,0 +1,36 @@
+# Megawave 6 Lane P3 (#1557): interactive Bluetooth headset & audio switching check.
+# Requires a physically paired Bluetooth headset (A2DP + HFP) and an active route
+# switch on x17. Do NOT place inside unattended train runs.
+# Run manually via:
+#   python3 scripts/x17/run_checks.py --check scripts/x17/checks/pr-1582-interactive.toml
+name = "pr-1582-interactive"
+about = "Interactive P3 check: A2DP soak ring telemetry, HFP mSBC/CVSD voice codec, Bell glitchless route switch"
+proof = "P3"
+
+[[step]]
+send = "hw cufflinks.audio.route"
+wait = 6
+expect = ['ok=1 slot=1006']
+
+[[step]]
+send = "hw cufflinks.audio.soak"
+wait = 6
+expect = ['codec=(sbc|aac).*dropouts=0.*underruns=0']
+forbid = ['dropouts=[1-9]', '(?i)panic']
+
+[[step]]
+send = "hw cufflinks.voice.codec"
+wait = 6
+expect = ['codec=(msbc|cvsd) rate=(16000|8000)']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "hw bell.route.switch"
+wait = 6
+expect = ['fade_frames=64']
+forbid = ['(?i)panic']
+
+[[step]]
+send = "crashes"
+wait = 6
+forbid = ['(?i)panic', 'KERNEL PAGE FAULT', 'sexbell', 'cufflinks', 'moan']

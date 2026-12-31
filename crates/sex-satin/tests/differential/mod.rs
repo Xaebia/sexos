@@ -1877,7 +1877,7 @@ std::thread_local! {
 
 fn run(p: &Prog, d: &Data, want: &(Vec<u32>, Vec<u32>)) -> Outcome {
     let words = spirv(p);
-    let opts = sex_bobbin::Options { max_regs: MAX_REGS.with(|m| m.get()), tuning: TUNING.with(|t| t.get()) };
+    let opts = sex_bobbin::Options { max_regs: MAX_REGS.with(|m| m.get()), tuning: TUNING.with(|t| t.get()), ..Default::default() };
     let result = std::panic::catch_unwind(|| {
         let k = match sex_bobbin::compile_with(&words, &opts) {
             Ok(k) => k,
@@ -2353,7 +2353,9 @@ fn random_shaders_still_compute_it_when_values_spill() {
         }
     }
     eprintln!("[bobbin.fuzz.spill] passed={passed} spilled={spilled} of {count} skipped={skips:?}");
-    assert!(spilled * 4 >= count, "too few seeds spilled ({spilled} of {count})");
+    // Pressure-aware lowering keeps most random shaders within 16 regs; still require a
+    // meaningful fraction (>= 1/8) to spill so the LDL/STL path stays exercised.
+    assert!(spilled * 8 >= count, "too few seeds spilled ({spilled} of {count})");
 }
 
 /// The choices a seed is compiled with: up to four steps from the default.

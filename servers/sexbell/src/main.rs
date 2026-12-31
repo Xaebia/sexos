@@ -14,6 +14,7 @@ mod compressor_bus;
 mod routing;
 #[allow(dead_code)]
 mod audio_pipeline;
+mod gate_state;
 mod sound;
 mod restricted;
 mod resample;
@@ -231,10 +232,14 @@ static mut BELL_QUEUE: BellQueue = BellQueue::new();
 /// without scanning the queue. Wrapping is safe: false positive → extra LIST poll.
 static mut BELL_GENERATION: u64 = 1;
 
-/// Bump generation counter (wrapping-safe).
+/// Bump generation counter (wrapping-safe) and publish for lock-free gate reads.
 #[inline(always)]
 fn bump_generation() {
-    unsafe { BELL_GENERATION = BELL_GENERATION.wrapping_add(1); }
+    let next = unsafe {
+        BELL_GENERATION = BELL_GENERATION.wrapping_add(1);
+        BELL_GENERATION
+    };
+    gate_state::publish_generation(next);
 }
 
 // ── Read-Cap Allowlist ──────────────────────────────────────────────
@@ -572,6 +577,8 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    gate_state::publish_generation(unsafe { BELL_GENERATION });
+    gate_state::export();
     serial_println!("[sexbell.ready]");
     let mut app_custody=sex_pdx::app_lifecycle::ServiceCustody::at(sex_pdx::program_rows::BELL_SLOTS);
     let mut next_msg: Option<sex_pdx::PdxMessage> = None;
@@ -606,7 +613,7 @@ pub extern "C" fn _start() -> ! {
             }
         } };
         paging_probe::check_retained();
-        if msg.type_id==sex_pdx::power::OP_DEVICE_SLEEP&&msg.caller_pd==0{let groups=sound::device_sleep(msg.arg0==1);sex_pdx::serial_record!("[bell.sleep] asleep={} codec_groups={}",msg.arg0,groups);continue;}
+        if msg.type_id==sex_pdx::power::OP_DEVICE_SLEEP&&msg.caller_pd==0{let groups=sound::device_sleep(msg.arg0==1);let _=sex_pdx::device::sleep_ack(msg.arg0==1,0);sex_pdx::serial_record!("[bell.sleep] asleep={} codec_groups={}",msg.arg0,groups);continue;}
         if restriction.message(sex_pdx::restricted_helper_provider::Message{caller:sex_pdx::restricted_helper::Subject{pd:msg.caller_pd,task:msg.caller_task},opcode:msg.type_id,words:[msg.arg0,msg.arg1,msg.arg2]},&restricted::JOURNAL,&mut restricted::Kernel){restricted::publish(&restriction);continue;}
         if restricted::denied(msg.caller_pd){continue;}
 

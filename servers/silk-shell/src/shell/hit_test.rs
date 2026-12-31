@@ -2,8 +2,8 @@
 //! Hit testing of surfaces and frame chrome.
 use crate::*;
 
-fn compact_resize_px() -> i32 { (chrome_metrics().px(6) as i32).max(FRAME_RESIZE_ZONE_PX) }
-fn compact_top_drag_px() -> i32 { (chrome_metrics().px(10) as i32).max(10) }
+fn compact_resize_px() -> i32 { (chrome_metrics().px_pct(6) as i32).max(FRAME_RESIZE_ZONE_PX) }
+fn compact_top_drag_px() -> i32 { (chrome_metrics().px_pct(10) as i32).max(10) }
 
 /// Whether (x, y) is on the top drag strip of `sid`, a Compact (borderless)
 /// window: the strip that stands in for a title bar, so a double click there

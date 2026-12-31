@@ -152,7 +152,7 @@ impl CachedArtifact {
 
     /// Verifies that `payload` still matches `payload_sha256`.
     pub fn verify_integrity(&self) -> bool {
-        sha256(&self.payload) == self.payload_sha256
+        crate::ct_eq_32(&sha256(&self.payload), &self.payload_sha256)
     }
 
     /// Size of the stored artifact payload in bytes.
@@ -294,7 +294,7 @@ impl BuildArtifactCache {
             }
             Some(entry) => {
                 let actual = sha256(&entry.payload);
-                if actual != entry.payload_sha256 {
+                if !crate::ct_eq_32(&actual, &entry.payload_sha256) {
                     Err((entry.payload_sha256, actual))
                 } else {
                     Ok(entry.payload.len())

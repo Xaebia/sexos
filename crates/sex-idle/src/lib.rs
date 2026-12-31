@@ -15,6 +15,9 @@
 //! An interrupt that is not a timer (a disk, the network, an IPI) is what ends idle
 //! early, and that history is the only warning of it.
 #![no_std]
+#![forbid(unsafe_code)]
+
+pub mod joint_governor;
 
 /// States kept, deepest last. C1 (HLT) is not in the table; it is the default.
 pub const MAX: usize = 6;

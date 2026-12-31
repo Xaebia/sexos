@@ -20,8 +20,10 @@ use crate::{copy_dma, pramin, program_slot::ProgramSlot, pte, Error, Mmio};
 use core::ops::Range;
 
 pub const CHUNK: u64 = 0x1_0000;
-/// Maximum 64 KiB chunks tracked by one [`ProgramVram`] pool: 65,536 × 64 KiB = 4 GiB.
-pub const MAX_CHUNKS: usize = 65536;
+/// The largest page of the RTX.
+const HUGE: u64 = 2 << 20;
+/// Maximum 64 KiB chunks tracked by one [`ProgramVram`] pool: 98,304 × 64 KiB = 6 GiB.
+pub const MAX_CHUNKS: usize = 98304;
 /// Maximum bytes zeroed by one hardware `0xC7B5` CE2 `LAUNCH_DMA` fill packet (4 MiB).
 pub const CE2_MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 /// Allocations at or below 256 KiB stay on windowed 64-bit PRAMIN [`Dirty::clear`];
@@ -41,9 +43,12 @@ pub struct ProgramVram {
     base: u64,
     chunks: usize,
     /// 4-bit nibble per chunk: `FREE`, `WASHING`, `DIRTY`, or `slot.index() + 1` (1..=8).
-    /// Packing two chunks per byte tracks up to 4 GiB in 32 KiB with no heap.
+    /// Packing two chunks per byte tracks up to 6 GiB in 48 KiB.
     owner: [u8; OWNER_BYTES],
     dirty: usize,
+    /// Rolling hint where [`Self::take_dirty`] resumes scanning so washing a
+    /// fragmented multi-GiB pool stays `O(chunks)` instead of `O(chunks^2)`.
+    dirty_cursor: usize,
 }
 
 /// Chunks taken for a program, not yet cleared: cannot be mapped.
@@ -66,7 +71,7 @@ impl ProgramVram {
     }
 
     /// Allocate and initialize [`ProgramVram`] directly on the heap, avoiding any
-    /// 32 KiB stack allocation.
+    /// 48 KiB stack allocation.
     pub fn boxed(pool: Range<u64>) -> Result<alloc::boxed::Box<Self>, Error> {
         let layout = core::alloc::Layout::new::<Self>();
         // SAFETY: `Self` is non-zero-sized.
@@ -84,7 +89,7 @@ impl ProgramVram {
     }
 
     /// Initialize [`ProgramVram`] directly into `dst` (e.g. static BSS or heap `Box`),
-    /// avoiding a 32 KiB stack temporary on no_std service threads.
+    /// avoiding a 48 KiB stack temporary on no_std service threads.
     ///
     /// # Safety
     /// `dst` must be valid, writable, and properly aligned for `ProgramVram`.
@@ -99,6 +104,7 @@ impl ProgramVram {
             core::ptr::addr_of_mut!((*dst).chunks).write((bytes / CHUNK) as usize);
             core::ptr::write_bytes(core::ptr::addr_of_mut!((*dst).owner) as *mut u8, DIRTY << 4 | DIRTY, OWNER_BYTES);
             core::ptr::addr_of_mut!((*dst).dirty).write((bytes / CHUNK) as usize);
+            core::ptr::addr_of_mut!((*dst).dirty_cursor).write(0);
         }
         Ok(())
     }
@@ -146,6 +152,9 @@ impl ProgramVram {
         for index in first..end {
             if self.owner_at(index) == tag {
                 self.set_owner(index, DIRTY);
+                if index < self.dirty_cursor {
+                    self.dirty_cursor = index;
+                }
                 freed += 1;
             }
         }
@@ -161,17 +170,28 @@ impl ProgramVram {
         if self.dirty == 0 || max_bytes < CHUNK {
             return None;
         }
-        let first = (0..self.chunks).find(|&i| self.owner_at(i) == DIRTY)?;
+        let start_hint = self.dirty_cursor.min(self.chunks);
+        let first = (start_hint..self.chunks)
+            .find(|&i| self.owner_at(i) == DIRTY)
+            .or_else(|| (0..start_hint).find(|&i| self.owner_at(i) == DIRTY))?;
         let most = (first + (max_bytes / CHUNK) as usize).min(self.chunks);
         let end = (first..most).find(|&i| self.owner_at(i) != DIRTY).unwrap_or(most);
         for index in first..end {
             self.set_owner(index, WASHING);
         }
+        self.dirty_cursor = if end >= self.chunks { 0 } else { end };
         Some(self.base + first as u64 * CHUNK..self.base + end as u64 * CHUNK)
     }
 
     /// The clear of a range from [`Self::take_dirty`] is finished, its fence seen.
     pub fn washed(&mut self, range: Range<u64>) {
+        let pool_end = self.base + self.chunks as u64 * CHUNK;
+        if range.start < self.base || range.end > pool_end || range.start >= range.end {
+            return;
+        }
+        if (range.start - self.base) % CHUNK != 0 || (range.end - self.base) % CHUNK != 0 {
+            return;
+        }
         for index in ((range.start - self.base) / CHUNK) as usize..((range.end - self.base) / CHUNK) as usize {
             if self.owner_at(index) == WASHING {
                 self.set_owner(index, FREE);
@@ -190,7 +210,8 @@ impl ProgramVram {
         self.find_run(bytes, |owner| owner == FREE).is_ok()
     }
 
-    /// First fit, contiguous, rounded up to whole chunks.
+    /// First fit, contiguous, rounded up to whole chunks; from 2 MiB on at a 2 MiB boundary
+    /// if one is free.
     pub fn alloc(&mut self, slot: ProgramSlot, bytes: u64) -> Result<Dirty, Error> {
         let Range { start, end } = self.take_run(slot, bytes, |owner| matches!(owner, FREE | DIRTY))?;
         Ok(Dirty { addr: start, bytes: end - start, slot })
@@ -209,6 +230,17 @@ impl ProgramVram {
             return Err(Error::Gsp("invalid program VRAM size"));
         }
         let need = bytes.div_ceil(CHUNK) as usize;
+        // Memory that can hold a 2 MiB page starts at one while there is room for that.
+        let whole = (HUGE / CHUNK) as usize;
+        if need >= whole {
+            let mut start = (self.base.next_multiple_of(HUGE) - self.base) as usize / CHUNK as usize;
+            while start + need <= self.chunks {
+                match (start..start + need).rev().find(|&i| !usable(self.owner_at(i))) {
+                    None => return Ok(start..start + need),
+                    Some(taken) => start += (taken + 1 - start).next_multiple_of(whole),
+                }
+            }
+        }
         let mut run = 0;
         for index in 0..self.chunks {
             run = if usable(self.owner_at(index)) { run + 1 } else { 0 };
@@ -517,7 +549,7 @@ mod tests {
     fn supports_2gib_and_4gib_pools_with_nibble_packed_slots() {
         const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
         const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
-        assert_eq!(MAX_CHUNKS as u64 * CHUNK, FOUR_GIB);
+        assert!(ProgramVram::new(0x1000_0000..0x1000_0000 + MAX_CHUNKS as u64 * CHUNK).is_ok());
 
         // 2 GiB pool test.
         let base = 0x1000_0000u64;
@@ -681,5 +713,36 @@ mod tests {
         assert_eq!(alloc.slot(), slot(3));
         assert_eq!(alloc.pages(), (16 * 1024 * 1024) / PAGE);
         assert!(alloc.leaf(0).is_some());
+    }
+
+    #[test]
+    fn dirty_cursor_washes_fragmented_pool_and_washed_rejects_bad_ranges() {
+        const POOL_BYTES: u64 = 64 * 1024 * 1024;
+        let base = 0x1_0000_0000u64;
+        let mut vram = ProgramVram::boxed(base..base + POOL_BYTES).unwrap();
+        // Wash out-of-bounds / misaligned / inverted ranges safely without panicking.
+        vram.washed(0..CHUNK);
+        vram.washed(base + POOL_BYTES..base + POOL_BYTES + CHUNK);
+        vram.washed(base + 1..base + CHUNK);
+        vram.washed(base + 2 * CHUNK..base + CHUNK);
+        assert_eq!(vram.dirty_chunks(), (POOL_BYTES / CHUNK) as usize);
+
+        // Drain every batch using rolling cursor, then allocate/free early chunks and confirm rewind.
+        let mut batches = 0usize;
+        while let Some(range) = vram.take_dirty(2 * 1024 * 1024) {
+            vram.washed(range);
+            batches += 1;
+        }
+        assert_eq!(batches, 32);
+        assert_eq!(vram.dirty_chunks(), 0);
+        let early = vram.alloc_clean(slot(1), 2 * CHUNK).unwrap();
+        let late_addr = base + 30 * 1024 * 1024;
+        assert_eq!(vram.free_extent(slot(1), early.extent().start, early.extent().end - early.extent().start), 2);
+        assert_eq!(vram.dirty_chunks(), 2);
+        let got = vram.take_dirty(4 * CHUNK).unwrap();
+        assert_eq!(got, early.extent());
+        assert_ne!(got.start, late_addr);
+        vram.washed(got);
+        assert_eq!(vram.dirty_chunks(), 0);
     }
 }

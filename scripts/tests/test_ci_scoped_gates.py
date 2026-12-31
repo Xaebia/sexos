@@ -128,10 +128,11 @@ class TestScopedGatePlanner(unittest.TestCase):
         for path in (
             "crates/sex-pdx/src/lib.rs",
             "crates/sex-std/src/lib.rs",
+            "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256",
             "spec/abi_inputs.sha256",
             "spec/pdx.sexspec",
             "sexos_contract.toml",
-            # Pinned in spec/abi_inputs.sha256 even though silkbar-model is in organ:desktop-shell:
+            # Pinned in spec/abi_inputs.d/ even though silkbar-model is in organ:desktop-shell:
             "crates/silkbar-model/src/civil_clock.rs",
         ):
             with self.subTest(path=path):
@@ -293,8 +294,8 @@ class TestGitAndCliIntegration(unittest.TestCase):
         self.repo = Path(self.tmp.name)
         (self.repo / "scripts").mkdir(parents=True)
         shutil.copyfile(ROOT / "scripts/ci_paths.conf", self.repo / "scripts/ci_paths.conf")
-        (self.repo / "spec").mkdir()
-        (self.repo / "spec/abi_inputs.sha256").write_text(
+        (self.repo / "spec/abi_inputs.d").mkdir(parents=True)
+        (self.repo / "spec/abi_inputs.d/crates__silkbar-model__src__civil_clock.rs.sha256").write_text(
             "0" * 64 + "  crates/silkbar-model/src/civil_clock.rs\n",
             encoding="utf-8",
         )

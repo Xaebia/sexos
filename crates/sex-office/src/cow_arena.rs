@@ -358,6 +358,8 @@ pub const DEFAULT_BLOCK_SIZE: usize = 4096;
 pub const MIN_BLOCK_SIZE: usize = 64;
 /// Maximum allowed block size for a [`CowDocStore`] (1 MiB).
 pub const MAX_BLOCK_SIZE: usize = 1024 * 1024;
+/// Maximum allowed logical document size for a [`CowDocStore`] (256 MiB).
+pub const MAX_DOCUMENT_BYTES: u64 = 256 * 1024 * 1024;
 
 const WAL_MAGIC: [u8; 4] = *b"SXOW";
 const WAL_VERSION: u16 = 1;
@@ -556,6 +558,57 @@ impl WalOpKind {
     }
 }
 
+/// Validates that `(byte_len, block_size, block_count)` satisfy the exact CoW
+/// snapshot sizing invariants without integer overflow.
+fn validate_snapshot_geometry(
+    byte_len: u64,
+    block_size: usize,
+    block_count: usize,
+) -> Option<()> {
+    if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) || byte_len > MAX_DOCUMENT_BYTES {
+        return None;
+    }
+    let bs = block_size as u64;
+    let max_bytes = (block_count as u64).checked_mul(bs)?;
+    if byte_len > max_bytes || (block_count as u64) != byte_len.div_ceil(bs) {
+        return None;
+    }
+    Some(())
+}
+
+/// Validates that the block lengths referenced by a snapshot exactly match
+/// `byte_len` and `block_size`: all non-last blocks equal `block_size`, and the
+/// final block has length in `1..=block_size`.
+fn validate_block_lengths<'a, F>(
+    blocks: &'a [BlockDigest],
+    byte_len: u64,
+    block_size: usize,
+    mut lookup: F,
+) -> Result<(), CowError>
+where
+    F: FnMut(&BlockDigest) -> Option<&'a [u8]>,
+{
+    let mut total = 0u64;
+    let last_idx = blocks.len().saturating_sub(1);
+    for (idx, digest) in blocks.iter().enumerate() {
+        let data = lookup(digest).ok_or(CowError::MissingBlock(*digest))?;
+        let len = data.len();
+        let valid_len = if idx < last_idx {
+            len == block_size
+        } else {
+            len >= 1 && len <= block_size
+        };
+        if !valid_len {
+            return Err(CowError::CorruptWalRecord { seq: 0, offset: 0 });
+        }
+        total = total.checked_add(len as u64).ok_or(CowError::TooLarge)?;
+    }
+    if total != byte_len {
+        return Err(CowError::CorruptWalRecord { seq: 0, offset: 0 });
+    }
+    Ok(())
+}
+
 fn compute_root_hash(
     kind: DocKind,
     byte_len: u64,
@@ -607,7 +660,11 @@ fn decode_put_block_payload(payload: &[u8]) -> Option<(BlockDigest, &[u8])> {
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&payload[..32]);
     let len = u32::from_le_bytes([payload[32], payload[33], payload[34], payload[35]]) as usize;
-    if payload.len() != 36 + len {
+    if len == 0 || len > MAX_BLOCK_SIZE {
+        return None;
+    }
+    let expected_len = 36usize.checked_add(len)?;
+    if payload.len() != expected_len {
         return None;
     }
     let data = &payload[36..];
@@ -628,10 +685,16 @@ fn encode_commit_snapshot_payload(
     label: &str,
     blocks: &[BlockDigest],
 ) -> Result<Vec<u8>, CowError> {
+    validate_snapshot_geometry(byte_len, block_size, blocks.len()).ok_or(CowError::TooLarge)?;
     let label_bytes = label.as_bytes();
     let label_len = u16::try_from(label_bytes.len()).map_err(|_| CowError::TooLarge)?;
     let block_count = u32::try_from(blocks.len()).map_err(|_| CowError::TooLarge)?;
-    let mut out = Vec::with_capacity(64 + label_bytes.len() + blocks.len() * 32);
+    let cap = 70usize
+        .checked_add(label_bytes.len())
+        .and_then(|n| n.checked_add(blocks.len().checked_mul(32)?))
+        .ok_or(CowError::TooLarge)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap).map_err(|_| CowError::TooLarge)?;
     out.extend_from_slice(&id.0.to_le_bytes());
     out.push(if parent.is_some() { 1 } else { 0 });
     out.extend_from_slice(&parent.map_or(0, |p| p.0).to_le_bytes());
@@ -674,6 +737,9 @@ fn decode_commit_snapshot_payload(payload: &[u8]) -> Option<DecodedSnapshotPaylo
     };
     let kind = DocKind::decode([payload[17], payload[18], payload[19]])?;
     let byte_len = u64::from_le_bytes(payload[20..28].try_into().ok()?);
+    if byte_len > MAX_DOCUMENT_BYTES {
+        return None;
+    }
     let block_size = u32::from_le_bytes(payload[28..32].try_into().ok()?) as usize;
     if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) {
         return None;
@@ -682,19 +748,21 @@ fn decode_commit_snapshot_payload(payload: &[u8]) -> Option<DecodedSnapshotPaylo
     root_hash.copy_from_slice(&payload[32..64]);
     let label_len = u16::from_le_bytes(payload[64..66].try_into().ok()?) as usize;
     let label_end = 66usize.checked_add(label_len)?;
-    if payload.len() < label_end + 4 {
+    let blocks_start = label_end.checked_add(4)?;
+    if payload.len() < blocks_start {
         return None;
     }
-    let label = core::str::from_utf8(&payload[66..label_end]).ok()?.to_string();
     let block_count = u32::from_le_bytes(
-        payload[label_end..label_end + 4].try_into().ok()?,
+        payload[label_end..blocks_start].try_into().ok()?,
     ) as usize;
-    let blocks_start = label_end + 4;
     let expected_end = blocks_start.checked_add(block_count.checked_mul(32)?)?;
     if payload.len() != expected_end {
         return None;
     }
-    let mut blocks = Vec::with_capacity(block_count);
+    validate_snapshot_geometry(byte_len, block_size, block_count)?;
+    let label = core::str::from_utf8(&payload[66..label_end]).ok()?.to_string();
+    let mut blocks = Vec::new();
+    blocks.try_reserve_exact(block_count).ok()?;
     for i in 0..block_count {
         let off = blocks_start + i * 32;
         let mut h = [0u8; 32];
@@ -743,6 +811,9 @@ fn decode_compact_checkpoint_payload(
         return None;
     }
     let next_snapshot_id = u64::from_le_bytes(payload[7..15].try_into().ok()?);
+    if next_snapshot_id == 0 {
+        return None;
+    }
     let has_head = payload[15];
     let head_raw = u64::from_le_bytes(payload[16..24].try_into().ok()?);
     let head = match has_head {
@@ -854,12 +925,16 @@ impl CowDocStore {
 
     fn append_wal_frame(&mut self, kind: WalOpKind, payload: &[u8]) -> Result<(u64, BlockDigest, usize), CowError> {
         let payload_len = u32::try_from(payload.len()).map_err(|_| CowError::TooLarge)?;
-        let seq = self.wal_seq + 1;
+        let seq = self.wal_seq.checked_add(1).ok_or(CowError::TooLarge)?;
+        let frame_len = WAL_HEADER_LEN
+            .checked_add(payload.len())
+            .and_then(|n| n.checked_add(WAL_TRAILER_LEN))
+            .ok_or(CowError::TooLarge)?;
         let prev = self.wal_head_hash;
         let record_hash = compute_wal_frame_hash(kind as u8, 0, seq, &prev, payload);
         let before = self.wal.len();
 
-        self.wal.reserve(WAL_HEADER_LEN + payload.len() + WAL_TRAILER_LEN);
+        self.wal.try_reserve(frame_len).map_err(|_| CowError::TooLarge)?;
         self.wal.extend_from_slice(&WAL_MAGIC);
         self.wal.extend_from_slice(&WAL_VERSION.to_le_bytes());
         self.wal.push(kind as u8);
@@ -880,6 +955,12 @@ impl CowDocStore {
     /// Unchanged blocks already present in the store are deduplicated and are
     /// NOT re-written to the WAL.
     pub fn commit_full(&mut self, bytes: &[u8], label: &str) -> Result<CommitReport, CowError> {
+        if (bytes.len() as u64) > MAX_DOCUMENT_BYTES
+            || self.next_snapshot_id == u64::MAX
+            || label.len() > u16::MAX as usize
+        {
+            return Err(CowError::TooLarge);
+        }
         let mut block_hashes = Vec::with_capacity(bytes.len().div_ceil(self.block_size));
         let mut new_blocks = 0usize;
         let mut deduplicated_blocks = 0usize;
@@ -919,13 +1000,17 @@ impl CowDocStore {
         new_len: Option<usize>,
         label: &str,
     ) -> Result<CommitReport, CowError> {
+        if self.next_snapshot_id == u64::MAX || label.len() > u16::MAX as usize {
+            return Err(CowError::TooLarge);
+        }
         let (old_len, old_blocks): (usize, Vec<BlockDigest>) = match self.head {
             Some(id) => {
                 let rec = self
                     .snapshots
                     .get(&id)
                     .ok_or(CowError::SnapshotNotFound(id))?;
-                (rec.info.byte_len as usize, rec.blocks.to_vec())
+                let len = usize::try_from(rec.info.byte_len).map_err(|_| CowError::TooLarge)?;
+                (len, rec.blocks.to_vec())
             }
             None => (0, Vec::new()),
         };
@@ -951,6 +1036,9 @@ impl CowDocStore {
             }
             None => old_len.max(patch_end),
         };
+        if (target_len as u64) > MAX_DOCUMENT_BYTES {
+            return Err(CowError::TooLarge);
+        }
 
         let new_block_count = target_len.div_ceil(self.block_size);
         let mut next_blocks = Vec::with_capacity(new_block_count);
@@ -960,7 +1048,11 @@ impl CowDocStore {
 
         for blk_idx in 0..new_block_count {
             let blk_start = blk_idx * self.block_size;
-            let blk_end = ((blk_idx + 1) * self.block_size).min(target_len);
+            let blk_end = blk_idx
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(self.block_size))
+                .unwrap_or(target_len)
+                .min(target_len);
             let blk_len = blk_end - blk_start;
 
             let touches_patch = patch.len() > 0 && blk_start < patch_end && blk_end > offset;
@@ -1027,7 +1119,7 @@ impl CowDocStore {
         label: &str,
     ) -> Result<CommitReport, CowError> {
         let id = SnapshotId(self.next_snapshot_id);
-        self.next_snapshot_id += 1;
+        let next_id = self.next_snapshot_id.checked_add(1).ok_or(CowError::TooLarge)?;
         let parent = self.head;
         let root_hash = compute_root_hash(self.kind, byte_len, self.block_size, &block_hashes);
         let payload = encode_commit_snapshot_payload(
@@ -1042,6 +1134,7 @@ impl CowDocStore {
         )?;
         let (wal_seq, chain_hash, added) =
             self.append_wal_frame(WalOpKind::CommitSnapshot, &payload)?;
+        self.next_snapshot_id = next_id;
         wal_bytes_appended += added;
 
         let total_blocks = block_hashes.len();
@@ -1102,7 +1195,9 @@ impl CowDocStore {
             .info
             .clone();
         self.append_wal_frame(WalOpKind::Rollback, &id.0.to_le_bytes())?;
-        let _discarded = self.snapshots.split_off(&SnapshotId(id.0 + 1));
+        if let Some(after) = id.0.checked_add(1) {
+            let _discarded = self.snapshots.split_off(&SnapshotId(after));
+        }
         self.head = Some(id);
         Ok(info)
     }
@@ -1156,7 +1251,22 @@ impl CowDocStore {
                 actual: actual_root,
             });
         }
-        let mut out = Vec::with_capacity(rec.info.byte_len as usize);
+        validate_snapshot_geometry(rec.info.byte_len, rec.info.block_size, rec.blocks.len())
+            .ok_or(CowError::TooLarge)?;
+        let cap = usize::try_from(rec.info.byte_len).map_err(|_| CowError::TooLarge)?;
+        validate_block_lengths(&rec.blocks, rec.info.byte_len, rec.info.block_size, |digest| {
+            self.blocks.get(digest).map(AsRef::as_ref)
+        })
+        .map_err(|err| match err {
+            CowError::MissingBlock(h) => CowError::MissingBlock(h),
+            CowError::TooLarge => CowError::TooLarge,
+            _ => CowError::IntegrityMismatch {
+                expected: rec.info.root_hash,
+                actual: actual_root,
+            },
+        })?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(cap).map_err(|_| CowError::TooLarge)?;
         for digest in rec.blocks.iter() {
             let block = self.blocks.get(digest).ok_or(CowError::MissingBlock(*digest))?;
             out.extend_from_slice(block.as_ref());
@@ -1292,7 +1402,7 @@ impl CowDocStore {
         let mut expected_prev = [0u8; 32];
 
         while offset < self.wal.len() {
-            if offset + WAL_HEADER_LEN + WAL_TRAILER_LEN > self.wal.len() {
+            if self.wal.len().saturating_sub(offset) < WAL_HEADER_LEN + WAL_TRAILER_LEN {
                 return Err(CowError::CorruptWalRecord {
                     seq: expected_seq,
                     offset,
@@ -1328,8 +1438,11 @@ impl CowDocStore {
             }
             let payload_len = u32::from_le_bytes(hdr[48..52].try_into().unwrap()) as usize;
             let payload_start = offset + WAL_HEADER_LEN;
-            let payload_end = match payload_start.checked_add(payload_len) {
-                Some(end) if end + WAL_TRAILER_LEN <= self.wal.len() => end,
+            let payload_end = match payload_start
+                .checked_add(payload_len)
+                .and_then(|end| end.checked_add(WAL_TRAILER_LEN).map(|total| (end, total)))
+            {
+                Some((end, total)) if total <= self.wal.len() => end,
                 _ => {
                     return Err(CowError::CorruptWalRecord { seq, offset });
                 }
@@ -1370,11 +1483,12 @@ impl CowDocStore {
         let mut block_size = DEFAULT_BLOCK_SIZE;
         let mut next_snapshot_id = 1u64;
         let mut head: Option<SnapshotId> = None;
+        let mut seen_checkpoint = false;
         let mut blocks: BTreeMap<BlockDigest, Arc<[u8]>> = BTreeMap::new();
         let mut snapshots: BTreeMap<SnapshotId, SnapshotRecord> = BTreeMap::new();
 
         while offset < wal_bytes.len() {
-            if offset + WAL_HEADER_LEN + WAL_TRAILER_LEN > wal_bytes.len() {
+            if wal_bytes.len().saturating_sub(offset) < WAL_HEADER_LEN + WAL_TRAILER_LEN {
                 break; // Torn header/trailer tail
             }
             let hdr = &wal_bytes[offset..offset + WAL_HEADER_LEN];
@@ -1400,12 +1514,15 @@ impl CowDocStore {
             let Some(payload_end) = payload_start.checked_add(payload_len) else {
                 break;
             };
-            if payload_end + WAL_TRAILER_LEN > wal_bytes.len() {
+            let Some(frame_end) = payload_end.checked_add(WAL_TRAILER_LEN) else {
+                break;
+            };
+            if frame_end > wal_bytes.len() {
                 break; // Torn payload tail
             }
             let payload = &wal_bytes[payload_start..payload_end];
             let computed = compute_wal_frame_hash(op as u8, flags, seq, &prev, payload);
-            if &wal_bytes[payload_end..payload_end + WAL_TRAILER_LEN] != &computed {
+            if &wal_bytes[payload_end..frame_end] != &computed {
                 break; // Torn/corrupted hash tail
             }
 
@@ -1420,16 +1537,27 @@ impl CowDocStore {
                     let Some(decoded) = decode_commit_snapshot_payload(payload) else {
                         break;
                     };
-                    if decoded
-                        .blocks
-                        .iter()
-                        .any(|bh| !blocks.contains_key(bh))
+                    if (seen_checkpoint || !snapshots.is_empty())
+                        && (decoded.block_size != block_size || decoded.kind != kind)
                     {
                         break;
                     }
+                    if validate_block_lengths(
+                        &decoded.blocks,
+                        decoded.byte_len,
+                        decoded.block_size,
+                        |bh| blocks.get(bh).map(AsRef::as_ref),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    let Some(next_id_candidate) = decoded.id.0.checked_add(1) else {
+                        break;
+                    };
                     kind = decoded.kind;
                     block_size = decoded.block_size;
-                    next_snapshot_id = next_snapshot_id.max(decoded.id.0 + 1);
+                    next_snapshot_id = next_snapshot_id.max(next_id_candidate);
                     let info = SnapshotInfo {
                         id: decoded.id,
                         parent: decoded.parent,
@@ -1469,10 +1597,15 @@ impl CowDocStore {
                     if !snapshots.contains_key(&target) {
                         break;
                     }
-                    let _ = snapshots.split_off(&SnapshotId(target.0 + 1));
+                    if let Some(after) = target.0.checked_add(1) {
+                        let _ = snapshots.split_off(&SnapshotId(after));
+                    }
                     head = Some(target);
                 }
                 WalOpKind::CompactCheckpoint => {
+                    if valid_records != 0 {
+                        break;
+                    }
                     let Some((ck_kind, ck_bs, ck_next, ck_head)) =
                         decode_compact_checkpoint_payload(payload)
                     else {
@@ -1482,18 +1615,22 @@ impl CowDocStore {
                     block_size = ck_bs;
                     next_snapshot_id = ck_next;
                     head = ck_head;
+                    seen_checkpoint = true;
                 }
             }
 
             expected_prev = computed;
             expected_seq += 1;
             valid_records += 1;
-            offset = payload_end + WAL_TRAILER_LEN;
+            offset = frame_end;
         }
 
         if valid_records == 0 {
             return Err(CowError::CorruptWalRecord { seq: 1, offset: 0 });
         }
+
+        // Prevent a dangling head if a WAL was truncated right after CompactCheckpoint.
+        head = head.filter(|id| snapshots.contains_key(id));
 
         // Reclaim any PutBlock records written before a crash that never reached CommitSnapshot.
         let mut referenced = BTreeSet::new();
@@ -1818,16 +1955,15 @@ impl PreviewBuffer {
     }
 
     fn compute_hash(&self) -> BlockDigest {
-        let total = self.seal.byte_len as usize;
         let mut h = Blake3Hasher::new();
-        let mut rem = total;
+        let mut rem = self.seal.byte_len;
         for line in &self.lines {
             if rem == 0 {
                 break;
             }
-            let take = rem.min(CACHE_LINE_BYTES);
+            let take = rem.min(CACHE_LINE_BYTES as u64) as usize;
             h.update(&line.0[..take]);
-            rem -= take;
+            rem -= take as u64;
         }
         h.finalize()
     }
@@ -1909,6 +2045,12 @@ impl<'a> PreviewWriteGuard<'a> {
         }
         let needed_lines = end.div_ceil(CACHE_LINE_BYTES);
         if buf.lines.len() < needed_lines {
+            let add = needed_lines - buf.lines.len();
+            buf.lines.try_reserve(add).map_err(|_| ArenaError::OutOfBounds {
+                offset,
+                len: data.len(),
+                capacity: buf.lines.len().saturating_mul(CACHE_LINE_BYTES),
+            })?;
             buf.lines.resize(needed_lines, CacheLine::ZERO);
         }
 
@@ -1944,9 +2086,16 @@ impl<'a> PreviewWriteGuard<'a> {
         height: u32,
         pixels: &[u32],
     ) -> Result<(), ArenaError> {
-        let stride_bytes = width.saturating_mul(4);
-        self.set_geometry(width, height, stride_bytes, PreviewFormat::Xrgb8888);
-        let needed_bytes = pixels.len().saturating_mul(4);
+        let stride_bytes = width.checked_mul(4).ok_or(ArenaError::OutOfBounds {
+            offset: 0,
+            len: pixels.len(),
+            capacity: usize::MAX,
+        })?;
+        let needed_bytes = pixels.len().checked_mul(4).ok_or(ArenaError::OutOfBounds {
+            offset: 0,
+            len: pixels.len(),
+            capacity: usize::MAX,
+        })?;
         let buf = self.buf_mut();
         if let Some(limit) = buf.max_bytes {
             if needed_bytes > limit {
@@ -1959,9 +2108,19 @@ impl<'a> PreviewWriteGuard<'a> {
         }
         let needed_lines = needed_bytes.div_ceil(CACHE_LINE_BYTES);
         if buf.lines.len() < needed_lines {
+            let add = needed_lines - buf.lines.len();
+            buf.lines.try_reserve(add).map_err(|_| ArenaError::OutOfBounds {
+                offset: 0,
+                len: needed_bytes,
+                capacity: buf.lines.len().saturating_mul(CACHE_LINE_BYTES),
+            })?;
             buf.lines.resize(needed_lines, CacheLine::ZERO);
         }
         buf.seal.byte_len = needed_bytes as u64;
+        buf.seal.width = width;
+        buf.seal.height = height;
+        buf.seal.stride_bytes = stride_bytes;
+        buf.seal.format = PreviewFormat::Xrgb8888 as u32;
         for (i, &px) in pixels.iter().enumerate() {
             let byte_pos = i * 4;
             let line_idx = byte_pos / CACHE_LINE_BYTES;
@@ -2106,9 +2265,12 @@ impl PreviewLease {
         while rem > 0 {
             let line_idx = pos / CACHE_LINE_BYTES;
             let line_off = pos % CACHE_LINE_BYTES;
+            let Some(line) = self.buf.lines.get(line_idx) else {
+                break;
+            };
             let take = (CACHE_LINE_BYTES - line_off).min(rem);
             dst[written..written + take]
-                .copy_from_slice(&self.buf.lines[line_idx].0[line_off..line_off + take]);
+                .copy_from_slice(&line.0[line_off..line_off + take]);
             written += take;
             pos += take;
             rem -= take;
@@ -2123,8 +2285,10 @@ impl PreviewLease {
         if x >= s.width || y >= s.height {
             return None;
         }
-        let byte_off = (y as usize) * (s.stride_bytes as usize) + (x as usize) * 4;
-        if byte_off + 4 > self.byte_len() {
+        let row_off = (y as usize).checked_mul(s.stride_bytes as usize)?;
+        let col_off = (x as usize).checked_mul(4)?;
+        let byte_off = row_off.checked_add(col_off)?;
+        if byte_off.checked_add(4)? > self.byte_len() {
             return None;
         }
         let line_idx = byte_off / CACHE_LINE_BYTES;
@@ -2727,5 +2891,309 @@ mod tests {
         let n = lease.copy_out(50, &mut out);
         assert_eq!(n, 100);
         assert_eq!(&out[..], &payload[50..150]);
+    }
+
+    fn build_wal_frame(kind: WalOpKind, seq: u64, prev: &BlockDigest, payload: &[u8]) -> Vec<u8> {
+        let hash = compute_wal_frame_hash(kind as u8, 0, seq, prev, payload);
+        let mut frame = Vec::with_capacity(WAL_HEADER_LEN + payload.len() + WAL_TRAILER_LEN);
+        frame.extend_from_slice(&WAL_MAGIC);
+        frame.extend_from_slice(&WAL_VERSION.to_le_bytes());
+        frame.push(kind as u8);
+        frame.push(0);
+        frame.extend_from_slice(&seq.to_le_bytes());
+        frame.extend_from_slice(prev);
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(&hash);
+        frame
+    }
+
+    fn build_raw_commit_payload(
+        id: SnapshotId,
+        parent: Option<SnapshotId>,
+        kind: DocKind,
+        byte_len: u64,
+        block_size: usize,
+        label: &str,
+        blocks: &[BlockDigest],
+    ) -> Vec<u8> {
+        let root_hash = compute_root_hash(kind, byte_len, block_size, blocks);
+        let label_bytes = label.as_bytes();
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.0.to_le_bytes());
+        out.push(if parent.is_some() { 1 } else { 0 });
+        out.extend_from_slice(&parent.map_or(0, |p| p.0).to_le_bytes());
+        out.extend_from_slice(&kind.encode());
+        out.extend_from_slice(&byte_len.to_le_bytes());
+        out.extend_from_slice(&(block_size as u32).to_le_bytes());
+        out.extend_from_slice(&root_hash);
+        out.extend_from_slice(&(label_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(label_bytes);
+        out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+        for b in blocks {
+            out.extend_from_slice(b);
+        }
+        out
+    }
+
+    #[test]
+    fn wal_rejects_crafted_byte_len_u64_max_without_allocating() {
+        let payload = build_raw_commit_payload(
+            SnapshotId(1),
+            None,
+            DocKind::Assuit,
+            u64::MAX,
+            DEFAULT_BLOCK_SIZE,
+            "oom",
+            &[],
+        );
+        assert!(decode_commit_snapshot_payload(&payload).is_none());
+
+        let wal = build_wal_frame(WalOpKind::CommitSnapshot, 1, &[0u8; 32], &payload);
+        assert_eq!(
+            CowDocStore::recover_from_wal(&wal).err(),
+            Some(CowError::CorruptWalRecord { seq: 1, offset: 0 })
+        );
+    }
+
+    #[test]
+    fn wal_rejects_byte_len_exceeding_blocks_times_block_size() {
+        let data = [0x42u8; 64];
+        let digest = blake3_hash(&data);
+        let put_payload = encode_put_block_payload(&digest, &data);
+        let wal1 = build_wal_frame(WalOpKind::PutBlock, 1, &[0u8; 32], &put_payload);
+        let prev = compute_wal_frame_hash(WalOpKind::PutBlock as u8, 0, 1, &[0u8; 32], &put_payload);
+
+        // Claims 65 bytes with only 1 block of 64 bytes -> must reject CommitSnapshot
+        let commit_payload = build_raw_commit_payload(
+            SnapshotId(1),
+            None,
+            DocKind::Spreadeagle,
+            65,
+            64,
+            "too-long",
+            &[digest],
+        );
+        assert!(decode_commit_snapshot_payload(&commit_payload).is_none());
+
+        let mut wal = wal1;
+        wal.extend_from_slice(&build_wal_frame(
+            WalOpKind::CommitSnapshot,
+            2,
+            &prev,
+            &commit_payload,
+        ));
+        let (store, rep) = CowDocStore::recover_from_wal(&wal).unwrap();
+        assert_eq!(rep.recovered_head, None);
+        assert_eq!(rep.recovered_snapshots, 0);
+        assert_eq!(rep.uncommitted_orphan_blocks, 1);
+        assert!(rep.truncated_tail_bytes > 0);
+        assert_eq!(store.stored_block_count(), 0);
+    }
+
+    #[test]
+    fn wal_rejects_huge_block_count_and_oversized_document() {
+        let data = [0x11u8; 64];
+        let digest = blake3_hash(&data);
+        // Crafted block_count = u32::MAX with short payload
+        let mut crafted = build_raw_commit_payload(
+            SnapshotId(1),
+            None,
+            DocKind::Abacus,
+            64,
+            64,
+            "huge-blocks",
+            &[],
+        );
+        let len = crafted.len();
+        crafted[len - 4..len].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_commit_snapshot_payload(&crafted).is_none());
+
+        // Claims 0 bytes with 1 block -> invalid geometry
+        let empty_with_block = build_raw_commit_payload(
+            SnapshotId(1),
+            None,
+            DocKind::Abacus,
+            0,
+            64,
+            "empty-with-block",
+            &[digest],
+        );
+        assert!(decode_commit_snapshot_payload(&empty_with_block).is_none());
+
+        // Claims MAX_DOCUMENT_BYTES + 1
+        let over_cap = build_raw_commit_payload(
+            SnapshotId(1),
+            None,
+            DocKind::Assuit,
+            MAX_DOCUMENT_BYTES + 1,
+            MAX_BLOCK_SIZE,
+            "over-cap",
+            &[],
+        );
+        assert!(decode_commit_snapshot_payload(&over_cap).is_none());
+
+        // PutBlock rejects len == 0 and len > MAX_BLOCK_SIZE
+        let mut empty_blk = Vec::new();
+        empty_blk.extend_from_slice(&blake3_hash(b""));
+        empty_blk.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_put_block_payload(&empty_blk).is_none());
+
+        let mut huge_blk = Vec::new();
+        huge_blk.extend_from_slice(&[0u8; 32]);
+        huge_blk.extend_from_slice(&((MAX_BLOCK_SIZE as u32) + 1).to_le_bytes());
+        assert!(decode_put_block_payload(&huge_blk).is_none());
+
+        // CompactCheckpoint rejects next_snapshot_id == 0
+        let bad_ckpt = encode_compact_checkpoint_payload(DocKind::Assuit, 64, 0, None);
+        assert!(decode_compact_checkpoint_payload(&bad_ckpt).is_none());
+    }
+
+    #[test]
+    fn wal_truncated_after_checkpoint_clears_dangling_head() {
+        let ckpt = encode_compact_checkpoint_payload(DocKind::Assuit, 64, 5, Some(SnapshotId(4)));
+        let wal = build_wal_frame(WalOpKind::CompactCheckpoint, 1, &[0u8; 32], &ckpt);
+        let (store, rep) = CowDocStore::recover_from_wal(&wal).unwrap();
+        assert_eq!(rep.recovered_head, None);
+        assert_eq!(store.head(), None);
+        assert_eq!(rep.recovered_snapshots, 0);
+    }
+
+    #[test]
+    fn wal_rejects_mid_stream_compact_checkpoint() {
+        let mut store = CowDocStore::new(DocKind::Assuit, 64).unwrap();
+        let doc = make_distinct_doc(7, 96);
+        let s1 = store.commit_full(&doc, "v1").unwrap().snapshot_id;
+        let orig_wal_len = store.wal_len();
+        let orig_seq = store.wal_seq();
+        let orig_head_hash = store.wal_head_hash();
+
+        // Append a crafted mid-stream CompactCheckpoint trying to mutate kind, block_size, next_snapshot_id, and head.
+        let bad_ckpt = encode_compact_checkpoint_payload(DocKind::Custom(999), 512, 999, None);
+        let mut wal = store.wal_bytes().to_vec();
+        wal.extend_from_slice(&build_wal_frame(
+            WalOpKind::CompactCheckpoint,
+            orig_seq + 1,
+            &orig_head_hash,
+            &bad_ckpt,
+        ));
+
+        let (rec, rep) = CowDocStore::recover_from_wal(&wal).unwrap();
+        assert_eq!(rep.valid_wal_bytes, orig_wal_len);
+        assert!(rep.truncated_tail_bytes > 0);
+        assert_eq!(rec.kind(), DocKind::Assuit);
+        assert_eq!(rec.block_size(), 64);
+        assert_eq!(rec.head(), Some(s1));
+        assert_eq!(rec.next_snapshot_id, 2);
+        assert_eq!(rec.read_document(Some(s1)).unwrap(), doc);
+        rec.verify_wal().unwrap();
+    }
+
+    #[test]
+    fn commit_precheck_leaves_wal_and_blocks_clean_on_rejection() {
+        let mut store = CowDocStore::new(DocKind::Abacus, 64).unwrap();
+        let huge_label = "x".repeat((u16::MAX as usize) + 1);
+        assert_eq!(store.commit_full(b"alpha", &huge_label).err(), Some(CowError::TooLarge));
+        assert_eq!(store.wal_len(), 0);
+        assert_eq!(store.stored_block_count(), 0);
+
+        store.next_snapshot_id = u64::MAX;
+        assert_eq!(store.commit_full(b"beta", "ok").err(), Some(CowError::TooLarge));
+        assert_eq!(store.wal_len(), 0);
+        assert_eq!(store.stored_block_count(), 0);
+        assert_eq!(store.commit_patch(0, b"beta", None, "ok").err(), Some(CowError::TooLarge));
+        assert_eq!(store.wal_len(), 0);
+        assert_eq!(store.stored_block_count(), 0);
+    }
+
+    #[test]
+    fn preview_arena_rejects_huge_offset_without_oom() {
+        let mut arena = SharedDocPreviewArena::new();
+        let key = PkuKey::new(2).unwrap();
+        let slot = arena.allocate_slot(1, 0, key, 64, None);
+        let mut wg = arena.begin_write(slot).unwrap();
+        assert!(matches!(
+            wg.write_bytes(usize::MAX - 10, b"hi"),
+            Err(ArenaError::OutOfBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn wal_rejects_mismatched_actual_block_bytes_on_recovery() {
+        // Real stored block is only 10 bytes, but snapshot claims byte_len = 64 with block_size = 64.
+        let data = [0x5Au8; 10];
+        let digest = blake3_hash(&data);
+        let put_payload = encode_put_block_payload(&digest, &data);
+        let wal1 = build_wal_frame(WalOpKind::PutBlock, 1, &[0u8; 32], &put_payload);
+        let prev = compute_wal_frame_hash(WalOpKind::PutBlock as u8, 0, 1, &[0u8; 32], &put_payload);
+
+        let commit_payload = build_raw_commit_payload(
+            SnapshotId(1),
+            None,
+            DocKind::Assuit,
+            64,
+            64,
+            "short-block",
+            &[digest],
+        );
+        let mut wal = wal1;
+        wal.extend_from_slice(&build_wal_frame(
+            WalOpKind::CommitSnapshot,
+            2,
+            &prev,
+            &commit_payload,
+        ));
+        let (store, rep) = CowDocStore::recover_from_wal(&wal).unwrap();
+        assert_eq!(rep.recovered_head, None);
+        assert_eq!(rep.recovered_snapshots, 0);
+        assert!(rep.truncated_tail_bytes > 0);
+        assert_eq!(store.stored_block_count(), 0);
+    }
+
+    #[test]
+    fn read_document_rejects_tampered_byte_len_without_allocating() {
+        let mut store = CowDocStore::new(DocKind::Assuit, 64).unwrap();
+        let snap = store.commit_full(b"hello world", "v1").unwrap().snapshot_id;
+        // Tamper snapshot metadata in-place as if corrupted in memory
+        let rec = store.snapshots.get_mut(&snap).unwrap();
+        rec.info.byte_len = u64::MAX;
+        rec.info.root_hash = compute_root_hash(
+            rec.info.kind,
+            rec.info.byte_len,
+            rec.info.block_size,
+            &rec.blocks,
+        );
+        assert_eq!(store.read_document(Some(snap)).err(), Some(CowError::TooLarge));
+    }
+
+    #[test]
+    fn wal_valid_roundtrip_and_rollback_u64_max_guard() {
+        let mut store = CowDocStore::new(DocKind::Assuit, 64).unwrap();
+        // Empty document round-trip
+        let s0 = store.commit_full(b"", "empty").unwrap().snapshot_id;
+        let s1 = store.commit_full(&make_distinct_doc(5, 130), "three-blocks").unwrap().snapshot_id;
+        let (rec, rep) = CowDocStore::recover_from_wal(store.wal_bytes()).unwrap();
+        assert_eq!(rep.recovered_head, Some(s1));
+        assert_eq!(rep.recovered_snapshots, 2);
+        assert_eq!(rep.truncated_tail_bytes, 0);
+        assert_eq!(rec.read_document(Some(s0)).unwrap(), b"");
+        assert_eq!(rec.read_document(Some(s1)).unwrap(), make_distinct_doc(5, 130));
+        rec.verify_wal().unwrap();
+
+        // Rollback target == u64::MAX must not panic or wrap (finish_commit refuses ID wrap)
+        let mut store2 = CowDocStore::new(DocKind::Abacus, 64).unwrap();
+        store2.next_snapshot_id = u64::MAX;
+        assert_eq!(store2.commit_full(b"edge", "max-id").err(), Some(CowError::TooLarge));
+        assert_eq!(store2.head(), None);
+
+        // Even if an existing snapshot has id = u64::MAX, rollback keeps it without wrapping
+        let mut store3 = CowDocStore::new(DocKind::Abacus, 64).unwrap();
+        let s_ok = store3.commit_full(b"edge", "ok").unwrap().snapshot_id;
+        let max_id = SnapshotId(u64::MAX);
+        let rec = store3.snapshots.remove(&s_ok).unwrap();
+        store3.snapshots.insert(max_id, rec);
+        store3.head = Some(max_id);
+        store3.rollback(max_id).unwrap();
+        assert_eq!(store3.read_document(Some(max_id)).unwrap(), b"edge");
     }
 }

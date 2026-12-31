@@ -14,6 +14,38 @@ use crate::geom::Rect;
 use crate::text::{Face, Fonts};
 use crate::theme::Color;
 
+/// Exact `v / 255` for `0 <= v <= 65_534` (covers `u8 * u8 <= 65_025`) with zero divisions.
+#[inline(always)]
+fn div255_u16(v: u32) -> u32 {
+    (v + 1 + (v >> 8)) >> 8
+}
+
+/// Exact `v / 255` for `0 <= v <= 16_909_304` (covers linear blend max `1_044_352`)
+/// using multiply-shift `0x0101_0102 = ceil(2^32 / 255)`.
+#[inline(always)]
+fn div255_wide(v: u32) -> u32 {
+    (((v as u64) * 0x0101_0102) >> 32) as u32
+}
+
+/// Precomputes `div255(enhance(cover, k) * alpha)` once per text run.
+/// Skips `enhance` completely when `k == 0`.
+#[inline]
+fn build_cover_lut(k: i32, alpha: u8) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    let a = alpha as u32;
+    lut[255] = alpha;
+    if k == 0 {
+        for cov in 1..255u32 {
+            lut[cov as usize] = div255_u16(cov * a) as u8;
+        }
+    } else {
+        for cov in 1..255u8 {
+            lut[cov as usize] = div255_u16(sex_font::gamma::enhance(cov, k) as u32 * a) as u8;
+        }
+    }
+    lut
+}
+
 pub struct Painter<'a> {
     pixels: &'a mut [u32],
     width: usize,
@@ -22,6 +54,7 @@ pub struct Painter<'a> {
     /// The clip in device pixels.
     clip: Rect,
     stack: Vec<Rect>,
+    text_adv: Vec<f32>,
     mask: Option<(Rect, Mask)>,
 }
 
@@ -29,7 +62,7 @@ impl<'a> Painter<'a> {
     /// `pixels` holds `width * height` words, row after row.
     pub fn new(pixels: &'a mut [u32], width: usize, height: usize, scale: f32) -> Painter<'a> {
         let clip = Rect::new(0.0, 0.0, width as f32, height as f32);
-        Painter { pixels: &mut pixels[..width * height], width, height, scale, clip, stack: Vec::new(), mask: None }
+        Painter { pixels: &mut pixels[..width * height], width, height, scale, clip, stack: Vec::new(), text_adv: Vec::new(), mask: None }
     }
     pub fn width(&self) -> usize { self.width }
     pub fn height(&self) -> usize { self.height }
@@ -64,15 +97,19 @@ impl<'a> Painter<'a> {
         self.pixels[i] = 0xFF00_0000 | m(c.r() as u32, d >> 16 & 0xFF) << 16 | m(c.g() as u32, d >> 8 & 0xFF) << 8 | m(c.b() as u32, d & 0xFF);
     }
 
-    /// Glyph coverage of `c` mixed in linear light (`sex_font::gamma`), so text
-    /// keeps one weight on light and dark themes; `k` is the ink's contrast.
-    #[inline]
-    fn blend_text(&mut self, i: usize, c: Color, cover: u8, k: i32) {
-        // Stroke correction first, then the colour's own opacity, so a translucent
-        // colour keeps the opacity it asked for inside solid strokes.
-        let cover = (sex_font::gamma::enhance(cover, k) as u32 * c.a() as u32 / 255) as u8;
-        if cover == 0 { return; }
-        self.pixels[i] = 0xFF00_0000 | (sex_font::gamma::blend_with(c.0, self.pixels[i], cover, 0) & 0xFF_FFFF);
+    /// Glyph coverage mixed in linear light (`sex_font::gamma`) with zero integer
+    /// divisions per pixel, using run-hoisted linear ink `(fr, fg, fb)` and effective
+    /// coverage `a` in `0..=255`.
+    #[inline(always)]
+    fn blend_text(opaque_fg: u32, fr: u32, fg: u32, fb: u32, bg: u32, a: u32) -> u32 {
+        if a == 255 {
+            return opaque_fg;
+        }
+        let inv = 255 - a;
+        let r = sex_font::gamma::to_srgb(div255_wide(fr * a + sex_font::gamma::to_linear((bg >> 16) as u8) * inv + 127)) as u32;
+        let g = sex_font::gamma::to_srgb(div255_wide(fg * a + sex_font::gamma::to_linear((bg >> 8) as u8) * inv + 127)) as u32;
+        let b = sex_font::gamma::to_srgb(div255_wide(fb * a + sex_font::gamma::to_linear(bg as u8) * inv + 127)) as u32;
+        0xFF00_0000 | (r << 16) | (g << 8) | b
     }
 
     /// Fills whole device pixels of `r`; edges are snapped, so adjacent rectangles meet.
@@ -200,32 +237,73 @@ impl<'a> Painter<'a> {
     /// Draws `text` on one line, its baseline at `baseline` and starting at `x`
     /// (layout units), at `size` units. Returns the advance in layout units.
     pub fn text(&mut self, fonts: &mut Fonts, face: Face, size: f32, x: f32, baseline: f32, text: &str, c: Color) -> f32 {
+        self.text_dir(fonts, face, size, x, baseline, text, c, false)
+    }
+
+    /// Draws `text` on one line with explicit base paragraph direction (`base_rtl`),
+    /// shaping Arabic contextual forms + Lam-Alef ligatures and applying UAX #9 BiDi.
+    pub fn text_dir(&mut self, fonts: &mut Fonts, face: Face, size: f32, x: f32, baseline: f32, text: &str, c: Color, base_rtl: bool) -> f32 {
         let s = self.scale;
         let px = size * s;
-        let mut adv = Vec::new();
-        fonts.advances(face, px, text, &mut adv);
+        let visual = crate::text::visual_line(text, base_rtl);
+        self.text_adv.clear();
+        fonts.advances_raw(face, px, &visual, &mut self.text_adv);
         let mut pen = x * s;
         let base = libm::roundf(baseline * s) as i32;
         let (cx0, cy0, cx1, cy1) = self.clip_ints();
         let ink = c.0 & 0xFF_FFFF;
+        let opaque_fg = 0xFF00_0000 | ink;
+        let alpha = c.a();
         let k = sex_font::gamma::contrast_for(ink);
-        for (ch, a) in text.chars().zip(adv.iter()) {
+        let fr = sex_font::gamma::to_linear(c.r());
+        let fg = sex_font::gamma::to_linear(c.g());
+        let fb = sex_font::gamma::to_linear(c.b());
+        let cover_lut = if alpha == 0 || (k == 0 && alpha == 255) {
+            None
+        } else {
+            Some(build_cover_lut(k, alpha))
+        };
+        let mut adv_idx = 0usize;
+        for ch in visual.chars() {
+            let a = self.text_adv[adv_idx];
+            adv_idx += 1;
             if pen > cx1 as f32 { break; }
             if ch != ' ' && !Fonts::invisible(ch) && pen + a >= cx0 as f32 - px {
                 let (whole, phase) = Fonts::phase_of(pen);
-                if let Some(g) = fonts.glyph_for(face, ch, px, phase, ink) {
-                    let gx = whole + g.left;
-                    let gy = base - g.top;
-                    for row in 0..g.h as i32 {
-                        let y = gy + row;
-                        if y < cy0 || y >= cy1 { continue; }
-                        let line = &g.coverage[row as usize * g.w..(row as usize + 1) * g.w];
-                        for (col, cover) in line.iter().enumerate() {
-                            if *cover == 0 { continue; }
-                            let x = gx + col as i32;
-                            if x < cx0 || x >= cx1 { continue; }
-                            let i = y as usize * self.width + x as usize;
-                            self.blend_text(i, c, *cover, k);
+                if let Some(g) = fonts.glyph_for_ref(face, ch, px, phase, ink) {
+                    if alpha != 0 {
+                        let gx = whole + g.left;
+                        let gy = base - g.top;
+                        let col0 = (cx0 - gx).max(0) as usize;
+                        let col1 = (cx1 - gx).min(g.w as i32).max(0) as usize;
+                        if col0 < col1 {
+                            let row0 = (cy0 - gy).max(0) as usize;
+                            let row1 = (cy1 - gy).min(g.h as i32).max(0) as usize;
+                            if let Some(lut) = cover_lut.as_ref() {
+                                for row in row0..row1 {
+                                    let y = gy + row as i32;
+                                    let line = &g.coverage[row * g.w + col0..row * g.w + col1];
+                                    let dst_start = y as usize * self.width + (gx + col0 as i32) as usize;
+                                    let dst = &mut self.pixels[dst_start..dst_start + line.len()];
+                                    for (px_dst, &raw_cover) in dst.iter_mut().zip(line.iter()) {
+                                        if raw_cover == 0 { continue; }
+                                        let cov = lut[raw_cover as usize] as u32;
+                                        if cov == 0 { continue; }
+                                        *px_dst = Self::blend_text(opaque_fg, fr, fg, fb, *px_dst, cov);
+                                    }
+                                }
+                            } else {
+                                for row in row0..row1 {
+                                    let y = gy + row as i32;
+                                    let line = &g.coverage[row * g.w + col0..row * g.w + col1];
+                                    let dst_start = y as usize * self.width + (gx + col0 as i32) as usize;
+                                    let dst = &mut self.pixels[dst_start..dst_start + line.len()];
+                                    for (px_dst, &raw_cover) in dst.iter_mut().zip(line.iter()) {
+                                        if raw_cover == 0 { continue; }
+                                        *px_dst = Self::blend_text(opaque_fg, fr, fg, fb, *px_dst, raw_cover as u32);
+                                    }
+                                }
+                            }
                         }
                     }
                 } else if let Some((side, img)) = fonts.emoji(ch, px) {

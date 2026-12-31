@@ -172,10 +172,26 @@ pub unsafe extern "C" fn pthread_attr_setstack(a: *mut pthread_attr_t, _addr: *m
 /// After `pthread_getattr_np`: the thread's stack (lowest address and size).
 #[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
 pub unsafe extern "C" fn pthread_attr_getstack(a: *const pthread_attr_t, addr: *mut *mut c_void, bytes: *mut usize) -> c_int {
+    if a.is_null() || addr.is_null() || bytes.is_null() { return EINVAL; }
     unsafe {
         *addr = (*a).words[2] as *mut c_void;
         crate::pthread::pthread_attr_getstacksize(a, bytes)
     }
+}
+
+/// JavaScriptCore (`WTF::StackBounds`) helper for SexOS: returns the calling thread's
+/// stack origin (high address where stack grows down from) and end (lowest valid address).
+#[cfg_attr(any(target_os = "none", target_os = "hermit"), no_mangle)]
+pub unsafe extern "C" fn sexos_jsc_stack_bounds(out_origin: *mut *mut c_void, out_end: *mut *mut c_void) -> c_int {
+    if out_origin.is_null() || out_end.is_null() { return EINVAL; }
+    let Some((low, bytes)) = crate::pthread::stack_bounds_of(crate::pthread::pthread_self()) else {
+        return ENOSYS;
+    };
+    unsafe {
+        *out_end = low as *mut c_void;
+        *out_origin = low.saturating_add(bytes) as *mut c_void;
+    }
+    0
 }
 
 static DEFAULT_ATTR: AtomicU32 = AtomicU32::new(0);
@@ -593,6 +609,24 @@ mod tests {
             assert_eq!(pthread_spin_unlock(&mut l), 0);
             let set = [0xffu8, 0x0f, 0, 1];
             assert_eq!(__sched_cpucount(4, set.as_ptr().cast()), 13);
+        }
+    }
+
+    #[test]
+    fn jsc_stack_bounds_and_attr_getstack() {
+        unsafe {
+            let mut attr = pthread_attr_t { words: [0; 7] };
+            assert_eq!(crate::pthread::pthread_getattr_np(crate::pthread::pthread_self(), &mut attr), 0);
+            let mut addr = core::ptr::null_mut();
+            let mut bytes = 0usize;
+            assert_eq!(pthread_attr_getstack(&attr, &mut addr, &mut bytes), 0);
+            assert!(!addr.is_null() && bytes > 0);
+            assert_eq!(pthread_attr_getstack(core::ptr::null(), &mut addr, &mut bytes), EINVAL);
+
+            let (mut origin, mut end) = (core::ptr::null_mut(), core::ptr::null_mut());
+            assert_eq!(sexos_jsc_stack_bounds(&mut origin, &mut end), 0);
+            assert!((origin as usize) > (end as usize));
+            assert_eq!((origin as usize) - (end as usize), bytes);
         }
     }
 }

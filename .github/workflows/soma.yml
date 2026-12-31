@@ -1,0 +1,224 @@
+# Fast host CI gate for the zero-dependency Soma stack (ABI, prefetch oracle,
+# daemon, kernels, bench/parity gates, Python A/B harness, and standalone ACPI/display hooks).
+name: soma
+
+on:
+  pull_request:
+    branches: [ master ]
+    paths:
+    - "crates/sex-soma-abi/**"
+    - "crates/soma-prefetch/**"
+    - "crates/sex-soma/**"
+    - "crates/soma-kernels/**"
+    - "crates/sex-kernel-rules/src/advisory.rs"
+    - "crates/sex-kernel-rules/tests/advisory_tests.rs"
+    - "crates/sex-agent/src/soma_router.rs"
+    - "crates/sex-agent/src/local_ai.rs"
+    - "crates/sex-agent/tests/soma_router_tests.rs"
+    - "servers/soma/**"
+    - "servers/sexacpi/src/soma_hook.rs"
+    - "servers/sexacpi/src/power_governor.rs"
+    - "servers/sexdisplay/src/soma_pace.rs"
+    - "servers/sexdisplay/src/frame_pace.rs"
+    - "servers/sexfiles/src/soma_prefetch_hook.rs"
+    - "servers/sexfiles/src/held_window.rs"
+    - "tools/soma-bench-gate/**"
+    - "tools/ray-jepa-bench/**"
+    - "tools/bench/x17/soma_ab.py"
+    - "tools/bench/x17/test_soma_ab.py"
+    - "scripts/soma_host_gate.sh"
+    - "scripts/soma_kernels_host_gate.sh"
+    - "rust-toolchain.toml"
+    - ".github/workflows/soma.yml"
+  push:
+    branches: [ master ]
+    paths:
+    - "crates/sex-soma-abi/**"
+    - "crates/soma-prefetch/**"
+    - "crates/sex-soma/**"
+    - "crates/soma-kernels/**"
+    - "crates/sex-kernel-rules/src/advisory.rs"
+    - "crates/sex-kernel-rules/tests/advisory_tests.rs"
+    - "crates/sex-agent/src/soma_router.rs"
+    - "crates/sex-agent/src/local_ai.rs"
+    - "crates/sex-agent/tests/soma_router_tests.rs"
+    - "servers/soma/**"
+    - "servers/sexacpi/src/soma_hook.rs"
+    - "servers/sexacpi/src/power_governor.rs"
+    - "servers/sexdisplay/src/soma_pace.rs"
+    - "servers/sexdisplay/src/frame_pace.rs"
+    - "servers/sexfiles/src/soma_prefetch_hook.rs"
+    - "servers/sexfiles/src/held_window.rs"
+    - "tools/soma-bench-gate/**"
+    - "tools/ray-jepa-bench/**"
+    - "tools/bench/x17/soma_ab.py"
+    - "tools/bench/x17/test_soma_ab.py"
+    - "scripts/soma_host_gate.sh"
+    - "scripts/soma_kernels_host_gate.sh"
+    - "rust-toolchain.toml"
+    - ".github/workflows/soma.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: soma-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  abi-and-prefetch:
+    name: ABI, prefetch oracle & parity gate
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+    - name: Rust toolchain cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.rustup/toolchains
+          ~/.rustup/update-hashes
+          ~/.rustup/settings.toml
+        key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+    - name: Ensure pinned Rust toolchain
+      run: rustup show
+    - name: sex-soma-abi (no_std check + release tests)
+      run: |
+        cargo check --manifest-path crates/sex-soma-abi/Cargo.toml --no-default-features
+        cargo test --release --manifest-path crates/sex-soma-abi/Cargo.toml
+    # NOTE (G3): tests/o1_falsification.rs asserts predict p99 < 200.0 ns; monitor for shared-runner jitter without silencing.
+    - name: soma-prefetch (no_std check + release tests)
+      run: |
+        cargo check --manifest-path crates/soma-prefetch/Cargo.toml --no-default-features
+        cargo test --release --manifest-path crates/soma-prefetch/Cargo.toml
+    - name: soma-bench-gate (release tests + live 5-way strict ABI parity gate)
+      run: |
+        set -euo pipefail
+        cargo test --release --manifest-path tools/soma-bench-gate/Cargo.toml
+        cargo run --release --manifest-path tools/soma-bench-gate/Cargo.toml -- \
+          check-abi-parity \
+          --abi-crate crates/sex-soma-abi \
+          --kernel-advisory crates/sex-kernel-rules/src/advisory.rs \
+          --extra-mirror crates/sex-agent/src/soma_router.rs \
+          --extra-mirror tools/ray-jepa-bench/src/abi.rs \
+          --extra-mirror tools/ray-jepa-bench/src/jepa.rs \
+          --strict-mirrors
+
+  daemon-and-engine:
+    name: Soma daemon, engine, kernels & router
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+    - name: Rust toolchain cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.rustup/toolchains
+          ~/.rustup/update-hashes
+          ~/.rustup/settings.toml
+        key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+    - name: Ensure pinned Rust toolchain
+      run: rustup show
+    - name: servers/soma (release tests)
+      run: cargo test --release --manifest-path servers/soma/Cargo.toml
+    - name: crates/sex-kernel-rules (advisory tests)
+      run: cargo test --release -p sex-kernel-rules --test advisory_tests --locked
+    - name: crates/sex-agent (release tests)
+      run: cargo test --release -p sex-agent --locked
+    - name: crates/sex-soma (host gate + no_std target check)
+      run: bash scripts/soma_host_gate.sh
+    - name: crates/soma-kernels (host gate + no_std target check)
+      run: bash scripts/soma_kernels_host_gate.sh
+
+  benches-and-hooks:
+    name: Ray-JEPA bench & standalone ACPI/display/sexfiles hooks
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+    - name: Rust toolchain cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.rustup/toolchains
+          ~/.rustup/update-hashes
+          ~/.rustup/settings.toml
+        key: rustup-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+    - name: Ensure pinned Rust toolchain
+      run: rustup show
+    - name: tools/ray-jepa-bench (release tests)
+      run: cargo test --release --manifest-path tools/ray-jepa-bench/Cargo.toml
+    - name: Standalone rustc hook tests (sexacpi + sexdisplay + sexfiles)
+      run: |
+        set -euo pipefail
+        out_dir="$RUNNER_TEMP/soma-ci-standalone"
+        mkdir -p "$out_dir"
+        for src in \
+          servers/sexacpi/src/soma_hook.rs \
+          servers/sexacpi/src/power_governor.rs \
+          servers/sexdisplay/src/soma_pace.rs \
+          servers/sexdisplay/src/frame_pace.rs \
+          servers/sexfiles/src/soma_prefetch_hook.rs \
+          servers/sexfiles/src/held_window.rs; do
+          out="$out_dir/$(basename "${src%.rs}")"
+          rustc --edition=2021 --test -O "$src" -o "$out"
+          "$out"
+        done
+
+  python-ab:
+    name: X17 Soma A/B harness tests
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+    - name: Checkout (attempt 1)
+      id: checkout
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Clean partial checkout before retry
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      run: rm -rf .git
+    - name: Checkout (attempt 2)
+      if: ${{ !cancelled() && steps.checkout.outcome != 'success' && steps.checkout.outcome != 'skipped' }}
+      uses: actions/checkout@v4
+      timeout-minutes: 5
+    - name: tools/bench/x17 unittest
+      run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tools/bench/x17/test_soma_ab.py

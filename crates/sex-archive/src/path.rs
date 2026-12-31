@@ -8,21 +8,23 @@ use crate::{Entry, EntryKind, Error, Result};
 
 /// Turn an archive member name into a safe relative path.
 ///
-/// Separators are `/`; empty and `.` components are dropped. Names with a
-/// `..` component, an absolute root, a drive prefix (`C:`) or a NUL byte are
-/// rejected with [`Error::UnsafePath`]. An empty result (for example `./`)
-/// is returned as `""`.
+/// Both `/` and `\` are treated as separators and normalised to `/`; empty and
+/// `.` components are dropped. Names with a `..` component (including Windows
+/// trailing-dot/space variants such as `.. ` or `...`), an absolute or UNC
+/// root (`/` or `\`), a drive prefix (`C:`) or a NUL byte are rejected with
+/// [`Error::UnsafePath`]. An empty result (for example `./` or `.\`) is
+/// returned as `""`.
 pub fn sanitize_path(raw: &str) -> Result<String> {
-    if raw.contains('\0') || raw.starts_with('/') {
+    if raw.contains('\0') || raw.starts_with('/') || raw.starts_with('\\') {
         return Err(Error::UnsafePath(raw.to_string()));
     }
     let mut out = String::with_capacity(raw.len());
     let mut first = true;
-    for c in raw.split('/') {
+    for c in raw.split(['/', '\\']) {
         if c.is_empty() || c == "." {
             continue;
         }
-        if c == ".." {
+        if c.starts_with("..") && c[2..].bytes().all(|b| b == b'.' || b == b' ') {
             return Err(Error::UnsafePath(raw.to_string()));
         }
         let b = c.as_bytes();
@@ -42,7 +44,7 @@ pub fn sanitize_path(raw: &str) -> Result<String> {
 pub(crate) fn normalize(raw: &str) -> (String, bool) {
     match sanitize_path(raw) {
         Ok(p) => (p, true),
-        Err(_) => (raw.trim_end_matches('/').to_string(), false),
+        Err(_) => (raw.trim_end_matches(['/', '\\']).to_string(), false),
     }
 }
 

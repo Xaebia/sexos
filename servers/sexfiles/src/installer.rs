@@ -18,7 +18,7 @@ use sexfs::{Device, Fs, Kind, Memory, Slot, BLOCK};
 pub(crate) struct RawDisk { pub(crate) sectors: u64 }
 impl RawDisk {
     fn buffer() -> Result<&'static mut [u8], Error> {
-        let va = crate::vfs::diskfs_bridge_get_buf_va();
+        let va = crate::vfs::diskfs_bridge_buf_peek();
         let len = crate::vfs::diskfs_bridge_buf_len() as usize;
         if va == 0 || va == u64::MAX || len < 4096 { return Err(Error::Io); }
         Ok(unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len) })
@@ -37,6 +37,7 @@ impl BlockDev for RawDisk {
     }
     fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), Error> {
         let buf = Self::buffer()?;
+        crate::fs_service::held::drop_all();
         for (i, chunk) in data.chunks(buf.len()).enumerate() {
             let at = lba * SECTOR as u64 + (i * buf.len()) as u64;
             buf[..chunk.len()].copy_from_slice(chunk);

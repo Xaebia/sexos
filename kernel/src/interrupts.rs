@@ -62,6 +62,8 @@ lazy_static! {
         idt[crate::hal::acpi::SCI_VECTOR].set_handler_fn(sci_handler);
         idt[crate::smp::tlb::VECTOR].set_handler_fn(tlb_shootdown_handler);
         idt[crate::smp::WAKE_VECTOR].set_handler_fn(wake_handler);
+        idt[crate::smp::PARK_VECTOR].set_handler_fn(park_handler);
+        idt[0x28].set_handler_fn(rtc_wake_handler);
         idt
     };
 }
@@ -108,22 +110,6 @@ pub struct SyscallRegs {
     pub r10: u64, pub r8:  u64, pub r9:  u64, pub rcx: u64, pub r11: u64,
 }
 
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_after_swapgs() {
-    serial_println!("syscall.stub.enter.raw");
-}
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_after_kstack_switch() {
-    serial_println!("syscall.stub.after.kstack.switch");
-}
-
-#[no_mangle]
-pub extern "C" fn syscall_stub_before_dispatch() {
-    serial_println!("syscall.stub.before.dispatch");
-}
-
 #[unsafe(naked)]
 pub unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
@@ -137,16 +123,16 @@ pub unsafe extern "C" fn syscall_entry() {
         // that race. yield_and_switch reads user RSP from base+128, not gs:[24].
         "push qword ptr gs:[24]", // Save user RSP on per-task kernel stack
 
-        // 1. SAVE ALL STATE BEFORE CLOBBERING
-        "push r11",         // Save User RFLAGS
-        "push rcx",         // Save User RIP
-        "push rax",         // Save Syscall Number (rax)
-        "push rdi",         // Save Arg 0 (rdi)
-        "push rsi",         // Save Arg 1 (rsi)
-        "push rdx",         // Save Arg 2 (rdx)
-        "push r10",         // Save Arg 3 (r10)
-        "push r8",          // Save Arg 4 (r8)
-        "push r9",          // Save Arg 5 (r9)
+        // 1. SAVE VOLATILES IN REVERSE SyscallRegs ORDER (in-place SyscallRegs at [rbp+56..128])
+        "push r11",         // [rbp+120]: User RFLAGS  (offset 64)
+        "push rcx",         // [rbp+112]: User RIP     (offset 56)
+        "push r9",          // [rbp+104]: Arg 5 (r9)   (offset 48)
+        "push r8",          // [rbp+96]:  Arg 4 (r8)   (offset 40)
+        "push r10",         // [rbp+88]:  Arg 3 (r10)  (offset 32)
+        "push rdx",         // [rbp+80]:  Arg 2 (rdx)  (offset 24)
+        "push rsi",         // [rbp+72]:  Arg 1 (rsi)  (offset 16)
+        "push rdi",         // [rbp+64]:  Arg 0 (rdi)  (offset 8)
+        "push rax",         // [rbp+56]:  Syscall #    (offset 0)
 
         // 2. Read and Save User PKRU, then Enter God Mode (single PKU_ENABLED check)
         "cmp byte ptr [rip + {pku_enabled}], 0",
@@ -162,60 +148,25 @@ pub unsafe extern "C" fn syscall_entry() {
         "90:",
         "xor eax, eax",
         "91:",
-        "push rax",         // Save PKRU mask to stack
+        "push rax",         // [rbp+48]: Save PKRU mask to stack
 
         // 5. Save Callee-Saved Registers
         "push rbp", "push rbx", "push r12", "push r13", "push r14", "push r15",
         "mov rbp, rsp",
 
-        // 6. Build SyscallRegs (Volatiles + Args)
-        // Stack at this point (top down):
-        // [rbp+0..47]: r15-rbp (48)
-        // [rbp+48]: PKRU mask (8)
-        // [rbp+56]: r9 (8)
-        // [rbp+64]: r8 (8)
-        // [rbp+72]: r10 (8)
-        // [rbp+80]: rdx (8)
-        // [rbp+88]: rsi (8)
-        // [rbp+96]: rdi (8)
-        // [rbp+104]: rax (8)
-        // [rbp+112]: rcx (8) - RIP
-        // [rbp+120]: r11 (8) - RFLAGS
-        // [rbp+128]: user RSP (8) - pushed first, popped last via `pop rsp`
-
-        "push qword ptr [rbp + 120]", // r11
-        "push qword ptr [rbp + 112]", // rcx
-        "push qword ptr [rbp + 56]",  // r9
-        "push qword ptr [rbp + 64]",  // r8
-        "push qword ptr [rbp + 72]",  // r10
-        "push qword ptr [rbp + 80]",  // rdx
-        "push qword ptr [rbp + 88]",  // rsi
-        "push qword ptr [rbp + 96]",  // rdi
-        "push qword ptr [rbp + 104]", // rax
-
-        // Call Handler
-        "mov rdi, rsp",     // Pointer to SyscallRegs
+        // 6. Call Handler with in-place &mut SyscallRegs at [rbp + 56].
+        // Stack at this point (top down, 17 qwords = 136 bytes from 16B-aligned kstack top):
+        // [rbp+0..47]:   r15-rbp (48)
+        // [rbp+48]:      PKRU mask (8)
+        // [rbp+56..120]: SyscallRegs { rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11 } (72)
+        // [rbp+128]:     user RSP (8) - pushed first, popped last via `pop rsp`
+        "lea rdi, [rbp + 56]",
+        "sub rsp, 8",       // 17 + 1 = 18 qwords (144 bytes): 16B-align RSP before `call`
         "call syscall_handler",
         // A wait inside the call may have left IF set (idle is STI;HLT). An interrupt
         // after `pop rsp` below would push onto the caller's stack with the user GS.
         "cli",
-
-        // 6.5 Propagate modified regs back to original saved slots.
-        // dispatch may set regs.rdi/rsi/rdx/r10/r8 (PDX receive task and payload).
-        // Copy every output back to the saved slots used by the return path.
-        "mov rcx, [rsp + 8]",  // SyscallRegs.rdi (offset 8)
-        "mov [rbp + 96], rcx", // original saved RDI slot
-        "mov rcx, [rsp + 16]", // SyscallRegs.rsi (offset 16 in struct)
-        "mov [rbp + 88], rcx", // original saved RSI slot
-        "mov rcx, [rsp + 24]", // SyscallRegs.rdx (offset 24)
-        "mov [rbp + 80], rcx", // original saved RDX slot
-        "mov rcx, [rsp + 32]", // SyscallRegs.r10 (offset 32)
-        "mov [rbp + 72], rcx", // original saved R10 slot
-        "mov rcx, [rsp + 40]", // SyscallRegs.r8 (offset 40)
-        "mov [rbp + 64], rcx", // original saved R8 slot
-
-        // 7. RESTORE C-ABI VOLATILES
-        "add rsp, 72",      // Discard SyscallRegs
+        "add rsp, 8",
 
         // 8. Restore Callee-Saved Registers
         "pop r15", "pop r14", "pop r13", "pop r12", "pop rbx", "pop rbp",
@@ -234,15 +185,15 @@ pub unsafe extern "C" fn syscall_entry() {
         // SYSRET to a non-canonical RCX faults in ring 0 on the caller's RSP (CVE-2012-0217).
         // A SYSCALL as the last bytes below the hole is the only way to get one: send it to
         // address 0, where it faults in ring 3 and ends only that task.
-        "mov rdi, [rsp + 56]", // saved user RIP
+        "mov rdi, [rsp + 56]", // saved user RIP (SyscallRegs.rcx)
         "shr rdi, 47",
         "jz 94f",
         "mov qword ptr [rsp + 56], 0",
         "94:",
 
-        // 10. Restore Saved Volatiles
-        "pop r9", "pop r8", "pop r10", "pop rdx", "pop rsi", "pop rdi",
-        "add rsp, 8",       // Discard rax (return value already in rax)
+        // 10. Restore Saved Volatiles (in SyscallRegs order; outputs already in place)
+        "add rsp, 8",       // Discard saved rax (return value already in rax)
+        "pop rdi", "pop rsi", "pop rdx", "pop r10", "pop r8", "pop r9",
         "pop rcx",          // RIP
         "pop r11",          // RFLAGS
 
@@ -663,15 +614,7 @@ unsafe fn save_user_frame(c: &mut crate::scheduler::TaskContext, f: &InterruptSt
     c.pkru = m as u64;
 }
 
-/// Kernel-mode halt loop. Redirect faulted user tasks here so IRETQ
-/// never returns to the faulting RIP (which causes immediate re-fault).
-#[no_mangle]
-pub extern "C" fn faulted_task_halt() -> ! {
-    loop {
-        x86_64::instructions::hlt();
-    }
-}
-
+/// Kernel-mode halt loop is not needed because user faults terminate via `end_user_fault`.
 #[no_mangle]
 pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, error_code: u64) {
     use x86_64::registers::control::Cr2;
@@ -735,35 +678,29 @@ pub extern "C" fn page_fault_handler(stack_frame: &mut InterruptStackFrame, erro
     unsafe {
         let current_ctx_ptr = if current_ptr.is_null() { core::ptr::null_mut() }
             else { &mut (*current_ptr).context as *mut crate::scheduler::TaskContext };
+        // Invariant: `context` is an inline field of `Task`, so `current_ctx_ptr` is null
+        // iff `current_ptr` is null; park-or-kill always runs whenever a task exists.
         if !current_ctx_ptr.is_null() {
             save_user_frame(&mut *current_ctx_ptr, stack_frame);
-        }
-
-        if !current_ptr.is_null() {
+            let kill = |reason: &'static str| -> &'static str {
+                (*current_ptr).state.exit();
+                crate::scheduler::purge_handoff_for_task(current_ptr);
+                crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
+                crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                reason
+            };
             // This complete frame belongs exclusively to the current owner.
             // Publish nothing until every saved GPR and IRET field is final.
             if recoverable {
                 let parked = (*current_ptr).state.park_fault(core_id);
                 if parked != crate::scheduler::task_ownership::ParkResult::Blocked {
-                    (*current_ptr).state.exit();
-                    crate::scheduler::purge_handoff_for_task(current_ptr);
-                    crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
-                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason=owner_not_parkable", cur_pd);
-                    crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason={}", cur_pd, kill("owner_not_parkable"));
                 } else if let Err(error) = crate::ipc::pagefault::forward_page_fault(fault_addr, error_code, cur_pd as u64) {
-                    (*current_ptr).state.exit();
-                    crate::scheduler::purge_handoff_for_task(current_ptr);
-                    crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
-                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason=dispatch_failed status={}", cur_pd, error);
-                    crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                    serial_println!("fault.kill [paging.fault.terminal] pd={} reason={} status={}", cur_pd, kill("dispatch_failed"), error);
                 }
             } else {
-                (*current_ptr).state.exit();
-                crate::scheduler::purge_handoff_for_task(current_ptr);
-                crate::ipc_v2::syscall::teardown_task(current_ptr, sex_pdx::endpoint::E_RESTARTED);
                 crate::program_workers::faulted(current_ptr);
-                serial_println!("fault.kill [paging.fault.terminal] pd={} reason=ineligible error={:#x}", cur_pd, error_code);
-                crate::crash_log::fault(cur_pd, 14, fault_rip, fault_addr, error_code, "page fault");
+                serial_println!("fault.kill [paging.fault.terminal] pd={} reason={} error={:#x}", cur_pd, kill("ineligible"), error_code);
             }
         } else {
             panic!("USER_PAGE_FAULT_WITHOUT_TASK");
@@ -790,6 +727,15 @@ pub extern "C" fn general_protection_fault_handler(
     if stack_frame.code_segment.0 & 3 == 3 {
         if unsafe { crate::gate::unwind(stack_frame, 13, error_code, 0) } { return; }
         unsafe { end_user_fault(stack_frame, 13, error_code) }
+    }
+    let ip = stack_frame.instruction_pointer.as_u64();
+    if ip == rdmsr_safe_ip as *const () as u64 {
+        unsafe { stack_frame.as_mut().update(|f| f.instruction_pointer = VirtAddr::new(rdmsr_safe_recover as *const () as u64)); }
+        return;
+    }
+    if ip == wrmsr_safe_ip as *const () as u64 {
+        unsafe { stack_frame.as_mut().update(|f| f.instruction_pointer = VirtAddr::new(wrmsr_safe_recover as *const () as u64)); }
+        return;
     }
     #[repr(C, packed)]
     struct Gdtr64 {
@@ -852,6 +798,59 @@ pub extern "C" fn general_protection_fault_handler(
 extern "x86-interrupt" fn wake_handler(_frame: InterruptStackFrame) {
     unsafe { send_eoi(); }
 }
+
+extern "x86-interrupt" fn park_handler(_frame: InterruptStackFrame) {
+    unsafe { send_eoi(); }
+    crate::smp::ap_park_loop();
+}
+
+extern "x86-interrupt" fn rtc_wake_handler(_frame: InterruptStackFrame) {
+    crate::hal::acpi::note_wake(sex_pdx::power::WAKE_RTC as u8);
+    unsafe { send_eoi(); }
+}
+
+core::arch::global_asm!(
+    ".global rdmsr_safe_asm, rdmsr_safe_ip, rdmsr_safe_recover",
+    "rdmsr_safe_asm:",
+    "mov ecx, edi",
+    "rdmsr_safe_ip:",
+    "rdmsr",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "mov byte ptr [rsi], 1",
+    "ret",
+    "rdmsr_safe_recover:",
+    "xor eax, eax",
+    "mov byte ptr [rsi], 0",
+    "ret",
+    ".global wrmsr_safe_asm, wrmsr_safe_ip, wrmsr_safe_recover",
+    "wrmsr_safe_asm:",
+    "mov ecx, edi",
+    "mov eax, esi",
+    "mov rdx, rsi",
+    "shr rdx, 32",
+    "wrmsr_safe_ip:",
+    "wrmsr",
+    "mov eax, 1",
+    "ret",
+    "wrmsr_safe_recover:",
+    "xor eax, eax",
+    "ret",
+);
+extern "C" {
+    fn rdmsr_safe_asm(msr: u32, ok: *mut u8) -> u64;
+    fn rdmsr_safe_ip();
+    fn rdmsr_safe_recover();
+    fn wrmsr_safe_asm(msr: u32, val: u64) -> u8;
+    fn wrmsr_safe_ip();
+    fn wrmsr_safe_recover();
+}
+pub fn rdmsr_safe(msr: u32) -> Option<u64> {
+    let mut ok = 0u8;
+    let val = unsafe { rdmsr_safe_asm(msr, &mut ok) };
+    (ok != 0).then_some(val)
+}
+pub fn wrmsr_safe(msr: u32, val: u64) -> bool { unsafe { wrmsr_safe_asm(msr, val) != 0 } }
 
 extern "x86-interrupt" fn tlb_shootdown_handler(_frame: InterruptStackFrame) {
     crate::smp::tlb::service();
@@ -917,6 +916,8 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
 
     // Queued under the port lock (keyboard.rs); discarded if the ring is full.
     if queued {
+        crate::hal::acpi::note_input_activity();
+        crate::hal::acpi::note_wake(sex_pdx::power::WAKE_HID as u8);
         wake_input_listener();
         let enq_n = PS2_ENQUEUE_LOG_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         if enq_n <= 16 {

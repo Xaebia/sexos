@@ -75,6 +75,9 @@ pub trait Gpu {
     /// Is there room on the channel for one more entry (plus the service's own release)?
     /// False parks the batch where it is; the service drains the context again later.
     fn has_room(&mut self) -> bool { true }
+    /// The next `exec` is the first of a batch. Between a batch's pieces the service must
+    /// add nothing: a piece may end inside a command whose data is the next piece.
+    fn begin(&mut self) -> Result<(), ()> { Ok(()) }
     fn exec(&mut self, slot: usize, va: u64, bytes: u32, no_prefetch: bool) -> Result<(), ()>;
     /// GPU semaphore acquire: `slot` waits until `waited` has released `point`.
     fn acquire(&mut self, slot: usize, waited: usize, point: u64) -> Result<(), ()>;
@@ -103,6 +106,8 @@ struct Context {
     sealed: u64,
     lost: u32,
     draining: bool,
+    /// The open batch has run an EXEC. Stays set over a batch that came in parts.
+    begun: bool,
     /// Bind contexts: copied records still to run after a parked WAIT.
     parked: [Option<Op>; RECORDS],
     parked_len: usize,
@@ -165,7 +170,7 @@ impl Queues {
         }
         let slot = self.slots.iter().position(Option::is_none)?;
         self.slots[slot] = Some(Context {
-            id, engines, head: 0, sealed: 0, lost: 0, draining: false,
+            id, engines, head: 0, sealed: 0, lost: 0, draining: false, begun: false,
             parked: [None; RECORDS], parked_len: 0, parked_at: 0,
         });
         Some(slot)
@@ -305,6 +310,10 @@ impl Queues {
         match op {
             Op::Exec { va, bytes, no_prefetch } => {
                 if binder || !self.holds_range(va, u64::from(bytes)) { return Err(LOST_RECORD); }
+                if !c.begun {
+                    fault(gpu.begin())?;
+                    if let Some(cx) = self.slots[slot].as_mut() { cx.begun = true; }
+                }
                 fault(gpu.exec(slot, va, bytes, no_prefetch))?;
                 self.midway = Some(slot);
             }
@@ -344,7 +353,7 @@ impl Queues {
             Op::Seal { point } => {
                 if Some(point) != c.sealed.checked_add(1) { return Err(LOST_RECORD); }
                 fault(if binder { gpu.release_now(slot, point) } else { gpu.release(slot, point) })?;
-                if let Some(cx) = self.slots[slot].as_mut() { cx.sealed = point; }
+                if let Some(cx) = self.slots[slot].as_mut() { cx.sealed = point; cx.begun = false; }
                 if self.midway == Some(slot) { self.midway = None; }
             }
         }
@@ -455,7 +464,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct FakeGpu { log: Vec<(usize, &'static str, u64)>, done: [u64; MAX_CONTEXTS], fail_exec: bool, room: Option<usize> }
+    struct FakeGpu { log: Vec<(usize, &'static str, u64)>, done: [u64; MAX_CONTEXTS], fail_exec: bool, room: Option<usize>, begins: Vec<usize> }
     impl Gpu for FakeGpu {
         fn has_room(&mut self) -> bool {
             match &mut self.room {
@@ -464,6 +473,7 @@ mod tests {
                 Some(left) => { *left -= 1; true }
             }
         }
+        fn begin(&mut self) -> Result<(), ()> { self.begins.push(self.log.len()); Ok(()) }
         fn exec(&mut self, s: usize, va: u64, _: u32, _: bool) -> Result<(), ()> {
             if self.fail_exec { return Err(()); }
             self.log.push((s, "exec", va)); Ok(())
@@ -512,6 +522,11 @@ mod tests {
         assert_eq!(g.log.len(), RECORDS + 2);
         assert_eq!(g.log[RECORDS + 1], (a, "release", 1));
         assert_eq!(q.sealed(a), Some(1));
+        // The service's own words go before the whole batch, never between its parts.
+        r.push(a, exec());
+        r.push(a, Op::Seal { point: 2 });
+        assert_eq!(q.drain(a, &r, &mut g), Drain::Consumed(2));
+        assert_eq!(g.begins, [0, RECORDS + 2]);
     }
 
     #[test]
@@ -537,6 +552,7 @@ mod tests {
         assert_eq!(q.drain(b, &r, &mut g), Drain::Consumed(2));
         let ran: Vec<_> = g.log.iter().filter(|e| e.0 != bind && e.0 != 9).map(|e| (e.0, e.1)).collect();
         assert_eq!(ran, [(a, "exec"), (a, "exec"), (a, "exec"), (a, "release"), (b, "exec"), (b, "release")]);
+        assert_eq!(g.begins.len(), 2);
     }
 
     #[test]

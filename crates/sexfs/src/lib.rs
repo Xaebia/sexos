@@ -73,8 +73,8 @@ pub const EXT_MAX: usize = 32;
 const GROUP_BLOCKS: u64 = 2048;
 const GROUP_WORDS: usize = (GROUP_BLOCKS / 64) as usize;
 /// Groups whose map record the next commit rewrites; more than DIRTY_MAX rewrites them all.
-const DIRTY: usize = 1024;
-const DIRTY_MAX: usize = 768;
+const DIRTY: usize = 512;
+const DIRTY_MAX: usize = 384;
 
 const OFF_LEVEL: usize = 4;
 const OFF_COUNT: usize = 6;
@@ -121,6 +121,15 @@ pub trait Device {
     fn direct_offset(&self, block: u64) -> Option<u64> { let _ = block; None }
     fn write(&mut self, block: u64, data: &[u8; BLOCK]) -> core::result::Result<(), ()>;
     fn flush(&mut self) -> core::result::Result<(), ()>;
+    /// Whether `write_fua` persists a single block durably without a trailing `flush()`
+    /// (e.g. NVMe Write with Force Unit Access). False by default so existing devices
+    /// keep their exact `write` + `flush` barrier sequence.
+    fn supports_fua(&self) -> bool { false }
+    /// Durable single-block write (Force Unit Access). Defaults to `write` + `flush`.
+    fn write_fua(&mut self, block: u64, data: &[u8; BLOCK]) -> core::result::Result<(), ()> {
+        self.write(block, data)?;
+        self.flush()
+    }
     /// Most blocks one `read_run` or `write_run` should carry. A device whose commands
     /// cost the same for one block or many says how many, and file data travels in runs.
     fn run_blocks(&self) -> usize { 1 }
@@ -178,6 +187,75 @@ const WALK_GAP_MAX: u64 = 64;
 const WALK_SPAN_MAX: usize = 256;
 /// Upper bound on children in one internal B+tree node: `(BLOCK - OFF_SLOTS) / (REC_HEAD + 8 + 2) == 140`.
 const WALK_CHILDREN_MAX: usize = 160;
+/// Maximum contiguous dirty tree blocks coalesced into one `write_run` during `commit_inner` (128 KiB).
+const COMMIT_RUN_MAX: usize = 32;
+/// Maximum dirty slots collected per pass in `commit_inner` (stack-bounded for `no_std`).
+const COMMIT_COLLECT_MAX: usize = 256;
+/// Stack fallback staging capacity (16 KiB) when every cache slot is simultaneously dirty.
+const COMMIT_STACK_STAGE: usize = 4;
+/// Maximum simultaneously active in-RAM CoW `WorldEpoch` snapshots.
+pub const MAX_EPOCHS: usize = 16;
+/// Coalesced block-run log capacity for post-fork allocations and retained blocks.
+/// Kept compact so `size_of::<Fs>()` stays well under 16 KiB for small `no_std` stacks.
+const EPOCH_ALLOC_CAP: usize = 256;
+const EPOCH_RETAIN_CAP: usize = 128;
+
+/// Handle returned by [`Fs::fork_epoch`] identifying an active ephemeral CoW snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpochHandle {
+    pub name: u64,
+    pub root: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy)]
+struct EpochEntry {
+    name: u64,
+    root: u64,
+    generation: u64,
+    committed_gen: u64,
+    next_id: u64,
+    seq: u32,
+    changed: bool,
+    shared: bool,
+    map_full: bool,
+    suspect: bool,
+}
+impl EpochEntry {
+    const EMPTY: Self = Self {
+        name: 0,
+        root: 0,
+        generation: 0,
+        committed_gen: 0,
+        next_id: 0,
+        seq: 0,
+        changed: false,
+        shared: false,
+        map_full: false,
+        suspect: false,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct AllocRun {
+    start: u64,
+    len: u32,
+    tag: u32,
+}
+impl AllocRun {
+    const EMPTY: Self = Self { start: 0, len: 0, tag: 0 };
+}
+
+#[derive(Clone, Copy)]
+struct RetainRun {
+    start: u64,
+    len: u32,
+    freed_seq: u32,
+    born_gen: u64,
+}
+impl RetainRun {
+    const EMPTY: Self = Self { start: 0, len: 0, freed_seq: 0, born_gen: 0 };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { File, Dir }
@@ -185,6 +263,10 @@ pub enum Kind { File, Dir }
 pub struct Stat { pub id: u64, pub kind: Kind, pub size: u64, pub mtime: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FsStat { pub total: u64, pub free: u64, pub generation: u64 }
+/// One write span `(offset, data)` for [`Fs::write_vectored`].
+pub struct IoSpan<'a> { pub offset: u64, pub data: &'a [u8] }
+/// One read span `(offset, data)` for [`Fs::read_vectored`].
+pub struct IoMutSpan<'a> { pub offset: u64, pub data: &'a mut [u8] }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Key { id: u64, kind: u8, off: u64 }
@@ -206,29 +288,176 @@ fn put_u16(b: &mut [u8], at: usize, v: usize) { b[at..at + 2].copy_from_slice(&(
 fn get_u64(b: &[u8], at: usize) -> u64 { u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) }
 fn put_u64(b: &mut [u8], at: usize, v: u64) { b[at..at + 8].copy_from_slice(&v.to_le_bytes()); }
 
+const HASH_INIT: u64 = 0xcbf2_9ce4_8422_2325;
+const HASH_PRIME: u64 = 0x0000_0100_0000_01B3;
+
+#[inline(always)]
+fn sum_word(h: u64, bytes: &[u8]) -> u64 {
+    (h ^ u64::from_le_bytes(bytes.try_into().unwrap())).wrapping_mul(HASH_PRIME).rotate_left(29)
+}
+
 /// Word at a time, so checksums stay cheap for whole blocks. `sex_pdx::fs::block_sum`
 /// is the same function for programs that check direct reads; change both together.
 pub fn checksum(data: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ data.len() as u64;
-    let mut chunks = data.chunks_exact(8);
-    for c in &mut chunks {
-        h = (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x0000_0100_0000_01B3).rotate_left(29);
+    let mut h = HASH_INIT ^ data.len() as u64;
+    let mut quads = data.chunks_exact(32);
+    for q in &mut quads {
+        h = sum_word(h, &q[0..8]);
+        h = sum_word(h, &q[8..16]);
+        h = sum_word(h, &q[16..24]);
+        h = sum_word(h, &q[24..32]);
     }
-    for b in chunks.remainder() { h = (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01B3); }
+    let mut chunks = quads.remainder().chunks_exact(8);
+    for c in &mut chunks {
+        h = sum_word(h, c);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ b as u64).wrapping_mul(HASH_PRIME);
+    }
     h ^ (h >> 31)
+}
+
+/// Computes checksums for four contiguous `BLOCK`-sized blocks concurrently by
+/// interleaving the four independent FNV-rot chains across CPU execution ports.
+/// Every returned checksum is bit-identical to `checksum(&block)`.
+pub fn checksum_4(blocks: &[u8; 4 * BLOCK]) -> [u64; 4] {
+    let mut h0 = HASH_INIT ^ BLOCK as u64;
+    let mut h1 = h0;
+    let mut h2 = h0;
+    let mut h3 = h0;
+    let mut off = 0usize;
+    while off < BLOCK {
+        h0 = sum_word(h0, &blocks[off..off + 8]);
+        h1 = sum_word(h1, &blocks[BLOCK + off..BLOCK + off + 8]);
+        h2 = sum_word(h2, &blocks[2 * BLOCK + off..2 * BLOCK + off + 8]);
+        h3 = sum_word(h3, &blocks[3 * BLOCK + off..3 * BLOCK + off + 8]);
+        off += 8;
+    }
+    [h0 ^ (h0 >> 31), h1 ^ (h1 >> 31), h2 ^ (h2 >> 31), h3 ^ (h3 >> 31)]
+}
+
+/// Computes `BLOCK` checksums for a contiguous run of `out.len()` blocks,
+/// 4-way interleaved for every 4-block group.
+pub fn checksum_blocks(data: &[u8], out: &mut [u64]) {
+    debug_assert_eq!(data.len(), out.len() * BLOCK);
+    let mut i = 0usize;
+    while i + 4 <= out.len() {
+        let group: &[u8; 4 * BLOCK] = data[i * BLOCK..(i + 4) * BLOCK].try_into().unwrap();
+        let sums = checksum_4(group);
+        out[i] = sums[0];
+        out[i + 1] = sums[1];
+        out[i + 2] = sums[2];
+        out[i + 3] = sums[3];
+        i += 4;
+    }
+    while i < out.len() {
+        out[i] = checksum(&data[i * BLOCK..(i + 1) * BLOCK]);
+        i += 1;
+    }
+}
+
+/// Verifies `expected.len()` contiguous `BLOCK`-sized blocks against `expected`,
+/// using 4-way interleaving (bit-identical to checking `checksum()` per block).
+pub fn verify_blocks(data: &[u8], expected: &[u64]) -> bool {
+    if data.len() != expected.len() * BLOCK { return false; }
+    let mut i = 0usize;
+    while i + 4 <= expected.len() {
+        let group: &[u8; 4 * BLOCK] = data[i * BLOCK..(i + 4) * BLOCK].try_into().unwrap();
+        let sums = checksum_4(group);
+        if sums[0] != expected[i]
+            || sums[1] != expected[i + 1]
+            || sums[2] != expected[i + 2]
+            || sums[3] != expected[i + 3]
+        {
+            return false;
+        }
+        i += 4;
+    }
+    while i < expected.len() {
+        if checksum(&data[i * BLOCK..(i + 1) * BLOCK]) != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 fn name_hash(name: &[u8]) -> u64 { checksum(name) >> 1 }
 
+#[inline]
 fn node_sum(n: &[u8; BLOCK]) -> u64 {
-    let mut h = checksum(&n[..OFF_SUM]);
-    h ^= checksum(&n[OFF_SUM + 8..]).rotate_left(17);
-    h
+    let mut h0 = HASH_INIT ^ OFF_SUM as u64;
+    h0 = sum_word(h0, &n[0..8]);
+    h0 = sum_word(h0, &n[8..16]);
+    h0 = sum_word(h0, &n[16..24]);
+    let mut h1 = HASH_INIT ^ (BLOCK - (OFF_SUM + 8)) as u64;
+    let mut off = OFF_SUM + 8;
+    while off < BLOCK {
+        h1 = sum_word(h1, &n[off..off + 8]);
+        h1 = sum_word(h1, &n[off + 8..off + 16]);
+        h1 = sum_word(h1, &n[off + 16..off + 24]);
+        h1 = sum_word(h1, &n[off + 24..off + 32]);
+        off += 32;
+    }
+    (h0 ^ (h0 >> 31)) ^ (h1 ^ (h1 >> 31)).rotate_left(17)
 }
+
+#[inline]
+fn node_sum_2(a: &[u8; BLOCK], b: &[u8; BLOCK]) -> [u64; 2] {
+    let mut h0a = HASH_INIT ^ OFF_SUM as u64;
+    let mut h0b = h0a;
+    for off in [0usize, 8, 16] {
+        h0a = sum_word(h0a, &a[off..off + 8]);
+        h0b = sum_word(h0b, &b[off..off + 8]);
+    }
+    let mut h1a = HASH_INIT ^ (BLOCK - (OFF_SUM + 8)) as u64;
+    let mut h1b = h1a;
+    let mut off = OFF_SUM + 8;
+    while off < BLOCK {
+        h1a = sum_word(h1a, &a[off..off + 8]);
+        h1b = sum_word(h1b, &b[off..off + 8]);
+        off += 8;
+    }
+    [
+        (h0a ^ (h0a >> 31)) ^ (h1a ^ (h1a >> 31)).rotate_left(17),
+        (h0b ^ (h0b >> 31)) ^ (h1b ^ (h1b >> 31)).rotate_left(17),
+    ]
+}
+
+#[inline]
+fn node_sum_4(nodes: [&[u8; BLOCK]; 4]) -> [u64; 4] {
+    let mut h0 = [HASH_INIT ^ OFF_SUM as u64; 4];
+    for off in [0usize, 8, 16] {
+        for lane in 0..4 {
+            h0[lane] = sum_word(h0[lane], &nodes[lane][off..off + 8]);
+        }
+    }
+    let mut h1 = [HASH_INIT ^ (BLOCK - (OFF_SUM + 8)) as u64; 4];
+    let mut off = OFF_SUM + 8;
+    while off < BLOCK {
+        h1[0] = sum_word(h1[0], &nodes[0][off..off + 8]);
+        h1[1] = sum_word(h1[1], &nodes[1][off..off + 8]);
+        h1[2] = sum_word(h1[2], &nodes[2][off..off + 8]);
+        h1[3] = sum_word(h1[3], &nodes[3][off..off + 8]);
+        off += 8;
+    }
+    [
+        (h0[0] ^ (h0[0] >> 31)) ^ (h1[0] ^ (h1[0] >> 31)).rotate_left(17),
+        (h0[1] ^ (h0[1] >> 31)) ^ (h1[1] ^ (h1[1] >> 31)).rotate_left(17),
+        (h0[2] ^ (h0[2] >> 31)) ^ (h1[2] ^ (h1[2] >> 31)).rotate_left(17),
+        (h0[3] ^ (h0[3] >> 31)) ^ (h1[3] ^ (h1[3] >> 31)).rotate_left(17),
+    ]
+}
+#[inline(always)]
 fn count(n: &[u8]) -> usize { get_u16(n, OFF_COUNT) }
+#[inline(always)]
 fn level(n: &[u8]) -> u8 { n[OFF_LEVEL] }
+#[inline(always)]
 fn gen_of(n: &[u8]) -> u64 { get_u64(n, OFF_GEN) }
+#[inline(always)]
 fn rec_at(n: &[u8], i: usize) -> usize { get_u16(n, OFF_SLOTS + 2 * i) }
+#[inline(always)]
 fn key_at(n: &[u8], i: usize) -> Key { Key::parse(&n[rec_at(n, i)..]) }
+#[inline(always)]
 fn val_at(n: &[u8], i: usize) -> &[u8] {
     let at = rec_at(n, i);
     let len = get_u16(n, at + KEY_BYTES);
@@ -242,11 +471,13 @@ fn node_init(n: &mut [u8; BLOCK], lvl: u8, gen: u64, owner: u64) {
     put_u64(n, OFF_OWNER, owner);
     put_u16(n, OFF_END, BLOCK);
 }
+#[inline(always)]
 fn free_bytes(n: &[u8]) -> usize { get_u16(n, OFF_END).max(0) - (OFF_SLOTS + 2 * count(n)) }
 fn live_bytes(n: &[u8]) -> usize {
     (0..count(n)).map(|i| REC_HEAD + get_u16(n, rec_at(n, i) + KEY_BYTES)).sum()
 }
 /// Index of the first record with key >= k.
+#[inline]
 fn lower_bound(n: &[u8], k: Key) -> usize {
     let (mut lo, mut hi) = (0, count(n));
     while lo < hi {
@@ -268,8 +499,11 @@ fn compact(n: &mut [u8; BLOCK]) {
     }
     put_u16(n, OFF_END, end);
 }
+#[inline]
 fn fits(n: &[u8], val: usize) -> bool {
-    REC_HEAD + val + 2 + live_bytes(n) + OFF_SLOTS + 2 * count(n) <= BLOCK
+    let need = REC_HEAD + val + 2;
+    if free_bytes(n) >= need { return true; }
+    need + live_bytes(n) + OFF_SLOTS + 2 * count(n) <= BLOCK
 }
 /// Caller has checked `fits`.
 fn insert_at(n: &mut [u8; BLOCK], i: usize, k: Key, val: &[u8]) {
@@ -381,9 +615,39 @@ fn split_into(left: &mut [u8; BLOCK], right: &mut [u8; BLOCK]) -> Key {
     key_at(right, 0)
 }
 
+const LRU_NONE: u16 = u16::MAX;
+const SLOT_FLAG_DATA: u8 = 1 << 0;
+const SLOT_FLAG_LISTED: u8 = 1 << 1;
+const SLOT_FLAG_INTERNAL: u8 = 1 << 2;
+const SLOT_FLAG_IN_LRU: u8 = 1 << 3;
+const SLOT_FLAG_IN_FREE: u8 = 1 << 4;
+
 #[derive(Clone, Copy)]
-pub struct Slot { block: u64, dirty: bool, stamp: u64, pins: u16 }
-impl Slot { pub const EMPTY: Slot = Slot { block: u64::MAX, dirty: false, stamp: 0, pins: 0 }; }
+pub struct Slot {
+    block: u64,
+    tx: u64,
+    prev: u16,
+    next: u16,
+    pins: u16,
+    dirty: bool,
+    flags: u8,
+}
+impl Slot {
+    pub const EMPTY: Slot = Slot {
+        block: u64::MAX,
+        tx: 0,
+        prev: LRU_NONE,
+        next: LRU_NONE,
+        pins: 0,
+        dirty: false,
+        flags: 0,
+    };
+    #[inline(always)] fn is_data(&self) -> bool { self.flags & SLOT_FLAG_DATA != 0 }
+    #[inline(always)] fn is_listed(&self) -> bool { self.flags & SLOT_FLAG_LISTED != 0 }
+    #[inline(always)] fn is_internal(&self) -> bool { self.flags & SLOT_FLAG_INTERNAL != 0 }
+    #[inline(always)] fn is_in_lru(&self) -> bool { self.flags & SLOT_FLAG_IN_LRU != 0 }
+    #[inline(always)] fn is_in_free(&self) -> bool { self.flags & SLOT_FLAG_IN_FREE != 0 }
+}
 
 /// All memory comes from the caller, so a service can give it fixed static storage.
 pub struct Memory<'a> {
@@ -410,7 +674,16 @@ pub struct Fs<'a, D: Device> {
     /// Tree blocks come from the top of the disk downwards, from here, so they never
     /// land between a file's data runs (see `alloc_meta`).
     meta_cursor: u64,
-    clock: u64,
+    /// Intrusive doubly-linked exact LRU & free-slot lists over `mem.slots` for O(1) touch & victim.
+    lru_head: u16,
+    lru_tail: u16,
+    free_head: u16,
+    use_lru: bool,
+    next_fresh: usize,
+    /// Total active pin references across `mem.slots` so `unpin_all` is O(1) on normal paths.
+    pinned_count: usize,
+    /// Count of buffered uncommitted file-data blocks currently sitting in `mem.cache`.
+    dirty_data: usize,
     changed: bool,
     /// Counts tree edits, so a caller can tell an operation that failed before it
     /// changed anything from one that needs a rollback.
@@ -424,10 +697,16 @@ pub struct Fs<'a, D: Device> {
     misplaced: u64,
     /// Where the next [`Fs::heal_step`] resumes its scan.
     heal_from: Option<Key>,
-    /// Cache slot each recently found tree block sat in, by a hash of its number: a
-    /// hint, checked against the slot before use, so a lookup is not a walk over
-    /// every slot (1,024 in Files) on each of a read's many tree descents.
-    memo: [core::cell::Cell<u32>; MEMO],
+    /// Open-addressed Fibonacci hash index mapping cached block numbers to `mem.slots`
+    /// indices (`INDEX_EMPTY` = empty). Exact with backward-shift deletion whenever
+    /// `mem.slots.len() <= CACHE_INDEX_MAX_EXACT` (covers `sexfiles`'s 1,024-slot cache at
+    /// <=50% load factor, giving O(1) hits AND O(1) misses with zero tombstones).
+    cache_index: [u16; CACHE_INDEX_CAP],
+    index_exact: bool,
+    /// Compact list of dirty slot indices for O(dirty) commits instead of O(cache) scans.
+    dirty_slots: [u16; DIRTY_SLOTS_CAP],
+    dirty_len: usize,
+    dirty_overflow: bool,
     /// The partial file block (file, index, transaction) this transaction last wrote to
     /// a new place, and that place: not in the last commit, so it may be rewritten there.
     fresh_tail: Option<(u64, u64, u64)>,
@@ -453,9 +732,28 @@ pub struct Fs<'a, D: Device> {
     /// read since mount (a walked mount read them all).
     scrub_from: Option<Key>,
     scrubbed: bool,
+    /// Active ephemeral in-RAM CoW `WorldEpoch` snapshots, kept sorted by ascending `seq`.
+    epochs: [EpochEntry; MAX_EPOCHS],
+    pub(crate) epoch_count: usize,
+    epoch_seq: u32,
+    /// Smallest generation among active epochs (`u64::MAX` when none are active).
+    min_pinned_gen: u64,
+    /// Coalesced blocks allocated after the oldest active epoch (freed on `rollback_epoch`).
+    alloc_log: [AllocRun; EPOCH_ALLOC_CAP],
+    alloc_len: usize,
+    /// Coalesced pre-fork tree/data blocks retained while pinned by an active epoch.
+    retain_log: [RetainRun; EPOCH_RETAIN_CAP],
+    retain_len: usize,
 }
-const MEMO: usize = 512;
-fn memo_at(block: u64) -> usize { ((block ^ (block >> 9) ^ (block >> 18)) as usize) & (MEMO - 1) }
+const CACHE_INDEX_CAP: usize = 2048;
+/// Max cache slot count for exact open-addressed indexing (<=75% load; 1024 slots = 50% load).
+const CACHE_INDEX_MAX_EXACT: usize = 1536;
+const INDEX_EMPTY: u16 = u16::MAX;
+const DIRTY_SLOTS_CAP: usize = 64;
+#[inline(always)]
+fn hash_block(block: u64) -> usize {
+    (block.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize & (CACHE_INDEX_CAP - 1)
+}
 
 fn bit(map: &[u64], i: u64) -> bool { map[(i / 64) as usize] >> (i % 64) & 1 == 1 }
 fn set_bit(map: &mut [u64], i: u64, on: bool) {
@@ -501,10 +799,20 @@ impl<'a, D: Device> Fs<'a, D> {
     }
 
     fn empty(dev: D, mem: Memory<'a>, total: u64) -> Self {
-        Fs { dev, mem, total, root: 0, next_id: 0, generation: 0, tx: 0, free: 0, pending_count: 0, pending_span: (usize::MAX, 0), cursor: SB_SLOTS, meta_cursor: total.saturating_sub(1), clock: 0,
+        let index_exact = mem.slots.len() <= CACHE_INDEX_MAX_EXACT;
+        let use_lru = mem.slots.len() < LRU_NONE as usize;
+        mem.slots.fill(Slot::EMPTY);
+        Fs { dev, mem, total, root: 0, next_id: 0, generation: 0, tx: 0, free: 0, pending_count: 0, pending_span: (usize::MAX, 0), cursor: SB_SLOTS, meta_cursor: total.saturating_sub(1),
+            lru_head: LRU_NONE, lru_tail: LRU_NONE, free_head: LRU_NONE, use_lru, next_fresh: 0,
+            pinned_count: 0, dirty_data: 0,
             changed: false, edits: 0, poisoned: false, value: [0; VALUE_MAX], value_len: 0, sequential: (0, 0), misplaced: 0, heal_from: None,
-            memo: [const { core::cell::Cell::new(u32::MAX) }; MEMO], fresh_tail: None, fresh_block: u64::MAX, no_stretch: u64::MAX,
-            v2: true, map_full: false, suspect: false, shared: false, dirty: [u32::MAX; DIRTY], dirty_n: 0, last_touch: u32::MAX, ext_end: core::cell::Cell::new(0), scrub_from: None, scrubbed: false }
+            cache_index: [INDEX_EMPTY; CACHE_INDEX_CAP], index_exact,
+            dirty_slots: [0; DIRTY_SLOTS_CAP], dirty_len: 0, dirty_overflow: false,
+            fresh_tail: None, fresh_block: u64::MAX, no_stretch: u64::MAX,
+            v2: true, map_full: false, suspect: false, shared: false, dirty: [u32::MAX; DIRTY], dirty_n: 0, last_touch: u32::MAX, ext_end: core::cell::Cell::new(0), scrub_from: None, scrubbed: false,
+            epochs: [EpochEntry::EMPTY; MAX_EPOCHS], epoch_count: 0, epoch_seq: 0, min_pinned_gen: u64::MAX,
+            alloc_log: [AllocRun::EMPTY; EPOCH_ALLOC_CAP], alloc_len: 0,
+            retain_log: [RetainRun::EMPTY; EPOCH_RETAIN_CAP], retain_len: 0 }
     }
 
     fn reset_maps(&mut self) {
@@ -522,7 +830,7 @@ impl<'a, D: Device> Fs<'a, D> {
     /// Read the newest valid superblock, then free space: from the saved map (format 2),
     /// or by walking the tree (format 1, or a commit whose map can't be trusted).
     fn load(&mut self) -> Result<()> {
-        for s in self.mem.slots.iter_mut() { *s = Slot::EMPTY; }
+        self.clear_all_slots();
         let mut best: Option<(u64, u64, u64, u64, u64)> = None;
         let mut saw_magic = false;
         let mut saw_newer = false;
@@ -555,6 +863,7 @@ impl<'a, D: Device> Fs<'a, D> {
         self.next_id = next;
         self.tx = generation + 1;
         self.changed = false;
+        self.clear_epochs();
         self.reset_maps();
         self.misplaced = 0;
         self.heal_from = None;
@@ -643,12 +952,38 @@ impl<'a, D: Device> Fs<'a, D> {
         let mut best = (0usize, 0usize);
         let mut start = 0usize;
         for (i, s) in self.mem.slots.iter().enumerate() {
-            if s.pins == 0 && !s.dirty && allow(i, s) {
+            if s.pins == 0 && !s.dirty && !s.is_data() && allow(i, s) {
                 if i + 1 - start > best.1 - best.0 {
                     best = (start, i + 1);
                 }
             } else {
                 start = i + 1;
+            }
+        }
+        best
+    }
+
+    /// Finds the first contiguous range of at least `want` unpinned clean slots satisfying
+    /// `allow`, starting from `start_at` and stopping immediately once satisfied.
+    fn staging_range_at_least(&self, want: usize, start_at: usize, allow: impl Fn(usize, &Slot) -> bool) -> (usize, usize) {
+        let n = self.mem.slots.len();
+        let mut best = (0usize, 0usize);
+        let first_pass = start_at.min(n);
+        for (lo, hi) in [(first_pass, n), (0, first_pass)] {
+            let mut start = lo;
+            for i in lo..hi {
+                let s = &self.mem.slots[i];
+                if s.pins == 0 && !s.dirty && !s.is_data() && allow(i, s) {
+                    let len = i + 1 - start;
+                    if len > best.1 - best.0 {
+                        best = (start, i + 1);
+                        if len >= want {
+                            return best;
+                        }
+                    }
+                } else {
+                    start = i + 1;
+                }
             }
         }
         best
@@ -727,12 +1062,49 @@ impl<'a, D: Device> Fs<'a, D> {
 
             let span = (last - first + 1) as usize;
             for s in keep..keep + span {
-                self.mem.slots[s] = Slot::EMPTY;
+                self.clear_slot(s);
             }
             let buf = self.mem.cache[keep..keep + span].as_flattened_mut();
             if self.dev.read_run(first, buf).is_ok() {
                 let stage_base = keep;
-                for &b in &children[idx..j] {
+                let group = &children[idx..j];
+                let mut k = 0usize;
+                while k < group.len() {
+                    if k + 4 <= group.len() {
+                        let b0 = group[k];
+                        let b1 = group[k + 1];
+                        let b2 = group[k + 2];
+                        let b3 = group[k + 3];
+                        let s0 = stage_base + (b0 - first) as usize;
+                        let s1 = stage_base + (b1 - first) as usize;
+                        let s2 = stage_base + (b2 - first) as usize;
+                        let s3 = stage_base + (b3 - first) as usize;
+                        let sums = node_sum_4([
+                            &self.mem.cache[s0],
+                            &self.mem.cache[s1],
+                            &self.mem.cache[s2],
+                            &self.mem.cache[s3],
+                        ]);
+                        for (lane, (b, src)) in [(b0, s0), (b1, s1), (b2, s2), (b3, s3)].into_iter().enumerate() {
+                            let valid = {
+                                let node = &self.mem.cache[src];
+                                u32::from_le_bytes(node[..4].try_into().unwrap()) == MAGIC_NODE
+                                    && get_u64(node, OFF_OWNER) == b
+                                    && get_u64(node, OFF_SUM) == sums[lane]
+                            };
+                            if valid {
+                                if src != keep {
+                                    self.mem.cache.copy_within(src..src + 1, keep);
+                                }
+                                let flags = if level(&self.mem.cache[keep]) > 0 { SLOT_FLAG_INTERNAL } else { 0 };
+                                self.install_slot(keep, Slot { block: b, tx: 0, prev: LRU_NONE, next: LRU_NONE, pins: 0, dirty: false, flags });
+                                keep += 1;
+                            }
+                        }
+                        k += 4;
+                        continue;
+                    }
+                    let b = group[k];
                     let src = stage_base + (b - first) as usize;
                     let valid = {
                         let node = &self.mem.cache[src];
@@ -744,11 +1116,11 @@ impl<'a, D: Device> Fs<'a, D> {
                         if src != keep {
                             self.mem.cache.copy_within(src..src + 1, keep);
                         }
-                        self.mem.slots[keep] = Slot { block: b, dirty: false, stamp: 0, pins: 0 };
-                        self.memo[memo_at(b)].set(keep as u32);
-                        self.touch(keep);
+                        let flags = if level(&self.mem.cache[keep]) > 0 { SLOT_FLAG_INTERNAL } else { 0 };
+                        self.install_slot(keep, Slot { block: b, tx: 0, prev: LRU_NONE, next: LRU_NONE, pins: 0, dirty: false, flags });
                         keep += 1;
                     }
+                    k += 1;
                 }
             }
             idx = j;
@@ -756,38 +1128,303 @@ impl<'a, D: Device> Fs<'a, D> {
     }
 
     // ---- block cache ----
-    fn find_slot(&self, block: u64) -> Option<usize> {
-        let hint = &self.memo[memo_at(block)];
-        let h = hint.get() as usize;
-        if self.mem.slots.get(h).is_some_and(|s| s.block == block) { return Some(h); }
-        let found = self.mem.slots.iter().position(|s| s.block == block)?;
-        hint.set(found as u32);
-        Some(found)
+    fn clear_all_slots(&mut self) {
+        self.mem.slots.fill(Slot::EMPTY);
+        self.cache_index.fill(INDEX_EMPTY);
+        self.lru_head = LRU_NONE;
+        self.lru_tail = LRU_NONE;
+        self.free_head = LRU_NONE;
+        self.next_fresh = 0;
+        self.pinned_count = 0;
+        self.dirty_data = 0;
+        self.dirty_len = 0;
+        self.dirty_overflow = false;
     }
+
+    #[inline]
+    fn free_remove(&mut self, i: usize) {
+        if !self.use_lru || !self.mem.slots[i].is_in_free() { return; }
+        let prev = self.mem.slots[i].prev;
+        let next = self.mem.slots[i].next;
+        if prev != LRU_NONE {
+            self.mem.slots[prev as usize].next = next;
+        } else {
+            self.free_head = next;
+        }
+        if next != LRU_NONE {
+            self.mem.slots[next as usize].prev = prev;
+        }
+        self.mem.slots[i].prev = LRU_NONE;
+        self.mem.slots[i].next = LRU_NONE;
+        self.mem.slots[i].flags &= !SLOT_FLAG_IN_FREE;
+    }
+
+    #[inline]
+    fn free_push(&mut self, i: usize) {
+        if !self.use_lru || self.mem.slots[i].is_in_free() || self.mem.slots[i].is_in_lru() { return; }
+        let old_head = self.free_head;
+        self.mem.slots[i].prev = LRU_NONE;
+        self.mem.slots[i].next = old_head;
+        self.mem.slots[i].flags |= SLOT_FLAG_IN_FREE;
+        if old_head != LRU_NONE {
+            self.mem.slots[old_head as usize].prev = i as u16;
+        }
+        self.free_head = i as u16;
+    }
+
+    #[inline]
+    fn lru_remove(&mut self, i: usize) {
+        if !self.use_lru || !self.mem.slots[i].is_in_lru() { return; }
+        let prev = self.mem.slots[i].prev;
+        let next = self.mem.slots[i].next;
+        if prev != LRU_NONE {
+            self.mem.slots[prev as usize].next = next;
+        } else {
+            self.lru_head = next;
+        }
+        if next != LRU_NONE {
+            self.mem.slots[next as usize].prev = prev;
+        } else {
+            self.lru_tail = prev;
+        }
+        self.mem.slots[i].prev = LRU_NONE;
+        self.mem.slots[i].next = LRU_NONE;
+        self.mem.slots[i].flags &= !SLOT_FLAG_IN_LRU;
+    }
+
+    #[inline]
+    fn lru_push_front(&mut self, i: usize) {
+        if !self.use_lru { return; }
+        let idx = i as u16;
+        if self.mem.slots[i].is_in_lru() {
+            if self.lru_head == idx { return; }
+            self.lru_remove(i);
+        }
+        let old_head = self.lru_head;
+        self.mem.slots[i].prev = LRU_NONE;
+        self.mem.slots[i].next = old_head;
+        self.mem.slots[i].flags |= SLOT_FLAG_IN_LRU;
+        if old_head != LRU_NONE {
+            self.mem.slots[old_head as usize].prev = idx;
+        } else {
+            self.lru_tail = idx;
+        }
+        self.lru_head = idx;
+    }
+
+    #[inline]
+    fn index_insert(&mut self, block: u64, slot: usize) {
+        let mask = CACHE_INDEX_CAP - 1;
+        let mut pos = hash_block(block);
+        if !self.index_exact {
+            if slot < INDEX_EMPTY as usize {
+                self.cache_index[pos] = slot as u16;
+            }
+            return;
+        }
+        loop {
+            let entry = self.cache_index[pos];
+            if entry == INDEX_EMPTY || entry as usize == slot {
+                self.cache_index[pos] = slot as u16;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn index_remove(&mut self, block: u64, slot: usize) {
+        if !self.index_exact || block == u64::MAX { return; }
+        let mask = CACHE_INDEX_CAP - 1;
+        let mut pos = hash_block(block);
+        loop {
+            let entry = self.cache_index[pos];
+            if entry == INDEX_EMPTY { return; }
+            if entry as usize == slot { break; }
+            pos = (pos + 1) & mask;
+        }
+        // Knuth Algorithm R backward-shift deletion: zero tombstones, O(1) forever.
+        let mut hole = pos;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let entry = self.cache_index[cur];
+            if entry == INDEX_EMPTY {
+                self.cache_index[hole] = INDEX_EMPTY;
+                return;
+            }
+            let home = hash_block(self.mem.slots[entry as usize].block);
+            if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                self.cache_index[hole] = entry;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn clear_slot(&mut self, i: usize) {
+        let old = self.mem.slots[i];
+        if old.block != u64::MAX {
+            self.index_remove(old.block, i);
+            self.lru_remove(i);
+            if old.dirty && old.is_data() {
+                self.dirty_data -= 1;
+            }
+            if old.pins != 0 {
+                self.pinned_count = self.pinned_count.saturating_sub(old.pins as usize);
+            }
+            self.mem.slots[i] = Slot::EMPTY;
+            self.free_push(i);
+        } else if !old.is_in_free() && i < self.next_fresh {
+            self.mem.slots[i] = Slot::EMPTY;
+            self.free_push(i);
+        }
+    }
+
+    #[inline]
+    fn install_slot(&mut self, i: usize, slot: Slot) {
+        if self.mem.slots[i].block != u64::MAX {
+            self.clear_slot(i);
+        }
+        self.free_remove(i);
+        self.mem.slots[i] = slot;
+        if slot.block != u64::MAX {
+            self.index_insert(slot.block, i);
+            self.lru_push_front(i);
+        }
+    }
+
+    #[inline]
+    fn rebind_slot(&mut self, i: usize, new_block: u64) {
+        let old_block = self.mem.slots[i].block;
+        if old_block != u64::MAX {
+            self.index_remove(old_block, i);
+        }
+        self.mem.slots[i].block = new_block;
+        self.index_insert(new_block, i);
+        self.lru_push_front(i);
+    }
+
+    #[inline]
+    fn track_dirty(&mut self, i: usize) {
+        if self.mem.slots[i].is_listed() { return; }
+        if i > u16::MAX as usize || self.dirty_len >= DIRTY_SLOTS_CAP {
+            self.dirty_overflow = true;
+            return;
+        }
+        self.mem.slots[i].flags |= SLOT_FLAG_LISTED;
+        self.dirty_slots[self.dirty_len] = i as u16;
+        self.dirty_len += 1;
+    }
+
+    #[inline]
+    fn mark_slot_clean(&mut self, i: usize) {
+        if self.mem.slots[i].dirty {
+            self.mem.slots[i].dirty = false;
+            if self.mem.slots[i].is_data() {
+                self.dirty_data -= 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn find_slot(&self, block: u64) -> Option<usize> {
+        let mask = CACHE_INDEX_CAP - 1;
+        let mut pos = hash_block(block);
+        if self.index_exact {
+            loop {
+                let entry = self.cache_index[pos];
+                if entry == INDEX_EMPTY { return None; }
+                let idx = entry as usize;
+                if self.mem.slots[idx].block == block { return Some(idx); }
+                pos = (pos + 1) & mask;
+            }
+        }
+        let entry = self.cache_index[pos];
+        if entry != INDEX_EMPTY {
+            let idx = entry as usize;
+            if self.mem.slots.get(idx).is_some_and(|s| s.block == block) { return Some(idx); }
+        }
+        self.mem.slots.iter().position(|s| s.block == block)
+    }
+
+    #[inline]
+    fn find_data_slot(&self, block: u64) -> Option<usize> {
+        self.find_slot(block).filter(|&i| self.mem.slots[i].is_data())
+    }
+
     fn victim(&mut self) -> Result<usize> {
-        let mut best: Option<usize> = None;
+        let n = self.mem.slots.len();
+        if n == 0 { return Err(Error::Corrupt); }
+        if self.use_lru {
+            // 1. O(1) free slot from recycled list (stays on free_head until install_slot).
+            if self.free_head != LRU_NONE {
+                return Ok(self.free_head as usize);
+            }
+            // 2. O(1) untouched fresh slot (pushed onto free_head so errors never orphan it).
+            while self.next_fresh < n {
+                let idx = self.next_fresh;
+                self.next_fresh += 1;
+                let s = self.mem.slots[idx];
+                if s.block == u64::MAX && s.pins == 0 && !s.is_in_free() {
+                    self.free_push(idx);
+                    return Ok(idx);
+                }
+            }
+            // 3. Cache full: O(1) exact LRU eviction from `lru_tail`, preferring clean slots
+            //    so dirty writes stay coalesced for `write_dirty_run` at commit time.
+            let mut dirty_cand: Option<usize> = None;
+            let mut cur = self.lru_tail;
+            while cur != LRU_NONE {
+                let idx = cur as usize;
+                let s = self.mem.slots[idx];
+                cur = s.prev;
+                if s.pins != 0 { continue; }
+                if !s.dirty {
+                    self.clear_slot(idx);
+                    return Ok(idx);
+                }
+                if dirty_cand.is_none() {
+                    dirty_cand = Some(idx);
+                }
+            }
+            let idx = dirty_cand.ok_or(Error::Corrupt)?;
+            if self.mem.slots[idx].dirty { self.write_slot(idx)?; }
+            self.clear_slot(idx);
+            return Ok(idx);
+        }
+        // Fallback for giant caches (>= 65,535 slots).
+        let mut dirty_cand: Option<usize> = None;
         for (i, s) in self.mem.slots.iter().enumerate() {
             if s.pins != 0 { continue; }
-            if s.block == u64::MAX { best = Some(i); break; }
-            if best.map_or(true, |b| s.stamp < self.mem.slots[b].stamp) { best = Some(i); }
+            if s.block == u64::MAX { return Ok(i); }
+            if !s.dirty { self.clear_slot(i); return Ok(i); }
+            if dirty_cand.is_none() { dirty_cand = Some(i); }
         }
-        let i = best.ok_or(Error::Corrupt)?;
-        if self.mem.slots[i].dirty { self.write_slot(i)?; }
-        self.mem.slots[i] = Slot::EMPTY;
-        Ok(i)
+        let idx = dirty_cand.ok_or(Error::Corrupt)?;
+        if self.mem.slots[idx].dirty { self.write_slot(idx)?; }
+        self.clear_slot(idx);
+        Ok(idx)
     }
     fn write_slot(&mut self, i: usize) -> Result<()> {
         let block = self.mem.slots[i].block;
-        let sum = node_sum(&self.mem.cache[i]);
-        put_u64(&mut self.mem.cache[i], OFF_SUM, sum);
+        if !self.mem.slots[i].is_data() {
+            let sum = node_sum(&self.mem.cache[i]);
+            put_u64(&mut self.mem.cache[i], OFF_SUM, sum);
+        }
         self.dev.write(block, &self.mem.cache[i]).map_err(|_| Error::Io)?;
-        self.mem.slots[i].dirty = false;
+        self.mark_slot_clean(i);
         Ok(())
     }
-    fn touch(&mut self, i: usize) { self.clock += 1; self.mem.slots[i].stamp = self.clock; }
+    #[inline]
+    fn touch(&mut self, i: usize) { self.lru_push_front(i); }
     fn fetch(&mut self, block: u64) -> Result<usize> { self.fetch_from(block, None) }
     fn fetch_from(&mut self, block: u64, prefetched: Option<&[u8; BLOCK]>) -> Result<usize> {
-        if let Some(i) = self.find_slot(block) { self.touch(i); return Ok(i); }
+        if let Some(i) = self.find_slot(block) {
+            if self.mem.slots[i].is_data() { return Err(Error::Corrupt); }
+            self.touch(i);
+            return Ok(i);
+        }
         if block < SB_SLOTS || block >= self.total { return Err(Error::Corrupt); }
         let i = self.victim()?;
         if let Some(bytes) = prefetched {
@@ -798,29 +1435,49 @@ impl<'a, D: Device> Fs<'a, D> {
         let n = &self.mem.cache[i];
         if u32::from_le_bytes(n[..4].try_into().unwrap()) != MAGIC_NODE || get_u64(n, OFF_OWNER) != block
             || get_u64(n, OFF_SUM) != node_sum(n) { return Err(Error::Corrupt); }
-        self.mem.slots[i] = Slot { block, dirty: false, stamp: 0, pins: 0 };
-        self.touch(i);
+        let flags = if level(n) > 0 { SLOT_FLAG_INTERNAL } else { 0 };
+        self.install_slot(i, Slot { block, tx: 0, prev: LRU_NONE, next: LRU_NONE, pins: 0, dirty: false, flags });
         Ok(i)
     }
-    fn pin(&mut self, i: usize) { self.mem.slots[i].pins += 1; }
-    fn unpin(&mut self, i: usize) { self.mem.slots[i].pins -= 1; }
-    fn unpin_all(&mut self) { for s in self.mem.slots.iter_mut() { s.pins = 0; } }
+    #[inline]
+    fn pin(&mut self, i: usize) { self.mem.slots[i].pins += 1; self.pinned_count += 1; }
+    #[inline]
+    fn unpin(&mut self, i: usize) { self.mem.slots[i].pins -= 1; self.pinned_count -= 1; }
+    #[inline]
+    fn unpin_all(&mut self) {
+        if self.pinned_count == 0 { return; }
+        for s in self.mem.slots.iter_mut() { s.pins = 0; }
+        self.pinned_count = 0;
+    }
 
+    fn mark_alloc(&mut self, block: u64) -> Result<()> {
+        if self.epoch_count > 0 {
+            self.record_epoch_alloc(block)?;
+        }
+        set_bit(self.mem.used, block, true);
+        self.touched(block);
+        self.free -= 1;
+        Ok(())
+    }
     fn alloc(&mut self) -> Result<u64> {
         if self.free == 0 { return Err(Error::NoSpace); }
         for _ in 0..2 {
             let mut at = self.cursor;
             while at < self.total {
-                let word = self.mem.used[(at / 64) as usize];
-                if word == u64::MAX { at = (at / 64 + 1) * 64; continue; }
-                if !bit(self.mem.used, at) {
-                    set_bit(self.mem.used, at, true);
-                    self.touched(at);
-                    self.free -= 1;
-                    self.cursor = at + 1;
-                    return Ok(at);
+                let w_idx = (at / 64) as usize;
+                let bit_off = (at % 64) as u32;
+                let shifted = self.mem.used[w_idx] >> bit_off;
+                if shifted == (u64::MAX >> bit_off) {
+                    at = (w_idx as u64 + 1) * 64;
+                    continue;
                 }
-                at += 1;
+                let free_bit = at + shifted.trailing_ones() as u64;
+                if free_bit < self.total {
+                    self.mark_alloc(free_bit)?;
+                    self.cursor = free_bit + 1;
+                    return Ok(free_bit);
+                }
+                break;
             }
             self.cursor = SB_SLOTS;
         }
@@ -837,16 +1494,22 @@ impl<'a, D: Device> Fs<'a, D> {
         for _ in 0..2 {
             let mut at = self.meta_cursor;
             while at >= SB_SLOTS {
-                let word = self.mem.used[(at / 64) as usize];
-                if word == u64::MAX { at = (at / 64 * 64).wrapping_sub(1); if at == u64::MAX { break; } continue; }
-                if !bit(self.mem.used, at) {
-                    set_bit(self.mem.used, at, true);
-                    self.touched(at);
-                    self.free -= 1;
-                    self.meta_cursor = at.saturating_sub(1).max(SB_SLOTS);
-                    return Ok(at);
+                let w_idx = (at / 64) as usize;
+                let bit_off = (at % 64) as u32;
+                let high_mask = if bit_off == 63 { 0 } else { !((1u64 << (bit_off + 1)) - 1) };
+                let w = self.mem.used[w_idx] | high_mask;
+                if w == u64::MAX {
+                    if w_idx == 0 { break; }
+                    at = (w_idx as u64) * 64 - 1;
+                    continue;
                 }
-                at -= 1;
+                let free_bit = (w_idx as u64) * 64 + (63 - w.leading_ones() as u64);
+                if free_bit >= SB_SLOTS {
+                    self.mark_alloc(free_bit)?;
+                    self.meta_cursor = free_bit.saturating_sub(1).max(SB_SLOTS);
+                    return Ok(free_bit);
+                }
+                break;
             }
             self.meta_cursor = self.total - 1;
         }
@@ -860,9 +1523,7 @@ impl<'a, D: Device> Fs<'a, D> {
             let end = hint.saturating_add(NEAR).min(self.total);
             for at in hint..end {
                 if !bit(self.mem.used, at) {
-                    set_bit(self.mem.used, at, true);
-                    self.touched(at);
-                    self.free -= 1;
+                    self.mark_alloc(at)?;
                     self.cursor = at + 1;
                     return Ok(at);
                 }
@@ -873,22 +1534,32 @@ impl<'a, D: Device> Fs<'a, D> {
         // fit from the cursor would drop a streaming file into the one-block holes an
         // old scattered file left, a few blocks apart all the way along.
         if let Some(at) = self.free_stretch() {
-            set_bit(self.mem.used, at, true);
-            self.touched(at);
-            self.free -= 1;
+            self.mark_alloc(at)?;
             self.cursor = at + 1;
             return Ok(at);
         }
         self.alloc()
     }
     /// The first block of STRETCH_WORDS whole free bitmap words (256 blocks, 1 MiB) from
-    /// the cursor on, wrapping once. A search that finds none is not repeated until the
-    /// next commit frees blocks.
+    /// the cursor on, wrapping once. If `self.cursor` already sits at the start of a clean
+    /// free tail followed by STRETCH_WORDS whole free words (1+ MiB contiguous ahead), keep
+    /// allocating right at `self.cursor` so consecutive small files stay contiguous (coalescing
+    /// into `write_run`) while large streams still get a full 1+ MiB runway. A search that
+    /// finds none is not repeated until the next commit frees blocks.
     fn free_stretch(&mut self) -> Option<u64> {
         if self.free <= RESERVED || self.no_stretch == self.tx { return None; }
         let words = ((self.total / 64) as usize).min(self.mem.used.len());
         let first = (SB_SLOTS as usize).div_ceil(64);
-        let start = ((self.cursor / 64) as usize).clamp(first, words.max(first));
+        let cur_w = (self.cursor / 64) as usize;
+        let cur_b = (self.cursor % 64) as u32;
+        if self.cursor >= SB_SLOTS
+            && cur_w + STRETCH_WORDS < words
+            && (self.mem.used[cur_w] >> cur_b) == 0
+            && self.mem.used[cur_w + 1..cur_w + 1 + STRETCH_WORDS].iter().all(|&w| w == 0)
+        {
+            return Some(self.cursor);
+        }
+        let start = cur_w.clamp(first, words.max(first));
         for (lo, hi) in [(start, words), (first, start)] {
             let mut run = 0usize;
             for w in lo..hi {
@@ -907,14 +1578,23 @@ impl<'a, D: Device> Fs<'a, D> {
     /// Takes exactly `block` if it is free, to grow a run of file data.
     fn take(&mut self, block: u64) -> bool {
         if block >= self.total || self.free <= RESERVED || bit(self.mem.used, block) { return false; }
-        set_bit(self.mem.used, block, true);
-        self.touched(block);
-        self.free -= 1;
+        if self.mark_alloc(block).is_err() { return false; }
         self.cursor = block + 1;
         true
     }
     /// Free once the commit that stops using it is on disk.
     fn release(&mut self, block: u64) {
+        if self.dirty_data > 0 {
+            if let Some(slot) = self.find_data_slot(block) {
+                if self.epoch_count == 0 || self.mem.slots[slot].tx > self.max_pinned_gen() {
+                    self.clear_slot(slot);
+                }
+            }
+        }
+        if self.fresh_block == block {
+            self.fresh_tail = None;
+            self.fresh_block = u64::MAX;
+        }
         if !bit(self.mem.pending, block) {
             set_bit(self.mem.pending, block, true);
             self.touched(block);
@@ -928,32 +1608,79 @@ impl<'a, D: Device> Fs<'a, D> {
         let i = self.victim()?;
         let tx = self.tx;
         node_init(&mut self.mem.cache[i], lvl, tx, block);
-        self.mem.slots[i] = Slot { block, dirty: true, stamp: 0, pins: 0 };
-        self.touch(i);
+        let flags = if lvl > 0 { SLOT_FLAG_INTERNAL } else { 0 };
+        self.install_slot(i, Slot { block, tx, prev: LRU_NONE, next: LRU_NONE, pins: 0, dirty: true, flags });
+        self.track_dirty(i);
         Ok((block, i))
     }
     /// The node as this transaction may change it: itself if already this
     /// transaction's, otherwise a copy at a new block.
     fn writable(&mut self, block: u64) -> Result<(u64, usize)> {
         let i = self.fetch(block)?;
-        if gen_of(&self.mem.cache[i]) == self.tx { self.mem.slots[i].dirty = true; return Ok((block, i)); }
+        let node_gen = gen_of(&self.mem.cache[i]);
+        self.track_dirty(i);
+        if node_gen == self.tx { self.mem.slots[i].dirty = true; return Ok((block, i)); }
+        let pinned_by_epoch = self.epoch_count > 0 && node_gen <= self.max_pinned_gen();
         self.pin(i);
         let copy = self.alloc_meta();
-        self.unpin(i);
-        let copy = copy?;
-        self.release(block);
+        if let Err(e) = copy { self.unpin(i); return Err(e); }
+        let copy = copy.unwrap();
+        if pinned_by_epoch {
+            if let Err(e) = self.retain_blocks(block, 1, node_gen) {
+                self.unpin(i);
+                return Err(e);
+            }
+            if self.mem.slots[i].dirty {
+                // Pre-fork dirty node is not yet on disk: keep slot `i` untouched and copy into a new slot.
+                let j = match self.victim() {
+                    Ok(j) => j,
+                    Err(e) => { self.unpin(i); return Err(e); }
+                };
+                self.unpin(i);
+                let (dst, src) = two_mut(self.mem.cache, j, i);
+                dst.copy_from_slice(src);
+                let tx = self.tx;
+                put_u64(dst, OFF_GEN, tx);
+                put_u64(dst, OFF_OWNER, copy);
+                let flags = if level(dst) > 0 { SLOT_FLAG_INTERNAL } else { 0 };
+                self.install_slot(j, Slot { block: copy, tx, prev: LRU_NONE, next: LRU_NONE, pins: 0, dirty: true, flags });
+                self.track_dirty(j);
+                return Ok((copy, j));
+            }
+            self.unpin(i);
+        } else {
+            self.unpin(i);
+            self.release(block);
+        }
         let tx = self.tx;
         let n = &mut self.mem.cache[i];
         put_u64(n, OFF_GEN, tx);
         put_u64(n, OFF_OWNER, copy);
-        self.mem.slots[i].block = copy;
+        self.rebind_slot(i, copy);
         self.mem.slots[i].dirty = true;
+        self.track_dirty(i);
         Ok((copy, i))
     }
-    fn drop_node(&mut self, block: u64, i: usize) {
-        let mine = gen_of(&self.mem.cache[i]) == self.tx;
-        self.mem.slots[i] = Slot::EMPTY;
-        if mine { set_bit(self.mem.used, block, false); self.touched(block); self.free += 1; } else { self.release(block); }
+    fn drop_node(&mut self, block: u64, i: usize) -> Result<()> {
+        let node_gen = gen_of(&self.mem.cache[i]);
+        let mine = node_gen == self.tx;
+        if mine {
+            self.clear_slot(i);
+            set_bit(self.mem.used, block, false);
+            self.touched(block);
+            self.free += 1;
+            return Ok(());
+        }
+        if self.epoch_count > 0 && node_gen <= self.max_pinned_gen() {
+            self.retain_blocks(block, 1, node_gen)?;
+            if !self.mem.slots[i].dirty {
+                self.clear_slot(i);
+            }
+            return Ok(());
+        }
+        self.clear_slot(i);
+        self.release(block);
+        Ok(())
     }
 
     // ---- tree ----
@@ -971,6 +1698,7 @@ impl<'a, D: Device> Fs<'a, D> {
             let i = self.find_slot(block).unwrap_or(i);
             let n = &mut self.mem.cache[i];
             n[OFF_LEVEL] = child_level + 1;
+            self.mem.slots[i].flags |= SLOT_FLAG_INTERNAL;
             insert_at(n, 0, Key { id: 0, kind: 0, off: 0 }, &new_root.to_le_bytes());
             insert_at(n, 1, sk, &right.to_le_bytes());
             self.root = block;
@@ -1046,7 +1774,7 @@ impl<'a, D: Device> Fs<'a, D> {
             let n = &self.mem.cache[i];
             if level(n) == 0 || count(n) != 1 { break; }
             let child = child_at(n, 0);
-            self.drop_node(new_root, i);
+            self.drop_node(new_root, i)?;
             new_root = child;
         }
         self.root = new_root;
@@ -1062,7 +1790,7 @@ impl<'a, D: Device> Fs<'a, D> {
             if at >= count(n) || key_at(n, at) != k { return Err(Error::NotFound); }
             remove_at(n, at);
             self.unpin(i);
-            if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i); return Ok((new_block, true)); }
+            if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i)?; return Ok((new_block, true)); }
             return Ok((new_block, false));
         }
         let at = child_index(&self.mem.cache[i], k);
@@ -1083,7 +1811,7 @@ impl<'a, D: Device> Fs<'a, D> {
             }
         } else { set_child(&mut self.mem.cache[i], at, new_child); }
         self.unpin(i);
-        if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i); return Ok((new_block, true)); }
+        if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i)?; return Ok((new_block, true)); }
         Ok((new_block, false))
     }
     /// The first record at or after `k`, with its value in `self.value`.
@@ -1135,6 +1863,11 @@ impl<'a, D: Device> Fs<'a, D> {
     /// present and `each(k, disk block, checksum)` says go on; at most `max`. One tree
     /// descent per leaf instead of one per 4 KiB block. Returns how many it gave.
     fn walk_blocks(&mut self, id: u64, index: u64, max: usize, scratch: &mut [u8], mut each: impl FnMut(usize, u64, u64) -> bool) -> Result<usize> {
+        // Direct device readers (`read_run`, `block_map*`, `share_unchanged`) read blocks
+        // from `self.dev`, so flush any buffered uncommitted data blocks first.
+        if self.dirty_data > 0 {
+            self.flush_dirty_data()?;
+        }
         // A dirty node can be written on eviction while walking. Only retain a
         // disk snapshot while this transaction's tree is fully committed.
         let mut window = LeafWindow::new(if self.changed { &mut [] } else { scratch });
@@ -1351,6 +2084,36 @@ impl<'a, D: Device> Fs<'a, D> {
         self.insert(Key { id, kind: K_INODE, off: 0 }, &encode_inode(Kind::File, new_size, now))?;
         Ok(done)
     }
+    /// Maximum buffered dirty file-data blocks kept in cache before flushing in a
+    /// coalesced `write_run` burst. Leaves >= 75% of slots exclusively for B+tree metadata.
+    #[inline]
+    fn dirty_data_cap(&self) -> usize {
+        let n = self.mem.slots.len();
+        if n < 8 { 0 } else { n / 4 }
+    }
+
+    /// Allocates a cache slot for an uncommitted dirty file-data block `block`, flushing
+    /// existing buffered data blocks as coalesced `write_run` bursts once the cap is hit.
+    fn alloc_data_slot(&mut self, block: u64) -> Result<Option<usize>> {
+        let cap = self.dirty_data_cap();
+        if cap == 0 { return Ok(None); }
+        if self.dirty_data >= cap {
+            self.flush_dirty_data()?;
+        }
+        let slot = self.victim()?;
+        let tx = self.tx;
+        self.install_slot(slot, Slot { block, tx, prev: LRU_NONE, next: LRU_NONE, pins: 0, dirty: true, flags: SLOT_FLAG_DATA });
+        self.dirty_data += 1;
+        self.track_dirty(slot);
+        Ok(Some(slot))
+    }
+
+    fn buffer_data_from_scratch(&mut self, block: u64) -> Result<bool> {
+        let Some(slot) = self.alloc_data_slot(block)? else { return Ok(false) };
+        self.mem.cache[slot].copy_from_slice(&self.mem.scratch[..]);
+        Ok(true)
+    }
+
     /// Writes the next block, or the next run of whole blocks, of `data` at file offset `at`.
     fn write_step(&mut self, id: u64, at: u64, data: &[u8]) -> Result<usize> {
         let index = at / BLOCK as u64;
@@ -1364,44 +2127,79 @@ impl<'a, D: Device> Fs<'a, D> {
             let mut n = 1;
             while n < want && self.take(first + n as u64) { n += 1; }
             self.dev.write_run(first, &data[..n * BLOCK]).map_err(|_| Error::Io)?;
+            let mut sums = [0u64; EXT_MAX];
             if self.v2 {
-                let mut sums = [0u64; EXT_MAX];
                 for (c, chunk) in data[..n * BLOCK].chunks(EXT_MAX * BLOCK).enumerate() {
                     let m = chunk.len() / BLOCK;
-                    for j in 0..m { sums[j] = checksum(&chunk[j * BLOCK..(j + 1) * BLOCK]); }
+                    checksum_blocks(chunk, &mut sums[..m]);
                     let at = (c * EXT_MAX) as u64;
                     self.map_run(id, index + at, first + at, &sums[..m])?;
                 }
                 return Ok(n * BLOCK);
             }
-            for j in 0..n {
-                let sum = checksum(&data[j * BLOCK..(j + 1) * BLOCK]);
-                self.map_block(id, index + j as u64, first + j as u64, sum)?;
+            for (c, chunk) in data[..n * BLOCK].chunks(EXT_MAX * BLOCK).enumerate() {
+                let m = chunk.len() / BLOCK;
+                checksum_blocks(chunk, &mut sums[..m]);
+                let base = (c * EXT_MAX) as u64;
+                for j in 0..m {
+                    self.map_block(id, index + base + j as u64, first + base + j as u64, sums[j])?;
+                }
             }
             return Ok(n * BLOCK);
         }
         let take = (BLOCK - inside).min(data.len());
-        if take == BLOCK {
-            self.mem.scratch.copy_from_slice(&data[..BLOCK]);
-        } else if !self.read_block(id, index)? {
-            self.mem.scratch.fill(0);
-        }
-        self.mem.scratch[inside..inside + take].copy_from_slice(&data[..take]);
-        let sum = checksum(&self.mem.scratch[..]);
         // A partial block this transaction already wrote somewhere new is no part of the
-        // last commit: write it again where it is. Copying it on every small append left
-        // a file written in network-sized pieces with one block kept per 2-4 on disk.
+        // last commit: update it in place in cache (zero device read/write) or on disk.
         if self.fresh_tail == Some((id, index, self.tx)) {
             if let Some((block, _)) = self.block_at(id, index)? {
                 if self.fresh_block == block {
-                    self.dev.write(block, self.mem.scratch).map_err(|_| Error::Io)?;
+                    if self.dirty_data > 0 {
+                        if let Some(slot) = self.find_data_slot(block) {
+                            self.mem.cache[slot][inside..inside + take].copy_from_slice(&data[..take]);
+                            let sum = checksum(&self.mem.cache[slot]);
+                            self.touch(slot);
+                            self.set_sum(id, index, sum)?;
+                            return Ok(take);
+                        }
+                    }
+                    if take == BLOCK {
+                        self.mem.scratch.copy_from_slice(&data[..BLOCK]);
+                    } else if !self.read_block(id, index)? {
+                        self.mem.scratch.fill(0);
+                    }
+                    self.mem.scratch[inside..inside + take].copy_from_slice(&data[..take]);
+                    let sum = checksum(&self.mem.scratch[..]);
+                    if !self.buffer_data_from_scratch(block)? {
+                        self.dev.write(block, self.mem.scratch).map_err(|_| Error::Io)?;
+                    }
                     self.set_sum(id, index, sum)?;
                     return Ok(take);
                 }
             }
         }
-        let block = self.alloc_data(hint)?;
-        self.dev.write(block, self.mem.scratch).map_err(|_| Error::Io)?;
+        let block;
+        let sum;
+        if take == BLOCK {
+            block = self.alloc_data(hint)?;
+            if let Some(slot) = self.alloc_data_slot(block)? {
+                self.mem.cache[slot].copy_from_slice(&data[..BLOCK]);
+                sum = checksum(&self.mem.cache[slot]);
+            } else {
+                self.mem.scratch.copy_from_slice(&data[..BLOCK]);
+                sum = checksum(&self.mem.scratch[..]);
+                self.dev.write(block, self.mem.scratch).map_err(|_| Error::Io)?;
+            }
+        } else {
+            if !self.read_block(id, index)? {
+                self.mem.scratch.fill(0);
+            }
+            self.mem.scratch[inside..inside + take].copy_from_slice(&data[..take]);
+            sum = checksum(&self.mem.scratch[..]);
+            block = self.alloc_data(hint)?;
+            if !self.buffer_data_from_scratch(block)? {
+                self.dev.write(block, self.mem.scratch).map_err(|_| Error::Io)?;
+            }
+        }
         self.map_one(id, index, block, sum)?;
         if inside + take < BLOCK { (self.fresh_tail, self.fresh_block) = (Some((id, index, self.tx)), block); }
         Ok(take)
@@ -1413,7 +2211,7 @@ impl<'a, D: Device> Fs<'a, D> {
     /// Format 1: one record per block.
     fn map_block(&mut self, id: u64, index: u64, block: u64, sum: u64) -> Result<()> {
         let k = Key { id, kind: K_BLOCK, off: index };
-        if self.get(k)? { let old = get_u64(&self.value, 0); self.release(old); }
+        if self.get(k)? { let old = get_u64(&self.value, 0); self.release_data(old, 1)?; }
         let mut v = [0u8; 16];
         put_u64(&mut v, 0, block);
         put_u64(&mut v, 8, sum);
@@ -1422,6 +2220,13 @@ impl<'a, D: Device> Fs<'a, D> {
     /// Reads a file block into scratch. False if it is a hole.
     fn read_block(&mut self, id: u64, index: u64) -> Result<bool> {
         let Some((block, sum)) = self.block_at(id, index)? else { return Ok(false) };
+        if self.dirty_data > 0 {
+            if let Some(slot) = self.find_data_slot(block) {
+                self.mem.scratch.copy_from_slice(&self.mem.cache[slot]);
+                if checksum(&self.mem.scratch[..]) != sum { return Err(Error::Corrupt); }
+                return Ok(true);
+            }
+        }
         self.dev.read_data(block, self.mem.scratch).map_err(|_| Error::Io)?;
         if checksum(&self.mem.scratch[..]) != sum { return Err(Error::Corrupt); }
         Ok(true)
@@ -1450,31 +2255,119 @@ impl<'a, D: Device> Fs<'a, D> {
         })
     }
     pub fn read(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize> {
+        self.guarded(|f| f.read_inner(id, offset, out))
+    }
+    fn read_inner(&mut self, id: u64, offset: u64, out: &mut [u8]) -> Result<usize> {
+        let (kind, size, _) = self.inode(id)?;
+        if kind != Kind::File { return Err(Error::IsDir); }
+        if offset >= size { return Ok(0); }
+        let want = (out.len() as u64).min(size - offset) as usize;
+        let (mut done, mut at) = (0usize, offset);
+        while done < want {
+            let inside = (at % BLOCK as u64) as usize;
+            if inside == 0 {
+                let n = self.read_run(id, at / BLOCK as u64, &mut out[done..want])?;
+                if n > 0 { done += n * BLOCK; at += (n * BLOCK) as u64; continue; }
+            }
+            let take = (BLOCK - inside).min(want - done);
+            let index = at / BLOCK as u64;
+            // A block read alone still keeps a sequential reader sequential.
+            if self.sequential == (id, index) { self.sequential = (id, index + 1); }
+            if self.read_block(id, index)? {
+                out[done..done + take].copy_from_slice(&self.mem.scratch[inside..inside + take]);
+            } else {
+                out[done..done + take].fill(0);
+            }
+            done += take;
+            at += take as u64;
+        }
+        Ok(done)
+    }
+    /// Vectored multi-span batch write in one guarded transaction and single `K_INODE` update.
+    pub fn write_vectored(&mut self, id: u64, spans: &[IoSpan<'_>], now: u64) -> Result<usize> {
+        self.guarded(|f| {
+            let (kind, mut size, _) = f.inode(id)?;
+            if kind != Kind::File { return Err(Error::IsDir); }
+            let mut total_written = 0usize;
+            for span in spans {
+                span.offset.checked_add(span.data.len() as u64).ok_or(Error::TooBig)?;
+                if span.data.is_empty() { continue; }
+                let (mut done, mut at) = (0usize, span.offset);
+                while done < span.data.len() {
+                    if f.free <= RESERVED { break; }
+                    match f.write_step(id, at, &span.data[done..]) {
+                        Ok(n) => { done += n; at += n as u64; }
+                        Err(e) if done > 0 && !matches!(e, Error::Io | Error::Corrupt | Error::Poisoned) => { f.suspect = true; break }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if done == 0 && !span.data.is_empty() { return Err(Error::NoSpace); }
+                size = size.max(span.offset + done as u64);
+                total_written += done;
+            }
+            if total_written > 0 {
+                f.insert(Key { id, kind: K_INODE, off: 0 }, &encode_inode(Kind::File, size, now))?;
+            }
+            Ok(total_written)
+        })
+    }
+    /// Vectored multi-span batch read in one guarded transaction, verifying every block checksum.
+    pub fn read_vectored(&mut self, id: u64, spans: &mut [IoMutSpan<'_>]) -> Result<usize> {
         self.guarded(|f| {
             let (kind, size, _) = f.inode(id)?;
             if kind != Kind::File { return Err(Error::IsDir); }
-            if offset >= size { return Ok(0); }
-            let want = (out.len() as u64).min(size - offset) as usize;
-            let (mut done, mut at) = (0usize, offset);
-            while done < want {
-                let inside = (at % BLOCK as u64) as usize;
-                if inside == 0 {
-                    let n = f.read_run(id, at / BLOCK as u64, &mut out[done..want])?;
-                    if n > 0 { done += n * BLOCK; at += (n * BLOCK) as u64; continue; }
+            let mut total_read = 0usize;
+            for span in spans.iter_mut() {
+                if span.offset >= size || span.data.is_empty() { continue; }
+                let want = (span.data.len() as u64).min(size - span.offset) as usize;
+                let (mut done, mut at) = (0usize, span.offset);
+                while done < want {
+                    let inside = (at % BLOCK as u64) as usize;
+                    if inside == 0 {
+                        let n = f.read_run(id, at / BLOCK as u64, &mut span.data[done..want])?;
+                        if n > 0 { done += n * BLOCK; at += (n * BLOCK) as u64; continue; }
+                    }
+                    let take = (BLOCK - inside).min(want - done);
+                    let index = at / BLOCK as u64;
+                    if f.sequential == (id, index) { f.sequential = (id, index + 1); }
+                    if f.read_block(id, index)? {
+                        span.data[done..done + take].copy_from_slice(&f.mem.scratch[inside..inside + take]);
+                    } else {
+                        span.data[done..done + take].fill(0);
+                    }
+                    done += take;
+                    at += take as u64;
                 }
-                let take = (BLOCK - inside).min(want - done);
-                let index = at / BLOCK as u64;
-                // A block read alone still keeps a sequential reader sequential.
-                if f.sequential == (id, index) { f.sequential = (id, index + 1); }
-                if f.read_block(id, index)? {
-                    out[done..done + take].copy_from_slice(&f.mem.scratch[inside..inside + take]);
-                } else {
-                    out[done..done + take].fill(0);
-                }
-                done += take;
-                at += take as u64;
+                total_read += done;
             }
-            Ok(done)
+            Ok(total_read)
+        })
+    }
+    /// Batched whole-file copy between two files on the same filesystem using `scratch`
+    /// (rounded down to whole 4 KiB blocks; minimum 1 block) with single final inode update.
+    pub fn copy_file_batched(&mut self, src_id: u64, dst_id: u64, scratch: &mut [u8], now: u64) -> Result<u64> {
+        let chunk = (scratch.len() / BLOCK) * BLOCK;
+        if chunk == 0 { return Err(Error::Io); }
+        self.guarded(|f| {
+            let (skind, ssize, _) = f.inode(src_id)?;
+            let (dkind, dsize, _) = f.inode(dst_id)?;
+            if skind != Kind::File || dkind != Kind::File { return Err(Error::IsDir); }
+            let mut at = 0u64;
+            while at < ssize {
+                let want = ((ssize - at) as usize).min(chunk);
+                let got = f.read_inner(src_id, at, &mut scratch[..want])?;
+                if got == 0 { break; }
+                let mut wdone = 0usize;
+                while wdone < got {
+                    if f.free <= RESERVED { return Err(Error::NoSpace); }
+                    let n = f.write_step(dst_id, at + wdone as u64, &scratch[wdone..got])?;
+                    wdone += n;
+                }
+                at += got as u64;
+            }
+            let new_size = dsize.max(at);
+            f.insert(Key { id: dst_id, kind: K_INODE, off: 0 }, &encode_inode(Kind::File, new_size, now))?;
+            Ok(at)
         })
     }
     /// Whole file blocks from `index` that sit side by side on disk, read with one device
@@ -1519,9 +2412,7 @@ impl<'a, D: Device> Fs<'a, D> {
             self.sequential = (id, index + n as u64);
             let run = &mut out[..n * BLOCK];
             self.dev.read_data_gather(first, &at[..n], run).map_err(|_| Error::Io)?;
-            for j in 0..n {
-                if checksum(&run[j * BLOCK..(j + 1) * BLOCK]) != sums[j] { return Err(Error::Corrupt); }
-            }
+            if !verify_blocks(run, &sums[..n]) { return Err(Error::Corrupt); }
             return Ok(n);
         }
         // A sequential reader gets the file's next blocks in the same command, as many as
@@ -1544,9 +2435,7 @@ impl<'a, D: Device> Fs<'a, D> {
         let run = &mut out[..n * BLOCK];
         if ahead > 0 { self.dev.read_data_ahead(first, run, ahead) } else { self.dev.read_data_run(first, run) }
             .map_err(|_| Error::Io)?;
-        for j in 0..n {
-            if checksum(&run[j * BLOCK..(j + 1) * BLOCK]) != sums[j] { return Err(Error::Corrupt); }
-        }
+        if !verify_blocks(run, &sums[..n]) { return Err(Error::Corrupt); }
         Ok(n)
     }
     pub fn truncate(&mut self, id: u64, size: u64, now: u64) -> Result<()> {
@@ -1739,12 +2628,300 @@ impl<'a, D: Device> Fs<'a, D> {
         if result.is_err() { self.poisoned = true; }
         result
     }
+    /// Stamps `OFF_SUM` on every non-data (B+tree node) slot in a scattered run,
+    /// using 4-way interleaved `node_sum_4` for every group of four tree nodes.
+    fn seal_dirty_nodes(&mut self, run: &[(u64, u32)]) {
+        let mut tree_slots = [0usize; COMMIT_RUN_MAX];
+        let mut n_tree = 0usize;
+        for &(_, s_u32) in run {
+            let s = s_u32 as usize;
+            if !self.mem.slots[s].is_data() {
+                tree_slots[n_tree] = s;
+                n_tree += 1;
+            }
+        }
+        let mut k = 0usize;
+        while k + 4 <= n_tree {
+            let (s0, s1, s2, s3) = (tree_slots[k], tree_slots[k + 1], tree_slots[k + 2], tree_slots[k + 3]);
+            let sums = node_sum_4([
+                &self.mem.cache[s0],
+                &self.mem.cache[s1],
+                &self.mem.cache[s2],
+                &self.mem.cache[s3],
+            ]);
+            put_u64(&mut self.mem.cache[s0], OFF_SUM, sums[0]);
+            put_u64(&mut self.mem.cache[s1], OFF_SUM, sums[1]);
+            put_u64(&mut self.mem.cache[s2], OFF_SUM, sums[2]);
+            put_u64(&mut self.mem.cache[s3], OFF_SUM, sums[3]);
+            k += 4;
+        }
+        while k + 2 <= n_tree {
+            let (s0, s1) = (tree_slots[k], tree_slots[k + 1]);
+            let sums = node_sum_2(&self.mem.cache[s0], &self.mem.cache[s1]);
+            put_u64(&mut self.mem.cache[s0], OFF_SUM, sums[0]);
+            put_u64(&mut self.mem.cache[s1], OFF_SUM, sums[1]);
+            k += 2;
+        }
+        while k < n_tree {
+            let s = tree_slots[k];
+            let sum = node_sum(&self.mem.cache[s]);
+            put_u64(&mut self.mem.cache[s], OFF_SUM, sum);
+            k += 1;
+        }
+    }
+
+    /// Flushes all buffered dirty file-data blocks (coalesced into contiguous `write_run`
+    /// bursts) and clears their cache slots so clean data never pollutes the tree cache.
+    fn flush_dirty_data(&mut self) -> Result<()> {
+        if self.dirty_data == 0 { return Ok(()); }
+        let dev_run_max = self.dev.run_blocks().min(COMMIT_RUN_MAX);
+        if dev_run_max < 2 {
+            if !self.dirty_overflow {
+                let len = self.dirty_len;
+                for k in 0..len {
+                    let i = self.dirty_slots[k] as usize;
+                    if self.mem.slots[i].dirty && self.mem.slots[i].is_data() {
+                        self.write_slot(i)?;
+                        self.clear_slot(i);
+                    }
+                }
+            } else {
+                for i in 0..self.mem.slots.len() {
+                    if self.mem.slots[i].dirty && self.mem.slots[i].is_data() {
+                        self.write_slot(i)?;
+                        self.clear_slot(i);
+                    }
+                }
+            }
+            self.compact_dirty_slots();
+            return Ok(());
+        }
+        let mut dirty = [(0u64, 0u32); COMMIT_COLLECT_MAX];
+        while self.dirty_data > 0 {
+            let mut n = 0usize;
+            if !self.dirty_overflow {
+                let len = self.dirty_len;
+                for k in 0..len {
+                    let i = self.dirty_slots[k] as usize;
+                    let s = self.mem.slots[i];
+                    if s.dirty && s.is_data() {
+                        dirty[n] = (s.block, i as u32);
+                        n += 1;
+                    }
+                }
+            } else {
+                for (i, s) in self.mem.slots.iter().enumerate() {
+                    if s.dirty && s.is_data() {
+                        dirty[n] = (s.block, i as u32);
+                        n += 1;
+                        if n == COMMIT_COLLECT_MAX { break; }
+                    }
+                }
+            }
+            if n == 0 { break; }
+            n = sort_and_dedup_dirty(&mut dirty[..n]);
+            self.flush_collected_dirty(&dirty[..n], dev_run_max)?;
+        }
+        self.compact_dirty_slots();
+        Ok(())
+    }
+
+    fn compact_dirty_slots(&mut self) {
+        if self.dirty_overflow { return; }
+        let mut keep = 0usize;
+        for k in 0..self.dirty_len {
+            let idx = self.dirty_slots[k] as usize;
+            if self.mem.slots[idx].dirty {
+                self.dirty_slots[keep] = idx as u16;
+                keep += 1;
+            } else {
+                self.mem.slots[idx].flags &= !SLOT_FLAG_LISTED;
+            }
+        }
+        self.dirty_len = keep;
+    }
+
+    fn flush_collected_dirty(&mut self, dirty: &[(u64, u32)], dev_run_max: usize) -> Result<()> {
+        let n = dirty.len();
+        let mut idx = 0usize;
+        while idx < n {
+            let mut end = idx + 1;
+            while end < n && dirty[end].0 == dirty[end - 1].0 + 1 {
+                end += 1;
+            }
+            let mut cur = idx;
+            while cur < end {
+                let max_chunk = (end - cur).min(dev_run_max);
+                if max_chunk == 1 {
+                    let slot = dirty[cur].1 as usize;
+                    let was_data = self.mem.slots[slot].is_data();
+                    self.write_slot(slot)?;
+                    if was_data { self.clear_slot(slot); }
+                    cur += 1;
+                    continue;
+                }
+                let chunk_len = self.write_dirty_run(dirty[cur].0, &dirty[cur..cur + max_chunk])?;
+                for &(_, slot_u32) in &dirty[cur..cur + chunk_len] {
+                    let slot = slot_u32 as usize;
+                    let was_data = self.mem.slots[slot].is_data();
+                    self.mark_slot_clean(slot);
+                    if was_data { self.clear_slot(slot); }
+                }
+                cur += chunk_len;
+            }
+            idx = end;
+        }
+        Ok(())
+    }
+
+    /// Flushes all dirty cache slots by sorting by disk block number and coalescing
+    /// contiguous runs (up to `COMMIT_RUN_MAX` / `dev.run_blocks()`) into `write_run`
+    /// commands. Falls back to `write_slot` for single isolated blocks or devices with
+    /// `run_blocks() < 2`. Slots are marked clean only after their write succeeds.
+    fn flush_dirty_slots(&mut self) -> Result<()> {
+        if self.dirty_len == 0 && !self.dirty_overflow {
+            return Ok(());
+        }
+        let dev_run_max = self.dev.run_blocks().min(COMMIT_RUN_MAX);
+        if dev_run_max < 2 {
+            if !self.dirty_overflow {
+                let len = self.dirty_len;
+                for k in 0..len {
+                    let i = self.dirty_slots[k] as usize;
+                    if self.mem.slots[i].dirty {
+                        let was_data = self.mem.slots[i].is_data();
+                        self.write_slot(i)?;
+                        if was_data { self.clear_slot(i); }
+                    }
+                    self.mem.slots[i].flags &= !SLOT_FLAG_LISTED;
+                }
+                self.dirty_len = 0;
+                return Ok(());
+            }
+            for i in 0..self.mem.slots.len() {
+                if self.mem.slots[i].dirty {
+                    let was_data = self.mem.slots[i].is_data();
+                    self.write_slot(i)?;
+                    if was_data { self.clear_slot(i); }
+                }
+                self.mem.slots[i].flags &= !SLOT_FLAG_LISTED;
+            }
+            self.dirty_len = 0;
+            self.dirty_overflow = false;
+            return Ok(());
+        }
+        let mut dirty = [(0u64, 0u32); COMMIT_COLLECT_MAX];
+        loop {
+            let mut n = 0usize;
+            if !self.dirty_overflow {
+                let len = self.dirty_len;
+                for k in 0..len {
+                    let i = self.dirty_slots[k] as usize;
+                    if self.mem.slots[i].dirty {
+                        dirty[n] = (self.mem.slots[i].block, i as u32);
+                        n += 1;
+                    } else {
+                        self.mem.slots[i].flags &= !SLOT_FLAG_LISTED;
+                    }
+                }
+                if n == 0 {
+                    self.dirty_len = 0;
+                    return Ok(());
+                }
+            } else {
+                for (i, s) in self.mem.slots.iter().enumerate() {
+                    if s.dirty {
+                        dirty[n] = (s.block, i as u32);
+                        n += 1;
+                        if n == COMMIT_COLLECT_MAX { break; }
+                    }
+                }
+                if n == 0 {
+                    for s in self.mem.slots.iter_mut() { s.flags &= !SLOT_FLAG_LISTED; }
+                    self.dirty_len = 0;
+                    self.dirty_overflow = false;
+                    return Ok(());
+                }
+            }
+            n = sort_and_dedup_dirty(&mut dirty[..n]);
+            self.flush_collected_dirty(&dirty[..n], dev_run_max)?;
+            if !self.dirty_overflow {
+                for &(_, slot_u32) in &dirty[..n] {
+                    self.mem.slots[slot_u32 as usize].flags &= !SLOT_FLAG_LISTED;
+                }
+                self.dirty_len = 0;
+                return Ok(());
+            }
+            if n < COMMIT_COLLECT_MAX {
+                for s in self.mem.slots.iter_mut() { s.flags &= !SLOT_FLAG_LISTED; }
+                self.dirty_len = 0;
+                self.dirty_overflow = false;
+                return Ok(());
+            }
+        }
+    }
+
+    /// Writes a contiguous run (`run.len() >= 2`) of dirty blocks starting at
+    /// `first` via a single `dev.write_run`, returning how many blocks were written.
+    fn write_dirty_run(&mut self, first: u64, run: &[(u64, u32)]) -> Result<usize> {
+        let s0 = run[0].1 as usize;
+        if run.iter().enumerate().all(|(k, &(_, s))| s as usize == s0 + k) {
+            self.seal_dirty_nodes(run);
+            self.dev.write_run(first, self.mem.cache[s0..s0 + run.len()].as_flattened()).map_err(|_| Error::Io)?;
+            return Ok(run.len());
+        }
+        // Small runs (<= 4 blocks = 16 KiB): stage on stack with zero cache scan and zero eviction.
+        if run.len() <= COMMIT_STACK_STAGE {
+            let take = run.len();
+            self.seal_dirty_nodes(&run[..take]);
+            let mut buf = [[0u8; BLOCK]; COMMIT_STACK_STAGE];
+            for k in 0..take {
+                buf[k].copy_from_slice(&self.mem.cache[run[k].1 as usize]);
+            }
+            self.dev.write_run(first, buf[..take].as_flattened()).map_err(|_| Error::Io)?;
+            return Ok(take);
+        }
+        // Prefer empty cache slots for staging (zero warm-slot eviction); fall back to
+        // clean leaf slots starting near `lru_tail` (protecting warm internal/root nodes),
+        // then any clean unpinned cache slots.
+        let tail_hint = if self.lru_tail != LRU_NONE { self.lru_tail as usize } else { 0 };
+        let (eb, ee) = self.staging_range_at_least(run.len(), self.next_fresh, |_, s| s.block == u64::MAX);
+        let (mut stage_base, mut stage_len) = (eb, ee - eb);
+        if stage_len < run.len() {
+            let (lb, le) = self.staging_range_at_least(run.len(), tail_hint, |_, s| !s.is_internal());
+            if le - lb > stage_len { (stage_base, stage_len) = (lb, le - lb); }
+        }
+        if stage_len < run.len() {
+            let (cb, ce) = self.staging_range_at_least(run.len(), tail_hint, |_, _| true);
+            if ce - cb > stage_len { (stage_base, stage_len) = (cb, ce - cb); }
+        }
+        if stage_len >= 2 {
+            let take = run.len().min(stage_len);
+            self.seal_dirty_nodes(&run[..take]);
+            for k in 0..take {
+                let src = run[k].1 as usize;
+                self.clear_slot(stage_base + k);
+                let (dst_blk, src_blk) = two_mut(self.mem.cache, stage_base + k, src);
+                dst_blk.copy_from_slice(src_blk);
+            }
+            self.dev.write_run(first, self.mem.cache[stage_base..stage_base + take].as_flattened()).map_err(|_| Error::Io)?;
+            return Ok(take);
+        }
+        // Every cache slot is simultaneously dirty: use a small stack buffer (16 KiB).
+        let take = run.len().min(COMMIT_STACK_STAGE);
+        self.seal_dirty_nodes(&run[..take]);
+        let mut buf = [[0u8; BLOCK]; COMMIT_STACK_STAGE];
+        for k in 0..take {
+            buf[k].copy_from_slice(&self.mem.cache[run[k].1 as usize]);
+        }
+        self.dev.write_run(first, buf[..take].as_flattened()).map_err(|_| Error::Io)?;
+        Ok(take)
+    }
+
     fn commit_inner(&mut self) -> Result<()> {
         // The map goes into the same tree, so it is exactly as whole as the commit.
         if self.v2 { self.save_map()?; }
-        for i in 0..self.mem.slots.len() {
-            if self.mem.slots[i].dirty { self.write_slot(i)?; }
-        }
+        self.flush_dirty_slots()?;
         self.dev.flush().map_err(|_| Error::Io)?;
         let generation = self.generation + 1;
         let b = &mut *self.mem.scratch;
@@ -1756,15 +2933,19 @@ impl<'a, D: Device> Fs<'a, D> {
         put_u64(b, 32, self.next_id);
         put_u64(b, 40, self.total);
         if self.v2 {
-            let flags = if self.suspect { 0 } else { FLAG_MAP } | if self.misplaced > 0 { FLAG_HEAL } else { 0 };
+            let flags = if self.suspect || self.retain_len > 0 { 0 } else { FLAG_MAP } | if self.misplaced > 0 { FLAG_HEAL } else { 0 };
             put_u64(b, SB_FLAGS, flags);
         }
         let sum = checksum(&b[..56]);
         put_u64(b, 56, sum);
-        self.dev.write(generation % SB_SLOTS, self.mem.scratch).map_err(|_| Error::Io)?;
-        self.dev.flush().map_err(|_| Error::Io)?;
+        if self.dev.supports_fua() {
+            self.dev.write_fua(generation % SB_SLOTS, self.mem.scratch).map_err(|_| Error::Io)?;
+        } else {
+            self.dev.write(generation % SB_SLOTS, self.mem.scratch).map_err(|_| Error::Io)?;
+            self.dev.flush().map_err(|_| Error::Io)?;
+        }
         self.generation = generation;
-        self.tx = generation + 1;
+        self.tx = self.tx.max(generation) + 1;
         self.changed = false;
         // Only now can what the old commit used be reused.
         let (lo, hi) = core::mem::replace(&mut self.pending_span, (usize::MAX, 0));
@@ -1777,6 +2958,260 @@ impl<'a, D: Device> Fs<'a, D> {
         }
         self.free += self.pending_count;
         self.pending_count = 0;
+        Ok(())
+    }
+
+    // ---- O(1) ephemeral root-pointer CoW WorldEpoch snapshots ----
+    fn clear_epochs(&mut self) {
+        self.epoch_count = 0;
+        self.epoch_seq = 0;
+        self.min_pinned_gen = u64::MAX;
+        self.alloc_len = 0;
+        self.retain_len = 0;
+    }
+    fn max_pinned_gen(&self) -> u64 {
+        if self.epoch_count == 0 { 0 } else { self.epochs[self.epoch_count - 1].generation }
+    }
+    fn cur_epoch_seq(&self) -> u32 {
+        if self.epoch_count == 0 { 0 } else { self.epochs[self.epoch_count - 1].seq }
+    }
+    fn recompute_min_pinned(&mut self) {
+        self.min_pinned_gen = if self.epoch_count == 0 { u64::MAX } else { self.epochs[0].generation };
+    }
+    fn record_epoch_alloc(&mut self, block: u64) -> Result<()> {
+        let tag = self.cur_epoch_seq();
+        for r in self.alloc_log[..self.alloc_len].iter_mut().rev() {
+            if r.tag == tag && r.len < u32::MAX {
+                if r.start + r.len as u64 == block {
+                    r.len += 1;
+                    return Ok(());
+                }
+                if block + 1 == r.start {
+                    r.start = block;
+                    r.len += 1;
+                    return Ok(());
+                }
+            }
+        }
+        if self.alloc_len >= EPOCH_ALLOC_CAP { return Err(Error::NoSpace); }
+        self.alloc_log[self.alloc_len] = AllocRun { start: block, len: 1, tag };
+        self.alloc_len += 1;
+        Ok(())
+    }
+    pub(crate) fn retain_blocks(&mut self, mut start: u64, mut len: u64, born_gen: u64) -> Result<()> {
+        let freed_seq = self.cur_epoch_seq();
+        while len > 0 {
+            let chunk = len.min(u32::MAX as u64) as u32;
+            let mut merged = false;
+            for r in self.retain_log[..self.retain_len].iter_mut().rev() {
+                if r.freed_seq == freed_seq && r.born_gen == born_gen {
+                    if let Some(new_len) = r.len.checked_add(chunk) {
+                        if r.start + r.len as u64 == start {
+                            r.len = new_len;
+                            merged = true;
+                            break;
+                        }
+                        if start + chunk as u64 == r.start {
+                            r.start = start;
+                            r.len = new_len;
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !merged {
+                if self.retain_len >= EPOCH_RETAIN_CAP { return Err(Error::NoSpace); }
+                self.retain_log[self.retain_len] = RetainRun { start, len: chunk, freed_seq, born_gen };
+                self.retain_len += 1;
+            }
+            start += chunk as u64;
+            len -= chunk as u64;
+        }
+        Ok(())
+    }
+
+    /// Number of currently active ephemeral `WorldEpoch` snapshots.
+    pub fn active_epochs(&self) -> usize { self.epoch_count }
+
+    /// Captures an O(1) ephemeral in-RAM CoW snapshot of the current tree root with zero
+    /// disk writes. Subsequent mutations CoW-copy any tree node with `OFF_GEN < self.tx`
+    /// and retain pre-fork blocks until the epoch is either rolled back or dropped.
+    ///
+    /// Rejects `name == 0` (`Error::Name`), duplicate active names (`Error::Exists`), or a
+    /// full table (`MAX_EPOCHS`, `Error::NoSpace`).
+    pub fn fork_epoch(&mut self, name: u64) -> Result<EpochHandle> {
+        self.check()?;
+        if name == 0 { return Err(Error::Name); }
+        if self.epoch_count >= MAX_EPOCHS { return Err(Error::NoSpace); }
+        for e in &self.epochs[..self.epoch_count] {
+            if e.name == name { return Err(Error::Exists); }
+        }
+        let gen = self.tx;
+        self.tx = self.tx.checked_add(1).ok_or(Error::TooBig)?;
+        self.epoch_seq = self.epoch_seq.checked_add(1).ok_or(Error::TooBig)?;
+        let entry = EpochEntry {
+            name,
+            root: self.root,
+            generation: gen,
+            committed_gen: self.generation,
+            next_id: self.next_id,
+            seq: self.epoch_seq,
+            changed: self.changed,
+            shared: self.shared,
+            map_full: self.map_full,
+            suspect: self.suspect,
+        };
+        self.epochs[self.epoch_count] = entry;
+        self.epoch_count += 1;
+        self.recompute_min_pinned();
+        self.fresh_tail = None;
+        self.fresh_block = u64::MAX;
+        Ok(EpochHandle { name, root: entry.root, generation: entry.generation })
+    }
+
+    /// Rolls the live filesystem state back to the named `WorldEpoch` snapshot in RAM.
+    ///
+    /// Nested epochs stacked on top of `name` are unwound deterministically along with
+    /// `name`: newly allocated post-fork blocks are freed, cache slots with
+    /// `OFF_GEN > epoch.generation` are invalidated, deferred frees since the fork are
+    /// discarded, and `(root, next_id)` are restored.
+    pub fn rollback_epoch(&mut self, name: u64) -> Result<()> {
+        self.check()?;
+        if name == 0 { return Err(Error::Name); }
+        let Some(idx) = self.epochs[..self.epoch_count].iter().position(|e| e.name == name) else {
+            return Err(Error::NotFound);
+        };
+        let target = self.epochs[idx];
+        let next_tx = self.tx.max(target.generation).checked_add(1).ok_or(Error::TooBig)?;
+        // Unwind `target` and any newer nested epochs stacked on top of it.
+        self.epoch_count = idx;
+        if self.epoch_count == 0 { self.epoch_seq = 0; }
+        self.recompute_min_pinned();
+
+        // Discard deferred releases that happened after `target` was forked (they are live again).
+        let mut r_keep = 0usize;
+        for i in 0..self.retain_len {
+            if self.retain_log[i].freed_seq < target.seq {
+                self.retain_log[r_keep] = self.retain_log[i];
+                r_keep += 1;
+            }
+        }
+        self.retain_len = r_keep;
+
+        // Free blocks allocated after `target` was forked.
+        let committed_since = self.generation != target.committed_gen;
+        let mut a_keep = 0usize;
+        for i in 0..self.alloc_len {
+            let run = self.alloc_log[i];
+            if run.tag < target.seq {
+                self.alloc_log[a_keep] = run;
+                a_keep += 1;
+                continue;
+            }
+            for k in 0..run.len as u64 {
+                let b = run.start + k;
+                if !bit(self.mem.used, b) { continue; }
+                if committed_since {
+                    self.release(b);
+                } else {
+                    if bit(self.mem.pending, b) {
+                        set_bit(self.mem.pending, b, false);
+                        self.pending_count -= 1;
+                    }
+                    set_bit(self.mem.used, b, false);
+                    self.touched(b);
+                    self.free += 1;
+                }
+            }
+        }
+        self.alloc_len = a_keep;
+
+        // Invalidate cache slots created after `target.generation`.
+        for i in 0..self.mem.slots.len() {
+            let s = self.mem.slots[i];
+            if s.block != u64::MAX {
+                let born = if s.is_data() { s.tx } else { gen_of(&self.mem.cache[i]) };
+                if born > target.generation {
+                    self.clear_slot(i);
+                }
+            }
+        }
+
+        self.root = target.root;
+        self.next_id = target.next_id;
+        self.changed = target.changed || committed_since;
+        self.shared = target.shared;
+        self.map_full = target.map_full || committed_since;
+        self.suspect = target.suspect;
+        self.fresh_tail = None;
+        self.fresh_block = u64::MAX;
+        self.sequential = (0, 0);
+        self.no_stretch = u64::MAX;
+        self.tx = next_tx;
+        Ok(())
+    }
+
+    /// Drops (commits forward) a named `WorldEpoch` snapshot, releasing all retained
+    /// pre-fork blocks that are no longer pinned by any remaining active epoch.
+    pub fn drop_epoch(&mut self, name: u64) -> Result<()> {
+        self.check()?;
+        if name == 0 { return Err(Error::Name); }
+        let Some(idx) = self.epochs[..self.epoch_count].iter().position(|e| e.name == name) else {
+            return Err(Error::NotFound);
+        };
+        for i in idx + 1..self.epoch_count {
+            self.epochs[i - 1] = self.epochs[i];
+        }
+        self.epoch_count -= 1;
+        self.recompute_min_pinned();
+
+        // Release any retained blocks no longer pinned by any remaining active epoch.
+        let mut r_keep = 0usize;
+        for i in 0..self.retain_len {
+            let run = self.retain_log[i];
+            let still_pinned = self.epochs[..self.epoch_count]
+                .iter()
+                .any(|e| e.seq <= run.freed_seq && e.generation >= run.born_gen);
+            if still_pinned {
+                self.retain_log[r_keep] = run;
+                r_keep += 1;
+            } else {
+                if run.len > 0 {
+                    self.changed = true;
+                }
+                for k in 0..run.len as u64 {
+                    let b = run.start + k;
+                    if run.born_gen != 0 {
+                        if let Some(slot) = self.find_slot(b) {
+                            self.clear_slot(slot);
+                        }
+                    } else if self.dirty_data > 0 {
+                        if let Some(slot) = self.find_data_slot(b) {
+                            self.clear_slot(slot);
+                        }
+                    }
+                    self.release(b);
+                }
+            }
+        }
+        self.retain_len = r_keep;
+
+        // Prune allocation records older than the oldest remaining epoch.
+        if self.epoch_count == 0 {
+            self.alloc_len = 0;
+            self.epoch_seq = 0;
+        } else {
+            let min_seq = self.epochs[0].seq;
+            let mut a_keep = 0usize;
+            for i in 0..self.alloc_len {
+                if self.alloc_log[i].tag >= min_seq {
+                    self.alloc_log[a_keep] = self.alloc_log[i];
+                    a_keep += 1;
+                }
+            }
+            self.alloc_len = a_keep;
+        }
         Ok(())
     }
     /// Forget everything since the last commit, including after an error.
@@ -1844,7 +3279,7 @@ impl<'a, D: Device> Fs<'a, D> {
                     let n = &f.mem.cache[i];
                     if level(n) == 0 || count(n) != 1 { break; }
                     let child = child_at(n, 0);
-                    f.drop_node(new_root, i);
+                    f.drop_node(new_root, i)?;
                     new_root = child;
                 }
                 f.root = new_root;
@@ -1897,7 +3332,7 @@ impl<'a, D: Device> Fs<'a, D> {
         let Some((&at, rest)) = path.split_first() else {
             // The leaf itself: its records are kept by the caller; the block goes.
             let i = self.fetch(block)?;
-            self.drop_node(block, i);
+            self.drop_node(block, i)?;
             return Ok((block, true));
         };
         let (new_block, i) = self.writable(block)?;
@@ -1916,7 +3351,7 @@ impl<'a, D: Device> Fs<'a, D> {
         } else { set_child(&mut self.mem.cache[i], at, new_child); }
         self.mem.slots[i].dirty = true;
         self.unpin(i);
-        if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i); return Ok((new_block, true)); }
+        if count(&self.mem.cache[i]) == 0 { self.drop_node(new_block, i)?; return Ok((new_block, true)); }
         Ok((new_block, false))
     }
     /// Every invariant, for tests and for a repair command later. Returns (nodes, data blocks).
@@ -1973,6 +3408,18 @@ impl<'a, D: Device> Fs<'a, D> {
     }
 }
 
+fn sort_and_dedup_dirty(dirty: &mut [(u64, u32)]) -> usize {
+    if dirty.len() <= 1 { return dirty.len(); }
+    dirty.sort_unstable();
+    let mut uniq = 1usize;
+    for i in 1..dirty.len() {
+        if dirty[i] != dirty[uniq - 1] {
+            dirty[uniq] = dirty[i];
+            uniq += 1;
+        }
+    }
+    uniq
+}
 fn two_mut(cache: &mut [[u8; BLOCK]], a: usize, b: usize) -> (&mut [u8; BLOCK], &mut [u8; BLOCK]) {
     if a < b { let (l, r) = cache.split_at_mut(b); (&mut l[a], &mut r[0]) }
     else { let (l, r) = cache.split_at_mut(a); (&mut r[0], &mut l[b]) }

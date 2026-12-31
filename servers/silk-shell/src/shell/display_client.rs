@@ -82,14 +82,15 @@ pub(crate) unsafe fn document_view_poll() {
 
 pub(crate) unsafe fn display_scale_poll(){
     let Some((sequence,step))=DISPLAY_SCALE.request()else{return;};
-    let(status,_)=raw_pdx_call(SLOT_DISPLAY,sex_pdx::desktop_style::OP_DISPLAY_SCALE,step as u64,sequence,0);
+    let pct=DISPLAY_SCALE.request_pct() as u64;
+    let(status,_)=raw_pdx_call(SLOT_DISPLAY,sex_pdx::desktop_style::OP_DISPLAY_SCALE,step as u64,sequence,pct);
     if status==0 {DISPLAY_SCALE.admitted();}
     else if status!=sex_pdx::ERR_SERVICE_NOT_READY {DISPLAY_SCALE.cancel();}
 }
 pub(crate) unsafe fn display_scale_receive(msg:&sex_pdx::PdxMessage)->bool {
     if msg.type_id!=1{return false;}
     let Some(scale)=DISPLAY_SCALE.receive(msg.caller_pd,sex_pdx::display_ready::DISPLAY_PD_ID,msg.arg0)else{return false;};
-    sex_pdx::desktop_style::set_ui_scale(scale);
+    sex_pdx::desktop_style::set_ui_scale_pct(DISPLAY_SCALE.applied_pct());
     for delivery in &mut SPINDLE_VIEWS {delivery.refresh();}
     for delivery in &mut DOCUMENT_VIEWS {delivery.refresh();}
     tile_active_scene_frames();

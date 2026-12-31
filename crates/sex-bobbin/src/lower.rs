@@ -12,11 +12,13 @@
 //! phis, atomics and 16-bit types are later stages in
 //! `docs/SATIN_VULKAN_COMPUTE_PLAN_2026_11_29.md`.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 
 use crate::inline::{Funcs, Inliner, REGION_MERGE};
 use crate::abi;
+use crate::rays::{TRACE_GO, TRACE_LOAD, TRACE_STORE};
 use crate::sched;
 
 #[path = "expand.rs"]
@@ -25,7 +27,7 @@ mod expand;
 mod images;
 pub use images::{ImageKind, ImagePair, ImageSlot};
 use crate::graphics::{self, Io, Spread, Stage, HEADER_WORDS};
-use crate::sm86::{self, Fence, Pred, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
+use crate::sm86::{self, TRACE_IN, TRACE_OUT, Fence, Pred, H2, AtomOp, Cmp, Ctl, Instr, Mem, Mufu, OpR, Round, SrcR};
 use crate::spirv::{builtin, deco, glsl, op, storage, Error, Module, EXEC_MODE_LOCAL_SIZE, GLSL_COS, GLSL_EXP, GLSL_FMA, GLSL_FMAX, GLSL_INVERSE_SQRT, GLSL_SIN, GLSL_UNPACK_HALF_2X16};
 
 /// A virtual register: a value and which 32-bit word of it.
@@ -162,11 +164,13 @@ pub struct Options {
     /// These choices instead of Bobbin's own guess. Every one gives a kernel that
     /// computes the same bits; which is fastest only the GPU can tell (Satin's `tune`).
     pub tuning: Option<Tuning>,
+    /// Ray queries walk their scenes on the GPU's ray tracing cores.
+    pub ray_cores: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { max_regs: 255, tuning: None }
+        Options { max_regs: 255, tuning: None, ray_cores: false }
     }
 }
 
@@ -320,6 +324,9 @@ struct Lower {
     /// Texture and sampler pairs met so far, and the next free root-table slot.
     pairs: Vec<ImagePair>,
     next_slot: u32,
+    /// What the next trace stores, and where in `code` the last one is.
+    trace_in: [VReg; 8],
+    trace_at: Option<usize>,
 }
 
 impl Lower {
@@ -1319,7 +1326,9 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
     // The count names two registers past the last one used (see `allocate`).
     let limit = opts.max_regs.clamp(16, 255) as usize - 2;
     let load_latency = opts.tuning.map_or(sched::LOAD_LATENCY, |t| t.load_latency as u32);
-    let without_rays = crate::rays::link(words)?;
+    let named = crate::rays::cores(words)?;
+    let words = named.as_deref().unwrap_or(words);
+    let without_rays = crate::rays::link(words, opts.ray_cores)?;
     let m = Module::parse(without_rays.as_deref().unwrap_or(words))?;
     let mut l = Lower {
         matrices: BTreeSet::new(),
@@ -1377,6 +1386,8 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
         id_ty: BTreeMap::new(),
         pairs: Vec::new(),
         next_slot: 0,
+        trace_in: [VRZ; 8],
+        trace_at: None,
     };
     let mut entry = None;
     let mut in_fn = false;
@@ -1725,32 +1736,66 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
     dead_code(&mut l.code, l.widths.len(), &l.label_at);
     vector_loads(&mut l);
     // Hoisting predicated work out of loops, and scheduling an `if`'s arms together,
-    // save issue slots and latency but keep more values live. Take the most of them
-    // that still leaves half an SM's warps resident (or as many as any choice does):
-    // past that, latency is hidden by the warps and by the loads issued together.
+    // save issue slots and latency but keep more values live. Of the four ways to do
+    // that, take the one with the most of them that still leaves half an SM's warps
+    // resident (or as many as any does): past that, latency is hidden by the warps and by
+    // the loads issued together. On the RTX a shorter register file bought with worse
+    // latency cost Zebra and ray queries 2 to 3% (x17 v640), so the orders that save
+    // registers first are tried only when that choice spills, parks conditions in
+    // registers, or stays under half the warps, and kept only when they help with it.
     let threads: u32 = l.local.iter().product();
+    let has_loops = !l.loops.is_empty();
+    // The first `LATENCY_FIRST` schedule for latency alone.
+    const LATENCY_FIRST: usize = 4;
+    let mut configs: Vec<(bool, bool, bool, Reorder)> = alloc::vec![
+        (true, true, true, Reorder::Latency),
+        (true, false, true, Reorder::Latency),
+        (true, true, false, Reorder::Latency),
+        (true, false, false, Reorder::Latency),
+        (true, true, true, Reorder::Pressure(13)),
+        (true, false, false, Reorder::Pressure(13)),
+        (true, true, true, Reorder::None),
+        (true, false, false, Reorder::None),
+    ];
+    if has_loops {
+        configs.push((false, false, false, Reorder::None));
+    }
     let mut tried = Vec::new();
     let vars: BTreeSet<u32> = l.fvars.values().flatten().map(|r| r.0).chain(l.phi_vals.values().flat_map(|v| match v {
         Val::R(r) => alloc::vec![r.0],
         Val::Vec { n, r } => r[..*n as usize].iter().map(|r| r.0).collect(),
         _ => Vec::new(),
     })).collect();
-    let choices: Vec<(bool, bool, bool)> = match opts.tuning {
-        Some(t) => alloc::vec![(t.hoist_ifs, t.join_arms, t.light)],
-        None => [(true, true), (false, true), (true, false), (false, false)].map(|(h, a)| (h, a, false)).to_vec(),
-    };
-    for (predicated, arms, light) in choices {
+    if let Some(t) = opts.tuning {
+        configs = alloc::vec![(true, t.hoist_ifs, t.join_arms, Reorder::Latency)];
+    }
+    let light = opts.tuning.is_some_and(|t| t.light);
+    let mut quick = 0;
+    for (n, (hoist, predicated, arms, mode)) in configs.into_iter().enumerate() {
+        if n == LATENCY_FIRST {
+            quick = latency_pick(&tried);
+            let (spilled, warps, demoted, ..) = tried[quick];
+            if spilled == 0 && demoted == 0 && warps >= MIN_RESIDENT_WARPS {
+                break;
+            }
+        }
         let (mut code, mut label_at, mut loops) = (l.code.clone(), l.label_at.clone(), l.loops.clone());
-        hoist_invariants(&mut code, l.widths.len(), &mut label_at, &mut loops, predicated, light);
+        if hoist {
+            hoist_invariants(&mut code, l.widths.len(), &mut label_at, &mut loops, predicated, light);
+        }
         // Work hoisted from different blocks now shares one: the same constants and
         // offsets made in each `if` arm become one.
         common_subexpressions(&mut code, l.widths.len(), &label_at, &mut l.precise.clone());
         dead_code(&mut code, l.widths.len(), &label_at);
-        reorder_virtual(&mut code, &label_at, arms, load_latency);
+        match mode {
+            Reorder::Latency => reorder_virtual(&mut code, &label_at, &loops, arms, load_latency, None),
+            Reorder::Pressure(reg_limit) => reorder_virtual(&mut code, &label_at, &loops, arms, load_latency, Some(reg_limit)),
+            Reorder::None => {}
+        }
         // Too many conditions live at once: the longest-lived waits in a register.
         let mut widths = l.widths.clone();
         let mut next_pred = l.next_pred;
-        let mut demoted = 0;
+        let mut demoted = 0u32;
         // Too many values live at once: the cheapest long-lived one waits in local memory.
         let (mut slots, mut temps, mut spills) = (0u32, BTreeSet::new(), 0u32);
         // Spill slots go above the local arrays.
@@ -1768,14 +1813,17 @@ fn compile_module(words: &[u32], opts: &Options, linked: Option<Option<&[u16]>>)
                 r => break r?,
             }
         };
-        tried.push((resident_warps(regs, threads, l.shared_bytes), code, label_at, out, regs, slots * 4));
+        let ops = code.iter().filter(|vi| !matches!(vi.op, OpR::Nop)).count();
+        tried.push((slots * 4, resident_warps(regs, threads, l.shared_bytes), demoted, regs, ops, code, label_at, out));
     }
-    // Spilling costs a memory round trip per use: only the variants that spill least.
-    let least = tried.iter().map(|t| t.5).min().unwrap_or(0);
-    tried.retain(|t| t.5 == least);
-    let enough = tried.iter().map(|t| t.0).max().unwrap_or(0).min(MIN_RESIDENT_WARPS);
-    let pick = tried.iter().position(|t| t.0 >= enough).unwrap_or(0);
-    let (_, vcode, label_at, mut code, regs, local_bytes) = tried.swap_remove(pick);
+    let tight = (0..tried.len())
+        .min_by_key(|&i| (tried[i].0, core::cmp::Reverse(tried[i].1), tried[i].2, tried[i].3, tried[i].4, i))
+        .unwrap_or(0);
+    // Less spilling, a quarter more warps, or 5% fewer instructions.
+    let (t, q) = (&tried[tight], &tried[quick]);
+    let helps = t.0 < q.0 || t.0 == q.0 && (t.1 * 4 >= q.1 * 5 || t.2 < q.2 && t.4 * 20 <= q.4 * 19 && t.1 >= q.1);
+    let pick = if helps && tried.len() > LATENCY_FIRST { tight } else { quick };
+    let (local_bytes, _, _, regs, _, vcode, label_at, mut code) = tried.swap_remove(pick);
     l.code = vcode;
     l.label_at = label_at;
     let regs = place_results(&mut l, &mut code, regs)?;
@@ -2147,9 +2195,6 @@ fn known_zeros(code: &[VInstr], nvals: usize) -> Vec<u32> {
     }
 }
 
-/// Half of the 48 warps a GA10x SM can hold.
-const MIN_RESIDENT_WARPS: u32 = 24;
-
 /// Warps of this kernel an Ampere GA10x SM holds at once: 64K registers allocated per
 /// warp in 256s, at most 1536 threads, 16 workgroups and 100 KiB of shared memory.
 fn resident_warps(regs: u32, threads: u32, shared: u32) -> u32 {
@@ -2470,7 +2515,9 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 let (t, f) = (arg(1)?, arg(2)?);
                 let cur = l.pred;
                 let merge = l.pending_merge.take();
-                let long = |m: u32| body[at..].iter().take(l.long_if + 1).all(|(o, a)| *o != op::LABEL || a.first() != Some(&m));
+                let arms = |m: u32| body[at..].iter().take_while(move |(o, a)| *o != op::LABEL || a.first() != Some(&m));
+                // A session with the ray tracing cores is all of a warp's lanes or none.
+                let long = |m: u32| arms(m).nth(l.long_if).is_some() || arms(m).any(|i| i.0 == TRACE_GO);
                 if let Some(merge) = merge.filter(|&m| !callee && open.len() < 16 && long(m)) {
                     // The lanes of the first arm fall into it, the others jump over it, and
                     // no arm needs a predicate.
@@ -3435,6 +3482,35 @@ fn run_body(l: &mut Lower, funcs: &Funcs, body: &[(u16, Vec<u32>)], callee: bool
                 l.fvars.insert(id, regs);
                 l.vals.insert(id, Val::VarPtr { var: id, comp: ALL });
             }
+            TRACE_STORE => {
+                let slot = l.consts.get(&arg(2)?).and_then(|s| TRACE_IN.iter().position(|t| u32::from(*t) == *s));
+                let v = l.get(arg(3)?)?;
+                let q = l.val(4);
+                for k in 0..4 {
+                    let s = l.src(Lower::comp(v, k as usize))?;
+                    l.emit(OpR::Mov { d: (q, k), s });
+                }
+                l.trace_in[slot.ok_or(Error::Shape("a slot of the ray tracing cores"))?] = (q, 0);
+            }
+            TRACE_GO => {
+                if l.pred.is_some() {
+                    return Err(Error::Shape("a trace under a condition"));
+                }
+                let first = l.cond(arg(2)?)?;
+                l.trace_at = Some(l.code.len());
+                let s = core::mem::replace(&mut l.trace_in, [VRZ; 8]);
+                l.emit(OpR::Trace { s, d: [VRZ; 6], first });
+            }
+            TRACE_LOAD => {
+                let slot = l.consts.get(&arg(2)?).and_then(|s| TRACE_OUT.iter().position(|t| u32::from(*t) == *s));
+                let bad = Error::Shape("a slot of the ray tracing cores");
+                let (slot, at) = (slot.ok_or(bad)?, l.trace_at.ok_or(bad)?);
+                let q = l.val(4);
+                if let OpR::Trace { d, .. } = &mut l.code[at].op {
+                    d[slot] = (q, 0);
+                }
+                l.vals.insert(arg(1)?, Val::Vec { n: 4, r: [0, 1, 2, 3].map(|k| (q, k)) });
+            }
             op::FUNCTION_CALL => {
                 let (id, f) = (arg(1)?, arg(2)?);
                 let (params, callee_body) = funcs.get(&f).ok_or(Error::BadId(f))?;
@@ -3549,44 +3625,249 @@ fn phys_pred(map: &[u8], p: Pred) -> Pred {
     }
 }
 
-/// Linear scan over `first..=last` ranges, `slots` registers wide. Returns each
-/// value's first register and the highest register used.
-fn scan(ranges: &[Option<(usize, usize)>], widths: &dyn Fn(usize) -> usize, slots: usize, len: usize) -> Result<(Vec<u8>, usize), Error> {
-    let mut starts: Vec<Vec<usize>> = alloc::vec![Vec::new(); len + 1];
-    for (v, r) in ranges.iter().enumerate() {
-        if let Some((a, _)) = r {
-            starts[*a].push(v);
+/// Bitset tracking free physical register slots with an inline 256-slot fast path
+/// (covers all 255 SM86 GPRs and 7 predicates with zero heap allocation).
+enum FreeWords {
+    Inline([u64; 4], usize),
+    Heap(Vec<u64>),
+}
+
+impl FreeWords {
+    #[inline]
+    fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(arr, n) => &arr[..*n],
+            Self::Heap(v) => v.as_slice(),
         }
     }
-    let mut phys = alloc::vec![0u8; ranges.len()];
-    let mut owner: Vec<Option<usize>> = alloc::vec![None; slots];
-    let mut high = 0usize;
-    for (i, st) in starts.iter().enumerate() {
-        // Values last used here (or earlier) give up their registers; one starting here may
-        // reuse them, as an instruction reads its sources before writing its result.
-        for o in owner.iter_mut() {
-            if let Some(v) = *o {
-                if ranges[v].map_or(true, |r| r.1 <= i && r.0 != i) {
-                    *o = None;
-                }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline(arr, n) => &mut arr[..*n],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+struct FreeSet {
+    words: FreeWords,
+    slots: usize,
+    /// Lower bound: every word strictly below `hint` is known to be `0` (all occupied).
+    hint: usize,
+}
+
+impl FreeSet {
+    fn new(slots: usize) -> Self {
+        let nwords = slots.div_ceil(64);
+        let mut words = if nwords <= 4 {
+            FreeWords::Inline([u64::MAX; 4], nwords)
+        } else {
+            FreeWords::Heap(alloc::vec![u64::MAX; nwords])
+        };
+        if nwords > 0 {
+            let rem = slots & 63;
+            if rem != 0 {
+                words.as_mut_slice()[nwords - 1] = (1u64 << rem) - 1;
             }
         }
-        for &v in st {
-            let w = widths(v);
-            let align = if w >= 2 { w.min(4) } else { 1 };
-            let mut r = 0;
-            let mut found = None;
-            while r + w <= slots {
-                if (r..r + w).all(|x| owner[x].is_none()) {
-                    found = Some(r);
-                    break;
+        Self { words, slots, hint: 0 }
+    }
+
+    #[inline]
+    fn find_aligned(&mut self, w: usize, align: usize) -> Option<usize> {
+        let words = self.words.as_slice();
+        match w {
+            1 => {
+                for (off, &m) in words[self.hint..].iter().enumerate() {
+                    if m != 0 {
+                        let wi = self.hint + off;
+                        self.hint = wi;
+                        return Some((wi << 6) + m.trailing_zeros() as usize);
+                    }
                 }
-                r += align;
+                self.hint = words.len();
+                None
             }
-            let r = found.ok_or(Error::Shape(OUT_OF_REGS))?;
-            for x in r..r + w {
-                owner[x] = Some(v);
+            2 => {
+                for (off, &m) in words[self.hint..].iter().enumerate() {
+                    let pairs = m & (m >> 1) & 0x5555_5555_5555_5555;
+                    if pairs != 0 {
+                        return Some(((self.hint + off) << 6) + pairs.trailing_zeros() as usize);
+                    }
+                }
+                None
             }
+            4 => {
+                for (off, &m) in words[self.hint..].iter().enumerate() {
+                    let p2 = m & (m >> 1);
+                    let quads = p2 & (p2 >> 2) & 0x1111_1111_1111_1111;
+                    if quads != 0 {
+                        return Some(((self.hint + off) << 6) + quads.trailing_zeros() as usize);
+                    }
+                }
+                None
+            }
+            _ => {
+                let start = self.hint << 6;
+                let mut r = start.div_ceil(align) * align;
+                while r + w <= self.slots {
+                    if self.is_range_free(r, w) {
+                        return Some(r);
+                    }
+                    r += align;
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
+    fn is_range_free(&self, r: usize, w: usize) -> bool {
+        let words = self.words.as_slice();
+        let mut rem = w;
+        let mut pos = r;
+        while rem > 0 {
+            let wi = pos >> 6;
+            let bit = pos & 63;
+            let take = rem.min(64 - bit);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            if (words[wi] & mask) != mask {
+                return false;
+            }
+            pos += take;
+            rem -= take;
+        }
+        true
+    }
+
+    #[inline]
+    fn mark_used(&mut self, r: usize, w: usize) {
+        let words = self.words.as_mut_slice();
+        if w == 1 {
+            words[r >> 6] &= !(1u64 << (r & 63));
+            return;
+        }
+        if w == 2 && (r & 63) <= 62 {
+            words[r >> 6] &= !(0b11u64 << (r & 63));
+            return;
+        }
+        if w == 4 && (r & 63) <= 60 {
+            words[r >> 6] &= !(0b1111u64 << (r & 63));
+            return;
+        }
+        let mut rem = w;
+        let mut pos = r;
+        while rem > 0 {
+            let wi = pos >> 6;
+            let bit = pos & 63;
+            let take = rem.min(64 - bit);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            words[wi] &= !mask;
+            pos += take;
+            rem -= take;
+        }
+    }
+
+    #[inline]
+    fn mark_free(&mut self, r: usize, w: usize) {
+        let wi0 = r >> 6;
+        if wi0 < self.hint {
+            self.hint = wi0;
+        }
+        let words = self.words.as_mut_slice();
+        if w == 1 {
+            words[wi0] |= 1u64 << (r & 63);
+            return;
+        }
+        if w == 2 && (r & 63) <= 62 {
+            words[wi0] |= 0b11u64 << (r & 63);
+            return;
+        }
+        if w == 4 && (r & 63) <= 60 {
+            words[wi0] |= 0b1111u64 << (r & 63);
+            return;
+        }
+        let mut rem = w;
+        let mut pos = r;
+        while rem > 0 {
+            let wi = pos >> 6;
+            let bit = pos & 63;
+            let take = rem.min(64 - bit);
+            let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << bit };
+            words[wi] |= mask;
+            pos += take;
+            rem -= take;
+        }
+    }
+}
+
+/// Linear scan over `first..=last` ranges, `slots` registers wide. Uses a flat
+/// intrusive start list (`head` + `next`), min-heap expiration, and inline 4x`u64`
+/// free-slot bitset with exact register-assignment parity.
+fn scan_with_fn<F: Fn(usize) -> usize>(
+    ranges: &[Option<(usize, usize)>],
+    widths: F,
+    slots: usize,
+    len: usize,
+) -> Result<(Vec<u8>, usize), Error> {
+    const NONE: u32 = u32::MAX;
+    let n = ranges.len();
+    if n == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    assert!(n < NONE as usize, "too many virtual registers");
+
+    let mut head = alloc::vec![NONE; len + 1];
+    let mut next = alloc::vec![NONE; n];
+    // Push in reverse so walking `head[pc]` via `next[v]` visits virtual regs in ascending order.
+    for v in (0..n).rev() {
+        if let Some((a, _)) = ranges[v] {
+            next[v] = head[a];
+            head[a] = v as u32;
+        }
+    }
+
+    let mut phys = alloc::vec![0u8; n];
+    let mut free = FreeSet::new(slots);
+    // Pack `(expire_pc, r, w)` into a single `u64` when `r, w < 4096` (covers all
+    // GPU register files up to 4095 slots with 1-instruction heap comparisons).
+    assert!(slots <= 4095 && len < (1usize << 39), "linear scan dimensions out of range");
+    let mut expire: BinaryHeap<Reverse<u64>> =
+        BinaryHeap::with_capacity(slots.min(n.saturating_add(1)));
+    let mut high = 0usize;
+
+    for (i, &h) in head.iter().enumerate() {
+        if h == NONE {
+            continue;
+        }
+        // Values last used here (or earlier) give up their registers; one starting here may
+        // reuse them, as an instruction reads its sources before writing its result.
+        while let Some(&Reverse(packed)) = expire.peek() {
+            let exp = (packed >> 24) as usize;
+            if exp > i {
+                break;
+            }
+            expire.pop();
+            let r = ((packed >> 12) & 0xfff) as usize;
+            let w = (packed & 0xfff) as usize;
+            free.mark_free(r, w);
+        }
+        let mut cur = h;
+        while cur != NONE {
+            let v = cur as usize;
+            cur = next[v];
+            let w = widths(v);
+            if w == 0 {
+                continue;
+            }
+            let align = if w >= 2 { w.min(4) } else { 1 };
+            let r = free.find_aligned(w, align).ok_or(Error::Shape(OUT_OF_REGS))?;
+            free.mark_used(r, w);
+            let (a, b) = ranges[v].unwrap();
+            let expire_pc = b.max(a.saturating_add(1));
+            let packed = ((expire_pc as u64) << 24) | ((r as u64) << 12) | (w as u64);
+            expire.push(Reverse(packed));
             phys[v] = r as u8;
             high = high.max(r + w);
         }
@@ -3594,10 +3875,45 @@ fn scan(ranges: &[Option<(usize, usize)>], widths: &dyn Fn(usize) -> usize, slot
     Ok((phys, high))
 }
 
+/// Linear scan over `first..=last` ranges, `slots` registers wide. Returns each
+/// value's first register and the highest register used.
+#[doc(hidden)]
+pub fn scan(ranges: &[Option<(usize, usize)>], widths: &dyn Fn(usize) -> usize, slots: usize, len: usize) -> Result<(Vec<u8>, usize), Error> {
+    scan_with_fn(ranges, widths, slots, len)
+}
+
+#[derive(Clone, Copy)]
+enum Reorder {
+    Latency,
+    Pressure(usize),
+    None,
+}
+
+/// Half of the 48 warps a GA10x SM can hold.
+const MIN_RESIDENT_WARPS: u32 = 24;
+
+/// One lowering of a kernel: bytes spilled, resident warps, conditions kept in registers,
+/// registers, instructions, and the code itself.
+type Tried = (u32, u32, u32, u32, usize, Vec<VInstr>, BTreeMap<u32, usize>, Vec<Instr>);
+
+/// The first of `tried` that spills least and leaves enough warps resident.
+fn latency_pick(tried: &[Tried]) -> usize {
+    let least = tried.iter().map(|t| t.0).min().unwrap_or(0);
+    let enough = tried.iter().filter(|t| t.0 == least).map(|t| t.1).max().unwrap_or(0).min(MIN_RESIDENT_WARPS);
+    tried.iter().position(|t| t.0 == least && t.1 >= enough).unwrap_or(0)
+}
+
 /// List scheduling before allocation, where only true dependences constrain the
 /// order (after allocation, reused registers add false ones). Blocks are the runs
 /// between branch targets and control flow, so positions of labels and loops stay.
-fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: bool, load_latency: u32) {
+fn reorder_virtual(
+    code: &mut [VInstr],
+    label_at: &BTreeMap<u32, usize>,
+    loops: &[(usize, usize)],
+    arms: bool,
+    load_latency: u32,
+    reg_limit: Option<usize>,
+) {
     // With `arms`, only branch targets split blocks: an `if`'s arms are predicated
     // straight-line code, so their loads can issue together (the dependences already
     // treat a predicated write as keeping the old value).
@@ -3607,6 +3923,91 @@ fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: b
         label_at.values().copied().collect()
     };
     let key = |r: VReg, k: u8| (r.0 as u64) << 8 | (r.1 + k) as u64;
+
+    // Precompute sorted register/predicate touch spans once when pressure-aware scheduling
+    // is active, replacing per-block O(N) `BTreeSet` rebuilds with O(1) span checks.
+    struct RegSpan {
+        key: u64,
+        first_touch: usize,
+        last_read: usize,
+        read_off: u32,
+        read_end: u32,
+    }
+    struct PredSpan {
+        key: u64,
+        first_touch: usize,
+        last_read: Option<usize>,
+    }
+    let mut r_spans: Vec<RegSpan> = Vec::new();
+    let mut r_read_pcs: Vec<u32> = Vec::new();
+    let mut p_spans: Vec<PredSpan> = Vec::new();
+    let mut block_r_mark: Vec<u32> = Vec::new();
+    let mut block_p_mark: Vec<u32> = Vec::new();
+    let mut block_stamp = 0u32;
+    let mut lor: Vec<u64> = Vec::new();
+    let mut lop: Vec<u64> = Vec::new();
+
+    if reg_limit.is_some() {
+        let mut r_ev: Vec<(u64, u32, bool)> = Vec::with_capacity(code.len().saturating_mul(3));
+        let mut p_ev: Vec<(u64, u32, bool)> = Vec::with_capacity(code.len());
+        for (pc, vi) in code.iter().enumerate() {
+            let pc32 = pc as u32;
+            vi.op.regs(&mut |r: VReg, def, w| {
+                if r != VRZ {
+                    for k in 0..w {
+                        r_ev.push((key(r, k), pc32, !def));
+                    }
+                }
+            });
+            if let Some((p, _)) = vi.pred {
+                if p < VP_USER_MAX {
+                    p_ev.push((p as u64, pc32, true));
+                }
+            }
+            vi.op.preds(&mut |p, def| {
+                if p < VP_USER_MAX {
+                    p_ev.push((p as u64, pc32, !def));
+                }
+            });
+        }
+        r_ev.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut idx = 0;
+        while idx < r_ev.len() {
+            let k = r_ev[idx].0;
+            let first_touch = r_ev[idx].1 as usize;
+            let read_off = r_read_pcs.len() as u32;
+            let mut last_read = 0usize;
+            while idx < r_ev.len() && r_ev[idx].0 == k {
+                let pc = r_ev[idx].1;
+                if r_ev[idx].2 {
+                    if r_read_pcs.len() as u32 == read_off || *r_read_pcs.last().unwrap() != pc {
+                        r_read_pcs.push(pc);
+                    }
+                    last_read = pc as usize;
+                }
+                idx += 1;
+            }
+            let read_end = r_read_pcs.len() as u32;
+            r_spans.push(RegSpan { key: k, first_touch, last_read, read_off, read_end });
+        }
+        p_ev.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut idx = 0;
+        while idx < p_ev.len() {
+            let k = p_ev[idx].0;
+            let first_touch = p_ev[idx].1 as usize;
+            let mut last_read = None;
+            while idx < p_ev.len() && p_ev[idx].0 == k {
+                if p_ev[idx].2 {
+                    last_read = Some(p_ev[idx].1 as usize);
+                }
+                idx += 1;
+            }
+            p_spans.push(PredSpan { key: k, first_touch, last_read });
+        }
+        block_r_mark.resize(r_spans.len(), 0);
+        block_p_mark.resize(p_spans.len(), 0);
+    }
+
     let mut start = 0;
     while start < code.len() {
         if sched::pinned_op(&code[start].op) {
@@ -3616,6 +4017,10 @@ fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: b
         let mut end = start + 1;
         while end < code.len() && !sched::pinned_op(&code[end].op) && !labels.contains(&end) {
             end += 1;
+        }
+        if end - start < 2 {
+            start = end;
+            continue;
         }
         let nodes: Vec<sched::Node> = code[start..end]
             .iter()
@@ -3647,7 +4052,71 @@ fn reorder_virtual(code: &mut [VInstr], label_at: &BTreeMap<u32, usize>, arms: b
                 n
             })
             .collect();
-        let order = sched::order(&nodes);
+        let order = match reg_limit {
+            None => sched::order(&nodes),
+            Some(limit) => {
+                block_stamp += 1;
+                for nd in &nodes {
+                    for &k in nd.reads.iter().chain(&nd.writes) {
+                        if let Ok(pos) = r_spans.binary_search_by_key(&k, |s| s.key) {
+                            block_r_mark[pos] = block_stamp;
+                        }
+                    }
+                    for &k in nd.pred_reads.iter().chain(&nd.pred_writes) {
+                        if k < VP_USER_MAX as u64 {
+                            if let Ok(pos) = p_spans.binary_search_by_key(&k, |s| s.key) {
+                                block_p_mark[pos] = block_stamp;
+                            }
+                        }
+                    }
+                }
+                let min_loop_ls = loops
+                    .iter()
+                    .filter(|&&(ls, le)| ls <= start && end <= le)
+                    .map(|&(ls, _)| ls)
+                    .min()
+                    .unwrap_or(start);
+                let mut live_through_r = 0usize;
+                lor.clear();
+                for (pos, sp) in r_spans.iter().enumerate() {
+                    let in_block = block_r_mark[pos] == block_stamp;
+                    let in_before = sp.first_touch < start;
+                    if (!in_block && !in_before) || sp.read_off == sp.read_end {
+                        continue;
+                    }
+                    let in_after = sp.last_read >= end
+                        || (min_loop_ls < start && {
+                            let pcs = &r_read_pcs[sp.read_off as usize..sp.read_end as usize];
+                            let idx = pcs.partition_point(|&pc| (pc as usize) < min_loop_ls);
+                            idx < pcs.len() && (pcs[idx] as usize) < start
+                        });
+                    if in_after {
+                        if in_block {
+                            lor.push(sp.key);
+                        } else {
+                            live_through_r += 1;
+                        }
+                    }
+                }
+                let mut live_through_p = 0usize;
+                lop.clear();
+                for (pos, sp) in p_spans.iter().enumerate() {
+                    let in_block = block_p_mark[pos] == block_stamp;
+                    let in_before = sp.first_touch < start;
+                    if !in_block && !in_before {
+                        continue;
+                    }
+                    if sp.last_read.is_some_and(|lr| lr >= end) {
+                        if in_block {
+                            lop.push(sp.key);
+                        } else {
+                            live_through_p += 1;
+                        }
+                    }
+                }
+                sched::order_pressured(&nodes, limit, USER_PREDS as usize, live_through_r, live_through_p, &lor, &lop)
+            }
+        };
         let block: Vec<VInstr> = order.iter().map(|&i| code[start + i]).collect();
         code[start..end].copy_from_slice(&block);
         start = end;
@@ -4270,9 +4739,9 @@ fn copy_propagate(code: &mut [VInstr], nvals: usize, label_at: &BTreeMap<u32, us
 /// Register and predicate allocation by linear scan over live ranges. Multi-word values get an aligned run.
 fn allocate(code: &[VInstr], widths: &[u8], label_at: &BTreeMap<u32, usize>, vars: &BTreeSet<u32>, limit: usize) -> Result<(Vec<Instr>, u32), Error> {
     let vr = live_ranges(code, widths, label_at, vars);
-    let (phys, high) = scan(&vr, &|v| widths[v] as usize, limit, code.len())?;
+    let (phys, high) = scan_with_fn(&vr, |v| widths[v] as usize, limit, code.len())?;
     let pr = live_preds(code, label_at);
-    let (pmap, _) = scan(&pr, &|_| 1, user_preds(code), code.len()).map_err(|_| Error::Shape(TOO_MANY_PREDS))?;
+    let (pmap, _) = scan_with_fn(&pr, |_| 1, user_preds(code), code.len()).map_err(|_| Error::Shape(TOO_MANY_PREDS))?;
 
     let mut out = Vec::with_capacity(code.len() + 2);
     for vi in code {
@@ -4285,12 +4754,8 @@ fn allocate(code: &[VInstr], widths: &[u8], label_at: &BTreeMap<u32, usize>, var
         }
         out.push(ins);
     }
-    // R0..R(high-1) are used. Like ptxas (its "Used N registers" is the highest Rn + 3 on
-    // sm_70+: -maxrregcount 48 gives R45 at most), the count names two registers past the
-    // last one used: a kernel whose count covered only its own registers (R47 at 48) hung
-    // the RTX (zebra_matvec_q4k, x17 v497). Ampere allocates in steps of 8; 255 at most.
-    let regs = (((high as u32).max(1) + 2 + 7) & !7).min(255);
-    Ok((out, regs.max(16)))
+    let regs = sched::reg_count_for_high(high);
+    Ok((out, regs))
 }
 
 
@@ -4432,11 +4897,23 @@ fn live_ranges(code: &[VInstr], widths: &[u8], label_at: &BTreeMap<u32, usize>, 
             }
         });
     });
-    widths
+    let mut ranges: Vec<Option<(usize, usize)>> = widths
         .iter()
         .zip(&first)
         .map(|(&w, &at)| parts[at..at + w as usize].iter().flatten().copied().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))))
-        .collect()
+        .collect();
+    // No instruction of a session with the ray tracing cores can wait for another, so
+    // what it loads may not land in what it has just stored.
+    for (i, vi) in code.iter().enumerate() {
+        if let OpR::Trace { s, .. } = vi.op {
+            for r in s.into_iter().filter(|&r| r != VRZ) {
+                if let Some((_, last)) = &mut ranges[r.0 as usize] {
+                    *last = (*last).max(i + 1);
+                }
+            }
+        }
+    }
+    ranges
 }
 
 /// How many predicates values may take: those kept for division only where it is used.
@@ -4473,7 +4950,7 @@ fn live_preds(code: &[VInstr], label_at: &BTreeMap<u32, usize>) -> Vec<Option<(u
 /// variable-latency ops (S2R, memory) post scoreboards that the next instruction waits on.
 /// A latency-table scheduler replaces this in stage V3.
 fn schedule(code: Vec<Instr>, load_latency: u32) -> Vec<Instr> {
-    let mut code = crate::sched::schedule(crate::sched::reorder(code, load_latency));
+    let mut code = crate::sched::schedule(crate::sched::reorder(crate::sched::open_traces(code), load_latency));
     // CUDA's tail: a branch to itself, then NOPs to a 128-byte boundary.
     // Stall 0 with the yield bit set is not a valid encoding (nvdisasm rejects it);
     // CUDA's padding uses stall 0, yield clear.

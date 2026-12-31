@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static bool has_tmp_file(const char *dir)
@@ -225,7 +227,7 @@ int main(void)
    (void)rmdir(d2);
    (void)rmdir(d1);
 
-   /* Verify exact 16 MiB max-size boundary round-trips cleanly. */
+   /* Verify exact 16 MiB max-size boundary round-trips cleanly and measure throughput. */
    uint8_t *big = calloc(1, SEXOS_NVK_CACHE_MAX_BYTES);
    assert(big != NULL);
    big[0] = 0x42u;
@@ -233,6 +235,60 @@ int main(void)
    assert(sexos_nvk_cache_save(path, &rtx3070, big, SEXOS_NVK_CACHE_MAX_BYTES));
    assert(sexos_nvk_cache_load(path, &rtx3070, &loaded, &loaded_len));
    assert(loaded_len == SEXOS_NVK_CACHE_MAX_BYTES && memcmp(loaded, big, SEXOS_NVK_CACHE_MAX_BYTES) == 0);
+   /* Measure slicing-by-8 CRC-32 and full load/verify speed on 16 MiB. */
+   struct timespec t0, t1;
+   uint32_t expected_crc = sexos_nvk_cache_crc32(big, SEXOS_NVK_CACHE_MAX_BYTES);
+   assert(expected_crc != 0u);
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   volatile uint32_t sink = 0;
+   for (int r = 0; r < 10; r++) {
+      uint32_t c = sexos_nvk_cache_crc32(big, SEXOS_NVK_CACHE_MAX_BYTES);
+      assert(c == expected_crc);
+      sink = sink + c;
+   }
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   double crc_ms = ((double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6) / 10.0;
+   double crc_gbs = crc_ms > 0.0 ? (16.0 / 1024.0) / (crc_ms / 1000.0) : 0.0;
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   void *l2 = NULL; size_t n2 = 0;
+   assert(sexos_nvk_cache_load(path, &rtx3070, &l2, &n2));
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   double load_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+   free(l2);
+   printf("[nvk_cache.bench] size_mib=16 crc32_ms=%.2f crc32_gbs=%.2f full_load_ms=%.2f crc=%08x sink=%08x\n",
+          crc_ms, crc_gbs, load_ms, (unsigned)expected_crc, (unsigned)sink);
+   free(loaded);
+   loaded = NULL;
+   loaded_len = 0;
+   /* Reject unseekable special files cleanly instead of bypassing size checks. */
+   const char *fifo_path = "/tmp/sexos-nvk-cache-test/sub/nvk_fifo";
+   (void)remove(fifo_path);
+   if (mkfifo(fifo_path, 0600) == 0) {
+      pid_t pid = fork();
+      if (pid == 0) {
+         FILE *wf = fopen(fifo_path, "wb");
+         if (wf) {
+            struct sexos_nvk_cache_header fh = {
+               .magic = SEXOS_NVK_CACHE_MAGIC,
+               .version = SEXOS_NVK_CACHE_VERSION,
+               .vendor_id = rtx3070.vendor_id,
+               .device_id = rtx3070.device_id,
+               .payload_bytes = 4u,
+               .payload_crc32 = sexos_nvk_cache_crc32("test", 4u),
+            };
+            memcpy(fh.uuid, rtx3070.pipeline_cache_uuid, SEXOS_NVK_CACHE_UUID_SIZE);
+            (void)fwrite(&fh, sizeof(fh), 1, wf);
+            (void)fwrite("test", 1, 4u, wf);
+            fclose(wf);
+         }
+         _exit(0);
+      }
+      assert(pid > 0);
+      assert(!sexos_nvk_cache_load(fifo_path, &rtx3070, &loaded, &loaded_len));
+      assert(loaded == NULL && loaded_len == 0);
+      waitpid(pid, NULL, 0);
+      (void)remove(fifo_path);
+   }
    free(loaded);
    free(big);
 

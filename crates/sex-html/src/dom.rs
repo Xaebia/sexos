@@ -39,6 +39,259 @@ pub struct Dom {
     /// most class tests and ancestor walks into a few integer compares.
     match_index: core::cell::RefCell<Option<MatchIndex>>,
     has_match_index: core::cell::Cell<bool>,
+    /// Lazy per-parent element sibling index and bounded subsequent-sibling memo,
+    /// turning `prev_element`, structural pseudo-classes, and `A ~ B` into O(1)/O(N).
+    sibling_cache: core::cell::RefCell<SiblingCache>,
+}
+
+/// Parents with at most this many children use a zero-allocation inline scan.
+const SIBLING_INDEX_THRESHOLD: usize = 8;
+
+/// Sentinel value for absent `NodeId` in compact `u32` sibling tables.
+pub(crate) const NO_NODE_U32: u32 = u32::MAX;
+
+/// Precomputed element-sibling metadata for one element node under its parent.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SiblingEntry {
+    pub(crate) prev_elem: u32,
+    pub(crate) next_elem: u32,
+    /// 1-based position among element children of its parent (`0` if unindexed/non-element).
+    pub(crate) elem_pos: u32,
+    /// Total element children of its parent.
+    pub(crate) elem_total: u32,
+    /// 1-based position among same-tag element children of its parent.
+    pub(crate) of_type_pos: u32,
+    /// Total same-tag element children of its parent.
+    pub(crate) of_type_total: u32,
+}
+
+/// Outcome of probing the bounded `Combinator::Subsequent` (`A ~ B`) memo.
+pub(crate) enum SubsequentProbe {
+    Known(bool),
+    Scan {
+        parent: NodeId,
+        pool_idx: usize,
+        start: usize,
+        node_idx: usize,
+    },
+    Fallback,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ParentSiblingMeta {
+    stamp: u32,
+    children_len: u32,
+    elems_pool_idx: u32,
+}
+
+const SUB_MEMO_WAYS: usize = 2;
+const SUB_MEMO_SETS: usize = 128;
+const SUB_MEMO_SLOTS: usize = SUB_MEMO_SETS * SUB_MEMO_WAYS;
+
+#[derive(Clone, Copy)]
+struct SubMemoSlot {
+    gen: u32,
+    parent: u32,
+    at: u16,
+    hash0: u64,
+    hash1: u64,
+    scanned_up_to: u32,
+    first_match: u32,
+}
+
+impl SubMemoSlot {
+    const EMPTY: Self = Self {
+        gen: 0,
+        parent: 0,
+        at: 0,
+        hash0: 0,
+        hash1: 0,
+        scanned_up_to: 0,
+        first_match: NO_NODE_U32,
+    };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct SubMemoState {
+    tree_epoch: u64,
+    attr_epoch: u64,
+    nodes_len: usize,
+    hover: Option<NodeId>,
+    caret_node: Option<NodeId>,
+    scope: Option<NodeId>,
+}
+
+struct SiblingCache {
+    tree_epoch: u64,
+    attr_epoch: u64,
+    stamp_gen: u32,
+    parent_meta: Vec<ParentSiblingMeta>,
+    entries: Vec<SiblingEntry>,
+    parent_elems_pool: Vec<Vec<NodeId>>,
+    sub_memo: Vec<SubMemoSlot>,
+    sub_memo_gen: u32,
+    sub_memo_state: SubMemoState,
+    sub_memo_toggle: u8,
+}
+
+impl SiblingCache {
+    fn new() -> Self {
+        Self {
+            tree_epoch: 1,
+            attr_epoch: 1,
+            stamp_gen: 1,
+            parent_meta: Vec::new(),
+            entries: Vec::new(),
+            parent_elems_pool: Vec::new(),
+            sub_memo: Vec::new(),
+            sub_memo_gen: 1,
+            sub_memo_state: SubMemoState::default(),
+            sub_memo_toggle: 0,
+        }
+    }
+
+    #[inline]
+    fn parent_changed(&mut self, parent: NodeId) {
+        self.tree_epoch = self.tree_epoch.wrapping_add(1);
+        if let Some(meta) = self.parent_meta.get_mut(parent) {
+            meta.stamp = 0;
+        }
+    }
+
+    #[inline]
+    fn node_created(&mut self) {
+        self.tree_epoch = self.tree_epoch.wrapping_add(1);
+    }
+
+    #[inline]
+    fn attr_changed(&mut self) {
+        self.attr_epoch = self.attr_epoch.wrapping_add(1);
+    }
+
+    /// Ensures `parent`'s element children are indexed in `entries` and returns its
+    /// index into `parent_elems_pool`.
+    fn ensure_parent(&mut self, dom: &Dom, parent: NodeId) -> usize {
+        let node_count = dom.nodes.len();
+        if self.parent_meta.len() < node_count {
+            self.parent_meta.resize(
+                node_count,
+                ParentSiblingMeta { stamp: 0, children_len: 0, elems_pool_idx: NO_NODE_U32 },
+            );
+        }
+        if self.entries.len() < node_count {
+            self.entries.resize(node_count, SiblingEntry::default());
+        }
+        let children = &dom.nodes[parent].children;
+        let meta = self.parent_meta[parent];
+        if meta.stamp == self.stamp_gen
+            && meta.children_len as usize == children.len()
+            && meta.elems_pool_idx != NO_NODE_U32
+        {
+            return meta.elems_pool_idx as usize;
+        }
+
+        let pool_idx = if meta.elems_pool_idx != NO_NODE_U32 {
+            meta.elems_pool_idx as usize
+        } else {
+            let idx = self.parent_elems_pool.len();
+            self.parent_elems_pool.push(Vec::new());
+            idx
+        };
+        let elems = &mut self.parent_elems_pool[pool_idx];
+        elems.clear();
+
+        let mut small_tags: Vec<(&str, u32)> = Vec::new();
+        let mut big_tags: Option<alloc::collections::BTreeMap<&str, usize>> = None;
+        let mut prev_elem: u32 = NO_NODE_U32;
+        for &c in children {
+            let Kind::Element { tag, .. } = &dom.nodes[c].kind else { continue };
+            let idx = elems.len() as u32;
+            elems.push(c);
+            if prev_elem != NO_NODE_U32 {
+                self.entries[prev_elem as usize].next_elem = c as u32;
+            }
+            let tag_slot: u32 = if let Some(map) = &mut big_tags {
+                if let Some(&slot) = map.get(tag.as_str()) {
+                    small_tags[slot].1 += 1;
+                    slot as u32
+                } else {
+                    let slot = small_tags.len();
+                    small_tags.push((tag.as_str(), 1));
+                    map.insert(tag.as_str(), slot);
+                    slot as u32
+                }
+            } else if let Some(slot) = small_tags.iter().position(|(t, _)| *t == tag.as_str()) {
+                small_tags[slot].1 += 1;
+                slot as u32
+            } else {
+                let slot = small_tags.len();
+                small_tags.push((tag.as_str(), 1));
+                if small_tags.len() > 16 {
+                    let mut map = alloc::collections::BTreeMap::new();
+                    for (si, &(t, _)) in small_tags.iter().enumerate() {
+                        map.insert(t, si);
+                    }
+                    big_tags = Some(map);
+                }
+                slot as u32
+            };
+            let of_type_pos = small_tags[tag_slot as usize].1;
+            self.entries[c] = SiblingEntry {
+                prev_elem,
+                next_elem: NO_NODE_U32,
+                elem_pos: idx + 1,
+                elem_total: 0,
+                of_type_pos,
+                of_type_total: tag_slot,
+            };
+            prev_elem = c as u32;
+        }
+        let total = elems.len() as u32;
+        for &c in elems.iter() {
+            let e = &mut self.entries[c];
+            e.elem_total = total;
+            e.of_type_total = small_tags[e.of_type_total as usize].1;
+        }
+        self.parent_meta[parent] = ParentSiblingMeta {
+            stamp: self.stamp_gen,
+            children_len: children.len() as u32,
+            elems_pool_idx: pool_idx as u32,
+        };
+        pool_idx
+    }
+
+    #[inline]
+    fn sync_sub_memo(&mut self, dom: &Dom) {
+        let state = SubMemoState {
+            tree_epoch: self.tree_epoch,
+            attr_epoch: self.attr_epoch,
+            nodes_len: dom.nodes.len(),
+            hover: dom.hover,
+            caret_node: dom.caret.map(|(f, _)| f),
+            scope: dom.scope.get(),
+        };
+        if self.sub_memo_state != state {
+            self.sub_memo_state = state;
+            self.sub_memo_gen = self.sub_memo_gen.wrapping_add(1);
+            if self.sub_memo_gen == 0 {
+                self.sub_memo_gen = 1;
+                for s in &mut self.sub_memo {
+                    s.gen = 0;
+                }
+            }
+        }
+        if self.sub_memo.is_empty() {
+            self.sub_memo = alloc::vec![SubMemoSlot::EMPTY; SUB_MEMO_SLOTS];
+        }
+    }
+
+    #[inline]
+    fn sub_set_base(parent: NodeId, hash0: u64, at: usize) -> usize {
+        let mix = hash0
+            ^ (parent as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (at as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        (((mix ^ (mix >> 32)) as usize) & (SUB_MEMO_SETS - 1)) * SUB_MEMO_WAYS
+    }
 }
 
 /// See [`Dom::match_index`]. `filter[n]` has a bit for the tag, id and every class of
@@ -77,7 +330,10 @@ impl Dom {
     /// Direct edits through the public node arena must call this too. Ordinary
     /// DOM mutation methods keep the query indexes current themselves (see
     /// `query::Cache`). Matches are never cached.
-    pub fn invalidate_queries(&mut self) { *self.query_cache.get_mut() = Default::default(); }
+    pub fn invalidate_queries(&mut self) {
+        *self.query_cache.get_mut() = Default::default();
+        *self.sibling_cache.get_mut() = SiblingCache::new();
+    }
 
     pub fn query(&self, root: NodeId, selectors: &[crate::css::Selector], all: bool) -> Vec<NodeId> {
         if root >= self.nodes.len() || selectors.iter().any(|s| s.parts.is_empty()) { return Vec::new(); }
@@ -108,7 +364,7 @@ impl Dom {
     pub(crate) fn with_capacity(nodes: usize) -> Self {
         let mut v = Vec::with_capacity(nodes.max(1));
         v.push(Node { kind: Kind::Document, parent: None, children: Vec::new() });
-        Self { match_index: Default::default(), has_match_index: core::cell::Cell::new(false), query_cache: Default::default(), adopted_styles: Default::default(), nodes: v, clickable: Default::default(), values: Default::default(), caret: None, hover: None, scope: Default::default() }
+        Self { match_index: Default::default(), has_match_index: core::cell::Cell::new(false), sibling_cache: core::cell::RefCell::new(SiblingCache::new()), query_cache: Default::default(), adopted_styles: Default::default(), nodes: v, clickable: Default::default(), values: Default::default(), caret: None, hover: None, scope: Default::default() }
     }
 
     pub fn style_scope(&self, mut node: NodeId) -> NodeId {
@@ -121,6 +377,7 @@ impl Dom {
     pub fn add(&mut self, parent: NodeId, kind: Kind) -> NodeId {
         let id = self.nodes.len();
         self.query_cache.get_mut().element_created(id, &kind, true);
+        self.sibling_cache.get_mut().parent_changed(parent);
         self.nodes.push(Node { kind, parent: Some(parent), children: Vec::new() });
         self.nodes[parent].children.push(id);
         id
@@ -254,13 +511,179 @@ impl Dom {
     }
 
     pub fn prev_element(&self, id: NodeId) -> Option<NodeId> {
-        let parent = self.nodes[id].parent?;
-        let mut prev = None;
-        for c in self.element_children(parent) {
-            if c == id { return prev; }
-            prev = Some(c);
+        if !matches!(self.nodes[id].kind, Kind::Element { .. }) {
+            return None;
         }
-        None
+        let parent = self.nodes[id].parent?;
+        let children = &self.nodes[parent].children;
+        if children.len() <= SIBLING_INDEX_THRESHOLD || self.nodes.len() >= NO_NODE_U32 as usize {
+            let mut prev = None;
+            for &c in children {
+                if matches!(self.nodes[c].kind, Kind::Element { .. }) {
+                    if c == id { return prev; }
+                    prev = Some(c);
+                }
+            }
+            return None;
+        }
+        let mut cache = self.sibling_cache.borrow_mut();
+        cache.ensure_parent(self, parent);
+        let e = cache.entries[id];
+        (e.elem_pos != 0 && e.prev_elem != NO_NODE_U32).then_some(e.prev_elem as NodeId)
+    }
+
+    pub(crate) fn next_element(&self, id: NodeId) -> Option<NodeId> {
+        if !matches!(self.nodes[id].kind, Kind::Element { .. }) {
+            return None;
+        }
+        let parent = self.nodes[id].parent?;
+        let children = &self.nodes[parent].children;
+        if children.len() <= SIBLING_INDEX_THRESHOLD || self.nodes.len() >= NO_NODE_U32 as usize {
+            let mut found = false;
+            for &c in children {
+                if matches!(self.nodes[c].kind, Kind::Element { .. }) {
+                    if found { return Some(c); }
+                    if c == id { found = true; }
+                }
+            }
+            return None;
+        }
+        let mut cache = self.sibling_cache.borrow_mut();
+        cache.ensure_parent(self, parent);
+        let e = cache.entries[id];
+        (e.elem_pos != 0 && e.next_elem != NO_NODE_U32).then_some(e.next_elem as NodeId)
+    }
+
+    /// Returns O(1) precomputed element-sibling metadata when `id`'s parent exceeds
+    /// [`SIBLING_INDEX_THRESHOLD`] children; `None` for detached, non-element, or small parents.
+    #[inline]
+    pub(crate) fn sibling_entry_cached(&self, id: NodeId) -> Option<SiblingEntry> {
+        if !matches!(self.nodes[id].kind, Kind::Element { .. }) {
+            return None;
+        }
+        let parent = self.nodes[id].parent?;
+        let children = &self.nodes[parent].children;
+        if children.len() <= SIBLING_INDEX_THRESHOLD || self.nodes.len() >= NO_NODE_U32 as usize {
+            return None;
+        }
+        let mut cache = self.sibling_cache.borrow_mut();
+        cache.ensure_parent(self, parent);
+        let e = cache.entries[id];
+        (e.elem_pos != 0).then_some(e)
+    }
+
+    /// Probes the bounded `Combinator::Subsequent` (`A ~ B`) memo for `(parent, hash, at)`.
+    pub(crate) fn subsequent_probe(&self, node: NodeId, hash: [u64; 2], at: usize) -> SubsequentProbe {
+        if hash == [0, 0] || at > u16::MAX as usize {
+            return SubsequentProbe::Fallback;
+        }
+        if !matches!(self.nodes[node].kind, Kind::Element { .. }) {
+            return SubsequentProbe::Known(false);
+        }
+        let Some(parent) = self.nodes[node].parent else {
+            return SubsequentProbe::Known(false);
+        };
+        if self.nodes[parent].children.len() <= SIBLING_INDEX_THRESHOLD
+            || self.nodes.len() >= NO_NODE_U32 as usize
+        {
+            return SubsequentProbe::Fallback;
+        }
+        let mut cache = self.sibling_cache.borrow_mut();
+        let pool_idx = cache.ensure_parent(self, parent);
+        let e = cache.entries[node];
+        if e.elem_pos == 0 {
+            return SubsequentProbe::Known(false);
+        }
+        let node_idx = (e.elem_pos - 1) as usize;
+        if node_idx == 0 {
+            return SubsequentProbe::Known(false);
+        }
+        cache.sync_sub_memo(self);
+        let gen = cache.sub_memo_gen;
+        let base = SiblingCache::sub_set_base(parent, hash[0], at);
+        let parent_u32 = parent as u32;
+        let at_u16 = at as u16;
+        for way in 0..SUB_MEMO_WAYS {
+            let slot = cache.sub_memo[base + way];
+            if slot.gen == gen
+                && slot.parent == parent_u32
+                && slot.at == at_u16
+                && slot.hash0 == hash[0]
+                && slot.hash1 == hash[1]
+            {
+                if slot.first_match != NO_NODE_U32 {
+                    return SubsequentProbe::Known((slot.first_match as usize) < node_idx);
+                }
+                if node_idx <= slot.scanned_up_to as usize {
+                    return SubsequentProbe::Known(false);
+                }
+                return SubsequentProbe::Scan {
+                    parent,
+                    pool_idx,
+                    start: slot.scanned_up_to as usize,
+                    node_idx,
+                };
+            }
+        }
+        SubsequentProbe::Scan { parent, pool_idx, start: 0, node_idx }
+    }
+
+    #[inline]
+    pub(crate) fn sibling_elem_at(&self, pool_idx: usize, elem_idx: usize) -> Option<NodeId> {
+        self.sibling_cache
+            .borrow()
+            .parent_elems_pool
+            .get(pool_idx)
+            .and_then(|v| v.get(elem_idx).copied())
+    }
+
+    pub(crate) fn subsequent_record(
+        &self,
+        parent: NodeId,
+        hash: [u64; 2],
+        at: usize,
+        scanned_up_to: u32,
+        first_match: u32,
+    ) {
+        let mut cache = self.sibling_cache.borrow_mut();
+        cache.sync_sub_memo(self);
+        let gen = cache.sub_memo_gen;
+        let base = SiblingCache::sub_set_base(parent, hash[0], at);
+        let parent_u32 = parent as u32;
+        let at_u16 = at as u16;
+        for way in 0..SUB_MEMO_WAYS {
+            let slot = &mut cache.sub_memo[base + way];
+            if slot.gen == gen
+                && slot.parent == parent_u32
+                && slot.at == at_u16
+                && slot.hash0 == hash[0]
+                && slot.hash1 == hash[1]
+            {
+                slot.scanned_up_to = slot.scanned_up_to.max(scanned_up_to);
+                if first_match != NO_NODE_U32 {
+                    slot.first_match = slot.first_match.min(first_match);
+                }
+                return;
+            }
+        }
+        let target_way = if cache.sub_memo[base].gen != gen {
+            0
+        } else if cache.sub_memo[base + 1].gen != gen {
+            1
+        } else {
+            let w = (cache.sub_memo_toggle & 1) as usize;
+            cache.sub_memo_toggle = cache.sub_memo_toggle.wrapping_add(1);
+            w
+        };
+        cache.sub_memo[base + target_way] = SubMemoSlot {
+            gen,
+            parent: parent_u32,
+            at: at_u16,
+            hash0: hash[0],
+            hash1: hash[1],
+            scanned_up_to,
+            first_match,
+        };
     }
 
     /// First element with this tag in document order.
@@ -287,6 +710,7 @@ impl Dom {
     /// A node in no tree yet, for scripts to place with [`Dom::insert`].
     pub fn create(&mut self, kind: Kind) -> NodeId {
         self.query_cache.get_mut().element_created(self.nodes.len(), &kind, false);
+        self.sibling_cache.get_mut().node_created();
         self.nodes.push(Node { kind, parent: None, children: Vec::new() });
         self.nodes.len() - 1
     }
@@ -302,7 +726,10 @@ impl Dom {
     /// Takes a node out of its parent; it and its subtree stay in the arena, detached.
     pub fn detach(&mut self, node: NodeId) {
         self.query_cache.get_mut().tree_changed();
-        if let Some(p) = self.nodes[node].parent.take() { self.nodes[p].children.retain(|&c| c != node); }
+        if let Some(p) = self.nodes[node].parent.take() {
+            self.sibling_cache.get_mut().parent_changed(p);
+            self.nodes[p].children.retain(|&c| c != node);
+        }
     }
 
     /// Puts `child` under `parent`, before `before` when that is one of its children,
@@ -313,12 +740,14 @@ impl Dom {
         let at = before.and_then(|b| self.nodes[parent].children.iter().position(|&c| c == b)).unwrap_or(self.nodes[parent].children.len());
         self.nodes[parent].children.insert(at, child);
         self.nodes[child].parent = Some(parent);
+        self.sibling_cache.get_mut().parent_changed(parent);
         true
     }
 
     /// Detaches every child of `node`.
     pub fn clear(&mut self, node: NodeId) {
         self.query_cache.get_mut().tree_changed();
+        self.sibling_cache.get_mut().parent_changed(node);
         for c in core::mem::take(&mut self.nodes[node].children) { self.nodes[c].parent = None; }
     }
 
@@ -336,6 +765,7 @@ impl Dom {
                     attrs.push((String::from(name), String::from(value)));
                 }
             }
+            self.sibling_cache.get_mut().attr_changed();
         }
     }
 
@@ -344,6 +774,7 @@ impl Dom {
             let Some(i) = attrs.iter().position(|(n, _)| n == name) else { return };
             self.query_cache.get_mut().attr_changed(id, name, Some(&attrs[i].1), None);
             attrs.retain(|(n, _)| n != name);
+            self.sibling_cache.get_mut().attr_changed();
         }
     }
 

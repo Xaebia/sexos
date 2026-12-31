@@ -2,6 +2,7 @@
 /* Persistent VkPipelineCache envelope for Mesa NVK on SexOS. */
 #include "sexos_nvk_cache.h"
 
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -372,15 +373,17 @@ sexos_nvk_cache_load(const char *path,
       return false;
    }
 
-   /* Avoid allocating up to 16 MiB for truncated or oversized corrupt files. */
-   if (fseek(f, 0, SEEK_END) == 0) {
-      long total = ftell(f);
-      if (total < 0 ||
-          (uint64_t)total != (uint64_t)sizeof(hdr) + (uint64_t)hdr.payload_bytes ||
-          fseek(f, (long)sizeof(hdr), SEEK_SET) != 0) {
-         fclose(f);
-         return false;
-      }
+   /* Avoid allocating up to 16 MiB for truncated, oversized, or unseekable files. */
+   if (fseek(f, 0, SEEK_END) != 0) {
+      fclose(f);
+      return false;
+   }
+   long total = ftell(f);
+   if (total < 0 ||
+       (uint64_t)total != (uint64_t)sizeof(hdr) + (uint64_t)hdr.payload_bytes ||
+       fseek(f, (long)sizeof(hdr), SEEK_SET) != 0) {
+      fclose(f);
+      return false;
    }
 
    void *buf = malloc(hdr.payload_bytes);
@@ -427,6 +430,16 @@ write_envelope_excl(const char *target,
              fwrite(data, 1, size, f) == size;
    if (ok && fflush(f) != 0)
       ok = false;
+   /* Durability barrier before rename() so a power cut cannot expose a torn or
+    * zero-length cache envelope at `path`. */
+   if (ok) {
+      int rc;
+      do {
+         rc = fsync(fileno(f));
+      } while (rc != 0 && errno == EINTR);
+      if (rc != 0)
+         ok = false;
+   }
    if (fclose(f) != 0)
       ok = false;
    if (!ok)

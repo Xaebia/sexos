@@ -10,6 +10,7 @@
 //! can switch to these where they fit (metrics match Linen's sidebar: 28 px rows,
 //! 16 px icons, 16 px indent, Geist Medium 13 px).
 
+use alloc::collections::btree_map::Entry;
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -18,7 +19,10 @@ use sex_font::gamma::{blend_with, contrast_for};
 use sex_font::raster::{scratch_len, FX};
 use sex_font::{Font, Render, Synthetic, Weight};
 
-use crate::candy_ui::{draw_candy_button, draw_candy_toolbar, fill_rounded_rect, mix_rgb, ButtonState, ButtonStyle, CandyPalette};
+use crate::candy_ui::{
+    blend_const_rgb_span, draw_candy_button, draw_candy_toolbar, fill_rounded_rect, mix_rgb,
+    ButtonState, ButtonStyle, CandyPalette,
+};
 use crate::noir_ui::draw_noir_shadow;
 
 /// A rectangle in window pixels.
@@ -54,7 +58,16 @@ impl<'a> Canvas<'a> {
         let x1 = r.right().clamp(0, self.w as i32) as usize;
         let y0 = r.y.clamp(0, self.h as i32) as usize;
         let y1 = r.bottom().clamp(0, self.h as i32) as usize;
-        for y in y0..y1 { for p in &mut self.px[y * self.w + x0..y * self.w + x1] { *p = mix_rgb(*p, c, alpha); } }
+        if x0 >= x1 || y0 >= y1 { return; }
+        if alpha == 0 {
+            for y in y0..y1 {
+                for p in &mut self.px[y * self.w + x0..y * self.w + x1] { *p &= 0x00FF_FFFF; }
+            }
+            return;
+        }
+        for y in y0..y1 {
+            blend_const_rgb_span(&mut self.px[y * self.w + x0..y * self.w + x1], c, alpha);
+        }
     }
     pub fn round(&mut self, r: Rect, radius: i32, c: u32) { fill_rounded_rect(self.px, self.w, self.h, r.x, r.y, r.w, r.h, radius, c); }
     pub fn hline(&mut self, x: i32, y: i32, w: i32, c: u32) { self.fill(Rect::new(x, y, w, 1), c); }
@@ -155,25 +168,35 @@ impl Ink {
                 let phase = ((frac * 4) / FX).clamp(0, 3) as u64;
                 let sub = (phase as i32 * FX / 4) + pad as i32 * FX;
                 let key = (fi as u64) << 60 | (render.darken as u64) << 59 | (ch as u64 & 0x1f_ffff) << 32 | (px_size as u64) << 16 | phase << 8 | gw as u64;
-                if !self.glyphs.contains_key(&key) {
-                    let mut out = vec![0u8; gw * line_h];
-                    self.acc.fill(0);
-                    if !f.draw_rendered(id, size, sub, asc + FX, gw, line_h, &mut self.acc, &mut out, Synthetic::NONE, render) { out.fill(0); }
-                    if self.glyphs.len() > 6000 { self.glyphs.clear(); }
-                    self.glyphs.insert(key, out);
+                if self.glyphs.len() > 6000 && !self.glyphs.contains_key(&key) {
+                    self.glyphs.clear();
                 }
-                let cov = &self.glyphs[&key];
-                for row in 0..line_h {
-                    let py = y + row as i32;
-                    if py < 0 || py >= c.h as i32 { continue; }
-                    let off = py as usize * c.w;
-                    for col in 0..gw {
-                        let pxx = gx0 + col as i32;
-                        if pxx < x || pxx >= limit || pxx < 0 { continue; }
-                        let a = cov[row * gw + col];
-                        if a == 0 { continue; }
-                        let i = off + pxx as usize;
-                        c.px[i] = blend_with(color, c.px[i], a, k) & 0x00FF_FFFF;
+                let cov = match self.glyphs.entry(key) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => {
+                        let mut out = vec![0u8; gw * line_h];
+                        self.acc.fill(0);
+                        if !f.draw_rendered(id, size, sub, asc + FX, gw, line_h, &mut self.acc, &mut out, Synthetic::NONE, render) {
+                            out.fill(0);
+                        }
+                        e.insert(out)
+                    }
+                };
+                let r0 = (-y).max(0) as usize;
+                let r1 = (c.h as i32 - y).clamp(0, line_h as i32) as usize;
+                let min_px = x.max(0);
+                let c0 = (min_px - gx0).max(0) as usize;
+                let c1 = (limit - gx0).clamp(0, gw as i32) as usize;
+                if r0 < r1 && c0 < c1 {
+                    for row in r0..r1 {
+                        let off = (y + row as i32) as usize * c.w;
+                        let grow = row * gw;
+                        for col in c0..c1 {
+                            let a = cov[grow + col];
+                            if a == 0 { continue; }
+                            let i = off + (gx0 + col as i32) as usize;
+                            c.px[i] = blend_with(color, c.px[i], a, k) & 0x00FF_FFFF;
+                        }
                     }
                 }
             }
@@ -184,17 +207,107 @@ impl Ink {
     }
 
     /// Like [`Ink::text`], but ends in "…" when it does not fit.
+    /// Single-pass O(N) prefix-width scan matching exact kerning and UTF-8 boundaries.
     #[allow(clippy::too_many_arguments)]
     pub fn text_fit(&mut self, c: &mut Canvas, x: i32, y: i32, max_w: i32, px: i32, face: Face, color: u32, text: &str) -> i32 {
-        if self.measure(face, px, text) <= max_w { return self.text(c, x, y, max_w, px, face, color, text); }
-        let ell = self.measure(face, px, "…");
-        let mut end = text.len();
-        while end > 0 {
-            end = text[..end].char_indices().last().map_or(0, |(i, _)| i);
-            if self.measure(face, px, &text[..end]) + ell <= max_w { break; }
+        if text.is_empty() {
+            return x;
         }
-        let e = self.text(c, x, y, max_w, px, face, color, &text[..end]);
+        let Some(font) = self.font(face) else {
+            let full_w = text.chars().count() as i32 * px * 6 / 10;
+            if full_w <= max_w {
+                return self.text(c, x, y, max_w, px, face, color, text);
+            }
+            let ell = px * 6 / 10;
+            let mut end = 0usize;
+            let mut count = 0i32;
+            for (idx, ch) in text.char_indices() {
+                let next = idx + ch.len_utf8();
+                if next == text.len() { break; }
+                count += 1;
+                if count * px * 6 / 10 + ell <= max_w {
+                    end = next;
+                }
+            }
+            let e = self.text(c, x, y, max_w, px, face, color, &text[..end]);
+            return self.text(c, e, y, max_w - (e - x), px, face, color, "…");
+        };
+        let size = (px.clamp(6, 40) as u32) * 64;
+        let bold = face == Face::SemiBold;
+        let ell_adv = match sex_font::stack::pick(font, '…', bold) {
+            Some((f, id, _)) => f.advance(id, size),
+            None => (px / 2) * FX,
+        };
+        let ell = (ell_adv + FX - 1) / FX;
+        let mut pen = 0i32;
+        let mut prev = None;
+        let mut last_fit = 0usize;
+        for (idx, ch) in text.char_indices() {
+            let next = idx + ch.len_utf8();
+            match sex_font::stack::pick(font, ch, bold) {
+                Some((f, id, n)) => {
+                    if let Some((pn, p)) = prev {
+                        if pn == n { pen += f.kerning(p, id, size); }
+                    }
+                    pen += f.advance(id, size);
+                    prev = Some((n, id));
+                }
+                None => {
+                    pen += (px / 2) * FX;
+                    prev = None;
+                }
+            }
+            if next < text.len() && (pen + FX - 1) / FX + ell <= max_w {
+                last_fit = next;
+            }
+        }
+        if (pen + FX - 1) / FX <= max_w {
+            return self.text(c, x, y, max_w, px, face, color, text);
+        }
+        let e = self.text(c, x, y, max_w, px, face, color, &text[..last_fit]);
         self.text(c, e, y, max_w - (e - x), px, face, color, "…")
+    }
+
+    /// Single-pass O(N) backward suffix scan returning `(start, width)` for the smallest
+    /// UTF-8 byte offset `start <= text.len()` where `measure(face, px, &text[start..]) <= limit`.
+    fn fit_suffix_start(&self, face: Face, px: i32, text: &str, limit: i32) -> (usize, i32) {
+        let Some(font) = self.font(face) else {
+            let mut best = (text.len(), 0);
+            let mut count = 0i32;
+            for (idx, _) in text.char_indices().rev() {
+                count += 1;
+                let w = count * px * 6 / 10;
+                if w <= limit {
+                    best = (idx, w);
+                }
+            }
+            return best;
+        };
+        let size = (px.clamp(6, 40) as u32) * 64;
+        let bold = face == Face::SemiBold;
+        let mut pen = 0i32;
+        let mut next_glyph = None;
+        let mut best = (text.len(), 0);
+        for (idx, ch) in text.char_indices().rev() {
+            match sex_font::stack::pick(font, ch, bold) {
+                Some((f, id, n)) => {
+                    if let Some((nn, nid)) = next_glyph {
+                        if nn == n { pen += f.kerning(id, nid, size); }
+                    }
+                    pen += f.advance(id, size);
+                    next_glyph = Some((n, id));
+                }
+                None => {
+                    pen += (px / 2) * FX;
+                    next_glyph = None;
+                }
+            }
+            let w = (pen + FX - 1) / FX;
+            if w <= limit {
+                best = (idx, w);
+            }
+        }
+        best
     }
 
     /// Draws `text` vertically centred in `r`, starting at its left plus `pad`.
@@ -218,28 +331,38 @@ impl Ink {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for b in name.bytes().chain([kind as u8, side as u8]) { h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3); }
         let key = (h, color);
-        if !self.icons.contains_key(&key) {
-            let (acc_len, mask_len) = sex_icons::scratch(side);
-            let mut acc = vec![0i32; acc_len];
-            let mut mask = vec![0u8; mask_len];
-            let mut out = vec![0u32; side * side];
-            let pal = sex_icons::Palette::with_ink(color);
-            if !sex_icons::draw(kind, name, side, &pal, &mut acc, &mut mask, &mut out) { return false; }
-            if self.icons.len() > 512 { self.icons.clear(); }
-            self.icons.insert(key, out);
+        if self.icons.len() > 512 && !self.icons.contains_key(&key) {
+            self.icons.clear();
         }
-        let img = &self.icons[&key];
-        for row in 0..side {
-            let py = y + row as i32;
-            if py < 0 || py >= c.h as i32 { continue; }
-            for col in 0..side {
-                let pxx = x + col as i32;
-                if pxx < 0 || pxx >= c.w as i32 { continue; }
-                let s = img[row * side + col];
-                let a = (s >> 24) as u8;
-                if a == 0 { continue; }
-                let i = py as usize * c.w + pxx as usize;
-                c.px[i] = mix_rgb(c.px[i], s & 0xFF_FFFF, a);
+        let img = match self.icons.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let (acc_len, mask_len) = sex_icons::scratch(side);
+                let mut acc = vec![0i32; acc_len];
+                let mut mask = vec![0u8; mask_len];
+                let mut out = vec![0u32; side * side];
+                let pal = sex_icons::Palette::with_ink(color);
+                if !sex_icons::draw(kind, name, side, &pal, &mut acc, &mut mask, &mut out) {
+                    return false;
+                }
+                e.insert(out)
+            }
+        };
+        let r0 = (-y).max(0) as usize;
+        let r1 = (c.h as i32 - y).clamp(0, side as i32) as usize;
+        let c0 = (-x).max(0) as usize;
+        let c1 = (c.w as i32 - x).clamp(0, side as i32) as usize;
+        if r0 < r1 && c0 < c1 {
+            for row in r0..r1 {
+                let off = (y + row as i32) as usize * c.w;
+                let irow = row * side;
+                for col in c0..c1 {
+                    let s = img[irow + col];
+                    let a = (s >> 24) as u8;
+                    if a == 0 { continue; }
+                    let i = off + (x + col as i32) as usize;
+                    c.px[i] = mix_rgb(c.px[i], s & 0xFF_FFFF, a);
+                }
             }
         }
         true
@@ -365,15 +488,12 @@ pub fn text_field(c: &mut Canvas, ink: &mut Ink, pal: &CandyPalette, r: Rect, ic
     if text.is_empty() {
         ink.label(c, inner, 0, 13, Face::Regular, pal.text_disabled, placeholder);
     } else {
-        // Keep the caret in view: drop leading characters until it fits.
+        // Keep the caret in view: drop leading characters until it fits (single O(N) pass).
         let at = caret.unwrap_or(text.len()).min(text.len());
-        let mut start = 0;
-        while start < at && ink.measure(Face::Regular, 13, &text[start..at]) > inner.w - 4 {
-            start += text[start..].chars().next().map_or(1, |ch| ch.len_utf8());
-        }
+        let (start, caret_w) = ink.fit_suffix_start(Face::Regular, 13, &text[..at], inner.w - 4);
         ink.label(c, inner, 0, 13, Face::Regular, pal.text, &text[start..]);
-        if let Some(at) = caret {
-            let cx = inner.x + ink.measure(Face::Regular, 13, &text[start..at.min(text.len())]);
+        if caret.is_some() {
+            let cx = inner.x + caret_w;
             c.fill(Rect::new(cx, r.y + 6, 2, r.h - 12), pal.accent);
         }
     }

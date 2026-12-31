@@ -62,15 +62,16 @@ pub struct Decoder {
     params: [u32; 5],
     np: usize,
     repeat: usize,
+    cap: usize,
 }
 
 impl Decoder {
-    pub fn new(params: &[u16]) -> Self {
+    pub fn with_cap(params: &[u16], cap: usize) -> Self {
         let mut palette = vec![0u32; REGISTERS];
         for (i, &(r, g, b)) in VT340.iter().enumerate() { palette[i] = rgb_pct(r as u32, g as u32, b as u32); }
         Decoder {
             palette, color: 0, transparent: params.get(1) == Some(&1), x: 0, band: 0, pixels: Vec::new(), bw: 0, bh: 0,
-            w: 0, h: 0, raster: (0, 0), cmd: 0, params: [0; 5], np: 0, repeat: 1,
+            w: 0, h: 0, raster: (0, 0), cmd: 0, params: [0; 5], np: 0, repeat: 1, cap,
         }
     }
 
@@ -110,12 +111,22 @@ impl Decoder {
 
     fn grow(&mut self, w: usize, h: usize) -> bool {
         if w > MAX_SIDE || h > MAX_SIDE { return false; }
+        if w.checked_mul(h).and_then(|px| px.checked_mul(4)).is_none_or(|b| b > self.cap) { return false; }
         if w <= self.bw && h <= self.bh { return true; }
-        let (nw, nh) = (w.max(self.bw).next_power_of_two().clamp(64, MAX_SIDE), h.max(self.bh).next_power_of_two().clamp(64, MAX_SIDE));
-        let (nw, nh) = (nw.max(w), nh.max(h));
+        let (mut nw, mut nh) = (w.max(self.bw).next_power_of_two().clamp(64, MAX_SIDE), h.max(self.bh).next_power_of_two().clamp(64, MAX_SIDE));
+        nw = nw.max(w);
+        nh = nh.max(h);
+        if nw.checked_mul(nh).and_then(|px| px.checked_mul(4)).is_none_or(|b| b > self.cap) {
+            nw = w.max(self.bw);
+            nh = h.max(self.bh);
+            if nw.checked_mul(nh).and_then(|px| px.checked_mul(4)).is_none_or(|b| b > self.cap) {
+                return false;
+            }
+        }
         let mut next: Vec<u32> = Vec::new();
-        if next.try_reserve_exact(nw * nh).is_err() { return false; }
-        next.resize(nw * nh, 0);
+        let Some(total) = nw.checked_mul(nh) else { return false };
+        if next.try_reserve_exact(total).is_err() { return false; }
+        next.resize(total, 0);
         for y in 0..self.bh { next[y * nw..y * nw + self.bw].copy_from_slice(&self.pixels[y * self.bw..(y + 1) * self.bw]); }
         self.pixels = next;
         self.bw = nw;
@@ -146,11 +157,17 @@ impl Decoder {
         let (w, h) = (self.w.max(self.raster.0), self.h.max(self.raster.1));
         if w == 0 || h == 0 || !self.grow(w, h) { return None; }
         let bg = if self.transparent { 0 } else { 0xFF00_0000 | self.palette[0] };
-        let mut pixels = Vec::new();
-        if pixels.try_reserve_exact(w * h).is_err() { return None; }
-        for y in 0..h {
-            pixels.extend(self.pixels[y * self.bw..y * self.bw + w].iter().map(|&p| if p >> 24 == 0 { bg } else { p }));
-        }
+        let pixels = if w == self.bw && h == self.bh {
+            for p in &mut self.pixels { if *p >> 24 == 0 { *p = bg; } }
+            self.pixels
+        } else {
+            let mut out = Vec::new();
+            if out.try_reserve_exact(w * h).is_err() { return None; }
+            for y in 0..h {
+                out.extend(self.pixels[y * self.bw..y * self.bw + w].iter().map(|&p| if p >> 24 == 0 { bg } else { p }));
+            }
+            out
+        };
         Some(Image { id: 0, number: 0, width: w, height: h, pixels })
     }
 }
@@ -159,7 +176,8 @@ impl Screen {
     /// `DCS ... q`: a sixel image starts.
     pub(crate) fn sixel_start(&mut self, params: &vte::Params) {
         let p: Vec<u16> = params.iter().map(|p| p[0]).collect();
-        self.images.sixel = Some(Decoder::new(&p));
+        let cap = self.images.cap;
+        self.images.sixel = Some(Decoder::with_cap(&p, cap));
     }
     pub(crate) fn sixel_put(&mut self, byte: u8) { if let Some(d) = self.images.sixel.as_mut() { d.put(byte); } }
     /// The image is complete: show it at the cursor.

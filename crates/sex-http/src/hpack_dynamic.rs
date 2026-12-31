@@ -14,7 +14,11 @@
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-use crate::h2_h3_mux::{hpack_static_get, hpack_static_lookup, HpackStaticMatch, HPACK_STATIC_TABLE};
+use crate::h2::hpack::{
+    huffman_decode_into_raw, huffman_encode as h2_huffman_encode, huffman_len as h2_huffman_len,
+    static_lookup, HuffmanDecodeError, StaticMatch,
+};
+use crate::h2_h3_mux::{hpack_static_get, HPACK_STATIC_TABLE};
 
 /// Per-entry overhead in RFC 7541 §4.1 dynamic table size accounting (32 octets).
 pub const HPACK_ENTRY_OVERHEAD: usize = 32;
@@ -24,9 +28,6 @@ pub const DEFAULT_DYNAMIC_TABLE_SIZE: usize = 4096;
 
 /// Number of entries in the RFC 7541 Appendix A static table.
 pub const STATIC_TABLE_LEN: usize = HPACK_STATIC_TABLE.len();
-
-/// Symbol index reserved for EOS in RFC 7541 Appendix B.
-const HUFFMAN_EOS_SYMBOL: u16 = 256;
 
 /// RFC 7541 Appendix B Huffman table: `(code, bit_len)` for octets `0..=255` and EOS (`256`).
 pub const HUFFMAN_CODES: [(u32, u8); 257] = [
@@ -97,61 +98,6 @@ pub const HUFFMAN_CODES: [(u32, u8); 257] = [
     (0x3fffffff, 30),
 ];
 
-/// Compile-time canonical Huffman decode lookup tables (zero heap, O(1) per bit length).
-struct CanonicalDecodeTable {
-    first_code: [u32; 31],
-    count: [u16; 31],
-    offset: [u16; 31],
-    symbols: [u16; 257],
-}
-
-const fn build_canonical_decode_table() -> CanonicalDecodeTable {
-    let mut first_code = [u32::MAX; 31];
-    let mut count = [0u16; 31];
-    let mut offset = [0u16; 31];
-    let mut symbols = [0u16; 257];
-
-    // Pass 1: count symbols per bit length and find the minimum code for each length.
-    let mut sym = 0usize;
-    while sym < 257 {
-        let (code, len) = HUFFMAN_CODES[sym];
-        let l = len as usize;
-        count[l] += 1;
-        if code < first_code[l] {
-            first_code[l] = code;
-        }
-        sym += 1;
-    }
-
-    // Pass 2: compute prefix-sum offsets into `symbols`.
-    let mut running = 0u16;
-    let mut l = 0usize;
-    while l <= 30 {
-        offset[l] = running;
-        running += count[l];
-        l += 1;
-    }
-
-    // Pass 3: place each symbol directly at `offset[len] + (code - first_code[len])`.
-    sym = 0;
-    while sym < 257 {
-        let (code, len) = HUFFMAN_CODES[sym];
-        let l = len as usize;
-        let slot = (offset[l] as usize) + ((code - first_code[l]) as usize);
-        symbols[slot] = sym as u16;
-        sym += 1;
-    }
-
-    CanonicalDecodeTable {
-        first_code,
-        count,
-        offset,
-        symbols,
-    }
-}
-
-static CANONICAL_DECODE: CanonicalDecodeTable = build_canonical_decode_table();
-
 /// Errors returned by RFC 7541 Huffman and HPACK dynamic codecs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HpackError {
@@ -174,126 +120,55 @@ pub enum HpackError {
 }
 
 // ============================================================================
-// RFC 7541 Appendix B Canonical Huffman Encoder & Decoder
+// RFC 7541 Appendix B Canonical Huffman Encoder & Decoder (Shared 10-bit LUT)
 // ============================================================================
 
 /// Returns the exact byte length of `input` when Huffman-encoded per RFC 7541 Appendix B.
 #[inline]
 pub fn huffman_encoded_len(input: &[u8]) -> usize {
-    let mut total_bits = 0usize;
-    for &b in input {
-        total_bits += HUFFMAN_CODES[b as usize].1 as usize;
-    }
-    total_bits.div_ceil(8)
+    h2_huffman_len(input)
 }
 
 /// Encodes `input` using the RFC 7541 Appendix B Huffman code, appending to `out`.
 ///
 /// Pads any trailing partial octet with the most significant bits of EOS (all `1` bits).
+#[inline]
 pub fn huffman_encode_into(input: &[u8], out: &mut Vec<u8>) {
-    out.reserve(huffman_encoded_len(input));
-    let mut acc: u64 = 0;
-    let mut bits: u32 = 0;
-
-    for &b in input {
-        let (code, len) = HUFFMAN_CODES[b as usize];
-        acc = (acc << len) | (code as u64);
-        bits += len as u32;
-        while bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-
-    if bits > 0 {
-        let pad_bits = 8 - bits;
-        let pad_mask = (1u8 << pad_bits) - 1;
-        out.push(((acc as u8) << pad_bits) | pad_mask);
-    }
+    h2_huffman_encode(out, input);
 }
 
 /// Encodes `input` using the RFC 7541 Appendix B Huffman code into a newly allocated `Vec<u8>`.
 pub fn huffman_encode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(huffman_encoded_len(input));
-    huffman_encode_into(input, &mut out);
+    let mut out = Vec::new();
+    h2_huffman_encode(&mut out, input);
     out
 }
 
 /// Decodes RFC 7541 Appendix B Huffman-encoded bytes into `out`, enforcing `max_out_len`.
 ///
+/// Reuses the shared 10-bit canonical Huffman LUT decoder from `crate::h2::hpack`.
 /// Strictly validates RFC 7541 §5.2:
 /// - Rejects any occurrence of the 30-bit EOS symbol in the payload.
 /// - Rejects trailing padding strictly longer than 7 bits.
 /// - Rejects trailing padding containing any `0` bit (must be MSB of EOS, i.e. all `1`s).
 /// - Never panics on any malformed or arbitrary byte slice.
+#[inline]
 pub fn huffman_decode_into(
     input: &[u8],
     out: &mut Vec<u8>,
     max_out_len: usize,
 ) -> Result<(), HpackError> {
-    let start_len = out.len();
-    let mut acc: u64 = 0;
-    let mut bits: u32 = 0;
-
-    for &byte in input {
-        acc = (acc << 8) | (byte as u64);
-        bits += 8;
-
-        'decode_sym: while bits >= 5 {
-            let max_len = bits.min(30) as usize;
-            for len in 5..=max_len {
-                let count = CANONICAL_DECODE.count[len];
-                if count == 0 {
-                    continue;
-                }
-                let shift = bits - (len as u32);
-                let mask = (1u64 << len) - 1;
-                let code = ((acc >> shift) & mask) as u32;
-                let first = CANONICAL_DECODE.first_code[len];
-                if code >= first {
-                    let delta = code - first;
-                    if delta < (count as u32) {
-                        let slot = (CANONICAL_DECODE.offset[len] as usize) + (delta as usize);
-                        let sym = CANONICAL_DECODE.symbols[slot];
-                        if sym == HUFFMAN_EOS_SYMBOL {
-                            return Err(HpackError::HuffmanEosInData);
-                        }
-                        if out.len() - start_len >= max_out_len {
-                            return Err(HpackError::LimitExceeded);
-                        }
-                        out.push(sym as u8);
-                        bits -= len as u32;
-                        acc &= if bits == 0 { 0 } else { (1u64 << bits) - 1 };
-                        continue 'decode_sym;
-                    }
-                }
-            }
-            if bits >= 30 {
-                return Err(HpackError::HuffmanInvalidCode);
-            }
-            break;
-        }
-    }
-
-    // RFC 7541 §5.2: padding must be <= 7 bits and consist solely of 1-bits (MSB of EOS).
-    if bits > 7 {
-        return Err(HpackError::HuffmanInvalidPadding);
-    }
-    if bits > 0 {
-        let expected_eos_pad = (1u64 << bits) - 1;
-        let rem = acc & expected_eos_pad;
-        if rem != expected_eos_pad {
-            return Err(HpackError::HuffmanInvalidPadding);
-        }
-    }
-
-    Ok(())
+    huffman_decode_into_raw(input, out, max_out_len).map_err(|e| match e {
+        HuffmanDecodeError::EosInData => HpackError::HuffmanEosInData,
+        HuffmanDecodeError::InvalidPadding => HpackError::HuffmanInvalidPadding,
+        HuffmanDecodeError::InvalidCode => HpackError::HuffmanInvalidCode,
+        HuffmanDecodeError::LimitExceeded => HpackError::LimitExceeded,
+    })
 }
 
 /// Decodes RFC 7541 Appendix B Huffman-encoded bytes into a newly allocated `Vec<u8>`.
 pub fn huffman_decode(input: &[u8]) -> Result<Vec<u8>, HpackError> {
-    // Worst-case expansion is 8/5 = 1.6x (5-bit symbols), capped conservatively.
-    let mut out = Vec::with_capacity(input.len().saturating_mul(2));
+    let mut out = Vec::new();
     huffman_decode_into(input, &mut out, usize::MAX)?;
     Ok(out)
 }
@@ -313,11 +188,66 @@ pub enum HpackTableMatch {
     None,
 }
 
-/// RFC 7541 §4 FIFO Dynamic Header Table with exact `name.len() + value.len() + 32` accounting.
+#[inline]
+fn hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        i += 8;
+    }
+    while i < bytes.len() {
+        h = (h.rotate_left(5) ^ bytes[i] as u64).wrapping_mul(K);
+        i += 1;
+    }
+    h ^ (h >> 32)
+}
+
+#[inline]
+fn hash_name(name: &[u8]) -> u64 {
+    hash_bytes(name.len() as u64, name)
+}
+
+#[inline]
+fn hash_pair(name_hash: u64, value: &[u8]) -> u64 {
+    hash_bytes(
+        name_hash ^ (value.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        value,
+    )
+}
+
+#[derive(Clone, Debug)]
+struct DynEntry {
+    name: Vec<u8>,
+    value: Vec<u8>,
+    name_hash: u64,
+    pair_hash: u64,
+}
+
+/// RFC 7541 §4 FIFO Dynamic Header Table with exact `name.len() + value.len() + 32` accounting
+/// and O(1) open-addressed exact/name hash indexes.
 #[derive(Clone, Debug)]
 pub struct DynamicTable {
     /// Front (`index 0`) is the newest entry (HPACK index 62); back is the oldest (evicted first).
-    entries: VecDeque<(Vec<u8>, Vec<u8>)>,
+    entries: VecDeque<DynEntry>,
+    /// Monotonic insertion sequence counter (starts at 1; `0` denotes an empty hash slot).
+    next_seq: u64,
+    /// Open-addressed linear-probing index: `(name, value) -> newest seq`.
+    pair_slots: Vec<u64>,
+    pair_count: usize,
+    /// Open-addressed linear-probing index: `name -> newest seq`.
+    name_slots: Vec<u64>,
+    name_count: usize,
     current_size: usize,
     max_size: usize,
     evictions: u64,
@@ -328,6 +258,11 @@ impl DynamicTable {
     pub fn new(max_size: usize) -> Self {
         Self {
             entries: VecDeque::new(),
+            next_seq: 1,
+            pair_slots: Vec::new(),
+            pair_count: 0,
+            name_slots: Vec::new(),
+            name_count: 0,
             current_size: 0,
             max_size,
             evictions: 0,
@@ -377,17 +312,117 @@ impl DynamicTable {
         self.evictions
     }
 
-    /// Evicts oldest entries (FIFO from back) until `current_size <= target_size`.
-    fn evict_to(&mut self, target_size: usize) {
-        while self.current_size > target_size {
-            if let Some((n, v)) = self.entries.pop_back() {
-                let sz = Self::entry_size(&n, &v);
-                self.current_size = self.current_size.saturating_sub(sz);
-                self.evictions = self.evictions.saturating_add(1);
-            } else {
-                self.current_size = 0;
+    /// Removes `target_seq` from an open-addressed linear-probing slot table using
+    /// backward-shift deletion (preserving zero tombstones).
+    fn remove_seq_from_slots(
+        slots: &mut [u64],
+        entries: &VecDeque<DynEntry>,
+        newest: u64,
+        target_seq: u64,
+        target_hash: u64,
+        get_hash: impl Fn(&DynEntry) -> u64,
+    ) -> bool {
+        if slots.is_empty() {
+            return false;
+        }
+        let mask = slots.len() - 1;
+        let mut idx = (target_hash as usize) & mask;
+        loop {
+            let s = slots[idx];
+            if s == 0 {
+                return false;
+            }
+            if s == target_seq {
                 break;
             }
+            idx = (idx + 1) & mask;
+        }
+        let mut hole = idx;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let s = slots[cur];
+            if s == 0 {
+                slots[hole] = 0;
+                return true;
+            }
+            let e = &entries[(newest - s) as usize];
+            let ideal = (get_hash(e) as usize) & mask;
+            if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
+                slots[hole] = s;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+
+    fn grow_slots(
+        slots: &mut Vec<u64>,
+        entries: &VecDeque<DynEntry>,
+        newest: u64,
+        get_hash: impl Fn(&DynEntry) -> u64,
+    ) {
+        let new_cap = if slots.is_empty() { 16 } else { slots.len() * 2 };
+        let mut new_slots = alloc::vec![0u64; new_cap];
+        let mask = new_cap - 1;
+        for &s in slots.iter() {
+            if s != 0 {
+                let e = &entries[(newest - s) as usize];
+                let mut idx = (get_hash(e) as usize) & mask;
+                while new_slots[idx] != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = s;
+            }
+        }
+        *slots = new_slots;
+    }
+
+    /// Evicts oldest entries (FIFO from back) until `current_size <= target_size`.
+    fn evict_to(&mut self, target_size: usize) {
+        if target_size == 0 {
+            let evicted = self.entries.len() as u64;
+            self.entries.clear();
+            self.current_size = 0;
+            self.evictions = self.evictions.saturating_add(evicted);
+            self.pair_slots.fill(0);
+            self.name_slots.fill(0);
+            self.pair_count = 0;
+            self.name_count = 0;
+            return;
+        }
+        while self.current_size > target_size {
+            let Some(oldest_entry) = self.entries.back() else {
+                self.current_size = 0;
+                break;
+            };
+            let evicted_seq = self.next_seq - self.entries.len() as u64;
+            let newest = self.next_seq - 1;
+            let nh = oldest_entry.name_hash;
+            let ph = oldest_entry.pair_hash;
+            let sz = Self::entry_size(&oldest_entry.name, &oldest_entry.value);
+            if Self::remove_seq_from_slots(
+                &mut self.pair_slots,
+                &self.entries,
+                newest,
+                evicted_seq,
+                ph,
+                |e| e.pair_hash,
+            ) {
+                self.pair_count -= 1;
+            }
+            if Self::remove_seq_from_slots(
+                &mut self.name_slots,
+                &self.entries,
+                newest,
+                evicted_seq,
+                nh,
+                |e| e.name_hash,
+            ) {
+                self.name_count -= 1;
+            }
+            self.entries.pop_back();
+            self.current_size = self.current_size.saturating_sub(sz);
+            self.evictions = self.evictions.saturating_add(1);
         }
     }
 
@@ -406,8 +441,67 @@ impl DynamicTable {
         }
         let target = self.max_size - sz;
         self.evict_to(target);
-        self.entries.push_front((name, value));
+
+        let nh = hash_name(&name);
+        let ph = hash_pair(nh, &value);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+
+        self.entries.push_front(DynEntry {
+            name,
+            value,
+            name_hash: nh,
+            pair_hash: ph,
+        });
         self.current_size += sz;
+
+        // Maintain load factor <= 0.5 on both open-addressed indexes.
+        if (self.pair_count + 1) * 2 > self.pair_slots.len() {
+            Self::grow_slots(&mut self.pair_slots, &self.entries, seq, |e| e.pair_hash);
+        }
+        if (self.name_count + 1) * 2 > self.name_slots.len() {
+            Self::grow_slots(&mut self.name_slots, &self.entries, seq, |e| e.name_hash);
+        }
+
+        let inserted = &self.entries[0];
+
+        // Upsert `(name, value) -> newest seq`. Because eviction is strictly FIFO,
+        // a newer duplicate always outlives an older one.
+        let pmask = self.pair_slots.len() - 1;
+        let mut pidx = (ph as usize) & pmask;
+        loop {
+            let s = self.pair_slots[pidx];
+            if s == 0 {
+                self.pair_slots[pidx] = seq;
+                self.pair_count += 1;
+                break;
+            }
+            let e = &self.entries[(seq - s) as usize];
+            if e.pair_hash == ph && e.name == inserted.name && e.value == inserted.value {
+                self.pair_slots[pidx] = seq;
+                break;
+            }
+            pidx = (pidx + 1) & pmask;
+        }
+
+        // Upsert `name -> newest seq`.
+        let nmask = self.name_slots.len() - 1;
+        let mut nidx = (nh as usize) & nmask;
+        loop {
+            let s = self.name_slots[nidx];
+            if s == 0 {
+                self.name_slots[nidx] = seq;
+                self.name_count += 1;
+                break;
+            }
+            let e = &self.entries[(seq - s) as usize];
+            if e.name_hash == nh && e.name == inserted.name {
+                self.name_slots[nidx] = seq;
+                break;
+            }
+            nidx = (nidx + 1) & nmask;
+        }
+
         true
     }
 
@@ -427,7 +521,7 @@ impl DynamicTable {
     pub fn get(&self, dynamic_index: usize) -> Option<(&[u8], &[u8])> {
         self.entries
             .get(dynamic_index)
-            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+            .map(|e| (e.name.as_slice(), e.value.as_slice()))
     }
 
     /// Looks up a 1-based HPACK index across the combined static (1..=61) + dynamic (62..) space.
@@ -444,39 +538,67 @@ impl DynamicTable {
 
     /// Searches static + dynamic tables for an exact `(name, value)` match, or else a `name`-only match.
     pub fn lookup(&self, name: &[u8], value: &[u8]) -> HpackTableMatch {
-        let mut name_only: Option<usize> = None;
+        let static_name = match static_lookup(name, value) {
+            StaticMatch::Exact(idx) if !value.is_empty() => return HpackTableMatch::Exact(idx),
+            StaticMatch::Exact(idx) | StaticMatch::NameOnly(idx) => Some(idx),
+            StaticMatch::None => None,
+        };
 
-        if let (Ok(ns), Ok(vs)) = (core::str::from_utf8(name), core::str::from_utf8(value)) {
-            match hpack_static_lookup(ns, vs) {
-                HpackStaticMatch::Exact(idx) => return HpackTableMatch::Exact(idx as usize),
-                HpackStaticMatch::NameOnly(idx) => name_only = Some(idx as usize),
-                HpackStaticMatch::None => {}
+        if self.entries.is_empty() || self.pair_slots.is_empty() {
+            return match static_name {
+                Some(idx) => HpackTableMatch::NameOnly(idx),
+                None => HpackTableMatch::None,
+            };
+        }
+
+        let newest = self.next_seq - 1;
+        let nh = hash_name(name);
+        let ph = hash_pair(nh, value);
+
+        // O(1) exact `(name, value)` probe.
+        let pmask = self.pair_slots.len() - 1;
+        let mut pidx = (ph as usize) & pmask;
+        loop {
+            let s = self.pair_slots[pidx];
+            if s == 0 {
+                break;
             }
-        }
-
-        for (i, (en, ev)) in self.entries.iter().enumerate() {
-            if en.as_slice() == name {
-                let hpack_idx = STATIC_TABLE_LEN + 1 + i;
-                if ev.as_slice() == value {
-                    return HpackTableMatch::Exact(hpack_idx);
-                }
-                if name_only.is_none() {
-                    name_only = Some(hpack_idx);
-                }
+            let dyn_idx = (newest - s) as usize;
+            let e = &self.entries[dyn_idx];
+            if e.pair_hash == ph && e.name.as_slice() == name && e.value.as_slice() == value {
+                return HpackTableMatch::Exact(STATIC_TABLE_LEN + 1 + dyn_idx);
             }
+            pidx = (pidx + 1) & pmask;
         }
 
-        match name_only {
-            Some(idx) => HpackTableMatch::NameOnly(idx),
-            None => HpackTableMatch::None,
+        if let Some(idx) = static_name {
+            return HpackTableMatch::NameOnly(idx);
         }
+
+        // O(1) `name`-only probe.
+        let nmask = self.name_slots.len() - 1;
+        let mut nidx = (nh as usize) & nmask;
+        loop {
+            let s = self.name_slots[nidx];
+            if s == 0 {
+                break;
+            }
+            let dyn_idx = (newest - s) as usize;
+            let e = &self.entries[dyn_idx];
+            if e.name_hash == nh && e.name.as_slice() == name {
+                return HpackTableMatch::NameOnly(STATIC_TABLE_LEN + 1 + dyn_idx);
+            }
+            nidx = (nidx + 1) & nmask;
+        }
+
+        HpackTableMatch::None
     }
 
     /// Iterates over dynamic entries from newest (index 62) to oldest.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.entries
             .iter()
-            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+            .map(|e| (e.name.as_slice(), e.value.as_slice()))
     }
 }
 
@@ -549,7 +671,7 @@ fn decode_string(input: &[u8], pos: &mut usize, max_len: usize) -> Result<Vec<u8
     *pos = end;
 
     if is_huffman {
-        let mut out = Vec::with_capacity(raw.len().saturating_mul(2).min(max_len));
+        let mut out = Vec::new();
         huffman_decode_into(raw, &mut out, max_len)?;
         Ok(out)
     } else {
@@ -726,7 +848,7 @@ impl HpackDecoder {
 
     /// Decodes a complete RFC 7541 header block, updating the dynamic table in place.
     pub fn decode(&mut self, input: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, HpackError> {
-        let mut headers = Vec::new();
+        let mut headers = Vec::with_capacity((input.len() / 16).clamp(8, 64));
         let mut pos = 0usize;
         let mut list_size = 0usize;
         let mut allow_size_update = true;

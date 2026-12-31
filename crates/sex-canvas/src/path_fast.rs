@@ -167,7 +167,7 @@ impl Affine2D {
     /// Computes the inverse transform, or `None` if singular.
     pub fn invert(&self) -> Option<Self> {
         let det = self.determinant();
-        if fabsf(det) <= 1.0e-12 {
+        if !det.is_finite() || fabsf(det) <= 1.0e-12 {
             return None;
         }
         let inv = 1.0 / det;
@@ -681,7 +681,11 @@ pub fn flatten_quadratic(
     tolerance: f32,
     out: &mut Vec<Point2D>,
 ) {
-    let tol = tolerance.max(1.0e-3);
+    let tol = if tolerance.is_finite() {
+        tolerance.max(1.0e-3)
+    } else {
+        DEFAULT_FLATNESS_TOLERANCE
+    };
     // Midpoint deviation of quadratic Bezier from its chord is |(p0 + p2)/2 - p1| / 2.
     // Checking |p0 - 2*p1 + p2|^2 <= (4 * tol)^2 avoids sqrt in the hot loop.
     let tol_sq = (4.0 * tol) * (4.0 * tol);
@@ -698,7 +702,8 @@ fn flatten_quad_rec(
 ) {
     let dx = p0.x - 2.0 * p1.x + p2.x;
     let dy = p0.y - 2.0 * p1.y + p2.y;
-    if depth == 0 || (dx * dx + dy * dy) <= tol_sq {
+    let err_sq = dx * dx + dy * dy;
+    if depth == 0 || !err_sq.is_finite() || err_sq <= tol_sq {
         out.push(p2);
         return;
     }
@@ -719,7 +724,11 @@ pub fn flatten_cubic(
     tolerance: f32,
     out: &mut Vec<Point2D>,
 ) {
-    let tol = tolerance.max(1.0e-3);
+    let tol = if tolerance.is_finite() {
+        tolerance.max(1.0e-3)
+    } else {
+        DEFAULT_FLATNESS_TOLERANCE
+    };
     // Standard cubic flatness bound: max(|3*p1 - 2*p0 - p3|^2, |3*p2 - p0 - 2*p3|^2) <= 16 * tol^2.
     let tol_sq = 16.0 * tol * tol;
     flatten_cubic_rec(p0, p1, p2, p3, tol_sq, MAX_SUBDIV_DEPTH, out);
@@ -738,8 +747,9 @@ fn flatten_cubic_rec(
     let uy = 3.0 * p1.y - 2.0 * p0.y - p3.y;
     let vx = 3.0 * p2.x - p0.x - 2.0 * p3.x;
     let vy = 3.0 * p2.y - p0.y - 2.0 * p3.y;
-    let err_sq = (ux * ux + uy * uy).max(vx * vx + vy * vy);
-    if depth == 0 || err_sq <= tol_sq {
+    let u_sq = ux * ux + uy * uy;
+    let v_sq = vx * vx + vy * vy;
+    if depth == 0 || !u_sq.is_finite() || !v_sq.is_finite() || u_sq.max(v_sq) <= tol_sq {
         out.push(p3);
         return;
     }
@@ -918,17 +928,6 @@ pub enum PaintSource<'a> {
     Radial(&'a RadialGradientFast),
 }
 
-impl<'a> PaintSource<'a> {
-    #[inline]
-    fn sample_premul(&self, x: f32, y: f32) -> u32 {
-        match *self {
-            PaintSource::Solid(c) => c.premultiplied(),
-            PaintSource::Linear(g) => g.sample_premul_at(x, y),
-            PaintSource::Radial(g) => g.sample_premul_at(x, y),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Edge {
     y_min: f32,
@@ -938,43 +937,139 @@ struct Edge {
     dir: i32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ActiveEdge {
+    x: f32,
+    y_min: f32,
+    y_max: f32,
+    x_at_ymin: f32,
+    dx_dy: f32,
+    dir: i32,
+}
+
+/// Exact 2-lane SWAR `(lane * factor + 127) / 255` for two 8-bit lanes packed
+/// in bits `0..8` and `16..24` (`0x00XX_00YY`), valid for all `factor <= 255`.
+///
+/// Proof: for `c <= 255, factor <= 255`, `t = c * factor + 127 <= 65152`, and
+/// `t + 1 + (t >> 8) <= 65407 <= 0xFFFF` (no cross-lane carry), while
+/// `(t + 1 + (t >> 8)) >> 8 == t / 255` holds exactly for all `t <= 65534`.
+#[inline(always)]
+const fn mul_div255_swar(lanes: u32, factor: u32) -> u32 {
+    let t = lanes * factor + 0x007F_007F;
+    ((t + 0x0001_0001 + ((t >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
+}
+
+/// Saturates two 9-bit sums (`0..=510`) packed in bits `0..9` and `16..25` to `0..=255`.
+#[inline(always)]
+const fn sat_u8_swar(lanes: u32) -> u32 {
+    let hi = lanes & 0x0100_0100;
+    let mask = hi - (hi >> 8);
+    (lanes | mask) & 0x00FF_00FF
+}
+
 /// Composites premultiplied `src` scaled by `cov` (`0..=255`) over
-/// premultiplied `dst` (both SexOS `0xAARRGGBB`).
+/// premultiplied `dst` (both SexOS `0xAARRGGBB`) without integer divisions.
 #[inline]
 pub(crate) fn blend_premul_over(dst: u32, src: u32, cov: u32) -> u32 {
     if cov == 0 || src == 0 {
         return dst;
     }
-    let sa = ((src >> 24) & 0xFF) * cov;
-    let sr = ((src >> 16) & 0xFF) * cov;
-    let sg = ((src >> 8) & 0xFF) * cov;
-    let sb = (src & 0xFF) * cov;
-
-    let sa = (sa + 127) / 255;
-    let sr = (sr + 127) / 255;
-    let sg = (sg + 127) / 255;
-    let sb = (sb + 127) / 255;
-
-    if sa >= 255 {
-        return (255u32 << 24) | (sr.min(255) << 16) | (sg.min(255) << 8) | sb.min(255);
-    }
+    let cov = cov.min(255);
+    let (src_rb, src_ag, sa) = if cov == 255 {
+        let sa = src >> 24;
+        if sa == 255 {
+            return src;
+        }
+        (src & 0x00FF_00FF, (src >> 8) & 0x00FF_00FF, sa)
+    } else {
+        let s_rb = mul_div255_swar(src & 0x00FF_00FF, cov);
+        let s_ag = mul_div255_swar((src >> 8) & 0x00FF_00FF, cov);
+        let sa = s_ag >> 16;
+        if sa >= 255 {
+            return (255u32 << 24) | ((s_ag & 0xFF) << 8) | s_rb;
+        }
+        (s_rb, s_ag, sa)
+    };
 
     let inv_a = 255 - sa;
-    let da = (dst >> 24) & 0xFF;
-    let dr = (dst >> 16) & 0xFF;
-    let dg = (dst >> 8) & 0xFF;
-    let db = dst & 0xFF;
+    let dst_rb = mul_div255_swar(dst & 0x00FF_00FF, inv_a);
+    let dst_ag = mul_div255_swar((dst >> 8) & 0x00FF_00FF, inv_a);
 
-    let oa = (sa + (da * inv_a + 127) / 255).min(255);
-    let or = (sr + (dr * inv_a + 127) / 255).min(255);
-    let og = (sg + (dg * inv_a + 127) / 255).min(255);
-    let ob = (sb + (db * inv_a + 127) / 255).min(255);
+    let out_rb = sat_u8_swar(src_rb + dst_rb);
+    let out_ag = sat_u8_swar(src_ag + dst_ag);
+    (out_ag << 8) | out_rb
+}
 
-    (oa << 24) | (or << 16) | (og << 8) | ob
+/// Fast full-coverage (`cov == 255`) blend for a pre-unpacked semi-transparent source.
+#[inline(always)]
+const fn blend_premul_over_const(dst: u32, src_rb: u32, src_ag: u32, inv_a: u32) -> u32 {
+    let dst_rb = mul_div255_swar(dst & 0x00FF_00FF, inv_a);
+    let dst_ag = mul_div255_swar((dst >> 8) & 0x00FF_00FF, inv_a);
+    let out_rb = sat_u8_swar(src_rb + dst_rb);
+    let out_ag = sat_u8_swar(src_ag + dst_ag);
+    (out_ag << 8) | out_rb
+}
+
+/// Adaptive insertion sort for nearly-sorted `(x, dir)` intersection pairs (8 bytes
+/// per element), falling back to `sort_unstable_by` when heavily unsorted to
+/// guarantee O(n log n) worst-case and O(n) fast-path for coherent scanlines.
+#[inline]
+fn sort_intersections(xs: &mut [(f32, i32)]) {
+    let n = xs.len();
+    if n < 2 {
+        return;
+    }
+    let mut shifts = 0usize;
+    let limit = n.saturating_mul(4);
+    for i in 1..n {
+        let key = xs[i];
+        if xs[i - 1].0 <= key.0 {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && xs[j - 1].0 > key.0 {
+            xs[j] = xs[j - 1];
+            j -= 1;
+            shifts += 1;
+        }
+        xs[j] = key;
+        if shifts > limit {
+            xs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            return;
+        }
+    }
+}
+
+/// Adaptive insertion sort for active edge table ordering once per scanline row.
+#[inline]
+fn sort_active_edges(active: &mut [ActiveEdge]) {
+    let n = active.len();
+    if n < 2 {
+        return;
+    }
+    let mut shifts = 0usize;
+    let limit = n.saturating_mul(4);
+    for i in 1..n {
+        let key = active[i];
+        if active[i - 1].x <= key.x {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && active[j - 1].x > key.x {
+            active[j] = active[j - 1];
+            j -= 1;
+            shifts += 1;
+        }
+        active[j] = key;
+        if shifts > limit {
+            active.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+            return;
+        }
+    }
 }
 
 /// Rasterizes flattened closed polygons into a SexOS premultiplied `0xAARRGGBB`
-/// pixel buffer with anti-aliased scanline fill.
+/// pixel buffer with Y-bucketed Active Edge Table (AET) anti-aliased scanline fill.
 pub fn fill_polygons(
     buf: &mut [u32],
     width: usize,
@@ -983,46 +1078,59 @@ pub fn fill_polygons(
     mode: FillMode,
     paint: PaintSource<'_>,
 ) {
-    if width == 0 || height == 0 || buf.len() < width * height {
+    let Some(len) = width.checked_mul(height) else {
         return;
+    };
+    if len == 0 || buf.len() < len {
+        return;
+    }
+    if let PaintSource::Solid(c) = paint {
+        if c.a() == 0 {
+            return;
+        }
     }
 
     let mut edges: Vec<Edge> = Vec::new();
     let mut global_y_min = height as f32;
     let mut global_y_max = 0.0f32;
+    let height_f = height as f32;
 
     for poly in polygons {
-        if poly.len() < 3 {
+        let n = poly.len();
+        if n < 3 {
             continue;
         }
-        for i in 0..poly.len() {
-            let p0 = poly[i];
-            let p1 = poly[(i + 1) % poly.len()];
-            let dy = p1.y - p0.y;
-            if fabsf(dy) <= 1.0e-6 {
-                continue;
+        let mut p0 = poly[n - 1];
+        for &p1 in poly {
+            if p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite() && p1.y.is_finite() {
+                let dy = p1.y - p0.y;
+                if fabsf(dy) > 1.0e-6 {
+                    let dx_dy = (p1.x - p0.x) / dy;
+                    if dx_dy.is_finite() {
+                        let (y_min, y_max, x_at_ymin, dir) = if p1.y > p0.y {
+                            (p0.y, p1.y, p0.x, 1)
+                        } else {
+                            (p1.y, p0.y, p1.x, -1)
+                        };
+                        if y_max > 0.0 && y_min < height_f {
+                            if y_min < global_y_min {
+                                global_y_min = y_min;
+                            }
+                            if y_max > global_y_max {
+                                global_y_max = y_max;
+                            }
+                            edges.push(Edge {
+                                y_min,
+                                y_max,
+                                x_at_ymin,
+                                dx_dy,
+                                dir,
+                            });
+                        }
+                    }
+                }
             }
-            let (y_min, y_max, x_at_ymin, dir) = if p1.y > p0.y {
-                (p0.y, p1.y, p0.x, 1)
-            } else {
-                (p1.y, p0.y, p1.x, -1)
-            };
-            if y_max <= 0.0 || y_min >= height as f32 {
-                continue;
-            }
-            if y_min < global_y_min {
-                global_y_min = y_min;
-            }
-            if y_max > global_y_max {
-                global_y_max = y_max;
-            }
-            edges.push(Edge {
-                y_min,
-                y_max,
-                x_at_ymin,
-                dx_dy: (p1.x - p0.x) / dy,
-                dir,
-            });
+            p0 = p1;
         }
     }
 
@@ -1036,120 +1144,411 @@ pub fn fill_polygons(
         return;
     }
 
-    let mut intersections: Vec<(f32, i32)> = Vec::new();
-    let mut coverage: Vec<u16> = vec![0; width];
+    // Build flat intrusive Y-bucket table (zero per-row heap allocations).
+    let num_rows = row_end - row_start;
+    let mut bucket_head: Vec<u32> = vec![u32::MAX; num_rows];
+    let mut edge_next: Vec<u32> = vec![u32::MAX; edges.len()];
+    let min_active_y = row_start as f32 + 0.5 / AA_SUBSAMPLES as f32;
+
+    for (idx, e) in edges.iter().enumerate() {
+        if e.y_max <= min_active_y {
+            continue;
+        }
+        let first_row = (floorf(e.y_min).max(0.0) as usize).max(row_start);
+        if first_row >= row_end {
+            continue;
+        }
+        let b = first_row - row_start;
+        edge_next[idx] = bucket_head[b];
+        bucket_head[b] = idx as u32;
+    }
+
+    let mut active: Vec<ActiveEdge> = Vec::with_capacity(edges.len().min(64));
+    let mut intersections: Vec<(f32, i32)> = Vec::with_capacity(edges.len().min(64));
+    // O(1)-per-span coverage buffer: `(interior_delta, edge_partial_cov)` per pixel.
+    // Total coverage at `px` is `(prefix_sum(delta[0..=px]) + edge_partial_cov[px])`.
+    let mut row_cov: Vec<(i16, u16)> = vec![(0, 0); width + 1];
     let max_x = width as f32;
-    let solid_premul = match paint {
-        PaintSource::Solid(c) => Some(c.premultiplied()),
-        _ => None,
-    };
+
+    const SUB_OFFSETS: [f32; AA_SUBSAMPLES] = [0.125, 0.375, 0.625, 0.875];
 
     for py in row_start..row_end {
-        coverage.fill(0);
-        let mut any_cov = false;
+        let py_f = py as f32;
+        let y_sub0 = py_f + SUB_OFFSETS[0];
+
+        // 1. Retire finished edges in-place (preserving X order) & update X at y_sub0.
+        let mut write = 0usize;
+        let mut active_sorted = true;
+        let mut prev_ax = f32::NEG_INFINITY;
+        for read in 0..active.len() {
+            let mut e = active[read];
+            if e.y_max > y_sub0 {
+                let nx = e.x_at_ymin + (y_sub0 - e.y_min) * e.dx_dy;
+                e.x = nx;
+                if nx < prev_ax {
+                    active_sorted = false;
+                }
+                prev_ax = nx;
+                active[write] = e;
+                write += 1;
+            }
+        }
+        active.truncate(write);
+
+        // 2. Activate edges entering on this scanline.
+        let mut head = bucket_head[py - row_start];
+        while head != u32::MAX {
+            let idx = head as usize;
+            let e = edges[idx];
+            if e.y_max > y_sub0 {
+                let nx = e.x_at_ymin + (y_sub0 - e.y_min) * e.dx_dy;
+                if nx < prev_ax {
+                    active_sorted = false;
+                }
+                prev_ax = nx;
+                active.push(ActiveEdge {
+                    x: nx,
+                    y_min: e.y_min,
+                    y_max: e.y_max,
+                    x_at_ymin: e.x_at_ymin,
+                    dx_dy: e.dx_dy,
+                    dir: e.dir,
+                });
+            }
+            head = edge_next[idx];
+        }
+
+        if active.len() < 2 {
+            continue;
+        }
+        if !active_sorted {
+            sort_active_edges(&mut active);
+        }
+
+        let mut row_min_x = width;
+        let mut row_max_x = 0usize;
 
         for s in 0..AA_SUBSAMPLES {
-            let y_sub = py as f32 + (s as f32 + 0.5) / AA_SUBSAMPLES as f32;
-            intersections.clear();
-
-            for e in &edges {
-                if y_sub >= e.y_min && y_sub < e.y_max {
-                    let x = e.x_at_ymin + (y_sub - e.y_min) * e.dx_dy;
-                    intersections.push((x, e.dir));
-                }
-            }
-
-            if intersections.len() < 2 {
-                continue;
-            }
-
-            intersections.sort_by(|a, b| a.0.total_cmp(&b.0));
-
+            let y_sub = py_f + SUB_OFFSETS[s];
             let mut winding: i32 = 0;
-            let mut inside = false;
-            let mut span_start = 0.0f32;
 
-            for &(x, dir) in &intersections {
-                winding += dir;
-                let now_inside = match mode {
+            if s == 0 {
+                // `active` is already sorted by exact `e.x` at `y_sub0`: walk directly!
+                let mut inside = false;
+                let mut span_start = 0.0f32;
+                for e in &active {
+                    if y_sub0 >= e.y_min && y_sub0 < e.y_max {
+                        winding += e.dir;
+                        let now_inside = match mode {
+                            FillMode::NonZero => winding != 0,
+                            FillMode::EvenOdd => (winding & 1) != 0,
+                        };
+                        if !inside && now_inside {
+                            span_start = e.x;
+                            inside = true;
+                        } else if inside && !now_inside {
+                            accumulate_span_diff(
+                                &mut row_cov,
+                                width,
+                                max_x,
+                                span_start,
+                                e.x,
+                                &mut row_min_x,
+                                &mut row_max_x,
+                            );
+                            inside = false;
+                        }
+                    }
+                }
+            } else {
+                intersections.clear();
+                let mut sorted = true;
+                let mut prev_x = f32::NEG_INFINITY;
+                let mut has_right = false;
+                for e in &active {
+                    if y_sub >= e.y_min && y_sub < e.y_max {
+                        let nx = e.x_at_ymin + (y_sub - e.y_min) * e.dx_dy;
+                        if nx <= 0.0 {
+                            winding += e.dir;
+                        } else if nx < max_x {
+                            if nx < prev_x {
+                                sorted = false;
+                            }
+                            prev_x = nx;
+                            intersections.push((nx, e.dir));
+                        } else {
+                            has_right = true;
+                        }
+                    }
+                }
+                if !sorted {
+                    sort_intersections(&mut intersections);
+                }
+
+                let mut inside = match mode {
                     FillMode::NonZero => winding != 0,
                     FillMode::EvenOdd => (winding & 1) != 0,
                 };
-                if !inside && now_inside {
-                    span_start = x;
-                    inside = true;
-                } else if inside && !now_inside {
-                    accumulate_span(&mut coverage, max_x, span_start, x, &mut any_cov);
-                    inside = false;
+                let mut span_start = 0.0f32;
+
+                for &(x, dir) in &intersections {
+                    winding += dir;
+                    let now_inside = match mode {
+                        FillMode::NonZero => winding != 0,
+                        FillMode::EvenOdd => (winding & 1) != 0,
+                    };
+                    if !inside && now_inside {
+                        span_start = x;
+                        inside = true;
+                    } else if inside && !now_inside {
+                        accumulate_span_diff(
+                            &mut row_cov,
+                            width,
+                            max_x,
+                            span_start,
+                            x,
+                            &mut row_min_x,
+                            &mut row_max_x,
+                        );
+                        inside = false;
+                    }
+                }
+                if inside && has_right {
+                    accumulate_span_diff(
+                        &mut row_cov,
+                        width,
+                        max_x,
+                        span_start,
+                        max_x,
+                        &mut row_min_x,
+                        &mut row_max_x,
+                    );
                 }
             }
         }
 
-        if !any_cov {
+        if row_min_x >= row_max_x {
             continue;
         }
+        // Clear any trailing closing delta placed at `row_max_x`.
+        row_cov[row_max_x].0 = 0;
 
         let row_offset = py * width;
-        let sample_y = py as f32 + 0.5;
-        for (px, &cov) in coverage.iter().enumerate() {
-            if cov == 0 {
-                continue;
+        let dst_slice = &mut buf[row_offset + row_min_x..row_offset + row_max_x];
+        let cov_slice = &mut row_cov[row_min_x..row_max_x];
+        let n = dst_slice.len();
+        let mut interior_cov: i32 = 0;
+
+        match paint {
+            PaintSource::Solid(c) => {
+                let solid = c.premultiplied();
+                let sa = solid >> 24;
+                if sa == 255 {
+                    let mut i = 0usize;
+                    while i < n {
+                        let (d, e) = cov_slice[i];
+                        if d == 0 && e == 0 {
+                            if interior_cov >= 256 {
+                                let start = i;
+                                i += 1;
+                                while i < n && cov_slice[i] == (0, 0) {
+                                    i += 1;
+                                }
+                                dst_slice[start..i].fill(solid);
+                            } else if interior_cov <= 0 {
+                                i += 1;
+                                while i < n && cov_slice[i] == (0, 0) {
+                                    i += 1;
+                                }
+                            } else {
+                                let cov8 = ((interior_cov as u32 * 255) + 128) >> 8;
+                                dst_slice[i] = blend_premul_over(dst_slice[i], solid, cov8);
+                                i += 1;
+                            }
+                        } else {
+                            interior_cov += d as i32;
+                            cov_slice[i] = (0, 0);
+                            let cov = (interior_cov.max(0) as u32).saturating_add(e as u32);
+                            if cov >= 256 {
+                                dst_slice[i] = solid;
+                            } else if cov > 0 {
+                                let cov8 = ((cov * 255) + 128) >> 8;
+                                dst_slice[i] = blend_premul_over(dst_slice[i], solid, cov8);
+                            }
+                            i += 1;
+                        }
+                    }
+                } else {
+                    let src_rb = solid & 0x00FF_00FF;
+                    let src_ag = (solid >> 8) & 0x00FF_00FF;
+                    let inv_a = 255 - sa;
+                    for (dst_px, slot) in dst_slice.iter_mut().zip(cov_slice.iter_mut()) {
+                        let (d, e) = *slot;
+                        if d != 0 || e != 0 {
+                            interior_cov += d as i32;
+                            *slot = (0, 0);
+                        }
+                        let cov = (interior_cov.max(0) as u32).saturating_add(e as u32);
+                        if cov == 0 {
+                            continue;
+                        }
+                        if cov >= 256 {
+                            *dst_px = blend_premul_over_const(*dst_px, src_rb, src_ag, inv_a);
+                        } else {
+                            let cov8 = ((cov * 255) + 128) >> 8;
+                            *dst_px = blend_premul_over(*dst_px, solid, cov8);
+                        }
+                    }
+                }
             }
-            let cov8 = ((cov.min(256) as u32 * 255) + 128) >> 8;
-            let src = match solid_premul {
-                Some(w) => w,
-                None => paint.sample_premul(px as f32 + 0.5, sample_y),
-            };
-            let idx = row_offset + px;
-            buf[idx] = blend_premul_over(buf[idx], src, cov8);
+            PaintSource::Linear(g) => {
+                let sample_y = py_f + 0.5;
+                let y_term = (sample_y - g.y0) * g.dy;
+                let lut_premul = g.lut.premul.as_slice();
+                let max_idx = lut_premul.len() - 1;
+                let max_idx_f = max_idx as f32;
+                let spread = g.spread;
+                let x0 = g.x0;
+                let dx = g.dx;
+                let inv_len_sq = g.inv_len_sq;
+
+                if spread == Spread::Pad {
+                    for (i, (dst_px, slot)) in
+                        dst_slice.iter_mut().zip(cov_slice.iter_mut()).enumerate()
+                    {
+                        let (d, e) = *slot;
+                        if d != 0 || e != 0 {
+                            interior_cov += d as i32;
+                            *slot = (0, 0);
+                        }
+                        let cov = (interior_cov.max(0) as u32).saturating_add(e as u32);
+                        if cov == 0 {
+                            continue;
+                        }
+                        let px = (row_min_x + i) as f32 + 0.5;
+                        let t = ((px - x0) * dx + y_term) * inv_len_sq;
+                        let u = t.max(0.0).min(1.0);
+                        let lut_idx = ((u * max_idx_f + 0.5) as usize).min(max_idx);
+                        let src = lut_premul[lut_idx];
+                        if cov >= 256 && (src >> 24) == 255 {
+                            *dst_px = src;
+                        } else {
+                            let cov8 = ((cov.min(256) * 255) + 128) >> 8;
+                            *dst_px = blend_premul_over(*dst_px, src, cov8);
+                        }
+                    }
+                } else {
+                    for (i, (dst_px, slot)) in
+                        dst_slice.iter_mut().zip(cov_slice.iter_mut()).enumerate()
+                    {
+                        let (d, e) = *slot;
+                        if d != 0 || e != 0 {
+                            interior_cov += d as i32;
+                            *slot = (0, 0);
+                        }
+                        let cov = (interior_cov.max(0) as u32).saturating_add(e as u32);
+                        if cov == 0 {
+                            continue;
+                        }
+                        let px = (row_min_x + i) as f32 + 0.5;
+                        let t = ((px - x0) * dx + y_term) * inv_len_sq;
+                        let u = apply_spread(t, spread);
+                        let lut_idx = ((u * max_idx_f + 0.5) as usize).min(max_idx);
+                        let src = lut_premul[lut_idx];
+                        if cov >= 256 && (src >> 24) == 255 {
+                            *dst_px = src;
+                        } else {
+                            let cov8 = ((cov.min(256) * 255) + 128) >> 8;
+                            *dst_px = blend_premul_over(*dst_px, src, cov8);
+                        }
+                    }
+                }
+            }
+            PaintSource::Radial(g) => {
+                let sample_y = py_f + 0.5;
+                for (i, (dst_px, slot)) in
+                    dst_slice.iter_mut().zip(cov_slice.iter_mut()).enumerate()
+                {
+                    let (d, e) = *slot;
+                    if d != 0 || e != 0 {
+                        interior_cov += d as i32;
+                        *slot = (0, 0);
+                    }
+                    let cov = (interior_cov.max(0) as u32).saturating_add(e as u32);
+                    if cov == 0 {
+                        continue;
+                    }
+                    let src = g.sample_premul_at((row_min_x + i) as f32 + 0.5, sample_y);
+                    if cov >= 256 && (src >> 24) == 255 {
+                        *dst_px = src;
+                    } else {
+                        let cov8 = ((cov.min(256) * 255) + 128) >> 8;
+                        *dst_px = blend_premul_over(*dst_px, src, cov8);
+                    }
+                }
+            }
         }
     }
 }
 
+/// O(1) span coverage accumulation using a difference array for full interior pixels
+/// plus direct partial coverage at the left/right boundary pixels.
 #[inline]
-fn accumulate_span(
-    coverage: &mut [u16],
+fn accumulate_span_diff(
+    row_cov: &mut [(i16, u16)],
+    width: usize,
     max_x: f32,
     raw_x0: f32,
     raw_x1: f32,
-    any_cov: &mut bool,
+    row_min_x: &mut usize,
+    row_max_x: &mut usize,
 ) {
     let x0 = raw_x0.max(0.0).min(max_x);
     let x1 = raw_x1.max(0.0).min(max_x);
     if x1 <= x0 {
         return;
     }
-    *any_cov = true;
 
-    let ix0 = floorf(x0) as usize;
-    let ix1 = floorf(x1) as usize;
-    let width = coverage.len();
+    // Both x0 and x1 are in [0.0, max_x], so truncating cast equals floorf()
+    // without calling software libm::floorf.
+    let ix0 = x0 as usize;
+    let ix1 = x1 as usize;
 
     if ix0 >= width {
         return;
     }
 
+    if ix0 < *row_min_x {
+        *row_min_x = ix0;
+    }
+    let span_end = (ix1 + 1).min(width);
+    if span_end > *row_max_x {
+        *row_max_x = span_end;
+    }
+
     if ix0 == ix1 {
         let frac = ((x1 - x0) * SUBSAMPLE_WEIGHT as f32 + 0.5) as u16;
-        coverage[ix0] = coverage[ix0].saturating_add(frac);
+        row_cov[ix0].1 = row_cov[ix0].1.saturating_add(frac);
         return;
     }
 
     // Left partial pixel
     let left_frac = (((ix0 + 1) as f32 - x0) * SUBSAMPLE_WEIGHT as f32 + 0.5) as u16;
-    coverage[ix0] = coverage[ix0].saturating_add(left_frac);
+    row_cov[ix0].1 = row_cov[ix0].1.saturating_add(left_frac);
 
-    // Full interior pixels
+    // Full interior pixels: O(1) difference-array endpoints!
+    let mid_start = ix0 + 1;
     let mid_end = ix1.min(width);
-    for c in &mut coverage[(ix0 + 1)..mid_end] {
-        *c = c.saturating_add(SUBSAMPLE_WEIGHT);
+    if mid_start < mid_end {
+        row_cov[mid_start].0 += SUBSAMPLE_WEIGHT as i16;
+        row_cov[mid_end].0 -= SUBSAMPLE_WEIGHT as i16;
     }
 
     // Right partial pixel
     if ix1 < width {
         let right_frac = ((x1 - ix1 as f32) * SUBSAMPLE_WEIGHT as f32 + 0.5) as u16;
         if right_frac > 0 {
-            coverage[ix1] = coverage[ix1].saturating_add(right_frac);
+            row_cov[ix1].1 = row_cov[ix1].1.saturating_add(right_frac);
         }
     }
 }
@@ -1214,7 +1613,9 @@ impl<'a> Canvas2DFast<'a> {
 
     #[inline]
     pub fn set_tolerance(&mut self, tolerance: f32) {
-        self.tolerance = tolerance.max(1.0e-3);
+        if tolerance.is_finite() {
+            self.tolerance = tolerance.max(1.0e-3);
+        }
     }
 
     #[inline]
@@ -1503,5 +1904,52 @@ mod tests {
         let center = ctx.pixel(40, 40).unwrap();
         assert!(((center >> 16) & 0xFF) > 240 && ((center >> 8) & 0xFF) > 240, "{center:08x}");
         assert_eq!(ctx.pixel(5, 5).unwrap(), Color::BLACK.0);
+    }
+
+    #[test]
+    fn swar_blend_premul_over_is_bit_exact_against_integer_division() {
+        fn textbook(dst: u32, src: u32, cov: u32) -> u32 {
+            if cov == 0 || src == 0 {
+                return dst;
+            }
+            let sa = (((src >> 24) & 0xFF) * cov + 127) / 255;
+            let sr = (((src >> 16) & 0xFF) * cov + 127) / 255;
+            let sg = (((src >> 8) & 0xFF) * cov + 127) / 255;
+            let sb = ((src & 0xFF) * cov + 127) / 255;
+            if sa >= 255 {
+                return (255u32 << 24) | (sr.min(255) << 16) | (sg.min(255) << 8) | sb.min(255);
+            }
+            let inv_a = 255 - sa;
+            let oa = (sa + (((dst >> 24) & 0xFF) * inv_a + 127) / 255).min(255);
+            let or = (sr + (((dst >> 16) & 0xFF) * inv_a + 127) / 255).min(255);
+            let og = (sg + (((dst >> 8) & 0xFF) * inv_a + 127) / 255).min(255);
+            let ob = (sb + ((dst & 0xFF) * inv_a + 127) / 255).min(255);
+            (oa << 24) | (or << 16) | (og << 8) | ob
+        }
+
+        // Exhaustive check on extreme + malformed non-premultiplied pairs across all cov 0..=255.
+        let samples = [
+            0x0000_0000u32,
+            0xFFFF_FFFF,
+            0xFF00_0000,
+            0x00FF_FFFF, // malformed (RGB > A)
+            0x80FF_80FF, // malformed
+            0x8040_2010,
+            0xFEFD_FCFB,
+            0x0101_0101,
+            0x7F7F_7F7F,
+            0xC080_4020,
+        ];
+        for &dst in &samples {
+            for &src in &samples {
+                for cov in 0..=255u32 {
+                    assert_eq!(
+                        blend_premul_over(dst, src, cov),
+                        textbook(dst, src, cov),
+                        "mismatch dst={dst:08x} src={src:08x} cov={cov}"
+                    );
+                }
+            }
+        }
     }
 }

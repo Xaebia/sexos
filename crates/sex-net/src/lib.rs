@@ -5,7 +5,7 @@ extern crate alloc;
 
 #[cfg(test)] extern crate std;
 
-use smoltcp::{iface::{Config as InterfaceConfig,Interface,SocketHandle,SocketSet,SocketStorage},
+use smoltcp::{iface::{Config as InterfaceConfig,Interface,SocketHandle,SocketSet},
     phy::{self,Device,DeviceCapabilities,Medium},socket::{dhcpv4,tcp,udp},
     time::{Duration,Instant},wire::{EthernetAddress,HardwareAddress,IpAddress,IpCidr,IpListenEndpoint,Ipv4Address,Ipv6Address}};
 pub use smoltcp::socket::tcp::State;
@@ -37,6 +37,7 @@ pub const DNS_BYTES:usize=512;
 pub const DNS_REMOTE_PORT:u16=sex_net_config::Config::CONTROLLED.dns_port;
 const BASIS:u64=0xcbf29ce484222325;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub enum Error{Config,Mac,Clock,Busy,Length,Stopped,Protocol}
+#[derive(Clone,Copy)]
 pub struct Frame{pub length:usize,pub bytes:[u8;MAX_FRAME]}
 impl Frame{
  fn empty()->Self{Self{length:0,bytes:[0;MAX_FRAME]}}
@@ -63,7 +64,50 @@ impl Frame{
   if port>config.source_base{Some((port-config.source_base)as u32)}else{None}
  }
 }
-struct Adapter{rx:alloc::collections::VecDeque<Frame>,tx:alloc::collections::VecDeque<Frame>,capacity:usize,
+struct FrameQueue{
+    /// Pre-allocated reusable frame slots; never zero-reinitialized per packet.
+    slots:alloc::vec::Vec<Frame>,
+    /// FIFO queue of active slot indices into `slots`.
+    live:alloc::collections::VecDeque<u16>,
+    /// Pool of available slot indices into `slots`.
+    free:alloc::vec::Vec<u16>,
+}
+impl FrameQueue{
+    fn with_capacity(cap:usize)->Self{
+        let mut slots=alloc::vec::Vec::with_capacity(cap);
+        let mut free=alloc::vec::Vec::with_capacity(cap);
+        for i in 0..cap{slots.push(Frame::empty());free.push(i as u16);}
+        Self{slots,live:alloc::collections::VecDeque::with_capacity(cap),free}
+    }
+    fn ensure_capacity(&mut self,cap:usize){
+        let cur=self.slots.len();
+        if cap>cur{
+            self.slots.reserve(cap-cur);
+            self.free.reserve(cap-cur);
+            for i in cur..cap{self.slots.push(Frame::empty());self.free.push(i as u16);}
+        }
+        if self.live.capacity()<cap{self.live.reserve(cap-self.live.len());}
+    }
+    #[inline]fn len(&self)->usize{self.live.len()}
+    #[inline]fn is_empty(&self)->bool{self.live.is_empty()}
+    #[inline]fn push_slot_mut(&mut self)->Option<&mut Frame>{
+        let idx=self.free.pop()?;
+        self.live.push_back(idx);
+        Some(&mut self.slots[idx as usize])
+    }
+    #[inline]fn pop_index(&mut self)->Option<usize>{
+        let idx=self.live.pop_front()?;
+        self.free.push(idx);
+        Some(idx as usize)
+    }
+    #[inline]fn peek_at(&self,pos:usize)->Option<&Frame>{
+        self.live.get(pos).map(|&idx|&self.slots[idx as usize])
+    }
+    fn clear(&mut self){
+        while let Some(idx)=self.live.pop_front(){self.free.push(idx);}
+    }
+}
+struct Adapter{rx:FrameQueue,tx:FrameQueue,capacity:usize,
     /// Times the stack could not take a received frame because the TX queue was full (diagnostics).
     rx_held:u64,
     /// Diagnostics for `[net.engine]`: frames into and out of the stack, and the deepest
@@ -72,51 +116,67 @@ struct Adapter{rx:alloc::collections::VecDeque<Frame>,tx:alloc::collections::Vec
 impl Adapter{
     fn new(capacity:usize)->Self{
         let cap=capacity.clamp(1,ADAPTER_MAX_BURST);
-        Self{rx:alloc::collections::VecDeque::with_capacity(cap),tx:alloc::collections::VecDeque::with_capacity(cap),capacity:cap,rx_held:0,rx_in:0,tx_out:0,rx_peak:0,tx_peak:0}
+        Self{rx:FrameQueue::with_capacity(cap),tx:FrameQueue::with_capacity(cap*2),capacity:cap,rx_held:0,rx_in:0,tx_out:0,rx_peak:0,tx_peak:0}
     }
     fn capacity(&self)->usize{self.capacity}
     fn set_capacity(&mut self,capacity:usize){
         let cap=capacity.clamp(1,ADAPTER_MAX_BURST);
         self.capacity=cap;
-        if self.rx.capacity()<cap{self.rx.reserve(cap-self.rx.len());}
-        if self.tx.capacity()<cap{self.tx.reserve(cap-self.tx.len());}
+        self.rx.ensure_capacity(cap);
+        self.tx.ensure_capacity(cap*2);
     }
     fn rx_len(&self)->usize{self.rx.len()}
     fn tx_len(&self)->usize{self.tx.len()}
     fn rx_is_full(&self)->bool{self.rx.len()>=self.capacity}
     fn tx_is_full(&self)->bool{self.tx.len()>=self.capacity}
-    fn push_rx(&mut self,frame:Frame)->Result<(),Error>{
+    fn push_rx_bytes(&mut self,bytes:&[u8])->Result<(),Error>{
         if self.rx_is_full(){return Err(Error::Busy);}
-        self.rx.push_back(frame);Ok(())
+        let slot=self.rx.push_slot_mut().ok_or(Error::Busy)?;
+        slot.length=bytes.len();
+        slot.bytes[..bytes.len()].copy_from_slice(bytes);
+        Ok(())
     }
-    fn pop_tx(&mut self)->Option<Frame>{let f=self.tx.pop_front();if f.is_some(){self.tx_out+=1;}f}
+    fn pop_tx(&mut self)->Option<Frame>{
+        let idx=self.tx.pop_index()?;
+        self.tx_out+=1;
+        Some(self.tx.slots[idx])
+    }
     fn has_tx(&self)->bool{!self.tx.is_empty()}
-    fn retain_tx<F:FnMut(&Frame)->bool>(&mut self,f:F){self.tx.retain(f);}
+    fn retain_tx<F:FnMut(&Frame)->bool>(&mut self,mut f:F){
+        let slots=&self.tx.slots;
+        let free=&mut self.tx.free;
+        self.tx.live.retain(|&idx|{
+            if f(&slots[idx as usize]){true}else{free.push(idx);false}
+        });
+    }
     fn clear(&mut self){self.rx.clear();self.tx.clear();}
 }
-struct Receive(Frame);
-struct Transmit<'a>(&'a mut alloc::collections::VecDeque<Frame>,usize);
-impl phy::RxToken for Receive{
-    fn consume<R,F>(self,f:F)->R where F:FnOnce(&[u8])->R{f(&self.0.bytes[..self.0.length])}
+struct Receive<'a>(&'a [u8]);
+struct Transmit<'a>(&'a mut FrameQueue,usize);
+impl phy::RxToken for Receive<'_>{
+    fn consume<R,F>(self,f:F)->R where F:FnOnce(&[u8])->R{f(self.0)}
 }
 impl phy::TxToken for Transmit<'_>{
     fn consume<R,F>(self,length:usize,f:F)->R where F:FnOnce(&mut[u8])->R{
         // Device MTU constrains trusted stack output, before any DMA exposure.
         assert!(length<=MAX_FRAME&&self.0.len()<self.1,"TRANSPORT_TX_CAPACITY");
-        let mut frame=Frame::empty();frame.length=length;let result=f(&mut frame.bytes[..length]);self.0.push_back(frame);result
+        let slot=self.0.push_slot_mut().expect("TRANSPORT_TX_CAPACITY");
+        slot.length=length;
+        f(&mut slot.bytes[..length])
     }
 }
 impl Device for Adapter{
-    type RxToken<'a>=Receive where Self:'a;
+    type RxToken<'a>=Receive<'a> where Self:'a;
     type TxToken<'a>=Transmit<'a> where Self:'a;
-    fn receive(&mut self,_:Instant)->Option<(Receive,Transmit<'_>)>{
+    fn receive(&mut self,_:Instant)->Option<(Receive<'_>,Transmit<'_>)>{
         // A received frame may still be taken while the TX queue is full, up to twice
         // its capacity: its reply is at most an ACK, and refusing it would also hold back
         // the ACKs that free the send window while the link's TX ring is busy.
         self.tx_peak=self.tx_peak.max(self.tx.len());self.rx_peak=self.rx_peak.max(self.rx.len());
         if self.tx.len()>=self.capacity*2{if !self.rx.is_empty(){self.rx_held+=1;}return None;}
-        let frame=self.rx.pop_front()?;self.rx_in+=1;
-        Some((Receive(frame),Transmit(&mut self.tx,self.capacity*2)))
+        let idx=self.rx.pop_index()?;self.rx_in+=1;
+        let slot=&self.rx.slots[idx];
+        Some((Receive(&slot.bytes[..slot.length]),Transmit(&mut self.tx,self.capacity*2)))
     }
     fn transmit(&mut self,_:Instant)->Option<Transmit<'_>>{
         if self.tx.len()>=self.capacity{None}else{Some(Transmit(&mut self.tx,self.capacity))}
@@ -151,25 +211,42 @@ fn let_go(s:&mut tcp::Socket){
 }
 /// The open-internet side: its own TCP flow, DNS socket and DHCP client, attached the
 /// first time something asks for them, so nothing else ever sees their traffic.
-struct Open{tcp:alloc::vec::Vec<SocketHandle>,udp:alloc::vec::Vec<SocketHandle>,dns:SocketHandle,dhcp:SocketHandle,lease:Option<Lease>,next_port:u16,next_udp_port:u16,query:Question,
+struct Open{tcp:alloc::vec::Vec<SocketHandle>,udp:alloc::vec::Vec<SocketHandle>,dns:SocketHandle,dhcp:SocketHandle,lease:Option<Lease>,
+    dns_servers:[Option<[u8;4]>;4],next_port:u16,next_udp_port:u16,
+    queries:alloc::vec::Vec<Question>,active_query:Option<u16>,cached_answer:Option<Result<Answers,Error>>,next_dns_id:u16,
     /// Each TCP flow's listening group (port and the group's own number), so several flows
     /// can wait on one port as its backlog.
     groups:alloc::vec::Vec<Option<(u16,usize)>>,six:Six,cache:alloc::vec::Vec<Cached>,
-    dns_mode:dns_secure::Mode,cache_hits:u64,cache_misses:u64}
+    dns_mode:dns_secure::Mode,cache_hits:u64,cache_misses:u64,
+    /// Non-zero when an ICMPv6 Router Advertisement is queued or just ingested and
+    /// SLAAC may need the IPv4 default route stepped aside during `poll_maintenance`.
+    slaac_ra_seq:u64,
+    /// Currently installed IPv4 default gateway, avoiding redundant route table churn.
+    applied_gateway:Option<Ipv4Address>}
+/// Maximum concurrent in-flight plain DNS questions tracked by `Engine`.
+pub const MAX_DNS_QUERIES:usize=16;
+const DNS_MAX_RESOLVERS:usize=8;
+const DNS_RETRY_BASE_MS:u64=250;
+const DNS_MAX_RETRIES:u8=4;
+const DNS_TCP_TIMEOUT_MS:u64=3_000;
 /// Cache hit/miss counters and current entry count for the open-side DNS cache.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct DnsCacheStats{pub hits:u64,pub misses:u64,pub entries:usize}
 /// What the IPv6 network said about resolvers: RDNSS entries from router advertisements
 /// with when each runs out, and stateless DHCPv6's answer.
 struct Six{rdnss:[Option<([u8;16],u64)>;v6config::MAX_RESOLVERS],dhcp6:SocketHandle,ask:bool,xid:u32,started:u64,next_at:u64,timeout:u64,
     dhcp_resolvers:[Option<[u8;16]>;v6config::MAX_RESOLVERS],refresh_at:Option<u64>}
-/// The name being looked up: its A question (`id`) and, when IPv6 can be used, its AAAA
+/// Active TCP DNS fallback state triggered by `TC=1` on a UDP DNS reply.
+struct TcpDnsQuery{handle:SocketHandle,req:[u8;2+DNS_BYTES],req_len:usize,sent:usize,rx:alloc::vec::Vec<u8>,started_at:u64}
+/// A name being looked up: its A question (`id`) and, when IPv6 can be used, its AAAA
 /// question (`id+1`), and what came back for each.
-struct Question{id:u16,name:[u8;255],len:usize,resolver:Address,six:bool,v4:Option<[u8;4]>,v6:Option<[u8;16]>,done4:bool,done6:bool,first_at:u64,
-    /// The shortest TTL among the answers, and whether the answer is in the cache yet.
-    ttl:u32,kept:bool}
+struct Question{id:u16,name:[u8;255],len:usize,resolvers:[Address;DNS_MAX_RESOLVERS],resolver_count:usize,resolver_idx:usize,
+    six:bool,v4:Option<[u8;4]>,v6:Option<[u8;16]>,done4:bool,done6:bool,sent4:bool,sent6:bool,first_at:u64,
+    next_retry_at:u64,retry_delay:u64,retries:u8,tcp4:Option<TcpDnsQuery>,tcp6:Option<TcpDnsQuery>,
+    /// The shortest TTL among the answers, and whether the full answer is in the cache yet.
+    ttl:u32,kept:bool,kept_partial:bool}
 /// One remembered lookup: its name as DNS labels, what each family gave, when it runs
 /// out, and whether AAAA was asked (an IPv4-only answer can't stand for both).
-struct Cached{name:[u8;255],len:usize,six:bool,v4:Option<[u8;4]>,v6:Option<[u8;16]>,until:u64}
+struct Cached{name:[u8;255],len:usize,six:bool,v4:Option<[u8;4]>,v6:Option<[u8;16]>,done4:bool,done6:bool,until:u64}
 /// Names remembered at once; the one running out soonest makes room.
 pub const CACHE_ENTRIES:usize=512;
 /// TTLs are kept between these, in seconds; a name with no address is kept the
@@ -177,9 +254,9 @@ pub const CACHE_ENTRIES:usize=512;
 pub const CACHE_MIN_TTL:u32=5;
 pub const CACHE_MAX_TTL:u32=86400;
 pub const CACHE_NEGATIVE_TTL:u32=30;
-fn insert_cache_entry(cache:&mut alloc::vec::Vec<Cached>,name:[u8;255],len:usize,six:bool,v4:Option<[u8;4]>,v6:Option<[u8;16]>,ttl:u32,now:u64){
+fn insert_cache_entry(cache:&mut alloc::vec::Vec<Cached>,name:[u8;255],len:usize,six:bool,v4:Option<[u8;4]>,v6:Option<[u8;16]>,done4:bool,done6:bool,ttl:u32,now:u64){
     let seconds=if v4.is_none()&&v6.is_none(){CACHE_NEGATIVE_TTL}else{ttl.clamp(CACHE_MIN_TTL,CACHE_MAX_TTL)};
-    let entry=Cached{name,len,six,v4,v6,until:now.saturating_add(seconds as u64*1000)};
+    let entry=Cached{name,len,six,v4,v6,done4,done6,until:now.saturating_add(seconds as u64*1000)};
     cache.retain(|c|!(c.len==entry.len&&c.name[..c.len]==entry.name[..entry.len]));
     if cache.len()>=CACHE_ENTRIES{
         if let Some(i)=cache.iter().enumerate().min_by_key(|(_,c)|c.until).map(|(i,_)|i){cache.swap_remove(i);}
@@ -252,7 +329,7 @@ pub fn program_port(port:u16)->bool{(1..=PROGRAM_PORT_MAX).contains(&port)&&port
 /// 256 KiB of window (scaled, shift 3) covers a few hundred Mbit/s at Wi-Fi round
 /// trips of 5-10 ms; 64 KiB held one stream to about 50-100 Mbit/s at best.
 pub const OPEN_RX_BYTES:usize=256*1024;
-pub const OPEN_TX_BYTES:usize=16*1024;
+pub const OPEN_TX_BYTES:usize=128*1024;
 pub struct OpenBuffers<'a>{pub dns_rx_meta:&'a mut[udp::PacketMetadata],pub dns_rx:&'a mut[u8],pub dns_tx_meta:&'a mut[udp::PacketMetadata],pub dns_tx:&'a mut[u8]}
 impl<'a> Engine<'a>{
     /// `seed` is explicit input. A predictable development seed does not provide
@@ -304,15 +381,19 @@ impl<'a> Engine<'a>{
         self.adapter.set_capacity(self.adapter.capacity().max(ADAPTER_OPEN_BURST));
         let mut iface=Interface::new(config,&mut self.adapter,Instant::from_millis(self.last as i64));
         iface.update_ip_addrs(|ips|{for a in addresses{let _=ips.push(a);}let _=ips.push(IpCidr::new(IpAddress::Ipv6(Ipv6Address::from(link_local(mac.0))),64));});
-        let g=self.network.gateway;iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(g[0],g[1],g[2],g[3])).map_err(|_|Error::Config)?;
+        let g=self.network.gateway;let gw=Ipv4Address::new(g[0],g[1],g[2],g[3]);iface.routes_mut().add_default_ipv4_route(gw).map_err(|_|Error::Config)?;
+        let _=iface.join_multicast_group(IpAddress::v4(224,0,0,251));
+        let _=iface.join_multicast_group(IpAddress::Ipv6(Ipv6Address::new(0xff02,0,0,0,0,0,0,0xfb)));
         self.iface=iface;
-        let query=Question{id:1,name:[0;255],len:0,resolver:Address::V4([0;4]),six:false,v4:None,v6:None,done4:true,done6:true,first_at:0,ttl:u32::MAX,kept:true};
         let six=Six{rdnss:[None;v6config::MAX_RESOLVERS],dhcp6,ask:false,xid:0,started:0,next_at:0,timeout:0,dhcp_resolvers:[None;v6config::MAX_RESOLVERS],refresh_at:None};
-        self.open=Some(Open{tcp,udp:alloc::vec::Vec::new(),dns,dhcp,lease:None,
+        self.open=Some(Open{tcp,udp:alloc::vec::Vec::new(),dns,dhcp,lease:None,dns_servers:[None;4],
             // Outbound ports start at a different place each boot: a host that still holds
             // the last boot's connection to it answers the same port's SYN with that old
             // flow's ACK, and the tether took several tries after every restart.
-            next_port:OPEN_PORT_BASE+((self.seed^self.seed.rotate_left(29)^self.last)%7000)as u16,next_udp_port:UDP_PORT_BASE,query,groups:alloc::vec::Vec::new(),six,cache:alloc::vec::Vec::new(),dns_mode:dns_secure::Mode::Plain,cache_hits:0,cache_misses:0});
+            next_port:OPEN_PORT_BASE+((self.seed^self.seed.rotate_left(29)^self.last)%7000)as u16,next_udp_port:UDP_PORT_BASE,
+            queries:alloc::vec::Vec::new(),active_query:None,cached_answer:None,next_dns_id:1,
+            groups:alloc::vec::Vec::new(),six,cache:alloc::vec::Vec::new(),dns_mode:dns_secure::Mode::Plain,cache_hits:0,cache_misses:0,
+            slaac_ra_seq:0,applied_gateway:Some(gw)});
         Ok(())
     }
     /// The global IPv6 address SLAAC gave, if any.
@@ -355,22 +436,37 @@ impl<'a> Engine<'a>{
         open.tcp.push(self.flows.add(flow));open.groups.push(None);
         Ok(open.tcp.len()-1)
     }
-    fn open_poll_dhcp(&mut self){
+    fn apply_ipv4_gateway(&mut self,router:Ipv4Address){
         let Some(open)=self.open.as_mut() else{return};
-        let event=self.flows.get_mut::<dhcpv4::Socket>(open.dhcp).poll();
+        if open.applied_gateway!=Some(router){
+            open.applied_gateway=if self.iface.routes_mut().add_default_ipv4_route(router).is_ok(){Some(router)}else{None};
+        }
+    }
+    fn on_dhcp_deconfigured(&mut self){
+        let Some(open)=self.open.as_mut() else{return};
+        open.lease=None;open.dns_servers=[None;4];open.cache.clear();open.applied_gateway=None;
+    }
+    fn open_poll_dhcp(&mut self){
+        let Some(dhcp)=self.open.as_ref().map(|o|o.dhcp) else{return};
+        let event=self.flows.get_mut::<dhcpv4::Socket>(dhcp).poll();
         match event{
             Some(dhcpv4::Event::Configured(config))=>{
                 let address=config.address.address().octets();
                 let lease=Lease{address,prefix:config.address.prefix_len(),gateway:config.router.map(|r|r.octets()),dns:config.dns_servers.first().map(|d|d.octets())};
+                let mut dns_servers=[None;4];
+                for (dst,src) in dns_servers.iter_mut().zip(config.dns_servers.iter()){*dst=Some(src.octets());}
                 // The lease replaces the IPv4 address; the IPv6 ones stay.
                 self.iface.update_ip_addrs(|ips|{ips.retain(|c|!matches!(c,IpCidr::Ipv4(_)));let _=ips.push(IpCidr::Ipv4(config.address));});
-                if let Some(router)=config.router{let _=self.iface.routes_mut().add_default_ipv4_route(router);}
+                if let Some(router)=config.router{self.apply_ipv4_gateway(router);}
                 self.network.local=address;
                 // Another network may answer names differently.
-                if open.lease.is_some_and(|l|l!=lease){open.cache.clear();}
-                open.lease=Some(lease);
+                if let Some(open)=self.open.as_mut(){
+                    if open.lease.is_some_and(|l|l!=lease){open.cache.clear();}
+                    open.dns_servers=dns_servers;
+                    open.lease=Some(lease);
+                }
             }
-            Some(dhcpv4::Event::Deconfigured)=>{open.lease=None;open.cache.clear();}
+            Some(dhcpv4::Event::Deconfigured)=>{self.on_dhcp_deconfigured();}
             None=>{}
         }
     }
@@ -411,6 +507,19 @@ impl<'a> Engine<'a>{
     pub fn set_open_dns_mode(&mut self,mode:dns_secure::Mode){if let Some(o)=self.open.as_mut(){o.dns_mode=mode;}}
     /// Forgets every remembered lookup (the network changed).
     pub fn open_cache_flush(&mut self){if let Some(o)=self.open.as_mut(){o.cache.clear();}}
+    /// All configured DNS resolvers (primary/secondary DHCPv4 DNS, then IPv6 RDNSS/DHCPv6).
+    pub fn open_resolvers(&self)->([Option<Address>;DNS_MAX_RESOLVERS],usize){
+        let mut out=[None;DNS_MAX_RESOLVERS];
+        let mut n=0usize;
+        let Some(open)=self.open.as_ref() else{return (out,0)};
+        let mut push=|addr:Address|{
+            if n<DNS_MAX_RESOLVERS&&!out[..n].contains(&Some(addr)){out[n]=Some(addr);n+=1;}
+        };
+        if let Some(d)=open.lease.and_then(|l|l.dns){push(Address::V4(d));}
+        for d in open.dns_servers.iter().flatten(){push(Address::V4(*d));}
+        for d6 in self.open_resolvers6().into_iter().flatten(){push(Address::V6(d6));}
+        (out,n)
+    }
     /// Checks the DNS cache for `host` (with `six` requiring an AAAA-capable entry).
     /// Serves both plain and secure (DoT/DoH) lookups and tracks hit/miss counters.
     pub fn open_cache_lookup(&mut self,host:&[u8],six:bool)->Result<Option<Answers>,Error>{
@@ -419,7 +528,13 @@ impl<'a> Engine<'a>{
         let len=dns_wire::encode_name(host,&mut name).ok_or(Error::Length)?;
         let open=self.open.as_mut().ok_or(Error::Config)?;
         open.cache.retain(|c|c.until>now);
-        if let Some(c)=open.cache.iter().find(|c|c.len==len&&c.name[..len]==name[..len]&&(c.six||!six)){
+        if let Some(c)=open.cache.iter().find(|c|{
+            c.len==len&&c.name[..len]==name[..len]&&if six{
+                c.six&&((c.done4&&c.done6)||c.v4.is_some()||c.v6.is_some())
+            }else{
+                c.done4||c.v4.is_some()
+            }
+        }){
             open.cache_hits=open.cache_hits.saturating_add(1);
             return Ok(Some(Answers{v4:c.v4,v6:if six{c.v6}else{None}}));
         }
@@ -433,7 +548,7 @@ impl<'a> Engine<'a>{
         let mut name=[0u8;255];
         let len=dns_wire::encode_name(host,&mut name).ok_or(Error::Length)?;
         let open=self.open.as_mut().ok_or(Error::Config)?;
-        insert_cache_entry(&mut open.cache,name,len,six,answers.v4,answers.v6,ttl,now);
+        insert_cache_entry(&mut open.cache,name,len,six,answers.v4,answers.v6,true,six,ttl,now);
         Ok(())
     }
     /// Populates the shared DNS cache directly from a completed `dns_secure::Lookup`
@@ -441,82 +556,301 @@ impl<'a> Engine<'a>{
     pub fn open_cache_store_secure(&mut self,host:&[u8],lookup:&dns_secure::Lookup,answers:Answers)->Result<(),Error>{
         self.open_cache_store(host,lookup.six(),answers,lookup.ttl())
     }
+    fn abort_tcp_dns(&mut self,tcp:TcpDnsQuery){
+        let s=self.flows.get_mut::<tcp::Socket>(tcp.handle);
+        let_go(s);
+        self.flows.remove(tcp.handle);
+    }
     fn open_ask(&mut self,host:&[u8],six:bool)->Result<(),Error>{
-        let local=self.network.local;
+        if let Some(old)=self.open.as_mut().and_then(|o|o.active_query.take()){
+            self.open_release_slot(old);
+        }
+        if let Some(open)=self.open.as_mut(){open.cached_answer=None;}
+        if let Some(c)=self.open_cache_lookup(host,six)?{
+            let open=self.open.as_mut().ok_or(Error::Config)?;
+            let ans=Answers{v4:c.v4,v6:if six{c.v6}else{None}};
+            let res=if ans.v4.is_some()||ans.v6.is_some(){Ok(ans)}else{Err(Error::Protocol)};
+            open.cached_answer=Some(res);
+            return Ok(());
+        }
+        let id=self.open_resolve_slot(host,six)?;
+        if let Some(open)=self.open.as_mut(){open.active_query=Some(id);}
+        Ok(())
+    }
+    /// Starts or deduplicates a concurrent open-side DNS resolution slot (up to
+    /// [`MAX_DNS_QUERIES`]). Returns the query token for `open_resolved_slot`/`open_release_slot`.
+    pub fn open_resolve_slot(&mut self,host:&[u8],six:bool)->Result<u16,Error>{
         let now=self.last;
         let mut name=[0u8;255];
         let len=dns_wire::encode_name(host,&mut name).ok_or(Error::Length)?;
-        if let Some(c)=self.open_cache_lookup(host,six)?{
-            // Answered from memory: nothing goes on the wire.
-            let open=self.open.as_mut().ok_or(Error::Config)?;
-            let q=&mut open.query;
-            q.name=name;q.len=len;q.six=six;q.v4=c.v4;q.v6=if six{c.v6}else{None};q.done4=true;q.done6=true;q.first_at=now.max(1);q.kept=true;
-            return Ok(());
-        }
-        let resolver=self.open_resolver().ok_or(Error::Config)?;
+        let (list,resolver_count)=self.open_resolvers();
+        if resolver_count==0{return Err(Error::Config);}
+        let mut resolvers=[Address::V4([0;4]);DNS_MAX_RESOLVERS];
+        for (i,a) in list[..resolver_count].iter().enumerate(){resolvers[i]=a.unwrap();}
         let open=self.open.as_mut().ok_or(Error::Config)?;
-        let q=&mut open.query;
-        q.name=name;q.len=len;q.ttl=u32::MAX;q.kept=false;
-        // The A question takes an odd id and the AAAA question the next, neither zero.
-        q.id=match q.id.wrapping_add(2){n if n>=0xFFFE=>1,n=>n|1};
-        q.resolver=resolver;q.six=six;q.v4=None;q.v6=None;q.done4=false;q.done6=!six;q.first_at=0;
+        if let Some(existing)=open.queries.iter().find(|q|q.len==len&&q.name[..len]==name[..len]&&(q.six||!six)){
+            return Ok(existing.id);
+        }
+        if open.queries.len()>=MAX_DNS_QUERIES{return Err(Error::Busy);}
+        let id=match open.next_dns_id{n if n>=0xFFFE||n==0=>1,n=>n|1};
+        open.next_dns_id=match id.wrapping_add(2){n if n>=0xFFFE=>1,n=>n|1};
         let port=OPEN_PORT_BASE-1;
         let socket=self.flows.get_mut::<udp::Socket>(open.dns);
-        socket.close();
-        let bind=match resolver{Address::V4(_)=>IpListenEndpoint{addr:Some(IpAddress::v4(local[0],local[1],local[2],local[3])),port},Address::V6(_)=>IpListenEndpoint{addr:None,port}};
-        socket.bind(bind).map_err(|_|Error::Protocol)?;
-        let to=(resolver.ip(),53);
-        for (id,kind) in [(q.id,dns_wire::A),(q.id+1,dns_wire::AAAA)]{
+        if !socket.is_open(){
+            socket.bind(IpListenEndpoint{addr:None,port}).map_err(|_|Error::Protocol)?;
+        }
+        let to=(resolvers[0].ip(),53);
+        let (mut sent4,mut sent6)=(false,!six);
+        for (qid,kind) in [(id,dns_wire::A),(id+1,dns_wire::AAAA)]{
             if kind==dns_wire::AAAA&&!six{continue;}
             let mut query=[0u8;DNS_BYTES];
-            let length=dns_wire::query_type(id,&q.name[..q.len],kind,&mut query).map_err(|_|Error::Protocol)?;
-            socket.send_slice(&query[..length],to).map_err(|_|Error::Protocol)?;
+            let length=dns_wire::query_type(qid,&name[..len],kind,&mut query).map_err(|_|Error::Protocol)?;
+            match socket.send_slice(&query[..length],to){
+                Ok(())=>if kind==dns_wire::A{sent4=true;}else{sent6=true;},
+                Err(udp::SendError::BufferFull)=>{}
+                Err(_)=>return Err(Error::Protocol),
+            }
         }
-        Ok(())
+        open.queries.push(Question{
+            id,name,len,resolvers,resolver_count,resolver_idx:0,six,v4:None,v6:None,
+            done4:false,done6:!six,sent4,sent6,first_at:0,next_retry_at:now.saturating_add(DNS_RETRY_BASE_MS),
+            retry_delay:DNS_RETRY_BASE_MS*2,retries:0,tcp4:None,tcp6:None,ttl:u32::MAX,
+            kept:false,kept_partial:false,
+        });
+        Ok(id)
     }
-    /// Takes the replies that came for the current question.
-    fn open_collect(&mut self){
+    /// Releases an in-flight query token allocated by `open_resolve_slot`.
+    pub fn open_release_slot(&mut self,id:u16){
+        let Some(open)=self.open.as_mut() else{return};
+        if open.active_query==Some(id){open.active_query=None;}
+        let Some(idx)=open.queries.iter().position(|q|q.id==id) else{return};
+        let mut q=open.queries.swap_remove(idx);
+        let t4=q.tcp4.take();
+        let t6=q.tcp6.take();
+        if let Some(t)=t4{self.abort_tcp_dns(t);}
+        if let Some(t)=t6{self.abort_tcp_dns(t);}
+    }
+    fn start_tcp_dns(&mut self,q_idx:usize,kind:u16,resolver:IpAddress){
         let now=self.last;
         let Some(open)=self.open.as_mut() else{return};
+        let Some(q)=open.queries.get(q_idx) else{return};
+        let already=if kind==dns_wire::A{q.tcp4.is_some()}else{q.tcp6.is_some()};
+        if already{return;}
+        let qid=if kind==dns_wire::A{q.id}else{q.id+1};
+        let mut wire=[0u8;DNS_BYTES];
+        let Ok(n)=dns_wire::query_type(qid,&q.name[..q.len],kind,&mut wire) else{return};
+        let mut req=[0u8;2+DNS_BYTES];
+        req[..2].copy_from_slice(&(n as u16).to_be_bytes());
+        req[2..2+n].copy_from_slice(&wire[..n]);
+        let mut rx_buf=alloc::vec::Vec::new();
+        let mut tx_buf=alloc::vec::Vec::new();
+        if rx_buf.try_reserve_exact(dns_wire::TCP_MAX_BYTES+64).is_err()||tx_buf.try_reserve_exact(512).is_err(){return;}
+        rx_buf.resize(dns_wire::TCP_MAX_BYTES+64,0);
+        tx_buf.resize(512,0);
+        let mut sock=tcp::Socket::new(tcp::SocketBuffer::new(rx_buf),tcp::SocketBuffer::new(tx_buf));
+        sock.set_timeout(Some(Duration::from_millis(DNS_TCP_TIMEOUT_MS)));
+        sock.set_nagle_enabled(false);
+        open.next_port=if open.next_port>=OPEN_PORT_BASE+7000{OPEN_PORT_BASE}else{open.next_port+1};
+        let port=open.next_port;
+        let local_addr=match resolver{IpAddress::Ipv4(_)=>Some(IpAddress::v4(self.network.local[0],self.network.local[1],self.network.local[2],self.network.local[3])),IpAddress::Ipv6(_)=>None};
+        if sock.connect(self.iface.context(),(resolver,53),IpListenEndpoint{addr:local_addr,port}).is_err(){return;}
+        let handle=self.flows.add(sock);
+        let tcp_q=TcpDnsQuery{handle,req,req_len:2+n,sent:0,rx:alloc::vec::Vec::new(),started_at:now};
+        if let Some(q)=self.open.as_mut().and_then(|o|o.queries.get_mut(q_idx)){
+            if kind==dns_wire::A{q.tcp4=Some(tcp_q);}else{q.tcp6=Some(tcp_q);}
+        }
+    }
+    fn open_pump_tcp(&mut self){
+        let now=self.last;
+        let q_len=self.open.as_ref().map_or(0,|o|o.queries.len());
+        for q_idx in 0..q_len{
+            for is_v6 in [false,true]{
+                let kind=if is_v6{dns_wire::AAAA}else{dns_wire::A};
+                let (qid,name,name_len,mut tcp_opt)=match self.open.as_mut().and_then(|o|o.queries.get_mut(q_idx)){
+                    Some(q)=>{
+                        let t=if is_v6{q.tcp6.take()}else{q.tcp4.take()};
+                        (if is_v6{q.id+1}else{q.id},q.name,q.len,t)
+                    }
+                    None=>continue,
+                };
+                let Some(mut tcp_q)=tcp_opt.take() else{continue};
+                let mut finished:Option<Option<dns_wire::Found>>=None;
+                {
+                    let sock=self.flows.get_mut::<tcp::Socket>(tcp_q.handle);
+                    if sock.state()==State::Established&&tcp_q.sent<tcp_q.req_len{
+                        if let Ok(n)=sock.send_slice(&tcp_q.req[tcp_q.sent..]){tcp_q.sent+=n;}
+                    }
+                    let mut tmp=[0u8;1024];
+                    while sock.can_recv(){
+                        match sock.recv_slice(&mut tmp){
+                            Ok(n) if n>0=>{
+                                let room=(2+dns_wire::TCP_MAX_BYTES).saturating_sub(tcp_q.rx.len());
+                                let take=n.min(room);
+                                tcp_q.rx.extend_from_slice(&tmp[..take]);
+                                if take<n{finished=Some(None);break;}
+                            }
+                            _=>break,
+                        }
+                    }
+                    if finished.is_none()&&tcp_q.rx.len()>=2{
+                        let msg_len=u16::from_be_bytes([tcp_q.rx[0],tcp_q.rx[1]]) as usize;
+                        if msg_len==0||msg_len>dns_wire::TCP_MAX_BYTES{
+                            finished=Some(None);
+                        }else if tcp_q.rx.len()>=2+msg_len{
+                            let parsed=match dns_wire::parse_type_tcp(qid,&name[..name_len],kind,&tcp_q.rx[2..2+msg_len]){
+                                Ok(Some(f))=>Some(f),
+                                _=>None,
+                            };
+                            finished=Some(parsed);
+                        }
+                    }
+                    if finished.is_none()&&(matches!(sock.state(),State::Closed|State::CloseWait|State::TimeWait)||now.saturating_sub(tcp_q.started_at)>=DNS_TCP_TIMEOUT_MS){
+                        finished=Some(None);
+                    }
+                }
+                if let Some(res)=finished{
+                    self.abort_tcp_dns(tcp_q);
+                    if let Some(open)=self.open.as_mut(){
+                        if let Some(q)=open.queries.get_mut(q_idx){
+                            if is_v6{
+                                q.done6=true;
+                                if let Some(f)=res{q.ttl=q.ttl.min(f.ttl);q.v6=Some(f.address);if q.first_at==0{q.first_at=now.max(1);}}
+                            }else{
+                                q.done4=true;
+                                if let Some(f)=res{q.ttl=q.ttl.min(f.ttl);q.v4=Some([f.address[0],f.address[1],f.address[2],f.address[3]]);if q.first_at==0{q.first_at=now.max(1);}}
+                            }
+                            if q.done4&&q.done6&&!q.kept{
+                                q.kept=true;
+                                insert_cache_entry(&mut open.cache,q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl,now);
+                            }
+                        }
+                    }
+                }else if let Some(q)=self.open.as_mut().and_then(|o|o.queries.get_mut(q_idx)){
+                    if is_v6{q.tcp6=Some(tcp_q);}else{q.tcp4=Some(tcp_q);}
+                }else{
+                    self.abort_tcp_dns(tcp_q);
+                }
+            }
+        }
+    }
+    fn open_retransmit(&mut self,now:u64){
+        let Some(open)=self.open.as_mut() else{return};
         let socket=self.flows.get_mut::<udp::Socket>(open.dns);
-        let q=&mut open.query;
-        let mut ttl=q.ttl;
-        while let Ok((bytes,meta))=socket.recv(){
-            if meta.endpoint.addr!=q.resolver.ip()||meta.endpoint.port!=53||bytes.len()<2{continue;}
-            let id=u16::from_be_bytes([bytes[0],bytes[1]]);
-            let kind=if id==q.id&&!q.done4{dns_wire::A}else if id==q.id+1&&q.six&&!q.done6{dns_wire::AAAA}else{continue};
-            let found=match dns_wire::parse_type(id,&q.name[..q.len],kind,bytes){
-                Ok(None)=>continue,
-                Ok(Some(f))=>{ttl=ttl.min(f.ttl);Some(f.address)},
-                // A family with no usable answer is done with none; the other may still have one.
-                Err(_)=>None,
-            };
-            if kind==dns_wire::A{q.done4=true;q.v4=found.map(|a|[a[0],a[1],a[2],a[3]]);}else{q.done6=true;q.v6=found;}
-            if found.is_some()&&q.first_at==0{q.first_at=now.max(1);}
+        for q in &mut open.queries{
+            let need4=!q.done4&&q.tcp4.is_none();
+            let need6=q.six&&!q.done6&&q.tcp6.is_none();
+            if !need4&&!need6{continue;}
+            if (!q.sent4&&need4)||(!q.sent6&&need6){
+                let to=(q.resolvers[q.resolver_idx].ip(),53);
+                for (qid,kind,unsent) in [(q.id,dns_wire::A,need4&&!q.sent4),(q.id+1,dns_wire::AAAA,need6&&!q.sent6)]{
+                    if !unsent{continue;}
+                    let mut query=[0u8;DNS_BYTES];
+                    if let Ok(length)=dns_wire::query_type(qid,&q.name[..q.len],kind,&mut query){
+                        if socket.send_slice(&query[..length],to).is_ok(){
+                            if kind==dns_wire::A{q.sent4=true;}else{q.sent6=true;}
+                        }
+                    }
+                }
+            }
+            if now<q.next_retry_at{continue;}
+            if q.retries>=DNS_MAX_RETRIES{
+                if need4{q.done4=true;}
+                if need6{q.done6=true;}
+                if q.done4&&q.done6&&!q.kept{
+                    q.kept=true;
+                    insert_cache_entry(&mut open.cache,q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl,now);
+                }
+                continue;
+            }
+            q.retries+=1;
+            if q.resolver_count>0{q.resolver_idx=(q.resolver_idx+1)%q.resolver_count;}
+            let to=(q.resolvers[q.resolver_idx].ip(),53);
+            for (qid,kind,needed) in [(q.id,dns_wire::A,need4),(q.id+1,dns_wire::AAAA,need6)]{
+                if !needed{continue;}
+                let mut query=[0u8;DNS_BYTES];
+                if let Ok(length)=dns_wire::query_type(qid,&q.name[..q.len],kind,&mut query){
+                    let _=socket.send_slice(&query[..length],to);
+                }
+            }
+            q.next_retry_at=now.saturating_add(q.retry_delay);
+            q.retry_delay=q.retry_delay.saturating_mul(2);
         }
-        q.ttl=ttl;
-        if q.done4&&q.done6&&!q.kept{
-            q.kept=true;
-            insert_cache_entry(&mut open.cache,q.name,q.len,q.six,q.v4,q.v6,q.ttl,now);
+    }
+    /// Takes the replies that came for all active questions.
+    fn open_collect(&mut self){
+        let now=self.last;
+        let mut tc_fallbacks:alloc::vec::Vec<(usize,u16,IpAddress)>=alloc::vec::Vec::new();
+        if let Some(open)=self.open.as_mut(){
+            let socket=self.flows.get_mut::<udp::Socket>(open.dns);
+            while let Ok((bytes,meta))=socket.recv(){
+                if meta.endpoint.port!=53||bytes.len()<2{continue;}
+                let id=u16::from_be_bytes([bytes[0],bytes[1]]);
+                let Some((q_idx,kind))=open.queries.iter().enumerate().find_map(|(idx,q)|{
+                    let from_known=q.resolvers[..q.resolver_count].iter().any(|r|r.ip()==meta.endpoint.addr);
+                    if !from_known{return None;}
+                    if id==q.id&&!q.done4{Some((idx,dns_wire::A))}
+                    else if id==q.id+1&&q.six&&!q.done6{Some((idx,dns_wire::AAAA))}
+                    else{None}
+                }) else{continue};
+                let q=&mut open.queries[q_idx];
+                let found=match dns_wire::parse_type(id,&q.name[..q.len],kind,bytes){
+                    Ok(None)=>continue,
+                    Ok(Some(f))=>{q.ttl=q.ttl.min(f.ttl);Some(f.address)},
+                    Err(dns_wire::Error::Truncated) if dns_wire::has_tc_flag(bytes)=>{
+                        tc_fallbacks.push((q_idx,kind,meta.endpoint.addr));
+                        continue;
+                    }
+                    // A family with no usable answer is done with none; the other may still have one.
+                    Err(_)=>None,
+                };
+                if kind==dns_wire::A{q.done4=true;q.v4=found.map(|a|[a[0],a[1],a[2],a[3]]);}else{q.done6=true;q.v6=found;}
+                if found.is_some()&&q.first_at==0{q.first_at=now.max(1);}
+                if q.done4&&q.done6&&!q.kept{
+                    q.kept=true;
+                    insert_cache_entry(&mut open.cache,q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl,now);
+                }
+            }
         }
+        for (q_idx,kind,addr) in tc_fallbacks{
+            self.start_tcp_dns(q_idx,kind,addr);
+        }
+        self.open_pump_tcp();
+    }
+    /// Answers for an in-flight query token allocated by `open_resolve_slot`.
+    pub fn open_resolved_slot(&mut self,id:u16)->Result<Option<Answers>,Error>{
+        self.open_collect();
+        let now=self.last;
+        let open=self.open.as_mut().ok_or(Error::Config)?;
+        let q=open.queries.iter_mut().find(|q|q.id==id).ok_or(Error::Protocol)?;
+        let answers=Answers{v6:q.v6,v4:q.v4};
+        let any=q.v4.is_some()||q.v6.is_some();
+        if q.done4&&q.done6{return if any{Ok(Some(answers))}else{Err(Error::Protocol)};}
+        if any&&now.saturating_sub(q.first_at)>=RESOLUTION_DELAY_MS{
+            if !q.kept&&!q.kept_partial{
+                q.kept_partial=true;
+                insert_cache_entry(&mut open.cache,q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl,now);
+            }
+            return Ok(Some(answers));
+        }
+        Ok(None)
     }
     /// The IPv4 answer to the current question, if it arrived. Err for a final failure.
     pub fn open_resolved(&mut self)->Result<Option<[u8;4]>,Error>{
         self.open_collect();
-        let q=&self.open.as_ref().ok_or(Error::Config)?.query;
+        let open=self.open.as_ref().ok_or(Error::Config)?;
+        if let Some(cached)=open.cached_answer{return cached.and_then(|a|a.v4.ok_or(Error::Protocol)).map(Some);}
+        let id=open.active_query.ok_or(Error::Protocol)?;
+        let q=open.queries.iter().find(|q|q.id==id).ok_or(Error::Protocol)?;
         match (q.v4,q.done4){(Some(a),_)=>Ok(Some(a)),(None,true)=>Err(Error::Protocol),_=>Ok(None)}
     }
     /// The answers to the current question in both families, once both came or one
     /// came and the other has had `RESOLUTION_DELAY_MS` more. Err when neither has any.
     pub fn open_resolved_all(&mut self)->Result<Option<Answers>,Error>{
         self.open_collect();
-        let now=self.last;
-        let q=&self.open.as_ref().ok_or(Error::Config)?.query;
-        let answers=Answers{v6:q.v6,v4:q.v4};
-        let any=q.v4.is_some()||q.v6.is_some();
-        if q.done4&&q.done6{return if any{Ok(Some(answers))}else{Err(Error::Protocol)};}
-        if any&&now.saturating_sub(q.first_at)>=RESOLUTION_DELAY_MS{return Ok(Some(answers));}
-        Ok(None)
+        let open=self.open.as_ref().ok_or(Error::Config)?;
+        if let Some(cached)=open.cached_answer{return cached.map(Some);}
+        let id=open.active_query.ok_or(Error::Protocol)?;
+        self.open_resolved_slot(id)
     }
     fn tcp_handle(&self,flow:usize)->Result<SocketHandle,Error>{self.open.as_ref().ok_or(Error::Config)?.tcp.get(flow).copied().ok_or(Error::Length)}
     /// Connects flow `flow` to `address`. IPv4 needs the lease (except `127.0.0.0/8`
@@ -772,8 +1106,17 @@ impl<'a> Engine<'a>{
     pub fn submit_frame(&mut self,bytes:&[u8])->Result<(),Error>{
         if self.stopped{return Err(Error::Stopped);}if self.adapter.rx_is_full(){return Err(Error::Busy);}
         if !(14..=MAX_FRAME).contains(&bytes.len()){return Err(Error::Length);}
-        if let Some(open)=self.open.as_mut(){if let Some(advert)=v6config::router_advert(bytes){open.six.advert(advert,self.last);}}
-        let mut frame=Frame::empty();frame.length=bytes.len();frame.bytes[..bytes.len()].copy_from_slice(bytes);self.adapter.push_rx(frame)
+        let is_v6_ra=self.open.is_some()&&bytes.len()>=70&&bytes[12..14]==[0x86,0xdd]&&bytes[14]>>4==6&&bytes[20]==58&&bytes[54]==134;
+        if is_v6_ra{
+            if let Some(open)=self.open.as_mut(){
+                if let Some(advert)=v6config::router_advert(bytes){open.six.advert(advert,self.last);}
+            }
+        }
+        self.adapter.push_rx_bytes(bytes)?;
+        if is_v6_ra{
+            if let Some(open)=self.open.as_mut(){open.slaac_ra_seq=self.adapter.rx_in+self.adapter.rx_len() as u64;}
+        }
+        Ok(())
     }
     /// Submit a burst of up to `frames.len()` Ethernet frames into the bounded RX ring.
     /// Stops on full ring without dropping earlier queued frames and returns the count accepted.
@@ -788,6 +1131,20 @@ impl<'a> Engine<'a>{
         Ok(accepted)
     }
     pub fn take_frame(&mut self)->Option<Frame>{self.adapter.pop_tx()}
+    /// Borrows the queued TX frame at FIFO offset `index` without copying 1,520 bytes.
+    pub fn peek_tx_frame(&self,index:usize)->Option<&Frame>{self.adapter.tx.peek_at(index)}
+    /// Drops up to `count` oldest queued TX frames after a zero-copy consumer
+    /// (such as batched Wi-Fi TX) has transmitted or rejected them.
+    pub fn consume_tx_frames(&mut self,count:usize)->usize{
+        let mut consumed=0usize;
+        while consumed<count{
+            if self.adapter.tx.pop_index().is_some(){
+                self.adapter.tx_out+=1;
+                consumed+=1;
+            }else{break;}
+        }
+        consumed
+    }
     /// Drain up to `max` queued TX frames into `out` in FIFO order.
     pub fn take_frames(&mut self,out:&mut alloc::vec::Vec<Frame>,max:usize)->usize{
         let mut taken=0usize;
@@ -891,12 +1248,22 @@ impl<'a> Engine<'a>{
     pub fn advance(&mut self,now:u64){
         if self.stopped{return;}if now<self.last||now>i64::MAX as u64{self.stop(Error::Clock);return;}self.last=now;
         let time=Instant::from_millis(now as i64);
-        if self.open.is_some(){
+        let ra_seq=self.open.as_ref().map_or(0,|o|o.slaac_ra_seq);
+        if ra_seq!=0{
             // smoltcp 0.14's SLAAC adds its IPv6 default route only to a table holding no
-            // route of another family: the IPv4 one steps aside while SLAAC catches up.
+            // route of another family: step the IPv4 route aside only while an RA syncs.
+            let ingested=self.adapter.rx_in>=ra_seq;
             let v4=self.iface.routes_mut().remove_default_ipv4_route();
             self.iface.poll_maintenance(time);
-            if let Some(IpAddress::Ipv4(g))=v4.map(|r|r.via_router){let _=self.iface.routes_mut().add_default_ipv4_route(g);}
+            match v4.map(|r|r.via_router){
+                Some(IpAddress::Ipv4(g))=>{
+                    if self.iface.routes_mut().add_default_ipv4_route(g).is_err(){
+                        if let Some(o)=self.open.as_mut(){o.applied_gateway=None;}
+                    }
+                }
+                _=>{if let Some(o)=self.open.as_mut(){o.applied_gateway=None;}}
+            }
+            if ingested{if let Some(o)=self.open.as_mut(){o.slaac_ra_seq=0;}}
         }else{self.iface.poll_maintenance(time);}
         let burst_limit=self.adapter.capacity();
         for _ in 0..burst_limit{
@@ -928,54 +1295,74 @@ impl<'a> Engine<'a>{
             if connection.listen((IpAddress::v4(self.network.local[0],self.network.local[1],self.network.local[2],self.network.local[3]),self.network.listen_port)).is_err(){self.stop(Error::Protocol);return;}
         }
         self.open_quiet_timeouts();
-        self.iface.poll_egress(time,&mut self.adapter,&mut self.flows);
+        for _ in 0..burst_limit{
+            if self.adapter.tx_is_full(){break;}
+            if self.iface.poll_egress(time,&mut self.adapter,&mut self.flows)==smoltcp::iface::PollResult::None{break;}
+        }
         if self.open.is_some(){self.loopback_tx();}
         self.forget_unsent_resets(now);
         self.open_poll_dhcp();
         self.open_poll_dhcp6();
-        // Replies are taken each turn, so a stray datagram can't crowd out the answer.
+        // Replies are taken each turn, and timed-out UDP DNS queries retry across configured nameservers.
         self.open_collect();
+        self.open_retransmit(now);
     }
     /// Loops open-side TX frames targeting `self.network.local` (or `127.0.0.0/8`)
     /// directly back into `adapter.rx` instead of sending them out the NIC, and
     /// answers self-ARP requests locally so loopback TCP connects without a NIC.
     fn loopback_tx(&mut self){
+        if self.adapter.tx.is_empty(){return;}
         #[allow(irrefutable_let_patterns)]
         let HardwareAddress::Ethernet(mac)=self.iface.hardware_addr() else{return};
         let local=self.network.local;
-        let n=self.adapter.tx_len();
-        for _ in 0..n{
-            let Some(mut frame)=self.adapter.pop_tx() else{break};
-            let b=&frame.bytes[..frame.length];
-            let is_self_arp=b.len()>=42&&b[12..14]==[8,6]&&b[20..22]==[0,1]&&(b[38..42]==local||b[38]==127);
-            let is_self_v4=b.len()>=34&&b[12..14]==[8,0]&&b[14]>>4==4&&(b[30..34]==local||b[30]==127);
-            // IPv6 to one of our own addresses, and the neighbor solicitation that looks one
-            // up: the solicitation comes back in and fills the neighbor cache with our own
-            // link address. Unanswered, it would hold every later datagram of that socket.
-            let own6=|a:&[u8]|a.len()==16&&(a==Ipv6Address::LOCALHOST.octets()||self.iface.ip_addrs().iter().any(|c|matches!(c,IpCidr::Ipv6(c) if c.address().octets()==a)));
-            let is_v6=b.len()>=54&&b[12..14]==[0x86,0xdd]&&b[14]>>4==6;
-            let is_self_v6=is_v6&&(own6(&b[38..54])||(b.len()>=78&&b[20]==58&&b[54]==135&&own6(&b[62..78])));
-            let is_self_v4=is_self_v4||is_self_v6;
-            if (is_self_arp||is_self_v4)&&self.adapter.rx_is_full(){self.looped[2]+=1;}
-            if !(is_self_arp||is_self_v4){self.looped[3]+=1;}
-            if (is_self_arp||is_self_v4)&&!self.adapter.rx_is_full(){
-                self.looped[if is_self_arp{0}else{1}]+=1;
-                if is_self_arp{
-                    let target_ip:[u8;4]=[b[38],b[39],b[40],b[41]];
-                    frame.bytes[0..6].copy_from_slice(&mac.0);
-                    frame.bytes[6..12].copy_from_slice(&mac.0);
-                    frame.bytes[20..22].copy_from_slice(&[0,2]);
-                    frame.bytes[22..28].copy_from_slice(&mac.0);
-                    frame.bytes[28..32].copy_from_slice(&target_ip);
-                    frame.bytes[32..38].copy_from_slice(&mac.0);
-                    frame.bytes[38..42].copy_from_slice(&local);
-                }else if !is_self_v6||own6(&frame.bytes[38..54]){
-                    frame.bytes[0..6].copy_from_slice(&mac.0);
-                }
-                let _=self.adapter.push_rx(frame);
-            }else{
-                self.adapter.tx.push_back(frame);
+        let ip_addrs=self.iface.ip_addrs();
+        let own6=|a:&[u8]|a.len()==16&&(a==Ipv6Address::LOCALHOST.octets()||ip_addrs.iter().any(|c|matches!(c,IpCidr::Ipv6(c) if c.address().octets()==a)));
+        let mut i=0usize;
+        while i<self.adapter.tx.live.len(){
+            let slot_idx=self.adapter.tx.live[i] as usize;
+            let (is_self_arp,is_self,is_self_v6,v6_dst_own)={
+                let frame=&self.adapter.tx.slots[slot_idx];
+                let b=&frame.bytes[..frame.length];
+                let eth=if b.len()>=14{[b[12],b[13]]}else{[0,0]};
+                let is_self_arp=eth==[8,6]&&b.len()>=42&&b[20..22]==[0,1]&&(b[38..42]==local||b[38]==127);
+                let is_self_v4=eth==[8,0]&&b.len()>=34&&b[14]>>4==4&&(b[30..34]==local||b[30]==127);
+                // IPv6 to one of our own addresses, and the neighbor solicitation that looks one
+                // up: the solicitation comes back in and fills the neighbor cache with our own
+                // link address. Unanswered, it would hold every later datagram of that socket.
+                let is_v6=eth==[0x86,0xdd]&&b.len()>=54&&b[14]>>4==6;
+                let v6_dst_own=is_v6&&own6(&b[38..54]);
+                let is_self_v6=v6_dst_own||(is_v6&&b.len()>=78&&b[20]==58&&b[54]==135&&own6(&b[62..78]));
+                (is_self_arp,is_self_arp||is_self_v4||is_self_v6,is_self_v6,v6_dst_own)
+            };
+            if !is_self{
+                self.looped[3]+=1;
+                i+=1;
+                continue;
             }
+            if self.adapter.rx_is_full(){
+                self.looped[2]+=1;
+                i+=1;
+                continue;
+            }
+            self.looped[if is_self_arp{0}else{1}]+=1;
+            let removed=self.adapter.tx.live.remove(i).unwrap() as usize;
+            let src_len=self.adapter.tx.slots[removed].length;
+            let rx_slot=self.adapter.rx.push_slot_mut().expect("RX_NOT_FULL");
+            rx_slot.length=src_len;
+            rx_slot.bytes[..src_len].copy_from_slice(&self.adapter.tx.slots[removed].bytes[..src_len]);
+            if is_self_arp{
+                let target_ip:[u8;4]=[rx_slot.bytes[38],rx_slot.bytes[39],rx_slot.bytes[40],rx_slot.bytes[41]];
+                rx_slot.bytes[0..6].copy_from_slice(&mac.0);
+                rx_slot.bytes[6..12].copy_from_slice(&mac.0);
+                rx_slot.bytes[20..22].copy_from_slice(&[0,2]);
+                rx_slot.bytes[22..28].copy_from_slice(&mac.0);
+                rx_slot.bytes[28..32].copy_from_slice(&target_ip);
+                rx_slot.bytes[32..38].copy_from_slice(&mac.0);
+                rx_slot.bytes[38..42].copy_from_slice(&local);
+            }else if !is_self_v6||v6_dst_own{
+                rx_slot.bytes[0..6].copy_from_slice(&mac.0);
+            }
+            self.adapter.tx.free.push(removed as u16);
         }
     }
     /// A flow that ended (aborted, or timed out) owes its peer a reset, and smoltcp
@@ -1027,3 +1414,97 @@ impl<'a> Engine<'a>{
 }
 
 #[cfg(test)] mod tests;
+
+#[cfg(test)]
+mod applied_gateway_tests {
+    use super::*;
+    use alloc::boxed::Box;
+    use smoltcp::iface::Route;
+    use smoltcp::wire::Ipv6Cidr;
+
+    fn open_engine() -> Engine<'static> {
+        let mut e = Engine::new(
+            sex_net_config::Config::CONTROLLED,
+            [0x52, 0x54, 0, 0x12, 0x34, 0x56],
+            0,
+            0x7365786f735f3736,
+            Box::leak(Box::new([0; FLOW_BYTES])),
+            Box::leak(Box::new([0; FLOW_BYTES])),
+            Box::leak(Box::new([0; FLOW_BYTES])),
+            Box::leak(Box::new([0; FLOW_BYTES])),
+            Box::leak(Box::new([DnsMetadata::EMPTY])),
+            Box::leak(Box::new([0; DNS_BYTES])),
+            Box::leak(Box::new([DnsMetadata::EMPTY])),
+            Box::leak(Box::new([0; DNS_BYTES])),
+        )
+        .unwrap();
+        e.open_attach(OpenBuffers {
+            dns_rx_meta: Box::leak(Box::new([DnsMetadata::EMPTY; 2])),
+            dns_rx: Box::leak(Box::new([0; 1024])),
+            dns_tx_meta: Box::leak(Box::new([DnsMetadata::EMPTY; 2])),
+            dns_tx: Box::leak(Box::new([0; 1024])),
+        })
+        .unwrap();
+        e
+    }
+
+    #[test]
+    fn applied_gateway_clears_on_route_table_full_and_recovers() {
+        let mut e = open_engine();
+        let gw1 = Ipv4Address::new(10, 0, 2, 2);
+        let gw2 = Ipv4Address::new(192, 168, 1, 1);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, Some(gw1));
+
+        // Fill route table to ROUTE_CAPACITY (2) with IPv6 routes so IPv4 add fails.
+        e.iface.routes_mut().update(|routes| {
+            routes.clear();
+            let _ = routes.push(Route::new_ipv6_gateway(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)));
+            let _ = routes.push(Route {
+                cidr: IpCidr::Ipv6(Ipv6Cidr::new(Ipv6Address::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32)),
+                via_router: IpAddress::Ipv6(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 2)),
+                preferred_until: None,
+                expires_at: None,
+            });
+        });
+
+        // RouteTableFull during DHCP gateway install must clear applied_gateway (not cache stale gw2).
+        e.apply_ipv4_gateway(gw2);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, None);
+        assert!(e.iface.routes().get_default_ipv4_route().is_none());
+
+        // Once room opens, retrying the same gw2 installs it cleanly.
+        e.iface.routes_mut().update(|routes| { routes.pop(); });
+        e.apply_ipv4_gateway(gw2);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, Some(gw2));
+        assert_eq!(e.iface.routes().get_default_ipv4_route().unwrap().via_router, IpAddress::Ipv4(gw2));
+
+        // If advance() fails to restore IPv4 default route during RA step-aside (e.g. route table full),
+        // applied_gateway must also clear so subsequent DHCP renewals recover.
+        e.iface.routes_mut().update(|routes| {
+            let _ = routes.push(Route::new_ipv6_gateway(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)));
+        });
+        // Simulate step-aside where v4 route is removed and table becomes full (no v4 left):
+        e.iface.routes_mut().remove_default_ipv4_route();
+        e.open.as_mut().unwrap().slaac_ra_seq = 1;
+        e.advance(1);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, None);
+    }
+
+    #[test]
+    fn applied_gateway_clears_on_dhcp_deconfigured_and_allows_reinstall() {
+        let mut e = open_engine();
+        let gw = Ipv4Address::new(10, 0, 2, 2);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, Some(gw));
+
+        // Simulate DHCP deconfiguration + external route removal.
+        e.on_dhcp_deconfigured();
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, None);
+        e.iface.routes_mut().remove_default_ipv4_route();
+        assert!(e.iface.routes().get_default_ipv4_route().is_none());
+
+        // Re-acquiring the exact same gateway must re-add the route rather than skipping it.
+        e.apply_ipv4_gateway(gw);
+        assert_eq!(e.open.as_ref().unwrap().applied_gateway, Some(gw));
+        assert_eq!(e.iface.routes().get_default_ipv4_route().unwrap().via_router, IpAddress::Ipv4(gw));
+    }
+}

@@ -14,6 +14,9 @@
 //! Dynamic page tables (PD1/PD0/2 MiB leaf tables) are allocated on demand
 //! from cleared 64 KiB `ProgramVram` chunks and installed via `pramin` before
 //! any leaf PTE is made valid.
+//!
+//! Video memory also gets 64 KiB and 2 MiB pages wherever the GPU address and the memory
+//! are aligned alike, so the GPU looks up far fewer addresses.
 
 use core::ops::Range;
 use crate::{
@@ -41,7 +44,8 @@ pub const VA_REPLAY_END: u64 = 1 << 39;
 pub const VA_OWN_START: u64 = 1 << 46;
 pub const VA_OWN_END: u64 = 1 << 47;
 
-pub const MAX_PINS: usize = 256;
+/// Mesa takes memory in pieces of 16 MiB: this many can be all of the card's.
+pub const MAX_PINS: usize = 1024;
 pub const MAX_PIN_PAGES: u64 = 4096;
 /// Live VA ranges per session. Fernbank (x17 v616) keeps ~500 binds, mostly
 /// 64 KiB pieces of one object; neighbours of one object are merged, and this
@@ -49,13 +53,28 @@ pub const MAX_PIN_PAGES: u64 = 4096;
 pub const MAX_MAPPINGS: usize = 4096;
 pub const MAX_SPARSE: usize = 64;
 
-const MAX_DYNAMIC_PD0: usize = 16;
+/// 512 MiB of addresses each. Fernbank (x17 v644) used 3.7 GiB of addresses, scattered.
+const MAX_DYNAMIC_PD0: usize = 64;
 /// Replay, and a program's memory across up to three 256 GiB blocks.
 const MAX_DYNAMIC_PD1: usize = 4;
-/// 2048 × 2 MiB leaf tables = 4 GiB of dynamically mapped GPU VA.
-const MAX_DYNAMIC_LEAVES: usize = 2048;
+/// 8192 × 2 MiB leaf tables = 16 GiB of dynamically mapped GPU VA. A lane's table memory
+/// runs out first if it was given less than 32 MiB.
+const MAX_DYNAMIC_LEAVES: usize = 8192;
+/// Windows below one PD0.
+const PD0_WINDOWS: usize = 256;
 const PAGES_PER_CHUNK: usize = (CHUNK / PAGE) as usize;
 const PAGES_PER_WINDOW: u64 = WINDOW / PAGE;
+const PIN_HASH_SLOTS: usize = MAX_PINS * 2;
+const PIN_HASH_MASK: usize = PIN_HASH_SLOTS - 1;
+
+const _: () = assert!(
+    PIN_HASH_SLOTS.is_power_of_two()
+        && PIN_HASH_SLOTS >= MAX_PINS * 2
+        && MAX_PINS <= u16::MAX as usize
+);
+
+const ZERO_BATCH: [u64; PAGES_PER_WINDOW as usize] = [0; PAGES_PER_WINDOW as usize];
+const SPARSE_BATCH: [u64; PAGES_PER_WINDOW as usize] = [pte::SPARSE_LEAF; PAGES_PER_WINDOW as usize];
 
 fn window_batch_len(va: u64, remaining: u64) -> usize {
     let page_in_win = (va % WINDOW) / PAGE;
@@ -112,13 +131,129 @@ pub enum UnpinError {
     Busy,
 }
 
+const EMPTY_PIN: Pin = Pin {
+    caller: 0,
+    object: 0,
+    device_address: 0,
+    pages: 0,
+    bound_pages: 0,
+    is_vram: false,
+    address: 0,
+};
+
+const EMPTY_MAPPING: Mapping = Mapping {
+    caller: 0,
+    start: 0,
+    end: 0,
+    object: 0,
+};
+
+const EMPTY_SPARSE: SparseRange = SparseRange {
+    caller: 0,
+    start: 0,
+    end: 0,
+};
+
+#[inline]
+fn pin_bucket(object: u64) -> usize {
+    (object.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize & PIN_HASH_MASK
+}
+
+struct MappedRunCursor<'a> {
+    mappings: &'a [Mapping],
+    idx: usize,
+}
+
+impl<'a> MappedRunCursor<'a> {
+    #[inline]
+    fn new(mappings: &'a [Mapping], va: u64) -> Self {
+        let idx = mappings.partition_point(|m| m.end <= va);
+        Self { mappings, idx }
+    }
+
+    #[inline]
+    fn next_run(&mut self, va: u64, end: u64) -> Option<(u64, u64, bool)> {
+        if va >= end {
+            return None;
+        }
+        while self.idx < self.mappings.len() && self.mappings[self.idx].end <= va {
+            self.idx += 1;
+        }
+        if self.idx >= self.mappings.len() {
+            return Some((va, end, false));
+        }
+        let m = self.mappings[self.idx];
+        if m.start <= va {
+            let mut run_end = m.end;
+            while run_end < end
+                && self.idx + 1 < self.mappings.len()
+                && self.mappings[self.idx + 1].start == run_end
+            {
+                self.idx += 1;
+                run_end = self.mappings[self.idx].end;
+            }
+            Some((va, run_end.min(end), true))
+        } else {
+            Some((va, m.start.min(end), false))
+        }
+    }
+}
+
+struct SparseRunCursor<'a> {
+    sparse: &'a [SparseRange],
+    first_active: usize,
+}
+
+impl<'a> SparseRunCursor<'a> {
+    #[inline]
+    fn new(sparse: &'a [SparseRange]) -> Self {
+        Self { sparse, first_active: 0 }
+    }
+
+    #[inline]
+    fn next_run(&mut self, va: u64, end: u64) -> Option<(u64, u64, bool)> {
+        if va >= end {
+            return None;
+        }
+        while self.first_active < self.sparse.len() && self.sparse[self.first_active].end <= va {
+            self.first_active += 1;
+        }
+        if self.first_active >= self.sparse.len() {
+            return Some((va, end, false));
+        }
+        let s = self.sparse[self.first_active];
+        if s.start > va {
+            return Some((va, s.start.min(end), false));
+        }
+        let mut run_end = s.end;
+        let mut j = self.first_active + 1;
+        while j < self.sparse.len() && run_end < end && self.sparse[j].start <= run_end {
+            if self.sparse[j].end > run_end {
+                run_end = self.sparse[j].end;
+            }
+            j += 1;
+        }
+        Some((va, run_end.min(end), true))
+    }
+}
+
 /// Reference-counted pin, VA mapping, and sparse residency table for one NVK
 /// v3 session. Supports sub-range binding of 16 MiB slabs, overlapping re-binds,
 /// partial unbinds, and sparse residency tracking.
 pub struct PinTable {
-    pins: [Option<Pin>; MAX_PINS],
-    mappings: [Option<Mapping>; MAX_MAPPINGS],
-    sparse: [Option<SparseRange>; MAX_SPARSE],
+    /// Dense prefix `pins[..pin_len]` of active pins; indexed by `pin_hash`.
+    pins: [Pin; MAX_PINS],
+    /// Dense prefix `mappings[..mapping_len]`, strictly sorted by VA with
+    /// disjoint non-empty `[start, end)` intervals.
+    mappings: [Mapping; MAX_MAPPINGS],
+    /// Dense prefix `sparse[..sparse_len]`, sorted by `start`.
+    sparse: [SparseRange; MAX_SPARSE],
+    /// Open-addressed hash index (`slot_idx + 1`, `0` = empty) for O(1) pin
+    /// lookup by `object`. Uses backward-shift deletion so tombstones never form.
+    pin_hash: [u16; PIN_HASH_SLOTS],
+    pin_len: usize,
+    mapping_len: usize,
+    sparse_len: usize,
     next_object: u64,
     /// Where [`PinTable::covers`] found its last answer; push buffers share a few objects.
     last_hit: usize,
@@ -127,9 +262,13 @@ pub struct PinTable {
 impl PinTable {
     pub const fn new() -> Self {
         Self {
-            pins: [None; MAX_PINS],
-            mappings: [None; MAX_MAPPINGS],
-            sparse: [None; MAX_SPARSE],
+            pins: [EMPTY_PIN; MAX_PINS],
+            mappings: [EMPTY_MAPPING; MAX_MAPPINGS],
+            sparse: [EMPTY_SPARSE; MAX_SPARSE],
+            pin_hash: [0; PIN_HASH_SLOTS],
+            pin_len: 0,
+            mapping_len: 0,
+            sparse_len: 0,
             next_object: 1,
             last_hit: 0,
         }
@@ -138,45 +277,118 @@ impl PinTable {
     /// Allocate and initialize [`PinTable`] directly on the heap, avoiding any stack temporary.
     pub fn boxed() -> alloc::boxed::Box<Self> {
         let layout = core::alloc::Layout::new::<Self>();
-        // SAFETY: `Self` is non-zero-sized.
-        let raw = unsafe { alloc::alloc::alloc(layout) as *mut Self };
+        // SAFETY: `Self` is non-zero-sized and all-zero bytes are valid for every field.
+        let raw = unsafe { alloc::alloc::alloc_zeroed(layout) as *mut Self };
         if raw.is_null() {
             alloc::alloc::handle_alloc_error(layout);
         }
         // SAFETY: `raw` points to valid, aligned, writable memory for `Self`.
-        unsafe { Self::init_in_place(raw) };
-        // SAFETY: `init_in_place` initialized all fields.
+        unsafe { core::ptr::addr_of_mut!((*raw).next_object).write(1) };
+        // SAFETY: all fields are initialized (`0`/`false`, `next_object = 1`).
         unsafe { alloc::boxed::Box::from_raw(raw) }
     }
 
     /// Initialize [`PinTable`] directly into `dst` (e.g. static BSS or heap `Box`),
-    /// avoiding a ~22 KiB stack temporary.
+    /// avoiding a large stack temporary.
     ///
     /// # Safety
     /// `dst` must be valid, writable, and properly aligned for `PinTable`.
     pub unsafe fn init_in_place(dst: *mut Self) {
         unsafe {
-            let pins = core::ptr::addr_of_mut!((*dst).pins) as *mut Option<Pin>;
-            for i in 0..MAX_PINS { pins.add(i).write(None); }
-            let mappings = core::ptr::addr_of_mut!((*dst).mappings) as *mut Option<Mapping>;
-            for i in 0..MAX_MAPPINGS { mappings.add(i).write(None); }
-            let sparse = core::ptr::addr_of_mut!((*dst).sparse) as *mut Option<SparseRange>;
-            for i in 0..MAX_SPARSE { sparse.add(i).write(None); }
+            core::ptr::write_bytes(dst, 0, 1);
             core::ptr::addr_of_mut!((*dst).next_object).write(1);
-            core::ptr::addr_of_mut!((*dst).last_hit).write(0);
         }
     }
 
+    #[inline]
+    fn pin_find(&self, object: u64) -> Option<(usize, usize)> {
+        if self.pin_len == 0 {
+            return None;
+        }
+        let mut b = pin_bucket(object);
+        loop {
+            let entry = self.pin_hash[b];
+            if entry == 0 {
+                return None;
+            }
+            let idx = usize::from(entry - 1);
+            if self.pins[idx].object == object {
+                return Some((idx, b));
+            }
+            b = (b + 1) & PIN_HASH_MASK;
+        }
+    }
+
+    #[inline]
+    fn pin_hash_insert(&mut self, object: u64, idx: usize) {
+        let mut b = pin_bucket(object);
+        while self.pin_hash[b] != 0 {
+            b = (b + 1) & PIN_HASH_MASK;
+        }
+        self.pin_hash[b] = (idx + 1) as u16;
+    }
+
+    #[inline]
+    fn pin_hash_update(&mut self, object: u64, new_idx: usize) {
+        let mut b = pin_bucket(object);
+        loop {
+            let entry = self.pin_hash[b];
+            debug_assert_ne!(entry, 0);
+            let cur_idx = usize::from(entry - 1);
+            if self.pins[cur_idx].object == object {
+                self.pin_hash[b] = (new_idx + 1) as u16;
+                return;
+            }
+            b = (b + 1) & PIN_HASH_MASK;
+        }
+    }
+
+    /// Knuth Algorithm R backward-shift deletion for circular linear probing.
+    fn pin_hash_remove_bucket(&mut self, mut hole: usize) {
+        let mut cur = (hole + 1) & PIN_HASH_MASK;
+        loop {
+            let entry = self.pin_hash[cur];
+            if entry == 0 {
+                self.pin_hash[hole] = 0;
+                return;
+            }
+            let home = pin_bucket(self.pins[usize::from(entry - 1)].object);
+            let dist_hole = hole.wrapping_sub(home) & PIN_HASH_MASK;
+            let dist_cur = cur.wrapping_sub(home) & PIN_HASH_MASK;
+            if dist_hole < dist_cur {
+                self.pin_hash[hole] = entry;
+                hole = cur;
+            }
+            cur = (cur + 1) & PIN_HASH_MASK;
+        }
+    }
+
+    fn remove_pin_at(&mut self, idx: usize, bucket: usize) -> Pin {
+        let removed = self.pins[idx];
+        // Remove from hash while `self.pins[..pin_len]` still has original indices.
+        self.pin_hash_remove_bucket(bucket);
+        let last_idx = self.pin_len - 1;
+        if idx != last_idx {
+            let last = self.pins[last_idx];
+            self.pin_hash_update(last.object, idx);
+            self.pins[idx] = last;
+        }
+        self.pin_len = last_idx;
+        removed
+    }
+
+    #[inline]
     pub fn pin_count(&self) -> usize {
-        self.pins.iter().flatten().count()
+        self.pin_len
     }
 
     pub fn caller_pin_count(&self, caller: u32) -> usize {
-        self.pins.iter().flatten().filter(|p| p.caller == caller).count()
+        self.pins[..self.pin_len].iter().filter(|p| p.caller == caller).count()
     }
 
+    #[inline]
     pub fn get(&self, object: u64) -> Option<Pin> {
-        self.pins.iter().flatten().copied().find(|p| p.object == object)
+        self.pin_find(object).map(|(idx, _)| self.pins[idx])
     }
 
     pub fn object_bytes(&self, object: u64) -> Option<u64> {
@@ -201,9 +413,19 @@ impl PinTable {
         if !valid_va_range(va, bytes) || va < VA_USABLE_START || va + bytes > VA_USABLE_END {
             return Err("range");
         }
-        let taken = |(start, end): (u64, u64)| start < va + bytes && va < end;
-        if self.mapped_ranges().any(taken) || self.sparse_ranges().any(taken) {
+        let end = va + bytes;
+        let maps = &self.mappings[..self.mapping_len];
+        let idx = maps.partition_point(|m| m.end <= va);
+        if idx < maps.len() && maps[idx].start < end {
             return Err("address_in_use");
+        }
+        for s in &self.sparse[..self.sparse_len] {
+            if s.start >= end {
+                break;
+            }
+            if va < s.end {
+                return Err("address_in_use");
+            }
         }
         Ok(())
     }
@@ -220,13 +442,13 @@ impl PinTable {
         pages: u64,
         is_vram: bool,
     ) -> Option<u64> {
-        if pages == 0 || pages > MAX_PIN_PAGES {
+        if pages == 0 || pages > MAX_PIN_PAGES || self.pin_len >= MAX_PINS {
             return None;
         }
-        let slot = self.pins.iter().position(Option::is_none)?;
         let object = self.next_object;
         self.next_object = self.next_object.checked_add(1)?;
-        self.pins[slot] = Some(Pin {
+        let slot = self.pin_len;
+        self.pins[slot] = Pin {
             caller,
             object,
             device_address,
@@ -234,64 +456,121 @@ impl PinTable {
             bound_pages: 0,
             is_vram,
             address,
-        });
+        };
+        self.pin_len += 1;
+        self.pin_hash_insert(object, slot);
         Some(object)
     }
 
     /// Remove a pin only if zero GPU VA pages are currently bound to it.
     pub fn remove_if_unbound(&mut self, object: u64) -> Result<Pin, UnpinError> {
-        let idx = self
-            .pins
-            .iter()
-            .position(|p| p.is_some_and(|p| p.object == object))
-            .ok_or(UnpinError::Stale)?;
-        let pin = self.pins[idx].ok_or(UnpinError::Stale)?;
-        if pin.bound_pages != 0 {
+        let (idx, bucket) = self.pin_find(object).ok_or(UnpinError::Stale)?;
+        if self.pins[idx].bound_pages != 0 {
             return Err(UnpinError::Busy);
         }
-        self.pins[idx] = None;
-        Ok(pin)
+        Ok(self.remove_pin_at(idx, bucket))
     }
 
     /// Force-remove a pin after its mappings were unmapped (e.g. `Close` / `owner_exit`).
     pub fn force_remove(&mut self, object: u64) -> Option<Pin> {
-        let idx = self.pins.iter().position(|p| p.is_some_and(|p| p.object == object))?;
-        self.pins[idx].take()
+        let (idx, bucket) = self.pin_find(object)?;
+        Some(self.remove_pin_at(idx, bucket))
     }
 
     /// True if `page` (4 KiB-aligned) is covered by an active sparse range.
+    #[inline]
     pub fn is_sparse(&self, page: u64) -> bool {
-        self.sparse
-            .iter()
-            .flatten()
-            .any(|s| page >= s.start && page < s.end)
+        for s in &self.sparse[..self.sparse_len] {
+            if s.start > page {
+                return false;
+            }
+            if page < s.end {
+                return true;
+            }
+        }
+        false
     }
 
     /// True if `page` (4 KiB-aligned) is currently backed by a pinned object.
+    #[inline]
     pub fn is_mapped(&self, page: u64) -> bool {
-        self.mappings
-            .iter()
-            .flatten()
-            .any(|m| page >= m.start && page < m.end)
+        let maps = &self.mappings[..self.mapping_len];
+        let idx = maps.partition_point(|m| m.end <= page);
+        idx < maps.len() && maps[idx].start <= page
+    }
+
+    /// Return the maximal contiguous prefix `[va, run_end)` inside `[va, end)` that is
+    /// uniformly mapped (`true`) or unmapped (`false`), or `None` if `va >= end`.
+    #[inline]
+    pub fn next_mapped_or_gap(&self, va: u64, end: u64) -> Option<(u64, u64, bool)> {
+        let mut cursor = MappedRunCursor::new(&self.mappings[..self.mapping_len], va);
+        cursor.next_run(va, end)
+    }
+
+    /// Return the maximal contiguous prefix `[va, run_end)` inside `[va, end)` that is
+    /// uniformly sparse (`true`) or non-sparse (`false`), or `None` if `va >= end`.
+    #[inline]
+    pub fn next_sparse_or_gap(&self, va: u64, end: u64) -> Option<(u64, u64, bool)> {
+        let mut cursor = SparseRunCursor::new(&self.sparse[..self.sparse_len]);
+        cursor.next_run(va, end)
+    }
+
+    #[inline]
+    fn mapped_run_cursor(&self, va: u64) -> MappedRunCursor<'_> {
+        MappedRunCursor::new(&self.mappings[..self.mapping_len], va)
+    }
+
+    #[inline]
+    fn sparse_run_cursor(&self) -> SparseRunCursor<'_> {
+        SparseRunCursor::new(&self.sparse[..self.sparse_len])
     }
 
     /// Whether `caller` has something bound at every page of `[va, va + bytes)`.
     pub fn covers(&mut self, caller: u32, va: u64, bytes: u64) -> bool {
         let Some(end) = va.checked_add(bytes) else { return false };
-        let mut at = va;
-        while at < end {
-            let holds = |m: &Option<Mapping>| m.is_some_and(|m| m.caller == caller && m.start <= at && at < m.end);
-            if !holds(&self.mappings[self.last_hit]) {
-                let Some(hit) = self.mappings.iter().position(holds) else { return false };
-                self.last_hit = hit;
+        if va == end {
+            return true;
+        }
+        let maps = &self.mappings[..self.mapping_len];
+        if maps.is_empty() {
+            return false;
+        }
+        let mut idx = self.last_hit;
+        if !(idx < maps.len()
+            && maps[idx].caller == caller
+            && maps[idx].start <= va
+            && va < maps[idx].end)
+        {
+            idx = maps.partition_point(|m| m.end <= va);
+            if idx >= maps.len() {
+                return false;
             }
-            at = self.mappings[self.last_hit].map_or(end, |m| m.end);
+            let hit = maps[idx];
+            if hit.caller != caller || hit.start > va {
+                return false;
+            }
+            self.last_hit = idx;
+        }
+        let mut at = maps[idx].end;
+        while at < end {
+            idx += 1;
+            if idx >= maps.len() {
+                return false;
+            }
+            let next = maps[idx];
+            if next.caller != caller || next.start != at {
+                return false;
+            }
+            self.last_hit = idx;
+            at = next.end;
         }
         true
     }
 
+    #[inline]
     fn adjust_bound(&mut self, object: u64, delta: i64) {
-        if let Some(pin) = self.pins.iter_mut().flatten().find(|p| p.object == object) {
+        if let Some((idx, _)) = self.pin_find(object) {
+            let pin = &mut self.pins[idx];
             if delta >= 0 {
                 pin.bound_pages = pin.bound_pages.saturating_add(delta as u64);
             } else {
@@ -301,62 +580,66 @@ impl PinTable {
     }
 
     /// Live mapping entries (after merging neighbours).
+    #[inline]
     pub fn mapping_count(&self) -> usize {
-        MAX_MAPPINGS - self.free_mapping_slots()
-    }
-
-    fn free_mapping_slots(&self) -> usize {
-        self.mappings.iter().filter(|m| m.is_none()).count()
-    }
-
-    fn push_mapping(&mut self, m: Mapping) -> bool {
-        if let Some(slot) = self.mappings.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(m);
-            true
-        } else {
-            false
-        }
+        self.mapping_len
     }
 
     /// Carve `[va, end)` out of existing mappings (optionally restricted to
     /// `only_caller`), splitting any mapping that strictly straddles `[va, end)`
     /// and decrementing affected pin counts.
     fn carve_mappings(&mut self, va: u64, end: u64, only_caller: Option<u32>) -> Result<(), ()> {
-        // Count splits first so we never partially mutate on slot exhaustion.
-        let mut splits = 0usize;
-        for m in self.mappings.iter().flatten() {
-            if only_caller.is_some_and(|c| m.caller != c) {
-                continue;
-            }
-            if m.start < va && m.end > end {
-                splits += 1;
-            }
+        let len = self.mapping_len;
+        let lo = self.mappings[..len].partition_point(|m| m.end <= va);
+        let hi = lo + self.mappings[lo..len].partition_point(|m| m.start < end);
+        if lo == hi {
+            return Ok(());
         }
-        if splits > self.free_mapping_slots() {
-            return Err(());
-        }
-        for i in 0..MAX_MAPPINGS {
-            let Some(m) = self.mappings[i] else { continue };
+
+        // Because mappings are disjoint, at most one entry can strictly straddle `[va, end)`,
+        // and if one does, it must be the unique entry in `lo..hi`.
+        if hi == lo + 1 && self.mappings[lo].start < va && self.mappings[lo].end > end {
+            let m = self.mappings[lo];
             if only_caller.is_some_and(|c| m.caller != c) {
-                continue;
+                return Ok(());
             }
-            if m.end <= va || m.start >= end {
+            if len + 1 > MAX_MAPPINGS {
+                return Err(());
+            }
+            let ov_pages = (end - va) / PAGE;
+            self.adjust_bound(m.object, -(ov_pages as i64));
+            self.mappings.copy_within(lo + 1..len, lo + 2);
+            self.mappings[lo] = Mapping { caller: m.caller, start: m.start, end: va, object: m.object };
+            self.mappings[lo + 1] = Mapping { caller: m.caller, start: end, end: m.end, object: m.object };
+            self.mapping_len = len + 1;
+            return Ok(());
+        }
+
+        let mut write = lo;
+        for read in lo..hi {
+            let m = self.mappings[read];
+            if only_caller.is_some_and(|c| m.caller != c) {
+                self.mappings[write] = m;
+                write += 1;
                 continue;
             }
             let ov_start = m.start.max(va);
             let ov_end = m.end.min(end);
             let ov_pages = (ov_end - ov_start) / PAGE;
             self.adjust_bound(m.object, -(ov_pages as i64));
-            if m.start < va && m.end > end {
-                self.mappings[i] = Some(Mapping { caller: m.caller, start: m.start, end: va, object: m.object });
-                let ok = self.push_mapping(Mapping { caller: m.caller, start: end, end: m.end, object: m.object });
-                debug_assert!(ok);
-            } else if m.start < va {
-                self.mappings[i] = Some(Mapping { caller: m.caller, start: m.start, end: va, object: m.object });
+            if m.start < va {
+                self.mappings[write] = Mapping { caller: m.caller, start: m.start, end: va, object: m.object };
+                write += 1;
             } else if m.end > end {
-                self.mappings[i] = Some(Mapping { caller: m.caller, start: end, end: m.end, object: m.object });
-            } else {
-                self.mappings[i] = None;
+                self.mappings[write] = Mapping { caller: m.caller, start: end, end: m.end, object: m.object };
+                write += 1;
+            }
+        }
+        if write != hi {
+            self.mappings.copy_within(hi..len, write);
+            self.mapping_len = len - (hi - write);
+            if self.last_hit >= self.mapping_len {
+                self.last_hit = 0;
             }
         }
         Ok(())
@@ -370,37 +653,88 @@ impl PinTable {
         if !valid_va_range(va, bytes) {
             return Err(());
         }
-        let end = va + bytes;
-        // Ensure room for splits + 1 new entry before mutating.
-        let mut splits = 0usize;
-        let mut exact_freed = 0usize;
-        for m in self.mappings.iter().flatten() {
-            if m.start < va && m.end > end {
-                splits += 1;
-            } else if m.start >= va && m.end <= end {
-                exact_freed += 1;
+        let Some(end) = va.checked_add(bytes) else {
+            return Err(());
+        };
+
+        let len = self.mapping_len;
+        let lo = self.mappings[..len].partition_point(|m| m.end <= va);
+        let hi = lo + self.mappings[lo..len].partition_point(|m| m.start < end);
+
+        let mut left_rem = (lo < hi && self.mappings[lo].start < va).then(|| {
+            let m = self.mappings[lo];
+            Mapping { caller: m.caller, start: m.start, end: va, object: m.object }
+        });
+        let mut right_rem = (lo < hi && self.mappings[hi - 1].end > end).then(|| {
+            let m = self.mappings[hi - 1];
+            Mapping { caller: m.caller, start: end, end: m.end, object: m.object }
+        });
+        let mut mid = Mapping { caller: pin.caller, start: va, end, object };
+        let mut replace_lo = lo;
+        let mut replace_hi = hi;
+
+        // Merge with immediate left neighbour of the same caller and object.
+        if let Some(lr) = left_rem {
+            if lr.caller == mid.caller && lr.object == mid.object {
+                mid.start = lr.start;
+                left_rem = None;
+            }
+        } else if lo > 0 {
+            let prev = self.mappings[lo - 1];
+            if prev.caller == mid.caller && prev.object == mid.object && prev.end == mid.start {
+                mid.start = prev.start;
+                replace_lo = lo - 1;
             }
         }
-        if splits + 1 > self.free_mapping_slots() + exact_freed {
-            return Err(());
-        }
-        self.carve_mappings(va, end, None)?;
-        // Merge with a neighbour of the same caller and object (refcounts and
-        // teardown only need the VA range and the object, not the offset).
-        let mut start = va;
-        let mut stop = end;
-        for i in 0..MAX_MAPPINGS {
-            let Some(m) = self.mappings[i] else { continue };
-            if m.caller == pin.caller && m.object == object && (m.end == start || m.start == stop) {
-                start = start.min(m.start);
-                stop = stop.max(m.end);
-                self.mappings[i] = None;
+
+        // Merge with immediate right neighbour of the same caller and object.
+        if let Some(rr) = right_rem {
+            if rr.caller == mid.caller && rr.object == mid.object {
+                mid.end = rr.end;
+                right_rem = None;
+            }
+        } else if hi < len {
+            let next = self.mappings[hi];
+            if next.caller == mid.caller && next.object == mid.object && next.start == mid.end {
+                mid.end = next.end;
+                replace_hi = hi + 1;
             }
         }
-        if !self.push_mapping(Mapping { caller: pin.caller, start, end: stop, object }) {
+
+        let insert_count = 1 + usize::from(left_rem.is_some()) + usize::from(right_rem.is_some());
+        let removed_count = replace_hi - replace_lo;
+        let new_len = len - removed_count + insert_count;
+        if new_len > MAX_MAPPINGS {
             return Err(());
+        }
+
+        // All checks passed: update refcounts on actually overlapped entries, then splice.
+        for idx in lo..hi {
+            let m = self.mappings[idx];
+            let ov_start = m.start.max(va);
+            let ov_end = m.end.min(end);
+            let ov_pages = (ov_end - ov_start) / PAGE;
+            self.adjust_bound(m.object, -(ov_pages as i64));
         }
         self.adjust_bound(object, (bytes / PAGE) as i64);
+
+        let dst_tail = replace_lo + insert_count;
+        if dst_tail != replace_hi {
+            self.mappings.copy_within(replace_hi..len, dst_tail);
+        }
+        let mut w = replace_lo;
+        if let Some(lr) = left_rem {
+            self.mappings[w] = lr;
+            w += 1;
+        }
+        let mid_idx = w;
+        self.mappings[w] = mid;
+        w += 1;
+        if let Some(rr) = right_rem {
+            self.mappings[w] = rr;
+        }
+        self.mapping_len = new_len;
+        self.last_hit = mid_idx;
         Ok(())
     }
 
@@ -420,6 +754,13 @@ impl PinTable {
         self.carve_mappings(va, va + bytes, Some(caller))
     }
 
+    fn sparse_insert_sorted(&mut self, range: SparseRange) {
+        let pos = self.sparse[..self.sparse_len].partition_point(|s| s.start <= range.start);
+        self.sparse.copy_within(pos..self.sparse_len, pos + 1);
+        self.sparse[pos] = range;
+        self.sparse_len += 1;
+    }
+
     /// Record sparse residency on/off for `[va, va + bytes)`.
     pub fn record_sparse(&mut self, va: u64, bytes: u64, on: bool) -> Result<(), ()> {
         self.record_sparse_for(0, va, bytes, on)
@@ -431,10 +772,10 @@ impl PinTable {
             return Err(());
         }
         let end = va + bytes;
-        let free = self.sparse.iter().filter(|s| s.is_none()).count();
+        let free = MAX_SPARSE - self.sparse_len;
         let mut splits = 0usize;
         let mut exact_freed = 0usize;
-        for s in self.sparse.iter().flatten() {
+        for s in &self.sparse[..self.sparse_len] {
             if s.caller != caller {
                 continue;
             }
@@ -448,50 +789,53 @@ impl PinTable {
         if need > free + exact_freed {
             return Err(());
         }
-        for i in 0..MAX_SPARSE {
-            let Some(s) = self.sparse[i] else { continue };
+        // Any entry of `caller` whose `start` advances to `end` (split right-half or
+        // right-trimmed entry) is reinserted in `start`-sorted order after compaction.
+        // Because one caller's sparse ranges are disjoint, at most one entry crosses `end`.
+        let mut extra_right: Option<SparseRange> = None;
+        let mut write = 0usize;
+        for read in 0..self.sparse_len {
+            let s = self.sparse[read];
             if s.caller != caller || s.end <= va || s.start >= end {
-                continue;
-            }
-            if s.start < va && s.end > end {
-                self.sparse[i] = Some(SparseRange { caller, start: s.start, end: va });
-                if let Some(slot) = self.sparse.iter_mut().find(|x| x.is_none()) {
-                    *slot = Some(SparseRange { caller, start: end, end: s.end });
-                }
+                self.sparse[write] = s;
+                write += 1;
+            } else if s.start < va && s.end > end {
+                self.sparse[write] = SparseRange { caller, start: s.start, end: va };
+                write += 1;
+                extra_right = Some(SparseRange { caller, start: end, end: s.end });
             } else if s.start < va {
-                self.sparse[i] = Some(SparseRange { caller, start: s.start, end: va });
+                self.sparse[write] = SparseRange { caller, start: s.start, end: va };
+                write += 1;
             } else if s.end > end {
-                self.sparse[i] = Some(SparseRange { caller, start: end, end: s.end });
-            } else {
-                self.sparse[i] = None;
+                extra_right = Some(SparseRange { caller, start: end, end: s.end });
             }
         }
+        self.sparse_len = write;
+        if let Some(sr) = extra_right {
+            self.sparse_insert_sorted(sr);
+        }
         if on {
-            if let Some(slot) = self.sparse.iter_mut().find(|x| x.is_none()) {
-                *slot = Some(SparseRange { caller, start: va, end });
-            } else {
-                return Err(());
-            }
+            self.sparse_insert_sorted(SparseRange { caller, start: va, end });
         }
         Ok(())
     }
 
     /// Iterate all currently mapped VA ranges `(start, end)` (for teardown).
     pub fn mapped_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.mappings.iter().flatten().map(|m| (m.start, m.end))
+        self.mappings[..self.mapping_len].iter().map(|m| (m.start, m.end))
     }
 
     /// Iterate all currently sparse VA ranges `(start, end)` (for teardown).
     pub fn sparse_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.sparse.iter().flatten().map(|s| (s.start, s.end))
+        self.sparse[..self.sparse_len].iter().map(|s| (s.start, s.end))
     }
 
     /// Clear all mapping and sparse metadata (after hardware PTEs were cleared).
     pub fn clear_all_mappings(&mut self) {
-        // In place: a `[None; MAX_MAPPINGS]` temporary would be ~160 KiB of stack.
-        for m in self.mappings.iter_mut() { *m = None; }
-        for s in self.sparse.iter_mut() { *s = None; }
-        for pin in self.pins.iter_mut().flatten() {
+        self.mapping_len = 0;
+        self.sparse_len = 0;
+        self.last_hit = 0;
+        for pin in &mut self.pins[..self.pin_len] {
             pin.bound_pages = 0;
         }
     }
@@ -500,17 +844,20 @@ impl PinTable {
     /// stack buffers. Decrements the associated pin's `bound_pages` when popping
     /// a mapped extent.
     pub fn pop_any_extent(&mut self) -> Option<(u64, u64)> {
-        for slot in &mut self.mappings {
-            if let Some(m) = slot.take() {
-                let pages = (m.end - m.start) / PAGE;
-                self.adjust_bound(m.object, -(pages as i64));
-                return Some((m.start, m.end));
+        if self.mapping_len > 0 {
+            self.mapping_len -= 1;
+            let m = self.mappings[self.mapping_len];
+            if self.last_hit >= self.mapping_len {
+                self.last_hit = 0;
             }
+            let pages = (m.end - m.start) / PAGE;
+            self.adjust_bound(m.object, -(pages as i64));
+            return Some((m.start, m.end));
         }
-        for slot in &mut self.sparse {
-            if let Some(s) = slot.take() {
-                return Some((s.start, s.end));
-            }
+        if self.sparse_len > 0 {
+            self.sparse_len -= 1;
+            let s = self.sparse[self.sparse_len];
+            return Some((s.start, s.end));
         }
         None
     }
@@ -519,34 +866,41 @@ impl PinTable {
     /// without disturbing other active clients. Decrements the associated pin's
     /// `bound_pages`.
     pub fn pop_caller_mapping(&mut self, caller: u32) -> Option<(u64, u64)> {
-        for slot in &mut self.mappings {
-            if slot.is_some_and(|m| m.caller == caller) {
-                if let Some(m) = slot.take() {
-                    let pages = (m.end - m.start) / PAGE;
-                    self.adjust_bound(m.object, -(pages as i64));
-                    return Some((m.start, m.end));
-                }
-            }
+        let idx = self.mappings[..self.mapping_len]
+            .iter()
+            .rposition(|m| m.caller == caller)?;
+        let m = self.mappings[idx];
+        let last = self.mapping_len - 1;
+        if idx != last {
+            self.mappings.copy_within(idx + 1..self.mapping_len, idx);
         }
-        None
+        self.mapping_len = last;
+        if self.last_hit >= self.mapping_len {
+            self.last_hit = 0;
+        }
+        let pages = (m.end - m.start) / PAGE;
+        self.adjust_bound(m.object, -(pages as i64));
+        Some((m.start, m.end))
     }
 
     /// Pop one sparse VA range belonging to `caller` for per-client teardown
     /// without disturbing other active clients.
     pub fn pop_caller_sparse(&mut self, caller: u32) -> Option<(u64, u64)> {
-        for slot in &mut self.sparse {
-            if slot.is_some_and(|s| s.caller == caller) {
-                if let Some(s) = slot.take() {
-                    return Some((s.start, s.end));
-                }
-            }
+        let idx = self.sparse[..self.sparse_len]
+            .iter()
+            .rposition(|s| s.caller == caller)?;
+        let s = self.sparse[idx];
+        let last = self.sparse_len - 1;
+        if idx != last {
+            self.sparse.copy_within(idx + 1..self.sparse_len, idx);
         }
-        None
+        self.sparse_len = last;
+        Some((s.start, s.end))
     }
 
     /// Return all active pins belonging to `caller`.
     pub fn caller_pins(&self, caller: u32) -> impl Iterator<Item = Pin> + '_ {
-        self.pins.iter().flatten().copied().filter(move |p| p.caller == caller)
+        self.pins[..self.pin_len].iter().copied().filter(move |p| p.caller == caller)
     }
 }
 
@@ -622,17 +976,44 @@ impl PageTablePool {
     }
 }
 
-#[derive(Clone, Copy)]
 struct Pd0Entry {
     pd2_idx: u16,
     pd1_idx: u16,
     phys: u64,
+    /// Where each window's entry is in `DynamicVas::leaves`, plus one; 0 is none.
+    leaf: [u16; PD0_WINDOWS],
+}
+
+/// The three indices of `va`'s window: PD2, PD1 and PD0.
+fn window_indices(va: u64) -> (u16, u16, usize) {
+    (((va >> 38) & 0x1ff) as u16, ((va >> 29) & 0x1ff) as u16, ((va >> 21) & 0xff) as usize)
 }
 
 #[derive(Clone, Copy)]
 struct LeafEntry {
-    va_2m: u64,
+    /// The table of 4 KiB entries. It is kept right under large pages too, so a large page
+    /// can be given up at any time.
     phys: u64,
+    /// This window's 16-byte entry in PD0.
+    pd0_at: u64,
+    /// The table of 32 entries of 64 KiB; 0 until one is needed.
+    big: u64,
+    /// The PD0 entry is one 2 MiB page and names no table.
+    huge: bool,
+}
+
+/// A 64 KiB table is 256 bytes (Nouveau `gp100_vmm_desc_16`: 5 bits of 8 bytes).
+const BIG_ENTRIES: usize = (WINDOW / pte::BIG_PAGE_BYTES) as usize;
+const BIG_TABLE: u64 = BIG_ENTRIES as u64 * 8;
+const PAGES_PER_BIG: usize = (pte::BIG_PAGE_BYTES / PAGE) as usize;
+
+/// What a run of pages in one window now maps to.
+#[derive(Clone)]
+struct Run {
+    phys: u64,
+    owned: Range<u64>,
+    access: Access,
+    kind: u8,
 }
 
 /// Dynamic multi-level GA104 VAS table walker & updater.
@@ -644,9 +1025,12 @@ pub struct DynamicVas {
     pd1s: [Option<(u16, u64)>; MAX_DYNAMIC_PD1],
     /// Table pages out of use, cleared when taken again.
     spare: alloc::vec::Vec<u64>,
-    pd0s: [Option<Pd0Entry>; MAX_DYNAMIC_PD0],
-    leaves: [LeafEntry; MAX_DYNAMIC_LEAVES],
-    leaves_len: usize,
+    pd0s: alloc::vec::Vec<Pd0Entry>,
+    /// Grows with use: most programs need a few hundred of the most there can be.
+    leaves: alloc::vec::Vec<LeafEntry>,
+    /// Pages cut into 64 KiB tables, and how many tables the last one has given out.
+    big_pages: alloc::vec::Vec<u64>,
+    big_used: u64,
 }
 
 impl DynamicVas {
@@ -693,14 +1077,10 @@ impl DynamicVas {
             core::ptr::addr_of_mut!((*dst).pool).write(pool);
             core::ptr::addr_of_mut!((*dst).pd1s).write([None; MAX_DYNAMIC_PD1]);
             core::ptr::addr_of_mut!((*dst).spare).write(alloc::vec::Vec::new());
-            let pd0s = core::ptr::addr_of_mut!((*dst).pd0s) as *mut Option<Pd0Entry>;
-            for i in 0..MAX_DYNAMIC_PD0 { pd0s.add(i).write(None); }
-            core::ptr::write_bytes(
-                core::ptr::addr_of_mut!((*dst).leaves) as *mut u8,
-                0,
-                MAX_DYNAMIC_LEAVES * core::mem::size_of::<LeafEntry>(),
-            );
-            core::ptr::addr_of_mut!((*dst).leaves_len).write(0);
+            core::ptr::addr_of_mut!((*dst).pd0s).write(alloc::vec::Vec::new());
+            core::ptr::addr_of_mut!((*dst).leaves).write(alloc::vec::Vec::new());
+            core::ptr::addr_of_mut!((*dst).big_pages).write(alloc::vec::Vec::new());
+            core::ptr::addr_of_mut!((*dst).big_used).write(0);
         }
     }
 
@@ -733,12 +1113,24 @@ impl DynamicVas {
         (at + 8 <= self.local.end).then(|| (at, self.local.clone()))
     }
 
+    fn pd0(&self, va: u64) -> Option<usize> {
+        let (pd2_idx, pd1_idx, _) = window_indices(va);
+        self.pd0s
+            .binary_search_by_key(&(pd2_idx, pd1_idx), |e| (e.pd2_idx, e.pd1_idx))
+            .ok()
+    }
+
+    /// The entry of `va`'s window in `leaves`.
+    fn leaf_index(&self, va: u64) -> Option<usize> {
+        let (_, _, window) = window_indices(va);
+        usize::from(self.pd0s[self.pd0(va)?].leaf[window]).checked_sub(1)
+    }
+
     fn lookup_leaf_entry(&self, va: u64) -> Option<(u64, Range<u64>)> {
         if let Some(hit) = self.legacy_leaf_entry(va) {
             return Some(hit);
         }
-        let va_2m = va & !(WINDOW - 1);
-        let entry = self.leaves[..self.leaves_len].iter().find(|l| l.va_2m == va_2m)?;
+        let entry = &self.leaves[self.leaf_index(va)?];
         let pool_extent = self.pool.as_ref()?.pool_extent();
         let at = entry.phys + ((va % WINDOW) / PAGE) * 8;
         Some((at, pool_extent))
@@ -753,7 +1145,7 @@ impl DynamicVas {
         let Some(page) = self.spare.pop() else {
             return unsafe { pool.alloc_zero_page(mmio) }.map_err(|_| "page_tables_full");
         };
-        unsafe { pramin::write_entries_batch(mmio, pool.pool_extent(), page, &[0; PAGES_PER_WINDOW as usize]) }
+        unsafe { pramin::write_entries_batch(mmio, pool.pool_extent(), page, &ZERO_BATCH) }
             .map_err(|_| "pramin")?;
         Ok(page)
     }
@@ -766,10 +1158,10 @@ impl DynamicVas {
     /// Exclusive PRAMIN selector; nothing but the fixed tables' range is mapped or used by
     /// GPU work.
     pub unsafe fn forget_all(&mut self, mmio: &mut impl Mmio, clock: &mut impl Clock) -> Result<(), &'static str> {
-        if self.pd0s.iter().all(Option::is_none) && self.pd1s.iter().all(Option::is_none) {
+        if self.pd0s.is_empty() && self.pd1s.iter().all(Option::is_none) {
             return Ok(());
         }
-        let below_fixed_pd1 = self.pd0s.iter().flatten().filter(|entry| entry.pd2_idx == 0)
+        let below_fixed_pd1 = self.pd0s.iter().filter(|entry| entry.pd2_idx == 0)
             .map(|entry| self.pd1_addr() + u64::from(entry.pd1_idx) * 8);
         let below_pd2 = self.pd1s.iter().flatten().map(|&(index, _)| self.pd2_addr() + u64::from(index) * 8);
         for at in below_fixed_pd1.chain(below_pd2) {
@@ -778,9 +1170,95 @@ impl DynamicVas {
         // The pages are free only once the GPU holds no directory entry that names them.
         unsafe { tlb::invalidate_new(mmio, clock, self.root, tlb::Aperture::LocalVram) }.map_err(|_| "tlb")?;
         self.spare.extend(self.pd1s.iter_mut().filter_map(Option::take).map(|(_, page)| page));
-        self.spare.extend(self.pd0s.iter_mut().filter_map(Option::take).map(|entry| entry.phys));
-        self.spare.extend(self.leaves[..self.leaves_len].iter().map(|leaf| leaf.phys));
-        self.leaves_len = 0;
+        self.spare.extend(self.pd0s.drain(..).map(|entry| entry.phys));
+        self.spare.extend(self.leaves.drain(..).map(|leaf| leaf.phys));
+        self.spare.append(&mut self.big_pages);
+        self.big_used = 0;
+        Ok(())
+    }
+
+    /// A zeroed table of 64 KiB entries.
+    ///
+    /// # Safety
+    /// As [`Self::table_page`].
+    unsafe fn big_table(&mut self, mmio: &mut impl Mmio) -> Result<u64, &'static str> {
+        if self.big_pages.is_empty() || self.big_used == PAGE / BIG_TABLE {
+            let page = unsafe { self.table_page(mmio) }?;
+            self.big_pages.push(page);
+            self.big_used = 0;
+        }
+        let page = *self.big_pages.last().ok_or("big_table")?;
+        self.big_used += 1;
+        Ok(page + (self.big_used - 1) * BIG_TABLE)
+    }
+
+    /// Brings the large pages of `va`'s window in line after `count` of its 4 KiB entries
+    /// from `va` on have changed to `run` (`None`: to nothing).
+    ///
+    /// The walker looks at a 2 MiB page first, then at the 64 KiB table, and at the 4 KiB
+    /// table only where the 64 KiB entry is zero (Nouveau `gp100_vmm_lpt_invalid`). So with
+    /// the small entries always written, a large page only saves the GPU address lookups.
+    ///
+    /// # Safety
+    /// As [`Self::map_vram`], and the caller flushes the TLB afterwards.
+    unsafe fn large_pages(&mut self, mmio: &mut impl Mmio, va: u64, count: usize, run: Option<Run>) -> Result<(), &'static str> {
+        let va_2m = va & !(WINDOW - 1);
+        if self.legacy_leaf_entry(va).is_some() {
+            return Ok(());
+        }
+        let index = self.leaf_index(va).ok_or("no_leaf")?;
+        let LeafEntry { phys: small, pd0_at, mut big, huge, .. } = self.leaves[index];
+        let owned = self.pool.as_ref().ok_or("no_table_pool")?.pool_extent();
+        let first = ((va - va_2m) / PAGE) as usize;
+
+        if let Some(run) = run.as_ref().filter(|run| count as u64 == PAGES_PER_WINDOW && run.phys % WINDOW == 0) {
+            if let Some(leaf) = pte::program_leaf(Aperture::LocalVideo, run.owned.clone(), run.phys, run.access, run.kind) {
+                // The second half first: nothing in this window was in use.
+                for (at, word) in [(pd0_at + 8, 0), (pd0_at, leaf)] {
+                    unsafe { pramin::replace_entry(mmio, owned.clone(), at, word) }.map_err(|_| "pramin_huge")?;
+                }
+                self.leaves[index].huge = true;
+                return Ok(());
+            }
+        }
+
+        let mut entries = [0u64; BIG_ENTRIES];
+        let (from, to) = (first / PAGES_PER_BIG, (first + count).div_ceil(PAGES_PER_BIG));
+        if let Some(run) = &run {
+            for (b, entry) in entries.iter_mut().enumerate().take(to).skip(from) {
+                let page = b * PAGES_PER_BIG;
+                if page < first || page + PAGES_PER_BIG > first + count {
+                    continue;
+                }
+                let phys = run.phys + (page - first) as u64 * PAGE;
+                *entry = pte::big_page_leaf(Aperture::LocalVideo, run.owned.clone(), phys, run.access, run.kind).unwrap_or(0);
+            }
+        }
+        let wanted = entries.iter().any(|&e| e != 0);
+        if big == 0 && wanted {
+            // Out of tables: the small pages do the work.
+            let Ok(table) = (unsafe { self.big_table(mmio) }) else { return Ok(()) };
+            big = table;
+        }
+        if big != 0 {
+            // Under a 2 MiB page the table still says what was here before it.
+            let part = if huge { 0..BIG_ENTRIES } else { from..to };
+            unsafe { pramin::write_entries_batch(mmio, owned.clone(), big + part.start as u64 * 8, &entries[part]) }
+                .map_err(|_| "pramin_big")?;
+        }
+        if huge || big != self.leaves[index].big {
+            let pointer = |table| pde::directory_pointer(owned.clone(), table, Aperture::LocalVideo).ok_or("pde_encode");
+            if huge {
+                // While the 2 MiB page holds, the walker does not read this half.
+                unsafe { pramin::replace_entry(mmio, owned.clone(), pd0_at + 8, pointer(small)?) }.map_err(|_| "pramin_pd0")?;
+            }
+            let word = if big == 0 { 0 } else {
+                pde::big_table_pointer(owned.clone(), big, Aperture::LocalVideo).ok_or("pde_encode")?
+            };
+            unsafe { pramin::replace_entry(mmio, owned, pd0_at, word) }.map_err(|_| "pramin_pd0")?;
+            self.leaves[index].huge = false;
+            self.leaves[index].big = big;
+        }
         Ok(())
     }
 
@@ -801,7 +1279,6 @@ impl DynamicVas {
         if !valid_va_range(va, PAGE) {
             return Err("outside_range");
         }
-        let va_2m = va & !(WINDOW - 1);
         if let Some(hit) = self.lookup_leaf_entry(va) {
             return Ok(hit);
         }
@@ -811,9 +1288,7 @@ impl DynamicVas {
             .ok_or("no_table_pool")?
             .pool_extent();
 
-        let pd2_idx = ((va >> 38) & 0x1ff) as u16;
-        let pd1_idx = ((va >> 29) & 0x1ff) as u16;
-        let pd0_idx = ((va >> 21) & 0xff) as u64;
+        let (pd2_idx, pd1_idx, window) = window_indices(va);
         // Safety guard: never touch PD1[0] (fixed local tables) or PD1[8] (R535 reserved).
         if pd2_idx == 0 && (pd1_idx == 0 || pd1_idx == 8) {
             return Err("reserved_pde");
@@ -839,37 +1314,37 @@ impl DynamicVas {
         };
 
         // 2. Ensure PD0 exists for (pd2_idx, pd1_idx).
-        let pd0_phys = if let Some(entry) = self
-            .pd0s
-            .iter()
-            .flatten()
-            .find(|e| e.pd2_idx == pd2_idx && e.pd1_idx == pd1_idx)
-        {
-            entry.phys
+        let pd0 = if let Some(pd0) = self.pd0(va) {
+            pd0
         } else {
-            let slot = self.pd0s.iter().position(Option::is_none).ok_or("pd0_full")?;
+            if self.pd0s.len() >= MAX_DYNAMIC_PD0 || self.pd0s.try_reserve(1).is_err() {
+                return Err("pd0_full");
+            }
             let phys = unsafe { self.table_page(mmio) }?;
             let ptr = pde::directory_pointer(pool_extent.clone(), phys, Aperture::LocalVideo)
                 .ok_or("pde_encode")?;
             let at = pd1_phys + u64::from(pd1_idx) * 8;
             unsafe { pramin::replace_entry(mmio, pd1_owned, at, ptr) }
                 .map_err(|_| "pramin_pd1")?;
-            self.pd0s[slot] = Some(Pd0Entry { pd2_idx, pd1_idx, phys });
-            phys
+            let pos = self
+                .pd0s
+                .partition_point(|e| (e.pd2_idx, e.pd1_idx) < (pd2_idx, pd1_idx));
+            self.pd0s.insert(pos, Pd0Entry { pd2_idx, pd1_idx, phys, leaf: [0; PD0_WINDOWS] });
+            pos
         };
 
         // 3. Allocate 2 MiB leaf table and link into PD0's small-table slot (high 8 bytes of dual PDE).
-        if self.leaves_len >= MAX_DYNAMIC_LEAVES {
+        if self.leaves.len() >= MAX_DYNAMIC_LEAVES || self.leaves.try_reserve(1).is_err() {
             return Err("leaves_full");
         }
         let leaf_phys = unsafe { self.table_page(mmio) }?;
         let ptr = pde::directory_pointer(pool_extent.clone(), leaf_phys, Aperture::LocalVideo)
             .ok_or("pde_encode")?;
-        let at = pd0_phys + pd0_idx * 16 + 8;
-        unsafe { pramin::replace_entry(mmio, pool_extent.clone(), at, ptr) }
+        let pd0_at = self.pd0s[pd0].phys + window as u64 * 16;
+        unsafe { pramin::replace_entry(mmio, pool_extent.clone(), pd0_at + 8, ptr) }
             .map_err(|_| "pramin_pd0")?;
-        self.leaves[self.leaves_len] = LeafEntry { va_2m, phys: leaf_phys };
-        self.leaves_len += 1;
+        self.leaves.push(LeafEntry { phys: leaf_phys, pd0_at, big: 0, huge: false });
+        self.pd0s[pd0].leaf[window] = self.leaves.len() as u16;
         let pte_at = leaf_phys + ((va % WINDOW) / PAGE) * 8;
         Ok((pte_at, pool_extent))
     }
@@ -1025,17 +1500,25 @@ impl DynamicVas {
                 break;
             }
             written += count as u64;
+            // 64 KiB and 2 MiB pages for video memory; CPU memory stays in 4 KiB pages, as in Nouveau.
+            let run = (aperture == Aperture::LocalVideo).then(|| Run {
+                phys: phys_start + (written - count as u64) * PAGE, owned: owned.clone(), access, kind,
+            });
+            if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, run) } {
+                res = Err(e);
+                break;
+            }
         }
         if res.is_err() && written > 0 {
-            let zeros = [0u64; PAGES_PER_WINDOW as usize];
             let mut cleared = 0u64;
             while cleared < written {
                 let chunk_va = va + cleared * PAGE;
                 let count = window_batch_len(chunk_va, written - cleared);
                 if let Some((base_at, owned_vram)) = self.lookup_leaf_entry(chunk_va) {
                     let _ = unsafe {
-                        pramin::write_entries_batch(mmio, owned_vram, base_at, &zeros[..count])
+                        pramin::write_entries_batch(mmio, owned_vram, base_at, &ZERO_BATCH[..count])
                     };
+                    let _ = unsafe { self.large_pages(mmio, chunk_va, count, None) };
                 }
                 cleared += count as u64;
             }
@@ -1094,6 +1577,104 @@ impl DynamicVas {
                     break;
                 }
                 touched = true;
+                if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, None) } {
+                    res = Err(e);
+                    break;
+                }
+            }
+            done += count as u64;
+        }
+        if touched {
+            let flushed =
+                unsafe { tlb::invalidate_new(mmio, clock, self.root, tlb::Aperture::LocalVram) };
+            res?;
+            flushed.map_err(|_| "tlb")?;
+        } else {
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Unmap `[va, va + pages * 4096)` using `pins` directly to skip sparse and
+    /// non-sparse runs in `O(S + K)` instead of probing every 4 KiB page.
+    ///
+    /// # Safety
+    /// Exclusive PRAMIN selector; no GPU work still references the cleared translations.
+    pub unsafe fn unmap_range_pinned(
+        &mut self,
+        mmio: &mut impl Mmio,
+        clock: &mut impl Clock,
+        va: u64,
+        pages: u64,
+        pins: &PinTable,
+    ) -> Result<(), &'static str> {
+        if pages == 0 {
+            return Ok(());
+        }
+        if va % PAGE != 0 {
+            return Err("outside_range");
+        }
+        let Some(bytes) = pages.checked_mul(PAGE) else {
+            return Err("outside_range");
+        };
+        if va.checked_add(bytes).is_none() {
+            return Err("outside_range");
+        }
+        let mut cursor = pins.sparse_run_cursor();
+        let mut batch = [0u64; PAGES_PER_WINDOW as usize];
+        let mut touched = false;
+        let mut res = Ok(());
+        let mut done = 0u64;
+        while done < pages {
+            let chunk_va = va + done * PAGE;
+            let count = window_batch_len(chunk_va, pages - done);
+            let chunk_end = chunk_va + (count as u64) * PAGE;
+            let first = cursor.next_run(chunk_va, chunk_end);
+            let (entries, any_sparse): (&[u64], bool) = match first {
+                Some((_, run_end, false)) if run_end == chunk_end => (&ZERO_BATCH[..count], false),
+                Some((_, run_end, true)) if run_end == chunk_end => (&SPARSE_BATCH[..count], true),
+                Some((mut cur, mut run_end, mut is_sp)) => {
+                    let mut any = is_sp;
+                    loop {
+                        let start_idx = ((cur - chunk_va) / PAGE) as usize;
+                        let end_idx = ((run_end - chunk_va) / PAGE) as usize;
+                        batch[start_idx..end_idx]
+                            .fill(if is_sp { pte::SPARSE_LEAF } else { 0 });
+                        cur = run_end;
+                        let Some((_, next_end, next_sp)) = cursor.next_run(cur, chunk_end) else {
+                            break;
+                        };
+                        run_end = next_end;
+                        is_sp = next_sp;
+                        any |= is_sp;
+                    }
+                    (&batch[..count], any)
+                }
+                None => (&ZERO_BATCH[..count], false),
+            };
+            let target = if any_sparse {
+                match unsafe { self.ensure_leaf_entry(mmio, chunk_va) } {
+                    Ok(pair) => Some(pair),
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            } else {
+                self.lookup_leaf_entry(chunk_va)
+            };
+            if let Some((base_at, owned_vram)) = target {
+                if unsafe { pramin::write_entries_batch(mmio, owned_vram, base_at, entries) }
+                    .is_err()
+                {
+                    res = Err("pramin");
+                    break;
+                }
+                touched = true;
+                if let Err(e) = unsafe { self.large_pages(mmio, chunk_va, count, None) } {
+                    res = Err(e);
+                    break;
+                }
             }
             done += count as u64;
         }
@@ -1122,8 +1703,7 @@ impl DynamicVas {
         on: bool,
         is_mapped: impl Fn(u64) -> bool,
     ) -> Result<(), &'static str> {
-        let value = if on { pte::SPARSE_LEAF } else { 0 };
-        let batch = [value; PAGES_PER_WINDOW as usize];
+        let batch = if on { &SPARSE_BATCH } else { &ZERO_BATCH };
         let mut touched = false;
         let mut res = Ok(());
         let mut done = 0u64;
@@ -1137,6 +1717,7 @@ impl DynamicVas {
                     continue;
                 }
                 let run_start = j;
+                j += 1;
                 while j < count && !is_mapped(chunk_va + (j as u64) * PAGE) {
                     j += 1;
                 }
@@ -1169,6 +1750,87 @@ impl DynamicVas {
                 break;
             }
             done += count as u64;
+        }
+        if touched {
+            let flushed =
+                unsafe { tlb::invalidate_new(mmio, clock, self.root, tlb::Aperture::LocalVram) };
+            res?;
+            flushed.map_err(|_| "tlb")?;
+        } else {
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Set or clear `pte::SPARSE_LEAF` on every currently unbacked page in
+    /// `[va, va + pages * 4096)` using `pins` directly to skip mapped and unmapped
+    /// intervals in `O(log M + K)` instead of probing every 4 KiB page.
+    ///
+    /// # Safety
+    /// Exclusive PRAMIN selector; VAS root is owned by this service.
+    pub unsafe fn apply_sparse_pinned(
+        &mut self,
+        mmio: &mut impl Mmio,
+        clock: &mut impl Clock,
+        va: u64,
+        pages: u64,
+        on: bool,
+        pins: &PinTable,
+    ) -> Result<(), &'static str> {
+        if pages == 0 {
+            return Ok(());
+        }
+        if va % PAGE != 0 {
+            return Err("outside_range");
+        }
+        let Some(bytes) = pages.checked_mul(PAGE) else {
+            return Err("outside_range");
+        };
+        let Some(end) = va.checked_add(bytes) else {
+            return Err("outside_range");
+        };
+        let batch = if on { &SPARSE_BATCH } else { &ZERO_BATCH };
+        let mut cursor = pins.mapped_run_cursor(va);
+        let mut touched = false;
+        let mut res = Ok(());
+        let mut cur = va;
+        while let Some((_, run_end, is_mapped)) = cursor.next_run(cur, end) {
+            if is_mapped {
+                cur = run_end;
+                continue;
+            }
+            let mut gap_cur = cur;
+            while gap_cur < run_end {
+                let remaining_pages = (run_end - gap_cur) / PAGE;
+                let run_len = window_batch_len(gap_cur, remaining_pages);
+                let target = if on {
+                    match unsafe { self.ensure_leaf_entry(mmio, gap_cur) } {
+                        Ok(pair) => Some(pair),
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                } else {
+                    self.lookup_leaf_entry(gap_cur)
+                };
+                if let Some((base_at, owned_vram)) = target {
+                    if unsafe {
+                        pramin::write_entries_batch(mmio, owned_vram, base_at, &batch[..run_len])
+                    }
+                    .is_err()
+                    {
+                        res = Err("pramin");
+                        break;
+                    }
+                    touched = true;
+                }
+                gap_cur += (run_len as u64) * PAGE;
+            }
+            if res.is_err() {
+                break;
+            }
+            cur = run_end;
         }
         if touched {
             let flushed =
@@ -1550,9 +2212,10 @@ mod tests {
         .unwrap();
 
         // Initial map allocates 1 chunk (zero_range: 2 selector writes), 1 PD0 (2), 3 leaf PDEs (6),
-        // and 3 batched PTE writes (6) = 16 selector writes total for 1024 PTEs (vs >2048 unbatched!).
+        // 3 batched PTE writes (6), and for the 64 KiB tables one page (2), 3 batches (6) and
+        // 3 pointers (6) = 30 selector writes total for 1024 PTEs (vs >2048 unbatched!).
         assert!(
-            mmio.selector_writes <= 24,
+            mmio.selector_writes <= 34,
             "expected batched selector writes, got {}",
             mmio.selector_writes
         );
@@ -1574,10 +2237,113 @@ mod tests {
         // Unmapping all 1024 pages takes only 3 PRAMIN batches (6 selector writes).
         mmio.selector_writes = 0;
         unsafe { vas.unmap_range(&mut mmio, &mut clock, va, pages, |_| false) }.unwrap();
-        assert_eq!(mmio.selector_writes, 6);
+        // Three more clear the 64 KiB tables (this mapping is 1 MiB off a 2 MiB page).
+        assert_eq!(mmio.selector_writes, 12);
         for idx in [0u64, 256, 1023] {
             let (pte_addr, _) = vas.lookup_leaf_entry(va + idx * PAGE).unwrap();
             assert_eq!(mmio.read64(pte_addr), 0);
         }
+    }
+
+    /// What the GPU's walker would find: page size, and the memory `va` leads to.
+    fn walk(vas: &DynamicVas, mmio: &FakeMmio, va: u64) -> Option<(u64, u64)> {
+        let leaf = &vas.leaves[vas.leaf_index(va)?];
+        let address = |entry: u64| (entry & 0x1_ffff_ff00) << 4;
+        let (low, high) = (mmio.read64(leaf.pd0_at), mmio.read64(leaf.pd0_at + 8));
+        if low & 1 != 0 {
+            return Some((WINDOW, address(low) + va % WINDOW));
+        }
+        if low != 0 {
+            let table = (low & !0xf) << 4;
+            let entry = mmio.read64(table + va % WINDOW / 65536 * 8);
+            if entry & 1 != 0 {
+                return Some((65536, address(entry) + va % 65536));
+            }
+        }
+        let entry = mmio.read64(((high & !0xff) << 4) + va % WINDOW / PAGE * 8);
+        (entry & 1 != 0).then(|| (PAGE, address(entry) + va % PAGE))
+    }
+
+    /// Fernbank on x17 v644: more windows in use than one page table each in 8 MiB.
+    #[test]
+    fn a_32_mib_pool_holds_tables_for_scattered_addresses() {
+        let local = 0x1000_0000u64..0x1000_0000 + gr_vm::TABLE_PAGES as u64 * PAGE;
+        let root = local.start + gr_vm::ROOT_INDEX as u64 * PAGE;
+        let pool = ProgramVram::new(0x2000_0000..0x2200_0000).unwrap();
+        let mut vas = DynamicVas::new(local, root, Some(PageTablePool::new(pool, ProgramSlot::new(1).unwrap())));
+        let (mut mmio, mut clock) = (FakeMmio::new(), FakeClock(0));
+        let memory = 0x1_3100_0000u64..0x1_3200_0000;
+        // One page in every window, from the top of Mesa's range down, as Mesa hands them out.
+        let va = |n: u64| VA_USABLE_END - (n + 1) * WINDOW + 7 * PAGE;
+        let windows = 3000;
+        for n in 0..windows {
+            let phys = memory.start + (n % 4096) * PAGE;
+            unsafe { vas.map_coherent(&mut mmio, &mut clock, va(n), 1, phys, memory.clone(), 0) }.unwrap();
+        }
+        assert_eq!(vas.leaves.len(), windows as usize);
+        for n in [0, 255, 256, 2047, 2999] {
+            let entry = &vas.leaves[vas.leaf_index(va(n)).unwrap()];
+            assert_eq!(entry.phys + 7 * 8, vas.lookup_leaf_entry(va(n)).unwrap().0);
+            assert_eq!(walk(&vas, &mmio, va(n)).map(|(page, _)| page), Some(PAGE));
+        }
+        assert!(vas.lookup_leaf_entry(va(windows)).is_none());
+        // All of them come back for the next program.
+        unsafe { vas.forget_all(&mut mmio, &mut clock) }.unwrap();
+        assert!(vas.lookup_leaf_entry(va(0)).is_none());
+        assert!(vas.spare.len() > windows as usize);
+    }
+
+    #[test]
+    fn video_memory_gets_the_largest_pages_that_fit_and_gives_them_up_again() {
+        let local = 0x1000_0000u64..0x1000_0000 + gr_vm::TABLE_PAGES as u64 * PAGE;
+        let root = local.start + gr_vm::ROOT_INDEX as u64 * PAGE;
+        let pool = ProgramVram::new(0x2000_0000..0x2040_0000).unwrap();
+        let mut vas = DynamicVas::new(local, root, Some(PageTablePool::new(pool, ProgramSlot::new(1).unwrap())));
+        let (mut mmio, mut clock) = (FakeMmio::new(), FakeClock(0));
+        let vram = 0x3000_0000u64..0x3100_0000;
+        let va = VA_USABLE_START;
+        let mut map = |vas: &mut DynamicVas, mmio: &mut FakeMmio, va: u64, pages: u64, phys: u64| {
+            unsafe { vas.map_vram(mmio, &mut clock, va, pages, phys, vram.clone(), 6) }.unwrap();
+        };
+        // 2 MiB, then 1 MiB more: one 2 MiB page and sixteen of 64 KiB.
+        map(&mut vas, &mut mmio, va, 768, vram.start);
+        assert_eq!(walk(&vas, &mmio, va + 0x12_3000), Some((WINDOW, vram.start + 0x12_3000)));
+        assert_eq!(walk(&vas, &mmio, va + 0x2f_f000), Some((65536, vram.start + 0x2f_f000)));
+        assert_eq!(walk(&vas, &mmio, va + 0x30_0000), None);
+        // One page taken out of the 2 MiB page: the rest stays, in small pages.
+        let mut clock = FakeClock(0);
+        unsafe { vas.unmap_range(&mut mmio, &mut clock, va + 0x1_0000, 1, |_| false) }.unwrap();
+        assert_eq!(walk(&vas, &mmio, va + 0x1_0000), None);
+        assert_eq!(walk(&vas, &mmio, va + 0x1_1000), Some((PAGE, vram.start + 0x1_1000)));
+        assert_eq!(walk(&vas, &mmio, va + 0x1f_f000), Some((PAGE, vram.start + 0x1f_f000)));
+        // One page out of a 64 KiB page: its neighbours keep theirs.
+        unsafe { vas.unmap_range(&mut mmio, &mut clock, va + 0x20_1000, 1, |_| true) }.unwrap();
+        assert_eq!(walk(&vas, &mmio, va + 0x20_1000), None);
+        assert_eq!(walk(&vas, &mmio, va + 0x20_2000), Some((PAGE, vram.start + 0x20_2000)));
+        assert_eq!(walk(&vas, &mmio, va + 0x21_2000), Some((65536, vram.start + 0x21_2000)));
+        // Memory that sits elsewhere in its 64 KiB than the address does: small pages only.
+        let mut map = |vas: &mut DynamicVas, mmio: &mut FakeMmio, va: u64, pages: u64, phys: u64| {
+            unsafe { vas.map_vram(mmio, &mut clock, va, pages, phys, vram.clone(), 0) }.unwrap();
+        };
+        map(&mut vas, &mut mmio, va + 0x40_0000, 512, vram.start + 0x80_1000);
+        assert_eq!(walk(&vas, &mmio, va + 0x40_0000), Some((PAGE, vram.start + 0x80_1000)));
+        // Mapped again over all of it: a 2 MiB page after small ones and after a hole.
+        map(&mut vas, &mut mmio, va, 512, vram.start + 0x40_0000);
+        assert_eq!(walk(&vas, &mmio, va + 0x1_0000), Some((WINDOW, vram.start + 0x41_0000)));
+        // Other memory over a part of a 2 MiB page.
+        map(&mut vas, &mut mmio, va + 0x8_0000, 16, vram.start + 0x60_0000);
+        assert_eq!(walk(&vas, &mmio, va + 0x8_f000), Some((65536, vram.start + 0x60_f000)));
+        assert_eq!(walk(&vas, &mmio, va + 0x9_0000), Some((PAGE, vram.start + 0x49_0000)));
+        // CPU memory over a large page wins.
+        let mut clock = FakeClock(0);
+        let host = 0x5000_0000u64..0x5010_0000;
+        unsafe { vas.map_coherent(&mut mmio, &mut clock, va + 0x8_0000, 16, host.start, host.clone(), 0) }.unwrap();
+        assert_eq!(walk(&vas, &mmio, va + 0x8_0000).map(|(size, _)| size), Some(PAGE));
+        // Every table comes back and is given out empty.
+        unsafe { vas.forget_all(&mut mmio, &mut clock) }.unwrap();
+        assert!(vas.big_pages.is_empty());
+        unsafe { vas.map_vram(&mut mmio, &mut clock, va, 16, vram.start, vram.clone(), 0) }.unwrap();
+        assert_eq!(walk(&vas, &mmio, va), Some((65536, vram.start)));
+        assert_eq!(walk(&vas, &mmio, va + 0x1_0000), None);
     }
 }

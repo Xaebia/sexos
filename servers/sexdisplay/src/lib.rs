@@ -1,7 +1,8 @@
 #![no_std]
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
-pub mod a11y_filter;
 pub mod capture;
 pub mod color_temp;
 pub mod cursor_plane;
@@ -14,8 +15,10 @@ pub mod hdr_gamut;
 pub mod liquid_glass;
 pub mod live_compositor;
 pub mod monitors;
+pub mod pacing;
 pub mod scene_graph;
 pub mod simd_blit;
+pub mod soma_pace;
 pub mod spring;
 pub mod subpixel_text;
 pub mod vrr_pacer;

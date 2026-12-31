@@ -6,7 +6,10 @@ use sexfs::{Device, BLOCK};
 #[allow(dead_code)]
 mod program_pool;
 #[path = "../crates/sex-pdx/src/fs.rs"]
-mod file_protocol;
+mod fs;
+#[path = "../crates/sex-pdx/src/program_store.rs"]
+#[allow(dead_code)]
+mod program_store;
 mod app_catalog {
     pub const SPINDLE_TARGETS: [u32; 0] = [];
 }
@@ -39,13 +42,13 @@ impl Device for Disk {
         Ok(())
     }
 }
-fn main() {
-    let a: Vec<String> = std::env::args().collect();
-    assert_eq!(a.len(), 4, "DISK GUEST_PATH OUTPUT");
-    let file = File::open(&a[1]).expect("image read-only");
-    let base = file_protocol::BASE_LBA * 512;
+fn extract_at(path: &str, base_lba: u64, guest_path: &str) -> Result<Option<Vec<u8>>, sexfs::Error> {
+    let file = File::open(path).expect("image read-only");
+    let base = base_lba * 512;
     let bytes = file.metadata().unwrap().len();
-    assert!(bytes > base);
+    if bytes <= base {
+        return Ok(None);
+    }
     let blocks = (bytes - base) / BLOCK as u64;
     assert!(blocks <= 16 * 1024 * 1024, "bounded extraction image");
     let mut cache = vec![[0; BLOCK]; 128];
@@ -60,8 +63,8 @@ fn main() {
         pending: &mut pending,
         scratch: &mut scratch,
     };
-    let mut fs = sexfs::Fs::mount(Disk { file, base, blocks }, memory).expect("mount SexFS");
-    let stat = fs.open(a[2].as_bytes()).expect("guest file");
+    let mut fs = sexfs::Fs::mount(Disk { file, base, blocks }, memory)?;
+    let stat = fs.open(guest_path.as_bytes()).expect("guest file");
     assert_eq!(stat.kind, sexfs::Kind::File);
     assert!(stat.size <= 32 * 1024 * 1024, "bounded output");
     let mut out = vec![0; stat.size as usize];
@@ -73,5 +76,24 @@ fn main() {
         assert!(n > 0, "unexpected EOF");
         at += n;
     }
-    std::fs::write(&a[3], out).expect("write extracted copy");
+    Ok(Some(out))
+}
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    assert_eq!(a.len(), 4, "DISK GUEST_PATH OUTPUT");
+    let mut last_err = None;
+    for base_lba in [program_store::EXPANDED_FS_BASE_LBA, fs::BASE_LBA] {
+        match extract_at(&a[1], base_lba, &a[2]) {
+            Ok(Some(out)) => {
+                std::fs::write(&a[3], out).expect("write extracted copy");
+                return;
+            }
+            Ok(None) => {}
+            Err(sexfs::Error::Unformatted) => {
+                last_err = Some(sexfs::Error::Unformatted);
+            }
+            Err(e) => panic!("mount SexFS at LBA {base_lba}: {e:?}"),
+        }
+    }
+    panic!("mount SexFS: {last_err:?}");
 }

@@ -144,7 +144,7 @@ def main():
   g['wait'](r'\[sexacpi\.sleep\] enter=1 lps0=\\_SB\.PEPD ran=intel:3 intel:5 panel=10',closed,30)
   # Every driver holding a device hears it; the disk flushes before the machine sleeps.
   g['wait'](r'\[pci\.power\.sleep\] asleep=1 drivers_told=[2-9]',closed,30)
-  g['wait'](r'\[sexdrive\.sleep\] asleep=1 flush=0x0',closed,30)
+  g['wait'](r'\[sexdrive\.sleep\] (?:disk=\S+ )?asleep=1 flush=0x0',closed,30)
   g['wait'](r'\[sexusb\.suspend\] port=\d+ slot=\d+ id=46f4:0001 storage=1 flushed=1 ok=1',closed,30)
   g['wait'](r'\[sexusb\.sleep\] asleep=1 devices=\d+ ports=1',closed,30)
   opened=g['wait'](r'\[shell\.lid\] open=1 ',closed,120).end()
@@ -153,7 +153,7 @@ def main():
   g['wait'](r'\[pci\.power\.sleep\] asleep=0 drivers_told=[2-9]',opened,30)
   # Programs were held off the processor while it slept; waking lets them run again.
   result['programs_held']=int(g['wait'](r'\[sched\.sleep\.thaw\] programs=(\d+)',opened,30)[1])
-  g['wait'](r'\[sexdrive\.sleep\] asleep=0 ',opened,30)
+  g['wait'](r'\[sexdrive\.sleep\] (?:disk=\S+ )?asleep=0 ',opened,30)
   g['wait'](r'\[sexusb\.resume\] port=\d+ ok=1',opened,30)
   g['wait'](r'\[sexusb\.sleep\] asleep=0 devices=\d+ ports=1',opened,30)
   if 'dSWD' not in g['firmware']().replace('B','').replace('P',''):raise RuntimeError(f"LPS0 order: {g['firmware']()!r}")
@@ -177,6 +177,14 @@ def main():
   fw=g['firmware']()
   if fw.count('B')<2:raise RuntimeError(f'_BCM did not run twice: {fw!r}')
   if fw.count('P')<2:raise RuntimeError(f'touchpad and controller _PS0 did not run: {fw!r}')
+  # Sleep from the launcher, with the lid open: the power button wakes it. The launcher is still open then.
+  s=len(g['text']());palette_select(key,'Sleep',commands);g['q'].key('ret')
+  g['wait'](r'\[shell\.sleep\] enter=1 by=launcher ok=1',s,30)
+  g['wait'](r'\[sexdrive\.sleep\] (?:disk=\S+ )?asleep=1 flush=0x0',s,30)
+  s=len(g['text']());g['q'].cmd('system_powerdown')
+  g['wait'](r'\[shell\.sleep\] enter=0 by=power_button ok=1',s,30)
+  g['wait'](r'\[sexdrive\.sleep\] (?:disk=\S+ )?asleep=0 ',s,30)
+  g['q'].key('esc');time.sleep(2)
   # The power button opens the power dialog; Enter shuts down cleanly.
   s=len(g['text']());g['q'].cmd('system_powerdown')
   g['wait'](r'\[acpi\.power_button\] pressed=1 to_desktop=1',s,30)

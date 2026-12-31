@@ -133,8 +133,8 @@ class TestCiPathsScopedPlanner(unittest.TestCase):
         shutil.copyfile(ROOT/'scripts/ci_paths.sh',self.root/'scripts/ci_paths.sh')
         shutil.copyfile(ROOT/'scripts/ci_paths.conf',self.root/'scripts/ci_paths.conf')
         shutil.copyfile(ROOT/'scripts/ci_scoped_gates.py',self.root/'scripts/ci_scoped_gates.py')
-        (self.root/'spec').mkdir()
-        (self.root/'spec/abi_inputs.sha256').write_text(
+        (self.root/'spec/abi_inputs.d').mkdir(parents=True)
+        (self.root/'spec/abi_inputs.d/crates__silkbar-model__src__civil_clock.rs.sha256').write_text(
             '0'*64+'  crates/silkbar-model/src/civil_clock.rs\n',
             encoding='utf-8',
         )
@@ -188,7 +188,7 @@ class TestCiPathsScopedPlanner(unittest.TestCase):
         self.assertEqual(default_skips,explicit_off)
         # Legacy mode does not narrow server changes; all 20 QEMU gates stay unskipped.
         self.assertEqual(default_skips & self.SCOPED_QEMU_GATES,set())
-        self.assertEqual(default_skips,{'llvm-sexos','native-cargo','native-rustc'})
+        self.assertEqual(default_skips,{'llvm-sexos','native-cargo','native-rustc','wild-linker'})
         self.assertEqual(self.run_raw('web','pull_request').stdout.strip(),'true')
 
     def test_scoped_planner_single_app_skips_unrelated_gates(self):

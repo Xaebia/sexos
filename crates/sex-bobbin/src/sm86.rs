@@ -446,7 +446,26 @@ pub enum OpR<R> {
     Membar { scope: Fence },
     Errbar,
     CctlIvall,
+    /// One question to the ray tracing cores (NVIDIA's TTU), from [`TRACE_IN`]'s slots to
+    /// [`TRACE_OUT`]'s, four registers each and RZ for one left out. The slots that go on
+    /// with a walk are for the lanes where `first` does not hold, the one that starts it
+    /// for the others. [`crate::sched::open_traces`] turns it into the instructions below.
+    Trace { s: [R; 8], d: [R; 6], first: (Pred, bool) },
+    /// A session with the cores: open it (`dual`: slot 0x08 is used too), say how many
+    /// instructions belong to it, store and load slots of 16 bytes as two register pairs,
+    /// start. The last load closes it. As NAK encodes them (MIT).
+    TtuOpen { dual: bool },
+    TtuFuse { n: u8 },
+    TtuSt { slot: u8, a: R, b: R },
+    TtuGo,
+    TtuLd { d: R, d2: R, slot: u8, close: bool },
 }
+
+/// The slots a trace stores: control, origin and least t, direction and greatest t, more
+/// control, three to go on with, where to start.
+pub const TRACE_IN: [u8; 8] = [0x00, 0x04, 0x05, 0x08, 0x10, 0x18, 0x19, 0x20];
+/// The slots a trace loads: three to go on with, two about the hit, the hit.
+pub const TRACE_OUT: [u8; 6] = [0x38, 0x3c, 0x3d, 0x32, 0x31, 0x30];
 
 /// Who must see the memory written before a fence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,6 +513,9 @@ impl<R: Copy> OpR<R> {
                 | OpR::Ald { .. }
                 | OpR::Ast { .. }
                 | OpR::Ipa { .. }
+                | OpR::Trace { .. }
+                | OpR::TtuSt { .. }
+                | OpR::TtuLd { .. }
         )
     }
     /// Predicates the op reads or writes beyond its guard: `(pred, is_def)`. PT (7) and
@@ -522,6 +544,7 @@ impl<R: Copy> OpR<R> {
                 f(c.0, false);
                 f(p, true)
             }
+            OpR::Trace { first, .. } => f(first.0, false),
             _ => {}
         }
     }
@@ -536,6 +559,7 @@ impl<R: Copy> OpR<R> {
             OpR::IsetpEx { p, a, b, cmp, signed, ci } => OpR::IsetpEx { p: m(p), a, b, cmp, signed, ci: m(ci) },
             OpR::Vote { d, p, src, mode } => OpR::Vote { d, p: m(p), src: (m(src.0), src.1), mode },
             OpR::Plop3 { p, a, b, c, lut } => OpR::Plop3 { p: m(p), a: (m(a.0), a.1), b: (m(b.0), b.1), c: (m(c.0), c.1), lut },
+            OpR::Trace { s, d, first } => OpR::Trace { s, d, first: (m(first.0), first.1) },
             other => other,
         }
     }
@@ -565,6 +589,10 @@ impl<R: Copy> OpR<R> {
                 | OpR::Membar { .. }
                 | OpR::Errbar
                 | OpR::CctlIvall
+                | OpR::TtuOpen { .. }
+                | OpR::TtuFuse { .. }
+                | OpR::TtuSt { .. }
+                | OpR::TtuGo
         )
     }
 
@@ -764,6 +792,19 @@ impl<R: Copy> OpR<R> {
                 f(*data, false, 1 + *cas as u8);
                 f(*d, true, 1)
             }
+            OpR::Trace { s, d, .. } => {
+                s.iter().for_each(|r| f(*r, false, 4));
+                d.iter().for_each(|r| f(*r, true, 4))
+            }
+            OpR::TtuOpen { .. } | OpR::TtuFuse { .. } | OpR::TtuGo => {}
+            OpR::TtuSt { a, b, .. } => {
+                f(*a, false, 2);
+                f(*b, false, 2)
+            }
+            OpR::TtuLd { d, d2, .. } => {
+                f(*d, true, 2);
+                f(*d2, true, 2)
+            }
         }
     }
 
@@ -848,6 +889,12 @@ impl<R: Copy> OpR<R> {
             OpR::Suld { d, addr, cb, dim } => OpR::Suld { addr: f(addr), d: f(d), cb, dim },
             OpR::Sust { addr, data, cb, dim } => OpR::Sust { addr: f(addr), data: f(data), cb, dim },
             OpR::Suatom { d, addr, data, handle, dim, op, signed, cas } => OpR::Suatom { addr: f(addr), data: f(data), handle: f(handle), d: f(d), dim, op, signed, cas },
+            OpR::Trace { s, d, first } => OpR::Trace { s: s.map(&mut f), d: d.map(&mut f), first },
+            OpR::TtuOpen { dual } => OpR::TtuOpen { dual },
+            OpR::TtuFuse { n } => OpR::TtuFuse { n },
+            OpR::TtuSt { slot, a, b } => OpR::TtuSt { a: f(a), b: f(b), slot },
+            OpR::TtuGo => OpR::TtuGo,
+            OpR::TtuLd { d, d2, slot, close } => OpR::TtuLd { d: f(d), d2: f(d2), slot, close },
         }
     }
 }
@@ -1668,6 +1715,37 @@ pub fn encode(i: &Instr) -> u128 {
                 w.set(87, 4, op as u64);
             }
         }
+        Op::Trace { .. } => unreachable!("a trace left as a pseudo instruction"),
+        Op::TtuOpen { dual } => {
+            base = 0x1d0;
+            form = 1;
+            w.bit(72, dual);
+        }
+        Op::TtuFuse { n } => {
+            base = 0x1d4;
+            form = 4;
+            w.set(40, 5, n as u64);
+        }
+        Op::TtuSt { slot, a, b } => {
+            base = 0x1d1;
+            form = 1;
+            w.set(32, 8, b as u64);
+            w.set(40, 16, slot as u64 * 16);
+            w.set(64, 8, a as u64);
+        }
+        Op::TtuGo => {
+            base = 0x1d3;
+            form = 1;
+        }
+        Op::TtuLd { d, d2, slot, close } => {
+            base = 0x1d2;
+            form = 1;
+            w.set(16, 8, d as u64);
+            w.set(40, 16, slot as u64 * 16);
+            w.set(64, 8, d2 as u64);
+            w.bit(74, close);
+            pt_dst(&mut w);
+        }
     }
     w.set(0, 12, (form << 9) | base);
     let c = i.ctl;
@@ -2042,6 +2120,12 @@ pub fn text(i: &Instr, pc: u64) -> String {
             reg(data),
             reg(handle)
         ),
+        Op::Trace { .. } => "TRACE".into(),
+        Op::TtuOpen { dual } => alloc::format!("TTUOPEN{}", if dual { ".DUAL" } else { "" }),
+        Op::TtuFuse { n } => alloc::format!("TTUMACROFUSE {n:#x}"),
+        Op::TtuSt { slot, a, b } => alloc::format!("TTUST [{:#x}], {}, {}", slot as u32 * 16, reg(a), reg(b)),
+        Op::TtuGo => "TTUGO".into(),
+        Op::TtuLd { d, d2, slot, close } => alloc::format!("TTULD{} {}, {}, [{:#x}]", if close { ".CLOSE" } else { "" }, reg(d), reg(d2), slot as u32 * 16),
     };
     s.push_str(&body);
     s

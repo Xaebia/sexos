@@ -27,7 +27,7 @@ impl Config for Sim {
         if at == PM_AT + 4 {
             self.pmcsr_written = value;
             let (from, to) = (s[i] & 3, value & 3);
-            s[i] = (s[i] & !3) | to;
+            s[i] = (s[i] & !(3 | (1 << 8))) | (value & (3 | (1 << 8)));
             // Coming out of D3hot without No_Soft_Reset: the function forgets its setup.
             if from == 3 && to == 0 && reset {
                 for w in &mut s[1..16] { if *w != 0 { *w &= 0x00FF_0000; } }
@@ -339,6 +339,7 @@ fn threshold_encoding_matches_linux() {
 fn describe_names_states() {
     let mut buf = [0u8; 48];
     assert_eq!(aspm::describe(0, &mut buf), "none");
+    assert_eq!(aspm::describe(0x80, &mut buf), "none");
     let mut buf = [0u8; 48];
     assert_eq!(aspm::describe(aspm::ALL, &mut buf), "l0s+l1+l1.1+l1.2+pm1.1+pm1.2+clkpm");
 }
@@ -407,4 +408,102 @@ fn pm_errors() {
     pm::set_state(&mut s, SSD, pm::D3HOT, &mut saved).unwrap();
     assert_eq!(s.pmcsr_written & (1 << 15), 0);
     assert_eq!(s.pmcsr_written & 3, 3);
+}
+
+#[test]
+fn capability_walks_detect_cycles_and_dead_config_immediately() {
+    struct CountingSim {
+        words: [u32; 1024],
+        reads: usize,
+    }
+    impl Config for CountingSim {
+        fn read(&mut self, _: Bdf, at: u16) -> u32 {
+            self.reads += 1;
+            self.words[(at / 4) as usize]
+        }
+        fn write(&mut self, _: Bdf, _: u16, _: u32) {}
+        fn delay_us(&mut self, _: u32) {}
+    }
+
+    // 1. Standard capability 2-cycle (0x40 -> 0x50 -> 0x40): stops on first revisit.
+    let mut c = CountingSim { words: [0; 1024], reads: 0 };
+    c.words[0] = 0xa809_144d;
+    c.words[1] = reg::STATUS_CAP_LIST;
+    c.words[(reg::CAP_PTR / 4) as usize] = 0x40;
+    c.words[0x40 / 4] = 0x05 | (0x50 << 8);
+    c.words[0x50 / 4] = 0x11 | (0x40 << 8);
+    assert_eq!(sex_pcipm::find_cap(&mut c, SSD, reg::CAP_EXP), None);
+    assert!(c.reads <= 6, "expected immediate cycle abort, got {} reads", c.reads);
+
+    // 2. Dead config space (all 0xFFFF_FFFF) returns None for ID 0xFF and reads once.
+    let mut dead = CountingSim { words: [u32::MAX; 1024], reads: 0 };
+    assert_eq!(sex_pcipm::find_cap(&mut dead, SSD, 0xFF), None);
+    assert_eq!(dead.reads, 1);
+    assert_eq!(sex_pcipm::find_ext_cap(&mut dead, SSD, 0xFFFF), None);
+    assert_eq!(dead.reads, 2);
+
+    // 3. Extended capability self-loop (0x100 -> 0x100): stops on first revisit.
+    let mut ext = CountingSim { words: [0; 1024], reads: 0 };
+    ext.words[0] = 0xa809_144d;
+    ext.words[0x100 / 4] = 0x0001 | (1 << 16) | (0x100 << 20);
+    assert_eq!(sex_pcipm::find_ext_cap(&mut ext, SSD, reg::EXT_L1SS), None);
+    assert!(ext.reads <= 3, "expected immediate ext cycle abort, got {} reads", ext.reads);
+}
+
+#[test]
+fn pm_rejects_dead_pmcsr_and_out_of_bounds_caps() {
+    struct DieMidTransition {
+        sim: Sim,
+        die_after_write: bool,
+        died: bool,
+    }
+    impl Config for DieMidTransition {
+        fn read(&mut self, f: Bdf, at: u16) -> u32 {
+            if self.died { return u32::MAX; }
+            self.sim.read(f, at)
+        }
+        fn write(&mut self, f: Bdf, at: u16, value: u32) {
+            self.sim.write(f, at, value);
+            if self.die_after_write && at == PM_AT + 4 { self.died = true; }
+        }
+        fn delay_us(&mut self, us: u32) { self.sim.delay_us(us); }
+    }
+
+    // Device dies during D0->D3hot transition: PMCSR reads u32::MAX (bits 1:0 == 3 == D3HOT),
+    // must return Absent rather than silently succeeding!
+    let mut d = DieMidTransition { sim: laptop(), die_after_write: true, died: false };
+    let mut saved = None;
+    assert_eq!(pm::set_state(&mut d, SSD, pm::D3HOT, &mut saved), Err(pm::Error::Absent));
+    assert_eq!(pm::state(&mut d, SSD), None);
+
+    // Extended capability at 0xFF8 (CTL2 at 0x1004 would exceed 4 KiB ECAM) must not panic in save().
+    let mut s = laptop();
+    let w = s.space.get_mut(&SSD).unwrap();
+    w[(L1SS_AT / 4) as usize] = 0x0001 | (1 << 16) | (0xFF8 << 20);
+    w[(0xFF8 / 4) as usize] = reg::EXT_L1SS as u32 | (1 << 16);
+    let _ = pm::save(&mut s, SSD);
+}
+
+#[test]
+fn aspm_l12_timing_never_overflows_or_programs_reserved_scale() {
+    assert_eq!(aspm::power_on_us(2, u32::MAX), u32::MAX);
+    let (_, ctl2, threshold) = aspm::l12_timing(u32::MAX, u32::MAX);
+    assert_ne!(ctl2 & 3, 3, "reserved T_POWER_ON scale 3 must never be written to L1SS_CTL2");
+    assert_eq!(threshold, 6 + 255);
+}
+
+#[test]
+fn runtime_d3hot_configures_pme_and_restores_d0() {
+    let mut s = laptop();
+    s.soft_reset.push(SSD);
+    programmed_ssd(&mut s);
+    s.space.get_mut(&SSD).unwrap()[(PM_AT / 4) as usize] |= 1 << 30;
+    assert!(pm::supports_pme_d3hot(&mut s, SSD));
+    let mut saved = None;
+    let down = pm::runtime_d3hot(&mut s, SSD, true, true, &mut saved).unwrap();
+    assert_eq!((down.from, down.to), (0, 3));
+    assert_ne!(s.read(SSD, PM_AT + 4) & (1 << 8), 0);
+    let up = pm::runtime_d3hot(&mut s, SSD, false, false, &mut saved).unwrap();
+    assert_eq!((up.from, up.to, up.restored), (3, 0, true));
+    assert_eq!(s.read(SSD, PM_AT + 4) & (1 << 8), 0);
 }

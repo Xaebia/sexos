@@ -106,13 +106,19 @@ impl core::error::Error for CodecParseError {}
 // MSB-first Bitstream & Exp-Golomb Reader
 // ============================================================================
 
-/// Zero-panic MSB-first bitstream reader supporting arbitrary bit reads and
-/// ITU-T H.264 unsigned/signed Exp-Golomb decoding (`ue(v)` / `se(v)`).
+/// Zero-panic MSB-first bitstream reader with a 64-bit bit buffer supporting
+/// arbitrary bit reads and ITU-T H.264 unsigned/signed Exp-Golomb decoding
+/// (`ue(v)` / `se(v)`).
 #[derive(Clone, Debug)]
 pub struct BitReader<'a> {
     data: &'a [u8],
+    /// Index of the next unread byte in `data` to load into `buf`.
     byte_pos: usize,
-    bit_pos: u8,
+    /// Unread bits left-aligned (MSB-first) in the top `buf_bits` bits of `buf`.
+    /// Invariant: the bottom `64 - buf_bits` bits are always zero.
+    buf: u64,
+    /// Number of valid unread bits currently buffered in `buf` (`0..=64`).
+    buf_bits: u32,
 }
 
 impl<'a> BitReader<'a> {
@@ -122,20 +128,18 @@ impl<'a> BitReader<'a> {
         Self {
             data,
             byte_pos: 0,
-            bit_pos: 0,
+            buf: 0,
+            buf_bits: 0,
         }
     }
 
     /// Returns the total number of bits remaining in the buffer.
     #[inline]
     pub fn bits_remaining(&self) -> usize {
-        if self.byte_pos >= self.data.len() {
-            return 0;
-        }
-        let full_bytes = self.data.len() - self.byte_pos;
-        full_bytes
+        let unread_bytes = self.data.len().saturating_sub(self.byte_pos);
+        unread_bytes
             .saturating_mul(8)
-            .saturating_sub(self.bit_pos as usize)
+            .saturating_add(self.buf_bits as usize)
     }
 
     /// Returns the current bit offset from the start of the buffer.
@@ -143,37 +147,72 @@ impl<'a> BitReader<'a> {
     pub fn bit_position(&self) -> usize {
         self.byte_pos
             .saturating_mul(8)
-            .saturating_add(self.bit_pos as usize)
+            .saturating_sub(self.buf_bits as usize)
     }
 
     /// Returns `true` if the reader is aligned to an 8-bit byte boundary.
     #[inline]
     pub const fn is_byte_aligned(&self) -> bool {
-        self.bit_pos == 0
+        (self.buf_bits & 7) == 0
     }
 
     /// Advances to the next byte boundary if not already byte-aligned.
     #[inline]
     pub fn align_to_byte(&mut self) {
-        if self.bit_pos != 0 {
-            self.bit_pos = 0;
-            self.byte_pos = self.byte_pos.saturating_add(1).min(self.data.len());
+        let drop = self.buf_bits & 7;
+        if drop != 0 {
+            self.buf <<= drop;
+            self.buf_bits -= drop;
+        }
+    }
+
+    /// Refills `buf` up to 64 bits (at least 57 bits when 8+ bytes remain).
+    /// Preserves `bit_position()`, `bits_remaining()`, and zeroed low bits.
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.buf_bits > 56 {
+            return;
+        }
+        if self.data.len() - self.byte_pos >= 8 {
+            let raw = u64::from_be_bytes(
+                self.data[self.byte_pos..self.byte_pos + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let free_bits = 64 - self.buf_bits;
+            let trail = free_bits & 7;
+            let free_bytes = free_bits >> 3;
+            self.buf |= (raw >> self.buf_bits) & (!0u64 << trail);
+            self.buf_bits += free_bytes << 3;
+            self.byte_pos += free_bytes as usize;
+        } else {
+            self.refill_slow();
+        }
+    }
+
+    /// Byte-by-byte refill used only within the final 7 bytes of `data`.
+    #[cold]
+    fn refill_slow(&mut self) {
+        while self.buf_bits <= 56 && self.byte_pos < self.data.len() {
+            let byte = u64::from(self.data[self.byte_pos]);
+            self.buf |= byte << (56 - self.buf_bits);
+            self.buf_bits += 8;
+            self.byte_pos += 1;
         }
     }
 
     /// Reads a single bit (`0` or `1`).
     #[inline]
     pub fn read_bit(&mut self) -> Result<u8, CodecParseError> {
-        let byte = *self
-            .data
-            .get(self.byte_pos)
-            .ok_or(CodecParseError::TruncatedBitstream)?;
-        let bit = (byte >> (7 - self.bit_pos)) & 1;
-        self.bit_pos += 1;
-        if self.bit_pos == 8 {
-            self.bit_pos = 0;
-            self.byte_pos += 1;
+        if self.buf_bits == 0 {
+            self.refill();
+            if self.buf_bits == 0 {
+                return Err(CodecParseError::TruncatedBitstream);
+            }
         }
+        let bit = (self.buf >> 63) as u8;
+        self.buf <<= 1;
+        self.buf_bits -= 1;
         Ok(bit)
     }
 
@@ -184,53 +223,52 @@ impl<'a> BitReader<'a> {
     }
 
     /// Reads `n` bits (`0..=32`) in big-endian (MSB-first) order.
+    #[inline]
     pub fn read_bits(&mut self, n: u8) -> Result<u32, CodecParseError> {
         if n == 0 {
             return Ok(0);
         }
-        if n > 32 || (n as usize) > self.bits_remaining() {
+        if n > 32 {
             return Err(CodecParseError::TruncatedBitstream);
         }
-        let mut value: u32 = 0;
-        let mut remaining = n;
-        while remaining > 0 {
-            let byte = *self
-                .data
-                .get(self.byte_pos)
-                .ok_or(CodecParseError::TruncatedBitstream)?;
-            let avail = 8 - self.bit_pos;
-            let take = remaining.min(avail);
-            let shift = avail - take;
-            let mask: u8 = if take == 8 {
-                0xFF
-            } else {
-                (1u8 << take) - 1
-            };
-            let bits = (byte >> shift) & mask;
-            value = (value << take) | u32::from(bits);
-            self.bit_pos += take;
-            if self.bit_pos == 8 {
-                self.bit_pos = 0;
-                self.byte_pos += 1;
+        let count = u32::from(n);
+        if self.buf_bits < count {
+            self.refill();
+            if self.buf_bits < count {
+                return Err(CodecParseError::TruncatedBitstream);
             }
-            remaining -= take;
         }
+        let value = (self.buf >> (64 - count)) as u32;
+        self.buf <<= count;
+        self.buf_bits -= count;
         Ok(value)
     }
 
     /// Skips `n` bits, returning `TruncatedBitstream` if fewer than `n` bits remain.
     pub fn skip_bits(&mut self, n: usize) -> Result<(), CodecParseError> {
+        if n <= self.buf_bits as usize {
+            let count = n as u32;
+            self.buf = if count == 64 { 0 } else { self.buf << count };
+            self.buf_bits -= count;
+            return Ok(());
+        }
         if n > self.bits_remaining() {
             return Err(CodecParseError::TruncatedBitstream);
         }
-        let total_bits = (self.bit_pos as usize)
-            .checked_add(n)
-            .ok_or(CodecParseError::ArithmeticOverflow)?;
+        let rem = n - self.buf_bits as usize;
+        self.buf = 0;
+        self.buf_bits = 0;
+        let byte_skip = rem / 8;
+        let bit_skip = (rem % 8) as u32;
         self.byte_pos = self
             .byte_pos
-            .checked_add(total_bits / 8)
+            .checked_add(byte_skip)
             .ok_or(CodecParseError::ArithmeticOverflow)?;
-        self.bit_pos = (total_bits % 8) as u8;
+        if bit_skip != 0 {
+            self.refill();
+            self.buf <<= bit_skip;
+            self.buf_bits -= bit_skip;
+        }
         Ok(())
     }
 
@@ -247,23 +285,59 @@ impl<'a> BitReader<'a> {
     }
 
     /// Reads an unsigned Exp-Golomb coded integer `ue(v)` per ITU-T H.264 §9.1.
+    #[inline]
     pub fn read_ue(&mut self) -> Result<u32, CodecParseError> {
-        let mut leading_zeros: u8 = 0;
-        loop {
-            let bit = self.read_bit()?;
-            if bit == 1 {
-                break;
+        let lz = self.buf.leading_zeros();
+        if lz < 32 {
+            let total_bits = (lz << 1) + 1;
+            if total_bits <= self.buf_bits {
+                let code_num_plus1 = self.buf >> (64 - total_bits);
+                self.buf <<= total_bits;
+                self.buf_bits -= total_bits;
+                return Ok((code_num_plus1 - 1) as u32);
             }
-            leading_zeros += 1;
-            if leading_zeros > MAX_EXP_GOLOMB_LEADING_ZEROS {
+        }
+        self.read_ue_refill()
+    }
+
+    fn read_ue_refill(&mut self) -> Result<u32, CodecParseError> {
+        if self.buf_bits < 32 && self.byte_pos < self.data.len() {
+            self.refill();
+        }
+        if self.buf_bits == 0 {
+            return Err(CodecParseError::TruncatedBitstream);
+        }
+        let lz = self.buf.leading_zeros();
+        if lz >= self.buf_bits {
+            if self.buf_bits >= 32 {
+                self.buf <<= 32;
+                self.buf_bits -= 32;
                 return Err(CodecParseError::ExpGolombOverflow);
             }
+            self.buf = 0;
+            self.buf_bits = 0;
+            return Err(CodecParseError::TruncatedBitstream);
         }
-        if leading_zeros == 0 {
+        if lz > u32::from(MAX_EXP_GOLOMB_LEADING_ZEROS) {
+            self.buf <<= 32;
+            self.buf_bits -= 32;
+            return Err(CodecParseError::ExpGolombOverflow);
+        }
+        let total_bits = (lz << 1) + 1;
+        if total_bits <= self.buf_bits {
+            let code_num_plus1 = self.buf >> (64 - total_bits);
+            self.buf <<= total_bits;
+            self.buf_bits -= total_bits;
+            return Ok((code_num_plus1 - 1) as u32);
+        }
+        let consume = lz + 1;
+        self.buf <<= consume;
+        self.buf_bits -= consume;
+        if lz == 0 {
             return Ok(0);
         }
-        let suffix = u64::from(self.read_bits(leading_zeros)?);
-        let base = (1u64 << leading_zeros) - 1;
+        let suffix = u64::from(self.read_bits(lz as u8)?);
+        let base = (1u64 << lz) - 1;
         let code_num = base
             .checked_add(suffix)
             .ok_or(CodecParseError::ExpGolombOverflow)?;
@@ -271,15 +345,16 @@ impl<'a> BitReader<'a> {
     }
 
     /// Reads a signed Exp-Golomb coded integer `se(v)` per ITU-T H.264 §9.1.1.
+    #[inline]
     pub fn read_se(&mut self) -> Result<i32, CodecParseError> {
         let code_num = u64::from(self.read_ue()?);
         if code_num == 0 {
             return Ok(0);
         }
         let signed = if (code_num & 1) == 1 {
-            ((code_num + 1) / 2) as i64
+            ((code_num + 1) >> 1) as i64
         } else {
-            -((code_num / 2) as i64)
+            -((code_num >> 1) as i64)
         };
         i32::try_from(signed).map_err(|_| CodecParseError::ExpGolombOverflow)
     }
@@ -409,39 +484,171 @@ impl<'a> NalUnit<'a> {
     }
 }
 
-/// Strips H.264/HEVC emulation prevention bytes (`0x00 0x00 0x03` -> `0x00 0x00`)
-/// per ITU-T H.264 §7.3.1.
-pub fn strip_emulation_prevention(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut zero_count: usize = 0;
-    for &byte in data {
-        if zero_count >= 2 && byte == 0x03 {
-            zero_count = 0;
+/// SWAR zero-byte detector for an 8-byte little-endian word.
+/// The lowest set bit corresponds exactly to the index of the first `0x00` byte
+/// via `trailing_zeros() >> 3`.
+#[inline(always)]
+fn has_zero_byte(word: u64) -> u64 {
+    word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080
+}
+
+/// Finds the offset of the `0x03` byte in the first `0x00 0x00 0x03` triple in `data`.
+/// Assumes `zero_count == 0` on entry.
+#[inline]
+fn find_emulation_prevention_byte(data: &[u8]) -> Option<usize> {
+    let len = data.len();
+    if len < 3 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // Fast-skip 16-byte spans containing no zero bytes at all.
+        while i + 16 <= len {
+            let w0 = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(data[i + 8..i + 16].try_into().unwrap());
+            if (has_zero_byte(w0) | has_zero_byte(w1)) != 0 {
+                break;
+            }
+            i += 16;
+        }
+        if i + 8 > len {
+            break;
+        }
+        let word = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+        if word == 0 {
+            i += 8;
+            while i + 8 <= len && u64::from_le_bytes(data[i..i + 8].try_into().unwrap()) == 0 {
+                i += 8;
+            }
+            while i < len && data[i] == 0 {
+                i += 1;
+            }
+            if i < len && data[i] == 0x03 {
+                return Some(i);
+            }
+            i = i.saturating_add(1);
             continue;
         }
-        out.push(byte);
+        let mask = has_zero_byte(word);
+        if mask == 0 {
+            i += 8;
+            continue;
+        }
+        let z = (mask.trailing_zeros() >> 3) as usize;
+        i += z + 1;
+        if i < len && data[i] == 0 {
+            i += 1;
+            while i < len && data[i] == 0 {
+                i += 1;
+            }
+            if i < len && data[i] == 0x03 {
+                return Some(i);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    // Tail: fewer than 8 bytes remaining with zero pending leading 0x00 bytes.
+    let mut zero_count: usize = 0;
+    while i < len {
+        let byte = data[i];
+        if zero_count >= 2 && byte == 0x03 {
+            return Some(i);
+        }
         if byte == 0x00 {
             zero_count += 1;
         } else {
             zero_count = 0;
         }
+        i += 1;
     }
+    None
+}
+
+/// Strips H.264/HEVC emulation prevention bytes (`0x00 0x00 0x03` -> `0x00 0x00`)
+/// per ITU-T H.264 §7.3.1 using borrowless 8-byte SWAR zero-byte scanning and
+/// bulk slice copies.
+pub fn strip_emulation_prevention(data: &[u8]) -> Vec<u8> {
+    let Some(first) = find_emulation_prevention_byte(data) else {
+        return data.to_vec();
+    };
+    let mut out = Vec::with_capacity(data.len() - 1);
+    out.extend_from_slice(&data[..first]);
+    let mut start = first + 1;
+    while let Some(rel) = find_emulation_prevention_byte(&data[start..]) {
+        let pos = start + rel;
+        out.extend_from_slice(&data[start..pos]);
+        start = pos + 1;
+    }
+    out.extend_from_slice(&data[start..]);
     out
 }
 
 /// Finds the next Annex-B start code (`00 00 01` or `00 00 00 01`) starting at
-/// or after `from`. Returns `(start_code_offset, payload_start_offset)`.
+/// or after `from` using borrowless 8-byte SWAR zero-byte scanning.
+/// Returns `(start_code_offset, payload_start_offset)`.
 fn find_annexb_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
-    if from >= data.len() || data.len().saturating_sub(from) < 3 {
+    let len = data.len();
+    if from >= len || len - from < 3 {
         return None;
     }
     let mut i = from;
-    while i + 2 < data.len() {
+    while i + 8 <= len {
+        // Fast-skip 16-byte spans containing no zero bytes at all.
+        while i + 16 <= len {
+            let w0 = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(data[i + 8..i + 16].try_into().unwrap());
+            if (has_zero_byte(w0) | has_zero_byte(w1)) != 0 {
+                break;
+            }
+            i += 16;
+        }
+        if i + 8 > len {
+            break;
+        }
+        let word = u64::from_le_bytes(data[i..i + 8].try_into().unwrap());
+        if word == 0 {
+            let run_start = i;
+            i += 8;
+            while i + 8 <= len && u64::from_le_bytes(data[i..i + 8].try_into().unwrap()) == 0 {
+                i += 8;
+            }
+            while i < len && data[i] == 0 {
+                i += 1;
+            }
+            if i < len && data[i] == 0x01 {
+                let sc_len = if i - run_start >= 3 { 3 } else { 2 };
+                return Some((i - sc_len, i + 1));
+            }
+            i = i.saturating_add(1);
+            continue;
+        }
+        let mask = has_zero_byte(word);
+        if mask == 0 {
+            i += 8;
+            continue;
+        }
+        let z = (mask.trailing_zeros() >> 3) as usize;
+        let run_start = i + z;
+        i = run_start + 1;
+        if i < len && data[i] == 0 {
+            i += 1;
+            while i < len && data[i] == 0 {
+                i += 1;
+            }
+            if i < len && data[i] == 0x01 {
+                let sc_len = if i - run_start >= 3 { 3 } else { 2 };
+                return Some((i - sc_len, i + 1));
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    // Tail: fewer than 8 bytes remaining with zero pending leading 0x00 bytes.
+    while i + 2 < len {
         if data[i] == 0x00 && data[i + 1] == 0x00 {
             if data[i + 2] == 0x01 {
                 return Some((i, i + 3));
             }
-            if i + 3 < data.len() && data[i + 2] == 0x00 && data[i + 3] == 0x01 {
+            if i + 3 < len && data[i + 2] == 0x00 && data[i + 3] == 0x01 {
                 return Some((i, i + 4));
             }
         }
@@ -2436,6 +2643,25 @@ mod tests {
         assert!(sps.mb_adaptive_frame_field_flag);
         assert_eq!((sps.coded_width, sps.coded_height), (720, 576));
         assert_eq!((sps.width, sps.height), (704, 576));
+    }
+
+    #[test]
+    fn test_find_annexb_start_code_swar_offsets() {
+        assert_eq!(find_annexb_start_code(&[0, 0, 1], 0), Some((0, 3)));
+        assert_eq!(find_annexb_start_code(&[0, 0, 0, 1], 0), Some((0, 4)));
+        assert_eq!(find_annexb_start_code(&[0, 0, 0, 1], 1), Some((1, 4)));
+        assert_eq!(find_annexb_start_code(&[0, 0, 0, 0, 1], 0), Some((1, 5)));
+        assert_eq!(
+            find_annexb_start_code(&[0, 0, 0, 0, 0, 0, 0, 0, 1], 0),
+            Some((5, 9))
+        );
+        assert_eq!(
+            find_annexb_start_code(&[1, 2, 3, 4, 5, 0, 0, 1], 0),
+            Some((5, 8))
+        );
+        assert_eq!(find_annexb_start_code(&[0, 0, 0, 2, 0, 0, 1], 0), Some((4, 7)));
+        assert_eq!(find_annexb_start_code(&[0, 0, 0, 2, 3, 4, 5, 6, 7], 0), None);
+        assert_eq!(find_annexb_start_code(&[0, 0, 1], 1), None);
     }
 
     #[test]

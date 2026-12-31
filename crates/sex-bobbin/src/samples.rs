@@ -1176,8 +1176,17 @@ built! {
     texture_atomics,
     /// Every ray query instruction.
     ray_queries,
+    /// The nearest hits, and what the ray tracing cores say word for word.
+    ray_closest,
+    ray_slots,
     /// A picture made of rays: camera, shadows, open sky.
     ray_picture,
+    /// Words from one buffer to another.
+    copy_words,
+    /// Texture samples and little else, to time them.
+    texture_speed,
+    /// Rays and little else, to time them.
+    ray_speed,
     /// Gradients of 3D and cube textures, offsets chosen at run time.
     texture_gradients,
     /// Packed and compressed formats.

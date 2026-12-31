@@ -30,10 +30,13 @@ mod restricted_control;
 mod restricted_load;
 mod restricted_data;
 mod handle_table;
+mod held_window;
+mod soma_prefetch_hook;
 mod fs_service;
 mod file_locks;
 mod versions;
 mod versions_plan;
+mod scrub_pace;
 mod page_cache;
 #[allow(dead_code)]
 mod ipc_v2;
@@ -64,8 +67,10 @@ mod account_store;
 mod trousseau_store;
 mod keychain_store;
 mod bt_bonds;
+mod sexport_titles;
 mod wink_adverts;
 mod gate_ping;
+mod gate_meta;
 mod gpu_firmware;
 
 use crate::trampoline::trampoline_main;

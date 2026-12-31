@@ -38,19 +38,21 @@ use sex_laptop::dgpu_policy::{Action, Mode, Policy};
 use sex_pdx::serial_println;
 
 mod amd;
+mod amd_s0ix;
 mod fadt_check;
-#[allow(dead_code)]
 mod fan_curve;
 mod hotplug;
 mod laptop;
-#[allow(dead_code)]
 mod power_governor;
-#[allow(dead_code)]
 mod power_profile;
 #[allow(dead_code)]
 mod residency;
 #[allow(dead_code)]
 mod sleep_state;
+// Runtime ACPI `_BST` hook point: `laptop::read_with_telemetry` feeds real paired
+// power telemetry into `power_governor::AcpiPowerGovernor::record_soma_power_pair`.
+#[allow(dead_code)]
+mod soma_hook;
 mod touchpad;
 mod wmi;
 
@@ -807,7 +809,7 @@ fn wake_driver(gpu: Bdf, generation: u64) {
     use sex_pdx::nvidia_gpu as nv;
     if generation == 0 { return; }
     WOKEN.store(generation, core::sync::atomic::Ordering::Relaxed);
-    let answer = call_gpu_driver(nv::WAKE_OP, nv::WAKE_VERSION, generation, 2_000);
+    let answer = call_gpu_driver(nv::WAKE_OP, nv::WAKE_VERSION, generation, 0, 2_000);
     WAKE_STARTED.store(answer == Ok(Some(nv::WAKE_STARTED)), Ordering::Relaxed);
     serial_println!("[sexacpi.gpu.wake] at={} generation={} answer={:?}", gpu, generation, answer);
 }
@@ -825,13 +827,36 @@ fn next_message() -> Option<sex_pdx::PdxMessage> {
     let stashed = { let mut s = STASH.0.borrow_mut(); if s.is_empty() { None } else { Some(s.remove(0)) } };
     stashed.or_else(|| sex_pdx::pdx_try_listen_raw(0))
 }
+/// Tells the NVIDIA GPU service whether the laptop runs on AC or battery, so GSP-RM
+/// uses the matching clock and power policy (NVIDIA's driver does the same at init and
+/// on every change). Sent on each change and again every minute, because the GPU
+/// service may start, restart or wake after the last change.
+#[derive(Default)]
+struct GpuPowerSource { told: Option<bool>, next_ms: u64 }
+
+impl GpuPowerSource {
+    const REPEAT_MS: u64 = 60_000;
+    fn tell(&mut self, on_ac: Option<bool>, now: u64) {
+        use sex_pdx::nvidia_gpu as nv;
+        let Some(ac) = on_ac else { return };
+        if self.told == Some(ac) && now < self.next_ms { return; }
+        let source = if ac { nv::POWER_SOURCE_AC } else { nv::POWER_SOURCE_BATTERY };
+        let answer = call_gpu_driver(nv::POWER_SOURCE_OP, nv::POWER_SOURCE_VERSION, source, 0, 100);
+        if self.told != Some(ac) {
+            serial_println!("[sexacpi.gpu.power_source] ac={} answer={:?}", ac as u8, answer);
+        }
+        self.told = Some(ac);
+        self.next_ms = now.saturating_add(Self::REPEAT_MS);
+    }
+}
+
 /// Send one request to the GPU driver (PD 53) and wait up to `wait_ms` for its answer,
 /// which comes back as its own message (type 1 from PD 53), not as the call's status.
 /// Err: not delivered (no route, driver down). Ok(None): no answer in time.
-fn call_gpu_driver(op: u64, a0: u64, a1: u64, wait_ms: u64) -> Result<Option<u64>, u64> {
+fn call_gpu_driver(op: u64, a0: u64, a1: u64, a2: u64, wait_ms: u64) -> Result<Option<u64>, u64> {
     use sex_pdx::nvidia_gpu as nv;
     let deadline = sex_pdx::get_ticks().saturating_add(wait_ms);
-    let mut got = sex_pdx::ipc_recv::pdx_call_recv(nv::ACPI_SLOT, op, a0, a1, 0)?;
+    let mut got = sex_pdx::ipc_recv::pdx_call_recv(nv::ACPI_SLOT, op, a0, a1, a2)?;
     loop {
         if let Some(m) = got {
             if m.type_id == 1 && m.caller_pd == nv::GPU_PD { return Ok(Some(m.arg0)); }
@@ -896,22 +921,42 @@ static WOKEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new
 
 /// Ask the woken driver to give the GPU back. False: it still has a hold, keep power on.
 /// No route or no driver awake: nothing to ask; the kernel refuses the cut if a lease is held.
-fn release_driver(gpu: Bdf) -> bool {
+fn release_driver(gpu: Bdf, why: u64, wait_ms: u64) -> bool {
     use sex_pdx::nvidia_gpu as nv;
     let generation = WOKEN.load(core::sync::atomic::Ordering::Relaxed);
     if generation == 0 { return true; }
-    // GSP unload takes 5 to 10 s; no answer in 20 s counts as busy (power stays on).
-    let answer = call_gpu_driver(nv::RELEASE_OP, nv::RELEASE_VERSION, generation, 20_000);
-    serial_println!("[sexacpi.gpu.release] at={} generation={} answer={:?}", gpu, generation, answer);
+    // GSP unload takes 5 to 10 s; no answer in time counts as busy (power stays on).
+    let answer = call_gpu_driver(nv::RELEASE_OP, nv::RELEASE_VERSION, generation, why, wait_ms);
+    serial_println!("[sexacpi.gpu.release] at={} generation={} why={} answer={:?}", gpu, generation, why, answer);
     if matches!(answer, Ok(None) | Ok(Some(nv::RELEASE_BUSY))) { return false; }
     WOKEN.store(0, core::sync::atomic::Ordering::Relaxed);
     true
 }
 
+/// Restart or off: every woken GPU is released (bounded below the kernel's wait).
+fn prepare_gpus(parked: &[Parked], kind: u64) {
+    use sex_pdx::nvidia_gpu as nv;
+    let why = if kind == w::RESTART { nv::RELEASE_FOR_RESTART } else { nv::RELEASE_FOR_OFF };
+    let wait = w::FIRMWARE_TICKS - 1_000;
+    if parked.is_empty() {
+        // The NVIDIA entry: the driver holds the card from boot (never parked or woken),
+        // so it is asked with generation 0. With no NVIDIA driver running the call fails at once.
+        let t = sex_pdx::get_ticks();
+        let answer = call_gpu_driver(nv::RELEASE_OP, nv::RELEASE_VERSION, 0, why, wait);
+        serial_println!("[sexacpi.prepare.gpu] at=held_from_boot kind={} answer={:?} ms={}", kind, answer, sex_pdx::get_ticks() - t);
+        return;
+    }
+    for p in parked.iter().filter(|p| p.on) {
+        let t = sex_pdx::get_ticks();
+        let ok = release_driver(p.g.gpu, why, wait);
+        serial_println!("[sexacpi.prepare.gpu] at={} kind={} released={} ms={}", p.g.gpu, kind, ok as u8, sex_pdx::get_ticks() - t);
+    }
+}
+
 /// Back to D3cold the way boot does it.
 fn gpu_park(aml: &Aml, p: &mut Parked, why: &str) {
     if !p.on { serial_println!("[sexacpi.gpu] at={} action=off ok=1 already=1 by={}", p.g.gpu, why); return; }
-    if !release_driver(p.g.gpu) {
+    if !release_driver(p.g.gpu, sex_pdx::nvidia_gpu::RELEASE_FOR_USER, 20_000) {
         serial_println!("[sexacpi.gpu] at={} name=\"{}\" action=off ok=0 reason=driver_busy by={}", p.g.gpu, p.g.label, why);
         return;
     }
@@ -1093,6 +1138,10 @@ fn dump_power_aml(aml: &Aml, p: &Parked, page: usize) {
 
 // ── Bring-up ───────────────────────────────────────────────────────────────
 
+static FADT_S0IX_VALID: AtomicBool = AtomicBool::new(false);
+static FADT_S0IX_FLAGS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static FADT_S0IX_PM_PROFILE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
 fn load() -> Option<&'static Aml> {
     let (sig, fadt_bytes) = table(0)?;
     if sig != u32::from_le_bytes(*b"FACP") { return None; }
@@ -1103,6 +1152,16 @@ fn load() -> Option<&'static Aml> {
     if let Some(block) = fadt_check::pm1_not_io(&fadt) {
         serial_println!("[sexacpi.fadt.refused] block={} reason=not_io_space", block);
         return None;
+    }
+    match amd_s0ix::FadtS0ixInfo::parse(&fadt_bytes) {
+        Ok(info) => {
+            FADT_S0IX_FLAGS.store(info.flags, Ordering::Relaxed);
+            FADT_S0IX_PM_PROFILE.store(info.preferred_pm_profile, Ordering::Relaxed);
+            FADT_S0IX_VALID.store(true, Ordering::Relaxed);
+        }
+        Err(err) => {
+            serial_println!("[acpi.amd.s0ix] fadt_parse_err={}", err.name());
+        }
     }
     if let Ok(Some(g)) = fadt.gpe0_block() {
         if g.address_space == acpi::address::AddressSpace::SystemIo && g.address <= 0xffff {
@@ -1158,7 +1217,7 @@ pub extern "C" fn _start() -> ! {
             let _ = sex_pdx::sys_wait_self_ticks(64);
         }
     };
-    let (devices, s5, cstate, cst_diag, ec, mut light) = bounded(|| {
+    let (devices, s5, s3, cstate, cst_diag, ec, mut light) = bounded(|| {
         // The embedded controller first: `_INI` and `_REG` may already read it.
         let ec = laptop::ec_install(aml, &acpi_devices(aml));
         // Interrupts go through the APIC: tell the firmware before _INI runs.
@@ -1171,6 +1230,12 @@ pub extern "C" fn _start() -> ! {
                 if let (Some(a), Some(b)) = (items.first().and_then(int_of), items.get(1).and_then(int_of)) { s5 = (a & 7) | (b & 7) << 8; }
             }
         }
+        let mut s3 = u64::MAX;
+        if let Some(o) = eval(aml, &AmlName::root(), "\\_S3", Vec::new()) {
+            if let Object::Package(items) = &*o {
+                if let (Some(a), Some(b)) = (items.first().and_then(int_of), items.get(1).and_then(int_of)) { s3 = (a & 7) | (b & 7) << 8; }
+            }
+        }
         let devices = inventory(aml);
         processor_osc(aml, &devices.processors);
         let (cstate, cst_diag) = match devices.processors.first() {
@@ -1178,11 +1243,17 @@ pub extern "C" fn _start() -> ! {
             None => (Vec::new(), None),
         };
         let light = laptop::Backlight::find(aml, &acpi_devices(aml));
-        (devices, s5, cstate, cst_diag, ec, light)
+        (devices, s5, s3, cstate, cst_diag, ec, light)
     });
     let counts = devices.batteries.len().min(255) as u64 | (devices.lids.len().min(255) as u64) << 8
         | (devices.thermal.len().min(255) as u64) << 16 | (devices.i2c_hid.len().min(255) as u64) << 24 | 1 << 32;
     let _ = w::call4(w::FW_INVENTORY, counts, s5, 0);
+    // A low-power S0 device (PNP0D80/INT33A1) marks a Modern Standby machine: its firmware
+    // and drivers expect suspend-to-idle, as Linux's default mem_sleep picks there. S3 is
+    // used only where the firmware offers it and no such device exists.
+    let modern_standby = laptop::has_lps0(aml);
+    let s3_ready = w::call4(w::FW_S3_TYP, s3, 0, 0)[1] != 0 && !modern_standby;
+    serial_println!("[sexacpi.sleep.target] s3={} modern_standby={}", s3_ready as u8, modern_standby as u8);
     let mut last_idle_err = w::OK;
     let mut fallback_model: Option<(u8, usize)> = None;
     let effective_cstates = if cstate.is_empty() && matches!(cst_diag, Some(CstDiag::NoCst) | None) {
@@ -1237,26 +1308,153 @@ pub extern "C" fn _start() -> ! {
     serial_println!("[sexacpi.vendor] awcc={} hotkeys={} charge={} asus={} smbios={}", awcc.is_some() as u8, hotkeys.is_some() as u8,
         charge.is_some() as u8, asus.is_some() as u8, smbios_table.as_ref().map_or(0, |t| t.len()));
     // AMD: LPS0 _DSMs and the S0i3 hint around sleep, and the PMF power slider.
-    let mut amd = bounded(|| amd::Amd::find(aml, &acpi_devices(aml)));
+    let fadt_s0ix = FADT_S0IX_VALID.load(Ordering::Relaxed).then(|| {
+        amd_s0ix::FadtS0ixInfo::from_flags(
+            FADT_S0IX_FLAGS.load(Ordering::Relaxed),
+            FADT_S0IX_PM_PROFILE.load(Ordering::Relaxed),
+        )
+    });
+    let mut amd = bounded(|| amd::Amd::find(aml, &acpi_devices(aml), fadt_s0ix));
+    if let Some(a) = amd.as_ref() {
+        let low_power_s0 = fadt_s0ix.map_or(false, |f| f.low_power_s0_idle_capable);
+        serial_println!(
+            "[acpi.amd.s0ix] fadt_low_power_s0={} active={} strix_halo={}",
+            low_power_s0 as u8,
+            a.s0ix_active() as u8,
+            a.is_strix_halo() as u8
+        );
+    }
 
     let mut next_read = 0u64;
+    let mut last_gov_tick = 0u64;
     let mut last = w::Sensors::default();
+    let mut gpu_power = GpuPowerSource::default();
     let mut mic_mute_events = 0u8;
     let mut gpe_seen = [0u32; 256];
+    let mut governor = power_governor::AcpiPowerGovernor::new();
+    let mut orchestrator = sex_suspend::SuspendOrchestrator::default();
+    {
+        use sleep_state::{DeviceClass, SleepDevice};
+        let _ = governor.register_sleep_device(SleepDevice::new(10, "silk_shell", DeviceClass::Apps));
+        let _ = governor.register_sleep_device(SleepDevice::new(20, "sexnet_usb", DeviceClass::NetUsb));
+        let _ = governor.register_sleep_device(SleepDevice::new(30, "sexdrive", DeviceClass::Storage));
+        let _ = governor.register_sleep_device(SleepDevice::new(40, "sexdisplay", DeviceClass::Display));
+        let _ = governor.register_sleep_device(SleepDevice::new(50, "acpi_platform", DeviceClass::Platform));
+    }
+    let mut gov_thermal_override = false;
+    let mut gov_low_battery = false;
+    let mut gov_saved_kind: Option<sex_laptop::awcc::Kind> = None;
+    let mut soma_bst_tracker = power_governor::BstPairTracker::new();
+
+    let run_sleep_cycle = |enter: bool,
+                           target: sleep_state::SleepTarget,
+                           aml: &Aml,
+                           light: &mut laptop::Backlight,
+                           asus: &mut Option<wmi::Asus>,
+                           amd: &mut Option<amd::Amd>,
+                           governor: &mut power_governor::AcpiPowerGovernor,
+                           orchestrator: &mut sex_suspend::SuspendOrchestrator| {
+        if !enter {
+            laptop::sleep(aml, light, false, amd.as_mut());
+            if let Some(a) = asus.as_mut() { a.sleep(aml, false); }
+            let _ = governor.wake_and_resume(sleep_state::WakeSource::PowerButton, sex_pdx::get_ticks(), |_, _| Ok(()));
+            return;
+        }
+        struct Ops<'a> {
+            aml: &'a Aml,
+            light: &'a mut laptop::Backlight,
+            asus: &'a mut Option<wmi::Asus>,
+            amd: &'a mut Option<amd::Amd>,
+            s3_ready: bool,
+            aborted: bool,
+        }
+        impl sex_suspend::PlatformOps for Ops<'_> {
+            fn suspend_subsystem(&mut self, sub: sex_suspend::Subsystem, tgt: sex_suspend::SleepTarget, _t: u32) -> sex_suspend::StepResult {
+                match sub {
+                    sex_suspend::Subsystem::Display => {
+                        laptop::sleep(self.aml, self.light, true, (*self.amd).as_mut());
+                        if let Some(a) = self.asus.as_mut() { a.sleep(self.aml, true); }
+                    }
+                    sex_suspend::Subsystem::Nvme if tgt == sex_suspend::SleepTarget::S3 && self.s3_ready => {
+                        let ok = bounded(|| name("\\_PTS").map_or(false, |p| self.aml.evaluate_if_present(p, alloc::vec![WrappedObject::new(Object::Integer(3))]).is_ok()));
+                        serial_println!("[sexacpi.pts] state=3 ok={}", ok as u8);
+                    }
+                    _ => {}
+                }
+                sex_suspend::StepResult::Ok { elapsed_us: 1 }
+            }
+            fn resume_subsystem(&mut self, sub: sex_suspend::Subsystem, tgt: sex_suspend::SleepTarget, _t: u32) -> sex_suspend::StepResult {
+                match sub {
+                    sex_suspend::Subsystem::Nvme if tgt == sex_suspend::SleepTarget::S3 && self.s3_ready => {
+                        let ok = bounded(|| name("\\_WAK").map_or(false, |p| self.aml.evaluate_if_present(p, alloc::vec![WrappedObject::new(Object::Integer(3))]).is_ok()));
+                        serial_println!("[sexacpi.wak] state=3 ok={}", ok as u8);
+                    }
+                    sex_suspend::Subsystem::Display => {
+                        laptop::sleep(self.aml, self.light, false, (*self.amd).as_mut());
+                        if let Some(a) = self.asus.as_mut() { a.sleep(self.aml, false); }
+                    }
+                    _ => {}
+                }
+                sex_suspend::StepResult::Ok { elapsed_us: 1 }
+            }
+            fn enter_sleep(&mut self, tgt: sex_suspend::SleepTarget) -> sex_suspend::WakeEvent {
+                let k_tgt = if tgt == sex_suspend::SleepTarget::S3 && self.s3_ready { w::SLEEP_TARGET_S3 } else { w::SLEEP_TARGET_S0IX };
+                let r = w::call4(w::FW_SLEEP_COMMIT, k_tgt, w::WAKE_ALL, w::DEFAULT_SLEEP_TIERS);
+                if r[0] != w::OK {
+                    self.aborted = true;
+                    serial_println!("[sexacpi.sleep.abort] status={:#x} pd={}", r[0], r[1]);
+                    return sex_suspend::WakeEvent { source: sex_suspend::WakeSource::Spurious, timestamp_us: 0, raw_vector: 0 };
+                }
+                let src = if r[1] & w::WAKE_LID != 0 { sex_suspend::WakeSource::Lid }
+                    else if r[1] & w::WAKE_PWRBTN != 0 { sex_suspend::WakeSource::PowerButton }
+                    else if r[1] & w::WAKE_HID != 0 { sex_suspend::WakeSource::Keyboard }
+                    else if r[1] & w::WAKE_RTC != 0 { sex_suspend::WakeSource::Rtc }
+                    else { sex_suspend::WakeSource::Pme };
+                sex_suspend::WakeEvent { source: src, timestamp_us: r[2].saturating_mul(1000), raw_vector: r[1] as u32 }
+            }
+        }
+        let now_ms = sex_pdx::get_ticks();
+        let susp_tgt = if target == sleep_state::SleepTarget::S3 && s3_ready {
+            sex_suspend::SleepTarget::S3
+        } else {
+            sex_suspend::SleepTarget::S0ix
+        };
+        let _ = governor.request_sleep(target, now_ms, |_, _| Ok(()), |_, _| Ok(()));
+        let mut ops = Ops { aml, light, asus, amd, s3_ready, aborted: false };
+        let report = orchestrator.run_cycle(&mut ops, susp_tgt);
+        let wake_src = match report.wake_event.map(|w| w.source) {
+            Some(sex_suspend::WakeSource::Lid) => sleep_state::WakeSource::LidOpen,
+            Some(sex_suspend::WakeSource::Keyboard) => sleep_state::WakeSource::UsbHid,
+            Some(sex_suspend::WakeSource::Rtc) => sleep_state::WakeSource::RtcAlarm,
+            Some(sex_suspend::WakeSource::Pme) => sleep_state::WakeSource::WakeOnLan,
+            _ => sleep_state::WakeSource::PowerButton,
+        };
+        let _ = governor.wake_and_resume(wake_src, sex_pdx::get_ticks(), |_, _| Ok(()));
+        serial_println!("[sexacpi.suspend.cycle] id={} target={:?} outcome={:?} aborted={}",
+            report.cycle_id, report.target, report.outcome, ops.aborted as u8);
+    };
+
     loop {
         gpe_watch(aml, &mut gpe_seen);
         while let Some(msg) = next_message() {
             if msg.type_id == w::OP_PREPARE && msg.caller_pd == 0 {
+                // A woken RTX gives the GPU back first (GSP unloaded, bus mastering off), as
+                // Linux's nv_pci_shutdown does before a reboot; the kernel waits for `ready`.
+                prepare_gpus(&parked_gpus, msg.arg0);
                 // \_PTS(5) lets the firmware prepare for off (Files flushes meanwhile).
                 if msg.arg0 == w::OFF {
                     let ok = bounded(|| name("\\_PTS").map_or(false, |p| aml.evaluate_if_present(p, alloc::vec![WrappedObject::new(Object::Integer(5))]).is_ok()));
                     serial_println!("[sexacpi.pts] state=5 ok={}", ok as u8);
                 }
+                serial_println!("[sexacpi.prepare] kind={} ready={}", msg.arg0, (w::ready(true) == w::OK) as u8);
             }
         }
         if !touchpads.is_empty() { touchpad::send(&mut touchpads); }
         // Firmware events: EC queries run `_Qxx`, which notify devices.
         if let Some(dev) = &ec { laptop::ec_events(aml, dev); }
+        // The Shell's sleep (lid, menu) is already the kernel's: CTL_SLEEP only runs the
+        // firmware's low-power S0 steps here. Committing a second sleep from this loop
+        // would block the service that reads the lid until something woke it.
         let mut refresh = laptop::controls(aml, &mut light, &mut awcc, &mut charge, &mut asus, &mut parked_gpus, &mut amd);
         drive_all(aml, &mut parked_gpus);
         for event in laptop::notifications(aml, &devices, &light, hotkeys.as_ref(), &mut asus) {
@@ -1297,14 +1495,132 @@ pub extern "C" fn _start() -> ! {
         }
         let now = sex_pdx::get_ticks();
         if refresh || now >= next_read {
-            let mut s = bounded(|| {
+            let (mut s, bat_tel) = bounded(|| {
                 light.refresh(aml);
                 if let Some(a) = awcc.as_mut() { a.refresh(aml); }
                 if let Some(a) = asus.as_mut() { a.refresh(aml); }
-                laptop::read(aml, &devices, &light, awcc.as_ref())
+                laptop::read_with_telemetry(aml, &devices, &light, awcc.as_ref())
             });
             s.mic_mute_events = mic_mute_events;
             if let Some(a) = amd.as_mut() { bounded(|| a.power_source(aml, s.on_ac)); }
+            let rapl = w::call(w::RAPL, 0);
+            // Idle sleep only on battery: on mains (or with no battery, a desktop or VM) a
+            // quiet keyboard is not a reason to sleep under a download, Tether or a monitor.
+            // Lid close still sleeps either way.
+            let idle_secs = if rapl[0] == w::OK && s.on_ac == Some(false) { ((rapl[4] >> 16) & 0xFFFF).min(u16::MAX as u64) as u16 } else { 0 };
+            let dt_ms = if last_gov_tick == 0 { 1000 } else { now.saturating_sub(last_gov_tick).clamp(1, 60_000) as u32 };
+            last_gov_tick = now;
+            let has_temp = s.hottest_decikelvin.is_some();
+            let temp_mc = s.hottest_decikelvin.map_or(25 * power_governor::MC_PER_C, |dk| ((dk as i32) - 2732) * 100);
+            let soma_mode_before = governor.soma_mode();
+            let tick = governor.update(
+                power_governor::GovernorInput {
+                    now_ms: now,
+                    dt_ms,
+                    temp_mc,
+                    on_ac: s.on_ac,
+                    // The Shell owns the lid (it saves files, honours the lid setting and asks
+                    // for sleep), so the governor never starts a lid sleep of its own.
+                    lid_open: None,
+                    battery_percent: s.battery_percent,
+                    charging: s.charging,
+                    discharging: !s.charging && s.on_ac == Some(false),
+                    rate_mw: bat_tel.rate_mw,
+                    remaining_mwh: bat_tel.remaining_mwh,
+                    full_mwh: bat_tel.full_mwh,
+                    idle_secs,
+                },
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+            );
+            let snap = tick.snapshot;
+            if let Some(eta) = snap.minutes_remaining.or(snap.time_to_full_min) {
+                if s.battery_percent.is_some() { s.battery_minutes = Some(eta); }
+            }
+            let thermal_trig = has_temp && snap.thermal_critical_override;
+            if thermal_trig != gov_thermal_override || snap.low_battery_saver_active != gov_low_battery {
+                let was_overridden = gov_thermal_override || gov_low_battery;
+                gov_thermal_override = thermal_trig;
+                gov_low_battery = snap.low_battery_saver_active;
+                let now_overridden = gov_thermal_override || gov_low_battery;
+                if !was_overridden && now_overridden {
+                    gov_saved_kind = awcc.as_ref().and_then(|a| a.last.profile.and_then(sex_laptop::awcc::kind));
+                }
+                let pick_supported = |order: &[sex_laptop::awcc::Kind]| -> Option<sex_laptop::awcc::Kind> {
+                    if let Some(a) = awcc.as_ref() { order.iter().copied().find(|&k| a.supports_kind(k)) } else { order.first().copied() }
+                };
+                let target_kind = if gov_thermal_override {
+                    use sex_laptop::awcc::Kind::*;
+                    pick_supported(&[Cool, Quiet, LowPower])
+                } else if gov_low_battery {
+                    use sex_laptop::awcc::Kind::*;
+                    pick_supported(&[Quiet, LowPower, Cool])
+                } else {
+                    gov_saved_kind.take()
+                };
+                let mut applied_ok = false;
+                if let Some(kind) = target_kind {
+                    bounded(|| {
+                        if let Some(a) = awcc.as_mut() { applied_ok |= a.set_kind(aml, kind); }
+                        if let Some(a) = asus.as_mut() { applied_ok |= a.set_kind(aml, kind); }
+                    });
+                }
+                serial_println!(
+                    "[sexacpi.governor] profile={:?} fan_duty={} temp_c={} bat={} override={} low_bat={} kind={} ok={} pkg_mw={}",
+                    snap.active_profile, snap.fan_duty_pct, snap.temp_mc / power_governor::MC_PER_C,
+                    snap.battery_percent.map_or(-1, |v| v as i32), gov_thermal_override as u8, gov_low_battery as u8,
+                    target_kind.map_or("none", sex_laptop::awcc::kind_name), applied_ok as u8,
+                    if rapl[0] == w::OK { rapl[1] & 0xFFFF_FFFF } else { 0 }
+                );
+            }
+            if soma_mode_before != power_governor::AdvisoryMode::Off
+                && governor.soma_mode() == power_governor::AdvisoryMode::Off
+            {
+                let gate = governor.soma_gate();
+                serial_println!(
+                    "[soma.acpi] mode=0 reverted=1 pairs={} therm_v={} kill={}",
+                    gate.pairs, gate.thermal_violations, gate.kill_tripped
+                );
+            } else {
+                let soma_bst = soma_bst_tracker.observe(
+                    &mut governor,
+                    (bat_tel.rate_mw > 0).then_some(bat_tel.rate_mw),
+                    !s.charging && s.on_ac == Some(false),
+                    snap.thermal_critical_override || gov_thermal_override || s.thermal_critical,
+                );
+                if soma_bst_tracker.should_log(now, soma_bst) {
+                    let gate = governor.soma_gate();
+                    match soma_bst {
+                        power_governor::BstPairOutcome::Recorded {
+                            stock_mw,
+                            soma_mw,
+                            mode_after,
+                            thermal_violation,
+                            ..
+                        } => {
+                            serial_println!(
+                                "[soma.acpi] mode={} stock_mw={} soma_mw={} pairs={} wins={} reg={} therm={} kill={} mean_mw={}",
+                                mode_after.as_u8(), stock_mw, soma_mw, gate.pairs, gate.wins,
+                                gate.regressions, thermal_violation as u8, gate.kill_tripped,
+                                gate.mean_regret_mw().unwrap_or(0)
+                            );
+                        }
+                        power_governor::BstPairOutcome::Skipped { mode, thermal_tripped } => {
+                            serial_println!(
+                                "[soma.acpi] mode={} skip=1 base_mw={} pairs={} therm_trip={} kill={}",
+                                mode.as_u8(), soma_bst_tracker.soma_stock_baseline_mw.unwrap_or(0),
+                                gate.pairs, thermal_tripped as u8, gate.kill_tripped
+                            );
+                        }
+                        power_governor::BstPairOutcome::OffBaseline { .. } => {}
+                    }
+                }
+            }
+            if let power_governor::GovernorAction::EnteredSleep { target, reason, .. } = tick.action {
+                serial_println!("[sexacpi.governor.sleep] target={:?} reason={:?}", target, reason);
+                run_sleep_cycle(true, target, aml, &mut light, &mut asus, &mut amd, &mut governor, &mut orchestrator);
+            }
+            gpu_power.tell(s.on_ac, now);
             // Notifications raised while reading (firmware often notifies from _BST) wait
             // for the next pass.
             if s != last {

@@ -3,12 +3,24 @@
 //! Puts the firmware and the context tables in the DMA region, posts the receive
 //! pages, runs the power-up state machine, and reads the receive ring until ALIVE
 //! (or an error) arrives. One bounded step per call; the service calls again.
+use alloc::boxed::Box;
+use alloc::vec;
 use crate::context::{Dma, DmaRead, Layout, RX_BUFFER_BYTES};
 use crate::csr::{Boot, Registers, Step};
 use crate::devices::{Chip, Family};
 use crate::hcmd::{self, Alive};
 use crate::rx::{self, Rx};
 use crate::ucode::Firmware;
+
+fn alloc_rx_page() -> Box<[u8; RX_BUFFER_BYTES as usize]> {
+    // Heap-allocate directly so no 4 KiB array is constructed on the stack,
+    // and reuse across every `receive` call without per-poll zeroing.
+    vec![0u8; RX_BUFFER_BYTES as usize]
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .unwrap()
+}
 
 pub struct Bringup {
     pub boot: Boot,
@@ -21,6 +33,8 @@ pub struct Bringup {
     pub notifications: u32,
     /// A used-ring entry named a page the driver never posted.
     pub bad_buffer: Option<u16>,
+    /// Reusable RX page scratch buffer (avoids 4 KiB stack zeroing per poll).
+    rx_page: Box<[u8; RX_BUFFER_BYTES as usize]>,
 }
 
 impl Bringup {
@@ -36,7 +50,7 @@ impl Bringup {
         let mut rx = Rx::new(chip.family);
         rx.fill(dma, &layout, base);
         Ok(Self { boot: Boot::new(chip, now_us), layout, rx, base, iml_len: iml.len() as u32,
-            alive: None, notifications: 0, bad_buffer: None })
+            alive: None, notifications: 0, bad_buffer: None, rx_page: alloc_rx_page() })
     }
 
     /// One step. Returns true while more steps are needed.
@@ -56,16 +70,25 @@ impl Bringup {
     /// it is left over from an earlier use and is not read. Err names a used-ring
     /// entry that pointed at a page the driver never posted.
     pub fn receive<D: Dma + DmaRead>(&mut self, r: &mut impl Registers, dma: &mut D, mut visit: impl FnMut(&hcmd::Packet<'_>)) -> Result<u32, u16> {
+        let closed = self.rx.refresh_closed(dma, &self.layout);
+        if self.rx.cur == closed { return Ok(0); }
         let one = self.boot.chip.family == Family::Ax210;
-        let mut page = [0u8; RX_BUFFER_BYTES as usize];
+        let mut posted = [0u16; 32];
+        let mut n_posted = 0usize;
         let mut took = false;
         let mut seen = 0u32;
-        while let Some(next) = self.rx.next(dma, &self.layout) {
+        while let Some(next) = self.rx.next_before(dma, &self.layout, closed) {
             let id = match next {
                 Ok(id) => id,
-                Err(rx::Error::BadBuffer(id)) => { self.bad_buffer = Some(id); if took { self.rx.kick(r); } return Err(id); }
+                Err(rx::Error::BadBuffer(id)) => {
+                    if n_posted > 0 { self.rx.post_batch(dma, &self.layout, self.base, &posted[..n_posted]); }
+                    self.bad_buffer = Some(id);
+                    if took { self.rx.kick(r); }
+                    return Err(id);
+                }
             };
             let at = Rx::buffer(&self.layout, id).offset;
+            let page = &mut *self.rx_page;
             // One packet per page (AX210): read only its bytes, not the whole page.
             // DMA memory may be mapped uncached, where every read goes to the bus:
             // reading 4 KiB for a 100-byte ACK notification or a 1.5 KiB frame
@@ -76,14 +99,27 @@ impl Bringup {
                 let n = (4 + len).clamp(8, page.len());
                 if n > 8 { dma.read(at + 8, &mut page[8..n]); }
                 n
-            } else { dma.read(at, &mut page); page.len() };
-            for p in hcmd::packets(&page[..n]).take(if one { 1 } else { usize::MAX }) {
-                seen += 1;
-                visit(&p);
+            } else { dma.read(at, page); page.len() };
+            if one {
+                if let Some(p) = hcmd::packets(&page[..n]).next() {
+                    seen += 1;
+                    visit(&p);
+                }
+            } else {
+                for p in hcmd::packets(&page[..n]) {
+                    seen += 1;
+                    visit(&p);
+                }
             }
-            self.rx.post(dma, &self.layout, self.base, id);
+            posted[n_posted] = id;
+            n_posted += 1;
             took = true;
+            if n_posted == posted.len() {
+                self.rx.post_batch(dma, &self.layout, self.base, &posted[..n_posted]);
+                n_posted = 0;
+            }
         }
+        if n_posted > 0 { self.rx.post_batch(dma, &self.layout, self.base, &posted[..n_posted]); }
         if took { self.rx.kick(r); }
         self.notifications = self.notifications.saturating_add(seen);
         Ok(seen)

@@ -16,6 +16,14 @@ use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
 
 impl super::DeviceShared {
+    /// SexOS keeps pipelines that bring no cache in a file, see `pipeline_file`.
+    fn spare_pipeline_cache(&self) -> vk::PipelineCache {
+        #[cfg(target_os = "hermit")]
+        return super::pipeline_file::cache_for(&self.raw);
+        #[cfg(not(target_os = "hermit"))]
+        vk::PipelineCache::null()
+    }
+
     /// Set the name of `object` to `name`.
     ///
     /// If `name` contains an interior null byte, then the name set will be truncated to that byte.
@@ -2164,7 +2172,7 @@ impl crate::Device for super::Device {
         let pipeline_cache = desc
             .cache
             .map(|it| it.raw)
-            .unwrap_or(vk::PipelineCache::null());
+            .unwrap_or_else(|| self.shared.spare_pipeline_cache());
 
         let mut raw_vec = {
             profiling::scope!("vkCreateGraphicsPipelines");
@@ -2247,7 +2255,7 @@ impl crate::Device for super::Device {
         let pipeline_cache = desc
             .cache
             .map(|it| it.raw)
-            .unwrap_or(vk::PipelineCache::null());
+            .unwrap_or_else(|| self.shared.spare_pipeline_cache());
 
         let mut raw_vec = {
             profiling::scope!("vkCreateComputePipelines");
@@ -2379,7 +2387,7 @@ impl crate::Device for super::Device {
         let pipeline_cache = desc
             .cache
             .map(|it| it.raw)
-            .unwrap_or(vk::PipelineCache::null());
+            .unwrap_or_else(|| self.shared.spare_pipeline_cache());
 
         let fns = self
             .shared

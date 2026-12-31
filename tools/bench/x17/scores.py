@@ -19,6 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 BEGIN, END = '<!-- x17-scoreboard:begin -->', '<!-- x17-scoreboard:end -->'
+# Firmware time above this indicates a manual Ventoy/BIOS boot-menu dwell, not OS boot.
+BOOT_MENU_DWELL_MS = 30_000
 
 # key, label, unit, better ('lower'/'higher'), tolerance (fraction), owner (thread), how
 METRICS = [
@@ -37,8 +39,12 @@ METRICS = [
      '`run zebra info @/data/zebra/model2.gguf` (std::fs::read, direct reads) vs buffered read of a same-size file after drop_caches'),
     ('disk_read_shared_mib_s', 'Big file read, Files shared-region path (64 KiB pieces)', 'MiB/s', 'higher', .10,
      'Disk read speed', '`sweep disk FILE` (old path, no direct reads); no Linux counterpart'),
+    ('file_copy_mib_s', 'File copy throughput (Loom / sexfs batch)', 'MiB/s', 'higher', .10,
+     'Disk read speed', 'Loom / `sweep copy` 64 MiB batched copy vs `cp` + `fsync`'),
     ('small_save_us', 'Small save (create, 4 KiB, rename, sync)', 'µs', 'lower', .20, 'Disk small saves',
      '`sweep save` median vs the same steps with fsync, median of 16'),
+    ('compile_ms', 'Workspace compile time (sexbuild)', 'ms', 'lower', .15, 'Compile speed',
+     '`sexbuild bench-compile` vs Linux `cargo build` / `make`'),
     ('wifi_mib_s', 'Wi-Fi download (same file, same AP)', 'MiB/s', 'higher', .20, 'Wi-Fi download speed',
      'Spindle `fetch` vs `curl`, both from the Mac on the LAN, written to disk'),
     ('frame_p50_ms', 'Desktop frame time p50', 'ms', 'lower', .20, 'Full-screen frame cost',
@@ -47,6 +53,12 @@ METRICS = [
      '`SYS_STATS` idle cycles over 2 s vs /proc/stat over 2 s'),
     ('idle_power_mw', 'Idle power on battery', 'mW', 'lower', .10, 'Laptop power',
      'ACPI `_BST` rate vs `power_now`, mean of the newest minute, same brightness'),
+    ('video_power_mw', 'Video playback power on battery', 'mW', 'lower', .10, 'Laptop power / Video',
+     'Qupid `--benchmark-loop` vs `mpv --hwdec=no` / `ffplay` on battery (`_BST` vs `power_now`)'),
+    ('rapl_idle_w', 'RAPL pkg watts (idle)', 'W', 'lower', .15, 'Laptop power',
+     'Intel `MSR_PKG_ENERGY_STATUS` (`0x611`) vs `intel-rapl:0/energy_uj` over idle window'),
+    ('rapl_video_w', 'RAPL pkg watts (video)', 'W', 'lower', .15, 'Laptop power / Video',
+     'Intel `MSR_PKG_ENERGY_STATUS` (`0x611`) vs `intel-rapl:0/energy_uj` over video playback'),
     ('mem_used_mib', 'Memory in use at the desktop', 'MiB', 'lower', .10, 'Memory',
      'installed RAM minus free frames vs MemTotal minus MemAvailable'),
 ]
@@ -71,7 +83,10 @@ def parse_sexos(text):
     out, extra = {}, {}
     boot = re.search(r'score boot firmware_ms=(\d+) kernel_to_desktop_ms=(\d+) desktop_ms=(\d+)', text)
     if boot:
-        extra['firmware_ms'] = int(boot[1])
+        fw_ms = int(boot[1])
+        extra['firmware_ms'] = fw_ms
+        if fw_ms > BOOT_MENU_DWELL_MS:
+            extra['boot_menu_dwell'] = True
         out['boot_os_ms'], out['boot_ms'] = int(boot[2]), int(boot[3])
     launches = [int(m) / 1000 for m in re.findall(r'score launch name=jot us=(\d+)', text)]
     if launches:
@@ -90,6 +105,19 @@ def parse_sexos(text):
         mib, sec = int(z[-1][0]), float(z[-1][1])
         if sec > 0:
             out['disk_read_mib_s'] = round(mib / sec, 1)
+    cp_kib = num(r'^\s*copy\s+\d+ KiB in\s+\d+ms ->\s+(\d+) KiB/s', text)
+    if cp_kib is not None:
+        out['file_copy_mib_s'] = round(cp_kib / 1024, 1)
+    else:
+        cp_b = re.findall(r'\[files\.copy\] bytes=(\d+) ms=(\d+)', text)
+        if cp_b and int(cp_b[-1][1]) > 0:
+            b, ms = map(int, cp_b[-1])
+            out['file_copy_mib_s'] = round(b / (1 << 20) / (ms / 1000), 1)
+    comp = num(r'\[sexbuild\.compile\] compile_ms=(\d+)', text)
+    if comp is None:
+        comp = num(r'score compile ms=(\d+)', text)
+    if comp is not None:
+        out['compile_ms'] = int(comp)
     v = num(r'^\s*save\s+(\d+) /\s+\d+', text)
     if v is not None:
         out['small_save_us'] = v
@@ -106,6 +134,27 @@ def parse_sexos(text):
     p = re.search(r'score power mw=(\d+) samples=(\d+) remaining_mwh=\d+ on_battery=(\d)', text)
     if p and p[3] == '1':
         out['idle_power_mw'] = int(p[1])
+    sp = re.search(r'\[score\.power\] ([^\n]+)', text)
+    if sp:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', sp[1]))
+        if kv.get('rapl_mw', '').isdigit():
+            out['rapl_idle_w'] = round(int(kv['rapl_mw']) / 1000, 2)
+        for k in ('bright', 'dgpu', 'wifi_ps', 'epp'):
+            if k in kv:
+                extra[f'power_{k}'] = kv[k]
+    spw = re.search(r'\[score\.power\.wifi\] ([^\n]+)', text)
+    if spw:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', spw[1]))
+        if 'wifi_ps' in kv:
+            extra['power_wifi_ps'] = kv['wifi_ps']
+    pv = re.search(r'score power\.video mw=(\d+) samples=(\d+) remaining_mwh=\d+ on_battery=(\d)', text)
+    if pv and pv[3] == '1':
+        out['video_power_mw'] = int(pv[1])
+    spv = re.search(r'\[score\.power\.video\] ([^\n]+)', text)
+    if spv:
+        kv = dict(re.findall(r'(\w+)=([^\s]+)', spv[1]))
+        if kv.get('rapl_mw', '').isdigit():
+            out['rapl_video_w'] = round(int(kv['rapl_mw']) / 1000, 2)
     free = num(r'score mem free_mib=(\d+)', text)
     if free is not None:
         extra['free_mib'] = free
@@ -119,6 +168,8 @@ def parse_linux(text):
         out['boot_ms'] = total
         fw = sum(num(rf'\[boot\] {p}_ms=(\d+)', text) or 0 for p in ('firmware', 'loader'))
         extra['firmware_ms'] = fw
+        if fw > BOOT_MENU_DWELL_MS:
+            extra['boot_menu_dwell'] = True
         out['boot_os_ms'] = total - fw
     v = num(r'\[launch\] name=editor median_ms_x10=(\d+)', text)
     if v is not None:
@@ -134,6 +185,12 @@ def parse_linux(text):
     v = num(r'\[micro\] name=disk_read bytes=\d+ ms=\d+ mib_s_x10=(\d+)', text)
     if v is not None:
         out['disk_read_mib_s'] = v / 10
+    v = num(r'\[micro\] name=file_copy bytes=\d+ ms=\d+ mib_s_x10=(\d+)', text)
+    if v is not None:
+        out['file_copy_mib_s'] = v / 10
+    v = num(r'\[compile\] ms=(\d+)', text)
+    if v is not None:
+        out['compile_ms'] = int(v)
     v = num(r'\[micro\] name=small_save p50_us=(\d+)', text)
     if v is not None:
         out['small_save_us'] = v
@@ -149,6 +206,15 @@ def parse_linux(text):
     v = num(r'\[power\] mw=(\d+)', text)
     if v is not None:
         out['idle_power_mw'] = v
+    v = num(r'\[power\][^\n]* rapl_mw=(\d+)', text)
+    if v is not None:
+        out['rapl_idle_w'] = round(v / 1000, 2)
+    v = num(r'\[video_power\] mw=(\d+)', text)
+    if v is not None:
+        out['video_power_mw'] = v
+    v = num(r'\[video_power\][^\n]* rapl_mw=(\d+)', text)
+    if v is not None:
+        out['rapl_video_w'] = round(v / 1000, 2)
     v = num(r'\[mem\] used_mib=(\d+)', text)
     if v is not None:
         out['mem_used_mib'] = v
@@ -174,12 +240,34 @@ def ratio(key, s, l):
     return (l / s) if BY_KEY[key][3] == 'lower' else (s / l)
 
 
-def regressions(current, history, window=4):
-    """Metrics more than their tolerance worse than the median of the last `window` runs."""
+def _is_boot_menu_dwell(extra):
+    if not isinstance(extra, dict):
+        return False
+    if extra.get('boot_menu_dwell') is True:
+        return True
+    fw = extra.get('firmware_ms')
+    return isinstance(fw, (int, float)) and not isinstance(fw, bool) and fw > BOOT_MENU_DWELL_MS
+
+
+def regressions(current, history, window=4, extra=None):
+    """Metrics more than their tolerance worse than the median of the last `window` runs.
+
+    When `extra` indicates a manual boot-menu dwell (`boot_menu_dwell=True` or
+    `firmware_ms > BOOT_MENU_DWELL_MS`), `boot_ms` is excluded from alerting because
+    it includes manual Ventoy/BIOS menu wait time; `boot_os_ms` remains gated at 10%.
+    """
+    skip_boot_ms = _is_boot_menu_dwell(extra)
     found = []
     for key, label, unit, better, tol, owner, _ in METRICS:
+        if key == 'boot_ms' and skip_boot_ms:
+            continue
         now = current.get(key)
-        past = [h['metrics'][key] for h in history[-window:] if h.get('metrics', {}).get(key) is not None]
+        past = [
+            h['metrics'][key]
+            for h in history[-window:]
+            if h.get('metrics', {}).get(key) is not None
+            and not (key == 'boot_ms' and _is_boot_menu_dwell(h.get('extra')))
+        ]
         if now is None or not past:
             continue
         base = statistics.median(past)
@@ -251,7 +339,7 @@ def main(argv=None):
             and linux.get('extra', {}).get('mem_total_mib'):
         sexos['metrics']['mem_used_mib'] = linux['extra']['mem_total_mib'] - sexos['extra']['free_mib']
     history = [json.loads(x) for x in a.history.read_text().splitlines() if x.strip()] if a.history.exists() else []
-    found = regressions(sexos['metrics'], history)
+    found = regressions(sexos['metrics'], history, extra=sexos.get('extra'))
     doc = a.scoreboard.read_text() if a.scoreboard.exists() else '# SexOS vs Linux Scoreboard\n'
     a.scoreboard.write_text(splice(doc, table(sexos, linux, sexos.get('when') or '?', sexos.get('image') or '?')))
     if a.record:
@@ -260,6 +348,13 @@ def main(argv=None):
             f.write(json.dumps({k: sexos.get(k) for k in ('when', 'image', 'metrics', 'extra')}) + '\n')
     if a.alerts:
         lines = [f'# x17 scoreboard regressions, {sexos.get("when")} ({sexos.get("image")})', '']
+        if _is_boot_menu_dwell(sexos.get('extra')):
+            fw = sexos.get('extra', {}).get('firmware_ms')
+            lines += [
+                f'> Note: `boot_ms` excluded from regression alerts due to boot-menu dwell '
+                f'(firmware_ms={fw}). `boot_os_ms` remains gated at 10%.',
+                '',
+            ]
         lines += [f'- **{r["label"]}** {fmt(r["now"])} {r["unit"]} vs {fmt(r["base"])} (median of last runs), '
                   f'{r["worse_pct"]}% worse. Owner: {r["owner"]}.' for r in found] or ['None.']
         a.alerts.write_text('\n'.join(lines) + '\n')

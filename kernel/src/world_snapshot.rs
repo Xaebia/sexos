@@ -18,8 +18,10 @@ use sex_pdx::world_snapshot as w;
 use spin::Mutex;
 
 const PAGES: usize = 512;
-/// `SyscallRegs` (9 words), then what `syscall_entry` pushed: r15 up to the user RSP.
-const SAVED: usize = 9 + 17;
+/// What `syscall_entry` pushed: r15..rbp (6), pkru (1), in-place `SyscallRegs` (9), user RSP (1).
+const SAVED: usize = 17;
+/// `SyscallRegs.rax` slot inside `saved` (after r15..rbp and pkru).
+const RAX: usize = 7;
 struct Worlds {
     parked: [u64; PAGES],
     regs: [[u64; SAVED]; 2],
@@ -49,8 +51,7 @@ pub fn handle_cow(pd: u32, addr: u64, error: u64) -> bool {
     let mut frame = entry & FRAME;
     if shared(entry, worlds.parked[page]) {
         let Some(copy) = records::pool_take() else { return false };
-        crate::boot_memory::copy_frame(frame, copy);
-        frame = copy;
+        frame = copy.copy_from(frame, crate::boot_memory::copy_frame);
         worlds.copies += 1;
     }
     unsafe { leaves.add(page).write_volatile(own(entry, frame)); }
@@ -78,7 +79,7 @@ pub unsafe fn syscall(regs: &mut SyscallRegs) -> u64 {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let _held = records::lock();
         let Some((_, leaves)) = records::world_window(pd as u64) else { return w::ERR_DENIED };
-        let saved = core::slice::from_raw_parts_mut(regs as *mut SyscallRegs as *mut u64, SAVED);
+        let saved = core::slice::from_raw_parts_mut((regs as *mut SyscallRegs as *mut u64).sub(RAX), SAVED);
         let status = run(pd, leaves, saved, op, arg);
         let copies = WORLDS.lock().copies;
         crate::serial_println!("[world] pd={} op={} arg={} status={:#x} copies={} pool_free={}",
@@ -100,7 +101,7 @@ unsafe fn run(pd: u32, leaves: *mut u64, saved: &mut [u64], op: u64, arg: u64) -
                 leaves.add(page).write_volatile(*parked);
             }
             worlds.regs[1].copy_from_slice(saved);
-            worlds.regs[1][0] = 1; // what the parked world's own call returns
+            worlds.regs[1][RAX] = 1; // what the parked world's own call returns
             fpu::save(&mut worlds.fpu[1]);
             (worlds.live, worlds.forked, worlds.copies) = (0, op == w::OP_FORK, 0);
             OWNER.store(pd, Ordering::Release);
@@ -113,7 +114,7 @@ unsafe fn run(pd: u32, leaves: *mut u64, saved: &mut [u64], op: u64, arg: u64) -
                 leaves.add(page).write_volatile(parked);
             }
             saved.copy_from_slice(&worlds.regs[1]);
-            saved[0] = arg;
+            saved[RAX] = arg;
             fpu::restore(&worlds.fpu[1]);
         }
         w::OP_SWITCH if worlds.forked && arg == other as u64 => {
@@ -123,7 +124,7 @@ unsafe fn run(pd: u32, leaves: *mut u64, saved: &mut [u64], op: u64, arg: u64) -
                 *parked = entry;
             }
             worlds.regs[live].copy_from_slice(saved);
-            worlds.regs[live][0] = 0;
+            worlds.regs[live][RAX] = 0;
             fpu::save(&mut worlds.fpu[live]);
             saved.copy_from_slice(&worlds.regs[other]);
             fpu::restore(&worlds.fpu[other]);
@@ -132,5 +133,5 @@ unsafe fn run(pd: u32, leaves: *mut u64, saved: &mut [u64], op: u64, arg: u64) -
         _ => return w::ERR_INVALID,
     }
     crate::views::invalidate(u64::MAX);
-    if matches!(op, w::OP_RESTORE | w::OP_SWITCH) { saved[0] } else { 0 }
+    if matches!(op, w::OP_RESTORE | w::OP_SWITCH) { saved[RAX] } else { 0 }
 }

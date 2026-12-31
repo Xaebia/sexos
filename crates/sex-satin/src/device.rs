@@ -213,6 +213,9 @@ pub struct Commands {
     /// Inside a render pass: how many color targets it has, and whether a depth target.
     pub(crate) pass: Option<(u32, bool)>,
     pub(crate) draws: bool,
+    /// The 3D engine had the last word, not the compute engine. Waits and clocks go
+    /// through the one that did: going from one to the other costs microseconds.
+    pub(crate) on_3d: bool,
 }
 
 /// Work the GPU has been given and may still be doing ([`Device::start`]): hand it back
@@ -228,6 +231,8 @@ pub struct Flight {
 /// Root tables and QMDs are 256-byte aligned (`QMD_ADDRESS_SHIFTED8`, constant buffers).
 const SLOT_ALIGN: u64 = 256;
 const QMD_BYTES: u64 = 256;
+/// What one copy to or from the GPU's own memory moves at most: 1 MiB.
+const STAGE_WORDS: usize = 1 << 18;
 /// Shader code: 256-byte aligned, plus 256 bytes of slack after it (the instruction
 /// prefetcher may read past the last instruction).
 const CODE_ALIGN: u64 = 256;
@@ -238,6 +243,10 @@ const FENCE_BASE: u32 = 0x5a71_0000;
 pub struct Device<Q: Queue> {
     pub queue: Q,
     pub(crate) heap: Heap,
+    /// The GPU's own memory, if any was added, and the shader that reaches it.
+    local: Option<(Heap, Pipeline)>,
+    /// The part of it for pictures to draw into, if any.
+    targets: Option<Heap>,
     setup: ComputeSetup,
     set_up: bool,
     pools: Option<Pools>,
@@ -245,6 +254,8 @@ pub struct Device<Q: Queue> {
     /// The same two for the 3D engine, whose setup waits for the first drawing.
     draw_set_up: bool,
     draw_pools_bound: bool,
+    /// How the last submit ended ([`Commands::on_3d`]).
+    on_3d: bool,
     fence: u64,
     point: u32,
 }
@@ -256,13 +267,95 @@ impl<Q: Queue> Device<Q> {
     pub fn new(queue: Q, base: u64, bytes: u64, setup: ComputeSetup) -> Result<Self, Error> {
         let mut heap = Heap::new(Kind::Sysmem, base, bytes);
         let fence = heap.alloc(16, 16)?;
-        let mut d = Device { queue, heap, setup, set_up: false, pools: None, pools_bound: false, draw_set_up: false, draw_pools_bound: false, fence, point: 0 };
+        let mut d = Device { queue, heap, local: None, targets: None, setup, set_up: false, pools: None, pools_bound: false, draw_set_up: false, draw_pools_bound: false, on_3d: false, fence, point: 0 };
         d.queue.write(fence, &[0]);
         Ok(d)
     }
 
     pub fn used(&self) -> u64 {
-        self.heap.used()
+        self.heap.used() + self.local.iter().map(|l| &l.0).chain(&self.targets).map(Heap::used).sum::<u64>()
+    }
+
+    /// Gives the device `[base, base + bytes)` of the GPU's own memory (VRAM), which the CPU
+    /// need not reach. Images, ray tracing scenes and shader code go there from now on.
+    /// Mapped with [`tiled::PTE_KIND`].
+    pub fn add_local(&mut self, base: u64, bytes: u64) -> Result<(), Error> {
+        let copy = self.create_pipeline(&sex_bobbin::samples::copy_words())?;
+        self.local = Some((Heap::new(Kind::Vram, base, bytes), copy));
+        Ok(())
+    }
+
+    /// Gives the device more of the GPU's own memory, mapped with
+    /// [`tiled::COMPRESSED_KIND`] in pages of [`tiled::COMPRESSED_PAGE`] or larger, for
+    /// [`Device::create_target`]. After [`Device::add_local`].
+    pub fn add_targets(&mut self, base: u64, bytes: u64) -> Result<(), Error> {
+        if self.local.is_none() || base % tiled::COMPRESSED_PAGE != 0 {
+            return Err(Error::Bindings);
+        }
+        self.targets = Some(Heap::new(Kind::Vram, base, bytes));
+        Ok(())
+    }
+
+    /// A buffer in the GPU's own memory where there is any left, otherwise like
+    /// [`Device::create_buffer`]. Its contents are undefined. [`Device::write`] and
+    /// [`Device::read`] work as on any other, by way of a copy that the GPU makes.
+    pub fn create_local_buffer(&mut self, bytes: u64) -> Result<Buffer, Error> {
+        let bytes = (bytes + 3) & !3;
+        match self.local.as_mut().map(|l| l.0.alloc(bytes.max(4), SLOT_ALIGN)) {
+            Some(Ok(va)) => Ok(Buffer { va, bytes }),
+            _ => self.create_buffer(bytes),
+        }
+    }
+
+    /// The same, but zero-filled.
+    fn zeroed_local(&mut self, bytes: u64, align: u64) -> Result<Buffer, Error> {
+        let bytes = (bytes + 3) & !3;
+        let Some(Ok(va)) = self.local.as_mut().map(|l| l.0.alloc(bytes.max(4), align)) else { return self.zeroed(bytes, align) };
+        self.zero(Buffer { va, bytes })
+    }
+
+    /// Clears `b`, in the GPU's own memory.
+    fn zero(&mut self, b: Buffer) -> Result<Buffer, Error> {
+        let bytes = b.bytes;
+        let words = (bytes / 4) as usize;
+        let zero = alloc::vec![0; words.min(STAGE_WORDS)];
+        for first in (0..words).step_by(STAGE_WORDS) {
+            self.write(&b, first, &zero[..(words - first).min(STAGE_WORDS)])?;
+        }
+        Ok(b)
+    }
+
+    fn is_local(&self, va: u64) -> bool {
+        self.local.iter().map(|l| &l.0).chain(&self.targets).any(|h| va >= h.base && va - h.base < h.size)
+    }
+
+    /// Copies between buffers on the GPU and waits for it.
+    fn copy(&mut self, to: &Buffer, from: &Buffer) -> Result<(), Error> {
+        let Some((heap, copy)) = self.local.take() else { return Err(Error::Bindings) };
+        // Shaders take buffers from 16-byte steps on.
+        let whole = |b: &Buffer| (Buffer { va: b.va & !15, bytes: b.bytes + b.va % 16 }, (b.va % 16 / 4) as u32);
+        let ((to, first_to), (from, first_from), words) = (whole(to), whole(from), (to.bytes / 4) as u32);
+        let mut c = self.commands();
+        let r = c.dispatch(self, &copy, &[&to, &from], &[words, first_to, first_from], [words.div_ceil(64), 1, 1]);
+        let r = r.and_then(|()| self.submit(c));
+        self.local = Some((heap, copy));
+        r
+    }
+
+    /// Runs `f` on each part of `b` that one copy moves: a buffer the CPU reaches, the part
+    /// itself, and where it starts, in words.
+    fn staged(&mut self, b: &Buffer, first: usize, words: usize, f: &mut dyn FnMut(&mut Self, &Buffer, &Buffer, usize) -> Result<(), Error>) -> Result<(), Error> {
+        let mut at = 0;
+        while at < words {
+            let n = (words - at).min(STAGE_WORDS);
+            let part = Buffer { va: b.va + (first + at) as u64 * 4, bytes: n as u64 * 4 };
+            let stage = self.create_buffer(part.bytes)?;
+            let r = f(self, &stage, &part, at);
+            self.destroy_buffer(stage)?;
+            r?;
+            at += n;
+        }
+        Ok(())
     }
 
     /// `vkCreateBuffer` + memory: zero-filled.
@@ -284,7 +377,8 @@ impl<Q: Queue> Device<Q> {
     }
 
     pub fn destroy_buffer(&mut self, b: Buffer) -> Result<(), Error> {
-        Ok(self.heap.free(b.va, b.bytes.max(4))?)
+        let own = self.local.iter_mut().map(|l| &mut l.0).chain(&mut self.targets).find(|h| b.va >= h.base && b.va - h.base < h.size);
+        Ok(own.unwrap_or(&mut self.heap).free(b.va, b.bytes.max(4))?)
     }
 
     fn pools(&mut self) -> Result<&mut Pools, Error> {
@@ -304,7 +398,7 @@ impl<Q: Queue> Device<Q> {
             return Err(image::Error::Size.into());
         }
         let pitch = Image2d::pitch_for(width, format);
-        let buffer = self.create_buffer(u64::from(pitch) * u64::from(height))?;
+        let buffer = self.zeroed_local(u64::from(pitch) * u64::from(height), SLOT_ALIGN)?;
         let desc = Image2d { va: buffer.va, width, height, pitch, format };
         self.image(buffer, desc.header(), Layout::Linear(desc), TexDim::D2)
     }
@@ -313,8 +407,22 @@ impl<Q: Queue> Device<Q> {
     /// of it. The device's memory must be mapped with [`tiled::PTE_KIND`].
     pub fn create_texture(&mut self, shape: Shape) -> Result<Image, Error> {
         shape.check()?;
-        let buffer = self.zeroed(shape.bytes(), tiled::ALIGN)?;
-        let t = Tiled { va: buffer.va, shape };
+        let buffer = self.zeroed_local(shape.bytes(), tiled::ALIGN)?;
+        self.texture(buffer, shape, false)
+    }
+
+    /// The same for a picture to draw into, compressed while [`Device::add_targets`]'s
+    /// memory lasts. Everything else works on it as on any texture.
+    pub fn create_target(&mut self, shape: Shape) -> Result<Image, Error> {
+        shape.check()?;
+        let bytes = shape.bytes().next_multiple_of(tiled::COMPRESSED_PAGE);
+        let Some(Ok(va)) = self.targets.as_mut().map(|h| h.alloc(bytes, tiled::COMPRESSED_PAGE)) else { return self.create_texture(shape) };
+        let buffer = self.zero(Buffer { va, bytes })?;
+        self.texture(buffer, shape, true)
+    }
+
+    fn texture(&mut self, buffer: Buffer, shape: Shape, compressed: bool) -> Result<Image, Error> {
+        let t = Tiled { va: buffer.va, shape, compressed };
         self.image(buffer, t.header(&shape.whole()), Layout::Tiled(t), shape.dim)
     }
 
@@ -356,29 +464,33 @@ impl<Q: Queue> Device<Q> {
     /// Writes one level of one layer of a texture from the CPU: `texels` (or compressed
     /// blocks) packed row after row, slice after slice.
     pub fn write_level(&mut self, i: &Image, level: u32, layer: u32, texels: &[u8]) -> Result<(), Error> {
-        let (at, l, row) = level_of(i, level, layer, texels.len())?;
+        let (first, l, row) = level_of(i, level, layer, texels.len())?;
+        // Past a row's end is padding, or nothing.
+        let mut words = alloc::vec![0u32; (l.bytes / 4) as usize];
         for (n, bytes) in texels.chunks(row).enumerate() {
             let (y, z) = (n as u32 % l.height, n as u32 / l.height);
             for (x, part) in bytes.chunks(16).enumerate() {
-                // Past a row's end is padding, or nothing.
-                let mut b = [0u8; 16];
-                b[..part.len()].copy_from_slice(part);
-                let words: [u32; 4] = core::array::from_fn(|w| u32::from_le_bytes([b[4 * w], b[4 * w + 1], b[4 * w + 2], b[4 * w + 3]]));
-                self.queue.write(at + l.at(16 * x as u32, y, z), &words);
+                let at = l.at(16 * x as u32, y, z) as usize / 4;
+                for (w, b) in words[at..at + 4].iter_mut().zip(part.chunks(4)) {
+                    let mut all = [0; 4];
+                    all[..b.len()].copy_from_slice(b);
+                    *w = u32::from_le_bytes(all);
+                }
             }
         }
-        Ok(())
+        self.write(&i.buffer, first, &words)
     }
 
     /// Reads one level of one layer, packed as [`Device::write_level`] takes it.
     pub fn read_level(&mut self, i: &Image, level: u32, layer: u32, texels: &mut [u8]) -> Result<(), Error> {
-        let (at, l, row) = level_of(i, level, layer, texels.len())?;
+        let (first, l, row) = level_of(i, level, layer, texels.len())?;
+        let mut words = alloc::vec![0u32; (l.bytes / 4) as usize];
+        self.read(&i.buffer, first, &mut words)?;
         for (n, bytes) in texels.chunks_mut(row).enumerate() {
             let (y, z) = (n as u32 % l.height, n as u32 / l.height);
             for (x, part) in bytes.chunks_mut(16).enumerate() {
-                let mut words = [0u32; 4];
-                self.queue.read(at + l.at(16 * x as u32, y, z), &mut words);
-                for (b, w) in part.iter_mut().zip(words.iter().flat_map(|w| w.to_le_bytes())) {
+                let at = l.at(16 * x as u32, y, z) as usize / 4;
+                for (b, w) in part.iter_mut().zip(words[at..at + 4].iter().flat_map(|w| w.to_le_bytes())) {
                     *b = w;
                 }
             }
@@ -406,6 +518,12 @@ impl<Q: Queue> Device<Q> {
         if (first + words.len()) as u64 * 4 > b.bytes {
             return Err(Error::Bindings);
         }
+        if self.is_local(b.va) {
+            return self.staged(b, first, words.len(), &mut |dev, stage, part, at| {
+                dev.queue.write(stage.va, &words[at..][..part.bytes as usize / 4]);
+                dev.copy(part, stage)
+            });
+        }
         self.queue.write(b.va + first as u64 * 4, words);
         Ok(())
     }
@@ -414,13 +532,26 @@ impl<Q: Queue> Device<Q> {
         if (first + out.len()) as u64 * 4 > b.bytes {
             return Err(Error::Bindings);
         }
+        if self.is_local(b.va) {
+            return self.staged(b, first, out.len(), &mut |dev, stage, part, at| {
+                dev.copy(stage, part)?;
+                dev.queue.read(stage.va, &mut out[at..][..part.bytes as usize / 4]);
+                Ok(())
+            });
+        }
         self.queue.read(b.va + first as u64 * 4, out);
         Ok(())
     }
 
-    /// `vkCreateComputePipelines` from one SPIR-V compute module.
+    /// `vkCreateComputePipelines` from one SPIR-V compute module. Ray queries go to the ray
+    /// tracing cores.
     pub fn create_pipeline(&mut self, spirv: &[u32]) -> Result<Pipeline, Error> {
-        let kernel = sex_bobbin::compile(spirv).map_err(|_| Error::Compile)?;
+        self.create_pipeline_with(spirv, &sex_bobbin::Options { ray_cores: true, ..Default::default() })
+    }
+
+    /// The same, compiled as `how` says.
+    pub fn create_pipeline_with(&mut self, spirv: &[u32], how: &sex_bobbin::Options) -> Result<Pipeline, Error> {
+        let kernel = sex_bobbin::compile_with(spirv, how).map_err(|_| Error::Compile)?;
         self.pipeline_from(kernel)
     }
 
@@ -433,7 +564,8 @@ impl<Q: Queue> Device<Q> {
     /// Writes a program, after its header if it has one: its address and size.
     pub(crate) fn upload_code(&mut self, header: &[u32], code: &[u8]) -> Result<(u64, u64), Error> {
         let bytes = 4 * header.len() as u64 + ((code.len() as u64 + 3) & !3) + 256;
-        let at = self.heap.alloc(bytes, CODE_ALIGN)?;
+        let own = self.local.as_mut().and_then(|l| l.0.alloc(bytes, CODE_ALIGN).ok());
+        let at = own.map_or_else(|| self.heap.alloc(bytes, CODE_ALIGN), Ok)?;
         let mut words = header.to_vec();
         words.extend(code.chunks(4).map(|c| {
             let mut b = [0u8; 4];
@@ -441,7 +573,7 @@ impl<Q: Queue> Device<Q> {
             u32::from_le_bytes(b)
         }));
         words.resize((bytes / 4) as usize, 0);
-        self.queue.write(at, &words);
+        self.write(&Buffer { va: at, bytes }, 0, &words)?;
         Ok((at, bytes))
     }
 
@@ -451,11 +583,11 @@ impl<Q: Queue> Device<Q> {
     }
 
     pub fn destroy_pipeline(&mut self, p: Pipeline) -> Result<(), Error> {
-        Ok(self.heap.free(p.program, p.code_bytes)?)
+        self.destroy_buffer(Buffer { va: p.program, bytes: p.code_bytes })
     }
 
     pub fn commands(&self) -> Commands {
-        Commands { words: Vec::new(), transient: Vec::new(), dispatches: 0, pass: None, draws: false }
+        Commands { words: Vec::new(), transient: Vec::new(), dispatches: 0, pass: None, draws: false, on_3d: self.on_3d }
     }
 
     /// `vkQueueSubmit` + wait: runs `c` and returns once the GPU has finished it and
@@ -508,15 +640,16 @@ impl<Q: Queue> Device<Q> {
     fn launch(&mut self, c: &mut Commands) -> Result<(u64, u32), Error> {
         let (at, words, want) = self.prepare(c)?;
         let ticket = self.queue.start(at, words).map_err(Error::Queue)?;
-        self.bound(c.draws);
+        self.bound(c);
         Ok((ticket, want))
     }
 
     /// Notes what the queue's channel now has set up.
-    fn bound(&mut self, draws: bool) {
+    fn bound(&mut self, c: &Commands) {
         self.set_up = true;
         self.pools_bound = self.pools.is_some();
-        if draws {
+        self.on_3d = c.on_3d;
+        if c.draws {
             self.draw_set_up = true;
             self.draw_pools_bound = self.pools.is_some();
         }
@@ -540,7 +673,7 @@ impl<Q: Queue> Device<Q> {
             got[0] == want
         });
         r.map_err(Error::Queue)?;
-        self.bound(c.draws);
+        self.bound(c);
         let mut got = [0u32];
         self.queue.read(self.fence, &mut got);
         if got[0] != want {
@@ -581,12 +714,18 @@ impl<Q: Queue> Device<Q> {
             if let (Some(pools), false) = (&pools, self.draw_pools_bound) {
                 draw::texture_pools(&mut p, pools)?;
             }
+            draw::invalidate(&mut p)?;
         }
         let head_len = p.len();
         let mut tail = [0u32; 32];
         let mut t = Push::new(&mut tail);
-        push::wait_for_idle(&mut t)?;
-        push::release_semaphore(&mut t, self.fence, want)?;
+        if c.on_3d {
+            draw::wait_for_idle(&mut t)?;
+            draw::release_semaphore(&mut t, self.fence, want, false)?;
+        } else {
+            push::wait_for_idle(&mut t)?;
+            push::release_semaphore(&mut t, self.fence, want)?;
+        }
         let tail_len = t.len();
         let mut seg: Vec<u32> = Vec::with_capacity(head_len + c.words.len() + tail_len);
         seg.extend_from_slice(&head[..head_len]);
@@ -605,7 +744,9 @@ impl<Q: Queue> Device<Q> {
 
 /// Where a level of a layer starts, its layout, and the bytes in a row; `bytes` must be
 /// its exact size.
-fn level_of(i: &Image, level: u32, layer: u32, bytes: usize) -> Result<(u64, tiled::Level, usize), Error> {
+/// Where one level of one layer starts in the image's buffer, in words; the level; and the
+/// bytes of a row of texels.
+fn level_of(i: &Image, level: u32, layer: u32, bytes: usize) -> Result<(usize, tiled::Level, usize), Error> {
     let Layout::Tiled(t) = i.layout else { return Err(image::Error::View.into()) };
     if level >= t.shape.levels || layer >= t.shape.layers {
         return Err(image::Error::View.into());
@@ -615,7 +756,7 @@ fn level_of(i: &Image, level: u32, layer: u32, bytes: usize) -> Result<(u64, til
     if bytes != row * l.height as usize * l.depth as usize {
         return Err(image::Error::Size.into());
     }
-    Ok((t.va + u64::from(layer) * t.shape.layer_bytes() + l.offset, l, row))
+    Ok(((u64::from(layer) * t.shape.layer_bytes() + l.offset) as usize / 4, l, row))
 }
 
 /// The root table that shows `sets` and the push constants to a kernel.
@@ -693,6 +834,7 @@ impl Commands {
         dispatch::launch(&mut pb, &p.kernel, qmd_va)?;
         let n = pb.len();
         self.words.extend_from_slice(&buf[..n]);
+        self.on_3d = false;
         self.dispatches += 1;
         Ok(())
     }
@@ -734,12 +876,12 @@ impl Commands {
         self.launch(dev, p, &mut root, groups)
     }
 
-    /// `vkCmdPipelineBarrier` (compute to compute): later work starts only after
+    /// `vkCmdPipelineBarrier`: later work starts only after
     /// everything before has finished and its writes are visible.
     pub fn barrier(&mut self) -> Result<(), Error> {
         let mut buf = [0u32; 4];
         let mut p = Push::new(&mut buf);
-        push::wait_for_idle(&mut p)?;
+        if self.on_3d { draw::wait_for_idle(&mut p)? } else { push::wait_for_idle(&mut p)? }
         let n = p.len();
         self.words.extend_from_slice(&buf[..n]);
         Ok(())
@@ -754,10 +896,14 @@ impl Commands {
         if self.pass.is_some() {
             return Err(Error::Pass);
         }
-        self.barrier()?;
         let mut buf = [0u32; 8];
         let mut p = Push::new(&mut buf);
-        push::write_timestamp(&mut p, b.va + at, 1)?;
+        if self.on_3d {
+            draw::release_semaphore(&mut p, b.va + at, 1, true)?;
+        } else {
+            self.barrier()?;
+            push::write_timestamp(&mut p, b.va + at, 1)?;
+        }
         let n = p.len();
         self.words.extend_from_slice(&buf[..n]);
         Ok(())

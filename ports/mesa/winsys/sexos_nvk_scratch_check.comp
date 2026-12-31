@@ -1,0 +1,23 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Works in an array of its own that only fits scratch memory. WORDS sets its size,
+// so each pipeline of the check needs more scratch than the one before.
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint WORDS = 64;
+layout(push_constant) uniform Push { uint loops; uint base; } push;
+layout(set = 0, binding = 0, std430) buffer Out { uint words[]; } result;
+
+void main()
+{
+    uint id = gl_GlobalInvocationID.x;
+    uint own[WORDS];
+    for (uint i = 0; i < WORDS; i++)
+        own[i] = id * 7u + i;
+    uint x = id;
+    for (uint l = 0; l < push.loops; l++) {
+        uint k = (x + l) % WORDS;
+        own[k] = own[k] * 1664525u + x + l;
+        x ^= own[(k * 5u + 3u) % WORDS] >> 3;
+    }
+    result.words[push.base + id] = x;
+}

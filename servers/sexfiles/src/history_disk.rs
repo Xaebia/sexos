@@ -1,10 +1,10 @@
 //! Existing BOOT block-buffer view and authenticated SexDrive completion path.
-use crate::{history_journal::{Journal,SectorIo,Store,STORAGE},backends::diskfs::DiskFs,vfs};
+use crate::{history_journal::{Journal,SectorIo,Store,STORAGE},backends::diskfs::{self,DiskFs},vfs};
 use sex_pdx::{history_recovery,spindle_history as w,SLOT_BUF_LEND};
 pub struct DiskIo;
 impl SectorIo for DiskIo{
- fn read(&mut self,lba:u64,out:&mut[u8;512])->Result<(),u32>{let va=vfs::diskfs_bridge_get_buf_va();if va==0||va==u64::MAX{return Err(STORAGE)}if DiskFs::diskfs_block_read(lba*512,512,SLOT_BUF_LEND)!=0{return Err(STORAGE)}for(i,b)in out.iter_mut().enumerate(){*b=unsafe{core::ptr::read_volatile((va as *const u8).add(i))};}Ok(())}
- fn write(&mut self,lba:u64,data:&[u8;512])->Result<(),u32>{let va=vfs::diskfs_bridge_get_buf_va();if va==0||va==u64::MAX{return Err(STORAGE)}for(i,&b)in data.iter().enumerate(){unsafe{core::ptr::write_volatile((va as *mut u8).add(i),b);}}if DiskFs::diskfs_block_write(lba*512,512,SLOT_BUF_LEND)!=0{return Err(STORAGE)}Ok(())}
+ fn read(&mut self,lba:u64,out:&mut[u8;512])->Result<(),u32>{let va=vfs::diskfs_bridge_get_buf_va();if va==0||va==u64::MAX{return Err(STORAGE)}if DiskFs::diskfs_block_read(lba*512,512,SLOT_BUF_LEND)!=0{return Err(STORAGE)}unsafe{diskfs::copy_from_block_buf(out,va);}Ok(())}
+ fn write(&mut self,lba:u64,data:&[u8;512])->Result<(),u32>{let va=vfs::diskfs_bridge_get_buf_va();if va==0||va==u64::MAX{return Err(STORAGE)}unsafe{diskfs::copy_to_block_buf(va,data);}if DiskFs::diskfs_block_write(lba*512,512,SLOT_BUF_LEND)!=0{return Err(STORAGE)}Ok(())}
  fn sync(&mut self)->Result<(),u32>{if DiskFs::diskfs_block_sync()!=0{return Err(STORAGE)}Ok(())}
 }
 pub struct Durable{journal:Journal<DiskIo>}

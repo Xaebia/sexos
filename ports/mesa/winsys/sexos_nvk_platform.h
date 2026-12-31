@@ -36,6 +36,12 @@ uint64_t sexos_nvk_platform_now_ms(void);
 bool sexos_nvk_window_open(const char *title, uint32_t *out_w, uint32_t *out_h);
 bool sexos_nvk_window_present_bgra(const uint32_t *bgra, uint32_t w, uint32_t h);
 void sexos_nvk_window_close(void);
+/* Shows the window's page at w x h without copying into it: Display draws the
+ * presented GPU image there (present reply SEXOS_NVK_WSI_PRESENT_COMPOSED). */
+bool sexos_nvk_window_show_only(uint32_t w, uint32_t h);
+/* One swapchain message to Display, waiting briefly for its answer. False when
+ * it was not delivered or no answer came: the caller keeps the copy path. */
+bool sexos_nvk_display_call(void *user, uint64_t opcode, const uint64_t words[3], uint64_t *out_reply);
 /* The same picture without the 16 ms pace: shows it at once if Display has taken the
  * last one. 1 shown, 0 Display is still busy (nothing copied), -1 the window closed. */
 int32_t sexos_nvk_window_show_bgra(const uint32_t *bgra, uint32_t w, uint32_t h);

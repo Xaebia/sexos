@@ -6,7 +6,7 @@ use sex_pdx::{pdx_listen_raw, pdx_reply, serial_println};
 /// Most frames moved between the NIC and the protocol engine in one service turn.
 const NET_BURST:u32=32;
 /// Frames the IP stack takes from the Wi-Fi link in one turn, and sends back.
-const WIFI_BURST:usize=32;
+const WIFI_BURST:usize=64;
 static mut TRANSPORT_RX:[u8;sex_net::FLOW_BYTES]=[0;sex_net::FLOW_BYTES];
 static mut TRANSPORT_TX:[u8;sex_net::FLOW_BYTES]=[0;sex_net::FLOW_BYTES];
 static mut CLIENT_RX:[u8;sex_net::FLOW_BYTES]=[0;sex_net::FLOW_BYTES];
@@ -29,14 +29,14 @@ mod certificate_time;
 mod trust_policy;
 mod source_denial;
 mod web;
+mod gate_state;
 mod wifi;
+mod vpn;
 mod hw_trace;
 mod irq_wait;
 extern crate sex_rt;
 mod source_binding;
 mod restricted;
-#[allow(dead_code)]
-mod x9_dma_fast;
 // One BOOT Net main task owns this fixed error-only backing. No large stack
 // temporary or provider state is created while denying unsupported requests.
 static mut SOURCE_DENIALS:source_denial::Outbox=source_denial::Outbox::new();
@@ -545,11 +545,25 @@ pub extern "C" fn _start() -> ! {
     };
     // Intel Wi-Fi (stages W2-W3): power up and initialise the firmware beside the wired NIC.
     let mut wifi=wifi::Wifi::open(sex_pdx::get_ticks());
+    if wifi.is_none() {
+        gate_state::publish_wifi_state(
+            sex_pdx::wifi_status::State {
+                phase: sex_pdx::wifi_status::NONE,
+                networks: 0,
+                scans: 0,
+                channels: 0,
+            }
+            .word(),
+        );
+    }
+    gate_state::export();
     let mut usb_look=0u64;
     let mut pending_packet:Option<sex_net::Frame>=None;
     let mut transport:Option<sex_net::Engine<'static>>=None;
     let mut wifi_transport=false;
+    let mut vpn_active=false;
     let mut wired_asleep=false;
+    let mut system_asleep=false;
     let mut transport_changes=0u64;
     let mut transfer_changes=0u64;
     let mut timed_waits=0u64;
@@ -559,6 +573,8 @@ pub extern "C" fn _start() -> ! {
     // `[net.engine]` every 10 s while frames move: queue depths and held frames, so a slow
     // or dropped connection shows whether the stack or the link was the bottleneck.
     let mut engine_report_at=0u64;let mut engine_last=(0u64,0u64);let mut link_tx_full=0u64;
+    // Next request returned in registers when a synchronous reply coalesced into `pdx_reply_recv` (103).
+    let mut next_req:Option<sex_pdx::PdxMessage>=None;
     loop {
         restriction.poll(&mut restricted::Kernel,|effect|match effect {
             sex_pdx::restricted_helper_provider::Effect::Scrub(subject)=>{
@@ -620,6 +636,9 @@ pub extern "C" fn _start() -> ! {
         }
         if let Some(owner)=dns.owner(){if network_owner(owner.pd)!=Some(owner){dns.retire(owner,&mut DnsWire(transport.as_mut()));}}
         maintain_seed_source(&mut seed,&source_bindings);
+        vpn::get().set_link(transport.is_some());
+        vpn::get().set_lease(transport.as_ref().and_then(|e|e.open_lease()));
+        vpn::get().tick();
         // Released DNS observations retain no active socket. Check their exact
         // live identities and nominal-tick expiry even on transport-offline turns.
         dns.maintain_records(sex_pdx::get_ticks(),|owner|network_owner(owner.pd)==Some(owner));
@@ -675,7 +694,7 @@ pub extern "C" fn _start() -> ! {
                 let _=sex_pdx::device::irq_mask(sex_pdx::SLOT_NIC,0);net_irq.reset();
                 sex_pdx::serial_record!("[sexnet.irq] armed=0 reason=link_gone polling=1");
             }
-        } else if !wired_asleep && net_irq.may_arm() {
+        } else if !wired_asleep && !system_asleep && net_irq.may_arm() {
             if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()&&l.phase()==ethernet::Phase::Running){
                 use sex_pdx::device::Mode;
                 match sex_pdx::device::at_slot(sex_pdx::SLOT_NIC).filter(|l|l.vectors>0&&l.mode!=Mode::None){
@@ -727,7 +746,11 @@ pub extern "C" fn _start() -> ! {
                 // One clock read for the turn: each read is a syscall, and an idle
                 // link's turn is mostly these. Nothing in the turn blocks.
                 let now=sex_pdx::get_ticks();
-                let rx_progressed=w.link_receive(now,|frame|engine.can_receive()&&engine.submit_frame(frame).is_ok());
+                let rx_progressed=w.link_receive(now,|frame|engine.can_receive()&&match vpn::get().ingress(frame){
+                    sex_wg::frame::Ingress::Pass=>engine.submit_frame(frame).is_ok(),
+                    sex_wg::frame::Ingress::Deliver(inner)=>{let _=engine.submit_frame(&inner);true},
+                    sex_wg::frame::Ingress::Consumed=>true,
+                });
                 if rx_progressed {
                     progressed=true;
                     if wifi_irq.received()==irq_wait::Verdict::Silent {
@@ -742,16 +765,72 @@ pub extern "C" fn _start() -> ! {
                 outbound.advance(now,&mut ClientWire(Some(&mut *engine),duplex));
                 dns.advance(now,&mut DnsWire(Some(&mut *engine)));
                 if engine.failure().is_some(){pending_packet=None;}
-                else if pending_packet.is_none(){pending_packet=engine.take_frame();}
                 if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;}
-                // Everything the stack has to send goes out this turn; a frame the
-                // TX ring had no room for waits for the next.
+                // Drain stack TX into the Wi-Fi ring using batched `Link::send_batch`
+                // (up to `TX_SLOTS` frames per doorbell, zero 1,520 B `Frame` copies).
                 while w.link_ready(){
-                    if pending_packet.is_none(){pending_packet=engine.take_frame();}
-                    if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;continue;}
-                    let Some(packet)=pending_packet.take() else{break};
-                    if w.link_send(&packet.bytes[..packet.length]){progressed=true;}else{pending_packet=Some(packet);link_tx_full+=1;break;}
+                    // The tunnel's own datagrams (handshakes, sealed packets) go first.
+                    if let Some(out)=vpn::get().take_out(){
+                        if w.link_send(&out){progressed=true;continue;}
+                        vpn::get().put_back(out);link_tx_full+=1;break;
+                    }
+                    if let Some(packet)=pending_packet.take(){
+                        if !packet_owned_live(&packet,&outbound,&dns,network_config.as_ref()){continue;}
+                        if !vpn::get().egress(&packet.bytes[..packet.length]){progressed=true;continue;}
+                        if w.link_send(&packet.bytes[..packet.length]){progressed=true;continue;}
+                        pending_packet=Some(packet);link_tx_full+=1;break;
+                    }
+                    if engine.failure().is_some(){break;}
+                    while let Some(frame)=engine.peek_tx_frame(0){
+                        if !packet_owned_live(frame,&outbound,&dns,network_config.as_ref()){
+                            engine.consume_tx_frames(1);
+                            continue;
+                        }
+                        break;
+                    }
+                    // When WireGuard is active, never look ahead past frame 0 with
+                    // state-mutating `vpn::get().egress()` so a partial TX batch can
+                    // never re-encrypt a frame on the next turn.
+                    if vpn_active{
+                        let Some(frame)=engine.peek_tx_frame(0) else{break};
+                        let slice=&frame.bytes[..frame.length];
+                        if !vpn::get().egress(slice){
+                            engine.consume_tx_frames(1);
+                            progressed=true;
+                            continue;
+                        }
+                        if w.link_send(slice){
+                            engine.consume_tx_frames(1);
+                            progressed=true;
+                            continue;
+                        }
+                        link_tx_full+=1;
+                        break;
+                    }
+                    const BATCH_MAX:usize=sex_wifi::context::TX_SLOTS;
+                    let room=w.link_tx_room().min(BATCH_MAX);
+                    if room==0{break;}
+                    let mut batch:[&[u8];BATCH_MAX]=[&[];BATCH_MAX];
+                    let mut count=0usize;
+                    while count<room{
+                        let Some(frame)=engine.peek_tx_frame(count) else{break};
+                        if !packet_owned_live(frame,&outbound,&dns,network_config.as_ref()){break;}
+                        batch[count]=&frame.bytes[..frame.length];
+                        count+=1;
+                    }
+                    if count>0{
+                        let sent=w.link_send_batch(&batch[..count]);
+                        if sent>0{
+                            engine.consume_tx_frames(sent);
+                            progressed=true;
+                        }
+                        if sent<count{
+                            link_tx_full+=1;
+                            break;
+                        }
+                    }else{break;}
                 }
+                if !w.link_ready()&&engine.has_frame(){link_tx_full+=1;}
                 wifi::note_turn(wifi::tsc().wrapping_sub(turn_began));
                 wifi_soon_timer=engine.poll_within_ms(now,irq_wait::QUIET_TICKS);
                 wifi_active=irq_wait::wifi_is_active(
@@ -793,7 +872,11 @@ pub extern "C" fn _start() -> ! {
                         }
                         if sequence<=64||sequence.is_power_of_two(){sex_pdx::serial_record!("[sexnet.ether.rx] sequence={} index={} length={} hash={:#x}",sequence,index,frame.length,ethernet::fingerprint(&frame.bytes[..frame.length]));}
                         if let Some(engine)=transport.as_mut(){
-                            engine.submit_frame(&frame.bytes[..frame.length]).expect("PROTOCOL_RX_CUSTODY");
+                            match vpn::get().ingress(&frame.bytes[..frame.length]){
+                                sex_wg::frame::Ingress::Pass=>engine.submit_frame(&frame.bytes[..frame.length]).expect("PROTOCOL_RX_CUSTODY"),
+                                sex_wg::frame::Ingress::Deliver(inner)=>{let _=engine.submit_frame(&inner);},
+                                sex_wg::frame::Ingress::Consumed=>{},
+                            }
                         }
                     },
                     Some(ethernet::Event::Transmitted{sequence,index,length,hash})=>{
@@ -834,7 +917,10 @@ pub extern "C" fn _start() -> ! {
                 if pending_packet.as_ref().is_some_and(|f|!packet_owned_live(f,&outbound,&dns,network_config.as_ref())){pending_packet=None;}
                 let transport_healthy=transport.as_ref().is_some_and(|engine|engine.failure().is_none());
                 if transport_healthy&&driver.phase()==ethernet::Phase::Running&&!driver.busy(){
-                    if let Some(packet)=pending_packet.take(){
+                    let tunnel_out=vpn::get().take_out();
+                    if let Some(out)=tunnel_out{
+                        let sent=driver.send(out.as_slice(),sex_pdx::get_ticks()).is_ok();if sent{progressed=true;}else{vpn::get().put_back(out);}
+                    } else if let Some(packet)=pending_packet.take().filter(|p|{let pass=vpn::get().egress(&p.bytes[..p.length]);if !pass{progressed=true;}pass}){
                         match driver.send(&packet.bytes[..packet.length],sex_pdx::get_ticks()){
                             Ok((sequence,index,length,hash))=>{progressed=true;
                                 let sampled=sequence<=64||sequence.is_power_of_two();
@@ -877,10 +963,10 @@ pub extern "C" fn _start() -> ! {
         let req = if pending {
             // One message per device turn; no startup polling loop can starve
             // cleanup or ordinary service calls. try_listen yields when empty.
-            match sex_pdx::pdx_try_listen_raw(0) {
-                // Yield after each message, as on master: the caller often waits on
-                // a reply or a peer that needs the core.
-                Some(req) => { if wifi_transport{wifi::note_message(req.caller_pd);} sex_pdx::sys_yield(); req },
+            match next_req.take().or_else(|| sex_pdx::pdx_try_listen_raw(0)) {
+                // Service fast-path `web::OP` immediately without an extra pre-reply yield;
+                // preserve fairness by yielding on non-fast-path messages.
+                Some(req) => { if wifi_transport{wifi::note_message(req.caller_pd);} if req.type_id!=sex_pdx::web::OP{sex_pdx::sys_yield();} req },
                 None => {
                     // A full burst with frames still waiting: straight back to the
                     // ring (try-listen already yielded once), no 2-tick stall.
@@ -920,6 +1006,8 @@ pub extern "C" fn _start() -> ! {
                     continue;
                 },
             }
+        } else if let Some(req) = next_req.take() {
+            req
         } else if device.is_none()&&usb_config.is_some() {
             // Waiting for a USB adapter to be plugged in (or to forget one pulled out):
             // look again every 100 ticks.
@@ -928,10 +1016,63 @@ pub extern "C" fn _start() -> ! {
                 None => { let _ = sex_pdx::sys_wait_self_ticks(100); continue; }
             }
         } else { unsafe { pdx_listen_raw(0) } };
-        if req.type_id==sex_pdx::power::OP_DEVICE_SLEEP&&req.caller_pd==0{sex_pdx::serial_record!("[sexnet.sleep] asleep={}",req.arg0);continue;}
+        if req.type_id==sex_pdx::power::OP_DEVICE_SLEEP&&req.caller_pd==0{
+            let asleep=req.arg0==1;
+            if asleep {
+                system_asleep=true;
+                if net_irq.armed {
+                    let _=sex_pdx::device::irq_mask(sex_pdx::SLOT_NIC,0);
+                    net_irq.reset();
+                }
+                if let Some(d)=ethernet.as_mut().filter(|l|l.has_irq()){ d.disarm_interrupts(); }
+                pending_packet=None;
+                let mut d3_ok=false;
+                if !wired_asleep && matches!(ethernet,Some(link::Link::Pci(_))) {
+                    d3_ok=sex_pdx::device::set_power(sex_pdx::SLOT_NIC,sex_pdx::device::D3HOT|sex_pdx::device::PME_WAKE).is_ok();
+                    if d3_ok { wired_asleep=true; }
+                }
+                let _=sex_pdx::device::sleep_ack(true,0);
+                sex_pdx::serial_record!("[sexnet.sleep] asleep=1 d3hot={}",d3_ok as u8);
+            } else {
+                system_asleep=false;
+                let mut d0_ok=false;
+                if !wifi_transport && wired_asleep {
+                    d0_ok=sex_pdx::device::set_power(sex_pdx::SLOT_NIC,sex_pdx::device::D0|sex_pdx::device::PME_WAKE).is_ok();
+                    if d0_ok { wired_asleep=false; }
+                }
+                net_irq.reset();
+                let _=sex_pdx::device::sleep_ack(false,0);
+                sex_pdx::serial_record!("[sexnet.sleep] asleep=0 d0={}",d0_ok as u8);
+            }
+            continue;
+        }
         if restriction.message(sex_pdx::restricted_helper_provider::Message{caller:sex_pdx::restricted_helper::Subject{pd:req.caller_pd,task:req.caller_task},opcode:req.type_id,words:[req.arg0,req.arg1,req.arg2]},&restricted::JOURNAL,&mut restricted::Kernel){restricted::publish(&restriction);continue;}
+        // Coalesce `pdx_reply` + blocking `pdx_listen_raw(0)` into one `pdx_reply_recv`
+        // (syscall 103, 4 -> 2 ring crossings) only when the next turn would block
+        // unconditionally — never while device/timer/USB/Wi-Fi polling or replies wait.
+        macro_rules! can_reply_recv {
+            () => {
+                !pending
+                    && !(device.is_none() && usb_config.is_some())
+                    && !wifi.as_ref().is_some_and(|w| w.pending() || w.link_up())
+            };
+        }
+        macro_rules! reply_fast {
+            ($caller:expr, $word:expr) => {{
+                let caller = $caller;
+                let word = $word;
+                if can_reply_recv!() {
+                    match sex_pdx::ipc_recv::pdx_reply_recv(caller, word) {
+                        Ok(m) => next_req = m,
+                        Err(()) => { let _ = pdx_reply(caller, word); }
+                    }
+                } else {
+                    let _ = pdx_reply(caller, word);
+                }
+            }};
+        }
         if restricted::denied(req.caller_pd){
-            if req.type_id==sex_pdx::web::OP{let _=pdx_reply(req.caller_pd,sex_pdx::web::reply((req.arg0&0xff_ffff) as u32,sex_pdx::web::DENIED,0));}
+            if req.type_id==sex_pdx::web::OP{reply_fast!(req.caller_pd,sex_pdx::web::reply((req.arg0&0xff_ffff) as u32,sex_pdx::web::DENIED,0));}
             continue;
         }
         if let Some((n,acked))=app_custody.reborn(&mut sex_pdx::app_lifecycle::KernelAuthority,req.type_id,req.caller_pd as u64,[req.arg0,req.arg1,req.arg2]){
@@ -964,9 +1105,18 @@ pub extern "C" fn _start() -> ! {
         // Leeloo keychain grants come from Files alone, on its own route; none is answered.
         if req.type_id==sex_pdx::config::schema::keychain::NET_OP{if req.caller_pd as u32==sex_pdx::config::schema::keychain::FILES_PD{web.keychain_grant(req.arg0,req.arg1,req.arg2);}continue}
         if app_custody.is_retired(req.caller_pd) {continue}
+        if req.type_id==sex_pdx::vpn::OP&&req.arg0>=sex_pdx::vpn::BASE{
+            // WireGuard (Spindle's `vpn`): one word, answered at once.
+            let reply=vpn::get().request(req.caller_pd as u32,req.arg0,req.arg1,req.arg2,network_config.as_ref());
+            if matches!(req.arg0,sex_pdx::vpn::UP|sex_pdx::vpn::DOWN)&&reply!=sex_pdx::vpn::REFUSED&&reply!=sex_pdx::vpn::MISSING{
+                vpn_active=sex_pdx::vpn::State::of(reply).phase!=sex_pdx::vpn::DOWN_PHASE;
+            }
+            reply_fast!(req.caller_pd,reply);
+            continue;
+        }
         if req.type_id==sex_pdx::wifi_status::OP{
             // The desktop's view of Wi-Fi (Spindle's `wifi`): one word, answered at once.
-            pdx_reply(req.caller_pd,wifi::request(wifi.as_mut(),req.caller_pd as u32,req.arg0,req.arg1,req.arg2,sex_pdx::get_ticks()));
+            reply_fast!(req.caller_pd,wifi::request(wifi.as_mut(),req.caller_pd as u32,req.arg0,req.arg1,req.arg2,sex_pdx::get_ticks()));
             continue;
         }
         if req.type_id==sex_pdx::network_time::OP{
@@ -978,7 +1128,7 @@ pub extern "C" fn _start() -> ! {
                 nt::STATUS=>web.time.status(sex_pdx::get_ticks()),
                 _=>nt::DENIED,
             };
-            pdx_reply(req.caller_pd,reply);
+            reply_fast!(req.caller_pd,reply);
             continue;
         }
         if req.type_id==sex_pdx::web::OP{
@@ -986,7 +1136,15 @@ pub extern "C" fn _start() -> ! {
                 Some(owner)=>web.handle(owner,req.arg0,req.arg1,transport.as_mut(),sex_pdx::get_ticks()),
                 None=>sex_pdx::web::reply((req.arg0&0xFF_FFFF)as u32,sex_pdx::web::DENIED,0),
             };
-            if pdx_reply(req.caller_pd,word)!=0{
+            let delivered=if can_reply_recv!(){
+                match sex_pdx::ipc_recv::pdx_reply_recv(req.caller_pd,word){
+                    Ok(m)=>{next_req=m;true},
+                    Err(())=>false,
+                }
+            }else{
+                pdx_reply(req.caller_pd,word)==0
+            };
+            if !delivered{
                 let idx=web_replies.iter().position(|s|s.is_some_and(|(pd,_)|pd==req.caller_pd))
                     .or_else(||web_replies.iter().position(|s|s.is_none()));
                 if let Some(i)=idx{web_replies[i]=Some((req.caller_pd,word));}
@@ -1101,7 +1259,7 @@ pub extern "C" fn _start() -> ! {
             }else{
                 // Invalid traffic cannot reserve/mutate a job. This rejection
                 // carries no effect receipt; a full reply queue remains bounded.
-                pdx_reply(req.caller_pd,sex_pdx::network_job::error((req.arg0&0xFFFFFF)as u32,sex_pdx::network_job::DENIED));
+                reply_fast!(req.caller_pd,sex_pdx::network_job::error((req.arg0&0xFFFFFF)as u32,sex_pdx::network_job::DENIED));
             }
             continue;
         }
@@ -1109,11 +1267,11 @@ pub extern "C" fn _start() -> ! {
             let request=sex_pdx::network_dns::Request::decode([req.arg0,req.arg1,req.arg2]);
             if let (Some(owner),Ok(request))=(network_request_owner(req.caller_pd,req.caller_task),request){
                 if !dns.handle(owner,request,sex_pdx::get_ticks(),outbound.owner().is_some(),&mut DnsWire(transport.as_mut())){sex_pdx::serial_record!("[net.dns.request.backpressure] owner={} seq={} effects=0 pending_receipt=retained",owner.pd,request.seq);}
-            }else{pdx_reply(req.caller_pd,sex_pdx::network_dns::error((req.arg0&0xFFFFFF)as u32,sex_pdx::network_dns::DENIED));}
+            }else{reply_fast!(req.caller_pd,sex_pdx::network_dns::error((req.arg0&0xFFFFFF)as u32,sex_pdx::network_dns::DENIED));}
             continue;
         }
         let result = handle_call(req.type_id, req.arg0, req.arg1);
-        pdx_reply(req.caller_pd, result);
+        reply_fast!(req.caller_pd, result);
     }
 }
 

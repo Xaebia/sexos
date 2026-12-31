@@ -63,8 +63,11 @@ pub fn classify<D: BlockDev + ?Sized>(dev: &mut D) -> Result<Layout, Error> {
 
 fn gpt<D: BlockDev + ?Sized>(dev: &mut D, s1: &[u8; SECTOR]) -> Result<Layout, Error> {
     let total = dev.sectors();
+    if total < 6 {
+        return Ok(Layout::Foreign(Foreign::Damaged));
+    }
     if let Ok(h) = Header::parse(s1) {
-        if h.my_lba == 1 && h.last_usable < total {
+        if h.check_geometry(total, 1).is_ok() {
             if let Some(found) = scan(dev, &h)? { return Ok(found); }
         }
     }
@@ -72,7 +75,7 @@ fn gpt<D: BlockDev + ?Sized>(dev: &mut D, s1: &[u8; SECTOR]) -> Result<Layout, E
     let mut last = [0u8; SECTOR];
     dev.read(total - 1, &mut last)?;
     if let Ok(h) = Header::parse(&last) {
-        if h.my_lba == total - 1 && h.last_usable < total {
+        if h.check_geometry(total, total - 1).is_ok() {
             if let Some(found) = scan(dev, &h)? { return Ok(found); }
         }
     }
@@ -80,18 +83,26 @@ fn gpt<D: BlockDev + ?Sized>(dev: &mut D, s1: &[u8; SECTOR]) -> Result<Layout, E
 }
 
 /// The layout one header and its entry array describe, or None when the array fails its checksum.
+/// Runs strictly without heap allocation.
 fn scan<D: BlockDev + ?Sized>(dev: &mut D, header: &Header) -> Result<Option<Layout>, Error> {
     let size = header.entry_size as usize;
-    if SECTOR % size != 0 && size % SECTOR != 0 { return Ok(Some(Layout::Foreign(Foreign::Damaged))); }
+    if size == 0 || (SECTOR % size != 0 && size % SECTOR != 0) {
+        return Ok(Some(Layout::Foreign(Foreign::Damaged)));
+    }
+    let Some(total) = (header.entry_count as usize).checked_mul(size) else {
+        return Ok(Some(Layout::Foreign(Foreign::Damaged)));
+    };
+    if header.entries_lba.checked_add(header.entry_sectors()).is_none_or(|end| end > dev.sectors()) {
+        return Ok(None);
+    }
     let mut crc = Crc32::new();
-    let total = header.entry_count as usize * size;
-    let mut found: Option<(u64, u64)> = None;
+    let mut found: Option<(usize, u64, u64)> = None;
     let mut many = false;
+    let mut damaged = false;
     let mut sector = [0u8; SECTOR];
     let mut done = 0usize;
     let mut lba = header.entries_lba;
     while done < total {
-        if lba >= dev.sectors() { return Ok(None); }
         dev.read(lba, &mut sector)?;
         let take = (total - done).min(SECTOR);
         crc.update(&sector[..take]);
@@ -100,12 +111,18 @@ fn scan<D: BlockDev + ?Sized>(dev: &mut D, header: &Header) -> Result<Option<Lay
         let mut off = 0;
         while off < take {
             if (done + off) % size == 0 {
+                let idx = (done + off) / size;
                 let e = &sector[off..off + 48.min(take - off)];
-                if e.len() == 48 && e[..16] == TYPE_SEXOS_DATA.0 {
+                if e.len() == 48 && e[..16] != [0u8; 16] {
                     let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
                     let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
-                    if found.is_some() { many = true; }
-                    found = Some((first, last));
+                    if first < header.first_usable || first > last || last > header.last_usable {
+                        damaged = true;
+                    }
+                    if e[..16] == TYPE_SEXOS_DATA.0 {
+                        if found.is_some() { many = true; }
+                        found = Some((idx, first, last));
+                    }
                 }
             }
             off += size.min(SECTOR);
@@ -114,13 +131,42 @@ fn scan<D: BlockDev + ?Sized>(dev: &mut D, header: &Header) -> Result<Option<Lay
         lba += 1;
     }
     if crc.finish() != header.entries_crc { return Ok(None); }
-    Ok(Some(match found {
-        _ if many => Layout::Foreign(Foreign::Damaged),
-        Some((first, last)) if first >= header.first_usable && first <= last && last <= header.last_usable =>
-            Layout::Sexos { first, sectors: last - first + 1 },
-        Some(_) => Layout::Foreign(Foreign::Damaged),
-        None => Layout::Foreign(Foreign::Gpt),
-    }))
+    if many || damaged {
+        return Ok(Some(Layout::Foreign(Foreign::Damaged)));
+    }
+    if let Some((sexos_idx, s_first, s_last)) = found {
+        // Zero-heap second pass: verify no other used partition overlaps the SexOS store.
+        let mut done = 0usize;
+        let mut lba = header.entries_lba;
+        while done < total {
+            dev.read(lba, &mut sector)?;
+            let take = (total - done).min(SECTOR);
+            let mut off = 0;
+            while off < take {
+                if (done + off) % size == 0 {
+                    let idx = (done + off) / size;
+                    if idx != sexos_idx {
+                        let e = &sector[off..off + 48.min(take - off)];
+                        if e.len() == 48 && e[..16] != [0u8; 16] {
+                            let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
+                            let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
+                            if first <= s_last && s_first <= last {
+                                return Ok(Some(Layout::Foreign(Foreign::Damaged)));
+                            }
+                        }
+                    }
+                }
+                off += size.min(SECTOR);
+            }
+            done += take;
+            lba += 1;
+        }
+        let Some(sectors) = s_last.checked_sub(s_first).and_then(|d| d.checked_add(1)) else {
+            return Ok(Some(Layout::Foreign(Foreign::Damaged)));
+        };
+        return Ok(Some(Layout::Sexos { first: s_first, sectors }));
+    }
+    Ok(Some(Layout::Foreign(Foreign::Gpt)))
 }
 
 #[cfg(test)]
@@ -156,5 +202,53 @@ mod tests {
         let mut e = MemDev(vec![0u8; 1 << 20]);
         e.0[1024 + 56] = 0x53; e.0[1024 + 57] = 0xEF;
         assert_eq!(classify(&mut e).unwrap(), Layout::Foreign(Foreign::Filesystem));
+    }
+
+    #[test]
+    fn rejects_overlapping_and_oob_gpt_without_panic() {
+        // Tiny devices with protective MBR / GPT signature never panic.
+        for secs in [2usize, 3, 5] {
+            let mut tiny = MemDev(vec![0u8; secs * SECTOR]);
+            tiny.0[510] = 0x55;
+            tiny.0[511] = 0xAA;
+            tiny.0[446 + 4] = 0xEE;
+            tiny.0[SECTOR..SECTOR + 8].copy_from_slice(crate::gpt::SIGNATURE);
+            assert_eq!(classify(&mut tiny).unwrap(), Layout::Foreign(Foreign::Damaged));
+        }
+
+        // Valid-CRC GPT where SexOS store overlaps another OS partition must be Damaged, not Sexos.
+        let mut d = MemDev(vec![0u8; 16 << 20]);
+        let mut g = Gpt::new_empty(d.sectors(), Guid::random([1; 16])).unwrap();
+        g.add(TYPE_ESP, Guid::random([2; 16]), 2048, 4096, "EFI").unwrap();
+        g.add(TYPE_SEXOS_DATA, Guid::random([3; 16]), 8192, 4096, "SexOS").unwrap();
+        g.write(&mut d).unwrap();
+        assert_eq!(classify(&mut d).unwrap(), Layout::Sexos { first: 8192, sectors: 4096 });
+
+        // Force an overlap between entry 0 (2048..6143) and entry 1 (SexOS -> 4096..12287),
+        // recomputing CRCs so only structural validation catches it.
+        let mut raw_ent = g.entries[1].raw.clone();
+        raw_ent[32..40].copy_from_slice(&4096u64.to_le_bytes());
+        raw_ent[40..48].copy_from_slice(&12287u64.to_le_bytes());
+        let entry_off = 2 * SECTOR + 128;
+        d.0[entry_off..entry_off + 128].copy_from_slice(&raw_ent);
+        let used = g.header.entry_count as usize * g.header.entry_size as usize;
+        let new_crc = crate::crc32::crc32(&d.0[2 * SECTOR..2 * SECTOR + used]);
+        let mut hdr = g.header;
+        hdr.entries_crc = new_crc;
+        d.0[SECTOR..2 * SECTOR].copy_from_slice(&hdr.encode());
+        // Corrupt backup too so primary is the only valid-CRC copy.
+        let n = d.0.len();
+        d.0[n - SECTOR] ^= 0xFF;
+        assert_eq!(classify(&mut d).unwrap(), Layout::Foreign(Foreign::Damaged));
+
+        // Header claiming first_usable = 0 (overlapping MBR) or last_usable = total - 1 (backup hdr) -> Damaged.
+        let mut bad_hdr = hdr;
+        bad_hdr.first_usable = 0;
+        d.0[SECTOR..2 * SECTOR].copy_from_slice(&bad_hdr.encode());
+        assert_eq!(classify(&mut d).unwrap(), Layout::Foreign(Foreign::Damaged));
+        let mut bad_hdr2 = hdr;
+        bad_hdr2.last_usable = d.sectors() - 1;
+        d.0[SECTOR..2 * SECTOR].copy_from_slice(&bad_hdr2.encode());
+        assert_eq!(classify(&mut d).unwrap(), Layout::Foreign(Foreign::Damaged));
     }
 }

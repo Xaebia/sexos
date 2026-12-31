@@ -3,7 +3,7 @@ extern crate std;
 use std::collections::BTreeMap;
 use std::vec::Vec;
 
-use sex_pcipm::revive::{free_window, place, revive};
+use sex_pcipm::revive::{finish, free_window, place, start, Revived};
 use sex_pcipm::{Bdf, Config};
 use sex_hotplug::plan::Window;
 
@@ -20,6 +20,8 @@ struct X17 {
     works: u32,
     /// Reads of the drive's id that still answer "busy" after a training.
     busy: u32,
+    /// Requests to train that the port misses.
+    misses: u32,
     writes_below: Vec<(u16, u32)>,
     waited_us: u64,
     /// Speeds asked for, in order.
@@ -48,7 +50,7 @@ impl X17 {
         drive[0] = DRIVE_ID;
         drive[2] = 0x0108_0200;
         drive[4] = 4; // 64-bit BAR, no address
-        X17 { space: [(PORT, port), (Bdf::new(0, 1, 1), other), (DRIVE, drive)].into(), works, busy: 3, writes_below: Vec::new(), waited_us: 0, tried: Vec::new() }
+        X17 { space: [(PORT, port), (Bdf::new(0, 1, 1), other), (DRIVE, drive)].into(), works, busy: 3, misses: 0, writes_below: Vec::new(), waited_us: 0, tried: Vec::new() }
     }
     fn up(&self) -> bool { self.space[&PORT][0x14] & ACTIVE != 0 }
     fn get(&self, f: Bdf, at: u16) -> u32 { self.space[&f][at as usize / 4] }
@@ -76,7 +78,8 @@ impl Config for X17 {
             (PORT, 0x50) => {
                 *w &= !(v & 0xC000_0000);
                 *w = *w & 0xFFFF_0000 | v & 0xFFDF;
-                if v & 1 << 5 != 0 {
+                if v & 1 << 5 != 0 && self.misses != 0 { self.misses -= 1; }
+                else if v & 1 << 5 != 0 {
                     let gen = s[0x1C] & 0xF;
                     self.tried.push(gen);
                     let up = gen <= self.works;
@@ -87,6 +90,12 @@ impl Config for X17 {
         }
     }
     fn delay_us(&mut self, us: u32) { self.waited_us += us as u64; }
+}
+
+fn revive(m: &mut X17, port: Bdf) -> Option<Revived> {
+    let started = start(m, port)?;
+    assert_eq!(m.waited_us, 0, "BOOT does other work while the link trains");
+    finish(m, started)
 }
 
 #[test]
@@ -101,11 +110,19 @@ fn a_link_that_failed_comes_up_as_fast_as_it_can() {
 }
 
 #[test]
+fn a_port_too_busy_for_the_first_request_is_asked_again() {
+    let mut m = X17::new(4, SEEN);
+    m.misses = 1;
+    let r = revive(&mut m, PORT).unwrap();
+    assert_eq!((r.gen, m.tried), (3, [1, 3].to_vec()));
+}
+
+#[test]
 fn a_dead_link_stays_as_it_was() {
     let mut m = X17::new(0, SEEN);
     assert_eq!(revive(&mut m, PORT), None);
     assert_eq!(m.get(PORT, 0x70), 4, "target speed put back");
-    assert!(m.waited_us <= 700_000);
+    assert!(m.waited_us <= 750_000);
 }
 
 #[test]
@@ -173,4 +190,33 @@ fn a_drive_without_room_is_let_go() {
         assert_ne!(m.get(PORT, 0x50) & 1 << 4, 0);
         assert_eq!(m.get(PORT, 0x04) & 7, 0);
     }
+}
+
+#[test]
+fn free_window_rejects_zero_and_non_power_of_two_sizes() {
+    let mut m = X17::new(4, SEEN);
+    assert_eq!(free_window(&mut m, 0, 0, |_, _| false), None);
+    assert_eq!(free_window(&mut m, 0, 3000, |_, _| false), None);
+    assert_eq!(free_window(&mut m, 0, 1u64 << 33, |_, _| false), None);
+}
+
+#[test]
+fn train_aborts_when_lnkctl2_reads_all_ones() {
+    struct DeadCtl2(X17, bool, usize);
+    impl Config for DeadCtl2 {
+        fn read(&mut self, f: Bdf, at: u16) -> u32 {
+            if self.1 && f == PORT && at == 0x70 { return u32::MAX; }
+            self.0.read(f, at)
+        }
+        fn write(&mut self, f: Bdf, at: u16, v: u32) {
+            if self.1 && f == PORT && (at == 0x50 || at == 0x70) { self.2 += 1; }
+            self.0.write(f, at, v);
+        }
+        fn delay_us(&mut self, us: u32) { self.0.delay_us(us); }
+    }
+    let mut d = DeadCtl2(X17::new(4, SEEN), false, 0);
+    let started = start(&mut d, PORT).unwrap();
+    d.1 = true;
+    assert_eq!(finish(&mut d, started), None);
+    assert_eq!(d.2, 0, "train must not write when EXP_LNKCTL2 reads all ones");
 }

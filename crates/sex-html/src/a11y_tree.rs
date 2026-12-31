@@ -5,7 +5,7 @@
 use crate::aria_roles::{parse_aria_props, resolve_role_in_dom, AriaLive, AriaProps, AriaRole};
 use crate::dom::{Dom, Kind, NodeId};
 use crate::style::{Display, Style};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -32,9 +32,56 @@ pub struct A11yNode {
 }
 
 /// The Accessibility Tree built from a [`Dom`] and optional computed [`Style`]s.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct A11yTree {
     pub nodes: Vec<A11yNode>,
+}
+
+enum LabelNodes {
+    One(NodeId),
+    Many(Vec<NodeId>),
+}
+
+struct A11yBuildCtx<'a> {
+    label_for: BTreeMap<&'a str, LabelNodes>,
+    visited: Vec<NodeId>,
+}
+
+fn scan_document_labels_and_title(dom: &Dom) -> (Option<NodeId>, BTreeMap<&str, LabelNodes>) {
+    let mut first_title: Option<NodeId> = None;
+    let mut label_for: BTreeMap<&str, LabelNodes> = BTreeMap::new();
+    let mut stack = Vec::with_capacity(64);
+    stack.push(Dom::ROOT);
+    while let Some(id) = stack.pop() {
+        if let Kind::Element { tag, attrs } = &dom.nodes[id].kind {
+            if first_title.is_none() && tag == "title" {
+                first_title = Some(id);
+            }
+            if tag.eq_ignore_ascii_case("label") {
+                if let Some((_, for_val)) = attrs.iter().find(|(n, _)| n == "for") {
+                    if !for_val.is_empty() {
+                        match label_for.get_mut(for_val.as_str()) {
+                            None => {
+                                label_for.insert(for_val.as_str(), LabelNodes::One(id));
+                            }
+                            Some(LabelNodes::One(first)) => {
+                                let v = alloc::vec![*first, id];
+                                label_for.insert(for_val.as_str(), LabelNodes::Many(v));
+                            }
+                            Some(LabelNodes::Many(v)) => {
+                                v.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let kids = &dom.nodes[id].children;
+        if !kids.is_empty() {
+            stack.extend(kids.iter().rev().copied());
+        }
+    }
+    (first_title, label_for)
 }
 
 impl A11yTree {
@@ -46,8 +93,17 @@ impl A11yTree {
     /// Prunes `aria-hidden="true"`, HTML `hidden`, `display:none`, `visibility:hidden`,
     /// and non-rendered metadata subtrees while preserving semantic hierarchy.
     pub fn build_from_nodes(dom: &Dom, styles: Option<&[Option<Style>]>) -> Self {
-        let mut tree = Self { nodes: Vec::new() };
-        let root_name = document_title(dom);
+        let (first_title, label_for) = scan_document_labels_and_title(dom);
+        let mut ctx = A11yBuildCtx {
+            label_for,
+            visited: Vec::new(),
+        };
+        let mut tree = Self {
+            nodes: Vec::with_capacity(dom.nodes.len() / 2 + 1),
+        };
+        let root_name = first_title
+            .map(|tid| normalize_ws(&dom.text_content(tid)))
+            .unwrap_or_default();
         let root_id = tree.push_node(A11yNode {
             id: 0,
             dom_id: Dom::ROOT,
@@ -62,7 +118,7 @@ impl A11yTree {
         });
 
         for &child in &dom.nodes[Dom::ROOT].children {
-            tree.visit_dom_node(dom, styles, child, root_id);
+            tree.visit_dom_node(dom, styles, &mut ctx, child, root_id);
         }
 
         tree
@@ -91,6 +147,7 @@ impl A11yTree {
         &mut self,
         dom: &Dom,
         styles: Option<&[Option<Style>]>,
+        ctx: &mut A11yBuildCtx<'_>,
         dom_id: NodeId,
         parent_a11y: A11yNodeId,
     ) {
@@ -100,7 +157,7 @@ impl A11yTree {
         match &dom.nodes[dom_id].kind {
             Kind::Document => {
                 for &child in &dom.nodes[dom_id].children {
-                    self.visit_dom_node(dom, styles, child, parent_a11y);
+                    self.visit_dom_node(dom, styles, ctx, child, parent_a11y);
                 }
             }
             Kind::Text(raw) => {
@@ -133,13 +190,26 @@ impl A11yTree {
                 // Presentational / none roles are unwrapped: omit node, promote children.
                 if role.is_presentational() {
                     for &child in &dom.nodes[dom_id].children {
-                        self.visit_dom_node(dom, styles, child, parent_a11y);
+                        self.visit_dom_node(dom, styles, ctx, child, parent_a11y);
                     }
                     return;
                 }
 
-                let name = compute_accessible_name(dom, dom_id);
-                let description = compute_accessible_description(dom, dom_id);
+                ctx.visited.clear();
+                let name = compute_name_inner(
+                    dom,
+                    dom_id,
+                    false,
+                    Some(role),
+                    Some(&ctx.label_for),
+                    &mut ctx.visited,
+                );
+                let description = compute_description_with_ctx(
+                    dom,
+                    dom_id,
+                    Some(&ctx.label_for),
+                    &mut ctx.visited,
+                );
 
                 // Unwrap bare structural wrappers (html/body/div/span) that carry no
                 // semantic role, name, live region, ARIA state, or keyboard focusability.
@@ -152,7 +222,7 @@ impl A11yTree {
 
                 if is_transparent_wrapper {
                     for &child in &dom.nodes[dom_id].children {
-                        self.visit_dom_node(dom, styles, child, parent_a11y);
+                        self.visit_dom_node(dom, styles, ctx, child, parent_a11y);
                     }
                     return;
                 }
@@ -171,7 +241,7 @@ impl A11yTree {
                 });
 
                 for &child in &dom.nodes[dom_id].children {
-                    self.visit_dom_node(dom, styles, child, a11y_id);
+                    self.visit_dom_node(dom, styles, ctx, child, a11y_id);
                 }
             }
         }
@@ -615,12 +685,22 @@ fn live_region_text(tree: &A11yTree, id: A11yNodeId) -> String {
 /// 4. `title` attribute (and `placeholder` fallback for text inputs)
 /// 5. Descendant text content (for roles that support name-from-content)
 pub fn compute_accessible_name(dom: &Dom, id: NodeId) -> String {
-    let mut visited = BTreeSet::new();
-    compute_name_inner(dom, id, false, &mut visited)
+    let mut visited = Vec::new();
+    compute_name_inner(dom, id, false, None, None, &mut visited)
 }
 
 /// Computes the accessible description for `id` in `dom` via `aria-describedby`.
 pub fn compute_accessible_description(dom: &Dom, id: NodeId) -> String {
+    let mut visited = Vec::new();
+    compute_description_with_ctx(dom, id, None, &mut visited)
+}
+
+fn compute_description_with_ctx(
+    dom: &Dom,
+    id: NodeId,
+    label_for: Option<&BTreeMap<&str, LabelNodes>>,
+    visited: &mut Vec<NodeId>,
+) -> String {
     // Same contract as `compute_accessible_name`: an id outside the DOM has no description.
     if id >= dom.nodes.len() {
         return String::new();
@@ -628,22 +708,29 @@ pub fn compute_accessible_description(dom: &Dom, id: NodeId) -> String {
     let Some(raw) = dom.attr(id, "aria-describedby") else {
         return String::new();
     };
-    let mut visited = BTreeSet::new();
-    visited.insert(id);
-    resolve_idrefs_name(dom, raw, &mut visited)
+    visited.clear();
+    visited.push(id);
+    let out = resolve_idrefs_name(dom, raw, label_for, visited);
+    visited.pop();
+    out
 }
 
 fn compute_name_inner(
     dom: &Dom,
     id: NodeId,
     from_reference: bool,
-    visited: &mut BTreeSet<NodeId>,
+    known_role: Option<AriaRole>,
+    label_for: Option<&BTreeMap<&str, LabelNodes>>,
+    visited: &mut Vec<NodeId>,
 ) -> String {
-    if id >= dom.nodes.len() || !visited.insert(id) {
+    if id >= dom.nodes.len() {
+        return String::new();
+    }
+    if from_reference && visited.contains(&id) {
         return String::new();
     }
 
-    let result = match &dom.nodes[id].kind {
+    match &dom.nodes[id].kind {
         Kind::Document => document_title(dom),
         Kind::Text(t) => normalize_ws(t),
         Kind::Element { tag, attrs } => {
@@ -651,9 +738,10 @@ fn compute_name_inner(
             //    per AccName 1.2 §4.3.1 step 2B).
             if !from_reference {
                 if let Some(ids) = find_attr(attrs, "aria-labelledby") {
-                    let labelled = resolve_idrefs_name(dom, ids, visited);
+                    visited.push(id);
+                    let labelled = resolve_idrefs_name(dom, ids, label_for, visited);
+                    visited.pop();
                     if !labelled.is_empty() {
-                        visited.remove(&id);
                         return labelled;
                     }
                 }
@@ -663,16 +751,14 @@ fn compute_name_inner(
             if let Some(label) = find_attr(attrs, "aria-label") {
                 let norm = normalize_ws(label);
                 if !norm.is_empty() {
-                    visited.remove(&id);
                     return norm;
                 }
             }
 
             // 3. Native host-language labeling (label[for], wrapping <label>, alt, legend,
             //    figcaption, caption, input[type=submit|reset|button] value).
-            let native = compute_native_label(dom, id, tag, attrs, visited);
+            let native = compute_native_label(dom, id, tag, attrs, label_for);
             if !native.is_empty() {
-                visited.remove(&id);
                 return native;
             }
 
@@ -680,7 +766,6 @@ fn compute_name_inner(
             if let Some(title) = find_attr(attrs, "title") {
                 let norm = normalize_ws(title);
                 if !norm.is_empty() {
-                    visited.remove(&id);
                     return norm;
                 }
             }
@@ -690,7 +775,6 @@ fn compute_name_inner(
                 if let Some(ph) = find_attr(attrs, "placeholder") {
                     let norm = normalize_ws(ph);
                     if !norm.is_empty() {
-                        visited.remove(&id);
                         return norm;
                     }
                 }
@@ -698,28 +782,39 @@ fn compute_name_inner(
 
             // 5. Text content fallback (for roles supporting name-from-content, or
             //    when referenced via aria-labelledby / aria-describedby).
-            let role = resolve_role_in_dom(dom, id);
-            if from_reference || role.supports_name_from_content() {
-                collect_name_from_contents(dom, id, visited)
+            if from_reference {
+                return collect_name_from_contents(dom, id);
+            }
+            let role = known_role.unwrap_or_else(|| resolve_role_in_dom(dom, id));
+            if role.supports_name_from_content() {
+                collect_name_from_contents(dom, id)
             } else {
                 String::new()
             }
         }
-    };
-
-    visited.remove(&id);
-    result
+    }
 }
 
-fn resolve_idrefs_name(dom: &Dom, raw: &str, visited: &mut BTreeSet<NodeId>) -> String {
+fn resolve_idrefs_name(
+    dom: &Dom,
+    raw: &str,
+    label_for: Option<&BTreeMap<&str, LabelNodes>>,
+    visited: &mut Vec<NodeId>,
+) -> String {
     let mut parts = Vec::new();
     for ref_id in raw.split_ascii_whitespace() {
         if let Some(target) = dom.by_id(Dom::ROOT, ref_id) {
-            let text = compute_name_inner(dom, target, true, visited);
+            let text = compute_name_inner(dom, target, true, None, label_for, visited);
             if !text.is_empty() {
                 parts.push(text);
             }
         }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
     }
     normalize_ws(&parts.join(" "))
 }
@@ -729,14 +824,14 @@ fn compute_native_label(
     id: NodeId,
     tag: &str,
     attrs: &[(String, String)],
-    visited: &mut BTreeSet<NodeId>,
+    label_for: Option<&BTreeMap<&str, LabelNodes>>,
 ) -> String {
-    let lower = tag.to_ascii_lowercase();
+    let is_input = tag.eq_ignore_ascii_case("input");
 
     // <img alt>, <area alt>, <input type="image" alt>
-    if lower == "img"
-        || lower == "area"
-        || (lower == "input"
+    if tag.eq_ignore_ascii_case("img")
+        || tag.eq_ignore_ascii_case("area")
+        || (is_input
             && find_attr(attrs, "type")
                 .map_or(false, |t| t.eq_ignore_ascii_case("image")))
     {
@@ -749,22 +844,55 @@ fn compute_native_label(
     }
 
     // Labelable form controls: <label for="id"> or wrapping <label>.
-    if is_labelable_control(&lower, attrs) {
+    if is_labelable_control(tag, attrs) {
         if let Some(el_id) = find_attr(attrs, "id") {
             if !el_id.is_empty() {
-                let mut label_parts = Vec::new();
-                for node_id in dom.descendants(Dom::ROOT) {
-                    if dom.tag(node_id).map_or(false, |t| t.eq_ignore_ascii_case("label"))
-                        && dom.attr(node_id, "for") == Some(el_id)
-                    {
-                        let text = collect_label_text(dom, node_id, id, visited);
-                        if !text.is_empty() {
-                            label_parts.push(text);
+                if let Some(map) = label_for {
+                    if let Some(labels) = map.get(el_id) {
+                        match labels {
+                            LabelNodes::One(label_id) => {
+                                let text = collect_label_text(dom, *label_id, id);
+                                if !text.is_empty() {
+                                    return text;
+                                }
+                            }
+                            LabelNodes::Many(label_ids) => {
+                                let mut label_parts = Vec::with_capacity(label_ids.len());
+                                for &label_id in label_ids {
+                                    let text = collect_label_text(dom, label_id, id);
+                                    if !text.is_empty() {
+                                        label_parts.push(text);
+                                    }
+                                }
+                                if !label_parts.is_empty() {
+                                    return normalize_ws(&label_parts.join(" "));
+                                }
+                            }
                         }
                     }
-                }
-                if !label_parts.is_empty() {
-                    return normalize_ws(&label_parts.join(" "));
+                } else {
+                    let mut label_parts = Vec::new();
+                    let mut stack = Vec::with_capacity(64);
+                    stack.push(Dom::ROOT);
+                    while let Some(node_id) = stack.pop() {
+                        if let Kind::Element { tag: ntag, attrs: nattrs } = &dom.nodes[node_id].kind {
+                            if ntag.eq_ignore_ascii_case("label")
+                                && nattrs.iter().find(|(n, _)| n == "for").map(|(_, v)| v.as_str()) == Some(el_id)
+                            {
+                                let text = collect_label_text(dom, node_id, id);
+                                if !text.is_empty() {
+                                    label_parts.push(text);
+                                }
+                            }
+                        }
+                        let kids = &dom.nodes[node_id].children;
+                        if !kids.is_empty() {
+                            stack.extend(kids.iter().rev().copied());
+                        }
+                    }
+                    if !label_parts.is_empty() {
+                        return normalize_ws(&label_parts.join(" "));
+                    }
                 }
             }
         }
@@ -773,7 +901,7 @@ fn compute_native_label(
         let mut cur = dom.nodes[id].parent;
         while let Some(p) = cur {
             if dom.tag(p).map_or(false, |t| t.eq_ignore_ascii_case("label")) {
-                let text = collect_label_text(dom, p, id, visited);
+                let text = collect_label_text(dom, p, id);
                 if !text.is_empty() {
                     return text;
                 }
@@ -784,31 +912,31 @@ fn compute_native_label(
     }
 
     // <input type="button|submit|reset" value="...">
-    if lower == "input" {
-        let ty = find_attr(attrs, "type")
-            .map(|t| t.trim().to_ascii_lowercase())
-            .unwrap_or_default();
-        if matches!(ty.as_str(), "button" | "submit" | "reset") {
+    if is_input {
+        let ty = find_attr(attrs, "type").map(str::trim).unwrap_or("");
+        let is_submit = ty.eq_ignore_ascii_case("submit");
+        let is_reset = ty.eq_ignore_ascii_case("reset");
+        if is_submit || is_reset || ty.eq_ignore_ascii_case("button") {
             if let Some(val) = find_attr(attrs, "value") {
                 let norm = normalize_ws(val);
                 if !norm.is_empty() {
                     return norm;
                 }
             }
-            if ty == "submit" {
+            if is_submit {
                 return String::from("Submit");
             }
-            if ty == "reset" {
+            if is_reset {
                 return String::from("Reset");
             }
         }
     }
 
     // <fieldset> -> first <legend> child
-    if lower == "fieldset" {
+    if tag.eq_ignore_ascii_case("fieldset") {
         for c in dom.element_children(id) {
             if dom.tag(c).map_or(false, |t| t.eq_ignore_ascii_case("legend")) {
-                let text = collect_name_from_contents(dom, c, visited);
+                let text = collect_name_from_contents(dom, c);
                 if !text.is_empty() {
                     return text;
                 }
@@ -818,10 +946,10 @@ fn compute_native_label(
     }
 
     // <figure> -> <figcaption> child
-    if lower == "figure" {
+    if tag.eq_ignore_ascii_case("figure") {
         for c in dom.element_children(id) {
             if dom.tag(c).map_or(false, |t| t.eq_ignore_ascii_case("figcaption")) {
-                let text = collect_name_from_contents(dom, c, visited);
+                let text = collect_name_from_contents(dom, c);
                 if !text.is_empty() {
                     return text;
                 }
@@ -830,10 +958,10 @@ fn compute_native_label(
     }
 
     // <table> -> <caption> child
-    if lower == "table" {
+    if tag.eq_ignore_ascii_case("table") {
         for c in dom.element_children(id) {
             if dom.tag(c).map_or(false, |t| t.eq_ignore_ascii_case("caption")) {
-                let text = collect_name_from_contents(dom, c, visited);
+                let text = collect_name_from_contents(dom, c);
                 if !text.is_empty() {
                     return text;
                 }
@@ -848,14 +976,19 @@ fn collect_label_text(
     dom: &Dom,
     label_id: NodeId,
     control_id: NodeId,
-    visited: &mut BTreeSet<NodeId>,
 ) -> String {
     let mut parts = Vec::new();
     for &child in &dom.nodes[label_id].children {
         if child == control_id {
             continue;
         }
-        collect_content_part(dom, child, Some(control_id), visited, &mut parts);
+        collect_content_part(dom, child, Some(control_id), &mut parts);
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
     }
     normalize_ws(&parts.join(" "))
 }
@@ -863,11 +996,16 @@ fn collect_label_text(
 fn collect_name_from_contents(
     dom: &Dom,
     id: NodeId,
-    visited: &mut BTreeSet<NodeId>,
 ) -> String {
     let mut parts = Vec::new();
     for &child in &dom.nodes[id].children {
-        collect_content_part(dom, child, None, visited, &mut parts);
+        collect_content_part(dom, child, None, &mut parts);
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    if parts.len() == 1 {
+        return parts.pop().unwrap();
     }
     normalize_ws(&parts.join(" "))
 }
@@ -876,7 +1014,6 @@ fn collect_content_part(
     dom: &Dom,
     id: NodeId,
     skip_id: Option<NodeId>,
-    visited: &mut BTreeSet<NodeId>,
     out: &mut Vec<String>,
 ) {
     if Some(id) == skip_id || id >= dom.nodes.len() {
@@ -911,7 +1048,7 @@ fn collect_content_part(
                 return;
             }
             for &child in &dom.nodes[id].children {
-                collect_content_part(dom, child, skip_id, visited, out);
+                collect_content_part(dom, child, skip_id, out);
             }
         }
         Kind::Document => {}
@@ -922,6 +1059,20 @@ fn collect_content_part(
 // Helpers: pruning, focusability, formatting
 // ---------------------------------------------------------------------------
 
+#[inline]
+fn is_metadata_tag(tag: &str) -> bool {
+    match tag.len() {
+        4 => tag.eq_ignore_ascii_case("head")
+            || tag.eq_ignore_ascii_case("meta")
+            || tag.eq_ignore_ascii_case("link")
+            || tag.eq_ignore_ascii_case("base"),
+        5 => tag.eq_ignore_ascii_case("style") || tag.eq_ignore_ascii_case("title"),
+        6 => tag.eq_ignore_ascii_case("script"),
+        8 => tag.eq_ignore_ascii_case("template") || tag.eq_ignore_ascii_case("noscript"),
+        _ => false,
+    }
+}
+
 fn is_pruned_subtree(
     _dom: &Dom,
     styles: Option<&[Option<Style>]>,
@@ -930,10 +1081,7 @@ fn is_pruned_subtree(
     attrs: &[(String, String)],
 ) -> bool {
     // Metadata / non-rendered tags
-    if matches!(
-        tag.to_ascii_lowercase().as_str(),
-        "head" | "meta" | "link" | "style" | "script" | "title" | "base" | "template" | "noscript"
-    ) {
+    if is_metadata_tag(tag) {
         return true;
     }
 
@@ -995,11 +1143,21 @@ fn inline_style_hides(style_attr: &str) -> bool {
     display_none || visibility_hidden
 }
 
-fn is_labelable_control(lower_tag: &str, attrs: &[(String, String)]) -> bool {
-    match lower_tag {
-        "button" | "select" | "textarea" | "meter" | "output" | "progress" => true,
-        "input" => !find_attr(attrs, "type")
-            .map_or(false, |t| t.trim().eq_ignore_ascii_case("hidden")),
+#[inline]
+fn is_labelable_control(tag: &str, attrs: &[(String, String)]) -> bool {
+    match tag.len() {
+        5 => {
+            tag.eq_ignore_ascii_case("meter")
+                || (tag.eq_ignore_ascii_case("input")
+                    && !find_attr(attrs, "type")
+                        .map_or(false, |t| t.trim().eq_ignore_ascii_case("hidden")))
+        }
+        6 => {
+            tag.eq_ignore_ascii_case("button")
+                || tag.eq_ignore_ascii_case("select")
+                || tag.eq_ignore_ascii_case("output")
+        }
+        8 => tag.eq_ignore_ascii_case("textarea") || tag.eq_ignore_ascii_case("progress"),
         _ => false,
     }
 }
@@ -1009,11 +1167,19 @@ fn parse_tabindex(attrs: &[(String, String)]) -> Option<i32> {
 }
 
 fn is_natively_focusable(tag: &str, attrs: &[(String, String)]) -> bool {
-    match tag.to_ascii_lowercase().as_str() {
-        "a" | "area" => find_attr(attrs, "href").is_some(),
-        "button" | "select" | "textarea" | "summary" | "iframe" => true,
-        "input" => !find_attr(attrs, "type")
+    match tag.len() {
+        1 if tag.eq_ignore_ascii_case("a") => find_attr(attrs, "href").is_some(),
+        4 if tag.eq_ignore_ascii_case("area") => find_attr(attrs, "href").is_some(),
+        5 if tag.eq_ignore_ascii_case("input") => !find_attr(attrs, "type")
             .map_or(false, |t| t.trim().eq_ignore_ascii_case("hidden")),
+        6 if tag.eq_ignore_ascii_case("button")
+            || tag.eq_ignore_ascii_case("select")
+            || tag.eq_ignore_ascii_case("iframe") =>
+        {
+            true
+        }
+        7 if tag.eq_ignore_ascii_case("summary") => true,
+        8 if tag.eq_ignore_ascii_case("textarea") => true,
         _ => find_attr(attrs, "contenteditable")
             .map_or(false, |v| !v.trim().eq_ignore_ascii_case("false")),
     }
@@ -1063,11 +1229,35 @@ fn find_attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
 }
 
 fn normalize_ws(s: &str) -> String {
-    let mut out = String::new();
+    let trimmed = s.trim_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    let mut needs_collapse = false;
+    let mut prev_space = false;
+    for &b in bytes {
+        if b == b' ' {
+            if prev_space {
+                needs_collapse = true;
+                break;
+            }
+            prev_space = true;
+        } else if b.is_ascii_whitespace() {
+            needs_collapse = true;
+            break;
+        } else {
+            prev_space = false;
+        }
+    }
+    if !needs_collapse {
+        return String::from(trimmed);
+    }
+    let mut out = String::with_capacity(trimmed.len());
     let mut prev_ws = false;
-    for ch in s.chars() {
+    for ch in trimmed.chars() {
         if ch.is_ascii_whitespace() {
-            if !out.is_empty() && !prev_ws {
+            if !prev_ws {
                 out.push(' ');
                 prev_ws = true;
             }
@@ -1075,9 +1265,6 @@ fn normalize_ws(s: &str) -> String {
             out.push(ch);
             prev_ws = false;
         }
-    }
-    if out.ends_with(' ') {
-        out.pop();
     }
     out
 }
