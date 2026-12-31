@@ -32,7 +32,14 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BUDGETS = REPO_ROOT / "docs" / "perf" / "x17" / "baseline_budgets.json"
 
-PERF_MARKER_RE = re.compile(r"\b(?:score boot|sweep sched|sweep ipc)\b")
+_SWEEP_LINE_PREFIX = r"^\s*(?:\[spindle\.sweep\.line\]\s*)?"
+
+PERF_BOOT_OUTPUT_RE = re.compile(
+    r"(?:(?:^|\s)kernel_to_desktop_ms=\d+|\bscore boot\b[^\n]*?\b(?:firmware_ms|kernel_to_desktop_ms)=\d+)"
+)
+PERF_SWEEP_OUTPUT_RE = re.compile(
+    r"(?:\b(?:null_sys|pdx102)\s+p50=\s*\d+|\[spindle\.sweep\.(?:sched|ipc)\])"
+)
 
 FORBID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("score boot unknown", re.compile(r"score boot unknown\b")),
@@ -50,9 +57,12 @@ SCORE_BOOT_RE = re.compile(
 SCORE_MEM_RE = re.compile(r"score mem\b[^\n]*?\bfree_mib=(?P<free_mib>\d+(?:\.\d+)?)")
 SCORE_IDLE_RE = re.compile(r"score idle\b[^\n]*?\bpct_x10=(?P<pct_x10>\d+)")
 SCORE_LAUNCH_JOT_RE = re.compile(r"score launch\s+name=jot\s+us=(?P<us>\d+)")
-SWEEP_DISK_RE = re.compile(r"^\s*whole\s+\d+\s+KiB\s+in\s+\d+ms\s*->\s*(?P<kib_s>\d+)\s+KiB/s", re.M)
+SWEEP_DISK_RE = re.compile(
+    rf"{_SWEEP_LINE_PREFIX}whole\s+\d+\s+KiB\s+in\s+\d+ms\s*->\s*(?P<kib_s>\d+)\s+KiB/s",
+    re.M,
+)
 ZEBRA_READ_RE = re.compile(r"\[zebra\]\s+read\s+\S+:\s+(?P<mib>\d+)\s+MiB\s+in\s+(?P<sec>[\d.]+)\s+s")
-SWEEP_SAVE_RE = re.compile(r"^\s*save\s+(?P<us>\d+)\s*/\s*\d+", re.M)
+SWEEP_SAVE_RE = re.compile(rf"{_SWEEP_LINE_PREFIX}save\s+(?P<us>\d+)\s*/\s*\d+", re.M)
 
 SWEEP_P50_LABELS: tuple[tuple[str, str], ...] = (
     ("null_syscall_ns", "null_sys"),
@@ -66,8 +76,11 @@ class GateInputError(ValueError):
 
 
 def has_perf_markers(text: str) -> bool:
-    """Return True when text contains x17 perf command markers (score boot / sweep sched / sweep ipc)."""
-    return PERF_MARKER_RE.search(text) is not None
+    """Return True only when text contains both boot score output and sweep benchmark output."""
+    return (
+        PERF_BOOT_OUTPUT_RE.search(text) is not None
+        and PERF_SWEEP_OUTPUT_RE.search(text) is not None
+    )
 
 
 def _is_valid_number(value: Any) -> bool:
@@ -208,7 +221,7 @@ def _parse_sweep_p50_ns(text: str, label: str, tsc_mhz: int | None) -> tuple[flo
       3. Compact format:      `pdx102 p50=2075` (matches mw5-n14-speed-race.toml) -> 2075.0 ns
     """
     pattern = re.compile(
-        rf"^\s*{re.escape(label)}\s+p50=\s*(?P<p50>\d+(?:\.\d+)?)"
+        rf"{_SWEEP_LINE_PREFIX}{re.escape(label)}\s+p50=\s*(?P<p50>\d+(?:\.\d+)?)"
         rf"(?:\s*(?P<unit>ns)|\s*\(\s*(?P<paren_ns>\d+(?:\.\d+)?)\s*ns\s*\))?",
         re.M,
     )

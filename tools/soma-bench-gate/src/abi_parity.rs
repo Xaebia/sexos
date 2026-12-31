@@ -87,6 +87,16 @@ const EXPECTED_ADVISORY_ALIGN: &[(&str, u32)] = &[("AdvisoryPolicySlot", 64)];
 
 const MAX_EXPR_DEPTH: usize = 64;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SomaAbiReexport {
+    #[default]
+    None,
+    /// Single-item or named-group re-export such as `pub use sex_soma_abi::Foo;`.
+    Partial,
+    /// Crate-root glob re-export `pub use sex_soma_abi::*;` (or `::sex_soma_abi::*;`).
+    Glob,
+}
+
 #[derive(Clone, Debug)]
 pub struct ParsedAbi {
     pub label: String,
@@ -108,7 +118,7 @@ pub struct ParsedAbi {
     pub has_burst_enum: bool,
     pub has_dvfs_enum: bool,
     pub has_telepathy_struct: bool,
-    pub reexports_soma_abi: bool,
+    pub reexport_kind: SomaAbiReexport,
 }
 
 #[derive(Clone, Debug)]
@@ -614,21 +624,36 @@ pub fn check_abi_parity_with_options(
             || !m_parsed.verify_flags.is_empty()
             || !m_parsed.struct_sizes.is_empty();
         if !matched_any {
-            if m_parsed.reexports_soma_abi {
-                if let Some(last) = checked_sources.last_mut() {
-                    *last = format!("{label} (re-exported from sex_soma_abi)");
+            match m_parsed.reexport_kind {
+                SomaAbiReexport::Glob => {
+                    if let Some(last) = checked_sources.last_mut() {
+                        *last = format!("{label} (re-exported from sex_soma_abi)");
+                    }
                 }
-            } else {
-                mismatches.push(format!(
-                    "[{label}] no recognized ABI constants (JepaDomain, VERIFY_*, BurstClass, DvfsPhase, TelepathyPacket, SurpriseEvent, AdvisoryPolicySlot) found"
-                ));
+                SomaAbiReexport::Partial => {
+                    mismatches.push(format!(
+                        "[{label}] only partial sex_soma_abi re-export found and no recognized ABI constants (JepaDomain, VERIFY_*, BurstClass, DvfsPhase, TelepathyPacket, SurpriseEvent, AdvisoryPolicySlot)"
+                    ));
+                }
+                SomaAbiReexport::None => {
+                    mismatches.push(format!(
+                        "[{label}] no recognized ABI constants (JepaDomain, VERIFY_*, BurstClass, DvfsPhase, TelepathyPacket, SurpriseEvent, AdvisoryPolicySlot) found"
+                    ));
+                }
             }
-        } else if m_parsed.reexports_soma_abi
-            && !has_duplicate_defs
-            && mismatches.len() == mismatch_start
-        {
-            if let Some(last) = checked_sources.last_mut() {
-                *last = format!("{label} (re-exported from sex_soma_abi)");
+        } else if !has_duplicate_defs && mismatches.len() == mismatch_start {
+            match m_parsed.reexport_kind {
+                SomaAbiReexport::Glob => {
+                    if let Some(last) = checked_sources.last_mut() {
+                        *last = format!("{label} (re-exported from sex_soma_abi)");
+                    }
+                }
+                SomaAbiReexport::Partial => {
+                    if let Some(last) = checked_sources.last_mut() {
+                        *last = format!("{label} (partial re-export from sex_soma_abi)");
+                    }
+                }
+                SomaAbiReexport::None => {}
             }
         }
     }
@@ -825,7 +850,7 @@ pub fn parse_rust_abi(label: &str, src: &str) -> ParsedAbi {
     }
 
     let has_telepathy_struct = has_rust_struct_decl(&cleaned, "TelepathyPacket");
-    let reexports_soma_abi = has_soma_abi_reexport(&cleaned);
+    let reexport_kind = classify_soma_abi_reexport(&cleaned);
 
     let has_full_abi_items = !domains.is_empty()
         || !verify_flags.is_empty()
@@ -856,12 +881,29 @@ pub fn parse_rust_abi(label: &str, src: &str) -> ParsedAbi {
         has_burst_enum,
         has_dvfs_enum,
         has_telepathy_struct,
-        reexports_soma_abi,
+        reexport_kind,
     }
 }
 
-/// Skip a Rust raw or double-quoted string literal starting at `bytes[i]`, returning the next
-/// byte index if a string literal started here.
+fn utf8_char_len_at_start(bytes: &[u8]) -> Option<usize> {
+    let first = *bytes.first()?;
+    let width = match first {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return None,
+    };
+    let slice = bytes.get(..width)?;
+    core::str::from_utf8(slice).ok().map(|_| width)
+}
+
+/// Skip a Rust raw string, double-quoted string, or char literal starting at `bytes[i]`,
+/// returning the next byte index if a literal started here.
+///
+/// Skipping char literals ensures `'"'`, `'\"'`, and `b'"'` cannot open a fake string literal
+/// that swallows subsequent `pub use`, `struct`, or `const` declarations, without swallowing
+/// Rust lifetimes such as `'a` or `'static`.
 fn skip_rust_string_literal(bytes: &[u8], i: usize) -> Option<usize> {
     if let Some((plen, hashes)) = match_rust_raw_string_prefix(bytes, i) {
         let mut k = i + plen;
@@ -890,20 +932,52 @@ fn skip_rust_string_literal(bytes: &[u8], i: usize) -> Option<usize> {
         }
         return Some(bytes.len());
     }
+    if bytes[i] == b'\'' && i + 1 < bytes.len() {
+        // Escaped char literal such as `'\''`, `'\\'`, `'\"'`, `'\n'`.
+        if bytes[i + 1] == b'\\' && i + 3 < bytes.len() && bytes[i + 3] == b'\'' {
+            return Some(i + 4);
+        }
+        // Single Unicode scalar char literal such as `'"'`, `'a'`, `'é'`.
+        if bytes[i + 1] != b'\'' && i + 2 < bytes.len() {
+            if let Some(ch_len) = utf8_char_len_at_start(&bytes[i + 1..]) {
+                let close = i + 1 + ch_len;
+                if close < bytes.len() && bytes[close] == b'\'' {
+                    return Some(close + 1);
+                }
+            }
+        }
+    }
     None
 }
 
-/// Return true when comment-stripped Rust source contains a direct re-export
-/// `pub use sex_soma_abi::...` (or `pub use ::sex_soma_abi::...`) outside string literals.
-fn has_soma_abi_reexport(cleaned: &str) -> bool {
+/// Classify direct crate-root re-exports of `sex_soma_abi` in comment-stripped Rust source
+/// outside string literals, char literals, and nested `{}` blocks.
+///
+/// Distinguishes crate-root glob re-exports (`pub use sex_soma_abi::*;`) from single-item
+/// or named-group re-exports (`pub use sex_soma_abi::Foo;`, `pub use sex_soma_abi::{A, B};`).
+/// Scans the full file so a `Partial` re-export earlier does not mask a later `Glob`, while
+/// ignoring nested `mod inner { pub use ...; }` or function-local `pub use` items.
+fn classify_soma_abi_reexport(cleaned: &str) -> SomaAbiReexport {
     let bytes = cleaned.as_bytes();
+    let mut found = SomaAbiReexport::None;
+    let mut brace_depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         if let Some(next) = skip_rust_string_literal(bytes, i) {
             i = next;
             continue;
         }
-        if cleaned[i..].starts_with("pub") {
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0 && cleaned[i..].starts_with("pub") {
             let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let mut j = i + 3;
             if left_ok && j < bytes.len() && bytes[j].is_ascii_whitespace() {
@@ -928,7 +1002,22 @@ fn has_soma_abi_reexport(cleaned: &str) -> bool {
                                 j += 1;
                             }
                             if cleaned[j..].starts_with("::") {
-                                return true;
+                                j += 2;
+                                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                                    j += 1;
+                                }
+                                if bytes.get(j) == Some(&b'*') {
+                                    let mut k = j + 1;
+                                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                        k += 1;
+                                    }
+                                    if bytes.get(k) == Some(&b';') {
+                                        return SomaAbiReexport::Glob;
+                                    }
+                                }
+                                found = SomaAbiReexport::Partial;
+                                i = j;
+                                continue;
                             }
                         }
                     }
@@ -941,7 +1030,7 @@ fn has_soma_abi_reexport(cleaned: &str) -> bool {
             break;
         }
     }
-    false
+    found
 }
 
 /// Return true when comment-stripped Rust source declares `struct <name>` outside string literals.
@@ -1464,7 +1553,7 @@ pub fn parse_c_header(label: &str, src: &str) -> ParsedAbi {
         has_burst_enum: false,
         has_dvfs_enum: false,
         has_telepathy_struct: false,
-        reexports_soma_abi: false,
+        reexport_kind: SomaAbiReexport::None,
     }
 }
 

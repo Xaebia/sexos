@@ -639,10 +639,9 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             return Err(());
         }
         self.unbound.note(va, va + bytes);
-        let pins = &self.pins;
         let result = unsafe {
             self.vas
-                .unmap_range(self.bar0, self.clock, va, bytes / PAGE, |p| pins.is_sparse(p))
+                .unmap_range_pinned(self.bar0, self.clock, va, bytes / PAGE, self.pins)
         };
         log!(
             "{} phase=unbind va={:#x} bytes={:#x} result={:?}",
@@ -663,10 +662,9 @@ impl Gpu for ServiceGpu<'_, '_, '_, '_> {
             log!("{} phase=sparse_refused va={:#x} bytes={:#x} on={}", LABEL, va, bytes, on as u8);
             return Err(());
         }
-        let pins = &self.pins;
         let result = unsafe {
             self.vas
-                .apply_sparse(self.bar0, self.clock, va, bytes / PAGE, on, |p| pins.is_mapped(p))
+                .apply_sparse_pinned(self.bar0, self.clock, va, bytes / PAGE, on, self.pins)
         };
         log!(
             "{} phase=sparse va={:#x} bytes={:#x} on={} result={:?}",
@@ -2295,15 +2293,14 @@ impl<'a> Service<'a> {
         }
         if all_drained {
             while let Some((start, end)) = self.pins.pop_caller_sparse(caller) {
-                let pins = &self.pins;
                 let result = unsafe {
-                    self.vas.apply_sparse(
+                    self.vas.apply_sparse_pinned(
                         bar0,
                         clock,
                         start,
                         (end - start) / PAGE,
                         false,
-                        |p| pins.is_mapped(p),
+                        &self.pins,
                     )
                 };
                 log!(
@@ -2315,14 +2312,13 @@ impl<'a> Service<'a> {
                 }
             }
             while let Some((start, end)) = self.pins.pop_caller_mapping(caller) {
-                let pins = &self.pins;
                 let result = unsafe {
-                    self.vas.unmap_range(
+                    self.vas.unmap_range_pinned(
                         bar0,
                         clock,
                         start,
                         (end - start) / PAGE,
-                        |p| pins.is_sparse(p),
+                        &self.pins,
                     )
                 };
                 log!(
@@ -2780,9 +2776,8 @@ impl Service<'_> {
         -> Result<(), &'static str> {
         let Some(pin) = self.lent_frame(object) else { return Ok(()) };
         let bytes = pin.pages * PAGE;
-        let pins = &self.pins;
         // SAFETY: the serve loop owns PRAMIN; the invalidate ends before the loan does.
-        unsafe { self.vas.unmap_range(bar0, clock, pin.address, pin.pages, |page| pins.is_sparse(page)) }?;
+        unsafe { self.vas.unmap_range_pinned(bar0, clock, pin.address, pin.pages, &self.pins) }?;
         self.pins.record_unbind_for(INTERNAL, pin.address, bytes).map_err(|()| "table")?;
         self.pins.remove_if_unbound(object).map(|_| ()).map_err(|_| "bound")
     }

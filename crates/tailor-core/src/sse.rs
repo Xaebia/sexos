@@ -4,7 +4,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::json::JsonValue;
+use crate::json::{find_byte, JsonValue};
 
 /// Provider-agnostic streaming events emitted by Tailor's AI adapters.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -735,11 +735,6 @@ fn parse_chunk_hex(hex: &str) -> Result<usize, SseError> {
             .ok_or(SseError::MalformedChunkSize)?;
     }
     Ok(val)
-}
-
-#[inline]
-fn find_byte(buf: &[u8], needle: u8) -> Option<usize> {
-    buf.iter().position(|&b| b == needle)
 }
 
 fn find_header_end(buf: &[u8], start: usize) -> Option<(usize, usize)> {

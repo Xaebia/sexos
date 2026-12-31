@@ -201,6 +201,27 @@ def run_step(t, step, out, log_at, sink=None):
     return True, ''
 
 
+def _reject_json_constant(token):
+    raise ValueError(f'non-finite JSON constant not allowed: {token}')
+
+
+def _no_duplicate_json_keys(pairs):
+    obj = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f'duplicate JSON key: {key!r}')
+        obj[key] = val
+    return obj
+
+
+def _strict_json_loads(text):
+    return json.loads(
+        text,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_no_duplicate_json_keys,
+    )
+
+
 def run_budget_gate(budget_gate, transcript):
     """Run scripts/perf/enforce_x17_budgets.py against captured check output (fail-closed)."""
     if not isinstance(budget_gate, str) or not budget_gate.strip():
@@ -225,7 +246,7 @@ def run_budget_gate(budget_gate, transcript):
         except (OSError, subprocess.TimeoutExpired) as exc:
             return False, f'budget gate exec error: {exc}'
     try:
-        payload = json.loads(proc.stdout)
+        payload = _strict_json_loads(proc.stdout)
     except (ValueError, json.JSONDecodeError) as exc:
         detail = (proc.stderr or proc.stdout).strip()[-200:] or str(exc)
         return False, f'budget gate invalid JSON (exit {proc.returncode}): {detail}'
@@ -244,7 +265,7 @@ def run_budget_gate(budget_gate, transcript):
         and isinstance(failures, list) and not failures
         and isinstance(forbid_hits, list) and not forbid_hits
         and isinstance(checked_count, int) and not isinstance(checked_count, bool) and checked_count > 0
-        and isinstance(passed_count, int) and not isinstance(passed_count, bool)
+        and isinstance(passed_count, int) and not isinstance(passed_count, bool) and passed_count == checked_count
         and isinstance(failed_count, int) and not isinstance(failed_count, bool) and failed_count == 0
         and isinstance(missing_count, int) and not isinstance(missing_count, bool) and missing_count == 0
     ):

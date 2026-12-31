@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Gate 2 `WB-M3b` falsification tests & `--release` micro-bench for
-//! `soma::retro_ring::RetroactiveLoopRing`.
-//!
-//! Note: the 2 `SomaDaemon::consolidate_with_loop_closure` tests are deferred until
-//! `sleep_consolidation` and `proof_certificate` land on `origin/master`.
+//! `soma::retro_ring::RetroactiveLoopRing` and `SomaDaemon::consolidate_with_loop_closure`.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +9,11 @@ use std::mem::size_of;
 use std::time::Instant;
 
 use soma::retro_ring::{RetroactiveLoopRing, RETRO_DIM, RETRO_RING_CAP};
+use soma::sleep_consolidation::LoopClosureObservation;
+use soma::{
+    BaseModelSlot, ClusterNode, CompartmentPolicy, HostProfile, NightlyThermalPolicy,
+    ProofCertificate, SleepEpisode, SomaDaemon, SomaDaemonConfig, D_A, D_Z,
+};
 
 struct SplitMix64(u64);
 
@@ -444,4 +446,290 @@ fn g11_rejects_duplicate_and_non_monotonic_epochs_atomically() {
     ring.clear();
     assert!(ring.is_empty());
     assert!(ring.push(0, [0.5; RETRO_DIM], 0.5, 0).is_ok());
+}
+
+fn boot_test_daemon() -> SomaDaemon {
+    let cfg = SomaDaemonConfig {
+        local_node: ClusterNode::AmdTufA14,
+        session_id: 7,
+        cluster_secret: vec![0x5A; 32],
+        cap_id: 0x0003_0001,
+        compartment_policy: CompartmentPolicy::default(),
+        nightly_policy: NightlyThermalPolicy::default(),
+    };
+    let base = BaseModelSlot::seal_ro(
+        "qwen2.5-coder-32b-q4k",
+        "Q4_K",
+        32,
+        0x2000_0000,
+        1,
+        HostProfile::AmdTufA14Unified32G,
+        vec![0x11; 4096],
+    )
+    .expect("seal base model");
+    SomaDaemon::boot(cfg, base, 1_765_432_000_000).expect("boot daemon")
+}
+
+#[test]
+fn g33_consolidate_rejects_unverified_closure_and_rolls_back_ring_atomically_on_mid_batch_error() {
+    let mut daemon = boot_test_daemon();
+    let jepa_before = daemon.jepa().encode_bytes();
+
+    // Pre-populate ring with an existing anchor so we verify non-empty ring rollback is bit-exact.
+    let mut ring = RetroactiveLoopRing::new();
+    ring.push(0, [0.5; D_Z], 0.25, 0x1234).unwrap();
+    ring.push(1, [0.75; D_Z], 0.25, 0).unwrap();
+    let ring_before = ring.clone();
+
+    let make_ep = |i: usize, verified: bool, z_next_val: f32| SleepEpisode {
+        cue: format!("g33_cue_{i}"),
+        winning_action: format!("g33_act_{i}"),
+        rejected_trap: None,
+        z_t: [0.1 * i as f32; D_Z],
+        a_t: [0.05; D_A],
+        z_next: [z_next_val; D_Z],
+        verified,
+    };
+
+    // 1. Mixed batch: closure targeting verified==false episode MUST return Err (never silent skip)
+    //    and leave both ring and daemon bit-for-bit untouched.
+    let mixed = vec![
+        make_ep(0, true, 0.2),
+        make_ep(1, false, 99.0),
+        make_ep(2, true, 0.4),
+    ];
+    let unverified_closure = [LoopClosureObservation {
+        at_episode: 1,
+        anchor_epoch: 0,
+        observed_z: [0.5; D_Z],
+        obs_variance: 0.05,
+    }];
+    assert!(daemon
+        .consolidate_with_loop_closure(1, &mixed, 0.05, 1.0, &mut ring, &unverified_closure)
+        .is_err());
+    assert_ring_bit_exact(&ring, &ring_before);
+    assert_eq!(daemon.jepa().encode_bytes(), jepa_before);
+
+    // 2. Out-of-bounds at_episode MUST return Err and leave ring untouched.
+    let oob_closure = [LoopClosureObservation {
+        at_episode: mixed.len(),
+        anchor_epoch: 0,
+        observed_z: [0.5; D_Z],
+        obs_variance: 0.05,
+    }];
+    assert!(daemon
+        .consolidate_with_loop_closure(1, &mixed, 0.05, 1.0, &mut ring, &oob_closure)
+        .is_err());
+    assert_ring_bit_exact(&ring, &ring_before);
+    assert_eq!(daemon.jepa().encode_bytes(), jepa_before);
+
+    // 3. Mid-batch failure (closure #1 succeeds, closure #2 fails on non-existent future anchor):
+    //    staged_ring must NOT leak any pushed episodes or closure #1 into caller's ring.
+    let verified_batch = vec![
+        make_ep(0, true, 0.2),
+        make_ep(1, true, 0.3),
+        make_ep(2, true, 0.4),
+        make_ep(3, true, 0.5),
+    ];
+    let mid_batch_fail_anchor = [
+        LoopClosureObservation {
+            at_episode: 1,
+            anchor_epoch: 0,
+            observed_z: [0.5; D_Z],
+            obs_variance: 0.05,
+        },
+        LoopClosureObservation {
+            at_episode: 3,
+            anchor_epoch: 9999, // future/missing anchor -> fails mid-batch
+            observed_z: [0.5; D_Z],
+            obs_variance: 0.05,
+        },
+    ];
+    assert!(daemon
+        .consolidate_with_loop_closure(
+            2,
+            &verified_batch,
+            0.05,
+            1.0,
+            &mut ring,
+            &mid_batch_fail_anchor,
+        )
+        .is_err());
+    assert_ring_bit_exact(&ring, &ring_before);
+    assert_eq!(daemon.jepa().encode_bytes(), jepa_before);
+
+    // 4. Mid-batch overflow failure (closure #1 succeeds, closure #2 overflows an extreme 3e38 entry):
+    //    caller's ring and daemon must remain bit-for-bit identical.
+    let mut extreme_z = [0.0_f32; D_Z];
+    extreme_z[0] = 3.0e38;
+    let mut huge_obs = [0.0_f32; D_Z];
+    huge_obs[0] = 1.0e38;
+    let overflow_batch = vec![
+        make_ep(0, true, 0.2),
+        make_ep(1, true, 0.3),
+        SleepEpisode {
+            cue: String::from("g33_extreme"),
+            winning_action: String::from("g33_act"),
+            rejected_trap: None,
+            z_t: [0.3; D_Z],
+            a_t: [0.05; D_A],
+            z_next: extreme_z,
+            verified: true,
+        },
+        make_ep(3, true, 0.0),
+    ];
+    let mid_batch_fail_overflow = [
+        LoopClosureObservation {
+            at_episode: 1,
+            anchor_epoch: 0,
+            observed_z: [0.5; D_Z],
+            obs_variance: 0.05,
+        },
+        LoopClosureObservation {
+            at_episode: 3,
+            anchor_epoch: 0,
+            observed_z: huge_obs,
+            obs_variance: 0.01,
+        },
+    ];
+    assert!(daemon
+        .consolidate_with_loop_closure(
+            3,
+            &overflow_batch,
+            0.05,
+            1.0,
+            &mut ring,
+            &mid_batch_fail_overflow,
+        )
+        .is_err());
+    assert_ring_bit_exact(&ring, &ring_before);
+    assert_eq!(daemon.jepa().encode_bytes(), jepa_before);
+}
+
+#[test]
+fn sleep_consolidate_with_loop_closure_lowers_replay_surprise_and_seals_cert() {
+    let mut daemon_baseline = boot_test_daemon();
+    let mut daemon_closed = boot_test_daemon();
+
+    // Build a smooth 64-step true trajectory that returns to anchor `truth[0]` at step 64,
+    // corrupted by linear featureless hallway drift.
+    const N: usize = 64;
+    let mut truth = vec![[0.0_f32; D_Z]; N + 1];
+    let mut actions = vec![[0.0_f32; D_A]; N];
+    for t in 0..=N {
+        let phase = (t as f32) * (core::f32::consts::TAU / N as f32);
+        for d in 0..D_Z {
+            truth[t][d] = 0.25 * (phase + d as f32 * 0.2).sin();
+        }
+    }
+    truth[N] = truth[0];
+    for t in 0..N {
+        for m in 0..D_A {
+            actions[t][m] = (truth[t + 1][m] - truth[t][m]) * 2.0;
+        }
+    }
+
+    // Drift grows across the hallway so raw episode transitions are heavily biased.
+    let mut episodes = Vec::with_capacity(N);
+    let drift_per_step = 0.12_f32;
+    let drift_at = |step: usize| -> [f32; D_Z] {
+        core::array::from_fn(|d| {
+            let s = if d % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            s * drift_per_step * (step as f32)
+        })
+    };
+    for t in 0..N {
+        let d0 = drift_at(t);
+        let d1 = drift_at(t + 1);
+        let z_t = core::array::from_fn(|d| truth[t][d] + d0[d]);
+        let z_next = core::array::from_fn(|d| truth[t + 1][d] + d1[d]);
+        episodes.push(SleepEpisode {
+            cue: format!("hall_cue_{t:02}"),
+            winning_action: format!("hall_act_{t:02}"),
+            rejected_trap: Some(format!("hall_trap_{t:02}")),
+            z_t,
+            a_t: actions[t],
+            z_next,
+            verified: true,
+        });
+    }
+
+    // Also confirm hostile loop-closure observations are rejected without mutating daemon state.
+    let mut ring = RetroactiveLoopRing::new();
+    let jepa_snap = daemon_closed.jepa().encode_bytes();
+    let bad_obs = [LoopClosureObservation {
+        at_episode: N - 1,
+        anchor_epoch: 0,
+        observed_z: truth[0],
+        obs_variance: 0.0,
+    }];
+    assert!(daemon_closed
+        .consolidate_with_loop_closure(1, &episodes, 0.05, 1.0, &mut ring, &bad_obs)
+        .is_err());
+    assert_eq!(daemon_closed.jepa().encode_bytes(), jepa_snap);
+    assert!(ring.is_empty());
+
+    // Baseline consolidation without loop closure.
+    let raw_report = daemon_baseline.run_sleep_consolidation(1, &episodes, 0.05);
+    assert!(raw_report.cert_sealed);
+
+    // Loop-closed consolidation on identical starting daemon.
+    let closures = [LoopClosureObservation {
+        at_episode: N - 1,
+        anchor_epoch: 0,
+        observed_z: truth[0],
+        obs_variance: 0.01,
+    }];
+    let lc_report = daemon_closed
+        .consolidate_with_loop_closure(1, &episodes, 0.05, 1.0, &mut ring, &closures)
+        .expect("consolidate with loop closure");
+
+    assert_eq!(lc_report.closures_applied, 1);
+    let cl = lc_report.last_closure.expect("closure metrics");
+    assert_eq!(cl.span_len, N + 1);
+    assert!(cl.post_closure_l2 < cl.pre_closure_l2 * 0.01);
+    assert!(lc_report.consolidation.cert_sealed);
+    assert_eq!(lc_report.consolidation.episodes_folded, N);
+
+    // Verify replay surprise dropped sharply compared to raw drifted episodes.
+    println!(
+        "sleep loop closure surprise: raw_before={:.4}, closed_before={:.4}, closed_after={:.4}, baseline_after={:.4}",
+        lc_report.raw_before_mean_surprise,
+        lc_report.consolidation.before_mean_surprise,
+        lc_report.consolidation.after_mean_surprise,
+        raw_report.after_mean_surprise
+    );
+    assert!(
+        lc_report.consolidation.before_mean_surprise < lc_report.raw_before_mean_surprise * 0.25,
+        "expected loop closure to drop pre-replay surprise >4x"
+    );
+    assert!(
+        lc_report.consolidation.after_mean_surprise < lc_report.consolidation.before_mean_surprise
+    );
+    assert!(lc_report.consolidation.after_mean_surprise < raw_report.after_mean_surprise);
+
+    // Verify sealed ProofCertificate integrity.
+    let cert = daemon_closed.cert_chain().latest().expect("sealed cert");
+    assert!(cert.verify_seal());
+    let wire = cert.encode_bytes();
+    assert_eq!(ProofCertificate::decode_bytes(&wire).unwrap(), *cert);
+    daemon_closed.cert_chain().verify_all().expect("chain verify");
+
+    // Verify unverified episodes never enter the ring or daemon.
+    let mut ring2 = RetroactiveLoopRing::new();
+    let unv_batch = [SleepEpisode {
+        cue: String::from("evil"),
+        winning_action: String::from("bad"),
+        rejected_trap: None,
+        z_t: truth[0],
+        a_t: actions[0],
+        z_next: [42.0; D_Z],
+        verified: false,
+    }];
+    let unv_rep = daemon_closed
+        .consolidate_with_loop_closure(2, &unv_batch, 0.05, 1.0, &mut ring2, &[])
+        .unwrap();
+    assert_eq!(unv_rep.consolidation.episodes_folded, 0);
+    assert_eq!(unv_rep.closures_applied, 0);
+    assert!(ring2.is_empty());
 }

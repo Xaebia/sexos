@@ -57,14 +57,15 @@ pub fn commit(pd: u32, va: u64) -> Option<bool> {
 pub fn frames(target: u32, display: u32, va: u64, pages: usize, out: &mut Vec<u64>) -> Option<()> {
     let rows = ROWS.lock();
     let row = rows.iter().flatten().find(|r| r.target == target && r.display == display)?;
-    let end = va.checked_sub(row.shown)?.checked_add(pages as u64 * 4096)?;
+    let bytes = (pages as u64).checked_mul(4096)?;
+    let end = va.checked_sub(row.shown)?.checked_add(bytes)?;
     (va & 0xFFF == 0 && end <= row.length).then_some(())?;
-    for page in 0..pages as u64 {
-        let leaf = crate::boot_memory::existing_leaf_address(va + page * 4096)?;
+    let base = out.len();
+    crate::boot_memory::for_each_leaf(va, va.checked_add(bytes)?, |leaf| {
         let entry = unsafe { core::ptr::read_volatile(leaf as *const u64) };
-        out.push(Some(entry & PHYSICAL_MASK).filter(|_| entry & 1 != 0)?);
-    }
-    Some(())
+        if entry & 1 != 0 { out.push(entry & PHYSICAL_MASK); }
+    });
+    (out.len() == base + pages).then_some(()).or_else(|| { out.truncate(base); None })
 }
 
 /// Row `target`'s run has ended: its pixel frames go back for anyone to use, after one
@@ -74,21 +75,32 @@ pub fn release(target: u32) {
     {
         let mut rows = ROWS.lock();
         let Some(row) = rows.iter_mut().flatten().find(|r| r.target == target && r.held != 0) else { return };
-        for offset in (0..row.length).step_by(4096) {
-            let Some(mine) = crate::boot_memory::existing_leaf_address(row.program + offset) else { continue };
-            let entry = unsafe { core::ptr::read_volatile(mine as *const u64) };
-            if entry & 1 == 0 { continue; }
-            if let Some(theirs) = crate::boot_memory::existing_leaf_address(row.shown + offset) {
-                unsafe { core::ptr::write_volatile(theirs as *mut u64, 0); }
+        let (want, mut offset, leaf_of) = (row.held as usize, 0u64, crate::boot_memory::existing_leaf_address);
+        while offset < row.length && frames.len() < want {
+            let (p_va, s_va) = (row.program + offset, row.shown + offset);
+            let step = (0x20_0000 - (p_va & 0x1F_FFFF)).min(0x20_0000 - (s_va & 0x1F_FFFF)).min(row.length - offset);
+            if let Some(mine) = leaf_of(p_va) {
+                let mut theirs = None;
+                for i in 0..(step >> 12) {
+                    let m = (mine + i * 8) as *mut u64;
+                    let entry = unsafe { core::ptr::read_volatile(m) };
+                    if entry & 1 == 0 { continue; }
+                    unsafe {
+                        if let Some(t) = *theirs.get_or_insert_with(|| leaf_of(s_va)) {
+                            core::ptr::write_volatile((t + i * 8) as *mut u64, 0);
+                        }
+                        core::ptr::write_volatile(m, 0);
+                    }
+                    frames.push(entry & PHYSICAL_MASK);
+                    pages.extend([p_va + i * 4096, s_va + i * 4096]);
+                }
             }
-            unsafe { core::ptr::write_volatile(mine as *mut u64, 0); }
-            frames.push(entry & PHYSICAL_MASK);
-            pages.extend([row.program + offset, row.shown + offset]);
+            offset += step;
         }
         row.held = 0;
     }
     // No core may wait on the table's lock while a shootdown waits on it.
     crate::smp::tlb::flush_pages(pages.len(), pages.iter().copied());
-    for &frame in &frames { crate::program_frames::give(frame); }
+    for chunk in frames.chunks(64) { crate::program_frames::give_batch(chunk); }
     crate::serial_println!("[pixel.pages.release] target={} pages={} free_pages={}", target, frames.len(), crate::program_frames::available());
 }

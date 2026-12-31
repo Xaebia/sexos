@@ -20,7 +20,95 @@ use sex_pdx::fs as w;
 use sexfs::{Device, Error, Fs, Kind};
 
 pub const FOLDER: &[u8] = b".versions";
+const ROOT_SHELF: &[u8] = b"/.versions";
+const STACK_PATH: usize = w::PATH_BYTES + FOLDER.len() + sexfs::NAME_MAX + 4;
+const ROOT_CACHE_SLOTS: usize = 4;
 type R<T> = Result<T, Error>;
+
+#[derive(Clone, Copy)]
+struct RootCacheSlot {
+    fs_ptr: usize,
+    total_blocks: u64,
+    last_gen: u64,
+    present: bool,
+    used: bool,
+}
+impl RootCacheSlot {
+    const EMPTY: Self = Self { fs_ptr: 0, total_blocks: 0, last_gen: 0, present: false, used: false };
+}
+
+#[cfg(not(test))]
+static mut ROOT_CACHE: [RootCacheSlot; ROOT_CACHE_SLOTS] = [RootCacheSlot::EMPTY; ROOT_CACHE_SLOTS];
+#[cfg(not(test))]
+fn with_root_cache<T>(f: impl FnOnce(&mut [RootCacheSlot; ROOT_CACHE_SLOTS]) -> T) -> T {
+    f(unsafe { &mut *core::ptr::addr_of_mut!(ROOT_CACHE) })
+}
+#[cfg(test)]
+std::thread_local! {
+    static ROOT_CACHE: core::cell::RefCell<[RootCacheSlot; ROOT_CACHE_SLOTS]> =
+        const { core::cell::RefCell::new([RootCacheSlot::EMPTY; ROOT_CACHE_SLOTS]) };
+}
+#[cfg(test)]
+fn with_root_cache<T>(f: impl FnOnce(&mut [RootCacheSlot; ROOT_CACHE_SLOTS]) -> T) -> T {
+    ROOT_CACHE.with(|c| f(&mut c.borrow_mut()))
+}
+
+/// Drops cached per-volume `/.versions` existence state (call on mount/remount/rollback).
+pub fn reset_cache() {
+    with_root_cache(|slots| *slots = [RootCacheSlot::EMPTY; ROOT_CACHE_SLOTS]);
+}
+
+#[inline]
+fn fs_key<D: Device>(fs: &Fs<'static, D>) -> (usize, u64, u64) {
+    let st = fs.statfs();
+    (fs as *const _ as usize, st.total, st.generation)
+}
+
+fn store_root_cache(ptr: usize, total: u64, gen: u64, present: bool) {
+    with_root_cache(|slots| {
+        if let Some(s) = slots.iter_mut().find(|s| s.used && s.fs_ptr == ptr) {
+            *s = RootCacheSlot { fs_ptr: ptr, total_blocks: total, last_gen: gen, present, used: true };
+            return;
+        }
+        if let Some(s) = slots.iter_mut().find(|s| !s.used) {
+            *s = RootCacheSlot { fs_ptr: ptr, total_blocks: total, last_gen: gen, present, used: true };
+            return;
+        }
+        slots.rotate_left(1);
+        slots[ROOT_CACHE_SLOTS - 1] = RootCacheSlot { fs_ptr: ptr, total_blocks: total, last_gen: gen, present, used: true };
+    });
+}
+
+fn mark_active<D: Device>(fs: &Fs<'static, D>) {
+    let (ptr, total, gen) = fs_key(fs);
+    store_root_cache(ptr, total, gen, true);
+}
+
+/// Fast authoritative check: true if `/.versions` exists on this volume (created on the
+/// first kept version alongside `/.versions/.index`), false if no versions have ever been
+/// saved on it. Zero `fs.open` calls and zero heap allocations on steady-state misses.
+fn versions_active<D: Device>(fs: &mut Fs<'static, D>) -> R<bool> {
+    let (ptr, total, gen) = fs_key(fs);
+    let cached = with_root_cache(|slots| {
+        for s in slots.iter_mut() {
+            if s.used && s.fs_ptr == ptr && s.total_blocks == total {
+                if gen >= s.last_gen {
+                    s.last_gen = gen;
+                    return Some(s.present);
+                }
+                s.used = false;
+                return None;
+            }
+        }
+        None
+    });
+    if let Some(present) = cached {
+        return Ok(present);
+    }
+    let present = is_dir(fs, ROOT_SHELF)? == Some(true);
+    store_root_cache(ptr, total, gen, present);
+    Ok(present)
+}
 
 fn split(path: &[u8]) -> (&[u8], &[u8]) {
     match path.iter().rposition(|b| *b == b'/') { Some(i) => (&path[..i], &path[i + 1..]), None => (&b""[..], path) }
@@ -30,15 +118,54 @@ fn join(parts: &[&[u8]]) -> Vec<u8> {
     for (i, p) in parts.iter().enumerate() { if i > 0 { v.push(b'/'); } v.extend_from_slice(p); }
     v
 }
-/// `DIR/.versions`
-fn shelf(path: &[u8]) -> Vec<u8> { join(&[split(path).0, FOLDER]) }
+/// Stack-backed path builder for hot `.versions` lookups: zero heap allocations for all
+/// standard SexOS paths (up to `STACK_PATH` bytes), with automatic `Vec` fallback.
+enum ScratchPath {
+    Stack([u8; STACK_PATH], usize),
+    Heap(Vec<u8>),
+}
+impl ScratchPath {
+    fn join(parts: &[&[u8]]) -> Self {
+        let len = parts.iter().map(|p| p.len()).sum::<usize>() + parts.len().saturating_sub(1);
+        if len <= STACK_PATH {
+            let mut buf = [0u8; STACK_PATH];
+            let mut at = 0;
+            for (i, p) in parts.iter().enumerate() {
+                if i > 0 { buf[at] = b'/'; at += 1; }
+                buf[at..at + p.len()].copy_from_slice(p);
+                at += p.len();
+            }
+            Self::Stack(buf, len)
+        } else {
+            Self::Heap(join(parts))
+        }
+    }
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self { Self::Stack(buf, len) => &buf[..*len], Self::Heap(v) => v.as_slice() }
+    }
+}
+/// `DIR/.versions` on the stack.
+fn shelf_scratch(path: &[u8]) -> ScratchPath { ScratchPath::join(&[split(path).0, FOLDER]) }
+/// `DIR/.versions/NAME` on the stack.
+fn history_scratch(path: &[u8]) -> ScratchPath { let (dir, name) = split(path); ScratchPath::join(&[dir, FOLDER, name]) }
 /// `DIR/.versions/NAME`
+#[allow(dead_code)]
 pub fn history(path: &[u8]) -> Vec<u8> { let (dir, name) = split(path); join(&[dir, FOLDER, name]) }
 /// Whether a path names anything inside a history (only Files may).
 pub fn inside(path: &[u8]) -> bool { path.split(|b| *b == b'/').any(|p| p == FOLDER) }
 
 fn is_dir<D: Device>(fs: &mut Fs<'static, D>, path: &[u8]) -> R<Option<bool>> {
     match fs.open(path) { Ok(st) => Ok(Some(st.kind == Kind::Dir)), Err(Error::NotFound) => Ok(None), Err(e) => Err(e) }
+}
+fn dir_is_empty<D: Device>(fs: &mut Fs<'static, D>, path: &[u8]) -> R<Option<bool>> {
+    let st = match fs.open(path) {
+        Ok(st) if st.kind == Kind::Dir => st,
+        Ok(_) | Err(Error::NotFound) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut name = [0u8; sexfs::NAME_MAX];
+    Ok(Some(fs.read_dir(st.id, 0, &mut name)?.is_none()))
 }
 fn ensure_dir<D: Device>(fs: &mut Fs<'static, D>, path: &[u8], now: u64) -> R<()> {
     match is_dir(fs, path)? { Some(true) => Ok(()), Some(false) => Err(Error::NotDir), None => fs.mkdir(path, now).map(|_| ()) }
@@ -73,23 +200,27 @@ fn remove_tree<D: Device>(fs: &mut Fs<'static, D>, path: &[u8]) -> R<()> {
     }
     fs.remove_path(path)
 }
-/// A history or shelf with nothing left in it goes.
-fn tidy<D: Device>(fs: &mut Fs<'static, D>, path: &[u8]) -> R<()> {
-    let hist = history(path);
-    if is_dir(fs, &hist)? == Some(true) && entries(fs, &hist)?.is_empty() { fs.remove_path(&hist)?; }
-    let shelf = shelf(path);
-    if is_dir(fs, &shelf)? == Some(true) && entries(fs, &shelf)?.is_empty() { fs.remove_path(&shelf)?; }
+/// A shelf with nothing left in it goes.
+fn tidy_shelf<D: Device>(fs: &mut Fs<'static, D>, path: &[u8]) -> R<()> {
+    let shelf = shelf_scratch(path);
+    if dir_is_empty(fs, shelf.as_bytes())? == Some(true) { fs.remove_path(shelf.as_bytes())?; }
     Ok(())
 }
+/// A history or shelf with nothing left in it goes.
+fn tidy<D: Device>(fs: &mut Fs<'static, D>, path: &[u8]) -> R<()> {
+    let hist = history_scratch(path);
+    if dir_is_empty(fs, hist.as_bytes())? == Some(true) { fs.remove_path(hist.as_bytes())?; }
+    tidy_shelf(fs, path)
+}
 fn prune<D: Device>(fs: &mut Fs<'static, D>, path: &[u8], now: u64) -> R<()> {
-    let hist = history(path);
-    let v = versions(fs, &hist)?;
+    let hist = history_scratch(path);
+    let v = versions(fs, hist.as_bytes())?;
     let big = fs.open(path).map(|st| st.size > plan::BIG).unwrap_or(false);
     let marks: Vec<_> = v.iter().map(|(s, k, _, _)| (*s, *k)).collect();
     let mut drop = alloc::vec![false; marks.len()];
     plan::prune(now, &marks, big, &mut drop);
     for ((_, _, name, _), d) in v.iter().zip(drop) {
-        if d { fs.remove_path(&join(&[&hist, name]))?; }
+        if d { fs.remove_path(ScratchPath::join(&[hist.as_bytes(), name]).as_bytes())?; }
     }
     Ok(())
 }
@@ -102,7 +233,11 @@ pub fn save<D: Device>(fs: &mut Fs<'static, D>, from: &[u8], to: &[u8], kind: u8
     let keep = match old {
         Some(st) if st.kind == Kind::Dir => return Err(Error::IsDir),
         Some(st) => {
-            let newest = versions(fs, &history(to))?.last().map(|v| v.0);
+            let newest = if versions_active(fs)? {
+                versions(fs, history_scratch(to).as_bytes())?.last().map(|v| v.0)
+            } else {
+                None
+            };
             plan::keeps(now, kind, newest, st.size)
         }
         None => false,
@@ -112,21 +247,22 @@ pub fn save<D: Device>(fs: &mut Fs<'static, D>, from: &[u8], to: &[u8], kind: u8
         fs.commit()?;
         return Ok(0);
     }
-    ensure_dir(fs, &shelf(to), now)?;
-    let hist = history(to);
-    ensure_dir(fs, &hist, now)?;
+    let dst_shelf = shelf_scratch(to);
+    ensure_dir(fs, dst_shelf.as_bytes(), now)?;
+    let hist = history_scratch(to);
+    ensure_dir(fs, hist.as_bytes(), now)?;
     let mut name = [0u8; plan::NAME_MAX];
     let mut n = 0u8;
     let keep_at = loop {
         let len = plan::name(now, kind, n, &mut name);
-        let at = join(&[&hist, &name[..len]]);
-        match fs.open(&at) { Err(Error::NotFound) => break at, Ok(_) if n < 99 => n += 1, Ok(_) => return Err(Error::Exists), Err(e) => return Err(e) }
+        let at = ScratchPath::join(&[hist.as_bytes(), &name[..len]]);
+        match fs.open(at.as_bytes()) { Err(Error::NotFound) => break at, Ok(_) if n < 99 => n += 1, Ok(_) => return Err(Error::Exists), Err(e) => return Err(e) }
     };
-    let kept = fs.rename_keeping(from, to, &keep_at)?;
-    if kept { share(fs, to, &keep_at)?; }
+    let kept = fs.rename_keeping(from, to, keep_at.as_bytes())?;
+    if kept { share(fs, to, keep_at.as_bytes())?; }
     prune(fs, to, now)?;
     if kept {
-        index_add(fs, &hist, now)?;
+        index_add(fs, hist.as_bytes(), now)?;
         if cap_due(fs) { cap(fs, now)?; }
     }
     fs.commit()?;
@@ -163,7 +299,12 @@ pub fn last_shared() -> u64 { SHARED.get() }
 /// (stamp, size, kind, name length) and the name.
 pub fn list<D: Device>(fs: &mut Fs<'static, D>, path: &[u8], cursor: u64, data: &mut [u8]) -> R<u32> {
     if is_dir(fs, path)?.ok_or(Error::NotFound)? { return Err(Error::IsDir); }
-    let v = versions(fs, &history(path))?;
+    if !versions_active(fs)? {
+        data[..8].copy_from_slice(&0u64.to_le_bytes());
+        return Ok(w::versions::LIST_HEAD as u32);
+    }
+    let hist = history_scratch(path);
+    let v = versions(fs, hist.as_bytes())?;
     let (mut used, mut next) = (w::versions::LIST_HEAD, 0u64);
     for (i, (stamp, kind, name, size)) in v.iter().rev().enumerate().skip(cursor as usize) {
         let room = w::versions::ENTRY_HEAD + name.len();
@@ -176,15 +317,16 @@ pub fn list<D: Device>(fs: &mut Fs<'static, D>, path: &[u8], cursor: u64, data: 
 }
 
 /// The version `name` of `path`, checked to be one.
-fn version_path(path: &[u8], name: &[u8]) -> R<Vec<u8>> {
+fn version_path(path: &[u8], name: &[u8]) -> R<ScratchPath> {
     if plan::parse(name).is_none() { return Err(Error::Name); }
-    Ok(join(&[&history(path), name]))
+    let hist = history_scratch(path);
+    Ok(ScratchPath::join(&[hist.as_bytes(), name]))
 }
 
 /// VERSION_READ: bytes of version `name` of `path` from `offset`.
 pub fn read<D: Device>(fs: &mut Fs<'static, D>, path: &[u8], name: &[u8], offset: u64, out: &mut [u8]) -> R<u32> {
     let at = version_path(path, name)?;
-    let st = fs.open(&at)?;
+    let st = fs.open(at.as_bytes())?;
     Ok(fs.read(st.id, offset, out)? as u32)
 }
 
@@ -194,14 +336,14 @@ pub fn set<D: Device>(fs: &mut Fs<'static, D>, path: &[u8], name: &[u8], op: u64
     let at = version_path(path, name)?;
     match op {
         w::versions::DROP => {
-            fs.open(&at)?;
-            fs.remove_path(&at)?;
+            fs.open(at.as_bytes())?;
+            fs.remove_path(at.as_bytes())?;
             tidy(fs, path)?;
             fs.commit()?;
             Ok(0)
         }
         w::versions::RESTORE => {
-            let src = fs.open(&at)?;
+            let src = fs.open(at.as_bytes())?;
             let mut temp = [0u8; w::PATH_BYTES];
             let n = w::saving::name(path, &mut temp).ok_or(Error::Name)?;
             let temp = &temp[..n];
@@ -222,28 +364,77 @@ pub fn set<D: Device>(fs: &mut Fs<'static, D>, path: &[u8], name: &[u8], op: u64
 /// replacing any history `b` had. Nothing for folders (theirs move with them) or names
 /// without a history. In the caller's commit.
 pub fn follow_rename<D: Device>(fs: &mut Fs<'static, D>, a: &[u8], b: &[u8], now: u64) -> R<()> {
-    if inside(a) || inside(b) || is_dir(fs, b)? != Some(false) { return Ok(()); }
-    let (from, to) = (history(a), history(b));
-    if is_dir(fs, &from)? != Some(true) { return Ok(()); }
-    remove_tree(fs, &to)?;
-    ensure_dir(fs, &shelf(b), now)?;
-    fs.rename(&from, &to)?;
-    tidy(fs, a)
+    follow_rename_inner(fs, a, b, None, now)
+}
+
+/// [`follow_rename`] when the caller already knows whether the moved entry is a directory.
+pub fn follow_rename_known<D: Device>(fs: &mut Fs<'static, D>, a: &[u8], b: &[u8], moved_is_dir: bool, now: u64) -> R<()> {
+    follow_rename_inner(fs, a, b, Some(moved_is_dir), now)
+}
+
+fn follow_rename_inner<D: Device>(fs: &mut Fs<'static, D>, a: &[u8], b: &[u8], moved_is_dir: Option<bool>, now: u64) -> R<()> {
+    if moved_is_dir == Some(true) || inside(a) || inside(b) || !versions_active(fs)? {
+        return Ok(());
+    }
+    let from = history_scratch(a);
+    if is_dir(fs, from.as_bytes())? != Some(true) {
+        return Ok(());
+    }
+    if moved_is_dir.is_none() && is_dir(fs, b)? != Some(false) {
+        return Ok(());
+    }
+    let to = history_scratch(b);
+    remove_tree(fs, to.as_bytes())?;
+    let dst_shelf = shelf_scratch(b);
+    ensure_dir(fs, dst_shelf.as_bytes(), now)?;
+    fs.rename(from.as_bytes(), to.as_bytes())?;
+    tidy_shelf(fs, a)
 }
 
 /// Before `path` is removed: a document's history goes with it, and a folder whose only
 /// entry is `.versions` is empty to the person, so that goes first. In the caller's commit.
 pub fn follow_remove<D: Device>(fs: &mut Fs<'static, D>, path: &[u8]) -> R<()> {
-    if inside(path) { return Ok(()); }
-    match is_dir(fs, path)? {
-        Some(false) => { remove_tree(fs, &history(path))?; tidy(fs, path) }
-        Some(true) => {
-            let e = entries(fs, path)?;
-            if e.len() == 1 && e[0].0 == FOLDER { remove_tree(fs, &join(&[path, FOLDER]))?; }
-            Ok(())
-        }
-        None => Ok(()),
+    follow_remove_inner(fs, path, None)
+}
+
+/// [`follow_remove`] when the caller already opened `path` (`(id, is_dir)`), skipping a
+/// redundant `fs.open(path)` lookup.
+pub fn follow_remove_known<D: Device>(fs: &mut Fs<'static, D>, path: &[u8], id: u64, dir: bool) -> R<()> {
+    follow_remove_inner(fs, path, Some((id, dir)))
+}
+
+fn follow_remove_inner<D: Device>(fs: &mut Fs<'static, D>, path: &[u8], known: Option<(u64, bool)>) -> R<()> {
+    if inside(path) || !versions_active(fs)? {
+        return Ok(());
     }
+    let (id, dir) = match known {
+        Some(v) => v,
+        None => match fs.open(path) {
+            Ok(st) => (st.id, st.kind == Kind::Dir),
+            Err(Error::NotFound) => return Ok(()),
+            Err(e) => return Err(e),
+        },
+    };
+    if !dir {
+        let hist = history_scratch(path);
+        if is_dir(fs, hist.as_bytes())? != Some(true) {
+            return Ok(());
+        }
+        remove_tree(fs, hist.as_bytes())?;
+        return tidy_shelf(fs, path);
+    }
+    // A folder whose sole entry is `.versions` appears empty to the person: check with at
+    // most two `read_dir` calls and zero heap allocation instead of reading every child.
+    let mut name = [0u8; sexfs::NAME_MAX];
+    let Some((len, _, _, after)) = fs.read_dir(id, 0, &mut name)? else { return Ok(()); };
+    if &name[..len] != FOLDER {
+        return Ok(());
+    }
+    if fs.read_dir(id, after, &mut name)?.is_some() {
+        return Ok(());
+    }
+    let child = ScratchPath::join(&[path, FOLDER]);
+    remove_tree(fs, child.as_bytes())
 }
 
 
@@ -270,7 +461,8 @@ fn index_read<D: Device>(fs: &mut Fs<'static, D>) -> R<Vec<Vec<u8>>> {
     Ok(buf[..n].split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| l.to_vec()).collect())
 }
 fn index_write<D: Device>(fs: &mut Fs<'static, D>, lines: &[Vec<u8>], now: u64) -> R<()> {
-    ensure_dir(fs, b"/.versions", now)?;
+    ensure_dir(fs, ROOT_SHELF, now)?;
+    mark_active(fs);
     let id = match fs.open(INDEX) { Ok(st) => { fs.truncate(st.id, 0, now)?; st.id } Err(Error::NotFound) => fs.create(INDEX, now)?, Err(e) => return Err(e) };
     let mut out = Vec::new();
     for l in lines { out.extend_from_slice(l); out.push(b'\n'); }
@@ -507,5 +699,67 @@ mod tests {
         let mut old = vec![0u8; v[0].1 as usize];
         assert_eq!(read(&mut fs, b"/Docs/a.txt", &v[0].3, 0, &mut old).unwrap() as usize, old.len());
         assert!(old.iter().all(|b| *b == 7));
+    }
+
+    #[test]
+    fn fast_path_skips_walks_when_unversioned_and_preserves_exact_semantics_when_versioned() {
+        reset_cache();
+        let mut fs = fresh();
+        fs.mkdir(b"/Bench", 0).unwrap();
+        fs.commit().unwrap();
+
+        // Warm the negative `/.versions` root cache once on an unversioned volume.
+        follow_remove(&mut fs, b"/Bench/.save.tmp").unwrap();
+        assert!(!versions_active(&mut fs).unwrap());
+
+        // 200 small_save cycles on an unversioned volume must keep `versions_active == false`
+        // and never create `/.versions` or `/Bench/.versions`.
+        for i in 0..200u64 {
+            let tmp = b"/Bench/.save.tmp";
+            let dst = b"/Bench/doc.bin";
+            follow_remove(&mut fs, tmp).unwrap();
+            let id = fs.create(tmp, T + i).unwrap();
+            let payload = [i as u8; 4096];
+            fs.write(id, 0, &payload, T + i).unwrap();
+            fs.rename(tmp, dst).unwrap();
+            follow_rename_known(&mut fs, tmp, dst, false, T + i).unwrap();
+            fs.commit().unwrap();
+        }
+        assert!(!versions_active(&mut fs).unwrap());
+        assert_eq!(fs.open(b"/.versions"), Err(Error::NotFound));
+        assert_eq!(fs.open(b"/Bench/.versions"), Err(Error::NotFound));
+
+        // Saving a version immediately flips the volume to active, and `follow_rename_known`
+        // + `follow_remove_known` preserve full history semantics.
+        assert_eq!(save_as(&mut fs, b"v1", plan::SAVED, T + 1000), 0);
+        assert_eq!(save_as(&mut fs, b"v2", plan::SAVED, T + 1005), 1);
+        assert!(versions_active(&mut fs).unwrap());
+
+        let st = fs.open(b"/Docs/a.txt").unwrap();
+        fs.rename(b"/Docs/a.txt", b"/Docs/moved.txt").unwrap();
+        follow_rename_known(&mut fs, b"/Docs/a.txt", b"/Docs/moved.txt", st.kind == Kind::Dir, T + 1010).unwrap();
+        fs.commit().unwrap();
+        assert_eq!(page(&mut fs, b"/Docs/moved.txt").len(), 1);
+
+        // Removing a file via `follow_remove_known` removes its history and tidies `.versions`.
+        let moved = fs.open(b"/Docs/moved.txt").unwrap();
+        follow_remove_known(&mut fs, b"/Docs/moved.txt", moved.id, moved.kind == Kind::Dir).unwrap();
+        fs.remove_path(b"/Docs/moved.txt").unwrap();
+        fs.commit().unwrap();
+        assert_eq!(fs.open(b"/Docs/.versions"), Err(Error::NotFound));
+
+        // `reset_cache()` re-probes `/.versions` cleanly (still true because `/.versions/.index` exists).
+        reset_cache();
+        assert!(versions_active(&mut fs).unwrap());
+
+        // Directory with only `.versions` is still cleaned by `follow_remove_known`.
+        save_as(&mut fs, b"d1", plan::SAVED, T + 2000);
+        save_as(&mut fs, b"d2", plan::SAVED, T + 2005);
+        fs.remove_path(b"/Docs/a.txt").unwrap();
+        let dir_st = fs.open(b"/Docs").unwrap();
+        follow_remove_known(&mut fs, b"/Docs", dir_st.id, true).unwrap();
+        assert_eq!(fs.remove_path(b"/Docs"), Ok(()));
+        fs.commit().unwrap();
+        fs.verify().unwrap();
     }
 }

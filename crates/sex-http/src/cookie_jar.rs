@@ -18,6 +18,8 @@
 //!   - Non-secure origins cannot set `Secure` cookies or overwrite existing `Secure` cookies.
 //! - Per-origin and global LRU eviction caps with expiry purging and telemetry.
 
+use alloc::borrow::Cow;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -186,10 +188,41 @@ impl Cookie {
     }
 }
 
+const NONE: usize = usize::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct CookieMeta {
+    lru_prev: usize,
+    lru_next: usize,
+    dom_prev: usize,
+    dom_next: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DomainBucket {
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
 /// RFC 6265bis Cookie Jar with CHIPS partitioning and per-origin / global LRU eviction.
 #[derive(Clone, Debug)]
 pub struct CookieJar {
+    /// Dense storage of live cookies so `cookies(&self) -> &[Cookie]` remains zero-copy.
     cookies: Vec<Cookie>,
+    /// Parallel intrusive LRU links (global + per-domain) for O(1) touch and O(1) eviction.
+    meta: Vec<CookieMeta>,
+    /// Domain-bucket index mapping normalized cookie domain -> intrusive per-domain LRU list.
+    by_domain: BTreeMap<String, DomainBucket>,
+    /// Ordered `(expires_at, slot)` index enabling O(1) skip when nothing is expired and
+    /// O(k log N) exact expiry purging.
+    expiry_index: BTreeSet<(i64, usize)>,
+    min_expires_at: i64,
+    lru_head: usize,
+    lru_tail: usize,
+    /// Counts of stored `Secure` cookies keyed by cookie name so insecure writes only scan
+    /// when a same-named `Secure` cookie actually exists.
+    secure_by_name: BTreeMap<String, usize>,
     limits: CookieJarLimits,
     next_seq: u64,
     stats: CookieJarStats,
@@ -211,6 +244,13 @@ impl CookieJar {
     pub fn with_limits(limits: CookieJarLimits) -> Self {
         Self {
             cookies: Vec::new(),
+            meta: Vec::new(),
+            by_domain: BTreeMap::new(),
+            expiry_index: BTreeSet::new(),
+            min_expires_at: i64::MAX,
+            lru_head: NONE,
+            lru_tail: NONE,
+            secure_by_name: BTreeMap::new(),
             limits,
             next_seq: 1,
             stats: CookieJarStats::default(),
@@ -243,27 +283,225 @@ impl CookieJar {
 
     /// Removes all cookies that are expired at `now_unix_secs`, returning the number purged.
     pub fn purge_expired(&mut self, now_unix_secs: i64) -> usize {
-        let before = self.cookies.len();
-        self.cookies.retain(|c| !c.is_expired(now_unix_secs));
-        let removed = before - self.cookies.len();
+        if self.min_expires_at > now_unix_secs {
+            return 0;
+        }
+        let mut removed = 0usize;
+        while let Some(&(exp, idx)) = self.expiry_index.first() {
+            if exp > now_unix_secs {
+                break;
+            }
+            self.remove_at(idx);
+            removed += 1;
+        }
         self.stats.expired_purged = self.stats.expired_purged.saturating_add(removed as u64);
         removed
     }
 
     /// Removes all session cookies (cookies without `Max-Age` or `Expires`).
     pub fn clear_session_cookies(&mut self) {
-        self.cookies.retain(|c| c.expires_at.is_some());
+        for idx in (0..self.cookies.len()).rev() {
+            if self.cookies[idx].expires_at.is_none() {
+                self.remove_at(idx);
+            }
+        }
     }
 
     /// Removes all cookies from the jar.
     pub fn clear(&mut self) {
         self.cookies.clear();
+        self.meta.clear();
+        self.by_domain.clear();
+        self.expiry_index.clear();
+        self.min_expires_at = i64::MAX;
+        self.lru_head = NONE;
+        self.lru_tail = NONE;
+        self.secure_by_name.clear();
     }
 
     fn alloc_seq(&mut self) -> u64 {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         seq
+    }
+
+    #[inline]
+    fn refresh_min_expiry(&mut self) {
+        self.min_expires_at = self.expiry_index.first().map_or(i64::MAX, |&(e, _)| e);
+    }
+
+    #[inline]
+    fn lru_link_global_tail(&mut self, idx: usize) {
+        let tail = self.lru_tail;
+        self.meta[idx].lru_prev = tail;
+        self.meta[idx].lru_next = NONE;
+        if tail != NONE {
+            self.meta[tail].lru_next = idx;
+        } else {
+            self.lru_head = idx;
+        }
+        self.lru_tail = idx;
+    }
+
+    #[inline]
+    fn lru_unlink_global(&mut self, idx: usize) {
+        let prev = self.meta[idx].lru_prev;
+        let next = self.meta[idx].lru_next;
+        if prev != NONE {
+            self.meta[prev].lru_next = next;
+        } else {
+            self.lru_head = next;
+        }
+        if next != NONE {
+            self.meta[next].lru_prev = prev;
+        } else {
+            self.lru_tail = prev;
+        }
+        self.meta[idx].lru_prev = NONE;
+        self.meta[idx].lru_next = NONE;
+    }
+
+    #[inline]
+    fn lru_touch_global(&mut self, idx: usize) {
+        if self.meta[idx].lru_next == NONE {
+            return;
+        }
+        self.lru_unlink_global(idx);
+        self.lru_link_global_tail(idx);
+    }
+
+    #[inline]
+    fn lru_touch_domain(&mut self, idx: usize) {
+        if self.meta[idx].dom_next == NONE {
+            return;
+        }
+        let prev = self.meta[idx].dom_prev;
+        let next = self.meta[idx].dom_next;
+        if prev != NONE {
+            self.meta[prev].dom_next = next;
+        }
+        self.meta[next].dom_prev = prev;
+        if let Some(bucket) = self.by_domain.get_mut(&self.cookies[idx].domain) {
+            if prev == NONE {
+                bucket.head = next;
+            }
+            let old_tail = bucket.tail;
+            self.meta[old_tail].dom_next = idx;
+            self.meta[idx].dom_prev = old_tail;
+            self.meta[idx].dom_next = NONE;
+            bucket.tail = idx;
+        }
+    }
+
+    /// Removes `idx` in O(1) via swap-remove, patching intrusive links and indexes for the
+    /// single displaced tail element.
+    fn remove_at(&mut self, idx: usize) {
+        // 1. Unlink from global LRU.
+        self.lru_unlink_global(idx);
+
+        // 2. Unlink from domain bucket.
+        let dp = self.meta[idx].dom_prev;
+        let dn = self.meta[idx].dom_next;
+        if dp != NONE {
+            self.meta[dp].dom_next = dn;
+        }
+        if dn != NONE {
+            self.meta[dn].dom_prev = dp;
+        }
+        let remove_bucket = if let Some(bucket) = self.by_domain.get_mut(&self.cookies[idx].domain) {
+            if dp == NONE {
+                bucket.head = dn;
+            }
+            if dn == NONE {
+                bucket.tail = dp;
+            }
+            bucket.len -= 1;
+            bucket.len == 0
+        } else {
+            false
+        };
+        if remove_bucket {
+            self.by_domain.remove(&self.cookies[idx].domain);
+        }
+
+        // 3. Remove from expiry index and secure counter.
+        if let Some(exp) = self.cookies[idx].expires_at {
+            self.expiry_index.remove(&(exp, idx));
+        }
+        if self.cookies[idx].secure {
+            let remove_name = if let Some(cnt) = self.secure_by_name.get_mut(&self.cookies[idx].name) {
+                *cnt = cnt.saturating_sub(1);
+                *cnt == 0
+            } else {
+                false
+            };
+            if remove_name {
+                self.secure_by_name.remove(&self.cookies[idx].name);
+            }
+        }
+
+        // 4. Swap-remove from dense storage.
+        let last = self.cookies.len() - 1;
+        self.cookies.swap_remove(idx);
+        self.meta.swap_remove(idx);
+
+        // 5. Patch pointers for the element moved from `last` -> `idx`.
+        if idx != last {
+            let lp = self.meta[idx].lru_prev;
+            let ln = self.meta[idx].lru_next;
+            if lp != NONE {
+                self.meta[lp].lru_next = idx;
+            } else {
+                self.lru_head = idx;
+            }
+            if ln != NONE {
+                self.meta[ln].lru_prev = idx;
+            } else {
+                self.lru_tail = idx;
+            }
+
+            let mdp = self.meta[idx].dom_prev;
+            let mdn = self.meta[idx].dom_next;
+            if mdp != NONE {
+                self.meta[mdp].dom_next = idx;
+            }
+            if mdn != NONE {
+                self.meta[mdn].dom_prev = idx;
+            }
+            if mdp == NONE || mdn == NONE {
+                if let Some(bucket) = self.by_domain.get_mut(&self.cookies[idx].domain) {
+                    if mdp == NONE {
+                        bucket.head = idx;
+                    }
+                    if mdn == NONE {
+                        bucket.tail = idx;
+                    }
+                }
+            }
+
+            if let Some(exp) = self.cookies[idx].expires_at {
+                self.expiry_index.remove(&(exp, last));
+                self.expiry_index.insert((exp, idx));
+            }
+        }
+
+        self.refresh_min_expiry();
+    }
+
+    fn find_exact_in_domain(&self, parsed: &Cookie) -> Option<usize> {
+        let bucket = self.by_domain.get(&parsed.domain)?;
+        let mut cur = bucket.head;
+        while cur != NONE {
+            let c = &self.cookies[cur];
+            if c.name == parsed.name
+                && c.path == parsed.path
+                && c.partition_key == parsed.partition_key
+            {
+                return Some(cur);
+            }
+            cur = self.meta[cur].dom_next;
+        }
+        None
     }
 
     /// Parses a `Set-Cookie` header value and stores (or deletes, if expired) the cookie
@@ -279,6 +517,7 @@ impl CookieJar {
         // shadow a Secure cookie of the same name whose domain overlaps and whose path
         // the new cookie's path falls under (not just an exact `(domain, path)` match).
         if !ctx.is_secure
+            && self.secure_by_name.contains_key(&parsed.name)
             && self.cookies.iter().any(|c| {
                 c.secure
                     && c.name == parsed.name
@@ -290,13 +529,9 @@ impl CookieJar {
             return Err(CookieError::InsecureOriginRejected);
         }
 
-        // Locate any existing cookie with the same `(name, domain, path, partition_key)`.
-        let existing_idx = self.cookies.iter().position(|c| {
-            c.name == parsed.name
-                && c.domain == parsed.domain
-                && c.path == parsed.path
-                && c.partition_key == parsed.partition_key
-        });
+        // Locate any existing cookie with the same `(name, domain, path, partition_key)`
+        // within the target domain's bucket only.
+        let existing_idx = self.find_exact_in_domain(&parsed);
 
         if let Some(idx) = existing_idx {
             let existing = &self.cookies[idx];
@@ -313,7 +548,7 @@ impl CookieJar {
         // If the cookie is already expired (e.g. Max-Age <= 0 or past Expires), remove any match.
         if parsed.is_expired(ctx.now_unix_secs) {
             if let Some(idx) = existing_idx {
-                self.cookies.remove(idx);
+                self.remove_at(idx);
             }
             return Ok(false);
         }
@@ -321,11 +556,49 @@ impl CookieJar {
         let seq = self.alloc_seq();
 
         if let Some(idx) = existing_idx {
-            let creation_seq = self.cookies[idx].creation_seq;
+            let old = &self.cookies[idx];
+            let creation_seq = old.creation_seq;
+            let old_exp = old.expires_at;
+            let old_secure = old.secure;
             let mut updated = parsed;
             updated.creation_seq = creation_seq;
             updated.last_access_seq = seq;
+            let new_exp = updated.expires_at;
+            let new_secure = updated.secure;
             self.cookies[idx] = updated;
+
+            if old_secure != new_secure {
+                if new_secure {
+                    let name = &self.cookies[idx].name;
+                    if let Some(cnt) = self.secure_by_name.get_mut(name) {
+                        *cnt += 1;
+                    } else {
+                        self.secure_by_name.insert(name.clone(), 1);
+                    }
+                } else {
+                    let name = &self.cookies[idx].name;
+                    let remove_name = if let Some(cnt) = self.secure_by_name.get_mut(name) {
+                        *cnt = cnt.saturating_sub(1);
+                        *cnt == 0
+                    } else {
+                        false
+                    };
+                    if remove_name {
+                        self.secure_by_name.remove(name);
+                    }
+                }
+            }
+            if old_exp != new_exp {
+                if let Some(e) = old_exp {
+                    self.expiry_index.remove(&(e, idx));
+                }
+                if let Some(e) = new_exp {
+                    self.expiry_index.insert((e, idx));
+                }
+                self.refresh_min_expiry();
+            }
+            self.lru_touch_global(idx);
+            self.lru_touch_domain(idx);
             return Ok(true);
         }
 
@@ -353,7 +626,45 @@ impl CookieJar {
         let mut cookie = parsed;
         cookie.creation_seq = seq;
         cookie.last_access_seq = seq;
+        let idx = self.cookies.len();
+        let exp = cookie.expires_at;
+        let is_secure = cookie.secure;
+
+        self.meta.push(CookieMeta {
+            lru_prev: NONE,
+            lru_next: NONE,
+            dom_prev: NONE,
+            dom_next: NONE,
+        });
+        if let Some(bucket) = self.by_domain.get_mut(&cookie.domain) {
+            let old_tail = bucket.tail;
+            self.meta[idx].dom_prev = old_tail;
+            self.meta[old_tail].dom_next = idx;
+            bucket.tail = idx;
+            bucket.len += 1;
+        } else {
+            self.by_domain.insert(
+                cookie.domain.clone(),
+                DomainBucket { head: idx, tail: idx, len: 1 },
+            );
+        }
         self.cookies.push(cookie);
+        self.lru_link_global_tail(idx);
+
+        if is_secure {
+            let name = &self.cookies[idx].name;
+            if let Some(cnt) = self.secure_by_name.get_mut(name) {
+                *cnt += 1;
+            } else {
+                self.secure_by_name.insert(name.clone(), 1);
+            }
+        }
+        if let Some(e) = exp {
+            self.expiry_index.insert((e, idx));
+            if e < self.min_expires_at {
+                self.min_expires_at = e;
+            }
+        }
         Ok(true)
     }
 
@@ -363,37 +674,102 @@ impl CookieJar {
     /// Returns `None` if no cookies match `ctx`.
     pub fn cookie_header(&mut self, ctx: &RequestContext<'_>) -> Option<String> {
         self.purge_expired(ctx.now_unix_secs);
-
-        let req_host = normalize_host(ctx.host);
-        let req_path = if ctx.path.is_empty() { "/" } else { ctx.path };
-        let effective_partition = effective_partition_key(ctx, &req_host);
-
-        let mut matched_indices: Vec<usize> = Vec::new();
-        for (i, cookie) in self.cookies.iter().enumerate() {
-            if cookie_matches(cookie, &req_host, req_path, ctx, &effective_partition) {
-                matched_indices.push(i);
-            }
-        }
-
-        if matched_indices.is_empty() {
+        if self.cookies.is_empty() {
             return None;
         }
 
+        let req_host = normalize_host_cow(ctx.host);
+        if req_host.is_empty() {
+            return None;
+        }
+        let req_path = if ctx.path.is_empty() { "/" } else { ctx.path };
+        let is_ip = is_ip_literal(&req_host);
+        let mut effective_partition: Option<Cow<'_, str>> = None;
+
+        // Collect matched indices on stack for the common case (<= 32 cookies per request).
+        let mut stack_buf = [0usize; 32];
+        let mut stack_len = 0usize;
+        let mut heap_buf: Vec<usize> = Vec::new();
+
+        let mut suffix: &str = &req_host;
+        loop {
+            let is_exact_host = suffix.len() == req_host.len();
+            if is_exact_host || req_host.len() > suffix.len() + 1 {
+                if let Some(bucket) = self.by_domain.get(suffix) {
+                    let mut cur = bucket.head;
+                    while cur != NONE {
+                        let cookie = &self.cookies[cur];
+                        if (is_exact_host || !cookie.host_only)
+                            && cookie_matches_attrs(
+                                cookie,
+                                req_path,
+                                ctx,
+                                &req_host,
+                                &mut effective_partition,
+                            )
+                        {
+                            if heap_buf.is_empty() && stack_len < stack_buf.len() {
+                                stack_buf[stack_len] = cur;
+                                stack_len += 1;
+                            } else {
+                                if heap_buf.is_empty() {
+                                    heap_buf.reserve(stack_len * 2);
+                                    heap_buf.extend_from_slice(&stack_buf[..stack_len]);
+                                }
+                                heap_buf.push(cur);
+                            }
+                        }
+                        cur = self.meta[cur].dom_next;
+                    }
+                }
+            }
+            if is_ip {
+                break;
+            }
+            match suffix.find('.') {
+                Some(dot) => {
+                    suffix = &suffix[dot + 1..];
+                    if suffix.is_empty() {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+
+        let matched: &mut [usize] = if !heap_buf.is_empty() {
+            &mut heap_buf
+        } else if stack_len > 0 {
+            &mut stack_buf[..stack_len]
+        } else {
+            return None;
+        };
+
         // RFC 6265 §5.4: longer path first; ties broken by earlier creation_seq first.
-        matched_indices.sort_by(|&a, &b| {
-            let ca = &self.cookies[a];
-            let cb = &self.cookies[b];
-            cb.path
-                .len()
-                .cmp(&ca.path.len())
-                .then_with(|| ca.creation_seq.cmp(&cb.creation_seq))
-        });
+        if matched.len() > 1 {
+            matched.sort_by(|&a, &b| {
+                let ca = &self.cookies[a];
+                let cb = &self.cookies[b];
+                cb.path
+                    .len()
+                    .cmp(&ca.path.len())
+                    .then_with(|| ca.creation_seq.cmp(&cb.creation_seq))
+            });
+        }
+
+        let mut total_len = matched.len().saturating_sub(1) * 2;
+        for &idx in matched.iter() {
+            let c = &self.cookies[idx];
+            total_len += c.name.len() + 1 + c.value.len();
+        }
 
         let access_seq = self.alloc_seq();
-        let mut out = String::new();
-        for (pos, idx) in matched_indices.into_iter().enumerate() {
-            let cookie = &mut self.cookies[idx];
-            cookie.last_access_seq = access_seq;
+        let mut out = String::with_capacity(total_len);
+        for (pos, &idx) in matched.iter().enumerate() {
+            self.cookies[idx].last_access_seq = access_seq;
+            self.lru_touch_global(idx);
+            self.lru_touch_domain(idx);
+            let cookie = &self.cookies[idx];
             if pos > 0 {
                 out.push_str("; ");
             }
@@ -404,20 +780,19 @@ impl CookieJar {
         Some(out)
     }
 
+    #[inline]
     fn count_for_domain(&self, domain: &str) -> usize {
-        self.cookies.iter().filter(|c| c.domain == domain).count()
+        self.by_domain.get(domain).map_or(0, |b| b.len)
     }
 
     fn evict_lru_for_domain(&mut self, domain: &str) -> bool {
         let victim = self
-            .cookies
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.domain == domain)
-            .min_by_key(|(_, c)| c.last_access_seq)
-            .map(|(i, _)| i);
+            .by_domain
+            .get(domain)
+            .map(|b| b.head)
+            .filter(|&h| h != NONE);
         if let Some(idx) = victim {
-            self.cookies.remove(idx);
+            self.remove_at(idx);
             true
         } else {
             false
@@ -425,14 +800,8 @@ impl CookieJar {
     }
 
     fn evict_lru_global(&mut self) -> bool {
-        let victim = self
-            .cookies
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, c)| c.last_access_seq)
-            .map(|(i, _)| i);
-        if let Some(idx) = victim {
-            self.cookies.remove(idx);
+        if self.lru_head != NONE {
+            self.remove_at(self.lru_head);
             true
         } else {
             false
@@ -446,6 +815,15 @@ impl CookieJar {
 
 fn normalize_host(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn normalize_host_cow(host: &str) -> Cow<'_, str> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
 }
 
 fn effective_partition_key(ctx: &RequestContext<'_>, normalized_host: &str) -> String {
@@ -515,12 +893,12 @@ fn has_control_chars(s: &str) -> bool {
     s.bytes().any(|b| b < 0x20 || b == 0x7F)
 }
 
-fn cookie_matches(
+fn cookie_matches_attrs<'a>(
     cookie: &Cookie,
-    req_host: &str,
     req_path: &str,
-    ctx: &RequestContext<'_>,
-    effective_partition: &str,
+    ctx: &RequestContext<'a>,
+    req_host: &'a str,
+    effective_partition: &mut Option<Cow<'a, str>>,
 ) -> bool {
     if cookie.is_expired(ctx.now_unix_secs) {
         return false;
@@ -532,15 +910,6 @@ fn cookie_matches(
         return false;
     }
 
-    // Domain match
-    if cookie.host_only {
-        if req_host != cookie.domain {
-            return false;
-        }
-    } else if !domain_matches(req_host, &cookie.domain) {
-        return false;
-    }
-
     // Path match
     if !path_matches(req_path, &cookie.path) {
         return false;
@@ -548,7 +917,11 @@ fn cookie_matches(
 
     // CHIPS Partitioned isolation: partitioned cookies match ONLY within their top-level site.
     if let Some(ref pkey) = cookie.partition_key {
-        if pkey != effective_partition {
+        let eff = effective_partition.get_or_insert_with(|| match ctx.top_level_site {
+            Some(site) => normalize_host_cow(site),
+            None => Cow::Borrowed(req_host),
+        });
+        if pkey.as_str() != eff.as_ref() {
             return false;
         }
     }

@@ -61,7 +61,14 @@ def main():
   months=(TARGET.year*12+TARGET.month)-(today.year*12+today.month)
   for _ in range(abs(months)):q.key('pgdn' if months>0 else 'pgup');time.sleep(.15)
   if months:g['wait'](r'\[calendar.month\] month=2026-03\n',s,30)
-  day=min(today.day,calendar.monthrange(TARGET.year,TARGET.month)[1])
+  # Each PageUp/PageDown clamps the day to that month (Date::add_months), so walk them:
+  # from Dec 29-31 the day passes February and lands on March 28.
+  y,mo,day=today.year,today.month,today.day
+  for _ in range(abs(months)):
+   mo+=1 if months>0 else -1
+   if mo>12:y,mo=y+1,1
+   if mo<1:y,mo=y-1,12
+   day=min(day,calendar.monthrange(y,mo)[1])
   for _ in range(abs(TARGET.day-day)):q.key('right' if TARGET.day>day else 'left');time.sleep(.12)
   time.sleep(.5);s=len(t());q.key('ret')
   g['wait'](r'\[calendar.day\] date=2026-03-16 events=4\n',s,30)

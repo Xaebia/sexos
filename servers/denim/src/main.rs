@@ -565,48 +565,65 @@ pub extern "C" fn _start() -> ! {
         // Faults that found no free memory try again.
         let waiting = core::mem::take(&mut denim.waiting);
         for (t, page, token) in waiting { if !denim.page_in(t, page, token) { denim.waiting.push((t, page, token)); } }
-        let now = sex_pdx::get_ticks();
-        if now >= next && !targets.is_empty() {
-            let pressure = m::pressure();
-            let free = sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages);
-            most_free = most_free.max(free);
-            // Roomy: twice the kernel's low mark free, after a batch comes back.
-            let roomy = !EAGER && pressure == m::PRESSURE_NORMAL && free > 2 * (most_free / 8).max(8192) + RECALL_BATCH as u64;
-            let (ticks, scan, mut take, cold) = pace(pressure, roomy && denim.store.pages_out > 0);
-            // The clock hand: on from where the last round stopped, across the rows.
-            let mut calls = 0;
-            while calls < scan / 64 + targets.len() {
-                calls += 1;
-                // Blocks that are all out cost no call; at most 16 scans' worth per call.
-                hand_first = denim.skip_out(targets[hand], hand_first, 16 * scan / 64);
-                match denim.scan(targets[hand], hand_first, &mut take, cold) {
-                    Some(first) => hand_first = first,
-                    None => { hand = (hand + 1) % targets.len(); hand_first = 0; }
+        if !targets.is_empty() {
+            let now = sex_pdx::get_ticks();
+            if now >= next {
+                let pressure = m::pressure();
+                let free = sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages);
+                most_free = most_free.max(free);
+                // Roomy: twice the kernel's low mark free, after a batch comes back.
+                let roomy = !EAGER && pressure == m::PRESSURE_NORMAL && free > 2 * (most_free / 8).max(8192) + RECALL_BATCH as u64;
+                let (ticks, scan, mut take, cold) = pace(pressure, roomy && denim.store.pages_out > 0);
+                // The clock hand: on from where the last round stopped, across the rows.
+                let mut calls = 0;
+                let mut empty_rows = 0;
+                while calls < scan / 64 + targets.len() {
+                    calls += 1;
+                    // Blocks that are all out cost no call; at most 16 scans' worth per call.
+                    hand_first = denim.skip_out(targets[hand], hand_first, 16 * scan / 64);
+                    match denim.scan(targets[hand], hand_first, &mut take, cold) {
+                        Some(first) => { hand_first = first; empty_rows = 0; }
+                        None => {
+                            hand = (hand + 1) % targets.len();
+                            hand_first = 0;
+                            if denim.runs.is_empty() {
+                                empty_rows += 1;
+                                // One full pass saw zero live runs: stop rescanning empty slots.
+                                if empty_rows >= targets.len() { break; }
+                            } else {
+                                empty_rows = 0;
+                            }
+                        }
+                    }
                 }
+                if roomy && denim.store.pages_out > 0 {
+                    let mut left = RECALL_BATCH;
+                    let ts: Vec<u32> = denim.runs.iter().filter(|r| r.out > 0).map(|r| r.target).collect();
+                    for t in ts { if left == 0 { break; } let n = denim.bring_back(t, left, false); left -= n; denim.recalled += n as u64; }
+                }
+                let mut returned = 0;
+                let spare = denim.store.spare();
+                if (denim.store.bytes == 0 && denim.store.slabs > 0)
+                    || (spare >= 64 * m::PAGE && spare >= denim.store.bytes / 8)
+                {
+                    let Denim { store, runs, .. } = &mut denim;
+                    returned = store.compact(runs);
+                }
+                if (denim.outs, denim.ins, denim.store.returned) != shown || returned > 0 {
+                    shown = (denim.outs, denim.ins, denim.store.returned);
+                    let s = &denim.store;
+                    // `faults`: the pages that came back because the program touched them.
+                    serial_println!("[denim.round] outs={} ins={} pages_out={} slab_bytes={} store_pages={} saved_pages={} pressure={} faults={} recalled={} returned={} holes={} stays={} runs={}",
+                        denim.outs, denim.ins, s.pages_out, s.bytes, s.slabs, s.pages_out as i64 - s.slabs as i64, pressure, denim.faults,
+                        denim.recalled, s.returned, s.holes.len(), denim.stays, denim.runs.iter().filter(|r| r.out > 0).count());
+                }
+                next = now + ticks;
             }
-            if roomy && denim.store.pages_out > 0 {
-                let mut left = RECALL_BATCH;
-                let ts: Vec<u32> = denim.runs.iter().filter(|r| r.out > 0).map(|r| r.target).collect();
-                for t in ts { if left == 0 { break; } let n = denim.bring_back(t, left, false); left -= n; denim.recalled += n as u64; }
-            }
-            let mut returned = 0;
-            let spare = denim.store.spare();
-            if (denim.store.bytes == 0 && denim.store.slabs > 0)
-                || (spare >= 64 * m::PAGE && spare >= denim.store.bytes / 8)
-            {
-                let Denim { store, runs, .. } = &mut denim;
-                returned = store.compact(runs);
-            }
-            if (denim.outs, denim.ins, denim.store.returned) != shown || returned > 0 {
-                shown = (denim.outs, denim.ins, denim.store.returned);
-                let s = &denim.store;
-                // `faults`: the pages that came back because the program touched them.
-                serial_println!("[denim.round] outs={} ins={} pages_out={} slab_bytes={} store_pages={} saved_pages={} pressure={} faults={} recalled={} returned={} holes={} stays={} runs={}",
-                    denim.outs, denim.ins, s.pages_out, s.bytes, s.slabs, s.pages_out as i64 - s.slabs as i64, pressure, denim.faults,
-                    denim.recalled, s.returned, s.holes.len(), denim.stays, denim.runs.iter().filter(|r| r.out > 0).count());
-            }
-            next = now + ticks;
         }
-        let _ = sex_pdx::sys_wait_self_ticks(if denim.waiting.is_empty() { 64 } else { 8 });
+        if targets.is_empty() && denim.waiting.is_empty() {
+            sex_pdx::sys_wait_self();
+        } else {
+            let _ = sex_pdx::sys_wait_self_ticks(if denim.waiting.is_empty() { 64 } else { 8 });
+        }
     }
 }

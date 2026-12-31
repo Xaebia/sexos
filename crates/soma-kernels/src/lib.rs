@@ -22,6 +22,7 @@
 extern crate alloc;
 
 pub mod math;
+pub mod moba_m_cache;
 pub mod ops;
 pub mod quant;
 pub mod spirv;
@@ -39,6 +40,10 @@ pub enum KernelError {
     InvalidParameter,
 }
 
+pub use moba_m_cache::{
+    should_use_rolling, FetchOutcome, RollingFootprint, RollingMemorCache, XnorBlockRouter,
+    DEFAULT_HOT_CHUNKS, DEFAULT_XNOR_ROUTER_SEED, MIN_RECOMMENDED_ROLLING_CTX, MOBA_CHUNK_TOKENS,
+};
 pub use ops::{
     fnords_recover_step, rms_norm, rms_norm_batch, rope_inplace, rope_inv_freqs, BaseWeights,
     LoraCraftAdapter, LoraGradAccum, RopeMode,

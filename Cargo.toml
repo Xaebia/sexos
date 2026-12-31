@@ -735,6 +735,43 @@ opt-level = "s"
 [profile.release.package.spindle]
 opt-level = "s"
 
+# Server and Lite (ultralight) release user programs: strip symbol tables without changing
+# opt-level, artifact paths, or executable segments (kernel and boot services stay unstripped).
+[profile.release.package.ssh]
+strip = true
+[profile.release.package.drag]
+strip = true
+[profile.release.package.tether]
+strip = true
+[profile.release.package.term]
+strip = true
+[profile.release.package.play]
+strip = true
+[profile.release.package.files]
+strip = true
+[profile.release.package.settings]
+strip = true
+[profile.release.package.store]
+strip = true
+[profile.release.package.view]
+strip = true
+[profile.release.package.quil-app]
+strip = true
+[profile.release.package.jot]
+strip = true
+[profile.release.package.pdf]
+strip = true
+[profile.release.package.chastity]
+strip = true
+[profile.release.package.aftercare]
+strip = true
+[profile.release.package.monitor]
+strip = true
+[profile.release.package.abacus]
+strip = true
+[profile.release.package.calendar]
+strip = true
+
 # Big programs (#305), named by their build stage (sexos_build_spec.toml `profile`).
 # lean: document programs, size-tuned code and no symbols (Spreadeagle 12.2 -> about
 # 10.5 MiB). No LTO: fat LTO saved only 3.5% more and added ~13 min to every CI build.

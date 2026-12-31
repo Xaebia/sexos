@@ -73,20 +73,55 @@ fn pend(bytes: u64) {
         LAST_WRITE = now;
     }
 }
-/// May this change wait for the group commit?
-fn groups(fs: &mut Fs<'static, Disk>, kind: u8, path: &[u8]) -> bool {
-    if !matches!(kind, w::CREATE | w::MKDIR | w::REMOVE | w::RENAME | w::TRUNCATE | w::SET_TIME) { return false; }
-    if fs.statfs().free < GROUP_FREE_MIN { return false; }
-    let small = |fs: &mut Fs<'static, Disk>, p: &[u8]| fs.open(p).map_or(true, |st| st.size <= GROUP_FILE_MAX);
+/// May this change wait for the group commit? Returns `(grouped, pre_open)` where
+/// `pre_open` carries the already-performed `fs.open` for `REMOVE`/`TRUNCATE` (the target)
+/// or `RENAME` (the destination `b`) so later checks reuse it without extra B+tree walks.
+/// `CREATE`, `MKDIR`, and `SET_TIME` never free blocks, so they skip `fs.open` entirely.
+fn plan_group(
+    fs: &mut Fs<'static, Disk>,
+    kind: u8,
+    path: &[u8],
+    rename_halves: Option<(&[u8], &[u8])>,
+) -> (bool, Option<Result<sexfs::Stat, Error>>) {
+    if !matches!(kind, w::CREATE | w::MKDIR | w::REMOVE | w::RENAME | w::TRUNCATE | w::SET_TIME) {
+        return (false, None);
+    }
+    if fs.statfs().free < GROUP_FREE_MIN { return (false, None); }
     let outside = |p: &[u8]| crate::volumes::owns(p) || crate::home::owns(p) || p == sex_pdx::home_lock::IMAGE;
     match kind {
         w::RENAME => {
-            let Some(i) = path.iter().position(|b| *b == 0) else { return false };
-            let (a, b) = (&path[..i], &path[i + 1..]);
-            !outside(a) && !outside(b) && small(fs, b)
+            let Some((a, b)) = rename_halves else { return (false, None) };
+            if outside(a) || outside(b) { return (false, None); }
+            let dst = fs.open(b);
+            let ok = dst.as_ref().map_or(true, |st| st.size <= GROUP_FILE_MAX);
+            (ok, Some(dst))
         }
-        _ => !outside(path) && small(fs, path),
+        w::CREATE | w::MKDIR | w::SET_TIME => (!outside(path), None),
+        w::REMOVE | w::TRUNCATE => {
+            if outside(path) { return (false, None); }
+            let st = fs.open(path);
+            let ok = st.as_ref().map_or(true, |st| st.size <= GROUP_FILE_MAX);
+            (ok, Some(st))
+        }
+        _ => (false, None),
     }
+}
+/// Matches `sexfs::Fs::parent_from`'s final-component validation so `REMOVE`/`RENAME`
+/// `NotFound` short-circuits preserve exact `Error::Name` precedence on `.` / `..` / `/`.
+fn last_component_valid(path: &[u8]) -> bool {
+    let start = path.iter().position(|b| *b != b'/').unwrap_or(path.len());
+    let end = path.iter().rposition(|b| *b != b'/').map_or(start, |i| i + 1);
+    let trimmed = &path[start..end.max(start)];
+    if trimmed.is_empty() { return false; }
+    let name = match trimmed.iter().rposition(|b| *b == b'/') {
+        Some(i) => &trimmed[i + 1..],
+        None => trimmed,
+    };
+    !name.is_empty()
+        && name.len() <= sexfs::NAME_MAX
+        && name != b"."
+        && name != b".."
+        && !name.iter().any(|b| *b == b'/' || *b == 0)
 }
 /// `groups` for a request through a handle (`handles`), which knows the objects by id:
 /// `freed` is what the change may free (the file cut, removed or replaced).
@@ -117,6 +152,7 @@ pub(crate) fn grouped_failed(fs: &mut Fs<'static, Disk>, kind: u8, e: Error) {
     let lost = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(UNCOMMITTED), 0) };
     if lost != 0 { sex_pdx::serial_record!("[files.fs.group.lost] kind={} waiting={} error={:?}", kind, lost, e); }
     let _ = fs.rollback();
+    crate::versions::reset_cache();
     forget_stats(None);
 }
 /// Uncommitted writes are waiting: the server polls rather than blocks until they commit.
@@ -227,6 +263,21 @@ pub fn organize_idle() {
 pub(crate) fn forget_all_stats() { forget_stats(None) }
 /// Clients' regions, found once: (address, 0 until looked up, u64::MAX if absent).
 static mut REGIONS: [u64; 64] = [0; 64];
+/// Bitmask of clients whose `stat_cache` may hold entries (bit `i` = client `i`).
+/// Starts all-ones so a restarted Files sweeps any pre-restart client caches on mount.
+static mut STAT_CACHE_NONEMPTY: u64 = u64::MAX;
+#[inline]
+fn stat_cache_mark(index: usize) {
+    if index < 64 { unsafe { *core::ptr::addr_of_mut!(STAT_CACHE_NONEMPTY) |= 1u64 << index; } }
+}
+#[inline]
+fn stat_cache_clear_bit(index: usize) {
+    if index < 64 { unsafe { *core::ptr::addr_of_mut!(STAT_CACHE_NONEMPTY) &= !(1u64 << index); } }
+}
+#[inline]
+fn stat_cache_any_nonempty() -> bool {
+    unsafe { *core::ptr::addr_of!(STAT_CACHE_NONEMPTY) != 0 }
+}
 // Files serves requests serially. Device counters are sampled only around an
 // authenticated client's READ, never exposed as other clients' global activity.
 static mut DEVICE_READ_CALLS: u64 = 0;
@@ -253,11 +304,45 @@ fn client_cache(index: usize) -> Option<&'static [u8]> {
 /// everything, before the change can be seen. Only Files' own answers are touched,
 /// never a client's data.
 fn forget_stats(file: Option<u64>) {
+    forget_stats_ids(file.map(|id| (id, None)));
+}
+/// Clears entries for up to two file ids (`a`, optional `b`) across clients with non-empty
+/// stat caches, without wiping unrelated cached entries.
+fn forget_stats_pair(a: u64, b: Option<u64>) {
+    forget_stats_ids(Some((a, b)));
+}
+fn forget_stats_ids(ids: Option<(u64, Option<u64>)>) {
     static mut CLEARED: u64 = 0;
-    for index in 0..w::PROGRAM_INDEX_BASE + PROGRAM_ROWS {
+    let limit = w::PROGRAM_INDEX_BASE + PROGRAM_ROWS;
+    let mut mask = unsafe { *core::ptr::addr_of!(STAT_CACHE_NONEMPTY) };
+    if mask == 0 { return; }
+    if ids.is_none() {
+        unsafe { *core::ptr::addr_of_mut!(STAT_CACHE_NONEMPTY) = 0; }
+    }
+    while mask != 0 {
+        let index = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if index >= limit { break; }
         if let Some(cache) = client_cache(index) {
-            let n = w::stat_cache::forget(cache, file) as u64;
-            unsafe { CLEARED += n; if n != 0 && CLEARED.is_power_of_two() { sex_pdx::serial_record!("[files.stat_cache.forget] cleared={}", CLEARED); } }
+            let n = match ids {
+                None => w::stat_cache::forget(cache, None) as u64,
+                Some((a, None)) => w::stat_cache::forget(cache, Some(a)) as u64,
+                Some((a, Some(b))) => {
+                    w::stat_cache::forget(cache, Some(a)) as u64
+                        + if b != a { w::stat_cache::forget(cache, Some(b)) as u64 } else { 0 }
+                }
+            };
+            if n != 0 {
+                unsafe {
+                    CLEARED += n;
+                    let total = CLEARED;
+                    if total.is_power_of_two() {
+                        sex_pdx::serial_record!("[files.stat_cache.forget] cleared={}", total);
+                    }
+                }
+            }
+        } else if ids.is_some() {
+            stat_cache_clear_bit(index);
         }
     }
 }
@@ -650,6 +735,12 @@ pub(crate) mod direct {
     use sex_pdx::SLOT_BLOCK_BUFFER;
     use alloc::vec::Vec;
     use sex_pdx::fs as w;
+    /// Maximum blocks/runs in a single `DIRECT_MAX` (32 MiB) direct read (8,192 × 16 B = 128 KiB each).
+    /// Stored in static BSS rather than the stack to avoid bloating `sexfiles`'s stack frame,
+    /// matching the single-threaded ownership of `super::OWN`.
+    const MAX_DIRECT_BLOCKS: usize = (w::DIRECT_MAX / BLOCK as u64) as usize;
+    static mut DIRECT_MAP: [(u64, u64); MAX_DIRECT_BLOCKS] = [(0, 0); MAX_DIRECT_BLOCKS];
+    static mut DIRECT_RUNS: [(u64, u64); MAX_DIRECT_BLOCKS] = [(0, 0); MAX_DIRECT_BLOCKS];
     static mut ASKED: Option<u32> = None;
     /// Read failures since start; after a few, direct reads stop until Files restarts.
     static mut FAILED: u32 = 0;
@@ -667,24 +758,41 @@ pub(crate) mod direct {
         if va == 0 || va % block != 0 || offset % block != 0 || offset >= size { return None; }
         // Whole blocks only: the file's partial last block goes as an ordinary READ.
         let room = ((data.len() - 16) / 8) as u64;
-        let want = (length.min(w::DIRECT_MAX).min(size - offset) / block).min(room) as usize;
+        let want = (length.min(w::DIRECT_MAX).min(size - offset) / block)
+            .min(room)
+            .min(MAX_DIRECT_BLOCKS as u64) as usize;
         if want == 0 { return None; }
         let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
         let t0 = tsc();
-        let mut map: Vec<(u64, u64)> = Vec::new();
-        if map.try_reserve_exact(want).is_err() { return None; }
-        map.resize(want, (0, 0));
+        assert!(want <= MAX_DIRECT_BLOCKS);
+        // SAFETY: `sexfiles` serves requests single-threaded (matching `super::OWN`),
+        // `want <= MAX_DIRECT_BLOCKS` is enforced above, and `DIRECT_MAP` is a statically
+        // initialized `[(u64, u64); MAX_DIRECT_BLOCKS]` buffer with no other live alias.
+        let map = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(DIRECT_MAP).cast::<(u64, u64)>(),
+                want,
+            )
+        };
         // The ordinary-read staging buffer is private to this one Files
         // request. Direct DMA leaves it free for SexFS tree read-ahead.
         let scratch = unsafe { &mut *core::ptr::addr_of_mut!(super::OWN) };
-        let n = fs.block_map_with_scratch(id, offset / block, &mut map, scratch).ok()?;
-        if n == 0 || fs.device().direct_offset(0).is_none() { return None; }
+        let n = fs.block_map_with_scratch(id, offset / block, map, scratch).ok()?;
+        if n == 0 || n > map.len() || fs.device().direct_offset(0).is_none() { return None; }
         let t1 = tsc();
         let device_address = lend(client, va, n as u64 * block)?;
         let t2 = tsc();
         // The file's blocks as runs of side-by-side blocks on the disk.
-        let runs = runs_of(&map[..n], |b| fs.device().direct_offset(b));
-        let mut status = runs.as_deref().map_or(u64::MAX, |r| read_runs(r, n as u64 * block, device_address));
+        // SAFETY: single-threaded request ownership; `DIRECT_RUNS` holds `MAX_DIRECT_BLOCKS`
+        // initialized `(u64, u64)` entries and is disjoint from `DIRECT_MAP` and `super::OWN`.
+        let runs_buf = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::addr_of_mut!(DIRECT_RUNS).cast::<(u64, u64)>(),
+                MAX_DIRECT_BLOCKS,
+            )
+        };
+        let runs = runs_into(&map[..n], runs_buf, |b| fs.device().direct_offset(b));
+        let mut status = runs.map_or(u64::MAX, |r| read_runs(r, n as u64 * block, device_address));
         if status == u64::MAX {
             // One call per run: a SexDrive without run lists, or a list too long to send.
             let run_max = (sex_pdx::fs::DEVICE_RUN / block) as usize;
@@ -806,17 +914,26 @@ pub(crate) mod direct {
     static mut LISTED: u64 = 0;
     /// SexDrive answered a run list as an unknown command: one call per run from now on.
     static mut NO_LISTS: bool = false;
-    /// `map`'s blocks as (device byte offset, bytes) runs of side-by-side blocks; None if
-    /// a block has no device offset.
-    pub fn runs_of(map: &[(u64, u64)], mut device: impl FnMut(u64) -> Option<u64>) -> Option<Vec<(u64, u64)>> {
+    /// Fills `out` with `map`'s blocks as `(device byte offset, bytes)` runs of side-by-side
+    /// blocks; returns `None` if a block has no device offset or `out` is too small.
+    pub fn runs_into<'a>(
+        map: &[(u64, u64)],
+        out: &'a mut [(u64, u64)],
+        mut device: impl FnMut(u64) -> Option<u64>,
+    ) -> Option<&'a [(u64, u64)]> {
         let block = BLOCK as u64;
-        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut len = 0usize;
         for (i, (b, _)) in map.iter().enumerate() {
-            if i > 0 && *b == map[i - 1].0 + 1 { if let Some(last) = runs.last_mut() { last.1 += block; continue; } }
-            runs.push((device(*b)?, block));
+            if i > 0 && *b == map[i - 1].0 + 1 && len > 0 {
+                out[len - 1].1 += block;
+                continue;
+            }
+            if len >= out.len() { return None; }
+            out[len] = (device(*b)?, block);
+            len += 1;
         }
-        unsafe { RUNS += runs.len() as u64; }
-        Some(runs)
+        unsafe { RUNS += len as u64; }
+        Some(&out[..len])
     }
     /// The runs as one SexDrive batch (`BLOCK_READ_DEVICE_RUNS`), the list at the start
     /// of the block buffer. u64::MAX: not sent, read run by run instead.
@@ -1032,7 +1149,9 @@ pub fn home_unlock_from_lock_screen(password: &[u8]) -> Option<u8> {
     if crate::home::control(fs, sex_pdx::home_lock::STATE, 0, &[]) != Ok(sex_pdx::home_lock::STATE_LOCKED) { return None; }
     if writes_pending() { commit_writes(fs); }
     forget_stats(None);
-    Some(match crate::home::control(fs, sex_pdx::home_lock::UNLOCK, 0, password) { Ok(_) => w::OK, Err(st) => st })
+    let r = crate::home::control(fs, sex_pdx::home_lock::UNLOCK, 0, password);
+    crate::versions::reset_cache();
+    Some(match r { Ok(_) => w::OK, Err(st) => st })
 }
 fn bring_up() -> State {
     let sectors = DiskFs::diskfs_block_call(sex_pdx::BLOCK_CAPACITY, 0, 0, 0);
@@ -1054,6 +1173,7 @@ fn bring_up() -> State {
 const DEVICE_MIN_SECTORS: u64 = 2048;
 fn bring_up_on(sectors: u64) -> State {
     ahead::forget();
+    crate::versions::reset_cache();
     if sectors < w::MIN_SECTORS {
         unsafe { FS_BASE_LBA = w::BASE_LBA; }
         sex_pdx::serial_record!("[files.fs.absent] sectors={}", sectors);
@@ -1370,6 +1490,7 @@ pub(super) fn install_recording_binding(task:Option<u32>){
     let binding=task.and_then(recording_binding);
     handles::forget(w::PROGRAM_INDEX_BASE+index);
     if let Some(cache)=client_cache(w::PROGRAM_INDEX_BASE+index){w::stat_cache::forget(cache,None);}
+    stat_cache_clear_bit(w::PROGRAM_INDEX_BASE+index);
     unsafe{
         (*core::ptr::addr_of_mut!(BINDINGS))[index]=binding;
         (*core::ptr::addr_of_mut!(PICKS))[index]=None;
@@ -1577,6 +1698,7 @@ pub fn bind(target: u32, task: u32) {
     }
     let args = unsafe { &mut *core::ptr::addr_of_mut!(LOADED_ARGS) };
     if let Some(cache) = client_cache(w::PROGRAM_INDEX_BASE + index) { w::stat_cache::forget(cache, None); }
+    stat_cache_clear_bit(w::PROGRAM_INDEX_BASE + index);
     unsafe { (*core::ptr::addr_of_mut!(OFFERS))[index] = None; }
     let system = unsafe { core::mem::take(&mut *core::ptr::addr_of_mut!(LOADED_SYSTEM)) };
     bindings[index] = Some(Binding { task, root, len, system, args: args.0, args_len: core::mem::take(&mut args.1), picked: [0; PICKED_MAX], picked_len: 0 });
@@ -2176,7 +2298,12 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     }
     // A client found now may have been absent when Files last looked: keep it, so its
     // cache is cleared with the others.
-    if let Some(slot) = unsafe { (*core::ptr::addr_of_mut!(REGIONS)).get_mut(index) } { *slot = view.virtual_address; }
+    if let Some(slot) = unsafe { (*core::ptr::addr_of_mut!(REGIONS)).get_mut(index) } {
+        if *slot != view.virtual_address {
+            *slot = view.virtual_address;
+            stat_cache_mark(index);
+        }
+    }
     let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
     if matches!(state, State::Untried) {
         *state = bring_up();
@@ -2327,6 +2454,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         region[w::PATH_BYTES..w::PATH_BYTES + n].fill(0);
         forget_stats(None);
         let result = crate::home::control(fs, r.kind, r.offset, &secret[..n]);
+        crate::versions::reset_cache();
         secret.fill(0);
         return match result { Ok(v) => w::reply(r.seq, w::OK, v), Err(st) => w::reply(r.seq, st, 0) };
     }
@@ -2449,22 +2577,17 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     // waiting writes first, so its own rollback can only undo itself.
     let read_only = matches!(r.kind, w::STAT | w::LIST | w::READ | w::STATFS | w::LOCK | w::VERSIONS | w::VERSION_READ);
     let path = &path[..path_len];
-    let grouped = groups(fs, r.kind, path);
+    let rename_halves = matches!(r.kind, w::RENAME | w::MOVE_IF_ID | w::ORGANIZE_MOVE | w::SAVE_VERSION)
+        .then(|| path.iter().position(|b| *b == 0))
+        .flatten()
+        .map(|i| (&path[..i], &path[i + 1..]));
+    let (grouped, pre_open) = plan_group(fs, r.kind, path, rename_halves);
     let batched = r.kind == w::WRITE || grouped;
     if !read_only && !batched && writes_pending() {
         commit_writes(fs);
         if fs.has_changes() { return w::reply(r.seq, w::IO, 0); }
     }
     if r.kind == w::LOCK { return w::reply(r.seq, lock(fs, index, program, r.offset, path), 0); }
-    // Before anything changes: forget what clients were told about it.
-    match r.kind {
-        w::STAT | w::LIST | w::READ | w::STATFS | w::SYNC | w::PREPARE | w::VERSIONS | w::VERSION_READ => {}
-        // By file id, so every spelling of the path (`a//b`, `a/b/`) is cleared.
-        w::WRITE | w::TRUNCATE | w::CREATE | w::MKDIR => { if let Ok(st) = fs.open(path) { forget_stats(Some(st.id)); } }
-        _ => forget_stats(None),
-    }
-    // Other systems' volumes, under /media.
-    let rename_halves = matches!(r.kind, w::RENAME | w::MOVE_IF_ID | w::ORGANIZE_MOVE | w::SAVE_VERSION).then(|| path.iter().position(|b| *b == 0)).flatten().map(|i| (&path[..i], &path[i + 1..]));
     // Checked (organizer) moves stay inside the SexOS filesystem: never into, out of or
     // within another volume or the encrypted home, whose files have other identities.
     if matches!(r.kind, w::MOVE_IF_ID | w::ORGANIZE_MOVE) {
@@ -2476,6 +2599,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         if crate::volumes::owns(path) || crate::home::owns(path) { return w::reply(r.seq, w::OTHER_DISK, 0); }
         return match crate::organize::request(fs, r, path, data) { Ok(v) => w::reply(r.seq, w::OK, v), Err(st) => w::reply(r.seq, st, 0) };
     }
+    // Other systems' volumes, under /media.
     let media = match (r.kind, rename_halves) {
         (w::MOUNT, _) => Some(crate::volumes::mount(fs, path, data)),
         (w::UNMOUNT, _) => Some(crate::volumes::unmount(fs, path)),
@@ -2489,6 +2613,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         _ => None,
     };
     if let Some(result) = media {
+        if matches!(r.kind, w::MOUNT | w::UNMOUNT) { forget_stats(None); }
         if let (w::RENAME, Some((a, b)), Ok(_)) = (r.kind, rename_halves, &result) { locks_follow(a, b); }
         return match result { Ok(value) => w::reply(r.seq, w::OK, value), Err(status) => w::reply(r.seq, status, 0) };
     }
@@ -2508,9 +2633,87 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
     }
     // Its sealed file changes only through it.
     if !read_only && (path == sex_pdx::home_lock::IMAGE || rename_halves.is_some_and(|(_, b)| b == sex_pdx::home_lock::IMAGE)) { return w::reply(r.seq, w::DENIED, 0); }
-    // A mounted image changes only through its volume.
-    if matches!(r.kind, w::WRITE | w::TRUNCATE | w::REMOVE) && fs.open(path).is_ok_and(|st| crate::volumes::busy(st.id)) {
-        return w::reply(r.seq, w::DENIED, 0);
+    // System-disk preflight: reuse `pre_open`, avoid stat-cache wipes or `.versions` walks
+    // on missing `REMOVE`/`RENAME`, enforce mounted-image protection, and clear only affected
+    // stat-cache ids before the mutation runs.
+    let mut run_hint = RunHint::None;
+    match r.kind {
+        w::STAT | w::LIST | w::READ | w::STATFS | w::SYNC | w::PREPARE | w::VERSIONS | w::VERSION_READ => {}
+        // CREATE/MKDIR fail with Exists if already present and do not alter parent dir stats.
+        w::CREATE | w::MKDIR => {}
+        w::REMOVE => {
+            let target = match pre_open { Some(res) => res, None => fs.open(path) };
+            match target {
+                Err(Error::NotFound) => {
+                    // Do not wipe stat_cache or walk `.versions`; fall through to `unlink_in`
+                    // so normal misses return NotFound with zero side effects while dangling
+                    // dirents (entry present, inode missing) remain removable.
+                    run_hint = RunHint::RemoveMissing;
+                }
+                Err(Error::NotDir) if last_component_valid(path) => return w::reply(r.seq, w::NOT_DIR, 0),
+                Ok(st) => {
+                    if crate::volumes::busy(st.id) { return w::reply(r.seq, w::DENIED, 0); }
+                    if st.kind == Kind::File { forget_stats(Some(st.id)); } else { forget_stats(None); }
+                    run_hint = RunHint::Opened(st);
+                }
+                Err(_) => {}
+            }
+        }
+        w::RENAME => {
+            if let Some((a, b)) = rename_halves {
+                if stat_cache_any_nonempty() {
+                    match fs.open(a) {
+                        Err(Error::NotFound) if last_component_valid(a) => return w::reply(r.seq, w::NOT_FOUND, 0),
+                        Ok(src) => {
+                            let dst = match pre_open { Some(res) => res, None => fs.open(b) };
+                            if src.kind == Kind::File {
+                                if !dst.as_ref().is_ok_and(|d| d.kind == Kind::Dir) {
+                                    forget_stats_pair(src.id, dst.ok().filter(|d| d.id != src.id).map(|d| d.id));
+                                }
+                            } else {
+                                forget_stats(None);
+                            }
+                            run_hint = RunHint::Opened(src);
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        w::WRITE => {
+            let total = r.length as usize;
+            if total <= data.len() && total <= w::DATA_MAX {
+                match fs.open(path) {
+                    Ok(st) => {
+                        if crate::volumes::busy(st.id) { return w::reply(r.seq, w::DENIED, 0); }
+                        forget_stats(Some(st.id));
+                        run_hint = RunHint::Opened(st);
+                    }
+                    Err(e) => return w::reply(r.seq, status(e), 0),
+                }
+            }
+        }
+        w::TRUNCATE => {
+            let target = match pre_open { Some(res) => res, None => fs.open(path) };
+            match target {
+                Ok(st) => {
+                    if crate::volumes::busy(st.id) { return w::reply(r.seq, w::DENIED, 0); }
+                    forget_stats(Some(st.id));
+                    run_hint = RunHint::Opened(st);
+                }
+                Err(e) => return w::reply(r.seq, status(e), 0),
+            }
+        }
+        w::SET_TIME => {
+            match fs.open(path) {
+                Ok(st) => {
+                    forget_stats(Some(st.id));
+                    run_hint = RunHint::Opened(st);
+                }
+                Err(e) => return w::reply(r.seq, status(e), 0),
+            }
+        }
+        _ => forget_stats(None),
     }
     if r.kind == w::SYNC { crate::volumes::sync_all(fs); crate::home::sync(fs); }
     let edits = fs.edits();
@@ -2519,14 +2722,20 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
         let Some(owner) = current_ticket_owner(caller) else { return w::reply(r.seq, w::DENIED, 0); };
         Some(owner)
     } else { None };
-    let result = run(fs, r, path, data, owner);
+    let result = run(fs, r, path, data, owner, run_hint);
     unsafe { GROUPED = false; }
     if r.kind == w::STAT && result.is_ok() {
         let word = |i: usize| u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap());
         w::stat_cache::fill(cache, &spelled[..spelled_len], word(3), word(0) != 0, word(1), word(2), word(3));
+        stat_cache_mark(index);
     }
     match result {
         Ok(value) => {
+            // Dangling dirent removed after `fs.open` saw `NotFound`: invalidate caches defensively.
+            if matches!(run_hint, RunHint::RemoveMissing) {
+                image_cache::invalidate_path(path);
+                forget_stats(None);
+            }
             if grouped || (batched && value != 0) {
                 pend(if grouped { 1 } else { value as u64 });
                 // A rename is how a save is published (write the saving name, rename it
@@ -2549,6 +2758,7 @@ fn handle_request(index: usize, program: Option<usize>, caller: u32, r: w::Reque
                 let lost = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(UNCOMMITTED), 0) };
                 if lost != 0 { sex_pdx::serial_record!("[files.fs.group.lost] kind={} waiting={} error={:?}", r.kind, lost, e); }
                 let _ = fs.rollback();
+                crate::versions::reset_cache();
                 forget_stats(None);
             }
             w::reply(r.seq, status(e), 0)
@@ -2840,23 +3050,37 @@ pub fn read_ticket(ticket: u64, requester: u32, image: &mut [u8]) -> (Program, O
         .and_then(sex_pdx::program_store::pack_name);
     match found { Program::Absent => (Program::Absent, store_name), other => (other, None) }
 }
-fn run(fs: &mut Fs<'static, Disk>, r: w::Request, path: &[u8], data: &mut [u8], owner: Option<TicketOwner>) -> Result<u32, Error> {
+/// Preflight state passed from `handle` into `run`/`run_from_hint` to avoid duplicate
+/// `fs.open` walks while preserving exact semantics for dangling dirents on `REMOVE`.
+#[derive(Clone, Copy)]
+enum RunHint {
+    None,
+    Opened(sexfs::Stat),
+    /// `REMOVE` saw `fs.open(path) == Err(Error::NotFound)`: skip `versions::follow_remove`
+    /// and `image_cache::invalidate_path`, but still invoke `fs.unlink_in` so any dangling
+    /// dirent (missing inode) left by a cut-short write can still be removed.
+    RemoveMissing,
+}
+fn run(fs: &mut Fs<'static, Disk>, r: w::Request, path: &[u8], data: &mut [u8], owner: Option<TicketOwner>, pre: RunHint) -> Result<u32, Error> {
     // Test builds only: a path that makes Files fall over, to show it comes back.
     if option_env!("SEXOS_FILES_CRASH_PROBE").is_some() && path == b"/crash.probe" {
         sex_pdx::serial_record!("[files.crash.probe]");
         unsafe { core::ptr::write_volatile(8 as *mut u8, 1) };
     }
     if r.kind == w::PREPARE { return prepare(fs, r, path, data, owner); }
-    run_on(fs, r, path, data)
+    run_from_hint(fs, r, sexfs::ROOT, path, sexfs::ROOT, data, pre)
 }
 /// The requests every SexOS filesystem answers alike: the system disk's, and home's.
 pub fn run_on<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, path: &[u8], data: &mut [u8]) -> Result<u32, Error> {
-    run_from(fs, r, sexfs::ROOT, path, sexfs::ROOT, data)
+    run_from_hint(fs, r, sexfs::ROOT, path, sexfs::ROOT, data, RunHint::None)
 }
 /// The same requests with `path` walked from the object `base`, which the caller holds
 /// by id (`handles`); a RENAME's second half is walked from `to_base`. `r.kind` is the
 /// plain kind (no `w::AT`), or `w::OPEN`.
 pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: u64, path: &[u8], to_base: u64, data: &mut [u8]) -> Result<u32, Error> {
+    run_from_hint(fs, r, base, path, to_base, data, RunHint::None)
+}
+fn run_from_hint<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: u64, path: &[u8], to_base: u64, data: &mut [u8], pre: RunHint) -> Result<u32, Error> {
     let stat_out = |st: sexfs::Stat, data: &mut [u8]| {
         data[..8].copy_from_slice(&((st.kind == Kind::Dir) as u64).to_le_bytes());
         data[8..16].copy_from_slice(&st.size.to_le_bytes());
@@ -2911,13 +3135,35 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
         w::CREATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } fs.create_in(base, path, now)?; settle(fs)?; Ok(0) }
         // A document's history (`.versions`) is kept by path: it follows removes and
         // renames by path; one through a handle leaves it where it was.
-        w::REMOVE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); crate::versions::follow_remove(fs, path)?; } fs.unlink_in(base, path)?; settle(fs)?; Ok(0) }
+        w::REMOVE => {
+            if base == sexfs::ROOT {
+                match pre {
+                    RunHint::RemoveMissing => {}
+                    RunHint::Opened(st) => {
+                        image_cache::invalidate_path(path);
+                        crate::versions::follow_remove_known(fs, path, st.id, st.kind == Kind::Dir)?;
+                    }
+                    RunHint::None => {
+                        image_cache::invalidate_path(path);
+                        crate::versions::follow_remove(fs, path)?;
+                    }
+                }
+            }
+            fs.unlink_in(base, path)?;
+            settle(fs)?;
+            Ok(0)
+        }
         w::RENAME => {
             let split = path.iter().position(|b| *b == 0).ok_or(Error::Name)?;
             if base == sexfs::ROOT { image_cache::invalidate_path(&path[..split]); }
             if to_base == sexfs::ROOT { image_cache::invalidate_path(&path[split + 1..]); }
             fs.rename_in(base, &path[..split], to_base, &path[split + 1..])?;
-            if base == sexfs::ROOT && to_base == sexfs::ROOT { crate::versions::follow_rename(fs, &path[..split], &path[split + 1..], now)?; }
+            if base == sexfs::ROOT && to_base == sexfs::ROOT {
+                match pre {
+                    RunHint::Opened(st) => crate::versions::follow_rename_known(fs, &path[..split], &path[split + 1..], st.kind == Kind::Dir, now)?,
+                    RunHint::None | RunHint::RemoveMissing => crate::versions::follow_rename(fs, &path[..split], &path[split + 1..], now)?,
+                }
+            }
             settle(fs)?;
             Ok(0)
         }
@@ -2970,7 +3216,7 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             let total = r.length as usize;
             let own = unsafe { &mut *core::ptr::addr_of_mut!(OWN) };
             if total > data.len() || total > own.len() { return Err(Error::TooBig); }
-            let st = fs.open_in(base, path)?;
+            let st = match pre { RunHint::Opened(st) => st, _ => fs.open_in(base, path)? };
             if base == sexfs::ROOT { image_cache::invalidate_path(path); }
             own[..total].copy_from_slice(&data[..total]);
             // sexfs ends the write short after progress, as Linux does, so the counted
@@ -2978,8 +3224,8 @@ pub fn run_from<D: sexfs::Device>(fs: &mut Fs<'static, D>, r: w::Request, base: 
             let spans = [sexfs::IoSpan { offset: r.offset, data: &own[..total] }];
             Ok(fs.write_vectored(st.id, &spans, now)? as u32)
         }
-        w::TRUNCATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } let st = fs.open_in(base, path)?; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
-        w::SET_TIME => { let st = fs.open_in(base, path)?; fs.set_mtime(st.id, r.offset)?; settle(fs)?; Ok(0) }
+        w::TRUNCATE => { if base == sexfs::ROOT { image_cache::invalidate_path(path); } let st = match pre { RunHint::Opened(st) => st, _ => fs.open_in(base, path)? }; fs.truncate(st.id, r.offset, now)?; settle(fs)?; Ok(0) }
+        w::SET_TIME => { let st = match pre { RunHint::Opened(st) => st, _ => fs.open_in(base, path)? }; fs.set_mtime(st.id, r.offset)?; settle(fs)?; Ok(0) }
         w::SYNC => { fs.commit()?; Ok(0) }
         w::STATFS => {
             let s = fs.statfs();

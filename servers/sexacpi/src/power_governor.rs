@@ -86,6 +86,161 @@ pub struct SomaAppliedHint {
     pub directive: AcpiSomaDirective,
 }
 
+/// Default minimum interval between periodic `[soma.acpi]` serial telemetry lines (ms).
+pub const DEFAULT_BST_LOG_INTERVAL_MS: u64 = 10_000;
+
+/// Outcome returned by [`BstPairTracker::observe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BstPairOutcome {
+    /// Governor is in [`AdvisoryMode::Off`]; zero gate mutation and zero serial output.
+    OffBaseline {
+        /// Latest real stock discharging rate captured from `_BST`, if any.
+        baseline_mw: Option<u32>,
+    },
+    /// Non-`Off` mode, but no real `(stock_mw, soma_mw)` pair was recorded
+    /// (missing baseline, on AC, charging, or `rate_mw` is `None`/`0`/out-of-range).
+    Skipped {
+        mode: AdvisoryMode,
+        thermal_tripped: bool,
+    },
+    /// A real discharging `(stock_mw, soma_mw)` pair was recorded into the gate.
+    Recorded {
+        stock_mw: u32,
+        soma_mw: u32,
+        mode_before: AdvisoryMode,
+        mode_after: AdvisoryMode,
+        thermal_violation: bool,
+    },
+}
+
+/// Zero-heap `#![no_std]` live ACPI `_BST` battery-drain pair tracker.
+///
+/// Captures `soma_stock_baseline_mw` **only** from real discharging `_BST` readings
+/// while the governor is in [`AdvisoryMode::Off`]. Never fabricates or synthetically
+/// scales `stock_mw`: when `mode != Off`, it calls
+/// [`AcpiPowerGovernor::record_soma_power_pair`] only when both a real `Off`
+/// baseline and a real discharging `rate_mw > 0` exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BstPairTracker {
+    /// Latest real stock baseline discharge rate (mW) observed in `AdvisoryMode::Off`.
+    pub soma_stock_baseline_mw: Option<u32>,
+    /// Minimum spacing between periodic `[soma.acpi]` serial telemetry lines (ms).
+    pub log_interval_ms: u64,
+    last_log_ms: Option<u64>,
+}
+
+impl Default for BstPairTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BstPairTracker {
+    /// Construct a fresh tracker with no baseline and the default 10s log interval.
+    #[inline]
+    pub const fn new() -> Self {
+        Self::with_log_interval(DEFAULT_BST_LOG_INTERVAL_MS)
+    }
+
+    /// Construct a fresh tracker with an explicit serial telemetry interval (ms).
+    #[inline]
+    pub const fn with_log_interval(log_interval_ms: u64) -> Self {
+        Self {
+            soma_stock_baseline_mw: None,
+            log_interval_ms,
+            last_log_ms: None,
+        }
+    }
+
+    /// Validate a live `_BST` rate reading (`Some(mw)` with `0 < mw <= u32::MAX`).
+    #[inline]
+    pub const fn valid_rate_mw(rate_mw: Option<u64>) -> Option<u32> {
+        match rate_mw {
+            Some(mw) if mw > 0 && mw <= u32::MAX as u64 => Some(mw as u32),
+            _ => None,
+        }
+    }
+
+    /// Observe one live ACPI `_BST` reading and feed `governor` without fabrication.
+    pub fn observe(
+        &mut self,
+        governor: &mut AcpiPowerGovernor,
+        rate_mw: Option<u64>,
+        discharging: bool,
+        thermal_violation: bool,
+    ) -> BstPairOutcome {
+        let mode_before = governor.soma_mode();
+        let live_mw = if discharging {
+            Self::valid_rate_mw(rate_mw)
+        } else {
+            None
+        };
+
+        if mode_before == AdvisoryMode::Off {
+            if let Some(mw) = live_mw {
+                self.soma_stock_baseline_mw = Some(mw);
+            }
+            return BstPairOutcome::OffBaseline {
+                baseline_mw: self.soma_stock_baseline_mw,
+            };
+        }
+
+        if let (Some(stock_mw), Some(soma_mw)) = (self.soma_stock_baseline_mw, live_mw) {
+            let mode_after = governor.record_soma_power_pair(
+                stock_mw as i64,
+                soma_mw as i64,
+                thermal_violation,
+            );
+            return BstPairOutcome::Recorded {
+                stock_mw,
+                soma_mw,
+                mode_before,
+                mode_after,
+                thermal_violation,
+            };
+        }
+
+        let mut thermal_tripped = false;
+        if thermal_violation {
+            let mode_after = governor.record_soma_thermal_violation();
+            thermal_tripped = mode_after == AdvisoryMode::Off || governor.soma_gate().should_kill();
+        }
+        BstPairOutcome::Skipped {
+            mode: governor.soma_mode(),
+            thermal_tripped,
+        }
+    }
+
+    /// Returns `true` when a `[soma.acpi]` serial line should be emitted at `now_ms`.
+    /// Always returns `false` on [`BstPairOutcome::OffBaseline`] (zero noise when `Off`).
+    /// Bypasses rate limiting on immediate reversion to [`AdvisoryMode::Off`].
+    pub fn should_log(&mut self, now_ms: u64, outcome: BstPairOutcome) -> bool {
+        let urgent = match outcome {
+            BstPairOutcome::OffBaseline { .. } => return false,
+            BstPairOutcome::Recorded {
+                mode_before,
+                mode_after,
+                ..
+            } => mode_before != AdvisoryMode::Off && mode_after == AdvisoryMode::Off,
+            BstPairOutcome::Skipped {
+                mode,
+                thermal_tripped,
+            } => thermal_tripped || mode == AdvisoryMode::Off,
+        };
+
+        let due = match self.last_log_ms {
+            None => true,
+            Some(prev) => now_ms.saturating_sub(prev) >= self.log_interval_ms,
+        };
+        if urgent || due {
+            self.last_log_ms = Some(now_ms);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Default critical thermal override threshold (`95.0°C` in millidegrees).
 pub const DEFAULT_CRITICAL_TEMP_MC: i32 = 95 * MC_PER_C;
 
@@ -543,6 +698,19 @@ impl AcpiPowerGovernor {
             thermal_violation,
             &self.soma_switch,
         );
+        self.sync_soma_caches(killed)
+    }
+
+    /// Trips thermal-safety enforcement without recording a synthetic power pair.
+    ///
+    /// Clears cached shadow/applied state if enforcement reverts to `Off`.
+    pub fn record_soma_thermal_violation(&mut self) -> AdvisoryMode {
+        let killed = self.soma_gate.record_thermal_violation(&self.soma_switch);
+        self.sync_soma_caches(killed)
+    }
+
+    #[inline]
+    fn sync_soma_caches(&mut self, killed: bool) -> AdvisoryMode {
         let mode = self.soma_switch.mode();
         if killed || mode == AdvisoryMode::Off {
             self.last_soma_shadow = None;
@@ -1819,5 +1987,146 @@ mod tests {
         assert_eq!(fault_gov.soma_gate().thermal_violations, 1);
         assert!(fault_gov.last_soma_shadow().is_none());
         assert!(fault_gov.last_soma_hint().is_none());
+    }
+
+    #[test]
+    fn bst_pair_tracker_no_synthetic_pairs_when_unqualified() {
+        let mut gov = sample_governor();
+        let mut tracker = BstPairTracker::new();
+
+        // 1. Default Off mode: zero gate pairs and zero serial logs.
+        let off_ac = tracker.observe(&mut gov, Some(15_000), false, false);
+        assert_eq!(off_ac, BstPairOutcome::OffBaseline { baseline_mw: None });
+        assert!(!tracker.should_log(1_000, off_ac));
+        let off_zero = tracker.observe(&mut gov, Some(0), true, false);
+        assert_eq!(off_zero, BstPairOutcome::OffBaseline { baseline_mw: None });
+        let off_none = tracker.observe(&mut gov, None, true, false);
+        assert_eq!(off_none, BstPairOutcome::OffBaseline { baseline_mw: None });
+        assert_eq!(tracker.soma_stock_baseline_mw, None);
+        assert_eq!(gov.soma_gate().pairs, 0);
+
+        // 2. Shadow without any prior Off baseline: never fabricates a pair.
+        gov.set_soma_mode(AdvisoryMode::Shadow);
+        let no_base = tracker.observe(&mut gov, Some(14_000), true, false);
+        assert_eq!(
+            no_base,
+            BstPairOutcome::Skipped {
+                mode: AdvisoryMode::Shadow,
+                thermal_tripped: false,
+            }
+        );
+        assert_eq!(gov.soma_gate().pairs, 0);
+        assert!(tracker.should_log(2_000, no_base));
+        // Rate-limited within 10s window.
+        assert!(!tracker.should_log(3_000, no_base));
+        assert!(tracker.should_log(12_000, no_base));
+
+        // 3. Establish real Off discharging baseline, then verify AC / charging / 0 / None / overflow skip.
+        gov.set_soma_mode(AdvisoryMode::Off);
+        let base = tracker.observe(&mut gov, Some(18_000), true, false);
+        assert_eq!(
+            base,
+            BstPairOutcome::OffBaseline {
+                baseline_mw: Some(18_000)
+            }
+        );
+        assert!(!tracker.should_log(13_000, base));
+        // Zero reading in Off must not clobber valid baseline.
+        let keep = tracker.observe(&mut gov, Some(0), true, false);
+        assert_eq!(
+            keep,
+            BstPairOutcome::OffBaseline {
+                baseline_mw: Some(18_000)
+            }
+        );
+
+        gov.set_soma_mode(AdvisoryMode::Shadow);
+        for (rate, discharging) in [
+            (Some(16_000), false),            // on AC or charging
+            (Some(0), true),                  // zero rate
+            (None, true),                     // absent rate
+            (Some(u32::MAX as u64 + 1), true), // out of u32 range
+        ] {
+            let out = tracker.observe(&mut gov, rate, discharging, false);
+            assert_eq!(
+                out,
+                BstPairOutcome::Skipped {
+                    mode: AdvisoryMode::Shadow,
+                    thermal_tripped: false,
+                }
+            );
+        }
+        assert_eq!(gov.soma_gate().pairs, 0);
+    }
+
+    #[test]
+    fn bst_pair_tracker_records_real_pair_and_reverts_on_thermal_violation() {
+        let mut gov = sample_governor();
+        let mut tracker = BstPairTracker::new();
+
+        // Capture real stock discharging baseline while Off.
+        assert_eq!(
+            tracker.observe(&mut gov, Some(20_000), true, false),
+            BstPairOutcome::OffBaseline {
+                baseline_mw: Some(20_000)
+            }
+        );
+
+        // Switch to Shadow and record real discharging _BST sample -> real regret = -2_000 mW.
+        gov.set_soma_mode(AdvisoryMode::Shadow);
+        let rec = tracker.observe(&mut gov, Some(18_000), true, false);
+        assert_eq!(
+            rec,
+            BstPairOutcome::Recorded {
+                stock_mw: 20_000,
+                soma_mw: 18_000,
+                mode_before: AdvisoryMode::Shadow,
+                mode_after: AdvisoryMode::Shadow,
+                thermal_violation: false,
+            }
+        );
+        assert_eq!(gov.soma_gate().pairs, 1);
+        assert_eq!(gov.soma_gate().wins, 1);
+        assert_eq!(gov.soma_gate().mean_regret_mw(), Some(-2_000));
+        assert!(tracker.should_log(1_000, rec));
+        assert!(!tracker.should_log(5_000, rec));
+
+        // Switch to On and hit thermal_violation WITH a real discharging pair -> immediate kill + revert.
+        gov.set_soma_mode(AdvisoryMode::On);
+        let killed = tracker.observe(&mut gov, Some(19_000), true, true);
+        assert_eq!(
+            killed,
+            BstPairOutcome::Recorded {
+                stock_mw: 20_000,
+                soma_mw: 19_000,
+                mode_before: AdvisoryMode::On,
+                mode_after: AdvisoryMode::Off,
+                thermal_violation: true,
+            }
+        );
+        assert_eq!(gov.soma_mode(), AdvisoryMode::Off);
+        assert!(gov.soma_gate().should_kill());
+        assert_eq!(gov.soma_gate().pairs, 2);
+        assert_eq!(gov.soma_gate().thermal_violations, 1);
+        // Immediate kill bypasses the 10s rate limit.
+        assert!(tracker.should_log(6_000, killed));
+
+        // Thermal violation while On with NO valid pair (on AC / no baseline) also reverts without fake pairs.
+        let mut ac_gov = sample_governor();
+        let mut ac_tracker = BstPairTracker::new();
+        ac_gov.set_soma_mode(AdvisoryMode::On);
+        let ac_kill = ac_tracker.observe(&mut ac_gov, Some(0), false, true);
+        assert_eq!(
+            ac_kill,
+            BstPairOutcome::Skipped {
+                mode: AdvisoryMode::Off,
+                thermal_tripped: true,
+            }
+        );
+        assert_eq!(ac_gov.soma_mode(), AdvisoryMode::Off);
+        assert!(ac_gov.soma_gate().should_kill());
+        assert_eq!(ac_gov.soma_gate().pairs, 0);
+        assert_eq!(ac_gov.soma_gate().thermal_violations, 1);
+        assert!(ac_tracker.should_log(7_000, ac_kill));
     }
 }

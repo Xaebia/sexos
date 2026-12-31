@@ -27,7 +27,7 @@ use prefill::{DispatchStats, PrefillConfig, PrefillPlanner};
 use sex_satin::device::{Buffer, Commands, Device, Pipeline};
 use sex_elope::{Elope, Source, BLOCK};
 use sex_satin::device::Queue;
-use zebra::model::{Accel, Ffn, Model};
+use zebra::model::{Accel, Ffn, GreedyBatchOutcome, Model, StepTiming, GREEDY_BATCH};
 use zebra::ops::{Mat, RopeKind};
 use zebra::quant::GgmlType;
 use zebra_cli::{GpuBackend, ModelFile};
@@ -81,6 +81,10 @@ pub trait Platform: Queue + Send + 'static {
     /// Milliseconds, for the load time.
     fn now_ms(&self) -> u64 {
         0
+    }
+    /// Nanoseconds, for per-step decode timings (`StepTiming`).
+    fn now_ns(&self) -> u64 {
+        self.now_ms().saturating_mul(1_000_000)
     }
     /// Memory pieces held (pins, VRAM allocations), for the log.
     fn pieces(&self) -> usize {
@@ -150,6 +154,18 @@ struct Pipes {
     silu_mul: Pipeline,
     add: Pipeline,
     copy: Pipeline,
+    argmax: Pipeline,
+    embed_row: Pipeline,
+}
+
+#[derive(Clone, Copy)]
+struct EmbedSpec {
+    buf: Buffer,
+    kind: u32,
+    bits: u32,
+    group: u32,
+    head: u32,
+    scale: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -198,6 +214,9 @@ struct Acts {
     logits_out: Buffer,
     logits_stride: usize,
     logits_cap: usize,
+    /// Host side: current token id for `embed_row` / `argmax`, and batched greedy ids out.
+    tok_cur: Buffer,
+    tok_out: Buffer,
 }
 
 struct Shape {
@@ -227,6 +246,7 @@ struct St {
     layers: Vec<LayerW>,
     out_norm: Buffer,
     output: Wt,
+    embed: Option<EmbedSpec>,
     freqs: Buffer,
     acts: Acts,
     shape: Shape,
@@ -241,6 +261,11 @@ struct Inner<P: Platform> {
     busy: bool,
     /// Positions run and milliseconds spent since the last rate line.
     rate: (usize, u64),
+    /// Opt-in per-step timing breakdown for the active sequence.
+    timing_on: bool,
+    timing: StepTiming,
+    /// Reusable host staging vector for reading logits back.
+    logits_scratch: Vec<u32>,
     dispatch_stats: DispatchStats,
     elope_stats: ElopeLoadStats,
 }
@@ -326,25 +351,12 @@ impl St {
         c.dispatch(dev, &self.pipes.add, &[y, x], &[n as u32], groups(n, 256)).map_err(e("add"))
     }
 
-    /// Records one token's pass at `pos` into `c`, reading from `x_in` slot `x_slot`
-    /// and optionally writing logits to `logits_out` slot `logits_slot`.
-    fn record_token_into<P: Platform>(
-        &self,
-        c: &mut Commands,
-        dev: &mut Device<P>,
-        pos: usize,
-        ctx: usize,
-        x_slot: usize,
-        logits_slot: Option<usize>,
-    ) -> Result<(), String> {
+    /// Records the transformer layers (from `a.x` onward) at `pos`; with `logits` runs
+    /// the final norm and output projection into `a.logits` (without copying out).
+    fn record_body<P: Platform>(&self, c: &mut Commands, dev: &mut Device<P>, pos: usize, ctx: usize, logits: bool) -> Result<(), String> {
         let s = &self.shape;
         let a = &self.acts;
         let (hd, kvd) = (s.head_dim, s.kvd());
-        let x_src = Buffer {
-            va: a.x_in.va + (x_slot * a.x_in_stride) as u64,
-            bytes: (s.dim * 4) as u64,
-        };
-        self.copy(c, dev, a.x, x_src, s.dim)?;
         for (li, l) in self.layers.iter().enumerate() {
             self.norm(c, dev, &a.x, &l.attn_norm, &a.xb, s.dim, 1)?;
             self.matvec(c, dev, &l.wq, &a.xb, &a.q)?;
@@ -385,9 +397,33 @@ impl St {
             self.matvec(c, dev, &l.down, &a.hb, &a.xb2)?;
             self.add(c, dev, &a.x, &a.xb2, s.dim)?;
         }
-        if let Some(l_slot) = logits_slot {
+        if logits {
             self.norm(c, dev, &a.x, &self.out_norm, &a.xb, s.dim, 1)?;
             self.matvec(c, dev, &self.output, &a.xb, &a.logits)?;
+        }
+        Ok(())
+    }
+
+    /// Records one token's pass at `pos` into `c`, reading from `x_in` slot `x_slot`
+    /// and optionally writing logits to `logits_out` slot `logits_slot`.
+    fn record_token_into<P: Platform>(
+        &self,
+        c: &mut Commands,
+        dev: &mut Device<P>,
+        pos: usize,
+        ctx: usize,
+        x_slot: usize,
+        logits_slot: Option<usize>,
+    ) -> Result<(), String> {
+        let s = &self.shape;
+        let a = &self.acts;
+        let x_src = Buffer {
+            va: a.x_in.va + (x_slot * a.x_in_stride) as u64,
+            bytes: (s.dim * 4) as u64,
+        };
+        self.copy(c, dev, a.x, x_src, s.dim)?;
+        self.record_body(c, dev, pos, ctx, logits_slot.is_some())?;
+        if let Some(l_slot) = logits_slot {
             let l_dst = Buffer {
                 va: a.logits_out.va + (l_slot * a.logits_stride) as u64,
                 bytes: (s.vocab * 4) as u64,
@@ -404,23 +440,56 @@ impl St {
         self.record_token_into(&mut c, dev, pos, ctx, 0, if logits { Some(0) } else { None })?;
         Ok(c)
     }
+
+    /// Records `steps` chained greedy decode steps starting at `pos` into one command
+    /// buffer: `embed_row(tok_cur[0])` -> layers -> `argmax` -> `tok_cur[0], tok_out[step]`.
+    fn record_greedy_batch<P: Platform>(&self, dev: &mut Device<P>, emb: EmbedSpec, pos: usize, ctx: usize, steps: usize) -> Result<Commands, String> {
+        let s = &self.shape;
+        let a = &self.acts;
+        let mut c = dev.commands();
+        for step in 0..steps {
+            let push = [s.dim as u32, emb.kind, emb.bits, emb.group, emb.head, emb.scale.to_bits()];
+            c.dispatch(dev, &self.pipes.embed_row, &[&emb.buf, &a.tok_cur, &a.x], &push, groups(s.dim, 256))
+                .map_err(e("embed_row"))?;
+            self.record_body(&mut c, dev, pos + step, ctx, true)?;
+            let push = [s.vocab as u32, step as u32];
+            c.dispatch(dev, &self.pipes.argmax, &[&a.logits, &a.tok_cur, &a.tok_out], &push, [1, 1, 1])
+                .map_err(e("argmax"))?;
+        }
+        Ok(c)
+    }
 }
 
 impl<P: Platform> Inner<P> {
     fn pass(&mut self, pos: usize, ctx: usize, x: &[f32], out: Option<&mut [f32]>) -> Result<(), String> {
         let bits: Vec<u32> = x.iter().map(|v| v.to_bits()).collect();
-        let Inner { dev, st, .. } = self;
+        let Inner { dev, st, timing_on, timing, logits_scratch, dispatch_stats, .. } = self;
+        let t0 = if *timing_on { dev.queue.now_ns() } else { 0 };
         dev.write(&st.acts.x_in, 0, &bits).map_err(e("x_in"))?;
         let c = st.record(dev, pos, ctx, out.is_some())?;
-        dev.submit(c).map_err(e("submit"))?;
+        let flight = dev.start(c).map_err(e("submit"))?;
+        let t1 = if *timing_on { dev.queue.now_ns() } else { 0 };
+        dev.finish(flight).map_err(e("wait"))?;
+        let t2 = if *timing_on { dev.queue.now_ns() } else { 0 };
         if let Some(out) = out {
-            let mut w = vec![0u32; st.shape.vocab];
-            dev.read(&st.acts.logits_out, 0, &mut w).map_err(e("logits"))?;
-            for (o, w) in out.iter_mut().zip(w) {
+            logits_scratch.resize(st.shape.vocab, 0u32);
+            dev.read(&st.acts.logits_out, 0, logits_scratch).map_err(e("logits"))?;
+            for (o, &w) in out.iter_mut().zip(logits_scratch.iter()) {
                 *o = f32::from_bits(w);
             }
         }
-        self.dispatch_stats.record(1, 1, true);
+        if *timing_on {
+            let t3 = dev.queue.now_ns();
+            timing.add(StepTiming {
+                submit_ns: t1.saturating_sub(t0),
+                kernel_ns: 0,
+                wait_ns: t2.saturating_sub(t1),
+                sample_ns: t3.saturating_sub(t2),
+                tokens: 1,
+                batches: 1,
+            });
+        }
+        dispatch_stats.record(1, 1, true);
         Ok(())
     }
 
@@ -516,6 +585,39 @@ impl<P: Platform> Inner<P> {
         }
         dispatch_stats.record(n as u64, plan.batched_submits(), false);
         Ok(())
+    }
+
+    fn greedy_batch_run(&mut self, emb: EmbedSpec, pos: usize, ctx: usize, first: u32, steps: usize, stop_ids: &[u32], out: &mut Vec<u32>) -> Result<GreedyBatchOutcome, String> {
+        let Inner { dev, st, timing_on, timing, .. } = self;
+        let t0 = if *timing_on { dev.queue.now_ns() } else { 0 };
+        dev.write(&st.acts.tok_cur, 0, &[first]).map_err(e("tok_cur"))?;
+        let c = st.record_greedy_batch(dev, emb, pos, ctx, steps)?;
+        let flight = dev.start(c).map_err(e("batch submit"))?;
+        let t1 = if *timing_on { dev.queue.now_ns() } else { 0 };
+        dev.finish(flight).map_err(e("batch wait"))?;
+        let t2 = if *timing_on { dev.queue.now_ns() } else { 0 };
+        let mut ids = [0u32; GREEDY_BATCH];
+        dev.read(&st.acts.tok_out, 0, &mut ids[..steps]).map_err(e("tok_out"))?;
+        let mut outcome = GreedyBatchOutcome { ran: steps, stopped: false };
+        for (k, &tok) in ids[..steps].iter().enumerate() {
+            if stop_ids.contains(&tok) {
+                outcome = GreedyBatchOutcome { ran: k + 1, stopped: true };
+                break;
+            }
+            out.push(tok);
+        }
+        if *timing_on {
+            let t3 = dev.queue.now_ns();
+            timing.add(StepTiming {
+                submit_ns: t1.saturating_sub(t0),
+                kernel_ns: 0,
+                wait_ns: t2.saturating_sub(t1),
+                sample_ns: t3.saturating_sub(t2),
+                tokens: outcome.ran,
+                batches: 1,
+            });
+        }
+        Ok(outcome)
     }
 
     fn copy_one(&mut self, dst: Buffer, src: Buffer, words: usize) -> Result<(), String> {
@@ -768,6 +870,23 @@ fn kind(m: &Mat<'_>) -> Result<(), String> {
     }
 }
 
+/// Maps `token_embd.weight` to `embed_row.comp` push constants `(kind, bits, group, head)`.
+/// Returns `None` if the layout is not supported or exceeds 32-bit byte addressing.
+fn embed_kind(m: &Mat<'_>) -> Option<(u32, u32, u32, u32)> {
+    if m.data.len() >= (1usize << 32) {
+        return None;
+    }
+    match m.ty {
+        GgmlType::Q4_K if m.cols % 256 == 0 => Some((0, 0, 0, 0)),
+        GgmlType::Q6_K if m.cols % 256 == 0 => Some((1, 0, 0, 0)),
+        GgmlType::A4_64 if m.cols % 64 == 0 => Some((2, 0, 0, 0)),
+        GgmlType::Affine(a) if m.cols % a.group as usize == 0 => Some((3, a.bits as u32, a.group as u32, a.head as u32)),
+        GgmlType::F16 => Some((4, 0, 0, 0)),
+        GgmlType::F32 => Some((5, 0, 0, 0)),
+        _ => None,
+    }
+}
+
 impl<P: Platform> SatinModel<P> {
     /// Puts `m` on the GPU `platform` reaches: compiles the kernels, uploads the
     /// weights, and sizes the KV cache for the longest context that fits (see `MAX_CTX`).
@@ -860,7 +979,11 @@ impl<P: Platform> SatinModel<P> {
             }
             // From the drive they come with what lies between them.
             let direct = plan.as_ref().filter(|_| direct.is_some()).map_or(0, |p| p.0.iter().map(|s| round(s.bytes)).sum());
-            n.max(direct)
+            let mut total = n.max(direct);
+            if embed_kind(&m.embed).is_some() && !seen.contains(&m.embed.data.as_ptr()) {
+                total += round(m.embed.data.len() as u64);
+            }
+            total
         };
         let kvd = shape.kvd();
         let floats = |n: usize| ((n * 4) as u64 + 255) & !255;
@@ -913,6 +1036,8 @@ impl<P: Platform> SatinModel<P> {
             silu_mul: pipe(&mut dev, "silu_mul", spv!("silu_mul"))?,
             add: pipe(&mut dev, "add", spv!("add"))?,
             copy: pipe(&mut dev, "copy", spv!("copy"))?,
+            argmax: pipe(&mut dev, "argmax", spv!("argmax"))?,
+            embed_row: pipe(&mut dev, "embed_row", spv!("embed_row"))?,
         };
         let compile_ms = dev.queue.now_ms().saturating_sub(t);
         let x_in_stride = (c.dim * 4).next_multiple_of(256);
@@ -922,6 +1047,8 @@ impl<P: Platform> SatinModel<P> {
         let logits_cap = ((io_budget / 2) / logits_stride as u64).clamp(1, BATCH as u64) as usize;
         let x_in = dev.create_buffer((x_in_cap * x_in_stride) as u64).map_err(e("x_in"))?;
         let logits_out = dev.create_buffer((logits_cap * logits_stride) as u64).map_err(e("logits_out"))?;
+        let tok_cur = dev.create_buffer(4).map_err(e("tok_cur"))?;
+        let tok_out = dev.create_buffer((GREEDY_BATCH * 4) as u64).map_err(e("tok_out"))?;
 
         let (elope_inst, source, gguf_range, chunk_size) = match opts {
             Some(o) if hw_elope => {
@@ -986,6 +1113,13 @@ impl<P: Platform> SatinModel<P> {
         }
         let out_norm = ld.vec(&mut dev, &m.out_norm)?;
         let output = ld.wt(&mut dev, &m.output)?;
+        let embed = match embed_kind(&m.embed) {
+            Some((kind, bits, group, head)) => {
+                let buf = ld.wt(&mut dev, &m.embed)?.buf;
+                Some(EmbedSpec { buf, kind, bits, group, head, scale: c.embed_scale })
+            }
+            None => None,
+        };
         let freqs = ld.vec(&mut dev, &m.freqs)?;
         ld.flush(&mut dev)?;
         let v = &mut ld.vram;
@@ -1009,6 +1143,8 @@ impl<P: Platform> SatinModel<P> {
             logits_out,
             logits_stride,
             logits_cap,
+            tok_cur,
+            tok_out,
         };
         let (weight_bytes, vram_used) = (ld.weight_bytes, ld.vram.used);
         dev.queue.log(&format!(
@@ -1046,6 +1182,7 @@ impl<P: Platform> SatinModel<P> {
             layers,
             out_norm,
             output,
+            embed,
             freqs,
             acts,
             shape,
@@ -1057,6 +1194,9 @@ impl<P: Platform> SatinModel<P> {
             st,
             busy: false,
             rate: (0, 0),
+            timing_on: false,
+            timing: StepTiming::default(),
+            logits_scratch: Vec::new(),
             dispatch_stats: DispatchStats::default(),
             elope_stats,
         };
@@ -1155,6 +1295,43 @@ impl<P: Platform> Accel for SatinSeq<P> {
 
     fn batch(&self) -> usize {
         BATCH
+    }
+
+    fn greedy_batch(&self) -> usize {
+        let g = self.inner.lock().unwrap();
+        if g.st.embed.is_some() { GREEDY_BATCH } else { 0 }
+    }
+
+    fn run_greedy_batch(&mut self, pos: usize, first: u32, steps: usize, stop_ids: &[u32], out: &mut Vec<u32>) -> Option<GreedyBatchOutcome> {
+        if steps == 0 {
+            return Some(GreedyBatchOutcome { ran: 0, stopped: false });
+        }
+        let mut g = self.inner.lock().unwrap();
+        let emb = g.st.embed?;
+        if steps > GREEDY_BATCH || pos + steps > self.ctx {
+            return None;
+        }
+        let began = g.dev.queue.now_ms();
+        let outcome = match g.greedy_batch_run(emb, pos, self.ctx, first, steps, stop_ids, out) {
+            Ok(o) => o,
+            Err(why) => fatal(&g, "greedy_batch", why),
+        };
+        let ms = g.dev.queue.now_ms().saturating_sub(began);
+        g.count(outcome.ran, ms);
+        Some(outcome)
+    }
+
+    fn set_timing(&mut self, on: bool) {
+        let mut g = self.inner.lock().unwrap();
+        g.timing_on = on;
+        if !on {
+            g.timing = StepTiming::default();
+        }
+    }
+
+    fn take_timing(&mut self) -> StepTiming {
+        let mut g = self.inner.lock().unwrap();
+        core::mem::take(&mut g.timing)
     }
 
     fn kv_save(&self, n: usize, k: &mut Vec<u16>, v: &mut Vec<u16>) {

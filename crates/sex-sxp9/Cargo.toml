@@ -1,0 +1,8 @@
+[package]
+name = "sex-sxp9"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Canonical #![no_std] SXP9 v1 (ch=0x534D) CRC32-IEEE wire framing primitives for SexOS SOMA IPC"
+
+[workspace]

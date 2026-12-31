@@ -41,6 +41,7 @@ class TestPathClassificationAndSafety(unittest.TestCase):
     def test_soft_vs_hard_classification(self) -> None:
         for soft in [
             "Cargo.lock",
+            "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256",
             "spec/abi_inputs.sha256",
             "scripts/self_wait_pins.d/acpi-1234.py",
             "spec/kernel_budget/2026-12-24-cut.toml",
@@ -91,7 +92,7 @@ class TestWavePlanning(unittest.TestCase):
                 {
                     "number": 10,
                     "title": "PR A",
-                    "files": ["Cargo.lock", "spec/abi_inputs.sha256", "userspace/a.rs"],
+                    "files": ["Cargo.lock", "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256", "userspace/a.rs"],
                     "mergeable": "MERGEABLE",
                     "mergeStateStatus": "CLEAN",
                 }
@@ -100,7 +101,7 @@ class TestWavePlanning(unittest.TestCase):
                 {
                     "number": 11,
                     "title": "PR B",
-                    "files": ["Cargo.lock", "spec/abi_inputs.sha256", "userspace/b.rs"],
+                    "files": ["Cargo.lock", "spec/abi_inputs.d/crates__sex-pdx__src__lib.rs.sha256", "userspace/b.rs"],
                     "mergeable": "MERGEABLE",
                     "mergeStateStatus": "CLEAN",
                 }

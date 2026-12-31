@@ -3,14 +3,62 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use libm::roundf;
 
 use crate::space::{
-    convert_primaries, hlg_to_linear_nits, linear_nits_to_hlg, linear_to_rec2020,
-    linear_to_rec601, linear_to_rec709, linear_to_srgb, pq_eotf_nits, pq_oetf_nits,
-    rec2020_to_linear, rec601_to_linear, rec709_to_linear, srgb_to_linear, tone_map,
-    ColorPrimaries, ColorSpace, ToneMapConfig, HLG_NOMINAL_PEAK_NITS, REF_WHITE_NITS,
+    convert_primaries, hlg_inverse_oetf_lut, hlg_system_gamma, linear_nits_to_hlg,
+    linear_to_rec2020, linear_to_rec601, linear_to_rec709, linear_to_srgb, linear_to_srgb_u8,
+    mul_mat3, pq_eotf_linear_lut, pq_oetf_nits, primaries_matrix, rec2020_to_linear_lut,
+    rec709_to_linear_lut, srgb_to_linear_lut, srgb_to_linear_u8, tone_map, ColorPrimaries,
+    ColorSpace, ToneMapConfig, HLG_NOMINAL_PEAK_NITS, REF_WHITE_NITS,
 };
+
+const INV_219: f32 = 1.0 / 219.0;
+const INV_224: f32 = 1.0 / 224.0;
+const INV_255: f32 = 1.0 / 255.0;
+const INV_876: f32 = 1.0 / 876.0;
+const INV_896: f32 = 1.0 / 896.0;
+const INV_1023: f32 = 1.0 / 1023.0;
+
+#[inline]
+fn round_u8_unit(v: f32) -> u8 {
+    if !(v > 0.0) {
+        return 0;
+    }
+    if v >= 1.0 {
+        return 255;
+    }
+    let scaled = v * 255.0;
+    let trunc = scaled as u8;
+    trunc + u8::from(scaled - trunc as f32 >= 0.5)
+}
+
+#[inline]
+fn round_u8_clamped(x: f32, lo: u8, hi: u8) -> u8 {
+    let lo_f = lo as f32;
+    let hi_f = hi as f32;
+    if !(x > lo_f) {
+        return lo;
+    }
+    if x >= hi_f {
+        return hi;
+    }
+    let trunc = x as u8;
+    trunc + u8::from(x - trunc as f32 >= 0.5)
+}
+
+#[inline]
+fn round_u16_clamped(x: f32, lo: u16, hi: u16) -> u16 {
+    let lo_f = lo as f32;
+    let hi_f = hi as f32;
+    if !(x > lo_f) {
+        return lo;
+    }
+    if x >= hi_f {
+        return hi;
+    }
+    let trunc = x as u16;
+    trunc + u16::from(x - trunc as f32 >= 0.5)
+}
 
 /// Maximum finite value produced by [`RgbaF32::sanitize`] when replacing `+inf`.
 const SANITIZE_POS_INF_FALLBACK: f32 = 65_504.0;
@@ -523,10 +571,10 @@ impl LinearFrame {
         }
         let mut pixels = Vec::with_capacity(count);
         for chunk in bgra[..byte_len].chunks_exact(4) {
-            let b = srgb_to_linear(chunk[0] as f32 / 255.0);
-            let g = srgb_to_linear(chunk[1] as f32 / 255.0);
-            let r = srgb_to_linear(chunk[2] as f32 / 255.0);
-            let a = chunk[3] as f32 / 255.0;
+            let b = srgb_to_linear_u8(chunk[0]);
+            let g = srgb_to_linear_u8(chunk[1]);
+            let r = srgb_to_linear_u8(chunk[2]);
+            let a = chunk[3] as f32 * INV_255;
             pixels.push(RgbaF32([r, g, b, a]));
         }
         Ok(Self {
@@ -541,17 +589,26 @@ impl LinearFrame {
     /// `Rec709` if necessary and clamping `[0.0, 1.0]`.
     pub fn to_bgra8_srgb(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.pixels.len() * 4);
-        for &px in &self.pixels {
-            let s = px.sanitize();
-            let rgb = convert_primaries(s.rgb(), self.primaries, ColorPrimaries::Rec709);
-            let r = roundf(linear_to_srgb(rgb[0].clamp(0.0, 1.0)) * 255.0) as u8;
-            let g = roundf(linear_to_srgb(rgb[1].clamp(0.0, 1.0)) * 255.0) as u8;
-            let b = roundf(linear_to_srgb(rgb[2].clamp(0.0, 1.0)) * 255.0) as u8;
-            let a = roundf(s.0[3].clamp(0.0, 1.0) * 255.0) as u8;
-            out.push(b);
-            out.push(g);
-            out.push(r);
-            out.push(a);
+        if self.primaries == ColorPrimaries::Rec709 {
+            for &px in &self.pixels {
+                let s = px.sanitize();
+                let r = linear_to_srgb_u8(s.0[0]);
+                let g = linear_to_srgb_u8(s.0[1]);
+                let b = linear_to_srgb_u8(s.0[2]);
+                let a = round_u8_unit(s.0[3]);
+                out.extend_from_slice(&[b, g, r, a]);
+            }
+        } else {
+            let m = primaries_matrix(self.primaries, ColorPrimaries::Rec709);
+            for &px in &self.pixels {
+                let s = px.sanitize();
+                let rgb = mul_mat3(&m, s.rgb());
+                let r = linear_to_srgb_u8(rgb[0]);
+                let g = linear_to_srgb_u8(rgb[1]);
+                let b = linear_to_srgb_u8(rgb[2]);
+                let a = round_u8_unit(s.0[3]);
+                out.extend_from_slice(&[b, g, r, a]);
+            }
         }
         out
     }
@@ -572,10 +629,10 @@ impl LinearFrame {
         }
         let mut pixels = Vec::with_capacity(count);
         for &p in &argb[..count] {
-            let a = ((p >> 24) & 0xFF) as f32 / 255.0;
-            let r = srgb_to_linear(((p >> 16) & 0xFF) as f32 / 255.0);
-            let g = srgb_to_linear(((p >> 8) & 0xFF) as f32 / 255.0);
-            let b = srgb_to_linear((p & 0xFF) as f32 / 255.0);
+            let a = ((p >> 24) & 0xFF) as f32 * INV_255;
+            let r = srgb_to_linear_u8(((p >> 16) & 0xFF) as u8);
+            let g = srgb_to_linear_u8(((p >> 8) & 0xFF) as u8);
+            let b = srgb_to_linear_u8((p & 0xFF) as u8);
             pixels.push(RgbaF32([r, g, b, a]));
         }
         Ok(Self {
@@ -589,14 +646,26 @@ impl LinearFrame {
     /// Encodes this frame to `0xAARRGGBB` `u32` sRGB pixels.
     pub fn to_argb_u32_srgb(&self) -> Vec<u32> {
         let mut out = Vec::with_capacity(self.pixels.len());
-        for &px in &self.pixels {
-            let s = px.sanitize();
-            let rgb = convert_primaries(s.rgb(), self.primaries, ColorPrimaries::Rec709);
-            let r = roundf(linear_to_srgb(rgb[0].clamp(0.0, 1.0)) * 255.0) as u32;
-            let g = roundf(linear_to_srgb(rgb[1].clamp(0.0, 1.0)) * 255.0) as u32;
-            let b = roundf(linear_to_srgb(rgb[2].clamp(0.0, 1.0)) * 255.0) as u32;
-            let a = roundf(s.0[3].clamp(0.0, 1.0) * 255.0) as u32;
-            out.push((a << 24) | (r << 16) | (g << 8) | b);
+        if self.primaries == ColorPrimaries::Rec709 {
+            for &px in &self.pixels {
+                let s = px.sanitize();
+                let r = linear_to_srgb_u8(s.0[0]) as u32;
+                let g = linear_to_srgb_u8(s.0[1]) as u32;
+                let b = linear_to_srgb_u8(s.0[2]) as u32;
+                let a = round_u8_unit(s.0[3]) as u32;
+                out.push((a << 24) | (r << 16) | (g << 8) | b);
+            }
+        } else {
+            let m = primaries_matrix(self.primaries, ColorPrimaries::Rec709);
+            for &px in &self.pixels {
+                let s = px.sanitize();
+                let rgb = mul_mat3(&m, s.rgb());
+                let r = linear_to_srgb_u8(rgb[0]) as u32;
+                let g = linear_to_srgb_u8(rgb[1]) as u32;
+                let b = linear_to_srgb_u8(rgb[2]) as u32;
+                let a = round_u8_unit(s.0[3]) as u32;
+                out.push((a << 24) | (r << 16) | (g << 8) | b);
+            }
         }
         out
     }
@@ -677,43 +746,28 @@ impl LinearFrame {
             other => other,
         };
 
+        let is_full = matches!(resolved_range, YuvRange::Full);
         let [kr, kg, kb] = matrix.weights();
-        let cr_to_r = 2.0 * (1.0 - kr);
-        let cb_to_b = 2.0 * (1.0 - kb);
-        let cr_to_g = -2.0 * kr * (1.0 - kr) / kg;
-        let cb_to_g = -2.0 * kb * (1.0 - kb) / kg;
+        let coeffs = [
+            2.0 * (1.0 - kr),
+            2.0 * (1.0 - kb),
+            -2.0 * kr * (1.0 - kr) / kg,
+            -2.0 * kb * (1.0 - kb) / kg,
+        ];
 
         let mut pixels = Vec::with_capacity(width * height);
-        for y in 0..height {
-            let y_row = &y_plane[y * y_stride..y * y_stride + width];
-            let uv_row = &uv_plane[(y / 2) * uv_stride..(y / 2) * uv_stride + width];
-            for x in 0..width {
-                let y_raw = y_row[x] as f32;
-                let uv_idx = (x / 2) * 2;
-                let u_raw = uv_row[uv_idx] as f32;
-                let v_raw = uv_row[uv_idx + 1] as f32;
-
-                let (y_norm, cb, cr) = match resolved_range {
-                    YuvRange::Limited | YuvRange::Auto => (
-                        ((y_raw - 16.0) / 219.0).clamp(0.0, 1.0),
-                        (u_raw - 128.0) / 224.0,
-                        (v_raw - 128.0) / 224.0,
-                    ),
-                    YuvRange::Full => (
-                        (y_raw / 255.0).clamp(0.0, 1.0),
-                        (u_raw - 128.0) / 255.0,
-                        (v_raw - 128.0) / 255.0,
-                    ),
-                };
-
-                let rp = (y_norm + cr_to_r * cr).clamp(0.0, 1.0);
-                let gp = (y_norm + cr_to_g * cr + cb_to_g * cb).clamp(0.0, 1.0);
-                let bp = (y_norm + cb_to_b * cb).clamp(0.0, 1.0);
-
-                let lin = decode_transfer_rgb([rp, gp, bp], transfer)?;
-                pixels.push(RgbaF32::from_rgb(lin, 1.0));
-            }
-        }
+        decode_nv12_dispatch(
+            width,
+            height,
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            coeffs,
+            is_full,
+            transfer,
+            &mut pixels,
+        )?;
 
         Ok(Self {
             width,
@@ -747,55 +801,96 @@ impl LinearFrame {
         let inv_cb = 1.0 / (2.0 * (1.0 - kb));
         let inv_cr = 1.0 / (2.0 * (1.0 - kr));
         let is_full = matches!(range, YuvRange::Full);
+        let mat = if self.primaries == target_primaries {
+            None
+        } else {
+            Some(primaries_matrix(self.primaries, target_primaries))
+        };
 
-        // Pre-encode all pixels to R'G'B' once so chroma 2x2 subsampling avoids redundant EOTF work.
-        let mut enc_rgb = Vec::with_capacity(self.pixels.len());
-        for &px in &self.pixels {
-            let s = px.sanitize();
-            let rgb = convert_primaries(s.rgb(), self.primaries, target_primaries);
-            let encoded = encode_transfer_rgb(rgb, transfer)?;
-            enc_rgb.push([
-                encoded[0].clamp(0.0, 1.0),
-                encoded[1].clamp(0.0, 1.0),
-                encoded[2].clamp(0.0, 1.0),
-            ]);
-        }
-
-        for (i, rgb) in enc_rgb.iter().enumerate() {
-            let y_norm = kr * rgb[0] + kg * rgb[1] + kb * rgb[2];
-            out[i] = if is_full {
-                roundf(y_norm * 255.0).clamp(0.0, 255.0) as u8
-            } else {
-                roundf(16.0 + 219.0 * y_norm).clamp(16.0, 235.0) as u8
-            };
-        }
-
-        let half_w = self.width / 2;
+        // 2-row strip buffer (46 KiB at 1080p vs 24.9 MiB full-frame enc_rgb) keeps
+        // Y and 2x2-averaged UV encoding strictly L1/L2 cache-resident.
+        let w = self.width;
+        let half_w = w / 2;
         let half_h = self.height / 2;
+        let mut strip = vec![[0.0f32; 3]; w * 2];
+
         for cy in 0..half_h {
-            let r0 = cy * 2 * self.width;
-            let r1 = r0 + self.width;
-            for cx in 0..half_w {
-                let x0 = cx * 2;
-                let p00 = enc_rgb[r0 + x0];
-                let p01 = enc_rgb[r0 + x0 + 1];
-                let p10 = enc_rgb[r1 + x0];
-                let p11 = enc_rgb[r1 + x0 + 1];
-                let avg = [
-                    0.25 * (p00[0] + p01[0] + p10[0] + p11[0]),
-                    0.25 * (p00[1] + p01[1] + p10[1] + p11[1]),
-                    0.25 * (p00[2] + p01[2] + p10[2] + p11[2]),
-                ];
-                let y_norm = kr * avg[0] + kg * avg[1] + kb * avg[2];
-                let cb = (avg[2] - y_norm) * inv_cb;
-                let cr = (avg[0] - y_norm) * inv_cr;
-                let uv_idx = y_len + (cy * half_w + cx) * 2;
-                if is_full {
-                    out[uv_idx] = roundf(128.0 + 255.0 * cb).clamp(0.0, 255.0) as u8;
-                    out[uv_idx + 1] = roundf(128.0 + 255.0 * cr).clamp(0.0, 255.0) as u8;
-                } else {
-                    out[uv_idx] = roundf(128.0 + 224.0 * cb).clamp(16.0, 240.0) as u8;
-                    out[uv_idx + 1] = roundf(128.0 + 224.0 * cr).clamp(16.0, 240.0) as u8;
+            let r0_px = cy * 2 * w;
+            let r1_px = r0_px + w;
+            encode_strip_dispatch(
+                &self.pixels[r0_px..r0_px + w],
+                &mut strip[..w],
+                mat,
+                transfer,
+            )?;
+            encode_strip_dispatch(
+                &self.pixels[r1_px..r1_px + w],
+                &mut strip[w..w * 2],
+                mat,
+                transfer,
+            )?;
+
+            if is_full {
+                for x in 0..w {
+                    let rgb0 = strip[x];
+                    out[r0_px + x] =
+                        round_u8_clamped((kr * rgb0[0] + kg * rgb0[1] + kb * rgb0[2]) * 255.0, 0, 255);
+                    let rgb1 = strip[w + x];
+                    out[r1_px + x] =
+                        round_u8_clamped((kr * rgb1[0] + kg * rgb1[1] + kb * rgb1[2]) * 255.0, 0, 255);
+                }
+                let uv_row_off = y_len + cy * half_w * 2;
+                for cx in 0..half_w {
+                    let x0 = cx * 2;
+                    let p00 = strip[x0];
+                    let p01 = strip[x0 + 1];
+                    let p10 = strip[w + x0];
+                    let p11 = strip[w + x0 + 1];
+                    let avg = [
+                        0.25 * (p00[0] + p01[0] + p10[0] + p11[0]),
+                        0.25 * (p00[1] + p01[1] + p10[1] + p11[1]),
+                        0.25 * (p00[2] + p01[2] + p10[2] + p11[2]),
+                    ];
+                    let y_norm = kr * avg[0] + kg * avg[1] + kb * avg[2];
+                    let cb = (avg[2] - y_norm) * inv_cb;
+                    let cr = (avg[0] - y_norm) * inv_cr;
+                    let uv_idx = uv_row_off + cx * 2;
+                    out[uv_idx] = round_u8_clamped(128.0 + 255.0 * cb, 0, 255);
+                    out[uv_idx + 1] = round_u8_clamped(128.0 + 255.0 * cr, 0, 255);
+                }
+            } else {
+                for x in 0..w {
+                    let rgb0 = strip[x];
+                    out[r0_px + x] = round_u8_clamped(
+                        16.0 + 219.0 * (kr * rgb0[0] + kg * rgb0[1] + kb * rgb0[2]),
+                        16,
+                        235,
+                    );
+                    let rgb1 = strip[w + x];
+                    out[r1_px + x] = round_u8_clamped(
+                        16.0 + 219.0 * (kr * rgb1[0] + kg * rgb1[1] + kb * rgb1[2]),
+                        16,
+                        235,
+                    );
+                }
+                let uv_row_off = y_len + cy * half_w * 2;
+                for cx in 0..half_w {
+                    let x0 = cx * 2;
+                    let p00 = strip[x0];
+                    let p01 = strip[x0 + 1];
+                    let p10 = strip[w + x0];
+                    let p11 = strip[w + x0 + 1];
+                    let avg = [
+                        0.25 * (p00[0] + p01[0] + p10[0] + p11[0]),
+                        0.25 * (p00[1] + p01[1] + p10[1] + p11[1]),
+                        0.25 * (p00[2] + p01[2] + p10[2] + p11[2]),
+                    ];
+                    let y_norm = kr * avg[0] + kg * avg[1] + kb * avg[2];
+                    let cb = (avg[2] - y_norm) * inv_cb;
+                    let cr = (avg[0] - y_norm) * inv_cr;
+                    let uv_idx = uv_row_off + cx * 2;
+                    out[uv_idx] = round_u8_clamped(128.0 + 224.0 * cb, 16, 240);
+                    out[uv_idx + 1] = round_u8_clamped(128.0 + 224.0 * cr, 16, 240);
                 }
             }
         }
@@ -890,43 +985,28 @@ impl LinearFrame {
             other => other,
         };
 
+        let is_full = matches!(resolved_range, YuvRange::Full);
         let [kr, kg, kb] = matrix.weights();
-        let cr_to_r = 2.0 * (1.0 - kr);
-        let cb_to_b = 2.0 * (1.0 - kb);
-        let cr_to_g = -2.0 * kr * (1.0 - kr) / kg;
-        let cb_to_g = -2.0 * kb * (1.0 - kb) / kg;
+        let coeffs = [
+            2.0 * (1.0 - kr),
+            2.0 * (1.0 - kb),
+            -2.0 * kr * (1.0 - kr) / kg,
+            -2.0 * kb * (1.0 - kb) / kg,
+        ];
 
         let mut pixels = Vec::with_capacity(width * height);
-        for y in 0..height {
-            let y_row = &y_plane[y * y_stride..y * y_stride + width];
-            let uv_row = &uv_plane[(y / 2) * uv_stride..(y / 2) * uv_stride + width];
-            for x in 0..width {
-                let y10 = (y_row[x] >> 6) as f32;
-                let uv_idx = (x / 2) * 2;
-                let u10 = (uv_row[uv_idx] >> 6) as f32;
-                let v10 = (uv_row[uv_idx + 1] >> 6) as f32;
-
-                let (y_norm, cb, cr) = match resolved_range {
-                    YuvRange::Limited | YuvRange::Auto => (
-                        ((y10 - 64.0) / 876.0).clamp(0.0, 1.0),
-                        (u10 - 512.0) / 896.0,
-                        (v10 - 512.0) / 896.0,
-                    ),
-                    YuvRange::Full => (
-                        (y10 / 1023.0).clamp(0.0, 1.0),
-                        (u10 - 512.0) / 1023.0,
-                        (v10 - 512.0) / 1023.0,
-                    ),
-                };
-
-                let rp = (y_norm + cr_to_r * cr).clamp(0.0, 1.0);
-                let gp = (y_norm + cr_to_g * cr + cb_to_g * cb).clamp(0.0, 1.0);
-                let bp = (y_norm + cb_to_b * cb).clamp(0.0, 1.0);
-
-                let lin = decode_transfer_rgb([rp, gp, bp], transfer)?;
-                pixels.push(RgbaF32::from_rgb(lin, 1.0));
-            }
-        }
+        decode_p010_dispatch(
+            width,
+            height,
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            coeffs,
+            is_full,
+            transfer,
+            &mut pixels,
+        )?;
 
         Ok(Self {
             width,
@@ -957,69 +1037,133 @@ impl LinearFrame {
         let inv_cb = 1.0 / (2.0 * (1.0 - kb));
         let inv_cr = 1.0 / (2.0 * (1.0 - kr));
         let is_full = matches!(range, YuvRange::Full);
+        let mat = if self.primaries == target_primaries {
+            None
+        } else {
+            Some(primaries_matrix(self.primaries, target_primaries))
+        };
 
-        let mut enc_rgb = Vec::with_capacity(self.pixels.len());
-        for &px in &self.pixels {
-            let s = px.sanitize();
-            let rgb = convert_primaries(s.rgb(), self.primaries, target_primaries);
-            let encoded = encode_transfer_rgb(rgb, transfer)?;
-            enc_rgb.push([
-                encoded[0].clamp(0.0, 1.0),
-                encoded[1].clamp(0.0, 1.0),
-                encoded[2].clamp(0.0, 1.0),
-            ]);
-        }
-
-        for (i, rgb) in enc_rgb.iter().enumerate() {
-            let y_norm = kr * rgb[0] + kg * rgb[1] + kb * rgb[2];
-            let y10 = if is_full {
-                roundf(y_norm * 1023.0).clamp(0.0, 1023.0) as u16
-            } else {
-                roundf(64.0 + 876.0 * y_norm).clamp(64.0, 940.0) as u16
-            };
-            let bytes = (y10 << 6).to_le_bytes();
-            out[i * 2] = bytes[0];
-            out[i * 2 + 1] = bytes[1];
-        }
-
-        let half_w = self.width / 2;
+        // 2-row strip buffer (46 KiB at 1080p vs 24.9 MiB full-frame enc_rgb).
+        let w = self.width;
+        let half_w = w / 2;
         let half_h = self.height / 2;
         let uv_byte_base = y_words * 2;
+        let mut strip = vec![[0.0f32; 3]; w * 2];
+
         for cy in 0..half_h {
-            let r0 = cy * 2 * self.width;
-            let r1 = r0 + self.width;
-            for cx in 0..half_w {
-                let x0 = cx * 2;
-                let p00 = enc_rgb[r0 + x0];
-                let p01 = enc_rgb[r0 + x0 + 1];
-                let p10 = enc_rgb[r1 + x0];
-                let p11 = enc_rgb[r1 + x0 + 1];
-                let avg = [
-                    0.25 * (p00[0] + p01[0] + p10[0] + p11[0]),
-                    0.25 * (p00[1] + p01[1] + p10[1] + p11[1]),
-                    0.25 * (p00[2] + p01[2] + p10[2] + p11[2]),
-                ];
-                let y_norm = kr * avg[0] + kg * avg[1] + kb * avg[2];
-                let cb = (avg[2] - y_norm) * inv_cb;
-                let cr = (avg[0] - y_norm) * inv_cr;
-                let (u10, v10) = if is_full {
-                    (
-                        roundf(512.0 + 1023.0 * cb).clamp(0.0, 1023.0) as u16,
-                        roundf(512.0 + 1023.0 * cr).clamp(0.0, 1023.0) as u16,
-                    )
-                } else {
-                    (
-                        roundf(512.0 + 896.0 * cb).clamp(64.0, 960.0) as u16,
-                        roundf(512.0 + 896.0 * cr).clamp(64.0, 960.0) as u16,
-                    )
-                };
-                let off = uv_byte_base + (cy * half_w + cx) * 4;
-                let ub = (u10 << 6).to_le_bytes();
-                let vb = (v10 << 6).to_le_bytes();
-                out[off] = ub[0];
-                out[off + 1] = ub[1];
-                out[off + 2] = vb[0];
-                out[off + 3] = vb[1];
+            let r0_px = cy * 2 * w;
+            let r1_px = r0_px + w;
+            encode_strip_dispatch(
+                &self.pixels[r0_px..r0_px + w],
+                &mut strip[..w],
+                mat,
+                transfer,
+            )?;
+            encode_strip_dispatch(
+                &self.pixels[r1_px..r1_px + w],
+                &mut strip[w..w * 2],
+                mat,
+                transfer,
+            )?;
+
+            if is_full {
+                for x in 0..w {
+                    let rgb0 = strip[x];
+                    let y0 = round_u16_clamped(
+                        (kr * rgb0[0] + kg * rgb0[1] + kb * rgb0[2]) * 1023.0,
+                        0,
+                        1023,
+                    );
+                    let b0 = (y0 << 6).to_le_bytes();
+                    let o0 = (r0_px + x) * 2;
+                    out[o0] = b0[0];
+                    out[o0 + 1] = b0[1];
+
+                    let rgb1 = strip[w + x];
+                    let y1 = round_u16_clamped(
+                        (kr * rgb1[0] + kg * rgb1[1] + kb * rgb1[2]) * 1023.0,
+                        0,
+                        1023,
+                    );
+                    let b1 = (y1 << 6).to_le_bytes();
+                    let o1 = (r1_px + x) * 2;
+                    out[o1] = b1[0];
+                    out[o1 + 1] = b1[1];
+                }
+                let uv_row_off = uv_byte_base + cy * half_w * 4;
+                for cx in 0..half_w {
+                    let x0 = cx * 2;
+                    let p00 = strip[x0];
+                    let p01 = strip[x0 + 1];
+                    let p10 = strip[w + x0];
+                    let p11 = strip[w + x0 + 1];
+                    let avg = [
+                        0.25 * (p00[0] + p01[0] + p10[0] + p11[0]),
+                        0.25 * (p00[1] + p01[1] + p10[1] + p11[1]),
+                        0.25 * (p00[2] + p01[2] + p10[2] + p11[2]),
+                    ];
+                    let y_norm = kr * avg[0] + kg * avg[1] + kb * avg[2];
+                    let cb = (avg[2] - y_norm) * inv_cb;
+                    let cr = (avg[0] - y_norm) * inv_cr;
+                    let u10 = round_u16_clamped(512.0 + 1023.0 * cb, 0, 1023);
+                    let v10 = round_u16_clamped(512.0 + 1023.0 * cr, 0, 1023);
+                    let off = uv_row_off + cx * 4;
+                    let ub = (u10 << 6).to_le_bytes();
+                    let vb = (v10 << 6).to_le_bytes();
+                    out[off] = ub[0];
+                    out[off + 1] = ub[1];
+                    out[off + 2] = vb[0];
+                    out[off + 3] = vb[1];
+                }
+            } else {
+                for x in 0..w {
+                    let rgb0 = strip[x];
+                    let y0 = round_u16_clamped(
+                        64.0 + 876.0 * (kr * rgb0[0] + kg * rgb0[1] + kb * rgb0[2]),
+                        64,
+                        940,
+                    );
+                    let b0 = (y0 << 6).to_le_bytes();
+                    let o0 = (r0_px + x) * 2;
+                    out[o0] = b0[0];
+                    out[o0 + 1] = b0[1];
+
+                    let rgb1 = strip[w + x];
+                    let y1 = round_u16_clamped(
+                        64.0 + 876.0 * (kr * rgb1[0] + kg * rgb1[1] + kb * rgb1[2]),
+                        64,
+                        940,
+                    );
+                    let b1 = (y1 << 6).to_le_bytes();
+                    let o1 = (r1_px + x) * 2;
+                    out[o1] = b1[0];
+                    out[o1 + 1] = b1[1];
+                }
+                let uv_row_off = uv_byte_base + cy * half_w * 4;
+                for cx in 0..half_w {
+                    let x0 = cx * 2;
+                    let p00 = strip[x0];
+                    let p01 = strip[x0 + 1];
+                    let p10 = strip[w + x0];
+                    let p11 = strip[w + x0 + 1];
+                    let avg = [
+                        0.25 * (p00[0] + p01[0] + p10[0] + p11[0]),
+                        0.25 * (p00[1] + p01[1] + p10[1] + p11[1]),
+                        0.25 * (p00[2] + p01[2] + p10[2] + p11[2]),
+                    ];
+                    let y_norm = kr * avg[0] + kg * avg[1] + kb * avg[2];
+                    let cb = (avg[2] - y_norm) * inv_cb;
+                    let cr = (avg[0] - y_norm) * inv_cr;
+                    let u10 = round_u16_clamped(512.0 + 896.0 * cb, 64, 960);
+                    let v10 = round_u16_clamped(512.0 + 896.0 * cr, 64, 960);
+                    let off = uv_row_off + cx * 4;
+                    let ub = (u10 << 6).to_le_bytes();
+                    let vb = (v10 << 6).to_le_bytes();
+                    out[off] = ub[0];
+                    out[off + 1] = ub[1];
+                    out[off + 2] = vb[0];
+                    out[off + 3] = vb[1];
+                }
             }
         }
 
@@ -1027,82 +1171,318 @@ impl LinearFrame {
     }
 }
 
-fn decode_transfer_rgb(rgb: [f32; 3], transfer: ColorSpace) -> Result<[f32; 3], FrameError> {
-    match transfer {
-        ColorSpace::Srgb => Ok([
-            srgb_to_linear(rgb[0]),
-            srgb_to_linear(rgb[1]),
-            srgb_to_linear(rgb[2]),
-        ]),
-        ColorSpace::Rec709 => Ok([
-            rec709_to_linear(rgb[0]),
-            rec709_to_linear(rgb[1]),
-            rec709_to_linear(rgb[2]),
-        ]),
-        ColorSpace::Rec601 => Ok([
-            rec601_to_linear(rgb[0]),
-            rec601_to_linear(rgb[1]),
-            rec601_to_linear(rgb[2]),
-        ]),
-        ColorSpace::Rec2020 => Ok([
-            rec2020_to_linear(rgb[0]),
-            rec2020_to_linear(rgb[1]),
-            rec2020_to_linear(rgb[2]),
-        ]),
-        ColorSpace::LinearRec709 | ColorSpace::LinearRec2020 => Ok(rgb),
-        ColorSpace::Hdr10Pq => Ok([
-            pq_eotf_nits(rgb[0]) / REF_WHITE_NITS,
-            pq_eotf_nits(rgb[1]) / REF_WHITE_NITS,
-            pq_eotf_nits(rgb[2]) / REF_WHITE_NITS,
-        ]),
-        ColorSpace::Hlg => {
-            let nits = hlg_to_linear_nits(rgb, HLG_NOMINAL_PEAK_NITS);
-            Ok([
-                nits[0] / REF_WHITE_NITS,
-                nits[1] / REF_WHITE_NITS,
-                nits[2] / REF_WHITE_NITS,
-            ])
+#[allow(clippy::too_many_arguments)]
+fn decode_nv12_rows<const FULL: bool>(
+    width: usize,
+    height: usize,
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    coeffs: [f32; 4],
+    pixels: &mut Vec<RgbaF32>,
+    decode_rgb: impl Fn([f32; 3]) -> [f32; 3],
+) {
+    let [cr_to_r, cb_to_b, cr_to_g, cb_to_g] = coeffs;
+    for y in 0..height {
+        let y_row = &y_plane[y * y_stride..y * y_stride + width];
+        let uv_row = &uv_plane[(y / 2) * uv_stride..(y / 2) * uv_stride + width];
+        let mut x = 0;
+        while x < width {
+            let uv_scale = if FULL { INV_255 } else { INV_224 };
+            let cb = (uv_row[x] as f32 - 128.0) * uv_scale;
+            let cr = (uv_row[x + 1] as f32 - 128.0) * uv_scale;
+            let r_off = cr_to_r * cr;
+            let g_off = cr_to_g * cr + cb_to_g * cb;
+            let b_off = cb_to_b * cb;
+
+            let y0_raw = y_row[x] as f32;
+            let y1_raw = y_row[x + 1] as f32;
+            let (y0, y1) = if FULL {
+                ((y0_raw * INV_255).clamp(0.0, 1.0), (y1_raw * INV_255).clamp(0.0, 1.0))
+            } else {
+                (
+                    ((y0_raw - 16.0) * INV_219).clamp(0.0, 1.0),
+                    ((y1_raw - 16.0) * INV_219).clamp(0.0, 1.0),
+                )
+            };
+
+            let lin0 = decode_rgb([
+                (y0 + r_off).clamp(0.0, 1.0),
+                (y0 + g_off).clamp(0.0, 1.0),
+                (y0 + b_off).clamp(0.0, 1.0),
+            ]);
+            let lin1 = decode_rgb([
+                (y1 + r_off).clamp(0.0, 1.0),
+                (y1 + g_off).clamp(0.0, 1.0),
+                (y1 + b_off).clamp(0.0, 1.0),
+            ]);
+            pixels.push(RgbaF32::from_rgb(lin0, 1.0));
+            pixels.push(RgbaF32::from_rgb(lin1, 1.0));
+            x += 2;
         }
-        ColorSpace::Oklab => Err(FrameError::UnsupportedColorSpace),
     }
 }
 
-fn encode_transfer_rgb(rgb: [f32; 3], transfer: ColorSpace) -> Result<[f32; 3], FrameError> {
-    match transfer {
-        ColorSpace::Srgb => Ok([
-            linear_to_srgb(rgb[0].clamp(0.0, 1.0)),
-            linear_to_srgb(rgb[1].clamp(0.0, 1.0)),
-            linear_to_srgb(rgb[2].clamp(0.0, 1.0)),
-        ]),
-        ColorSpace::Rec709 => Ok([
-            linear_to_rec709(rgb[0].clamp(0.0, 1.0)),
-            linear_to_rec709(rgb[1].clamp(0.0, 1.0)),
-            linear_to_rec709(rgb[2].clamp(0.0, 1.0)),
-        ]),
-        ColorSpace::Rec601 => Ok([
-            linear_to_rec601(rgb[0].clamp(0.0, 1.0)),
-            linear_to_rec601(rgb[1].clamp(0.0, 1.0)),
-            linear_to_rec601(rgb[2].clamp(0.0, 1.0)),
-        ]),
-        ColorSpace::Rec2020 => Ok([
-            linear_to_rec2020(rgb[0].clamp(0.0, 1.0)),
-            linear_to_rec2020(rgb[1].clamp(0.0, 1.0)),
-            linear_to_rec2020(rgb[2].clamp(0.0, 1.0)),
-        ]),
-        ColorSpace::LinearRec709 | ColorSpace::LinearRec2020 => Ok(rgb),
-        ColorSpace::Hdr10Pq => Ok([
-            pq_oetf_nits(rgb[0].max(0.0) * REF_WHITE_NITS),
-            pq_oetf_nits(rgb[1].max(0.0) * REF_WHITE_NITS),
-            pq_oetf_nits(rgb[2].max(0.0) * REF_WHITE_NITS),
-        ]),
-        ColorSpace::Hlg => Ok(linear_nits_to_hlg(
-            [
-                rgb[0].max(0.0) * REF_WHITE_NITS,
-                rgb[1].max(0.0) * REF_WHITE_NITS,
-                rgb[2].max(0.0) * REF_WHITE_NITS,
-            ],
-            HLG_NOMINAL_PEAK_NITS,
-        )),
-        ColorSpace::Oklab => Err(FrameError::UnsupportedColorSpace),
+#[allow(clippy::too_many_arguments)]
+fn decode_nv12_dispatch(
+    width: usize,
+    height: usize,
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    coeffs: [f32; 4],
+    is_full: bool,
+    transfer: ColorSpace,
+    pixels: &mut Vec<RgbaF32>,
+) -> Result<(), FrameError> {
+    let hlg_gamma_m1 = hlg_system_gamma(HLG_NOMINAL_PEAK_NITS) - 1.0;
+    let hlg_scale = HLG_NOMINAL_PEAK_NITS / REF_WHITE_NITS;
+    let hlg_decode = |rgb: [f32; 3]| -> [f32; 3] {
+        let e = [
+            hlg_inverse_oetf_lut(rgb[0]),
+            hlg_inverse_oetf_lut(rgb[1]),
+            hlg_inverse_oetf_lut(rgb[2]),
+        ];
+        let ys = 0.2627 * e[0] + 0.6780 * e[1] + 0.0593 * e[2];
+        if ys <= 0.0 || !ys.is_finite() {
+            return [0.0, 0.0, 0.0];
+        }
+        let scale = hlg_scale * libm::powf(ys, hlg_gamma_m1);
+        [e[0] * scale, e[1] * scale, e[2] * scale]
+    };
+
+    macro_rules! dispatch_range {
+        ($f:expr) => {
+            if is_full {
+                decode_nv12_rows::<true>(width, height, y_plane, y_stride, uv_plane, uv_stride, coeffs, pixels, $f);
+            } else {
+                decode_nv12_rows::<false>(width, height, y_plane, y_stride, uv_plane, uv_stride, coeffs, pixels, $f);
+            }
+        };
     }
+
+    match transfer {
+        ColorSpace::Srgb => dispatch_range!(|rgb: [f32; 3]| {
+            [srgb_to_linear_lut(rgb[0]), srgb_to_linear_lut(rgb[1]), srgb_to_linear_lut(rgb[2])]
+        }),
+        ColorSpace::Rec709 | ColorSpace::Rec601 => dispatch_range!(|rgb: [f32; 3]| {
+            [rec709_to_linear_lut(rgb[0]), rec709_to_linear_lut(rgb[1]), rec709_to_linear_lut(rgb[2])]
+        }),
+        ColorSpace::Rec2020 => dispatch_range!(|rgb: [f32; 3]| {
+            [rec2020_to_linear_lut(rgb[0]), rec2020_to_linear_lut(rgb[1]), rec2020_to_linear_lut(rgb[2])]
+        }),
+        ColorSpace::LinearRec709 | ColorSpace::LinearRec2020 => dispatch_range!(|rgb: [f32; 3]| rgb),
+        ColorSpace::Hdr10Pq => dispatch_range!(|rgb: [f32; 3]| {
+            [pq_eotf_linear_lut(rgb[0]), pq_eotf_linear_lut(rgb[1]), pq_eotf_linear_lut(rgb[2])]
+        }),
+        ColorSpace::Hlg => dispatch_range!(hlg_decode),
+        ColorSpace::Oklab => return Err(FrameError::UnsupportedColorSpace),
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_p010_rows<const FULL: bool>(
+    width: usize,
+    height: usize,
+    y_plane: &[u16],
+    y_stride: usize,
+    uv_plane: &[u16],
+    uv_stride: usize,
+    coeffs: [f32; 4],
+    pixels: &mut Vec<RgbaF32>,
+    decode_rgb: impl Fn([f32; 3]) -> [f32; 3],
+) {
+    let [cr_to_r, cb_to_b, cr_to_g, cb_to_g] = coeffs;
+    for y in 0..height {
+        let y_row = &y_plane[y * y_stride..y * y_stride + width];
+        let uv_row = &uv_plane[(y / 2) * uv_stride..(y / 2) * uv_stride + width];
+        let mut x = 0;
+        while x < width {
+            let uv_scale = if FULL { INV_1023 } else { INV_896 };
+            let cb = ((uv_row[x] >> 6) as f32 - 512.0) * uv_scale;
+            let cr = ((uv_row[x + 1] >> 6) as f32 - 512.0) * uv_scale;
+            let r_off = cr_to_r * cr;
+            let g_off = cr_to_g * cr + cb_to_g * cb;
+            let b_off = cb_to_b * cb;
+
+            let y0_raw = (y_row[x] >> 6) as f32;
+            let y1_raw = (y_row[x + 1] >> 6) as f32;
+            let (y0, y1) = if FULL {
+                ((y0_raw * INV_1023).clamp(0.0, 1.0), (y1_raw * INV_1023).clamp(0.0, 1.0))
+            } else {
+                (
+                    ((y0_raw - 64.0) * INV_876).clamp(0.0, 1.0),
+                    ((y1_raw - 64.0) * INV_876).clamp(0.0, 1.0),
+                )
+            };
+
+            let lin0 = decode_rgb([
+                (y0 + r_off).clamp(0.0, 1.0),
+                (y0 + g_off).clamp(0.0, 1.0),
+                (y0 + b_off).clamp(0.0, 1.0),
+            ]);
+            let lin1 = decode_rgb([
+                (y1 + r_off).clamp(0.0, 1.0),
+                (y1 + g_off).clamp(0.0, 1.0),
+                (y1 + b_off).clamp(0.0, 1.0),
+            ]);
+            pixels.push(RgbaF32::from_rgb(lin0, 1.0));
+            pixels.push(RgbaF32::from_rgb(lin1, 1.0));
+            x += 2;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_p010_dispatch(
+    width: usize,
+    height: usize,
+    y_plane: &[u16],
+    y_stride: usize,
+    uv_plane: &[u16],
+    uv_stride: usize,
+    coeffs: [f32; 4],
+    is_full: bool,
+    transfer: ColorSpace,
+    pixels: &mut Vec<RgbaF32>,
+) -> Result<(), FrameError> {
+    let hlg_gamma_m1 = hlg_system_gamma(HLG_NOMINAL_PEAK_NITS) - 1.0;
+    let hlg_scale = HLG_NOMINAL_PEAK_NITS / REF_WHITE_NITS;
+    let hlg_decode = |rgb: [f32; 3]| -> [f32; 3] {
+        let e = [
+            hlg_inverse_oetf_lut(rgb[0]),
+            hlg_inverse_oetf_lut(rgb[1]),
+            hlg_inverse_oetf_lut(rgb[2]),
+        ];
+        let ys = 0.2627 * e[0] + 0.6780 * e[1] + 0.0593 * e[2];
+        if ys <= 0.0 || !ys.is_finite() {
+            return [0.0, 0.0, 0.0];
+        }
+        let scale = hlg_scale * libm::powf(ys, hlg_gamma_m1);
+        [e[0] * scale, e[1] * scale, e[2] * scale]
+    };
+
+    macro_rules! dispatch_range {
+        ($f:expr) => {
+            if is_full {
+                decode_p010_rows::<true>(width, height, y_plane, y_stride, uv_plane, uv_stride, coeffs, pixels, $f);
+            } else {
+                decode_p010_rows::<false>(width, height, y_plane, y_stride, uv_plane, uv_stride, coeffs, pixels, $f);
+            }
+        };
+    }
+
+    match transfer {
+        ColorSpace::Srgb => dispatch_range!(|rgb: [f32; 3]| {
+            [srgb_to_linear_lut(rgb[0]), srgb_to_linear_lut(rgb[1]), srgb_to_linear_lut(rgb[2])]
+        }),
+        ColorSpace::Rec709 | ColorSpace::Rec601 => dispatch_range!(|rgb: [f32; 3]| {
+            [rec709_to_linear_lut(rgb[0]), rec709_to_linear_lut(rgb[1]), rec709_to_linear_lut(rgb[2])]
+        }),
+        ColorSpace::Rec2020 => dispatch_range!(|rgb: [f32; 3]| {
+            [rec2020_to_linear_lut(rgb[0]), rec2020_to_linear_lut(rgb[1]), rec2020_to_linear_lut(rgb[2])]
+        }),
+        ColorSpace::LinearRec709 | ColorSpace::LinearRec2020 => dispatch_range!(|rgb: [f32; 3]| rgb),
+        ColorSpace::Hdr10Pq => dispatch_range!(|rgb: [f32; 3]| {
+            [pq_eotf_linear_lut(rgb[0]), pq_eotf_linear_lut(rgb[1]), pq_eotf_linear_lut(rgb[2])]
+        }),
+        ColorSpace::Hlg => dispatch_range!(hlg_decode),
+        ColorSpace::Oklab => return Err(FrameError::UnsupportedColorSpace),
+    }
+    Ok(())
+}
+
+fn encode_strip_row(
+    src: &[RgbaF32],
+    dst: &mut [[f32; 3]],
+    mat: Option<[[f32; 3]; 3]>,
+    encode_rgb: impl Fn([f32; 3]) -> [f32; 3],
+) {
+    match mat {
+        None => {
+            for (out, &px) in dst.iter_mut().zip(src.iter()) {
+                let s = px.sanitize();
+                let encoded = encode_rgb(s.rgb());
+                *out = [
+                    encoded[0].clamp(0.0, 1.0),
+                    encoded[1].clamp(0.0, 1.0),
+                    encoded[2].clamp(0.0, 1.0),
+                ];
+            }
+        }
+        Some(m) => {
+            for (out, &px) in dst.iter_mut().zip(src.iter()) {
+                let s = px.sanitize();
+                let encoded = encode_rgb(mul_mat3(&m, s.rgb()));
+                *out = [
+                    encoded[0].clamp(0.0, 1.0),
+                    encoded[1].clamp(0.0, 1.0),
+                    encoded[2].clamp(0.0, 1.0),
+                ];
+            }
+        }
+    }
+}
+
+fn encode_strip_dispatch(
+    src: &[RgbaF32],
+    dst: &mut [[f32; 3]],
+    mat: Option<[[f32; 3]; 3]>,
+    transfer: ColorSpace,
+) -> Result<(), FrameError> {
+    match transfer {
+        ColorSpace::Srgb => encode_strip_row(src, dst, mat, |rgb| {
+            [
+                linear_to_srgb(rgb[0].clamp(0.0, 1.0)),
+                linear_to_srgb(rgb[1].clamp(0.0, 1.0)),
+                linear_to_srgb(rgb[2].clamp(0.0, 1.0)),
+            ]
+        }),
+        ColorSpace::Rec709 => encode_strip_row(src, dst, mat, |rgb| {
+            [
+                linear_to_rec709(rgb[0].clamp(0.0, 1.0)),
+                linear_to_rec709(rgb[1].clamp(0.0, 1.0)),
+                linear_to_rec709(rgb[2].clamp(0.0, 1.0)),
+            ]
+        }),
+        ColorSpace::Rec601 => encode_strip_row(src, dst, mat, |rgb| {
+            [
+                linear_to_rec601(rgb[0].clamp(0.0, 1.0)),
+                linear_to_rec601(rgb[1].clamp(0.0, 1.0)),
+                linear_to_rec601(rgb[2].clamp(0.0, 1.0)),
+            ]
+        }),
+        ColorSpace::Rec2020 => encode_strip_row(src, dst, mat, |rgb| {
+            [
+                linear_to_rec2020(rgb[0].clamp(0.0, 1.0)),
+                linear_to_rec2020(rgb[1].clamp(0.0, 1.0)),
+                linear_to_rec2020(rgb[2].clamp(0.0, 1.0)),
+            ]
+        }),
+        ColorSpace::LinearRec709 | ColorSpace::LinearRec2020 => {
+            encode_strip_row(src, dst, mat, |rgb| rgb)
+        }
+        ColorSpace::Hdr10Pq => encode_strip_row(src, dst, mat, |rgb| {
+            [
+                pq_oetf_nits(rgb[0].max(0.0) * REF_WHITE_NITS),
+                pq_oetf_nits(rgb[1].max(0.0) * REF_WHITE_NITS),
+                pq_oetf_nits(rgb[2].max(0.0) * REF_WHITE_NITS),
+            ]
+        }),
+        ColorSpace::Hlg => encode_strip_row(src, dst, mat, |rgb| {
+            linear_nits_to_hlg(
+                [
+                    rgb[0].max(0.0) * REF_WHITE_NITS,
+                    rgb[1].max(0.0) * REF_WHITE_NITS,
+                    rgb[2].max(0.0) * REF_WHITE_NITS,
+                ],
+                HLG_NOMINAL_PEAK_NITS,
+            )
+        }),
+        ColorSpace::Oklab => return Err(FrameError::UnsupportedColorSpace),
+    }
+    Ok(())
 }

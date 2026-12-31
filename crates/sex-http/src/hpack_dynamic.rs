@@ -16,9 +16,9 @@ use alloc::vec::Vec;
 
 use crate::h2::hpack::{
     huffman_decode_into_raw, huffman_encode as h2_huffman_encode, huffman_len as h2_huffman_len,
-    HuffmanDecodeError,
+    static_lookup, HuffmanDecodeError, StaticMatch,
 };
-use crate::h2_h3_mux::{hpack_static_get, hpack_static_lookup, HpackStaticMatch, HPACK_STATIC_TABLE};
+use crate::h2_h3_mux::{hpack_static_get, HPACK_STATIC_TABLE};
 
 /// Per-entry overhead in RFC 7541 §4.1 dynamic table size accounting (32 octets).
 pub const HPACK_ENTRY_OVERHEAD: usize = 32;
@@ -188,11 +188,66 @@ pub enum HpackTableMatch {
     None,
 }
 
-/// RFC 7541 §4 FIFO Dynamic Header Table with exact `name.len() + value.len() + 32` accounting.
+#[inline]
+fn hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        i += 8;
+    }
+    while i < bytes.len() {
+        h = (h.rotate_left(5) ^ bytes[i] as u64).wrapping_mul(K);
+        i += 1;
+    }
+    h ^ (h >> 32)
+}
+
+#[inline]
+fn hash_name(name: &[u8]) -> u64 {
+    hash_bytes(name.len() as u64, name)
+}
+
+#[inline]
+fn hash_pair(name_hash: u64, value: &[u8]) -> u64 {
+    hash_bytes(
+        name_hash ^ (value.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        value,
+    )
+}
+
+#[derive(Clone, Debug)]
+struct DynEntry {
+    name: Vec<u8>,
+    value: Vec<u8>,
+    name_hash: u64,
+    pair_hash: u64,
+}
+
+/// RFC 7541 §4 FIFO Dynamic Header Table with exact `name.len() + value.len() + 32` accounting
+/// and O(1) open-addressed exact/name hash indexes.
 #[derive(Clone, Debug)]
 pub struct DynamicTable {
     /// Front (`index 0`) is the newest entry (HPACK index 62); back is the oldest (evicted first).
-    entries: VecDeque<(Vec<u8>, Vec<u8>)>,
+    entries: VecDeque<DynEntry>,
+    /// Monotonic insertion sequence counter (starts at 1; `0` denotes an empty hash slot).
+    next_seq: u64,
+    /// Open-addressed linear-probing index: `(name, value) -> newest seq`.
+    pair_slots: Vec<u64>,
+    pair_count: usize,
+    /// Open-addressed linear-probing index: `name -> newest seq`.
+    name_slots: Vec<u64>,
+    name_count: usize,
     current_size: usize,
     max_size: usize,
     evictions: u64,
@@ -203,6 +258,11 @@ impl DynamicTable {
     pub fn new(max_size: usize) -> Self {
         Self {
             entries: VecDeque::new(),
+            next_seq: 1,
+            pair_slots: Vec::new(),
+            pair_count: 0,
+            name_slots: Vec::new(),
+            name_count: 0,
             current_size: 0,
             max_size,
             evictions: 0,
@@ -252,17 +312,117 @@ impl DynamicTable {
         self.evictions
     }
 
-    /// Evicts oldest entries (FIFO from back) until `current_size <= target_size`.
-    fn evict_to(&mut self, target_size: usize) {
-        while self.current_size > target_size {
-            if let Some((n, v)) = self.entries.pop_back() {
-                let sz = Self::entry_size(&n, &v);
-                self.current_size = self.current_size.saturating_sub(sz);
-                self.evictions = self.evictions.saturating_add(1);
-            } else {
-                self.current_size = 0;
+    /// Removes `target_seq` from an open-addressed linear-probing slot table using
+    /// backward-shift deletion (preserving zero tombstones).
+    fn remove_seq_from_slots(
+        slots: &mut [u64],
+        entries: &VecDeque<DynEntry>,
+        newest: u64,
+        target_seq: u64,
+        target_hash: u64,
+        get_hash: impl Fn(&DynEntry) -> u64,
+    ) -> bool {
+        if slots.is_empty() {
+            return false;
+        }
+        let mask = slots.len() - 1;
+        let mut idx = (target_hash as usize) & mask;
+        loop {
+            let s = slots[idx];
+            if s == 0 {
+                return false;
+            }
+            if s == target_seq {
                 break;
             }
+            idx = (idx + 1) & mask;
+        }
+        let mut hole = idx;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let s = slots[cur];
+            if s == 0 {
+                slots[hole] = 0;
+                return true;
+            }
+            let e = &entries[(newest - s) as usize];
+            let ideal = (get_hash(e) as usize) & mask;
+            if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
+                slots[hole] = s;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
+
+    fn grow_slots(
+        slots: &mut Vec<u64>,
+        entries: &VecDeque<DynEntry>,
+        newest: u64,
+        get_hash: impl Fn(&DynEntry) -> u64,
+    ) {
+        let new_cap = if slots.is_empty() { 16 } else { slots.len() * 2 };
+        let mut new_slots = alloc::vec![0u64; new_cap];
+        let mask = new_cap - 1;
+        for &s in slots.iter() {
+            if s != 0 {
+                let e = &entries[(newest - s) as usize];
+                let mut idx = (get_hash(e) as usize) & mask;
+                while new_slots[idx] != 0 {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = s;
+            }
+        }
+        *slots = new_slots;
+    }
+
+    /// Evicts oldest entries (FIFO from back) until `current_size <= target_size`.
+    fn evict_to(&mut self, target_size: usize) {
+        if target_size == 0 {
+            let evicted = self.entries.len() as u64;
+            self.entries.clear();
+            self.current_size = 0;
+            self.evictions = self.evictions.saturating_add(evicted);
+            self.pair_slots.fill(0);
+            self.name_slots.fill(0);
+            self.pair_count = 0;
+            self.name_count = 0;
+            return;
+        }
+        while self.current_size > target_size {
+            let Some(oldest_entry) = self.entries.back() else {
+                self.current_size = 0;
+                break;
+            };
+            let evicted_seq = self.next_seq - self.entries.len() as u64;
+            let newest = self.next_seq - 1;
+            let nh = oldest_entry.name_hash;
+            let ph = oldest_entry.pair_hash;
+            let sz = Self::entry_size(&oldest_entry.name, &oldest_entry.value);
+            if Self::remove_seq_from_slots(
+                &mut self.pair_slots,
+                &self.entries,
+                newest,
+                evicted_seq,
+                ph,
+                |e| e.pair_hash,
+            ) {
+                self.pair_count -= 1;
+            }
+            if Self::remove_seq_from_slots(
+                &mut self.name_slots,
+                &self.entries,
+                newest,
+                evicted_seq,
+                nh,
+                |e| e.name_hash,
+            ) {
+                self.name_count -= 1;
+            }
+            self.entries.pop_back();
+            self.current_size = self.current_size.saturating_sub(sz);
+            self.evictions = self.evictions.saturating_add(1);
         }
     }
 
@@ -281,8 +441,67 @@ impl DynamicTable {
         }
         let target = self.max_size - sz;
         self.evict_to(target);
-        self.entries.push_front((name, value));
+
+        let nh = hash_name(&name);
+        let ph = hash_pair(nh, &value);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+
+        self.entries.push_front(DynEntry {
+            name,
+            value,
+            name_hash: nh,
+            pair_hash: ph,
+        });
         self.current_size += sz;
+
+        // Maintain load factor <= 0.5 on both open-addressed indexes.
+        if (self.pair_count + 1) * 2 > self.pair_slots.len() {
+            Self::grow_slots(&mut self.pair_slots, &self.entries, seq, |e| e.pair_hash);
+        }
+        if (self.name_count + 1) * 2 > self.name_slots.len() {
+            Self::grow_slots(&mut self.name_slots, &self.entries, seq, |e| e.name_hash);
+        }
+
+        let inserted = &self.entries[0];
+
+        // Upsert `(name, value) -> newest seq`. Because eviction is strictly FIFO,
+        // a newer duplicate always outlives an older one.
+        let pmask = self.pair_slots.len() - 1;
+        let mut pidx = (ph as usize) & pmask;
+        loop {
+            let s = self.pair_slots[pidx];
+            if s == 0 {
+                self.pair_slots[pidx] = seq;
+                self.pair_count += 1;
+                break;
+            }
+            let e = &self.entries[(seq - s) as usize];
+            if e.pair_hash == ph && e.name == inserted.name && e.value == inserted.value {
+                self.pair_slots[pidx] = seq;
+                break;
+            }
+            pidx = (pidx + 1) & pmask;
+        }
+
+        // Upsert `name -> newest seq`.
+        let nmask = self.name_slots.len() - 1;
+        let mut nidx = (nh as usize) & nmask;
+        loop {
+            let s = self.name_slots[nidx];
+            if s == 0 {
+                self.name_slots[nidx] = seq;
+                self.name_count += 1;
+                break;
+            }
+            let e = &self.entries[(seq - s) as usize];
+            if e.name_hash == nh && e.name == inserted.name {
+                self.name_slots[nidx] = seq;
+                break;
+            }
+            nidx = (nidx + 1) & nmask;
+        }
+
         true
     }
 
@@ -302,7 +521,7 @@ impl DynamicTable {
     pub fn get(&self, dynamic_index: usize) -> Option<(&[u8], &[u8])> {
         self.entries
             .get(dynamic_index)
-            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+            .map(|e| (e.name.as_slice(), e.value.as_slice()))
     }
 
     /// Looks up a 1-based HPACK index across the combined static (1..=61) + dynamic (62..) space.
@@ -319,39 +538,67 @@ impl DynamicTable {
 
     /// Searches static + dynamic tables for an exact `(name, value)` match, or else a `name`-only match.
     pub fn lookup(&self, name: &[u8], value: &[u8]) -> HpackTableMatch {
-        let mut name_only: Option<usize> = None;
+        let static_name = match static_lookup(name, value) {
+            StaticMatch::Exact(idx) if !value.is_empty() => return HpackTableMatch::Exact(idx),
+            StaticMatch::Exact(idx) | StaticMatch::NameOnly(idx) => Some(idx),
+            StaticMatch::None => None,
+        };
 
-        if let (Ok(ns), Ok(vs)) = (core::str::from_utf8(name), core::str::from_utf8(value)) {
-            match hpack_static_lookup(ns, vs) {
-                HpackStaticMatch::Exact(idx) => return HpackTableMatch::Exact(idx as usize),
-                HpackStaticMatch::NameOnly(idx) => name_only = Some(idx as usize),
-                HpackStaticMatch::None => {}
+        if self.entries.is_empty() || self.pair_slots.is_empty() {
+            return match static_name {
+                Some(idx) => HpackTableMatch::NameOnly(idx),
+                None => HpackTableMatch::None,
+            };
+        }
+
+        let newest = self.next_seq - 1;
+        let nh = hash_name(name);
+        let ph = hash_pair(nh, value);
+
+        // O(1) exact `(name, value)` probe.
+        let pmask = self.pair_slots.len() - 1;
+        let mut pidx = (ph as usize) & pmask;
+        loop {
+            let s = self.pair_slots[pidx];
+            if s == 0 {
+                break;
             }
-        }
-
-        for (i, (en, ev)) in self.entries.iter().enumerate() {
-            if en.as_slice() == name {
-                let hpack_idx = STATIC_TABLE_LEN + 1 + i;
-                if ev.as_slice() == value {
-                    return HpackTableMatch::Exact(hpack_idx);
-                }
-                if name_only.is_none() {
-                    name_only = Some(hpack_idx);
-                }
+            let dyn_idx = (newest - s) as usize;
+            let e = &self.entries[dyn_idx];
+            if e.pair_hash == ph && e.name.as_slice() == name && e.value.as_slice() == value {
+                return HpackTableMatch::Exact(STATIC_TABLE_LEN + 1 + dyn_idx);
             }
+            pidx = (pidx + 1) & pmask;
         }
 
-        match name_only {
-            Some(idx) => HpackTableMatch::NameOnly(idx),
-            None => HpackTableMatch::None,
+        if let Some(idx) = static_name {
+            return HpackTableMatch::NameOnly(idx);
         }
+
+        // O(1) `name`-only probe.
+        let nmask = self.name_slots.len() - 1;
+        let mut nidx = (nh as usize) & nmask;
+        loop {
+            let s = self.name_slots[nidx];
+            if s == 0 {
+                break;
+            }
+            let dyn_idx = (newest - s) as usize;
+            let e = &self.entries[dyn_idx];
+            if e.name_hash == nh && e.name.as_slice() == name {
+                return HpackTableMatch::NameOnly(STATIC_TABLE_LEN + 1 + dyn_idx);
+            }
+            nidx = (nidx + 1) & nmask;
+        }
+
+        HpackTableMatch::None
     }
 
     /// Iterates over dynamic entries from newest (index 62) to oldest.
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
         self.entries
             .iter()
-            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+            .map(|e| (e.name.as_slice(), e.value.as_slice()))
     }
 }
 

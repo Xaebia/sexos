@@ -63,13 +63,25 @@ fn grow(heap: &mut Heap, layout: Layout) -> bool {
     let end = crate::HEAP_START + LIMIT.load(Ordering::Acquire);
     let want = want.min(end.saturating_sub(top)) & !4095;
     if want == 0 { return false; }
-    let mut mapped = 0;
-    while mapped < want {
+    let (mut mapped, mut batch) = (0, [0u64; 64]);
+    'grow: while mapped < want {
         let va = (top + mapped) as u64;
-        let (Some(leaf), Some(frame)) = (crate::boot_memory::existing_leaf_address(va), crate::memory::allocator::GLOBAL_ALLOCATOR.alloc(0)) else { break };
-        // Present and writable, kernel only, key 0: as BOOT maps the first part.
-        unsafe { core::ptr::write_volatile(leaf as *mut u64, frame | 0b11); }
-        mapped += 4096;
+        let Some(mut leaf) = crate::boot_memory::existing_leaf_address(va) else { break };
+        let mut rem = ((0x20_0000 - (va & 0x1F_FFFF)) as usize).min(want - mapped) >> 12;
+        while rem != 0 {
+            let n = rem.min(batch.len());
+            let got = crate::memory::allocator::GLOBAL_ALLOCATOR.alloc_batch(&mut batch[..n]);
+            // Present and writable, kernel only, key 0: as BOOT maps the first part.
+            unsafe {
+                for &frame in &batch[..got] {
+                    core::ptr::write_volatile(leaf as *mut u64, frame | 0b11);
+                    leaf += 8;
+                }
+            }
+            mapped += got * 4096;
+            if got < n { break 'grow; }
+            rem -= got;
+        }
     }
     if mapped == 0 { return false; }
     unsafe { heap.extend(mapped); }

@@ -84,29 +84,122 @@ pub fn compress(page: &Page) -> Vec<u8> {
     out
 }
 
-fn compress_line(line: &[u8], bpp: usize, out: &mut Vec<u8>) {
-    let px = |i: usize| &line[i * bpp..(i + 1) * bpp];
-    let n = line.len() / bpp;
-    let mut i = 0;
+/// Borrow-free 8-lane SWAR zero-byte detector (exact for all `0x00..=0xFF`).
+#[inline(always)]
+fn swar_zero_mask(x: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    !(((x & LO7).wrapping_add(LO7)) | x | LO7)
+}
+
+#[inline(always)]
+fn load_u64_le(bytes: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap())
+}
+
+fn compress_line_gray8(line: &[u8], out: &mut Vec<u8>) {
+    let n = line.len();
+    let mut i = 0usize;
     while i < n {
-        let mut run = 1;
-        while i + run < n && run < 128 && px(i + run) == px(i) { run += 1; }
+        let b = line[i];
+        let splat = u64::from_ne_bytes([b; 8]);
+        let max_run = (n - i).min(128);
+        let mut run = 1usize;
+        while run + 8 <= max_run {
+            let diff = load_u64_le(line, i + run) ^ splat;
+            if diff != 0 {
+                run += (diff.to_le().trailing_zeros() >> 3) as usize;
+                break;
+            }
+            run += 8;
+        }
+        if run < max_run {
+            while run < max_run && line[i + run] == b { run += 1; }
+        }
         if run > 1 || i + 1 == n {
-            out.push((run - 1) as u8);
-            out.extend_from_slice(px(i));
+            out.extend_from_slice(&[(run - 1) as u8, b]);
             i += run;
             continue;
         }
-        // Literal pixels until two equal neighbours start a run (or 128 are gathered).
+        // Literal run: we already know `line[i] != line[i + 1]`.
         let start = i;
-        while i < n && i - start < 128 && !(i + 1 < n && px(i) == px(i + 1)) { i += 1; }
-        let count = i - start;
-        if count == 1 {
-            out.push(0);
-        } else {
-            out.push((257 - count) as u8);
+        let max_end = n.min(start + 128);
+        i += 1;
+        while i + 8 < max_end {
+            let eq = swar_zero_mask(load_u64_le(line, i) ^ load_u64_le(line, i + 1));
+            if eq != 0 {
+                i += (eq.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            i += 8;
         }
-        out.extend_from_slice(&line[start * bpp..i * bpp]);
+        while i < max_end && !(i + 1 < n && line[i] == line[i + 1]) { i += 1; }
+        let count = i - start;
+        out.push(if count == 1 { 0 } else { (257 - count) as u8 });
+        out.extend_from_slice(&line[start..i]);
+    }
+}
+
+fn compress_line_rgb8(line: &[u8], out: &mut Vec<u8>) {
+    let n = line.len() / 3;
+    let mut i = 0usize;
+    while i < n {
+        let off = i * 3;
+        let (r, g, b) = (line[off], line[off + 1], line[off + 2]);
+        let max_run = (n - i).min(128);
+        let mut run = 1usize;
+        while run < max_run {
+            let p = (i + run) * 3;
+            if line[p] != r || line[p + 1] != g || line[p + 2] != b { break; }
+            run += 1;
+        }
+        if run > 1 || i + 1 == n {
+            out.extend_from_slice(&[(run - 1) as u8, r, g, b]);
+            i += run;
+            continue;
+        }
+        // Literal run: `px(i) != px(i + 1)` is already proven above.
+        let start = i;
+        let max_end = n.min(start + 128);
+        i += 1;
+        while i < max_end {
+            if i + 1 < n {
+                let p = i * 3;
+                if line[p] == line[p + 3] && line[p + 1] == line[p + 4] && line[p + 2] == line[p + 5] {
+                    break;
+                }
+            }
+            i += 1;
+        }
+        let count = i - start;
+        out.push(if count == 1 { 0 } else { (257 - count) as u8 });
+        out.extend_from_slice(&line[start * 3..i * 3]);
+    }
+}
+
+fn compress_line(line: &[u8], bpp: usize, out: &mut Vec<u8>) {
+    match bpp {
+        1 => compress_line_gray8(line, out),
+        3 => compress_line_rgb8(line, out),
+        _ => {
+            let px = |i: usize| &line[i * bpp..(i + 1) * bpp];
+            let n = line.len() / bpp;
+            let mut i = 0;
+            while i < n {
+                let mut run = 1;
+                while i + run < n && run < 128 && px(i + run) == px(i) { run += 1; }
+                if run > 1 || i + 1 == n {
+                    out.push((run - 1) as u8);
+                    out.extend_from_slice(px(i));
+                    i += run;
+                    continue;
+                }
+                let start = i;
+                while i < n && i - start < 128 && !(i + 1 < n && px(i) == px(i + 1)) { i += 1; }
+                let count = i - start;
+                out.push(if count == 1 { 0 } else { (257 - count) as u8 });
+                out.extend_from_slice(&line[start * bpp..i * bpp]);
+            }
+        }
     }
 }
 
@@ -157,12 +250,23 @@ pub fn decompress(mut data: &[u8], bytes_per_line: usize, bpp: usize, height: us
                     return None;
                 }
                 let p = data.get(..bpp)?;
-                for _ in 0..count {
+                if bpp == 1 {
+                    line.resize(line.len() + count, p[0]);
+                } else {
+                    let start = line.len();
+                    line.reserve(run_bytes);
                     line.extend_from_slice(p);
+                    let mut filled = 1usize;
+                    while filled < count {
+                        let copy = filled.min(count - filled);
+                        line.extend_from_within(start..start + copy * bpp);
+                        filled += copy;
+                    }
                 }
                 data = &data[bpp..];
             }
         }
+        out.reserve(repeat.saturating_mul(bytes_per_line));
         for _ in 0..repeat {
             out.extend_from_slice(&line);
         }
@@ -275,5 +379,52 @@ mod tests {
         }
         let c = compress(&p);
         assert_eq!(decompress(&c, p.bytes_per_line(), 3, 31, 255).unwrap(), p.pixels);
+    }
+    #[test]
+    fn gray8_rgb8_and_edge_runs_round_trip() {
+        // Gray8 with runs of length 1, 2, 7, 8, 9, 127, 128, 129 and literal edges.
+        let mut g = Page::blank(512, 16, 300, Color::Gray8);
+        for (i, b) in g.pixels.iter_mut().enumerate() {
+            let row = i / 512;
+            let col = i % 512;
+            *b = match row {
+                0 => 0xFF,
+                1 => (col as u8).wrapping_mul(37),
+                2 => if col < 129 { 0x42 } else { (col & 0xFE) as u8 ^ ((col & 1) as u8) },
+                3 => if col < 127 { 0x00 } else if col == 127 { 0x01 } else if col < 136 { 0x00 } else { col as u8 },
+                _ => if (col / 17) % 2 == 0 { (row as u8).wrapping_mul(11) } else { (col as u8) ^ (row as u8) },
+            };
+        }
+        let cg = compress(&g);
+        assert_eq!(decompress(&cg, 512, 1, 16, 0xFF).unwrap(), g.pixels);
+
+        // Multi-bpp (bpp=2, 4) doubling-fill decompress and truncation/overshoot rejection.
+        let raw_bpp2 = [0x00, 0x7F, 0x11, 0x22, 0x80]; // repeat=1, 128 identical pixels, white fill
+        let dec = decompress(&raw_bpp2, 260, 2, 1, 0xAA).unwrap();
+        assert_eq!(dec.len(), 260);
+        assert_eq!(&dec[0..256], &[0x11, 0x22].repeat(128)[..]);
+        assert_eq!(&dec[256..260], &[0xAA; 4]);
+        assert!(decompress(&[0, 127, 0x11, 0x22], 254, 2, 1, 0xFF).is_none()); // overshoot
+        assert!(decompress(&[0, 0x80], 4, 0, 1, 0xFF).is_none()); // bpp=0
+        assert!(decompress(&[0, 0x80], 5, 2, 1, 0xFF).is_none()); // misaligned
+
+        // RGB8 varied rows (no vertical repeats) with literal + solid runs.
+        let mut r = Page::blank(257, 19, 300, Color::Rgb8);
+        for y in 0..19usize {
+            for x in 0..257usize {
+                let p = (y * 257 + x) * 3;
+                if (x + y) % 19 < 7 {
+                    r.pixels[p] = y as u8;
+                    r.pixels[p + 1] = 0x55;
+                    r.pixels[p + 2] = 0xAA;
+                } else {
+                    r.pixels[p] = (x as u8).wrapping_mul(13);
+                    r.pixels[p + 1] = (y as u8).wrapping_mul(29);
+                    r.pixels[p + 2] = (x ^ y) as u8;
+                }
+            }
+        }
+        let cr = compress(&r);
+        assert_eq!(decompress(&cr, r.bytes_per_line(), 3, 19, 0xFF).unwrap(), r.pixels);
     }
 }
