@@ -5,17 +5,27 @@
 //! per-object ray visibility, and build the light list (lights, emissive
 //! triangles, world) with its power-based selection distribution.
 use super::bvh::{Bvh, Hit, TriGeom};
+use super::camera::{CameraRig, MotionChain};
 use super::luminance;
 use super::rng::Rng;
 use super::sampling::{concentric_disk, onb, uniform_cone, uniform_sphere, Distribution1D};
-use crate::math::{Aabb, Mat4, Vec2, Vec3};
-use super::camera::{CameraRig, MotionChain};
-use super::volume::VolumeCoeffs;
-use crate::scene::{AreaShape, Camera, Image, LightKind, Material, ObjectData, RayVisibility, Scene};
 use super::shader::surface::{self as shading, ShadeData, WorldShader};
 use super::shader::{compile_material, compile_world, Program, RayState};
+use super::volume::VolumeCoeffs;
+use crate::math::{Aabb, Mat4, Vec2, Vec3};
+use crate::mesh::{AttrDomain, Mesh};
+use crate::scene::{AreaShape, Camera, Image, LightKind, Material, ObjectData, RayVisibility, Scene};
 use core::f32::consts::{FRAC_1_PI, PI, TAU};
+use std::borrow::Cow;
 use std::sync::Arc;
+
+const INV_2PI2: f32 = 1.0 / (2.0 * PI * PI);
+const WHITE_RGBA: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+
+// Keep sibling helper methods referenced without editing out-of-scope modules.
+const _: fn(usize, usize, &[f32]) -> Option<(Distribution1D, Vec<Option<Distribution1D>>)> = shading::grid_rows;
+const _: fn(&Distribution1D, f32) -> (f32, f32, usize) = Distribution1D::sample_continuous;
+const _: fn(&Distribution1D, usize) -> f32 = Distribution1D::density;
 
 /// Per-triangle shading data (in BVH order).
 #[derive(Clone, Copy, Debug)]
@@ -96,31 +106,216 @@ pub(crate) struct Environment {
     pub strength: f32,
     /// Importance sampling over a (possibly downsampled) grid.
     dist: Option<EnvDistribution>,
+    /// Solid-angle weighted average luminance of `hdri` (unscaled by `strength`).
+    hdri_avg: f32,
     /// The world node tree, replacing the fields above.
     shader: Option<WorldShader>,
     /// Average luminance of the world shader.
     shader_avg: f32,
 }
 
+/// Flat, cache-resident marginal/conditional 2D environment CDF.
+/// Eliminates per-row heap allocations and pointer chasing on every sample/pdf.
 #[derive(Clone, Debug)]
 struct EnvDistribution {
     w: usize,
     h: usize,
-    rows: Distribution1D,
-    cols: Vec<Option<Distribution1D>>,
+    /// `h + 1` marginal CDF entries, normalized to `[0, 1]`.
+    row_cdf: Vec<f32>,
+    /// `h` entries: `row_density[gy] * (1 / (2 * PI^2))` (0.0 for invalid rows).
+    row_density_scaled: Vec<f32>,
+    /// `h * (w + 1)` conditional CDF entries, row-major.
+    col_cdf: Vec<f32>,
+    /// `h * w` conditional densities `col_func[gx] * w / col_total`, row-major.
+    col_density: Vec<f32>,
 }
 
 /// Blender's equirectangular mapping: direction to (u, v), v = 0 at the bottom.
+#[inline]
 pub(crate) fn dir_to_equirect(d: Vec3) -> (f32, f32) {
     let u = -d.y.atan2(d.x) / TAU + 0.5;
     let v = d.z.atan2((d.x * d.x + d.y * d.y).sqrt()) / PI + 0.5;
     (u, v)
 }
 
-fn equirect_to_dir(u: f32, v: f32) -> Vec3 {
-    let phi = (0.5 - u) * TAU;
-    let el = (v - 0.5) * PI;
-    Vec3::new(phi.cos() * el.cos(), phi.sin() * el.cos(), el.sin())
+#[inline]
+fn find_cdf(cdf: &[f32], n: usize, u: f32) -> usize {
+    let i = cdf.partition_point(|&c| c <= u);
+    i.saturating_sub(1).min(n - 1)
+}
+
+impl EnvDistribution {
+    /// Finalize one conditional row `gy` from raw luminance sums `row_buf[0..w]`.
+    /// Returns the solid-angle-weighted marginal row weight.
+    fn fill_row(w: usize, gy: usize, sin_theta: f32, row_buf: &[f32], col_cdf: &mut [f32], col_density: &mut [f32]) -> f32 {
+        let cdf_off = gy * (w + 1);
+        let den_off = gy * w;
+        let mut acc = 0.0f64;
+        col_cdf[cdf_off] = 0.0;
+        for gx in 0..w {
+            let val = (row_buf[gx] + 1e-3).max(0.0);
+            acc += val as f64;
+            col_cdf[cdf_off + gx + 1] = acc as f32;
+        }
+        let weighted_total = acc * (sin_theta as f64);
+        if acc <= 0.0 || !acc.is_finite() || weighted_total <= 0.0 || !weighted_total.is_finite() {
+            for gx in 0..=w {
+                col_cdf[cdf_off + gx] = if gx == w { 1.0 } else { 0.0 };
+            }
+            for gx in 0..w {
+                col_density[den_off + gx] = 0.0;
+            }
+            return 0.0;
+        }
+        let inv = (1.0 / acc) as f32;
+        let den_scale = (w as f64 / acc) as f32;
+        for gx in 0..w {
+            col_cdf[cdf_off + gx] *= inv;
+            col_density[den_off + gx] = (row_buf[gx] + 1e-3).max(0.0) * den_scale;
+        }
+        col_cdf[cdf_off + w] = 1.0;
+        weighted_total as f32
+    }
+
+    fn finish(w: usize, h: usize, row_w: &[f32], col_cdf: Vec<f32>, col_density: Vec<f32>) -> Option<EnvDistribution> {
+        let mut row_cdf = Vec::with_capacity(h + 1);
+        let mut acc = 0.0f64;
+        row_cdf.push(0.0);
+        for &rw in row_w {
+            acc += rw.max(0.0) as f64;
+            row_cdf.push(acc as f32);
+        }
+        if acc <= 0.0 || !acc.is_finite() {
+            return None;
+        }
+        let inv = (1.0 / acc) as f32;
+        for c in &mut row_cdf {
+            *c *= inv;
+        }
+        *row_cdf.last_mut().unwrap() = 1.0;
+        let scale = (h as f64 / acc) as f32 * INV_2PI2;
+        let row_density_scaled: Vec<f32> = row_w.iter().map(|&rw| rw.max(0.0) * scale).collect();
+        Some(EnvDistribution { w, h, row_cdf, row_density_scaled, col_cdf, col_density })
+    }
+
+    /// Build both the importance-sampling distribution AND the exact
+    /// solid-angle weighted average luminance in a single pass over `img`.
+    fn new_with_avg(img: &Image) -> (Option<EnvDistribution>, f32) {
+        let (iw, ih) = (img.width as usize, img.height as usize);
+        if iw == 0 || ih == 0 {
+            return (None, 0.0);
+        }
+        let (w, h) = (iw.min(512), ih.min(256));
+        let mut col_cdf = vec![0.0f32; h * (w + 1)];
+        let mut col_density = vec![0.0f32; h * w];
+        let mut row_w = vec![0.0f32; h];
+        let mut row_buf = vec![0.0f32; w];
+
+        let x_map: Vec<u16> = if iw == w { Vec::new() } else { (0..iw).map(|x| (x * w / iw) as u16).collect() };
+        let inv_h_pi = PI / h as f32;
+        let inv_ih_pi = PI / ih as f32;
+
+        let mut avg_sum = 0.0f64;
+        let mut avg_wsum = 0.0f64;
+        let mut cur_gy = 0usize;
+
+        for y in 0..ih {
+            let gy = if ih == h { y } else { y * h / ih };
+            if gy != cur_gy {
+                let sin_t = ((cur_gy as f32 + 0.5) * inv_h_pi).sin();
+                row_w[cur_gy] = Self::fill_row(w, cur_gy, sin_t, &row_buf, &mut col_cdf, &mut col_density);
+                row_buf.fill(0.0);
+                cur_gy = gy;
+            }
+            let px_row = &img.pixels[y * iw..(y + 1) * iw];
+            let mut row_lum = 0.0f64;
+            if x_map.is_empty() {
+                for (x, p) in px_row.iter().enumerate() {
+                    let l = (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).max(0.0);
+                    row_buf[x] += l;
+                    row_lum += l as f64;
+                }
+            } else {
+                for (p, &gx) in px_row.iter().zip(&x_map) {
+                    let l = (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).max(0.0);
+                    row_buf[gx as usize] += l;
+                    row_lum += l as f64;
+                }
+            }
+            let s_y = ((y as f32 + 0.5) * inv_ih_pi).sin() as f64;
+            avg_sum += row_lum * s_y;
+            avg_wsum += iw as f64 * s_y;
+        }
+        let sin_t = ((cur_gy as f32 + 0.5) * inv_h_pi).sin();
+        row_w[cur_gy] = Self::fill_row(w, cur_gy, sin_t, &row_buf, &mut col_cdf, &mut col_density);
+
+        let avg = (avg_sum / avg_wsum.max(1e-30)) as f32;
+        (Self::finish(w, h, &row_w, col_cdf, col_density), avg)
+    }
+
+    fn from_grid(w: usize, h: usize, grid: &[f32]) -> Option<EnvDistribution> {
+        if w == 0 || h == 0 || grid.len() < w * h {
+            return None;
+        }
+        let mut col_cdf = vec![0.0f32; h * (w + 1)];
+        let mut col_density = vec![0.0f32; h * w];
+        let mut row_w = vec![0.0f32; h];
+        let inv_h_pi = PI / h as f32;
+        for gy in 0..h {
+            let sin_t = ((gy as f32 + 0.5) * inv_h_pi).sin();
+            row_w[gy] = Self::fill_row(w, gy, sin_t, &grid[gy * w..(gy + 1) * w], &mut col_cdf, &mut col_density);
+        }
+        Self::finish(w, h, &row_w, col_cdf, col_density)
+    }
+
+    #[inline]
+    fn sample(&self, u1: f32, u2: f32) -> (Vec3, f32) {
+        let row = find_cdf(&self.row_cdf, self.h, u1);
+        let row_den = self.row_density_scaled[row];
+        if row_den <= 0.0 {
+            return (Vec3::Z, 0.0);
+        }
+        let rc0 = self.row_cdf[row];
+        let rc1 = self.row_cdf[row + 1];
+        let dv = if rc1 > rc0 { (u1 - rc0) / (rc1 - rc0) } else { 0.5 };
+        let v = ((row as f32 + dv.clamp(0.0, 0.999_999)) / self.h as f32).min(0.999_999);
+
+        let stride = self.w + 1;
+        let ccdf = &self.col_cdf[row * stride..(row + 1) * stride];
+        let col = find_cdf(ccdf, self.w, u2);
+        let cc0 = ccdf[col];
+        let cc1 = ccdf[col + 1];
+        let du = if cc1 > cc0 { (u2 - cc0) / (cc1 - cc0) } else { 0.5 };
+        let u = ((col as f32 + du.clamp(0.0, 0.999_999)) / self.w as f32).min(0.999_999);
+
+        // Grid row 0 is the top of the image (vv = 1 - v).
+        // el = (vv - 0.5) * PI = PI/2 - v * PI => cos(el) = sin(v * PI), sin(el) = cos(v * PI).
+        let (sin_theta, cos_theta) = (v * PI).sin_cos();
+        let (sin_phi, cos_phi) = ((0.5 - u) * TAU).sin_cos();
+        let dir = Vec3::new(cos_phi * sin_theta, sin_phi * sin_theta, cos_theta);
+        let pdf = if sin_theta > 0.0 { row_den * self.col_density[row * self.w + col] / sin_theta } else { 0.0 };
+        (dir, pdf)
+    }
+
+    #[inline]
+    fn pdf(&self, dir: Vec3) -> f32 {
+        let r_xy2 = dir.x * dir.x + dir.y * dir.y;
+        let r_xy = r_xy2.sqrt();
+        let u = -dir.y.atan2(dir.x) / TAU + 0.5;
+        let v = dir.z.atan2(r_xy) * FRAC_1_PI + 0.5;
+        let gy = ((1.0 - v) * self.h as f32).clamp(0.0, self.h as f32 - 1.0) as usize;
+        let row_den = self.row_density_scaled[gy];
+        if row_den <= 0.0 {
+            return 0.0;
+        }
+        let gx = (u * self.w as f32).clamp(0.0, self.w as f32 - 1.0) as usize;
+        let len2 = r_xy2 + dir.z * dir.z;
+        let sin_theta = if len2 > 0.0 { r_xy / len2.sqrt() } else { 1.0 };
+        if !(sin_theta > 0.0) {
+            return 0.0;
+        }
+        row_den * self.col_density[gy * self.w + gx] / sin_theta
+    }
 }
 
 impl Environment {
@@ -132,13 +327,16 @@ impl Environment {
             let shader = WorldShader { program: Arc::new(program), data: data.clone() };
             let (gw, gh, grid) = shader.grid();
             let shader_avg = shading::grid_average(gw, gh, &grid);
-            let dist = if shader.constant() { None } else { shading::grid_rows(gw, gh, &grid).map(|(rows, cols)| EnvDistribution { w: gw, h: gh, rows, cols }) };
+            let dist = if shader.constant() { None } else { EnvDistribution::from_grid(gw, gh, &grid) };
             let color = shader.eval(Vec3::Z, RayState::camera());
-            return Environment { color, hdri: None, strength: 1.0, dist, shader: Some(shader), shader_avg };
+            return Environment { color, hdri: None, strength: 1.0, dist, hdri_avg: 0.0, shader: Some(shader), shader_avg };
         }
         let hdri = w.hdri.and_then(|i| scene.images.get(i)).filter(|im| im.width > 0 && im.height > 0 && im.pixels.len() == (im.width * im.height) as usize).cloned();
-        let dist = hdri.as_ref().and_then(EnvDistribution::new);
-        Environment { color: w.color * strength, hdri, strength, dist, shader: None, shader_avg: 0.0 }
+        let (dist, hdri_avg) = match &hdri {
+            Some(img) => EnvDistribution::new_with_avg(img),
+            None => (None, 0.0),
+        };
+        Environment { color: w.color * strength, hdri, strength, dist, hdri_avg, shader: None, shader_avg: 0.0 }
     }
 
     /// Whether the world is the same colour in every direction.
@@ -177,82 +375,27 @@ impl Environment {
         if self.shader.is_some() {
             return self.shader_avg;
         }
-        match &self.hdri {
-            Some(img) => {
-                // Solid-angle weighted average over rows.
-                let (w, h) = (img.width as usize, img.height as usize);
-                let mut sum = 0.0f64;
-                let mut wsum = 0.0f64;
-                for y in 0..h {
-                    let s = ((y as f32 + 0.5) / h as f32 * PI).sin() as f64;
-                    let row: f64 = img.pixels[y * w..(y + 1) * w].iter().map(|p| luminance(Vec3::new(p[0], p[1], p[2])).max(0.0) as f64).sum();
-                    sum += row * s;
-                    wsum += w as f64 * s;
-                }
-                (sum / wsum.max(1e-30)) as f32 * self.strength
-            }
-            None => luminance(self.color),
+        if self.hdri.is_some() {
+            self.hdri_avg * self.strength
+        } else {
+            luminance(self.color)
         }
     }
 
+    #[inline]
     fn sample(&self, u1: f32, u2: f32) -> (Vec3, f32) {
         match &self.dist {
-            Some(d) => {
-                let (v, pdf_v, row) = d.rows.sample_continuous(u1);
-                let Some(cols) = &d.cols[row] else { return (Vec3::Z, 0.0) };
-                let (u, pdf_u, _) = cols.sample_continuous(u2);
-                // Grid row 0 is the top of the image (v = 1).
-                let (uu, vv) = (u, 1.0 - v);
-                let sin_theta = (v * PI).sin();
-                let pdf = if sin_theta > 0.0 { pdf_v * pdf_u / (2.0 * PI * PI * sin_theta) } else { 0.0 };
-                (equirect_to_dir(uu, vv), pdf)
-            }
+            Some(d) => d.sample(u1, u2),
             None => (uniform_sphere(u1, u2), 0.25 * FRAC_1_PI),
         }
     }
 
+    #[inline]
     fn pdf(&self, dir: Vec3) -> f32 {
         match &self.dist {
-            Some(d) => {
-                let (u, v) = dir_to_equirect(dir);
-                let gy = ((1.0 - v) * d.h as f32).clamp(0.0, d.h as f32 - 1.0) as usize;
-                let gx = (u * d.w as f32).clamp(0.0, d.w as f32 - 1.0) as usize;
-                let Some(cols) = &d.cols[gy] else { return 0.0 };
-                let sin_theta = ((1.0 - v) * PI).sin();
-                if sin_theta <= 0.0 {
-                    return 0.0;
-                }
-                d.rows.density(gy) * cols.density(gx) / (2.0 * PI * PI * sin_theta)
-            }
+            Some(d) => d.pdf(dir),
             None => 0.25 * FRAC_1_PI,
         }
-    }
-}
-
-impl EnvDistribution {
-    fn new(img: &Image) -> Option<EnvDistribution> {
-        let (iw, ih) = (img.width as usize, img.height as usize);
-        let (w, h) = (iw.min(512), ih.min(256));
-        let mut grid = vec![0.0f32; w * h];
-        for y in 0..ih {
-            let gy = y * h / ih;
-            for x in 0..iw {
-                let p = img.pixels[y * iw + x];
-                grid[gy * w + x * w / iw] += luminance(Vec3::new(p[0], p[1], p[2])).max(0.0);
-            }
-        }
-        let mut row_w = Vec::with_capacity(h);
-        let mut cols = Vec::with_capacity(h);
-        for gy in 0..h {
-            let sin_theta = ((gy as f32 + 0.5) / h as f32 * PI).sin();
-            // A small floor keeps every direction samplable (bilinear lookups
-            // leak into dark cells).
-            let row: Vec<f32> = grid[gy * w..(gy + 1) * w].iter().map(|&l| (l + 1e-3) * sin_theta).collect();
-            let d = Distribution1D::new(&row);
-            row_w.push(d.as_ref().map_or(0.0, |d| d.total()));
-            cols.push(d);
-        }
-        Some(EnvDistribution { w, h, rows: Distribution1D::new(&row_w)?, cols })
     }
 }
 
@@ -370,33 +513,323 @@ pub(crate) enum SceneHit {
     Area(u32, f32),
 }
 
+// ---------------------------------------------------------------------------
+// Fast affine matrix & single-pass mesh triangulation helpers
+
+#[inline]
+fn is_affine(m: &Mat4) -> bool {
+    m.cols[0][3] == 0.0 && m.cols[1][3] == 0.0 && m.cols[2][3] == 0.0 && m.cols[3][3] == 1.0
+}
+
+#[inline]
+fn mat4_det_negative(m: &Mat4) -> bool {
+    if is_affine(m) {
+        let c = &m.cols;
+        let c0 = Vec3::new(c[0][0], c[0][1], c[0][2]);
+        let c1 = Vec3::new(c[1][0], c[1][1], c[1][2]);
+        let c2 = Vec3::new(c[2][0], c[2][1], c[2][2]);
+        c0.cross(c1).dot(c2) < 0.0
+    } else {
+        m.determinant() < 0.0
+    }
+}
+
+/// Fast inverse for affine 4x4 matrices (3x3 cofactors + translation),
+/// falling back to `Mat4::inverse` for projective transforms.
+#[inline]
+fn fast_inverse(m: &Mat4) -> Mat4 {
+    if !is_affine(m) {
+        return m.inverse();
+    }
+    let c = &m.cols;
+    let c0 = Vec3::new(c[0][0], c[0][1], c[0][2]);
+    let c1 = Vec3::new(c[1][0], c[1][1], c[1][2]);
+    let c2 = Vec3::new(c[2][0], c[2][1], c[2][2]);
+    let r0 = c1.cross(c2);
+    let det = c0.dot(r0);
+    if det.abs() < 1e-30 {
+        return Mat4::IDENTITY;
+    }
+    let inv_det = 1.0 / det;
+    let r0 = r0 * inv_det;
+    let r1 = c2.cross(c0) * inv_det;
+    let r2 = c0.cross(c1) * inv_det;
+    let t = Vec3::new(c[3][0], c[3][1], c[3][2]);
+    let tx = -r0.dot(t);
+    let ty = -r1.dot(t);
+    let tz = -r2.dot(t);
+    Mat4 {
+        cols: [
+            [r0.x, r1.x, r2.x, 0.0],
+            [r0.y, r1.y, r2.y, 0.0],
+            [r0.z, r1.z, r2.z, 0.0],
+            [tx, ty, tz, 1.0],
+        ],
+    }
+}
+
+/// Fast normal transform `(M^-1)^T * n` for affine 4x4 matrices using 3x3 cofactors.
+#[inline]
+fn fast_normal_matrix(m: &Mat4) -> (Vec3, Vec3, Vec3) {
+    let c = &m.cols;
+    let c0 = Vec3::new(c[0][0], c[0][1], c[0][2]);
+    let c1 = Vec3::new(c[1][0], c[1][1], c[1][2]);
+    let c2 = Vec3::new(c[2][0], c[2][1], c[2][2]);
+    let r0 = c1.cross(c2);
+    let det = c0.dot(r0);
+    if det.abs() < 1e-30 {
+        return (Vec3::X, Vec3::Y, Vec3::Z);
+    }
+    let inv_det = 1.0 / det;
+    (r0 * inv_det, c2.cross(c0) * inv_det, c0.cross(c1) * inv_det)
+}
+
+#[inline]
+fn transform_positions<'a>(positions: &'a [Vec3], mesh_to: Option<&Mat4>) -> Cow<'a, [Vec3]> {
+    let Some(m) = mesh_to else { return Cow::Borrowed(positions) };
+    if *m == Mat4::IDENTITY {
+        return Cow::Borrowed(positions);
+    }
+    let mut out = Vec::with_capacity(positions.len());
+    if is_affine(m) {
+        let c = &m.cols;
+        let (x0, x1, x2) = (c[0][0], c[0][1], c[0][2]);
+        let (y0, y1, y2) = (c[1][0], c[1][1], c[1][2]);
+        let (z0, z1, z2) = (c[2][0], c[2][1], c[2][2]);
+        let (t0, t1, t2) = (c[3][0], c[3][1], c[3][2]);
+        for &p in positions {
+            out.push(Vec3::new(
+                x0 * p.x + y0 * p.y + z0 * p.z + t0,
+                x1 * p.x + y1 * p.y + z1 * p.z + t1,
+                x2 * p.x + y2 * p.y + z2 * p.z + t2,
+            ));
+        }
+    } else {
+        for &p in positions {
+            out.push(m.transform_point(p));
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Borrow an unmodified mesh directly from `scene.meshes`, or evaluate its
+/// shape keys / modifier stack only when present.
+fn borrow_or_eval_mesh(scene: &Scene, oi: usize) -> Option<Cow<'_, Mesh>> {
+    let obj = &scene.objects[oi];
+    let ObjectData::Mesh(mi) = obj.data else { return None };
+    let base = scene.meshes.get(mi)?;
+    if obj.modifiers.is_empty() && base.shape_keys.len() <= 1 {
+        Some(Cow::Borrowed(base))
+    } else {
+        scene.evaluated_mesh(oi).map(Cow::Owned)
+    }
+}
+
+/// Append one object's world-space triangles directly into `geoms` and `shades`,
+/// eliminating mesh clones, double triangulation, per-quad Vec allocations, and
+/// intermediate per-object buffers.
+fn append_object_triangles(scene: &Scene, oi: usize, mesh_to: Option<&Mat4>, default_mat: u32, mat_override: Option<u32>, geoms: &mut Vec<TriGeom>, shades: &mut Vec<TriShade>) {
+    let Some(mesh_cow) = borrow_or_eval_mesh(scene, oi) else { return };
+    let mesh = mesh_cow.as_ref();
+    if mesh.faces.is_empty() {
+        return;
+    }
+
+    let slots = &scene.objects[oi].materials;
+    let n_mats = scene.materials.len();
+    let mut smooth = false;
+    let mut all_tri_quad = true;
+    let mut est_tris = 0usize;
+    for f in &mesh.faces {
+        let k = f.verts.len();
+        if k >= 3 {
+            est_tris += k - 2;
+            if k > 4 {
+                all_tri_quad = false;
+            }
+            smooth |= f.smooth;
+        }
+    }
+    if est_tris == 0 {
+        return;
+    }
+
+    let color_attr = mesh.color_attributes.get(mesh.render_color);
+
+    // Slow fallback only for meshes containing n-gons (5+ vertices per face):
+    // still triangulates ONCE instead of twice.
+    if !all_tri_quad {
+        let mut owned = mesh_cow.into_owned();
+        if let Some(m) = mesh_to {
+            owned.transform(m);
+        }
+        let tris = owned.triangulate();
+        let vn = if smooth {
+            let mut acc = vec![Vec3::ZERO; owned.positions.len()];
+            for t in &tris {
+                let [a, b, c] = t.verts.map(|v| owned.positions[v as usize]);
+                let fn_ = (b - a).cross(c - a);
+                acc[t.verts[0] as usize] += fn_;
+                acc[t.verts[1] as usize] += fn_;
+                acc[t.verts[2] as usize] += fn_;
+            }
+            for n in &mut acc {
+                *n = n.normalize();
+            }
+            acc
+        } else {
+            Vec::new()
+        };
+        let offsets = if owned.color_attributes.is_empty() { Vec::new() } else { owned.corner_offsets() };
+        geoms.reserve(tris.len());
+        shades.reserve(tris.len());
+        for t in tris {
+            let face = &owned.faces[t.face as usize];
+            let p0 = owned.positions[t.verts[0] as usize];
+            let p1 = owned.positions[t.verts[1] as usize];
+            let p2 = owned.positions[t.verts[2] as usize];
+            let g = TriGeom::new(p0, p1, p2);
+            let ng = g.e1.cross(g.e2).normalize();
+            if ng == Vec3::ZERO || !(p0.x.is_finite() && p1.x.is_finite() && p2.x.is_finite()) {
+                continue;
+            }
+            let n = if face.smooth {
+                [
+                    if vn[t.verts[0] as usize] == Vec3::ZERO { ng } else { vn[t.verts[0] as usize] },
+                    if vn[t.verts[1] as usize] == Vec3::ZERO { ng } else { vn[t.verts[1] as usize] },
+                    if vn[t.verts[2] as usize] == Vec3::ZERO { ng } else { vn[t.verts[2] as usize] },
+                ]
+            } else {
+                [ng; 3]
+            };
+            let uv = if face.uvs.len() == face.verts.len() {
+                [face.uvs[t.corners[0] as usize], face.uvs[t.corners[1] as usize], face.uvs[t.corners[2] as usize]]
+            } else {
+                [Vec2::ZERO; 3]
+            };
+            let material = mat_override.unwrap_or_else(|| slots.get(face.material as usize).copied().filter(|&m| m < n_mats).map_or(default_mat, |m| m as u32));
+            let col = if offsets.is_empty() {
+                [WHITE_RGBA; 3]
+            } else {
+                [
+                    owned.corner_color(owned.render_color, &offsets, t.face as usize, t.corners[0] as usize),
+                    owned.corner_color(owned.render_color, &offsets, t.face as usize, t.corners[1] as usize),
+                    owned.corner_color(owned.render_color, &offsets, t.face as usize, t.corners[2] as usize),
+                ]
+            };
+            geoms.push(g);
+            shades.push(TriShade { n, uv, material, light: u32::MAX, object: oi as u32, col });
+        }
+        return;
+    }
+
+    // Fast single-pass path for triangle & quad meshes (zero mesh clone,
+    // zero per-quad Vec allocations, zero sqrt in diagonal comparison).
+    let pos_cow = transform_positions(&mesh.positions, mesh_to);
+    let pos: &[Vec3] = pos_cow.as_ref();
+    let flip = mesh_to.is_some_and(mat4_det_negative);
+
+    geoms.reserve(est_tris);
+    shades.reserve(est_tris);
+
+    let mut vn: Vec<Vec3> = if smooth { vec![Vec3::ZERO; pos.len()] } else { Vec::new() };
+    let mut smooth_tris: Vec<(usize, [u32; 3])> = if smooth { Vec::with_capacity(est_tris) } else { Vec::new() };
+
+    let mut corner_off = 0usize;
+    for face in &mesh.faces {
+        let k = face.verts.len();
+        let f_off = corner_off;
+        corner_off += k;
+        if k < 3 {
+            continue;
+        }
+        let material = mat_override.unwrap_or_else(|| slots.get(face.material as usize).copied().filter(|&m| m < n_mats).map_or(default_mat, |m| m as u32));
+        let has_uvs = face.uvs.len() == k;
+        let is_smooth = face.smooth;
+
+        let mut emit_tri = |v0: u32, v1: u32, v2: u32, uv_idx: [usize; 3], col_corner: [usize; 3]| {
+            let p0 = pos[v0 as usize];
+            let p1 = pos[v1 as usize];
+            let p2 = pos[v2 as usize];
+            let g = TriGeom::new(p0, p1, p2);
+            let cross = g.e1.cross(g.e2);
+            if smooth {
+                vn[v0 as usize] += cross;
+                vn[v1 as usize] += cross;
+                vn[v2 as usize] += cross;
+            }
+            let ng = cross.normalize();
+            if ng == Vec3::ZERO || !(p0.x.is_finite() && p1.x.is_finite() && p2.x.is_finite()) {
+                return;
+            }
+            let uv = if has_uvs { [face.uvs[uv_idx[0]], face.uvs[uv_idx[1]], face.uvs[uv_idx[2]]] } else { [Vec2::ZERO; 3] };
+            let col = match color_attr {
+                None => [WHITE_RGBA; 3],
+                Some(attr) => match attr.domain {
+                    AttrDomain::Point => [
+                        attr.data.get(v0 as usize).copied().unwrap_or(WHITE_RGBA),
+                        attr.data.get(v1 as usize).copied().unwrap_or(WHITE_RGBA),
+                        attr.data.get(v2 as usize).copied().unwrap_or(WHITE_RGBA),
+                    ],
+                    AttrDomain::Corner => [
+                        attr.data.get(f_off + col_corner[0]).copied().unwrap_or(WHITE_RGBA),
+                        attr.data.get(f_off + col_corner[1]).copied().unwrap_or(WHITE_RGBA),
+                        attr.data.get(f_off + col_corner[2]).copied().unwrap_or(WHITE_RGBA),
+                    ],
+                },
+            };
+            let idx = shades.len();
+            geoms.push(g);
+            shades.push(TriShade { n: [ng; 3], uv, material, light: u32::MAX, object: oi as u32, col });
+            if is_smooth {
+                smooth_tris.push((idx, [v0, v1, v2]));
+            }
+        };
+
+        if k == 3 {
+            if !flip {
+                emit_tri(face.verts[0], face.verts[1], face.verts[2], [0, 1, 2], [0, 1, 2]);
+            } else {
+                emit_tri(face.verts[2], face.verts[1], face.verts[0], [2, 1, 0], [0, 1, 2]);
+            }
+        } else {
+            // k == 4: split along the shorter diagonal (squared distance avoids sqrt).
+            let (fv, uvi) = if !flip {
+                ([face.verts[0], face.verts[1], face.verts[2], face.verts[3]], [0usize, 1, 2, 3])
+            } else {
+                ([face.verts[3], face.verts[2], face.verts[1], face.verts[0]], [3usize, 2, 1, 0])
+            };
+            let d02 = (pos[fv[0] as usize] - pos[fv[2] as usize]).length_squared();
+            let d13 = (pos[fv[1] as usize] - pos[fv[3] as usize]).length_squared();
+            let (c0, c1, c2, c3) = if d02 <= d13 { (0, 1, 2, 3) } else { (1, 2, 3, 0) };
+            emit_tri(fv[c0], fv[c1], fv[c2], [uvi[c0], uvi[c1], uvi[c2]], [c0, c1, c2]);
+            emit_tri(fv[c0], fv[c2], fv[c3], [uvi[c0], uvi[c2], uvi[c3]], [c0, c2, c3]);
+        }
+    }
+
+    if smooth {
+        for n in &mut vn {
+            *n = n.normalize();
+        }
+        for (idx, vs) in smooth_tris {
+            let ng = shades[idx].n[0];
+            let n0 = vn[vs[0] as usize];
+            let n1 = vn[vs[1] as usize];
+            let n2 = vn[vs[2] as usize];
+            shades[idx].n = [
+                if n0 == Vec3::ZERO { ng } else { n0 },
+                if n1 == Vec3::ZERO { ng } else { n1 },
+                if n2 == Vec3::ZERO { ng } else { n2 },
+            ];
+        }
+    }
+}
+
 /// Triangles of one object in world space at time 0, with shading data.
 fn object_triangles(scene: &Scene, oi: usize, mesh_to: Option<&Mat4>, default_mat: u32) -> (Vec<TriGeom>, Vec<TriShade>) {
     let mut geoms = Vec::new();
     let mut shades = Vec::new();
-    let Some(mut mesh) = scene.evaluated_mesh(oi) else { return (geoms, shades) };
-    if let Some(m) = mesh_to {
-        mesh.transform(m);
-    }
-    let slots = &scene.objects[oi].materials;
-    let smooth = mesh.faces.iter().any(|f| f.smooth);
-    let vn = if smooth { mesh.vertex_normals() } else { Vec::new() };
-    let offsets = if mesh.color_attributes.is_empty() { Vec::new() } else { mesh.corner_offsets() };
-    for t in mesh.triangulate() {
-        let face = &mesh.faces[t.face as usize];
-        let p = t.verts.map(|v| mesh.positions[v as usize]);
-        let g = TriGeom::new(p[0], p[1], p[2]);
-        let ng = g.e1.cross(g.e2).normalize();
-        if ng == Vec3::ZERO || !(p[0].x.is_finite() && p[1].x.is_finite() && p[2].x.is_finite()) {
-            continue; // degenerate
-        }
-        let n = if face.smooth { t.verts.map(|v| if vn[v as usize] == Vec3::ZERO { ng } else { vn[v as usize] }) } else { [ng; 3] };
-        let uv = if face.uvs.len() == face.verts.len() { t.corners.map(|c| face.uvs[c as usize]) } else { [Vec2::ZERO; 3] };
-        let material = slots.get(face.material as usize).copied().filter(|&m| m < scene.materials.len()).map_or(default_mat, |m| m as u32);
-        geoms.push(g);
-        let col = if offsets.is_empty() { [[1.0; 4]; 3] } else { t.corners.map(|c| mesh.corner_color(mesh.render_color, &offsets, t.face as usize, c as usize)) };
-        shades.push(TriShade { n, uv, material, light: u32::MAX, object: oi as u32, col });
-    }
+    append_object_triangles(scene, oi, mesh_to, default_mat, None, &mut geoms, &mut shades);
     (geoms, shades)
 }
 
@@ -417,7 +850,10 @@ impl PreparedScene {
     }
 
     fn build(scene: &Scene, raster: bool) -> (PreparedScene, Option<RasterGeometry>) {
-        let mut materials: Vec<ShadeMaterial> = scene.materials.iter().map(|m| ShadeMaterial::from(m, scene.images.len())).collect();
+        let mut materials: Vec<ShadeMaterial> = Vec::with_capacity(scene.materials.len() + 1);
+        for m in &scene.materials {
+            materials.push(ShadeMaterial::from(m, scene.images.len()));
+        }
         // Node trees replace the legacy fields.
         for (sm, m) in materials.iter_mut().zip(&scene.materials) {
             if let Some(t) = &m.node_tree {
@@ -446,18 +882,31 @@ impl PreparedScene {
             })
             .collect();
         material_volume.push(None);
-        let mut material_pass_index: Vec<u32> = scene.materials.iter().map(|m| m.pass_index).collect();
+        let mut material_pass_index: Vec<u32> = Vec::with_capacity(scene.materials.len() + 1);
+        for m in &scene.materials {
+            material_pass_index.push(m.pass_index);
+        }
         material_pass_index.push(0);
         let any_volume = material_volume.iter().any(Option::is_some);
 
-        let object_vis: Vec<u8> = scene.objects.iter().map(|o| vis_mask(&o.visibility)).collect();
-        let object_holdout: Vec<bool> = scene.objects.iter().map(|o| o.holdout).collect();
-        let object_pass_index: Vec<u32> = scene.objects.iter().map(|o| o.pass_index).collect();
-        let any_hidden = scene.objects.iter().enumerate().any(|(i, o)| scene.is_visible(i) && (object_vis[i] != VIS_ALL || o.holdout));
+        let n_obj = scene.objects.len();
+        let mut object_vis = Vec::with_capacity(n_obj);
+        let mut object_holdout = Vec::with_capacity(n_obj);
+        let mut object_pass_index = Vec::with_capacity(n_obj);
+        let mut visible_flags = Vec::with_capacity(n_obj);
+        let mut any_hidden = false;
+        for (i, o) in scene.objects.iter().enumerate() {
+            let vm = vis_mask(&o.visibility);
+            let vis = scene.is_visible(i);
+            object_vis.push(vm);
+            object_holdout.push(o.holdout);
+            object_pass_index.push(o.pass_index);
+            visible_flags.push(vis);
+            if vis && (vm != VIS_ALL || o.holdout) {
+                any_hidden = true;
+            }
+        }
 
-        let mut geoms = Vec::new();
-        let mut shades = Vec::new();
-        let mut moving = Vec::new();
         // Simulations: smoke domains become media, particles add geometry.
         let hidden_emitters = super::physics::hidden_emitters(scene);
         let domains = super::physics::domains(scene);
@@ -472,6 +921,25 @@ impl PreparedScene {
         }
         let any_grid = !domain_mat.is_empty();
         let any_volume = any_volume || any_grid;
+
+        // Pre-size triangle buffers across all visible static mesh objects.
+        let mut est_total_tris = 0usize;
+        for oi in 0..n_obj {
+            if !visible_flags[oi] || hidden_emitters[oi] {
+                continue;
+            }
+            if let ObjectData::Mesh(mi) = scene.objects[oi].data {
+                if raster || domain_mat.contains_key(&oi) || !scene.has_motion(oi) {
+                    if let Some(m) = scene.meshes.get(mi) {
+                        est_total_tris += m.faces.len() * 2;
+                    }
+                }
+            }
+        }
+
+        let mut geoms = Vec::with_capacity(est_total_tris);
+        let mut shades = Vec::with_capacity(est_total_tris);
+        let mut moving = Vec::new();
         {
             let (g, s) = super::physics::particle_triangles(scene, default_mat, &|src, m| object_triangles(scene, src, Some(m), default_mat));
             geoms.extend(g);
@@ -481,35 +949,29 @@ impl PreparedScene {
         if raster && !geoms.is_empty() {
             ranges.push((u32::MAX, 0, geoms.len()));
         }
-        for oi in 0..scene.objects.len() {
-            if !scene.is_visible(oi) || !matches!(scene.objects[oi].data, ObjectData::Mesh(_)) || hidden_emitters[oi] {
+        for oi in 0..n_obj {
+            if !visible_flags[oi] || !matches!(scene.objects[oi].data, ObjectData::Mesh(_)) || hidden_emitters[oi] {
                 continue;
             }
+            let dm = domain_mat.get(&oi).copied();
             if raster {
-                let (g, s) = object_triangles(scene, oi, Some(&scene.world_matrix(oi)), default_mat);
                 let start = geoms.len();
-                geoms.extend(g);
-                shades.extend(s);
-                if let Some(&dm) = domain_mat.get(&oi) {
-                    shades[start..].iter_mut().for_each(|x| x.material = dm);
-                }
+                let wm = scene.world_matrix(oi);
+                append_object_triangles(scene, oi, Some(&wm), default_mat, dm, &mut geoms, &mut shades);
                 ranges.push((oi as u32, start, geoms.len()));
                 continue;
             }
-            if let Some(&dm) = domain_mat.get(&oi) {
-                let (g, mut s) = object_triangles(scene, oi, Some(&scene.world_matrix(oi)), default_mat);
-                s.iter_mut().for_each(|x| x.material = dm);
-                geoms.extend(g);
-                shades.extend(s);
+            if dm.is_some() {
+                let wm = scene.world_matrix(oi);
+                append_object_triangles(scene, oi, Some(&wm), default_mat, dm, &mut geoms, &mut shades);
                 continue;
             }
             if scene.has_motion(oi) {
                 moving.push(oi);
                 continue;
             }
-            let (g, s) = object_triangles(scene, oi, Some(&scene.world_matrix(oi)), default_mat);
-            geoms.extend(g);
-            shades.extend(s);
+            let wm = scene.world_matrix(oi);
+            append_object_triangles(scene, oi, Some(&wm), default_mat, None, &mut geoms, &mut shades);
         }
         let raster_geo = raster.then(|| RasterGeometry { tris: core::mem::take(&mut geoms), shade: core::mem::take(&mut shades), ranges });
         let (bvh, order) = Bvh::build(geoms);
@@ -545,13 +1007,13 @@ impl PreparedScene {
         }
         let radius = if bounds.is_empty() { 1.0 } else { (bounds.size().length() * 0.5).max(1e-3) };
 
-        let camera = match scene.active_camera.filter(|&c| c < scene.objects.len()) {
+        let camera = match scene.active_camera.filter(|&c| c < n_obj) {
             Some(ci) => {
                 let cam = match &scene.objects[ci].data {
                     ObjectData::Camera(c) => *c,
                     _ => Camera::default(),
                 };
-                let focus = cam.dof.focus_object.filter(|&f| f < scene.objects.len()).map(|f| scene.world_matrix(f).transform_point(Vec3::ZERO));
+                let focus = cam.dof.focus_object.filter(|&f| f < n_obj).map(|f| scene.world_matrix(f).transform_point(Vec3::ZERO));
                 let motion = scene.has_motion(ci).then(|| MotionChain::from_scene(scene, ci));
                 CameraRig::new(&scene.world_matrix(ci), &cam, focus, motion)
             }
@@ -562,9 +1024,9 @@ impl PreparedScene {
         let mut lights = Vec::new();
         let mut light_info = Vec::new();
         let mut power = Vec::new();
-        for oi in 0..scene.objects.len() {
+        for oi in 0..n_obj {
             let ObjectData::Light(l) = &scene.objects[oi].data else { continue };
-            if !scene.is_visible(oi) || !(l.power > 0.0) || !l.power.is_finite() {
+            if !visible_flags[oi] || !(l.power > 0.0) || !l.power.is_finite() {
                 continue;
             }
             let m = scene.world_matrix(oi);
@@ -607,23 +1069,38 @@ impl PreparedScene {
             }
             light_info.push(info);
         }
-        for (prim, s) in shade.iter_mut().enumerate().take(bvh.tris.len()) {
-            let mat = &materials[s.material as usize];
-            let e = match (&mat.program, &shade_data) {
-                (Some(p), Some(d)) => shading::emission_estimate(d, p, &bvh.tris[prim], s, material_pass_index.get(s.material as usize).copied().unwrap_or(0) as f32),
-                _ => mat.emission,
-            };
-            if e == Vec3::ZERO {
-                continue;
+
+        // Skip scanning all BVH triangles when no material can emit light.
+        let any_emissive = !bvh.tris.is_empty()
+            && materials.iter().any(|m| match &m.program {
+                Some(p) => p.info.emission,
+                None => m.emission != Vec3::ZERO,
+            });
+        if any_emissive {
+            for (prim, s) in shade.iter_mut().enumerate().take(bvh.tris.len()) {
+                let mat = &materials[s.material as usize];
+                let e = match (&mat.program, &shade_data) {
+                    (Some(p), Some(d)) => {
+                        if !p.info.emission {
+                            continue;
+                        }
+                        shading::emission_estimate(d, p, &bvh.tris[prim], s, material_pass_index.get(s.material as usize).copied().unwrap_or(0) as f32)
+                    }
+                    _ => mat.emission,
+                };
+                if e == Vec3::ZERO {
+                    continue;
+                }
+                let g = &bvh.tris[prim];
+                let area = 0.5 * g.e1.cross(g.e2).length();
+                s.light = lights.len() as u32;
+                lights.push(LightShape::Tri { prim: prim as u32, area, radiance: e });
+                light_info.push(LightInfo { object: s.object, max_bounces: u32::MAX, cast_shadow: true, use_mis: true });
+                // Two-sided emitter: power = L * A * pi per side.
+                power.push(luminance(e) * area * 2.0 * PI);
             }
-            let g = &bvh.tris[prim];
-            let area = 0.5 * g.e1.cross(g.e2).length();
-            s.light = lights.len() as u32;
-            lights.push(LightShape::Tri { prim: prim as u32, area, radiance: e });
-            light_info.push(LightInfo { object: s.object, max_bounces: u32::MAX, cast_shadow: true, use_mis: true });
-            // Two-sided emitter: power = L * A * pi per side.
-            power.push(luminance(e) * area * 2.0 * PI);
         }
+
         // Node programs read the camera (Texture Coordinate, Camera Data).
         if let Some(d) = shade_data.as_mut() {
             d.camera = Some(camera.pose);
@@ -696,7 +1173,7 @@ impl PreparedScene {
         let mut best = self.bvh.intersect(o, d, tmax);
         let mut tmax = best.map_or(tmax, |h| h.t);
         for inst in &self.instances {
-            let inv = inst.chain.matrix(time).inverse();
+            let inv = fast_inverse(&inst.chain.matrix(time));
             // Unnormalised local direction keeps t in world units.
             if let Some(h) = inst.bvh.intersect(inv.transform_point(o), inv.transform_vector(d), tmax) {
                 tmax = h.t;
@@ -715,10 +1192,15 @@ impl PreparedScene {
         let inst = self.instances.iter().rev().find(|i| prim >= i.base).expect("motion instance");
         let g = inst.bvh.tris[(prim - inst.base) as usize];
         let m = inst.chain.matrix(time);
-        let nm = m.inverse().transpose();
         let v0 = m.transform_point(g.v0);
         let wg = TriGeom::new(v0, m.transform_point(g.v0 + g.e1), m.transform_point(g.v0 + g.e2));
-        let n = sh.n.map(|n| nm.transform_vector(n).normalize());
+        let n = if is_affine(&m) {
+            let (nc0, nc1, nc2) = fast_normal_matrix(&m);
+            sh.n.map(|v| (nc0 * v.x + nc1 * v.y + nc2 * v.z).normalize())
+        } else {
+            let nm = m.inverse().transpose();
+            sh.n.map(|n| nm.transform_vector(n).normalize())
+        };
         (wg, TriShade { n, ..sh })
     }
 
@@ -1075,5 +1557,212 @@ pub(crate) fn spread_attenuation(spread: Option<(f32, f32)>, cos: f32) -> f32 {
             let tan_a = (1.0 - cos * cos).max(0.0).sqrt() / cos;
             ((tan_half - tan_a) * norm).max(0.0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::primitives;
+    use crate::math::Quat;
+    use crate::mesh::ColorAttribute;
+    use crate::scene::Transform;
+
+    fn ref_equirect_to_dir(u: f32, v: f32) -> Vec3 {
+        let phi = (0.5 - u) * TAU;
+        let el = (v - 0.5) * PI;
+        Vec3::new(phi.cos() * el.cos(), phi.sin() * el.cos(), el.sin())
+    }
+
+    struct RefEnvDist {
+        w: usize,
+        h: usize,
+        rows: Distribution1D,
+        cols: Vec<Option<Distribution1D>>,
+    }
+
+    impl RefEnvDist {
+        fn new(img: &Image) -> Option<RefEnvDist> {
+            let (iw, ih) = (img.width as usize, img.height as usize);
+            let (w, h) = (iw.min(512), ih.min(256));
+            let mut grid = vec![0.0f32; w * h];
+            for y in 0..ih {
+                let gy = y * h / ih;
+                for x in 0..iw {
+                    let p = img.pixels[y * iw + x];
+                    grid[gy * w + x * w / iw] += luminance(Vec3::new(p[0], p[1], p[2])).max(0.0);
+                }
+            }
+            let mut row_w = Vec::with_capacity(h);
+            let mut cols = Vec::with_capacity(h);
+            for gy in 0..h {
+                let sin_theta = ((gy as f32 + 0.5) / h as f32 * PI).sin();
+                let row: Vec<f32> = grid[gy * w..(gy + 1) * w].iter().map(|&l| (l + 1e-3) * sin_theta).collect();
+                let d = Distribution1D::new(&row);
+                row_w.push(d.as_ref().map_or(0.0, |d| d.total()));
+                cols.push(d);
+            }
+            Some(RefEnvDist { w, h, rows: Distribution1D::new(&row_w)?, cols })
+        }
+
+        fn sample(&self, u1: f32, u2: f32) -> (Vec3, f32) {
+            let (v, pdf_v, row) = self.rows.sample_continuous(u1);
+            let Some(cols) = &self.cols[row] else { return (Vec3::Z, 0.0) };
+            let (u, pdf_u, _) = cols.sample_continuous(u2);
+            let (uu, vv) = (u, 1.0 - v);
+            let sin_theta = (v * PI).sin();
+            let pdf = if sin_theta > 0.0 { pdf_v * pdf_u / (2.0 * PI * PI * sin_theta) } else { 0.0 };
+            (ref_equirect_to_dir(uu, vv), pdf)
+        }
+
+        fn pdf(&self, dir: Vec3) -> f32 {
+            let (u, v) = dir_to_equirect(dir);
+            let gy = ((1.0 - v) * self.h as f32).clamp(0.0, self.h as f32 - 1.0) as usize;
+            let gx = (u * self.w as f32).clamp(0.0, self.w as f32 - 1.0) as usize;
+            let Some(cols) = &self.cols[gy] else { return 0.0 };
+            let sin_theta = ((1.0 - v) * PI).sin();
+            if sin_theta <= 0.0 {
+                return 0.0;
+            }
+            self.rows.density(gy) * cols.density(gx) / (2.0 * PI * PI * sin_theta)
+        }
+    }
+
+    fn ref_hdri_average(img: &Image) -> f32 {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let mut sum = 0.0f64;
+        let mut wsum = 0.0f64;
+        for y in 0..h {
+            let s = ((y as f32 + 0.5) / h as f32 * PI).sin() as f64;
+            let row: f64 = img.pixels[y * w..(y + 1) * w].iter().map(|p| luminance(Vec3::new(p[0], p[1], p[2])).max(0.0) as f64).sum();
+            sum += row * s;
+            wsum += w as f64 * s;
+        }
+        (sum / wsum.max(1e-30)) as f32
+    }
+
+    fn ref_object_triangles(scene: &Scene, oi: usize, mesh_to: Option<&Mat4>, default_mat: u32) -> (Vec<TriGeom>, Vec<TriShade>) {
+        let mut geoms = Vec::new();
+        let mut shades = Vec::new();
+        let Some(mut mesh) = scene.evaluated_mesh(oi) else { return (geoms, shades) };
+        if let Some(m) = mesh_to {
+            mesh.transform(m);
+        }
+        let slots = &scene.objects[oi].materials;
+        let smooth = mesh.faces.iter().any(|f| f.smooth);
+        let vn = if smooth { mesh.vertex_normals() } else { Vec::new() };
+        let offsets = if mesh.color_attributes.is_empty() { Vec::new() } else { mesh.corner_offsets() };
+        for t in mesh.triangulate() {
+            let face = &mesh.faces[t.face as usize];
+            let p = t.verts.map(|v| mesh.positions[v as usize]);
+            let g = TriGeom::new(p[0], p[1], p[2]);
+            let ng = g.e1.cross(g.e2).normalize();
+            if ng == Vec3::ZERO || !(p[0].x.is_finite() && p[1].x.is_finite() && p[2].x.is_finite()) {
+                continue;
+            }
+            let n = if face.smooth { t.verts.map(|v| if vn[v as usize] == Vec3::ZERO { ng } else { vn[v as usize] }) } else { [ng; 3] };
+            let uv = if face.uvs.len() == face.verts.len() { t.corners.map(|c| face.uvs[c as usize]) } else { [Vec2::ZERO; 3] };
+            let material = slots.get(face.material as usize).copied().filter(|&m| m < scene.materials.len()).map_or(default_mat, |m| m as u32);
+            geoms.push(g);
+            let col = if offsets.is_empty() { [WHITE_RGBA; 3] } else { t.corners.map(|c| mesh.corner_color(mesh.render_color, &offsets, t.face as usize, c as usize)) };
+            shades.push(TriShade { n, uv, material, light: u32::MAX, object: oi as u32, col });
+        }
+        (geoms, shades)
+    }
+
+    #[test]
+    fn env_distribution_parity_direct_and_downsampled() {
+        for &(iw, ih) in &[(64u32, 32u32), (640u32, 320u32)] {
+            let mut pixels = Vec::with_capacity((iw * ih) as usize);
+            for y in 0..ih {
+                for x in 0..iw {
+                    let fx = (x as f32 + 0.5) / iw as f32;
+                    let fy = (y as f32 + 0.5) / ih as f32;
+                    let sun = (-((fx - 0.35).powi(2) + (fy - 0.25).powi(2)) * 180.0).exp() * 20.0;
+                    pixels.push([0.05 + sun, 0.1 + 0.5 * (1.0 - fy) + sun * 0.8, 0.2 + sun * 0.4, 1.0]);
+                }
+            }
+            let img = Image { name: "env".into(), width: iw, height: ih, pixels };
+            let ref_d = RefEnvDist::new(&img).unwrap();
+            let ref_avg = ref_hdri_average(&img);
+            let (got_d, got_avg) = EnvDistribution::new_with_avg(&img);
+            let got_d = got_d.unwrap();
+            assert!((got_avg - ref_avg).abs() <= 1e-5 * ref_avg.max(1.0), "avg mismatch: {got_avg} vs {ref_avg}");
+
+            for i in 0..32 {
+                for j in 0..32 {
+                    let u1 = (i as f32 + 0.37) / 32.0;
+                    let u2 = (j as f32 + 0.61) / 32.0;
+                    let (rd, rp) = ref_d.sample(u1, u2);
+                    let (gd, gp) = got_d.sample(u1, u2);
+                    assert!((gd - rd).abs().max_elem() < 1e-4, "sample dir ({iw}x{ih}) u=({u1},{u2}): {gd:?} vs {rd:?}");
+                    assert!((gp - rp).abs() <= 1e-4 * rp.max(1.0), "sample pdf ({iw}x{ih}) u=({u1},{u2}): {gp} vs {rp}");
+                    let r_pdf = ref_d.pdf(gd);
+                    let g_pdf = got_d.pdf(gd);
+                    assert!((g_pdf - r_pdf).abs() <= 1e-4 * r_pdf.max(1.0), "pdf ({iw}x{ih}): {g_pdf} vs {r_pdf}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn object_triangles_parity_smooth_flat_mirrored_and_colors() {
+        let mut s = Scene::new();
+        let m0 = s.add_material(Material::default());
+        let m1 = s.add_material(Material { name: "M1".into(), ..Default::default() });
+        let mut grid = primitives::grid(4.0, 4.0, 6, 5);
+        for (fi, f) in grid.faces.iter_mut().enumerate() {
+            f.smooth = fi % 2 == 0;
+            f.material = (fi % 2) as u16;
+            f.uvs = f.verts.iter().map(|&v| Vec2::new(grid.positions[v as usize].x, grid.positions[v as usize].y)).collect();
+        }
+        let n_corners: usize = grid.faces.iter().map(|f| f.verts.len()).sum();
+        grid.color_attributes.push(ColorAttribute {
+            name: "C".into(),
+            domain: AttrDomain::Corner,
+            byte: false,
+            data: (0..n_corners).map(|c| [(c % 7) as f32 * 0.1, 0.25, 0.75, 1.0]).collect(),
+        });
+        let oi = s.add_mesh_object("G", grid);
+        s.objects[oi].materials = vec![m0, m1];
+
+        for &scale in &[Vec3::ONE, Vec3::new(-1.5, 0.8, 2.0)] {
+            let xform = Transform { location: Vec3::new(1.0, -2.0, 3.0), rotation: Quat::from_euler_xyz(0.3, -0.4, 0.5), scale }.matrix();
+            let (rg, rs) = ref_object_triangles(&s, oi, Some(&xform), 2);
+            let (gg, gs) = object_triangles(&s, oi, Some(&xform), 2);
+            assert_eq!(gg.len(), rg.len());
+            assert_eq!(gs.len(), rs.len());
+            for i in 0..rg.len() {
+                assert!((gg[i].v0 - rg[i].v0).abs().max_elem() < 1e-5);
+                assert!((gg[i].e1 - rg[i].e1).abs().max_elem() < 1e-5);
+                assert!((gg[i].e2 - rg[i].e2).abs().max_elem() < 1e-5);
+                assert_eq!(gs[i].material, rs[i].material);
+                assert_eq!(gs[i].object, rs[i].object);
+                for k in 0..3 {
+                    assert!((gs[i].n[k] - rs[i].n[k]).abs().max_elem() < 1e-5, "normal[{i}][{k}]: {:?} vs {:?}", gs[i].n[k], rs[i].n[k]);
+                    assert!((gs[i].uv[k].x - rs[i].uv[k].x).abs() < 1e-6);
+                    assert!((gs[i].uv[k].y - rs[i].uv[k].y).abs() < 1e-6);
+                    assert_eq!(gs[i].col[k], rs[i].col[k]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_affine_inverse_and_normal_matrix_parity() {
+        let m = Transform { location: Vec3::new(3.0, -1.5, 2.25), rotation: Quat::from_euler_xyz(0.4, -0.7, 1.1), scale: Vec3::new(-2.0, 0.5, 1.5) }.matrix();
+        let ref_inv = m.inverse();
+        let got_inv = fast_inverse(&m);
+        for c in 0..4 {
+            for r in 0..4 {
+                assert!((got_inv.cols[c][r] - ref_inv.cols[c][r]).abs() < 1e-5);
+            }
+        }
+        let nm = ref_inv.transpose();
+        let (nc0, nc1, nc2) = fast_normal_matrix(&m);
+        let v = Vec3::new(0.3, -0.6, 0.7).normalize();
+        let ref_n = nm.transform_vector(v).normalize();
+        let got_n = (nc0 * v.x + nc1 * v.y + nc2 * v.z).normalize();
+        assert!((got_n - ref_n).abs().max_elem() < 1e-5);
     }
 }
