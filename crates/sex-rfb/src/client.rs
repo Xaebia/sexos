@@ -17,6 +17,11 @@ use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 /// What the client asks the server for, best first.
 pub const ENCODINGS: [i32; 7] = [encoding::COPY_RECT, encoding::ZRLE, encoding::HEXTILE, encoding::RRE, encoding::RAW, encoding::CURSOR, encoding::DESKTOP_SIZE];
 
+/// Maximum unread receive buffer bytes allowed while waiting for an incomplete message
+/// (strictly larger than a 4096x4096 RAW rectangle = 64 MiB).
+pub const MAX_RX_BUFFER_BYTES: usize = MAX_SIDE * MAX_SIDE * 4 + 1024 * 1024;
+const COMPACT_THRESHOLD: usize = 64 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// ServerInit arrived: [`Client::name`] and [`Client::fb`] are set.
@@ -82,13 +87,7 @@ impl Client {
 
     /// Bytes that came from the server.
     pub fn feed(&mut self, bytes: &[u8]) {
-        if self.input_pos == self.input.len() {
-            self.input.clear();
-            self.input_pos = 0;
-        } else if self.input_pos >= 4096 && self.input_pos >= self.input.len() - self.input_pos {
-            self.input.drain(..self.input_pos);
-            self.input_pos = 0;
-        }
+        self.compact_input();
         self.input.extend_from_slice(bytes);
     }
 
@@ -96,8 +95,10 @@ impl Client {
         if self.input_pos == self.input.len() {
             self.input.clear();
             self.input_pos = 0;
-        } else if self.input_pos > 0 {
-            self.input.drain(..self.input_pos);
+        } else if self.input_pos >= COMPACT_THRESHOLD && self.input_pos * 2 >= self.input.len() {
+            let rem = self.input.len() - self.input_pos;
+            self.input.copy_within(self.input_pos.., 0);
+            self.input.truncate(rem);
             self.input_pos = 0;
         }
     }
@@ -119,6 +120,9 @@ impl Client {
             match step {
                 None => {
                     self.compact_input();
+                    if self.input.len() - self.input_pos > MAX_RX_BUFFER_BYTES {
+                        return Err(Error::TooLarge);
+                    }
                     return Ok(None);
                 }
                 Some(Err(e)) => return Err(e),
@@ -301,11 +305,15 @@ impl Client {
                 if uw > MAX_SIDE || uh > MAX_SIDE || !inside { return outside; }
                 let byte_len = uw.checked_mul(uh).and_then(|n| n.checked_mul(4))?;
                 let px = r.bytes(byte_len)?;
-                let row_bytes = uw * 4;
-                for row in 0..uh {
-                    let line = &mut self.fb.pixels[(uy + row) * self.fb.width + ux..][..uw];
-                    for (d, s) in line.iter_mut().zip(px[row * row_bytes..][..row_bytes].chunks_exact(4)) {
-                        *d = u32::from_le_bytes([s[0], s[1], s[2], 0]);
+                if ux == 0 && uw == self.fb.width {
+                    let start = uy * self.fb.width;
+                    crate::decode_rgb32_row(px, &mut self.fb.pixels[start..start + uw * uh]);
+                } else {
+                    let row_bytes = uw * 4;
+                    let fb_w = self.fb.width;
+                    for row in 0..uh {
+                        let line = &mut self.fb.pixels[(uy + row) * fb_w + ux..][..uw];
+                        crate::decode_rgb32_row(&px[row * row_bytes..][..row_bytes], line);
                     }
                 }
             }
@@ -317,14 +325,28 @@ impl Client {
             encoding::RRE => {
                 if uw > MAX_SIDE || uh > MAX_SIDE || !inside { return outside; }
                 let n = r.u32()? as usize;
+                let Some(sub_bytes) = n.checked_mul(12) else {
+                    return Some(Err(Error::Protocol("RRE subrectangle")));
+                };
+                if sub_bytes > MAX_RX_BUFFER_BYTES {
+                    return Some(Err(Error::Protocol("RRE subrectangle")));
+                }
                 let bg = r.pixel()?;
-                let subs = r.bytes(n.checked_mul(12)?)?;
+                let subs = r.bytes(sub_bytes)?;
+                for s in subs.chunks_exact(12) {
+                    let sx = u16::from_be_bytes([s[4], s[5]]) as usize;
+                    let sy = u16::from_be_bytes([s[6], s[7]]) as usize;
+                    let sw = u16::from_be_bytes([s[8], s[9]]) as usize;
+                    let sh = u16::from_be_bytes([s[10], s[11]]) as usize;
+                    if sx + sw > uw || sy + sh > uh { return Some(Err(Error::Protocol("RRE subrectangle"))); }
+                }
                 self.fb.fill(ux, uy, uw, uh, bg);
                 for s in subs.chunks_exact(12) {
-                    let c = u32::from_le_bytes([s[0], s[1], s[2], 0]);
-                    let v = |i: usize| u16::from_be_bytes([s[4 + 2 * i], s[5 + 2 * i]]) as usize;
-                    let (sx, sy, sw, sh) = (v(0), v(1), v(2), v(3));
-                    if sx + sw > uw || sy + sh > uh { return Some(Err(Error::Protocol("RRE subrectangle"))); }
+                    let c = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) & 0x00FF_FFFF;
+                    let sx = u16::from_be_bytes([s[4], s[5]]) as usize;
+                    let sy = u16::from_be_bytes([s[6], s[7]]) as usize;
+                    let sw = u16::from_be_bytes([s[8], s[9]]) as usize;
+                    let sh = u16::from_be_bytes([s[10], s[11]]) as usize;
                     self.fb.fill(ux + sx, uy + sy, sw, sh, c);
                 }
             }
@@ -338,6 +360,7 @@ impl Client {
             encoding::ZRLE => {
                 if uw > MAX_SIDE || uh > MAX_SIDE || !inside { return outside; }
                 let n = r.u32()? as usize;
+                if n > MAX_RX_BUFFER_BYTES { return Some(Err(Error::TooLarge)); }
                 let data = r.bytes(n)?;
                 let Some(max_bytes) = zrle_max_bytes(uw, uh) else { return Some(Err(Error::TooLarge)); };
                 let state = self.zlib.get_or_insert_with(|| InflateState::new_boxed(DataFormat::Zlib));
@@ -354,14 +377,30 @@ impl Client {
                 let mask = r.bytes(mask_len)?;
                 let mut pixels = Vec::new();
                 if pixels.try_reserve_exact(count).is_err() { return Some(Err(Error::TooLarge)); }
+                pixels.resize(count, 0);
                 let row_bytes = uw * 4;
                 for row in 0..uh {
                     let row_px = &px[row * row_bytes..][..row_bytes];
                     let row_mask = &mask[row * mask_row..][..mask_row];
-                    for (col, s) in row_px.chunks_exact(4).enumerate() {
-                        let c = u32::from_le_bytes([s[0], s[1], s[2], 0]);
-                        let on = row_mask[col / 8] & (0x80 >> (col % 8)) != 0;
-                        pixels.push(if on { c | 0xFF00_0000 } else { 0 });
+                    let dst_row = &mut pixels[row * uw..][..uw];
+                    let mut col = 0;
+                    for &mbyte in row_mask {
+                        let take = (uw - col).min(8);
+                        if mbyte != 0 {
+                            for k in 0..take {
+                                if mbyte & (0x80 >> k) != 0 {
+                                    let off = (col + k) * 4;
+                                    let c = u32::from_le_bytes([
+                                        row_px[off],
+                                        row_px[off + 1],
+                                        row_px[off + 2],
+                                        row_px[off + 3],
+                                    ]) & 0x00FF_FFFF;
+                                    dst_row[col + k] = c | 0xFF00_0000;
+                                }
+                            }
+                        }
+                        col += take;
                     }
                 }
                 self.cursor = Some(Cursor { hot_x: x, hot_y: y, width: uw, height: uh, pixels });
@@ -392,14 +431,18 @@ impl Client {
 fn hextile(r: &mut Reader, mut fb: Option<&mut Framebuffer>, x: usize, y: usize, w: usize, h: usize) -> Option<Result<(), Error>> {
     let (mut bg, mut fg) = (0u32, 0u32);
     for ty in (y..y + h).step_by(16) {
+        let th = 16.min(y + h - ty);
         for tx in (x..x + w).step_by(16) {
-            let (tw, th) = (16.min(x + w - tx), 16.min(y + h - ty));
+            let tw = 16.min(x + w - tx);
             let sub = r.u8()?;
             if sub & 1 != 0 {
                 let px = r.bytes(tw * th * 4)?;
                 if let Some(fb) = fb.as_deref_mut() {
-                    for (i, s) in px.chunks_exact(4).enumerate() {
-                        fb.pixels[(ty + i / tw) * fb.width + tx + i % tw] = u32::from_le_bytes(s.try_into().unwrap()) & 0x00FF_FFFF;
+                    let row_bytes = tw * 4;
+                    let fb_w = fb.width;
+                    for row in 0..th {
+                        let dst = &mut fb.pixels[(ty + row) * fb_w + tx..][..tw];
+                        crate::decode_rgb32_row(&px[row * row_bytes..][..row_bytes], dst);
                     }
                 }
                 continue;
@@ -408,12 +451,40 @@ fn hextile(r: &mut Reader, mut fb: Option<&mut Framebuffer>, x: usize, y: usize,
             if sub & 4 != 0 { fg = r.pixel()?; }
             if let Some(fb) = fb.as_deref_mut() { fb.fill(tx, ty, tw, th, bg); }
             if sub & 8 != 0 {
-                for _ in 0..r.u8()? {
-                    let c = if sub & 16 != 0 { r.pixel()? } else { fg };
-                    let (xy, wh) = (r.u8()? as usize, r.u8()? as usize);
-                    let (sx, sy, sw, sh) = (xy >> 4, xy & 15, (wh >> 4) + 1, (wh & 15) + 1);
-                    if sx + sw > tw || sy + sh > th { return Some(Err(Error::Protocol("Hextile subrectangle"))); }
-                    if let Some(fb) = fb.as_deref_mut() { fb.fill(tx + sx, ty + sy, sw, sh, c); }
+                let n = r.u8()? as usize;
+                if sub & 16 != 0 {
+                    let data = r.bytes(n * 6)?;
+                    if let Some(fb) = fb.as_deref_mut() {
+                        for ch in data.chunks_exact(6) {
+                            let c = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) & 0x00FF_FFFF;
+                            let (xy, wh) = (ch[4] as usize, ch[5] as usize);
+                            let (sx, sy, sw, sh) = (xy >> 4, xy & 15, (wh >> 4) + 1, (wh & 15) + 1);
+                            if sx + sw > tw || sy + sh > th { return Some(Err(Error::Protocol("Hextile subrectangle"))); }
+                            fb.fill(tx + sx, ty + sy, sw, sh, c);
+                        }
+                    } else {
+                        for ch in data.chunks_exact(6) {
+                            let (xy, wh) = (ch[4] as usize, ch[5] as usize);
+                            let (sx, sy, sw, sh) = (xy >> 4, xy & 15, (wh >> 4) + 1, (wh & 15) + 1);
+                            if sx + sw > tw || sy + sh > th { return Some(Err(Error::Protocol("Hextile subrectangle"))); }
+                        }
+                    }
+                } else {
+                    let data = r.bytes(n * 2)?;
+                    if let Some(fb) = fb.as_deref_mut() {
+                        for ch in data.chunks_exact(2) {
+                            let (xy, wh) = (ch[0] as usize, ch[1] as usize);
+                            let (sx, sy, sw, sh) = (xy >> 4, xy & 15, (wh >> 4) + 1, (wh & 15) + 1);
+                            if sx + sw > tw || sy + sh > th { return Some(Err(Error::Protocol("Hextile subrectangle"))); }
+                            fb.fill(tx + sx, ty + sy, sw, sh, fg);
+                        }
+                    } else {
+                        for ch in data.chunks_exact(2) {
+                            let (xy, wh) = (ch[0] as usize, ch[1] as usize);
+                            let (sx, sy, sw, sh) = (xy >> 4, xy & 15, (wh >> 4) + 1, (wh & 15) + 1);
+                            if sx + sw > tw || sy + sh > th { return Some(Err(Error::Protocol("Hextile subrectangle"))); }
+                        }
+                    }
                 }
             }
         }
