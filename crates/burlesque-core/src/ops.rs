@@ -195,13 +195,22 @@ impl JsonValue {
                 } else {
                     let mut tmp = [0u8; 32];
                     let mut w = StackStrWriter::new(&mut tmp);
-                    let _ = core::fmt::write(&mut w, format_args!("{:.4}", n));
-                    let s = w.as_str();
-                    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
-                    if trimmed.is_empty() || trimmed == "-0" {
-                        out.push('0');
+                    if core::fmt::write(&mut w, format_args!("{:.4}", n)).is_ok() {
+                        let s = w.as_str();
+                        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+                        if trimmed.is_empty() || trimmed == "-0" {
+                            out.push('0');
+                        } else {
+                            out.push_str(trimmed);
+                        }
                     } else {
-                        out.push_str(trimmed);
+                        let s = format!("{:.4}", n);
+                        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+                        if trimmed.is_empty() || trimmed == "-0" {
+                            out.push('0');
+                        } else {
+                            out.push_str(trimmed);
+                        }
                     }
                 }
             }
@@ -892,9 +901,11 @@ impl<'a> StackStrWriter<'a> {
 impl core::fmt::Write for StackStrWriter<'_> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let b = s.as_bytes();
-        let take = b.len().min(self.buf.len() - self.len);
-        self.buf[self.len..self.len + take].copy_from_slice(&b[..take]);
-        self.len += take;
+        if b.len() > self.buf.len() - self.len {
+            return Err(core::fmt::Error);
+        }
+        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+        self.len += b.len();
         Ok(())
     }
 }

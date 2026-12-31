@@ -1432,8 +1432,10 @@ fn blit_tight_glyph(
         return;
     }
     let tw = target_w as usize;
-    let th = target_h as i32;
-    let tw_i32 = target_w as i32;
+    let th_i64 = target_h as i64;
+    let tw_i64 = target_w as i64;
+    let origin_x_i64 = dst_origin_x as i64;
+    let origin_y_i64 = dst_origin_y as i64;
     let color_a = color.a() as u32;
     if color_a == 0 {
         return;
@@ -1442,29 +1444,34 @@ fn blit_tight_glyph(
     let c_rb = color.0 & 0x00FF_00FF;
     let c_g = (color.0 >> 8) & 0xFF;
 
-    let gy_start = if dst_origin_y + (min_y as i32) < 0 {
-        (-dst_origin_y - min_y as i32) as usize
+    let base_y = origin_y_i64 + min_y as i64;
+    let gy_start = if base_y < 0 {
+        ((-base_y).min(bbox_h as i64)) as usize
     } else {
         0
     };
-    let gy_end = ((th - dst_origin_y - min_y as i32).max(0) as usize).min(bbox_h);
+    let gy_end = ((th_i64 - base_y).max(0).min(bbox_h as i64)) as usize;
     if gy_start >= gy_end {
         return;
     }
 
     if !italic {
-        let base_x = dst_origin_x + min_x as i32;
+        let base_x = origin_x_i64 + min_x as i64;
         if !bold {
-            let gx_start = if base_x < 0 { (-base_x) as usize } else { 0 };
-            let gx_end = ((tw_i32 - base_x).max(0) as usize).min(bbox_w);
+            let gx_start = if base_x < 0 {
+                ((-base_x).min(bbox_w as i64)) as usize
+            } else {
+                0
+            };
+            let gx_end = ((tw_i64 - base_x).max(0).min(bbox_w as i64)) as usize;
             if gx_start >= gx_end {
                 return;
             }
-            let dst_x0 = (base_x + gx_start as i32) as usize;
+            let dst_x0 = (base_x + gx_start as i64) as usize;
             let span_len = gx_end - gx_start;
             if color_a == 255 {
                 for ly in gy_start..gy_end {
-                    let dy = (dst_origin_y + (min_y + ly) as i32) as usize;
+                    let dy = (base_y + ly as i64) as usize;
                     let row_off = dy * tw + dst_x0;
                     let src_slice = &glyph_buf[ly * bbox_w + gx_start..ly * bbox_w + gx_end];
                     let dst_slice = &mut target[row_off..row_off + span_len];
@@ -1476,7 +1483,7 @@ fn blit_tight_glyph(
                 }
             } else {
                 for ly in gy_start..gy_end {
-                    let dy = (dst_origin_y + (min_y + ly) as i32) as usize;
+                    let dy = (base_y + ly as i64) as usize;
                     let row_off = dy * tw + dst_x0;
                     let src_slice = &glyph_buf[ly * bbox_w + gx_start..ly * bbox_w + gx_end];
                     let dst_slice = &mut target[row_off..row_off + span_len];
@@ -1488,26 +1495,30 @@ fn blit_tight_glyph(
                 }
             }
         } else {
-            // Bold stamps (dx) and (dx + 1): hoist clipping for interior pixels.
-            let gx_start = if base_x + 1 < 0 { (-base_x - 1) as usize } else { 0 };
-            let gx_end = ((tw_i32 - base_x).max(0) as usize).min(bbox_w);
+            // Bold stamps (dx) and (dx + 1): i64 clipping prevents overflow at i32::MIN/MAX.
+            let gx_start = if base_x + 1 < 0 {
+                ((-(base_x + 1)).min(bbox_w as i64)) as usize
+            } else {
+                0
+            };
+            let gx_end = ((tw_i64 - base_x).max(0).min(bbox_w as i64)) as usize;
             if gx_start >= gx_end {
                 return;
             }
             for ly in gy_start..gy_end {
-                let dy = (dst_origin_y + (min_y + ly) as i32) as usize;
+                let dy = (base_y + ly as i64) as usize;
                 let row_off = dy * tw;
                 let src_row = &glyph_buf[ly * bbox_w..ly * bbox_w + bbox_w];
                 let dst_row = &mut target[row_off..row_off + tw];
                 for lx in gx_start..gx_end {
                     let cov = src_row[lx];
                     if cov != 0 {
-                        let dx = base_x + lx as i32;
-                        if dx >= 0 && dx < tw_i32 {
+                        let dx = base_x + lx as i64;
+                        if dx >= 0 && dx < tw_i64 {
                             blend_cov_pixel(dst_row, dx as usize, cov, color_a, opaque_word, c_rb, c_g);
                         }
                         let dx1 = dx + 1;
-                        if dx1 >= 0 && dx1 < tw_i32 {
+                        if dx1 >= 0 && dx1 < tw_i64 {
                             blend_cov_pixel(dst_row, dx1 as usize, cov, color_a, opaque_word, c_rb, c_g);
                         }
                     }
@@ -1517,21 +1528,21 @@ fn blit_tight_glyph(
     } else {
         for ly in gy_start..gy_end {
             let gy = min_y + ly;
-            let dy = (dst_origin_y + gy as i32) as usize;
+            let dy = (origin_y_i64 + gy as i64) as usize;
             let row_off = dy * tw;
-            let shear = (glyph_box_h as i32 - gy as i32) / 4;
-            let base_x = dst_origin_x + min_x as i32 + shear;
+            let shear = (glyph_box_h as i64 - gy as i64) / 4;
+            let base_x = origin_x_i64 + min_x as i64 + shear;
             let src_row = &glyph_buf[ly * bbox_w..ly * bbox_w + bbox_w];
             let dst_row = &mut target[row_off..row_off + tw];
             for (lx, &cov) in src_row.iter().enumerate() {
                 if cov != 0 {
-                    let dx = base_x + lx as i32;
-                    if dx >= 0 && dx < tw_i32 {
+                    let dx = base_x + lx as i64;
+                    if dx >= 0 && dx < tw_i64 {
                         blend_cov_pixel(dst_row, dx as usize, cov, color_a, opaque_word, c_rb, c_g);
                     }
                     if bold {
                         let dx1 = dx + 1;
-                        if dx1 >= 0 && dx1 < tw_i32 {
+                        if dx1 >= 0 && dx1 < tw_i64 {
                             blend_cov_pixel(dst_row, dx1 as usize, cov, color_a, opaque_word, c_rb, c_g);
                         }
                     }

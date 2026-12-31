@@ -1191,6 +1191,9 @@ pub(crate) fn render_element_transformed_with_ctx(
         let hh = rect.h * 0.5;
         let r_hw = (libm::fabsf(hw * cos_t) + libm::fabsf(hh * sin_t)) + 4.0;
         let r_hh = (libm::fabsf(hw * sin_t) + libm::fabsf(hh * cos_t)) + 4.0;
+        if !cx.is_finite() || !cy.is_finite() || !r_hw.is_finite() || !r_hh.is_finite() {
+            return;
+        }
         let x0 = libm::floorf(cx - r_hw).max(0.0) as u32;
         let y0 = libm::floorf(cy - r_hh).max(0.0) as u32;
         let x1 = (libm::ceilf(cx + r_hw).max(0.0) as u32).min(target_w);
@@ -1211,7 +1214,7 @@ pub(crate) fn render_element_transformed_with_ctx(
                 // Preserve exact left-to-right float associativity for 0-LSB coordinate parity.
                 let src_xf = (cx + vx * cos_t) + vy_sin;
                 let src_yf = (cy - vx * sin_t) + vy_cos;
-                if src_xf < x0_f || src_yf < y0_f || src_xf >= x1_f || src_yf >= y1_f {
+                if !(src_xf >= x0_f && src_yf >= y0_f && src_xf < x1_f && src_yf < y1_f) {
                     continue;
                 }
                 let sx_u = src_xf as usize - img_x0_u;
@@ -1286,6 +1289,10 @@ pub(crate) fn render_element_transformed_with_ctx(
     let hh = rect.h * 0.5;
     let r_hw = (libm::fabsf(hw * cos_t) + libm::fabsf(hh * sin_t)) + 4.0;
     let r_hh = (libm::fabsf(hw * sin_t) + libm::fabsf(hh * cos_t)) + 4.0;
+    if !cx.is_finite() || !cy.is_finite() || !r_hw.is_finite() || !r_hh.is_finite() {
+        ctx.elem_scratch = scratch;
+        return;
+    }
     let x0 = libm::floorf(cx - r_hw).max(0.0) as u32;
     let y0 = libm::floorf(cy - r_hh).max(0.0) as u32;
     let x1 = (libm::ceilf(cx + r_hw).max(0.0) as u32).min(target_w);
@@ -1310,7 +1317,7 @@ pub(crate) fn render_element_transformed_with_ctx(
             // Inverse rotate around center (preserve exact float associativity for 0-LSB parity)
             let src_xf = (cx + vx * cos_t) + vy_sin;
             let src_yf = (cy - vx * sin_t) + vy_cos;
-            if src_xf < 0.0 || src_yf < 0.0 || src_xf >= w_f || src_yf >= h_f {
+            if !(src_xf >= 0.0 && src_yf >= 0.0 && src_xf < w_f && src_yf < h_f) {
                 continue;
             }
             let sx_u = src_xf as usize;

@@ -925,6 +925,43 @@ fn edge_cases_empty_and_malformed_inputs() {
         JsonValue::String(String::from("hello \"world\" A"))
     );
 
+    // Large JSON numbers (> 32 formatted bytes) must never silently truncate
+    for val in [1e27_f64, 1e50_f64, -1e30_f64, f64::MAX, -f64::MAX, 0.125_f64, -0.00001_f64] {
+        let got = JsonValue::Number(val).to_json();
+        let raw = format!("{:.4}", val);
+        let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+        let expected = if trimmed.is_empty() || trimmed == "-0" {
+            "0"
+        } else {
+            trimmed
+        };
+        assert_eq!(got, expected, "JsonValue::Number({val:e}) must not truncate");
+        let reparsed = JsonValue::parse(&got).expect("large serialized JSON number must parse");
+        assert!(reparsed.as_f64().is_some());
+    }
+
+    // NaN / Inf rotated Image & extreme off-screen bold TextBox must never panic or underflow
+    let mut extreme_slide = Slide::new(4, SlideLayout::Blank);
+    let tiny_img = make_test_image(8, 8);
+    extreme_slide.add_element_with_meta(
+        SlideElement::Image(ImageElement::from_image(
+            Rect::new(10.0, 10.0, f32::INFINITY, 20.0),
+            tiny_img,
+            FitMode::Stretch,
+        )),
+        ElementMeta::new().with_rotation(30.0).with_opacity(0.8),
+    );
+    extreme_slide.add_element(SlideElement::TextBox(
+        TextBox::new(Rect::new(-1.0e12, 1.0e12, 200.0, 100.0))
+            .with_paragraph(Paragraph {
+                runs: vec![TextRun::plain("Extreme Bold", 24.0).bold()],
+                bullet_level: 0,
+                alignment: TextAlign::Left,
+                line_spacing: 1.2,
+            }),
+    ));
+    render_slide(&extreme_slide, &theme, AspectRatio::Ratio16x9, &mut buf, 64, 64);
+
     // Empty / zero chart
     let zero_pie = ChartElement::new(
         Rect::new(0.0, 0.0, 200.0, 200.0),
