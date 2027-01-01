@@ -15,14 +15,36 @@ pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 /// HKDF with SHA-256: fills `out` (at most 255 × 32 bytes).
 pub fn hkdf(out: &mut [u8], ikm: &[u8], salt: &[u8], info: &[u8]) {
     assert!(out.len() <= 255 * 32);
+    if out.is_empty() {
+        return;
+    }
     let zero = [0u8; 32];
-    let prk = hmac_sha256(if salt.is_empty() { &zero } else { salt }, &[ikm]);
+    let mut prk = hmac_sha256(if salt.is_empty() { &zero } else { salt }, &[ikm]);
+    // Precompute HMAC-SHA256 ipad/opad state once for all expand blocks.
+    let mut prk_mac = <HmacSha256 as Mac>::new_from_slice(&prk).expect("HMAC takes any key length");
     let mut t = [0u8; 32];
-    let mut t_len = 0;
+    let mut t_len = 0usize;
     for (i, chunk) in out.chunks_mut(32).enumerate() {
-        t = hmac_sha256(&prk, &[&t[..t_len], info, &[i as u8 + 1]]);
+        let mut m = prk_mac.clone();
+        if t_len != 0 {
+            m.update(&t[..t_len]);
+        }
+        m.update(info);
+        m.update(&[i as u8 + 1]);
+        t = m.finalize().into_bytes().into();
         t_len = 32;
         chunk.copy_from_slice(&t[..chunk.len()]);
+    }
+    #[cfg(feature = "crypto")]
+    {
+        zeroize::Zeroize::zeroize(&mut prk);
+        zeroize::Zeroize::zeroize(&mut t);
+        prk_mac = <HmacSha256 as Mac>::new_from_slice(&zero).expect("HMAC takes any key length");
+        core::hint::black_box(&prk_mac);
+    }
+    #[cfg(not(feature = "crypto"))]
+    {
+        let _ = (&mut prk, &mut prk_mac);
     }
 }
 

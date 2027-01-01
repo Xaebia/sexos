@@ -43,47 +43,133 @@ impl Mode {
 
 const ALNUM: &[u8; 45] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 
+/// 256-entry O(1) alphanumeric lookup table (`0xFF` = invalid; safe for all bytes including >= 0x7F).
+const ALNUM_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut i = 0;
+    while i < ALNUM.len() {
+        lut[ALNUM[i] as usize] = i as u8;
+        i += 1;
+    }
+    lut
+};
+
+/// MSB-first packed bit buffer (8x smaller than `Vec<bool>` and zero bool-to-byte repack).
+#[derive(Debug, Clone)]
+struct BitBuf {
+    bytes: Vec<u8>,
+    bits: usize,
+}
+
+impl BitBuf {
+    #[inline]
+    fn with_bit_capacity(bit_cap: usize) -> Self {
+        Self { bytes: Vec::with_capacity(bit_cap.div_ceil(8)), bits: 0 }
+    }
+
+    #[inline]
+    fn push_bits(&mut self, val: u32, mut n: usize) {
+        while n > 0 {
+            let rem = self.bits & 7;
+            if rem == 0 {
+                self.bytes.push(0);
+            }
+            let space = 8 - rem;
+            let take = n.min(space);
+            let chunk = ((val >> (n - take)) & ((1u32 << take) - 1)) as u8;
+            *self.bytes.last_mut().unwrap() |= chunk << (space - take);
+            self.bits += take;
+            n -= take;
+        }
+    }
+
+    #[inline]
+    fn extend_from(&mut self, src: &BitBuf) {
+        if src.bits == 0 {
+            return;
+        }
+        let shift = self.bits & 7;
+        if shift == 0 {
+            self.bytes.extend_from_slice(&src.bytes);
+            self.bits += src.bits;
+            return;
+        }
+        let rshift = 8 - shift;
+        let new_bits = self.bits + src.bits;
+        let needed_bytes = new_bits.div_ceil(8);
+        self.bytes.reserve(needed_bytes.saturating_sub(self.bytes.len()) + 1);
+        for &b in &src.bytes {
+            *self.bytes.last_mut().unwrap() |= b >> shift;
+            self.bytes.push(b << rshift);
+        }
+        self.bytes.truncate(needed_bytes);
+        self.bits = new_bits;
+    }
+}
+
 /// A run of data in one mode.
 #[derive(Debug, Clone)]
-pub struct Segment { mode: Mode, chars: usize, bits: Vec<bool> }
-
-fn push_bits(bits: &mut Vec<bool>, v: u32, n: usize) {
-    for i in (0..n).rev() { bits.push(v >> i & 1 != 0) }
-}
+pub struct Segment { mode: Mode, chars: usize, bits: BitBuf }
 
 impl Segment {
     /// Decimal digits only.
     pub fn numeric(digits: &str) -> Result<Segment> {
         let d = digits.as_bytes();
-        if !d.iter().all(u8::is_ascii_digit) { return Err(Error::Malformed) }
-        let mut bits = Vec::with_capacity(d.len() * 10 / 3 + 4);
-        for group in d.chunks(3) {
-            let v = group.iter().fold(0u32, |a, &c| a * 10 + (c - b'0') as u32);
-            push_bits(&mut bits, v, group.len() * 3 + 1);
+        let mut bits = BitBuf::with_bit_capacity(d.len() * 10 / 3 + 4);
+        let mut chunks = d.chunks_exact(3);
+        for group in &mut chunks {
+            let a = group[0].wrapping_sub(b'0');
+            let b = group[1].wrapping_sub(b'0');
+            let c = group[2].wrapping_sub(b'0');
+            if a > 9 || b > 9 || c > 9 {
+                return Err(Error::Malformed);
+            }
+            bits.push_bits((a as u32) * 100 + (b as u32) * 10 + (c as u32), 10);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut v = 0u32;
+            for &ch in rem {
+                let digit = ch.wrapping_sub(b'0');
+                if digit > 9 {
+                    return Err(Error::Malformed);
+                }
+                v = v * 10 + digit as u32;
+            }
+            bits.push_bits(v, rem.len() * 3 + 1);
         }
         Ok(Segment { mode: Mode::Numeric, chars: d.len(), bits })
     }
 
     /// Digits, capital letters, space and `$%*+-./:`.
     pub fn alphanumeric(text: &str) -> Result<Segment> {
-        let idx = |c: &u8| ALNUM.iter().position(|a| a == c).map(|p| p as u32);
         let t = text.as_bytes();
-        let mut bits = Vec::with_capacity(t.len() * 11 / 2 + 6);
-        for pair in t.chunks(2) {
-            let a = idx(&pair[0]).ok_or(Error::Malformed)?;
-            if let Some(b) = pair.get(1) {
-                push_bits(&mut bits, a * 45 + idx(b).ok_or(Error::Malformed)?, 11);
-            } else {
-                push_bits(&mut bits, a, 6);
+        let mut bits = BitBuf::with_bit_capacity(t.len() * 11 / 2 + 6);
+        let mut pairs = t.chunks_exact(2);
+        for pair in &mut pairs {
+            let a = ALNUM_LUT[pair[0] as usize];
+            let b = ALNUM_LUT[pair[1] as usize];
+            if a == 0xFF || b == 0xFF {
+                return Err(Error::Malformed);
             }
+            bits.push_bits((a as u32) * 45 + (b as u32), 11);
+        }
+        if let Some(&last) = pairs.remainder().first() {
+            let a = ALNUM_LUT[last as usize];
+            if a == 0xFF {
+                return Err(Error::Malformed);
+            }
+            bits.push_bits(a as u32, 6);
         }
         Ok(Segment { mode: Mode::Alphanumeric, chars: t.len(), bits })
     }
 
     pub fn bytes(data: &[u8]) -> Segment {
-        let mut bits = Vec::with_capacity(data.len() * 8);
-        for &b in data { push_bits(&mut bits, b as u32, 8) }
-        Segment { mode: Mode::Byte, chars: data.len(), bits }
+        Segment {
+            mode: Mode::Byte,
+            chars: data.len(),
+            bits: BitBuf { bytes: data.to_vec(), bits: data.len() * 8 },
+        }
     }
 
     fn total_bits(segs: &[Segment], ver: usize) -> Option<usize> {
@@ -91,7 +177,7 @@ impl Segment {
         for s in segs {
             let cb = s.mode.count_bits(ver);
             if s.chars >= 1 << cb { return None }
-            n += 4 + cb + s.bits.len();
+            n += 4 + cb + s.bits.bits;
         }
         Some(n)
     }
@@ -104,7 +190,8 @@ pub struct QrCode {
     pub size: usize,
     pub ecc: Ecc,
     pub mask: u8,
-    modules: Vec<bool>,
+    /// 0 = light, 1 = dark.
+    modules: Vec<u8>,
 }
 
 /// The sign-in code for a `FIDO:/` string: the prefix in alphanumeric mode and the digits in
@@ -132,27 +219,33 @@ impl QrCode {
             if better > ecc && used <= data_codewords(ver, better) * 8 { ecc = better }
         }
 
-        let capacity = data_codewords(ver, ecc) * 8;
-        let mut bits = Vec::with_capacity(capacity);
+        let data_cw = data_codewords(ver, ecc);
+        let capacity = data_cw * 8;
+        let mut bits = BitBuf::with_bit_capacity(capacity);
         for s in segs {
-            push_bits(&mut bits, s.mode.indicator(), 4);
-            push_bits(&mut bits, s.chars as u32, s.mode.count_bits(ver));
-            bits.extend_from_slice(&s.bits);
+            bits.push_bits(s.mode.indicator(), 4);
+            bits.push_bits(s.chars as u32, s.mode.count_bits(ver));
+            bits.extend_from(&s.bits);
         }
-        let term = (capacity - bits.len()).min(4);
-        bits.extend(core::iter::repeat_n(false, term));
-        while bits.len() % 8 != 0 { bits.push(false) }
-        let mut pad = [0xEC, 0x11].into_iter().cycle();
-        while bits.len() < capacity { push_bits(&mut bits, pad.next().unwrap(), 8) }
+        let term = (capacity - bits.bits).min(4);
+        bits.bits += term;
+        // Align to next byte boundary (trailing bits are already 0).
+        bits.bits = (bits.bits + 7) & !7;
+        bits.bytes.resize(bits.bits >> 3, 0);
+        let mut pad_idx = 0usize;
+        const PAD: [u8; 2] = [0xEC, 0x11];
+        while bits.bytes.len() < data_cw {
+            bits.bytes.push(PAD[pad_idx]);
+            pad_idx ^= 1;
+        }
 
-        let data: Vec<u8> = bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| a << 1 | b as u8)).collect();
-        Ok(QrCode::from_codewords(ver, ecc, &data))
+        Ok(QrCode::from_codewords(ver, ecc, &bits.bytes))
     }
 
     fn from_codewords(ver: usize, ecc: Ecc, data: &[u8]) -> QrCode {
         let size = ver * 4 + 17;
-        let mut q = QrCode { version: ver, size, ecc, mask: 0, modules: vec![false; size * size] };
-        let mut function = vec![false; size * size];
+        let mut q = QrCode { version: ver, size, ecc, mask: 0, modules: vec![0u8; size * size] };
+        let mut function = vec![0u8; size * size];
         q.draw_function_patterns(&mut function);
         let all = add_ecc_and_interleave(data, ver, ecc);
         q.draw_codewords(&all, &function);
@@ -160,28 +253,31 @@ impl QrCode {
         let mut best = (u32::MAX, 0u8);
         for m in 0..8u8 {
             q.apply_mask(m, &function);
-            q.draw_format(m, &mut function);
+            q.write_format_modules(m);
             let p = q.penalty();
             if p < best.0 { best = (p, m) }
             q.apply_mask(m, &function); // XOR again undoes it
         }
         q.mask = best.1;
         q.apply_mask(best.1, &function);
-        q.draw_format(best.1, &mut function);
+        q.write_format_modules(best.1);
         q
     }
 
     /// Whether the module at column `x`, row `y` is dark. Outside the symbol is light.
+    #[inline]
     pub fn get(&self, x: usize, y: usize) -> bool {
-        x < self.size && y < self.size && self.modules[y * self.size + x]
+        x < self.size && y < self.size && self.modules[y * self.size + x] != 0
     }
 
-    fn set(&mut self, x: usize, y: usize, dark: bool, function: &mut [bool]) {
-        self.modules[y * self.size + x] = dark;
-        function[y * self.size + x] = true;
+    #[inline(always)]
+    fn set(&mut self, x: usize, y: usize, dark: bool, function: &mut [u8]) {
+        let idx = y * self.size + x;
+        self.modules[idx] = dark as u8;
+        function[idx] = 1;
     }
 
-    fn draw_function_patterns(&mut self, f: &mut [bool]) {
+    fn draw_function_patterns(&mut self, f: &mut [u8]) {
         let size = self.size;
         for i in 0..size {
             self.set(6, i, i % 2 == 0, f);
@@ -191,8 +287,7 @@ impl QrCode {
         self.draw_finder(size as i32 - 4, 3, f);
         self.draw_finder(3, size as i32 - 4, f);
 
-        let pos = alignment_positions(self.version);
-        let n = pos.len();
+        let (pos, n) = alignment_positions(self.version);
         for i in 0..n {
             for j in 0..n {
                 if (i == 0 && j == 0) || (i == 0 && j == n - 1) || (i == n - 1 && j == 0) { continue }
@@ -219,7 +314,7 @@ impl QrCode {
         }
     }
 
-    fn draw_finder(&mut self, cx: i32, cy: i32, f: &mut [bool]) {
+    fn draw_finder(&mut self, cx: i32, cy: i32, f: &mut [u8]) {
         for dy in -4i32..=4 {
             for dx in -4i32..=4 {
                 let (x, y) = (cx + dx, cy + dy);
@@ -230,11 +325,16 @@ impl QrCode {
         }
     }
 
-    fn draw_format(&mut self, mask: u8, f: &mut [bool]) {
+    #[inline]
+    fn format_word(&self, mask: u8) -> u32 {
         let data = self.ecc.format_bits() << 3 | mask as u32;
         let mut rem = data;
         for _ in 0..10 { rem = (rem << 1) ^ ((rem >> 9) * 0x537) }
-        let bits = (data << 10 | rem) ^ 0x5412;
+        (data << 10 | rem) ^ 0x5412
+    }
+
+    fn draw_format(&mut self, mask: u8, f: &mut [u8]) {
+        let bits = self.format_word(mask);
         let bit = |i: usize| bits >> i & 1 != 0;
         let size = self.size;
         for i in 0..=5 { self.set(8, i, bit(i), f) }
@@ -247,20 +347,36 @@ impl QrCode {
         self.set(8, size - 8, true, f);
     }
 
-    fn draw_codewords(&mut self, data: &[u8], f: &[bool]) {
+    fn write_format_modules(&mut self, mask: u8) {
+        let bits = self.format_word(mask);
+        let bit = |i: usize| ((bits >> i) & 1) as u8;
+        let size = self.size;
+        for i in 0..=5 { self.modules[i * size + 8] = bit(i) }
+        self.modules[7 * size + 8] = bit(6);
+        self.modules[8 * size + 8] = bit(7);
+        self.modules[8 * size + 7] = bit(8);
+        for i in 9..15 { self.modules[8 * size + (14 - i)] = bit(i) }
+        for i in 0..8 { self.modules[8 * size + (size - 1 - i)] = bit(i) }
+        for i in 8..15 { self.modules[(size - 15 + i) * size + 8] = bit(i) }
+        self.modules[(size - 8) * size + 8] = 1;
+    }
+
+    fn draw_codewords(&mut self, data: &[u8], f: &[u8]) {
         let size = self.size;
         let total = data.len() * 8;
         let mut i = 0;
         let mut right = size as i32 - 1;
         while right >= 1 {
             if right == 6 { right = 5 }
+            let upward = (right + 1) & 2 == 0;
             for vert in 0..size {
+                let y = if upward { size - 1 - vert } else { vert };
+                let row_off = y * size;
                 for j in 0..2 {
                     let x = (right - j) as usize;
-                    let upward = (right + 1) & 2 == 0;
-                    let y = if upward { size - 1 - vert } else { vert };
-                    if !f[y * size + x] && i < total {
-                        self.modules[y * size + x] = data[i >> 3] >> (7 - (i & 7)) & 1 != 0;
+                    let idx = row_off + x;
+                    if f[idx] == 0 && i < total {
+                        self.modules[idx] = (data[i >> 3] >> (7 - (i & 7))) & 1;
                         i += 1;
                     }
                 }
@@ -269,70 +385,248 @@ impl QrCode {
         }
     }
 
-    fn apply_mask(&mut self, mask: u8, f: &[bool]) {
-        let size = self.size;
-        for y in 0..size {
-            for x in 0..size {
-                let flip = match mask {
-                    0 => (x + y) % 2 == 0,
-                    1 => y % 2 == 0,
-                    2 => x % 3 == 0,
-                    3 => (x + y) % 3 == 0,
-                    4 => (x / 3 + y / 2) % 2 == 0,
-                    5 => x * y % 2 + x * y % 3 == 0,
-                    6 => (x * y % 2 + x * y % 3) % 2 == 0,
-                    _ => ((x + y) % 2 + x * y % 3) % 2 == 0,
-                };
-                if flip && !f[y * size + x] { self.modules[y * size + x] ^= true }
-            }
-        }
-    }
-
-    /// The standard's penalty score (lower reads better).
-    fn penalty(&self) -> u32 {
-        let n = self.size;
-        let mut score = 0u32;
-        for horizontal in [true, false] {
-            for a in 0..n {
-                let at = |b: usize| if horizontal { self.get(b, a) } else { self.get(a, b) };
-                let mut run = 1;
-                for b in 1..n {
-                    if at(b) == at(b - 1) { run += 1 } else { if run >= 5 { score += 3 + run - 5 } run = 1 }
+    fn apply_mask(&mut self, mask: u8, f: &[u8]) {
+        const MASK6: [[u8; 6]; 6] = {
+            let mut t = [[0u8; 6]; 6];
+            let mut y = 0;
+            while y < 6 {
+                let mut x = 0;
+                while x < 6 {
+                    t[y][x] = (((x * y) % 2 + (x * y) % 3) % 2 == 0) as u8;
+                    x += 1;
                 }
-                if run >= 5 { score += 3 + run - 5 }
-                // 1:1:3:1:1 finder look-alikes with four light modules on one side.
-                const PAT: [bool; 7] = [true, false, true, true, true, false, true];
-                for b in 0..n.saturating_sub(6) {
-                    if (0..7).all(|k| at(b + k) == PAT[k]) {
-                        let light = |from: isize| (from..from + 4).all(|k| k < 0 || k as usize >= n || !at(k as usize));
-                        if light(b as isize - 4) { score += 40 }
-                        if light(b as isize + 7) { score += 40 }
+                y += 1;
+            }
+            t
+        };
+        const MASK7: [[u8; 6]; 6] = {
+            let mut t = [[0u8; 6]; 6];
+            let mut y = 0;
+            while y < 6 {
+                let mut x = 0;
+                while x < 6 {
+                    t[y][x] = (((x + y) % 2 + (x * y) % 3) % 2 == 0) as u8;
+                    x += 1;
+                }
+                y += 1;
+            }
+            t
+        };
+        let size = self.size;
+        let modules = &mut self.modules;
+        match mask {
+            0 => {
+                for y in 0..size {
+                    let off = y * size;
+                    let mut x = y & 1;
+                    while x < size {
+                        modules[off + x] ^= 1 ^ f[off + x];
+                        x += 2;
                     }
                 }
             }
+            1 => {
+                let mut y = 0;
+                while y < size {
+                    let off = y * size;
+                    for (m, &fu) in modules[off..off + size].iter_mut().zip(&f[off..off + size]) {
+                        *m ^= 1 ^ fu;
+                    }
+                    y += 2;
+                }
+            }
+            2 => {
+                for y in 0..size {
+                    let off = y * size;
+                    let mut x = 0;
+                    while x < size {
+                        modules[off + x] ^= 1 ^ f[off + x];
+                        x += 3;
+                    }
+                }
+            }
+            3 => {
+                let mut ym3 = 0usize;
+                for y in 0..size {
+                    let off = y * size;
+                    let mut x = if ym3 == 0 { 0 } else { 3 - ym3 };
+                    while x < size {
+                        modules[off + x] ^= 1 ^ f[off + x];
+                        x += 3;
+                    }
+                    ym3 += 1;
+                    if ym3 == 3 { ym3 = 0; }
+                }
+            }
+            4 => {
+                for y in 0..size {
+                    let off = y * size;
+                    let mut x = ((y >> 1) & 1) * 3;
+                    while x < size {
+                        let end = (x + 3).min(size);
+                        for k in x..end {
+                            modules[off + k] ^= 1 ^ f[off + k];
+                        }
+                        x += 6;
+                    }
+                }
+            }
+            5 => {
+                const STEP: [usize; 6] = [1, 6, 3, 2, 3, 6];
+                let mut ym6 = 0usize;
+                for y in 0..size {
+                    let off = y * size;
+                    let step = STEP[ym6];
+                    let mut x = 0;
+                    while x < size {
+                        modules[off + x] ^= 1 ^ f[off + x];
+                        x += step;
+                    }
+                    ym6 += 1;
+                    if ym6 == 6 { ym6 = 0; }
+                }
+            }
+            6 | 7 => {
+                let tbl = if mask == 6 { &MASK6 } else { &MASK7 };
+                let mut ym6 = 0usize;
+                for y in 0..size {
+                    let off = y * size;
+                    let pat = &tbl[ym6];
+                    let m_row = &mut modules[off..off + size];
+                    let f_row = &f[off..off + size];
+                    let mut x = 0;
+                    while x + 6 <= size {
+                        for k in 0..6 {
+                            m_row[x + k] ^= pat[k] & (1 ^ f_row[x + k]);
+                        }
+                        x += 6;
+                    }
+                    for k in 0..(size - x) {
+                        m_row[x + k] ^= pat[k] & (1 ^ f_row[x + k]);
+                    }
+                    ym6 += 1;
+                    if ym6 == 6 { ym6 = 0; }
+                }
+            }
+            _ => unreachable!(),
         }
-        for y in 0..n - 1 {
-            for x in 0..n - 1 {
-                let c = self.get(x, y);
-                if c == self.get(x + 1, y) && c == self.get(x, y + 1) && c == self.get(x + 1, y + 1) { score += 3 }
+    }
+
+    /// The standard's penalty score (lower reads better), fused into one row-major pass.
+    fn penalty(&self) -> u32 {
+        let n = self.size;
+        let modules = &self.modules;
+        let mut score = 0u32;
+        let mut dark = 0i64;
+        // Max QR Version 40 size is 177.
+        let mut col_run = [0u8; 177];
+        let mut col_win = [0u16; 177];
+
+        for y in 0..n {
+            let row = &modules[y * n..(y + 1) * n];
+            let first = row[0];
+            let mut h_run = 1u32;
+            let mut h_prev = first;
+            let mut h_win = first as u16;
+            dark += first as i64;
+
+            if y == 0 {
+                col_run[0] = 1;
+                col_win[0] = first as u16;
+                for x in 1..n {
+                    let c = row[x];
+                    dark += c as i64;
+                    if c == h_prev {
+                        h_run += 1;
+                    } else {
+                        if h_run >= 5 { score += 3 + h_run - 5; }
+                        h_run = 1;
+                        h_prev = c;
+                    }
+                    h_win = ((h_win << 1) | c as u16) & 0x7FF;
+                    if h_win == 0x05D || h_win == 0x5D0 { score += 40; }
+                    col_run[x] = 1;
+                    col_win[x] = c as u16;
+                }
+            } else {
+                let prev_row = &modules[(y - 1) * n..y * n];
+                let mut prev_ul = prev_row[0];
+                if first == prev_ul {
+                    col_run[0] += 1;
+                } else {
+                    if col_run[0] >= 5 { score += 3 + (col_run[0] as u32) - 5; }
+                    col_run[0] = 1;
+                }
+                let cw0 = ((col_win[0] << 1) | first as u16) & 0x7FF;
+                col_win[0] = cw0;
+                if cw0 == 0x05D || cw0 == 0x5D0 { score += 40; }
+
+                for x in 1..n {
+                    let c = row[x];
+                    let u = prev_row[x];
+                    dark += c as i64;
+                    if c == h_prev {
+                        h_run += 1;
+                    } else {
+                        if h_run >= 5 { score += 3 + h_run - 5; }
+                        h_run = 1;
+                    }
+                    if c == h_prev && c == u && c == prev_ul {
+                        score += 3;
+                    }
+                    h_prev = c;
+                    prev_ul = u;
+
+                    h_win = ((h_win << 1) | c as u16) & 0x7FF;
+                    if h_win == 0x05D || h_win == 0x5D0 { score += 40; }
+
+                    if c == u {
+                        col_run[x] += 1;
+                    } else {
+                        if col_run[x] >= 5 { score += 3 + (col_run[x] as u32) - 5; }
+                        col_run[x] = 1;
+                    }
+                    let cw = ((col_win[x] << 1) | c as u16) & 0x7FF;
+                    col_win[x] = cw;
+                    if cw == 0x05D || cw == 0x5D0 { score += 40; }
+                }
+            }
+
+            if h_run >= 5 { score += 3 + h_run - 5; }
+            for _ in 0..4 {
+                h_win = (h_win << 1) & 0x7FF;
+                if h_win == 0x5D0 { score += 40; }
             }
         }
-        let dark = self.modules.iter().filter(|&&d| d).count() as i64;
+
+        for x in 0..n {
+            if col_run[x] >= 5 {
+                score += 3 + (col_run[x] as u32) - 5;
+            }
+            let mut cw = col_win[x];
+            for _ in 0..4 {
+                cw = (cw << 1) & 0x7FF;
+                if cw == 0x5D0 { score += 40; }
+            }
+        }
+
         let total = (n * n) as i64;
         let k = ((dark * 20 - total * 10).abs() + total - 1) / total - 1;
         score + 10 * k as u32
     }
 }
 
-fn alignment_positions(ver: usize) -> Vec<usize> {
-    if ver == 1 { return Vec::new() }
+fn alignment_positions(ver: usize) -> ([usize; 7], usize) {
+    let mut p = [0usize; 7];
+    if ver == 1 { return (p, 0) }
     let n = ver / 7 + 2;
     let step = (ver * 8 + n * 3 + 5) / (n * 4 - 4) * 2;
     let size = ver * 4 + 17;
-    let mut p: Vec<usize> = (0..n - 1).map(|i| size - 7 - i * step).collect();
-    p.push(6);
-    p.reverse();
-    p
+    p[0] = 6;
+    for i in 0..n - 1 {
+        p[n - 1 - i] = size - 7 - i * step;
+    }
+    (p, n)
 }
 
 fn raw_data_modules(ver: usize) -> usize {
@@ -356,27 +650,38 @@ fn add_ecc_and_interleave(data: &[u8], ver: usize, ecc: Ecc) -> Vec<u8> {
     let short_blocks = blocks - raw % blocks;
     let short_len = raw / blocks;
     let data_col = short_len - ecc_len;
-    let stride = short_len + 1;
-    let divisor = rs_divisor(ecc_len);
+    let (div_buf, div_len) = rs_divisor(ecc_len);
+    let divisor = &div_buf[..div_len];
 
-    // Single flat block grid (each row holds data_len bytes, optional gap at data_col, then ecc_len).
-    let mut grid = vec![0u8; blocks * stride];
+    // Store only ECC remainders (data is interleaved directly from `data` without copying).
+    let mut ecc_buf = vec![0u8; blocks * ecc_len];
     let mut k = 0;
     for i in 0..blocks {
         let len = data_col + usize::from(i >= short_blocks);
-        let row = &mut grid[i * stride..(i + 1) * stride];
-        row[..len].copy_from_slice(&data[k..k + len]);
+        rs_remainder_into(&data[k..k + len], divisor, &mut ecc_buf[i * ecc_len..(i + 1) * ecc_len]);
         k += len;
-        let (msg, rem) = row.split_at_mut(data_col + 1);
-        rs_remainder_into(&msg[..len], &divisor, rem);
     }
 
     let mut out = Vec::with_capacity(raw);
-    for col in 0..stride {
+    let long_start = short_blocks * data_col;
+    let long_len = data_col + 1;
+    // Interleave data codewords across short and long blocks.
+    for col in 0..data_col {
+        for i in 0..short_blocks {
+            out.push(data[i * data_col + col]);
+        }
+        for j in 0..(blocks - short_blocks) {
+            out.push(data[long_start + j * long_len + col]);
+        }
+    }
+    // Extra trailing data byte for long blocks.
+    for j in 0..(blocks - short_blocks) {
+        out.push(data[long_start + j * long_len + data_col]);
+    }
+    // Interleave ECC codewords.
+    for col in 0..ecc_len {
         for i in 0..blocks {
-            if col != data_col || i >= short_blocks {
-                out.push(grid[i * stride + col]);
-            }
+            out.push(ecc_buf[i * ecc_len + col]);
         }
     }
     out
@@ -413,8 +718,9 @@ const fn gf_mul(x: u8, y: u8) -> u8 {
     nz.wrapping_neg() & GF_EXP[GF_LOG[x as usize] as usize + GF_LOG[y as usize] as usize]
 }
 
-fn rs_divisor(degree: usize) -> Vec<u8> {
-    let mut r = vec![0u8; degree];
+fn rs_divisor(degree: usize) -> ([u8; 30], usize) {
+    debug_assert!(degree > 0 && degree <= 30);
+    let mut r = [0u8; 30];
     r[degree - 1] = 1;
     let mut root = 1u8;
     for _ in 0..degree {
@@ -424,7 +730,7 @@ fn rs_divisor(degree: usize) -> Vec<u8> {
         }
         root = gf_mul(root, 0x02);
     }
-    r
+    (r, degree)
 }
 
 #[inline(always)]
@@ -494,8 +800,10 @@ mod tests {
         assert_eq!(data_codewords(10, Ecc::Quartile), 154);
         assert_eq!(data_codewords(40, Ecc::Low), 2956);
         assert_eq!(data_codewords(40, Ecc::High), 1276);
-        assert_eq!(alignment_positions(32), [6, 34, 60, 86, 112, 138]);
-        assert_eq!(alignment_positions(7), [6, 22, 38]);
+        let (p32, n32) = alignment_positions(32);
+        assert_eq!(&p32[..n32], [6, 34, 60, 86, 112, 138]);
+        let (p7, n7) = alignment_positions(7);
+        assert_eq!(&p7[..n7], [6, 22, 38]);
     }
 
     #[test]
@@ -548,10 +856,11 @@ mod tests {
         }
 
         for degree in [1, 2, 7, 10, 15, 18, 22, 26, 28, 30] {
-            let divisor = rs_divisor(degree);
+            let (div_buf, div_len) = rs_divisor(degree);
+            let divisor = &div_buf[..div_len];
             for len in [0, 1, 7, 31, 122] {
                 let data: Vec<u8> = (0..len).map(|i| (i * 73 + degree * 19 + 5) as u8).collect();
-                assert_eq!(rs_remainder(&data, &divisor), rs_remainder_ref(&data, &divisor), "deg={degree} len={len}");
+                assert_eq!(rs_remainder(&data, divisor), rs_remainder_ref(&data, divisor), "deg={degree} len={len}");
             }
         }
     }
@@ -604,6 +913,83 @@ mod tests {
                 let n = data_codewords(ver, ecc);
                 let data: Vec<u8> = (0..n).map(|i| ((i * 131 + ver * 17 + ecc.idx()) & 0xFF) as u8).collect();
                 assert_eq!(add_ecc_and_interleave(&data, ver, ecc), ref_ecc(&data, ver, ecc), "ver={ver} ecc={ecc:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_mask_and_fused_penalty_match_naive_across_all_8_masks() {
+        fn ref_apply_mask(modules: &mut [u8], size: usize, mask: u8, f: &[u8]) {
+            for y in 0..size {
+                for x in 0..size {
+                    let flip = match mask {
+                        0 => (x + y) % 2 == 0,
+                        1 => y % 2 == 0,
+                        2 => x % 3 == 0,
+                        3 => (x + y) % 3 == 0,
+                        4 => (x / 3 + y / 2) % 2 == 0,
+                        5 => x * y % 2 + x * y % 3 == 0,
+                        6 => (x * y % 2 + x * y % 3) % 2 == 0,
+                        _ => ((x + y) % 2 + x * y % 3) % 2 == 0,
+                    };
+                    if flip && f[y * size + x] == 0 {
+                        modules[y * size + x] ^= 1;
+                    }
+                }
+            }
+        }
+
+        fn ref_penalty(q: &QrCode) -> u32 {
+            let n = q.size;
+            let mut score = 0u32;
+            for horizontal in [true, false] {
+                for a in 0..n {
+                    let at = |b: usize| if horizontal { q.get(b, a) } else { q.get(a, b) };
+                    let mut run = 1u32;
+                    for b in 1..n {
+                        if at(b) == at(b - 1) { run += 1 } else { if run >= 5 { score += 3 + run - 5 } run = 1 }
+                    }
+                    if run >= 5 { score += 3 + run - 5 }
+                    const PAT: [bool; 7] = [true, false, true, true, true, false, true];
+                    for b in 0..n.saturating_sub(6) {
+                        if (0..7).all(|k| at(b + k) == PAT[k]) {
+                            let light = |from: isize| (from..from + 4).all(|k| k < 0 || k as usize >= n || !at(k as usize));
+                            if light(b as isize - 4) { score += 40 }
+                            if light(b as isize + 7) { score += 40 }
+                        }
+                    }
+                }
+            }
+            for y in 0..n - 1 {
+                for x in 0..n - 1 {
+                    let c = q.get(x, y);
+                    if c == q.get(x + 1, y) && c == q.get(x, y + 1) && c == q.get(x + 1, y + 1) { score += 3 }
+                }
+            }
+            let dark = q.modules.iter().filter(|&&d| d != 0).count() as i64;
+            let total = (n * n) as i64;
+            let k = ((dark * 20 - total * 10).abs() + total - 1) / total - 1;
+            score + 10 * k as u32
+        }
+
+        for ver in [1usize, 2, 7, 10, 32, 40] {
+            let size = ver * 4 + 17;
+            let n = data_codewords(ver, Ecc::Quartile);
+            let data: Vec<u8> = (0..n).map(|i| ((i * 97 + ver * 13 + 3) & 0xFF) as u8).collect();
+            let mut q = QrCode { version: ver, size, ecc: Ecc::Quartile, mask: 0, modules: vec![0u8; size * size] };
+            let mut f = vec![0u8; size * size];
+            q.draw_function_patterns(&mut f);
+            let all = add_ecc_and_interleave(&data, ver, Ecc::Quartile);
+            q.draw_codewords(&all, &f);
+
+            for m in 0..8u8 {
+                let mut ref_mods = q.modules.clone();
+                ref_apply_mask(&mut ref_mods, size, m, &f);
+                q.apply_mask(m, &f);
+                assert_eq!(q.modules, ref_mods, "apply_mask mismatch ver={ver} mask={m}");
+                q.write_format_modules(m);
+                assert_eq!(q.penalty(), ref_penalty(&q), "penalty mismatch ver={ver} mask={m}");
+                q.apply_mask(m, &f);
             }
         }
     }

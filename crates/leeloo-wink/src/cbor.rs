@@ -67,27 +67,67 @@ impl Value {
         self.as_map()?.iter().find(|(key, _)| key.as_text() == Some(k)).map(|(_, v)| v)
     }
 
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Value::Uint(v) | Value::Neg(v) => head_len(*v),
+            Value::Bytes(b) => head_len(b.len() as u64) + b.len(),
+            Value::Text(s) => head_len(s.len() as u64) + s.len(),
+            Value::Array(a) => {
+                head_len(a.len() as u64) + a.iter().map(Value::encoded_len).sum::<usize>()
+            }
+            Value::Map(m) => {
+                head_len(m.len() as u64)
+                    + m.iter().map(|(k, v)| k.encoded_len() + v.encoded_len()).sum::<usize>()
+            }
+            Value::Bool(_) | Value::Null => 1,
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.encoded_len());
         self.encode_into(&mut out);
         out
     }
 
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
-            Value::Uint(v) => head(out, 0, *v),
-            Value::Neg(n) => head(out, 1, *n),
-            Value::Bytes(b) => { head(out, 2, b.len() as u64); out.extend_from_slice(b) }
-            Value::Text(s) => { head(out, 3, s.len() as u64); out.extend_from_slice(s.as_bytes()) }
-            Value::Array(a) => { head(out, 4, a.len() as u64); a.iter().for_each(|v| v.encode_into(out)) }
+            Value::Uint(v) => write_head(out, 0, *v),
+            Value::Neg(n) => write_head(out, 1, *n),
+            Value::Bytes(b) => write_bytes(out, b),
+            Value::Text(s) => write_text(out, s),
+            Value::Array(a) => {
+                write_head(out, 4, a.len() as u64);
+                for v in a {
+                    v.encode_into(out);
+                }
+            }
             Value::Map(m) => {
-                head(out, 5, m.len() as u64);
-                for (k, v) in m { k.encode_into(out); v.encode_into(out) }
+                write_head(out, 5, m.len() as u64);
+                for (k, v) in m {
+                    k.encode_into(out);
+                    v.encode_into(out);
+                }
             }
             Value::Bool(false) => out.push(0xF4),
             Value::Bool(true) => out.push(0xF5),
             Value::Null => out.push(0xF6),
         }
+    }
+
+    pub(crate) fn into_bytes(self) -> Option<Vec<u8>> {
+        if let Value::Bytes(b) = self { Some(b) } else { None }
+    }
+
+    pub(crate) fn into_text(self) -> Option<String> {
+        if let Value::Text(s) = self { Some(s) } else { None }
+    }
+
+    pub(crate) fn into_array(self) -> Option<Vec<Value>> {
+        if let Value::Array(a) = self { Some(a) } else { None }
+    }
+
+    pub(crate) fn into_map(self) -> Option<Vec<(Value, Value)>> {
+        if let Value::Map(m) = self { Some(m) } else { None }
     }
 
     /// Decodes exactly one value that fills `bytes`.
@@ -105,13 +145,260 @@ impl Value {
     }
 }
 
-fn head(out: &mut Vec<u8>, major: u8, v: u64) {
+pub(crate) fn take_int_key(m: &mut Vec<(Value, Value)>, k: i64) -> Option<Value> {
+    let idx = m.iter().position(|(key, _)| key.as_int() == Some(k))?;
+    Some(m.swap_remove(idx).1)
+}
+
+pub(crate) fn take_text_key(m: &mut Vec<(Value, Value)>, k: &str) -> Option<Value> {
+    let idx = m.iter().position(|(key, _)| key.as_text() == Some(k))?;
+    Some(m.swap_remove(idx).1)
+}
+
+#[inline(always)]
+pub(crate) const fn head_len(v: u64) -> usize {
+    if v < 24 { 1 }
+    else if v <= 0xFF { 2 }
+    else if v <= 0xFFFF { 3 }
+    else if v <= 0xFFFF_FFFF { 5 }
+    else { 9 }
+}
+
+#[inline(always)]
+pub(crate) const fn int_len(v: i64) -> usize {
+    if v >= 0 { head_len(v as u64) } else { head_len((-1 - v) as u64) }
+}
+
+#[inline(always)]
+pub(crate) const fn bytes_len(len: usize) -> usize {
+    head_len(len as u64) + len
+}
+
+#[inline(always)]
+pub(crate) const fn text_len(s: &str) -> usize {
+    head_len(s.len() as u64) + s.len()
+}
+
+#[inline]
+pub(crate) fn write_head(out: &mut Vec<u8>, major: u8, v: u64) {
     let m = major << 5;
-    if v < 24 { out.push(m | v as u8) }
-    else if v <= 0xFF { out.push(m | 24); out.push(v as u8) }
-    else if v <= 0xFFFF { out.push(m | 25); out.extend_from_slice(&(v as u16).to_be_bytes()) }
-    else if v <= 0xFFFF_FFFF { out.push(m | 26); out.extend_from_slice(&(v as u32).to_be_bytes()) }
-    else { out.push(m | 27); out.extend_from_slice(&v.to_be_bytes()) }
+    if v < 24 {
+        out.push(m | v as u8);
+    } else if v <= 0xFF {
+        out.extend_from_slice(&[m | 24, v as u8]);
+    } else if v <= 0xFFFF {
+        let b = (v as u16).to_be_bytes();
+        out.extend_from_slice(&[m | 25, b[0], b[1]]);
+    } else if v <= 0xFFFF_FFFF {
+        let b = (v as u32).to_be_bytes();
+        out.extend_from_slice(&[m | 26, b[0], b[1], b[2], b[3]]);
+    } else {
+        let b = v.to_be_bytes();
+        out.extend_from_slice(&[m | 27, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+    }
+}
+
+#[inline]
+pub(crate) fn write_uint(out: &mut Vec<u8>, v: u64) {
+    write_head(out, 0, v);
+}
+
+#[inline]
+pub(crate) fn write_int(out: &mut Vec<u8>, v: i64) {
+    if v >= 0 { write_head(out, 0, v as u64); } else { write_head(out, 1, (-1 - v) as u64); }
+}
+
+#[inline]
+pub(crate) fn write_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    write_head(out, 2, b.len() as u64);
+    out.extend_from_slice(b);
+}
+
+#[inline]
+pub(crate) fn write_text(out: &mut Vec<u8>, s: &str) {
+    write_head(out, 3, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+#[inline]
+pub(crate) fn write_array_head(out: &mut Vec<u8>, len: usize) {
+    write_head(out, 4, len as u64);
+}
+
+#[inline]
+pub(crate) fn write_map_head(out: &mut Vec<u8>, len: usize) {
+    write_head(out, 5, len as u64);
+}
+
+#[inline]
+pub(crate) fn write_bool(out: &mut Vec<u8>, b: bool) {
+    out.push(if b { 0xF5 } else { 0xF4 });
+}
+
+/// Fixed-capacity stack CBOR writer (zero heap allocations for small protocol maps).
+#[cfg(feature = "crypto")]
+pub(crate) struct StackWriter<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+#[cfg(feature = "crypto")]
+impl<const N: usize> StackWriter<N> {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self { buf: [0u8; N], len: 0 }
+    }
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+    #[inline]
+    fn push(&mut self, b: u8) {
+        self.buf[self.len] = b;
+        self.len += 1;
+    }
+    #[inline]
+    fn extend(&mut self, s: &[u8]) {
+        self.buf[self.len..self.len + s.len()].copy_from_slice(s);
+        self.len += s.len();
+    }
+    #[inline]
+    pub(crate) fn write_head(&mut self, major: u8, v: u64) {
+        let m = major << 5;
+        if v < 24 {
+            self.push(m | v as u8);
+        } else if v <= 0xFF {
+            self.extend(&[m | 24, v as u8]);
+        } else if v <= 0xFFFF {
+            let b = (v as u16).to_be_bytes();
+            self.extend(&[m | 25, b[0], b[1]]);
+        } else if v <= 0xFFFF_FFFF {
+            let b = (v as u32).to_be_bytes();
+            self.extend(&[m | 26, b[0], b[1], b[2], b[3]]);
+        } else {
+            let b = v.to_be_bytes();
+            self.extend(&[m | 27, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        }
+    }
+    #[inline]
+    pub(crate) fn write_uint(&mut self, v: u64) { self.write_head(0, v); }
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, b: &[u8]) { self.write_head(2, b.len() as u64); self.extend(b); }
+    #[inline]
+    pub(crate) fn write_text(&mut self, s: &str) { self.write_head(3, s.len() as u64); self.extend(s.as_bytes()); }
+    #[inline]
+    pub(crate) fn write_map_head(&mut self, len: usize) { self.write_head(5, len as u64); }
+    #[inline]
+    pub(crate) fn write_bool(&mut self, b: bool) { self.push(if b { 0xF5 } else { 0xF4 }); }
+}
+
+/// Zero-allocation parsed COSE key fields for flat integer-keyed COSE maps.
+pub(crate) struct RawCoseKey<'a> {
+    pub(crate) kty: Option<i64>,
+    pub(crate) alg: Option<i64>,
+    pub(crate) crv: Option<i64>,
+    pub(crate) x: Option<&'a [u8]>,
+    pub(crate) y: Option<&'a [u8]>,
+}
+
+/// Fast zero-allocation prefix decoder for flat integer-keyed COSE key maps (<= 16 entries).
+/// Returns `None` if the map has > 16 entries, non-integer keys, tags, or nested values,
+/// letting the caller fall back to `Value::decode_prefix`.
+pub(crate) fn decode_cose_key_prefix(bytes: &[u8]) -> Option<Result<(RawCoseKey<'_>, &[u8])>> {
+    let mut r = Reader::new(bytes);
+    let ib = match r.byte() {
+        Ok(b) => b,
+        Err(e) => return Some(Err(e)),
+    };
+    let (major, info) = (ib >> 5, ib & 0x1F);
+    if major != 5 {
+        return None;
+    }
+    let n = match r.len(info, 2) {
+        Ok(n) => n,
+        Err(e) => return Some(Err(e)),
+    };
+    if n > LINEAR_DUP_LIMIT {
+        return None;
+    }
+    let mut seen = [0i64; LINEAR_DUP_LIMIT];
+    let mut seen_len = 0usize;
+    let mut out = RawCoseKey { kty: None, alg: None, crv: None, x: None, y: None };
+    for _ in 0..n {
+        let kib = match r.byte() {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        let (kmaj, kinfo) = (kib >> 5, kib & 0x1F);
+        let key: i64 = match kmaj {
+            0 => {
+                let v = match r.arg(kinfo) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+                if v > i64::MAX as u64 { return None; }
+                v as i64
+            }
+            1 => {
+                let v = match r.arg(kinfo) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+                if v > i64::MAX as u64 { return None; }
+                -1 - v as i64
+            }
+            _ => return None,
+        };
+        if seen[..seen_len].contains(&key) {
+            return Some(Err(Error::Malformed));
+        }
+        seen[seen_len] = key;
+        seen_len += 1;
+
+        let vib = match r.byte() {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        let (vmaj, vinfo) = (vib >> 5, vib & 0x1F);
+        match vmaj {
+            0 => {
+                let v = match r.arg(vinfo) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+                let iv = if v <= i64::MAX as u64 { Some(v as i64) } else { None };
+                match key {
+                    1 => out.kty = iv,
+                    3 => out.alg = iv,
+                    -1 => out.crv = iv,
+                    _ => {}
+                }
+            }
+            1 => {
+                let v = match r.arg(vinfo) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+                let iv = if v <= i64::MAX as u64 { Some(-1 - v as i64) } else { None };
+                match key {
+                    1 => out.kty = iv,
+                    3 => out.alg = iv,
+                    -1 => out.crv = iv,
+                    _ => {}
+                }
+            }
+            2 => {
+                let blen = match r.len(vinfo, 1) { Ok(l) => l, Err(e) => return Some(Err(e)) };
+                let b = match r.take(blen) { Ok(b) => b, Err(e) => return Some(Err(e)) };
+                match key {
+                    -2 => out.x = Some(b),
+                    -3 => out.y = Some(b),
+                    _ => {}
+                }
+            }
+            3 => {
+                let slen = match r.len(vinfo, 1) { Ok(l) => l, Err(e) => return Some(Err(e)) };
+                let s = match r.take(slen) { Ok(b) => b, Err(e) => return Some(Err(e)) };
+                if core::str::from_utf8(s).is_err() {
+                    return Some(Err(Error::Malformed));
+                }
+            }
+            7 => match vinfo {
+                20..=22 => {}
+                _ => return Some(Err(Error::Malformed)),
+            },
+            _ => return None,
+        }
+    }
+    Some(Ok((out, &bytes[r.at..])))
 }
 
 const LINEAR_DUP_LIMIT: usize = 16;

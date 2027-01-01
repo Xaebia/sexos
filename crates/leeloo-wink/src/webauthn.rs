@@ -3,12 +3,13 @@
 //! decides a sign-in. All of it is local: no server is asked.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 #[cfg(feature = "crypto")]
-use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::signature::{DigestVerifier, Verifier};
 use sha2::{Digest, Sha256};
 
-use crate::cbor::Value;
+use crate::cbor::{self, write_bytes, write_int, write_map_head, write_uint, RawCoseKey, Value};
 #[cfg(feature = "crypto")]
 use crate::ctap::Assertion;
 use crate::ctap::{Attestation, EDDSA, ES256};
@@ -24,7 +25,10 @@ pub const FLAG_ED: u8 = 0x80;
 /// The client data JSON SexOS builds (it is the WebAuthn client here). `kind` is
 /// `webauthn.get` or `webauthn.create`; `origin` is `https://` + the RP ID.
 pub fn client_data_json(kind: &str, challenge: &[u8], origin: &str) -> String {
-    let mut s = String::from("{\"type\":\"");
+    let b64_len = (challenge.len() * 4).div_ceil(3);
+    // {"type":" (9) + ","challenge":" (15) + ","origin":" (12) + ","crossOrigin":false} (22) = 58
+    let mut s = String::with_capacity(58 + kind.len() + b64_len + origin.len());
+    s.push_str("{\"type\":\"");
     s.push_str(kind);
     s.push_str("\",\"challenge\":\"");
     b64url(&mut s, challenge);
@@ -38,9 +42,40 @@ pub fn client_data_hash(json: &str) -> [u8; 32] { Sha256::digest(json.as_bytes()
 
 fn b64url(out: &mut String, data: &[u8]) {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..c.len() + 1 { out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char) }
+    let mut buf = [0u8; 64]; // 16 * 4 bytes (48 input bytes per flush)
+    let mut pos = 0usize;
+
+    let mut chunks = data.chunks_exact(3);
+    for c in &mut chunks {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | (c[2] as u32);
+        buf[pos] = A[((n >> 18) & 63) as usize];
+        buf[pos + 1] = A[((n >> 12) & 63) as usize];
+        buf[pos + 2] = A[((n >> 6) & 63) as usize];
+        buf[pos + 3] = A[(n & 63) as usize];
+        pos += 4;
+        if pos == buf.len() {
+            out.push_str(core::str::from_utf8(&buf).unwrap());
+            pos = 0;
+        }
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        if pos + 4 > buf.len() {
+            out.push_str(core::str::from_utf8(&buf[..pos]).unwrap());
+            pos = 0;
+        }
+        let n = ((rem[0] as u32) << 16) | ((*rem.get(1).unwrap_or(&0) as u32) << 8);
+        buf[pos] = A[((n >> 18) & 63) as usize];
+        buf[pos + 1] = A[((n >> 12) & 63) as usize];
+        if rem.len() == 2 {
+            buf[pos + 2] = A[((n >> 6) & 63) as usize];
+            pos += 3;
+        } else {
+            pos += 2;
+        }
+    }
+    if pos > 0 {
+        out.push_str(core::str::from_utf8(&buf[..pos]).unwrap());
     }
 }
 
@@ -53,12 +88,10 @@ pub enum PublicKey {
 }
 
 impl PublicKey {
-    pub fn from_cose(v: &Value) -> Result<PublicKey> {
-        let int = |k| v.get(k).and_then(Value::as_int);
-        let bytes = |k| v.get(k).and_then(Value::as_bytes);
-        match (int(1), int(3), int(-1)) {
+    fn from_raw_cose(raw: RawCoseKey<'_>) -> Result<PublicKey> {
+        match (raw.kty, raw.alg, raw.crv) {
             (Some(2), Some(ES256), Some(1)) => {
-                let (x, y) = (bytes(-2).ok_or(Error::Malformed)?, bytes(-3).ok_or(Error::Malformed)?);
+                let (x, y) = (raw.x.ok_or(Error::Malformed)?, raw.y.ok_or(Error::Malformed)?);
                 if x.len() != 32 || y.len() != 32 { return Err(Error::Malformed) }
                 let mut p = [4u8; 65];
                 p[1..33].copy_from_slice(x);
@@ -69,10 +102,22 @@ impl PublicKey {
                 Ok(PublicKey::Es256(p))
             }
             (Some(1), Some(EDDSA), Some(6)) => {
-                Ok(PublicKey::Ed25519(bytes(-2).and_then(|b| b.try_into().ok()).ok_or(Error::Malformed)?))
+                Ok(PublicKey::Ed25519(raw.x.and_then(|b| b.try_into().ok()).ok_or(Error::Malformed)?))
             }
             _ => Err(Error::Rejected),
         }
+    }
+
+    pub fn from_cose(v: &Value) -> Result<PublicKey> {
+        let int = |k| v.get(k).and_then(Value::as_int);
+        let bytes = |k| v.get(k).and_then(Value::as_bytes);
+        Self::from_raw_cose(RawCoseKey {
+            kty: int(1),
+            alg: int(3),
+            crv: int(-1),
+            x: bytes(-2),
+            y: bytes(-3),
+        })
     }
 
     pub fn to_cose(&self) -> Value {
@@ -93,6 +138,29 @@ impl PublicKey {
         }
     }
 
+    /// Encodes the COSE key directly into `out` with zero intermediate allocations.
+    pub fn encode_cose_into(&self, out: &mut Vec<u8>) {
+        match self {
+            PublicKey::Es256(p) => {
+                out.reserve(77);
+                write_map_head(out, 5);
+                write_uint(out, 1); write_uint(out, 2);
+                write_uint(out, 3); write_int(out, ES256);
+                write_int(out, -1); write_uint(out, 1);
+                write_int(out, -2); write_bytes(out, &p[1..33]);
+                write_int(out, -3); write_bytes(out, &p[33..]);
+            }
+            PublicKey::Ed25519(k) => {
+                out.reserve(42);
+                write_map_head(out, 4);
+                write_uint(out, 1); write_uint(out, 1);
+                write_uint(out, 3); write_int(out, EDDSA);
+                write_int(out, -1); write_uint(out, 6);
+                write_int(out, -2); write_bytes(out, k);
+            }
+        }
+    }
+
     #[cfg(feature = "crypto")]
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
         match self {
@@ -104,6 +172,30 @@ impl PublicKey {
             PublicKey::Ed25519(k) => {
                 let sig = ed25519_compact::Signature::from_slice(signature).map_err(|_| Error::Crypto)?;
                 ed25519_compact::PublicKey::new(*k).verify(message, &sig).map_err(|_| Error::Crypto)
+            }
+        }
+    }
+
+    /// Verifies a signature over `part1 || part2` without allocating a concatenated buffer.
+    #[cfg(feature = "crypto")]
+    fn verify_two(&self, part1: &[u8], part2: &[u8], signature: &[u8]) -> Result<()> {
+        match self {
+            PublicKey::Es256(p) => {
+                let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(p).map_err(|_| Error::Malformed)?;
+                let sig = p256::ecdsa::Signature::from_der(signature).map_err(|_| Error::Crypto)?;
+                let mut digest = Sha256::new();
+                digest.update(part1);
+                digest.update(part2);
+                key.verify_digest(digest, &sig).map_err(|_| Error::Crypto)
+            }
+            PublicKey::Ed25519(k) => {
+                let sig = ed25519_compact::Signature::from_slice(signature).map_err(|_| Error::Crypto)?;
+                let mut st = ed25519_compact::PublicKey::new(*k)
+                    .verify_incremental(&sig)
+                    .map_err(|_| Error::Crypto)?;
+                st.absorb(part1);
+                st.absorb(part2);
+                st.verify().map_err(|_| Error::Crypto)
             }
         }
     }
@@ -132,8 +224,16 @@ impl AuthData {
             let id_len = u16::from_be_bytes([rest[16], rest[17]]) as usize;
             let id = rest.get(18..18 + id_len).ok_or(Error::Malformed)?.to_vec();
             if id.is_empty() || id.len() > 1023 { return Err(Error::Malformed) }
-            let (cose, after) = Value::decode_prefix(&rest[18 + id_len..])?;
-            credential = Some((id, PublicKey::from_cose(&cose)?));
+            let cose_bytes = &rest[18 + id_len..];
+            let (pk, after) = match cbor::decode_cose_key_prefix(cose_bytes) {
+                Some(Ok((raw, after))) => (PublicKey::from_raw_cose(raw)?, after),
+                Some(Err(e)) => return Err(e),
+                None => {
+                    let (cose, after) = Value::decode_prefix(cose_bytes)?;
+                    (PublicKey::from_cose(&cose)?, after)
+                }
+            };
+            credential = Some((id, pk));
             rest = after;
         }
         if flags & FLAG_ED != 0 {
@@ -145,7 +245,12 @@ impl AuthData {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(160);
+        let cap = match &self.credential {
+            Some((id, PublicKey::Es256(_))) => 37 + 18 + id.len() + 77,
+            Some((id, PublicKey::Ed25519(_))) => 37 + 18 + id.len() + 42,
+            None => 37,
+        };
+        let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&self.rp_id_hash);
         out.push(self.flags);
         out.extend_from_slice(&self.sign_count.to_be_bytes());
@@ -153,7 +258,7 @@ impl AuthData {
             out.extend_from_slice(&[0; 16]);
             out.extend_from_slice(&(id.len() as u16).to_be_bytes());
             out.extend_from_slice(id);
-            key.to_cose().encode_into(&mut out);
+            key.encode_cose_into(&mut out);
         }
         out
     }
@@ -170,9 +275,18 @@ pub struct Passkey {
     pub prf: bool,
 }
 
+#[inline(always)]
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 fn check_rp_and_user(ad: &AuthData, rp_id: &str) -> Result<()> {
     let expected: [u8; 32] = Sha256::digest(rp_id.as_bytes()).into();
-    if ad.rp_id_hash != expected { return Err(Error::Rejected) }
+    if !ct_eq_32(&ad.rp_id_hash, &expected) { return Err(Error::Rejected) }
     // The person must be present AND verified on the phone (Face ID, fingerprint, PIN).
     if ad.flags & (FLAG_UP | FLAG_UV) != FLAG_UP | FLAG_UV { return Err(Error::Rejected) }
     Ok(())
@@ -196,24 +310,136 @@ pub struct SignIn {
     pub prf: Option<[u8; 32]>,
 }
 
+#[inline(always)]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_cred_id(id: &[u8], seed: u64) -> u64 {
+    let mut h = mix64(seed ^ (id.len() as u64));
+    let mut chunks = id.chunks_exact(8);
+    for c in &mut chunks {
+        h = mix64(h ^ u64::from_le_bytes(c.try_into().unwrap()));
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        h = mix64(h ^ u64::from_le_bytes(tail));
+    }
+    h
+}
+
+/// O(1) open-addressed lookup index over a slice of saved [`Passkey`]s by `credential_id`.
+/// Preserves first-match semantics when duplicate IDs exist in `saved`.
+#[derive(Debug, Clone)]
+pub struct PasskeyIndex {
+    seed: u64,
+    slots: Vec<u32>,
+    hashes: Vec<u64>,
+}
+
+impl PasskeyIndex {
+    pub fn new(saved: &[Passkey]) -> Self {
+        let seed = mix64((saved.as_ptr() as usize as u64).rotate_left(17) ^ (saved.len() as u64));
+        if saved.is_empty() {
+            return Self { seed, slots: Vec::new(), hashes: Vec::new() };
+        }
+        let cap = (saved.len().saturating_mul(2)).next_power_of_two().max(8);
+        let mask = cap - 1;
+        let mut slots = vec![u32::MAX; cap];
+        let mut hashes = Vec::with_capacity(saved.len());
+        for (i, p) in saved.iter().enumerate() {
+            let h = hash_cred_id(&p.credential_id, seed);
+            hashes.push(h);
+            let mut pos = (h as usize) & mask;
+            loop {
+                let cur = slots[pos];
+                if cur == u32::MAX {
+                    slots[pos] = i as u32;
+                    break;
+                }
+                // Keep earliest index on duplicate credential_id (matches `iter().position`).
+                let ci = cur as usize;
+                if hashes[ci] == h && saved[ci].credential_id == p.credential_id {
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        Self { seed, slots, hashes }
+    }
+
+    #[inline]
+    pub fn find(&self, saved: &[Passkey], credential_id: &[u8]) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let h = hash_cred_id(credential_id, self.seed);
+        let mask = self.slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == u32::MAX {
+                return None;
+            }
+            let idx = slot as usize;
+            if idx < self.hashes.len()
+                && idx < saved.len()
+                && self.hashes[idx] == h
+                && saved[idx].credential_id == credential_id
+            {
+                return Some(idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    /// O(1)-lookup assertion verification against `saved` using this pre-built index.
+    #[cfg(feature = "crypto")]
+    pub fn verify_assertion(
+        &self,
+        saved: &[Passkey],
+        rp_id: &str,
+        client_data_hash: &[u8; 32],
+        a: &Assertion,
+    ) -> Result<(usize, SignIn)> {
+        let idx = self.find(saved, &a.credential_id).ok_or(Error::NotOurs)?;
+        let sign_in = verify_assertion_for_key(&saved[idx], rp_id, client_data_hash, a)?;
+        Ok((idx, sign_in))
+    }
+}
+
+#[cfg(feature = "crypto")]
+fn verify_assertion_for_key(
+    key: &Passkey,
+    rp_id: &str,
+    client_data_hash: &[u8; 32],
+    a: &Assertion,
+) -> Result<SignIn> {
+    let ad = AuthData::parse(&a.auth_data)?;
+    if ad.credential.is_some() { return Err(Error::Malformed) }
+    check_rp_and_user(&ad, rp_id)?;
+    key.public_key.verify_two(&a.auth_data, client_data_hash, &a.signature)?;
+    if (ad.sign_count != 0 || key.sign_count != 0) && ad.sign_count <= key.sign_count {
+        return Err(Error::Rejected); // a cloned authenticator, or a replay
+    }
+    Ok(SignIn { sign_count: ad.sign_count, prf: a.prf })
+}
+
 /// Decides a sign-in: the assertion must be for one of `saved`, for `rp_id`, with the person
 /// verified on the phone, over exactly `client_data_hash` (which carries our challenge), and
 /// the signature counter must move forward unless the passkey does not keep one.
 #[cfg(feature = "crypto")]
 pub fn verify_assertion(saved: &[Passkey], rp_id: &str, client_data_hash: &[u8; 32], a: &Assertion) -> Result<(usize, SignIn)> {
     let idx = saved.iter().position(|p| p.credential_id == a.credential_id).ok_or(Error::NotOurs)?;
-    let key = &saved[idx];
-    let ad = AuthData::parse(&a.auth_data)?;
-    if ad.credential.is_some() { return Err(Error::Malformed) }
-    check_rp_and_user(&ad, rp_id)?;
-    let mut msg = Vec::with_capacity(a.auth_data.len() + 32);
-    msg.extend_from_slice(&a.auth_data);
-    msg.extend_from_slice(client_data_hash);
-    key.public_key.verify(&msg, &a.signature)?;
-    if (ad.sign_count != 0 || key.sign_count != 0) && ad.sign_count <= key.sign_count {
-        return Err(Error::Rejected); // a cloned authenticator, or a replay
-    }
-    Ok((idx, SignIn { sign_count: ad.sign_count, prf: a.prf }))
+    let sign_in = verify_assertion_for_key(&saved[idx], rp_id, client_data_hash, a)?;
+    Ok((idx, sign_in))
 }
 
 #[cfg(test)]

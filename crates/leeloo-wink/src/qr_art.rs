@@ -46,27 +46,178 @@ pub struct Pixel { pub ink: u8, pub hole: bool }
 /// The panel drawn `px` pixels square: `put(x, y, pixel)` row by row. Module edges are
 /// exact (coverage from overlap), so any size stays crisp; `logo` clears the hole.
 pub fn paint(code: &QrCode, px: usize, logo: bool, mut put: impl FnMut(usize, usize, Pixel)) {
+    if px == 0 {
+        return;
+    }
     let hole = if logo { hole(code) } else { None };
     let total = code.size + 2 * QUIET;
-    // Pixel p spans [p, p+1) * total/px modules; work in units of 1/px module.
+    let area = total * total;
+
+    #[inline(always)]
+    fn sample(code: &QrCode, hole: Option<(usize, usize)>, mx: usize, my: usize) -> (bool, bool) {
+        let (cx, cy) = (mx.wrapping_sub(QUIET), my.wrapping_sub(QUIET));
+        if in_hole(hole, cx, cy) {
+            (false, true)
+        } else {
+            (code.get(cx, cy), false)
+        }
+    }
+
+    if px >= total {
+        // Common upscaling path: each pixel covers at most 2x2 modules; track module
+        // boundaries incrementally and cache module samples across pixel runs.
+        let mut my0 = 0usize;
+        let mut y_rem = 0usize;
+        for y in 0..px {
+            let y_next = y_rem + total;
+            if y_next <= px {
+                // Entire row lies inside module row `my0`.
+                if my0 < QUIET || my0 >= QUIET + code.size {
+                    let blank = Pixel { ink: 0, hole: false };
+                    for x in 0..px {
+                        put(x, y, blank);
+                    }
+                } else {
+                    let mut mx0 = 0usize;
+                    let mut x_rem = 0usize;
+                    let (mut cur_d, mut cur_h) = sample(code, hole, 0, my0);
+                    let mut cur_px = Pixel { ink: if cur_d { 255 } else { 0 }, hole: cur_h };
+                    for x in 0..px {
+                        let x_next = x_rem + total;
+                        if x_next <= px {
+                            put(x, y, cur_px);
+                            if x_next == px {
+                                x_rem = 0;
+                                mx0 += 1;
+                                if mx0 < total {
+                                    (cur_d, cur_h) = sample(code, hole, mx0, my0);
+                                    cur_px = Pixel { ink: if cur_d { 255 } else { 0 }, hole: cur_h };
+                                }
+                            } else {
+                                x_rem = x_next;
+                            }
+                        } else {
+                            let w0 = px - x_rem;
+                            let w1 = x_next - px;
+                            let (d1, h1) = sample(code, hole, mx0 + 1, my0);
+                            let cov_w = (if cur_d { w0 } else { 0 }) + (if d1 { w1 } else { 0 });
+                            put(x, y, Pixel { ink: (cov_w * 255 / total) as u8, hole: cur_h | h1 });
+                            mx0 += 1;
+                            x_rem = w1;
+                            cur_d = d1;
+                            cur_h = h1;
+                            cur_px = Pixel { ink: if cur_d { 255 } else { 0 }, hole: cur_h };
+                        }
+                    }
+                }
+                if y_next == px {
+                    y_rem = 0;
+                    my0 += 1;
+                } else {
+                    y_rem = y_next;
+                }
+            } else {
+                // Pixel row straddles module rows `my0` and `my0 + 1`.
+                let h0 = px - y_rem;
+                let h1 = y_next - px;
+                let mut mx0 = 0usize;
+                let mut x_rem = 0usize;
+                let (mut d00, mut ho00) = sample(code, hole, 0, my0);
+                let (mut d01, mut ho01) = sample(code, hole, 0, my0 + 1);
+                let mut vert_px = Pixel {
+                    ink: (((if d00 { h0 } else { 0 }) + (if d01 { h1 } else { 0 })) * 255 / total) as u8,
+                    hole: ho00 | ho01,
+                };
+                for x in 0..px {
+                    let x_next = x_rem + total;
+                    if x_next <= px {
+                        put(x, y, vert_px);
+                        if x_next == px {
+                            x_rem = 0;
+                            mx0 += 1;
+                            if mx0 < total {
+                                (d00, ho00) = sample(code, hole, mx0, my0);
+                                (d01, ho01) = sample(code, hole, mx0, my0 + 1);
+                                vert_px = Pixel {
+                                    ink: (((if d00 { h0 } else { 0 }) + (if d01 { h1 } else { 0 })) * 255 / total) as u8,
+                                    hole: ho00 | ho01,
+                                };
+                            }
+                        } else {
+                            x_rem = x_next;
+                        }
+                    } else {
+                        let w0 = px - x_rem;
+                        let w1 = x_next - px;
+                        let (d10, ho10) = sample(code, hole, mx0 + 1, my0);
+                        let (d11, ho11) = sample(code, hole, mx0 + 1, my0 + 1);
+                        let top = (if d00 { w0 } else { 0 }) + (if d10 { w1 } else { 0 });
+                        let bot = (if d01 { w0 } else { 0 }) + (if d11 { w1 } else { 0 });
+                        let covered = top * h0 + bot * h1;
+                        put(
+                            x,
+                            y,
+                            Pixel {
+                                ink: (covered * 255 / area) as u8,
+                                hole: ho00 | ho10 | ho01 | ho11,
+                            },
+                        );
+                        mx0 += 1;
+                        x_rem = w1;
+                        d00 = d10;
+                        ho00 = ho10;
+                        d01 = d11;
+                        ho01 = ho11;
+                        vert_px = Pixel {
+                            ink: (((if d00 { h0 } else { 0 }) + (if d01 { h1 } else { 0 })) * 255 / total) as u8,
+                            hole: ho00 | ho01,
+                        };
+                    }
+                }
+                my0 += 1;
+                y_rem = h1;
+            }
+        }
+        return;
+    }
+
+    // General downscaling path (`px < total`): hoist vertical spans outside x loop.
     for y in 0..px {
+        let (y0, y1) = (y * total, (y + 1) * total);
+        let (my0, my1) = (y0 / px, (y1 - 1) / px);
         for x in 0..px {
-            let (x0, x1, y0, y1) = (x * total, (x + 1) * total, y * total, (y + 1) * total);
+            let (x0, x1) = (x * total, (x + 1) * total);
+            let (mx0, mx1) = (x0 / px, (x1 - 1) / px);
             let mut covered = 0usize;
             let mut hole_hit = false;
-            for my in y0 / px..=(y1 - 1) / px {
-                for mx in x0 / px..=(x1 - 1) / px {
-                    let (cx, cy) = (mx.wrapping_sub(QUIET), my.wrapping_sub(QUIET));
-                    if in_hole(hole, cx, cy) { hole_hit = true; continue }
-                    if !code.get(cx, cy) { continue }
+            for my in my0..=my1 {
+                let h = (y1.min((my + 1) * px)).saturating_sub(y0.max(my * px));
+                for mx in mx0..=mx1 {
+                    let (dark, hh) = sample(code, hole, mx, my);
+                    if hh { hole_hit = true; continue }
+                    if !dark { continue }
                     let w = (x1.min((mx + 1) * px)).saturating_sub(x0.max(mx * px));
-                    let h = (y1.min((my + 1) * px)).saturating_sub(y0.max(my * px));
                     covered += w * h;
                 }
             }
-            put(x, y, Pixel { ink: (covered * 255 / (total * total)) as u8, hole: hole_hit });
+            put(x, y, Pixel { ink: (covered * 255 / area) as u8, hole: hole_hit });
         }
     }
+}
+
+#[inline]
+fn push_usize(out: &mut String, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.push_str(core::str::from_utf8(&buf[i..]).unwrap());
 }
 
 /// The panel as SVG: `viewBox` in modules, quiet zone included, ivory under dark square
@@ -75,7 +226,7 @@ pub fn paint(code: &QrCode, px: usize, logo: bool, mut put: impl FnMut(usize, us
 pub fn svg(code: &QrCode, logo: &str) -> String {
     let n = code.size + 2 * QUIET;
     let hole = if logo.is_empty() { None } else { hole(code) };
-    let mut s = String::new();
+    let mut s = String::with_capacity(256 + code.size * code.size * 5 + logo.len());
     let _ = write!(s, "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {n} {n}' shape-rendering='crispEdges' role='img' aria-label='Sign-in code'><rect width='{n}' height='{n}' fill='#{PAPER:06x}'/><path fill='#{INK:06x}' d='");
     for y in 0..code.size {
         let mut x = 0;
@@ -83,7 +234,16 @@ pub fn svg(code: &QrCode, logo: &str) -> String {
             if !code.get(x, y) || in_hole(hole, x, y) { x += 1; continue }
             let start = x;
             while x < code.size && code.get(x, y) && !in_hole(hole, x, y) { x += 1 }
-            let _ = write!(s, "M{} {}h{}v1h-{}z", start + QUIET, y + QUIET, x - start, x - start);
+            let run = x - start;
+            s.push('M');
+            push_usize(&mut s, start + QUIET);
+            s.push(' ');
+            push_usize(&mut s, y + QUIET);
+            s.push('h');
+            push_usize(&mut s, run);
+            s.push_str("v1h-");
+            push_usize(&mut s, run);
+            s.push('z');
         }
     }
     s.push_str("'/>");
