@@ -50,6 +50,10 @@ pub struct Form {
     rows: Vec<(usize, i32)>,
     segments: Vec<(usize, usize, i32, i32, i32)>,
     buttons: [(i32, i32); 2],
+    /// Reusable per-frame layout scratch (avoids per-frame heap allocations).
+    visible_buf: Vec<usize>,
+    heights_buf: Vec<i32>,
+    seg_widths: Vec<i32>,
 }
 
 /// What a key or click did.
@@ -57,8 +61,13 @@ pub enum Done { Open, Cancel, Ok(String) }
 
 impl Form {
     pub fn new(title: &'static str, ok: &'static str, fields: Vec<(Field, When)>, compose: fn(&Form) -> String) -> Form {
-        let mut f = Form { title, ok, fields, focus: 0, error: String::new(), compose, card: (0, 0, 0, 0), rows: Vec::new(), segments: Vec::new(), buttons: [(0, 0); 2] };
-        f.focus = f.visible().first().copied().unwrap_or(0);
+        let mut f = Form {
+            title, ok, fields, focus: 0, error: String::new(), compose, card: (0, 0, 0, 0),
+            rows: Vec::new(), segments: Vec::new(), buttons: [(0, 0); 2],
+            visible_buf: Vec::new(), heights_buf: Vec::new(), seg_widths: Vec::new(),
+        };
+        f.fill_visible();
+        f.focus = f.visible_buf.first().copied().unwrap_or(0);
         f
     }
 
@@ -73,20 +82,28 @@ impl Form {
     fn shown(&self, i: usize) -> bool {
         match self.fields[i].1 { None => true, Some((f, opts)) => opts.contains(&self.at(f)) }
     }
-    fn visible(&self) -> Vec<usize> { (0..self.fields.len()).filter(|&i| self.shown(i)).collect() }
+    fn fill_visible(&mut self) {
+        self.visible_buf.clear();
+        for i in 0..self.fields.len() {
+            if self.shown(i) {
+                self.visible_buf.push(i);
+            }
+        }
+    }
 
     fn submit(&self) -> Done { Done::Ok((self.compose)(self)) }
 
     pub fn key(&mut self, key: Key) -> Done {
         const ESC: u8 = 0x01; const ENTER: u8 = 0x1C; const BACKSPACE: u8 = 0x0E; const TAB: u8 = 0x0F;
-        let visible = self.visible();
-        let pos = visible.iter().position(|&i| i == self.focus).unwrap_or(0);
+        self.fill_visible();
+        let vis_len = self.visible_buf.len();
+        let pos = self.visible_buf.iter().position(|&i| i == self.focus).unwrap_or(0);
         match (key.code, nav(key)) {
             (ESC, _) => return Done::Cancel,
             (ENTER, _) => return self.submit(),
-            (TAB, _) if key.shift => if !visible.is_empty() { self.focus = visible[(pos + visible.len() - 1) % visible.len()]; },
-            (TAB, _) | (_, Some(Nav::Down)) => if !visible.is_empty() { self.focus = visible[(pos + 1) % visible.len()]; },
-            (_, Some(Nav::Up)) => if !visible.is_empty() { self.focus = visible[(pos + visible.len() - 1) % visible.len()]; },
+            (TAB, _) if key.shift => if vis_len > 0 { self.focus = self.visible_buf[(pos + vis_len - 1) % vis_len]; },
+            (TAB, _) | (_, Some(Nav::Down)) => if vis_len > 0 { self.focus = self.visible_buf[(pos + 1) % vis_len]; },
+            (_, Some(Nav::Up)) => if vis_len > 0 { self.focus = self.visible_buf[(pos + vis_len - 1) % vis_len]; },
             (_, Some(Nav::Left | Nav::Right)) => {
                 let right = nav(key) == Some(Nav::Right);
                 if let Some((Field::Choice { options, at, .. }, _)) = self.fields.get_mut(self.focus) {
@@ -125,24 +142,26 @@ impl Form {
     pub fn draw(&mut self, canvas: &mut Canvas, pen: &mut Pen, bold: &mut Pen, c: Colors, w: i32, h: i32) {
         // Lay out first: choices wrap their segments onto as many lines as they need.
         let control_w = W - 2 * PAD - LABEL_W;
-        let visible = self.visible();
-        let mut heights = Vec::new();
-        for &i in &visible {
+        self.fill_visible();
+        self.heights_buf.clear();
+        self.seg_widths.clear();
+        for &i in &self.visible_buf {
             let lines = match &self.fields[i].0 {
                 Field::Text { .. } => 1,
                 Field::Choice { options, .. } => {
                     let (mut lines, mut x) = (1, 0);
                     for (label, _) in options {
                         let sw = pen.measure(label) + 22;
+                        self.seg_widths.push(sw);
                         if x > 0 && x + sw > control_w { lines += 1; x = 0; }
                         x += sw + 4;
                     }
                     lines
                 }
             };
-            heights.push(if lines == 1 { ROW_H } else { lines * (SEG_H + 4) + 6 });
+            self.heights_buf.push(if lines == 1 { ROW_H } else { lines * (SEG_H + 4) + 6 });
         }
-        let body: i32 = heights.iter().sum();
+        let body: i32 = self.heights_buf.iter().sum();
         let ch = 54 + body + if self.error.is_empty() { 0 } else { 26 } + BUTTON_H + 2 * PAD;
         let (cx, cy) = ((w - W) / 2, ((h - ch) / 3).max(8));
         self.card = (cx, cy, W, ch);
@@ -154,44 +173,60 @@ impl Form {
         let mut y = cy + 54;
         self.rows.clear();
         self.segments.clear();
-        for (n, &i) in visible.iter().enumerate() {
+        let mut seg_cursor = 0usize;
+        let lh = pen.line_height();
+        for n in 0..self.visible_buf.len() {
+            let i = self.visible_buf[n];
             self.rows.push((i, y));
             let focused = i == self.focus;
             let (lx, fx) = (cx + PAD, cx + PAD + LABEL_W);
             match &self.fields[i].0 {
                 Field::Text { label, value, hint } => {
-                    pen.text(canvas, lx, y + (BOX_H - pen.line_height()) / 2, label, c.dim, Some((lx, LABEL_W - 8)));
+                    pen.text(canvas, lx, y + (BOX_H - lh) / 2, label, c.dim, Some((lx, LABEL_W - 8)));
                     canvas.fill(fx, y, control_w, BOX_H, c.field);
                     canvas.frame(fx, y, control_w, BOX_H, if focused { c.accent } else { c.line });
                     if focused { canvas.frame(fx - 1, y - 1, control_w + 2, BOX_H + 2, c.accent); }
-                    let ty = y + (BOX_H - pen.line_height()) / 2;
+                    let ty = y + (BOX_H - lh) / 2;
                     if value.is_empty() {
                         pen.text(canvas, fx + 8, ty, hint, c.dim, Some((fx + 4, control_w - 12)));
                         if focused { canvas.fill(fx + 7, y + 6, 1, BOX_H - 12, c.ink); }
                     } else {
-                        // Long text shows its end, where typing goes.
+                        // Long text shows its end, where typing goes (exact O(N) 24.8 advance subtraction).
                         let mut shown: &str = value;
-                        while !shown.is_empty() && pen.measure(shown) > control_w - 20 { shown = &shown[shown.char_indices().nth(1).map_or(shown.len(), |(k, _)| k)..]; }
+                        let mut shown_fp = pen.measure_fp(shown);
+                        let max_px = control_w - 20;
+                        while !shown.is_empty()
+                            && (shown_fp / 256).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32 > max_px
+                        {
+                            let mut chars = shown.chars();
+                            let ch = chars.next().unwrap();
+                            shown = chars.as_str();
+                            shown_fp -= i64::from(pen.advance_of(ch));
+                        }
                         pen.text(canvas, fx + 8, ty, shown, c.ink, Some((fx + 4, control_w - 12)));
-                        if focused { let tw = pen.measure(shown); canvas.fill(fx + 9 + tw, y + 6, 1, BOX_H - 12, c.ink); }
+                        if focused {
+                            let tw = (shown_fp / 256).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                            canvas.fill(fx + 9 + tw, y + 6, 1, BOX_H - 12, c.ink);
+                        }
                     }
                 }
                 Field::Choice { label, options, at } => {
-                    pen.text(canvas, lx, y + (SEG_H - pen.line_height()) / 2, label, c.dim, Some((lx, LABEL_W - 8)));
+                    pen.text(canvas, lx, y + (SEG_H - lh) / 2, label, c.dim, Some((lx, LABEL_W - 8)));
                     let (mut sx, mut sy) = (fx, y);
                     for (o, (text, _)) in options.iter().enumerate() {
-                        let sw = pen.measure(text) + 22;
+                        let sw = self.seg_widths[seg_cursor];
+                        seg_cursor += 1;
                         if sx > fx && sx + sw > fx + control_w { sx = fx; sy += SEG_H + 4; }
                         let on = o == *at;
                         canvas.fill(sx, sy, sw, SEG_H, if on { c.accent } else { c.field });
                         canvas.frame(sx, sy, sw, SEG_H, if on { c.accent } else if focused { c.dim } else { c.line });
-                        pen.text(canvas, sx + 11, sy + (SEG_H - pen.line_height()) / 2, text, if on { c.on_accent } else { c.ink }, Some((sx, sw)));
+                        pen.text(canvas, sx + 11, sy + (SEG_H - lh) / 2, text, if on { c.on_accent } else { c.ink }, Some((sx, sw)));
                         self.segments.push((i, o, sx, sy, sw));
                         sx += sw + 4;
                     }
                 }
             }
-            y += heights[n];
+            y += self.heights_buf[n];
         }
         if !self.error.is_empty() {
             pen.text(canvas, cx + PAD, y + 2, &self.error, c.error, Some((cx + PAD, W - 2 * PAD)));
@@ -204,9 +239,9 @@ impl Form {
         canvas.fill(cancel_x, by, BUTTON_W, BUTTON_H, c.field);
         canvas.frame(cancel_x, by, BUTTON_W, BUTTON_H, c.line);
         let tw = pen.measure("Cancel");
-        pen.text(canvas, cancel_x + (BUTTON_W - tw) / 2, by + (BUTTON_H - pen.line_height()) / 2, "Cancel", c.ink, Some((cancel_x, BUTTON_W)));
+        pen.text(canvas, cancel_x + (BUTTON_W - tw) / 2, by + (BUTTON_H - lh) / 2, "Cancel", c.ink, Some((cancel_x, BUTTON_W)));
         canvas.fill(ok_x, by, BUTTON_W, BUTTON_H, c.accent);
         let tw = pen.measure(self.ok);
-        pen.text(canvas, ok_x + (BUTTON_W - tw) / 2, by + (BUTTON_H - pen.line_height()) / 2, self.ok, c.on_accent, Some((ok_x, BUTTON_W)));
+        pen.text(canvas, ok_x + (BUTTON_W - tw) / 2, by + (BUTTON_H - lh) / 2, self.ok, c.on_accent, Some((ok_x, BUTTON_W)));
     }
 }
