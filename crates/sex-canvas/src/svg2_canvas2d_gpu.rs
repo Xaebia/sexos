@@ -159,6 +159,9 @@ impl BBox {
     }
     #[inline]
     pub fn expand_point(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         self.min_x = min_f32(self.min_x, x);
         self.min_y = min_f32(self.min_y, y);
         self.max_x = max_f32(self.max_x, x);
@@ -441,18 +444,10 @@ impl Path2D {
         if !x.is_finite() || !y.is_finite() || !rotation.is_finite()
             || !start_angle.is_finite() || !end_angle.is_finite() { return Ok(()); }
 
-        let (sin_r, cos_r) = sin_cos_f64(rotation as f64);
         let (rx, ry, cx, cy) = (radius_x as f64, radius_y as f64, x as f64, y as f64);
-        let pt = |t: f64| {
-            let (st, ct) = sin_cos_f64(t);
-            let (lx, ly) = (rx * ct, ry * st);
-            (cx + lx * cos_r - ly * sin_r, cy + lx * sin_r + ly * cos_r)
-        };
-        let tan = |t: f64| {
-            let (st, ct) = sin_cos_f64(t);
-            let (dlx, dly) = (-rx * st, ry * ct);
-            (dlx * cos_r - dly * sin_r, dlx * sin_r + dly * cos_r)
-        };
+        let rot = rotation as f64;
+        let has_rot = rot != 0.0;
+        let (sin_r, cos_r) = if has_rot { sin_cos_f64(rot) } else { (0.0, 1.0) };
 
         let mut sweep = (end_angle as f64) - (start_angle as f64);
         if abs_f64(sweep) < 1e-12 {
@@ -477,24 +472,67 @@ impl Path2D {
             }
         }
 
-        let (sx, sy) = pt(start_angle as f64);
-        if self.current.is_none() { self.move_to(sx as f32, sy as f32); } else { self.line_to(sx as f32, sy as f32); }
-        if abs_f64(sweep) < 1e-12 { return Ok(()); }
+        let (mut st, mut ct) = sin_cos_f64(start_angle as f64);
+        let (mut p0x, mut p0y, mut t0x, mut t0y) = if has_rot {
+            let (lx, ly) = (rx * ct, ry * st);
+            let (dlx, dly) = (-rx * st, ry * ct);
+            (
+                cx + lx * cos_r - ly * sin_r,
+                cy + lx * sin_r + ly * cos_r,
+                dlx * cos_r - dly * sin_r,
+                dlx * sin_r + dly * cos_r,
+            )
+        } else {
+            (cx + rx * ct, cy + ry * st, -rx * st, ry * ct)
+        };
+
+        if abs_f64(sweep) < 1e-12 {
+            if self.current.is_none() {
+                self.move_to(p0x as f32, p0y as f32);
+            } else {
+                self.line_to(p0x as f32, p0y as f32);
+            }
+            return Ok(());
+        }
 
         let segs = ((abs_f64(sweep) / FRAC_PI_2) as usize).saturating_add(1).min(8);
+        self.ops.reserve(1 + segs);
+        if self.current.is_none() {
+            self.move_to(p0x as f32, p0y as f32);
+        } else {
+            self.line_to(p0x as f32, p0y as f32);
+        }
+
         let delta = sweep / (segs as f64);
         let alpha = (4.0 / 3.0) * tan_f64(delta * 0.25);
-        let mut theta = start_angle as f64;
+        // Angle-addition recurrence avoids 4x redundant sincos() calls per Bezier arc.
+        let (sd, cd) = sin_cos_f64(delta);
         for _ in 0..segs {
-            let next = theta + delta;
-            let ((p0x, p0y), (t0x, t0y)) = (pt(theta), tan(theta));
-            let ((p1x, p1y), (t1x, t1y)) = (pt(next), tan(next));
+            let nst = st * cd + ct * sd;
+            let nct = ct * cd - st * sd;
+            st = nst;
+            ct = nct;
+            let (p1x, p1y, t1x, t1y) = if has_rot {
+                let (lx, ly) = (rx * ct, ry * st);
+                let (dlx, dly) = (-rx * st, ry * ct);
+                (
+                    cx + lx * cos_r - ly * sin_r,
+                    cy + lx * sin_r + ly * cos_r,
+                    dlx * cos_r - dly * sin_r,
+                    dlx * sin_r + dly * cos_r,
+                )
+            } else {
+                (cx + rx * ct, cy + ry * st, -rx * st, ry * ct)
+            };
             self.bezier_curve_to(
                 (p0x + alpha * t0x) as f32, (p0y + alpha * t0y) as f32,
                 (p1x - alpha * t1x) as f32, (p1y - alpha * t1y) as f32,
                 p1x as f32, p1y as f32,
             );
-            theta = next;
+            p0x = p1x;
+            p0y = p1y;
+            t0x = t1x;
+            t0y = t1y;
         }
         Ok(())
     }
@@ -505,6 +543,7 @@ impl Path2D {
 
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
         if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() { return; }
+        self.ops.reserve(5);
         self.move_to(x, y);
         self.line_to(x + w, y);
         self.line_to(x + w, y + h);
@@ -531,6 +570,7 @@ impl Path2D {
         let (x0, y0, x1, y1) = (rx0, ry0, rx0 + rw, ry0 + rh);
         let k = 1.0 - KAPPA_90;
 
+        self.ops.reserve(10);
         self.move_to(x0 + tl.rx, y0);
         self.line_to(x1 - tr.rx, y0);
         if tr.rx > 0.0 || tr.ry > 0.0 {
@@ -561,8 +601,36 @@ impl Path2D {
 
     /// Appends all operations from `other` into `self`, transformed by `transform` if provided.
     pub fn add_path(&mut self, other: &Path2D, transform: Option<Transform2D>) {
-        let m = transform.unwrap_or_else(Transform2D::identity);
-        if !m.is_finite() { return; }
+        if other.ops.is_empty() {
+            return;
+        }
+        let is_identity = match transform {
+            None => true,
+            Some(m) => {
+                if !m.is_finite() {
+                    return;
+                }
+                m == Transform2D::identity()
+            }
+        };
+        self.ops.reserve(other.ops.len());
+        if is_identity {
+            for &op in &other.ops {
+                match op {
+                    PathOp::MoveTo { x, y } => self.move_to(x, y),
+                    PathOp::LineTo { x, y } => self.line_to(x, y),
+                    PathOp::QuadraticCurveTo { cpx, cpy, x, y } => {
+                        self.quadratic_curve_to(cpx, cpy, x, y);
+                    }
+                    PathOp::BezierCurveTo { cp1x, cp1y, cp2x, cp2y, x, y } => {
+                        self.bezier_curve_to(cp1x, cp1y, cp2x, cp2y, x, y);
+                    }
+                    PathOp::ClosePath => self.close_path(),
+                }
+            }
+            return;
+        }
+        let m = transform.unwrap();
         for &op in &other.ops {
             match op {
                 PathOp::MoveTo { x, y } => { let (tx, ty) = m.transform_point(x, y); self.move_to(tx, ty); }
@@ -585,9 +653,14 @@ impl Path2D {
 
     /// Adaptively flattens all curves into polylines within `tolerance` user-space units.
     pub fn flatten(&self, tolerance: f32) -> Vec<Vec<(f32, f32)>> {
+        if self.ops.is_empty() {
+            return Vec::new();
+        }
         let tol = max_f32(tolerance, 1e-4);
+        let quad_tol_sq = 4.0 * tol * tol;
+        let cubic_tol_sq = 16.0 * tol * tol;
         let mut polylines: Vec<Vec<(f32, f32)>> = Vec::new();
-        let mut poly: Vec<(f32, f32)> = Vec::new();
+        let mut poly: Vec<(f32, f32)> = Vec::with_capacity(self.ops.len().min(64));
         let (mut cur, mut start) = ((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32));
 
         for &op in &self.ops {
@@ -605,12 +678,12 @@ impl Path2D {
                 }
                 PathOp::QuadraticCurveTo { cpx, cpy, x, y } => {
                     if poly.is_empty() { poly.push(cur); }
-                    flatten_quad_recursive(cur, (cpx, cpy), (x, y), tol, 0, &mut poly);
+                    flatten_quad_iter(cur, (cpx, cpy), (x, y), quad_tol_sq, &mut poly);
                     cur = (x, y);
                 }
                 PathOp::BezierCurveTo { cp1x, cp1y, cp2x, cp2y, x, y } => {
                     if poly.is_empty() { poly.push(cur); }
-                    flatten_cubic_recursive(cur, (cp1x, cp1y), (cp2x, cp2y), (x, y), tol, 0, &mut poly);
+                    flatten_cubic_iter(cur, (cp1x, cp1y), (cp2x, cp2y), (x, y), cubic_tol_sq, &mut poly);
                     cur = (x, y);
                 }
                 PathOp::ClosePath => {
@@ -673,40 +746,273 @@ impl Path2D {
     }
 
     /// Point-in-path hit test with a custom curve flattening tolerance.
+    ///
+    /// Executes in a single zero-allocation streaming pass over `self.ops` with
+    /// convex-hull Y/X-band culling and exact topological right-of-point chord
+    /// short-circuiting so non-straddling curves skip subdivision completely.
     pub fn is_point_in_path_with_tolerance(&self, x: f32, y: f32, fill_rule: FillRule, tol: f32) -> bool {
-        if !x.is_finite() || !y.is_finite() { return false; }
-        let Some(bbox) = self.bounding_box() else { return false; };
-        if !bbox.contains_point(x, y) { return false; }
+        if !x.is_finite() || !y.is_finite() || self.ops.is_empty() {
+            return false;
+        }
+        let tol = max_f32(tol, 1e-4);
+        let quad_tol_sq = 4.0 * tol * tol;
+        let cubic_tol_sq = 16.0 * tol * tol;
 
-        let polylines = self.flatten(tol);
         let (mut winding, mut crossings) = (0_i32, 0_u32);
-        for poly in &polylines {
-            if poly.len() < 2 { continue; }
-            let n = poly.len();
-            let edge_count = if poly[0] == poly[n - 1] { n - 1 } else { n };
-            for i in 0..edge_count {
-                let ((x0, y0), (x1, y1)) = (poly[i], poly[(i + 1) % n]);
-                match fill_rule {
-                    FillRule::NonZero => {
-                        if y0 <= y {
-                            if y1 > y && is_left(x0, y0, x1, y1, x, y) > 0.0 { winding += 1; }
-                        } else if y1 <= y && is_left(x0, y0, x1, y1, x, y) < 0.0 {
-                            winding -= 1;
-                        }
+        let (mut cur, mut start) = ((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32));
+        let mut poly_start = (0.0_f32, 0.0_f32);
+        let mut has_poly = false;
+        let mut has_edge = false;
+
+        for &op in &self.ops {
+            match op {
+                PathOp::MoveTo { x: mx, y: my } => {
+                    if has_edge && cur != poly_start {
+                        hit_test_segment(
+                            cur.0, cur.1, poly_start.0, poly_start.1,
+                            x, y, fill_rule, &mut winding, &mut crossings,
+                        );
                     }
-                    FillRule::EvenOdd => {
-                        if (y0 > y) != (y1 > y) {
-                            let x_int = x0 + (y - y0) * (x1 - x0) / (y1 - y0);
-                            if x < x_int { crossings += 1; }
+                    cur = (mx, my);
+                    start = (mx, my);
+                    poly_start = cur;
+                    has_poly = true;
+                    has_edge = false;
+                }
+                PathOp::LineTo { x: lx, y: ly } => {
+                    if !has_poly {
+                        poly_start = cur;
+                        has_poly = true;
+                    }
+                    hit_test_segment(
+                        cur.0, cur.1, lx, ly,
+                        x, y, fill_rule, &mut winding, &mut crossings,
+                    );
+                    cur = (lx, ly);
+                    has_edge = true;
+                }
+                PathOp::QuadraticCurveTo { cpx, cpy, x: qx, y: qy } => {
+                    if !has_poly {
+                        poly_start = cur;
+                        has_poly = true;
+                    }
+                    hit_test_quad(
+                        cur, (cpx, cpy), (qx, qy),
+                        x, y, quad_tol_sq, fill_rule, &mut winding, &mut crossings,
+                    );
+                    cur = (qx, qy);
+                    has_edge = true;
+                }
+                PathOp::BezierCurveTo { cp1x, cp1y, cp2x, cp2y, x: bx, y: by } => {
+                    if !has_poly {
+                        poly_start = cur;
+                        has_poly = true;
+                    }
+                    hit_test_cubic(
+                        cur, (cp1x, cp1y), (cp2x, cp2y), (bx, by),
+                        x, y, cubic_tol_sq, fill_rule, &mut winding, &mut crossings,
+                    );
+                    cur = (bx, by);
+                    has_edge = true;
+                }
+                PathOp::ClosePath => {
+                    if has_poly {
+                        if cur != start {
+                            hit_test_segment(
+                                cur.0, cur.1, start.0, start.1,
+                                x, y, fill_rule, &mut winding, &mut crossings,
+                            );
                         }
+                        if start != poly_start {
+                            hit_test_segment(
+                                start.0, start.1, poly_start.0, poly_start.1,
+                                x, y, fill_rule, &mut winding, &mut crossings,
+                            );
+                        }
+                        cur = start;
+                        has_poly = false;
+                        has_edge = false;
                     }
                 }
             }
         }
+        if has_edge && cur != poly_start {
+            hit_test_segment(
+                cur.0, cur.1, poly_start.0, poly_start.1,
+                x, y, fill_rule, &mut winding, &mut crossings,
+            );
+        }
+
         match fill_rule {
             FillRule::NonZero => winding != 0,
             FillRule::EvenOdd => (crossings & 1) == 1,
         }
+    }
+}
+
+#[inline(always)]
+fn hit_test_segment(
+    x0: f32, y0: f32, x1: f32, y1: f32,
+    x: f32, y: f32,
+    fill_rule: FillRule,
+    winding: &mut i32,
+    crossings: &mut u32,
+) {
+    match fill_rule {
+        FillRule::NonZero => {
+            if y0 <= y {
+                if y1 > y && is_left(x0, y0, x1, y1, x, y) > 0.0 { *winding += 1; }
+            } else if y1 <= y && is_left(x0, y0, x1, y1, x, y) < 0.0 {
+                *winding -= 1;
+            }
+        }
+        FillRule::EvenOdd => {
+            if (y0 > y) != (y1 > y) {
+                let x_int = x0 + (y - y0) * (x1 - x0) / (y1 - y0);
+                if x < x_int { *crossings += 1; }
+            }
+        }
+    }
+}
+
+/// Topological right-of-ray chord update: when a curve's entire convex hull has
+/// `min_x > x`, every ray crossing happens to the right of `x`, so its net
+/// winding and parity equal those of the endpoint chord `(p0 -> p_end)`.
+#[inline(always)]
+fn hit_test_right_chord(
+    y0: f32, y1: f32, y: f32,
+    fill_rule: FillRule,
+    winding: &mut i32,
+    crossings: &mut u32,
+) {
+    match fill_rule {
+        FillRule::NonZero => {
+            if y0 <= y {
+                if y1 > y { *winding += 1; }
+            } else if y1 <= y {
+                *winding -= 1;
+            }
+        }
+        FillRule::EvenOdd => {
+            if (y0 > y) != (y1 > y) {
+                *crossings += 1;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_test_quad(
+    p0: (f32, f32), p1: (f32, f32), p2: (f32, f32),
+    x: f32, y: f32, quad_tol_sq: f32,
+    fill_rule: FillRule,
+    winding: &mut i32,
+    crossings: &mut u32,
+) {
+    let min_y = min_f32(p0.1, min_f32(p1.1, p2.1));
+    let max_y = max_f32(p0.1, max_f32(p1.1, p2.1));
+    if max_y <= y || min_y > y { return; }
+    let max_x = max_f32(p0.0, max_f32(p1.0, p2.0));
+    if max_x <= x { return; }
+    let min_x = min_f32(p0.0, min_f32(p1.0, p2.0));
+    if min_x > x {
+        hit_test_right_chord(p0.1, p2.1, y, fill_rule, winding, crossings);
+        return;
+    }
+
+    let mut stack = [((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32), 0u8); 16];
+    let mut sp = 1usize;
+    stack[0] = (p0, p1, p2, 0);
+    while sp > 0 {
+        sp -= 1;
+        let (a, b, c, depth) = stack[sp];
+        let lo_y = min_f32(a.1, min_f32(b.1, c.1));
+        let hi_y = max_f32(a.1, max_f32(b.1, c.1));
+        if hi_y <= y || lo_y > y { continue; }
+        let hi_x = max_f32(a.0, max_f32(b.0, c.0));
+        if hi_x <= x { continue; }
+        let lo_x = min_f32(a.0, min_f32(b.0, c.0));
+        if lo_x > x {
+            hit_test_right_chord(a.1, c.1, y, fill_rule, winding, crossings);
+            continue;
+        }
+        let (dx, dy) = (0.5 * (a.0 + c.0) - b.0, 0.5 * (a.1 + c.1) - b.1);
+        let err4 = dx * dx + dy * dy;
+        if !err4.is_finite() || err4 <= quad_tol_sq || depth >= MAX_FLATTEN_DEPTH {
+            hit_test_segment(a.0, a.1, c.0, c.1, x, y, fill_rule, winding, crossings);
+            continue;
+        }
+        let q0 = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let q1 = (0.5 * (b.0 + c.0), 0.5 * (b.1 + c.1));
+        let mid = (0.5 * (q0.0 + q1.0), 0.5 * (q0.1 + q1.1));
+        stack[sp] = (mid, q1, c, depth + 1);
+        stack[sp + 1] = (a, q0, mid, depth + 1);
+        sp += 2;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hit_test_cubic(
+    p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32),
+    x: f32, y: f32, cubic_tol_sq: f32,
+    fill_rule: FillRule,
+    winding: &mut i32,
+    crossings: &mut u32,
+) {
+    let min_y = min_f32(min_f32(p0.1, p1.1), min_f32(p2.1, p3.1));
+    let max_y = max_f32(max_f32(p0.1, p1.1), max_f32(p2.1, p3.1));
+    if max_y <= y || min_y > y { return; }
+    let max_x = max_f32(max_f32(p0.0, p1.0), max_f32(p2.0, p3.0));
+    if max_x <= x { return; }
+    let min_x = min_f32(min_f32(p0.0, p1.0), min_f32(p2.0, p3.0));
+    if min_x > x {
+        hit_test_right_chord(p0.1, p3.1, y, fill_rule, winding, crossings);
+        return;
+    }
+
+    let mut stack = [
+        ((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32), 0u8);
+        16
+    ];
+    let mut sp = 1usize;
+    stack[0] = (p0, p1, p2, p3, 0);
+    while sp > 0 {
+        sp -= 1;
+        let (a, b, c, d, depth) = stack[sp];
+        let lo_y = min_f32(min_f32(a.1, b.1), min_f32(c.1, d.1));
+        let hi_y = max_f32(max_f32(a.1, b.1), max_f32(c.1, d.1));
+        if hi_y <= y || lo_y > y { continue; }
+        let hi_x = max_f32(max_f32(a.0, b.0), max_f32(c.0, d.0));
+        if hi_x <= x { continue; }
+        let lo_x = min_f32(min_f32(a.0, b.0), min_f32(c.0, d.0));
+        if lo_x > x {
+            hit_test_right_chord(a.1, d.1, y, fill_rule, winding, crossings);
+            continue;
+        }
+        let (ux, uy) = (3.0 * b.0 - 2.0 * a.0 - d.0, 3.0 * b.1 - 2.0 * a.1 - d.1);
+        let (vx, vy) = (3.0 * c.0 - 2.0 * d.0 - a.0, 3.0 * c.1 - 2.0 * d.1 - a.1);
+        let (ux2, uy2, vx2, vy2) = (ux * ux, uy * uy, vx * vx, vy * vy);
+        let err = max_f32(ux2, vx2) + max_f32(uy2, vy2);
+        if !ux2.is_finite()
+            || !uy2.is_finite()
+            || !vx2.is_finite()
+            || !vy2.is_finite()
+            || !err.is_finite()
+            || err <= cubic_tol_sq
+            || depth >= MAX_FLATTEN_DEPTH
+        {
+            hit_test_segment(a.0, a.1, d.0, d.1, x, y, fill_rule, winding, crossings);
+            continue;
+        }
+        let m01 = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let m12 = (0.5 * (b.0 + c.0), 0.5 * (b.1 + c.1));
+        let m23 = (0.5 * (c.0 + d.0), 0.5 * (c.1 + d.1));
+        let q0 = (0.5 * (m01.0 + m12.0), 0.5 * (m01.1 + m12.1));
+        let q1 = (0.5 * (m12.0 + m23.0), 0.5 * (m12.1 + m23.1));
+        let mid = (0.5 * (q0.0 + q1.0), 0.5 * (q0.1 + q1.1));
+        stack[sp] = (mid, q1, m23, d, depth + 1);
+        stack[sp + 1] = (a, m01, q0, mid, depth + 1);
+        sp += 2;
     }
 }
 
@@ -728,84 +1034,106 @@ fn eval_cubic_1d(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
 }
 
 fn quad_extrema_1d(p0: f32, p1: f32, p2: f32) -> Option<f32> {
+    let (p0, p1, p2) = (p0 as f64, p1 as f64, p2 as f64);
     let denom = p0 - 2.0 * p1 + p2;
-    if abs_f32(denom) < 1e-12 { return None; }
+    if abs_f64(denom) < 1e-12 { return None; }
     let t = (p0 - p1) / denom;
-    if t > 0.0 && t < 1.0 { Some(t) } else { None }
+    if t > 0.0 && t < 1.0 { Some(t as f32) } else { None }
 }
 
 fn cubic_extrema_1d(p0: f32, p1: f32, p2: f32, p3: f32) -> ([f32; 2], usize) {
     let mut roots = [0.0f32; 2];
     let mut len = 0usize;
+    let (p0, p1, p2, p3) = (p0 as f64, p1 as f64, p2 as f64, p3 as f64);
     let a = -p0 + 3.0 * p1 - 3.0 * p2 + p3;
     let b = 2.0 * (p0 - 2.0 * p1 + p2);
     let c = p1 - p0;
-    if abs_f32(a) < 1e-12 {
-        if abs_f32(b) > 1e-12 {
+    if abs_f64(a) < 1e-12 {
+        if abs_f64(b) > 1e-12 {
             let t = -c / b;
             if t > 0.0 && t < 1.0 {
-                roots[0] = t;
+                roots[0] = t as f32;
                 len = 1;
             }
         }
         return (roots, len);
     }
     let disc = b * b - 4.0 * a * c;
-    if disc < 0.0 { return (roots, 0); }
-    let sd = sqrt_f32(disc);
-    let (t1, t2) = ((-b - sd) / (2.0 * a), (-b + sd) / (2.0 * a));
+    if !(disc >= 0.0) { return (roots, 0); }
+    let sd = sqrt_f64(disc);
+    let inv_2a = 0.5 / a;
+    let (t1, t2) = ((-b - sd) * inv_2a, (-b + sd) * inv_2a);
     if t1 > 0.0 && t1 < 1.0 {
-        roots[len] = t1;
+        roots[len] = t1 as f32;
         len += 1;
     }
-    if t2 > 0.0 && t2 < 1.0 && abs_f32(t2 - t1) > 1e-7 {
-        roots[len] = t2;
+    if t2 > 0.0 && t2 < 1.0 && abs_f64(t2 - t1) > 1e-7 {
+        roots[len] = t2 as f32;
         len += 1;
     }
     (roots, len)
 }
 
-fn flatten_quad_recursive(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), tol: f32, depth: u8, out: &mut Vec<(f32, f32)>) {
-    let (dx, dy) = (0.5 * (p0.0 + p2.0) - p1.0, 0.5 * (p0.1 + p2.1) - p1.1);
-    let err = 0.25 * (dx * dx + dy * dy);
-    if !err.is_finite() || err <= tol * tol || depth >= MAX_FLATTEN_DEPTH {
-        out.push(p2);
-        return;
+fn flatten_quad_iter(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), quad_tol_sq: f32, out: &mut Vec<(f32, f32)>) {
+    let mut stack = [((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32), 0u8); 16];
+    let mut sp = 1usize;
+    stack[0] = (p0, p1, p2, 0);
+    while sp > 0 {
+        sp -= 1;
+        let (a, b, c, depth) = stack[sp];
+        let (dx, dy) = (0.5 * (a.0 + c.0) - b.0, 0.5 * (a.1 + c.1) - b.1);
+        let err4 = dx * dx + dy * dy;
+        if !err4.is_finite() || err4 <= quad_tol_sq || depth >= MAX_FLATTEN_DEPTH {
+            out.push(c);
+            continue;
+        }
+        let q0 = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let q1 = (0.5 * (b.0 + c.0), 0.5 * (b.1 + c.1));
+        let mid = (0.5 * (q0.0 + q1.0), 0.5 * (q0.1 + q1.1));
+        stack[sp] = (mid, q1, c, depth + 1);
+        stack[sp + 1] = (a, q0, mid, depth + 1);
+        sp += 2;
     }
-    let q0 = (0.5 * (p0.0 + p1.0), 0.5 * (p0.1 + p1.1));
-    let q1 = (0.5 * (p1.0 + p2.0), 0.5 * (p1.1 + p2.1));
-    let mid = (0.5 * (q0.0 + q1.0), 0.5 * (q0.1 + q1.1));
-    flatten_quad_recursive(p0, q0, mid, tol, depth + 1, out);
-    flatten_quad_recursive(mid, q1, p2, tol, depth + 1, out);
 }
 
-fn flatten_cubic_recursive(
+fn flatten_cubic_iter(
     p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32),
-    tol: f32, depth: u8, out: &mut Vec<(f32, f32)>,
+    cubic_tol_sq: f32, out: &mut Vec<(f32, f32)>,
 ) {
-    let (ux, uy) = (3.0 * p1.0 - 2.0 * p0.0 - p3.0, 3.0 * p1.1 - 2.0 * p0.1 - p3.1);
-    let (vx, vy) = (3.0 * p2.0 - 2.0 * p3.0 - p0.0, 3.0 * p2.1 - 2.0 * p3.1 - p0.1);
-    let (ux2, uy2, vx2, vy2) = (ux * ux, uy * uy, vx * vx, vy * vy);
-    let err = max_f32(ux2, vx2) + max_f32(uy2, vy2);
-    if !ux2.is_finite()
-        || !uy2.is_finite()
-        || !vx2.is_finite()
-        || !vy2.is_finite()
-        || !err.is_finite()
-        || err <= 16.0 * tol * tol
-        || depth >= MAX_FLATTEN_DEPTH
-    {
-        out.push(p3);
-        return;
+    let mut stack = [
+        ((0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32), (0.0_f32, 0.0_f32), 0u8);
+        16
+    ];
+    let mut sp = 1usize;
+    stack[0] = (p0, p1, p2, p3, 0);
+    while sp > 0 {
+        sp -= 1;
+        let (a, b, c, d, depth) = stack[sp];
+        let (ux, uy) = (3.0 * b.0 - 2.0 * a.0 - d.0, 3.0 * b.1 - 2.0 * a.1 - d.1);
+        let (vx, vy) = (3.0 * c.0 - 2.0 * d.0 - a.0, 3.0 * c.1 - 2.0 * d.1 - a.1);
+        let (ux2, uy2, vx2, vy2) = (ux * ux, uy * uy, vx * vx, vy * vy);
+        let err = max_f32(ux2, vx2) + max_f32(uy2, vy2);
+        if !ux2.is_finite()
+            || !uy2.is_finite()
+            || !vx2.is_finite()
+            || !vy2.is_finite()
+            || !err.is_finite()
+            || err <= cubic_tol_sq
+            || depth >= MAX_FLATTEN_DEPTH
+        {
+            out.push(d);
+            continue;
+        }
+        let m01 = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
+        let m12 = (0.5 * (b.0 + c.0), 0.5 * (b.1 + c.1));
+        let m23 = (0.5 * (c.0 + d.0), 0.5 * (c.1 + d.1));
+        let q0 = (0.5 * (m01.0 + m12.0), 0.5 * (m01.1 + m12.1));
+        let q1 = (0.5 * (m12.0 + m23.0), 0.5 * (m12.1 + m23.1));
+        let mid = (0.5 * (q0.0 + q1.0), 0.5 * (q0.1 + q1.1));
+        stack[sp] = (mid, q1, m23, d, depth + 1);
+        stack[sp + 1] = (a, m01, q0, mid, depth + 1);
+        sp += 2;
     }
-    let m01 = (0.5 * (p0.0 + p1.0), 0.5 * (p0.1 + p1.1));
-    let m12 = (0.5 * (p1.0 + p2.0), 0.5 * (p1.1 + p2.1));
-    let m23 = (0.5 * (p2.0 + p3.0), 0.5 * (p2.1 + p3.1));
-    let q0 = (0.5 * (m01.0 + m12.0), 0.5 * (m01.1 + m12.1));
-    let q1 = (0.5 * (m12.0 + m23.0), 0.5 * (m12.1 + m23.1));
-    let mid = (0.5 * (q0.0 + q1.0), 0.5 * (q0.1 + q1.1));
-    flatten_cubic_recursive(p0, m01, q0, mid, tol, depth + 1, out);
-    flatten_cubic_recursive(mid, q1, m23, p3, tol, depth + 1, out);
 }
 
 // ===========================================================================
@@ -931,6 +1259,44 @@ fn sample_unsorted_stops(stops: &[ColorStop], u: f32) -> Rgba {
     eval_sorted_slice(&sorted, u)
 }
 
+/// Inserts `stop` maintaining `total_cmp` ascending order without sorting or
+/// temporary heap allocations (O(1) when stops are added in order).
+#[inline]
+fn insert_color_stop(stops: &mut Vec<ColorStop>, stop: ColorStop) {
+    if stops.last().map_or(true, |last| last.offset.total_cmp(&stop.offset) != core::cmp::Ordering::Greater) {
+        stops.push(stop);
+        return;
+    }
+    let mut idx = stops.len();
+    while idx > 0 && stops[idx - 1].offset.total_cmp(&stop.offset) == core::cmp::Ordering::Greater {
+        idx -= 1;
+    }
+    stops.insert(idx, stop);
+}
+
+#[inline]
+fn stops_are_sorted_finite(stops: &[ColorStop]) -> bool {
+    if stops.is_empty() {
+        return true;
+    }
+    let first = stops[0].offset;
+    let last = stops[stops.len() - 1].offset;
+    if !first.is_finite() || !last.is_finite() {
+        return false;
+    }
+    let mut prev = first;
+    for stop in &stops[1..] {
+        let cur = stop.offset;
+        if !(prev < cur)
+            && (prev != cur || (prev == 0.0 && prev.is_sign_positive() && cur.is_sign_negative()))
+        {
+            return false;
+        }
+        prev = cur;
+    }
+    true
+}
+
 /// Evaluates gradient [`ColorStop`]s at parameter `t` with clamping/spread and linear RGBA lerp.
 ///
 /// Operates directly over `&[ColorStop]` with zero per-sample heap allocations
@@ -961,7 +1327,7 @@ pub fn sample_gradient_stops(stops: &[ColorStop], t: f32, spread: GradientSpread
         return eval_stop_pair(s0, s1, u);
     }
 
-    // Single-pass branchless scan: if endpoints are finite and `prev <= cur`
+    // Single-pass scan: if endpoints are finite and `prev <= cur`
     // (agreeing with `total_cmp` on `-0.0` vs `+0.0`) holds at every step,
     // every intermediate stop is finite and sorted, and `lo` tracks the last
     // stop strictly below `u`.
@@ -974,8 +1340,8 @@ pub fn sample_gradient_stops(stops: &[ColorStop], t: f32, spread: GradientSpread
     let mut lo: usize = 0;
     for (i, stop) in stops.iter().enumerate().skip(1) {
         let cur = stop.offset;
-        if !(prev <= cur)
-            || (prev == 0.0 && cur == 0.0 && prev.is_sign_positive() && cur.is_sign_negative())
+        if !(prev < cur)
+            && (prev != cur || (prev == 0.0 && prev.is_sign_positive() && cur.is_sign_negative()))
         {
             return sample_unsorted_stops(stops, u);
         }
@@ -990,6 +1356,42 @@ pub fn sample_gradient_stops(stops: &[ColorStop], t: f32, spread: GradientSpread
     eval_stop_pair(stops[lo], stops[lo + 1], u)
 }
 
+#[inline]
+fn bake_sorted_stops_into_lut(sorted: &[ColorStop], entries: &mut [Rgba; 256]) {
+    let first = sorted[0];
+    let last = sorted[sorted.len() - 1];
+    let mut seg = 0usize;
+    let last_seg = sorted.len() - 2;
+    let mut s0 = sorted[0];
+    let mut s1 = sorted[1];
+    let mut span = s1.offset - s0.offset;
+    let mut inv_span = if span > 1e-7 { 1.0 / span } else { 0.0 };
+
+    for (i, slot) in entries.iter_mut().enumerate() {
+        let u = (i as f32) * (1.0 / 255.0);
+        if u <= first.offset {
+            *slot = first.color;
+            continue;
+        }
+        if u >= last.offset {
+            *slot = last.color;
+            continue;
+        }
+        while seg < last_seg && u > s1.offset {
+            seg += 1;
+            s0 = sorted[seg];
+            s1 = sorted[seg + 1];
+            span = s1.offset - s0.offset;
+            inv_span = if span > 1e-7 { 1.0 / span } else { 0.0 };
+        }
+        *slot = if span <= 1e-7 {
+            s1.color
+        } else {
+            s0.color.lerp(s1.color, (u - s0.offset) * inv_span)
+        };
+    }
+}
+
 /// Pre-baked 256-entry gradient lookup table for O(1) per-pixel sampling in
 /// hot rasterization loops (eliminates stop scanning and division per pixel).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -999,7 +1401,8 @@ pub struct GradientLut256 {
 }
 
 impl GradientLut256 {
-    /// Bakes `stops` into a 256-entry LUT (exact at stop boundaries / `k/255`).
+    /// Bakes `stops` into a 256-entry LUT (exact at stop boundaries / `k/255`)
+    /// in O(256 + K) time with zero heap allocations for sorted or <=32-stop inputs.
     pub fn from_stops(stops: &[ColorStop], spread: GradientSpread) -> Self {
         let mut entries = [Rgba::TRANSPARENT; 256];
         if stops.is_empty() {
@@ -1009,11 +1412,18 @@ impl GradientLut256 {
             entries.fill(stops[0].color);
             return Self { entries, spread };
         }
-        let mut sorted: Vec<ColorStop> = stops.to_vec();
-        sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
-        for (i, slot) in entries.iter_mut().enumerate() {
-            let u = (i as f32) * (1.0 / 255.0);
-            *slot = eval_sorted_slice(&sorted, u);
+        if stops_are_sorted_finite(stops) {
+            bake_sorted_stops_into_lut(stops, &mut entries);
+        } else if stops.len() <= 32 {
+            let mut buf = [ColorStop { offset: 0.0, color: Rgba::TRANSPARENT }; 32];
+            let slice = &mut buf[..stops.len()];
+            slice.copy_from_slice(stops);
+            slice.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+            bake_sorted_stops_into_lut(slice, &mut entries);
+        } else {
+            let mut sorted: Vec<ColorStop> = stops.to_vec();
+            sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+            bake_sorted_stops_into_lut(&sorted, &mut entries);
         }
         Self { entries, spread }
     }
@@ -1040,8 +1450,7 @@ impl LinearGradient {
         Self { x0, y0, x1, y1, stops: Vec::new(), spread: GradientSpread::Pad }
     }
     pub fn add_color_stop(&mut self, offset: f32, color: Rgba) -> Result<(), CanvasError> {
-        self.stops.push(ColorStop::new(offset, color)?);
-        self.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        insert_color_stop(&mut self.stops, ColorStop::new(offset, color)?);
         Ok(())
     }
     #[inline]
@@ -1073,8 +1482,7 @@ impl RadialGradient {
         Ok(Self { x0, y0, r0, x1, y1, r1, stops: Vec::new(), spread: GradientSpread::Pad })
     }
     pub fn add_color_stop(&mut self, offset: f32, color: Rgba) -> Result<(), CanvasError> {
-        self.stops.push(ColorStop::new(offset, color)?);
-        self.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        insert_color_stop(&mut self.stops, ColorStop::new(offset, color)?);
         Ok(())
     }
     #[inline]
@@ -1105,8 +1513,7 @@ impl ConicGradient {
         Self { start_angle, cx, cy, stops: Vec::new(), spread: GradientSpread::Pad }
     }
     pub fn add_color_stop(&mut self, offset: f32, color: Rgba) -> Result<(), CanvasError> {
-        self.stops.push(ColorStop::new(offset, color)?);
-        self.stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        insert_color_stop(&mut self.stops, ColorStop::new(offset, color)?);
         Ok(())
     }
     #[inline]
@@ -1542,10 +1949,12 @@ pub struct SvgStyle {
     pub filter_ref: Option<String>,
 }
 
-#[derive(Clone, Debug)]
-struct ResolvedSvgStyle {
-    fill: Option<CanvasStyle>,
-    stroke: Option<CanvasStyle>,
+const DEFAULT_FILL_BLACK: CanvasStyle = CanvasStyle::Solid(Rgba::BLACK);
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedSvgStyle<'a> {
+    fill: Option<&'a CanvasStyle>,
+    stroke: Option<&'a CanvasStyle>,
     stroke_width: f32,
     stroke_linecap: LineCap,
     stroke_linejoin: LineJoin,
@@ -1554,10 +1963,10 @@ struct ResolvedSvgStyle {
     composite_op: CompositeOp,
 }
 
-impl Default for ResolvedSvgStyle {
+impl<'a> Default for ResolvedSvgStyle<'a> {
     fn default() -> Self {
         Self {
-            fill: Some(CanvasStyle::Solid(Rgba::BLACK)),
+            fill: Some(&DEFAULT_FILL_BLACK),
             stroke: None, stroke_width: 1.0,
             stroke_linecap: LineCap::Butt, stroke_linejoin: LineJoin::Miter,
             fill_rule: FillRule::NonZero, opacity: 1.0, composite_op: CompositeOp::SourceOver,
@@ -1565,11 +1974,12 @@ impl Default for ResolvedSvgStyle {
     }
 }
 
-impl ResolvedSvgStyle {
-    fn apply(&self, o: &SvgStyle) -> Self {
+impl<'a> ResolvedSvgStyle<'a> {
+    #[inline]
+    fn apply(&self, o: &'a SvgStyle) -> Self {
         Self {
-            fill: o.fill.clone().or_else(|| self.fill.clone()),
-            stroke: o.stroke.clone().or_else(|| self.stroke.clone()),
+            fill: o.fill.as_ref().or(self.fill),
+            stroke: o.stroke.as_ref().or(self.stroke),
             stroke_width: o.stroke_width.unwrap_or(self.stroke_width),
             stroke_linecap: o.stroke_linecap.unwrap_or(self.stroke_linecap),
             stroke_linejoin: o.stroke_linejoin.unwrap_or(self.stroke_linejoin),
@@ -1681,13 +2091,11 @@ impl Svg2Document {
 
     /// Lowers this SVG 2.0 DOM tree into a flat backend-neutral `Vec<Canvas2dCmd>` command list.
     pub fn lower_to_commands(&self) -> Result<Vec<Canvas2dCmd>, SvgLowerError> {
-        let mut id_index: BTreeMap<&str, &Svg2Node> = BTreeMap::new();
-        for (id, node) in &self.defs.nodes { id_index.insert(id.as_str(), node); }
-        for node in &self.root_nodes { index_node_ids(node, &mut id_index); }
+        let mut id_index: Option<BTreeMap<&str, &Svg2Node>> = None;
 
-        let mut cmds = Vec::new();
         let root_xform = self.viewbox_transform();
         let has_vb = self.view_box.is_some();
+        let mut cmds = Vec::with_capacity(self.root_nodes.len() + if has_vb { 3 } else { 0 });
         if has_vb {
             cmds.push(Canvas2dCmd::Save);
             cmds.push(Canvas2dCmd::SetTransform(root_xform));
@@ -1696,19 +2104,26 @@ impl Svg2Document {
         let base_style = ResolvedSvgStyle::default();
         let mut use_stack: Vec<&str> = Vec::new();
         for node in &self.root_nodes {
-            self.lower_node(node, root_xform, &base_style, &id_index, &mut use_stack, &mut cmds)?;
+            self.lower_node(node, root_xform, base_style, &mut id_index, &mut use_stack, &mut cmds)?;
         }
 
         if has_vb { cmds.push(Canvas2dCmd::Restore); }
         Ok(cmds)
     }
 
+    fn build_id_index(&self) -> BTreeMap<&str, &Svg2Node> {
+        let mut id_index: BTreeMap<&str, &Svg2Node> = BTreeMap::new();
+        for (id, node) in &self.defs.nodes { id_index.insert(id.as_str(), node); }
+        for node in &self.root_nodes { index_node_ids(node, &mut id_index); }
+        id_index
+    }
+
     fn lower_node<'a>(
         &'a self,
         node: &'a Svg2Node,
         parent_xform: Transform2D,
-        parent_style: &ResolvedSvgStyle,
-        id_index: &BTreeMap<&'a str, &'a Svg2Node>,
+        parent_style: ResolvedSvgStyle<'a>,
+        id_index: &mut Option<BTreeMap<&'a str, &'a Svg2Node>>,
         use_stack: &mut Vec<&'a str>,
         cmds: &mut Vec<Canvas2dCmd>,
     ) -> Result<(), SvgLowerError> {
@@ -1731,8 +2146,15 @@ impl Svg2Document {
             let cid = normalize_svg_ref(raw_ref);
             let cdef = self.defs.clip_paths.get(cid)
                 .ok_or_else(|| SvgLowerError::UnresolvedReference(cid.to_string()))?;
-            let mut combined = Path2D::new();
-            for shape in &cdef.shapes { combined.add_path(shape, None); }
+            let combined = if cdef.shapes.len() == 1 {
+                cdef.shapes[0].clone()
+            } else {
+                let total_ops: usize = cdef.shapes.iter().map(|s| s.ops().len()).sum();
+                let mut path = Path2D::new();
+                path.ops.reserve(total_ops);
+                for shape in &cdef.shapes { path.add_path(shape, None); }
+                path
+            };
             if !combined.is_empty() {
                 cmds.push(Canvas2dCmd::PushClip {
                     path: combined, fill_rule: cdef.fill_rule, transform: cur_xform.concat(&cdef.transform),
@@ -1744,7 +2166,7 @@ impl Svg2Document {
         let res = match &node.kind {
             Svg2NodeKind::Group { children } => {
                 for child in children {
-                    self.lower_node(child, cur_xform, &style, id_index, use_stack, cmds)?;
+                    self.lower_node(child, cur_xform, style, id_index, use_stack, cmds)?;
                 }
                 Ok(())
             }
@@ -1756,10 +2178,13 @@ impl Svg2Document {
                 if use_stack.len() >= MAX_USE_DEPTH {
                     return Err(SvgLowerError::MaxUseDepthExceeded { depth: use_stack.len() + 1, max: MAX_USE_DEPTH });
                 }
-                let target = *id_index.get(tid)
+                let index = id_index.get_or_insert_with(|| self.build_id_index());
+                let target = *index.get(tid)
                     .ok_or_else(|| SvgLowerError::UnresolvedReference(tid.to_string()))?;
+                let tx = if x.is_finite() { *x } else { 0.0 };
+                let ty = if y.is_finite() { *y } else { 0.0 };
                 use_stack.push(tid);
-                let inner = self.lower_node(target, cur_xform.concat(&Transform2D::translate(*x, *y)), &style, id_index, use_stack, cmds);
+                let inner = self.lower_node(target, cur_xform.concat(&Transform2D::translate(tx, ty)), style, id_index, use_stack, cmds);
                 use_stack.pop();
                 inner
             }
@@ -1773,14 +2198,32 @@ impl Svg2Document {
             _ => {
                 let path = shape_to_path(&node.kind)?;
                 if !path.is_empty() {
-                    if let Some(fill) = &style.fill {
-                        cmds.push(Canvas2dCmd::FillPath {
-                            path: path.clone(), style: fill.clone(), fill_rule: style.fill_rule,
-                            transform: cur_xform, global_alpha: style.opacity, composite_op: style.composite_op,
-                        });
-                    }
-                    if let Some(stroke_paint) = &style.stroke {
-                        if style.stroke_width > 0.0 {
+                    let has_stroke = style.stroke.is_some() && style.stroke_width > 0.0;
+                    if let Some(fill) = style.fill {
+                        if has_stroke {
+                            cmds.push(Canvas2dCmd::FillPath {
+                                path: path.clone(), style: fill.clone(), fill_rule: style.fill_rule,
+                                transform: cur_xform, global_alpha: style.opacity, composite_op: style.composite_op,
+                            });
+                            if let Some(stroke_paint) = style.stroke {
+                                cmds.push(Canvas2dCmd::StrokePath {
+                                    path, style: stroke_paint.clone(),
+                                    stroke: StrokeStyle {
+                                        line_width: style.stroke_width, line_cap: style.stroke_linecap,
+                                        line_join: style.stroke_linejoin, ..StrokeStyle::default()
+                                    },
+                                    transform: cur_xform, global_alpha: style.opacity, composite_op: style.composite_op,
+                                });
+                            }
+                        } else {
+                            // Move `path` directly without cloning for the common fill-only case.
+                            cmds.push(Canvas2dCmd::FillPath {
+                                path, style: fill.clone(), fill_rule: style.fill_rule,
+                                transform: cur_xform, global_alpha: style.opacity, composite_op: style.composite_op,
+                            });
+                        }
+                    } else if has_stroke {
+                        if let Some(stroke_paint) = style.stroke {
                             cmds.push(Canvas2dCmd::StrokePath {
                                 path, style: stroke_paint.clone(),
                                 stroke: StrokeStyle {
@@ -1832,15 +2275,17 @@ fn shape_to_path(kind: &Svg2NodeKind) -> Result<Path2D, CanvasError> {
         }
         Svg2NodeKind::Circle { cx, cy, r } => { p.arc(*cx, *cy, *r, 0.0, TAU as f32, false)?; p.close_path(); }
         Svg2NodeKind::Ellipse { cx, cy, rx, ry } => { p.ellipse(*cx, *cy, *rx, *ry, 0.0, 0.0, TAU as f32, false)?; p.close_path(); }
-        Svg2NodeKind::Line { x1, y1, x2, y2 } => { p.move_to(*x1, *y1); p.line_to(*x2, *y2); }
+        Svg2NodeKind::Line { x1, y1, x2, y2 } => { p.ops.reserve(2); p.move_to(*x1, *y1); p.line_to(*x2, *y2); }
         Svg2NodeKind::Polyline { points } => {
             if let Some(&(x0, y0)) = points.first() {
+                p.ops.reserve(points.len());
                 p.move_to(x0, y0);
                 for &(x, y) in &points[1..] { p.line_to(x, y); }
             }
         }
         Svg2NodeKind::Polygon { points } => {
             if let Some(&(x0, y0)) = points.first() {
+                p.ops.reserve(points.len() + 1);
                 p.move_to(x0, y0);
                 for &(x, y) in &points[1..] { p.line_to(x, y); }
                 p.close_path();

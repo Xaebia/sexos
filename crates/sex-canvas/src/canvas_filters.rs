@@ -371,7 +371,7 @@ impl ColorMatrix {
 
     /// Applies this matrix in-place to an entire premultiplied pixel buffer.
     pub fn apply_buffer(&self, buf: &mut [u32]) {
-        if self.is_identity() {
+        if buf.is_empty() || self.is_identity() {
             return;
         }
         // Fall back to scalar `apply_pixel` if any caller constructed a non-finite matrix.
@@ -408,31 +408,238 @@ impl ColorMatrix {
         let alpha_scale = self.alpha_scale;
         let oa_shift = oa_opaque.min(255) << 24;
 
+        let is_diagonal =
+            m1 == 0.0 && m2 == 0.0 && m3 == 0.0 && m5 == 0.0 && m6 == 0.0 && m7 == 0.0;
+        let is_uniform_rows = !is_diagonal
+            && m0 == m3
+            && m0 == m6
+            && m1 == m4
+            && m1 == m7
+            && m2 == m5
+            && m2 == m8
+            && b0 == b1
+            && b0 == b2;
+
+        // Fast path 1: Diagonal ColorMatrix (Brightness, Contrast, Invert, Opacity, and
+        // any composition of them) -> 3 pre-shifted 256-entry LUTs for opaque blocks (0 float ops/px).
+        if is_diagonal {
+            let mut lut_r = [0u32; 256];
+            let mut lut_g = [0u32; 256];
+            let mut lut_b = [0u32; 256];
+            for v in 0..256usize {
+                let f = v as f32 * INV_255;
+                let nr = clamp01(m0 * f + b0);
+                let ng = clamp01(m4 * f + b1);
+                let nb = clamp01(m8 * f + b2);
+                let or = ((nr * na_opaque * 255.0 + 0.5) as u32).min(oa_opaque);
+                let og = ((ng * na_opaque * 255.0 + 0.5) as u32).min(oa_opaque);
+                let ob = ((nb * na_opaque * 255.0 + 0.5) as u32).min(oa_opaque);
+                lut_r[v] = or << 16;
+                lut_g[v] = og << 8;
+                lut_b[v] = ob;
+            }
+
+            let mut chunks = buf.chunks_exact_mut(64);
+            for block in &mut chunks {
+                let mut and_all = u32::MAX;
+                let mut or_all = 0u32;
+                for &p in block.iter() {
+                    and_all &= p;
+                    or_all |= p;
+                }
+                if or_all == 0 {
+                    continue;
+                }
+                if (or_all >> 24) == 0 {
+                    block.fill(0);
+                    continue;
+                }
+                if and_all >= 0xFF00_0000 {
+                    // Unroll 4x to hide L1 LUT load latency.
+                    let mut p4 = block.chunks_exact_mut(4);
+                    for g in &mut p4 {
+                        let p0 = g[0];
+                        let p1 = g[1];
+                        let p2 = g[2];
+                        let p3 = g[3];
+                        g[0] = oa_shift
+                            | lut_r[((p0 >> 16) & 0xFF) as usize]
+                            | lut_g[((p0 >> 8) & 0xFF) as usize]
+                            | lut_b[(p0 & 0xFF) as usize];
+                        g[1] = oa_shift
+                            | lut_r[((p1 >> 16) & 0xFF) as usize]
+                            | lut_g[((p1 >> 8) & 0xFF) as usize]
+                            | lut_b[(p1 & 0xFF) as usize];
+                        g[2] = oa_shift
+                            | lut_r[((p2 >> 16) & 0xFF) as usize]
+                            | lut_g[((p2 >> 8) & 0xFF) as usize]
+                            | lut_b[(p2 & 0xFF) as usize];
+                        g[3] = oa_shift
+                            | lut_r[((p3 >> 16) & 0xFF) as usize]
+                            | lut_g[((p3 >> 8) & 0xFF) as usize]
+                            | lut_b[(p3 & 0xFF) as usize];
+                    }
+                } else if alpha_scale == 1.0 {
+                    // Branchless NEON-vectorizable semi-transparent diagonal block
+                    // (alpha_scale == 1.0 skips na/oa scaling, 0-ULP bit-exact).
+                    for px in block.iter_mut() {
+                        let p = *px;
+                        let a_u8 = p >> 24;
+                        let a = a_u8 as f32 * INV_255;
+                        let safe_a = if a_u8 == 0 { 1.0 } else { a };
+                        let inv_a = 1.0 / safe_a;
+                        let r = clamp01(((p >> 16) & 0xFF) as f32 * INV_255 * inv_a);
+                        let g = clamp01(((p >> 8) & 0xFF) as f32 * INV_255 * inv_a);
+                        let b = clamp01((p & 0xFF) as f32 * INV_255 * inv_a);
+                        let nr = clamp01(m0 * r + b0);
+                        let ng = clamp01(m4 * g + b1);
+                        let nb = clamp01(m8 * b + b2);
+                        let or = ((nr * a * 255.0 + 0.5) as u32).min(a_u8);
+                        let og = ((ng * a * 255.0 + 0.5) as u32).min(a_u8);
+                        let ob = ((nb * a * 255.0 + 0.5) as u32).min(a_u8);
+                        *px = (a_u8 << 24) | (or << 16) | (og << 8) | ob;
+                    }
+                } else {
+                    // Branchless NEON-vectorizable semi-transparent diagonal block.
+                    for px in block.iter_mut() {
+                        let p = *px;
+                        let a_u8 = p >> 24;
+                        let a = a_u8 as f32 * INV_255;
+                        let safe_a = if a_u8 == 0 { 1.0 } else { a };
+                        let inv_a = 1.0 / safe_a;
+                        let r = clamp01(((p >> 16) & 0xFF) as f32 * INV_255 * inv_a);
+                        let g = clamp01(((p >> 8) & 0xFF) as f32 * INV_255 * inv_a);
+                        let b = clamp01((p & 0xFF) as f32 * INV_255 * inv_a);
+                        let nr = clamp01(m0 * r + b0);
+                        let ng = clamp01(m4 * g + b1);
+                        let nb = clamp01(m8 * b + b2);
+                        let na = clamp01(a * alpha_scale);
+                        let oa = (na * 255.0 + 0.5) as u32;
+                        let or = ((nr * na * 255.0 + 0.5) as u32).min(oa);
+                        let og = ((ng * na * 255.0 + 0.5) as u32).min(oa);
+                        let ob = ((nb * na * 255.0 + 0.5) as u32).min(oa);
+                        *px = (oa.min(255) << 24) | (or << 16) | (og << 8) | ob;
+                    }
+                }
+            }
+            for px in chunks.into_remainder() {
+                let p = *px;
+                if p >= 0xFF00_0000 {
+                    *px = oa_shift
+                        | lut_r[((p >> 16) & 0xFF) as usize]
+                        | lut_g[((p >> 8) & 0xFF) as usize]
+                        | lut_b[(p & 0xFF) as usize];
+                } else {
+                    *px = self.apply_pixel(p);
+                }
+            }
+            return;
+        }
+
+        // General / uniform-row 3x3 ColorMatrix path.
+        let opaque_unit_alpha = na_opaque == 1.0;
+        let unit_alpha_scale = alpha_scale == 1.0;
+
         let mut chunks = buf.chunks_exact_mut(64);
         for block in &mut chunks {
             let mut and_all = u32::MAX;
+            let mut or_all = 0u32;
             for &p in block.iter() {
                 and_all &= p;
+                or_all |= p;
+            }
+            if or_all == 0 {
+                continue;
+            }
+            if (or_all >> 24) == 0 {
+                block.fill(0);
+                continue;
             }
 
             if and_all >= 0xFF00_0000 {
-                // 64-pixel unconditional opaque SIMD block (auto-vectorizes to NEON float32x4).
+                if is_uniform_rows {
+                    // Grayscale-style uniform 3-row matrix: 1 dot product instead of 3.
+                    for px in block.iter_mut() {
+                        let p = *px;
+                        let r = ((p >> 16) & 0xFF) as f32 * INV_255;
+                        let g = ((p >> 8) & 0xFF) as f32 * INV_255;
+                        let b = (p & 0xFF) as f32 * INV_255;
+                        let nv = clamp01(m0 * r + m1 * g + m2 * b + b0);
+                        let ov = if opaque_unit_alpha {
+                            (nv * 255.0 + 0.5) as u32
+                        } else {
+                            (nv * na_opaque * 255.0 + 0.5) as u32
+                        };
+                        *px = oa_shift | (ov * 0x0001_0101);
+                    }
+                } else if opaque_unit_alpha {
+                    // 64-pixel unconditional opaque SIMD block with alpha_scale >= 1.0
+                    // (saves 3 multiplies per pixel while remaining 0-ULP bit-exact).
+                    for px in block.iter_mut() {
+                        let p = *px;
+                        let r = ((p >> 16) & 0xFF) as f32 * INV_255;
+                        let g = ((p >> 8) & 0xFF) as f32 * INV_255;
+                        let b = (p & 0xFF) as f32 * INV_255;
+                        let nr = clamp01(m0 * r + m1 * g + m2 * b + b0);
+                        let ng = clamp01(m3 * r + m4 * g + m5 * b + b1);
+                        let nb = clamp01(m6 * r + m7 * g + m8 * b + b2);
+                        let or = (nr * 255.0 + 0.5) as u32;
+                        let og = (ng * 255.0 + 0.5) as u32;
+                        let ob = (nb * 255.0 + 0.5) as u32;
+                        *px = oa_shift | (or << 16) | (og << 8) | ob;
+                    }
+                } else {
+                    for px in block.iter_mut() {
+                        let p = *px;
+                        let r = ((p >> 16) & 0xFF) as f32 * INV_255;
+                        let g = ((p >> 8) & 0xFF) as f32 * INV_255;
+                        let b = (p & 0xFF) as f32 * INV_255;
+                        let nr = clamp01(m0 * r + m1 * g + m2 * b + b0);
+                        let ng = clamp01(m3 * r + m4 * g + m5 * b + b1);
+                        let nb = clamp01(m6 * r + m7 * g + m8 * b + b2);
+                        let or = (nr * na_opaque * 255.0 + 0.5) as u32;
+                        let og = (ng * na_opaque * 255.0 + 0.5) as u32;
+                        let ob = (nb * na_opaque * 255.0 + 0.5) as u32;
+                        *px = oa_shift | (or << 16) | (og << 8) | ob;
+                    }
+                }
+            } else if is_uniform_rows && unit_alpha_scale {
+                // Branchless NEON SIMD uniform-row (Grayscale) semi-transparent block.
                 for px in block.iter_mut() {
                     let p = *px;
-                    let r = ((p >> 16) & 0xFF) as f32 * INV_255;
-                    let g = ((p >> 8) & 0xFF) as f32 * INV_255;
-                    let b = (p & 0xFF) as f32 * INV_255;
+                    let a_u8 = p >> 24;
+                    let a = a_u8 as f32 * INV_255;
+                    let safe_a = if a_u8 == 0 { 1.0 } else { a };
+                    let inv_a = 1.0 / safe_a;
+                    let r = clamp01(((p >> 16) & 0xFF) as f32 * INV_255 * inv_a);
+                    let g = clamp01(((p >> 8) & 0xFF) as f32 * INV_255 * inv_a);
+                    let b = clamp01((p & 0xFF) as f32 * INV_255 * inv_a);
+                    let nv = clamp01(m0 * r + m1 * g + m2 * b + b0);
+                    let ov = ((nv * a * 255.0 + 0.5) as u32).min(a_u8);
+                    *px = (a_u8 << 24) | (ov * 0x0001_0101);
+                }
+            } else if unit_alpha_scale {
+                // Branchless NEON SIMD semi-transparent 3x3 block (alpha_scale == 1.0
+                // skips na/oa multiply+clamp+round while staying 0-ULP bit-exact).
+                for px in block.iter_mut() {
+                    let p = *px;
+                    let a_u8 = p >> 24;
+                    let a = a_u8 as f32 * INV_255;
+                    let safe_a = if a_u8 == 0 { 1.0 } else { a };
+                    let inv_a = 1.0 / safe_a;
+                    let r = clamp01(((p >> 16) & 0xFF) as f32 * INV_255 * inv_a);
+                    let g = clamp01(((p >> 8) & 0xFF) as f32 * INV_255 * inv_a);
+                    let b = clamp01((p & 0xFF) as f32 * INV_255 * inv_a);
                     let nr = clamp01(m0 * r + m1 * g + m2 * b + b0);
                     let ng = clamp01(m3 * r + m4 * g + m5 * b + b1);
                     let nb = clamp01(m6 * r + m7 * g + m8 * b + b2);
-                    let or = (nr * na_opaque * 255.0 + 0.5) as u32;
-                    let og = (ng * na_opaque * 255.0 + 0.5) as u32;
-                    let ob = (nb * na_opaque * 255.0 + 0.5) as u32;
-                    *px = oa_shift | (or << 16) | (og << 8) | ob;
+                    let or = ((nr * a * 255.0 + 0.5) as u32).min(a_u8);
+                    let og = ((ng * a * 255.0 + 0.5) as u32).min(a_u8);
+                    let ob = ((nb * a * 255.0 + 0.5) as u32).min(a_u8);
+                    *px = (a_u8 << 24) | (or << 16) | (og << 8) | ob;
                 }
             } else {
-                // 64-pixel branchless SIMD block for semi-transparent/mixed pixels
-                // (safe_a avoids 0-division without branches, enabling NEON fdiv.4s).
+                // Branchless NEON SIMD semi-transparent 3x3 block (general alpha_scale).
                 for px in block.iter_mut() {
                     let p = *px;
                     let a_u8 = p >> 24;
@@ -711,14 +918,19 @@ fn parse_css_color(token: &str) -> Option<Color> {
         let func = s[..open].trim();
         let inner = &s[open + 1..s.len() - 1];
         if eq_ignore_ascii_case(func, "rgb") || eq_ignore_ascii_case(func, "rgba") {
-            let mut parts: Vec<&str> = Vec::new();
+            let mut parts = [""; 4];
+            let mut part_len = 0usize;
             for chunk in inner.split(|c: char| c == ',' || c == '/' || c.is_ascii_whitespace()) {
                 let t = chunk.trim();
                 if !t.is_empty() {
-                    parts.push(t);
+                    if part_len >= 4 {
+                        return None;
+                    }
+                    parts[part_len] = t;
+                    part_len += 1;
                 }
             }
-            if parts.len() != 3 && parts.len() != 4 {
+            if part_len != 3 && part_len != 4 {
                 return None;
             }
             let parse_chan = |tok: &str| -> Option<u8> {
@@ -735,7 +947,7 @@ fn parse_css_color(token: &str) -> Option<Color> {
             let r = parse_chan(parts[0])?;
             let g = parse_chan(parts[1])?;
             let b = parse_chan(parts[2])?;
-            let a = if parts.len() == 4 {
+            let a = if part_len == 4 {
                 let (v, rest) = parse_f32_prefix(parts[3])?;
                 let norm = if rest == "%" {
                     v * 0.01
@@ -784,10 +996,12 @@ fn parse_css_color(token: &str) -> Option<Color> {
     }
 }
 
-/// Splits a `drop-shadow(...)` argument list into top-level whitespace-delimited
-/// tokens while keeping parenthesized color functions (`rgba(...)`) intact.
-fn split_top_level_tokens(s: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
+/// Splits a `drop-shadow(...)` argument list into at most 4 top-level
+/// whitespace-delimited tokens on the stack while keeping parenthesized color
+/// functions (`rgba(...)`) intact. Returns `None` if more than 4 tokens exist.
+fn split_drop_shadow_tokens(s: &str) -> Option<([&str; 4], usize)> {
+    let mut tokens = [""; 4];
+    let mut count = 0usize;
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -808,23 +1022,34 @@ fn split_top_level_tokens(s: &str) -> Vec<&str> {
             }
             i += 1;
         }
-        tokens.push(&s[start..i]);
+        if count >= 4 {
+            return None;
+        }
+        tokens[count] = &s[start..i];
+        count += 1;
     }
-    tokens
+    Some((tokens, count))
 }
 
 fn parse_drop_shadow(body: &str, offset: usize) -> Result<CanvasFilter, FilterParseError> {
-    let tokens = split_top_level_tokens(body);
-    if tokens.len() < 2 || tokens.len() > 4 {
+    let Some((tokens, tok_len)) = split_drop_shadow_tokens(body) else {
+        return Err(FilterParseError::InvalidArgument { offset });
+    };
+    if tok_len < 2 {
         return Err(FilterParseError::InvalidArgument { offset });
     }
 
-    let mut lengths: Vec<f32> = Vec::new();
+    let mut lengths = [0.0f32; 3];
+    let mut len_count = 0usize;
     let mut color: Option<Color> = None;
 
-    for tok in tokens {
+    for &tok in &tokens[..tok_len] {
         if let Ok(len) = parse_length_px(tok, offset) {
-            lengths.push(len);
+            if len_count >= 3 {
+                return Err(FilterParseError::InvalidArgument { offset });
+            }
+            lengths[len_count] = len;
+            len_count += 1;
         } else if color.is_none() {
             if let Some(c) = parse_css_color(tok) {
                 color = Some(c);
@@ -836,10 +1061,10 @@ fn parse_drop_shadow(body: &str, offset: usize) -> Result<CanvasFilter, FilterPa
         }
     }
 
-    if lengths.len() < 2 || lengths.len() > 3 {
+    if len_count < 2 {
         return Err(FilterParseError::InvalidArgument { offset });
     }
-    let blur_radius = if lengths.len() == 3 { lengths[2] } else { 0.0 };
+    let blur_radius = if len_count == 3 { lengths[2] } else { 0.0 };
     if blur_radius < 0.0 {
         return Err(FilterParseError::NegativeValue { offset });
     }
@@ -930,18 +1155,22 @@ const GAUSS_SHIFT: u32 = 20;
 const GAUSS_SCALE: u32 = 1 << GAUSS_SHIFT;
 const GAUSS_HALF: u32 = 1 << (GAUSS_SHIFT - 1);
 
+/// Maximum radius for `sigma <= EXACT_GAUSSIAN_MAX_SIGMA` (`ceil(3.0 * 16.0) == 48`).
+const MAX_EXACT_RADIUS: usize = 48;
+
 /// Row-strip width for L1-resident horizontal & vertical Gaussian passes.
-/// `64` u32 accumulators (256 B) fit in 16 NEON registers while keeping outer tap overhead low.
+/// `64` u32 accumulators (256 B = 16 NEON registers) minimize outer tap loop
+/// overhead while remaining fully register-resident on 32-register SIMD ISAs.
 const GAUSS_STRIP: usize = 64;
 
-/// Builds a symmetric half-kernel `[w_center, w_1, ..., w_radius]` in Q20
-/// fixed-point whose full symmetric sum `w_center + 2 * sum(w_1..=w_radius)`
-/// equals `GAUSS_SCALE` exactly (preserving solid colours bit-for-bit).
+/// Builds a stack-allocated symmetric half-kernel `[w_center, w_1, ..., w_radius]`
+/// in Q20 fixed-point whose full symmetric sum `w_center + 2 * sum(w_1..=w_radius)`
+/// equals `GAUSS_SCALE` exactly (preserving solid colours bit-for-bit, zero heap allocs).
 #[inline]
-fn build_gaussian_half_kernel_q20(sigma: f32) -> Vec<u32> {
-    let radius = ceilf(3.0 * sigma).max(1.0) as usize;
+fn build_gaussian_half_kernel_q20(sigma: f32) -> ([u32; MAX_EXACT_RADIUS + 1], usize) {
+    let radius = (ceilf(3.0 * sigma).max(1.0) as usize).min(MAX_EXACT_RADIUS);
     let inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
-    let mut half_f = vec![0.0f32; radius + 1];
+    let mut half_f = [0.0f32; MAX_EXACT_RADIUS + 1];
     half_f[0] = 1.0;
     let mut sum = 1.0f32;
     for d in 1..=radius {
@@ -951,7 +1180,7 @@ fn build_gaussian_half_kernel_q20(sigma: f32) -> Vec<u32> {
         sum += 2.0 * w;
     }
     let inv_sum = (GAUSS_SCALE as f32) / sum;
-    let mut half_q = vec![0u32; radius + 1];
+    let mut half_q = [0u32; MAX_EXACT_RADIUS + 1];
     let mut side_sum = 0u32;
     for d in 1..=radius {
         let wq = (half_f[d] * inv_sum + 0.5) as u32;
@@ -959,7 +1188,7 @@ fn build_gaussian_half_kernel_q20(sigma: f32) -> Vec<u32> {
         side_sum += wq;
     }
     half_q[0] = GAUSS_SCALE.saturating_sub(2 * side_sum);
-    half_q
+    (half_q, radius)
 }
 
 #[derive(Clone, Copy)]
@@ -969,63 +1198,194 @@ enum EdgeMode {
 }
 
 /// Convolves a pre-padded single-channel row (`pad.len() >= width + 2 * radius`)
-/// with symmetric Q20 half-kernel `hk` (`hk.len() == radius + 1`) into `out[..width]`.
+/// with symmetric Q20 half-kernel `hk` into `out[..width]` (2x tap-unrolled).
 #[inline]
 fn convolve_padded_row_q20(pad: &[u8], out: &mut [u8], hk: &[u32], radius: usize) {
     let width = out.len();
+    let pad = &pad[..width + 2 * radius];
     let w0 = hk[0];
     let mut x0 = 0usize;
 
     while x0 + GAUSS_STRIP <= width {
-        let mut acc = [0u32; GAUSS_STRIP];
-        let center = &pad[x0 + radius..x0 + radius + GAUSS_STRIP];
+        let mut acc = [GAUSS_HALF; GAUSS_STRIP];
+        let base = x0 + radius;
+        let center = &pad[base..base + GAUSS_STRIP];
         for i in 0..GAUSS_STRIP {
-            acc[i] = center[i] as u32 * w0;
+            acc[i] += center[i] as u32 * w0;
         }
-        for d in 1..=radius {
+        let mut d = 1usize;
+        while d + 1 <= radius {
+            let w1 = hk[d];
+            let w2 = hk[d + 1];
+            let l1 = &pad[base - d..base - d + GAUSS_STRIP];
+            let r1 = &pad[base + d..base + d + GAUSS_STRIP];
+            let l2 = &pad[base - (d + 1)..base - (d + 1) + GAUSS_STRIP];
+            let r2 = &pad[base + (d + 1)..base + (d + 1) + GAUSS_STRIP];
+            for i in 0..GAUSS_STRIP {
+                acc[i] += (l1[i] as u32 + r1[i] as u32) * w1
+                    + (l2[i] as u32 + r2[i] as u32) * w2;
+            }
+            d += 2;
+        }
+        if d <= radius {
             let w = hk[d];
-            let left = &pad[x0 + radius - d..x0 + radius - d + GAUSS_STRIP];
-            let right = &pad[x0 + radius + d..x0 + radius + d + GAUSS_STRIP];
+            let left = &pad[base - d..base - d + GAUSS_STRIP];
+            let right = &pad[base + d..base + d + GAUSS_STRIP];
             for i in 0..GAUSS_STRIP {
                 acc[i] += (left[i] as u32 + right[i] as u32) * w;
             }
         }
         let dst = &mut out[x0..x0 + GAUSS_STRIP];
         for i in 0..GAUSS_STRIP {
-            dst[i] = ((acc[i] + GAUSS_HALF) >> GAUSS_SHIFT).min(255) as u8;
+            dst[i] = (acc[i] >> GAUSS_SHIFT).min(255) as u8;
         }
         x0 += GAUSS_STRIP;
     }
 
     let rem = width - x0;
     if rem > 0 {
-        let mut acc = [0u32; GAUSS_STRIP];
-        let center = &pad[x0 + radius..x0 + radius + rem];
+        let mut acc = [GAUSS_HALF; GAUSS_STRIP];
+        let base = x0 + radius;
+        let center = &pad[base..base + rem];
         for i in 0..rem {
-            acc[i] = center[i] as u32 * w0;
+            acc[i] += center[i] as u32 * w0;
         }
         for d in 1..=radius {
             let w = hk[d];
-            let left = &pad[x0 + radius - d..x0 + radius - d + rem];
-            let right = &pad[x0 + radius + d..x0 + radius + d + rem];
+            let left = &pad[base - d..base - d + rem];
+            let right = &pad[base + d..base + d + rem];
             for i in 0..rem {
                 acc[i] += (left[i] as u32 + right[i] as u32) * w;
             }
         }
         let dst = &mut out[x0..x0 + rem];
         for i in 0..rem {
-            dst[i] = ((acc[i] + GAUSS_HALF) >> GAUSS_SHIFT).min(255) as u8;
+            dst[i] = (acc[i] >> GAUSS_SHIFT).min(255) as u8;
         }
     }
 }
 
-/// Accumulates one vertical strip (`len <= GAUSS_STRIP`) of a planar `u8` image
-/// at output row `y` and horizontal offset `x0` using symmetric Q20 half-kernel `hk`.
+/// Convolves an interleaved 4-byte-per-pixel RGBA padded row (`pad.len() >= (width + 2*radius)*4`)
+/// with symmetric Q20 half-kernel `hk` into `out[..width*4]` in a single unified pass
+/// (zero channel unpack/scatter overhead, 2x tap-unrolled 64-byte SIMD strips).
+#[inline]
+fn convolve_padded_row_rgba_q20(pad: &[u8], out: &mut [u8], hk: &[u32], radius: usize) {
+    let row_bytes = out.len();
+    let r4 = radius * 4;
+    let pad = &pad[..row_bytes + 2 * r4];
+    let w0 = hk[0];
+    let mut b0 = 0usize;
+
+    while b0 + GAUSS_STRIP <= row_bytes {
+        let mut acc = [GAUSS_HALF; GAUSS_STRIP];
+        let base = b0 + r4;
+        let center = &pad[base..base + GAUSS_STRIP];
+        for i in 0..GAUSS_STRIP {
+            acc[i] += center[i] as u32 * w0;
+        }
+        let mut d = 1usize;
+        while d + 1 <= radius {
+            let w1 = hk[d];
+            let w2 = hk[d + 1];
+            let o1 = d * 4;
+            let o2 = o1 + 4;
+            let l1 = &pad[base - o1..base - o1 + GAUSS_STRIP];
+            let r1 = &pad[base + o1..base + o1 + GAUSS_STRIP];
+            let l2 = &pad[base - o2..base - o2 + GAUSS_STRIP];
+            let r2 = &pad[base + o2..base + o2 + GAUSS_STRIP];
+            for i in 0..GAUSS_STRIP {
+                acc[i] += (l1[i] as u32 + r1[i] as u32) * w1
+                    + (l2[i] as u32 + r2[i] as u32) * w2;
+            }
+            d += 2;
+        }
+        if d <= radius {
+            let w = hk[d];
+            let o = d * 4;
+            let left = &pad[base - o..base - o + GAUSS_STRIP];
+            let right = &pad[base + o..base + o + GAUSS_STRIP];
+            for i in 0..GAUSS_STRIP {
+                acc[i] += (left[i] as u32 + right[i] as u32) * w;
+            }
+        }
+        let dst = &mut out[b0..b0 + GAUSS_STRIP];
+        for i in 0..GAUSS_STRIP {
+            dst[i] = (acc[i] >> GAUSS_SHIFT).min(255) as u8;
+        }
+        b0 += GAUSS_STRIP;
+    }
+
+    let rem = row_bytes - b0;
+    if rem > 0 {
+        let mut acc = [GAUSS_HALF; GAUSS_STRIP];
+        let base = b0 + r4;
+        let center = &pad[base..base + rem];
+        for i in 0..rem {
+            acc[i] += center[i] as u32 * w0;
+        }
+        for d in 1..=radius {
+            let w = hk[d];
+            let o = d * 4;
+            let left = &pad[base - o..base - o + rem];
+            let right = &pad[base + o..base + o + rem];
+            for i in 0..rem {
+                acc[i] += (left[i] as u32 + right[i] as u32) * w;
+            }
+        }
+        let dst = &mut out[b0..b0 + rem];
+        for i in 0..rem {
+            dst[i] = (acc[i] >> GAUSS_SHIFT).min(255) as u8;
+        }
+    }
+}
+
+/// Branch-free interior vertical convolution for a full `GAUSS_STRIP` byte strip
+/// (`y >= radius && y + radius < height`), works identically for planar or interleaved rows.
+#[inline]
+fn convolve_vert_interior_full_q20(
+    plane: &[u8],
+    row_stride: usize,
+    y: usize,
+    x0: usize,
+    hk: &[u32],
+    radius: usize,
+    acc: &mut [u32; GAUSS_STRIP],
+) {
+    let w0 = hk[0];
+    let center = &plane[y * row_stride + x0..y * row_stride + x0 + GAUSS_STRIP];
+    for i in 0..GAUSS_STRIP {
+        acc[i] = GAUSS_HALF + center[i] as u32 * w0;
+    }
+    let mut d = 1usize;
+    while d + 1 <= radius {
+        let w1 = hk[d];
+        let w2 = hk[d + 1];
+        let u1 = &plane[(y - d) * row_stride + x0..(y - d) * row_stride + x0 + GAUSS_STRIP];
+        let d1 = &plane[(y + d) * row_stride + x0..(y + d) * row_stride + x0 + GAUSS_STRIP];
+        let u2 = &plane[(y - d - 1) * row_stride + x0..(y - d - 1) * row_stride + x0 + GAUSS_STRIP];
+        let d2 = &plane[(y + d + 1) * row_stride + x0..(y + d + 1) * row_stride + x0 + GAUSS_STRIP];
+        for i in 0..GAUSS_STRIP {
+            acc[i] += (u1[i] as u32 + d1[i] as u32) * w1
+                + (u2[i] as u32 + d2[i] as u32) * w2;
+        }
+        d += 2;
+    }
+    if d <= radius {
+        let w = hk[d];
+        let up = &plane[(y - d) * row_stride + x0..(y - d) * row_stride + x0 + GAUSS_STRIP];
+        let dn = &plane[(y + d) * row_stride + x0..(y + d) * row_stride + x0 + GAUSS_STRIP];
+        for i in 0..GAUSS_STRIP {
+            acc[i] += (up[i] as u32 + dn[i] as u32) * w;
+        }
+    }
+}
+
+/// Border/tail vertical convolution for any strip length `len <= GAUSS_STRIP`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn convolve_vert_strip_q20(
+fn convolve_vert_any_q20(
     plane: &[u8],
-    width: usize,
+    row_stride: usize,
     height: usize,
     y: usize,
     x0: usize,
@@ -1036,130 +1396,79 @@ fn convolve_vert_strip_q20(
     acc: &mut [u32; GAUSS_STRIP],
 ) {
     let w0 = hk[0];
-    let center = &plane[y * width + x0..y * width + x0 + len];
-    let is_interior = y >= radius && y + radius < height;
-
-    if len == GAUSS_STRIP {
-        for i in 0..GAUSS_STRIP {
-            acc[i] = center[i] as u32 * w0;
-        }
-        if is_interior {
-            for d in 1..=radius {
-                let w = hk[d];
-                let up = &plane[(y - d) * width + x0..(y - d) * width + x0 + GAUSS_STRIP];
-                let dn = &plane[(y + d) * width + x0..(y + d) * width + x0 + GAUSS_STRIP];
-                for i in 0..GAUSS_STRIP {
-                    acc[i] += (up[i] as u32 + dn[i] as u32) * w;
-                }
-            }
-        } else {
-            let max_y = height - 1;
-            match edge {
-                EdgeMode::Clamp => {
-                    for d in 1..=radius {
-                        let w = hk[d];
-                        let uy = y.saturating_sub(d);
-                        let dy = (y + d).min(max_y);
-                        let up = &plane[uy * width + x0..uy * width + x0 + GAUSS_STRIP];
-                        let dn = &plane[dy * width + x0..dy * width + x0 + GAUSS_STRIP];
-                        for i in 0..GAUSS_STRIP {
-                            acc[i] += (up[i] as u32 + dn[i] as u32) * w;
-                        }
-                    }
-                }
-                EdgeMode::Zero => {
-                    for d in 1..=radius {
-                        let w = hk[d];
-                        let has_up = y >= d;
-                        let has_dn = y + d < height;
-                        match (has_up, has_dn) {
-                            (true, true) => {
-                                let up = &plane
-                                    [(y - d) * width + x0..(y - d) * width + x0 + GAUSS_STRIP];
-                                let dn = &plane
-                                    [(y + d) * width + x0..(y + d) * width + x0 + GAUSS_STRIP];
-                                for i in 0..GAUSS_STRIP {
-                                    acc[i] += (up[i] as u32 + dn[i] as u32) * w;
-                                }
-                            }
-                            (true, false) => {
-                                let up = &plane
-                                    [(y - d) * width + x0..(y - d) * width + x0 + GAUSS_STRIP];
-                                for i in 0..GAUSS_STRIP {
-                                    acc[i] += up[i] as u32 * w;
-                                }
-                            }
-                            (false, true) => {
-                                let dn = &plane
-                                    [(y + d) * width + x0..(y + d) * width + x0 + GAUSS_STRIP];
-                                for i in 0..GAUSS_STRIP {
-                                    acc[i] += dn[i] as u32 * w;
-                                }
-                            }
-                            (false, false) => {}
-                        }
-                    }
-                }
+    let center = &plane[y * row_stride + x0..y * row_stride + x0 + len];
+    for i in 0..len {
+        acc[i] = GAUSS_HALF + center[i] as u32 * w0;
+    }
+    if y >= radius && y + radius < height {
+        for d in 1..=radius {
+            let w = hk[d];
+            let up = &plane[(y - d) * row_stride + x0..(y - d) * row_stride + x0 + len];
+            let dn = &plane[(y + d) * row_stride + x0..(y + d) * row_stride + x0 + len];
+            for i in 0..len {
+                acc[i] += (up[i] as u32 + dn[i] as u32) * w;
             }
         }
     } else {
-        for i in 0..len {
-            acc[i] = center[i] as u32 * w0;
+        let max_y = height - 1;
+        match edge {
+            EdgeMode::Clamp => {
+                for d in 1..=radius {
+                    let w = hk[d];
+                    let uy = y.saturating_sub(d);
+                    let dy = (y + d).min(max_y);
+                    let up = &plane[uy * row_stride + x0..uy * row_stride + x0 + len];
+                    let dn = &plane[dy * row_stride + x0..dy * row_stride + x0 + len];
+                    for i in 0..len {
+                        acc[i] += (up[i] as u32 + dn[i] as u32) * w;
+                    }
+                }
+            }
+            EdgeMode::Zero => {
+                for d in 1..=radius {
+                    let w = hk[d];
+                    let has_up = y >= d;
+                    let has_dn = y + d < height;
+                    match (has_up, has_dn) {
+                        (true, true) => {
+                            let up = &plane[(y - d) * row_stride + x0..(y - d) * row_stride + x0 + len];
+                            let dn = &plane[(y + d) * row_stride + x0..(y + d) * row_stride + x0 + len];
+                            for i in 0..len {
+                                acc[i] += (up[i] as u32 + dn[i] as u32) * w;
+                            }
+                        }
+                        (true, false) => {
+                            let up = &plane[(y - d) * row_stride + x0..(y - d) * row_stride + x0 + len];
+                            for i in 0..len {
+                                acc[i] += up[i] as u32 * w;
+                            }
+                        }
+                        (false, true) => {
+                            let dn = &plane[(y + d) * row_stride + x0..(y + d) * row_stride + x0 + len];
+                            for i in 0..len {
+                                acc[i] += dn[i] as u32 * w;
+                            }
+                        }
+                        (false, false) => {}
+                    }
+                }
+            }
         }
-        if is_interior {
-            for d in 1..=radius {
-                let w = hk[d];
-                let up = &plane[(y - d) * width + x0..(y - d) * width + x0 + len];
-                let dn = &plane[(y + d) * width + x0..(y + d) * width + x0 + len];
-                for i in 0..len {
-                    acc[i] += (up[i] as u32 + dn[i] as u32) * w;
-                }
-            }
-        } else {
-            let max_y = height - 1;
-            match edge {
-                EdgeMode::Clamp => {
-                    for d in 1..=radius {
-                        let w = hk[d];
-                        let uy = y.saturating_sub(d);
-                        let dy = (y + d).min(max_y);
-                        let up = &plane[uy * width + x0..uy * width + x0 + len];
-                        let dn = &plane[dy * width + x0..dy * width + x0 + len];
-                        for i in 0..len {
-                            acc[i] += (up[i] as u32 + dn[i] as u32) * w;
-                        }
-                    }
-                }
-                EdgeMode::Zero => {
-                    for d in 1..=radius {
-                        let w = hk[d];
-                        let has_up = y >= d;
-                        let has_dn = y + d < height;
-                        match (has_up, has_dn) {
-                            (true, true) => {
-                                let up = &plane[(y - d) * width + x0..(y - d) * width + x0 + len];
-                                let dn = &plane[(y + d) * width + x0..(y + d) * width + x0 + len];
-                                for i in 0..len {
-                                    acc[i] += (up[i] as u32 + dn[i] as u32) * w;
-                                }
-                            }
-                            (true, false) => {
-                                let up = &plane[(y - d) * width + x0..(y - d) * width + x0 + len];
-                                for i in 0..len {
-                                    acc[i] += up[i] as u32 * w;
-                                }
-                            }
-                            (false, true) => {
-                                let dn = &plane[(y + d) * width + x0..(y + d) * width + x0 + len];
-                                for i in 0..len {
-                                    acc[i] += dn[i] as u32 * w;
-                                }
-                            }
-                            (false, false) => {}
-                        }
-                    }
-                }
-            }
+    }
+}
+
+#[inline]
+fn pad_row_edges(pad: &mut [u8], width: usize, radius: usize, edge: EdgeMode) {
+    match edge {
+        EdgeMode::Clamp => {
+            let first = pad[radius];
+            let last = pad[radius + width - 1];
+            pad[..radius].fill(first);
+            pad[radius + width..radius + width + radius].fill(last);
+        }
+        EdgeMode::Zero => {
+            pad[..radius].fill(0);
+            pad[radius + width..radius + width + radius].fill(0);
         }
     }
 }
@@ -1171,119 +1480,183 @@ fn gaussian_blur_exact(
     sigma: f32,
     edge: EdgeMode,
 ) {
-    let hk = build_gaussian_half_kernel_q20(sigma);
-    let radius = hk.len() - 1;
     let len = width * height;
+    let mut and_a = u32::MAX;
+    let mut or_a = 0u32;
+    let mut bad_premul = 0u32;
+    for &px in &buf[..len] {
+        and_a &= px;
+        or_a |= px;
+        let a = px >> 24;
+        let r = (px >> 16) & 0xFF;
+        let g = (px >> 8) & 0xFF;
+        let b = px & 0xFF;
+        bad_premul |= ((r > a) as u32) | ((g > a) as u32) | ((b > a) as u32);
+    }
+    if (or_a >> 24) == 0 {
+        if or_a != 0 {
+            buf[..len].fill(0);
+        }
+        return;
+    }
 
-    // 4 planar intermediate buffers (exact same total memory footprint as Vec<u32>).
-    let mut tmp_a = vec![0u8; len];
-    let mut tmp_r = vec![0u8; len];
-    let mut tmp_g = vec![0u8; len];
-    let mut tmp_b = vec![0u8; len];
+    let (hk, radius) = build_gaussian_half_kernel_q20(sigma);
+    let skip_alpha = (and_a >= 0xFF00_0000) && matches!(edge, EdgeMode::Clamp);
+    let top_end = radius.min(height);
+    let bot_start = height.saturating_sub(radius).max(top_end);
 
-    // Padded row scratch buffers for zero-branch horizontal convolution.
-    let pad_len = width + 2 * radius;
-    let mut pad_a = vec![0u8; pad_len];
-    let mut pad_r = vec![0u8; pad_len];
-    let mut pad_g = vec![0u8; pad_len];
-    let mut pad_b = vec![0u8; pad_len];
+    if skip_alpha {
+        // Opaque + Clamp fast path: 3 planes instead of 4 (25% less memory & compute),
+        // sequential-y writes to `buf`, 2x tap-unrolled 64-wide Q20 strips.
+        let pad_len = width + 2 * radius;
+        let mut scratch = vec![0u8; 3 * len + 3 * pad_len];
+        let (planes, pads) = scratch.split_at_mut(3 * len);
+        let (tmp_r, rest) = planes.split_at_mut(len);
+        let (tmp_g, tmp_b) = rest.split_at_mut(len);
+        let (pad_r, rest_p) = pads.split_at_mut(pad_len);
+        let (pad_g, pad_b) = rest_p.split_at_mut(pad_len);
 
-    // Horizontal pass: unpack row once, pad borders, symmetric Q20 convolve.
+        for y in 0..height {
+            let row = y * width;
+            let src_row = &buf[row..row + width];
+            for (x, &px) in src_row.iter().enumerate() {
+                pad_r[radius + x] = (px >> 16) as u8;
+                pad_g[radius + x] = (px >> 8) as u8;
+                pad_b[radius + x] = px as u8;
+            }
+            pad_row_edges(pad_r, width, radius, EdgeMode::Clamp);
+            pad_row_edges(pad_g, width, radius, EdgeMode::Clamp);
+            pad_row_edges(pad_b, width, radius, EdgeMode::Clamp);
+
+            convolve_padded_row_q20(pad_r, &mut tmp_r[row..row + width], &hk, radius);
+            convolve_padded_row_q20(pad_g, &mut tmp_g[row..row + width], &hk, radius);
+            convolve_padded_row_q20(pad_b, &mut tmp_b[row..row + width], &hk, radius);
+        }
+
+        let mut acc_r = [0u32; GAUSS_STRIP];
+        let mut acc_g = [0u32; GAUSS_STRIP];
+        let mut acc_b = [0u32; GAUSS_STRIP];
+
+        for y in 0..height {
+            let dst_row = &mut buf[y * width..(y + 1) * width];
+            let is_interior = y >= top_end && y < bot_start;
+            let mut x0 = 0usize;
+            while x0 + GAUSS_STRIP <= width {
+                if is_interior {
+                    convolve_vert_interior_full_q20(tmp_r, width, y, x0, &hk, radius, &mut acc_r);
+                    convolve_vert_interior_full_q20(tmp_g, width, y, x0, &hk, radius, &mut acc_g);
+                    convolve_vert_interior_full_q20(tmp_b, width, y, x0, &hk, radius, &mut acc_b);
+                } else {
+                    convolve_vert_any_q20(tmp_r, width, height, y, x0, GAUSS_STRIP, &hk, radius, EdgeMode::Clamp, &mut acc_r);
+                    convolve_vert_any_q20(tmp_g, width, height, y, x0, GAUSS_STRIP, &hk, radius, EdgeMode::Clamp, &mut acc_g);
+                    convolve_vert_any_q20(tmp_b, width, height, y, x0, GAUSS_STRIP, &hk, radius, EdgeMode::Clamp, &mut acc_b);
+                }
+                let out = &mut dst_row[x0..x0 + GAUSS_STRIP];
+                for i in 0..GAUSS_STRIP {
+                    let or = (acc_r[i] >> GAUSS_SHIFT).min(255);
+                    let og = (acc_g[i] >> GAUSS_SHIFT).min(255);
+                    let ob = (acc_b[i] >> GAUSS_SHIFT).min(255);
+                    out[i] = 0xFF00_0000 | (or << 16) | (og << 8) | ob;
+                }
+                x0 += GAUSS_STRIP;
+            }
+            let rem = width - x0;
+            if rem > 0 {
+                convolve_vert_any_q20(tmp_r, width, height, y, x0, rem, &hk, radius, EdgeMode::Clamp, &mut acc_r);
+                convolve_vert_any_q20(tmp_g, width, height, y, x0, rem, &hk, radius, EdgeMode::Clamp, &mut acc_g);
+                convolve_vert_any_q20(tmp_b, width, height, y, x0, rem, &hk, radius, EdgeMode::Clamp, &mut acc_b);
+                let out = &mut dst_row[x0..x0 + rem];
+                for i in 0..rem {
+                    let or = (acc_r[i] >> GAUSS_SHIFT).min(255);
+                    let og = (acc_g[i] >> GAUSS_SHIFT).min(255);
+                    let ob = (acc_b[i] >> GAUSS_SHIFT).min(255);
+                    out[i] = 0xFF00_0000 | (or << 16) | (og << 8) | ob;
+                }
+            }
+        }
+        return;
+    }
+
+    // 4-channel interleaved RGBA path: zero channel unpack/scatter, single scratch
+    // allocation, unified 4-channel 64-byte SIMD horizontal & sequential-y vertical passes.
+    let row_bytes = width * 4;
+    let r4 = radius * 4;
+    let pad_bytes = row_bytes + 2 * r4;
+    let mut scratch = vec![0u8; len * 4 + pad_bytes];
+    let (tmp_rgba, pad_rgba) = scratch.split_at_mut(len * 4);
+
     for y in 0..height {
-        let row = y * width;
-        let src_row = &buf[row..row + width];
-        for (x, &px) in src_row.iter().enumerate() {
-            pad_a[radius + x] = (px >> 24) as u8;
-            pad_r[radius + x] = (px >> 16) as u8;
-            pad_g[radius + x] = (px >> 8) as u8;
-            pad_b[radius + x] = px as u8;
+        let src_row = &buf[y * width..(y + 1) * width];
+        for (dst4, &px) in pad_rgba[r4..r4 + row_bytes]
+            .chunks_exact_mut(4)
+            .zip(src_row.iter())
+        {
+            dst4.copy_from_slice(&px.to_le_bytes());
         }
         match edge {
             EdgeMode::Clamp => {
-                let fa = pad_a[radius];
-                let fr = pad_r[radius];
-                let fg = pad_g[radius];
-                let fb = pad_b[radius];
-                pad_a[..radius].fill(fa);
-                pad_r[..radius].fill(fr);
-                pad_g[..radius].fill(fg);
-                pad_b[..radius].fill(fb);
-                let la = pad_a[radius + width - 1];
-                let lr = pad_r[radius + width - 1];
-                let lg = pad_g[radius + width - 1];
-                let lb = pad_b[radius + width - 1];
-                pad_a[radius + width..].fill(la);
-                pad_r[radius + width..].fill(lr);
-                pad_g[radius + width..].fill(lg);
-                pad_b[radius + width..].fill(lb);
+                let first4 = src_row[0].to_le_bytes();
+                let last4 = src_row[width - 1].to_le_bytes();
+                for c in pad_rgba[..r4].chunks_exact_mut(4) {
+                    c.copy_from_slice(&first4);
+                }
+                for c in pad_rgba[r4 + row_bytes..].chunks_exact_mut(4) {
+                    c.copy_from_slice(&last4);
+                }
             }
             EdgeMode::Zero => {
-                pad_a[..radius].fill(0);
-                pad_r[..radius].fill(0);
-                pad_g[..radius].fill(0);
-                pad_b[..radius].fill(0);
-                pad_a[radius + width..].fill(0);
-                pad_r[radius + width..].fill(0);
-                pad_g[radius + width..].fill(0);
-                pad_b[radius + width..].fill(0);
+                pad_rgba[..r4].fill(0);
+                pad_rgba[r4 + row_bytes..].fill(0);
             }
         }
+        let out_row = &mut tmp_rgba[y * row_bytes..(y + 1) * row_bytes];
+        convolve_padded_row_rgba_q20(pad_rgba, out_row, &hk, radius);
 
-        let oa_row = &mut tmp_a[row..row + width];
-        let or_row = &mut tmp_r[row..row + width];
-        let og_row = &mut tmp_g[row..row + width];
-        let ob_row = &mut tmp_b[row..row + width];
-        convolve_padded_row_q20(&pad_a, oa_row, &hk, radius);
-        convolve_padded_row_q20(&pad_r, or_row, &hk, radius);
-        convolve_padded_row_q20(&pad_g, og_row, &hk, radius);
-        convolve_padded_row_q20(&pad_b, ob_row, &hk, radius);
-
-        for x in 0..width {
-            let a = oa_row[x];
-            if or_row[x] > a {
-                or_row[x] = a;
-            }
-            if og_row[x] > a {
-                og_row[x] = a;
-            }
-            if ob_row[x] > a {
-                ob_row[x] = a;
+        if bad_premul != 0 {
+            for px4 in out_row.chunks_exact_mut(4) {
+                let a = px4[3];
+                if px4[0] > a { px4[0] = a; }
+                if px4[1] > a { px4[1] = a; }
+                if px4[2] > a { px4[2] = a; }
             }
         }
     }
 
-    // Row-major strip-tiled vertical pass (L1-resident, auto-vectorizable).
-    let mut acc_a = [0u32; GAUSS_STRIP];
-    let mut acc_r = [0u32; GAUSS_STRIP];
-    let mut acc_g = [0u32; GAUSS_STRIP];
-    let mut acc_b = [0u32; GAUSS_STRIP];
-
+    let mut acc = [0u32; GAUSS_STRIP];
     for y in 0..height {
         let dst_row = &mut buf[y * width..(y + 1) * width];
-        let mut x0 = 0usize;
-        while x0 < width {
-            let strip_len = (width - x0).min(GAUSS_STRIP);
-            convolve_vert_strip_q20(
-                &tmp_a, width, height, y, x0, strip_len, &hk, radius, edge, &mut acc_a,
-            );
-            convolve_vert_strip_q20(
-                &tmp_r, width, height, y, x0, strip_len, &hk, radius, edge, &mut acc_r,
-            );
-            convolve_vert_strip_q20(
-                &tmp_g, width, height, y, x0, strip_len, &hk, radius, edge, &mut acc_g,
-            );
-            convolve_vert_strip_q20(
-                &tmp_b, width, height, y, x0, strip_len, &hk, radius, edge, &mut acc_b,
-            );
-            let out = &mut dst_row[x0..x0 + strip_len];
-            for i in 0..strip_len {
-                let oa = ((acc_a[i] + GAUSS_HALF) >> GAUSS_SHIFT).min(255);
-                let or = ((acc_r[i] + GAUSS_HALF) >> GAUSS_SHIFT).min(oa);
-                let og = ((acc_g[i] + GAUSS_HALF) >> GAUSS_SHIFT).min(oa);
-                let ob = ((acc_b[i] + GAUSS_HALF) >> GAUSS_SHIFT).min(oa);
-                out[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
+        let is_interior = y >= top_end && y < bot_start;
+        let mut b0 = 0usize;
+        while b0 + GAUSS_STRIP <= row_bytes {
+            if is_interior {
+                convolve_vert_interior_full_q20(tmp_rgba, row_bytes, y, b0, &hk, radius, &mut acc);
+            } else {
+                convolve_vert_any_q20(tmp_rgba, row_bytes, height, y, b0, GAUSS_STRIP, &hk, radius, edge, &mut acc);
             }
-            x0 += strip_len;
+            let px0 = b0 / 4;
+            let out = &mut dst_row[px0..px0 + (GAUSS_STRIP / 4)];
+            for p in 0..(GAUSS_STRIP / 4) {
+                let oa = (acc[p * 4 + 3] >> GAUSS_SHIFT).min(255);
+                let or = (acc[p * 4 + 2] >> GAUSS_SHIFT).min(oa);
+                let og = (acc[p * 4 + 1] >> GAUSS_SHIFT).min(oa);
+                let ob = (acc[p * 4] >> GAUSS_SHIFT).min(oa);
+                out[p] = (oa << 24) | (or << 16) | (og << 8) | ob;
+            }
+            b0 += GAUSS_STRIP;
+        }
+        let rem_bytes = row_bytes - b0;
+        if rem_bytes > 0 {
+            convolve_vert_any_q20(tmp_rgba, row_bytes, height, y, b0, rem_bytes, &hk, radius, edge, &mut acc);
+            let px0 = b0 / 4;
+            let rem_px = rem_bytes / 4;
+            let out = &mut dst_row[px0..px0 + rem_px];
+            for p in 0..rem_px {
+                let oa = (acc[p * 4 + 3] >> GAUSS_SHIFT).min(255);
+                let or = (acc[p * 4 + 2] >> GAUSS_SHIFT).min(oa);
+                let og = (acc[p * 4 + 1] >> GAUSS_SHIFT).min(oa);
+                let ob = (acc[p * 4] >> GAUSS_SHIFT).min(oa);
+                out[p] = (oa << 24) | (or << 16) | (og << 8) | ob;
+            }
         }
     }
 }
@@ -1623,11 +1996,104 @@ fn gaussian_blur_box3(buf: &mut [u32], width: usize, height: usize, sigma: f32, 
     }
     let radius = (wl / 2).clamp(1, MAX_BLUR_RADIUS);
     let len = width * height;
-    let mut tmp = vec![0u32; len];
-    let mut col_acc = vec![[0u32; 4]; width];
-    box_blur_pass_inplace(buf, &mut tmp, &mut col_acc, width, height, radius, edge);
-    box_blur_pass_inplace(buf, &mut tmp, &mut col_acc, width, height, radius, edge);
-    box_blur_pass_inplace(buf, &mut tmp, &mut col_acc, width, height, radius, edge);
+
+    // Scan once for empty / opaque / valid-premul invariants.
+    let mut and_a = u32::MAX;
+    let mut or_a = 0u32;
+    let mut all_valid_premul = true;
+    for &px in &buf[..len] {
+        and_a &= px;
+        or_a |= px;
+        let a = px >> 24;
+        let r = (px >> 16) & 0xFF;
+        let g = (px >> 8) & 0xFF;
+        let b = px & 0xFF;
+        if r > a || g > a || b > a {
+            all_valid_premul = false;
+        }
+    }
+    if (or_a >> 24) == 0 {
+        if or_a != 0 {
+            buf[..len].fill(0);
+        }
+        return;
+    }
+
+    // Fallback for synthetic non-premultiplied inputs where RGB > A so per-pass
+    // cross-channel clamping stays 100% bit-exact.
+    if !all_valid_premul {
+        let mut tmp = vec![0u32; len];
+        let mut col_acc = vec![[0u32; 4]; width];
+        box_blur_pass_inplace(buf, &mut tmp, &mut col_acc, width, height, radius, edge);
+        box_blur_pass_inplace(buf, &mut tmp, &mut col_acc, width, height, radius, edge);
+        box_blur_pass_inplace(buf, &mut tmp, &mut col_acc, width, height, radius, edge);
+        return;
+    }
+
+    // Planar u8 3-pass box blur (0 LSB bit-exact with H1->V1->H2->V2->H3->V3,
+    // 4-row-parallel SIMD horizontal pass + flat NEON vertical pass).
+    let skip_alpha = (and_a >= 0xFF00_0000) && matches!(edge, EdgeMode::Clamp);
+    let mut col_acc = vec![0u32; width];
+
+    if skip_alpha {
+        // 3 planes + 1 shared ping-pong tmp plane (exact same memory as Vec<u32>!).
+        let mut scratch = vec![0u8; 4 * len];
+        let (pr, rest) = scratch.split_at_mut(len);
+        let (pg, rest) = rest.split_at_mut(len);
+        let (pb, tmp) = rest.split_at_mut(len);
+        for (i, &px) in buf[..len].iter().enumerate() {
+            pr[i] = (px >> 16) as u8;
+            pg[i] = (px >> 8) as u8;
+            pb[i] = px as u8;
+        }
+        for _ in 0..3 {
+            box_blur_alpha_pass_inplace(pr, tmp, &mut col_acc, width, height, radius, EdgeMode::Clamp);
+        }
+        for _ in 0..3 {
+            box_blur_alpha_pass_inplace(pg, tmp, &mut col_acc, width, height, radius, EdgeMode::Clamp);
+        }
+        for _ in 0..3 {
+            box_blur_alpha_pass_inplace(pb, tmp, &mut col_acc, width, height, radius, EdgeMode::Clamp);
+        }
+        for i in 0..len {
+            buf[i] = 0xFF00_0000
+                | ((pr[i] as u32) << 16)
+                | ((pg[i] as u32) << 8)
+                | (pb[i] as u32);
+        }
+    } else {
+        // 4 planes + 1 shared ping-pong tmp plane.
+        let mut scratch = vec![0u8; 5 * len];
+        let (pa, rest) = scratch.split_at_mut(len);
+        let (pr, rest) = rest.split_at_mut(len);
+        let (pg, rest) = rest.split_at_mut(len);
+        let (pb, tmp) = rest.split_at_mut(len);
+        for (i, &px) in buf[..len].iter().enumerate() {
+            pa[i] = (px >> 24) as u8;
+            pr[i] = (px >> 16) as u8;
+            pg[i] = (px >> 8) as u8;
+            pb[i] = px as u8;
+        }
+        for _ in 0..3 {
+            box_blur_alpha_pass_inplace(pa, tmp, &mut col_acc, width, height, radius, edge);
+        }
+        for _ in 0..3 {
+            box_blur_alpha_pass_inplace(pr, tmp, &mut col_acc, width, height, radius, edge);
+        }
+        for _ in 0..3 {
+            box_blur_alpha_pass_inplace(pg, tmp, &mut col_acc, width, height, radius, edge);
+        }
+        for _ in 0..3 {
+            box_blur_alpha_pass_inplace(pb, tmp, &mut col_acc, width, height, radius, edge);
+        }
+        for i in 0..len {
+            let oa = pa[i] as u32;
+            let or = (pr[i] as u32).min(oa);
+            let og = (pg[i] as u32).min(oa);
+            let ob = (pb[i] as u32).min(oa);
+            buf[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
+        }
+    }
 }
 
 /// Single-channel alpha exact Gaussian blur (4× less work & memory for drop-shadow).
@@ -1638,48 +2104,55 @@ fn gaussian_blur_alpha_exact(
     sigma: f32,
     edge: EdgeMode,
 ) {
-    let hk = build_gaussian_half_kernel_q20(sigma);
-    let radius = hk.len() - 1;
-    let mut tmp = vec![0u8; width * height];
-    let mut pad = vec![0u8; width + 2 * radius];
+    let (hk, radius) = build_gaussian_half_kernel_q20(sigma);
+    let len = width * height;
+    let pad_len = width + 2 * radius;
+    let mut scratch = vec![0u8; len + pad_len];
+    let (tmp, pad) = scratch.split_at_mut(len);
 
     for y in 0..height {
         let row = y * width;
-        pad[radius..radius + width].copy_from_slice(&alpha[row..row + width]);
-        match edge {
-            EdgeMode::Clamp => {
-                let first = pad[radius];
-                let last = pad[radius + width - 1];
-                pad[..radius].fill(first);
-                pad[radius + width..].fill(last);
-            }
-            EdgeMode::Zero => {
-                pad[..radius].fill(0);
-                pad[radius + width..].fill(0);
-            }
+        let src_row = &alpha[row..row + width];
+        if matches!(edge, EdgeMode::Zero) && src_row.iter().all(|&b| b == 0) {
+            continue;
         }
-        convolve_padded_row_q20(&pad, &mut tmp[row..row + width], &hk, radius);
+        pad[radius..radius + width].copy_from_slice(src_row);
+        pad_row_edges(pad, width, radius, edge);
+        convolve_padded_row_q20(pad, &mut tmp[row..row + width], &hk, radius);
     }
 
+    let top_end = radius.min(height);
+    let bot_start = height.saturating_sub(radius).max(top_end);
     let mut acc = [0u32; GAUSS_STRIP];
     for y in 0..height {
         let dst_row = &mut alpha[y * width..(y + 1) * width];
+        let is_interior = y >= top_end && y < bot_start;
         let mut x0 = 0usize;
-        while x0 < width {
-            let strip_len = (width - x0).min(GAUSS_STRIP);
-            convolve_vert_strip_q20(
-                &tmp, width, height, y, x0, strip_len, &hk, radius, edge, &mut acc,
-            );
-            let out = &mut dst_row[x0..x0 + strip_len];
-            for i in 0..strip_len {
-                out[i] = ((acc[i] + GAUSS_HALF) >> GAUSS_SHIFT).min(255) as u8;
+        while x0 + GAUSS_STRIP <= width {
+            if is_interior {
+                convolve_vert_interior_full_q20(tmp, width, y, x0, &hk, radius, &mut acc);
+            } else {
+                convolve_vert_any_q20(tmp, width, height, y, x0, GAUSS_STRIP, &hk, radius, edge, &mut acc);
             }
-            x0 += strip_len;
+            let out = &mut dst_row[x0..x0 + GAUSS_STRIP];
+            for i in 0..GAUSS_STRIP {
+                out[i] = (acc[i] >> GAUSS_SHIFT).min(255) as u8;
+            }
+            x0 += GAUSS_STRIP;
+        }
+        let rem = width - x0;
+        if rem > 0 {
+            convolve_vert_any_q20(tmp, width, height, y, x0, rem, &hk, radius, edge, &mut acc);
+            let out = &mut dst_row[x0..x0 + rem];
+            for i in 0..rem {
+                out[i] = (acc[i] >> GAUSS_SHIFT).min(255) as u8;
+            }
         }
     }
 }
 
-/// Single-channel bit-exact box blur pass (used by 3-pass box blur on drop-shadow alpha).
+/// Single-channel bit-exact box blur pass with 4-row-parallel horizontal sliding
+/// window and 32-bit/48-bit reciprocal NEON-vectorizable vertical pass.
 fn box_blur_alpha_pass_inplace(
     alpha: &mut [u8],
     tmp: &mut [u8],
@@ -1692,7 +2165,9 @@ fn box_blur_alpha_pass_inplace(
     let radius = radius.clamp(1, MAX_BLUR_RADIUS);
     let diam = (radius as u32) * 2 + 1;
     let half = diam / 2;
-    let recip = box_recip_48(diam);
+    let use_32 = radius <= 2048;
+    let recip32 = box_recip_32(diam) as u64;
+    let recip48 = box_recip_48(diam);
     let r_u32 = radius as u32;
 
     let h_inside_end = (radius + 1).min(width);
@@ -1704,7 +2179,109 @@ fn box_blur_alpha_pass_inplace(
         0
     };
 
-    for y in 0..height {
+    // Horizontal pass: 4-row-parallel sliding window when interior exists.
+    let mut y = 0usize;
+    if has_interior_h && use_32 {
+        let mid_len = h_mid_end - radius;
+        let add_off = 2 * radius + 1;
+        while y + 4 <= height {
+            let base = y * width;
+            let s0 = &alpha[base..base + width];
+            let s1 = &alpha[base + width..base + 2 * width];
+            let s2 = &alpha[base + 2 * width..base + 3 * width];
+            let s3 = &alpha[base + 3 * width..base + 4 * width];
+
+            let (o0, rest) = tmp[base..base + 4 * width].split_at_mut(width);
+            let (o1, rest) = rest.split_at_mut(width);
+            let (o2, o3) = rest.split_at_mut(width);
+
+            let (el, er, mut sa) = match edge {
+                EdgeMode::Clamp => {
+                    let f = [s0[0] as u32, s1[0] as u32, s2[0] as u32, s3[0] as u32];
+                    let l = [
+                        s0[width - 1] as u32,
+                        s1[width - 1] as u32,
+                        s2[width - 1] as u32,
+                        s3[width - 1] as u32,
+                    ];
+                    (
+                        f,
+                        l,
+                        [
+                            half + r_u32 * f[0],
+                            half + r_u32 * f[1],
+                            half + r_u32 * f[2],
+                            half + r_u32 * f[3],
+                        ],
+                    )
+                }
+                EdgeMode::Zero => ([0u32; 4], [0u32; 4], [half; 4]),
+            };
+
+            for x in 0..h_inside_end {
+                sa[0] += s0[x] as u32;
+                sa[1] += s1[x] as u32;
+                sa[2] += s2[x] as u32;
+                sa[3] += s3[x] as u32;
+            }
+
+            // Left border: 0..radius
+            for x in 0..radius {
+                o0[x] = ((sa[0] as u64 * recip32) >> 32) as u8;
+                o1[x] = ((sa[1] as u64 * recip32) >> 32) as u8;
+                o2[x] = ((sa[2] as u64 * recip32) >> 32) as u8;
+                o3[x] = ((sa[3] as u64 * recip32) >> 32) as u8;
+                let ix = x + radius + 1;
+                sa[0] = sa[0] + s0[ix] as u32 - el[0];
+                sa[1] = sa[1] + s1[ix] as u32 - el[1];
+                sa[2] = sa[2] + s2[ix] as u32 - el[2];
+                sa[3] = sa[3] + s3[ix] as u32 - el[3];
+            }
+
+            // Interior: 4 independent sliding windows in parallel (SIMD-friendly).
+            let d0 = &mut o0[radius..h_mid_end];
+            let d1 = &mut o1[radius..h_mid_end];
+            let d2 = &mut o2[radius..h_mid_end];
+            let d3 = &mut o3[radius..h_mid_end];
+            let a0 = &s0[add_off..add_off + mid_len];
+            let a1 = &s1[add_off..add_off + mid_len];
+            let a2 = &s2[add_off..add_off + mid_len];
+            let a3 = &s3[add_off..add_off + mid_len];
+            let b0 = &s0[..mid_len];
+            let b1 = &s1[..mid_len];
+            let b2 = &s2[..mid_len];
+            let b3 = &s3[..mid_len];
+            for i in 0..mid_len {
+                d0[i] = ((sa[0] as u64 * recip32) >> 32) as u8;
+                d1[i] = ((sa[1] as u64 * recip32) >> 32) as u8;
+                d2[i] = ((sa[2] as u64 * recip32) >> 32) as u8;
+                d3[i] = ((sa[3] as u64 * recip32) >> 32) as u8;
+                sa[0] = sa[0] + a0[i] as u32 - b0[i] as u32;
+                sa[1] = sa[1] + a1[i] as u32 - b1[i] as u32;
+                sa[2] = sa[2] + a2[i] as u32 - b2[i] as u32;
+                sa[3] = sa[3] + a3[i] as u32 - b3[i] as u32;
+            }
+
+            // Right border: h_mid_end..width
+            for x in h_mid_end..width {
+                o0[x] = ((sa[0] as u64 * recip32) >> 32) as u8;
+                o1[x] = ((sa[1] as u64 * recip32) >> 32) as u8;
+                o2[x] = ((sa[2] as u64 * recip32) >> 32) as u8;
+                o3[x] = ((sa[3] as u64 * recip32) >> 32) as u8;
+                if x + 1 < width {
+                    let ox = x - radius;
+                    sa[0] = sa[0] + er[0] - s0[ox] as u32;
+                    sa[1] = sa[1] + er[1] - s1[ox] as u32;
+                    sa[2] = sa[2] + er[2] - s2[ox] as u32;
+                    sa[3] = sa[3] + er[3] - s3[ox] as u32;
+                }
+            }
+            y += 4;
+        }
+    }
+
+    // Remainder rows (or narrow images / radius > 2048).
+    while y < height {
         let row_off = y * width;
         let src_row = &alpha[row_off..row_off + width];
         let out_row = &mut tmp[row_off..row_off + width];
@@ -1728,28 +2305,54 @@ fn box_blur_alpha_pass_inplace(
                 EdgeMode::Clamp => last_a,
                 EdgeMode::Zero => 0,
             };
-            for x in 0..radius {
-                out_row[x] = (((sa as u64 * recip) >> 48) as u32).min(255) as u8;
-                sa = sa + src_row[x + radius + 1] as u32 - el;
-            }
-            let mid_len = h_mid_end - radius;
-            for ((dst_a, &in_a), &out_a) in out_row[radius..h_mid_end]
-                .iter_mut()
-                .zip(src_row[2 * radius + 1..2 * radius + 1 + mid_len].iter())
-                .zip(src_row[..mid_len].iter())
-            {
-                *dst_a = (((sa as u64 * recip) >> 48) as u32).min(255) as u8;
-                sa = sa + in_a as u32 - out_a as u32;
-            }
-            for x in h_mid_end..width {
-                out_row[x] = (((sa as u64 * recip) >> 48) as u32).min(255) as u8;
-                if x + 1 < width {
-                    sa = sa + er - src_row[x - radius] as u32;
+            if use_32 {
+                for x in 0..radius {
+                    out_row[x] = ((sa as u64 * recip32) >> 32) as u8;
+                    sa = sa + src_row[x + radius + 1] as u32 - el;
+                }
+                let mid_len = h_mid_end - radius;
+                for ((dst_a, &in_a), &out_a) in out_row[radius..h_mid_end]
+                    .iter_mut()
+                    .zip(src_row[2 * radius + 1..2 * radius + 1 + mid_len].iter())
+                    .zip(src_row[..mid_len].iter())
+                {
+                    *dst_a = ((sa as u64 * recip32) >> 32) as u8;
+                    sa = sa + in_a as u32 - out_a as u32;
+                }
+                for x in h_mid_end..width {
+                    out_row[x] = ((sa as u64 * recip32) >> 32) as u8;
+                    if x + 1 < width {
+                        sa = sa + er - src_row[x - radius] as u32;
+                    }
+                }
+            } else {
+                for x in 0..radius {
+                    out_row[x] = ((sa as u64 * recip48) >> 48) as u8;
+                    sa = sa + src_row[x + radius + 1] as u32 - el;
+                }
+                let mid_len = h_mid_end - radius;
+                for ((dst_a, &in_a), &out_a) in out_row[radius..h_mid_end]
+                    .iter_mut()
+                    .zip(src_row[2 * radius + 1..2 * radius + 1 + mid_len].iter())
+                    .zip(src_row[..mid_len].iter())
+                {
+                    *dst_a = ((sa as u64 * recip48) >> 48) as u8;
+                    sa = sa + in_a as u32 - out_a as u32;
+                }
+                for x in h_mid_end..width {
+                    out_row[x] = ((sa as u64 * recip48) >> 48) as u8;
+                    if x + 1 < width {
+                        sa = sa + er - src_row[x - radius] as u32;
+                    }
                 }
             }
         } else {
             for x in 0..width {
-                out_row[x] = (((sa as u64 * recip) >> 48) as u32).min(255) as u8;
+                out_row[x] = if use_32 {
+                    ((sa as u64 * recip32) >> 32) as u8
+                } else {
+                    ((sa as u64 * recip48) >> 48) as u8
+                };
                 if x + 1 < width {
                     let out_a = if x >= radius {
                         src_row[x - radius] as u32
@@ -1772,8 +2375,10 @@ fn box_blur_alpha_pass_inplace(
                 }
             }
         }
+        y += 1;
     }
 
+    // Vertical sliding window (tmp -> alpha) with flat u32 accumulators + recip32/48.
     let v_inside_end = (radius + 1).min(height);
     let v_bot_pad = (radius + 1).saturating_sub(height) as u32;
     let first_row = &tmp[..width];
@@ -1782,7 +2387,8 @@ fn box_blur_alpha_pass_inplace(
     match edge {
         EdgeMode::Clamp => {
             for x in 0..width {
-                col_acc[x] = half + r_u32 * (first_row[x] as u32) + v_bot_pad * (last_row[x] as u32);
+                col_acc[x] =
+                    half + r_u32 * (first_row[x] as u32) + v_bot_pad * (last_row[x] as u32);
             }
         }
         EdgeMode::Zero => {
@@ -1819,41 +2425,81 @@ fn box_blur_alpha_pass_inplace(
             };
             match (in_row, out_row) {
                 (Some(ir), Some(or)) => {
-                    for (((dst_a, acc), &in_a), &out_a) in dst_row
-                        .iter_mut()
-                        .zip(col_acc.iter_mut())
-                        .zip(ir.iter())
-                        .zip(or.iter())
-                    {
-                        *dst_a = (((*acc as u64 * recip) >> 48) as u32).min(255) as u8;
-                        *acc = *acc + in_a as u32 - out_a as u32;
+                    if use_32 {
+                        for (((dst_a, acc), &in_a), &out_a) in dst_row
+                            .iter_mut()
+                            .zip(col_acc.iter_mut())
+                            .zip(ir.iter())
+                            .zip(or.iter())
+                        {
+                            *dst_a = ((*acc as u64 * recip32) >> 32) as u8;
+                            *acc = *acc + in_a as u32 - out_a as u32;
+                        }
+                    } else {
+                        for (((dst_a, acc), &in_a), &out_a) in dst_row
+                            .iter_mut()
+                            .zip(col_acc.iter_mut())
+                            .zip(ir.iter())
+                            .zip(or.iter())
+                        {
+                            *dst_a = ((*acc as u64 * recip48) >> 48) as u8;
+                            *acc = *acc + in_a as u32 - out_a as u32;
+                        }
                     }
                 }
                 (Some(ir), None) => {
-                    for ((dst_a, acc), &in_a) in
-                        dst_row.iter_mut().zip(col_acc.iter_mut()).zip(ir.iter())
-                    {
-                        *dst_a = (((*acc as u64 * recip) >> 48) as u32).min(255) as u8;
-                        *acc += in_a as u32;
+                    if use_32 {
+                        for ((dst_a, acc), &in_a) in
+                            dst_row.iter_mut().zip(col_acc.iter_mut()).zip(ir.iter())
+                        {
+                            *dst_a = ((*acc as u64 * recip32) >> 32) as u8;
+                            *acc += in_a as u32;
+                        }
+                    } else {
+                        for ((dst_a, acc), &in_a) in
+                            dst_row.iter_mut().zip(col_acc.iter_mut()).zip(ir.iter())
+                        {
+                            *dst_a = ((*acc as u64 * recip48) >> 48) as u8;
+                            *acc += in_a as u32;
+                        }
                     }
                 }
                 (None, Some(or)) => {
-                    for ((dst_a, acc), &out_a) in
-                        dst_row.iter_mut().zip(col_acc.iter_mut()).zip(or.iter())
-                    {
-                        *dst_a = (((*acc as u64 * recip) >> 48) as u32).min(255) as u8;
-                        *acc -= out_a as u32;
+                    if use_32 {
+                        for ((dst_a, acc), &out_a) in
+                            dst_row.iter_mut().zip(col_acc.iter_mut()).zip(or.iter())
+                        {
+                            *dst_a = ((*acc as u64 * recip32) >> 32) as u8;
+                            *acc -= out_a as u32;
+                        }
+                    } else {
+                        for ((dst_a, acc), &out_a) in
+                            dst_row.iter_mut().zip(col_acc.iter_mut()).zip(or.iter())
+                        {
+                            *dst_a = ((*acc as u64 * recip48) >> 48) as u8;
+                            *acc -= out_a as u32;
+                        }
                     }
                 }
                 (None, None) => {
-                    for (dst_a, &acc) in dst_row.iter_mut().zip(col_acc.iter()) {
-                        *dst_a = (((acc as u64 * recip) >> 48) as u32).min(255) as u8;
+                    if use_32 {
+                        for (dst_a, &acc) in dst_row.iter_mut().zip(col_acc.iter()) {
+                            *dst_a = ((acc as u64 * recip32) >> 32) as u8;
+                        }
+                    } else {
+                        for (dst_a, &acc) in dst_row.iter_mut().zip(col_acc.iter()) {
+                            *dst_a = ((acc as u64 * recip48) >> 48) as u8;
+                        }
                     }
                 }
             }
+        } else if use_32 {
+            for (dst_a, &acc) in dst_row.iter_mut().zip(col_acc.iter()) {
+                *dst_a = ((acc as u64 * recip32) >> 32) as u8;
+            }
         } else {
             for (dst_a, &acc) in dst_row.iter_mut().zip(col_acc.iter()) {
-                *dst_a = (((acc as u64 * recip) >> 48) as u32).min(255) as u8;
+                *dst_a = ((acc as u64 * recip48) >> 48) as u8;
             }
         }
     }
@@ -1973,22 +2619,30 @@ fn apply_drop_shadow(
 
     // 1. Offset source alpha into compact 1-channel shadow mask.
     let mut shadow = vec![0u8; len];
+    let mut shadow_or = 0u8;
     let x_start = dx.max(0) as usize;
     let x_end = (width as i64 + dx).min(width as i64).max(0) as usize;
-    for y in 0..height {
-        let sy = y as i64 - dy;
-        if sy < 0 || sy >= height as i64 {
-            continue;
-        }
-        let srow = sy as usize * width;
-        let drow = y * width;
+    let count = x_end.saturating_sub(x_start);
+    if count > 0 {
         let sx_start = (x_start as i64 - dx) as usize;
-        let count = x_end.saturating_sub(x_start);
-        let src_slice = &buf[srow + sx_start..srow + sx_start + count];
-        let dst_slice = &mut shadow[drow + x_start..drow + x_start + count];
-        for (dst_a, &px) in dst_slice.iter_mut().zip(src_slice.iter()) {
-            *dst_a = (px >> 24) as u8;
+        for y in 0..height {
+            let sy = y as i64 - dy;
+            if sy < 0 || sy >= height as i64 {
+                continue;
+            }
+            let srow = sy as usize * width;
+            let drow = y * width;
+            let src_slice = &buf[srow + sx_start..srow + sx_start + count];
+            let dst_slice = &mut shadow[drow + x_start..drow + x_start + count];
+            for (dst_a, &px) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                let a = (px >> 24) as u8;
+                *dst_a = a;
+                shadow_or |= a;
+            }
         }
+    }
+    if shadow_or == 0 {
+        return;
     }
 
     // 2. Blur the 1-channel shadow alpha mask with zero-padding outside bounds.
@@ -2011,8 +2665,22 @@ fn apply_drop_shadow(
     }
 
     for (dst_px, &mask_a) in buf[..len].iter_mut().zip(shadow.iter()) {
+        let p = *dst_px;
+        if p >= 0xFF00_0000 {
+            continue;
+        }
+        if mask_a == 0 {
+            if (p >> 24) == 0 {
+                *dst_px = 0;
+            }
+            continue;
+        }
         let sh_px = tint_lut[mask_a as usize];
-        *dst_px = source_over_premul(*dst_px, sh_px);
+        if (p >> 24) == 0 {
+            *dst_px = sh_px;
+        } else {
+            *dst_px = source_over_premul(p, sh_px);
+        }
     }
 }
 
