@@ -101,10 +101,11 @@ impl Origin {
         {
             return None;
         }
-        let scheme = scheme_raw.to_ascii_lowercase();
         let rest = &trimmed[scheme_end + 3..];
         let authority_end = rest
-            .find(['/', '?', '#'])
+            .as_bytes()
+            .iter()
+            .position(|&b| matches!(b, b'/' | b'?' | b'#'))
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         if authority.is_empty()
@@ -172,10 +173,16 @@ impl Origin {
             host_raw
         };
 
-        let default_port = match scheme.as_str() {
-            "https" | "wss" => 443,
-            "http" | "ws" => 80,
-            _ => 0,
+        let default_port = if scheme_raw.eq_ignore_ascii_case("https")
+            || scheme_raw.eq_ignore_ascii_case("wss")
+        {
+            443
+        } else if scheme_raw.eq_ignore_ascii_case("http")
+            || scheme_raw.eq_ignore_ascii_case("ws")
+        {
+            80
+        } else {
+            0
         };
         let port = port_opt.unwrap_or(default_port);
         if port == 0 {
@@ -183,7 +190,7 @@ impl Origin {
         }
 
         Some(Self {
-            scheme,
+            scheme: scheme_raw.to_ascii_lowercase(),
             host: host_canon.to_ascii_lowercase(),
             port,
         })
@@ -219,26 +226,101 @@ impl Origin {
     pub fn serialize(&self) -> String {
         let is_default = (self.scheme == "https" && self.port == 443)
             || (self.scheme == "http" && self.port == 80);
-        if is_default {
-            format!("{}://{}", self.scheme, self.host)
-        } else {
-            format!("{}://{}:{}", self.scheme, self.host, self.port)
+        let extra = if is_default { 3 } else { 9 };
+        let mut out = String::with_capacity(self.scheme.len() + self.host.len() + extra);
+        out.push_str(&self.scheme);
+        out.push_str("://");
+        out.push_str(&self.host);
+        if !is_default {
+            out.push(':');
+            push_u32(&mut out, self.port as u32);
+        }
+        out
+    }
+}
+
+/// Append a decimal `u32` into `out` without `core::fmt` overhead.
+#[inline]
+fn push_u32(out: &mut String, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
         }
     }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+/// Append `value` escaped as an RFC 8941 Structured Fields quoted string (`"..."`) into `out`.
+#[inline]
+fn push_sf_quoted(out: &mut String, value: &str) {
+    out.push('"');
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'"' || b == b'\\' {
+            if idx > start {
+                out.push_str(&value[start..idx]);
+            }
+            out.push('\\');
+            out.push(b as char);
+            start = idx + 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&value[start..]);
+    }
+    out.push('"');
 }
 
 /// Escape a string as an RFC 8941 Structured Fields quoted string (`"..."`).
 fn sf_quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
+    push_sf_quoted(&mut out, value);
+    out
+}
+
+/// Append `"Brand";v="Version"` directly into `out`.
+#[inline]
+fn push_brand_sf(out: &mut String, brand: &str, version: &str) {
+    push_sf_quoted(out, brand);
+    out.push_str(";v=");
+    push_sf_quoted(out, version);
+}
+
+/// Append `"Brand";v="<major>"` directly into `out` without intermediate string allocation.
+#[inline]
+fn push_brand_major_sf(out: &mut String, brand: &str, major: u32) {
+    push_sf_quoted(out, brand);
+    out.push_str(";v=\"");
+    push_u32(out, major);
     out.push('"');
-    for ch in value.chars() {
-        if ch == '"' || ch == '\\' {
-            out.push('\\');
-        }
-        out.push(ch);
+}
+
+/// Append the GREASE brand directly into `out`, with optional `.0.0.0` suffix.
+#[inline]
+fn push_grease_brand_sf(out: &mut String, seed: u32, full: bool) {
+    let idx = seed as usize;
+    let c1 = GREASE_CHARS[idx % GREASE_CHARS.len()];
+    let c2 = GREASE_CHARS[(idx + 1) % GREASE_CHARS.len()];
+    let ver = GREASE_VERSIONS[idx % GREASE_VERSIONS.len()];
+    // None of GREASE_CHARS contain `"` or `\`, so direct append is RFC 8941 exact.
+    out.push_str("\"Not");
+    out.push(c1);
+    out.push('A');
+    out.push(c2);
+    out.push_str("Brand\";v=\"");
+    out.push_str(ver);
+    if full {
+        out.push_str(".0.0.0");
     }
     out.push('"');
-    out
 }
 
 // ===========================================================================
@@ -265,7 +347,9 @@ impl BrandVersion {
 
     /// Format as an RFC 8941 parameterized string item (`"Brand";v="Version"`).
     pub fn format_sf(&self) -> String {
-        format!("{};v={}", sf_quote(&self.brand), sf_quote(&self.version))
+        let mut out = String::with_capacity(self.brand.len() + self.version.len() + 7);
+        push_brand_sf(&mut out, &self.brand, &self.version);
+        out
     }
 }
 
@@ -313,6 +397,29 @@ impl ClientHint {
         ClientHint::SecChUaFormFactors,
     ];
 
+    /// All hints indexed by discriminant bit position (`0..10`).
+    const ALL_BY_BIT: [ClientHint; 10] = [
+        ClientHint::SecChUa,
+        ClientHint::SecChUaMobile,
+        ClientHint::SecChUaPlatform,
+        ClientHint::SecChUaFullVersionList,
+        ClientHint::SecChUaArch,
+        ClientHint::SecChUaBitness,
+        ClientHint::SecChUaModel,
+        ClientHint::SecChUaPlatformVersion,
+        ClientHint::SecChUaWow64,
+        ClientHint::SecChUaFormFactors,
+    ];
+
+    /// Bitmask covering all high-entropy hints (bits `3..10`).
+    const HIGH_ENTROPY_MASK: u16 = 0b11_1111_1000;
+
+    /// Single-bit representation of this hint (`1u16 << idx`).
+    #[inline(always)]
+    const fn bit(self) -> u16 {
+        1u16 << (self as u8)
+    }
+
     /// Canonical HTTP header name for this hint.
     pub const fn header_name(self) -> &'static str {
         match self {
@@ -331,18 +438,31 @@ impl ClientHint {
 
     /// Parse an HTTP `Accept-CH` token (case-insensitive) into a [`ClientHint`].
     pub fn from_header_name(name: &str) -> Option<Self> {
-        let lower = name.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "sec-ch-ua" => Some(Self::SecChUa),
-            "sec-ch-ua-mobile" => Some(Self::SecChUaMobile),
-            "sec-ch-ua-platform" => Some(Self::SecChUaPlatform),
-            "sec-ch-ua-full-version-list" => Some(Self::SecChUaFullVersionList),
-            "sec-ch-ua-arch" => Some(Self::SecChUaArch),
-            "sec-ch-ua-bitness" => Some(Self::SecChUaBitness),
-            "sec-ch-ua-model" => Some(Self::SecChUaModel),
-            "sec-ch-ua-platform-version" => Some(Self::SecChUaPlatformVersion),
-            "sec-ch-ua-wow64" => Some(Self::SecChUaWow64),
-            "sec-ch-ua-form-factors" => Some(Self::SecChUaFormFactors),
+        let trimmed = name.trim();
+        match trimmed.len() {
+            9 if trimmed.eq_ignore_ascii_case("sec-ch-ua") => Some(Self::SecChUa),
+            14 if trimmed.eq_ignore_ascii_case("sec-ch-ua-arch") => Some(Self::SecChUaArch),
+            15 => {
+                if trimmed.eq_ignore_ascii_case("sec-ch-ua-model") {
+                    Some(Self::SecChUaModel)
+                } else if trimmed.eq_ignore_ascii_case("sec-ch-ua-wow64") {
+                    Some(Self::SecChUaWow64)
+                } else {
+                    None
+                }
+            }
+            16 if trimmed.eq_ignore_ascii_case("sec-ch-ua-mobile") => Some(Self::SecChUaMobile),
+            17 if trimmed.eq_ignore_ascii_case("sec-ch-ua-bitness") => Some(Self::SecChUaBitness),
+            18 if trimmed.eq_ignore_ascii_case("sec-ch-ua-platform") => Some(Self::SecChUaPlatform),
+            22 if trimmed.eq_ignore_ascii_case("sec-ch-ua-form-factors") => {
+                Some(Self::SecChUaFormFactors)
+            }
+            26 if trimmed.eq_ignore_ascii_case("sec-ch-ua-platform-version") => {
+                Some(Self::SecChUaPlatformVersion)
+            }
+            27 if trimmed.eq_ignore_ascii_case("sec-ch-ua-full-version-list") => {
+                Some(Self::SecChUaFullVersionList)
+            }
             _ => None,
         }
     }
@@ -379,7 +499,7 @@ impl ClientHint {
 /// Per-origin store for HTTPS `Accept-CH` opt-in preferences.
 #[derive(Debug, Clone)]
 pub struct AcceptChStore {
-    entries: BTreeMap<Origin, BTreeSet<ClientHint>>,
+    entries: BTreeMap<Origin, u16>,
     max_origins: usize,
 }
 
@@ -407,49 +527,59 @@ impl AcceptChStore {
             return false;
         }
 
-        let mut parsed = BTreeSet::new();
+        let mut mask = 0u16;
         for token in header_value.split(',') {
             let trimmed = token.trim();
             if trimmed.is_empty() {
                 continue;
             }
             if let Some(hint) = ClientHint::from_header_name(trimmed) {
-                parsed.insert(hint);
+                mask |= hint.bit();
             }
         }
 
-        if parsed.is_empty() {
+        if mask == 0 {
             self.entries.remove(origin);
             return true;
         }
 
-        if !self.entries.contains_key(origin) && self.entries.len() >= self.max_origins {
-            if let Some(first_key) = self.entries.keys().next().cloned() {
-                self.entries.remove(&first_key);
-            }
+        if let Some(slot) = self.entries.get_mut(origin) {
+            *slot = mask;
+            return true;
         }
 
-        self.entries.insert(origin.clone(), parsed);
+        if self.entries.len() >= self.max_origins {
+            let _ = self.entries.pop_first();
+        }
+
+        self.entries.insert(origin.clone(), mask);
         true
+    }
+
+    /// Return the raw bitmask of opted-in hints for `origin` (0 for non-HTTPS origins).
+    #[inline]
+    fn opted_in_mask(&self, origin: &Origin) -> u16 {
+        if !origin.is_https() {
+            return 0;
+        }
+        self.entries.get(origin).copied().unwrap_or(0)
     }
 
     /// Return the set of opted-in [`ClientHint`]s for `origin` (empty for non-HTTPS origins).
     pub fn opted_in_hints(&self, origin: &Origin) -> BTreeSet<ClientHint> {
-        if !origin.is_https() {
-            return BTreeSet::new();
+        let mut mask = self.opted_in_mask(origin);
+        let mut out = BTreeSet::new();
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            out.insert(ClientHint::ALL_BY_BIT[idx]);
+            mask &= mask - 1;
         }
-        self.entries.get(origin).cloned().unwrap_or_default()
+        out
     }
 
     /// Check whether `origin` has explicitly opted in to `hint` over HTTPS.
     pub fn is_opted_in(&self, origin: &Origin, hint: ClientHint) -> bool {
-        if !origin.is_https() {
-            return false;
-        }
-        self.entries
-            .get(origin)
-            .map(|set| set.contains(&hint))
-            .unwrap_or(false)
+        (self.opted_in_mask(origin) & hint.bit()) != 0
     }
 
     /// Remove stored `Accept-CH` preferences for `origin`.
@@ -588,12 +718,29 @@ impl UserAgentHints {
     /// Format a single [`ClientHint`] value according to RFC 8941 Structured Fields.
     pub fn format_hint_value(&self, hint: ClientHint) -> String {
         match hint {
-            ClientHint::SecChUa => self
-                .brand_list()
-                .iter()
-                .map(BrandVersion::format_sf)
-                .collect::<Vec<_>>()
-                .join(", "),
+            ClientHint::SecChUa => {
+                let mut out =
+                    String::with_capacity(self.engine_brand.len() + self.brand.len() + 48);
+                let order: [u8; 3] = match self.grease_seed % 6 {
+                    0 => [0, 1, 2],
+                    1 => [0, 2, 1],
+                    2 => [1, 0, 2],
+                    3 => [1, 2, 0],
+                    4 => [2, 0, 1],
+                    _ => [2, 1, 0],
+                };
+                for (pos, &slot) in order.iter().enumerate() {
+                    if pos > 0 {
+                        out.push_str(", ");
+                    }
+                    match slot {
+                        0 => push_grease_brand_sf(&mut out, self.grease_seed, false),
+                        1 => push_brand_major_sf(&mut out, &self.engine_brand, self.major_version),
+                        _ => push_brand_major_sf(&mut out, &self.brand, self.major_version),
+                    }
+                }
+                out
+            }
             ClientHint::SecChUaMobile => {
                 if self.mobile {
                     "?1".to_string()
@@ -602,12 +749,30 @@ impl UserAgentHints {
                 }
             }
             ClientHint::SecChUaPlatform => sf_quote(&self.platform),
-            ClientHint::SecChUaFullVersionList => self
-                .full_version_brand_list()
-                .iter()
-                .map(BrandVersion::format_sf)
-                .collect::<Vec<_>>()
-                .join(", "),
+            ClientHint::SecChUaFullVersionList => {
+                let mut out = String::with_capacity(
+                    self.engine_brand.len() + self.brand.len() + self.full_version.len() * 2 + 48,
+                );
+                let order: [u8; 3] = match self.grease_seed % 6 {
+                    0 => [0, 1, 2],
+                    1 => [0, 2, 1],
+                    2 => [1, 0, 2],
+                    3 => [1, 2, 0],
+                    4 => [2, 0, 1],
+                    _ => [2, 1, 0],
+                };
+                for (pos, &slot) in order.iter().enumerate() {
+                    if pos > 0 {
+                        out.push_str(", ");
+                    }
+                    match slot {
+                        0 => push_grease_brand_sf(&mut out, self.grease_seed, true),
+                        1 => push_brand_sf(&mut out, &self.engine_brand, &self.full_version),
+                        _ => push_brand_sf(&mut out, &self.brand, &self.full_version),
+                    }
+                }
+                out
+            }
             ClientHint::SecChUaArch => sf_quote(&self.arch),
             ClientHint::SecChUaBitness => sf_quote(&self.bitness),
             ClientHint::SecChUaModel => sf_quote(&self.model),
@@ -619,12 +784,17 @@ impl UserAgentHints {
                     "?0".to_string()
                 }
             }
-            ClientHint::SecChUaFormFactors => self
-                .form_factors
-                .iter()
-                .map(|f| sf_quote(f))
-                .collect::<Vec<_>>()
-                .join(", "),
+            ClientHint::SecChUaFormFactors => {
+                let cap: usize = self.form_factors.iter().map(|f| f.len() + 4).sum();
+                let mut out = String::with_capacity(cap);
+                for (idx, factor) in self.form_factors.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    push_sf_quoted(&mut out, factor);
+                }
+                out
+            }
         }
     }
 
@@ -670,37 +840,48 @@ impl UserAgentHints {
         document_policy: Option<&PermissionsPolicy>,
         shield_level: ShieldLevel,
     ) -> Vec<(String, String)> {
-        let mut headers = Vec::with_capacity(10);
-
         if !request_origin.is_trustworthy() {
-            return headers;
-        }
-
-        for hint in ClientHint::LOW_ENTROPY {
-            headers.push((hint.header_name().to_string(), self.format_hint_value(hint)));
+            return Vec::new();
         }
 
         if shield_level == ShieldLevel::Strict || !request_origin.is_https() {
+            let mut headers = Vec::with_capacity(3);
+            for hint in ClientHint::LOW_ENTROPY {
+                headers.push((hint.header_name().to_string(), self.format_hint_value(hint)));
+            }
             return headers;
         }
 
         let is_same_origin = document_origin.same_origin(request_origin);
+        let candidate_mask = if is_same_origin {
+            accept_ch.opted_in_mask(request_origin) & ClientHint::HIGH_ENTROPY_MASK
+        } else if document_policy.is_some() {
+            (accept_ch.opted_in_mask(document_origin) | accept_ch.opted_in_mask(request_origin))
+                & ClientHint::HIGH_ENTROPY_MASK
+        } else {
+            0
+        };
 
-        for hint in ClientHint::HIGH_ENTROPY {
+        let mut headers = Vec::with_capacity(3 + candidate_mask.count_ones() as usize);
+        for hint in ClientHint::LOW_ENTROPY {
+            headers.push((hint.header_name().to_string(), self.format_hint_value(hint)));
+        }
+
+        let mut bits = candidate_mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let hint = ClientHint::ALL_BY_BIT[idx];
             let allowed = if is_same_origin {
-                accept_ch.is_opted_in(request_origin, hint)
+                true
             } else {
-                let opted_in = accept_ch.is_opted_in(document_origin, hint)
-                    || accept_ch.is_opted_in(request_origin, hint);
-                let delegated = match (document_policy, hint.permissions_policy_feature()) {
+                match (document_policy, hint.permissions_policy_feature()) {
                     (Some(policy), Some(feature)) => {
                         policy.is_explicitly_delegated(feature, document_origin, request_origin)
                     }
                     _ => false,
-                };
-                opted_in && delegated
+                }
             };
-
             if allowed {
                 headers.push((hint.header_name().to_string(), self.format_hint_value(hint)));
             }
@@ -774,26 +955,55 @@ impl PolicyFeature {
         }
     }
 
+    /// Compact 0..16 index for inline nibble-packed [`PermissionsPolicy`] storage.
+    #[inline(always)]
+    const fn idx(self) -> usize {
+        self as usize
+    }
+
     /// Parse a `Permissions-Policy` feature token (case-insensitive).
     pub fn parse(token: &str) -> Option<Self> {
-        let lower = token.trim().to_ascii_lowercase();
-        match lower.as_str() {
-            "camera" => Some(Self::Camera),
-            "microphone" => Some(Self::Microphone),
-            "geolocation" => Some(Self::Geolocation),
-            "fullscreen" => Some(Self::Fullscreen),
-            "payment" => Some(Self::Payment),
-            "usb" => Some(Self::Usb),
-            "midi" => Some(Self::Midi),
-            "xr-spatial-tracking" | "webxr" => Some(Self::WebXr),
-            "clipboard-write" => Some(Self::ClipboardWrite),
-            "ch-ua-full-version-list" => Some(Self::ChUaFullVersionList),
-            "ch-ua-arch" => Some(Self::ChUaArch),
-            "ch-ua-bitness" => Some(Self::ChUaBitness),
-            "ch-ua-model" => Some(Self::ChUaModel),
-            "ch-ua-platform-version" => Some(Self::ChUaPlatformVersion),
-            "ch-ua-wow64" => Some(Self::ChUaWow64),
-            "ch-ua-form-factors" => Some(Self::ChUaFormFactors),
+        let trimmed = token.trim();
+        match trimmed.len() {
+            3 if trimmed.eq_ignore_ascii_case("usb") => Some(Self::Usb),
+            4 if trimmed.eq_ignore_ascii_case("midi") => Some(Self::Midi),
+            5 if trimmed.eq_ignore_ascii_case("webxr") => Some(Self::WebXr),
+            6 if trimmed.eq_ignore_ascii_case("camera") => Some(Self::Camera),
+            7 if trimmed.eq_ignore_ascii_case("payment") => Some(Self::Payment),
+            10 => {
+                if trimmed.eq_ignore_ascii_case("microphone") {
+                    Some(Self::Microphone)
+                } else if trimmed.eq_ignore_ascii_case("fullscreen") {
+                    Some(Self::Fullscreen)
+                } else if trimmed.eq_ignore_ascii_case("ch-ua-arch") {
+                    Some(Self::ChUaArch)
+                } else {
+                    None
+                }
+            }
+            11 => {
+                if trimmed.eq_ignore_ascii_case("geolocation") {
+                    Some(Self::Geolocation)
+                } else if trimmed.eq_ignore_ascii_case("ch-ua-model") {
+                    Some(Self::ChUaModel)
+                } else if trimmed.eq_ignore_ascii_case("ch-ua-wow64") {
+                    Some(Self::ChUaWow64)
+                } else {
+                    None
+                }
+            }
+            13 if trimmed.eq_ignore_ascii_case("ch-ua-bitness") => Some(Self::ChUaBitness),
+            15 if trimmed.eq_ignore_ascii_case("clipboard-write") => Some(Self::ClipboardWrite),
+            18 if trimmed.eq_ignore_ascii_case("ch-ua-form-factors") => {
+                Some(Self::ChUaFormFactors)
+            }
+            19 if trimmed.eq_ignore_ascii_case("xr-spatial-tracking") => Some(Self::WebXr),
+            22 if trimmed.eq_ignore_ascii_case("ch-ua-platform-version") => {
+                Some(Self::ChUaPlatformVersion)
+            }
+            23 if trimmed.eq_ignore_ascii_case("ch-ua-full-version-list") => {
+                Some(Self::ChUaFullVersionList)
+            }
             _ => None,
         }
     }
@@ -840,18 +1050,62 @@ impl Allowlist {
     }
 }
 
+/// Inline 4-bit state encodings for [`PermissionsPolicy::states`] (16 features × 4 bits).
+const POLICY_UNSET: u64 = 0;
+const POLICY_ALL: u64 = 1;
+const POLICY_NONE: u64 = 2;
+const POLICY_SELF_ONLY: u64 = 3;
+const POLICY_CUSTOM: u64 = 4;
+const POLICY_EMPTY_ORIGINS: u64 = 5;
+
+static ALLOWLIST_ALL: Allowlist = Allowlist::All;
+static ALLOWLIST_NONE: Allowlist = Allowlist::None;
+static ALLOWLIST_SELF_ONLY: Allowlist = Allowlist::Origins {
+    allow_self: true,
+    origins: BTreeSet::new(),
+};
+static ALLOWLIST_EMPTY_ORIGINS: Allowlist = Allowlist::Origins {
+    allow_self: false,
+    origins: BTreeSet::new(),
+};
+
 /// Parsed `Permissions-Policy` HTTP header map.
+///
+/// All 16 [`PolicyFeature`] directives store their common states (`*`, `()`, `(self)`)
+/// inline in a single 64-bit word (`states`), avoiding heap allocations for standard
+/// policies; only directives with explicit third-party origins allocate in `custom`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PermissionsPolicy {
-    directives: BTreeMap<PolicyFeature, Allowlist>,
+    states: u64,
+    custom: Vec<(PolicyFeature, Allowlist)>,
 }
 
 impl PermissionsPolicy {
     /// Create an empty policy (all features fall back to their default `self` allowlist).
     pub fn new() -> Self {
         Self {
-            directives: BTreeMap::new(),
+            states: 0,
+            custom: Vec::new(),
         }
+    }
+
+    #[inline(always)]
+    fn state_of(&self, feature: PolicyFeature) -> u64 {
+        (self.states >> (feature.idx() * 4)) & 0xF
+    }
+
+    #[inline(always)]
+    fn set_state(&mut self, feature: PolicyFeature, state: u64) {
+        let shift = feature.idx() * 4;
+        self.states = (self.states & !(0xFu64 << shift)) | ((state & 0xF) << shift);
+    }
+
+    #[inline]
+    fn custom_get(&self, feature: PolicyFeature) -> Option<&Allowlist> {
+        self.custom
+            .binary_search_by_key(&feature, |(f, _)| *f)
+            .ok()
+            .map(|idx| &self.custom[idx].1)
     }
 
     /// Parse an RFC 8941 `Permissions-Policy` structured dictionary header.
@@ -862,7 +1116,7 @@ impl PermissionsPolicy {
     /// - `payment=self, usb=(), ch-ua-arch=(self "https://cdn.example.com")`
     pub fn parse(header: &str) -> Self {
         let mut policy = Self::new();
-        for member in split_top_level_commas(header) {
+        for member in TopLevelCommaIter::new(header) {
             let member = member.trim();
             if member.is_empty() {
                 continue;
@@ -876,7 +1130,7 @@ impl PermissionsPolicy {
                 continue;
             };
             if let Some(allowlist) = parse_allowlist_value(raw_val) {
-                policy.directives.insert(feature, allowlist);
+                policy.set_directive(feature, allowlist);
             }
         }
         policy
@@ -884,12 +1138,66 @@ impl PermissionsPolicy {
 
     /// Insert or replace the allowlist for `feature`.
     pub fn set_directive(&mut self, feature: PolicyFeature, allowlist: Allowlist) {
-        self.directives.insert(feature, allowlist);
+        let prev = self.state_of(feature);
+        match allowlist {
+            Allowlist::All => {
+                self.set_state(feature, POLICY_ALL);
+                if prev == POLICY_CUSTOM {
+                    if let Ok(idx) = self.custom.binary_search_by_key(&feature, |(f, _)| *f) {
+                        self.custom.remove(idx);
+                    }
+                }
+            }
+            Allowlist::None => {
+                self.set_state(feature, POLICY_NONE);
+                if prev == POLICY_CUSTOM {
+                    if let Ok(idx) = self.custom.binary_search_by_key(&feature, |(f, _)| *f) {
+                        self.custom.remove(idx);
+                    }
+                }
+            }
+            Allowlist::Origins {
+                allow_self: true,
+                ref origins,
+            } if origins.is_empty() => {
+                self.set_state(feature, POLICY_SELF_ONLY);
+                if prev == POLICY_CUSTOM {
+                    if let Ok(idx) = self.custom.binary_search_by_key(&feature, |(f, _)| *f) {
+                        self.custom.remove(idx);
+                    }
+                }
+            }
+            Allowlist::Origins {
+                allow_self: false,
+                ref origins,
+            } if origins.is_empty() => {
+                self.set_state(feature, POLICY_EMPTY_ORIGINS);
+                if prev == POLICY_CUSTOM {
+                    if let Ok(idx) = self.custom.binary_search_by_key(&feature, |(f, _)| *f) {
+                        self.custom.remove(idx);
+                    }
+                }
+            }
+            other => {
+                self.set_state(feature, POLICY_CUSTOM);
+                match self.custom.binary_search_by_key(&feature, |(f, _)| *f) {
+                    Ok(idx) => self.custom[idx].1 = other,
+                    Err(idx) => self.custom.insert(idx, (feature, other)),
+                }
+            }
+        }
     }
 
     /// Look up the explicit allowlist for `feature`, if declared in the header.
     pub fn directive(&self, feature: PolicyFeature) -> Option<&Allowlist> {
-        self.directives.get(&feature)
+        match self.state_of(feature) {
+            POLICY_UNSET => None,
+            POLICY_ALL => Some(&ALLOWLIST_ALL),
+            POLICY_NONE => Some(&ALLOWLIST_NONE),
+            POLICY_SELF_ONLY => Some(&ALLOWLIST_SELF_ONLY),
+            POLICY_EMPTY_ORIGINS => Some(&ALLOWLIST_EMPTY_ORIGINS),
+            _ => self.custom_get(feature),
+        }
     }
 
     /// Evaluate whether `feature` is allowed for `target_origin` under a document owned by
@@ -902,9 +1210,14 @@ impl PermissionsPolicy {
         document_origin: &Origin,
         target_origin: &Origin,
     ) -> bool {
-        match self.directives.get(&feature) {
-            Some(allowlist) => allowlist.allows(document_origin, target_origin),
-            None => document_origin.same_origin(target_origin),
+        match self.state_of(feature) {
+            POLICY_UNSET | POLICY_SELF_ONLY => document_origin.same_origin(target_origin),
+            POLICY_ALL => true,
+            POLICY_NONE | POLICY_EMPTY_ORIGINS => false,
+            _ => self
+                .custom_get(feature)
+                .map(|a| a.allows(document_origin, target_origin))
+                .unwrap_or(false),
         }
     }
 
@@ -916,9 +1229,14 @@ impl PermissionsPolicy {
         document_origin: &Origin,
         target_origin: &Origin,
     ) -> bool {
-        match self.directives.get(&feature) {
-            Some(allowlist) => allowlist.allows(document_origin, target_origin),
-            None => false,
+        match self.state_of(feature) {
+            POLICY_UNSET | POLICY_NONE | POLICY_EMPTY_ORIGINS => false,
+            POLICY_ALL => true,
+            POLICY_SELF_ONLY => document_origin.same_origin(target_origin),
+            _ => self
+                .custom_get(feature)
+                .map(|a| a.allows(document_origin, target_origin))
+                .unwrap_or(false),
         }
     }
 
@@ -1004,65 +1322,92 @@ impl FramePolicyContext {
     }
 }
 
-/// Split a structured-header dictionary on top-level commas (ignoring commas inside
-/// parentheses or double-quoted strings).
-fn split_top_level_commas(input: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut paren_depth: usize = 0;
+/// Zero-allocation iterator splitting a structured-header dictionary on top-level commas
+/// (ignoring commas inside parentheses or double-quoted strings).
+struct TopLevelCommaIter<'a> {
+    input: &'a str,
+    pos: usize,
+    done: bool,
+}
 
-    for (idx, ch) in input.char_indices() {
-        if in_quotes {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_quotes = false;
-            }
-            continue;
-        }
-
-        match ch {
-            '"' => in_quotes = true,
-            '(' => paren_depth = paren_depth.saturating_add(1),
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            ',' if paren_depth == 0 => {
-                parts.push(&input[start..idx]);
-                start = idx + 1;
-            }
-            _ => {}
+impl<'a> TopLevelCommaIter<'a> {
+    #[inline]
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            pos: 0,
+            done: false,
         }
     }
-    if start <= input.len() {
-        parts.push(&input[start..]);
+}
+
+impl<'a> Iterator for TopLevelCommaIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let bytes = self.input.as_bytes();
+        let start = self.pos;
+        let mut i = start;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut paren_depth: usize = 0;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_quotes = true,
+                    b'(' => paren_depth = paren_depth.saturating_add(1),
+                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                    b',' if paren_depth == 0 => {
+                        self.pos = i + 1;
+                        return Some(&self.input[start..i]);
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+
+        self.done = true;
+        Some(&self.input[start..])
     }
-    parts
 }
 
 /// Strip trailing RFC 8941 parameters (`;key=val`) outside quoted strings/parentheses.
+#[inline]
 fn strip_sf_parameters(val: &str) -> &str {
+    let bytes = val.as_bytes();
     let mut in_quotes = false;
     let mut escaped = false;
     let mut paren_depth: usize = 0;
-    for (idx, ch) in val.char_indices() {
+    for (idx, &b) in bytes.iter().enumerate() {
         if in_quotes {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if b == b'"' {
                 in_quotes = false;
             }
             continue;
         }
-        match ch {
-            '"' => in_quotes = true,
-            '(' => paren_depth = paren_depth.saturating_add(1),
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            ';' if paren_depth == 0 => return val[..idx].trim(),
+        match b {
+            b'"' => in_quotes = true,
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b';' if paren_depth == 0 => return val[..idx].trim(),
             _ => {}
         }
     }
@@ -1081,6 +1426,9 @@ fn parse_allowlist_value(raw: &str) -> Option<Allowlist> {
     if val == "()" {
         return Some(Allowlist::None);
     }
+    if val.eq_ignore_ascii_case("self") || val.eq_ignore_ascii_case("(self)") {
+        return Some(Allowlist::self_only());
+    }
 
     // Inner list: `(...)`
     if val.starts_with('(') {
@@ -1088,6 +1436,9 @@ fn parse_allowlist_value(raw: &str) -> Option<Allowlist> {
         let inner = val[1..close].trim();
         if inner.is_empty() {
             return Some(Allowlist::None);
+        }
+        if inner.eq_ignore_ascii_case("self") {
+            return Some(Allowlist::self_only());
         }
         return parse_allowlist_items(inner);
     }
@@ -1113,30 +1464,53 @@ fn parse_allowlist_items(inner: &str) -> Option<Allowlist> {
 
         if bytes[i] == b'"' {
             i += 1;
-            let mut s = String::new();
+            let content_start = i;
+            let mut has_escape = false;
             let mut closed = false;
             while i < bytes.len() {
                 let b = bytes[i];
                 if b == b'\\' && i + 1 < bytes.len() {
-                    s.push(bytes[i + 1] as char);
+                    has_escape = true;
                     i += 2;
                 } else if b == b'"' {
-                    i += 1;
                     closed = true;
                     break;
                 } else {
-                    s.push(b as char);
                     i += 1;
                 }
             }
             if !closed {
                 return None;
             }
-            if s == "*" {
-                return Some(Allowlist::All);
-            }
-            if let Some(origin) = Origin::parse(&s) {
-                origins.insert(origin);
+            let content_end = i;
+            i += 1; // skip closing quote
+
+            if !has_escape {
+                let slice = &inner[content_start..content_end];
+                if slice == "*" {
+                    return Some(Allowlist::All);
+                }
+                if let Some(origin) = Origin::parse(slice) {
+                    origins.insert(origin);
+                }
+            } else {
+                let mut unescaped = String::with_capacity(content_end - content_start);
+                let mut chars = inner[content_start..content_end].chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        if let Some(next_ch) = chars.next() {
+                            unescaped.push(next_ch);
+                        }
+                    } else {
+                        unescaped.push(ch);
+                    }
+                }
+                if unescaped == "*" {
+                    return Some(Allowlist::All);
+                }
+                if let Some(origin) = Origin::parse(&unescaped) {
+                    origins.insert(origin);
+                }
             }
         } else {
             let start = i;
@@ -1197,6 +1571,16 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
+/// SplitMix64 Weyl increment constant.
+const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[inline(always)]
+const fn splitmix_mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// SplitMix64 deterministic PRNG keyed by `(session_seed, domain, origin)`.
 #[derive(Debug, Clone, Copy)]
 struct SplitMix64 {
@@ -1227,13 +1611,26 @@ impl SplitMix64 {
         Self { state: h }
     }
 
-    #[inline]
+    #[inline(always)]
     fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+        self.state = self.state.wrapping_add(SPLITMIX_GAMMA);
+        splitmix_mix(self.state)
+    }
+
+    /// Advance 4 independent SplitMix64 steps in parallel (breaks loop-carried dependency).
+    #[inline(always)]
+    fn next_u64x4(&mut self) -> [u64; 4] {
+        let s1 = self.state.wrapping_add(SPLITMIX_GAMMA);
+        let s2 = self.state.wrapping_add(SPLITMIX_GAMMA.wrapping_mul(2));
+        let s3 = self.state.wrapping_add(SPLITMIX_GAMMA.wrapping_mul(3));
+        let s4 = self.state.wrapping_add(SPLITMIX_GAMMA.wrapping_mul(4));
+        self.state = s4;
+        [
+            splitmix_mix(s1),
+            splitmix_mix(s2),
+            splitmix_mix(s3),
+            splitmix_mix(s4),
+        ]
     }
 }
 
@@ -1272,39 +1669,68 @@ impl FingerprintShield {
     ///
     /// Returns the number of RGB channel samples perturbed.
     pub fn perturb_canvas_rgba(&self, origin: &str, width: u32, height: u32, rgba: &mut [u8]) -> usize {
-        if self.level == ShieldLevel::Off {
+        if self.level == ShieldLevel::Off || rgba.len() < 4 {
             return 0;
         }
 
         let dims_salt = ((width as u64) << 32) | (height as u64);
         let mut rng = SplitMix64::from_origin(self.session_seed, b"canvas-rgba", origin, dims_salt);
-        // Under Standard, perturb ~1/4 of non-transparent pixels; under Strict, ~1/2.
-        let sample_mask: u64 = match self.level {
-            ShieldLevel::Off => return 0,
-            ShieldLevel::Standard => 0x03,
-            ShieldLevel::Strict => 0x01,
-        };
-
         let mut modified = 0usize;
-        for pixel in rgba.chunks_exact_mut(4) {
-            if pixel[3] == 0 {
-                continue;
-            }
-            let r = rng.next_u64();
-            if (r & sample_mask) != 0 {
-                continue;
-            }
-            // Pick one RGB channel (or two under Strict) and apply ±1 without wrap-around.
-            let ch = ((r >> 8) as usize) % 3;
-            let sign_pos = ((r >> 16) & 1) == 0;
-            pixel[ch] = apply_pm1_u8(pixel[ch], sign_pos);
-            modified += 1;
 
-            if self.level == ShieldLevel::Strict {
-                let ch2 = (ch + 1) % 3;
-                let sign_pos2 = ((r >> 17) & 1) == 0;
-                pixel[ch2] = apply_pm1_u8(pixel[ch2], sign_pos2);
-                modified += 1;
+        let mut chunks4 = rgba.chunks_exact_mut(16);
+        match self.level {
+            ShieldLevel::Off => return 0,
+            ShieldLevel::Standard => {
+                for chunk in chunks4.by_ref() {
+                    let (a0, a1, a2, a3) = (chunk[3], chunk[7], chunk[11], chunk[15]);
+                    if (a0 | a1 | a2 | a3) == 0 {
+                        continue;
+                    }
+                    if a0 != 0 && a1 != 0 && a2 != 0 && a3 != 0 {
+                        let rs = rng.next_u64x4();
+                        modified += perturb_pixel_standard(&mut chunk[0..4], rs[0]);
+                        modified += perturb_pixel_standard(&mut chunk[4..8], rs[1]);
+                        modified += perturb_pixel_standard(&mut chunk[8..12], rs[2]);
+                        modified += perturb_pixel_standard(&mut chunk[12..16], rs[3]);
+                    } else {
+                        for pixel in chunk.chunks_exact_mut(4) {
+                            if pixel[3] != 0 {
+                                modified += perturb_pixel_standard(pixel, rng.next_u64());
+                            }
+                        }
+                    }
+                }
+                for pixel in chunks4.into_remainder().chunks_exact_mut(4) {
+                    if pixel[3] != 0 {
+                        modified += perturb_pixel_standard(pixel, rng.next_u64());
+                    }
+                }
+            }
+            ShieldLevel::Strict => {
+                for chunk in chunks4.by_ref() {
+                    let (a0, a1, a2, a3) = (chunk[3], chunk[7], chunk[11], chunk[15]);
+                    if (a0 | a1 | a2 | a3) == 0 {
+                        continue;
+                    }
+                    if a0 != 0 && a1 != 0 && a2 != 0 && a3 != 0 {
+                        let rs = rng.next_u64x4();
+                        modified += perturb_pixel_strict(&mut chunk[0..4], rs[0]);
+                        modified += perturb_pixel_strict(&mut chunk[4..8], rs[1]);
+                        modified += perturb_pixel_strict(&mut chunk[8..12], rs[2]);
+                        modified += perturb_pixel_strict(&mut chunk[12..16], rs[3]);
+                    } else {
+                        for pixel in chunk.chunks_exact_mut(4) {
+                            if pixel[3] != 0 {
+                                modified += perturb_pixel_strict(pixel, rng.next_u64());
+                            }
+                        }
+                    }
+                }
+                for pixel in chunks4.into_remainder().chunks_exact_mut(4) {
+                    if pixel[3] != 0 {
+                        modified += perturb_pixel_strict(pixel, rng.next_u64());
+                    }
+                }
             }
         }
         modified
@@ -1320,7 +1746,7 @@ impl FingerprintShield {
     ///
     /// Returns the number of samples perturbed.
     pub fn perturb_audio_buffer(&self, origin: &str, channel: u32, samples: &mut [f32]) -> usize {
-        if self.level == ShieldLevel::Off {
+        if self.level == ShieldLevel::Off || samples.is_empty() {
             return 0;
         }
 
@@ -1337,26 +1763,30 @@ impl FingerprintShield {
         };
 
         let mut modified = 0usize;
-        for sample in samples.iter_mut() {
-            if !sample.is_finite() {
-                continue;
-            }
-            let r = rng.next_u64();
-            if (r & sample_mask) != 0 {
-                continue;
-            }
-            let delta = if ((r >> 8) & 1) == 0 {
-                AUDIO_LSB_EPSILON
+        let mut chunks4 = samples.chunks_exact_mut(4);
+        for chunk in chunks4.by_ref() {
+            let all_finite = chunk[0].is_finite()
+                & chunk[1].is_finite()
+                & chunk[2].is_finite()
+                & chunk[3].is_finite();
+            if all_finite {
+                let rs = rng.next_u64x4();
+                modified += perturb_audio_sample(&mut chunk[0], rs[0], sample_mask);
+                modified += perturb_audio_sample(&mut chunk[1], rs[1], sample_mask);
+                modified += perturb_audio_sample(&mut chunk[2], rs[2], sample_mask);
+                modified += perturb_audio_sample(&mut chunk[3], rs[3], sample_mask);
             } else {
-                -AUDIO_LSB_EPSILON
-            };
-            let next = *sample + delta;
-            *sample = if *sample >= -1.0 && *sample <= 1.0 {
-                next.clamp(-1.0, 1.0)
-            } else {
-                next
-            };
-            modified += 1;
+                for sample in chunk.iter_mut() {
+                    if sample.is_finite() {
+                        modified += perturb_audio_sample(sample, rng.next_u64(), sample_mask);
+                    }
+                }
+            }
+        }
+        for sample in chunks4.into_remainder().iter_mut() {
+            if sample.is_finite() {
+                modified += perturb_audio_sample(sample, rng.next_u64(), sample_mask);
+            }
         }
         modified
     }
@@ -1405,38 +1835,121 @@ impl FingerprintShield {
 
     /// Cap local font enumeration to the standard system font set under `Standard`/`Strict`.
     pub fn filter_local_fonts<'a>(&self, installed_fonts: &[&'a str]) -> Vec<&'a str> {
-        let allowlist = match self.level {
+        let strict = match self.level {
             ShieldLevel::Off => return installed_fonts.to_vec(),
-            ShieldLevel::Standard => STANDARD_SYSTEM_FONTS,
-            ShieldLevel::Strict => STRICT_SYSTEM_FONTS,
+            ShieldLevel::Standard => false,
+            ShieldLevel::Strict => true,
         };
 
-        installed_fonts
-            .iter()
-            .copied()
-            .filter(|font| {
-                let candidate = font.trim();
-                allowlist
-                    .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(candidate))
-            })
-            .collect()
+        let mut out = Vec::with_capacity(installed_fonts.len().min(STANDARD_SYSTEM_FONTS.len()));
+        for &font in installed_fonts {
+            if is_allowed_system_font(font.trim(), strict) {
+                out.push(font);
+            }
+        }
+        out
     }
 }
 
+/// O(1) length + first-byte dispatch against [`STANDARD_SYSTEM_FONTS`] / [`STRICT_SYSTEM_FONTS`].
 #[inline]
-fn apply_pm1_u8(val: u8, positive: bool) -> u8 {
-    if positive {
-        if val == 255 {
-            254
-        } else {
-            val + 1
+fn is_allowed_system_font(candidate: &str, strict: bool) -> bool {
+    let bytes = candidate.as_bytes();
+    let first = match bytes.first() {
+        Some(&b) => b | 0x20,
+        None => return false,
+    };
+    match (bytes.len(), first) {
+        (5, b'a') => candidate.eq_ignore_ascii_case("Arial"),
+        (5, b's') => candidate.eq_ignore_ascii_case("serif"),
+        (5, b'g') => !strict && candidate.eq_ignore_ascii_case("Geist"),
+        (7, b'g') => candidate.eq_ignore_ascii_case("Georgia"),
+        (7, b'v') => candidate.eq_ignore_ascii_case("Verdana"),
+        (9, b'm') => candidate.eq_ignore_ascii_case("monospace"),
+        (9, b'h') => !strict && candidate.eq_ignore_ascii_case("Helvetica"),
+        (10, b's') => candidate.eq_ignore_ascii_case("sans-serif"),
+        (10, b'g') => !strict && candidate.eq_ignore_ascii_case("Geist Mono"),
+        (11, b'c') => candidate.eq_ignore_ascii_case("Courier New"),
+        (12, b't') => !strict && candidate.eq_ignore_ascii_case("Trebuchet MS"),
+        (15, b't') => candidate.eq_ignore_ascii_case("Times New Roman"),
+        (15, b'l') if !strict => {
+            if (bytes[11] | 0x20) == b'm' {
+                candidate.eq_ignore_ascii_case("Liberation Mono")
+            } else {
+                candidate.eq_ignore_ascii_case("Liberation Sans")
+            }
         }
-    } else if val == 0 {
+        (16, b'l') => !strict && candidate.eq_ignore_ascii_case("Liberation Serif"),
+        _ => false,
+    }
+}
+
+/// Branchless conditional ±1 LSB perturbation for an opaque pixel under [`ShieldLevel::Standard`].
+#[inline(always)]
+fn perturb_pixel_standard(pixel: &mut [u8], r: u64) -> usize {
+    let enable = ((r & 0x03) == 0) as u8;
+    let mask = enable.wrapping_neg();
+    let ch = ((r >> 8) as usize) % 3;
+    let sign_pos = ((r >> 16) & 1) == 0;
+    let v = pixel[ch];
+    let delta: u8 = if sign_pos {
+        if v == 255 { 0xFF } else { 1 }
+    } else if v == 0 {
         1
     } else {
-        val - 1
-    }
+        0xFF
+    };
+    pixel[ch] = v.wrapping_add(delta & mask);
+    enable as usize
+}
+
+/// Branchless conditional ±1 LSB perturbation for two channels under [`ShieldLevel::Strict`].
+#[inline(always)]
+fn perturb_pixel_strict(pixel: &mut [u8], r: u64) -> usize {
+    let enable = ((r & 0x01) == 0) as u8;
+    let mask = enable.wrapping_neg();
+    let ch = ((r >> 8) as usize) % 3;
+    let ch2 = if ch == 2 { 0 } else { ch + 1 };
+    let sign_pos = ((r >> 16) & 1) == 0;
+    let sign_pos2 = ((r >> 17) & 1) == 0;
+
+    let v1 = pixel[ch];
+    let d1: u8 = if sign_pos {
+        if v1 == 255 { 0xFF } else { 1 }
+    } else if v1 == 0 {
+        1
+    } else {
+        0xFF
+    };
+    pixel[ch] = v1.wrapping_add(d1 & mask);
+
+    let v2 = pixel[ch2];
+    let d2: u8 = if sign_pos2 {
+        if v2 == 255 { 0xFF } else { 1 }
+    } else if v2 == 0 {
+        1
+    } else {
+        0xFF
+    };
+    pixel[ch2] = v2.wrapping_add(d2 & mask);
+    (enable as usize) << 1
+}
+
+/// Branchless conditional `±AUDIO_LSB_EPSILON` perturbation for a finite audio sample.
+#[inline(always)]
+fn perturb_audio_sample(sample: &mut f32, r: u64, sample_mask: u64) -> usize {
+    let enable = (r & sample_mask) == 0;
+    let x = *sample;
+    let sign_bit = (((r >> 8) & 1) as u32) << 31;
+    let delta = f32::from_bits(AUDIO_LSB_EPSILON.to_bits() | sign_bit);
+    let next = x + delta;
+    let clamped = if x >= -1.0 && x <= 1.0 {
+        next.clamp(-1.0, 1.0)
+    } else {
+        next
+    };
+    *sample = if enable { clamped } else { x };
+    enable as usize
 }
 
 // ===========================================================================
