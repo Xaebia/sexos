@@ -109,10 +109,19 @@ impl<const N: usize> FixedText<N> {
         }
     }
 
-    /// Append known-ASCII bytes without UTF-8 boundary scanning.
+    /// Append a byte without exceeding `cap` (clamped to `N`).
     #[inline]
-    fn push_ascii(&mut self, bytes: &[u8]) {
-        let avail = N - self.len;
+    fn push_byte_capped(&mut self, b: u8, cap: usize) {
+        if self.len < cap {
+            self.buf[self.len] = b;
+            self.len += 1;
+        }
+    }
+
+    /// Append known-ASCII bytes without UTF-8 boundary scanning, bounded by `cap`.
+    #[inline]
+    fn push_ascii_capped(&mut self, bytes: &[u8], cap: usize) {
+        let avail = cap.saturating_sub(self.len);
         let take = bytes.len().min(avail);
         if take > 0 {
             self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
@@ -120,10 +129,17 @@ impl<const N: usize> FixedText<N> {
         }
     }
 
-    /// Append valid-UTF-8 bytes, checking char boundaries only on actual truncation.
+    /// Append known-ASCII bytes without UTF-8 boundary scanning.
     #[inline]
-    fn push_utf8_bytes(&mut self, bytes: &[u8]) {
-        let avail = N - self.len;
+    fn push_ascii(&mut self, bytes: &[u8]) {
+        self.push_ascii_capped(bytes, N);
+    }
+
+    /// Append valid-UTF-8 bytes, checking char boundaries only on actual truncation,
+    /// bounded by `cap`.
+    #[inline]
+    fn push_utf8_bytes_capped(&mut self, bytes: &[u8], cap: usize) {
+        let avail = cap.saturating_sub(self.len);
         if avail == 0 || bytes.is_empty() {
             return;
         }
@@ -144,12 +160,12 @@ impl<const N: usize> FixedText<N> {
 
     #[inline]
     pub fn push_str(&mut self, s: &str) {
-        self.push_utf8_bytes(s.as_bytes());
+        self.push_utf8_bytes_capped(s.as_bytes(), N);
     }
 
     #[inline]
-    pub fn push_u32(&mut self, mut v: u32) {
-        let avail = N - self.len;
+    fn push_u32_capped(&mut self, mut v: u32, cap: usize) {
+        let avail = cap.saturating_sub(self.len);
         if avail == 0 {
             return;
         }
@@ -188,7 +204,12 @@ impl<const N: usize> FixedText<N> {
             pos -= 1;
             tmp[pos] = b'0' + v as u8;
         }
-        self.push_ascii(&tmp[pos..]);
+        self.push_ascii_capped(&tmp[pos..], cap);
+    }
+
+    #[inline]
+    pub fn push_u32(&mut self, v: u32) {
+        self.push_u32_capped(v, N);
     }
 
     /// Format a duration in minutes as `"XhYm"` (or `"Ym"` if `< 60`).
@@ -894,27 +915,28 @@ impl StatusPillBar {
     }
 
     #[inline]
-    fn write_space_strip_into<const N: usize>(&self, strip: &mut FixedText<N>) {
+    fn write_space_strip_into<const N: usize>(&self, strip: &mut FixedText<N>, max_len: usize) {
+        let cap = max_len.min(N);
         let mut i = 0;
-        while i < self.space_count {
+        while i < self.space_count && strip.len < cap {
             if i > 0 {
-                strip.push_byte(b' ');
+                strip.push_byte_capped(b' ', cap);
             }
             let sp = &self.spaces[i];
             if sp.active {
-                strip.push_byte(b'[');
+                strip.push_byte_capped(b'[', cap);
             }
-            strip.push_u32((sp.index as u32).saturating_add(1));
+            strip.push_u32_capped((sp.index as u32).saturating_add(1), cap);
             let label = sp.label_bytes();
             if !label.is_empty() {
-                strip.push_byte(b':');
-                strip.push_utf8_bytes(label);
+                strip.push_byte_capped(b':', cap);
+                strip.push_utf8_bytes_capped(label, cap);
             }
             if sp.urgent {
-                strip.push_byte(b'!');
+                strip.push_byte_capped(b'!', cap);
             }
             if sp.active {
-                strip.push_byte(b']');
+                strip.push_byte_capped(b']', cap);
             }
             i += 1;
         }
@@ -971,7 +993,7 @@ impl StatusPillBar {
     /// Format the compact Active Space pill strip (e.g. `"[1:Main] 2:Code 3:Web!"`).
     pub fn format_space_strip(&self) -> StripText {
         let mut strip = StripText::new();
-        self.write_space_strip_into(&mut strip);
+        self.write_space_strip_into(&mut strip, STRIP_TEXT_CAP);
         strip
     }
 
@@ -988,11 +1010,12 @@ impl StatusPillBar {
     }
 
     /// Write the full single-line SilkBar status summary directly into `out`,
-    /// avoiding intermediate stack buffers and redundant UTF-8 scans.
+    /// capping the Space strip at [`STRIP_TEXT_CAP`] (matching [`Self::format_space_strip`])
+    /// so telemetry pills are never crowded out, with zero intermediate stack buffers.
     pub fn write_summary_into(&self, out: &mut SummaryText) {
         out.clear();
         if self.space_count > 0 {
-            self.write_space_strip_into(out);
+            self.write_space_strip_into(out, STRIP_TEXT_CAP);
             if !out.is_empty() {
                 out.push_ascii(b" | ");
             }
@@ -1495,5 +1518,48 @@ mod tests {
             bar.dnd_pill().as_str(),
         );
         assert_eq!(s1.as_str(), expected);
+    }
+
+    #[test]
+    fn long_space_labels_cap_strip_at_192_preserving_telemetry_pills() {
+        for label in ["Workspace_12", "LongSpaceLabel16", "Ümlaut_日本語"] {
+            let mut bar = StatusPillBar::new();
+            let mut spaces = [SpacePillEntry::empty(); MAX_SPACES];
+            for i in 0..MAX_SPACES {
+                spaces[i] = SpacePillEntry::new(i as u8, label, i == 0, i == 12, 1);
+            }
+            bar.set_spaces(&spaces);
+            bar.update_network(NetworkTelemetry {
+                kind: NetworkKind::Wifi { signal_pct: 92 },
+                captive_portal: false,
+            });
+            bar.update_audio(AudioTelemetry {
+                route: AudioRoute::Usb,
+                volume_pct: 60,
+                muted: false,
+                peak_level: 30,
+            });
+            bar.update_battery(BatteryTelemetry {
+                percent: 77,
+                charge_state: BatteryChargeState::Discharging,
+                raw_eta_mins: Some(185),
+                profile: PowerProfile::Balanced,
+            });
+            bar.update_dnd(DndTelemetry { enabled: true, suppressed_count: 0 });
+
+            let strip = bar.format_space_strip();
+            assert!(strip.len() <= STRIP_TEXT_CAP);
+            let summary = bar.format_summary();
+            let expected = format!(
+                "{} | {} | {} | {} | {}",
+                strip.as_str(),
+                bar.network_pill().as_str(),
+                bar.audio_pill().as_str(),
+                bar.battery_pill().as_str(),
+                bar.dnd_pill().as_str(),
+            );
+            assert_eq!(summary.as_str(), expected);
+            assert!(summary.as_str().ends_with("| WIFI 92% | USB 60% [||..] | 77% 3h05m [B] | DND"));
+        }
     }
 }
