@@ -237,14 +237,300 @@ pub static ALL: [Def; 26] = [
     Def { name: "jp", label: "JA", title: "Japanese (Romaji)", rows: [US_R0, US_R1, US_R2, US_R3] },
 ];
 
+/// Maximum scancode populated by any layout (0x56 = LSGT, 0x4E = KP+, 0x39 = Space).
+pub(crate) const TABLE_LEN: usize = 0x57;
+
+/// Pre-compiled scancode table for a layout (zero runtime string parsing or copying).
+pub(crate) struct CompiledLayout {
+    /// Four levels per scancode; level 3 already falls back to level 2 when empty.
+    pub(crate) table: [[crate::Sym; 4]; TABLE_LEN],
+    /// Pre-resolved US shortcut scancode for every scancode < TABLE_LEN.
+    pub(crate) shortcut: [u8; TABLE_LEN],
+    /// Bit `c` is 1 iff `table[c][0]` is alphabetic and `table[c][1] != table[c][0]`.
+    pub(crate) caps_mask: u128,
+    /// True when the layout has no AltGr (level 2) entries, so Right Alt is Compose.
+    pub(crate) alt_gr_composes: bool,
+}
+
+const fn decode_utf8_at(bytes: &[u8], i: usize) -> (char, usize) {
+    let b0 = bytes[i];
+    let (cp, len) = if b0 < 0x80 {
+        (b0 as u32, 1)
+    } else if b0 < 0xE0 {
+        let cp = (((b0 & 0x1F) as u32) << 6) | ((bytes[i + 1] & 0x3F) as u32);
+        (cp, 2)
+    } else if b0 < 0xF0 {
+        let cp = (((b0 & 0x0F) as u32) << 12)
+            | (((bytes[i + 1] & 0x3F) as u32) << 6)
+            | ((bytes[i + 2] & 0x3F) as u32);
+        (cp, 3)
+    } else {
+        let cp = (((b0 & 0x07) as u32) << 18)
+            | (((bytes[i + 1] & 0x3F) as u32) << 12)
+            | (((bytes[i + 2] & 0x3F) as u32) << 6)
+            | ((bytes[i + 3] & 0x3F) as u32);
+        (cp, 4)
+    };
+    match char::from_u32(cp) {
+        Some(c) => (c, i + len),
+        None => panic!("invalid UTF-8 in layout definition"),
+    }
+}
+
+/// Const-evaluable Unicode `Alphabetic` classification covering all scripts in `ALL`.
+const fn is_alphabetic_const(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x0041..=0x005A
+        | 0x0061..=0x007A
+        | 0x00AA
+        | 0x00B5
+        | 0x00BA
+        | 0x00C0..=0x00D6
+        | 0x00D8..=0x00F6
+        | 0x00F8..=0x024F
+        | 0x0370..=0x0373
+        | 0x0376..=0x0377
+        | 0x037B..=0x037D
+        | 0x037F
+        | 0x0386
+        | 0x0388..=0x038A
+        | 0x038C
+        | 0x038E..=0x03A1
+        | 0x03A3..=0x03F5
+        | 0x03F7..=0x0481
+        | 0x048A..=0x052F
+        | 0x05D0..=0x05EA
+        | 0x0620..=0x064A
+        | 0x066E..=0x066F
+        | 0x0671..=0x06D3
+        | 0x10A0..=0x10FA
+        | 0x1E00..=0x1EFF
+        | 0xFE70..=0xFEFC
+    )
+}
+
+const fn sym_eq(a: crate::Sym, b: crate::Sym) -> bool {
+    match (a, b) {
+        (crate::Sym::None, crate::Sym::None) => true,
+        (crate::Sym::Char(x), crate::Sym::Char(y)) => x == y,
+        (crate::Sym::Dead(x), crate::Sym::Dead(y)) => x == y,
+        _ => false,
+    }
+}
+
+const fn build_us_code_lut() -> [u8; 128] {
+    let rows = [US_R0, US_R1, US_R2, US_R3];
+    let mut lut = [0u8; 128];
+    let mut r = 0;
+    while r < 4 {
+        let bytes = rows[r].as_bytes();
+        let codes = ROW_CODES[r];
+        let mut pos = 0;
+        let mut k = 0;
+        while k < codes.len() {
+            assert!(pos < bytes.len(), "US row too short");
+            let b = bytes[pos];
+            assert!(b < 128, "US plain key must be ASCII");
+            assert!(lut[b as usize] == 0, "duplicate US plain key");
+            assert!(codes[k] != 0, "US key code cannot be 0");
+            lut[b as usize] = codes[k];
+            while pos < bytes.len() && bytes[pos] != b' ' {
+                pos += 1;
+            }
+            if pos < bytes.len() {
+                pos += 1;
+            }
+            k += 1;
+        }
+        assert!(pos == bytes.len(), "US row trailing keys");
+        r += 1;
+    }
+    lut
+}
+
+const US_CODE_LUT: [u8; 128] = build_us_code_lut();
+
+const fn compile_one(def: &Def) -> CompiledLayout {
+    let mut table = [[crate::Sym::None; 4]; TABLE_LEN];
+    let mut r = 0;
+    while r < 4 {
+        let bytes = def.rows[r].as_bytes();
+        let codes = ROW_CODES[r];
+        let mut pos = 0;
+        let mut k = 0;
+        while k < codes.len() {
+            assert!(pos < bytes.len(), "layout row missing key");
+            let code = codes[k] as usize;
+            assert!(code < TABLE_LEN, "scancode exceeds TABLE_LEN");
+            let mut key_end = pos;
+            while key_end < bytes.len() && bytes[key_end] != b' ' {
+                key_end += 1;
+            }
+            let mut p = pos;
+            let mut level = 0;
+            while p < key_end {
+                assert!(level < 4, "layout key has > 4 levels");
+                let (ch, next_p) = decode_utf8_at(bytes, p);
+                table[code][level] = crate::decode_level(ch);
+                p = next_p;
+                level += 1;
+            }
+            assert!(!sym_eq(table[code][0], crate::Sym::None), "layout key missing level 0");
+            pos = if key_end < bytes.len() { key_end + 1 } else { key_end };
+            k += 1;
+        }
+        assert!(pos == bytes.len(), "layout row has extra keys");
+        r += 1;
+    }
+
+    let mut alt_gr_composes = true;
+    let mut c = 0;
+    while c < TABLE_LEN {
+        if !sym_eq(table[c][2], crate::Sym::None) {
+            alt_gr_composes = false;
+        }
+        c += 1;
+    }
+
+    table[crate::code::SPACE as usize] = [
+        crate::Sym::Char(' '),
+        crate::Sym::Char(' '),
+        crate::Sym::Char('\u{a0}'),
+        crate::Sym::Char('\u{a0}'),
+    ];
+    table[crate::code::KEYPAD_STAR as usize] = [crate::Sym::Char('*'); 4];
+    table[crate::code::KEYPAD_MINUS as usize] = [crate::Sym::Char('-'); 4];
+    table[crate::code::KEYPAD_PLUS as usize] = [crate::Sym::Char('+'); 4];
+
+    let mut shortcut = [0u8; TABLE_LEN];
+    let mut caps_mask = 0u128;
+    let mut code = 0;
+    while code < TABLE_LEN {
+        // Pre-resolve Shift+AltGr fallback to AltGr so sym() is branchless.
+        if sym_eq(table[code][3], crate::Sym::None) {
+            table[code][3] = table[code][2];
+        }
+        shortcut[code] = code as u8;
+        if let crate::Sym::Char(ch) = table[code][0] {
+            if is_alphabetic_const(ch) && !sym_eq(table[code][1], table[code][0]) {
+                caps_mask |= 1u128 << code;
+            }
+            if ch.is_ascii_lowercase() {
+                let mapped = US_CODE_LUT[ch as usize];
+                if mapped != 0 {
+                    shortcut[code] = mapped;
+                }
+            }
+        }
+        code += 1;
+    }
+
+    CompiledLayout { table, shortcut, caps_mask, alt_gr_composes }
+}
+
+const fn compile_all() -> [CompiledLayout; ALL.len()] {
+    const EMPTY: CompiledLayout = CompiledLayout {
+        table: [[crate::Sym::None; 4]; TABLE_LEN],
+        shortcut: [0u8; TABLE_LEN],
+        caps_mask: 0,
+        alt_gr_composes: true,
+    };
+    let mut out = [EMPTY; ALL.len()];
+    let mut i = 0;
+    while i < ALL.len() {
+        out[i] = compile_one(&ALL[i]);
+        i += 1;
+    }
+    out
+}
+
+pub(crate) static COMPILED: [CompiledLayout; ALL.len()] = compile_all();
+
+const fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    let mut i = 0;
+    let min = if a.len() < b.len() { a.len() } else { b.len() };
+    while i < min {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+const fn build_name_index() -> ([(&'static str, u8); ALL.len()], [(u8, u8); 26]) {
+    let mut sorted = [("", 0u8); ALL.len()];
+    let mut i = 0;
+    while i < ALL.len() {
+        let name = ALL[i].name;
+        assert!(!name.is_empty() && name.as_bytes()[0].is_ascii_lowercase());
+        sorted[i] = (name, i as u8);
+        i += 1;
+    }
+    // Insertion sort by name bytes at compile time.
+    let mut a = 1;
+    while a < ALL.len() {
+        let key = sorted[a];
+        let mut b = a;
+        while b > 0 && bytes_lt(key.0.as_bytes(), sorted[b - 1].0.as_bytes()) {
+            sorted[b] = sorted[b - 1];
+            b -= 1;
+        }
+        sorted[b] = key;
+        a += 1;
+    }
+    let mut buckets = [(0u8, 0u8); 26];
+    let mut letter = 0usize;
+    while letter < 26 {
+        let target = b'a' + letter as u8;
+        let mut start = 0usize;
+        while start < ALL.len() && sorted[start].0.as_bytes()[0] < target {
+            start += 1;
+        }
+        let mut end = start;
+        while end < ALL.len() && sorted[end].0.as_bytes()[0] == target {
+            end += 1;
+        }
+        buckets[letter] = (start as u8, end as u8);
+        letter += 1;
+    }
+    (sorted, buckets)
+}
+
+const NAME_INDEX: ([(&'static str, u8); ALL.len()], [(u8, u8); 26]) = build_name_index();
+
 /// The key code that types `letter` (a-z) on a US keyboard.
+#[inline]
 pub fn us_code(letter: char) -> Option<u8> {
-    for (row, codes) in [US_R0, US_R1, US_R2, US_R3].iter().zip(ROW_CODES) {
-        for (key, &code) in row.split(' ').zip(codes) {
-            if key.starts_with(letter) { return Some(code); }
+    let u = letter as u32;
+    if u < 128 {
+        let c = US_CODE_LUT[u as usize];
+        if c != 0 {
+            return Some(c);
         }
     }
     None
 }
 
-pub fn by_name(name: &str) -> Option<usize> { ALL.iter().position(|d| d.name == name) }
+#[inline]
+pub fn by_name(name: &str) -> Option<usize> {
+    let bytes = name.as_bytes();
+    let first = *bytes.first()?;
+    let bucket_idx = first.wrapping_sub(b'a');
+    if bucket_idx >= 26 {
+        return None;
+    }
+    let (lo, hi) = NAME_INDEX.1[bucket_idx as usize];
+    let mut i = lo as usize;
+    let end = hi as usize;
+    while i < end {
+        let (cand, idx) = NAME_INDEX.0[i];
+        if cand.as_bytes() == bytes {
+            return Some(idx as usize);
+        }
+        i += 1;
+    }
+    None
+}
