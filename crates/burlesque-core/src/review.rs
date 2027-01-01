@@ -16,7 +16,7 @@ use sex_font::Weight;
 use crate::deck::Deck;
 use crate::elements::{Background, SlideElement};
 use crate::layout::SlideLayout;
-use crate::render::draw_text_run;
+use crate::render::{div_255_round, draw_text_run};
 
 /// Severity level of a deck review issue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,29 +144,65 @@ impl ReviewReport {
     }
 }
 
+/// Exact WCAG 2.1 sRGB-to-linear transfer LUT for all 256 8-bit channel values.
+/// Eliminates 3x `libm::powf(..., 2.4)` calls per `relative_luminance`.
+const SRGB_LINEAR_LUT: [f32; 256] = [
+    0.0, 0.000303526991, 0.000607053982, 0.000910580973, 0.00121410796, 0.00151763496, 0.00182116195, 0.00212468882,
+    0.00242821593, 0.00273174304, 0.00303526991, 0.00334653584, 0.00367650739, 0.00402471703, 0.00439144205, 0.00477695372,
+    0.00518151699, 0.00560539216, 0.00604883349, 0.00651209103, 0.00699541066, 0.00749903219, 0.00802319311, 0.00856812578,
+    0.00913405884, 0.00972121768, 0.010329823, 0.0109600946, 0.0116122449, 0.0122864889, 0.0129830325, 0.0137020834,
+    0.0144438446, 0.0152085163, 0.0159962941, 0.0168073773, 0.017641956, 0.0185002219, 0.0193823632, 0.0202885643,
+    0.0212190114, 0.0221738853, 0.0231533684, 0.024157634, 0.0251868609, 0.0262412224, 0.0273208935, 0.02842604,
+    0.0295568351, 0.0307134446, 0.0318960324, 0.0331047662, 0.0343398079, 0.0356013142, 0.0368894525, 0.0382043719,
+    0.0395462364, 0.0409151986, 0.0423114114, 0.043735031, 0.045186203, 0.0466650873, 0.0481718257, 0.0497065671,
+    0.0512694642, 0.0528606512, 0.0544802807, 0.0561284944, 0.0578054376, 0.0595112443, 0.0612460598, 0.063010022,
+    0.0648032725, 0.0666259453, 0.0684781745, 0.0703601018, 0.0722718537, 0.0742135718, 0.0761853904, 0.0781874284,
+    0.0802198276, 0.0822827145, 0.0843762159, 0.0865004659, 0.088655591, 0.090841718, 0.0930589661, 0.0953074694,
+    0.0975873545, 0.0998987332, 0.10224174, 0.104616493, 0.107023105, 0.109461717, 0.111932434, 0.114435382,
+    0.116970673, 0.119538434, 0.122138776, 0.124771819, 0.127437681, 0.130136475, 0.13286832, 0.135633335,
+    0.138431624, 0.141263291, 0.144128472, 0.147027269, 0.149959788, 0.152926162, 0.155926466, 0.158960834,
+    0.162029386, 0.165132195, 0.168269396, 0.171441108, 0.174647406, 0.177888423, 0.18116425, 0.18447499,
+    0.187820777, 0.191201687, 0.194617838, 0.198069319, 0.20155625, 0.205078736, 0.208636865, 0.212230757,
+    0.215860531, 0.219526231, 0.223227978, 0.226965904, 0.23074007, 0.23455061, 0.238397598, 0.242281154,
+    0.246201351, 0.25015831, 0.254152119, 0.258182883, 0.262250692, 0.266355634, 0.270497829, 0.274677336,
+    0.278894305, 0.283148766, 0.287440866, 0.291770667, 0.296138287, 0.300543815, 0.304987341, 0.309468955,
+    0.313988745, 0.318546802, 0.323143244, 0.327778131, 0.332451552, 0.337163657, 0.341914445, 0.346704096,
+    0.351532638, 0.356400162, 0.361306816, 0.366252631, 0.371237695, 0.376262158, 0.38132605, 0.386429459,
+    0.391572505, 0.396755248, 0.401977807, 0.407240242, 0.412542641, 0.417885095, 0.423267692, 0.428690523,
+    0.434153676, 0.439657211, 0.445201218, 0.450785816, 0.456411034, 0.462077022, 0.467783809, 0.473531514,
+    0.479320198, 0.48514995, 0.491020888, 0.496933013, 0.502886474, 0.50888133, 0.514917672, 0.520995617,
+    0.527115166, 0.533276439, 0.539479494, 0.545724511, 0.55201143, 0.55834043, 0.564711511, 0.571124852,
+    0.577580452, 0.584078431, 0.590618849, 0.597201824, 0.603827357, 0.610495567, 0.617206573, 0.623960435,
+    0.630757153, 0.637596905, 0.644479692, 0.651405632, 0.658374846, 0.665387332, 0.672443151, 0.679542482,
+    0.686685324, 0.693871796, 0.701101899, 0.708375812, 0.715693533, 0.723055124, 0.730460763, 0.73791045,
+    0.745404243, 0.752942204, 0.760524511, 0.768151164, 0.775822222, 0.783537805, 0.791297972, 0.799102724,
+    0.806952298, 0.814846575, 0.822785735, 0.830769897, 0.838799, 0.846873224, 0.854992628, 0.863157213,
+    0.871367097, 0.8796224, 0.887923121, 0.896269381, 0.904661179, 0.913098633, 0.921581864, 0.930110872,
+    0.938685715, 0.947306514, 0.955973327, 0.964686275, 0.973445296, 0.982250571, 0.991102099, 1.0,
+];
+
 /// Compute WCAG 2.1 relative luminance for an sRGB color in `[0.0, 1.0]`.
+#[inline]
 pub fn relative_luminance(c: Color) -> f32 {
-    fn channel(v: u8) -> f32 {
-        let s = v as f32 / 255.0;
-        if s <= 0.04045 {
-            s / 12.92
-        } else {
-            libm::powf((s + 0.055) / 1.055, 2.4)
-        }
-    }
-    0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    0.2126 * SRGB_LINEAR_LUT[c.r() as usize]
+        + 0.7152 * SRGB_LINEAR_LUT[c.g() as usize]
+        + 0.0722 * SRGB_LINEAR_LUT[c.b() as usize]
 }
 
 /// Alpha-composite `fg` over opaque `bg` to obtain the effective rendered foreground color.
+#[inline]
 pub fn composite_over(fg: Color, bg: Color) -> Color {
-    let a = fg.a() as f32 / 255.0;
-    if a >= 0.999 {
+    let a = fg.a() as u32;
+    if a == 255 {
         return Color::rgb(fg.r(), fg.g(), fg.b());
     }
-    let inv = 1.0 - a;
-    let r = (fg.r() as f32 * a + bg.r() as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
-    let g = (fg.g() as f32 * a + bg.g() as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
-    let b = (fg.b() as f32 * a + bg.b() as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+    if a == 0 {
+        return Color::rgb(bg.r(), bg.g(), bg.b());
+    }
+    let inv = 255 - a;
+    let r = div_255_round(fg.r() as u32 * a + bg.r() as u32 * inv) as u8;
+    let g = div_255_round(fg.g() as u32 * a + bg.g() as u32 * inv) as u8;
+    let b = div_255_round(fg.b() as u32 * a + bg.b() as u32 * inv) as u8;
     Color::rgb(r, g, b)
 }
 
@@ -204,12 +240,31 @@ fn worst_contrast_against_slide(fg: Color, elem_bg: Option<Color>, slide_bg: (Co
 }
 
 fn is_placeholder_sentinel(text: &str) -> bool {
-    let clean = text.trim().to_ascii_lowercase();
+    let clean = text.trim();
     clean.is_empty()
-        || clean == "click to add title"
-        || clean == "click to add subtitle"
-        || clean == "click to add text"
-        || clean == "[placeholder]"
+        || clean.eq_ignore_ascii_case("click to add title")
+        || clean.eq_ignore_ascii_case("click to add subtitle")
+        || clean.eq_ignore_ascii_case("click to add text")
+        || clean.eq_ignore_ascii_case("[placeholder]")
+}
+
+fn textbox_is_placeholder(tb: &crate::elements::TextBox) -> bool {
+    // Fast path: check total trimmed length without allocating a String when clearly non-sentinel.
+    let mut non_ws_bytes = 0usize;
+    for p in &tb.paragraphs {
+        for r in &p.runs {
+            let t = r.text.trim();
+            non_ws_bytes += t.len();
+            if non_ws_bytes > 24 {
+                return false;
+            }
+        }
+    }
+    if non_ws_bytes == 0 {
+        return true;
+    }
+    let text = tb.plain_text();
+    is_placeholder_sentinel(&text)
 }
 
 /// Lint a presentation deck for layout overflow, WCAG contrast, empty placeholders, and missing images.
@@ -276,8 +331,7 @@ pub fn review_deck(deck: &Deck) -> ReviewReport {
             // 2. Element-specific checks
             match elem {
                 SlideElement::TextBox(tb) => {
-                    let text = tb.plain_text();
-                    if is_placeholder_sentinel(&text) {
+                    if textbox_is_placeholder(tb) {
                         issues.push(ReviewIssue {
                             severity: IssueSeverity::Warning,
                             kind: ReviewIssueKind::EmptyPlaceholder,
@@ -507,18 +561,33 @@ pub fn render_review_toast(report: &ReviewReport, buffer: &mut [u32], width: u32
 
 pub(crate) fn write_escaped_json_str(s: &str, out: &mut String) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            i += 1;
+            continue;
         }
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            c => {
+                let _ = core::fmt::write(out, format_args!("\\u{:04x}", c as u32));
+            }
+        }
+        i += 1;
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }

@@ -97,10 +97,8 @@ impl ChartElement {
 /// Series colours when a chart names none: the theme's two accents, then these.
 const MORE: [u32; 6] = [0x4E79A7, 0xF28E2B, 0x59A14F, 0xB07AA1, 0xEDC948, 0x76B7B2];
 
-pub fn series_color(i: usize, s: &ChartSeries, accents: (Color, Color)) -> Color {
-    if let Some(c) = s.color {
-        return c;
-    }
+#[inline]
+fn palette_color(i: usize, accents: (Color, Color)) -> Color {
     match i {
         0 => accents.0,
         1 => accents.1,
@@ -109,6 +107,13 @@ pub fn series_color(i: usize, s: &ChartSeries, accents: (Color, Color)) -> Color
             Color::rgba((v >> 16) as u8, (v >> 8) as u8, v as u8, 255)
         }
     }
+}
+
+pub fn series_color(i: usize, s: &ChartSeries, accents: (Color, Color)) -> Color {
+    if let Some(c) = s.color {
+        return c;
+    }
+    palette_color(i, accents)
 }
 
 // ---- Reading ---------------------------------------------------------------
@@ -226,47 +231,79 @@ pub fn parse_chart_xml(xml: &str) -> Option<ChartData> {
 
 // ---- Writing ---------------------------------------------------------------
 
-fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => o.push_str("&amp;"),
-            '<' => o.push_str("&lt;"),
-            '>' => o.push_str("&gt;"),
-            '"' => o.push_str("&quot;"),
-            _ => o.push(c),
+fn write_esc(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rep = match bytes[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
         }
+        out.push_str(rep);
+        i += 1;
+        start = i;
     }
-    o
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+fn write_num(v: f64, out: &mut String) {
+    if v.is_finite() && v == libm::trunc(v) && libm::fabs(v) < 1e15 {
+        let _ = core::fmt::write(out, format_args!("{}", v as i64));
+    } else {
+        let _ = core::fmt::write(out, format_args!("{}", v));
+    }
 }
 
 fn num(v: f64) -> String {
     if v.is_finite() && v == libm::trunc(v) && libm::fabs(v) < 1e15 { format!("{}", v as i64) } else { format!("{}", v) }
 }
 
-fn str_cache(items: &[String]) -> String {
-    let mut s = format!("<c:strLit><c:ptCount val=\"{}\"/>", items.len());
+fn write_str_cache(items: &[String], out: &mut String) {
+    let _ = core::fmt::write(out, format_args!("<c:strLit><c:ptCount val=\"{}\"/>", items.len()));
     for (i, v) in items.iter().enumerate() {
-        s.push_str(&format!("<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", esc(v)));
+        let _ = core::fmt::write(out, format_args!("<c:pt idx=\"{i}\"><c:v>"));
+        write_esc(v, out);
+        out.push_str("</c:v></c:pt>");
     }
-    s.push_str("</c:strLit>");
-    s
+    out.push_str("</c:strLit>");
 }
 
-fn num_cache(items: &[f64]) -> String {
-    let mut s = format!("<c:numLit><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>", items.len());
+fn write_num_cache(items: &[f64], out: &mut String) {
+    let _ = core::fmt::write(
+        out,
+        format_args!("<c:numLit><c:formatCode>General</c:formatCode><c:ptCount val=\"{}\"/>", items.len()),
+    );
     for (i, v) in items.iter().enumerate() {
-        s.push_str(&format!("<c:pt idx=\"{i}\"><c:v>{}</c:v></c:pt>", num(*v)));
+        let _ = core::fmt::write(out, format_args!("<c:pt idx=\"{i}\"><c:v>"));
+        write_num(*v, out);
+        out.push_str("</c:v></c:pt>");
     }
-    s.push_str("</c:numLit>");
-    s
+    out.push_str("</c:numLit>");
 }
 
 /// A chart part for `data`, numbers inline (literal caches, no workbook).
 pub fn chart_xml(data: &ChartData, accents: (Color, Color)) -> String {
-    let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><c:chart>");
+    let est_pts: usize = data.series.iter().map(|s| s.values.len() + s.x_values.len()).sum();
+    let mut x = String::with_capacity(1024 + est_pts * 40 + data.categories.len() * 32);
+    x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><c:chart>");
     match &data.title {
-        Some(t) => x.push_str(&format!("<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title><c:autoTitleDeleted val=\"0\"/>", esc(t))),
+        Some(t) => {
+            x.push_str("<c:title><c:tx><c:rich><a:bodyPr/><a:p><a:r><a:t>");
+            write_esc(t, &mut x);
+            x.push_str("</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title><c:autoTitleDeleted val=\"0\"/>");
+        }
         None => x.push_str("<c:autoTitleDeleted val=\"1\"/>"),
     }
     x.push_str("<c:plotArea><c:layout/>");
@@ -275,37 +312,66 @@ pub fn chart_xml(data: &ChartData, accents: (Color, Color)) -> String {
         ChartGrouping::Stacked => "stacked",
         ChartGrouping::PercentStacked => "percentStacked",
     };
-    let (tag, head, axes) = match data.kind {
-        ChartKind::Bar | ChartKind::Column => (
-            "barChart",
-            format!("<c:barDir val=\"{}\"/><c:grouping val=\"{grouping}\"/><c:varyColors val=\"0\"/>", if data.kind == ChartKind::Bar { "bar" } else { "col" }),
-            true,
-        ),
-        ChartKind::Line => ("lineChart", format!("<c:grouping val=\"{}\"/><c:varyColors val=\"0\"/>", if data.grouping == ChartGrouping::Clustered { "standard" } else { grouping }), true),
-        ChartKind::Area => ("areaChart", format!("<c:grouping val=\"{}\"/><c:varyColors val=\"0\"/>", if data.grouping == ChartGrouping::Clustered { "standard" } else { grouping }), true),
-        ChartKind::Pie => ("pieChart", String::from("<c:varyColors val=\"1\"/>"), false),
-        ChartKind::Doughnut => ("doughnutChart", String::from("<c:varyColors val=\"1\"/>"), false),
-        ChartKind::Scatter => ("scatterChart", String::from("<c:scatterStyle val=\"lineMarker\"/><c:varyColors val=\"0\"/>"), true),
+    let (tag, axes) = match data.kind {
+        ChartKind::Bar | ChartKind::Column => ("barChart", true),
+        ChartKind::Line => ("lineChart", true),
+        ChartKind::Area => ("areaChart", true),
+        ChartKind::Pie => ("pieChart", false),
+        ChartKind::Doughnut => ("doughnutChart", false),
+        ChartKind::Scatter => ("scatterChart", true),
     };
-    x.push_str(&format!("<c:{tag}>{head}"));
+    let _ = core::fmt::write(&mut x, format_args!("<c:{tag}>"));
+    match data.kind {
+        ChartKind::Bar | ChartKind::Column => {
+            let dir = if data.kind == ChartKind::Bar { "bar" } else { "col" };
+            let _ = core::fmt::write(
+                &mut x,
+                format_args!("<c:barDir val=\"{dir}\"/><c:grouping val=\"{grouping}\"/><c:varyColors val=\"0\"/>"),
+            );
+        }
+        ChartKind::Line | ChartKind::Area => {
+            let g = if data.grouping == ChartGrouping::Clustered { "standard" } else { grouping };
+            let _ = core::fmt::write(
+                &mut x,
+                format_args!("<c:grouping val=\"{g}\"/><c:varyColors val=\"0\"/>"),
+            );
+        }
+        ChartKind::Pie | ChartKind::Doughnut => x.push_str("<c:varyColors val=\"1\"/>"),
+        ChartKind::Scatter => x.push_str("<c:scatterStyle val=\"lineMarker\"/><c:varyColors val=\"0\"/>"),
+    }
     for (i, s) in data.series.iter().enumerate() {
         let c = series_color(i, s, accents);
-        x.push_str(&format!("<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/><c:tx><c:v>{}</c:v></c:tx>", esc(&s.name)));
+        let _ = core::fmt::write(&mut x, format_args!("<c:ser><c:idx val=\"{i}\"/><c:order val=\"{i}\"/><c:tx><c:v>"));
+        write_esc(&s.name, &mut x);
+        x.push_str("</c:v></c:tx>");
         if !matches!(data.kind, ChartKind::Pie | ChartKind::Doughnut) || s.color.is_some() {
-            let fill = format!("<a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill>", c.r(), c.g(), c.b());
             if matches!(data.kind, ChartKind::Line | ChartKind::Scatter) {
-                x.push_str(&format!("<c:spPr><a:ln w=\"28575\">{fill}</a:ln></c:spPr>"));
+                let _ = core::fmt::write(
+                    &mut x,
+                    format_args!("<c:spPr><a:ln w=\"28575\"><a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill></a:ln></c:spPr>", c.r(), c.g(), c.b()),
+                );
             } else {
-                x.push_str(&format!("<c:spPr>{fill}</c:spPr>"));
+                let _ = core::fmt::write(
+                    &mut x,
+                    format_args!("<c:spPr><a:solidFill><a:srgbClr val=\"{:02X}{:02X}{:02X}\"/></a:solidFill></c:spPr>", c.r(), c.g(), c.b()),
+                );
             }
         }
         if data.kind == ChartKind::Scatter {
-            x.push_str(&format!("<c:xVal>{}</c:xVal><c:yVal>{}</c:yVal><c:smooth val=\"0\"/>", num_cache(&s.x_values), num_cache(&s.values)));
+            x.push_str("<c:xVal>");
+            write_num_cache(&s.x_values, &mut x);
+            x.push_str("</c:xVal><c:yVal>");
+            write_num_cache(&s.values, &mut x);
+            x.push_str("</c:yVal><c:smooth val=\"0\"/>");
         } else {
             if !data.categories.is_empty() {
-                x.push_str(&format!("<c:cat>{}</c:cat>", str_cache(&data.categories)));
+                x.push_str("<c:cat>");
+                write_str_cache(&data.categories, &mut x);
+                x.push_str("</c:cat>");
             }
-            x.push_str(&format!("<c:val>{}</c:val>", num_cache(&s.values)));
+            x.push_str("<c:val>");
+            write_num_cache(&s.values, &mut x);
+            x.push_str("</c:val>");
             if data.kind == ChartKind::Line {
                 x.push_str("<c:smooth val=\"0\"/>");
             }
@@ -326,16 +392,15 @@ pub fn chart_xml(data: &ChartData, accents: (Color, Color)) -> String {
     if axes {
         x.push_str("<c:axId val=\"1001\"/><c:axId val=\"1002\"/>");
     }
-    x.push_str(&format!("</c:{tag}>"));
+    let _ = core::fmt::write(&mut x, format_args!("</c:{tag}>"));
     if axes {
         let (cat_pos, val_pos) = if data.kind == ChartKind::Bar { ("l", "b") } else { ("b", "l") };
-        let first = if data.kind == ChartKind::Scatter {
-            format!("<c:valAx><c:axId val=\"1001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{cat_pos}\"/><c:crossAx val=\"1002\"/></c:valAx>")
+        if data.kind == ChartKind::Scatter {
+            let _ = core::fmt::write(&mut x, format_args!("<c:valAx><c:axId val=\"1001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{cat_pos}\"/><c:crossAx val=\"1002\"/></c:valAx>"));
         } else {
-            format!("<c:catAx><c:axId val=\"1001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{cat_pos}\"/><c:crossAx val=\"1002\"/></c:catAx>")
-        };
-        x.push_str(&first);
-        x.push_str(&format!("<c:valAx><c:axId val=\"1002\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{val_pos}\"/><c:majorGridlines/><c:crossAx val=\"1001\"/></c:valAx>"));
+            let _ = core::fmt::write(&mut x, format_args!("<c:catAx><c:axId val=\"1001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{cat_pos}\"/><c:crossAx val=\"1002\"/></c:catAx>"));
+        }
+        let _ = core::fmt::write(&mut x, format_args!("<c:valAx><c:axId val=\"1002\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"{val_pos}\"/><c:majorGridlines/><c:crossAx val=\"1001\"/></c:valAx>"));
     }
     x.push_str("</c:plotArea>");
     if data.legend {
@@ -398,17 +463,20 @@ pub fn paint_chart(c: &ChartElement, b: Rect, s: f32, accents: (Color, Color), f
             let (cx, cy) = (p.x + p.w / 2.0, p.y + p.h / 2.0);
             let r = (p.w.min(p.h) / 2.0).max(2.0);
             let mut a0 = -core::f32::consts::FRAC_PI_2;
+            let mut pts = Vec::with_capacity(128);
             for (i, v) in ser.values.iter().enumerate() {
                 if *v <= 0.0 {
                     continue;
                 }
                 let sweep = (*v / total) as f32 * core::f32::consts::TAU;
-                let pseudo = ChartSeries { name: String::new(), values: Vec::new(), x_values: Vec::new(), color: None };
-                let col = series_color(i, &pseudo, accents);
-                let mut pts = alloc::vec![(cx, cy)];
+                let col = palette_color(i, accents);
                 let steps = ((sweep / 0.05) as usize).clamp(2, 400);
+                pts.clear();
+                pts.reserve(steps + 2);
+                pts.push((cx, cy));
+                let inv_steps = sweep / steps as f32;
                 for k in 0..=steps {
-                    let a = a0 + sweep * k as f32 / steps as f32;
+                    let a = a0 + inv_steps * k as f32;
                     pts.push((cx + r * libm::cosf(a), cy + r * libm::sinf(a)));
                 }
                 canvas.poly(&pts, col);
@@ -452,27 +520,37 @@ pub fn paint_chart(c: &ChartElement, b: Rect, s: f32, accents: (Color, Color), f
             let stacked = d.grouping != ChartGrouping::Clustered;
             let percent = d.grouping == ChartGrouping::PercentStacked;
             let at = |ser: usize, i: usize| d.series.get(ser).and_then(|x| x.values.get(i)).copied().unwrap_or(0.0).max(0.0);
-            let sum = |i: usize| (0..d.series.len()).map(|k| at(k, i)).sum::<f64>();
+
+            // Precompute per-category totals once in O(S * C) instead of O(S^2 * C).
+            let mut cat_totals = if stacked {
+                let mut sums = alloc::vec![0.0f64; n_cat];
+                for ser in &d.series {
+                    for (i, &v) in ser.values.iter().enumerate() {
+                        if v > 0.0 {
+                            sums[i] += v;
+                        }
+                    }
+                }
+                sums
+            } else {
+                Vec::new()
+            };
             let top = if percent {
                 100.0
             } else if stacked {
-                nice_max((0..n_cat).map(sum).fold(0.0, f64::max))
+                nice_max(cat_totals.iter().copied().fold(0.0, f64::max))
             } else {
                 nice_max(d.series.iter().flat_map(|x| x.values.iter().copied()).fold(0.0, f64::max))
             };
-            // Value of series k at category i on the axis (stacked: its top edge).
-            let level = |k: usize, i: usize| -> (f64, f64) {
-                if !stacked {
-                    return (0.0, at(k, i));
+            if percent {
+                for s in &mut cat_totals {
+                    *s = s.max(f64::MIN_POSITIVE);
                 }
-                let below: f64 = (0..k).map(|j| at(j, i)).sum();
-                let (b, t) = (below, below + at(k, i));
-                if percent {
-                    let s = sum(i).max(f64::MIN_POSITIVE);
-                    (b / s * 100.0, t / s * 100.0)
-                } else {
-                    (b, t)
-                }
+            }
+            let mut cumulative = if stacked {
+                alloc::vec![0.0f64; n_cat]
+            } else {
+                Vec::new()
             };
             let horizontal = d.kind == ChartKind::Bar;
             if horizontal {
@@ -499,12 +577,35 @@ pub fn paint_chart(c: &ChartElement, b: Rect, s: f32, accents: (Color, Color), f
                     }
                 }
             }
+            let mut area_pts = if d.kind == ChartKind::Area {
+                Vec::with_capacity(n_cat * 2)
+            } else {
+                Vec::new()
+            };
+            let mut line_tops = if d.kind == ChartKind::Line {
+                Vec::with_capacity(n_cat)
+            } else {
+                Vec::new()
+            };
             for (k, ser) in d.series.iter().enumerate() {
                 let col = series_color(k, ser, accents);
                 match d.kind {
                     ChartKind::Bar | ChartKind::Column => {
                         for i in 0..n_cat {
-                            let (lo, hi) = level(k, i);
+                            let val = at(k, i);
+                            let (lo, hi) = if !stacked {
+                                (0.0, val)
+                            } else {
+                                let below = cumulative[i];
+                                let next = below + val;
+                                cumulative[i] = next;
+                                if percent {
+                                    let tot = cat_totals[i];
+                                    (below / tot * 100.0, next / tot * 100.0)
+                                } else {
+                                    (below, next)
+                                }
+                            };
                             let (lo, hi) = ((lo / top) as f32, (hi / top) as f32);
                             let slot = if stacked { 0 } else { k };
                             let off = band * 0.17 + bar * slot as f32;
@@ -524,22 +625,52 @@ pub fn paint_chart(c: &ChartElement, b: Rect, s: f32, accents: (Color, Color), f
                     ChartKind::Line | ChartKind::Area => {
                         let pt = |i: usize, v: f64| (p.x + band * (i as f32 + 0.5), p.bottom() - (v / top) as f32 * p.h);
                         if d.kind == ChartKind::Area {
-                            let mut pts = Vec::with_capacity(n_cat * 2);
+                            area_pts.clear();
                             for i in 0..n_cat {
-                                pts.push(pt(i, level(k, i).1));
+                                let val = at(k, i);
+                                let hi = if !stacked {
+                                    val
+                                } else {
+                                    let next = cumulative[i] + val;
+                                    if percent { next / cat_totals[i] * 100.0 } else { next }
+                                };
+                                area_pts.push(pt(i, hi));
                             }
                             for i in (0..n_cat).rev() {
-                                pts.push(pt(i, level(k, i).0));
+                                let lo = if !stacked {
+                                    0.0
+                                } else if percent {
+                                    cumulative[i] / cat_totals[i] * 100.0
+                                } else {
+                                    cumulative[i]
+                                };
+                                area_pts.push(pt(i, lo));
                             }
-                            canvas.poly(&pts, col);
+                            if stacked {
+                                for i in 0..n_cat {
+                                    cumulative[i] += at(k, i);
+                                }
+                            }
+                            canvas.poly(&area_pts, col);
                         } else {
+                            line_tops.clear();
+                            for i in 0..n_cat {
+                                let val = at(k, i);
+                                let hi = if !stacked {
+                                    val
+                                } else {
+                                    let next = cumulative[i] + val;
+                                    cumulative[i] = next;
+                                    if percent { next / cat_totals[i] * 100.0 } else { next }
+                                };
+                                line_tops.push(pt(i, hi));
+                            }
                             for i in 1..n_cat {
-                                let (x0, y0) = pt(i - 1, level(k, i - 1).1);
-                                let (x1, y1) = pt(i, level(k, i).1);
+                                let (x0, y0) = line_tops[i - 1];
+                                let (x1, y1) = line_tops[i];
                                 canvas.line(x0, y0, x1, y1, 2.5 * s, col);
                             }
-                            for i in 0..n_cat {
-                                let (x, y) = pt(i, level(k, i).1);
+                            for &(x, y) in &line_tops {
                                 canvas.dot(x, y, 3.0 * s, col);
                             }
                         }
@@ -553,16 +684,20 @@ pub fn paint_chart(c: &ChartElement, b: Rect, s: f32, accents: (Color, Color), f
         let pie = matches!(d.kind, ChartKind::Pie | ChartKind::Doughnut);
         let lx = p.right() + 14.0 * s;
         let mut ly = p.y + 8.0 * s;
-        let entries: Vec<(String, Color)> = if pie {
-            let pseudo = ChartSeries { name: String::new(), values: Vec::new(), x_values: Vec::new(), color: None };
-            d.categories.iter().enumerate().map(|(i, c)| (c.clone(), series_color(i, &pseudo, accents))).collect()
+        if pie {
+            for (i, name) in d.categories.iter().take(16).enumerate() {
+                let col = palette_color(i, accents);
+                canvas.rect(Rect::new(lx, ly, 10.0 * s, 10.0 * s), col);
+                canvas.text(name, lx + 16.0 * s, ly + 10.0 * s, 12.0 * s, fg, false);
+                ly += 20.0 * s;
+            }
         } else {
-            d.series.iter().enumerate().map(|(i, x)| (x.name.clone(), series_color(i, x, accents))).collect()
-        };
-        for (name, col) in entries.iter().take(16) {
-            canvas.rect(Rect::new(lx, ly, 10.0 * s, 10.0 * s), *col);
-            canvas.text(name, lx + 16.0 * s, ly + 10.0 * s, 12.0 * s, fg, false);
-            ly += 20.0 * s;
+            for (i, x) in d.series.iter().take(16).enumerate() {
+                let col = series_color(i, x, accents);
+                canvas.rect(Rect::new(lx, ly, 10.0 * s, 10.0 * s), col);
+                canvas.text(&x.name, lx + 16.0 * s, ly + 10.0 * s, 12.0 * s, fg, false);
+                ly += 20.0 * s;
+            }
         }
     }
 }

@@ -12,6 +12,7 @@
 //! font size, and opacity (fade-in / fade-out for unmatched objects) at any
 //! normalized progress `t` in `[0.0, 1.0]`.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -21,9 +22,9 @@ use sex_canvas::{round_rect_path, Canvas, Color, Rect};
 use crate::deck::{AspectRatio, Deck, Slide};
 use crate::elements::{Background, ShapeKind, SlideElement, StrokeStyle};
 use crate::render::{
-    blend_buffer_over_alpha, blend_over_fast, lerp, lerp_color, lerp_color_opt, lerp_stroke_opt,
-    render_master_chrome_with_ctx, render_single_element_with_ctx, render_text_box_with_ctx,
-    scale_rect, RenderContext,
+    blend_alpha_pixel_fast, blend_buffer_over_alpha, lerp, lerp_color, lerp_color_opt,
+    lerp_stroke_opt, premul_argb_fast, render_image_with_opacity, render_master_chrome_with_ctx,
+    render_single_element_with_ctx, render_text_box_with_ctx, scale_rect, RenderContext,
 };
 use crate::theme::Theme;
 
@@ -160,15 +161,21 @@ pub enum MorphFrameItem {
     },
 }
 
-fn effective_morph_key<'a>(elem: &'a SlideElement, meta: &'a ElementMeta) -> Option<&'a str> {
-    meta.morph_key
-        .as_deref()
+fn slide_morph_key<'a>(slide: &'a Slide, idx: usize, elem: &'a SlideElement) -> Option<&'a str> {
+    slide
+        .element_meta
+        .get(&idx)
+        .and_then(|m| m.morph_key.as_deref())
         .filter(|s| !s.trim().is_empty())
         .or_else(|| elem.magic_key().filter(|s| !s.trim().is_empty()))
 }
 
-fn effective_element_id<'a>(meta: &'a ElementMeta) -> Option<&'a str> {
-    meta.element_id.as_deref().filter(|s| !s.trim().is_empty())
+fn slide_element_id<'a>(slide: &'a Slide, idx: usize) -> Option<&'a str> {
+    slide
+        .element_meta
+        .get(&idx)
+        .and_then(|m| m.element_id.as_deref())
+        .filter(|s| !s.trim().is_empty())
 }
 
 fn shape_corner_radius(kind: ShapeKind) -> f32 {
@@ -215,39 +222,6 @@ fn normalize_tokens(text: &str) -> Vec<String> {
     out
 }
 
-fn text_affinity(a: &str, b: &str, title_a: &str, title_b: &str) -> f32 {
-    let ta = a.trim();
-    let tb = b.trim();
-    if ta.is_empty() || tb.is_empty() {
-        return 0.0;
-    }
-    if ta == tb {
-        return 1.0;
-    }
-    if !title_a.trim().is_empty() && ta == title_a.trim() && tb == title_b.trim() {
-        return 0.92;
-    }
-    if ta.eq_ignore_ascii_case(tb) {
-        return 0.95;
-    }
-    let toks_a = normalize_tokens(ta);
-    let toks_b = normalize_tokens(tb);
-    if toks_a.is_empty() || toks_b.is_empty() {
-        return 0.0;
-    }
-    let mut overlap = 0usize;
-    for tok in &toks_a {
-        if toks_b.iter().any(|other| other == tok) {
-            overlap += 1;
-        }
-    }
-    if overlap == 0 {
-        return 0.0;
-    }
-    let denom = toks_a.len().max(toks_b.len()) as f32;
-    (overlap as f32 / denom) * 0.85
-}
-
 fn spatial_affinity(a: Rect, b: Rect) -> f32 {
     let cax = a.x + a.w * 0.5;
     let cay = a.y + a.h * 0.5;
@@ -259,6 +233,42 @@ fn spatial_affinity(a: Rect, b: Rect) -> f32 {
     1.0 / (1.0 + dist / 400.0)
 }
 
+fn text_affinity_pre(
+    ta: &str,
+    toks_a: &[String],
+    tb: &str,
+    toks_b: &[String],
+    title_a_trimmed: &str,
+    title_b_trimmed: &str,
+) -> f32 {
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    if ta == tb {
+        return 1.0;
+    }
+    if !title_a_trimmed.is_empty() && ta == title_a_trimmed && tb == title_b_trimmed {
+        return 0.92;
+    }
+    if ta.eq_ignore_ascii_case(tb) {
+        return 0.95;
+    }
+    if toks_a.is_empty() || toks_b.is_empty() {
+        return 0.0;
+    }
+    let mut overlap = 0usize;
+    for tok in toks_a {
+        if toks_b.binary_search(tok).is_ok() {
+            overlap += 1;
+        }
+    }
+    if overlap == 0 {
+        return 0.0;
+    }
+    let denom = toks_a.len().max(toks_b.len()) as f32;
+    (overlap as f32 / denom) * 0.85
+}
+
 /// Computes deterministic object matching between `from_slide` and `to_slide`.
 pub fn compute_morph_plan(from_slide: &Slide, to_slide: &Slide) -> MorphPlan {
     let from_elems = &from_slide.elements;
@@ -268,21 +278,31 @@ pub fn compute_morph_plan(from_slide: &Slide, to_slide: &Slide) -> MorphPlan {
 
     let mut matched_from = vec![false; n_from];
     let mut matched_to = vec![false; n_to];
-    let mut pairs = Vec::new();
+    let mut pairs = Vec::with_capacity(n_from.min(n_to));
 
-    // Pass 1: Explicit morph_key / magic_key
-    for (i, ef) in from_elems.iter().enumerate() {
-        let mf = from_slide.element_meta(i);
-        let Some(kf) = effective_morph_key(ef, &mf) else {
-            continue;
-        };
-        for (j, et) in to_elems.iter().enumerate() {
-            if matched_to[j] {
+    // Pass 1: Explicit morph_key / magic_key — O((N + M) log M) via BTreeMap, zero String clones.
+    let mut to_by_morph_key: BTreeMap<&str, (usize, Vec<usize>)> = BTreeMap::new();
+    for (j, et) in to_elems.iter().enumerate() {
+        if let Some(kt) = slide_morph_key(to_slide, j, et) {
+            to_by_morph_key
+                .entry(kt)
+                .or_insert_with(|| (0, Vec::new()))
+                .1
+                .push(j);
+        }
+    }
+    if !to_by_morph_key.is_empty() {
+        for (i, ef) in from_elems.iter().enumerate() {
+            let Some(kf) = slide_morph_key(from_slide, i, ef) else {
                 continue;
-            }
-            let mt = to_slide.element_meta(j);
-            if let Some(kt) = effective_morph_key(et, &mt) {
-                if kf == kt {
+            };
+            if let Some((cursor, indices)) = to_by_morph_key.get_mut(kf) {
+                while *cursor < indices.len() && matched_to[indices[*cursor]] {
+                    *cursor += 1;
+                }
+                if *cursor < indices.len() {
+                    let j = indices[*cursor];
+                    *cursor += 1;
                     matched_from[i] = true;
                     matched_to[j] = true;
                     pairs.push(MorphPair {
@@ -291,115 +311,163 @@ pub fn compute_morph_plan(from_slide: &Slide, to_slide: &Slide) -> MorphPlan {
                         reason: MorphMatchReason::MorphKey,
                         affinity: 1.0,
                     });
-                    break;
                 }
             }
         }
     }
 
-    // Pass 2: Explicit element_id
-    for i in 0..n_from {
-        if matched_from[i] {
-            continue;
-        }
-        let mf = from_slide.element_meta(i);
-        let Some(id_f) = effective_element_id(&mf) else {
-            continue;
-        };
+    // Pass 2: Explicit element_id — O((N + M) log M) via BTreeMap, zero String clones.
+    if !from_slide.element_meta.is_empty() && !to_slide.element_meta.is_empty() {
+        let mut to_by_elem_id: BTreeMap<&str, (usize, Vec<usize>)> = BTreeMap::new();
         for j in 0..n_to {
             if matched_to[j] {
                 continue;
             }
-            let mt = to_slide.element_meta(j);
-            if let Some(id_t) = effective_element_id(&mt) {
-                if id_f == id_t {
-                    matched_from[i] = true;
-                    matched_to[j] = true;
-                    pairs.push(MorphPair {
-                        from_index: i,
-                        to_index: j,
-                        reason: MorphMatchReason::ElementId,
-                        affinity: 1.0,
-                    });
-                    break;
+            if let Some(id_t) = slide_element_id(to_slide, j) {
+                to_by_elem_id
+                    .entry(id_t)
+                    .or_insert_with(|| (0, Vec::new()))
+                    .1
+                    .push(j);
+            }
+        }
+        if !to_by_elem_id.is_empty() {
+            for i in 0..n_from {
+                if matched_from[i] {
+                    continue;
+                }
+                let Some(id_f) = slide_element_id(from_slide, i) else {
+                    continue;
+                };
+                if let Some((cursor, indices)) = to_by_elem_id.get_mut(id_f) {
+                    while *cursor < indices.len() && matched_to[indices[*cursor]] {
+                        *cursor += 1;
+                    }
+                    if *cursor < indices.len() {
+                        let j = indices[*cursor];
+                        *cursor += 1;
+                        matched_from[i] = true;
+                        matched_to[j] = true;
+                        pairs.push(MorphPair {
+                            from_index: i,
+                            to_index: j,
+                            reason: MorphMatchReason::ElementId,
+                            affinity: 1.0,
+                        });
+                    }
                 }
             }
         }
     }
 
-    // Pass 3: Automatic TextBox / label affinity (best-scoring candidate >= 0.40)
-    for (i, ef) in from_elems.iter().enumerate() {
-        if matched_from[i] {
+    // Pass 3: Automatic TextBox / label affinity (best-scoring candidate >= 0.40).
+    // Pre-extract plain text and normalized tokens ONCE per unmatched TextBox.
+    let mut to_textboxes: Vec<(usize, String, Vec<String>)> = Vec::new();
+    for (j, et) in to_elems.iter().enumerate() {
+        if matched_to[j] {
             continue;
         }
-        let SlideElement::TextBox(tbf) = ef else {
-            continue;
-        };
-        let tf = tbf.plain_text();
-        let mut best: Option<(usize, f32)> = None;
-        for (j, et) in to_elems.iter().enumerate() {
-            if matched_to[j] {
+        if let SlideElement::TextBox(tbt) = et {
+            let plain = tbt.plain_text();
+            let trimmed = plain.trim();
+            let mut toks = normalize_tokens(trimmed);
+            toks.sort_unstable();
+            to_textboxes.push((j, String::from(trimmed), toks));
+        }
+    }
+    if !to_textboxes.is_empty() {
+        let title_a = from_slide.title.trim();
+        let title_b = to_slide.title.trim();
+        for (i, ef) in from_elems.iter().enumerate() {
+            if matched_from[i] {
                 continue;
             }
-            let SlideElement::TextBox(tbt) = et else {
+            let SlideElement::TextBox(tbf) = ef else {
                 continue;
             };
-            let score = text_affinity(&tf, &tbt.plain_text(), &from_slide.title, &to_slide.title);
-            if score >= 0.40 && best.map_or(true, |(_, bs)| score > bs) {
-                best = Some((j, score));
+            let plain_f = tbf.plain_text();
+            let tf = plain_f.trim();
+            if tf.is_empty() {
+                continue;
             }
-        }
-        if let Some((j, score)) = best {
-            matched_from[i] = true;
-            matched_to[j] = true;
-            pairs.push(MorphPair {
-                from_index: i,
-                to_index: j,
-                reason: MorphMatchReason::TextAffinity,
-                affinity: score,
-            });
+            let toks_f = normalize_tokens(tf);
+            let mut best: Option<(usize, f32)> = None;
+            for (j, tt, toks_t) in &to_textboxes {
+                if matched_to[*j] {
+                    continue;
+                }
+                let score = text_affinity_pre(tf, &toks_f, tt, toks_t, title_a, title_b);
+                if score >= 0.40 && best.map_or(true, |(_, bs)| score > bs) {
+                    best = Some((*j, score));
+                    if score >= 1.0 {
+                        break;
+                    }
+                }
+            }
+            if let Some((j, score)) = best {
+                matched_from[i] = true;
+                matched_to[j] = true;
+                pairs.push(MorphPair {
+                    from_index: i,
+                    to_index: j,
+                    reason: MorphMatchReason::TextAffinity,
+                    affinity: score,
+                });
+            }
         }
     }
 
     // Pass 4: Automatic Shape affinity (kind compatibility + spatial/color proximity)
-    for (i, ef) in from_elems.iter().enumerate() {
-        if matched_from[i] {
-            continue;
-        }
-        let SlideElement::Shape(sf) = ef else {
-            continue;
-        };
-        let mut best: Option<(usize, f32)> = None;
-        for (j, et) in to_elems.iter().enumerate() {
+    let to_shapes: Vec<(usize, &crate::elements::Shape)> = to_elems
+        .iter()
+        .enumerate()
+        .filter_map(|(j, et)| {
             if matched_to[j] {
+                return None;
+            }
+            match et {
+                SlideElement::Shape(s) => Some((j, s)),
+                _ => None,
+            }
+        })
+        .collect();
+    if !to_shapes.is_empty() {
+        for (i, ef) in from_elems.iter().enumerate() {
+            if matched_from[i] {
                 continue;
             }
-            let SlideElement::Shape(st) = et else {
+            let SlideElement::Shape(sf) = ef else {
                 continue;
             };
-            let Some(kind_score) = shapes_compatible(sf.kind, st.kind) else {
-                continue;
-            };
-            let dist_score = spatial_affinity(sf.bounds, st.bounds);
-            let color_bonus = if sf.fill == st.fill && sf.fill.is_some() {
-                0.15
-            } else {
-                0.0
-            };
-            let score = kind_score * 0.7 + dist_score * 0.25 + color_bonus;
-            if best.map_or(true, |(_, bs)| score > bs) {
-                best = Some((j, score));
+            let mut best: Option<(usize, f32)> = None;
+            for &(j, st) in &to_shapes {
+                if matched_to[j] {
+                    continue;
+                }
+                let Some(kind_score) = shapes_compatible(sf.kind, st.kind) else {
+                    continue;
+                };
+                let dist_score = spatial_affinity(sf.bounds, st.bounds);
+                let color_bonus = if sf.fill == st.fill && sf.fill.is_some() {
+                    0.15
+                } else {
+                    0.0
+                };
+                let score = kind_score * 0.7 + dist_score * 0.25 + color_bonus;
+                if best.map_or(true, |(_, bs)| score > bs) {
+                    best = Some((j, score));
+                }
             }
-        }
-        if let Some((j, score)) = best {
-            matched_from[i] = true;
-            matched_to[j] = true;
-            pairs.push(MorphPair {
-                from_index: i,
-                to_index: j,
-                reason: MorphMatchReason::ShapeAffinity,
-                affinity: score,
-            });
+            if let Some((j, score)) = best {
+                matched_from[i] = true;
+                matched_to[j] = true;
+                pairs.push(MorphPair {
+                    from_index: i,
+                    to_index: j,
+                    reason: MorphMatchReason::ShapeAffinity,
+                    affinity: score,
+                });
+            }
         }
     }
 
@@ -766,11 +834,10 @@ pub fn render_morph_frame_with_options(
                     &mut ctx,
                 );
             }
-            (SlideElement::Image(img_f), SlideElement::Image(img_t)) => {
-                let active_img = if ease < 0.5 { img_f } else { img_t };
-                let synth = SlideElement::Image(active_img.clone());
+            (SlideElement::Image(_), SlideElement::Image(_)) => {
+                let active_elem = if ease < 0.5 { ef } else { et };
                 render_element_transformed_with_ctx(
-                    &synth,
+                    active_elem,
                     Some(r_interp),
                     st_eval.rotation_deg,
                     st_eval.opacity,
@@ -1055,6 +1122,115 @@ pub(crate) fn render_element_transformed_with_ctx(
         return;
     }
 
+    // Fast zero-scratch path for Images (both non-rotated opacity & rotated sampling directly from decoded pixels).
+    if let SlideElement::Image(img) = elem {
+        let rect = override_bounds.unwrap_or_else(|| scale_rect(img.bounds, sx, sy));
+        let alpha_mul = (opacity * 255.0 + 0.5) as u32;
+        if alpha_mul == 0 {
+            return;
+        }
+        if !needs_rotate {
+            render_image_with_opacity(img, rect, alpha_mul, dst_buf, target_w, target_h);
+            return;
+        }
+        let Some(ref decoded) = img.decoded else {
+            return;
+        };
+        if decoded.width == 0 || decoded.height == 0 || rect.w <= 0.0 || rect.h <= 0.0 {
+            return;
+        }
+        let img_x0 = rect.x.max(0.0) as u32;
+        let img_y0 = rect.y.max(0.0) as u32;
+        let img_w = (rect.w as u32).min(target_w.saturating_sub(img_x0)) as usize;
+        let img_h = (rect.h as u32).min(target_h.saturating_sub(img_y0)) as usize;
+        if img_w == 0 || img_h == 0 {
+            return;
+        }
+        let img_x0_u = img_x0 as usize;
+        let img_y0_u = img_y0 as usize;
+        let img_x1_u = img_x0_u + img_w;
+        let img_y1_u = img_y0_u + img_h;
+        let src_w = decoded.width;
+        let src_h = decoded.height;
+
+        let mut sx_stack = [0u32; 4096];
+        let mut sx_heap = Vec::new();
+        let sx_lut: &[u32] = if img_w <= sx_stack.len() {
+            for tx in 0..img_w {
+                sx_stack[tx] = ((tx * src_w) / img_w) as u32;
+            }
+            &sx_stack[..img_w]
+        } else {
+            sx_heap.reserve(img_w);
+            for tx in 0..img_w {
+                sx_heap.push(((tx * src_w) / img_w) as u32);
+            }
+            &sx_heap
+        };
+        let mut sy_stack = [0u32; 4096];
+        let mut sy_heap = Vec::new();
+        let sy_lut: &[u32] = if img_h <= sy_stack.len() {
+            for ty in 0..img_h {
+                sy_stack[ty] = ((ty * src_h) / img_h) as u32;
+            }
+            &sy_stack[..img_h]
+        } else {
+            sy_heap.reserve(img_h);
+            for ty in 0..img_h {
+                sy_heap.push(((ty * src_h) / img_h) as u32);
+            }
+            &sy_heap
+        };
+
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        let rad = rotation_deg * (core::f32::consts::PI / 180.0);
+        let cos_t = libm::cosf(rad);
+        let sin_t = libm::sinf(rad);
+        let hw = rect.w * 0.5;
+        let hh = rect.h * 0.5;
+        let r_hw = (libm::fabsf(hw * cos_t) + libm::fabsf(hh * sin_t)) + 4.0;
+        let r_hh = (libm::fabsf(hw * sin_t) + libm::fabsf(hh * cos_t)) + 4.0;
+        if !cx.is_finite() || !cy.is_finite() || !r_hw.is_finite() || !r_hh.is_finite() {
+            return;
+        }
+        let x0 = libm::floorf(cx - r_hw).max(0.0) as u32;
+        let y0 = libm::floorf(cy - r_hh).max(0.0) as u32;
+        let x1 = (libm::ceilf(cx + r_hw).max(0.0) as u32).min(target_w);
+        let y1 = (libm::ceilf(cy + r_hh).max(0.0) as u32).min(target_h);
+        let w_usize = target_w as usize;
+        let x0_f = img_x0_u as f32;
+        let y0_f = img_y0_u as f32;
+        let x1_f = img_x1_u as f32;
+        let y1_f = img_y1_u as f32;
+
+        for dy in y0..y1 {
+            let vy = dy as f32 + 0.5 - cy;
+            let vy_sin = vy * sin_t;
+            let vy_cos = vy * cos_t;
+            let dst_row = &mut dst_buf[dy as usize * w_usize..(dy as usize + 1) * w_usize];
+            for dx in x0..x1 {
+                let vx = dx as f32 + 0.5 - cx;
+                // Preserve exact left-to-right float associativity for 0-LSB coordinate parity.
+                let src_xf = (cx + vx * cos_t) + vy_sin;
+                let src_yf = (cy - vx * sin_t) + vy_cos;
+                if !(src_xf >= x0_f && src_yf >= y0_f && src_xf < x1_f && src_yf < y1_f) {
+                    continue;
+                }
+                let sx_u = src_xf as usize - img_x0_u;
+                let sy_u = src_yf as usize - img_y0_u;
+                let raw = decoded.pixels[sy_lut[sy_u] as usize * src_w + sx_lut[sx_u] as usize];
+                let sa = raw >> 24;
+                if sa == 0 {
+                    continue;
+                }
+                let premul = premul_argb_fast(raw);
+                blend_alpha_pixel_fast(&mut dst_row[dx as usize], premul, sa, alpha_mul);
+            }
+        }
+        return;
+    }
+
     let mut scratch = core::mem::take(&mut ctx.elem_scratch);
     if scratch.len() < len {
         scratch.resize(len, 0);
@@ -1113,47 +1289,45 @@ pub(crate) fn render_element_transformed_with_ctx(
     let hh = rect.h * 0.5;
     let r_hw = (libm::fabsf(hw * cos_t) + libm::fabsf(hh * sin_t)) + 4.0;
     let r_hh = (libm::fabsf(hw * sin_t) + libm::fabsf(hh * cos_t)) + 4.0;
+    if !cx.is_finite() || !cy.is_finite() || !r_hw.is_finite() || !r_hh.is_finite() {
+        ctx.elem_scratch = scratch;
+        return;
+    }
     let x0 = libm::floorf(cx - r_hw).max(0.0) as u32;
     let y0 = libm::floorf(cy - r_hh).max(0.0) as u32;
     let x1 = (libm::ceilf(cx + r_hw).max(0.0) as u32).min(target_w);
     let y1 = (libm::ceilf(cy + r_hh).max(0.0) as u32).min(target_h);
 
     let alpha_mul = (opacity * 255.0 + 0.5) as u32;
+    if alpha_mul == 0 {
+        ctx.elem_scratch = scratch;
+        return;
+    }
     let w_usize = target_w as usize;
-    let h_usize = target_h as usize;
+    let w_f = target_w as f32;
+    let h_f = target_h as f32;
 
     for dy in y0..y1 {
         let vy = dy as f32 + 0.5 - cy;
-        let dst_row = dy as usize * w_usize;
+        let vy_sin = vy * sin_t;
+        let vy_cos = vy * cos_t;
+        let dst_row = &mut dst_buf[dy as usize * w_usize..(dy as usize + 1) * w_usize];
         for dx in x0..x1 {
             let vx = dx as f32 + 0.5 - cx;
-            // Inverse rotate around center
-            let src_xf = cx + vx * cos_t + vy * sin_t;
-            let src_yf = cy - vx * sin_t + vy * cos_t;
-            let sx_i = libm::floorf(src_xf) as i32;
-            let sy_i = libm::floorf(src_yf) as i32;
-            if sx_i < 0 || sy_i < 0 || sx_i >= target_w as i32 || sy_i >= target_h as i32 {
+            // Inverse rotate around center (preserve exact float associativity for 0-LSB parity)
+            let src_xf = (cx + vx * cos_t) + vy_sin;
+            let src_yf = (cy - vx * sin_t) + vy_cos;
+            if !(src_xf >= 0.0 && src_yf >= 0.0 && src_xf < w_f && src_yf < h_f) {
                 continue;
             }
-            let src = scratch[sy_i as usize * w_usize + sx_i as usize];
-            let sa = (src >> 24) & 0xFF;
+            let sx_u = src_xf as usize;
+            let sy_u = src_yf as usize;
+            let src = scratch[sy_u * w_usize + sx_u];
+            let sa = src >> 24;
             if sa == 0 {
                 continue;
             }
-            let eff_a = ((sa * alpha_mul + 127) / 255).min(255);
-            if eff_a == 0 {
-                continue;
-            }
-            let sr = (((src >> 16) & 0xFF) * alpha_mul + 127) / 255;
-            let sg = (((src >> 8) & 0xFF) * alpha_mul + 127) / 255;
-            let sb = ((src & 0xFF) * alpha_mul + 127) / 255;
-
-            let idx = dst_row + dx as usize;
-            if idx >= w_usize * h_usize {
-                continue;
-            }
-            let scaled_src = (eff_a << 24) | (sr << 16) | (sg << 8) | sb;
-            dst_buf[idx] = blend_over_fast(scaled_src, dst_buf[idx]);
+            blend_alpha_pixel_fast(&mut dst_row[dx as usize], src, sa, alpha_mul);
         }
     }
 

@@ -104,20 +104,36 @@ pub fn extract_archive_file(
     None
 }
 
+#[inline(always)]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
+}
+
 /// Parse a hex color string like "FF0077" into Color safely without char-boundary slice panics.
+#[inline]
 pub fn parse_hex_color(hex: &str) -> Option<Color> {
     let clean = hex.trim_start_matches('#');
     let b = clean.as_bytes();
-    if b.len() == 6 && b.iter().all(|c| c.is_ascii_hexdigit()) {
-        let r = u8::from_str_radix(core::str::from_utf8(&b[0..2]).ok()?, 16).ok()?;
-        let g = u8::from_str_radix(core::str::from_utf8(&b[2..4]).ok()?, 16).ok()?;
-        let b_val = u8::from_str_radix(core::str::from_utf8(&b[4..6]).ok()?, 16).ok()?;
+    if b.len() == 6 {
+        let r = hex_byte(b[0], b[1])?;
+        let g = hex_byte(b[2], b[3])?;
+        let b_val = hex_byte(b[4], b[5])?;
         Some(Color::rgb(r, g, b_val))
-    } else if b.len() == 8 && b.iter().all(|c| c.is_ascii_hexdigit()) {
-        let a = u8::from_str_radix(core::str::from_utf8(&b[0..2]).ok()?, 16).ok()?;
-        let r = u8::from_str_radix(core::str::from_utf8(&b[2..4]).ok()?, 16).ok()?;
-        let g = u8::from_str_radix(core::str::from_utf8(&b[4..6]).ok()?, 16).ok()?;
-        let b_val = u8::from_str_radix(core::str::from_utf8(&b[6..8]).ok()?, 16).ok()?;
+    } else if b.len() == 8 {
+        let a = hex_byte(b[0], b[1])?;
+        let r = hex_byte(b[2], b[3])?;
+        let g = hex_byte(b[4], b[5])?;
+        let b_val = hex_byte(b[6], b[7])?;
         Some(Color::rgba(r, g, b_val, a))
     } else {
         None
