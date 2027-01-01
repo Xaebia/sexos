@@ -2177,7 +2177,12 @@ fn dispatch_with_backend(
 ) -> u64 {
     // Fast-path Win64 register args (zero guest memory reads for args 0..3; stack args 4..5
     // are loaded lazily ONLY in the three entrypoints that use them).
-    let (a0, a1, a2, a3) = (regs.rcx, regs.rdx, regs.r8, regs.r9);
+    let (a0, a1, a2, a3) = (
+        regs.rcx,
+        regs.rdx,
+        regs.r8,
+        win64_arg(cell, regs, 3).unwrap_or(0),
+    );
 
     let res: i64 = match op {
         EntryOp::CmdSimple(rec) => {
