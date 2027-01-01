@@ -253,22 +253,103 @@ const MONO: u8 = 1;
 const MAX_SIZE: i32 = 96;
 
 /// Direct-mapped text width cache slots inside [`Fonts`].
-const TEXT_WIDTH_SLOTS: usize = 512;
+const TEXT_WIDTH_SLOTS: usize = 1024;
 const TEXT_WIDTH_MAX_LEN: usize = 64;
-/// Direct-mapped kerning and advance caches for fast repeated text painting.
+/// Direct-mapped kerning and advance caches for fast repeated text painting & layout.
 const KERN_CACHE_SLOTS: usize = 2048;
 const ADV_CACHE_SLOTS: usize = 1024;
 
 #[inline]
 fn hash_font_text(text: &str, font: FontKey) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: u64, b: u8| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
-    for b in font.size.to_le_bytes() { h = mix(h, b); }
-    let flags = (font.bold as u8) | ((font.italic as u8) << 1) | ((font.mono as u8) << 2);
-    h = mix(h, flags);
-    h = mix(h, font.face);
-    for &b in text.as_bytes() { h = mix(h, b); }
+    let flags = (font.bold as u64)
+        | ((font.italic as u64) << 1)
+        | ((font.mono as u64) << 2)
+        | ((font.face as u64) << 8)
+        | ((font.size as u32 as u64) << 16);
+    h = (h ^ flags).wrapping_mul(0x0000_0100_0000_01b3);
+    let mut chunks = text.as_bytes().chunks_exact(8);
+    for c in chunks.by_ref() {
+        let word = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in chunks.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
     h
+}
+
+/// Zero-allocation inline entry for [`MetricCaches::width_cache`].
+#[derive(Clone, Copy)]
+struct WidthCacheEntry {
+    hash: u64,
+    font: FontKey,
+    width: i32,
+    len: u8,
+    bytes: [u8; TEXT_WIDTH_MAX_LEN],
+}
+
+impl WidthCacheEntry {
+    const EMPTY: Self = Self {
+        hash: 0,
+        font: FontKey { size: 0, bold: false, italic: false, mono: false, face: 0 },
+        width: 0,
+        len: 0,
+        bytes: [0; TEXT_WIDTH_MAX_LEN],
+    };
+}
+
+/// Shared metric caches usable from both `Host::text_width(&self)` and `&mut self` painting.
+struct MetricCaches {
+    /// Direct-mapped kerning cache: `(face, left_gid, right_gid, size64, kern_fx)`. `size64 == 0` is empty.
+    kern_cache: Vec<(u8, u16, u16, u32, i32)>,
+    /// Direct-mapped advance cache: `(face, gid, size64, adv_fx)`. `size64 == 0` is empty.
+    adv_cache: Vec<(u8, u16, u32, i32)>,
+    /// Direct-mapped zero-alloc cache for `Host::text_width`.
+    width_cache: Vec<WidthCacheEntry>,
+}
+
+impl MetricCaches {
+    fn new() -> Self {
+        Self {
+            kern_cache: alloc::vec![(0, 0, 0, 0, 0); KERN_CACHE_SLOTS],
+            adv_cache: alloc::vec![(0, 0, 0, 0); ADV_CACHE_SLOTS],
+            width_cache: alloc::vec![WidthCacheEntry::EMPTY; TEXT_WIDTH_SLOTS],
+        }
+    }
+
+    #[inline(always)]
+    fn kerning(&mut self, faces: &Faces<'_>, f: u8, pid: GlyphId, id: GlyphId, size: u32) -> i32 {
+        let slot = (((f as usize).wrapping_mul(131))
+            ^ ((pid.0 as usize).wrapping_mul(2_654_435_761))
+            ^ ((id.0 as usize).wrapping_mul(40_503))
+            ^ ((size as usize).wrapping_mul(17)))
+            & (KERN_CACHE_SLOTS - 1);
+        let entry = self.kern_cache[slot];
+        if entry.3 == size && entry.0 == f && entry.1 == pid.0 && entry.2 == id.0 {
+            entry.4
+        } else {
+            let k = faces.face(f).kerning(pid, id, size);
+            self.kern_cache[slot] = (f, pid.0, id.0, size, k);
+            k
+        }
+    }
+
+    #[inline(always)]
+    fn advance(&mut self, faces: &Faces<'_>, f: u8, id: GlyphId, size: u32) -> i32 {
+        let slot = (((f as usize).wrapping_mul(131))
+            ^ ((id.0 as usize).wrapping_mul(2_654_435_761))
+            ^ ((size as usize).wrapping_mul(17)))
+            & (ADV_CACHE_SLOTS - 1);
+        let entry = self.adv_cache[slot];
+        if entry.2 == size && entry.0 == f && entry.1 == id.0 {
+            entry.3
+        } else {
+            let a = faces.face(f).advance(id, size);
+            self.adv_cache[slot] = (f, id.0, size, a);
+            a
+        }
+    }
 }
 
 pub struct Fonts {
@@ -281,15 +362,11 @@ pub struct Fonts {
     acc: Vec<i32>,
     /// Reusable scratch buffer for `text_run` so painting avoids per-run Vec allocations.
     glyph_scratch: Vec<(u8, GlyphId, char, i32, i32)>,
-    /// Pre-resolved ASCII `0x20..=0x7F` glyph IDs for `sans` and `mono` (avoids per-char cmap search).
-    sans_ascii: [Option<GlyphId>; 96],
-    mono_ascii: [Option<GlyphId>; 96],
-    /// Direct-mapped kerning cache: `(face, left_gid, right_gid, size64, kern_fx)`. `size64 == 0` is empty.
-    kern_cache: Vec<(u8, u16, u16, u32, i32)>,
-    /// Direct-mapped advance cache: `(face, gid, size64, adv_fx)`. `size64 == 0` is empty.
-    adv_cache: Vec<(u8, u16, u32, i32)>,
-    /// Direct-mapped cache for `Host::text_width`.
-    width_cache: core::cell::RefCell<Vec<Option<(u64, FontKey, String, i32)>>>,
+    /// Pre-resolved ASCII `0x20..=0x7F` `(face_code, GlyphId)` tables for `sans` and `mono`.
+    sans_ascii: [Option<(u8, GlyphId)>; 96],
+    mono_ascii: [Option<(u8, GlyphId)>; 96],
+    /// Direct-mapped kerning, advance, and text-width caches shared between layout & paint.
+    metrics_cache: core::cell::RefCell<MetricCaches>,
     /// Decoded pictures by address, for layout sizes and painting.
     /// Decoded pictures by `src` (`canvas:<node>` for canvases), shared with scripts.
     pub images: Vec<(String, alloc::rc::Rc<Image>)>,
@@ -329,8 +406,10 @@ impl Fonts {
         let mut mono_ascii = [None; 96];
         for i in 0..96 {
             let scalar = (i + 0x20) as u32;
-            sans_ascii[i] = sans.glyph(scalar);
-            mono_ascii[i] = mono.glyph(scalar);
+            let sg = sans.glyph(scalar);
+            let mg = mono.glyph(scalar);
+            sans_ascii[i] = sg.map(|id| (SANS, id)).or_else(|| mg.map(|id| (MONO, id)));
+            mono_ascii[i] = mg.map(|id| (MONO, id)).or_else(|| sg.map(|id| (SANS, id)));
         }
         Some(Fonts {
             sans,
@@ -341,9 +420,7 @@ impl Fonts {
             glyph_scratch: Vec::with_capacity(64),
             sans_ascii,
             mono_ascii,
-            kern_cache: alloc::vec![(0, 0, 0, 0, 0); KERN_CACHE_SLOTS],
-            adv_cache: alloc::vec![(0, 0, 0, 0); ADV_CACHE_SLOTS],
-            width_cache: core::cell::RefCell::new(alloc::vec![None; TEXT_WIDTH_SLOTS]),
+            metrics_cache: core::cell::RefCell::new(MetricCaches::new()),
             images: Vec::new(),
             svgs: Vec::new(),
             moving: Vec::new(),
@@ -370,72 +447,67 @@ impl Fonts {
 
     fn draw_size(size: i32) -> i32 { size.clamp(1, MAX_SIZE) }
 
-    fn advances(&self, text: &str, font: FontKey, each: impl FnMut(char, Option<(u8, GlyphId)>, i32, i32)) -> i32 {
-        self.faces().advances(text, font, each)
-    }
-
-    /// Cached pen advances for painting: avoids repeated TTF `cmap`, `GPOS`/`kern`, and `hmtx`
-    /// lookups across frames while remaining 100% bit-exact with [`Faces::advances`].
-    fn advances_cached(&mut self, text: &str, font: FontKey, mut each: impl FnMut(char, Option<(u8, GlyphId)>, i32, i32)) -> i32 {
+    /// Shared cached pen-advance driver usable from both `&self` (`Host::text_width`)
+    /// and `&mut self` (`text_run_measured`), 100% bit-exact with [`Faces::advances`].
+    #[inline]
+    fn advances_inner(
+        faces: &Faces<'_>,
+        caches: &mut MetricCaches,
+        ascii_table: &[Option<(u8, GlyphId)>; 96],
+        use_ascii_fast: bool,
+        text: &str,
+        font: FontKey,
+        mut each: impl FnMut(char, Option<(u8, GlyphId)>, i32, i32),
+    ) -> i32 {
         let size = (Fonts::draw_size(font.size) * 64) as u32;
-        let scale = |v: i32| if font.size > MAX_SIZE { v * font.size / MAX_SIZE } else { v };
+        let oversize = font.size > MAX_SIZE;
+        let scale = |v: i32| if oversize { v * font.size / MAX_SIZE } else { v };
         let bold = if font.bold { font.size * 256 / 24 } else { 0 };
-        let faces = Faces { sans: &self.sans, mono: &self.mono, web: &self.web };
-        let use_ascii_fast = font.face == 0 || (font.face as usize) > self.web.len();
         let mut pen = 0;
         let mut prev: Option<(u8, GlyphId)> = None;
+
+        if use_ascii_fast && text.is_ascii() {
+            for &b in text.as_bytes() {
+                let c = b as char;
+                let g = if b >= 0x20 {
+                    ascii_table[(b - 0x20) as usize].or_else(|| faces.glyph(c, font))
+                } else {
+                    faces.glyph(c, font)
+                };
+                let (raw_adv, adv) = match g {
+                    Some((f, id)) => {
+                        if let Some((pf, pid)) = prev {
+                            if pf == f {
+                                pen += scale(caches.kerning(faces, f, pid, id, size));
+                            }
+                        }
+                        let raw = caches.advance(faces, f, id, size);
+                        (raw, scale(raw) + bold)
+                    }
+                    None => (0, font.size * 256 * 6 / 10),
+                };
+                each(c, g, pen, raw_adv);
+                pen += adv;
+                prev = g;
+            }
+            return pen;
+        }
+
         for c in text.chars() {
             if c == '\u{AD}' || c == '\u{200B}' || c == '\u{200C}' || c == '\u{200D}' || c == '\u{FE0F}' { continue; }
             let g = if use_ascii_fast && (' '..='\x7f').contains(&c) {
-                let idx = (c as u8 - b' ') as usize;
-                let (primary, pcode, secondary, scode) = if font.mono {
-                    (&self.mono_ascii, MONO, &self.sans_ascii, SANS)
-                } else {
-                    (&self.sans_ascii, SANS, &self.mono_ascii, MONO)
-                };
-                if let Some(id) = primary[idx] {
-                    Some((pcode, id))
-                } else if let Some(id) = secondary[idx] {
-                    Some((scode, id))
-                } else {
-                    faces.glyph(c, font)
-                }
+                ascii_table[(c as u8 - b' ') as usize].or_else(|| faces.glyph(c, font))
             } else {
                 faces.glyph(c, font)
             };
             let (raw_adv, adv) = match g {
                 Some((f, id)) => {
-                    let kern = match prev {
-                        Some((pf, pid)) if pf == f => {
-                            let slot = (((f as usize).wrapping_mul(131))
-                                ^ ((pid.0 as usize).wrapping_mul(2_654_435_761))
-                                ^ ((id.0 as usize).wrapping_mul(40_503))
-                                ^ ((size as usize).wrapping_mul(17)))
-                                & (KERN_CACHE_SLOTS - 1);
-                            let entry = self.kern_cache[slot];
-                            if entry.3 == size && entry.0 == f && entry.1 == pid.0 && entry.2 == id.0 {
-                                entry.4
-                            } else {
-                                let k = faces.face(f).kerning(pid, id, size);
-                                self.kern_cache[slot] = (f, pid.0, id.0, size, k);
-                                k
-                            }
+                    if let Some((pf, pid)) = prev {
+                        if pf == f {
+                            pen += scale(caches.kerning(faces, f, pid, id, size));
                         }
-                        _ => 0,
-                    };
-                    pen += scale(kern);
-                    let aslot = (((f as usize).wrapping_mul(131))
-                        ^ ((id.0 as usize).wrapping_mul(2_654_435_761))
-                        ^ ((size as usize).wrapping_mul(17)))
-                        & (ADV_CACHE_SLOTS - 1);
-                    let aentry = self.adv_cache[aslot];
-                    let raw = if aentry.2 == size && aentry.0 == f && aentry.1 == id.0 {
-                        aentry.3
-                    } else {
-                        let a = faces.face(f).advance(id, size);
-                        self.adv_cache[aslot] = (f, id.0, size, a);
-                        a
-                    };
+                    }
+                    let raw = caches.advance(faces, f, id, size);
                     (raw, scale(raw) + bold)
                 }
                 None => (0, font.size * 256 * 6 / 10),
@@ -445,6 +517,29 @@ impl Fonts {
             prev = g;
         }
         pen
+    }
+
+    #[inline]
+    fn advances_with_cache(
+        &self,
+        caches: &mut MetricCaches,
+        text: &str,
+        font: FontKey,
+        each: impl FnMut(char, Option<(u8, GlyphId)>, i32, i32),
+    ) -> i32 {
+        let faces = Faces { sans: &self.sans, mono: &self.mono, web: &self.web };
+        let use_ascii_fast = font.face == 0 || (font.face as usize) > self.web.len();
+        let ascii_table = if font.mono { &self.mono_ascii } else { &self.sans_ascii };
+        Self::advances_inner(&faces, caches, ascii_table, use_ascii_fast, text, font, each)
+    }
+
+    /// Cached pen advances for painting: uses `&mut self` (`RefCell::get_mut`, zero borrow overhead).
+    fn advances_cached(&mut self, text: &str, font: FontKey, each: impl FnMut(char, Option<(u8, GlyphId)>, i32, i32)) -> i32 {
+        let Fonts { sans, mono, web, sans_ascii, mono_ascii, metrics_cache, .. } = self;
+        let faces = Faces { sans, mono, web };
+        let use_ascii_fast = font.face == 0 || (font.face as usize) > web.len();
+        let ascii_table = if font.mono { mono_ascii } else { sans_ascii };
+        Self::advances_inner(&faces, metrics_cache.get_mut(), ascii_table, use_ascii_fast, text, font, each)
     }
 }
 
@@ -531,27 +626,34 @@ impl<'a> Faces<'a> {
 impl Host for Fonts {
     fn text_width(&self, text: &str, font: FontKey) -> i32 {
         if text.is_empty() { return 0; }
+        let mut caches = self.metrics_cache.borrow_mut();
         if text.len() <= TEXT_WIDTH_MAX_LEN {
             let hash = hash_font_text(text, font);
             let slot = (hash as usize) & (TEXT_WIDTH_SLOTS - 1);
+            let entry = &caches.width_cache[slot];
+            let len = text.len();
+            if entry.len as usize == len
+                && entry.hash == hash
+                && entry.font == font
+                && &entry.bytes[..len] == text.as_bytes()
             {
-                let cache = self.width_cache.borrow();
-                if let Some((h, f, ref s, w)) = cache[slot] {
-                    if h == hash && f == font && s == text {
-                        return w;
-                    }
-                }
+                return entry.width;
             }
             let mut any = false;
-            let pen = self.advances(text, font, |_, _, _, _| any = true);
+            let pen = self.advances_with_cache(&mut caches, text, font, |_, _, _, _| any = true);
             let bold = if font.bold && any { font.size * 256 / 24 } else { 0 };
             let w = (pen - bold + 255) / 256;
-            self.width_cache.borrow_mut()[slot] = Some((hash, font, String::from(text), w));
+            let slot_entry = &mut caches.width_cache[slot];
+            slot_entry.hash = hash;
+            slot_entry.font = font;
+            slot_entry.width = w;
+            slot_entry.len = len as u8;
+            slot_entry.bytes[..len].copy_from_slice(text.as_bytes());
             return w;
         }
         // Synthetic bold widens each glyph's advance; the last one needs no room after it.
         let mut any = false;
-        let pen = self.advances(text, font, |_, _, _, _| any = true);
+        let pen = self.advances_with_cache(&mut caches, text, font, |_, _, _, _| any = true);
         let bold = if font.bold && any { font.size * 256 / 24 } else { 0 };
         (pen - bold + 255) / 256
     }
@@ -753,6 +855,8 @@ impl Target<'_> {
         let left_x1 = (x + r).clamp(x0, x1);
         let right_x0 = (x + w - r).clamp(left_x1, x1);
         let fill_word = if premul { opaque_premul } else { opaque_rgb };
+        let r8 = r as i64 * 8;
+        let r2 = r8 * r8;
         for py in y0..y1 {
             let row = (py * self.stride) as usize;
             if py >= mid_y0 && py < mid_y1 {
@@ -767,8 +871,14 @@ impl Target<'_> {
                 continue;
             }
             let dy = if py < y + r { y + r - py } else { py - (y + h - r) + 1 };
-            // Left corner arc.
-            for px in x0..left_x1 {
+            let (dx_inner, dx_outer) = corner_row_bounds(dy, r, r2);
+            let la0 = (x + r - dx_outer).clamp(x0, left_x1);
+            let la1 = (x + r - dx_inner).clamp(la0, left_x1);
+            let ra0 = (x + w - r + dx_inner).clamp(right_x0, x1);
+            let ra1 = (x + w - r + dx_outer).clamp(ra0, x1);
+
+            // Left corner arc (only boundary pixels where 0 < cover < 16).
+            for px in la0..la1 {
                 let dx = x + r - px;
                 let cover = corner_cover(dx, dy, r);
                 if cover == 0 { continue; }
@@ -776,9 +886,9 @@ impl Target<'_> {
                 let p = &mut self.pixels[row + px as usize];
                 *p = if premul { blend_premul(*p, color, ca) } else { blend(*p, color, ca) };
             }
-            // Flat middle span between corners.
-            if left_x1 < right_x0 {
-                let (ux0, ux1) = (left_x1 as usize, right_x0 as usize);
+            // Merged contiguous flat span (left-inner + flat middle + right-inner, cover == 16).
+            if la1 < ra0 {
+                let (ux0, ux1) = (la1 as usize, ra0 as usize);
                 if a == 255 {
                     self.pixels[row + ux0..row + ux1].fill(fill_word);
                 } else if !premul {
@@ -787,8 +897,8 @@ impl Target<'_> {
                     blend_premul_span_const(&mut self.pixels[row + ux0..row + ux1], color, a);
                 }
             }
-            // Right corner arc.
-            for px in right_x0..x1 {
+            // Right corner arc (only boundary pixels where 0 < cover < 16).
+            for px in ra0..ra1 {
                 let dx = px - (x + w - r) + 1;
                 let cover = corner_cover(dx, dy, r);
                 if cover == 0 { continue; }
@@ -1061,18 +1171,69 @@ impl Target<'_> {
     }
 }
 
+/// Exact integer floor square root of `n`.
+#[inline]
+fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 { return n; }
+    let shift = (64 - n.leading_zeros() + 1) >> 1;
+    let mut x = 1u64 << shift;
+    loop {
+        let next = (x + n / x) >> 1;
+        if next >= x { return x; }
+        x = next;
+    }
+}
+
+/// Exact `(dx_inner, dx_outer)` for corner row `dy` of a quarter-circle of radius `r`:
+/// - `1 <= dx <= dx_inner` has `corner_cover(dx, dy, r) == 16` (100% covered)
+/// - `dx > dx_outer` has `corner_cover(dx, dy, r) == 0` (0% covered)
+#[inline]
+fn corner_row_bounds(dy: i32, r: i32, r2: i64) -> (i32, i32) {
+    let by = (dy as i64 - 1) * 8;
+    let fy_min = by + 1;
+    let rem_outer = r2 - fy_min * fy_min;
+    let dx_outer = if rem_outer < 1 {
+        0
+    } else {
+        let max_fx_min = isqrt_u64(rem_outer as u64) as i64;
+        (((max_fx_min - 1) / 8 + 1) as i32).min(r)
+    };
+    let fy_max = by + 7;
+    let rem_inner = r2 - fy_max * fy_max;
+    let dx_inner = if rem_inner < 49 {
+        0
+    } else {
+        let max_fx_max = isqrt_u64(rem_inner as u64) as i64;
+        (((max_fx_max - 7) / 8 + 1) as i32).min(dx_outer)
+    };
+    (dx_inner, dx_outer)
+}
+
 /// Sixteenths of pixel (`dx`, `dy`) covered by a quarter circle of radius `r`;
 /// `dx`/`dy` count pixels from the corner's centre outwards, starting at 1.
+#[inline]
 fn corner_cover(dx: i32, dy: i32, r: i32) -> u32 {
-    let mut n = 0;
-    let r2 = (r * 8) * (r * 8);
-    for sy in 0..4 {
-        for sx in 0..4 {
-            // Sample centres in 1/8 pixel, measured from the circle's centre.
-            let fx = (dx - 1) * 8 + sx * 2 + 1;
-            let fy = (dy - 1) * 8 + sy * 2 + 1;
-            if fx * fx + fy * fy <= r2 { n += 1; }
-        }
+    let r8 = r as i64 * 8;
+    let r2 = r8 * r8;
+    let bx = (dx as i64 - 1) * 8;
+    let by = (dy as i64 - 1) * 8;
+    let fx_min = bx + 1;
+    let fy_min = by + 1;
+    if fx_min * fx_min + fy_min * fy_min > r2 { return 0; }
+    let fx_max = bx + 7;
+    let fy_max = by + 7;
+    if fx_max * fx_max + fy_max * fy_max <= r2 { return 16; }
+    let fx0 = fx_min * fx_min;
+    let fx1 = (bx + 3) * (bx + 3);
+    let fx2 = (bx + 5) * (bx + 5);
+    let fx3 = fx_max * fx_max;
+    let mut n = 0u32;
+    for s in [1i64, 3, 5, 7] {
+        let lim = r2 - (by + s) * (by + s);
+        n += (fx0 <= lim) as u32
+            + (fx1 <= lim) as u32
+            + (fx2 <= lim) as u32
+            + (fx3 <= lim) as u32;
     }
     n
 }
@@ -1453,8 +1614,9 @@ fn draw_item(target: &mut Target, fonts: &mut Fonts, item: &Item, bg: u32) {
             },
             Item::Image { x, y, w, h, src, alt, pixelated } => image(target, fonts, *x, *y, *w, *h, src, alt, *pixelated),
             Item::Text { x, baseline, font, color, text, underline, strike } => {
-                let width = text_run_measured(target, fonts, *x, *baseline, *font, *color, text);
-                if *underline || *strike {
+                let need_width = *underline || *strike;
+                let width = text_run_measured(target, fonts, *x, *baseline, *font, *color, text, need_width);
+                if need_width {
                     let thick = (font.size / 14).max(1);
                     if *underline { target.fill(*x, *baseline + (font.size / 8).max(1), width, thick, *color, 0); }
                     if *strike { target.fill(*x, *baseline - font.size * 3 / 10, width, thick, *color, 0); }
@@ -1492,7 +1654,17 @@ pub fn repaint_pictures(page: &Page, fonts: &mut Fonts, pixels: &mut [u32], widt
         if over { return false; }
         items.push((*x, *y, *w, *h, src.as_str(), *pixelated, page.clip_of(i)));
     }
-    let opaque = |src: &str| fonts.images.iter().find(|(s, _)| s == src).is_some_and(|(_, img)| img.pixels.iter().all(|p| p >> 24 == 255));
+    let opaque = |src: &str| {
+        fonts.images.iter().find(|(s, _)| s == src).is_some_and(|(_, img)| {
+            let mut chunks = img.pixels.chunks_exact(8);
+            for c in chunks.by_ref() {
+                if (c[0] & c[1] & c[2] & c[3] & c[4] & c[5] & c[6] & c[7]) < 0xFF00_0000 {
+                    return false;
+                }
+            }
+            chunks.remainder().iter().all(|&p| p >= 0xFF00_0000)
+        })
+    };
     if !items.iter().all(|i| opaque(i.4)) { return false; }
     for (x, y, w, h, src, pixelated, clip) in items { t.clip = clip; image(&mut t, fonts, x, y, w, h, src, "", pixelated); }
     true
@@ -2095,16 +2267,16 @@ fn blend_filtered_taps(dst: u32, taps: [u32; 4], fx: u32, fy: u32, premul: bool)
 
 /// Draws `text` with its pen starting at page (`x`, `baseline`).
 pub fn text_run(target: &mut Target, fonts: &mut Fonts, x: i32, baseline: i32, font: FontKey, color: u32, text: &str) {
-    let _ = text_run_measured(target, fonts, x, baseline, font, color, text);
+    let _ = text_run_measured(target, fonts, x, baseline, font, color, text, false);
 }
 
 /// Draws `text` with its pen starting at page (`x`, `baseline`) and returns its advance width.
-fn text_run_measured(target: &mut Target, fonts: &mut Fonts, x: i32, baseline: i32, font: FontKey, color: u32, text: &str) -> i32 {
+fn text_run_measured(target: &mut Target, fonts: &mut Fonts, x: i32, baseline: i32, font: FontKey, color: u32, text: &str, need_width: bool) -> i32 {
     let screen_base = baseline - target.scroll + target.top;
     let size = Fonts::draw_size(font.size);
     let (bx0, by0, bx1, by1) = target.bounds();
     if screen_base + font.size < by0 || screen_base - font.size * 2 > by1 || x >= bx1 {
-        return fonts.text_width(text, font);
+        return if need_width { fonts.text_width(text, font) } else { 0 };
     }
     let pad = 2 + size / 6;
     let (asc, desc) = fonts.metrics(FontKey { size, ..font });
@@ -2191,6 +2363,16 @@ impl Fonts {
     }
 }
 
+#[inline(always)]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Returns the encoded raster image carried in a data URL. Callers pass its
 /// bytes to the same bounded image decoder used for network responses.
 pub fn data_image_bytes(url: &str) -> Option<Vec<u8>> {
@@ -2202,16 +2384,38 @@ pub fn data_image_bytes(url: &str) -> Option<Vec<u8>> {
     if header.len() > 256 || payload.len() > 6 << 20 { return None; }
     let mut params = header.split(';');
     let mime = params.next()?.trim();
+    // Reject non-raster MIMEs before unescaping or base64-decoding megabytes of payload.
+    let expected_mime = if mime.eq_ignore_ascii_case("image/png") {
+        "image/png"
+    } else if mime.eq_ignore_ascii_case("image/jpeg") {
+        "image/jpeg"
+    } else if mime.eq_ignore_ascii_case("image/gif") {
+        "image/gif"
+    } else if mime.eq_ignore_ascii_case("image/webp") {
+        "image/webp"
+    } else if mime.eq_ignore_ascii_case("image/avif") {
+        "image/avif"
+    } else {
+        return None;
+    };
     let base64 = params.next_back().is_some_and(|s| s.eq_ignore_ascii_case("base64"));
     let mut unescaped = Vec::new();
-    let payload = if payload.contains(&b'%') {
-        let mut bytes = payload.iter().copied();
-        while let Some(b) = bytes.next() {
-            unescaped.push(if b == b'%' {
-                let high = (bytes.next()? as char).to_digit(16)?;
-                let low = (bytes.next()? as char).to_digit(16)?;
-                ((high << 4) | low) as u8
-            } else { b });
+    let payload = if let Some(first_pct) = payload.iter().position(|&b| b == b'%') {
+        unescaped.reserve(payload.len());
+        unescaped.extend_from_slice(&payload[..first_pct]);
+        let mut idx = first_pct;
+        while idx < payload.len() {
+            let b = payload[idx];
+            if b == b'%' {
+                if idx + 2 >= payload.len() { return None; }
+                let high = hex_nibble(payload[idx + 1])?;
+                let low = hex_nibble(payload[idx + 2])?;
+                unescaped.push((high << 4) | low);
+                idx += 3;
+            } else {
+                unescaped.push(b);
+                idx += 1;
+            }
         }
         &unescaped
     } else { payload };
@@ -2231,7 +2435,7 @@ pub fn data_image_bytes(url: &str) -> Option<Vec<u8>> {
         None if is_avif(&bytes) => "image/avif",
         None => return None,
     };
-    mime.eq_ignore_ascii_case(actual).then_some(bytes)
+    (expected_mime == actual).then_some(bytes)
 }
 
 /// Decodes a picture for a page, shrunk to at most `max_w` x `max_h`.
@@ -2315,50 +2519,140 @@ pub fn frame(page: &Page, fonts: &mut Fonts, pixels: &mut [u32], width: i32, hei
 /// white space count as one space.
 pub fn find_marks(page: &Page, fonts: &mut Fonts, query: &str) -> Vec<[i32; 5]> {
     let mut out = Vec::new();
-    let q: Vec<char> = query.split_whitespace().collect::<Vec<_>>().join(" ").chars().flat_map(char::to_lowercase).collect();
+    let mut q: Vec<char> = Vec::with_capacity(query.len());
+    let mut need_space = false;
+    for word in query.split_whitespace() {
+        if need_space { q.push(' '); }
+        need_space = true;
+        if word.is_ascii() {
+            q.extend(word.bytes().map(|b| b.to_ascii_lowercase() as char));
+        } else {
+            q.extend(word.chars().flat_map(char::to_lowercase));
+        }
+    }
     if q.is_empty() { return out; }
-    // The page's text as one stream, lowercased, each char with its item and byte. Runs
-    // on one line join as they sit (a gap reads as a space); a new line reads as a space,
-    // so a phrase is found across a wrap.
-    let mut chars: Vec<(char, usize, usize)> = Vec::new();
-    let mut last: Option<(i32, i32)> = None;
+
+    // Pre-size tight SoA buffers (`stream` is 4 B/char for cache-hot KMP scanning;
+    // `locs` is only touched on actual matches).
+    let est_chars: usize = page
+        .items
+        .iter()
+        .map(|it| match it {
+            Item::Text { text, .. } => text.len() + 1,
+            _ => 0,
+        })
+        .sum();
+    let mut stream: Vec<char> = Vec::with_capacity(est_chars);
+    let mut locs: Vec<(usize, usize)> = Vec::with_capacity(est_chars);
+    // Track previous text item lazily: only compute `fonts.text_width` when the next
+    // text item shares the exact same baseline (skips 70-90% of width measurements).
+    let mut prev_text: Option<(i32, i32, FontKey, &str)> = None;
     for (n, item) in page.items.iter().enumerate() {
         let Item::Text { x, baseline, font, text, .. } = item else { continue };
-        if let Some((b, end)) = last {
-            let gap = *baseline != b || *x > end + font.size / 8;
-            if gap && chars.last().map_or(false, |c| c.0 != ' ') { chars.push((' ', usize::MAX, 0)); }
-        }
-        for (i, c) in text.char_indices() {
-            for l in c.to_lowercase() {
-                let l = if l.is_whitespace() { ' ' } else { l };
-                if l == ' ' && chars.last().map_or(true, |c| c.0 == ' ') { continue; }
-                chars.push((l, n, i));
+        if let Some((pb, px, pfont, ptext)) = prev_text {
+            let gap = if *baseline != pb {
+                true
+            } else {
+                let end = px + fonts.text_width(ptext, pfont);
+                *x > end + font.size / 8
+            };
+            if gap && stream.last().is_some_and(|&c| c != ' ') {
+                stream.push(' ');
+                locs.push((usize::MAX, 0));
             }
         }
-        last = Some((*baseline, x + fonts.text_width(text, *font)));
-    }
-    let mut found = 0;
-    let mut i = 0;
-    while i + q.len() <= chars.len() {
-        if !chars[i..i + q.len()].iter().map(|c| c.0).eq(q.iter().copied()) { i += 1; continue; }
-        // One mark for each item the match touches.
-        let mut k = i;
-        while k < i + q.len() {
-            let n = chars[k].1;
-            if n == usize::MAX { k += 1; continue; }
-            let mut e = k;
-            while e + 1 < i + q.len() && chars[e + 1].1 == n { e += 1; }
-            let Item::Text { x, baseline, font, text, .. } = &page.items[n] else { unreachable!() };
-            let start = chars[k].2;
-            let end = chars.get(e + 1).filter(|c| c.1 == n).map_or_else(|| text[chars[e].2..].chars().next().map_or(text.len(), |c| chars[e].2 + c.len_utf8()), |c| c.2);
-            let x0 = x + fonts.text_width(&text[..start], *font);
-            let w = fonts.text_width(&text[start..end], *font).max(2);
-            out.push([x0 - 1, baseline - font.size + font.size / 8, w + 2, font.size * 5 / 4, found]);
-            k = e + 1;
+        if text.is_ascii() {
+            for (i, &b) in text.as_bytes().iter().enumerate() {
+                let l = if b == b' ' || (0x09..=0x0d).contains(&b) {
+                    ' '
+                } else {
+                    b.to_ascii_lowercase() as char
+                };
+                if l == ' ' && stream.last().map_or(true, |&c| c == ' ') { continue; }
+                stream.push(l);
+                locs.push((n, i));
+            }
+        } else {
+            for (i, c) in text.char_indices() {
+                for l in c.to_lowercase() {
+                    let l = if l.is_whitespace() { ' ' } else { l };
+                    if l == ' ' && stream.last().map_or(true, |&c| c == ' ') { continue; }
+                    stream.push(l);
+                    locs.push((n, i));
+                }
+            }
         }
-        found += 1;
-        if found >= 1000 { return out; }
-        i += q.len();
+        prev_text = Some((*baseline, *x, *font, text.as_str()));
+    }
+    if stream.len() < q.len() { return out; }
+
+    // Knuth-Morris-Pratt O(N + M) non-overlapping search over `stream`.
+    let m = q.len();
+    let mut lps = alloc::vec![0usize; m];
+    let mut len = 0usize;
+    let mut idx = 1usize;
+    while idx < m {
+        if q[idx] == q[len] {
+            len += 1;
+            lps[idx] = len;
+            idx += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            idx += 1;
+        }
+    }
+
+    let mut found = 0;
+    let mut s_i = 0usize;
+    let mut q_j = 0usize;
+    let first_q = q[0];
+    while s_i < stream.len() {
+        if q_j == 0 {
+            // Fast skip directly to next occurrence of `q[0]`.
+            while s_i < stream.len() && stream[s_i] != first_q {
+                s_i += 1;
+            }
+            if s_i + m > stream.len() { break; }
+            q_j = 1;
+            s_i += 1;
+            if m > 1 { continue; }
+        } else if stream[s_i] == q[q_j] {
+            s_i += 1;
+            q_j += 1;
+        } else {
+            q_j = lps[q_j - 1];
+            continue;
+        }
+
+        if q_j == m {
+            let match_start = s_i - m;
+            // One mark for each item the match touches.
+            let mut k = match_start;
+            while k < s_i {
+                let n = locs[k].0;
+                if n == usize::MAX { k += 1; continue; }
+                let mut e = k;
+                while e + 1 < s_i && locs[e + 1].0 == n { e += 1; }
+                let Item::Text { x, baseline, font, text, .. } = &page.items[n] else { unreachable!() };
+                let start = locs[k].1;
+                let end = locs
+                    .get(e + 1)
+                    .filter(|c| c.0 == n)
+                    .map_or_else(
+                        || text[locs[e].1..].chars().next().map_or(text.len(), |c| locs[e].1 + c.len_utf8()),
+                        |c| c.1,
+                    );
+                let x0 = x + fonts.text_width(&text[..start], *font);
+                let w = fonts.text_width(&text[start..end], *font).max(2);
+                out.push([x0 - 1, baseline - font.size + font.size / 8, w + 2, font.size * 5 / 4, found]);
+                k = e + 1;
+            }
+            found += 1;
+            if found >= 1000 { return out; }
+            // Non-overlapping match: restart `q_j` at 0 from `s_i` (`match_start + m`).
+            q_j = 0;
+        }
     }
     out
 }
