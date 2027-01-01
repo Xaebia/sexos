@@ -124,6 +124,30 @@ use crate::scene::{unique_name, AreaShape, Camera, Light, LightKind, Material, M
 use base64::Engine;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast zero-dependency 64-bit FNV-1a hasher for internal short-key lookup tables.
+#[derive(Default)]
+pub(super) struct FnvHasher(u64);
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = if self.0 == 0 { 0xcbf2_9ce4_8422_2325 } else { self.0 };
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+}
+
+pub(super) type FnvBuildHasher = BuildHasherDefault<FnvHasher>;
+pub(super) type FnvMap<K, V> = HashMap<K, V, FnvBuildHasher>;
 
 mod rig;
 mod nodes;
@@ -279,28 +303,97 @@ pub fn run_with_limits(scene: &mut Scene, src: &str, limits: SessionLimits) -> R
     Ok(report)
 }
 
+const BARE_ASCII: [bool; 128] = {
+    let mut t = [false; 128];
+    let mut i = 0u8;
+    while i < 128 {
+        t[i as usize] = matches!(
+            i,
+            b'0'..=b'9'
+                | b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'_'
+                | b'-'
+                | b'.'
+                | b'+'
+                | b':'
+                | b'/'
+                | b'!'
+                | b'?'
+                | b'%'
+                | b'&'
+                | b'*'
+                | b'<'
+                | b'>'
+                | b'^'
+                | b'~'
+                | b'\''
+                | b'['
+                | b']'
+                | b'('
+                | b')'
+        );
+        i += 1;
+    }
+    t
+};
+
+#[inline]
+fn is_bare_word(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || s == "none" || matches!(bytes[0], b'$' | b'#' | b'@') {
+        return false;
+    }
+    for &b in bytes {
+        if b < 128 {
+            if !BARE_ASCII[b as usize] {
+                return false;
+            }
+        } else {
+            return s.chars().all(|c| if c.is_ascii() { BARE_ASCII[c as usize] } else { c.is_alphanumeric() });
+        }
+    }
+    true
+}
+
+/// Append `s` quoted as a polyops token directly into `o`.
+pub(super) fn push_quote(o: &mut String, s: &str) {
+    if is_bare_word(s) {
+        o.push_str(s);
+        return;
+    }
+    o.reserve(s.len() + 2);
+    o.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\t' => "\\t",
+            b'\r' => "\\r",
+            _ => continue,
+        };
+        if start < i {
+            o.push_str(&s[start..i]);
+        }
+        o.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        o.push_str(&s[start..]);
+    }
+    o.push('"');
+}
+
 /// Quote `s` as a polyops token when it is not a safe bare word.
 pub fn quote(s: &str) -> String {
-    let bare = !s.is_empty()
-        && s != "none"
-        && !s.starts_with(['$', '#', '@'])
-        && s.chars().all(|c| c.is_alphanumeric() || "_-.+:/!?%&*<>^~'[]()".contains(c));
-    if bare {
+    if is_bare_word(s) {
         return s.to_string();
     }
     let mut o = String::with_capacity(s.len() + 2);
-    o.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => o.push_str("\\\""),
-            '\\' => o.push_str("\\\\"),
-            '\n' => o.push_str("\\n"),
-            '\t' => o.push_str("\\t"),
-            '\r' => o.push_str("\\r"),
-            c => o.push(c),
-        }
-    }
-    o.push('"');
+    push_quote(&mut o, s);
     o
 }
 
@@ -324,49 +417,148 @@ impl Token {
     }
 }
 
+#[inline]
 fn is_ident(s: &str) -> bool {
-    let mut c = s.chars();
-    matches!(c.next(), Some(ch) if ch.is_ascii_alphabetic() || ch == '_') && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..].iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+#[inline]
+fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
 }
 
 fn tokenize(line: &str) -> Result<Vec<Token>, String> {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
     let mut out = Vec::new();
-    let mut it = line.chars().peekable();
+    let mut i = 0usize;
+
     loop {
-        while it.peek().is_some_and(|c| c.is_whitespace()) {
-            it.next();
+        // Skip whitespace (fast byte loop for ASCII, Unicode fallback for >= 0x80).
+        while i < len {
+            let b = bytes[i];
+            if b < 0x80 {
+                if is_ascii_ws(b) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            } else {
+                let ch = line[i..].chars().next().unwrap();
+                if ch.is_whitespace() {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
         }
-        match it.peek() {
-            None | Some('#') => break,
-            _ => {}
+        if i >= len || bytes[i] == b'#' {
+            break;
         }
+
+        // Fast path for pure ASCII bare tokens and `key=bare_value` tokens
+        // (avoids per-char UTF-8 decoding and repeated String reallocations,
+        // especially on megabyte-sized `verts=b64:...` payloads).
+        let start = i;
+        let mut j = i;
+        while j < len {
+            let b = bytes[j];
+            if b < 0x80 && !is_ascii_ws(b) && b != b'"' && b != b'=' {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if j == len || (bytes[j] < 0x80 && is_ascii_ws(bytes[j])) {
+            out.push(Token { key: None, text: line[start..j].to_owned(), quoted: false });
+            i = j;
+            continue;
+        }
+        if bytes[j] == b'=' {
+            let prefix = &line[start..j];
+            if is_ident(prefix) || prefix.starts_with("input:") {
+                let v_start = j + 1;
+                let mut k = v_start;
+                while k < len {
+                    let b = bytes[k];
+                    if b < 0x80 && !is_ascii_ws(b) && b != b'"' {
+                        k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if k == len || (bytes[k] < 0x80 && is_ascii_ws(bytes[k])) {
+                    out.push(Token {
+                        key: Some(prefix.to_owned()),
+                        text: line[v_start..k].to_owned(),
+                        quoted: false,
+                    });
+                    i = k;
+                    continue;
+                }
+            }
+        }
+
+        // General path: handles quoted strings, escapes, `input:"..."=v`, and Unicode.
         let mut tok = Token { key: None, text: String::new(), quoted: false };
+        let mut it = line[start..].chars().peekable();
+        let mut consumed = 0usize;
         while let Some(&c) = it.peek() {
             if c.is_whitespace() {
                 break;
             }
             it.next();
+            consumed += c.len_utf8();
             match c {
                 '"' => {
                     tok.quoted = true;
                     loop {
                         match it.next() {
                             None => return Err("unterminated quoted string".into()),
-                            Some('"') => break,
-                            Some('\\') => match it.next() {
-                                Some('"') => tok.text.push('"'),
-                                Some('\\') => tok.text.push('\\'),
-                                Some('n') => tok.text.push('\n'),
-                                Some('t') => tok.text.push('\t'),
-                                Some('r') => tok.text.push('\r'),
-                                Some(e) => return Err(format!("unknown escape \\{e} in a quoted string")),
-                                None => return Err("unterminated quoted string".into()),
-                            },
-                            Some(ch) => tok.text.push(ch),
+                            Some('"') => {
+                                consumed += 1;
+                                break;
+                            }
+                            Some('\\') => {
+                                consumed += 1;
+                                match it.next() {
+                                    Some('"') => {
+                                        consumed += 1;
+                                        tok.text.push('"');
+                                    }
+                                    Some('\\') => {
+                                        consumed += 1;
+                                        tok.text.push('\\');
+                                    }
+                                    Some('n') => {
+                                        consumed += 1;
+                                        tok.text.push('\n');
+                                    }
+                                    Some('t') => {
+                                        consumed += 1;
+                                        tok.text.push('\t');
+                                    }
+                                    Some('r') => {
+                                        consumed += 1;
+                                        tok.text.push('\r');
+                                    }
+                                    Some(e) => return Err(format!("unknown escape \\{e} in a quoted string")),
+                                    None => return Err("unterminated quoted string".into()),
+                                }
+                            }
+                            Some(ch) => {
+                                consumed += ch.len_utf8();
+                                tok.text.push(ch);
+                            }
                         }
                     }
                 }
-                '=' if tok.key.is_none() && !tok.quoted && is_ident(&tok.text) => tok.key = Some(std::mem::take(&mut tok.text)),
+                '=' if tok.key.is_none() && !tok.quoted && is_ident(&tok.text) => {
+                    tok.key = Some(std::mem::take(&mut tok.text));
+                }
                 // Nodes modifier inputs: `input:Name=v`, `input:"Some Name"=v`.
                 '=' if tok.key.is_none() && tok.text.starts_with("input:") => {
                     tok.key = Some(std::mem::take(&mut tok.text));
@@ -375,6 +567,7 @@ fn tokenize(line: &str) -> Result<Vec<Token>, String> {
                 c => tok.text.push(c),
             }
         }
+        i = start + consumed;
         out.push(tok);
     }
     Ok(out)
@@ -392,15 +585,37 @@ fn num(t: &str) -> Res<f32> {
     }
 }
 
+#[inline]
 fn uint(t: &str) -> Res<u32> {
-    t.trim().parse::<u32>().map_err(|_| format!("'{t}' is not a whole number"))
+    let s = t.trim();
+    let bytes = s.as_bytes();
+    if !bytes.is_empty() && bytes.iter().all(|b| b.is_ascii_digit()) {
+        let mut val = 0u32;
+        for &b in bytes {
+            val = val
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((b - b'0') as u32))
+                .ok_or_else(|| format!("'{t}' is not a whole number"))?;
+        }
+        return Ok(val);
+    }
+    s.parse::<u32>().map_err(|_| format!("'{t}' is not a whole number"))
 }
 
+#[inline]
 fn boolean(t: &str) -> Res<bool> {
-    match t.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(format!("'{t}' is not a boolean (1/0, true/false)")),
+    match t {
+        "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON" => Ok(true),
+        "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF" => Ok(false),
+        _ => {
+            if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes") || t.eq_ignore_ascii_case("on") {
+                Ok(true)
+            } else if t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("no") || t.eq_ignore_ascii_case("off") {
+                Ok(false)
+            } else {
+                Err(format!("'{t}' is not a boolean (1/0, true/false)"))
+            }
+        }
     }
 }
 
@@ -411,16 +626,25 @@ fn floats(t: &str) -> Res<Vec<f32>> {
         if bytes.len() % 4 != 0 {
             return Err("base64 float array length is not a multiple of 4".into());
         }
-        let v: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        if v.iter().any(|x| !x.is_finite()) {
-            return Err("base64 float array holds a non-finite number".into());
+        let mut v = Vec::with_capacity(bytes.len() / 4);
+        for c in bytes.chunks_exact(4) {
+            let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            if !x.is_finite() {
+                return Err("base64 float array holds a non-finite number".into());
+            }
+            v.push(x);
         }
         return Ok(v);
     }
     if t.trim().is_empty() {
         return Ok(Vec::new());
     }
-    t.split(',').map(num).collect()
+    let count = t.as_bytes().iter().filter(|&&b| b == b',').count() + 1;
+    let mut v = Vec::with_capacity(count);
+    for part in t.split(',') {
+        v.push(num(part)?);
+    }
+    Ok(v)
 }
 
 /// A comma-separated index list, or `b64:` little-endian u32s.
@@ -430,32 +654,57 @@ fn uints(t: &str) -> Res<Vec<u32>> {
         if bytes.len() % 4 != 0 {
             return Err("base64 index array length is not a multiple of 4".into());
         }
-        return Ok(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+        let mut v = Vec::with_capacity(bytes.len() / 4);
+        for c in bytes.chunks_exact(4) {
+            v.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+        }
+        return Ok(v);
     }
     if t.trim().is_empty() {
         return Ok(Vec::new());
     }
-    t.split(',').map(uint).collect()
+    let count = t.as_bytes().iter().filter(|&&b| b == b',').count() + 1;
+    let mut v = Vec::with_capacity(count);
+    for part in t.split(',') {
+        v.push(uint(part)?);
+    }
+    Ok(v)
 }
 
 /// Polygons: `0,1,2;2,3,0` or `b64:` u32 runs of `count, v0 .. v(count-1)`.
 fn polygons(t: &str) -> Res<Vec<Vec<u32>>> {
-    if t.starts_with("b64:") {
-        let flat = uints(t)?;
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < flat.len() {
-            let n = flat[i] as usize;
-            let end = i + 1 + n;
-            if end > flat.len() {
+    if let Some(b) = t.strip_prefix("b64:") {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b.trim()).map_err(|e| format!("bad base64: {e}"))?;
+        if bytes.len() % 4 != 0 {
+            return Err("base64 index array length is not a multiple of 4".into());
+        }
+        let total = bytes.len() / 4;
+        let mut out = Vec::with_capacity(total / 5);
+        let mut i = 0usize;
+        while i < total {
+            let n = u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]) as usize;
+            let end = i.checked_add(1).and_then(|x| x.checked_add(n)).ok_or("base64 face array ends inside a face")?;
+            if end > total {
                 return Err("base64 face array ends inside a face".into());
             }
-            out.push(flat[i + 1..end].to_vec());
+            let mut face = Vec::with_capacity(n);
+            for k in (i + 1)..end {
+                let off = k * 4;
+                face.push(u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]));
+            }
+            out.push(face);
             i = end;
         }
         return Ok(out);
     }
-    t.split(';').filter(|f| !f.trim().is_empty()).map(uints).collect()
+    let est = t.as_bytes().iter().filter(|&&b| b == b';').count() + 1;
+    let mut out = Vec::with_capacity(est);
+    for f in t.split(';') {
+        if !f.trim().is_empty() {
+            out.push(uints(f)?);
+        }
+    }
+    Ok(out)
 }
 
 fn vec3_of(v: &[f32], what: &str) -> Res<Vec3> {
@@ -467,9 +716,18 @@ fn vec3_of(v: &[f32], what: &str) -> Res<Vec3> {
 
 /// Values of a property: positional tokens, each possibly comma-separated.
 fn values(toks: &[Token]) -> Res<Vec<f32>> {
-    let mut v = Vec::new();
+    let mut v = Vec::with_capacity(toks.len().max(4));
     for t in toks {
-        v.extend(floats(&t.text)?);
+        if !t.text.starts_with("b64:") {
+            if t.text.trim().is_empty() {
+                continue;
+            }
+            for part in t.text.split(',') {
+                v.push(num(part)?);
+            }
+        } else {
+            v.extend(floats(&t.text)?);
+        }
     }
     Ok(v)
 }
@@ -479,18 +737,41 @@ fn fmt_f(v: f32) -> String {
     format!("{v}")
 }
 
+fn push_f32_list(o: &mut String, v: &[f32]) {
+    for (i, &x) in v.iter().enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        let _ = write!(o, "{x}");
+    }
+}
+
 fn fmt_list(v: &[f32]) -> String {
-    v.iter().map(|x| fmt_f(*x)).collect::<Vec<_>>().join(",")
+    let mut o = String::with_capacity(v.len() * 8);
+    push_f32_list(&mut o, v);
+    o
 }
 
 fn b64_f32(v: &[f32]) -> String {
-    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-    format!("b64:{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+    let mut bytes = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    let mut out = String::with_capacity(4 + (bytes.len() + 2) / 3 * 4);
+    out.push_str("b64:");
+    base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut out);
+    out
 }
 
 fn b64_u32(v: &[u32]) -> String {
-    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-    format!("b64:{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+    let mut bytes = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    let mut out = String::with_capacity(4 + (bytes.len() + 2) / 3 * 4);
+    out.push_str("b64:");
+    base64::engine::general_purpose::STANDARD.encode_string(&bytes, &mut out);
+    out
 }
 
 /// Blender XYZ Euler angles (radians) of a rotation.
@@ -519,7 +800,11 @@ fn lens_to_fov(lens: f32) -> f32 {
 }
 
 fn fov_to_lens(fov: f32) -> f32 {
-    18.0 * 9.0 / 16.0 / (fov * 0.5).tan()
+    let t = (fov * 0.5).tan();
+    if !t.is_finite() || t.abs() < 1e-12 {
+        return 18.0 * 9.0 / 16.0 / 1e-12;
+    }
+    18.0 * 9.0 / 16.0 / t
 }
 
 // ---------------------------------------------------------------------------
@@ -534,25 +819,28 @@ struct Cmd {
 }
 
 impl Cmd {
-    fn opt(&mut self, key: &str) -> Option<Token> {
+    fn opt_ref(&mut self, key: &str) -> Option<&Token> {
         let o = self.opts.iter_mut().find(|o| o.0 == key)?;
         o.2 = true;
-        Some(o.1.clone())
+        Some(&o.1)
+    }
+    fn opt(&mut self, key: &str) -> Option<Token> {
+        self.opt_ref(key).cloned()
     }
     fn f(&mut self, key: &str) -> Res<Option<f32>> {
-        self.opt(key).map(|t| num(&t.text).map_err(|e| format!("{key}: {e}"))).transpose()
+        self.opt_ref(key).map(|t| num(&t.text).map_err(|e| format!("{key}: {e}"))).transpose()
     }
     fn u(&mut self, key: &str) -> Res<Option<u32>> {
-        self.opt(key).map(|t| uint(&t.text).map_err(|e| format!("{key}: {e}"))).transpose()
+        self.opt_ref(key).map(|t| uint(&t.text).map_err(|e| format!("{key}: {e}"))).transpose()
     }
     fn b(&mut self, key: &str) -> Res<Option<bool>> {
-        self.opt(key).map(|t| boolean(&t.text).map_err(|e| format!("{key}: {e}"))).transpose()
+        self.opt_ref(key).map(|t| boolean(&t.text).map_err(|e| format!("{key}: {e}"))).transpose()
     }
     fn v3(&mut self, key: &str) -> Res<Option<Vec3>> {
-        self.opt(key).map(|t| floats(&t.text).and_then(|v| vec3_of(&v, key))).transpose()
+        self.opt_ref(key).map(|t| floats(&t.text).and_then(|v| vec3_of(&v, key))).transpose()
     }
     fn list(&mut self, key: &str) -> Res<Option<Vec<f32>>> {
-        self.opt(key).map(|t| floats(&t.text).map_err(|e| format!("{key}: {e}"))).transpose()
+        self.opt_ref(key).map(|t| floats(&t.text).map_err(|e| format!("{key}: {e}"))).transpose()
     }
     fn arg(&self, i: usize, what: &str) -> Res<&Token> {
         self.pos.get(i).ok_or_else(|| format!("{} needs {what}", self.name))
@@ -641,7 +929,13 @@ fn estimate_evaluated_bounds(base: &Mesh, stack: &[Modifier]) -> (usize, usize) 
 #[derive(Debug, Default)]
 pub struct Session {
     line: usize,
-    handles: HashMap<String, Handle>,
+    handles: FnvMap<String, Handle>,
+    /// Validated O(1) name -> index hint caches; always verified against `scene`
+    /// before use so external mutations between lines stay 100% sound.
+    obj_cache: FnvMap<String, usize>,
+    mesh_cache: FnvMap<String, usize>,
+    mat_cache: FnvMap<String, usize>,
+    col_cache: FnvMap<String, usize>,
     report: RunReport,
     header: bool,
     ended: bool,
@@ -697,34 +991,37 @@ impl Session {
     }
 
     fn exec(&mut self, scene: &mut Scene, text: &str) -> Res<()> {
-        let mut toks = tokenize(text)?;
+        let toks = tokenize(text)?;
         if toks.is_empty() {
             return Ok(());
         }
         if self.ended {
             return Err("text after 'end'".into());
         }
-        let id = match toks.first() {
+        let mut iter = toks.into_iter().peekable();
+        let id = match iter.peek() {
             Some(t) if !t.quoted && t.key.is_none() && t.text.starts_with('@') => {
-                let id = toks.remove(0).text[1..].to_string();
-                if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                let raw = iter.next().unwrap().text;
+                let id_str = &raw[1..];
+                if id_str.is_empty() || !id_str.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
                     return Err("a request id is @ then letters, digits, '_' or '-'".into());
                 }
-                Some(id)
+                Some(id_str.to_owned())
             }
             _ => None,
         };
-        let head = toks.first().ok_or("a request id needs a command")?;
+        let head = iter.next().ok_or("a request id needs a command")?;
         if head.quoted || head.key.is_some() {
             return Err("a line starts with a command word".into());
         }
-        let name = toks.remove(0).text;
+        let name = head.text;
         if !self.header {
             if name != "polyops" {
                 return Err("the first command must be 'polyops 1'".into());
             }
-            let v = match toks.as_slice() {
-                [t] if t.key.is_none() => uint(&t.text)?,
+            let first = iter.next();
+            let v = match (first, iter.next()) {
+                (Some(t), None) if t.key.is_none() => uint(&t.text)?,
                 _ => return Err("expected 'polyops 1'".into()),
             };
             if v == 0 || v > VERSION {
@@ -740,15 +1037,16 @@ impl Session {
             }
         }
         let mut cmd = Cmd { name, pos: Vec::new(), opts: Vec::new() };
-        for t in toks {
-            match t.key.clone() {
+        for t in iter {
+            let Token { key, text, quoted } = t;
+            match key {
                 Some(k) => {
                     if cmd.opts.iter().any(|o| o.0 == k) {
                         return Err(format!("option '{k}' given twice"));
                     }
-                    cmd.opts.push((k, Token { key: None, ..t }, false));
+                    cmd.opts.push((k, Token { key: None, text, quoted }, false));
                 }
-                None => cmd.pos.push(t),
+                None => cmd.pos.push(Token { key: None, text, quoted }),
             }
         }
         let before_db = scene_datablock_count(scene);
@@ -765,13 +1063,32 @@ impl Session {
             }
         }
         self.report.commands += 1;
-        let prefix = id.as_ref().map(|i| format!("@{i} ")).unwrap_or_default();
         // Queries always answer; other commands only when asked with @ID (a
         // creating command then answers with the unique name it gave).
         if query || id.is_some() {
-            let formatted = match reply {
-                Some(r) if !r.is_empty() => format!("{prefix}ok {r}"),
-                _ => format!("{prefix}ok"),
+            let formatted = match (&id, reply) {
+                (None, Some(r)) if !r.is_empty() => {
+                    let mut s = String::with_capacity(3 + r.len());
+                    s.push_str("ok ");
+                    s.push_str(&r);
+                    s
+                }
+                (None, _) => String::from("ok"),
+                (Some(i), Some(r)) if !r.is_empty() => {
+                    let mut s = String::with_capacity(i.len() + r.len() + 5);
+                    s.push('@');
+                    s.push_str(i);
+                    s.push_str(" ok ");
+                    s.push_str(&r);
+                    s
+                }
+                (Some(i), _) => {
+                    let mut s = String::with_capacity(i.len() + 4);
+                    s.push('@');
+                    s.push_str(i);
+                    s.push_str(" ok");
+                    s
+                }
             };
             self.reply_bytes = self.reply_bytes.saturating_add(formatted.len());
             if let Some(max_bytes) = self.limits.max_reply_bytes {
@@ -786,20 +1103,65 @@ impl Session {
 
     // --- name resolution ------------------------------------------------------
 
-    fn handle(&self, t: &Token) -> Res<Option<&Handle>> {
-        if t.quoted || !t.text.starts_with('$') {
+    pub(super) fn clear_lookup_caches(&mut self) {
+        self.obj_cache.clear();
+        self.mesh_cache.clear();
+        self.mat_cache.clear();
+        self.col_cache.clear();
+    }
+
+    fn handle_str(&self, text: &str, quoted: bool) -> Res<Option<&Handle>> {
+        if quoted || !text.starts_with('$') {
             return Ok(None);
         }
-        self.handles.get(&t.text).map(Some).ok_or_else(|| format!("handle {} is not bound", t.text))
+        self.handles.get(text).map(Some).ok_or_else(|| format!("handle {text} is not bound"))
+    }
+
+    fn handle(&self, t: &Token) -> Res<Option<&Handle>> {
+        self.handle_str(&t.text, t.quoted)
+    }
+
+    fn find_object_cached(&self, scene: &Scene, name: &str) -> Option<usize> {
+        if let Some(&i) = self.obj_cache.get(name) {
+            if scene.objects.get(i).is_some_and(|o| o.name == name) {
+                return Some(i);
+            }
+        }
+        scene.find_object(name)
+    }
+
+    fn find_object_cached_mut(&mut self, scene: &Scene, name: &str) -> Option<usize> {
+        if let Some(&i) = self.obj_cache.get(name) {
+            if scene.objects.get(i).is_some_and(|o| o.name == name) {
+                return Some(i);
+            }
+        }
+        let i = scene.find_object(name)?;
+        self.obj_cache.insert(name.to_owned(), i);
+        Some(i)
+    }
+
+    fn resolve_object_str(&self, scene: &Scene, text: &str, quoted: bool) -> Res<usize> {
+        let name = match self.handle_str(text, quoted)? {
+            Some(Handle::Object(n)) => n.as_str(),
+            Some(_) => return Err(format!("{text} is not an object")),
+            None => text,
+        };
+        self.find_object_cached(scene, name).ok_or_else(|| format!("no object named '{name}'"))
+    }
+
+    fn resolve_object_str_mut(&mut self, scene: &Scene, text: &str, quoted: bool) -> Res<usize> {
+        let handle_obj = match self.handle_str(text, quoted)? {
+            Some(Handle::Object(n)) => Some(n.clone()),
+            Some(_) => return Err(format!("{text} is not an object")),
+            None => None,
+        };
+        let name = handle_obj.as_deref().unwrap_or(text);
+        self.find_object_cached_mut(scene, name).ok_or_else(|| format!("no object named '{name}'"))
     }
 
     fn object(&self, scene: &Scene, t: &Token) -> Res<usize> {
-        let name = match self.handle(t)? {
-            Some(Handle::Object(n)) => n.as_str(),
-            Some(_) => return Err(format!("{} is not an object", t.text)),
-            None => t.text.as_str(),
-        };
-        scene.find_object(name).ok_or_else(|| format!("no object named '{name}'"))
+        self.resolve_object_str(scene, &t.text, t.quoted)
     }
 
     fn mesh(&self, scene: &Scene, t: &Token) -> Res<usize> {
@@ -815,6 +1177,11 @@ impl Session {
                 _ => Err(format!("object '{}' has no mesh", scene.objects[o].name)),
             };
         }
+        if let Some(&i) = self.mesh_cache.get(&t.text) {
+            if scene.mesh_names.get(i).is_some_and(|n| *n == t.text) {
+                return Ok(i);
+            }
+        }
         scene.mesh_names.iter().position(|n| *n == t.text).ok_or_else(|| format!("no object or mesh named '{}'", t.text))
     }
 
@@ -822,7 +1189,14 @@ impl Session {
         match self.handle(t)? {
             Some(Handle::Material(i)) => Ok(*i),
             Some(_) => Err(format!("{} is not a material", t.text)),
-            None => scene.materials.iter().position(|m| m.name == t.text).ok_or_else(|| format!("no material named '{}'", t.text)),
+            None => {
+                if let Some(&i) = self.mat_cache.get(&t.text) {
+                    if scene.materials.get(i).is_some_and(|m| m.name == t.text) {
+                        return Ok(i);
+                    }
+                }
+                scene.materials.iter().position(|m| m.name == t.text).ok_or_else(|| format!("no material named '{}'", t.text))
+            }
         }
     }
 
@@ -830,7 +1204,14 @@ impl Session {
         match self.handle(t)? {
             Some(Handle::Collection(i)) => Ok(*i),
             Some(_) => Err(format!("{} is not a collection", t.text)),
-            None => scene.collections.iter().position(|c| c.name == t.text).ok_or_else(|| format!("no collection named '{}'", t.text)),
+            None => {
+                if let Some(&i) = self.col_cache.get(&t.text) {
+                    if scene.collections.get(i).is_some_and(|c| c.name == t.text) {
+                        return Ok(i);
+                    }
+                }
+                scene.collections.iter().position(|c| c.name == t.text).ok_or_else(|| format!("no collection named '{}'", t.text))
+            }
         }
     }
 
@@ -913,6 +1294,7 @@ impl Session {
                 let name = cmd.arg(0, "a mesh name")?.text.clone();
                 let m = parse_mesh(cmd, Mesh::new(), &self.limits)?;
                 let i = scene.add_mesh(&name, m);
+                self.mesh_cache.insert(scene.mesh_names[i].clone(), i);
                 self.bind(cmd, Handle::Mesh(i))?;
                 Ok(Some(quote(&scene.mesh_names[i])))
             }
@@ -1005,6 +1387,7 @@ impl Session {
                 set_material_opts(cmd, &mut m)?;
                 set_material_render_opts(cmd, &mut m)?;
                 let i = scene.add_material(m);
+                self.mat_cache.insert(scene.materials[i].name.clone(), i);
                 self.bind(cmd, Handle::Material(i))?;
                 Ok(Some(quote(&scene.materials[i].name)))
             }
@@ -1012,8 +1395,11 @@ impl Session {
                 cmd.max_args(1)?;
                 let i = self.material(scene, cmd.arg(0, "a material")?)?;
                 if let Some(n) = cmd.opt("name") {
+                    let old = scene.materials[i].name.clone();
                     let taken = |x: &str| scene.materials.iter().enumerate().any(|(j, m)| j != i && m.name == x);
                     scene.materials[i].name = unique_name(&n.text, taken);
+                    self.mat_cache.remove(&old);
+                    self.mat_cache.insert(scene.materials[i].name.clone(), i);
                 }
                 set_material_opts(cmd, &mut scene.materials[i])?;
                 set_material_render_opts(cmd, &mut scene.materials[i])?;
@@ -1082,11 +1468,35 @@ impl Session {
                     "deselect" if objs.is_empty() => scene.selected.clear(),
                     _ => {}
                 }
-                for o in objs {
+                if objs.len() > 8 && !scene.objects.is_empty() {
+                    let mut mask = vec![false; scene.objects.len()];
                     if cmd.name == "deselect" {
-                        scene.selected.retain(|&s| s != o);
-                    } else if !scene.selected.contains(&o) {
-                        scene.selected.push(o);
+                        for o in objs {
+                            if o < mask.len() {
+                                mask[o] = true;
+                            }
+                        }
+                        scene.selected.retain(|&s| s >= mask.len() || !mask[s]);
+                    } else {
+                        for &s in &scene.selected {
+                            if s < mask.len() {
+                                mask[s] = true;
+                            }
+                        }
+                        for o in objs {
+                            if o < mask.len() && !mask[o] {
+                                mask[o] = true;
+                                scene.selected.push(o);
+                            }
+                        }
+                    }
+                } else {
+                    for o in objs {
+                        if cmd.name == "deselect" {
+                            scene.selected.retain(|&s| s != o);
+                        } else if !scene.selected.contains(&o) {
+                            scene.selected.push(o);
+                        }
                     }
                 }
                 Ok(None)
@@ -1123,6 +1533,7 @@ impl Session {
                     let gone = scene.remove_object(o).name;
                     self.handles.retain(|_, h| !matches!(h, Handle::Object(n) if *n == gone));
                 }
+                self.obj_cache.clear();
                 Ok(None)
             }
             "collection_new" => {
@@ -1133,6 +1544,7 @@ impl Session {
                 if let Some(v) = cmd.b("visible")? {
                     scene.collections[i].visible = v;
                 }
+                self.col_cache.insert(scene.collections[i].name.clone(), i);
                 self.bind(cmd, Handle::Collection(i))?;
                 Ok(Some(quote(&scene.collections[i].name)))
             }
@@ -1142,17 +1554,25 @@ impl Session {
                 if let Some(t) = cmd.opt("parent") {
                     let p = if t.is_word("none") { None } else { Some(self.collection(scene, &t)?) };
                     let mut c = p;
+                    let mut guard = 0;
                     while let Some(ci) = c {
                         if ci == i {
                             return Err("collection parenting would make a cycle".into());
                         }
                         c = scene.collections[ci].parent;
+                        guard += 1;
+                        if guard > scene.collections.len() {
+                            break;
+                        }
                     }
                     scene.collections[i].parent = p;
                 }
                 if let Some(n) = cmd.opt("name") {
+                    let old = scene.collections[i].name.clone();
                     let taken = |x: &str| scene.collections.iter().enumerate().any(|(j, c)| j != i && c.name == x);
                     scene.collections[i].name = unique_name(&n.text, taken);
+                    self.col_cache.remove(&old);
+                    self.col_cache.insert(scene.collections[i].name.clone(), i);
                 }
                 if let Some(v) = cmd.b("visible")? {
                     scene.collections[i].visible = v;
@@ -1265,9 +1685,9 @@ impl Session {
                 let t = cmd.arg(0, "an object")?;
                 Ok(Some(if self.object(scene, t).is_ok() { "1" } else { "0" }.into()))
             }
+            name if bpy::is_command(name) => self.bpy_command(scene, cmd),
             name if rig::COMMANDS.contains(&name) => self.rig_command(scene, cmd),
             name if gp::COMMANDS.contains(&name) => self.gp_command(scene, cmd),
-            name if bpy::COMMANDS.contains(&name) => self.bpy_command(scene, cmd),
             name if physics::COMMANDS.contains(&name) => self.physics_command(scene, cmd),
             "node_tree" | "node_interface" | "node_add" | "node_socket" | "node_set" | "node_link" | "node_unlink" | "node_remove" => self.node_command(scene, cmd),
             other => Err(format!("unknown command '{other}'")),
@@ -1297,6 +1717,12 @@ impl Session {
             scene.objects[i].collection = self.collection(scene, &t)?;
         }
         let name = scene.objects[i].name.clone();
+        self.obj_cache.insert(name.clone(), i);
+        if let ObjectData::Mesh(mi) = scene.objects[i].data {
+            if let Some(mn) = scene.mesh_names.get(mi) {
+                self.mesh_cache.insert(mn.clone(), mi);
+            }
+        }
         self.bind(cmd, Handle::Object(name.clone()))?;
         scene.active_object = Some(i);
         scene.selected = vec![i];
@@ -1368,70 +1794,112 @@ impl Session {
     fn mesh_edit(&mut self, scene: &mut Scene, cmd: &mut Cmd) -> Res<Option<String>> {
         let mi = self.mesh(scene, cmd.arg(0, "an object or mesh")?)?;
         let op = cmd.arg(1, "an operation")?.text.clone();
-        let rest = values(&cmd.pos[2..]);
         let m = &mut scene.meshes[mi];
         let n = m.positions.len();
-        let picked: Vec<usize> = match cmd.opt("indices") {
-            Some(t) => {
-                let idx = uints(&t.text)?;
-                if let Some(&bad) = idx.iter().find(|&&v| v as usize >= n) {
-                    return Err(format!("vertex {bad} does not exist (the mesh has {n})"));
-                }
-                idx.into_iter().map(|v| v as usize).collect()
-            }
-            None => (0..n).collect(),
-        };
         let center = cmd.v3("center")?.unwrap_or(Vec3::ZERO);
+        let picked: Option<Vec<usize>> = if let Some(t) = cmd.opt_ref("indices") {
+            let idx = uints(&t.text)?;
+            if let Some(&bad) = idx.iter().find(|&&v| v as usize >= n) {
+                return Err(format!("vertex {bad} does not exist (the mesh has {n})"));
+            }
+            Some(idx.into_iter().map(|v| v as usize).collect())
+        } else {
+            None
+        };
         match op.as_str() {
             "translate_verts" => {
-                let d = vec3_of(&rest?, "translate_verts")?;
-                for &i in &picked {
-                    m.positions[i] += d;
+                let d = vec3_of(&values(&cmd.pos[2..])?, "translate_verts")?;
+                match picked {
+                    Some(idxs) => {
+                        for i in idxs {
+                            m.positions[i] += d;
+                        }
+                    }
+                    None => {
+                        for p in &mut m.positions {
+                            *p += d;
+                        }
+                    }
                 }
             }
             "scale_verts" => {
-                let s = scale_of(&rest?)?;
-                for &i in &picked {
-                    m.positions[i] = center + (m.positions[i] - center).mul_elem(s);
+                let s = scale_of(&values(&cmd.pos[2..])?)?;
+                match picked {
+                    Some(idxs) => {
+                        for i in idxs {
+                            m.positions[i] = center + (m.positions[i] - center).mul_elem(s);
+                        }
+                    }
+                    None => {
+                        for p in &mut m.positions {
+                            *p = center + (*p - center).mul_elem(s);
+                        }
+                    }
                 }
             }
             "rotate_verts" => {
-                let r = vec3_of(&rest?, "rotate_verts")?;
+                let r = vec3_of(&values(&cmd.pos[2..])?, "rotate_verts")?;
                 let q = Quat::from_euler_xyz(r.x, r.y, r.z);
-                for &i in &picked {
-                    m.positions[i] = center + q.rotate(m.positions[i] - center);
+                match picked {
+                    Some(idxs) => {
+                        for i in idxs {
+                            m.positions[i] = center + q.rotate(m.positions[i] - center);
+                        }
+                    }
+                    None => {
+                        for p in &mut m.positions {
+                            *p = center + q.rotate(*p - center);
+                        }
+                    }
                 }
             }
             "set_verts" => {
                 let p = cmd.list("verts")?.ok_or("set_verts needs verts=")?;
-                if p.len() != picked.len() * 3 {
-                    return Err(format!("set_verts: {} numbers for {} vertices", p.len(), picked.len()));
+                let count = picked.as_ref().map_or(n, Vec::len);
+                if p.len() != count * 3 {
+                    return Err(format!("set_verts: {} numbers for {count} vertices", p.len()));
                 }
-                for (k, &i) in picked.iter().enumerate() {
-                    m.positions[i] = Vec3::new(p[3 * k], p[3 * k + 1], p[3 * k + 2]);
+                match picked {
+                    Some(idxs) => {
+                        for (k, i) in idxs.into_iter().enumerate() {
+                            m.positions[i] = Vec3::new(p[3 * k], p[3 * k + 1], p[3 * k + 2]);
+                        }
+                    }
+                    None => {
+                        for (pos, c) in m.positions.iter_mut().zip(p.chunks_exact(3)) {
+                            *pos = Vec3::new(c[0], c[1], c[2]);
+                        }
+                    }
                 }
             }
             "flip_normals" => m.flip_normals(),
             "shade_smooth" | "shade_flat" => {
+                let smooth = op == "shade_smooth";
                 for f in &mut m.faces {
-                    f.smooth = op == "shade_smooth";
+                    f.smooth = smooth;
                 }
             }
             "weld" => {
-                let d = rest?.first().copied().unwrap_or(1e-4);
+                let rest = values(&cmd.pos[2..])?;
+                let d = rest.first().copied().unwrap_or(1e-4);
                 m.weld(d);
             }
             "set_material" => {
-                let slot = rest?.first().copied().ok_or("set_material needs a slot")?;
+                let rest = values(&cmd.pos[2..])?;
+                let slot = rest.first().copied().ok_or("set_material needs a slot")?;
                 if slot < 0.0 || slot > 255.0 || slot.fract() != 0.0 {
                     return Err("slot must be a whole number below 256".into());
                 }
-                let faces = match cmd.opt("faces") {
-                    Some(t) => uints(&t.text)?.into_iter().map(|f| f as usize).collect(),
-                    None => (0..m.faces.len()).collect::<Vec<_>>(),
-                };
-                for f in faces {
-                    m.faces.get_mut(f).ok_or_else(|| format!("face {f} does not exist"))?.material = slot as u16;
+                if let Some(t) = cmd.opt_ref("faces") {
+                    let faces = uints(&t.text)?;
+                    for f in faces {
+                        let fi = f as usize;
+                        m.faces.get_mut(fi).ok_or_else(|| format!("face {fi} does not exist"))?.material = slot as u16;
+                    }
+                } else {
+                    for f in &mut m.faces {
+                        f.material = slot as u16;
+                    }
                 }
             }
             o => return Err(format!("unknown mesh_edit operation '{o}'")),
@@ -1468,41 +1936,45 @@ impl Session {
         Ok(())
     }
 
-    /// Split `Obj.prop` at its last dot (property names have none).
-    fn target(&self, scene: &Scene, cmd: &Cmd) -> Res<(usize, String)> {
+    /// Split `Obj.prop` at its last dot (property names have none), zero-allocation.
+    fn target<'a>(&self, scene: &Scene, cmd: &'a Cmd) -> Res<(usize, &'a str)> {
         let t = cmd.arg(0, "OBJECT.property")?;
         let (obj, prop) = t.text.rsplit_once('.').ok_or_else(|| format!("'{}' is not OBJECT.property", t.text))?;
-        let tok = Token { key: None, text: obj.to_string(), quoted: t.quoted };
-        Ok((self.object(scene, &tok)?, prop.to_string()))
+        Ok((self.resolve_object_str(scene, obj, t.quoted)?, prop))
+    }
+
+    fn target_mut<'a>(&mut self, scene: &Scene, cmd: &'a Cmd) -> Res<(usize, &'a str)> {
+        let t = cmd.arg(0, "OBJECT.property")?;
+        let (obj, prop) = t.text.rsplit_once('.').ok_or_else(|| format!("'{}' is not OBJECT.property", t.text))?;
+        Ok((self.resolve_object_str_mut(scene, obj, t.quoted)?, prop))
     }
 
     fn set(&mut self, scene: &mut Scene, cmd: &mut Cmd) -> Res<Option<String>> {
-        let (i, prop) = self.target(scene, cmd)?;
-        let args = cmd.pos[1..].to_vec();
+        let (i, prop) = self.target_mut(scene, cmd)?;
+        let args = &cmd.pos[1..];
         let one = || -> Res<&Token> {
-            match args.as_slice() {
+            match args {
                 [t] => Ok(t),
                 _ => Err(format!("{prop} takes one value")),
             }
         };
-        let v = || values(&args);
-        let o = &mut scene.objects[i];
-        match prop.as_str() {
-            "location" => o.transform.location = vec3_of(&v()?, "location")?,
+        let v = || values(args);
+        match prop {
+            "location" => scene.objects[i].transform.location = vec3_of(&v()?, "location")?,
             "rotation_euler" => {
                 let r = vec3_of(&v()?, "rotation_euler")?;
-                o.transform.rotation = Quat::from_euler_xyz(r.x, r.y, r.z);
+                scene.objects[i].transform.rotation = Quat::from_euler_xyz(r.x, r.y, r.z);
             }
-            "rotation_quaternion" => o.transform.rotation = quat_of(&v()?)?,
-            "scale" => o.transform.scale = scale_of(&v()?)?,
-            "visible" => o.visible = boolean(&one()?.text)?,
+            "rotation_quaternion" => scene.objects[i].transform.rotation = quat_of(&v()?)?,
+            "scale" => scene.objects[i].transform.scale = scale_of(&v()?)?,
+            "visible" => scene.objects[i].visible = boolean(&one()?.text)?,
             "name" => {
-                let old = o.name.clone();
-                let new = one()?.text.clone();
+                let old = scene.objects[i].name.clone();
+                let new = one()?.text.as_str();
                 if new.is_empty() {
                     return Err("a name cannot be empty".into());
                 }
-                let new = unique_name(&new, |n| scene.objects.iter().enumerate().any(|(j, x)| j != i && x.name == n));
+                let new = unique_name(new, |n| scene.objects.iter().enumerate().any(|(j, x)| j != i && x.name == n));
                 scene.objects[i].name = new.clone();
                 for ob in &mut scene.objects {
                     ob.modifiers.iter_mut().for_each(|m| m.rename_object_ref(&old, &new));
@@ -1511,6 +1983,8 @@ impl Session {
                         pb.constraints.iter_mut().for_each(|c| c.rename_object_ref(&old, &new));
                     }
                 }
+                self.obj_cache.remove(&old);
+                self.obj_cache.insert(new.clone(), i);
                 self.rename_handles(&old, &new);
             }
             "collection" => {
@@ -1518,34 +1992,46 @@ impl Session {
                 scene.objects[i].collection = c;
             }
             "parent" => {
-                let p = one()?.clone();
-                self.set_parent(scene, i, &p, false)?;
+                let p = one()?;
+                self.set_parent(scene, i, p, false)?;
             }
-            "visible_camera" => o.visibility.camera = boolean(&one()?.text)?,
-            "visible_diffuse" => o.visibility.diffuse = boolean(&one()?.text)?,
-            "visible_glossy" => o.visibility.glossy = boolean(&one()?.text)?,
-            "visible_transmission" => o.visibility.transmission = boolean(&one()?.text)?,
-            "visible_volume_scatter" => o.visibility.volume_scatter = boolean(&one()?.text)?,
-            "visible_shadow" => o.visibility.shadow = boolean(&one()?.text)?,
-            "holdout" => o.holdout = boolean(&one()?.text)?,
-            "pass_index" => o.pass_index = uint(&one()?.text)?,
-            "motion" if matches!(args.as_slice(), [t] if t.is_word("none")) => o.motion = None,
-            "motion_location" => o.motion.get_or_insert(o.transform).location = vec3_of(&v()?, "motion_location")?,
-            "motion_rotation_quaternion" => o.motion.get_or_insert(o.transform).rotation = quat_of(&v()?)?,
-            "motion_scale" => o.motion.get_or_insert(o.transform).scale = scale_of(&v()?)?,
+            "visible_camera" => scene.objects[i].visibility.camera = boolean(&one()?.text)?,
+            "visible_diffuse" => scene.objects[i].visibility.diffuse = boolean(&one()?.text)?,
+            "visible_glossy" => scene.objects[i].visibility.glossy = boolean(&one()?.text)?,
+            "visible_transmission" => scene.objects[i].visibility.transmission = boolean(&one()?.text)?,
+            "visible_volume_scatter" => scene.objects[i].visibility.volume_scatter = boolean(&one()?.text)?,
+            "visible_shadow" => scene.objects[i].visibility.shadow = boolean(&one()?.text)?,
+            "holdout" => scene.objects[i].holdout = boolean(&one()?.text)?,
+            "pass_index" => scene.objects[i].pass_index = uint(&one()?.text)?,
+            "motion" if matches!(args, [t] if t.is_word("none")) => scene.objects[i].motion = None,
+            "motion_location" => {
+                let o = &mut scene.objects[i];
+                o.motion.get_or_insert(o.transform).location = vec3_of(&v()?, "motion_location")?;
+            }
+            "motion_rotation_quaternion" => {
+                let o = &mut scene.objects[i];
+                o.motion.get_or_insert(o.transform).rotation = quat_of(&v()?)?;
+            }
+            "motion_scale" => {
+                let o = &mut scene.objects[i];
+                o.motion.get_or_insert(o.transform).scale = scale_of(&v()?)?;
+            }
             "focus_object" => {
-                let t = one()?.clone();
-                let f = if t.is_word("none") { None } else { Some(self.object(scene, &t)?) };
+                let t = one()?;
+                let f = if t.is_word("none") { None } else { Some(self.object(scene, t)?) };
                 match &mut scene.objects[i].data {
                     ObjectData::Camera(c) => c.dof.focus_object = f,
                     _ => return Err("focus_object is only for cameras".into()),
                 }
             }
-            _ => match &mut o.data {
-                ObjectData::Light(l) => set_light_prop(l, &prop, &args)?,
-                ObjectData::Camera(c) => set_camera_prop(c, &prop, &args)?,
-                _ => return Err(format!("unknown property '{prop}' for '{}'", o.name)),
-            },
+            _ => {
+                let o = &mut scene.objects[i];
+                match &mut o.data {
+                    ObjectData::Light(l) => set_light_prop(l, prop, args)?,
+                    ObjectData::Camera(c) => set_camera_prop(c, prop, args)?,
+                    _ => return Err(format!("unknown property '{prop}' for '{}'", o.name)),
+                }
+            }
         }
         Ok(None)
     }
@@ -1555,7 +2041,7 @@ impl Session {
         let (i, prop) = self.target(scene, cmd)?;
         let o = &scene.objects[i];
         let t = &o.transform;
-        Ok(match prop.as_str() {
+        Ok(match prop {
             "location" => fmt_vals(&t.location.to_array()),
             "rotation_euler" => fmt_vals(&quat_to_euler_xyz(t.rotation)),
             "rotation_quaternion" => fmt_vals(&[t.rotation.w, t.rotation.x, t.rotation.y, t.rotation.z]),
@@ -1600,7 +2086,7 @@ impl Session {
             "materials" => o.materials.iter().map(|&m| quote(&scene.materials[m].name)).collect::<Vec<_>>().join(" "),
             "modifiers" => o.modifiers.iter().map(|m| m.type_name()).collect::<Vec<_>>().join(" "),
             _ => match &o.data {
-                ObjectData::Light(l) => match prop.as_str() {
+                ObjectData::Light(l) => match prop {
                     "power" => fmt_f(l.power),
                     "color" => fmt_vals(&l.color.to_array()),
                     "radius" => fmt_f(l.radius),
@@ -1615,7 +2101,7 @@ impl Session {
                     "contact_shadow_thickness" => fmt_f(l.contact_shadow_thickness),
                     _ => return Err(format!("unknown property '{prop}' for light '{}'", o.name)),
                 },
-                ObjectData::Camera(c) => match prop.as_str() {
+                ObjectData::Camera(c) => match prop {
                     "fov" => fmt_f(c.fov_y),
                     "lens" => fmt_f(fov_to_lens(c.fov_y)),
                     "near" => fmt_f(c.near),
@@ -1639,7 +2125,14 @@ fn given_name(cmd: &mut Cmd, positional: bool) -> Option<String> {
 
 fn fmt_vals(v: &[f32]) -> String {
     // `+ 0.0` turns -0 into 0 for readers.
-    v.iter().map(|x| fmt_f(*x + 0.0)).collect::<Vec<_>>().join(" ")
+    let mut o = String::with_capacity(v.len() * 8);
+    for (i, &x) in v.iter().enumerate() {
+        if i > 0 {
+            o.push(' ');
+        }
+        let _ = write!(o, "{}", x + 0.0);
+    }
+    o
 }
 
 /// `w,x,y,z` (Blender's order) to a unit quaternion.
@@ -2236,57 +2729,113 @@ fn modifier_opts(cmd: &mut Cmd, mut m: Modifier) -> Res<Modifier> {
 
 /// Vertex pairs written as `a,b;c,d` (or base64 u32s when large).
 fn edge_pairs(text: &str, what: &str) -> Res<Vec<[u32; 2]>> {
-    let e = if text.starts_with("b64:") { uints(text) } else { text.split(';').filter(|s| !s.trim().is_empty()).map(uints).collect::<Res<Vec<_>>>().map(|v| v.concat()) }
-        .map_err(|e| format!("{what}: {e}"))?;
-    if e.len() % 2 != 0 {
+    if text.starts_with("b64:") {
+        let e = uints(text).map_err(|e| format!("{what}: {e}"))?;
+        if e.len() % 2 != 0 {
+            return Err(format!("{what}= needs pairs of vertex indices"));
+        }
+        return Ok(e.chunks_exact(2).map(|c| [c[0], c[1]]).collect());
+    }
+    let est = text.as_bytes().iter().filter(|&&b| b == b';').count() + 1;
+    let mut flat = Vec::with_capacity(est * 2);
+    for seg in text.split(';') {
+        if seg.trim().is_empty() {
+            continue;
+        }
+        for part in seg.split(',') {
+            flat.push(uint(part).map_err(|e| format!("{what}: {e}"))?);
+        }
+    }
+    if flat.len() % 2 != 0 {
         return Err(format!("{what}= needs pairs of vertex indices"));
     }
-    Ok(e.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
+    Ok(flat.chunks_exact(2).map(|c| [c[0], c[1]]).collect())
 }
 
-fn write_pairs(o: &mut String, key: &str, pairs: &[[u32; 2]], b64: bool) {
+fn write_pairs_buf(o: &mut String, key: &str, pairs: &[[u32; 2]], b64: bool, scratch: &mut Vec<u8>) {
     if pairs.is_empty() {
         return;
     }
-    let flat: Vec<u32> = pairs.iter().flat_map(|e| e.iter().copied()).collect();
-    let text = if b64 { b64_u32(&flat) } else { pairs.iter().map(|e| format!("{},{}", e[0], e[1])).collect::<Vec<_>>().join(";") };
-    let _ = write!(o, " {key}={text}");
+    o.push(' ');
+    o.push_str(key);
+    o.push('=');
+    if b64 {
+        scratch.clear();
+        scratch.reserve(pairs.len() * 8);
+        for e in pairs {
+            scratch.extend_from_slice(&e[0].to_le_bytes());
+            scratch.extend_from_slice(&e[1].to_le_bytes());
+        }
+        o.push_str("b64:");
+        base64::engine::general_purpose::STANDARD.encode_string(&*scratch, o);
+    } else {
+        for (i, e) in pairs.iter().enumerate() {
+            if i > 0 {
+                o.push(';');
+            }
+            let _ = write!(o, "{},{}", e[0], e[1]);
+        }
+    }
 }
 
 /// Mesh data options: `verts= faces= edges= seams= sharp= uvs= smooth= mat=`.
 fn parse_mesh(cmd: &mut Cmd, mut m: Mesh, limits: &SessionLimits) -> Res<Mesh> {
-    if let Some(t) = cmd.opt("verts") {
-        if let Some(max_v) = limits.max_mesh_vertices {
-            if let Some(b64) = t.text.strip_prefix("b64:") {
+    if let Some(t) = cmd.opt_ref("verts") {
+        let text = t.text.as_str();
+        if let Some(b64) = text.strip_prefix("b64:") {
+            if let Some(max_v) = limits.max_mesh_vertices {
                 // 3 * f32 = 12 bytes -> 16 base64 chars per vertex
                 let approx_verts = b64.trim().len() / 16;
                 if approx_verts > max_v {
                     return Err(format!("verts= exceeds vertex limit of {max_v}"));
                 }
             }
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|e| format!("verts: bad base64: {e}"))?;
+            if bytes.len() % 4 != 0 {
+                return Err("verts: base64 float array length is not a multiple of 4".into());
+            }
+            let nfloats = bytes.len() / 4;
+            if nfloats % 3 != 0 {
+                return Err(format!("verts= holds {nfloats} numbers, not a multiple of 3"));
+            }
+            let nverts = nfloats / 3;
+            limits.check_mesh(nverts, 0, "mesh")?;
+            let mut positions = Vec::with_capacity(nverts);
+            for c in bytes.chunks_exact(12) {
+                let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let y = f32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                let z = f32::from_le_bytes([c[8], c[9], c[10], c[11]]);
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return Err("verts: base64 float array holds a non-finite number".into());
+                }
+                positions.push(Vec3::new(x, y, z));
+            }
+            m.positions = positions;
+        } else {
+            let v = floats(text).map_err(|e| format!("verts: {e}"))?;
+            if v.len() % 3 != 0 {
+                return Err(format!("verts= holds {} numbers, not a multiple of 3", v.len()));
+            }
+            limits.check_mesh(v.len() / 3, 0, "mesh")?;
+            m.positions = v.chunks_exact(3).map(|c| Vec3::new(c[0], c[1], c[2])).collect();
         }
-        let v = floats(&t.text).map_err(|e| format!("verts: {e}"))?;
-        if v.len() % 3 != 0 {
-            return Err(format!("verts= holds {} numbers, not a multiple of 3", v.len()));
-        }
-        limits.check_mesh(v.len() / 3, 0, "mesh")?;
-        m.positions = v.chunks_exact(3).map(|c| Vec3::new(c[0], c[1], c[2])).collect();
     }
-    if let Some(t) = cmd.opt("faces") {
+    if let Some(t) = cmd.opt_ref("faces") {
         let polys = polygons(&t.text).map_err(|e| format!("faces: {e}"))?;
         limits.check_mesh(m.positions.len(), polys.len(), "mesh")?;
         m.faces = polys.into_iter().map(Face::new).collect();
     }
-    if let Some(t) = cmd.opt("edges") {
+    if let Some(t) = cmd.opt_ref("edges") {
         m.loose_edges = edge_pairs(&t.text, "edges")?;
     }
-    if let Some(t) = cmd.opt("seams") {
+    if let Some(t) = cmd.opt_ref("seams") {
         m.seams = edge_pairs(&t.text, "seams")?.into_iter().map(|e| crate::mesh::edge_key(e[0], e[1])).collect();
     }
-    if let Some(t) = cmd.opt("sharp") {
+    if let Some(t) = cmd.opt_ref("sharp") {
         m.sharp_edges = edge_pairs(&t.text, "sharp")?.into_iter().map(|e| crate::mesh::edge_key(e[0], e[1])).collect();
     }
-    if let Some(uv) = cmd.list("uvs")? {
+    if let Some(t) = cmd.opt_ref("uvs") {
+        let uv = floats(&t.text).map_err(|e| format!("uvs: {e}"))?;
         let corners: usize = m.faces.iter().map(|f| f.verts.len()).sum();
         if uv.len() != corners * 2 {
             return Err(format!("uvs= holds {} numbers for {corners} face corners (2 each)", uv.len()));
@@ -2297,7 +2846,7 @@ fn parse_mesh(cmd: &mut Cmd, mut m: Mesh, limits: &SessionLimits) -> Res<Mesh> {
             k += 2 * f.verts.len();
         }
     }
-    if let Some(t) = cmd.opt("smooth") {
+    if let Some(t) = cmd.opt_ref("smooth") {
         let s = t.text.trim();
         if s.len() == 1 {
             let on = boolean(s)?;
@@ -2311,7 +2860,7 @@ fn parse_mesh(cmd: &mut Cmd, mut m: Mesh, limits: &SessionLimits) -> Res<Mesh> {
             }
         }
     }
-    if let Some(t) = cmd.opt("mat") {
+    if let Some(t) = cmd.opt_ref("mat") {
         let mat = uints(&t.text)?;
         if mat.len() != m.faces.len() {
             return Err(format!("mat= has {} entries for {} faces", mat.len(), m.faces.len()));
@@ -2332,14 +2881,15 @@ pub fn mesh_from_options(src: &str) -> Result<Mesh, String> {
     let toks = tokenize(src)?;
     let mut cmd = Cmd { name: "mesh_get".into(), pos: Vec::new(), opts: Vec::new() };
     for t in toks {
-        match t.key.clone() {
+        let Token { key, text, quoted } = t;
+        match key {
             Some(k) => {
                 if cmd.opts.iter().any(|o| o.0 == k) {
                     return Err(format!("option '{k}' given twice"));
                 }
-                cmd.opts.push((k, Token { key: None, ..t }, false));
+                cmd.opts.push((k, Token { key: None, text, quoted }, false));
             }
-            None => return Err(format!("unexpected positional token '{}' in mesh options", t.text)),
+            None => return Err(format!("unexpected positional token '{text}' in mesh options")),
         }
     }
     let mesh = parse_mesh(&mut cmd, Mesh::new(), &SessionLimits::unlimited())?;
@@ -2347,40 +2897,119 @@ pub fn mesh_from_options(src: &str) -> Result<Mesh, String> {
     Ok(mesh)
 }
 
-/// Mesh data options for `mesh_new` / `add_mesh` / `mesh_set`.
-pub fn mesh_to_options(m: &Mesh) -> String {
+fn push_mesh_options(o: &mut String, m: &Mesh, scratch: &mut Vec<u8>) {
     let b64 = m.positions.len() > BASE64_ABOVE;
-    let mut o = String::new();
-    let pos: Vec<f32> = m.positions.iter().flat_map(|p| p.to_array()).collect();
-    let _ = write!(o, " verts={}", if b64 { b64_f32(&pos) } else { fmt_list(&pos) });
-    if !m.faces.is_empty() {
-        let faces = if b64 {
-            b64_u32(&m.faces.iter().flat_map(|f| std::iter::once(f.verts.len() as u32).chain(f.verts.iter().copied())).collect::<Vec<_>>())
-        } else {
-            m.faces.iter().map(|f| f.verts.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";")
-        };
-        let _ = write!(o, " faces={faces}");
+    o.push_str(" verts=");
+    if b64 {
+        scratch.clear();
+        scratch.reserve(m.positions.len() * 12);
+        for p in &m.positions {
+            scratch.extend_from_slice(&p.x.to_le_bytes());
+            scratch.extend_from_slice(&p.y.to_le_bytes());
+            scratch.extend_from_slice(&p.z.to_le_bytes());
+        }
+        o.push_str("b64:");
+        base64::engine::general_purpose::STANDARD.encode_string(&*scratch, o);
+    } else {
+        for (i, p) in m.positions.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            let _ = write!(o, "{},{},{}", p.x, p.y, p.z);
+        }
     }
-    write_pairs(&mut o, "edges", &m.loose_edges, b64);
+    if !m.faces.is_empty() {
+        o.push_str(" faces=");
+        if b64 {
+            scratch.clear();
+            let est_u32s: usize = m.faces.iter().map(|f| 1 + f.verts.len()).sum();
+            scratch.reserve(est_u32s * 4);
+            for f in &m.faces {
+                scratch.extend_from_slice(&(f.verts.len() as u32).to_le_bytes());
+                for &v in &f.verts {
+                    scratch.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            o.push_str("b64:");
+            base64::engine::general_purpose::STANDARD.encode_string(&*scratch, o);
+        } else {
+            for (fi, f) in m.faces.iter().enumerate() {
+                if fi > 0 {
+                    o.push(';');
+                }
+                for (vi, &v) in f.verts.iter().enumerate() {
+                    if vi > 0 {
+                        o.push(',');
+                    }
+                    let _ = write!(o, "{v}");
+                }
+            }
+        }
+    }
+    write_pairs_buf(o, "edges", &m.loose_edges, b64, scratch);
     let n = m.positions.len() as u32;
-    let valid = |set: &std::collections::BTreeSet<(u32, u32)>| set.iter().filter(|e| e.0 < n && e.1 < n).map(|e| [e.0, e.1]).collect::<Vec<_>>();
-    write_pairs(&mut o, "seams", &valid(&m.seams), b64);
-    write_pairs(&mut o, "sharp", &valid(&m.sharp_edges), b64);
+    if !m.seams.is_empty() {
+        let valid: Vec<[u32; 2]> = m.seams.iter().filter(|e| e.0 < n && e.1 < n).map(|e| [e.0, e.1]).collect();
+        write_pairs_buf(o, "seams", &valid, b64, scratch);
+    }
+    if !m.sharp_edges.is_empty() {
+        let valid: Vec<[u32; 2]> = m.sharp_edges.iter().filter(|e| e.0 < n && e.1 < n).map(|e| [e.0, e.1]).collect();
+        write_pairs_buf(o, "sharp", &valid, b64, scratch);
+    }
     if m.has_uvs() {
-        let uv: Vec<f32> = m.faces.iter().flat_map(|f| f.uvs.iter().flat_map(|u| [u.x, u.y])).collect();
-        let _ = write!(o, " uvs={}", if b64 { b64_f32(&uv) } else { fmt_list(&uv) });
+        o.push_str(" uvs=");
+        if b64 {
+            scratch.clear();
+            let corners: usize = m.faces.iter().map(|f| f.uvs.len()).sum();
+            scratch.reserve(corners * 8);
+            for f in &m.faces {
+                for u in &f.uvs {
+                    scratch.extend_from_slice(&u.x.to_le_bytes());
+                    scratch.extend_from_slice(&u.y.to_le_bytes());
+                }
+            }
+            o.push_str("b64:");
+            base64::engine::general_purpose::STANDARD.encode_string(&*scratch, o);
+        } else {
+            let mut first = true;
+            for f in &m.faces {
+                for u in &f.uvs {
+                    if !first {
+                        o.push(',');
+                    }
+                    first = false;
+                    let _ = write!(o, "{},{}", u.x, u.y);
+                }
+            }
+        }
     }
     if m.faces.iter().any(|f| f.smooth) {
         if m.faces.iter().all(|f| f.smooth) {
             o.push_str(" smooth=1");
         } else {
-            let s: String = m.faces.iter().map(|f| if f.smooth { '1' } else { '0' }).collect();
-            let _ = write!(o, " smooth={s}");
+            o.push_str(" smooth=");
+            o.reserve(m.faces.len());
+            for f in &m.faces {
+                o.push(if f.smooth { '1' } else { '0' });
+            }
         }
     }
     if m.faces.iter().any(|f| f.material != 0) {
-        let _ = write!(o, " mat={}", m.faces.iter().map(|f| f.material.to_string()).collect::<Vec<_>>().join(","));
+        o.push_str(" mat=");
+        for (i, f) in m.faces.iter().enumerate() {
+            if i > 0 {
+                o.push(',');
+            }
+            let _ = write!(o, "{}", f.material);
+        }
     }
+}
+
+/// Mesh data options for `mesh_new` / `add_mesh` / `mesh_set`.
+pub fn mesh_to_options(m: &Mesh) -> String {
+    let mut o = String::with_capacity(m.positions.len() * 18 + m.faces.len() * 12 + 32);
+    let mut scratch = Vec::new();
+    push_mesh_options(&mut o, m, &mut scratch);
     o
 }
 
@@ -2545,161 +3174,256 @@ fn node_value(t: &Token) -> crate::nodes::Value {
 /// scene equal to `scene`, except that images, material textures and the world
 /// HDRI are not carried, and duplicate material names come back made unique.
 pub fn scene_to_polyops(scene: &Scene) -> String {
-    let mut o = String::new();
+    let est_verts: usize = scene.meshes.iter().map(|m| m.positions.len()).sum();
+    let mut o = String::with_capacity(512 + scene.objects.len() * 128 + scene.materials.len() * 128 + est_verts * 20);
+    let mut scratch = Vec::new();
     let _ = writeln!(o, "polyops {VERSION}");
     let _ = writeln!(o, "# Polyamour scene: {} objects, {} meshes, {} materials", scene.objects.len(), scene.meshes.len(), scene.materials.len());
-    let _ = writeln!(o, "scene name={} frame_start={} frame_end={} fps={}", quote(&scene.name), scene.frame_start, scene.frame_end, fmt_f(scene.fps));
+    o.push_str("scene name=");
+    push_quote(&mut o, &scene.name);
+    let _ = writeln!(o, " frame_start={} frame_end={} fps={}", scene.frame_start, scene.frame_end, scene.fps);
     let w = &scene.world;
-    let _ = writeln!(o, "world color={} strength={}{}", fmt_list(&w.color.to_array()), fmt_f(w.strength), volume_opts(&w.volume));
+    o.push_str("world color=");
+    push_f32_list(&mut o, &w.color.to_array());
+    let _ = write!(o, " strength={}", w.strength);
+    if w.volume.is_some() {
+        o.push_str(&volume_opts(&w.volume));
+    }
+    o.push('\n');
     // Collection 0 exists in every scene; create the others, then fix parents
     // (a parent may come later in the list).
     for (i, c) in scene.collections.iter().enumerate() {
         if i == 0 {
             if c.name != "Collection" || !c.visible {
-                let _ = writeln!(o, "collection_set Collection name={} visible={}", quote(&c.name), c.visible as u8);
+                o.push_str("collection_set Collection name=");
+                push_quote(&mut o, &c.name);
+                let _ = writeln!(o, " visible={}", c.visible as u8);
             }
         } else {
-            let _ = writeln!(o, "collection_new {}{}", quote(&c.name), if c.visible { "" } else { " visible=0" });
+            o.push_str("collection_new ");
+            push_quote(&mut o, &c.name);
+            if !c.visible {
+                o.push_str(" visible=0");
+            }
+            o.push('\n');
         }
     }
     for c in &scene.collections {
         if let Some(p) = c.parent {
-            let _ = writeln!(o, "collection_set {} parent={}", quote(&c.name), quote(&scene.collections[p].name));
+            o.push_str("collection_set ");
+            push_quote(&mut o, &c.name);
+            o.push_str(" parent=");
+            push_quote(&mut o, &scene.collections[p].name);
+            o.push('\n');
         }
     }
     for m in &scene.materials {
-        let c = m.base_color;
-        let _ = writeln!(
-            o,
-            "material_new {} base_color={} metallic={} roughness={} emission={} emission_strength={} ior={} transmission={} double_sided={}",
-            quote(&m.name),
-            fmt_list(&c),
-            fmt_f(m.metallic),
-            fmt_f(m.roughness),
-            fmt_list(&m.emission.to_array()),
-            fmt_f(m.emission_strength),
-            fmt_f(m.ior),
-            fmt_f(m.transmission),
-            m.double_sided as u8
-        );
+        o.push_str("material_new ");
+        push_quote(&mut o, &m.name);
+        o.push_str(" base_color=");
+        push_f32_list(&mut o, &m.base_color);
+        let _ = write!(o, " metallic={} roughness={} emission=", m.metallic, m.roughness);
+        push_f32_list(&mut o, &m.emission.to_array());
+        let _ = writeln!(o, " emission_strength={} ior={} transmission={} double_sided={}", m.emission_strength, m.ior, m.transmission, m.double_sided as u8);
         let ee = eevee_material_opts(&m.eevee);
         if m.pass_index != 0 || m.volume.is_some() || !ee.is_empty() {
-            let pi = if m.pass_index != 0 { format!(" pass_index={}", m.pass_index) } else { String::new() };
-            let _ = writeln!(o, "material_set {}{pi}{}{ee}", quote(&m.name), volume_opts(&m.volume));
+            o.push_str("material_set ");
+            push_quote(&mut o, &m.name);
+            if m.pass_index != 0 {
+                let _ = write!(o, " pass_index={}", m.pass_index);
+            }
+            if m.volume.is_some() {
+                o.push_str(&volume_opts(&m.volume));
+            }
+            o.push_str(&ee);
+            o.push('\n');
         }
     }
     for (m, n) in scene.meshes.iter().zip(&scene.mesh_names) {
-        let _ = writeln!(o, "mesh_new {}{}", quote(n), mesh_to_options(m));
+        o.push_str("mesh_new ");
+        push_quote(&mut o, n);
+        push_mesh_options(&mut o, m, &mut scratch);
+        o.push('\n');
         rig::write_mesh_extras(&mut o, n, m);
     }
     rig::write_data(&mut o, scene);
     physics::write_scene(&mut o, scene);
     gp::write_data(&mut o, scene);
+    let mut place = String::with_capacity(96);
     for ob in &scene.objects {
         let t = &ob.transform;
-        let place = format!(
-            " location={} quaternion={} scale={} collection={}{}",
-            fmt_list(&t.location.to_array()),
-            fmt_list(&[t.rotation.w, t.rotation.x, t.rotation.y, t.rotation.z]),
-            fmt_list(&t.scale.to_array()),
-            quote(&scene.collections.get(ob.collection).map(|c| c.name.as_str()).unwrap_or("Collection")),
-            if ob.visible { "" } else { " visible=0" }
-        );
-        let name = quote(&ob.name);
+        place.clear();
+        place.push_str(" location=");
+        push_f32_list(&mut place, &t.location.to_array());
+        place.push_str(" quaternion=");
+        push_f32_list(&mut place, &[t.rotation.w, t.rotation.x, t.rotation.y, t.rotation.z]);
+        place.push_str(" scale=");
+        push_f32_list(&mut place, &t.scale.to_array());
+        place.push_str(" collection=");
+        push_quote(&mut place, scene.collections.get(ob.collection).map(|c| c.name.as_str()).unwrap_or("Collection"));
+        if !ob.visible {
+            place.push_str(" visible=0");
+        }
         if let Some(l) = rig::object_line(scene, ob, &place).or_else(|| gp::object_line(scene, ob, &place)) {
-            let _ = writeln!(o, "{l}");
+            o.push_str(&l);
+            o.push('\n');
             continue;
         }
-        let _ = match &ob.data {
-            ObjectData::Armature(_) | ObjectData::Lattice(_) | ObjectData::GreasePencil(_) => Ok(()),
-            ObjectData::Empty => writeln!(o, "add_empty {name}{place}"),
-            ObjectData::Mesh(m) => writeln!(o, "add_object {name} data={}{place}", quote(&scene.mesh_names[*m])),
+        match &ob.data {
+            ObjectData::Armature(_) | ObjectData::Lattice(_) | ObjectData::GreasePencil(_) => {}
+            ObjectData::Empty => {
+                o.push_str("add_empty ");
+                push_quote(&mut o, &ob.name);
+                o.push_str(&place);
+                o.push('\n');
+            }
+            ObjectData::Mesh(m) => {
+                o.push_str("add_object ");
+                push_quote(&mut o, &ob.name);
+                o.push_str(" data=");
+                push_quote(&mut o, &scene.mesh_names[*m]);
+                o.push_str(&place);
+                o.push('\n');
+            }
             ObjectData::Light(l) => {
-                let (kind, extra) = match l.kind {
-                    LightKind::Point => ("point", String::new()),
-                    LightKind::Sun => ("sun", String::new()),
-                    LightKind::Spot { angle, blend } => ("spot", format!(" angle={} blend={}", fmt_f(angle), fmt_f(blend))),
-                    LightKind::Area { size } => ("area", format!(" size={}", fmt_f(size))),
+                let kind = match l.kind {
+                    LightKind::Point => "point",
+                    LightKind::Sun => "sun",
+                    LightKind::Spot { .. } => "spot",
+                    LightKind::Area { .. } => "area",
                 };
+                o.push_str("light_add ");
+                o.push_str(kind);
+                o.push_str(" name=");
+                push_quote(&mut o, &ob.name);
+                let _ = write!(o, " power={} color=", l.power);
+                push_f32_list(&mut o, &l.color.to_array());
+                let _ = write!(o, " radius={}", l.radius);
+                match l.kind {
+                    LightKind::Spot { angle, blend } => {
+                        let _ = write!(o, " angle={angle} blend={blend}");
+                    }
+                    LightKind::Area { size } => {
+                        let _ = write!(o, " size={size}");
+                    }
+                    _ => {}
+                }
                 let d = Light::default();
-                let mut extra = extra;
                 if l.shape != d.shape {
-                    extra += &format!(" shape={}", shape_name(l.shape));
+                    let _ = write!(o, " shape={}", shape_name(l.shape));
                 }
                 if l.size_y != d.size_y {
-                    extra += &format!(" size_y={}", fmt_f(l.size_y));
+                    let _ = write!(o, " size_y={}", l.size_y);
                 }
                 if l.spread != d.spread {
-                    extra += &format!(" spread={}", fmt_f(l.spread));
+                    let _ = write!(o, " spread={}", l.spread);
                 }
                 if l.max_bounces != d.max_bounces {
-                    extra += &format!(" max_bounces={}", l.max_bounces);
+                    let _ = write!(o, " max_bounces={}", l.max_bounces);
                 }
                 if !l.cast_shadow {
-                    extra += " cast_shadow=0";
+                    o.push_str(" cast_shadow=0");
                 }
                 if !l.use_mis {
-                    extra += " use_mis=0";
+                    o.push_str(" use_mis=0");
                 }
                 if l.contact_shadow {
-                    extra += " contact_shadow=1";
+                    o.push_str(" contact_shadow=1");
                 }
                 if l.contact_shadow_distance != d.contact_shadow_distance {
-                    extra += &format!(" contact_shadow_distance={}", fmt_f(l.contact_shadow_distance));
+                    let _ = write!(o, " contact_shadow_distance={}", l.contact_shadow_distance);
                 }
                 if l.contact_shadow_thickness != d.contact_shadow_thickness {
-                    extra += &format!(" contact_shadow_thickness={}", fmt_f(l.contact_shadow_thickness));
+                    let _ = write!(o, " contact_shadow_thickness={}", l.contact_shadow_thickness);
                 }
-                writeln!(o, "light_add {kind} name={name} power={} color={} radius={}{extra}{place}", fmt_f(l.power), fmt_list(&l.color.to_array()), fmt_f(l.radius))
+                o.push_str(&place);
+                o.push('\n');
             }
             ObjectData::Camera(c) => {
-                let mut ortho = c.ortho_scale.map(|s| format!(" ortho_scale={}", fmt_f(s))).unwrap_or_default();
+                o.push_str("camera_add name=");
+                push_quote(&mut o, &ob.name);
+                let _ = write!(o, " fov={} near={} far={}", c.fov_y, c.near, c.far);
+                if let Some(s) = c.ortho_scale {
+                    let _ = write!(o, " ortho_scale={s}");
+                }
                 let d = Camera::default();
                 for key in CAMERA_OPTS {
                     let (a, b) = (camera_opt_value(c, key), camera_opt_value(&d, key));
                     if let (Some(a), true) = (&a, a != b) {
-                        ortho += &format!(" {key}={a}");
+                        let _ = write!(o, " {key}={a}");
                     }
                 }
-                writeln!(o, "camera_add name={name} fov={} near={} far={}{ortho} active=0{place}", fmt_f(c.fov_y), fmt_f(c.near), fmt_f(c.far))
+                o.push_str(" active=0");
+                o.push_str(&place);
+                o.push('\n');
             }
-        };
+        }
     }
+    let mut name_buf = String::with_capacity(64);
     for ob in &scene.objects {
-        let name = quote(&ob.name);
+        name_buf.clear();
+        push_quote(&mut name_buf, &ob.name);
         if let Some(p) = ob.parent {
-            let _ = writeln!(o, "parent {name} {}{}", quote(&scene.objects[p].name), rig::parent_options(ob));
+            o.push_str("parent ");
+            o.push_str(&name_buf);
+            o.push(' ');
+            push_quote(&mut o, &scene.objects[p].name);
+            o.push_str(&rig::parent_options(ob));
+            o.push('\n');
         }
         for (slot, &m) in ob.materials.iter().enumerate() {
             // Empty slots (imported `None` materials) have nothing to assign.
             let Some(mat) = scene.materials.get(m) else { continue };
-            let _ = writeln!(o, "material_assign {name} {} slot={slot}", quote(&mat.name));
+            o.push_str("material_assign ");
+            o.push_str(&name_buf);
+            o.push(' ');
+            push_quote(&mut o, &mat.name);
+            let _ = writeln!(o, " slot={slot}");
         }
         for m in &ob.modifiers {
-            let _ = writeln!(o, "modifier_add {name} {}{}", m.type_name(), modifier_to_options(m));
+            let _ = writeln!(o, "modifier_add {} {}{}", name_buf, m.type_name(), modifier_to_options(m));
         }
-        let target = |prop: &str| quote(&format!("{}.{prop}", ob.name));
+        let write_target_prop = |o: &mut String, ob_name: &str, prop: &str| {
+            let combined = format!("{ob_name}.{prop}");
+            push_quote(o, &combined);
+        };
         let vis = &ob.visibility;
         for (prop, on) in [("visible_camera", vis.camera), ("visible_diffuse", vis.diffuse), ("visible_glossy", vis.glossy), ("visible_transmission", vis.transmission), ("visible_volume_scatter", vis.volume_scatter), ("visible_shadow", vis.shadow)] {
             if !on {
-                let _ = writeln!(o, "set {} 0", target(prop));
+                o.push_str("set ");
+                write_target_prop(&mut o, &ob.name, prop);
+                o.push_str(" 0\n");
             }
         }
         if ob.holdout {
-            let _ = writeln!(o, "set {} 1", target("holdout"));
+            o.push_str("set ");
+            write_target_prop(&mut o, &ob.name, "holdout");
+            o.push_str(" 1\n");
         }
         if ob.pass_index != 0 {
-            let _ = writeln!(o, "set {} {}", target("pass_index"), ob.pass_index);
+            o.push_str("set ");
+            write_target_prop(&mut o, &ob.name, "pass_index");
+            let _ = writeln!(o, " {}", ob.pass_index);
         }
         if let Some(m) = &ob.motion {
             let r = m.rotation;
-            let _ = writeln!(o, "set {} {}", target("motion_location"), fmt_vals(&m.location.to_array()));
-            let _ = writeln!(o, "set {} {}", target("motion_rotation_quaternion"), fmt_vals(&[r.w, r.x, r.y, r.z]));
-            let _ = writeln!(o, "set {} {}", target("motion_scale"), fmt_vals(&m.scale.to_array()));
+            o.push_str("set ");
+            write_target_prop(&mut o, &ob.name, "motion_location");
+            let _ = writeln!(o, " {}", fmt_vals(&m.location.to_array()));
+            o.push_str("set ");
+            write_target_prop(&mut o, &ob.name, "motion_rotation_quaternion");
+            let _ = writeln!(o, " {}", fmt_vals(&[r.w, r.x, r.y, r.z]));
+            o.push_str("set ");
+            write_target_prop(&mut o, &ob.name, "motion_scale");
+            let _ = writeln!(o, " {}", fmt_vals(&m.scale.to_array()));
         }
         if let ObjectData::Camera(c) = &ob.data {
             if let Some(f) = c.dof.focus_object.and_then(|f| scene.objects.get(f)) {
-                let _ = writeln!(o, "set {} {}", target("focus_object"), quote(&f.name));
+                o.push_str("set ");
+                write_target_prop(&mut o, &ob.name, "focus_object");
+                o.push(' ');
+                push_quote(&mut o, &f.name);
+                o.push('\n');
             }
         }
         rig::write_object_rig(&mut o, ob);
@@ -2708,11 +3432,21 @@ pub fn scene_to_polyops(scene: &Scene) -> String {
     }
     nodes::write_node_trees(&mut o, scene);
     gp::write_sequencer(&mut o, scene);
-    let names = |v: &[usize]| v.iter().map(|&i| format!(" {}", quote(&scene.objects[i].name))).collect::<String>();
-    let _ = writeln!(o, "select{}", names(&scene.selected));
-    let one = |i: Option<usize>| i.map(|i| quote(&scene.objects[i].name)).unwrap_or_else(|| "none".into());
-    let _ = writeln!(o, "active {}", one(scene.active_object));
-    let _ = writeln!(o, "active_camera {}", one(scene.active_camera));
-    o.push_str("end\n");
+    o.push_str("select");
+    for &i in &scene.selected {
+        o.push(' ');
+        push_quote(&mut o, &scene.objects[i].name);
+    }
+    o.push_str("\nactive ");
+    match scene.active_object {
+        Some(i) => push_quote(&mut o, &scene.objects[i].name),
+        None => o.push_str("none"),
+    }
+    o.push_str("\nactive_camera ");
+    match scene.active_camera {
+        Some(i) => push_quote(&mut o, &scene.objects[i].name),
+        None => o.push_str("none"),
+    }
+    o.push_str("\nend\n");
     o
 }

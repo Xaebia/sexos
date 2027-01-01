@@ -19,9 +19,64 @@ use crate::scene::ArmatureWeights;
 use crate::math::{EulerOrder, Mat4};
 use crate::ops2::Selection;
 use serde_json::{json, Value as J};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::OnceLock;
+
+/// O(1) jump-table check matching [`COMMANDS`].
+pub(super) fn is_command(name: &str) -> bool {
+    matches!(
+        name,
+        "ids"
+            | "dump_object"
+            | "dump_mesh"
+            | "dump_material"
+            | "dump_tree"
+            | "dump_scene"
+            | "dump_armature"
+            | "dump_lattice"
+            | "dump_image"
+            | "dump_action"
+            | "eval_mesh"
+            | "op"
+            | "op_poll"
+            | "op_list"
+            | "obj_set"
+            | "mesh_select"
+            | "mesh_attr"
+            | "mode_set"
+            | "prop_set"
+            | "frame_set"
+            | "keyframe"
+            | "keyframe_delete"
+            | "action_new"
+            | "action_assign"
+            | "fcurve_new"
+            | "fcurve_remove"
+            | "key_insert"
+            | "key_set"
+            | "key_remove"
+            | "register"
+            | "unregister"
+            | "report"
+            | "image_new"
+            | "image_pixels"
+            | "image_save"
+            | "image_load"
+            | "use_nodes"
+            | "object_copy"
+            | "mesh_copy"
+            | "material_copy"
+            | "remove"
+            | "rename"
+            | "modifier_move"
+            | "material_slot"
+            | "bone_remove"
+            | "noise"
+    )
+}
 
 /// Commands handled here.
+#[allow(dead_code)]
 pub(super) const COMMANDS: &[&str] = &[
     "ids",
     "dump_object",
@@ -85,25 +140,130 @@ pub struct Sel {
 }
 
 impl Sel {
+    /// Build an O(1) vertex membership bitmask when `self.verts` is non-empty.
+    fn vert_mask(&self, nv: usize) -> Option<Vec<bool>> {
+        if self.verts.is_empty() || nv == 0 {
+            return None;
+        }
+        let mut mask = vec![false; nv];
+        for &v in &self.verts {
+            if (v as usize) < nv {
+                mask[v as usize] = true;
+            }
+        }
+        Some(mask)
+    }
+
     /// Faces selected outright or with every vertex selected.
     pub fn faces(&self, m: &Mesh) -> Vec<u32> {
-        (0..m.faces.len() as u32).filter(|&f| self.faces.contains(&f) || (!m.faces[f as usize].verts.is_empty() && m.faces[f as usize].verts.iter().all(|v| self.verts.contains(v)))).collect()
+        let nf = m.faces.len();
+        if self.faces.is_empty() && self.verts.is_empty() {
+            return Vec::new();
+        }
+        let vmask = self.vert_mask(m.positions.len());
+        let mut out = Vec::with_capacity(self.faces.len());
+        if self.faces.len() > 8 && nf > 0 {
+            let mut fmask = vec![false; nf];
+            for &f in &self.faces {
+                if (f as usize) < nf {
+                    fmask[f as usize] = true;
+                }
+            }
+            for (fi, face) in m.faces.iter().enumerate() {
+                if fmask[fi] || (!face.verts.is_empty() && vmask.as_ref().is_some_and(|vm| face.verts.iter().all(|&v| (v as usize) < vm.len() && vm[v as usize]))) {
+                    out.push(fi as u32);
+                }
+            }
+        } else {
+            for (fi, face) in m.faces.iter().enumerate() {
+                let f = fi as u32;
+                if self.faces.contains(&f) || (!face.verts.is_empty() && vmask.as_ref().is_some_and(|vm| face.verts.iter().all(|&v| (v as usize) < vm.len() && vm[v as usize]))) {
+                    out.push(f);
+                }
+            }
+        }
+        out
     }
+
+    fn edges_from(&self, edges: &[[u32; 2]], nv: usize) -> Vec<[u32; 2]> {
+        if self.edges.is_empty() && self.verts.is_empty() {
+            return Vec::new();
+        }
+        let vmask = self.vert_mask(nv);
+        let has_edges = !self.edges.is_empty();
+        let edge_set: Option<HashSet<(u32, u32), FnvBuildHasher>> = if self.edges.len() > 16 {
+            let mut s = HashSet::with_capacity_and_hasher(self.edges.len(), FnvBuildHasher::default());
+            s.extend(self.edges.iter().copied());
+            Some(s)
+        } else {
+            None
+        };
+        let mut out = Vec::with_capacity(self.edges.len());
+        for &e in edges {
+            let by_vert = vmask.as_ref().is_some_and(|vm| (e[0] as usize) < vm.len() && (e[1] as usize) < vm.len() && vm[e[0] as usize] && vm[e[1] as usize]);
+            if by_vert {
+                out.push(e);
+                continue;
+            }
+            if has_edges {
+                let key = (e[0].min(e[1]), e[0].max(e[1]));
+                let hit = match &edge_set {
+                    Some(s) => s.contains(&key),
+                    None => self.edges.contains(&key),
+                };
+                if hit {
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+
     pub fn edges(&self, m: &Mesh) -> Vec<[u32; 2]> {
-        m.edges().into_iter().filter(|e| self.edges.contains(&(e[0].min(e[1]), e[0].max(e[1]))) || (self.verts.contains(&e[0]) && self.verts.contains(&e[1]))).collect()
+        if self.edges.is_empty() && self.verts.is_empty() {
+            return Vec::new();
+        }
+        self.edges_from(&m.edges(), m.positions.len())
     }
+
     pub fn verts(&self, m: &Mesh) -> Vec<u32> {
-        let mut v: BTreeSet<u32> = self.verts.clone();
+        let nv = m.positions.len();
+        if nv == 0 || self.is_empty() {
+            return Vec::new();
+        }
+        if self.edges.is_empty() && self.faces.is_empty() {
+            return self.verts.iter().copied().filter(|&i| (i as usize) < nv).collect();
+        }
+        let mut mask = vec![false; nv];
+        for &v in &self.verts {
+            if (v as usize) < nv {
+                mask[v as usize] = true;
+            }
+        }
         for &(a, b) in &self.edges {
-            v.insert(a);
-            v.insert(b);
+            if (a as usize) < nv {
+                mask[a as usize] = true;
+            }
+            if (b as usize) < nv {
+                mask[b as usize] = true;
+            }
         }
         for &f in &self.faces {
             if let Some(face) = m.faces.get(f as usize) {
-                v.extend(face.verts.iter().copied());
+                for &v in &face.verts {
+                    if (v as usize) < nv {
+                        mask[v as usize] = true;
+                    }
+                }
             }
         }
-        v.into_iter().filter(|&i| (i as usize) < m.positions.len()).collect()
+        let mut out = Vec::with_capacity(self.verts.len());
+        for (i, &on) in mask.iter().enumerate() {
+            if on {
+                out.push(i as u32);
+            }
+        }
+        out
     }
     fn from_selection(m: &Mesh, s: &Selection) -> Sel {
         let mut out = Sel { verts: s.verts.iter().copied().collect(), edges: s.edges.iter().map(|e| (e[0].min(e[1]), e[0].max(e[1]))).collect(), faces: s.faces.iter().copied().collect() };
@@ -154,47 +314,116 @@ pub struct FCurve {
 }
 
 impl FCurve {
-    /// Blender's auto-clamped handles (smooth, flat at extremes and ends).
-    pub fn recalc(&mut self) {
-        self.keys.sort_by(|a, b| a.co[0].total_cmp(&b.co[0]));
+    #[inline]
+    fn recalc_key(&mut self, i: usize) {
         let n = self.keys.len();
-        for i in 0..n {
-            if self.keys[i].handle_type == "FREE" {
-                continue;
-            }
-            let k = self.keys[i].co;
-            let prev = (i > 0).then(|| self.keys[i - 1].co);
-            let next = (i + 1 < n).then(|| self.keys[i + 1].co);
-            let dl = prev.map_or(0.0, |p| (k[0] - p[0]) / 3.0);
-            let dr = next.map_or(0.0, |q| (q[0] - k[0]) / 3.0);
-            let mut slope = 0.0;
-            if let (Some(p), Some(q)) = (prev, next) {
-                let extreme = (k[1] >= p[1] && k[1] >= q[1]) || (k[1] <= p[1] && k[1] <= q[1]);
-                if !extreme && q[0] > p[0] {
-                    slope = (q[1] - p[1]) / (q[0] - p[0]);
-                    let lim_l = if dl > 0.0 { (k[1] - p[1]).abs() / dl } else { f32::INFINITY };
-                    let lim_r = if dr > 0.0 { (q[1] - k[1]).abs() / dr } else { f32::INFINITY };
-                    let lim = lim_l.min(lim_r);
-                    if slope.abs() > lim {
-                        slope = lim * slope.signum();
-                    }
+        if i >= n || self.keys[i].handle_type == "FREE" {
+            return;
+        }
+        let k = self.keys[i].co;
+        let prev = (i > 0).then(|| self.keys[i - 1].co);
+        let next = (i + 1 < n).then(|| self.keys[i + 1].co);
+        let dl = prev.map_or(0.0, |p| (k[0] - p[0]) / 3.0);
+        let dr = next.map_or(0.0, |q| (q[0] - k[0]) / 3.0);
+        let mut slope = 0.0;
+        if let (Some(p), Some(q)) = (prev, next) {
+            let extreme = (k[1] >= p[1] && k[1] >= q[1]) || (k[1] <= p[1] && k[1] <= q[1]);
+            if !extreme && q[0] > p[0] {
+                slope = (q[1] - p[1]) / (q[0] - p[0]);
+                let lim_l = if dl > 0.0 { (k[1] - p[1]).abs() / dl } else { f32::INFINITY };
+                let lim_r = if dr > 0.0 { (q[1] - k[1]).abs() / dr } else { f32::INFINITY };
+                let lim = lim_l.min(lim_r);
+                if slope.abs() > lim {
+                    slope = lim * slope.signum();
                 }
             }
-            let dl = if prev.is_some() { dl } else { dr.max(1.0 / 3.0) };
-            let dr = if next.is_some() { dr } else { dl.max(1.0 / 3.0) };
-            self.keys[i].handle_left = [k[0] - dl, k[1] - slope * dl];
-            self.keys[i].handle_right = [k[0] + dr, k[1] + slope * dr];
+        }
+        let dl = if prev.is_some() { dl } else { dr.max(1.0 / 3.0) };
+        let dr = if next.is_some() { dr } else { dl.max(1.0 / 3.0) };
+        self.keys[i].handle_left = [k[0] - dl, k[1] - slope * dl];
+        self.keys[i].handle_right = [k[0] + dr, k[1] + slope * dr];
+    }
+
+    /// Blender's auto-clamped handles (smooth, flat at extremes and ends).
+    pub fn recalc(&mut self) {
+        if !self.keys.windows(2).all(|w| w[0].co[0].total_cmp(&w[1].co[0]).is_le()) {
+            self.keys.sort_by(|a, b| a.co[0].total_cmp(&b.co[0]));
+        }
+        let n = self.keys.len();
+        for i in 0..n {
+            self.recalc_key(i);
         }
     }
 
     /// Insert (or replace) a key at `frame`; returns its index.
     pub fn insert(&mut self, frame: f32, value: f32, interpolation: &str) -> usize {
+        let is_sorted = self.keys.windows(2).all(|w| w[0].co[0].total_cmp(&w[1].co[0]).is_le());
+        if is_sorted {
+            let len = self.keys.len();
+            // Fast path for chronological appends; use `frame - k.co[0] >= 0.02`
+            // (never `k.co[0] <= frame - 0.02`) so large f32 frames don't lose 0.02 to ULP rounding.
+            if self.keys.last().is_none_or(|k| frame - k.co[0] >= 0.02) {
+                self.keys.push(Key {
+                    co: [frame, value],
+                    interpolation: interpolation.into(),
+                    handle_left: [frame - 1.0, value],
+                    handle_right: [frame + 1.0, value],
+                    handle_type: "AUTO_CLAMPED".into(),
+                    select: true,
+                });
+                if len > 0 {
+                    self.recalc_key(len - 1);
+                }
+                self.recalc_key(len);
+                return len;
+            }
+            // Sorted binary search for replacement within 0.01 frames.
+            let lo = self.keys.partition_point(|k| frame - k.co[0] > 0.02);
+            let mut scan = lo;
+            while scan < self.keys.len() && self.keys[scan].co[0] - frame <= 0.02 {
+                if (self.keys[scan].co[0] - frame).abs() < 0.01 {
+                    self.keys[scan].co[1] = value;
+                    let start = scan.saturating_sub(1);
+                    let end = (scan + 1).min(self.keys.len() - 1);
+                    for j in start..=end {
+                        self.recalc_key(j);
+                    }
+                    return scan;
+                }
+                scan += 1;
+            }
+            let idx = self.keys.partition_point(|k| k.co[0].total_cmp(&frame).is_le());
+            self.keys.insert(
+                idx,
+                Key {
+                    co: [frame, value],
+                    interpolation: interpolation.into(),
+                    handle_left: [frame - 1.0, value],
+                    handle_right: [frame + 1.0, value],
+                    handle_type: "AUTO_CLAMPED".into(),
+                    select: true,
+                },
+            );
+            let start = idx.saturating_sub(1);
+            let end = (idx + 1).min(self.keys.len() - 1);
+            for j in start..=end {
+                self.recalc_key(j);
+            }
+            return idx;
+        }
         if let Some(i) = self.keys.iter().position(|k| (k.co[0] - frame).abs() < 0.01) {
             self.keys[i].co[1] = value;
             self.recalc();
             return i;
         }
-        self.keys.push(Key { co: [frame, value], interpolation: interpolation.into(), handle_left: [frame - 1.0, value], handle_right: [frame + 1.0, value], handle_type: "AUTO_CLAMPED".into(), select: true });
+        self.keys.push(Key {
+            co: [frame, value],
+            interpolation: interpolation.into(),
+            handle_left: [frame - 1.0, value],
+            handle_right: [frame + 1.0, value],
+            handle_type: "AUTO_CLAMPED".into(),
+            select: true,
+        });
         self.recalc();
         self.keys.iter().position(|k| (k.co[0] - frame).abs() < 0.01).unwrap_or(0)
     }
@@ -203,34 +432,72 @@ impl FCurve {
     pub fn evaluate(&self, frame: f32) -> f32 {
         let keys = &self.keys;
         let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return 0.0 };
-        if frame <= first.co[0] {
+        if !frame.is_finite() || keys.len() == 1 || frame <= first.co[0] {
             return first.co[1];
         }
         if frame >= last.co[0] {
             return last.co[1];
         }
-        let i = keys.partition_point(|k| k.co[0] <= frame).saturating_sub(1);
+        let i = keys.partition_point(|k| k.co[0] <= frame).saturating_sub(1).min(keys.len() - 2);
         let (a, b) = (&keys[i], &keys[i + 1]);
+        let dx = b.co[0] - a.co[0];
+        if dx.abs() <= 1e-12 {
+            return a.co[1];
+        }
         match a.interpolation.as_str() {
             "CONSTANT" => a.co[1],
-            "LINEAR" => a.co[1] + (b.co[1] - a.co[1]) * (frame - a.co[0]) / (b.co[0] - a.co[0]),
+            "LINEAR" => a.co[1] + (b.co[1] - a.co[1]) * (frame - a.co[0]) / dx,
             _ => {
-                let x1 = a.handle_right[0].clamp(a.co[0], b.co[0]);
-                let x2 = b.handle_left[0].clamp(a.co[0], b.co[0]);
-                let bez = |p0: f32, p1: f32, p2: f32, p3: f32, t: f32| {
-                    let u = 1.0 - t;
-                    u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
-                };
-                let (mut lo, mut hi) = (0.0f32, 1.0f32);
+                // Solve B_x(t) = frame in f64 to eliminate catastrophic cancellation
+                // near t = 0 or t = 1 on steep/vertical-tangent FREE handles, at the
+                // same 1-cycle scalar FMA cost on 64-bit CPUs.
+                let x0 = a.co[0] as f64;
+                let x3 = b.co[0] as f64;
+                let x1 = (a.handle_right[0].clamp(a.co[0], b.co[0])) as f64;
+                let x2 = (b.handle_left[0].clamp(a.co[0], b.co[0])) as f64;
+                let dx64 = x3 - x0;
+                let cx1 = 3.0 * (x1 - x0);
+                let cx2 = 3.0 * (x2 - 2.0 * x1 + x0);
+                let cx3 = dx64 - cx2 - cx1;
+                let target = (frame as f64) - x0;
+                let fx_tol = 1e-9 * dx64.abs();
+                let mut lo = 0.0f64;
+                let mut hi = 1.0f64;
+                let mut t = (target / dx64).clamp(0.0, 1.0);
+                // Safeguarded Newton-Raphson with parameter-convergence stopping so
+                // vertical-tangent / flat-X FREE handles never exit prematurely.
                 for _ in 0..32 {
-                    let mid = 0.5 * (lo + hi);
-                    if bez(a.co[0], x1, x2, b.co[0], mid) < frame {
-                        lo = mid;
+                    let fx = ((cx3 * t + cx2) * t + cx1) * t - target;
+                    if fx < 0.0 {
+                        lo = t;
                     } else {
-                        hi = mid;
+                        hi = t;
+                    }
+                    if (hi - lo) <= 1e-7 {
+                        t = 0.5 * (lo + hi);
+                        break;
+                    }
+                    let dfx = (3.0 * cx3 * t + 2.0 * cx2) * t + cx1;
+                    if dfx > 1e-15 {
+                        let step = fx / dfx;
+                        let next = t - step;
+                        if step.abs() <= 1e-8 && fx.abs() <= fx_tol {
+                            t = next.clamp(lo, hi);
+                            break;
+                        }
+                        t = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
+                    } else {
+                        t = 0.5 * (lo + hi);
                     }
                 }
-                bez(a.co[1], a.handle_right[1], b.handle_left[1], b.co[1], 0.5 * (lo + hi))
+                let y0 = a.co[1] as f64;
+                let y1 = a.handle_right[1] as f64;
+                let y2 = b.handle_left[1] as f64;
+                let y3 = b.co[1] as f64;
+                let cy1 = 3.0 * (y1 - y0);
+                let cy2 = 3.0 * (y2 - 2.0 * y1 + y0);
+                let cy3 = (y3 - y0) - cy2 - cy1;
+                (((cy3 * t + cy2) * t + cy1) * t + y0) as f32
             }
         }
     }
@@ -405,14 +672,59 @@ impl State {
     /// Apply every assigned action at `frame` to the scene (object
     /// transforms and pose bones); returns true when anything changed.
     pub fn evaluate(&mut self, scene: &mut Scene, frame: f32) -> bool {
+        if self.anim.is_empty() {
+            return false;
+        }
+        let State { anim, actions, rotation_modes, eulers, .. } = self;
+        // Resolve (obj_name_ref, object_idx, action_idx) up front in O(N_obj + N_act + N_anim)
+        // so `scene.objects` is never borrowed while mutating transforms below.
+        let pairs: Vec<(&String, usize, usize)> = {
+            let obj_map: Option<FnvMap<&str, usize>> = if anim.len() >= 4 && scene.objects.len() >= 16 {
+                let mut m = FnvMap::with_capacity_and_hasher(scene.objects.len(), FnvBuildHasher::default());
+                for (idx, ob) in scene.objects.iter().enumerate() {
+                    m.entry(ob.name.as_str()).or_insert(idx);
+                }
+                Some(m)
+            } else {
+                None
+            };
+            let act_map: Option<FnvMap<&str, usize>> = if anim.len() >= 4 && actions.len() >= 8 {
+                let mut m = FnvMap::with_capacity_and_hasher(actions.len(), FnvBuildHasher::default());
+                for (idx, a) in actions.iter().enumerate() {
+                    m.entry(a.name.as_str()).or_insert(idx);
+                }
+                Some(m)
+            } else {
+                None
+            };
+            let mut v = Vec::with_capacity(anim.len());
+            for (obj, act) in anim.iter() {
+                let oi = match &obj_map {
+                    Some(m) => m.get(obj.as_str()).copied(),
+                    None => scene.find_object(obj),
+                };
+                let ai = match &act_map {
+                    Some(m) => m.get(act.as_str()).copied(),
+                    None => actions.iter().position(|a| a.name == *act),
+                };
+                if let (Some(oi), Some(ai)) = (oi, ai) {
+                    v.push((obj, oi, ai));
+                }
+            }
+            v
+        };
         let mut changed = false;
-        let assigned: Vec<(String, String)> = self.anim.iter().map(|(o, a)| (o.clone(), a.clone())).collect();
-        for (obj, act) in assigned {
-            let (Some(oi), Some(a)) = (scene.find_object(&obj), self.action(&act).cloned()) else { continue };
-            let order = self.euler_order(&obj);
+        for (obj, oi, ai) in pairs {
+            let a = &actions[ai];
+            let mode = rotation_modes.get(obj).map(String::as_str).unwrap_or("XYZ");
+            let order = EulerOrder::from_name(mode).unwrap_or_default();
             let o = &mut scene.objects[oi];
             let before = o.transform;
-            let mut euler = self.eulers.get(&obj).copied().filter(|e| Quat::from_euler(*e, order).dot(o.transform.rotation).abs() > 0.9999).unwrap_or_else(|| o.transform.rotation.to_euler(order));
+            let mut euler = eulers
+                .get(obj)
+                .copied()
+                .filter(|e| Quat::from_euler(*e, order).dot(o.transform.rotation).abs() > 0.9999)
+                .unwrap_or_else(|| o.transform.rotation.to_euler(order));
             let mut quat = o.transform.rotation;
             let (mut e_set, mut q_set) = (false, false);
             for c in a.fcurves.iter().filter(|c| !c.mute && !c.keys.is_empty()) {
@@ -459,12 +771,15 @@ impl State {
                     _ => {}
                 }
             }
-            let mode = self.rotation_modes.get(&obj).map(String::as_str).unwrap_or("XYZ");
             if q_set && mode == "QUATERNION" {
                 o.transform.rotation = quat.normalize();
             } else if e_set {
                 o.transform.rotation = Quat::from_euler(euler, order);
-                self.eulers.insert(obj.clone(), euler);
+                if let Some(slot) = eulers.get_mut(obj) {
+                    *slot = euler;
+                } else {
+                    eulers.insert(obj.clone(), euler);
+                }
             }
             changed |= o.transform != before;
         }
@@ -505,19 +820,323 @@ fn f32s(v: impl IntoIterator<Item = f32>) -> String {
     b64(&v.into_iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
 }
 
-fn u32s(v: impl IntoIterator<Item = u32>) -> String {
-    b64(&v.into_iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\x08' => "\\b",
+            b'\x0c' => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                let _ = write!(out, "\\u{:04x}", b);
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
+}
+
+#[inline]
+fn push_json_f32(out: &mut String, v: f32) {
+    if !v.is_finite() {
+        out.push_str("null");
+        return;
+    }
+    let start = out.len();
+    let _ = write!(out, "{v}");
+    if !out.as_bytes()[start..].iter().any(|&b| b == b'.' || b == b'e' || b == b'E') {
+        out.push_str(".0");
+    }
+}
+
+fn f32s_buf(v: impl IntoIterator<Item = f32>, scratch: &mut Vec<u8>) -> String {
+    scratch.clear();
+    for x in v {
+        scratch.extend_from_slice(&x.to_le_bytes());
+    }
+    b64(scratch)
+}
+
+fn u32s_buf(v: impl IntoIterator<Item = u32>, scratch: &mut Vec<u8>) -> String {
+    scratch.clear();
+    for x in v {
+        scratch.extend_from_slice(&x.to_le_bytes());
+    }
+    b64(scratch)
+}
+
+/// Direct zero-DOM JSON serializer for `dump_mesh` / `eval_mesh`.
+/// Produces 100% semantically identical JSON to [`mesh_json`] without allocating
+/// an intermediate `serde_json::Value` tree.
+fn mesh_json_reply(m: &Mesh, name: &str, sel: Option<&Sel>, extra: Option<(&[&str], bool)>) -> String {
+    let edges = m.edges();
+    let est = 512 + m.positions.len() * 18 + m.faces.len() * 16 + edges.len() * 12;
+    let mut out = String::with_capacity(est);
+    let mut buf: Vec<u8> = Vec::with_capacity(m.positions.len().max(edges.len()) * 12);
+    out.push_str("=json {");
+
+    // edges (b64 u32 pairs)
+    out.push_str("\"edges\":\"");
+    buf.clear();
+    buf.reserve(edges.len() * 8);
+    for e in &edges {
+        buf.extend_from_slice(&e[0].to_le_bytes());
+        buf.extend_from_slice(&e[1].to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode_string(&buf, &mut out);
+    out.push('"');
+
+    if let Some((_, is_editmode)) = extra {
+        out.push_str(",\"is_editmode\":");
+        out.push_str(if is_editmode { "true" } else { "false" });
+    }
+
+    // loop_totals
+    out.push_str(",\"loop_totals\":\"");
+    buf.clear();
+    buf.reserve(m.faces.len() * 4);
+    let mut total_loops = 0usize;
+    for f in &m.faces {
+        total_loops += f.verts.len();
+        buf.extend_from_slice(&(f.verts.len() as u32).to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode_string(&buf, &mut out);
+    out.push('"');
+
+    // loops
+    out.push_str(",\"loops\":\"");
+    buf.clear();
+    buf.reserve(total_loops * 4);
+    for f in &m.faces {
+        for &v in &f.verts {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    base64::engine::general_purpose::STANDARD.encode_string(&buf, &mut out);
+    out.push('"');
+
+    // mat
+    out.push_str(",\"mat\":[");
+    for (i, f) in m.faces.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{}", f.material);
+    }
+    out.push(']');
+
+    // name
+    out.push_str(",\"name\":");
+    push_json_str(&mut out, name);
+
+    // seams
+    out.push_str(",\"seams\":[");
+    for (i, &(a, b)) in m.seams.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "[{a},{b}]");
+    }
+    out.push(']');
+
+    if let Some(s) = sel {
+        let se = s.edges_from(&edges, m.positions.len());
+        out.push_str(",\"sel_e\":[");
+        for (i, e) in se.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "[{},{}]", e[0].min(e[1]), e[0].max(e[1]));
+        }
+        out.push_str("],\"sel_f\":[");
+        for (i, f) in s.faces(m).iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{f}");
+        }
+        out.push_str("],\"sel_v\":[");
+        for (i, v) in s.verts(m).iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{v}");
+        }
+        out.push(']');
+    }
+
+    if !m.shape_keys.is_empty() {
+        let n = m.positions.len();
+        out.push_str(",\"eval_time\":");
+        push_json_f32(&mut out, m.shape_key_settings.eval_time);
+        out.push_str(",\"shape_keys\":[");
+        for (ki, k) in m.shape_keys.iter().enumerate() {
+            if ki > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"co\":\"");
+            buf.clear();
+            buf.reserve(n * 12);
+            let take = k.positions.len().min(n);
+            for p in &k.positions[..take] {
+                buf.extend_from_slice(&p.x.to_le_bytes());
+                buf.extend_from_slice(&p.y.to_le_bytes());
+                buf.extend_from_slice(&p.z.to_le_bytes());
+            }
+            for p in &m.positions[take..] {
+                buf.extend_from_slice(&p.x.to_le_bytes());
+                buf.extend_from_slice(&p.y.to_le_bytes());
+                buf.extend_from_slice(&p.z.to_le_bytes());
+            }
+            base64::engine::general_purpose::STANDARD.encode_string(&buf, &mut out);
+            out.push_str("\",\"frame\":");
+            push_json_f32(&mut out, k.frame);
+            out.push_str(",\"interpolation\":\"KEY_");
+            for b in k.interpolation.name().bytes() {
+                out.push(b.to_ascii_uppercase() as char);
+            }
+            out.push_str("\",\"mute\":");
+            out.push_str(if k.mute { "true" } else { "false" });
+            out.push_str(",\"name\":");
+            push_json_str(&mut out, &k.name);
+            out.push_str(",\"relative_key\":");
+            let rk = m.shape_keys.get(k.relative_key).map(|r| r.name.as_str()).unwrap_or("");
+            push_json_str(&mut out, rk);
+            out.push_str(",\"slider_max\":");
+            push_json_f32(&mut out, k.slider_max);
+            out.push_str(",\"slider_min\":");
+            push_json_f32(&mut out, k.slider_min);
+            out.push_str(",\"value\":");
+            push_json_f32(&mut out, k.value);
+            out.push_str(",\"vertex_group\":");
+            push_json_str(&mut out, k.vertex_group.as_deref().unwrap_or(""));
+            out.push('}');
+        }
+        out.push_str("],\"use_relative\":");
+        out.push_str(if m.shape_key_settings.use_relative { "true" } else { "false" });
+    }
+
+    // sharp
+    out.push_str(",\"sharp\":[");
+    for (i, &(a, b)) in m.sharp_edges.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "[{a},{b}]");
+    }
+    out.push(']');
+
+    // smooth
+    out.push_str(",\"smooth\":\"");
+    out.reserve(m.faces.len());
+    for f in &m.faces {
+        out.push(if f.smooth { '1' } else { '0' });
+    }
+    out.push('"');
+
+    if let Some((users, _)) = extra {
+        out.push_str(",\"users\":[");
+        for (i, u) in users.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, u);
+        }
+        out.push(']');
+    }
+
+    // uvs
+    if m.has_uvs() {
+        out.push_str(",\"uvs\":\"");
+        buf.clear();
+        buf.reserve(total_loops * 8);
+        for f in &m.faces {
+            for c in 0..f.verts.len() {
+                let [ux, uy] = f.uvs.get(c).map_or([0.0, 0.0], |u| [u.x, u.y]);
+                buf.extend_from_slice(&ux.to_le_bytes());
+                buf.extend_from_slice(&uy.to_le_bytes());
+            }
+        }
+        base64::engine::general_purpose::STANDARD.encode_string(&buf, &mut out);
+        out.push('"');
+    } else {
+        out.push_str(",\"uvs\":null");
+    }
+
+    // vertex_groups
+    out.push_str(",\"vertex_groups\":[");
+    for (i, vg) in m.vertex_groups.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, vg);
+    }
+    out.push(']');
+
+    // verts
+    out.push_str(",\"verts\":\"");
+    buf.clear();
+    buf.reserve(m.positions.len() * 12);
+    for p in &m.positions {
+        buf.extend_from_slice(&p.x.to_le_bytes());
+        buf.extend_from_slice(&p.y.to_le_bytes());
+        buf.extend_from_slice(&p.z.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode_string(&buf, &mut out);
+    out.push('"');
+
+    // weights
+    if !m.vertex_groups.is_empty() {
+        out.push_str(",\"weights\":\"");
+        buf.clear();
+        for (v, list) in m.weights.iter().enumerate() {
+            for &(g, x) in list {
+                buf.extend_from_slice(&(v as f32).to_le_bytes());
+                buf.extend_from_slice(&(g as f32).to_le_bytes());
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        base64::engine::general_purpose::STANDARD.encode_string(&buf, &mut out);
+        out.push('"');
+    }
+
+    out.push('}');
+    out
 }
 
 /// The mesh as JSON for the Python side's element views.
 pub fn mesh_json(m: &Mesh, name: &str, sel: Option<&Sel>) -> J {
     let edges = m.edges();
+    let mut scratch = Vec::with_capacity(m.positions.len().max(edges.len()) * 12);
+    let verts = f32s_buf(m.positions.iter().flat_map(|p| p.to_array()), &mut scratch);
+    let loop_totals = u32s_buf(m.faces.iter().map(|f| f.verts.len() as u32), &mut scratch);
+    let loops = u32s_buf(m.faces.iter().flat_map(|f| f.verts.iter().copied()), &mut scratch);
+    let edges_b64 = u32s_buf(edges.iter().flat_map(|e| [e[0], e[1]]), &mut scratch);
     let mut j = json!({
         "name": name,
-        "verts": f32s(m.positions.iter().flat_map(|p| p.to_array())),
-        "loop_totals": u32s(m.faces.iter().map(|f| f.verts.len() as u32)),
-        "loops": u32s(m.faces.iter().flat_map(|f| f.verts.iter().copied())),
-        "edges": u32s(edges.iter().flat_map(|e| [e[0], e[1]])),
+        "verts": verts,
+        "loop_totals": loop_totals,
+        "loops": loops,
+        "edges": edges_b64,
         "smooth": m.faces.iter().map(|f| if f.smooth { '1' } else { '0' }).collect::<String>(),
         "mat": m.faces.iter().map(|f| f.material).collect::<Vec<_>>(),
         "seams": m.seams.iter().map(|e| [e.0, e.1]).collect::<Vec<_>>(),
@@ -526,19 +1145,24 @@ pub fn mesh_json(m: &Mesh, name: &str, sel: Option<&Sel>) -> J {
         "uvs": J::Null,
     });
     if m.has_uvs() {
-        j["uvs"] = J::String(f32s(m.faces.iter().flat_map(|f| {
-            let n = f.verts.len();
-            (0..n).flat_map(move |c| f.uvs.get(c).map_or([0.0, 0.0], |u| [u.x, u.y]))
-        })));
+        j["uvs"] = J::String(f32s_buf(
+            m.faces.iter().flat_map(|f| {
+                let n = f.verts.len();
+                (0..n).flat_map(move |c| f.uvs.get(c).map_or([0.0, 0.0], |u| [u.x, u.y]))
+            }),
+            &mut scratch,
+        ));
     }
     if !m.vertex_groups.is_empty() {
-        let mut w = Vec::new();
+        scratch.clear();
         for (v, list) in m.weights.iter().enumerate() {
             for &(g, x) in list {
-                w.extend([v as f32, g as f32, x]);
+                scratch.extend_from_slice(&(v as f32).to_le_bytes());
+                scratch.extend_from_slice(&(g as f32).to_le_bytes());
+                scratch.extend_from_slice(&x.to_le_bytes());
             }
         }
-        j["weights"] = J::String(f32s(w));
+        j["weights"] = J::String(b64(&scratch));
     }
     if !m.shape_keys.is_empty() {
         let n = m.positions.len();
@@ -546,11 +1170,21 @@ pub fn mesh_json(m: &Mesh, name: &str, sel: Option<&Sel>) -> J {
             .shape_keys
             .iter()
             .map(|k| {
-                let mut pos = k.positions.clone();
-                pos.truncate(n);
-                pos.extend_from_slice(&m.positions[pos.len()..]);
+                scratch.clear();
+                scratch.reserve(n * 12);
+                let take = k.positions.len().min(n);
+                for p in &k.positions[..take] {
+                    scratch.extend_from_slice(&p.x.to_le_bytes());
+                    scratch.extend_from_slice(&p.y.to_le_bytes());
+                    scratch.extend_from_slice(&p.z.to_le_bytes());
+                }
+                for p in &m.positions[take..] {
+                    scratch.extend_from_slice(&p.x.to_le_bytes());
+                    scratch.extend_from_slice(&p.y.to_le_bytes());
+                    scratch.extend_from_slice(&p.z.to_le_bytes());
+                }
                 json!({
-                    "name": k.name, "co": f32s(pos.iter().flat_map(|p| p.to_array())), "value": k.value,
+                    "name": k.name, "co": b64(&scratch), "value": k.value,
                     "slider_min": k.slider_min, "slider_max": k.slider_max,
                     "relative_key": m.shape_keys.get(k.relative_key).map(|r| r.name.clone()).unwrap_or_default(),
                     "vertex_group": k.vertex_group.clone().unwrap_or_default(), "mute": k.mute,
@@ -564,13 +1198,19 @@ pub fn mesh_json(m: &Mesh, name: &str, sel: Option<&Sel>) -> J {
     }
     if let Some(s) = sel {
         j["sel_v"] = json!(s.verts(m));
-        j["sel_e"] = json!(s.edges(m).iter().map(|e| [e[0].min(e[1]), e[0].max(e[1])]).collect::<Vec<_>>());
+        j["sel_e"] = json!(s.edges_from(&edges, m.positions.len()).iter().map(|e| [e[0].min(e[1]), e[0].max(e[1])]).collect::<Vec<_>>());
         j["sel_f"] = json!(s.faces(m));
     }
     j
 }
 
 fn tree_json(scene: &Scene, t: &crate::nodes::NodeTree) -> J {
+    let mut linked_in: HashSet<(usize, usize), FnvBuildHasher> = HashSet::with_capacity_and_hasher(t.links.len(), FnvBuildHasher::default());
+    let mut linked_out: HashSet<(usize, usize), FnvBuildHasher> = HashSet::with_capacity_and_hasher(t.links.len(), FnvBuildHasher::default());
+    for l in &t.links {
+        linked_in.insert((l.to_node, l.to_socket));
+        linked_out.insert((l.from_node, l.from_socket));
+    }
     let sock = |s: &crate::nodes::Socket, linked: bool| {
         json!({
             "identifier": s.identifier, "name": s.name, "type": nodes::socket_type_name(s.ty),
@@ -584,8 +1224,8 @@ fn tree_json(scene: &Scene, t: &crate::nodes::NodeTree) -> J {
         .iter()
         .enumerate()
         .map(|(ni, n)| {
-            let ins: Vec<J> = n.inputs.iter().enumerate().map(|(si, s)| sock(s, t.links.iter().any(|l| l.to_node == ni && l.to_socket == si))).collect();
-            let outs: Vec<J> = n.outputs.iter().enumerate().map(|(si, s)| sock(s, t.links.iter().any(|l| l.from_node == ni && l.from_socket == si))).collect();
+            let ins: Vec<J> = n.inputs.iter().enumerate().map(|(si, s)| sock(s, linked_in.contains(&(ni, si)))).collect();
+            let outs: Vec<J> = n.outputs.iter().enumerate().map(|(si, s)| sock(s, linked_out.contains(&(ni, si)))).collect();
             let props: serde_json::Map<String, J> = n.props.iter().map(|(k, p)| (k.clone(), J::String(nodes::prop_text(scene, p, k)))).collect();
             json!({
                 "name": n.name, "bl_idname": n.idname, "label": n.label, "location": n.location, "width": n.width,
@@ -711,6 +1351,153 @@ pub const OPERATORS: &[&str] = &[
     "export_scene.gltf", "export_scene.obj", "wm.obj_export", "wm.stl_export", "export_mesh.stl", "wm.ply_export", "export_mesh.ply",
 ];
 
+fn is_operator(id: &str) -> bool {
+    matches!(
+        id,
+        "mesh.primitive_cube_add"
+            | "mesh.primitive_plane_add"
+            | "mesh.primitive_grid_add"
+            | "mesh.primitive_uv_sphere_add"
+            | "mesh.primitive_ico_sphere_add"
+            | "mesh.primitive_cylinder_add"
+            | "mesh.primitive_cone_add"
+            | "mesh.primitive_torus_add"
+            | "mesh.primitive_monkey_add"
+            | "mesh.primitive_circle_add"
+            | "mesh.select_all"
+            | "mesh.select_mode"
+            | "mesh.select_non_manifold"
+            | "mesh.select_linked"
+            | "mesh.select_more"
+            | "mesh.select_less"
+            | "mesh.extrude_region_move"
+            | "mesh.extrude_region"
+            | "mesh.extrude_faces_move"
+            | "mesh.extrude_region_shrink_fatten"
+            | "mesh.extrude_repeat"
+            | "mesh.subdivide"
+            | "mesh.delete"
+            | "mesh.remove_doubles"
+            | "mesh.merge"
+            | "mesh.normals_make_consistent"
+            | "mesh.flip_normals"
+            | "mesh.inset"
+            | "mesh.bevel"
+            | "mesh.quads_convert_to_tris"
+            | "mesh.tris_convert_to_quads"
+            | "mesh.fill"
+            | "mesh.edge_face_add"
+            | "mesh.poke"
+            | "mesh.dissolve_verts"
+            | "mesh.dissolve_edges"
+            | "mesh.dissolve_faces"
+            | "mesh.dissolve_limited"
+            | "mesh.spin"
+            | "mesh.bisect"
+            | "mesh.convex_hull"
+            | "mesh.symmetrize"
+            | "mesh.mark_seam"
+            | "mesh.mark_sharp"
+            | "mesh.faces_shade_smooth"
+            | "mesh.faces_shade_flat"
+            | "mesh.loopcut"
+            | "mesh.loopcut_slide"
+            | "mesh.duplicate_move"
+            | "mesh.duplicate"
+            | "mesh.unsubdivide"
+            | "mesh.edge_split"
+            | "mesh.split"
+            | "mesh.fill_grid"
+            | "mesh.beautify_fill"
+            | "mesh.reveal"
+            | "mesh.hide"
+            | "object.select_all"
+            | "object.select_by_type"
+            | "object.delete"
+            | "object.duplicate"
+            | "object.duplicate_move"
+            | "object.duplicate_move_linked"
+            | "object.join"
+            | "object.shade_smooth"
+            | "object.shade_flat"
+            | "object.shade_auto_smooth"
+            | "object.modifier_add"
+            | "object.modifier_remove"
+            | "object.modifier_apply"
+            | "object.modifier_move_up"
+            | "object.modifier_move_down"
+            | "object.modifier_move_to_index"
+            | "object.transform_apply"
+            | "object.origin_set"
+            | "object.parent_set"
+            | "object.parent_clear"
+            | "object.convert"
+            | "object.location_clear"
+            | "object.rotation_clear"
+            | "object.scale_clear"
+            | "object.hide_view_set"
+            | "object.hide_view_clear"
+            | "object.material_slot_add"
+            | "object.material_slot_remove"
+            | "object.vertex_group_add"
+            | "object.vertex_group_remove"
+            | "object.shape_key_add"
+            | "object.mode_set"
+            | "object.editmode_toggle"
+            | "object.posemode_toggle"
+            | "object.light_add"
+            | "object.camera_add"
+            | "object.empty_add"
+            | "object.armature_add"
+            | "object.constraint_add"
+            | "object.make_single_user"
+            | "transform.translate"
+            | "transform.rotate"
+            | "transform.resize"
+            | "transform.mirror"
+            | "uv.smart_project"
+            | "uv.unwrap"
+            | "uv.cube_project"
+            | "uv.cylinder_project"
+            | "uv.sphere_project"
+            | "uv.reset"
+            | "uv.lightmap_pack"
+            | "uv.project_from_view"
+            | "pose.transforms_clear"
+            | "pose.rot_clear"
+            | "pose.loc_clear"
+            | "pose.scale_clear"
+            | "pose.select_all"
+            | "armature.bone_primitive_add"
+            | "armature.select_all"
+            | "anim.keyframe_insert"
+            | "anim.keyframe_insert_by_name"
+            | "anim.keyframe_delete"
+            | "screen.frame_jump"
+            | "screen.frame_offset"
+            | "render.render"
+            | "wm.save_mainfile"
+            | "wm.save_as_mainfile"
+            | "wm.open_mainfile"
+            | "wm.read_homefile"
+            | "wm.read_factory_settings"
+            | "import_scene.gltf"
+            | "import_scene.obj"
+            | "wm.obj_import"
+            | "wm.stl_import"
+            | "import_mesh.stl"
+            | "wm.ply_import"
+            | "import_mesh.ply"
+            | "export_scene.gltf"
+            | "export_scene.obj"
+            | "wm.obj_export"
+            | "wm.stl_export"
+            | "export_mesh.stl"
+            | "wm.ply_export"
+            | "export_mesh.ply"
+    )
+}
+
 impl Session {
     fn edit_mesh(&self, scene: &Scene) -> Res<usize> {
         let o = scene.active_object.ok_or("no active object")?;
@@ -730,7 +1517,7 @@ impl Session {
     }
 
     fn op_poll(&self, scene: &Scene, id: &str) -> bool {
-        if !OPERATORS.contains(&id) {
+        if !is_operator(id) {
             return false;
         }
         let edit_mesh = self.edit_mesh(scene).is_ok();
@@ -838,14 +1625,14 @@ impl Session {
                 if cmd.name == "eval_mesh" {
                     let i = self.object(scene, cmd.arg(0, "an object")?)?;
                     let m = scene.evaluated_mesh(i).ok_or("the object has no mesh")?;
-                    return reply(mesh_json(&m, &scene.objects[i].name, None));
+                    return Ok(Some(mesh_json_reply(&m, &scene.objects[i].name, None, None)));
                 }
                 let mi = self.mesh(scene, cmd.arg(0, "a mesh")?)?;
                 let users: Vec<&str> = scene.objects.iter().filter(|o| matches!(o.data, ObjectData::Mesh(x) if x == mi)).map(|o| o.name.as_str()).collect();
-                let mut j = mesh_json(&scene.meshes[mi], &scene.mesh_names[mi], Some(self.bpy.sel.get(&mi).unwrap_or(&Sel::default())));
-                j["users"] = json!(users);
-                j["is_editmode"] = json!(self.bpy.mode == "EDIT" && scene.active_object.is_some_and(|a| matches!(scene.objects[a].data, ObjectData::Mesh(x) if x == mi)));
-                reply(j)
+                let is_editmode = self.bpy.mode == "EDIT" && scene.active_object.is_some_and(|a| matches!(scene.objects[a].data, ObjectData::Mesh(x) if x == mi));
+                let default_sel = Sel::default();
+                let sel = self.bpy.sel.get(&mi).unwrap_or(&default_sel);
+                Ok(Some(mesh_json_reply(&scene.meshes[mi], &scene.mesh_names[mi], Some(sel), Some((&users, is_editmode)))))
             }
             "dump_material" => {
                 cmd.max_args(1)?;
@@ -883,15 +1670,32 @@ impl Session {
             "dump_scene" => {
                 cmd.max_args(0)?;
                 let w = &scene.world;
+                let nc = scene.collections.len();
+                let mut coll_objs: Vec<Vec<&str>> = vec![Vec::new(); nc];
+                for o in &scene.objects {
+                    if o.collection < nc {
+                        coll_objs[o.collection].push(o.name.as_str());
+                    }
+                }
+                let mut coll_children: Vec<Vec<&str>> = vec![Vec::new(); nc];
+                for x in &scene.collections {
+                    if let Some(p) = x.parent {
+                        if p < nc {
+                            coll_children[p].push(x.name.as_str());
+                        }
+                    }
+                }
                 let colls: Vec<J> = scene
                     .collections
                     .iter()
                     .enumerate()
                     .map(|(ci, c)| {
                         json!({
-                            "name": c.name, "parent": c.parent.and_then(|p| scene.collections.get(p)).map(|p| p.name.clone()), "hide_viewport": !c.visible,
-                            "objects": scene.objects.iter().filter(|o| o.collection == ci).map(|o| o.name.clone()).collect::<Vec<_>>(),
-                            "children": scene.collections.iter().filter(|x| x.parent == Some(ci)).map(|x| x.name.clone()).collect::<Vec<_>>(),
+                            "name": c.name,
+                            "parent": c.parent.and_then(|p| scene.collections.get(p)).map(|p| p.name.as_str()),
+                            "hide_viewport": !c.visible,
+                            "objects": coll_objs[ci],
+                            "children": coll_children[ci],
                         })
                     })
                     .collect();
@@ -909,19 +1713,27 @@ impl Session {
                 let ai = self.armature_data_pub(scene, &t)?;
                 let arm = &scene.armatures[ai];
                 let rest = arm.rest_matrices();
+                let mut bone_children: Vec<Vec<&str>> = vec![Vec::new(); arm.bones.len()];
+                for (ci, c) in arm.bones.iter().enumerate() {
+                    if let Some(p) = arm.parent(ci) {
+                        if p < bone_children.len() {
+                            bone_children[p].push(c.name.as_str());
+                        }
+                    }
+                }
                 let bones: Vec<J> = arm
                     .bones
                     .iter()
                     .enumerate()
                     .map(|(bi, b)| {
                         json!({
-                            "name": b.name, "parent": arm.parent(bi).map(|p| arm.bones[p].name.clone()), "head": jv3(b.head), "tail": jv3(b.tail), "roll": b.roll,
+                            "name": b.name, "parent": arm.parent(bi).map(|p| arm.bones[p].name.as_str()), "head": jv3(b.head), "tail": jv3(b.tail), "roll": b.roll,
                             "use_connect": b.use_connect, "use_deform": b.use_deform, "use_inherit_rotation": b.use_inherit_rotation,
                             "inherit_scale": format!("{:?}", b.inherit_scale).to_ascii_uppercase(), "use_local_location": b.use_local_location,
                             "use_relative_parent": b.use_relative_parent, "envelope_distance": b.envelope_distance, "envelope_weight": b.envelope_weight,
                             "head_radius": b.head_radius, "tail_radius": b.tail_radius, "bbone_segments": b.bbone_segments, "collections": b.collections,
                             "matrix_local": rest.get(bi).map(jm4), "length": b.length(),
-                            "children": arm.bones.iter().enumerate().filter(|(ci, _)| arm.parent(*ci) == Some(bi)).map(|(_, c)| c.name.clone()).collect::<Vec<_>>(),
+                            "children": bone_children[bi],
                         })
                     })
                     .collect();
@@ -944,14 +1756,29 @@ impl Session {
                 let n = cmd.arg(0, "an image")?.text.clone();
                 let pixels = cmd.b("pixels")?.unwrap_or(false);
                 let img = scene.images.iter().find(|x| x.name == n).ok_or_else(|| format!("no image named '{n}'"))?;
-                let mut j = json!({"name": img.name, "size": [img.width, img.height]});
-                if pixels {
-                    // Blender's order: bottom row first.
-                    let w = img.width as usize;
-                    let rows: Vec<f32> = (0..img.height as usize).rev().flat_map(|y| img.pixels[y * w..(y + 1) * w].iter().flat_map(|p| *p)).collect();
-                    j["pixels"] = J::String(f32s(rows));
+                if !pixels {
+                    return reply(json!({"name": img.name, "size": [img.width, img.height]}));
                 }
-                reply(j)
+                // Blender's order: bottom row first; stream straight to base64 JSON string.
+                let w = img.width as usize;
+                let h = img.height as usize;
+                let byte_len = w * h * 16;
+                let mut raw = Vec::with_capacity(byte_len);
+                for y in (0..h).rev() {
+                    for p in &img.pixels[y * w..(y + 1) * w] {
+                        raw.extend_from_slice(&p[0].to_le_bytes());
+                        raw.extend_from_slice(&p[1].to_le_bytes());
+                        raw.extend_from_slice(&p[2].to_le_bytes());
+                        raw.extend_from_slice(&p[3].to_le_bytes());
+                    }
+                }
+                let mut out = String::with_capacity(64 + img.name.len() + (byte_len + 2) / 3 * 4);
+                out.push_str("=json {\"name\":");
+                push_json_str(&mut out, &img.name);
+                out.push_str(",\"pixels\":\"");
+                base64::engine::general_purpose::STANDARD.encode_string(&raw, &mut out);
+                let _ = write!(out, "\",\"size\":[{},{}]}}", img.width, img.height);
+                Ok(Some(out))
             }
             "dump_action" => {
                 cmd.max_args(1)?;
@@ -980,7 +1807,7 @@ impl Session {
             }
             "op" => {
                 let id = cmd.arg(0, "an operator idname")?.text.clone();
-                if !OPERATORS.contains(&id.as_str()) {
+                if !is_operator(&id) {
                     return Err(format!("unknown operator '{id}'"));
                 }
                 if !self.op_poll(scene, &id) {
@@ -1135,7 +1962,7 @@ impl Session {
                 let v = cmd.arg(1, "a value")?.text.clone();
                 match k.as_str() {
                     "scene.frame_current" => {
-                        scene.frame_current = v.trim().parse::<f32>().map_err(|_| format!("'{v}' is not a frame"))? as i32;
+                        scene.frame_current = num(&v).map_err(|_| format!("'{v}' is not a frame"))? as i32;
                     }
                     "scene.frame_start" => scene.frame_start = num(&v)? as i32,
                     "scene.frame_end" => scene.frame_end = num(&v)? as i32,
@@ -1170,19 +1997,9 @@ impl Session {
                 let index = uint(&cmd.arg(2, "an index")?.text)?;
                 let frame = num(&cmd.arg(3, "a frame")?.text)?;
                 let value = num(&cmd.arg(4, "a value")?.text)?;
-                let interp = cmd.opt("interpolation").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "BEZIER".into());
-                let group = cmd.opt("group").map(|t| t.text).unwrap_or_else(|| default_group(&path));
-                let act = match self.bpy.anim.get(&obj) {
-                    Some(a) if self.bpy.action(a).is_some() => a.clone(),
-                    _ => {
-                        let n = unique_name(&format!("{obj}Action"), |n| self.bpy.actions.iter().any(|a| a.name == n));
-                        self.bpy.actions.push(Action { name: n.clone(), fcurves: Vec::new() });
-                        self.bpy.anim.insert(obj.clone(), n.clone());
-                        n
-                    }
-                };
-                let a = self.bpy.action_mut(&act).expect("action exists");
-                a.fcurve_mut(&path, index, &group).insert(frame, value, &interp);
+                let interp = cmd.opt_ref("interpolation").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "BEZIER".into());
+                let group = cmd.opt_ref("group").map(|t| t.text.clone()).unwrap_or_else(|| default_group(&path));
+                let act = self.insert_keyframe_direct(&obj, &path, index, frame, value, &interp, &group);
                 Ok(Some(quote(&act)))
             }
             "keyframe_delete" => {
@@ -1192,17 +2009,7 @@ impl Session {
                 let path = cmd.arg(1, "a data path")?.text.clone();
                 let index = cmd.arg(2, "an index")?.text.parse::<i64>().map_err(|_| "index must be a whole number")?;
                 let frame = num(&cmd.arg(3, "a frame")?.text)?;
-                let Some(act) = self.bpy.anim.get(&obj).cloned() else { return Ok(Some("0".into())) };
-                let mut n = 0;
-                if let Some(a) = self.bpy.action_mut(&act) {
-                    for c in a.fcurves.iter_mut().filter(|c| c.data_path == path && (index < 0 || c.index as i64 == index)) {
-                        let before = c.keys.len();
-                        c.keys.retain(|k| (k.co[0] - frame).abs() >= 0.01);
-                        n += before - c.keys.len();
-                        c.recalc();
-                    }
-                    a.fcurves.retain(|c| !c.keys.is_empty());
-                }
+                let n = self.delete_keyframe_direct(&obj, &path, index, frame);
                 Ok(Some(n.to_string()))
             }
             "action_new" => {
@@ -1285,11 +2092,13 @@ impl Session {
                             key.handle_type = t.text.to_ascii_uppercase();
                         }
                         if let Some(v) = cmd.list("handle_left")? {
-                            key.handle_left = [v[0], *v.get(1).unwrap_or(&key.co[1])];
+                            let x = *v.first().ok_or("handle_left= needs at least 1 number")?;
+                            key.handle_left = [x, *v.get(1).unwrap_or(&key.co[1])];
                             key.handle_type = "FREE".into();
                         }
                         if let Some(v) = cmd.list("handle_right")? {
-                            key.handle_right = [v[0], *v.get(1).unwrap_or(&key.co[1])];
+                            let x = *v.first().ok_or("handle_right= needs at least 1 number")?;
+                            key.handle_right = [x, *v.get(1).unwrap_or(&key.co[1])];
                             key.handle_type = "FREE".into();
                         }
                         if let Some(s) = cmd.b("select")? {
@@ -1342,33 +2151,53 @@ impl Session {
                 cmd.max_args(2)?;
                 let kind = cmd.arg(0, "a noise kind")?.text.clone();
                 let pts = floats(&cmd.arg(1, "points")?.text)?;
-                let octaves = cmd.f("octaves")?.unwrap_or(1.0).max(1.0);
+                let octaves = cmd.f("octaves")?.unwrap_or(1.0).clamp(1.0, 64.0);
                 let lacunarity = cmd.f("lacunarity")?.unwrap_or(2.0);
                 let h = cmd.f("H")?.unwrap_or(1.0);
                 let offset = cmd.f("offset")?.unwrap_or(0.0);
                 let gain = cmd.f("gain")?.unwrap_or(1.0);
                 use crate::render::tex_noise as tex;
                 let f = tex::Fractal { detail: octaves - 1.0, roughness: lacunarity.powf(-h), lacunarity, offset, gain, normalize: false };
-                let out: Vec<f32> = pts
-                    .chunks_exact(3)
-                    .map(|c| {
-                        let p = [c[0], c[1], c[2]];
-                        match kind.as_str() {
-                            "perlin" => tex::snoise(p),
-                            "turbulence" => {
-                                let (mut amp, mut s, mut fq) = (1.0f32, 0.0f32, 1.0f32);
-                                for _ in 0..octaves as i32 {
-                                    s += amp * tex::snoise(p.map(|x| x * fq)).abs();
-                                    amp *= 0.5;
-                                    fq *= 2.0;
-                                }
-                                s
+                let npts = pts.len() / 3;
+                let mut out = String::with_capacity(10 + npts * 12);
+                out.push_str("=json [");
+                match kind.as_str() {
+                    "perlin" => {
+                        for (idx, c) in pts.chunks_exact(3).enumerate() {
+                            if idx > 0 {
+                                out.push(',');
                             }
-                            other => tex::noise_select(p, &f, tex::NoiseType::from_name(&other.to_ascii_uppercase().replace("MULTI_FRACTAL", "MULTIFRACTAL"))),
+                            push_json_f32(&mut out, tex::snoise([c[0], c[1], c[2]]));
                         }
-                    })
-                    .collect();
-                reply(json!(out))
+                    }
+                    "turbulence" => {
+                        let iters = octaves as i32;
+                        for (idx, c) in pts.chunks_exact(3).enumerate() {
+                            if idx > 0 {
+                                out.push(',');
+                            }
+                            let p = [c[0], c[1], c[2]];
+                            let (mut amp, mut s, mut fq) = (1.0f32, 0.0f32, 1.0f32);
+                            for _ in 0..iters {
+                                s += amp * tex::snoise([p[0] * fq, p[1] * fq, p[2] * fq]).abs();
+                                amp *= 0.5;
+                                fq *= 2.0;
+                            }
+                            push_json_f32(&mut out, s);
+                        }
+                    }
+                    other => {
+                        let nty = tex::NoiseType::from_name(&other.to_ascii_uppercase().replace("MULTI_FRACTAL", "MULTIFRACTAL"));
+                        for (idx, c) in pts.chunks_exact(3).enumerate() {
+                            if idx > 0 {
+                                out.push(',');
+                            }
+                            push_json_f32(&mut out, tex::noise_select([c[0], c[1], c[2]], &f, nty));
+                        }
+                    }
+                }
+                out.push(']');
+                Ok(Some(out))
             }
             "image_pixels" => {
                 cmd.max_args(2)?;
@@ -1380,9 +2209,10 @@ impl Session {
                     return Err(format!("pixels holds {} numbers, the image needs {}", v.len(), w * h * 4));
                 }
                 for y in 0..h {
-                    for x in 0..w {
-                        let s = ((h - 1 - y) * w + x) * 4;
-                        img.pixels[y * w + x] = [v[s], v[s + 1], v[s + 2], v[s + 3]];
+                    let dst = &mut img.pixels[y * w..(y + 1) * w];
+                    let src = &v[(h - 1 - y) * w * 4..(h - y) * w * 4];
+                    for (px, c) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                        *px = [c[0], c[1], c[2], c[3]];
                     }
                 }
                 Ok(None)
@@ -1615,6 +2445,36 @@ impl Session {
         scene.armature_names.iter().position(|n| *n == t.text).ok_or_else(|| format!("no armature named '{}'", t.text))
     }
 
+    fn insert_keyframe_direct(&mut self, obj: &str, path: &str, index: u32, frame: f32, value: f32, interp: &str, group: &str) -> String {
+        let act = match self.bpy.anim.get(obj) {
+            Some(a) if self.bpy.action(a).is_some() => a.clone(),
+            _ => {
+                let n = unique_name(&format!("{obj}Action"), |n| self.bpy.actions.iter().any(|a| a.name == n));
+                self.bpy.actions.push(Action { name: n.clone(), fcurves: Vec::new() });
+                self.bpy.anim.insert(obj.to_owned(), n.clone());
+                n
+            }
+        };
+        let a = self.bpy.action_mut(&act).expect("action exists");
+        a.fcurve_mut(path, index, group).insert(frame, value, interp);
+        act
+    }
+
+    fn delete_keyframe_direct(&mut self, obj: &str, path: &str, index: i64, frame: f32) -> usize {
+        let Some(act) = self.bpy.anim.get(obj).cloned() else { return 0 };
+        let mut n = 0;
+        if let Some(a) = self.bpy.action_mut(&act) {
+            for c in a.fcurves.iter_mut().filter(|c| c.data_path == path && (index < 0 || c.index as i64 == index)) {
+                let before = c.keys.len();
+                c.keys.retain(|k| (k.co[0] - frame).abs() >= 0.01);
+                n += before - c.keys.len();
+                c.recalc();
+            }
+            a.fcurves.retain(|c| !c.keys.is_empty());
+        }
+        n
+    }
+
     /// Duplicate object `i` (sharing its mesh when `linked`); returns the new name.
     fn duplicate(&mut self, scene: &mut Scene, i: usize, linked: bool) -> String {
         let mut o = scene.objects[i].clone();
@@ -1623,11 +2483,14 @@ impl Session {
             if let ObjectData::Mesh(m) = o.data {
                 let name = unique_name(&scene.mesh_names[m], |n| scene.mesh_names.iter().any(|x| x == n));
                 let mesh = scene.meshes[m].clone();
-                o.data = ObjectData::Mesh(scene.add_mesh(&name, mesh));
+                let nm = scene.add_mesh(&name, mesh);
+                self.mesh_cache.insert(scene.mesh_names[nm].clone(), nm);
+                o.data = ObjectData::Mesh(nm);
             }
         }
         let name = o.name.clone();
         let ni = scene.add_object(o);
+        self.obj_cache.insert(name.clone(), ni);
         self.report.created.push(name.clone());
         if let Some(a) = self.bpy.anim.get(&scene.objects[i].name).cloned() {
             self.bpy.anim.insert(name.clone(), a);
@@ -1635,7 +2498,6 @@ impl Session {
         if let Some(m) = self.bpy.rotation_modes.get(&scene.objects[i].name).cloned() {
             self.bpy.rotation_modes.insert(name.clone(), m);
         }
-        let _ = ni;
         name
     }
 
@@ -1735,6 +2597,7 @@ impl Session {
             }
             k => return Err(format!("cannot remove a {k} here")),
         }
+        self.clear_lookup_caches();
         Ok(())
     }
 
@@ -1742,14 +2605,20 @@ impl Session {
         match kind {
             "mesh" => {
                 let mi = self.mesh(scene, t)?;
+                let old = scene.mesh_names[mi].clone();
                 let n = unique_name(new, |n| scene.mesh_names.iter().enumerate().any(|(j, x)| j != mi && x == n));
                 scene.mesh_names[mi] = n.clone();
+                self.mesh_cache.remove(&old);
+                self.mesh_cache.insert(n.clone(), mi);
                 Ok(n)
             }
             "material" => {
                 let mi = self.material(scene, t)?;
+                let old = scene.materials[mi].name.clone();
                 let n = unique_name(new, |n| scene.materials.iter().enumerate().any(|(j, x)| j != mi && x.name == n));
                 scene.materials[mi].name = n.clone();
+                self.mat_cache.remove(&old);
+                self.mat_cache.insert(n.clone(), mi);
                 Ok(n)
             }
             "image" => {
@@ -1936,7 +2805,6 @@ impl Session {
         let mi = self.edit_mesh(scene)?;
         let sel = self.bpy.sel.get(&mi).cloned().unwrap_or_default();
         let m = &mut scene.meshes[mi];
-        let (faces, edges, verts) = (sel.faces(m), sel.edges(m), sel.verts(m));
         let mut new_sel: Option<Sel> = None;
         let translate = |m: &mut Mesh, s: &Sel, v: Option<Vec3>| {
             if let Some(d) = v {
@@ -1947,17 +2815,29 @@ impl Session {
         };
         match name {
             "select_all" => {
-                let action = cmd.opt("action").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "TOGGLE".into());
+                let action = cmd.opt_ref("action").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "TOGGLE".into());
                 let any = !sel.is_empty();
                 new_sel = Some(match action.as_str() {
                     "SELECT" => Sel::all(m),
                     "DESELECT" => Sel::default(),
                     "INVERT" => {
+                        let faces = sel.faces(m);
+                        let verts = sel.verts(m);
+                        let mut vmask = vec![false; m.positions.len()];
+                        for v in verts {
+                            if (v as usize) < vmask.len() {
+                                vmask[v as usize] = true;
+                            }
+                        }
+                        let mut fmask = vec![false; m.faces.len()];
+                        for f in faces {
+                            if (f as usize) < fmask.len() {
+                                fmask[f as usize] = true;
+                            }
+                        }
                         let mut s = Sel::default();
-                        let fs: BTreeSet<u32> = faces.iter().copied().collect();
-                        let vs: BTreeSet<u32> = verts.iter().copied().collect();
-                        s.verts = (0..m.positions.len() as u32).filter(|v| !vs.contains(v)).collect();
-                        s.faces = (0..m.faces.len() as u32).filter(|f| !fs.contains(f)).collect();
+                        s.verts = (0..m.positions.len() as u32).filter(|&v| !vmask[v as usize]).collect();
+                        s.faces = (0..m.faces.len() as u32).filter(|&f| !fmask[f as usize]).collect();
                         s
                     }
                     _ if any => Sel::default(),
@@ -1965,16 +2845,17 @@ impl Session {
                 });
             }
             "select_mode" => {
-                let ty = cmd.opt("type").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "VERT".into());
+                let ty = cmd.opt_ref("type").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "VERT".into());
                 self.bpy.select_mode = [ty == "VERT", ty == "EDGE", ty == "FACE"];
             }
             "select_non_manifold" => new_sel = Some({ let r = ops2::non_manifold(m); Sel::from_selection(m, &r) }),
             "select_linked" | "select_more" | "select_less" => {
+                let verts = sel.verts(m);
                 let he = m.half_edges();
                 let mut s: BTreeSet<u32> = verts.iter().copied().collect();
                 match name {
                     "select_linked" => {
-                        let mut stack: Vec<u32> = s.iter().copied().collect();
+                        let mut stack: Vec<u32> = verts;
                         while let Some(v) = stack.pop() {
                             for n in he.vertex_neighbors(v) {
                                 if s.insert(n) {
@@ -1984,7 +2865,7 @@ impl Session {
                         }
                     }
                     "select_more" => {
-                        for v in verts.clone() {
+                        for v in verts {
                             s.extend(he.vertex_neighbors(v));
                         }
                     }
@@ -1998,6 +2879,7 @@ impl Session {
                 new_sel = Some(Sel { verts: s, ..Default::default() });
             }
             "extrude_region_move" | "extrude_region" | "extrude_faces_move" | "extrude_region_shrink_fatten" => {
+                let faces = sel.faces(m);
                 let r = if name == "extrude_faces_move" && !faces.is_empty() {
                     let mut all = Selection::default();
                     for &f in &faces {
@@ -2008,9 +2890,11 @@ impl Session {
                     }
                     all
                 } else {
+                    let edges = sel.edges(m);
+                    let verts = sel.verts(m);
                     ops2::extrude_geometry(m, &faces, &edges, &verts)
                 };
-                let s = { let r = r; Sel::from_selection(m, &r) };
+                let s = Sel::from_selection(m, &r);
                 let value = cmd.v3("value")?;
                 if name == "extrude_region_shrink_fatten" {
                     if let Some(d) = cmd.f("shrink_fatten")?.or_else(|| value.map(|v| v.x)) {
@@ -2023,32 +2907,42 @@ impl Session {
                 new_sel = Some(s);
             }
             "extrude_repeat" => {
+                let faces = sel.faces(m);
+                let edges = sel.edges(m);
+                let verts = sel.verts(m);
                 let steps = cmd.u("steps")?.unwrap_or(10).min(1000);
                 let off = cmd.v3("offset")?.unwrap_or(Vec3::new(0.0, 0.0, 1.0));
                 new_sel = Some({ let r = ops2::extrude_repeat(m, &faces, &edges, &verts, off, steps); Sel::from_selection(m, &r) });
             }
             "subdivide" => {
+                let edges = sel.edges(m);
                 let cuts = cmd.u("number_cuts")?.unwrap_or(1).clamp(1, 100);
                 new_sel = Some({ let r = ops2::subdivide(m, &edges, cuts); Sel::from_selection(m, &r) });
             }
             "delete" => {
-                let ty = cmd.opt("type").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "VERT".into());
+                let ty = cmd.opt_ref("type").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "VERT".into());
                 match ty.as_str() {
-                    "VERT" => ops::delete_verts(m, &verts),
+                    "VERT" => {
+                        let verts = sel.verts(m);
+                        ops::delete_verts(m, &verts);
+                    }
                     "FACE" | "ONLY_FACE" => {
+                        let faces = sel.faces(m);
                         ops::delete_faces(m, &faces);
                         if ty == "FACE" {
                             m.remove_unused_vertices();
                         }
                     }
                     "EDGE" => {
-                        let es: BTreeSet<(u32, u32)> = edges.iter().map(|e| (e[0].min(e[1]), e[0].max(e[1]))).collect();
+                        let edges = sel.edges(m);
+                        let es: HashSet<(u32, u32), FnvBuildHasher> = edges.iter().map(|e| (e[0].min(e[1]), e[0].max(e[1]))).collect();
                         let fs: Vec<u32> = (0..m.faces.len() as u32).filter(|&f| m.faces[f as usize].edges().any(|(a, b)| es.contains(&(a.min(b), a.max(b))))).collect();
                         ops::delete_faces(m, &fs);
                         m.loose_edges.retain(|e| !es.contains(&(e[0].min(e[1]), e[0].max(e[1]))));
                         m.remove_unused_vertices();
                     }
                     "EDGE_FACE" => {
+                        let faces = sel.faces(m);
                         ops::delete_faces(m, &faces);
                     }
                     t => return Err(format!("delete type '{t}' is not VERT, EDGE, FACE or ONLY_FACE")),
@@ -2056,35 +2950,21 @@ impl Session {
                 new_sel = Some(Sel::default());
             }
             "remove_doubles" => {
+                let verts = sel.verts(m);
                 let d = cmd.f("threshold")?.unwrap_or(0.0001);
-                let n = if verts.len() == m.positions.len() {
+                let n = if d < 0.0 || verts.len() < 2 {
+                    0
+                } else if verts.len() == m.positions.len() {
                     m.weld(d)
                 } else {
-                    // Only selected vertices merge: weld a copy restricted to them.
-                    let set: BTreeSet<u32> = verts.iter().copied().collect();
-                    let mut remap: Vec<u32> = (0..m.positions.len() as u32).collect();
-                    let list: Vec<u32> = set.iter().copied().collect();
-                    let mut n = 0;
-                    for (k, &a) in list.iter().enumerate() {
-                        if remap[a as usize] != a {
-                            continue;
-                        }
-                        for &b in &list[k + 1..] {
-                            if remap[b as usize] == b && m.positions[a as usize].distance(m.positions[b as usize]) <= d {
-                                remap[b as usize] = a;
-                                n += 1;
-                            }
-                        }
-                    }
-                    m.remap_vertices(&remap);
-                    m.remove_unused_vertices();
-                    n
+                    weld_selected_verts(m, &verts, d)
                 };
                 self.bpy.reports.push(("INFO".into(), format!("Removed {n} vertice(s)")));
                 new_sel = Some(Sel::default());
             }
             "merge" => {
-                let ty = cmd.opt("type").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "CENTER".into());
+                let verts = sel.verts(m);
+                let ty = cmd.opt_ref("type").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "CENTER".into());
                 let r = match ty.as_str() {
                     "FIRST" | "LAST" if !verts.is_empty() => ops2::merge_at_vertex(m, &verts, if ty == "FIRST" { verts[0] } else { *verts.last().expect("non-empty") }),
                     _ => ops::merge_at_center(m, &verts),
@@ -2098,8 +2978,12 @@ impl Session {
                     ops::flip_normals(m, &all);
                 }
             }
-            "flip_normals" => ops::flip_normals(m, &faces),
+            "flip_normals" => {
+                let faces = sel.faces(m);
+                ops::flip_normals(m, &faces);
+            }
             "inset" => {
+                let faces = sel.faces(m);
                 let th = cmd.f("thickness")?.unwrap_or(0.0);
                 let dp = cmd.f("depth")?.unwrap_or(0.0);
                 let r = if cmd.b("use_individual")?.unwrap_or(false) { ops::inset_faces_individual(m, &faces, th, dp) } else { ops::inset_region(m, &faces, th, dp) };
@@ -2107,17 +2991,24 @@ impl Session {
                 new_sel = Some(Sel { faces: faces.iter().copied().collect(), ..Default::default() });
             }
             "bevel" => {
+                let edges = sel.edges(m);
                 let w = cmd.f("offset")?.or(cmd.f("width")?).unwrap_or(0.0);
                 let seg = cmd.u("segments")?.unwrap_or(1).clamp(1, 100);
                 let f = ops::bevel_edges(m, &edges, w, seg);
                 new_sel = Some(Sel { faces: f.into_iter().collect(), ..Default::default() });
             }
             "quads_convert_to_tris" => {
-                let fs: BTreeSet<u32> = faces.iter().copied().collect();
-                let mut out = Vec::new();
+                let faces = sel.faces(m);
+                let mut fmask = vec![false; m.faces.len()];
+                for f in faces {
+                    if (f as usize) < fmask.len() {
+                        fmask[f as usize] = true;
+                    }
+                }
+                let mut out = Vec::with_capacity(m.faces.len());
                 let mut picked = Vec::new();
                 for (fi, f) in m.faces.iter().enumerate() {
-                    if fs.contains(&(fi as u32)) && f.verts.len() > 3 {
+                    if fmask[fi] && f.verts.len() > 3 {
                         for k in 1..f.verts.len() - 1 {
                             let mut t = f.clone();
                             t.verts = vec![f.verts[0], f.verts[k], f.verts[k + 1]];
@@ -2128,7 +3019,7 @@ impl Session {
                             out.push(t);
                         }
                     } else {
-                        if fs.contains(&(fi as u32)) {
+                        if fmask[fi] {
                             picked.push(out.len() as u32);
                         }
                         out.push(f.clone());
@@ -2138,11 +3029,14 @@ impl Session {
                 new_sel = Some(Sel { faces: picked.into_iter().collect(), ..Default::default() });
             }
             "tris_convert_to_quads" => {
+                let faces = sel.faces(m);
                 let a = cmd.f("face_threshold")?.unwrap_or(40f32.to_radians());
                 let b = cmd.f("shape_threshold")?.unwrap_or(40f32.to_radians());
                 new_sel = Some({ let r = ops2::tris_to_quads(m, &faces, a, b); Sel::from_selection(m, &r) });
             }
             "fill" | "edge_face_add" => {
+                let edges = sel.edges(m);
+                let verts = sel.verts(m);
                 if name == "edge_face_add" && edges.is_empty() && verts.len() >= 3 {
                     let f = m.add_face(&verts);
                     new_sel = Some(Sel { faces: [f].into_iter().collect(), ..Default::default() });
@@ -2150,20 +3044,50 @@ impl Session {
                     new_sel = Some({ let r = ops2::fill(m, &edges, cmd.b("use_beauty")?.unwrap_or(true)); Sel::from_selection(m, &r) });
                 }
             }
-            "fill_grid" => new_sel = Some({ let r = ops2::fill_grid(m, &edges)?; Sel::from_selection(m, &r) }),
-            "beautify_fill" => new_sel = Some({ let r = ops2::beautify_fill(m, &faces); Sel::from_selection(m, &r) }),
-            "poke" => new_sel = Some({ let r = ops2::poke(m, &faces, cmd.f("offset")?.unwrap_or(0.0)); Sel::from_selection(m, &r) }),
-            "dissolve_verts" => new_sel = Some({ let r = ops2::dissolve_verts(m, &verts); Sel::from_selection(m, &r) }),
-            "dissolve_edges" => new_sel = Some({ let r = ops2::dissolve_edges(m, &edges, cmd.b("use_verts")?.unwrap_or(true)); Sel::from_selection(m, &r) }),
-            "dissolve_faces" => new_sel = Some({ let r = ops2::dissolve_faces(m, &faces, cmd.b("use_verts")?.unwrap_or(false)); Sel::from_selection(m, &r) }),
+            "fill_grid" => {
+                let edges = sel.edges(m);
+                new_sel = Some({ let r = ops2::fill_grid(m, &edges)?; Sel::from_selection(m, &r) });
+            }
+            "beautify_fill" => {
+                let faces = sel.faces(m);
+                new_sel = Some({ let r = ops2::beautify_fill(m, &faces); Sel::from_selection(m, &r) });
+            }
+            "poke" => {
+                let faces = sel.faces(m);
+                new_sel = Some({ let r = ops2::poke(m, &faces, cmd.f("offset")?.unwrap_or(0.0)); Sel::from_selection(m, &r) });
+            }
+            "dissolve_verts" => {
+                let verts = sel.verts(m);
+                new_sel = Some({ let r = ops2::dissolve_verts(m, &verts); Sel::from_selection(m, &r) });
+            }
+            "dissolve_edges" => {
+                let edges = sel.edges(m);
+                new_sel = Some({ let r = ops2::dissolve_edges(m, &edges, cmd.b("use_verts")?.unwrap_or(true)); Sel::from_selection(m, &r) });
+            }
+            "dissolve_faces" => {
+                let faces = sel.faces(m);
+                new_sel = Some({ let r = ops2::dissolve_faces(m, &faces, cmd.b("use_verts")?.unwrap_or(false)); Sel::from_selection(m, &r) });
+            }
             "dissolve_limited" => {
                 ops::dissolve_coplanar(m, cmd.f("angle_limit")?.unwrap_or(5f32.to_radians()));
                 new_sel = Some(Sel::default());
             }
-            "unsubdivide" => new_sel = Some({ let r = ops2::unsubdivide(m, &verts, cmd.u("iterations")?.unwrap_or(2).min(10)); Sel::from_selection(m, &r) }),
-            "edge_split" => new_sel = Some({ let r = ops2::edge_split(m, &edges); Sel::from_selection(m, &r) }),
-            "split" => new_sel = Some({ let r = ops2::split(m, &faces); Sel::from_selection(m, &r) }),
+            "unsubdivide" => {
+                let verts = sel.verts(m);
+                new_sel = Some({ let r = ops2::unsubdivide(m, &verts, cmd.u("iterations")?.unwrap_or(2).min(10)); Sel::from_selection(m, &r) });
+            }
+            "edge_split" => {
+                let edges = sel.edges(m);
+                new_sel = Some({ let r = ops2::edge_split(m, &edges); Sel::from_selection(m, &r) });
+            }
+            "split" => {
+                let faces = sel.faces(m);
+                new_sel = Some({ let r = ops2::split(m, &faces); Sel::from_selection(m, &r) });
+            }
             "spin" => {
+                let faces = sel.faces(m);
+                let edges = sel.edges(m);
+                let verts = sel.verts(m);
                 let steps = cmd.u("steps")?.unwrap_or(12).clamp(1, 1000);
                 let angle = cmd.f("angle")?.unwrap_or(std::f32::consts::TAU);
                 let center = cmd.v3("center")?.unwrap_or(Vec3::ZERO);
@@ -2179,14 +3103,20 @@ impl Session {
                 let v = ops::bisect(m, co, no, fill, inner, outer);
                 new_sel = Some(Sel { verts: v.into_iter().collect(), ..Default::default() });
             }
-            "convex_hull" => new_sel = Some({ let r = ops2::convex_hull(m, &verts, &faces)?; Sel::from_selection(m, &r) }),
+            "convex_hull" => {
+                let faces = sel.faces(m);
+                let verts = sel.verts(m);
+                new_sel = Some({ let r = ops2::convex_hull(m, &verts, &faces)?; Sel::from_selection(m, &r) });
+            }
             "symmetrize" => {
-                let dir = cmd.opt("direction").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "NEGATIVE_X".into());
+                let faces = sel.faces(m);
+                let dir = cmd.opt_ref("direction").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "NEGATIVE_X".into());
                 let axis = if dir.ends_with('Y') { 1 } else if dir.ends_with('Z') { 2 } else { 0 };
                 let thr = cmd.f("threshold")?.unwrap_or(0.0001);
                 new_sel = Some({ let r = ops2::symmetrize(m, &faces, axis, dir.starts_with("NEGATIVE"), thr); Sel::from_selection(m, &r) });
             }
             "mark_seam" | "mark_sharp" => {
+                let edges = sel.edges(m);
                 let clear = cmd.b("clear")?.unwrap_or(false);
                 for e in &edges {
                     if name == "mark_seam" {
@@ -2197,11 +3127,14 @@ impl Session {
                 }
             }
             "faces_shade_smooth" | "faces_shade_flat" => {
+                let faces = sel.faces(m);
+                let smooth = name == "faces_shade_smooth";
                 for &f in &faces {
-                    m.faces[f as usize].smooth = name == "faces_shade_smooth";
+                    m.faces[f as usize].smooth = smooth;
                 }
             }
             "loopcut" | "loopcut_slide" => {
+                let edges = sel.edges(m);
                 let cuts = cmd.u("number_cuts")?.unwrap_or(1).clamp(1, 100);
                 let all = m.edges();
                 let e = cmd.u("edge_index")?.map(|i| i as usize).filter(|&i| i < all.len()).map(|i| all[i]).or_else(|| edges.first().copied()).ok_or("loopcut needs edge_index or a selected edge")?;
@@ -2209,10 +3142,10 @@ impl Session {
                 new_sel = Some(Sel { verts: v.into_iter().collect(), ..Default::default() });
             }
             "duplicate" | "duplicate_move" => {
-                let fs: Vec<u32> = faces.clone();
+                let faces = sel.faces(m);
                 let mut copy = Mesh::new();
-                let mut map: HashMap<u32, u32> = HashMap::new();
-                for &f in &fs {
+                let mut map: FnvMap<u32, u32> = FnvMap::default();
+                for &f in &faces {
                     let face = m.faces[f as usize].clone();
                     let mut nf = face.clone();
                     nf.verts = face.verts.iter().map(|&v| *map.entry(v).or_insert_with(|| copy.add_vertex(m.positions[v as usize]))).collect();
@@ -2250,22 +3183,37 @@ impl Session {
         };
         match name {
             "select_all" => {
-                let action = cmd.opt("action").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "TOGGLE".into());
+                let action = cmd.opt_ref("action").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "TOGGLE".into());
                 scene.selected = match action.as_str() {
                     "SELECT" => (0..scene.objects.len()).collect(),
                     "DESELECT" => Vec::new(),
-                    "INVERT" => (0..scene.objects.len()).filter(|i| !scene.selected.contains(i)).collect(),
+                    "INVERT" => {
+                        let mut mask = vec![false; scene.objects.len()];
+                        for &i in &scene.selected {
+                            if i < mask.len() {
+                                mask[i] = true;
+                            }
+                        }
+                        (0..scene.objects.len()).filter(|&i| !mask[i]).collect()
+                    }
                     _ if scene.selected.is_empty() => (0..scene.objects.len()).collect(),
                     _ => Vec::new(),
                 };
             }
             "select_by_type" => {
-                let ty = cmd.opt("type").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "MESH".into());
+                let ty = cmd.opt_ref("type").map(|t| t.text.to_ascii_uppercase()).unwrap_or_else(|| "MESH".into());
                 if !cmd.b("extend")?.unwrap_or(false) {
                     scene.selected.clear();
                 }
+                let mut mask = vec![false; scene.objects.len()];
+                for &i in &scene.selected {
+                    if i < mask.len() {
+                        mask[i] = true;
+                    }
+                }
                 for (i, o) in scene.objects.iter().enumerate() {
-                    if object_type(o) == ty && !scene.selected.contains(&i) {
+                    if object_type(o) == ty && !mask[i] {
+                        mask[i] = true;
                         scene.selected.push(i);
                     }
                 }
@@ -2279,6 +3227,7 @@ impl Session {
                     self.handles.retain(|_, h| !matches!(h, Handle::Object(x) if *x == n));
                     self.bpy.anim.remove(&n);
                 }
+                self.obj_cache.clear();
             }
             "duplicate" | "duplicate_move" | "duplicate_move_linked" => {
                 let linked = name == "duplicate_move_linked" || cmd.b("linked")?.unwrap_or(false);
@@ -2332,6 +3281,7 @@ impl Session {
                 let a = scene.objects.iter().position(|o| matches!(o.data, ObjectData::Mesh(x) if x == am)).unwrap_or(0);
                 scene.active_object = Some(a);
                 scene.selected = vec![a];
+                self.obj_cache.clear();
             }
             "shade_smooth" | "shade_flat" | "shade_auto_smooth" => {
                 for i in targets {
@@ -2459,11 +3409,16 @@ impl Session {
                         }
                         _ => {
                             let mut p = Some(a);
+                            let mut guard = 0;
                             while let Some(x) = p {
                                 if x == c {
                                     return Err("Loop in parents".into());
                                 }
                                 p = scene.objects[x].parent;
+                                guard += 1;
+                                if guard > scene.objects.len() {
+                                    break;
+                                }
                             }
                             let world = scene.world_matrix(c);
                             scene.objects[c].parent = Some(a);
@@ -2513,8 +3468,14 @@ impl Session {
             }
             "hide_view_set" => {
                 let unselected = cmd.b("unselected")?.unwrap_or(false);
+                let mut mask = vec![false; scene.objects.len()];
+                for &i in &scene.selected {
+                    if i < mask.len() {
+                        mask[i] = true;
+                    }
+                }
                 for i in 0..scene.objects.len() {
-                    if scene.selected.contains(&i) != unselected {
+                    if mask[i] != unselected {
                         scene.objects[i].visible = false;
                     }
                 }
@@ -2674,21 +3635,35 @@ impl Session {
                 return Ok(false);
             }
             let c = verts.iter().fold(Vec3::ZERO, |a, &v| a + m.positions[v as usize]) / verts.len() as f32;
-            for &v in &verts {
-                let p = &mut m.positions[v as usize];
-                *p = match name {
-                    "translate" => *p + tvec()?.mul_elem(mask),
-                    "rotate" => c + Quat::from_axis_angle(axis, angle).rotate(*p - c),
-                    "resize" => {
-                        let s = tvec()?;
-                        let s = Vec3::new(if mask.x > 0.0 { s.x } else { 1.0 }, if mask.y > 0.0 { s.y } else { 1.0 }, if mask.z > 0.0 { s.z } else { 1.0 });
-                        c + (*p - c).mul_elem(s)
+            match name {
+                "translate" => {
+                    let delta = tvec()?.mul_elem(mask);
+                    for &v in &verts {
+                        m.positions[v as usize] += delta;
                     }
-                    _ => {
-                        let s = Vec3::new(if mask.x > 0.0 { -1.0 } else { 1.0 }, if mask.y > 0.0 { -1.0 } else { 1.0 }, if mask.z > 0.0 { -1.0 } else { 1.0 });
-                        c + (*p - c).mul_elem(s)
+                }
+                "rotate" => {
+                    let q = Quat::from_axis_angle(axis, angle);
+                    for &v in &verts {
+                        let p = &mut m.positions[v as usize];
+                        *p = c + q.rotate(*p - c);
                     }
-                };
+                }
+                "resize" => {
+                    let s = tvec()?;
+                    let sv = Vec3::new(if mask.x > 0.0 { s.x } else { 1.0 }, if mask.y > 0.0 { s.y } else { 1.0 }, if mask.z > 0.0 { s.z } else { 1.0 });
+                    for &v in &verts {
+                        let p = &mut m.positions[v as usize];
+                        *p = c + (*p - c).mul_elem(sv);
+                    }
+                }
+                _ => {
+                    let sv = Vec3::new(if mask.x > 0.0 { -1.0 } else { 1.0 }, if mask.y > 0.0 { -1.0 } else { 1.0 }, if mask.z > 0.0 { -1.0 } else { 1.0 });
+                    for &v in &verts {
+                        let p = &mut m.positions[v as usize];
+                        *p = c + (*p - c).mul_elem(sv);
+                    }
+                }
             }
             if name == "mirror" {
                 let all: Vec<u32> = sel.faces(m);
@@ -2696,20 +3671,38 @@ impl Session {
             }
             return Ok(true);
         }
-        for i in Self::targets(scene) {
-            let n = scene.objects[i].name.clone();
-            let t = &mut scene.objects[i].transform;
-            match name {
-                "translate" => t.location += tvec()?.mul_elem(mask),
-                "rotate" => {
-                    t.rotation = (Quat::from_axis_angle(axis, angle) * t.rotation).normalize();
+        let target_objs = Self::targets(scene);
+        if target_objs.is_empty() {
+            return Ok(true);
+        }
+        match name {
+            "translate" => {
+                let delta = tvec()?.mul_elem(mask);
+                for i in target_objs {
+                    scene.objects[i].transform.location += delta;
+                }
+            }
+            "rotate" => {
+                let q = Quat::from_axis_angle(axis, angle);
+                for i in target_objs {
+                    let n = scene.objects[i].name.clone();
+                    let t = &mut scene.objects[i].transform;
+                    t.rotation = (q * t.rotation).normalize();
                     self.bpy.eulers.remove(&n);
                 }
-                "resize" => {
-                    let s = tvec()?;
-                    t.scale = t.scale.mul_elem(Vec3::new(if mask.x > 0.0 { s.x } else { 1.0 }, if mask.y > 0.0 { s.y } else { 1.0 }, if mask.z > 0.0 { s.z } else { 1.0 }));
+            }
+            "resize" => {
+                let s = tvec()?;
+                let sv = Vec3::new(if mask.x > 0.0 { s.x } else { 1.0 }, if mask.y > 0.0 { s.y } else { 1.0 }, if mask.z > 0.0 { s.z } else { 1.0 });
+                for i in target_objs {
+                    scene.objects[i].transform.scale = scene.objects[i].transform.scale.mul_elem(sv);
                 }
-                _ => t.scale = t.scale.mul_elem(Vec3::new(if mask.x > 0.0 { -1.0 } else { 1.0 }, if mask.y > 0.0 { -1.0 } else { 1.0 }, if mask.z > 0.0 { -1.0 } else { 1.0 })),
+            }
+            _ => {
+                let sv = Vec3::new(if mask.x > 0.0 { -1.0 } else { 1.0 }, if mask.y > 0.0 { -1.0 } else { 1.0 }, if mask.z > 0.0 { -1.0 } else { 1.0 });
+                for i in target_objs {
+                    scene.objects[i].transform.scale = scene.objects[i].transform.scale.mul_elem(sv);
+                }
             }
         }
         Ok(true)
@@ -2808,6 +3801,7 @@ impl Session {
             _ => &["location", "rotation_euler", "scale"],
         };
         let frame = scene.frame_current as f32;
+        let is_delete = name == "keyframe_delete";
         for i in Self::targets(scene) {
             let o = &scene.objects[i];
             let n = o.name.clone();
@@ -2820,21 +3814,15 @@ impl Session {
                     "scale" => t.scale.to_array(),
                     _ => e,
                 };
-                for (k, v) in vals.iter().enumerate() {
-                    let mut sub = Cmd {
-                        name: if name == "keyframe_delete" { "keyframe_delete".into() } else { "keyframe".into() },
-                        pos: vec![
-                            Token { key: None, text: n.clone(), quoted: true },
-                            Token { key: None, text: p.into(), quoted: true },
-                            Token { key: None, text: k.to_string(), quoted: false },
-                            Token { key: None, text: fmt_f(frame), quoted: false },
-                        ],
-                        opts: Vec::new(),
-                    };
-                    if name != "keyframe_delete" {
-                        sub.pos.push(Token { key: None, text: fmt_f(*v), quoted: false });
+                if is_delete {
+                    for k in 0..vals.len() {
+                        self.delete_keyframe_direct(&n, p, k as i64, frame);
                     }
-                    self.bpy_command(scene, &mut sub)?;
+                } else {
+                    let group = default_group(p);
+                    for (k, &v) in vals.iter().enumerate() {
+                        self.insert_keyframe_direct(&n, p, k as u32, frame, v, "BEZIER", &group);
+                    }
                 }
             }
         }
@@ -2882,6 +3870,7 @@ impl Session {
                 *scene = Scene::startup();
                 self.bpy = State { registry: std::mem::take(&mut self.bpy.registry), replaced: true, ..State::default() };
                 self.handles.clear();
+                self.clear_lookup_caches();
                 return Ok(true);
             }
             "wm.save_mainfile" | "wm.save_as_mainfile" => {
@@ -2912,6 +3901,7 @@ impl Session {
                 *scene = new;
                 self.bpy = State { registry: std::mem::take(&mut self.bpy.registry), replaced: true, ..State::default() };
                 self.handles.clear();
+                self.clear_lookup_caches();
                 return Ok(true);
             }
             _ => {}
@@ -2952,10 +3942,16 @@ impl Session {
             let f = fmt.expect("export formats are known");
             let mut out = scene.clone();
             if cmd.b("use_selection")?.unwrap_or(false) {
-                let keep: Vec<String> = scene.selected.iter().map(|&i| scene.objects[i].name.clone()).collect();
-                let drop: Vec<usize> = (0..out.objects.len()).filter(|&i| !keep.contains(&out.objects[i].name)).collect();
-                for &i in drop.iter().rev() {
-                    out.remove_object(i);
+                let mut keep = vec![false; out.objects.len()];
+                for &i in &scene.selected {
+                    if i < keep.len() {
+                        keep[i] = true;
+                    }
+                }
+                for i in (0..out.objects.len()).rev() {
+                    if !keep[i] {
+                        out.remove_object(i);
+                    }
                 }
             }
             let bytes = io::export(&out, f).map_err(|e| e.to_string())?;
@@ -2979,16 +3975,158 @@ fn default_group(path: &str) -> String {
     }
 }
 
+/// Spatial-hash O(V) selected-vertex welding that preserves the exact canonical
+/// lowest-index-wins merge semantics of the pairwise loop.
+fn weld_selected_verts(m: &mut Mesh, verts: &[u32], d: f32) -> usize {
+    let mut list: Vec<u32> = verts.to_vec();
+    list.sort_unstable();
+    list.dedup();
+    if list.len() < 2 || d < 0.0 {
+        return 0;
+    }
+    let mut remap: Vec<u32> = (0..m.positions.len() as u32).collect();
+    let d2 = d * d;
+    let mut n = 0usize;
+
+    // Pairwise path for tiny selections or zero/extreme thresholds where grid cell scaling would overflow i64.
+    let use_grid = list.len() >= 32 && d > 1e-12 && {
+        let limit = 1e14_f64 * (d as f64);
+        list.iter().all(|&v| {
+            let p = m.positions[v as usize];
+            (p.x.abs() as f64) < limit && (p.y.abs() as f64) < limit && (p.z.abs() as f64) < limit
+        })
+    };
+
+    if !use_grid {
+        for (k, &a) in list.iter().enumerate() {
+            if remap[a as usize] != a {
+                continue;
+            }
+            let pa = m.positions[a as usize];
+            for &b in &list[k + 1..] {
+                if remap[b as usize] == b && pa.distance(m.positions[b as usize]) <= d {
+                    remap[b as usize] = a;
+                    n += 1;
+                }
+            }
+        }
+    } else {
+        let inv_cell = 1.0_f64 / (d as f64);
+        let cell_of = |p: Vec3| -> (i64, i64, i64) {
+            (
+                (p.x as f64 * inv_cell).floor() as i64,
+                (p.y as f64 * inv_cell).floor() as i64,
+                (p.z as f64 * inv_cell).floor() as i64,
+            )
+        };
+        let d2_guard = d2 * 1.0001 + 1e-12;
+        let mut grid: FnvMap<(i64, i64, i64), Vec<u32>> = FnvMap::with_capacity_and_hasher(list.len(), FnvBuildHasher::default());
+        for &v in &list {
+            grid.entry(cell_of(m.positions[v as usize])).or_default().push(v);
+        }
+        for &a in &list {
+            if remap[a as usize] != a {
+                continue;
+            }
+            let pa = m.positions[a as usize];
+            let (cx, cy, cz) = cell_of(pa);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                            for &b in bucket {
+                                if b > a && remap[b as usize] == b {
+                                    let pb = m.positions[b as usize];
+                                    let dv = pa - pb;
+                                    if dv.dot(dv) <= d2_guard && pa.distance(pb) <= d {
+                                        remap[b as usize] = a;
+                                        n += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    m.remap_vertices(&remap);
+    m.remove_unused_vertices();
+    n
+}
+
+struct SrgbU8Lut {
+    /// For bucket `idx = (c.to_bits() - BASE_BITS) >> 14`, `lo[idx]` is the exact u8
+    /// at the bucket's lower bound; since each bucket spans <= 0.21 u8 steps,
+    /// `exact(c)` is always `lo[idx]` or `lo[idx] + 1`, resolved by `c >= thresh[lo[idx]]`.
+    lo: Vec<u8>,
+    thresh: [f32; 256],
+}
+
+const SRGB_LUT_BASE_BITS: u32 = 0x3b00_0000; // 2^-9 (~0.001953125), safely below 0.0031308
+const SRGB_LUT_END_BITS: u32 = 0x3f80_0000;  // 1.0
+const SRGB_LUT_SHIFT: u32 = 14;
+const SRGB_LUT_LEN: usize = ((SRGB_LUT_END_BITS - SRGB_LUT_BASE_BITS) >> SRGB_LUT_SHIFT) as usize;
+
+#[inline]
+fn srgb_u8_exact(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0 + 0.5) as u8
+}
+
+fn srgb_u8_lut() -> &'static SrgbU8Lut {
+    static LUT: OnceLock<SrgbU8Lut> = OnceLock::new();
+    LUT.get_or_init(|| {
+        // Binary search exact IEEE-754 f32 transition thresholds for every k -> k + 1.
+        let mut thresh = [f32::INFINITY; 256];
+        for k in 0u8..255u8 {
+            let mut lo = 0u32;
+            let mut hi = SRGB_LUT_END_BITS;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if srgb_u8_exact(f32::from_bits(mid)) <= k {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            thresh[k as usize] = f32::from_bits(lo);
+        }
+        let mut lo = Vec::with_capacity(SRGB_LUT_LEN);
+        for i in 0..SRGB_LUT_LEN {
+            let bits = SRGB_LUT_BASE_BITS + ((i as u32) << SRGB_LUT_SHIFT);
+            lo.push(srgb_u8_exact(f32::from_bits(bits)));
+        }
+        SrgbU8Lut { lo, thresh }
+    })
+}
+
+#[inline]
+fn srgb_u8_fast(c: f32, lut: &SrgbU8Lut) -> u8 {
+    if !(c > 0.0) {
+        return 0;
+    }
+    if c <= 0.003_130_8 {
+        return (c * 12.92 * 255.0 + 0.5) as u8;
+    }
+    if c >= 1.0 {
+        return 255;
+    }
+    let idx = ((c.to_bits() - SRGB_LUT_BASE_BITS) >> SRGB_LUT_SHIFT) as usize;
+    let k = lut.lo[idx];
+    k + (c >= lut.thresh[k as usize]) as u8
+}
+
 /// Write `img` as an 8-bit sRGB PNG.
 pub fn write_png(img: &crate::scene::Image, path: &str) -> Res<()> {
-    let enc = |c: f32| {
-        let c = c.clamp(0.0, 1.0);
-        let s = if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
-        (s * 255.0 + 0.5) as u8
-    };
+    let lut = srgb_u8_lut();
     let mut data = Vec::with_capacity(img.pixels.len() * 4);
     for p in &img.pixels {
-        data.extend([enc(p[0]), enc(p[1]), enc(p[2]), (p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8]);
+        data.push(srgb_u8_fast(p[0], lut));
+        data.push(srgb_u8_fast(p[1], lut));
+        data.push(srgb_u8_fast(p[2], lut));
+        data.push((p[3].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
     }
     let file = std::fs::File::create(path).map_err(|e| format!("cannot write {path}: {e}"))?;
     let mut e = png::Encoder::new(std::io::BufWriter::new(file), img.width, img.height);
