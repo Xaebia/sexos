@@ -32,10 +32,8 @@
 extern crate alloc;
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
-use core::f32::consts::{FRAC_PI_2, LN_2, PI};
+use core::f32::consts::{FRAC_PI_2, PI};
 use core::fmt;
 
 // ============================================================================
@@ -58,23 +56,49 @@ fn floor_f32(x: f32) -> f32 {
     }
 }
 
-/// Pure `no_std` IEEE-754 square root using bit-level initial guess and
-/// 4 Newton-Raphson iterations.
+/// Pure `no_std` IEEE-754 reciprocal square root (`1 / sqrt(x)`) using Lomont's
+/// bit-level initial guess and 3 Newton-Raphson iterations (zero divisions for
+/// normal positive floats, <= 1 ULP accuracy).
 #[inline]
-pub fn sqrt_f32(x: f32) -> f32 {
-    if x <= 0.0 {
-        return if x == 0.0 { x } else { f32::NAN };
+fn inv_sqrt_f32(x: f32) -> f32 {
+    if x > 1e-30 && x < 1e30 {
+        let xhalf = 0.5 * x;
+        let mut y = f32::from_bits(0x5f37_5a86_u32.wrapping_sub(x.to_bits() >> 1));
+        y *= 1.5 - xhalf * y * y;
+        y *= 1.5 - xhalf * y * y;
+        y *= 1.5 - xhalf * y * y;
+        return y;
     }
-    if !x.is_finite() {
-        return x;
+    if x <= 0.0 || !x.is_finite() {
+        return if x == 0.0 { f32::INFINITY } else { f32::NAN };
     }
-    // Initial approximation via half-exponent bit trick.
+    1.0 / sqrt_f32_newton(x)
+}
+
+#[inline]
+fn sqrt_f32_newton(x: f32) -> f32 {
     let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
     y = 0.5 * (y + x / y);
     y = 0.5 * (y + x / y);
     y = 0.5 * (y + x / y);
     y = 0.5 * (y + x / y);
     y
+}
+
+/// Pure `no_std` IEEE-754 square root (division-free fast path for normal floats,
+/// bit-level Newton-Raphson fallback for extreme exponents).
+#[inline]
+pub fn sqrt_f32(x: f32) -> f32 {
+    if x > 1e-30 && x < 1e30 {
+        return x * inv_sqrt_f32(x);
+    }
+    if x <= 0.0 {
+        return if x == 0.0 { x } else { f32::NAN };
+    }
+    if !x.is_finite() {
+        return x;
+    }
+    sqrt_f32_newton(x)
 }
 
 /// Pure `no_std` sine and cosine via Cody-Waite range reduction to `[-PI/2, PI/2]`
@@ -113,61 +137,6 @@ pub fn tan_f32(x: f32) -> f32 {
     s / c
 }
 
-/// Pure `no_std` natural logarithm for positive finite `x`.
-fn ln_f32(x: f32) -> f32 {
-    if x <= 0.0 {
-        return f32::NEG_INFINITY;
-    }
-    if !x.is_finite() {
-        return x;
-    }
-    let bits = x.to_bits();
-    let exp_unbiased = ((bits >> 23) & 0xff) as i32 - 127;
-    // Mantissa m in [1.0, 2.0)
-    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
-    // ln(m) = 2 * (t + t^3/3 + t^5/5 + t^7/7 + t^9/9), where t = (m - 1)/(m + 1)
-    let t = (m - 1.0) / (m + 1.0);
-    let t2 = t * t;
-    let poly = 2.0
-        * t
-        * (1.0
-            + t2 * (1.0 / 3.0
-                + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0 + t2 * (1.0 / 11.0))))));
-    (exp_unbiased as f32) * LN_2 + poly
-}
-
-/// Pure `no_std` exponential `e^x`.
-fn exp_f32(x: f32) -> f32 {
-    if x < -87.0 {
-        return 0.0;
-    }
-    if x > 88.0 {
-        return f32::INFINITY;
-    }
-    let k = floor_f32(x / LN_2 + 0.5);
-    let r = x - k * LN_2; // |r| <= LN_2 / 2
-    let poly = 1.0
-        + r * (1.0
-            + r * (0.5
-                + r * (1.0 / 6.0
-                    + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0))))));
-    let ki = k as i32;
-    let scale_bits = ((ki + 127).clamp(1, 254) as u32) << 23;
-    poly * f32::from_bits(scale_bits)
-}
-
-/// Pure `no_std` power `base^exp` for positive `base`.
-#[inline]
-fn pow_f32(base: f32, exp: f32) -> f32 {
-    if base <= 0.0 {
-        return 0.0;
-    }
-    if exp == 0.0 {
-        return 1.0;
-    }
-    exp_f32(exp * ln_f32(base))
-}
-
 #[inline]
 fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
     if x < lo {
@@ -180,8 +149,10 @@ fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
 }
 
 #[inline]
-fn cmp_f32(a: f32, b: f32) -> Ordering {
-    a.total_cmp(&b)
+fn f32_total_order_key(x: f32) -> u32 {
+    let mut bits = x.to_bits() as i32;
+    bits ^= (((bits >> 31) as u32) >> 1) as i32;
+    (bits as u32) ^ 0x8000_0000
 }
 
 // ============================================================================
@@ -225,8 +196,15 @@ impl Vec3 {
 
     #[inline]
     pub fn normalize(self) -> Self {
-        let len = self.length();
-        if len > 1e-12 { self.scale(1.0 / len) } else { Self::ZERO }
+        let len_sq = self.length_sq();
+        if fabs(len_sq - 1.0) <= 1.2e-7 {
+            return self;
+        }
+        if len_sq > 1e-24 && len_sq.is_finite() {
+            self.scale(inv_sqrt_f32(len_sq))
+        } else {
+            Self::ZERO
+        }
     }
 
     #[inline]
@@ -281,9 +259,12 @@ impl Quat {
 
     #[inline]
     pub fn normalize(self) -> Self {
-        let len = sqrt_f32(self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w);
-        if len > 1e-12 {
-            let inv = 1.0 / len;
+        let len_sq = self.x * self.x + self.y * self.y + self.z * self.z + self.w * self.w;
+        if fabs(len_sq - 1.0) <= 1.2e-7 {
+            return self;
+        }
+        if len_sq > 1e-24 && len_sq.is_finite() {
+            let inv = inv_sqrt_f32(len_sq);
             Self::new(self.x * inv, self.y * inv, self.z * inv, self.w * inv)
         } else {
             Self::IDENTITY
@@ -383,20 +364,66 @@ impl Mat4 {
         }
     }
 
+    /// Returns `true` when bottom row is `[0, 0, 0, 1]` (affine transform).
+    #[inline]
+    fn is_affine(&self) -> bool {
+        self.m[3] == 0.0 && self.m[7] == 0.0 && self.m[11] == 0.0 && self.m[15] == 1.0
+    }
+
+    /// Affine 3x4 matrix multiplication `self * rhs` assuming both have bottom row `[0, 0, 0, 1]`.
+    #[inline]
+    fn mul_affine(&self, rhs: &Self) -> Self {
+        let a = &self.m;
+        let b = &rhs.m;
+        Self {
+            m: [
+                a[0] * b[0] + a[4] * b[1] + a[8] * b[2],
+                a[1] * b[0] + a[5] * b[1] + a[9] * b[2],
+                a[2] * b[0] + a[6] * b[1] + a[10] * b[2],
+                0.0,
+                a[0] * b[4] + a[4] * b[5] + a[8] * b[6],
+                a[1] * b[4] + a[5] * b[5] + a[9] * b[6],
+                a[2] * b[4] + a[6] * b[5] + a[10] * b[6],
+                0.0,
+                a[0] * b[8] + a[4] * b[9] + a[8] * b[10],
+                a[1] * b[8] + a[5] * b[9] + a[9] * b[10],
+                a[2] * b[8] + a[6] * b[9] + a[10] * b[10],
+                0.0,
+                a[0] * b[12] + a[4] * b[13] + a[8] * b[14] + a[12],
+                a[1] * b[12] + a[5] * b[13] + a[9] * b[14] + a[13],
+                a[2] * b[12] + a[6] * b[13] + a[10] * b[14] + a[14],
+                1.0,
+            ],
+        }
+    }
+
+    /// Affine point transform (`w = 1.0`, bottom row `[0, 0, 0, 1]`).
+    #[inline]
+    fn transform_point3_affine(&self, p: Vec3) -> Vec3 {
+        Vec3::new(
+            self.m[0] * p.x + self.m[4] * p.y + self.m[8] * p.z + self.m[12],
+            self.m[1] * p.x + self.m[5] * p.y + self.m[9] * p.z + self.m[13],
+            self.m[2] * p.x + self.m[6] * p.y + self.m[10] * p.z + self.m[14],
+        )
+    }
+
     /// Matrix multiplication `self * rhs`.
+    #[inline]
     pub fn mul_mat4(&self, rhs: &Self) -> Self {
+        let a = &self.m;
+        let b = &rhs.m;
         let mut out = [0.0_f32; 16];
-        for c in 0..4 {
-            let b0 = rhs.m[c * 4];
-            let b1 = rhs.m[c * 4 + 1];
-            let b2 = rhs.m[c * 4 + 2];
-            let b3 = rhs.m[c * 4 + 3];
-            for r in 0..4 {
-                out[c * 4 + r] = self.m[r] * b0
-                    + self.m[4 + r] * b1
-                    + self.m[8 + r] * b2
-                    + self.m[12 + r] * b3;
-            }
+        let mut c = 0usize;
+        while c < 16 {
+            let b0 = b[c];
+            let b1 = b[c + 1];
+            let b2 = b[c + 2];
+            let b3 = b[c + 3];
+            out[c] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+            out[c + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+            out[c + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+            out[c + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+            c += 4;
         }
         Self { m: out }
     }
@@ -664,16 +691,71 @@ pub struct SceneNode {
     pub local_bounds: Option<Aabb>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OpaqueSortKey {
+    render_order: i32,
+    dist_key: u32,
+    material_handle: u32,
+    node_idx: u32,
+    distance_sq: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TransparentSortKey {
+    render_order: i32,
+    rev_dist_key: u32,
+    node_idx: u32,
+    distance_sq: f32,
+}
+
 /// Hierarchical 3D scene graph with dirty-flag world-matrix propagation,
 /// cycle refusal, and camera-driven frustum-culled draw queue construction.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SceneGraph {
     nodes: Vec<SceneNode>,
+    /// Cached parent-before-child topological order of node indices (used when `!topo_is_identity`).
+    topo_order: Vec<u32>,
+    /// True while `0..nodes.len()` is already a valid topological order (no reparenting yet).
+    topo_is_identity: bool,
+    /// True when reparenting invalidated `topo_order`.
+    topo_dirty: bool,
+    /// Subtree roots dirtied since the last `update_world_matrices()`.
+    dirty_roots: Vec<u32>,
+    /// True when a full flat topological sweep is cheaper than sparse traversal.
+    full_dirty: bool,
+    /// Indices of nodes that have both `mesh_handle` and `material_handle`.
+    renderables: Vec<u32>,
+    /// Count of nodes currently marked `visible == false`.
+    hidden_count: usize,
+    /// Reusable scratch buffers to eliminate per-frame heap allocations.
+    scratch_stack: Vec<u32>,
+    scratch_vis: Vec<u8>,
+    scratch_opaque_keys: Vec<OpaqueSortKey>,
+    scratch_trans_keys: Vec<TransparentSortKey>,
+}
+
+impl Default for SceneGraph {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            topo_order: Vec::new(),
+            topo_is_identity: true,
+            topo_dirty: false,
+            dirty_roots: Vec::new(),
+            full_dirty: false,
+            renderables: Vec::new(),
+            hidden_count: 0,
+            scratch_stack: Vec::new(),
+            scratch_vis: Vec::new(),
+            scratch_opaque_keys: Vec::new(),
+            scratch_trans_keys: Vec::new(),
+        }
+    }
 }
 
 impl SceneGraph {
     pub fn new() -> Self {
-        Self { nodes: Vec::new() }
+        Self::default()
     }
 
     #[inline]
@@ -693,7 +775,8 @@ impl SceneGraph {
 
     /// Add a new root node to the scene graph.
     pub fn add_node(&mut self, name: impl Into<String>, local: Transform3D) -> NodeId {
-        let id = NodeId(self.nodes.len() as u32);
+        let idx = self.nodes.len() as u32;
+        let id = NodeId(idx);
         let local_matrix = local.to_mat4();
         self.nodes.push(SceneNode {
             id,
@@ -712,6 +795,16 @@ impl SceneGraph {
             render_order: 0,
             local_bounds: None,
         });
+        if !self.topo_is_identity && !self.topo_dirty {
+            self.topo_order.push(idx);
+        }
+        if !self.full_dirty {
+            self.dirty_roots.push(idx);
+            if self.dirty_roots.len() * 4 >= self.nodes.len().max(64) {
+                self.full_dirty = true;
+                self.dirty_roots.clear();
+            }
+        }
         id
     }
 
@@ -779,7 +872,9 @@ impl SceneGraph {
         if let Some(np) = new_parent {
             self.nodes[np.0 as usize].children.push(child);
         }
-        self.mark_world_dirty_subtree(child);
+        self.topo_is_identity = false;
+        self.topo_dirty = true;
+        self.mark_world_dirty_subtree_impl(child, true);
         Ok(())
     }
 
@@ -795,7 +890,7 @@ impl SceneGraph {
             .ok_or(SceneError::NodeNotFound(id))?;
         node.local = local;
         node.local_dirty = true;
-        self.mark_world_dirty_subtree(id);
+        self.mark_world_dirty_subtree_impl(id, false);
         Ok(())
     }
 
@@ -822,6 +917,11 @@ impl SceneGraph {
             .nodes
             .get_mut(id.0 as usize)
             .ok_or(SceneError::NodeNotFound(id))?;
+        if node.visible && !visible {
+            self.hidden_count += 1;
+        } else if !node.visible && visible {
+            self.hidden_count = self.hidden_count.saturating_sub(1);
+        }
         node.visible = visible;
         Ok(())
     }
@@ -840,69 +940,195 @@ impl SceneGraph {
             .nodes
             .get_mut(id.0 as usize)
             .ok_or(SceneError::NodeNotFound(id))?;
+        let was_renderable = node.mesh_handle.is_some() && node.material_handle.is_some();
         node.mesh_handle = Some(mesh_handle);
         node.material_handle = Some(material_handle);
         node.is_transparent = is_transparent;
         node.render_order = render_order;
         node.local_bounds = local_bounds;
+        if !was_renderable {
+            self.renderables.push(id.0);
+        }
         Ok(())
     }
 
-    fn mark_world_dirty_subtree(&mut self, root: NodeId) {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let idx = id.0 as usize;
-            if self.nodes[idx].world_dirty && id != root {
+    fn mark_world_dirty_subtree_impl(&mut self, root: NodeId, force_record_root: bool) {
+        let root_idx = root.0 as usize;
+        if self.nodes[root_idx].world_dirty {
+            // Subtree is already world_dirty; only record root if detached/reparented.
+            if force_record_root && !self.full_dirty {
+                self.dirty_roots.push(root.0);
+                if self.dirty_roots.len() * 4 >= self.nodes.len().max(64) {
+                    self.full_dirty = true;
+                    self.dirty_roots.clear();
+                }
+            }
+            return;
+        }
+
+        if !self.full_dirty {
+            self.dirty_roots.push(root.0);
+            if self.dirty_roots.len() * 4 >= self.nodes.len().max(64) {
+                self.full_dirty = true;
+                self.dirty_roots.clear();
+            }
+        }
+
+        self.nodes[root_idx].world_dirty = true;
+        if self.nodes[root_idx].children.is_empty() {
+            return;
+        }
+
+        self.scratch_stack.clear();
+        for &child in &self.nodes[root_idx].children {
+            self.scratch_stack.push(child.0);
+        }
+        while let Some(id_u32) = self.scratch_stack.pop() {
+            let idx = id_u32 as usize;
+            if self.nodes[idx].world_dirty {
                 continue;
             }
             self.nodes[idx].world_dirty = true;
             for &child in &self.nodes[idx].children {
-                stack.push(child);
+                self.scratch_stack.push(child.0);
             }
         }
     }
 
-    /// Propagate dirty local/world transforms from all roots down the hierarchy.
-    ///
-    /// Uses an explicit iterative stack (no recursion overflow on deep trees)
-    /// and returns the count of nodes whose world matrix was recomputed.
-    pub fn update_world_matrices(&mut self) -> usize {
-        let mut updated = 0usize;
-        let mut stack: Vec<(NodeId, bool)> = Vec::new();
+    fn ensure_topo_order(&mut self) {
+        if self.topo_is_identity || !self.topo_dirty {
+            return;
+        }
+        self.topo_order.clear();
+        self.topo_order.reserve(self.nodes.len());
+        self.scratch_stack.clear();
 
-        for i in 0..self.nodes.len() {
+        for i in (0..self.nodes.len()).rev() {
             if self.nodes[i].parent.is_none() {
-                stack.push((NodeId(i as u32), false));
+                self.scratch_stack.push(i as u32);
             }
         }
-
-        while let Some((id, parent_was_updated)) = stack.pop() {
-            let idx = id.0 as usize;
-            let local_dirty = self.nodes[idx].local_dirty;
-            if local_dirty {
-                self.nodes[idx].local_matrix = self.nodes[idx].local.to_mat4();
-                self.nodes[idx].local_dirty = false;
+        while let Some(id_u32) = self.scratch_stack.pop() {
+            let idx = id_u32 as usize;
+            self.topo_order.push(id_u32);
+            let children_len = self.nodes[idx].children.len();
+            for c_idx in (0..children_len).rev() {
+                self.scratch_stack.push(self.nodes[idx].children[c_idx].0);
             }
-            let needs_world = self.nodes[idx].world_dirty || local_dirty || parent_was_updated;
-            if needs_world {
+        }
+        self.topo_dirty = false;
+    }
+
+    /// Propagate dirty local/world transforms from all roots down the hierarchy.
+    ///
+    /// Uses an O(1) clean fast-path, sparse dirty-subtree propagation for small
+    /// edits, and a flat cache-friendly topological sweep for bulk updates
+    /// (zero recursion overflow, zero steady-state allocations). Returns the
+    /// count of nodes whose world matrix was recomputed.
+    pub fn update_world_matrices(&mut self) -> usize {
+        if !self.full_dirty && self.dirty_roots.is_empty() {
+            return 0;
+        }
+
+        let mut updated = 0usize;
+        let n = self.nodes.len();
+
+        if self.full_dirty || self.dirty_roots.len() * 4 >= n.max(64) {
+            if self.topo_is_identity {
+                for idx in 0..n {
+                    let local_dirty = self.nodes[idx].local_dirty;
+                    if local_dirty {
+                        self.nodes[idx].local_matrix = self.nodes[idx].local.to_mat4();
+                        self.nodes[idx].local_dirty = false;
+                    }
+                    if self.nodes[idx].world_dirty || local_dirty {
+                        let local_m = self.nodes[idx].local_matrix;
+                        let world_m = match self.nodes[idx].parent {
+                            Some(pid) => {
+                                self.nodes[pid.0 as usize].world_matrix.mul_affine(&local_m)
+                            }
+                            None => local_m,
+                        };
+                        self.nodes[idx].world_matrix = world_m;
+                        self.nodes[idx].world_dirty = false;
+                        updated += 1;
+                    }
+                }
+            } else {
+                self.ensure_topo_order();
+                let topo_len = self.topo_order.len();
+                for t in 0..topo_len {
+                    let idx = self.topo_order[t] as usize;
+                    let local_dirty = self.nodes[idx].local_dirty;
+                    if local_dirty {
+                        self.nodes[idx].local_matrix = self.nodes[idx].local.to_mat4();
+                        self.nodes[idx].local_dirty = false;
+                    }
+                    if self.nodes[idx].world_dirty || local_dirty {
+                        let local_m = self.nodes[idx].local_matrix;
+                        let world_m = match self.nodes[idx].parent {
+                            Some(pid) => {
+                                self.nodes[pid.0 as usize].world_matrix.mul_affine(&local_m)
+                            }
+                            None => local_m,
+                        };
+                        self.nodes[idx].world_matrix = world_m;
+                        self.nodes[idx].world_dirty = false;
+                        updated += 1;
+                    }
+                }
+            }
+            self.dirty_roots.clear();
+            self.full_dirty = false;
+            return updated;
+        }
+
+        // Sparse dirty-subtree pass: take `dirty_roots` without reallocating.
+        let mut dirty_roots = core::mem::take(&mut self.dirty_roots);
+        self.scratch_stack.clear();
+
+        for &r in &dirty_roots {
+            let mut top = r as usize;
+            if top >= n || (!self.nodes[top].world_dirty && !self.nodes[top].local_dirty) {
+                continue;
+            }
+            // Climb to the highest dirty ancestor so parent is guaranteed clean.
+            let mut steps = 0usize;
+            while let Some(pid) = self.nodes[top].parent {
+                let p = pid.0 as usize;
+                if p < n && self.nodes[p].world_dirty && steps < n {
+                    top = p;
+                    steps += 1;
+                } else {
+                    break;
+                }
+            }
+
+            self.scratch_stack.push(top as u32);
+            while let Some(id_u32) = self.scratch_stack.pop() {
+                let idx = id_u32 as usize;
+                if self.nodes[idx].local_dirty {
+                    self.nodes[idx].local_matrix = self.nodes[idx].local.to_mat4();
+                    self.nodes[idx].local_dirty = false;
+                }
                 let local_m = self.nodes[idx].local_matrix;
                 let world_m = match self.nodes[idx].parent {
-                    Some(pid) => self.nodes[pid.0 as usize].world_matrix.mul_mat4(&local_m),
+                    Some(pid) => self.nodes[pid.0 as usize].world_matrix.mul_affine(&local_m),
                     None => local_m,
                 };
                 self.nodes[idx].world_matrix = world_m;
                 self.nodes[idx].world_dirty = false;
                 updated += 1;
-            }
 
-            // Push children in reverse so traversal order matches child insertion order.
-            let children_len = self.nodes[idx].children.len();
-            for c_idx in (0..children_len).rev() {
-                let child = self.nodes[idx].children[c_idx];
-                stack.push((child, needs_world));
+                let children_len = self.nodes[idx].children.len();
+                for c_idx in (0..children_len).rev() {
+                    self.scratch_stack.push(self.nodes[idx].children[c_idx].0);
+                }
             }
         }
 
+        dirty_roots.clear();
+        self.dirty_roots = dirty_roots;
         updated
     }
 
@@ -915,93 +1141,153 @@ impl SceneGraph {
     /// opaque and back-to-front transparent draw lists.
     pub fn build_draw_queue(&mut self, camera: &Camera) -> DrawQueue {
         self.update_world_matrices();
-        let frustum = camera.frustum();
-        let mut opaque = Vec::new();
-        let mut transparent = Vec::new();
+        if self.renderables.is_empty() {
+            return DrawQueue {
+                opaque: Vec::new(),
+                transparent: Vec::new(),
+                culled_count: 0,
+            };
+        }
+
+        let frustum = FastFrustum::from_frustum(&camera.frustum());
+        let check_vis = self.hidden_count > 0;
+        if check_vis {
+            self.scratch_vis.resize(self.nodes.len(), 0);
+            if self.topo_is_identity {
+                for idx in 0..self.nodes.len() {
+                    let node = &self.nodes[idx];
+                    let vis = node.visible
+                        && match node.parent {
+                            Some(pid) => self.scratch_vis[pid.0 as usize] != 0,
+                            None => true,
+                        };
+                    self.scratch_vis[idx] = vis as u8;
+                }
+            } else {
+                self.ensure_topo_order();
+                for t in 0..self.topo_order.len() {
+                    let idx = self.topo_order[t] as usize;
+                    let node = &self.nodes[idx];
+                    let vis = node.visible
+                        && match node.parent {
+                            Some(pid) => self.scratch_vis[pid.0 as usize] != 0,
+                            None => true,
+                        };
+                    self.scratch_vis[idx] = vis as u8;
+                }
+            }
+        }
+
+        self.scratch_opaque_keys.clear();
+        self.scratch_trans_keys.clear();
         let mut culled_count = 0usize;
+        let cam_pos = camera.position;
 
-        // Propagate effective visibility top-down from roots.
-        let mut effective_visible = vec![false; self.nodes.len()];
-        let mut stack: Vec<(NodeId, bool)> = Vec::new();
-        for i in 0..self.nodes.len() {
-            if self.nodes[i].parent.is_none() {
-                stack.push((NodeId(i as u32), true));
+        for &node_idx_u32 in &self.renderables {
+            let idx = node_idx_u32 as usize;
+            if check_vis && self.scratch_vis[idx] == 0 {
+                culled_count += 1;
+                continue;
             }
-        }
-        while let Some((id, parent_vis)) = stack.pop() {
-            let idx = id.0 as usize;
-            let vis = parent_vis && self.nodes[idx].visible;
-            effective_visible[idx] = vis;
-            for &child in &self.nodes[idx].children {
-                stack.push((child, vis));
-            }
-        }
-
-        for (idx, node) in self.nodes.iter().enumerate() {
-            let (Some(mesh_handle), Some(material_handle)) =
+            let node = &self.nodes[idx];
+            let (Some(_mesh_handle), Some(material_handle)) =
                 (node.mesh_handle, node.material_handle)
             else {
                 continue;
             };
-            if !effective_visible[idx] {
-                culled_count += 1;
-                continue;
-            }
 
-            let in_frustum = match node.local_bounds {
+            let world_center = match node.local_bounds {
                 Some(aabb) => {
-                    let world_aabb = aabb.transform_affine(&node.world_matrix);
-                    frustum.intersects_aabb(&world_aabb)
+                    if aabb.min.x <= aabb.max.x
+                        && aabb.min.y <= aabb.max.y
+                        && aabb.min.z <= aabb.max.z
+                    {
+                        let (wc, we) = aabb.transform_center_extents_affine(&node.world_matrix);
+                        if !frustum.intersects_center_extents(wc, we) {
+                            culled_count += 1;
+                            continue;
+                        }
+                        wc
+                    } else {
+                        let world_aabb = aabb.transform_affine(&node.world_matrix);
+                        if !frustum.intersects_aabb_fallback(&world_aabb) {
+                            culled_count += 1;
+                            continue;
+                        }
+                        world_aabb.center()
+                    }
                 }
                 None => {
                     let pos = node.world_matrix.translation();
-                    frustum.contains_point(pos)
+                    if !frustum.contains_point(pos) {
+                        culled_count += 1;
+                        continue;
+                    }
+                    pos
                 }
             };
 
-            if !in_frustum {
-                culled_count += 1;
-                continue;
-            }
+            let distance_sq = world_center.distance_sq(cam_pos);
+            let dist_key = f32_total_order_key(distance_sq);
 
-            let world_center = match node.local_bounds {
-                Some(aabb) => aabb.transform_affine(&node.world_matrix).center(),
-                None => node.world_matrix.translation(),
-            };
-            let distance_sq = world_center.distance_sq(camera.position);
-
-            let item = DrawItem {
-                node_id: node.id,
-                mesh_handle,
-                material_handle,
-                render_order: node.render_order,
-                distance_sq,
-                world_matrix: node.world_matrix,
-                is_transparent: node.is_transparent,
-            };
             if node.is_transparent {
-                transparent.push(item);
+                self.scratch_trans_keys.push(TransparentSortKey {
+                    render_order: node.render_order,
+                    rev_dist_key: !dist_key,
+                    node_idx: node_idx_u32,
+                    distance_sq,
+                });
             } else {
-                opaque.push(item);
+                self.scratch_opaque_keys.push(OpaqueSortKey {
+                    render_order: node.render_order,
+                    dist_key,
+                    material_handle,
+                    node_idx: node_idx_u32,
+                    distance_sq,
+                });
             }
         }
 
-        // Opaque: front-to-back (ascending render_order, ascending distance_sq, then material).
-        opaque.sort_by(|a, b| {
-            a.render_order
-                .cmp(&b.render_order)
-                .then_with(|| cmp_f32(a.distance_sq, b.distance_sq))
-                .then_with(|| a.material_handle.cmp(&b.material_handle))
-                .then_with(|| a.node_id.cmp(&b.node_id))
-        });
+        // Opaque: front-to-back (ascending render_order, ascending distance_sq, material, node_id).
+        if self.scratch_opaque_keys.len() > 1 {
+            self.scratch_opaque_keys.sort_unstable_by_key(|k| {
+                (k.render_order, k.dist_key, k.material_handle, k.node_idx)
+            });
+        }
 
-        // Transparent: back-to-front (ascending render_order, descending distance_sq).
-        transparent.sort_by(|a, b| {
-            a.render_order
-                .cmp(&b.render_order)
-                .then_with(|| cmp_f32(b.distance_sq, a.distance_sq))
-                .then_with(|| a.node_id.cmp(&b.node_id))
-        });
+        // Transparent: back-to-front (ascending render_order, descending distance_sq, node_id).
+        if self.scratch_trans_keys.len() > 1 {
+            self.scratch_trans_keys
+                .sort_unstable_by_key(|k| (k.render_order, k.rev_dist_key, k.node_idx));
+        }
+
+        let mut opaque = Vec::with_capacity(self.scratch_opaque_keys.len());
+        for k in &self.scratch_opaque_keys {
+            let node = &self.nodes[k.node_idx as usize];
+            opaque.push(DrawItem {
+                node_id: node.id,
+                mesh_handle: node.mesh_handle.unwrap_or(0),
+                material_handle: k.material_handle,
+                render_order: k.render_order,
+                distance_sq: k.distance_sq,
+                world_matrix: node.world_matrix,
+                is_transparent: false,
+            });
+        }
+
+        let mut transparent = Vec::with_capacity(self.scratch_trans_keys.len());
+        for k in &self.scratch_trans_keys {
+            let node = &self.nodes[k.node_idx as usize];
+            transparent.push(DrawItem {
+                node_id: node.id,
+                mesh_handle: node.mesh_handle.unwrap_or(0),
+                material_handle: node.material_handle.unwrap_or(0),
+                render_order: k.render_order,
+                distance_sq: k.distance_sq,
+                world_matrix: node.world_matrix,
+                is_transparent: true,
+            });
+        }
 
         DrawQueue {
             opaque,
@@ -1058,11 +1344,28 @@ impl Aabb {
         BoundingSphere::new(c, r)
     }
 
+    /// Transform center and half-extents directly by an affine matrix (Arvo's tight method).
+    #[inline]
+    fn transform_center_extents_affine(&self, m: &Mat4) -> (Vec3, Vec3) {
+        let c = self.center();
+        let e = self.half_extents();
+        let new_center = m.transform_point3_affine(c);
+        let rx = fabs(m.m[0]) * e.x + fabs(m.m[4]) * e.y + fabs(m.m[8]) * e.z;
+        let ry = fabs(m.m[1]) * e.x + fabs(m.m[5]) * e.y + fabs(m.m[9]) * e.z;
+        let rz = fabs(m.m[2]) * e.x + fabs(m.m[6]) * e.y + fabs(m.m[10]) * e.z;
+        (new_center, Vec3::new(rx, ry, rz))
+    }
+
     /// Transform this AABB by an affine 4x4 matrix using Arvo's tight method.
+    #[inline]
     pub fn transform_affine(&self, m: &Mat4) -> Self {
         let c = self.center();
         let e = self.half_extents();
-        let new_center = m.transform_point3(c);
+        let new_center = if m.is_affine() {
+            m.transform_point3_affine(c)
+        } else {
+            m.transform_point3(c)
+        };
 
         let rx = fabs(m.m[0]) * e.x + fabs(m.m[4]) * e.y + fabs(m.m[8]) * e.z;
         let ry = fabs(m.m[1]) * e.x + fabs(m.m[5]) * e.y + fabs(m.m[9]) * e.z;
@@ -1090,20 +1393,26 @@ impl BoundingSphere {
     }
 
     /// Transform this sphere by `m`, scaling the radius by the maximum column scale.
+    #[inline]
     pub fn transform(&self, m: &Mat4) -> Self {
-        let sx = Vec3::new(m.m[0], m.m[1], m.m[2]).length();
-        let sy = Vec3::new(m.m[4], m.m[5], m.m[6]).length();
-        let sz = Vec3::new(m.m[8], m.m[9], m.m[10]).length();
-        let max_s = if sx >= sy && sx >= sz {
-            sx
-        } else if sy >= sz {
-            sy
+        let sx_sq = m.m[0] * m.m[0] + m.m[1] * m.m[1] + m.m[2] * m.m[2];
+        let sy_sq = m.m[4] * m.m[4] + m.m[5] * m.m[5] + m.m[6] * m.m[6];
+        let sz_sq = m.m[8] * m.m[8] + m.m[9] * m.m[9] + m.m[10] * m.m[10];
+        let max_sq = if sx_sq >= sy_sq && sx_sq >= sz_sq {
+            sx_sq
+        } else if sy_sq >= sz_sq {
+            sy_sq
         } else {
-            sz
+            sz_sq
+        };
+        let center = if m.is_affine() {
+            m.transform_point3_affine(self.center)
+        } else {
+            m.transform_point3(self.center)
         };
         Self {
-            center: m.transform_point3(self.center),
-            radius: self.radius * max_s,
+            center,
+            radius: self.radius * sqrt_f32(max_sq),
         }
     }
 }
@@ -1117,10 +1426,11 @@ pub struct Plane {
 
 impl Plane {
     /// Normalize a Gribb-Hartmann homogeneous plane `(a, b, c, d)`.
+    #[inline]
     pub fn from_vec4_normalized(v: Vec4) -> Self {
-        let len = sqrt_f32(v.x * v.x + v.y * v.y + v.z * v.z);
-        if len > 1e-12 {
-            let inv = 1.0 / len;
+        let len_sq = v.x * v.x + v.y * v.y + v.z * v.z;
+        if len_sq > 1e-24 && len_sq.is_finite() {
+            let inv = inv_sqrt_f32(len_sq);
             Self {
                 normal: Vec3::new(v.x * inv, v.y * inv, v.z * inv),
                 d: v.w * inv,
@@ -1275,7 +1585,7 @@ impl Frustum {
     #[inline]
     pub fn contains_point(&self, p: Vec3) -> bool {
         for plane in &self.planes {
-            if plane.signed_distance(p) < 0.0 {
+            if !(plane.signed_distance(p) >= 0.0) {
                 return false;
             }
         }
@@ -1286,25 +1596,138 @@ impl Frustum {
     #[inline]
     pub fn intersects_sphere(&self, sphere: &BoundingSphere) -> bool {
         for plane in &self.planes {
-            if plane.signed_distance(sphere.center) < -sphere.radius {
+            if !(plane.signed_distance(sphere.center) >= -sphere.radius) {
                 return false;
             }
         }
         true
     }
 
-    /// Returns `true` if `aabb` is inside or intersects the frustum (p-vertex test).
+    /// Returns `true` if `aabb` is inside or intersects the frustum (branchless center-extent test).
     #[inline]
     pub fn intersects_aabb(&self, aabb: &Aabb) -> bool {
+        if aabb.min.x <= aabb.max.x && aabb.min.y <= aabb.max.y && aabb.min.z <= aabb.max.z {
+            let c = aabb.center();
+            let e = aabb.half_extents();
+            for plane in &self.planes {
+                let d = plane.normal.dot(c) + plane.d;
+                let r = fabs(plane.normal.x) * e.x
+                    + fabs(plane.normal.y) * e.y
+                    + fabs(plane.normal.z) * e.z;
+                if !(d + r >= 0.0) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        // NaN or inverted bounds: reject NaN, otherwise p-vertex test.
+        if aabb.min.x.is_nan()
+            || aabb.min.y.is_nan()
+            || aabb.min.z.is_nan()
+            || aabb.max.x.is_nan()
+            || aabb.max.y.is_nan()
+            || aabb.max.z.is_nan()
+        {
+            return false;
+        }
         for plane in &self.planes {
             let px = if plane.normal.x >= 0.0 { aabb.max.x } else { aabb.min.x };
             let py = if plane.normal.y >= 0.0 { aabb.max.y } else { aabb.min.y };
             let pz = if plane.normal.z >= 0.0 { aabb.max.z } else { aabb.min.z };
-            if plane.signed_distance(Vec3::new(px, py, pz)) < 0.0 {
+            if !(plane.signed_distance(Vec3::new(px, py, pz)) >= 0.0) {
                 return false;
             }
         }
         true
+    }
+}
+
+/// Precomputed frustum with cached `abs(normal)` and L1 normal norm for branchless hot-loop culling.
+#[derive(Clone, Copy)]
+struct FastFrustum {
+    planes: [Plane; 6],
+    abs_normals: [Vec3; 6],
+    plane_l1: [f32; 6],
+}
+
+impl FastFrustum {
+    #[inline]
+    fn from_frustum(f: &Frustum) -> Self {
+        let p = f.planes;
+        let abs_normals = [
+            Vec3::new(fabs(p[0].normal.x), fabs(p[0].normal.y), fabs(p[0].normal.z)),
+            Vec3::new(fabs(p[1].normal.x), fabs(p[1].normal.y), fabs(p[1].normal.z)),
+            Vec3::new(fabs(p[2].normal.x), fabs(p[2].normal.y), fabs(p[2].normal.z)),
+            Vec3::new(fabs(p[3].normal.x), fabs(p[3].normal.y), fabs(p[3].normal.z)),
+            Vec3::new(fabs(p[4].normal.x), fabs(p[4].normal.y), fabs(p[4].normal.z)),
+            Vec3::new(fabs(p[5].normal.x), fabs(p[5].normal.y), fabs(p[5].normal.z)),
+        ];
+        let plane_l1 = [
+            abs_normals[0].x + abs_normals[0].y + abs_normals[0].z,
+            abs_normals[1].x + abs_normals[1].y + abs_normals[1].z,
+            abs_normals[2].x + abs_normals[2].y + abs_normals[2].z,
+            abs_normals[3].x + abs_normals[3].y + abs_normals[3].z,
+            abs_normals[4].x + abs_normals[4].y + abs_normals[4].z,
+            abs_normals[5].x + abs_normals[5].y + abs_normals[5].z,
+        ];
+        Self {
+            planes: p,
+            abs_normals,
+            plane_l1,
+        }
+    }
+
+    /// Conservative pre-TRS classification for a centered box with L1 radius bound `r_l1`:
+    /// - `0`: guaranteed outside (skip `to_mat4()`!)
+    /// - `1`: guaranteed inside (`center` inside all 6 planes -> skip world AABB!)
+    /// - `2`: straddles border (needs exact AABB check)
+    #[inline]
+    fn classify_center_l1(&self, c: Vec3, r_l1: f32) -> u8 {
+        let mut all_inside = true;
+        let mut i = 0usize;
+        while i < 6 {
+            let pl = &self.planes[i];
+            let d = pl.normal.x * c.x + pl.normal.y * c.y + pl.normal.z * c.z + pl.d;
+            if !(d + self.plane_l1[i] * r_l1 >= 0.0) {
+                return 0;
+            }
+            if !(d >= 0.0) {
+                all_inside = false;
+            }
+            i += 1;
+        }
+        if all_inside { 1 } else { 2 }
+    }
+
+    #[inline]
+    fn contains_point(&self, p: Vec3) -> bool {
+        for plane in &self.planes {
+            if !(plane.signed_distance(p) >= 0.0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn intersects_center_extents(&self, c: Vec3, e: Vec3) -> bool {
+        let mut i = 0usize;
+        while i < 6 {
+            let pl = &self.planes[i];
+            let an = &self.abs_normals[i];
+            let d = pl.normal.x * c.x + pl.normal.y * c.y + pl.normal.z * c.z + pl.d;
+            let r = an.x * e.x + an.y * e.y + an.z * e.z;
+            if !(d + r >= 0.0) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[inline]
+    fn intersects_aabb_fallback(&self, aabb: &Aabb) -> bool {
+        Frustum { planes: self.planes }.intersects_aabb(aabb)
     }
 }
 
@@ -1443,19 +1866,87 @@ impl InstancedMesh {
         let mut visible_count = 0usize;
         let mut culled_count = 0usize;
 
+        let fast_frustum = FastFrustum::from_frustum(frustum);
+        let parent_is_identity = *parent_world == Mat4::IDENTITY;
+        let parent_is_affine = parent_is_identity || parent_world.is_affine();
+        let normal_bounds = self.local_bounds.min.x <= self.local_bounds.max.x
+            && self.local_bounds.min.y <= self.local_bounds.max.y
+            && self.local_bounds.min.z <= self.local_bounds.max.z;
+        let lc = self.local_bounds.center();
+        let le = self.local_bounds.half_extents();
+        let fast_centered_identity =
+            parent_is_identity && normal_bounds && lc.x == 0.0 && lc.y == 0.0 && lc.z == 0.0;
+
         for inst in &self.instances {
             if !inst.visible {
                 culled_count += 1;
                 continue;
             }
-            let world = parent_world.mul_mat4(&inst.transform.to_mat4());
-            let world_aabb = self.local_bounds.transform_affine(&world);
-            if !frustum.intersects_aabb(&world_aabb) {
+
+            if fast_centered_identity {
+                let s = inst.transform.scale;
+                let r_l1 = (fabs(s.x) * le.x + fabs(s.y) * le.y + fabs(s.z) * le.z) * 1.0001;
+                let cls = fast_frustum.classify_center_l1(inst.transform.position, r_l1);
+                if cls == 0 {
+                    culled_count += 1;
+                    continue;
+                }
+                let world = inst.transform.to_mat4();
+                if cls == 2 {
+                    let we = Vec3::new(
+                        fabs(world.m[0]) * le.x + fabs(world.m[4]) * le.y + fabs(world.m[8]) * le.z,
+                        fabs(world.m[1]) * le.x + fabs(world.m[5]) * le.y + fabs(world.m[9]) * le.z,
+                        fabs(world.m[2]) * le.x
+                            + fabs(world.m[6]) * le.y
+                            + fabs(world.m[10]) * le.z,
+                    );
+                    if !fast_frustum.intersects_center_extents(inst.transform.position, we) {
+                        culled_count += 1;
+                        continue;
+                    }
+                }
+                let m = world.m;
+                let c = inst.color;
+                data.extend_from_slice(&[
+                    m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11],
+                    m[12], m[13], m[14], m[15], c[0], c[1], c[2], c[3],
+                ]);
+                visible_count += 1;
+                continue;
+            }
+
+            let local = inst.transform.to_mat4();
+            let world = if parent_is_identity {
+                local
+            } else if parent_is_affine {
+                parent_world.mul_affine(&local)
+            } else {
+                parent_world.mul_mat4(&local)
+            };
+
+            let inside = if normal_bounds && parent_is_affine {
+                let wc = world.transform_point3_affine(lc);
+                let we = Vec3::new(
+                    fabs(world.m[0]) * le.x + fabs(world.m[4]) * le.y + fabs(world.m[8]) * le.z,
+                    fabs(world.m[1]) * le.x + fabs(world.m[5]) * le.y + fabs(world.m[9]) * le.z,
+                    fabs(world.m[2]) * le.x + fabs(world.m[6]) * le.y + fabs(world.m[10]) * le.z,
+                );
+                fast_frustum.intersects_center_extents(wc, we)
+            } else {
+                let world_aabb = self.local_bounds.transform_affine(&world);
+                frustum.intersects_aabb(&world_aabb)
+            };
+
+            if !inside {
                 culled_count += 1;
                 continue;
             }
-            data.extend_from_slice(&world.m);
-            data.extend_from_slice(&inst.color);
+            let m = world.m;
+            let c = inst.color;
+            data.extend_from_slice(&[
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
+                m[13], m[14], m[15], c[0], c[1], c[2], c[3],
+            ]);
             visible_count += 1;
         }
 
@@ -1472,14 +1963,28 @@ impl InstancedMesh {
         let mut visible_count = 0usize;
         let mut culled_count = 0usize;
 
+        let parent_is_identity = *parent_world == Mat4::IDENTITY;
+        let parent_is_affine = parent_is_identity || parent_world.is_affine();
+
         for inst in &self.instances {
             if !inst.visible {
                 culled_count += 1;
                 continue;
             }
-            let world = parent_world.mul_mat4(&inst.transform.to_mat4());
-            data.extend_from_slice(&world.m);
-            data.extend_from_slice(&inst.color);
+            let local = inst.transform.to_mat4();
+            let world = if parent_is_identity {
+                local
+            } else if parent_is_affine {
+                parent_world.mul_affine(&local)
+            } else {
+                parent_world.mul_mat4(&local)
+            };
+            let m = world.m;
+            let c = inst.color;
+            data.extend_from_slice(&[
+                m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12],
+                m[13], m[14], m[15], c[0], c[1], c[2], c[3],
+            ]);
             visible_count += 1;
         }
 
@@ -1721,15 +2226,18 @@ pub fn compute_csm_splits(
     let l = clamp_f32(lambda, 0.0, 1.0);
     let ratio = far / near;
 
-    let mut splits = [0.0_f32; 5];
-    splits[0] = near;
-    for i in 1..4 {
-        let p = (i as f32) / 4.0;
-        let c_log = near * pow_f32(ratio, p);
-        let c_uni = near + (far - near) * p;
-        splits[i] = l * c_log + (1.0 - l) * c_uni;
-    }
-    splits[4] = far;
+    // Exact fourth-root powers: ratio^(1/4), ratio^(2/4), ratio^(3/4) via 2 sqrts (no ln/exp).
+    let r2 = sqrt_f32(ratio);
+    let r1 = sqrt_f32(r2);
+    let r3 = r2 * r1;
+    let range = far - near;
+    let splits = [
+        near,
+        l * (near * r1) + (1.0 - l) * (near + range * 0.25),
+        l * (near * r2) + (1.0 - l) * (near + range * 0.50),
+        l * (near * r3) + (1.0 - l) * (near + range * 0.75),
+        far,
+    ];
 
     let light_dir = light_direction.normalize();
     let light_dir = if light_dir.length_sq() > 1e-6 {
@@ -1743,11 +2251,61 @@ pub fn compute_csm_splits(
         Vec3::Y
     };
 
-    let view = camera.view_matrix();
-    let (ndc_near, ndc_far) = match camera.depth_range {
-        DepthRange::OpenGl => (-1.0_f32, 1.0_f32),
-        DepthRange::WebGpu => (0.0_f32, 1.0_f32),
+    // Precompute constant light-space orthonormal basis once for all 4 cascades.
+    let mut ls_s = light_dir.cross(up).normalize();
+    if ls_s.length_sq() < 1e-10 {
+        let alt_up = if fabs(light_dir.y) < 0.9 { Vec3::Y } else { Vec3::Z };
+        ls_s = light_dir.cross(alt_up).normalize();
+    }
+    let ls_u = ls_s.cross(light_dir);
+    let ls_neg_f = Vec3::new(-light_dir.x, -light_dir.y, -light_dir.z);
+
+    // Orthonormal camera basis for direct analytical light-space cascade bounds
+    // (avoids 4x 4x4 matrix inversions, 4x look_at_rh, and 32 corner transforms).
+    let cam_f = camera.target.sub(camera.position).normalize();
+    let cam_basis_valid = cam_f.length_sq() > 0.5;
+    let mut cam_s = cam_f.cross(camera.up).normalize();
+    if cam_basis_valid && cam_s.length_sq() < 1e-10 {
+        let alt_up = if fabs(cam_f.y) < 0.9 { Vec3::Y } else { Vec3::Z };
+        cam_s = cam_f.cross(alt_up).normalize();
+    }
+    let cam_u = cam_s.cross(cam_f);
+    let cam_eye = camera.position;
+    let pad = if z_padding > 0.0 { z_padding } else { 0.0 };
+
+    // Rotate camera basis vectors into light-view axes once.
+    let to_light_rot = |v: Vec3| Vec3::new(ls_s.dot(v), ls_u.dot(v), ls_neg_f.dot(v));
+    let l_cam_f = to_light_rot(cam_f);
+    let l_cam_s = to_light_rot(cam_s);
+    let l_cam_u = to_light_rot(cam_u);
+    let abs_l_cam_s = Vec3::new(fabs(l_cam_s.x), fabs(l_cam_s.y), fabs(l_cam_s.z));
+    let abs_l_cam_u = Vec3::new(fabs(l_cam_u.x), fabs(l_cam_u.y), fabs(l_cam_u.z));
+
+    let persp_tan_half = match camera.projection {
+        Projection::Perspective { fov_y_radians, .. } => tan_f32(fov_y_radians * 0.5),
+        Projection::Orthographic { .. } => 0.0,
     };
+    let proj_valid = match camera.projection {
+        Projection::Perspective { aspect, .. } => {
+            persp_tan_half.is_finite()
+                && fabs(persp_tan_half) > 1e-6
+                && aspect.is_finite()
+                && fabs(aspect) > 1e-6
+        }
+        Projection::Orthographic {
+            left,
+            right,
+            bottom,
+            top,
+            ..
+        } => {
+            (right - left).is_finite()
+                && fabs(right - left) > 1e-6
+                && (top - bottom).is_finite()
+                && fabs(top - bottom) > 1e-6
+        }
+    };
+    let analytical_valid = cam_basis_valid && proj_valid;
 
     let mut cascades = [CsmCascade {
         split_near: near,
@@ -1761,73 +2319,114 @@ pub fn compute_csm_splits(
         let s_near = splits[c];
         let s_far = splits[c + 1];
 
-        // Build sub-frustum projection matching camera type.
-        let sub_proj = match (camera.projection, camera.depth_range) {
-            (Projection::Perspective { fov_y_radians, aspect, .. }, DepthRange::OpenGl) => {
-                Mat4::perspective_rh_gl(fov_y_radians, aspect, s_near, s_far)
-            }
-            (Projection::Perspective { fov_y_radians, aspect, .. }, DepthRange::WebGpu) => {
-                Mat4::perspective_rh_wgpu(fov_y_radians, aspect, s_near, s_far)
-            }
-            (Projection::Orthographic { left, right, bottom, top, .. }, DepthRange::OpenGl) => {
-                Mat4::orthographic_rh_gl(left, right, bottom, top, s_near, s_far)
-            }
-            (Projection::Orthographic { left, right, bottom, top, .. }, DepthRange::WebGpu) => {
-                Mat4::orthographic_rh_wgpu(left, right, bottom, top, s_near, s_far)
-            }
-        };
-
-        let inv_vp = sub_proj
-            .mul_mat4(&view)
-            .inverse()
-            .unwrap_or(Mat4::IDENTITY);
-
-        let mut corners = [Vec3::ZERO; 8];
-        let mut center = Vec3::ZERO;
-        let mut k = 0usize;
-        for &z in &[ndc_near, ndc_far] {
-            for &y in &[-1.0_f32, 1.0_f32] {
-                for &x in &[-1.0_f32, 1.0_f32] {
-                    let wp = inv_vp.transform_point3(Vec3::new(x, y, z));
-                    corners[k] = wp;
-                    center = center.add(wp);
-                    k += 1;
+        let (light_view, min_v, max_v) = if analytical_valid {
+            let half_d = 0.5 * (s_far - s_near);
+            let mid_d = 0.5 * (s_near + s_far);
+            let (center, near_ext, far_ext) = match camera.projection {
+                Projection::Perspective { aspect, .. } => {
+                    let nh = s_near * persp_tan_half;
+                    let nw = nh * aspect;
+                    let fh = s_far * persp_tan_half;
+                    let fw = fh * aspect;
+                    let ctr = cam_eye.add(cam_f.scale(mid_d));
+                    let ne = abs_l_cam_s.scale(fabs(nw)).add(abs_l_cam_u.scale(fabs(nh)));
+                    let fe = abs_l_cam_s.scale(fabs(fw)).add(abs_l_cam_u.scale(fabs(fh)));
+                    (ctr, ne, fe)
+                }
+                Projection::Orthographic {
+                    left,
+                    right,
+                    bottom,
+                    top,
+                    ..
+                } => {
+                    let hx = 0.5 * fabs(right - left);
+                    let hy = 0.5 * fabs(top - bottom);
+                    let ctr = cam_eye
+                        .add(cam_f.scale(mid_d))
+                        .add(cam_s.scale(0.5 * (left + right)))
+                        .add(cam_u.scale(0.5 * (bottom + top)));
+                    let ext = abs_l_cam_s.scale(hx).add(abs_l_cam_u.scale(hy));
+                    (ctr, ext, ext)
+                }
+            };
+            let light_eye = center.sub(light_dir);
+            let light_view = Mat4 {
+                m: [
+                    ls_s.x, ls_u.x, ls_neg_f.x, 0.0,
+                    ls_s.y, ls_u.y, ls_neg_f.y, 0.0,
+                    ls_s.z, ls_u.z, ls_neg_f.z, 0.0,
+                    -ls_s.dot(light_eye), -ls_u.dot(light_eye), light_dir.dot(light_eye), 1.0,
+                ],
+            };
+            // In light_view space, `center` sits at `(0, 0, -1)` because `light_eye = center - light_dir`.
+            let ctr_ls = Vec3::new(0.0, 0.0, -1.0);
+            let delta_ls = l_cam_f.scale(half_d);
+            let near_c_ls = ctr_ls.sub(delta_ls);
+            let far_c_ls = ctr_ls.add(delta_ls);
+            let min_v = near_c_ls.sub(near_ext).min(far_c_ls.sub(far_ext));
+            let max_v = near_c_ls.add(near_ext).max(far_c_ls.add(far_ext));
+            (light_view, min_v, max_v)
+        } else {
+            let view = camera.view_matrix();
+            let (ndc_near, ndc_far) = match camera.depth_range {
+                DepthRange::OpenGl => (-1.0_f32, 1.0_f32),
+                DepthRange::WebGpu => (0.0_f32, 1.0_f32),
+            };
+            let sub_proj = match (camera.projection, camera.depth_range) {
+                (Projection::Perspective { fov_y_radians, aspect, .. }, DepthRange::OpenGl) => {
+                    Mat4::perspective_rh_gl(fov_y_radians, aspect, s_near, s_far)
+                }
+                (Projection::Perspective { fov_y_radians, aspect, .. }, DepthRange::WebGpu) => {
+                    Mat4::perspective_rh_wgpu(fov_y_radians, aspect, s_near, s_far)
+                }
+                (Projection::Orthographic { left, right, bottom, top, .. }, DepthRange::OpenGl) => {
+                    Mat4::orthographic_rh_gl(left, right, bottom, top, s_near, s_far)
+                }
+                (Projection::Orthographic { left, right, bottom, top, .. }, DepthRange::WebGpu) => {
+                    Mat4::orthographic_rh_wgpu(left, right, bottom, top, s_near, s_far)
+                }
+            };
+            let inv_vp = sub_proj.mul_mat4(&view).inverse().unwrap_or(Mat4::IDENTITY);
+            let mut pts = [Vec3::ZERO; 8];
+            let mut ctr = Vec3::ZERO;
+            let mut k = 0usize;
+            for &z in &[ndc_near, ndc_far] {
+                for &y in &[-1.0_f32, 1.0_f32] {
+                    for &x in &[-1.0_f32, 1.0_f32] {
+                        let wp = inv_vp.transform_point3(Vec3::new(x, y, z));
+                        pts[k] = wp;
+                        ctr = ctr.add(wp);
+                        k += 1;
+                    }
                 }
             }
-        }
-        center = center.scale(1.0 / 8.0);
-
-        let light_eye = center.sub(light_dir.scale(1.0));
-        let light_view = Mat4::look_at_rh(light_eye, center, up);
-
-        let mut min_x = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        let mut min_z = f32::INFINITY;
-        let mut max_z = f32::NEG_INFINITY;
-
-        for &corner in &corners {
-            let ls = light_view.transform_point3(corner);
-            min_x = min_x.min(ls.x); max_x = max_x.max(ls.x);
-            min_y = min_y.min(ls.y); max_y = max_y.max(ls.y);
-            min_z = min_z.min(ls.z); max_z = max_z.max(ls.z);
-        }
+            let center = ctr.scale(0.125);
+            let light_eye = center.sub(light_dir);
+            let light_view = Mat4::look_at_rh(light_eye, center, up);
+            let mut mn = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+            let mut mx = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for &corner in &pts {
+                let ls = light_view.transform_point3_affine(corner);
+                mn = mn.min(ls);
+                mx = mx.max(ls);
+            }
+            (light_view, mn, mx)
+        };
 
         // In right-handed light view space, camera looks down -Z, so depth is -z.
-        let pad = if z_padding > 0.0 { z_padding } else { 0.0 };
-        let ortho_near = -max_z - pad;
-        let ortho_far = -min_z + pad;
+        let ortho_near = -max_v.z - pad;
+        let ortho_far = -min_v.z + pad;
 
         let light_proj = match camera.depth_range {
             DepthRange::OpenGl => {
-                Mat4::orthographic_rh_gl(min_x, max_x, min_y, max_y, ortho_near, ortho_far)
+                Mat4::orthographic_rh_gl(min_v.x, max_v.x, min_v.y, max_v.y, ortho_near, ortho_far)
             }
             DepthRange::WebGpu => {
-                Mat4::orthographic_rh_wgpu(min_x, max_x, min_y, max_y, ortho_near, ortho_far)
+                Mat4::orthographic_rh_wgpu(min_v.x, max_v.x, min_v.y, max_v.y, ortho_near, ortho_far)
             }
         };
-        let light_view_proj = light_proj.mul_mat4(&light_view);
+        let light_view_proj = light_proj.mul_affine(&light_view);
 
         cascades[c] = CsmCascade {
             split_near: s_near,
@@ -1893,7 +2492,12 @@ pub fn compute_skin_matrices(
         let world = graph
             .world_matrix(bone.node_id)
             .ok_or(SceneError::NodeNotFound(bone.node_id))?;
-        palette.push(world.mul_mat4(&bone.inverse_bind_matrix));
+        let skin_m = if world.is_affine() && bone.inverse_bind_matrix.is_affine() {
+            world.mul_affine(&bone.inverse_bind_matrix)
+        } else {
+            world.mul_mat4(&bone.inverse_bind_matrix)
+        };
+        palette.push(skin_m);
     }
     Ok(palette)
 }
@@ -1908,6 +2512,7 @@ pub fn pack_skin_matrices_std140(palette: &[Mat4]) -> Vec<f32> {
 }
 
 /// Apply 4-bone linear blend skinning (LBS) to a vertex position and normal.
+#[inline]
 pub fn skin_vertex(
     position: Vec3,
     normal: Vec3,
@@ -1924,8 +2529,14 @@ pub fn skin_vertex(
         }
         let j = joints[i] as usize;
         if let Some(m) = palette.get(j) {
-            out_pos = out_pos.add(m.transform_point3(position).scale(w));
-            out_nrm = out_nrm.add(m.transform_vector3(normal).scale(w));
+            let tp = if m.is_affine() {
+                m.transform_point3_affine(position)
+            } else {
+                m.transform_point3(position)
+            };
+            let tn = m.transform_vector3(normal);
+            out_pos = Vec3::new(out_pos.x + tp.x * w, out_pos.y + tp.y * w, out_pos.z + tp.z * w);
+            out_nrm = Vec3::new(out_nrm.x + tn.x * w, out_nrm.y + tn.y * w, out_nrm.z + tn.z * w);
         }
     }
     (out_pos, out_nrm.normalize())
@@ -2031,6 +2642,7 @@ pub fn blend_morph_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
         fabs(a - b) <= eps

@@ -25,9 +25,9 @@ use core::fmt;
 
 use crate::canvas_gl_bridge::{ThreeJsMesh, ThreeJsVertex};
 use crate::threejs_materials::{
-    clamp01, cross3, mat4_identity, mat4_mul, normalize3, sub3, MeshStandardMaterial, ThreeMaterial,
+    clamp01, cross3, mat4_identity, sub3, MeshStandardMaterial, ThreeMaterial,
 };
-use crate::webxr_stereo::{quat_normalize, quat_slerp};
+use crate::webxr_stereo::quat_slerp;
 
 // ============================================================================
 // 1. GLB Container Constants & Error Types
@@ -198,21 +198,27 @@ pub struct GltfPrimitive {
 impl GltfPrimitive {
     /// Builds [`ThreeJsVertex`] array ready for [`crate::canvas_gl_bridge::Canvas3dContext`].
     pub fn to_threejs_vertices(&self) -> Vec<ThreeJsVertex> {
-        let mut verts = Vec::with_capacity(self.positions.len());
-        for (i, &pos) in self.positions.iter().enumerate() {
-            let norm = self.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
-            verts.push(ThreeJsVertex::new(pos, norm));
+        let len = self.positions.len();
+        let mut verts = Vec::with_capacity(len);
+        if self.normals.len() >= len {
+            for (&pos, &norm) in self.positions.iter().zip(self.normals.iter()) {
+                verts.push(ThreeJsVertex::new(pos, norm));
+            }
+        } else {
+            for (i, &pos) in self.positions.iter().enumerate() {
+                let norm = self.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                verts.push(ThreeJsVertex::new(pos, norm));
+            }
         }
         verts
     }
 
     /// Groups flat triangle indices into `[u32; 3]` tuples.
     pub fn triangle_indices(&self) -> Vec<[u32; 3]> {
-        let mut tris = Vec::with_capacity(self.indices.len() / 3);
-        for chunk in self.indices.chunks_exact(3) {
-            tris.push([chunk[0], chunk[1], chunk[2]]);
-        }
-        tris
+        self.indices
+            .chunks_exact(3)
+            .map(|chunk| [chunk[0], chunk[1], chunk[2]])
+            .collect()
     }
 }
 
@@ -374,7 +380,7 @@ impl GltfAnimChannel {
         }
         let read_q = |idx: usize| -> [f32; 4] {
             let base = idx * stride + val_offset;
-            quat_normalize([
+            fast_quat_normalize([
                 self.values[base],
                 self.values[base + 1],
                 self.values[base + 2],
@@ -445,35 +451,52 @@ pub struct GltfWebScene {
 
 impl GltfWebScene {
     /// Computes column-major world-space 4x4 matrices for every node in the scene
-    /// by traversing from `root_nodes` down the parent-child hierarchy.
+    /// by traversing from `root_nodes` down the parent-child hierarchy in O(N).
     pub fn compute_world_matrices(&self) -> Vec<[[f32; 4]; 4]> {
-        let mut world = vec![mat4_identity(); self.nodes.len()];
-        let mut visited = vec![false; self.nodes.len()];
-        let mut stack: Vec<(usize, [[f32; 4]; 4])> = Vec::new();
+        let n = self.nodes.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut world = vec![mat4_identity(); n];
+        let mut visited = vec![false; n];
+        let mut stack: Vec<usize> = Vec::with_capacity(n.min(64));
 
+        // Traverse explicit scene roots first (zero O(N*R) linear scans).
         for &root in &self.root_nodes {
-            if root < self.nodes.len() {
-                stack.push((root, mat4_identity()));
-            }
-        }
-        // Also cover any orphan root nodes not explicitly listed in `scenes[0].nodes`.
-        for (idx, node) in self.nodes.iter().enumerate() {
-            if node.parent.is_none() && !self.root_nodes.contains(&idx) {
-                stack.push((idx, mat4_identity()));
+            if root < n && !visited[root] {
+                visited[root] = true;
+                world[root] = self.nodes[root].local_matrix();
+                stack.push(root);
+                while let Some(parent_idx) = stack.pop() {
+                    let parent_mat = world[parent_idx];
+                    for &child in &self.nodes[parent_idx].children {
+                        if child < n && !visited[child] {
+                            visited[child] = true;
+                            let local = self.nodes[child].local_matrix();
+                            world[child] = fast_mat4_mul(&parent_mat, &local);
+                            stack.push(child);
+                        }
+                    }
+                }
             }
         }
 
-        while let Some((idx, parent_mat)) = stack.pop() {
-            if idx >= self.nodes.len() || visited[idx] {
-                continue;
-            }
-            visited[idx] = true;
-            let local = self.nodes[idx].local_matrix();
-            let w = mat4_mul(&parent_mat, &local);
-            world[idx] = w;
-            for &child in &self.nodes[idx].children {
-                if child < self.nodes.len() && !visited[child] {
-                    stack.push((child, w));
+        // Cover any orphan root nodes not listed in `scenes[0].nodes` in O(N).
+        for idx in 0..n {
+            if !visited[idx] && self.nodes[idx].parent.is_none() {
+                visited[idx] = true;
+                world[idx] = self.nodes[idx].local_matrix();
+                stack.push(idx);
+                while let Some(parent_idx) = stack.pop() {
+                    let parent_mat = world[parent_idx];
+                    for &child in &self.nodes[parent_idx].children {
+                        if child < n && !visited[child] {
+                            visited[child] = true;
+                            let local = self.nodes[child].local_matrix();
+                            world[child] = fast_mat4_mul(&parent_mat, &local);
+                            stack.push(child);
+                        }
+                    }
                 }
             }
         }
@@ -516,7 +539,26 @@ impl GltfWebScene {
     pub fn build_threejs_renderables(&self) -> Vec<GltfThreeJsRenderable> {
         let world_mats = self.compute_world_matrices();
         let default_mat = GltfPbrMaterial::default().to_three_material();
-        let mut out = Vec::new();
+        let converted_mats: Vec<ThreeMaterial> = self
+            .materials
+            .iter()
+            .map(GltfPbrMaterial::to_three_material)
+            .collect();
+
+        // Count per-mesh usage so shared meshes pack vertices/triangles once and memcpy on reuse.
+        let mut mesh_uses = vec![0u32; self.meshes.len()];
+        let mut total_prims = 0usize;
+        for node in &self.nodes {
+            if let Some(mesh_idx) = node.mesh {
+                if let Some(mesh) = self.meshes.get(mesh_idx) {
+                    mesh_uses[mesh_idx] += 1;
+                    total_prims += mesh.primitives.len();
+                }
+            }
+        }
+        let mut cached_prims: Vec<Option<Vec<(Vec<ThreeJsVertex>, Vec<[u32; 3]>)>>> =
+            vec![None; self.meshes.len()];
+        let mut out = Vec::with_capacity(total_prims);
 
         for (node_idx, node) in self.nodes.iter().enumerate() {
             let Some(mesh_idx) = node.mesh else {
@@ -526,21 +568,46 @@ impl GltfWebScene {
                 continue;
             };
             let model_matrix = world_mats[node_idx];
-            for (prim_idx, prim) in mesh.primitives.iter().enumerate() {
-                let material = prim
-                    .material_index
-                    .and_then(|mi| self.materials.get(mi))
-                    .map(GltfPbrMaterial::to_three_material)
-                    .unwrap_or(default_mat);
-                out.push(GltfThreeJsRenderable {
-                    node_index: node_idx,
-                    mesh_index: mesh_idx,
-                    primitive_index: prim_idx,
-                    vertices: prim.to_threejs_vertices(),
-                    indices: prim.triangle_indices(),
-                    model_matrix,
-                    material,
+            if mesh_uses[mesh_idx] > 1 {
+                let cache = cached_prims[mesh_idx].get_or_insert_with(|| {
+                    mesh.primitives
+                        .iter()
+                        .map(|p| (p.to_threejs_vertices(), p.triangle_indices()))
+                        .collect()
                 });
+                for (prim_idx, (prim, (verts, tris))) in
+                    mesh.primitives.iter().zip(cache.iter()).enumerate()
+                {
+                    let material = prim
+                        .material_index
+                        .and_then(|mi| converted_mats.get(mi).copied())
+                        .unwrap_or(default_mat);
+                    out.push(GltfThreeJsRenderable {
+                        node_index: node_idx,
+                        mesh_index: mesh_idx,
+                        primitive_index: prim_idx,
+                        vertices: verts.clone(),
+                        indices: tris.clone(),
+                        model_matrix,
+                        material,
+                    });
+                }
+            } else {
+                for (prim_idx, prim) in mesh.primitives.iter().enumerate() {
+                    let material = prim
+                        .material_index
+                        .and_then(|mi| converted_mats.get(mi).copied())
+                        .unwrap_or(default_mat);
+                    out.push(GltfThreeJsRenderable {
+                        node_index: node_idx,
+                        mesh_index: mesh_idx,
+                        primitive_index: prim_idx,
+                        vertices: prim.to_threejs_vertices(),
+                        indices: prim.triangle_indices(),
+                        model_matrix,
+                        material,
+                    });
+                }
             }
         }
         out
@@ -550,6 +617,83 @@ impl GltfWebScene {
 // ============================================================================
 // 3. TRS Math & Keyframe Helpers
 // ============================================================================
+
+#[inline]
+fn fast_inv_sqrt(x: f32) -> f32 {
+    if x > 1e-30 && x < 1e30 {
+        let xhalf = 0.5 * x;
+        let mut y = f32::from_bits(0x5f37_5a86_u32.wrapping_sub(x.to_bits() >> 1));
+        y *= 1.5 - xhalf * y * y;
+        y *= 1.5 - xhalf * y * y;
+        y *= 1.5 - xhalf * y * y;
+        return y;
+    }
+    1.0 / libm::sqrtf(x)
+}
+
+#[inline]
+fn fast_quat_normalize(q: [f32; 4]) -> [f32; 4] {
+    let n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (n2 - 1.0).abs() <= 1.2e-7 {
+        return q;
+    }
+    if n2 <= 1e-12 || !n2.is_finite() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let inv = fast_inv_sqrt(n2);
+    [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+}
+
+#[inline]
+fn fast_mat4_mul(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    if a[0][3] == 0.0
+        && a[1][3] == 0.0
+        && a[2][3] == 0.0
+        && a[3][3] == 1.0
+        && b[0][3] == 0.0
+        && b[1][3] == 0.0
+        && b[2][3] == 0.0
+        && b[3][3] == 1.0
+    {
+        return [
+            [
+                a[0][0] * b[0][0] + a[1][0] * b[0][1] + a[2][0] * b[0][2],
+                a[0][1] * b[0][0] + a[1][1] * b[0][1] + a[2][1] * b[0][2],
+                a[0][2] * b[0][0] + a[1][2] * b[0][1] + a[2][2] * b[0][2],
+                0.0,
+            ],
+            [
+                a[0][0] * b[1][0] + a[1][0] * b[1][1] + a[2][0] * b[1][2],
+                a[0][1] * b[1][0] + a[1][1] * b[1][1] + a[2][1] * b[1][2],
+                a[0][2] * b[1][0] + a[1][2] * b[1][1] + a[2][2] * b[1][2],
+                0.0,
+            ],
+            [
+                a[0][0] * b[2][0] + a[1][0] * b[2][1] + a[2][0] * b[2][2],
+                a[0][1] * b[2][0] + a[1][1] * b[2][1] + a[2][1] * b[2][2],
+                a[0][2] * b[2][0] + a[1][2] * b[2][1] + a[2][2] * b[2][2],
+                0.0,
+            ],
+            [
+                a[0][0] * b[3][0] + a[1][0] * b[3][1] + a[2][0] * b[3][2] + a[3][0],
+                a[0][1] * b[3][0] + a[1][1] * b[3][1] + a[2][1] * b[3][2] + a[3][1],
+                a[0][2] * b[3][0] + a[1][2] * b[3][1] + a[2][2] * b[3][2] + a[3][2],
+                1.0,
+            ],
+        ];
+    }
+    let mut out = [[0.0f32; 4]; 4];
+    for c in 0..4 {
+        let bc = b[c];
+        out[c] = [
+            a[0][0] * bc[0] + a[1][0] * bc[1] + a[2][0] * bc[2] + a[3][0] * bc[3],
+            a[0][1] * bc[0] + a[1][1] * bc[1] + a[2][1] * bc[2] + a[3][1] * bc[3],
+            a[0][2] * bc[0] + a[1][2] * bc[1] + a[2][2] * bc[2] + a[3][2] * bc[3],
+            a[0][3] * bc[0] + a[1][3] * bc[1] + a[2][3] * bc[2] + a[3][3] * bc[3],
+        ];
+    }
+    out
+}
 
 fn find_keyframe_segment(times: &[f32], time: f32) -> usize {
     let mut lo = 0usize;
@@ -567,222 +711,738 @@ fn find_keyframe_segment(times: &[f32], time: f32) -> usize {
 
 /// Converts glTF TRS (`translation`, unit quaternion `[x, y, z, w]`, `scale`)
 /// into a column-major 4x4 matrix `T * R * S`.
+#[inline]
 pub fn trs_to_mat4(t: [f32; 3], q_raw: [f32; 4], s: [f32; 3]) -> [[f32; 4]; 4] {
-    let q = quat_normalize(q_raw);
+    let q = fast_quat_normalize(q_raw);
     let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
-    let xx = x * x;
-    let yy = y * y;
-    let zz = z * z;
-    let xy = x * y;
-    let xz = x * z;
-    let yz = y * z;
-    let wx = w * x;
-    let wy = w * y;
-    let wz = w * z;
+    let (x2, y2, z2) = (x + x, y + y, z + z);
+    let (xx, xy, xz) = (x * x2, x * y2, x * z2);
+    let (yy, yz, zz) = (y * y2, y * z2, z * z2);
+    let (wx, wy, wz) = (w * x2, w * y2, w * z2);
 
-    let c0 = [
-        (1.0 - 2.0 * (yy + zz)) * s[0],
-        (2.0 * (xy + wz)) * s[0],
-        (2.0 * (xz - wy)) * s[0],
-        0.0,
-    ];
-    let c1 = [
-        (2.0 * (xy - wz)) * s[1],
-        (1.0 - 2.0 * (xx + zz)) * s[1],
-        (2.0 * (yz + wx)) * s[1],
-        0.0,
-    ];
-    let c2 = [
-        (2.0 * (xz + wy)) * s[2],
-        (2.0 * (yz - wx)) * s[2],
-        (1.0 - 2.0 * (xx + yy)) * s[2],
-        0.0,
-    ];
+    let c0 = [(1.0 - (yy + zz)) * s[0], (xy + wz) * s[0], (xz - wy) * s[0], 0.0];
+    let c1 = [(xy - wz) * s[1], (1.0 - (xx + zz)) * s[1], (yz + wx) * s[1], 0.0];
+    let c2 = [(xz + wy) * s[2], (yz - wx) * s[2], (1.0 - (xx + yy)) * s[2], 0.0];
     let c3 = [t[0], t[1], t[2], 1.0];
     [c0, c1, c2, c3]
 }
 
 fn compute_flat_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
-    let mut normals = vec![[0.0f32; 3]; positions.len()];
+    let len = positions.len();
+    let mut normals = vec![[0.0f32; 3]; len];
     for tri in indices.chunks_exact(3) {
         let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        if i0 < positions.len() && i1 < positions.len() && i2 < positions.len() {
-            let e1 = sub3(positions[i1], positions[i0]);
-            let e2 = sub3(positions[i2], positions[i0]);
+        if i0.max(i1).max(i2) < len {
+            let p0 = positions[i0];
+            let e1 = sub3(positions[i1], p0);
+            let e2 = sub3(positions[i2], p0);
             let n = cross3(e1, e2);
-            for &idx in &[i0, i1, i2] {
-                normals[idx][0] += n[0];
-                normals[idx][1] += n[1];
-                normals[idx][2] += n[2];
-            }
+            normals[i0][0] += n[0];
+            normals[i0][1] += n[1];
+            normals[i0][2] += n[2];
+            normals[i1][0] += n[0];
+            normals[i1][1] += n[1];
+            normals[i1][2] += n[2];
+            normals[i2][0] += n[0];
+            normals[i2][1] += n[1];
+            normals[i2][2] += n[2];
         }
     }
     for n in &mut normals {
-        let norm = normalize3(*n);
-        *n = if norm == [0.0, 0.0, 0.0] {
-            [0.0, 1.0, 0.0]
+        let len_sq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        if len_sq <= 1e-16 || !len_sq.is_finite() {
+            *n = [0.0, 1.0, 0.0];
         } else {
-            norm
-        };
+            let inv = fast_inv_sqrt(len_sq);
+            *n = [n[0] * inv, n[1] * inv, n[2] * inv];
+        }
     }
     normals
 }
 
 // ============================================================================
-// 4. Zero-Dependency `#![no_std]` JSON Parser
+// 4. Zero-DOM Streaming `#![no_std]` JSON Parser
 // ============================================================================
 
-#[derive(Clone, Debug)]
-enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(f64),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(Vec<(String, JsonValue)>),
+/// Exact IEEE-754 powers of ten `10^0..=10^22` (all representable without rounding in `f64`).
+const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
+/// Zero-copy string token: borrows directly from the UTF-8 JSON chunk when unescaped.
+enum JsonStr<'a> {
+    Borrowed(&'a str),
+    Owned(String),
 }
 
-impl JsonValue {
-    fn get(&self, key: &str) -> Option<&JsonValue> {
-        if let JsonValue::Object(entries) = self {
-            for (k, v) in entries {
-                if k == key {
-                    return Some(v);
-                }
-            }
-        }
-        None
-    }
-
-    fn as_array(&self) -> Option<&[JsonValue]> {
+impl<'a> JsonStr<'a> {
+    #[inline]
+    fn as_str(&self) -> &str {
         match self {
-            JsonValue::Array(a) => Some(a),
-            _ => None,
+            JsonStr::Borrowed(s) => s,
+            JsonStr::Owned(s) => s.as_str(),
         }
     }
 
-    fn as_str(&self) -> Option<&str> {
+    #[inline]
+    fn into_string(self) -> String {
         match self {
-            JsonValue::String(s) => Some(s.as_str()),
-            _ => None,
-        }
-    }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            JsonValue::Number(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    fn as_f32(&self) -> Option<f32> {
-        self.as_f64().map(|n| n as f32)
-    }
-
-    fn as_u32(&self) -> Option<u32> {
-        self.as_f64().and_then(|n| {
-            if n.is_finite() && n >= 0.0 && n <= u32::MAX as f64 {
-                Some(n as u32)
-            } else {
-                None
-            }
-        })
-    }
-
-    fn as_usize(&self) -> Option<usize> {
-        self.as_f64().and_then(|n| {
-            if n.is_finite() && n >= 0.0 && n <= usize::MAX as f64 {
-                Some(n as usize)
-            } else {
-                None
-            }
-        })
-    }
-
-    fn as_bool(&self) -> Option<bool> {
-        match self {
-            JsonValue::Bool(b) => Some(*b),
-            _ => None,
+            JsonStr::Borrowed(s) => s.to_string(),
+            JsonStr::Owned(s) => s,
         }
     }
 }
 
-struct JsonParser<'a> {
+struct RawBufferView {
+    byte_offset: usize,
+    byte_length: Option<usize>,
+    byte_stride: Option<usize>,
+}
+
+struct RawAccessor<'a> {
+    buffer_view: Option<usize>,
+    byte_offset: usize,
+    component_type: Option<u32>,
+    count: Option<usize>,
+    ty: Option<JsonStr<'a>>,
+    normalized: bool,
+}
+
+struct RawPrimitive {
+    has_attributes: bool,
+    pos_acc: Option<usize>,
+    norm_acc: Option<usize>,
+    uv_acc: Option<usize>,
+    indices_acc: Option<usize>,
+    material_index: Option<usize>,
+}
+
+struct RawMesh {
+    name: String,
+    primitives: Vec<RawPrimitive>,
+}
+
+struct RawSkin {
+    name: String,
+    skeleton: Option<usize>,
+    joints: Vec<usize>,
+    ibm_acc: Option<usize>,
+}
+
+struct RawAnimSampler {
+    input: Option<usize>,
+    output: Option<usize>,
+    interpolation: GltfInterpolation,
+}
+
+struct RawAnimChannel {
+    sampler: Option<usize>,
+    target_node: Option<usize>,
+    path: Option<GltfAnimPath>,
+}
+
+struct RawAnimation {
+    name: String,
+    samplers: Vec<RawAnimSampler>,
+    channels: Vec<RawAnimChannel>,
+}
+
+struct RawGltf<'a> {
+    has_asset: bool,
+    asset_version: Option<String>,
+    generator: Option<String>,
+    buffer_views: Vec<RawBufferView>,
+    accessors: Vec<RawAccessor<'a>>,
+    materials: Vec<GltfPbrMaterial>,
+    meshes: Vec<RawMesh>,
+    nodes: Vec<GltfNode>,
+    scene_idx: Option<usize>,
+    scenes: Vec<Vec<usize>>,
+    skins: Vec<RawSkin>,
+    animations: Vec<RawAnimation>,
+}
+
+impl<'a> RawGltf<'a> {
+    fn new() -> Self {
+        Self {
+            has_asset: false,
+            asset_version: None,
+            generator: None,
+            buffer_views: Vec::new(),
+            accessors: Vec::new(),
+            materials: Vec::new(),
+            meshes: Vec::new(),
+            nodes: Vec::new(),
+            scene_idx: None,
+            scenes: Vec::new(),
+            skins: Vec::new(),
+            animations: Vec::new(),
+        }
+    }
+}
+
+struct StreamingJson<'a> {
+    str_src: &'a str,
     src: &'a [u8],
     pos: usize,
     depth: usize,
 }
 
-impl<'a> JsonParser<'a> {
+impl<'a> StreamingJson<'a> {
+    #[inline]
     fn new(input: &'a str) -> Self {
         Self {
+            str_src: input,
             src: input.as_bytes(),
             pos: 0,
             depth: 0,
         }
     }
 
+    #[inline]
     fn skip_ws(&mut self) {
-        while self.pos < self.src.len() {
-            match self.src[self.pos] {
-                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
-                _ => break,
-            }
+        let src = self.src;
+        let len = src.len();
+        let mut p = self.pos;
+        while p < len && matches!(src[p], b' ' | b'\t' | b'\r' | b'\n') {
+            p += 1;
         }
+        self.pos = p;
     }
 
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.src.get(self.pos).copied()
     }
 
-    fn parse_root(&mut self) -> Result<JsonValue, GltfError> {
-        self.skip_ws();
-        let val = self.parse_value()?;
-        self.skip_ws();
-        if self.pos != self.src.len() {
-            return Err(GltfError::JsonSyntaxError("trailing characters"));
+    #[inline]
+    fn enter_container(&mut self) -> Result<(), GltfError> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(GltfError::TooDeepNesting);
         }
-        Ok(val)
+        self.pos += 1;
+        Ok(())
     }
 
-    fn parse_value(&mut self) -> Result<JsonValue, GltfError> {
+    #[inline]
+    fn exit_container(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// Parses a JSON string with zero heap allocation when unescaped.
+    fn parse_string(&mut self) -> Result<JsonStr<'a>, GltfError> {
+        if self.peek() != Some(b'"') {
+            return Err(GltfError::JsonSyntaxError("expected string"));
+        }
+        self.pos += 1;
+        let start = self.pos;
+        let src = self.src;
+        let len = src.len();
+
+        while self.pos < len {
+            let b = src[self.pos];
+            if b == b'"' {
+                let s = &self.str_src[start..self.pos];
+                self.pos += 1;
+                return Ok(JsonStr::Borrowed(s));
+            }
+            if b == b'\\' {
+                let mut out = String::with_capacity(self.pos - start + 16);
+                out.push_str(&self.str_src[start..self.pos]);
+                return self.parse_string_escaped(out).map(JsonStr::Owned);
+            }
+            if b < 0x20 {
+                return Err(GltfError::JsonSyntaxError("unescaped control char"));
+            }
+            self.pos += 1;
+        }
+        Err(GltfError::JsonSyntaxError("unterminated string"))
+    }
+
+    fn parse_string_escaped(&mut self, mut out: String) -> Result<String, GltfError> {
+        let src = self.src;
+        let len = src.len();
+        while self.pos < len {
+            let b = src[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                if self.pos >= len {
+                    return Err(GltfError::JsonSyntaxError("unterminated escape"));
+                }
+                let esc = src[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        if self.pos + 4 > len {
+                            return Err(GltfError::JsonSyntaxError("truncated unicode escape"));
+                        }
+                        let hex = core::str::from_utf8(&src[self.pos..self.pos + 4])
+                            .map_err(|_| GltfError::JsonSyntaxError("bad unicode escape"))?;
+                        let code = u32::from_str_radix(hex, 16)
+                            .map_err(|_| GltfError::JsonSyntaxError("bad unicode hex"))?;
+                        self.pos += 4;
+                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    }
+                    _ => return Err(GltfError::JsonSyntaxError("unknown escape")),
+                }
+            } else if b < 0x20 {
+                return Err(GltfError::JsonSyntaxError("unescaped control char"));
+            } else {
+                let seg_start = self.pos;
+                self.pos += 1;
+                while self.pos < len {
+                    let nb = src[self.pos];
+                    if nb == b'"' || nb == b'\\' || nb < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                out.push_str(&self.str_src[seg_start..self.pos]);
+            }
+        }
+        Err(GltfError::JsonSyntaxError("unterminated string"))
+    }
+
+    /// Validates and skips a JSON string with zero heap allocation.
+    fn skip_string(&mut self) -> Result<(), GltfError> {
+        self.pos += 1; // '"'
+        let src = self.src;
+        let len = src.len();
+        while self.pos < len {
+            let b = src[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(());
+            }
+            if b == b'\\' {
+                if self.pos >= len {
+                    return Err(GltfError::JsonSyntaxError("unterminated escape"));
+                }
+                let esc = src[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                    b'u' => {
+                        if self.pos + 4 > len {
+                            return Err(GltfError::JsonSyntaxError("truncated unicode escape"));
+                        }
+                        for i in 0..4 {
+                            if !src[self.pos + i].is_ascii_hexdigit() {
+                                return Err(GltfError::JsonSyntaxError("bad unicode hex"));
+                            }
+                        }
+                        self.pos += 4;
+                    }
+                    _ => return Err(GltfError::JsonSyntaxError("unknown escape")),
+                }
+            } else if b < 0x20 {
+                return Err(GltfError::JsonSyntaxError("unescaped control char"));
+            }
+        }
+        Err(GltfError::JsonSyntaxError("unterminated string"))
+    }
+
+    /// Validates and parses a JSON number into `f64`, fast-pathing common integers
+    /// and short decimals without calling `str::parse::<f64>()`.
+    fn parse_number_f64(&mut self) -> Result<f64, GltfError> {
+        let src = self.src;
+        let len = src.len();
+        let start = self.pos;
+        let neg = if self.pos < len && src[self.pos] == b'-' {
+            self.pos += 1;
+            true
+        } else {
+            false
+        };
+
+        let digit_start = self.pos;
+        let mut mantissa: u64 = 0;
+        let mut sig_digits: u32 = 0;
+        let mut overflow = false;
+        while self.pos < len && src[self.pos].is_ascii_digit() {
+            let d = (src[self.pos] - b'0') as u64;
+            if mantissa != 0 || d != 0 {
+                sig_digits += 1;
+                if sig_digits <= 15 {
+                    mantissa = mantissa * 10 + d;
+                } else {
+                    overflow = true;
+                }
+            }
+            self.pos += 1;
+        }
+        if self.pos == digit_start {
+            return Err(GltfError::JsonSyntaxError("expected digit"));
+        }
+
+        let mut frac_digits: usize = 0;
+        if self.pos < len && src[self.pos] == b'.' {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while self.pos < len && src[self.pos].is_ascii_digit() {
+                let d = (src[self.pos] - b'0') as u64;
+                if mantissa != 0 || d != 0 {
+                    sig_digits += 1;
+                    if sig_digits <= 15 {
+                        mantissa = mantissa * 10 + d;
+                    } else {
+                        overflow = true;
+                    }
+                }
+                frac_digits += 1;
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(GltfError::JsonSyntaxError("expected fraction digit"));
+            }
+        }
+
+        let mut has_exp = false;
+        if self.pos < len && matches!(src[self.pos], b'e' | b'E') {
+            has_exp = true;
+            self.pos += 1;
+            if self.pos < len && matches!(src[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.pos < len && src[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(GltfError::JsonSyntaxError("expected exponent digit"));
+            }
+        }
+
+        if !has_exp && !overflow && frac_digits < POW10_F64.len() {
+            let mut val = mantissa as f64;
+            if frac_digits > 0 {
+                val /= POW10_F64[frac_digits];
+            }
+            return Ok(if neg { -val } else { val });
+        }
+
+        let s = &self.str_src[start..self.pos];
+        let num = s
+            .parse::<f64>()
+            .map_err(|_| GltfError::JsonSyntaxError("invalid float"))?;
+        if !num.is_finite() {
+            return Err(GltfError::JsonSyntaxError("non-finite number"));
+        }
+        Ok(num)
+    }
+
+    /// Fast path for non-negative integer fields (`byteOffset`, `count`, indices, etc.).
+    fn parse_opt_usize(&mut self) -> Result<Option<usize>, GltfError> {
         self.skip_ws();
-        let b = self
-            .peek()
-            .ok_or(GltfError::JsonSyntaxError("unexpected EOF"))?;
-        match b {
-            b'{' => self.parse_object(),
-            b'[' => self.parse_array(),
-            b'"' => self.parse_string().map(JsonValue::String),
-            b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
-            b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
-            b'n' => self.parse_literal(b"null", JsonValue::Null),
-            b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => Err(GltfError::JsonSyntaxError("unexpected token")),
+        match self.peek() {
+            Some(b'0'..=b'9') => {
+                let src = self.src;
+                let len = src.len();
+                let start = self.pos;
+                let mut acc: u64 = 0;
+                let mut digits = 0usize;
+                while self.pos < len && src[self.pos].is_ascii_digit() {
+                    if digits < 15 {
+                        acc = acc * 10 + (src[self.pos] - b'0') as u64;
+                    }
+                    digits += 1;
+                    self.pos += 1;
+                }
+                let next = self.peek();
+                if digits <= 15 && !matches!(next, Some(b'.' | b'e' | b'E')) {
+                    if acc <= usize::MAX as u64 {
+                        return Ok(Some(acc as usize));
+                    }
+                    return Ok(None);
+                }
+                // Rewind and parse as general float number (handles `1.0`, `1e3`, etc.).
+                self.pos = start;
+                let n = self.parse_number_f64()?;
+                if n.is_finite() && n >= 0.0 && n <= usize::MAX as f64 {
+                    Ok(Some(n as usize))
+                } else {
+                    Ok(None)
+                }
+            }
+            Some(b'-') => {
+                let n = self.parse_number_f64()?;
+                if n.is_finite() && n >= 0.0 && n <= usize::MAX as f64 {
+                    Ok(Some(n as usize))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => {
+                self.skip_value()?;
+                Ok(None)
+            }
         }
     }
 
-    fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, GltfError> {
+    fn parse_opt_u32(&mut self) -> Result<Option<u32>, GltfError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'0'..=b'9') => {
+                let src = self.src;
+                let len = src.len();
+                let start = self.pos;
+                let mut acc: u64 = 0;
+                let mut digits = 0usize;
+                while self.pos < len && src[self.pos].is_ascii_digit() {
+                    if digits < 10 {
+                        acc = acc * 10 + (src[self.pos] - b'0') as u64;
+                    }
+                    digits += 1;
+                    self.pos += 1;
+                }
+                let next = self.peek();
+                if digits <= 10 && !matches!(next, Some(b'.' | b'e' | b'E')) {
+                    if acc <= u32::MAX as u64 {
+                        return Ok(Some(acc as u32));
+                    }
+                    return Ok(None);
+                }
+                self.pos = start;
+                let n = self.parse_number_f64()?;
+                if n.is_finite() && n >= 0.0 && n <= u32::MAX as f64 {
+                    Ok(Some(n as u32))
+                } else {
+                    Ok(None)
+                }
+            }
+            Some(b'-') => {
+                let n = self.parse_number_f64()?;
+                if n.is_finite() && n >= 0.0 && n <= u32::MAX as f64 {
+                    Ok(Some(n as u32))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => {
+                self.skip_value()?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn parse_opt_f32(&mut self) -> Result<Option<f32>, GltfError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'-' | b'0'..=b'9') => Ok(Some(self.parse_number_f64()? as f32)),
+            _ => {
+                self.skip_value()?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn parse_opt_bool(&mut self) -> Result<Option<bool>, GltfError> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b't') => {
+                self.expect_literal(b"true")?;
+                Ok(Some(true))
+            }
+            Some(b'f') => {
+                self.expect_literal(b"false")?;
+                Ok(Some(false))
+            }
+            _ => {
+                self.skip_value()?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn parse_opt_string(&mut self) -> Result<Option<JsonStr<'a>>, GltfError> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            Ok(Some(self.parse_string()?))
+        } else {
+            self.skip_value()?;
+            Ok(None)
+        }
+    }
+
+    fn parse_opt_f32_array<const N: usize>(&mut self) -> Result<Option<[f32; N]>, GltfError> {
+        self.skip_ws();
+        if self.peek() != Some(b'[') {
+            self.skip_value()?;
+            return Ok(None);
+        }
+        self.enter_container()?;
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.exit_container();
+            return Ok(None);
+        }
+        let mut out = [0.0f32; N];
+        let mut count = 0usize;
+        let mut valid = true;
+        loop {
+            if count < N {
+                if let Some(v) = self.parse_opt_f32()? {
+                    out[count] = v;
+                } else {
+                    valid = false;
+                }
+            } else {
+                self.skip_value()?;
+            }
+            count += 1;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    self.exit_container();
+                    return Ok(if valid && count >= N { Some(out) } else { None });
+                }
+                _ => return Err(GltfError::JsonSyntaxError("expected ',' or ']'")),
+            }
+        }
+    }
+
+    fn parse_opt_usize_vec(&mut self) -> Result<Vec<usize>, GltfError> {
+        self.skip_ws();
+        if self.peek() != Some(b'[') {
+            self.skip_value()?;
+            return Ok(Vec::new());
+        }
+        self.enter_container()?;
+        self.skip_ws();
+        let mut out = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.exit_container();
+            return Ok(out);
+        }
+        loop {
+            if let Some(idx) = self.parse_opt_usize()? {
+                out.push(idx);
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    self.exit_container();
+                    return Ok(out);
+                }
+                _ => return Err(GltfError::JsonSyntaxError("expected ',' or ']'")),
+            }
+        }
+    }
+
+    #[inline]
+    fn expect_literal(&mut self, lit: &[u8]) -> Result<(), GltfError> {
         if self.src.get(self.pos..self.pos + lit.len()) == Some(lit) {
             self.pos += lit.len();
-            Ok(val)
+            Ok(())
         } else {
             Err(GltfError::JsonSyntaxError("invalid literal"))
         }
     }
 
-    fn parse_object(&mut self) -> Result<JsonValue, GltfError> {
-        self.depth += 1;
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(GltfError::TooDeepNesting);
-        }
-        self.pos += 1; // '{'
+    /// Validates and skips any JSON value with zero heap allocation.
+    fn skip_value(&mut self) -> Result<(), GltfError> {
         self.skip_ws();
-        let mut entries = Vec::new();
+        let b = self
+            .peek()
+            .ok_or(GltfError::JsonSyntaxError("unexpected EOF"))?;
+        match b {
+            b'{' => {
+                self.enter_container()?;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    self.exit_container();
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    if self.peek() != Some(b'"') {
+                        return Err(GltfError::JsonSyntaxError("expected object key"));
+                    }
+                    self.skip_string()?;
+                    self.skip_ws();
+                    if self.peek() != Some(b':') {
+                        return Err(GltfError::JsonSyntaxError("expected ':'"));
+                    }
+                    self.pos += 1;
+                    self.skip_value()?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b'}') => {
+                            self.pos += 1;
+                            self.exit_container();
+                            return Ok(());
+                        }
+                        _ => return Err(GltfError::JsonSyntaxError("expected ',' or '}'")),
+                    }
+                }
+            }
+            b'[' => {
+                self.enter_container()?;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    self.exit_container();
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value()?;
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            self.exit_container();
+                            return Ok(());
+                        }
+                        _ => return Err(GltfError::JsonSyntaxError("expected ',' or ']'")),
+                    }
+                }
+            }
+            b'"' => self.skip_string(),
+            b't' => self.expect_literal(b"true"),
+            b'f' => self.expect_literal(b"false"),
+            b'n' => self.expect_literal(b"null"),
+            b'-' | b'0'..=b'9' => {
+                let _ = self.parse_number_f64()?;
+                Ok(())
+            }
+            _ => Err(GltfError::JsonSyntaxError("unexpected token")),
+        }
+    }
+
+    /// Helper to iterate object fields with key/colon/comma syntax validation.
+    fn parse_object_fields<F>(&mut self, mut on_field: F) -> Result<(), GltfError>
+    where
+        F: FnMut(&mut Self, JsonStr<'a>) -> Result<(), GltfError>,
+    {
+        self.enter_container()?;
+        self.skip_ws();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            self.depth -= 1;
-            return Ok(JsonValue::Object(entries));
+            self.exit_container();
+            return Ok(());
         }
         loop {
             self.skip_ws();
@@ -795,152 +1455,764 @@ impl<'a> JsonParser<'a> {
                 return Err(GltfError::JsonSyntaxError("expected ':'"));
             }
             self.pos += 1;
-            let val = self.parse_value()?;
-            entries.push((key, val));
+            on_field(self, key)?;
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b'}') => {
                     self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(JsonValue::Object(entries));
+                    self.exit_container();
+                    return Ok(());
                 }
                 _ => return Err(GltfError::JsonSyntaxError("expected ',' or '}'")),
             }
         }
     }
 
-    fn parse_array(&mut self) -> Result<JsonValue, GltfError> {
-        self.depth += 1;
-        if self.depth > MAX_JSON_DEPTH {
-            return Err(GltfError::TooDeepNesting);
-        }
-        self.pos += 1; // '['
+    /// Helper to iterate array elements with comma/bracket syntax validation.
+    fn parse_array_elems<F>(&mut self, mut on_elem: F) -> Result<(), GltfError>
+    where
+        F: FnMut(&mut Self) -> Result<(), GltfError>,
+    {
+        self.enter_container()?;
         self.skip_ws();
-        let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            self.depth -= 1;
-            return Ok(JsonValue::Array(items));
+            self.exit_container();
+            return Ok(());
         }
         loop {
-            let val = self.parse_value()?;
-            items.push(val);
+            self.skip_ws();
+            on_elem(self)?;
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(JsonValue::Array(items));
+                    self.exit_container();
+                    return Ok(());
                 }
                 _ => return Err(GltfError::JsonSyntaxError("expected ',' or ']'")),
             }
         }
     }
 
-    fn parse_string(&mut self) -> Result<String, GltfError> {
-        self.pos += 1; // '"'
-        let mut out = String::new();
-        while self.pos < self.src.len() {
-            let b = self.src[self.pos];
-            self.pos += 1;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    if self.pos >= self.src.len() {
-                        return Err(GltfError::JsonSyntaxError("unterminated escape"));
-                    }
-                    let esc = self.src[self.pos];
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            if self.pos + 4 > self.src.len() {
-                                return Err(GltfError::JsonSyntaxError("truncated unicode escape"));
-                            }
-                            let hex = core::str::from_utf8(&self.src[self.pos..self.pos + 4])
-                                .map_err(|_| GltfError::JsonSyntaxError("bad unicode escape"))?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| GltfError::JsonSyntaxError("bad unicode hex"))?;
-                            self.pos += 4;
-                            if let Some(ch) = char::from_u32(code) {
-                                out.push(ch);
-                            } else {
-                                out.push('\u{FFFD}');
-                            }
-                        }
-                        _ => return Err(GltfError::JsonSyntaxError("unknown escape")),
-                    }
-                }
-                0x00..=0x1F => return Err(GltfError::JsonSyntaxError("unescaped control char")),
-                _ if b < 0x80 => out.push(b as char),
-                _ => {
-                    // Multi-byte UTF-8 sequence (input is already validated UTF-8).
-                    let start = self.pos - 1;
-                    while self.pos < self.src.len() && (self.src[self.pos] & 0xC0) == 0x80 {
-                        self.pos += 1;
-                    }
-                    let s = core::str::from_utf8(&self.src[start..self.pos])
-                        .map_err(|_| GltfError::InvalidJsonUtf8)?;
-                    out.push_str(s);
-                }
+    fn parse_gltf_root(&mut self) -> Result<RawGltf<'a>, GltfError> {
+        let mut raw = RawGltf::new();
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            self.skip_value()?;
+            self.skip_ws();
+            if self.pos != self.src.len() {
+                return Err(GltfError::JsonSyntaxError("trailing characters"));
             }
+            return Ok(raw);
         }
-        Err(GltfError::JsonSyntaxError("unterminated string"))
-    }
 
-    fn parse_number(&mut self) -> Result<JsonValue, GltfError> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        let digit_start = self.pos;
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
-        }
-        if self.pos == digit_start {
-            return Err(GltfError::JsonSyntaxError("expected digit"));
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            let frac_start = self.pos;
-            while let Some(b'0'..=b'9') = self.peek() {
-                self.pos += 1;
+        let mut seen_asset = false;
+        let mut seen_bvs = false;
+        let mut seen_accs = false;
+        let mut seen_mats = false;
+        let mut seen_meshes = false;
+        let mut seen_nodes = false;
+        let mut seen_scene = false;
+        let mut seen_scenes = false;
+        let mut seen_skins = false;
+        let mut seen_anims = false;
+
+        self.parse_object_fields(|p, key| {
+            match key.as_str() {
+                "asset" if !seen_asset => {
+                    seen_asset = true;
+                    raw.has_asset = true;
+                    p.skip_ws();
+                    if p.peek() == Some(b'{') {
+                        p.parse_object_fields(|p, k| match k.as_str() {
+                            "version" if raw.asset_version.is_none() => {
+                                if let Some(s) = p.parse_opt_string()? {
+                                    raw.asset_version = Some(s.into_string());
+                                }
+                                Ok(())
+                            }
+                            "generator" if raw.generator.is_none() => {
+                                if let Some(s) = p.parse_opt_string()? {
+                                    raw.generator = Some(s.into_string());
+                                }
+                                Ok(())
+                            }
+                            _ => p.skip_value(),
+                        })?;
+                    } else {
+                        p.skip_value()?;
+                    }
+                }
+                "bufferViews" if !seen_bvs => {
+                    seen_bvs = true;
+                    p.skip_ws();
+                    if p.peek() == Some(b'[') {
+                        p.parse_array_elems(|p| {
+                            if p.peek() == Some(b'{') {
+                                let mut bv = RawBufferView {
+                                    byte_offset: 0,
+                                    byte_length: None,
+                                    byte_stride: None,
+                                };
+                                let mut got_off = false;
+                                let mut got_stride = false;
+                                p.parse_object_fields(|p, k| match k.as_str() {
+                                    "byteOffset" if !got_off => {
+                                        got_off = true;
+                                        if let Some(v) = p.parse_opt_usize()? {
+                                            bv.byte_offset = v;
+                                        }
+                                        Ok(())
+                                    }
+                                    "byteLength" if bv.byte_length.is_none() => {
+                                        bv.byte_length = p.parse_opt_usize()?;
+                                        Ok(())
+                                    }
+                                    "byteStride" if !got_stride => {
+                                        got_stride = true;
+                                        bv.byte_stride = p.parse_opt_usize()?;
+                                        Ok(())
+                                    }
+                                    _ => p.skip_value(),
+                                })?;
+                                raw.buffer_views.push(bv);
+                            } else {
+                                p.skip_value()?;
+                                raw.buffer_views.push(RawBufferView {
+                                    byte_offset: 0,
+                                    byte_length: None,
+                                    byte_stride: None,
+                                });
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        p.skip_value()?;
+                    }
+                }
+                "accessors" if !seen_accs => {
+                    seen_accs = true;
+                    p.skip_ws();
+                    if p.peek() == Some(b'[') {
+                        p.parse_array_elems(|p| {
+                            if p.peek() == Some(b'{') {
+                                let mut acc = RawAccessor {
+                                    buffer_view: None,
+                                    byte_offset: 0,
+                                    component_type: None,
+                                    count: None,
+                                    ty: None,
+                                    normalized: false,
+                                };
+                                let mut got_bv = false;
+                                let mut got_off = false;
+                                let mut got_norm = false;
+                                p.parse_object_fields(|p, k| match k.as_str() {
+                                    "bufferView" if !got_bv => {
+                                        got_bv = true;
+                                        acc.buffer_view = p.parse_opt_usize()?;
+                                        Ok(())
+                                    }
+                                    "byteOffset" if !got_off => {
+                                        got_off = true;
+                                        if let Some(v) = p.parse_opt_usize()? {
+                                            acc.byte_offset = v;
+                                        }
+                                        Ok(())
+                                    }
+                                    "componentType" if acc.component_type.is_none() => {
+                                        acc.component_type = p.parse_opt_u32()?;
+                                        Ok(())
+                                    }
+                                    "count" if acc.count.is_none() => {
+                                        acc.count = p.parse_opt_usize()?;
+                                        Ok(())
+                                    }
+                                    "type" if acc.ty.is_none() => {
+                                        acc.ty = p.parse_opt_string()?;
+                                        Ok(())
+                                    }
+                                    "normalized" if !got_norm => {
+                                        got_norm = true;
+                                        if let Some(b) = p.parse_opt_bool()? {
+                                            acc.normalized = b;
+                                        }
+                                        Ok(())
+                                    }
+                                    _ => p.skip_value(),
+                                })?;
+                                raw.accessors.push(acc);
+                            } else {
+                                p.skip_value()?;
+                                raw.accessors.push(RawAccessor {
+                                    buffer_view: None,
+                                    byte_offset: 0,
+                                    component_type: None,
+                                    count: None,
+                                    ty: None,
+                                    normalized: false,
+                                });
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        p.skip_value()?;
+                    }
+                }
+                "materials" if !seen_mats => {
+                    seen_mats = true;
+                    p.skip_ws();
+                    if p.peek() == Some(b'[') {
+                        p.parse_array_elems(|p| {
+                            let mut m = GltfPbrMaterial::default();
+                            if p.peek() == Some(b'{') {
+                                let mut got_name = false;
+                                let mut got_pbr = false;
+                                let mut got_em = false;
+                                let mut got_mode = false;
+                                let mut got_cut = false;
+                                let mut got_ds = false;
+                                p.parse_object_fields(|p, k| match k.as_str() {
+                                    "name" if !got_name => {
+                                        got_name = true;
+                                        if let Some(s) = p.parse_opt_string()? {
+                                            m.name = s.into_string();
+                                        }
+                                        Ok(())
+                                    }
+                                    "pbrMetallicRoughness" if !got_pbr => {
+                                        got_pbr = true;
+                                        p.skip_ws();
+                                        if p.peek() == Some(b'{') {
+                                            let mut got_bc = false;
+                                            let mut got_mf = false;
+                                            let mut got_rf = false;
+                                            p.parse_object_fields(|p, pk| match pk.as_str() {
+                                                "baseColorFactor" if !got_bc => {
+                                                    got_bc = true;
+                                                    if let Some(bc) = p.parse_opt_f32_array::<4>()? {
+                                                        m.base_color_factor = bc;
+                                                    }
+                                                    Ok(())
+                                                }
+                                                "metallicFactor" if !got_mf => {
+                                                    got_mf = true;
+                                                    if let Some(mf) = p.parse_opt_f32()? {
+                                                        m.metallic_factor = mf;
+                                                    }
+                                                    Ok(())
+                                                }
+                                                "roughnessFactor" if !got_rf => {
+                                                    got_rf = true;
+                                                    if let Some(rf) = p.parse_opt_f32()? {
+                                                        m.roughness_factor = rf;
+                                                    }
+                                                    Ok(())
+                                                }
+                                                _ => p.skip_value(),
+                                            })?;
+                                        } else {
+                                            p.skip_value()?;
+                                        }
+                                        Ok(())
+                                    }
+                                    "emissiveFactor" if !got_em => {
+                                        got_em = true;
+                                        if let Some(em) = p.parse_opt_f32_array::<3>()? {
+                                            m.emissive_factor = em;
+                                        }
+                                        Ok(())
+                                    }
+                                    "alphaMode" if !got_mode => {
+                                        got_mode = true;
+                                        if let Some(mode) = p.parse_opt_string()? {
+                                            m.alpha_mode = match mode.as_str() {
+                                                "MASK" => GltfAlphaMode::Mask,
+                                                "BLEND" => GltfAlphaMode::Blend,
+                                                _ => GltfAlphaMode::Opaque,
+                                            };
+                                        }
+                                        Ok(())
+                                    }
+                                    "alphaCutoff" if !got_cut => {
+                                        got_cut = true;
+                                        if let Some(c) = p.parse_opt_f32()? {
+                                            m.alpha_cutoff = c;
+                                        }
+                                        Ok(())
+                                    }
+                                    "doubleSided" if !got_ds => {
+                                        got_ds = true;
+                                        if let Some(ds) = p.parse_opt_bool()? {
+                                            m.double_sided = ds;
+                                        }
+                                        Ok(())
+                                    }
+                                    _ => p.skip_value(),
+                                })?;
+                            } else {
+                                p.skip_value()?;
+                            }
+                            raw.materials.push(m);
+                            Ok(())
+                        })?;
+                    } else {
+                        p.skip_value()?;
+                    }
+                }
+                "meshes" if !seen_meshes => {
+                    seen_meshes = true;
+                    p.skip_ws();
+                    if p.peek() == Some(b'[') {
+                        p.parse_array_elems(|p| {
+                            let mut mesh = RawMesh {
+                                name: String::new(),
+                                primitives: Vec::new(),
+                            };
+                            if p.peek() == Some(b'{') {
+                                let mut got_name = false;
+                                let mut got_prims = false;
+                                p.parse_object_fields(|p, k| match k.as_str() {
+                                    "name" if !got_name => {
+                                        got_name = true;
+                                        if let Some(s) = p.parse_opt_string()? {
+                                            mesh.name = s.into_string();
+                                        }
+                                        Ok(())
+                                    }
+                                    "primitives" if !got_prims => {
+                                        got_prims = true;
+                                        p.skip_ws();
+                                        if p.peek() == Some(b'[') {
+                                            p.parse_array_elems(|p| {
+                                                let mut prim = RawPrimitive {
+                                                    has_attributes: false,
+                                                    pos_acc: None,
+                                                    norm_acc: None,
+                                                    uv_acc: None,
+                                                    indices_acc: None,
+                                                    material_index: None,
+                                                };
+                                                if p.peek() == Some(b'{') {
+                                                    let mut got_idx = false;
+                                                    let mut got_mat = false;
+                                                    p.parse_object_fields(|p, pk| match pk.as_str() {
+                                                        "attributes" if !prim.has_attributes => {
+                                                            prim.has_attributes = true;
+                                                            p.skip_ws();
+                                                            if p.peek() == Some(b'{') {
+                                                                p.parse_object_fields(|p, ak| {
+                                                                    match ak.as_str() {
+                                                                        "POSITION"
+                                                                            if prim
+                                                                                .pos_acc
+                                                                                .is_none() =>
+                                                                        {
+                                                                            prim.pos_acc =
+                                                                                p.parse_opt_usize()?;
+                                                                            Ok(())
+                                                                        }
+                                                                        "NORMAL"
+                                                                            if prim
+                                                                                .norm_acc
+                                                                                .is_none() =>
+                                                                        {
+                                                                            prim.norm_acc =
+                                                                                p.parse_opt_usize()?;
+                                                                            Ok(())
+                                                                        }
+                                                                        "TEXCOORD_0"
+                                                                            if prim
+                                                                                .uv_acc
+                                                                                .is_none() =>
+                                                                        {
+                                                                            prim.uv_acc =
+                                                                                p.parse_opt_usize()?;
+                                                                            Ok(())
+                                                                        }
+                                                                        _ => p.skip_value(),
+                                                                    }
+                                                                })?;
+                                                            } else {
+                                                                p.skip_value()?;
+                                                            }
+                                                            Ok(())
+                                                        }
+                                                        "indices" if !got_idx => {
+                                                            got_idx = true;
+                                                            prim.indices_acc =
+                                                                p.parse_opt_usize()?;
+                                                            Ok(())
+                                                        }
+                                                        "material" if !got_mat => {
+                                                            got_mat = true;
+                                                            prim.material_index =
+                                                                p.parse_opt_usize()?;
+                                                            Ok(())
+                                                        }
+                                                        _ => p.skip_value(),
+                                                    })?;
+                                                } else {
+                                                    p.skip_value()?;
+                                                }
+                                                mesh.primitives.push(prim);
+                                                Ok(())
+                                            })?;
+                                        } else {
+                                            p.skip_value()?;
+                                        }
+                                        Ok(())
+                                    }
+                                    _ => p.skip_value(),
+                                })?;
+                            } else {
+                                p.skip_value()?;
+                            }
+                            raw.meshes.push(mesh);
+                            Ok(())
+                        })?;
+                    } else {
+                        p.skip_value()?;
+                    }
+                }
+                "nodes" if !seen_nodes => {
+                    seen_nodes = true;
+                    p.skip_ws();
+                    if p.peek() == Some(b'[') {
+                        p.parse_array_elems(|p| {
+                            let mut node = GltfNode::default();
+                            if p.peek() == Some(b'{') {
+                                let mut got_name = false;
+                                let mut got_mesh = false;
+                                let mut got_skin = false;
+                                let mut got_children = false;
+                                let mut got_t = false;
+                                let mut got_r = false;
+                                let mut got_s = false;
+                                let mut got_m = false;
+                                p.parse_object_fields(|p, k| match k.as_str() {
+                                    "name" if !got_name => {
+                                        got_name = true;
+                                        if let Some(s) = p.parse_opt_string()? {
+                                            node.name = s.into_string();
+                                        }
+                                        Ok(())
+                                    }
+                                    "mesh" if !got_mesh => {
+                                        got_mesh = true;
+                                        node.mesh = p.parse_opt_usize()?;
+                                        Ok(())
+                                    }
+                                    "skin" if !got_skin => {
+                                        got_skin = true;
+                                        node.skin = p.parse_opt_usize()?;
+                                        Ok(())
+                                    }
+                                    "children" if !got_children => {
+                                        got_children = true;
+                                        node.children = p.parse_opt_usize_vec()?;
+                                        Ok(())
+                                    }
+                                    "translation" if !got_t => {
+                                        got_t = true;
+                                        if let Some(t) = p.parse_opt_f32_array::<3>()? {
+                                            node.translation = t;
+                                        }
+                                        Ok(())
+                                    }
+                                    "rotation" if !got_r => {
+                                        got_r = true;
+                                        if let Some(r) = p.parse_opt_f32_array::<4>()? {
+                                            node.rotation = fast_quat_normalize(r);
+                                        }
+                                        Ok(())
+                                    }
+                                    "scale" if !got_s => {
+                                        got_s = true;
+                                        if let Some(s) = p.parse_opt_f32_array::<3>()? {
+                                            node.scale = s;
+                                        }
+                                        Ok(())
+                                    }
+                                    "matrix" if !got_m => {
+                                        got_m = true;
+                                        if let Some(m16) = p.parse_opt_f32_array::<16>()? {
+                                            node.matrix = Some([
+                                                [m16[0], m16[1], m16[2], m16[3]],
+                                                [m16[4], m16[5], m16[6], m16[7]],
+                                                [m16[8], m16[9], m16[10], m16[11]],
+                                                [m16[12], m16[13], m16[14], m16[15]],
+                                            ]);
+                                        }
+                                        Ok(())
+                                    }
+                                    _ => p.skip_value(),
+                                })?;
+                            } else {
+                                p.skip_value()?;
+                            }
+                            raw.nodes.push(node);
+                            Ok(())
+                        })?;
+                    } else {
+                        p.skip_value()?;
+                    }
+                }
+                "scene" if !seen_scene => {
+                    seen_scene = true;
+                    raw.scene_idx = p.parse_opt_usize()?;
+                }
+                "scenes" if !seen_scenes => {
+                    seen_scenes = true;
+                    p.skip_ws();
+                    if p.peek() == Some(b'[') {
+                        p.parse_array_elems(|p| {
+                            let mut sc_nodes = Vec::new();
+                            if p.peek() == Some(b'{') {
+                                let mut got_nodes = false;
+                                p.parse_object_fields(|p, k| match k.as_str() {
+                                    "nodes" if !got_nodes => {
+                                        got_nodes = true;
+                                        sc_nodes = p.parse_opt_usize_vec()?;
+                                        Ok(())
+                                    }
+                                    _ => p.skip_value(),
+                                })?;
+                            } else {
+                                p.skip_value()?;
+                            }
+                            raw.scenes.push(sc_nodes);
+                            Ok(())
+                        })?;
+                    } else {
+                        p.skip_value()?;
+                    }
+                }
+                "skins" if !seen_skins => {
+                    seen_skins = true;
+                    p.skip_ws();
+                    if p.peek() == Some(b'[') {
+                        p.parse_array_elems(|p| {
+                            let mut skin = RawSkin {
+                                name: String::new(),
+                                skeleton: None,
+                                joints: Vec::new(),
+                                ibm_acc: None,
+                            };
+                            if p.peek() == Some(b'{') {
+                                let mut got_name = false;
+                                let mut got_skel = false;
+                                let mut got_joints = false;
+                                let mut got_ibm = false;
+                                p.parse_object_fields(|p, k| match k.as_str() {
+                                    "name" if !got_name => {
+                                        got_name = true;
+                                        if let Some(s) = p.parse_opt_string()? {
+                                            skin.name = s.into_string();
+                                        }
+                                        Ok(())
+                                    }
+                                    "skeleton" if !got_skel => {
+                                        got_skel = true;
+                                        skin.skeleton = p.parse_opt_usize()?;
+                                        Ok(())
+                                    }
+                                    "joints" if !got_joints => {
+                                        got_joints = true;
+                                        skin.joints = p.parse_opt_usize_vec()?;
+                                        Ok(())
+                                    }
+                                    "inverseBindMatrices" if !got_ibm => {
+                                        got_ibm = true;
+                                        skin.ibm_acc = p.parse_opt_usize()?;
+                                        Ok(())
+                                    }
+                                    _ => p.skip_value(),
+                                })?;
+                            } else {
+                                p.skip_value()?;
+                            }
+                            raw.skins.push(skin);
+                            Ok(())
+                        })?;
+                    } else {
+                        p.skip_value()?;
+                    }
+                }
+                "animations" if !seen_anims => {
+                    seen_anims = true;
+                    p.skip_ws();
+                    if p.peek() == Some(b'[') {
+                        p.parse_array_elems(|p| {
+                            let mut anim = RawAnimation {
+                                name: String::new(),
+                                samplers: Vec::new(),
+                                channels: Vec::new(),
+                            };
+                            if p.peek() == Some(b'{') {
+                                let mut got_name = false;
+                                let mut got_samplers = false;
+                                let mut got_channels = false;
+                                p.parse_object_fields(|p, k| match k.as_str() {
+                                    "name" if !got_name => {
+                                        got_name = true;
+                                        if let Some(s) = p.parse_opt_string()? {
+                                            anim.name = s.into_string();
+                                        }
+                                        Ok(())
+                                    }
+                                    "samplers" if !got_samplers => {
+                                        got_samplers = true;
+                                        p.skip_ws();
+                                        if p.peek() == Some(b'[') {
+                                            p.parse_array_elems(|p| {
+                                                let mut samp = RawAnimSampler {
+                                                    input: None,
+                                                    output: None,
+                                                    interpolation: GltfInterpolation::Linear,
+                                                };
+                                                if p.peek() == Some(b'{') {
+                                                    let mut got_in = false;
+                                                    let mut got_out = false;
+                                                    let mut got_interp = false;
+                                                    p.parse_object_fields(|p, sk| match sk.as_str() {
+                                                        "input" if !got_in => {
+                                                            got_in = true;
+                                                            samp.input = p.parse_opt_usize()?;
+                                                            Ok(())
+                                                        }
+                                                        "output" if !got_out => {
+                                                            got_out = true;
+                                                            samp.output = p.parse_opt_usize()?;
+                                                            Ok(())
+                                                        }
+                                                        "interpolation" if !got_interp => {
+                                                            got_interp = true;
+                                                            if let Some(s) = p.parse_opt_string()? {
+                                                                samp.interpolation =
+                                                                    match s.as_str() {
+                                                                        "STEP" => {
+                                                                            GltfInterpolation::Step
+                                                                        }
+                                                                        "CUBICSPLINE" => {
+                                                                            GltfInterpolation::CubicSpline
+                                                                        }
+                                                                        _ => {
+                                                                            GltfInterpolation::Linear
+                                                                        }
+                                                                    };
+                                                            }
+                                                            Ok(())
+                                                        }
+                                                        _ => p.skip_value(),
+                                                    })?;
+                                                } else {
+                                                    p.skip_value()?;
+                                                }
+                                                anim.samplers.push(samp);
+                                                Ok(())
+                                            })?;
+                                        } else {
+                                            p.skip_value()?;
+                                        }
+                                        Ok(())
+                                    }
+                                    "channels" if !got_channels => {
+                                        got_channels = true;
+                                        p.skip_ws();
+                                        if p.peek() == Some(b'[') {
+                                            p.parse_array_elems(|p| {
+                                                let mut ch = RawAnimChannel {
+                                                    sampler: None,
+                                                    target_node: None,
+                                                    path: None,
+                                                };
+                                                if p.peek() == Some(b'{') {
+                                                    let mut got_samp = false;
+                                                    let mut got_target = false;
+                                                    p.parse_object_fields(|p, ck| match ck.as_str() {
+                                                        "sampler" if !got_samp => {
+                                                            got_samp = true;
+                                                            ch.sampler = p.parse_opt_usize()?;
+                                                            Ok(())
+                                                        }
+                                                        "target" if !got_target => {
+                                                            got_target = true;
+                                                            p.skip_ws();
+                                                            if p.peek() == Some(b'{') {
+                                                                let mut got_node = false;
+                                                                let mut got_path = false;
+                                                                p.parse_object_fields(|p, tk| {
+                                                                    match tk.as_str() {
+                                                                        "node" if !got_node => {
+                                                                            got_node = true;
+                                                                            ch.target_node = p
+                                                                                .parse_opt_usize()?;
+                                                                            Ok(())
+                                                                        }
+                                                                        "path" if !got_path => {
+                                                                            got_path = true;
+                                                                            if let Some(ps) = p
+                                                                                .parse_opt_string()?
+                                                                            {
+                                                                                ch.path = match ps
+                                                                                    .as_str()
+                                                                                {
+                                                                                    "translation" => Some(GltfAnimPath::Translation),
+                                                                                    "rotation" => Some(GltfAnimPath::Rotation),
+                                                                                    "scale" => Some(GltfAnimPath::Scale),
+                                                                                    "weights" => Some(GltfAnimPath::Weights),
+                                                                                    _ => None,
+                                                                                };
+                                                                            }
+                                                                            Ok(())
+                                                                        }
+                                                                        _ => p.skip_value(),
+                                                                    }
+                                                                })?;
+                                                            } else {
+                                                                p.skip_value()?;
+                                                            }
+                                                            Ok(())
+                                                        }
+                                                        _ => p.skip_value(),
+                                                    })?;
+                                                } else {
+                                                    p.skip_value()?;
+                                                }
+                                                anim.channels.push(ch);
+                                                Ok(())
+                                            })?;
+                                        } else {
+                                            p.skip_value()?;
+                                        }
+                                        Ok(())
+                                    }
+                                    _ => p.skip_value(),
+                                })?;
+                            } else {
+                                p.skip_value()?;
+                            }
+                            raw.animations.push(anim);
+                            Ok(())
+                        })?;
+                    } else {
+                        p.skip_value()?;
+                    }
+                }
+                _ => p.skip_value()?,
             }
-            if self.pos == frac_start {
-                return Err(GltfError::JsonSyntaxError("expected fraction digit"));
-            }
+            Ok(())
+        })?;
+
+        self.skip_ws();
+        if self.pos != self.src.len() {
+            return Err(GltfError::JsonSyntaxError("trailing characters"));
         }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let exp_start = self.pos;
-            while let Some(b'0'..=b'9') = self.peek() {
-                self.pos += 1;
-            }
-            if self.pos == exp_start {
-                return Err(GltfError::JsonSyntaxError("expected exponent digit"));
-            }
-        }
-        let s = core::str::from_utf8(&self.src[start..self.pos])
-            .map_err(|_| GltfError::JsonSyntaxError("bad number"))?;
-        let num = s
-            .parse::<f64>()
-            .map_err(|_| GltfError::JsonSyntaxError("invalid float"))?;
-        if !num.is_finite() {
-            return Err(GltfError::JsonSyntaxError("non-finite number"));
-        }
-        Ok(JsonValue::Number(num))
+        Ok(raw)
     }
 }
 
@@ -997,6 +2269,7 @@ struct AccessorDesc {
     normalized: bool,
 }
 
+#[inline]
 fn component_byte_size(component_type: u32) -> Result<usize, GltfError> {
     match component_type {
         COMP_I8 | COMP_U8 => Ok(1),
@@ -1006,33 +2279,36 @@ fn component_byte_size(component_type: u32) -> Result<usize, GltfError> {
     }
 }
 
+#[inline]
 fn read_le_u32(bytes: &[u8], off: usize) -> Option<u32> {
     let slice = bytes.get(off..off.checked_add(4)?)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+#[inline]
 fn read_le_f32(bytes: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
 }
 
+#[inline]
 fn read_component_as_f32(bytes: &[u8], off: usize, comp: u32, normalized: bool) -> f32 {
     match comp {
         COMP_F32 => read_le_f32(bytes, off),
         COMP_U8 => {
             let v = bytes[off] as f32;
-            if normalized { v / 255.0 } else { v }
+            if normalized { v * (1.0 / 255.0) } else { v }
         }
         COMP_I8 => {
             let v = (bytes[off] as i8) as f32;
-            if normalized { (v / 127.0).max(-1.0) } else { v }
+            if normalized { (v * (1.0 / 127.0)).max(-1.0) } else { v }
         }
         COMP_U16 => {
             let v = u16::from_le_bytes([bytes[off], bytes[off + 1]]) as f32;
-            if normalized { v / 65535.0 } else { v }
+            if normalized { v * (1.0 / 65535.0) } else { v }
         }
         COMP_I16 => {
             let v = i16::from_le_bytes([bytes[off], bytes[off + 1]]) as f32;
-            if normalized { (v / 32767.0).max(-1.0) } else { v }
+            if normalized { (v * (1.0 / 32767.0)).max(-1.0) } else { v }
         }
         COMP_U32 => u32::from_le_bytes([
             bytes[off],
@@ -1108,12 +2384,28 @@ impl<'a> BinaryContext<'a> {
     fn read_scalar_f32(&self, acc_idx: usize) -> Result<Vec<f32>, GltfError> {
         let (slice, base_off, stride, acc) =
             self.resolve_accessor_slice(acc_idx, AccessorType::Scalar)?;
+        if acc.count == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::with_capacity(acc.count);
+        if acc.component_type == COMP_F32 {
+            if stride == 4 {
+                let data = &slice[base_off..base_off + acc.count * 4];
+                out.extend(
+                    data.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                );
+            } else {
+                for i in 0..acc.count {
+                    out.push(read_le_f32(slice, base_off + i * stride));
+                }
+            }
+            return Ok(out);
+        }
         for i in 0..acc.count {
-            let off = base_off + i * stride;
             out.push(read_component_as_f32(
                 slice,
-                off,
+                base_off + i * stride,
                 acc.component_type,
                 acc.normalized,
             ));
@@ -1124,8 +2416,32 @@ impl<'a> BinaryContext<'a> {
     fn read_vec2_f32(&self, acc_idx: usize) -> Result<Vec<[f32; 2]>, GltfError> {
         let (slice, base_off, stride, acc) =
             self.resolve_accessor_slice(acc_idx, AccessorType::Vec2)?;
-        let cs = component_byte_size(acc.component_type)?;
+        if acc.count == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::with_capacity(acc.count);
+        if acc.component_type == COMP_F32 {
+            if stride == 8 {
+                let data = &slice[base_off..base_off + acc.count * 8];
+                out.extend(data.chunks_exact(8).map(|c| {
+                    [
+                        f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                        f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                    ]
+                }));
+            } else {
+                for i in 0..acc.count {
+                    let off = base_off + i * stride;
+                    let c = &slice[off..off + 8];
+                    out.push([
+                        f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                        f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                    ]);
+                }
+            }
+            return Ok(out);
+        }
+        let cs = component_byte_size(acc.component_type)?;
         for i in 0..acc.count {
             let off = base_off + i * stride;
             out.push([
@@ -1139,8 +2455,34 @@ impl<'a> BinaryContext<'a> {
     fn read_vec3_f32(&self, acc_idx: usize) -> Result<Vec<[f32; 3]>, GltfError> {
         let (slice, base_off, stride, acc) =
             self.resolve_accessor_slice(acc_idx, AccessorType::Vec3)?;
-        let cs = component_byte_size(acc.component_type)?;
+        if acc.count == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::with_capacity(acc.count);
+        if acc.component_type == COMP_F32 {
+            if stride == 12 {
+                let data = &slice[base_off..base_off + acc.count * 12];
+                out.extend(data.chunks_exact(12).map(|c| {
+                    [
+                        f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                        f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                        f32::from_le_bytes([c[8], c[9], c[10], c[11]]),
+                    ]
+                }));
+            } else {
+                for i in 0..acc.count {
+                    let off = base_off + i * stride;
+                    let c = &slice[off..off + 12];
+                    out.push([
+                        f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                        f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                        f32::from_le_bytes([c[8], c[9], c[10], c[11]]),
+                    ]);
+                }
+            }
+            return Ok(out);
+        }
+        let cs = component_byte_size(acc.component_type)?;
         for i in 0..acc.count {
             let off = base_off + i * stride;
             out.push([
@@ -1158,9 +2500,36 @@ impl<'a> BinaryContext<'a> {
             .get(acc_idx)
             .ok_or(GltfError::AccessorOutOfBounds { index: acc_idx })?;
         let (slice, base_off, stride, acc) = self.resolve_accessor_slice(acc_idx, acc.ty)?;
-        let cs = component_byte_size(acc.component_type)?;
+        if acc.count == 0 {
+            return Ok(Vec::new());
+        }
         let comps = acc.ty.num_components();
-        let mut out = Vec::with_capacity(acc.count * comps);
+        let total = acc
+            .count
+            .checked_mul(comps)
+            .ok_or(GltfError::AccessorOutOfBounds { index: acc_idx })?;
+        let mut out = Vec::with_capacity(total);
+        if acc.component_type == COMP_F32 {
+            let elem_bytes = comps * 4;
+            if stride == elem_bytes {
+                let data = &slice[base_off..base_off + total * 4];
+                out.extend(
+                    data.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                );
+            } else {
+                for i in 0..acc.count {
+                    let off = base_off + i * stride;
+                    out.extend(
+                        slice[off..off + elem_bytes]
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                    );
+                }
+            }
+            return Ok(out);
+        }
+        let cs = component_byte_size(acc.component_type)?;
         for i in 0..acc.count {
             let off = base_off + i * stride;
             for c in 0..comps {
@@ -1178,21 +2547,55 @@ impl<'a> BinaryContext<'a> {
     fn read_indices_u32(&self, acc_idx: usize) -> Result<Vec<u32>, GltfError> {
         let (slice, base_off, stride, acc) =
             self.resolve_accessor_slice(acc_idx, AccessorType::Scalar)?;
+        if acc.count == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::with_capacity(acc.count);
-        for i in 0..acc.count {
-            let off = base_off + i * stride;
-            let idx = match acc.component_type {
-                COMP_U8 => slice[off] as u32,
-                COMP_U16 => u16::from_le_bytes([slice[off], slice[off + 1]]) as u32,
-                COMP_U32 => u32::from_le_bytes([
-                    slice[off],
-                    slice[off + 1],
-                    slice[off + 2],
-                    slice[off + 3],
-                ]),
-                other => return Err(GltfError::UnsupportedComponentType(other)),
-            };
-            out.push(idx);
+        match acc.component_type {
+            COMP_U16 => {
+                if stride == 2 {
+                    let data = &slice[base_off..base_off + acc.count * 2];
+                    out.extend(
+                        data.chunks_exact(2)
+                            .map(|c| u16::from_le_bytes([c[0], c[1]]) as u32),
+                    );
+                } else {
+                    for i in 0..acc.count {
+                        let off = base_off + i * stride;
+                        out.push(u16::from_le_bytes([slice[off], slice[off + 1]]) as u32);
+                    }
+                }
+            }
+            COMP_U32 => {
+                if stride == 4 {
+                    let data = &slice[base_off..base_off + acc.count * 4];
+                    out.extend(
+                        data.chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                    );
+                } else {
+                    for i in 0..acc.count {
+                        let off = base_off + i * stride;
+                        out.push(u32::from_le_bytes([
+                            slice[off],
+                            slice[off + 1],
+                            slice[off + 2],
+                            slice[off + 3],
+                        ]));
+                    }
+                }
+            }
+            COMP_U8 => {
+                if stride == 1 {
+                    let data = &slice[base_off..base_off + acc.count];
+                    out.extend(data.iter().map(|&b| b as u32));
+                } else {
+                    for i in 0..acc.count {
+                        out.push(slice[base_off + i * stride] as u32);
+                    }
+                }
+            }
+            other => return Err(GltfError::UnsupportedComponentType(other)),
         }
         Ok(out)
     }
@@ -1203,16 +2606,47 @@ impl<'a> BinaryContext<'a> {
         if acc.component_type != COMP_F32 {
             return Err(GltfError::UnsupportedComponentType(acc.component_type));
         }
+        if acc.count == 0 {
+            return Ok(Vec::new());
+        }
         let mut out = Vec::with_capacity(acc.count);
-        for i in 0..acc.count {
-            let off = base_off + i * stride;
-            let mut m = [[0.0f32; 4]; 4];
-            for col in 0..4 {
-                for row in 0..4 {
-                    m[col][row] = read_le_f32(slice, off + (col * 4 + row) * 4);
-                }
+        #[inline]
+        fn decode_mat4(c: &[u8]) -> [[f32; 4]; 4] {
+            [
+                [
+                    f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                    f32::from_le_bytes([c[8], c[9], c[10], c[11]]),
+                    f32::from_le_bytes([c[12], c[13], c[14], c[15]]),
+                ],
+                [
+                    f32::from_le_bytes([c[16], c[17], c[18], c[19]]),
+                    f32::from_le_bytes([c[20], c[21], c[22], c[23]]),
+                    f32::from_le_bytes([c[24], c[25], c[26], c[27]]),
+                    f32::from_le_bytes([c[28], c[29], c[30], c[31]]),
+                ],
+                [
+                    f32::from_le_bytes([c[32], c[33], c[34], c[35]]),
+                    f32::from_le_bytes([c[36], c[37], c[38], c[39]]),
+                    f32::from_le_bytes([c[40], c[41], c[42], c[43]]),
+                    f32::from_le_bytes([c[44], c[45], c[46], c[47]]),
+                ],
+                [
+                    f32::from_le_bytes([c[48], c[49], c[50], c[51]]),
+                    f32::from_le_bytes([c[52], c[53], c[54], c[55]]),
+                    f32::from_le_bytes([c[56], c[57], c[58], c[59]]),
+                    f32::from_le_bytes([c[60], c[61], c[62], c[63]]),
+                ],
+            ]
+        }
+        if stride == 64 {
+            let data = &slice[base_off..base_off + acc.count * 64];
+            out.extend(data.chunks_exact(64).map(decode_mat4));
+        } else {
+            for i in 0..acc.count {
+                let off = base_off + i * stride;
+                out.push(decode_mat4(&slice[off..off + 64]));
             }
-            out.push(m);
         }
         Ok(out)
     }
@@ -1222,24 +2656,12 @@ impl<'a> BinaryContext<'a> {
 // 6. Top-Level `.glb` Parser Entrypoint
 // ============================================================================
 
-fn parse_f32_array<const N: usize>(val: &JsonValue) -> Option<[f32; N]> {
-    let arr = val.as_array()?;
-    if arr.len() < N {
-        return None;
-    }
-    let mut out = [0.0f32; N];
-    for i in 0..N {
-        out[i] = arr[i].as_f32()?;
-    }
-    Some(out)
-}
-
 /// Parses a binary glTF 2.0 (`.glb`) container into a [`GltfWebScene`].
 ///
 /// Validates the 12-byte header (`"glTF"`, version `2`, total length), slices
 /// the mandatory `JSON` chunk and optional `BIN` chunk with overflow-safe
 /// bounds checks, and extracts meshes, PBR materials, node hierarchy, skins,
-/// and animation channels.
+/// and animation channels using a single-pass zero-DOM streaming JSON parser.
 pub fn parse_glb(bytes: &[u8]) -> Result<GltfWebScene, GltfError> {
     if bytes.len() < GLB_HEADER_LEN {
         return Err(GltfError::TooShort);
@@ -1313,78 +2735,51 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GltfWebScene, GltfError> {
     let json_str = core::str::from_utf8(json_bytes)
         .map_err(|_| GltfError::InvalidJsonUtf8)?
         .trim_end_matches(|c| c == ' ' || c == '\0');
-    let root = JsonParser::new(json_str).parse_root()?;
+    let raw = StreamingJson::new(json_str).parse_gltf_root()?;
 
-    // Asset header
-    let asset = root
-        .get("asset")
-        .ok_or(GltfError::JsonSyntaxError("missing asset object"))?;
-    let asset_version = asset
-        .get("version")
-        .and_then(JsonValue::as_str)
-        .ok_or(GltfError::JsonSyntaxError("missing asset.version"))?
-        .to_string();
-    let generator = asset
-        .get("generator")
-        .and_then(JsonValue::as_str)
-        .map(ToString::to_string);
+    // Asset header validation
+    if !raw.has_asset {
+        return Err(GltfError::JsonSyntaxError("missing asset object"));
+    }
+    let asset_version = raw
+        .asset_version
+        .ok_or(GltfError::JsonSyntaxError("missing asset.version"))?;
+    let generator = raw.generator;
 
-    // Parse bufferViews
-    let mut buffer_views = Vec::new();
-    if let Some(arr) = root.get("bufferViews").and_then(JsonValue::as_array) {
-        for bv in arr {
-            let byte_offset = bv
-                .get("byteOffset")
-                .and_then(JsonValue::as_usize)
-                .unwrap_or(0);
-            let byte_length = bv
-                .get("byteLength")
-                .and_then(JsonValue::as_usize)
-                .ok_or(GltfError::JsonSyntaxError("bufferView missing byteLength"))?;
-            let byte_stride = bv.get("byteStride").and_then(JsonValue::as_usize);
-            buffer_views.push(BufferViewDesc {
-                byte_offset,
-                byte_length,
-                byte_stride,
-            });
-        }
+    // Validate bufferViews
+    let mut buffer_views = Vec::with_capacity(raw.buffer_views.len());
+    for bv in raw.buffer_views {
+        let byte_length = bv
+            .byte_length
+            .ok_or(GltfError::JsonSyntaxError("bufferView missing byteLength"))?;
+        buffer_views.push(BufferViewDesc {
+            byte_offset: bv.byte_offset,
+            byte_length,
+            byte_stride: bv.byte_stride,
+        });
     }
 
-    // Parse accessors
-    let mut accessors = Vec::new();
-    if let Some(arr) = root.get("accessors").and_then(JsonValue::as_array) {
-        for acc in arr {
-            let buffer_view = acc.get("bufferView").and_then(JsonValue::as_usize);
-            let byte_offset = acc
-                .get("byteOffset")
-                .and_then(JsonValue::as_usize)
-                .unwrap_or(0);
-            let component_type = acc
-                .get("componentType")
-                .and_then(JsonValue::as_u32)
-                .ok_or(GltfError::JsonSyntaxError("accessor missing componentType"))?;
-            let count = acc
-                .get("count")
-                .and_then(JsonValue::as_usize)
-                .ok_or(GltfError::JsonSyntaxError("accessor missing count"))?;
-            let ty_str = acc
-                .get("type")
-                .and_then(JsonValue::as_str)
-                .ok_or(GltfError::JsonSyntaxError("accessor missing type"))?;
-            let ty = AccessorType::from_str(ty_str)?;
-            let normalized = acc
-                .get("normalized")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
-            accessors.push(AccessorDesc {
-                buffer_view,
-                byte_offset,
-                component_type,
-                count,
-                ty,
-                normalized,
-            });
-        }
+    // Validate accessors
+    let mut accessors = Vec::with_capacity(raw.accessors.len());
+    for acc in raw.accessors {
+        let component_type = acc
+            .component_type
+            .ok_or(GltfError::JsonSyntaxError("accessor missing componentType"))?;
+        let count = acc
+            .count
+            .ok_or(GltfError::JsonSyntaxError("accessor missing count"))?;
+        let ty_str = acc
+            .ty
+            .ok_or(GltfError::JsonSyntaxError("accessor missing type"))?;
+        let ty = AccessorType::from_str(ty_str.as_str())?;
+        accessors.push(AccessorDesc {
+            buffer_view: acc.buffer_view,
+            byte_offset: acc.byte_offset,
+            component_type,
+            count,
+            ty,
+            normalized: acc.normalized,
+        });
     }
 
     let bin_ctx = BinaryContext {
@@ -1393,301 +2788,157 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GltfWebScene, GltfError> {
         accessors,
     };
 
-    // Parse materials
-    let mut materials = Vec::new();
-    if let Some(arr) = root.get("materials").and_then(JsonValue::as_array) {
-        for mat in arr {
-            let mut m = GltfPbrMaterial {
-                name: mat
-                    .get("name")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                ..GltfPbrMaterial::default()
-            };
-            if let Some(pbr) = mat.get("pbrMetallicRoughness") {
-                if let Some(bc) = pbr.get("baseColorFactor").and_then(parse_f32_array::<4>) {
-                    m.base_color_factor = bc;
-                }
-                if let Some(mf) = pbr.get("metallicFactor").and_then(JsonValue::as_f32) {
-                    m.metallic_factor = mf;
-                }
-                if let Some(rf) = pbr.get("roughnessFactor").and_then(JsonValue::as_f32) {
-                    m.roughness_factor = rf;
-                }
-            }
-            if let Some(em) = mat.get("emissiveFactor").and_then(parse_f32_array::<3>) {
-                m.emissive_factor = em;
-            }
-            if let Some(mode) = mat.get("alphaMode").and_then(JsonValue::as_str) {
-                m.alpha_mode = match mode {
-                    "MASK" => GltfAlphaMode::Mask,
-                    "BLEND" => GltfAlphaMode::Blend,
-                    _ => GltfAlphaMode::Opaque,
-                };
-            }
-            if let Some(cutoff) = mat.get("alphaCutoff").and_then(JsonValue::as_f32) {
-                m.alpha_cutoff = cutoff;
-            }
-            if let Some(ds) = mat.get("doubleSided").and_then(JsonValue::as_bool) {
-                m.double_sided = ds;
-            }
-            materials.push(m);
-        }
-    }
+    let materials = raw.materials;
 
-    // Parse meshes
-    let mut meshes = Vec::new();
-    if let Some(arr) = root.get("meshes").and_then(JsonValue::as_array) {
-        for mesh_val in arr {
-            let name = mesh_val
-                .get("name")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string();
-            let mut primitives = Vec::new();
-            if let Some(prims) = mesh_val.get("primitives").and_then(JsonValue::as_array) {
-                for prim_val in prims {
-                    let attrs = prim_val
-                        .get("attributes")
-                        .ok_or(GltfError::JsonSyntaxError("primitive missing attributes"))?;
-                    let positions = if let Some(pos_idx) =
-                        attrs.get("POSITION").and_then(JsonValue::as_usize)
-                    {
-                        bin_ctx.read_vec3_f32(pos_idx)?
-                    } else {
-                        Vec::new()
-                    };
-                    let indices = if let Some(idx_acc) =
-                        prim_val.get("indices").and_then(JsonValue::as_usize)
-                    {
-                        bin_ctx.read_indices_u32(idx_acc)?
-                    } else {
-                        (0..positions.len() as u32).collect()
-                    };
-                    let normals = if let Some(norm_idx) =
-                        attrs.get("NORMAL").and_then(JsonValue::as_usize)
-                    {
-                        bin_ctx.read_vec3_f32(norm_idx)?
-                    } else {
-                        compute_flat_normals(&positions, &indices)
-                    };
-                    let uvs = if let Some(uv_idx) =
-                        attrs.get("TEXCOORD_0").and_then(JsonValue::as_usize)
-                    {
-                        bin_ctx.read_vec2_f32(uv_idx)?
-                    } else {
-                        Vec::new()
-                    };
-                    let material_index = prim_val.get("material").and_then(JsonValue::as_usize);
-                    primitives.push(GltfPrimitive {
-                        positions,
-                        normals,
-                        uvs,
-                        indices,
-                        material_index,
-                    });
-                }
+    // Decode meshes
+    let mut meshes = Vec::with_capacity(raw.meshes.len());
+    for raw_mesh in raw.meshes {
+        let mut primitives = Vec::with_capacity(raw_mesh.primitives.len());
+        for prim in raw_mesh.primitives {
+            if !prim.has_attributes {
+                return Err(GltfError::JsonSyntaxError("primitive missing attributes"));
             }
-            meshes.push(GltfMesh { name, primitives });
-        }
-    }
-
-    // Parse nodes
-    let mut nodes = Vec::new();
-    if let Some(arr) = root.get("nodes").and_then(JsonValue::as_array) {
-        for node_val in arr {
-            let mut node = GltfNode {
-                name: node_val
-                    .get("name")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                mesh: node_val.get("mesh").and_then(JsonValue::as_usize),
-                skin: node_val.get("skin").and_then(JsonValue::as_usize),
-                ..GltfNode::default()
-            };
-            if let Some(ch_arr) = node_val.get("children").and_then(JsonValue::as_array) {
-                for ch in ch_arr {
-                    if let Some(idx) = ch.as_usize() {
-                        node.children.push(idx);
-                    }
-                }
-            }
-            if let Some(t) = node_val.get("translation").and_then(parse_f32_array::<3>) {
-                node.translation = t;
-            }
-            if let Some(r) = node_val.get("rotation").and_then(parse_f32_array::<4>) {
-                node.rotation = quat_normalize(r);
-            }
-            if let Some(s) = node_val.get("scale").and_then(parse_f32_array::<3>) {
-                node.scale = s;
-            }
-            if let Some(m16) = node_val.get("matrix").and_then(parse_f32_array::<16>) {
-                node.matrix = Some([
-                    [m16[0], m16[1], m16[2], m16[3]],
-                    [m16[4], m16[5], m16[6], m16[7]],
-                    [m16[8], m16[9], m16[10], m16[11]],
-                    [m16[12], m16[13], m16[14], m16[15]],
-                ]);
-            }
-            nodes.push(node);
-        }
-    }
-
-    // Populate parent back-links and validate hierarchy (no OOB indices or cycles).
-    let node_count = nodes.len();
-    let mut child_links: Vec<(usize, usize)> = Vec::new();
-    for (p_idx, node) in nodes.iter().enumerate() {
-        for &c_idx in &node.children {
-            if c_idx >= node_count || c_idx == p_idx {
-                return Err(GltfError::InvalidHierarchy);
-            }
-            child_links.push((p_idx, c_idx));
-        }
-    }
-    for (p_idx, c_idx) in child_links {
-        if nodes[c_idx].parent.is_some() {
-            return Err(GltfError::InvalidHierarchy);
-        }
-        nodes[c_idx].parent = Some(p_idx);
-    }
-    // Cycle detection via parent-chain walk bounded by `node_count`.
-    for i in 0..node_count {
-        let mut cur = nodes[i].parent;
-        let mut steps = 0usize;
-        while let Some(p) = cur {
-            steps += 1;
-            if steps > node_count {
-                return Err(GltfError::InvalidHierarchy);
-            }
-            cur = nodes[p].parent;
-        }
-    }
-
-    // Parse default scene root nodes
-    let mut root_nodes = Vec::new();
-    let scene_idx = root.get("scene").and_then(JsonValue::as_usize).unwrap_or(0);
-    if let Some(scenes) = root.get("scenes").and_then(JsonValue::as_array) {
-        if let Some(sc) = scenes.get(scene_idx) {
-            if let Some(rn) = sc.get("nodes").and_then(JsonValue::as_array) {
-                for n in rn {
-                    if let Some(idx) = n.as_usize() {
-                        if idx >= node_count {
-                            return Err(GltfError::InvalidHierarchy);
-                        }
-                        root_nodes.push(idx);
-                    }
-                }
-            }
-        }
-    }
-
-    // Parse skins
-    let mut skins = Vec::new();
-    if let Some(arr) = root.get("skins").and_then(JsonValue::as_array) {
-        for skin_val in arr {
-            let name = skin_val
-                .get("name")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string();
-            let skeleton = skin_val.get("skeleton").and_then(JsonValue::as_usize);
-            let mut joints = Vec::new();
-            if let Some(j_arr) = skin_val.get("joints").and_then(JsonValue::as_array) {
-                for j in j_arr {
-                    if let Some(idx) = j.as_usize() {
-                        joints.push(idx);
-                    }
-                }
-            }
-            let inverse_bind_matrices = if let Some(ibm_acc) = skin_val
-                .get("inverseBindMatrices")
-                .and_then(JsonValue::as_usize)
-            {
-                bin_ctx.read_mat4_f32(ibm_acc)?
+            let positions = if let Some(pos_idx) = prim.pos_acc {
+                bin_ctx.read_vec3_f32(pos_idx)?
             } else {
-                vec![mat4_identity(); joints.len()]
+                Vec::new()
             };
-            skins.push(GltfSkin {
-                name,
-                skeleton,
-                joints,
-                inverse_bind_matrices,
+            let indices = if let Some(idx_acc) = prim.indices_acc {
+                bin_ctx.read_indices_u32(idx_acc)?
+            } else {
+                (0..positions.len() as u32).collect()
+            };
+            let normals = if let Some(norm_idx) = prim.norm_acc {
+                bin_ctx.read_vec3_f32(norm_idx)?
+            } else {
+                compute_flat_normals(&positions, &indices)
+            };
+            let uvs = if let Some(uv_idx) = prim.uv_acc {
+                bin_ctx.read_vec2_f32(uv_idx)?
+            } else {
+                Vec::new()
+            };
+            primitives.push(GltfPrimitive {
+                positions,
+                normals,
+                uvs,
+                indices,
+                material_index: prim.material_index,
             });
         }
+        meshes.push(GltfMesh {
+            name: raw_mesh.name,
+            primitives,
+        });
     }
 
-    // Parse animations -> flattened GltfAnimChannel list
-    let mut anim_channels = Vec::new();
-    if let Some(arr) = root.get("animations").and_then(JsonValue::as_array) {
-        for anim_val in arr {
-            let anim_name = anim_val
-                .get("name")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string();
-            let samplers = anim_val
-                .get("samplers")
-                .and_then(JsonValue::as_array)
-                .unwrap_or(&[]);
-            let channels = anim_val
-                .get("channels")
-                .and_then(JsonValue::as_array)
-                .unwrap_or(&[]);
-
-            for ch in channels {
-                let Some(sampler_idx) = ch.get("sampler").and_then(JsonValue::as_usize) else {
-                    continue;
-                };
-                let Some(sampler) = samplers.get(sampler_idx) else {
-                    continue;
-                };
-                let Some(target) = ch.get("target") else {
-                    continue;
-                };
-                let Some(target_node) = target.get("node").and_then(JsonValue::as_usize) else {
-                    continue;
-                };
-                let Some(path_str) = target.get("path").and_then(JsonValue::as_str) else {
-                    continue;
-                };
-                let path = match path_str {
-                    "translation" => GltfAnimPath::Translation,
-                    "rotation" => GltfAnimPath::Rotation,
-                    "scale" => GltfAnimPath::Scale,
-                    "weights" => GltfAnimPath::Weights,
-                    _ => continue,
-                };
-                let interpolation = match sampler
-                    .get("interpolation")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("LINEAR")
-                {
-                    "STEP" => GltfInterpolation::Step,
-                    "CUBICSPLINE" => GltfInterpolation::CubicSpline,
-                    _ => GltfInterpolation::Linear,
-                };
-                let input_acc = sampler
-                    .get("input")
-                    .and_then(JsonValue::as_usize)
-                    .ok_or(GltfError::JsonSyntaxError("sampler missing input"))?;
-                let output_acc = sampler
-                    .get("output")
-                    .and_then(JsonValue::as_usize)
-                    .ok_or(GltfError::JsonSyntaxError("sampler missing output"))?;
-
-                let times = bin_ctx.read_scalar_f32(input_acc)?;
-                let values = bin_ctx.read_flat_f32(output_acc)?;
-                anim_channels.push(GltfAnimChannel {
-                    animation_name: anim_name.clone(),
-                    target_node,
-                    path,
-                    interpolation,
-                    times,
-                    values,
-                });
+    // Populate parent back-links and validate hierarchy in O(N) (no OOB, multi-parent, or cycles).
+    let mut nodes = raw.nodes;
+    let node_count = nodes.len();
+    if node_count > 0 {
+        let mut parents: Vec<Option<usize>> = vec![None; node_count];
+        for (p_idx, node) in nodes.iter().enumerate() {
+            for &c_idx in &node.children {
+                if c_idx >= node_count || c_idx == p_idx || parents[c_idx].is_some() {
+                    return Err(GltfError::InvalidHierarchy);
+                }
+                parents[c_idx] = Some(p_idx);
             }
+        }
+        for i in 0..node_count {
+            nodes[i].parent = parents[i];
+        }
+        // O(N) 3-color cycle detection: 0 = unvisited, 1 = on current path, 2 = verified acyclic.
+        let mut state = vec![0u8; node_count];
+        for start in 0..node_count {
+            if state[start] != 0 {
+                continue;
+            }
+            let mut cur = Some(start);
+            while let Some(u) = cur {
+                match state[u] {
+                    0 => {
+                        state[u] = 1;
+                        cur = parents[u];
+                    }
+                    1 => return Err(GltfError::InvalidHierarchy),
+                    _ => break,
+                }
+            }
+            let mut mark = Some(start);
+            while let Some(u) = mark {
+                if state[u] == 1 {
+                    state[u] = 2;
+                    mark = parents[u];
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Validate default scene root nodes
+    let mut root_nodes = Vec::new();
+    let scene_idx = raw.scene_idx.unwrap_or(0);
+    if let Some(sc_nodes) = raw.scenes.get(scene_idx) {
+        root_nodes.reserve(sc_nodes.len());
+        for &idx in sc_nodes {
+            if idx >= node_count {
+                return Err(GltfError::InvalidHierarchy);
+            }
+            root_nodes.push(idx);
+        }
+    }
+
+    // Decode skins
+    let mut skins = Vec::with_capacity(raw.skins.len());
+    for raw_skin in raw.skins {
+        let inverse_bind_matrices = if let Some(ibm_acc) = raw_skin.ibm_acc {
+            bin_ctx.read_mat4_f32(ibm_acc)?
+        } else {
+            vec![mat4_identity(); raw_skin.joints.len()]
+        };
+        skins.push(GltfSkin {
+            name: raw_skin.name,
+            skeleton: raw_skin.skeleton,
+            joints: raw_skin.joints,
+            inverse_bind_matrices,
+        });
+    }
+
+    // Decode animations
+    let mut anim_channels = Vec::new();
+    for raw_anim in raw.animations {
+        for ch in raw_anim.channels {
+            let Some(sampler_idx) = ch.sampler else {
+                continue;
+            };
+            let Some(sampler) = raw_anim.samplers.get(sampler_idx) else {
+                continue;
+            };
+            let Some(target_node) = ch.target_node else {
+                continue;
+            };
+            let Some(path) = ch.path else {
+                continue;
+            };
+            let input_acc = sampler
+                .input
+                .ok_or(GltfError::JsonSyntaxError("sampler missing input"))?;
+            let output_acc = sampler
+                .output
+                .ok_or(GltfError::JsonSyntaxError("sampler missing output"))?;
+
+            let times = bin_ctx.read_scalar_f32(input_acc)?;
+            let values = bin_ctx.read_flat_f32(output_acc)?;
+            anim_channels.push(GltfAnimChannel {
+                animation_name: raw_anim.name.clone(),
+                target_node,
+                path,
+                interpolation: sampler.interpolation,
+                times,
+                values,
+            });
         }
     }
 
