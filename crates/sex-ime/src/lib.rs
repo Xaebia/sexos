@@ -86,7 +86,10 @@ impl CandidatePopup {
         if self.count >= PAGE {
             return;
         }
-        let n = word.len().min(48);
+        let mut n = word.len().min(48);
+        while n > 0 && !word.is_char_boundary(n) {
+            n -= 1;
+        }
         self.buf[self.count][..n].copy_from_slice(&word.as_bytes()[..n]);
         self.lens[self.count] = n as u8;
         self.count += 1;
@@ -131,36 +134,41 @@ impl Pinyin {
     pub fn candidate_popup(&self) -> CandidatePopup {
         let mut popup = CandidatePopup::empty(self.page, 0);
         let words = self.entry().map_or("", |e| e.0);
-        let total = words.split(' ').filter(|w| !w.is_empty()).count();
-        for w in self.candidates() {
-            popup.push(w);
+        let start = self.page.saturating_mul(PAGE);
+        let end = start.saturating_add(PAGE);
+        let mut total = 0usize;
+        for w in words.split(' ') {
+            if w.is_empty() {
+                continue;
+            }
+            if total >= start && total < end {
+                popup.push(w);
+            }
+            total += 1;
         }
         popup.total = total;
         popup.has_prev = self.page > 0;
-        popup.has_next = (self.page + 1) * PAGE < total;
+        popup.has_next = end < total;
         popup
     }
 
     /// The dictionary entry the candidates come from: the longest run of leading
     /// syllables (at most two) that has words, and how many letters it covers.
     fn entry(&self) -> Option<(&'static str, usize)> {
-        let mut ends = [0usize; PREEDIT_MAX];
+        let mut ends = [0usize; 2];
         let n = syllables::split(self.preedit(), &mut ends);
-        if n == 0 { return None; }
-        let mut key = [0u8; PREEDIT_MAX + 8];
-        for take in (1..=n.min(2)).rev() {
-            let mut k = 0;
-            let mut from = 0;
-            for &end in &ends[..take] {
-                if k != 0 { key[k] = b'-'; k += 1; }
-                let part = &self.preedit[from..end];
-                key[k..k + part.len()].copy_from_slice(part);
-                k += part.len();
-                from = end;
-            }
-            if let Some(words) = lookup(core::str::from_utf8(&key[..k]).ok()?) { return Some((words, ends[take - 1])); }
+        if n == 0 {
+            return None;
         }
-        None
+        if n >= 2 {
+            let e0 = ends[0];
+            let e1 = ends[1];
+            if let Some(words) = dict::lookup_pair_bytes(&self.preedit[..e0], &self.preedit[e0..e1]) {
+                return Some((words, e1));
+            }
+        }
+        let e0 = ends[0];
+        dict::lookup_single_bytes(&self.preedit[..e0]).map(|words| (words, e0))
     }
 
     /// The candidates on the current page, in order (up to [`PAGE`]).
@@ -201,10 +209,9 @@ impl Pinyin {
             Input::Space => self.choose(0),
             Input::Digit(d @ 1..=9) => self.choose(d as usize - 1),
             Input::Enter => {
-                let mut letters = [0u8; PREEDIT_MAX];
-                let n = self.len;
-                letters[..n].copy_from_slice(&self.preedit[..n]);
-                self.set_commit(core::str::from_utf8(&letters[..n]).unwrap_or(""));
+                let n = self.len.min(COMMIT_MAX);
+                self.commit[..n].copy_from_slice(&self.preedit[..n]);
+                self.commit_len = n;
                 self.len = 0; self.page = 0;
                 Outcome::Commit
             }

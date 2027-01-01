@@ -60,11 +60,10 @@ pub enum Typed {
 
 /// How many layouts a person can switch between.
 pub const MAX_CHOSEN: usize = 8;
-const CODES: usize = 0x80;
 const _: () = assert!(layouts::ALL.len() <= u8::MAX as usize);
 
 pub struct Keyboard {
-    table: [[Sym; 4]; CODES],
+    layout_idx: u8,
     chosen: [u8; MAX_CHOSEN],
     chosen_len: usize,
     active: usize,
@@ -83,44 +82,45 @@ pub struct Keyboard {
     ready: bool,
 }
 
-fn decode_level(c: char) -> Sym {
-    if ('\u{300}'..='\u{36f}').contains(&c) { Sym::Dead(c) } else if c == '\0' { Sym::None } else { Sym::Char(c) }
+pub(crate) const fn decode_level(c: char) -> Sym {
+    if c >= '\u{300}' && c <= '\u{36f}' {
+        Sym::Dead(c)
+    } else if c == '\0' {
+        Sym::None
+    } else {
+        Sym::Char(c)
+    }
 }
 
 impl Keyboard {
     /// US layout alone, loaded on first use.
     pub const fn new() -> Self {
         Self {
-            table: [[Sym::None; 4]; CODES], chosen: [0; MAX_CHOSEN], chosen_len: 1, active: 0,
+            layout_idx: 0, chosen: [0; MAX_CHOSEN], chosen_len: 1, active: 0,
             alt_gr_composes: true, shift: 0, ctrl: 0, alt: false, alt_gr: false, caps: false,
             dead: None, composing: false, compose: ['\0'; 3], compose_len: 0, ready: false,
         }
     }
-    fn ready(&mut self) { if !self.ready { self.choose(["us"]); } }
-
-    /// Fills the table for layout `index` of [`layouts::ALL`]. False if it does not parse.
-    fn load(&mut self, index: usize) -> bool {
-        let Some(def) = layouts::ALL.get(index) else { return false };
-        let mut table = [[Sym::None; 4]; CODES];
-        for (row, codes) in def.rows.iter().zip(layouts::ROW_CODES) {
-            let mut keys = row.split(' ');
-            for &c in codes {
-                let Some(key) = keys.next() else { return false };
-                let mut levels = key.chars();
-                for level in 0..4 { table[c as usize][level] = levels.next().map_or(Sym::None, decode_level); }
-                if levels.next().is_some() || table[c as usize][0] == Sym::None { return false; }
-            }
-            if keys.next().is_some() { return false; }
+    #[inline]
+    fn ready(&mut self) {
+        if !self.ready {
+            self.load(0);
+            self.chosen = [0; MAX_CHOSEN];
+            self.chosen_len = 1;
+            self.active = 0;
+            self.ready = true;
         }
-        self.alt_gr_composes = table.iter().all(|k| matches!(k[2], Sym::None));
+    }
+
+    /// Selects the pre-compiled table for layout `index` of [`layouts::ALL`].
+    #[inline]
+    fn load(&mut self, index: usize) -> bool {
+        let Some(compiled) = layouts::COMPILED.get(index) else { return false };
+        self.layout_idx = index as u8;
+        self.alt_gr_composes = compiled.alt_gr_composes;
         if self.alt_gr_composes {
             self.alt_gr = false;
         }
-        table[code::SPACE as usize] = [Sym::Char(' '), Sym::Char(' '), Sym::Char('\u{a0}'), Sym::Char('\u{a0}')];
-        table[code::KEYPAD_STAR as usize] = [Sym::Char('*'); 4];
-        table[code::KEYPAD_MINUS as usize] = [Sym::Char('-'); 4];
-        table[code::KEYPAD_PLUS as usize] = [Sym::Char('+'); 4];
-        self.table = table;
         self.dead = None;
         self.composing = false;
         self.compose_len = 0;
@@ -169,6 +169,7 @@ impl Keyboard {
     }
 
     /// The next chosen layout (wrapping); returns it.
+    #[inline]
     pub fn next_layout(&mut self) -> &'static layouts::Def {
         self.ready();
         let next = (self.active + 1) % self.chosen_len;
@@ -184,6 +185,7 @@ impl Keyboard {
 
     /// Tracks modifiers and locks. True when `code` is one of them (or the Compose
     /// key), which a program never needs as a key of its own.
+    #[inline]
     pub fn observe(&mut self, code: u8, value: u64) -> bool {
         self.ready();
         let down = value != 0;
@@ -210,18 +212,16 @@ impl Keyboard {
     }
 
     /// The level a press of this key uses now (after the first `observe`/`press`).
+    #[inline]
     pub fn sym(&self, code: u8) -> Sym {
-        let Some(levels) = self.table.get(code as usize) else { return Sym::None };
-        let mut shift = self.shift != 0;
-        if self.caps {
-            if let Sym::Char(c) = levels[0] { if c.is_alphabetic() && levels[1] != levels[0] { shift = !shift; } }
+        if !self.ready || (code as usize) >= layouts::TABLE_LEN {
+            return Sym::None;
         }
-        let level = shift as usize + 2 * self.alt_gr as usize;
-        match levels[level] {
-            // A missing Shift+AltGr level falls back to AltGr.
-            Sym::None if level == 3 => levels[2],
-            s => s,
-        }
+        let compiled = &layouts::COMPILED[self.layout_idx as usize];
+        let flip = self.caps && ((compiled.caps_mask >> code) & 1) != 0;
+        let shift = (self.shift != 0) ^ flip;
+        let level = (shift as usize) | ((self.alt_gr as usize) << 1);
+        compiled.table[code as usize][level]
     }
 
     /// The key a shortcut on `code` means. Shortcuts follow the letters on the keys:
@@ -229,15 +229,18 @@ impl Keyboard {
     /// under German), reported with the US code programs already match. Keys whose
     /// plain level is not a Latin letter (Russian, digits, punctuation) keep their
     /// position, as on other systems.
+    #[inline]
     pub fn shortcut_code(&mut self, code: u8) -> u8 {
         self.ready();
-        match self.table.get(code as usize).map(|levels| levels[0]) {
-            Some(Sym::Char(c)) if c.is_ascii_lowercase() => layouts::us_code(c).unwrap_or(code),
-            _ => code,
+        if (code as usize) < layouts::TABLE_LEN {
+            layouts::COMPILED[self.layout_idx as usize].shortcut[code as usize]
+        } else {
+            code
         }
     }
 
     /// One key press (not a modifier, not a release): what it typed.
+    #[inline]
     pub fn press(&mut self, code: u8) -> Typed {
         self.ready();
         if self.ctrl != 0 || self.alt {

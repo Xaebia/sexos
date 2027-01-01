@@ -22,47 +22,151 @@ pub enum Outcome {
 
 /// Compatibility jamo: initials U+3131..=U+314E, vowels U+314F..=U+3163, finals (index 0 is "none").
 const INITIALS: &[char] = &['ㄱ', 'ㄲ', 'ㄴ', 'ㄷ', 'ㄸ', 'ㄹ', 'ㅁ', 'ㅂ', 'ㅃ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅉ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
-const VOWELS: &[char] = &['ㅏ', 'ㅐ', 'ㅑ', 'ㅒ', 'ㅓ', 'ㅔ', 'ㅕ', 'ㅖ', 'ㅗ', 'ㅘ', 'ㅙ', 'ㅚ', 'ㅛ', 'ㅜ', 'ㅝ', 'ㅞ', 'ㅟ', 'ㅠ', 'ㅡ', 'ㅢ', 'ㅣ'];
-/// Finals (index 0 is "none").
 const FINALS: &[char] = &['\0', 'ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
 const DOUBLE_FINALS: &[(char, char, char)] = &[
     ('ㄱ', 'ㅅ', 'ㄳ'), ('ㄴ', 'ㅈ', 'ㄵ'), ('ㄴ', 'ㅎ', 'ㄶ'), ('ㄹ', 'ㄱ', 'ㄺ'), ('ㄹ', 'ㅁ', 'ㄻ'), ('ㄹ', 'ㅂ', 'ㄼ'),
     ('ㄹ', 'ㅅ', 'ㄽ'), ('ㄹ', 'ㅌ', 'ㄾ'), ('ㄹ', 'ㅍ', 'ㄿ'), ('ㄹ', 'ㅎ', 'ㅀ'), ('ㅂ', 'ㅅ', 'ㅄ'),
 ];
-const DOUBLE_VOWELS: &[(char, char, char)] = &[
-    ('ㅗ', 'ㅏ', 'ㅘ'), ('ㅗ', 'ㅐ', 'ㅙ'), ('ㅗ', 'ㅣ', 'ㅚ'), ('ㅜ', 'ㅓ', 'ㅝ'), ('ㅜ', 'ㅔ', 'ㅞ'), ('ㅜ', 'ㅣ', 'ㅟ'), ('ㅡ', 'ㅣ', 'ㅢ'),
+
+const CONS_BASE: u32 = 0x3131;
+const CONS_SPAN: usize = 30; // U+3131 ('ㄱ')..=U+314E ('ㅎ')
+const VOWEL_BASE: u32 = 0x314F;
+const VOWEL_SPAN: u32 = 21; // U+314F ('ㅏ')..=U+3163 ('ㅣ')
+
+const JAMO_PLAIN: [char; 26] = [
+    'ㅁ', 'ㅠ', 'ㅊ', 'ㅇ', 'ㄷ', 'ㄹ', 'ㅎ', 'ㅗ', 'ㅑ', 'ㅓ', 'ㅏ', 'ㅣ', 'ㅡ',
+    'ㅜ', 'ㅐ', 'ㅔ', 'ㅂ', 'ㄱ', 'ㄴ', 'ㅅ', 'ㅕ', 'ㅍ', 'ㅈ', 'ㅌ', 'ㅛ', 'ㅋ',
+];
+const JAMO_SHIFT: [char; 26] = [
+    'ㅁ', 'ㅠ', 'ㅊ', 'ㅇ', 'ㄸ', 'ㄹ', 'ㅎ', 'ㅗ', 'ㅑ', 'ㅓ', 'ㅏ', 'ㅣ', 'ㅡ',
+    'ㅜ', 'ㅒ', 'ㅖ', 'ㅃ', 'ㄲ', 'ㄴ', 'ㅆ', 'ㅕ', 'ㅍ', 'ㅉ', 'ㅌ', 'ㅛ', 'ㅋ',
 ];
 
-/// The jamo a key types on the 2-set layout (`shift` for the five doubled ones).
-pub fn jamo(letter: u8, shift: bool) -> Option<char> {
-    let c = letter.to_ascii_lowercase();
-    if shift {
-        match c { b'q' => return Some('ㅃ'), b'w' => return Some('ㅉ'), b'e' => return Some('ㄸ'), b'r' => return Some('ㄲ'), b't' => return Some('ㅆ'), b'o' => return Some('ㅒ'), b'p' => return Some('ㅖ'), _ => {} }
+const fn build_initial_idx() -> [u8; CONS_SPAN] {
+    let mut lut = [0xFFu8; CONS_SPAN];
+    let mut i = 0;
+    while i < INITIALS.len() {
+        lut[(INITIALS[i] as u32 - CONS_BASE) as usize] = i as u8;
+        i += 1;
     }
-    Some(match c {
-        b'q' => 'ㅂ', b'w' => 'ㅈ', b'e' => 'ㄷ', b'r' => 'ㄱ', b't' => 'ㅅ', b'y' => 'ㅛ', b'u' => 'ㅕ', b'i' => 'ㅑ', b'o' => 'ㅐ', b'p' => 'ㅔ',
-        b'a' => 'ㅁ', b's' => 'ㄴ', b'd' => 'ㅇ', b'f' => 'ㄹ', b'g' => 'ㅎ', b'h' => 'ㅗ', b'j' => 'ㅓ', b'k' => 'ㅏ', b'l' => 'ㅣ',
-        b'z' => 'ㅋ', b'x' => 'ㅌ', b'c' => 'ㅊ', b'v' => 'ㅍ', b'b' => 'ㅠ', b'n' => 'ㅜ', b'm' => 'ㅡ',
-        _ => return None,
-    })
+    lut
 }
 
-fn is_vowel(c: char) -> bool { VOWELS.contains(&c) }
-fn pos(list: &[char], c: char) -> Option<usize> { list.iter().position(|&x| x == c) }
-fn join(table: &[(char, char, char)], a: char, b: char) -> Option<char> { table.iter().find(|t| t.0 == a && t.1 == b).map(|t| t.2) }
-fn split(table: &[(char, char, char)], c: char) -> Option<(char, char)> { table.iter().find(|t| t.2 == c).map(|t| (t.0, t.1)) }
+const fn build_final_idx() -> [u8; CONS_SPAN] {
+    let mut lut = [0u8; CONS_SPAN];
+    let mut i = 1;
+    while i < FINALS.len() {
+        lut[(FINALS[i] as u32 - CONS_BASE) as usize] = i as u8;
+        i += 1;
+    }
+    lut
+}
+
+const fn build_split_final() -> [(char, char); CONS_SPAN] {
+    let mut lut = [('\0', '\0'); CONS_SPAN];
+    let mut i = 0;
+    while i < DOUBLE_FINALS.len() {
+        let (a, b, c) = DOUBLE_FINALS[i];
+        lut[(c as u32 - CONS_BASE) as usize] = (a, b);
+        i += 1;
+    }
+    lut
+}
+
+const INITIAL_IDX: [u8; CONS_SPAN] = build_initial_idx();
+const FINAL_IDX: [u8; CONS_SPAN] = build_final_idx();
+const SPLIT_FINAL: [(char, char); CONS_SPAN] = build_split_final();
+
+/// The jamo a key types on the 2-set layout (`shift` for the five doubled ones).
+#[inline]
+pub fn jamo(letter: u8, shift: bool) -> Option<char> {
+    let idx = (letter | 0x20).wrapping_sub(b'a');
+    if idx < 26 {
+        Some(if shift { JAMO_SHIFT[idx as usize] } else { JAMO_PLAIN[idx as usize] })
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_vowel(c: char) -> bool {
+    (c as u32).wrapping_sub(VOWEL_BASE) < VOWEL_SPAN
+}
+
+#[inline]
+fn initial_idx(c: char) -> Option<u32> {
+    let off = (c as u32).wrapping_sub(CONS_BASE);
+    if off < CONS_SPAN as u32 {
+        let v = INITIAL_IDX[off as usize];
+        if v != 0xFF {
+            return Some(v as u32);
+        }
+    }
+    None
+}
+
+#[inline]
+fn vowel_idx(c: char) -> Option<u32> {
+    let off = (c as u32).wrapping_sub(VOWEL_BASE);
+    if off < VOWEL_SPAN { Some(off) } else { None }
+}
+
+#[inline]
+fn final_idx(c: char) -> u32 {
+    let off = (c as u32).wrapping_sub(CONS_BASE);
+    if off < CONS_SPAN as u32 { FINAL_IDX[off as usize] as u32 } else { 0 }
+}
+
+#[inline]
+fn join_vowel(a: char, b: char) -> Option<char> {
+    match a {
+        'ㅗ' => match b { 'ㅏ' => Some('ㅘ'), 'ㅐ' => Some('ㅙ'), 'ㅣ' => Some('ㅚ'), _ => None },
+        'ㅜ' => match b { 'ㅓ' => Some('ㅝ'), 'ㅔ' => Some('ㅞ'), 'ㅣ' => Some('ㅟ'), _ => None },
+        'ㅡ' if b == 'ㅣ' => Some('ㅢ'),
+        _ => None,
+    }
+}
+
+#[inline]
+fn join_final(a: char, b: char) -> Option<char> {
+    match a {
+        'ㄱ' if b == 'ㅅ' => Some('ㄳ'),
+        'ㄴ' => match b { 'ㅈ' => Some('ㄵ'), 'ㅎ' => Some('ㄶ'), _ => None },
+        'ㄹ' => match b {
+            'ㄱ' => Some('ㄺ'), 'ㅁ' => Some('ㄻ'), 'ㅂ' => Some('ㄼ'),
+            'ㅅ' => Some('ㄽ'), 'ㅌ' => Some('ㄾ'), 'ㅍ' => Some('ㄿ'), 'ㅎ' => Some('ㅀ'),
+            _ => None,
+        },
+        'ㅂ' if b == 'ㅅ' => Some('ㅄ'),
+        _ => None,
+    }
+}
+
+#[inline]
+fn split_final(c: char) -> Option<(char, char)> {
+    let off = (c as u32).wrapping_sub(CONS_BASE);
+    if off < CONS_SPAN as u32 {
+        let pair = SPLIT_FINAL[off as usize];
+        if pair.0 != '\0' {
+            return Some(pair);
+        }
+    }
+    None
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 struct Syllable { initial: Option<char>, vowel: Option<char>, last: Option<char> }
 
 impl Syllable {
+    #[inline]
     fn empty(&self) -> bool { self.initial.is_none() && self.vowel.is_none() }
     /// The syllable as one character: a full block, or a lone jamo.
+    #[inline]
     fn text(&self) -> Option<char> {
         match (self.initial, self.vowel) {
             (Some(l), Some(v)) => {
-                let (l, v) = (pos(INITIALS, l)? as u32, pos(VOWELS, v)? as u32);
-                let t = self.last.and_then(|t| pos(FINALS, t)).unwrap_or(0) as u32;
+                let (l, v) = (initial_idx(l)?, vowel_idx(v)?);
+                let t = self.last.map_or(0, final_idx);
                 char::from_u32(0xAC00 + (l * 21 + v) * 28 + t)
             }
             (Some(l), None) => Some(l),
@@ -94,20 +198,43 @@ impl Hangul {
         const E: Syllable = Syllable { initial: None, vowel: None, last: None };
         Self { now: E, back: [E; HISTORY], depth: 0, commit: [0; 16], commit_len: 0, preedit: [0; 4], preedit_len: 0 }
     }
+    #[inline]
     pub fn active(&self) -> bool { !self.now.empty() }
     /// The syllable being composed.
+    #[inline]
     pub fn preedit(&self) -> &str { core::str::from_utf8(&self.preedit[..self.preedit_len]).unwrap_or("") }
+    #[inline]
     pub fn committed(&self) -> &str { core::str::from_utf8(&self.commit[..self.commit_len]).unwrap_or("") }
 
-    fn refresh(&mut self) {
-        self.preedit_len = self.now.text().map_or(0, |c| c.encode_utf8(&mut self.preedit).len());
+    #[inline]
+    fn encode_bmp3(c: char) -> [u8; 3] {
+        let u = c as u32;
+        [
+            0xE0 | ((u >> 12) as u8),
+            0x80 | (((u >> 6) & 0x3F) as u8),
+            0x80 | ((u & 0x3F) as u8),
+        ]
     }
+    #[inline]
+    fn refresh(&mut self) {
+        if let Some(c) = self.now.text() {
+            let b = Self::encode_bmp3(c);
+            self.preedit[0] = b[0];
+            self.preedit[1] = b[1];
+            self.preedit[2] = b[2];
+            self.preedit_len = 3;
+        } else {
+            self.preedit_len = 0;
+        }
+    }
+    #[inline]
     fn push_commit(&mut self, c: char) {
-        let mut b = [0u8; 4];
-        let s = c.encode_utf8(&mut b).as_bytes();
-        if self.commit_len + s.len() <= self.commit.len() {
-            self.commit[self.commit_len..self.commit_len + s.len()].copy_from_slice(s);
-            self.commit_len += s.len();
+        if self.commit_len + 3 <= self.commit.len() {
+            let b = Self::encode_bmp3(c);
+            self.commit[self.commit_len] = b[0];
+            self.commit[self.commit_len + 1] = b[1];
+            self.commit[self.commit_len + 2] = b[2];
+            self.commit_len += 3;
         }
     }
     /// Commits the current syllable and starts `next`.
@@ -125,13 +252,13 @@ impl Hangul {
         if is_vowel(j) {
             match (s.initial, s.vowel, s.last) {
                 (_, None, _) => { self.remember(); self.now.vowel = Some(j); }
-                (_, Some(v), None) => match join(DOUBLE_VOWELS, v, j) {
+                (_, Some(v), None) => match join_vowel(v, j) {
                     Some(d) => { self.remember(); self.now.vowel = Some(d); }
                     None => self.flush(Syllable { vowel: Some(j), ..Default::default() }),
                 },
                 (Some(_), Some(_), Some(t)) => {
                     // The final consonant starts the next syllable.
-                    let (stay, moved) = match split(DOUBLE_FINALS, t) { Some((a, b)) => (Some(a), b), None => (None, t) };
+                    let (stay, moved) = match split_final(t) { Some((a, b)) => (Some(a), b), None => (None, t) };
                     self.now.last = stay;
                     self.flush(Syllable { initial: Some(moved), vowel: Some(j), last: None });
                     self.back[0] = Syllable { initial: Some(moved), ..Default::default() };
@@ -143,9 +270,9 @@ impl Hangul {
             match (s.initial, s.vowel, s.last) {
                 (None, None, _) => { self.remember(); self.now.initial = Some(j); }
                 (Some(_), None, _) | (None, Some(_), _) => self.flush(Syllable { initial: Some(j), ..Default::default() }),
-                (Some(_), Some(_), None) if pos(FINALS, j).is_some() => { self.remember(); self.now.last = Some(j); }
+                (Some(_), Some(_), None) if final_idx(j) != 0 => { self.remember(); self.now.last = Some(j); }
                 (Some(_), Some(_), None) => self.flush(Syllable { initial: Some(j), ..Default::default() }),
-                (Some(_), Some(_), Some(t)) => match join(DOUBLE_FINALS, t, j) {
+                (Some(_), Some(_), Some(t)) => match join_final(t, j) {
                     Some(d) => { self.remember(); self.now.last = Some(d); }
                     None => self.flush(Syllable { initial: Some(j), ..Default::default() }),
                 },
@@ -156,10 +283,12 @@ impl Hangul {
     }
 
     /// A letter key (`a`-`z`, with Shift for the doubled consonants and ㅒ ㅖ).
+    #[inline]
     pub fn letter(&mut self, letter: u8, shift: bool) -> Outcome {
         self.commit_len = 0;
         match jamo(letter, shift) { Some(j) => self.add(j), None => self.other() }
     }
+    #[inline]
     pub fn backspace(&mut self) -> Outcome {
         self.commit_len = 0;
         if !self.active() { return Outcome::Pass; }
@@ -169,6 +298,7 @@ impl Hangul {
     }
     /// Any other key (Space, Enter, digits, punctuation, Escape): commits the
     /// syllable, then the key does what it always does.
+    #[inline]
     pub fn other(&mut self) -> Outcome {
         self.commit_len = 0;
         if !self.active() { return Outcome::Pass; }
