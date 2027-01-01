@@ -314,11 +314,84 @@ fn own_value(s: &crate::nodes::Socket) -> SocketValue {
 struct Run<'t> {
     tree: &'t NodeTree,
     inputs: Vec<SocketValue>,
-    memo: HashMap<usize, Vec<SocketValue>>,
-    overrides: HashMap<usize, Vec<SocketValue>>,
+    memo: Vec<Option<Vec<SocketValue>>>,
+    overrides: Vec<Option<Vec<SocketValue>>>,
+    /// Cycle guard: nodes currently on the active recursion stack.
+    visiting: Vec<bool>,
+    /// Cached `func::node_fn` per node index (avoids re-cloning/allocating closures across Repeat/Sim iterations).
+    fn_cache: Vec<Option<Option<func::NodeFn>>>,
+    /// Number of unmuted outgoing links from each node (0/1 allows zero-clone move when `!has_zones`).
+    out_uses: Vec<u32>,
+    has_zones: bool,
+    /// Pre-indexed CSR incoming links per `(node, input_socket)` for O(1) lookup.
+    node_sock_base: Vec<usize>,
+    link_offsets: Vec<u32>,
+    link_srcs: Vec<(usize, usize)>,
     /// For simulation cache keys.
     path: String,
     depth: u32,
+}
+
+impl<'t> Run<'t> {
+    fn new(tree: &'t NodeTree, inputs: Vec<SocketValue>, path: String, depth: u32) -> Self {
+        let n = tree.nodes.len();
+        let mut node_sock_base = Vec::with_capacity(n);
+        let mut total_socks = 0usize;
+        let mut has_zones = false;
+        for node in &tree.nodes {
+            node_sock_base.push(total_socks);
+            total_socks += node.inputs.len();
+            if matches!(node.idname.as_str(), "GeometryNodeRepeatOutput" | "GeometryNodeSimulationOutput") {
+                has_zones = true;
+            }
+        }
+        let mut counts = vec![0u32; total_socks];
+        let mut out_uses = vec![0u32; n];
+        for l in &tree.links {
+            if !l.muted && l.from_node < n && l.to_node < n && l.to_socket < tree.nodes[l.to_node].inputs.len() {
+                counts[node_sock_base[l.to_node] + l.to_socket] += 1;
+                out_uses[l.from_node] = out_uses[l.from_node].saturating_add(1);
+            }
+        }
+        let mut link_offsets = Vec::with_capacity(total_socks + 1);
+        let mut acc = 0u32;
+        link_offsets.push(0);
+        for &c in &counts {
+            acc += c;
+            link_offsets.push(acc);
+        }
+        let mut link_srcs = vec![(0usize, 0usize); acc as usize];
+        let mut cursor = link_offsets[..total_socks].to_vec();
+        for l in &tree.links {
+            if !l.muted && l.from_node < n && l.to_node < n && l.to_socket < tree.nodes[l.to_node].inputs.len() {
+                let slot = node_sock_base[l.to_node] + l.to_socket;
+                let pos = cursor[slot] as usize;
+                link_srcs[pos] = (l.from_node, l.from_socket);
+                cursor[slot] += 1;
+            }
+        }
+        Run {
+            tree,
+            inputs,
+            memo: vec![None; n],
+            overrides: vec![None; n],
+            visiting: vec![false; n],
+            fn_cache: vec![None; n],
+            out_uses,
+            has_zones,
+            node_sock_base,
+            link_offsets,
+            link_srcs,
+            path,
+            depth,
+        }
+    }
+
+    #[inline]
+    fn input_link_range(&self, ni: usize, si: usize) -> std::ops::Range<usize> {
+        let slot = self.node_sock_base[ni] + si;
+        self.link_offsets[slot] as usize..self.link_offsets[slot + 1] as usize
+    }
 }
 
 pub(crate) fn is_multi_input(idname: &str, id: &str) -> bool {
@@ -363,7 +436,7 @@ fn paired_input(t: &NodeTree, output: usize, in_idname: &str) -> Option<usize> {
 
 impl<'a> Evaluator<'a> {
     fn eval_tree(&self, tree: &NodeTree, inputs: Vec<SocketValue>, path: &str, depth: u32) -> Vec<SocketValue> {
-        let mut run = Run { tree, inputs, memo: HashMap::new(), overrides: HashMap::new(), path: path.to_string(), depth };
+        let mut run = Run::new(tree, inputs, path.to_string(), depth);
         let out = tree.output_node(edit::GROUP_OUTPUT);
         let mut res: Vec<SocketValue> = tree.outputs.iter().map(|s| own_value(&crate::nodes::Socket::new(&s.name, s.ty, s.default.clone()))).collect();
         if let Some(o) = out {
@@ -382,8 +455,8 @@ impl<'a> Evaluator<'a> {
         let tree = run.tree;
         let node = &tree.nodes[ni];
         let sock = &node.inputs[si];
-        let links: Vec<(usize, usize)> = tree.links.iter().filter(|l| l.to_node == ni && l.to_socket == si && !l.muted).map(|l| (l.from_node, l.from_socket)).collect();
-        if links.is_empty() {
+        let range = run.input_link_range(ni, si);
+        if range.is_empty() {
             if let Some(f) = implicit_input(&node.idname, &sock.identifier) {
                 return convert_value(SocketValue::Field(f), sock.ty);
             }
@@ -392,23 +465,43 @@ impl<'a> Evaluator<'a> {
             }
             return own_value(sock);
         }
-        let mut vals: Vec<SocketValue> = links.iter().map(|&(fnode, fs)| self.outputs(run, fnode).get(fs).cloned().unwrap_or_default()).map(|v| convert_value(v, sock.ty)).collect();
+        let sock_ty = sock.ty;
         if is_multi_input(&node.idname, &sock.identifier) {
+            let mut vals = Vec::with_capacity(range.len());
+            for idx in range {
+                let (fnode, fs) = run.link_srcs[idx];
+                let v = self.output_socket(run, fnode, fs);
+                vals.push(convert_value(v, sock_ty));
+            }
             return SocketValue::List(vals);
         }
-        vals.pop().unwrap_or_default()
+        let (fnode, fs) = run.link_srcs[range.end - 1];
+        let v = self.output_socket(run, fnode, fs);
+        convert_value(v, sock_ty)
     }
 
-    fn outputs(&self, run: &mut Run, ni: usize) -> Vec<SocketValue> {
-        if let Some(o) = run.overrides.get(&ni) {
-            return o.clone();
+    /// Evaluate node `ni` (if not memoised/overridden) and return socket `fs`.
+    /// When the tree has no zones and `ni` has only one outgoing link, moves
+    /// socket `fs` out directly without deep-cloning Geometry into `memo`.
+    fn output_socket(&self, run: &mut Run, ni: usize, fs: usize) -> SocketValue {
+        if let Some(o) = &run.overrides[ni] {
+            return o.get(fs).cloned().unwrap_or_default();
         }
-        if let Some(o) = run.memo.get(&ni) {
-            return o.clone();
+        if let Some(o) = &run.memo[ni] {
+            return o.get(fs).cloned().unwrap_or_default();
         }
-        let out = self.exec(run, ni);
-        run.memo.insert(ni, out.clone());
-        out
+        if run.visiting[ni] {
+            return SocketValue::None;
+        }
+        run.visiting[ni] = true;
+        let mut out = self.exec(run, ni);
+        run.visiting[ni] = false;
+        if !run.has_zones && run.out_uses[ni] <= 1 {
+            return out.get_mut(fs).map(std::mem::take).unwrap_or_default();
+        }
+        let v = out.get(fs).cloned().unwrap_or_default();
+        run.memo[ni] = Some(out);
+        v
     }
 
     fn exec(&self, run: &mut Run, ni: usize) -> Vec<SocketValue> {
@@ -434,17 +527,73 @@ impl<'a> Evaluator<'a> {
             }
             _ => {}
         }
+        // Lazy Switch evaluation: when the selector is constant (or non-data / MenuSwitch),
+        // evaluate ONLY the chosen branch instead of both/all branches.
+        if !node.mute && matches!(node.idname.as_str(), "GeometryNodeSwitch" | "GeometryNodeIndexSwitch" | "GeometryNodeMenuSwitch") {
+            let data = node.outputs.first().is_some_and(|s| matches!(s.ty, SocketType::Float | SocketType::Int | SocketType::Bool | SocketType::Vector | SocketType::Color | SocketType::Rotation | SocketType::Matrix));
+            let cond_name = match node.idname.as_str() {
+                "GeometryNodeSwitch" => "Switch",
+                "GeometryNodeIndexSwitch" => "Index",
+                _ => "Menu",
+            };
+            let cond_idx = node.input(cond_name).or_else(|| node.inputs.iter().position(|s| s.name == cond_name));
+            let cond_val = cond_idx.map(|ci| self.input(run, ni, ci)).unwrap_or_default();
+            if !data || node.idname == "GeometryNodeMenuSwitch" || !cond_val.is_field() {
+                let pick = match node.idname.as_str() {
+                    "GeometryNodeSwitch" => {
+                        if cond_val.val().b() {
+                            "True".to_string()
+                        } else {
+                            "False".to_string()
+                        }
+                    }
+                    "GeometryNodeIndexSwitch" => format!("Item_{}", cond_val.val().i()),
+                    _ => {
+                        let m = cond_val.string();
+                        let m = if m.is_empty() { node.inputs.get(1).map(|s| s.name.clone()).unwrap_or_default() } else { m };
+                        node.inputs.iter().skip(1).find(|s| s.name == m || s.identifier == m).map(|s| s.identifier.clone()).unwrap_or_default()
+                    }
+                };
+                let v = match node.input(&pick) {
+                    Some(i) => self.input(run, ni, i),
+                    None => SocketValue::None,
+                };
+                let mut out = vec![SocketValue::None; nout];
+                if let Some(o) = out.first_mut() {
+                    *o = match v {
+                        SocketValue::None => node.outputs.first().map(own_value).unwrap_or_default(),
+                        v => v,
+                    };
+                }
+                return out;
+            }
+            // Per-element field switch: evaluate remaining inputs, reusing cond_val.
+            let mut vals = Vec::with_capacity(node.inputs.len());
+            for si in 0..node.inputs.len() {
+                if Some(si) == cond_idx {
+                    vals.push(cond_val.clone());
+                } else {
+                    vals.push(self.input(run, ni, si));
+                }
+            }
+            let ins = Ins { node, vals };
+            return pad(self.exec_node(run, ni, ins));
+        }
         let vals: Vec<SocketValue> = (0..node.inputs.len()).map(|si| self.input(run, ni, si)).collect();
         if node.mute || node.idname == edit::REROUTE {
             let mut out = vec![SocketValue::None; nout];
             if node.idname == edit::REROUTE {
                 if let Some(v) = vals.into_iter().next() {
-                    out[0] = v;
+                    if let Some(o0) = out.first_mut() {
+                        *o0 = v;
+                    }
                 }
                 return out;
             }
             for (i, o) in edit::internal_links(tree, ni) {
-                out[o] = convert_value(vals[i].clone(), node.outputs[o].ty);
+                if i < vals.len() && o < out.len() {
+                    out[o] = convert_value(vals[i].clone(), node.outputs[o].ty);
+                }
             }
             return out;
         }
@@ -457,10 +606,10 @@ impl<'a> Evaluator<'a> {
             return pad(self.eval_tree(g, vals, &path, run.depth + 1));
         }
         let ins = Ins { node, vals };
-        pad(self.exec_node(ins))
+        pad(self.exec_node(run, ni, ins))
     }
 
-    fn exec_node(&self, ins: Ins) -> Vec<SocketValue> {
+    fn exec_node(&self, run: &mut Run, ni: usize, ins: Ins) -> Vec<SocketValue> {
         let node = ins.node;
         let cx = NodeCx { opts: self.opts };
         // Constants.
@@ -483,15 +632,45 @@ impl<'a> Evaluator<'a> {
             }
             _ => {}
         }
-        if let Some(f) = func::node_fn(node) {
+        let cached_fn = run.fn_cache[ni].get_or_insert_with(|| func::node_fn(node));
+        if let Some(f) = cached_fn {
+            let all_const = ins.vals.iter().all(|v| !v.is_field());
+            if all_const {
+                let n_in = ins.vals.len().min(node.inputs.len());
+                let res = if n_in <= 8 {
+                    let mut args = [Val::Float(0.0); 8];
+                    for i in 0..n_in {
+                        args[i] = match &ins.vals[i] {
+                            SocketValue::Field(fld) => fld.default_val(),
+                            _ => value_to_val(&node.inputs[i].value, node.inputs[i].ty),
+                        };
+                    }
+                    f(&args[..n_in])
+                } else {
+                    let args: Vec<Val> = ins
+                        .vals
+                        .iter()
+                        .zip(&node.inputs)
+                        .map(|(v, s)| match v {
+                            SocketValue::Field(fld) => fld.default_val(),
+                            _ => value_to_val(&s.value, s.ty),
+                        })
+                        .collect();
+                    f(&args)
+                };
+                return node
+                    .outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, s)| {
+                        let raw = res.get(k).copied().unwrap_or_else(|| value_to_val(&s.value, s.ty));
+                        SocketValue::single(convert_to(raw, s.ty))
+                    })
+                    .collect();
+            }
             let fields: Vec<Field> = ins.vals.iter().zip(&node.inputs).map(|(v, s)| if matches!(v, SocketValue::Field(_)) { v.field() } else { konst(value_to_val(&s.value, s.ty)) }).collect();
             let defaults: Vec<Val> = node.outputs.iter().map(|s| value_to_val(&s.value, s.ty)).collect();
-            if fields.iter().all(|x| x.is_const()) {
-                let args: Vec<Val> = fields.iter().map(|x| x.default_val()).collect();
-                let res = f(&args);
-                return node.outputs.iter().enumerate().map(|(k, s)| SocketValue::single(convert_to(res.get(k).copied().unwrap_or(defaults[k]), s.ty))).collect();
-            }
-            let op = Arc::new(FnOp { f, inputs: fields });
+            let op = Arc::new(FnOp { f: f.clone(), inputs: fields });
             return node.outputs.iter().enumerate().map(|(k, s)| SocketValue::Field(Arc::new(FieldNode::Fn { op: op.clone(), output: k, default: convert_to(defaults[k], s.ty) }))).collect();
         }
         if let Some(v) = super::nodes_geo::exec(&cx, &ins) {
@@ -516,9 +695,45 @@ impl<'a> Evaluator<'a> {
         (skip..node.inputs.len()).filter(|&i| node.inputs[i].ty != SocketType::Virtual).map(|i| self.input(run, ni, i)).collect()
     }
 
-    /// Nodes whose value depends on node `zin` (the zone body and output).
+    /// Nodes whose value depends on node `zin` (the zone body and output),
+    /// found in O(N + L) via forward reachability from `zin`.
     fn zone_nodes(tree: &NodeTree, zin: usize) -> Vec<usize> {
-        (0..tree.nodes.len()).filter(|&n| n != zin && tree.depends_on(n, zin)).collect()
+        let n = tree.nodes.len();
+        let mut counts = vec![0usize; n];
+        for l in &tree.links {
+            if l.from_node < n && l.to_node < n {
+                counts[l.from_node] += 1;
+            }
+        }
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut acc = 0usize;
+        offsets.push(0);
+        for &c in &counts {
+            acc += c;
+            offsets.push(acc);
+        }
+        let mut adj = vec![0usize; acc];
+        let mut cur = offsets[..n].to_vec();
+        for l in &tree.links {
+            if l.from_node < n && l.to_node < n {
+                adj[cur[l.from_node]] = l.to_node;
+                cur[l.from_node] += 1;
+            }
+        }
+        let mut seen = vec![false; n];
+        let mut stack = vec![zin];
+        seen[zin] = true;
+        let mut body = Vec::new();
+        while let Some(u) = stack.pop() {
+            for &v in &adj[offsets[u]..offsets[u + 1]] {
+                if !seen[v] {
+                    seen[v] = true;
+                    body.push(v);
+                    stack.push(v);
+                }
+            }
+        }
+        body
     }
 
     fn zone_items(&self, run: &mut Run, out: usize, skip: usize) -> Vec<SocketValue> {
@@ -530,18 +745,23 @@ impl<'a> Evaluator<'a> {
         let Some(zin) = paired_input(run.tree, out, "GeometryNodeRepeatInput") else { return Vec::new() };
         let iters = run.tree.nodes[zin].input("Iterations").map(|i| self.input(run, zin, i).val().i()).unwrap_or(1).clamp(0, 100_000);
         let mut state = self.zone_initial(run, zin);
+        if iters == 0 {
+            return state;
+        }
         let body = Self::zone_nodes(run.tree, zin);
         for it in 0..iters {
-            let ov: Vec<SocketValue> = std::iter::once(SocketValue::single(Val::Int(it))).chain(state.iter().cloned().map(freeze)).collect();
-            run.overrides.insert(zin, ov);
-            for n in &body {
-                run.memo.remove(n);
+            let mut ov = Vec::with_capacity(state.len() + 1);
+            ov.push(SocketValue::single(Val::Int(it)));
+            ov.extend(state.into_iter().map(freeze));
+            run.overrides[zin] = Some(ov);
+            for &n in &body {
+                run.memo[n] = None;
             }
             state = self.zone_items(run, out, 0);
         }
-        run.overrides.remove(&zin);
-        for n in &body {
-            run.memo.remove(n);
+        run.overrides[zin] = None;
+        for &n in &body {
+            run.memo[n] = None;
         }
         state
     }
@@ -560,24 +780,30 @@ impl<'a> Evaluator<'a> {
         }
         let body = Self::zone_nodes(run.tree, zin);
         let step = |run: &mut Run, state: Vec<SocketValue>, dt: f32| -> Vec<SocketValue> {
-            let ov: Vec<SocketValue> = std::iter::once(SocketValue::single(Val::Float(dt))).chain(state.iter().cloned()).collect();
-            run.overrides.insert(zin, ov);
-            for n in &body {
-                run.memo.remove(n);
+            let mut ov = Vec::with_capacity(state.len() + 1);
+            ov.push(SocketValue::single(Val::Float(dt)));
+            ov.extend(state.iter().cloned());
+            run.overrides[zin] = Some(ov);
+            for &n in &body {
+                run.memo[n] = None;
             }
             let skip = run.tree.nodes[out].input("Skip").map(|i| self.input(run, out, i).val().b()).unwrap_or(false);
             let next = if skip { state } else { self.zone_items(run, out, 1).into_iter().map(freeze).collect() };
-            run.overrides.remove(&zin);
-            for n in &body {
-                run.memo.remove(n);
+            run.overrides[zin] = None;
+            for &n in &body {
+                run.memo[n] = None;
             }
             next
         };
-        let cached = |f: i32| sim_store().lock().ok().and_then(|s| s.get(&key).and_then(|m| m.get(&f).cloned()));
-        let store = |f: i32, v: &Vec<SocketValue>| {
+        let store_batch = |clear_first: bool, entries: Vec<(i32, Vec<SocketValue>)>| {
             if let Ok(mut s) = sim_store().lock() {
+                if clear_first {
+                    s.remove(&key);
+                }
                 let m = s.entry(key.clone()).or_default();
-                m.insert(f, v.clone());
+                for (f, v) in entries {
+                    m.insert(f, v);
+                }
                 while m.len() > 2000 {
                     let first = *m.keys().next().unwrap();
                     m.remove(&first);
@@ -585,30 +811,40 @@ impl<'a> Evaluator<'a> {
             }
         };
         if frame == start {
-            if let Ok(mut s) = sim_store().lock() {
-                s.remove(&key);
-            }
             let st = step(run, initial, 0.0);
-            store(start, &st);
+            store_batch(true, vec![(start, st.clone())]);
             return st;
         }
-        if let Some(v) = cached(frame) {
+        let (hit, last) = sim_store()
+            .lock()
+            .ok()
+            .map(|s| match s.get(&key) {
+                Some(m) => (
+                    m.get(&frame).cloned(),
+                    m.range(start..frame).next_back().map(|(f, v)| (*f, v.clone())),
+                ),
+                None => (None, None),
+            })
+            .unwrap_or((None, None));
+        if let Some(v) = hit {
             return v;
         }
-        let last = sim_store().lock().ok().and_then(|s| s.get(&key).and_then(|m| m.range(start..frame).next_back().map(|(f, v)| (*f, v.clone()))));
+        let mut new_entries = Vec::new();
         let (mut f0, mut state) = match last {
             Some(x) => x,
             None => {
                 let st = step(run, initial, 0.0);
-                store(start, &st);
+                new_entries.push((start, st.clone()));
                 (start, st)
             }
         };
+        let dt = 1.0 / fps;
         while f0 < frame {
-            state = step(run, state, 1.0 / fps);
+            state = step(run, state, dt);
             f0 += 1;
-            store(f0, &state);
+            new_entries.push((f0, state.clone()));
         }
+        store_batch(false, new_entries);
         state
     }
 }
@@ -744,11 +980,23 @@ pub fn geometry_to_mesh(g: &Geometry, resolve: &dyn Fn(&InstanceRef) -> Option<G
     }
     // Anonymous attributes (Capture Attribute) do not leave the tree.
     out.attributes.list.retain(|a| !a.name.starts_with('.'));
-    out.attributes.retain_valid({
-        let t = super::MeshTopo::new(&out);
-        let m = out.clone();
-        move |d| t.size(&m, d)
-    });
+    if !out.attributes.list.is_empty() {
+        let n_pts = out.positions.len();
+        let n_faces = out.faces.len();
+        let n_corners: usize = out.faces.iter().map(|f| f.verts.len()).sum();
+        let n_edges = if out.attributes.list.iter().any(|a| a.domain == Domain::Edge) {
+            out.edges().len()
+        } else {
+            0
+        };
+        out.attributes.retain_valid(move |d| match d {
+            Domain::Point => n_pts,
+            Domain::Edge => n_edges,
+            Domain::Face => n_faces,
+            Domain::Corner => n_corners,
+            _ => 0,
+        });
+    }
     out
 }
 
