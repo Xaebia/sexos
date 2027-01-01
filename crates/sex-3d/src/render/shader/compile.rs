@@ -5,9 +5,56 @@ use super::ops::{MapInterp, MappingType, MathOp, VecOp};
 use super::tex::{NoiseType, VoronoiFeature, VoronoiMetric, WaveType};
 use super::vm::{self, Implicit, Op, PRINCIPLED_INS};
 use super::{ClosureKind, Instr, Program, Reg, ShadeCtx, ShaderOp, V4};
-use crate::nodes::{new_node, Node, NodeTree, Prop, SocketType, Value};
-use std::collections::{HashMap, HashSet};
+use crate::nodes::{new_node, Link, Node, NodeTree, Prop, Socket, SocketType, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
+
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        while bytes.len() >= 8 {
+            let v = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let v = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(K);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -21,6 +68,229 @@ enum Src {
     Data(Reg, Kind),
     Shader(Option<u32>),
     None,
+}
+
+/// Stack-allocated return buffer for a compiled node's outputs (avoids heap
+/// `Vec<Src>` per node for all standard shader nodes; max is LightPath = 14).
+enum NodeOuts {
+    Inline([Src; 14], u8),
+    Heap(Vec<Src>),
+}
+
+impl NodeOuts {
+    #[inline]
+    fn one(s: Src) -> Self {
+        let mut a = [Src::None; 14];
+        a[0] = s;
+        NodeOuts::Inline(a, 1)
+    }
+
+    #[inline]
+    fn two(s0: Src, s1: Src) -> Self {
+        let mut a = [Src::None; 14];
+        a[0] = s0;
+        a[1] = s1;
+        NodeOuts::Inline(a, 2)
+    }
+
+    #[inline]
+    fn three(s0: Src, s1: Src, s2: Src) -> Self {
+        let mut a = [Src::None; 14];
+        a[0] = s0;
+        a[1] = s1;
+        a[2] = s2;
+        NodeOuts::Inline(a, 3)
+    }
+
+    #[inline]
+    fn data(out: Reg, kinds: &[Kind]) -> Self {
+        debug_assert!(kinds.len() <= 14);
+        let mut a = [Src::None; 14];
+        for (i, &k) in kinds.iter().enumerate() {
+            a[i] = Src::Data(out + i as Reg, k);
+        }
+        NodeOuts::Inline(a, kinds.len() as u8)
+    }
+
+    #[inline]
+    fn none(n: usize) -> Self {
+        if n <= 14 {
+            NodeOuts::Inline([Src::None; 14], n as u8)
+        } else {
+            NodeOuts::Heap(vec![Src::None; n])
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Src] {
+        match self {
+            NodeOuts::Inline(a, len) => &a[..*len as usize],
+            NodeOuts::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Cached canonical registry metadata for one `bl_idname` (built at most once
+/// per thread, eliminating repeated `new_node` and `String` clones per node).
+struct CanonEntry {
+    output_ids: Vec<String>,
+    inputs: Vec<(String, String, bool, Value)>,
+}
+
+impl CanonEntry {
+    fn from_node(n: Node) -> Self {
+        let output_ids = n.outputs.into_iter().map(|s| s.identifier).collect();
+        let inputs = n.inputs.into_iter().map(|s| (s.identifier, s.name, s.enabled, s.value)).collect();
+        CanonEntry { output_ids, inputs }
+    }
+
+    fn input_value(&self, id: &str) -> Option<&Value> {
+        self.inputs
+            .iter()
+            .find(|(ident, _, _, _)| ident == id)
+            .or_else(|| self.inputs.iter().find(|(_, name, enabled, _)| *enabled && name == id))
+            .map(|(_, _, _, v)| v)
+    }
+}
+
+thread_local! {
+    static CANON_CACHE: RefCell<FxMap<Box<str>, Option<CanonEntry>>> = RefCell::new(FxMap::default());
+}
+
+fn with_canon<R>(idname: &str, f: impl FnOnce(Option<&CanonEntry>) -> R) -> R {
+    CANON_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if !map.contains_key(idname) {
+            let entry = new_node(idname).map(CanonEntry::from_node);
+            map.insert(idname.into(), entry);
+        }
+        f(map.get(idname).and_then(|e| e.as_ref()))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct CseKey {
+    tag: u8,
+    p0: u64,
+    p1: u64,
+    variant: u8,
+    n_ins: u8,
+    ins: [Reg; 10],
+}
+
+fn cse_key(op: &Op, ins: &[Reg], variant: u8) -> Option<CseKey> {
+    if ins.len() > 10 {
+        return None;
+    }
+    let (tag, p0, p1): (u8, u64, u64) = match op {
+        Op::ColorToFloat => (1, 0, 0),
+        Op::VecToFloat => (2, 0, 0),
+        Op::FloatToVec => (3, 0, 0),
+        Op::ToColor => (4, 0, 0),
+        Op::Math { op, clamp } => (5, (*op as u64) | ((*clamp as u64) << 16), 0),
+        Op::VecMath(op) => (6, *op as u64, 0),
+        Op::MixFloat { clamp } => (7, *clamp as u64, 0),
+        Op::MixVec { clamp, non_uniform } => (8, (*clamp as u64) | ((*non_uniform as u64) << 1), 0),
+        Op::MixColor { blend, clamp_fac, clamp_result } => (9, (*blend as u64) | ((*clamp_fac as u64) << 16) | ((*clamp_result as u64) << 17), 0),
+        Op::MixRgb { blend, use_alpha, clamp } => (10, (*blend as u64) | ((*use_alpha as u64) << 16) | ((*clamp as u64) << 17), 0),
+        Op::MapRange { interp, clamp, vector } => (11, (*interp as u64) | ((*clamp as u64) << 16) | ((*vector as u64) << 17), 0),
+        Op::Clamp { range } => (12, *range as u64, 0),
+        Op::Mapping(ty) => (13, *ty as u64, 0),
+        Op::VecRotate { ty, invert } => (14, (*ty as u64) | ((*invert as u64) << 8), 0),
+        Op::CombineXyz => (15, 0, 0),
+        Op::SeparateXyz => (16, 0, 0),
+        Op::CombineColor(m) => (17, *m as u64, 0),
+        Op::SeparateColor(m) => (18, *m as u64, 0),
+        Op::RgbToBw => (19, 0, 0),
+        Op::Invert => (20, 0, 0),
+        Op::Gamma => (21, 0, 0),
+        Op::BrightContrast => (22, 0, 0),
+        Op::HueSat => (23, 0, 0),
+        Op::Blackbody => (24, 0, 0),
+        Op::Wavelength => (25, 0, 0),
+        Op::NormalDot => (26, 0, 0),
+        Op::Noise { dims, ty, normalize } => (27, (*dims as u64) | ((*ty as u64) << 8) | ((*normalize as u64) << 16), 0),
+        Op::Musgrave { dims, ty } => (28, (*dims as u64) | ((*ty as u64) << 8), 0),
+        Op::Voronoi { dims, feature, metric, normalize } => (29, (*dims as u64) | ((*feature as u64) << 8) | ((*metric as u64) << 16) | ((*normalize as u64) << 24), 0),
+        Op::Wave { ty, direction, profile } => (30, (*ty as u64) | ((*direction as u64) << 8) | ((*profile as u64) << 16), 0),
+        Op::Magic { depth } => (31, *depth as u32 as u64, 0),
+        Op::Brick { offset, offset_frequency, squash, squash_frequency } => (
+            32,
+            (offset.to_bits() as u64) | ((*offset_frequency as u32 as u64) << 32),
+            (squash.to_bits() as u64) | ((*squash_frequency as u32 as u64) << 32),
+        ),
+        Op::Checker => (33, 0, 0),
+        Op::Gradient(ty) => (34, *ty as u64, 0),
+        Op::WhiteNoise { dims } => (35, *dims as u64, 0),
+        Op::Gabor { three_d } => (36, *three_d as u64, 0),
+        _ => return None,
+    };
+    let mut regs = [0u32; 10];
+    regs[..ins.len()].copy_from_slice(ins);
+    Some(CseKey { tag, p0, p1, variant, n_ins: ins.len() as u8, ins: regs })
+}
+
+fn op_n_out(op: &Op) -> usize {
+    match op {
+        Op::ColorToFloat
+        | Op::VecToFloat
+        | Op::FloatToVec
+        | Op::ToColor
+        | Op::Implicit(_)
+        | Op::Math { .. }
+        | Op::MixFloat { .. }
+        | Op::MixVec { .. }
+        | Op::MixColor { .. }
+        | Op::MixRgb { .. }
+        | Op::Clamp { .. }
+        | Op::Mapping(_)
+        | Op::VecRotate { .. }
+        | Op::CombineXyz
+        | Op::CombineColor(_)
+        | Op::RgbToBw
+        | Op::Invert
+        | Op::Gamma
+        | Op::BrightContrast
+        | Op::HueSat
+        | Op::RgbCurve(_)
+        | Op::VecCurve(_)
+        | Op::FloatCurve(_)
+        | Op::Blackbody
+        | Op::Wavelength
+        | Op::Musgrave { .. }
+        | Op::Environment { .. }
+        | Op::Sky(_)
+        | Op::Bump { .. }
+        | Op::NormalMap { .. }
+        | Op::Displacement { .. }
+        | Op::VecDisplacement { .. }
+        | Op::VecTransform { .. }
+        | Op::Fresnel
+        | Op::TangentNode { .. }
+        | Op::Wireframe { .. } => 1,
+        Op::VecMath(_)
+        | Op::MapRange { .. }
+        | Op::Ramp(_)
+        | Op::NormalDot
+        | Op::Noise { .. }
+        | Op::Wave { .. }
+        | Op::Magic { .. }
+        | Op::Brick { .. }
+        | Op::Checker
+        | Op::Gradient(_)
+        | Op::WhiteNoise { .. }
+        | Op::Image { .. }
+        | Op::LayerWeight
+        | Op::VertexColor
+        | Op::Ao { .. } => 2,
+        Op::SeparateXyz | Op::SeparateColor(_) | Op::Gabor { .. } | Op::LightFalloff | Op::CameraData => 3,
+        Op::Attribute { .. } => 4,
+        Op::Voronoi { .. } => 5,
+        Op::ObjectInfo => 6,
+        Op::TexCoord { .. } => 7,
+        Op::Geometry => 9,
+        Op::LightPath => 14,
+    }
 }
 
 fn kind_of(t: SocketType) -> Option<Kind> {
@@ -46,10 +316,65 @@ fn value_v4(v: &Value, k: Kind) -> V4 {
     }
 }
 
+const NO_LINK: u32 = u32::MAX;
+const MEMO_UNVISITED: u32 = u32::MAX;
+const MEMO_BUSY: u32 = u32::MAX - 1;
+
 struct Frame<'a> {
     tree: &'a NodeTree,
     /// (parent frame, group node in it).
     parent: Option<(usize, usize)>,
+    /// Prefix-sum base offset into `in_links` for each node (`len = nodes.len() + 1`).
+    in_base: Vec<u32>,
+    /// First non-muted link index feeding `(node, sock)`, or `NO_LINK`.
+    in_links: Vec<u32>,
+    /// Per-variant memoization slots indexed by `node`: `(pool_offset, len)`.
+    /// Lazily populated per variant (0..3); `MEMO_UNVISITED` / `MEMO_BUSY` sentinels.
+    memo: [Vec<(u32, u16)>; 3],
+}
+
+impl<'a> Frame<'a> {
+    fn new(tree: &'a NodeTree, parent: Option<(usize, usize)>) -> Self {
+        let n = tree.nodes.len();
+        let mut in_base = Vec::with_capacity(n + 1);
+        let mut total = 0u32;
+        in_base.push(0);
+        for node in &tree.nodes {
+            total = total.saturating_add(node.inputs.len() as u32);
+            in_base.push(total);
+        }
+        let mut in_links = vec![NO_LINK; total as usize];
+        for (li, l) in tree.links.iter().enumerate() {
+            if !l.muted && l.to_node < n {
+                let b = in_base[l.to_node] as usize;
+                let e = in_base[l.to_node + 1] as usize;
+                if l.to_socket < e - b && in_links[b + l.to_socket] == NO_LINK {
+                    in_links[b + l.to_socket] = li as u32;
+                }
+            }
+        }
+        Frame { tree, parent, in_base, in_links, memo: [Vec::new(), Vec::new(), Vec::new()] }
+    }
+
+    #[inline]
+    fn input_link(&self, node: usize, sock: usize) -> Option<&'a Link> {
+        let b = *self.in_base.get(node)? as usize;
+        let e = self.in_base[node + 1] as usize;
+        if sock >= e - b {
+            return None;
+        }
+        let li = self.in_links[b + sock];
+        if li == NO_LINK { None } else { self.tree.links.get(li as usize) }
+    }
+
+    #[inline]
+    fn ensure_memo(&mut self, v: u8) -> &mut [(u32, u16)] {
+        let vi = (v as usize).min(2);
+        if self.memo[vi].is_empty() && !self.tree.nodes.is_empty() {
+            self.memo[vi].resize(self.tree.nodes.len(), (MEMO_UNVISITED, 0));
+        }
+        &mut self.memo[vi]
+    }
 }
 
 struct Compiler<'a> {
@@ -57,14 +382,15 @@ struct Compiler<'a> {
     world: bool,
     prog: Program,
     konst: Vec<bool>,
-    const_map: HashMap<[u32; 4], Reg>,
+    const_map: FxMap<[u32; 4], Reg>,
+    cse_map: FxMap<CseKey, Reg>,
     frames: Vec<Frame<'a>>,
-    frame_map: HashMap<(usize, usize), usize>,
-    memo: HashMap<(usize, usize, u8), Vec<Src>>,
-    busy: HashSet<(usize, usize, u8)>,
-    implicit: HashMap<(u8, u8), Reg>,
+    frame_map: FxMap<(usize, usize), usize>,
+    memo_pool: Vec<Src>,
+    implicit: [[Option<Reg>; 3]; 4],
+    fold_ins: Vec<Reg>,
+    folded_any: bool,
     to_disp: bool,
-    canon: HashMap<String, Option<Node>>,
 }
 
 /// Compile a material tree. Returns `None` when the tree has no usable
@@ -79,8 +405,7 @@ pub(crate) fn compile_material(tree: &NodeTree, groups: &[NodeTree]) -> Option<P
             let d: [Reg; 3] = core::array::from_fn(|v| c.get(0, out, "Displacement", v as u8, Kind::Vector));
             c.prog.disp_out = Some(d);
             c.to_disp = false;
-            c.memo.clear();
-            c.implicit.clear();
+            c.clear_phase_caches();
         }
     }
     c.prog.surface = node.input("Surface").and_then(|s| c.shader(0, out, s, 0));
@@ -159,33 +484,133 @@ impl<'a> Compiler<'a> {
             world,
             prog: Program::default(),
             konst: Vec::new(),
-            const_map: HashMap::new(),
-            frames: vec![Frame { tree, parent: None }],
-            frame_map: HashMap::new(),
-            memo: HashMap::new(),
-            busy: HashSet::new(),
-            implicit: HashMap::new(),
+            const_map: FxMap::default(),
+            cse_map: FxMap::default(),
+            frames: vec![Frame::new(tree, None)],
+            frame_map: FxMap::default(),
+            memo_pool: Vec::new(),
+            implicit: [[None; 3]; 4],
+            fold_ins: Vec::new(),
+            folded_any: false,
             to_disp: false,
-            canon: HashMap::new(),
         }
+    }
+
+    fn clear_phase_caches(&mut self) {
+        for f in &mut self.frames {
+            for m in &mut f.memo {
+                m.clear();
+            }
+        }
+        self.memo_pool.clear();
+        self.implicit = [[None; 3]; 4];
+        self.cse_map.clear();
     }
 
     fn finish(mut self) -> Program {
         self.prog.info = self.info();
+        if self.folded_any {
+            self.compact_registers();
+        }
         self.prog
+    }
+
+    /// Strip dead intermediate constant registers produced by constant folding
+    /// so `Program::eval_surface` copies only live registers on every hit.
+    fn compact_registers(&mut self) {
+        let n_regs = self.prog.init.len();
+        if n_regs == 0 {
+            return;
+        }
+        let mut used = vec![false; n_regs];
+        if let Some(d) = self.prog.disp_out {
+            for r in d {
+                if (r as usize) < n_regs {
+                    used[r as usize] = true;
+                }
+            }
+        }
+        for ins in self.prog.disp.iter().chain(&self.prog.surf) {
+            for &r in &ins.ins {
+                if (r as usize) < n_regs {
+                    used[r as usize] = true;
+                }
+            }
+            let no = op_n_out(&ins.op);
+            let base = ins.out as usize;
+            for k in 0..no {
+                if base + k < n_regs {
+                    used[base + k] = true;
+                }
+            }
+        }
+        for sh in &self.prog.shaders {
+            match sh {
+                ShaderOp::Mix { fac, .. } => {
+                    if (*fac as usize) < n_regs {
+                        used[*fac as usize] = true;
+                    }
+                }
+                ShaderOp::Closure { ins, .. } => {
+                    for &r in ins {
+                        if (r as usize) < n_regs {
+                            used[r as usize] = true;
+                        }
+                    }
+                }
+                ShaderOp::Add { .. } => {}
+            }
+        }
+        let live = used.iter().filter(|&&u| u).count();
+        if live == n_regs {
+            return;
+        }
+        let mut remap = vec![0u32; n_regs];
+        let mut new_init = Vec::with_capacity(live);
+        for (r, &u) in used.iter().enumerate() {
+            if u {
+                remap[r] = new_init.len() as Reg;
+                new_init.push(self.prog.init[r]);
+            }
+        }
+        if let Some(d) = &mut self.prog.disp_out {
+            for r in d.iter_mut() {
+                *r = remap[*r as usize];
+            }
+        }
+        for ins in self.prog.disp.iter_mut().chain(&mut self.prog.surf) {
+            for r in &mut ins.ins {
+                *r = remap[*r as usize];
+            }
+            ins.out = remap[ins.out as usize];
+        }
+        for sh in &mut self.prog.shaders {
+            match sh {
+                ShaderOp::Mix { fac, .. } => *fac = remap[*fac as usize],
+                ShaderOp::Closure { ins, .. } => {
+                    for r in ins {
+                        *r = remap[*r as usize];
+                    }
+                }
+                ShaderOp::Add { .. } => {}
+            }
+        }
+        self.prog.init = new_init;
     }
 
     fn info(&self) -> super::ProgramInfo {
         let mut info = super::ProgramInfo::default();
         let mut stack: Vec<u32> = self.prog.surface.into_iter().collect();
-        let mut seen = HashSet::new();
+        let mut seen = vec![false; self.prog.shaders.len()];
         let zero = |r: Reg| self.konst.get(r as usize).copied().unwrap_or(false) && self.prog.init[r as usize][..3].iter().all(|x| *x == 0.0);
         let is_one = |r: Reg| self.konst.get(r as usize).copied().unwrap_or(false) && self.prog.init[r as usize][0] >= 1.0;
         while let Some(s) = stack.pop() {
-            if !seen.insert(s) {
+            let si = s as usize;
+            if si >= seen.len() || seen[si] {
                 continue;
             }
-            match &self.prog.shaders[s as usize] {
+            seen[si] = true;
+            match &self.prog.shaders[si] {
                 ShaderOp::Mix { a, b, .. } | ShaderOp::Add { a, b } => stack.extend(a.iter().chain(b.iter())),
                 ShaderOp::Closure { kind, ins } => match kind {
                     ClosureKind::Emission => info.emission |= !(zero(ins[0]) || zero(ins[1])),
@@ -208,16 +633,16 @@ impl<'a> Compiler<'a> {
         info
     }
 
+    #[inline]
     fn tree(&self, fr: usize) -> &'a NodeTree {
         self.frames[fr].tree
     }
 
     fn alloc(&mut self, n: usize) -> Reg {
         let r = self.prog.init.len() as Reg;
-        for _ in 0..n.max(1) {
-            self.prog.init.push([0.0; 4]);
-            self.konst.push(false);
-        }
+        let count = n.max(1);
+        self.prog.init.resize(self.prog.init.len() + count, [0.0; 4]);
+        self.konst.resize(self.konst.len() + count, false);
         r
     }
 
@@ -233,31 +658,104 @@ impl<'a> Compiler<'a> {
         r
     }
 
-    /// Add an instruction writing `n_out` registers; fold it when pure with
-    /// constant inputs.
-    fn emit(&mut self, op: Op, ins: Vec<Reg>, n_out: usize, variant: u8) -> Reg {
-        let out = self.alloc(n_out);
-        let ins = Instr { op, ins, out, variant };
-        if ins.op.pure() && ins.ins.iter().all(|&r| self.konst[r as usize]) {
-            vm::exec(&ins, &ShadeCtx::default(), &mut self.prog.init);
-            for k in 0..n_out.max(1) {
-                self.konst[out as usize + k] = true;
+    /// Fold a pure instruction whose inputs are all constant into `vals`,
+    /// reusing `self.fold_ins` so no `Vec<Reg>` is allocated on the heap.
+    fn fold_into(&mut self, op: Op, ins: &[Reg], n_out: usize, variant: u8) -> [V4; 14] {
+        let count = n_out.max(1);
+        debug_assert!(count <= 14);
+        let old_len = self.prog.init.len();
+        self.prog.init.resize(old_len + count, [0.0; 4]);
+        let mut fold_ins = core::mem::take(&mut self.fold_ins);
+        fold_ins.clear();
+        fold_ins.extend_from_slice(ins);
+        let instr = Instr { op, ins: fold_ins, out: old_len as Reg, variant };
+        vm::exec(&instr, &ShadeCtx::default(), &mut self.prog.init);
+        self.fold_ins = instr.ins;
+        let mut vals = [[0.0; 4]; 14];
+        vals[..count].copy_from_slice(&self.prog.init[old_len..old_len + count]);
+        self.prog.init.truncate(old_len);
+        self.folded_any = true;
+        vals
+    }
+
+    /// Emit a single-output instruction, with constant folding and CSE.
+    fn emit_one(&mut self, op: Op, ins: &[Reg], variant: u8) -> Reg {
+        if op.pure() {
+            if ins.iter().all(|&r| self.konst[r as usize]) {
+                let vals = self.fold_into(op, ins, 1, variant);
+                return self.konst(vals[0]);
             }
-        } else if self.to_disp {
-            self.prog.disp.push(ins);
+            if let Some(key) = cse_key(&op, ins, variant) {
+                if let Some(&r) = self.cse_map.get(&key) {
+                    return r;
+                }
+                let out = self.alloc(1);
+                let instr = Instr { op, ins: ins.to_vec(), out, variant };
+                if self.to_disp {
+                    self.prog.disp.push(instr);
+                } else {
+                    self.prog.surf.push(instr);
+                }
+                self.cse_map.insert(key, out);
+                return out;
+            }
+        }
+        let out = self.alloc(1);
+        let instr = Instr { op, ins: ins.to_vec(), out, variant };
+        if self.to_disp {
+            self.prog.disp.push(instr);
         } else {
-            self.prog.surf.push(ins);
+            self.prog.surf.push(instr);
         }
         out
     }
 
+    /// Emit a data instruction producing `kinds.len()` outputs, with constant
+    /// folding (interning each folded output independently) and CSE.
+    fn emit_data(&mut self, op: Op, ins: &[Reg], kinds: &[Kind], variant: u8) -> NodeOuts {
+        let n_out = kinds.len();
+        if op.pure() {
+            if ins.iter().all(|&r| self.konst[r as usize]) {
+                let vals = self.fold_into(op, ins, n_out, variant);
+                let mut a = [Src::None; 14];
+                for (i, &k) in kinds.iter().enumerate() {
+                    a[i] = Src::Data(self.konst(vals[i]), k);
+                }
+                return NodeOuts::Inline(a, n_out as u8);
+            }
+            if let Some(key) = cse_key(&op, ins, variant) {
+                if let Some(&out) = self.cse_map.get(&key) {
+                    return NodeOuts::data(out, kinds);
+                }
+                let out = self.alloc(n_out);
+                let instr = Instr { op, ins: ins.to_vec(), out, variant };
+                if self.to_disp {
+                    self.prog.disp.push(instr);
+                } else {
+                    self.prog.surf.push(instr);
+                }
+                self.cse_map.insert(key, out);
+                return NodeOuts::data(out, kinds);
+            }
+        }
+        let out = self.alloc(n_out);
+        let instr = Instr { op, ins: ins.to_vec(), out, variant };
+        if self.to_disp {
+            self.prog.disp.push(instr);
+        } else {
+            self.prog.surf.push(instr);
+        }
+        NodeOuts::data(out, kinds)
+    }
+
     fn implicit(&mut self, k: Implicit, v: u8) -> Reg {
-        let key = (k as u8, v);
-        if let Some(&r) = self.implicit.get(&key) {
+        let ki = k as usize;
+        let vi = (v as usize).min(2);
+        if let Some(r) = self.implicit[ki][vi] {
             return r;
         }
-        let r = self.emit(Op::Implicit(k), vec![], 1, v);
-        self.implicit.insert(key, r);
+        let r = self.emit_one(Op::Implicit(k), &[], v);
+        self.implicit[ki][vi] = Some(r);
         r
     }
 
@@ -266,23 +764,24 @@ impl<'a> Compiler<'a> {
             Src::Data(r, from) => match (from, k) {
                 (a, b) if a == b => r,
                 (Kind::Color, Kind::Vector) => r,
-                (Kind::Float, _) => self.emit(Op::FloatToVec, vec![r], 1, v),
-                (Kind::Color, Kind::Float) => self.emit(Op::ColorToFloat, vec![r], 1, v),
-                (Kind::Vector, Kind::Float) => self.emit(Op::VecToFloat, vec![r], 1, v),
-                (Kind::Vector, Kind::Color) => self.emit(Op::ToColor, vec![r], 1, v),
+                (Kind::Float, _) => self.emit_one(Op::FloatToVec, &[r], v),
+                (Kind::Color, Kind::Float) => self.emit_one(Op::ColorToFloat, &[r], v),
+                (Kind::Vector, Kind::Float) => self.emit_one(Op::VecToFloat, &[r], v),
+                (Kind::Vector, Kind::Color) => self.emit_one(Op::ToColor, &[r], v),
                 _ => r,
             },
             _ => self.konst(if k == Kind::Color { [0.0, 0.0, 0.0, 1.0] } else { [0.0; 4] }),
         }
     }
 
+    #[inline]
     fn linked(&self, fr: usize, node: usize, sock: usize) -> bool {
-        self.tree(fr).links.iter().any(|l| l.to_node == node && l.to_socket == sock && !l.muted)
+        self.frames[fr].input_link(node, sock).is_some()
     }
 
     /// What feeds input `sock` of `node` (`Src::None` when unlinked).
     fn input(&mut self, fr: usize, node: usize, sock: usize, v: u8) -> Src {
-        let link = self.tree(fr).links.iter().find(|l| l.to_node == node && l.to_socket == sock && !l.muted).copied();
+        let link = self.frames[fr].input_link(node, sock).copied();
         match link {
             Some(l) if l.from_node < self.tree(fr).nodes.len() => self.output(fr, l.from_node, l.from_socket, v),
             _ => Src::None,
@@ -311,12 +810,28 @@ impl<'a> Compiler<'a> {
 
     fn output(&mut self, fr: usize, node: usize, sock: usize, v: u8) -> Src {
         let tree = self.tree(fr);
-        let n = &tree.nodes[node];
+        let Some(n) = tree.nodes.get(node) else { return Src::None };
         let Some(os) = n.outputs.get(sock) else { return Src::None };
         if n.idname == "NodeReroute" {
-            return self.input_or_value(fr, node, 0, v);
+            let slot = self.frames[fr].ensure_memo(v)[node];
+            if slot.0 == MEMO_BUSY {
+                return Src::None; // cycle through reroutes
+            }
+            if slot.0 != MEMO_UNVISITED {
+                return self.memo_pool[slot.0 as usize];
+            }
+            self.frames[fr].ensure_memo(v)[node] = (MEMO_BUSY, 0);
+            let res = self.input_or_value(fr, node, 0, v);
+            let off = self.memo_pool.len() as u32;
+            self.memo_pool.push(res);
+            self.frames[fr].ensure_memo(v)[node] = (off, 1);
+            return res;
         }
         if n.mute {
+            let slot = self.frames[fr].ensure_memo(v)[node];
+            if slot.0 == MEMO_BUSY {
+                return Src::None; // cycle through muted nodes
+            }
             // Blender's internal links: the first input of the same type, else
             // the first data input for a data output.
             let ty = os.ty;
@@ -328,7 +843,12 @@ impl<'a> Compiler<'a> {
                 }
             });
             return match pick {
-                Some(i) => self.input_or_value(fr, node, i, v),
+                Some(i) => {
+                    self.frames[fr].ensure_memo(v)[node] = (MEMO_BUSY, 0);
+                    let res = self.input_or_value(fr, node, i, v);
+                    self.frames[fr].ensure_memo(v)[node] = (MEMO_UNVISITED, 0);
+                    res
+                }
                 None => Src::None,
             };
         }
@@ -356,7 +876,7 @@ impl<'a> Compiler<'a> {
                 let f = match self.frame_map.get(&(fr, node)) {
                     Some(&f) => f,
                     None => {
-                        self.frames.push(Frame { tree: g, parent: Some((fr, node)) });
+                        self.frames.push(Frame::new(g, Some((fr, node))));
                         let f = self.frames.len() - 1;
                         self.frame_map.insert((fr, node), f);
                         f
@@ -367,32 +887,30 @@ impl<'a> Compiler<'a> {
             }
             _ => {}
         }
-        let key = (fr, node, v);
-        if let Some(o) = self.memo.get(&key) {
-            return o.get(sock).copied().unwrap_or(Src::None);
-        }
-        if !self.busy.insert(key) {
+        let slot = self.frames[fr].ensure_memo(v)[node];
+        if slot.0 == MEMO_BUSY {
             return Src::None; // a cycle
         }
+        if slot.0 != MEMO_UNVISITED {
+            return if sock < slot.1 as usize {
+                self.memo_pool[slot.0 as usize + sock]
+            } else {
+                Src::None
+            };
+        }
+        self.frames[fr].ensure_memo(v)[node] = (MEMO_BUSY, 0);
         let outs = self.node(fr, node, v);
-        self.busy.remove(&key);
-        // Map the canonical outputs onto this node's sockets by identifier.
-        let canon_ids: Vec<String> = match self.canon_node(&n.idname) {
-            Some(c) => c.outputs.iter().map(|s| s.identifier.clone()).collect(),
-            None => Vec::new(),
-        };
-        let mapped: Vec<Src> = n
-            .outputs
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let k = canon_ids.iter().position(|id| *id == s.identifier).unwrap_or(i);
-                outs.get(k).copied().unwrap_or(Src::None)
-            })
-            .collect();
-        let r = mapped.get(sock).copied().unwrap_or(Src::None);
-        self.memo.insert(key, mapped);
-        r
+        let outs_slice = outs.as_slice();
+        let n = &self.tree(fr).nodes[node];
+        let off = self.memo_pool.len() as u32;
+        let len = n.outputs.len();
+        map_outputs_into(&n.idname, &n.outputs, outs_slice, &mut self.memo_pool);
+        self.frames[fr].ensure_memo(v)[node] = (off, len.min(u16::MAX as usize) as u16);
+        if sock < len {
+            self.memo_pool[off as usize + sock]
+        } else {
+            Src::None
+        }
     }
 
     fn depth(&self, mut fr: usize) -> usize {
@@ -404,11 +922,8 @@ impl<'a> Compiler<'a> {
         d
     }
 
-    fn canon_node(&mut self, idname: &str) -> Option<&Node> {
-        self.canon.entry(idname.to_string()).or_insert_with(|| new_node(idname)).as_ref()
-    }
-
     /// The socket index of input `id` on `node` (identifier, then name).
+    #[inline]
     fn sock(&self, fr: usize, node: usize, id: &str) -> Option<usize> {
         self.tree(fr).nodes[node].input(id)
     }
@@ -422,9 +937,11 @@ impl<'a> Compiler<'a> {
                 self.convert(src, k, v)
             }
             None => {
-                let idname = self.tree(fr).nodes[node].idname.clone();
-                let val = self.canon_node(&idname).and_then(|c| c.input(id).map(|i| c.inputs[i].value.clone())).unwrap_or(Value::None);
-                let val = value_v4(&val, k);
+                let idname = self.tree(fr).nodes[node].idname.as_str();
+                let val = with_canon(idname, |c| {
+                    c.and_then(|c| c.input_value(id))
+                        .map_or_else(|| value_v4(&Value::None, k), |v| value_v4(v, k))
+                });
                 self.konst(val)
             }
         }
@@ -441,23 +958,28 @@ impl<'a> Compiler<'a> {
         self.implicit(imp, v)
     }
 
+    #[inline]
     fn f(&mut self, fr: usize, node: usize, id: &str, v: u8) -> Reg {
         self.get(fr, node, id, v, Kind::Float)
     }
 
+    #[inline]
     fn vec(&mut self, fr: usize, node: usize, id: &str, v: u8) -> Reg {
         self.get(fr, node, id, v, Kind::Vector)
     }
 
+    #[inline]
     fn col(&mut self, fr: usize, node: usize, id: &str, v: u8) -> Reg {
         self.get(fr, node, id, v, Kind::Color)
     }
 
+    #[inline]
     fn normal(&mut self, fr: usize, node: usize, id: &str, v: u8) -> Reg {
         self.get_or(fr, node, id, v, Kind::Vector, Implicit::Normal)
     }
 
     /// Texture vector input: generated coordinates when unlinked.
+    #[inline]
     fn texco(&mut self, fr: usize, node: usize, v: u8, imp: Implicit) -> Reg {
         self.get_or(fr, node, "Vector", v, Kind::Vector, imp)
     }
@@ -487,33 +1009,29 @@ impl<'a> Compiler<'a> {
         self.prog.shaders.len() as u32 - 1
     }
 
-    fn closure(&mut self, kind: ClosureKind, ins: Vec<Reg>) -> Vec<Src> {
+    fn closure(&mut self, kind: ClosureKind, ins: Vec<Reg>) -> NodeOuts {
         let s = self.push_shader(ShaderOp::Closure { kind, ins });
-        vec![Src::Shader(Some(s))]
-    }
-
-    fn data(out: Reg, kinds: &[Kind]) -> Vec<Src> {
-        kinds.iter().enumerate().map(|(i, k)| Src::Data(out + i as Reg, *k)).collect()
+        NodeOuts::one(Src::Shader(Some(s)))
     }
 
     /// Compile one node; outputs in the registry's socket order.
-    fn node(&mut self, fr: usize, ni: usize, v: u8) -> Vec<Src> {
+    fn node(&mut self, fr: usize, ni: usize, v: u8) -> NodeOuts {
         use Kind::{Color as C, Float as F, Vector as V};
         let n: &'a Node = &self.tree(fr).nodes[ni];
         let ms = |n: &Node| matches!(n.enum_prop("distribution"), "MULTI_GGX" | "");
         match n.idname.as_str() {
             // ---- Shaders
             "ShaderNodeBsdfPrincipled" => {
-                let ins = PRINCIPLED_INS
-                    .iter()
-                    .map(|id| match *id {
+                let mut ins = Vec::with_capacity(PRINCIPLED_INS.len());
+                for &id in &PRINCIPLED_INS {
+                    ins.push(match id {
                         "Normal" | "Coat Normal" => self.normal(fr, ni, id, v),
                         "Tangent" => self.get_or(fr, ni, id, v, V, Implicit::Tangent),
                         "Base Color" | "Specular Tint" | "Coat Tint" | "Sheen Tint" | "Emission Color" => self.col(fr, ni, id, v),
                         "Subsurface Radius" => self.vec(fr, ni, id, v),
                         _ => self.f(fr, ni, id, v),
-                    })
-                    .collect();
+                    });
+                }
                 self.closure(ClosureKind::Principled { ms: ms(n) }, ins)
             }
             "ShaderNodeBsdfDiffuse" => {
@@ -559,14 +1077,21 @@ impl<'a> Compiler<'a> {
                 let ins = vec![self.col(fr, ni, "Color", v)];
                 self.closure(ClosureKind::Transparent, ins)
             }
-            "ShaderNodeHoldout" => self.closure(ClosureKind::Holdout, vec![]),
+            "ShaderNodeHoldout" => self.closure(ClosureKind::Holdout, Vec::new()),
             "ShaderNodeBsdfToon" => {
                 let ins = vec![self.col(fr, ni, "Color", v), self.f(fr, ni, "Size", v), self.f(fr, ni, "Smooth", v), self.normal(fr, ni, "Normal", v)];
                 self.closure(ClosureKind::Toon { glossy: n.enum_prop("component") == "GLOSSY" }, ins)
             }
             "ShaderNodeSubsurfaceScattering" => {
-                let mut ins: Vec<Reg> = ["Color", "Scale", "Radius", "IOR", "Roughness", "Anisotropy"].iter().map(|id| if *id == "Color" { self.col(fr, ni, id, v) } else if *id == "Radius" { self.vec(fr, ni, id, v) } else { self.f(fr, ni, id, v) }).collect();
-                ins.push(self.normal(fr, ni, "Normal", v));
+                let ins = vec![
+                    self.col(fr, ni, "Color", v),
+                    self.f(fr, ni, "Scale", v),
+                    self.vec(fr, ni, "Radius", v),
+                    self.f(fr, ni, "IOR", v),
+                    self.f(fr, ni, "Roughness", v),
+                    self.f(fr, ni, "Anisotropy", v),
+                    self.normal(fr, ni, "Normal", v),
+                ];
                 self.closure(ClosureKind::Subsurface, ins)
             }
             "ShaderNodeBsdfHair" => {
@@ -603,36 +1128,41 @@ impl<'a> Compiler<'a> {
                 let fac = self.f(fr, ni, "Fac", v);
                 let a = self.shader_id(fr, ni, "Shader", v);
                 let b = self.shader_id(fr, ni, "Shader_001", v);
-                vec![Src::Shader(Some(self.push_shader(ShaderOp::Mix { fac, a, b })))]
+                NodeOuts::one(Src::Shader(Some(self.push_shader(ShaderOp::Mix { fac, a, b }))))
             }
             "ShaderNodeAddShader" => {
                 let a = self.shader_id(fr, ni, "Shader", v);
                 let b = self.shader_id(fr, ni, "Shader_001", v);
-                vec![Src::Shader(Some(self.push_shader(ShaderOp::Add { a, b })))]
+                NodeOuts::one(Src::Shader(Some(self.push_shader(ShaderOp::Add { a, b }))))
             }
             // ---- Inputs
-            "ShaderNodeValue" => vec![Src::Data(self.konst(value_v4(&n.outputs.first().map_or(Value::Float(0.0), |s| s.value.clone()), F)), F)],
-            "ShaderNodeRGB" => vec![Src::Data(self.konst(value_v4(&n.outputs.first().map_or(Value::Color([0.5, 0.5, 0.5, 1.0]), |s| s.value.clone()), C)), C)],
+            "ShaderNodeValue" => {
+                let val = n.outputs.first().map_or_else(|| value_v4(&Value::Float(0.0), F), |s| value_v4(&s.value, F));
+                NodeOuts::one(Src::Data(self.konst(val), F))
+            }
+            "ShaderNodeRGB" => {
+                let val = n.outputs.first().map_or_else(|| value_v4(&Value::Color([0.5, 0.5, 0.5, 1.0]), C), |s| value_v4(&s.value, C));
+                NodeOuts::one(Src::Data(self.konst(val), C))
+            }
             "ShaderNodeFresnel" => {
-                let ins = vec![self.f(fr, ni, "IOR", v), self.normal(fr, ni, "Normal", v)];
-                Self::data(self.emit(Op::Fresnel, ins, 1, v), &[F])
+                let ins = [self.f(fr, ni, "IOR", v), self.normal(fr, ni, "Normal", v)];
+                self.emit_data(Op::Fresnel, &ins, &[F], v)
             }
             "ShaderNodeLayerWeight" => {
-                let ins = vec![self.f(fr, ni, "Blend", v), self.normal(fr, ni, "Normal", v)];
-                Self::data(self.emit(Op::LayerWeight, ins, 2, v), &[F, F])
+                let ins = [self.f(fr, ni, "Blend", v), self.normal(fr, ni, "Normal", v)];
+                self.emit_data(Op::LayerWeight, &ins, &[F, F], v)
             }
-            "ShaderNodeLightPath" => Self::data(self.emit(Op::LightPath, vec![], 14, v), &[F; 14]),
-            "ShaderNodeNewGeometry" => Self::data(self.emit(Op::Geometry, vec![], 9, v), &[V, V, V, V, V, V, F, F, F]),
-            "ShaderNodeTexCoord" => Self::data(self.emit(Op::TexCoord { object: prop_id(n, "object") }, vec![], 7, v), &[V; 7]),
-            "ShaderNodeUVMap" => vec![Src::Data(self.implicit(Implicit::Uv, v), V)],
-            "ShaderNodeObjectInfo" => Self::data(self.emit(Op::ObjectInfo, vec![], 6, v), &[V, C, F, F, F, F]),
+            "ShaderNodeLightPath" => self.emit_data(Op::LightPath, &[], &[F; 14], v),
+            "ShaderNodeNewGeometry" => self.emit_data(Op::Geometry, &[], &[V, V, V, V, V, V, F, F, F], v),
+            "ShaderNodeTexCoord" => self.emit_data(Op::TexCoord { object: prop_id(n, "object") }, &[], &[V; 7], v),
+            "ShaderNodeUVMap" => NodeOuts::one(Src::Data(self.implicit(Implicit::Uv, v), V)),
+            "ShaderNodeObjectInfo" => self.emit_data(Op::ObjectInfo, &[], &[V, C, F, F, F, F], v),
             "ShaderNodeAttribute" => {
-                let name = match n.prop("attribute_name") {
-                    Some(Prop::String(s)) => s.to_ascii_lowercase(),
-                    _ => String::new(),
+                let uv = match n.prop("attribute_name") {
+                    Some(Prop::String(s)) => s.as_bytes().windows(2).any(|w| w.eq_ignore_ascii_case(b"uv")),
+                    _ => false,
                 };
-                let uv = name.contains("uv");
-                Self::data(self.emit(Op::Attribute { uv }, vec![], 4, v), &[C, V, F, F])
+                self.emit_data(Op::Attribute { uv }, &[], &[C, V, F, F], v)
             }
             "ShaderNodeTangent" => {
                 let axis = if n.enum_prop("direction_type") == "UV_MAP" {
@@ -644,30 +1174,38 @@ impl<'a> Compiler<'a> {
                         _ => 2,
                     })
                 };
-                Self::data(self.emit(Op::TangentNode { axis }, vec![], 1, v), &[V])
+                self.emit_data(Op::TangentNode { axis }, &[], &[V], v)
             }
-            "ShaderNodeCameraData" => Self::data(self.emit(Op::CameraData, vec![], 3, v), &[V, F, F]),
+            "ShaderNodeCameraData" => self.emit_data(Op::CameraData, &[], &[V, F, F], v),
             "ShaderNodeWireframe" => {
-                let ins = vec![self.f(fr, ni, "Size", v)];
-                Self::data(self.emit(Op::Wireframe { pixel: n.bool_prop("use_pixel_size") }, ins, 1, v), &[F])
+                let ins = [self.f(fr, ni, "Size", v)];
+                self.emit_data(Op::Wireframe { pixel: n.bool_prop("use_pixel_size") }, &ins, &[F], v)
             }
             "ShaderNodeAmbientOcclusion" => {
-                let ins = vec![self.col(fr, ni, "Color", v), self.f(fr, ni, "Distance", v), self.normal(fr, ni, "Normal", v)];
-                Self::data(self.emit(Op::Ao { samples: prop_i(n, "samples", 16).max(1) as u32, inside: n.bool_prop("inside") }, ins, 2, v), &[C, F])
+                let ins = [self.col(fr, ni, "Color", v), self.f(fr, ni, "Distance", v), self.normal(fr, ni, "Normal", v)];
+                self.emit_data(Op::Ao { samples: prop_i(n, "samples", 16).max(1) as u32, inside: n.bool_prop("inside") }, &ins, &[C, F], v)
             }
-            "ShaderNodeBevel" => vec![Src::Data(self.normal(fr, ni, "Normal", v), V)],
-            "ShaderNodeVertexColor" => Self::data(self.emit(Op::VertexColor, vec![], 2, v), &[C, F]),
+            "ShaderNodeBevel" => NodeOuts::one(Src::Data(self.normal(fr, ni, "Normal", v), V)),
+            "ShaderNodeVertexColor" => self.emit_data(Op::VertexColor, &[], &[C, F], v),
             "ShaderNodeHairInfo" | "ShaderNodeParticleInfo" | "ShaderNodePointInfo" | "ShaderNodeVolumeInfo" | "ShaderNodeShaderToRGB" => {
                 let z = self.konst([0.0; 4]);
-                n.outputs.iter().map(|s| Src::Data(z, kind_of(s.ty).unwrap_or(F))).collect()
+                if n.outputs.len() <= 14 {
+                    let mut a = [Src::None; 14];
+                    for (i, s) in n.outputs.iter().enumerate() {
+                        a[i] = Src::Data(z, kind_of(s.ty).unwrap_or(F));
+                    }
+                    NodeOuts::Inline(a, n.outputs.len() as u8)
+                } else {
+                    NodeOuts::Heap(n.outputs.iter().map(|s| Src::Data(z, kind_of(s.ty).unwrap_or(F))).collect())
+                }
             }
             "ShaderNodeLightFalloff" => {
-                let ins = vec![self.f(fr, ni, "Strength", v), self.f(fr, ni, "Smooth", v)];
-                Self::data(self.emit(Op::LightFalloff, ins, 3, v), &[F, F, F])
+                let ins = [self.f(fr, ni, "Strength", v), self.f(fr, ni, "Smooth", v)];
+                self.emit_data(Op::LightFalloff, &ins, &[F, F, F], v)
             }
             // ---- Textures
             "ShaderNodeTexImage" => {
-                let ins = vec![self.texco(fr, ni, v, Implicit::Uv)];
+                let ins = [self.texco(fr, ni, v, Implicit::Uv)];
                 let projection = match n.enum_prop("projection") {
                     "BOX" => 1,
                     "SPHERE" => 2,
@@ -675,15 +1213,15 @@ impl<'a> Compiler<'a> {
                     _ => 0,
                 };
                 let op = Op::Image { image: prop_id(n, "image"), interp: vm::image_interp(n.enum_prop("interpolation")), ext: vm::image_ext(n.enum_prop("extension")), projection, blend: prop_f(n, "projection_blend", 0.0).clamp(0.0, 1.0) };
-                Self::data(self.emit(op, ins, 2, v), &[C, F])
+                self.emit_data(op, &ins, &[C, F], v)
             }
             "ShaderNodeTexEnvironment" => {
-                let ins = vec![self.texco(fr, ni, v, Implicit::Generated)];
+                let ins = [self.texco(fr, ni, v, Implicit::Generated)];
                 let op = Op::Environment { image: prop_id(n, "image"), interp: vm::image_interp(n.enum_prop("interpolation")), mirror_ball: n.enum_prop("projection") == "MIRROR_BALL" };
-                Self::data(self.emit(op, ins, 1, v), &[C])
+                self.emit_data(op, &ins, &[C], v)
             }
             "ShaderNodeTexSky" => {
-                let ins = vec![self.texco(fr, ni, v, Implicit::Generated)];
+                let ins = [self.texco(fr, ni, v, Implicit::Generated)];
                 let sky = match n.enum_prop("sky_type") {
                     "PREETHAM" | "HOSEK_WILKIE" => super::sky::Sky::Preetham(super::sky::Preetham::new(crate::math::Vec3::from_array(prop_v(n, "sun_direction", [0.0, 0.0, 1.0])), prop_f(n, "turbidity", 2.2))),
                     _ => super::sky::Sky::Nishita(Box::new(super::sky::Nishita::new(
@@ -698,29 +1236,49 @@ impl<'a> Compiler<'a> {
                         prop_f(n, "ozone_density", 1.0),
                     ))),
                 };
-                Self::data(self.emit(Op::Sky(Arc::new(sky)), ins, 1, v), &[C])
+                self.emit_data(Op::Sky(Arc::new(sky)), &ins, &[C], v)
             }
-            "ShaderNodeTexNoise" | "ShaderNodeTexMusgrave" => {
-                let musgrave = n.idname == "ShaderNodeTexMusgrave";
-                let co = self.texco(fr, ni, v, Implicit::Generated);
-                let mut ins = vec![co];
-                let ids: &[&str] = if musgrave { &["W", "Scale", "Detail", "Dimension", "Lacunarity", "Offset", "Gain"] } else { &["W", "Scale", "Detail", "Roughness", "Lacunarity", "Offset", "Gain", "Distortion"] };
-                for id in ids {
-                    ins.push(self.f(fr, ni, id, v));
-                }
-                if musgrave {
-                    let op = Op::Musgrave { dims: dims(n.enum_prop("musgrave_dimensions")), ty: NoiseType::from_name(n.enum_prop("musgrave_type")) };
-                    Self::data(self.emit(op, ins, 1, v), &[F])
-                } else {
-                    let op = Op::Noise { dims: dims(n.enum_prop("noise_dimensions")), ty: NoiseType::from_name(n.enum_prop("noise_type")), normalize: !matches!(n.prop("normalize"), Some(Prop::Bool(false))) };
-                    Self::data(self.emit(op, ins, 2, v), &[F, C])
-                }
+            "ShaderNodeTexNoise" => {
+                let ins = [
+                    self.texco(fr, ni, v, Implicit::Generated),
+                    self.f(fr, ni, "W", v),
+                    self.f(fr, ni, "Scale", v),
+                    self.f(fr, ni, "Detail", v),
+                    self.f(fr, ni, "Roughness", v),
+                    self.f(fr, ni, "Lacunarity", v),
+                    self.f(fr, ni, "Offset", v),
+                    self.f(fr, ni, "Gain", v),
+                    self.f(fr, ni, "Distortion", v),
+                ];
+                let op = Op::Noise { dims: dims(n.enum_prop("noise_dimensions")), ty: NoiseType::from_name(n.enum_prop("noise_type")), normalize: !matches!(n.prop("normalize"), Some(Prop::Bool(false))) };
+                self.emit_data(op, &ins, &[F, C], v)
+            }
+            "ShaderNodeTexMusgrave" => {
+                let ins = [
+                    self.texco(fr, ni, v, Implicit::Generated),
+                    self.f(fr, ni, "W", v),
+                    self.f(fr, ni, "Scale", v),
+                    self.f(fr, ni, "Detail", v),
+                    self.f(fr, ni, "Dimension", v),
+                    self.f(fr, ni, "Lacunarity", v),
+                    self.f(fr, ni, "Offset", v),
+                    self.f(fr, ni, "Gain", v),
+                ];
+                let op = Op::Musgrave { dims: dims(n.enum_prop("musgrave_dimensions")), ty: NoiseType::from_name(n.enum_prop("musgrave_type")) };
+                self.emit_data(op, &ins, &[F], v)
             }
             "ShaderNodeTexVoronoi" => {
-                let mut ins = vec![self.texco(fr, ni, v, Implicit::Generated)];
-                for id in ["W", "Scale", "Detail", "Roughness", "Lacunarity", "Smoothness", "Exponent", "Randomness"] {
-                    ins.push(self.f(fr, ni, id, v));
-                }
+                let ins = [
+                    self.texco(fr, ni, v, Implicit::Generated),
+                    self.f(fr, ni, "W", v),
+                    self.f(fr, ni, "Scale", v),
+                    self.f(fr, ni, "Detail", v),
+                    self.f(fr, ni, "Roughness", v),
+                    self.f(fr, ni, "Lacunarity", v),
+                    self.f(fr, ni, "Smoothness", v),
+                    self.f(fr, ni, "Exponent", v),
+                    self.f(fr, ni, "Randomness", v),
+                ];
                 let feature = match n.enum_prop("feature") {
                     "F2" => VoronoiFeature::F2,
                     "SMOOTH_F1" => VoronoiFeature::SmoothF1,
@@ -735,13 +1293,18 @@ impl<'a> Compiler<'a> {
                     _ => VoronoiMetric::Euclidean,
                 };
                 let op = Op::Voronoi { dims: dims(n.enum_prop("voronoi_dimensions")), feature, metric, normalize: n.bool_prop("normalize") };
-                Self::data(self.emit(op, ins, 5, v), &[F, C, V, F, F])
+                self.emit_data(op, &ins, &[F, C, V, F, F], v)
             }
             "ShaderNodeTexWave" => {
-                let mut ins = vec![self.texco(fr, ni, v, Implicit::Generated)];
-                for id in ["Scale", "Distortion", "Detail", "Detail Scale", "Detail Roughness", "Phase Offset"] {
-                    ins.push(self.f(fr, ni, id, v));
-                }
+                let ins = [
+                    self.texco(fr, ni, v, Implicit::Generated),
+                    self.f(fr, ni, "Scale", v),
+                    self.f(fr, ni, "Distortion", v),
+                    self.f(fr, ni, "Detail", v),
+                    self.f(fr, ni, "Detail Scale", v),
+                    self.f(fr, ni, "Detail Roughness", v),
+                    self.f(fr, ni, "Phase Offset", v),
+                ];
                 let rings = n.enum_prop("wave_type") == "RINGS";
                 let direction = if rings {
                     match n.enum_prop("rings_direction") {
@@ -764,26 +1327,31 @@ impl<'a> Compiler<'a> {
                     _ => 0,
                 };
                 let op = Op::Wave { ty: if rings { WaveType::Rings } else { WaveType::Bands }, direction, profile };
-                Self::data(self.emit(op, ins, 2, v), &[C, F])
+                self.emit_data(op, &ins, &[C, F], v)
             }
             "ShaderNodeTexMagic" => {
-                let ins = vec![self.texco(fr, ni, v, Implicit::Generated), self.f(fr, ni, "Scale", v), self.f(fr, ni, "Distortion", v)];
-                Self::data(self.emit(Op::Magic { depth: prop_i(n, "turbulence_depth", 2) }, ins, 2, v), &[C, F])
+                let ins = [self.texco(fr, ni, v, Implicit::Generated), self.f(fr, ni, "Scale", v), self.f(fr, ni, "Distortion", v)];
+                self.emit_data(Op::Magic { depth: prop_i(n, "turbulence_depth", 2) }, &ins, &[C, F], v)
             }
             "ShaderNodeTexBrick" => {
-                let mut ins = vec![self.texco(fr, ni, v, Implicit::Generated)];
-                for id in ["Color1", "Color2", "Mortar"] {
-                    ins.push(self.col(fr, ni, id, v));
-                }
-                for id in ["Scale", "Mortar Size", "Mortar Smooth", "Bias", "Brick Width", "Row Height"] {
-                    ins.push(self.f(fr, ni, id, v));
-                }
+                let ins = [
+                    self.texco(fr, ni, v, Implicit::Generated),
+                    self.col(fr, ni, "Color1", v),
+                    self.col(fr, ni, "Color2", v),
+                    self.col(fr, ni, "Mortar", v),
+                    self.f(fr, ni, "Scale", v),
+                    self.f(fr, ni, "Mortar Size", v),
+                    self.f(fr, ni, "Mortar Smooth", v),
+                    self.f(fr, ni, "Bias", v),
+                    self.f(fr, ni, "Brick Width", v),
+                    self.f(fr, ni, "Row Height", v),
+                ];
                 let op = Op::Brick { offset: prop_f(n, "offset", 0.5), offset_frequency: prop_i(n, "offset_frequency", 2), squash: prop_f(n, "squash", 1.0), squash_frequency: prop_i(n, "squash_frequency", 2) };
-                Self::data(self.emit(op, ins, 2, v), &[C, F])
+                self.emit_data(op, &ins, &[C, F], v)
             }
             "ShaderNodeTexChecker" => {
-                let ins = vec![self.texco(fr, ni, v, Implicit::Generated), self.col(fr, ni, "Color1", v), self.col(fr, ni, "Color2", v), self.f(fr, ni, "Scale", v)];
-                Self::data(self.emit(Op::Checker, ins, 2, v), &[C, F])
+                let ins = [self.texco(fr, ni, v, Implicit::Generated), self.col(fr, ni, "Color1", v), self.col(fr, ni, "Color2", v), self.f(fr, ni, "Scale", v)];
+                self.emit_data(Op::Checker, &ins, &[C, F], v)
             }
             "ShaderNodeTexGradient" => {
                 let ty = match n.enum_prop("gradient_type") {
@@ -795,15 +1363,15 @@ impl<'a> Compiler<'a> {
                     "RADIAL" => 6,
                     _ => 0,
                 };
-                let ins = vec![self.texco(fr, ni, v, Implicit::Generated)];
-                Self::data(self.emit(Op::Gradient(ty), ins, 2, v), &[C, F])
+                let ins = [self.texco(fr, ni, v, Implicit::Generated)];
+                self.emit_data(Op::Gradient(ty), &ins, &[C, F], v)
             }
             "ShaderNodeTexWhiteNoise" => {
-                let ins = vec![self.texco(fr, ni, v, Implicit::Generated), self.f(fr, ni, "W", v)];
-                Self::data(self.emit(Op::WhiteNoise { dims: dims(n.enum_prop("noise_dimensions")) }, ins, 2, v), &[F, C])
+                let ins = [self.texco(fr, ni, v, Implicit::Generated), self.f(fr, ni, "W", v)];
+                self.emit_data(Op::WhiteNoise { dims: dims(n.enum_prop("noise_dimensions")) }, &ins, &[F, C], v)
             }
             "ShaderNodeTexGabor" => {
-                let ins = vec![
+                let ins = [
                     self.texco(fr, ni, v, Implicit::Generated),
                     self.f(fr, ni, "Scale", v),
                     self.f(fr, ni, "Frequency", v),
@@ -811,28 +1379,28 @@ impl<'a> Compiler<'a> {
                     self.f(fr, ni, "Orientation 2D", v),
                     self.vec(fr, ni, "Orientation 3D", v),
                 ];
-                Self::data(self.emit(Op::Gabor { three_d: n.enum_prop("gabor_type") == "3D" }, ins, 3, v), &[F, F, F])
+                self.emit_data(Op::Gabor { three_d: n.enum_prop("gabor_type") == "3D" }, &ins, &[F, F, F], v)
             }
             "ShaderNodeTexIES" => {
                 // No IES data: a uniform profile.
-                vec![Src::Data(self.f(fr, ni, "Strength", v), F)]
+                NodeOuts::one(Src::Data(self.f(fr, ni, "Strength", v), F))
             }
             // ---- Color
             "ShaderNodeBrightContrast" => {
-                let ins = vec![self.col(fr, ni, "Color", v), self.f(fr, ni, "Bright", v), self.f(fr, ni, "Contrast", v)];
-                Self::data(self.emit(Op::BrightContrast, ins, 1, v), &[C])
+                let ins = [self.col(fr, ni, "Color", v), self.f(fr, ni, "Bright", v), self.f(fr, ni, "Contrast", v)];
+                self.emit_data(Op::BrightContrast, &ins, &[C], v)
             }
             "ShaderNodeGamma" => {
-                let ins = vec![self.col(fr, ni, "Color", v), self.f(fr, ni, "Gamma", v)];
-                Self::data(self.emit(Op::Gamma, ins, 1, v), &[C])
+                let ins = [self.col(fr, ni, "Color", v), self.f(fr, ni, "Gamma", v)];
+                self.emit_data(Op::Gamma, &ins, &[C], v)
             }
             "ShaderNodeHueSaturation" => {
-                let ins = vec![self.f(fr, ni, "Hue", v), self.f(fr, ni, "Saturation", v), self.f(fr, ni, "Value", v), self.f(fr, ni, "Fac", v), self.col(fr, ni, "Color", v)];
-                Self::data(self.emit(Op::HueSat, ins, 1, v), &[C])
+                let ins = [self.f(fr, ni, "Hue", v), self.f(fr, ni, "Saturation", v), self.f(fr, ni, "Value", v), self.f(fr, ni, "Fac", v), self.col(fr, ni, "Color", v)];
+                self.emit_data(Op::HueSat, &ins, &[C], v)
             }
             "ShaderNodeInvert" => {
-                let ins = vec![self.f(fr, ni, "Fac", v), self.col(fr, ni, "Color", v)];
-                Self::data(self.emit(Op::Invert, ins, 1, v), &[C])
+                let ins = [self.f(fr, ni, "Fac", v), self.col(fr, ni, "Color", v)];
+                self.emit_data(Op::Invert, &ins, &[C], v)
             }
             "ShaderNodeMix" => {
                 let data_type = n.enum_prop("data_type");
@@ -841,46 +1409,46 @@ impl<'a> Compiler<'a> {
                 let z = self.konst([0.0; 4]);
                 match data_type {
                     "FLOAT" => {
-                        let ins = vec![self.f(fr, ni, "Factor_Float", v), self.f(fr, ni, "A_Float", v), self.f(fr, ni, "B_Float", v)];
-                        let r = self.emit(Op::MixFloat { clamp: clamp_fac }, ins, 1, v);
-                        vec![Src::Data(r, F), Src::Data(z, V), Src::Data(z, C)]
+                        let ins = [self.f(fr, ni, "Factor_Float", v), self.f(fr, ni, "A_Float", v), self.f(fr, ni, "B_Float", v)];
+                        let r = self.emit_one(Op::MixFloat { clamp: clamp_fac }, &ins, v);
+                        NodeOuts::three(Src::Data(r, F), Src::Data(z, V), Src::Data(z, C))
                     }
                     "VECTOR" => {
                         let fac = if non_uniform { self.vec(fr, ni, "Factor_Vector", v) } else { self.f(fr, ni, "Factor_Float", v) };
-                        let ins = vec![fac, self.vec(fr, ni, "A_Vector", v), self.vec(fr, ni, "B_Vector", v)];
-                        let r = self.emit(Op::MixVec { clamp: clamp_fac, non_uniform }, ins, 1, v);
-                        vec![Src::Data(z, F), Src::Data(r, V), Src::Data(z, C)]
+                        let ins = [fac, self.vec(fr, ni, "A_Vector", v), self.vec(fr, ni, "B_Vector", v)];
+                        let r = self.emit_one(Op::MixVec { clamp: clamp_fac, non_uniform }, &ins, v);
+                        NodeOuts::three(Src::Data(z, F), Src::Data(r, V), Src::Data(z, C))
                     }
                     _ => {
-                        let ins = vec![self.f(fr, ni, "Factor_Float", v), self.col(fr, ni, "A_Color", v), self.col(fr, ni, "B_Color", v)];
+                        let ins = [self.f(fr, ni, "Factor_Float", v), self.col(fr, ni, "A_Color", v), self.col(fr, ni, "B_Color", v)];
                         let op = Op::MixColor { blend: Blend::from_name(n.enum_prop("blend_type")), clamp_fac, clamp_result: n.bool_prop("clamp_result") };
-                        let r = self.emit(op, ins, 1, v);
-                        vec![Src::Data(z, F), Src::Data(z, V), Src::Data(r, C)]
+                        let r = self.emit_one(op, &ins, v);
+                        NodeOuts::three(Src::Data(z, F), Src::Data(z, V), Src::Data(r, C))
                     }
                 }
             }
             "ShaderNodeMixRGB" => {
-                let ins = vec![self.f(fr, ni, "Fac", v), self.col(fr, ni, "Color1", v), self.col(fr, ni, "Color2", v)];
+                let ins = [self.f(fr, ni, "Fac", v), self.col(fr, ni, "Color1", v), self.col(fr, ni, "Color2", v)];
                 let op = Op::MixRgb { blend: Blend::from_name(n.enum_prop("blend_type")), use_alpha: n.bool_prop("use_alpha"), clamp: n.bool_prop("use_clamp") };
-                Self::data(self.emit(op, ins, 1, v), &[C])
+                self.emit_data(op, &ins, &[C], v)
             }
             "ShaderNodeRGBCurve" | "ShaderNodeVectorCurve" | "ShaderNodeFloatCurve" => {
                 let cm = match n.prop("mapping") {
                     Some(Prop::Curve(c)) => Arc::new(c.clone()),
-                    _ => return n.outputs.iter().map(|_| Src::None).collect(),
+                    _ => return NodeOuts::none(n.outputs.len()),
                 };
                 match n.idname.as_str() {
                     "ShaderNodeRGBCurve" => {
-                        let ins = vec![self.f(fr, ni, "Fac", v), self.col(fr, ni, "Color", v)];
-                        Self::data(self.emit(Op::RgbCurve(cm), ins, 1, v), &[C])
+                        let ins = [self.f(fr, ni, "Fac", v), self.col(fr, ni, "Color", v)];
+                        self.emit_data(Op::RgbCurve(cm), &ins, &[C], v)
                     }
                     "ShaderNodeVectorCurve" => {
-                        let ins = vec![self.f(fr, ni, "Fac", v), self.vec(fr, ni, "Vector", v)];
-                        Self::data(self.emit(Op::VecCurve(cm), ins, 1, v), &[V])
+                        let ins = [self.f(fr, ni, "Fac", v), self.vec(fr, ni, "Vector", v)];
+                        self.emit_data(Op::VecCurve(cm), &ins, &[V], v)
                     }
                     _ => {
-                        let ins = vec![self.f(fr, ni, "Factor", v), self.f(fr, ni, "Value", v)];
-                        Self::data(self.emit(Op::FloatCurve(cm), ins, 1, v), &[F])
+                        let ins = [self.f(fr, ni, "Factor", v), self.f(fr, ni, "Value", v)];
+                        self.emit_data(Op::FloatCurve(cm), &ins, &[F], v)
                     }
                 }
             }
@@ -893,30 +1461,30 @@ impl<'a> Compiler<'a> {
                 let hx = self.f(fr, ni, "Height", vx);
                 let hy = self.f(fr, ni, "Height", vy);
                 let nn = self.normal(fr, ni, "Normal", v);
-                Self::data(self.emit(Op::Bump { invert: n.bool_prop("invert") }, vec![s, d, hc, hx, hy, nn], 1, v), &[V])
+                self.emit_data(Op::Bump { invert: n.bool_prop("invert") }, &[s, d, hc, hx, hy, nn], &[V], v)
             }
             "ShaderNodeDisplacement" => {
-                let ins = vec![self.f(fr, ni, "Height", v), self.f(fr, ni, "Midlevel", v), self.f(fr, ni, "Scale", v), self.normal(fr, ni, "Normal", v)];
-                Self::data(self.emit(Op::Displacement { object_space: n.enum_prop("space") != "WORLD" }, ins, 1, v), &[V])
+                let ins = [self.f(fr, ni, "Height", v), self.f(fr, ni, "Midlevel", v), self.f(fr, ni, "Scale", v), self.normal(fr, ni, "Normal", v)];
+                self.emit_data(Op::Displacement { object_space: n.enum_prop("space") != "WORLD" }, &ins, &[V], v)
             }
             "ShaderNodeVectorDisplacement" => {
-                let ins = vec![self.col(fr, ni, "Vector", v), self.f(fr, ni, "Midlevel", v), self.f(fr, ni, "Scale", v)];
+                let ins = [self.col(fr, ni, "Vector", v), self.f(fr, ni, "Midlevel", v), self.f(fr, ni, "Scale", v)];
                 let space = match n.enum_prop("space") {
                     "OBJECT" => 1,
                     "WORLD" => 2,
                     _ => 0,
                 };
-                Self::data(self.emit(Op::VecDisplacement { space }, ins, 1, v), &[V])
+                self.emit_data(Op::VecDisplacement { space }, &ins, &[V], v)
             }
             "ShaderNodeMapping" => {
                 let ty = MappingType::from_name(n.enum_prop("vector_type"));
-                let ins = vec![self.vec(fr, ni, "Vector", v), self.vec(fr, ni, "Location", v), self.vec(fr, ni, "Rotation", v), self.vec(fr, ni, "Scale", v)];
-                Self::data(self.emit(Op::Mapping(ty), ins, 1, v), &[V])
+                let ins = [self.vec(fr, ni, "Vector", v), self.vec(fr, ni, "Location", v), self.vec(fr, ni, "Rotation", v), self.vec(fr, ni, "Scale", v)];
+                self.emit_data(Op::Mapping(ty), &ins, &[V], v)
             }
             "ShaderNodeNormal" => {
-                let dir = value_v4(&n.outputs.first().map_or(Value::Vector([0.0, 0.0, 1.0]), |s| s.value.clone()), V);
-                let ins = vec![self.konst(dir), self.vec(fr, ni, "Normal", v)];
-                Self::data(self.emit(Op::NormalDot, ins, 2, v), &[V, F])
+                let dir = n.outputs.first().map_or_else(|| value_v4(&Value::Vector([0.0, 0.0, 1.0]), V), |s| value_v4(&s.value, V));
+                let ins = [self.konst(dir), self.vec(fr, ni, "Normal", v)];
+                self.emit_data(Op::NormalDot, &ins, &[V, F], v)
             }
             "ShaderNodeNormalMap" => {
                 let space = match n.enum_prop("space") {
@@ -926,8 +1494,8 @@ impl<'a> Compiler<'a> {
                     "BLENDER_WORLD" => 4,
                     _ => 0,
                 };
-                let ins = vec![self.f(fr, ni, "Strength", v), self.col(fr, ni, "Color", v)];
-                Self::data(self.emit(Op::NormalMap { space }, ins, 1, v), &[V])
+                let ins = [self.f(fr, ni, "Strength", v), self.col(fr, ni, "Color", v)];
+                self.emit_data(Op::NormalMap { space }, &ins, &[V], v)
             }
             "ShaderNodeVectorRotate" => {
                 let ty = match n.enum_prop("rotation_type") {
@@ -937,8 +1505,8 @@ impl<'a> Compiler<'a> {
                     "EULER_XYZ" => 4,
                     _ => 0,
                 };
-                let ins = vec![self.vec(fr, ni, "Vector", v), self.vec(fr, ni, "Center", v), self.vec(fr, ni, "Axis", v), self.f(fr, ni, "Angle", v), self.vec(fr, ni, "Rotation", v)];
-                Self::data(self.emit(Op::VecRotate { ty, invert: n.bool_prop("invert") }, ins, 1, v), &[V])
+                let ins = [self.vec(fr, ni, "Vector", v), self.vec(fr, ni, "Center", v), self.vec(fr, ni, "Axis", v), self.f(fr, ni, "Angle", v), self.vec(fr, ni, "Rotation", v)];
+                self.emit_data(Op::VecRotate { ty, invert: n.bool_prop("invert") }, &ins, &[V], v)
             }
             "ShaderNodeVectorTransform" => {
                 let sp = |s: &str| match s {
@@ -951,29 +1519,29 @@ impl<'a> Compiler<'a> {
                     "NORMAL" => 2,
                     _ => 1,
                 };
-                let ins = vec![self.vec(fr, ni, "Vector", v)];
-                Self::data(self.emit(Op::VecTransform { ty, from: sp(n.enum_prop("convert_from")), to: sp(n.enum_prop("convert_to")) }, ins, 1, v), &[V])
+                let ins = [self.vec(fr, ni, "Vector", v)];
+                self.emit_data(Op::VecTransform { ty, from: sp(n.enum_prop("convert_from")), to: sp(n.enum_prop("convert_to")) }, &ins, &[V], v)
             }
             // ---- Converter
             "ShaderNodeBlackbody" => {
-                let ins = vec![self.f(fr, ni, "Temperature", v)];
-                Self::data(self.emit(Op::Blackbody, ins, 1, v), &[C])
+                let ins = [self.f(fr, ni, "Temperature", v)];
+                self.emit_data(Op::Blackbody, &ins, &[C], v)
             }
             "ShaderNodeWavelength" => {
-                let ins = vec![self.f(fr, ni, "Wavelength", v)];
-                Self::data(self.emit(Op::Wavelength, ins, 1, v), &[C])
+                let ins = [self.f(fr, ni, "Wavelength", v)];
+                self.emit_data(Op::Wavelength, &ins, &[C], v)
             }
             "ShaderNodeClamp" => {
-                let ins = vec![self.f(fr, ni, "Value", v), self.f(fr, ni, "Min", v), self.f(fr, ni, "Max", v)];
-                Self::data(self.emit(Op::Clamp { range: n.enum_prop("clamp_type") == "RANGE" }, ins, 1, v), &[F])
+                let ins = [self.f(fr, ni, "Value", v), self.f(fr, ni, "Min", v), self.f(fr, ni, "Max", v)];
+                self.emit_data(Op::Clamp { range: n.enum_prop("clamp_type") == "RANGE" }, &ins, &[F], v)
             }
             "ShaderNodeValToRGB" => {
                 let ramp = match n.prop("color_ramp") {
                     Some(Prop::Ramp(r)) => Arc::new(r.clone()),
-                    _ => return vec![Src::None, Src::None],
+                    _ => return NodeOuts::two(Src::None, Src::None),
                 };
-                let ins = vec![self.f(fr, ni, "Fac", v)];
-                Self::data(self.emit(Op::Ramp(ramp), ins, 2, v), &[C, F])
+                let ins = [self.f(fr, ni, "Fac", v)];
+                self.emit_data(Op::Ramp(ramp), &ins, &[C, F], v)
             }
             "ShaderNodeCombineColor" | "ShaderNodeCombineRGB" | "ShaderNodeCombineHSV" => {
                 let (ids, mode) = match n.idname.as_str() {
@@ -988,8 +1556,8 @@ impl<'a> Compiler<'a> {
                         },
                     ),
                 };
-                let ins = ids.iter().map(|id| self.f(fr, ni, id, v)).collect();
-                Self::data(self.emit(Op::CombineColor(mode), ins, 1, v), &[C])
+                let ins = [self.f(fr, ni, ids[0], v), self.f(fr, ni, ids[1], v), self.f(fr, ni, ids[2], v)];
+                self.emit_data(Op::CombineColor(mode), &ins, &[C], v)
             }
             "ShaderNodeSeparateColor" | "ShaderNodeSeparateRGB" | "ShaderNodeSeparateHSV" => {
                 let (id, mode) = match n.idname.as_str() {
@@ -1004,44 +1572,82 @@ impl<'a> Compiler<'a> {
                         },
                     ),
                 };
-                let ins = vec![self.col(fr, ni, id, v)];
-                Self::data(self.emit(Op::SeparateColor(mode), ins, 3, v), &[F, F, F])
+                let ins = [self.col(fr, ni, id, v)];
+                self.emit_data(Op::SeparateColor(mode), &ins, &[F, F, F], v)
             }
             "ShaderNodeCombineXYZ" => {
-                let ins = vec![self.f(fr, ni, "X", v), self.f(fr, ni, "Y", v), self.f(fr, ni, "Z", v)];
-                Self::data(self.emit(Op::CombineXyz, ins, 1, v), &[V])
+                let ins = [self.f(fr, ni, "X", v), self.f(fr, ni, "Y", v), self.f(fr, ni, "Z", v)];
+                self.emit_data(Op::CombineXyz, &ins, &[V], v)
             }
             "ShaderNodeSeparateXYZ" => {
-                let ins = vec![self.vec(fr, ni, "Vector", v)];
-                Self::data(self.emit(Op::SeparateXyz, ins, 3, v), &[F, F, F])
+                let ins = [self.vec(fr, ni, "Vector", v)];
+                self.emit_data(Op::SeparateXyz, &ins, &[F, F, F], v)
             }
             "ShaderNodeMapRange" => {
                 let vector = n.enum_prop("data_type") == "FLOAT_VECTOR";
                 let ins = if vector {
-                    ["Vector", "From_Min_FLOAT3", "From_Max_FLOAT3", "To_Min_FLOAT3", "To_Max_FLOAT3", "Steps_FLOAT3"].iter().map(|id| self.vec(fr, ni, id, v)).collect()
+                    [
+                        self.vec(fr, ni, "Vector", v),
+                        self.vec(fr, ni, "From_Min_FLOAT3", v),
+                        self.vec(fr, ni, "From_Max_FLOAT3", v),
+                        self.vec(fr, ni, "To_Min_FLOAT3", v),
+                        self.vec(fr, ni, "To_Max_FLOAT3", v),
+                        self.vec(fr, ni, "Steps_FLOAT3", v),
+                    ]
                 } else {
-                    ["Value", "From Min", "From Max", "To Min", "To Max", "Steps"].iter().map(|id| self.f(fr, ni, id, v)).collect()
+                    [
+                        self.f(fr, ni, "Value", v),
+                        self.f(fr, ni, "From Min", v),
+                        self.f(fr, ni, "From Max", v),
+                        self.f(fr, ni, "To Min", v),
+                        self.f(fr, ni, "To Max", v),
+                        self.f(fr, ni, "Steps", v),
+                    ]
                 };
                 let op = Op::MapRange { interp: MapInterp::from_name(n.enum_prop("interpolation_type")), clamp: !matches!(n.prop("clamp"), Some(Prop::Bool(false))), vector };
-                Self::data(self.emit(op, ins, 2, v), &[F, V])
+                self.emit_data(op, &ins, &[F, V], v)
             }
             "ShaderNodeMath" => {
                 let op = MathOp::from_name(n.enum_prop("operation"));
-                let ins = vec![self.f(fr, ni, "Value", v), self.f(fr, ni, "Value_001", v), self.f(fr, ni, "Value_002", v)];
-                Self::data(self.emit(Op::Math { op, clamp: n.bool_prop("use_clamp") }, ins, 1, v), &[F])
+                let ins = [self.f(fr, ni, "Value", v), self.f(fr, ni, "Value_001", v), self.f(fr, ni, "Value_002", v)];
+                self.emit_data(Op::Math { op, clamp: n.bool_prop("use_clamp") }, &ins, &[F], v)
             }
             "ShaderNodeVectorMath" => {
                 let op = VecOp::from_name(n.enum_prop("operation"));
-                let ins = vec![self.vec(fr, ni, "Vector", v), self.vec(fr, ni, "Vector_001", v), self.vec(fr, ni, "Vector_002", v), self.f(fr, ni, "Scale", v)];
-                Self::data(self.emit(Op::VecMath(op), ins, 2, v), &[V, F])
+                let ins = [self.vec(fr, ni, "Vector", v), self.vec(fr, ni, "Vector_001", v), self.vec(fr, ni, "Vector_002", v), self.f(fr, ni, "Scale", v)];
+                self.emit_data(Op::VecMath(op), &ins, &[V, F], v)
             }
             "ShaderNodeRGBToBW" => {
-                let ins = vec![self.col(fr, ni, "Color", v)];
-                Self::data(self.emit(Op::RgbToBw, ins, 1, v), &[F])
+                let ins = [self.col(fr, ni, "Color", v)];
+                self.emit_data(Op::RgbToBw, &ins, &[F], v)
             }
-            _ => n.outputs.iter().map(|_| Src::None).collect(),
+            _ => NodeOuts::none(n.outputs.len()),
         }
     }
+}
+
+fn map_outputs_into(idname: &str, node_outputs: &[Socket], outs: &[Src], pool: &mut Vec<Src>) {
+    pool.reserve(node_outputs.len());
+    with_canon(idname, |canon| match canon {
+        Some(c) => {
+            // Fast path: socket identifiers already match canonical order.
+            if c.output_ids.len() == node_outputs.len() && c.output_ids.iter().zip(node_outputs).all(|(cid, s)| cid == &s.identifier) {
+                for i in 0..node_outputs.len() {
+                    pool.push(outs.get(i).copied().unwrap_or(Src::None));
+                }
+            } else {
+                for (i, s) in node_outputs.iter().enumerate() {
+                    let k = c.output_ids.iter().position(|id| *id == s.identifier).unwrap_or(i);
+                    pool.push(outs.get(k).copied().unwrap_or(Src::None));
+                }
+            }
+        }
+        None => {
+            for i in 0..node_outputs.len() {
+                pool.push(outs.get(i).copied().unwrap_or(Src::None));
+            }
+        }
+    });
 }
 
 fn active_group_output(g: &NodeTree) -> Option<usize> {
@@ -1090,6 +1696,8 @@ mod tests {
         assert!(p.surf.is_empty(), "{:?}", p.surf);
         assert!(p.info.emission);
         assert!((c.emission.x - 12.0).abs() < 1e-5, "{:?}", c.emission);
+        // Dead folded inputs (3.0 and 4.0) are compacted out of `init`.
+        assert!(p.init.len() <= 2, "expected compacted init, got {}", p.init.len());
     }
 
     #[test]
@@ -1177,5 +1785,65 @@ mod tests {
         let n = c.lobes[0].n;
         // Height rises along +X, so the normal leans to -X (45 degrees).
         assert!((n.x + core::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "{n:?}");
+    }
+
+    #[test]
+    fn reroute_and_muted_cycles_terminate_safely() {
+        let (mut t, out) = tree();
+        let e = t.add("ShaderNodeEmission", [0.0, 0.0]).unwrap();
+        let r1 = t.add("NodeReroute", [-100.0, 0.0]).unwrap();
+        let r2 = t.add("NodeReroute", [-200.0, 0.0]).unwrap();
+        // Force a reroute cycle bypassing NodeTree::link cycle check (like imported data).
+        t.links.push(Link { from_node: r1, from_socket: 0, to_node: r2, to_socket: 0, muted: false });
+        t.links.push(Link { from_node: r2, from_socket: 0, to_node: r1, to_socket: 0, muted: false });
+        t.links.push(Link { from_node: r1, from_socket: 0, to_node: e, to_socket: 1, muted: false });
+        t.link(e, "Emission", out, "Surface").unwrap();
+        let (_, c) = eval(&t, &[], &mut ShadeCtx::default());
+        assert_eq!(c.emission, Vec3::ZERO);
+
+        // Muted node cycle.
+        let (mut t2, out2) = tree();
+        let e2 = t2.add("ShaderNodeEmission", [0.0, 0.0]).unwrap();
+        let m1 = t2.add("ShaderNodeMath", [-100.0, 0.0]).unwrap();
+        let m2 = t2.add("ShaderNodeMath", [-200.0, 0.0]).unwrap();
+        t2.nodes[m1].mute = true;
+        t2.nodes[m2].mute = true;
+        t2.links.push(Link { from_node: m1, from_socket: 0, to_node: m2, to_socket: 0, muted: false });
+        t2.links.push(Link { from_node: m2, from_socket: 0, to_node: m1, to_socket: 0, muted: false });
+        t2.links.push(Link { from_node: m1, from_socket: 0, to_node: e2, to_socket: 1, muted: false });
+        t2.link(e2, "Emission", out2, "Surface").unwrap();
+        let (_, c2) = eval(&t2, &[], &mut ShadeCtx::default());
+        // Muted cycle breaks cleanly and falls back to Math's unlinked default (0.5).
+        assert!((c2.emission.x - 0.5).abs() < 1e-5, "{:?}", c2.emission);
+    }
+
+    #[test]
+    fn cse_deduplicates_identical_pure_ops() {
+        let (mut t, out) = tree();
+        let pos = t.add("ShaderNodeNewGeometry", [-400.0, 0.0]).unwrap();
+        let sep1 = t.add("ShaderNodeSeparateXYZ", [-300.0, 50.0]).unwrap();
+        let sep2 = t.add("ShaderNodeSeparateXYZ", [-300.0, -50.0]).unwrap();
+        let m1 = t.add("ShaderNodeMath", [-200.0, 50.0]).unwrap();
+        let m2 = t.add("ShaderNodeMath", [-200.0, -50.0]).unwrap();
+        let add = t.add("ShaderNodeMath", [-100.0, 0.0]).unwrap();
+        let e = t.add("ShaderNodeEmission", [100.0, 0.0]).unwrap();
+        for m in [m1, m2] {
+            t.nodes[m].set_prop("operation", Prop::Enum("SINE".into()));
+        }
+        t.nodes[add].set_prop("operation", Prop::Enum("ADD".into()));
+        t.link(pos, "Position", sep1, "Vector").unwrap();
+        t.link(pos, "Position", sep2, "Vector").unwrap();
+        t.link(sep1, "X", m1, "Value").unwrap();
+        t.link(sep2, "X", m2, "Value").unwrap();
+        t.link(m1, "Value", add, "Value").unwrap();
+        t.link(m2, "Value", add, "Value_001").unwrap();
+        t.link(add, "Value", e, "Strength").unwrap();
+        t.link(e, "Emission", out, "Surface").unwrap();
+
+        let mut ctx = ShadeCtx { p: Vec3::new(1.2, 0.3, -0.5), ..Default::default() };
+        let (p, c) = eval(&t, &[], &mut ctx);
+        // Geometry + 1 SeparateXYZ (CSE'd) + 1 Sine (CSE'd) + 1 Add = 4 instructions (instead of 6).
+        assert_eq!(p.surf.len(), 4, "expected CSE to merge duplicate subgraphs: {:?}", p.surf);
+        assert!((c.emission.x - 2.0 * 1.2f32.sin()).abs() < 1e-5, "{:?}", c.emission);
     }
 }
