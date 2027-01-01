@@ -553,6 +553,7 @@ fn security_tamper_wrong_key_corrupt_manifest_and_nonce_uniqueness() {
 
 // ---- 4. FsSource Cache Freshness Test (same FsSource reused across modified backups) ----
 
+#[cfg(feature = "std")]
 #[test]
 fn fs_source_reused_across_file_updates_sees_fresh_bytes() {
     let base = std::env::temp_dir().join(format!("aftercare-fssrc-fresh-{}", std::process::id()));
