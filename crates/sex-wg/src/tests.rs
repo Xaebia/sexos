@@ -653,4 +653,6 @@ fn roundtrip_padding_boundaries_and_cookie_preserved_across_respond() {
     assert!(matches!(ta.receive(12, &init_b, &mut counter_rng(2)), Ok(Received::Reply(_))));
     let cookie = tb.cookie_reply(&init_a, &key(0x77), b"192.0.2.1:51820", [9; 24]).unwrap();
     assert_eq!(ta.receive(13, &cookie, &mut counter_rng(2)), Ok(Received::Cookie));
+    assert_eq!(INITIAL_CHAIN, hash(&[CONSTRUCTION]));
+    assert_eq!(INITIAL_HASH, hash(&[&INITIAL_CHAIN, IDENTIFIER]));
 }
