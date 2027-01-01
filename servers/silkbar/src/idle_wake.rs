@@ -53,6 +53,7 @@ impl Activity {
 /// Compute the bounded self-wait interval in kernel ticks (`1..=QUIET_MAX_WAIT_TICKS`).
 /// Aligns stretched quiet sleeps to the remaining cadence steps before the next
 /// clock boundary so the 1 Hz clock never overshoots.
+#[inline]
 pub fn plan_wait_ticks(activity: Activity, cadence_yields: u16, cadence_threshold: u16) -> u64 {
     if !activity.is_quiet() {
         return ACTIVE_WAIT_TICKS;
@@ -64,6 +65,7 @@ pub fn plan_wait_ticks(activity: Activity, cadence_yields: u16, cadence_threshol
 
 /// Convert an observed real-tick delta into cadence step credit so stretched quiet
 /// sleeps maintain exact 1 Hz clock cadence without racing ahead on early IPC wakes.
+#[inline]
 pub fn cadence_credit_from_ticks(tick_delta: u64, cadence_threshold: u16) -> u16 {
     if tick_delta == 0 {
         return 0;

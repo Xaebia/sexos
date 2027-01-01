@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use silkbar_model::{
     SilkBarUpdate, UpdateKind, ChipKind, ChipSlot, OP_SILKBAR_UPDATE, validate_silkbar_contract,
     contract_fingerprint, SILKBAR_ABI_VERSION, SILKBAR_WORKSPACE_COUNT, SILKBAR_CHIP_COUNT,
@@ -15,6 +15,12 @@ mod idle_wake;
 // Status pill formatting; not drawn yet (host-tested by scripts/display_modules_host_gate.sh).
 #[allow(dead_code)]
 mod status_pills;
+mod update_cache;
+
+const _: () = {
+    assert!(update_cache::WORKSPACE_COUNT == SILKBAR_WORKSPACE_COUNT);
+    assert!(update_cache::CHIP_COUNT == SILKBAR_CHIP_COUNT);
+};
 
 const BELL_DELIVERY_PROOF_ENABLED: bool = option_env!("SEXOS_BELL_DELIVERY_PROOF").is_some();
 
@@ -22,12 +28,29 @@ const BELL_DELIVERY_PROOF_ENABLED: bool = option_env!("SEXOS_BELL_DELIVERY_PROOF
 // the full trace (first 120 lines); steady-state loops go quiet so
 // serial VM-exits stop dominating wall clock. Error and gate-required
 // markers are NOT routed through this.
-static mut HOT_LOG_BUDGET: u32 = 120;
+struct LogBudget(AtomicU32);
+
+impl LogBudget {
+    const fn new(limit: u32) -> Self {
+        Self(AtomicU32::new(limit))
+    }
+
+    #[inline(always)]
+    fn take(&self) -> bool {
+        let n = self.0.load(Ordering::Relaxed);
+        if n > 0 {
+            self.0.store(n - 1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+static HOT_LOG_BUDGET: LogBudget = LogBudget::new(120);
 #[inline(always)]
 fn hot_log() -> bool {
-    unsafe {
-        if HOT_LOG_BUDGET > 0 { HOT_LOG_BUDGET -= 1; true } else { false }
-    }
+    HOT_LOG_BUDGET.take()
 }
 
 static CAP_READY_DISPLAY: AtomicBool = AtomicBool::new(false);
@@ -70,29 +93,23 @@ fn send_update_status(update: SilkBarUpdate) -> u64 {
     }
 
     if let Err(err) = result {
-        unsafe {
-            static mut DROP_COUNTER: u64 = 0;
-            static mut DROP_LOG_BUDGET: u32 = 16;
-            let n = DROP_COUNTER;
-            DROP_COUNTER = DROP_COUNTER.wrapping_add(1);
-            let remaining = &mut DROP_LOG_BUDGET;
-            if *remaining > 0 {
-                *remaining -= 1;
-                sex_pdx::serial_println!("[silkbar.send_update.drop] kind={} idx={} err={:#x} count={}",
-                    update.kind, update.index, err, n);
-            }
-            // Clock-specific drop: 64 entries so starvation survives startup noise.
-            if update.kind == UpdateKind::SetClock as u32 {
-                static mut CLOCK_DROP_COUNTER: u64 = 0;
-                static mut CLOCK_DROP_LOG_BUDGET: u32 = 64;
-                let cn = CLOCK_DROP_COUNTER;
-                CLOCK_DROP_COUNTER = CLOCK_DROP_COUNTER.wrapping_add(1);
-                let cb = &mut CLOCK_DROP_LOG_BUDGET;
-                if *cb > 0 {
-                    *cb -= 1;
-                    sex_pdx::serial_println!("[silkbar.send_update.drop.clock] count={} err={:#x}",
-                        cn, err);
-                }
+        static DROP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        static DROP_LOG_BUDGET: LogBudget = LogBudget::new(16);
+        let n = DROP_COUNTER.load(Ordering::Relaxed);
+        DROP_COUNTER.store(n.wrapping_add(1), Ordering::Relaxed);
+        if DROP_LOG_BUDGET.take() {
+            sex_pdx::serial_println!("[silkbar.send_update.drop] kind={} idx={} err={:#x} count={}",
+                update.kind, update.index, err, n);
+        }
+        // Clock-specific drop: 64 entries so starvation survives startup noise.
+        if update.kind == UpdateKind::SetClock as u32 {
+            static CLOCK_DROP_COUNTER: AtomicU64 = AtomicU64::new(0);
+            static CLOCK_DROP_LOG_BUDGET: LogBudget = LogBudget::new(64);
+            let cn = CLOCK_DROP_COUNTER.load(Ordering::Relaxed);
+            CLOCK_DROP_COUNTER.store(cn.wrapping_add(1), Ordering::Relaxed);
+            if CLOCK_DROP_LOG_BUDGET.take() {
+                sex_pdx::serial_println!("[silkbar.send_update.drop.clock] count={} err={:#x}",
+                    cn, err);
             }
         }
         return err;
@@ -100,6 +117,7 @@ fn send_update_status(update: SilkBarUpdate) -> u64 {
     0
 }
 
+#[allow(dead_code)]
 fn send_update(update: SilkBarUpdate) {
     let _ = send_update_status(update);
 }
@@ -130,7 +148,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut focus_state: u8 = 0;
     let mut last_focus_state: u8 = 0xFF;
-    let mut last_options_mask: u32 = 0;
+    let mut update_cache = update_cache::UpdateCache::new();
     let mut chip_phase: u8 = 0;
     let mut chip0_net: bool = true;
     // Clock state: software counter (no get_ticks() — frozen under QEMU TCG).
@@ -207,18 +225,14 @@ pub extern "C" fn _start() -> ! {
 
     loop {
         {
-            static mut CADENCE_START_BUDGET: u32 = 16;
-            let b = unsafe { &mut CADENCE_START_BUDGET };
-            if *b > 0 {
-                *b -= 1;
+            static CADENCE_START_BUDGET: LogBudget = LogBudget::new(16);
+            if CADENCE_START_BUDGET.take() {
                 sex_pdx::serial_println!("[silkbar.loop.cadence.start] iter={}", loop_iter);
             }
         }
         {
-            static mut STALL_AFTER_START_BUDGET: u32 = 2;
-            let b = unsafe { &mut STALL_AFTER_START_BUDGET };
-            if *b > 0 {
-                *b -= 1;
+            static STALL_AFTER_START_BUDGET: LogBudget = LogBudget::new(2);
+            if STALL_AFTER_START_BUDGET.take() {
                 sex_pdx::serial_println!("[silkbar.stall.after_start] iter={}", loop_iter);
             }
         }
@@ -227,10 +241,8 @@ pub extern "C" fn _start() -> ! {
         }
         // Process at most one upstream message per loop (non-blocking).
         {
-            static mut STALL_BEFORE_RECV_BUDGET: u32 = 2;
-            let b = unsafe { &mut STALL_BEFORE_RECV_BUDGET };
-            if *b > 0 {
-                *b -= 1;
+            static STALL_BEFORE_RECV_BUDGET: LogBudget = LogBudget::new(2);
+            if STALL_BEFORE_RECV_BUDGET.take() {
                 sex_pdx::serial_println!("[silkbar.stall.before_recv] iter={}", loop_iter);
             }
         }
@@ -252,11 +264,11 @@ pub extern "C" fn _start() -> ! {
                 sex_pdx::serial_println!("[silkbar.workspace.active.set] index={}", ws);
                 sex_pdx::serial_println!("[silkbar.workspace.active.send.start] index={}", ws);
                 if !degraded {
-                    for i in 0..SILKBAR_WORKSPACE_COUNT as u8 {
-                        send_update(SilkBarUpdate::new(
-                            UpdateKind::SetWorkspaceActive as u32, i, if i == ws { 1 } else { 0 }, 0,
-                        ));
-                    }
+                    let _ = update_cache.sync_workspace_active(ws, |i, val| {
+                        send_update_status(SilkBarUpdate::new(
+                            UpdateKind::SetWorkspaceActive as u32, i, val, 0,
+                        ))
+                    });
                 }
                 sex_pdx::serial_println!("[silkbar.workspace.active.send.ok] index={}", ws);
             } else if msg.type_id == sex_pdx::OP_SILKBAR_FOCUS_STATE {
@@ -274,20 +286,20 @@ pub extern "C" fn _start() -> ! {
                 // Old senders pass 0 (no options) — backward compatible.
                 let options_mask = msg.arg1 as u32;
                 sex_pdx::serial_println!("[silkbar.selected.options.recv] mask={:#x}", options_mask);
-                if !degraded && options_mask != last_options_mask {
-                    last_options_mask = options_mask;
-                    send_update(SilkBarUpdate::new(
-                        UpdateKind::SetSelectedOptions as u32, 0, options_mask, 0,
-                    ));
+                if !degraded
+                    && update_cache.send_selected_options_if_changed(options_mask, |mask| {
+                        send_update_status(SilkBarUpdate::new(
+                            UpdateKind::SetSelectedOptions as u32, 0, mask, 0,
+                        ))
+                    })
+                {
                     sex_pdx::serial_println!("[silkbar.selected.options.forward] mask={:#x}", options_mask);
                 }
             } else if msg.type_id == 1 && msg.caller_pd == 10 {
                 // ── Bell reply (SUBSCRIBE generation or LIST packed counts) ──
                 {
-                    static mut STALL_BEFORE_BELL_BUDGET: u32 = 2;
-                    let b = unsafe { &mut STALL_BEFORE_BELL_BUDGET };
-                    if *b > 0 {
-                        *b -= 1;
+                    static STALL_BEFORE_BELL_BUDGET: LogBudget = LogBudget::new(2);
+                    if STALL_BEFORE_BELL_BUDGET.take() {
                         sex_pdx::serial_println!("[silkbar.stall.before_bell] iter={}", loop_iter);
                     }
                 }
@@ -303,19 +315,19 @@ pub extern "C" fn _start() -> ! {
                     let redacted = ((packed >> 56) & 0xFF) as u8;
                     let flags: u8 = 1; // bit 0 = bell_available
                     let a = (total as u32) | ((redacted as u32) << 8) | ((flags as u32) << 16);
-                    unsafe {
-                        static mut BELL_REPLY_BUDGET: u32 = 8;
-                        let b = &mut BELL_REPLY_BUDGET;
-                        if *b > 0 {
-                            *b -= 1;
+                    {
+                        static BELL_REPLY_BUDGET: LogBudget = LogBudget::new(8);
+                        if BELL_REPLY_BUDGET.take() {
                             sex_pdx::serial_println!("[silkbar.bell.poll.reply] total={} redacted={} flags={:#x}",
                                 total, redacted, flags);
                         }
                     }
                     if !degraded {
-                        send_update(SilkBarUpdate::new(
-                            UpdateKind::SetBellPresence as u32, 0, a, 0,
-                        ));
+                        let _ = update_cache.send_bell_presence_if_changed(a, |val| {
+                            send_update_status(SilkBarUpdate::new(
+                                UpdateKind::SetBellPresence as u32, 0, val, 0,
+                            ))
+                        });
                     }
                     if BELL_DELIVERY_PROOF_ENABLED {
                         sex_pdx::serial_println!("[bell.poll.ok] total={} redacted={} flags={:#x}", total, redacted, flags);
@@ -326,41 +338,31 @@ pub extern "C" fn _start() -> ! {
                     let gen = msg.arg0;
                     let changed = if gen != bell_gen_cached && gen != u64::MAX { 1 } else { 0 };
                     if changed != 0 {
-                        unsafe {
-                            static mut BELL_GEN_REPLY_CHANGED_BUDGET: u32 = 8;
-                            let b = &mut BELL_GEN_REPLY_CHANGED_BUDGET;
-                            if *b > 0 {
-                                *b -= 1;
-                                sex_pdx::serial_println!("[silkbar.bell.gen.reply] gen={} changed={}", gen, changed);
-                            }
+                        static BELL_GEN_REPLY_CHANGED_BUDGET: LogBudget = LogBudget::new(8);
+                        if BELL_GEN_REPLY_CHANGED_BUDGET.take() {
+                            sex_pdx::serial_println!("[silkbar.bell.gen.reply] gen={} changed={}", gen, changed);
                         }
                     } else {
-                        unsafe {
-                            static mut BELL_GEN_REPLY_STEADY_BUDGET: u32 = 1;
-                            let b = &mut BELL_GEN_REPLY_STEADY_BUDGET;
-                            if *b > 0 {
-                                *b -= 1;
-                                sex_pdx::serial_println!("[silkbar.bell.gen.reply] gen={} changed={}", gen, changed);
-                            }
+                        static BELL_GEN_REPLY_STEADY_BUDGET: LogBudget = LogBudget::new(1);
+                        if BELL_GEN_REPLY_STEADY_BUDGET.take() {
+                            sex_pdx::serial_println!("[silkbar.bell.gen.reply] gen={} changed={}", gen, changed);
                         }
                     }
                     if gen == u64::MAX {
                         // Denied — fall back to LIST.
-                        unsafe {
-                            static mut BELL_GEN_FALLBACK_BUDGET: u32 = 8;
-                            let b = &mut BELL_GEN_FALLBACK_BUDGET;
-                            if *b > 0 {
-                                *b -= 1;
-                                sex_pdx::serial_println!("[silkbar.bell.gen.fallback] reason=denied");
-                            }
+                        static BELL_GEN_FALLBACK_BUDGET: LogBudget = LogBudget::new(8);
+                        if BELL_GEN_FALLBACK_BUDGET.take() {
+                            sex_pdx::serial_println!("[silkbar.bell.gen.fallback] reason=denied");
                         }
                         let list_args = 0xFFu64 | (1u64 << 8);
                         if let Ok(_) = sex_pdx::pdx_call_checked(SLOT_BELL, OP_BELL_LIST, list_args, 0, 0) {
                             bell_pending_list = true;
                         } else if !degraded {
-                            send_update(SilkBarUpdate::new(
-                                UpdateKind::SetBellPresence as u32, 0, 0, 0,
-                            ));
+                            let _ = update_cache.send_bell_presence_if_changed(0, |val| {
+                                send_update_status(SilkBarUpdate::new(
+                                    UpdateKind::SetBellPresence as u32, 0, val, 0,
+                                ))
+                            });
                         }
                     } else if gen != bell_gen_cached {
                         bell_gen_cached = gen;
@@ -373,10 +375,8 @@ pub extern "C" fn _start() -> ! {
                     // If gen == bell_gen_cached: no change, skip update.
                 }
                 {
-                    static mut STALL_AFTER_BELL_BUDGET: u32 = 2;
-                    let b = unsafe { &mut STALL_AFTER_BELL_BUDGET };
-                    if *b > 0 {
-                        *b -= 1;
+                    static STALL_AFTER_BELL_BUDGET: LogBudget = LogBudget::new(2);
+                    if STALL_AFTER_BELL_BUDGET.take() {
                         sex_pdx::serial_println!("[silkbar.stall.after_bell] iter={}", loop_iter);
                     }
                 }
@@ -386,19 +386,15 @@ pub extern "C" fn _start() -> ! {
             }
         }
         {
-            static mut STALL_AFTER_RECV_BUDGET: u32 = 2;
-            let b = unsafe { &mut STALL_AFTER_RECV_BUDGET };
-            if *b > 0 {
-                *b -= 1;
+            static STALL_AFTER_RECV_BUDGET: LogBudget = LogBudget::new(2);
+            if STALL_AFTER_RECV_BUDGET.take() {
                 sex_pdx::serial_println!("[silkbar.stall.after_recv] iter={}", loop_iter);
             }
         }
 
         {
-            static mut STALL_BEFORE_SHELL_SYNC_BUDGET: u32 = 2;
-            let b = unsafe { &mut STALL_BEFORE_SHELL_SYNC_BUDGET };
-            if *b > 0 {
-                *b -= 1;
+            static STALL_BEFORE_SHELL_SYNC_BUDGET: LogBudget = LogBudget::new(2);
+            if STALL_BEFORE_SHELL_SYNC_BUDGET.take() {
                 sex_pdx::serial_println!("[silkbar.stall.before_shell_sync] iter={}", loop_iter);
             }
         }
@@ -411,21 +407,22 @@ pub extern "C" fn _start() -> ! {
                 3 => Some(2u8),
                 _ => None,
             };
-            if !degraded {
-                for ws in 0..SILKBAR_WORKSPACE_COUNT as u8 {
-                    let urgent = if Some(ws) == urgent_ws { 1 } else { 0 };
-                    send_update(SilkBarUpdate::new(
+            let synced = if !degraded {
+                update_cache.sync_workspace_urgent(urgent_ws, |ws, urgent| {
+                    send_update_status(SilkBarUpdate::new(
                         UpdateKind::SetWorkspaceUrgent as u32, ws, urgent, 0,
-                    ));
-                }
+                    ))
+                })
+            } else {
+                true
+            };
+            if synced {
+                last_focus_state = focus_state;
             }
-            last_focus_state = focus_state;
         }
         {
-            static mut STALL_AFTER_SHELL_SYNC_BUDGET: u32 = 2;
-            let b = unsafe { &mut STALL_AFTER_SHELL_SYNC_BUDGET };
-            if *b > 0 {
-                *b -= 1;
+            static STALL_AFTER_SHELL_SYNC_BUDGET: LogBudget = LogBudget::new(2);
+            if STALL_AFTER_SHELL_SYNC_BUDGET.take() {
                 sex_pdx::serial_println!("[silkbar.stall.after_shell_sync] iter={}", loop_iter);
             }
         }
@@ -445,6 +442,7 @@ pub extern "C" fn _start() -> ! {
                     // Retain this update and all later startup work for retry.
                     break;
                 }
+                update_cache.note_init_update(update.kind, update.index, update.a);
                 init_deferred_next += 1;
             }
             if init_deferred_next == init_deferred_count {
@@ -469,11 +467,9 @@ pub extern "C" fn _start() -> ! {
                 clock_source_logged = true;
             }
             // Budgeted marker: prove visible synthetic threshold is active.
-            unsafe {
-                static mut SYNTHETIC_VISIBLE_BUDGET: u32 = 4;
-                let s = &mut SYNTHETIC_VISIBLE_BUDGET;
-                if *s > 0 {
-                    *s -= 1;
+            {
+                static SYNTHETIC_VISIBLE_BUDGET: LogBudget = LogBudget::new(4);
+                if SYNTHETIC_VISIBLE_BUDGET.take() {
                     sex_pdx::serial_println!(
                         "[silkbar.clock.synthetic.visible] threshold={}",
                         cadence_threshold
@@ -497,11 +493,9 @@ pub extern "C" fn _start() -> ! {
                 clock_source_logged = true;
             }
             // Budgeted marker: first 12 real-tick clock advances.
-            unsafe {
-                static mut REAL_TICK_BUDGET: u32 = 12;
-                let r = &mut REAL_TICK_BUDGET;
-                if *r > 0 {
-                    *r -= 1;
+            {
+                static REAL_TICK_BUDGET: LogBudget = LogBudget::new(12);
+                if REAL_TICK_BUDGET.take() {
                     sex_pdx::serial_println!(
                         "[silkbar.clock.real_tick] ticks={} iter={} yield_count={}",
                         raw_ticks, loop_iter, cadence_yields
@@ -510,16 +504,12 @@ pub extern "C" fn _start() -> ! {
             }
             // Resume marker: ticks recovered after a stall.
             if was_stale {
-                unsafe {
-                    static mut RESUME_BUDGET: u32 = 4;
-                    let r = &mut RESUME_BUDGET;
-                    if *r > 0 {
-                        *r -= 1;
-                        sex_pdx::serial_println!(
-                            "[silkbar.clock.real_tick.resume] ticks={}",
-                            raw_ticks
-                        );
-                    }
+                static RESUME_BUDGET: LogBudget = LogBudget::new(4);
+                if RESUME_BUDGET.take() {
+                    sex_pdx::serial_println!(
+                        "[silkbar.clock.real_tick.resume] ticks={}",
+                        raw_ticks
+                    );
                 }
             }
         } else {
@@ -533,11 +523,9 @@ pub extern "C" fn _start() -> ! {
                 // pure-synthetic TCG threshold.
                 cadence_threshold = STALE_REAL_TICK_FALLBACK_THRESHOLD;
                 cadence_yields = cadence_yields.wrapping_add(1);
-                unsafe {
-                    static mut STALE_BUDGET: u32 = 8;
-                    let s = &mut STALE_BUDGET;
-                    if *s > 0 {
-                        *s -= 1;
+                {
+                    static STALE_BUDGET: LogBudget = LogBudget::new(8);
+                    if STALE_BUDGET.take() {
                         sex_pdx::serial_println!(
                             "[silkbar.clock.real_tick.stale] ticks={} loops={} fallback=synthetic threshold={}",
                             raw_ticks, stale_tick_loops, cadence_threshold
@@ -563,16 +551,12 @@ pub extern "C" fn _start() -> ! {
         }
         // Post-10 synthetic threshold proof: once per cadence after iter 10.
         if loop_iter == 10 {
-            unsafe {
-                static mut SYNTH_THRESHOLD_BUDGET: u32 = 1;
-                let b = &mut SYNTH_THRESHOLD_BUDGET;
-                if *b > 0 && cadence_yields == 1 {
-                    *b -= 1;
-                    sex_pdx::serial_println!(
-                        "[silkbar.clock.synthetic.threshold] iter={} threshold={} reason=until_real_timer",
-                        loop_iter, cadence_threshold
-                    );
-                }
+            static SYNTH_THRESHOLD_BUDGET: LogBudget = LogBudget::new(1);
+            if cadence_yields == 1 && SYNTH_THRESHOLD_BUDGET.take() {
+                sex_pdx::serial_println!(
+                    "[silkbar.clock.synthetic.threshold] iter={} threshold={} reason=until_real_timer",
+                    loop_iter, cadence_threshold
+                );
             }
         }
         // The clock changes once a second: stretch quiet sleeps up to kernel MAX_TICKS (64)
@@ -637,11 +621,9 @@ pub extern "C" fn _start() -> ! {
             }
         }
         {
-            static mut CADENCE_DONE_BUDGET: u32 = 16;
-            let b = unsafe { &mut CADENCE_DONE_BUDGET };
-            if *b > 0 {
-                *b -= 1;
-                if hot_log() { sex_pdx::serial_println!("[silkbar.loop.cadence.done] iter={}", loop_iter); }
+            static CADENCE_DONE_BUDGET: LogBudget = LogBudget::new(16);
+            if CADENCE_DONE_BUDGET.take() && hot_log() {
+                sex_pdx::serial_println!("[silkbar.loop.cadence.done] iter={}", loop_iter);
             }
         }
 
@@ -652,11 +634,9 @@ pub extern "C" fn _start() -> ! {
         loop_iter = loop_iter.wrapping_add(1);
         // [silkbar.loop.alive] budgeted marker
         {
-            static mut LOOP_ALIVE_BUDGET: u32 = 16;
-            let b = unsafe { &mut LOOP_ALIVE_BUDGET };
-            if *b > 0 {
-                *b -= 1;
-                if hot_log() { sex_pdx::serial_println!("[silkbar.loop.alive] iter={}", loop_iter); }
+            static LOOP_ALIVE_BUDGET: LogBudget = LogBudget::new(16);
+            if LOOP_ALIVE_BUDGET.take() && hot_log() {
+                sex_pdx::serial_println!("[silkbar.loop.alive] iter={}", loop_iter);
             }
         }
         // Software clock: increment by 1 second
@@ -674,10 +654,8 @@ pub extern "C" fn _start() -> ! {
         }
         // [silkbar.clock.tick] budgeted diagnostic
         {
-            static mut CLOCK_TICK_BUDGET: u32 = 12;
-            let c = unsafe { &mut CLOCK_TICK_BUDGET };
-            if *c > 0 {
-                *c -= 1;
+            static CLOCK_TICK_BUDGET: LogBudget = LogBudget::new(12);
+            if CLOCK_TICK_BUDGET.take() {
                 sex_pdx::serial_println!("[silkbar.clock.tick] hh={} mm={} ss={} raw_ticks={}", hh, mm, ss, raw_ticks);
             }
         }
@@ -691,11 +669,9 @@ pub extern "C" fn _start() -> ! {
             if let Some(gen) = bell_gate::try_query_generation() {
                 let changed = if gen != bell_gen_cached { 1 } else { 0 };
                 if changed != 0 {
-                    unsafe {
-                        static mut BELL_GEN_GATE_CHANGED_BUDGET: u32 = 8;
-                        let b = &mut BELL_GEN_GATE_CHANGED_BUDGET;
-                        if *b > 0 {
-                            *b -= 1;
+                    {
+                        static BELL_GEN_GATE_CHANGED_BUDGET: LogBudget = LogBudget::new(8);
+                        if BELL_GEN_GATE_CHANGED_BUDGET.take() {
                             sex_pdx::serial_println!("[silkbar.bell.gen.reply] gen={} changed={}", gen, changed);
                         }
                     }
@@ -705,24 +681,18 @@ pub extern "C" fn _start() -> ! {
                         bell_pending_list = true;
                     }
                 } else {
-                    unsafe {
-                        static mut BELL_GEN_GATE_STEADY_BUDGET: u32 = 1;
-                        let b = &mut BELL_GEN_GATE_STEADY_BUDGET;
-                        if *b > 0 {
-                            *b -= 1;
-                            sex_pdx::serial_println!("[silkbar.bell.gen.reply] gen={} changed={}", gen, changed);
-                        }
+                    static BELL_GEN_GATE_STEADY_BUDGET: LogBudget = LogBudget::new(1);
+                    if BELL_GEN_GATE_STEADY_BUDGET.take() {
+                        sex_pdx::serial_println!("[silkbar.bell.gen.reply] gen={} changed={}", gen, changed);
                     }
                 }
             } else {
                 let result = sex_pdx::pdx_call_checked(SLOT_BELL, OP_BELL_SUBSCRIBE, 0, 0, 0);
                 if let Err(e) = result {
                     // SUBSCRIBE failed — fall back to LIST.
-                    unsafe {
-                        static mut BELL_GEN_FALLBACK_BUDGET: u32 = 8;
-                        let b = &mut BELL_GEN_FALLBACK_BUDGET;
-                        if *b > 0 {
-                            *b -= 1;
+                    {
+                        static BELL_GEN_FALLBACK_BUDGET: LogBudget = LogBudget::new(8);
+                        if BELL_GEN_FALLBACK_BUDGET.take() {
                             sex_pdx::serial_println!("[silkbar.bell.gen.fallback] reason=cap_err err={:#x}", e);
                         }
                     }
@@ -730,9 +700,11 @@ pub extern "C" fn _start() -> ! {
                     if let Ok(_) = sex_pdx::pdx_call_checked(SLOT_BELL, OP_BELL_LIST, list_args, 0, 0) {
                         bell_pending_list = true;
                     } else {
-                        send_update(SilkBarUpdate::new(
-                            UpdateKind::SetBellPresence as u32, 0, 0, 0,
-                        ));
+                        let _ = update_cache.send_bell_presence_if_changed(0, |val| {
+                            send_update_status(SilkBarUpdate::new(
+                                UpdateKind::SetBellPresence as u32, 0, val, 0,
+                            ))
+                        });
                     }
                 }
             }
@@ -744,31 +716,28 @@ pub extern "C" fn _start() -> ! {
         // Stage 2C: bounded internal status-chip stub (no new ABI, no floods).
         // Slow cadence: every 120 seconds.
         if !degraded && loop_iter % 120 == 0 {
+            let mut send_chip = |slot: ChipSlot, kind: ChipKind| {
+                let _ = update_cache.send_chip_kind_if_changed(slot as u8, kind as u32, |s, k| {
+                    send_update_status(SilkBarUpdate::new(
+                        UpdateKind::SetChipKind as u32, s, k, 0,
+                    ))
+                });
+            };
             match chip_phase {
                 0 => {
                     let chip0_kind = if chip0_net { ChipKind::Net } else { ChipKind::Wifi };
-                    send_update(SilkBarUpdate::new(
-                        UpdateKind::SetChipKind as u32, ChipSlot::Chip0 as u8, chip0_kind as u32, 0,
-                    ));
-                    send_update(SilkBarUpdate::new(
-                        UpdateKind::SetChipKind as u32, ChipSlot::Chip1 as u8, ChipKind::Wifi as u32, 0,
-                    ));
+                    send_chip(ChipSlot::Chip0, chip0_kind);
+                    send_chip(ChipSlot::Chip1, ChipKind::Wifi);
                     chip0_net = !chip0_net;
                 }
                 1 => {
-                    send_update(SilkBarUpdate::new(
-                        UpdateKind::SetChipKind as u32, ChipSlot::Chip2 as u8, ChipKind::Battery as u32, 0,
-                    ));
+                    send_chip(ChipSlot::Chip2, ChipKind::Battery);
                 }
                 2 => {
-                    send_update(SilkBarUpdate::new(
-                        UpdateKind::SetChipKind as u32, ChipSlot::Clock as u8, ChipKind::Net as u32, 0,
-                    ));
+                    send_chip(ChipSlot::Clock, ChipKind::Net);
                 }
                 _ => {
-                    send_update(SilkBarUpdate::new(
-                        UpdateKind::SetChipKind as u32, ChipSlot::Clock as u8, ChipKind::Battery as u32, 0,
-                    ));
+                    send_chip(ChipSlot::Clock, ChipKind::Battery);
                 }
             }
             chip_phase = (chip_phase + 1) & 0x3;
@@ -797,16 +766,12 @@ pub extern "C" fn _start() -> ! {
         };
         // ── Cadence sample marker (budgeted) — outside if/else to avoid type mismatch ──
         if clock_sent {
-            unsafe {
-                static mut SILKBAR_CADENCE_SAMPLE_BUDGET: u32 = 32;
-                let b = &mut SILKBAR_CADENCE_SAMPLE_BUDGET;
-                if *b > 0 {
-                    *b -= 1;
-                    if hot_log() { sex_pdx::serial_println!(
-                        "[silkbar.clock.cadence.sample] ss={} yields={} threshold={} sent=1 ok=1",
-                        ss, cadence_yields, cadence_threshold
-                    ); }
-                }
+            static SILKBAR_CADENCE_SAMPLE_BUDGET: LogBudget = LogBudget::new(32);
+            if SILKBAR_CADENCE_SAMPLE_BUDGET.take() && hot_log() {
+                sex_pdx::serial_println!(
+                    "[silkbar.clock.cadence.sample] ss={} yields={} threshold={} sent=1 ok=1",
+                    ss, cadence_yields, cadence_threshold
+                );
             }
         }
         if !degraded {
@@ -814,10 +779,8 @@ pub extern "C" fn _start() -> ! {
                 boot_clock_sends = boot_clock_sends.wrapping_add(1);
             }
             {
-                static mut CLOCK_BOOT_CANARY_BUDGET: u32 = 8;
-                let b = unsafe { &mut CLOCK_BOOT_CANARY_BUDGET };
-                if *b > 0 {
-                    *b -= 1;
+                static CLOCK_BOOT_CANARY_BUDGET: LogBudget = LogBudget::new(8);
+                if CLOCK_BOOT_CANARY_BUDGET.take() {
                     sex_pdx::serial_println!(
                         "[silkbar.clock.boot_canary] send={} threshold={}",
                         boot_clock_sends,
@@ -826,10 +789,8 @@ pub extern "C" fn _start() -> ! {
                 }
             }
         } else {
-            static mut CLOCK_BOOT_CANARY_SUPPRESS_BUDGET: u32 = 4;
-            let b = unsafe { &mut CLOCK_BOOT_CANARY_SUPPRESS_BUDGET };
-            if *b > 0 {
-                *b -= 1;
+            static CLOCK_BOOT_CANARY_SUPPRESS_BUDGET: LogBudget = LogBudget::new(4);
+            if CLOCK_BOOT_CANARY_SUPPRESS_BUDGET.take() {
                 sex_pdx::serial_println!("[silkbar.clock.boot_canary] suppressed=degraded threshold={}", cadence_threshold);
             }
         }
@@ -838,16 +799,12 @@ pub extern "C" fn _start() -> ! {
         // Replaces V9 CLOCK_SEND_LIMIT which killed the only live source after
         // stale-real-tick fast-cadence raced loop_iter to 900.
         if !degraded && clock_sent && loop_iter > 0 && loop_iter % 60 == 0 {
-            unsafe {
-                static mut CLOCK_SOURCE_LIVENESS_BUDGET: u32 = 32;
-                let b = &mut CLOCK_SOURCE_LIVENESS_BUDGET;
-                if *b > 0 {
-                    *b -= 1;
-                    sex_pdx::serial_println!(
-                        "[silkbar.clock.source.liveness] iter={} ss={} threshold={} ok=1",
-                        loop_iter, ss, cadence_threshold
-                    );
-                }
+            static CLOCK_SOURCE_LIVENESS_BUDGET: LogBudget = LogBudget::new(32);
+            if CLOCK_SOURCE_LIVENESS_BUDGET.take() {
+                sex_pdx::serial_println!(
+                    "[silkbar.clock.source.liveness] iter={} ss={} threshold={} ok=1",
+                    loop_iter, ss, cadence_threshold
+                );
             }
         }
         if loop_iter == 1 {
@@ -862,10 +819,10 @@ pub extern "C" fn _start() -> ! {
         // budget-12 cutoff made "is silkbar still sending?" unanswerable
         // from a long-session log).
         {
-            static mut CLOCK_SEND_COUNT: u32 = 0;
-            let c = unsafe { &mut CLOCK_SEND_COUNT };
-            *c = c.wrapping_add(1);
-            if *c <= 12 || *c % 64 == 0 {
+            static CLOCK_SEND_COUNT: AtomicU32 = AtomicU32::new(0);
+            let c = CLOCK_SEND_COUNT.load(Ordering::Relaxed).wrapping_add(1);
+            CLOCK_SEND_COUNT.store(c, Ordering::Relaxed);
+            if c <= 12 || c % 64 == 0 {
                 sex_pdx::serial_println!(
                     "[silkbar.clock.send] hh={} mm={} ss={} status={:#x}",
                     hh, mm, ss, clock_status

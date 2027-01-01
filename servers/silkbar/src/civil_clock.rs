@@ -21,6 +21,7 @@ pub const STEP_SECONDS: u64 = 120;
 /// The seconds to show for a CMOS reading `cmos`, given the kernel's civil time
 /// `civil` (the CMOS plus sexnet's network-time step): `civil` when it has been
 /// stepped well away from the CMOS, else the CMOS reading itself.
+#[inline]
 pub fn network_corrected(cmos: u64, civil: Option<u64>) -> u64 {
     match civil { Some(c) if c.abs_diff(cmos) >= STEP_SECONDS => c, _ => cmos }
 }
@@ -30,10 +31,12 @@ impl Probe {
         Self { next: 1, pending: None, high_water: None, rollback: false, ended: false }
     }
 
+    #[inline]
     pub fn pending(&self) -> Option<Update> { self.pending }
 
     /// Reserve the sole empty outbox before querying. Full retains the exact
     /// sequence/value; retries never reread the source or change a publication.
+    #[allow(dead_code)]
     pub fn stage(
         &mut self,
         info: impl FnOnce() -> Result<Info, u64>,
