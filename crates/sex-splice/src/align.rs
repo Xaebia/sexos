@@ -41,6 +41,124 @@ pub struct LevelEnvelope {
     pub peak: Vec<u16>,
 }
 
+/// Auto-vectorizable integer RMS and peak over a non-empty `i16` PCM slice.
+#[inline]
+fn slice_rms_and_peak(slice: &[i16]) -> (u16, u16) {
+    let count = slice.len();
+    if count <= (1usize << 32) {
+        let mut max_a: u16 = 0;
+        for &s in slice {
+            max_a = max_a.max(s.unsigned_abs());
+        }
+        let mut sum_sq: u64 = 0;
+        for &s in slice {
+            let x = s as i32;
+            sum_sq += (x * x) as u32 as u64;
+        }
+        // `sum_sq / count <= 32768^2 = 2^30 < u32::MAX`, so `u32::isqrt` is exact and 2x faster.
+        (((sum_sq / count as u64) as u32).isqrt() as u16, max_a)
+    } else {
+        let mut sum_sq: u128 = 0;
+        let mut max_a: u16 = 0;
+        for &s in slice {
+            let a = s.unsigned_abs();
+            max_a = max_a.max(a);
+            let au = a as u128;
+            sum_sq += au * au;
+        }
+        (((sum_sq / count as u128) as u32).isqrt() as u16, max_a)
+    }
+}
+
+/// Auto-vectorizable integer RMS (without peak) over a non-empty `i16` PCM slice.
+#[inline]
+fn slice_rms_only(slice: &[i16]) -> u16 {
+    let count = slice.len();
+    if count <= (1usize << 32) {
+        let mut sum_sq: u64 = 0;
+        for &s in slice {
+            let x = s as i32;
+            sum_sq += (x * x) as u32 as u64;
+        }
+        ((sum_sq / count as u64) as u32).isqrt() as u16
+    } else {
+        let mut sum_sq: u128 = 0;
+        for &s in slice {
+            let au = s.unsigned_abs() as u128;
+            sum_sq += au * au;
+        }
+        ((sum_sq / count as u128) as u32).isqrt() as u16
+    }
+}
+
+/// Exact zero-division bucket partitioner shared by mono, mono-RMS-only, and stereo
+/// envelope builders (`r == 0` constant-stride `chunks_exact`, `q == 0` 1-sample buckets,
+/// and exact Bresenham stepping for non-integral ratios).
+#[inline(always)]
+fn for_each_pcm_bucket<T>(
+    pcm: &[T],
+    sample_rate: u32,
+    safe_bucket: Micros,
+    mut on_bucket: impl FnMut(&[T]),
+) {
+    let sr = sample_rate as u128;
+    let bus = safe_bucket as u128;
+    let sec = SECOND as u128;
+    let step_num = bus * sr;
+
+    if step_num >= (pcm.len() as u128) * sec {
+        on_bucket(pcm);
+        return;
+    }
+
+    let q = step_num / sec;
+    let r = step_num % sec;
+
+    if q == 0 {
+        for i in 0..pcm.len() {
+            on_bucket(&pcm[i..i + 1]);
+        }
+        return;
+    }
+
+    let q_usize = q as usize;
+    if r == 0 {
+        let mut chunks = pcm.chunks_exact(q_usize);
+        for slice in chunks.by_ref() {
+            on_bucket(slice);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            on_bucket(rem);
+        }
+    } else {
+        let mut start = 0usize;
+        let mut pos = 0usize;
+        let mut rem: u128 = 0;
+        while start < pcm.len() {
+            pos = pos.saturating_add(q_usize);
+            rem += r;
+            if rem >= sec {
+                pos = pos.saturating_add(1);
+                rem -= sec;
+            }
+            let end = pos.min(pcm.len());
+            on_bucket(&pcm[start..end]);
+            start = end;
+        }
+    }
+}
+
+/// Safe pre-allocation estimate for bucket count, strictly bounded by `pcm_len`.
+#[inline]
+fn estimate_bucket_count(pcm_len: usize, sample_rate: u32, safe_bucket: Micros) -> usize {
+    let step_num = (safe_bucket as u128) * (sample_rate as u128);
+    if step_num == 0 {
+        return 0;
+    }
+    (((pcm_len as u128 * SECOND as u128) / step_num) + 1).min(pcm_len as u128) as usize
+}
+
 impl LevelEnvelope {
     /// Builds a deterministic integer RMS and peak envelope from mono 16-bit PCM.
     pub fn from_mono_i16(pcm: &[i16], sample_rate: u32, bucket_us: Micros) -> Self {
@@ -53,77 +171,44 @@ impl LevelEnvelope {
             };
         }
 
-        let sr = sample_rate as u128;
-        let bus = safe_bucket as u128;
-        let sec = SECOND as u128;
-        let est_buckets = ((pcm.len() as u128 * sec) / (sr * bus)) as usize + 1;
-
-        let mut rms = Vec::with_capacity(est_buckets);
-        let mut peak = Vec::with_capacity(est_buckets);
-
-        let mut b: u128 = 0;
-        let mut start = 0usize;
-        while start < pcm.len() {
-            let raw_end = (((b + 1) * bus * sr) / sec) as usize;
-            let end = raw_end.max(start + 1).min(pcm.len());
-            let slice = &pcm[start..end];
-            let count = slice.len();
-
-            let (bucket_rms, max_abs) = if count <= (1usize << 32) {
-                let mut s0: u64 = 0;
-                let mut s1: u64 = 0;
-                let mut s2: u64 = 0;
-                let mut s3: u64 = 0;
-                let mut m0: u16 = 0;
-                let mut m1: u16 = 0;
-                let mut m2: u16 = 0;
-                let mut m3: u16 = 0;
-                let mut chunks = slice.chunks_exact(4);
-                for c in chunks.by_ref() {
-                    let a0 = c[0].unsigned_abs();
-                    let a1 = c[1].unsigned_abs();
-                    let a2 = c[2].unsigned_abs();
-                    let a3 = c[3].unsigned_abs();
-                    if a0 > m0 { m0 = a0; }
-                    if a1 > m1 { m1 = a1; }
-                    if a2 > m2 { m2 = a2; }
-                    if a3 > m3 { m3 = a3; }
-                    s0 += (a0 as u32 * a0 as u32) as u64;
-                    s1 += (a1 as u32 * a1 as u32) as u64;
-                    s2 += (a2 as u32 * a2 as u32) as u64;
-                    s3 += (a3 as u32 * a3 as u32) as u64;
-                }
-                let mut sum_sq = s0 + s1 + s2 + s3;
-                let mut max_a = m0.max(m1).max(m2.max(m3));
-                for &s in chunks.remainder() {
-                    let a = s.unsigned_abs();
-                    if a > max_a { max_a = a; }
-                    sum_sq += (a as u32 * a as u32) as u64;
-                }
-                ((sum_sq / count as u64).isqrt() as u16, max_a)
-            } else {
-                let mut sum_sq: u128 = 0;
-                let mut max_a: u16 = 0;
-                for &s in slice {
-                    let a = s.unsigned_abs();
-                    if a > max_a { max_a = a; }
-                    let au = a as u128;
-                    sum_sq += au * au;
-                }
-                ((sum_sq / count as u128).isqrt() as u16, max_a)
-            };
-
-            rms.push(bucket_rms);
-            peak.push(max_abs);
-
-            start = end;
-            b += 1;
-        }
+        let est = estimate_bucket_count(pcm.len(), sample_rate, safe_bucket);
+        let mut rms = Vec::with_capacity(est);
+        let mut peak = Vec::with_capacity(est);
+        for_each_pcm_bucket(pcm, sample_rate, safe_bucket, |slice| {
+            let (br, bp) = slice_rms_and_peak(slice);
+            rms.push(br);
+            peak.push(bp);
+        });
 
         Self {
             bucket_us: safe_bucket,
             rms,
             peak,
+        }
+    }
+
+    /// Internal helper building an RMS-only `LevelEnvelope` (`peak` left empty) for
+    /// detectors such as [`detect_acoustic_hesitations`] that never inspect `peak`.
+    fn from_mono_i16_rms_only(pcm: &[i16], sample_rate: u32, bucket_us: Micros) -> Self {
+        let safe_bucket = bucket_us.max(1);
+        if pcm.is_empty() || sample_rate == 0 || bucket_us <= 0 {
+            return Self {
+                bucket_us: safe_bucket,
+                rms: Vec::new(),
+                peak: Vec::new(),
+            };
+        }
+
+        let est = estimate_bucket_count(pcm.len(), sample_rate, safe_bucket);
+        let mut rms = Vec::with_capacity(est);
+        for_each_pcm_bucket(pcm, sample_rate, safe_bucket, |slice| {
+            rms.push(slice_rms_only(slice));
+        });
+
+        Self {
+            bucket_us: safe_bucket,
+            rms,
+            peak: Vec::new(),
         }
     }
 
@@ -141,67 +226,14 @@ impl LevelEnvelope {
             };
         }
 
-        let sr = sample_rate as u128;
-        let bus = safe_bucket as u128;
-        let sec = SECOND as u128;
-        let est_buckets = ((pcm.len() as u128 * sec) / (sr * bus)) as usize + 1;
-
-        let mut rms = Vec::with_capacity(est_buckets);
-        let mut peak = Vec::with_capacity(est_buckets);
-
-        let mut b: u128 = 0;
-        let mut start = 0usize;
-        while start < pcm.len() {
-            let raw_end = (((b + 1) * bus * sr) / sec) as usize;
-            let end = raw_end.max(start + 1).min(pcm.len());
-            let slice = &pcm[start..end];
-            let count = slice.len();
-
-            let (bucket_rms, max_abs) = if count <= (1usize << 31) {
-                let mut s0: u64 = 0;
-                let mut s1: u64 = 0;
-                let mut m0: u16 = 0;
-                let mut m1: u16 = 0;
-                let mut chunks = slice.chunks_exact(2);
-                for c in chunks.by_ref() {
-                    let al0 = c[0][0].unsigned_abs();
-                    let ar0 = c[0][1].unsigned_abs();
-                    let al1 = c[1][0].unsigned_abs();
-                    let ar1 = c[1][1].unsigned_abs();
-                    m0 = m0.max(al0.max(ar0));
-                    m1 = m1.max(al1.max(ar1));
-                    s0 += (al0 as u32 * al0 as u32) as u64 + (ar0 as u32 * ar0 as u32) as u64;
-                    s1 += (al1 as u32 * al1 as u32) as u64 + (ar1 as u32 * ar1 as u32) as u64;
-                }
-                let mut sum_sq = s0 + s1;
-                let mut max_a = m0.max(m1);
-                for &[l, r] in chunks.remainder() {
-                    let al = l.unsigned_abs();
-                    let ar = r.unsigned_abs();
-                    max_a = max_a.max(al.max(ar));
-                    sum_sq += (al as u32 * al as u32) as u64 + (ar as u32 * ar as u32) as u64;
-                }
-                ((sum_sq / (count as u64 * 2)).isqrt() as u16, max_a)
-            } else {
-                let mut sum_sq: u128 = 0;
-                let mut max_a: u16 = 0;
-                for &[l, r] in slice {
-                    let al = l.unsigned_abs();
-                    let ar = r.unsigned_abs();
-                    max_a = max_a.max(al.max(ar));
-                    let alu = al as u128;
-                    let aru = ar as u128;
-                    sum_sq += alu * alu + aru * aru;
-                }
-                ((sum_sq / (count as u128 * 2)).isqrt() as u16, max_a)
-            };
-
-            rms.push(bucket_rms);
-            peak.push(max_abs);
-
-            start = end;
-            b += 1;
-        }
+        let est = estimate_bucket_count(pcm.len(), sample_rate, safe_bucket);
+        let mut rms = Vec::with_capacity(est);
+        let mut peak = Vec::with_capacity(est);
+        for_each_pcm_bucket(pcm, sample_rate, safe_bucket, |slice| {
+            let (br, bp) = slice_rms_and_peak(slice.as_flattened());
+            rms.push(br);
+            peak.push(bp);
+        });
 
         Self {
             bucket_us: safe_bucket,
@@ -213,7 +245,7 @@ impl LevelEnvelope {
     /// Adaptive room-tone noise floor adapted from Scarlet's `gap-sound.ts`:
     /// selects the quietest 20th-percentile bucket capped at the 50th-quietest bucket
     /// (index `49`), clamped to at least `32`, using a zero-allocation `O(N)` 50-element
-    /// stack max-heap.
+    /// stack max-heap with 16-wide SIMD chunk-min skipping.
     pub fn noise_floor(&self) -> u16 {
         let len = self.rms.len();
         if len == 0 {
@@ -255,7 +287,24 @@ impl LevelEnvelope {
         }
 
         let mut top = heap[0];
-        for &v in &self.rms[k..] {
+        let mut chunks = self.rms[k..].chunks_exact(16);
+        for chunk in chunks.by_ref() {
+            // Auto-vectorizes to NEON/AVX2 `umin`; skips scalar heap work on ~95%+ of chunks.
+            let mut cmin = u16::MAX;
+            for &v in chunk {
+                cmin = cmin.min(v);
+            }
+            if cmin < top {
+                for &v in chunk {
+                    if v < top {
+                        heap[0] = v;
+                        sift_down(&mut heap, k, 0);
+                        top = heap[0];
+                    }
+                }
+            }
+        }
+        for &v in chunks.remainder() {
             if v < top {
                 heap[0] = v;
                 sift_down(&mut heap, k, 0);
@@ -301,8 +350,9 @@ impl LevelEnvelope {
             return None;
         }
         let b0 = (range.start.max(0) / self.bucket_us) as usize;
-        let b1 = ((range.end.max(0) + self.bucket_us - 1) / self.bucket_us) as usize;
-        let b1 = b1.min(self.rms.len());
+        let end = range.end.max(0);
+        let b1_i64 = (end / self.bucket_us).saturating_add(i64::from(end % self.bucket_us != 0));
+        let b1 = (b1_i64 as usize).min(self.rms.len());
         if b0 >= b1 || b0 >= self.rms.len() {
             None
         } else {
@@ -352,39 +402,60 @@ fn frame_time_us(frame_idx: i64, fps_num: u32, fps_den: u32) -> Micros {
     if frame_idx <= 0 {
         return 0;
     }
-    let num = fps_num.max(1) as i128;
-    let den = fps_den.max(1) as i128;
-    ((frame_idx as i128 * den * SECOND as i128) / num) as Micros
+    let num = fps_num.max(1) as u64;
+    let den_sec = (fps_den.max(1) as u64).checked_mul(SECOND as u64);
+    if let Some(ds) = den_sec {
+        if let Some(prod) = (frame_idx as u64).checked_mul(ds) {
+            return (prod / num) as Micros;
+        }
+    }
+    let num128 = fps_num.max(1) as i128;
+    let den128 = fps_den.max(1) as i128;
+    ((frame_idx as i128 * den128 * SECOND as i128) / num128) as Micros
 }
 
 /// Largest `frame_idx >= 0` such that `frame_time_us(frame_idx) <= t`.
+///
+/// Exact closed-form: `floor(k * D / N) <= t  <=>  k * D <= (t + 1) * N - 1`.
+#[inline]
 fn floor_frame_idx(t: Micros, fps_num: u32, fps_den: u32) -> i64 {
     if t <= 0 {
         return 0;
     }
-    let num = fps_num.max(1) as i128;
-    let den = fps_den.max(1) as i128;
-    let mut k = ((t as i128 * num) / (den * SECOND as i128)) as i64;
-    while frame_time_us(k + 1, fps_num, fps_den) <= t {
-        k += 1;
+    let num = fps_num.max(1) as u64;
+    let den_sec = (fps_den.max(1) as u64).checked_mul(SECOND as u64);
+    if let Some(ds) = den_sec {
+        if let Some(t1) = (t as u64).checked_add(1) {
+            if let Some(prod) = t1.checked_mul(num) {
+                return ((prod - 1) / ds) as i64;
+            }
+        }
     }
-    while k > 0 && frame_time_us(k, fps_num, fps_den) > t {
-        k -= 1;
-    }
-    k
+    let num128 = fps_num.max(1) as i128;
+    let den_sec128 = fps_den.max(1) as i128 * SECOND as i128;
+    (((t as i128 + 1) * num128 - 1) / den_sec128) as i64
 }
 
 /// Smallest `frame_idx >= 0` such that `frame_time_us(frame_idx) >= t`.
+///
+/// Exact closed-form: `floor(k * D / N) >= t  <=>  k * D >= t * N`.
+#[inline]
 fn ceil_frame_idx(t: Micros, fps_num: u32, fps_den: u32) -> i64 {
     if t <= 0 {
         return 0;
     }
-    let k = floor_frame_idx(t, fps_num, fps_den);
-    if frame_time_us(k, fps_num, fps_den) < t {
-        k + 1
-    } else {
-        k
+    let num = fps_num.max(1) as u64;
+    let den_sec = (fps_den.max(1) as u64).checked_mul(SECOND as u64);
+    if let Some(ds) = den_sec {
+        if let Some(prod) = (t as u64).checked_mul(num) {
+            if let Some(numer) = prod.checked_add(ds - 1) {
+                return (numer / ds) as i64;
+            }
+        }
     }
+    let num128 = fps_num.max(1) as i128;
+    let den_sec128 = fps_den.max(1) as i128 * SECOND as i128;
+    ((t as i128 * num128 + den_sec128 - 1) / den_sec128) as i64
 }
 
 /// Contiguous run `[b0..b1)` of quiet buckets (`rms <= quiet_threshold`).
@@ -399,18 +470,20 @@ struct QuietRun {
 fn collect_quiet_runs(env: &LevelEnvelope, quiet_threshold: u16) -> Vec<QuietRun> {
     let mut runs = Vec::new();
     let mut i = 0;
-    while i < env.rms.len() {
+    let len = env.rms.len();
+    let bus = env.bucket_us;
+    while i < len {
         if env.rms[i] <= quiet_threshold {
             let b0 = i;
-            while i < env.rms.len() && env.rms[i] <= quiet_threshold {
+            i += 1;
+            while i < len && env.rms[i] <= quiet_threshold {
                 i += 1;
             }
-            let b1 = i;
             runs.push(QuietRun {
                 b0,
-                b1,
-                start_us: b0 as Micros * env.bucket_us,
-                end_us: b1 as Micros * env.bucket_us,
+                b1: i,
+                start_us: b0 as Micros * bus,
+                end_us: i as Micros * bus,
             });
         } else {
             i += 1;
@@ -419,21 +492,23 @@ fn collect_quiet_runs(env: &LevelEnvelope, quiet_threshold: u16) -> Vec<QuietRun
     runs
 }
 
-/// Collects full contiguous quiet runs overlapping `[win_lo, win_hi]` in `O(window)` time
-/// without scanning the entire envelope.
-fn collect_quiet_runs_in_window(
+/// Zero-allocation quiet-run visitor over `[win_lo, win_hi]`, invoking `visit` once per
+/// contiguous quiet run overlapping the search window.
+#[inline]
+fn for_each_quiet_run_in_window(
     env: &LevelEnvelope,
     quiet_threshold: u16,
     win_lo: Micros,
     win_hi: Micros,
-) -> Vec<QuietRun> {
-    let mut runs = Vec::new();
-    if env.rms.is_empty() || env.bucket_us <= 0 {
-        return runs;
-    }
+    mut visit: impl FnMut(QuietRun),
+) {
     let len = env.rms.len();
-    let scan_lo = ((win_lo.max(0) / env.bucket_us) as usize).saturating_sub(1).min(len);
-    let scan_hi = (((win_hi.max(0) / env.bucket_us) as usize) + 2).min(len);
+    if len == 0 || env.bucket_us <= 0 {
+        return;
+    }
+    let bus = env.bucket_us;
+    let scan_lo = ((win_lo.max(0) / bus) as usize).saturating_sub(1).min(len);
+    let scan_hi = (((win_hi.max(0) / bus) as usize).saturating_add(2)).min(len);
 
     let mut i = scan_lo;
     while i < scan_hi {
@@ -446,21 +521,21 @@ fn collect_quiet_runs_in_window(
             while b1 < len && env.rms[b1] <= quiet_threshold {
                 b1 += 1;
             }
-            runs.push(QuietRun {
+            visit(QuietRun {
                 b0,
                 b1,
-                start_us: b0 as Micros * env.bucket_us,
-                end_us: b1 as Micros * env.bucket_us,
+                start_us: b0 as Micros * bus,
+                end_us: b1 as Micros * bus,
             });
             i = b1;
         } else {
             i += 1;
         }
     }
-    runs
 }
 
 /// Local RMS around candidate time `t_f` clamped inside `run`.
+#[inline]
 fn valley_rms_at(env: &LevelEnvelope, run: &QuietRun, t_f: Micros) -> u16 {
     let b_right = ((t_f / env.bucket_us) as usize).clamp(run.b0, run.b1 - 1);
     let b_left = if t_f > 0 {
@@ -468,7 +543,212 @@ fn valley_rms_at(env: &LevelEnvelope, run: &QuietRun, t_f: Micros) -> u16 {
     } else {
         b_right
     };
-    ((env.rms[b_left] as u32 + env.rms[b_right] as u32) / 2) as u16
+    ((env.rms[b_left] as u32 + env.rms[b_right] as u32) >> 1) as u16
+}
+
+/// Evaluates frame indices `k_lo..=k_hi` inside `run` using division-free Bresenham frame
+/// timestamp stepping and order-independent exact tie-breaking (`smaller t_f` wins ties).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_frame_range(
+    env: &LevelEnvelope,
+    run: &QuietRun,
+    k_lo: i64,
+    k_hi: i64,
+    fps_num: u32,
+    fps_den: u32,
+    edge_us: Micros,
+    win_lo: Micros,
+    win_hi: Micros,
+    min_frame_us: Option<Micros>,
+    best: &mut Option<(i64, Micros)>,
+) {
+    if k_lo > k_hi {
+        return;
+    }
+    let num = fps_num as i128;
+    let step_num = fps_den as i128 * SECOND as i128;
+    let q = (step_num / num) as Micros;
+    let r = step_num % num;
+
+    let total0 = k_lo as i128 * step_num;
+    let mut t_f = (total0 / num) as Micros;
+    let mut rem = total0 % num;
+    let rms_len = env.rms.len();
+
+    for _ in k_lo..=k_hi {
+        if min_frame_us.is_none_or(|min_t| t_f > min_t) {
+            let outside_win_penalty = if t_f < win_lo || t_f > win_hi {
+                500_000i64
+            } else {
+                0
+            };
+            let touches_left_loud = t_f == run.start_us && run.b0 > 0;
+            let touches_right_loud = t_f == run.end_us && run.b1 < rms_len;
+            let boundary_penalty = if touches_left_loud || touches_right_loud {
+                50_000i64
+            } else {
+                0
+            };
+            let local_rms = valley_rms_at(env, run, t_f) as i64;
+            let dist_cost = (t_f - edge_us).abs() / 1_000;
+            let cost = outside_win_penalty + boundary_penalty + local_rms * 1_000 + dist_cost;
+
+            match *best {
+                None => *best = Some((cost, t_f)),
+                Some((best_cost, best_t))
+                    if cost < best_cost || (cost == best_cost && t_f < best_t) =>
+                {
+                    *best = Some((cost, t_f));
+                }
+                _ => {}
+            }
+        }
+
+        t_f += q;
+        rem += r;
+        if rem >= num {
+            t_f += 1;
+            rem -= num;
+        }
+    }
+}
+
+/// Evaluates a single overlapping `QuietRun`, scanning in-window frames first and pruning
+/// out-of-window frames via the exact `outside_win_penalty = 500_000` cost lower bound.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn score_quiet_run(
+    env: &LevelEnvelope,
+    run: QuietRun,
+    env_end: Micros,
+    fps_num: u32,
+    fps_den: u32,
+    edge_us: Micros,
+    win_lo: Micros,
+    win_hi: Micros,
+    min_frame_us: Option<Micros>,
+    is_end_edge: bool,
+    any_overlap: &mut bool,
+    best: &mut Option<(i64, Micros)>,
+) {
+    let lo = run.start_us.max(win_lo);
+    let hi = run.end_us.min(win_hi);
+    if !(hi > lo || (win_lo == win_hi && run.start_us <= win_lo && win_lo <= run.end_us)) {
+        return;
+    }
+    *any_overlap = true;
+
+    let k_start = ceil_frame_idx(run.start_us, fps_num, fps_den);
+    let k_end = floor_frame_idx(run.end_us, fps_num, fps_den);
+
+    if k_start <= k_end {
+        // 1. Evaluate frames strictly inside `[win_lo, win_hi]` first so `best` starts tight.
+        let k_win_lo = ceil_frame_idx(win_lo, fps_num, fps_den).max(k_start);
+        let k_win_hi = floor_frame_idx(win_hi, fps_num, fps_den).min(k_end);
+        if k_win_lo <= k_win_hi {
+            eval_frame_range(
+                env,
+                &run,
+                k_win_lo,
+                k_win_hi,
+                fps_num,
+                fps_den,
+                edge_us,
+                win_lo,
+                win_hi,
+                min_frame_us,
+                best,
+            );
+        }
+
+        // 2. Out-of-window frames carry `outside_win_penalty = 500_000 + |t_f - edge_us| / 1000`.
+        //    Skip all out-of-window frames whenever `best_cost < 500_000`, otherwise clamp to
+        //    the exact reachable distance band so multi-minute silent runs stay `O(window)`.
+        let (out_lo_k, out_hi_k) = match *best {
+            Some((best_cost, _)) if best_cost < 500_000 => return,
+            Some((best_cost, _)) => {
+                let max_dist = (best_cost - 500_000).saturating_mul(1_000).saturating_add(999);
+                let reach_lo = edge_us.saturating_sub(max_dist).max(0);
+                let reach_hi = edge_us.saturating_add(max_dist);
+                (
+                    ceil_frame_idx(reach_lo, fps_num, fps_den).max(k_start),
+                    floor_frame_idx(reach_hi, fps_num, fps_den).min(k_end),
+                )
+            }
+            None => (k_start, k_end),
+        };
+
+        if k_win_lo <= k_win_hi {
+            if out_lo_k < k_win_lo {
+                eval_frame_range(
+                    env,
+                    &run,
+                    out_lo_k,
+                    k_win_lo - 1,
+                    fps_num,
+                    fps_den,
+                    edge_us,
+                    win_lo,
+                    win_hi,
+                    min_frame_us,
+                    best,
+                );
+            }
+            if out_hi_k > k_win_hi {
+                eval_frame_range(
+                    env,
+                    &run,
+                    k_win_hi + 1,
+                    out_hi_k,
+                    fps_num,
+                    fps_den,
+                    edge_us,
+                    win_lo,
+                    win_hi,
+                    min_frame_us,
+                    best,
+                );
+            }
+        } else {
+            eval_frame_range(
+                env,
+                &run,
+                out_lo_k,
+                out_hi_k,
+                fps_num,
+                fps_den,
+                edge_us,
+                win_lo,
+                win_hi,
+                min_frame_us,
+                best,
+            );
+        }
+    } else {
+        // Sub-frame quiet run: round OUTWARD from the cut so inward rounding never
+        // leaves a fraction of a cut word audible at the join (`edgeOnFrame`).
+        let k_out = if is_end_edge {
+            ceil_frame_idx(run.start_us, fps_num, fps_den)
+        } else {
+            floor_frame_idx(run.end_us, fps_num, fps_den)
+        };
+        let t_f = frame_time_us(k_out, fps_num, fps_den).clamp(0, env_end);
+        if min_frame_us.is_none_or(|min_t| t_f > min_t) {
+            let local_rms = valley_rms_at(env, &run, run.start_us) as i64;
+            let dist_cost = (t_f - edge_us).abs() / 1_000;
+            let cost = 1_000_000i64 + local_rms * 1_000 + dist_cost;
+            match *best {
+                None => *best = Some((cost, t_f)),
+                Some((best_cost, best_t))
+                    if cost < best_cost || (cost == best_cost && t_f < best_t) =>
+                {
+                    *best = Some((cost, t_f));
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// Searches `[win_lo, win_hi]` around `edge_us` for the quietest room-tone valley and
@@ -476,7 +756,7 @@ fn valley_rms_at(env: &LevelEnvelope, run: &QuietRun, t_f: Micros) -> u16 {
 #[allow(clippy::too_many_arguments)]
 fn snap_single_edge(
     env: &LevelEnvelope,
-    runs: &[QuietRun],
+    runs: Option<&[QuietRun]>,
     fps_num: u32,
     fps_den: u32,
     edge_us: Micros,
@@ -487,85 +767,49 @@ fn snap_single_edge(
     quiet_threshold: u16,
 ) -> Result<Micros, AudibleEdgeRefusal> {
     let env_end = env.duration_us();
-
-    // `runs` is sorted and disjoint: binary-search the first run with `end_us >= win_lo`
-    // and walk directly until `start_us > win_hi` (zero allocation, `O(log R + hits)`).
-    let first = runs.partition_point(|r| r.end_us < win_lo);
-
-    // Score whole-frame boundaries `t_f` inside each overlapping quiet run.
-    // Lower cost wins:
-    //   1. Prefer frames inside `[win_lo, win_hi]`.
-    //   2. Prefer frames strictly interior to the quiet run (both sides silent) unless at
-    //      media start/end.
-    //   3. Minimize local valley RMS (`valley_rms * 1000`), breaking flat room-tone ties by
-    //      proximity to `edge_us`.
     let mut best: Option<(i64, Micros)> = None;
     let mut any_overlap = false;
 
-    for run in &runs[first..] {
-        if run.start_us > win_hi {
-            break;
-        }
-        let lo = run.start_us.max(win_lo);
-        let hi = run.end_us.min(win_hi);
-        if !(hi > lo || (win_lo == win_hi && run.start_us <= win_lo && win_lo <= run.end_us)) {
-            continue;
-        }
-        any_overlap = true;
-
-        let k_start = ceil_frame_idx(run.start_us, fps_num, fps_den);
-        let k_end = floor_frame_idx(run.end_us, fps_num, fps_den);
-
-        if k_start <= k_end {
-            for k in k_start..=k_end {
-                let t_f = frame_time_us(k, fps_num, fps_den);
-                if let Some(min_t) = min_frame_us {
-                    if t_f <= min_t {
-                        continue;
-                    }
+    match runs {
+        Some(runs) => {
+            let first = runs.partition_point(|r| r.end_us < win_lo);
+            for &run in &runs[first..] {
+                if run.start_us > win_hi {
+                    break;
                 }
-
-                let outside_win_penalty = if t_f < win_lo || t_f > win_hi {
-                    500_000i64
-                } else {
-                    0
-                };
-                let touches_left_loud = t_f == run.start_us && run.b0 > 0;
-                let touches_right_loud = t_f == run.end_us && run.b1 < env.rms.len();
-                let boundary_penalty = if touches_left_loud || touches_right_loud {
-                    50_000i64
-                } else {
-                    0
-                };
-                let local_rms = valley_rms_at(env, run, t_f) as i64;
-                let dist_cost = (t_f - edge_us).abs() / 1_000;
-                let cost = outside_win_penalty + boundary_penalty + local_rms * 1_000 + dist_cost;
-
-                match best {
-                    None => best = Some((cost, t_f)),
-                    Some((best_cost, _)) if cost < best_cost => best = Some((cost, t_f)),
-                    _ => {}
-                }
+                score_quiet_run(
+                    env,
+                    run,
+                    env_end,
+                    fps_num,
+                    fps_den,
+                    edge_us,
+                    win_lo,
+                    win_hi,
+                    min_frame_us,
+                    is_end_edge,
+                    &mut any_overlap,
+                    &mut best,
+                );
             }
-        } else {
-            // Sub-frame quiet run: round OUTWARD from the cut so inward rounding never
-            // leaves a fraction of a cut word audible at the join (`edgeOnFrame`).
-            let k_out = if is_end_edge {
-                ceil_frame_idx(run.start_us, fps_num, fps_den)
-            } else {
-                floor_frame_idx(run.end_us, fps_num, fps_den)
-            };
-            let t_f = frame_time_us(k_out, fps_num, fps_den).clamp(0, env_end);
-            if min_frame_us.is_none_or(|min_t| t_f > min_t) {
-                let local_rms = valley_rms_at(env, run, run.start_us) as i64;
-                let dist_cost = (t_f - edge_us).abs() / 1_000;
-                let cost = 1_000_000i64 + local_rms * 1_000 + dist_cost;
-                match best {
-                    None => best = Some((cost, t_f)),
-                    Some((best_cost, _)) if cost < best_cost => best = Some((cost, t_f)),
-                    _ => {}
-                }
-            }
+        }
+        None => {
+            for_each_quiet_run_in_window(env, quiet_threshold, win_lo, win_hi, |run| {
+                score_quiet_run(
+                    env,
+                    run,
+                    env_end,
+                    fps_num,
+                    fps_den,
+                    edge_us,
+                    win_lo,
+                    win_hi,
+                    min_frame_us,
+                    is_end_edge,
+                    &mut any_overlap,
+                    &mut best,
+                );
+            });
         }
     }
 
@@ -605,8 +849,8 @@ fn snap_cut_with_precomputed(
     let mut end_lo_cap = original.start.max(0);
     if let Some((b0, b1)) = env.bucket_bounds(original) {
         let first_loud = (b0..b1).find(|&b| env.rms[b] > quiet_threshold);
-        let last_loud = (b0..b1).rev().find(|&b| env.rms[b] > quiet_threshold);
-        if let (Some(fl), Some(ll)) = (first_loud, last_loud) {
+        if let Some(fl) = first_loud {
+            let ll = (fl..b1).rev().find(|&b| env.rms[b] > quiet_threshold).unwrap_or(fl);
             let loud_end_us = (ll + 1) as Micros * env.bucket_us;
             let loud_start_us = fl as Micros * env.bucket_us;
             start_hi_cap = start_hi_cap.min(loud_end_us);
@@ -614,21 +858,15 @@ fn snap_cut_with_precomputed(
         }
     }
 
-    let start_lo = (original.start - search).max(0).min(env_end);
-    let start_hi = (original.start + search).clamp(start_lo, start_hi_cap.max(start_lo));
-
-    let local_start_runs;
-    let start_runs = match runs {
-        Some(r) => r,
-        None => {
-            local_start_runs = collect_quiet_runs_in_window(env, quiet_threshold, start_lo, start_hi);
-            &local_start_runs
-        }
-    };
+    let start_lo = original.start.saturating_sub(search).max(0).min(env_end);
+    let start_hi = original
+        .start
+        .saturating_add(search)
+        .clamp(start_lo, start_hi_cap.max(start_lo));
 
     let snapped_start = snap_single_edge(
         env,
-        start_runs,
+        runs,
         fps_num,
         fps_den,
         original.start,
@@ -639,21 +877,21 @@ fn snap_cut_with_precomputed(
         quiet_threshold,
     )?;
 
-    let end_lo_raw = (original.end - search).max(end_lo_cap).max(0).min(env_end);
-    let end_hi = (original.end + search).max(end_lo_raw).min(env_end);
-
-    let local_end_runs;
-    let end_runs = match runs {
-        Some(r) => r,
-        None => {
-            local_end_runs = collect_quiet_runs_in_window(env, quiet_threshold, end_lo_raw, end_hi);
-            &local_end_runs
-        }
-    };
+    let end_lo_raw = original
+        .end
+        .saturating_sub(search)
+        .max(end_lo_cap)
+        .max(0)
+        .min(env_end);
+    let end_hi = original
+        .end
+        .saturating_add(search)
+        .max(end_lo_raw)
+        .min(env_end);
 
     let snapped_end = snap_single_edge(
         env,
-        end_runs,
+        runs,
         fps_num,
         fps_den,
         original.end,
@@ -725,7 +963,9 @@ pub fn snap_cut_to_quiet_frames(
 
 /// Batch helper applying [`snap_cut_to_quiet_frames`] to a slice of [`SourceCut`]s.
 ///
-/// Precomputes the adaptive room-tone floor and quiet-run index once across the entire batch.
+/// Precomputes the adaptive room-tone floor once across the entire batch, and chooses
+/// between zero-allocation window scanning (for sparse cuts on long recordings) and a
+/// shared quiet-run index (for dense cut lists).
 pub fn snap_cut_edges(
     env: &LevelEnvelope,
     fps_num: u32,
@@ -747,11 +987,19 @@ pub fn snap_cut_edges(
     let fps_num = fps_num.max(1);
     let fps_den = fps_den.max(1);
     let quiet_threshold = (env.noise_floor() as u32 * 2).max(180).min(u16::MAX as u32) as u16;
-    let runs = collect_quiet_runs(env, quiet_threshold);
+    let win_buckets = ((max_search_us.max(0) / env.bucket_us) as u128)
+        .saturating_mul(4)
+        .saturating_add(16);
+    let est_scan = (cuts.len() as u128).saturating_mul(win_buckets);
+    let precomputed_runs = if est_scan >= (env.rms.len() as u128).saturating_mul(2) {
+        Some(collect_quiet_runs(env, quiet_threshold))
+    } else {
+        None
+    };
     for &cut in cuts {
         out.push(snap_cut_with_precomputed(
             env,
-            Some(&runs),
+            precomputed_runs.as_deref(),
             quiet_threshold,
             fps_num,
             fps_den,
@@ -794,54 +1042,87 @@ const CTC_ASCII_LUT: [u8; 128] = {
     lut
 };
 
+/// Zero-allocation visitor emitting wav2vec2 CTC class indices (`5..32`) for a single word.
+#[inline(always)]
+fn for_each_word_ctc_class(text: &str, mut emit: impl FnMut(u8)) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let bytes = trimmed.as_bytes();
+    if (bytes[0] == b'[' && bytes[bytes.len() - 1] == b']')
+        || (bytes[0] == b'<' && bytes[bytes.len() - 1] == b'>')
+    {
+        return;
+    }
+
+    let Some(last_letter_end) = bytes.iter().rposition(|b| b.is_ascii_alphabetic()) else {
+        return;
+    };
+
+    let mut prev_was_letter = false;
+    if trimmed.is_ascii() {
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b.is_ascii_alphabetic() {
+                let cls = CTC_ASCII_LUT[b as usize];
+                if cls != 0 {
+                    emit(cls);
+                }
+                prev_was_letter = true;
+            } else if b == b'\'' {
+                if prev_was_letter && idx < last_letter_end {
+                    let cls = CTC_ASCII_LUT[b'\'' as usize];
+                    if cls != 0 {
+                        emit(cls);
+                    }
+                }
+                prev_was_letter = false;
+            }
+        }
+    } else {
+        for (idx, ch) in trimmed.char_indices() {
+            if ch.is_ascii_alphabetic() {
+                let cls = CTC_ASCII_LUT[ch as usize];
+                if cls != 0 {
+                    emit(cls);
+                }
+                prev_was_letter = true;
+            } else if ch == '\'' || ch == '\u{2019}' {
+                if prev_was_letter && idx < last_letter_end {
+                    let cls = CTC_ASCII_LUT[b'\'' as usize];
+                    if cls != 0 {
+                        emit(cls);
+                    }
+                }
+                prev_was_letter = false;
+            }
+        }
+    }
+}
+
+/// Pushes wav2vec2 CTC class indices (`5 + idx` in [`CTC_ALPHABET`]) for a single transcript
+/// word directly into `out` without intermediate heap allocations. Returns `true` if at least
+/// one class was pushed.
+#[inline]
+fn push_word_ctc_labels_u8(text: &str, out: &mut Vec<u8>) -> bool {
+    let start_len = out.len();
+    for_each_word_ctc_class(text, |cls| out.push(cls));
+    out.len() > start_len
+}
+
 /// Converts a transcript word into wav2vec2 CTC class indices (`5 + idx` in [`CTC_ALPHABET`]).
 ///
 /// Keeps ASCII letters (uppercased) and internal apostrophes (`'` flanked by letters, such
 /// as `"don't"`), returning `None` for punctuation-only tokens, numbers, or bracketed tags
 /// such as `"[music]"` or `"<laughter>"`.
 pub fn word_ctc_labels(text: &str) -> Option<Vec<usize>> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if (trimmed.starts_with('[') && trimmed.ends_with(']'))
-        || (trimmed.starts_with('<') && trimmed.ends_with('>'))
-    {
-        return None;
-    }
-
-    // Track last ASCII letter byte offset to keep internal apostrophes in a single pass
-    // without allocating an intermediate `cleaned` Vec.
-    let mut last_letter_end = 0usize;
-    for (idx, ch) in trimmed.char_indices() {
-        if ch.is_ascii_alphabetic() {
-            last_letter_end = idx;
+    let mut out = Vec::new();
+    for_each_word_ctc_class(text, |cls| {
+        if out.is_empty() {
+            out.reserve(text.len());
         }
-    }
-    if !trimmed.as_bytes().iter().any(|b| b.is_ascii_alphabetic()) {
-        return None;
-    }
-
-    let mut out = Vec::with_capacity(trimmed.len());
-    let mut prev_was_letter = false;
-    for (idx, ch) in trimmed.char_indices() {
-        if ch.is_ascii_alphabetic() {
-            let cls = CTC_ASCII_LUT[ch as usize];
-            if cls != 0 {
-                out.push(cls as usize);
-            }
-            prev_was_letter = true;
-        } else if ch == '\'' || ch == '\u{2019}' {
-            if prev_was_letter && idx < last_letter_end {
-                let cls = CTC_ASCII_LUT[b'\'' as usize];
-                if cls != 0 {
-                    out.push(cls as usize);
-                }
-            }
-            prev_was_letter = false;
-        }
-    }
-
+        out.push(cls as usize);
+    });
     if out.is_empty() {
         None
     } else {
@@ -874,6 +1155,205 @@ fn trim_trailing_silence_with_thresh(
     }
 }
 
+/// Split-state (SoA) branchless Viterbi CTC forward-backward solver parameterized by score
+/// width (`i32` for `t_len <= 8_191`, `i64` for longer inputs).
+///
+/// Separates blank states (`prev_blank[k]`, state `2k`) and token states (`prev_tok[k]`,
+/// state `2k + 1`) so the blank recurrence auto-vectorizes cleanly with zero gathers,
+/// eliminates per-cell `REACHABLE_FLOOR` branches via overflow-proof `NEG_INF` separation,
+/// and packs both backpointers into 1 byte per active-band `(t, k)` cell.
+macro_rules! run_ctc_viterbi_soa {
+    (
+        $score_ty:ty,
+        $neg_inf:expr,
+        $reachable_floor:expr,
+        $score_min:expr,
+        $log_probs:expr,
+        $tok_class:expr,
+        $tok_owner:expr,
+        $can_skip:expr,
+        $min_rem:expr,
+        $n_words:expr
+    ) => {{
+        let t_len = $log_probs.len();
+        let k_len = $tok_class.len();
+        let l_len = k_len * 2 + 1;
+
+        // Precompute exact active band `(row_off, row_kbase, s_min)` per frame `t` in a single
+        // compact Vec so backpointers only allocate and touch reachable cells (~4x smaller).
+        let mut rows = Vec::with_capacity(t_len);
+        rows.push((0usize, 0usize, 0usize));
+
+        let mut total_bp = 0usize;
+        let mut s_min = 0usize;
+        for t in 1..t_len {
+            let rem = t_len - 1 - t;
+            while s_min < l_len && $min_rem[s_min] > rem {
+                s_min += 1;
+            }
+            let s_max = (2 * t + 1).min(l_len - 1);
+            if s_min > s_max {
+                rows.push((total_bp, 0, s_min));
+            } else {
+                let kt_lo = s_min >> 1;
+                let kb_hi = s_max >> 1;
+                rows.push((total_bp, kt_lo, s_min));
+                total_bp += kb_hi - kt_lo + 1;
+            }
+        }
+
+        let mut prev_blank = vec![$neg_inf; k_len + 1];
+        let mut curr_blank = vec![$neg_inf; k_len + 1];
+        let mut prev_tok = vec![$neg_inf; k_len];
+        let mut curr_tok = vec![$neg_inf; k_len];
+        let mut bp = vec![0u8; total_bp];
+
+        prev_blank[0] = $log_probs[0][CTC_BLANK] as $score_ty;
+        prev_tok[0] = $log_probs[0][$tok_class[0] as usize] as $score_ty;
+
+        for t in 1..t_len {
+            let (r_off, kt_lo, s_min) = rows[t];
+            let s_max = (2 * t + 1).min(l_len - 1);
+            if s_min > s_max {
+                break;
+            }
+
+            let kb_lo = (s_min + 1) >> 1;
+            let kb_hi = s_max >> 1;
+            let kt_hi = (s_max - 1) >> 1;
+
+            // Poison guard cells immediately outside the active band so stale scores from
+            // `t - 2` can never leak into `t + 1`.
+            if kb_lo > 0 {
+                curr_blank[kb_lo - 1] = $neg_inf;
+            }
+            if kb_hi + 1 < k_len + 1 {
+                curr_blank[kb_hi + 1] = $neg_inf;
+                if kb_hi + 2 < k_len + 1 {
+                    curr_blank[kb_hi + 2] = $neg_inf;
+                }
+            }
+            if kt_lo > 0 {
+                curr_tok[kt_lo - 1] = $neg_inf;
+            }
+            if kt_hi + 1 < k_len {
+                curr_tok[kt_hi + 1] = $neg_inf;
+                if kt_hi + 2 < k_len {
+                    curr_tok[kt_hi + 2] = $neg_inf;
+                }
+            }
+
+            let probs = &$log_probs[t];
+            let emit_blank = probs[CTC_BLANK] as $score_ty;
+            let bp_w = kb_hi - kt_lo + 1;
+            let bp_row = &mut bp[r_off..r_off + bp_w];
+
+            // 1. Blank states (`2 * k`): pure contiguous SIMD max + add, zero gathers!
+            if kb_lo == 0 {
+                curr_blank[0] = prev_blank[0] + emit_blank;
+                bp_row[0] = 0;
+            }
+            let b_start = kb_lo.max(1);
+            if b_start <= kb_hi {
+                let len_b = kb_hi + 1 - b_start;
+                let pb = &prev_blank[b_start..b_start + len_b];
+                let pt = &prev_tok[b_start - 1..b_start - 1 + len_b];
+                let cb = &mut curr_blank[b_start..b_start + len_b];
+                let bpr = &mut bp_row[b_start - kt_lo..b_start - kt_lo + len_b];
+                for i in 0..len_b {
+                    let p0 = pb[i];
+                    let p1 = pt[i];
+                    let take1 = p1 > p0;
+                    cb[i] = (if take1 { p1 } else { p0 }) + emit_blank;
+                    bpr[i] = take1 as u8;
+                }
+            }
+
+            // 2. Token states (`2 * k + 1`): branchless 3-way max with exact tie-breaking.
+            if kt_lo == 0 {
+                let p0 = prev_tok[0];
+                let p1 = prev_blank[0];
+                let take1 = p1 > p0;
+                curr_tok[0] =
+                    (if take1 { p1 } else { p0 }) + probs[$tok_class[0] as usize] as $score_ty;
+                bp_row[0] |= (take1 as u8) << 1;
+            }
+            let t_start = kt_lo.max(1);
+            if t_start <= kt_hi {
+                let len_t = kt_hi + 1 - t_start;
+                let pt0 = &prev_tok[t_start..t_start + len_t];
+                let pb0 = &prev_blank[t_start..t_start + len_t];
+                let pt1 = &prev_tok[t_start - 1..t_start - 1 + len_t];
+                let cs = &$can_skip[t_start..t_start + len_t];
+                let tc = &$tok_class[t_start..t_start + len_t];
+                let ct = &mut curr_tok[t_start..t_start + len_t];
+                let bpr = &mut bp_row[t_start - kt_lo..t_start - kt_lo + len_t];
+                for i in 0..len_t {
+                    let p0 = pt0[i];
+                    let p1 = pb0[i];
+                    let p2 = if cs[i] != 0 { pt1[i] } else { $score_min };
+                    let take1 = p1 > p0;
+                    let m1 = if take1 { p1 } else { p0 };
+                    let take2 = p2 > m1;
+                    let best = if take2 { p2 } else { m1 };
+                    let step = if take2 { 2u8 } else { take1 as u8 };
+                    ct[i] = best + probs[tc[i] as usize] as $score_ty;
+                    bpr[i] |= step << 1;
+                }
+            }
+
+            core::mem::swap(&mut prev_blank, &mut curr_blank);
+            core::mem::swap(&mut prev_tok, &mut curr_tok);
+        }
+
+        let (mut is_tok, mut k, end_score) = if prev_tok[k_len - 1] > prev_blank[k_len] {
+            (true, k_len - 1, prev_tok[k_len - 1])
+        } else {
+            (false, k_len, prev_blank[k_len])
+        };
+
+        if end_score <= $reachable_floor {
+            None
+        } else {
+            let mut first_frame = vec![usize::MAX; $n_words];
+            let mut last_frame = vec![usize::MAX; $n_words];
+            for t in (0..t_len).rev() {
+                if is_tok {
+                    let owner = $tok_owner[k];
+                    if owner != u32::MAX {
+                        let wi = owner as usize;
+                        first_frame[wi] = t;
+                        if last_frame[wi] == usize::MAX {
+                            last_frame[wi] = t;
+                        }
+                    }
+                }
+                if t > 0 {
+                    let (r_off, r_kbase, _) = rows[t];
+                    let code = bp[r_off + (k - r_kbase)];
+                    if !is_tok {
+                        if (code & 1) != 0 {
+                            is_tok = true;
+                            k -= 1;
+                        }
+                    } else {
+                        match code >> 1 {
+                            1 => {
+                                is_tok = false;
+                            }
+                            2 => {
+                                k -= 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Some((first_frame, last_frame))
+        }
+    }};
+}
+
 /// Runs exact integer Viterbi CTC forced word alignment over `log_probs` (`32` classes per
 /// acoustic frame of `frame_us` microseconds), backtracking the exact first and last
 /// non-blank emission frame of each word.
@@ -896,23 +1376,27 @@ pub fn ctc_align_words(
         };
     }
 
-    let env_quiet_thresh = env.map(|e| (e.noise_floor() as u32 * 2).max(180).min(u16::MAX as u32) as u16);
+    let env_quiet_thresh =
+        env.map(|e| (e.noise_floor() as u32 * 2).max(180).min(u16::MAX as u32) as u16);
 
-    // Build compact `(class_u8, owner_word_idx)` arrays for alignable words separated by `CTC_SEP`.
+    // Build compact `(class_u8, owner_word_idx)` arrays directly with zero per-word `Vec` allocs.
     let mut tok_class: Vec<u8> = Vec::with_capacity(words.len() * 6);
     let mut tok_owner: Vec<u32> = Vec::with_capacity(words.len() * 6);
     let mut any_alignable = false;
     for (wi, w) in words.iter().enumerate() {
-        if let Some(labels) = word_ctc_labels(&w.text) {
-            if any_alignable {
-                tok_class.push(CTC_SEP as u8);
-                tok_owner.push(u32::MAX);
-            }
+        let sep_pos = tok_class.len();
+        if any_alignable {
+            tok_class.push(CTC_SEP as u8);
+            tok_owner.push(u32::MAX);
+        }
+        let before = tok_class.len();
+        if push_word_ctc_labels_u8(&w.text, &mut tok_class) {
+            let added = tok_class.len() - before;
+            tok_owner.resize(tok_owner.len() + added, wi as u32);
             any_alignable = true;
-            for c in labels {
-                tok_class.push(c as u8);
-                tok_owner.push(wi as u32);
-            }
+        } else if any_alignable {
+            tok_class.truncate(sep_pos);
+            tok_owner.truncate(sep_pos);
         }
     }
 
@@ -933,13 +1417,13 @@ pub fn ctc_align_words(
     // identical adjacent non-blank tokens.
     let k_len = tok_class.len();
     let mut min_frames = 1usize;
-    let mut can_skip = vec![false; k_len];
+    let mut can_skip = vec![0u8; k_len];
     for k in 1..k_len {
         if tok_class[k] == tok_class[k - 1] {
             min_frames += 2;
         } else {
             min_frames += 1;
-            can_skip[k] = true;
+            can_skip[k] = 1;
         }
     }
     let t_len = log_probs.len();
@@ -950,184 +1434,67 @@ pub fn ctc_align_words(
         };
     }
 
-    // Expanded CTC state graph: `[BLANK, tok_0, BLANK, tok_1, ..., tok_{K-1}, BLANK]`.
-    // Even states `2*k` are always `CTC_BLANK`; odd states `2*k + 1` hold `tok_class[k]`.
-    let l_len = k_len * 2 + 1;
-
     // Exact suffix minimum steps `min_rem[s]` needed to reach valid end states `{l_len - 2, l_len - 1}`.
-    // Prunes all unreachable lower-left DP cells while preserving exact Viterbi optimality.
+    let l_len = k_len * 2 + 1;
     let mut min_rem = vec![0usize; l_len];
     if l_len >= 3 {
         for s in (0..l_len - 2).rev() {
             let mut best_next = min_rem[s + 1];
-            if (s & 1) == 1 && s + 2 < l_len && can_skip[(s + 2) >> 1] {
+            if (s & 1) == 1 && s + 2 < l_len && can_skip[(s + 2) >> 1] != 0 {
                 best_next = best_next.min(min_rem[s + 2]);
             }
             min_rem[s] = best_next + 1;
         }
     }
 
-    const NEG_INF: i64 = i64::MIN / 4;
-    const REACHABLE_FLOOR: i64 = NEG_INF / 2;
-    let mut prev_dp = vec![NEG_INF; l_len];
-    let mut curr_dp = vec![NEG_INF; l_len];
-    // Backpointer `bp[t * l_len + s]` stores `s - prev_s` in `{0, 1, 2}`.
-    let mut bp = vec![0u8; t_len * l_len];
-
-    prev_dp[0] = log_probs[0][CTC_BLANK] as i64;
-    if l_len > 1 {
-        prev_dp[1] = log_probs[0][tok_class[0] as usize] as i64;
-    }
-
-    let mut s_min = 0usize;
-    for t in 1..t_len {
-        let probs = &log_probs[t];
-        let rem = t_len - 1 - t;
-        while s_min < l_len && min_rem[s_min] > rem {
-            s_min += 1;
-        }
-        let s_max = (2 * t + 1).min(l_len - 1);
-        if s_min > s_max {
-            break;
-        }
-
-        // Keep guard cells immediately outside `[s_min..=s_max]` poisoned with `NEG_INF`
-        // so the next iteration never reads stale scores from two steps ago.
-        let guard_lo = s_min.saturating_sub(2);
-        for g in &mut curr_dp[guard_lo..s_min] {
-            *g = NEG_INF;
-        }
-        let guard_hi = (s_max + 3).min(l_len);
-        for g in &mut curr_dp[(s_max + 1)..guard_hi] {
-            *g = NEG_INF;
-        }
-
-        let bp_row = &mut bp[t * l_len..(t + 1) * l_len];
-        let emit_blank = probs[CTC_BLANK] as i64;
-
-        let mut s = s_min;
-        if s == 0 {
-            let p0 = prev_dp[0];
-            curr_dp[0] = if p0 > REACHABLE_FLOOR { p0 + emit_blank } else { NEG_INF };
-            bp_row[0] = 0;
-            s = 1;
-        }
-
-        // Align loop to even/odd pairs when starting on an odd state.
-        if s <= s_max && (s & 1) == 1 {
-            let k = s >> 1;
-            let p0 = prev_dp[s];
-            let p1 = prev_dp[s - 1];
-            let mut best = p0;
-            let mut step = 0u8;
-            if p1 > best {
-                best = p1;
-                step = 1;
-            }
-            if can_skip[k] {
-                let p2 = prev_dp[s - 2];
-                if p2 > best {
-                    best = p2;
-                    step = 2;
-                }
-            }
-            curr_dp[s] = if best > REACHABLE_FLOOR {
-                best + probs[tok_class[k] as usize] as i64
-            } else {
-                NEG_INF
-            };
-            bp_row[s] = step;
-            s += 1;
-        }
-
-        // Process `(even blank, odd token)` pairs together inside the diagonal band.
-        while s + 1 <= s_max {
-            // Even state `s` (always `CTC_BLANK`, transitions from `s` or `s - 1`).
-            let pe0 = prev_dp[s];
-            let pe1 = prev_dp[s - 1];
-            let (e_best, e_step) = if pe1 > pe0 { (pe1, 1u8) } else { (pe0, 0u8) };
-            curr_dp[s] = if e_best > REACHABLE_FLOOR {
-                e_best + emit_blank
-            } else {
-                NEG_INF
-            };
-            bp_row[s] = e_step;
-
-            // Odd state `s + 1` (`tok_class[k]`, transitions from `s + 1`, `s`, or `s - 1`).
-            let so = s + 1;
-            let k = so >> 1;
-            let po0 = prev_dp[so];
-            let mut o_best = po0;
-            let mut o_step = 0u8;
-            if pe0 > o_best {
-                o_best = pe0;
-                o_step = 1;
-            }
-            if can_skip[k] && pe1 > o_best {
-                o_best = pe1;
-                o_step = 2;
-            }
-            curr_dp[so] = if o_best > REACHABLE_FLOOR {
-                o_best + probs[tok_class[k] as usize] as i64
-            } else {
-                NEG_INF
-            };
-            bp_row[so] = o_step;
-
-            s += 2;
-        }
-
-        // Trailing even state if `s_max` is even.
-        if s == s_max {
-            let pe0 = prev_dp[s];
-            let pe1 = prev_dp[s - 1];
-            let (e_best, e_step) = if pe1 > pe0 { (pe1, 1u8) } else { (pe0, 0u8) };
-            curr_dp[s] = if e_best > REACHABLE_FLOOR {
-                e_best + emit_blank
-            } else {
-                NEG_INF
-            };
-            bp_row[s] = e_step;
-        }
-
-        core::mem::swap(&mut prev_dp, &mut curr_dp);
-    }
-
-    let end_state = if l_len >= 2 && prev_dp[l_len - 2] > prev_dp[l_len - 1] {
-        l_len - 2
+    // Use 32-bit scores when `t_len <= 8_191` (2x SIMD width & half DP bandwidth, mathematically
+    // guaranteed overflow-free since `8191 * 32768 = 268M < 2^29`), falling back to `i64` above.
+    let decoded = if t_len <= 8_191 {
+        run_ctc_viterbi_soa!(
+            i32,
+            -1_073_741_824i32,
+            -536_870_912i32,
+            i32::MIN,
+            log_probs,
+            tok_class,
+            tok_owner,
+            can_skip,
+            min_rem,
+            words.len()
+        )
     } else {
-        l_len - 1
+        run_ctc_viterbi_soa!(
+            i64,
+            i64::MIN / 4,
+            i64::MIN / 8,
+            i64::MIN,
+            log_probs,
+            tok_class,
+            tok_owner,
+            can_skip,
+            min_rem,
+            words.len()
+        )
     };
-    if prev_dp[end_state] <= REACHABLE_FLOOR {
+
+    let Some((first_frame, last_frame)) = decoded else {
         return Transcript {
             media,
             words: words.to_vec(),
         };
-    }
-
-    let mut first_frame: Vec<Option<usize>> = vec![None; words.len()];
-    let mut last_frame: Vec<Option<usize>> = vec![None; words.len()];
-
-    let mut s = end_state;
-    for t in (0..t_len).rev() {
-        if (s & 1) == 1 {
-            let owner = tok_owner[s >> 1];
-            if owner != u32::MAX {
-                let wi = owner as usize;
-                first_frame[wi] = Some(first_frame[wi].map_or(t, |f| f.min(t)));
-                last_frame[wi] = Some(last_frame[wi].map_or(t, |l| l.max(t)));
-            }
-        }
-        if t > 0 {
-            s -= bp[t * l_len + s] as usize;
-        }
-    }
+    };
 
     let mut aligned_words: Vec<Word> = Vec::with_capacity(words.len());
+    let mut any_unaligned = false;
     for (wi, w) in words.iter().enumerate() {
-        let mut range = match (first_frame[wi], last_frame[wi]) {
-            (Some(f0), Some(f1)) => Range::new(f0 as Micros * frame_us, (f1 + 1) as Micros * frame_us),
-            _ => w.source,
+        let mut range = if first_frame[wi] != usize::MAX {
+            Range::new(
+                first_frame[wi] as Micros * frame_us,
+                (last_frame[wi] + 1) as Micros * frame_us,
+            )
+        } else {
+            any_unaligned = true;
+            w.source
         };
         if let (Some(e), Some(qt)) = (env, env_quiet_thresh) {
             range = trim_trailing_silence_with_thresh(range, frame_us, e, qt);
@@ -1139,34 +1506,36 @@ pub fn ctc_align_words(
     }
 
     // Keep unaligned tags (e.g. `[music]`) monotonic and non-overlapping with neighbors in O(W).
-    let mut next_aligned_start: Option<Micros> = None;
-    let mut hi_bound: Vec<Option<Micros>> = vec![None; aligned_words.len()];
-    for wi in (0..aligned_words.len()).rev() {
-        hi_bound[wi] = next_aligned_start;
-        if first_frame[wi].is_some() {
-            next_aligned_start = Some(aligned_words[wi].source.start);
+    if any_unaligned {
+        let mut next_aligned_start: Option<Micros> = None;
+        let mut hi_bound: Vec<Option<Micros>> = vec![None; aligned_words.len()];
+        for wi in (0..aligned_words.len()).rev() {
+            hi_bound[wi] = next_aligned_start;
+            if first_frame[wi] != usize::MAX {
+                next_aligned_start = Some(aligned_words[wi].source.start);
+            }
         }
-    }
-    for wi in 0..aligned_words.len() {
-        if first_frame[wi].is_none() {
-            let lo = if wi > 0 {
-                aligned_words[wi - 1].source.end
-            } else {
-                0
-            };
-            let mut r = aligned_words[wi].source;
-            if r.start < lo {
-                r.start = lo;
-            }
-            if let Some(max_end) = hi_bound[wi] {
-                if r.end > max_end {
-                    r.end = max_end;
+        for wi in 0..aligned_words.len() {
+            if first_frame[wi] == usize::MAX {
+                let lo = if wi > 0 {
+                    aligned_words[wi - 1].source.end
+                } else {
+                    0
+                };
+                let mut r = aligned_words[wi].source;
+                if r.start < lo {
+                    r.start = lo;
                 }
+                if let Some(max_end) = hi_bound[wi] {
+                    if r.end > max_end {
+                        r.end = max_end;
+                    }
+                }
+                if r.end < r.start {
+                    r.end = r.start;
+                }
+                aligned_words[wi].source = r;
             }
-            if r.end < r.start {
-                r.end = r.start;
-            }
-            aligned_words[wi].source = r;
         }
     }
 
@@ -1180,36 +1549,39 @@ pub fn ctc_align_words(
 // 4. Transcript Holes & Acoustic Hesitation (`uhm`) Detection
 // ============================================================================
 
-/// Collects wordless source spans (`0..first`, inter-word gaps, and `last..media_duration`).
-fn wordless_gaps(transcript: &Transcript, media_duration: Micros) -> Vec<Range> {
+/// Zero-allocation visitor over wordless source spans (`0..first`, inter-word gaps, and
+/// `last..media_duration`).
+#[inline]
+fn for_each_wordless_gap(
+    transcript: &Transcript,
+    media_duration: Micros,
+    mut visit: impl FnMut(Range),
+) {
     if media_duration <= 0 {
-        return Vec::new();
+        return;
     }
     if transcript.words.is_empty() {
-        return vec![Range::new(0, media_duration)];
+        visit(Range::new(0, media_duration));
+        return;
     }
 
-    let mut gaps = Vec::with_capacity(transcript.words.len() + 1);
     let first_start = transcript.words[0].source.start.clamp(0, media_duration);
     if first_start > 0 {
-        gaps.push(Range::new(0, first_start));
+        visit(Range::new(0, first_start));
     }
     for pair in transcript.words.windows(2) {
         let a = pair[0].source.end.clamp(0, media_duration);
         let b = pair[1].source.start.clamp(0, media_duration);
         if b > a {
-            gaps.push(Range::new(a, b));
+            visit(Range::new(a, b));
         }
     }
-    let last_end = transcript
-        .words
-        .last()
-        .map(|w| w.source.end.clamp(0, media_duration))
-        .unwrap_or(0);
-    if media_duration > last_end {
-        gaps.push(Range::new(last_end, media_duration));
+    if let Some(last) = transcript.words.last() {
+        let last_end = last.source.end.clamp(0, media_duration);
+        if media_duration > last_end {
+            visit(Range::new(last_end, media_duration));
+        }
     }
-    gaps
 }
 
 /// Scans transcript gaps `>= min_gap_us` (including `0..first` and `last..media_duration`)
@@ -1231,12 +1603,12 @@ pub fn find_unexplained_speech_holes(
     let max_bridge_buckets = (30_000 / env.bucket_us).max(0) as usize;
 
     let mut holes = Vec::new();
-    for gap in wordless_gaps(transcript, media_duration) {
+    for_each_wordless_gap(transcript, media_duration, |gap| {
         if gap.len() < min_gap {
-            continue;
+            return;
         }
         let Some((b0, b1)) = env.bucket_bounds(gap) else {
-            continue;
+            return;
         };
 
         let mut i = b0;
@@ -1266,9 +1638,36 @@ pub fn find_unexplained_speech_holes(
                 i += 1;
             }
         }
-    }
+    });
 
     holes
+}
+
+/// Auto-vectorizable sign-change counter (`(a ^ b) < 0`) over adjacent PCM samples.
+#[inline]
+fn count_zero_crossings(seg: &[i16]) -> u64 {
+    if seg.len() < 2 {
+        return 0;
+    }
+    let lhs = &seg[..seg.len() - 1];
+    let rhs = &seg[1..];
+    let mut total: u64 = 0;
+    // Chunk into 256-sample blocks so the inner `u16` accumulator never overflows and
+    // auto-vectorizes cleanly to 8-wide SIMD (`eor` + `ushr #15` + `add`).
+    let mut l_chunks = lhs.chunks_exact(256);
+    let mut r_chunks = rhs.chunks_exact(256);
+    for (lc, rc) in l_chunks.by_ref().zip(r_chunks.by_ref()) {
+        let mut c: u16 = 0;
+        for i in 0..256 {
+            c += ((lc[i] ^ rc[i]) as u16) >> 15;
+        }
+        total += c as u64;
+    }
+    let mut rem_c: u64 = 0;
+    for (&a, &b) in l_chunks.remainder().iter().zip(r_chunks.remainder()) {
+        rem_c += (((a ^ b) as u16) >> 15) as u64;
+    }
+    total + rem_c
 }
 
 /// Scans wordless gaps in `transcript` for sustained voiced hesitation fillers (`"uh"`,
@@ -1290,7 +1689,7 @@ pub fn detect_acoustic_hesitations(
         return Vec::new();
     }
 
-    let env = LevelEnvelope::from_mono_i16(pcm, sample_rate, HESITATION_BUCKET_US);
+    let env = LevelEnvelope::from_mono_i16_rms_only(pcm, sample_rate, HESITATION_BUCKET_US);
     if env.rms.is_empty() {
         return Vec::new();
     }
@@ -1301,12 +1700,12 @@ pub fn detect_acoustic_hesitations(
 
     let mut cuts = Vec::new();
 
-    for gap in wordless_gaps(transcript, media_duration) {
+    for_each_wordless_gap(transcript, media_duration, |gap| {
         if gap.len() < MIN_HESITATION_US {
-            continue;
+            return;
         }
         let Some((b0, b1)) = env.bucket_bounds(gap) else {
-            continue;
+            return;
         };
 
         let mut i = b0;
@@ -1332,45 +1731,37 @@ pub fn detect_acoustic_hesitations(
                 let dur_us = end_us - start_us;
 
                 if (MIN_HESITATION_US..=MAX_HESITATION_US).contains(&dur_us) {
-                    let s0 = ((start_us as u128 * sample_rate as u128) / SECOND as u128) as usize;
-                    let s1 = (((end_us as u128 * sample_rate as u128) / SECOND as u128) as usize)
-                        .min(pcm.len());
-
-                    if s1 > s0 + 1 {
-                        // Branchless sign-bit XOR zero-crossing rate check:
-                        // `(a >= 0 && b < 0) || (a < 0 && b >= 0)` <=> `((a ^ b) < 0)`.
-                        let seg = &pcm[s0..s1];
-                        let mut crossings: u64 = 0;
-                        let mut prev = seg[0];
-                        for &cur in &seg[1..] {
-                            crossings += (((prev ^ cur) as u16) >> 15) as u64;
-                            prev = cur;
-                        }
-                        let zcr = crossings * sample_rate as u64 / (s1 - s0) as u64;
-
-                        if crossings > 0 && zcr < max_zcr {
-                            // Low amplitude variance check on core buckets (excluding 1
-                            // attack/release edge bucket on each side when long enough).
-                            let slice = &env.rms[run_b0..run_b1];
-                            let core = if slice.len() >= 4 {
-                                &slice[1..slice.len() - 1]
-                            } else {
-                                slice
-                            };
-                            let mean = core.iter().map(|&v| v as u64).sum::<u64>()
-                                / core.len().max(1) as u64;
-                            if mean > 0 {
-                                let var = core
-                                    .iter()
-                                    .map(|&v| {
-                                        let d = v as i64 - mean as i64;
-                                        (d * d) as u64
-                                    })
-                                    .sum::<u64>()
-                                    / core.len() as u64;
-                                let std_dev = var.isqrt();
-                                let cv_permille = std_dev * 1_000 / mean;
-                                if cv_permille <= 450 {
+                    // Check cheap `10..120`-bucket amplitude variance FIRST before scanning
+                    // thousands of raw PCM samples for zero-crossing rate.
+                    let slice = &env.rms[run_b0..run_b1];
+                    let core = if slice.len() >= 4 {
+                        &slice[1..slice.len() - 1]
+                    } else {
+                        slice
+                    };
+                    let mean = core.iter().map(|&v| v as u64).sum::<u64>()
+                        / core.len().max(1) as u64;
+                    if mean > 0 {
+                        let var = core
+                            .iter()
+                            .map(|&v| {
+                                let d = v as i64 - mean as i64;
+                                (d * d) as u64
+                            })
+                            .sum::<u64>()
+                            / core.len() as u64;
+                        let std_dev = var.isqrt();
+                        let cv_permille = std_dev * 1_000 / mean;
+                        if cv_permille <= 450 {
+                            let s0 =
+                                ((start_us as u128 * sample_rate as u128) / SECOND as u128) as usize;
+                            let s1 = (((end_us as u128 * sample_rate as u128) / SECOND as u128)
+                                as usize)
+                                .min(pcm.len());
+                            if s1 > s0 + 1 {
+                                let crossings = count_zero_crossings(&pcm[s0..s1]);
+                                let zcr = crossings * sample_rate as u64 / (s1 - s0) as u64;
+                                if crossings > 0 && zcr < max_zcr {
                                     cuts.push(SourceCut {
                                         media: transcript.media,
                                         range: Range::new(start_us, end_us),
@@ -1386,7 +1777,7 @@ pub fn detect_acoustic_hesitations(
                 i += 1;
             }
         }
-    }
+    });
 
     cuts
 }
@@ -1402,7 +1793,7 @@ fn resample_rms(env: &LevelEnvelope, step_us: Micros) -> Vec<u16> {
         return env.rms.clone();
     }
     let total_us = env.duration_us();
-    let count = ((total_us + step_us - 1) / step_us) as usize;
+    let count = ((total_us / step_us).saturating_add(i64::from(total_us % step_us != 0))) as usize;
     let mut prefix = Vec::with_capacity(env.rms.len() + 1);
     prefix.push(0u64);
     let mut acc = 0u64;
@@ -1432,18 +1823,20 @@ fn is_better_lag(score: i128, lag: isize, best_score: i128, best_lag: isize) -> 
                 || (lag.abs() == best_lag.abs() && lag < best_lag)))
 }
 
-/// Exact integer dot product of two centered slices (`|v| <= 262_140`), chunked into
-/// overflow-free `i64` accumulators (`65_536 * 262_140^2 < 4.51e15 << i64::MAX`) before
-/// folding into `i128` for auto-vectorization with zero precision loss.
+/// Exact integer dot product of two centered `u16` RMS slices (`((v << 2) - mean)` in
+/// `[-262_140, +262_140]`), chunked into overflow-free `i64` accumulators before folding
+/// into `i128` without allocating intermediate `Vec<i32>` buffers.
 #[inline]
-fn exact_dot_i128(r: &[i32], t: &[i32]) -> i128 {
+fn exact_dot_rms_i128(r: &[u16], r_mean: i32, t: &[u16], t_mean: i32) -> i128 {
     debug_assert_eq!(r.len(), t.len());
     const CHUNK: usize = 65_536;
     let mut dot: i128 = 0;
     for (rc, tc) in r.chunks(CHUNK).zip(t.chunks(CHUNK)) {
         let mut acc: i64 = 0;
         for (&rv, &tv) in rc.iter().zip(tc.iter()) {
-            acc += rv as i64 * tv as i64;
+            let r_c = ((rv as i32) << 2) - r_mean;
+            let t_c = ((tv as i32) << 2) - t_mean;
+            acc += r_c as i64 * t_c as i64;
         }
         dot += acc as i128;
     }
@@ -1451,33 +1844,37 @@ fn exact_dot_i128(r: &[i32], t: &[i32]) -> i128 {
 }
 
 /// Exact normalized fixed-point correlation score (`[-1e9, +1e9]` ppb) at `lag`, using
-/// `O(1)` prefix squared-energy norms and chunked exact `i128` dot product.
+/// `O(1)` `u64` prefix squared-energy norms and zero-allocation exact `i128` dot product.
 #[inline]
-fn exact_score_for_lag(
-    ref_centered: &[i32],
-    tgt_centered: &[i32],
-    prefix_r: &[u128],
-    prefix_t: &[u128],
+fn exact_score_for_lag_u64(
+    ref_rms: &[u16],
+    ref_mean: i32,
+    tgt_rms: &[u16],
+    tgt_mean: i32,
+    prefix_r: &[u64],
+    prefix_t: &[u64],
     lag: isize,
 ) -> Option<i128> {
     let i_start = lag.max(0) as usize;
     let j_start = (-lag).max(0) as usize;
-    let overlap = (ref_centered.len() - i_start).min(tgt_centered.len() - j_start);
-    let norm_r = prefix_r[i_start + overlap] - prefix_r[i_start];
-    let norm_t = prefix_t[j_start + overlap] - prefix_t[j_start];
+    let overlap = (ref_rms.len() - i_start).min(tgt_rms.len() - j_start);
+    let norm_r = (prefix_r[i_start + overlap] - prefix_r[i_start]) as u128;
+    let norm_t = (prefix_t[j_start + overlap] - prefix_t[j_start]) as u128;
     let denom = (norm_r * norm_t).isqrt();
     if denom == 0 {
         return None;
     }
-    let dot = exact_dot_i128(
-        &ref_centered[i_start..i_start + overlap],
-        &tgt_centered[j_start..j_start + overlap],
+    let dot = exact_dot_rms_i128(
+        &ref_rms[i_start..i_start + overlap],
+        ref_mean,
+        &tgt_rms[j_start..j_start + overlap],
+        tgt_mean,
     );
     Some((dot * 1_000_000_000i128) / denom as i128)
 }
 
 /// Pure `#![no_std]` IEEE-754 inverse square root (`1 / sqrt(x)`) with zero divisions:
-/// bit-halved initial approximation followed by 5 Newton-Raphson FMA iterations
+/// bit-halved initial approximation followed by 4 Newton-Raphson iterations
 /// (quadratically converges past full 53-bit `f64` precision).
 #[inline]
 fn inv_sqrt_f64(x: f64) -> f64 {
@@ -1486,7 +1883,7 @@ fn inv_sqrt_f64(x: f64) -> f64 {
     }
     let half_x = 0.5 * x;
     let mut y = f64::from_bits(0x5fe6_eb50_c7b5_37a9u64 - (x.to_bits() >> 1));
-    for _ in 0..5 {
+    for _ in 0..4 {
         y *= 1.5 - half_x * y * y;
     }
     y
@@ -1503,16 +1900,23 @@ fn round_f64_to_i128(v: f64) -> i128 {
 }
 
 /// Builds quarter-wave cosine table `cos_q[k] = cos(2*pi*k / n)` for `k = 0..=n/4` using
-/// pure `#![no_std]` recursive unit-vector half-angle bisection (no libm / `std` trig).
+/// pure `#![no_std]` coarse half-angle bisection (anchors every 32 entries) followed by
+/// unit-step complex rotation within each 32-entry span (~15x fewer `inv_sqrt_f64` calls
+/// with `< 4e-15` max error).
 fn build_quarter_cos(n: usize) -> Vec<f64> {
     debug_assert!(n >= 4 && n.is_power_of_two());
     let q = n / 4;
     let mut cos_q = vec![0.0f64; q + 1];
     cos_q[0] = 1.0;
     cos_q[q] = 0.0;
-    if q >= 2 {
-        cos_q[q / 2] = core::f64::consts::FRAC_1_SQRT_2;
-        let half_q = q / 2;
+    if q < 2 {
+        return cos_q;
+    }
+
+    cos_q[q / 2] = core::f64::consts::FRAC_1_SQRT_2;
+    let half_q = q / 2;
+
+    if q <= 64 {
         let mut step = half_q;
         while step >= 2 {
             let half = step / 2;
@@ -1529,7 +1933,57 @@ fn build_quarter_cos(n: usize) -> Vec<f64> {
             }
             step = half;
         }
+        return cos_q;
     }
+
+    // 1. Bisect only down to coarse anchor stride `SEG = 32` (`<= q / 64` `inv_sqrt_f64` calls).
+    const SEG: usize = 32;
+    let mut step = half_q;
+    while step > SEG {
+        let half = step / 2;
+        let mut i0 = 0;
+        while i0 < half_q {
+            let i1 = i0 + step;
+            let mid = i0 + half;
+            let cx = cos_q[i0] + cos_q[i1];
+            let sx = cos_q[q - i0] + cos_q[q - i1];
+            let inv_len = inv_sqrt_f64(cx * cx + sx * sx);
+            cos_q[mid] = cx * inv_len;
+            cos_q[q - mid] = sx * inv_len;
+            i0 += step;
+        }
+        step = half;
+    }
+
+    // 2. Compute exact unit step `(dc, ds) = (cos(2*pi/n), sin(2*pi/n))` in `log2(q)` halvings.
+    let mut dc = 0.0f64;
+    let mut ds = 1.0f64;
+    let mut m = q;
+    while m > 1 {
+        let cx = 1.0 + dc;
+        let sx = ds;
+        let inv_len = inv_sqrt_f64(cx * cx + sx * sx);
+        dc = cx * inv_len;
+        ds = sx * inv_len;
+        m >>= 1;
+    }
+
+    // 3. Fill each 32-entry span from its exact anchor via complex rotation (zero `inv_sqrt`).
+    let mut i0 = 0usize;
+    while i0 < half_q {
+        let mut c = cos_q[i0];
+        let mut s = cos_q[q - i0];
+        for j in 1..SEG {
+            let nc = c * dc - s * ds;
+            let ns = s * dc + c * ds;
+            c = nc;
+            s = ns;
+            cos_q[i0 + j] = c;
+            cos_q[q - (i0 + j)] = s;
+        }
+        i0 += SEG;
+    }
+
     cos_q
 }
 
@@ -1537,7 +1991,7 @@ fn build_quarter_cos(n: usize) -> Vec<f64> {
 /// (`e^{-i 2*pi*k*n / N}`) over split `re`/`im` buffers of power-of-two length `n >= 4`.
 ///
 /// Twiddle factors are hoisted constant across every inner `j in 0..s` unit-stride SIMD loop,
-/// eliminating bit-reversal permutations, branch mispredicts, and auxiliary twiddle tables.
+/// with compile-time specialization for `s == 4` and multiplier-free final stages.
 /// Returns `true` if the natural-order spectrum resides in `buf_*`, or `false` in `tmp_*`.
 fn fft_forward_stockham(
     buf_re: &mut [f64],
@@ -1658,6 +2112,62 @@ fn fft_forward_stockham(
                 y3r[j] = a1r - a3i;
                 y3i[j] = a1i + a3r;
             }
+        } else if s == 4 {
+            // Compile-time specialized `s = 4` stage (zero `.unwrap()`, zero runtime loop setup).
+            let tw_step = table_n / (m * 4);
+            let mut k1 = 0usize;
+            for (k, (out_r, out_i)) in dst_re
+                .chunks_exact_mut(16)
+                .zip(dst_im.chunks_exact_mut(16))
+                .enumerate()
+            {
+                let off = k * 4;
+                let x0r = &q0r[off..off + 4];
+                let x1r = &q1r[off..off + 4];
+                let x2r = &q2r[off..off + 4];
+                let x3r = &q3r[off..off + 4];
+                let x0i = &q0i[off..off + 4];
+                let x1i = &q1i[off..off + 4];
+                let x2i = &q2i[off..off + 4];
+                let x3i = &q3i[off..off + 4];
+
+                let w1r = cos_q[k1];
+                let w1i = -cos_q[q_tbl - k1];
+                k1 += tw_step;
+                let w2r = w1r * w1r - w1i * w1i;
+                let w2i = 2.0 * w1r * w1i;
+                let w3r = w1r * w2r - w1i * w2i;
+                let w3i = w1r * w2i + w1i * w2r;
+
+                for j in 0..4 {
+                    let a0r = x0r[j] + x2r[j];
+                    let a0i = x0i[j] + x2i[j];
+                    let a1r = x0r[j] - x2r[j];
+                    let a1i = x0i[j] - x2i[j];
+                    let a2r = x1r[j] + x3r[j];
+                    let a2i = x1i[j] + x3i[j];
+                    let a3r = x1r[j] - x3r[j];
+                    let a3i = x1i[j] - x3i[j];
+
+                    out_r[j] = a0r + a2r;
+                    out_i[j] = a0i + a2i;
+
+                    let t1r = a1r + a3i;
+                    let t1i = a1i - a3r;
+                    out_r[4 + j] = w1r * t1r - w1i * t1i;
+                    out_i[4 + j] = w1r * t1i + w1i * t1r;
+
+                    let t2r = a0r - a2r;
+                    let t2i = a0i - a2i;
+                    out_r[8 + j] = w2r * t2r - w2i * t2i;
+                    out_i[8 + j] = w2r * t2i + w2i * t2r;
+
+                    let t3r = a1r - a3i;
+                    let t3i = a1i + a3r;
+                    out_r[12 + j] = w3r * t3r - w3i * t3i;
+                    out_i[12 + j] = w3r * t3i + w3i * t3r;
+                }
+            }
         } else {
             let tw_step = table_n / (m * 4);
             let mut k1 = 0usize;
@@ -1746,38 +2256,59 @@ fn fft_forward_stockham(
     in_buf
 }
 
-/// Selects a cache-friendly power-of-two FFT block size `B > span` for overlap-accumulate
-/// cross-correlation (`16384..=65536` sweet spot while keeping block advance `B - span > B/2`
-/// and never exceeding the single-block power-of-two size `(t_eff + span).next_power_of_two()`).
+/// Cost-model power-of-two FFT block size selector minimizing total forward + inverse
+/// butterfly + load/unpack work across all blocks.
 #[inline]
 fn choose_fft_block_size(t_eff: usize, span: usize) -> usize {
-    let min_efficient_b = (span.saturating_mul(2).saturating_add(1))
-        .max(8)
-        .next_power_of_two();
-    let preferred_b = span
-        .saturating_mul(4)
-        .clamp(16_384, 65_536)
-        .next_power_of_two();
+    let min_b = span.saturating_add(1).max(8).next_power_of_two();
     let single_b = t_eff.saturating_add(span).max(8).next_power_of_two();
-    preferred_b.max(min_efficient_b).min(single_b)
+    let max_b = single_b.min(65_536).max(min_b);
+
+    let mut best_b = max_b;
+    let mut best_cost = u128::MAX;
+    let mut b = min_b;
+    while b <= max_b {
+        let step = b - span;
+        if step * 4 >= b || b == max_b {
+            let num_blocks = t_eff.div_ceil(step) as u128;
+            let log_b = b.trailing_zeros() as u128;
+            // Include `+ 2` per block to account for O(B) load + spectral unpack traffic.
+            let fft_work =
+                num_blocks * (b as u128) * (log_b + 2) + ((b / 2) as u128) * (log_b - 1);
+            let cache_num = if b > 32_768 { 103 } else { 100 };
+            let cost = fft_work * cache_num / 100;
+            if cost < best_cost {
+                best_cost = cost;
+                best_b = b;
+            }
+        }
+        if b == max_b {
+            break;
+        }
+        b <<= 1;
+    }
+    best_b
 }
 
 /// Direct exact `i128` cross-correlation search over `lag_lo..=lag_hi` (used for tiny
 /// inputs where FFT setup overhead outweighs direct evaluation).
-fn sync_offset_direct(
-    ref_centered: &[i32],
-    tgt_centered: &[i32],
-    prefix_r: &[u128],
-    prefix_t: &[u128],
+#[allow(clippy::too_many_arguments)]
+fn sync_offset_direct_u64(
+    ref_rms: &[u16],
+    ref_mean: i32,
+    tgt_rms: &[u16],
+    tgt_mean: i32,
+    prefix_r: &[u64],
+    prefix_t: &[u64],
     lag_lo: isize,
     lag_hi: isize,
 ) -> isize {
     let mut best_lag: isize = 0;
     let mut best_score: i128 = i128::MIN;
     for lag in lag_lo..=lag_hi {
-        if let Some(score) =
-            exact_score_for_lag(ref_centered, tgt_centered, prefix_r, prefix_t, lag)
-        {
+        if let Some(score) = exact_score_for_lag_u64(
+            ref_rms, ref_mean, tgt_rms, tgt_mean, prefix_r, prefix_t, lag,
+        ) {
             if is_better_lag(score, lag, best_score, best_lag) {
                 best_score = score;
                 best_lag = lag;
@@ -1787,22 +2318,28 @@ fn sync_offset_direct(
     best_lag
 }
 
-/// Block overlap-accumulate 2-for-1 real-input FFT cross-correlation with interval-certified
-/// Pass 1 scoring and exact `i128` branch-and-bound Pass 2 verification on any contenders.
+/// Block overlap-accumulate 2-for-1 real-input FFT cross-correlation with:
+/// - single cache-line-staggered scratch allocation (eliminating L1 power-of-two aliasing
+///   and multi-`mmap` page faults),
+/// - zero-allocation on-the-fly `u16 -> centered f64` loading,
+/// - native `u64` prefix energy norms (eliminating `__floatuntidf` software calls),
+/// - division-free Pass 1a scouting + interval-certified Pass 1b + exact `i128` Pass 2.
 #[allow(clippy::too_many_arguments)]
-fn sync_offset_fft_blocked(
-    ref_centered: &[i32],
-    tgt_centered: &[i32],
-    prefix_r: &[u128],
-    prefix_t: &[u128],
-    acc_r: u128,
-    acc_t: u128,
+fn sync_offset_fft_blocked_u64(
+    ref_rms: &[u16],
+    ref_mean: i32,
+    tgt_rms: &[u16],
+    tgt_mean: i32,
+    prefix_r: &[u64],
+    prefix_t: &[u64],
+    acc_r: u64,
+    acc_t: u64,
     lag_lo: isize,
     lag_hi: isize,
     block_b: usize,
 ) -> isize {
-    let r_eff = ref_centered.len();
-    let t_eff = tgt_centered.len();
+    let r_eff = ref_rms.len();
+    let t_eff = tgt_rms.len();
     let span = (lag_hi - lag_lo) as usize;
     debug_assert!(block_b >= 8 && block_b.is_power_of_two() && block_b > span);
 
@@ -1817,20 +2354,30 @@ fn sync_offset_fft_blocked(
     let inv_scale = f64::from_bits(((1023 - shift) as u64) << 52);
 
     let cos_q = build_quarter_cos(block_b);
-    let mut buf_re = vec![0.0f64; block_b];
-    let mut buf_im = vec![0.0f64; block_b];
-    let mut tmp_re = vec![0.0f64; block_b];
-    let mut tmp_im = vec![0.0f64; block_b];
-    let mut acc_re = vec![0.0f64; half_b + 1];
-    let mut acc_im = vec![0.0f64; half_b + 1];
+
+    // Single padded scratch buffer with 128-byte (16 x f64) cache-line stagger between the
+    // 4 FFT buffers (`buf_re`, `buf_im`, `tmp_re`, `tmp_im`) plus `acc_re`, `acc_im`.
+    const PAD: usize = 16;
+    let stride = block_b + PAD;
+    let acc_stride = half_b + 1 + PAD;
+    let mut scratch = vec![0.0f64; stride * 4 + acc_stride * 2];
+    let (s0, rest) = scratch.split_at_mut(stride);
+    let (s1, rest) = rest.split_at_mut(stride);
+    let (s2, rest) = rest.split_at_mut(stride);
+    let (s3, rest) = rest.split_at_mut(stride);
+    let (sa0, sa1) = rest.split_at_mut(acc_stride);
+    let buf_re = &mut s0[..block_b];
+    let buf_im = &mut s1[..block_b];
+    let tmp_re = &mut s2[..block_b];
+    let tmp_im = &mut s3[..block_b];
+    let acc_re = &mut sa0[..half_b + 1];
+    let acc_im = &mut sa1[..half_b + 1];
 
     let mut num_blocks: usize = 0;
     let mut p: usize = 0;
     while p < t_eff {
-        // Load `a[n] = r[p + lag_lo + n]` for `0 <= n < block_b` (0 outside `0..r_eff`).
         let r_origin = p as isize + lag_lo;
         if r_origin >= r_eff as isize {
-            // Every remaining block has `r_origin >= r_eff` -> `a` is identically zero.
             break;
         }
         num_blocks += 1;
@@ -1839,9 +2386,9 @@ fn sync_offset_fft_blocked(
             let copy_len = (r_eff - r_start).min(block_b);
             for (dst, &src) in buf_re[..copy_len]
                 .iter_mut()
-                .zip(&ref_centered[r_start..r_start + copy_len])
+                .zip(&ref_rms[r_start..r_start + copy_len])
             {
-                *dst = src as f64;
+                *dst = (((src as i32) << 2) - ref_mean) as f64;
             }
             buf_re[copy_len..].fill(0.0);
         } else {
@@ -1851,9 +2398,9 @@ fn sync_offset_fft_blocked(
                 let copy_len = r_eff.min(block_b - n_zero);
                 for (dst, &src) in buf_re[n_zero..n_zero + copy_len]
                     .iter_mut()
-                    .zip(&ref_centered[..copy_len])
+                    .zip(&ref_rms[..copy_len])
                 {
-                    *dst = src as f64;
+                    *dst = (((src as i32) << 2) - ref_mean) as f64;
                 }
                 buf_re[n_zero + copy_len..].fill(0.0);
             } else {
@@ -1861,29 +2408,20 @@ fn sync_offset_fft_blocked(
             }
         }
 
-        // Load `b[m] = t[p + m] * scale_b` for `0 <= m < min(step, t_eff - p)`, zero-padded.
         let t_copy = (t_eff - p).min(step);
         for (dst, &src) in buf_im[..t_copy]
             .iter_mut()
-            .zip(&tgt_centered[p..p + t_copy])
+            .zip(&tgt_rms[p..p + t_copy])
         {
-            *dst = src as f64 * scale_b;
+            *dst = ((((src as i32) << 2) - tgt_mean) as f64) * scale_b;
         }
         buf_im[t_copy..].fill(0.0);
 
-        // Single 2-for-1 real-input forward FFT of `a + i*b`.
-        let res_in_buf = fft_forward_stockham(
-            &mut buf_re,
-            &mut buf_im,
-            &mut tmp_re,
-            &mut tmp_im,
-            &cos_q,
-            block_b,
-        );
+        let res_in_buf = fft_forward_stockham(buf_re, buf_im, tmp_re, tmp_im, &cos_q, block_b);
         let (z_re, z_im): (&[f64], &[f64]) = if res_in_buf {
-            (&buf_re, &buf_im)
+            (buf_re, buf_im)
         } else {
-            (&tmp_re, &tmp_im)
+            (tmp_re, tmp_im)
         };
 
         // Unpack `4 * A[k] * conj(B[k])` for `k = 0..=half_b` and accumulate across blocks.
@@ -1948,12 +2486,10 @@ fn sync_offset_fft_blocked(
         (&tmp_re[..half_b], &tmp_im[..half_b])
     };
 
-    // Undo `scale_b` (`inv_scale`), unpacked `4x`, and `2 * (B/2) = B` inverse DFT scaling.
     let out_scale = inv_scale / (4.0 * block_b as f64);
 
-    // Conservative rigorous dot-product error bound covering IEEE-754 FFT rounding across all
-    // blocks (`~500x` above worst-case f64 error) + integer rounding margin.
-    let energy_geom = (acc_r.isqrt() + 1).saturating_mul(acc_t.isqrt() + 1);
+    let energy_geom =
+        ((acc_r as u128).isqrt() + 1).saturating_mul((acc_t as u128).isqrt() + 1);
     let block_mult = (1 + num_blocks / 64) as u128;
     let dot_err_bound: u128 = (energy_geom / 100_000_000_000u128)
         .saturating_mul(block_mult)
@@ -1969,7 +2505,7 @@ fn sync_offset_fft_blocked(
         }
     };
 
-    let norms_at = |lag: isize| -> (u128, u128) {
+    let norms_at = |lag: isize| -> (u64, u64) {
         let i_start = lag.max(0) as usize;
         let j_start = (-lag).max(0) as usize;
         let overlap = (r_eff - i_start).min(t_eff - j_start);
@@ -1978,9 +2514,8 @@ fn sync_offset_fft_blocked(
         (norm_r, norm_t)
     };
 
-    // Exact `u128::isqrt()` + `i128` interval `[score_lo, score_hi]` for lag `s`.
-    let score_interval = |s: usize, norm_r: u128, norm_t: u128| -> Option<(i128, i128)> {
-        let denom = (norm_r * norm_t).isqrt();
+    let score_interval = |s: usize, norm_r: u64, norm_t: u64| -> Option<(i128, i128)> {
+        let denom = ((norm_r as u128) * (norm_t as u128)).isqrt();
         if denom == 0 {
             return None;
         }
@@ -1996,8 +2531,8 @@ fn sync_offset_fft_blocked(
         Some((lo, hi))
     };
 
-    // Pass 1a: pure-`f64` branchless scout (zero `isqrt`, zero `i128` div) to locate the
-    // peak candidate `s_scout` immediately so Pass 1b starts with a tight `best_lo` floor.
+    // Pass 1a: division-free pure-`f64` scout (native `u64 as f64`, cross-multiplied
+    // comparison eliminates `O(span)` `fdiv`s, only dividing on the ~O(log span) new maxima).
     let mut scout_best_r2: f64 = -2.0;
     let mut scout_s: Option<usize> = None;
     for s in 0..=span {
@@ -2008,9 +2543,9 @@ fn sync_offset_fft_blocked(
         }
         let d = dot_at(s);
         let signed_d2 = if d >= 0.0 { d * d } else { -(d * d) };
-        let r2 = signed_d2 / ((norm_r as f64) * (norm_t as f64));
-        if r2 > scout_best_r2 {
-            scout_best_r2 = r2;
+        let denom_sq = (norm_r as f64) * (norm_t as f64);
+        if signed_d2 > scout_best_r2 * denom_sq {
+            scout_best_r2 = signed_d2 / denom_sq;
             scout_s = Some(s);
         }
     }
@@ -2020,8 +2555,7 @@ fn sync_offset_fft_blocked(
     };
 
     // Pass 1b: seed `(best_lo, best_lag)` from `s_init`, then sweep all other lags using a
-    // mathematically sound `f64` rejection filter that proves `score_hi(s) < best_lo`
-    // without calling `u128::isqrt()` or `i128` division on clear losers.
+    // mathematically sound `f64` rejection filter with native `u64 -> f64` conversion.
     let init_lag = lag_lo + s_init as isize;
     let (init_nr, init_nt) = norms_at(init_lag);
     let Some((mut best_lo, init_hi)) = score_interval(s_init, init_nr, init_nt) else {
@@ -2086,19 +2620,13 @@ fn sync_offset_fft_blocked(
         top1_hi
     };
 
-    // Certified fast exit: `best_lag`'s exact score strictly exceeds every other lag's
-    // upper bound -> mathematically guaranteed global winner with 0 exact dot products!
     if best_lo > max_other_hi {
         return best_lag;
     }
 
-    // Pass 2a: compute exact `i128` score of `best_lag` first to tighten the lower floor.
-    let mut exact_best_score = exact_score_for_lag(
-        ref_centered,
-        tgt_centered,
-        prefix_r,
-        prefix_t,
-        best_lag,
+    // Pass 2a: exact `i128` score of `best_lag` first to tighten the lower floor.
+    let mut exact_best_score = exact_score_for_lag_u64(
+        ref_rms, ref_mean, tgt_rms, tgt_mean, prefix_r, prefix_t, best_lag,
     )
     .unwrap_or(i128::MIN);
     let mut exact_best_lag = best_lag;
@@ -2107,8 +2635,7 @@ fn sync_offset_fft_blocked(
         return exact_best_lag;
     }
 
-    // Pass 2b: collect every remaining lag whose `score_hi` can still beat or tie-win over
-    // `(exact_best_score, exact_best_lag)`, sort in exact best-first order, and branch-and-bound.
+    // Pass 2b: collect remaining contenders, sort best-first, and branch-and-bound.
     let exact_thresh_sq = if exact_best_score > 4 {
         safe_thresh_sq(exact_best_score)
     } else {
@@ -2152,9 +2679,9 @@ fn sync_offset_fft_blocked(
         if !is_better_lag(hi, lag, exact_best_score, exact_best_lag) {
             break;
         }
-        if let Some(score) =
-            exact_score_for_lag(ref_centered, tgt_centered, prefix_r, prefix_t, lag)
-        {
+        if let Some(score) = exact_score_for_lag_u64(
+            ref_rms, ref_mean, tgt_rms, tgt_mean, prefix_r, prefix_t, lag,
+        ) {
             if is_better_lag(score, lag, exact_best_score, exact_best_lag) {
                 exact_best_score = score;
                 exact_best_lag = lag;
@@ -2163,6 +2690,63 @@ fn sync_offset_fft_blocked(
     }
 
     exact_best_lag
+}
+
+/// Fallback `u128`-prefix path for astronomically long envelopes (`> 260_000_000` buckets,
+/// i.e. > 30 days at 10 ms/bucket) where `sum(c^2)` could exceed `u64::MAX`.
+#[allow(clippy::too_many_arguments)]
+fn sync_offset_direct_u128(
+    ref_rms: &[u16],
+    ref_mean: i32,
+    tgt_rms: &[u16],
+    tgt_mean: i32,
+    lag_lo: isize,
+    lag_hi: isize,
+) -> isize {
+    let mut prefix_r = Vec::with_capacity(ref_rms.len() + 1);
+    prefix_r.push(0u128);
+    let mut acc_r = 0u128;
+    for &v in ref_rms {
+        let c = (((v as i32) << 2) - ref_mean) as i64;
+        acc_r += (c * c) as u128;
+        prefix_r.push(acc_r);
+    }
+    let mut prefix_t = Vec::with_capacity(tgt_rms.len() + 1);
+    prefix_t.push(0u128);
+    let mut acc_t = 0u128;
+    for &v in tgt_rms {
+        let c = (((v as i32) << 2) - tgt_mean) as i64;
+        acc_t += (c * c) as u128;
+        prefix_t.push(acc_t);
+    }
+    if acc_r == 0 || acc_t == 0 {
+        return 0;
+    }
+    let mut best_lag = 0isize;
+    let mut best_score = i128::MIN;
+    for lag in lag_lo..=lag_hi {
+        let i_start = lag.max(0) as usize;
+        let j_start = (-lag).max(0) as usize;
+        let overlap = (ref_rms.len() - i_start).min(tgt_rms.len() - j_start);
+        let norm_r = prefix_r[i_start + overlap] - prefix_r[i_start];
+        let norm_t = prefix_t[j_start + overlap] - prefix_t[j_start];
+        let denom = (norm_r * norm_t).isqrt();
+        if denom == 0 {
+            continue;
+        }
+        let dot = exact_dot_rms_i128(
+            &ref_rms[i_start..i_start + overlap],
+            ref_mean,
+            &tgt_rms[j_start..j_start + overlap],
+            tgt_mean,
+        );
+        let score = (dot * 1_000_000_000i128) / denom as i128;
+        if is_better_lag(score, lag, best_score, best_lag) {
+            best_score = score;
+            best_lag = lag;
+        }
+    }
+    best_lag
 }
 
 /// Finds the lag in `[-max_lag_us, +max_lag_us]` maximizing normalized integer
@@ -2215,40 +2799,47 @@ pub fn sync_offset_by_envelope(
     }
 
     // Scale by 4 before integer mean subtraction to preserve quarter-LSB mean precision.
-    let ref_sum: i64 = (ref_rms.iter().map(|&v| v as u64).sum::<u64>() * 4) as i64;
-    let tgt_sum: i64 = (tgt_rms.iter().map(|&v| v as u64).sum::<u64>() * 4) as i64;
-    let ref_mean = ref_sum / ref_rms.len() as i64;
-    let tgt_mean = tgt_sum / tgt_rms.len() as i64;
+    let ref_sum: u64 = ref_rms.iter().map(|&v| v as u64).sum::<u64>() * 4;
+    let tgt_sum: u64 = tgt_rms.iter().map(|&v| v as u64).sum::<u64>() * 4;
+    let ref_mean_i32 = (ref_sum / ref_rms.len() as u64) as i32;
+    let tgt_mean_i32 = (tgt_sum / tgt_rms.len() as u64) as i32;
 
     // Only indices `< r_eff` and `< t_eff` can participate in any lag in `[lag_lo, lag_hi]`.
     let r_eff = ref_rms.len().min((tgt_rms.len() as isize + lag_hi) as usize);
     let t_eff = tgt_rms.len().min((ref_rms.len() as isize - lag_lo) as usize);
+    let ref_slice = &ref_rms[..r_eff];
+    let tgt_slice = &tgt_rms[..t_eff];
 
-    let ref_mean_i32 = ref_mean as i32;
-    let ref_centered: Vec<i32> = ref_rms[..r_eff]
-        .iter()
-        .map(|&v| ((v as i32) << 2) - ref_mean_i32)
-        .collect();
+    // `|c| <= 262_140` => `c^2 <= 6.872e10`, so `260_000_000` buckets fits strictly in `u64`.
+    const MAX_U64_PREFIX_LEN: usize = 260_000_000;
+    if r_eff > MAX_U64_PREFIX_LEN || t_eff > MAX_U64_PREFIX_LEN {
+        let best_lag = sync_offset_direct_u128(
+            ref_slice,
+            ref_mean_i32,
+            tgt_slice,
+            tgt_mean_i32,
+            lag_lo,
+            lag_hi,
+        );
+        return best_lag as Micros * step_us;
+    }
+
+    // Build `u64` prefix squared-energy norms directly from `&[u16]` (zero `Vec<i32>` alloc!).
     let mut prefix_r = Vec::with_capacity(r_eff + 1);
-    prefix_r.push(0u128);
-    let mut acc_r: u128 = 0;
-    prefix_r.extend(ref_centered.iter().map(|&c| {
-        let c64 = c as i64;
-        acc_r += (c64 * c64) as u128;
+    prefix_r.push(0u64);
+    let mut acc_r: u64 = 0;
+    prefix_r.extend(ref_slice.iter().map(|&v| {
+        let c = (((v as i32) << 2) - ref_mean_i32) as i64;
+        acc_r += (c * c) as u64;
         acc_r
     }));
 
-    let tgt_mean_i32 = tgt_mean as i32;
-    let tgt_centered: Vec<i32> = tgt_rms[..t_eff]
-        .iter()
-        .map(|&v| ((v as i32) << 2) - tgt_mean_i32)
-        .collect();
     let mut prefix_t = Vec::with_capacity(t_eff + 1);
-    prefix_t.push(0u128);
-    let mut acc_t: u128 = 0;
-    prefix_t.extend(tgt_centered.iter().map(|&c| {
-        let c64 = c as i64;
-        acc_t += (c64 * c64) as u128;
+    prefix_t.push(0u64);
+    let mut acc_t: u64 = 0;
+    prefix_t.extend(tgt_slice.iter().map(|&v| {
+        let c = (((v as i32) << 2) - tgt_mean_i32) as i64;
+        acc_t += (c * c) as u64;
         acc_t
     }));
 
@@ -2261,9 +2852,11 @@ pub fn sync_offset_by_envelope(
     let k_eff = r_eff.max(t_eff);
 
     let best_lag = if num_lags <= 4 || (num_lags as u128) * (k_eff as u128) <= 16_384 {
-        sync_offset_direct(
-            &ref_centered,
-            &tgt_centered,
+        sync_offset_direct_u64(
+            ref_slice,
+            ref_mean_i32,
+            tgt_slice,
+            tgt_mean_i32,
             &prefix_r,
             &prefix_t,
             lag_lo,
@@ -2271,9 +2864,11 @@ pub fn sync_offset_by_envelope(
         )
     } else {
         let block_b = choose_fft_block_size(t_eff, span);
-        sync_offset_fft_blocked(
-            &ref_centered,
-            &tgt_centered,
+        sync_offset_fft_blocked_u64(
+            ref_slice,
+            ref_mean_i32,
+            tgt_slice,
+            tgt_mean_i32,
             &prefix_r,
             &prefix_t,
             acc_r,
@@ -2942,13 +3537,13 @@ mod tests {
     #[test]
     fn forced_tiny_multiblock_fft_matches_direct_exact() {
         let mut seed = 0xCAFE_1234u32;
-        let mut gen = |len: usize| -> Vec<i32> {
+        let mut gen = |len: usize| -> Vec<u16> {
             (0..len)
                 .map(|_| {
                     seed ^= seed << 13;
                     seed ^= seed >> 17;
                     seed ^= seed << 5;
-                    ((seed % 200_000) as i32) - 100_000
+                    (seed % 32_769) as u16
                 })
                 .collect()
         };
@@ -2966,27 +3561,34 @@ mod tests {
             for j in 0..t_len {
                 let i = j as isize + planted;
                 if i >= 0 && (i as usize) < r_len {
-                    t[j] = r[i as usize] / 2 + (t[j] / 16);
+                    t[j] = ((r[i as usize] as u32 / 2) + (t[j] as u32 / 16)) as u16;
                 }
             }
+            let r_mean = ((r.iter().map(|&v| v as u64).sum::<u64>() * 4) / r_len as u64) as i32;
+            let t_mean = ((t.iter().map(|&v| v as u64).sum::<u64>() * 4) / t_len as u64) as i32;
             let mut prefix_r = Vec::with_capacity(r_len + 1);
-            let mut acc_r = 0u128;
+            let mut acc_r = 0u64;
             prefix_r.push(0);
             for &v in &r {
-                acc_r += (v as i64 * v as i64) as u128;
+                let c = (((v as i32) << 2) - r_mean) as i64;
+                acc_r += (c * c) as u64;
                 prefix_r.push(acc_r);
             }
             let mut prefix_t = Vec::with_capacity(t_len + 1);
-            let mut acc_t = 0u128;
+            let mut acc_t = 0u64;
             prefix_t.push(0);
             for &v in &t {
-                acc_t += (v as i64 * v as i64) as u128;
+                let c = (((v as i32) << 2) - t_mean) as i64;
+                acc_t += (c * c) as u64;
                 prefix_t.push(acc_t);
             }
 
-            let direct = sync_offset_direct(&r, &t, &prefix_r, &prefix_t, lag_lo, lag_hi);
-            let fft = sync_offset_fft_blocked(
-                &r, &t, &prefix_r, &prefix_t, acc_r, acc_t, lag_lo, lag_hi, block_b,
+            let direct = sync_offset_direct_u64(
+                &r, r_mean, &t, t_mean, &prefix_r, &prefix_t, lag_lo, lag_hi,
+            );
+            let fft = sync_offset_fft_blocked_u64(
+                &r, r_mean, &t, t_mean, &prefix_r, &prefix_t, acc_r, acc_t, lag_lo, lag_hi,
+                block_b,
             );
             assert_eq!(fft, direct, "block_b={block_b}, planted={planted}");
         }
