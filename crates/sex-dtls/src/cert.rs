@@ -21,6 +21,16 @@ const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fingerprint(pub [u8; 32]);
 
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 impl Fingerprint {
     pub fn of(der: &[u8]) -> Fingerprint {
         Fingerprint(Sha256::digest(der).into())
@@ -34,30 +44,38 @@ impl Fingerprint {
             Some(_) => return None,
             None => s,
         };
+        let bytes = hex.as_bytes();
+        // Exact length of 32 colon-separated hex byte pairs: 32 * 2 + 31 = 95.
+        if bytes.len() != 95 {
+            return None;
+        }
         let mut out = [0u8; 32];
-        let mut n = 0;
-        for part in hex.split(':') {
-            if n == 32 || part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        for i in 0..32 {
+            let o = i * 3;
+            if i > 0 && bytes[o - 1] != b':' {
                 return None;
             }
-            out[n] = u8::from_str_radix(part, 16).ok()?;
-            n += 1;
+            let hi = hex_nibble(bytes[o])?;
+            let lo = hex_nibble(bytes[o + 1])?;
+            out[i] = (hi << 4) | lo;
         }
-        (n == 32).then_some(Fingerprint(out))
+        Some(Fingerprint(out))
     }
 
     /// "sha-256 AB:CD:..." for an SDP a=fingerprint line.
     pub fn to_sdp(&self) -> String {
-        let mut s = String::from("sha-256 ");
-        for (i, b) in self.0.iter().enumerate() {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut buf = Vec::with_capacity(8 + 95);
+        buf.extend_from_slice(b"sha-256 ");
+        for (i, &b) in self.0.iter().enumerate() {
             if i > 0 {
-                s.push(':');
+                buf.push(b':');
             }
-            for d in [b >> 4, b & 15] {
-                s.push(char::from_digit(d as u32, 16).unwrap().to_ascii_uppercase());
-            }
+            buf.push(HEX[(b >> 4) as usize]);
+            buf.push(HEX[(b & 0x0f) as usize]);
         }
-        s
+        // SAFETY: `buf` contains only ASCII bytes from `b"sha-256 "`, `b':'`, and `HEX`.
+        String::from_utf8(buf).expect("ASCII hex")
     }
 
     pub fn ct_eq(&self, other: &Fingerprint) -> bool {

@@ -20,7 +20,7 @@ pub mod rtcp;
 pub use bwe::BandwidthEstimator;
 pub use codec::{Depacketizer, Frame, Packetizer};
 pub use jitter::{JitterBuffer, JitterConfig, RtpStream};
-pub use packet::{Error, Packet, SeqUnwrapper};
+pub use packet::{Error, Packet, PacketRef, SeqUnwrapper};
 pub use rtcp::{ReportBlock, Rtcp, TransportCc, TwccRecorder};
 
 /// RTP or RTCP? (RFC 5761: payload types 192..=223 in the second byte are RTCP.)

@@ -443,16 +443,37 @@ pub fn nack_pairs(seqs: &[u16]) -> Vec<(u16, u16)> {
 
 /// Expand NACK pairs to sequence numbers.
 pub fn nack_seqs(pairs: &[(u16, u16)]) -> Vec<u16> {
-    let mut v = Vec::new();
-    for &(pid, blp) in pairs {
+    let mut v = Vec::with_capacity(pairs.len() * 2);
+    for &(pid, mut blp) in pairs {
         v.push(pid);
-        for i in 0..16 {
-            if blp & (1 << i) != 0 {
-                v.push(pid.wrapping_add(i + 1));
-            }
+        while blp != 0 {
+            let bit = blp.trailing_zeros() as u16;
+            v.push(pid.wrapping_add(bit + 1));
+            blp &= blp - 1;
         }
     }
     v
+}
+
+#[inline]
+fn decode_delta(d: &[u8], i: &mut usize, sym: u8) -> Result<Option<i32>, Error> {
+    match sym {
+        0 => Ok(None),
+        1 => {
+            let v = *d.get(*i).ok_or(Error::Malformed)? as i32;
+            *i += 1;
+            Ok(Some(v))
+        }
+        2 => {
+            if *i + 2 > d.len() {
+                return Err(Error::Malformed);
+            }
+            let v = be16(&d[*i..]) as i16 as i32;
+            *i += 2;
+            Ok(Some(v))
+        }
+        _ => Err(Error::Malformed),
+    }
 }
 
 fn parse_twcc(d: &[u8]) -> Result<TransportCc, Error> {
@@ -467,15 +488,16 @@ fn parse_twcc(d: &[u8]) -> Result<TransportCc, Error> {
     let rt = (d[12] as u32) << 16 | (d[13] as u32) << 8 | d[14] as u32;
     let reference_time = ((rt << 8) as i32) >> 8;
     let fb_count = d[15];
-    let mut i = 16;
     // Each 2-byte chunk encodes at most 8191 symbols (run-length chunk); reject impossible counts before allocating.
     let max_possible = ((d.len() - 16) / 2).saturating_mul(8191);
     if count > max_possible {
         return Err(Error::Malformed);
     }
-    let mut sym: Vec<u8> = Vec::with_capacity(count.min(4096));
-    let mut delta_bytes: usize = 0;
-    while sym.len() < count {
+    // Pass 1 (zero heap alloc): validate all status chunks and compute exact delta byte range.
+    let mut i = 16usize;
+    let mut seen = 0usize;
+    let mut delta_bytes = 0usize;
+    while seen < count {
         if i + 2 > d.len() {
             return Err(Error::Malformed);
         }
@@ -487,64 +509,85 @@ fn parse_twcc(d: &[u8]) -> Result<TransportCc, Error> {
             if n == 0 || s > 2 {
                 return Err(Error::Malformed);
             }
-            let take = n.min(count - sym.len());
+            let take = n.min(count - seen);
             delta_bytes = delta_bytes
                 .checked_add(take.saturating_mul(s as usize))
                 .ok_or(Error::Malformed)?;
             if i.checked_add(delta_bytes).map_or(true, |end| end > d.len()) {
                 return Err(Error::Malformed);
             }
-            sym.extend(core::iter::repeat(s).take(take));
+            seen += take;
         } else if c & 0x4000 == 0 {
-            for k in (0..14).rev() {
-                if sym.len() < count {
-                    let s = ((c >> k) & 1) as u8;
-                    delta_bytes = delta_bytes.checked_add(s as usize).ok_or(Error::Malformed)?;
-                    sym.push(s);
-                }
-            }
+            let take = 14.min(count - seen);
+            // Only the top `take` bits of bits 13..0 count.
+            let mask = ((1u16 << take) - 1) << (14 - take);
+            delta_bytes = delta_bytes
+                .checked_add((c & mask).count_ones() as usize)
+                .ok_or(Error::Malformed)?;
             if i.checked_add(delta_bytes).map_or(true, |end| end > d.len()) {
                 return Err(Error::Malformed);
             }
+            seen += take;
         } else {
-            for k in (0..7).rev() {
-                if sym.len() < count {
-                    let s = ((c >> (2 * k)) & 3) as u8;
-                    if s > 2 {
-                        return Err(Error::Malformed);
-                    }
-                    delta_bytes = delta_bytes.checked_add(s as usize).ok_or(Error::Malformed)?;
-                    sym.push(s);
-                }
-            }
-            if i.checked_add(delta_bytes).map_or(true, |end| end > d.len()) {
-                return Err(Error::Malformed);
-            }
-        }
-    }
-    let mut deltas = Vec::with_capacity(sym.len());
-    for s in sym {
-        deltas.push(match s {
-            0 => None,
-            1 => {
-                let v = *d.get(i).ok_or(Error::Malformed)? as i32;
-                i += 1;
-                Some(v)
-            }
-            2 => {
-                if i + 2 > d.len() {
+            let take = 7.min(count - seen);
+            for k in (7 - take..7).rev() {
+                let s = ((c >> (2 * k)) & 3) as u8;
+                if s > 2 {
                     return Err(Error::Malformed);
                 }
-                let v = be16(&d[i..]) as i16 as i32;
-                i += 2;
-                Some(v)
+                delta_bytes = delta_bytes.checked_add(s as usize).ok_or(Error::Malformed)?;
             }
-            _ => return Err(Error::Malformed),
-        });
+            if i.checked_add(delta_bytes).map_or(true, |end| end > d.len()) {
+                return Err(Error::Malformed);
+            }
+            seen += take;
+        }
+    }
+    let deltas_start = i;
+    // Pass 2: decode deltas directly into the output Vec with zero intermediate symbol buffer.
+    let mut deltas = Vec::with_capacity(count);
+    let mut ci = 16usize;
+    let mut di = deltas_start;
+    while deltas.len() < count {
+        let c = be16(&d[ci..]);
+        ci += 2;
+        if c & 0x8000 == 0 {
+            let s = ((c >> 13) & 3) as u8;
+            let take = ((c & 0x1fff) as usize).min(count - deltas.len());
+            match s {
+                0 => deltas.resize(deltas.len() + take, None),
+                1 => {
+                    for &b in &d[di..di + take] {
+                        deltas.push(Some(b as i32));
+                    }
+                    di += take;
+                }
+                2 => {
+                    for ch in d[di..di + take * 2].chunks_exact(2) {
+                        deltas.push(Some(be16(ch) as i16 as i32));
+                    }
+                    di += take * 2;
+                }
+                _ => return Err(Error::Malformed),
+            }
+        } else if c & 0x4000 == 0 {
+            let take = 14.min(count - deltas.len());
+            for k in (14 - take..14).rev() {
+                let s = ((c >> k) & 1) as u8;
+                deltas.push(decode_delta(d, &mut di, s)?);
+            }
+        } else {
+            let take = 7.min(count - deltas.len());
+            for k in (7 - take..7).rev() {
+                let s = ((c >> (2 * k)) & 3) as u8;
+                deltas.push(decode_delta(d, &mut di, s)?);
+            }
+        }
     }
     Ok(TransportCc { sender_ssrc: be32(d), media_ssrc: be32(&d[4..]), base_seq, reference_time, fb_count, deltas })
 }
 
+#[inline]
 fn symbol(d: &Option<i32>) -> u8 {
     match d {
         None => 0,
@@ -554,81 +597,264 @@ fn symbol(d: &Option<i32>) -> u8 {
 }
 
 fn write_twcc(v: &mut Vec<u8>, t: &TransportCc) {
+    let n = t.deltas.len();
+    // Reserve approximate output size up front (header + chunks + deltas + padding).
+    v.reserve(20 + (n / 7 + 1) * 2 + n);
     put32(v, t.sender_ssrc);
     put32(v, t.media_ssrc);
     v.extend_from_slice(&t.base_seq.to_be_bytes());
-    v.extend_from_slice(&(t.deltas.len() as u16).to_be_bytes());
+    v.extend_from_slice(&(n as u16).to_be_bytes());
     let rt = t.reference_time as u32 & 0xff_ffff;
     v.extend_from_slice(&[(rt >> 16) as u8, (rt >> 8) as u8, rt as u8, t.fb_count]);
-    let syms: Vec<u8> = t.deltas.iter().map(symbol).collect();
-    let mut i = 0;
-    while i < syms.len() {
-        // A run when at least 7 symbols repeat or the rest is one symbol, else a two-bit
-        // status vector of 7.
-        let run = syms[i..].iter().take_while(|&&s| s == syms[i]).count().min(0x1fff);
-        if run >= 7 || i + run == syms.len() {
-            v.extend_from_slice(&(((syms[i] as u16) << 13) | run as u16).to_be_bytes());
+    let mut i = 0usize;
+    while i < n {
+        let first = symbol(&t.deltas[i]);
+        let max_run = (n - i).min(0x1fff);
+        let mut run = 1usize;
+        while run < max_run && symbol(&t.deltas[i + run]) == first {
+            run += 1;
+        }
+        if run >= 7 || i + run == n {
+            v.extend_from_slice(&(((first as u16) << 13) | run as u16).to_be_bytes());
             i += run;
         } else {
             let mut c = 0xc000u16;
-            for k in 0..7 {
-                let s = *syms.get(i + k).unwrap_or(&0) as u16;
-                c |= s << (2 * (6 - k));
+            let end = (i + 7).min(n);
+            for (k, d) in t.deltas[i..end].iter().enumerate() {
+                c |= (symbol(d) as u16) << (2 * (6 - k));
             }
             v.extend_from_slice(&c.to_be_bytes());
             i += 7;
         }
     }
     for d in &t.deltas {
-        match symbol(d) {
-            1 => v.push(d.unwrap() as u8),
-            2 => v.extend_from_slice(&(d.unwrap() as i16).to_be_bytes()),
-            _ => {}
+        match d {
+            Some(x) if (0..=255).contains(x) => v.push(*x as u8),
+            Some(x) => v.extend_from_slice(&(*x as i16).to_be_bytes()),
+            None => {}
         }
     }
 }
+
+const TWCC_MAX_ARRIVALS: usize = 8192;
 
 /// Builds transport-cc feedback from arrival times on the receiving side.
 #[derive(Default)]
 pub struct TwccRecorder {
     unwrap: crate::packet::SeqUnwrapper,
-    /// (extended transport seq, arrival us)
-    arrivals: alloc::collections::BTreeMap<u64, u64>,
+    /// Power-of-2 ring for O(1) arrival recording in `[ring_base, ring_base + ring_cap)`.
+    ring: Vec<Option<(u64, u64)>>,
+    ring_base: u64,
+    ring_count: usize,
+    ring_max: u64,
+    /// Sparse fallback for out-of-window sequence jumps (empty on normal streams).
+    overflow: alloc::collections::BTreeMap<u64, u64>,
     next_base: Option<u64>,
     fb_count: u8,
 }
 
 impl TwccRecorder {
+    fn grow_ring(&mut self, target_cap: usize) {
+        let new_cap = target_cap.next_power_of_two().clamp(128, TWCC_MAX_ARRIVALS);
+        if new_cap <= self.ring.len() {
+            return;
+        }
+        let mut next = alloc::vec![None; new_cap];
+        let mask = new_cap - 1;
+        for entry in self.ring.iter().flatten() {
+            next[(entry.0 as usize) & mask] = Some(*entry);
+        }
+        self.ring = next;
+    }
+
+    fn evict_one(&mut self) {
+        let ov_first = self.overflow.keys().next().copied();
+        if self.ring_count > 0 {
+            let mask = self.ring.len() - 1;
+            let mut steps = 0usize;
+            while steps < self.ring.len() {
+                if self.ring[(self.ring_base as usize) & mask].is_some() {
+                    break;
+                }
+                self.ring_base = self.ring_base.saturating_add(1);
+                steps += 1;
+            }
+            if ov_first.is_some_and(|k| k < self.ring_base) {
+                self.overflow.pop_first();
+                return;
+            }
+            self.ring[(self.ring_base as usize) & mask] = None;
+            self.ring_count -= 1;
+            self.ring_base = self.ring_base.saturating_add(1);
+            if self.ring_count == 0 && !self.overflow.is_empty() {
+                self.promote_overflow();
+            }
+        } else {
+            self.overflow.pop_first();
+        }
+    }
+
+    fn promote_overflow(&mut self) {
+        if self.overflow.is_empty() || self.ring.is_empty() {
+            return;
+        }
+        if self.ring_count == 0 {
+            if let Some(&first) = self.overflow.keys().next() {
+                self.ring_base = first;
+                self.ring_max = first;
+            }
+        }
+        let cap = self.ring.len();
+        let mask = cap - 1;
+        let limit = self.ring_base.saturating_add(cap as u64);
+        while let Some(&k) = self.overflow.keys().next() {
+            if k >= self.ring_base && k < limit {
+                if let Some((k, t)) = self.overflow.pop_first() {
+                    self.ring[(k as usize) & mask] = Some((k, t));
+                    if self.ring_count == 0 || k > self.ring_max {
+                        self.ring_max = k;
+                    }
+                    self.ring_count += 1;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn record(&mut self, seq: u16, arrival_us: u64) {
         let s = self.unwrap.unwrap(seq);
-        if self.next_base.map_or(true, |b| s >= b) {
-            self.arrivals.entry(s).or_insert(arrival_us);
-            while self.arrivals.len() > 8192 {
-                self.arrivals.pop_first();
+        if !self.next_base.map_or(true, |b| s >= b) {
+            return;
+        }
+        if self.ring.is_empty() {
+            self.ring.resize(128, None);
+        }
+        if self.ring_count == 0 && self.overflow.is_empty() {
+            let mask = self.ring.len() - 1;
+            self.ring_base = s;
+            self.ring_max = s;
+            self.ring_count = 1;
+            self.ring[(s as usize) & mask] = Some((s, arrival_us));
+            return;
+        }
+        if s >= self.ring_base {
+            let diff = s - self.ring_base;
+            if diff >= self.ring.len() as u64 && self.ring.len() < TWCC_MAX_ARRIVALS && diff < TWCC_MAX_ARRIVALS as u64 {
+                self.grow_ring((diff as usize) + 1);
             }
+            if diff < self.ring.len() as u64 {
+                let mask = self.ring.len() - 1;
+                let slot = &mut self.ring[(s as usize) & mask];
+                if slot.is_none() {
+                    *slot = Some((s, arrival_us));
+                    if self.ring_count == 0 || s > self.ring_max {
+                        self.ring_max = s;
+                    }
+                    self.ring_count += 1;
+                }
+            } else {
+                self.overflow.entry(s).or_insert(arrival_us);
+            }
+        } else {
+            self.overflow.entry(s).or_insert(arrival_us);
+        }
+        while self.ring_count + self.overflow.len() > TWCC_MAX_ARRIVALS {
+            self.evict_one();
         }
     }
 
     /// Feedback for everything recorded since the last call.
     pub fn feedback(&mut self, sender_ssrc: u32, media_ssrc: u32) -> Option<TransportCc> {
-        let (&first, &first_t) = self.arrivals.iter().next()?;
-        let last = *self.arrivals.keys().next_back().unwrap();
+        if self.ring_count == 0 && self.overflow.is_empty() {
+            return None;
+        }
+        let mask = self.ring.len().saturating_sub(1);
+        if self.ring_count > 0 {
+            let mut steps = 0usize;
+            while steps < self.ring.len() {
+                if self.ring[(self.ring_base as usize) & mask].is_some() {
+                    break;
+                }
+                self.ring_base = self.ring_base.saturating_add(1);
+                steps += 1;
+            }
+        }
+        let (first, first_t, last) = if self.overflow.is_empty() {
+            let (_, t) = self.ring[(self.ring_base as usize) & mask]?;
+            (self.ring_base, t, self.ring_max)
+        } else {
+            let ring_first = if self.ring_count > 0 {
+                self.ring[(self.ring_base as usize) & mask]
+            } else {
+                None
+            };
+            let ov_first = self.overflow.iter().next().map(|(&k, &t)| (k, t));
+            let (f, ft) = match (ring_first, ov_first) {
+                (Some(a), Some(b)) => if a.0 <= b.0 { a } else { b },
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => return None,
+            };
+            let ov_last = self.overflow.keys().next_back().copied().unwrap_or(0);
+            let l = if self.ring_count > 0 { self.ring_max.max(ov_last) } else { ov_last };
+            (f, ft, l)
+        };
         let base = self.next_base.map_or(first, |b| b.min(first)).max(last.saturating_sub(16383));
         let ref_ticks = first_t / 64_000;
         let reference_time = (((ref_ticks as u32) << 8) as i32) >> 8;
         let mut prev: i128 = (ref_ticks as i128) * 64_000;
-        let mut deltas = Vec::new();
-        for s in base..=last {
-            match self.arrivals.get(&s) {
-                Some(&t) => {
-                    let q = ((t as i128 - prev) / 250).clamp(i16::MIN as i128, i16::MAX as i128) as i32;
-                    prev += (q as i128) * 250;
-                    deltas.push(Some(q));
+        let len = (last - base + 1) as usize;
+        let mut deltas = Vec::with_capacity(len);
+        let ring_cap = self.ring.len() as u64;
+        if self.overflow.is_empty() {
+            for s in base..=last {
+                let entry = if s >= self.ring_base && s - self.ring_base < ring_cap {
+                    self.ring[(s as usize) & mask].take().filter(|e| e.0 == s).map(|e| e.1)
+                } else {
+                    None
+                };
+                match entry {
+                    Some(t) => {
+                        let q = ((t as i128 - prev) / 250).clamp(i16::MIN as i128, i16::MAX as i128) as i32;
+                        prev += (q as i128) * 250;
+                        deltas.push(Some(q));
+                    }
+                    None => deltas.push(None),
                 }
-                None => deltas.push(None),
             }
+            // Clear any slots < base that were skipped by the 16383 clamp.
+            if self.ring_base < base && self.ring_count > 0 {
+                let clear_end = base.min(self.ring_base.saturating_add(ring_cap));
+                for s in self.ring_base..clear_end {
+                    self.ring[(s as usize) & mask] = None;
+                }
+            }
+            self.ring_count = 0;
+        } else {
+            for s in base..=last {
+                let entry = if self.ring_count > 0 && s >= self.ring_base && s - self.ring_base < ring_cap {
+                    self.ring[(s as usize) & mask].filter(|e| e.0 == s).map(|e| e.1)
+                } else {
+                    self.overflow.get(&s).copied()
+                };
+                match entry {
+                    Some(t) => {
+                        let q = ((t as i128 - prev) / 250).clamp(i16::MIN as i128, i16::MAX as i128) as i32;
+                        prev += (q as i128) * 250;
+                        deltas.push(Some(q));
+                    }
+                    None => deltas.push(None),
+                }
+            }
+            if self.ring_count > 0 {
+                for slot in &mut self.ring {
+                    *slot = None;
+                }
+                self.ring_count = 0;
+            }
+            self.overflow.clear();
         }
-        self.arrivals.clear();
         self.next_base = Some(last.saturating_add(1));
         let fb = TransportCc {
             sender_ssrc,
@@ -644,23 +870,26 @@ impl TwccRecorder {
 }
 
 impl TransportCc {
+    /// Zero-allocation iterator over `(transport seq, arrival in us relative to reference clock)`.
+    #[inline]
+    pub fn arrivals_iter(&self) -> impl Iterator<Item = (u16, Option<i64>)> + '_ {
+        let mut t = self.reference_time as i64 * 64_000;
+        let base = self.base_seq;
+        self.deltas.iter().enumerate().map(move |(i, d)| {
+            let s = base.wrapping_add(i as u16);
+            match d {
+                Some(d) => {
+                    t = t.saturating_add(*d as i64 * 250);
+                    (s, Some(t))
+                }
+                None => (s, None),
+            }
+        })
+    }
+
     /// (transport seq, arrival in us relative to the reference clock or None).
     pub fn arrivals(&self) -> Vec<(u16, Option<i64>)> {
-        let mut t = self.reference_time as i64 * 64_000;
-        self.deltas
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let s = self.base_seq.wrapping_add(i as u16);
-                match d {
-                    Some(d) => {
-                        t = t.saturating_add(*d as i64 * 250);
-                        (s, Some(t))
-                    }
-                    None => (s, None),
-                }
-            })
-            .collect()
+        self.arrivals_iter().collect()
     }
 }
 
