@@ -26,10 +26,12 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::num::NonZeroU64;
 
 // ---------------------------------------------------------------------------
 // Constants (WHATWG HTML Living Standard)
@@ -193,20 +195,310 @@ pub struct EventLoopStats {
 }
 
 // ---------------------------------------------------------------------------
-// Timers
+// Compact Zero-Tombstone Open-Addressing Hash Tables (no_std, safe Rust)
 // ---------------------------------------------------------------------------
 
+const FLAT_HASH_MULT: u64 = 0x9E37_79B9_7F4A_7C15;
+
+#[inline]
+fn flat_bucket_index(key: u64, shift: u32) -> usize {
+    (key.wrapping_mul(FLAT_HASH_MULT) >> shift) as usize
+}
+
+/// Open-addressing `u64 -> V` map with backward-shift deletion (zero tombstones)
+/// and niche-optimized `Option<(NonZeroU64, V)>` buckets. Supports the full `u64`
+/// domain including `0`.
+struct FlatU64Map<V> {
+    zero: Option<V>,
+    buckets: Vec<Option<(NonZeroU64, V)>>,
+    len_nonzero: usize,
+    shift: u32,
+}
+
+impl<V> Default for FlatU64Map<V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V> FlatU64Map<V> {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            zero: None,
+            buckets: Vec::new(),
+            len_nonzero: 0,
+            shift: 0,
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: u64) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<&V> {
+        let Some(nz) = NonZeroU64::new(key) else {
+            return self.zero.as_ref();
+        };
+        let cap = self.buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = flat_bucket_index(key, self.shift);
+        loop {
+            match &self.buckets[idx] {
+                Some((k, v)) if *k == nz => return Some(v),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, value: V) -> Option<V> {
+        let Some(nz) = NonZeroU64::new(key) else {
+            return self.zero.replace(value);
+        };
+        if (self.len_nonzero + 1) * 10 > self.buckets.len() * 7 {
+            self.grow();
+        }
+        let mask = self.buckets.len() - 1;
+        let mut idx = flat_bucket_index(key, self.shift);
+        loop {
+            match &mut self.buckets[idx] {
+                Some((k, v)) if *k == nz => {
+                    return Some(core::mem::replace(v, value));
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                slot @ None => {
+                    *slot = Some((nz, value));
+                    self.len_nonzero += 1;
+                    return None;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: u64) -> Option<V> {
+        let Some(nz) = NonZeroU64::new(key) else {
+            return self.zero.take();
+        };
+        let cap = self.buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = flat_bucket_index(key, self.shift);
+        loop {
+            match &self.buckets[idx] {
+                Some((k, _)) if *k == nz => {
+                    let (_, val) = self.buckets[idx].take().unwrap();
+                    self.len_nonzero -= 1;
+                    // Backward-shift deletion: restore contiguous probe chains.
+                    let mut hole = idx;
+                    let mut cur = (hole + 1) & mask;
+                    while let Some((ck, _)) = &self.buckets[cur] {
+                        let ideal = flat_bucket_index(ck.get(), self.shift);
+                        if hole.wrapping_sub(ideal) & mask < cur.wrapping_sub(ideal) & mask {
+                            self.buckets[hole] = self.buckets[cur].take();
+                            hole = cur;
+                        }
+                        cur = (cur + 1) & mask;
+                    }
+                    return Some(val);
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = if self.buckets.is_empty() {
+            16
+        } else {
+            self.buckets.len() * 2
+        };
+        let new_shift = 64 - new_cap.trailing_zeros();
+        let mask = new_cap - 1;
+        let mut new_buckets: Vec<Option<(NonZeroU64, V)>> = Vec::with_capacity(new_cap);
+        new_buckets.resize_with(new_cap, || None);
+
+        for entry in self.buckets.drain(..) {
+            if let Some((k, v)) = entry {
+                let mut idx = flat_bucket_index(k.get(), new_shift);
+                while new_buckets[idx].is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                new_buckets[idx] = Some((k, v));
+            }
+        }
+        self.buckets = new_buckets;
+        self.shift = new_shift;
+    }
+}
+
+/// Open-addressing `u64` set with backward-shift deletion and full `u64` domain support.
+#[derive(Default)]
+struct FlatU64Set {
+    has_zero: bool,
+    buckets: Vec<Option<NonZeroU64>>,
+    len_nonzero: usize,
+    shift: u32,
+}
+
+impl FlatU64Set {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len_nonzero + usize::from(self.has_zero)
+    }
+
+    #[inline]
+    fn contains(&self, key: u64) -> bool {
+        let Some(nz) = NonZeroU64::new(key) else {
+            return self.has_zero;
+        };
+        let cap = self.buckets.len();
+        if cap == 0 {
+            return false;
+        }
+        let mask = cap - 1;
+        let mut idx = flat_bucket_index(key, self.shift);
+        loop {
+            match self.buckets[idx] {
+                Some(k) if k == nz => return true,
+                Some(_) => idx = (idx + 1) & mask,
+                None => return false,
+            }
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64) -> bool {
+        let Some(nz) = NonZeroU64::new(key) else {
+            let was = self.has_zero;
+            self.has_zero = true;
+            return !was;
+        };
+        if (self.len_nonzero + 1) * 10 > self.buckets.len() * 7 {
+            self.grow();
+        }
+        let mask = self.buckets.len() - 1;
+        let mut idx = flat_bucket_index(key, self.shift);
+        loop {
+            match self.buckets[idx] {
+                Some(k) if k == nz => return false,
+                Some(_) => idx = (idx + 1) & mask,
+                None => {
+                    self.buckets[idx] = Some(nz);
+                    self.len_nonzero += 1;
+                    return true;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: u64) -> bool {
+        let Some(nz) = NonZeroU64::new(key) else {
+            let was = self.has_zero;
+            self.has_zero = false;
+            return was;
+        };
+        let cap = self.buckets.len();
+        if cap == 0 {
+            return false;
+        }
+        let mask = cap - 1;
+        let mut idx = flat_bucket_index(key, self.shift);
+        loop {
+            match self.buckets[idx] {
+                Some(k) if k == nz => {
+                    self.buckets[idx] = None;
+                    self.len_nonzero -= 1;
+                    let mut hole = idx;
+                    let mut cur = (hole + 1) & mask;
+                    while let Some(ck) = self.buckets[cur] {
+                        let ideal = flat_bucket_index(ck.get(), self.shift);
+                        if hole.wrapping_sub(ideal) & mask < cur.wrapping_sub(ideal) & mask {
+                            self.buckets[hole] = self.buckets[cur].take();
+                            hole = cur;
+                        }
+                        cur = (cur + 1) & mask;
+                    }
+                    return true;
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                None => return false,
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = if self.buckets.is_empty() {
+            16
+        } else {
+            self.buckets.len() * 2
+        };
+        let new_shift = 64 - new_cap.trailing_zeros();
+        let mask = new_cap - 1;
+        let mut new_buckets = vec![None; new_cap];
+        for entry in self.buckets.drain(..) {
+            if let Some(k) = entry {
+                let mut idx = flat_bucket_index(k.get(), new_shift);
+                while new_buckets[idx].is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                new_buckets[idx] = Some(k);
+            }
+        }
+        self.buckets = new_buckets;
+        self.shift = new_shift;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timers (4-ary Indexed Min-Heap + Slab)
+// ---------------------------------------------------------------------------
+
+const HEAP_NONE: u32 = u32::MAX;
+
 enum TimerAction {
+    Empty,
     Once(LoopCallback),
     Repeat(IntervalCallback),
     AbortTimeout(AbortSignalId),
 }
 
-struct TimerEntry {
-    fire_at_ms: u64,
+struct TimerSlot {
     interval_ms: Option<u64>,
     nesting_level: u32,
+    /// Current position in `timer_heap`, or `HEAP_NONE` if freed or currently executing.
+    heap_pos: u32,
     action: TimerAction,
+}
+
+#[derive(Clone, Copy)]
+struct TimerHeapNode {
+    fire_at_ms: u64,
+    timer_id: u64,
+    slot: u32,
+}
+
+impl TimerHeapNode {
+    #[inline(always)]
+    fn is_earlier_than(self, other: Self) -> bool {
+        self.fire_at_ms < other.fire_at_ms
+            || (self.fire_at_ms == other.fire_at_ms && self.timer_id < other.timer_id)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -370,9 +662,8 @@ impl AbortSignal {
     /// `AbortSignal.any(signals)`: returns a composite signal that aborts as soon
     /// as any of the input `signals` aborts, preserving the first aborting signal's reason.
     pub fn any(el: &mut EventLoop, signals: &[AbortSignal]) -> Self {
-        let ids: Vec<AbortSignalId> = signals.iter().map(|s| s.id).collect();
         Self {
-            id: el.abort_signal_any(&ids),
+            id: el.abort_signal_any_handles(signals),
         }
     }
 
@@ -425,11 +716,11 @@ pub enum RejectionEvent {
 #[derive(Default)]
 pub struct RejectionTracker {
     /// Rejections created during the current turn that haven't hit a checkpoint yet.
-    pending_unhandled: BTreeMap<PromiseId, String>,
+    pending_unhandled: FlatU64Map<String>,
     /// Insertion order for deterministic `UnhandledRejection` emission.
     pending_order: VecDeque<PromiseId>,
     /// Promises that already emitted `UnhandledRejection` and remain unhandled.
-    reported_unhandled: BTreeSet<PromiseId>,
+    reported_unhandled: FlatU64Set,
     /// Emitted events log.
     events: Vec<RejectionEvent>,
 }
@@ -440,16 +731,24 @@ impl RejectionTracker {
         Self::default()
     }
 
+    #[inline]
+    fn has_pending(&self) -> bool {
+        !self.pending_order.is_empty()
+    }
+
     /// HostPromiseRejectionTracker(`promise`, `"reject"`):
     /// records a rejected promise that currently has no rejection handler.
     pub fn on_reject(&mut self, promise_id: PromiseId, reason: impl Into<String>) {
-        if self.reported_unhandled.contains(&promise_id) {
+        if self.reported_unhandled.contains(promise_id.0) {
             return;
         }
-        if !self.pending_unhandled.contains_key(&promise_id) {
+        if self
+            .pending_unhandled
+            .insert(promise_id.0, reason.into())
+            .is_none()
+        {
             self.pending_order.push_back(promise_id);
         }
-        self.pending_unhandled.insert(promise_id, reason.into());
     }
 
     /// HostPromiseRejectionTracker(`promise`, `"handle"`):
@@ -460,11 +759,11 @@ impl RejectionTracker {
     /// - If caught *after* `UnhandledRejection` was already emitted, emits
     ///   [`RejectionEvent::RejectionHandled`].
     pub fn on_handle(&mut self, promise_id: PromiseId) {
-        if self.pending_unhandled.remove(&promise_id).is_some() {
+        if self.pending_unhandled.remove(promise_id.0).is_some() {
             // Handled before checkpoint — suppress UnhandledRejection completely.
             return;
         }
-        if self.reported_unhandled.remove(&promise_id) {
+        if self.reported_unhandled.remove(promise_id.0) {
             self.events
                 .push(RejectionEvent::RejectionHandled { promise_id });
         }
@@ -474,10 +773,13 @@ impl RejectionTracker {
     /// events. Called automatically at the end of every microtask checkpoint.
     /// Returns the number of newly emitted `UnhandledRejection` events.
     pub fn notify_about_rejected_promises(&mut self) -> usize {
+        if self.pending_order.is_empty() {
+            return 0;
+        }
         let mut emitted = 0usize;
         while let Some(promise_id) = self.pending_order.pop_front() {
-            if let Some(reason) = self.pending_unhandled.remove(&promise_id) {
-                self.reported_unhandled.insert(promise_id);
+            if let Some(reason) = self.pending_unhandled.remove(promise_id.0) {
+                self.reported_unhandled.insert(promise_id.0);
                 self.events
                     .push(RejectionEvent::UnhandledRejection { promise_id, reason });
                 emitted += 1;
@@ -500,13 +802,13 @@ impl RejectionTracker {
     /// Returns `true` if `promise_id` has been reported as unhandled and is still unhandled.
     #[inline]
     pub fn is_reported_unhandled(&self, promise_id: PromiseId) -> bool {
-        self.reported_unhandled.contains(&promise_id)
+        self.reported_unhandled.contains(promise_id.0)
     }
 
     /// Returns `true` if `promise_id` is pending notification at the next microtask checkpoint.
     #[inline]
     pub fn is_pending_unhandled(&self, promise_id: PromiseId) -> bool {
-        self.pending_unhandled.contains_key(&promise_id)
+        self.pending_unhandled.contains_key(promise_id.0)
     }
 
     /// Number of currently reported unhandled rejections that have not yet been handled.
@@ -526,6 +828,9 @@ impl RejectionTracker {
 pub struct EventLoop {
     // Priority task queues indexed by TaskSource::index()
     task_queues: [VecDeque<Macrotask>; TaskSource::COUNT],
+    // Bitmask of non-empty task queues (bit i set iff !task_queues[i].is_empty())
+    ready_mask: u8,
+    total_pending_tasks: usize,
     // Consecutive turns each queue has waited while ready
     turns_waiting: [u32; TaskSource::COUNT],
     // Burst tracking for fair priority scheduling
@@ -538,19 +843,21 @@ pub struct EventLoop {
     performing_microtask_checkpoint: bool,
     max_microtasks_per_checkpoint: usize,
 
-    // Virtual monotonic clock & timers
+    // Virtual monotonic clock & 4-ary indexed min-heap timer engine
     now_ms: u64,
     timer_nesting_level: u32,
-    timers: BTreeMap<TimerId, TimerEntry>,
-    /// Deterministic firing schedule keyed by `(fire_at_ms, timer_id)`.
-    timer_schedule: BTreeSet<(u64, TimerId)>,
+    timer_slots: Vec<TimerSlot>,
+    free_timer_slots: Vec<u32>,
+    timer_heap: Vec<TimerHeapNode>,
+    timer_index: FlatU64Map<u32>,
+    active_timers: usize,
     running_timer_id: Option<TimerId>,
     running_timer_cancelled: bool,
     max_timer_firings_per_advance: usize,
 
-    // AbortController / AbortSignal registry
-    controllers: BTreeMap<AbortControllerId, AbortSignalId>,
-    signals: BTreeMap<AbortSignalId, AbortSignalState>,
+    // O(1) direct-indexed AbortController / AbortSignal registry (ID 1 -> index 0)
+    controllers: Vec<AbortSignalId>,
+    signals: Vec<AbortSignalState>,
 
     // Unhandled promise rejection tracker
     rejection_tracker: RejectionTracker,
@@ -558,8 +865,6 @@ pub struct EventLoop {
     // Monotonic ID generators
     next_task_id: u64,
     next_timer_id: u64,
-    next_controller_id: u64,
-    next_signal_id: u64,
 
     // Telemetry
     stats: EventLoopStats,
@@ -582,6 +887,8 @@ impl EventLoop {
                 VecDeque::new(),
                 VecDeque::new(),
             ],
+            ready_mask: 0,
+            total_pending_tasks: 0,
             turns_waiting: [0; TaskSource::COUNT],
             last_dispatched_source: None,
             consecutive_from_source: 0,
@@ -591,18 +898,19 @@ impl EventLoop {
             max_microtasks_per_checkpoint: MAX_MICROTASKS_PER_CHECKPOINT,
             now_ms: 0,
             timer_nesting_level: 0,
-            timers: BTreeMap::new(),
-            timer_schedule: BTreeSet::new(),
+            timer_slots: Vec::new(),
+            free_timer_slots: Vec::new(),
+            timer_heap: Vec::new(),
+            timer_index: FlatU64Map::new(),
+            active_timers: 0,
             running_timer_id: None,
             running_timer_cancelled: false,
             max_timer_firings_per_advance: DEFAULT_MAX_TIMER_FIRINGS_PER_ADVANCE,
-            controllers: BTreeMap::new(),
-            signals: BTreeMap::new(),
+            controllers: Vec::new(),
+            signals: Vec::new(),
             rejection_tracker: RejectionTracker::new(),
             next_task_id: 1,
             next_timer_id: 1,
-            next_controller_id: 1,
-            next_signal_id: 1,
             stats: EventLoopStats::default(),
         }
     }
@@ -642,8 +950,9 @@ impl EventLoop {
     }
 
     /// Total queued macrotasks across all [`TaskSource`] queues.
+    #[inline]
     pub fn pending_task_count(&self) -> usize {
-        self.task_queues.iter().map(VecDeque::len).sum()
+        self.total_pending_tasks
     }
 
     /// Queued macrotasks in a specific [`TaskSource`] queue.
@@ -661,7 +970,7 @@ impl EventLoop {
     /// Number of currently active (scheduled, uncancelled) timers.
     #[inline]
     pub fn active_timer_count(&self) -> usize {
-        self.timers.len()
+        self.active_timers
     }
 
     /// Cumulative event loop telemetry.
@@ -693,74 +1002,69 @@ impl EventLoop {
     {
         let id = TaskId(self.next_task_id);
         self.next_task_id += 1;
-        self.task_queues[source.index()].push_back(Macrotask {
+        let idx = source.index();
+        self.task_queues[idx].push_back(Macrotask {
             id,
             source,
             nesting_level: 0,
             callback: Box::new(callback),
         });
+        self.ready_mask |= 1u8 << idx;
+        self.total_pending_tasks += 1;
         id
     }
 
     /// Selects the next non-empty [`TaskSource`] using deterministic fair priority
     /// scheduling with starvation prevention.
+    #[inline]
     fn select_next_source(&mut self) -> Option<TaskSource> {
-        // 1. Starvation prevention: if any non-empty queue has waited >= starvation_limit
-        //    turns, promote the most-starved queue (breaking ties by base priority).
-        let mut starved_pick: Option<(TaskSource, u32)> = None;
-        for source in TaskSource::ALL {
-            let idx = source.index();
-            if !self.task_queues[idx].is_empty() && self.turns_waiting[idx] >= self.starvation_limit
-            {
-                let age = self.turns_waiting[idx];
-                match starved_pick {
-                    None => starved_pick = Some((source, age)),
-                    Some((_, best_age)) if age > best_age => starved_pick = Some((source, age)),
-                    _ => {}
-                }
-            }
-        }
-        if let Some((source, _)) = starved_pick {
-            self.stats.starvation_promotions += 1;
-            return Some(source);
-        }
-
-        // 2. Priority order with burst quantum: pick highest-priority ready queue,
-        //    unless it has already exhausted its consecutive burst quantum and another
-        //    lower-priority queue is ready.
-        let mut ready = [false; TaskSource::COUNT];
-        let mut ready_count = 0usize;
-        for source in TaskSource::ALL {
-            if !self.task_queues[source.index()].is_empty() {
-                ready[source.index()] = true;
-                ready_count += 1;
-            }
-        }
-        if ready_count == 0 {
+        let mask = self.ready_mask;
+        if mask == 0 {
             return None;
         }
 
-        for source in TaskSource::ALL {
-            if !ready[source.index()] {
-                continue;
+        // 1. Starvation prevention: iterate only non-empty queues in base-priority
+        //    order so ties naturally prefer higher base priority.
+        let mut starved_idx: Option<usize> = None;
+        let mut best_age: u32 = 0;
+        let mut bits = mask;
+        while bits != 0 {
+            let idx = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let age = self.turns_waiting[idx];
+            if age >= self.starvation_limit && (starved_idx.is_none() || age > best_age) {
+                starved_idx = Some(idx);
+                best_age = age;
             }
-            let exhausted = self.last_dispatched_source == Some(source)
-                && self.consecutive_from_source >= source.burst_quantum();
-            if exhausted && ready_count > 1 {
-                continue;
-            }
-            return Some(source);
+        }
+        if let Some(idx) = starved_idx {
+            self.stats.starvation_promotions += 1;
+            return Some(TaskSource::ALL[idx]);
         }
 
-        // Fallback: pick first ready source.
-        TaskSource::ALL.into_iter().find(|s| ready[s.index()])
+        // 2. Priority order with burst quantum: exclude the last dispatched source
+        //    when it has exhausted its consecutive quantum and another queue is ready.
+        let mut candidate_mask = mask;
+        if mask.count_ones() > 1 {
+            if let Some(last) = self.last_dispatched_source {
+                if self.consecutive_from_source >= last.burst_quantum() {
+                    candidate_mask &= !(1u8 << last.index());
+                }
+            }
+        }
+        Some(TaskSource::ALL[candidate_mask.trailing_zeros() as usize])
     }
 
     /// Pops the next macrotask according to fair priority scheduling and updates
     /// wait/burst counters.
     fn pop_next_task(&mut self) -> Option<Macrotask> {
         let chosen = self.select_next_source()?;
-        let task = self.task_queues[chosen.index()].pop_front()?;
+        let chosen_idx = chosen.index();
+        let task = self.task_queues[chosen_idx].pop_front()?;
+        self.total_pending_tasks -= 1;
+        if self.task_queues[chosen_idx].is_empty() {
+            self.ready_mask &= !(1u8 << chosen_idx);
+        }
 
         // Update burst tracking
         if self.last_dispatched_source == Some(chosen) {
@@ -770,15 +1074,13 @@ impl EventLoop {
             self.consecutive_from_source = 1;
         }
 
-        // Update starvation ages: reset chosen, age all other non-empty queues
-        for source in TaskSource::ALL {
-            let idx = source.index();
-            if source == chosen {
+        // Update starvation ages: reset chosen & empty queues, age other ready queues.
+        let ready = self.ready_mask;
+        for idx in 0..TaskSource::COUNT {
+            if idx == chosen_idx || (ready & (1u8 << idx)) == 0 {
                 self.turns_waiting[idx] = 0;
-            } else if !self.task_queues[idx].is_empty() {
-                self.turns_waiting[idx] = self.turns_waiting[idx].saturating_add(1);
             } else {
-                self.turns_waiting[idx] = 0;
+                self.turns_waiting[idx] = self.turns_waiting[idx].saturating_add(1);
             }
         }
 
@@ -847,27 +1149,46 @@ impl EventLoop {
             };
         }
 
-        self.performing_microtask_checkpoint = true;
         self.stats.microtask_checkpoints += 1;
+
+        if self.microtask_queue.is_empty() {
+            let unhandled_rejections_reported = if self.rejection_tracker.has_pending() {
+                self.rejection_tracker.notify_about_rejected_promises()
+            } else {
+                0
+            };
+            return MicrotaskCheckpointReport {
+                drained: 0,
+                hit_limit: false,
+                remaining: 0,
+                unhandled_rejections_reported,
+            };
+        }
+
+        self.performing_microtask_checkpoint = true;
 
         let mut drained = 0usize;
         let mut hit_limit = false;
+        let limit = self.max_microtasks_per_checkpoint;
 
-        while let Some(cb) = self.microtask_queue.pop_front() {
-            if drained >= self.max_microtasks_per_checkpoint {
-                // Put it back at the front so no microtask is silently lost.
-                self.microtask_queue.push_front(cb);
+        while !self.microtask_queue.is_empty() {
+            if drained >= limit {
                 hit_limit = true;
                 self.stats.microtask_limit_hits += 1;
                 break;
             }
-            cb(self);
-            drained += 1;
-            self.stats.microtasks_executed += 1;
+            if let Some(cb) = self.microtask_queue.pop_front() {
+                cb(self);
+                drained += 1;
+                self.stats.microtasks_executed += 1;
+            }
         }
 
-        let unhandled_rejections_reported =
-            self.rejection_tracker.notify_about_rejected_promises();
+        let unhandled_rejections_reported = if self.rejection_tracker.has_pending() {
+            self.rejection_tracker.notify_about_rejected_promises()
+        } else {
+            0
+        };
 
         self.performing_microtask_checkpoint = false;
 
@@ -877,6 +1198,137 @@ impl EventLoop {
             remaining: self.microtask_queue.len(),
             unhandled_rejections_reported,
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4-ary Indexed Min-Heap Primitives (O(log_4 N) insert / pop / cancel)
+    // -----------------------------------------------------------------------
+
+    #[inline]
+    fn heap_sift_up(&mut self, mut pos: usize) {
+        let node = self.timer_heap[pos];
+        while pos > 0 {
+            let parent = (pos - 1) >> 2;
+            let parent_node = self.timer_heap[parent];
+            if node.is_earlier_than(parent_node) {
+                self.timer_heap[pos] = parent_node;
+                self.timer_slots[parent_node.slot as usize].heap_pos = pos as u32;
+                pos = parent;
+            } else {
+                break;
+            }
+        }
+        self.timer_heap[pos] = node;
+        self.timer_slots[node.slot as usize].heap_pos = pos as u32;
+    }
+
+    #[inline]
+    fn heap_sift_down(&mut self, mut pos: usize) {
+        let len = self.timer_heap.len();
+        let node = self.timer_heap[pos];
+        loop {
+            let first = (pos << 2) + 1;
+            if first >= len {
+                break;
+            }
+            let mut best = first;
+            let mut best_node = self.timer_heap[first];
+            let end = (first + 4).min(len);
+            let mut c = first + 1;
+            while c < end {
+                let cand = self.timer_heap[c];
+                if cand.is_earlier_than(best_node) {
+                    best = c;
+                    best_node = cand;
+                }
+                c += 1;
+            }
+            if best_node.is_earlier_than(node) {
+                self.timer_heap[pos] = best_node;
+                self.timer_slots[best_node.slot as usize].heap_pos = pos as u32;
+                pos = best;
+            } else {
+                break;
+            }
+        }
+        self.timer_heap[pos] = node;
+        self.timer_slots[node.slot as usize].heap_pos = pos as u32;
+    }
+
+    #[inline]
+    fn heap_push(&mut self, node: TimerHeapNode) {
+        let pos = self.timer_heap.len();
+        self.timer_heap.push(node);
+        self.heap_sift_up(pos);
+    }
+
+    #[inline]
+    fn heap_pop(&mut self) -> Option<TimerHeapNode> {
+        if self.timer_heap.is_empty() {
+            return None;
+        }
+        let top = self.timer_heap[0];
+        self.timer_slots[top.slot as usize].heap_pos = HEAP_NONE;
+        let last = self.timer_heap.pop().unwrap();
+        if !self.timer_heap.is_empty() {
+            self.timer_heap[0] = last;
+            self.heap_sift_down(0);
+        }
+        Some(top)
+    }
+
+    #[inline]
+    fn heap_remove_at(&mut self, pos: usize) {
+        let removed = self.timer_heap[pos];
+        self.timer_slots[removed.slot as usize].heap_pos = HEAP_NONE;
+        let last = self.timer_heap.pop().unwrap();
+        if pos < self.timer_heap.len() {
+            self.timer_heap[pos] = last;
+            if pos > 0 && last.is_earlier_than(self.timer_heap[(pos - 1) >> 2]) {
+                self.heap_sift_up(pos);
+            } else {
+                self.heap_sift_down(pos);
+            }
+        }
+    }
+
+    #[inline]
+    fn alloc_timer_slot(&mut self, slot_data: TimerSlot) -> u32 {
+        if let Some(idx) = self.free_timer_slots.pop() {
+            self.timer_slots[idx as usize] = slot_data;
+            idx
+        } else {
+            let idx = self.timer_slots.len() as u32;
+            self.timer_slots.push(slot_data);
+            idx
+        }
+    }
+
+    #[inline]
+    fn schedule_timer_entry(
+        &mut self,
+        fire_at_ms: u64,
+        interval_ms: Option<u64>,
+        nesting_level: u32,
+        action: TimerAction,
+    ) -> TimerId {
+        let id = TimerId(self.next_timer_id);
+        self.next_timer_id += 1;
+
+        let slot = self.alloc_timer_slot(TimerSlot {
+            interval_ms,
+            nesting_level,
+            heap_pos: HEAP_NONE,
+            action,
+        });
+        self.timer_index.insert(id.0, slot);
+        self.heap_push(TimerHeapNode {
+            fire_at_ms,
+            timer_id: id.0,
+            slot,
+        });
+        self.active_timers += 1;
+        id
     }
 
     // -----------------------------------------------------------------------
@@ -907,21 +1359,13 @@ impl EventLoop {
         F: FnOnce(&mut EventLoop) + 'static,
     {
         let (nesting_level, effective_delay) = self.compute_timer_schedule(delay_ms);
-        let id = TimerId(self.next_timer_id);
-        self.next_timer_id += 1;
         let fire_at_ms = self.now_ms.saturating_add(effective_delay);
-
-        self.timer_schedule.insert((fire_at_ms, id));
-        self.timers.insert(
-            id,
-            TimerEntry {
-                fire_at_ms,
-                interval_ms: None,
-                nesting_level,
-                action: TimerAction::Once(Box::new(callback)),
-            },
-        );
-        id
+        self.schedule_timer_entry(
+            fire_at_ms,
+            None,
+            nesting_level,
+            TimerAction::Once(Box::new(callback)),
+        )
     }
 
     /// Schedules a repeating timer (`setInterval`).
@@ -933,21 +1377,13 @@ impl EventLoop {
         F: FnMut(&mut EventLoop) + 'static,
     {
         let (nesting_level, effective_delay) = self.compute_timer_schedule(interval_ms);
-        let id = TimerId(self.next_timer_id);
-        self.next_timer_id += 1;
         let fire_at_ms = self.now_ms.saturating_add(effective_delay);
-
-        self.timer_schedule.insert((fire_at_ms, id));
-        self.timers.insert(
-            id,
-            TimerEntry {
-                fire_at_ms,
-                interval_ms: Some(interval_ms),
-                nesting_level,
-                action: TimerAction::Repeat(Box::new(callback)),
-            },
-        );
-        id
+        self.schedule_timer_entry(
+            fire_at_ms,
+            Some(interval_ms),
+            nesting_level,
+            TimerAction::Repeat(Box::new(callback)),
+        )
     }
 
     /// Cancels a timer scheduled by `set_timeout` or `set_interval`.
@@ -960,12 +1396,20 @@ impl EventLoop {
             }
             return false;
         }
-        if let Some(entry) = self.timers.remove(&id) {
-            self.timer_schedule.remove(&(entry.fire_at_ms, id));
-            true
-        } else {
-            false
+        let Some(&slot_idx) = self.timer_index.get(id.0) else {
+            return false;
+        };
+        let heap_pos = self.timer_slots[slot_idx as usize].heap_pos;
+        if heap_pos == HEAP_NONE {
+            // Currently executing in an outer frame; matches baseline where it was removed.
+            return false;
         }
+        self.timer_index.remove(id.0);
+        self.heap_remove_at(heap_pos as usize);
+        self.timer_slots[slot_idx as usize].action = TimerAction::Empty;
+        self.free_timer_slots.push(slot_idx);
+        self.active_timers -= 1;
+        true
     }
 
     /// Cancels a repeating timer (shares the same ID space as [`Self::clear_timeout`]).
@@ -987,21 +1431,28 @@ impl EventLoop {
         let mut report = AdvanceReport::default();
 
         loop {
-            let next_due = match self.timer_schedule.iter().next().copied() {
-                Some((fire_at, id)) if fire_at <= target_ms => (fire_at, id),
-                _ => break,
+            let Some(&top) = self.timer_heap.first() else {
+                break;
             };
+            if top.fire_at_ms > target_ms {
+                break;
+            }
 
             if report.timers_fired >= self.max_timer_firings_per_advance {
                 report.hit_timer_firing_limit = true;
                 break;
             }
 
-            let (fire_at, id) = next_due;
-            self.timer_schedule.remove(&(fire_at, id));
-            let Some(entry) = self.timers.remove(&id) else {
-                continue;
-            };
+            let popped = self.heap_pop().unwrap();
+            let fire_at = popped.fire_at_ms;
+            let id = TimerId(popped.timer_id);
+            let slot_idx = popped.slot;
+
+            self.active_timers -= 1;
+            let slot_ref = &mut self.timer_slots[slot_idx as usize];
+            let entry_nesting = slot_ref.nesting_level;
+            let entry_interval = slot_ref.interval_ms;
+            let action = core::mem::replace(&mut slot_ref.action, TimerAction::Empty);
 
             // Advance monotonic clock to the exact scheduled firing timestamp.
             if fire_at > self.now_ms {
@@ -1012,19 +1463,22 @@ impl EventLoop {
             let prev_running_id = self.running_timer_id;
             let prev_running_cancelled = self.running_timer_cancelled;
 
-            self.timer_nesting_level = entry.nesting_level;
+            self.timer_nesting_level = entry_nesting;
             self.running_timer_id = Some(id);
             self.running_timer_cancelled = false;
 
-            match entry.action {
+            match action {
                 TimerAction::Once(cb) => {
+                    // Free slot and ID mapping immediately so child timers can reuse it.
+                    self.timer_index.remove(id.0);
+                    self.free_timer_slots.push(slot_idx);
                     cb(self);
                 }
                 TimerAction::Repeat(mut cb) => {
                     cb(self);
                     if !self.running_timer_cancelled {
-                        let next_nesting = entry.nesting_level.saturating_add(1);
-                        let base_interval = entry.interval_ms.unwrap_or(0);
+                        let next_nesting = entry_nesting.saturating_add(1);
+                        let base_interval = entry_interval.unwrap_or(0);
                         let effective_interval = if next_nesting > HTML_TIMER_NESTING_THRESHOLD
                             && base_interval < HTML_TIMER_MIN_NESTED_DELAY_MS
                         {
@@ -1033,23 +1487,30 @@ impl EventLoop {
                             base_interval
                         };
                         // Anchor to `fire_at` to prevent drift accumulation across steps.
-                        let next_fire_at = fire_at.saturating_add(effective_interval).max(self.now_ms);
-                        self.timer_schedule.insert((next_fire_at, id));
-                        self.timers.insert(
-                            id,
-                            TimerEntry {
-                                fire_at_ms: next_fire_at,
-                                interval_ms: Some(base_interval),
-                                nesting_level: next_nesting,
-                                action: TimerAction::Repeat(cb),
-                            },
-                        );
+                        let next_fire_at =
+                            fire_at.saturating_add(effective_interval).max(self.now_ms);
+                        // Reuse the existing slot and ID mapping in-place.
+                        let slot_ref = &mut self.timer_slots[slot_idx as usize];
+                        slot_ref.nesting_level = next_nesting;
+                        slot_ref.action = TimerAction::Repeat(cb);
+                        self.heap_push(TimerHeapNode {
+                            fire_at_ms: next_fire_at,
+                            timer_id: id.0,
+                            slot: slot_idx,
+                        });
+                        self.active_timers += 1;
+                    } else {
+                        self.timer_index.remove(id.0);
+                        self.free_timer_slots.push(slot_idx);
                     }
                 }
                 TimerAction::AbortTimeout(signal_id) => {
-                    let delay = entry.interval_ms.unwrap_or(0);
+                    self.timer_index.remove(id.0);
+                    self.free_timer_slots.push(slot_idx);
+                    let delay = entry_interval.unwrap_or(0);
                     self.abort_signal_internal(signal_id, AbortReason::timeout(delay));
                 }
+                TimerAction::Empty => {}
             }
 
             self.timer_nesting_level = prev_nesting;
@@ -1059,10 +1520,17 @@ impl EventLoop {
             report.timers_fired += 1;
             self.stats.timers_fired += 1;
 
-            let cp = self.perform_microtask_checkpoint();
-            report.microtasks_drained += cp.drained;
-            if cp.hit_limit {
-                report.hit_microtask_limit = true;
+            if self.microtask_queue.is_empty()
+                && !self.performing_microtask_checkpoint
+                && !self.rejection_tracker.has_pending()
+            {
+                self.stats.microtask_checkpoints += 1;
+            } else {
+                let cp = self.perform_microtask_checkpoint();
+                report.microtasks_drained += cp.drained;
+                if cp.hit_limit {
+                    report.hit_microtask_limit = true;
+                }
             }
         }
 
@@ -1074,22 +1542,37 @@ impl EventLoop {
     }
 
     // -----------------------------------------------------------------------
-    // AbortController & AbortSignal Registry
+    // AbortController & AbortSignal Registry (O(1) Direct-Indexed Storage)
     // -----------------------------------------------------------------------
+
+    #[inline]
+    fn signal_index(signal_id: AbortSignalId) -> Option<usize> {
+        signal_id
+            .0
+            .checked_sub(1)
+            .and_then(|i| usize::try_from(i).ok())
+    }
+
+    #[inline]
+    fn controller_index(controller_id: AbortControllerId) -> Option<usize> {
+        controller_id
+            .0
+            .checked_sub(1)
+            .and_then(|i| usize::try_from(i).ok())
+    }
 
     /// Creates a new `AbortController` and its paired `AbortSignal`.
     pub fn create_abort_controller(&mut self) -> (AbortControllerId, AbortSignalId) {
-        let controller_id = AbortControllerId(self.next_controller_id);
-        self.next_controller_id += 1;
         let signal_id = self.alloc_signal(AbortSignalState::new());
-        self.controllers.insert(controller_id, signal_id);
+        let controller_id = AbortControllerId((self.controllers.len() as u64) + 1);
+        self.controllers.push(signal_id);
         (controller_id, signal_id)
     }
 
+    #[inline]
     fn alloc_signal(&mut self, state: AbortSignalState) -> AbortSignalId {
-        let id = AbortSignalId(self.next_signal_id);
-        self.next_signal_id += 1;
-        self.signals.insert(id, state);
+        let id = AbortSignalId((self.signals.len() as u64) + 1);
+        self.signals.push(state);
         id
     }
 
@@ -1100,7 +1583,9 @@ impl EventLoop {
         controller_id: AbortControllerId,
         reason: Option<AbortReason>,
     ) -> bool {
-        let Some(&signal_id) = self.controllers.get(&controller_id) else {
+        let Some(&signal_id) = Self::controller_index(controller_id)
+            .and_then(|idx| self.controllers.get(idx))
+        else {
             return false;
         };
         self.abort_signal_internal(signal_id, reason.unwrap_or_else(AbortReason::default_abort))
@@ -1116,25 +1601,44 @@ impl EventLoop {
     /// [`AbortReason::TimeoutError`] after `delay_ms` milliseconds on the virtual clock.
     pub fn abort_signal_timeout(&mut self, delay_ms: u64) -> AbortSignalId {
         let signal_id = self.alloc_signal(AbortSignalState::new());
-        let timer_id = TimerId(self.next_timer_id);
-        self.next_timer_id += 1;
         let fire_at_ms = self.now_ms.saturating_add(delay_ms);
-
-        self.timer_schedule.insert((fire_at_ms, timer_id));
-        self.timers.insert(
-            timer_id,
-            TimerEntry {
-                fire_at_ms,
-                // Store requested delay for informative TimeoutError message.
-                interval_ms: Some(delay_ms),
-                nesting_level: 1,
-                action: TimerAction::AbortTimeout(signal_id),
-            },
+        let timer_id = self.schedule_timer_entry(
+            fire_at_ms,
+            // Store requested delay for informative TimeoutError message.
+            Some(delay_ms),
+            1,
+            TimerAction::AbortTimeout(signal_id),
         );
-        if let Some(state) = self.signals.get_mut(&signal_id) {
-            state.timeout_timer = Some(timer_id);
+        if let Some(idx) = Self::signal_index(signal_id) {
+            self.signals[idx].timeout_timer = Some(timer_id);
         }
         signal_id
+    }
+
+    fn abort_signal_any_handles(&mut self, signals: &[AbortSignal]) -> AbortSignalId {
+        for s in signals {
+            if let Some(state) = Self::signal_index(s.id).and_then(|i| self.signals.get(i)) {
+                if state.aborted {
+                    let reason = state
+                        .reason
+                        .clone()
+                        .unwrap_or_else(AbortReason::default_abort);
+                    return self.alloc_signal(AbortSignalState::new_aborted(reason));
+                }
+            }
+        }
+
+        let composite_id = self.alloc_signal(AbortSignalState::new());
+        for s in signals {
+            if let Some(state) = Self::signal_index(s.id).and_then(|i| self.signals.get_mut(i)) {
+                // `composite_id` is freshly allocated and strictly greater than all previous IDs,
+                // so a duplicate in `signals` can only appear as the last element.
+                if state.dependents.last() != Some(&composite_id) {
+                    state.dependents.push(composite_id);
+                }
+            }
+        }
+        composite_id
     }
 
     /// `AbortSignal.any(signals)`: creates a composite signal that aborts as soon
@@ -1142,7 +1646,7 @@ impl EventLoop {
     /// signal is immediately aborted with the first already-aborted input's reason.
     pub fn abort_signal_any(&mut self, signals: &[AbortSignalId]) -> AbortSignalId {
         for &sid in signals {
-            if let Some(state) = self.signals.get(&sid) {
+            if let Some(state) = Self::signal_index(sid).and_then(|i| self.signals.get(i)) {
                 if state.aborted {
                     let reason = state
                         .reason
@@ -1155,8 +1659,8 @@ impl EventLoop {
 
         let composite_id = self.alloc_signal(AbortSignalState::new());
         for &sid in signals {
-            if let Some(state) = self.signals.get_mut(&sid) {
-                if !state.dependents.contains(&composite_id) {
+            if let Some(state) = Self::signal_index(sid).and_then(|i| self.signals.get_mut(i)) {
+                if state.dependents.last() != Some(&composite_id) {
                     state.dependents.push(composite_id);
                 }
             }
@@ -1165,18 +1669,25 @@ impl EventLoop {
     }
 
     /// Returns `true` if `signal_id` is aborted.
+    #[inline]
     pub fn signal_aborted(&self, signal_id: AbortSignalId) -> bool {
-        self.signals.get(&signal_id).is_some_and(|s| s.aborted)
+        Self::signal_index(signal_id)
+            .and_then(|i| self.signals.get(i))
+            .is_some_and(|s| s.aborted)
     }
 
     /// Returns the abort reason for `signal_id`, if aborted.
+    #[inline]
     pub fn signal_reason(&self, signal_id: AbortSignalId) -> Option<&AbortReason> {
-        self.signals.get(&signal_id).and_then(|s| s.reason.as_ref())
+        Self::signal_index(signal_id)
+            .and_then(|i| self.signals.get(i))
+            .and_then(|s| s.reason.as_ref())
     }
 
     /// Returns `Err(reason)` if `signal_id` is aborted, or `Ok(())` otherwise.
+    #[inline]
     pub fn signal_throw_if_aborted(&self, signal_id: AbortSignalId) -> Result<(), AbortReason> {
-        if let Some(state) = self.signals.get(&signal_id) {
+        if let Some(state) = Self::signal_index(signal_id).and_then(|i| self.signals.get(i)) {
             if state.aborted {
                 return Err(state
                     .reason
@@ -1192,7 +1703,7 @@ impl EventLoop {
     where
         F: FnOnce(&AbortReason) + 'static,
     {
-        if let Some(state) = self.signals.get_mut(&signal_id) {
+        if let Some(state) = Self::signal_index(signal_id).and_then(|i| self.signals.get_mut(i)) {
             if !state.aborted {
                 state.listeners.push(Box::new(listener));
             }
@@ -1200,10 +1711,13 @@ impl EventLoop {
     }
 
     /// Synchronously transitions `signal_id` to aborted, fires its listeners in
-    /// registration order, and propagates the abort to all dependent composite signals.
+    /// registration order, and propagates iteratively (preorder DFS, O(1) Rust stack)
+    /// to all dependent composite signals.
     fn abort_signal_internal(&mut self, signal_id: AbortSignalId, reason: AbortReason) -> bool {
         let (listeners, dependents, timeout_timer) = {
-            let Some(state) = self.signals.get_mut(&signal_id) else {
+            let Some(state) =
+                Self::signal_index(signal_id).and_then(|i| self.signals.get_mut(i))
+            else {
                 return false;
             };
             if state.aborted {
@@ -1225,9 +1739,43 @@ impl EventLoop {
             listener(&reason);
         }
 
-        // Propagate synchronously (breadth-first / registration order) to dependent `any` signals.
-        for dep_id in dependents {
-            self.abort_signal_internal(dep_id, reason.clone());
+        if dependents.is_empty() {
+            return true;
+        }
+
+        // Iterative preorder DFS avoids Rust stack overflow on deep AbortSignal::any chains
+        // while preserving exact listener invocation order.
+        let mut stack = dependents;
+        stack.reverse();
+        while let Some(dep_id) = stack.pop() {
+            let (dep_listeners, dep_dependents, dep_timer) = {
+                let Some(state) =
+                    Self::signal_index(dep_id).and_then(|i| self.signals.get_mut(i))
+                else {
+                    continue;
+                };
+                if state.aborted {
+                    continue;
+                }
+                state.aborted = true;
+                state.reason = Some(reason.clone());
+                let listeners = core::mem::take(&mut state.listeners);
+                let dependents = core::mem::take(&mut state.dependents);
+                let timeout_timer = state.timeout_timer.take();
+                (listeners, dependents, timeout_timer)
+            };
+
+            if let Some(tid) = dep_timer {
+                let _ = self.clear_timeout(tid);
+            }
+
+            for listener in dep_listeners {
+                listener(&reason);
+            }
+
+            if !dep_dependents.is_empty() {
+                stack.extend(dep_dependents.into_iter().rev());
+            }
         }
 
         true
@@ -1260,15 +1808,14 @@ fn push_u64_decimal(out: &mut String, mut value: u64) {
         return;
     }
     let mut buf = [0u8; 20];
-    let mut len = 0usize;
+    let mut pos = buf.len();
     while value > 0 {
-        buf[len] = b'0' + (value % 10) as u8;
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
         value /= 10;
-        len += 1;
     }
-    while len > 0 {
-        len -= 1;
-        out.push(buf[len] as char);
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
     }
 }
 
