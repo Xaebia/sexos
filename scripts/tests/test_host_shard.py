@@ -419,7 +419,9 @@ class TestHostShardPartitionAndBaseline(unittest.TestCase):
 
         # Every newly added blind crate must exist in workspace, contain #[test]s,
         # avoid host-broken `sex-app` default `heap` feature, and appear in planned commands.
-        self.assertEqual(len(host_shard.ADDED_BLIND_CRATES), 10)
+        self.assertEqual(len(host_shard.ADDED_BLIND_CRATES), 52)
+        self.assertEqual(list(host_shard.ADDED_BLIND_CRATES), sorted(host_shard.ADDED_BLIND_CRATES))
+        self.assertIn("zebra-satin", host_shard.ADDED_BLIND_CRATES)
         total_new_tests = 0
         for pkg in host_shard.ADDED_BLIND_CRATES:
             self.assertIn(pkg, ws, f"blind crate {pkg!r} missing from workspace")
@@ -444,13 +446,37 @@ class TestHostShardPartitionAndBaseline(unittest.TestCase):
                 rf"(?:-p|--package)\s+{re.escape(pkg)}\b",
                 f"blind crate {pkg!r} missing from planned cargo test commands",
             )
-        self.assertGreaterEqual(total_new_tests, 120)
+        self.assertGreaterEqual(total_new_tests, 1050)
+
+        # zebra-satin was re-enabled after #2199 fixed sim_model.rs greedy batch stop
+        # selection; verify it runs in release mode (batched) with zero --skip flags.
+        zebra_dir, _ = ws["zebra-satin"]
+        sim_model = (zebra_dir / "tests" / "sim_model.rs").read_text(encoding="utf-8")
+        self.assertIn("fn greedy_batch_16_matches_sequential_on_simulated_gpu()", sim_model)
+        self.assertIn("assert_eq!(res2.ran, stop_idx + 1);", sim_model)
+        s0_release_cmds = "\n".join(
+            u.command for u in host_shard.build_execution_plan(0) if "--release" in u.command
+        )
+        self.assertIn("-p zebra-satin", s0_release_cmds)
+        self.assertNotIn("--skip", all_cmds)
 
         # Verify each excluded crate's documented exclusion condition still holds (drift guard).
         self.assertEqual(
             set(host_shard.EXCLUDED_BLIND_CRATES),
-            {"sex-gamepad", "sex-sdl", "qupid-player", "zebra-satin"},
+            {
+                "sex-gamepad",
+                "sex-sdl",
+                "qupid-player",
+                "sex-app",
+                "sex-crossdress-vk",
+                "sex-libc",
+                "sex-std",
+                "sexshop",
+                "tether-bridge",
+            },
         )
+        self.assertTrue(set(host_shard.ADDED_BLIND_CRATES).isdisjoint(host_shard.EXCLUDED_BLIND_CRATES))
+
         self.assertNotIn("sex-gamepad", ws)
         self.assertTrue((ROOT / "scripts" / "tests" / "test_sex_gamepad.py").is_file())
 
@@ -462,23 +488,46 @@ class TestHostShardPartitionAndBaseline(unittest.TestCase):
         qupid_sex_app = (qupid_toml.get("dependencies") or {}).get("sex-app", {})
         self.assertIsNot(qupid_sex_app.get("default-features"), False)
 
-        # zebra-satin is explicitly excluded (never silently test-skipped) until its
-        # pre-existing sim_model.rs:457 greedy-batch failure is fixed at the root.
-        zebra_dir, _ = ws["zebra-satin"]
-        sim_model = (zebra_dir / "tests" / "sim_model.rs").read_text(encoding="utf-8")
-        self.assertIn("fn greedy_batch_16_matches_sequential_on_simulated_gpu()", sim_model)
-        self.assertIn("assert_eq!(res2.ran, stop_idx + 1);", sim_model)
-        self.assertNotIn("-p zebra-satin", all_cmds)
-        self.assertNotIn("--skip", all_cmds)
+        sex_app_dir, sex_app_toml = ws["sex-app"]
+        self.assertIn("heap", (sex_app_toml.get("features") or {}).get("default", []))
+        self.assertIn("core::arch::asm!", (sex_app_dir / "src" / "lib.rs").read_text(encoding="utf-8"))
+
+        for x86_pal in ("sex-libc", "sex-std"):
+            _, pal_toml = ws[x86_pal]
+            self.assertIn("sex-app", pal_toml.get("dependencies") or {})
+
+        vk_dir, _ = ws["sex-crossdress-vk"]
+        self.assertIn(
+            'target_os = "linux"',
+            (vk_dir / "tests" / "cell.rs").read_text(encoding="utf-8"),
+        )
+
+        self.assertIn("sexshop", ws)
+        tb_dir, _ = ws["tether-bridge"]
+        self.assertIn(
+            "fn answers_find_for_app_only()",
+            (tb_dir / "src" / "discovery.rs").read_text(encoding="utf-8"),
+        )
+
+        for excl in host_shard.EXCLUDED_BLIND_CRATES:
+            self.assertNotRegex(
+                all_cmds,
+                rf"(?:-p|--package)\s+{re.escape(excl)}\b",
+                f"excluded crate {excl!r} unexpectedly appears in planned commands",
+            )
 
     def test_cli_list_dry_run_json_and_validation(self) -> None:
         script = str(ROOT / "scripts" / "ci" / "host_shard.py")
+        # --verify
+        v = subprocess.run([sys.executable, script, "--verify"], capture_output=True, text=True, check=True)
+        self.assertIn("VERIFY OK:", v.stdout)
+
         # --json
         j = subprocess.run([sys.executable, script, "--json"], capture_output=True, text=True, check=True)
         data = json.loads(j.stdout)
         self.assertEqual(data["shard_count"], 4)
         self.assertEqual(data["total_baseline_steps"], 129)
-        self.assertEqual(data["total_blind_crate_steps"], 10)
+        self.assertEqual(data["total_blind_crate_steps"], 52)
         self.assertEqual(set(data["shards"]), {"0", "1", "2", "3"})
 
         # --list
