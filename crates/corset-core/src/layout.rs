@@ -37,11 +37,38 @@ impl Default for Crc32 {
 }
 
 /// Computes the IEEE 802.3 CRC-32 checksum of `data`.
+#[inline]
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = Crc32::new();
-    c.update(data);
-    c.finish()
+    crc32fast::hash(data)
 }
+
+const HEX_PAIRS: [[u8; 2]; 256] = {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut table = [[0u8; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = [DIGITS[i >> 4], DIGITS[i & 0x0F]];
+        i += 1;
+    }
+    table
+};
+
+/// Branchless ASCII hex decode table; maps all non-hex bytes (including >= 0x7F) to 0xFF.
+const HEX_DECODE_LUT: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    let mut i = 0;
+    while i < 10 {
+        table[(b'0' as usize) + i] = i as u8;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 6 {
+        table[(b'a' as usize) + i] = (10 + i) as u8;
+        table[(b'A' as usize) + i] = (10 + i) as u8;
+        i += 1;
+    }
+    table
+};
 
 // -----------------------------------------------------------------------------
 // GUID Definition & Constants
@@ -89,21 +116,38 @@ impl Guid {
         Guid(bytes)
     }
 
+    #[inline]
+    fn format_hyphenated_bytes(&self) -> [u8; 36] {
+        let b = &self.0;
+        let p0 = HEX_PAIRS[b[3] as usize];
+        let p1 = HEX_PAIRS[b[2] as usize];
+        let p2 = HEX_PAIRS[b[1] as usize];
+        let p3 = HEX_PAIRS[b[0] as usize];
+        let p4 = HEX_PAIRS[b[5] as usize];
+        let p5 = HEX_PAIRS[b[4] as usize];
+        let p6 = HEX_PAIRS[b[7] as usize];
+        let p7 = HEX_PAIRS[b[6] as usize];
+        let p8 = HEX_PAIRS[b[8] as usize];
+        let p9 = HEX_PAIRS[b[9] as usize];
+        let p10 = HEX_PAIRS[b[10] as usize];
+        let p11 = HEX_PAIRS[b[11] as usize];
+        let p12 = HEX_PAIRS[b[12] as usize];
+        let p13 = HEX_PAIRS[b[13] as usize];
+        let p14 = HEX_PAIRS[b[14] as usize];
+        let p15 = HEX_PAIRS[b[15] as usize];
+        [
+            p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1], b'-',
+            p4[0], p4[1], p5[0], p5[1], b'-',
+            p6[0], p6[1], p7[0], p7[1], b'-',
+            p8[0], p8[1], p9[0], p9[1], b'-',
+            p10[0], p10[1], p11[0], p11[1], p12[0], p12[1],
+            p13[0], p13[1], p14[0], p14[1], p15[0], p15[1],
+        ]
+    }
+
     /// Formats as standard canonical string `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
     pub fn to_hyphenated(&self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let b = &self.0;
-        let order = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
-        let mut out = [b'-'; 36];
-        let mut at = 0;
-        for (i, &idx) in order.iter().enumerate() {
-            if matches!(i, 4 | 6 | 8 | 10) {
-                at += 1;
-            }
-            out[at] = HEX[(b[idx] >> 4) as usize];
-            out[at + 1] = HEX[(b[idx] & 15) as usize];
-            at += 2;
-        }
+        let out = self.format_hyphenated_bytes();
         let s = core::str::from_utf8(&out).unwrap_or("00000000-0000-0000-0000-000000000000");
         s.to_string()
     }
@@ -118,44 +162,45 @@ impl Guid {
         if b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
             return Err(CorsetError::InvalidParameter("invalid GUID hyphen placement"));
         }
-        let hex_val = |c: u8| -> Result<u8, CorsetError> {
-            match c {
-                b'0'..=b'9' => Ok(c - b'0'),
-                b'a'..=b'f' => Ok(c - b'a' + 10),
-                b'A'..=b'F' => Ok(c - b'A' + 10),
-                _ => Err(CorsetError::InvalidParameter("non-hex character in GUID")),
-            }
-        };
-        let parse_byte = |hi: u8, lo: u8| -> Result<u8, CorsetError> {
-            Ok((hex_val(hi)? << 4) | hex_val(lo)?)
+
+        let mut bad = 0u8;
+        let mut decode = |hi: u8, lo: u8| -> u8 {
+            let h = HEX_DECODE_LUT[hi as usize];
+            let l = HEX_DECODE_LUT[lo as usize];
+            bad |= h | l;
+            (h << 4) | (l & 0x0F)
         };
 
         let mut out = [0u8; 16];
         // Part 1: 4 bytes (little-endian on disk)
-        out[3] = parse_byte(b[0], b[1])?;
-        out[2] = parse_byte(b[2], b[3])?;
-        out[1] = parse_byte(b[4], b[5])?;
-        out[0] = parse_byte(b[6], b[7])?;
+        out[3] = decode(b[0], b[1]);
+        out[2] = decode(b[2], b[3]);
+        out[1] = decode(b[4], b[5]);
+        out[0] = decode(b[6], b[7]);
 
         // Part 2: 2 bytes (little-endian on disk)
-        out[5] = parse_byte(b[9], b[10])?;
-        out[4] = parse_byte(b[11], b[12])?;
+        out[5] = decode(b[9], b[10]);
+        out[4] = decode(b[11], b[12]);
 
         // Part 3: 2 bytes (little-endian on disk)
-        out[7] = parse_byte(b[14], b[15])?;
-        out[6] = parse_byte(b[16], b[17])?;
+        out[7] = decode(b[14], b[15]);
+        out[6] = decode(b[16], b[17]);
 
         // Part 4: 2 bytes (big-endian)
-        out[8] = parse_byte(b[19], b[20])?;
-        out[9] = parse_byte(b[21], b[22])?;
+        out[8] = decode(b[19], b[20]);
+        out[9] = decode(b[21], b[22]);
 
         // Part 5: 6 bytes (big-endian)
-        out[10] = parse_byte(b[24], b[25])?;
-        out[11] = parse_byte(b[26], b[27])?;
-        out[12] = parse_byte(b[28], b[29])?;
-        out[13] = parse_byte(b[30], b[31])?;
-        out[14] = parse_byte(b[32], b[33])?;
-        out[15] = parse_byte(b[34], b[35])?;
+        out[10] = decode(b[24], b[25]);
+        out[11] = decode(b[26], b[27]);
+        out[12] = decode(b[28], b[29]);
+        out[13] = decode(b[30], b[31]);
+        out[14] = decode(b[32], b[33]);
+        out[15] = decode(b[34], b[35]);
+
+        if (bad & 0xF0) != 0 {
+            return Err(CorsetError::InvalidParameter("non-hex character in GUID"));
+        }
 
         Ok(Guid(out))
     }
@@ -190,13 +235,19 @@ impl Guid {
 
 impl fmt::Debug for Guid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Guid({})", self.to_hyphenated())
+        let out = self.format_hyphenated_bytes();
+        let s = core::str::from_utf8(&out).unwrap_or("00000000-0000-0000-0000-000000000000");
+        f.write_str("Guid(")?;
+        f.write_str(s)?;
+        f.write_str(")")
     }
 }
 
 impl fmt::Display for Guid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.to_hyphenated())
+        let out = self.format_hyphenated_bytes();
+        let s = core::str::from_utf8(&out).unwrap_or("00000000-0000-0000-0000-000000000000");
+        f.write_str(s)
     }
 }
 
@@ -433,7 +484,7 @@ impl PartitionEntry {
     /// Number of sectors spanned by this partition.
     pub fn sector_count(&self) -> u64 {
         if self.last_lba >= self.first_lba {
-            self.last_lba - self.first_lba + 1
+            (self.last_lba - self.first_lba).saturating_add(1)
         } else {
             0
         }
@@ -466,18 +517,50 @@ impl PartitionEntry {
         let last_lba = u64::from_le_bytes(raw[40..48].try_into().unwrap());
         let attributes = u64::from_le_bytes(raw[48..56].try_into().unwrap());
 
-        // Decode UTF-16LE partition name (up to 36 u16 characters at 56..128)
-        let mut name_u16 = Vec::new();
-        for chunk in raw[56..128].chunks_exact(2) {
-            let u = u16::from_le_bytes([chunk[0], chunk[1]]);
-            if u == 0 {
-                break;
+        // Decode UTF-16LE partition name (up to 36 u16 code units at 56..128)
+        // with zero stack zeroing on empty/ASCII names and strict b < 0x7F ASCII fast path.
+        let name_bytes = &raw[56..128];
+        let name = if name_bytes[0] == 0 && name_bytes[1] == 0 {
+            String::new()
+        } else {
+            let mut len = 0usize;
+            let mut non_ascii = false;
+            for chunk in name_bytes.chunks_exact(2) {
+                let lo = chunk[0];
+                let hi = chunk[1];
+                if (lo | hi) == 0 {
+                    break;
+                }
+                if hi != 0 || lo >= 0x7F {
+                    non_ascii = true;
+                    break;
+                }
+                len += 1;
             }
-            name_u16.push(u);
-        }
-        let name: String = char::decode_utf16(name_u16.into_iter())
-            .map(|c| c.unwrap_or('\u{FFFD}'))
-            .collect();
+            if !non_ascii {
+                let mut bytes = Vec::with_capacity(len);
+                for chunk in name_bytes[..len * 2].chunks_exact(2) {
+                    bytes.push(chunk[0]);
+                }
+                String::from_utf8(bytes).unwrap_or_default()
+            } else {
+                let mut name_u16 = [0u16; 36];
+                let mut u16_len = 0usize;
+                for chunk in name_bytes.chunks_exact(2) {
+                    let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    if u == 0 {
+                        break;
+                    }
+                    name_u16[u16_len] = u;
+                    u16_len += 1;
+                }
+                let mut out = String::with_capacity(u16_len);
+                for c in char::decode_utf16(name_u16[..u16_len].iter().copied()) {
+                    out.push(c.unwrap_or('\u{FFFD}'));
+                }
+                out
+            }
+        };
 
         Self {
             index,
@@ -503,16 +586,28 @@ impl PartitionEntry {
         name: &str,
     ) -> Self {
         let mut raw = vec![0u8; entry_size];
-        raw[0..16].copy_from_slice(&type_guid.0);
-        raw[16..32].copy_from_slice(&partition_guid.0);
-        raw[32..40].copy_from_slice(&first_lba.to_le_bytes());
-        raw[40..48].copy_from_slice(&last_lba.to_le_bytes());
-        raw[48..56].copy_from_slice(&attributes.to_le_bytes());
-
-        for (i, u) in name.encode_utf16().take(36).enumerate() {
-            let offset = 56 + 2 * i;
-            if offset + 2 <= entry_size {
-                raw[offset..offset + 2].copy_from_slice(&u.to_le_bytes());
+        if entry_size >= 56 {
+            raw[0..16].copy_from_slice(&type_guid.0);
+            raw[16..32].copy_from_slice(&partition_guid.0);
+            raw[32..40].copy_from_slice(&first_lba.to_le_bytes());
+            raw[40..48].copy_from_slice(&last_lba.to_le_bytes());
+            raw[48..56].copy_from_slice(&attributes.to_le_bytes());
+        }
+        if !name.is_empty() {
+            if name.is_ascii() {
+                for (i, &b) in name.as_bytes().iter().take(36).enumerate() {
+                    let offset = 56 + 2 * i;
+                    if offset + 2 <= entry_size {
+                        raw[offset] = b;
+                    }
+                }
+            } else {
+                for (i, u) in name.encode_utf16().take(36).enumerate() {
+                    let offset = 56 + 2 * i;
+                    if offset + 2 <= entry_size {
+                        raw[offset..offset + 2].copy_from_slice(&u.to_le_bytes());
+                    }
+                }
             }
         }
 
@@ -528,26 +623,91 @@ impl PartitionEntry {
         }
     }
 
-    /// Serialize into raw bytes.
-    pub fn encode(&self, entry_size: usize) -> Vec<u8> {
-        let mut raw = self.raw.clone();
-        if raw.len() < entry_size {
-            raw.resize(entry_size, 0);
-        }
-        raw[0..16].copy_from_slice(&self.type_guid.0);
-        raw[16..32].copy_from_slice(&self.partition_guid.0);
-        raw[32..40].copy_from_slice(&self.first_lba.to_le_bytes());
-        raw[40..48].copy_from_slice(&self.last_lba.to_le_bytes());
-        raw[48..56].copy_from_slice(&self.attributes.to_le_bytes());
-
-        // Update name
-        raw[56..128].fill(0);
-        for (i, u) in self.name.encode_utf16().take(36).enumerate() {
-            let offset = 56 + 2 * i;
-            if offset + 2 <= 128 {
-                raw[offset..offset + 2].copy_from_slice(&u.to_le_bytes());
+    /// Serialize directly into caller-provided `dst` without allocating a temporary `Vec<u8>`.
+    pub fn encode_into(&self, dst: &mut [u8]) {
+        let entry_size = dst.len();
+        if entry_size > 128 {
+            let extra_len = self.raw.len().saturating_sub(128).min(entry_size - 128);
+            if extra_len > 0 {
+                dst[128..128 + extra_len].copy_from_slice(&self.raw[128..128 + extra_len]);
+            }
+            if 128 + extra_len < entry_size {
+                dst[128 + extra_len..].fill(0);
             }
         }
+        if entry_size < 128 {
+            let copy_len = self.raw.len().min(entry_size);
+            dst[..copy_len].copy_from_slice(&self.raw[..copy_len]);
+            dst[copy_len..].fill(0);
+            return;
+        }
+        dst[0..16].copy_from_slice(&self.type_guid.0);
+        dst[16..32].copy_from_slice(&self.partition_guid.0);
+        dst[32..40].copy_from_slice(&self.first_lba.to_le_bytes());
+        dst[40..48].copy_from_slice(&self.last_lba.to_le_bytes());
+        dst[48..56].copy_from_slice(&self.attributes.to_le_bytes());
+        dst[56..128].fill(0);
+        if !self.name.is_empty() {
+            if self.name.is_ascii() {
+                for (i, &b) in self.name.as_bytes().iter().take(36).enumerate() {
+                    dst[56 + 2 * i] = b;
+                }
+            } else {
+                for (i, u) in self.name.encode_utf16().take(36).enumerate() {
+                    let offset = 56 + 2 * i;
+                    dst[offset..offset + 2].copy_from_slice(&u.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    /// Synchronize `self.raw` in-place without reallocating when capacity is sufficient.
+    pub(crate) fn sync_raw(&mut self, entry_size: usize) {
+        if self.raw.len() < entry_size {
+            self.raw.resize(entry_size, 0);
+        }
+        if self.raw.len() >= 128 {
+            self.raw[0..16].copy_from_slice(&self.type_guid.0);
+            self.raw[16..32].copy_from_slice(&self.partition_guid.0);
+            self.raw[32..40].copy_from_slice(&self.first_lba.to_le_bytes());
+            self.raw[40..48].copy_from_slice(&self.last_lba.to_le_bytes());
+            self.raw[48..56].copy_from_slice(&self.attributes.to_le_bytes());
+            self.raw[56..128].fill(0);
+            if !self.name.is_empty() {
+                if self.name.is_ascii() {
+                    for (i, &b) in self.name.as_bytes().iter().take(36).enumerate() {
+                        self.raw[56 + 2 * i] = b;
+                    }
+                } else {
+                    for (i, u) in self.name.encode_utf16().take(36).enumerate() {
+                        let offset = 56 + 2 * i;
+                        self.raw[offset..offset + 2].copy_from_slice(&u.to_le_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    /// True if all fields are zero/empty and standard 128-byte entry has no extra payload.
+    #[inline]
+    pub(crate) fn is_clean_empty(&self, entry_size: usize) -> bool {
+        entry_size == 128
+            && self.type_guid.is_zero()
+            && self.partition_guid.is_zero()
+            && self.first_lba == 0
+            && self.last_lba == 0
+            && self.attributes == 0
+            && self.name.is_empty()
+    }
+
+    /// Serialize into raw bytes.
+    pub fn encode(&self, entry_size: usize) -> Vec<u8> {
+        let out_len = self.raw.len().max(entry_size);
+        let mut raw = vec![0u8; out_len];
+        if out_len > 128 && self.raw.len() > 128 {
+            raw[128..self.raw.len()].copy_from_slice(&self.raw[128..]);
+        }
+        self.encode_into(&mut raw[..entry_size]);
         raw
     }
 }
@@ -664,15 +824,20 @@ impl DiskMap {
     }
 }
 
-/// Reads the partition entry array from `dev` given `header`.
-pub fn read_entries<D: BlockIo + ?Sized>(
+/// Reads and CRC32-verifies the raw partition entry array into reusable `raw_bytes`.
+/// Returns `used_bytes` (prefix of `raw_bytes` containing the partition entries).
+fn read_entries_raw_into<D: BlockIo + ?Sized>(
     dev: &mut D,
     header: &GptHeader,
-) -> Result<Vec<PartitionEntry>, CorsetError> {
+    raw_bytes: &mut Vec<u8>,
+) -> Result<usize, CorsetError> {
     if header.number_of_partition_entries == 0 || header.number_of_partition_entries > 4096 {
         return Err(CorsetError::GptCorrupt("absurd partition entry count"));
     }
-    if header.size_of_partition_entry < 128 || header.size_of_partition_entry > 1024 || header.size_of_partition_entry % 8 != 0 {
+    if header.size_of_partition_entry < 128
+        || header.size_of_partition_entry > 1024
+        || header.size_of_partition_entry % 8 != 0
+    {
         return Err(CorsetError::GptCorrupt("invalid partition entry size"));
     }
 
@@ -690,13 +855,31 @@ pub fn read_entries<D: BlockIo + ?Sized>(
         return Err(CorsetError::GptCorrupt("entry array exceeds allocated sectors"));
     }
 
-    let mut raw_bytes = vec![0u8; total_bytes];
-    dev.read_sectors(header.partition_entry_lba, &mut raw_bytes)?;
+    raw_bytes.resize(total_bytes, 0);
+    dev.read_sectors(header.partition_entry_lba, &mut raw_bytes[..total_bytes])?;
 
     let actual_crc = crc32(&raw_bytes[..used_bytes]);
     if actual_crc != header.partition_entry_array_crc32 {
         return Err(CorsetError::GptCorrupt("partition entry array CRC32 mismatch"));
     }
+
+    Ok(used_bytes)
+}
+
+#[inline]
+fn entry_type_guid_nonzero(chunk: &[u8]) -> bool {
+    let lo = u64::from_ne_bytes(chunk[0..8].try_into().unwrap());
+    let hi = u64::from_ne_bytes(chunk[8..16].try_into().unwrap());
+    (lo | hi) != 0
+}
+
+/// Reads the partition entry array from `dev` given `header`.
+pub fn read_entries<D: BlockIo + ?Sized>(
+    dev: &mut D,
+    header: &GptHeader,
+) -> Result<Vec<PartitionEntry>, CorsetError> {
+    let mut raw_bytes = Vec::new();
+    let used_bytes = read_entries_raw_into(dev, header, &mut raw_bytes)?;
 
     let entry_sz = header.size_of_partition_entry as usize;
     let mut entries = Vec::with_capacity(header.number_of_partition_entries as usize);
@@ -717,32 +900,64 @@ pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, Corset
         return Err(CorsetError::InvalidParameter("device too small for GPT"));
     }
 
+    let ss_usize = sector_size as usize;
+    let mut stack_sector = [0u8; 4096];
+    let mut heap_sector = Vec::new();
+    let sector_buf: &mut [u8] = if ss_usize <= stack_sector.len() {
+        &mut stack_sector[..ss_usize]
+    } else {
+        heap_sector.resize(ss_usize, 0);
+        &mut heap_sector
+    };
+
     // 1. Check Protective MBR at LBA 0
-    let mut sector_buf = vec![0u8; sector_size as usize];
-    dev.read_sectors(0, &mut sector_buf)?;
-    let _has_protective_mbr = is_protective_mbr(&sector_buf);
+    dev.read_sectors(0, sector_buf)?;
+    let _has_protective_mbr = is_protective_mbr(sector_buf);
+
+    // Reusable raw entry buffer across primary and backup CRC checks.
+    let mut raw_entries = Vec::new();
 
     // 2. Read Primary GPT at LBA 1
-    dev.read_sectors(1, &mut sector_buf)?;
-    let primary_header_res = GptHeader::parse(&sector_buf, 1);
-    let (primary_header, primary_entries, primary_valid) = match primary_header_res {
-        Ok(h) => match read_entries(dev, &h) {
-            Ok(entries) => (Some(h), Some(entries), true),
-            Err(_) => (Some(h), None, false),
+    dev.read_sectors(1, sector_buf)?;
+    let primary_header_res = GptHeader::parse(sector_buf, 1);
+    let mut used_partitions: Vec<PartitionEntry> = Vec::new();
+    let (primary_header, primary_valid) = match primary_header_res {
+        Ok(h) => match read_entries_raw_into(dev, &h, &mut raw_entries) {
+            Ok(used_bytes) => {
+                let entry_sz = h.size_of_partition_entry as usize;
+                for (i, chunk) in raw_entries[..used_bytes].chunks_exact(entry_sz).enumerate() {
+                    if entry_type_guid_nonzero(chunk) {
+                        used_partitions.push(PartitionEntry::parse(i, chunk));
+                    }
+                }
+                (Some(h), true)
+            }
+            Err(_) => (Some(h), false),
         },
-        Err(_) => (None, None, false),
+        Err(_) => (None, false),
     };
 
     // 3. Read Backup GPT at LBA (total_sectors - 1)
     let backup_lba = total_sectors - 1;
-    dev.read_sectors(backup_lba, &mut sector_buf)?;
-    let backup_header_res = GptHeader::parse(&sector_buf, backup_lba);
-    let (backup_header, backup_entries, backup_valid) = match backup_header_res {
-        Ok(h) => match read_entries(dev, &h) {
-            Ok(entries) => (Some(h), Some(entries), true),
-            Err(_) => (Some(h), None, false),
+    dev.read_sectors(backup_lba, sector_buf)?;
+    let backup_header_res = GptHeader::parse(sector_buf, backup_lba);
+    let (backup_header, backup_valid) = match backup_header_res {
+        Ok(h) => match read_entries_raw_into(dev, &h, &mut raw_entries) {
+            Ok(used_bytes) => {
+                // Only parse backup entries if primary was invalid!
+                if !primary_valid {
+                    let entry_sz = h.size_of_partition_entry as usize;
+                    for (i, chunk) in raw_entries[..used_bytes].chunks_exact(entry_sz).enumerate() {
+                        if entry_type_guid_nonzero(chunk) {
+                            used_partitions.push(PartitionEntry::parse(i, chunk));
+                        }
+                    }
+                }
+                (Some(h), true)
+            }
+            Err(_) => (Some(h), false),
         },
-        Err(_) => (None, None, false),
+        Err(_) => (None, false),
     };
 
     if !primary_valid && !backup_valid {
@@ -756,22 +971,17 @@ pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, Corset
         backup_header.unwrap()
     };
 
-    let active_entries = if primary_valid {
-        primary_entries.unwrap()
-    } else {
-        backup_entries.unwrap()
-    };
-
     let first_usable = active_header.first_usable_lba;
     let last_usable = active_header.last_usable_lba;
     let disk_guid = active_header.disk_guid;
 
-    // Collect all used partitions and sort by first_lba
-    let mut used_partitions: Vec<PartitionEntry> = active_entries
-        .into_iter()
-        .filter(|e| e.is_used())
-        .collect();
-    used_partitions.sort_by_key(|p| p.first_lba);
+    // Validate partition LBA ordering before sorting
+    for p in &used_partitions {
+        if p.first_lba > p.last_lba {
+            return Err(CorsetError::GptCorrupt("partition first_lba exceeds last_lba"));
+        }
+    }
+    used_partitions.sort_unstable_by_key(|p| p.first_lba);
 
     // Check overlaps
     for w in used_partitions.windows(2) {
@@ -785,11 +995,17 @@ pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, Corset
         }
     }
 
-    let sectors_per_1mib = (1024 * 1024) / (sector_size as u64);
+    let ss_u64 = sector_size as u64;
+    let sectors_per_1mib = ((1024 * 1024) / ss_u64).max(1);
     let is_aligned = |lba: u64| lba % sectors_per_1mib == 0;
 
-    let mut regions = Vec::new();
-    let mut free_extents = Vec::new();
+    let entry_sectors = active_header.entry_sectors_for(sector_size);
+    let backup_entries_start = backup_lba
+        .checked_sub(entry_sectors)
+        .ok_or(CorsetError::GptCorrupt("backup partition entries underflow"))?;
+
+    let mut regions = Vec::with_capacity(6 + used_partitions.len().saturating_mul(2));
+    let mut free_extents = Vec::with_capacity(used_partitions.len() + 1);
 
     // LBA 0: Protective MBR
     regions.push(DiskRegion {
@@ -797,7 +1013,7 @@ pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, Corset
         end_lba: 0,
         sector_count: 1,
         byte_start: 0,
-        byte_len: sector_size as u64,
+        byte_len: ss_u64,
         is_aligned_1mib: is_aligned(0),
         kind: DiskRegionKind::ProtectiveMbr,
     });
@@ -807,22 +1023,21 @@ pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, Corset
         start_lba: 1,
         end_lba: 1,
         sector_count: 1,
-        byte_start: sector_size as u64,
-        byte_len: sector_size as u64,
+        byte_start: ss_u64,
+        byte_len: ss_u64,
         is_aligned_1mib: is_aligned(1),
         kind: DiskRegionKind::PrimaryGptHeader,
     });
 
     // LBA 2..first_usable-1: Primary GPT Entries
-    let entry_sectors = active_header.entry_sectors_for(sector_size);
     let entries_start = active_header.partition_entry_lba;
-    let entries_end = entries_start + entry_sectors - 1;
+    let entries_end = entries_start.saturating_add(entry_sectors.saturating_sub(1));
     regions.push(DiskRegion {
         start_lba: entries_start,
         end_lba: entries_end,
         sector_count: entry_sectors,
-        byte_start: entries_start * sector_size as u64,
-        byte_len: entry_sectors * sector_size as u64,
+        byte_start: entries_start.saturating_mul(ss_u64),
+        byte_len: entry_sectors.saturating_mul(ss_u64),
         is_aligned_1mib: is_aligned(entries_start),
         kind: DiskRegionKind::PrimaryGptEntries,
     });
@@ -834,32 +1049,36 @@ pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, Corset
             // Free space before this partition
             let free_start = cursor;
             let free_end = part.first_lba - 1;
-            let free_sectors = free_end - free_start + 1;
+            let free_sectors = (free_end - free_start).saturating_add(1);
 
-            let aligned_start = free_start.next_multiple_of(sectors_per_1mib);
-            let aligned_sectors = if free_end >= aligned_start {
-                free_end - aligned_start + 1
-            } else {
-                0
-            };
+            let (aligned_start, aligned_sectors) =
+                match free_start.checked_next_multiple_of(sectors_per_1mib) {
+                    Some(aligned) if free_end >= aligned => {
+                        (aligned, (free_end - aligned).saturating_add(1))
+                    }
+                    Some(aligned) => (aligned, 0),
+                    None => (u64::MAX, 0),
+                };
 
-            let extent = FreeExtent {
+            let byte_start = free_start.saturating_mul(ss_u64);
+            let byte_len = free_sectors.saturating_mul(ss_u64);
+
+            free_extents.push(FreeExtent {
                 start_lba: free_start,
                 end_lba: free_end,
                 sector_count: free_sectors,
-                byte_start: free_start * sector_size as u64,
-                byte_len: free_sectors * sector_size as u64,
+                byte_start,
+                byte_len,
                 aligned_start_lba_1mib: aligned_start,
                 aligned_sectors_1mib: aligned_sectors,
-            };
-            free_extents.push(extent);
+            });
 
             regions.push(DiskRegion {
                 start_lba: free_start,
                 end_lba: free_end,
                 sector_count: free_sectors,
-                byte_start: free_start * sector_size as u64,
-                byte_len: free_sectors * sector_size as u64,
+                byte_start,
+                byte_len,
                 is_aligned_1mib: is_aligned(free_start),
                 kind: DiskRegionKind::FreeSpace,
             });
@@ -871,8 +1090,8 @@ pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, Corset
             start_lba: part.first_lba,
             end_lba: part.last_lba,
             sector_count: part_sectors,
-            byte_start: part.first_lba * sector_size as u64,
-            byte_len: part_sectors * sector_size as u64,
+            byte_start: part.first_lba.saturating_mul(ss_u64),
+            byte_len: part_sectors.saturating_mul(ss_u64),
             is_aligned_1mib: is_aligned(part.first_lba),
             kind: DiskRegionKind::Partition(part.clone()),
         });
@@ -884,46 +1103,49 @@ pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, Corset
     if last_usable >= cursor {
         let free_start = cursor;
         let free_end = last_usable;
-        let free_sectors = free_end - free_start + 1;
+        let free_sectors = (free_end - free_start).saturating_add(1);
 
-        let aligned_start = free_start.next_multiple_of(sectors_per_1mib);
-        let aligned_sectors = if free_end >= aligned_start {
-            free_end - aligned_start + 1
-        } else {
-            0
-        };
+        let (aligned_start, aligned_sectors) =
+            match free_start.checked_next_multiple_of(sectors_per_1mib) {
+                Some(aligned) if free_end >= aligned => {
+                    (aligned, (free_end - aligned).saturating_add(1))
+                }
+                Some(aligned) => (aligned, 0),
+                None => (u64::MAX, 0),
+            };
 
-        let extent = FreeExtent {
+        let byte_start = free_start.saturating_mul(ss_u64);
+        let byte_len = free_sectors.saturating_mul(ss_u64);
+
+        free_extents.push(FreeExtent {
             start_lba: free_start,
             end_lba: free_end,
             sector_count: free_sectors,
-            byte_start: free_start * sector_size as u64,
-            byte_len: free_sectors * sector_size as u64,
+            byte_start,
+            byte_len,
             aligned_start_lba_1mib: aligned_start,
             aligned_sectors_1mib: aligned_sectors,
-        };
-        free_extents.push(extent);
+        });
 
         regions.push(DiskRegion {
             start_lba: free_start,
             end_lba: free_end,
             sector_count: free_sectors,
-            byte_start: free_start * sector_size as u64,
-            byte_len: free_sectors * sector_size as u64,
+            byte_start,
+            byte_len,
             is_aligned_1mib: is_aligned(free_start),
             kind: DiskRegionKind::FreeSpace,
         });
     }
 
     // Backup GPT Entries
-    let backup_entries_start = backup_lba - entry_sectors;
     let backup_entries_end = backup_lba - 1;
     regions.push(DiskRegion {
         start_lba: backup_entries_start,
         end_lba: backup_entries_end,
         sector_count: entry_sectors,
-        byte_start: backup_entries_start * sector_size as u64,
-        byte_len: entry_sectors * sector_size as u64,
+        byte_start: backup_entries_start.saturating_mul(ss_u64),
+        byte_len: entry_sectors.saturating_mul(ss_u64),
         is_aligned_1mib: is_aligned(backup_entries_start),
         kind: DiskRegionKind::BackupGptEntries,
     });
@@ -933,8 +1155,8 @@ pub fn scan_disk_map<D: BlockIo + ?Sized>(dev: &mut D) -> Result<DiskMap, Corset
         start_lba: backup_lba,
         end_lba: backup_lba,
         sector_count: 1,
-        byte_start: backup_lba * sector_size as u64,
-        byte_len: sector_size as u64,
+        byte_start: backup_lba.saturating_mul(ss_u64),
+        byte_len: ss_u64,
         is_aligned_1mib: is_aligned(backup_lba),
         kind: DiskRegionKind::BackupGptHeader,
     });

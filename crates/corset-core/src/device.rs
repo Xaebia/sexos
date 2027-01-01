@@ -9,6 +9,94 @@ pub const SECTOR_512: u32 = 512;
 /// Advanced Format 4Kn sector size (4096 bytes).
 pub const SECTOR_4096: u32 = 4096;
 
+/// Shared zero-filled 32 KiB buffer in `.bss` (zero heap allocation, zero runtime memset).
+pub(crate) static ZERO_BUF_32K: [u8; 64 * 512] = [0u8; 64 * 512];
+
+#[inline(always)]
+fn read_bytes_unaligned<D: BlockIo + ?Sized>(
+    dev: &mut D,
+    offset: u64,
+    buf: &mut [u8],
+    sector_buf: &mut [u8],
+) -> Result<(), CorsetError> {
+    let ss_usize = sector_buf.len();
+    let ss = ss_usize as u64;
+    let is_pow2 = ss.is_power_of_two();
+    let mask = ss.wrapping_sub(1);
+    let shift = ss.trailing_zeros();
+    let mut done = 0usize;
+    while done < buf.len() {
+        let at = offset
+            .checked_add(done as u64)
+            .ok_or(CorsetError::InvalidParameter("offset overflow"))?;
+        let (lba, within) = if is_pow2 {
+            (at >> shift, (at & mask) as usize)
+        } else {
+            (at / ss, (at % ss) as usize)
+        };
+        let left = buf.len() - done;
+
+        if within == 0 && left >= ss_usize {
+            let whole_bytes = if is_pow2 {
+                left & !(ss_usize - 1)
+            } else {
+                (left / ss_usize) * ss_usize
+            };
+            dev.read_sectors(lba, &mut buf[done..done + whole_bytes])?;
+            done += whole_bytes;
+        } else {
+            dev.read_sectors(lba, sector_buf)?;
+            let take = (ss_usize - within).min(left);
+            buf[done..done + take].copy_from_slice(&sector_buf[within..within + take]);
+            done += take;
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn write_bytes_unaligned<D: BlockIo + ?Sized>(
+    dev: &mut D,
+    offset: u64,
+    buf: &[u8],
+    sector_buf: &mut [u8],
+) -> Result<(), CorsetError> {
+    let ss_usize = sector_buf.len();
+    let ss = ss_usize as u64;
+    let is_pow2 = ss.is_power_of_two();
+    let mask = ss.wrapping_sub(1);
+    let shift = ss.trailing_zeros();
+    let mut done = 0usize;
+    while done < buf.len() {
+        let at = offset
+            .checked_add(done as u64)
+            .ok_or(CorsetError::InvalidParameter("offset overflow"))?;
+        let (lba, within) = if is_pow2 {
+            (at >> shift, (at & mask) as usize)
+        } else {
+            (at / ss, (at % ss) as usize)
+        };
+        let left = buf.len() - done;
+
+        if within == 0 && left >= ss_usize {
+            let whole_bytes = if is_pow2 {
+                left & !(ss_usize - 1)
+            } else {
+                (left / ss_usize) * ss_usize
+            };
+            dev.write_sectors(lba, &buf[done..done + whole_bytes])?;
+            done += whole_bytes;
+        } else {
+            dev.read_sectors(lba, sector_buf)?;
+            let take = (ss_usize - within).min(left);
+            sector_buf[within..within + take].copy_from_slice(&buf[done..done + take]);
+            dev.write_sectors(lba, sector_buf)?;
+            done += take;
+        }
+    }
+    Ok(())
+}
+
 /// Common block I/O interface for disk partitions, images, and raw devices.
 pub trait BlockIo {
     /// Logical sector size in bytes (typically 512 or 4096).
@@ -44,27 +132,28 @@ pub trait BlockIo {
         if ss == 0 {
             return Err(CorsetError::UnsupportedSectorSize(0));
         }
-        let mut sector_buf = alloc::vec![0u8; ss as usize];
-        let mut done = 0;
-        while done < buf.len() {
-            let at = offset.checked_add(done as u64).ok_or(CorsetError::InvalidParameter("offset overflow"))?;
-            let lba = at / ss;
-            let within = (at % ss) as usize;
-            let left = buf.len() - done;
-
-            if within == 0 && left >= ss as usize {
-                let whole_sectors = (left / ss as usize) as u64;
-                let whole_bytes = (whole_sectors * ss) as usize;
-                self.read_sectors(lba, &mut buf[done..done + whole_bytes])?;
-                done += whole_bytes;
-            } else {
-                self.read_sectors(lba, &mut sector_buf)?;
-                let take = (ss as usize - within).min(left);
-                buf[done..done + take].copy_from_slice(&sector_buf[within..within + take]);
-                done += take;
-            }
+        let (offset_mod, len_mod, first_lba) = if ss.is_power_of_two() {
+            let mask = ss - 1;
+            let shift = ss.trailing_zeros();
+            (offset & mask, (buf.len() as u64) & mask, offset >> shift)
+        } else {
+            (offset % ss, (buf.len() as u64) % ss, offset / ss)
+        };
+        if offset_mod == 0 && len_mod == 0 {
+            return self.read_sectors(first_lba, buf);
         }
-        Ok(())
+
+        let ss_usize = ss as usize;
+        if ss_usize <= 512 {
+            let mut stack = [0u8; 512];
+            read_bytes_unaligned(self, offset, buf, &mut stack[..ss_usize])
+        } else if ss_usize <= 4096 {
+            let mut stack = [0u8; 4096];
+            read_bytes_unaligned(self, offset, buf, &mut stack[..ss_usize])
+        } else {
+            let mut heap = alloc::vec![0u8; ss_usize];
+            read_bytes_unaligned(self, offset, buf, &mut heap)
+        }
     }
 
     /// Convenience helper to write bytes at byte offset `offset` from `buf`.
@@ -76,28 +165,28 @@ pub trait BlockIo {
         if ss == 0 {
             return Err(CorsetError::UnsupportedSectorSize(0));
         }
-        let mut sector_buf = alloc::vec![0u8; ss as usize];
-        let mut done = 0;
-        while done < buf.len() {
-            let at = offset.checked_add(done as u64).ok_or(CorsetError::InvalidParameter("offset overflow"))?;
-            let lba = at / ss;
-            let within = (at % ss) as usize;
-            let left = buf.len() - done;
-
-            if within == 0 && left >= ss as usize {
-                let whole_sectors = (left / ss as usize) as u64;
-                let whole_bytes = (whole_sectors * ss) as usize;
-                self.write_sectors(lba, &buf[done..done + whole_bytes])?;
-                done += whole_bytes;
-            } else {
-                self.read_sectors(lba, &mut sector_buf)?;
-                let take = (ss as usize - within).min(left);
-                sector_buf[within..within + take].copy_from_slice(&buf[done..done + take]);
-                self.write_sectors(lba, &sector_buf)?;
-                done += take;
-            }
+        let (offset_mod, len_mod, first_lba) = if ss.is_power_of_two() {
+            let mask = ss - 1;
+            let shift = ss.trailing_zeros();
+            (offset & mask, (buf.len() as u64) & mask, offset >> shift)
+        } else {
+            (offset % ss, (buf.len() as u64) % ss, offset / ss)
+        };
+        if offset_mod == 0 && len_mod == 0 {
+            return self.write_sectors(first_lba, buf);
         }
-        Ok(())
+
+        let ss_usize = ss as usize;
+        if ss_usize <= 512 {
+            let mut stack = [0u8; 512];
+            write_bytes_unaligned(self, offset, buf, &mut stack[..ss_usize])
+        } else if ss_usize <= 4096 {
+            let mut stack = [0u8; 4096];
+            write_bytes_unaligned(self, offset, buf, &mut stack[..ss_usize])
+        } else {
+            let mut heap = alloc::vec![0u8; ss_usize];
+            write_bytes_unaligned(self, offset, buf, &mut heap)
+        }
     }
 }
 
@@ -175,19 +264,21 @@ impl BlockIo for MemBlockDevice {
     }
 
     fn sector_count(&self) -> u64 {
-        (self.data.len() / self.sector_size as usize) as u64
+        let shift = self.sector_size.trailing_zeros();
+        (self.data.len() >> shift) as u64
     }
 
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), CorsetError> {
         let ss = self.sector_size as usize;
-        if buf.is_empty() || buf.len() % ss != 0 {
+        let shift = self.sector_size.trailing_zeros();
+        let sectors = (buf.len() >> shift) as u64;
+        if buf.is_empty() || (buf.len() & (ss - 1)) != 0 {
             return Err(CorsetError::Io(IoError {
                 kind: IoErrorKind::MisalignedBuffer,
                 lba,
-                sectors: (buf.len() / ss) as u64,
+                sectors,
             }));
         }
-        let sectors = (buf.len() / ss) as u64;
         let end_lba = lba.checked_add(sectors).ok_or(CorsetError::Io(IoError {
             kind: IoErrorKind::OutOfBounds,
             lba,
@@ -200,7 +291,7 @@ impl BlockIo for MemBlockDevice {
                 sectors,
             }));
         }
-        let start_byte = (lba as usize) * ss;
+        let start_byte = (lba as usize) << shift;
         let end_byte = start_byte + buf.len();
         buf.copy_from_slice(&self.data[start_byte..end_byte]);
         Ok(())
@@ -208,14 +299,15 @@ impl BlockIo for MemBlockDevice {
 
     fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), CorsetError> {
         let ss = self.sector_size as usize;
-        if buf.is_empty() || buf.len() % ss != 0 {
+        let shift = self.sector_size.trailing_zeros();
+        let sectors = (buf.len() >> shift) as u64;
+        if buf.is_empty() || (buf.len() & (ss - 1)) != 0 {
             return Err(CorsetError::Io(IoError {
                 kind: IoErrorKind::MisalignedBuffer,
                 lba,
-                sectors: (buf.len() / ss) as u64,
+                sectors,
             }));
         }
-        let sectors = (buf.len() / ss) as u64;
         let end_lba = lba.checked_add(sectors).ok_or(CorsetError::Io(IoError {
             kind: IoErrorKind::OutOfBounds,
             lba,
@@ -228,7 +320,7 @@ impl BlockIo for MemBlockDevice {
                 sectors,
             }));
         }
-        let start_byte = (lba as usize) * ss;
+        let start_byte = (lba as usize) << shift;
         let end_byte = start_byte + buf.len();
         self.data[start_byte..end_byte].copy_from_slice(buf);
         Ok(())
@@ -276,14 +368,20 @@ impl<'a, D: BlockIo + ?Sized> BlockIo for PartitionIo<'a, D> {
 
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), CorsetError> {
         let ss = self.sector_size() as usize;
-        if ss == 0 || buf.is_empty() || buf.len() % ss != 0 {
+        let (sectors, misaligned) = if ss == 0 {
+            (0, true)
+        } else if ss.is_power_of_two() {
+            ((buf.len() >> ss.trailing_zeros()) as u64, buf.is_empty() || (buf.len() & (ss - 1)) != 0)
+        } else {
+            ((buf.len() / ss) as u64, buf.is_empty() || buf.len() % ss != 0)
+        };
+        if misaligned {
             return Err(CorsetError::Io(IoError {
                 kind: IoErrorKind::MisalignedBuffer,
                 lba,
-                sectors: if ss > 0 { (buf.len() / ss) as u64 } else { 0 },
+                sectors,
             }));
         }
-        let sectors = (buf.len() / ss) as u64;
         let end = lba.checked_add(sectors).ok_or(CorsetError::Io(IoError {
             kind: IoErrorKind::OutOfBounds,
             lba,
@@ -318,14 +416,20 @@ impl<'a, D: BlockIo + ?Sized> BlockIo for PartitionIo<'a, D> {
 
     fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), CorsetError> {
         let ss = self.sector_size() as usize;
-        if ss == 0 || buf.is_empty() || buf.len() % ss != 0 {
+        let (sectors, misaligned) = if ss == 0 {
+            (0, true)
+        } else if ss.is_power_of_two() {
+            ((buf.len() >> ss.trailing_zeros()) as u64, buf.is_empty() || (buf.len() & (ss - 1)) != 0)
+        } else {
+            ((buf.len() / ss) as u64, buf.is_empty() || buf.len() % ss != 0)
+        };
+        if misaligned {
             return Err(CorsetError::Io(IoError {
                 kind: IoErrorKind::MisalignedBuffer,
                 lba,
-                sectors: if ss > 0 { (buf.len() / ss) as u64 } else { 0 },
+                sectors,
             }));
         }
-        let sectors = (buf.len() / ss) as u64;
         let end = lba.checked_add(sectors).ok_or(CorsetError::Io(IoError {
             kind: IoErrorKind::OutOfBounds,
             lba,

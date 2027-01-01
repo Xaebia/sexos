@@ -3,9 +3,8 @@
 //! Provides Argon2id + XTS-AES-256 partition formatting, passphrase unlock into
 //! sector-translating `EncryptedBlockIo`, passphrase rewrapping, and cryptographic header erasure.
 
-use crate::device::BlockIo;
+use crate::device::{BlockIo, ZERO_BUF_32K};
 use crate::error::{CorsetError, IoError, IoErrorKind};
-use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
@@ -85,15 +84,46 @@ impl Drop for WipeVec {
     }
 }
 
+/// Borrowed slice guard that wipes its slice on drop (including early `?` error returns).
+struct WipeSliceGuard<'a>(&'a mut [u8]);
+
+impl Drop for WipeSliceGuard<'_> {
+    fn drop(&mut self) {
+        wipe_bytes(self.0);
+    }
+}
+
+#[inline]
+fn is_all_zero_32(bytes: &[u8]) -> bool {
+    let a = u64::from_ne_bytes(bytes[0..8].try_into().unwrap());
+    let b = u64::from_ne_bytes(bytes[8..16].try_into().unwrap());
+    let c = u64::from_ne_bytes(bytes[16..24].try_into().unwrap());
+    let d = u64::from_ne_bytes(bytes[24..32].try_into().unwrap());
+    (a | b | c | d) == 0
+}
+
+#[inline]
+fn equal_ct_32(lhs: &[u8], rhs: &[u8]) -> bool {
+    let a = u64::from_ne_bytes(lhs[0..8].try_into().unwrap())
+        ^ u64::from_ne_bytes(rhs[0..8].try_into().unwrap());
+    let b = u64::from_ne_bytes(lhs[8..16].try_into().unwrap())
+        ^ u64::from_ne_bytes(rhs[8..16].try_into().unwrap());
+    let c = u64::from_ne_bytes(lhs[16..24].try_into().unwrap())
+        ^ u64::from_ne_bytes(rhs[16..24].try_into().unwrap());
+    let d = u64::from_ne_bytes(lhs[24..32].try_into().unwrap())
+        ^ u64::from_ne_bytes(rhs[24..32].try_into().unwrap());
+    (a | b | c | d) == 0
+}
+
 fn validate_xts_sector_size(sector_size: u32) -> Result<(), CorsetError> {
-    if sector_size == 0 || sector_size % 16 != 0 {
+    if sector_size == 0 || (sector_size & 15) != 0 {
         return Err(CorsetError::UnsupportedSectorSize(sector_size));
     }
     Ok(())
 }
 
 fn validate_salt(salt: &[u8; 32]) -> Result<(), CorsetError> {
-    if salt.iter().all(|&b| b == 0) {
+    if is_all_zero_32(salt) {
         return Err(CorsetError::InvalidParameter("salt cannot be all zeros"));
     }
     Ok(())
@@ -104,12 +134,12 @@ fn validate_salt(salt: &[u8; 32]) -> Result<(), CorsetError> {
 /// and constant-byte keys) as well as either half being all zeros.
 fn validate_master_key(key: &[u8; MASTER_KEY_BYTES]) -> Result<(), CorsetError> {
     let (k1, k2) = key.split_at(32);
-    if k1 == k2 {
+    if equal_ct_32(k1, k2) {
         return Err(CorsetError::InvalidParameter(
             "XTS master key halves must be distinct",
         ));
     }
-    if k1.iter().all(|&b| b == 0) || k2.iter().all(|&b| b == 0) {
+    if is_all_zero_32(k1) || is_all_zero_32(k2) {
         return Err(CorsetError::InvalidParameter(
             "XTS master key half cannot be all zeros",
         ));
@@ -248,8 +278,7 @@ pub fn erase_encrypted_header<D: BlockIo + ?Sized>(dev: &mut D) -> Result<(), Co
     if dev.sector_size() == 0 {
         return Err(CorsetError::UnsupportedSectorSize(0));
     }
-    let wipe_buf = [0u8; CRYPT_HEADER_BYTES];
-    dev.write_bytes_at(0, &wipe_buf)?;
+    dev.write_bytes_at(0, &ZERO_BUF_32K[..CRYPT_HEADER_BYTES])?;
     dev.flush()?;
     Ok(())
 }
@@ -262,6 +291,7 @@ pub struct EncryptedBlockIo<'a, D: BlockIo + ?Sized> {
     header_sectors: u64,
     sector_count: u64,
     sector_size: u32,
+    scratch: WipeVec,
 }
 
 impl<'a, D: BlockIo + ?Sized> EncryptedBlockIo<'a, D> {
@@ -283,6 +313,7 @@ impl<'a, D: BlockIo + ?Sized> EncryptedBlockIo<'a, D> {
             header_sectors,
             sector_count,
             sector_size,
+            scratch: WipeVec(Vec::new()),
         })
     }
 
@@ -312,14 +343,20 @@ impl<'a, D: BlockIo + ?Sized> BlockIo for EncryptedBlockIo<'a, D> {
 
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<(), CorsetError> {
         let ss = self.sector_size as usize;
-        if ss == 0 || buf.is_empty() || buf.len() % ss != 0 {
+        let (sectors, misaligned) = if ss == 0 {
+            (0, true)
+        } else if ss.is_power_of_two() {
+            ((buf.len() >> ss.trailing_zeros()) as u64, buf.is_empty() || (buf.len() & (ss - 1)) != 0)
+        } else {
+            ((buf.len() / ss) as u64, buf.is_empty() || buf.len() % ss != 0)
+        };
+        if misaligned {
             return Err(CorsetError::Io(IoError {
                 kind: IoErrorKind::MisalignedBuffer,
                 lba,
-                sectors: if ss > 0 { (buf.len() / ss) as u64 } else { 0 },
+                sectors,
             }));
         }
-        let sectors = (buf.len() / ss) as u64;
         let end = lba.checked_add(sectors).ok_or(CorsetError::Io(IoError {
             kind: IoErrorKind::OutOfBounds,
             lba,
@@ -353,14 +390,12 @@ impl<'a, D: BlockIo + ?Sized> BlockIo for EncryptedBlockIo<'a, D> {
 
         self.dev.read_sectors(physical_lba, buf)?;
 
-        // Decrypt each sector in-place using its relative logical sector as the XTS data unit
-        for (i, chunk) in buf.chunks_exact_mut(ss).enumerate() {
-            let unit = lba.checked_add(i as u64).ok_or(CorsetError::Io(IoError {
-                kind: IoErrorKind::OutOfBounds,
-                lba,
-                sectors,
-            }))?;
+        // Decrypt each sector in-place using its relative logical sector as the XTS data unit.
+        // `lba + sectors` was already bounds-checked above so `unit` cannot overflow.
+        let mut unit = lba;
+        for chunk in buf.chunks_exact_mut(ss) {
             self.xts.decrypt(unit, chunk);
+            unit += 1;
         }
 
         Ok(())
@@ -368,14 +403,20 @@ impl<'a, D: BlockIo + ?Sized> BlockIo for EncryptedBlockIo<'a, D> {
 
     fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), CorsetError> {
         let ss = self.sector_size as usize;
-        if ss == 0 || buf.is_empty() || buf.len() % ss != 0 {
+        let (sectors, misaligned) = if ss == 0 {
+            (0, true)
+        } else if ss.is_power_of_two() {
+            ((buf.len() >> ss.trailing_zeros()) as u64, buf.is_empty() || (buf.len() & (ss - 1)) != 0)
+        } else {
+            ((buf.len() / ss) as u64, buf.is_empty() || buf.len() % ss != 0)
+        };
+        if misaligned {
             return Err(CorsetError::Io(IoError {
                 kind: IoErrorKind::MisalignedBuffer,
                 lba,
-                sectors: if ss > 0 { (buf.len() / ss) as u64 } else { 0 },
+                sectors,
             }));
         }
-        let sectors = (buf.len() / ss) as u64;
         let end = lba.checked_add(sectors).ok_or(CorsetError::Io(IoError {
             kind: IoErrorKind::OutOfBounds,
             lba,
@@ -407,19 +448,35 @@ impl<'a, D: BlockIo + ?Sized> BlockIo for EncryptedBlockIo<'a, D> {
             }));
         }
 
-        // Buffer and encrypt each sector with XTS-AES-256 (wiped on drop even on I/O error)
-        let mut encrypted = WipeVec(vec![0u8; buf.len()]);
-        encrypted.copy_from_slice(buf);
-        for (i, chunk) in encrypted.chunks_exact_mut(ss).enumerate() {
-            let unit = lba.checked_add(i as u64).ok_or(CorsetError::Io(IoError {
-                kind: IoErrorKind::OutOfBounds,
-                lba,
-                sectors,
-            }))?;
-            self.xts.encrypt(unit, chunk);
+        // Fast stack path for single-sector 512B writes (zero heap allocation, wiped on drop).
+        if buf.len() == 512 {
+            let mut encrypted = WipeArray::new(<[u8; 512]>::try_from(buf).unwrap());
+            if ss == 512 {
+                self.xts.encrypt(lba, &mut encrypted[..]);
+            } else {
+                let mut unit = lba;
+                for chunk in encrypted.chunks_exact_mut(ss) {
+                    self.xts.encrypt(unit, chunk);
+                    unit += 1;
+                }
+            }
+            self.dev.write_sectors(physical_lba, &encrypted[..])?;
+            return Ok(());
         }
 
-        self.dev.write_sectors(physical_lba, &encrypted)?;
+        // Reuse persistent scratch buffer (zero per-call alloc after warmup; wiped on drop even on I/O error).
+        if self.scratch.0.len() < buf.len() {
+            self.scratch.0.resize(buf.len(), 0);
+        }
+        let guard = WipeSliceGuard(&mut self.scratch.0[..buf.len()]);
+        guard.0.copy_from_slice(buf);
+        let mut unit = lba;
+        for chunk in guard.0.chunks_exact_mut(ss) {
+            self.xts.encrypt(unit, chunk);
+            unit += 1;
+        }
+
+        self.dev.write_sectors(physical_lba, guard.0)?;
 
         Ok(())
     }
