@@ -140,7 +140,7 @@ pub struct SctpAssoc {
     next_stream_odd: u16,
     pub channels: Vec<DataChannel>,
     out_packets: VecDeque<Vec<u8>>,
-    tx_queue: Vec<PendingTx>,
+    tx_queue: VecDeque<PendingTx>,
     events: VecDeque<SctpEvent>,
     init_sent_at: u64,
     cookie_bytes: Vec<u8>,
@@ -166,7 +166,7 @@ impl SctpAssoc {
             next_stream_odd: 1,
             channels: Vec::new(),
             out_packets: VecDeque::new(),
-            tx_queue: Vec::new(),
+            tx_queue: VecDeque::new(),
             events: VecDeque::new(),
             init_sent_at: 0,
             cookie_bytes: Vec::new(),
@@ -280,7 +280,7 @@ impl SctpAssoc {
         };
         let pkt = self.encode_data_packet(&tx);
         self.out_packets.push_back(pkt);
-        self.tx_queue.push(tx);
+        self.tx_queue.push_back(tx);
         Ok(())
     }
 
@@ -314,26 +314,24 @@ impl SctpAssoc {
                 self.send_cookie_echo(&cookie);
             }
             AssocState::Established => {
-                let mut resend = Vec::new();
-                self.tx_queue.retain(|tx| {
-                    if tx.expires_at.is_some_and(|exp| now >= exp) {
-                        return false;
+                if !self.tx_queue.is_empty() {
+                    self.tx_queue.retain(|tx| {
+                        if tx.expires_at.is_some_and(|exp| now >= exp) {
+                            return false;
+                        }
+                        if tx.max_retransmits.is_some_and(|m| tx.tries > m as u32) {
+                            return false;
+                        }
+                        true
+                    });
+                    let (local_port, remote_port, remote_tag) = (self.local_port, self.remote_port, self.remote_tag);
+                    for tx in &mut self.tx_queue {
+                        if now >= tx.sent_at.saturating_add(400) {
+                            tx.sent_at = now;
+                            tx.tries = tx.tries.saturating_add(1);
+                            self.out_packets.push_back(encode_data_packet_raw(local_port, remote_port, remote_tag, tx));
+                        }
                     }
-                    if tx.max_retransmits.is_some_and(|m| tx.tries > m as u32) {
-                        return false;
-                    }
-                    true
-                });
-                for tx in &mut self.tx_queue {
-                    if now >= tx.sent_at + 400 {
-                        tx.sent_at = now;
-                        tx.tries += 1;
-                        resend.push(tx.clone());
-                    }
-                }
-                for tx in resend {
-                    let pkt = self.encode_data_packet(&tx);
-                    self.out_packets.push_back(pkt);
                 }
             }
             _ => {}
@@ -363,7 +361,7 @@ impl SctpAssoc {
             }
             let body = &raw[offset + 4..offset + chunk_len];
             let padded_len = (chunk_len + 3) & !3;
-            offset += padded_len;
+            offset = offset.saturating_add(padded_len);
 
             if chunk_type != CHUNK_INIT && vtag != self.local_tag {
                 continue;
@@ -465,7 +463,7 @@ impl SctpAssoc {
                 cookie = Some(body[pos + 4..pos + p_len].to_vec());
                 break;
             }
-            pos += (p_len + 3) & !3;
+            pos = pos.saturating_add((p_len + 3) & !3);
         }
         let cookie = cookie.unwrap_or_else(|| alloc::vec![1, 2, 3, 4]);
         self.cookie_bytes = cookie.clone();
@@ -558,7 +556,7 @@ impl SctpAssoc {
             };
             let pkt = self.encode_data_packet(&tx);
             self.out_packets.push_back(pkt);
-            self.tx_queue.push(tx);
+            self.tx_queue.push_back(tx);
         }
     }
 
@@ -567,7 +565,10 @@ impl SctpAssoc {
             return;
         }
         let cum_ack = u32::from_be_bytes(body[0..4].try_into().unwrap());
-        self.tx_queue.retain(|tx| wrapping_gt(tx.tsn, cum_ack));
+        // TSNs are enqueued in strictly increasing order, so cumulative ACK pops from the front in O(1) amortized.
+        while self.tx_queue.front().is_some_and(|tx| !wrapping_gt(tx.tsn, cum_ack)) {
+            self.tx_queue.pop_front();
+        }
     }
 
     fn on_data(&mut self, _now: u64, _flags: u8, body: &[u8]) -> bool {
@@ -618,7 +619,7 @@ impl SctpAssoc {
                 let rparam = u32::from_be_bytes(payload[4..8].try_into().unwrap());
                 let label_len = u16::from_be_bytes([payload[8], payload[9]]) as usize;
                 let proto_len = u16::from_be_bytes([payload[10], payload[11]]) as usize;
-                if 12 + label_len + proto_len > payload.len() {
+                if 12usize.saturating_add(label_len).saturating_add(proto_len) > payload.len() {
                     return;
                 }
                 let label = String::from_utf8_lossy(&payload[12..12 + label_len]).into_owned();
@@ -678,7 +679,7 @@ impl SctpAssoc {
                 };
                 let pkt = self.encode_data_packet(&tx);
                 self.out_packets.push_back(pkt);
-                self.tx_queue.push(tx);
+                self.tx_queue.push_back(tx);
             }
             DCEP_ACK => {
                 if let Some(c) = self.channels.iter_mut().find(|c| c.stream_id == stream_id && c.state == ChannelState::Connecting) {
@@ -711,17 +712,15 @@ impl SctpAssoc {
     }
 
     fn encode_data_packet(&self, tx: &PendingTx) -> Vec<u8> {
-        let mut body = Vec::with_capacity(12 + tx.payload.len());
-        body.extend_from_slice(&tx.tsn.to_be_bytes());
-        body.extend_from_slice(&tx.stream_id.to_be_bytes());
-        body.extend_from_slice(&tx.ssn.to_be_bytes());
-        body.extend_from_slice(&tx.ppid.to_be_bytes());
-        body.extend_from_slice(&tx.payload);
-        self.wrap_packet(self.remote_tag, &[(CHUNK_DATA, tx.flags, &body)])
+        encode_data_packet_raw(self.local_port, self.remote_port, self.remote_tag, tx)
     }
 
     fn wrap_packet(&self, vtag: u32, chunks: &[(u8, u8, &[u8])]) -> Vec<u8> {
-        let mut pkt = Vec::with_capacity(64);
+        let mut total = 12usize;
+        for &(_, _, body) in chunks {
+            total += (4 + body.len() + 3) & !3;
+        }
+        let mut pkt = Vec::with_capacity(total);
         pkt.extend_from_slice(&self.local_port.to_be_bytes());
         pkt.extend_from_slice(&self.remote_port.to_be_bytes());
         pkt.extend_from_slice(&vtag.to_be_bytes());
@@ -732,9 +731,8 @@ impl SctpAssoc {
             pkt.push(flags);
             pkt.extend_from_slice(&(len as u16).to_be_bytes());
             pkt.extend_from_slice(body);
-            while (pkt.len() % 4) != 0 {
-                pkt.push(0);
-            }
+            let pad = (4 - (pkt.len() & 3)) & 3;
+            pkt.resize(pkt.len() + pad, 0);
         }
         let crc = crc32c_packet(&pkt);
         pkt[8..12].copy_from_slice(&crc.to_le_bytes());
@@ -742,20 +740,107 @@ impl SctpAssoc {
     }
 }
 
+/// Single-allocation SCTP DATA packet builder (avoids intermediate body Vec + reallocations).
+fn encode_data_packet_raw(local_port: u16, remote_port: u16, remote_tag: u32, tx: &PendingTx) -> Vec<u8> {
+    let chunk_len = 16 + tx.payload.len();
+    let padded_chunk = (chunk_len + 3) & !3;
+    let total = 12 + padded_chunk;
+    let mut pkt = Vec::with_capacity(total);
+    pkt.extend_from_slice(&local_port.to_be_bytes());
+    pkt.extend_from_slice(&remote_port.to_be_bytes());
+    pkt.extend_from_slice(&remote_tag.to_be_bytes());
+    pkt.extend_from_slice(&[0u8; 4]); // placeholder for CRC32c
+    pkt.push(CHUNK_DATA);
+    pkt.push(tx.flags);
+    pkt.extend_from_slice(&(chunk_len as u16).to_be_bytes());
+    pkt.extend_from_slice(&tx.tsn.to_be_bytes());
+    pkt.extend_from_slice(&tx.stream_id.to_be_bytes());
+    pkt.extend_from_slice(&tx.ssn.to_be_bytes());
+    pkt.extend_from_slice(&tx.ppid.to_be_bytes());
+    pkt.extend_from_slice(&tx.payload);
+    pkt.resize(total, 0);
+    let crc = crc32c_packet(&pkt);
+    pkt[8..12].copy_from_slice(&crc.to_le_bytes());
+    pkt
+}
+
+#[inline]
 fn wrapping_gt(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < 0x8000_0000
 }
 
-/// RFC 4960 Appendix B / RFC 3309 Castagnoli CRC32c with bytes 8..12 zeroed.
-fn crc32c_packet(pkt: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for (i, &byte) in pkt.iter().enumerate() {
-        let b = if (8..12).contains(&i) { 0 } else { byte };
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+const fn build_crc32c_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (c & 1).wrapping_neg();
+            c = (c >> 1) ^ (0x82F6_3B78 & mask);
+            bit += 1;
         }
+        tables[0][i] = c;
+        i += 1;
+    }
+    let mut k = 1usize;
+    while k < 8 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[k - 1][j];
+            tables[k][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        k += 1;
+    }
+    tables
+}
+
+const CRC32C_TABLES: [[u32; 256]; 8] = build_crc32c_tables();
+
+/// RFC 4960 Appendix B / RFC 3309 Castagnoli CRC32c with bytes 8..12 zeroed (slicing-by-8).
+pub fn crc32c_packet(pkt: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    if pkt.len() < 12 {
+        for (i, &byte) in pkt.iter().enumerate() {
+            let b = if (8..12).contains(&i) { 0 } else { byte };
+            crc = (crc >> 8) ^ CRC32C_TABLES[0][((crc ^ b as u32) & 0xFF) as usize];
+        }
+        return !crc;
+    }
+    let t = &CRC32C_TABLES;
+    // Bytes 0..8 via one slicing-by-8 step.
+    let lo = u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]) ^ crc;
+    let hi = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+    crc = t[7][(lo & 0xFF) as usize]
+        ^ t[6][((lo >> 8) & 0xFF) as usize]
+        ^ t[5][((lo >> 16) & 0xFF) as usize]
+        ^ t[4][((lo >> 24) & 0xFF) as usize]
+        ^ t[3][(hi & 0xFF) as usize]
+        ^ t[2][((hi >> 8) & 0xFF) as usize]
+        ^ t[1][((hi >> 16) & 0xFF) as usize]
+        ^ t[0][((hi >> 24) & 0xFF) as usize];
+    // Bytes 8..12 treated as 4 zero bytes via slicing-by-4.
+    crc = t[3][(crc & 0xFF) as usize]
+        ^ t[2][((crc >> 8) & 0xFF) as usize]
+        ^ t[1][((crc >> 16) & 0xFF) as usize]
+        ^ t[0][((crc >> 24) & 0xFF) as usize];
+    // Remaining payload in 8-byte SWAR chunks.
+    let mut chunks = pkt[12..].chunks_exact(8);
+    for c in &mut chunks {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = t[7][(lo & 0xFF) as usize]
+            ^ t[6][((lo >> 8) & 0xFF) as usize]
+            ^ t[5][((lo >> 16) & 0xFF) as usize]
+            ^ t[4][((lo >> 24) & 0xFF) as usize]
+            ^ t[3][(hi & 0xFF) as usize]
+            ^ t[2][((hi >> 8) & 0xFF) as usize]
+            ^ t[1][((hi >> 16) & 0xFF) as usize]
+            ^ t[0][((hi >> 24) & 0xFF) as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ t[0][((crc ^ b as u32) & 0xFF) as usize];
     }
     !crc
 }
