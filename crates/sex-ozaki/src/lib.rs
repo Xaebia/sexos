@@ -232,7 +232,7 @@ impl U256 {
         if self.is_zero() {
             return Some(Self::ZERO);
         }
-        if self.bit_len() + bits > 256 {
+        if bits >= 256 || self.bit_len() > 256 - bits {
             return None;
         }
         let word_shift = (bits / 64) as usize;
@@ -1018,20 +1018,28 @@ fn exact_coprime_subset(
 struct ModU8 {
     magic64: u64,
     magic32: u32,
+    magic_s31: i32,
     m: u8,
     half: u8,
     pow64_mod: u8,
-    bias_off: u8,
+    pow30_mod: u8,
+    bias54_off: u8,
+    bias63_off: u8,
+    _pad: [u8; 10],
 }
 
 const fn build_mod_u8_table() -> [ModU8; 256] {
     let mut table = [ModU8 {
         magic64: 0,
         magic32: 0,
+        magic_s31: 0,
         m: 0,
         half: 0,
         pow64_mod: 0,
-        bias_off: 0,
+        pow30_mod: 0,
+        bias54_off: 0,
+        bias63_off: 0,
+        _pad: [0; 10],
     }; 256];
     let mut m = 2usize;
     while m < 256 {
@@ -1039,20 +1047,32 @@ const fn build_mod_u8_table() -> [ModU8; 256] {
         let m128 = m as u128;
         let magic32 = ((1u64 << 32) / m64) as u32;
         let magic64 = ((1u128 << 64) / m128) as u64;
+        let magic_s31 = (((1i64 << 31) + ((m64 as i64) / 2)) / (m64 as i64)) as i32;
         let pow64_mod = ((1u128 << 64) % m128) as u8;
-        let rem_2p31 = ((1u64 << 31) % m64) as u8;
-        let bias_off = if rem_2p31 == 0 {
+        let pow30_mod = ((1u64 << 30) % m64) as u8;
+        let rem_2p54 = ((1u64 << 54) % m64) as u8;
+        let bias54_off = if rem_2p54 == 0 {
             0
         } else {
-            (m as u8) - rem_2p31
+            (m as u8) - rem_2p54
+        };
+        let rem_2p63 = ((1u64 << 63) % m64) as u8;
+        let bias63_off = if rem_2p63 == 0 {
+            0
+        } else {
+            (m as u8) - rem_2p63
         };
         table[m] = ModU8 {
             magic64,
             magic32,
+            magic_s31,
             m: m as u8,
             half: (m / 2) as u8,
             pow64_mod,
-            bias_off,
+            pow30_mod,
+            bias54_off,
+            bias63_off,
+            _pad: [0; 10],
         };
         m += 1;
     }
@@ -1087,39 +1107,63 @@ fn rem_u64_entry(x: u64, entry: &ModU8) -> u32 {
 }
 
 /// Exact zero-division `val.rem_euclid(entry.m as i32)` for any `val: i32` and `entry.m in 2..=255`.
+///
+/// Uses rounded 31-bit signed Barrett (`magic_s31 = round(2^31 / m)`):
+/// `|magic_s31 * m - 2^31| < m / 2` (exact `0` for powers of 2), so
+/// `|q - val / m| < 1` strictly and `r = val - q * m` lies strictly in `(-(m-1), m-1)`.
 #[inline(always)]
 fn rem_euclid_i32_entry(val: i32, entry: &ModU8) -> u32 {
-    let bias = 0x8000_0000i64 + (entry.bias_off as i64);
-    let x = ((val as i64) + bias) as u64;
-    let m = entry.m as u32;
-    let q = ((x * (entry.magic32 as u64)) >> 32) as u32;
-    let mut r = (x as u32).wrapping_sub(q.wrapping_mul(m));
-    if r >= m {
-        r -= m;
+    let m = entry.m as i32;
+    let q = (((val as i64) * (entry.magic_s31 as i64) + (1i64 << 30)) >> 31) as i32;
+    let mut r = val.wrapping_sub(q.wrapping_mul(m));
+    if r < 0 {
+        r += m;
     }
-    r
+    r as u32
 }
 
 /// Exact zero-division centered residue for any `val: i32` and `entry.m in 2..=255`.
+/// Pure 32x32->64 widening multiply autovectorizes cleanly across 4-lane NEON / 8-lane AVX2.
 #[inline(always)]
 fn center_mod_i8_entry(val: i32, entry: &ModU8) -> i8 {
-    let mut r = rem_euclid_i32_entry(val, entry);
-    if r > entry.half as u32 {
-        r = r.wrapping_sub(entry.m as u32);
+    let m = entry.m as i32;
+    let half = entry.half as i32;
+    let q = (((val as i64) * (entry.magic_s31 as i64) + (1i64 << 30)) >> 31) as i32;
+    let mut r = val.wrapping_sub(q.wrapping_mul(m));
+    if r > half {
+        r -= m;
+    } else if r <= half - m {
+        r += m;
     }
     r as i8
 }
 
-/// Exact zero-division centered residue from pre-split `|val| = (hi << 64) | lo` and sign.
+/// Exact zero-division centered residue for `|val| <= 2^54` using pure 32-bit Barrett
+/// (splits biased unsigned value at bit 30 so inner encoder loops autovectorize in NEON/AVX2).
 #[inline(always)]
-fn center_mod_u64_signed_entry(lo: u64, is_neg: bool, entry: &ModU8) -> i8 {
-    let r_mag = rem_u64_entry(lo, entry);
+fn center_mod_i64_54_entry(val: i64, entry: &ModU8) -> i8 {
+    let x = (val + (1i64 << 54) + (entry.bias54_off as i64)) as u64;
+    let hi = (x >> 30) as u32;
+    let lo = (x as u32) & 0x3FFF_FFFF;
+    let r_hi = rem_u32_entry(hi, entry);
+    let mut r = rem_u32_entry(r_hi * (entry.pow30_mod as u32) + lo, entry);
     let m = entry.m as u32;
-    let mut r = if is_neg && r_mag != 0 {
-        m - r_mag
-    } else {
-        r_mag
-    };
+    if r > entry.half as u32 {
+        r = r.wrapping_sub(m);
+    }
+    r as i8
+}
+
+/// Exact zero-division centered residue for any `val: i64` (`i64::MIN..=i64::MAX`)
+/// via bijective `val ^ (1<<63)` shift and single `umulh`.
+#[inline(always)]
+fn center_mod_i64_full_entry(val: i64, entry: &ModU8) -> i8 {
+    let x = (val as u64) ^ (1u64 << 63);
+    let m = entry.m as u32;
+    let mut r = rem_u64_entry(x, entry) + (entry.bias63_off as u32);
+    if r >= m {
+        r -= m;
+    }
     if r > entry.half as u32 {
         r = r.wrapping_sub(m);
     }
@@ -1263,8 +1307,8 @@ pub fn u256_to_f64_scaled(is_neg: bool, abs_val: U256, shift_sum: i32) -> f64 {
     }
     let sign_bit: u64 = if is_neg { 1u64 << 63 } else { 0 };
     let bits = abs_val.bit_len();
-    let msb = (bits - 1) as i32;
-    let mut exp = msb - shift_sum;
+    let msb = (bits - 1) as i64;
+    let mut exp = msb - (shift_sum as i64);
 
     if exp > 1023 {
         return f64::from_bits(sign_bit | (0x7ffu64 << 52));
@@ -1299,7 +1343,7 @@ pub fn u256_to_f64_scaled(is_neg: bool, abs_val: U256, shift_sum: i32) -> f64 {
     if exp < -1075 {
         return f64::from_bits(sign_bit);
     }
-    let shift_to_sub_ulp = 1074 - shift_sum;
+    let shift_to_sub_ulp = 1074i64 - (shift_sum as i64);
     let mant: u64 = if shift_to_sub_ulp >= 0 {
         let sh = shift_to_sub_ulp as u32;
         if sh >= 64 {
@@ -1329,6 +1373,102 @@ pub fn u256_to_f64_scaled(is_neg: bool, abs_val: U256, shift_sum: i32) -> f64 {
     f64::from_bits(sign_bit | mant)
 }
 
+/// Fast-path `u128` specialization of [`u256_to_f64_scaled`], bit-exact for all `u128` magnitudes.
+#[inline]
+fn u128_to_f64_scaled(is_neg: bool, abs_val: u128, shift_sum: i32) -> f64 {
+    if abs_val == 0 {
+        return 0.0;
+    }
+    let sign_bit: u64 = if is_neg { 1u64 << 63 } else { 0 };
+    let msb = (127 - abs_val.leading_zeros()) as i64;
+    let mut exp = msb - (shift_sum as i64);
+
+    if exp > 1023 {
+        return f64::from_bits(sign_bit | (0x7ffu64 << 52));
+    }
+
+    if exp >= -1022 {
+        let mut sig: u64 = if msb <= 52 {
+            (abs_val as u64) << (52 - msb)
+        } else {
+            let drop = (msb - 52) as u32;
+            let mut q = (abs_val >> drop) as u64;
+            let rem = abs_val & ((1u128 << drop) - 1);
+            let half = 1u128 << (drop - 1);
+            if rem > half || (rem == half && (q & 1) == 1) {
+                q += 1;
+                if q == (1u64 << 53) {
+                    q >>= 1;
+                    exp += 1;
+                }
+            }
+            q
+        };
+        if exp > 1023 {
+            return f64::from_bits(sign_bit | (0x7ffu64 << 52));
+        }
+        let biased = (exp + 1023) as u64;
+        sig &= (1u64 << 52) - 1;
+        return f64::from_bits(sign_bit | (biased << 52) | sig);
+    }
+
+    if exp < -1075 {
+        return f64::from_bits(sign_bit);
+    }
+    let shift_to_sub_ulp = 1074i64 - (shift_sum as i64);
+    let mant: u64 = if shift_to_sub_ulp >= 0 {
+        let sh = shift_to_sub_ulp as u32;
+        if sh >= 64 {
+            return f64::from_bits(sign_bit);
+        }
+        (abs_val as u64) << sh
+    } else {
+        let drop = (-shift_to_sub_ulp) as u32;
+        if drop > 128 {
+            return f64::from_bits(sign_bit);
+        } else if drop == 128 {
+            if abs_val > (1u128 << 127) {
+                1
+            } else {
+                0
+            }
+        } else {
+            let mut q = (abs_val >> drop) as u64;
+            let rem = abs_val & ((1u128 << drop) - 1);
+            let half = 1u128 << (drop - 1);
+            if rem > half || (rem == half && (q & 1) == 1) {
+                q += 1;
+            }
+            q
+        }
+    };
+    if mant == 0 {
+        return f64::from_bits(sign_bit);
+    }
+    if mant >= (1u64 << 52) {
+        return f64::from_bits(sign_bit | (1u64 << 52) | (mant & ((1u64 << 52) - 1)));
+    }
+    f64::from_bits(sign_bit | mant)
+}
+
+#[inline]
+fn shift_from_max_abs_bits(max_abs: u64, p_target: i32) -> Result<i32, Error> {
+    if max_abs >= 0x7ff0_0000_0000_0000 {
+        return Err(Error::Invalid("ozaki_rns: non-finite f64 input (NaN/Inf)"));
+    }
+    if max_abs == 0 {
+        return Ok(0);
+    }
+    let biased_exp = (max_abs >> 52) as u32;
+    let max_exp = if biased_exp == 0 {
+        let lz = max_abs.leading_zeros() - 11;
+        -1022 - (lz as i32)
+    } else {
+        (biased_exp as i32) - 1023
+    };
+    Ok(p_target - max_exp)
+}
+
 /// Compute per-row binary exponent shifts for row-major `A (m x k)` so the largest
 /// entry in each row scales into `[2^(precision_bits - 1), 2^precision_bits)`.
 pub fn compute_row_shifts_f64(
@@ -1341,25 +1481,25 @@ pub fn compute_row_shifts_f64(
     if precision_bits == 0 || precision_bits > 120 {
         return Err(Error::Invalid("ozaki_rns: precision_bits must be in 1..=120"));
     }
-    if a.len() < m.saturating_mul(k) || shifts_out.len() < m {
+    let elems = m
+        .checked_mul(k)
+        .ok_or(Error::Invalid("ozaki_rns: matrix dimension overflow"))?;
+    if a.len() < elems {
+        return Err(Error::BufferTooSmall { need: elems, have: a.len() });
+    }
+    if shifts_out.len() < m {
         return Err(Error::BufferTooSmall { need: m, have: shifts_out.len() });
     }
     let p_target = (precision_bits as i32) - 1;
     for i in 0..m {
-        let mut max_exp: Option<i32> = None;
-        let row = &a[i * k..(i + 1) * k];
-        for &v in row {
-            if let Some(parts) = extract_f64(v)? {
-                max_exp = Some(match max_exp {
-                    Some(e) => e.max(parts.exp),
-                    None => parts.exp,
-                });
+        let mut max_abs = 0u64;
+        for &v in &a[i * k..(i + 1) * k] {
+            let abs = v.to_bits() & 0x7fff_ffff_ffff_ffff;
+            if abs > max_abs {
+                max_abs = abs;
             }
         }
-        shifts_out[i] = match max_exp {
-            Some(e) => p_target - e,
-            None => 0,
-        };
+        shifts_out[i] = shift_from_max_abs_bits(max_abs, p_target)?;
     }
     Ok(())
 }
@@ -1376,24 +1516,39 @@ pub fn compute_col_shifts_f64(
     if precision_bits == 0 || precision_bits > 120 {
         return Err(Error::Invalid("ozaki_rns: precision_bits must be in 1..=120"));
     }
-    if b.len() < k.saturating_mul(n) || shifts_out.len() < n {
+    let elems = k
+        .checked_mul(n)
+        .ok_or(Error::Invalid("ozaki_rns: matrix dimension overflow"))?;
+    if b.len() < elems {
+        return Err(Error::BufferTooSmall { need: elems, have: b.len() });
+    }
+    if shifts_out.len() < n {
         return Err(Error::BufferTooSmall { need: n, have: shifts_out.len() });
     }
     let p_target = (precision_bits as i32) - 1;
-    for j in 0..n {
-        let mut max_exp: Option<i32> = None;
+    if k == 0 {
+        shifts_out[..n].fill(0);
+        return Ok(());
+    }
+    // Row-major tiled scan across 64-column strips so every read of `b` is contiguous.
+    const COL_STRIP: usize = 64;
+    let mut jb = 0usize;
+    while jb < n {
+        let strip = (n - jb).min(COL_STRIP);
+        let mut max_abs = [0u64; COL_STRIP];
         for t in 0..k {
-            if let Some(parts) = extract_f64(b[t * n + j])? {
-                max_exp = Some(match max_exp {
-                    Some(e) => e.max(parts.exp),
-                    None => parts.exp,
-                });
+            let row = &b[t * n + jb..t * n + jb + strip];
+            for j in 0..strip {
+                let abs = row[j].to_bits() & 0x7fff_ffff_ffff_ffff;
+                if abs > max_abs[j] {
+                    max_abs[j] = abs;
+                }
             }
         }
-        shifts_out[j] = match max_exp {
-            Some(e) => p_target - e,
-            None => 0,
-        };
+        for j in 0..strip {
+            shifts_out[jb + j] = shift_from_max_abs_bits(max_abs[j], p_target)?;
+        }
+        jb += COL_STRIP;
     }
     Ok(())
 }
@@ -1403,19 +1558,91 @@ pub fn compute_global_shift_f64(mat: &[f64], precision_bits: u32) -> Result<i32,
     if precision_bits == 0 || precision_bits > 120 {
         return Err(Error::Invalid("ozaki_rns: precision_bits must be in 1..=120"));
     }
-    let mut max_exp: Option<i32> = None;
+    let mut max_abs = 0u64;
     for &v in mat {
-        if let Some(parts) = extract_f64(v)? {
-            max_exp = Some(match max_exp {
-                Some(e) => e.max(parts.exp),
-                None => parts.exp,
-            });
+        let abs = v.to_bits() & 0x7fff_ffff_ffff_ffff;
+        if abs > max_abs {
+            max_abs = abs;
         }
     }
-    Ok(match max_exp {
-        Some(e) => (precision_bits as i32) - 1 - e,
-        None => 0,
-    })
+    shift_from_max_abs_bits(max_abs, (precision_bits as i32) - 1)
+}
+
+const ENC_TILE: usize = 64;
+
+/// Encode a tile of `len <= ENC_TILE` signed `i64` values (with `|v| <= 2^54` when `fits_54`)
+/// into `active_slices` contiguous slice segments.
+#[inline]
+fn encode_i64_tile(
+    schedule: &OzakiSchedule,
+    active_slices: usize,
+    vals64: &[i64],
+    fits_54: bool,
+    elems: usize,
+    base: usize,
+    slices_out: &mut [i8],
+) {
+    let len = vals64.len();
+    if fits_54 {
+        for s in 0..active_slices {
+            let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+            let dst = &mut slices_out[s * elems + base..s * elems + base + len];
+            for i in 0..len {
+                dst[i] = center_mod_i64_54_entry(vals64[i], entry);
+            }
+        }
+    } else {
+        for s in 0..active_slices {
+            let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+            let dst = &mut slices_out[s * elems + base..s * elems + base + len];
+            for i in 0..len {
+                dst[i] = center_mod_i64_full_entry(vals64[i], entry);
+            }
+        }
+    }
+}
+
+/// Fast-path `f64 * 2^shift` rounded to nearest-even `i64` when `|result| <= 2^62`;
+/// returns `Ok(None)` if the value needs full `i128` range (e.g., `precision_bits > 62`).
+#[inline]
+fn f64_to_scaled_i64_try(val: f64, shift: i32) -> Result<Option<i64>, Error> {
+    let bits = val.to_bits();
+    let is_neg = (bits >> 63) != 0;
+    let biased_exp = ((bits >> 52) & 0x7ff) as u32;
+    let frac = bits & ((1u64 << 52) - 1);
+    if biased_exp == 0x7ff {
+        return Err(Error::Invalid("ozaki_rns: non-finite f64 input (NaN/Inf)"));
+    }
+    let (sig, exp) = if biased_exp == 0 {
+        if frac == 0 {
+            return Ok(Some(0));
+        }
+        let lz = frac.leading_zeros() - 11;
+        (frac << lz, -1022 - (lz as i32))
+    } else {
+        ((1u64 << 52) | frac, (biased_exp as i32) - 1023)
+    };
+    let p2 = (exp - 52)
+        .checked_add(shift)
+        .ok_or(Error::Invalid("ozaki_rns: exponent shift overflow"))?;
+    let mag: u64 = if p2 >= 0 {
+        if p2 > 9 {
+            return Ok(None);
+        }
+        sig << (p2 as u32)
+    } else {
+        let sh = (-p2) as u32;
+        if sh >= 54 {
+            0
+        } else {
+            let q = sig >> sh;
+            let rem = sig & ((1u64 << sh) - 1);
+            let half = 1u64 << (sh - 1);
+            q + ((rem > half || (rem == half && (q & 1) == 1)) as u64)
+        }
+    };
+    let signed = if is_neg { -(mag as i64) } else { mag as i64 };
+    Ok(Some(signed))
 }
 
 /// Encode signed `i128` matrix/vector values into `active_slices` contiguous centered `i8`
@@ -1429,19 +1656,52 @@ pub fn encode_i128_slices(
     if active_slices == 0 || active_slices > schedule.len() {
         return Err(Error::Invalid("ozaki_rns: active_slices out of range"));
     }
+    let n_elem = values.len();
     let need = active_slices
-        .checked_mul(values.len())
+        .checked_mul(n_elem)
         .ok_or(Error::Invalid("ozaki_rns: buffer size overflow"))?;
     if out_slices.len() < need {
         return Err(Error::BufferTooSmall { need, have: out_slices.len() });
     }
-    let n_elem = values.len();
-    for s in 0..active_slices {
-        let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
-        let dst = &mut out_slices[s * n_elem..(s + 1) * n_elem];
-        for (idx, &v) in values.iter().enumerate() {
-            dst[idx] = center_mod_i128_entry(v, entry);
+    let mut vals64 = [0i64; ENC_TILE];
+    let mut base = 0usize;
+    while base < n_elem {
+        let len = (n_elem - base).min(ENC_TILE);
+        let tile = &values[base..base + len];
+        let mut all_i64 = true;
+        let mut all_54 = true;
+        for i in 0..len {
+            let v = tile[i];
+            let v64 = v as i64;
+            if (v64 as i128) != v {
+                all_i64 = false;
+                break;
+            }
+            vals64[i] = v64;
+            if v.unsigned_abs() > (1u128 << 54) {
+                all_54 = false;
+            }
         }
+        if all_i64 {
+            encode_i64_tile(
+                schedule,
+                active_slices,
+                &vals64[..len],
+                all_54,
+                n_elem,
+                base,
+                out_slices,
+            );
+        } else {
+            for s in 0..active_slices {
+                let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+                let dst = &mut out_slices[s * n_elem + base..s * n_elem + base + len];
+                for i in 0..len {
+                    dst[i] = center_mod_i128_entry(tile[i], entry);
+                }
+            }
+        }
+        base += len;
     }
     Ok(())
 }
@@ -1476,27 +1736,53 @@ pub fn encode_f64_row_scaled_slices(
         return Err(Error::BufferTooSmall { need, have: slices_out.len() });
     }
 
+    let mut vals64 = [0i64; ENC_TILE];
+    let mut vals128 = [0i128; ENC_TILE];
     for i in 0..m {
         let sh = row_shifts[i];
         let row_base = i * k;
-        for t in 0..k {
-            let idx = row_base + t;
-            let scaled = f64_to_scaled_i128(a[idx], sh)?;
-            let mag = scaled.unsigned_abs();
-            let hi = (mag >> 64) as u64;
-            let lo = mag as u64;
-            let is_neg = scaled < 0;
-            if hi == 0 {
-                for s in 0..active_slices {
-                    let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
-                    slices_out[s * elems + idx] = center_mod_u64_signed_entry(lo, is_neg, entry);
-                }
-            } else {
-                for s in 0..active_slices {
-                    let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
-                    slices_out[s * elems + idx] = center_mod_i128_entry(scaled, entry);
+        let mut t = 0usize;
+        while t < k {
+            let len = (k - t).min(ENC_TILE);
+            let mut all_i64 = true;
+            let mut all_54 = true;
+            for j in 0..len {
+                match f64_to_scaled_i64_try(a[row_base + t + j], sh)? {
+                    Some(v) => {
+                        vals64[j] = v;
+                        if v.unsigned_abs() > (1u64 << 54) {
+                            all_54 = false;
+                        }
+                    }
+                    None => {
+                        all_i64 = false;
+                        break;
+                    }
                 }
             }
+            if all_i64 {
+                encode_i64_tile(
+                    schedule,
+                    active_slices,
+                    &vals64[..len],
+                    all_54,
+                    elems,
+                    row_base + t,
+                    slices_out,
+                );
+            } else {
+                for j in 0..len {
+                    vals128[j] = f64_to_scaled_i128(a[row_base + t + j], sh)?;
+                }
+                for s in 0..active_slices {
+                    let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+                    let dst = &mut slices_out[s * elems + row_base + t..s * elems + row_base + t + len];
+                    for j in 0..len {
+                        dst[j] = center_mod_i128_entry(vals128[j], entry);
+                    }
+                }
+            }
+            t += len;
         }
     }
     Ok(())
@@ -1532,26 +1818,52 @@ pub fn encode_f64_col_scaled_slices(
         return Err(Error::BufferTooSmall { need, have: slices_out.len() });
     }
 
+    let mut vals64 = [0i64; ENC_TILE];
+    let mut vals128 = [0i128; ENC_TILE];
     for t in 0..k {
         let row_base = t * n;
-        for j in 0..n {
-            let idx = row_base + j;
-            let scaled = f64_to_scaled_i128(b[idx], col_shifts[j])?;
-            let mag = scaled.unsigned_abs();
-            let hi = (mag >> 64) as u64;
-            let lo = mag as u64;
-            let is_neg = scaled < 0;
-            if hi == 0 {
-                for s in 0..active_slices {
-                    let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
-                    slices_out[s * elems + idx] = center_mod_u64_signed_entry(lo, is_neg, entry);
-                }
-            } else {
-                for s in 0..active_slices {
-                    let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
-                    slices_out[s * elems + idx] = center_mod_i128_entry(scaled, entry);
+        let mut jb = 0usize;
+        while jb < n {
+            let len = (n - jb).min(ENC_TILE);
+            let mut all_i64 = true;
+            let mut all_54 = true;
+            for j in 0..len {
+                match f64_to_scaled_i64_try(b[row_base + jb + j], col_shifts[jb + j])? {
+                    Some(v) => {
+                        vals64[j] = v;
+                        if v.unsigned_abs() > (1u64 << 54) {
+                            all_54 = false;
+                        }
+                    }
+                    None => {
+                        all_i64 = false;
+                        break;
+                    }
                 }
             }
+            if all_i64 {
+                encode_i64_tile(
+                    schedule,
+                    active_slices,
+                    &vals64[..len],
+                    all_54,
+                    elems,
+                    row_base + jb,
+                    slices_out,
+                );
+            } else {
+                for j in 0..len {
+                    vals128[j] = f64_to_scaled_i128(b[row_base + jb + j], col_shifts[jb + j])?;
+                }
+                for s in 0..active_slices {
+                    let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+                    let dst = &mut slices_out[s * elems + row_base + jb..s * elems + row_base + jb + len];
+                    for j in 0..len {
+                        dst[j] = center_mod_i128_entry(vals128[j], entry);
+                    }
+                }
+            }
+            jb += len;
         }
     }
     Ok(())
@@ -1575,23 +1887,50 @@ pub fn encode_f64_global_scaled_slices(
     if slices_out.len() < need {
         return Err(Error::BufferTooSmall { need, have: slices_out.len() });
     }
-    for (idx, &v) in mat.iter().enumerate() {
-        let scaled = f64_to_scaled_i128(v, global_shift)?;
-        let mag = scaled.unsigned_abs();
-        let hi = (mag >> 64) as u64;
-        let lo = mag as u64;
-        let is_neg = scaled < 0;
-        if hi == 0 {
-            for s in 0..active_slices {
-                let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
-                slices_out[s * elems + idx] = center_mod_u64_signed_entry(lo, is_neg, entry);
-            }
-        } else {
-            for s in 0..active_slices {
-                let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
-                slices_out[s * elems + idx] = center_mod_i128_entry(scaled, entry);
+    let mut vals64 = [0i64; ENC_TILE];
+    let mut vals128 = [0i128; ENC_TILE];
+    let mut base = 0usize;
+    while base < elems {
+        let len = (elems - base).min(ENC_TILE);
+        let mut all_i64 = true;
+        let mut all_54 = true;
+        for j in 0..len {
+            match f64_to_scaled_i64_try(mat[base + j], global_shift)? {
+                Some(v) => {
+                    vals64[j] = v;
+                    if v.unsigned_abs() > (1u64 << 54) {
+                        all_54 = false;
+                    }
+                }
+                None => {
+                    all_i64 = false;
+                    break;
+                }
             }
         }
+        if all_i64 {
+            encode_i64_tile(
+                schedule,
+                active_slices,
+                &vals64[..len],
+                all_54,
+                elems,
+                base,
+                slices_out,
+            );
+        } else {
+            for j in 0..len {
+                vals128[j] = f64_to_scaled_i128(mat[base + j], global_shift)?;
+            }
+            for s in 0..active_slices {
+                let entry = &MOD_U8_TABLE[schedule.moduli[s] as usize];
+                let dst = &mut slices_out[s * elems + base..s * elems + base + len];
+                for j in 0..len {
+                    dst[j] = center_mod_i128_entry(vals128[j], entry);
+                }
+            }
+        }
+        base += len;
     }
     Ok(())
 }
@@ -1610,38 +1949,23 @@ const SAFE_ANY_I8_K: usize = (i32::MAX as usize) / (128 * 128);
 
 /// Pack `B[kb..kb+k_len, jb..jb+n_len]` transposed into `b_pack[0..n_pad][0..k_len]`,
 /// zero-padding `n_len..n_pad` (next multiple of 4) so all micro-kernels process full 4-col groups.
-fn pack_b_panel(
+fn pack_b_panel<const NC: usize>(
     b: &[i8],
     n: usize,
     kb: usize,
     k_len: usize,
     jb: usize,
     n_len: usize,
-    b_pack: &mut [[i8; GEMM_KC]; GEMM_NC],
+    b_pack: &mut [[i8; GEMM_KC]; NC],
 ) {
     let n_pad = (n_len + 3) & !3;
 
-    if n_len == GEMM_NC {
+    if n_len == NC {
         for t in 0..k_len {
-            let src: &[i8; GEMM_NC] = b[(kb + t) * n + jb..(kb + t) * n + jb + GEMM_NC]
-                .try_into()
-                .unwrap();
-            b_pack[0][t] = src[0];
-            b_pack[1][t] = src[1];
-            b_pack[2][t] = src[2];
-            b_pack[3][t] = src[3];
-            b_pack[4][t] = src[4];
-            b_pack[5][t] = src[5];
-            b_pack[6][t] = src[6];
-            b_pack[7][t] = src[7];
-            b_pack[8][t] = src[8];
-            b_pack[9][t] = src[9];
-            b_pack[10][t] = src[10];
-            b_pack[11][t] = src[11];
-            b_pack[12][t] = src[12];
-            b_pack[13][t] = src[13];
-            b_pack[14][t] = src[14];
-            b_pack[15][t] = src[15];
+            let src = &b[(kb + t) * n + jb..(kb + t) * n + jb + NC];
+            for jc in 0..NC {
+                b_pack[jc][t] = src[jc];
+            }
         }
     } else {
         for t in 0..k_len {
@@ -1650,8 +1974,8 @@ fn pack_b_panel(
                 b_pack[jc][t] = src[jc];
             }
         }
-        for jc in n_len..n_pad {
-            b_pack[jc][..k_len].fill(0);
+        for row in &mut b_pack[n_len..n_pad] {
+            row[..k_len].fill(0);
         }
     }
 }
@@ -1667,17 +1991,20 @@ fn dot_4x4(
     a1: &[i8],
     a2: &[i8],
     a3: &[i8],
-    b4: &[[i8; GEMM_KC]; 4],
+    b0: &[i8],
+    b1: &[i8],
+    b2: &[i8],
+    b3: &[i8],
     len: usize,
 ) -> [[i32; 4]; 4] {
     let a0 = &a0[..len];
     let a1 = &a1[..len];
     let a2 = &a2[..len];
     let a3 = &a3[..len];
-    let b0 = &b4[0][..len];
-    let b1 = &b4[1][..len];
-    let b2 = &b4[2][..len];
-    let b3 = &b4[3][..len];
+    let b0 = &b0[..len];
+    let b1 = &b1[..len];
+    let b2 = &b2[..len];
+    let b3 = &b3[..len];
 
     let (mut c00, mut c01, mut c02, mut c03) = (0i32, 0i32, 0i32, 0i32);
     let (mut c10, mut c11, mut c12, mut c13) = (0i32, 0i32, 0i32, 0i32);
@@ -1728,15 +2055,18 @@ fn dot_4x4(
 fn dot_2x4(
     a0: &[i8],
     a1: &[i8],
-    b4: &[[i8; GEMM_KC]; 4],
+    b0: &[i8],
+    b1: &[i8],
+    b2: &[i8],
+    b3: &[i8],
     len: usize,
 ) -> [[i32; 4]; 2] {
     let a0 = &a0[..len];
     let a1 = &a1[..len];
-    let b0 = &b4[0][..len];
-    let b1 = &b4[1][..len];
-    let b2 = &b4[2][..len];
-    let b3 = &b4[3][..len];
+    let b0 = &b0[..len];
+    let b1 = &b1[..len];
+    let b2 = &b2[..len];
+    let b3 = &b3[..len];
 
     let (mut c00, mut c01, mut c02, mut c03) = (0i32, 0i32, 0i32, 0i32);
     let (mut c10, mut c11, mut c12, mut c13) = (0i32, 0i32, 0i32, 0i32);
@@ -1765,12 +2095,19 @@ fn dot_2x4(
 
 /// `1x4` SDOT-autovectorizable dot-product micro-kernel for odd `m % 2` row tail.
 #[inline]
-fn dot_1x4(a0: &[i8], b4: &[[i8; GEMM_KC]; 4], len: usize) -> [i32; 4] {
+fn dot_1x4(
+    a0: &[i8],
+    b0: &[i8],
+    b1: &[i8],
+    b2: &[i8],
+    b3: &[i8],
+    len: usize,
+) -> [i32; 4] {
     let a0 = &a0[..len];
-    let b0 = &b4[0][..len];
-    let b1 = &b4[1][..len];
-    let b2 = &b4[2][..len];
-    let b3 = &b4[3][..len];
+    let b0 = &b0[..len];
+    let b1 = &b1[..len];
+    let b2 = &b2[..len];
+    let b3 = &b3[..len];
 
     let (mut c00, mut c01, mut c02, mut c03) = (0i32, 0i32, 0i32, 0i32);
 
@@ -1790,8 +2127,10 @@ fn dot_1x4(a0: &[i8], b4: &[[i8; GEMM_KC]; 4], len: usize) -> [i32; 4] {
     [c00, c01, c02, c03]
 }
 
-/// Fast path when `k <= GEMM_KC`: packs each `B` panel once across all `m` rows and
-/// reduces micro-kernel accumulators directly to `c_out` without an intermediate `c_acc` tile.
+const GEMM_NC_SINGLE: usize = 32;
+
+/// Fast path when `k <= GEMM_KC`: packs 32-col `B` panels once across all `m` rows (8 KiB stack)
+/// and reduces micro-kernel accumulators directly to `c_out` without an intermediate `c_acc` tile.
 #[inline(never)]
 fn int8_mod_gemm_slice_single_k(
     entry: &ModU8,
@@ -1802,11 +2141,11 @@ fn int8_mod_gemm_slice_single_k(
     b: &[i8],
     c_out: &mut [i8],
 ) {
-    let mut b_pack = [[0i8; GEMM_KC]; GEMM_NC];
+    let mut b_pack = [[0i8; GEMM_KC]; GEMM_NC_SINGLE];
 
     let mut jb = 0usize;
     while jb < n {
-        let n_len = (n - jb).min(GEMM_NC);
+        let n_len = (n - jb).min(GEMM_NC_SINGLE);
         let n_pad = (n_len + 3) & !3;
         pack_b_panel(b, n, 0, k, jb, n_len, &mut b_pack);
 
@@ -1817,10 +2156,9 @@ fn int8_mod_gemm_slice_single_k(
             let a2 = &a[(i + 2) * k..(i + 3) * k];
             let a3 = &a[(i + 3) * k..(i + 4) * k];
 
-            let mut jc = 0usize;
-            while jc < n_pad {
-                let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
-                let acc = dot_4x4(a0, a1, a2, a3, b4, k);
+            for (blk, b4) in b_pack[..n_pad].chunks_exact(4).enumerate() {
+                let jc = blk * 4;
+                let acc = dot_4x4(a0, a1, a2, a3, &b4[0], &b4[1], &b4[2], &b4[3], k);
                 let col_base = jb + jc;
                 if jc + 4 <= n_len {
                     for r in 0..4 {
@@ -1839,7 +2177,6 @@ fn int8_mod_gemm_slice_single_k(
                         }
                     }
                 }
-                jc += 4;
             }
             i += 4;
         }
@@ -1848,10 +2185,9 @@ fn int8_mod_gemm_slice_single_k(
             let a0 = &a[i * k..(i + 1) * k];
             let a1 = &a[(i + 1) * k..(i + 2) * k];
 
-            let mut jc = 0usize;
-            while jc < n_pad {
-                let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
-                let acc = dot_2x4(a0, a1, b4, k);
+            for (blk, b4) in b_pack[..n_pad].chunks_exact(4).enumerate() {
+                let jc = blk * 4;
+                let acc = dot_2x4(a0, a1, &b4[0], &b4[1], &b4[2], &b4[3], k);
                 let cols = (n_len - jc).min(4);
                 let col_base = jb + jc;
                 for r in 0..2 {
@@ -1860,7 +2196,6 @@ fn int8_mod_gemm_slice_single_k(
                         dst[c] = center_mod_i8_entry(acc[r][c], entry);
                     }
                 }
-                jc += 4;
             }
             i += 2;
         }
@@ -1868,21 +2203,19 @@ fn int8_mod_gemm_slice_single_k(
         if i < m {
             let a0 = &a[i * k..(i + 1) * k];
 
-            let mut jc = 0usize;
-            while jc < n_pad {
-                let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
-                let acc = dot_1x4(a0, b4, k);
+            for (blk, b4) in b_pack[..n_pad].chunks_exact(4).enumerate() {
+                let jc = blk * 4;
+                let acc = dot_1x4(a0, &b4[0], &b4[1], &b4[2], &b4[3], k);
                 let cols = (n_len - jc).min(4);
                 let col_base = jb + jc;
                 let dst = &mut c_out[i * n + col_base..i * n + col_base + cols];
                 for c in 0..cols {
                     dst[c] = center_mod_i8_entry(acc[c], entry);
                 }
-                jc += 4;
             }
         }
 
-        jb += GEMM_NC;
+        jb += GEMM_NC_SINGLE;
     }
 }
 
@@ -1926,10 +2259,9 @@ fn int8_mod_gemm_slice_multi_k(
                     let a2 = &a[(row_i + 2) * k + kb..(row_i + 2) * k + kb + k_len];
                     let a3 = &a[(row_i + 3) * k + kb..(row_i + 3) * k + kb + k_len];
 
-                    let mut jc = 0usize;
-                    while jc < n_pad {
-                        let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
-                        let d = dot_4x4(a0, a1, a2, a3, b4, k_len);
+                    for (blk, b4) in b_pack[..n_pad].chunks_exact(4).enumerate() {
+                        let jc = blk * 4;
+                        let d = dot_4x4(a0, a1, a2, a3, &b4[0], &b4[1], &b4[2], &b4[3], k_len);
                         for r in 0..4 {
                             let acc_row = &mut c_acc[ir + r][jc..jc + 4];
                             acc_row[0] = acc_row[0].wrapping_add(d[r][0]);
@@ -1937,7 +2269,6 @@ fn int8_mod_gemm_slice_multi_k(
                             acc_row[2] = acc_row[2].wrapping_add(d[r][2]);
                             acc_row[3] = acc_row[3].wrapping_add(d[r][3]);
                         }
-                        jc += 4;
                     }
                     ir += 4;
                 }
@@ -1947,10 +2278,9 @@ fn int8_mod_gemm_slice_multi_k(
                     let a0 = &a[row_i * k + kb..row_i * k + kb + k_len];
                     let a1 = &a[(row_i + 1) * k + kb..(row_i + 1) * k + kb + k_len];
 
-                    let mut jc = 0usize;
-                    while jc < n_pad {
-                        let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
-                        let d = dot_2x4(a0, a1, b4, k_len);
+                    for (blk, b4) in b_pack[..n_pad].chunks_exact(4).enumerate() {
+                        let jc = blk * 4;
+                        let d = dot_2x4(a0, a1, &b4[0], &b4[1], &b4[2], &b4[3], k_len);
                         for r in 0..2 {
                             let acc_row = &mut c_acc[ir + r][jc..jc + 4];
                             acc_row[0] = acc_row[0].wrapping_add(d[r][0]);
@@ -1958,7 +2288,6 @@ fn int8_mod_gemm_slice_multi_k(
                             acc_row[2] = acc_row[2].wrapping_add(d[r][2]);
                             acc_row[3] = acc_row[3].wrapping_add(d[r][3]);
                         }
-                        jc += 4;
                     }
                     ir += 2;
                 }
@@ -1967,23 +2296,21 @@ fn int8_mod_gemm_slice_multi_k(
                     let row_i = ib + ir;
                     let a0 = &a[row_i * k + kb..row_i * k + kb + k_len];
 
-                    let mut jc = 0usize;
-                    while jc < n_pad {
-                        let b4: &[[i8; GEMM_KC]; 4] = b_pack[jc..jc + 4].try_into().unwrap();
-                        let d = dot_1x4(a0, b4, k_len);
+                    for (blk, b4) in b_pack[..n_pad].chunks_exact(4).enumerate() {
+                        let jc = blk * 4;
+                        let d = dot_1x4(a0, &b4[0], &b4[1], &b4[2], &b4[3], k_len);
                         let acc_row = &mut c_acc[ir][jc..jc + 4];
                         acc_row[0] = acc_row[0].wrapping_add(d[0]);
                         acc_row[1] = acc_row[1].wrapping_add(d[1]);
                         acc_row[2] = acc_row[2].wrapping_add(d[2]);
                         acc_row[3] = acc_row[3].wrapping_add(d[3]);
-                        jc += 4;
                     }
                 }
 
                 kb += GEMM_KC;
             }
 
-            // Epilogue: zero-division Barrett centered reduction into output slice.
+            // Epilogue: zero-division 32-bit Barrett centered reduction into output slice.
             for ir in 0..m_len {
                 let dst = &mut c_out[(ib + ir) * n + jb..(ib + ir) * n + jb + n_len];
                 let src = &c_acc[ir][..n_len];
@@ -2089,7 +2416,15 @@ pub fn int8_mod_gemm_slice(
         true
     } else {
         let max_a = max_unsigned_abs(a_used) as u128;
+        if max_a == 0 {
+            c_used.fill(0);
+            return Ok(());
+        }
         let max_b = max_unsigned_abs(b_used) as u128;
+        if max_b == 0 {
+            c_used.fill(0);
+            return Ok(());
+        }
         (k as u128) * max_a * max_b <= i32::MAX as u128
     };
 
@@ -2119,12 +2454,30 @@ pub fn int8_mod_gemm(
     if active_slices == 0 || active_slices > schedule.len() {
         return Err(Error::Invalid("ozaki_rns: active_slices out of range"));
     }
-    if (k as u32) > schedule.k_max {
+    if k > schedule.k_max as usize {
         return Err(Error::Invalid("ozaki_rns: k exceeds schedule certified k_max"));
     }
     let a_sz = m.checked_mul(k).ok_or(Error::Invalid("ozaki_rns: dim overflow"))?;
     let b_sz = k.checked_mul(n).ok_or(Error::Invalid("ozaki_rns: dim overflow"))?;
     let c_sz = m.checked_mul(n).ok_or(Error::Invalid("ozaki_rns: dim overflow"))?;
+    let a_need = active_slices
+        .checked_mul(a_sz)
+        .ok_or(Error::Invalid("ozaki_rns: slice size overflow"))?;
+    let b_need = active_slices
+        .checked_mul(b_sz)
+        .ok_or(Error::Invalid("ozaki_rns: slice size overflow"))?;
+    let c_need = active_slices
+        .checked_mul(c_sz)
+        .ok_or(Error::Invalid("ozaki_rns: slice size overflow"))?;
+    if a_slices.len() < a_need {
+        return Err(Error::BufferTooSmall { need: a_need, have: a_slices.len() });
+    }
+    if b_slices.len() < b_need {
+        return Err(Error::BufferTooSmall { need: b_need, have: b_slices.len() });
+    }
+    if c_slices_out.len() < c_need {
+        return Err(Error::BufferTooSmall { need: c_need, have: c_slices_out.len() });
+    }
     for s in 0..active_slices {
         int8_mod_gemm_slice(
             schedule.moduli[s],
@@ -2180,6 +2533,339 @@ pub struct RrnsMatrixSummary {
     pub corrected_elements: usize,
 }
 
+/// Exact `x_all % m_c` given `0 <= x_all < 256 * m_c` and `m_c >= 1`.
+#[inline]
+fn u256_rem_small_quotient(x_all: U256, m_c: U256) -> U256 {
+    if x_all < m_c {
+        return x_all;
+    }
+    let b = m_c.bit_len();
+    if b <= 64 {
+        let x128 = (x_all.limbs[0] as u128) | ((x_all.limbs[1] as u128) << 64);
+        return U256::from_u64((x128 % (m_c.limbs[0] as u128)) as u64);
+    }
+    let sh = b - 63;
+    let m_top = m_c.shr(sh).low_u64() as u128;
+    let x_shifted = x_all.shr(sh);
+    let x_top = (x_shifted.limbs[0] as u128) | ((x_shifted.limbs[1] as u128) << 64);
+    let q_est = (x_top / m_top) as u64;
+    let mut prod = match m_c.checked_mul_u64(q_est) {
+        Some(p) => p,
+        None => m_c
+            .checked_mul_u64(q_est.saturating_sub(1))
+            .unwrap_or(U256::ZERO),
+    };
+    let mut rem = if prod > x_all {
+        prod = prod.checked_sub(m_c).unwrap_or(U256::ZERO);
+        x_all.checked_sub(prod).unwrap_or(U256::ZERO)
+    } else {
+        x_all.checked_sub(prod).unwrap_or(U256::ZERO)
+    };
+    while rem >= m_c {
+        rem = rem.checked_sub(m_c).unwrap_or(U256::ZERO);
+    }
+    rem
+}
+
+const CRT_LIMB_BITS: u32 = 51;
+const CRT_LIMB_MASK: u64 = (1u64 << CRT_LIMB_BITS) - 1;
+const CRT_TILE: usize = 64;
+
+/// Precomputed stack-only Direct CRT plan in base `2^51` for `p <= MAX_MODULI` moduli.
+///
+/// Why base `2^51`:
+/// - Every `M_s = M / m_s < 2^150 < (2^51)^3` fits in at most 3 limbs `(w0, w1, w2)`.
+/// - Every signed partial sum `|sum_{s=0}^{p-1} u_s * w_k| <= 20 * 127 * (2^51 - 1) < 2^62.4 < i64::MAX`
+///   fits in a plain 64-bit `i64` register (`madd`) with zero `i128` multiplications and zero carries
+///   inside the slice loop.
+/// - Processing `CRT_TILE = 64` contiguous elements per slice eliminates strided multi-stream L1
+///   cache-set thrashing and pins `u_lut[s]` (256 B) in L1 for 64 lookups in a row.
+struct DirectCrtPlan {
+    p: usize,
+    total: U256,
+    half_pos: U256,
+    half_neg_abs: U256,
+    m_b51: [i64; 3],
+    q_shift: u32,
+    inv_m_top: i64,
+    two_limb: bool,
+    fits_i128: bool,
+    cofactors: [U256; MAX_MODULI],
+    cof_b51: [[i64; 3]; MAX_MODULI],
+    u_lut: [[i8; 256]; MAX_MODULI],
+}
+
+impl DirectCrtPlan {
+    fn build(schedule: &OzakiSchedule, prefix_len: usize) -> Result<Self, Error> {
+        let total = schedule.prefix_products[prefix_len - 1];
+        let half_pos = total.shr(1);
+        let half_neg_abs = total
+            .checked_sub(U256::ONE)
+            .unwrap_or(U256::ZERO)
+            .shr(1);
+        let m_b51 = [
+            (total.limbs[0] & CRT_LIMB_MASK) as i64,
+            (total.shr(CRT_LIMB_BITS).limbs[0] & CRT_LIMB_MASK) as i64,
+            total.shr(2 * CRT_LIMB_BITS).limbs[0] as i64,
+        ];
+        let bit_len = total.bit_len();
+        let q_shift = bit_len.saturating_sub(28);
+        let m_top = total.shr(q_shift).low_u64();
+        let inv_m_top = (((1u64 << 54) + (m_top / 2)) / m_top) as i64;
+        let two_limb = bit_len <= 98;
+        let fits_i128 =
+            total.limbs[2] == 0 && total.limbs[3] == 0 && total.limbs[1] < (1u64 << 62);
+
+        let full_schedule = prefix_len == schedule.len;
+        let mut cofactors = [U256::ZERO; MAX_MODULI];
+        let mut cof_b51 = [[0i64; 3]; MAX_MODULI];
+        let mut u_lut = [[0i8; 256]; MAX_MODULI];
+
+        for s in 0..prefix_len {
+            let m = schedule.moduli[s];
+            let m64 = m as u64;
+            let (cof, _) = total.div_rem_u64(m64);
+            cofactors[s] = cof;
+            cof_b51[s] = [
+                (cof.limbs[0] & CRT_LIMB_MASK) as i64,
+                (cof.shr(CRT_LIMB_BITS).limbs[0] & CRT_LIMB_MASK) as i64,
+                cof.shr(2 * CRT_LIMB_BITS).limbs[0] as i64,
+            ];
+            let inv = if full_schedule {
+                schedule.crt_inv[s] as i32
+            } else {
+                let entry = &MOD_U8_TABLE[m as usize];
+                let cof_mod = cof.rem_u8_entry(entry);
+                mod_inverse_i128(cof_mod as i128, m as i128)? as i32
+            };
+            let entry = &MOD_U8_TABLE[m as usize];
+            let lut = &mut u_lut[s];
+            for raw in 0usize..256usize {
+                let r = (raw as u8) as i8;
+                lut[raw] = center_mod_i8_entry((r as i32) * inv, entry);
+            }
+        }
+
+        Ok(Self {
+            p: prefix_len,
+            total,
+            half_pos,
+            half_neg_abs,
+            m_b51,
+            q_shift,
+            inv_m_top,
+            two_limb,
+            fits_i128,
+            cofactors,
+            cof_b51,
+            u_lut,
+        })
+    }
+
+    /// Accumulate `len <= CRT_TILE` contiguous elements (`c_slices[s * elems + base .. + len]`)
+    /// into base-`2^51` `i64` accumulators (2-limb specialization for `M < 2^98`).
+    #[inline]
+    fn accumulate_tile_2limb(
+        &self,
+        c_slices: &[i8],
+        elems: usize,
+        base: usize,
+        len: usize,
+        acc0: &mut [i64; CRT_TILE],
+        acc1: &mut [i64; CRT_TILE],
+    ) {
+        {
+            let src = &c_slices[base..base + len];
+            let lut = &self.u_lut[0];
+            let w0 = self.cof_b51[0][0];
+            let w1 = self.cof_b51[0][1];
+            for k in 0..len {
+                let u = lut[src[k] as u8 as usize] as i64;
+                acc0[k] = u * w0;
+                acc1[k] = u * w1;
+            }
+        }
+        for s in 1..self.p {
+            let off = s * elems + base;
+            let src = &c_slices[off..off + len];
+            let lut = &self.u_lut[s];
+            let w0 = self.cof_b51[s][0];
+            let w1 = self.cof_b51[s][1];
+            for k in 0..len {
+                let u = lut[src[k] as u8 as usize] as i64;
+                acc0[k] += u * w0;
+                acc1[k] += u * w1;
+            }
+        }
+    }
+
+    /// Accumulate `len <= CRT_TILE` contiguous elements into base-`2^51` `i64` accumulators
+    /// (3-limb general path covering all `p <= 20`, including all FP64 and RRNS schedules).
+    #[inline]
+    fn accumulate_tile_3limb(
+        &self,
+        c_slices: &[i8],
+        elems: usize,
+        base: usize,
+        len: usize,
+        acc0: &mut [i64; CRT_TILE],
+        acc1: &mut [i64; CRT_TILE],
+        acc2: &mut [i64; CRT_TILE],
+    ) {
+        {
+            let src = &c_slices[base..base + len];
+            let lut = &self.u_lut[0];
+            let w0 = self.cof_b51[0][0];
+            let w1 = self.cof_b51[0][1];
+            let w2 = self.cof_b51[0][2];
+            for k in 0..len {
+                let u = lut[src[k] as u8 as usize] as i64;
+                acc0[k] = u * w0;
+                acc1[k] = u * w1;
+                acc2[k] = u * w2;
+            }
+        }
+        for s in 1..self.p {
+            let off = s * elems + base;
+            let src = &c_slices[off..off + len];
+            let lut = &self.u_lut[s];
+            let w0 = self.cof_b51[s][0];
+            let w1 = self.cof_b51[s][1];
+            let w2 = self.cof_b51[s][2];
+            for k in 0..len {
+                let u = lut[src[k] as u8 as usize] as i64;
+                acc0[k] += u * w0;
+                acc1[k] += u * w1;
+                acc2[k] += u * w2;
+            }
+        }
+    }
+
+    #[inline]
+    fn finalize_2limb_i128(&self, acc0: i64, acc1: i64) -> (bool, u128) {
+        let l0 = (acc0 as u64) & CRT_LIMB_MASK;
+        let c1 = acc1 + (acc0 >> CRT_LIMB_BITS);
+        let s_top = if self.q_shift >= CRT_LIMB_BITS {
+            c1 >> (self.q_shift - CRT_LIMB_BITS)
+        } else {
+            (c1 << (CRT_LIMB_BITS - self.q_shift)) | ((l0 >> self.q_shift) as i64)
+        };
+        let q = (s_top * self.inv_m_top + (1i64 << 53)) >> 54;
+        let a0 = (l0 as i64) - q * self.m_b51[0];
+        let a1 = c1 - q * self.m_b51[1] + (a0 >> CRT_LIMB_BITS);
+        let r0 = (a0 as u64) & CRT_LIMB_MASK;
+        let mut x = ((a1 as i128) << CRT_LIMB_BITS) | (r0 as i128);
+        let m128 = ((self.total.limbs[1] as u128) << 64 | (self.total.limbs[0] as u128)) as i128;
+        let half_pos =
+            ((self.half_pos.limbs[1] as u128) << 64 | (self.half_pos.limbs[0] as u128)) as i128;
+        let half_neg = -(((self.half_neg_abs.limbs[1] as u128) << 64
+            | (self.half_neg_abs.limbs[0] as u128)) as i128);
+        if x > half_pos {
+            x -= m128;
+        } else if x < half_neg {
+            x += m128;
+        }
+        (x < 0, x.unsigned_abs())
+    }
+
+    #[inline]
+    fn finalize_3limb_i128(&self, acc0: i64, acc1: i64, acc2: i64) -> (bool, u128) {
+        let l0 = (acc0 as u64) & CRT_LIMB_MASK;
+        let c1 = acc1 + (acc0 >> CRT_LIMB_BITS);
+        let l1 = (c1 as u64) & CRT_LIMB_MASK;
+        let c2 = acc2 + (c1 >> CRT_LIMB_BITS);
+        let s_top = if self.q_shift >= 2 * CRT_LIMB_BITS {
+            c2 >> (self.q_shift - 2 * CRT_LIMB_BITS)
+        } else {
+            (c2 << (2 * CRT_LIMB_BITS - self.q_shift)) | ((l1 >> (self.q_shift - CRT_LIMB_BITS)) as i64)
+        };
+        let q = (s_top * self.inv_m_top + (1i64 << 53)) >> 54;
+        let a0 = (l0 as i64) - q * self.m_b51[0];
+        let a1 = (l1 as i64) - q * self.m_b51[1] + (a0 >> CRT_LIMB_BITS);
+        let a2 = c2 - q * self.m_b51[2] + (a1 >> CRT_LIMB_BITS);
+        let r0 = (a0 as u64) & CRT_LIMB_MASK;
+        let r1 = (a1 as u64) & CRT_LIMB_MASK;
+        let lo102 = (r0 as u128) | ((r1 as u128) << CRT_LIMB_BITS);
+        let mut x = ((a2 as i128) << (2 * CRT_LIMB_BITS)).wrapping_add(lo102 as i128);
+        let m128 = ((self.total.limbs[1] as u128) << 64 | (self.total.limbs[0] as u128)) as i128;
+        let half_pos =
+            ((self.half_pos.limbs[1] as u128) << 64 | (self.half_pos.limbs[0] as u128)) as i128;
+        let half_neg = -(((self.half_neg_abs.limbs[1] as u128) << 64
+            | (self.half_neg_abs.limbs[0] as u128)) as i128);
+        if x > half_pos {
+            x -= m128;
+        } else if x < half_neg {
+            x += m128;
+        }
+        (x < 0, x.unsigned_abs())
+    }
+
+    #[inline]
+    fn finalize_3limb_u256(&self, acc0: i64, acc1: i64, acc2: i64) -> (bool, U256) {
+        let l0 = (acc0 as u64) & CRT_LIMB_MASK;
+        let c1 = acc1 + (acc0 >> CRT_LIMB_BITS);
+        let l1 = (c1 as u64) & CRT_LIMB_MASK;
+        let c2 = acc2 + (c1 >> CRT_LIMB_BITS);
+        let s_top = if self.q_shift >= 2 * CRT_LIMB_BITS {
+            c2 >> (self.q_shift - 2 * CRT_LIMB_BITS)
+        } else {
+            (c2 << (2 * CRT_LIMB_BITS - self.q_shift)) | ((l1 >> (self.q_shift - CRT_LIMB_BITS)) as i64)
+        };
+        let q = (s_top * self.inv_m_top + (1i64 << 53)) >> 54;
+        let a0 = (l0 as i64) - q * self.m_b51[0];
+        let a1 = (l1 as i64) - q * self.m_b51[1] + (a0 >> CRT_LIMB_BITS);
+        let a2 = c2 - q * self.m_b51[2] + (a1 >> CRT_LIMB_BITS);
+        let r0 = (a0 as u64) & CRT_LIMB_MASK;
+        let r1 = (a1 as u64) & CRT_LIMB_MASK;
+
+        // Pack signed `a2 * 2^102 + r1 * 2^51 + r0` into `(is_neg, U256)`.
+        let lo102 = (r0 as u128) | ((r1 as u128) << CRT_LIMB_BITS);
+        let (mut is_neg, mut abs_val) = if a2 >= 0 {
+            let a2u = a2 as u128;
+            let lo128 = lo102 | (a2u << 102);
+            let hi64 = (a2u >> 26) as u64;
+            (
+                false,
+                U256 {
+                    limbs: [lo128 as u64, (lo128 >> 64) as u64, hi64, 0],
+                },
+            )
+        } else {
+            // Exact negative magnitude = (-a2) * 2^102 - lo102.
+            let neg_a2 = (-a2) as u128;
+            let a2_lo128 = neg_a2 << 102;
+            let a2_hi64 = (neg_a2 >> 26) as u64;
+            let (mag_lo128, borrow) = a2_lo128.overflowing_sub(lo102);
+            let mag_hi64 = a2_hi64 - (borrow as u64);
+            (
+                true,
+                U256 {
+                    limbs: [mag_lo128 as u64, (mag_lo128 >> 64) as u64, mag_hi64, 0],
+                },
+            )
+        };
+
+        if !is_neg {
+            if abs_val > self.half_pos {
+                if abs_val >= self.total {
+                    abs_val = abs_val.checked_sub(self.total).unwrap_or(U256::ZERO);
+                } else {
+                    is_neg = true;
+                    abs_val = self.total.checked_sub(abs_val).unwrap_or(U256::ZERO);
+                }
+            }
+        } else if abs_val > self.half_neg_abs {
+            if abs_val > self.total {
+                abs_val = abs_val.checked_sub(self.total).unwrap_or(U256::ZERO);
+            } else {
+                is_neg = false;
+                abs_val = self.total.checked_sub(abs_val).unwrap_or(U256::ZERO);
+            }
+        }
+        (is_neg, abs_val)
+    }
+}
+
 /// Garner mixed-radix reconstruction over any active subset of `schedule.moduli()`
 /// (skipping indices in `skip_a` / `skip_b` if `Some`), returning `(is_neg, abs_val, M_used)`.
 fn garner_reconstruct_centered(
@@ -2224,6 +2910,25 @@ fn garner_reconstruct_centered(
             }
         }
         (x, schedule.prefix_products[count - 1])
+    } else if skip_a.is_some() && skip_b.is_none() {
+        // Algebraic leave-one-out shortcut: reconstruct mod M_count, then reduce mod M_c = M_count / m_skip.
+        let skip = skip_a.unwrap_or(usize::MAX);
+        if skip >= count {
+            return garner_reconstruct_centered(schedule, residues, count, None, None);
+        }
+        if count == 1 {
+            return Err(Error::Invalid("ozaki_rns: no active moduli remaining"));
+        }
+        let (neg_all, abs_all, m_all) =
+            garner_reconstruct_centered(schedule, residues, count, None, None)?;
+        let x_all = if neg_all && !abs_all.is_zero() {
+            m_all.checked_sub(abs_all).unwrap_or(U256::ZERO)
+        } else {
+            abs_all
+        };
+        let (m_c, _) = m_all.div_rem_u64(schedule.moduli[skip] as u64);
+        let rem = u256_rem_small_quotient(x_all, m_c);
+        (rem, m_c)
     } else {
         let mut x = U256::ZERO;
         let mut prod = U256::ONE;
@@ -2379,24 +3084,181 @@ pub fn crt_reconstruct_f64_matrix(
     if c_slices.len() < need_slices {
         return Err(Error::BufferTooSmall { need: need_slices, have: c_slices.len() });
     }
-    if row_shifts.len() < m || col_shifts.len() < n || c_out.len() < elems {
+    if row_shifts.len() < m {
+        return Err(Error::BufferTooSmall { need: m, have: row_shifts.len() });
+    }
+    if col_shifts.len() < n {
+        return Err(Error::BufferTooSmall { need: n, have: col_shifts.len() });
+    }
+    if c_out.len() < elems {
         return Err(Error::BufferTooSmall { need: elems, have: c_out.len() });
     }
 
     let op_bits = schedule.prefix_operand_bits(prefix_len, k_dim)?.min(FP64_MANTISSA_BITS);
-    let mut r_buf = [0i8; MAX_MODULI];
-    for i in 0..m {
-        for j in 0..n {
-            let idx = i * n + j;
-            for s in 0..prefix_len {
-                r_buf[s] = c_slices[s * elems + idx];
+    if elems == 0 {
+        return Ok(op_bits);
+    }
+
+    // For tiny matrices (< 16 elements), skip LUT setup and use Garner directly.
+    if elems < 16 {
+        let mut r_buf = [0i8; MAX_MODULI];
+        for i in 0..m {
+            let rsh = row_shifts[i];
+            for j in 0..n {
+                let idx = i * n + j;
+                for s in 0..prefix_len {
+                    r_buf[s] = c_slices[s * elems + idx];
+                }
+                let (is_neg, abs_val, _) = garner_reconstruct_centered(
+                    schedule,
+                    &r_buf[..prefix_len],
+                    prefix_len,
+                    None,
+                    None,
+                )?;
+                c_out[idx] = u256_to_f64_scaled(is_neg, abs_val, rsh.saturating_add(col_shifts[j]));
             }
-            let (is_neg, abs_val, _) =
-                garner_reconstruct_centered(schedule, &r_buf[..prefix_len], prefix_len, None, None)?;
-            c_out[idx] = u256_to_f64_scaled(is_neg, abs_val, row_shifts[i] + col_shifts[j]);
+        }
+        return Ok(op_bits);
+    }
+
+    let plan = DirectCrtPlan::build(schedule, prefix_len)?;
+    let mut acc0 = [0i64; CRT_TILE];
+    let mut acc1 = [0i64; CRT_TILE];
+    let mut acc2 = [0i64; CRT_TILE];
+
+    if plan.two_limb {
+        for i in 0..m {
+            let rsh = row_shifts[i];
+            let row_base = i * n;
+            let mut jb = 0usize;
+            while jb < n {
+                let len = (n - jb).min(CRT_TILE);
+                plan.accumulate_tile_2limb(c_slices, elems, row_base + jb, len, &mut acc0, &mut acc1);
+                let out_tile = &mut c_out[row_base + jb..row_base + jb + len];
+                let csh_tile = &col_shifts[jb..jb + len];
+                for k in 0..len {
+                    let (is_neg, abs_val) = plan.finalize_2limb_i128(acc0[k], acc1[k]);
+                    out_tile[k] = u128_to_f64_scaled(is_neg, abs_val, rsh.saturating_add(csh_tile[k]));
+                }
+                jb += len;
+            }
+        }
+    } else if plan.fits_i128 {
+        for i in 0..m {
+            let rsh = row_shifts[i];
+            let row_base = i * n;
+            let mut jb = 0usize;
+            while jb < n {
+                let len = (n - jb).min(CRT_TILE);
+                plan.accumulate_tile_3limb(
+                    c_slices,
+                    elems,
+                    row_base + jb,
+                    len,
+                    &mut acc0,
+                    &mut acc1,
+                    &mut acc2,
+                );
+                let out_tile = &mut c_out[row_base + jb..row_base + jb + len];
+                let csh_tile = &col_shifts[jb..jb + len];
+                for k in 0..len {
+                    let (is_neg, abs_val) = plan.finalize_3limb_i128(acc0[k], acc1[k], acc2[k]);
+                    out_tile[k] = u128_to_f64_scaled(is_neg, abs_val, rsh.saturating_add(csh_tile[k]));
+                }
+                jb += len;
+            }
+        }
+    } else {
+        for i in 0..m {
+            let rsh = row_shifts[i];
+            let row_base = i * n;
+            let mut jb = 0usize;
+            while jb < n {
+                let len = (n - jb).min(CRT_TILE);
+                plan.accumulate_tile_3limb(
+                    c_slices,
+                    elems,
+                    row_base + jb,
+                    len,
+                    &mut acc0,
+                    &mut acc1,
+                    &mut acc2,
+                );
+                let out_tile = &mut c_out[row_base + jb..row_base + jb + len];
+                let csh_tile = &col_shifts[jb..jb + len];
+                for k in 0..len {
+                    let (is_neg, abs_val) = plan.finalize_3limb_u256(acc0[k], acc1[k], acc2[k]);
+                    out_tile[k] = u256_to_f64_scaled(is_neg, abs_val, rsh.saturating_add(csh_tile[k]));
+                }
+                jb += len;
+            }
         }
     }
     Ok(op_bits)
+}
+
+/// Algebraic leave-one-out RRNS single-fault search from already-reconstructed `(is_neg_all, abs_all)`.
+///
+/// Since `X_all ≡ r_s (mod m_s)` for all `s`, the unique CRT value skipping slice `c` is
+/// `center_mod(X_all, M_total / m_c)`. Requires zero `mod_inverse_i128` calls and zero Garner loops.
+#[inline]
+fn rrns_recover_from_full(
+    schedule: &OzakiSchedule,
+    cofactors: &[U256],
+    is_neg_all: bool,
+    abs_all: U256,
+) -> Result<(bool, U256, RrnsFaultStatus), Error> {
+    let m_info = schedule.info_product;
+    let info_half_strict = m_info
+        .checked_sub(U256::ONE)
+        .unwrap_or(U256::ZERO)
+        .shr(1);
+    if abs_all <= info_half_strict {
+        return Ok((is_neg_all, abs_all, RrnsFaultStatus::Clean));
+    }
+
+    let m_total = schedule.total_product();
+    let x_all = if is_neg_all && !abs_all.is_zero() {
+        m_total.checked_sub(abs_all).unwrap_or(U256::ZERO)
+    } else {
+        abs_all
+    };
+
+    let n = schedule.len;
+    let mut found: Option<(bool, U256, usize)> = None;
+    for candidate in 0..n {
+        let m_c = cofactors[candidate];
+        let rem = u256_rem_small_quotient(x_all, m_c);
+        let two_rem = rem
+            .shl1()
+            .ok_or(Error::Invalid("ozaki_rns: centered shift overflow"))?;
+        let (neg_c, abs_c) = if two_rem > m_c {
+            (true, m_c.checked_sub(rem).unwrap_or(U256::ZERO))
+        } else {
+            (false, rem)
+        };
+        if abs_c <= info_half_strict {
+            if found.is_some() {
+                return Err(Error::Invalid(
+                    "ozaki_rns: ambiguous multi-modulus RRNS fault",
+                ));
+            }
+            found = Some((neg_c, abs_c, candidate));
+        }
+    }
+
+    match found {
+        Some((neg_c, abs_c, idx)) => Ok((
+            neg_c,
+            abs_c,
+            RrnsFaultStatus::CorrectedSingleFault {
+                modulus_idx: idx,
+                modulus: schedule.moduli[idx],
+            },
+        )),
+        None => Err(Error::Invalid("ozaki_rns: uncorrectable multi-slice RRNS fault")),
+    }
 }
 
 /// Core RRNS single-modulus fault detection and correction in `U256`.
@@ -2417,45 +3279,23 @@ fn rrns_reconstruct_u256(
         return Err(Error::BufferTooSmall { need: n, have: residues.len() });
     }
     let m_info = schedule.info_product;
+    let info_half_strict = m_info
+        .checked_sub(U256::ONE)
+        .unwrap_or(U256::ZERO)
+        .shr(1);
 
     // Fast path: full reconstruction over all `n` moduli.
-    let (is_neg_all, abs_all, _) =
+    let (is_neg_all, abs_all, m_total) =
         garner_reconstruct_centered(schedule, residues, n, None, None)?;
-    if let Some(two_abs) = abs_all.shl1() {
-        if two_abs < m_info {
-            return Ok((is_neg_all, abs_all, RrnsFaultStatus::Clean));
-        }
+    if abs_all <= info_half_strict {
+        return Ok((is_neg_all, abs_all, RrnsFaultStatus::Clean));
     }
 
-    // Leave-one-out syndrome search across all `n` slices (detects and corrects
-    // any single fault among both check moduli and info moduli).
-    let mut found: Option<(bool, U256, usize)> = None;
-    for candidate in 0..n {
-        let (neg_c, abs_c, _) =
-            garner_reconstruct_centered(schedule, residues, n, Some(candidate), None)?;
-        if let Some(two_abs) = abs_c.shl1() {
-            if two_abs < m_info {
-                if found.is_some() {
-                    return Err(Error::Invalid(
-                        "ozaki_rns: ambiguous multi-modulus RRNS fault",
-                    ));
-                }
-                found = Some((neg_c, abs_c, candidate));
-            }
-        }
+    let mut cofactors = [U256::ZERO; MAX_MODULI];
+    for c in 0..n {
+        cofactors[c] = m_total.div_rem_u64(schedule.moduli[c] as u64).0;
     }
-
-    match found {
-        Some((neg_c, abs_c, idx)) => Ok((
-            neg_c,
-            abs_c,
-            RrnsFaultStatus::CorrectedSingleFault {
-                modulus_idx: idx,
-                modulus: schedule.moduli[idx],
-            },
-        )),
-        None => Err(Error::Invalid("ozaki_rns: uncorrectable multi-slice RRNS fault")),
-    }
+    rrns_recover_from_full(schedule, &cofactors[..n], is_neg_all, abs_all)
 }
 
 /// Fault-tolerant RRNS reconstruction to `i128`, detecting and correcting any single
@@ -2525,6 +3365,11 @@ pub fn rrns_reconstruct_f64_matrix(
     col_shifts: &[i32],
     c_out: &mut [f64],
 ) -> Result<RrnsMatrixSummary, Error> {
+    if schedule.redundant_count < 2 {
+        return Err(Error::Invalid(
+            "ozaki_rns: RRNS correction requires redundant_count >= 2",
+        ));
+    }
     let n_mod = schedule.len;
     let elems = m.checked_mul(n).ok_or(Error::Invalid("ozaki_rns: dim overflow"))?;
     let need = n_mod
@@ -2533,27 +3378,82 @@ pub fn rrns_reconstruct_f64_matrix(
     if c_slices.len() < need {
         return Err(Error::BufferTooSmall { need, have: c_slices.len() });
     }
-    if row_shifts.len() < m || col_shifts.len() < n || c_out.len() < elems {
+    if row_shifts.len() < m {
+        return Err(Error::BufferTooSmall { need: m, have: row_shifts.len() });
+    }
+    if col_shifts.len() < n {
+        return Err(Error::BufferTooSmall { need: n, have: col_shifts.len() });
+    }
+    if c_out.len() < elems {
         return Err(Error::BufferTooSmall { need: elems, have: c_out.len() });
     }
 
     let op_bits = info_operand_bits(schedule, k_dim)?.min(FP64_MANTISSA_BITS);
-    let mut r_buf = [0i8; MAX_MODULI];
+    if elems == 0 {
+        return Ok(RrnsMatrixSummary {
+            precision_bits: op_bits,
+            fault_mask: 0,
+            corrected_elements: 0,
+        });
+    }
+
+    let plan = DirectCrtPlan::build(schedule, n_mod)?;
+    let cofactors = &plan.cofactors[..n_mod];
+    let info_half_strict = schedule
+        .info_product
+        .checked_sub(U256::ONE)
+        .unwrap_or(U256::ZERO)
+        .shr(1);
     let mut fault_mask = 0u32;
     let mut corrected_elements = 0usize;
+    let mut acc0 = [0i64; CRT_TILE];
+    let mut acc1 = [0i64; CRT_TILE];
+    let mut acc2 = [0i64; CRT_TILE];
 
     for i in 0..m {
-        for j in 0..n {
-            let idx = i * n + j;
-            for s in 0..n_mod {
-                r_buf[s] = c_slices[s * elems + idx];
+        let rsh = row_shifts[i];
+        let row_base = i * n;
+        let mut jb = 0usize;
+        while jb < n {
+            let len = (n - jb).min(CRT_TILE);
+            if plan.two_limb {
+                plan.accumulate_tile_2limb(c_slices, elems, row_base + jb, len, &mut acc0, &mut acc1);
+            } else {
+                plan.accumulate_tile_3limb(
+                    c_slices,
+                    elems,
+                    row_base + jb,
+                    len,
+                    &mut acc0,
+                    &mut acc1,
+                    &mut acc2,
+                );
             }
-            let (is_neg, abs_val, status) = rrns_reconstruct_u256(schedule, &r_buf[..n_mod])?;
-            if let RrnsFaultStatus::CorrectedSingleFault { modulus_idx, .. } = status {
-                fault_mask |= 1u32 << modulus_idx;
-                corrected_elements += 1;
+            let out_tile = &mut c_out[row_base + jb..row_base + jb + len];
+            let csh_tile = &col_shifts[jb..jb + len];
+            for k in 0..len {
+                let (mut is_neg, mut abs_val) = if plan.two_limb {
+                    let (neg, v) = plan.finalize_2limb_i128(acc0[k], acc1[k]);
+                    (neg, U256::from_u128(v))
+                } else if plan.fits_i128 {
+                    let (neg, v) = plan.finalize_3limb_i128(acc0[k], acc1[k], acc2[k]);
+                    (neg, U256::from_u128(v))
+                } else {
+                    plan.finalize_3limb_u256(acc0[k], acc1[k], acc2[k])
+                };
+                if abs_val > info_half_strict {
+                    let (n_rec, a_rec, status) =
+                        rrns_recover_from_full(schedule, cofactors, is_neg, abs_val)?;
+                    if let RrnsFaultStatus::CorrectedSingleFault { modulus_idx, .. } = status {
+                        fault_mask |= 1u32 << modulus_idx;
+                        corrected_elements += 1;
+                    }
+                    is_neg = n_rec;
+                    abs_val = a_rec;
+                }
+                out_tile[k] = u256_to_f64_scaled(is_neg, abs_val, rsh.saturating_add(csh_tile[k]));
             }
-            c_out[idx] = u256_to_f64_scaled(is_neg, abs_val, row_shifts[i] + col_shifts[j]);
+            jb += len;
         }
     }
 
