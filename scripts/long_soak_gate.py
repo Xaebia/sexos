@@ -13,9 +13,11 @@ A continuous working session repeated for hours with three mandatory workload pi
    hourly canaries across segments, and deletes scratch files to prevent disk exhaustion.
 
 Also features rigorous memory leak & key latency analysis (SoakAnalyzer):
-- Samples quiescent free_pages from Swatch ([swatch.sample] ... free_pages=(\d+)) after
-  Mesh/Monitor closes and releases its pixel pages every round (retaining open_free_pages
-  and monitor_pixel_pages as diagnostics).
+- Pre-warms every rotating app, mesh/monitor, and qupid before baseline capture so
+  one-time program_cache fills never masquerade as post-baseline memory leaks.
+- Samples quiescent free_pages from Swatch ([swatch.sample] ... free_pages=(\d+)) before
+  app, after app, after audio, and after file ops/mesh close every round, logging signed
+  per-substep deltas (app_delta, audio_delta, file_delta) plus qupid_cold_or_cached.
 - Tracks post-warmup baseline, maximum drop (--leak-pages, default 256 pages = 1 MiB),
   and ordinary-least-squares linear regression slope (pages/hour and pages/round).
 - Measures key-to-pixel latency (key_ms, failing if > --max-key-ms).
@@ -93,6 +95,7 @@ SWATCH_SAMPLE_RE = (
     r'\[swatch\.sample\] heap_used=(\d+) heap_mapped=\d+ '
     r'heap_blocks=(\d+) heap_peak=\d+ free_frames=(\d+) free_pages=(\d+)'
 )
+PROGRAM_FILE_RE = r'\[files\.program\.file\] bytes=(\d+)(?: cached=(\d+))?'
 
 
 def parse_swatch_sample(text):
@@ -112,6 +115,53 @@ def parse_pixel_release(text, target):
     """Sum [pixel.pages.release] page counts emitted while closing target."""
     hits = re.findall(rf'\[pixel\.pages\.release\] target={re.escape(str(target))} pages=(\d+)', text)
     return sum(int(h) for h in hits) if hits else None
+
+
+def parse_program_cache_status(text):
+    """Classify the last [files.program.file] load in text as 'cached', 'cold', or 'absent'."""
+    matches = re.findall(PROGRAM_FILE_RE, text)
+    if not matches:
+        return 'absent'
+    _size, cached = matches[-1]
+    return 'cached' if cached == '1' else 'cold'
+
+
+def compute_substep_deltas(before_app, after_app, after_audio, after_file):
+    """Compute signed free_pages deltas (after - before) for each round substep."""
+    return {
+        'app_delta': after_app - before_app,
+        'audio_delta': after_audio - after_app,
+        'file_delta': after_file - after_audio,
+    }
+
+
+def plan_warmup_targets(rotating_apps, mesh_name, has_qupid):
+    """Return ordered, deduplicated binaries to warm before capturing baseline free_pages."""
+    targets = []
+    for name in [*rotating_apps, mesh_name, *(['qupid'] if has_qupid else [])]:
+        if name and name not in targets:
+            targets.append(name)
+    return targets
+
+
+def run_warmup_phase(rotating_apps, mesh_name, has_qupid, run_app, run_mesh, run_qupid, sample_swatch):
+    """Warm every rotating app, mesh/monitor, and qupid before recording baseline free_pages."""
+    targets = plan_warmup_targets(rotating_apps, mesh_name, has_qupid)
+    qupid_status = 'skipped'
+    for name in targets:
+        if name == mesh_name:
+            run_mesh()
+        elif name == 'qupid':
+            qupid_status = run_qupid()
+        else:
+            run_app(name, 0)
+    swatch = sample_swatch()
+    return {
+        'targets': targets,
+        'free_pages': swatch['free_pages'],
+        'qupid_status': qupid_status,
+        'swatch': swatch,
+    }
 
 
 class SoakAnalyzer:
@@ -239,8 +289,8 @@ def generate_summary_markdown(analyzer, ok, why, total_hours, elapsed_seconds, c
         "",
         "## Sampled Workload Rounds",
         "",
-        "| Round | Elapsed (min) | Duration (s) | Free Pages | Drop | Key Latency (ms) | App Tested | Audio Verified | File Verification |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| Round | Elapsed (min) | Duration (s) | Free Pages | Drop | App Δ | Audio Δ | File Δ | Qupid | Key Latency (ms) | App Tested | Audio Verified | File Verification |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
 
     # Show first 5, last 5, and every 10th round
@@ -252,9 +302,14 @@ def generate_summary_markdown(analyzer, ok, why, total_hours, elapsed_seconds, c
 
     for r in rounds_to_show:
         drop = (analyzer.baseline_pages - r['free_pages']) if analyzer.baseline_pages is not None else 0
+        app_d = r.get('app_delta', '-')
+        audio_d = r.get('audio_delta', '-')
+        file_d = r.get('file_delta', '-')
+        qupid_st = r.get('qupid_cold_or_cached', '-')
         lines.append(
             f"| {r['n']} | {round(r.get('elapsed_s', 0.0) / 60.0, 1)} | {r.get('round_s', 0.0)} | "
-            f"{r['free_pages']} | {drop} | {r.get('key_ms', 0.0)} | `{r.get('app', 'none')}` | "
+            f"{r['free_pages']} | {drop} | {app_d} | {audio_d} | {file_d} | `{qupid_st}` | "
+            f"{r.get('key_ms', 0.0)} | `{r.get('app', 'none')}` | "
             f"`{r.get('audio', 'none')}` | `{r.get('file_status', 'ok')}` |"
         )
 
@@ -488,6 +543,21 @@ def main():
         g['wait'](rf'\[app\.private\.retired\] target={target} task={task} ', s_close, 90)
         return app_name
 
+    def run_qupid_tone(hz):
+        s_play = len(t())
+        line(f'run qupid --tone {hz} 48000')
+        g['wait'](rf'\[play\.tone\] hz={hz} rate=48000 frames=(\d+) played=(\d+)', s_play, 60)
+        cache_status = parse_program_cache_status(t()[s_play:])
+        m_launch = re.search(r'\[shell\.program\.launch\] target=(\d+) task=(\d+) surface=(\d+)', t()[s_play:])
+        if m_launch:
+            p_tgt, p_tsk, p_sid = m_launch[1], m_launch[2], int(m_launch[3])
+            g['focus'](p_sid)
+            time.sleep(0.2)
+            s_c = len(t())
+            q.key('f11')
+            g['wait'](rf'\[app\.private\.retired\] target={p_tgt} task={p_tsk} ', s_c, 60)
+        return cache_status
+
     def run_audio(round_n):
         hz = 440 + ((round_n - 1) % 4) * 110
         s_audio = len(t())
@@ -507,20 +577,12 @@ def main():
             assert m[1] == '0' and m[2] == m[3], f'hum records left behind: {m[0]}'
 
         # If play binary is present, test play --tone periodically
-        if (progs_dir / 'qupid').exists() and round_n % 4 == 0:
-            s_play = len(t())
-            line(f'run qupid --tone {hz} 48000')
-            g['wait'](rf'\[play\.tone\] hz={hz} rate=48000 frames=(\d+) played=(\d+)', s_play, 60)
-            m_launch = re.search(r'\[shell\.program\.launch\] target=(\d+) task=(\d+) surface=(\d+)', t()[s_play:])
-            if m_launch:
-                p_tgt, p_tsk, p_sid = m_launch[1], m_launch[2], int(m_launch[3])
-                g['focus'](p_sid)
-                time.sleep(0.2)
-                s_c = len(t())
-                q.key('f11')
-                g['wait'](rf'\[app\.private\.retired\] target={p_tgt} task={p_tsk} ', s_c, 60)
+        qupid_status = 'skipped'
+        if has_qupid and round_n % 4 == 0:
+            qupid_status = run_qupid_tone(hz)
 
-        return f"beep {hz}Hz"
+        audio_label = f"beep {hz}Hz" if qupid_status == 'skipped' else f"beep {hz}Hz + qupid({qupid_status})"
+        return audio_label, qupid_status
 
     def run_file_ops(round_n, cur_elapsed_s):
         # 1. Create round payload and register with HTTP server
@@ -580,6 +642,7 @@ def main():
             'max_leak_pages': ols['max_drop'],
             'leak_threshold': a.leak_pages,
             'ols_slope': ols,
+            'prewarm': prewarm,
             'canary_files': canary_files,
             'rounds': analyzer.rounds,
         }
@@ -590,6 +653,8 @@ def main():
         md = generate_summary_markdown(analyzer, ok, why, total_hours, cur_elapsed, canary_files, serial_tail)
         (a.out / 'long-soak-summary.md').write_text(md)
 
+    has_qupid = (progs_dir / 'qupid').exists()
+    prewarm = None
     segment_start = time.monotonic()
     round_counter = len(prior_rounds) + 1
     new_rounds_in_segment = 0
@@ -608,6 +673,27 @@ def main():
             for c_file, c_hash in canary_files.items():
                 expect(f'cat {c_file}', rf'\[spindle\.fs\.cat\] [^\n]*({re.escape(c_hash)})', 30)
             print("[long-soak] Historical canaries verified intact.", flush=True)
+
+        # Pre-warm every rotating app, mesh/monitor, and qupid before round 1 so one-time
+        # program_cache fills never masquerade as post-baseline leaks.
+        prewarm_result = run_warmup_phase(
+            rotating_apps=rotating_apps,
+            mesh_name=mesh_name,
+            has_qupid=has_qupid,
+            run_app=run_workload_app,
+            run_mesh=sample_free_pages,
+            run_qupid=lambda: run_qupid_tone(440),
+            sample_swatch=sample_swatch_memory,
+        )
+        prev_swatch_pages = prewarm_result['free_pages']
+        prewarm = {
+            'targets': prewarm_result['targets'],
+            'free_pages': prewarm_result['free_pages'],
+            'qupid_cold_or_cached': prewarm_result['qupid_status'],
+        }
+        print(f"[long-soak] prewarm targets={','.join(prewarm['targets'])} "
+              f"free_pages={prewarm['free_pages']} "
+              f"qupid_cold_or_cached={prewarm['qupid_cold_or_cached']}", flush=True)
 
         while True:
             cur_elapsed = prior_elapsed_s + (time.monotonic() - segment_start)
@@ -631,12 +717,15 @@ def main():
             r0 = time.monotonic()
             n = round_counter
             app_to_test = rotating_apps[(n - 1) % len(rotating_apps)]
+            before_app_pages = prev_swatch_pages
 
             # Pillar 1: Open & Close App
             tested_app = run_workload_app(app_to_test, n)
+            after_app_pages = sample_swatch_memory()['free_pages']
 
-            # Pillar 2: Play Audio through Bell
-            audio_result = run_audio(n)
+            # Pillar 2: Play Audio through Bell (and qupid every 4th round)
+            audio_result, qupid_status = run_audio(n)
+            after_audio_pages = sample_swatch_memory()['free_pages']
 
             # Pillar 3: Copy & Verify Files
             file_hash = run_file_ops(n, cur_elapsed)
@@ -645,6 +734,8 @@ def main():
             open_free_mem, monitor_pixel_pages = sample_free_pages()
             swatch_mem = sample_swatch_memory()
             free_mem = swatch_mem['free_pages']
+            prev_swatch_pages = free_mem
+            deltas = compute_substep_deltas(before_app_pages, after_app_pages, after_audio_pages, free_mem)
             lat_ms = key_ms()
 
             round_duration = round(time.monotonic() - r0, 2)
@@ -657,6 +748,10 @@ def main():
                 'free_pages': free_mem,
                 'open_free_pages': open_free_mem,
                 'monitor_pixel_pages': monitor_pixel_pages,
+                'app_delta': deltas['app_delta'],
+                'audio_delta': deltas['audio_delta'],
+                'file_delta': deltas['file_delta'],
+                'qupid_cold_or_cached': qupid_status,
                 'heap_used': swatch_mem['heap_used'],
                 'heap_blocks': swatch_mem['heap_blocks'],
                 'free_frames': swatch_mem['free_frames'],
@@ -687,6 +782,8 @@ def main():
             drop_from_baseline = (analyzer.baseline_pages - free_mem) if analyzer.baseline_pages is not None else 0
             print(f"[long-soak] round={n} duration={round_duration}s free_pages={free_mem} "
                   f"open_free_pages={open_free_mem} pixel_pages={monitor_pixel_pages} drop={drop_from_baseline} "
+                  f"app_delta={deltas['app_delta']} audio_delta={deltas['audio_delta']} "
+                  f"file_delta={deltas['file_delta']} qupid_cold_or_cached={qupid_status} "
                   f"key_ms={lat_ms} elapsed_min={round(cur_elapsed/60.0, 1)} app={tested_app}", flush=True)
 
         # Successful completion of segment / full run
