@@ -7,10 +7,13 @@
 //! `1 cm² = 100 mm²`.
 use crate::math::{Mat4, Quat, Vec2, Vec3};
 use crate::mesh::{edge_key, AttrDomain, Face, Mesh};
-use crate::ops;
+use crate::ops::{
+    self, face_area_normal_center, face_normal_area_center, pack_undir, sort_small_verts,
+    unpack_edge, EdgeIncidence, FlatU64Map, FlatU64Set, EDGE_OVERFLOW, EDGE_SINGLE, EMPTY_KEY,
+};
 use crate::ops2::convex_hull_triangles;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::BinaryHeap;
 
 /// Physical bounding box extents in millimetres (Z-up: X width, Y depth, Z height).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -66,15 +69,153 @@ pub struct ManifoldReport {
 }
 
 // ---------------------------------------------------------------------------
+// Zero-allocation triangle streaming & ear-clipping helpers
+
+#[inline]
+fn is_finite_v3(p: Vec3) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+
+/// Ear-clip a single n-gon (`n > 4`) projected onto its plane, reusing scratch
+/// buffers to avoid per-face allocations. Matches `Mesh::triangulate` exactly.
+fn ear_clip_scratch(
+    positions: &[Vec3],
+    verts: &[u32],
+    normal: Vec3,
+    pts: &mut Vec<Vec2>,
+    idx: &mut Vec<u16>,
+    mut emit: impl FnMut([u16; 3]),
+) {
+    let n = verts.len();
+    let u = normal.any_orthonormal();
+    let v = normal.cross(u);
+    pts.clear();
+    for &vi in verts {
+        let p = positions[vi as usize];
+        pts.push(Vec2::new(p.dot(u), p.dot(v)));
+    }
+    #[inline]
+    fn cross2(a: Vec2, b: Vec2, c: Vec2) -> f32 {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    }
+    idx.clear();
+    idx.extend(0..n as u16);
+    let mut guard = 0;
+    let limit = n * n;
+    while idx.len() > 3 && guard < limit {
+        guard += 1;
+        let m = idx.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let (ia, ib, ic) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let (a, b, c) = (pts[ia as usize], pts[ib as usize], pts[ic as usize]);
+            if cross2(a, b, c) <= 1e-12 {
+                continue;
+            }
+            let mut inside = false;
+            for &j in idx.iter() {
+                if j == ia || j == ib || j == ic {
+                    continue;
+                }
+                let p = pts[j as usize];
+                if cross2(a, b, p) > 0.0 && cross2(b, c, p) > 0.0 && cross2(c, a, p) > 0.0 {
+                    inside = true;
+                    break;
+                }
+            }
+            if !inside {
+                emit([ia, ib, ic]);
+                idx.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    for i in 1..idx.len().saturating_sub(1) {
+        emit([idx[0], idx[i], idx[i + 1]]);
+    }
+}
+
+/// Stream every triangle of `mesh` as `(face_idx, [v0, v1, v2], [c0, c1, c2])`
+/// with zero heap allocation for triangles and quads.
+fn for_each_mesh_tri(mesh: &Mesh, mut emit: impl FnMut(u32, [u32; 3], [u16; 3])) {
+    let nv = mesh.positions.len();
+    let mut pts_buf: Vec<Vec2> = Vec::new();
+    let mut idx_buf: Vec<u16> = Vec::new();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let n = f.verts.len();
+        if n < 3 {
+            continue;
+        }
+        if n == 3 {
+            let (v0, v1, v2) = (f.verts[0], f.verts[1], f.verts[2]);
+            if (v0 as usize) < nv && (v1 as usize) < nv && (v2 as usize) < nv {
+                emit(fi as u32, [v0, v1, v2], [0, 1, 2]);
+            }
+            continue;
+        }
+        if n == 4 {
+            let (v0, v1, v2, v3) = (f.verts[0], f.verts[1], f.verts[2], f.verts[3]);
+            if (v0 as usize) >= nv || (v1 as usize) >= nv || (v2 as usize) >= nv || (v3 as usize) >= nv {
+                continue;
+            }
+            let (p0, p1, p2, p3) = (
+                mesh.positions[v0 as usize],
+                mesh.positions[v1 as usize],
+                mesh.positions[v2 as usize],
+                mesh.positions[v3 as usize],
+            );
+            if (p0 - p2).length_squared() <= (p1 - p3).length_squared() {
+                emit(fi as u32, [v0, v1, v2], [0, 1, 2]);
+                emit(fi as u32, [v0, v2, v3], [0, 2, 3]);
+            } else {
+                emit(fi as u32, [v1, v2, v3], [1, 2, 3]);
+                emit(fi as u32, [v1, v3, v0], [1, 3, 0]);
+            }
+            continue;
+        }
+        if f.verts.iter().any(|&v| v as usize >= nv) {
+            continue;
+        }
+        let normal = mesh.face_normal(fi);
+        ear_clip_scratch(&mesh.positions, &f.verts, normal, &mut pts_buf, &mut idx_buf, |c| {
+            emit(
+                fi as u32,
+                [f.verts[c[0] as usize], f.verts[c[1] as usize], f.verts[c[2] as usize]],
+                c,
+            );
+        });
+    }
+}
+
+/// Finite bounding box of `mesh` (ignoring any non-finite coordinates).
+fn finite_bounds(mesh: &Mesh) -> (Vec3, Vec3, bool) {
+    let mut mn = Vec3::splat(f32::INFINITY);
+    let mut mx = Vec3::splat(f32::NEG_INFINITY);
+    let mut any = false;
+    for &p in &mesh.positions {
+        if is_finite_v3(p) {
+            mn = mn.min(p);
+            mx = mx.max(p);
+            any = true;
+        }
+    }
+    (mn, mx, any)
+}
+
+// ---------------------------------------------------------------------------
 // Real-world physical scaling (mm) & volume / surface area
 
 /// Compute the physical bounding-box dimensions (`width`, `depth`, `height`) in mm.
 pub fn mesh_bounds_mm(mesh: &Mesh) -> BoundsMm {
-    let b = mesh.bounds();
-    if b.is_empty() {
+    let (mn, mx, any) = finite_bounds(mesh);
+    if !any {
         return BoundsMm::default();
     }
-    let s = b.size();
+    let s = mx - mn;
     BoundsMm {
         width: s.x.max(0.0),
         depth: s.y.max(0.0),
@@ -88,11 +229,11 @@ pub fn scale_to_height_mm(mesh: &mut Mesh, target_height_mm: f32) {
     if !target_height_mm.is_finite() || target_height_mm <= 0.0 {
         return;
     }
-    let b = mesh.bounds();
-    if b.is_empty() {
+    let (mn, mx, any) = finite_bounds(mesh);
+    if !any {
         return;
     }
-    let h = b.size().z;
+    let h = mx.z - mn.z;
     if !h.is_finite() || h <= 1e-8 {
         return;
     }
@@ -113,26 +254,31 @@ pub fn signed_volume_mm3(mesh: &Mesh) -> f32 {
     if mesh.positions.is_empty() || mesh.faces.is_empty() {
         return 0.0;
     }
-    let b = mesh.bounds();
-    let origin = if b.is_empty() {
-        [0.0f64; 3]
-    } else {
-        let c = b.center();
+    let (mn, mx, any) = finite_bounds(mesh);
+    let origin = if any {
+        let c = (mn + mx) * 0.5;
         [c.x as f64, c.y as f64, c.z as f64]
+    } else {
+        [0.0f64; 3]
     };
     let mut vol6 = 0.0f64;
-    for t in mesh.triangulate() {
-        let [a, b, c] = t.verts.map(|i| {
-            let p = mesh.positions[i as usize];
-            [p.x as f64 - origin[0], p.y as f64 - origin[1], p.z as f64 - origin[2]]
-        });
-        let bc = [
-            b[1] * c[2] - b[2] * c[1],
-            b[2] * c[0] - b[0] * c[2],
-            b[0] * c[1] - b[1] * c[0],
-        ];
-        vol6 += a[0] * bc[0] + a[1] * bc[1] + a[2] * bc[2];
-    }
+    for_each_mesh_tri(mesh, |_, tv, _| {
+        let (pa, pb, pc) = (
+            mesh.positions[tv[0] as usize],
+            mesh.positions[tv[1] as usize],
+            mesh.positions[tv[2] as usize],
+        );
+        if !(is_finite_v3(pa) && is_finite_v3(pb) && is_finite_v3(pc)) {
+            return;
+        }
+        let a = [pa.x as f64 - origin[0], pa.y as f64 - origin[1], pa.z as f64 - origin[2]];
+        let b = [pb.x as f64 - origin[0], pb.y as f64 - origin[1], pb.z as f64 - origin[2]];
+        let c = [pc.x as f64 - origin[0], pc.y as f64 - origin[1], pc.z as f64 - origin[2]];
+        let bc0 = b[1] * c[2] - b[2] * c[1];
+        let bc1 = b[2] * c[0] - b[0] * c[2];
+        let bc2 = b[0] * c[1] - b[1] * c[0];
+        vol6 += a[0] * bc0 + a[1] * bc1 + a[2] * bc2;
+    });
     (vol6 / 6.0) as f32
 }
 
@@ -143,30 +289,89 @@ pub fn volume_cm3(mesh: &Mesh) -> f32 {
 
 /// Physical total surface area in cm² (`area_mm2 / 100`).
 pub fn surface_area_cm2(mesh: &Mesh) -> f32 {
-    let mut area2 = 0.0f64;
-    for t in mesh.triangulate() {
-        let [a, b, c] = t.verts.map(|i| {
-            let p = mesh.positions[i as usize];
-            [p.x as f64, p.y as f64, p.z as f64]
-        });
-        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-        let cr = [
-            u[1] * v[2] - u[2] * v[1],
-            u[2] * v[0] - u[0] * v[2],
-            u[0] * v[1] - u[1] * v[0],
-        ];
-        area2 += (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+    if mesh.positions.is_empty() || mesh.faces.is_empty() {
+        return 0.0;
     }
+    let mut area2 = 0.0f64;
+    for_each_mesh_tri(mesh, |_, tv, _| {
+        let (pa, pb, pc) = (
+            mesh.positions[tv[0] as usize],
+            mesh.positions[tv[1] as usize],
+            mesh.positions[tv[2] as usize],
+        );
+        if !(is_finite_v3(pa) && is_finite_v3(pb) && is_finite_v3(pc)) {
+            return;
+        }
+        let ux = pb.x as f64 - pa.x as f64;
+        let uy = pb.y as f64 - pa.y as f64;
+        let uz = pb.z as f64 - pa.z as f64;
+        let vx = pc.x as f64 - pa.x as f64;
+        let vy = pc.y as f64 - pa.y as f64;
+        let vz = pc.z as f64 - pa.z as f64;
+        let cx = uy * vz - uz * vy;
+        let cy = uz * vx - ux * vz;
+        let cz = ux * vy - uy * vx;
+        area2 += (cx * cx + cy * cy + cz * cz).sqrt();
+    });
     (area2 * 0.5 / 100.0) as f32
 }
 
-/// Compute full 3D-printing metrics (dimensions, volume, area, material estimates).
+/// Compute full 3D-printing metrics (dimensions, volume, area, material estimates)
+/// in a single zero-allocation triangle pass.
 pub fn print_metrics(mesh: &Mesh) -> PrintMetrics {
-    let bounds_mm = mesh_bounds_mm(mesh);
-    let volume_cm3 = volume_cm3(mesh);
-    let surface_area_cm2 = surface_area_cm2(mesh);
-    let triangle_count = mesh.triangulate().len();
+    let (mn, mx, any) = finite_bounds(mesh);
+    if !any {
+        return PrintMetrics::default();
+    }
+    let s = mx - mn;
+    let bounds_mm = BoundsMm {
+        width: s.x.max(0.0),
+        depth: s.y.max(0.0),
+        height: s.z.max(0.0),
+    };
+    if mesh.faces.is_empty() {
+        return PrintMetrics { bounds_mm, ..Default::default() };
+    }
+    let c = (mn + mx) * 0.5;
+    let origin = [c.x as f64, c.y as f64, c.z as f64];
+    let mut vol6 = 0.0f64;
+    let mut area2 = 0.0f64;
+    let mut triangle_count = 0usize;
+    for_each_mesh_tri(mesh, |_, tv, _| {
+        triangle_count += 1;
+        let (pa, pb, pc) = (
+            mesh.positions[tv[0] as usize],
+            mesh.positions[tv[1] as usize],
+            mesh.positions[tv[2] as usize],
+        );
+        if !(is_finite_v3(pa) && is_finite_v3(pb) && is_finite_v3(pc)) {
+            return;
+        }
+        let ax = pa.x as f64 - origin[0];
+        let ay = pa.y as f64 - origin[1];
+        let az = pa.z as f64 - origin[2];
+        let bx = pb.x as f64 - origin[0];
+        let by = pb.y as f64 - origin[1];
+        let bz = pb.z as f64 - origin[2];
+        let cx = pc.x as f64 - origin[0];
+        let cy = pc.y as f64 - origin[1];
+        let cz = pc.z as f64 - origin[2];
+
+        vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+
+        let ux = bx - ax;
+        let uy = by - ay;
+        let uz = bz - az;
+        let vx = cx - ax;
+        let vy = cy - ay;
+        let vz = cz - az;
+        let nx = uy * vz - uz * vy;
+        let ny = uz * vx - ux * vz;
+        let nz = ux * vy - uy * vx;
+        area2 += (nx * nx + ny * ny + nz * nz).sqrt();
+    });
+    let volume_cm3 = ((vol6 / 6.0) as f32).abs() / 1000.0;
+    let surface_area_cm2 = (area2 * 0.5 / 100.0) as f32;
     PrintMetrics {
         bounds_mm,
         volume_cm3,
@@ -187,48 +392,27 @@ struct HullCluster {
     contact_area: f32,
 }
 
-/// Area-weighted surface centroid (falling back to vertex mean).
-fn mesh_centroid(mesh: &Mesh) -> Vec3 {
-    if mesh.positions.is_empty() {
-        return Vec3::ZERO;
-    }
-    let mut sum = [0.0f64; 3];
-    let mut wsum = 0.0f64;
-    for t in mesh.triangulate() {
-        let [a, b, c] = t.verts.map(|i| mesh.positions[i as usize]);
-        let area = ((b - a).cross(c - a).length() * 0.5) as f64;
-        if area > 0.0 && area.is_finite() {
-            let m = (a + b + c) / 3.0;
-            sum[0] += m.x as f64 * area;
-            sum[1] += m.y as f64 * area;
-            sum[2] += m.z as f64 * area;
-            wsum += area;
-        }
-    }
-    if wsum > 1e-18 {
-        return Vec3::new((sum[0] / wsum) as f32, (sum[1] / wsum) as f32, (sum[2] / wsum) as f32);
-    }
-    let n = mesh.positions.len() as f64;
-    let mut vsum = [0.0f64; 3];
-    for &p in &mesh.positions {
-        vsum[0] += p.x as f64;
-        vsum[1] += p.y as f64;
-        vsum[2] += p.z as f64;
-    }
-    Vec3::new((vsum[0] / n) as f32, (vsum[1] / n) as f32, (vsum[2] / n) as f32)
-}
-
-/// Surface-area-weighted 3x3 covariance PCA, returning eigenvalues (desc) and right-handed basis.
-fn mesh_pca(mesh: &Mesh, center: Vec3) -> ([f64; 3], [Vec3; 3]) {
+/// Fused surface-area-weighted centroid and 3x3 covariance PCA in a single
+/// zero-allocation triangle pass (shifted by bounding-box center for numerical
+/// stability before applying the exact parallel-axis shift).
+fn mesh_centroid_and_pca(mesh: &Mesh, origin_v: Vec3) -> (Vec3, [f64; 3], [Vec3; 3]) {
+    let origin = [origin_v.x as f64, origin_v.y as f64, origin_v.z as f64];
     let mut cov = [[0.0f64; 3]; 3];
+    let mut m_sum = [0.0f64; 3];
     let mut total_w = 0.0f64;
-    let mu = [center.x as f64, center.y as f64, center.z as f64];
 
-    for t in mesh.triangulate() {
-        let [pa, pb, pc] = t.verts.map(|i| {
-            let p = mesh.positions[i as usize];
-            [p.x as f64 - mu[0], p.y as f64 - mu[1], p.z as f64 - mu[2]]
-        });
+    for_each_mesh_tri(mesh, |_, tv, _| {
+        let (p0, p1, p2) = (
+            mesh.positions[tv[0] as usize],
+            mesh.positions[tv[1] as usize],
+            mesh.positions[tv[2] as usize],
+        );
+        if !(is_finite_v3(p0) && is_finite_v3(p1) && is_finite_v3(p2)) {
+            return;
+        }
+        let pa = [p0.x as f64 - origin[0], p0.y as f64 - origin[1], p0.z as f64 - origin[2]];
+        let pb = [p1.x as f64 - origin[0], p1.y as f64 - origin[1], p1.z as f64 - origin[2]];
+        let pc = [p2.x as f64 - origin[0], p2.y as f64 - origin[1], p2.z as f64 - origin[2]];
         let ab = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
         let ac = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
         let cr = [
@@ -238,38 +422,73 @@ fn mesh_pca(mesh: &Mesh, center: Vec3) -> ([f64; 3], [Vec3; 3]) {
         ];
         let area = 0.5 * (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
         if area <= 1e-18 || !area.is_finite() {
-            continue;
+            return;
         }
         let pm = [
             (pa[0] + pb[0] + pc[0]) / 3.0,
             (pa[1] + pb[1] + pc[1]) / 3.0,
             (pa[2] + pb[2] + pc[2]) / 3.0,
         ];
+        m_sum[0] += pm[0] * area;
+        m_sum[1] += pm[1] * area;
+        m_sum[2] += pm[2] * area;
         let w = area / 12.0;
         for i in 0..3 {
-            for j in 0..3 {
+            for j in i..3 {
                 cov[i][j] += w * (pa[i] * pa[j] + pb[i] * pb[j] + pc[i] * pc[j] + 9.0 * pm[i] * pm[j]);
             }
         }
         total_w += area;
-    }
+    });
 
-    if total_w <= 1e-18 {
+    let center;
+    if total_w > 1e-18 {
+        let delta = [m_sum[0] / total_w, m_sum[1] / total_w, m_sum[2] / total_w];
+        center = Vec3::new(
+            (origin[0] + delta[0]) as f32,
+            (origin[1] + delta[1]) as f32,
+            (origin[2] + delta[2]) as f32,
+        );
+        for i in 0..3 {
+            for j in i..3 {
+                let v = cov[i][j] / total_w - delta[i] * delta[j];
+                cov[i][j] = v;
+                cov[j][i] = v;
+            }
+        }
+    } else {
+        let mut vsum = [0.0f64; 3];
+        let mut vcnt = 0.0f64;
         for &p in &mesh.positions {
-            let q = [p.x as f64 - mu[0], p.y as f64 - mu[1], p.z as f64 - mu[2]];
+            if is_finite_v3(p) {
+                let q = [p.x as f64 - origin[0], p.y as f64 - origin[1], p.z as f64 - origin[2]];
+                vsum[0] += q[0];
+                vsum[1] += q[1];
+                vsum[2] += q[2];
+                for i in 0..3 {
+                    for j in i..3 {
+                        cov[i][j] += q[i] * q[j];
+                    }
+                }
+                vcnt += 1.0;
+            }
+        }
+        if vcnt > 0.0 {
+            let delta = [vsum[0] / vcnt, vsum[1] / vcnt, vsum[2] / vcnt];
+            center = Vec3::new(
+                (origin[0] + delta[0]) as f32,
+                (origin[1] + delta[1]) as f32,
+                (origin[2] + delta[2]) as f32,
+            );
             for i in 0..3 {
-                for j in 0..3 {
-                    cov[i][j] += q[i] * q[j];
+                for j in i..3 {
+                    let v = cov[i][j] / vcnt - delta[i] * delta[j];
+                    cov[i][j] = v;
+                    cov[j][i] = v;
                 }
             }
-            total_w += 1.0;
-        }
-    }
-    if total_w > 0.0 {
-        for r in &mut cov {
-            for v in r.iter_mut() {
-                *v /= total_w;
-            }
+        } else {
+            center = Vec3::ZERO;
         }
     }
 
@@ -337,92 +556,155 @@ fn mesh_pca(mesh: &Mesh, center: Vec3) -> ([f64; 3], [Vec3; 3]) {
     let e1_raw = if pairs[1].1 == Vec3::ZERO { e0.any_orthonormal() } else { pairs[1].1 };
     let e1 = (e1_raw - e0 * e1_raw.dot(e0)).normalize();
     let e2 = e0.cross(e1).normalize();
-    ([pairs[0].0, pairs[1].0, pairs[2].0], [e0, e1, e2])
+    (center, [pairs[0].0, pairs[1].0, pairs[2].0], [e0, e1, e2])
 }
 
-/// Group convex-hull triangles into coplanar support planes and measure both hull
-/// area and actual mesh face contact area on each extreme plane.
-fn hull_support_clusters(mesh: &Mesh) -> Vec<HullCluster> {
-    let bounds = mesh.bounds();
-    if bounds.is_empty() || mesh.positions.len() < 4 {
-        return Vec::new();
+/// Group convex-hull triangles into coplanar support planes.
+fn hull_support_planes(mesh: &Mesh, scale: f32) -> (Vec<HullCluster>, Vec<(Vec3, f32)>) {
+    if mesh.positions.len() < 4 {
+        return (Vec::new(), Vec::new());
     }
-    let scale = bounds.size().length().max(1e-4);
     let Some(hull_tris) = convex_hull_triangles(&mesh.positions) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let tris = mesh.triangulate();
-    let tri_info: Vec<([Vec3; 3], Vec3, f32)> = tris
-        .iter()
-        .filter_map(|t| {
-            let pts = t.verts.map(|i| mesh.positions[i as usize]);
-            let cr = (pts[1] - pts[0]).cross(pts[2] - pts[0]);
-            let l = cr.length();
-            (l > 1e-12 * scale * scale).then(|| (pts, cr / l, l * 0.5))
-        })
-        .collect();
 
     struct RawCluster {
         n_sum: Vec3,
+        cn: Vec3,
         area_sum: f32,
         d_weighted: f32,
+        cd: f32,
     }
     let mut raw: Vec<RawCluster> = Vec::new();
     let plane_tol = 2e-3 * scale;
+    let area_thresh = 1e-12 * scale * scale;
 
     for t in hull_tris {
-        let pts = t.map(|i| mesh.positions[i]);
-        let cr = (pts[1] - pts[0]).cross(pts[2] - pts[0]);
+        let (p0, p1, p2) = (mesh.positions[t[0]], mesh.positions[t[1]], mesh.positions[t[2]]);
+        let cr = (p1 - p0).cross(p2 - p0);
         let l = cr.length();
-        if l <= 1e-12 * scale * scale {
+        if !(l > area_thresh) {
             continue;
         }
         let area = l * 0.5;
         let n = cr / l;
-        let d = n.dot(pts[0]);
+        let d = n.dot(p0);
         let mut matched = None;
         for (ci, c) in raw.iter().enumerate() {
-            let cn = c.n_sum.normalize();
-            let cd = c.d_weighted / c.area_sum;
-            if cn.dot(n) > 0.997 && (cd - d).abs() <= plane_tol {
+            if c.cn.dot(n) > 0.997 && (c.cd - d).abs() <= plane_tol {
                 matched = Some(ci);
                 break;
             }
         }
         match matched {
             Some(ci) => {
-                raw[ci].n_sum += n * area;
-                raw[ci].area_sum += area;
-                raw[ci].d_weighted += d * area;
+                let c = &mut raw[ci];
+                c.n_sum += n * area;
+                c.area_sum += area;
+                c.d_weighted += d * area;
+                c.cn = c.n_sum.normalize();
+                c.cd = c.d_weighted / c.area_sum;
             }
             None => raw.push(RawCluster {
                 n_sum: n * area,
+                cn: n,
                 area_sum: area,
                 d_weighted: d * area,
+                cd: d,
             }),
         }
     }
 
     let mut out = Vec::with_capacity(raw.len());
+    let mut planes = Vec::with_capacity(raw.len());
     for c in raw {
-        let n = c.n_sum.normalize();
+        let n = c.cn;
         if n == Vec3::ZERO {
             continue;
         }
-        let d = c.d_weighted / c.area_sum;
-        let mut contact = 0.0f32;
-        for &(pts, tn, ta) in &tri_info {
-            if tn.dot(n) > 0.98 && pts.iter().all(|&p| (n.dot(p) - d).abs() <= plane_tol) {
-                contact += ta;
-            }
-        }
+        planes.push((n, c.cd));
         out.push(HullCluster {
             normal: n,
             hull_area: c.area_sum,
-            contact_area: contact,
+            contact_area: 0.0,
         });
     }
-    out
+    (out, planes)
+}
+
+/// Fused single-pass computation of surface centroid, total surface area, and
+/// per-support-plane contact area (eliminating repeated triangulations and
+/// per-triangle normal divisions).
+fn mesh_centroid_area_and_contacts(
+    mesh: &Mesh,
+    scale: f32,
+    clusters: &mut [HullCluster],
+    planes: &[(Vec3, f32)],
+) -> (Vec3, f32) {
+    if mesh.positions.is_empty() {
+        return (Vec3::ZERO, 0.0);
+    }
+    let plane_tol = 2e-3 * scale;
+    let area_thresh = 1e-12 * scale * scale;
+    let check_contacts = !planes.is_empty();
+    let mut sum = [0.0f64; 3];
+    let mut wsum = 0.0f64;
+
+    for_each_mesh_tri(mesh, |_, tv, _| {
+        let (p0, p1, p2) = (
+            mesh.positions[tv[0] as usize],
+            mesh.positions[tv[1] as usize],
+            mesh.positions[tv[2] as usize],
+        );
+        if !(is_finite_v3(p0) && is_finite_v3(p1) && is_finite_v3(p2)) {
+            return;
+        }
+        let cr = (p1 - p0).cross(p2 - p0);
+        let l = cr.length();
+        let area = l * 0.5;
+        if area > 0.0 && area.is_finite() {
+            let a64 = area as f64;
+            let m = (p0 + p1 + p2) * (1.0 / 3.0);
+            sum[0] += m.x as f64 * a64;
+            sum[1] += m.y as f64 * a64;
+            sum[2] += m.z as f64 * a64;
+            wsum += a64;
+            if check_contacts && l > area_thresh {
+                let dot_thresh = 0.98 * l;
+                for (ci, &(n, d)) in planes.iter().enumerate() {
+                    if cr.dot(n) > dot_thresh
+                        && (n.dot(p0) - d).abs() <= plane_tol
+                        && (n.dot(p1) - d).abs() <= plane_tol
+                        && (n.dot(p2) - d).abs() <= plane_tol
+                    {
+                        clusters[ci].contact_area += area;
+                    }
+                }
+            }
+        }
+    });
+
+    if wsum > 1e-18 {
+        return (
+            Vec3::new((sum[0] / wsum) as f32, (sum[1] / wsum) as f32, (sum[2] / wsum) as f32),
+            wsum as f32,
+        );
+    }
+    let mut vsum = [0.0f64; 3];
+    let mut vcnt = 0usize;
+    for &p in &mesh.positions {
+        if is_finite_v3(p) {
+            vsum[0] += p.x as f64;
+            vsum[1] += p.y as f64;
+            vsum[2] += p.z as f64;
+            vcnt += 1;
+        }
+    }
+    if vcnt == 0 {
+        return (Vec3::ZERO, 0.0);
+    }
+    let inv = 1.0 / vcnt as f64;
+    (Vec3::new((vsum[0] * inv) as f32, (vsum[1] * inv) as f32, (vsum[2] * inv) as f32), 0.0)
 }
 
 /// Shortest-arc quaternion mapping unit vector `from` to `to`.
@@ -460,13 +742,17 @@ pub fn orient_upright(mesh: &mut Mesh) {
     if mesh.positions.len() < 3 {
         return;
     }
-    let bounds = mesh.bounds();
-    if bounds.is_empty() || bounds.size().length() <= 1e-8 {
+    let (mn, mx, any) = finite_bounds(mesh);
+    if !any {
         return;
     }
-    let center = mesh_centroid(mesh);
-    let (evals, axes) = mesh_pca(mesh, center);
-    let clusters = hull_support_clusters(mesh);
+    let size = mx - mn;
+    let diag = size.length();
+    if !diag.is_finite() || diag <= 1e-8 {
+        return;
+    }
+    let (center, evals, axes) = mesh_centroid_and_pca(mesh, (mn + mx) * 0.5);
+    let (clusters, _) = hull_support_planes(mesh, diag.max(1e-4));
     let total_hull: f32 = clusters.iter().map(|c| c.hull_area).sum();
 
     let mut up = Vec3::Z;
@@ -503,9 +789,11 @@ pub fn orient_upright(mesh: &mut Mesh) {
             let mut lo = f32::INFINITY;
             let mut hi = f32::NEG_INFINITY;
             for &p in &mesh.positions {
-                let pr = p.dot(e0);
-                lo = lo.min(pr);
-                hi = hi.max(pr);
+                if is_finite_v3(p) {
+                    let pr = p.dot(e0);
+                    lo = lo.min(pr);
+                    hi = hi.max(pr);
+                }
             }
             let mid = 0.5 * (lo + hi);
             let cen = center.dot(e0);
@@ -554,13 +842,15 @@ pub fn place_on_bed(mesh: &mut Mesh) {
     if mesh.positions.is_empty() {
         return;
     }
-    let bounds = mesh.bounds();
-    if bounds.is_empty() {
+    let (mn, mx, any) = finite_bounds(mesh);
+    if !any {
         return;
     }
-    let center = mesh_centroid(mesh);
-    let total_area = mesh.surface_area();
-    let clusters = hull_support_clusters(mesh);
+    let size = mx - mn;
+    let diag = size.length();
+    let scale = diag.max(1e-4);
+    let (mut clusters, planes) = hull_support_planes(mesh, scale);
+    let (center, total_area) = mesh_centroid_area_and_contacts(mesh, scale, &mut clusters, &planes);
 
     if !clusters.is_empty() && total_area > 0.0 {
         let max_contact = clusters.iter().map(|c| c.contact_area).fold(0.0f32, f32::max);
@@ -576,7 +866,6 @@ pub fn place_on_bed(mesh: &mut Mesh) {
                     let score = if use_contact { c.contact_area } else { c.hull_area };
                     score >= threshold
                 })
-                // Tie-break by stability (centroid closer to face centroid along plane) & minimal tilt from -Z.
                 .max_by(|a, b| {
                     let sa = if use_contact { a.contact_area } else { a.hull_area };
                     let sb = if use_contact { b.contact_area } else { b.hull_area };
@@ -597,7 +886,7 @@ pub fn place_on_bed(mesh: &mut Mesh) {
                 }
             }
         }
-    } else if !mesh.faces.is_empty() && bounds.size().z < 1e-5 * bounds.size().length().max(1.0) {
+    } else if !mesh.faces.is_empty() && size.z < 1e-5 * diag.max(1.0) {
         // Planar mesh: align normal closest to +Z.
         let n = mesh.face_normal(0);
         if n != Vec3::ZERO {
@@ -606,7 +895,12 @@ pub fn place_on_bed(mesh: &mut Mesh) {
         }
     }
 
-    let min_z = mesh.positions.iter().map(|p| p.z).fold(f32::INFINITY, f32::min);
+    let min_z = mesh
+        .positions
+        .iter()
+        .filter(|p| p.z.is_finite())
+        .map(|p| p.z)
+        .fold(f32::INFINITY, f32::min);
     if min_z.is_finite() {
         mesh.translate(Vec3::new(0.0, 0.0, -min_z));
     }
@@ -615,19 +909,45 @@ pub fn place_on_bed(mesh: &mut Mesh) {
 // ---------------------------------------------------------------------------
 // Manifold inspection & auto-repair
 
-fn is_valid_face_geometry(mesh: &Mesh, fi: usize, area_eps: f32) -> bool {
-    let f = &mesh.faces[fi];
-    let nv = mesh.positions.len();
-    if f.verts.len() < 3 || f.verts.iter().any(|&v| v as usize >= nv) {
+#[inline]
+fn has_at_least_3_unique_verts(verts: &[u32]) -> bool {
+    let k = verts.len();
+    if k < 3 {
         return false;
     }
-    let mut uniq = f.verts.clone();
-    uniq.sort_unstable();
-    uniq.dedup();
-    if uniq.len() < 3 {
+    if k == 3 {
+        return verts[0] != verts[1] && verts[1] != verts[2] && verts[0] != verts[2];
+    }
+    if k == 4 {
+        let s = sort_small_verts(verts);
+        let uniq = 1 + usize::from(s[1] != s[0]) + usize::from(s[2] != s[1]) + usize::from(s[3] != s[2]);
+        return uniq >= 3;
+    }
+    // General n-gon: find 3 distinct vertex indices in O(k) without allocating.
+    let v0 = verts[0];
+    let mut v1 = u32::MAX;
+    for &v in &verts[1..] {
+        if v != v0 {
+            if v1 == u32::MAX {
+                v1 = v;
+            } else if v != v1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_valid_face_geometry(positions: &[Vec3], verts: &[u32], area_eps: f32) -> bool {
+    let nv = positions.len();
+    if verts.len() < 3 || verts.iter().any(|&v| v as usize >= nv) {
         return false;
     }
-    let area = mesh.face_area(fi);
+    if !has_at_least_3_unique_verts(verts) {
+        return false;
+    }
+    let (_, area, _) = face_normal_area_center(positions, verts);
     area.is_finite() && area > area_eps
 }
 
@@ -643,26 +963,56 @@ pub fn inspect_manifold(mesh: &Mesh) -> ManifoldReport {
         };
     }
 
-    let b = mesh.bounds();
-    let scale = if b.is_empty() { 1.0 } else { b.size().length().max(1e-4) };
+    let (mn, mx, any) = finite_bounds(mesh);
+    let scale = if any { (mx - mn).length().max(1e-4) } else { 1.0 };
     let area_eps = 1e-12 * scale * scale;
 
     let mut degenerate_faces = 0usize;
-    let mut edge_dirs: HashMap<(u32, u32), Vec<(usize, bool)>> = HashMap::new();
-    let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    let mut triangle_count = 0usize;
+    let mut total_corners = 0usize;
+    let mut vf_deg = vec![0u32; nv];
 
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        if !is_valid_face_geometry(mesh, fi, area_eps) {
+    for f in &mesh.faces {
+        let k = f.verts.len();
+        total_corners += k;
+        if k >= 3 {
+            triangle_count += k - 2;
+        }
+        if !is_valid_face_geometry(&mesh.positions, &f.verts, area_eps) {
             degenerate_faces += 1;
         }
         for &v in &f.verts {
             if (v as usize) < nv {
-                vert_faces[v as usize].push(fi);
+                vf_deg[v as usize] += 1;
             }
         }
+    }
+
+    // Build flat vertex->face CSR and single-table EdgeIncidence in one pass.
+    let mut vf_off = Vec::with_capacity(nv + 1);
+    let mut acc = 0u32;
+    for &d in &vf_deg {
+        vf_off.push(acc);
+        acc += d;
+    }
+    vf_off.push(acc);
+    let mut vf_cursor = vf_off[..nv].to_vec();
+    let mut vf_data = vec![0u32; acc as usize];
+
+    let mut edge_dirs = EdgeIncidence::with_capacity(total_corners / 2 + 16);
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        let fi32 = fi as u32;
+        for &v in &f.verts {
+            if (v as usize) < nv {
+                let pos = vf_cursor[v as usize] as usize;
+                vf_data[pos] = fi32;
+                vf_cursor[v as usize] += 1;
+            }
+        }
+        let base = fi32 << 1;
         for (a, b) in f.edges() {
             if a != b && (a as usize) < nv && (b as usize) < nv {
-                edge_dirs.entry(edge_key(a, b)).or_default().push((fi, a < b));
+                edge_dirs.push(pack_undir(a, b), base | u32::from(a < b));
             }
         }
     }
@@ -671,75 +1021,128 @@ pub fn inspect_manifold(mesh: &Mesh) -> ManifoldReport {
     let mut non_manifold_edges = 0usize;
     let mut inconsistent_winding_edges = 0usize;
 
-    // Adjacency between faces across 2-face edges for shell component checks.
-    let mut adj: Vec<Vec<(usize, bool)>> = vec![Vec::new(); nf];
-    for list in edge_dirs.values() {
-        match list.len() {
-            1 => boundary_edges += 1,
-            2 => {
-                let (f0, d0) = list[0];
-                let (f1, d1) = list[1];
-                let consistent = d0 != d1;
-                if !consistent {
-                    inconsistent_winding_edges += 1;
-                }
-                adj[f0].push((f1, consistent));
-                adj[f1].push((f0, consistent));
+    for &slot in &edge_dirs.slots {
+        if slot.key == EMPTY_KEY {
+            continue;
+        }
+        if slot.f1 == EDGE_SINGLE {
+            boundary_edges += 1;
+        } else if slot.f1 == EDGE_OVERFLOW {
+            non_manifold_edges += 1;
+        } else {
+            let d0 = slot.f0 & 1;
+            let d1 = slot.f1 & 1;
+            if d0 == d1 {
+                inconsistent_winding_edges += 1;
             }
-            _ => non_manifold_edges += 1,
         }
     }
 
-    // Pinch-vertex check: vertices used by faces whose incident face graph
-    // around that vertex has more than 1 connected component.
-    let mut edge_faces_by_v: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
-    for (&ek, list) in &edge_dirs {
-        edge_faces_by_v.insert(ek, list.iter().map(|x| x.0).collect());
-    }
+    // Pinch-vertex check using generation-stamped arrays (zero per-vertex allocations).
+    let mut stamp = vec![0u32; nf];
+    let mut gen = 0u32;
+    let mut stack: Vec<u32> = Vec::with_capacity(16);
     let mut non_manifold_vertices = 0usize;
-    for (vi, fset) in vert_faces.iter().enumerate() {
-        if fset.len() <= 1 {
+
+    for vi in 0..nv {
+        let start = vf_off[vi] as usize;
+        let end = vf_off[vi + 1] as usize;
+        if end - start <= 1 {
+            continue;
+        }
+        if gen >= u32::MAX - 4 {
+            stamp.fill(0);
+            gen = 0;
+        }
+        gen += 2;
+        let in_local = gen;
+        let visited = gen + 1;
+        let mut unique_cnt = 0usize;
+        for &f in &vf_data[start..end] {
+            let s = &mut stamp[f as usize];
+            if *s != in_local {
+                *s = in_local;
+                unique_cnt += 1;
+            }
+        }
+        if unique_cnt <= 1 {
             continue;
         }
         let v = vi as u32;
-        let local_set: HashSet<usize> = fset.iter().copied().collect();
-        let mut visited: HashSet<usize> = HashSet::new();
-        let mut stack = vec![fset[0]];
-        visited.insert(fset[0]);
+        let f0 = vf_data[start];
+        stack.clear();
+        stack.push(f0);
+        stamp[f0 as usize] = visited;
+        let mut visited_cnt = 1usize;
         while let Some(f) = stack.pop() {
-            for (a, b) in mesh.faces[f].edges() {
+            for (a, b) in mesh.faces[f as usize].edges() {
                 if a == v || b == v {
-                    if let Some(nbrs) = edge_faces_by_v.get(&edge_key(a, b)) {
-                        for &g in nbrs {
-                            if local_set.contains(&g) && visited.insert(g) {
-                                stack.push(g);
+                    if let Some(slot) = edge_dirs.find_slot(pack_undir(a, b)) {
+                        edge_dirs.for_each_val(slot, |packed| {
+                            let g = (packed >> 1) as usize;
+                            if stamp[g] == in_local {
+                                stamp[g] = visited;
+                                visited_cnt += 1;
+                                stack.push(g as u32);
                             }
-                        }
+                        });
                     }
                 }
             }
         }
-        if visited.len() != local_set.len() {
+        if visited_cnt != unique_cnt {
             non_manifold_vertices += 1;
         }
     }
 
-    // Outward winding check per connected component.
+    // Outward winding check per connected component (only needed when 2-manifold & consistent).
     let mut outward_winding = inconsistent_winding_edges == 0 && non_manifold_edges == 0;
     if outward_winding {
+        // Build flat face-adjacency CSR only when needed.
+        let mut adj_deg = vec![0u32; nf];
+        for &slot in &edge_dirs.slots {
+            if slot.key != EMPTY_KEY && slot.f1 != EDGE_SINGLE && slot.f1 != EDGE_OVERFLOW {
+                adj_deg[(slot.f0 >> 1) as usize] += 1;
+                adj_deg[(slot.f1 >> 1) as usize] += 1;
+            }
+        }
+        let mut adj_off = Vec::with_capacity(nf + 1);
+        let mut adj_acc = 0u32;
+        for &d in &adj_deg {
+            adj_off.push(adj_acc);
+            adj_acc += d;
+        }
+        adj_off.push(adj_acc);
+        let mut adj_cursor = adj_off[..nf].to_vec();
+        let mut adj_data = vec![0u32; adj_acc as usize];
+        for &slot in &edge_dirs.slots {
+            if slot.key != EMPTY_KEY && slot.f1 != EDGE_SINGLE && slot.f1 != EDGE_OVERFLOW {
+                let f0 = slot.f0 >> 1;
+                let f1 = slot.f1 >> 1;
+                adj_data[adj_cursor[f0 as usize] as usize] = f1;
+                adj_cursor[f0 as usize] += 1;
+                adj_data[adj_cursor[f1 as usize] as usize] = f0;
+                adj_cursor[f1 as usize] += 1;
+            }
+        }
+
         let mut seen = vec![false; nf];
+        let mut comp: Vec<u32> = Vec::new();
         for seed in 0..nf {
             if seen[seed] {
                 continue;
             }
             seen[seed] = true;
-            let mut stack = vec![seed];
-            let mut comp = Vec::new();
+            stack.clear();
+            comp.clear();
+            stack.push(seed as u32);
             while let Some(f) = stack.pop() {
                 comp.push(f);
-                for &(g, _) in &adj[f] {
-                    if !seen[g] {
-                        seen[g] = true;
+                let s = adj_off[f as usize] as usize;
+                let e = adj_off[f as usize + 1] as usize;
+                for &g in &adj_data[s..e] {
+                    if !seen[g as usize] {
+                        seen[g as usize] = true;
                         stack.push(g);
                     }
                 }
@@ -747,7 +1150,7 @@ pub fn inspect_manifold(mesh: &Mesh) -> ManifoldReport {
             let mut cen = Vec3::ZERO;
             let mut cnt = 0usize;
             for &f in &comp {
-                for &v in &mesh.faces[f].verts {
+                for &v in &mesh.faces[f as usize].verts {
                     if (v as usize) < nv {
                         cen += mesh.positions[v as usize];
                         cnt += 1;
@@ -758,12 +1161,10 @@ pub fn inspect_manifold(mesh: &Mesh) -> ManifoldReport {
                 cen = cen / cnt as f32;
                 let mut signed_sum = 0.0f64;
                 for &f in &comp {
-                    let area = mesh.face_area(f) as f64;
-                    let n = mesh.face_normal(f);
-                    let fc = mesh.face_center(f) - cen;
-                    signed_sum += area * (n.dot(fc) as f64);
+                    let (an, fc) = face_area_normal_center(&mesh.positions, &mesh.faces[f as usize].verts);
+                    signed_sum += an.dot(fc - cen) as f64;
                 }
-                if signed_sum <= 0.0 {
+                if !(signed_sum > 0.0) {
                     outward_winding = false;
                     break;
                 }
@@ -780,8 +1181,8 @@ pub fn inspect_manifold(mesh: &Mesh) -> ManifoldReport {
     ManifoldReport {
         vertex_count: nv,
         face_count: nf,
-        triangle_count: mesh.triangulate().len(),
-        edge_count: edge_dirs.len(),
+        triangle_count,
+        edge_count: edge_dirs.len,
         boundary_edges,
         non_manifold_edges,
         inconsistent_winding_edges,
@@ -803,95 +1204,157 @@ fn cleanup_faces(mesh: &mut Mesh, area_eps: f32) {
             continue;
         }
         let has_uv = f.uvs.len() == f.verts.len();
-        let mut verts = Vec::with_capacity(f.verts.len());
-        let mut uvs = Vec::new();
-        for (i, &v) in f.verts.iter().enumerate() {
-            if verts.last() != Some(&v) {
-                verts.push(v);
-                if has_uv {
-                    uvs.push(f.uvs[i]);
+        // Fast path: check if face has no consecutive duplicates (99.9% of faces).
+        let k = f.verts.len();
+        let has_consec_dup = k > 1 && (f.verts[0] == f.verts[k - 1] || f.verts.windows(2).any(|w| w[0] == w[1]));
+        if has_consec_dup {
+            let mut verts = Vec::with_capacity(k);
+            let mut uvs = if has_uv { Vec::with_capacity(k) } else { Vec::new() };
+            for (i, &v) in f.verts.iter().enumerate() {
+                if verts.last() != Some(&v) {
+                    verts.push(v);
+                    if has_uv {
+                        uvs.push(f.uvs[i]);
+                    }
                 }
             }
-        }
-        while verts.len() > 1 && verts.first() == verts.last() {
-            verts.pop();
-            uvs.pop();
-        }
-        if verts.len() < 3 {
+            while verts.len() > 1 && verts.first() == verts.last() {
+                verts.pop();
+                uvs.pop();
+            }
+            if verts.len() < 3 {
+                continue;
+            }
+            f.verts = verts;
+            f.uvs = uvs;
+        } else if k < 3 {
             continue;
         }
-        f.verts = verts;
-        f.uvs = uvs;
-        clean_faces.push(f);
+        if is_valid_face_geometry(&mesh.positions, &f.verts, area_eps) {
+            clean_faces.push(f);
+        }
     }
     mesh.faces = clean_faces;
 
-    let mut keep = vec![true; mesh.faces.len()];
-    for fi in 0..mesh.faces.len() {
-        if !is_valid_face_geometry(mesh, fi, area_eps) {
-            keep[fi] = false;
-        }
+    let nf = mesh.faces.len();
+    if nf < 2 {
+        return;
     }
-    // Remove duplicate faces sharing the exact same vertex set.
-    let mut by_set: HashMap<Vec<u32>, Vec<usize>> = HashMap::new();
+    let mut keep = vec![true; nf];
+    let mut any_dropped = false;
+    let mut small: Vec<([u32; 4], u32)> = Vec::with_capacity(nf);
+    let mut large: Vec<(Vec<u32>, u32)> = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
-        if !keep[fi] {
-            continue;
+        if f.verts.len() <= 4 {
+            small.push((sort_small_verts(&f.verts), fi as u32));
+        } else {
+            let mut k = f.verts.clone();
+            k.sort_unstable();
+            large.push((k, fi as u32));
         }
-        let mut k = f.verts.clone();
-        k.sort_unstable();
-        by_set.entry(k).or_default().push(fi);
     }
-    for list in by_set.values() {
-        if list.len() > 1 {
-            // Keep first if odd number (duplicate exterior copy), drop pairs of back-to-back.
-            if list.len() % 2 == 0 {
-                for &fi in list {
-                    keep[fi] = false;
-                }
-            } else {
-                for &fi in &list[1..] {
-                    keep[fi] = false;
-                }
+
+    small.sort_unstable();
+    let mut s = 0;
+    while s < small.len() {
+        let key = small[s].0;
+        let mut e = s + 1;
+        while e < small.len() && small[e].0 == key {
+            e += 1;
+        }
+        let len = e - s;
+        if len > 1 {
+            any_dropped = true;
+            let start_drop = if len % 2 == 0 { s } else { s + 1 };
+            for item in &small[start_drop..e] {
+                keep[item.1 as usize] = false;
             }
         }
+        s = e;
     }
-    let mut idx = 0;
-    mesh.faces.retain(|_| {
-        let k = keep[idx];
-        idx += 1;
-        k
-    });
+
+    if large.len() >= 2 {
+        large.sort_unstable();
+        let mut s = 0;
+        while s < large.len() {
+            let mut e = s + 1;
+            while e < large.len() && large[e].0 == large[s].0 {
+                e += 1;
+            }
+            let len = e - s;
+            if len > 1 {
+                any_dropped = true;
+                let start_drop = if len % 2 == 0 { s } else { s + 1 };
+                for item in &large[start_drop..e] {
+                    keep[item.1 as usize] = false;
+                }
+            }
+            s = e;
+        }
+    }
+
+    if any_dropped {
+        let mut idx = 0;
+        mesh.faces.retain(|_| {
+            let k = keep[idx];
+            idx += 1;
+            k
+        });
+    }
 }
 
 /// Close simple boundary loops using ear-clipped triangles that do not introduce
-/// non-manifold edges.
+/// non-manifold edges (ear-clips directly against `&mesh.positions` with zero
+/// vertex-array cloning).
 fn close_simple_boundary_loops(mesh: &mut Mesh) {
     let loops = ops::boundary_loops(mesh);
     if loops.is_empty() {
         return;
     }
-    let mut edge_count: HashMap<(u32, u32), usize> = HashMap::new();
+    let total_edges: usize = mesh.faces.iter().map(|f| f.verts.len()).sum();
+    let mut edge_count: FlatU64Map<u32> = FlatU64Map::with_capacity(total_edges / 2 + 16);
     for f in &mesh.faces {
         for (a, b) in f.edges() {
-            *edge_count.entry(edge_key(a, b)).or_default() += 1;
+            *edge_count.get_or_insert_with(pack_undir(a, b), || 0) += 1;
         }
     }
     let has_uvs = mesh.has_uvs();
-    for lp in loops {
-        if lp.len() < 3 {
+    let mut pts_buf: Vec<Vec2> = Vec::new();
+    let mut idx_buf: Vec<u16> = Vec::new();
+    let mut tri_buf: Vec<[u32; 3]> = Vec::new();
+
+    for mut lp in loops {
+        let n = lp.len();
+        if n < 3 {
             continue;
         }
         // Reversed boundary loop closes the hole with outward-matching winding.
-        let rev: Vec<u32> = lp.into_iter().rev().collect();
-        let tmp = Mesh {
-            positions: mesh.positions.clone(),
-            faces: vec![Face::new(rev)],
-            ..Default::default()
-        };
-        let tris = tmp.triangulate();
-        for t in tris {
-            let [a, b, c] = t.verts;
+        lp.reverse();
+        tri_buf.clear();
+        if n == 3 {
+            tri_buf.push([lp[0], lp[1], lp[2]]);
+        } else if n == 4 {
+            let (p0, p1, p2, p3) = (
+                mesh.positions[lp[0] as usize],
+                mesh.positions[lp[1] as usize],
+                mesh.positions[lp[2] as usize],
+                mesh.positions[lp[3] as usize],
+            );
+            if (p0 - p2).length_squared() <= (p1 - p3).length_squared() {
+                tri_buf.push([lp[0], lp[1], lp[2]]);
+                tri_buf.push([lp[0], lp[2], lp[3]]);
+            } else {
+                tri_buf.push([lp[1], lp[2], lp[3]]);
+                tri_buf.push([lp[1], lp[3], lp[0]]);
+            }
+        } else {
+            let (normal, _, _) = face_normal_area_center(&mesh.positions, &lp);
+            ear_clip_scratch(&mesh.positions, &lp, normal, &mut pts_buf, &mut idx_buf, |c| {
+                tri_buf.push([lp[c[0] as usize], lp[c[1] as usize], lp[c[2] as usize]]);
+            });
+        }
+
+        for &[a, b, c] in &tri_buf {
             if a == b || b == c || a == c {
                 continue;
             }
@@ -899,15 +1362,15 @@ fn close_simple_boundary_loops(mesh: &mut Mesh) {
                 .cross(mesh.positions[c as usize] - mesh.positions[a as usize])
                 .length()
                 * 0.5;
-            if area <= 1e-12 {
+            if !(area > 1e-12) {
                 continue;
             }
-            let es = [edge_key(a, b), edge_key(b, c), edge_key(c, a)];
-            if es.iter().any(|e| edge_count.get(e).copied().unwrap_or(0) >= 2) {
+            let es = [pack_undir(a, b), pack_undir(b, c), pack_undir(c, a)];
+            if es.iter().any(|&e| edge_count.get(e).unwrap_or(0) >= 2) {
                 continue;
             }
             for e in es {
-                *edge_count.entry(e).or_default() += 1;
+                *edge_count.get_or_insert_with(e, || 0) += 1;
             }
             mesh.faces.push(Face {
                 verts: vec![a, b, c],
@@ -963,17 +1426,20 @@ type P = [f64; 3];
 
 const QEM_BOUNDARY_WEIGHT: f64 = 100.0;
 
+#[inline]
 fn plane_q(n: P, d: f64, w: f64) -> Q {
     let [a, b, c] = n;
     [a * a, a * b, a * c, a * d, b * b, b * c, b * d, c * c, c * d, d * d].map(|x| x * w)
 }
 
+#[inline]
 fn add_q(a: &mut Q, b: &Q) {
     for i in 0..10 {
         a[i] += b[i];
     }
 }
 
+#[inline]
 fn eval_q(q: &Q, p: P) -> f64 {
     let [x, y, z] = p;
     q[0] * x * x
@@ -988,42 +1454,48 @@ fn eval_q(q: &Q, p: P) -> f64 {
         + q[9]
 }
 
+/// Solve symmetric 3x3 linear system via symmetric cofactors (3x fewer flops than 4x Cramer).
+#[inline]
 fn optimal_q(q: &Q) -> Option<P> {
-    let m = [[q[0], q[1], q[2]], [q[1], q[4], q[5]], [q[2], q[5], q[7]]];
-    let r = [-q[3], -q[6], -q[8]];
-    let det = |m: &[[f64; 3]; 3]| {
-        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-    };
-    let d = det(&m);
-    let tr = q[0] + q[4] + q[7];
+    let (a, b, c, e, f, i) = (q[0], q[1], q[2], q[4], q[5], q[7]);
+    let c00 = e * i - f * f;
+    let c01 = c * f - b * i;
+    let c02 = b * f - c * e;
+    let d = a * c00 + b * c01 + c * c02;
+    let tr = a + e + i;
     if !(d.abs() > 1e-7 * tr * tr * tr) {
         return None;
     }
-    let mut out = [0.0; 3];
-    for (i, o) in out.iter_mut().enumerate() {
-        let mut mi = m;
-        for row in 0..3 {
-            mi[row][i] = r[row];
-        }
-        *o = det(&mi) / d;
-    }
-    out.iter().all(|v| v.is_finite()).then_some(out)
+    let c11 = a * i - c * c;
+    let c12 = b * c - a * f;
+    let c22 = a * e - b * b;
+    let (r0, r1, r2) = (-q[3], -q[6], -q[8]);
+    let inv_d = 1.0 / d;
+    let out = [
+        (c00 * r0 + c01 * r1 + c02 * r2) * inv_d,
+        (c01 * r0 + c11 * r1 + c12 * r2) * inv_d,
+        (c02 * r0 + c12 * r1 + c22 * r2) * inv_d,
+    ];
+    (out[0].is_finite() && out[1].is_finite() && out[2].is_finite()).then_some(out)
 }
 
+#[inline]
 fn p_sub(a: P, b: P) -> P {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
+#[inline]
 fn p_cross(a: P, b: P) -> P {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
+#[inline]
 fn p_dot(a: P, b: P) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
+#[inline]
 fn p_len(a: P) -> f64 {
     p_dot(a, a).sqrt()
 }
+#[inline]
 fn p_scale(a: P, s: f64) -> P {
     [a[0] * s, a[1] * s, a[2] * s]
 }
@@ -1037,11 +1509,13 @@ struct HeapEntry {
 }
 impl Eq for HeapEntry {}
 impl Ord for HeapEntry {
+    #[inline]
     fn cmp(&self, o: &Self) -> Ordering {
         o.cost.total_cmp(&self.cost).then_with(|| (o.a, o.b).cmp(&(self.a, self.b)))
     }
 }
 impl PartialOrd for HeapEntry {
+    #[inline]
     fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
         Some(self.cmp(o))
     }
@@ -1059,92 +1533,131 @@ struct QemState {
     q: Vec<Q>,
     boundary: Vec<bool>,
     seam_vert: Vec<bool>,
-    seam_edges: HashSet<(u32, u32)>,
-    boundary_edges: HashSet<(u32, u32)>,
+    seam_edges: FlatU64Set,
+    boundary_edges: FlatU64Set,
     locked: Vec<bool>,
     version: Vec<u32>,
     vdead: Vec<bool>,
     merged: Vec<u32>,
+    // Generation-stamped neighbour table (O(deg) link check & push with zero sorting).
+    nbr_stamp: Vec<u32>,
+    nbr_gen: u32,
+    nb_buf: Vec<u32>,
+    uv_updates: Vec<(u32, usize, Vec2)>,
 }
 
 impl QemState {
-    fn neighbours(&self, v: u32) -> Vec<u32> {
-        let mut out: Vec<u32> = self.vt[v as usize]
-            .iter()
-            .flat_map(|&t| self.tv[t as usize])
-            .filter(|&u| u != v)
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
+    #[inline]
+    fn next_nbr_gen(&mut self, delta: u32) -> u32 {
+        if self.nbr_gen >= u32::MAX - delta - 2 {
+            self.nbr_stamp.fill(0);
+            self.nbr_gen = 0;
+        }
+        let g = self.nbr_gen + 1;
+        self.nbr_gen = g + delta - 1;
+        g
     }
 
+    #[inline]
     fn is_feature_vert(&self, v: u32) -> bool {
         self.boundary[v as usize] || self.seam_vert[v as usize]
     }
 
+    #[inline]
     fn is_feature_edge(&self, a: u32, b: u32) -> bool {
-        let k = edge_key(a, b);
-        self.boundary_edges.contains(&k) || self.seam_edges.contains(&k)
+        let k = pack_undir(a, b);
+        self.boundary_edges.contains(k) || self.seam_edges.contains(k)
     }
 
+    #[inline]
     fn plan(&self, a: u32, b: u32) -> (P, f64) {
         let (ai, bi) = (a as usize, b as usize);
         let mut q = self.q[ai];
         add_q(&mut q, &self.q[bi]);
         let (pa, pb) = (self.pos[ai], self.pos[bi]);
-        let mid = p_scale([pa[0] + pb[0], pa[1] + pb[1], pa[2] + pb[2]], 0.5);
         let fa = self.is_feature_vert(a);
         let fb = self.is_feature_vert(b);
-        let p = match (fa, fb) {
-            (true, false) => pa,
-            (false, true) => pb,
+        let (p, cost) = match (fa, fb) {
+            (true, false) => (pa, eval_q(&q, pa)),
+            (false, true) => (pb, eval_q(&q, pb)),
             (true, true) => {
-                if eval_q(&q, pa) <= eval_q(&q, pb) { pa } else { pb }
+                let ca = eval_q(&q, pa);
+                let cb = eval_q(&q, pb);
+                if ca <= cb { (pa, ca) } else { (pb, cb) }
             }
             (false, false) => {
-                let mut cands = vec![pa, pb, mid];
+                let mid = p_scale([pa[0] + pb[0], pa[1] + pb[1], pa[2] + pb[2]], 0.5);
+                let mut best_p = pa;
+                let mut best_c = eval_q(&q, pa);
                 if let Some(o) = optimal_q(&q) {
-                    let l = p_len(p_sub(pa, pb));
-                    if p_len(p_sub(o, mid)) <= 2.0 * l + 1e-12 {
-                        cands.insert(0, o);
+                    let l2 = p_dot(p_sub(pa, pb), p_sub(pa, pb));
+                    let d2 = p_dot(p_sub(o, mid), p_sub(o, mid));
+                    let within = d2 <= 4.0 * l2 || {
+                        let bound = 2.0 * l2.sqrt() + 1e-12;
+                        d2 <= bound * bound
+                    };
+                    if within {
+                        let co = eval_q(&q, o);
+                        if co.total_cmp(&best_c) != Ordering::Greater {
+                            best_p = o;
+                            best_c = co;
+                        }
                     }
                 }
-                cands
-                    .into_iter()
-                    .min_by(|x, y| eval_q(&q, *x).total_cmp(&eval_q(&q, *y)))
-                    .unwrap()
+                let cb = eval_q(&q, pb);
+                if cb.total_cmp(&best_c) == Ordering::Less {
+                    best_p = pb;
+                    best_c = cb;
+                }
+                let cm = eval_q(&q, mid);
+                if cm.total_cmp(&best_c) == Ordering::Less {
+                    best_p = mid;
+                    best_c = cm;
+                }
+                (best_p, best_c)
             }
         };
-        (p, eval_q(&q, p).max(0.0))
+        (p, cost.max(0.0))
     }
 
-    fn push(&self, heap: &mut BinaryHeap<HeapEntry>, a: u32, b: u32) {
+    #[inline]
+    fn make_entry(&self, a: u32, b: u32) -> Option<HeapEntry> {
         if self.locked[a as usize] || self.locked[b as usize] {
-            return;
+            return None;
         }
         if self.is_feature_vert(a) && self.is_feature_vert(b) && !self.is_feature_edge(a, b) {
-            return;
+            return None;
         }
         let (_, cost) = self.plan(a, b);
-        heap.push(HeapEntry {
+        Some(HeapEntry {
             cost,
             a,
             b,
             stamp: (self.version[a as usize], self.version[b as usize]),
-        });
+        })
+    }
+
+    fn push_incident_edges(&mut self, heap: &mut BinaryHeap<HeapEntry>, a: u32) {
+        let g = self.next_nbr_gen(1);
+        self.nbr_stamp[a as usize] = g;
+        let vt_len = self.vt[a as usize].len();
+        for idx in 0..vt_len {
+            let t = self.vt[a as usize][idx];
+            let tri = self.tv[t as usize];
+            for u in tri {
+                if self.nbr_stamp[u as usize] != g {
+                    self.nbr_stamp[u as usize] = g;
+                    let (lo, hi) = if a < u { (a, u) } else { (u, a) };
+                    if let Some(entry) = self.make_entry(lo, hi) {
+                        heap.push(entry);
+                    }
+                }
+            }
+        }
     }
 
     fn collapse(&mut self, a: u32, b: u32, p: P) -> Option<usize> {
         if self.locked[a as usize] || self.locked[b as usize] {
-            return None;
-        }
-        let shared: Vec<u32> = self.vt[a as usize]
-            .iter()
-            .copied()
-            .filter(|&t| self.tv[t as usize].contains(&b))
-            .collect();
-        if shared.is_empty() || shared.len() > 2 {
             return None;
         }
         let fa = self.is_feature_vert(a);
@@ -1152,28 +1665,95 @@ impl QemState {
         if fa && fb && !self.is_feature_edge(a, b) {
             return None;
         }
-        if shared.len() == 2 && self.boundary[a as usize] && self.boundary[b as usize] {
+
+        // Stack-collected shared triangles (at most 2 for manifold collapse).
+        let mut shared = [0u32; 2];
+        let mut shared_len = 0usize;
+        for &t in &self.vt[a as usize] {
+            let tri = self.tv[t as usize];
+            if tri[0] == b || tri[1] == b || tri[2] == b {
+                if shared_len == 2 {
+                    return None;
+                }
+                shared[shared_len] = t;
+                shared_len += 1;
+            }
+        }
+        if shared_len == 0 {
             return None;
         }
-        // Link condition: common neighbours must be exactly the opposite apexes of `shared`.
-        let (na, nb) = (self.neighbours(a), self.neighbours(b));
-        let common = na.iter().filter(|v| nb.binary_search(v).is_ok()).count();
-        if common != shared.len() {
+        if shared_len == 2 && self.boundary[a as usize] && self.boundary[b as usize] {
             return None;
         }
-        // Reject triangle normal flips or slivers.
+        let is_shared = |t: u32| -> bool {
+            (shared_len >= 1 && shared[0] == t) || (shared_len == 2 && shared[1] == t)
+        };
+
+        // O(deg_a + deg_b) link condition via generation stamping (zero sorting, early exit).
+        let g_a = self.next_nbr_gen(2);
+        let g_both = g_a + 1;
+        for &t in &self.vt[a as usize] {
+            let tri = self.tv[t as usize];
+            self.nbr_stamp[tri[0] as usize] = g_a;
+            self.nbr_stamp[tri[1] as usize] = g_a;
+            self.nbr_stamp[tri[2] as usize] = g_a;
+        }
+        self.nbr_stamp[a as usize] = 0;
+        self.nbr_stamp[b as usize] = 0;
+        let has_feature_edges = !self.boundary_edges.is_empty() || !self.seam_edges.is_empty();
+        if has_feature_edges {
+            self.nb_buf.clear();
+        }
+        let mut common = 0usize;
+        for &t in &self.vt[b as usize] {
+            let tri = self.tv[t as usize];
+            for u in tri {
+                if u == b {
+                    continue;
+                }
+                let st = self.nbr_stamp[u as usize];
+                if st == g_a {
+                    self.nbr_stamp[u as usize] = g_both;
+                    common += 1;
+                    if common > shared_len {
+                        return None;
+                    }
+                    if has_feature_edges && u != a {
+                        self.nb_buf.push(u);
+                    }
+                } else if has_feature_edges && st != g_both && u != a {
+                    self.nbr_stamp[u as usize] = g_both;
+                    self.nb_buf.push(u);
+                }
+            }
+        }
+        if common != shared_len {
+            return None;
+        }
+
+        // Reject triangle normal flips, slivers, or NaN geometry (sqrt-free fast path).
         for &v in &[a, b] {
             for &t in &self.vt[v as usize] {
-                if shared.contains(&t) {
+                if is_shared(t) {
                     continue;
                 }
                 let tri = self.tv[t as usize];
-                let pts = tri.map(|x| self.pos[x as usize]);
-                let n0 = p_cross(p_sub(pts[1], pts[0]), p_sub(pts[2], pts[0]));
-                let moved = tri.map(|x| if x == v { p } else { self.pos[x as usize] });
-                let n1 = p_cross(p_sub(moved[1], moved[0]), p_sub(moved[2], moved[0]));
-                let (l0, l1) = (p_len(n0), p_len(n1));
-                if l1 <= 1e-12 * (l0 + 1e-30) || p_dot(n0, n1) <= 0.2 * l0 * l1 {
+                let p0 = self.pos[tri[0] as usize];
+                let p1 = self.pos[tri[1] as usize];
+                let p2 = self.pos[tri[2] as usize];
+                let n0 = p_cross(p_sub(p1, p0), p_sub(p2, p0));
+                let m0 = if tri[0] == v { p } else { p0 };
+                let m1 = if tri[1] == v { p } else { p1 };
+                let m2 = if tri[2] == v { p } else { p2 };
+                let n1 = p_cross(p_sub(m1, m0), p_sub(m2, m0));
+                let dot = p_dot(n0, n1);
+                if !(dot > 0.0) {
+                    return None;
+                }
+                let l0_sq = p_dot(n0, n0);
+                let l1_sq = p_dot(n1, n1);
+                // Reject if l1 <= 1e-12 * (l0 + 1e-30) or dot <= 0.2 * l0 * l1.
+                if !(dot * dot > 0.04 * l0_sq * l1_sq) || !(l1_sq > 1e-24 * l0_sq && l1_sq > 1e-84) {
                     return None;
                 }
             }
@@ -1187,60 +1767,70 @@ impl QemState {
         } else {
             0.0
         };
-        let mut shared_uvs: Vec<(Vec2, Vec2, Vec2)> = Vec::with_capacity(shared.len());
-        for &st in &shared {
+        let mut shared_uvs = [(Vec2::ZERO, Vec2::ZERO, Vec2::ZERO); 2];
+        let mut shared_uv_len = 0usize;
+        for &st in &shared[..shared_len] {
             if self.has_uv[st as usize] {
                 let tv = self.tv[st as usize];
-                let ia = tv.iter().position(|&v| v == a).unwrap();
-                let ib = tv.iter().position(|&v| v == b).unwrap();
+                let ia = if tv[0] == a { 0 } else if tv[1] == a { 1 } else { 2 };
+                let ib = if tv[0] == b { 0 } else if tv[1] == b { 1 } else { 2 };
                 let uva = self.tuv[st as usize][ia];
                 let uvb = self.tuv[st as usize][ib];
-                shared_uvs.push((uva, uvb, uva.lerp(uvb, t_param)));
+                shared_uvs[shared_uv_len] = (uva, uvb, uva.lerp(uvb, t_param));
+                shared_uv_len += 1;
             }
         }
 
         // Verify and precompute UV updates for incident triangles before mutating.
-        let mut uv_updates: Vec<(u32, usize, Vec2)> = Vec::new();
-        if !shared_uvs.is_empty() {
+        self.uv_updates.clear();
+        if shared_uv_len > 0 {
+            let suvs = &shared_uvs[..shared_uv_len];
             let approx = |u: Vec2, v: Vec2| (u.x - v.x).abs() < 1e-4 && (u.y - v.y).abs() < 1e-4;
             for &t in &self.vt[a as usize] {
-                if shared.contains(&t) || !self.has_uv[t as usize] {
+                if is_shared(t) || !self.has_uv[t as usize] {
                     continue;
                 }
-                let ci = self.tv[t as usize].iter().position(|&v| v == a).unwrap();
+                let tv = self.tv[t as usize];
+                let ci = if tv[0] == a { 0 } else if tv[1] == a { 1 } else { 2 };
                 let cur_uv = self.tuv[t as usize][ci];
-                if let Some(&(_, _, new_uv)) = shared_uvs.iter().find(|&&(ua, _, _)| approx(ua, cur_uv)) {
-                    uv_updates.push((t, ci, new_uv));
+                if let Some(&(_, _, new_uv)) = suvs.iter().find(|&&(ua, _, _)| approx(ua, cur_uv)) {
+                    self.uv_updates.push((t, ci, new_uv));
                 } else if t_param > 1e-5 {
                     return None;
                 }
             }
             for &t in &self.vt[b as usize] {
-                if shared.contains(&t) || !self.has_uv[t as usize] {
+                if is_shared(t) || !self.has_uv[t as usize] {
                     continue;
                 }
-                let ci = self.tv[t as usize].iter().position(|&v| v == b).unwrap();
+                let tv = self.tv[t as usize];
+                let ci = if tv[0] == b { 0 } else if tv[1] == b { 1 } else { 2 };
                 let cur_uv = self.tuv[t as usize][ci];
-                if let Some(&(_, _, new_uv)) = shared_uvs.iter().find(|&&(_, ub, _)| approx(ub, cur_uv)) {
-                    uv_updates.push((t, ci, new_uv));
+                if let Some(&(_, _, new_uv)) = suvs.iter().find(|&&(_, ub, _)| approx(ub, cur_uv)) {
+                    self.uv_updates.push((t, ci, new_uv));
                 } else if t_param < 1.0 - 1e-5 {
                     return None;
                 }
             }
         }
 
-        for (t, ci, new_uv) in uv_updates {
+        for &(t, ci, new_uv) in &self.uv_updates {
             self.tuv[t as usize][ci] = new_uv;
         }
-        for &t in &shared {
+        for &t in &shared[..shared_len] {
             self.alive[t as usize] = false;
             for v in self.tv[t as usize] {
-                self.vt[v as usize].retain(|&x| x != t);
+                let list = &mut self.vt[v as usize];
+                if let Some(pos) = list.iter().position(|&x| x == t) {
+                    list.swap_remove(pos);
+                }
             }
         }
         let moved = std::mem::take(&mut self.vt[b as usize]);
+        self.vt[a as usize].reserve(moved.len());
         for t in moved {
-            for v in &mut self.tv[t as usize] {
+            let tri = &mut self.tv[t as usize];
+            for v in tri.iter_mut() {
                 if *v == b {
                     *v = a;
                 }
@@ -1249,20 +1839,22 @@ impl QemState {
         }
 
         // Update feature-edge sets for edges moving from `b` to `a`.
-        let ek = edge_key(a, b);
-        self.boundary_edges.remove(&ek);
-        self.seam_edges.remove(&ek);
-        for &u in &nb {
-            if u == a {
-                continue;
-            }
-            let old_k = edge_key(b, u);
-            let new_k = edge_key(a, u);
-            if self.boundary_edges.remove(&old_k) {
-                self.boundary_edges.insert(new_k);
-            }
-            if self.seam_edges.remove(&old_k) {
-                self.seam_edges.insert(new_k);
+        if !self.boundary_edges.is_empty() || !self.seam_edges.is_empty() {
+            let ek = pack_undir(a, b);
+            self.boundary_edges.remove(ek);
+            self.seam_edges.remove(ek);
+            for &u in &self.nb_buf {
+                if u == a {
+                    continue;
+                }
+                let old_k = pack_undir(b, u);
+                let new_k = pack_undir(a, u);
+                if self.boundary_edges.remove(old_k) {
+                    self.boundary_edges.insert(new_k);
+                }
+                if self.seam_edges.remove(old_k) {
+                    self.seam_edges.insert(new_k);
+                }
             }
         }
 
@@ -1274,7 +1866,7 @@ impl QemState {
         self.vdead[b as usize] = true;
         self.merged[b as usize] = a;
         self.version[a as usize] += 1;
-        Some(shared.len())
+        Some(shared_len)
     }
 }
 
@@ -1291,29 +1883,37 @@ pub fn decimate_qem(mesh: &Mesh, target_ratio: f32) -> Mesh {
         return mesh.clone();
     }
 
-    let tris = mesh.triangulate();
     let nv = mesh.positions.len();
-    let target = (tris.len() as f64 * ratio as f64).round().max(1.0) as usize;
+    let est_tris: usize = mesh.faces.iter().map(|f| f.verts.len().saturating_sub(2)).sum();
+    if est_tris == 0 {
+        return mesh.clone();
+    }
 
-    let mut tv = Vec::with_capacity(tris.len());
-    let mut tuv = Vec::with_capacity(tris.len());
-    let mut has_uv = Vec::with_capacity(tris.len());
-    let mut tmat = Vec::with_capacity(tris.len());
-    let mut tsmooth = Vec::with_capacity(tris.len());
+    let mut tv = Vec::with_capacity(est_tris);
+    let mut tuv = Vec::with_capacity(est_tris);
+    let mut has_uv = Vec::with_capacity(est_tris);
+    let mut tmat = Vec::with_capacity(est_tris);
+    let mut tsmooth = Vec::with_capacity(est_tris);
 
-    for t in &tris {
-        let f = &mesh.faces[t.face as usize];
+    for_each_mesh_tri(mesh, |fi, verts, corners| {
+        let f = &mesh.faces[fi as usize];
         let uv_ok = f.uvs.len() == f.verts.len();
-        tv.push(t.verts);
+        tv.push(verts);
         tuv.push(if uv_ok {
-            t.corners.map(|c| f.uvs[c as usize])
+            [f.uvs[corners[0] as usize], f.uvs[corners[1] as usize], f.uvs[corners[2] as usize]]
         } else {
             [Vec2::ZERO; 3]
         });
         has_uv.push(uv_ok);
         tmat.push(f.material);
         tsmooth.push(f.smooth);
+    });
+
+    let n_tris = tv.len();
+    if n_tris == 0 {
+        return mesh.clone();
     }
+    let target = (n_tris as f64 * ratio as f64).round().max(1.0) as usize;
 
     let mut st = QemState {
         pos: mesh.positions.iter().map(|p| [p.x as f64, p.y as f64, p.z as f64]).collect(),
@@ -1322,53 +1922,55 @@ pub fn decimate_qem(mesh: &Mesh, target_ratio: f32) -> Mesh {
         has_uv,
         tmat,
         tsmooth,
-        alive: vec![true; tris.len()],
+        alive: vec![true; n_tris],
         vt: vec![Vec::new(); nv],
         q: vec![[0.0; 10]; nv],
         boundary: vec![false; nv],
         seam_vert: vec![false; nv],
-        seam_edges: HashSet::new(),
-        boundary_edges: HashSet::new(),
+        seam_edges: FlatU64Set::new(),
+        boundary_edges: FlatU64Set::new(),
         locked: vec![false; nv],
         version: vec![0; nv],
         vdead: vec![false; nv],
         merged: (0..nv as u32).collect(),
+        nbr_stamp: vec![0u32; nv],
+        nbr_gen: 0,
+        nb_buf: Vec::with_capacity(16),
+        uv_updates: Vec::with_capacity(16),
     };
 
-    for (ti, t) in st.tv.iter().enumerate() {
+    let mut edge_tris = EdgeIncidence::with_capacity(n_tris * 3 / 2 + 16);
+    let mut live = 0usize;
+    for ti in 0..n_tris {
+        let t = st.tv[ti];
         if t[0] == t[1] || t[1] == t[2] || t[0] == t[2] {
             st.alive[ti] = false;
             continue;
         }
-        for &v in t {
-            st.vt[v as usize].push(ti as u32);
-        }
-    }
+        live += 1;
+        let ti32 = ti as u32;
+        st.vt[t[0] as usize].push(ti32);
+        st.vt[t[1] as usize].push(ti32);
+        st.vt[t[2] as usize].push(ti32);
 
-    let mut edge_tris: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
-    for (ti, t) in st.tv.iter().enumerate() {
-        if !st.alive[ti] {
-            continue;
-        }
-        let pts = t.map(|v| st.pos[v as usize]);
-        let n = p_cross(p_sub(pts[1], pts[0]), p_sub(pts[2], pts[0]));
+        let p0 = st.pos[t[0] as usize];
+        let p1 = st.pos[t[1] as usize];
+        let p2 = st.pos[t[2] as usize];
+        let n = p_cross(p_sub(p1, p0), p_sub(p2, p0));
         let l = p_len(n);
-        if l > 0.0 {
+        if l > 0.0 && l.is_finite() {
             let n = p_scale(n, 1.0 / l);
-            let q = plane_q(n, -p_dot(n, pts[0]), l * 0.5);
-            for &v in t {
-                add_q(&mut st.q[v as usize], &q);
-            }
+            let q = plane_q(n, -p_dot(n, p0), l * 0.5);
+            add_q(&mut st.q[t[0] as usize], &q);
+            add_q(&mut st.q[t[1] as usize], &q);
+            add_q(&mut st.q[t[2] as usize], &q);
         }
-        for i in 0..3 {
-            edge_tris.entry(edge_key(t[i], t[(i + 1) % 3])).or_default().push(ti as u32);
-        }
+        edge_tris.push(pack_undir(t[0], t[1]), ti32);
+        edge_tris.push(pack_undir(t[1], t[2]), ti32);
+        edge_tris.push(pack_undir(t[2], t[0]), ti32);
     }
 
     let mut feature_valence = vec![0u32; nv];
-    let mut edges: Vec<(u32, u32)> = edge_tris.keys().copied().collect();
-    edges.sort_unstable();
-
     let uv_match_on_edge = |t0: usize, t1: usize, a: u32, b: u32| -> bool {
         if !st.has_uv[t0] && !st.has_uv[t1] {
             return true;
@@ -1377,7 +1979,16 @@ pub fn decimate_qem(mesh: &Mesh, target_ratio: f32) -> Mesh {
             return false;
         }
         let get_uv = |ti: usize, v: u32| -> Option<Vec2> {
-            st.tv[ti].iter().position(|&x| x == v).map(|i| st.tuv[ti][i])
+            let tv = st.tv[ti];
+            if tv[0] == v {
+                Some(st.tuv[ti][0])
+            } else if tv[1] == v {
+                Some(st.tuv[ti][1])
+            } else if tv[2] == v {
+                Some(st.tuv[ti][2])
+            } else {
+                None
+            }
         };
         match (get_uv(t0, a), get_uv(t1, a), get_uv(t0, b), get_uv(t1, b)) {
             (Some(ua0), Some(ua1), Some(ub0), Some(ub1)) => {
@@ -1390,56 +2001,51 @@ pub fn decimate_qem(mesh: &Mesh, target_ratio: f32) -> Mesh {
         }
     };
 
-    for &(a, b) in &edges {
-        let ts = &edge_tris[&(a, b)];
-        let marked_seam = mesh.is_seam(a, b);
-        match ts.len() {
-            1 => {
-                let t = st.tv[ts[0] as usize];
-                let pts = t.map(|v| st.pos[v as usize]);
-                let fnrm = p_cross(p_sub(pts[1], pts[0]), p_sub(pts[2], pts[0]));
-                let e = p_sub(st.pos[b as usize], st.pos[a as usize]);
-                let n = p_cross(e, fnrm);
-                let l = p_len(n);
-                if l > 0.0 {
-                    let n = p_scale(n, 1.0 / l);
-                    let q = plane_q(n, -p_dot(n, st.pos[a as usize]), QEM_BOUNDARY_WEIGHT * p_dot(e, e));
-                    add_q(&mut st.q[a as usize], &q);
-                    add_q(&mut st.q[b as usize], &q);
-                }
-                st.boundary[a as usize] = true;
-                st.boundary[b as usize] = true;
-                st.boundary_edges.insert((a, b));
-                feature_valence[a as usize] += 1;
-                feature_valence[b as usize] += 1;
-            }
-            2 => {
-                let is_uv_seam = marked_seam || !uv_match_on_edge(ts[0] as usize, ts[1] as usize, a, b);
-                if is_uv_seam {
-                    let t = st.tv[ts[0] as usize];
-                    let pts = t.map(|v| st.pos[v as usize]);
-                    let fnrm = p_cross(p_sub(pts[1], pts[0]), p_sub(pts[2], pts[0]));
-                    let e = p_sub(st.pos[b as usize], st.pos[a as usize]);
-                    let n = p_cross(e, fnrm);
-                    let l = p_len(n);
-                    if l > 0.0 {
-                        let n = p_scale(n, 1.0 / l);
-                        let q = plane_q(n, -p_dot(n, st.pos[a as usize]), QEM_BOUNDARY_WEIGHT * p_dot(e, e));
-                        add_q(&mut st.q[a as usize], &q);
-                        add_q(&mut st.q[b as usize], &q);
-                    }
-                    st.seam_vert[a as usize] = true;
-                    st.seam_vert[b as usize] = true;
-                    st.seam_edges.insert((a, b));
-                    feature_valence[a as usize] += 1;
-                    feature_valence[b as usize] += 1;
-                }
-            }
-            _ => {
-                st.locked[a as usize] = true;
-                st.locked[b as usize] = true;
-            }
+    // Only boundary/seam edges add quadrics; collect and sort just those for deterministic order.
+    let mut feature_edges: Vec<(u64, u32, bool)> = Vec::new();
+    for &slot in &edge_tris.slots {
+        if slot.key == EMPTY_KEY {
+            continue;
         }
+        let (a, b) = unpack_edge(slot.key);
+        if slot.f1 == EDGE_SINGLE {
+            feature_edges.push((slot.key, slot.f0, true));
+        } else if slot.f1 == EDGE_OVERFLOW {
+            st.locked[a as usize] = true;
+            st.locked[b as usize] = true;
+        } else if mesh.is_seam(a, b) || !uv_match_on_edge(slot.f0 as usize, slot.f1 as usize, a, b) {
+            feature_edges.push((slot.key, slot.f0, false));
+        }
+    }
+    feature_edges.sort_unstable_by_key(|&(k, _, _)| k);
+
+    for &(ek, f0, is_boundary) in &feature_edges {
+        let (a, b) = unpack_edge(ek);
+        let t = st.tv[f0 as usize];
+        let p0 = st.pos[t[0] as usize];
+        let p1 = st.pos[t[1] as usize];
+        let p2 = st.pos[t[2] as usize];
+        let fnrm = p_cross(p_sub(p1, p0), p_sub(p2, p0));
+        let e = p_sub(st.pos[b as usize], st.pos[a as usize]);
+        let n = p_cross(e, fnrm);
+        let l = p_len(n);
+        if l > 0.0 && l.is_finite() {
+            let n = p_scale(n, 1.0 / l);
+            let q = plane_q(n, -p_dot(n, st.pos[a as usize]), QEM_BOUNDARY_WEIGHT * p_dot(e, e));
+            add_q(&mut st.q[a as usize], &q);
+            add_q(&mut st.q[b as usize], &q);
+        }
+        if is_boundary {
+            st.boundary[a as usize] = true;
+            st.boundary[b as usize] = true;
+            st.boundary_edges.insert(ek);
+        } else {
+            st.seam_vert[a as usize] = true;
+            st.seam_vert[b as usize] = true;
+            st.seam_edges.insert(ek);
+        }
+        feature_valence[a as usize] += 1;
+        feature_valence[b as usize] += 1;
     }
     // Lock feature corners/junctions where more than 2 seam/boundary edges meet.
     for v in 0..nv {
@@ -1448,12 +2054,19 @@ pub fn decimate_qem(mesh: &Mesh, target_ratio: f32) -> Mesh {
         }
     }
 
-    let mut heap = BinaryHeap::with_capacity(edges.len());
-    for &(a, b) in &edges {
-        st.push(&mut heap, a, b);
+    // Build initial heap in O(E) via Floyd's heapify.
+    let mut heap_vec = Vec::with_capacity(edge_tris.len);
+    for &slot in &edge_tris.slots {
+        if slot.key == EMPTY_KEY {
+            continue;
+        }
+        let (a, b) = unpack_edge(slot.key);
+        if let Some(entry) = st.make_entry(a, b) {
+            heap_vec.push(entry);
+        }
     }
+    let mut heap = BinaryHeap::from(heap_vec);
 
-    let mut live = st.alive.iter().filter(|&&a| a).count();
     while live > target {
         let Some(e) = heap.pop() else { break };
         let (a, b) = (e.a, e.b);
@@ -1466,9 +2079,7 @@ pub fn decimate_qem(mesh: &Mesh, target_ratio: f32) -> Mesh {
         let (p, _) = st.plan(a, b);
         let Some(removed) = st.collapse(a, b, p) else { continue };
         live -= removed;
-        for u in st.neighbours(a) {
-            st.push(&mut heap, a.min(u), a.max(u));
-        }
+        st.push_incident_edges(&mut heap, a);
     }
 
     let mut out = Mesh::new();
@@ -1498,7 +2109,10 @@ pub fn decimate_qem(mesh: &Mesh, target_ratio: f32) -> Mesh {
     out.seams = st
         .seam_edges
         .iter()
-        .map(|&(a, b)| edge_key(find(a), find(b)))
+        .map(|ek| {
+            let (a, b) = unpack_edge(ek);
+            edge_key(find(a), find(b))
+        })
         .filter(|e| e.0 != e.1)
         .collect();
     out.loose_edges = mesh
