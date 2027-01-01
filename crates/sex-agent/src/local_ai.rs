@@ -4,13 +4,12 @@
 //! local LLM completions with VRAM budget tracking.
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::mem;
 
-use crate::json_escape;
+use crate::{cmp_decimal_ascii, format_prefixed_u64, push_bool, push_json_escaped, push_u32, push_u8};
 use crate::soma_router::{
     recommend_kv_strategy, AgentRunSpec, DvfsPhase, KvBudgetError, KvMemoryStrategy, Outcome,
     RouteDecision, RouteTier, SomaAgentRouter, DEFAULT_MAX_DEVICE_TEMP_C, MIB,
@@ -216,29 +215,6 @@ impl ReadyKey {
             seq,
         }
     }
-}
-
-#[inline]
-fn format_u64_digits(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
-    let mut i = 20;
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            return &buf[i..];
-        }
-    }
-}
-
-#[inline]
-fn cmp_decimal_ascii(a: u64, b: u64) -> Ordering {
-    if a == b {
-        return Ordering::Equal;
-    }
-    let mut ba = [0u8; 20];
-    let mut bb = [0u8; 20];
-    format_u64_digits(a, &mut ba).cmp(format_u64_digits(b, &mut bb))
 }
 
 impl Ord for ReadyKey {
@@ -849,7 +825,7 @@ impl LocalAiDispatcher {
             .checked_add(1)
             .expect("LocalAiDispatcher job sequence overflow");
         self.next_seq = seq;
-        let id = format!("ai-job-{}", seq);
+        let id = format_prefixed_u64("ai-job-", seq);
         let vram_required_mb = vram_override_mb.unwrap_or_else(|| kind.default_vram_mb());
         let key = ReadyKey::new(priority, now_ms, seq);
         if allow_cpu_fallback {
@@ -938,7 +914,7 @@ impl LocalAiDispatcher {
                 dev.used_vram_mb = dev.used_vram_mb.saturating_add(vram_req);
             }
         }
-        let job_id = format!("ai-job-{}", key.seq);
+        let job_id = format_prefixed_u64("ai-job-", key.seq);
         if let Some(job) = self.jobs.get_mut(&job_id) {
             job.assigned_backend = Some(backend);
             job.status = AiJobStatus::Dispatched;
@@ -1015,23 +991,33 @@ impl LocalAiDispatcher {
         self.job_kv_strategies.get(job_id).copied()
     }
 
-    pub fn to_json(&self) -> String {
-        let mut out = String::from("{\"devices\":[");
+    pub(crate) fn estimated_json_len(&self) -> usize {
+        32 + self.devices.len() * 192 + self.jobs.len() * 144
+    }
+
+    pub(crate) fn write_json(&self, out: &mut String) {
+        out.push_str("{\"devices\":[");
         for (i, d) in self.devices.values().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str(&format!(
-                "{{\"backend\":\"{}\",\"name\":\"{}\",\"total_vram_mb\":{},\"reserved_vram_mb\":{},\"used_vram_mb\":{},\"available_vram_mb\":{},\"healthy\":{},\"temp_c\":{}}}",
-                d.backend.as_str(),
-                json_escape(&d.name),
-                d.total_vram_mb,
-                d.reserved_vram_mb,
-                d.used_vram_mb,
-                d.available_vram_mb(),
-                d.healthy,
-                d.temperature_c
-            ));
+            out.push_str("{\"backend\":\"");
+            out.push_str(d.backend.as_str());
+            out.push_str("\",\"name\":\"");
+            push_json_escaped(out, &d.name);
+            out.push_str("\",\"total_vram_mb\":");
+            push_u32(out, d.total_vram_mb);
+            out.push_str(",\"reserved_vram_mb\":");
+            push_u32(out, d.reserved_vram_mb);
+            out.push_str(",\"used_vram_mb\":");
+            push_u32(out, d.used_vram_mb);
+            out.push_str(",\"available_vram_mb\":");
+            push_u32(out, d.available_vram_mb());
+            out.push_str(",\"healthy\":");
+            push_bool(out, d.healthy);
+            out.push_str(",\"temp_c\":");
+            push_u8(out, d.temperature_c);
+            out.push('}');
         }
         out.push_str("],\"jobs\":[");
         for (i, j) in self.jobs.values().enumerate() {
@@ -1042,18 +1028,28 @@ impl LocalAiDispatcher {
                 .assigned_backend
                 .map(|b| b.as_str())
                 .unwrap_or("unassigned");
-            out.push_str(&format!(
-                "{{\"id\":\"{}\",\"kind\":\"{}\",\"model\":\"{}\",\"vram_mb\":{},\"priority\":{},\"backend\":\"{}\",\"status\":\"{}\"}}",
-                json_escape(&j.id),
-                j.kind.kind_str(),
-                json_escape(j.kind.model_name()),
-                j.vram_required_mb,
-                j.priority,
-                backend,
-                j.status.as_str()
-            ));
+            out.push_str("{\"id\":\"");
+            push_json_escaped(out, &j.id);
+            out.push_str("\",\"kind\":\"");
+            out.push_str(j.kind.kind_str());
+            out.push_str("\",\"model\":\"");
+            push_json_escaped(out, j.kind.model_name());
+            out.push_str("\",\"vram_mb\":");
+            push_u32(out, j.vram_required_mb);
+            out.push_str(",\"priority\":");
+            push_u8(out, j.priority);
+            out.push_str(",\"backend\":\"");
+            out.push_str(backend);
+            out.push_str("\",\"status\":\"");
+            out.push_str(j.status.as_str());
+            out.push_str("\"}");
         }
         out.push_str("]}");
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(self.estimated_json_len());
+        self.write_json(&mut out);
         out
     }
 }
