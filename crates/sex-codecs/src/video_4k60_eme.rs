@@ -335,7 +335,7 @@ impl AvSyncClock {
         if self.audio_initialized {
             let predicted = self.raw_media_time_us(host_now_us);
             let error = audio_pts_us.saturating_sub(predicted);
-            if error.abs() > 500_000 {
+            if error.unsigned_abs() > 500_000 {
                 // Discontinuity / seek: snap cleanly without residual drift.
                 self.drift_correction_us = 0;
                 self.last_dts_us = None;
@@ -356,25 +356,35 @@ impl AvSyncClock {
     }
 
     /// Computes raw extrapolated media time without drift offset.
+    #[inline]
     fn raw_media_time_us(&self, host_now_us: i64) -> i64 {
         if !self.audio_initialized {
             return 0;
         }
         let elapsed_host = host_now_us.saturating_sub(self.audio_anchor_host_us);
-        let scaled_elapsed = ((elapsed_host as f64) * self.playback_rate) as i64;
+        let scaled_elapsed = if self.playback_rate == 1.0 {
+            elapsed_host
+        } else {
+            ((elapsed_host as f64) * self.playback_rate) as i64
+        };
         self.audio_pts_us.saturating_add(scaled_elapsed)
     }
 
     /// Computes the effective audio master media clock at `host_now_us` in microseconds.
+    #[inline]
     pub fn effective_media_time_us(&self, host_now_us: i64) -> i64 {
         self.raw_media_time_us(host_now_us)
             .saturating_add(self.drift_correction_us)
     }
 
     /// Returns the half-VSync tolerance in media microseconds (scaled by `playback_rate`).
+    #[inline]
     pub fn half_vsync_tolerance_us(&self) -> i64 {
-        let base = self.refresh_rate.half_vsync_us() as f64;
-        let scaled = (base * self.playback_rate) as i64;
+        let base_us = self.refresh_rate.half_vsync_us();
+        if self.playback_rate == 1.0 {
+            return base_us;
+        }
+        let scaled = ((base_us as f64) * self.playback_rate) as i64;
         if scaled < 1 {
             1
         } else {
@@ -582,14 +592,14 @@ pub struct AbrDecision {
 #[derive(Clone, Debug)]
 pub struct HybridAbrController {
     ladder: AbrLadder,
+    /// Precomputed `(v_param * (ln(sm / s0) + gamma_p), sm)` per rung for zero-`ln` BOLA scoring.
+    bola_terms: Vec<(f64, f64)>,
     current_index: usize,
     fast_ewma_bps: f64,
     slow_ewma_bps: f64,
     sample_count: u64,
     safety_factor: f64,
     panic_buffer_s: f64,
-    max_buffer_s: f64,
-    gamma_p: f64,
     upswitch_hysteresis: u32,
     consecutive_upswitch_votes: u32,
 }
@@ -597,17 +607,39 @@ pub struct HybridAbrController {
 impl HybridAbrController {
     /// Creates a new hybrid ABR controller starting at rung `0` (safest startup rung).
     pub fn new(ladder: AbrLadder) -> Self {
-        let initial_bw = ladder.rungs()[0].bitrate_bps as f64;
+        let panic_buffer_s = DEFAULT_PANIC_BUFFER_S;
+        let max_buffer_s = 20.0;
+        let gamma_p = 5.0;
+        let rungs = ladder.rungs();
+        let initial_bw = rungs[0].bitrate_bps as f64;
+
+        let mut bola_terms = Vec::new();
+        if rungs.len() > 1 {
+            let s0 = initial_bw;
+            let s_max = rungs[rungs.len() - 1].bitrate_bps as f64;
+            let v_max = ln_f64(s_max / s0);
+            let denom = v_max + gamma_p;
+            if denom.is_finite() && denom > 0.0 {
+                let q_span = (max_buffer_s - panic_buffer_s).max(1.0);
+                let v_param = q_span / denom;
+                bola_terms.reserve_exact(rungs.len());
+                for rung in rungs {
+                    let sm = rung.bitrate_bps as f64;
+                    let vm = ln_f64(sm / s0);
+                    bola_terms.push((v_param * (vm + gamma_p), sm));
+                }
+            }
+        }
+
         Self {
             ladder,
+            bola_terms,
             current_index: 0,
             fast_ewma_bps: initial_bw,
             slow_ewma_bps: initial_bw,
             sample_count: 0,
             safety_factor: 0.85,
-            panic_buffer_s: DEFAULT_PANIC_BUFFER_S,
-            max_buffer_s: 20.0,
-            gamma_p: 5.0,
+            panic_buffer_s,
             upswitch_hysteresis: 2,
             consecutive_upswitch_votes: 0,
         }
@@ -662,27 +694,15 @@ impl HybridAbrController {
     }
 
     /// Computes the optimal BOLA rung index for a given `buffer_level_s`.
+    #[inline]
     fn bola_target_index(&self, buffer_level_s: f64) -> usize {
-        let rungs = self.ladder.rungs();
-        if rungs.len() <= 1 {
+        if self.bola_terms.is_empty() {
             return 0;
         }
-        let s0 = rungs[0].bitrate_bps as f64;
-        let s_max = rungs[rungs.len() - 1].bitrate_bps as f64;
-        let v_max = ln_f64(s_max / s0);
-        let denom = v_max + self.gamma_p;
-        if !denom.is_finite() || denom <= 0.0 {
-            return 0;
-        }
-        let q_span = (self.max_buffer_s - self.panic_buffer_s).max(1.0);
-        let v_param = q_span / denom;
-
         let mut best_idx = 0usize;
         let mut best_score = f64::NEG_INFINITY;
-        for (idx, rung) in rungs.iter().enumerate() {
-            let sm = rung.bitrate_bps as f64;
-            let vm = ln_f64(sm / s0);
-            let score = (v_param * (vm + self.gamma_p) - buffer_level_s) / sm;
+        for (idx, &(v_term, sm)) in self.bola_terms.iter().enumerate() {
+            let score = (v_term - buffer_level_s) / sm;
             if score > best_score {
                 best_score = score;
                 best_idx = idx;
@@ -859,8 +879,11 @@ pub fn parse_pssh_box(bytes: &[u8]) -> Result<PsshBox, EmeError> {
     if pos + 4 > box_size { return Err(EmeError::InvalidPsshBox("truncated data_size")); }
     let data_size = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
     pos += 4;
-    if pos + data_size > box_size { return Err(EmeError::InvalidPsshBox("truncated pssh data payload")); }
-    Ok(PsshBox { version, system_id, key_ids, data: bytes[pos..pos + data_size].to_vec() })
+    let data_end = pos
+        .checked_add(data_size)
+        .ok_or(EmeError::InvalidPsshBox("pssh data_size overflow"))?;
+    if data_end > box_size { return Err(EmeError::InvalidPsshBox("truncated pssh data payload")); }
+    Ok(PsshBox { version, system_id, key_ids, data: bytes[pos..data_end].to_vec() })
 }
 
 /// Builds a version-1 ISO BMFF `pssh` box for testing or license request generation.
@@ -881,31 +904,62 @@ pub fn build_pssh_v1_box(system_id: [u8; 16], key_ids: &[[u8; 16]], data: &[u8])
     out
 }
 
-/// Encodes a 16-byte key/KID as unpadded RFC 4648 base64url.
-pub fn encode_base64url(input: &[u8]) -> String {
+/// Encodes raw bytes as unpadded RFC 4648 base64url directly into an ASCII byte buffer.
+fn encode_base64url_into(input: &[u8], out: &mut Vec<u8>) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    out.reserve((input.len() * 4).div_ceil(3));
     let mut i = 0;
     while i + 3 <= input.len() {
         let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        out.push(TABLE[(n & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize]);
+        out.push(TABLE[(n & 0x3f) as usize]);
         i += 3;
     }
     let rem = input.len() - i;
     if rem == 1 {
         let n = (input[i] as u32) << 16;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
     } else if rem == 2 {
         let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize]);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize]);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize]);
     }
-    out
+}
+
+/// Encodes a 16-byte key/KID as unpadded RFC 4648 base64url.
+pub fn encode_base64url(input: &[u8]) -> String {
+    let mut bytes = Vec::with_capacity((input.len() * 4).div_ceil(3));
+    encode_base64url_into(input, &mut bytes);
+    // All bytes come from the 64-byte ASCII alphabet `TABLE`.
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// Constant-time (zero lookup-table, zero-branch) RFC 4648 base64/base64url sextet decoder.
+/// Returns `0..=63` for valid chars, or `0xFF` for invalid chars (detectable via `(v & 0xC0) != 0`).
+#[inline(always)]
+fn decode_b64_sextet_ct(c: u8) -> u8 {
+    let x = c as i32;
+    let m_upper = ((b'A' as i32 - 1 - x) & (x - (b'Z' as i32 + 1))) >> 31;
+    let m_lower = ((b'a' as i32 - 1 - x) & (x - (b'z' as i32 + 1))) >> 31;
+    let m_digit = ((b'0' as i32 - 1 - x) & (x - (b'9' as i32 + 1))) >> 31;
+    let d_dash = x ^ (b'-' as i32);
+    let d_plus = x ^ (b'+' as i32);
+    let m_62 = (((d_dash - 1) & !d_dash) | ((d_plus - 1) & !d_plus)) >> 31;
+    let d_under = x ^ (b'_' as i32);
+    let d_slash = x ^ (b'/' as i32);
+    let m_63 = (((d_under - 1) & !d_under) | ((d_slash - 1) & !d_slash)) >> 31;
+
+    let valid = m_upper | m_lower | m_digit | m_62 | m_63;
+    let val = (m_upper & (x - b'A' as i32))
+        | (m_lower & (x - b'a' as i32 + 26))
+        | (m_digit & (x - b'0' as i32 + 52))
+        | (m_62 & 62)
+        | (m_63 & 63);
+    ((val & valid) | (!valid & 0xFF)) as u8
 }
 
 /// Decodes RFC 4648 base64url (with optional `=` padding) into raw bytes.
@@ -916,46 +970,70 @@ pub fn decode_base64url(s: &str) -> Result<Vec<u8>, EmeError> {
         return Err(EmeError::InvalidKeyEncoding);
     }
     let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
-    let mut buf = [0u8; 4];
-    let mut idx = 0usize;
-
-    let decode_char = |c: u8| -> Result<u8, EmeError> {
-        match c {
-            b'A'..=b'Z' => Ok(c - b'A'),
-            b'a'..=b'z' => Ok(c - b'a' + 26),
-            b'0'..=b'9' => Ok(c - b'0' + 52),
-            b'-' | b'+' => Ok(62),
-            b'_' | b'/' => Ok(63),
-            _ => Err(EmeError::InvalidKeyEncoding),
-        }
-    };
-
-    for &c in bytes {
-        buf[idx] = decode_char(c)?;
-        idx += 1;
-        if idx == 4 {
-            out.push((buf[0] << 2) | (buf[1] >> 4));
-            out.push((buf[1] << 4) | (buf[2] >> 2));
-            out.push((buf[2] << 6) | buf[3]);
-            idx = 0;
-        }
+    let mut err = 0u8;
+    let mut chunks = bytes.chunks_exact(4);
+    for chunk in &mut chunks {
+        let b0 = decode_b64_sextet_ct(chunk[0]);
+        let b1 = decode_b64_sextet_ct(chunk[1]);
+        let b2 = decode_b64_sextet_ct(chunk[2]);
+        let b3 = decode_b64_sextet_ct(chunk[3]);
+        err |= b0 | b1 | b2 | b3;
+        out.push((b0 << 2) | (b1 >> 4));
+        out.push((b1 << 4) | (b2 >> 2));
+        out.push((b2 << 6) | b3);
     }
-    if idx == 2 {
-        out.push((buf[0] << 2) | (buf[1] >> 4));
-    } else if idx == 3 {
-        out.push((buf[0] << 2) | (buf[1] >> 4));
-        out.push((buf[1] << 4) | (buf[2] >> 2));
+    let rem = chunks.remainder();
+    if rem.len() == 2 {
+        let b0 = decode_b64_sextet_ct(rem[0]);
+        let b1 = decode_b64_sextet_ct(rem[1]);
+        err |= b0 | b1;
+        out.push((b0 << 2) | (b1 >> 4));
+    } else if rem.len() == 3 {
+        let b0 = decode_b64_sextet_ct(rem[0]);
+        let b1 = decode_b64_sextet_ct(rem[1]);
+        let b2 = decode_b64_sextet_ct(rem[2]);
+        err |= b0 | b1 | b2;
+        out.push((b0 << 2) | (b1 >> 4));
+        out.push((b1 << 4) | (b2 >> 2));
+    }
+    if (err & 0xC0) != 0 {
+        return Err(EmeError::InvalidKeyEncoding);
     }
     Ok(out)
 }
 
-fn decode_base64url_16(s: &str) -> Result<[u8; 16], EmeError> {
-    let raw = decode_base64url(s)?;
-    if raw.len() != 16 {
+/// Zero-allocation, branchless stack decoder for 16-byte base64url keys/KIDs (22 unpadded chars).
+#[inline]
+fn decode_base64url_16_bytes(mut bytes: &[u8]) -> Result<[u8; 16], EmeError> {
+    while let Some(&b'=') = bytes.last() {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    if bytes.len() != 22 {
         return Err(EmeError::InvalidKeyEncoding);
     }
     let mut out = [0u8; 16];
-    out.copy_from_slice(&raw);
+    let mut err = 0u8;
+    let mut di = 0usize;
+    let mut si = 0usize;
+    while si < 20 {
+        let b0 = decode_b64_sextet_ct(bytes[si]);
+        let b1 = decode_b64_sextet_ct(bytes[si + 1]);
+        let b2 = decode_b64_sextet_ct(bytes[si + 2]);
+        let b3 = decode_b64_sextet_ct(bytes[si + 3]);
+        err |= b0 | b1 | b2 | b3;
+        out[di] = (b0 << 2) | (b1 >> 4);
+        out[di + 1] = (b1 << 4) | (b2 >> 2);
+        out[di + 2] = (b2 << 6) | b3;
+        si += 4;
+        di += 3;
+    }
+    let b0 = decode_b64_sextet_ct(bytes[20]);
+    let b1 = decode_b64_sextet_ct(bytes[21]);
+    err |= b0 | b1;
+    if (err & 0xC0) != 0 {
+        return Err(EmeError::InvalidKeyEncoding);
+    }
+    out[15] = (b0 << 2) | (b1 >> 4);
     Ok(out)
 }
 
@@ -969,6 +1047,22 @@ enum JsonContainer {
     Array,
 }
 
+/// Borrowed-first JSON byte slice to eliminate heap allocations & UTF-8 rescans for JWK tokens.
+enum ParsedBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl<'a> ParsedBytes<'a> {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s.as_slice(),
+        }
+    }
+}
+
 /// Minimal zero-dependency JSON cursor for ClearKey JWK license objects.
 struct JsonCursor<'a> {
     bytes: &'a [u8],
@@ -980,6 +1074,7 @@ impl<'a> JsonCursor<'a> {
         Self { bytes, pos: 0 }
     }
 
+    #[inline]
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len()
             && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
@@ -988,11 +1083,13 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
+    #[inline]
     fn peek(&mut self) -> Option<u8> {
         self.skip_ws();
         self.bytes.get(self.pos).copied()
     }
 
+    #[inline]
     fn expect(&mut self, ch: u8) -> Result<(), EmeError> {
         self.skip_ws();
         if self.bytes.get(self.pos).copied() == Some(ch) {
@@ -1003,14 +1100,40 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> Result<String, EmeError> {
+    /// Parses a JSON string, borrowing directly from `self.bytes` with zero allocation and zero
+    /// UTF-8 rescanning when unescaped (100% of standard ClearKey JWK fields).
+    #[inline]
+    fn parse_bytes(&mut self) -> Result<ParsedBytes<'a>, EmeError> {
         self.expect(b'"')?;
-        let mut out = String::new();
+        let start = self.pos;
+        let bytes = self.bytes;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if b == b'"' {
+                let slice = &bytes[start..self.pos];
+                self.pos += 1;
+                return Ok(ParsedBytes::Borrowed(slice));
+            }
+            if b == b'\\' {
+                return self.parse_bytes_escaped_from(start);
+            }
+            if b < 0x20 {
+                return Err(EmeError::InvalidLicenseJson("control char in JSON string"));
+            }
+            self.pos += 1;
+        }
+        Err(EmeError::InvalidLicenseJson("unterminated JSON string"))
+    }
+
+    #[cold]
+    fn parse_bytes_escaped_from(&mut self, start: usize) -> Result<ParsedBytes<'a>, EmeError> {
+        let mut out = Vec::with_capacity(self.pos - start + 8);
+        out.extend_from_slice(&self.bytes[start..self.pos]);
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             self.pos += 1;
             if b == b'"' {
-                return Ok(out);
+                return Ok(ParsedBytes::Owned(out));
             }
             if b == b'\\' {
                 if self.pos >= self.bytes.len() {
@@ -1019,18 +1142,18 @@ impl<'a> JsonCursor<'a> {
                 let esc = self.bytes[self.pos];
                 self.pos += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
                     _ => return Err(EmeError::InvalidLicenseJson("unsupported escape sequence")),
                 }
             } else if b < 0x20 {
                 return Err(EmeError::InvalidLicenseJson("control char in JSON string"));
             } else {
-                out.push(b as char);
+                out.push(b);
             }
         }
         Err(EmeError::InvalidLicenseJson("unterminated JSON string"))
@@ -1164,23 +1287,28 @@ pub fn parse_clearkey_license(json: &[u8]) -> Result<Vec<([u8; 16], [u8; 16])>, 
     let mut pairs: Option<Vec<([u8; 16], [u8; 16])>> = None;
     if cur.peek() != Some(b'}') {
         loop {
-            let field = cur.parse_string()?;
+            let field = cur.parse_bytes()?;
             cur.expect(b':')?;
-            if field == "keys" {
+            if field.as_bytes() == b"keys" {
                 cur.expect(b'[')?;
                 let mut list = Vec::new();
                 if cur.peek() != Some(b']') {
                     loop {
                         cur.expect(b'{')?;
-                        let (mut kty, mut kid, mut key) = (None, None, None);
+                        let mut kty_ok = false;
+                        let mut kid_raw: Option<ParsedBytes<'_>> = None;
+                        let mut key_raw: Option<ParsedBytes<'_>> = None;
                         if cur.peek() != Some(b'}') {
                             loop {
-                                let k = cur.parse_string()?;
+                                let k = cur.parse_bytes()?;
                                 cur.expect(b':')?;
-                                match k.as_str() {
-                                    "kty" => kty = Some(cur.parse_string()?),
-                                    "kid" => kid = Some(cur.parse_string()?),
-                                    "k" => key = Some(cur.parse_string()?),
+                                match k.as_bytes() {
+                                    b"kty" => {
+                                        let v = cur.parse_bytes()?;
+                                        kty_ok = v.as_bytes() == b"oct";
+                                    }
+                                    b"kid" => kid_raw = Some(cur.parse_bytes()?),
+                                    b"k" => key_raw = Some(cur.parse_bytes()?),
                                     _ => cur.skip_value()?,
                                 }
                                 match cur.peek() {
@@ -1191,11 +1319,13 @@ pub fn parse_clearkey_license(json: &[u8]) -> Result<Vec<([u8; 16], [u8; 16])>, 
                             }
                         }
                         cur.expect(b'}')?;
-                        if kty.as_deref() != Some("oct") {
+                        if !kty_ok {
                             return Err(EmeError::InvalidLicenseJson("JWK kty must be 'oct'"));
                         }
-                        let kid_b = decode_base64url_16(kid.as_deref().ok_or(EmeError::InvalidLicenseJson("missing kid"))?)?;
-                        let key_b = decode_base64url_16(key.as_deref().ok_or(EmeError::InvalidLicenseJson("missing k"))?)?;
+                        let kid_s = kid_raw.ok_or(EmeError::InvalidLicenseJson("missing kid"))?;
+                        let key_s = key_raw.ok_or(EmeError::InvalidLicenseJson("missing k"))?;
+                        let kid_b = decode_base64url_16_bytes(kid_s.as_bytes())?;
+                        let key_b = decode_base64url_16_bytes(key_s.as_bytes())?;
                         list.push((kid_b, key_b));
                         match cur.peek() {
                             Some(b',') => cur.pos += 1,
@@ -1231,15 +1361,15 @@ fn parse_keyids_init_data(json: &[u8]) -> Result<Vec<[u8; 16]>, EmeError> {
     let mut kids: Option<Vec<[u8; 16]>> = None;
     if cur.peek() != Some(b'}') {
         loop {
-            let field = cur.parse_string()?;
+            let field = cur.parse_bytes()?;
             cur.expect(b':')?;
-            if field == "kids" {
+            if field.as_bytes() == b"kids" {
                 cur.expect(b'[')?;
                 let mut list = Vec::new();
                 if cur.peek() != Some(b']') {
                     loop {
-                        let s = cur.parse_string()?;
-                        list.push(decode_base64url_16(&s)?);
+                        let s = cur.parse_bytes()?;
+                        list.push(decode_base64url_16_bytes(s.as_bytes())?);
                         match cur.peek() {
                             Some(b',') => cur.pos += 1,
                             Some(b']') => break,
@@ -1440,9 +1570,10 @@ impl<const N: usize> BitsliceState<N> {
 }
 
 /// Boyar-Peralta (2012) depth-16 constant-time bitsliced AES S-box over `N` contiguous `u64` lanes.
-/// Zero extra live registers -> fits 100% inside ARM64's 32 NEON registers with ZERO spills!
+/// When `APPLY_AFFINE == false`, omits the 4 NOT gates (outputting `S(x) ^ 0x63`) so the affine
+/// constant is folded into the round keys (`MixColumns([0x63; 4]) == [0x63; 4]`) for zero extra ops.
 #[inline(never)]
-fn sub_bytes_lanes<const N: usize>(q: &mut [[u64; N]; 8]) {
+fn sub_bytes_lanes<const N: usize, const APPLY_AFFINE: bool>(q: &mut [[u64; N]; 8]) {
     let [q0, q1, q2, q3, q4, q5, q6, q7] = q;
     for i in 0..N {
         let x0 = q7[i];
@@ -1564,14 +1695,15 @@ fn sub_bytes_lanes<const N: usize>(q: &mut [[u64; N]; 8]) {
         let t65 = t61 ^ t62;
         let t66 = z1 ^ t63;
         let s0 = t59 ^ t63;
-        let s6 = !(t56 ^ t62);
-        let s7 = !(t48 ^ t60);
         let t67 = t64 ^ t65;
         let s3 = t53 ^ t66;
         let s4 = t51 ^ t66;
         let s5 = t47 ^ t65;
-        let s1 = !(t64 ^ s3);
-        let s2 = !(t55 ^ t67);
+        let (s1, s2, s6, s7) = if APPLY_AFFINE {
+            (!(t64 ^ s3), !(t55 ^ t67), !(t56 ^ t62), !(t48 ^ t60))
+        } else {
+            (t64 ^ s3, t55 ^ t67, t56 ^ t62, t48 ^ t60)
+        };
 
         q7[i] = s0;
         q6[i] = s1;
@@ -1596,6 +1728,7 @@ fn add_round_key_cell<const N: usize>(q: &mut [[u64; N]; 8], byte: u8) {
 }
 
 /// Zero-spill loop-vectorized `MixColumns` on one 4-byte column (peak <= 14 live vector regs).
+/// Kept separate from `AddRoundKey` so ARM64/NEON holds every bit-plane in registers with zero spills.
 #[inline(never)]
 fn mix_column_lanes<const N: usize>(
     c0: &mut [[u64; N]; 8],
@@ -1669,20 +1802,20 @@ fn mix_column_lanes<const N: usize>(
     }
 }
 
-/// Executes rounds 1..=10 of FIPS-197 AES-128 in-place (round 0 ARK is fused into `pack_ctr_ark0_lanes`).
-/// Zero `ShiftRows` memory copies: physical row arrays are indexed modulo 4 by round number.
+/// Executes rounds 1..=10 of FIPS-197 AES-128 in-place (general unaligned path; round 0 ARK is
+/// fused into `pack_ctr_ark0_lanes`, final ShiftRows permutation is `sh = 10 mod 4 = 2`).
 fn aes128_rounds_lanes<const N: usize>(
     state: &mut BitsliceState<N>,
-    round_keys: &[[u8; 16]; 11],
+    rk_no_affine: &[[u8; 16]; 11],
 ) {
     for round in 1..10 {
         for c in 0..4 {
-            sub_bytes_lanes(&mut state.r0[c]);
-            sub_bytes_lanes(&mut state.r1[c]);
-            sub_bytes_lanes(&mut state.r2[c]);
-            sub_bytes_lanes(&mut state.r3[c]);
+            sub_bytes_lanes::<N, false>(&mut state.r0[c]);
+            sub_bytes_lanes::<N, false>(&mut state.r1[c]);
+            sub_bytes_lanes::<N, false>(&mut state.r2[c]);
+            sub_bytes_lanes::<N, false>(&mut state.r3[c]);
         }
-        let rk = &round_keys[round];
+        let rk = &rk_no_affine[round];
         for c in 0..4 {
             let base = c * 4;
             let c1 = (c + round) & 3;
@@ -1700,20 +1833,90 @@ fn aes128_rounds_lanes<const N: usize>(
             add_round_key_cell(&mut state.r3[c3], rk[base + 3]);
         }
     }
-    // Final round 10: SubBytes + AddRoundKey(10) at ShiftRows-permuted positions
-    // (after 10 ShiftRows: r0=c, r1=(c+2)&3, r2=c, r3=(c+2)&3).
-    let rk10 = &round_keys[10];
+    // Final round 10: affine-free SubBytes + AddRoundKey(10 ^ 0x63) at `sh = 2`.
+    let rk10 = &rk_no_affine[10];
     for c in 0..4 {
         let base = c * 4;
         let c2 = (c + 2) & 3;
-        sub_bytes_lanes(&mut state.r0[c]);
+        sub_bytes_lanes::<N, false>(&mut state.r0[c]);
         add_round_key_cell(&mut state.r0[c], rk10[base]);
-        sub_bytes_lanes(&mut state.r1[c2]);
+        sub_bytes_lanes::<N, false>(&mut state.r1[c2]);
         add_round_key_cell(&mut state.r1[c2], rk10[base + 1]);
-        sub_bytes_lanes(&mut state.r2[c]);
+        sub_bytes_lanes::<N, false>(&mut state.r2[c]);
         add_round_key_cell(&mut state.r2[c], rk10[base + 2]);
-        sub_bytes_lanes(&mut state.r3[c2]);
+        sub_bytes_lanes::<N, false>(&mut state.r3[c2]);
         add_round_key_cell(&mut state.r3[c2], rk10[base + 3]);
+    }
+}
+
+/// Executes Round 2 `MixColumns + ARK2` through Round 10 after 2-round CTR constant-prefix
+/// collapse (`pack_ctr_2rounds_collapsed`). Final ShiftRows permutation is `sh = 9 mod 4 = 1`.
+fn aes128_rounds_from_r2_mixcol<const N: usize>(
+    state: &mut BitsliceState<N>,
+    rk_no_affine: &[[u8; 16]; 11],
+) {
+    // Round 2 MixColumns + ARK2 at ShiftRows shift = 1.
+    let rk2 = &rk_no_affine[2];
+    for c in 0..4 {
+        let base = c * 4;
+        let c1 = (c + 1) & 3;
+        let c2 = (c + 2) & 3;
+        let c3 = (c + 3) & 3;
+        mix_column_lanes(
+            &mut state.r0[c],
+            &mut state.r1[c1],
+            &mut state.r2[c2],
+            &mut state.r3[c3],
+        );
+        add_round_key_cell(&mut state.r0[c], rk2[base]);
+        add_round_key_cell(&mut state.r1[c1], rk2[base + 1]);
+        add_round_key_cell(&mut state.r2[c2], rk2[base + 2]);
+        add_round_key_cell(&mut state.r3[c3], rk2[base + 3]);
+    }
+
+    // Rounds 3..=9 (`sh = round - 1`).
+    for round in 3..10 {
+        for c in 0..4 {
+            sub_bytes_lanes::<N, false>(&mut state.r0[c]);
+            sub_bytes_lanes::<N, false>(&mut state.r1[c]);
+            sub_bytes_lanes::<N, false>(&mut state.r2[c]);
+            sub_bytes_lanes::<N, false>(&mut state.r3[c]);
+        }
+        let sh = round - 1;
+        let rk = &rk_no_affine[round];
+        for c in 0..4 {
+            let base = c * 4;
+            let c1 = (c + sh) & 3;
+            let c2 = (c + (sh << 1)) & 3;
+            let c3 = (c + sh * 3) & 3;
+            mix_column_lanes(
+                &mut state.r0[c],
+                &mut state.r1[c1],
+                &mut state.r2[c2],
+                &mut state.r3[c3],
+            );
+            add_round_key_cell(&mut state.r0[c], rk[base]);
+            add_round_key_cell(&mut state.r1[c1], rk[base + 1]);
+            add_round_key_cell(&mut state.r2[c2], rk[base + 2]);
+            add_round_key_cell(&mut state.r3[c3], rk[base + 3]);
+        }
+    }
+
+    // Final round 10: affine-free SubBytes + AddRoundKey(10 ^ 0x63) at `sh = 9 mod 4 = 1`.
+    let rk10 = &rk_no_affine[10];
+    for c in 0..4 {
+        let base = c * 4;
+        let c1 = (c + 1) & 3;
+        let c2 = (c + 2) & 3;
+        let c3 = (c + 3) & 3;
+        sub_bytes_lanes::<N, false>(&mut state.r0[c]);
+        add_round_key_cell(&mut state.r0[c], rk10[base]);
+        sub_bytes_lanes::<N, false>(&mut state.r1[c1]);
+        add_round_key_cell(&mut state.r1[c1], rk10[base + 1]);
+        sub_bytes_lanes::<N, false>(&mut state.r2[c2]);
+        add_round_key_cell(&mut state.r2[c2], rk10[base + 2]);
+        sub_bytes_lanes::<N, false>(&mut state.r3[c3]);
+        add_round_key_cell(&mut state.r3[c3], rk10[base + 3]);
     }
 }
 
@@ -1728,25 +1931,30 @@ fn transpose_8x8(mut x: u64) -> u64 {
     x ^ t ^ (t << 28)
 }
 
-/// Constant-time 4-byte `SubWord` using the bitsliced S-box (zero lookup tables).
+/// Constant-time 4-byte `SubWord` using `transpose_8x8` + bitsliced S-box (zero lookup tables).
 #[inline]
 fn sub_word_ct(word: [u8; 4]) -> [u8; 4] {
-    let mut q = [0u16; 8];
-    for (i, &byte) in word.iter().enumerate() {
-        for b in 0..8 {
-            q[b] |= (((byte >> b) & 1) as u16) << i;
-        }
-    }
+    let packed = transpose_8x8(u64::from_le_bytes([
+        word[0], word[1], word[2], word[3], 0, 0, 0, 0,
+    ]))
+    .to_le_bytes();
+    let mut q = [
+        packed[0] as u16,
+        packed[1] as u16,
+        packed[2] as u16,
+        packed[3] as u16,
+        packed[4] as u16,
+        packed[5] as u16,
+        packed[6] as u16,
+        packed[7] as u16,
+    ];
     sub_bytes_u16(&mut q);
-    let mut out = [0u8; 4];
-    for i in 0..4 {
-        let mut v = 0u8;
-        for b in 0..8 {
-            v |= (((q[b] >> i) & 1) as u8) << b;
-        }
-        out[i] = v;
-    }
-    out
+    let out = transpose_8x8(u64::from_le_bytes([
+        q[0] as u8, q[1] as u8, q[2] as u8, q[3] as u8,
+        q[4] as u8, q[5] as u8, q[6] as u8, q[7] as u8,
+    ]))
+    .to_le_bytes();
+    [out[0], out[1], out[2], out[3]]
 }
 
 /// Packs one column-major 16-byte AES block into row-major `[u16; 8]` bit-planes.
@@ -1980,9 +2188,13 @@ fn transpose_cell_lanes<const N: usize>(q: &mut [[u64; N]; 8]) {
 }
 
 /// Unpacks `N * 64` bitsliced keystream blocks from final round-10 permuted `BitsliceState<N>`
-/// using SIMD-vectorized bit-plane transpose and XORs them in-place into `dst`.
+/// using SIMD-vectorized bit-plane transpose, loading each cell word once into registers (`r` outer)
+/// and XORing word-wide (`u64`) into `dst`.
 #[inline(never)]
-fn unpack_xor_lanes<const N: usize>(state: &mut BitsliceState<N>, dst: &mut [u8]) {
+fn unpack_xor_lanes<const N: usize, const FINAL_SHIFT: usize>(
+    state: &mut BitsliceState<N>,
+    dst: &mut [u8],
+) {
     debug_assert!(dst.len() >= N * 1024);
     for c in 0..4 {
         transpose_cell_lanes(&mut state.r0[c]);
@@ -1991,39 +2203,110 @@ fn unpack_xor_lanes<const N: usize>(state: &mut BitsliceState<N>, dst: &mut [u8]
         transpose_cell_lanes(&mut state.r3[c]);
     }
 
+    let c1_0 = FINAL_SHIFT & 3;
+    let c2_0 = (FINAL_SHIFT * 2) & 3;
+    let c3_0 = (FINAL_SHIFT * 3) & 3;
+    let c1_1 = (1 + FINAL_SHIFT) & 3;
+    let c2_1 = (1 + FINAL_SHIFT * 2) & 3;
+    let c3_1 = (1 + FINAL_SHIFT * 3) & 3;
+    let c1_2 = (2 + FINAL_SHIFT) & 3;
+    let c2_2 = (2 + FINAL_SHIFT * 2) & 3;
+    let c3_2 = (2 + FINAL_SHIFT * 3) & 3;
+    let c1_3 = (3 + FINAL_SHIFT) & 3;
+    let c2_3 = (3 + FINAL_SHIFT * 2) & 3;
+    let c3_3 = (3 + FINAL_SHIFT * 3) & 3;
+
     for lane in 0..N {
         let lane_dst = &mut dst[lane * 1024..(lane + 1) * 1024];
         for r in 0..8 {
-            // Load the 16 byte-words for sub-blocks (r, r+8, r+16, ..., r+56) using
-            // final round-10 ShiftRows mapping: r0=c, r1=(c+2)&3, r2=c, r3=(c+2)&3.
             let b0 = state.r0[0][r][lane].to_le_bytes();
-            let b1 = state.r1[2][r][lane].to_le_bytes();
-            let b2 = state.r2[0][r][lane].to_le_bytes();
-            let b3 = state.r3[2][r][lane].to_le_bytes();
+            let b1 = state.r1[c1_0][r][lane].to_le_bytes();
+            let b2 = state.r2[c2_0][r][lane].to_le_bytes();
+            let b3 = state.r3[c3_0][r][lane].to_le_bytes();
             let b4 = state.r0[1][r][lane].to_le_bytes();
-            let b5 = state.r1[3][r][lane].to_le_bytes();
-            let b6 = state.r2[1][r][lane].to_le_bytes();
-            let b7 = state.r3[3][r][lane].to_le_bytes();
+            let b5 = state.r1[c1_1][r][lane].to_le_bytes();
+            let b6 = state.r2[c2_1][r][lane].to_le_bytes();
+            let b7 = state.r3[c3_1][r][lane].to_le_bytes();
             let b8 = state.r0[2][r][lane].to_le_bytes();
-            let b9 = state.r1[0][r][lane].to_le_bytes();
-            let b10 = state.r2[2][r][lane].to_le_bytes();
-            let b11 = state.r3[0][r][lane].to_le_bytes();
+            let b9 = state.r1[c1_2][r][lane].to_le_bytes();
+            let b10 = state.r2[c2_2][r][lane].to_le_bytes();
+            let b11 = state.r3[c3_2][r][lane].to_le_bytes();
             let b12 = state.r0[3][r][lane].to_le_bytes();
-            let b13 = state.r1[1][r][lane].to_le_bytes();
-            let b14 = state.r2[3][r][lane].to_le_bytes();
-            let b15 = state.r3[1][r][lane].to_le_bytes();
+            let b13 = state.r1[c1_3][r][lane].to_le_bytes();
+            let b14 = state.r2[c2_3][r][lane].to_le_bytes();
+            let b15 = state.r3[c3_3][r][lane].to_le_bytes();
 
             for g in 0..8 {
                 let off = (g * 8 + r) * 16;
-                let ks = [
+                let lo = u64::from_ne_bytes([
                     b0[g], b1[g], b2[g], b3[g], b4[g], b5[g], b6[g], b7[g],
+                ]);
+                let hi = u64::from_ne_bytes([
                     b8[g], b9[g], b10[g], b11[g], b12[g], b13[g], b14[g], b15[g],
-                ];
-                let block_dst = &mut lane_dst[off..off + 16];
-                for j in 0..16 {
-                    block_dst[j] ^= ks[j];
-                }
+                ]);
+                let d0 = u64::from_ne_bytes([
+                    lane_dst[off], lane_dst[off + 1], lane_dst[off + 2], lane_dst[off + 3],
+                    lane_dst[off + 4], lane_dst[off + 5], lane_dst[off + 6], lane_dst[off + 7],
+                ]) ^ lo;
+                let d1 = u64::from_ne_bytes([
+                    lane_dst[off + 8], lane_dst[off + 9], lane_dst[off + 10], lane_dst[off + 11],
+                    lane_dst[off + 12], lane_dst[off + 13], lane_dst[off + 14], lane_dst[off + 15],
+                ]) ^ hi;
+                lane_dst[off..off + 8].copy_from_slice(&d0.to_ne_bytes());
+                lane_dst[off + 8..off + 16].copy_from_slice(&d1.to_ne_bytes());
             }
+        }
+    }
+}
+
+/// Unpacks 64 bitsliced keystream blocks (`N = 1`) directly into `dst` (overwrite, no read-modify-write).
+#[inline(never)]
+fn unpack_write_1024<const FINAL_SHIFT: usize>(state: &mut BitsliceState<1>, dst: &mut [u8; 1024]) {
+    for c in 0..4 {
+        transpose_cell_lanes(&mut state.r0[c]);
+        transpose_cell_lanes(&mut state.r1[c]);
+        transpose_cell_lanes(&mut state.r2[c]);
+        transpose_cell_lanes(&mut state.r3[c]);
+    }
+
+    let c1_0 = FINAL_SHIFT & 3;
+    let c2_0 = (FINAL_SHIFT * 2) & 3;
+    let c3_0 = (FINAL_SHIFT * 3) & 3;
+    let c1_1 = (1 + FINAL_SHIFT) & 3;
+    let c2_1 = (1 + FINAL_SHIFT * 2) & 3;
+    let c3_1 = (1 + FINAL_SHIFT * 3) & 3;
+    let c1_2 = (2 + FINAL_SHIFT) & 3;
+    let c2_2 = (2 + FINAL_SHIFT * 2) & 3;
+    let c3_2 = (2 + FINAL_SHIFT * 3) & 3;
+    let c1_3 = (3 + FINAL_SHIFT) & 3;
+    let c2_3 = (3 + FINAL_SHIFT * 2) & 3;
+    let c3_3 = (3 + FINAL_SHIFT * 3) & 3;
+
+    for r in 0..8 {
+        let b0 = state.r0[0][r][0].to_le_bytes();
+        let b1 = state.r1[c1_0][r][0].to_le_bytes();
+        let b2 = state.r2[c2_0][r][0].to_le_bytes();
+        let b3 = state.r3[c3_0][r][0].to_le_bytes();
+        let b4 = state.r0[1][r][0].to_le_bytes();
+        let b5 = state.r1[c1_1][r][0].to_le_bytes();
+        let b6 = state.r2[c2_1][r][0].to_le_bytes();
+        let b7 = state.r3[c3_1][r][0].to_le_bytes();
+        let b8 = state.r0[2][r][0].to_le_bytes();
+        let b9 = state.r1[c1_2][r][0].to_le_bytes();
+        let b10 = state.r2[c2_2][r][0].to_le_bytes();
+        let b11 = state.r3[c3_2][r][0].to_le_bytes();
+        let b12 = state.r0[3][r][0].to_le_bytes();
+        let b13 = state.r1[c1_3][r][0].to_le_bytes();
+        let b14 = state.r2[c2_3][r][0].to_le_bytes();
+        let b15 = state.r3[c3_3][r][0].to_le_bytes();
+
+        for g in 0..8 {
+            let off = (g * 8 + r) * 16;
+            let block = [
+                b0[g], b1[g], b2[g], b3[g], b4[g], b5[g], b6[g], b7[g],
+                b8[g], b9[g], b10[g], b11[g], b12[g], b13[g], b14[g], b15[g],
+            ];
+            dst[off..off + 16].copy_from_slice(&block);
         }
     }
 }
@@ -2032,6 +2315,8 @@ fn unpack_xor_lanes<const N: usize>(state: &mut BitsliceState<N>, dst: &mut [u8]
 #[derive(Clone, Copy, Debug)]
 pub struct Aes128 {
     round_keys: [[u8; 16]; 11],
+    /// Rounds 1..=10 pre-XORed with `0x63` to fold the S-box affine constant out of `sub_bytes_lanes`.
+    rk_no_affine: [[u8; 16]; 11],
     round_keys_u16: [[u16; 8]; 11],
 }
 
@@ -2058,6 +2343,7 @@ impl Aes128 {
         }
 
         let mut round_keys = [[0u8; 16]; 11];
+        let mut rk_no_affine = [[0u8; 16]; 11];
         let mut round_keys_u16 = [[0u16; 8]; 11];
         for r in 0..11 {
             for c in 0..4 {
@@ -2066,10 +2352,18 @@ impl Aes128 {
                 round_keys[r][4 * c + 2] = w[4 * r + c][2];
                 round_keys[r][4 * c + 3] = w[4 * r + c][3];
             }
+            if r == 0 {
+                rk_no_affine[0] = round_keys[0];
+            } else {
+                for j in 0..16 {
+                    rk_no_affine[r][j] = round_keys[r][j] ^ 0x63;
+                }
+            }
             round_keys_u16[r] = pack_block_u16(&round_keys[r]);
         }
         Self {
             round_keys,
+            rk_no_affine,
             round_keys_u16,
         }
     }
@@ -2097,29 +2391,218 @@ impl Aes128 {
         unpack_block_u16(&q)
     }
 
-    /// Applies AES-128-CTR in-place over `data` using loop-vectorized 512-block (8 KiB) and
+    /// 2-round CTR constant-prefix collapse for `N * 64` blocks when `(ctr[15] & 63) == 0`.
+    /// Eliminates 15/16 of Round 1 `SubBytes`, 4/4 of Round 1 `MixColumns`, and 12/16 of Round 2
+    /// `SubBytes` while remaining 100% constant-time (branching only on public counter bytes).
+    #[inline]
+    fn pack_ctr_2rounds_collapsed<const N: usize, const CENC64: bool>(
+        &self,
+        state: &mut BitsliceState<N>,
+        mut ctr: [u8; 16],
+    ) -> [u8; 16] {
+        let mut col0_k_lanes = [[0u8; 4]; N];
+        let mut cur_col0_k = [0u8; 4];
+        let mut cur_r2_cols = [0u8; 12];
+
+        for lane in 0..N {
+            let c0 = ctr;
+            ctr = add_ctr_64::<CENC64>(c0);
+
+            // Recompute the single-block constant prefix only when bytes 0..15 change
+            // (at most 2-3 times per 8-lane batch instead of 8 times).
+            if lane == 0 || c0[15] == 0 {
+                let mut q = pack_block_u16(&c0);
+                for b in 0..8 {
+                    q[b] ^= self.round_keys_u16[0][b];
+                }
+                sub_bytes_u16(&mut q);
+                // Zero cell (r3, c3) = bit 15 so byte 15's linear contribution is added cleanly below.
+                for b in 0..8 {
+                    q[b] &= 0x7FFF;
+                    q[b] = shift_rows_u16(q[b]);
+                }
+                mix_columns_u16(&mut q);
+                for b in 0..8 {
+                    q[b] ^= self.round_keys_u16[1][b];
+                }
+                let r1_base = unpack_block_u16(&q);
+                cur_col0_k = [r1_base[0], r1_base[1], r1_base[2], r1_base[3]];
+
+                // Round 2 SubBytes on constant columns 1..=3 (12 cells), stripping affine 0x63
+                // so all 16 cells enter Round 2 MixColumns with uniform `^ 0x63` offset.
+                sub_bytes_u16(&mut q);
+                let r2_base = unpack_block_u16(&q);
+                for j in 0..12 {
+                    cur_r2_cols[j] = r2_base[j + 4] ^ 0x63;
+                }
+            }
+
+            col0_k_lanes[lane] = cur_col0_k;
+
+            // Splat precomputed Round 2 SubBytes outputs into columns 1..=3.
+            for c in 1..4 {
+                let off = (c - 1) * 4;
+                let (v0, v1, v2, v3) = (
+                    cur_r2_cols[off],
+                    cur_r2_cols[off + 1],
+                    cur_r2_cols[off + 2],
+                    cur_r2_cols[off + 3],
+                );
+                for b in 0..8 {
+                    state.r0[c][b][lane] = splat_bit_u64(v0 >> b);
+                    state.r1[c][b][lane] = splat_bit_u64(v1 >> b);
+                    state.r2[c][b][lane] = splat_bit_u64(v2 >> b);
+                    state.r3[c][b][lane] = splat_bit_u64(v3 >> b);
+                }
+            }
+
+            // Pack varying byte 15 into temporary cell state.r0[0] for Round 1 SubBytes.
+            let p15 = ctr_low_byte_planes_64(c0[15], self.round_keys[0][15]);
+            for b in 0..8 {
+                state.r0[0][b][lane] = p15[b];
+            }
+        }
+
+        // Round 1 SubBytes on the single varying cell (exact affine S-box output `v`).
+        sub_bytes_lanes::<N, true>(&mut state.r0[0]);
+
+        // Round 1 ShiftRows + MixColumns + ARK1 on Column 0 only:
+        // varying byte shifted (r3,c3) -> (r3,c0), so MixColumns adds [v, v, xtime(v)^v, xtime(v)].
+        for lane in 0..N {
+            let v0 = state.r0[0][0][lane];
+            let v1 = state.r0[0][1][lane];
+            let v2 = state.r0[0][2][lane];
+            let v3 = state.r0[0][3][lane];
+            let v4 = state.r0[0][4][lane];
+            let v5 = state.r0[0][5][lane];
+            let v6 = state.r0[0][6][lane];
+            let v7 = state.r0[0][7][lane];
+            let v = [v0, v1, v2, v3, v4, v5, v6, v7];
+            let x2 = [v7, v0 ^ v7, v1, v2 ^ v7, v3 ^ v7, v4, v5, v6];
+            let [k0, k1, k2, k3] = col0_k_lanes[lane];
+            for b in 0..8 {
+                state.r0[0][b][lane] = v[b] ^ splat_bit_u64(k0 >> b);
+                state.r1[0][b][lane] = v[b] ^ splat_bit_u64(k1 >> b);
+                state.r2[0][b][lane] = x2[b] ^ v[b] ^ splat_bit_u64(k2 >> b);
+                state.r3[0][b][lane] = x2[b] ^ splat_bit_u64(k3 >> b);
+            }
+        }
+
+        // Round 2 SubBytes on only the 4 varying cells of Column 0 (affine folded into rk2).
+        sub_bytes_lanes::<N, false>(&mut state.r0[0]);
+        sub_bytes_lanes::<N, false>(&mut state.r1[0]);
+        sub_bytes_lanes::<N, false>(&mut state.r2[0]);
+        sub_bytes_lanes::<N, false>(&mut state.r3[0]);
+
+        ctr
+    }
+
+    /// Generates 1,024 bytes (64 blocks) of CTR keystream into `dst` using the bitsliced engine.
+    fn fill_ctr_1024<const CENC64: bool>(&self, counter: &mut [u8; 16], dst: &mut [u8; 1024]) {
+        let mut state = BitsliceState::<1>::zeroed();
+        if (counter[15] & 63) == 0 {
+            *counter = self.pack_ctr_2rounds_collapsed::<1, CENC64>(&mut state, *counter);
+            aes128_rounds_from_r2_mixcol::<1>(&mut state, &self.rk_no_affine);
+            unpack_write_1024::<1>(&mut state, dst);
+        } else {
+            *counter = pack_ctr_ark0_lanes::<1, CENC64>(&mut state, *counter, &self.round_keys[0]);
+            aes128_rounds_lanes::<1>(&mut state, &self.rk_no_affine);
+            unpack_write_1024::<2>(&mut state, dst);
+        }
+    }
+
+    /// Applies AES-128-CTR in-place over `data` using 2-round-collapsed 512-block (8 KiB) and
     /// 64-block (1 KiB) constant-time bitsliced batches.
     fn ctr_apply_mode<const CENC64: bool>(&self, counter: &mut [u8; 16], data: &mut [u8]) {
         let mut offset = 0usize;
 
-        if data.len() >= 8192 {
+        // If the buffer is large enough to amortize alignment, align counter[15] to a multiple
+        // of 64 so every subsequent 8 KiB / 1 KiB batch hits the 2-round-collapsed fast path!
+        let misalign = (counter[15] & 63) as usize;
+        if misalign != 0 && data.len() >= 2048 {
+            let align_bytes = (64 - misalign) * 16;
+            if data.len() - align_bytes >= 1024 {
+                while offset < align_bytes {
+                    let ks = self.encrypt_block(*counter);
+                    if CENC64 {
+                        increment_cenc_counter64(counter);
+                    } else {
+                        increment_ctr_128(counter);
+                    }
+                    xor_bytes_inplace(&mut data[offset..offset + 16], &ks);
+                    offset += 16;
+                }
+            }
+        }
+
+        if data.len() - offset >= 8192 {
             let mut state = BitsliceState::<8>::zeroed();
-            while data.len() - offset >= 8192 {
-                *counter = pack_ctr_ark0_lanes::<8, CENC64>(&mut state, *counter, &self.round_keys[0]);
-                aes128_rounds_lanes::<8>(&mut state, &self.round_keys);
-                unpack_xor_lanes::<8>(&mut state, &mut data[offset..offset + 8192]);
-                offset += 8192;
+            if (counter[15] & 63) == 0 {
+                while data.len() - offset >= 8192 {
+                    *counter = self.pack_ctr_2rounds_collapsed::<8, CENC64>(&mut state, *counter);
+                    aes128_rounds_from_r2_mixcol::<8>(&mut state, &self.rk_no_affine);
+                    unpack_xor_lanes::<8, 1>(&mut state, &mut data[offset..offset + 8192]);
+                    offset += 8192;
+                }
+            } else {
+                while data.len() - offset >= 8192 {
+                    *counter = pack_ctr_ark0_lanes::<8, CENC64>(
+                        &mut state,
+                        *counter,
+                        &self.round_keys[0],
+                    );
+                    aes128_rounds_lanes::<8>(&mut state, &self.rk_no_affine);
+                    unpack_xor_lanes::<8, 2>(&mut state, &mut data[offset..offset + 8192]);
+                    offset += 8192;
+                }
             }
         }
 
         if data.len() - offset >= 1024 {
             let mut state = BitsliceState::<1>::zeroed();
-            while data.len() - offset >= 1024 {
-                *counter = pack_ctr_ark0_lanes::<1, CENC64>(&mut state, *counter, &self.round_keys[0]);
-                aes128_rounds_lanes::<1>(&mut state, &self.round_keys);
-                unpack_xor_lanes::<1>(&mut state, &mut data[offset..offset + 1024]);
-                offset += 1024;
+            if (counter[15] & 63) == 0 {
+                while data.len() - offset >= 1024 {
+                    *counter = self.pack_ctr_2rounds_collapsed::<1, CENC64>(&mut state, *counter);
+                    aes128_rounds_from_r2_mixcol::<1>(&mut state, &self.rk_no_affine);
+                    unpack_xor_lanes::<1, 1>(&mut state, &mut data[offset..offset + 1024]);
+                    offset += 1024;
+                }
+            } else {
+                while data.len() - offset >= 1024 {
+                    *counter = pack_ctr_ark0_lanes::<1, CENC64>(
+                        &mut state,
+                        *counter,
+                        &self.round_keys[0],
+                    );
+                    aes128_rounds_lanes::<1>(&mut state, &self.rk_no_affine);
+                    unpack_xor_lanes::<1, 2>(&mut state, &mut data[offset..offset + 1024]);
+                    offset += 1024;
+                }
             }
+        }
+
+        // For 64..1024 byte tails, a single 64-block bitsliced refill outperforms 4..63 scalar blocks.
+        if data.len() - offset >= 64 {
+            let mut ks = [0u8; 1024];
+            let rem = data.len() - offset;
+            // Only advance counter by the exact number of blocks actually consumed (`rem.div_ceil(16)`).
+            let mut saved_ctr = *counter;
+            let blocks_used = rem.div_ceil(16);
+            self.fill_ctr_1024::<CENC64>(&mut saved_ctr, &mut ks);
+            xor_bytes_inplace(&mut data[offset..], &ks[..rem]);
+            if CENC64 {
+                let lo = u64::from_be_bytes([
+                    counter[8], counter[9], counter[10], counter[11],
+                    counter[12], counter[13], counter[14], counter[15],
+                ])
+                .wrapping_add(blocks_used as u64);
+                counter[8..16].copy_from_slice(&lo.to_be_bytes());
+            } else {
+                *counter = u128::from_be_bytes(*counter)
+                    .wrapping_add(blocks_used as u128)
+                    .to_be_bytes();
+            }
+            return;
         }
 
         while offset < data.len() {
@@ -2130,11 +2613,33 @@ impl Aes128 {
                 increment_ctr_128(counter);
             }
             let chunk_len = (data.len() - offset).min(16);
-            for i in 0..chunk_len {
-                data[offset + i] ^= keystream[i];
-            }
+            xor_bytes_inplace(&mut data[offset..offset + chunk_len], &keystream[..chunk_len]);
             offset += chunk_len;
         }
+    }
+}
+
+/// Word-wide XOR of equal-length slices (`dst[i] ^= src[i]`).
+#[inline]
+fn xor_bytes_inplace(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let mut i = 0usize;
+    let len = dst.len();
+    while i + 8 <= len {
+        let d = u64::from_ne_bytes([
+            dst[i], dst[i + 1], dst[i + 2], dst[i + 3],
+            dst[i + 4], dst[i + 5], dst[i + 6], dst[i + 7],
+        ]);
+        let s = u64::from_ne_bytes([
+            src[i], src[i + 1], src[i + 2], src[i + 3],
+            src[i + 4], src[i + 5], src[i + 6], src[i + 7],
+        ]);
+        dst[i..i + 8].copy_from_slice(&(d ^ s).to_ne_bytes());
+        i += 8;
+    }
+    while i < len {
+        dst[i] ^= src[i];
+        i += 1;
     }
 }
 
@@ -2188,6 +2693,93 @@ fn normalize_cenc_iv(iv: &[u8]) -> Result<[u8; 16], EmeError> {
     }
 }
 
+/// Internal CENC subsample CTR engine operating on a pre-expanded [`Aes128`] key schedule.
+fn cenc_ctr_apply_subsamples_with_cipher(
+    cipher: &Aes128,
+    iv: &[u8],
+    subsamples: &[CencSubsample],
+    sample: &mut [u8],
+) -> Result<(), EmeError> {
+    let mut counter = normalize_cenc_iv(iv)?;
+
+    if subsamples.is_empty() {
+        cipher.ctr_apply_mode::<true>(&mut counter, sample);
+        return Ok(());
+    }
+
+    // Validate exact total length and compute total encrypted bytes before mutating sample.
+    let mut total: usize = 0;
+    let mut remaining_enc: usize = 0;
+    for sub in subsamples {
+        let enc = sub.encrypted_bytes as usize;
+        total = total
+            .checked_add(sub.clear_bytes as usize)
+            .and_then(|t| t.checked_add(enc))
+            .ok_or(EmeError::InvalidSubsampleLayout)?;
+        remaining_enc += enc;
+    }
+    if total != sample.len() {
+        return Err(EmeError::InvalidSubsampleLayout);
+    }
+    if remaining_enc == 0 {
+        return Ok(());
+    }
+
+    let mut pos = 0usize;
+    let mut ks_buf = [0u8; 1024];
+    let mut ks_pos = 0usize;
+    let mut ks_len = 0usize;
+
+    for sub in subsamples {
+        pos += sub.clear_bytes as usize;
+        let enc_len = sub.encrypted_bytes as usize;
+        if enc_len == 0 {
+            continue;
+        }
+        let enc_end = pos + enc_len;
+
+        // Drain any buffered keystream first.
+        if ks_pos < ks_len {
+            let take = (enc_end - pos).min(ks_len - ks_pos);
+            xor_bytes_inplace(&mut sample[pos..pos + take], &ks_buf[ks_pos..ks_pos + take]);
+            pos += take;
+            ks_pos += take;
+            remaining_enc -= take;
+        }
+
+        // Direct in-place bulk path when keystream buffer is empty and current span is >= 1 KiB.
+        if ks_pos == ks_len && enc_end - pos >= 1024 {
+            let bulk_len = ((enc_end - pos) / 1024) * 1024;
+            cipher.ctr_apply_mode::<true>(&mut counter, &mut sample[pos..pos + bulk_len]);
+            pos += bulk_len;
+            remaining_enc -= bulk_len;
+        }
+
+        // Byte-granular streaming keystream across arbitrary subsample boundaries.
+        while pos < enc_end {
+            if ks_pos == ks_len {
+                if remaining_enc >= 64 {
+                    cipher.fill_ctr_1024::<true>(&mut counter, &mut ks_buf);
+                    ks_pos = 0;
+                    ks_len = 1024;
+                } else {
+                    let block = cipher.encrypt_block(counter);
+                    increment_cenc_counter64(&mut counter);
+                    ks_buf[..16].copy_from_slice(&block);
+                    ks_pos = 0;
+                    ks_len = 16;
+                }
+            }
+            let take = (enc_end - pos).min(ks_len - ks_pos);
+            xor_bytes_inplace(&mut sample[pos..pos + take], &ks_buf[ks_pos..ks_pos + take]);
+            pos += take;
+            ks_pos += take;
+            remaining_enc -= take;
+        }
+    }
+    Ok(())
+}
+
 /// Applies ISO/IEC 23001-7 `cenc` AES-128-CTR subsample encryption/decryption in-place.
 ///
 /// - Clear spans are preserved verbatim without advancing the AES-CTR keystream.
@@ -2200,67 +2792,8 @@ pub fn cenc_ctr_apply_subsamples(
     subsamples: &[CencSubsample],
     sample: &mut [u8],
 ) -> Result<(), EmeError> {
-    let mut counter = normalize_cenc_iv(iv)?;
     let cipher = Aes128::new(key);
-
-    if subsamples.is_empty() {
-        cipher.ctr_apply_mode::<true>(&mut counter, sample);
-        return Ok(());
-    }
-
-    // Validate exact total length before mutating sample.
-    let mut total: usize = 0;
-    for sub in subsamples {
-        total = total
-            .checked_add(sub.clear_bytes as usize)
-            .and_then(|t| t.checked_add(sub.encrypted_bytes as usize))
-            .ok_or(EmeError::InvalidSubsampleLayout)?;
-    }
-    if total != sample.len() {
-        return Err(EmeError::InvalidSubsampleLayout);
-    }
-
-    let mut pos = 0usize;
-    let mut ks_block = [0u8; 16];
-    let mut ks_used = 16usize; // forces first block generation on demand
-
-    for sub in subsamples {
-        pos += sub.clear_bytes as usize;
-        let enc_end = pos + (sub.encrypted_bytes as usize);
-
-        // Drain any partially consumed keystream block so bulk path starts block-aligned.
-        if ks_used < 16 && pos < enc_end {
-            let take = (enc_end - pos).min(16 - ks_used);
-            for i in 0..take {
-                sample[pos + i] ^= ks_block[ks_used + i];
-            }
-            pos += take;
-            ks_used += take;
-        }
-
-        // Fast 128-block (2 KiB) and 64-block (1 KiB) parallel constant-time bitsliced CTR path.
-        if ks_used == 16 && enc_end - pos >= 1024 {
-            let bulk_len = ((enc_end - pos) / 1024) * 1024;
-            cipher.ctr_apply_mode::<true>(&mut counter, &mut sample[pos..pos + bulk_len]);
-            pos += bulk_len;
-        }
-
-        // Byte-granular tail preserving continuity across subsample boundaries.
-        while pos < enc_end {
-            if ks_used == 16 {
-                ks_block = cipher.encrypt_block(counter);
-                increment_cenc_counter64(&mut counter);
-                ks_used = 0;
-            }
-            let take = (enc_end - pos).min(16 - ks_used);
-            for i in 0..take {
-                sample[pos + i] ^= ks_block[ks_used + i];
-            }
-            pos += take;
-            ks_used += take;
-        }
-    }
-    Ok(())
+    cenc_ctr_apply_subsamples_with_cipher(&cipher, iv, subsamples, sample)
 }
 
 /// W3C EME `MediaKeySystemAccess` negotiated for ClearKey (`org.w3.clearkey`).
@@ -2326,7 +2859,29 @@ impl MediaKeySystemAccess {
 
     /// Creates a [`MediaKeys`] instance bound to this key system.
     pub fn create_media_keys(&self) -> MediaKeys {
-        MediaKeys { key_system: self.key_system.clone(), next_session_num: 1, keys: BTreeMap::new() }
+        MediaKeys {
+            key_system: self.key_system.clone(),
+            next_session_num: 1,
+            primary_key: None,
+            keys: BTreeMap::new(),
+        }
+    }
+}
+
+/// Raw 128-bit key paired with its pre-expanded constant-time [`Aes128`] schedule.
+#[derive(Clone, Copy, Debug)]
+struct CachedAesKey {
+    raw: [u8; 16],
+    cipher: Aes128,
+}
+
+impl CachedAesKey {
+    #[inline]
+    fn new(raw: [u8; 16]) -> Self {
+        Self {
+            raw,
+            cipher: Aes128::new(&raw),
+        }
     }
 }
 
@@ -2336,7 +2891,8 @@ pub struct MediaKeySession {
     session_id: String,
     session_type: MediaKeySessionType,
     requested_kids: Vec<[u8; 16]>,
-    keys: BTreeMap<[u8; 16], [u8; 16]>,
+    primary_key: Option<([u8; 16], CachedAesKey)>,
+    keys: BTreeMap<[u8; 16], CachedAesKey>,
     closed: bool,
 }
 
@@ -2349,8 +2905,22 @@ impl MediaKeySession {
     #[inline] pub fn requested_kids(&self) -> &[[u8; 16]] { &self.requested_kids }
     /// Returns the number of usable keys loaded into this session.
     #[inline] pub fn key_count(&self) -> usize { self.keys.len() }
+
+    #[inline]
+    fn lookup_cached(&self, kid: &[u8; 16]) -> Option<&CachedAesKey> {
+        if let Some((pkid, ref entry)) = self.primary_key {
+            if pkid == *kid {
+                return Some(entry);
+            }
+        }
+        self.keys.get(kid)
+    }
+
     /// Looks up a 128-bit content key by `kid`.
-    #[inline] pub fn lookup_key(&self, kid: &[u8; 16]) -> Option<&[u8; 16]> { self.keys.get(kid) }
+    #[inline]
+    pub fn lookup_key(&self, kid: &[u8; 16]) -> Option<&[u8; 16]> {
+        self.lookup_cached(kid).map(|k| &k.raw)
+    }
 
     /// Parses `"cenc"` PSSH or `"keyids"` initData and emits a ClearKey JSON license request.
     pub fn generate_request(
@@ -2380,22 +2950,24 @@ impl MediaKeySession {
         };
         self.requested_kids = kids;
 
-        let mut req = String::from("{\"kids\":[");
+        let cap = 36 + self.requested_kids.len() * 25;
+        let mut req = Vec::with_capacity(cap);
+        req.extend_from_slice(b"{\"kids\":[");
         for (i, kid) in self.requested_kids.iter().enumerate() {
             if i > 0 {
-                req.push(',');
+                req.push(b',');
             }
-            req.push('"');
-            req.push_str(&encode_base64url(kid));
-            req.push('"');
+            req.push(b'"');
+            encode_base64url_into(kid, &mut req);
+            req.push(b'"');
         }
-        req.push_str("],\"type\":\"");
+        req.extend_from_slice(b"],\"type\":\"");
         match self.session_type {
-            MediaKeySessionType::Temporary => req.push_str("temporary"),
-            MediaKeySessionType::PersistentLicense => req.push_str("persistent-license"),
+            MediaKeySessionType::Temporary => req.extend_from_slice(b"temporary"),
+            MediaKeySessionType::PersistentLicense => req.extend_from_slice(b"persistent-license"),
         }
-        req.push_str("\"}");
-        Ok(req.into_bytes())
+        req.extend_from_slice(b"\"}");
+        Ok(req)
     }
 
     /// Parses a ClearKey JSON license response and binds all `(kid -> 128-bit key)` pairs.
@@ -2406,12 +2978,16 @@ impl MediaKeySession {
         let pairs = parse_clearkey_license(license_json)?;
         let count = pairs.len();
         for (kid, key) in pairs {
-            self.keys.insert(kid, key);
+            let cached = CachedAesKey::new(key);
+            if self.primary_key.is_none() || matches!(self.primary_key, Some((pk, _)) if pk == kid) {
+                self.primary_key = Some((kid, cached));
+            }
+            self.keys.insert(kid, cached);
         }
         Ok(count)
     }
 
-    /// Decrypts (or encrypts) a `cenc` sample in-place using the key bound to `kid`.
+    /// Decrypts (or encrypts) a `cenc` sample in-place using the pre-expanded key bound to `kid`.
     pub fn decrypt_cenc_sample(
         &self,
         kid: &[u8; 16],
@@ -2422,13 +2998,14 @@ impl MediaKeySession {
         if self.closed {
             return Err(EmeError::SessionClosed);
         }
-        let key = self.keys.get(kid).ok_or(EmeError::UnknownKeyId(*kid))?;
-        cenc_ctr_apply_subsamples(key, iv, subsamples, sample)
+        let cached = self.lookup_cached(kid).ok_or(EmeError::UnknownKeyId(*kid))?;
+        cenc_ctr_apply_subsamples_with_cipher(&cached.cipher, iv, subsamples, sample)
     }
 
     /// Closes the session and wipes loaded keys.
     pub fn close(&mut self) {
         self.closed = true;
+        self.primary_key = None;
         self.keys.clear();
     }
 }
@@ -2438,7 +3015,8 @@ impl MediaKeySession {
 pub struct MediaKeys {
     key_system: String,
     next_session_num: u64,
-    keys: BTreeMap<[u8; 16], [u8; 16]>,
+    primary_key: Option<([u8; 16], CachedAesKey)>,
+    keys: BTreeMap<[u8; 16], CachedAesKey>,
 }
 
 impl MediaKeys {
@@ -2458,6 +3036,7 @@ impl MediaKeys {
             session_id,
             session_type,
             requested_kids: Vec::new(),
+            primary_key: None,
             keys: BTreeMap::new(),
             closed: false,
         }
@@ -2466,14 +3045,17 @@ impl MediaKeys {
     /// Imports all usable keys from an updated [`MediaKeySession`] into the CDM key table.
     pub fn attach_session_keys(&mut self, session: &MediaKeySession) -> usize {
         let mut added = 0;
-        for (&kid, &key) in &session.keys {
-            self.keys.insert(kid, key);
+        for (&kid, &cached) in &session.keys {
+            if self.primary_key.is_none() || matches!(self.primary_key, Some((pk, _)) if pk == kid) {
+                self.primary_key = Some((kid, cached));
+            }
+            self.keys.insert(kid, cached);
             added += 1;
         }
         added
     }
 
-    /// Decrypts a `cenc` video sample in-place using the CDM key table.
+    /// Decrypts a `cenc` video sample in-place using the pre-expanded CDM key table.
     ///
     /// Returns [`EmeError::UnknownKeyId`] if `kid` is not bound.
     pub fn decrypt_cenc_sample(
@@ -2483,8 +3065,16 @@ impl MediaKeys {
         subsamples: &[CencSubsample],
         sample: &mut [u8],
     ) -> Result<(), EmeError> {
-        let key = self.keys.get(kid).ok_or(EmeError::UnknownKeyId(*kid))?;
-        cenc_ctr_apply_subsamples(key, iv, subsamples, sample)
+        let cached = if let Some((pkid, ref entry)) = self.primary_key {
+            if pkid == *kid {
+                entry
+            } else {
+                self.keys.get(kid).ok_or(EmeError::UnknownKeyId(*kid))?
+            }
+        } else {
+            self.keys.get(kid).ok_or(EmeError::UnknownKeyId(*kid))?
+        };
+        cenc_ctr_apply_subsamples_with_cipher(&cached.cipher, iv, subsamples, sample)
     }
 }
 
