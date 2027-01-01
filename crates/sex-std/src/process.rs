@@ -624,7 +624,7 @@ mod pump {
     fn run(slot: u8, mut plan: Plan) {
         let mut buf = vec![0u8; 16 * 1024];
         // Bytes read for the child's stdin that its ring had no room for yet.
-        let mut held: Vec<u8> = Vec::new();
+        let mut held = crate::ring::ByteRing::new();
         let mut round = 0u32;
         while !plan.is_empty() {
             let mut moved = false;
@@ -650,11 +650,11 @@ mod pump {
                         Source::Fd(fd) => crate::sys::read_ready(*fd, &mut buf),
                         Source::Child { slot, err } => match super::pipe_read(*slot, *err, &mut buf, false) { Ok(n) => Some(n), Err(errno::EAGAIN) => None, Err(_) => Some(0) },
                     };
-                    match got { Some(0) => end = true, Some(n) => held.extend_from_slice(&buf[..n]), None => {} }
+                    match got { Some(0) => end = true, Some(n) => held.write_slice(&buf[..n]), None => {} }
                 }
                 if !held.is_empty() {
-                    match relay::put_at(slot as usize, &held) {
-                        Ok(n) => { if n > 0 { held.drain(..n); moved = true; } }
+                    match relay::put_at(slot as usize, held.front_slice()) {
+                        Ok(n) => { if n > 0 { held.discard(n); moved = true; } }
                         Err(_) => end = true,
                     }
                 }

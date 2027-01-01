@@ -78,7 +78,7 @@ fn abort_callers(out: &mut [usize]) -> usize {
     }
     let mut code = [(0usize, 0usize); 4];
     let mut segs = 0;
-    let ehdr = unsafe { core::ptr::addr_of!(__ehdr_start) };
+    let ehdr = core::ptr::addr_of!(__ehdr_start);
     let base = ehdr as usize;
     unsafe {
         if core::slice::from_raw_parts(ehdr, 4) != b"\x7fELF" { return 0; }
@@ -174,6 +174,8 @@ unsafe extern "C" fn start() -> ! {
 /// The environment block the starter handed this run (`console_relay::ENV`): the working
 /// folder, a NUL, then `KEY=VALUE` entries each ended by a NUL. Empty for other runs.
 static ENV_BLOCK: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+/// Byte offset where `KEY=VALUE` entries begin inside `ENV_BLOCK` (right after the cwd NUL).
+static ENV_START: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 fn take_env_block() {
     let mut block = Vec::new();
     let mut piece = vec![0u8; sex_pdx::console_relay::ENV_BYTES];
@@ -185,7 +187,8 @@ fn take_env_block() {
     }
     // The argument line, when it came this way, is no variable of the program's.
     let name = sex_pdx::console_relay::ARGV_NAME;
-    let mut at = block.iter().position(|b| *b == 0).map_or(block.len(), |end| end + 1);
+    let env_start = block.iter().position(|b| *b == 0).map_or(block.len(), |end| end + 1);
+    let mut at = env_start;
     while at < block.len() {
         let end = block[at..].iter().position(|b| *b == 0).map_or(block.len(), |n| at + n);
         if block[at..end].starts_with(name) && block.get(at + name.len()) == Some(&b'=') {
@@ -195,6 +198,7 @@ fn take_env_block() {
         }
         at = end + 1;
     }
+    let _ = ENV_START.set(env_start);
     let _ = ENV_BLOCK.set(block);
 }
 /// The argument line that came with the environment (`console_relay::ARGV_NAME`).
@@ -205,7 +209,8 @@ static ARGV_LINE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 #[no_mangle]
 pub unsafe extern "C" fn sys_sexos_env(at: usize, out: *mut u8, len: usize) -> isize {
     let block = ENV_BLOCK.get().map(|b| b.as_slice()).unwrap_or(&[]);
-    let entries = block.iter().position(|b| *b == 0).map_or(&[][..], |end| &block[end + 1..]);
+    let start = ENV_START.get().copied().unwrap_or(block.len());
+    let entries = block.get(start..).unwrap_or(&[]);
     let rest = entries.get(at..).unwrap_or(&[]);
     let n = rest.len().min(len);
     if n > 0 && !out.is_null() { unsafe { core::ptr::copy_nonoverlapping(rest.as_ptr(), out, n) }; }
@@ -233,7 +238,8 @@ pub unsafe extern "C" fn sys_sexos_chdir(path: *const u8, len: usize) -> i32 {
         Ok(Some(_)) => return -errno::ENOTDIR,
         Err(e) => return errno_of(e),
     }
-    match path::set_cwd(asked) { Ok(_) => 0, Err(_) => -errno::EACCES }
+    path::set_cwd_resolved(to);
+    0
 }
 
 #[no_mangle]
@@ -387,8 +393,17 @@ pub extern "C" fn sys_getpid() -> abi::pid_t { sex_pdx::app_lifecycle::catalog(s
 /// one, otherwise a mix of the time stamp counter. Not for keys or secrets.
 #[no_mangle]
 pub unsafe extern "C" fn sys_read_entropy(buf: *mut u8, len: usize, _flags: u32) -> isize {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static RDRAND_CAP: AtomicU8 = AtomicU8::new(0);
     let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-    let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+    let has_rdrand = match RDRAND_CAP.load(Ordering::Relaxed) {
+        0 => {
+            let yes = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+            RDRAND_CAP.store(1 + yes as u8, Ordering::Relaxed);
+            yes
+        }
+        v => v == 2,
+    };
     let mut state = unsafe { core::arch::x86_64::_rdtsc() } ^ 0x9E37_79B9_7F4A_7C15;
     for chunk in out.chunks_mut(8) {
         let mut v = 0u64;
@@ -692,28 +707,20 @@ impl SocketPairEnd {
                 return (self.rx.writers.load(core::sync::atomic::Ordering::Acquire) == 0).then_some(0);
             }
             let mut hdr = [0u8; 4];
-            for (i, b) in bytes.iter().take(4).enumerate() { hdr[i] = *b; }
+            bytes.peek_at(0, &mut hdr);
             let pkt_len = u32::from_le_bytes(hdr) as usize;
             let avail = bytes.len().saturating_sub(4).min(pkt_len);
             let n = avail.min(out.len());
-            if peek {
-                for (to, b) in out[..n].iter_mut().zip(bytes.iter().skip(4).take(n)) { *to = *b; }
-            } else {
-                bytes.drain(..4);
-                for (to, b) in out[..n].iter_mut().zip(bytes.drain(..n)) { *to = b; }
-                if avail > n { bytes.drain(..(avail - n)); }
+            bytes.peek_at(4, &mut out[..n]);
+            if !peek {
+                bytes.discard(4 + avail);
             }
             return Some(n);
         }
         if bytes.is_empty() {
             return (out.is_empty() || self.rx.writers.load(core::sync::atomic::Ordering::Acquire) == 0).then_some(0);
         }
-        let n = out.len().min(bytes.len());
-        if peek {
-            for (to, b) in out[..n].iter_mut().zip(bytes.iter().take(n)) { *to = *b; }
-        } else {
-            for (to, b) in out.iter_mut().zip(bytes.drain(..n)) { *to = b; }
-        }
+        let n = if peek { bytes.peek_at(0, out) } else { bytes.read_into(out) };
         Some(n)
     }
     fn read(&self, out: &mut [u8], peek: bool) -> isize {
@@ -734,8 +741,8 @@ impl SocketPairEnd {
                 if self.tx.readers.load(core::sync::atomic::Ordering::Acquire) == 0 { return -errno::EPIPE as isize; }
                 let mut bytes = self.tx.bytes.lock().unwrap_or_else(|e| e.into_inner());
                 if PIPE_BYTES.saturating_sub(bytes.len()) >= need {
-                    bytes.extend(&(data.len() as u32).to_le_bytes());
-                    bytes.extend(data);
+                    bytes.write_slice(&(data.len() as u32).to_le_bytes());
+                    bytes.write_slice(data);
                     drop(bytes);
                     crate::net_ready::BELL.ring();
                     return data.len() as isize;
@@ -750,8 +757,7 @@ impl SocketPairEnd {
         while done < data.len() {
             if self.tx.readers.load(core::sync::atomic::Ordering::Acquire) == 0 { return if done > 0 { done as isize } else { -errno::EPIPE as isize }; }
             let mut bytes = self.tx.bytes.lock().unwrap_or_else(|e| e.into_inner());
-            let n = (data.len() - done).min(PIPE_BYTES.saturating_sub(bytes.len()));
-            bytes.extend(&data[done..done + n]);
+            let n = bytes.write_bounded(&data[done..], PIPE_BYTES);
             drop(bytes);
             if n > 0 { crate::net_ready::BELL.ring(); }
             done += n;
@@ -800,7 +806,7 @@ impl EpollState {
 /// A pipe inside this program: what was written and not yet read, and how many ends
 /// of each kind are open.
 struct Pipe {
-    bytes: Mutex<std::collections::VecDeque<u8>>,
+    bytes: Mutex<crate::ring::ByteRing>,
     readers: core::sync::atomic::AtomicUsize,
     writers: core::sync::atomic::AtomicUsize,
 }
@@ -824,9 +830,7 @@ impl PipeEnd {
         if bytes.is_empty() {
             return (out.is_empty() || self.pipe.writers.load(core::sync::atomic::Ordering::Acquire) == 0).then_some(0);
         }
-        let n = out.len().min(bytes.len());
-        for (to, b) in out.iter_mut().zip(bytes.drain(..n)) { *to = b; }
-        Some(n)
+        Some(bytes.read_into(out))
     }
     fn read(&self, out: &mut [u8]) -> isize {
         if self.write { return -errno::EBADF as isize; }
@@ -844,8 +848,7 @@ impl PipeEnd {
         while done < data.len() {
             if self.pipe.readers.load(core::sync::atomic::Ordering::Acquire) == 0 { return if done > 0 { done as isize } else { -errno::EPIPE as isize }; }
             let mut bytes = self.pipe.bytes.lock().unwrap_or_else(|e| e.into_inner());
-            let n = (data.len() - done).min(PIPE_BYTES.saturating_sub(bytes.len()));
-            bytes.extend(&data[done..done + n]);
+            let n = bytes.write_bounded(&data[done..], PIPE_BYTES);
             drop(bytes);
             if n > 0 { crate::net_ready::BELL.ring(); }
             done += n;
@@ -869,8 +872,14 @@ impl PipeEnd {
 pub unsafe extern "C" fn sys_sexos_pipe(fds: *mut i32) -> i32 {
     if fds.is_null() { return -errno::EFAULT; }
     let pipe = Arc::new(Pipe { bytes: Mutex::new(Default::default()), readers: 1.into(), writers: 1.into() });
-    let r = insert(Open::Pipe(Arc::new(PipeEnd { pipe: pipe.clone(), write: false, nonblocking: false.into() })));
-    let w = insert(Open::Pipe(Arc::new(PipeEnd { pipe, write: true, nonblocking: false.into() })));
+    let r = match insert(Open::Pipe(Arc::new(PipeEnd { pipe: pipe.clone(), write: false, nonblocking: false.into() }))) {
+        Ok(fd) => fd,
+        Err(e) => return e,
+    };
+    let w = match insert(Open::Pipe(Arc::new(PipeEnd { pipe, write: true, nonblocking: false.into() }))) {
+        Ok(fd) => fd,
+        Err(e) => { let _ = sys_close(r); return e; }
+    };
     unsafe { *fds = r; *fds.add(1) = w; }
     0
 }
@@ -883,8 +892,8 @@ pub unsafe extern "C" fn sys_sexos_socketpair(domain: i32, kind: i32, protocol: 
     let base = kind & !(0o4000 | 0o2000000);
     if base != 1 && base != 2 { return -errno::EINVAL; }
     let (a, b) = SocketPairEnd::pair(base == 2, kind & 0o4000 != 0);
-    let fd0 = insert(Open::SocketPair(a));
-    let fd1 = insert(Open::SocketPair(b));
+    let fd0 = match insert(Open::SocketPair(a)) { Ok(fd) => fd, Err(e) => return e };
+    let fd1 = match insert(Open::SocketPair(b)) { Ok(fd) => fd, Err(e) => { let _ = sys_close(fd0); return e; } };
     unsafe { *sv = fd0; *sv.add(1) = fd1; }
     0
 }
@@ -892,7 +901,7 @@ pub unsafe extern "C" fn sys_sexos_socketpair(domain: i32, kind: i32, protocol: 
 #[no_mangle]
 pub extern "C" fn sys_sexos_epoll_create1(flags: i32) -> i32 {
     if flags & !0o2000000 != 0 { return -errno::EINVAL; }
-    insert(Open::Epoll(Arc::new(EpollState::new())))
+    match insert(Open::Epoll(Arc::new(EpollState::new()))) { Ok(fd) => fd, Err(e) => e }
 }
 
 #[no_mangle]
@@ -900,9 +909,9 @@ pub extern "C" fn sys_sexos_epoll_ctl(epfd: i32, op: i32, fd: i32, events: u32, 
     if fd < 0 || fd == epfd { return -errno::EINVAL; }
     let ep = {
         let t = table();
-        if !matches!(t.get(fd as usize), Some(Some(_))) { return -errno::EBADF; }
-        match t.get(epfd as usize) {
-            Some(Some(Open::Epoll(e))) => e.clone(),
+        if t.get(fd).is_none() { return -errno::EBADF; }
+        match t.get(epfd) {
+            Some(Open::Epoll(e)) => e.clone(),
             _ => return -errno::EBADF,
         }
     };
@@ -934,32 +943,40 @@ pub extern "C" fn sys_sexos_epoll_ctl(epfd: i32, op: i32, fd: i32, events: u32, 
 pub unsafe extern "C" fn sys_sexos_epoll_wait(epfd: i32, out_events: *mut u32, out_data: *mut u64, maxevents: i32, timeout_ms: i32) -> i32 {
     if maxevents <= 0 { return -errno::EINVAL; }
     if out_events.is_null() || out_data.is_null() { return -errno::EFAULT; }
-    let ep = match table().get(epfd as usize) {
-        Some(Some(Open::Epoll(e))) => e.clone(),
+    let ep = match table().get(epfd) {
+        Some(Open::Epoll(e)) => e.clone(),
         _ => return -errno::EBADF,
     };
     const EPOLLET: u32 = 1 << 31;
     const EPOLLONESHOT: u32 = 1 << 30;
     let began = sex_pdx::get_ticks();
     let mut round = 0u32;
+    let mut armed: Vec<(usize, i32, i16)> = Vec::new();
+    let mut pfds: Vec<abi::pollfd> = Vec::new();
+    let mut scratch = PollScratch::new();
     loop {
         let seen = crate::net_ready::BELL.seen();
         let mut items = ep.items.lock().unwrap_or_else(|e| e.into_inner());
-        let armed: Vec<(usize, i32, i16)> = items.iter().enumerate()
-            .filter(|(_, it)| it.armed)
-            .map(|(i, it)| (i, it.fd, (it.events as i16) & (abi::POLLIN | abi::POLLOUT | abi::POLLERR | abi::POLLHUP)))
-            .collect();
-        let mut pfds: Vec<abi::pollfd> = armed.iter().map(|&(_, fd, ev)| abi::pollfd {
-            fd,
-            events: ev | abi::POLLERR | abi::POLLHUP,
-            revents: 0,
-        }).collect();
-        let n = pfds.len();
-        if n > 0 {
-            let _ = unsafe { sys_poll(pfds.as_mut_ptr(), n, 0) };
+        armed.clear();
+        pfds.clear();
+        for (i, it) in items.iter().enumerate() {
+            if it.armed {
+                let ev = (it.events as i16) & (abi::POLLIN | abi::POLLOUT | abi::POLLERR | abi::POLLHUP);
+                armed.push((i, it.fd, ev));
+                pfds.push(abi::pollfd {
+                    fd: it.fd,
+                    events: ev | abi::POLLERR | abi::POLLHUP,
+                    revents: 0,
+                });
+            }
         }
+        let asks = if !pfds.is_empty() {
+            poll_once(&mut pfds, &mut scratch).1
+        } else {
+            false
+        };
         let mut count = 0usize;
-        for ((idx, _, _), pfd) in armed.into_iter().zip(pfds.into_iter()) {
+        for (&(idx, _, _), pfd) in armed.iter().zip(pfds.iter()) {
             if count >= maxevents as usize { break; }
             let it = &mut items[idx];
             let mask = (it.events & !(EPOLLET | EPOLLONESHOT)) | 0x008 | 0x010;
@@ -980,7 +997,7 @@ pub unsafe extern "C" fn sys_sexos_epoll_wait(epfd: i32, out_events: *mut u32, o
         let spent = sex_pdx::get_ticks().saturating_sub(began);
         if timeout_ms > 0 && spent >= timeout_ms as u64 { return 0; }
         let left = (timeout_ms > 0).then(|| timeout_ms as u64 - spent);
-        match crate::net_ready::round_sleep(round, true, left) {
+        match crate::net_ready::round_sleep(round, asks, left) {
             None => sex_pdx::sys_yield(),
             Some(ms) => crate::net_ready::BELL.sleep(seen, ms),
         }
@@ -992,11 +1009,11 @@ pub unsafe extern "C" fn sys_sexos_epoll_wait(epfd: i32, out_events: *mut u32, o
 /// at its end (or when it cannot be read at all). For streams this library carries.
 pub(crate) fn read_ready(fd: i32, out: &mut [u8]) -> Option<usize> {
     enum Is { File, Pipe(Arc<PipeEnd>), Sock(Arc<net::Sock>), Input, No }
-    let is = match table().get(fd as usize) {
-        Some(Some(Open::File(f))) if f.read => Is::File,
-        Some(Some(Open::Pipe(p))) if !p.write => Is::Pipe(p.clone()),
-        Some(Some(Open::Socket(s))) => Is::Sock(s.clone()),
-        Some(Some(Open::Console(0))) => Is::Input,
+    let is = match table().get(fd) {
+        Some(Open::File(f)) if f.read => Is::File,
+        Some(Open::Pipe(p)) if !p.write => Is::Pipe(p.clone()),
+        Some(Open::Socket(s)) => Is::Sock(s.clone()),
+        Some(Open::Console(0)) => Is::Input,
         _ => Is::No,
     };
     match is {
@@ -1048,17 +1065,17 @@ struct OpenDir {
 #[derive(Default)]
 struct Listing { entries: Option<Vec<files::Entry>>, given: bool }
 fn dir(fd: i32) -> Result<Arc<OpenDir>, i32> {
-    match table().get(fd as usize) {
-        Some(Some(Open::Dir(d))) => Ok(d.clone()),
-        Some(Some(_)) => Err(-errno::ENOTDIR),
-        _ => Err(-errno::EBADF),
+    match table().get(fd) {
+        Some(Open::Dir(d)) => Ok(d.clone()),
+        Some(_) => Err(-errno::ENOTDIR),
+        None => Err(-errno::EBADF),
     }
 }
 fn file(fd: i32) -> Result<Arc<OpenFile>, i32> {
-    match table().get(fd as usize) {
-        Some(Some(Open::File(f))) => Ok(f.clone()),
-        Some(Some(_)) => Err(-errno::EINVAL),
-        _ => Err(-errno::EBADF),
+    match table().get(fd) {
+        Some(Open::File(f)) => Ok(f.clone()),
+        Some(_) => Err(-errno::EINVAL),
+        None => Err(-errno::EBADF),
     }
 }
 
@@ -1067,21 +1084,34 @@ pub(crate) fn file_len(fd: i32) -> Result<u64, i32> {
     file(fd)?.handle.stat().map(|st| st.size).map_err(errno_of)
 }
 
-/// Open descriptors; 0, 1 and 2 are the console.
-static TABLE: Mutex<Vec<Option<Open>>> = Mutex::new(Vec::new());
+impl Open {
+    fn dup(&self) -> Open {
+        match self {
+            Open::Console(n) => Open::Console(*n),
+            Open::File(f) => Open::File(f.clone()),
+            Open::Socket(s) => Open::Socket(s.clone()),
+            Open::Pipe(p) => Open::Pipe(p.clone()),
+            Open::SocketPair(s) => Open::SocketPair(s.clone()),
+            Open::Epoll(e) => Open::Epoll(e.clone()),
+            Open::Event(e) => Open::Event(e.clone()),
+            Open::Dir(d) => Open::Dir(d.clone()),
+        }
+    }
+}
 
-fn table() -> std::sync::MutexGuard<'static, Vec<Option<Open>>> {
+/// Open descriptors; 0, 1 and 2 are the console.
+static TABLE: Mutex<crate::fd_table::FdTable<Open>> = Mutex::new(crate::fd_table::FdTable::new());
+
+fn table() -> std::sync::MutexGuard<'static, crate::fd_table::FdTable<Open>> {
     let mut t = TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    if t.is_empty() { t.extend([Some(Open::Console(0)), Some(Open::Console(1)), Some(Open::Console(2))]); }
+    if t.is_uninitialized() {
+        t.init_stdio(Open::Console(0), Open::Console(1), Open::Console(2));
+    }
     t
 }
 
-fn insert(open: Open) -> i32 {
-    let mut t = table();
-    match t.iter().position(Option::is_none) {
-        Some(i) => { t[i] = Some(open); i as i32 }
-        None => { t.push(Some(open)); (t.len() - 1) as i32 }
-    }
+fn insert(open: Open) -> Result<i32, i32> {
+    table().insert(open).ok_or(-errno::EMFILE)
 }
 
 /// Files' answer as an error number.
@@ -1136,9 +1166,9 @@ fn open_from(from: Option<&OpenDir>, p: &[u8], flags: i32) -> i32 {
             let (handle, rights) = if folder { (handle, limit) } else {
                 match handle.open_at(b"", h::DIR | limit) { Ok((all, _)) => (all, limit), Err(_) => (handle, h::READ) }
             };
-            insert(Open::Dir(Arc::new(OpenDir { handle, rights, listing: Mutex::default() })))
+            match insert(Open::Dir(Arc::new(OpenDir { handle, rights, listing: Mutex::default() }))) { Ok(fd) => fd, Err(e) => e }
         }
-        Ok((handle, _)) => insert(Open::File(Arc::new(OpenFile::new(handle, read, write, flags & abi::O_APPEND != 0)))),
+        Ok((handle, _)) => match insert(Open::File(Arc::new(OpenFile::new(handle, read, write, flags & abi::O_APPEND != 0)))) { Ok(fd) => fd, Err(e) => e },
         Err(e) => errno_of(e),
     }
 }
@@ -1156,9 +1186,9 @@ pub unsafe extern "C" fn sys_opendir(name: *const c_char) -> i32 { unsafe { sys_
 pub extern "C" fn sys_close(fd: i32) -> i32 {
     // Taken out under the lock, dropped after it: closing the last descriptor of a
     // file or folder tells Files, and that must not hold up other descriptors.
-    let closed = match table().get_mut(fd as usize) {
-        Some(slot @ Some(_)) => slot.take(),
-        _ => return failed(-errno::EBADF),
+    let closed = match table().remove(fd) {
+        Some(entry) => entry,
+        None => return failed(-errno::EBADF),
     };
     drop(closed);
     0
@@ -1169,13 +1199,13 @@ pub unsafe extern "C" fn sys_read(fd: i32, buf: *mut u8, len: usize) -> isize {
     let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
     let f = {
         let t = table();
-        match t.get(fd as usize) {
-            Some(Some(Open::Console(0))) => None,
-            Some(Some(Open::File(f))) if f.read => Some(f.clone()),
-            Some(Some(Open::Socket(s))) => { let s = s.clone(); drop(t); return failed(net::recv(&s, out, false)); }
-            Some(Some(Open::Pipe(p))) => { let p = p.clone(); drop(t); return failed(p.read(out)); }
-            Some(Some(Open::SocketPair(s))) => { let s = s.clone(); drop(t); return failed(s.read(out, false)); }
-            Some(Some(Open::Event(e))) => { let e = e.clone(); drop(t); return failed(event_read(&e, out)); }
+        match t.get(fd) {
+            Some(Open::Console(0)) => None,
+            Some(Open::File(f)) if f.read => Some(f.clone()),
+            Some(Open::Socket(s)) => { let s = s.clone(); drop(t); return failed(net::recv(&s, out, false)); }
+            Some(Open::Pipe(p)) => { let p = p.clone(); drop(t); return failed(p.read(out)); }
+            Some(Open::SocketPair(s)) => { let s = s.clone(); drop(t); return failed(s.read(out, false)); }
+            Some(Open::Event(e)) => { let e = e.clone(); drop(t); return failed(event_read(&e, out)); }
             _ => return failed(-errno::EBADF as isize),
         }
     };
@@ -1192,13 +1222,13 @@ pub unsafe extern "C" fn sys_write(fd: i32, buf: *const u8, len: usize) -> isize
     let data = unsafe { core::slice::from_raw_parts(buf, len) };
     let f = {
         let t = table();
-        match t.get(fd as usize) {
-            Some(Some(Open::Console(n @ (1 | 2)))) => { let n = *n; drop(t); console::write(n - 1, data); return len as isize; }
-            Some(Some(Open::File(f))) if f.write => f.clone(),
-            Some(Some(Open::Socket(s))) => { let s = s.clone(); drop(t); return failed(net::send(&s, data)); }
-            Some(Some(Open::Pipe(p))) => { let p = p.clone(); drop(t); return failed(p.write(data)); }
-            Some(Some(Open::SocketPair(s))) => { let s = s.clone(); drop(t); return failed(s.write(data)); }
-            Some(Some(Open::Event(e))) => { let e = e.clone(); drop(t); return failed(event_write(&e, data)); }
+        match t.get(fd) {
+            Some(Open::Console(n @ (1 | 2))) => { let n = *n; drop(t); console::write(n - 1, data); return len as isize; }
+            Some(Open::File(f)) if f.write => f.clone(),
+            Some(Open::Socket(s)) => { let s = s.clone(); drop(t); return failed(net::send(&s, data)); }
+            Some(Open::Pipe(p)) => { let p = p.clone(); drop(t); return failed(p.write(data)); }
+            Some(Open::SocketPair(s)) => { let s = s.clone(); drop(t); return failed(s.write(data)); }
+            Some(Open::Event(e)) => { let e = e.clone(); drop(t); return failed(event_write(&e, data)); }
             _ => return failed(-errno::EBADF as isize),
         }
     };
@@ -1254,22 +1284,22 @@ pub extern "C" fn sys_lseek(fd: i32, offset: isize, whence: i32) -> isize {
 
 #[no_mangle]
 pub unsafe extern "C" fn sys_fstat(fd: i32, out: *mut stat) -> i32 {
-    let held = match table().get(fd as usize) {
-        Some(Some(Open::File(f))) => Ok(f.clone()),
-        Some(Some(Open::Dir(d))) => Err(d.clone()),
-        Some(Some(Open::Console(_))) => {
+    let held = match table().get(fd) {
+        Some(Open::File(f)) => Ok(f.clone()),
+        Some(Open::Dir(d)) => Err(d.clone()),
+        Some(Open::Console(_)) => {
             let mut s: stat = unsafe { core::mem::zeroed() };
             s.st_mode = abi::S_IFCHR | 0o620;
             unsafe { *out = s; }
             return 0;
         }
-        Some(Some(Open::Socket(_))) => {
+        Some(Open::Socket(_)) => {
             let mut s: stat = unsafe { core::mem::zeroed() };
             s.st_mode = abi::S_IFSOCK | 0o777;
             unsafe { *out = s; }
             return 0;
         }
-        Some(Some(Open::Pipe(_) | Open::Event(_))) => {
+        Some(Open::Pipe(_) | Open::Event(_)) => {
             let mut s: stat = unsafe { core::mem::zeroed() };
             s.st_mode = abi::S_IFIFO | 0o600;
             unsafe { *out = s; }
@@ -1410,11 +1440,15 @@ pub extern "C" fn sys_sexos_flock(fd: i32, op: i32) -> i32 {
 pub unsafe extern "C" fn sys_sexos_canonical(name: *const c_char, out: *mut u8, len: usize) -> isize {
     if name.is_null() || out.is_null() { return -(errno::EFAULT as isize); }
     let asked = unsafe { CStr::from_ptr(name) }.to_bytes();
-    let shown = match crate::fs::canonical(asked) {
-        Ok(p) => p.into_os_string().into_encoded_bytes(),
+    let p = match path::resolve(asked) {
+        Ok(p) => p,
+        Err(path::Refused::AboveFolder) => return -(errno::EACCES as isize),
+        Err(path::Refused::NotUtf8OrNul) => return -(errno::EINVAL as isize),
+    };
+    let shown = match crate::fs::canonical_from_resolved(asked, &p) {
+        Ok(path_buf) => path_buf.into_os_string().into_encoded_bytes(),
         Err(e) => return -(e.raw_os_error().unwrap_or(if e.kind() == std::io::ErrorKind::PermissionDenied { errno::EACCES } else { errno::EINVAL }) as isize),
     };
-    let p = match path::resolve(asked) { Ok(p) => p, Err(_) => return -(errno::EACCES as isize) };
     if !p.is_empty() { if let Err(e) = files::stat(&p) { return errno_of(e) as isize; } }
     if shown.len() + 1 > len { return -(errno::ERANGE as isize); }
     unsafe { core::ptr::copy_nonoverlapping(shown.as_ptr(), out, shown.len()); *out.add(shown.len()) = 0; }
@@ -1438,15 +1472,10 @@ pub const AT_REMOVEDIR: i32 = 0x200;
 /// `name` cleaned for a walk down from a folder: `.` drops out, `x/..` cancels, and a
 /// `..` with nothing before it is refused.
 fn below(name: &[u8]) -> Result<Vec<u8>, i32> {
-    let mut parts: Vec<&[u8]> = Vec::new();
-    for part in name.split(|b| *b == b'/') {
-        match part {
-            b"" | b"." => {}
-            b".." => if parts.pop().is_none() { return Err(-errno::EACCES); },
-            p => parts.push(p),
-        }
-    }
-    Ok(parts.join(&b'/'))
+    path::resolve_below(name).map_err(|e| match e {
+        path::Refused::AboveFolder => -errno::EACCES,
+        path::Refused::NotUtf8OrNul => -errno::EINVAL,
+    })
 }
 /// Where an `*at` call's path starts, and the path from there.
 unsafe fn at(dirfd: i32, name: *const c_char) -> Result<(Option<Arc<OpenDir>>, Vec<u8>), i32> {
@@ -1504,7 +1533,7 @@ pub unsafe extern "C" fn sys_renameat(from_fd: i32, from: *const c_char, to_fd: 
 /// Makes everything the program wrote durable (Files commits all of it at once).
 #[no_mangle]
 pub extern "C" fn sys_fsync(fd: i32) -> i32 {
-    if !matches!(table().get(fd as usize), Some(Some(_))) { return -errno::EBADF; }
+    if table().get(fd).is_none() { return -errno::EBADF; }
     files::sync().map_or_else(errno_of, |_| 0)
 }
 #[no_mangle]
@@ -1540,79 +1569,62 @@ pub unsafe extern "C" fn sys_pwrite(fd: i32, buf: *const u8, len: usize, offset:
 }
 
 #[no_mangle]
-pub extern "C" fn sys_isatty(fd: i32) -> i32 { matches!(table().get(fd as usize), Some(Some(Open::Console(_)))) as i32 }
+pub extern "C" fn sys_isatty(fd: i32) -> i32 { matches!(table().get(fd), Some(Open::Console(_))) as i32 }
 
 /// The console's terminal mode (`sex_pdx::console_relay::RAW`, `NO_ECHO`,
 /// `NO_SIGNALS`) for the C library's termios: `mode` < 0 asks, else sets it. Returns the
 /// mode (before, when setting), `-ENOTTY` for a descriptor that is not the console.
 #[no_mangle]
 pub extern "C" fn sys_console_mode(fd: i32, mode: i32) -> i32 {
-    if !matches!(table().get(fd as usize), Some(Some(Open::Console(_)))) { return -errno::ENOTTY; }
+    if !matches!(table().get(fd), Some(Open::Console(_))) { return -errno::ENOTTY; }
     let before = console::mode() as i32;
     if mode >= 0 { console::set_mode(mode as u8); }
     before
 }
 #[no_mangle]
 pub extern "C" fn sys_dup(fd: i32) -> i32 {
-    let copy = match table().get(fd as usize) {
-        Some(Some(Open::Console(n))) => Open::Console(*n),
-        Some(Some(Open::File(f))) => Open::File(f.clone()),
-        Some(Some(Open::Socket(s))) => Open::Socket(s.clone()),
-        Some(Some(Open::Pipe(p))) => Open::Pipe(p.clone()),
-        Some(Some(Open::SocketPair(s))) => Open::SocketPair(s.clone()),
-        Some(Some(Open::Epoll(e))) => Open::Epoll(e.clone()),
-        Some(Some(Open::Event(e))) => Open::Event(e.clone()),
-        Some(Some(Open::Dir(d))) => Open::Dir(d.clone()),
-        _ => return failed(-errno::EBADF),
-    };
-    insert(copy)
+    let mut t = table();
+    let Some(copy) = t.get(fd).map(Open::dup) else { return failed(-errno::EBADF) };
+    failed(t.insert(copy).ok_or(-errno::EMFILE).unwrap_or_else(|e| e))
 }
 
 #[no_mangle]
 pub extern "C" fn sys_fcntl(fd: i32, cmd: i32, arg: i32) -> i32 {
     // F_DUPFD (0) and F_DUPFD_CLOEXEC (1030, how CPython's os.dup asks): a copy on
-    // the lowest free number at or above `arg`.
+    // the lowest free number at or above `arg`, in O(1) without temporary dups.
     if cmd == 0 || cmd == 1030 {
-        let mut below = Vec::new();
-        let d = loop {
-            let d = sys_dup(fd);
-            if d < 0 || d >= arg {
-                break d;
-            }
-            below.push(d);
-        };
-        for b in below {
-            sys_close(b);
-        }
-        return d;
+        let mut t = table();
+        let Some(copy) = t.get(fd).map(Open::dup) else { return failed(-errno::EBADF); };
+        return failed(match t.insert_at_least(arg, copy) {
+            Ok(d) => d,
+            Err(crate::fd_table::InsertAtError::Invalid) => -errno::EINVAL,
+            Err(crate::fd_table::InsertAtError::TooMany) => -errno::EMFILE,
+        });
     }
-    if let Some(Some(Open::Event(e))) = table().get(fd as usize) {
-        return match cmd {
+    let t = table();
+    match t.get(fd) {
+        Some(Open::Event(e)) => match cmd {
             abi::F_GETFL => if e.nonblocking() { abi::O_NONBLOCK } else { 0 },
             abi::F_SETFL => { e.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
             _ => 0,
-        };
-    }
-    if let Some(Some(Open::Pipe(p))) = table().get(fd as usize) {
-        return match cmd {
+        },
+        Some(Open::Pipe(p)) => match cmd {
             abi::F_GETFL => if p.nonblocking() { abi::O_NONBLOCK } else { 0 },
             abi::F_SETFL => { p.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
             _ => 0,
-        };
-    }
-    if let Some(Some(Open::SocketPair(s))) = table().get(fd as usize) {
-        return match cmd {
+        },
+        Some(Open::SocketPair(s)) => match cmd {
             abi::F_GETFL => if s.nonblocking() { abi::O_NONBLOCK } else { 0 },
             abi::F_SETFL => { s.set_nonblocking(arg & abi::O_NONBLOCK != 0); 0 }
             _ => 0,
-        };
-    }
-    let entry = table().get(fd as usize).map(|o| o.as_ref().map(|o| match o { Open::Socket(s) => Some(s.clone()), _ => None }));
-    match (entry, cmd) {
-        (Some(Some(Some(s))), abi::F_GETFL) => if net::nonblocking(&s) { abi::O_NONBLOCK } else { 0 },
-        (Some(Some(Some(s))), abi::F_SETFL) => { net::set_nonblocking(&s, arg & abi::O_NONBLOCK != 0); 0 }
-        (Some(Some(_)), _) => 0,
-        _ => failed(-errno::EBADF),
+        },
+        Some(Open::Socket(s)) => match cmd {
+            abi::F_GETFL => { let s = s.clone(); drop(t); if net::nonblocking(&s) { abi::O_NONBLOCK } else { 0 } }
+            abi::F_SETFL => { let s = s.clone(); drop(t); net::set_nonblocking(&s, arg & abi::O_NONBLOCK != 0); 0 }
+            _ => 0,
+        },
+        Some(_) => 0,
+        None => failed(-errno::EBADF),
     }
 }
 
@@ -1628,17 +1640,20 @@ pub extern "C" fn sys_errno() -> i32 { unsafe { ERRNO } }
 // ---- sockets (see net.rs) -------------------------------------------------------------------
 
 fn sock(fd: i32) -> Result<Arc<net::Sock>, i32> {
-    match table().get(fd as usize) {
-        Some(Some(Open::Socket(s))) => Ok(s.clone()),
-        Some(Some(_)) => Err(-errno::ENOTSOCK),
-        _ => Err(-errno::EBADF),
+    match table().get(fd) {
+        Some(Open::Socket(s)) => Ok(s.clone()),
+        Some(_) => Err(-errno::ENOTSOCK),
+        None => Err(-errno::EBADF),
     }
 }
 macro_rules! on_sock { ($fd:expr, $s:ident => $body:expr) => { failed(match sock($fd) { Ok($s) => $body, Err(e) => e as _ }) } }
 
 #[no_mangle]
 pub extern "C" fn sys_socket(domain: i32, kind: i32, protocol: i32) -> i32 {
-    failed(match net::socket(domain, kind, protocol) { Ok(s) => insert(Open::Socket(Arc::new(s))), Err(e) => e })
+    failed(match net::socket(domain, kind, protocol) {
+        Ok(s) => insert(Open::Socket(Arc::new(s))).unwrap_or_else(|e| e),
+        Err(e) => e,
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_bind(s: i32, addr: *const abi::sockaddr, len: abi::socklen_t) -> i32 { on_sock!(s, k => unsafe { net::bind(&k, addr, len) }) }
@@ -1655,16 +1670,29 @@ pub unsafe extern "C" fn sys_tls_start(s: i32, host: *const u8, len: usize) -> i
 pub unsafe extern "C" fn sys_connect(s: i32, addr: *const abi::sockaddr, len: abi::socklen_t) -> i32 { on_sock!(s, k => unsafe { net::connect(&k, addr, len) }) }
 #[no_mangle]
 pub unsafe extern "C" fn sys_accept(s: i32, addr: *mut abi::sockaddr, len: *mut abi::socklen_t) -> i32 {
-    on_sock!(s, k => match unsafe { net::accept(&k, addr, len) } { Ok(new) => insert(Open::Socket(Arc::new(new))), Err(e) => e })
+    on_sock!(s, k => match unsafe { net::accept(&k, addr, len) } {
+        Ok(new) => insert(Open::Socket(Arc::new(new))).unwrap_or_else(|e| e),
+        Err(e) => e,
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_recv(s: i32, buf: *mut u8, len: usize, flags: i32) -> isize {
     let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
-    if let Some(Some(Open::SocketPair(sp))) = table().get(s as usize).map(|o| o.as_ref().map(|e| e)) {
-        let sp = sp.clone();
-        return failed(sp.read(out, flags & abi::MSG_PEEK != 0));
-    }
-    on_sock!(s, k => net::recv(&k, out, flags & abi::MSG_PEEK != 0))
+    let target = {
+        let t = table();
+        match t.get(s) {
+            Some(Open::Socket(k)) => Ok(k.clone()),
+            Some(Open::SocketPair(sp)) => Err(Ok(sp.clone())),
+            Some(_) => Err(Err(-errno::ENOTSOCK)),
+            None => Err(Err(-errno::EBADF)),
+        }
+    };
+    let peek = flags & abi::MSG_PEEK != 0;
+    failed(match target {
+        Ok(k) => net::recv(&k, out, peek),
+        Err(Ok(sp)) => sp.read(out, peek),
+        Err(Err(e)) => e as isize,
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_recvfrom(s: i32, buf: *mut u8, len: usize, flags: i32, addr: *mut abi::sockaddr, alen: *mut abi::socklen_t) -> isize {
@@ -1677,11 +1705,20 @@ pub unsafe extern "C" fn sys_recvfrom(s: i32, buf: *mut u8, len: usize, flags: i
 #[no_mangle]
 pub unsafe extern "C" fn sys_send(s: i32, buf: *const core::ffi::c_void, len: usize, _flags: i32) -> isize {
     let data = unsafe { core::slice::from_raw_parts(buf as *const u8, len) };
-    if let Some(Some(Open::SocketPair(sp))) = table().get(s as usize).map(|o| o.as_ref().map(|e| e)) {
-        let sp = sp.clone();
-        return failed(sp.write(data));
-    }
-    on_sock!(s, k => net::send(&k, data))
+    let target = {
+        let t = table();
+        match t.get(s) {
+            Some(Open::Socket(k)) => Ok(k.clone()),
+            Some(Open::SocketPair(sp)) => Err(Ok(sp.clone())),
+            Some(_) => Err(Err(-errno::ENOTSOCK)),
+            None => Err(Err(-errno::EBADF)),
+        }
+    };
+    failed(match target {
+        Ok(k) => net::send(&k, data),
+        Err(Ok(sp)) => sp.write(data),
+        Err(Err(e)) => e as isize,
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_sendto(s: i32, buf: *const core::ffi::c_void, len: usize, _flags: i32, addr: *const abi::sockaddr, alen: abi::socklen_t) -> isize {
@@ -1694,11 +1731,20 @@ pub unsafe extern "C" fn sys_sendto(s: i32, buf: *const core::ffi::c_void, len: 
 }
 #[no_mangle]
 pub extern "C" fn sys_shutdown(s: i32, how: i32) -> i32 {
-    if let Some(Some(Open::SocketPair(sp))) = table().get(s as usize).map(|o| o.as_ref().map(|e| e)) {
-        let sp = sp.clone();
-        return failed(sp.shutdown(how));
-    }
-    on_sock!(s, k => net::shutdown(&k, how))
+    let target = {
+        let t = table();
+        match t.get(s) {
+            Some(Open::Socket(k)) => Ok(k.clone()),
+            Some(Open::SocketPair(sp)) => Err(Ok(sp.clone())),
+            Some(_) => Err(Err(-errno::ENOTSOCK)),
+            None => Err(Err(-errno::EBADF)),
+        }
+    };
+    failed(match target {
+        Ok(k) => net::shutdown(&k, how),
+        Err(Ok(sp)) => sp.shutdown(how),
+        Err(Err(e)) => e,
+    })
 }
 #[no_mangle]
 pub unsafe extern "C" fn sys_getpeername(s: i32, addr: *mut abi::sockaddr, len: *mut abi::socklen_t) -> i32 { on_sock!(s, k => unsafe { net::peer_name(&k, addr, len) }) }
@@ -1713,7 +1759,7 @@ pub extern "C" fn sys_ioctl(s: i32, cmd: i32, argp: *mut core::ffi::c_void) -> i
     // The console's size in cells, as `struct winsize` (rows, columns, then pixels, 0).
     const TIOCGWINSZ: i32 = 0x5413;
     if cmd == TIOCGWINSZ {
-        if !matches!(table().get(s as usize), Some(Some(Open::Console(_)))) { return -errno::ENOTTY; }
+        if !matches!(table().get(s), Some(Open::Console(_))) { return -errno::ENOTTY; }
         if argp.is_null() { return -errno::EFAULT; }
         let (cols, rows, _) = console::size();
         unsafe { *(argp as *mut [u16; 4]) = [rows, cols, 0, 0]; }
@@ -1722,8 +1768,99 @@ pub extern "C" fn sys_ioctl(s: i32, cmd: i32, argp: *mut core::ffi::c_void) -> i
     if cmd != abi::FIONBIO { return failed(-errno::EINVAL); }
     if argp.is_null() { return failed(-errno::EFAULT); }
     let on = unsafe { *(argp as *const i32) } != 0;
-    if let Some(Some(Open::Event(e))) = table().get(s as usize) { e.set_nonblocking(on); return 0; }
-    on_sock!(s, k => { net::set_nonblocking(&k, on); 0 })
+    let t = table();
+    match t.get(s) {
+        Some(Open::Event(e)) => { e.set_nonblocking(on); 0 }
+        Some(Open::Socket(k)) => { let k = k.clone(); drop(t); net::set_nonblocking(&k, on); 0 }
+        Some(_) => failed(-errno::ENOTSOCK),
+        None => failed(-errno::EBADF),
+    }
+}
+
+enum PollItem {
+    Skip,
+    Invalid,
+    Sock(Arc<net::Sock>, usize),
+    Pipe(Arc<PipeEnd>),
+    SocketPair(Arc<SocketPairEnd>),
+    Event(Arc<crate::net_ready::EventFd>),
+    Input,
+    Output,
+    Other,
+}
+
+struct PollScratch {
+    items: Vec<PollItem>,
+    socks: Vec<Arc<net::Sock>>,
+    hints: Vec<Option<u8>>,
+}
+
+impl PollScratch {
+    fn new() -> Self {
+        Self { items: Vec::new(), socks: Vec::new(), hints: Vec::new() }
+    }
+}
+
+/// Evaluates one poll pass with a single `TABLE` lock acquisition and O(1) hint
+/// indexing (eliminating 2*N locks, 7 per-round Vec allocations, and O(S^2) scans).
+fn poll_once(fds: &mut [abi::pollfd], scratch: &mut PollScratch) -> (i32, bool) {
+    scratch.items.clear();
+    scratch.socks.clear();
+    {
+        let t = table();
+        for p in fds.iter() {
+            let item = if p.fd < 0 {
+                PollItem::Skip
+            } else {
+                match t.get(p.fd) {
+                    Some(Open::Socket(s)) => {
+                        let idx = scratch.socks.len();
+                        let s = s.clone();
+                        scratch.socks.push(s.clone());
+                        PollItem::Sock(s, idx)
+                    }
+                    Some(Open::Pipe(end)) => PollItem::Pipe(end.clone()),
+                    Some(Open::SocketPair(sp)) => PollItem::SocketPair(sp.clone()),
+                    Some(Open::Event(e)) => PollItem::Event(e.clone()),
+                    Some(Open::Console(0)) => PollItem::Input,
+                    Some(Open::Console(_)) => PollItem::Output,
+                    Some(_) => PollItem::Other,
+                    None => PollItem::Invalid,
+                }
+            };
+            scratch.items.push(item);
+        }
+    }
+    if scratch.socks.len() >= 2 {
+        scratch.hints.resize(scratch.socks.len(), None);
+        net::hints_into(&scratch.socks, &mut scratch.hints);
+    } else {
+        scratch.hints.clear();
+    }
+    let mut count = 0i32;
+    let mut asks = false;
+    for (p, item) in fds.iter_mut().zip(scratch.items.iter()) {
+        p.revents = match item {
+            PollItem::Skip => 0,
+            PollItem::Invalid => abi::POLLNVAL,
+            PollItem::Sock(s, idx) => {
+                asks = true;
+                let hint = scratch.hints.get(*idx).copied().flatten();
+                net::ready_hinted(s, p.events, hint)
+            }
+            PollItem::Pipe(end) => if end.ready() { p.events & if end.write { abi::POLLOUT } else { abi::POLLIN } } else { 0 },
+            PollItem::SocketPair(sp) => sp.poll_events() & (p.events | abi::POLLERR | abi::POLLHUP),
+            PollItem::Event(e) => {
+                let c = e.count();
+                (if c > 0 { p.events & abi::POLLIN } else { 0 }) | (if c < crate::net_ready::EVENT_MAX { p.events & abi::POLLOUT } else { 0 })
+            }
+            PollItem::Input => { asks = true; if p.events & abi::POLLIN != 0 && console::input_ready() { abi::POLLIN } else { 0 } }
+            PollItem::Output => p.events & abi::POLLOUT,
+            PollItem::Other => p.events & (abi::POLLIN | abi::POLLOUT),
+        };
+        if p.revents != 0 { count += 1; }
+    }
+    (count, asks)
 }
 
 /// Waits until one of `fds` is ready or `timeout` milliseconds pass (-1: no limit).
@@ -1741,46 +1878,11 @@ pub unsafe extern "C" fn sys_poll(fds: *mut abi::pollfd, n: abi::nfds_t, timeout
     let fds = unsafe { core::slice::from_raw_parts_mut(fds, n) };
     let began = sex_pdx::get_ticks();
     let mut round = 0u32;
+    let mut scratch = PollScratch::new();
     crate::net_ready::STATS[crate::net_ready::STAT_POLLS].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     loop {
         let seen = crate::net_ready::BELL.seen();
-        let mut count = 0;
-        let mut asks = false;
-        // Every socket's flow in one call to the network service, not one or two each.
-        let socks: Vec<Arc<net::Sock>> = fds.iter().filter_map(|p| match table().get(p.fd as usize) { Some(Some(Open::Socket(s))) if p.fd >= 0 => Some(s.clone()), _ => None }).collect();
-        let hints = { let refs: Vec<&net::Sock> = socks.iter().map(|s| &**s).collect(); net::hints(&refs) };
-        let hint_of = |s: &Arc<net::Sock>| socks.iter().position(|x| Arc::ptr_eq(x, s)).and_then(|i| hints[i]);
-        for p in fds.iter_mut() {
-            p.revents = if p.fd < 0 { 0 } else {
-                enum Is { Sock(Arc<net::Sock>), Pipe(Arc<PipeEnd>), SocketPair(Arc<SocketPairEnd>), Event(Arc<crate::net_ready::EventFd>), Input, Output, Other }
-                let entry = table().get(p.fd as usize).map(|o| o.as_ref().map(|o| match o {
-                    Open::Socket(s) => Is::Sock(s.clone()),
-                    Open::Pipe(p) => Is::Pipe(p.clone()),
-                    Open::SocketPair(sp) => Is::SocketPair(sp.clone()),
-                    Open::Event(e) => Is::Event(e.clone()),
-                    Open::Console(0) => Is::Input,
-                    Open::Console(_) => Is::Output,
-                    _ => Is::Other,
-                }));
-                match entry {
-                    Some(Some(Is::Sock(s))) => { asks = true; net::ready_hinted(&s, p.events, hint_of(&s)) }
-                    Some(Some(Is::Pipe(end))) => if end.ready() { p.events & if end.write { abi::POLLOUT } else { abi::POLLIN } } else { 0 },
-                    Some(Some(Is::SocketPair(sp))) => {
-                        let ev = sp.poll_events();
-                        ev & (p.events | abi::POLLERR | abi::POLLHUP)
-                    }
-                    Some(Some(Is::Event(e))) => {
-                        let c = e.count();
-                        (if c > 0 { p.events & abi::POLLIN } else { 0 }) | (if c < crate::net_ready::EVENT_MAX { p.events & abi::POLLOUT } else { 0 })
-                    }
-                    Some(Some(Is::Input)) => { asks = true; if p.events & abi::POLLIN != 0 && console::input_ready() { abi::POLLIN } else { 0 } }
-                    Some(Some(Is::Output)) => p.events & abi::POLLOUT,
-                    Some(Some(Is::Other)) => p.events & (abi::POLLIN | abi::POLLOUT),
-                    _ => abi::POLLNVAL,
-                }
-            };
-            if p.revents != 0 { count += 1; }
-        }
+        let (count, asks) = poll_once(fds, &mut scratch);
         if count > 0 || timeout == 0 { return count; }
         let spent = sex_pdx::get_ticks().saturating_sub(began);
         if timeout > 0 && spent >= timeout as u64 { return 0; }
@@ -1796,7 +1898,10 @@ pub unsafe extern "C" fn sys_poll(fds: *mut abi::pollfd, n: abi::nfds_t, timeout
 /// An eventfd (Linux's rules, `net_ready::EventFd`): mio wakes a polling thread with one.
 #[no_mangle]
 pub extern "C" fn sys_eventfd(initial: u64, flags: i16) -> i32 {
-    insert(Open::Event(Arc::new(crate::net_ready::EventFd::new(initial, flags))))
+    match insert(Open::Event(Arc::new(crate::net_ready::EventFd::new(initial, flags)))) {
+        Ok(fd) => fd,
+        Err(e) => failed(e),
+    }
 }
 
 /// Reads an eventfd's count as 8 bytes, waiting for one above 0 unless non-blocking.

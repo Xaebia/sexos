@@ -54,8 +54,11 @@ impl Layout {
         let (mut loads, mut dynamic, mut tls, mut size) = (Vec::new(), None, None, 0usize);
         for i in 0..phnum {
             let p = phoff.checked_add(i * 56).ok_or(bad("program headers"))?;
-            let get = |at: usize| size_at(file, p + at).ok_or(bad("program headers"));
-            let (kind, flags) = (u32_at(file, p).ok_or(bad("program headers"))?, u32_at(file, p + 4).ok_or(bad("program headers"))?);
+            let get = |at: usize| size_at(file, p.checked_add(at).ok_or(bad("program headers"))?).ok_or(bad("program headers"));
+            let (kind, flags) = (
+                u32_at(file, p).ok_or(bad("program headers"))?,
+                u32_at(file, p.checked_add(4).ok_or(bad("program headers"))?).ok_or(bad("program headers"))?,
+            );
             let (offset, vaddr, filesz, memsz, align) = (get(8)?, get(16)?, get(32)?, get(40)?, get(48)?);
             let end = vaddr.checked_add(memsz).filter(|e| *e <= MAX_IMAGE).ok_or(bad("a segment past the image limit"))?;
             match kind {
@@ -107,12 +110,33 @@ impl Layout {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GnuHash {
+    nbuckets: usize,
+    symoffset: u32,
+    bloom_size: usize,
+    bloom_shift: u32,
+    bloom_at: usize,
+    buckets_at: usize,
+    chains_at: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SysvHash {
+    nbuckets: usize,
+    nchain: usize,
+    buckets_at: usize,
+    chains_at: usize,
+}
+
 /// The dynamic table, read from the loaded image. Offsets are from the image's start.
 #[derive(Debug, Clone, Default)]
 pub struct Dynamic {
     symtab: usize,
     strtab: Range<usize>,
     pub symbols: usize,
+    gnu_hash: Option<GnuHash>,
+    sysv_hash: Option<SysvHash>,
     rela: Range<usize>,
     jmprel: Range<usize>,
     relr: Range<usize>,
@@ -196,15 +220,36 @@ impl Dynamic {
         for at in [d.init, d.fini].into_iter().flatten() { if !layout.holds(at, 1) { return Err(bad("DT_INIT or DT_FINI outside the image")); } }
         d.symtab = symtab.unwrap_or(0);
         // How many symbols: the hash table says; without one, the string table that
-        // linkers put right after the symbols.
-        d.symbols = if symtab.is_none() { 0 } else if let Some(h) = hash {
-            u32_at(image, h + 4).ok_or(bad("hash table"))? as usize
-        } else if let Some(g) = gnu_hash {
-            gnu_count(image, g).ok_or(bad("GNU hash table"))?
-        } else {
-            d.strtab.start.checked_sub(d.symtab).map_or(0, |n| n / 24)
+        // linkers put right after the symbols. Also parse validated O(1) hash tables.
+        let parsed_gnu = match gnu_hash {
+            Some(g) if symtab.is_some() => Some(parse_gnu_hash(image, layout, g).ok_or(bad("GNU hash table"))?),
+            _ => None,
         };
+        let parsed_sysv = match hash {
+            Some(h) if symtab.is_some() => {
+                let nchain = u32_at(image, h.checked_add(4).ok_or(bad("hash table"))?).ok_or(bad("hash table"))? as usize;
+                let table = parse_sysv_hash(image, layout, h, nchain);
+                Some((nchain, table))
+            }
+            _ => None,
+        };
+        d.symbols = if symtab.is_none() { 0 }
+            else if let Some((nchain, _)) = parsed_sysv { nchain }
+            else if let Some((count, _)) = parsed_gnu { count }
+            else { d.strtab.start.checked_sub(d.symtab).map_or(0, |n| n / 24) };
         if d.symbols > 0 && !layout.holds(d.symtab, d.symbols.checked_mul(24).ok_or(bad("symbol table"))?) { return Err(bad("symbol table")); }
+        if let Some((_, Some(g))) = parsed_gnu {
+            if (g.symoffset as usize) <= d.symbols
+                && d.symbols.checked_sub(g.symoffset as usize).and_then(|n| n.checked_mul(4)).is_some_and(|len| layout.holds(g.chains_at, len))
+            {
+                d.gnu_hash = Some(g);
+            }
+        }
+        if d.gnu_hash.is_none() {
+            if let Some((_, Some(s))) = parsed_sysv {
+                d.sysv_hash = Some(s);
+            }
+        }
         Ok(d)
     }
     fn string<'a>(&self, image: &'a [u8], at: usize) -> Option<&'a [u8]> {
@@ -219,13 +264,77 @@ impl Dynamic {
         let (info, shndx, value) = (*image.get(at + 4).ok_or(bad.clone())?, u16_at(image, at + 6).ok_or(bad.clone())?, size_at(image, at + 8).ok_or(bad)?);
         Ok(Symbol { name, value, defined: shndx != 0, weak: info >> 4 == 2, local: info >> 4 == 0, tls: info & 0xF == 6 })
     }
-    /// The symbol this object gives others under `name`.
+    /// The symbol this object gives others under `name`. Uses O(1) `DT_GNU_HASH`
+    /// (with 64-bit Bloom filter) or `DT_HASH` when populated, falling back to a
+    /// linear scan only for objects without a populated hash table.
     pub fn export<'a>(&self, image: &'a [u8], name: &[u8]) -> Option<Symbol<'a>> {
+        if let Some(g) = self.gnu_hash {
+            return self.export_gnu(image, g, name);
+        }
+        if let Some(s) = self.sysv_hash {
+            return self.export_sysv(image, s, name);
+        }
+        self.export_linear(image, name)
+    }
+    fn export_linear<'a>(&self, image: &'a [u8], name: &[u8]) -> Option<Symbol<'a>> {
         (1..self.symbols as u32).filter_map(|i| self.symbol(image, i).ok()).find(|s| s.defined && !s.local && s.name == name)
+    }
+    fn export_gnu<'a>(&self, image: &'a [u8], g: GnuHash, name: &[u8]) -> Option<Symbol<'a>> {
+        let h = gnu_hash_bytes(name);
+        let bloom_idx = (h as usize / 64) % g.bloom_size;
+        let bloom_word = u64_at(image, g.bloom_at + bloom_idx * 8)?;
+        let bit1 = (h as u64) & 63;
+        let bit2 = (h as u64).checked_shr(g.bloom_shift).unwrap_or(0) & 63;
+        let mask = (1u64 << bit1) | (1u64 << bit2);
+        if bloom_word & mask != mask {
+            return None;
+        }
+        let mut idx = u32_at(image, g.buckets_at + (h as usize % g.nbuckets) * 4)?;
+        if idx < g.symoffset {
+            return None;
+        }
+        let target = h | 1;
+        let mut steps = 0usize;
+        while (idx as usize) < self.symbols && steps < self.symbols {
+            let chain = u32_at(image, g.chains_at + (idx - g.symoffset) as usize * 4)?;
+            if (chain | 1) == target {
+                if let Ok(s) = self.symbol(image, idx) {
+                    if s.defined && !s.local && s.name == name {
+                        return Some(s);
+                    }
+                }
+            }
+            if chain & 1 != 0 {
+                break;
+            }
+            idx = idx.checked_add(1)?;
+            steps += 1;
+        }
+        None
+    }
+    fn export_sysv<'a>(&self, image: &'a [u8], s: SysvHash, name: &[u8]) -> Option<Symbol<'a>> {
+        let h = sysv_hash_bytes(name);
+        let mut idx = u32_at(image, s.buckets_at + (h as usize % s.nbuckets) * 4)?;
+        let limit = s.nchain.min(self.symbols);
+        let mut steps = 0usize;
+        while idx != 0 && (idx as usize) < limit && steps < limit {
+            if let Ok(sym) = self.symbol(image, idx) {
+                if sym.defined && !sym.local && sym.name == name {
+                    return Some(sym);
+                }
+            }
+            idx = u32_at(image, s.chains_at + idx as usize * 4)?;
+            steps += 1;
+        }
+        None
     }
     /// The libraries this object says it needs, by name.
     pub fn needed<'a>(&'a self, image: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a { self.needed.iter().filter_map(move |at| self.string(image, *at)) }
     pub fn soname<'a>(&self, image: &'a [u8]) -> Option<&'a [u8]> { self.string(image, self.soname?) }
+    /// Lower-bound estimate of relocation entries for pre-sizing loader buffers.
+    pub fn relocation_hint(&self) -> usize {
+        self.rela.len() / 24 + self.jmprel.len() / 24 + self.relr.len() / 8
+    }
 
     /// Every relocation: `visit(where, what)`. Each target is eight bytes of data inside
     /// the image, never code.
@@ -262,29 +371,115 @@ impl Dynamic {
             if entry & 1 == 0 {
                 let at = usize::try_from(entry).map_err(|_| Error::Format("RELR table"))?;
                 one(at)?;
-                next = at + 8;
+                next = at.checked_add(8).ok_or(Error::Format("RELR table"))?;
             } else {
-                for bit in 0..63 { if entry >> (bit + 1) & 1 != 0 { one(next + bit * 8)?; } }
-                next += 63 * 8;
+                let mut bits = entry >> 1;
+                while bits != 0 {
+                    let bit = bits.trailing_zeros() as usize;
+                    let target_at = next.checked_add(bit * 8).ok_or(Error::Format("RELR table"))?;
+                    one(target_at)?;
+                    bits &= bits - 1;
+                }
+                next = next.checked_add(63 * 8).ok_or(Error::Format("RELR table"))?;
             }
         }
         Ok(())
     }
 }
 
-/// How many symbols a `DT_GNU_HASH` table covers: one past the last in its last chain.
-fn gnu_count(image: &[u8], at: usize) -> Option<usize> {
-    let (buckets, first, bloom) = (u32_at(image, at)? as usize, u32_at(image, at + 4)? as usize, u32_at(image, at + 8)? as usize);
-    let bucket_at = at.checked_add(16)?.checked_add(bloom.checked_mul(8)?)?;
-    let chain_at = bucket_at.checked_add(buckets.checked_mul(4)?)?;
-    let mut last = 0usize;
-    for b in 0..buckets { last = last.max(u32_at(image, bucket_at + b * 4)? as usize); }
-    if last < first { return Some(first); }
-    loop {
-        let hash = u32_at(image, chain_at.checked_add((last - first).checked_mul(4)?)?)?;
-        if hash & 1 != 0 { return Some(last + 1); }
-        last += 1;
+#[inline]
+fn gnu_hash_bytes(name: &[u8]) -> u32 {
+    let mut h = 5381u32;
+    for &b in name {
+        h = h.wrapping_mul(33).wrapping_add(b as u32);
     }
+    h
+}
+
+#[inline]
+fn sysv_hash_bytes(name: &[u8]) -> u32 {
+    let mut h = 0u32;
+    for &b in name {
+        h = (h << 4).wrapping_add(b as u32);
+        let g = h & 0xF000_0000;
+        if g != 0 {
+            h ^= g >> 24;
+        }
+        h &= !g;
+    }
+    h
+}
+
+/// How many symbols a `DT_GNU_HASH` table covers (one past the last in its last chain),
+/// plus a validated O(1) lookup handle when populated.
+fn parse_gnu_hash(image: &[u8], layout: &Layout, at: usize) -> Option<(usize, Option<GnuHash>)> {
+    let buckets = u32_at(image, at)? as usize;
+    let first = u32_at(image, at.checked_add(4)?)? as usize;
+    let bloom = u32_at(image, at.checked_add(8)?)? as usize;
+    let bloom_shift = u32_at(image, at.checked_add(12)?)?;
+    let bloom_at = at.checked_add(16)?;
+    let bloom_bytes = bloom.checked_mul(8)?;
+    let bucket_at = bloom_at.checked_add(bloom_bytes)?;
+    let bucket_bytes = buckets.checked_mul(4)?;
+    let chain_at = bucket_at.checked_add(bucket_bytes)?;
+    let mut last = 0usize;
+    for b in 0..buckets {
+        last = last.max(u32_at(image, bucket_at.checked_add(b * 4)?)? as usize);
+    }
+    let count = if last < first {
+        first
+    } else {
+        loop {
+            let hash = u32_at(image, chain_at.checked_add(last.checked_sub(first)?.checked_mul(4)?)?)?;
+            if hash & 1 != 0 {
+                break last.checked_add(1)?;
+            }
+            last = last.checked_add(1)?;
+        }
+    };
+    let handle = (buckets > 0
+        && bloom > 0
+        && last >= first
+        && layout.holds(bloom_at, bloom_bytes)
+        && layout.holds(bucket_at, bucket_bytes)
+        && count.checked_sub(first).and_then(|n| n.checked_mul(4)).is_some_and(|len| layout.holds(chain_at, len)))
+    .then_some(GnuHash {
+        nbuckets: buckets,
+        symoffset: first as u32,
+        bloom_size: bloom,
+        bloom_shift,
+        bloom_at,
+        buckets_at: bucket_at,
+        chains_at: chain_at,
+    });
+    Some((count, handle))
+}
+
+/// Validates a `DT_HASH` (SysV) table for O(1) lookup; returns `None` if unpopulated
+/// (e.g. a minimal test header with all-zero buckets) so `export` falls back safely.
+fn parse_sysv_hash(image: &[u8], layout: &Layout, at: usize, nchain: usize) -> Option<SysvHash> {
+    let nbuckets = u32_at(image, at)? as usize;
+    if nbuckets == 0 || nchain == 0 {
+        return None;
+    }
+    let buckets_at = at.checked_add(8)?;
+    let bucket_bytes = nbuckets.checked_mul(4)?;
+    let chains_at = buckets_at.checked_add(bucket_bytes)?;
+    let chain_bytes = nchain.checked_mul(4)?;
+    if !layout.holds(buckets_at, bucket_bytes) || !layout.holds(chains_at, chain_bytes) {
+        return None;
+    }
+    let mut populated = false;
+    for b in 0..nbuckets {
+        let v = u32_at(image, buckets_at.checked_add(b * 4)?)? as usize;
+        if v >= nchain {
+            return None;
+        }
+        if v != 0 {
+            populated = true;
+        }
+    }
+    populated.then_some(SysvHash { nbuckets, nchain, buckets_at, chains_at })
 }
 
 #[cfg(test)]

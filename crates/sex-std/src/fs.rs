@@ -67,17 +67,30 @@ pub fn canonical(path: &[u8]) -> io::Result<PathBuf> {
         crate::path::Refused::AboveFolder => io::Error::from(io::ErrorKind::PermissionDenied),
         crate::path::Refused::NotUtf8OrNul => io::Error::from(io::ErrorKind::InvalidInput),
     })?;
+    canonical_from_resolved(path, &r)
+}
+
+/// Formats an already-resolved path into its canonical spelling without resolving twice.
+pub(crate) fn canonical_from_resolved(path: &[u8], r: &[u8]) -> io::Result<PathBuf> {
     // A path the person granted this run (`@/absolute/path`) stays one: Files
     // names it that way, and `..` never climbs out of it. A relative path from a granted
     // working folder is one too.
-    if path.starts_with(b"@/") && path.split(|b| *b == b'/').any(|p| p == b"..") { return Err(io::Error::from(io::ErrorKind::PermissionDenied)); }
-    if r.first() == Some(&b'@') {
-        let rest = r.strip_prefix(b"@").unwrap_or(&r);
-        let rest = rest.strip_prefix(b"/").unwrap_or(rest);
-        return Ok(PathBuf::from(format!("@/{}", String::from_utf8_lossy(rest))));
+    if path.starts_with(b"@/") && path.split(|b| *b == b'/').any(|p| p == b"..") {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
-    let mut s = String::from("/");
-    s.push_str(&String::from_utf8_lossy(&r));
+    if r.first() == Some(&b'@') {
+        let rest = r.strip_prefix(b"@").unwrap_or(r);
+        let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+        let lossy = String::from_utf8_lossy(rest);
+        let mut s = String::with_capacity(2 + lossy.len());
+        s.push_str("@/");
+        s.push_str(&lossy);
+        return Ok(PathBuf::from(s));
+    }
+    let lossy = String::from_utf8_lossy(r);
+    let mut s = String::with_capacity(1 + lossy.len());
+    s.push('/');
+    s.push_str(&lossy);
     Ok(PathBuf::from(s))
 }
 
