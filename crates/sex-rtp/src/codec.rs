@@ -161,7 +161,8 @@ impl Packetizer for Vp9 {
     fn packetize(&mut self, frame: &[u8], mtu: usize) -> Vec<Vec<u8>> {
         let pid = self.picture_id & 0x7fff;
         self.picture_id = self.picture_id.wrapping_add(1) & 0x7fff;
-        let mut out = Vec::new();
+        let est_room = mtu.saturating_sub(3).max(1);
+        let mut out = Vec::with_capacity(frame.len().div_ceil(est_room).max(1));
         let mut off = 0;
         while off < frame.len() || out.is_empty() {
             let first = off == 0;
@@ -279,31 +280,88 @@ impl Depacketizer for Vp9 {
 #[derive(Default)]
 pub struct H264 {
     buf: Vec<u8>,
-    fu: Option<Vec<u8>>,
+    /// Active FU-A start offset in `buf` (including `[0, 0, 0, 1, nal_hdr]`) and 5-bit NAL type.
+    fu_start: Option<(usize, u8)>,
     keyframe: bool,
     last_ts: Option<u32>,
 }
 
-/// Split an Annex B stream into NAL units (start codes 00 00 01 or 00 00 00 01).
-pub fn annexb_nals(d: &[u8]) -> Vec<&[u8]> {
-    let mut starts = Vec::new();
-    let mut i = 0;
-    while i + 3 <= d.len() {
-        if d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 {
-            starts.push(i + 3);
+/// Find the index of the next `[0, 0, 1]` start code at or after `i` using 16-byte SWAR zero-byte scanning.
+#[inline]
+fn find_start_code(d: &[u8], mut i: usize) -> Option<usize> {
+    let len = d.len();
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    while i + 3 <= len {
+        let mut advance = 0usize;
+        for chunk in d[i..].chunks_exact(16) {
+            let w0 = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let w1 = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+            ]);
+            let z0 = w0.wrapping_sub(LO) & !w0 & HI;
+            let z1 = w1.wrapping_sub(LO) & !w1 & HI;
+            if (z0 | z1) == 0 {
+                advance += 16;
+            } else {
+                advance += if z0 != 0 {
+                    (z0.trailing_zeros() >> 3) as usize
+                } else {
+                    8 + (z1.trailing_zeros() >> 3) as usize
+                };
+                break;
+            }
+        }
+        i += advance;
+        if i + 3 > len {
+            break;
+        }
+        if d[i] != 0 {
+            i += 1;
+            continue;
+        }
+        if d[i + 1] == 0 {
+            while i + 2 < len && d[i + 2] == 0 {
+                i += 1;
+            }
+            if i + 2 < len && d[i + 2] == 1 {
+                return Some(i);
+            }
             i += 3;
         } else {
-            i += 1;
+            i += 2;
         }
     }
-    let mut v = Vec::new();
-    for (k, &s) in starts.iter().enumerate() {
-        let mut e = starts.get(k + 1).map_or(d.len(), |&n| n - 3);
-        while e > s && d[e - 1] == 0 && k + 1 < starts.len() {
-            e -= 1;
-        }
-        if e > s {
-            v.push(&d[s..e]);
+    None
+}
+
+/// Split an Annex B stream into NAL units (start codes 00 00 01 or 00 00 00 01).
+pub fn annexb_nals(d: &[u8]) -> Vec<&[u8]> {
+    let mut v = Vec::with_capacity(4);
+    let Some(mut sc) = find_start_code(d, 0) else {
+        return v;
+    };
+    loop {
+        let s = sc + 3;
+        match find_start_code(d, s) {
+            Some(next_sc) => {
+                let mut e = next_sc;
+                while e > s && d[e - 1] == 0 {
+                    e -= 1;
+                }
+                if e > s {
+                    v.push(&d[s..e]);
+                }
+                sc = next_sc;
+            }
+            None => {
+                if d.len() > s {
+                    v.push(&d[s..]);
+                }
+                break;
+            }
         }
     }
     v
@@ -311,16 +369,23 @@ pub fn annexb_nals(d: &[u8]) -> Vec<&[u8]> {
 
 impl Packetizer for H264 {
     fn packetize(&mut self, frame: &[u8], mtu: usize) -> Vec<Vec<u8>> {
-        let nals: Vec<&[u8]> = annexb_nals(frame).into_iter().filter(|n| !matches!(n[0] & 0x1f, 9)).collect();
-        let mut out = Vec::new();
-        let mut stap: Vec<&[u8]> = Vec::new();
-        let flush = |stap: &mut Vec<&[u8]>, out: &mut Vec<Vec<u8>>| {
+        let mut out = Vec::with_capacity(frame.len() / mtu.max(1) + 2);
+        let mut stap: Vec<&[u8]> = Vec::with_capacity(4);
+        let mut stap_bytes = 1usize; // 1-byte STAP-A header
+        let flush = |stap: &mut Vec<&[u8]>, stap_bytes: &mut usize, out: &mut Vec<Vec<u8>>| {
             match stap.len() {
                 0 => {}
-                1 => out.push(stap[0].into()),
+                1 => out.push(stap[0].to_vec()),
                 _ => {
-                    let nri = stap.iter().map(|n| n[0] & 0x60).max().unwrap();
-                    let mut p = Vec::from([nri | 24]);
+                    let mut nri = 0u8;
+                    for n in stap.iter() {
+                        let c = n[0] & 0x60;
+                        if c > nri {
+                            nri = c;
+                        }
+                    }
+                    let mut p = Vec::with_capacity(*stap_bytes);
+                    p.push(nri | 24);
                     for n in stap.iter() {
                         p.extend_from_slice(&(n.len() as u16).to_be_bytes());
                         p.extend_from_slice(n);
@@ -329,34 +394,72 @@ impl Packetizer for H264 {
                 }
             }
             stap.clear();
+            *stap_bytes = 1;
         };
-        for nal in nals {
-            if nal.len() == 1 || nal.len() <= mtu.min(u16::MAX as usize) {
-                let size = 1 + stap.iter().map(|n| 2 + n.len()).sum::<usize>() + 2 + nal.len();
-                if size > mtu {
-                    flush(&mut stap, &mut out);
+        let mut sc = match find_start_code(frame, 0) {
+            Some(x) => x,
+            None => return out,
+        };
+        loop {
+            let s = sc + 3;
+            let (next_opt, e) = match find_start_code(frame, s) {
+                Some(next_sc) => {
+                    let mut e = next_sc;
+                    while e > s && frame[e - 1] == 0 {
+                        e -= 1;
+                    }
+                    (Some(next_sc), e)
                 }
-                stap.push(nal);
-                continue;
+                None => (None, frame.len()),
+            };
+            if e > s {
+                let nal = &frame[s..e];
+                if (nal[0] & 0x1f) != 9 {
+                    if nal.len() == 1 || nal.len() <= mtu.min(u16::MAX as usize) {
+                        if stap_bytes + 2 + nal.len() > mtu {
+                            flush(&mut stap, &mut stap_bytes, &mut out);
+                        }
+                        stap.push(nal);
+                        stap_bytes += 2 + nal.len();
+                    } else {
+                        flush(&mut stap, &mut stap_bytes, &mut out);
+                        let (hdr, body) = (nal[0], &nal[1..]);
+                        let room = mtu.saturating_sub(2).max(1);
+                        let n_chunks = body.len().div_ceil(room);
+                        let fua_hdr0 = (hdr & 0xe0) | 28;
+                        let nal_ty = hdr & 0x1f;
+                        for (i, c) in body.chunks(room).enumerate() {
+                            let mut p = Vec::with_capacity(2 + c.len());
+                            p.push(fua_hdr0);
+                            p.push(
+                                if i == 0 { 0x80 } else { 0 }
+                                    | if i + 1 == n_chunks { 0x40 } else { 0 }
+                                    | nal_ty,
+                            );
+                            p.extend_from_slice(c);
+                            out.push(p);
+                        }
+                    }
+                }
             }
-            flush(&mut stap, &mut out);
-            let (hdr, body) = (nal[0], &nal[1..]);
-            let room = mtu.saturating_sub(2).max(1);
-            let chunks: Vec<&[u8]> = body.chunks(room).collect();
-            for (i, c) in chunks.iter().enumerate() {
-                let mut p = Vec::with_capacity(2 + c.len());
-                p.push(hdr & 0xe0 | 28);
-                p.push(if i == 0 { 0x80 } else { 0 } | if i + 1 == chunks.len() { 0x40 } else { 0 } | hdr & 0x1f);
-                p.extend_from_slice(c);
-                out.push(p);
+            match next_opt {
+                Some(next_sc) => sc = next_sc,
+                None => break,
             }
         }
-        flush(&mut stap, &mut out);
+        flush(&mut stap, &mut stap_bytes, &mut out);
         out
     }
 }
 
 impl H264 {
+    #[inline]
+    fn abort_fu(&mut self) {
+        if let Some((start, _)) = self.fu_start.take() {
+            self.buf.truncate(start);
+        }
+    }
+
     fn nal(&mut self, n: &[u8]) -> bool {
         if n.is_empty() {
             return true;
@@ -368,6 +471,7 @@ impl H264 {
         if matches!(n[0] & 0x1f, 5 | 7) {
             self.keyframe = true;
         }
+        self.buf.reserve(4 + n.len());
         self.buf.extend_from_slice(&[0, 0, 0, 1]);
         self.buf.extend_from_slice(n);
         true
@@ -377,7 +481,7 @@ impl H264 {
 impl Depacketizer for H264 {
     fn reset(&mut self) {
         self.buf = Vec::new();
-        self.fu = None;
+        self.fu_start = None;
         self.keyframe = false;
         self.last_ts = None;
     }
@@ -394,13 +498,13 @@ impl Depacketizer for H264 {
         let t = p.first()? & 0x1f;
         match t {
             1..=23 => {
-                self.fu = None;
+                self.abort_fu();
                 if !self.nal(p) {
                     return None;
                 }
             }
             24 => {
-                self.fu = None;
+                self.abort_fu();
                 let mut d = &p[1..];
                 while d.len() >= 2 {
                     let n = u16::from_be_bytes([d[0], d[1]]) as usize;
@@ -417,43 +521,45 @@ impl Depacketizer for H264 {
                 let (s, e) = (p[1] & 0x80 != 0, p[1] & 0x40 != 0);
                 // RFC 6184 5.8: S and E bits MUST NOT both be set in the same FU-A header.
                 if s && e {
-                    self.fu = None;
+                    self.abort_fu();
                     return None;
                 }
+                let nal_ty = p[1] & 0x1f;
                 let frag = &p[2..];
                 if s {
+                    self.abort_fu();
                     if 5usize.saturating_add(frag.len()) > MAX_FRAME_BYTES.saturating_sub(self.buf.len()) {
                         self.reset();
                         return None;
                     }
-                    let mut v = Vec::with_capacity(1 + frag.len());
-                    v.push(p[0] & 0xe0 | p[1] & 0x1f);
-                    v.extend_from_slice(frag);
-                    self.fu = Some(v);
-                } else if let Some(v) = self.fu.as_mut() {
-                    if (v[0] & 0x1f) != (p[1] & 0x1f) {
-                        self.fu = None;
+                    let start = self.buf.len();
+                    let nal_hdr = (p[0] & 0xe0) | nal_ty;
+                    self.buf.reserve(5 + frag.len());
+                    self.buf.extend_from_slice(&[0, 0, 0, 1, nal_hdr]);
+                    self.buf.extend_from_slice(frag);
+                    self.fu_start = Some((start, nal_ty));
+                } else if let Some((_, active_ty)) = self.fu_start {
+                    if active_ty != nal_ty {
+                        self.abort_fu();
                         return None;
                     }
-                    let used = self.buf.len().saturating_add(4).saturating_add(v.len());
-                    if frag.len() > MAX_FRAME_BYTES.saturating_sub(used) {
+                    if frag.len() > MAX_FRAME_BYTES.saturating_sub(self.buf.len()) {
                         self.reset();
                         return None;
                     }
-                    v.extend_from_slice(frag);
-                }
-                if e {
-                    if let Some(v) = self.fu.take() {
-                        if !self.nal(&v) {
-                            return None;
+                    self.buf.extend_from_slice(frag);
+                    if e {
+                        if matches!(active_ty, 5 | 7) {
+                            self.keyframe = true;
                         }
+                        self.fu_start = None;
                     }
                 }
             }
             _ => {}
         }
         if marker {
-            self.fu = None;
+            self.abort_fu();
             self.last_ts = None;
             if !self.buf.is_empty() {
                 let key = core::mem::take(&mut self.keyframe);

@@ -24,7 +24,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use hmac::{Hmac, Mac};
 use p256::ecdh::EphemeralSecret;
-use p256::ecdsa::signature::{Signer, Verifier};
+use p256::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
 use p256::ecdsa::{Signature, VerifyingKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::PublicKey;
@@ -188,6 +188,9 @@ impl SrtpKeys {
 
 /// TLS 1.2 PRF, P_SHA256 (RFC 5246 5).
 pub fn prf(secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) {
+    if out.is_empty() {
+        return;
+    }
     let mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).unwrap();
     let mut a = {
         let mut m = mac.clone();
@@ -195,16 +198,19 @@ pub fn prf(secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) {
         m.update(seed);
         m.finalize().into_bytes()
     };
-    for chunk in out.chunks_mut(32) {
+    let mut chunks = out.chunks_mut(32).peekable();
+    while let Some(chunk) = chunks.next() {
         let mut m = mac.clone();
         m.update(&a);
         m.update(label);
         m.update(seed);
         let b = m.finalize().into_bytes();
         chunk.copy_from_slice(&b[..chunk.len()]);
-        let mut m = mac.clone();
-        m.update(&a);
-        a = m.finalize().into_bytes();
+        if chunks.peek().is_some() {
+            let mut m = mac.clone();
+            m.update(&a);
+            a = m.finalize().into_bytes();
+        }
     }
 }
 
@@ -218,6 +224,7 @@ impl Cipher {
     fn new(key: &[u8], iv: &[u8]) -> Cipher {
         Cipher { aead: Aes128Gcm::new_from_slice(key).unwrap(), iv: iv.try_into().unwrap() }
     }
+    #[inline]
     fn aad(seq: u64, ct: u8, len: usize) -> [u8; 13] {
         let mut a = [0u8; 13];
         a[..8].copy_from_slice(&seq.to_be_bytes());
@@ -226,39 +233,75 @@ impl Cipher {
         a[11..].copy_from_slice(&(len as u16).to_be_bytes());
         a
     }
-    /// `seq` here is epoch << 48 | sequence number.
-    fn seal(&self, seq: u64, ct: u8, plain: &[u8]) -> Vec<u8> {
+    /// Append a complete encrypted DTLS 1.2 record (header + explicit nonce + ciphertext + tag)
+    /// directly into `dst` with a single copy and in-place AES-GCM seal.
+    /// `seq` here is `epoch << 48 | sequence number`.
+    #[inline]
+    fn seal_record_into(&self, seq: u64, ct: u8, hs_hdr: Option<&[u8; HS_HEADER]>, plain: &[u8], dst: &mut Vec<u8>) -> bool {
+        let plain_len = plain.len() + if hs_hdr.is_some() { HS_HEADER } else { 0 };
+        let payload_len = plain_len + GCM_OVERHEAD;
+        if payload_len > u16::MAX as usize {
+            return false;
+        }
+        let seq_be = seq.to_be_bytes();
         let mut nonce = [0u8; 12];
         nonce[..4].copy_from_slice(&self.iv);
-        nonce[4..].copy_from_slice(&seq.to_be_bytes());
-        let mut out = Vec::with_capacity(plain.len() + GCM_OVERHEAD);
-        out.extend_from_slice(&seq.to_be_bytes());
-        out.extend_from_slice(plain);
+        nonce[4..].copy_from_slice(&seq_be);
+        dst.reserve(RECORD_HEADER + payload_len);
+        let mut rh = [0u8; RECORD_HEADER];
+        rh[0] = ct;
+        rh[1..3].copy_from_slice(&DTLS12.to_be_bytes());
+        rh[3..11].copy_from_slice(&seq_be);
+        rh[11..13].copy_from_slice(&(payload_len as u16).to_be_bytes());
+        dst.extend_from_slice(&rh);
+        dst.extend_from_slice(&seq_be);
+        let plain_start = dst.len();
+        if let Some(h) = hs_hdr {
+            dst.extend_from_slice(h);
+        }
+        dst.extend_from_slice(plain);
         let tag = self
             .aead
-            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &Self::aad(seq, ct, plain.len()), &mut out[8..])
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&nonce),
+                &Self::aad(seq, ct, plain_len),
+                &mut dst[plain_start..],
+            )
             .unwrap();
-        out.extend_from_slice(&tag);
-        out
+        dst.extend_from_slice(&tag);
+        true
     }
-    fn open(&self, seq: u64, ct: u8, payload: &[u8]) -> Option<Vec<u8>> {
+    /// Decrypt a DTLS 1.2 record payload into `out` (reusing `out`'s allocation).
+    #[inline]
+    fn open_into(&self, seq: u64, ct: u8, payload: &[u8], out: &mut Vec<u8>) -> bool {
         if payload.len() < GCM_OVERHEAD || payload.len() > MAX_RECORD_CIPHER {
-            return None;
+            return false;
         }
         let mut nonce = [0u8; 12];
         nonce[..4].copy_from_slice(&self.iv);
         nonce[4..].copy_from_slice(&payload[..8]);
         let n = payload.len() - GCM_OVERHEAD;
-        let mut out = Vec::from(&payload[8..8 + n]);
-        self.aead
+        out.clear();
+        out.extend_from_slice(&payload[8..8 + n]);
+        if self
+            .aead
             .decrypt_in_place_detached(
                 Nonce::from_slice(&nonce),
                 &Self::aad(seq, ct, n),
-                &mut out,
+                out,
                 Tag::from_slice(&payload[8 + n..]),
             )
-            .ok()?;
-        Some(out)
+            .is_err()
+        {
+            out.clear();
+            return false;
+        }
+        true
+    }
+    #[inline]
+    fn open(&self, seq: u64, ct: u8, payload: &[u8]) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.open_into(seq, ct, payload, &mut out).then_some(out)
     }
 }
 
@@ -295,13 +338,6 @@ struct Partial {
     frags: usize,
 }
 
-fn push_interval(merged: &mut Vec<(usize, usize)>, a: usize, b: usize) {
-    match merged.last_mut() {
-        Some(l) if a <= l.1 => l.1 = l.1.max(b),
-        _ => merged.push((a, b)),
-    }
-}
-
 impl Partial {
     fn add(&mut self, off: usize, data: &[u8]) -> bool {
         let Some(end) = off.checked_add(data.len()) else {
@@ -313,12 +349,16 @@ impl Partial {
         if data.is_empty() {
             return self.body.is_empty() && off == 0;
         }
-        // Ignore already-covered duplicate fragments without burning fragment budget.
-        if self.have.iter().any(|&(a, b)| a <= off && end <= b) {
-            return false;
-        }
-        // Reject conflicting bytes on overlapping fragments.
-        for &(a, b) in &self.have {
+        // Check coverage and overlapping byte conflicts in a single sorted scan.
+        let mut insert_at = self.have.len();
+        for (idx, &(a, b)) in self.have.iter().enumerate() {
+            if a <= off && end <= b {
+                // Already covered duplicate fragment: ignore without burning fragment budget.
+                return false;
+            }
+            if insert_at == self.have.len() && off < a {
+                insert_at = idx;
+            }
             let lo = off.max(a);
             let hi = end.min(b);
             if lo < hi && self.body[lo..hi] != data[lo - off..hi - off] {
@@ -328,23 +368,42 @@ impl Partial {
         if self.frags >= MAX_PARTIAL_FRAGS {
             return false;
         }
-        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(self.have.len() + 1);
-        let mut inserted = false;
-        for &(a, b) in &self.have {
-            if !inserted && off < a {
-                push_interval(&mut merged, off, end);
-                inserted = true;
-            }
-            push_interval(&mut merged, a, b);
+        // Compute merged interval count before mutating `self.have` so MAX_PARTIAL_INTERVALS is exact.
+        let merges_left = insert_at > 0 && off <= self.have[insert_at - 1].1;
+        let mut merge_end = insert_at;
+        while merge_end < self.have.len() && self.have[merge_end].0 <= end {
+            merge_end += 1;
         }
-        if !inserted {
-            push_interval(&mut merged, off, end);
-        }
-        if merged.len() > MAX_PARTIAL_INTERVALS {
+        let absorbed = merge_end - insert_at;
+        let new_len = self.have.len() + 1 - absorbed - usize::from(merges_left);
+        if new_len > MAX_PARTIAL_INTERVALS {
             return false;
         }
+        // Mutate `self.have` in place with zero extra Vec allocation.
+        let mut merged_lo = off;
+        let mut merged_hi = end;
+        let mut first_idx = insert_at;
+        if merges_left {
+            first_idx -= 1;
+            merged_lo = self.have[first_idx].0;
+            merged_hi = merged_hi.max(self.have[first_idx].1);
+        }
+        if absorbed > 0 {
+            merged_hi = merged_hi.max(self.have[merge_end - 1].1);
+        }
+        if first_idx < merge_end {
+            self.have[first_idx] = (merged_lo, merged_hi);
+            let remove_count = merge_end - first_idx - 1;
+            if remove_count > 0 {
+                let tail_start = merge_end;
+                let tail_len = self.have.len() - tail_start;
+                self.have.copy_within(tail_start.., first_idx + 1);
+                self.have.truncate(first_idx + 1 + tail_len);
+            }
+        } else {
+            self.have.insert(first_idx, (merged_lo, merged_hi));
+        }
         self.body[off..end].copy_from_slice(data);
-        self.have = merged;
         self.frags += 1;
         true
     }
@@ -418,14 +477,14 @@ pub struct Dtls {
     client_random: [u8; 32],
     server_random: [u8; 32],
     cookie: Vec<u8>,
-    cookie_secret: [u8; 32],
+    cookie_mac: Hmac<Sha256>,
     ecdh: Option<EphemeralSecret>,
     peer_ecdh: Option<PublicKey>,
     peer_key: Option<VerifyingKey>,
     cert_requested: bool,
     profile: Option<SrtpProfile>,
     master: Option<[u8; 48]>,
-    transcript: Vec<u8>,
+    transcript: Sha256,
     send_seq: u16,
     recv_seq: u16,
     peer_flight_start: u16,
@@ -449,6 +508,7 @@ pub struct Dtls {
     retries: u32,
     out: VecDeque<Vec<u8>>,
     events: VecDeque<Event>,
+    rx_scratch: Vec<u8>,
     peer_reneg: bool,
     peer_point_formats: bool,
     resend: bool,
@@ -505,34 +565,59 @@ fn ext(v: &mut Vec<u8>, ty: u16, body: &[u8]) {
     v.extend_from_slice(body);
 }
 
-/// Extensions of a hello: (type, body) pairs; duplicate extension types are refused (RFC 5246 7.4.1.4).
-fn parse_exts(d: &[u8]) -> Result<Vec<(u16, &[u8])>, Error> {
+/// Zero-allocation parsed Hello extensions (duplicate extension types are refused per RFC 5246 7.4.1.4).
+#[derive(Default)]
+struct ParsedExts<'a> {
+    supported_groups: Option<&'a [u8]>,
+    point_formats: Option<&'a [u8]>,
+    signature_algorithms: Option<&'a [u8]>,
+    use_srtp: Option<&'a [u8]>,
+    ems: Option<&'a [u8]>,
+    renegotiation_info: Option<&'a [u8]>,
+}
+
+fn parse_exts(d: &[u8]) -> Result<ParsedExts<'_>, Error> {
     let mut r = Reader(d);
-    let mut v: Vec<(u16, &[u8])> = Vec::new();
+    let mut out = ParsedExts::default();
+    let mut seen_inline = [0u16; 32];
+    let mut seen_len = 0usize;
+    let mut seen_overflow: Vec<u16> = Vec::new();
     while !r.0.is_empty() {
         let t = r.u16()?;
-        if v.iter().any(|&(et, _)| et == t) {
+        if seen_inline[..seen_len].contains(&t) || seen_overflow.contains(&t) {
             return Err(Error::Decode);
         }
-        v.push((t, r.v16()?));
+        if seen_len < seen_inline.len() {
+            seen_inline[seen_len] = t;
+            seen_len += 1;
+        } else {
+            seen_overflow.push(t);
+        }
+        let body = r.v16()?;
+        match t {
+            EXT_SUPPORTED_GROUPS => out.supported_groups = Some(body),
+            EXT_POINT_FORMATS => out.point_formats = Some(body),
+            EXT_SIGNATURE_ALGORITHMS => out.signature_algorithms = Some(body),
+            EXT_USE_SRTP => out.use_srtp = Some(body),
+            EXT_EMS => out.ems = Some(body),
+            EXT_RENEGOTIATION_INFO => out.renegotiation_info = Some(body),
+            _ => {}
+        }
     }
-    Ok(v)
+    Ok(out)
 }
 
-fn find<'a>(exts: &[(u16, &'a [u8])], t: u16) -> Option<&'a [u8]> {
-    exts.iter().find(|e| e.0 == t).map(|e| e.1)
-}
-
-fn u16_list(d: &[u8]) -> Result<Vec<u16>, Error> {
+fn u16_list_contains(d: &[u8], target: u16) -> Result<bool, Error> {
     let mut r = Reader(d);
     let l = r.v16()?;
     if l.len() % 2 != 0 || !r.0.is_empty() {
         return Err(Error::Decode);
     }
-    Ok(l.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect())
+    let needle = target.to_be_bytes();
+    Ok(l.chunks_exact(2).any(|c| c == needle))
 }
 
-fn parse_use_srtp(d: &[u8]) -> Result<(Vec<u16>, &[u8]), Error> {
+fn parse_use_srtp(d: &[u8]) -> Result<(&[u8], &[u8]), Error> {
     let mut r = Reader(d);
     let l = r.v16()?;
     if l.is_empty() || l.len() % 2 != 0 {
@@ -542,12 +627,12 @@ fn parse_use_srtp(d: &[u8]) -> Result<(Vec<u16>, &[u8]), Error> {
     if !r.0.is_empty() {
         return Err(Error::Decode);
     }
-    Ok((l.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect(), mki))
+    Ok((l, mki))
 }
 
 /// use_srtp body: profile list and an empty MKI.
 fn use_srtp_body(profiles: &[SrtpProfile]) -> Vec<u8> {
-    let mut b = Vec::new();
+    let mut b = Vec::with_capacity(3 + profiles.len() * 2);
     put16(&mut b, profiles.len() as u16 * 2);
     for p in profiles {
         put16(&mut b, p.id());
@@ -566,6 +651,7 @@ impl Dtls {
         let mut rng = ChaCha20Rng::from_seed(seed);
         let mut cookie_secret = [0u8; 32];
         rng.fill_bytes(&mut cookie_secret);
+        let cookie_mac = <Hmac<Sha256> as Mac>::new_from_slice(&cookie_secret).unwrap();
         let st = if cfg.role == Role::Server { St::SHello } else { St::Idle };
         let rto = cfg.initial_rto_ms;
         Dtls {
@@ -575,14 +661,14 @@ impl Dtls {
             client_random: [0; 32],
             server_random: [0; 32],
             cookie: Vec::new(),
-            cookie_secret,
+            cookie_mac,
             ecdh: None,
             peer_ecdh: None,
             peer_key: None,
             cert_requested: false,
             profile: None,
             master: None,
-            transcript: Vec::new(),
+            transcript: Sha256::new(),
             send_seq: 0,
             recv_seq: 0,
             peer_flight_start: 0,
@@ -606,6 +692,7 @@ impl Dtls {
             retries: 0,
             out: VecDeque::new(),
             events: VecDeque::new(),
+            rx_scratch: Vec::new(),
             peer_reneg: false,
             peer_point_formats: false,
             resend: false,
@@ -663,8 +750,8 @@ impl Dtls {
         Ok(())
     }
 
-    /// Send application data in one record.
-    pub fn send(&mut self, data: &[u8]) -> Result<(), Error> {
+    /// Frame and encrypt application data directly into caller's reusable buffer `out` (zero allocations after warmup).
+    pub fn send_into(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
         if self.st != St::Connected {
             return Err(Error::NotConnected);
         }
@@ -675,9 +762,25 @@ impl Dtls {
         if self.write_rseq[1] >= MAX_RSEQ {
             return Err(Error::NotConnected);
         }
-        let Some(r) = self.record(CT_APP, 1, data) else {
+        out.clear();
+        if !Self::write_record_into(
+            &mut self.write_rseq,
+            self.write_cipher.as_ref(),
+            CT_APP,
+            1,
+            None,
+            data,
+            out,
+        ) {
             return Err(Error::NotConnected);
-        };
+        }
+        Ok(())
+    }
+
+    /// Send application data in one record.
+    pub fn send(&mut self, data: &[u8]) -> Result<(), Error> {
+        let mut r = Vec::new();
+        self.send_into(data, &mut r)?;
         self.out.push_back(r);
         Ok(())
     }
@@ -737,35 +840,64 @@ impl Dtls {
         self.future.clear();
         self.future_bytes = 0;
         self.flight.clear();
-        self.transcript.clear();
+        self.transcript = Sha256::new();
     }
 
-    fn record(&mut self, ct: u8, epoch: u16, body: &[u8]) -> Option<Vec<u8>> {
+    #[inline]
+    fn write_record_into(
+        write_rseq: &mut [u64; 2],
+        write_cipher: Option<&Cipher>,
+        ct: u8,
+        epoch: u16,
+        hs_hdr: Option<&[u8; HS_HEADER]>,
+        body: &[u8],
+        dst: &mut Vec<u8>,
+    ) -> bool {
         let e = epoch as usize;
-        if e >= self.write_rseq.len() || self.write_rseq[e] > MAX_RSEQ {
-            return None;
+        if e >= write_rseq.len() || write_rseq[e] > MAX_RSEQ {
+            return false;
         }
-        let seq = (epoch as u64) << 48 | self.write_rseq[e];
-        self.write_rseq[e] += 1;
-        let payload = if epoch == 0 {
-            Vec::from(body)
+        let seq = (epoch as u64) << 48 | write_rseq[e];
+        let ok = if epoch == 0 {
+            let payload_len = body.len() + if hs_hdr.is_some() { HS_HEADER } else { 0 };
+            if payload_len > u16::MAX as usize {
+                return false;
+            }
+            dst.reserve(RECORD_HEADER + payload_len);
+            let mut rh = [0u8; RECORD_HEADER];
+            rh[0] = ct;
+            rh[1..3].copy_from_slice(&DTLS12.to_be_bytes());
+            rh[3..11].copy_from_slice(&seq.to_be_bytes());
+            rh[11..13].copy_from_slice(&(payload_len as u16).to_be_bytes());
+            dst.extend_from_slice(&rh);
+            if let Some(h) = hs_hdr {
+                dst.extend_from_slice(h);
+            }
+            dst.extend_from_slice(body);
+            true
         } else {
-            self.write_cipher.as_ref()?.seal(seq, ct, body)
+            let Some(cipher) = write_cipher else {
+                return false;
+            };
+            cipher.seal_record_into(seq, ct, hs_hdr, body, dst)
         };
-        if payload.len() > u16::MAX as usize {
-            return None;
+        if ok {
+            write_rseq[e] += 1;
         }
-        let mut r = Vec::with_capacity(RECORD_HEADER + payload.len());
-        r.push(ct);
-        put16(&mut r, DTLS12);
-        r.extend_from_slice(&seq.to_be_bytes());
-        put16(&mut r, payload.len() as u16);
-        r.extend_from_slice(&payload);
-        Some(r)
+        ok
     }
 
     fn alert(&mut self, level: u8, desc: u8) {
-        if let Some(r) = self.record(CT_ALERT, self.write_epoch, &[level, desc]) {
+        let mut r = Vec::new();
+        if Self::write_record_into(
+            &mut self.write_rseq,
+            self.write_cipher.as_ref(),
+            CT_ALERT,
+            self.write_epoch,
+            None,
+            &[level, desc],
+            &mut r,
+        ) {
             self.out.push_back(r);
         }
     }
@@ -789,42 +921,67 @@ impl Dtls {
         e
     }
 
-    /// Put the current flight on the wire: fragments packed into datagrams up to the MTU.
+    #[inline]
+    fn make_hs_header(ty: u8, total_len: usize, seq: u16, off: usize, frag_len: usize) -> [u8; HS_HEADER] {
+        let mut h = [0u8; HS_HEADER];
+        h[0] = ty;
+        let tl = (total_len as u32).to_be_bytes();
+        h[1..4].copy_from_slice(&tl[1..]);
+        h[4..6].copy_from_slice(&seq.to_be_bytes());
+        let ob = (off as u32).to_be_bytes();
+        h[6..9].copy_from_slice(&ob[1..]);
+        let fl = (frag_len as u32).to_be_bytes();
+        h[9..12].copy_from_slice(&fl[1..]);
+        h
+    }
+
+    /// Put the current flight on the wire: fragments packed directly into MTU-sized datagrams without cloning `self.flight`.
     fn transmit_flight(&mut self) {
         let mtu = self.cfg.mtu.clamp(256, MAX_RECORD_PLAIN);
-        let mut dgram: Vec<u8> = Vec::new();
-        for m in self.flight.clone() {
-            let recs: Vec<Vec<u8>> = match m {
-                Out::Ccs => self.record(CT_CCS, 0, &[1]).into_iter().collect(),
+        let mut dgram: Vec<u8> = Vec::with_capacity(mtu);
+        for m in &self.flight {
+            match m {
+                Out::Ccs => {
+                    let rec_len = RECORD_HEADER + 1;
+                    if !dgram.is_empty() && dgram.len() + rec_len > mtu {
+                        self.out.push_back(core::mem::replace(&mut dgram, Vec::with_capacity(mtu)));
+                    }
+                    Self::write_record_into(
+                        &mut self.write_rseq,
+                        self.write_cipher.as_ref(),
+                        CT_CCS,
+                        0,
+                        None,
+                        &[1],
+                        &mut dgram,
+                    );
+                }
                 Out::Hs { epoch, ty, seq, body } => {
-                    let room = mtu - RECORD_HEADER - HS_HEADER - if epoch > 0 { GCM_OVERHEAD } else { 0 };
-                    let mut v = Vec::new();
-                    let mut off = 0;
+                    let overhead = if *epoch > 0 { GCM_OVERHEAD } else { 0 };
+                    let room = mtu - RECORD_HEADER - HS_HEADER - overhead;
+                    let mut off = 0usize;
                     loop {
                         let n = (body.len() - off).min(room);
-                        let mut f = Vec::with_capacity(HS_HEADER + n);
-                        f.push(ty);
-                        put24(&mut f, body.len());
-                        put16(&mut f, seq);
-                        put24(&mut f, off);
-                        put24(&mut f, n);
-                        f.extend_from_slice(&body[off..off + n]);
-                        if let Some(rec) = self.record(CT_HANDSHAKE, epoch, &f) {
-                            v.push(rec);
+                        let rec_len = RECORD_HEADER + HS_HEADER + n + overhead;
+                        if !dgram.is_empty() && dgram.len() + rec_len > mtu {
+                            self.out.push_back(core::mem::replace(&mut dgram, Vec::with_capacity(mtu)));
                         }
+                        let hs_hdr = Self::make_hs_header(*ty, body.len(), *seq, off, n);
+                        Self::write_record_into(
+                            &mut self.write_rseq,
+                            self.write_cipher.as_ref(),
+                            CT_HANDSHAKE,
+                            *epoch,
+                            Some(&hs_hdr),
+                            &body[off..off + n],
+                            &mut dgram,
+                        );
                         off += n;
                         if off >= body.len() {
                             break;
                         }
                     }
-                    v
                 }
-            };
-            for r in recs {
-                if !dgram.is_empty() && dgram.len() + r.len() > mtu {
-                    self.out.push_back(core::mem::take(&mut dgram));
-                }
-                dgram.extend_from_slice(&r);
             }
         }
         if !dgram.is_empty() {
@@ -851,17 +1008,16 @@ impl Dtls {
         Out::Hs { epoch, ty, seq, body }
     }
 
+    #[inline]
     fn add_transcript(&mut self, ty: u8, seq: u16, body: &[u8]) {
-        self.transcript.push(ty);
-        put24(&mut self.transcript, body.len());
-        put16(&mut self.transcript, seq);
-        put24(&mut self.transcript, 0);
-        put24(&mut self.transcript, body.len());
-        self.transcript.extend_from_slice(body);
+        let hdr = Self::make_hs_header(ty, body.len(), seq, 0, body.len());
+        self.transcript.update(&hdr);
+        self.transcript.update(body);
     }
 
+    #[inline]
     fn transcript_hash(&self) -> [u8; 32] {
-        Sha256::digest(&self.transcript).into()
+        self.transcript.clone().finalize().into()
     }
 
     fn finished(&self, label: &[u8]) -> Result<[u8; 12], Error> {
@@ -869,6 +1025,71 @@ impl Dtls {
         let mut v = [0u8; 12];
         prf(master, label, &self.transcript_hash(), &mut v);
         Ok(v)
+    }
+
+    /// Feed one received datagram, delivering connected application data directly via `on_data`
+    /// without per-packet heap allocation (handshake/close events still queue normally).
+    pub fn handle_datagram_with(
+        &mut self,
+        now_ms: u64,
+        data: &[u8],
+        mut on_data: impl FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        if matches!(self.st, St::Idle | St::Failed | St::Closed) {
+            return Ok(());
+        }
+        self.resend = false;
+        let mut d = data;
+        while d.len() >= RECORD_HEADER {
+            if matches!(self.st, St::Failed | St::Closed) {
+                break;
+            }
+            let len = u16::from_be_bytes([d[11], d[12]]) as usize;
+            if d.len() < RECORD_HEADER + len {
+                break;
+            }
+            let (rec, rest) = d.split_at(RECORD_HEADER + len);
+            d = rest;
+            // Zero-alloc hot path for connected epoch-1 application data.
+            if self.st == St::Connected
+                && self.read_epoch == 1
+                && rec[0] == CT_APP
+                && {
+                    let ver = u16::from_be_bytes([rec[1], rec[2]]);
+                    ver == DTLS12 || ver == DTLS10
+                }
+                && u16::from_be_bytes([rec[3], rec[4]]) == 1
+            {
+                let mut sb = [0u8; 8];
+                sb[2..].copy_from_slice(&rec[5..11]);
+                let rseq = u64::from_be_bytes(sb);
+                let payload = &rec[RECORD_HEADER..];
+                if payload.len() >= GCM_OVERHEAD
+                    && payload.len() <= MAX_RECORD_CIPHER
+                    && self.replay.check(rseq)
+                {
+                    if let Some(cipher) = self.read_cipher.as_ref() {
+                        if cipher.open_into(1 << 48 | rseq, CT_APP, payload, &mut self.rx_scratch) {
+                            self.replay.accept(rseq);
+                            if self.cfg.role == Role::Server {
+                                self.flight.clear();
+                            }
+                            on_data(&self.rx_scratch);
+                        }
+                    }
+                }
+                continue;
+            }
+            self.handle_record(now_ms, rec)?;
+        }
+        if self.resend && !self.flight.is_empty() && !matches!(self.st, St::Failed | St::Closed) {
+            let limit = if self.st == St::Connected { MAX_RETRANSMITS } else { MAX_FLIGHT_RESENDS };
+            if self.flight_resends < limit {
+                self.flight_resends += 1;
+                self.transmit_flight();
+            }
+        }
+        Ok(())
     }
 
     /// Feed one received datagram.
@@ -1088,7 +1309,19 @@ impl Dtls {
             if self.st == St::SHello && ty != HT_CLIENT_HELLO {
                 continue;
             }
-            if let Some(p) = self.partial.get_mut(&seq) {
+            // Zero-alloc fast path: complete in-order unfragmented handshake message.
+            if seq == self.recv_seq && off == 0 && flen == len && !self.partial.contains_key(&seq) {
+                let Some(next_seq) = self.recv_seq.checked_add(1) else {
+                    return Err(self.fail(Error::Unexpected));
+                };
+                self.recv_seq = next_seq;
+                if let Err(e) = self.handle_message(now_ms, ty, seq, frag) {
+                    return Err(self.fail(e));
+                }
+                if matches!(self.st, St::Connected | St::Failed | St::Closed) {
+                    return Ok(());
+                }
+            } else if let Some(p) = self.partial.get_mut(&seq) {
                 if p.ty != ty || p.body.len() != len {
                     continue;
                 }
@@ -1101,7 +1334,7 @@ impl Dtls {
                 {
                     continue;
                 }
-                let mut p = Partial { ty, body: alloc::vec![0; len], have: Vec::new(), frags: 0 };
+                let mut p = Partial { ty, body: alloc::vec![0; len], have: Vec::with_capacity(4), frags: 0 };
                 if !p.add(off, frag) {
                     continue;
                 }
@@ -1147,7 +1380,7 @@ impl Dtls {
                     return Err(Error::Decode);
                 }
                 self.hvr_count += 1;
-                self.transcript.clear();
+                self.transcript = Sha256::new();
                 self.send_client_hello(now_ms);
                 Ok(())
             }
@@ -1219,7 +1452,8 @@ impl Dtls {
                 Ok(())
             }
             (St::SVerify, HT_CERTIFICATE_VERIFY) => {
-                self.verify_signature(body, &self.transcript.clone())?;
+                let digest = self.transcript_hash();
+                self.verify_prehash(body, &digest)?;
                 self.add_transcript(ty, seq, body);
                 self.st = St::SCcs;
                 Ok(())
@@ -1237,7 +1471,7 @@ impl Dtls {
                 self.clear_partial();
                 self.future.clear();
                 self.future_bytes = 0;
-                self.transcript.clear();
+                self.transcript = Sha256::new();
                 self.send_flight(alloc::vec![Out::Ccs, f], now_ms, false);
                 self.st = St::Connected;
                 self.events.push_back(Event::Connected);
@@ -1248,26 +1482,28 @@ impl Dtls {
     }
 
     fn send_client_hello(&mut self, now_ms: u64) {
-        let mut b = Vec::new();
+        let mut b = Vec::with_capacity(96 + self.cookie.len());
         put16(&mut b, DTLS12);
         b.extend_from_slice(&self.client_random);
         b.push(0);
         b.push(self.cookie.len() as u8);
-        b.extend_from_slice(&self.cookie.clone());
+        b.extend_from_slice(&self.cookie);
         put16(&mut b, 2);
         put16(&mut b, TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
         b.extend_from_slice(&[1, 0]);
-        let mut e = Vec::new();
-        ext(&mut e, EXT_EMS, &[]);
-        ext(&mut e, EXT_RENEGOTIATION_INFO, &[0]);
-        ext(&mut e, EXT_SUPPORTED_GROUPS, &[0, 2, 0, SECP256R1 as u8]);
-        ext(&mut e, EXT_POINT_FORMATS, &[1, 0]);
-        ext(&mut e, EXT_SIGNATURE_ALGORITHMS, &[0, 2, 4, 3]);
+        let ext_len_at = b.len();
+        put16(&mut b, 0);
+        let ext_start = b.len();
+        ext(&mut b, EXT_EMS, &[]);
+        ext(&mut b, EXT_RENEGOTIATION_INFO, &[0]);
+        ext(&mut b, EXT_SUPPORTED_GROUPS, &[0, 2, 0, SECP256R1 as u8]);
+        ext(&mut b, EXT_POINT_FORMATS, &[1, 0]);
+        ext(&mut b, EXT_SIGNATURE_ALGORITHMS, &[0, 2, 4, 3]);
         if !self.cfg.srtp_profiles.is_empty() {
-            ext(&mut e, EXT_USE_SRTP, &use_srtp_body(&self.cfg.srtp_profiles));
+            ext(&mut b, EXT_USE_SRTP, &use_srtp_body(&self.cfg.srtp_profiles));
         }
-        put16(&mut b, e.len() as u16);
-        b.extend_from_slice(&e);
+        let ext_len = (b.len() - ext_start) as u16;
+        b[ext_len_at..ext_len_at + 2].copy_from_slice(&ext_len.to_be_bytes());
         let m = self.hs(HT_CLIENT_HELLO, b, 0);
         self.st = St::CHello;
         self.send_flight(alloc::vec![m], now_ms, true);
@@ -1284,7 +1520,7 @@ impl Dtls {
             return Err(Error::Negotiation);
         }
         let exts = if r.0.is_empty() {
-            Vec::new()
+            ParsedExts::default()
         } else {
             let e = parse_exts(r.v16()?)?;
             if !r.0.is_empty() {
@@ -1292,24 +1528,22 @@ impl Dtls {
             }
             e
         };
-        if find(&exts, EXT_EMS) != Some(&[][..]) {
+        if exts.ems != Some(&[][..]) {
             return Err(Error::Negotiation);
         }
-        if let Some(ri) = find(&exts, EXT_RENEGOTIATION_INFO) {
+        if let Some(ri) = exts.renegotiation_info {
             if ri != [0] {
                 return Err(Error::Negotiation);
             }
         }
         if !self.cfg.srtp_profiles.is_empty() {
-            let b = find(&exts, EXT_USE_SRTP).ok_or(Error::NoSrtpProfile)?;
-            let (ids, mki) = parse_use_srtp(b)?;
-            if !mki.is_empty() {
+            let b = exts.use_srtp.ok_or(Error::NoSrtpProfile)?;
+            let (raw_ids, mki) = parse_use_srtp(b)?;
+            if !mki.is_empty() || raw_ids.len() != 2 {
                 return Err(Error::NoSrtpProfile);
             }
-            let p = match ids.as_slice() {
-                [id] => SrtpProfile::from_id(*id).filter(|p| self.cfg.srtp_profiles.contains(p)),
-                _ => None,
-            };
+            let id = u16::from_be_bytes([raw_ids[0], raw_ids[1]]);
+            let p = SrtpProfile::from_id(id).filter(|p| self.cfg.srtp_profiles.contains(p));
             self.profile = Some(p.ok_or(Error::NoSrtpProfile)?);
         }
         self.st = St::CCert;
@@ -1330,7 +1564,7 @@ impl Dtls {
         Ok(())
     }
 
-    fn verify_signature(&self, body: &[u8], signed: &[u8]) -> Result<(), Error> {
+    fn verify_prehash(&self, body: &[u8], digest: &[u8; 32]) -> Result<(), Error> {
         let mut r = Reader(body);
         if r.u16()? != ECDSA_SHA256 {
             return Err(Error::Negotiation);
@@ -1339,13 +1573,20 @@ impl Dtls {
         if !r.0.is_empty() {
             return Err(Error::Decode);
         }
-        self.peer_key.as_ref().ok_or(Error::Unexpected)?.verify(signed, &sig).map_err(|_| Error::Verify)
+        self.peer_key
+            .as_ref()
+            .ok_or(Error::Unexpected)?
+            .verify_prehash(digest, &sig)
+            .map_err(|_| Error::Verify)
     }
 
-    fn ecdh_params(point: &[u8]) -> Vec<u8> {
-        let mut p = Vec::from([3u8, 0, SECP256R1 as u8, point.len() as u8]);
-        p.extend_from_slice(point);
-        p
+    fn ecdh_digest(&self, point: &[u8]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(&self.client_random);
+        h.update(&self.server_random);
+        h.update(&[3u8, 0, SECP256R1 as u8, point.len() as u8]);
+        h.update(point);
+        h.finalize().into()
     }
 
     fn on_server_key_exchange(&mut self, body: &[u8]) -> Result<(), Error> {
@@ -1354,12 +1595,8 @@ impl Dtls {
             return Err(Error::Negotiation);
         }
         let point = r.v8()?;
-        let params = Self::ecdh_params(point);
-        let mut signed = Vec::with_capacity(64 + params.len());
-        signed.extend_from_slice(&self.client_random);
-        signed.extend_from_slice(&self.server_random);
-        signed.extend_from_slice(&params);
-        self.verify_signature(r.rest(), &signed)?;
+        let digest = self.ecdh_digest(point);
+        self.verify_prehash(r.rest(), &digest)?;
         self.peer_ecdh = Some(PublicKey::from_sec1_bytes(point).map_err(|_| Error::Decode)?);
         self.st = St::CCertReqOrDone;
         Ok(())
@@ -1367,20 +1604,21 @@ impl Dtls {
 
     fn certificate_body(&self) -> Vec<u8> {
         let der = &self.cfg.certificate.der;
-        let mut b = Vec::new();
+        let mut b = Vec::with_capacity(6 + der.len());
         put24(&mut b, der.len() + 3);
         put24(&mut b, der.len());
         b.extend_from_slice(der);
         b
     }
 
-    fn sign(&self, data: &[u8]) -> Vec<u8> {
-        let sig: Signature = self.cfg.certificate.key.sign(data);
+    fn sign_prehash(&self, digest: &[u8; 32]) -> Vec<u8> {
+        let sig: Signature = self.cfg.certificate.key.sign_prehash(digest).expect("P-256 prehash sign");
         let der = sig.to_der();
-        let mut b = Vec::new();
+        let bytes = der.as_bytes();
+        let mut b = Vec::with_capacity(4 + bytes.len());
         put16(&mut b, ECDSA_SHA256);
-        put16(&mut b, der.as_bytes().len() as u16);
-        b.extend_from_slice(der.as_bytes());
+        put16(&mut b, bytes.len() as u16);
+        b.extend_from_slice(bytes);
         b
     }
 
@@ -1417,18 +1655,20 @@ impl Dtls {
     }
 
     fn send_client_flight(&mut self, now_ms: u64) -> Result<(), Error> {
-        let mut msgs = Vec::new();
+        let mut msgs = Vec::with_capacity(5);
         if self.cert_requested {
             let c = self.certificate_body();
             msgs.push(self.hs(HT_CERTIFICATE, c, 0));
         }
         let point = self.our_point();
-        let mut cke = Vec::from([point.len() as u8]);
+        let mut cke = Vec::with_capacity(1 + point.len());
+        cke.push(point.len() as u8);
         cke.extend_from_slice(&point);
         msgs.push(self.hs(HT_CLIENT_KEY_EXCHANGE, cke, 0));
         self.derive_keys()?;
         if self.cert_requested {
-            let sig = self.sign(&self.transcript.clone());
+            let digest = self.transcript_hash();
+            let sig = self.sign_prehash(&digest);
             msgs.push(self.hs(HT_CERTIFICATE_VERIFY, sig, 0));
         }
         msgs.push(Out::Ccs);
@@ -1440,10 +1680,12 @@ impl Dtls {
         Ok(())
     }
 
-    fn cookie_for(&self, random: &[u8]) -> Vec<u8> {
-        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(&self.cookie_secret).unwrap();
+    #[inline]
+    fn cookie_for(&self, random: &[u8]) -> [u8; 16] {
+        let mut m = self.cookie_mac.clone();
         m.update(random);
-        Vec::from(&m.finalize().into_bytes()[..16])
+        let full = m.finalize().into_bytes();
+        full[..16].try_into().unwrap()
     }
 
     fn on_client_hello(&mut self, now_ms: u64, seq: u16, body: &[u8]) -> Result<(), Error> {
@@ -1461,7 +1703,7 @@ impl Dtls {
         }
         let comp = r.v8()?;
         let exts = if r.0.is_empty() {
-            Vec::new()
+            ParsedExts::default()
         } else {
             let e = parse_exts(r.v16()?)?;
             if !r.0.is_empty() {
@@ -1479,7 +1721,7 @@ impl Dtls {
                     return Ok(());
                 }
                 // Stateless: no transcript, first message of our side is number 0.
-                let mut b = Vec::new();
+                let mut b = Vec::with_capacity(3 + want.len());
                 put16(&mut b, DTLS12);
                 b.push(want.len() as u8);
                 b.extend_from_slice(&want);
@@ -1498,33 +1740,36 @@ impl Dtls {
         if !suites.chunks_exact(2).any(|c| c == TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.to_be_bytes()) {
             return Err(Error::Negotiation);
         }
-        if find(&exts, EXT_EMS) != Some(&[][..]) {
+        if exts.ems != Some(&[][..]) {
             return Err(Error::Negotiation);
         }
-        if let Some(ri) = find(&exts, EXT_RENEGOTIATION_INFO) {
+        if let Some(ri) = exts.renegotiation_info {
             if ri != [0] {
                 return Err(Error::Negotiation);
             }
         }
-        if let Some(g) = find(&exts, EXT_SUPPORTED_GROUPS) {
-            if !u16_list(g)?.contains(&SECP256R1) {
+        if let Some(g) = exts.supported_groups {
+            if !u16_list_contains(g, SECP256R1)? {
                 return Err(Error::Negotiation);
             }
         }
-        if let Some(s) = find(&exts, EXT_SIGNATURE_ALGORITHMS) {
-            if !u16_list(s)?.contains(&ECDSA_SHA256) {
+        if let Some(s) = exts.signature_algorithms {
+            if !u16_list_contains(s, ECDSA_SHA256)? {
                 return Err(Error::Negotiation);
             }
         }
-        self.peer_reneg = find(&exts, EXT_RENEGOTIATION_INFO).is_some()
+        self.peer_reneg = exts.renegotiation_info.is_some()
             || suites.chunks_exact(2).any(|c| c == [0, 0xff]);
-        self.peer_point_formats = find(&exts, EXT_POINT_FORMATS).is_some();
+        self.peer_point_formats = exts.point_formats.is_some();
         if !self.cfg.srtp_profiles.is_empty() {
-            let offered = match find(&exts, EXT_USE_SRTP) {
+            let offered = match exts.use_srtp {
                 Some(b) => parse_use_srtp(b)?.0,
                 None => return Err(Error::NoSrtpProfile),
             };
-            let p = self.cfg.srtp_profiles.iter().copied().find(|p| offered.contains(&p.id()));
+            let p = self.cfg.srtp_profiles.iter().copied().find(|p| {
+                let needle = p.id().to_be_bytes();
+                offered.chunks_exact(2).any(|c| c == needle)
+            });
             self.profile = Some(p.ok_or(Error::NoSrtpProfile)?);
         }
         self.send_server_flight(now_ms);
@@ -1533,36 +1778,38 @@ impl Dtls {
 
     fn send_server_flight(&mut self, now_ms: u64) {
         self.rng.fill_bytes(&mut self.server_random);
-        let mut sh = Vec::new();
+        let mut sh = Vec::with_capacity(80);
         put16(&mut sh, DTLS12);
         sh.extend_from_slice(&self.server_random);
         sh.push(0);
         put16(&mut sh, TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
         sh.push(0);
-        let mut e = Vec::new();
-        ext(&mut e, EXT_EMS, &[]);
+        let ext_len_at = sh.len();
+        put16(&mut sh, 0);
+        let ext_start = sh.len();
+        ext(&mut sh, EXT_EMS, &[]);
         if self.peer_reneg {
-            ext(&mut e, EXT_RENEGOTIATION_INFO, &[0]);
+            ext(&mut sh, EXT_RENEGOTIATION_INFO, &[0]);
         }
         if self.peer_point_formats {
-            ext(&mut e, EXT_POINT_FORMATS, &[1, 0]);
+            ext(&mut sh, EXT_POINT_FORMATS, &[1, 0]);
         }
         if let Some(p) = self.profile {
-            ext(&mut e, EXT_USE_SRTP, &use_srtp_body(&[p]));
+            ext(&mut sh, EXT_USE_SRTP, &use_srtp_body(&[p]));
         }
-        put16(&mut sh, e.len() as u16);
-        sh.extend_from_slice(&e);
-        let mut msgs = alloc::vec![self.hs(HT_SERVER_HELLO, sh, 0)];
+        let ext_len = (sh.len() - ext_start) as u16;
+        sh[ext_len_at..ext_len_at + 2].copy_from_slice(&ext_len.to_be_bytes());
+        let mut msgs = Vec::with_capacity(5);
+        msgs.push(self.hs(HT_SERVER_HELLO, sh, 0));
         let c = self.certificate_body();
         msgs.push(self.hs(HT_CERTIFICATE, c, 0));
         let point = self.our_point();
-        let params = Self::ecdh_params(&point);
-        let mut signed = Vec::new();
-        signed.extend_from_slice(&self.client_random);
-        signed.extend_from_slice(&self.server_random);
-        signed.extend_from_slice(&params);
-        let mut ske = params;
-        ske.extend_from_slice(&self.sign(&signed));
+        let digest = self.ecdh_digest(&point);
+        let sig = self.sign_prehash(&digest);
+        let mut ske = Vec::with_capacity(4 + point.len() + sig.len());
+        ske.extend_from_slice(&[3u8, 0, SECP256R1 as u8, point.len() as u8]);
+        ske.extend_from_slice(&point);
+        ske.extend_from_slice(&sig);
         msgs.push(self.hs(HT_SERVER_KEY_EXCHANGE, ske, 0));
         msgs.push(self.hs(HT_CERTIFICATE_REQUEST, Vec::from([1, 64, 0, 2, 4, 3, 0, 0]), 0));
         msgs.push(self.hs(HT_SERVER_HELLO_DONE, Vec::new(), 0));
