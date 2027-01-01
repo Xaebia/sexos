@@ -25,13 +25,143 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use core::fmt;
+use core::fmt::{self, Write as _};
+
+// ============================================================================
+// Fast Zero-Alloc Formatting & Lookup Primitives
+// ============================================================================
+
+const DEC_PAIR_LUT: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+const HEX_DECODE_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut i = b'0';
+    while i <= b'9' {
+        lut[i as usize] = i - b'0';
+        i += 1;
+    }
+    let mut i = b'a';
+    while i <= b'f' {
+        lut[i as usize] = i - b'a' + 10;
+        i += 1;
+    }
+    let mut i = b'A';
+    while i <= b'F' {
+        lut[i as usize] = i - b'A' + 10;
+        i += 1;
+    }
+    lut
+};
+
+/// Formats an unsigned `u64` into the tail of `buf`, returning the start index.
+#[inline]
+fn format_u64_into(mut n: u64, buf: &mut [u8; 24]) -> usize {
+    let mut pos = 24usize;
+    while n >= 100 {
+        let rem = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DEC_PAIR_LUT[rem];
+        buf[pos + 1] = DEC_PAIR_LUT[rem + 1];
+    }
+    if n >= 10 {
+        let rem = (n as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_PAIR_LUT[rem];
+        buf[pos + 1] = DEC_PAIR_LUT[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (n as u8);
+    }
+    pos
+}
+
+#[inline]
+fn format_i64_into(v: i64, buf: &mut [u8; 24]) -> &str {
+    let mut pos = format_u64_into(v.unsigned_abs(), buf);
+    if v < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    core::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
+#[inline]
+fn format_usize_into(v: usize, buf: &mut [u8; 24]) -> &str {
+    let pos = format_u64_into(v as u64, buf);
+    core::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
+#[inline]
+fn push_i128(v: i128, out: &mut String) {
+    let mut buf = [0u8; 40];
+    let mut pos = 40usize;
+    let mut n = v.unsigned_abs();
+    while n >= 100 {
+        let rem = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DEC_PAIR_LUT[rem];
+        buf[pos + 1] = DEC_PAIR_LUT[rem + 1];
+    }
+    if n >= 10 {
+        let rem = (n as usize) * 2;
+        pos -= 2;
+        buf[pos] = DEC_PAIR_LUT[rem];
+        buf[pos + 1] = DEC_PAIR_LUT[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (n as u8);
+    }
+    if v < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+/// Appends an `f64` formatted according to ECMAScript `Number::toString` directly into `out`.
+#[inline]
+fn push_js_number(n: f64, out: &mut String) {
+    if n.is_nan() {
+        out.push_str("NaN");
+        return;
+    }
+    if n == 0.0 {
+        out.push('0');
+        return;
+    }
+    if n.is_infinite() {
+        if n.is_sign_negative() {
+            out.push_str("-Infinity");
+        } else {
+            out.push_str("Infinity");
+        }
+        return;
+    }
+    if f64_trunc(n) == n && f64_abs(n) < 1e15 {
+        let mut buf = [0u8; 24];
+        out.push_str(format_i64_into(n as i64, &mut buf));
+        return;
+    }
+    let _ = write!(out, "{}", n);
+}
 
 // ============================================================================
 // Pure-core float helpers (no_std safe — no libm/std dependency)
@@ -116,6 +246,7 @@ pub enum JsVal {
 impl JsVal {
     /// ECMAScript `SameValue(x, y)` (ES2022 §7.2.10):
     /// `NaN` equals `NaN`, `+0.0` does NOT equal `-0.0`.
+    #[inline]
     pub fn same_value(&self, other: &JsVal) -> bool {
         match (self, other) {
             (JsVal::Undefined, JsVal::Undefined) => true,
@@ -147,6 +278,7 @@ impl JsVal {
 
     /// ECMAScript `SameValueZero(x, y)` (ES2022 §7.2.11):
     /// `NaN` equals `NaN`, `+0.0` equals `-0.0`.
+    #[inline]
     pub fn same_value_zero(&self, other: &JsVal) -> bool {
         match (self, other) {
             (JsVal::Number(a), JsVal::Number(b)) => {
@@ -162,6 +294,7 @@ impl JsVal {
 
     /// ECMAScript `IsStrictlyEqual(x, y)` (`===`):
     /// `NaN` never equals `NaN`, `+0.0` equals `-0.0`.
+    #[inline]
     pub fn strict_eq(&self, other: &JsVal) -> bool {
         match (self, other) {
             (JsVal::Number(a), JsVal::Number(b)) => {
@@ -176,6 +309,7 @@ impl JsVal {
     }
 
     /// ECMAScript `ToBoolean` (ES2022 §7.1.2).
+    #[inline]
     pub fn is_truthy(&self) -> bool {
         match self {
             JsVal::Undefined | JsVal::Null => false,
@@ -188,6 +322,7 @@ impl JsVal {
     }
 
     /// ECMAScript `typeof` operator string.
+    #[inline]
     pub fn type_of(&self) -> &'static str {
         match self {
             JsVal::Undefined => "undefined",
@@ -201,6 +336,36 @@ impl JsVal {
         }
     }
 
+    /// Appends the ECMAScript `ToString` representation directly into `out`.
+    fn push_js_string(&self, out: &mut String) {
+        match self {
+            JsVal::Undefined => out.push_str("undefined"),
+            JsVal::Null => out.push_str("null"),
+            JsVal::Bool(true) => out.push_str("true"),
+            JsVal::Bool(false) => out.push_str("false"),
+            JsVal::Number(n) => push_js_number(*n, out),
+            JsVal::BigInt(n) => push_i128(*n, out),
+            JsVal::Str(s) => out.push_str(s),
+            JsVal::Symbol(_, desc) => {
+                out.push_str("Symbol(");
+                out.push_str(desc);
+                out.push(')');
+            }
+            JsVal::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    match item {
+                        JsVal::Undefined | JsVal::Null => {}
+                        other => other.push_js_string(out),
+                    }
+                }
+            }
+            JsVal::Object(_) => out.push_str("[object Object]"),
+        }
+    }
+
     /// ECMAScript `ToString` conversion.
     pub fn to_js_string(&self) -> String {
         match self {
@@ -209,20 +374,22 @@ impl JsVal {
             JsVal::Bool(true) => String::from("true"),
             JsVal::Bool(false) => String::from("false"),
             JsVal::Number(n) => format_js_number(*n),
-            JsVal::BigInt(n) => format!("{}", n),
-            JsVal::Str(s) => s.clone(),
-            JsVal::Symbol(_, desc) => format!("Symbol({})", desc),
-            JsVal::Array(items) => {
+            JsVal::BigInt(n) => {
                 let mut out = String::new();
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    match item {
-                        JsVal::Undefined | JsVal::Null => {}
-                        other => out.push_str(&other.to_js_string()),
-                    }
-                }
+                push_i128(*n, &mut out);
+                out
+            }
+            JsVal::Str(s) => s.clone(),
+            JsVal::Symbol(_, desc) => {
+                let mut out = String::with_capacity(desc.len() + 8);
+                out.push_str("Symbol(");
+                out.push_str(desc);
+                out.push(')');
+                out
+            }
+            JsVal::Array(items) => {
+                let mut out = String::with_capacity(items.len().saturating_mul(4));
+                self.push_js_string(&mut out);
                 out
             }
             JsVal::Object(_) => String::from("[object Object]"),
@@ -271,7 +438,8 @@ pub fn format_js_number(n: f64) -> String {
         };
     }
     if f64_trunc(n) == n && f64_abs(n) < 1e15 {
-        return format!("{}", n as i64);
+        let mut buf = [0u8; 24];
+        return String::from(format_i64_into(n as i64, &mut buf));
     }
     format!("{}", n)
 }
@@ -368,6 +536,10 @@ pub struct JsObject {
     /// deletion so the table never accumulates tombstones.
     index: Vec<u32>,
     live_len: usize,
+    /// Count of live own properties whose key is a canonical array index (`0..u32::MAX`).
+    /// When `0`, `Object.keys`/values/entries/assign/`JSON.stringify` iterate directly with
+    /// zero index-sorting allocations.
+    array_index_count: usize,
     extensible: bool,
 }
 
@@ -415,6 +587,7 @@ impl JsObject {
             entries: Vec::new(),
             index: Vec::new(),
             live_len: 0,
+            array_index_count: 0,
             extensible: true,
         }
     }
@@ -425,6 +598,26 @@ impl JsObject {
             entries: Vec::new(),
             index: Vec::new(),
             live_len: 0,
+            array_index_count: 0,
+            extensible: true,
+        }
+    }
+
+    fn with_id_and_capacity(id: u64, cap: usize) -> Self {
+        let index = if cap >= JS_OBJECT_INDEX_THRESHOLD {
+            let table_cap = (cap.saturating_mul(2).saturating_add(1))
+                .next_power_of_two()
+                .max(32);
+            vec![JS_OBJECT_EMPTY_SLOT; table_cap]
+        } else {
+            Vec::new()
+        };
+        Self {
+            id,
+            entries: Vec::with_capacity(cap),
+            index,
+            live_len: 0,
+            array_index_count: 0,
             extensible: true,
         }
     }
@@ -523,6 +716,9 @@ impl JsObject {
 
     #[inline]
     fn push_entry_with_slot(&mut self, key: String, desc: PropertyDescriptor, empty_slot: Option<usize>) {
+        if parse_canonical_array_index(&key).is_some() {
+            self.array_index_count += 1;
+        }
         let new_idx = self.entries.len();
         self.entries.push(Some((key, desc)));
         self.live_len += 1;
@@ -623,6 +819,9 @@ impl JsObject {
                         )));
                     }
                 }
+                if parse_canonical_array_index(key).is_some() {
+                    self.array_index_count -= 1;
+                }
                 self.entries[pos] = None;
                 self.live_len -= 1;
             }
@@ -662,6 +861,9 @@ impl JsObject {
             cur = (cur + 1) & mask;
         }
 
+        if parse_canonical_array_index(key).is_some() {
+            self.array_index_count -= 1;
+        }
         self.entries[entry_idx] = None;
         self.live_len -= 1;
 
@@ -731,51 +933,115 @@ impl JsObject {
         Ok(())
     }
 
-    /// Return own property indices in ECMAScript `OrdinaryOwnPropertyKeys` order:
+    /// Visits own enumerable properties in ECMAScript `OrdinaryOwnPropertyKeys` order:
     /// 1. Array index keys (`0 <= n < 2^32 - 1`) in ascending numeric order
     /// 2. Other string keys in chronological insertion order
-    fn ordered_property_indices(&self, enumerable_only: bool) -> Vec<usize> {
-        let mut array_indices: Vec<(u32, usize)> = Vec::new();
-        let mut string_indices: Vec<usize> = Vec::with_capacity(self.live_len);
+    /// When `array_index_count == 0`, performs zero heap allocations and zero key parsing.
+    #[inline]
+    fn for_each_enumerable<F>(&self, mut f: F)
+    where
+        F: FnMut(&str, &PropertyDescriptor),
+    {
+        if self.array_index_count == 0 {
+            for (k, d) in self.entries.iter().flatten() {
+                if d.enumerable {
+                    f(k, d);
+                }
+            }
+            return;
+        }
+        let mut array_indices: Vec<(u32, usize)> = Vec::with_capacity(self.array_index_count);
         for (idx, entry) in self.entries.iter().enumerate() {
             let Some((k, d)) = entry else {
                 continue;
             };
-            if enumerable_only && !d.enumerable {
+            if !d.enumerable {
                 continue;
             }
             if let Some(arr_idx) = parse_canonical_array_index(k) {
                 array_indices.push((arr_idx, idx));
-            } else {
-                string_indices.push(idx);
             }
         }
-        if array_indices.is_empty() {
-            return string_indices;
-        }
-        array_indices.sort_by_key(|&(n, _)| n);
-        let mut result = Vec::with_capacity(array_indices.len() + string_indices.len());
+        array_indices.sort_unstable_by_key(|&(n, _)| n);
         for (_, idx) in array_indices {
-            result.push(idx);
+            if let Some((k, d)) = &self.entries[idx] {
+                f(k, d);
+            }
         }
-        result.extend(string_indices);
-        result
+        for (k, d) in self.entries.iter().flatten() {
+            if d.enumerable && parse_canonical_array_index(k).is_none() {
+                f(k, d);
+            }
+        }
+    }
+
+    /// Fallible variant of [`Self::for_each_enumerable`].
+    #[inline]
+    fn try_for_each_enumerable<F>(&self, mut f: F) -> Result<(), JsError>
+    where
+        F: FnMut(&str, &PropertyDescriptor) -> Result<(), JsError>,
+    {
+        if self.array_index_count == 0 {
+            for (k, d) in self.entries.iter().flatten() {
+                if d.enumerable {
+                    f(k, d)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut array_indices: Vec<(u32, usize)> = Vec::with_capacity(self.array_index_count);
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let Some((k, d)) = entry else {
+                continue;
+            };
+            if !d.enumerable {
+                continue;
+            }
+            if let Some(arr_idx) = parse_canonical_array_index(k) {
+                array_indices.push((arr_idx, idx));
+            }
+        }
+        array_indices.sort_unstable_by_key(|&(n, _)| n);
+        for (_, idx) in array_indices {
+            if let Some((k, d)) = &self.entries[idx] {
+                f(k, d)?;
+            }
+        }
+        for (k, d) in self.entries.iter().flatten() {
+            if d.enumerable && parse_canonical_array_index(k).is_none() {
+                f(k, d)?;
+            }
+        }
+        Ok(())
     }
 }
 
 /// Parses a canonical ECMAScript array index (`0..=u32::MAX - 1`, no leading zeros except `"0"`).
+#[inline]
 fn parse_canonical_array_index(s: &str) -> Option<u32> {
-    if s.is_empty() || (s.len() > 1 && s.as_bytes()[0] == b'0') {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    if len == 0 || len > 10 {
         return None;
     }
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
+    let first = bytes[0];
+    if !first.is_ascii_digit() {
         return None;
     }
-    let val = s.parse::<u32>().ok()?;
-    if val == u32::MAX {
+    if first == b'0' {
+        return if len == 1 { Some(0) } else { None };
+    }
+    let mut val = (first - b'0') as u64;
+    for &b in &bytes[1..] {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val * 10 + (b - b'0') as u64;
+    }
+    if val >= (u32::MAX as u64) {
         None
     } else {
-        Some(val)
+        Some(val as u32)
     }
 }
 
@@ -797,47 +1063,35 @@ pub fn get_own_property_descriptor(obj: &JsObject, key: &str) -> Option<Property
 /// `Object.assign(target, ...sources)` — copies enumerable own properties in spec key order.
 pub fn object_assign(target: &mut JsObject, sources: &[&JsObject]) -> Result<(), JsError> {
     for src in sources {
-        let indices = src.ordered_property_indices(true);
-        for idx in indices {
-            if let Some((k, d)) = &src.entries[idx] {
-                target.set(k.clone(), d.value.clone())?;
-            }
-        }
+        src.try_for_each_enumerable(|k, d| target.set(k, d.value.clone()))?;
     }
     Ok(())
 }
 
 /// `Object.keys(obj)` — enumerable own keys in ECMAScript property order.
 pub fn object_keys(obj: &JsObject) -> Vec<String> {
-    obj.ordered_property_indices(true)
-        .into_iter()
-        .filter_map(|idx| obj.entries[idx].as_ref().map(|(k, _)| k.clone()))
-        .collect()
+    let mut out = Vec::with_capacity(obj.live_len);
+    obj.for_each_enumerable(|k, _| out.push(String::from(k)));
+    out
 }
 
 /// `Object.values(obj)` — enumerable own values in ECMAScript property order.
 pub fn object_values(obj: &JsObject) -> Vec<JsVal> {
-    obj.ordered_property_indices(true)
-        .into_iter()
-        .filter_map(|idx| obj.entries[idx].as_ref().map(|(_, d)| d.value.clone()))
-        .collect()
+    let mut out = Vec::with_capacity(obj.live_len);
+    obj.for_each_enumerable(|_, d| out.push(d.value.clone()));
+    out
 }
 
 /// `Object.entries(obj)` — enumerable own `(key, value)` pairs in ECMAScript property order.
 pub fn object_entries(obj: &JsObject) -> Vec<(String, JsVal)> {
-    obj.ordered_property_indices(true)
-        .into_iter()
-        .filter_map(|idx| {
-            obj.entries[idx]
-                .as_ref()
-                .map(|(k, d)| (k.clone(), d.value.clone()))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(obj.live_len);
+    obj.for_each_enumerable(|k, d| out.push((String::from(k), d.value.clone())));
+    out
 }
 
 /// `Object.fromEntries(entries)`.
 pub fn object_from_entries(entries: &[(String, JsVal)]) -> JsObject {
-    let mut obj = JsObject::new();
+    let mut obj = JsObject::with_id_and_capacity(0, entries.len());
     for (k, v) in entries {
         let _ = obj.set(k.clone(), v.clone());
     }
@@ -965,7 +1219,7 @@ where
 
 /// `Array.prototype.flat(depth)`.
 pub fn array_flat(arr: &[JsVal], depth: usize) -> Vec<JsVal> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(arr.len());
     flatten_into(arr, depth, &mut out);
     out
 }
@@ -987,7 +1241,7 @@ pub fn array_flat_map<F>(arr: &[JsVal], mut f: F) -> Vec<JsVal>
 where
     F: FnMut(&JsVal, usize) -> JsVal,
 {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(arr.len());
     for (i, item) in arr.iter().enumerate() {
         match f(item, i) {
             JsVal::Array(inner) => out.extend(inner),
@@ -1099,8 +1353,7 @@ pub fn array_splice(
 #[inline]
 fn resolve_index(index: isize, len: usize) -> usize {
     if index < 0 {
-        let offset = (-index) as usize;
-        len.saturating_sub(offset)
+        len.saturating_sub(index.unsigned_abs())
     } else {
         (index as usize).min(len)
     }
@@ -1196,31 +1449,18 @@ impl<'a> DefaultSortKey<'a> {
 
     #[inline]
     fn from_i64(v: i64) -> Self {
-        let mut rev = [0u8; 22];
-        let mut n = v.unsigned_abs();
-        let mut rlen = 0usize;
-        if n == 0 {
-            rev[0] = b'0';
-            rlen = 1;
-        } else {
-            while n > 0 {
-                rev[rlen] = b'0' + (n % 10) as u8;
-                n /= 10;
-                rlen += 1;
-            }
-        }
-        let mut buf = [0u8; 22];
-        let mut pos = 0usize;
+        let mut tmp = [0u8; 24];
+        let mut pos = format_u64_into(v.unsigned_abs(), &mut tmp);
         if v < 0 {
-            buf[0] = b'-';
-            pos = 1;
+            pos -= 1;
+            tmp[pos] = b'-';
         }
-        for i in 0..rlen {
-            buf[pos + i] = rev[rlen - 1 - i];
-        }
+        let len = 24 - pos;
+        let mut buf = [0u8; 22];
+        buf[..len].copy_from_slice(&tmp[pos..]);
         Self::Inline {
             buf,
-            len: (pos + rlen) as u8,
+            len: len as u8,
         }
     }
 
@@ -1263,12 +1503,12 @@ pub fn default_js_compare(a: &JsVal, b: &JsVal) -> Ordering {
     ka.cmp_utf16(&kb)
 }
 
-/// Stable `Array.prototype.sort` using a pure-Rust **TimSort** (ES2019+ stability guarantee).
-pub fn array_sort<F>(arr: &mut [JsVal], mut compare: F)
+/// Stable `Array.prototype.sort` (ES2019+ stability guarantee, zero element clones).
+pub fn array_sort<F>(arr: &mut [JsVal], compare: F)
 where
     F: FnMut(&JsVal, &JsVal) -> Ordering,
 {
-    timsort(arr, &mut compare);
+    arr.sort_by(compare);
 }
 
 /// Stable `Array.prototype.sort()` with default ECMAScript lexicographic UTF-16 comparator.
@@ -1306,304 +1546,261 @@ pub fn array_sort_default(arr: &mut [JsVal]) {
     }
 }
 
-const TIMSORT_MIN_MERGE: usize = 32;
-
-fn timsort_min_run(mut n: usize) -> usize {
-    let mut r = 0usize;
-    while n >= TIMSORT_MIN_MERGE {
-        r |= n & 1;
-        n >>= 1;
-    }
-    n + r
-}
-
-#[derive(Clone, Copy)]
-struct Run {
-    start: usize,
-    len: usize,
-}
-
-/// Stable TimSort over any `Clone` slice.
-fn timsort<T, F>(slice: &mut [T], cmp: &mut F)
-where
-    T: Clone,
-    F: FnMut(&T, &T) -> Ordering,
-{
-    let n = slice.len();
-    if n < 2 {
-        return;
-    }
-    if n < TIMSORT_MIN_MERGE {
-        let init_run = count_run_and_make_ascending(slice, 0, n, cmp);
-        binary_insertion_sort(slice, 0, n, init_run, cmp);
-        return;
-    }
-
-    let min_run = timsort_min_run(n);
-    let mut runs: Vec<Run> = Vec::new();
-    let mut lo = 0usize;
-    let mut remaining = n;
-
-    while remaining > 0 {
-        let mut run_len = count_run_and_make_ascending(slice, lo, n, cmp);
-        if run_len < min_run {
-            let force = remaining.min(min_run);
-            binary_insertion_sort(slice, lo, lo + force, lo + run_len, cmp);
-            run_len = force;
-        }
-        runs.push(Run {
-            start: lo,
-            len: run_len,
-        });
-        merge_collapse(slice, &mut runs, cmp);
-        lo += run_len;
-        remaining -= run_len;
-    }
-
-    merge_force_collapse(slice, &mut runs, cmp);
-}
-
-/// Identifies a natural ascending or strictly-descending run starting at `lo`.
-/// Strictly-descending runs are reversed in place (strict `<` preserves stability!).
-fn count_run_and_make_ascending<T, F>(slice: &mut [T], lo: usize, hi: usize, cmp: &mut F) -> usize
-where
-    F: FnMut(&T, &T) -> Ordering,
-{
-    let mut run_hi = lo + 1;
-    if run_hi == hi {
-        return 1;
-    }
-    if cmp(&slice[run_hi], &slice[lo]) == Ordering::Less {
-        // Strictly descending run
-        run_hi += 1;
-        while run_hi < hi && cmp(&slice[run_hi], &slice[run_hi - 1]) == Ordering::Less {
-            run_hi += 1;
-        }
-        slice[lo..run_hi].reverse();
-    } else {
-        // Non-decreasing run
-        run_hi += 1;
-        while run_hi < hi && cmp(&slice[run_hi], &slice[run_hi - 1]) != Ordering::Less {
-            run_hi += 1;
-        }
-    }
-    run_hi - lo
-}
-
-/// Stable binary insertion sort extending `slice[lo..start]` to `slice[lo..hi]`.
-fn binary_insertion_sort<T, F>(
-    slice: &mut [T],
-    lo: usize,
-    hi: usize,
-    mut start: usize,
-    cmp: &mut F,
-) where
-    F: FnMut(&T, &T) -> Ordering,
-{
-    if start == lo {
-        start += 1;
-    }
-    for i in start..hi {
-        let mut left = lo;
-        let mut right = i;
-        while left < right {
-            let mid = left + (right - left) / 2;
-            if cmp(&slice[i], &slice[mid]) == Ordering::Less {
-                right = mid;
-            } else {
-                // Equal elements go to the right of existing elements => stable!
-                left = mid + 1;
-            }
-        }
-        slice[left..=i].rotate_right(1);
-    }
-}
-
-fn merge_collapse<T, F>(slice: &mut [T], runs: &mut Vec<Run>, cmp: &mut F)
-where
-    T: Clone,
-    F: FnMut(&T, &T) -> Ordering,
-{
-    while runs.len() > 1 {
-        let mut n = runs.len() - 2;
-        let cond1 = n > 0 && runs[n - 1].len <= runs[n].len + runs[n + 1].len;
-        let cond2 = n > 1 && runs[n - 2].len <= runs[n - 1].len + runs[n].len;
-        if cond1 || cond2 {
-            if runs[n - 1].len < runs[n + 1].len {
-                n -= 1;
-            }
-            merge_at(slice, runs, n, cmp);
-        } else if runs[n].len <= runs[n + 1].len {
-            merge_at(slice, runs, n, cmp);
-        } else {
-            break;
-        }
-    }
-}
-
-fn merge_force_collapse<T, F>(slice: &mut [T], runs: &mut Vec<Run>, cmp: &mut F)
-where
-    T: Clone,
-    F: FnMut(&T, &T) -> Ordering,
-{
-    while runs.len() > 1 {
-        let mut n = runs.len() - 2;
-        if n > 0 && runs[n - 1].len < runs[n + 1].len {
-            n -= 1;
-        }
-        merge_at(slice, runs, n, cmp);
-    }
-}
-
-fn merge_at<T, F>(slice: &mut [T], runs: &mut Vec<Run>, i: usize, cmp: &mut F)
-where
-    T: Clone,
-    F: FnMut(&T, &T) -> Ordering,
-{
-    let run1 = runs[i];
-    let run2 = runs[i + 1];
-    runs[i] = Run {
-        start: run1.start,
-        len: run1.len + run2.len,
-    };
-    runs.remove(i + 1);
-    stable_merge(slice, run1.start, run1.len, run2.len, cmp);
-}
-
-fn stable_merge<T, F>(
-    slice: &mut [T],
-    start: usize,
-    left_len: usize,
-    right_len: usize,
-    cmp: &mut F,
-) where
-    T: Clone,
-    F: FnMut(&T, &T) -> Ordering,
-{
-    let mid = start + left_len;
-    let end = mid + right_len;
-    if left_len <= right_len {
-        let left_buf: Vec<T> = slice[start..mid].to_vec();
-        let mut li = 0usize;
-        let mut ri = mid;
-        let mut dst = start;
-        while li < left_buf.len() && ri < end {
-            if cmp(&slice[ri], &left_buf[li]) == Ordering::Less {
-                slice[dst] = slice[ri].clone();
-                ri += 1;
-            } else {
-                slice[dst] = left_buf[li].clone();
-                li += 1;
-            }
-            dst += 1;
-        }
-        while li < left_buf.len() {
-            slice[dst] = left_buf[li].clone();
-            li += 1;
-            dst += 1;
-        }
-    } else {
-        let right_buf: Vec<T> = slice[mid..end].to_vec();
-        let mut li = mid;
-        let mut ri = right_buf.len();
-        let mut dst = end;
-        while li > start && ri > 0 {
-            dst -= 1;
-            if cmp(&right_buf[ri - 1], &slice[li - 1]) == Ordering::Less {
-                li -= 1;
-                slice[dst] = slice[li].clone();
-            } else {
-                ri -= 1;
-                slice[dst] = right_buf[ri].clone();
-            }
-        }
-        while ri > 0 {
-            dst -= 1;
-            ri -= 1;
-            slice[dst] = right_buf[ri].clone();
-        }
-    }
-}
-
 // ============================================================================
 // String.prototype Unicode & UTF-16 Methods (ES2022 §22.1.3)
 // ============================================================================
 
 /// Returns the ECMAScript `.length` (number of UTF-16 code units).
+/// Branchless auto-vectorizable chunked counter:
+/// `utf16_len = bytes.len() - continuation_bytes + four_byte_lead_bytes`.
+#[inline]
 pub fn str_utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
+    let bytes = s.as_bytes();
+    let mut cont = 0usize;
+    let mut lead4 = 0usize;
+    for chunk in bytes.chunks(128) {
+        let mut c = 0u8;
+        let mut l4 = 0u8;
+        for &b in chunk {
+            c += ((b & 0xC0) == 0x80) as u8;
+            l4 += (b >= 0xF0) as u8;
+        }
+        cont += c as usize;
+        lead4 += l4 as usize;
+    }
+    bytes.len() - cont + lead4
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Utf16Loc {
+    Boundary(usize),
+    MidSurrogate { char_start: usize, char_end: usize },
+    PastEnd,
+}
+
+/// Maps a UTF-16 code-unit offset to its UTF-8 byte location without allocating.
+#[inline]
+fn utf16_offset_to_utf8(s: &str, target_u16: usize) -> Utf16Loc {
+    const HI_80: u64 = 0x8080_8080_8080_8080;
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut bpos = 0usize;
+    let mut u16_pos = 0usize;
+
+    while u16_pos + 8 <= target_u16 && bpos + 8 <= len {
+        let w = u64::from_ne_bytes([
+            bytes[bpos],
+            bytes[bpos + 1],
+            bytes[bpos + 2],
+            bytes[bpos + 3],
+            bytes[bpos + 4],
+            bytes[bpos + 5],
+            bytes[bpos + 6],
+            bytes[bpos + 7],
+        ]);
+        if (w & HI_80) != 0 {
+            break;
+        }
+        bpos += 8;
+        u16_pos += 8;
+    }
+
+    while bpos < len {
+        if u16_pos == target_u16 {
+            return Utf16Loc::Boundary(bpos);
+        }
+        let b = bytes[bpos];
+        if b < 0x80 {
+            bpos += 1;
+            u16_pos += 1;
+        } else if b < 0xE0 {
+            bpos += 2;
+            u16_pos += 1;
+        } else if b < 0xF0 {
+            bpos += 3;
+            u16_pos += 1;
+        } else {
+            if u16_pos + 1 == target_u16 {
+                return Utf16Loc::MidSurrogate {
+                    char_start: bpos,
+                    char_end: bpos + 4,
+                };
+            }
+            bpos += 4;
+            u16_pos += 2;
+        }
+    }
+
+    if u16_pos == target_u16 {
+        Utf16Loc::Boundary(len)
+    } else {
+        Utf16Loc::PastEnd
+    }
+}
+
+/// Appends the UTF-16 code-unit slice `s[from..to]` (`0 <= from < to`) directly into `out`,
+/// emitting `U+FFFD` only when `from` or `to` splits a 4-byte UTF-8 surrogate pair.
+fn push_utf16_slice(s: &str, from: usize, to: usize, out: &mut String) {
+    debug_assert!(from < to);
+    match utf16_offset_to_utf8(s, from) {
+        Utf16Loc::Boundary(b_from) => {
+            let tail = &s[b_from..];
+            match utf16_offset_to_utf8(tail, to - from) {
+                Utf16Loc::Boundary(rel_to) => out.push_str(&tail[..rel_to]),
+                Utf16Loc::MidSurrogate { char_start, .. } => {
+                    out.push_str(&tail[..char_start]);
+                    out.push('\u{FFFD}');
+                }
+                Utf16Loc::PastEnd => out.push_str(tail),
+            }
+        }
+        Utf16Loc::MidSurrogate { char_end, .. } => {
+            out.push('\u{FFFD}');
+            let rem = to - from - 1;
+            if rem > 0 {
+                let tail = &s[char_end..];
+                match utf16_offset_to_utf8(tail, rem) {
+                    Utf16Loc::Boundary(rel_to) => out.push_str(&tail[..rel_to]),
+                    Utf16Loc::MidSurrogate { char_start, .. } => {
+                        out.push_str(&tail[..char_start]);
+                        out.push('\u{FFFD}');
+                    }
+                    Utf16Loc::PastEnd => out.push_str(tail),
+                }
+            }
+        }
+        Utf16Loc::PastEnd => {}
+    }
 }
 
 /// Returns the UTF-16 code unit at `index` (`String.prototype.charCodeAt`).
 pub fn str_char_code_at(s: &str, index: usize) -> Option<u16> {
-    s.encode_utf16().nth(index)
+    match utf16_offset_to_utf8(s, index) {
+        Utf16Loc::Boundary(bpos) => {
+            let ch = s[bpos..].chars().next()?;
+            let mut buf = [0u16; 2];
+            ch.encode_utf16(&mut buf);
+            Some(buf[0])
+        }
+        Utf16Loc::MidSurrogate { char_start, .. } => {
+            let ch = s[char_start..].chars().next()?;
+            let mut buf = [0u16; 2];
+            ch.encode_utf16(&mut buf);
+            Some(buf[1])
+        }
+        Utf16Loc::PastEnd => None,
+    }
 }
 
 /// Returns the Unicode code point at UTF-16 code unit offset `index` (`String.prototype.codePointAt`).
 pub fn str_code_point_at(s: &str, index: usize) -> Option<u32> {
-    let mut pos = 0usize;
-    for ch in s.chars() {
-        let len16 = ch.len_utf16();
-        if index == pos {
-            return Some(ch as u32);
-        }
-        if len16 == 2 && index == pos + 1 {
+    match utf16_offset_to_utf8(s, index) {
+        Utf16Loc::Boundary(bpos) => s[bpos..].chars().next().map(|c| c as u32),
+        Utf16Loc::MidSurrogate { char_start, .. } => {
+            let ch = s[char_start..].chars().next()?;
             let mut buf = [0u16; 2];
             ch.encode_utf16(&mut buf);
-            return Some(buf[1] as u32);
+            Some(buf[1] as u32)
         }
-        pos += len16;
+        Utf16Loc::PastEnd => None,
     }
-    None
-}
-
-/// Helper: decodes a slice of UTF-16 code units into a Rust `String` (replacing lone surrogates with U+FFFD).
-fn utf16_slice_to_string(units: &[u16]) -> String {
-    char::decode_utf16(units.iter().copied())
-        .map(|r| r.unwrap_or('\u{FFFD}'))
-        .collect()
 }
 
 /// `String.prototype.slice(start, end)` with UTF-16 code-unit indexing.
 pub fn str_slice(s: &str, start: isize, end: Option<isize>) -> String {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let len = units.len();
+    if start >= 0 {
+        let from = start as usize;
+        if let Some(e) = end {
+            if e >= 0 {
+                let to = e as usize;
+                if from >= to {
+                    return String::new();
+                }
+                let mut out = String::with_capacity((to - from).min(s.len()));
+                push_utf16_slice(s, from, to, &mut out);
+                return out;
+            }
+        } else {
+            return match utf16_offset_to_utf8(s, from) {
+                Utf16Loc::Boundary(b) => String::from(&s[b..]),
+                Utf16Loc::MidSurrogate { char_end, .. } => {
+                    let mut out = String::with_capacity(3 + (s.len() - char_end));
+                    out.push('\u{FFFD}');
+                    out.push_str(&s[char_end..]);
+                    out
+                }
+                Utf16Loc::PastEnd => String::new(),
+            };
+        }
+    }
+    let len = str_utf16_len(s);
     let from = resolve_index(start, len);
     let to = end.map_or(len, |e| resolve_index(e, len));
     if from >= to {
         return String::new();
     }
-    utf16_slice_to_string(&units[from..to])
+    if len == s.len() {
+        return String::from(&s[from..to]);
+    }
+    let mut out = String::with_capacity((to - from).min(s.len()));
+    push_utf16_slice(s, from, to, &mut out);
+    out
 }
 
 /// `String.prototype.substring(start, end)` with UTF-16 code-unit indexing.
 pub fn str_substring(s: &str, start: isize, end: Option<isize>) -> String {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let len = units.len();
-    let a = if start < 0 {
-        0
-    } else {
-        (start as usize).min(len)
+    let a = if start < 0 { 0 } else { start as usize };
+    let Some(e) = end else {
+        return match utf16_offset_to_utf8(s, a) {
+            Utf16Loc::Boundary(b) => String::from(&s[b..]),
+            Utf16Loc::MidSurrogate { char_end, .. } => {
+                let mut out = String::with_capacity(3 + (s.len() - char_end));
+                out.push('\u{FFFD}');
+                out.push_str(&s[char_end..]);
+                out
+            }
+            Utf16Loc::PastEnd => String::new(),
+        };
     };
-    let b = match end {
-        None => len,
-        Some(e) if e < 0 => 0,
-        Some(e) => (e as usize).min(len),
-    };
+    let b = if e < 0 { 0 } else { e as usize };
     let (from, to) = if a <= b { (a, b) } else { (b, a) };
-    utf16_slice_to_string(&units[from..to])
+    if from >= to {
+        return String::new();
+    }
+    let mut out = String::with_capacity((to - from).min(s.len()));
+    push_utf16_slice(s, from, to, &mut out);
+    out
 }
 
 /// `String.prototype.at(index)` with negative UTF-16 code-unit indexing.
 pub fn str_at(s: &str, index: isize) -> Option<String> {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    let len = units.len() as isize;
-    let resolved = if index < 0 { len + index } else { index };
-    if resolved < 0 || resolved >= len {
-        return None;
+    let idx = if index < 0 {
+        let len = str_utf16_len(s);
+        let back = index.unsigned_abs();
+        if back > len {
+            return None;
+        }
+        len - back
+    } else {
+        index as usize
+    };
+    match utf16_offset_to_utf8(s, idx) {
+        Utf16Loc::Boundary(b) if b < s.len() => {
+            let lead = s.as_bytes()[b];
+            if lead < 0x80 {
+                Some(String::from(&s[b..b + 1]))
+            } else if lead < 0xE0 {
+                Some(String::from(&s[b..b + 2]))
+            } else if lead < 0xF0 {
+                Some(String::from(&s[b..b + 3]))
+            } else {
+                // High surrogate half of a 4-byte scalar -> U+FFFD
+                Some(String::from("\u{FFFD}"))
+            }
+        }
+        Utf16Loc::MidSurrogate { .. } => Some(String::from("\u{FFFD}")),
+        Utf16Loc::Boundary(_) | Utf16Loc::PastEnd => None,
     }
-    let idx = resolved as usize;
-    Some(utf16_slice_to_string(&units[idx..idx + 1]))
 }
 
 /// `String.prototype.split(separator, limit)`.
@@ -1616,12 +1813,32 @@ pub fn str_split(s: &str, separator: Option<&str>, limit: Option<usize>) -> Vec<
         return vec![String::from(s)];
     };
     if sep.is_empty() {
-        let units: Vec<u16> = s.encode_utf16().collect();
-        return units
-            .into_iter()
-            .take(lim)
-            .map(|u| utf16_slice_to_string(&[u]))
-            .collect();
+        let bytes = s.as_bytes();
+        if s.is_ascii() {
+            let count = bytes.len().min(lim);
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                out.push(String::from(&s[i..i + 1]));
+            }
+            return out;
+        }
+        let mut out = Vec::with_capacity(bytes.len().min(lim));
+        for ch in s.chars() {
+            if out.len() >= lim {
+                break;
+            }
+            if ch.len_utf16() == 1 {
+                let mut buf = [0u8; 4];
+                out.push(String::from(ch.encode_utf8(&mut buf)));
+            } else {
+                // High surrogate -> U+FFFD, then low surrogate -> U+FFFD
+                out.push(String::from("\u{FFFD}"));
+                if out.len() < lim {
+                    out.push(String::from("\u{FFFD}"));
+                }
+            }
+        }
+        return out;
     }
     let mut out = Vec::new();
     let mut rest = s;
@@ -1661,18 +1878,49 @@ fn is_es_whitespace(c: char) -> bool {
 }
 
 /// `String.prototype.trim()`.
+#[inline]
 pub fn str_trim(s: &str) -> &str {
-    s.trim_matches(is_es_whitespace)
+    str_trim_end(str_trim_start(s))
 }
 
 /// `String.prototype.trimStart()`.
+#[inline]
 pub fn str_trim_start(s: &str) -> &str {
-    s.trim_start_matches(is_es_whitespace)
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+                i += 1;
+            } else {
+                return &s[i..];
+            }
+        } else {
+            return s[i..].trim_start_matches(is_es_whitespace);
+        }
+    }
+    ""
 }
 
 /// `String.prototype.trimEnd()`.
+#[inline]
 pub fn str_trim_end(s: &str) -> &str {
-    s.trim_end_matches(is_es_whitespace)
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 {
+        let b = bytes[end - 1];
+        if b < 0x80 {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+                end -= 1;
+            } else {
+                return &s[..end];
+            }
+        } else {
+            return s[..end].trim_end_matches(is_es_whitespace);
+        }
+    }
+    ""
 }
 
 /// `String.prototype.padStart(targetLength, padString)` (UTF-16 code-unit length).
@@ -1682,12 +1930,24 @@ pub fn str_pad_start(s: &str, target_len: usize, pad_str: &str) -> String {
         return String::from(s);
     }
     let fill_len = target_len - cur_len;
-    let pad_units: Vec<u16> = pad_str.encode_utf16().collect();
-    let mut prefix_units = Vec::with_capacity(fill_len);
-    for i in 0..fill_len {
-        prefix_units.push(pad_units[i % pad_units.len()]);
+    let pad_u16_len = str_utf16_len(pad_str);
+    let full_reps = fill_len / pad_u16_len;
+    let rem_u16 = fill_len % pad_u16_len;
+    let mut out = String::with_capacity(
+        s.len()
+            .saturating_add(pad_str.len().saturating_mul(full_reps))
+            .saturating_add(rem_u16.saturating_mul(3)),
+    );
+    for _ in 0..full_reps {
+        out.push_str(pad_str);
     }
-    let mut out = utf16_slice_to_string(&prefix_units);
+    if rem_u16 > 0 {
+        if pad_u16_len == pad_str.len() {
+            out.push_str(&pad_str[..rem_u16]);
+        } else {
+            push_utf16_slice(pad_str, 0, rem_u16, &mut out);
+        }
+    }
     out.push_str(s);
     out
 }
@@ -1699,20 +1959,36 @@ pub fn str_pad_end(s: &str, target_len: usize, pad_str: &str) -> String {
         return String::from(s);
     }
     let fill_len = target_len - cur_len;
-    let pad_units: Vec<u16> = pad_str.encode_utf16().collect();
-    let mut suffix_units = Vec::with_capacity(fill_len);
-    for i in 0..fill_len {
-        suffix_units.push(pad_units[i % pad_units.len()]);
+    let pad_u16_len = str_utf16_len(pad_str);
+    let full_reps = fill_len / pad_u16_len;
+    let rem_u16 = fill_len % pad_u16_len;
+    let mut out = String::with_capacity(
+        s.len()
+            .saturating_add(pad_str.len().saturating_mul(full_reps))
+            .saturating_add(rem_u16.saturating_mul(3)),
+    );
+    out.push_str(s);
+    for _ in 0..full_reps {
+        out.push_str(pad_str);
     }
-    let mut out = String::from(s);
-    out.push_str(&utf16_slice_to_string(&suffix_units));
+    if rem_u16 > 0 {
+        if pad_u16_len == pad_str.len() {
+            out.push_str(&pad_str[..rem_u16]);
+        } else {
+            push_utf16_slice(pad_str, 0, rem_u16, &mut out);
+        }
+    }
     out
 }
 
 /// `String.prototype.replaceAll(searchValue, replaceValue)`.
 pub fn str_replace_all(s: &str, search: &str, replacement: &str) -> String {
     if search.is_empty() {
-        let mut out = String::new();
+        let char_count = if s.is_ascii() { s.len() } else { s.chars().count() };
+        let mut out = String::with_capacity(
+            s.len()
+                .saturating_add(replacement.len().saturating_mul(char_count.saturating_add(1))),
+        );
         out.push_str(replacement);
         for ch in s.chars() {
             out.push(ch);
@@ -1725,38 +2001,48 @@ pub fn str_replace_all(s: &str, search: &str, replacement: &str) -> String {
 
 /// `String.prototype.startsWith(searchString, position)` (UTF-16 position).
 pub fn str_starts_with(s: &str, search: &str, position: usize) -> bool {
-    let hay: Vec<u16> = s.encode_utf16().collect();
-    let needle: Vec<u16> = search.encode_utf16().collect();
-    let start = position.min(hay.len());
-    if start + needle.len() > hay.len() {
-        return false;
+    if search.is_empty() {
+        return true;
     }
-    hay[start..start + needle.len()] == needle[..]
+    if position == 0 {
+        return s.as_bytes().starts_with(search.as_bytes());
+    }
+    // Valid UTF-8 `search` can only match starting at a UTF-8 char boundary.
+    match utf16_offset_to_utf8(s, position) {
+        Utf16Loc::Boundary(bpos) => s.as_bytes()[bpos..].starts_with(search.as_bytes()),
+        Utf16Loc::MidSurrogate { .. } | Utf16Loc::PastEnd => false,
+    }
 }
 
 /// `String.prototype.endsWith(searchString, endPosition)` (UTF-16 end position).
 pub fn str_ends_with(s: &str, search: &str, end_position: Option<usize>) -> bool {
-    let hay: Vec<u16> = s.encode_utf16().collect();
-    let needle: Vec<u16> = search.encode_utf16().collect();
-    let end = end_position.map_or(hay.len(), |e| e.min(hay.len()));
-    if needle.len() > end {
-        return false;
+    if search.is_empty() {
+        return true;
     }
-    hay[end - needle.len()..end] == needle[..]
+    let Some(end_u16) = end_position else {
+        return s.as_bytes().ends_with(search.as_bytes());
+    };
+    // Valid UTF-8 `search` can never end on a lone high surrogate (MidSurrogate).
+    match utf16_offset_to_utf8(s, end_u16) {
+        Utf16Loc::Boundary(bend) => s.as_bytes()[..bend].ends_with(search.as_bytes()),
+        Utf16Loc::PastEnd => s.as_bytes().ends_with(search.as_bytes()),
+        Utf16Loc::MidSurrogate { .. } => false,
+    }
 }
 
 /// `String.prototype.includes(searchString, position)` (UTF-16 position).
 pub fn str_includes(s: &str, search: &str, position: usize) -> bool {
-    let hay: Vec<u16> = s.encode_utf16().collect();
-    let needle: Vec<u16> = search.encode_utf16().collect();
-    let start = position.min(hay.len());
-    if needle.is_empty() {
+    if search.is_empty() {
         return true;
     }
-    if needle.len() > hay.len().saturating_sub(start) {
-        return false;
+    if position == 0 {
+        return s.contains(search);
     }
-    hay[start..].windows(needle.len()).any(|w| w == needle.as_slice())
+    match utf16_offset_to_utf8(s, position) {
+        Utf16Loc::Boundary(bpos) => s[bpos..].contains(search),
+        Utf16Loc::MidSurrogate { char_end, .. } => s[char_end..].contains(search),
+        Utf16Loc::PastEnd => false,
+    }
 }
 
 // ============================================================================
@@ -1797,14 +2083,15 @@ where
     let transformed = match val {
         JsVal::Array(items) => {
             let mut new_items = Vec::with_capacity(items.len());
+            let mut buf = [0u8; 24];
             for (i, item) in items.into_iter().enumerate() {
-                let k = format!("{}", i);
-                new_items.push(revive_walk(&k, item, reviver));
+                let k = format_usize_into(i, &mut buf);
+                new_items.push(revive_walk(k, item, reviver));
             }
             JsVal::Array(new_items)
         }
         JsVal::Object(obj) => {
-            let mut new_obj = JsObject::with_id(obj.id);
+            let mut new_obj = JsObject::with_id_and_capacity(obj.id, obj.live_len);
             for (k, d) in obj.entries.into_iter().flatten() {
                 let revived = revive_walk(&k, d.value, reviver);
                 if !matches!(revived, JsVal::Undefined) {
@@ -1889,14 +2176,15 @@ impl<'a> JsonParser<'a> {
         Some(b)
     }
 
+    #[inline]
     fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut p = self.pos;
+        while p < len && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
+            p += 1;
         }
+        self.pos = p;
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsVal, JsError> {
@@ -2108,84 +2396,118 @@ impl<'a> JsonParser<'a> {
         )))
     }
 
+    #[inline]
     fn parse_hex4(&mut self) -> Result<u16, JsError> {
         if self.pos + 4 > self.bytes.len() {
             return Err(JsError::SyntaxError(String::from(
                 "Incomplete \\uXXXX escape",
             )));
         }
-        let mut val = 0u16;
-        for i in 0..4 {
-            let b = self.bytes[self.pos + i];
-            let digit = match b {
-                b'0'..=b'9' => (b - b'0') as u16,
-                b'a'..=b'f' => (b - b'a' + 10) as u16,
-                b'A'..=b'F' => (b - b'A' + 10) as u16,
-                _ => {
-                    return Err(JsError::SyntaxError(String::from(
-                        "Invalid hex digit in \\uXXXX escape",
-                    )))
-                }
-            };
-            val = (val << 4) | digit;
+        let d0 = HEX_DECODE_LUT[self.bytes[self.pos] as usize];
+        let d1 = HEX_DECODE_LUT[self.bytes[self.pos + 1] as usize];
+        let d2 = HEX_DECODE_LUT[self.bytes[self.pos + 2] as usize];
+        let d3 = HEX_DECODE_LUT[self.bytes[self.pos + 3] as usize];
+        if ((d0 | d1 | d2 | d3) & 0xF0) != 0 {
+            return Err(JsError::SyntaxError(String::from(
+                "Invalid hex digit in \\uXXXX escape",
+            )));
         }
         self.pos += 4;
-        Ok(val)
+        Ok(((d0 as u16) << 12) | ((d1 as u16) << 8) | ((d2 as u16) << 4) | (d3 as u16))
     }
 
     fn parse_number(&mut self) -> Result<f64, JsError> {
+        let bytes = self.bytes;
+        let len = bytes.len();
         let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
+        let mut p = start;
+        let neg = if p < len && bytes[p] == b'-' {
+            p += 1;
+            true
+        } else {
+            false
+        };
+        if p >= len {
+            return Err(JsError::SyntaxError(format!(
+                "Invalid number at byte {}",
+                start
+            )));
         }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
+        let mut acc: u64 = 0;
+        let mut digits: usize = 1;
+        match bytes[p] {
+            b'0' => {
+                p += 1;
+                if p < len && bytes[p].is_ascii_digit() {
+                    self.pos = p;
                     return Err(JsError::SyntaxError(String::from(
                         "Leading zeros are not permitted in JSON numbers",
                     )));
                 }
             }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
+            b'1'..=b'9' => {
+                acc = (bytes[p] - b'0') as u64;
+                p += 1;
+                while p < len && bytes[p].is_ascii_digit() {
+                    if digits < 16 {
+                        acc = acc * 10 + (bytes[p] - b'0') as u64;
+                    }
+                    digits += 1;
+                    p += 1;
                 }
             }
             _ => {
+                self.pos = p;
                 return Err(JsError::SyntaxError(format!(
                     "Invalid number at byte {}",
                     start
-                )))
+                )));
             }
         }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+        // Fast exact-integer path: all integers up to 15 digits (< 10^15 < 2^53) are
+        // bit-exact in IEEE-754 f64; preserves -0.0 sign bit.
+        let has_frac_or_exp = p < len && matches!(bytes[p], b'.' | b'e' | b'E');
+        if !has_frac_or_exp && digits <= 15 {
+            self.pos = p;
+            return Ok(if neg {
+                if acc == 0 {
+                    -0.0
+                } else {
+                    -(acc as f64)
+                }
+            } else {
+                acc as f64
+            });
+        }
+        if p < len && bytes[p] == b'.' {
+            p += 1;
+            if p >= len || !bytes[p].is_ascii_digit() {
+                self.pos = p;
                 return Err(JsError::SyntaxError(String::from(
                     "Expected digit after decimal point",
                 )));
             }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
+            while p < len && bytes[p].is_ascii_digit() {
+                p += 1;
             }
         }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
+        if p < len && matches!(bytes[p], b'e' | b'E') {
+            p += 1;
+            if p < len && matches!(bytes[p], b'+' | b'-') {
+                p += 1;
             }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            if p >= len || !bytes[p].is_ascii_digit() {
+                self.pos = p;
                 return Err(JsError::SyntaxError(String::from(
                     "Expected digit in exponent",
                 )));
             }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
+            while p < len && bytes[p].is_ascii_digit() {
+                p += 1;
             }
         }
-        let num_str = &self.input[start..self.pos];
+        self.pos = p;
+        let num_str = &self.input[start..p];
         num_str
             .parse::<f64>()
             .map_err(|_| JsError::SyntaxError(format!("Invalid number '{}'", num_str)))
@@ -2209,14 +2531,18 @@ where
     let gap: String = space
         .map(|s| s.chars().take(10).collect())
         .unwrap_or_default();
-    let mut active_ids = BTreeSet::new();
+    let mut active_ids = Vec::new();
+    let replaced_root;
     let root_val = match replacer.as_mut() {
-        Some(f) => f("", val),
-        None => val.clone(),
+        Some(f) => {
+            replaced_root = f("", val);
+            &replaced_root
+        }
+        None => val,
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(64);
     let written = stringify_val(
-        &root_val,
+        root_val,
         &mut replacer,
         &gap,
         0,
@@ -2235,7 +2561,7 @@ fn stringify_val<F>(
     replacer: &mut Option<F>,
     gap: &str,
     depth: usize,
-    active_ids: &mut BTreeSet<u64>,
+    active_ids: &mut Vec<u64>,
     out: &mut String,
 ) -> Result<bool, JsError>
 where
@@ -2262,7 +2588,7 @@ where
         }
         JsVal::Number(n) => {
             if n.is_finite() {
-                out.push_str(&format_js_number(*n));
+                push_js_number(*n, out);
             } else {
                 out.push_str("null");
             }
@@ -2281,6 +2607,7 @@ where
                 return Ok(true);
             }
             out.push('[');
+            let mut key_buf = [0u8; 24];
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
@@ -2289,19 +2616,16 @@ where
                     out.push('\n');
                     push_indent(out, gap, depth + 1);
                 }
-                let key_str = format!("{}", i);
                 let replaced;
                 let effective = match replacer.as_mut() {
                     Some(f) => {
-                        replaced = f(&key_str, item);
+                        let key_str = format_usize_into(i, &mut key_buf);
+                        replaced = f(key_str, item);
                         &replaced
                     }
                     None => item,
                 };
-                let mut elem_buf = String::new();
-                if stringify_val(effective, replacer, gap, depth + 1, active_ids, &mut elem_buf)? {
-                    out.push_str(&elem_buf);
-                } else {
+                if !stringify_val(effective, replacer, gap, depth + 1, active_ids, out)? {
                     out.push_str("null");
                 }
             }
@@ -2313,17 +2637,16 @@ where
             Ok(true)
         }
         JsVal::Object(obj) => {
-            if obj.id != 0 && !active_ids.insert(obj.id) {
-                return Err(JsError::TypeError(String::from(
-                    "Converting circular structure to JSON",
-                )));
+            if obj.id != 0 {
+                if active_ids.contains(&obj.id) {
+                    return Err(JsError::TypeError(String::from(
+                        "Converting circular structure to JSON",
+                    )));
+                }
+                active_ids.push(obj.id);
             }
-            let indices = obj.ordered_property_indices(true);
-            let mut entries_out: Vec<(String, String)> = Vec::new();
-            for idx in indices {
-                let Some((k, d)) = &obj.entries[idx] else {
-                    continue;
-                };
+            let mut wrote_any = false;
+            let res = obj.try_for_each_enumerable(|k, d| {
                 let replaced;
                 let effective = match replacer.as_mut() {
                     Some(f) => {
@@ -2332,21 +2655,15 @@ where
                     }
                     None => &d.value,
                 };
-                let mut val_buf = String::new();
-                if stringify_val(effective, replacer, gap, depth + 1, active_ids, &mut val_buf)? {
-                    entries_out.push((k.clone(), val_buf));
+                if depth < MAX_JSON_DEPTH
+                    && matches!(effective, JsVal::Undefined | JsVal::Symbol(_, _))
+                {
+                    return Ok(());
                 }
-            }
-            if obj.id != 0 {
-                active_ids.remove(&obj.id);
-            }
-            if entries_out.is_empty() {
-                out.push_str("{}");
-                return Ok(true);
-            }
-            out.push('{');
-            for (i, (k, v_json)) in entries_out.iter().enumerate() {
-                if i > 0 {
+                let before_entry = out.len();
+                if !wrote_any {
+                    out.push('{');
+                } else {
                     out.push(',');
                 }
                 if !gap.is_empty() {
@@ -2358,7 +2675,20 @@ where
                 if !gap.is_empty() {
                     out.push(' ');
                 }
-                out.push_str(v_json);
+                if stringify_val(effective, replacer, gap, depth + 1, active_ids, out)? {
+                    wrote_any = true;
+                } else {
+                    out.truncate(before_entry);
+                }
+                Ok(())
+            });
+            if obj.id != 0 {
+                active_ids.pop();
+            }
+            res?;
+            if !wrote_any {
+                out.push_str("{}");
+                return Ok(true);
             }
             if !gap.is_empty() {
                 out.push('\n');
@@ -2370,28 +2700,52 @@ where
     }
 }
 
+#[inline]
 fn push_indent(out: &mut String, gap: &str, depth: usize) {
     for _ in 0..depth {
         out.push_str(gap);
     }
 }
 
+/// SWAR-accelerated JSON string serializer: copies unescaped spans in bulk via
+/// `find_json_string_stop` (8 bytes/iter) with zero `format!` allocations.
 fn write_json_escaped_string(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    out.reserve(bytes.len() + 2);
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let stop = find_json_string_stop(bytes, pos);
+        if stop > pos {
+            out.push_str(&s[pos..stop]);
         }
+        if stop >= bytes.len() {
+            break;
+        }
+        let b = bytes[stop];
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX_LOWER[(b >> 4) as usize],
+                    HEX_LOWER[(b & 0x0F) as usize],
+                ];
+                if let Ok(es) = core::str::from_utf8(&esc) {
+                    out.push_str(es);
+                }
+            }
+        }
+        pos = stop + 1;
     }
     out.push('"');
 }
@@ -2403,29 +2757,60 @@ fn write_json_escaped_string(s: &str, out: &mut String) {
 /// Percent-encode a string (RFC 3986 unreserved characters preserved).
 pub fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
+    percent_encode_into(input, &mut out);
+    out
+}
+
+fn percent_encode_into(input: &str, out: &mut String) {
+    let bytes = input.as_bytes();
+    let mut span = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')) {
+            if span < i {
+                out.push_str(&input[span..i]);
+            }
+            let enc = [b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0x0F) as usize]];
+            if let Ok(es) = core::str::from_utf8(&enc) {
+                out.push_str(es);
+            }
+            span = i + 1;
         }
     }
-    out
+    if span < bytes.len() {
+        out.push_str(&input[span..]);
+    }
 }
 
 /// Percent-encode for `application/x-www-form-urlencoded` (spaces become `+`).
 pub fn form_urlencoded_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
+    form_urlencoded_encode_into(input, &mut out);
+    out
+}
+
+fn form_urlencoded_encode_into(input: &str, out: &mut String) {
+    let bytes = input.as_bytes();
+    let mut span = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') {
+            continue;
+        }
+        if span < i {
+            out.push_str(&input[span..i]);
+        }
         if b == b' ' {
             out.push('+');
-        } else if b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'.' | b'_') {
-            out.push(b as char);
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            let enc = [b'%', HEX_UPPER[(b >> 4) as usize], HEX_UPPER[(b & 0x0F) as usize]];
+            if let Ok(es) = core::str::from_utf8(&enc) {
+                out.push_str(es);
+            }
         }
+        span = i + 1;
     }
-    out
+    if span < bytes.len() {
+        out.push_str(&input[span..]);
+    }
 }
 
 /// Percent-decode a string (returns `UriError` on malformed `%XX` or invalid UTF-8).
@@ -2440,38 +2825,50 @@ pub fn form_urlencoded_decode(input: &str) -> Result<String, JsError> {
 
 fn percent_decode_inner(input: &str, plus_as_space: bool) -> Result<String, JsError> {
     let bytes = input.as_bytes();
+    // Fast path: scan for first '%' or '+' before allocating decode buffer.
+    let first_special = if plus_as_space {
+        bytes.iter().position(|&b| b == b'%' || b == b'+')
+    } else {
+        bytes.iter().position(|&b| b == b'%')
+    };
+    let Some(mut i) = first_special else {
+        return Ok(String::from(input));
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
+    out.extend_from_slice(&bytes[..i]);
+    let mut span = i;
     while i < bytes.len() {
-        if plus_as_space && bytes[i] == b'+' {
+        let b = bytes[i];
+        if plus_as_space && b == b'+' {
+            if span < i {
+                out.extend_from_slice(&bytes[span..i]);
+            }
             out.push(b' ');
             i += 1;
-        } else if bytes[i] == b'%' {
+            span = i;
+        } else if b == b'%' {
+            if span < i {
+                out.extend_from_slice(&bytes[span..i]);
+            }
             if i + 2 >= bytes.len() {
                 return Err(JsError::UriError(String::from("Incomplete percent-encoding")));
             }
-            let hi = hex_nibble(bytes[i + 1])
-                .ok_or_else(|| JsError::UriError(String::from("Invalid percent-encoding")))?;
-            let lo = hex_nibble(bytes[i + 2])
-                .ok_or_else(|| JsError::UriError(String::from("Invalid percent-encoding")))?;
+            let hi = HEX_DECODE_LUT[bytes[i + 1] as usize];
+            let lo = HEX_DECODE_LUT[bytes[i + 2] as usize];
+            if ((hi | lo) & 0xF0) != 0 {
+                return Err(JsError::UriError(String::from("Invalid percent-encoding")));
+            }
             out.push((hi << 4) | lo);
             i += 3;
+            span = i;
         } else {
-            out.push(bytes[i]);
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| JsError::UriError(String::from("Invalid UTF-8 in URI")))
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+    if span < bytes.len() {
+        out.extend_from_slice(&bytes[span..]);
     }
+    String::from_utf8(out).map_err(|_| JsError::UriError(String::from("Invalid UTF-8 in URI")))
 }
 
 /// WHATWG `URLSearchParams`.
@@ -2558,9 +2955,8 @@ impl UrlSearchParams {
 
     /// Stable sort by UTF-16 code unit order of parameter names (WHATWG spec).
     pub fn sort(&mut self) {
-        timsort(&mut self.params, &mut |a, b| {
-            a.0.encode_utf16().cmp(b.0.encode_utf16())
-        });
+        self.params
+            .sort_by(|a, b| cmp_utf16_bytes(a.0.as_bytes(), b.0.as_bytes()));
     }
 
     pub fn entries(&self) -> &[(String, String)] {
@@ -2576,14 +2972,19 @@ impl UrlSearchParams {
     }
 
     pub fn to_query_string(&self) -> String {
-        let mut out = String::new();
+        let est: usize = self
+            .params
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 2)
+            .sum();
+        let mut out = String::with_capacity(est);
         for (i, (k, v)) in self.params.iter().enumerate() {
             if i > 0 {
                 out.push('&');
             }
-            out.push_str(&form_urlencoded_encode(k));
+            form_urlencoded_encode_into(k, &mut out);
             out.push('=');
-            out.push_str(&form_urlencoded_encode(v));
+            form_urlencoded_encode_into(v, &mut out);
         }
         out
     }
@@ -2766,14 +3167,31 @@ impl Url {
         if self.host.is_empty() {
             return String::from("null");
         }
-        match self.port {
-            Some(p) => format!("{}://{}:{}", self.scheme, self.host, p),
-            None => format!("{}://{}", self.scheme, self.host),
+        let mut out = String::with_capacity(self.scheme.len() + 3 + self.host.len() + 6);
+        out.push_str(&self.scheme);
+        out.push_str("://");
+        out.push_str(&self.host);
+        if let Some(p) = self.port {
+            out.push(':');
+            let mut buf = [0u8; 24];
+            out.push_str(format_usize_into(p as usize, &mut buf));
         }
+        out
     }
 
     pub fn href(&self) -> String {
-        let mut out = format!("{}:", self.scheme);
+        let est = self.scheme.len()
+            + 3
+            + self.username.len()
+            + self.password.len()
+            + self.host.len()
+            + self.path.len()
+            + self.query.as_ref().map_or(0, |q| q.len() + 1)
+            + self.fragment.as_ref().map_or(0, |f| f.len() + 1)
+            + 8;
+        let mut out = String::with_capacity(est);
+        out.push_str(&self.scheme);
+        out.push(':');
         if !self.host.is_empty() {
             out.push_str("//");
             if !self.username.is_empty() || !self.password.is_empty() {
@@ -2787,7 +3205,8 @@ impl Url {
             out.push_str(&self.host);
             if let Some(p) = self.port {
                 out.push(':');
-                out.push_str(&format!("{}", p));
+                let mut buf = [0u8; 24];
+                out.push_str(format_usize_into(p as usize, &mut buf));
             }
         }
         out.push_str(&self.path);
@@ -2874,7 +3293,7 @@ fn normalize_path(raw: &str) -> String {
     if segments.is_empty() {
         return String::from("/");
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len() + 1);
     for s in segments {
         out.push('/');
         out.push_str(s);
@@ -2909,19 +3328,12 @@ impl TextEncoder {
     /// Encodes as many complete UTF-8 scalar values as fit into `dest`.
     /// Returns `(read_utf16_units, written_bytes)`.
     pub fn encode_into(&self, input: &str, dest: &mut [u8]) -> (usize, usize) {
-        let mut read_u16 = 0usize;
-        let mut written = 0usize;
-        let mut buf = [0u8; 4];
-        for ch in input.chars() {
-            let encoded = ch.encode_utf8(&mut buf);
-            if written + encoded.len() > dest.len() {
-                break;
-            }
-            dest[written..written + encoded.len()].copy_from_slice(encoded.as_bytes());
-            written += encoded.len();
-            read_u16 += ch.len_utf16();
+        let mut written = input.len().min(dest.len());
+        while written > 0 && !input.is_char_boundary(written) {
+            written -= 1;
         }
-        (read_u16, written)
+        dest[..written].copy_from_slice(&input.as_bytes()[..written]);
+        (str_utf16_len(&input[..written]), written)
     }
 }
 
@@ -2942,107 +3354,96 @@ impl TextDecoder {
     }
 
     /// Decodes UTF-8 bytes per WHATWG Encoding Standard §8.1.1.
+    /// Fast-paths valid UTF-8 via `core::str::from_utf8` (single bulk copy) and uses
+    /// Unicode/WHATWG maximal-subpart `Utf8Error::error_len()` on ill-formed byte sequences.
     pub fn decode(&self, input: &[u8]) -> Result<String, JsError> {
         let bytes = if !self.ignore_bom && input.starts_with(&[0xEF, 0xBB, 0xBF]) {
             &input[3..]
         } else {
             input
         };
-        let mut out = String::with_capacity(bytes.len());
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b0 = bytes[i];
-            if b0 <= 0x7F {
-                out.push(b0 as char);
-                i += 1;
-            } else if (0xC2..=0xDF).contains(&b0) {
-                if i + 1 < bytes.len() && (0x80..=0xBF).contains(&bytes[i + 1]) {
-                    let cp = (((b0 & 0x1F) as u32) << 6) | ((bytes[i + 1] & 0x3F) as u32);
-                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                    i += 2;
-                } else {
-                    if self.fatal {
-                        return Err(JsError::TypeError(String::from(
-                            "The encoded data was not valid UTF-8",
-                        )));
-                    }
-                    out.push('\u{FFFD}');
-                    i += 1;
-                }
-            } else if (0xE0..=0xEF).contains(&b0) {
-                let lower = if b0 == 0xE0 { 0xA0 } else { 0x80 };
-                let upper = if b0 == 0xED { 0x9F } else { 0xBF };
-                if i + 2 < bytes.len()
-                    && (lower..=upper).contains(&bytes[i + 1])
-                    && (0x80..=0xBF).contains(&bytes[i + 2])
-                {
-                    let cp = (((b0 & 0x0F) as u32) << 12)
-                        | (((bytes[i + 1] & 0x3F) as u32) << 6)
-                        | ((bytes[i + 2] & 0x3F) as u32);
-                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                    i += 3;
-                } else {
-                    if self.fatal {
-                        return Err(JsError::TypeError(String::from(
-                            "The encoded data was not valid UTF-8",
-                        )));
-                    }
-                    out.push('\u{FFFD}');
-                    // Advance by maximal valid subpart
-                    if i + 1 < bytes.len() && (lower..=upper).contains(&bytes[i + 1]) {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-            } else if (0xF0..=0xF4).contains(&b0) {
-                let lower = if b0 == 0xF0 { 0x90 } else { 0x80 };
-                let upper = if b0 == 0xF4 { 0x8F } else { 0xBF };
-                if i + 3 < bytes.len()
-                    && (lower..=upper).contains(&bytes[i + 1])
-                    && (0x80..=0xBF).contains(&bytes[i + 2])
-                    && (0x80..=0xBF).contains(&bytes[i + 3])
-                {
-                    let cp = (((b0 & 0x07) as u32) << 18)
-                        | (((bytes[i + 1] & 0x3F) as u32) << 12)
-                        | (((bytes[i + 2] & 0x3F) as u32) << 6)
-                        | ((bytes[i + 3] & 0x3F) as u32);
-                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                    i += 4;
-                } else {
-                    if self.fatal {
-                        return Err(JsError::TypeError(String::from(
-                            "The encoded data was not valid UTF-8",
-                        )));
-                    }
-                    out.push('\u{FFFD}');
-                    if i + 1 < bytes.len() && (lower..=upper).contains(&bytes[i + 1]) {
-                        if i + 2 < bytes.len() && (0x80..=0xBF).contains(&bytes[i + 2]) {
-                            i += 3;
-                        } else {
-                            i += 2;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-            } else {
+        match core::str::from_utf8(bytes) {
+            Ok(valid) => Ok(String::from(valid)),
+            Err(first_err) => {
                 if self.fatal {
                     return Err(JsError::TypeError(String::from(
                         "The encoded data was not valid UTF-8",
                     )));
                 }
-                out.push('\u{FFFD}');
-                i += 1;
+                let mut out = String::with_capacity(bytes.len() + 3);
+                let mut rest = bytes;
+                let mut err = first_err;
+                loop {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = core::str::from_utf8(&rest[..valid_up_to]) {
+                            out.push_str(valid);
+                        }
+                    }
+                    out.push('\u{FFFD}');
+                    match err.error_len() {
+                        Some(skip) => {
+                            rest = &rest[valid_up_to + skip..];
+                            if rest.is_empty() {
+                                break;
+                            }
+                            match core::str::from_utf8(rest) {
+                                Ok(valid) => {
+                                    out.push_str(valid);
+                                    break;
+                                }
+                                Err(next_err) => err = next_err,
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                Ok(out)
             }
         }
-        Ok(out)
     }
 }
 
 // ============================================================================
 // Web Platform Builtin 3: Base64 (`btoa` / `atob`)
 // ============================================================================
+
+const B64_DECODE_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut i = b'A';
+    while i <= b'Z' {
+        lut[i as usize] = i - b'A';
+        i += 1;
+    }
+    let mut i = b'a';
+    while i <= b'z' {
+        lut[i as usize] = i - b'a' + 26;
+        i += 1;
+    }
+    let mut i = b'0';
+    while i <= b'9' {
+        lut[i as usize] = i - b'0' + 52;
+        i += 1;
+    }
+    lut[b'+' as usize] = 62;
+    lut[b'/' as usize] = 63;
+    lut
+};
+
+#[cold]
+fn invalid_b64_chunk_error(chunk: &[u8]) -> JsError {
+    for &b in chunk {
+        if b == b'=' {
+            return JsError::RangeError(String::from(
+                "Unexpected '=' inside Base64 payload",
+            ));
+        }
+        if B64_DECODE_LUT[b as usize] == 0xFF {
+            return JsError::RangeError(format!("Invalid Base64 character '{}'", b as char));
+        }
+    }
+    JsError::RangeError(String::from("Invalid Base64 input"))
+}
 
 /// Standard RFC 4648 Base64 encoding with `=` padding.
 pub fn base64_encode(input: &[u8]) -> String {
@@ -3052,11 +3453,22 @@ pub fn base64_encode(input: &[u8]) -> String {
 
 /// Strict Base64 decoding with ASCII whitespace stripping and padding validation.
 pub fn base64_decode(input: &str) -> Result<Vec<u8>, JsError> {
-    // Strip WHATWG ASCII whitespace (TAB, LF, FF, CR, SPACE)
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !matches!(b, b'\t' | b'\n' | b'\x0C' | b'\r' | b' '))
-        .collect();
+    let raw = input.as_bytes();
+    // Avoid allocating a cleaned copy when no WHATWG ASCII whitespace is present.
+    let cleaned_owned: Vec<u8>;
+    let cleaned: &[u8] = if raw
+        .iter()
+        .any(|&b| matches!(b, b'\t' | b'\n' | b'\x0C' | b'\r' | b' '))
+    {
+        cleaned_owned = raw
+            .iter()
+            .copied()
+            .filter(|&b| !matches!(b, b'\t' | b'\n' | b'\x0C' | b'\r' | b' '))
+            .collect();
+        &cleaned_owned
+    } else {
+        raw
+    };
 
     if cleaned.is_empty() {
         return Ok(Vec::new());
@@ -3077,49 +3489,68 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, JsError> {
         )));
     }
     let data = &cleaned[..cleaned.len() - pad_count];
-    if data.contains(&b'=') {
-        return Err(JsError::RangeError(String::from(
-            "Unexpected '=' inside Base64 payload",
-        )));
+    let out_cap = (data.len() / 4) * 3 + ((data.len() % 4) * 3) / 4;
+    let mut out = Vec::with_capacity(out_cap);
+
+    let mut chunks = data.chunks_exact(4);
+    for chunk in &mut chunks {
+        let v0 = B64_DECODE_LUT[chunk[0] as usize];
+        let v1 = B64_DECODE_LUT[chunk[1] as usize];
+        let v2 = B64_DECODE_LUT[chunk[2] as usize];
+        let v3 = B64_DECODE_LUT[chunk[3] as usize];
+        if ((v0 | v1 | v2 | v3) & 0x80) != 0 {
+            return Err(invalid_b64_chunk_error(chunk));
+        }
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push((v1 << 4) | (v2 >> 2));
+        out.push((v2 << 6) | v3);
     }
 
-    let mut out = Vec::with_capacity((data.len() * 3) / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u32;
-    for &b in data {
-        let val = decode_b64_char(b).ok_or_else(|| {
-            JsError::RangeError(format!("Invalid Base64 character '{}'", b as char))
-        })?;
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
+    let rem = chunks.remainder();
+    match rem.len() {
+        0 => {}
+        2 => {
+            let v0 = B64_DECODE_LUT[rem[0] as usize];
+            let v1 = B64_DECODE_LUT[rem[1] as usize];
+            if ((v0 | v1) & 0x80) != 0 {
+                return Err(invalid_b64_chunk_error(rem));
+            }
+            if (v1 & 0x0F) != 0 {
+                return Err(JsError::RangeError(String::from(
+                    "Non-zero trailing bits in Base64 input",
+                )));
+            }
+            out.push((v0 << 2) | (v1 >> 4));
         }
-    }
-    // Reject non-zero trailing unused bits
-    if bits > 0 && (buf & ((1u32 << bits) - 1)) != 0 {
-        return Err(JsError::RangeError(String::from(
-            "Non-zero trailing bits in Base64 input",
-        )));
+        3 => {
+            let v0 = B64_DECODE_LUT[rem[0] as usize];
+            let v1 = B64_DECODE_LUT[rem[1] as usize];
+            let v2 = B64_DECODE_LUT[rem[2] as usize];
+            if ((v0 | v1 | v2) & 0x80) != 0 {
+                return Err(invalid_b64_chunk_error(rem));
+            }
+            if (v2 & 0x03) != 0 {
+                return Err(JsError::RangeError(String::from(
+                    "Non-zero trailing bits in Base64 input",
+                )));
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        }
+        _ => {
+            return Err(JsError::RangeError(String::from(
+                "Invalid Base64 string length",
+            )));
+        }
     }
     Ok(out)
 }
 
-#[inline]
-fn decode_b64_char(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
 /// Web `btoa(data)`: encodes a Latin-1 string (code points `<= 0xFF`) to Base64.
 pub fn btoa(input: &str) -> Result<String, JsError> {
+    if input.is_ascii() {
+        return Ok(base64_encode(input.as_bytes()));
+    }
     let mut bytes = Vec::with_capacity(input.len());
     for ch in input.chars() {
         let cp = ch as u32;
@@ -3136,7 +3567,17 @@ pub fn btoa(input: &str) -> Result<String, JsError> {
 /// Web `atob(encodedData)`: decodes Base64 into a Latin-1 string.
 pub fn atob(input: &str) -> Result<String, JsError> {
     let bytes = base64_decode(input)?;
-    Ok(bytes.into_iter().map(|b| b as char).collect())
+    if bytes.is_ascii() {
+        if let Ok(s) = String::from_utf8(bytes) {
+            return Ok(s);
+        }
+        return Ok(String::new());
+    }
+    let mut out = String::with_capacity(bytes.len() + bytes.len() / 4);
+    for b in bytes {
+        out.push(b as char);
+    }
+    Ok(out)
 }
 
 // ============================================================================
@@ -3147,11 +3588,11 @@ pub fn atob(input: &str) -> Result<String, JsError> {
 /// Supports `Array`, `Object`, `BigInt`, and all JSON primitives; rejects `Symbol`
 /// with [`JsError::DataCloneError`].
 pub fn structured_clone(val: &JsVal) -> Result<JsVal, JsError> {
-    let mut active_ids = BTreeSet::new();
+    let mut active_ids = Vec::new();
     structured_clone_val(val, &mut active_ids)
 }
 
-fn structured_clone_val(val: &JsVal, active_ids: &mut BTreeSet<u64>) -> Result<JsVal, JsError> {
+fn structured_clone_val(val: &JsVal, active_ids: &mut Vec<u64>) -> Result<JsVal, JsError> {
     match val {
         JsVal::Undefined => Ok(JsVal::Undefined),
         JsVal::Null => Ok(JsVal::Null),
@@ -3170,22 +3611,24 @@ fn structured_clone_val(val: &JsVal, active_ids: &mut BTreeSet<u64>) -> Result<J
             Ok(JsVal::Array(cloned))
         }
         JsVal::Object(obj) => {
-            if obj.id != 0 && !active_ids.insert(obj.id) {
-                return Err(JsError::DataCloneError(String::from(
-                    "Use structured_clone_heap for cyclic object graphs",
-                )));
-            }
-            let mut cloned = JsObject::new();
-            for idx in obj.ordered_property_indices(true) {
-                let Some((k, d)) = &obj.entries[idx] else {
-                    continue;
-                };
-                let v = structured_clone_val(&d.value, active_ids)?;
-                let _ = cloned.set(k.clone(), v);
-            }
             if obj.id != 0 {
-                active_ids.remove(&obj.id);
+                if active_ids.contains(&obj.id) {
+                    return Err(JsError::DataCloneError(String::from(
+                        "Use structured_clone_heap for cyclic object graphs",
+                    )));
+                }
+                active_ids.push(obj.id);
             }
+            let mut cloned = JsObject::with_id_and_capacity(0, obj.live_len);
+            let res = obj.try_for_each_enumerable(|k, d| {
+                let v = structured_clone_val(&d.value, active_ids)?;
+                let _ = cloned.set(k, v);
+                Ok(())
+            });
+            if obj.id != 0 {
+                active_ids.pop();
+            }
+            res?;
             Ok(JsVal::Object(cloned))
         }
     }
@@ -3245,6 +3688,77 @@ impl JsHeap {
     }
 }
 
+/// Compact open-addressed `HeapRef -> HeapRef` map (`O(reachable)` memory, `O(1)` lookup).
+struct HeapRefMap {
+    slots: Vec<(usize, usize)>, // (key_plus_one, val); 0 = empty
+    len: usize,
+}
+
+impl HeapRefMap {
+    fn new() -> Self {
+        Self {
+            slots: vec![(0, 0); 16],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash(k: usize) -> usize {
+        (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as usize
+    }
+
+    #[inline]
+    fn get(&self, r: HeapRef) -> Option<HeapRef> {
+        let key = r.0.wrapping_add(1);
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash(r.0) & mask;
+        loop {
+            let (k, v) = self.slots[idx];
+            if k == 0 {
+                return None;
+            }
+            if k == key {
+                return Some(HeapRef(v));
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, r: HeapRef, dst: HeapRef) {
+        if self.len.saturating_mul(2) >= self.slots.len() {
+            let new_cap = self.slots.len() * 2;
+            let mut next = vec![(0usize, 0usize); new_cap];
+            let mask = new_cap - 1;
+            for &(k, v) in &self.slots {
+                if k != 0 {
+                    let mut idx = Self::hash(k.wrapping_sub(1)) & mask;
+                    while next[idx].0 != 0 {
+                        idx = (idx + 1) & mask;
+                    }
+                    next[idx] = (k, v);
+                }
+            }
+            self.slots = next;
+        }
+        let key = r.0.wrapping_add(1);
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::hash(r.0) & mask;
+        loop {
+            let k = self.slots[idx].0;
+            if k == 0 {
+                self.slots[idx] = (key, dst.0);
+                self.len += 1;
+                return;
+            }
+            if k == key {
+                self.slots[idx].1 = dst.0;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
 /// Cycle-safe `structuredClone` over a [`JsHeap`].
 /// Preserves self-cycles, mutual cycles, and shared diamond references in a fresh [`JsHeap`];
 /// rejects any reachable `Symbol` with [`JsError::DataCloneError`].
@@ -3253,7 +3767,7 @@ pub fn structured_clone_heap(
     root: HeapRef,
 ) -> Result<(JsHeap, HeapRef), JsError> {
     let mut dst = JsHeap::new();
-    let mut memo: BTreeMap<HeapRef, HeapRef> = BTreeMap::new();
+    let mut memo = HeapRefMap::new();
     let cloned_root = clone_heap_ref(src, root, &mut dst, &mut memo)?;
     Ok((dst, cloned_root))
 }
@@ -3262,9 +3776,9 @@ fn clone_heap_ref(
     src: &JsHeap,
     r: HeapRef,
     dst: &mut JsHeap,
-    memo: &mut BTreeMap<HeapRef, HeapRef>,
+    memo: &mut HeapRefMap,
 ) -> Result<HeapRef, JsError> {
-    if let Some(&existing) = memo.get(&r) {
+    if let Some(existing) = memo.get(r) {
         return Ok(existing);
     }
     let node = src
@@ -3284,7 +3798,7 @@ fn clone_heap_val(
     src: &JsHeap,
     val: &HeapVal,
     dst: &mut JsHeap,
-    memo: &mut BTreeMap<HeapRef, HeapRef>,
+    memo: &mut HeapRefMap,
 ) -> Result<HeapVal, JsError> {
     match val {
         HeapVal::Undefined => Ok(HeapVal::Undefined),
@@ -3328,7 +3842,7 @@ pub fn json_stringify_heap(
         .map(|s| s.chars().take(10).collect())
         .unwrap_or_default();
     let mut active = BTreeSet::new();
-    let mut out = String::new();
+    let mut out = String::with_capacity(64);
     let written = stringify_heap_val(heap, &HeapVal::Ref(root), &gap, 0, &mut active, &mut out)?;
     if written {
         Ok(Some(out))
@@ -3366,7 +3880,7 @@ fn stringify_heap_val(
         }
         HeapVal::Number(n) => {
             if n.is_finite() {
-                out.push_str(&format_js_number(*n));
+                push_js_number(*n, out);
             } else {
                 out.push_str("null");
             }
@@ -3406,10 +3920,7 @@ fn stringify_heap_val(
                     out.push('\n');
                     push_indent(out, gap, depth + 1);
                 }
-                let mut buf = String::new();
-                if stringify_heap_val(heap, item, gap, depth + 1, active, &mut buf)? {
-                    out.push_str(&buf);
-                } else {
+                if !stringify_heap_val(heap, item, gap, depth + 1, active, out)? {
                     out.push_str("null");
                 }
             }
@@ -3421,20 +3932,17 @@ fn stringify_heap_val(
             Ok(true)
         }
         HeapVal::Object(entries) => {
-            let mut rendered = Vec::new();
+            let mut wrote_any = false;
             for (k, v) in entries {
-                let mut buf = String::new();
-                if stringify_heap_val(heap, v, gap, depth + 1, active, &mut buf)? {
-                    rendered.push((k.as_str(), buf));
+                if depth < MAX_JSON_DEPTH
+                    && matches!(v, HeapVal::Undefined | HeapVal::Symbol(_, _))
+                {
+                    continue;
                 }
-            }
-            if rendered.is_empty() {
-                out.push_str("{}");
-                return Ok(true);
-            }
-            out.push('{');
-            for (i, (k, v_json)) in rendered.iter().enumerate() {
-                if i > 0 {
+                let before_entry = out.len();
+                if !wrote_any {
+                    out.push('{');
+                } else {
                     out.push(',');
                 }
                 if !gap.is_empty() {
@@ -3446,7 +3954,15 @@ fn stringify_heap_val(
                 if !gap.is_empty() {
                     out.push(' ');
                 }
-                out.push_str(v_json);
+                if stringify_heap_val(heap, v, gap, depth + 1, active, out)? {
+                    wrote_any = true;
+                } else {
+                    out.truncate(before_entry);
+                }
+            }
+            if !wrote_any {
+                out.push_str("{}");
+                return Ok(true);
             }
             if !gap.is_empty() {
                 out.push('\n');
@@ -3628,17 +4144,60 @@ impl JsDate {
         let p = self
             .utc_parts()
             .ok_or_else(|| JsError::RangeError(String::from("Invalid time value")))?;
-        let year_str = if (0..=9999).contains(&p.year) {
-            format!("{:04}", p.year)
-        } else if p.year < 0 {
-            format!("-{:06}", -p.year)
+        let mut buf = [0u8; 27];
+        let pos = if (0..=9999).contains(&p.year) {
+            let y = p.year as usize;
+            let hi = (y / 100) * 2;
+            let lo = (y % 100) * 2;
+            buf[0] = DEC_PAIR_LUT[hi];
+            buf[1] = DEC_PAIR_LUT[hi + 1];
+            buf[2] = DEC_PAIR_LUT[lo];
+            buf[3] = DEC_PAIR_LUT[lo + 1];
+            4
         } else {
-            format!("+{:06}", p.year)
+            buf[0] = if p.year < 0 { b'-' } else { b'+' };
+            let y = p.year.unsigned_abs() as usize;
+            let p0 = ((y / 10_000) % 100) * 2;
+            let p1 = ((y / 100) % 100) * 2;
+            let p2 = (y % 100) * 2;
+            buf[1] = DEC_PAIR_LUT[p0];
+            buf[2] = DEC_PAIR_LUT[p0 + 1];
+            buf[3] = DEC_PAIR_LUT[p1];
+            buf[4] = DEC_PAIR_LUT[p1 + 1];
+            buf[5] = DEC_PAIR_LUT[p2];
+            buf[6] = DEC_PAIR_LUT[p2 + 1];
+            7
         };
-        Ok(format!(
-            "{}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-            year_str, p.month, p.day, p.hour, p.minute, p.second, p.millisecond
-        ))
+        let m = (p.month as usize) * 2;
+        let d = (p.day as usize) * 2;
+        let hh = (p.hour as usize) * 2;
+        let mm = (p.minute as usize) * 2;
+        let ss = (p.second as usize) * 2;
+        let ms = p.millisecond as usize;
+        let ms_lo = (ms % 100) * 2;
+
+        buf[pos] = b'-';
+        buf[pos + 1] = DEC_PAIR_LUT[m];
+        buf[pos + 2] = DEC_PAIR_LUT[m + 1];
+        buf[pos + 3] = b'-';
+        buf[pos + 4] = DEC_PAIR_LUT[d];
+        buf[pos + 5] = DEC_PAIR_LUT[d + 1];
+        buf[pos + 6] = b'T';
+        buf[pos + 7] = DEC_PAIR_LUT[hh];
+        buf[pos + 8] = DEC_PAIR_LUT[hh + 1];
+        buf[pos + 9] = b':';
+        buf[pos + 10] = DEC_PAIR_LUT[mm];
+        buf[pos + 11] = DEC_PAIR_LUT[mm + 1];
+        buf[pos + 12] = b':';
+        buf[pos + 13] = DEC_PAIR_LUT[ss];
+        buf[pos + 14] = DEC_PAIR_LUT[ss + 1];
+        buf[pos + 15] = b'.';
+        buf[pos + 16] = b'0' + (ms / 100) as u8;
+        buf[pos + 17] = DEC_PAIR_LUT[ms_lo];
+        buf[pos + 18] = DEC_PAIR_LUT[ms_lo + 1];
+        buf[pos + 19] = b'Z';
+        let total = pos + 20;
+        Ok(String::from(core::str::from_utf8(&buf[..total]).unwrap_or("")))
     }
 
     /// `Date.parse(str)` supporting ISO-8601 date-time formats with optional `Z` or `±HH:MM` offset.
@@ -4591,9 +5150,9 @@ mod tests {
             JsVal::Number(999_999_999_999_999.0),
         ];
 
-        // Compare Schwartzian array_sort_default against reference timsort + naive UTF-16 compare
+        // Compare Schwartzian array_sort_default against reference stable sort + naive UTF-16 compare
         let mut reference = arr.clone();
-        timsort(&mut reference, &mut |a, b| match (a, b) {
+        reference.sort_by(|a, b| match (a, b) {
             (JsVal::Undefined, JsVal::Undefined) => Ordering::Equal,
             (JsVal::Undefined, _) => Ordering::Greater,
             (_, JsVal::Undefined) => Ordering::Less,
