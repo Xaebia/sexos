@@ -2,7 +2,7 @@
 //! What is on a disk, for the log: the partition table, each partition's type (MBR byte
 //! or GPT type GUID and name) and which filesystem's magic its first sectors carry.
 //! Only reads. Used when Files finds a disk it can't mount, so the next log says why.
-use crate::{le16, le32, le64, read_bytes, Disk, Slice, SECTOR};
+use crate::{fast, le16, le32, le64, read_bytes, Disk, Slice, SECTOR};
 use alloc::{format, string::String, vec::Vec};
 
 /// What the first 68 KiB of a volume name it as, by magic number alone.
@@ -24,7 +24,7 @@ pub fn sniff(disk: &mut dyn Disk) -> &'static str {
     }
     if head[510] == 0x55 && head[511] == 0xAA && crate::fat::looks_like_fat(&head[..512]) { return "fat"; }
     if head[510] == 0x55 && head[511] == 0xAA { return "boot-record"; }
-    if head.iter().all(|b| *b == 0) { return "zeros"; }
+    if fast::is_all_zero(&head) { return "zeros"; }
     "unknown"
 }
 
@@ -80,13 +80,19 @@ pub fn describe(disk: &mut dyn Disk) -> Vec<String> {
         table = format!("gpt entries={count} entry_size={size} last_usable={}", le64(&head, 48));
         if (128..=4096).contains(&size) && count <= 1024 {
             let mut sector = [0u8; SECTOR];
+            let mut loaded_sec: Option<u64> = None;
             for i in 0..count {
                 let byte = i * size;
-                if (byte % SECTOR as u64 == 0 || i == 0) && disk.read(entries_lba + byte / SECTOR as u64, &mut sector).is_err() { break; }
+                let sec_idx = byte / SECTOR as u64;
+                if loaded_sec != Some(sec_idx) {
+                    let Some(lba) = entries_lba.checked_add(sec_idx) else { break };
+                    if disk.read(lba, &mut sector).is_err() { break; }
+                    loaded_sec = Some(sec_idx);
+                }
                 let at = (byte % SECTOR as u64) as usize;
                 if at + 128 > SECTOR { continue; }
                 let e = &sector[at..at + 128];
-                if e[..16].iter().all(|b| *b == 0) { continue; }
+                if fast::is_all_zero(&e[..16]) { continue; }
                 let g = guid(&e[..16]);
                 let (first, last) = (le64(e, 32), le64(e, 40));
                 let mut name = String::new();
@@ -95,7 +101,7 @@ pub fn describe(disk: &mut dyn Disk) -> Vec<String> {
                     if c == 0 { break; }
                     name.push(char::from_u32(c as u32).filter(|c| c.is_ascii_graphic()).unwrap_or('_'));
                 }
-                parts.push((first, last.saturating_sub(first) + 1, format!("type={g} ({}) name={name}", guid_name(&g))));
+                parts.push((first, last.saturating_sub(first).saturating_add(1), format!("type={g} ({}) name={name}", guid_name(&g))));
             }
         }
     } else if signed && whole != "fat" && whole != "exfat" && whole != "ntfs" {

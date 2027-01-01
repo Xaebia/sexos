@@ -8,7 +8,7 @@
 //! B+trees of $FILE_NAME keys: the root node in the record, the others in INDX blocks.
 //! Records are read one at a time on demand; only the $MFT's own run list, the volume's
 //! upper-case table and its label are kept.
-use crate::{le16, le32, le64, parts, read_bytes, Disk, Entry, Error, Format, Kind, Result, Stat, Volume};
+use crate::{fast, le16, le32, le64, parts, read_bytes, Disk, Entry, Error, Format, Kind, Result, Stat, Volume};
 use alloc::{string::String, vec, vec::Vec};
 use core::cmp::Ordering;
 
@@ -106,7 +106,7 @@ fn raw_attrs(rec: &[u8]) -> Result<Vec<Raw<'_>>> {
         let ty = r32(rec, at)?;
         if ty == 0xFFFF_FFFF { return Ok(out); }
         let len = r32(rec, at + 4)? as usize;
-        if len < 24 || len % 8 != 0 || at + len > used { return Err(Error::Corrupt); }
+        if len < 24 || len % 8 != 0 || at.checked_add(len).is_none_or(|end| end > used) { return Err(Error::Corrupt); }
         let body = &rec[at..at + len];
         let name = sl(body, le16(body, 10) as usize, body[9] as usize * 2)?;
         out.push(Raw { ty, name, flags: le16(body, 12), nonres: body[8] != 0, body });
@@ -131,7 +131,13 @@ impl Attr {
     fn extend(&mut self, r: &Raw) -> Result<()> {
         if !r.nonres || self.resident.is_some() { return Err(Error::Corrupt); }
         let ro = r16(r.body, 32)? as usize;
-        decode_runs(r.body.get(ro..).ok_or(Error::Corrupt)?, r.lowest_vcn()?, &mut self.runs)
+        let prev_end = self.runs.last().map_or(0, |run| run.vcn.saturating_add(run.len));
+        let vcn = r.lowest_vcn()?;
+        decode_runs(r.body.get(ro..).ok_or(Error::Corrupt)?, vcn, &mut self.runs)?;
+        if vcn < prev_end {
+            self.runs.sort_unstable_by_key(|run| run.vcn);
+        }
+        Ok(())
     }
     fn unreadable(&self) -> bool { self.flags & (COMPRESSED | ENCRYPTED) != 0 }
 }
@@ -222,7 +228,9 @@ impl Ntfs {
             // Past the initialized size the bytes were never written: zeros.
             if pos >= a.init { buf[done..n].fill(0); break; }
             let vcn = pos / self.cluster;
-            let run = a.runs.iter().find(|r| vcn >= r.vcn && vcn - r.vcn < r.len).ok_or(Error::Corrupt)?;
+            let idx = a.runs.partition_point(|r| r.vcn <= vcn).checked_sub(1).ok_or(Error::Corrupt)?;
+            let run = &a.runs[idx];
+            if vcn - run.vcn >= run.len { return Err(Error::Corrupt); }
             let start = mul(run.vcn, self.cluster)?;
             let end = mul(add(run.vcn, run.len)?, self.cluster)?;
             let take = (end - pos).min((n - done) as u64).min(a.init - pos) as usize;
@@ -269,7 +277,7 @@ impl Ntfs {
         let mut at = 0;
         while at + 26 <= list.len() {
             let (et, el) = (le32(&list, at), le16(&list, at + 4) as usize);
-            if el < 26 { return Err(Error::Corrupt); }
+            if el < 26 || at.checked_add(el).is_none_or(|end| end > list.len()) { return Err(Error::Corrupt); }
             let ename = sl(&list, at + list[at + 7] as usize, list[at + 6] as usize * 2)?;
             if et == ty && ename == name {
                 let (vcn, r) = (r64(&list, at + 8)?, r64(&list, at + 16)? & 0xFFFF_FFFF_FFFF);
@@ -314,9 +322,11 @@ impl Ntfs {
             _ => c,
         }
     }
-    /// Windows' file name collation: compare upper-cased UTF-16 units.
-    fn collate(&self, a: &[u16], b: &[u16]) -> Ordering {
-        a.iter().map(|&c| self.fold(c)).cmp(b.iter().map(|&c| self.fold(c)))
+    /// Windows' file name collation: compare upper-cased UTF-16 units directly against UTF-16LE bytes.
+    fn collate_le(&self, a: &[u16], b_le: &[u8]) -> Ordering {
+        a.iter()
+            .map(|&c| self.fold(c))
+            .cmp(b_le.chunks_exact(2).map(|c| self.fold(u16::from_le_bytes([c[0], c[1]]))))
     }
 
     /// Walks a node and everything below it, in name order. Depth and `budget` (how many
@@ -333,21 +343,45 @@ impl Ntfs {
         }
         Ok(())
     }
+    /// Searches one index node in-place without allocating key vectors.
+    /// Returns `Ok(Ok(mft))` on match, `Ok(Err(sub_vcn))` to descend (or `None` if not found).
+    fn search_node(&self, node: &[u8], hdr: usize, name: &[u16]) -> Result<core::result::Result<u64, Option<u64>>> {
+        let first = hdr.checked_add(r32(node, hdr)? as usize).ok_or(Error::Corrupt)?;
+        let end = hdr.checked_add(r32(node, hdr + 4)? as usize).ok_or(Error::Corrupt)?;
+        if first > end || end > node.len() { return Err(Error::Corrupt); }
+        let mut at = first;
+        loop {
+            if at + 16 > end { return Err(Error::Corrupt); }
+            let (el, kl, flags) = (le16(node, at + 8) as usize, le16(node, at + 10) as usize, le16(node, at + 12));
+            if el < 16 || at.checked_add(el).is_none_or(|x| x > end) { return Err(Error::Corrupt); }
+            let sub = if flags & 1 != 0 { Some(r64(node, at + el - 8)?) } else { None };
+            if flags & 2 != 0 {
+                return Ok(Err(sub));
+            }
+            let key = sl(node, at + 16, kl)?;
+            let units = sl(key, 66, *key.get(64).ok_or(Error::Corrupt)? as usize * 2)?;
+            match self.collate_le(name, units) {
+                Ordering::Equal => return Ok(Ok(le64(node, at) & 0xFFFF_FFFF_FFFF)),
+                Ordering::Greater => {}
+                Ordering::Less => return Ok(Err(sub)),
+            }
+            at += el;
+        }
+    }
     /// Descends the B+tree of directory `n` to `name`, matching case the way Windows does.
     fn lookup(&self, disk: &mut dyn Disk, n: u64, name: &[u16]) -> Result<u64> {
         let dir = self.open_dir(disk, n)?;
-        let mut node = entries(&dir.root, 16)?;
+        let mut cur_buf: Option<Vec<u8>> = None;
         for _ in 0..MAX_DEPTH {
-            let mut next = None;
-            for (key, sub) in node {
-                match key.map(|k| (self.collate(name, &k.name), k.mft)) {
-                    Some((Ordering::Equal, mft)) => return Ok(mft),
-                    Some((Ordering::Greater, _)) => continue,
-                    _ => { next = sub; break; }
-                }
+            let step = match &cur_buf {
+                None => self.search_node(&dir.root, 16, name)?,
+                Some(buf) => self.search_node(buf, 24, name)?,
+            };
+            match step {
+                Ok(mft) => return Ok(mft),
+                Err(Some(vcn)) => cur_buf = Some(self.node(disk, &dir, vcn)?),
+                Err(None) => return Err(Error::NotFound),
             }
-            let Some(vcn) = next else { return Err(Error::NotFound) };
-            node = entries(&self.node(disk, &dir, vcn)?, 24)?;
         }
         Err(Error::Corrupt)
     }
@@ -374,14 +408,14 @@ impl Ntfs {
 /// The entries of an index node whose header starts at `hdr`: each key (none for the
 /// closing entry) and the VCN of the child node holding the names before it.
 fn entries(node: &[u8], hdr: usize) -> Result<Vec<(Option<Key>, Option<u64>)>> {
-    let first = hdr + r32(node, hdr)? as usize;
-    let end = hdr + r32(node, hdr + 4)? as usize;
-    if end > node.len() { return Err(Error::Corrupt); }
+    let first = hdr.checked_add(r32(node, hdr)? as usize).ok_or(Error::Corrupt)?;
+    let end = hdr.checked_add(r32(node, hdr + 4)? as usize).ok_or(Error::Corrupt)?;
+    if first > end || end > node.len() { return Err(Error::Corrupt); }
     let (mut at, mut out) = (first, Vec::new());
     loop {
         if at + 16 > end { return Err(Error::Corrupt); }
         let (el, kl, flags) = (le16(node, at + 8) as usize, le16(node, at + 10) as usize, le16(node, at + 12));
-        if el < 16 || at + el > end { return Err(Error::Corrupt); }
+        if el < 16 || at.checked_add(el).is_none_or(|x| x > end) { return Err(Error::Corrupt); }
         let sub = if flags & 1 != 0 { Some(r64(node, at + el - 8)?) } else { None };
         if flags & 2 != 0 { out.push((None, sub)); return Ok(out); }
         let key = sl(node, at + 16, kl)?;
@@ -408,16 +442,13 @@ impl Volume for Ntfs {
         let (mut used, mut chunk, mut off) = (0u64, vec![0u8; 4096], 0u64);
         while off * 8 < self.clusters {
             let n = self.read_attr(disk, &a, off, &mut chunk)?;
-            for (i, &byte) in chunk[..n].iter().enumerate() {
-                let bit0 = (off + i as u64) * 8;
-                if bit0 >= self.clusters { break; }
-                let valid = (self.clusters - bit0).min(8) as u32;
-                used += (byte as u32 & ((1u32 << valid) - 1)).count_ones() as u64;
-            }
+            if n == 0 { return Err(Error::Corrupt); }
+            let bits = (self.clusters - off * 8).min((n as u64) * 8) as usize;
+            used += fast::count_ones_bits(&chunk[..n], bits);
             off += n as u64;
         }
-        let total = self.clusters * self.cluster;
-        Ok((total, total - used.min(self.clusters) * self.cluster))
+        let total = self.clusters.saturating_mul(self.cluster);
+        Ok((total, total.saturating_sub(used.min(self.clusters).saturating_mul(self.cluster))))
     }
     fn stat(&mut self, disk: &mut dyn Disk, path: &[u8]) -> Result<Stat> {
         let n = self.resolve(disk, path)?;
