@@ -124,11 +124,12 @@ fn se(e: std::io::Error, p: &Path) -> Error {
 /// A host directory as a backup source: source path `/x/y` is `root/x/y`.
 pub struct FsSource {
     root: PathBuf,
+    open_file: Option<(String, fs::File, u64)>,
 }
 
 impl FsSource {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        FsSource { root: root.into() }
+        FsSource { root: root.into(), open_file: None }
     }
     fn host(&self, path: &str) -> Result<PathBuf, Error> {
         let comps = crate::path_components(path)?;
@@ -172,15 +173,44 @@ impl Source for FsSource {
         Ok(out)
     }
     fn read(&mut self, path: &str, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
-        let p = self.host(path)?;
-        let mut f = fs::File::open(&p).map_err(|e| se(e, &p))?;
-        f.seek(SeekFrom::Start(offset)).map_err(|e| se(e, &p))?;
+        let mut cached = self.open_file.take();
+        let (mut f, mut cur_off, p_for_err) = if offset > 0 {
+            if let Some((cp, cf, co)) = cached.take() {
+                if cp == path {
+                    (cf, co, None)
+                } else {
+                    let p = self.host(path)?;
+                    let f = fs::File::open(&p).map_err(|e| se(e, &p))?;
+                    (f, 0, Some(p))
+                }
+            } else {
+                let p = self.host(path)?;
+                let f = fs::File::open(&p).map_err(|e| se(e, &p))?;
+                (f, 0, Some(p))
+            }
+        } else {
+            drop(cached);
+            let p = self.host(path)?;
+            let f = fs::File::open(&p).map_err(|e| se(e, &p))?;
+            (f, 0, Some(p))
+        };
+        let err_path = |this: &FsSource, p_opt: &Option<PathBuf>| -> PathBuf {
+            p_opt.clone().unwrap_or_else(|| this.host(path).unwrap_or_else(|_| PathBuf::from(path)))
+        };
+        if cur_off != offset {
+            f.seek(SeekFrom::Start(offset)).map_err(|e| se(e, &err_path(self, &p_for_err)))?;
+            cur_off = offset;
+        }
         let mut n = 0;
         while n < buf.len() {
-            match f.read(&mut buf[n..]).map_err(|e| se(e, &p))? {
+            match f.read(&mut buf[n..]).map_err(|e| se(e, &err_path(self, &p_for_err)))? {
                 0 => break,
                 k => n += k,
             }
+        }
+        cur_off += n as u64;
+        if n == buf.len() && n > 0 {
+            self.open_file = Some((path.to_string(), f, cur_off));
         }
         Ok(n)
     }

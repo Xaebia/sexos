@@ -3,6 +3,7 @@
 
 use crate::backend::{Backend, FileKind};
 use crate::crypto::{sha256, Rng};
+use crate::index::{IdSet, PackEntrySet};
 use crate::model::{NodeKind, Snapshot, Timestamp};
 use crate::pack::{decode_pack_header, split_pack, BlobKind, PackEntry, Packer, SNAPSHOT_AAD};
 use crate::repo::Repository;
@@ -69,11 +70,12 @@ fn buckets(t: Timestamp, off: i32) -> [i64; 5] {
 
 /// Applies a policy to snapshots (any order).
 pub fn apply_keep_policy(snaps: &[(Id, Snapshot)], p: &KeepPolicy) -> ForgetPlan {
-    let mut groups: BTreeMap<(String, Vec<String>), Vec<&(Id, Snapshot)>> = BTreeMap::new();
+    let mut groups: BTreeMap<(&str, &[String]), Vec<&(Id, Snapshot)>> = BTreeMap::new();
     for s in snaps {
-        groups.entry((s.1.host.clone(), s.1.paths.clone())).or_default().push(s);
+        groups.entry((s.1.host.as_str(), s.1.paths.as_slice())).or_default().push(s);
     }
     let mut out = ForgetPlan::default();
+    let has_tags = !p.tags.is_empty();
     for (_, mut g) in groups {
         g.sort_by(|a, b| b.1.time.cmp(&a.1.time).then(b.0.cmp(&a.0)));
         let mut last = p.last;
@@ -85,15 +87,17 @@ pub fn apply_keep_policy(snaps: &[(Id, Snapshot)], p: &KeepPolicy) -> ForgetPlan
                 last -= 1;
                 keep = true;
             }
-            let b = buckets(s.time, p.utc_offset_secs);
-            for i in 0..5 {
-                if counts[i] > 0 && seen[i] != Some(b[i]) {
-                    seen[i] = Some(b[i]);
-                    counts[i] -= 1;
-                    keep = true;
+            if counts[0] | counts[1] | counts[2] | counts[3] | counts[4] != 0 {
+                let b = buckets(s.time, p.utc_offset_secs);
+                for i in 0..5 {
+                    if counts[i] > 0 && seen[i] != Some(b[i]) {
+                        seen[i] = Some(b[i]);
+                        counts[i] -= 1;
+                        keep = true;
+                    }
                 }
             }
-            if s.tags.iter().any(|t| p.tags.contains(t)) {
+            if has_tags && s.tags.iter().any(|t| p.tags.contains(t)) {
                 keep = true;
             }
             if keep { &mut out.keep } else { &mut out.remove }.push(*id);
@@ -180,8 +184,8 @@ impl<B: Backend> Repository<B> {
     }
 
     /// Every tree and data blob reachable from a snapshot.
-    fn referenced(&mut self) -> Result<BTreeSet<Id>, Error> {
-        let mut used = BTreeSet::new();
+    fn referenced(&mut self) -> Result<IdSet, Error> {
+        let mut used = IdSet::with_seed(self.config.gear_seed);
         let mut stack: Vec<Id> = self.snapshots()?.into_iter().map(|(_, s)| s.tree).collect();
         while let Some(t) = stack.pop() {
             if !used.insert(t) {
@@ -189,7 +193,7 @@ impl<B: Backend> Repository<B> {
             }
             for n in self.load_tree(&t)?.nodes {
                 match n.kind {
-                    NodeKind::File => used.extend(n.content),
+                    NodeKind::File => used.extend_slice(&n.content),
                     NodeKind::Dir => stack.extend(n.subtree),
                     NodeKind::Symlink => {}
                 }
@@ -212,14 +216,17 @@ impl<B: Backend> Repository<B> {
     }
 
     fn prune_locked(&mut self, opts: &PruneOptions, rng: &mut dyn Rng) -> Result<PruneSummary, Error> {
+        let seed = self.config.gear_seed;
         let used = self.referenced()?;
         let index_files = self.read_index_files()?;
-        let mut packs: BTreeMap<Id, Vec<PackEntry>> = BTreeMap::new();
+        let mut packs: BTreeMap<Id, (Vec<PackEntry>, IdSet)> = BTreeMap::new();
         for (_, list) in &index_files {
             for (pid, entries) in list {
-                let v = packs.entry(*pid).or_default();
+                let (v, seen) = packs.entry(*pid).or_insert_with(|| (Vec::new(), IdSet::with_seed(seed)));
+                v.reserve(entries.len());
+                seen.reserve(entries.len());
                 for e in entries {
-                    if !v.iter().any(|x| x.id == e.id) {
+                    if seen.insert(e.id) {
                         v.push(*e);
                     }
                 }
@@ -243,8 +250,8 @@ impl<B: Backend> Repository<B> {
 
         // Pass 1: decide each pack's fate by its referenced bytes.
         let mut fate: BTreeMap<Id, Fate> = BTreeMap::new();
-        let mut first_seen: BTreeSet<Id> = BTreeSet::new();
-        for (pid, entries) in &packs {
+        let mut first_seen = IdSet::with_seed(seed);
+        for (pid, (entries, _)) in &packs {
             let (mut live, mut dead) = (0u64, 0u64);
             for e in entries {
                 if used.contains(&e.id) && first_seen.insert(e.id) {
@@ -263,16 +270,16 @@ impl<B: Backend> Repository<B> {
             fate.insert(*pid, f);
         }
         // Pass 2: what kept packs hold, and what must be copied out of repacked ones.
-        let mut have: BTreeSet<Id> = BTreeSet::new();
+        let mut have = IdSet::with_seed(seed);
         let mut new_index: Vec<(Id, Vec<PackEntry>)> = Vec::new();
-        for (pid, entries) in &packs {
+        for (pid, (entries, _)) in &packs {
             if matches!(fate[pid], Fate::Keep) {
                 let kept: Vec<PackEntry> = entries.iter().filter(|e| have.insert(e.id)).copied().collect();
                 new_index.push((*pid, kept));
             }
         }
         let mut copy: Vec<(Id, PackEntry)> = Vec::new();
-        for (pid, entries) in &packs {
+        for (pid, (entries, _)) in &packs {
             if matches!(fate[pid], Fate::Repack) {
                 for e in entries {
                     if used.contains(&e.id) && have.insert(e.id) {
@@ -293,7 +300,7 @@ impl<B: Backend> Repository<B> {
         sum.packs_repacked = fate.values().filter(|f| matches!(f, Fate::Repack)).count() as u64;
         sum.blobs_removed = packs
             .values()
-            .map(|v| v.len() as u64)
+            .map(|(v, _)| v.len() as u64)
             .sum::<u64>()
             .saturating_sub(new_index.iter().map(|(_, v)| v.len() as u64).sum::<u64>())
             .saturating_sub(copy.len() as u64);
@@ -307,11 +314,12 @@ impl<B: Backend> Repository<B> {
         }
 
         // Copy live blobs as stored: sealed blobs are bound to their id, not to a pack.
-        let mut packers = [Packer::default(), Packer::default()];
+        let mut packers = [Packer::with_seed(seed), Packer::with_seed(seed)];
         let mut cur: Option<(Id, Vec<u8>)> = None;
+        let mut hex = [0u8; 64];
         for (pid, e) in &copy {
             if cur.as_ref().map(|c| c.0) != Some(*pid) {
-                cur = Some((*pid, self.backend.get(FileKind::Pack, &pid.to_hex())?));
+                cur = Some((*pid, self.backend.get(FileKind::Pack, pid.to_hex_str(&mut hex))?));
             }
             let bytes = &cur.as_ref().unwrap().1;
             let start = e.offset as usize;
@@ -339,7 +347,7 @@ impl<B: Backend> Repository<B> {
             }
         }
         for p in &removable {
-            self.backend.delete(FileKind::Pack, &p.to_hex())?;
+            self.backend.delete(FileKind::Pack, p.to_hex_str(&mut hex))?;
         }
         self.reload_index()?;
         for n in self.backend.list(FileKind::Pack)? {
@@ -356,7 +364,8 @@ impl<B: Backend> Repository<B> {
         sum: &mut PruneSummary,
     ) -> Result<(), Error> {
         let (pid, bytes, entries) = p.finish(&self.key, rng);
-        self.backend.put(FileKind::Pack, &pid.to_hex(), &bytes)?;
+        let mut hex = [0u8; 64];
+        self.backend.put(FileKind::Pack, pid.to_hex_str(&mut hex), &bytes)?;
         index.push((pid, entries));
         sum.packs_written += 1;
         Ok(())
@@ -367,13 +376,14 @@ impl<B: Backend> Repository<B> {
     /// read whole: its name must be its SHA-256 and every blob must authenticate and match
     /// its keyed hash.
     pub fn check(&mut self, read_data: bool) -> Result<CheckReport, Error> {
+        let seed = self.config.gear_seed;
         let mut rep = CheckReport::default();
         let mut packs: BTreeMap<Id, Vec<PackEntry>> = BTreeMap::new();
         let mut names = self.backend.list(FileKind::Index)?;
         names.sort();
         for n in names {
             let r = self.backend.get(FileKind::Index, &n).and_then(|sealed| {
-                if sha256(&sealed).to_hex() != n {
+                if Id::from_hex(&n) != Some(sha256(&sealed)) {
                     return Err(Error::Corrupt("name is not its hash".into()));
                 }
                 let plain = self.key.open(crate::pack::INDEX_AAD, &sealed, "index")?;
@@ -388,24 +398,42 @@ impl<B: Backend> Repository<B> {
                 Err(e) => rep.errors.push(alloc::format!("index {n}: {e}")),
             }
         }
-        let stored: BTreeSet<String> = self.backend.list(FileKind::Pack)?.into_iter().collect();
-        for n in &stored {
-            if !Id::from_hex(n).is_some_and(|id| packs.contains_key(&id)) {
-                rep.warnings.push(alloc::format!("pack {n} is in no index (prune removes it)"));
+        let stored_list = self.backend.list(FileKind::Pack)?;
+        let mut stored_ids = IdSet::with_capacity_and_seed(stored_list.len(), seed);
+        let mut stored_names: BTreeSet<String> = BTreeSet::new();
+        for n in stored_list {
+            match Id::from_hex(&n) {
+                Some(id) => {
+                    stored_ids.insert(id);
+                    if !packs.contains_key(&id) {
+                        stored_names.insert(n);
+                    }
+                }
+                None => {
+                    stored_names.insert(n);
+                }
             }
         }
+        for n in &stored_names {
+            rep.warnings.push(alloc::format!("pack {n} is in no index (prune removes it)"));
+        }
+        let mut verify_buf = Vec::new();
         for (pid, entries) in &packs {
-            let name = pid.to_hex();
             rep.packs += 1;
-            if !stored.contains(&name) {
-                rep.errors.push(alloc::format!("pack {name} is indexed but missing"));
+            if !stored_ids.contains(pid) {
+                rep.errors.push(alloc::format!("pack {} is indexed but missing", pid.to_hex()));
                 continue;
             }
-            let r = if read_data { self.check_pack_data(pid, &mut rep) } else { self.read_pack_header(pid) };
+            let r = if read_data {
+                self.check_pack_data(pid, &mut rep, &mut verify_buf)
+            } else {
+                self.read_pack_header(pid)
+            };
             match r {
                 Ok(header) => {
+                    let header_set = PackEntrySet::from_entries(&header, seed);
                     for e in entries {
-                        if !header.contains(e) {
+                        if !header_set.contains(e) {
                             rep.errors.push(alloc::format!(
                                 "pack {}: index entry for blob {} does not match the pack",
                                 pid.short(),
@@ -418,11 +446,11 @@ impl<B: Backend> Repository<B> {
             }
         }
         // Snapshots and the trees under them.
-        let mut seen = BTreeSet::new();
+        let mut seen = IdSet::with_seed(seed);
         for n in self.backend.list(FileKind::Snapshot)? {
             rep.snapshots += 1;
             let r = self.backend.get(FileKind::Snapshot, &n).and_then(|sealed| {
-                if sha256(&sealed).to_hex() != n {
+                if Id::from_hex(&n) != Some(sha256(&sealed)) {
                     return Err(Error::Corrupt("name is not its hash".into()));
                 }
                 Snapshot::decode(&self.key.open(SNAPSHOT_AAD, &sealed, "snapshot")?)
@@ -470,22 +498,29 @@ impl<B: Backend> Repository<B> {
     }
 
     fn read_pack_header(&mut self, pid: &Id) -> Result<Vec<PackEntry>, Error> {
-        let name = pid.to_hex();
-        let size = self.backend.size(FileKind::Pack, &name)?;
+        let mut hex = [0u8; 64];
+        let name = pid.to_hex_str(&mut hex);
+        let size = self.backend.size(FileKind::Pack, name)?;
         if size < 4 {
             return Err(Error::Corrupt("too short".into()));
         }
-        let tail = self.backend.get_range(FileKind::Pack, &name, size - 4, 4)?;
+        let tail = self.backend.get_range(FileKind::Pack, name, size - 4, 4)?;
         let hl = u32::from_le_bytes(tail[..4].try_into().unwrap()) as u64;
         if hl + 4 > size {
             return Err(Error::Corrupt("header length past start".into()));
         }
-        let sealed = self.backend.get_range(FileKind::Pack, &name, size - 4 - hl, hl as u32)?;
+        let sealed = self.backend.get_range(FileKind::Pack, name, size - 4 - hl, hl as u32)?;
         decode_pack_header(&self.key, &sealed, size - 4 - hl)
     }
 
-    fn check_pack_data(&mut self, pid: &Id, rep: &mut CheckReport) -> Result<Vec<PackEntry>, Error> {
-        let bytes = self.backend.get(FileKind::Pack, &pid.to_hex())?;
+    fn check_pack_data(
+        &mut self,
+        pid: &Id,
+        rep: &mut CheckReport,
+        verify_buf: &mut Vec<u8>,
+    ) -> Result<Vec<PackEntry>, Error> {
+        let mut hex = [0u8; 64];
+        let bytes = self.backend.get(FileKind::Pack, pid.to_hex_str(&mut hex))?;
         if sha256(&bytes) != *pid {
             rep.errors.push(alloc::format!("pack {}: content does not match its name (SHA-256)", pid.short()));
         }
@@ -497,8 +532,8 @@ impl<B: Backend> Repository<B> {
                 rep.errors.push(alloc::format!("pack {}: blob {} range past end", pid.short(), e.id.short()));
                 continue;
             };
-            match self.open_blob(e, s) {
-                Ok(_) => rep.blobs_verified += 1,
+            match self.open_blob_into(e, s, verify_buf) {
+                Ok(()) => rep.blobs_verified += 1,
                 Err(err) => rep.errors.push(alloc::format!("pack {}: {err}", pid.short())),
             }
         }
