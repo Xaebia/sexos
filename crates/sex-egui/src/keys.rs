@@ -15,30 +15,100 @@ pub const PTR_SHIFT: u8 = 1;
 pub const PTR_CONTROL: u8 = 2;
 pub const PTR_ALT: u8 = 4;
 
-/// The egui key for a SexOS key code, if egui names one.
-pub fn key(code: u8) -> Option<Key> {
+const KEY_LUT: [Option<Key>; 128] = {
     use Key::*;
-    const LETTERS: [(u8, Key); 26] = [
-        (0x1E, A), (0x30, B), (0x2E, C), (0x20, D), (0x12, E), (0x21, F), (0x22, G), (0x23, H), (0x17, I),
-        (0x24, J), (0x25, K), (0x26, L), (0x32, M), (0x31, N), (0x18, O), (0x19, P), (0x10, Q), (0x13, R),
-        (0x1F, S), (0x14, T), (0x16, U), (0x2F, V), (0x11, W), (0x2D, X), (0x15, Y), (0x2C, Z),
-    ];
-    if let Some((_, k)) = LETTERS.iter().find(|(c, _)| *c == code) {
-        return Some(*k);
-    }
-    Some(match code {
-        0x02 => Num1, 0x03 => Num2, 0x04 => Num3, 0x05 => Num4, 0x06 => Num5,
-        0x07 => Num6, 0x08 => Num7, 0x09 => Num8, 0x0A => Num9, 0x0B => Num0,
-        0x01 => Escape, 0x0C => Minus, 0x0D => Equals, 0x0E => Backspace, 0x0F => Tab,
-        0x1A => OpenBracket, 0x1B => CloseBracket, 0x1C => Enter, 0x27 => Semicolon, 0x28 => Quote,
-        0x29 => Backtick, 0x2B => Backslash, 0x33 => Comma, 0x34 => Period, 0x35 => Slash, 0x39 => Space,
-        0x3B => F1, 0x3C => F2, 0x3D => F3, 0x3E => F4, 0x3F => F5, 0x40 => F6, 0x41 => F7, 0x42 => F8,
-        0x43 => F9, 0x44 => F10, 0x57 => F11, 0x58 => F12,
-        0x48 | 0x67 => ArrowUp, 0x50 | 0x6C => ArrowDown, 0x4B | 0x69 => ArrowLeft, 0x4D | 0x6A => ArrowRight,
-        0x47 | 0x66 => Home, 0x4F | 0x6B => End, 0x49 | 0x68 => PageUp, 0x51 | 0x6D => PageDown,
-        0x52 | 0x6E => Insert, 0x53 | 0x6F => Delete,
-        _ => return None,
-    })
+    let mut lut: [Option<Key>; 128] = [None; 128];
+    lut[0x01] = Some(Escape);
+    lut[0x02] = Some(Num1);
+    lut[0x03] = Some(Num2);
+    lut[0x04] = Some(Num3);
+    lut[0x05] = Some(Num4);
+    lut[0x06] = Some(Num5);
+    lut[0x07] = Some(Num6);
+    lut[0x08] = Some(Num7);
+    lut[0x09] = Some(Num8);
+    lut[0x0A] = Some(Num9);
+    lut[0x0B] = Some(Num0);
+    lut[0x0C] = Some(Minus);
+    lut[0x0D] = Some(Equals);
+    lut[0x0E] = Some(Backspace);
+    lut[0x0F] = Some(Tab);
+    lut[0x10] = Some(Q);
+    lut[0x11] = Some(W);
+    lut[0x12] = Some(E);
+    lut[0x13] = Some(R);
+    lut[0x14] = Some(T);
+    lut[0x15] = Some(Y);
+    lut[0x16] = Some(U);
+    lut[0x17] = Some(I);
+    lut[0x18] = Some(O);
+    lut[0x19] = Some(P);
+    lut[0x1A] = Some(OpenBracket);
+    lut[0x1B] = Some(CloseBracket);
+    lut[0x1C] = Some(Enter);
+    lut[0x1E] = Some(A);
+    lut[0x1F] = Some(S);
+    lut[0x20] = Some(D);
+    lut[0x21] = Some(F);
+    lut[0x22] = Some(G);
+    lut[0x23] = Some(H);
+    lut[0x24] = Some(J);
+    lut[0x25] = Some(K);
+    lut[0x26] = Some(L);
+    lut[0x27] = Some(Semicolon);
+    lut[0x28] = Some(Quote);
+    lut[0x29] = Some(Backtick);
+    lut[0x2B] = Some(Backslash);
+    lut[0x2C] = Some(Z);
+    lut[0x2D] = Some(X);
+    lut[0x2E] = Some(C);
+    lut[0x2F] = Some(V);
+    lut[0x30] = Some(B);
+    lut[0x31] = Some(N);
+    lut[0x32] = Some(M);
+    lut[0x33] = Some(Comma);
+    lut[0x34] = Some(Period);
+    lut[0x35] = Some(Slash);
+    lut[0x39] = Some(Space);
+    lut[0x3B] = Some(F1);
+    lut[0x3C] = Some(F2);
+    lut[0x3D] = Some(F3);
+    lut[0x3E] = Some(F4);
+    lut[0x3F] = Some(F5);
+    lut[0x40] = Some(F6);
+    lut[0x41] = Some(F7);
+    lut[0x42] = Some(F8);
+    lut[0x43] = Some(F9);
+    lut[0x44] = Some(F10);
+    lut[0x47] = Some(Home);
+    lut[0x48] = Some(ArrowUp);
+    lut[0x49] = Some(PageUp);
+    lut[0x4B] = Some(ArrowLeft);
+    lut[0x4D] = Some(ArrowRight);
+    lut[0x4F] = Some(End);
+    lut[0x50] = Some(ArrowDown);
+    lut[0x51] = Some(PageDown);
+    lut[0x52] = Some(Insert);
+    lut[0x53] = Some(Delete);
+    lut[0x57] = Some(F11);
+    lut[0x58] = Some(F12);
+    lut[0x66] = Some(Home);
+    lut[0x67] = Some(ArrowUp);
+    lut[0x68] = Some(PageUp);
+    lut[0x69] = Some(ArrowLeft);
+    lut[0x6A] = Some(ArrowRight);
+    lut[0x6B] = Some(End);
+    lut[0x6C] = Some(ArrowDown);
+    lut[0x6D] = Some(PageDown);
+    lut[0x6E] = Some(Insert);
+    lut[0x6F] = Some(Delete);
+    lut
+};
+
+/// The egui key for a SexOS key code, if egui names one.
+#[inline]
+pub fn key(code: u8) -> Option<Key> {
+    KEY_LUT.get(code as usize).copied().flatten()
 }
 
 pub fn modifiers(shift: bool, control: bool) -> Modifiers {
@@ -112,7 +182,8 @@ pub fn key_events_with(
 pub enum PointerKind { Move, Down(u8), Up(u8), Wheel(i8), Leave }
 
 pub fn pointer_events(x: i16, y: i16, kind: PointerKind, ppp: f32, m: Modifiers, out: &mut Vec<Event>) {
-    let pos = Pos2::new(x as f32 / ppp, y as f32 / ppp);
+    let inv_ppp = if ppp.is_finite() && ppp > 0.0 { 1.0 / ppp } else { 0.0 };
+    let pos = Pos2::new(x as f32 * inv_ppp, y as f32 * inv_ppp);
     let button = |b: u8| match b {
         1 => PointerButton::Middle,
         2 => PointerButton::Secondary,

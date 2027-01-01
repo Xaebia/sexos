@@ -84,7 +84,20 @@ pub fn clipboard_text(ctx: &egui::Context) -> String {
 
 /// Stores the latest clipboard text in egui context storage for context-menu Paste.
 pub fn set_clipboard(ctx: &egui::Context, text: &str) {
-    ctx.data_mut(|d| d.insert_temp(clipboard_id(), text.to_owned()));
+    ctx.data_mut(|d| {
+        let cur = d.get_temp_mut_or_default::<String>(clipboard_id());
+        if cur.as_str() != text {
+            cur.clear();
+            cur.push_str(text);
+        }
+    });
+}
+
+pub(crate) fn has_clipboard(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<String>(clipboard_id())
+            .is_some_and(|s| !s.is_empty())
+    })
 }
 
 /// How the window starts.
@@ -168,38 +181,52 @@ impl Painter {
 /// A 64-bit digest of everything a frame paints: clip rectangles, textures, vertices,
 /// indices, the scale, the size and the background.
 fn digest(primitives: &[egui::epaint::ClippedPrimitive], ppp: f32, size: (usize, usize), fill: egui::Color32) -> u64 {
-    struct H(u64);
-    impl H {
-        #[inline]
-        fn add(&mut self, v: u64) { self.0 = (self.0 ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(23); }
+    const PRIME: u64 = 0x100_0000_01b3;
+    #[inline(always)]
+    fn mix(h: u64, v: u64) -> u64 {
+        (h ^ v).wrapping_mul(PRIME).rotate_left(23)
     }
-    let mut h = H(0xcbf2_9ce4_8422_2325);
-    h.add(ppp.to_bits() as u64);
-    h.add(size.0 as u64);
-    h.add(size.1 as u64);
-    h.add(u32::from_ne_bytes(fill.to_array()) as u64);
+    let mut h0 = 0xcbf2_9ce4_8422_2325u64;
+    let mut h1 = 0x9e37_79b9_7f4a_7c15u64;
+    h0 = mix(h0, (ppp.to_bits() as u64) << 32 | u32::from_ne_bytes(fill.to_array()) as u64);
+    h1 = mix(h1, size.0 as u64);
+    h0 = mix(h0, size.1 as u64);
     for p in primitives {
         let r = p.clip_rect;
-        h.add((r.min.x.to_bits() as u64) << 32 | r.min.y.to_bits() as u64);
-        h.add((r.max.x.to_bits() as u64) << 32 | r.max.y.to_bits() as u64);
+        h0 = mix(h0, (r.min.x.to_bits() as u64) << 32 | r.min.y.to_bits() as u64);
+        h1 = mix(h1, (r.max.x.to_bits() as u64) << 32 | r.max.y.to_bits() as u64);
         match &p.primitive {
             egui::epaint::Primitive::Mesh(m) => {
-                h.add(match m.texture_id { egui::TextureId::Managed(n) => n, egui::TextureId::User(n) => n ^ (1 << 63) });
-                h.add(m.vertices.len() as u64);
+                let tid = match m.texture_id {
+                    egui::TextureId::Managed(n) => n,
+                    egui::TextureId::User(n) => n ^ (1 << 63),
+                };
+                h0 = mix(h0, tid);
+                h1 = mix(h1, ((m.vertices.len() as u64) << 32) ^ (m.indices.len() as u64));
                 for v in &m.vertices {
-                    h.add((v.pos.x.to_bits() as u64) << 32 | v.pos.y.to_bits() as u64);
-                    h.add((v.uv.x.to_bits() as u64) << 32 | v.uv.y.to_bits() as u64);
-                    h.add(u32::from_ne_bytes(v.color.to_array()) as u64);
+                    let pos = (v.pos.x.to_bits() as u64) << 32 | v.pos.y.to_bits() as u64;
+                    let uv = (v.uv.x.to_bits() as u64) << 32 | v.uv.y.to_bits() as u64;
+                    let col = u32::from_ne_bytes(v.color.to_array()) as u64;
+                    h0 = mix(h0, pos);
+                    h1 = mix(h1, uv);
+                    h0 = mix(h0, col);
                 }
-                h.add(m.indices.len() as u64);
-                for pair in m.indices.chunks(2) {
-                    h.add((pair[0] as u64) << 32 | pair.get(1).copied().unwrap_or(u32::MAX) as u64);
+                let mut pairs = m.indices.chunks_exact(2);
+                for pair in &mut pairs {
+                    let packed = (pair[0] as u64) << 32 | pair[1] as u64;
+                    h1 = mix(h1, packed);
+                }
+                if let [last] = pairs.remainder() {
+                    h1 = mix(h1, (*last as u64) << 32 | u32::MAX as u64);
                 }
             }
-            egui::epaint::Primitive::Callback(_) => h.add(u64::MAX),
+            egui::epaint::Primitive::Callback(_) => {
+                h0 = mix(h0, u64::MAX);
+                h1 = mix(h1, u64::MAX ^ 0x5555_5555_5555_5555);
+            }
         }
     }
-    h.0
+    mix(h0, h1)
 }
 
 /// The input for one frame of a `width` by `height` pixel window at `ppp` native
