@@ -10,9 +10,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use sex_archive::{no_progress, Archive, EntryKind, Format, IoError, Sink};
-use sex_font::{font_collection_count, inspect_font, FontMetadata};
+use sex_font::{font_collection_count, FontMetadata};
 use sha2::{Digest, Sha256};
 use ttf_parser::Face;
+
+use crate::fast_ops::{ends_with_ignore_ascii_case, inspect_face_fast, HEX_LOWER};
 
 /// Default per-member decompression cap (64 MiB) to guard against malformed archives.
 pub const DEFAULT_MAX_ARCHIVE_MEMBER_BYTES: u64 = 64 * 1024 * 1024;
@@ -131,13 +133,12 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn encode_hex(bytes: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    let mut buf = [0u8; 64];
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
     }
-    out
+    String::from_utf8(buf.to_vec()).unwrap_or_default()
 }
 
 /// Validate raw `.ttf`, `.otf`, `.ttc`, or `.otc` bytes without touching the filesystem.
@@ -207,7 +208,8 @@ pub fn validate_font_bytes(bytes: &[u8], source_name: &str) -> Result<InstallPre
             })?;
 
         let mut offsets = Vec::with_capacity(face_count);
-        let mut seen_offsets = BTreeSet::new();
+        let mut prev_off: Option<usize> = None;
+        let mut seen_offsets: Option<BTreeSet<usize>> = None;
         for (idx, chunk) in offset_table.chunks_exact(4).enumerate() {
             let off = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
             if off < header_end {
@@ -216,11 +218,33 @@ pub fn validate_font_bytes(bytes: &[u8], source_name: &str) -> Result<InstallPre
                     reason: String::from("TTC face offset overlaps collection header"),
                 });
             }
-            if !seen_offsets.insert(off) {
-                return Err(ValidationError::CorruptFont {
-                    face_index: idx as u32,
-                    reason: String::from("duplicate TTC face offset"),
-                });
+            if let Some(ref mut set) = seen_offsets {
+                if !set.insert(off) {
+                    return Err(ValidationError::CorruptFont {
+                        face_index: idx as u32,
+                        reason: String::from("duplicate TTC face offset"),
+                    });
+                }
+            } else if let Some(prev) = prev_off {
+                if off == prev {
+                    return Err(ValidationError::CorruptFont {
+                        face_index: idx as u32,
+                        reason: String::from("duplicate TTC face offset"),
+                    });
+                } else if off < prev {
+                    let mut set: BTreeSet<usize> = offsets.iter().copied().collect();
+                    if !set.insert(off) {
+                        return Err(ValidationError::CorruptFont {
+                            face_index: idx as u32,
+                            reason: String::from("duplicate TTC face offset"),
+                        });
+                    }
+                    seen_offsets = Some(set);
+                } else {
+                    prev_off = Some(off);
+                }
+            } else {
+                prev_off = Some(off);
             }
             offsets.push(off);
         }
@@ -261,10 +285,11 @@ pub fn validate_font_bytes(bytes: &[u8], source_name: &str) -> Result<InstallPre
             });
         }
 
-        let metadata = inspect_font(bytes, face_index).ok_or_else(|| ValidationError::CorruptFont {
-            face_index,
-            reason: String::from("metadata inspection failed"),
-        })?;
+        let metadata =
+            inspect_face_fast(&face, face_index).ok_or_else(|| ValidationError::CorruptFont {
+                face_index,
+                reason: String::from("metadata inspection failed"),
+            })?;
 
         faces.push(ValidatedFace {
             face_index,
@@ -355,10 +380,35 @@ fn validate_sfnt_directory(
             tag: *b"dir ",
         })?;
 
-    let mut seen_tags = BTreeSet::new();
-    for rec in dir_slice.chunks_exact(16) {
+    // OpenType table directories are sorted by ascending tag; track strict monotonicity
+    // in O(1) with zero allocations, falling back to a set only for unsorted fonts.
+    let mut prev_tag: Option<u32> = None;
+    let mut seen_tags: Option<BTreeSet<u32>> = None;
+    for (rec_idx, rec) in dir_slice.chunks_exact(16).enumerate() {
         let tag = [rec[0], rec[1], rec[2], rec[3]];
-        if !seen_tags.insert(tag) {
+        let tag_u32 = u32::from_be_bytes(tag);
+        let dup = if let Some(ref mut set) = seen_tags {
+            !set.insert(tag_u32)
+        } else if let Some(prev) = prev_tag {
+            if tag_u32 > prev {
+                prev_tag = Some(tag_u32);
+                false
+            } else if tag_u32 == prev {
+                true
+            } else {
+                let mut set = BTreeSet::new();
+                for prior in dir_slice[..rec_idx * 16].chunks_exact(16) {
+                    set.insert(u32::from_be_bytes([prior[0], prior[1], prior[2], prior[3]]));
+                }
+                let is_dup = !set.insert(tag_u32);
+                seen_tags = Some(set);
+                is_dup
+            }
+        } else {
+            prev_tag = Some(tag_u32);
+            false
+        };
+        if dup {
             let tag_str = core::str::from_utf8(&tag).unwrap_or("????");
             return Err(ValidationError::CorruptFont {
                 face_index,
@@ -559,7 +609,7 @@ pub fn validate_input(
     let looks_zip = bytes.starts_with(b"PK\x03\x04")
         || bytes.starts_with(b"PK\x05\x06")
         || bytes.starts_with(b"PK\x07\x08")
-        || source_name.to_ascii_lowercase().ends_with(".zip");
+        || ends_with_ignore_ascii_case(source_name, ".zip");
     if looks_zip {
         validate_bundle(bytes, source_name)
     } else {
@@ -572,18 +622,38 @@ pub fn validate_input(
 }
 
 fn has_unsafe_path_syntax(raw: &str) -> bool {
-    if raw.is_empty()
-        || raw.starts_with('/')
-        || raw.starts_with('\\')
-        || raw.chars().any(|c| c.is_control())
-    {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'/' || bytes[0] == b'\\' {
         return true;
     }
-    let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return true;
     }
-    raw.split(['/', '\\']).any(|seg| seg == "..")
+    // Single byte scan for C0/DEL control chars, C1 control chars (>= 0x80 via char::is_control),
+    // and `..` path traversal segments.
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == 0x7f {
+            return true;
+        }
+        if b >= 0x80 {
+            if raw[i..].chars().any(char::is_control) {
+                return true;
+            }
+            // No remaining control chars in `raw[i..]`; finish only segment check on rest.
+            return raw[seg_start..].split(['/', '\\']).any(|seg| seg == "..");
+        }
+        if b == b'/' || b == b'\\' {
+            if i - seg_start == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.' {
+                return true;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    bytes.len() - seg_start == 2 && bytes[seg_start] == b'.' && bytes[seg_start + 1] == b'.'
 }
 
 fn is_ignored_bundle_metadata(path: &str) -> bool {
@@ -595,11 +665,10 @@ fn is_ignored_bundle_metadata(path: &str) -> bool {
 }
 
 fn is_font_extension(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.ends_with(".ttf")
-        || lower.ends_with(".otf")
-        || lower.ends_with(".ttc")
-        || lower.ends_with(".otc")
+    ends_with_ignore_ascii_case(path, ".ttf")
+        || ends_with_ignore_ascii_case(path, ".otf")
+        || ends_with_ignore_ascii_case(path, ".ttc")
+        || ends_with_ignore_ascii_case(path, ".otc")
 }
 
 #[cfg(test)]

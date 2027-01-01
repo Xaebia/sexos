@@ -2,14 +2,16 @@
 //! Repertoire inspector, waterfall specimen calculator, 6-family side-by-side
 //! comparator, and Spindle monospace handoff for `/system/settings.toml`.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
-use sex_font::{inspect_font, UnicodeCoverage};
+use sex_font::UnicodeCoverage;
 use ttf_parser::Face;
 
 use crate::catalog::FontEntry;
+use crate::fast_ops::{
+    push_toml_escaped, push_u32, read_family_subfamily_fast, scan_cmap_repertoire_fast,
+};
 
 /// Maximum number of families compared side-by-side.
 pub const MAX_COMPARE_SLOTS: usize = 6;
@@ -83,47 +85,12 @@ impl Repertoire {
 /// Enumerate all supported Unicode scalar ranges for `face_index` in `bytes`.
 pub fn inspect_repertoire(bytes: &[u8], face_index: u32) -> Option<Repertoire> {
     let face = Face::parse(bytes, face_index).ok()?;
-    let meta = inspect_font(bytes, face_index)?;
-    let cmap = face.tables().cmap?;
-
-    // Periodic compaction caps peak Vec memory even on adversarial multi-subtable full-range cmaps.
-    const COMPACT_THRESHOLD: usize = 1_200_000;
-    let mut scalars: Vec<u32> = Vec::new();
-    for subtable in cmap.subtables {
-        if !subtable.is_unicode() {
-            continue;
-        }
-        subtable.codepoints(|cp| {
-            if let Some(ch) = char::from_u32(cp) {
-                if face.glyph_index(ch).is_some_and(|g| g.0 != 0) {
-                    scalars.push(cp);
-                    if scalars.len() >= COMPACT_THRESHOLD {
-                        scalars.sort_unstable();
-                        scalars.dedup();
-                    }
-                }
-            }
-        });
-    }
-
-    scalars.sort_unstable();
-    scalars.dedup();
-
-    let mut ranges: Vec<ScalarRange> = Vec::new();
-    for &cp in &scalars {
-        if let Some(last) = ranges.last_mut() {
-            if last.end.checked_add(1) == Some(cp) {
-                last.end = cp;
-                continue;
-            }
-        }
-        ranges.push(ScalarRange { start: cp, end: cp });
-    }
+    let (total_codepoints, ranges, coverage) = scan_cmap_repertoire_fast(&face)?;
 
     Some(Repertoire {
-        total_codepoints: scalars.len(),
+        total_codepoints,
         ranges,
-        coverage: meta.coverage,
+        coverage,
     })
 }
 
@@ -144,20 +111,27 @@ pub fn codepoint_page(
         };
     };
     let block_end = block_start.saturating_add(page_size - 1);
-    let mut codepoints = Vec::new();
+    let first_idx = repertoire.ranges.partition_point(|r| r.end < block_start);
+    let slice = &repertoire.ranges[first_idx..];
 
-    for r in &repertoire.ranges {
-        if r.end < block_start {
-            continue;
-        }
+    let mut count = 0usize;
+    for r in slice {
         if r.start > block_end {
             break;
         }
         let s = r.start.max(block_start);
         let e = r.end.min(block_end);
-        for cp in s..=e {
-            codepoints.push(cp);
+        count += (e - s) as usize + 1;
+    }
+
+    let mut codepoints = Vec::with_capacity(count);
+    for r in slice {
+        if r.start > block_end {
+            break;
         }
+        let s = r.start.max(block_start);
+        let e = r.end.min(block_end);
+        codepoints.extend(s..=e);
     }
 
     CodepointPage {
@@ -185,13 +159,17 @@ pub fn nonempty_pages(repertoire: &Repertoire, page_size: u32) -> Vec<u32> {
     let page_size = page_size.max(1);
     let mut pages = Vec::new();
     for r in &repertoire.ranges {
-        let first_page = r.start / page_size;
+        let mut first_page = r.start / page_size;
         let last_page = r.end / page_size;
-        for p in first_page..=last_page {
-            if pages.last().copied() != Some(p) {
-                pages.push(p);
+        if let Some(&prev) = pages.last() {
+            if prev == first_page {
+                if first_page == last_page {
+                    continue;
+                }
+                first_page += 1;
             }
         }
+        pages.extend(first_page..=last_page);
     }
     pages
 }
@@ -228,23 +206,27 @@ pub fn calculate_waterfall(
     row_gap_px: i32,
 ) -> Option<WaterfallLayout> {
     let face = Face::parse(bytes, face_index).ok()?;
-    let meta = inspect_font(bytes, face_index)?;
     let upem = face.units_per_em() as i64;
     if upem <= 0 {
         return None;
     }
+    let (family, subfamily) = read_family_subfamily_fast(&face);
+    let ascender = face.ascender() as i64;
+    let descender = face.descender() as i64;
+    let line_gap = face.line_gap().max(0) as i64;
 
     let sample_advance_units = measure_text_advance_units(&face, sample);
     let mut rows = Vec::with_capacity(sizes_px.len());
     let mut y = 0i32;
     let mut max_width = 0i32;
+    let clamped_gap = row_gap_px.max(0);
 
     for &raw_size in sizes_px {
         let size_px = raw_size.max(1);
         let size_px_i32 = i32::try_from(size_px).unwrap_or(i32::MAX);
-        let asc_px = scale_round(meta.ascender as i64, size_px, upem).max(1);
-        let desc_px = scale_round(meta.descender as i64, size_px, upem).min(0);
-        let gap_px = scale_round(meta.line_gap.max(0) as i64, size_px, upem);
+        let asc_px = scale_round(ascender, size_px, upem).max(1);
+        let desc_px = scale_round(descender, size_px, upem).min(0);
+        let gap_px = scale_round(line_gap, size_px, upem);
         let line_height_px = asc_px
             .saturating_sub(desc_px)
             .saturating_add(gap_px)
@@ -263,18 +245,18 @@ pub fn calculate_waterfall(
             estimated_advance_px,
             text: String::from(sample),
         });
-        y = y.saturating_add(line_height_px).saturating_add(row_gap_px.max(0));
+        y = y.saturating_add(line_height_px).saturating_add(clamped_gap);
     }
 
     let total_height_px = if rows.is_empty() {
         0
     } else {
-        y.saturating_sub(row_gap_px.max(0))
+        y.saturating_sub(clamped_gap)
     };
 
     Some(WaterfallLayout {
-        family: meta.family,
-        subfamily: meta.subfamily,
+        family,
+        subfamily,
         total_height_px,
         max_width_px: max_width,
         rows,
@@ -372,12 +354,23 @@ pub fn build_comparison(
     for (slot_index, &(bytes, face_index)) in faces.iter().enumerate() {
         let face = Face::parse(bytes, face_index)
             .map_err(|_| CompareError::InvalidFont { slot: slot_index })?;
-        let meta = inspect_font(bytes, face_index)
-            .ok_or(CompareError::InvalidFont { slot: slot_index })?;
-        let upem = meta.units_per_em as i64;
+        let units_per_em = face.units_per_em();
+        if units_per_em == 0 {
+            return Err(CompareError::InvalidFont { slot: slot_index });
+        }
+        let upem = units_per_em as i64;
+        let (family, subfamily) = read_family_subfamily_fast(&face);
+        let raw_weight = face.weight().to_number();
+        let weight = if raw_weight == 0 {
+            400
+        } else {
+            raw_weight.clamp(100, 900)
+        };
+        let ascender = face.ascender();
+        let descender = face.descender();
 
-        let cap_height = meta
-            .cap_height
+        let cap_height = face
+            .capital_height()
             .filter(|&h| h > 0)
             .or_else(|| {
                 face.glyph_index('H')
@@ -386,8 +379,8 @@ pub fn build_comparison(
             })
             .unwrap_or(((upem * 7) / 10) as i16);
 
-        let x_height = meta
-            .x_height
+        let x_height = face
+            .x_height()
             .filter(|&h| h > 0)
             .or_else(|| {
                 face.glyph_index('x')
@@ -396,30 +389,27 @@ pub fn build_comparison(
             })
             .unwrap_or(((upem * 5) / 10) as i16);
 
-        let ascender_px = scale_round(meta.ascender as i64, size_px, upem);
-        let descender_px = scale_round(meta.descender as i64, size_px, upem).min(0);
+        let ascender_px = scale_round(ascender as i64, size_px, upem);
+        let descender_px = scale_round(descender as i64, size_px, upem).min(0);
         let cap_height_px = scale_round(cap_height as i64, size_px, upem);
         let x_height_px = scale_round(x_height as i64, size_px, upem);
 
-        let sample_advance_units = measure_text_advance_units(&face, sample_word);
+        let (sample_advance_units, missing_chars) =
+            measure_text_advance_and_missing(&face, sample_word);
         let sample_width_px = scale_round(sample_advance_units, size_px, upem);
-        let missing_chars = sample_word
-            .chars()
-            .filter(|&c| face.glyph_index(c).is_none_or(|g| g.0 == 0))
-            .count();
 
         max_asc_px = max_asc_px.max(ascender_px);
         max_desc_depth_px = max_desc_depth_px.max(descender_px.saturating_neg());
 
         raw_slots.push(RawSlot {
-            family: meta.family,
-            subfamily: meta.subfamily,
-            weight: meta.weight,
-            is_italic: meta.is_italic || meta.is_oblique,
+            family,
+            subfamily,
+            weight,
+            is_italic: face.is_italic() || face.is_oblique(),
             metrics: NormalizedMetrics {
-                units_per_em: meta.units_per_em,
-                ascender: meta.ascender,
-                descender: meta.descender,
+                units_per_em,
+                ascender,
+                descender,
                 cap_height,
                 x_height,
                 ascender_px,
@@ -526,7 +516,7 @@ impl SpindleFontConfig {
             "monospace_sha256",
         ];
 
-        let mut out = String::new();
+        let mut out = String::with_capacity(existing_toml.len() + self.toml_fragment.len() + 2);
         let mut in_spindle = false;
         let mut saw_spindle = false;
         let mut wrote_keys = false;
@@ -667,33 +657,21 @@ fn build_spindle_config(entry: &FontEntry, advance_units: Option<u16>) -> Spindl
 }
 
 fn push_spindle_kv(out: &mut String, cfg: &SpindleFontConfig) {
-    out.push_str(&format!("monospace_font = \"{}\"\n", escape_toml_str(&cfg.family)));
-    out.push_str(&format!(
-        "monospace_font_path = \"{}\"\n",
-        escape_toml_str(&cfg.path)
-    ));
-    out.push_str(&format!("monospace_face_index = {}\n", cfg.face_index));
-    out.push_str(&format!(
-        "monospace_sha256 = \"{}\"\n",
-        escape_toml_str(&cfg.sha256_hex)
-    ));
+    out.push_str("monospace_font = \"");
+    push_toml_escaped(out, &cfg.family);
+    out.push_str("\"\nmonospace_font_path = \"");
+    push_toml_escaped(out, &cfg.path);
+    out.push_str("\"\nmonospace_face_index = ");
+    push_u32(out, cfg.face_index);
+    out.push_str("\nmonospace_sha256 = \"");
+    push_toml_escaped(out, &cfg.sha256_hex);
+    out.push_str("\"\n");
 }
 
+#[cfg(test)]
 fn escape_toml_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\x7f' => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
+    push_toml_escaped(&mut out, s);
     out
 }
 
@@ -707,17 +685,48 @@ fn measure_text_advance_units(face: &Face<'_>, text: &str) -> i64 {
     total
 }
 
+fn measure_text_advance_and_missing(face: &Face<'_>, text: &str) -> (i64, usize) {
+    let mut total = 0i64;
+    let mut missing = 0usize;
+    for ch in text.chars() {
+        match face.glyph_index(ch) {
+            Some(gid) => {
+                if gid.0 == 0 {
+                    missing += 1;
+                }
+                total = total.saturating_add(face.glyph_hor_advance(gid).unwrap_or(0) as i64);
+            }
+            None => {
+                missing += 1;
+            }
+        }
+    }
+    (total, missing)
+}
+
+#[inline]
 fn scale_round(units: i64, size_px: u32, upem: i64) -> i32 {
     if upem <= 0 {
         return 0;
     }
-    let num = (units as i128) * (size_px as i128);
-    let upem = upem as i128;
+    // Fast i64 path avoids software 128-bit division for all non-overflowing inputs.
     let half = upem / 2;
+    if let Some(prod) = units.checked_mul(size_px as i64) {
+        if prod >= 0 {
+            if let Some(sum) = prod.checked_add(half) {
+                return (sum / upem).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            }
+        } else if let Some(diff) = prod.checked_sub(half) {
+            return (diff / upem).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        }
+    }
+    let num = (units as i128) * (size_px as i128);
+    let upem128 = upem as i128;
+    let half128 = upem128 / 2;
     let scaled = if num >= 0 {
-        (num + half) / upem
+        (num + half128) / upem128
     } else {
-        (num - half) / upem
+        (num - half128) / upem128
     };
     scaled.clamp(i32::MIN as i128, i32::MAX as i128) as i32
 }

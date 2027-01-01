@@ -10,6 +10,7 @@ extern crate alloc;
 
 pub mod catalog;
 pub mod cli;
+pub(crate) mod fast_ops;
 pub mod shared_arena;
 pub mod specimen;
 pub mod validator;
