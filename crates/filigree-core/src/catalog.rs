@@ -2,14 +2,19 @@
 //! Font catalog, legacy family folding, duplicate detection, smart collections,
 //! and non-destructive `/system/fonts/active.toml` activation manifest.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
-use sex_font::{inspect_font, FontClass, FontMetadata, UnicodeCoverage};
+use sex_font::{FontClass, FontMetadata, UnicodeCoverage};
+use ttf_parser::Face;
 
+use crate::fast_ops::{
+    cmp_ascii_ignore_case, fast_hash_ascii_lower, fast_hash_exact, inspect_face_fast, mix_hash,
+    push_toml_escaped, push_u32, trim_fast, AsciiLowerStr, Bloom256, HashIndex,
+};
 use crate::validator::{encode_hex, sha256_digest};
 
 /// Default filesystem path for the non-destructive activation manifest.
@@ -34,7 +39,8 @@ pub struct FontEntry {
 impl FontEntry {
     /// Inspect `bytes` at `face_index` and build a catalog entry.
     pub fn from_bytes(path: impl Into<String>, face_index: u32, bytes: &[u8]) -> Option<Self> {
-        let metadata = inspect_font(bytes, face_index)?;
+        let face = Face::parse(bytes, face_index).ok()?;
+        let metadata = inspect_face_fast(&face, face_index)?;
         let sha256 = sha256_digest(bytes);
         Some(Self::from_metadata(path, face_index, sha256, metadata))
     }
@@ -47,7 +53,10 @@ impl FontEntry {
         metadata: FontMetadata,
     ) -> Self {
         let sha256_hex = encode_hex(&sha256);
-        let id = format!("{sha256_hex}#{face_index}");
+        let mut id = String::with_capacity(64 + 1 + 10);
+        id.push_str(&sha256_hex);
+        id.push('#');
+        push_u32(&mut id, face_index);
         Self {
             id,
             path: path.into(),
@@ -108,57 +117,78 @@ impl FontEntry {
     }
 }
 
-/// Ordered style/weight suffixes folded out of legacy `name` ID 1 family strings.
-/// Slant tokens are listed first so compound names like `"Foo Extra Bold Italic"`
-/// strip `"Italic"` and then `"Extra Bold"`.
-const LEGACY_STYLE_SUFFIXES: &[&str] = &[
-    "italic",
-    "oblique",
-    "extra light",
-    "extralight",
-    "ultra light",
-    "ultralight",
-    "semi bold",
-    "semibold",
-    "demi bold",
-    "demibold",
-    "extra bold",
-    "extrabold",
-    "ultra bold",
-    "ultrabold",
-    "thin",
-    "hairline",
-    "light",
-    "book",
-    "regular",
-    "normal",
-    "medium",
-    "bold",
-    "heavy",
-    "black",
-];
+#[inline]
+fn try_strip_style_suffix<'a>(cur: &'a str, suffix: &str) -> Option<&'a str> {
+    if cur.len() > suffix.len() {
+        let split_at = cur.len() - suffix.len();
+        let bytes = cur.as_bytes();
+        let sep = bytes[split_at - 1];
+        if (sep == b' ' || sep == b'-' || sep == b'_')
+            && bytes[split_at..].eq_ignore_ascii_case(suffix.as_bytes())
+        {
+            let mut end = split_at - 1;
+            while end > 0 && matches!(bytes[end - 1], b' ' | b'-' | b'_') {
+                end -= 1;
+            }
+            let candidate = trim_fast(&cur[..end]);
+            if !candidate.is_empty() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
 
 /// Zero-allocation variant of [`canonical_family_name`], returning the folded
 /// canonical family subslice directly from `raw_family`.
 pub fn canonical_family_slice(raw_family: &str) -> &str {
-    let mut cur = raw_family.trim();
+    let mut cur = trim_fast(raw_family);
     loop {
-        let mut stripped = None;
-        for suffix in LEGACY_STYLE_SUFFIXES {
-            if cur.len() > suffix.len() {
-                let split_at = cur.len() - suffix.len();
-                if cur.as_bytes()[split_at..].eq_ignore_ascii_case(suffix.as_bytes()) {
-                    let prefix = &cur[..split_at];
-                    if prefix.ends_with([' ', '-', '_']) {
-                        let candidate = prefix.trim_end_matches([' ', '-', '_']).trim();
-                        if !candidate.is_empty() {
-                            stripped = Some(candidate);
-                            break;
-                        }
-                    }
+        let bytes = cur.as_bytes();
+        let Some(&last) = bytes.last() else {
+            break;
+        };
+        // Dispatch by final ASCII byte so non-style endings exit in O(1) with zero suffix scans,
+        // while matching the exact relative precedence of all 24 legacy style/weight suffixes.
+        let stripped = match last.to_ascii_lowercase() {
+            b'c' => try_strip_style_suffix(cur, "italic"),
+            b'e' => try_strip_style_suffix(cur, "oblique")
+                .or_else(|| try_strip_style_suffix(cur, "hairline")),
+            b't' => {
+                if bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"light") {
+                    try_strip_style_suffix(cur, "extra light")
+                        .or_else(|| try_strip_style_suffix(cur, "extralight"))
+                        .or_else(|| try_strip_style_suffix(cur, "ultra light"))
+                        .or_else(|| try_strip_style_suffix(cur, "ultralight"))
+                        .or_else(|| try_strip_style_suffix(cur, "light"))
+                } else {
+                    None
                 }
             }
-        }
+            b'd' => {
+                if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b"bold") {
+                    try_strip_style_suffix(cur, "semi bold")
+                        .or_else(|| try_strip_style_suffix(cur, "semibold"))
+                        .or_else(|| try_strip_style_suffix(cur, "demi bold"))
+                        .or_else(|| try_strip_style_suffix(cur, "demibold"))
+                        .or_else(|| try_strip_style_suffix(cur, "extra bold"))
+                        .or_else(|| try_strip_style_suffix(cur, "extrabold"))
+                        .or_else(|| try_strip_style_suffix(cur, "ultra bold"))
+                        .or_else(|| try_strip_style_suffix(cur, "ultrabold"))
+                        .or_else(|| try_strip_style_suffix(cur, "bold"))
+                } else {
+                    None
+                }
+            }
+            b'n' => try_strip_style_suffix(cur, "thin"),
+            b'k' => try_strip_style_suffix(cur, "book")
+                .or_else(|| try_strip_style_suffix(cur, "black")),
+            b'r' => try_strip_style_suffix(cur, "regular"),
+            b'l' => try_strip_style_suffix(cur, "normal"),
+            b'm' => try_strip_style_suffix(cur, "medium"),
+            b'y' => try_strip_style_suffix(cur, "heavy"),
+            _ => None,
+        };
         match stripped {
             Some(next) => cur = next,
             None => break,
@@ -211,17 +241,42 @@ impl UnifiedFamily {
 
 /// Group entries into unified families, folding weight-split legacy names and sorting faces.
 pub fn unify_families(entries: &[FontEntry]) -> Vec<UnifiedFamily> {
-    let mut groups: BTreeMap<String, (String, Vec<FontEntry>)> = BTreeMap::new();
+    unify_families_iter(entries.iter(), entries.len())
+}
+
+/// Group borrowed entry references into unified families without an intermediate `Vec<FontEntry>` clone.
+pub(crate) fn unify_families_refs(entries: &[&FontEntry]) -> Vec<UnifiedFamily> {
+    unify_families_iter(entries.iter().copied(), entries.len())
+}
+
+fn unify_families_iter<'a>(
+    entries: impl Iterator<Item = &'a FontEntry>,
+    len_hint: usize,
+) -> Vec<UnifiedFamily> {
+    let mut groups: Vec<(&'a str, u64, Vec<FontEntry>)> = Vec::with_capacity(len_hint.min(64));
+    let mut index = HashIndex::with_expected(len_hint);
+
     for entry in entries {
-        let canon = entry.canonical_family();
-        let key = canon.to_ascii_lowercase();
-        let slot = groups.entry(key).or_insert_with(|| (canon, Vec::new()));
-        slot.1.push(entry.clone());
+        let canon = canonical_family_slice(&entry.metadata.family);
+        let h = fast_hash_ascii_lower(canon.as_bytes());
+        if let Some(slot) = index.find(h, |idx| groups[idx].1 == h && groups[idx].0.eq_ignore_ascii_case(canon)) {
+            groups[slot].2.push(entry.clone());
+        } else {
+            let new_idx = groups.len();
+            let mut faces = Vec::with_capacity(4);
+            faces.push(entry.clone());
+            groups.push((canon, h, faces));
+            index.insert_unique(h, new_idx, |idx| groups[idx].1);
+        }
     }
 
-    let mut families: Vec<UnifiedFamily> = groups
-        .into_values()
-        .map(|(name, mut faces)| {
+    groups.sort_by(|a, b| {
+        cmp_ascii_ignore_case(a.0.as_bytes(), b.0.as_bytes()).then_with(|| a.0.cmp(b.0))
+    });
+
+    groups
+        .into_iter()
+        .map(|(name, _, mut faces)| {
             faces.sort_by(|a, b| {
                 (
                     a.metadata.weight,
@@ -238,17 +293,12 @@ pub fn unify_families(entries: &[FontEntry]) -> Vec<UnifiedFamily> {
                         b.path.as_str(),
                     ))
             });
-            UnifiedFamily { name, faces }
+            UnifiedFamily {
+                name: String::from(name),
+                faces,
+            }
         })
-        .collect();
-
-    families.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    families
+        .collect()
 }
 
 /// Parsed numeric version components for comparing shadowed font releases.
@@ -360,72 +410,144 @@ pub struct DuplicateGroup {
     pub tidy_plan: Vec<TidyAction>,
 }
 
+enum DupBucket<'a> {
+    One(&'a FontEntry),
+    Many(Vec<&'a FontEntry>),
+}
+
+impl<'a> DupBucket<'a> {
+    #[inline]
+    fn push(&mut self, entry: &'a FontEntry) {
+        match self {
+            DupBucket::One(first) => {
+                let first = *first;
+                *self = DupBucket::Many(alloc::vec![first, entry]);
+            }
+            DupBucket::Many(v) => v.push(entry),
+        }
+    }
+}
+
 /// Detect exact SHA-256 duplicates and version-shadowed family/style collisions.
 pub fn find_duplicates(entries: &[FontEntry]) -> Vec<DuplicateGroup> {
     let mut groups = Vec::new();
+    if entries.len() < 2 {
+        return groups;
+    }
 
-    // 1. Exact SHA-256 + face_index duplicates.
-    let mut by_sha: BTreeMap<(&str, u32), Vec<&FontEntry>> = BTreeMap::new();
+    // 1. Exact SHA-256 + face_index duplicates via O(1) hash index (zero Vec allocs for unique faces).
+    let mut sha_buckets: Vec<(&str, u32, u64, DupBucket<'_>)> = Vec::with_capacity(entries.len());
+    let mut sha_index = HashIndex::with_expected(entries.len());
+
     for e in entries {
-        by_sha
-            .entry((e.sha256_hex.as_str(), e.face_index))
-            .or_default()
-            .push(e);
+        let h = mix_hash(fast_hash_exact(e.sha256_hex.as_bytes()), e.face_index as u64);
+        if let Some(slot) = sha_index.find(h, |idx| {
+            sha_buckets[idx].2 == h
+                && sha_buckets[idx].1 == e.face_index
+                && sha_buckets[idx].0 == e.sha256_hex.as_str()
+        }) {
+            sha_buckets[slot].3.push(e);
+        } else {
+            let new_idx = sha_buckets.len();
+            sha_buckets.push((e.sha256_hex.as_str(), e.face_index, h, DupBucket::One(e)));
+            sha_index.insert_unique(h, new_idx, |idx| sha_buckets[idx].2);
+        }
     }
 
-    let mut canonical_sha_keepers: Vec<&FontEntry> = Vec::new();
-    for ((sha_hex, face_index), mut cluster) in by_sha {
-        cluster.sort_by(|a, b| keeper_preference(a, b));
-        canonical_sha_keepers.push(cluster[0]);
-
-        if cluster.len() > 1 {
-            let keeper = cluster[0];
-            let mut shadowed_paths = Vec::with_capacity(cluster.len() - 1);
-            let mut tidy_plan = Vec::with_capacity(cluster.len());
-            tidy_plan.push(TidyAction {
-                action: TidyVerb::Keep,
-                path: keeper.path.clone(),
-                face_index,
-                reason: format!("primary copy for sha256:{sha_hex}"),
-            });
-            for dup in &cluster[1..] {
-                shadowed_paths.push(dup.path.clone());
-                tidy_plan.push(TidyAction {
-                    action: TidyVerb::RemoveDuplicate,
-                    path: dup.path.clone(),
-                    face_index,
-                    reason: format!("byte-identical duplicate of {}", keeper.path),
-                });
+    let mut canonical_sha_keepers: Vec<&FontEntry> = Vec::with_capacity(sha_buckets.len());
+    let mut exact_clusters: Vec<(&str, u32, Vec<&FontEntry>)> = Vec::new();
+    for (sha_hex, face_index, _, bucket) in sha_buckets {
+        match bucket {
+            DupBucket::One(keeper) => {
+                canonical_sha_keepers.push(keeper);
             }
-            groups.push(DuplicateGroup {
-                kind: DuplicateKind::ExactSha256,
-                family: keeper.canonical_family(),
-                subfamily: keeper.metadata.subfamily.clone(),
-                sha256_hex: Some(String::from(sha_hex)),
-                keeper_path: keeper.path.clone(),
-                shadowed_paths,
-                tidy_plan,
+            DupBucket::Many(mut cluster) => {
+                cluster.sort_by(|a, b| keeper_preference(a, b));
+                canonical_sha_keepers.push(cluster[0]);
+                exact_clusters.push((sha_hex, face_index, cluster));
+            }
+        }
+    }
+
+    // Preserve deterministic `(sha_hex, face_index)` group order matching the original BTreeMap.
+    exact_clusters.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (sha_hex, face_index, cluster) in exact_clusters {
+        let keeper = cluster[0];
+        let mut shadowed_paths = Vec::with_capacity(cluster.len() - 1);
+        let mut tidy_plan = Vec::with_capacity(cluster.len());
+        tidy_plan.push(TidyAction {
+            action: TidyVerb::Keep,
+            path: keeper.path.clone(),
+            face_index,
+            reason: format!("primary copy for sha256:{sha_hex}"),
+        });
+        for dup in &cluster[1..] {
+            shadowed_paths.push(dup.path.clone());
+            tidy_plan.push(TidyAction {
+                action: TidyVerb::RemoveDuplicate,
+                path: dup.path.clone(),
+                face_index,
+                reason: format!("byte-identical duplicate of {}", keeper.path),
             });
         }
+        groups.push(DuplicateGroup {
+            kind: DuplicateKind::ExactSha256,
+            family: keeper.canonical_family(),
+            subfamily: keeper.metadata.subfamily.clone(),
+            sha256_hex: Some(String::from(sha_hex)),
+            keeper_path: keeper.path.clone(),
+            shadowed_paths,
+            tidy_plan,
+        });
     }
 
-    // 2. Version-shadowed family/style collisions among distinct SHA-256 faces.
-    let mut by_style: BTreeMap<(String, u16, bool, u8), Vec<&FontEntry>> = BTreeMap::new();
+    // 2. Version-shadowed family/style collisions among distinct SHA-256 faces (zero String/Vec allocs for unique styles).
+    let mut style_buckets: Vec<(&str, u16, bool, u8, u64, DupBucket<'_>)> =
+        Vec::with_capacity(canonical_sha_keepers.len());
+    let mut style_index = HashIndex::with_expected(canonical_sha_keepers.len());
+
     for e in canonical_sha_keepers {
-        let key = (
-            e.canonical_family().to_ascii_lowercase(),
-            e.metadata.weight,
-            e.metadata.is_italic || e.metadata.is_oblique,
-            e.metadata.width_class,
-        );
-        by_style.entry(key).or_default().push(e);
+        let canon = canonical_family_slice(&e.metadata.family);
+        let weight = e.metadata.weight;
+        let slanted = e.metadata.is_italic || e.metadata.is_oblique;
+        let width_class = e.metadata.width_class;
+        let style_bits =
+            (weight as u64) | ((slanted as u64) << 16) | ((width_class as u64) << 24);
+        let h = mix_hash(fast_hash_ascii_lower(canon.as_bytes()), style_bits);
+
+        if let Some(slot) = style_index.find(h, |idx| {
+            let b = &style_buckets[idx];
+            b.4 == h
+                && b.1 == weight
+                && b.2 == slanted
+                && b.3 == width_class
+                && b.0.eq_ignore_ascii_case(canon)
+        }) {
+            style_buckets[slot].5.push(e);
+        } else {
+            let new_idx = style_buckets.len();
+            style_buckets.push((canon, weight, slanted, width_class, h, DupBucket::One(e)));
+            style_index.insert_unique(h, new_idx, |idx| style_buckets[idx].4);
+        }
     }
 
-    for (_key, mut cluster) in by_style {
-        if cluster.len() <= 1 {
-            continue;
+    let mut style_clusters: Vec<(&str, u16, bool, u8, Vec<&FontEntry>)> = Vec::new();
+    for (canon, weight, slanted, width_class, _, bucket) in style_buckets {
+        if let DupBucket::Many(cluster) = bucket {
+            style_clusters.push((canon, weight, slanted, width_class, cluster));
         }
-        cluster.sort_by(|a, b| version_preference(a, b));
+    }
+
+    // Preserve deterministic `(canon_lower, weight, slanted, width_class)` group order.
+    style_clusters.sort_by(|a, b| {
+        (AsciiLowerStr(a.0), a.1, a.2, a.3).cmp(&(AsciiLowerStr(b.0), b.1, b.2, b.3))
+    });
+
+    for (_canon, _weight, _slanted, _width, mut cluster) in style_clusters {
+        cluster.sort_by(|a, b| {
+            version_preference(a, b)
+                .then_with(|| (a.sha256_hex.as_str(), a.face_index).cmp(&(b.sha256_hex.as_str(), b.face_index)))
+        });
         let keeper = cluster[0];
         let keeper_ver = keeper
             .metadata
@@ -484,11 +606,64 @@ fn keeper_preference(a: &FontEntry, b: &FontEntry) -> Ordering {
     ))
 }
 
+#[inline]
+fn version_digits_start(raw: Option<&str>) -> &[u8] {
+    let Some(s) = raw else {
+        return &[];
+    };
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_digit() {
+            return &bytes[i..];
+        }
+    }
+    &[]
+}
+
+#[inline]
+fn next_version_part(bytes: &[u8], idx: &mut usize) -> Option<u32> {
+    if *idx >= bytes.len() || !bytes[*idx].is_ascii_digit() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    while *idx < bytes.len() && bytes[*idx].is_ascii_digit() {
+        val = val.saturating_mul(10).saturating_add((bytes[*idx] - b'0') as u32);
+        *idx += 1;
+    }
+    if *idx < bytes.len() && bytes[*idx] == b'.' {
+        *idx += 1;
+    } else {
+        *idx = bytes.len();
+    }
+    Some(val)
+}
+
+/// Zero-allocation version comparison matching `FontVersion::cmp` on `parsed_version().unwrap_or_default()`.
+fn cmp_version_str(a: Option<&str>, b: Option<&str>) -> Ordering {
+    let ab = version_digits_start(a);
+    let bb = version_digits_start(b);
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    loop {
+        let pa = next_version_part(ab, &mut ia);
+        let pb = next_version_part(bb, &mut ib);
+        match (pa, pb) {
+            (None, None) => return Ordering::Equal,
+            (va, vb) => match va.unwrap_or(0).cmp(&vb.unwrap_or(0)) {
+                Ordering::Equal => continue,
+                ord => return ord,
+            },
+        }
+    }
+}
+
 fn version_preference(a: &FontEntry, b: &FontEntry) -> Ordering {
     // Higher parsed version first, then keeper_preference.
-    let va = a.parsed_version().unwrap_or_default();
-    let vb = b.parsed_version().unwrap_or_default();
-    vb.cmp(&va).then_with(|| keeper_preference(a, b))
+    cmp_version_str(
+        b.metadata.version.as_deref(),
+        a.metadata.version.as_deref(),
+    )
+    .then_with(|| keeper_preference(a, b))
 }
 
 /// Parse error for `/system/fonts/active.toml`.
@@ -569,51 +744,174 @@ impl ActiveManifest {
 
     /// Whether `entry` is currently active under this manifest.
     pub fn is_entry_active(&self, entry: &FontEntry) -> bool {
-        let canon = canonical_family_slice(&entry.metadata.family);
-        let family_off = self.deactivated_families.iter().any(|f| {
-            f.eq_ignore_ascii_case(canon) || f.eq_ignore_ascii_case(&entry.metadata.family)
-        });
-        if family_off {
-            return false;
+        if !self.deactivated_families.is_empty() {
+            let canon = canonical_family_slice(&entry.metadata.family);
+            let family_off = self.deactivated_families.iter().any(|f| {
+                f.eq_ignore_ascii_case(canon) || f.eq_ignore_ascii_case(&entry.metadata.family)
+            });
+            if family_off {
+                return false;
+            }
         }
-        let face_off = self.deactivated_faces.contains(&entry.id)
-            || self.deactivated_faces.contains(&entry.sha256_hex)
-            || self.deactivated_faces.contains(&entry.path);
-        !face_off
+        if !self.deactivated_faces.is_empty() {
+            let face_off = self.deactivated_faces.contains(&entry.id)
+                || self.deactivated_faces.contains(&entry.sha256_hex)
+                || self.deactivated_faces.contains(&entry.path);
+            if face_off {
+                return false;
+            }
+        }
+        true
     }
 
     /// Apply activation states to `entries` in place without mutating files.
     pub fn apply(&self, entries: &mut [FontEntry]) {
-        if self.deactivated_families.len() <= 4 {
+        let has_fams = !self.deactivated_families.is_empty();
+        let has_faces = !self.deactivated_faces.is_empty();
+        if !has_fams && !has_faces {
+            for entry in entries {
+                entry.active = true;
+            }
+            return;
+        }
+        if self.deactivated_families.len() <= 4 && self.deactivated_faces.len() <= 4 {
             for entry in entries {
                 entry.active = self.is_entry_active(entry);
             }
             return;
         }
-        let lowered_families: BTreeSet<String> = self
-            .deactivated_families
-            .iter()
-            .map(|f| f.to_ascii_lowercase())
-            .collect();
-        for entry in entries {
-            let canon_lower = canonical_family_slice(&entry.metadata.family).to_ascii_lowercase();
-            let raw_lower = entry.metadata.family.to_ascii_lowercase();
-            let family_off =
-                lowered_families.contains(&canon_lower) || lowered_families.contains(&raw_lower);
-            if family_off {
-                entry.active = false;
-                continue;
+
+        // Build zero-String-allocation O(1) prefix/length prefilters + 256-bit Bloom + hash indices.
+        let mut fam_bloom = Bloom256::default();
+        let mut fam_first_mask = [0u64; 4];
+        let mut fam_min_len = usize::MAX;
+        let mut fam_max_len = 0usize;
+        let mut fam_items: Vec<(&str, u64)> = Vec::with_capacity(self.deactivated_families.len());
+        let fam_index = if has_fams {
+            let mut idx = HashIndex::with_expected(self.deactivated_families.len());
+            for f in &self.deactivated_families {
+                let s = f.as_str();
+                let b = s.as_bytes();
+                if let Some(&first) = b.first() {
+                    let fl = first.to_ascii_lowercase() as usize;
+                    fam_first_mask[fl >> 6] |= 1u64 << (fl & 63);
+                }
+                fam_min_len = fam_min_len.min(b.len());
+                fam_max_len = fam_max_len.max(b.len());
+                let h = fast_hash_ascii_lower(b);
+                fam_bloom.insert(h);
+                if idx
+                    .find(h, |i| fam_items[i].1 == h && fam_items[i].0.eq_ignore_ascii_case(s))
+                    .is_none()
+                {
+                    let slot = fam_items.len();
+                    fam_items.push((s, h));
+                    idx.insert_unique(h, slot, |i| fam_items[i].1);
+                }
             }
-            entry.active = !(self.deactivated_faces.contains(&entry.id)
-                || self.deactivated_faces.contains(&entry.sha256_hex)
-                || self.deactivated_faces.contains(&entry.path));
+            Some(idx)
+        } else {
+            None
+        };
+
+        let mut face_bloom = Bloom256::default();
+        let mut face_first_mask = [0u64; 4];
+        let mut face_min_len = usize::MAX;
+        let mut face_max_len = 0usize;
+        let mut face_items: Vec<(&str, u64)> = Vec::with_capacity(self.deactivated_faces.len());
+        let face_index = if has_faces {
+            let mut idx = HashIndex::with_expected(self.deactivated_faces.len());
+            for f in &self.deactivated_faces {
+                let s = f.as_str();
+                let b = s.as_bytes();
+                if let Some(&first) = b.first() {
+                    let fb = first as usize;
+                    face_first_mask[fb >> 6] |= 1u64 << (fb & 63);
+                }
+                face_min_len = face_min_len.min(b.len());
+                face_max_len = face_max_len.max(b.len());
+                let h = fast_hash_exact(b);
+                face_bloom.insert(h);
+                let slot = face_items.len();
+                face_items.push((s, h));
+                idx.insert_unique(h, slot, |i| face_items[i].1);
+            }
+            Some(idx)
+        } else {
+            None
+        };
+
+        let has_family = |idx: &HashIndex, candidate: &str| -> bool {
+            let b = candidate.as_bytes();
+            if b.len() < fam_min_len || b.len() > fam_max_len {
+                return false;
+            }
+            if let Some(&first) = b.first() {
+                let fl = first.to_ascii_lowercase() as usize;
+                if (fam_first_mask[fl >> 6] & (1u64 << (fl & 63))) == 0 {
+                    return false;
+                }
+            }
+            let h = fast_hash_ascii_lower(b);
+            if !fam_bloom.may_contain(h) {
+                return false;
+            }
+            idx.find(h, |i| fam_items[i].1 == h && fam_items[i].0.eq_ignore_ascii_case(candidate))
+                .is_some()
+        };
+
+        let has_face = |idx: &HashIndex, candidate: &str| -> bool {
+            let b = candidate.as_bytes();
+            if b.len() < face_min_len || b.len() > face_max_len {
+                return false;
+            }
+            if let Some(&first) = b.first() {
+                let fb = first as usize;
+                if (face_first_mask[fb >> 6] & (1u64 << (fb & 63))) == 0 {
+                    return false;
+                }
+            }
+            let h = fast_hash_exact(b);
+            if !face_bloom.may_contain(h) {
+                return false;
+            }
+            idx.find(h, |i| face_items[i].1 == h && face_items[i].0 == candidate)
+                .is_some()
+        };
+
+        for entry in entries {
+            if let Some(ref fidx) = fam_index {
+                let canon = canonical_family_slice(&entry.metadata.family);
+                if has_family(fidx, canon)
+                    || (canon != entry.metadata.family.as_str()
+                        && has_family(fidx, &entry.metadata.family))
+                {
+                    entry.active = false;
+                    continue;
+                }
+            }
+            if let Some(ref face_idx) = face_index {
+                if has_face(face_idx, &entry.id)
+                    || has_face(face_idx, &entry.sha256_hex)
+                    || has_face(face_idx, &entry.path)
+                {
+                    entry.active = false;
+                    continue;
+                }
+            }
+            entry.active = true;
         }
     }
 
     /// Emit deterministic TOML suitable for `/system/fonts/active.toml`.
     pub fn to_toml(&self) -> String {
-        let mut out = String::from("# Filigree non-destructive font activation manifest\n");
-        out.push_str(&format!("version = {}\n\n", self.version));
+        let est = 128
+            + self.deactivated_families.len() * 24
+            + self.deactivated_faces.len() * 64;
+        let mut out = String::with_capacity(est);
+        out.push_str("# Filigree non-destructive font activation manifest\nversion = ");
+        push_u32(&mut out, self.version);
+        out.push_str("\n\n");
         emit_toml_array(&mut out, "deactivated_families", &self.deactivated_families);
         out.push('\n');
         emit_toml_array(&mut out, "deactivated_faces", &self.deactivated_faces);
@@ -715,68 +1013,70 @@ fn emit_toml_array(out: &mut String, key: &str, items: &BTreeSet<String>) {
     out.push_str(" = [\n");
     for item in items {
         out.push_str("  \"");
-        for ch in item.chars() {
-            match ch {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 || c == '\x7f' => {
-                    out.push_str(&format!("\\u{:04x}", c as u32));
-                }
-                c => out.push(c),
-            }
-        }
+        push_toml_escaped(out, item);
         out.push_str("\",\n");
     }
     out.push_str("]\n");
 }
 
 fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
     let mut in_quotes = false;
     let mut escaped = false;
-    for (idx, b) in line.char_indices() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
-            continue;
-        }
-        if in_quotes {
-            if b == '\\' {
+        } else if in_quotes {
+            if b == b'\\' {
                 escaped = true;
-            } else if b == '"' {
+            } else if b == b'"' {
                 in_quotes = false;
             }
-        } else if b == '"' {
+        } else if b == b'"' {
             in_quotes = true;
-        } else if b == '#' {
-            return &line[..idx];
+        } else if b == b'#' {
+            return &line[..i];
         }
+        i += 1;
     }
     line
 }
 
 fn contains_unquoted_close_bracket(s: &str) -> bool {
+    let bytes = s.as_bytes();
     let mut in_quotes = false;
     let mut escaped = false;
-    for ch in s.chars() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
         if escaped {
             escaped = false;
-            continue;
-        }
-        if in_quotes {
-            if ch == '\\' {
+        } else if in_quotes {
+            if b == b'\\' {
                 escaped = true;
-            } else if ch == '"' {
+            } else if b == b'"' {
                 in_quotes = false;
             }
-        } else if ch == '"' {
+        } else if b == b'"' {
             in_quotes = true;
-        } else if ch == ']' {
+        } else if b == b']' {
             return true;
         }
+        i += 1;
     }
     false
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
 }
 
 fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, ManifestError> {
@@ -791,49 +1091,86 @@ fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, Manife
         .trim();
 
     let mut items = Vec::new();
-    let mut chars = inner.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_whitespace() || c == ',' {
-            chars.next();
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == b',' {
+            i += 1;
             continue;
         }
-        if c != '"' {
+        if b != b'"' {
+            let c = inner[i..].chars().next().unwrap_or('?');
             return Err(ManifestError {
                 line,
                 message: format!("expected quoted string in array near '{c}'"),
             });
         }
-        chars.next();
+        i += 1;
         let mut s = String::new();
+        let mut span_start = i;
         let mut closed = false;
-        while let Some(ch) = chars.next() {
-            if ch == '"' {
+        while i < bytes.len() {
+            let ch = bytes[i];
+            if ch == b'"' {
+                if span_start < i {
+                    s.push_str(&inner[span_start..i]);
+                }
+                i += 1;
                 closed = true;
                 break;
             }
-            if ch == '\\' {
-                let esc = chars.next().ok_or_else(|| ManifestError {
-                    line,
-                    message: String::from("unterminated string escape"),
-                })?;
-                match esc {
-                    '\\' => s.push('\\'),
-                    '"' => s.push('"'),
-                    'n' => s.push('\n'),
-                    'r' => s.push('\r'),
-                    't' => s.push('\t'),
-                    'u' => {
+            if ch == b'\\' {
+                if span_start < i {
+                    s.push_str(&inner[span_start..i]);
+                }
+                i += 1;
+                if i >= bytes.len() {
+                    return Err(ManifestError {
+                        line,
+                        message: String::from("unterminated string escape"),
+                    });
+                }
+                match bytes[i] {
+                    b'\\' => {
+                        s.push('\\');
+                        i += 1;
+                    }
+                    b'"' => {
+                        s.push('"');
+                        i += 1;
+                    }
+                    b'n' => {
+                        s.push('\n');
+                        i += 1;
+                    }
+                    b'r' => {
+                        s.push('\r');
+                        i += 1;
+                    }
+                    b't' => {
+                        s.push('\t');
+                        i += 1;
+                    }
+                    b'u' => {
+                        i += 1;
                         let mut code = 0u32;
                         for _ in 0..4 {
-                            let hex = chars.next().ok_or_else(|| ManifestError {
-                                line,
-                                message: String::from("truncated \\uXXXX escape"),
-                            })?;
-                            let digit = hex.to_digit(16).ok_or_else(|| ManifestError {
-                                line,
-                                message: format!("invalid hex digit '{hex}' in \\uXXXX escape"),
-                            })?;
+                            if i >= bytes.len() {
+                                return Err(ManifestError {
+                                    line,
+                                    message: String::from("truncated \\uXXXX escape"),
+                                });
+                            }
+                            let Some(digit) = hex_val(bytes[i]) else {
+                                let hex = inner[i..].chars().next().unwrap_or('?');
+                                return Err(ManifestError {
+                                    line,
+                                    message: format!("invalid hex digit '{hex}' in \\uXXXX escape"),
+                                });
+                            };
                             code = (code << 4) | digit;
+                            i += 1;
                         }
                         let decoded = char::from_u32(code).ok_or_else(|| ManifestError {
                             line,
@@ -841,10 +1178,15 @@ fn parse_toml_string_array(raw: &str, line: usize) -> Result<Vec<String>, Manife
                         })?;
                         s.push(decoded);
                     }
-                    other => s.push(other),
+                    _ => {
+                        let other = inner[i..].chars().next().unwrap_or('?');
+                        s.push(other);
+                        i += other.len_utf8();
+                    }
                 }
+                span_start = i;
             } else {
-                s.push(ch);
+                i += 1;
             }
         }
         if !closed {
@@ -887,7 +1229,7 @@ impl Collection {
         self.members.contains(&entry.id)
             || self.members.contains(&entry.sha256_hex)
             || self.members.contains(&entry.path)
-            || self.members.contains(&entry.canonical_family())
+            || self.members.contains(canonical_family_slice(&entry.metadata.family))
             || self.members.contains(&entry.metadata.family)
     }
 }
@@ -1015,7 +1357,7 @@ impl FontCatalog {
             e.id == query
                 || e.sha256_hex == query
                 || e.path == query
-                || e.canonical_family().eq_ignore_ascii_case(query)
+                || canonical_family_slice(&e.metadata.family).eq_ignore_ascii_case(query)
                 || e.metadata.family.eq_ignore_ascii_case(query)
         })
     }
@@ -1025,7 +1367,7 @@ impl FontCatalog {
             e.id == query
                 || e.sha256_hex == query
                 || e.path == query
-                || e.canonical_family().eq_ignore_ascii_case(query)
+                || canonical_family_slice(&e.metadata.family).eq_ignore_ascii_case(query)
                 || e.metadata.family.eq_ignore_ascii_case(query)
         })
     }

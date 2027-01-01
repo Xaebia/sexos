@@ -8,9 +8,11 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use sex_font::FontClass;
 
-use crate::catalog::{FontCatalog, FontEntry, SmartFilter, UnifiedFamily};
+use crate::catalog::{canonical_family_slice, FontCatalog, FontEntry, SmartFilter, UnifiedFamily};
+use crate::fast_ops::{push_i32, push_json_str, push_u32, push_usize};
 use crate::specimen::{
     build_comparison, spindle_font_config, spindle_font_config_entry, ComparisonBoard,
     MAX_COMPARE_SLOTS,
@@ -123,13 +125,8 @@ impl<'a> FiligreeCli<'a> {
             i += 1;
         }
 
-        let matched: Vec<FontEntry> = self
-            .catalog
-            .eval_smart(&filter)
-            .into_iter()
-            .cloned()
-            .collect();
-        let families = crate::catalog::unify_families(&matched);
+        let matched = self.catalog.eval_smart(&filter);
+        let families = crate::catalog::unify_families_refs(&matched);
 
         if json {
             CliOutput::ok(format_families_json(&families))
@@ -166,7 +163,7 @@ impl<'a> FiligreeCli<'a> {
             let id_match = e.id == q
                 || e.sha256_hex == q
                 || e.path == q
-                || e.canonical_family().eq_ignore_ascii_case(q)
+                || canonical_family_slice(&e.metadata.family).eq_ignore_ascii_case(q)
                 || e.metadata.family.eq_ignore_ascii_case(q);
             id_match && face_idx.is_none_or(|idx| e.face_index == idx)
         });
@@ -269,17 +266,18 @@ impl<'a> FiligreeCli<'a> {
         let scope = if is_face_ref { "face" } else { "family" };
 
         let stdout = if json {
-            let mut j = String::from("{\"ok\":true,\"action\":");
+            let mut j = String::with_capacity(96 + q.len());
+            j.push_str("{\"ok\":true,\"action\":");
             push_json_str(&mut j, verb);
             j.push_str(",\"scope\":");
             push_json_str(&mut j, scope);
             j.push_str(",\"target\":");
             push_json_str(&mut j, q);
             j.push_str(",\"active_count\":");
-            j.push_str(&format!(
-                "{}",
-                self.catalog.entries.iter().filter(|e| e.active).count()
-            ));
+            push_usize(
+                &mut j,
+                self.catalog.entries.iter().filter(|e| e.active).count(),
+            );
             j.push('}');
             j
         } else {
@@ -342,7 +340,7 @@ impl<'a> FiligreeCli<'a> {
                     j.push_str(",\"path\":");
                     push_json_str(&mut j, &act.path);
                     j.push_str(",\"face_index\":");
-                    j.push_str(&format!("{}", act.face_index));
+                    push_u32(&mut j, act.face_index);
                     j.push_str(",\"reason\":");
                     push_json_str(&mut j, &act.reason);
                     j.push('}');
@@ -354,20 +352,22 @@ impl<'a> FiligreeCli<'a> {
         } else if dupes.is_empty() {
             CliOutput::ok(String::from("no duplicates detected\n"))
         } else {
-            let mut s = String::new();
+            let mut s = String::with_capacity(dupes.len() * 128);
             for g in &dupes {
-                s.push_str(&format!(
-                    "[{:?}] {} ({}) keeper={}\n",
+                let _ = writeln!(
+                    s,
+                    "[{:?}] {} ({}) keeper={}",
                     g.kind, g.family, g.subfamily, g.keeper_path
-                ));
+                );
                 for act in &g.tidy_plan {
-                    s.push_str(&format!(
-                        "  - {} {}#{} ({})\n",
+                    let _ = writeln!(
+                        s,
+                        "  - {} {}#{} ({})",
                         act.action.as_str(),
                         act.path,
                         act.face_index,
                         act.reason
-                    ));
+                    );
                 }
             }
             CliOutput::ok(s)
@@ -474,17 +474,18 @@ impl<'a> FiligreeCli<'a> {
 
         let updated_settings = cfg.apply_to_settings_toml(self.settings_toml);
         let stdout = if json {
-            let mut j = String::from("{\"ok\":true,\"family\":");
+            let mut j = String::with_capacity(128 + cfg.family.len() + cfg.path.len() + updated_settings.len());
+            j.push_str("{\"ok\":true,\"family\":");
             push_json_str(&mut j, &cfg.family);
             j.push_str(",\"path\":");
             push_json_str(&mut j, &cfg.path);
             j.push_str(",\"face_index\":");
-            j.push_str(&format!("{}", cfg.face_index));
+            push_u32(&mut j, cfg.face_index);
             j.push_str(",\"units_per_em\":");
-            j.push_str(&format!("{}", cfg.units_per_em));
+            push_u32(&mut j, cfg.units_per_em as u32);
             j.push_str(",\"advance_units\":");
             match cfg.advance_units {
-                Some(a) => j.push_str(&format!("{a}")),
+                Some(a) => push_u32(&mut j, a as u32),
                 None => j.push_str("null"),
             }
             j.push_str(",\"toml\":");
@@ -506,42 +507,50 @@ impl<'a> FiligreeCli<'a> {
 }
 
 fn parse_font_class(s: &str) -> Option<FontClass> {
-    match s.to_ascii_lowercase().as_str() {
-        "serif" => Some(FontClass::Serif),
-        "sans" => Some(FontClass::Sans),
-        "script" => Some(FontClass::Script),
-        "decorative" => Some(FontClass::Decorative),
-        "monospace" | "mono" => Some(FontClass::Monospace),
-        _ => None,
+    if s.eq_ignore_ascii_case("serif") {
+        Some(FontClass::Serif)
+    } else if s.eq_ignore_ascii_case("sans") {
+        Some(FontClass::Sans)
+    } else if s.eq_ignore_ascii_case("script") {
+        Some(FontClass::Script)
+    } else if s.eq_ignore_ascii_case("decorative") {
+        Some(FontClass::Decorative)
+    } else if s.eq_ignore_ascii_case("monospace") || s.eq_ignore_ascii_case("mono") {
+        Some(FontClass::Monospace)
+    } else {
+        None
     }
 }
 
 fn format_families_text(families: &[UnifiedFamily]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(families.len() * 128);
     for fam in families {
-        out.push_str(&format!(
-            "{} [{}] ({}/{} active)\n",
+        let _ = writeln!(
+            out,
+            "{} [{}] ({}/{} active)",
             fam.name,
             fam.classification().as_str(),
             fam.active_count(),
             fam.faces.len()
-        ));
+        );
         for face in &fam.faces {
-            out.push_str(&format!(
-                "  - {} (w={}, {}, stars={}, {})\n",
+            let _ = writeln!(
+                out,
+                "  - {} (w={}, {}, stars={}, {})",
                 face.metadata.subfamily,
                 face.metadata.weight,
                 if face.active { "active" } else { "inactive" },
                 face.stars,
                 face.path
-            ));
+            );
         }
     }
     out
 }
 
 fn format_families_json(families: &[UnifiedFamily]) -> String {
-    let mut j = String::from("{\"families\":[");
+    let mut j = String::with_capacity(32 + families.len() * 192);
+    j.push_str("{\"families\":[");
     for (fi, fam) in families.iter().enumerate() {
         if fi > 0 {
             j.push(',');
@@ -561,10 +570,18 @@ fn format_families_json(families: &[UnifiedFamily]) -> String {
             push_json_str(&mut j, &face.path);
             j.push_str(",\"subfamily\":");
             push_json_str(&mut j, &face.metadata.subfamily);
-            j.push_str(&format!(
-                ",\"weight\":{},\"active\":{},\"stars\":{},\"monospace\":{}}}",
-                face.metadata.weight, face.active, face.stars, face.metadata.is_monospace
-            ));
+            j.push_str(",\"weight\":");
+            push_u32(&mut j, face.metadata.weight as u32);
+            j.push_str(",\"active\":");
+            j.push_str(if face.active { "true" } else { "false" });
+            j.push_str(",\"stars\":");
+            push_u32(&mut j, face.stars as u32);
+            j.push_str(",\"monospace\":");
+            j.push_str(if face.metadata.is_monospace {
+                "true}"
+            } else {
+                "false}"
+            });
         }
         j.push_str("]}");
     }
@@ -595,8 +612,8 @@ fn format_entry_info_text(e: &FontEntry) -> String {
 
 fn format_entry_info_json(e: &FontEntry) -> String {
     let m = &e.metadata;
-    let mut j = String::from("{");
-    j.push_str("\"id\":");
+    let mut j = String::with_capacity(384);
+    j.push_str("{\"id\":");
     push_json_str(&mut j, &e.id);
     j.push_str(",\"family\":");
     push_json_str(&mut j, &m.family);
@@ -608,7 +625,8 @@ fn format_entry_info_json(e: &FontEntry) -> String {
     push_json_str(&mut j, &e.sha256_hex);
     j.push_str(",\"class\":");
     push_json_str(&mut j, m.classification().as_str());
-    j.push_str(&format!(
+    let _ = write!(
+        j,
         ",\"weight\":{},\"width_class\":{},\"glyph_count\":{},\"units_per_em\":{},\"is_italic\":{},\"is_bold\":{},\"is_monospace\":{},\"is_variable\":{},\"active\":{},\"stars\":{}",
         m.weight,
         m.width_class,
@@ -620,7 +638,7 @@ fn format_entry_info_json(e: &FontEntry) -> String {
         m.is_variable,
         e.active,
         e.stars
-    ));
+    );
     j.push_str(",\"scripts\":[");
     for (idx, name) in m.coverage.script_names().iter().enumerate() {
         if idx > 0 {
@@ -633,33 +651,36 @@ fn format_entry_info_json(e: &FontEntry) -> String {
 }
 
 fn format_install_check_text(assets: &[ValidatedFontAsset]) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(assets.len() * 192);
     for asset in assets {
         let p = &asset.preview;
-        out.push_str(&format!(
-            "OK {} [{}] {} bytes sha256={} ({} faces)\n",
+        let _ = writeln!(
+            out,
+            "OK {} [{}] {} bytes sha256={} ({} faces)",
             p.source_name,
             p.format.as_str(),
             p.byte_len,
             p.sha256_hex,
             p.faces.len()
-        ));
+        );
         for f in &p.faces {
-            out.push_str(&format!(
-                "  face #{}: {} - {} (w={}, glyphs={})\n",
+            let _ = writeln!(
+                out,
+                "  face #{}: {} - {} (w={}, glyphs={})",
                 f.face_index,
                 f.metadata.family,
                 f.metadata.subfamily,
                 f.metadata.weight,
                 f.metadata.glyph_count
-            ));
+            );
         }
     }
     out
 }
 
 fn format_install_check_json(assets: &[ValidatedFontAsset]) -> String {
-    let mut j = String::from("{\"ok\":true,\"assets\":[");
+    let mut j = String::with_capacity(32 + assets.len() * 256);
+    j.push_str("{\"ok\":true,\"assets\":[");
     for (ai, asset) in assets.iter().enumerate() {
         if ai > 0 {
             j.push(',');
@@ -671,19 +692,24 @@ fn format_install_check_json(assets: &[ValidatedFontAsset]) -> String {
         push_json_str(&mut j, p.format.as_str());
         j.push_str(",\"sha256\":");
         push_json_str(&mut j, &p.sha256_hex);
-        j.push_str(&format!(",\"byte_len\":{},\"faces\":[", p.byte_len));
+        j.push_str(",\"byte_len\":");
+        push_usize(&mut j, p.byte_len);
+        j.push_str(",\"faces\":[");
         for (fi, f) in p.faces.iter().enumerate() {
             if fi > 0 {
                 j.push(',');
             }
-            j.push_str(&format!("{{\"face_index\":{},\"family\":", f.face_index));
+            j.push_str("{\"face_index\":");
+            push_u32(&mut j, f.face_index);
+            j.push_str(",\"family\":");
             push_json_str(&mut j, &f.metadata.family);
             j.push_str(",\"subfamily\":");
             push_json_str(&mut j, &f.metadata.subfamily);
-            j.push_str(&format!(
-                ",\"weight\":{},\"glyph_count\":{}}}",
-                f.metadata.weight, f.metadata.glyph_count
-            ));
+            j.push_str(",\"weight\":");
+            push_u32(&mut j, f.metadata.weight as u32);
+            j.push_str(",\"glyph_count\":");
+            push_u32(&mut j, f.metadata.glyph_count as u32);
+            j.push('}');
         }
         j.push_str("]}");
     }
@@ -692,13 +718,16 @@ fn format_install_check_json(assets: &[ValidatedFontAsset]) -> String {
 }
 
 fn format_compare_text(board: &ComparisonBoard) -> String {
-    let mut out = format!(
-        "Compare '{}' at {}px (shared baseline y={}px, height={}px)\n",
+    let mut out = String::with_capacity(96 + board.slots.len() * 96);
+    let _ = writeln!(
+        out,
+        "Compare '{}' at {}px (shared baseline y={}px, height={}px)",
         board.sample_word, board.size_px, board.shared_baseline_y_px, board.total_height_px
     );
     for s in &board.slots {
-        out.push_str(&format!(
-            "  [{}] {} ({}) xh={}px cap={}px asc={}px desc={}px width={}px missing={}\n",
+        let _ = writeln!(
+            out,
+            "  [{}] {} ({}) xh={}px cap={}px asc={}px desc={}px width={}px missing={}",
             s.slot_index,
             s.family,
             s.subfamily,
@@ -708,58 +737,52 @@ fn format_compare_text(board: &ComparisonBoard) -> String {
             s.metrics.descender_px,
             s.metrics.sample_width_px,
             s.metrics.missing_chars
-        ));
+        );
     }
     out
 }
 
 fn format_compare_json(board: &ComparisonBoard) -> String {
-    let mut j = String::from("{\"sample_word\":");
+    let mut j = String::with_capacity(128 + board.slots.len() * 224);
+    j.push_str("{\"sample_word\":");
     push_json_str(&mut j, &board.sample_word);
-    j.push_str(&format!(
-        ",\"size_px\":{},\"shared_baseline_y_px\":{},\"total_height_px\":{},\"slots\":[",
-        board.size_px, board.shared_baseline_y_px, board.total_height_px
-    ));
+    j.push_str(",\"size_px\":");
+    push_u32(&mut j, board.size_px);
+    j.push_str(",\"shared_baseline_y_px\":");
+    push_i32(&mut j, board.shared_baseline_y_px);
+    j.push_str(",\"total_height_px\":");
+    push_i32(&mut j, board.total_height_px);
+    j.push_str(",\"slots\":[");
     for (i, s) in board.slots.iter().enumerate() {
         if i > 0 {
             j.push(',');
         }
-        j.push_str(&format!("{{\"slot_index\":{},\"family\":", s.slot_index));
+        j.push_str("{\"slot_index\":");
+        push_usize(&mut j, s.slot_index);
+        j.push_str(",\"family\":");
         push_json_str(&mut j, &s.family);
         j.push_str(",\"subfamily\":");
         push_json_str(&mut j, &s.subfamily);
-        j.push_str(&format!(
-            ",\"weight\":{},\"baseline_y_px\":{},\"x_height_y_px\":{},\"cap_height_y_px\":{},\"ascender_y_px\":{},\"descender_y_px\":{},\"sample_width_px\":{},\"missing_chars\":{}}}",
-            s.weight,
-            s.baseline_y_px,
-            s.x_height_y_px,
-            s.cap_height_y_px,
-            s.ascender_y_px,
-            s.descender_y_px,
-            s.metrics.sample_width_px,
-            s.metrics.missing_chars
-        ));
+        j.push_str(",\"weight\":");
+        push_u32(&mut j, s.weight as u32);
+        j.push_str(",\"baseline_y_px\":");
+        push_i32(&mut j, s.baseline_y_px);
+        j.push_str(",\"x_height_y_px\":");
+        push_i32(&mut j, s.x_height_y_px);
+        j.push_str(",\"cap_height_y_px\":");
+        push_i32(&mut j, s.cap_height_y_px);
+        j.push_str(",\"ascender_y_px\":");
+        push_i32(&mut j, s.ascender_y_px);
+        j.push_str(",\"descender_y_px\":");
+        push_i32(&mut j, s.descender_y_px);
+        j.push_str(",\"sample_width_px\":");
+        push_i32(&mut j, s.metrics.sample_width_px);
+        j.push_str(",\"missing_chars\":");
+        push_usize(&mut j, s.metrics.missing_chars);
+        j.push('}');
     }
     j.push_str("]}");
     j
-}
-
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
 }
 
 #[cfg(test)]
