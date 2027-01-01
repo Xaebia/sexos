@@ -10,8 +10,12 @@ pub(crate) struct Enc {
 }
 
 impl Enc {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(magic: &[u8; 4], version: u16) -> Self {
-        let mut e = Enc { buf: Vec::new() };
+        Self::with_capacity(magic, version, 6)
+    }
+    pub fn with_capacity(magic: &[u8; 4], version: u16, cap: usize) -> Self {
+        let mut e = Enc { buf: Vec::with_capacity(cap.max(6)) };
         e.buf.extend_from_slice(magic);
         e.u16(version);
         e

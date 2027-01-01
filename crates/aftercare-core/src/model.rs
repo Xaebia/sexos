@@ -117,7 +117,16 @@ impl Tree {
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut e = Enc::new(TREE_MAGIC, TREE_VERSION);
+        let mut cap = 10usize;
+        for n in &self.nodes {
+            cap += 4 + n.name.len() + 1 + 8 + 12 + 4;
+            cap += match n.kind {
+                NodeKind::File => 4 + n.content.len() * 32,
+                NodeKind::Dir => 32,
+                NodeKind::Symlink => 4 + n.target.len(),
+            };
+        }
+        let mut e = Enc::with_capacity(TREE_MAGIC, TREE_VERSION, cap);
         e.u32(self.nodes.len() as u32);
         for n in &self.nodes {
             e.str(&n.name);
@@ -160,9 +169,10 @@ impl Tree {
             match kind {
                 NodeKind::File => {
                     let c = d.count(32)?;
+                    let raw = d.take(c * 32)?;
                     let mut content = Vec::with_capacity(c.min(MAX_PREALLOC));
-                    for _ in 0..c {
-                        content.push(d.id()?);
+                    for chunk in raw.chunks_exact(32) {
+                        content.push(Id(chunk.try_into().unwrap()));
                     }
                     node.content = content;
                 }
@@ -227,7 +237,19 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut e = Enc::new(SNAP_MAGIC, SNAP_VERSION);
+        let cap = 6
+            + 12
+            + 32
+            + 1
+            + if self.parent.is_some() { 32 } else { 0 }
+            + 4
+            + self.host.len()
+            + 4
+            + self.paths.iter().map(|p| 4 + p.len()).sum::<usize>()
+            + 4
+            + self.tags.iter().map(|t| 4 + t.len()).sum::<usize>()
+            + 80;
+        let mut e = Enc::with_capacity(SNAP_MAGIC, SNAP_VERSION, cap);
         self.time.enc(&mut e);
         e.id(&self.tree);
         match &self.parent {

@@ -82,23 +82,99 @@ impl Chunker {
         }
         let normal = self.avg.min(n);
         let mut h: u64 = 0;
-        let mut i = self.min;
-        while i < normal {
-            h = (h << 1).wrapping_add(self.gear[data[i] as usize]);
-            if h & self.mask_s == 0 {
-                return i + 1;
-            }
-            i += 1;
+        if let Some(pos) = scan_phase(&self.gear, &data[self.min..normal], self.min, &mut h, self.mask_s) {
+            return pos;
         }
-        while i < n {
-            h = (h << 1).wrapping_add(self.gear[data[i] as usize]);
-            if h & self.mask_l == 0 {
-                return i + 1;
-            }
-            i += 1;
+        if let Some(pos) = scan_phase(&self.gear, &data[normal..n], normal, &mut h, self.mask_l) {
+            return pos;
         }
         n
     }
+}
+
+/// Scans `slice` (starting at byte offset `start_idx` in the chunk buffer) with an 8-way
+/// tree-reduced Gear recurrence in `Z / 2^64 Z`.
+///
+/// Because left-shift by `k` is multiplication by `2^k` and distributes over `wrapping_add`
+/// modulo `2^64`, `h_{t+k}` is mathematically bit-identical to the byte-at-a-time loop
+/// `h = (h << 1).wrapping_add(gear[b])` at every byte offset while shortening the loop-carried
+/// dependency on `h` by 8x.
+#[inline]
+fn scan_phase(gear: &[u64; 256], slice: &[u8], start_idx: usize, h: &mut u64, mask: u64) -> Option<usize> {
+    if slice.is_empty() {
+        return None;
+    }
+    if mask == 0 {
+        return Some(start_idx + 1);
+    }
+    debug_assert_eq!(mask.trailing_zeros() + mask.count_ones(), 64);
+    let low_mask = !mask;
+    let mut cur = *h;
+    let mut idx = start_idx;
+    let mut chunks = slice.chunks_exact(8);
+    for c in &mut chunks {
+        let g0 = gear[c[0] as usize];
+        let g1 = gear[c[1] as usize];
+        let g2 = gear[c[2] as usize];
+        let g3 = gear[c[3] as usize];
+        let g4 = gear[c[4] as usize];
+        let g5 = gear[c[5] as usize];
+        let g6 = gear[c[6] as usize];
+        let g7 = gear[c[7] as usize];
+
+        let p01 = (g0 << 1).wrapping_add(g1);
+        let p23 = (g2 << 1).wrapping_add(g3);
+        let p45 = (g4 << 1).wrapping_add(g5);
+        let p67 = (g6 << 1).wrapping_add(g7);
+        let p03 = (p01 << 2).wrapping_add(p23);
+        let p47 = (p45 << 2).wrapping_add(p67);
+        let p07 = (p03 << 4).wrapping_add(p47);
+
+        let h0 = (cur << 1).wrapping_add(g0);
+        let h1 = (cur << 2).wrapping_add(p01);
+        let h2 = (h1 << 1).wrapping_add(g2);
+        let h3 = (cur << 4).wrapping_add(p03);
+        let h4 = (h3 << 1).wrapping_add(g4);
+        let h5 = (h3 << 2).wrapping_add(p45);
+        let h6 = (h5 << 1).wrapping_add(g6);
+        let h7 = (cur << 8).wrapping_add(p07);
+
+        if h0 <= low_mask {
+            return Some(idx + 1);
+        }
+        if h1 <= low_mask {
+            return Some(idx + 2);
+        }
+        if h2 <= low_mask {
+            return Some(idx + 3);
+        }
+        if h3 <= low_mask {
+            return Some(idx + 4);
+        }
+        if h4 <= low_mask {
+            return Some(idx + 5);
+        }
+        if h5 <= low_mask {
+            return Some(idx + 6);
+        }
+        if h6 <= low_mask {
+            return Some(idx + 7);
+        }
+        if h7 <= low_mask {
+            return Some(idx + 8);
+        }
+        cur = h7;
+        idx += 8;
+    }
+    for &b in chunks.remainder() {
+        cur = (cur << 1).wrapping_add(gear[b as usize]);
+        if cur & mask == 0 {
+            return Some(idx + 1);
+        }
+        idx += 1;
+    }
+    *h = cur;
+    None
 }
 
 #[cfg(test)]

@@ -27,6 +27,7 @@ mod codec;
 mod crypto;
 #[cfg(any(feature = "std", test))]
 mod fs;
+mod index;
 mod maint;
 mod model;
 mod pack;
@@ -57,48 +58,93 @@ use core::fmt;
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Id(pub [u8; 32]);
 
-impl Id {
-    pub fn to_hex(&self) -> String {
-        const H: &[u8; 16] = b"0123456789abcdef";
-        let mut s = String::with_capacity(64);
-        for b in self.0 {
-            s.push(H[(b >> 4) as usize] as char);
-            s.push(H[(b & 15) as usize] as char);
-        }
-        s
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+const HEX_DECODE_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        t[b'0' as usize + i] = i as u8;
+        i += 1;
     }
+    let mut j = 0usize;
+    while j < 6 {
+        t[b'a' as usize + j] = (10 + j) as u8;
+        j += 1;
+    }
+    t
+};
+
+impl Id {
+    /// Encodes this id as 64 lowercase ASCII hex bytes on the stack (zero heap allocation).
+    #[inline]
+    pub(crate) fn to_hex_buf(&self) -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        for (i, &b) in self.0.iter().enumerate() {
+            buf[2 * i] = HEX_DIGITS[(b >> 4) as usize];
+            buf[2 * i + 1] = HEX_DIGITS[(b & 0x0f) as usize];
+        }
+        buf
+    }
+
+    #[inline]
+    pub(crate) fn to_hex_str<'a>(&self, buf: &'a mut [u8; 64]) -> &'a str {
+        *buf = self.to_hex_buf();
+        core::str::from_utf8(buf).expect("hex digits are valid ASCII")
+    }
+
+    pub fn to_hex(&self) -> String {
+        let mut buf = [0u8; 64];
+        String::from(self.to_hex_str(&mut buf))
+    }
+
     pub fn from_hex(s: &str) -> Option<Id> {
         let b = s.as_bytes();
         if b.len() != 64 {
             return None;
         }
-        let nib = |c: u8| match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            _ => None,
-        };
         let mut out = [0u8; 32];
-        for (i, o) in out.iter_mut().enumerate() {
-            *o = (nib(b[2 * i])? << 4) | nib(b[2 * i + 1])?;
+        let mut invalid = 0u8;
+        for (pair, dst) in b.chunks_exact(2).zip(out.iter_mut()) {
+            let hi = HEX_DECODE_LUT[pair[0] as usize];
+            let lo = HEX_DECODE_LUT[pair[1] as usize];
+            invalid |= hi | lo;
+            *dst = (hi << 4) | lo;
+        }
+        if (invalid & 0x80) != 0 {
+            return None;
         }
         Some(Id(out))
     }
+
     /// First 8 hex digits, for display.
     pub fn short(&self) -> String {
-        let mut h = self.to_hex();
-        h.truncate(8);
-        h
+        let mut buf = [0u8; 8];
+        for i in 0..4 {
+            let b = self.0[i];
+            buf[2 * i] = HEX_DIGITS[(b >> 4) as usize];
+            buf[2 * i + 1] = HEX_DIGITS[(b & 0x0f) as usize];
+        }
+        String::from(core::str::from_utf8(&buf).expect("hex digits are valid ASCII"))
     }
 }
 
 impl fmt::Debug for Id {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "Id({})", self.short())
+        let mut buf = [0u8; 8];
+        for i in 0..4 {
+            let b = self.0[i];
+            buf[2 * i] = HEX_DIGITS[(b >> 4) as usize];
+            buf[2 * i + 1] = HEX_DIGITS[(b & 0x0f) as usize];
+        }
+        let s = core::str::from_utf8(&buf).expect("hex digits are valid ASCII");
+        write!(f, "Id({s})")
     }
 }
 impl fmt::Display for Id {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.to_hex())
+        let mut buf = [0u8; 64];
+        f.write_str(self.to_hex_str(&mut buf))
     }
 }
 
@@ -161,7 +207,8 @@ pub fn normalize_path(p: &str) -> Result<String, Error> {
     if comps.is_empty() {
         return Ok("/".into());
     }
-    let mut s = String::new();
+    let total: usize = comps.iter().map(|c| 1 + c.len()).sum();
+    let mut s = String::with_capacity(total);
     for c in comps {
         s.push('/');
         s.push_str(c);
@@ -170,13 +217,24 @@ pub fn normalize_path(p: &str) -> Result<String, Error> {
 }
 
 /// Validates a single directory entry or store file name: non-empty, not `.` or `..`,
-/// and free of path separators (`/` or `\`), NUL bytes, and control characters.
+/// and free of path separators (`/` or `\`), NUL bytes, and control characters (including
+/// Unicode C1 controls `U+0080..=U+009F`).
 pub(crate) fn is_valid_entry_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.bytes().any(|b| b == b'/' || b == b'\\' || b == 0)
-        && !name.chars().any(|c| c.is_control())
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes == b"." || bytes == b".." {
+        return false;
+    }
+    let mut non_ascii = 0u8;
+    for &b in bytes {
+        if b < 0x20 || b == 0x7F || b == b'/' || b == b'\\' {
+            return false;
+        }
+        non_ascii |= b;
+    }
+    if non_ascii >= 0x80 {
+        return !name.chars().any(|c| c.is_control());
+    }
+    true
 }
 
 pub(crate) fn path_components(p: &str) -> Result<Vec<&str>, Error> {
@@ -198,8 +256,10 @@ pub(crate) fn path_components(p: &str) -> Result<Vec<&str>, Error> {
 }
 
 pub(crate) fn join(parent: &str, name: &str) -> String {
-    let mut s = String::from(parent);
-    if !s.ends_with('/') {
+    let needs_sep = !parent.ends_with('/');
+    let mut s = String::with_capacity(parent.len() + needs_sep as usize + name.len());
+    s.push_str(parent);
+    if needs_sep {
         s.push('/');
     }
     s.push_str(name);
