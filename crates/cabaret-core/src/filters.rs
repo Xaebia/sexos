@@ -11,7 +11,7 @@ use core::f32::consts::PI;
 use crate::compositor::{scale_frame, FrameBuffer, LinearRgba, Scaler};
 use crate::math::{
     absf, clamp01, cosf, expf, floorf, fract, lerp, powf, rec709_luma, rgb_to_ycbcr_709, sinf,
-    smoothstep, sqrtf,
+    sqrtf,
 };
 
 /// Maximum number of video filters allowed on a single source.
@@ -199,51 +199,76 @@ impl Lut3D {
     }
 
     /// Evaluates the 3D LUT with trilinear interpolation.
+    #[inline]
     pub fn sample_trilinear(&self, rgb: [f32; 3]) -> [f32; 3] {
         let n = self.size as usize;
-        if n < 2 || self.table.len() != n * n * n {
+        let n2 = n * n;
+        if n < 2 || self.table.len() != n2 * n {
             return rgb;
         }
         let max_idx = (n - 1) as f32;
-        let mut coords = [0.0_f32; 3];
-        for c in 0..3 {
-            let span = (self.domain_max[c] - self.domain_min[c]).max(1e-6);
-            let norm = clamp01((rgb[c] - self.domain_min[c]) / span);
-            coords[c] = norm * max_idx;
-        }
-
-        let r0 = (floorf(coords[0]) as usize).min(n - 2);
-        let g0 = (floorf(coords[1]) as usize).min(n - 2);
-        let b0 = (floorf(coords[2]) as usize).min(n - 2);
-        let fr = coords[0] - r0 as f32;
-        let fg = coords[1] - g0 as f32;
-        let fb = coords[2] - b0 as f32;
-
-        let at = |r: usize, g: usize, b: usize| -> [f32; 3] {
-            self.table[(b * n + g) * n + r]
-        };
-
-        let c000 = at(r0, g0, b0);
-        let c100 = at(r0 + 1, g0, b0);
-        let c010 = at(r0, g0 + 1, b0);
-        let c110 = at(r0 + 1, g0 + 1, b0);
-        let c001 = at(r0, g0, b0 + 1);
-        let c101 = at(r0 + 1, g0, b0 + 1);
-        let c011 = at(r0, g0 + 1, b0 + 1);
-        let c111 = at(r0 + 1, g0 + 1, b0 + 1);
-
-        let mut out = [0.0_f32; 3];
-        for c in 0..3 {
-            let c00 = lerp(c000[c], c100[c], fr);
-            let c10 = lerp(c010[c], c110[c], fr);
-            let c01 = lerp(c001[c], c101[c], fr);
-            let c11 = lerp(c011[c], c111[c], fr);
-            let c0 = lerp(c00, c10, fg);
-            let c1 = lerp(c01, c11, fg);
-            out[c] = lerp(c0, c1, fb);
-        }
-        out
+        let inv_span = [
+            max_idx / (self.domain_max[0] - self.domain_min[0]).max(1e-6),
+            max_idx / (self.domain_max[1] - self.domain_min[1]).max(1e-6),
+            max_idx / (self.domain_max[2] - self.domain_min[2]).max(1e-6),
+        ];
+        sample_lut_trilinear_fast(&self.table, n, n2, n - 2, max_idx, self.domain_min, inv_span, rgb)
     }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_lut_trilinear_fast(
+    table: &[[f32; 3]],
+    n: usize,
+    n2: usize,
+    max_cell: usize,
+    max_idx: f32,
+    dmin: [f32; 3],
+    inv_span: [f32; 3],
+    rgb: [f32; 3],
+) -> [f32; 3] {
+    let cr = ((rgb[0] - dmin[0]) * inv_span[0]).clamp(0.0, max_idx);
+    let cg = ((rgb[1] - dmin[1]) * inv_span[1]).clamp(0.0, max_idx);
+    let cb = ((rgb[2] - dmin[2]) * inv_span[2]).clamp(0.0, max_idx);
+    let cr = if cr.is_nan() { 0.0 } else { cr };
+    let cg = if cg.is_nan() { 0.0 } else { cg };
+    let cb = if cb.is_nan() { 0.0 } else { cb };
+
+    let r0 = (cr as usize).min(max_cell);
+    let g0 = (cg as usize).min(max_cell);
+    let b0 = (cb as usize).min(max_cell);
+    let fr = cr - r0 as f32;
+    let fg = cg - g0 as f32;
+    let fb = cb - b0 as f32;
+
+    let base = b0 * n2 + g0 * n + r0;
+    let c000 = table[base];
+    let c100 = table[base + 1];
+    let c010 = table[base + n];
+    let c110 = table[base + n + 1];
+    let base1 = base + n2;
+    let c001 = table[base1];
+    let c101 = table[base1 + 1];
+    let c011 = table[base1 + n];
+    let c111 = table[base1 + n + 1];
+
+    let l0 = lerp(
+        lerp(lerp(c000[0], c100[0], fr), lerp(c010[0], c110[0], fr), fg),
+        lerp(lerp(c001[0], c101[0], fr), lerp(c011[0], c111[0], fr), fg),
+        fb,
+    );
+    let l1 = lerp(
+        lerp(lerp(c000[1], c100[1], fr), lerp(c010[1], c110[1], fr), fg),
+        lerp(lerp(c001[1], c101[1], fr), lerp(c011[1], c111[1], fr), fg),
+        fb,
+    );
+    let l2 = lerp(
+        lerp(lerp(c000[2], c100[2], fr), lerp(c010[2], c110[2], fr), fg),
+        lerp(lerp(c001[2], c101[2], fr), lerp(c011[2], c111[2], fr), fg),
+        fb,
+    );
+    [l0, l1, l2]
 }
 
 fn parse_vec3(s: &str) -> Result<[f32; 3], FilterError> {
@@ -1232,40 +1257,58 @@ pub fn apply_video_filter(
 pub fn auto_pick_backdrop_color(frame: &FrameBuffer) -> [f32; 3] {
     let w = frame.width as usize;
     let h = frame.height as usize;
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || frame.pixels.len() < w.saturating_mul(h) {
         return [0.0, 0.7, 0.0];
     }
 
     const BINS: usize = 16;
+    const INV_CB: f32 = 1.0 / 1.8556;
+    const INV_CR: f32 = 1.0 / 1.5748;
+    const MIN_CHROMA2: f32 = 0.04 * 0.04;
+    const BIN_SCALE: f32 = BINS as f32 - 0.001;
+
     let mut counts = [0u32; BINS * BINS];
     let mut sums = [[0.0_f32; 3]; BINS * BINS];
 
-    let border_x = (w / 10).max(1);
-    let border_y = (h / 10).max(1);
+    let border_x = (w / 10).max(1).min(w);
+    let border_y = (h / 10).max(1).min(h);
+    let bot_y0 = (h - border_y).max(border_y);
+    let right_x0 = (w - border_x).max(border_x);
 
-    for y in 0..h {
-        for x in 0..w {
-            let on_border = x < border_x || x >= w - border_x || y < border_y || y >= h - border_y;
-            if !on_border {
-                continue;
-            }
-            let p = frame.pixels[y * w + x];
+    let mut accumulate_slice = |slice: &[LinearRgba]| {
+        for &p in slice {
             if p[3] < 0.2 {
                 continue;
             }
-            let ycc = rgb_to_ycbcr_709([p[0], p[1], p[2]]);
-            let chroma_mag = sqrtf(ycc[1] * ycc[1] + ycc[2] * ycc[2]);
-            if chroma_mag < 0.04 {
+            let y = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+            let cb = (p[2] - y) * INV_CB;
+            let cr = (p[0] - y) * INV_CR;
+            if cb * cb + cr * cr < MIN_CHROMA2 {
                 continue;
             }
-            let bx = (((ycc[1] + 0.5) * (BINS as f32 - 0.001)) as usize).min(BINS - 1);
-            let by = (((ycc[2] + 0.5) * (BINS as f32 - 0.001)) as usize).min(BINS - 1);
+            let bx = (((cb + 0.5) * BIN_SCALE) as usize).min(BINS - 1);
+            let by = (((cr + 0.5) * BIN_SCALE) as usize).min(BINS - 1);
             let bin = by * BINS + bx;
             counts[bin] += 1;
             sums[bin][0] += p[0];
             sums[bin][1] += p[1];
             sums[bin][2] += p[2];
         }
+    };
+
+    // Top border band
+    accumulate_slice(&frame.pixels[..border_y * w]);
+    // Left and right strips of middle rows (skips ~81% interior completely!)
+    for y in border_y..bot_y0 {
+        let row = &frame.pixels[y * w..(y + 1) * w];
+        accumulate_slice(&row[..border_x]);
+        if right_x0 < w {
+            accumulate_slice(&row[right_x0..w]);
+        }
+    }
+    // Bottom border band
+    if bot_y0 < h {
+        accumulate_slice(&frame.pixels[bot_y0 * w..h * w]);
     }
 
     let mut best_bin = 0;
@@ -1278,7 +1321,6 @@ pub fn auto_pick_backdrop_color(frame: &FrameBuffer) -> [f32; 3] {
     }
 
     if best_count == 0 {
-        // Fallback: average top-left and top-right corners.
         let tl = frame.pixels[0];
         let tr = frame.pixels[w - 1];
         [
@@ -1296,6 +1338,12 @@ pub fn auto_pick_backdrop_color(frame: &FrameBuffer) -> [f32; 3] {
     }
 }
 
+#[inline(always)]
+fn smoothstep_preinv(edge0: f32, inv_span: f32, x: f32) -> f32 {
+    let t = clamp01((x - edge0) * inv_span);
+    t * t * (3.0 - 2.0 * t)
+}
+
 fn apply_deinterlace_into(
     frame: &FrameBuffer,
     out: &mut FrameBuffer,
@@ -1306,9 +1354,13 @@ fn apply_deinterlace_into(
     let w = frame.width;
     let h = frame.height;
     prepare_output_frame(out, w, h);
+    if w == 0 || h == 0 || frame.pixels.len() < (w as usize).saturating_mul(h as usize) {
+        return;
+    }
     let keep_parity = if top_field_first { 0 } else { 1 };
     let wu = w as usize;
-    let prev_matching = prev.filter(|pf| pf.width == w && pf.height == h);
+    let prev_matching = prev.filter(|pf| pf.width == w && pf.height == h && pf.pixels.len() >= wu * (h as usize));
+    const INV_MOTION_SPAN: f32 = 1.0 / (0.12 - 0.02);
 
     for y in 0..h {
         let is_kept = (y % 2) == keep_parity;
@@ -1391,7 +1443,7 @@ fn apply_deinterlace_into(
                             let motion = absf(curr[0] - p[0])
                                 .max(absf(curr[1] - p[1]))
                                 .max(absf(curr[2] - p[2]));
-                            let m = smoothstep(0.02, 0.12, motion);
+                            let m = smoothstep_preinv(0.02, INV_MOTION_SPAN, motion);
                             dst_row[x] = [
                                 lerp(curr[0], spatial[0], m),
                                 lerp(curr[1], spatial[1], m),
@@ -1564,7 +1616,7 @@ fn denoise_spatial_streaming<const R: usize>(
                     let diff = absf(rgb0 - p[0])
                         .max(absf(rgb1 - p[1]))
                         .max(absf(rgb2 - p[2]));
-                    let blend = temp_s * (1.0 - smoothstep(0.03, 0.15, diff));
+                    let blend = temp_s * (1.0 - smoothstep_preinv(0.03, 1.0 / 0.12, diff));
                     out_slice[lane] = [
                         lerp(rgb0, p[0], blend).max(0.0),
                         lerp(rgb1, p[1], blend).max(0.0),
@@ -1647,7 +1699,7 @@ fn denoise_spatial_streaming<const R: usize>(
                 let diff = absf(rgb[0] - p[0])
                     .max(absf(rgb[1] - p[1]))
                     .max(absf(rgb[2] - p[2]));
-                let motion_gate = 1.0 - smoothstep(0.03, 0.15, diff);
+                let motion_gate = 1.0 - smoothstep_preinv(0.03, 1.0 / 0.12, diff);
                 let blend = temp_s * motion_gate;
                 rgb = [
                     lerp(rgb[0], p[0], blend),
@@ -1716,7 +1768,7 @@ fn apply_denoise_into(
                 let diff = absf(src[0] - p[0])
                     .max(absf(src[1] - p[1]))
                     .max(absf(src[2] - p[2]));
-                let motion_gate = 1.0 - smoothstep(0.03, 0.15, diff);
+                let motion_gate = 1.0 - smoothstep_preinv(0.03, 1.0 / 0.12, diff);
                 let blend = temp_s * motion_gate;
                 *dst = [
                     lerp(src[0], p[0], blend).max(0.0),
@@ -1778,42 +1830,44 @@ fn apply_color_wheels_in_place(
         offset.b + offset.master,
     ];
 
+    // Algebraic fusion: (p + lift*(1 - p)) * gain + offset = p * ((1 - lift) * gain) + (lift * gain + offset)
+    let slope = [
+        (1.0 - lift_c[0]) * gain_c[0],
+        (1.0 - lift_c[1]) * gain_c[1],
+        (1.0 - lift_c[2]) * gain_c[2],
+    ];
+    let bias = [
+        lift_c[0] * gain_c[0] + offset_c[0],
+        lift_c[1] * gain_c[1] + offset_c[1],
+        lift_c[2] * gain_c[2] + offset_c[2],
+    ];
+
     let all_unit_gamma = absf(inv_gamma[0] - 1.0) <= 1e-6
         && absf(inv_gamma[1] - 1.0) <= 1e-6
         && absf(inv_gamma[2] - 1.0) <= 1e-6;
 
     if all_unit_gamma {
         for p in &mut frame.pixels {
-            let mut rgb = [
-                ((p[0] + lift_c[0] * (1.0 - p[0])) * gain_c[0] + offset_c[0]).max(0.0),
-                ((p[1] + lift_c[1] * (1.0 - p[1])) * gain_c[1] + offset_c[1]).max(0.0),
-                ((p[2] + lift_c[2] * (1.0 - p[2])) * gain_c[2] + offset_c[2]).max(0.0),
-            ];
-            let luma = rec709_luma(rgb);
-            for c in 0..3 {
-                rgb[c] = (luma + (rgb[c] - luma) * saturation).max(0.0);
-            }
-            p[0] = rgb[0];
-            p[1] = rgb[1];
-            p[2] = rgb[2];
+            let r = (p[0] * slope[0] + bias[0]).max(0.0);
+            let g = (p[1] * slope[1] + bias[1]).max(0.0);
+            let b = (p[2] * slope[2] + bias[2]).max(0.0);
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            p[0] = (luma + (r - luma) * saturation).max(0.0);
+            p[1] = (luma + (g - luma) * saturation).max(0.0);
+            p[2] = (luma + (b - luma) * saturation).max(0.0);
         }
         return;
     }
 
     if frame.pixels.len() < 512 {
         for p in &mut frame.pixels {
-            let mut rgb = [p[0], p[1], p[2]];
-            for c in 0..3 {
-                let v = ((rgb[c] + lift_c[c] * (1.0 - rgb[c])) * gain_c[c] + offset_c[c]).max(0.0);
-                rgb[c] = powf(v, inv_gamma[c]);
-            }
-            let luma = rec709_luma(rgb);
-            for c in 0..3 {
-                rgb[c] = (luma + (rgb[c] - luma) * saturation).max(0.0);
-            }
-            p[0] = rgb[0];
-            p[1] = rgb[1];
-            p[2] = rgb[2];
+            let r = powf((p[0] * slope[0] + bias[0]).max(0.0), inv_gamma[0]);
+            let g = powf((p[1] * slope[1] + bias[1]).max(0.0), inv_gamma[1]);
+            let b = powf((p[2] * slope[2] + bias[2]).max(0.0), inv_gamma[2]);
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            p[0] = (luma + (r - luma) * saturation).max(0.0);
+            p[1] = (luma + (g - luma) * saturation).max(0.0);
+            p[2] = (luma + (b - luma) * saturation).max(0.0);
         }
         return;
     }
@@ -1824,34 +1878,96 @@ fn apply_color_wheels_in_place(
     if same_gamma {
         let lut = PowLut::new(inv_gamma[0]);
         for p in &mut frame.pixels {
-            let v0 = ((p[0] + lift_c[0] * (1.0 - p[0])) * gain_c[0] + offset_c[0]).max(0.0);
-            let v1 = ((p[1] + lift_c[1] * (1.0 - p[1])) * gain_c[1] + offset_c[1]).max(0.0);
-            let v2 = ((p[2] + lift_c[2] * (1.0 - p[2])) * gain_c[2] + offset_c[2]).max(0.0);
-            let mut rgb = [lut.eval(v0), lut.eval(v1), lut.eval(v2)];
-            let luma = rec709_luma(rgb);
-            for c in 0..3 {
-                rgb[c] = (luma + (rgb[c] - luma) * saturation).max(0.0);
-            }
-            p[0] = rgb[0];
-            p[1] = rgb[1];
-            p[2] = rgb[2];
+            let r = lut.eval((p[0] * slope[0] + bias[0]).max(0.0));
+            let g = lut.eval((p[1] * slope[1] + bias[1]).max(0.0));
+            let b = lut.eval((p[2] * slope[2] + bias[2]).max(0.0));
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            p[0] = (luma + (r - luma) * saturation).max(0.0);
+            p[1] = (luma + (g - luma) * saturation).max(0.0);
+            p[2] = (luma + (b - luma) * saturation).max(0.0);
         }
     } else {
         let lut_r = PowLut::new(inv_gamma[0]);
         let lut_g = PowLut::new(inv_gamma[1]);
         let lut_b = PowLut::new(inv_gamma[2]);
         for p in &mut frame.pixels {
-            let v0 = ((p[0] + lift_c[0] * (1.0 - p[0])) * gain_c[0] + offset_c[0]).max(0.0);
-            let v1 = ((p[1] + lift_c[1] * (1.0 - p[1])) * gain_c[1] + offset_c[1]).max(0.0);
-            let v2 = ((p[2] + lift_c[2] * (1.0 - p[2])) * gain_c[2] + offset_c[2]).max(0.0);
-            let mut rgb = [lut_r.eval(v0), lut_g.eval(v1), lut_b.eval(v2)];
-            let luma = rec709_luma(rgb);
-            for c in 0..3 {
-                rgb[c] = (luma + (rgb[c] - luma) * saturation).max(0.0);
-            }
-            p[0] = rgb[0];
-            p[1] = rgb[1];
-            p[2] = rgb[2];
+            let r = lut_r.eval((p[0] * slope[0] + bias[0]).max(0.0));
+            let g = lut_g.eval((p[1] * slope[1] + bias[1]).max(0.0));
+            let b = lut_b.eval((p[2] * slope[2] + bias[2]).max(0.0));
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            p[0] = (luma + (r - luma) * saturation).max(0.0);
+            p[1] = (luma + (g - luma) * saturation).max(0.0);
+            p[2] = (luma + (b - luma) * saturation).max(0.0);
+        }
+    }
+}
+
+/// Composes Rec.709 saturation matrix `S` and hue rotation matrix `H` into a single 3x3 matrix `M = H * S`.
+#[inline]
+fn build_sat_hue_matrix(saturation: f32, hue_shift_deg: f32) -> [[f32; 3]; 3] {
+    let rad = hue_shift_deg * (PI / 180.0);
+    let cos_h = cosf(rad);
+    let sin_h = sinf(rad);
+    let one_minus_cos = 1.0 - cos_h;
+    let k = 1.0 / 3.0;
+    let sqrt_k = sqrtf(k);
+
+    let ha = cos_h + k * one_minus_cos;
+    let hb = k * one_minus_cos - sqrt_k * sin_h;
+    let hc = k * one_minus_cos + sqrt_k * sin_h;
+    let h_mat = [[ha, hb, hc], [hc, ha, hb], [hb, hc, ha]];
+
+    let om_s = 1.0 - saturation;
+    let sr = 0.2126 * om_s;
+    let sg = 0.7152 * om_s;
+    let sb = 0.0722 * om_s;
+    let s_mat = [
+        [sr + saturation, sg, sb],
+        [sr, sg + saturation, sb],
+        [sr, sg, sb + saturation],
+    ];
+
+    let mut m = [[0.0_f32; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            m[i][j] = h_mat[i][0] * s_mat[0][j]
+                + h_mat[i][1] * s_mat[1][j]
+                + h_mat[i][2] * s_mat[2][j];
+        }
+    }
+    m
+}
+
+#[inline(always)]
+fn finish_legacy_color_loop<G: Fn(f32) -> f32>(
+    pixels: &mut [LinearRgba],
+    contrast: f32,
+    bias: f32,
+    saturation: f32,
+    hue_mat: Option<[[f32; 3]; 3]>,
+    opacity: f32,
+    gamma_fn: G,
+) {
+    if let Some(m) = hue_mat {
+        for p in pixels {
+            let r = (gamma_fn(p[0].max(0.0)) * contrast + bias).max(0.0);
+            let g = (gamma_fn(p[1].max(0.0)) * contrast + bias).max(0.0);
+            let b = (gamma_fn(p[2].max(0.0)) * contrast + bias).max(0.0);
+            p[0] = (m[0][0] * r + m[0][1] * g + m[0][2] * b).max(0.0);
+            p[1] = (m[1][0] * r + m[1][1] * g + m[1][2] * b).max(0.0);
+            p[2] = (m[2][0] * r + m[2][1] * g + m[2][2] * b).max(0.0);
+            p[3] = clamp01(p[3] * opacity);
+        }
+    } else {
+        for p in pixels {
+            let r = (gamma_fn(p[0].max(0.0)) * contrast + bias).max(0.0);
+            let g = (gamma_fn(p[1].max(0.0)) * contrast + bias).max(0.0);
+            let b = (gamma_fn(p[2].max(0.0)) * contrast + bias).max(0.0);
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            p[0] = (luma + (r - luma) * saturation).max(0.0);
+            p[1] = (luma + (g - luma) * saturation).max(0.0);
+            p[2] = (luma + (b - luma) * saturation).max(0.0);
+            p[3] = clamp01(p[3] * opacity);
         }
     }
 }
@@ -1866,62 +1982,44 @@ fn apply_legacy_color_in_place(
     opacity: f32,
 ) {
     let inv_gamma = 1.0 / gamma.max(0.05);
-    let do_hue = absf(hue_shift_deg) > 1e-4;
-    let rad = hue_shift_deg * (PI / 180.0);
-    let cos_h = cosf(rad);
-    let sin_h = sinf(rad);
-    let one_minus_cos = 1.0 - cos_h;
-    let k = 1.0 / 3.0;
-    let sqrt_k = sqrtf(k);
-
-    let use_lut = frame.pixels.len() >= 512 && absf(inv_gamma - 1.0) > 1e-6;
-    let unit_gamma = absf(inv_gamma - 1.0) <= 1e-6;
-    let pow_lut = if use_lut {
-        Some(PowLut::new(inv_gamma))
+    let bias = 0.5 * (1.0 - contrast) + brightness;
+    let hue_mat = if absf(hue_shift_deg) > 1e-4 {
+        Some(build_sat_hue_matrix(saturation, hue_shift_deg))
     } else {
         None
     };
 
-    for p in &mut frame.pixels {
-        let mut rgb = if unit_gamma {
-            [p[0].max(0.0), p[1].max(0.0), p[2].max(0.0)]
-        } else if let Some(ref lut) = pow_lut {
-            [
-                lut.eval(p[0].max(0.0)),
-                lut.eval(p[1].max(0.0)),
-                lut.eval(p[2].max(0.0)),
-            ]
-        } else {
-            [
-                powf(p[0].max(0.0), inv_gamma),
-                powf(p[1].max(0.0), inv_gamma),
-                powf(p[2].max(0.0), inv_gamma),
-            ]
-        };
-        for c in 0..3 {
-            rgb[c] = ((rgb[c] - 0.5) * contrast + 0.5 + brightness).max(0.0);
-        }
-        // Saturation
-        let luma = rec709_luma(rgb);
-        for c in 0..3 {
-            rgb[c] = luma + (rgb[c] - luma) * saturation;
-        }
-        // Hue rotation around (1,1,1)/sqrt(3).
-        if do_hue {
-            let dot = (rgb[0] + rgb[1] + rgb[2]) * k;
-            let cross = [
-                (rgb[2] - rgb[1]) * sqrt_k,
-                (rgb[0] - rgb[2]) * sqrt_k,
-                (rgb[1] - rgb[0]) * sqrt_k,
-            ];
-            for c in 0..3 {
-                rgb[c] = rgb[c] * cos_h + cross[c] * sin_h + dot * one_minus_cos;
-            }
-        }
-        p[0] = rgb[0].max(0.0);
-        p[1] = rgb[1].max(0.0);
-        p[2] = rgb[2].max(0.0);
-        p[3] = clamp01(p[3] * opacity);
+    if absf(inv_gamma - 1.0) <= 1e-6 {
+        finish_legacy_color_loop(
+            &mut frame.pixels,
+            contrast,
+            bias,
+            saturation,
+            hue_mat,
+            opacity,
+            |v| v,
+        );
+    } else if frame.pixels.len() >= 512 {
+        let lut = PowLut::new(inv_gamma);
+        finish_legacy_color_loop(
+            &mut frame.pixels,
+            contrast,
+            bias,
+            saturation,
+            hue_mat,
+            opacity,
+            |v| lut.eval(v),
+        );
+    } else {
+        finish_legacy_color_loop(
+            &mut frame.pixels,
+            contrast,
+            bias,
+            saturation,
+            hue_mat,
+            opacity,
+            |v| powf(v, inv_gamma),
+        );
     }
 }
 
@@ -1929,7 +2027,7 @@ fn apply_sharpen_into(frame: &FrameBuffer, out: &mut FrameBuffer, k: f32) {
     let w = frame.width as usize;
     let h = frame.height as usize;
     prepare_output_frame(out, frame.width, frame.height);
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || frame.pixels.len() < w.saturating_mul(h) {
         return;
     }
     let center_w = 1.0 + 4.0 * k;
@@ -1966,14 +2064,20 @@ fn apply_sharpen_into(frame: &FrameBuffer, out: &mut FrameBuffer, k: f32) {
                 c[3],
             ];
         }
-        // Interior x in 1..(w - 1) — zero clamping, zero bounds checks
-        for x in 1..(w - 1) {
-            let c = row_c[x];
-            let n = row_n[x];
-            let s = row_s[x];
-            let wp = row_c[x - 1];
-            let ep = row_c[x + 1];
-            dst[x] = [
+        // Interior x in 1..(w - 1) — zipped slices eliminate all bounds checks & auto-vectorize cleanly.
+        let dst_mid = &mut dst[1..w - 1];
+        let c_mid = &row_c[1..w - 1];
+        let w_mid = &row_c[0..w - 2];
+        let e_mid = &row_c[2..w];
+        let n_mid = &row_n[1..w - 1];
+        let s_mid = &row_s[1..w - 1];
+        for i in 0..dst_mid.len() {
+            let c = c_mid[i];
+            let n = n_mid[i];
+            let s = s_mid[i];
+            let wp = w_mid[i];
+            let ep = e_mid[i];
+            dst_mid[i] = [
                 (c[0] * center_w - k * (n[0] + s[0] + wp[0] + ep[0])).max(0.0),
                 (c[1] * center_w - k * (n[1] + s[1] + wp[1] + ep[1])).max(0.0),
                 (c[2] * center_w - k * (n[2] + s[2] + wp[2] + ep[2])).max(0.0),
@@ -1997,6 +2101,38 @@ fn apply_sharpen_into(frame: &FrameBuffer, out: &mut FrameBuffer, k: f32) {
     }
 }
 
+#[inline(always)]
+fn chroma_key_loop<F: FnMut(&mut LinearRgba, f32, f32, f32)>(
+    pixels: &mut [LinearRgba],
+    key_cb: f32,
+    key_cr: f32,
+    sim: f32,
+    inv_sm: f32,
+    sim2: f32,
+    hi2: f32,
+    mut despill_fn: F,
+) {
+    const INV_CB: f32 = 1.0 / 1.8556;
+    const INV_CR: f32 = 1.0 / 1.5748;
+    for p in pixels {
+        let y = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+        let cb = (p[2] - y) * INV_CB;
+        let cr = (p[0] - y) * INV_CR;
+        let dcb = cb - key_cb;
+        let dcr = cr - key_cr;
+        let dist2 = dcb * dcb + dcr * dcr;
+        let key_alpha = if dist2 <= sim2 {
+            0.0
+        } else if dist2 >= hi2 {
+            1.0
+        } else {
+            smoothstep_preinv(sim, inv_sm, sqrtf(dist2))
+        };
+        p[3] = clamp01(p[3] * key_alpha);
+        despill_fn(p, y, cb, cr);
+    }
+}
+
 fn apply_chroma_key_in_place(
     frame: &mut FrameBuffer,
     key_rgb: [f32; 3],
@@ -2016,62 +2152,54 @@ fn apply_chroma_key_in_place(
 
     let sim = similarity.max(1e-4);
     let sm = smoothness.max(1e-4);
+    let inv_sm = 1.0 / sm;
     let hi = sim + sm;
     let sim2 = sim * sim;
     let hi2 = hi * hi;
     let spill = clamp01(spill_suppression);
 
-    let dom_idx = if key_rgb[1] > key_rgb[0] * 1.3 && key_rgb[1] > key_rgb[2] * 1.3 {
-        Some(1usize)
-    } else if key_rgb[2] > key_rgb[0] * 1.3 && key_rgb[2] > key_rgb[1] * 1.3 {
-        Some(2usize)
-    } else if key_rgb[0] > key_rgb[1] * 1.3 && key_rgb[0] > key_rgb[2] * 1.3 {
-        Some(0usize)
-    } else {
-        None
-    };
-
-    const INV_CB: f32 = 1.0 / 1.8556;
-    const INV_CR: f32 = 1.0 / 1.5748;
-
-    for p in &mut frame.pixels {
-        let y = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
-        let cb = (p[2] - y) * INV_CB;
-        let cr = (p[0] - y) * INV_CR;
-        let dcb = cb - key_cb;
-        let dcr = cr - key_cr;
-        let dist2 = dcb * dcb + dcr * dcr;
-        // Exact squared-distance bypass skips `sqrtf` on solid key & solid foreground pixels.
-        let key_alpha = if dist2 <= sim2 {
-            0.0
-        } else if dist2 >= hi2 {
-            1.0
-        } else {
-            smoothstep(sim, hi, sqrtf(dist2))
-        };
-        p[3] = clamp01(p[3] * key_alpha);
-
-        if spill > 0.0 && key_mag > 1e-5 {
-            let proj = cb * key_dir[0] + cr * key_dir[1];
-            if proj > 0.0 {
-                if let Some(dom) = dom_idx {
-                    let other_a = p[(dom + 1) % 3];
-                    let other_b = p[(dom + 2) % 3];
-                    let cap = other_a.max(other_b);
-                    if p[dom] > cap {
-                        p[dom] = lerp(p[dom], cap, spill);
-                    }
-                } else {
-                    let new_cb = cb - spill * proj * key_dir[0];
-                    let new_cr = cr - spill * proj * key_dir[1];
-                    let new_y = (y - spill * proj * 0.5).max(0.0);
-                    let despill = ycbcr_709_to_rgb([new_y, new_cb, new_cr]);
-                    p[0] = despill[0].max(0.0);
-                    p[1] = despill[1].max(0.0);
-                    p[2] = despill[2].max(0.0);
+    if spill <= 0.0 || key_mag <= 1e-5 {
+        chroma_key_loop(&mut frame.pixels, key_cb, key_cr, sim, inv_sm, sim2, hi2, |_, _, _, _| {});
+    } else if key_rgb[1] > key_rgb[0] * 1.3 && key_rgb[1] > key_rgb[2] * 1.3 {
+        chroma_key_loop(&mut frame.pixels, key_cb, key_cr, sim, inv_sm, sim2, hi2, |p, _, cb, cr| {
+            if cb * key_dir[0] + cr * key_dir[1] > 0.0 {
+                let cap = p[0].max(p[2]);
+                if p[1] > cap {
+                    p[1] = lerp(p[1], cap, spill);
                 }
             }
-        }
+        });
+    } else if key_rgb[2] > key_rgb[0] * 1.3 && key_rgb[2] > key_rgb[1] * 1.3 {
+        chroma_key_loop(&mut frame.pixels, key_cb, key_cr, sim, inv_sm, sim2, hi2, |p, _, cb, cr| {
+            if cb * key_dir[0] + cr * key_dir[1] > 0.0 {
+                let cap = p[0].max(p[1]);
+                if p[2] > cap {
+                    p[2] = lerp(p[2], cap, spill);
+                }
+            }
+        });
+    } else if key_rgb[0] > key_rgb[1] * 1.3 && key_rgb[0] > key_rgb[2] * 1.3 {
+        chroma_key_loop(&mut frame.pixels, key_cb, key_cr, sim, inv_sm, sim2, hi2, |p, _, cb, cr| {
+            if cb * key_dir[0] + cr * key_dir[1] > 0.0 {
+                let cap = p[1].max(p[2]);
+                if p[0] > cap {
+                    p[0] = lerp(p[0], cap, spill);
+                }
+            }
+        });
+    } else {
+        chroma_key_loop(&mut frame.pixels, key_cb, key_cr, sim, inv_sm, sim2, hi2, |p, y, cb, cr| {
+            let proj = cb * key_dir[0] + cr * key_dir[1];
+            if proj > 0.0 {
+                let new_cb = cb - spill * proj * key_dir[0];
+                let new_cr = cr - spill * proj * key_dir[1];
+                let new_y = (y - spill * proj * 0.5).max(0.0);
+                let despill = ycbcr_709_to_rgb([new_y, new_cb, new_cr]);
+                p[0] = despill[0].max(0.0);
+                p[1] = despill[1].max(0.0);
+                p[2] = despill[2].max(0.0);
+            }
+        });
     }
 }
 
@@ -2083,20 +2211,24 @@ fn apply_color_key_in_place(
 ) {
     let sim = similarity.max(1e-4);
     let sm = smoothness.max(1e-4);
+    let inv_sm = 1.0 / sm;
     let hi = sim + sm;
     let sim2 = sim * sim;
     let hi2 = hi * hi;
+    let kr = key_rgb[0];
+    let kg = key_rgb[1];
+    let kb = key_rgb[2];
     for p in &mut frame.pixels {
-        let dr = p[0] - key_rgb[0];
-        let dg = p[1] - key_rgb[1];
-        let db = p[2] - key_rgb[2];
+        let dr = p[0] - kr;
+        let dg = p[1] - kg;
+        let db = p[2] - kb;
         let dist2 = dr * dr + dg * dg + db * db;
         let mask = if dist2 <= sim2 {
             0.0
         } else if dist2 >= hi2 {
             1.0
         } else {
-            smoothstep(sim, hi, sqrtf(dist2))
+            smoothstep_preinv(sim, inv_sm, sqrtf(dist2))
         };
         p[3] = clamp01(p[3] * mask);
     }
@@ -2112,26 +2244,111 @@ fn apply_luma_key_in_place(
 ) {
     let min_sm = luma_min_smooth.max(1e-4);
     let max_sm = luma_max_smooth.max(1e-4);
+    let inv_min_sm = 1.0 / min_sm;
+    let inv_max_sm = 1.0 / max_sm;
+    let max_lo = luma_max - max_sm;
 
-    for p in &mut frame.pixels {
-        let luma = rec709_luma([p[0], p[1], p[2]]);
-        let low = smoothstep(luma_min, luma_min + min_sm, luma);
-        let high = 1.0 - smoothstep(luma_max - max_sm, luma_max, luma);
-        let mut mask = clamp01(low * high);
-        if invert {
-            mask = 1.0 - mask;
+    if invert {
+        for p in &mut frame.pixels {
+            let luma = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+            let low = smoothstep_preinv(luma_min, inv_min_sm, luma);
+            let high = 1.0 - smoothstep_preinv(max_lo, inv_max_sm, luma);
+            let mask = 1.0 - clamp01(low * high);
+            p[3] = clamp01(p[3] * mask);
         }
-        p[3] = clamp01(p[3] * mask);
+    } else {
+        for p in &mut frame.pixels {
+            let luma = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+            let low = smoothstep_preinv(luma_min, inv_min_sm, luma);
+            let high = 1.0 - smoothstep_preinv(max_lo, inv_max_sm, luma);
+            let mask = clamp01(low * high);
+            p[3] = clamp01(p[3] * mask);
+        }
     }
 }
 
 fn apply_lut_in_place(frame: &mut FrameBuffer, lut: &Lut3D, intensity: f32) {
     let k = clamp01(intensity);
-    for p in &mut frame.pixels {
-        let mapped = lut.sample_trilinear([p[0], p[1], p[2]]);
-        p[0] = lerp(p[0], mapped[0], k);
-        p[1] = lerp(p[1], mapped[1], k);
-        p[2] = lerp(p[2], mapped[2], k);
+    if k <= 0.0 {
+        return;
+    }
+    let n = lut.size as usize;
+    let n2 = n * n;
+    if n < 2 || lut.table.len() != n2 * n {
+        return;
+    }
+    let max_cell = n - 2;
+    let max_idx = (n - 1) as f32;
+    let dmin = lut.domain_min;
+    let inv_span = [
+        max_idx / (lut.domain_max[0] - dmin[0]).max(1e-6),
+        max_idx / (lut.domain_max[1] - dmin[1]).max(1e-6),
+        max_idx / (lut.domain_max[2] - dmin[2]).max(1e-6),
+    ];
+    let table = lut.table.as_slice();
+
+    if k >= 1.0 {
+        for p in &mut frame.pixels {
+            let mapped = sample_lut_trilinear_fast(
+                table,
+                n,
+                n2,
+                max_cell,
+                max_idx,
+                dmin,
+                inv_span,
+                [p[0], p[1], p[2]],
+            );
+            p[0] = mapped[0];
+            p[1] = mapped[1];
+            p[2] = mapped[2];
+        }
+    } else {
+        for p in &mut frame.pixels {
+            let mapped = sample_lut_trilinear_fast(
+                table,
+                n,
+                n2,
+                max_cell,
+                max_idx,
+                dmin,
+                inv_span,
+                [p[0], p[1], p[2]],
+            );
+            p[0] = lerp(p[0], mapped[0], k);
+            p[1] = lerp(p[1], mapped[1], k);
+            p[2] = lerp(p[2], mapped[2], k);
+        }
+    }
+}
+
+#[inline(always)]
+fn mask_blend_pixel(p: &mut LinearRgba, m: LinearRgba, color: LinearRgba, mode: MaskBlendMode) {
+    match mode {
+        MaskBlendMode::AlphaMaskAlphaChannel => {
+            p[3] = clamp01(p[3] * (m[3] * color[3]));
+        }
+        MaskBlendMode::AlphaMaskColorChannel => {
+            let luma = 0.2126 * (m[0] * color[0])
+                + 0.7152 * (m[1] * color[1])
+                + 0.0722 * (m[2] * color[2]);
+            p[3] = clamp01(p[3] * luma);
+        }
+        MaskBlendMode::ColorMultiply => {
+            p[0] *= m[0] * color[0];
+            p[1] *= m[1] * color[1];
+            p[2] *= m[2] * color[2];
+        }
+        MaskBlendMode::ColorAdd => {
+            p[0] += m[0] * color[0];
+            p[1] += m[1] * color[1];
+            p[2] += m[2] * color[2];
+        }
+        MaskBlendMode::ColorSubtract => {
+            p[0] = (p[0] - m[0] * color[0]).max(0.0);
+            p[1] = (p[1] - m[1] * color[1]).max(0.0);
+            p[2] = (p[2] - m[2] * color[2]).max(0.0);
+        }
     }
 }
 
@@ -2142,56 +2359,124 @@ fn apply_image_mask_blend_in_place(
     color: LinearRgba,
     stretch: bool,
 ) {
-    let w = frame.width;
-    let h = frame.height;
-    for y in 0..h {
-        for x in 0..w {
-            let m = if let Some(mf) = mask {
-                let (mx, my) = if stretch {
-                    (
-                        ((x as u64 * mf.width as u64) / w as u64) as u32,
-                        ((y as u64 * mf.height as u64) / h as u64) as u32,
-                    )
-                } else {
-                    (x % mf.width, y % mf.height)
-                };
-                mf.get_pixel(mx, my).unwrap_or([1.0, 1.0, 1.0, 1.0])
-            } else {
-                [1.0, 1.0, 1.0, 1.0]
-            };
-            let idx = (y as usize) * (w as usize) + (x as usize);
-            let p = &mut frame.pixels[idx];
-            let tinted = [
-                m[0] * color[0],
-                m[1] * color[1],
-                m[2] * color[2],
-                m[3] * color[3],
-            ];
-            match mode {
-                MaskBlendMode::AlphaMaskAlphaChannel => {
-                    p[3] = clamp01(p[3] * tinted[3]);
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w == 0 || h == 0 || frame.pixels.len() < w.saturating_mul(h) {
+        return;
+    }
+
+    let valid_mask = mask.filter(|mf| {
+        mf.width > 0
+            && mf.height > 0
+            && mf.pixels.len() >= (mf.width as usize).saturating_mul(mf.height as usize)
+    });
+
+    let Some(mf) = valid_mask else {
+        match mode {
+            MaskBlendMode::AlphaMaskAlphaChannel => {
+                let c3 = color[3];
+                for p in &mut frame.pixels {
+                    p[3] = clamp01(p[3] * c3);
                 }
-                MaskBlendMode::AlphaMaskColorChannel => {
-                    let luma = rec709_luma([tinted[0], tinted[1], tinted[2]]);
+            }
+            MaskBlendMode::AlphaMaskColorChannel => {
+                let luma = rec709_luma([color[0], color[1], color[2]]);
+                for p in &mut frame.pixels {
                     p[3] = clamp01(p[3] * luma);
                 }
-                MaskBlendMode::ColorMultiply => {
-                    p[0] *= tinted[0];
-                    p[1] *= tinted[1];
-                    p[2] *= tinted[2];
+            }
+            MaskBlendMode::ColorMultiply => {
+                for p in &mut frame.pixels {
+                    p[0] *= color[0];
+                    p[1] *= color[1];
+                    p[2] *= color[2];
                 }
-                MaskBlendMode::ColorAdd => {
-                    p[0] += tinted[0];
-                    p[1] += tinted[1];
-                    p[2] += tinted[2];
+            }
+            MaskBlendMode::ColorAdd => {
+                for p in &mut frame.pixels {
+                    p[0] += color[0];
+                    p[1] += color[1];
+                    p[2] += color[2];
                 }
-                MaskBlendMode::ColorSubtract => {
-                    p[0] = (p[0] - tinted[0]).max(0.0);
-                    p[1] = (p[1] - tinted[1]).max(0.0);
-                    p[2] = (p[2] - tinted[2]).max(0.0);
+            }
+            MaskBlendMode::ColorSubtract => {
+                for p in &mut frame.pixels {
+                    p[0] = (p[0] - color[0]).max(0.0);
+                    p[1] = (p[1] - color[1]).max(0.0);
+                    p[2] = (p[2] - color[2]).max(0.0);
                 }
             }
         }
+        return;
+    };
+
+    let mw = mf.width as usize;
+    let mh = mf.height as usize;
+
+    // Fast 1:1 direct slice path when mask matches frame dimensions.
+    if mw == w && mh == h {
+        let m_slice = &mf.pixels[..w * h];
+        let f_slice = &mut frame.pixels[..w * h];
+        match mode {
+            MaskBlendMode::AlphaMaskAlphaChannel => {
+                for (p, &m) in f_slice.iter_mut().zip(m_slice.iter()) {
+                    mask_blend_pixel(p, m, color, MaskBlendMode::AlphaMaskAlphaChannel);
+                }
+            }
+            MaskBlendMode::AlphaMaskColorChannel => {
+                for (p, &m) in f_slice.iter_mut().zip(m_slice.iter()) {
+                    mask_blend_pixel(p, m, color, MaskBlendMode::AlphaMaskColorChannel);
+                }
+            }
+            MaskBlendMode::ColorMultiply => {
+                for (p, &m) in f_slice.iter_mut().zip(m_slice.iter()) {
+                    mask_blend_pixel(p, m, color, MaskBlendMode::ColorMultiply);
+                }
+            }
+            MaskBlendMode::ColorAdd => {
+                for (p, &m) in f_slice.iter_mut().zip(m_slice.iter()) {
+                    mask_blend_pixel(p, m, color, MaskBlendMode::ColorAdd);
+                }
+            }
+            MaskBlendMode::ColorSubtract => {
+                for (p, &m) in f_slice.iter_mut().zip(m_slice.iter()) {
+                    mask_blend_pixel(p, m, color, MaskBlendMode::ColorSubtract);
+                }
+            }
+        }
+        return;
+    }
+
+    // Precompute x_map once per frame (eliminates per-pixel 64-bit integer divisions).
+    let x_map: Vec<usize> = if stretch {
+        (0..w).map(|x| ((x as u64 * mw as u64) / w as u64) as usize).collect()
+    } else {
+        (0..w).map(|x| x % mw).collect()
+    };
+
+    macro_rules! run_mask_mode {
+        ($m:expr) => {
+            for y in 0..h {
+                let my = if stretch {
+                    ((y as u64 * mh as u64) / h as u64) as usize
+                } else {
+                    y % mh
+                };
+                let m_row = &mf.pixels[my * mw..(my + 1) * mw];
+                let f_row = &mut frame.pixels[y * w..(y + 1) * w];
+                for (p, &mx) in f_row.iter_mut().zip(x_map.iter()) {
+                    mask_blend_pixel(p, m_row[mx], color, $m);
+                }
+            }
+        };
+    }
+
+    match mode {
+        MaskBlendMode::AlphaMaskAlphaChannel => run_mask_mode!(MaskBlendMode::AlphaMaskAlphaChannel),
+        MaskBlendMode::AlphaMaskColorChannel => run_mask_mode!(MaskBlendMode::AlphaMaskColorChannel),
+        MaskBlendMode::ColorMultiply => run_mask_mode!(MaskBlendMode::ColorMultiply),
+        MaskBlendMode::ColorAdd => run_mask_mode!(MaskBlendMode::ColorAdd),
+        MaskBlendMode::ColorSubtract => run_mask_mode!(MaskBlendMode::ColorSubtract),
     }
 }
 
@@ -2203,28 +2488,40 @@ fn apply_crop_pad(
     left: i32,
     pad_color: LinearRgba,
 ) -> Result<FrameBuffer, FilterError> {
-    let new_w = frame.width as i32 - left - right;
-    let new_h = frame.height as i32 - top - bottom;
-    if new_w <= 0 || new_h <= 0 {
+    let new_w = frame.width as i64 - left as i64 - right as i64;
+    let new_h = frame.height as i64 - top as i64 - bottom as i64;
+    if new_w <= 0 || new_h <= 0 || new_w > u32::MAX as i64 || new_h > u32::MAX as i64 {
         return Err(FilterError::InvalidDimensions);
     }
     let mut out = FrameBuffer::filled(new_w as u32, new_h as u32, pad_color)
         .map_err(|_| FilterError::InvalidDimensions)?;
 
-    for dy in 0..new_h {
-        let sy = dy + top;
-        if sy < 0 || sy >= frame.height as i32 {
-            continue;
-        }
-        for dx in 0..new_w {
-            let sx = dx + left;
-            if sx < 0 || sx >= frame.width as i32 {
-                continue;
-            }
-            if let Some(p) = frame.get_pixel(sx as u32, sy as u32) {
-                out.set_pixel(dx as u32, dy as u32, p);
-            }
-        }
+    let sw = frame.width as i64;
+    let sh = frame.height as i64;
+    if sw == 0 || sh == 0 || frame.pixels.len() < (sw as usize).saturating_mul(sh as usize) {
+        return Ok(out);
+    }
+
+    // Compute exact horizontal overlap once and copy each overlapping row as a single memcpy.
+    let dx0 = (-(left as i64)).max(0);
+    let dx1 = (sw - left as i64).min(new_w);
+    if dx0 >= dx1 {
+        return Ok(out);
+    }
+    let copy_len = (dx1 - dx0) as usize;
+    let sx0 = (dx0 + left as i64) as usize;
+    let dx0_u = dx0 as usize;
+    let dy0 = (-(top as i64)).max(0);
+    let dy1 = (sh - top as i64).min(new_h);
+    let sw_u = sw as usize;
+    let nw_u = new_w as usize;
+
+    for dy in dy0..dy1 {
+        let sy = (dy + top as i64) as usize;
+        let src_off = sy * sw_u + sx0;
+        let dst_off = (dy as usize) * nw_u + dx0_u;
+        out.pixels[dst_off..dst_off + copy_len]
+            .copy_from_slice(&frame.pixels[src_off..src_off + copy_len]);
     }
     Ok(out)
 }
@@ -2236,7 +2533,7 @@ fn apply_scale_aspect(
     scaler: Scaler,
     mode: ScaleAspectMode,
 ) -> Result<FrameBuffer, FilterError> {
-    if target_w == 0 || target_h == 0 {
+    if target_w == 0 || target_h == 0 || frame.width == 0 || frame.height == 0 {
         return Err(FilterError::InvalidDimensions);
     }
     match mode {
@@ -2252,14 +2549,14 @@ fn apply_scale_aspect(
                 .map_err(|_| FilterError::InvalidDimensions)?;
             let mut out = FrameBuffer::new(target_w, target_h)
                 .map_err(|_| FilterError::InvalidDimensions)?;
-            let ox = (target_w - sw) / 2;
-            let oy = (target_h - sh) / 2;
-            for y in 0..sh {
-                for x in 0..sw {
-                    if let Some(p) = scaled.get_pixel(x, y) {
-                        out.set_pixel(ox + x, oy + y, p);
-                    }
-                }
+            let ox = ((target_w - sw) / 2) as usize;
+            let oy = ((target_h - sh) / 2) as usize;
+            let sw_u = sw as usize;
+            let tw_u = target_w as usize;
+            for y in 0..sh as usize {
+                let src_row = &scaled.pixels[y * sw_u..(y + 1) * sw_u];
+                let dst_off = (oy + y) * tw_u + ox;
+                out.pixels[dst_off..dst_off + sw_u].copy_from_slice(src_row);
             }
             Ok(out)
         }
@@ -2272,14 +2569,15 @@ fn apply_scale_aspect(
                 .map_err(|_| FilterError::InvalidDimensions)?;
             let mut out = FrameBuffer::new(target_w, target_h)
                 .map_err(|_| FilterError::InvalidDimensions)?;
-            let ox = (sw - target_w) / 2;
-            let oy = (sh - target_h) / 2;
-            for y in 0..target_h {
-                for x in 0..target_w {
-                    if let Some(p) = scaled.get_pixel(ox + x, oy + y) {
-                        out.set_pixel(x, y, p);
-                    }
-                }
+            let ox = ((sw - target_w) / 2) as usize;
+            let oy = ((sh - target_h) / 2) as usize;
+            let sw_u = sw as usize;
+            let tw_u = target_w as usize;
+            for y in 0..target_h as usize {
+                let src_off = (oy + y) * sw_u + ox;
+                let dst_off = y * tw_u;
+                out.pixels[dst_off..dst_off + tw_u]
+                    .copy_from_slice(&scaled.pixels[src_off..src_off + tw_u]);
             }
             Ok(out)
         }
@@ -2295,29 +2593,84 @@ fn apply_scroll(
     limit_width: Option<u32>,
     limit_height: Option<u32>,
 ) -> Result<FrameBuffer, FilterError> {
+    if frame.width == 0
+        || frame.height == 0
+        || frame.pixels.len() < (frame.width as usize).saturating_mul(frame.height as usize)
+    {
+        return Err(FilterError::InvalidDimensions);
+    }
     let out_w = limit_width.unwrap_or(frame.width).max(1);
     let out_h = limit_height.unwrap_or(frame.height).max(1);
     let mut out = FrameBuffer::new(out_w, out_h).map_err(|_| FilterError::InvalidDimensions)?;
+    if !speed_x_px_s.is_finite() || !speed_y_px_s.is_finite() {
+        return Ok(out);
+    }
     let t_s = timestamp_us as f32 / 1_000_000.0;
     let off_x = speed_x_px_s * t_s;
     let off_y = speed_y_px_s * t_s;
     let fw = frame.width as f32;
     let fh = frame.height as f32;
+    let inv_fw = 1.0 / fw;
+    let inv_fh = 1.0 / fh;
+    let sw = frame.width as usize;
+    let ow = out_w as usize;
 
-    for y in 0..out_h {
-        for x in 0..out_w {
-            let sx = x as f32 + off_x;
-            let sy = y as f32 + off_y;
-            let (ux, uy) = if loop_wrap {
-                (fract(sx / fw) * fw, fract(sy / fh) * fh)
+    if loop_wrap {
+        let x_map: Vec<usize> = (0..out_w)
+            .map(|x| {
+                let ux = fract((x as f32 + off_x) * inv_fw) * fw;
+                (floorf(ux) as usize).min(sw - 1)
+            })
+            .collect();
+        for y in 0..out_h {
+            let uy = fract((y as f32 + off_y) * inv_fh) * fh;
+            let iy = (floorf(uy) as usize).min(frame.height as usize - 1);
+            let src_row = &frame.pixels[iy * sw..(iy + 1) * sw];
+            let dst_row = &mut out.pixels[(y as usize) * ow..((y as usize) + 1) * ow];
+            for (dst, &ix) in dst_row.iter_mut().zip(x_map.iter()) {
+                *dst = src_row[ix];
+            }
+        }
+    } else {
+        // Precompute valid horizontal indices once (O(W) instead of O(W*H) floorf calls).
+        let x_map: Vec<Option<usize>> = (0..out_w)
+            .map(|x| {
+                let ux = x as f32 + off_x;
+                if ux >= 0.0 && ux < fw {
+                    Some(floorf(ux) as usize)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let first_valid = x_map.iter().position(|v| v.is_some());
+        let last_valid = x_map.iter().rposition(|v| v.is_some());
+        let (Some(x0), Some(x1)) = (first_valid, last_valid) else {
+            return Ok(out);
+        };
+        let sx0 = x_map[x0].unwrap();
+        let span = x1 - x0 + 1;
+        let is_contiguous = sx0 + span <= sw
+            && x_map[x0..=x1]
+                .iter()
+                .enumerate()
+                .all(|(i, v)| *v == Some(sx0 + i));
+
+        for y in 0..out_h {
+            let uy = y as f32 + off_y;
+            if uy < 0.0 || uy >= fh {
+                continue;
+            }
+            let iy = floorf(uy) as usize;
+            let src_row = &frame.pixels[iy * sw..(iy + 1) * sw];
+            let dst_row = &mut out.pixels[(y as usize) * ow..((y as usize) + 1) * ow];
+            if is_contiguous {
+                dst_row[x0..x0 + span].copy_from_slice(&src_row[sx0..sx0 + span]);
             } else {
-                (sx, sy)
-            };
-            if ux >= 0.0 && ux < fw && uy >= 0.0 && uy < fh {
-                let ix = floorf(ux) as u32;
-                let iy = floorf(uy) as u32;
-                if let Some(p) = frame.get_pixel(ix, iy) {
-                    out.set_pixel(x, y, p);
+                for (x, opt_ix) in x_map.iter().enumerate() {
+                    if let Some(ix) = *opt_ix {
+                        dst_row[x] = src_row[ix];
+                    }
                 }
             }
         }
@@ -2325,255 +2678,580 @@ fn apply_scroll(
     Ok(out)
 }
 
-fn build_blur_weights(radius: i32, gaussian: bool) -> Vec<f32> {
+/// Builds the half-symmetric Gaussian weight vector `[w(0), w(1), ..., w(radius)]` normalized
+/// so `w(0) + 2 * sum_{k=1..=radius} w(k) == 1.0`.
+fn build_gaussian_half_weights(radius: i32) -> Vec<f32> {
+    let r = radius.max(0) as usize;
     let sigma = (radius as f32 * 0.5).max(0.5);
     let two_sig2 = 2.0 * sigma * sigma;
-    let mut weights = Vec::with_capacity((radius * 2 + 1) as usize);
+    let mut half = Vec::with_capacity(r + 1);
     let mut wsum = 0.0_f32;
-    for k in -radius..=radius {
-        let wt = if gaussian {
-            expf(-(k as f32 * k as f32) / two_sig2)
-        } else {
-            1.0
-        };
-        weights.push(wt);
-        wsum += wt;
+    for k in 0..=r {
+        let kf = k as f32;
+        let wt = expf(-(kf * kf) / two_sig2);
+        half.push(wt);
+        wsum += if k == 0 { wt } else { 2.0 * wt };
     }
     let inv_sum = 1.0 / wsum;
-    for wt in &mut weights {
+    for wt in &mut half {
         *wt *= inv_sum;
     }
-    weights
+    half
 }
 
+/// Checks whether every pixel in `pixels` has exact `alpha == 1.0` and finite RGB (fast O(1) early-out).
+#[inline]
+fn pixels_opaque_and_finite(pixels: &[LinearRgba]) -> (bool, bool) {
+    let mut all_opaque = true;
+    let mut all_finite = true;
+    for &p in pixels {
+        if p[3] != 1.0 {
+            all_opaque = false;
+        }
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite() && p[3].is_finite()) {
+            all_finite = false;
+        }
+        if !all_opaque && !all_finite {
+            break;
+        }
+    }
+    (all_opaque, all_finite)
+}
+
+/// Symmetric-folded, edge-padded horizontal Gaussian pass over premultiplied RGBA rows.
 #[allow(clippy::too_many_arguments)]
-fn blur_horizontal_pass(
-    src_pixels: &[LinearRgba],
+fn gaussian_horizontal_premul(
+    src_premul: &[LinearRgba],
     horiz: &mut [LinearRgba],
-    premul_row: &mut [LinearRgba],
+    padded_row: &mut [LinearRgba],
     w: usize,
     h: usize,
-    radius: i32,
-    weights: &[f32],
+    radius: usize,
+    half_w: &[f32],
     luma_gate_threshold: Option<f32>,
+    is_already_premul: bool,
 ) {
-    let r = radius as usize;
-    let win = weights.len();
+    let w0 = half_w[0];
     let gate_hi = luma_gate_threshold.map(|t| (t + 0.25).max(t + 1e-3));
+    let inv_gate_span = match (luma_gate_threshold, gate_hi) {
+        (Some(lo), Some(hi)) => 1.0 / (hi - lo),
+        _ => 0.0,
+    };
 
     for y in 0..h {
-        let src_row = &src_pixels[y * w..(y + 1) * w];
+        let src_row = &src_premul[y * w..(y + 1) * w];
         let dst_row = &mut horiz[y * w..(y + 1) * w];
 
-        if let (Some(lo), Some(hi)) = (luma_gate_threshold, gate_hi) {
-            for (pm, &s) in premul_row.iter_mut().zip(src_row.iter()) {
-                let luma = rec709_luma([s[0], s[1], s[2]]);
-                let gate = smoothstep(lo, hi, luma);
+        if let Some(lo) = luma_gate_threshold {
+            for (pm, &s) in padded_row[radius..radius + w].iter_mut().zip(src_row.iter()) {
+                let luma = 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2];
+                let gate = smoothstep_preinv(lo, inv_gate_span, luma);
                 let a = clamp01(s[3]);
                 let ga = gate * a;
                 *pm = [s[0] * ga, s[1] * ga, s[2] * ga, a];
             }
+        } else if is_already_premul {
+            padded_row[radius..radius + w].copy_from_slice(src_row);
         } else {
-            for (pm, &s) in premul_row.iter_mut().zip(src_row.iter()) {
+            for (pm, &s) in padded_row[radius..radius + w].iter_mut().zip(src_row.iter()) {
                 let a = clamp01(s[3]);
                 *pm = [s[0] * a, s[1] * a, s[2] * a, a];
             }
         }
 
-        let left_end = r.min(w);
-        for x in 0..left_end {
-            let mut acc = [0.0_f32; 4];
-            for (i, k) in (-radius..=radius).enumerate() {
-                let cx = (x as i32 + k).clamp(0, w as i32 - 1) as usize;
-                let s = premul_row[cx];
-                let wt = weights[i];
-                acc[0] += s[0] * wt;
-                acc[1] += s[1] * wt;
-                acc[2] += s[2] * wt;
-                acc[3] += s[3] * wt;
+        let left = padded_row[radius];
+        let right = padded_row[radius + w - 1];
+        padded_row[..radius].fill(left);
+        padded_row[radius + w..radius + w + radius].fill(right);
+
+        for x in 0..w {
+            let cx = x + radius;
+            let c = padded_row[cx];
+            let mut a0 = c[0] * w0;
+            let mut a1 = c[1] * w0;
+            let mut a2 = c[2] * w0;
+            let mut a3 = c[3] * w0;
+            for k in 1..=radius {
+                let wk = half_w[k];
+                let pl = padded_row[cx - k];
+                let pr = padded_row[cx + k];
+                a0 += (pl[0] + pr[0]) * wk;
+                a1 += (pl[1] + pr[1]) * wk;
+                a2 += (pl[2] + pr[2]) * wk;
+                a3 += (pl[3] + pr[3]) * wk;
             }
-            dst_row[x] = acc;
-        }
-        if w > 2 * r {
-            for x in r..(w - r) {
-                let slice = &premul_row[x - r..x - r + win];
-                let mut acc = [0.0_f32; 4];
-                for (&s, &wt) in slice.iter().zip(weights.iter()) {
-                    acc[0] += s[0] * wt;
-                    acc[1] += s[1] * wt;
-                    acc[2] += s[2] * wt;
-                    acc[3] += s[3] * wt;
-                }
-                dst_row[x] = acc;
-            }
-        }
-        let right_start = w.saturating_sub(r).max(left_end);
-        for x in right_start..w {
-            let mut acc = [0.0_f32; 4];
-            for (i, k) in (-radius..=radius).enumerate() {
-                let cx = (x as i32 + k).clamp(0, w as i32 - 1) as usize;
-                let s = premul_row[cx];
-                let wt = weights[i];
-                acc[0] += s[0] * wt;
-                acc[1] += s[1] * wt;
-                acc[2] += s[2] * wt;
-                acc[3] += s[3] * wt;
-            }
-            dst_row[x] = acc;
+            dst_row[x] = [a0, a1, a2, a3];
         }
     }
 }
 
-fn blur_vertical_pass(
+/// L1-tiled (`TILE_W = 64`), symmetric-folded vertical Gaussian pass over premultiplied RGBA.
+/// Keeps the 1 KiB accumulator hot in L1/registers and halves row passes via `(y - k, y + k)` pairing.
+#[allow(clippy::too_many_arguments)]
+fn gaussian_vertical_premul_tiled(
     horiz: &[LinearRgba],
     dst_pixels: &mut [LinearRgba],
-    row_acc: &mut [LinearRgba],
     w: usize,
     h: usize,
-    radius: i32,
-    weights: &[f32],
+    radius: usize,
+    half_w: &[f32],
+    unpremul_final: bool,
+    all_opaque: bool,
 ) {
+    const TILE_W: usize = 64;
+    let w0 = half_w[0];
+    let max_y = h - 1;
+    let mut acc = [[0.0_f32; 4]; TILE_W];
+
     for y in 0..h {
-        row_acc.fill([0.0; 4]);
-        for (i, k) in (-radius..=radius).enumerate() {
-            let cy = (y as i32 + k).clamp(0, h as i32 - 1) as usize;
-            let wt = weights[i];
-            let src_row = &horiz[cy * w..(cy + 1) * w];
-            for (acc, &s) in row_acc.iter_mut().zip(src_row.iter()) {
-                acc[0] += s[0] * wt;
-                acc[1] += s[1] * wt;
-                acc[2] += s[2] * wt;
-                acc[3] += s[3] * wt;
+        let dst_row = &mut dst_pixels[y * w..(y + 1) * w];
+        let mut x0 = 0usize;
+        while x0 < w {
+            let len = (w - x0).min(TILE_W);
+            let center = &horiz[y * w + x0..y * w + x0 + len];
+            for i in 0..len {
+                let c = center[i];
+                acc[i] = [c[0] * w0, c[1] * w0, c[2] * w0, c[3] * w0];
+            }
+            for k in 1..=radius {
+                let wk = half_w[k];
+                let y_lo = y.saturating_sub(k);
+                let y_hi = (y + k).min(max_y);
+                let r_lo = &horiz[y_lo * w + x0..y_lo * w + x0 + len];
+                let r_hi = &horiz[y_hi * w + x0..y_hi * w + x0 + len];
+                for i in 0..len {
+                    let a = r_lo[i];
+                    let b = r_hi[i];
+                    acc[i][0] += (a[0] + b[0]) * wk;
+                    acc[i][1] += (a[1] + b[1]) * wk;
+                    acc[i][2] += (a[2] + b[2]) * wk;
+                    acc[i][3] += (a[3] + b[3]) * wk;
+                }
+            }
+            let out_tile = &mut dst_row[x0..x0 + len];
+            if unpremul_final {
+                if all_opaque {
+                    for i in 0..len {
+                        out_tile[i] = [acc[i][0], acc[i][1], acc[i][2], 1.0];
+                    }
+                } else {
+                    for i in 0..len {
+                        let a = clamp01(acc[i][3]);
+                        if a <= 1e-6 {
+                            out_tile[i] = [0.0, 0.0, 0.0, 0.0];
+                        } else if a >= 1.0 {
+                            out_tile[i] = [acc[i][0], acc[i][1], acc[i][2], 1.0];
+                        } else {
+                            let inv_a = 1.0 / a;
+                            out_tile[i] = [acc[i][0] * inv_a, acc[i][1] * inv_a, acc[i][2] * inv_a, a];
+                        }
+                    }
+                }
+            } else if all_opaque {
+                for i in 0..len {
+                    out_tile[i] = [acc[i][0], acc[i][1], acc[i][2], 1.0];
+                }
+            } else {
+                for i in 0..len {
+                    let a = clamp01(acc[i][3]);
+                    if a <= 1e-6 {
+                        out_tile[i] = [0.0, 0.0, 0.0, 0.0];
+                    } else {
+                        out_tile[i] = [acc[i][0], acc[i][1], acc[i][2], a];
+                    }
+                }
+            }
+            x0 += len;
+        }
+    }
+}
+
+/// Exact edge-clamped O(1)-per-pixel sliding-window box blur over premultiplied linear RGBA.
+/// Uses `f64` running sums for zero floating-point drift across arbitrary widths and HDR peaks.
+fn box_blur_premul_sliding_pass(
+    pixels: &mut [LinearRgba],
+    horiz: &mut [LinearRgba],
+    col_sum: &mut [[f64; 4]],
+    w: usize,
+    h: usize,
+    r: usize,
+    unpremul_final: bool,
+    all_opaque: bool,
+) {
+    let win = (2 * r + 1) as f64;
+    let inv_win = 1.0 / win;
+    let max_x = w - 1;
+    let max_y = h - 1;
+
+    // Horizontal O(1) sliding pass
+    for y in 0..h {
+        let src_row = &pixels[y * w..(y + 1) * w];
+        let dst_row = &mut horiz[y * w..(y + 1) * w];
+        let p0 = src_row[0];
+        let r_plus_1 = (r + 1) as f64;
+        let mut acc = [
+            p0[0] as f64 * r_plus_1,
+            p0[1] as f64 * r_plus_1,
+            p0[2] as f64 * r_plus_1,
+            p0[3] as f64 * r_plus_1,
+        ];
+        for k in 1..=r {
+            let pk = src_row[k.min(max_x)];
+            acc[0] += pk[0] as f64;
+            acc[1] += pk[1] as f64;
+            acc[2] += pk[2] as f64;
+            acc[3] += pk[3] as f64;
+        }
+        for x in 0..w {
+            dst_row[x] = [
+                (acc[0] * inv_win) as f32,
+                (acc[1] * inv_win) as f32,
+                (acc[2] * inv_win) as f32,
+                (acc[3] * inv_win) as f32,
+            ];
+            let leave = src_row[x.saturating_sub(r)];
+            let enter = src_row[(x + r + 1).min(max_x)];
+            acc[0] += enter[0] as f64 - leave[0] as f64;
+            acc[1] += enter[1] as f64 - leave[1] as f64;
+            acc[2] += enter[2] as f64 - leave[2] as f64;
+            acc[3] += enter[3] as f64 - leave[3] as f64;
+        }
+    }
+
+    // Vertical O(1) sliding pass
+    let r_plus_1 = (r + 1) as f64;
+    let first_row = &horiz[..w];
+    for x in 0..w {
+        let p = first_row[x];
+        col_sum[x] = [
+            p[0] as f64 * r_plus_1,
+            p[1] as f64 * r_plus_1,
+            p[2] as f64 * r_plus_1,
+            p[3] as f64 * r_plus_1,
+        ];
+    }
+    for k in 1..=r {
+        let rk = &horiz[k.min(max_y) * w..(k.min(max_y) + 1) * w];
+        for x in 0..w {
+            let p = rk[x];
+            col_sum[x][0] += p[0] as f64;
+            col_sum[x][1] += p[1] as f64;
+            col_sum[x][2] += p[2] as f64;
+            col_sum[x][3] += p[3] as f64;
+        }
+    }
+
+    for y in 0..h {
+        let dst_row = &mut pixels[y * w..(y + 1) * w];
+        if unpremul_final {
+            if all_opaque {
+                for x in 0..w {
+                    let s = col_sum[x];
+                    dst_row[x] = [
+                        (s[0] * inv_win) as f32,
+                        (s[1] * inv_win) as f32,
+                        (s[2] * inv_win) as f32,
+                        1.0,
+                    ];
+                }
+            } else {
+                for x in 0..w {
+                    let s = col_sum[x];
+                    let a = clamp01((s[3] * inv_win) as f32);
+                    if a <= 1e-6 {
+                        dst_row[x] = [0.0, 0.0, 0.0, 0.0];
+                    } else if a >= 1.0 {
+                        dst_row[x] = [
+                            (s[0] * inv_win) as f32,
+                            (s[1] * inv_win) as f32,
+                            (s[2] * inv_win) as f32,
+                            1.0,
+                        ];
+                    } else {
+                        let inv_a = inv_win / (a as f64);
+                        dst_row[x] = [
+                            (s[0] * inv_a) as f32,
+                            (s[1] * inv_a) as f32,
+                            (s[2] * inv_a) as f32,
+                            a,
+                        ];
+                    }
+                }
+            }
+        } else if all_opaque {
+            for x in 0..w {
+                let s = col_sum[x];
+                dst_row[x] = [
+                    (s[0] * inv_win) as f32,
+                    (s[1] * inv_win) as f32,
+                    (s[2] * inv_win) as f32,
+                    1.0,
+                ];
+            }
+        } else {
+            for x in 0..w {
+                let s = col_sum[x];
+                let a = clamp01((s[3] * inv_win) as f32);
+                if a <= 1e-6 {
+                    dst_row[x] = [0.0, 0.0, 0.0, 0.0];
+                } else {
+                    dst_row[x] = [
+                        (s[0] * inv_win) as f32,
+                        (s[1] * inv_win) as f32,
+                        (s[2] * inv_win) as f32,
+                        a,
+                    ];
+                }
             }
         }
-        let dst_row = &mut dst_pixels[y * w..(y + 1) * w];
-        for (dst, &acc) in dst_row.iter_mut().zip(row_acc.iter()) {
-            let a = clamp01(acc[3]);
-            if a <= 1e-6 {
-                *dst = [0.0, 0.0, 0.0, 0.0];
-            } else {
-                let inv_a = 1.0 / a;
-                *dst = [acc[0] * inv_a, acc[1] * inv_a, acc[2] * inv_a, a];
+
+        if y + 1 < h {
+            let leave_row = &horiz[y.saturating_sub(r) * w..(y.saturating_sub(r) + 1) * w];
+            let enter_row = &horiz[(y + r + 1).min(max_y) * w..((y + r + 1).min(max_y) + 1) * w];
+            for x in 0..w {
+                let l = leave_row[x];
+                let e = enter_row[x];
+                col_sum[x][0] += e[0] as f64 - l[0] as f64;
+                col_sum[x][1] += e[1] as f64 - l[1] as f64;
+                col_sum[x][2] += e[2] as f64 - l[2] as f64;
+                col_sum[x][3] += e[3] as f64 - l[3] as f64;
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn separable_blur_with_scratch(
+fn separable_gaussian_with_luma_gate(
     src_pixels: &[LinearRgba],
     dst_pixels: &mut [LinearRgba],
     w: usize,
     h: usize,
     radius: i32,
-    gaussian: bool,
     luma_gate_threshold: Option<f32>,
-    horiz: &mut Vec<LinearRgba>,
-    premul_row: &mut Vec<LinearRgba>,
-    row_acc: &mut Vec<LinearRgba>,
 ) {
     let n = w * h;
     if n == 0 {
         return;
     }
-    let weights = build_blur_weights(radius, gaussian);
-    horiz.resize(n, [0.0; 4]);
-    premul_row.resize(w, [0.0; 4]);
-    row_acc.resize(w, [0.0; 4]);
-    blur_horizontal_pass(
+    let r = radius.max(0) as usize;
+    let half_w = build_gaussian_half_weights(radius);
+    let mut horiz = vec![[0.0_f32; 4]; n];
+    let mut padded_row = vec![[0.0_f32; 4]; w + 2 * r];
+    gaussian_horizontal_premul(
         src_pixels,
-        horiz,
-        premul_row,
+        &mut horiz,
+        &mut padded_row,
         w,
         h,
-        radius,
-        &weights,
+        r,
+        &half_w,
         luma_gate_threshold,
+        false,
     );
-    blur_vertical_pass(horiz, dst_pixels, row_acc, w, h, radius, &weights);
+    gaussian_vertical_premul_tiled(&horiz, dst_pixels, w, h, r, &half_w, true, false);
 }
 
 fn apply_blur_in_place(frame: &mut FrameBuffer, kind: BlurKind, radius: f32, passes: u8) {
-    let r = (floorf(radius) as i32).clamp(0, 32);
-    if r == 0 || frame.pixels.is_empty() {
-        return;
-    }
+    let r = if radius.is_finite() {
+        (floorf(radius) as i32).clamp(0, 32)
+    } else {
+        0
+    };
     let w = frame.width as usize;
     let h = frame.height as usize;
+    let n = w.saturating_mul(h);
+    if r == 0 || n == 0 || frame.pixels.len() < n {
+        return;
+    }
+    let r_u = r as usize;
     let num_passes = passes.clamp(1, 6);
-    let mut horiz = Vec::new();
-    let mut premul_row = Vec::new();
-    let mut row_acc = Vec::new();
+    let pixels = &mut frame.pixels[..n];
+    let (all_opaque, all_finite) = pixels_opaque_and_finite(pixels);
 
-    for _ in 0..num_passes {
-        match kind {
-            BlurKind::Box => separable_blur_in_place_step(
-                &mut frame.pixels,
-                w,
-                h,
-                r,
-                false,
-                &mut horiz,
-                &mut premul_row,
-                &mut row_acc,
-            ),
-            BlurKind::Gaussian => separable_blur_in_place_step(
-                &mut frame.pixels,
-                w,
-                h,
-                r,
-                true,
-                &mut horiz,
-                &mut premul_row,
-                &mut row_acc,
-            ),
-            BlurKind::DualKawase => {
-                separable_blur_in_place_step(
-                    &mut frame.pixels,
+    // Premultiply once before the pass loop (avoids (passes-1) full-frame divisions).
+    if !all_opaque {
+        for p in pixels.iter_mut() {
+            let a = clamp01(p[3]);
+            p[0] *= a;
+            p[1] *= a;
+            p[2] *= a;
+            p[3] = a;
+        }
+    }
+
+    let mut horiz = vec![[0.0_f32; 4]; n];
+
+    match kind {
+        BlurKind::Box => {
+            if all_finite {
+                let mut col_sum = vec![[0.0_f64; 4]; w];
+                for pass in 0..num_passes {
+                    let is_last = pass + 1 == num_passes;
+                    box_blur_premul_sliding_pass(
+                        pixels,
+                        &mut horiz,
+                        &mut col_sum,
+                        w,
+                        h,
+                        r_u,
+                        is_last,
+                        all_opaque,
+                    );
+                }
+            } else {
+                // Non-finite fallback: direct symmetric convolution (immune to inf - inf = NaN).
+                let inv_win = 1.0 / (2 * r_u + 1) as f32;
+                let half_w = vec![inv_win; r_u + 1];
+                let mut padded_row = vec![[0.0_f32; 4]; w + 2 * r_u];
+                for pass in 0..num_passes {
+                    let is_last = pass + 1 == num_passes;
+                    gaussian_horizontal_premul(
+                        pixels,
+                        &mut horiz,
+                        &mut padded_row,
+                        w,
+                        h,
+                        r_u,
+                        &half_w,
+                        None,
+                        true,
+                    );
+                    gaussian_vertical_premul_tiled(
+                        &horiz, pixels, w, h, r_u, &half_w, is_last, all_opaque,
+                    );
+                }
+            }
+        }
+        BlurKind::Gaussian => {
+            let half_w = build_gaussian_half_weights(r);
+            let mut padded_row = vec![[0.0_f32; 4]; w + 2 * r_u];
+            for pass in 0..num_passes {
+                let is_last = pass + 1 == num_passes;
+                gaussian_horizontal_premul(
+                    pixels,
+                    &mut horiz,
+                    &mut padded_row,
                     w,
                     h,
-                    (r / 2).max(1),
+                    r_u,
+                    &half_w,
+                    None,
                     true,
-                    &mut horiz,
-                    &mut premul_row,
-                    &mut row_acc,
                 );
-                separable_blur_in_place_step(
-                    &mut frame.pixels,
+                gaussian_vertical_premul_tiled(
+                    &horiz, pixels, w, h, r_u, &half_w, is_last, all_opaque,
+                );
+            }
+        }
+        BlurKind::DualKawase => {
+            let r_half = (r / 2).max(1);
+            let r_half_u = r_half as usize;
+            let half_w_small = build_gaussian_half_weights(r_half);
+            let half_w_large = build_gaussian_half_weights(r);
+            let mut padded_row = vec![[0.0_f32; 4]; w + 2 * r_u];
+            for pass in 0..num_passes {
+                let is_last = pass + 1 == num_passes;
+                gaussian_horizontal_premul(
+                    pixels,
+                    &mut horiz,
+                    &mut padded_row[..w + 2 * r_half_u],
                     w,
                     h,
-                    r,
+                    r_half_u,
+                    &half_w_small,
+                    None,
                     true,
+                );
+                gaussian_vertical_premul_tiled(
+                    &horiz,
+                    pixels,
+                    w,
+                    h,
+                    r_half_u,
+                    &half_w_small,
+                    false,
+                    all_opaque,
+                );
+                gaussian_horizontal_premul(
+                    pixels,
                     &mut horiz,
-                    &mut premul_row,
-                    &mut row_acc,
+                    &mut padded_row,
+                    w,
+                    h,
+                    r_u,
+                    &half_w_large,
+                    None,
+                    true,
+                );
+                gaussian_vertical_premul_tiled(
+                    &horiz,
+                    pixels,
+                    w,
+                    h,
+                    r_u,
+                    &half_w_large,
+                    is_last,
+                    all_opaque,
                 );
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn separable_blur_in_place_step(
-    pixels: &mut [LinearRgba],
-    w: usize,
-    h: usize,
-    radius: i32,
-    gaussian: bool,
-    horiz: &mut Vec<LinearRgba>,
-    premul_row: &mut Vec<LinearRgba>,
-    row_acc: &mut Vec<LinearRgba>,
-) {
+/// 1-channel symmetric-folded, L1-tiled Gaussian blur for scalar alpha planes (`DropShadow`).
+fn gaussian_blur_scalar_in_place(alpha: &mut [f32], w: usize, h: usize, radius: i32) {
+    let r = radius.clamp(0, 32) as usize;
     let n = w * h;
-    if n == 0 {
+    if r == 0 || n == 0 {
         return;
     }
-    let weights = build_blur_weights(radius, gaussian);
-    horiz.resize(n, [0.0; 4]);
-    premul_row.resize(w, [0.0; 4]);
-    row_acc.resize(w, [0.0; 4]);
-    blur_horizontal_pass(pixels, horiz, premul_row, w, h, radius, &weights, None);
-    blur_vertical_pass(horiz, pixels, row_acc, w, h, radius, &weights);
+    let half_w = build_gaussian_half_weights(r as i32);
+    let w0 = half_w[0];
+    let mut horiz = vec![0.0_f32; n];
+    let mut padded = vec![0.0_f32; w + 2 * r];
+
+    for y in 0..h {
+        let src_row = &alpha[y * w..(y + 1) * w];
+        let dst_row = &mut horiz[y * w..(y + 1) * w];
+        padded[r..r + w].copy_from_slice(src_row);
+        let left = src_row[0];
+        let right = src_row[w - 1];
+        padded[..r].fill(left);
+        padded[r + w..r + w + r].fill(right);
+        for x in 0..w {
+            let cx = x + r;
+            let mut sum = padded[cx] * w0;
+            for k in 1..=r {
+                sum += (padded[cx - k] + padded[cx + k]) * half_w[k];
+            }
+            dst_row[x] = sum;
+        }
+    }
+
+    const TILE_W: usize = 64;
+    let max_y = h - 1;
+    let mut acc = [0.0_f32; TILE_W];
+    for y in 0..h {
+        let dst_row = &mut alpha[y * w..(y + 1) * w];
+        let mut x0 = 0usize;
+        while x0 < w {
+            let len = (w - x0).min(TILE_W);
+            let center = &horiz[y * w + x0..y * w + x0 + len];
+            for i in 0..len {
+                acc[i] = center[i] * w0;
+            }
+            for k in 1..=r {
+                let wk = half_w[k];
+                let r_lo = &horiz[y.saturating_sub(k) * w + x0..][..len];
+                let r_hi = &horiz[(y + k).min(max_y) * w + x0..][..len];
+                for i in 0..len {
+                    acc[i] += (r_lo[i] + r_hi[i]) * wk;
+                }
+            }
+            dst_row[x0..x0 + len].copy_from_slice(&acc[..len]);
+            x0 += len;
+        }
+    }
 }
 
 fn apply_drop_shadow(
@@ -2584,44 +3262,91 @@ fn apply_drop_shadow(
     color: LinearRgba,
     spread: f32,
 ) -> FrameBuffer {
-    let w = frame.width;
-    let h = frame.height;
-    let mut alpha_buf =
-        FrameBuffer::filled(w, h, [0.0, 0.0, 0.0, 0.0]).unwrap_or_else(|_| frame.clone());
-    let spread_gain = 1.0 + spread.clamp(0.0, 4.0);
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let n = w.saturating_mul(h);
+    if n == 0 || frame.pixels.len() < n {
+        return frame.clone();
+    }
 
-    for y in 0..h {
-        for x in 0..w {
-            let sx = floorf(x as f32 - offset_x) as i32;
-            let sy = floorf(y as f32 - offset_y) as i32;
-            let a = if sx >= 0 && sx < w as i32 && sy >= 0 && sy < h as i32 {
-                clamp01(frame.pixels[(sy as usize) * (w as usize) + (sx as usize)][3] * spread_gain)
+    let spread_gain = 1.0 + spread.clamp(0.0, 4.0);
+    let col_a = color[3];
+    let ox = if offset_x.is_finite() { offset_x } else { 0.0 };
+    let oy = if offset_y.is_finite() { offset_y } else { 0.0 };
+
+    // Extract and shift ONLY the 1-channel shadow alpha plane (4x less bandwidth & FLOPs than RGBA blur).
+    let mut shadow_a = vec![0.0_f32; n];
+    let r_blur = if blur_radius.is_finite() {
+        (floorf(blur_radius) as i32).clamp(0, 32)
+    } else {
+        0
+    };
+    let w_i = w as i64;
+    let h_i = h as i64;
+    // For integer x, floorf(x as f32 - ox) == x + floorf(-ox). Use i64 to avoid overflow on extreme offsets.
+    let base_sx = floorf(-ox).clamp(-1e9, 1e9) as i64;
+    let base_sy = floorf(-oy).clamp(-1e9, 1e9) as i64;
+
+    // Exact horizontal active range: `0 <= x + base_sx < w_i`.
+    let x_start = (-base_sx).clamp(0, w_i) as usize;
+    let x_end = (w_i - base_sx).clamp(0, w_i) as usize;
+    let y_start = (-base_sy).clamp(0, h_i) as usize;
+    let y_end = (h_i - base_sy).clamp(0, h_i) as usize;
+
+    if x_start < x_end && y_start < y_end {
+        let span = x_end - x_start;
+        let sx0 = (x_start as i64 + base_sx) as usize;
+        for y in y_start..y_end {
+            let sy = (y as i64 + base_sy) as usize;
+            let src_row = &frame.pixels[sy * w + sx0..sy * w + sx0 + span];
+            let dst_row = &mut shadow_a[y * w + x_start..y * w + x_start + span];
+            if r_blur > 0 {
+                // Clamp each shadow alpha before Gaussian blur to match premultiplied RGBA blur's clamp01(a).
+                for (dst, &p) in dst_row.iter_mut().zip(src_row.iter()) {
+                    *dst = clamp01(clamp01(p[3] * spread_gain) * col_a);
+                }
             } else {
-                0.0
-            };
-            alpha_buf.set_pixel(x, y, [color[0], color[1], color[2], a * color[3]]);
+                for (dst, &p) in dst_row.iter_mut().zip(src_row.iter()) {
+                    *dst = clamp01(p[3] * spread_gain) * col_a;
+                }
+            }
         }
     }
 
-    apply_blur_in_place(&mut alpha_buf, BlurKind::Gaussian, blur_radius, 1);
-    let mut out = alpha_buf;
+    if r_blur > 0 {
+        gaussian_blur_scalar_in_place(&mut shadow_a, w, h, r_blur);
+    }
 
-    // Composite foreground source OVER shadow.
-    for (dst, &src) in out.pixels.iter_mut().zip(frame.pixels.iter()) {
+    // Fuse shadow color expansion + foreground-OVER-shadow composite in a single pass.
+    let mut out_pixels = vec![[0.0_f32; 4]; n];
+    let cr = color[0];
+    let cg = color[1];
+    let cb = color[2];
+    for i in 0..n {
+        let src = frame.pixels[i];
         let sa = clamp01(src[3]);
-        let da = clamp01(dst[3]);
-        let out_a = sa + da * (1.0 - sa);
+        let raw_da = clamp01(shadow_a[i]);
+        let da = if r_blur > 0 && raw_da <= 1e-6 { 0.0 } else { raw_da };
+        let inv_sa = 1.0 - sa;
+        let out_a = sa + da * inv_sa;
         if out_a <= 1e-6 {
-            *dst = [0.0, 0.0, 0.0, 0.0];
+            out_pixels[i] = [0.0, 0.0, 0.0, 0.0];
         } else {
             let inv_a = 1.0 / out_a;
-            for c in 0..3 {
-                dst[c] = (src[c] * sa + dst[c] * da * (1.0 - sa)) * inv_a;
-            }
-            dst[3] = out_a;
+            let w_dst = da * inv_sa;
+            out_pixels[i] = [
+                (src[0] * sa + cr * w_dst) * inv_a,
+                (src[1] * sa + cg * w_dst) * inv_a,
+                (src[2] * sa + cb * w_dst) * inv_a,
+                out_a,
+            ];
         }
     }
-    out
+    FrameBuffer {
+        width: frame.width,
+        height: frame.height,
+        pixels: out_pixels,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2635,7 +3360,15 @@ fn apply_ai_background_matte_in_place(
     temporal_smoothing: f32,
     edge_refine_radius: u8,
 ) {
-    let count = (frame.width as usize) * (frame.height as usize);
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let count = w.saturating_mul(h);
+    if count == 0 || frame.pixels.len() < count {
+        ctx.ai_matte_status = AiMatteStatus::FailedClosedHidden;
+        ctx.prev_matte_alpha = None;
+        frame.pixels.fill([0.0, 0.0, 0.0, 0.0]);
+        return;
+    }
     let raw_mask = match ai_input {
         AiMatteInput::Success(m) if m.len() == count => m,
         // FAIL-CLOSED: Inference failure or missing prediction MUST completely hide the source
@@ -2657,8 +3390,10 @@ fn apply_ai_background_matte_in_place(
     // 2. Feather ramp.
     let f = clamp01(feather) * 0.45;
     if f > 1e-4 {
+        let edge0 = 0.5 - f;
+        let inv_span = 1.0 / (2.0 * f);
         for a in &mut refined {
-            *a = smoothstep(0.5 - f, 0.5 + f, *a);
+            *a = smoothstep_preinv(edge0, inv_span, *a);
         }
     }
 
@@ -2667,10 +3402,10 @@ fn apply_ai_background_matte_in_place(
     if ts > 0.0 {
         if let Some(prev_a) = &ctx.prev_matte_alpha {
             if prev_a.len() == count {
+                const INV_SHIMMER_SPAN: f32 = 1.0 / (0.25 - 0.05);
                 for i in 0..count {
                     let delta = absf(refined[i] - prev_a[i]);
-                    // Suppress subtle boundary shimmer (<0.20 delta), allow real motion through.
-                    let shimmer_suppress = ts * (1.0 - smoothstep(0.05, 0.25, delta));
+                    let shimmer_suppress = ts * (1.0 - smoothstep_preinv(0.05, INV_SHIMMER_SPAN, delta));
                     refined[i] = lerp(refined[i], prev_a[i], shimmer_suppress);
                 }
             }
@@ -2708,7 +3443,7 @@ fn apply_ai_background_matte_in_place(
         }
         AiMatteMode::DesaturateBackground => {
             for (p, &a) in frame.pixels.iter_mut().zip(refined.iter()) {
-                let y = rec709_luma([p[0], p[1], p[2]]);
+                let y = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
                 p[0] = lerp(y, p[0], a);
                 p[1] = lerp(y, p[1], a);
                 p[2] = lerp(y, p[2], a);
@@ -2717,7 +3452,8 @@ fn apply_ai_background_matte_in_place(
     }
 }
 
-/// Fast separable guided filter refining coarse AI matte `p` against image luminance guide `I`.
+/// Fused 4-channel + 2-channel separable guided filter refining coarse AI matte `p` against
+/// image luminance guide `I`. Reduces full-frame allocations from 18 down to 3 and passes from 12 to 4.
 fn guided_filter_alpha(
     guide: &FrameBuffer,
     p_mask: &[f32],
@@ -2727,51 +3463,236 @@ fn guided_filter_alpha(
     let w = guide.width as usize;
     let h = guide.height as usize;
     let n = w * h;
+    if n == 0 {
+        return Vec::new();
+    }
+    let r = radius.max(0) as usize;
+    let inv_full = 1.0 / (2 * r + 1) as f64;
 
-    let mut i_vals = Vec::with_capacity(n);
-    let mut ii_vals = Vec::with_capacity(n);
-    let mut ip_vals = Vec::with_capacity(n);
-    for (px, &p) in guide.pixels.iter().zip(p_mask.iter()) {
-        let g = rec709_luma([px[0], px[1], px[2]]);
-        let pv = clamp01(p);
-        i_vals.push(g);
-        ii_vals.push(g * g);
-        ip_vals.push(g * pv);
+    // Pass 1H: Compute `i_vals` AND horizontally box-filter `[I, p, I*I, I*p]` in a single sweep.
+    let mut i_vals = vec![0.0_f32; n];
+    let mut horiz4 = vec![[0.0_f32; 4]; n];
+    let mut pref4 = vec![[0.0_f64; 4]; w + 1];
+
+    for y in 0..h {
+        let row = y * w;
+        let g_row = &guide.pixels[row..row + w];
+        let p_row = &p_mask[row..row + w];
+        let i_row = &mut i_vals[row..row + w];
+        let h_row = &mut horiz4[row..row + w];
+
+        let mut a0 = 0.0_f64;
+        let mut a1 = 0.0_f64;
+        let mut a2 = 0.0_f64;
+        let mut a3 = 0.0_f64;
+        pref4[0] = [0.0; 4];
+        for x in 0..w {
+            let px = g_row[x];
+            let raw_g = 0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2];
+            let g = if raw_g.is_finite() { raw_g } else { 0.0 };
+            let raw_p = p_row[x];
+            let p_clean = if raw_p.is_finite() { raw_p } else { 0.0 };
+            let pv = clamp01(p_clean);
+            i_row[x] = g;
+            let gd = g as f64;
+            a0 += gd;
+            a1 += p_clean as f64;
+            a2 += (g * g) as f64;
+            a3 += (g * pv) as f64;
+            pref4[x + 1] = [a0, a1, a2, a3];
+        }
+
+        let left_end = r.min(w);
+        for x in 0..left_end {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r).min(w - 1);
+            let inv = 1.0 / ((x1 - x0 + 1) as f64);
+            let hi = pref4[x1 + 1];
+            let lo = pref4[x0];
+            h_row[x] = [
+                ((hi[0] - lo[0]) * inv) as f32,
+                ((hi[1] - lo[1]) * inv) as f32,
+                ((hi[2] - lo[2]) * inv) as f32,
+                ((hi[3] - lo[3]) * inv) as f32,
+            ];
+        }
+        if w > 2 * r {
+            for x in r..(w - r) {
+                let hi = pref4[x + r + 1];
+                let lo = pref4[x - r];
+                h_row[x] = [
+                    ((hi[0] - lo[0]) * inv_full) as f32,
+                    ((hi[1] - lo[1]) * inv_full) as f32,
+                    ((hi[2] - lo[2]) * inv_full) as f32,
+                    ((hi[3] - lo[3]) * inv_full) as f32,
+                ];
+            }
+        }
+        let right_start = w.saturating_sub(r).max(left_end);
+        for x in right_start..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r).min(w - 1);
+            let inv = 1.0 / ((x1 - x0 + 1) as f64);
+            let hi = pref4[x1 + 1];
+            let lo = pref4[x0];
+            h_row[x] = [
+                ((hi[0] - lo[0]) * inv) as f32,
+                ((hi[1] - lo[1]) * inv) as f32,
+                ((hi[2] - lo[2]) * inv) as f32,
+                ((hi[3] - lo[3]) * inv) as f32,
+            ];
+        }
     }
 
-    let mean_i = box_filter_scalar(&i_vals, w, h, radius);
-    let mean_p = box_filter_scalar(p_mask, w, h, radius);
-    let corr_i = box_filter_scalar(&ii_vals, w, h, radius);
-    let corr_ip = box_filter_scalar(&ip_vals, w, h, radius);
-
-    let mut a_buf = vec![0.0_f32; n];
-    let mut b_buf = vec![0.0_f32; n];
-    for idx in 0..n {
-        let var_i = (corr_i[idx] - mean_i[idx] * mean_i[idx]).max(0.0);
-        let cov_ip = corr_ip[idx] - mean_i[idx] * mean_p[idx];
-        let a = cov_ip / (var_i + eps);
-        let b = mean_p[idx] - a * mean_i[idx];
-        a_buf[idx] = a;
-        b_buf[idx] = b;
+    // Pass 1V + 2H fused: vertically slide `[mean_I, mean_p, corr_II, corr_Ip]`, compute `(a, b)`,
+    // and immediately run the horizontal box filter on `(a, b)` into `horiz2` (zero intermediate a/b frame!).
+    let mut horiz2 = vec![[0.0_f32; 2]; n];
+    let mut col4 = vec![[0.0_f64; 4]; w];
+    let mut pref2 = vec![[0.0_f64; 2]; w + 1];
+    let init_end = r.min(h - 1);
+    for sy in 0..=init_end {
+        let row = &horiz4[sy * w..(sy + 1) * w];
+        for x in 0..w {
+            let v = row[x];
+            col4[x][0] += v[0] as f64;
+            col4[x][1] += v[1] as f64;
+            col4[x][2] += v[2] as f64;
+            col4[x][3] += v[3] as f64;
+        }
     }
 
-    let mean_a = box_filter_scalar(&a_buf, w, h, radius);
-    let mean_b = box_filter_scalar(&b_buf, w, h, radius);
+    for y in 0..h {
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r).min(h - 1);
+        let inv_y = 1.0 / ((y1 - y0 + 1) as f64);
 
-    let mut q = Vec::with_capacity(n);
-    for idx in 0..n {
-        q.push(clamp01(mean_a[idx] * i_vals[idx] + mean_b[idx]));
+        let mut sa = 0.0_f64;
+        let mut sb = 0.0_f64;
+        pref2[0] = [0.0, 0.0];
+        for x in 0..w {
+            let c = col4[x];
+            let mean_i = (c[0] * inv_y) as f32;
+            let mean_p = (c[1] * inv_y) as f32;
+            let corr_i = (c[2] * inv_y) as f32;
+            let corr_ip = (c[3] * inv_y) as f32;
+            let var_i = (corr_i - mean_i * mean_i).max(0.0);
+            let cov_ip = corr_ip - mean_i * mean_p;
+            let a = cov_ip / (var_i + eps);
+            let b = mean_p - a * mean_i;
+            sa += a as f64;
+            sb += b as f64;
+            pref2[x + 1] = [sa, sb];
+        }
+
+        let h2_row = &mut horiz2[y * w..(y + 1) * w];
+        let left_end = r.min(w);
+        for x in 0..left_end {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r).min(w - 1);
+            let inv = 1.0 / ((x1 - x0 + 1) as f64);
+            h2_row[x] = [
+                ((pref2[x1 + 1][0] - pref2[x0][0]) * inv) as f32,
+                ((pref2[x1 + 1][1] - pref2[x0][1]) * inv) as f32,
+            ];
+        }
+        if w > 2 * r {
+            for x in r..(w - r) {
+                h2_row[x] = [
+                    ((pref2[x + r + 1][0] - pref2[x - r][0]) * inv_full) as f32,
+                    ((pref2[x + r + 1][1] - pref2[x - r][1]) * inv_full) as f32,
+                ];
+            }
+        }
+        let right_start = w.saturating_sub(r).max(left_end);
+        for x in right_start..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r).min(w - 1);
+            let inv = 1.0 / ((x1 - x0 + 1) as f64);
+            h2_row[x] = [
+                ((pref2[x1 + 1][0] - pref2[x0][0]) * inv) as f32,
+                ((pref2[x1 + 1][1] - pref2[x0][1]) * inv) as f32,
+            ];
+        }
+
+        if y + 1 < h {
+            let next_y0 = (y + 1).saturating_sub(r);
+            let next_y1 = (y + 1 + r).min(h - 1);
+            if next_y0 > y0 {
+                let leave = &horiz4[y0 * w..(y0 + 1) * w];
+                for x in 0..w {
+                    let v = leave[x];
+                    col4[x][0] -= v[0] as f64;
+                    col4[x][1] -= v[1] as f64;
+                    col4[x][2] -= v[2] as f64;
+                    col4[x][3] -= v[3] as f64;
+                }
+            }
+            if next_y1 > y1 {
+                let enter = &horiz4[next_y1 * w..(next_y1 + 1) * w];
+                for x in 0..w {
+                    let v = enter[x];
+                    col4[x][0] += v[0] as f64;
+                    col4[x][1] += v[1] as f64;
+                    col4[x][2] += v[2] as f64;
+                    col4[x][3] += v[3] as f64;
+                }
+            }
+        }
+    }
+    drop(horiz4);
+
+    // Pass 2V: vertically slide `[mean_a, mean_b]` and directly emit `q = clamp01(mean_a * I + mean_b)`.
+    let mut q = vec![0.0_f32; n];
+    let mut col2 = vec![[0.0_f64; 2]; w];
+    for sy in 0..=init_end {
+        let row = &horiz2[sy * w..(sy + 1) * w];
+        for x in 0..w {
+            col2[x][0] += row[x][0] as f64;
+            col2[x][1] += row[x][1] as f64;
+        }
+    }
+
+    for y in 0..h {
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r).min(h - 1);
+        let inv_y = 1.0 / ((y1 - y0 + 1) as f64);
+        let i_row = &i_vals[y * w..(y + 1) * w];
+        let q_row = &mut q[y * w..(y + 1) * w];
+        for x in 0..w {
+            let ma = (col2[x][0] * inv_y) as f32;
+            let mb = (col2[x][1] * inv_y) as f32;
+            q_row[x] = clamp01(ma * i_row[x] + mb);
+        }
+        if y + 1 < h {
+            let next_y0 = (y + 1).saturating_sub(r);
+            let next_y1 = (y + 1 + r).min(h - 1);
+            if next_y0 > y0 {
+                let leave = &horiz2[y0 * w..(y0 + 1) * w];
+                for x in 0..w {
+                    col2[x][0] -= leave[x][0] as f64;
+                    col2[x][1] -= leave[x][1] as f64;
+                }
+            }
+            if next_y1 > y1 {
+                let enter = &horiz2[next_y1 * w..(next_y1 + 1) * w];
+                for x in 0..w {
+                    col2[x][0] += enter[x][0] as f64;
+                    col2[x][1] += enter[x][1] as f64;
+                }
+            }
+        }
     }
     q
 }
 
-/// O(1)-per-pixel separable box filter via f64 row prefix sums + sequential vertical sliding sums.
+/// O(1)-per-pixel separable box filter via division-free interior f64 row prefix sums + vertical sliding sums.
 fn box_filter_scalar(data: &[f32], w: usize, h: usize, radius: i32) -> Vec<f32> {
     let n = w * h;
     if n == 0 {
         return Vec::new();
     }
     let r = radius.max(0) as usize;
+    let inv_full = 1.0 / (2 * r + 1) as f64;
     let mut horiz = vec![0.0_f32; n];
     let mut prefix = vec![0.0_f64; w + 1];
 
@@ -2785,11 +3706,22 @@ fn box_filter_scalar(data: &[f32], w: usize, h: usize, radius: i32) -> Vec<f32> 
             acc += src[x] as f64;
             prefix[x + 1] = acc;
         }
-        for x in 0..w {
+        let left_end = r.min(w);
+        for x in 0..left_end {
             let x0 = x.saturating_sub(r);
             let x1 = (x + r).min(w - 1);
-            let cnt = (x1 - x0 + 1) as f64;
-            dst[x] = ((prefix[x1 + 1] - prefix[x0]) / cnt) as f32;
+            dst[x] = ((prefix[x1 + 1] - prefix[x0]) / ((x1 - x0 + 1) as f64)) as f32;
+        }
+        if w > 2 * r {
+            for x in r..(w - r) {
+                dst[x] = ((prefix[x + r + 1] - prefix[x - r]) * inv_full) as f32;
+            }
+        }
+        let right_start = w.saturating_sub(r).max(left_end);
+        for x in right_start..w {
+            let x0 = x.saturating_sub(r);
+            let x1 = (x + r).min(w - 1);
+            dst[x] = ((prefix[x1 + 1] - prefix[x0]) / ((x1 - x0 + 1) as f64)) as f32;
         }
     }
 
@@ -2843,7 +3775,10 @@ fn apply_light_wrap_in_place(
         return;
     };
     let intens = intensity.max(0.0);
-    if intens <= 1e-6 {
+    let w = fg.width as usize;
+    let h = fg.height as usize;
+    let n = w.saturating_mul(h);
+    if intens <= 1e-6 || n == 0 || fg.pixels.len() < n || bg_raw.width == 0 || bg_raw.height == 0 {
         return;
     }
 
@@ -2860,33 +3795,28 @@ fn apply_light_wrap_in_place(
         }
     };
 
-    // Fuse background luma-threshold gating directly into the separable blur pass (zero bg clone).
-    let w = fg.width as usize;
-    let h = fg.height as usize;
-    let rad = (floorf(radius) as i32).clamp(1, 32);
-    let mut bg_blur = vec![[0.0_f32; 4]; w * h];
-    let mut horiz = Vec::new();
-    let mut premul_row = Vec::new();
-    let mut row_acc = Vec::new();
-    separable_blur_with_scratch(
-        &bg_ref.pixels,
+    // Fuse background luma-threshold gating directly into the symmetric L1-tiled Gaussian blur.
+    let rad = if radius.is_finite() {
+        (floorf(radius) as i32).clamp(1, 32)
+    } else {
+        1
+    };
+    let mut bg_blur = vec![[0.0_f32; 4]; n];
+    separable_gaussian_with_luma_gate(
+        &bg_ref.pixels[..n],
         &mut bg_blur,
         w,
         h,
         rad,
-        true,
         Some(luma_threshold),
-        &mut horiz,
-        &mut premul_row,
-        &mut row_acc,
     );
 
     // Compute blurred inverted foreground alpha to locate interior perimeter rim.
-    let inv_alpha: Vec<f32> = fg.pixels.iter().map(|p| 1.0 - clamp01(p[3])).collect();
+    let inv_alpha: Vec<f32> = fg.pixels[..n].iter().map(|p| 1.0 - clamp01(p[3])).collect();
     let blurred_inv_alpha = box_filter_scalar(&inv_alpha, w, h, rad);
 
     let bleed = 1.0 + soft_bleed.max(0.0);
-    for i in 0..fg.pixels.len() {
+    for i in 0..n {
         let fg_a = clamp01(fg.pixels[i][3]);
         let wrap_amt = clamp01(fg_a * blurred_inv_alpha[i] * bleed) * intens;
         if wrap_amt > 1e-6 {
@@ -2894,6 +3824,31 @@ fn apply_light_wrap_in_place(
             fg.pixels[i][0] += bg_p[0] * wrap_amt;
             fg.pixels[i][1] += bg_p[1] * wrap_amt;
             fg.pixels[i][2] += bg_p[2] * wrap_amt;
+        }
+    }
+}
+
+#[inline(always)]
+fn tonemap_loop<F: Fn(f32) -> f32>(pixels: &mut [LinearRgba], desat: f32, map_ch: F) {
+    // Cap huge/+inf HDR speculars at 1e15 so rational curves converge cleanly to 1.0 instead of NaN -> 0.0.
+    const HDR_CAP: f32 = 1e15;
+    if desat > 0.0 {
+        const INV_HI_SPAN: f32 = 1.0 / (1.0 - 0.6);
+        for p in pixels {
+            let r = map_ch(p[0].max(0.0).min(HDR_CAP));
+            let g = map_ch(p[1].max(0.0).min(HDR_CAP));
+            let b = map_ch(p[2].max(0.0).min(HDR_CAP));
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let hi = smoothstep_preinv(0.6, INV_HI_SPAN, luma) * desat;
+            p[0] = clamp01(lerp(r, luma, hi));
+            p[1] = clamp01(lerp(g, luma, hi));
+            p[2] = clamp01(lerp(b, luma, hi));
+        }
+    } else {
+        for p in pixels {
+            p[0] = clamp01(map_ch(p[0].max(0.0).min(HDR_CAP)));
+            p[1] = clamp01(map_ch(p[1].max(0.0).min(HDR_CAP)));
+            p[2] = clamp01(map_ch(p[2].max(0.0).min(HDR_CAP)));
         }
     }
 }
@@ -2906,52 +3861,42 @@ fn apply_hdr_tonemap_in_place(
     desaturate_highlights: f32,
 ) {
     let ratio = (source_peak_nits / target_peak_nits.max(1.0)).max(1.0);
-    let inv_ratio = 1.0 / ratio;
+    let inv_ratio = if ratio.is_finite() { 1.0 / ratio } else { 0.0 };
     let bt2390_scale = 1.0 + inv_ratio;
     let desat = clamp01(desaturate_highlights);
 
-    let hable_fn = |v: f32| -> f32 {
-        let a = 0.15;
-        let b = 0.50;
-        let c = 0.10;
-        let d = 0.20;
-        let e = 0.02;
-        let f = 0.30;
-        ((v * (a * v + c * b) + d * e) / (v * (a * v + b) + d * f)) - e / f
-    };
-    let hable_white_inv = 1.0 / hable_fn(11.2).max(1e-4);
-
-    for p in &mut frame.pixels {
-        let mut mapped = [0.0_f32; 3];
-        for c in 0..3 {
-            let x = p[c].max(0.0);
-            mapped[c] = match method {
-                ToneMapMethod::Reinhard => x / (1.0 + x),
-                ToneMapMethod::HableFilmic => hable_fn(x * 2.0) * hable_white_inv,
-                ToneMapMethod::AcesFitted => {
-                    let a = 2.51;
-                    let b = 0.03;
-                    let c_k = 2.43;
-                    let d = 0.59;
-                    let e = 0.14;
-                    clamp01((x * (a * x + b)) / (x * (c_k * x + d) + e))
-                }
-                ToneMapMethod::Bt2390Eetf => {
-                    let scaled = x * inv_ratio;
-                    scaled / (1.0 + scaled) * bt2390_scale
-                }
+    match method {
+        ToneMapMethod::Reinhard => {
+            tonemap_loop(&mut frame.pixels, desat, |x| x / (1.0 + x));
+        }
+        ToneMapMethod::HableFilmic => {
+            const A: f32 = 0.15;
+            const B: f32 = 0.50;
+            const C: f32 = 0.10;
+            const D: f32 = 0.20;
+            const E: f32 = 0.02;
+            const F: f32 = 0.30;
+            const CB: f32 = C * B;
+            const DE: f32 = D * E;
+            const DF: f32 = D * F;
+            const E_OVER_F: f32 = E / F;
+            let hable_fn = |v: f32| -> f32 {
+                ((v * (A * v + CB) + DE) / (v * (A * v + B) + DF)) - E_OVER_F
             };
+            let hable_white_inv = 1.0 / hable_fn(11.2).max(1e-4);
+            tonemap_loop(&mut frame.pixels, desat, |x| hable_fn(x * 2.0) * hable_white_inv);
         }
-        if desat > 0.0 {
-            let luma = rec709_luma(mapped);
-            let hi = smoothstep(0.6, 1.0, luma) * desat;
-            for c in 0..3 {
-                mapped[c] = lerp(mapped[c], luma, hi);
-            }
+        ToneMapMethod::AcesFitted => {
+            tonemap_loop(&mut frame.pixels, desat, |x| {
+                clamp01((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14))
+            });
         }
-        p[0] = clamp01(mapped[0]);
-        p[1] = clamp01(mapped[1]);
-        p[2] = clamp01(mapped[2]);
+        ToneMapMethod::Bt2390Eetf => {
+            tonemap_loop(&mut frame.pixels, desat, |x| {
+                let scaled = x * inv_ratio;
+                scaled / (1.0 + scaled) * bt2390_scale
+            });
+        }
     }
 }
 
@@ -2965,26 +3910,36 @@ fn apply_sdr_on_hdr_in_place(
     let base_scale = (sdr_white_nits.max(80.0) / 100.0) * paper_white_scale.max(0.1);
     let boost = expand_highlights.max(0.0);
 
-    for p in &mut frame.pixels {
-        for c in 0..3 {
-            let v = p[c].max(0.0);
-            let hi = if v > 0.85 && boost > 0.0 {
-                1.0 + boost * ((v - 0.85) / 0.15)
-            } else {
-                1.0
-            };
-            p[c] = v * base_scale * hi;
+    if boost > 0.0 {
+        let boost_slope = boost * (1.0 / 0.15);
+        for p in &mut frame.pixels {
+            for c in 0..3 {
+                let v = p[c].max(0.0);
+                let hi = if v > 0.85 {
+                    1.0 + boost_slope * (v - 0.85)
+                } else {
+                    1.0
+                };
+                p[c] = v * base_scale * hi;
+            }
+        }
+    } else {
+        for p in &mut frame.pixels {
+            p[0] = p[0].max(0.0) * base_scale;
+            p[1] = p[1].max(0.0) * base_scale;
+            p[2] = p[2].max(0.0) * base_scale;
         }
     }
 }
 
 #[inline]
 fn ycbcr_709_to_rgb(ycc: [f32; 3]) -> [f32; 3] {
+    const INV_07152: f32 = 1.0 / 0.7152;
     let y = ycc[0];
     let cb = ycc[1];
     let cr = ycc[2];
     let r = y + 1.5748 * cr;
     let b = y + 1.8556 * cb;
-    let g = (y - 0.2126 * r - 0.0722 * b) / 0.7152;
+    let g = (y - 0.2126 * r - 0.0722 * b) * INV_07152;
     [r, g, b]
 }
