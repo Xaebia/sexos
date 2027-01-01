@@ -79,6 +79,7 @@ impl GateClient {
     }
 
     /// Attempts a lock-free Ring-3 `QUERY_BELL_GENERATION` read using `bind` on first use.
+    #[inline]
     pub fn try_query_with<F>(&self, op: u64, bind: F) -> Option<u64>
     where
         F: FnOnce() -> Result<GateStub, u64>,
@@ -141,17 +142,15 @@ impl GateClient {
         };
 
         let reply = stub(op, 0, 0, 0);
-        if reply == GATE_DENIED || reply == GATE_PEER_DIED {
-            let _ = self.stub.compare_exchange(
-                bound_addr,
-                STUB_UNBOUND,
-                Ordering::Release,
-                Ordering::Relaxed,
-            );
-            self.fallbacks.fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
-        if reply == GATE_IN_GATE || reply == GATE_UNAVAILABLE || is_gate_sentinel(reply) {
+        if is_gate_sentinel(reply) {
+            if reply == GATE_DENIED || reply == GATE_PEER_DIED {
+                let _ = self.stub.compare_exchange(
+                    bound_addr,
+                    STUB_UNBOUND,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                );
+            }
             self.fallbacks.fetch_add(1, Ordering::Relaxed);
             return None;
         }

@@ -28,12 +28,45 @@ pub const STRIP_TEXT_CAP: usize = 192;
 /// Fixed byte capacity for the full formatted telemetry summary line.
 pub const SUMMARY_TEXT_CAP: usize = 256;
 
+/// Dirty-state bitmask flags for [`StatusPillBar`] change detection.
+pub const DIRTY_BATTERY: u8 = 1 << 0;
+pub const DIRTY_AUDIO: u8 = 1 << 1;
+pub const DIRTY_NETWORK: u8 = 1 << 2;
+pub const DIRTY_DND: u8 = 1 << 3;
+pub const DIRTY_SPACES: u8 = 1 << 4;
+pub const DIRTY_ALL: u8 = DIRTY_BATTERY | DIRTY_AUDIO | DIRTY_NETWORK | DIRTY_DND | DIRTY_SPACES;
+
+const SLOT_NONE: u8 = 0xFE;
+const SLOT_MULTI: u8 = 0xFF;
+
+/// Two-digit ASCII decimal lookup table (`00`..=`99`) for branch-minimal stack formatting.
+const DIGIT_PAIRS: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
 /// Zero-heap fixed-capacity UTF-8 text buffer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct FixedText<const N: usize> {
     buf: [u8; N],
     len: usize,
 }
+
+impl<const N: usize> PartialEq for FixedText<N> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl<const N: usize> Eq for FixedText<N> {}
 
 impl<const N: usize> FixedText<N> {
     pub const fn new() -> Self {
@@ -54,14 +87,21 @@ impl<const N: usize> FixedText<N> {
     }
 
     #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    #[inline]
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
 
+    #[inline]
     pub fn clear(&mut self) {
         self.len = 0;
     }
 
+    #[inline]
     pub fn push_byte(&mut self, b: u8) {
         if self.len < N {
             self.buf[self.len] = b;
@@ -69,55 +109,121 @@ impl<const N: usize> FixedText<N> {
         }
     }
 
-    pub fn push_str(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let avail = N.saturating_sub(self.len);
-        if avail == 0 {
-            return;
+    /// Append a byte without exceeding `cap` (clamped to `N`).
+    #[inline]
+    fn push_byte_capped(&mut self, b: u8, cap: usize) {
+        if self.len < cap {
+            self.buf[self.len] = b;
+            self.len += 1;
         }
-        let mut take = bytes.len().min(avail);
-        while take > 0 && !s.is_char_boundary(take) {
-            take -= 1;
-        }
+    }
+
+    /// Append known-ASCII bytes without UTF-8 boundary scanning, bounded by `cap`.
+    #[inline]
+    fn push_ascii_capped(&mut self, bytes: &[u8], cap: usize) {
+        let avail = cap.saturating_sub(self.len);
+        let take = bytes.len().min(avail);
         if take > 0 {
             self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
             self.len += take;
         }
     }
 
-    pub fn push_u32(&mut self, mut v: u32) {
-        let mut digits = [0u8; 10];
-        let mut dlen = 0usize;
-        if v == 0 {
-            digits[0] = b'0';
-            dlen = 1;
-        } else {
-            while v > 0 && dlen < digits.len() {
-                digits[dlen] = b'0' + (v % 10) as u8;
-                v /= 10;
-                dlen += 1;
-            }
+    /// Append known-ASCII bytes without UTF-8 boundary scanning.
+    #[inline]
+    fn push_ascii(&mut self, bytes: &[u8]) {
+        self.push_ascii_capped(bytes, N);
+    }
+
+    /// Append valid-UTF-8 bytes, checking char boundaries only on actual truncation,
+    /// bounded by `cap`.
+    #[inline]
+    fn push_utf8_bytes_capped(&mut self, bytes: &[u8], cap: usize) {
+        let avail = cap.saturating_sub(self.len);
+        if avail == 0 || bytes.is_empty() {
+            return;
         }
-        for i in (0..dlen).rev() {
-            self.push_byte(digits[i]);
+        let take = if bytes.len() <= avail {
+            bytes.len()
+        } else {
+            let mut cut = avail;
+            while cut > 0 && (bytes[cut] & 0xC0) == 0x80 {
+                cut -= 1;
+            }
+            cut
+        };
+        if take > 0 {
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
         }
     }
 
-    /// Format a duration in minutes as `"XhYm"` (or `"Ym"` if `< 60`).
-    pub fn push_eta_mins(&mut self, mins: u16) {
-        let h = mins / 60;
-        let m = mins % 60;
-        if h > 0 {
-            self.push_u32(h as u32);
-            self.push_byte(b'h');
-            if m < 10 {
-                self.push_byte(b'0');
+    #[inline]
+    pub fn push_str(&mut self, s: &str) {
+        self.push_utf8_bytes_capped(s.as_bytes(), N);
+    }
+
+    #[inline]
+    fn push_u32_capped(&mut self, mut v: u32, cap: usize) {
+        let avail = cap.saturating_sub(self.len);
+        if avail == 0 {
+            return;
+        }
+        if v < 10 {
+            self.buf[self.len] = b'0' + v as u8;
+            self.len += 1;
+            return;
+        }
+        if v < 100 {
+            let off = (v as usize) << 1;
+            if avail >= 2 {
+                self.buf[self.len] = DIGIT_PAIRS[off];
+                self.buf[self.len + 1] = DIGIT_PAIRS[off + 1];
+                self.len += 2;
+            } else {
+                self.buf[self.len] = DIGIT_PAIRS[off];
+                self.len += 1;
             }
-            self.push_u32(m as u32);
+            return;
+        }
+        let mut tmp = [0u8; 10];
+        let mut pos = 10usize;
+        while v >= 100 {
+            let rem = ((v % 100) as usize) << 1;
+            v /= 100;
+            pos -= 2;
+            tmp[pos] = DIGIT_PAIRS[rem];
+            tmp[pos + 1] = DIGIT_PAIRS[rem + 1];
+        }
+        if v >= 10 {
+            let off = (v as usize) << 1;
+            pos -= 2;
+            tmp[pos] = DIGIT_PAIRS[off];
+            tmp[pos + 1] = DIGIT_PAIRS[off + 1];
+        } else {
+            pos -= 1;
+            tmp[pos] = b'0' + v as u8;
+        }
+        self.push_ascii_capped(&tmp[pos..], cap);
+    }
+
+    #[inline]
+    pub fn push_u32(&mut self, v: u32) {
+        self.push_u32_capped(v, N);
+    }
+
+    /// Format a duration in minutes as `"XhYm"` (or `"Ym"` if `< 60`).
+    #[inline]
+    pub fn push_eta_mins(&mut self, mins: u16) {
+        if mins < 60 {
+            self.push_u32(mins as u32);
             self.push_byte(b'm');
         } else {
-            self.push_u32(m as u32);
-            self.push_byte(b'm');
+            let h = mins / 60;
+            let m = (mins % 60) as usize;
+            let off = m << 1;
+            self.push_u32(h as u32);
+            self.push_ascii(&[b'h', DIGIT_PAIRS[off], DIGIT_PAIRS[off + 1], b'm']);
         }
     }
 }
@@ -220,16 +326,12 @@ impl BatteryEwma {
                 }
             }
             Some(sample) => {
-                let sample_x4 = (sample as u32).saturating_mul(4);
+                // `sample` is `u16`, so `sample_x4 <= 262_140` and `3*prev + sample_x4 + 2 <= 1_048_562`
+                // — strictly overflow-free in `u32`.
+                let sample_x4 = (sample as u32) << 2;
                 self.scaled_mins = Some(match self.scaled_mins {
                     None => sample_x4,
-                    Some(prev) => {
-                        // EWMA with alpha = 1/4: (3 * prev + sample_x4 + 2) / 4
-                        prev.saturating_mul(3)
-                            .saturating_add(sample_x4)
-                            .saturating_add(2)
-                            / 4
-                    }
+                    Some(prev) => (prev * 3 + sample_x4 + 2) >> 2,
                 });
             }
         }
@@ -240,7 +342,7 @@ impl BatteryEwma {
     pub const fn smoothed_mins(&self) -> Option<u16> {
         match self.scaled_mins {
             Some(s) => {
-                let rounded = (s + 2) / 4;
+                let rounded = (s + 2) >> 2;
                 if rounded > u16::MAX as u32 {
                     Some(u16::MAX)
                 } else {
@@ -320,14 +422,26 @@ impl AudioTelemetry {
     }
 }
 
+/// Map a `0..=100` peak level to its 5-bucket meter index (`0..=4`).
+#[inline(always)]
+const fn peak_bar_bucket(peak_level: u8) -> u8 {
+    match peak_level {
+        0 => 0,
+        1..=25 => 1,
+        26..=50 => 2,
+        51..=75 => 3,
+        _ => 4,
+    }
+}
+
 /// Format a `0..=100` peak level into a crisp 4-segment bar meter (`....` .. `||||`).
+#[inline]
 pub const fn peak_bar_4(peak_level: u8) -> &'static str {
-    let lvl = if peak_level > 100 { 100 } else { peak_level };
-    match lvl {
+    match peak_bar_bucket(peak_level) {
         0 => "....",
-        1..=25 => "|...",
-        26..=50 => "||..",
-        51..=75 => "|||.",
+        1 => "|...",
+        2 => "||..",
+        3 => "|||.",
         _ => "||||",
     }
 }
@@ -404,18 +518,28 @@ impl SpacePillEntry {
         entry.urgent = urgent;
         entry.window_count = window_count;
         let bytes = label.as_bytes();
-        let mut cut = bytes.len().min(MAX_SPACE_LABEL_LEN);
-        while cut > 0 && !label.is_char_boundary(cut) {
-            cut -= 1;
-        }
+        let cut = if bytes.len() <= MAX_SPACE_LABEL_LEN {
+            bytes.len()
+        } else {
+            let mut c = MAX_SPACE_LABEL_LEN;
+            while c > 0 && (bytes[c] & 0xC0) == 0x80 {
+                c -= 1;
+            }
+            c
+        };
         entry.label_buf[..cut].copy_from_slice(&bytes[..cut]);
         entry.label_len = cut as u8;
         entry
     }
 
     #[inline]
+    pub fn label_bytes(&self) -> &[u8] {
+        &self.label_buf[..self.label_len as usize]
+    }
+
+    #[inline]
     pub fn label(&self) -> &str {
-        core::str::from_utf8(&self.label_buf[..self.label_len as usize]).unwrap_or("")
+        core::str::from_utf8(self.label_bytes()).unwrap_or("")
     }
 }
 
@@ -428,6 +552,13 @@ pub struct StatusPillBar {
     dnd: DndTelemetry,
     spaces: [SpacePillEntry; MAX_SPACES],
     space_count: usize,
+    /// Bitmask of sections whose visible representation changed since last clear/read.
+    dirty_mask: u8,
+    /// Cached active Space slot (`0..space_count`, `SLOT_NONE`, or `SLOT_MULTI`).
+    active_space_slot: u8,
+    /// True when `spaces[i].index == i as u8` for all `i in 0..space_count`,
+    /// enabling guaranteed O(1) active-space switching without scanning.
+    spaces_sequential: bool,
 }
 
 impl StatusPillBar {
@@ -441,15 +572,65 @@ impl StatusPillBar {
             dnd: DndTelemetry::off(),
             spaces: [SpacePillEntry::empty(); MAX_SPACES],
             space_count: 0,
+            dirty_mask: DIRTY_ALL,
+            active_space_slot: SLOT_NONE,
+            spaces_sequential: true,
         }
+    }
+
+    /// Return the current dirty section bitmask (`DIRTY_*`).
+    #[inline]
+    pub const fn dirty_mask(&self) -> u8 {
+        self.dirty_mask
+    }
+
+    /// True if any telemetry pill or Space strip changed since the last [`Self::clear_dirty`]
+    /// or [`Self::take_dirty`] call.
+    #[inline]
+    pub const fn has_dirty(&self) -> bool {
+        self.dirty_mask != 0
+    }
+
+    /// Clear all dirty bits.
+    #[inline]
+    pub fn clear_dirty(&mut self) {
+        self.dirty_mask = 0;
+    }
+
+    /// Return and clear all dirty bits.
+    #[inline]
+    pub fn take_dirty(&mut self) -> u8 {
+        let m = self.dirty_mask;
+        self.dirty_mask = 0;
+        m
     }
 
     /// Update battery telemetry and feed `raw_eta_mins` into the EWMA smoother.
     pub fn update_battery(&mut self, mut telemetry: BatteryTelemetry) {
         telemetry.percent = telemetry.percent.min(100);
+        let old = self.battery;
+        let old_eta = self.battery_ewma.smoothed_mins();
         self.battery_ewma
             .push(telemetry.charge_state, telemetry.raw_eta_mins);
+        let new_eta = self.battery_ewma.smoothed_mins();
         self.battery = telemetry;
+        let changed = match (old.charge_state, telemetry.charge_state) {
+            (BatteryChargeState::AcOnly, BatteryChargeState::AcOnly) => {
+                old.profile != telemetry.profile
+            }
+            (BatteryChargeState::Full, BatteryChargeState::Full) => {
+                old.percent != telemetry.percent || old.profile != telemetry.profile
+            }
+            (a, b) if a == b => {
+                old.percent != telemetry.percent
+                    || old.profile != telemetry.profile
+                    || old_eta != new_eta
+            }
+            _ => true,
+        };
+        if changed {
+            self.dirty_mask |= DIRTY_BATTERY;
+        }
     }
 
     /// Current EWMA-smoothed battery ETA in minutes.
@@ -459,39 +640,133 @@ impl StatusPillBar {
     }
 
     /// Update audio route, volume, mute state, and peak level.
+    /// Micro-jitter within the same 4-bar peak bucket and below clip threshold
+    /// does not mark the audio pill dirty.
     pub fn update_audio(&mut self, mut telemetry: AudioTelemetry) {
         telemetry.volume_pct = telemetry.volume_pct.min(100);
         telemetry.peak_level = telemetry.peak_level.min(100);
+        let old = self.audio;
         self.audio = telemetry;
+        let changed = old.route != telemetry.route
+            || old.muted != telemetry.muted
+            || (!telemetry.muted
+                && (old.volume_pct != telemetry.volume_pct
+                    || peak_bar_bucket(old.peak_level) != peak_bar_bucket(telemetry.peak_level)
+                    || (old.peak_level >= 95) != (telemetry.peak_level >= 95)));
+        if changed {
+            self.dirty_mask |= DIRTY_AUDIO;
+        }
     }
 
     /// Update network link and captive portal state.
     pub fn update_network(&mut self, telemetry: NetworkTelemetry) {
-        self.network = telemetry;
+        let normalized = match telemetry.kind {
+            NetworkKind::Wifi { signal_pct } => NetworkTelemetry {
+                kind: NetworkKind::Wifi {
+                    signal_pct: signal_pct.min(100),
+                },
+                captive_portal: telemetry.captive_portal,
+            },
+            _ => telemetry,
+        };
+        if self.network != normalized {
+            self.network = normalized;
+            self.dirty_mask |= DIRTY_NETWORK;
+        }
     }
 
     /// Update Do-Not-Disturb state.
     pub fn update_dnd(&mut self, telemetry: DndTelemetry) {
+        let old = self.dnd;
         self.dnd = telemetry;
+        let old_vis = (
+            old.enabled,
+            if old.enabled { old.suppressed_count.min(100) } else { 0 },
+        );
+        let new_vis = (
+            telemetry.enabled,
+            if telemetry.enabled { telemetry.suppressed_count.min(100) } else { 0 },
+        );
+        if old_vis != new_vis {
+            self.dirty_mask |= DIRTY_DND;
+        }
     }
 
     /// Replace the Space pill strip entries (clamped to `MAX_SPACES`).
     pub fn set_spaces(&mut self, entries: &[SpacePillEntry]) {
         let count = entries.len().min(MAX_SPACES);
+        if count == self.space_count && self.spaces[..count] == entries[..count] {
+            return;
+        }
         self.space_count = count;
+        self.spaces[..count].copy_from_slice(&entries[..count]);
+        let mut active_slot = SLOT_NONE;
+        let mut sequential = true;
         let mut i = 0;
         while i < count {
-            self.spaces[i] = entries[i];
+            if self.spaces[i].index as usize != i {
+                sequential = false;
+            }
+            if self.spaces[i].active {
+                active_slot = if active_slot == SLOT_NONE {
+                    i as u8
+                } else {
+                    SLOT_MULTI
+                };
+            }
             i += 1;
         }
+        self.active_space_slot = active_slot;
+        self.spaces_sequential = sequential;
+        self.dirty_mask |= DIRTY_SPACES;
     }
 
     /// Mark `active_index` as the active Space in the strip.
+    /// Runs in O(1) when spaces are sequential (`index == slot`) with zero writes
+    /// when `active_index` is already active.
+    #[inline]
     pub fn set_active_space(&mut self, active_index: u8) {
+        if self.spaces_sequential && self.active_space_slot != SLOT_MULTI {
+            let target = if (active_index as usize) < self.space_count {
+                active_index
+            } else {
+                SLOT_NONE
+            };
+            if target == self.active_space_slot {
+                return;
+            }
+            if (self.active_space_slot as usize) < self.space_count {
+                self.spaces[self.active_space_slot as usize].active = false;
+            }
+            if (target as usize) < self.space_count {
+                self.spaces[target as usize].active = true;
+            }
+            self.active_space_slot = target;
+            self.dirty_mask |= DIRTY_SPACES;
+            return;
+        }
+
+        let mut changed = false;
+        let mut active_slot = SLOT_NONE;
         let mut i = 0;
         while i < self.space_count {
-            self.spaces[i].active = self.spaces[i].index == active_index;
+            let want = self.spaces[i].index == active_index;
+            if self.spaces[i].active != want {
+                self.spaces[i].active = want;
+                changed = true;
+            }
+            if want {
+                active_slot = if active_slot == SLOT_NONE {
+                    i as u8
+                } else {
+                    SLOT_MULTI
+                };
+            }
             i += 1;
+        }
+        self.active_space_slot = active_slot;
+        if changed {
+            self.dirty_mask |= DIRTY_SPACES;
         }
     }
 
@@ -501,47 +776,46 @@ impl StatusPillBar {
         &self.spaces[..self.space_count]
     }
 
-    /// Format the Battery % + EWMA ETA + Power Profile (`P`/`B`/`Q`) pill.
-    pub fn battery_pill(&self) -> StatusPill {
-        let mut text = PillText::new();
-        let tone = match self.battery.charge_state {
+    #[inline]
+    fn write_battery_into<const N: usize>(&self, text: &mut FixedText<N>) -> PillTone {
+        match self.battery.charge_state {
             BatteryChargeState::AcOnly => {
-                text.push_str("AC [");
-                text.push_str(self.battery.profile.badge());
+                text.push_ascii(b"AC [");
+                text.push_ascii(self.battery.profile.badge().as_bytes());
                 text.push_byte(b']');
                 PillTone::Normal
             }
             BatteryChargeState::Full => {
                 text.push_u32(self.battery.percent as u32);
-                text.push_str("% FULL [");
-                text.push_str(self.battery.profile.badge());
+                text.push_ascii(b"% FULL [");
+                text.push_ascii(self.battery.profile.badge().as_bytes());
                 text.push_byte(b']');
                 PillTone::Accent
             }
             BatteryChargeState::Charging => {
                 text.push_byte(b'+');
                 text.push_u32(self.battery.percent as u32);
-                text.push_str("% ");
+                text.push_ascii(b"% ");
                 if let Some(eta) = self.battery_ewma.smoothed_mins() {
                     text.push_eta_mins(eta);
                 } else {
-                    text.push_str("--");
+                    text.push_ascii(b"--");
                 }
-                text.push_str(" [");
-                text.push_str(self.battery.profile.badge());
+                text.push_ascii(b" [");
+                text.push_ascii(self.battery.profile.badge().as_bytes());
                 text.push_byte(b']');
                 PillTone::Accent
             }
             BatteryChargeState::Discharging => {
                 text.push_u32(self.battery.percent as u32);
-                text.push_str("% ");
+                text.push_ascii(b"% ");
                 if let Some(eta) = self.battery_ewma.smoothed_mins() {
                     text.push_eta_mins(eta);
                 } else {
-                    text.push_str("--");
+                    text.push_ascii(b"--");
                 }
-                text.push_str(" [");
-                text.push_str(self.battery.profile.badge());
+                text.push_ascii(b" [");
+                text.push_ascii(self.battery.profile.badge().as_bytes());
                 text.push_byte(b']');
                 if self.battery.percent <= 10 {
                     PillTone::Critical
@@ -551,58 +825,42 @@ impl StatusPillBar {
                     PillTone::Normal
                 }
             }
-        };
-
-        StatusPill {
-            kind: PillKind::Battery,
-            tone,
-            visible: true,
-            text,
         }
     }
 
-    /// Format the Audio Route (`BT`/`USB`/`HP`/`HDMI`/`SPK`) + mute / peak bar pill.
-    pub fn audio_pill(&self) -> StatusPill {
-        let mut text = PillText::new();
-        text.push_str(self.audio.route.tag());
-        let tone = if self.audio.muted {
-            text.push_str(" MUTE");
+    #[inline]
+    fn write_audio_into<const N: usize>(&self, text: &mut FixedText<N>) -> PillTone {
+        text.push_ascii(self.audio.route.tag().as_bytes());
+        if self.audio.muted {
+            text.push_ascii(b" MUTE");
             PillTone::Muted
         } else {
             text.push_byte(b' ');
             text.push_u32(self.audio.volume_pct as u32);
-            text.push_str("% [");
-            text.push_str(peak_bar_4(self.audio.peak_level));
+            text.push_ascii(b"% [");
+            text.push_ascii(peak_bar_4(self.audio.peak_level).as_bytes());
             text.push_byte(b']');
             if self.audio.peak_level >= 95 {
                 PillTone::Warning
             } else {
                 PillTone::Normal
             }
-        };
-
-        StatusPill {
-            kind: PillKind::Audio,
-            tone,
-            visible: true,
-            text,
         }
     }
 
-    /// Format the Network / Captive Portal status pill.
-    pub fn network_pill(&self) -> StatusPill {
-        let mut text = PillText::new();
-        let tone = match self.network.kind {
+    #[inline]
+    fn write_network_into<const N: usize>(&self, text: &mut FixedText<N>) -> PillTone {
+        match self.network.kind {
             NetworkKind::Offline => {
-                text.push_str("NET OFF");
+                text.push_ascii(b"NET OFF");
                 PillTone::Muted
             }
             NetworkKind::Ethernet { link_mbps } => {
                 if self.network.captive_portal {
-                    text.push_str("ETH PORTAL!");
+                    text.push_ascii(b"ETH PORTAL!");
                     PillTone::Warning
                 } else {
-                    text.push_str("ETH ");
+                    text.push_ascii(b"ETH ");
                     if link_mbps >= 1000 && link_mbps % 1000 == 0 {
                         text.push_u32((link_mbps / 1000) as u32);
                         text.push_byte(b'G');
@@ -610,17 +868,17 @@ impl StatusPillBar {
                         text.push_u32(link_mbps as u32);
                         text.push_byte(b'M');
                     } else {
-                        text.push_str("UP");
+                        text.push_ascii(b"UP");
                     }
                     PillTone::Normal
                 }
             }
             NetworkKind::Wifi { signal_pct } => {
                 if self.network.captive_portal {
-                    text.push_str("WIFI PORTAL!");
+                    text.push_ascii(b"WIFI PORTAL!");
                     PillTone::Warning
                 } else {
-                    text.push_str("WIFI ");
+                    text.push_ascii(b"WIFI ");
                     text.push_u32(signal_pct.min(100) as u32);
                     text.push_byte(b'%');
                     if signal_pct <= 25 {
@@ -632,15 +890,86 @@ impl StatusPillBar {
             }
             NetworkKind::Vpn => {
                 if self.network.captive_portal {
-                    text.push_str("VPN PORTAL!");
+                    text.push_ascii(b"VPN PORTAL!");
                     PillTone::Warning
                 } else {
-                    text.push_str("VPN");
+                    text.push_ascii(b"VPN");
                     PillTone::Accent
                 }
             }
-        };
+        }
+    }
 
+    #[inline]
+    fn write_dnd_into<const N: usize>(&self, text: &mut FixedText<N>) {
+        if self.dnd.enabled {
+            text.push_ascii(b"DND");
+            if self.dnd.suppressed_count > 99 {
+                text.push_ascii(b" (99+)");
+            } else if self.dnd.suppressed_count > 0 {
+                text.push_ascii(b" (");
+                text.push_u32(self.dnd.suppressed_count as u32);
+                text.push_byte(b')');
+            }
+        }
+    }
+
+    #[inline]
+    fn write_space_strip_into<const N: usize>(&self, strip: &mut FixedText<N>, max_len: usize) {
+        let cap = max_len.min(N);
+        let mut i = 0;
+        while i < self.space_count && strip.len < cap {
+            if i > 0 {
+                strip.push_byte_capped(b' ', cap);
+            }
+            let sp = &self.spaces[i];
+            if sp.active {
+                strip.push_byte_capped(b'[', cap);
+            }
+            strip.push_u32_capped((sp.index as u32).saturating_add(1), cap);
+            let label = sp.label_bytes();
+            if !label.is_empty() {
+                strip.push_byte_capped(b':', cap);
+                strip.push_utf8_bytes_capped(label, cap);
+            }
+            if sp.urgent {
+                strip.push_byte_capped(b'!', cap);
+            }
+            if sp.active {
+                strip.push_byte_capped(b']', cap);
+            }
+            i += 1;
+        }
+    }
+
+    /// Format the Battery % + EWMA ETA + Power Profile (`P`/`B`/`Q`) pill.
+    pub fn battery_pill(&self) -> StatusPill {
+        let mut text = PillText::new();
+        let tone = self.write_battery_into(&mut text);
+        StatusPill {
+            kind: PillKind::Battery,
+            tone,
+            visible: true,
+            text,
+        }
+    }
+
+    /// Format the Audio Route (`BT`/`USB`/`HP`/`HDMI`/`SPK`) + mute / peak bar pill.
+    pub fn audio_pill(&self) -> StatusPill {
+        let mut text = PillText::new();
+        let tone = self.write_audio_into(&mut text);
+        StatusPill {
+            kind: PillKind::Audio,
+            tone,
+            visible: true,
+            text,
+        }
+    }
+
+    /// Format the Network / Captive Portal status pill.
+    pub fn network_pill(&self) -> StatusPill {
+        let mut text = PillText::new();
+        let tone = self.write_network_into(&mut text);
         StatusPill {
             kind: PillKind::Network,
             tone,
@@ -652,16 +981,7 @@ impl StatusPillBar {
     /// Format the Do-Not-Disturb indicator pill (hidden when DND is off).
     pub fn dnd_pill(&self) -> StatusPill {
         let mut text = PillText::new();
-        if self.dnd.enabled {
-            text.push_str("DND");
-            if self.dnd.suppressed_count > 99 {
-                text.push_str(" (99+)");
-            } else if self.dnd.suppressed_count > 0 {
-                text.push_str(" (");
-                text.push_u32(self.dnd.suppressed_count as u32);
-                text.push_byte(b')');
-            }
-        }
+        self.write_dnd_into(&mut text);
         StatusPill {
             kind: PillKind::DoNotDisturb,
             tone: PillTone::Accent,
@@ -673,29 +993,7 @@ impl StatusPillBar {
     /// Format the compact Active Space pill strip (e.g. `"[1:Main] 2:Code 3:Web!"`).
     pub fn format_space_strip(&self) -> StripText {
         let mut strip = StripText::new();
-        let mut i = 0;
-        while i < self.space_count {
-            if i > 0 {
-                strip.push_byte(b' ');
-            }
-            let sp = &self.spaces[i];
-            if sp.active {
-                strip.push_byte(b'[');
-            }
-            strip.push_u32((sp.index as u32).saturating_add(1));
-            let label = sp.label();
-            if !label.is_empty() {
-                strip.push_byte(b':');
-                strip.push_str(label);
-            }
-            if sp.urgent {
-                strip.push_byte(b'!');
-            }
-            if sp.active {
-                strip.push_byte(b']');
-            }
-            i += 1;
-        }
+        self.write_space_strip_into(&mut strip, STRIP_TEXT_CAP);
         strip
     }
 
@@ -711,34 +1009,56 @@ impl StatusPillBar {
         count
     }
 
+    /// Write the full single-line SilkBar status summary directly into `out`,
+    /// capping the Space strip at [`STRIP_TEXT_CAP`] (matching [`Self::format_space_strip`])
+    /// so telemetry pills are never crowded out, with zero intermediate stack buffers.
+    pub fn write_summary_into(&self, out: &mut SummaryText) {
+        out.clear();
+        if self.space_count > 0 {
+            self.write_space_strip_into(out, STRIP_TEXT_CAP);
+            if !out.is_empty() {
+                out.push_ascii(b" | ");
+            }
+        }
+        let _ = self.write_network_into(out);
+        out.push_ascii(b" | ");
+        let _ = self.write_audio_into(out);
+        out.push_ascii(b" | ");
+        let _ = self.write_battery_into(out);
+        if self.dnd.enabled {
+            out.push_ascii(b" | ");
+            self.write_dnd_into(out);
+        }
+    }
+
     /// Format the full single-line SilkBar status summary (Space strip + telemetry pills).
     pub fn format_summary(&self) -> SummaryText {
         let mut out = SummaryText::new();
-        let strip = self.format_space_strip();
-        if !strip.is_empty() {
-            out.push_str(strip.as_str());
-            out.push_str(" | ");
-        }
-
-        let pills = [
-            self.network_pill(),
-            self.audio_pill(),
-            self.battery_pill(),
-            self.dnd_pill(),
-        ];
-
-        let mut first = true;
-        for pill in &pills {
-            if !pill.visible || pill.text.is_empty() {
-                continue;
-            }
-            if !first {
-                out.push_str(" | ");
-            }
-            out.push_str(pill.as_str());
-            first = false;
-        }
+        self.write_summary_into(&mut out);
         out
+    }
+
+    /// Format the summary only when at least one section is dirty, clearing dirty bits.
+    /// Returns `None` on steady-state unchanged ticks.
+    #[inline]
+    pub fn format_summary_if_dirty(&mut self) -> Option<SummaryText> {
+        if self.dirty_mask == 0 {
+            return None;
+        }
+        self.dirty_mask = 0;
+        Some(self.format_summary())
+    }
+
+    /// Rewrite `out` in place only when at least one section is dirty, clearing dirty bits.
+    /// Returns `true` when `out` was updated, `false` on unchanged ticks (zero work).
+    #[inline]
+    pub fn update_summary_if_dirty(&mut self, out: &mut SummaryText) -> bool {
+        if self.dirty_mask == 0 {
+            return false;
+        }
+        self.dirty_mask = 0;
+        self.write_summary_into(out);
+        true
     }
 }
 
@@ -974,5 +1294,272 @@ mod tests {
             bar.format_summary().as_str(),
             "1:Main [2:Code] 3:Web! 4:Media | WIFI 92% | USB 60% [||..] | 77% 3h05m [B] | DND"
         );
+    }
+
+    #[test]
+    fn fixed_text_u32_eta_utf8_and_clear_equality_parity() {
+        let samples: &[u32] = &[
+            0, 1, 9, 10, 11, 42, 99, 100, 101, 255, 999, 1000, 9999, 10000, 65535, 123_456,
+            999_999, 1_000_000, 2_147_483_647, u32::MAX,
+        ];
+        for &n in samples {
+            let mut t = PillText::new();
+            t.push_u32(n);
+            assert_eq!(t.as_str(), n.to_string());
+        }
+
+        // Tight-capacity truncation matches prefix of full decimal string.
+        let mut tiny1 = FixedText::<1>::new();
+        tiny1.push_u32(42);
+        assert_eq!(tiny1.as_str(), "4");
+        let mut tiny3 = FixedText::<3>::new();
+        tiny3.push_u32(12345);
+        assert_eq!(tiny3.as_str(), "123");
+
+        // ETA minutes parity across 0..=1500.
+        for mins in [0u16, 1, 9, 10, 59, 60, 61, 69, 70, 119, 120, 185, 600, 1439, 1440] {
+            let mut t = PillText::new();
+            t.push_eta_mins(mins);
+            let expected = if mins < 60 {
+                format!("{}m", mins)
+            } else {
+                format!("{}h{:02}m", mins / 60, mins % 60)
+            };
+            assert_eq!(t.as_str(), expected);
+        }
+
+        // clear() resets visible equality regardless of stale tail bytes.
+        let mut a = PillText::new();
+        a.push_str("LONG_TAIL_CONTENT");
+        a.clear();
+        a.push_str("OK");
+        let mut b = PillText::new();
+        b.push_str("OK");
+        assert_eq!(a, b);
+
+        // Multibyte UTF-8 truncation never splits a character.
+        let mut utf = FixedText::<5>::new();
+        utf.push_str("abéé"); // 'a'(1) + 'b'(1) + 'é'(2) + 'é'(2) = 6 bytes -> fits 4 bytes ("abé")
+        assert_eq!(utf.as_str(), "abé");
+
+        let sp = SpacePillEntry::new(0, "123456789012345é", false, false, 0);
+        assert_eq!(sp.label(), "123456789012345");
+    }
+
+    #[test]
+    fn dirty_state_gating_suppresses_micro_jitter_and_repeats() {
+        let mut bar = StatusPillBar::new();
+        assert_eq!(bar.dirty_mask(), DIRTY_ALL);
+
+        let mut summary = SummaryText::new();
+        assert!(bar.update_summary_if_dirty(&mut summary));
+        assert!(!bar.has_dirty());
+        assert!(!bar.update_summary_if_dirty(&mut summary));
+        assert!(bar.format_summary_if_dirty().is_none());
+
+        // Audio micro-jitter within same 4-bar bucket (26..=50) does not dirty.
+        bar.update_audio(AudioTelemetry {
+            route: AudioRoute::Usb,
+            volume_pct: 60,
+            muted: false,
+            peak_level: 30,
+        });
+        assert_eq!(bar.take_dirty(), DIRTY_AUDIO);
+        for lvl in 26..=50 {
+            bar.update_audio(AudioTelemetry {
+                route: AudioRoute::Usb,
+                volume_pct: 60,
+                muted: false,
+                peak_level: lvl,
+            });
+            assert!(!bar.has_dirty(), "level {} should not dirty", lvl);
+        }
+        // Crossing bucket boundary (51 -> "|||.") or clip threshold (95) marks dirty.
+        bar.update_audio(AudioTelemetry {
+            route: AudioRoute::Usb,
+            volume_pct: 60,
+            muted: false,
+            peak_level: 51,
+        });
+        assert_eq!(bar.take_dirty(), DIRTY_AUDIO);
+        bar.update_audio(AudioTelemetry {
+            route: AudioRoute::Usb,
+            volume_pct: 60,
+            muted: false,
+            peak_level: 95,
+        });
+        assert_eq!(bar.take_dirty(), DIRTY_AUDIO);
+
+        // Muted audio ignores volume & peak jitter.
+        bar.update_audio(AudioTelemetry {
+            route: AudioRoute::Usb,
+            volume_pct: 60,
+            muted: true,
+            peak_level: 95,
+        });
+        assert_eq!(bar.take_dirty(), DIRTY_AUDIO);
+        bar.update_audio(AudioTelemetry {
+            route: AudioRoute::Usb,
+            volume_pct: 20,
+            muted: true,
+            peak_level: 0,
+        });
+        assert!(!bar.has_dirty());
+
+        // DND off ignores suppressed_count; DND > 99 clamps to "99+".
+        bar.update_dnd(DndTelemetry { enabled: false, suppressed_count: 10 });
+        assert!(!bar.has_dirty());
+        bar.update_dnd(DndTelemetry { enabled: true, suppressed_count: 120 });
+        assert_eq!(bar.take_dirty(), DIRTY_DND);
+        bar.update_dnd(DndTelemetry { enabled: true, suppressed_count: 250 });
+        assert!(!bar.has_dirty());
+
+        // Network clamped Wifi signal does not dirty on >100 repeats.
+        bar.update_network(NetworkTelemetry {
+            kind: NetworkKind::Wifi { signal_pct: 100 },
+            captive_portal: false,
+        });
+        assert_eq!(bar.take_dirty(), DIRTY_NETWORK);
+        bar.update_network(NetworkTelemetry {
+            kind: NetworkKind::Wifi { signal_pct: 120 },
+            captive_portal: false,
+        });
+        assert!(!bar.has_dirty());
+
+        // Identical set_spaces does not dirty.
+        let spaces = [
+            SpacePillEntry::new(0, "Main", true, false, 1),
+            SpacePillEntry::new(1, "Code", false, false, 2),
+            SpacePillEntry::new(2, "Web", false, true, 0),
+        ];
+        bar.set_spaces(&spaces);
+        assert_eq!(bar.take_dirty(), DIRTY_SPACES);
+        bar.set_spaces(&spaces);
+        assert!(!bar.has_dirty());
+
+        // Same active space is O(1) no-op.
+        bar.set_active_space(0);
+        assert!(!bar.has_dirty());
+        bar.set_active_space(2);
+        assert_eq!(bar.take_dirty(), DIRTY_SPACES);
+        assert_eq!(bar.format_space_strip().as_str(), "1:Main 2:Code [3:Web!]");
+
+        // Out-of-range active space clears active highlight cleanly.
+        bar.set_active_space(99);
+        assert_eq!(bar.take_dirty(), DIRTY_SPACES);
+        assert_eq!(bar.format_space_strip().as_str(), "1:Main 2:Code 3:Web!");
+        bar.set_active_space(99);
+        assert!(!bar.has_dirty());
+    }
+
+    #[test]
+    fn non_sequential_and_multi_active_spaces_preserve_exact_semantics() {
+        let mut bar = StatusPillBar::new();
+        let custom = [
+            SpacePillEntry::new(4, "Ops", true, false, 1),
+            SpacePillEntry::new(2, "Dev", true, false, 2),
+            SpacePillEntry::new(9, "Log", false, true, 0),
+        ];
+        bar.set_spaces(&custom);
+        bar.clear_dirty();
+
+        bar.set_active_space(2);
+        assert_eq!(bar.take_dirty(), DIRTY_SPACES);
+        assert!(!bar.spaces()[0].active);
+        assert!(bar.spaces()[1].active);
+        assert!(!bar.spaces()[2].active);
+
+        bar.set_active_space(2);
+        assert!(!bar.has_dirty());
+
+        bar.set_active_space(9);
+        assert_eq!(bar.take_dirty(), DIRTY_SPACES);
+        assert!(bar.spaces()[2].active);
+        assert_eq!(bar.format_space_strip().as_str(), "5:Ops 3:Dev [10:Log!]");
+    }
+
+    #[test]
+    fn format_summary_matches_direct_write_and_individual_pills() {
+        let mut bar = StatusPillBar::new();
+        let spaces = [
+            SpacePillEntry::new(0, "One", false, false, 0),
+            SpacePillEntry::new(1, "Two", true, true, 3),
+        ];
+        bar.set_spaces(&spaces);
+        bar.update_network(NetworkTelemetry {
+            kind: NetworkKind::Ethernet { link_mbps: 2500 },
+            captive_portal: false,
+        });
+        bar.update_audio(AudioTelemetry {
+            route: AudioRoute::Hdmi,
+            volume_pct: 100,
+            muted: false,
+            peak_level: 75,
+        });
+        bar.update_battery(BatteryTelemetry {
+            percent: 50,
+            charge_state: BatteryChargeState::Charging,
+            raw_eta_mins: Some(65),
+            profile: PowerProfile::Performance,
+        });
+        bar.update_dnd(DndTelemetry { enabled: true, suppressed_count: 12 });
+
+        let s1 = bar.format_summary();
+        let mut s2 = SummaryText::new();
+        bar.write_summary_into(&mut s2);
+        assert_eq!(s1, s2);
+
+        let expected = format!(
+            "{} | {} | {} | {} | {}",
+            bar.format_space_strip().as_str(),
+            bar.network_pill().as_str(),
+            bar.audio_pill().as_str(),
+            bar.battery_pill().as_str(),
+            bar.dnd_pill().as_str(),
+        );
+        assert_eq!(s1.as_str(), expected);
+    }
+
+    #[test]
+    fn long_space_labels_cap_strip_at_192_preserving_telemetry_pills() {
+        for label in ["Workspace_12", "LongSpaceLabel16", "Ümlaut_日本語"] {
+            let mut bar = StatusPillBar::new();
+            let mut spaces = [SpacePillEntry::empty(); MAX_SPACES];
+            for i in 0..MAX_SPACES {
+                spaces[i] = SpacePillEntry::new(i as u8, label, i == 0, i == 12, 1);
+            }
+            bar.set_spaces(&spaces);
+            bar.update_network(NetworkTelemetry {
+                kind: NetworkKind::Wifi { signal_pct: 92 },
+                captive_portal: false,
+            });
+            bar.update_audio(AudioTelemetry {
+                route: AudioRoute::Usb,
+                volume_pct: 60,
+                muted: false,
+                peak_level: 30,
+            });
+            bar.update_battery(BatteryTelemetry {
+                percent: 77,
+                charge_state: BatteryChargeState::Discharging,
+                raw_eta_mins: Some(185),
+                profile: PowerProfile::Balanced,
+            });
+            bar.update_dnd(DndTelemetry { enabled: true, suppressed_count: 0 });
+
+            let strip = bar.format_space_strip();
+            assert!(strip.len() <= STRIP_TEXT_CAP);
+            let summary = bar.format_summary();
+            let expected = format!(
+                "{} | {} | {} | {} | {}",
+                strip.as_str(),
+                bar.network_pill().as_str(),
+                bar.audio_pill().as_str(),
+                bar.battery_pill().as_str(),
+                bar.dnd_pill().as_str(),
+            );
+            assert_eq!(summary.as_str(), expected);
+            assert!(summary.as_str().ends_with("| WIFI 92% | USB 60% [||..] | 77% 3h05m [B] | DND"));
+        }
     }
 }
