@@ -110,12 +110,28 @@ impl Page {
     pub fn sticky_shift(&self, item: usize, scroll: i32) -> i32 {
         let Some(&k) = self.item_sticky.get(item) else { return 0 };
         if k == 0 { return 0; }
-        let [y, h, top, limit] = self.stickies[k as usize];
-        (scroll + top - y).min(limit - y - h).max(0)
+        let Some(&[y, h, top, limit]) = self.stickies.get(k as usize) else { return 0 };
+        let want = (scroll as i64) + (top as i64) - (y as i64);
+        let cap = (limit as i64) - (y as i64) - (h as i64);
+        want.min(cap).max(0).min(i32::MAX as i64) as i32
     }
-    /// The link under a point, if any.
+    /// The topmost link under a point, respecting paint layers (`z-index`) and paint order.
     pub fn link_at(&self, x: i32, y: i32) -> Option<&Link> {
-        self.links.iter().find(|l| x >= l.x && x < l.x + l.w && y >= l.y && y < l.y + l.h)
+        let x64 = x as i64;
+        let y64 = y as i64;
+        let mut best: Option<(u32, &Link)> = None;
+        for l in &self.links {
+            if l.w <= 0 || l.h <= 0 { continue; }
+            let lx = l.x as i64;
+            let ly = l.y as i64;
+            if x64 >= lx && x64 < lx + l.w as i64 && y64 >= ly && y64 < ly + l.h as i64 {
+                let layer = self.layers.get(l.node).copied().unwrap_or(0);
+                if best.is_none_or(|(bl, _)| layer >= bl) {
+                    best = Some((layer, l));
+                }
+            }
+        }
+        best.map(|(_, l)| l)
     }
 }
 
@@ -130,6 +146,7 @@ pub fn layout(dom: &Dom, styles: &[Option<Style>], width: i32, host: &dyn Host) 
 pub struct CachingHost<'a> {
     inner: &'a dyn Host,
     widths: core::cell::RefCell<Vec<WidthSlot>>,
+    width_mask: usize,
     metrics: core::cell::RefCell<[(Option<FontKey>, (i32, i32)); 32]>,
 }
 
@@ -185,10 +202,16 @@ fn hash_font_key(font: FontKey) -> usize {
 
 impl<'a> CachingHost<'a> {
     pub fn new(inner: &'a dyn Host) -> Self {
+        Self::with_slots(inner, WIDTH_CACHE_SLOTS)
+    }
+
+    fn with_slots(inner: &'a dyn Host, slots: usize) -> Self {
+        let cap = slots.next_power_of_two().clamp(16, WIDTH_CACHE_SLOTS);
         Self {
             inner,
-            widths: core::cell::RefCell::new(alloc::vec![WidthSlot::EMPTY; WIDTH_CACHE_SLOTS]),
-            metrics: core::cell::RefCell::new([(None, (0, 0)); 32]),
+            widths: core::cell::RefCell::new(alloc::vec![WidthSlot::EMPTY; cap]),
+            width_mask: cap - 1,
+            metrics: core::cell::RefCell::new([(None, (i32::MIN, i32::MIN)); 32]),
         }
     }
 }
@@ -201,7 +224,7 @@ impl Host for CachingHost<'_> {
             return self.inner.text_width(text, font);
         }
         let hash = hash_text_key(text, font);
-        let slot = (hash as usize) & (WIDTH_CACHE_SLOTS - 1);
+        let slot = (hash as usize) & self.width_mask;
         {
             let cache = self.widths.borrow();
             let e = &cache[slot];
@@ -241,12 +264,15 @@ impl Host for CachingHost<'_> {
 /// absolutely positioned and fixed elements without a positioned ancestor place
 /// themselves in (0 takes the page's own height).
 pub fn layout_in(dom: &Dom, styles: &[Option<Style>], width: i32, viewport_height: i32, host: &dyn Host) -> Page {
-    let cached_host = CachingHost::new(host);
     let node_count = dom.nodes.len();
+    let cache_slots = (node_count.saturating_mul(4)).next_power_of_two().clamp(128, WIDTH_CACHE_SLOTS);
+    let cached_host = CachingHost::with_slots(host, cache_slots);
+    let default_style = Style::initial();
     let html = dom.find("html");
     let mut l = Layout {
         dom,
         styles,
+        default_style: &default_style,
         host: &cached_host,
         items: Vec::with_capacity(node_count),
         affines: Vec::new(),
@@ -263,9 +289,14 @@ pub fn layout_in(dom: &Dom, styles: &[Option<Style>], width: i32, viewport_heigh
         viewport: (width, viewport_height),
         floats: Vec::new(),
         float_base: 0,
+        float_max_bottom: i32::MIN,
         has_clip: false,
         has_sticky: false,
         has_layer: false,
+        measuring: false,
+        measure_need_baseline: false,
+        measure_cache: Vec::new(),
+        list_cursor: None,
         shadows: crate::shadow_dom::ShadowDom::from_dom(dom),
         slot_cache: alloc::collections::BTreeMap::new(),
     };
@@ -273,7 +304,7 @@ pub fn layout_in(dom: &Dom, styles: &[Option<Style>], width: i32, viewport_heigh
     let mut height = 0;
     if let Some(html) = html {
         let r = l.block(html, 0, 0, width, None);
-        height = r.margin_top + r.height + r.margin_bottom;
+        height = r.margin_top.saturating_add(r.height).saturating_add(r.margin_bottom);
     }
     let affines = core::mem::take(&mut l.affines);
     let (clips, sticky_marks, transforms, item_clips, item_sticky, item_transform, order, below) =
@@ -334,7 +365,7 @@ pub fn layout_in(dom: &Dom, styles: &[Option<Style>], width: i32, viewport_heigh
         }
         layers
     };
-    let bg = |n: Option<NodeId>| n.and_then(|n| styles[n].as_ref()).map_or(0, |s| s.background);
+    let bg = |n: Option<NodeId>| n.and_then(|n| styles.get(n)).and_then(|s| s.as_ref()).map_or(0, |s| s.background);
     let background = match (bg(html), bg(body)) { (h, _) if h >> 24 != 0 => h, (_, b) if b >> 24 != 0 => b, _ => 0xFFFF_FFFF };
     // The root's background paints the whole canvas, not just its box.
     if let Some(Item::Rect { color, .. }) = l.items.iter_mut().find(|i| matches!(i, Item::Rect { .. })) { if *color == background { *color = 0; } }
@@ -343,7 +374,15 @@ pub fn layout_in(dom: &Dom, styles: &[Option<Style>], width: i32, viewport_heigh
     let mut put = |n: NodeId, r: [i32; 4]| if let Some(b) = boxes.get_mut(n) {
         *b = Some(match *b {
             None => r,
-            Some(o) => { let (x0, y0) = (o[0].min(r[0]), o[1].min(r[1])); [x0, y0, (o[0] + o[2]).max(r[0] + r[2]) - x0, (o[1] + o[3]).max(r[1] + r[3]) - y0] }
+            Some(o) => {
+                let (x0, y0) = (o[0].min(r[0]), o[1].min(r[1]));
+                [
+                    x0,
+                    y0,
+                    o[0].saturating_add(o[2]).max(r[0].saturating_add(r[2])).saturating_sub(x0),
+                    o[1].saturating_add(o[3]).max(r[1].saturating_add(r[3])).saturating_sub(y0),
+                ]
+            }
         });
     };
     for (n, r) in l.boxes { put(n, r); }
@@ -367,7 +406,7 @@ pub fn layout_in(dom: &Dom, styles: &[Option<Style>], width: i32, viewport_heigh
         }
         let mut bottoms: Vec<i32> = boxes.iter().map(|b| b.map_or(0, |b| b[1].saturating_add(b[3]))).collect();
         for &n in order.iter().rev() {
-            let s = styles[n].as_ref();
+            let s = styles.get(n).and_then(|s| s.as_ref());
             if s.map_or(false, |s| s.position == style::Position::Fixed) { continue; }
             let mut bottom = bottoms[n];
             if n != root && s.map_or(false, |s| s.overflow_clip) {
@@ -379,8 +418,8 @@ pub fn layout_in(dom: &Dom, styles: &[Option<Style>], width: i32, viewport_heigh
     }
     // A sticky box stops at the bottom of its containing block.
     let stickies: Vec<[i32; 4]> = sticky_marks.into_iter().map(|([y, h, top, _], parent)| {
-        let limit = boxes.get(parent as usize).copied().flatten().map_or(height, |b| b[1] + b[3]);
-        [y, h, top, limit.max(y + h)]
+        let limit = boxes.get(parent as usize).copied().flatten().map_or(height, |b| b[1].saturating_add(b[3]));
+        [y, h, top, limit.max(y.saturating_add(h))]
     }).collect();
     let a11y = crate::a11y_tree::A11yTree::build_from_nodes(dom, Some(styles));
     Page { width, height, background: background | 0xFF00_0000, title, items: l.items, links: l.links, anchors: l.anchors, boxes, layers, clips, item_clips, stickies, item_sticky, transforms, item_transform, a11y }
@@ -427,7 +466,52 @@ fn line_index(line: i32, n: usize) -> usize {
 
 #[inline]
 fn round_f32(v: f32) -> i32 {
-    if v >= 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 }
+    if !v.is_finite() { return 0; }
+    if v >= 0.0 {
+        (v + 0.5).min(i32::MAX as f32) as i32
+    } else {
+        (v - 0.5).max(i32::MIN as f32) as i32
+    }
+}
+
+const MEASURE_CACHE_SLOTS: usize = 512;
+const MEASURE_CACHE_MASK: usize = MEASURE_CACHE_SLOTS - 1;
+
+#[derive(Clone, Copy)]
+struct MeasureSlot {
+    occupied: bool,
+    node: NodeId,
+    cw: i32,
+    force_w: Option<i32>,
+    def_h: Option<i32>,
+    force_h: Option<i32>,
+    need_baseline: bool,
+    height: i32,
+    first_baseline: Option<i32>,
+}
+
+impl MeasureSlot {
+    const EMPTY: Self = Self {
+        occupied: false,
+        node: 0,
+        cw: 0,
+        force_w: None,
+        def_h: None,
+        force_h: None,
+        need_baseline: false,
+        height: 0,
+        first_baseline: None,
+    };
+}
+
+#[inline]
+fn hash_measure_key(node: NodeId, cw: i32, force_w: Option<i32>, def_h: Option<i32>, force_h: Option<i32>) -> usize {
+    let mut h = (node as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (cw as u32 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ force_w.unwrap_or(i32::MIN) as u32 as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h = (h ^ def_h.unwrap_or(i32::MIN) as u32 as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    h = (h ^ force_h.unwrap_or(i32::MIN) as u32 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((h ^ (h >> 33)) as usize) & MEASURE_CACHE_MASK
 }
 
 struct BlockResult { height: i32, margin_top: i32, margin_bottom: i32, first_baseline: Option<i32>, width: i32 }
@@ -435,6 +519,7 @@ struct BlockResult { height: i32, margin_top: i32, margin_bottom: i32, first_bas
 struct Layout<'a> {
     dom: &'a Dom,
     styles: &'a [Option<Style>],
+    default_style: &'a Style,
     host: &'a dyn Host,
     items: Vec<Item>,
     /// Maps of rotated, scaled or skewed boxes, by `TRANSFORM_BEGIN` markers.
@@ -460,11 +545,22 @@ struct Layout<'a> {
     /// block formatting context being laid out.
     floats: Vec<FloatBox>,
     float_base: usize,
+    /// Maximum bottom y across `floats[float_base..]` (`i32::MIN` when empty).
+    float_max_bottom: i32,
     shadows: crate::shadow_dom::ShadowDom,
     slot_cache: alloc::collections::BTreeMap<NodeId, crate::shadow_dom::SlotAssignment>,
     has_clip: bool,
     has_sticky: bool,
     has_layer: bool,
+    /// True inside flex/grid height measurement probes: skips emitting display items,
+    /// links, boxes, anchors, and markers while computing exact height & baseline.
+    measuring: bool,
+    /// Whether the active measurement probe requires `first_baseline`.
+    measure_need_baseline: bool,
+    /// Memoization table for `measure_element_block` eliminating O(2^D) nested flex/grid reflow.
+    measure_cache: Vec<MeasureSlot>,
+    /// Amortized O(1) cursor for ordered-list (`<ol>`) item ordinals: `(parent, next_child_idx, next_ordinal)`.
+    list_cursor: Option<(NodeId, usize, i32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -485,9 +581,26 @@ const CLIP_END: i32 = i32::MIN + 4;
 /// the node of its containing block in `color`.
 const STICKY_BEGIN: i32 = i32::MIN + 5;
 const STICKY_END: i32 = i32::MIN + 6;
-/// Transform markers: `x` is the index of the box's map in `Layout::affines`.
+/// Transform markers: `color` is the index of the box's map in `Layout::affines`.
 const TRANSFORM_BEGIN: i32 = i32::MIN + 7;
 const TRANSFORM_END: i32 = i32::MIN + 8;
+
+/// Offsets a slice of items by `(dx, dy)` while keeping `TRANSFORM_BEGIN` affine
+/// indices intact and shifting their transform origins by `(dx, dy)`.
+#[inline]
+fn offset_items(items: &mut [Item], affines: &mut [[f32; 6]], dx: i32, dy: i32) {
+    let (fdx, fdy) = (dx as f32, dy as f32);
+    for it in items {
+        if let Item::Rect { w: TRANSFORM_BEGIN, color, .. } = *it {
+            if let Some(m) = affines.get_mut(color as usize) {
+                m[4] += fdx - m[0] * fdx - m[2] * fdy;
+                m[5] += fdy - m[1] * fdx - m[3] * fdy;
+            }
+            continue;
+        }
+        it.offset(dx, dy);
+    }
+}
 
 /// `p` after `q`: the map that applies `q` first.
 fn compose(p: [f32; 6], q: [f32; 6]) -> [f32; 6] {
@@ -528,8 +641,8 @@ fn resolve_clips(items: Vec<Item>, affines: &[[f32; 6]]) -> (Vec<(Item, u64)>, V
                 sticky.push((stickies.len() - 1) as u16);
             }
             Item::Rect { w: STICKY_END, .. } => { sticky.pop(); }
-            Item::Rect { x, w: TRANSFORM_BEGIN, .. } => {
-                let own = affines.get(x as usize).copied().unwrap_or(transforms[0]);
+            Item::Rect { w: TRANSFORM_BEGIN, color, .. } => {
+                let own = affines.get(color as usize).copied().unwrap_or(transforms[0]);
                 let m = match turned.last() { Some(&t) => compose(transforms[t as usize], own), None => own };
                 if transforms.len() < u16::MAX as usize { transforms.push(m); }
                 turned.push((transforms.len() - 1) as u16);
@@ -583,7 +696,7 @@ fn layer_order(items: &mut Vec<(Item, u64)>) -> (Vec<u32>, usize) {
     }
     let mut order: Vec<usize> = (0..layers.len()).collect();
     order.sort_by(|&a, &b| layers[a].0.cmp(&layers[b].0));
-    let seqs: Vec<u32> = order.iter().map(|&i| layers[i].0.last().unwrap().1).collect();
+    let seqs: Vec<u32> = order.iter().map(|&i| layers[i].0.last().map_or(0, |e| e.1)).collect();
     let (below, above): (Vec<usize>, Vec<usize>) = order.into_iter().partition(|&i| layers[i].0[0].0 < 0);
     let below_count = below.len();
     let mut out = Vec::with_capacity(total_in);
@@ -632,13 +745,20 @@ fn font_of(s: &Style) -> FontKey {
 
 fn sum_h(s: &Style, cw: i32) -> (i32, i32, i32) {
     // margins, border+padding (left + right)
-    let m = s.margin[LEFT].or_zero(cw) + s.margin[RIGHT].or_zero(cw);
-    let bp = s.border[LEFT] + s.border[RIGHT] + s.padding[LEFT].or_zero(cw) + s.padding[RIGHT].or_zero(cw);
-    (m, bp, m + bp)
+    let m = s.margin[LEFT].or_zero(cw).saturating_add(s.margin[RIGHT].or_zero(cw));
+    let bp = s.border[LEFT]
+        .saturating_add(s.border[RIGHT])
+        .saturating_add(s.padding[LEFT].or_zero(cw))
+        .saturating_add(s.padding[RIGHT].or_zero(cw));
+    (m, bp, m.saturating_add(bp))
 }
 
 impl<'a> Layout<'a> {
+    #[inline]
     fn style(&self, n: NodeId) -> Option<&'a Style> { self.styles.get(n).and_then(|s| s.as_ref()) }
+
+    #[inline]
+    fn style_or_default(&self, n: NodeId) -> &'a Style { self.style(n).unwrap_or(self.default_style) }
 
     fn display(&self, n: NodeId) -> Display {
         match &self.dom.nodes[n].kind {
@@ -664,40 +784,56 @@ impl<'a> Layout<'a> {
     /// Positioned boxes get their own paint layer, relative ones are offset, and
     /// boxes positioned inside them are placed once their size is known.
     fn block(&mut self, n: NodeId, x: i32, y: i32, cw: i32, force_width: Option<i32>) -> BlockResult {
-        let s = self.style(n).unwrap();
+        if self.measuring {
+            return self.block_inner(n, x, y, cw, force_width);
+        }
+        let s = self.style_or_default(n);
+        let has_linear = s.linear.is_some();
         if let Some((tx, ty)) = s.translate {
+            let t_slot = if has_linear {
+                let slot = self.items.len();
+                self.items.push(Item::Rect { x: 0, y: 0, w: TRANSFORM_BEGIN, h: 0, color: 0, radius: 0 });
+                Some(slot)
+            } else {
+                None
+            };
             let (i0, l0, b0, a0) = (self.items.len(), self.links.len(), self.boxes.len(), self.anchors.len());
             let r = self.block_faded(n, x, y, cw, force_width);
             let own_w = r.width - s.margin[LEFT].or_zero(cw) - s.margin[RIGHT].or_zero(cw);
             let (dx, dy) = (tx.or_zero(own_w), ty.or_zero(r.height));
             self.shift(i0, l0, b0, a0, dx, dy);
-            if s.linear.is_some() { self.turn(n, i0, x, y, &r); }
+            if let Some(slot) = t_slot { self.turn(n, slot, b0, x, y, &r); }
             return r;
         }
-        if s.linear.is_some() {
-            let i0 = self.items.len();
+        if has_linear {
+            let t_slot = self.items.len();
+            let b0 = self.boxes.len();
+            self.items.push(Item::Rect { x: 0, y: 0, w: TRANSFORM_BEGIN, h: 0, color: 0, radius: 0 });
             let r = self.block_faded(n, x, y, cw, force_width);
-            self.turn(n, i0, x, y, &r);
+            self.turn(n, t_slot, b0, x, y, &r);
             return r;
         }
         self.block_faded(n, x, y, cw, force_width)
     }
 
-    /// Marks the items of box `n` (from `i0`) as rotated, scaled or skewed about its
-    /// `transform-origin`.
-    fn turn(&mut self, n: NodeId, i0: usize, x: i32, y: i32, r: &BlockResult) {
-        let s = self.style(n).unwrap();
+    /// Patches the pre-reserved `TRANSFORM_BEGIN` placeholder at `t_slot` and appends `TRANSFORM_END`
+    /// in O(1) without shifting `self.items`.
+    fn turn(&mut self, n: NodeId, t_slot: usize, b0: usize, x: i32, y: i32, r: &BlockResult) {
+        let s = self.style_or_default(n);
         let Some([a, b, c, d]) = s.linear else { return };
-        let [bx, by, bw, bh] = self.boxes.iter().rev().find(|(m, _)| *m == n).map_or([x, y + r.margin_top, r.width, r.height], |(_, b)| *b);
+        let [bx, by, bw, bh] = self.boxes[b0..].iter().rev().find(|(m, _)| *m == n)
+            .or_else(|| self.boxes[..b0].iter().rev().find(|(m, _)| *m == n))
+            .map_or([x, y + r.margin_top, r.width, r.height], |(_, b)| *b);
         let (ox, oy) = ((bx + s.origin.0.or_zero(bw)) as f32, (by + s.origin.1.or_zero(bh)) as f32);
         // About the origin: p' = o + L (p - o).
+        let idx = self.affines.len() as u32;
         self.affines.push([a, b, c, d, ox - a * ox - c * oy, oy - b * ox - d * oy]);
-        self.items.insert(i0, Item::Rect { x: (self.affines.len() - 1) as i32, y: 0, w: TRANSFORM_BEGIN, h: 0, color: 0, radius: 0 });
+        self.items[t_slot] = Item::Rect { x: 0, y: 0, w: TRANSFORM_BEGIN, h: 0, color: idx, radius: 0 };
         self.items.push(Item::Rect { x: 0, y: 0, w: TRANSFORM_END, h: 0, color: 0, radius: 0 });
     }
 
     fn block_faded(&mut self, n: NodeId, x: i32, y: i32, cw: i32, force_width: Option<i32>) -> BlockResult {
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         if s.opacity < 255 {
             // Everything the box paints fades with it (nested opacities multiply).
             let i0 = self.items.len();
@@ -705,7 +841,7 @@ impl<'a> Layout<'a> {
             let a = s.opacity as u32;
             for it in &mut self.items[i0..] {
                 match it {
-                    Item::Rect { w, color, .. } if *w > CLIP_END => *color = (*color & 0x00FF_FFFF) | (((*color >> 24) * a / 255) << 24),
+                    Item::Rect { w, color, .. } if *w > TRANSFORM_END => *color = (*color & 0x00FF_FFFF) | (((*color >> 24) * a / 255) << 24),
                     Item::Text { color, .. } | Item::Bullet { color, .. } => *color = (*color & 0x00FF_FFFF) | (((*color >> 24) * a / 255) << 24),
                     Item::Image { w, h, .. } if a < 128 => { *w = 0; *h = 0; }
                     _ => {}
@@ -717,10 +853,25 @@ impl<'a> Layout<'a> {
     }
 
     fn block_positioned(&mut self, n: NodeId, x: i32, y: i32, cw: i32, force_width: Option<i32>) -> BlockResult {
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         let positioned = s.position != style::Position::Static;
         let is_root = self.root == Some(n);
         if !positioned && !is_root { return self.block_inner(n, x, y, cw, force_width); }
+        let sticky_top = if s.position == style::Position::Sticky {
+            s.inset[TOP].resolve(self.viewport.1.max(0))
+        } else {
+            None
+        };
+        // Pre-reserve sticky marker slot before LAYER_BEGIN to avoid O(N) Vec::insert.
+        let sticky_slot = if let Some(top) = sticky_top {
+            let parent = self.dom.nodes[n].parent.unwrap_or(n) as u32;
+            let slot = self.items.len();
+            self.has_sticky = true;
+            self.items.push(Item::Rect { x: 0, y: 0, w: STICKY_BEGIN, h: top, color: parent, radius: 0 });
+            Some((slot, top, parent))
+        } else {
+            None
+        };
         let (i0, l0, b0, a0) = (self.items.len(), self.links.len(), self.boxes.len(), self.anchors.len());
         let abs_mark = self.abs.len();
         let seq = self.positioned.len() as u32;
@@ -774,17 +925,13 @@ impl<'a> Layout<'a> {
             let dy = s.inset[TOP].resolve(0).or_else(|| s.inset[BOTTOM].resolve(0).map(|v| -v)).unwrap_or(0);
             if s.position == style::Position::Relative && (dx != 0 || dy != 0) { self.shift(i0, l0, b0, a0, dx, dy); }
         }
-        // Sticky to the top: marks its items, which paint moves with the scroll.
-        if s.position == style::Position::Sticky {
-            if let Some(top) = s.inset[TOP].resolve(self.viewport.1.max(0)) {
-                let parent = self.dom.nodes[n].parent.unwrap_or(n) as u32;
-                let found_box = self.boxes[b0..].iter().rev().find(|(b, _)| *b == n)
-                    .or_else(|| self.boxes[..b0].iter().rev().find(|(b, _)| *b == n));
-                let (by, bh) = found_box.map_or((y + r.margin_top, r.height), |(_, b)| (b[1], b[3]));
-                self.has_sticky = true;
-                self.items.insert(i0, Item::Rect { x: 0, y: by, w: STICKY_BEGIN, h: top, color: parent, radius: bh });
-                self.items.push(Item::Rect { x: 0, y: 0, w: STICKY_END, h: 0, color: 0, radius: 0 });
-            }
+        // Sticky to the top: patches the pre-reserved marker in O(1).
+        if let Some((slot, top, parent)) = sticky_slot {
+            let found_box = self.boxes[b0..].iter().rev().find(|(b, _)| *b == n)
+                .or_else(|| self.boxes[..b0].iter().rev().find(|(b, _)| *b == n));
+            let (by, bh) = found_box.map_or((y + r.margin_top, r.height), |(_, b)| (b[1], b[3]));
+            self.items[slot] = Item::Rect { x: 0, y: by, w: STICKY_BEGIN, h: top, color: parent, radius: bh };
+            self.items.push(Item::Rect { x: 0, y: 0, w: STICKY_END, h: 0, color: 0, radius: 0 });
         }
         if positioned { self.items.push(Item::Rect { x: 0, y: 0, w: LAYER_END, h: 0, color: seq, radius: 0 }); }
         r
@@ -792,7 +939,7 @@ impl<'a> Layout<'a> {
 
     /// Moves everything laid out since the given list lengths.
     fn shift(&mut self, i0: usize, l0: usize, b0: usize, a0: usize, dx: i32, dy: i32) {
-        for it in &mut self.items[i0..] { it.offset(dx, dy); }
+        offset_items(&mut self.items[i0..], &mut self.affines, dx, dy);
         for l in &mut self.links[l0..] { l.x += dx; l.y += dy; }
         for (_, b) in &mut self.boxes[b0..] { b[0] += dx; b[1] += dy; }
         for (_, y) in &mut self.anchors[a0..] { *y += dy; }
@@ -800,10 +947,15 @@ impl<'a> Layout<'a> {
 
     /// The free span [left, right) of the line from `x` to `x + w` between `y` and `y + h`,
     /// beside this formatting context's floats.
+    #[inline]
     fn band(&self, x: i32, w: i32, y: i32, h: i32) -> (i32, i32) {
+        if self.floats.len() == self.float_base || y >= self.float_max_bottom {
+            return (x, x + w);
+        }
         let (mut l, mut r) = (x, x + w);
+        let y_end = y.saturating_add(h.max(1));
         for f in &self.floats[self.float_base..] {
-            if f.y >= y + h.max(1) || f.y + f.h <= y { continue; }
+            if f.y >= y_end || f.y + f.h <= y { continue; }
             if f.left { l = l.max(f.x + f.w); } else { r = r.min(f.x); }
         }
         (l, r)
@@ -812,7 +964,7 @@ impl<'a> Layout<'a> {
     /// Lays a float out and puts it against the left or right side as high as it fits,
     /// at `y` or below.
     fn place_float(&mut self, n: NodeId, cx: i32, cw: i32, y: i32) {
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         let left = s.float == style::Float::Left;
         let (i0, l0, b0, a0) = (self.items.len(), self.links.len(), self.boxes.len(), self.anchors.len());
         let r = self.block(n, 0, 0, cw, None);
@@ -831,14 +983,17 @@ impl<'a> Layout<'a> {
         }
         let (l, rr) = self.band(cx, cw, fy, fh);
         let fx = if left { l } else { rr - fw };
-        self.shift(i0, l0, b0, a0, fx, fy + r.margin_top);
+        if !self.measuring {
+            self.shift(i0, l0, b0, a0, fx, fy + r.margin_top);
+        }
+        self.float_max_bottom = self.float_max_bottom.max(fy.saturating_add(fh));
         self.floats.push(FloatBox { left, x: fx, y: fy, w: fw, h: fh });
     }
 
     /// Places an absolutely positioned box in containing block `cb` (x, y, w, h) by its
     /// offsets, or at its static position (`sx`, `sy`) along an axis that has none.
     fn place_abs(&mut self, n: NodeId, sx: i32, sy: i32, cb: [i32; 4]) {
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         let [cx, cy, cw, ch] = cb;
         let (ml, mr) = (s.margin[LEFT].or_zero(cw), s.margin[RIGHT].or_zero(cw));
         let (mt, mb) = (s.margin[TOP].or_zero(cw), s.margin[BOTTOM].or_zero(cw));
@@ -863,33 +1018,43 @@ impl<'a> Layout<'a> {
 
     fn block_inner(&mut self, n: NodeId, x: i32, y: i32, cw: i32, force_width: Option<i32>) -> BlockResult {
         let forced_height = self.force_height.take();
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         // A new block formatting context keeps its floats to itself and grows to hold them.
         let bfc = self.root == Some(n) || force_width.is_some() || s.float != style::Float::None || s.overflow_clip
             || matches!(s.position, style::Position::Absolute | style::Position::Fixed)
             || matches!(s.display, Display::InlineBlock | Display::Flex | Display::Grid | Display::Table | Display::TableCell);
         let saved_base = self.float_base;
-        if bfc { self.float_base = self.floats.len(); }
+        let saved_max_bottom = self.float_max_bottom;
+        if bfc {
+            self.float_base = self.floats.len();
+            self.float_max_bottom = i32::MIN;
+        }
         let r = self.block_box(n, x, y, cw, force_width, forced_height, bfc);
-        if bfc { self.floats.truncate(self.float_base); self.float_base = saved_base; }
+        if bfc {
+            self.floats.truncate(self.float_base);
+            self.float_base = saved_base;
+            self.float_max_bottom = saved_max_bottom;
+        }
         r
     }
 
     fn block_box(&mut self, n: NodeId, x: i32, y: i32, cw: i32, force_width: Option<i32>, forced_height: Option<i32>, bfc: bool) -> BlockResult {
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         if let Some(tag) = self.dom.tag(n).filter(|t| REPLACED.contains(t)) {
             // Pictures and controls keep their own size in block flow too.
             let mt = s.margin[TOP].or_zero(cw);
             let mb = s.margin[BOTTOM].or_zero(cw);
-            let pushed = self.push_link(n);
+            let pushed = !self.measuring && self.push_link(n);
             let piece = self.atomic(n, s, tag, cw);
             if pushed { self.link_stack.pop(); }
             if let Some(Piece::Atomic { mut items, links, boxes, width, height, link }) = piece {
-                for it in &mut items { it.offset(x, y - mt); }
-                self.items.extend(items);
-                for (b, r) in boxes { self.boxes.push((b, [r[0] + x, r[1] + y - mt, r[2], r[3]])); }
-                for mut l in links { l.x += x; l.y += y - mt; self.links.push(l); }
-                if let Some(a) = link.or_else(|| self.link_stack.last().copied()) { self.add_link(a, x, y, width, height - mt - mb); }
+                if !self.measuring {
+                    offset_items(&mut items, &mut self.affines, x, y - mt);
+                    self.items.extend(items);
+                    for (b, r) in boxes { self.boxes.push((b, [r[0] + x, r[1] + y - mt, r[2], r[3]])); }
+                    for mut l in links { l.x += x; l.y += y - mt; self.links.push(l); }
+                    if let Some(a) = link.or_else(|| self.link_stack.last().copied()) { self.add_link(a, x, y, width, height - mt - mb); }
+                }
                 return BlockResult { height: (height - mt - mb).max(0), margin_top: mt, margin_bottom: mb, first_baseline: None, width };
             }
         }
@@ -899,56 +1064,65 @@ impl<'a> Layout<'a> {
         let mt = s.margin[TOP].or_zero(cw);
         let mb = s.margin[BOTTOM].or_zero(cw);
         let mut content_w = match (force_width, s.width.resolve(cw)) {
-            (Some(f), _) => f - bp,
-            (None, Some(w)) => if s.box_sizing_border { w - bp } else { w },
+            (Some(f), _) => f.saturating_sub(bp),
+            (None, Some(w)) => if s.box_sizing_border { w.saturating_sub(bp) } else { w },
             (None, None) => {
                 if matches!(s.display, Display::Table) || s.float != style::Float::None || matches!(s.position, style::Position::Absolute | style::Position::Fixed) {
                     let (_, max) = self.intrinsic(n);
-                    max.min(cw - ml - mr) - bp
+                    max.min(cw.saturating_sub(ml).saturating_sub(mr)).saturating_sub(bp)
                 } else {
-                    cw - ml - mr - bp
+                    cw.saturating_sub(ml).saturating_sub(mr).saturating_sub(bp)
                 }
             }
         };
-        if let Some(max) = s.max_width.resolve(cw) { content_w = content_w.min(if s.box_sizing_border { max - bp } else { max }); }
-        if let Some(min) = s.min_width.resolve(cw) { content_w = content_w.max(if s.box_sizing_border { min - bp } else { min }); }
+        if let Some(max) = s.max_width.resolve(cw) { content_w = content_w.min(if s.box_sizing_border { max.saturating_sub(bp) } else { max }); }
+        if let Some(min) = s.min_width.resolve(cw) { content_w = content_w.max(if s.box_sizing_border { min.saturating_sub(bp) } else { min }); }
         content_w = content_w.max(0);
-        let used = content_w + bp;
+        let used = content_w.saturating_add(bp);
         if force_width.is_none() {
-            let free = cw - used - (if s.margin[LEFT] == Len::Auto { 0 } else { ml }) - (if s.margin[RIGHT] == Len::Auto { 0 } else { mr });
+            let free = cw
+                .saturating_sub(used)
+                .saturating_sub(if s.margin[LEFT] == Len::Auto { 0 } else { ml })
+                .saturating_sub(if s.margin[RIGHT] == Len::Auto { 0 } else { mr });
             match (s.margin[LEFT] == Len::Auto, s.margin[RIGHT] == Len::Auto) {
-                (true, true) => { ml = (free / 2).max(0); mr = free - ml; }
+                (true, true) => { ml = (free / 2).max(0); mr = free.saturating_sub(ml); }
                 (true, false) => ml = free.max(0),
                 _ => {}
             }
         }
         let _ = mr;
-        let bx = x + ml;
+        let bx = x.saturating_add(ml);
         let by = y;
-        if let Some(id) = self.dom.attr(n, "id") { self.anchors.push((String::from(id), by)); }
-        if let Some(name) = self.dom.attr(n, "name").filter(|_| self.dom.tag(n) == Some("a")) { self.anchors.push((String::from(name), by)); }
+        let measuring = self.measuring;
         let bg_index = self.items.len();
-        let paints = s.background >> 24 != 0 || s.border.iter().any(|b| *b > 0) || s.shadow.is_some();
-        if paints {
-            let slots = paint_slot_count(s);
-            for _ in 0..slots {
-                self.items.push(Item::Rect { x: 0, y: 0, w: 0, h: 0, color: 0, radius: 0 });
+        let paints = !measuring && (s.background >> 24 != 0 || s.border.iter().any(|b| *b > 0) || s.shadow.is_some());
+        if !measuring {
+            if let Some(id) = self.dom.attr(n, "id") { self.anchors.push((String::from(id), by)); }
+            if let Some(name) = self.dom.attr(n, "name").filter(|_| self.dom.tag(n) == Some("a")) { self.anchors.push((String::from(name), by)); }
+            if paints {
+                let slots = paint_slot_count(s);
+                for _ in 0..slots {
+                    self.items.push(Item::Rect { x: 0, y: 0, w: 0, h: 0, color: 0, radius: 0 });
+                }
             }
         }
-        let clip_at = (s.overflow_clip && self.root != Some(n)).then(|| {
+        let clip_at = (!measuring && s.overflow_clip && self.root != Some(n)).then(|| {
             self.has_clip = true;
             self.items.push(Item::Rect { x: 0, y: 0, w: CLIP_BEGIN, h: 0, color: 0, radius: 0 });
             self.items.len() - 1
         });
-        let cx = bx + s.border[LEFT] + s.padding[LEFT].or_zero(cw);
-        let cy = by + s.border[TOP] + s.padding[TOP].or_zero(cw);
+        let cx = bx.saturating_add(s.border[LEFT]).saturating_add(s.padding[LEFT].or_zero(cw));
+        let cy = by.saturating_add(s.border[TOP]).saturating_add(s.padding[TOP].or_zero(cw));
         // This box's own height when it is known before its content: forced, fixed, or a
         // percentage of a definite containing block. Its children's percentages use it.
-        let vbp = s.border[TOP] + s.border[BOTTOM] + s.padding[TOP].or_zero(cw) + s.padding[BOTTOM].or_zero(cw);
+        let vbp = s.border[TOP]
+            .saturating_add(s.border[BOTTOM])
+            .saturating_add(s.padding[TOP].or_zero(cw))
+            .saturating_add(s.padding[BOTTOM].or_zero(cw));
         let own_h = match (forced_height, s.height, self.def_h) {
-            (Some(h), _, _) => Some(h - vbp),
-            (None, Len::Px(h), _) => Some(if s.box_sizing_border { h - vbp } else { h }),
-            (None, Len::Pct(_) | Len::Mix(..), Some(ph)) => s.height.resolve(ph).map(|h| if s.box_sizing_border { h - vbp } else { h }),
+            (Some(h), _, _) => Some(h.saturating_sub(vbp)),
+            (None, Len::Px(h), _) => Some(if s.box_sizing_border { h.saturating_sub(vbp) } else { h }),
+            (None, Len::Pct(_) | Len::Mix(..), Some(ph)) => s.height.resolve(ph).map(|h| if s.box_sizing_border { h.saturating_sub(vbp) } else { h }),
             _ => None,
         }.map(|h| {
             let h = match s.min_height.resolve(0) { Some(min) => h.max(min), None => h };
@@ -958,7 +1132,7 @@ impl<'a> Layout<'a> {
         // rows, so a percentage height there stays auto rather than take the container's.
         let for_children = if matches!(s.display, Display::Flex | Display::Grid | Display::Table | Display::TableRow) { None } else { own_h };
         let saved_def_h = core::mem::replace(&mut self.def_h, for_children);
-        let pushed_link = self.push_link(n);
+        let pushed_link = !measuring && self.push_link(n);
         let (content_h, first_baseline) = match s.display {
             Display::Table => self.table(n, cx, cy, content_w),
             Display::TableRow => self.row(n, cx, cy, content_w),
@@ -966,33 +1140,35 @@ impl<'a> Layout<'a> {
             Display::Grid => self.grid(n, cx, cy, content_w, own_h),
             _ => self.flow(n, cx, cy, content_w),
         };
-        let content_h = if bfc { self.floats[self.float_base..].iter().map(|f| f.y + f.h - cy).fold(content_h, i32::max) } else { content_h };
+        let content_h = if bfc { self.floats[self.float_base..].iter().map(|f| f.y.saturating_add(f.h).saturating_sub(cy)).fold(content_h, i32::max) } else { content_h };
         if pushed_link { self.link_stack.pop(); }
-        let vertical_bp = s.border[TOP] + s.border[BOTTOM] + s.padding[TOP].or_zero(cw) + s.padding[BOTTOM].or_zero(cw);
+        let vertical_bp = vbp;
         self.def_h = saved_def_h;
         let mut inner_h = own_h.unwrap_or(content_h);
         if let Some(min) = s.min_height.resolve(0) { inner_h = inner_h.max(min); }
         inner_h = inner_h.max(0);
-        let height = inner_h + vertical_bp;
-        let before = self.items.len();
-        if paints {
-            self.box_paint(bg_index, s, bx, by, used, height);
+        let height = inner_h.saturating_add(vertical_bp);
+        if !measuring {
+            let before = self.items.len();
+            if paints {
+                self.box_paint(bg_index, s, bx, by, used, height);
+            }
+            if let Some(at) = clip_at {
+                // The background and borders went in before the marker.
+                let at = at + (self.items.len() - before);
+                let (bl, bt) = (s.border[LEFT], s.border[TOP]);
+                self.items[at] = Item::Rect { x: bx.saturating_add(bl), y: by.saturating_add(bt), w: CLIP_BEGIN, h: height.saturating_sub(bt).saturating_sub(s.border[BOTTOM]), color: 0, radius: used.saturating_sub(bl).saturating_sub(s.border[RIGHT]) };
+                self.items.push(Item::Rect { x: 0, y: 0, w: CLIP_END, h: 0, color: 0, radius: 0 });
+            }
+            if s.display == Display::ListItem {
+                if let Some(base) = first_baseline { self.marker(n, s, cx, base); }
+            }
+            if s.hidden { self.items.truncate(bg_index); }
+            // visibility:hidden still takes room and has a box (pages measure it: YouTube's
+            // thumbnails stay hidden until they load, and load only once they have a size).
+            self.boxes.push((n, [bx, by, used, height]));
         }
-        if let Some(at) = clip_at {
-            // The background and borders went in before the marker.
-            let at = at + (self.items.len() - before);
-            let (bl, bt) = (s.border[LEFT], s.border[TOP]);
-            self.items[at] = Item::Rect { x: bx + bl, y: by + bt, w: CLIP_BEGIN, h: height - bt - s.border[BOTTOM], color: 0, radius: used - bl - s.border[RIGHT] };
-            self.items.push(Item::Rect { x: 0, y: 0, w: CLIP_END, h: 0, color: 0, radius: 0 });
-        }
-        if s.display == Display::ListItem {
-            if let Some(base) = first_baseline { self.marker(n, s, cx, base); }
-        }
-        if s.hidden { self.items.truncate(bg_index); }
-        // visibility:hidden still takes room and has a box (pages measure it: YouTube's
-        // thumbnails stay hidden until they load, and load only once they have a size).
-        self.boxes.push((n, [bx, by, used, height]));
-        BlockResult { height, margin_top: mt, margin_bottom: mb, first_baseline, width: used + ml + mr }
+        BlockResult { height, margin_top: mt, margin_bottom: mb, first_baseline, width: used.saturating_add(ml).saturating_add(mr) }
     }
 
     /// Fills the pre-reserved placeholders starting at `index` in-place (zero shifts).
@@ -1020,9 +1196,9 @@ impl<'a> Layout<'a> {
         self.items[index] = Item::Rect { x, y, w, h, color: s.background, radius: s.radius };
         let mut at = index + 1;
         if b[TOP] > 0 { self.items[at] = Item::Rect { x, y, w, h: b[TOP], color: c[TOP], radius: 0 }; at += 1; }
-        if b[BOTTOM] > 0 { self.items[at] = Item::Rect { x, y: y + h - b[BOTTOM], w, h: b[BOTTOM], color: c[BOTTOM], radius: 0 }; at += 1; }
+        if b[BOTTOM] > 0 { self.items[at] = Item::Rect { x, y: y.saturating_add(h).saturating_sub(b[BOTTOM]), w, h: b[BOTTOM], color: c[BOTTOM], radius: 0 }; at += 1; }
         if b[LEFT] > 0 { self.items[at] = Item::Rect { x, y, w: b[LEFT], h, color: c[LEFT], radius: 0 }; at += 1; }
-        if b[RIGHT] > 0 { self.items[at] = Item::Rect { x: x + w - b[RIGHT], y, w: b[RIGHT], h, color: c[RIGHT], radius: 0 }; }
+        if b[RIGHT] > 0 { self.items[at] = Item::Rect { x: x.saturating_add(w).saturating_sub(b[RIGHT]), y, w: b[RIGHT], h, color: c[RIGHT], radius: 0 }; }
     }
 
     fn marker(&mut self, n: NodeId, s: &Style, cx: i32, baseline: i32) {
@@ -1053,17 +1229,42 @@ impl<'a> Layout<'a> {
         self.items.push(Item::Text { x: cx - gap - w, baseline, font, color: s.color, text, underline: false, strike: false });
     }
 
-    fn list_index(&self, n: NodeId) -> i32 {
+    fn list_index(&mut self, n: NodeId) -> i32 {
         let parent = self.dom.nodes[n].parent.unwrap_or(0);
-        let mut ordinal = self.dom.attr(parent, "start").and_then(html_integer).unwrap_or(1);
-        for child in self.dom.element_children(parent) {
+        let kids = &self.dom.nodes[parent].children;
+        // Amortized O(1) scan when list items are visited sequentially in document order.
+        let (start_idx, mut ordinal) = match self.list_cursor {
+            Some((p, idx, ord)) if p == parent && idx <= kids.len() => (idx, ord),
+            _ => (0, self.dom.attr(parent, "start").and_then(html_integer).unwrap_or(1)),
+        };
+        for (offset, &child) in kids[start_idx..].iter().enumerate() {
+            if !matches!(self.dom.nodes[child].kind, Kind::Element { .. }) { continue; }
             if self.display(child) != Display::ListItem { continue; }
             if self.dom.tag(child) == Some("li") {
                 if let Some(value) = self.dom.attr(child, "value").and_then(html_integer) {
                     ordinal = value;
                 }
             }
-            if child == n { break; }
+            if child == n {
+                self.list_cursor = Some((parent, start_idx + offset + 1, ordinal.saturating_add(1)));
+                return ordinal;
+            }
+            ordinal = ordinal.saturating_add(1);
+        }
+        // Fallback: non-monotonic visit, rescan from child 0.
+        let mut ordinal = self.dom.attr(parent, "start").and_then(html_integer).unwrap_or(1);
+        for (idx, &child) in kids.iter().enumerate() {
+            if !matches!(self.dom.nodes[child].kind, Kind::Element { .. }) { continue; }
+            if self.display(child) != Display::ListItem { continue; }
+            if self.dom.tag(child) == Some("li") {
+                if let Some(value) = self.dom.attr(child, "value").and_then(html_integer) {
+                    ordinal = value;
+                }
+            }
+            if child == n {
+                self.list_cursor = Some((parent, idx + 1, ordinal.saturating_add(1)));
+                return ordinal;
+            }
             ordinal = ordinal.saturating_add(1);
         }
         ordinal
@@ -1072,8 +1273,16 @@ impl<'a> Layout<'a> {
     /// An inline `<svg>`'s own size: its viewBox (its width and height attributes are
     /// presentational hints already).
     fn svg_size(&self, n: NodeId) -> Option<(i32, i32)> {
-        let v: Vec<f32> = self.dom.attr(n, "viewbox")?.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect();
-        (v.len() == 4 && v[2] > 0.0 && v[3] > 0.0).then(|| (v[2] as i32, v[3] as i32))
+        let mut v = [0.0f32; 4];
+        let mut count = 0usize;
+        for t in self.dom.attr(n, "viewbox")?.split(|c: char| c == ',' || c.is_ascii_whitespace()).filter(|t| !t.is_empty()) {
+            let Ok(num) = t.parse::<f32>() else { return None };
+            if !num.is_finite() { return None; }
+            if count < 4 { v[count] = num; }
+            count += 1;
+        }
+        (count == 4 && v[2] > 0.0 && v[3] > 0.0)
+            .then(|| (v[2].min(1_000_000.0) as i32, v[3].min(1_000_000.0) as i32))
     }
 
     /// A canvas's size from its `width` and `height` attributes (300 by 150 by default).
@@ -1088,13 +1297,13 @@ impl<'a> Layout<'a> {
 
     /// Normal flow of a block container's children. Returns content height and first baseline.
     fn flow(&mut self, n: NodeId, cx: i32, cy: i32, cw: i32) -> (i32, Option<i32>) {
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         let gap = if s.display == Display::Flex { s.gap } else { 0 };
         // Empty generated blocks can reserve room with percentage padding.
         let [before, after] = s.generated.map(|block| block.map_or(0, |block| {
             block.padding.into_iter().map(|length| length.or_zero(cw).max(0)).sum()
         }));
-        let mut y = cy + before;
+        let mut y = cy.saturating_add(before);
         let mut pending_margin = 0;
         let mut first_baseline = None;
         let children = self.flat_children(n);
@@ -1108,11 +1317,11 @@ impl<'a> Layout<'a> {
                     if !(skip_leading_ws && matches!(&self.dom.nodes[c].kind, Kind::Text(t) if t.bytes().all(is_space))) {
                         if let Some((h, base)) = self.inline_context(n, &[c], cx, y, cw) {
                             first_baseline = base;
-                            y += h;
+                            y = y.saturating_add(h);
                         }
                     }
                 }
-                return (y - cy + after, first_baseline);
+                return (y.saturating_sub(cy).saturating_add(after), first_baseline);
             }
         }
         let mut inline_run: Vec<NodeId> = Vec::new();
@@ -1120,7 +1329,9 @@ impl<'a> Layout<'a> {
         for c in children.iter().copied().chain(core::iter::once(usize::MAX)) {
             if c != usize::MAX && self.out_of_flow(c) {
                 // Placed by its containing block; without offsets it sits where it would have.
-                self.abs.push((c, cx, y + pending_margin.max(0)));
+                if !self.measuring {
+                    self.abs.push((c, cx, y + pending_margin.max(0)));
+                }
                 continue;
             }
             let block = c != usize::MAX && self.is_block(c);
@@ -1134,36 +1345,36 @@ impl<'a> Layout<'a> {
                 continue;
             }
             if !inline_run.is_empty() {
-                let run = core::mem::take(&mut inline_run);
-                if let Some((h, base)) = self.inline_context(n, &run, cx, y + pending_margin, cw) {
-                    y += pending_margin;
+                if let Some((h, base)) = self.inline_context(n, &inline_run, cx, y.saturating_add(pending_margin), cw) {
+                    y = y.saturating_add(pending_margin);
                     pending_margin = 0;
                     if first_baseline.is_none() { first_baseline = base; }
-                    y += h;
+                    y = y.saturating_add(h);
                     first_block = false;
                 }
+                inline_run.clear();
             }
             if c == usize::MAX { break; }
-            let cs = self.style(c).unwrap();
+            let cs = self.style_or_default(c);
             if cs.float != style::Float::None {
-                self.place_float(c, cx, cw, y + pending_margin.max(0));
+                self.place_float(c, cx, cw, y.saturating_add(pending_margin.max(0)));
                 continue;
             }
             let mt = cs.margin[TOP].or_zero(cw);
-            let collapsed = if first_block && pending_margin == 0 { mt } else if mt >= 0 && pending_margin >= 0 { mt.max(pending_margin) } else { mt + pending_margin };
-            let mut top = y + collapsed + if first_block { 0 } else { gap };
+            let collapsed = if first_block && pending_margin == 0 { mt } else if mt >= 0 && pending_margin >= 0 { mt.max(pending_margin) } else { mt.saturating_add(pending_margin) };
+            let mut top = y.saturating_add(collapsed).saturating_add(if first_block { 0 } else { gap });
             if cs.clear != 0 {
-                let below = self.floats[self.float_base..].iter().filter(|f| cs.clear & if f.left { 1 } else { 2 } != 0).map(|f| f.y + f.h).max();
+                let below = self.floats[self.float_base..].iter().filter(|f| cs.clear & if f.left { 1 } else { 2 } != 0).map(|f| f.y.saturating_add(f.h)).max();
                 if let Some(b) = below { if b > top { top = b; } }
             }
             let r = self.block(c, cx, top, cw, None);
             if first_baseline.is_none() { first_baseline = r.first_baseline; }
-            y = top + r.height;
+            y = top.saturating_add(r.height);
             pending_margin = r.margin_bottom;
             first_block = false;
         }
-        y += pending_margin.max(0);
-        (y - cy + after, first_baseline)
+        y = y.saturating_add(pending_margin.max(0));
+        (y.saturating_sub(cy).saturating_add(after), first_baseline)
     }
 
     /// Children with Shadow DOM (`<sx-shadow>` / `<slot>`) and `display: contents` resolved.
@@ -1219,7 +1430,7 @@ impl<'a> Layout<'a> {
 
     /// Lays out a run of inline-level nodes as line boxes. `None` when it holds only collapsible space.
     fn inline_context(&mut self, container: NodeId, run: &[NodeId], x: i32, y: i32, w: i32) -> Option<(i32, Option<i32>)> {
-        let cs = self.style(container).unwrap();
+        let cs = self.style_or_default(container);
         let mut pieces = Vec::with_capacity(8);
         let mut space_before = true;
         // A block's own ::before and ::after text opens its first line and closes its last.
@@ -1229,7 +1440,9 @@ impl<'a> Layout<'a> {
         if run.last().copied() == last { if let Some(text) = &cs.generated_text[1] { self.text_pieces(text, cs, &mut pieces, &mut space_before); } }
         while matches!(pieces.last(), Some(Piece::Space { breakable: true, .. })) { pieces.pop(); }
         if pieces.iter().all(|p| matches!(p, Piece::Space { .. } | Piece::Anchor(_) | Piece::Open(_) | Piece::Close(_) | Piece::Abs(_))) {
-            for p in pieces { match p { Piece::Anchor(id) => self.anchors.push((id, y)), Piece::Abs(n) => self.abs.push((n, x, y)), _ => {} } }
+            if !self.measuring {
+                for p in pieces { match p { Piece::Anchor(id) => self.anchors.push((id, y)), Piece::Abs(n) => self.abs.push((n, x, y)), _ => {} } }
+            }
             return None;
         }
         Some(self.lines(cs, pieces, x, y, w))
@@ -1394,12 +1607,19 @@ impl<'a> Layout<'a> {
 
     /// An atomic inline box (image, control, inline-block), laid out at the origin.
     fn atomic(&mut self, n: NodeId, s: &Style, tag: &str, cw: i32) -> Option<Piece<'a>> {
-        let link = self.link_stack.last().copied();
+        let measuring = self.measuring;
+        let link = if measuring { None } else { self.link_stack.last().copied() };
         let (m_l, m_r) = (s.margin[LEFT].or_zero(0), s.margin[RIGHT].or_zero(0));
         let (m_t, m_b) = (s.margin[TOP].or_zero(0), s.margin[BOTTOM].or_zero(0));
-        let saved_items = core::mem::take(&mut self.items);
-        let saved_links = core::mem::take(&mut self.links);
-        let saved_boxes = core::mem::take(&mut self.boxes);
+        let (saved_items, saved_links, saved_boxes) = if measuring {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (
+                core::mem::take(&mut self.items),
+                core::mem::take(&mut self.links),
+                core::mem::take(&mut self.boxes),
+            )
+        };
         let (w, h) = match tag {
             "img" | "svg" | "canvas" | "video" | "audio" | "iframe" | "object" | "embed" => {
                 let inline_svg = tag == "svg" && self.dom.attr(n, "src").is_none();
@@ -1414,8 +1634,8 @@ impl<'a> Layout<'a> {
                 };
                 let (w, h) = match (s.width.resolve(cw), height, natural) {
                     (Some(w), Some(h), _) => (w, h),
-                    (Some(w), None, Some((nw, nh))) if nw > 0 => (w, w * nh / nw),
-                    (None, Some(h), Some((nw, nh))) if nh > 0 => (h * nw / nh, h),
+                    (Some(w), None, Some((nw, nh))) if nw > 0 => (w, (w as i64 * nh as i64 / nw as i64).clamp(0, i32::MAX as i64) as i32),
+                    (None, Some(h), Some((nw, nh))) if nh > 0 => ((h as i64 * nw as i64 / nh as i64).clamp(0, i32::MAX as i64) as i32, h),
                     (None, None, Some(size)) => size,
                     (Some(w), None, _) => (w, if tag == "img" { w } else { 150 }),
                     (None, Some(h), _) => (if tag == "img" { h } else { 300 }, h),
@@ -1425,8 +1645,10 @@ impl<'a> Layout<'a> {
                 // thumbnails: min-height:1px, so they count as in view and load).
                 let w = w.max(s.min_width.resolve(cw).unwrap_or(0));
                 let h = h.max(match s.min_height { Len::Pct(_) | Len::Mix(..) => self.def_h.and_then(|d| s.min_height.resolve(d)).unwrap_or(0), m => m.resolve(0).unwrap_or(0) });
-                let alt = String::from(self.dom.attr(n, "alt").unwrap_or(""));
-                if w > 0 && h > 0 { self.items.push(Item::Image { x: s.border[LEFT], y: s.border[TOP], w, h, src, alt, pixelated: s.pixelated_images }); }
+                if !measuring && w > 0 && h > 0 {
+                    let alt = String::from(self.dom.attr(n, "alt").unwrap_or(""));
+                    self.items.push(Item::Image { x: s.border[LEFT], y: s.border[TOP], w, h, src, alt, pixelated: s.pixelated_images });
+                }
                 (w + s.border[LEFT] + s.border[RIGHT], h + s.border[TOP] + s.border[BOTTOM])
             }
             "input" | "select" | "textarea" if s.display != Display::None => self.control(n, s, tag, Some(cw)),
@@ -1442,12 +1664,22 @@ impl<'a> Layout<'a> {
                 (r.width - m_l - m_r, r.height)
             }
         };
+        if measuring {
+            return Some(Piece::Atomic {
+                items: Vec::new(),
+                links: Vec::new(),
+                boxes: Vec::new(),
+                width: w + m_l + m_r,
+                height: h + m_t + m_b,
+                link: None,
+            });
+        }
         let mut items = core::mem::replace(&mut self.items, saved_items);
         let links = core::mem::replace(&mut self.links, saved_links);
         let mut boxes = core::mem::replace(&mut self.boxes, saved_boxes);
         if !boxes.iter().any(|(b, _)| *b == n) { boxes.push((n, [0, 0, w, h])); }
         for (_, r) in &mut boxes { r[0] += m_l; r[1] += m_t; }
-        for i in &mut items { i.offset(m_l, m_t); }
+        offset_items(&mut items, &mut self.affines, m_l, m_t);
         let mut links = links;
         for l in &mut links { l.x += m_l; l.y += m_t; }
         if s.hidden { items.clear(); }
@@ -1470,10 +1702,12 @@ impl<'a> Layout<'a> {
         let kind = self.dom.attr(n, "type").unwrap_or("text").to_ascii_lowercase();
         if matches!(kind.as_str(), "checkbox" | "radio") {
             let size = 13;
-            self.items.push(Item::Rect { x: 0, y: 0, w: size, h: size, color: 0xFF8E_918F, radius: if kind == "radio" { 7 } else { 2 } });
-            self.items.push(Item::Rect { x: 1, y: 1, w: size - 2, h: size - 2, color: 0xFFFF_FFFF, radius: if kind == "radio" { 6 } else { 1 } });
-            if self.dom.attr(n, "checked").is_some() {
-                self.items.push(Item::Rect { x: 3, y: 3, w: size - 6, h: size - 6, color: 0xFF0B_57D0, radius: if kind == "radio" { 4 } else { 1 } });
+            if !self.measuring && cw.is_some() {
+                self.items.push(Item::Rect { x: 0, y: 0, w: size, h: size, color: 0xFF8E_918F, radius: if kind == "radio" { 7 } else { 2 } });
+                self.items.push(Item::Rect { x: 1, y: 1, w: size - 2, h: size - 2, color: 0xFFFF_FFFF, radius: if kind == "radio" { 6 } else { 1 } });
+                if self.dom.attr(n, "checked").is_some() {
+                    self.items.push(Item::Rect { x: 3, y: 3, w: size - 6, h: size - 6, color: 0xFF0B_57D0, radius: if kind == "radio" { 4 } else { 1 } });
+                }
             }
             return (size, size);
         }
@@ -1495,7 +1729,7 @@ impl<'a> Layout<'a> {
         let (asc, desc) = self.host.metrics(font);
         let pad = s.padding[LEFT].or_zero(0).max(2);
         let button = matches!(kind.as_str(), "submit" | "button" | "reset") || tag == "select";
-        let chars: i32 = self.dom.attr(n, "size").and_then(|v| v.trim().parse().ok()).unwrap_or(20);
+        let chars: i32 = self.dom.attr(n, "size").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(20).clamp(1, 4096);
         let text_w = self.host.text_width(&label, font);
         // A percentage is of the containing block and sizes the whole box (YouTube's search
         // field is width:100%; resolved against 0 it had no room and showed nothing).
@@ -1505,9 +1739,12 @@ impl<'a> Layout<'a> {
             (w, _) => w.resolve(0),
         };
         let inner_w = match width { Some(w) => w, None => if button { text_w } else { (chars * s.font_size / 2).max(text_w.min(400)) } };
-        let rows = if tag == "textarea" { self.dom.attr(n, "rows").and_then(|v| v.trim().parse().ok()).unwrap_or(2) } else { 1 };
-        let inner_h = match s.height.resolve(0) { Some(h) => h, None => (asc + desc + 2) * rows };
-        let (w, h) = (inner_w + 2 * pad + 2, inner_h + 6);
+        let rows = if tag == "textarea" { self.dom.attr(n, "rows").and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(2).clamp(1, 1024) } else { 1 };
+        let inner_h = match s.height.resolve(0) { Some(h) => h, None => (asc + desc + 2).saturating_mul(rows) };
+        let (w, h) = (inner_w.saturating_add(2 * pad + 2), inner_h.saturating_add(6));
+        if self.measuring || cw.is_none() {
+            return (w, h);
+        }
         // A focused text control shows a blue ring.
         let border = if caret.is_some() { 0xFF0B_57D0 } else { s.border_color[TOP] | 0xFF00_0000 };
         self.items.push(Item::Rect { x: 0, y: 0, w, h, color: border, radius: s.radius });
@@ -1588,31 +1825,46 @@ impl<'a> Layout<'a> {
             // Trailing spaces do not count.
             let mut trim = end;
             while trim > start && matches!(pieces[trim - 1], Piece::Space { .. }) { trim -= 1; }
-            let line_w: i32 = pieces[start..trim].iter().map(Piece::width).sum();
             // Vertical metrics: half-leading around each piece.
-            let mut above = (strut_lh - (sa + sd)) / 2 + sa;
-            let mut below = strut_lh - above;
+            let mut above = (strut_lh.saturating_sub(sa.saturating_add(sd)) / 2).saturating_add(sa);
+            let mut below = strut_lh.saturating_sub(above);
             let markers_only = pieces[start..trim].iter().all(|p| matches!(p, Piece::Open(_) | Piece::Close(_) | Piece::Abs(_)));
-            if start == trim || (markers_only && !forced) { above = 0; below = 0; if forced { above = (strut_lh - (sa + sd)) / 2 + sa; below = strut_lh - above; } }
+            if start == trim || (markers_only && !forced) { above = 0; below = 0; if forced { above = (strut_lh.saturating_sub(sa.saturating_add(sd)) / 2).saturating_add(sa); below = strut_lh.saturating_sub(above); } }
             for p in &pieces[start..trim] {
                 match p {
                     Piece::Word { font, shift, .. } => {
-                        if *font == strut_font && *shift == 0 && strut_lh > 0 && strut_lh >= sa + sd {
+                        if *font == strut_font && *shift == 0 && strut_lh > 0 && strut_lh >= sa.saturating_add(sd) {
                             continue;
                         }
                         let (a, d) = if *font == strut_font { (sa, sd) } else { self.host.metrics(*font) };
-                        let lh = if cs.line_height > 0 && font.size == cs.font_size { cs.line_height } else { font.size * cs.line_height().max(1) / cs.font_size.max(1) };
-                        let lh = lh.max(a + d);
-                        let hl = (lh - (a + d)) / 2;
-                        above = above.max(a + hl - shift);
-                        below = below.max(d + hl + shift);
+                        let lh = if cs.line_height > 0 && font.size == cs.font_size {
+                            cs.line_height
+                        } else {
+                            (font.size as i64 * cs.line_height().max(1) as i64 / cs.font_size.max(1) as i64)
+                                .clamp(0, i32::MAX as i64) as i32
+                        };
+                        let lh = lh.max(a.saturating_add(d));
+                        let hl = lh.saturating_sub(a.saturating_add(d)) / 2;
+                        above = above.max(a.saturating_add(hl).saturating_sub(*shift));
+                        below = below.max(d.saturating_add(hl).saturating_add(*shift));
                     }
                     Piece::Atomic { height, .. } => above = above.max(*height),
                     _ => {}
                 }
             }
-            let baseline = y + above;
+            let baseline = y.saturating_add(above);
             if first_baseline.is_none() { first_baseline = Some(baseline); }
+            let line_h = above.saturating_add(below);
+            if self.measuring {
+                y = y.saturating_add(line_h);
+                start = if forced { end + 1 } else { end.max(start + 1) };
+                continue;
+            }
+            let line_w: i32 = if cs.align == Align::Left || cs.align == Align::Justify {
+                0
+            } else {
+                pieces[start..trim].iter().map(Piece::width).sum()
+            };
             let mut x = x0 + match cs.align {
                 Align::Center => (width - line_w) / 2,
                 Align::Right => width - line_w,
@@ -1620,7 +1872,6 @@ impl<'a> Layout<'a> {
             }.max(if cs.align == Align::Left || cs.align == Align::Justify { 0 } else { i32::MIN / 2 });
             if cs.align != Align::Left && line_w > width { x = x0; }
             let line_top = y;
-            let line_h = above + below;
             for o in &mut open { o.1 = x; }
             let mut run: Option<(i32, String, FontKey, u32, bool, bool, Option<NodeId>, u32, i32, i32)> = None;
             let flush = |this: &mut Self, run: &mut Option<(i32, String, FontKey, u32, bool, bool, Option<NodeId>, u32, i32, i32)>| {
@@ -1634,21 +1885,41 @@ impl<'a> Layout<'a> {
                 let p = core::mem::replace(&mut pieces[i], Piece::Break);
                 match p {
                     Piece::Word { text, font, color, underline, strike, link, bg, width: pw, shift } => {
-                        let same = run.as_ref().map_or(false, |r| r.2 == font && r.3 == color && r.4 == underline && r.5 == strike && r.6 == link && r.7 == bg && r.9 == shift && r.0 + r.8 == x);
-                        if same {
-                            let r = run.as_mut().unwrap();
+                        if let Some(r) = run.as_mut().filter(|r| r.2 == font && r.3 == color && r.4 == underline && r.5 == strike && r.6 == link && r.7 == bg && r.9 == shift && r.0 + r.8 == x) {
                             r.1.push_str(&text);
                             r.8 += pw;
                         } else {
                             flush(self, &mut run);
-                            run = Some((x, text.into_owned(), font, color, underline, strike, link, bg, pw, shift));
+                            // Pre-size the coalesced run buffer across adjacent words/spaces to avoid repeated String reallocations.
+                            let mut cap = text.len();
+                            for next in &pieces[i + 1..trim] {
+                                match next {
+                                    Piece::Word { text: nt, font: nf, color: nc, underline: nu, strike: ns, link: nl, bg: nb, shift: nsh, .. }
+                                        if *nf == font && *nc == color && *nu == underline && *ns == strike && *nl == link && *nb == bg && *nsh == shift =>
+                                    {
+                                        cap += nt.len();
+                                    }
+                                    Piece::Space { width: sw, font: nf, color: nc, link: nl, bg: nb, .. }
+                                        if *sw > 0 && *nf == font && *nc == color && *nl == link && *nb == bg =>
+                                    {
+                                        cap += 1;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            let buf = if cap > text.len() {
+                                let mut s = String::with_capacity(cap);
+                                s.push_str(&text);
+                                s
+                            } else {
+                                text.into_owned()
+                            };
+                            run = Some((x, buf, font, color, underline, strike, link, bg, pw, shift));
                         }
                         x += pw;
                     }
                     Piece::Space { width: sw, font, color, underline, link, bg, .. } => {
-                        let same = run.as_ref().map_or(false, |r| r.2 == font && r.3 == color && r.6 == link && r.7 == bg && r.0 + r.8 == x);
-                        if same && sw > 0 {
-                            let r = run.as_mut().unwrap();
+                        if let Some(r) = run.as_mut().filter(|r| sw > 0 && r.2 == font && r.3 == color && r.6 == link && r.7 == bg && r.0 + r.8 == x) {
                             r.1.push(' ');
                             r.8 += sw;
                             r.4 &= underline;
@@ -1668,7 +1939,7 @@ impl<'a> Layout<'a> {
                     Piece::Atomic { mut items, links, boxes, width: aw, height: ah, link } => {
                         flush(self, &mut run);
                         let top = baseline - ah;
-                        for it in &mut items { it.offset(x, top); }
+                        offset_items(&mut items, &mut self.affines, x, top);
                         self.items.extend(items);
                         for (b, r) in boxes { self.boxes.push((b, [r[0] + x, r[1] + top, r[2], r[3]])); }
                         for mut l in links { l.x += x; l.y += top; self.links.push(l); }
@@ -1681,10 +1952,10 @@ impl<'a> Layout<'a> {
             flush(self, &mut run);
             // Elements still open continue on the next line: this line holds a fragment.
             for &(n, sx) in &open { if x > sx && line_h > 0 { self.boxes.push((n, [sx, line_top, x - sx, line_h])); } }
-            y += line_h;
+            y = y.saturating_add(line_h);
             start = if forced { end + 1 } else { end.max(start + 1) };
         }
-        (y - y0, first_baseline)
+        (y.saturating_sub(y0), first_baseline)
     }
 
     fn add_link(&mut self, a: NodeId, x: i32, y: i32, w: i32, h: i32) {
@@ -1734,9 +2005,11 @@ impl<'a> Layout<'a> {
                 if span == 1 {
                     mins[col] = mins[col].max(mn);
                     maxs[col] = maxs[col].max(mx);
-                    if let Some(Len::Px(w)) = self.style(c).map(|s| s.width) {
-                        let (_, bp, _) = sum_h(self.style(c).unwrap(), 0);
-                        fixed[col] = Some(fixed[col].unwrap_or(0).max(w + bp));
+                    if let Some(cs) = self.style(c) {
+                        if let Len::Px(w) = cs.width {
+                            let (_, bp, _) = sum_h(cs, 0);
+                            fixed[col] = Some(fixed[col].unwrap_or(0).max(w + bp));
+                        }
                     }
                 } else {
                     spans.push((col, span, mn, mx));
@@ -1780,7 +2053,7 @@ impl<'a> Layout<'a> {
     }
 
     fn table(&mut self, n: NodeId, cx: i32, cy: i32, cw: i32) -> (i32, Option<i32>) {
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         let spacing = if s.border_collapse { 0 } else {
             s.border_spacing.or_else(|| self.dom.attr(n, "cellspacing").and_then(|v| v.trim().parse().ok())).unwrap_or(2)
         };
@@ -1797,15 +2070,16 @@ impl<'a> Layout<'a> {
         let fixed_width = s.width != Len::Auto;
         let cols = self.columns(&rows, cw, spacing, fixed_width);
         y += spacing;
+        let measuring = self.measuring;
         for r in rows {
             let bg_index = self.items.len();
-            let rs = self.style(r).unwrap();
-            if rs.background >> 24 != 0 { self.items.push(Item::Rect { x: 0, y: 0, w: 0, h: 0, color: 0, radius: 0 }); }
+            let rs = self.style_or_default(r);
+            if !measuring && rs.background >> 24 != 0 { self.items.push(Item::Rect { x: 0, y: 0, w: 0, h: 0, color: 0, radius: 0 }); }
             let cells = self.row_cells(r);
             let mut x = cx + spacing;
             let mut col = 0;
             let mut row_h = 0;
-            let mut placed = Vec::new();
+            let mut placed = if measuring { Vec::new() } else { Vec::with_capacity(cells.len()) };
             for c in cells {
                 let span = self.colspan(c);
                 let end = (col + span).min(cols.len());
@@ -1815,28 +2089,37 @@ impl<'a> Layout<'a> {
                 let res = self.block(c, x, y, w, Some(w));
                 if first.is_none() { first = res.first_baseline; }
                 row_h = row_h.max(res.height);
-                placed.push((c, x, w, res.height, start_items..self.items.len(), start_links..self.links.len()));
+                if !measuring {
+                    placed.push((c, x, w, res.height, start_items..self.items.len(), start_links..self.links.len()));
+                }
                 x += w + spacing;
                 col = end;
             }
-            // Cells stretch to the row height; middle vertical alignment by default.
-            for (c, x, w, h, item_range, link_range) in placed {
-                let start_items = item_range.start;
-                let cs = self.style(c).unwrap();
-                let valign = self.dom.attr(c, "valign").map(|v| v.to_ascii_lowercase()).or_else(|| self.dom.attr(r, "valign").map(|v| v.to_ascii_lowercase()));
-                let dy = match valign.as_deref() { Some("top") => 0, Some("bottom") => row_h - h, _ => (row_h - h) / 2 };
-                if dy != 0 {
-                    for it in &mut self.items[item_range.clone()] { it.offset(0, dy); }
-                    for l in &mut self.links[link_range] { l.y += dy; }
-                }
-                // Grow the cell's own background to the full row.
-                if dy != 0 || h != row_h {
-                    if let Some(Item::Rect { x: rx, y: ry, w: rw, h: rh, .. }) = self.items.get_mut(start_items) {
-                        if *rx == x && *rw == w && cs.background >> 24 != 0 { *ry = y; *rh = row_h; }
+            if !measuring {
+                let row_valign = self.dom.attr(r, "valign");
+                // Cells stretch to the row height; middle vertical alignment by default.
+                for (c, x, w, h, item_range, link_range) in placed {
+                    let start_items = item_range.start;
+                    let cs = self.style_or_default(c);
+                    let valign = self.dom.attr(c, "valign").or(row_valign);
+                    let dy = match valign {
+                        Some(v) if v.eq_ignore_ascii_case("top") => 0,
+                        Some(v) if v.eq_ignore_ascii_case("bottom") => row_h - h,
+                        _ => (row_h - h) / 2,
+                    };
+                    if dy != 0 {
+                        offset_items(&mut self.items[item_range.clone()], &mut self.affines, 0, dy);
+                        for l in &mut self.links[link_range] { l.y += dy; }
+                    }
+                    // Grow the cell's own background to the full row.
+                    if dy != 0 || h != row_h {
+                        if let Some(Item::Rect { x: rx, y: ry, w: rw, h: rh, .. }) = self.items.get_mut(start_items) {
+                            if *rx == x && *rw == w && cs.background >> 24 != 0 { *ry = y; *rh = row_h; }
+                        }
                     }
                 }
+                if rs.background >> 24 != 0 { self.items[bg_index] = Item::Rect { x: cx, y, w: cw, h: row_h, color: rs.background, radius: 0 }; }
             }
-            if rs.background >> 24 != 0 { self.items[bg_index] = Item::Rect { x: cx, y, w: cw, h: row_h, color: rs.background, radius: 0 }; }
             y += row_h + spacing;
         }
         (y - cy, first)
@@ -1860,10 +2143,10 @@ impl<'a> Layout<'a> {
 
     fn flex(&mut self, n: NodeId, cx: i32, cy: i32, cw: i32, own_h: Option<i32>) -> (i32, Option<i32>) {
         use crate::flexbox_layout::{
-            compute_flexbox_layout, Edges, FlexBasis, FlexContainerStyle, FlexDirection, FlexItem,
-            FlexWrap, JustifyContent,
+            compute_flexbox_layout, AlignItems, AlignSelf, Edges, FlexBasis, FlexContainerStyle,
+            FlexDirection, FlexItem, FlexWrap, JustifyContent,
         };
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         let direction = match (s.flex_column, s.flex_reverse) {
             (false, false) => FlexDirection::Row,
             (false, true) => FlexDirection::RowReverse,
@@ -1901,7 +2184,10 @@ impl<'a> Layout<'a> {
             match &self.dom.nodes[c].kind {
                 Kind::Text(t) if t.trim().is_empty() => continue,
                 Kind::Element { .. } if self.display(c) == Display::None => continue,
-                Kind::Element { .. } if self.out_of_flow(c) => { self.abs.push((c, cx, cy)); continue; }
+                Kind::Element { .. } if self.out_of_flow(c) => {
+                    if !self.measuring { self.abs.push((c, cx, cy)); }
+                    continue;
+                }
                 _ => children.push(c),
             }
         }
@@ -1924,7 +2210,7 @@ impl<'a> Layout<'a> {
             let (min_w, max_w) = self.intrinsic(c);
             let mut item = FlexItem::new(idx as u64);
             if matches!(self.dom.nodes[c].kind, Kind::Element { .. }) {
-                let cs = self.style(c).unwrap();
+                let cs = self.style_or_default(c);
                 let (hm, hbp, _) = sum_h(cs, cw);
                 let vbp = cs.border[TOP] + cs.border[BOTTOM] + cs.padding[TOP].or_zero(cw) + cs.padding[BOTTOM].or_zero(cw);
                 let mt = cs.margin[TOP].or_zero(cw).max(0) as f32;
@@ -1937,20 +2223,25 @@ impl<'a> Layout<'a> {
                 item.flex_shrink = (cs.flex_shrink.max(0) as f32) / 100.0;
                 item.margin = Edges::new(mt, mr, mb, ml);
                 item.align_self = cs.align_self;
+                let need_base = s.align_items == AlignItems::Baseline || cs.align_self == AlignSelf::Baseline;
 
                 if direction.is_row() {
                     let size = if cs.flex_basis != Len::Auto { cs.flex_basis } else { cs.width };
                     item.flex_basis = to_flex_basis(size, hbp, cs.box_sizing_border);
-                    let probe_w = match item.flex_basis {
-                        FlexBasis::Px(px) => px as i32,
-                        FlexBasis::Percent(pct) => ((cw as f32 * pct / 100.0) as i32).max(0),
-                        FlexBasis::Auto | FlexBasis::Content => (max_w - hm).max(0).min(cw.max(0)),
-                    };
-                    let (probe_h, probe_base) = self.measure_element_block(c, probe_w, Some((probe_w - hbp).max(0)));
-                    item.intrinsic_min_content = (min_w - hm).max(0) as f32;
-                    item.intrinsic_max_content = (max_w - hm).max(0) as f32;
                     let probe_h_opt = cs.height.resolve(own_h.unwrap_or(0))
                         .map(|h| (if cs.box_sizing_border { h } else { h + vbp }).max(0) as f32);
+                    let (probe_h, probe_base) = if probe_h_opt.is_some() && !need_base {
+                        (0, None)
+                    } else {
+                        let probe_w = match item.flex_basis {
+                            FlexBasis::Px(px) => px as i32,
+                            FlexBasis::Percent(pct) => ((cw as f32 * pct / 100.0) as i32).max(0),
+                            FlexBasis::Auto | FlexBasis::Content => (max_w - hm).max(0).min(cw.max(0)),
+                        };
+                        self.measure_element_block(c, probe_w, Some((probe_w - hbp).max(0)), need_base)
+                    };
+                    item.intrinsic_min_content = (min_w - hm).max(0) as f32;
+                    item.intrinsic_max_content = (max_w - hm).max(0) as f32;
                     item.intrinsic_cross = probe_h_opt.unwrap_or(probe_h as f32);
                     item.baseline = probe_base.map(|b| b as f32);
                     item.min_main = cs.min_width.resolve(cw).map(|w| (if cs.box_sizing_border { w } else { w + hbp }).max(0) as f32);
@@ -1963,7 +2254,7 @@ impl<'a> Layout<'a> {
                     let cross_w = def_cross_w
                         .unwrap_or((max_w - hm).min((cw - hm).max(0)))
                         .max(0);
-                    let (probe_h, probe_base) = self.measure_element_block(c, cross_w, Some((cross_w - hbp).max(0)));
+                    let (probe_h, probe_base) = self.measure_element_block(c, cross_w, Some((cross_w - hbp).max(0)), need_base);
                     item.flex_basis = if cs.flex_basis != Len::Auto {
                         match cs.flex_basis {
                             Len::Px(p) => FlexBasis::Px((if cs.box_sizing_border { p.max(vbp) } else { p + vbp }).max(0) as f32),
@@ -2001,6 +2292,11 @@ impl<'a> Layout<'a> {
         }
 
         let result = compute_flexbox_layout(&container_style, &flex_items);
+        let container_h = round_f32(result.container_height).max(0);
+        // During height-only measurement probes, skip re-laying out every child when baseline is unneeded.
+        if self.measuring && !self.measure_need_baseline {
+            return (container_h, None);
+        }
         let mut first = None;
         for laid in &result.items {
             let idx = laid.source_index;
@@ -2014,11 +2310,11 @@ impl<'a> Layout<'a> {
                     if first.is_none() { first = b; }
                 }
             } else {
-                let cs = self.style(c).unwrap();
+                let cs = self.style_or_default(c);
                 let hbp = child_hbp[idx];
                 if cs.height == Len::Auto && ih > 0 {
                     let eff_align = cs.align_self.resolve(s.align_items);
-                    if eff_align == crate::flexbox_layout::AlignItems::Stretch || !direction.is_row() {
+                    if eff_align == AlignItems::Stretch || !direction.is_row() {
                         self.force_height = Some(ih);
                     }
                 }
@@ -2026,26 +2322,89 @@ impl<'a> Layout<'a> {
                 self.force_height = None;
                 if first.is_none() { first = r.first_baseline; }
             }
+            if self.measuring && first.is_some() {
+                break;
+            }
         }
-        (round_f32(result.container_height).max(0), first)
+        (container_h, first)
     }
 
-    /// Probes an element's border-box height and relative first baseline without leaving items in `Layout`.
-    fn measure_element_block(&mut self, c: NodeId, w: i32, content_w: Option<i32>) -> (i32, Option<i32>) {
-        let marks = (self.items.len(), self.links.len(), self.boxes.len(), self.anchors.len(), self.abs.len(), self.positioned.len(), self.floats.len());
-        let r = self.block(c, 0, 0, w.max(0), content_w);
+    /// Probes an element's border-box height and relative first baseline without emitting
+    /// display items or leaking state, memoized to prevent O(2^D) nested flex/grid reflow.
+    fn measure_element_block(&mut self, c: NodeId, w: i32, content_w: Option<i32>, need_baseline: bool) -> (i32, Option<i32>) {
+        let cw = w.max(0);
+        let slot = hash_measure_key(c, cw, content_w, self.def_h, self.force_height);
+        if let Some(entry) = self.measure_cache.get(slot) {
+            if entry.occupied
+                && entry.node == c
+                && entry.cw == cw
+                && entry.force_w == content_w
+                && entry.def_h == self.def_h
+                && entry.force_h == self.force_height
+                && (entry.need_baseline || !need_baseline)
+            {
+                return (entry.height, if need_baseline { entry.first_baseline } else { None });
+            }
+        }
+        let marks = (
+            self.items.len(),
+            self.affines.len(),
+            self.links.len(),
+            self.boxes.len(),
+            self.anchors.len(),
+            self.abs.len(),
+            self.positioned.len(),
+            self.floats.len(),
+            self.float_max_bottom,
+            self.has_clip,
+            self.has_sticky,
+            self.has_layer,
+            self.measuring,
+            self.measure_need_baseline,
+            self.list_cursor,
+        );
+        self.measuring = true;
+        self.measure_need_baseline = need_baseline;
+        let r = self.block(c, 0, 0, cw, content_w);
         self.items.truncate(marks.0);
-        self.links.truncate(marks.1);
-        self.boxes.truncate(marks.2);
-        self.anchors.truncate(marks.3);
-        self.abs.truncate(marks.4);
-        self.positioned.truncate(marks.5);
-        self.floats.truncate(marks.6);
-        (r.height.max(0), r.first_baseline)
+        self.affines.truncate(marks.1);
+        self.links.truncate(marks.2);
+        self.boxes.truncate(marks.3);
+        self.anchors.truncate(marks.4);
+        self.abs.truncate(marks.5);
+        self.positioned.truncate(marks.6);
+        self.floats.truncate(marks.7);
+        self.float_max_bottom = marks.8;
+        self.has_clip = marks.9;
+        self.has_sticky = marks.10;
+        self.has_layer = marks.11;
+        self.measuring = marks.12;
+        self.measure_need_baseline = marks.13;
+        self.list_cursor = marks.14;
+        let h = r.height.max(0);
+        if self.measure_cache.is_empty() {
+            self.measure_cache = alloc::vec![MeasureSlot::EMPTY; MEASURE_CACHE_SLOTS];
+        }
+        self.measure_cache[slot] = MeasureSlot {
+            occupied: true,
+            node: c,
+            cw,
+            force_w: content_w,
+            def_h: self.def_h,
+            force_h: self.force_height,
+            need_baseline,
+            height: h,
+            first_baseline: r.first_baseline,
+        };
+        (h, r.first_baseline)
     }
 
     fn measure_inline_text(&mut self, container: NodeId, text_node: NodeId, w: i32) -> i32 {
-        let marks = (self.items.len(), self.links.len(), self.boxes.len(), self.anchors.len(), self.abs.len(), self.positioned.len(), self.floats.len());
+        let prev_measuring = self.measuring;
+        let prev_need_base = self.measure_need_baseline;
+        let marks = (self.items.len(), self.links.len(), self.boxes.len(), self.anchors.len(), self.abs.len(), self.positioned.len(), self.floats.len(), self.float_max_bottom);
+        self.measuring = true;
+        self.measure_need_baseline = false;
         let h = self.inline_context(container, &[text_node], 0, 0, w.max(1)).map_or(0, |(h, _)| h);
         self.items.truncate(marks.0);
         self.links.truncate(marks.1);
@@ -2054,6 +2413,9 @@ impl<'a> Layout<'a> {
         self.abs.truncate(marks.4);
         self.positioned.truncate(marks.5);
         self.floats.truncate(marks.6);
+        self.float_max_bottom = marks.7;
+        self.measuring = prev_measuring;
+        self.measure_need_baseline = prev_need_base;
         h.max(0)
     }
 
@@ -2064,8 +2426,9 @@ impl<'a> Layout<'a> {
         let mut tracks: Vec<Track> = s.grid_columns.clone();
         if let Some((t, fit)) = s.grid_auto {
             let min = match t { Track::Len(l) | Track::MinMax(l, _) => l.resolve(cw).unwrap_or(0), _ => 0 }.max(1);
-            let fixed: i32 = tracks.iter().map(|t| match t { Track::Len(l) | Track::MinMax(l, _) => l.or_zero(cw) + gap, _ => gap }).sum();
-            let mut n = ((cw - fixed + gap) / (min + gap)).clamp(1, 1000) as usize;
+            let fixed: i32 = tracks.iter().map(|t| match t { Track::Len(l) | Track::MinMax(l, _) => l.or_zero(cw).saturating_add(gap), _ => gap }).fold(0i32, i32::saturating_add);
+            let denom = min.saturating_add(gap).max(1);
+            let mut n = (cw.saturating_sub(fixed).saturating_add(gap) / denom).clamp(1, 1000) as usize;
             if fit { n = n.min(items.len().saturating_sub(tracks.len()).max(1)); }
             for _ in 0..n { tracks.push(t); }
         }
@@ -2134,16 +2497,19 @@ impl<'a> Layout<'a> {
     /// `display: grid`: full W3C CSS Grid placement & track sizing via `crate::grid::layout_grid`,
     /// with named template areas delegated to `grid_by_areas`.
     fn grid(&mut self, n: NodeId, cx: i32, cy: i32, cw: i32, own_h: Option<i32>) -> (i32, Option<i32>) {
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         let mut items: Vec<(NodeId, style::GridPlace)> = Vec::new();
         let mut areas: Vec<Option<[usize; 4]>> = Vec::new();
         for &c in self.flat_children(n).iter() {
             match &self.dom.nodes[c].kind {
                 Kind::Text(t) if t.trim().is_empty() => continue,
                 Kind::Element { .. } if self.display(c) == Display::None => continue,
-                Kind::Element { .. } if self.out_of_flow(c) => { self.abs.push((c, cx, cy)); continue; }
+                Kind::Element { .. } if self.out_of_flow(c) => {
+                    if !self.measuring { self.abs.push((c, cx, cy)); }
+                    continue;
+                }
                 Kind::Element { .. } => {
-                    let cs = self.style(c).unwrap();
+                    let cs = self.style_or_default(c);
                     let area = cs.grid_area.as_ref().and_then(|name| s.grid_areas.iter().find(|(n, _)| n == name)).map(|(_, a)| *a);
                     areas.push(area);
                     items.push((c, match area {
@@ -2190,8 +2556,9 @@ impl<'a> Layout<'a> {
         let mut col_tracks: Vec<crate::grid::TrackSize> = s.grid_columns.iter().map(|&t| to_track(t, cw)).collect();
         if let Some((t, fit)) = s.grid_auto {
             let min = match t { style::Track::Len(l) | style::Track::MinMax(l, _) => l.resolve(cw).unwrap_or(0), _ => 0 }.max(1);
-            let fixed: i32 = s.grid_columns.iter().map(|t| match t { style::Track::Len(l) | style::Track::MinMax(l, _) => l.or_zero(cw) + s.gap, _ => s.gap }).sum();
-            let mut n_auto = ((cw - fixed + s.gap) / (min + s.gap)).clamp(1, 1000) as usize;
+            let fixed: i32 = s.grid_columns.iter().map(|t| match t { style::Track::Len(l) | style::Track::MinMax(l, _) => l.or_zero(cw).saturating_add(s.gap), _ => s.gap }).fold(0i32, i32::saturating_add);
+            let denom = min.saturating_add(s.gap).max(1);
+            let mut n_auto = (cw.saturating_sub(fixed).saturating_add(s.gap) / denom).clamp(1, 1000) as usize;
             if fit { n_auto = n_auto.min(items.len().saturating_sub(col_tracks.len()).max(1)); }
             let ts = to_track(t, cw);
             for _ in 0..n_auto { col_tracks.push(ts.clone()); }
@@ -2210,7 +2577,7 @@ impl<'a> Layout<'a> {
         for (idx, &(c, gcol)) in items.iter().enumerate() {
             let (min_w, max_w) = self.intrinsic(c);
             let grow = if matches!(self.dom.nodes[c].kind, Kind::Element { .. }) {
-                self.style(c).unwrap().grid_row
+                self.style_or_default(c).grid_row
             } else {
                 style::GridPlace::default()
             };
@@ -2229,10 +2596,10 @@ impl<'a> Layout<'a> {
             let h = if matches!(self.dom.nodes[c].kind, Kind::Text(_)) {
                 self.measure_inline_text(n, c, pw)
             } else {
-                let cs = self.style(c).unwrap();
+                let cs = self.style_or_default(c);
                 let (m, _, _) = sum_h(cs, cw);
                 let (mt, mb) = (cs.margin[TOP].or_zero(cw), cs.margin[BOTTOM].or_zero(cw));
-                let (bh, _) = self.measure_element_block(c, pw, Some((pw - m).max(0)));
+                let (bh, _) = self.measure_element_block(c, pw, Some((pw - m).max(0)), false);
                 bh + mt + mb
             };
             gi.min_height = h.max(0) as f32;
@@ -2240,6 +2607,10 @@ impl<'a> Layout<'a> {
         }
         // Pass 2: finalize track positions and emit each child ONCE into its resolved grid cell.
         let glayout = crate::grid::layout_grid(&gcontainer, &gitems, cw.max(0) as f32, own_h.map(|h| h.max(0) as f32));
+        let total_h = round_f32(glayout.total_height).max(0);
+        if self.measuring && !self.measure_need_baseline {
+            return (total_h, None);
+        }
         let mut first = None;
         for placed in &glayout.items {
             let c = items[placed.id].0;
@@ -2252,7 +2623,7 @@ impl<'a> Layout<'a> {
                     if first.is_none() { first = b; }
                 }
             } else {
-                let cs = self.style(c).unwrap();
+                let cs = self.style_or_default(c);
                 let (m, _, _) = sum_h(cs, cw);
                 let (mt, mb) = (cs.margin[TOP].or_zero(cw), cs.margin[BOTTOM].or_zero(cw));
                 let center_y = if s.align_center && ih > (gitems[placed.id].max_height as i32) {
@@ -2267,8 +2638,11 @@ impl<'a> Layout<'a> {
                 self.force_height = None;
                 if first.is_none() { first = r.first_baseline; }
             }
+            if self.measuring && first.is_some() {
+                break;
+            }
         }
-        (round_f32(glayout.total_height).max(0), first)
+        (total_h, first)
     }
 
     /// A grid with `grid-template-areas`: items that name an area go to its cells (and
@@ -2276,7 +2650,7 @@ impl<'a> Layout<'a> {
     /// as tall as their content; an item spanning rows adds what it still needs to its
     /// last row.
     fn grid_by_areas(&mut self, n: NodeId, cx: i32, cy: i32, cw: i32, cols: &[i32], items: &[(NodeId, style::GridPlace)], areas: &[Option<[usize; 4]>]) -> (i32, Option<i32>) {
-        let s = self.style(n).unwrap();
+        let s = self.style_or_default(n);
         let n_cols = cols.len();
         let mut xs = Vec::with_capacity(n_cols + 1);
         let mut x = cx;
@@ -2305,15 +2679,27 @@ impl<'a> Layout<'a> {
             placed.push((*c, r0, c0, rows, span));
         }
         let rows = placed.iter().map(|p| p.1 + p.3).max().unwrap_or(0);
+        // Bucket items by start row and end row so placement runs in O(N + R) instead of O(N * R).
+        let mut starts: Vec<Vec<usize>> = alloc::vec![Vec::new(); rows];
+        let mut ends: Vec<Vec<usize>> = alloc::vec![Vec::new(); rows];
+        for (k, &(_, r0, _, span_rows, _)) in placed.iter().enumerate() {
+            starts[r0].push(k);
+            ends[r0 + span_rows - 1].push(k);
+        }
         let mut heights = alloc::vec![0; placed.len()];
         let mut row_y = Vec::with_capacity(rows);
         let (mut y, mut first) = (cy, None);
+        let gap = s.gap;
         for r in 0..rows {
             row_y.push(y);
+            for &k in &starts[r] {
+                let (c, _, c0, _, span) = placed[k];
+                heights[k] = self.grid_cell(n, c, c0, span, &xs, y, cw, gap, &mut first);
+            }
             let mut row_h = 0;
-            for (k, &(c, r0, c0, span_rows, span)) in placed.iter().enumerate() {
-                if r0 == r { heights[k] = self.grid_row(n, &[(c, c0, span)], &xs, y, cw, None, &mut first)[0]; }
-                if r0 + span_rows - 1 == r { row_h = row_h.max(heights[k] - (y - row_y[r0])); }
+            for &k in &ends[r] {
+                let r0 = placed[k].1;
+                row_h = row_h.max(heights[k] - (y - row_y[r0]));
             }
             y += row_h;
             if row_h > 0 && r + 1 < rows { y += s.row_gap; }
@@ -2321,30 +2707,20 @@ impl<'a> Layout<'a> {
         (y - cy, first)
     }
 
-    /// Lays out one grid row; returns each item's margin-box height.
-    fn grid_row(&mut self, n: NodeId, row: &[(NodeId, usize, usize)], xs: &[i32], y: i32, cw: i32, again: Option<(&[i32], i32)>, first: &mut Option<i32>) -> Vec<i32> {
-        let gap = self.style(n).unwrap().gap;
-        let center = self.style(n).unwrap().align_center;
-        let mut heights = Vec::with_capacity(row.len());
-        for (k, &(c, at, span)) in row.iter().enumerate() {
-            let x = xs[at];
-            let y = match again { Some((hs, rh)) if center => y + (rh - hs[k]) / 2, _ => y };
-            let w = xs[at + span] - x - gap;
-            let h = if matches!(self.dom.nodes[c].kind, Kind::Text(_)) {
-                self.inline_context(n, &[c], x, y, w).map_or(0, |(h, b)| { if first.is_none() { *first = b; } h })
-            } else {
-                let cs = self.style(c).unwrap();
-                let (m, _, _) = sum_h(cs, cw);
-                let (mt, mb) = (cs.margin[TOP].or_zero(cw), cs.margin[BOTTOM].or_zero(cw));
-                if let Some((_, rh)) = again.filter(|_| !center) { if cs.height == Len::Auto { self.force_height = Some((rh - mt - mb).max(0)); } }
-                let r = self.block(c, x, y + mt, w, Some(w - m));
-                self.force_height = None;
-                if first.is_none() { *first = r.first_baseline; }
-                r.height + mt + r.margin_bottom
-            };
-            heights.push(h);
+    /// Lays out one grid item into columns `at..at+span`; returns its margin-box height.
+    fn grid_cell(&mut self, n: NodeId, c: NodeId, at: usize, span: usize, xs: &[i32], y: i32, cw: i32, gap: i32, first: &mut Option<i32>) -> i32 {
+        let x = xs[at];
+        let w = xs[at + span] - x - gap;
+        if matches!(self.dom.nodes[c].kind, Kind::Text(_)) {
+            self.inline_context(n, &[c], x, y, w).map_or(0, |(h, b)| { if first.is_none() { *first = b; } h })
+        } else {
+            let cs = self.style_or_default(c);
+            let (m, _, _) = sum_h(cs, cw);
+            let (mt, _) = (cs.margin[TOP].or_zero(cw), cs.margin[BOTTOM].or_zero(cw));
+            let r = self.block(c, x, y + mt, w, Some(w - m));
+            if first.is_none() { *first = r.first_baseline; }
+            r.height + mt + r.margin_bottom
         }
-        heights
     }
 
     /// (min-content, max-content) border-box widths, margins included.
@@ -2356,7 +2732,14 @@ impl<'a> Layout<'a> {
     }
 
     fn compute_intrinsic(&mut self, n: NodeId) -> (i32, i32) {
-        let parent_style = |this: &Self, n: NodeId| { let mut p = this.dom.nodes[n].parent; while let Some(x) = p { if let Some(s) = this.style(x) { return s; } p = this.dom.nodes[x].parent; } unreachable!() };
+        let parent_style = |this: &Self, n: NodeId| -> &'a Style {
+            let mut p = this.dom.nodes[n].parent;
+            while let Some(x) = p {
+                if let Some(s) = this.style(x) { return s; }
+                p = this.dom.nodes[x].parent;
+            }
+            this.default_style
+        };
         match &self.dom.nodes[n].kind {
             Kind::Document => (0, 0),
             Kind::Text(t) => {
@@ -2401,11 +2784,11 @@ impl<'a> Layout<'a> {
                     // A percentage is indefinite during intrinsic contribution sizing.
                     let height = s.height.resolve(0).filter(|_| matches!(s.height, Len::Px(_)));
                     let w = match (height, natural) {
-                        (Some(h), Some((nw, nh))) if nh > 0 => h * nw / nh,
+                        (Some(h), Some((nw, nh))) if nh > 0 => (h as i64 * nw as i64 / nh as i64).clamp(0, i32::MAX as i64) as i32,
                         (_, Some((nw, _))) => nw,
                         _ => if tag == "img" { 0 } else { 300 },
                     };
-                    let w = w + m + bp;
+                    let w = w.saturating_add(m).saturating_add(bp);
                     return (w, w);
                 }
                 if matches!(tag, "input" | "select" | "textarea") {
