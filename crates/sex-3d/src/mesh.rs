@@ -6,10 +6,447 @@
 //! renderer exchange. [`HalfEdgeMesh`] is the connectivity view built from it on
 //! demand for topology work: neighbours, boundaries, edge loops, manifold checks.
 use crate::math::{Aabb, Mat4, Vec2, Vec3};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 mod attrs;
 pub use attrs::{AttrDomain, ColorAttribute};
+
+/// Cache-friendly, zero-`unsafe` open-addressed `u64` hash tables and intrusive
+/// 3D spatial hash grid shared by `mesh`, `modifiers`, `geometry::meshops`, and
+/// `ops2::misc`. Eliminates SipHash and per-bucket heap allocations on hot mesh
+/// topology loops.
+pub(crate) mod flat_table {
+    use crate::math::Vec3;
+    use super::NONE;
+
+    pub(crate) const EMPTY_KEY: u64 = u64::MAX;
+    const TOMB_KEY: u64 = u64::MAX - 1;
+    const EMPTY_CELL: i64 = i64::MIN;
+
+    #[inline(always)]
+    pub(crate) fn pack_directed(a: u32, b: u32) -> u64 {
+        ((a as u64) << 32) | (b as u64)
+    }
+
+    #[inline(always)]
+    pub(crate) fn pack_undirected(a: u32, b: u32) -> u64 {
+        if a < b {
+            ((a as u64) << 32) | (b as u64)
+        } else {
+            ((b as u64) << 32) | (a as u64)
+        }
+    }
+
+    #[inline(always)]
+    fn mix64(mut k: u64) -> usize {
+        k ^= k >> 30;
+        k = k.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        k ^= k >> 27;
+        k as usize
+    }
+
+    #[inline(always)]
+    fn hash_cell(c: [i64; 3]) -> usize {
+        let mut h = (c[0] as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (c[1] as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (c[2] as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (h ^ (h >> 27)) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn cell_key(p: Vec3, inv_cell: f64) -> [i64; 3] {
+        #[inline(always)]
+        fn quant(v: f32, inv_cell: f64) -> i64 {
+            if !v.is_finite() {
+                return 0;
+            }
+            let q = (v as f64 * inv_cell).floor();
+            if q <= (i64::MIN + 2) as f64 {
+                i64::MIN + 2
+            } else if q >= (i64::MAX - 2) as f64 {
+                i64::MAX - 2
+            } else {
+                q as i64
+            }
+        }
+        [quant(p.x, inv_cell), quant(p.y, inv_cell), quant(p.z, inv_cell)]
+    }
+
+    /// Flat open-addressed hash set of `u64` keys (keys `< u64::MAX - 1`).
+    pub(crate) struct U64Set {
+        keys: Vec<u64>,
+        len: usize,
+        used: usize,
+        mask: usize,
+    }
+
+    impl U64Set {
+        pub(crate) fn with_capacity(expected: usize) -> Self {
+            let cap = expected.saturating_mul(2).max(16).next_power_of_two();
+            Self { keys: vec![EMPTY_KEY; cap], len: 0, used: 0, mask: cap - 1 }
+        }
+
+        #[inline]
+        pub(crate) fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        fn grow(&mut self) {
+            let new_cap = (self.keys.len() * 2).max(16);
+            let new_mask = new_cap - 1;
+            let mut new_keys = vec![EMPTY_KEY; new_cap];
+            for &k in &self.keys {
+                if k < TOMB_KEY {
+                    let mut idx = mix64(k) & new_mask;
+                    while new_keys[idx] != EMPTY_KEY {
+                        idx = (idx + 1) & new_mask;
+                    }
+                    new_keys[idx] = k;
+                }
+            }
+            self.keys = new_keys;
+            self.used = self.len;
+            self.mask = new_mask;
+        }
+
+        #[inline]
+        pub(crate) fn insert(&mut self, k: u64) -> bool {
+            if k >= TOMB_KEY {
+                return false;
+            }
+            if (self.used + 1) * 10 >= self.keys.len() * 6 {
+                self.grow();
+            }
+            let mask = self.mask;
+            let mut idx = mix64(k) & mask;
+            let mut first_tomb = usize::MAX;
+            loop {
+                let cur = self.keys[idx];
+                if cur == k {
+                    return false;
+                }
+                if cur == EMPTY_KEY {
+                    if first_tomb != usize::MAX {
+                        self.keys[first_tomb] = k;
+                    } else {
+                        self.keys[idx] = k;
+                        self.used += 1;
+                    }
+                    self.len += 1;
+                    return true;
+                }
+                if cur == TOMB_KEY && first_tomb == usize::MAX {
+                    first_tomb = idx;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        #[inline]
+        pub(crate) fn contains(&self, k: u64) -> bool {
+            if k >= TOMB_KEY || self.len == 0 {
+                return false;
+            }
+            let mask = self.mask;
+            let mut idx = mix64(k) & mask;
+            loop {
+                let cur = self.keys[idx];
+                if cur == k {
+                    return true;
+                }
+                if cur == EMPTY_KEY {
+                    return false;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        #[inline]
+        pub(crate) fn remove(&mut self, k: u64) -> bool {
+            if k >= TOMB_KEY || self.len == 0 {
+                return false;
+            }
+            let mask = self.mask;
+            let mut idx = mix64(k) & mask;
+            loop {
+                let cur = self.keys[idx];
+                if cur == k {
+                    self.keys[idx] = TOMB_KEY;
+                    self.len -= 1;
+                    return true;
+                }
+                if cur == EMPTY_KEY {
+                    return false;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+
+    /// Flat open-addressed SoA hash map of `u64` -> `V`.
+    pub(crate) struct U64Map<V: Copy + Default> {
+        keys: Vec<u64>,
+        vals: Vec<V>,
+        len: usize,
+        used: usize,
+        mask: usize,
+    }
+
+    impl<V: Copy + Default> U64Map<V> {
+        pub(crate) fn with_capacity(expected: usize) -> Self {
+            let cap = expected.saturating_mul(2).max(16).next_power_of_two();
+            Self { keys: vec![EMPTY_KEY; cap], vals: vec![V::default(); cap], len: 0, used: 0, mask: cap - 1 }
+        }
+
+        #[inline]
+        pub(crate) fn clear(&mut self) {
+            self.keys.fill(EMPTY_KEY);
+            self.len = 0;
+            self.used = 0;
+        }
+
+        fn grow(&mut self) {
+            let new_cap = (self.keys.len() * 2).max(16);
+            let new_mask = new_cap - 1;
+            let mut new_keys = vec![EMPTY_KEY; new_cap];
+            let mut new_vals = vec![V::default(); new_cap];
+            for (i, &k) in self.keys.iter().enumerate() {
+                if k < TOMB_KEY {
+                    let mut idx = mix64(k) & new_mask;
+                    while new_keys[idx] != EMPTY_KEY {
+                        idx = (idx + 1) & new_mask;
+                    }
+                    new_keys[idx] = k;
+                    new_vals[idx] = self.vals[i];
+                }
+            }
+            self.keys = new_keys;
+            self.vals = new_vals;
+            self.used = self.len;
+            self.mask = new_mask;
+        }
+
+        #[inline]
+        pub(crate) fn get(&self, k: u64) -> Option<V> {
+            if k >= TOMB_KEY || self.len == 0 {
+                return None;
+            }
+            let mask = self.mask;
+            let mut idx = mix64(k) & mask;
+            loop {
+                let cur = self.keys[idx];
+                if cur == k {
+                    return Some(self.vals[idx]);
+                }
+                if cur == EMPTY_KEY {
+                    return None;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        #[inline]
+        pub(crate) fn insert(&mut self, k: u64, v: V) -> Option<V> {
+            if k >= TOMB_KEY {
+                return None;
+            }
+            if (self.used + 1) * 10 >= self.keys.len() * 6 {
+                self.grow();
+            }
+            let mask = self.mask;
+            let mut idx = mix64(k) & mask;
+            let mut first_tomb = usize::MAX;
+            loop {
+                let cur = self.keys[idx];
+                if cur == k {
+                    let old = self.vals[idx];
+                    self.vals[idx] = v;
+                    return Some(old);
+                }
+                if cur == EMPTY_KEY {
+                    let dst = if first_tomb != usize::MAX {
+                        first_tomb
+                    } else {
+                        self.used += 1;
+                        idx
+                    };
+                    self.keys[dst] = k;
+                    self.vals[dst] = v;
+                    self.len += 1;
+                    return None;
+                }
+                if cur == TOMB_KEY && first_tomb == usize::MAX {
+                    first_tomb = idx;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        #[inline]
+        pub(crate) fn get_or_insert_with(&mut self, k: u64, f: impl FnOnce() -> V) -> V {
+            if k >= TOMB_KEY {
+                return f();
+            }
+            if (self.used + 1) * 10 >= self.keys.len() * 6 {
+                self.grow();
+            }
+            let mask = self.mask;
+            let mut idx = mix64(k) & mask;
+            let mut first_tomb = usize::MAX;
+            loop {
+                let cur = self.keys[idx];
+                if cur == k {
+                    return self.vals[idx];
+                }
+                if cur == EMPTY_KEY {
+                    let dst = if first_tomb != usize::MAX {
+                        first_tomb
+                    } else {
+                        self.used += 1;
+                        idx
+                    };
+                    let v = f();
+                    self.keys[dst] = k;
+                    self.vals[dst] = v;
+                    self.len += 1;
+                    return v;
+                }
+                if cur == TOMB_KEY && first_tomb == usize::MAX {
+                    first_tomb = idx;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        #[inline]
+        pub(crate) fn remove(&mut self, k: u64) -> Option<V> {
+            if k >= TOMB_KEY || self.len == 0 {
+                return None;
+            }
+            let mask = self.mask;
+            let mut idx = mix64(k) & mask;
+            loop {
+                let cur = self.keys[idx];
+                if cur == k {
+                    self.keys[idx] = TOMB_KEY;
+                    self.len -= 1;
+                    return Some(self.vals[idx]);
+                }
+                if cur == EMPTY_KEY {
+                    return None;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+
+    /// Intrusive linked-list 3D spatial hash grid (zero per-cell `Vec` allocs).
+    /// Preserves oldest-first insertion order inside each cell via head+tail.
+    pub(crate) struct SpatialGrid {
+        keys: Vec<[i64; 3]>,
+        head: Vec<u32>,
+        tail: Vec<u32>,
+        next: Vec<u32>,
+        used_cells: usize,
+        mask: usize,
+    }
+
+    impl SpatialGrid {
+        pub(crate) fn with_capacity(max_items: usize) -> Self {
+            let cap = max_items.saturating_mul(2).max(16).next_power_of_two();
+            Self {
+                keys: vec![[EMPTY_CELL, 0, 0]; cap],
+                head: vec![NONE; cap],
+                tail: vec![NONE; cap],
+                next: vec![NONE; max_items],
+                used_cells: 0,
+                mask: cap - 1,
+            }
+        }
+
+        fn grow(&mut self) {
+            let new_cap = (self.keys.len() * 2).max(16);
+            let new_mask = new_cap - 1;
+            let mut new_keys = vec![[EMPTY_CELL, 0, 0]; new_cap];
+            let mut new_head = vec![NONE; new_cap];
+            let mut new_tail = vec![NONE; new_cap];
+            for i in 0..self.keys.len() {
+                if self.keys[i][0] != EMPTY_CELL {
+                    let k = self.keys[i];
+                    let mut idx = hash_cell(k) & new_mask;
+                    while new_keys[idx][0] != EMPTY_CELL {
+                        idx = (idx + 1) & new_mask;
+                    }
+                    new_keys[idx] = k;
+                    new_head[idx] = self.head[i];
+                    new_tail[idx] = self.tail[i];
+                }
+            }
+            self.keys = new_keys;
+            self.head = new_head;
+            self.tail = new_tail;
+            self.mask = new_mask;
+        }
+
+        #[inline]
+        pub(crate) fn insert(&mut self, k: [i64; 3], item: u32) {
+            if (self.used_cells + 1) * 10 >= self.keys.len() * 6 {
+                self.grow();
+            }
+            let mask = self.mask;
+            let mut idx = hash_cell(k) & mask;
+            loop {
+                let cur = self.keys[idx];
+                if cur[0] == EMPTY_CELL {
+                    self.keys[idx] = k;
+                    self.head[idx] = item;
+                    self.tail[idx] = item;
+                    self.next[item as usize] = NONE;
+                    self.used_cells += 1;
+                    return;
+                }
+                if cur == k {
+                    let prev_tail = self.tail[idx];
+                    self.next[prev_tail as usize] = item;
+                    self.next[item as usize] = NONE;
+                    self.tail[idx] = item;
+                    return;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        #[inline]
+        pub(crate) fn for_each_in_cell(&self, k: [i64; 3], mut f: impl FnMut(u32) -> bool) -> bool {
+            if self.used_cells == 0 {
+                return false;
+            }
+            let mask = self.mask;
+            let mut idx = hash_cell(k) & mask;
+            loop {
+                let cur = self.keys[idx];
+                if cur[0] == EMPTY_CELL {
+                    return false;
+                }
+                if cur == k {
+                    let mut item = self.head[idx];
+                    while item != NONE {
+                        if f(item) {
+                            return true;
+                        }
+                        item = self.next[item as usize];
+                    }
+                    return false;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    }
+}
+
+use flat_table::{cell_key, pack_directed, pack_undirected, SpatialGrid, U64Map, U64Set};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Face {
@@ -248,9 +685,30 @@ impl Mesh {
     /// go through [`Mesh::remap_vertices`]).
     pub fn prune_flags(&mut self) {
         if !self.seams.is_empty() || !self.sharp_edges.is_empty() {
-            let edges: std::collections::HashSet<(u32, u32)> = self.edges().into_iter().map(|e| (e[0], e[1])).collect();
-            self.seams.retain(|e| edges.contains(e));
-            self.sharp_edges.retain(|e| edges.contains(e));
+            let est = self.faces.iter().map(|f| f.verts.len()).sum::<usize>() / 2 + self.loose_edges.len() + 8;
+            let mut edges = U64Set::with_capacity(est);
+            for f in &self.faces {
+                let verts = &f.verts;
+                let n = verts.len();
+                if n >= 2 {
+                    for w in verts.windows(2) {
+                        if w[0] != w[1] {
+                            edges.insert(pack_undirected(w[0], w[1]));
+                        }
+                    }
+                    let (a, b) = (verts[n - 1], verts[0]);
+                    if a != b {
+                        edges.insert(pack_undirected(a, b));
+                    }
+                }
+            }
+            for e in &self.loose_edges {
+                if e[0] != e[1] {
+                    edges.insert(pack_undirected(e[0], e[1]));
+                }
+            }
+            self.seams.retain(|&(a, b)| edges.contains(pack_undirected(a, b)));
+            self.sharp_edges.retain(|&(a, b)| edges.contains(pack_undirected(a, b)));
         }
         let faces = &self.faces;
         self.uv_pins.retain(|&(f, c)| faces.get(f as usize).is_some_and(|f| (c as usize) < f.verts.len()));
@@ -275,21 +733,32 @@ impl Mesh {
 
     /// Unique undirected edges (face edges then loose edges), each as (low, high).
     pub fn edges(&self) -> Vec<[u32; 2]> {
-        let mut seen = HashMap::new();
-        let mut out = Vec::new();
-        let mut push = |a: u32, b: u32| {
-            let k = if a < b { (a, b) } else { (b, a) };
-            if a != b && seen.insert(k, ()).is_none() {
-                out.push([k.0, k.1]);
+        let total_corners: usize = self.faces.iter().map(|f| f.verts.len()).sum();
+        let est = total_corners / 2 + self.loose_edges.len() + 8;
+        let mut seen = U64Set::with_capacity(est);
+        let mut out = Vec::with_capacity(est);
+        #[inline(always)]
+        fn push(a: u32, b: u32, seen: &mut U64Set, out: &mut Vec<[u32; 2]>) {
+            if a == b {
+                return;
             }
-        };
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            if seen.insert(pack_directed(lo, hi)) {
+                out.push([lo, hi]);
+            }
+        }
         for f in &self.faces {
-            for (a, b) in f.edges() {
-                push(a, b);
+            let verts = &f.verts;
+            let n = verts.len();
+            if n >= 2 {
+                for w in verts.windows(2) {
+                    push(w[0], w[1], &mut seen, &mut out);
+                }
+                push(verts[n - 1], verts[0], &mut seen, &mut out);
             }
         }
         for e in &self.loose_edges {
-            push(e[0], e[1]);
+            push(e[0], e[1], &mut seen, &mut out);
         }
         out
     }
@@ -301,15 +770,34 @@ impl Mesh {
 
     /// Newell normal of a face (unit; zero for degenerate faces).
     pub fn face_normal(&self, f: usize) -> Vec3 {
-        let face = &self.faces[f];
-        let mut n = Vec3::ZERO;
-        for (a, b) in face.edges() {
-            let (p, q) = (self.positions[a as usize], self.positions[b as usize]);
-            n.x += (p.y - q.y) * (p.z + q.z);
-            n.y += (p.z - q.z) * (p.x + q.x);
-            n.z += (p.x - q.x) * (p.y + q.y);
+        let verts = &self.faces[f].verts;
+        let n = verts.len();
+        if n < 3 {
+            return Vec3::ZERO;
         }
-        n.normalize()
+        if n == 3 {
+            let p0 = self.positions[verts[0] as usize];
+            let p1 = self.positions[verts[1] as usize];
+            let p2 = self.positions[verts[2] as usize];
+            return (p1 - p0).cross(p2 - p0).normalize();
+        }
+        if n == 4 {
+            let p0 = self.positions[verts[0] as usize];
+            let p1 = self.positions[verts[1] as usize];
+            let p2 = self.positions[verts[2] as usize];
+            let p3 = self.positions[verts[3] as usize];
+            return (p2 - p0).cross(p3 - p1).normalize();
+        }
+        let mut norm = Vec3::ZERO;
+        let mut p = self.positions[verts[n - 1] as usize];
+        for &v in verts {
+            let q = self.positions[v as usize];
+            norm.x += (p.y - q.y) * (p.z + q.z);
+            norm.y += (p.z - q.z) * (p.x + q.x);
+            norm.z += (p.x - q.x) * (p.y + q.y);
+            p = q;
+        }
+        norm.normalize()
     }
     pub fn face_center(&self, f: usize) -> Vec3 {
         let face = &self.faces[f];
@@ -320,12 +808,16 @@ impl Mesh {
         c / face.verts.len().max(1) as f32
     }
     pub fn face_area(&self, f: usize) -> f32 {
-        let face = &self.faces[f];
+        let verts = &self.faces[f].verts;
+        let len = verts.len();
+        if len < 3 {
+            return 0.0;
+        }
+        let p0 = self.positions[verts[0] as usize];
         let mut n = Vec3::ZERO;
-        let p0 = self.positions[face.verts[0] as usize];
-        for i in 1..face.verts.len().saturating_sub(1) {
-            let a = self.positions[face.verts[i] as usize] - p0;
-            let b = self.positions[face.verts[i + 1] as usize] - p0;
+        for i in 1..len - 1 {
+            let a = self.positions[verts[i] as usize] - p0;
+            let b = self.positions[verts[i + 1] as usize] - p0;
             n += a.cross(b);
         }
         n.length() * 0.5
@@ -335,25 +827,105 @@ impl Mesh {
     }
     /// Signed volume of a closed mesh (positive when faces point outwards).
     pub fn volume(&self) -> f32 {
-        let mut v = 0.0;
-        for t in self.triangulate() {
-            let [a, b, c] = t.verts.map(|i| self.positions[i as usize]);
-            v += a.dot(b.cross(c));
+        let mut v = 0.0f32;
+        let pos = &self.positions;
+        let mut pts_scratch = Vec::new();
+        let mut idx_scratch = Vec::new();
+        let mut tris_scratch = Vec::new();
+        for (fi, f) in self.faces.iter().enumerate() {
+            let verts = &f.verts;
+            let n = verts.len();
+            if n < 3 {
+                continue;
+            }
+            if n == 3 {
+                let a = pos[verts[0] as usize];
+                let b = pos[verts[1] as usize];
+                let c = pos[verts[2] as usize];
+                v += a.dot(b.cross(c));
+                continue;
+            }
+            if n == 4 {
+                let p0 = pos[verts[0] as usize];
+                let p1 = pos[verts[1] as usize];
+                let p2 = pos[verts[2] as usize];
+                let p3 = pos[verts[3] as usize];
+                if p0.distance(p2) <= p1.distance(p3) {
+                    v += p0.dot(p1.cross(p2));
+                    v += p0.dot(p2.cross(p3));
+                } else {
+                    v += p1.dot(p2.cross(p3));
+                    v += p1.dot(p3.cross(p0));
+                }
+                continue;
+            }
+            tris_scratch.clear();
+            ear_clip_into(pos, verts, self.face_normal(fi), &mut pts_scratch, &mut idx_scratch, &mut tris_scratch);
+            for &[c0, c1, c2] in &tris_scratch {
+                let a = pos[verts[c0 as usize] as usize];
+                let b = pos[verts[c1 as usize] as usize];
+                let c = pos[verts[c2 as usize] as usize];
+                v += a.dot(b.cross(c));
+            }
         }
         v / 6.0
     }
 
     /// Area-weighted vertex normals.
     pub fn vertex_normals(&self) -> Vec<Vec3> {
-        let mut n = vec![Vec3::ZERO; self.positions.len()];
-        for t in self.triangulate() {
-            let [a, b, c] = t.verts.map(|i| self.positions[i as usize]);
-            let fn_ = (b - a).cross(c - a);
-            for &v in &t.verts {
-                n[v as usize] += fn_;
+        let pos = &self.positions;
+        let mut n = vec![Vec3::ZERO; pos.len()];
+        let mut pts_scratch = Vec::new();
+        let mut idx_scratch = Vec::new();
+        let mut tris_scratch = Vec::new();
+        for (fi, f) in self.faces.iter().enumerate() {
+            let verts = &f.verts;
+            let len = verts.len();
+            if len < 3 {
+                continue;
+            }
+            if len == 3 {
+                let (i0, i1, i2) = (verts[0] as usize, verts[1] as usize, verts[2] as usize);
+                let fn_ = (pos[i1] - pos[i0]).cross(pos[i2] - pos[i0]);
+                n[i0] += fn_;
+                n[i1] += fn_;
+                n[i2] += fn_;
+                continue;
+            }
+            if len == 4 {
+                let (i0, i1, i2, i3) = (verts[0] as usize, verts[1] as usize, verts[2] as usize, verts[3] as usize);
+                let (p0, p1, p2, p3) = (pos[i0], pos[i1], pos[i2], pos[i3]);
+                if p0.distance(p2) <= p1.distance(p3) {
+                    let fn1 = (p1 - p0).cross(p2 - p0);
+                    let fn2 = (p2 - p0).cross(p3 - p0);
+                    n[i0] += fn1 + fn2;
+                    n[i1] += fn1;
+                    n[i2] += fn1 + fn2;
+                    n[i3] += fn2;
+                } else {
+                    let fn1 = (p2 - p1).cross(p3 - p1);
+                    let fn2 = (p3 - p1).cross(p0 - p1);
+                    n[i0] += fn2;
+                    n[i1] += fn1 + fn2;
+                    n[i2] += fn1;
+                    n[i3] += fn1 + fn2;
+                }
+                continue;
+            }
+            tris_scratch.clear();
+            ear_clip_into(pos, verts, self.face_normal(fi), &mut pts_scratch, &mut idx_scratch, &mut tris_scratch);
+            for &[c0, c1, c2] in &tris_scratch {
+                let (i0, i1, i2) = (verts[c0 as usize] as usize, verts[c1 as usize] as usize, verts[c2 as usize] as usize);
+                let fn_ = (pos[i1] - pos[i0]).cross(pos[i2] - pos[i0]);
+                n[i0] += fn_;
+                n[i1] += fn_;
+                n[i2] += fn_;
             }
         }
-        n.into_iter().map(Vec3::normalize).collect()
+        for v in &mut n {
+            *v = v.normalize();
+        }
+        n
     }
 
     pub fn bounds(&self) -> Aabb {
@@ -399,6 +971,7 @@ impl Mesh {
         let off = self.positions.len() as u32;
         self.append_vertex_data(o);
         self.positions.extend_from_slice(&o.positions);
+        self.faces.reserve(o.faces.len());
         for f in &o.faces {
             let mut nf = f.clone();
             for v in &mut nf.verts {
@@ -407,6 +980,7 @@ impl Mesh {
             self.faces.push(nf);
         }
         let foff = self.faces.len() as u32 - o.faces.len() as u32;
+        self.loose_edges.reserve(o.loose_edges.len());
         for e in &o.loose_edges {
             self.loose_edges.push([e[0] + off, e[1] + off]);
         }
@@ -420,26 +994,37 @@ impl Mesh {
     /// Triangulate every face. Convex and mildly concave n-gons use ear
     /// clipping in the face's own plane; triangles keep their source face.
     pub fn triangulate(&self) -> Vec<Tri> {
-        let mut out = Vec::with_capacity(self.faces.len() * 2);
+        let total_tris: usize = self.faces.iter().map(|f| f.verts.len().saturating_sub(2)).sum();
+        let mut out = Vec::with_capacity(total_tris);
+        let pos = &self.positions;
+        let mut pts_scratch = Vec::new();
+        let mut idx_scratch = Vec::new();
+        let mut tris_scratch = Vec::new();
         for (fi, f) in self.faces.iter().enumerate() {
-            let n = f.verts.len();
+            let verts = &f.verts;
+            let n = verts.len();
             if n < 3 {
                 continue;
             }
             if n == 3 {
-                out.push(Tri { verts: [f.verts[0], f.verts[1], f.verts[2]], face: fi as u32, corners: [0, 1, 2] });
+                out.push(Tri { verts: [verts[0], verts[1], verts[2]], face: fi as u32, corners: [0, 1, 2] });
                 continue;
             }
             if n == 4 {
                 // Split along the shorter diagonal, like Blender's "beauty" default.
-                let p: Vec<Vec3> = f.verts.iter().map(|&v| self.positions[v as usize]).collect();
-                let (c0, c1, c2, c3) = if p[0].distance(p[2]) <= p[1].distance(p[3]) { (0, 1, 2, 3) } else { (1, 2, 3, 0) };
-                out.push(Tri { verts: [f.verts[c0], f.verts[c1], f.verts[c2]], face: fi as u32, corners: [c0 as u16, c1 as u16, c2 as u16] });
-                out.push(Tri { verts: [f.verts[c0], f.verts[c2], f.verts[c3]], face: fi as u32, corners: [c0 as u16, c2 as u16, c3 as u16] });
+                let p0 = pos[verts[0] as usize];
+                let p1 = pos[verts[1] as usize];
+                let p2 = pos[verts[2] as usize];
+                let p3 = pos[verts[3] as usize];
+                let (c0, c1, c2, c3) = if p0.distance(p2) <= p1.distance(p3) { (0, 1, 2, 3) } else { (1, 2, 3, 0) };
+                out.push(Tri { verts: [verts[c0], verts[c1], verts[c2]], face: fi as u32, corners: [c0 as u16, c1 as u16, c2 as u16] });
+                out.push(Tri { verts: [verts[c0], verts[c2], verts[c3]], face: fi as u32, corners: [c0 as u16, c2 as u16, c3 as u16] });
                 continue;
             }
-            for c in ear_clip(&self.positions, &f.verts, self.face_normal(fi)) {
-                out.push(Tri { verts: c.map(|i| f.verts[i as usize]), face: fi as u32, corners: c });
+            tris_scratch.clear();
+            ear_clip_into(pos, verts, self.face_normal(fi), &mut pts_scratch, &mut idx_scratch, &mut tris_scratch);
+            for &c in &tris_scratch {
+                out.push(Tri { verts: c.map(|i| verts[i as usize]), face: fi as u32, corners: c });
             }
         }
         out
@@ -449,42 +1034,89 @@ impl Mesh {
     /// Faces that collapse below three distinct vertices are removed.
     /// Returns the number of vertices removed.
     pub fn weld(&mut self, dist: f32) -> usize {
-        let cell = dist.max(1e-12);
-        let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
-        let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
-        let mut remap = vec![0u32; self.positions.len()];
-        let mut kept: Vec<Vec3> = Vec::new();
-        for (i, &p) in self.positions.iter().enumerate() {
-            let k = key(p);
-            let mut found = None;
-            'search: for dx in -1..=1 {
-                for dy in -1..=1 {
-                    for dz in -1..=1 {
-                        if let Some(list) = grid.get(&(k.0 + dx, k.1 + dy, k.2 + dz)) {
-                            for &j in list {
-                                if kept[j as usize].distance(p) <= dist {
-                                    found = Some(j);
+        let n = self.positions.len();
+        if n == 0 {
+            return 0;
+        }
+        let mut remap = vec![0u32; n];
+        let removed = if dist < 0.0 || dist.is_nan() {
+            for (i, r) in remap.iter_mut().enumerate() {
+                *r = i as u32;
+            }
+            0
+        } else {
+            let cell = (dist as f64).max(1e-12);
+            let inv_cell = 1.0 / cell;
+            let use_sq = dist < 1e18;
+            let dist_sq = dist * dist;
+            let mut grid = SpatialGrid::with_capacity(n);
+            let mut kept: Vec<Vec3> = Vec::with_capacity(n);
+            for (i, &p) in self.positions.iter().enumerate() {
+                let k = cell_key(p, inv_cell);
+                let mut found = NONE;
+                if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+                    'search: for dx in -1..=1i64 {
+                        for dy in -1..=1i64 {
+                            for dz in -1..=1i64 {
+                                let nk = [k[0] + dx, k[1] + dy, k[2] + dz];
+                                if grid.for_each_in_cell(nk, |j| {
+                                    let q = kept[j as usize];
+                                    let hit = if use_sq { (q - p).length_squared() <= dist_sq } else { q.distance(p) <= dist };
+                                    if hit {
+                                        found = j;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }) {
                                     break 'search;
                                 }
                             }
                         }
                     }
                 }
-            }
-            remap[i] = match found {
-                Some(j) => j,
-                None => {
+                remap[i] = if found != NONE {
+                    found
+                } else {
+                    let j = kept.len() as u32;
                     kept.push(p);
-                    let j = (kept.len() - 1) as u32;
-                    grid.entry(k).or_default().push(j);
+                    grid.insert(k, j);
                     j
-                }
-            };
+                };
+            }
+            let rem = n - kept.len();
+            self.positions = kept;
+            rem
+        };
+        if removed == 0 && self.has_clean_topology_for_identity_remap() {
+            return 0;
         }
-        let removed = self.positions.len() - kept.len();
-        self.positions = kept;
         self.remap_vertices(&remap);
         removed
+    }
+
+    fn has_clean_topology_for_identity_remap(&self) -> bool {
+        for f in &self.faces {
+            let v = &f.verts;
+            let n = v.len();
+            if n < 3 {
+                return false;
+            }
+            if v[0] == v[n - 1] {
+                return false;
+            }
+            for w in v.windows(2) {
+                if w[0] == w[1] {
+                    return false;
+                }
+            }
+        }
+        for e in &self.loose_edges {
+            if e[0] == e[1] || e[0] == NONE || e[1] == NONE {
+                return false;
+            }
+        }
+        true
     }
 
     /// Point every face/edge index through `remap`, dropping faces that
@@ -495,38 +1127,47 @@ impl Mesh {
         let faces = std::mem::take(&mut self.faces);
         let pins = std::mem::take(&mut self.uv_pins);
         let mut face_data = attrs::FaceDataRemap::take(self, &faces);
+        self.faces.reserve(faces.len());
+        let mut corners: Vec<usize> = Vec::new();
         for (fi, mut f) in faces.into_iter().enumerate() {
-            if f.verts.iter().any(|&v| remap[v as usize] == NONE) {
-                continue;
-            }
             let n_before = f.verts.len();
-            let mut verts = Vec::with_capacity(f.verts.len());
-            let mut uvs = Vec::new();
-            let mut corners = Vec::with_capacity(f.verts.len());
-            for (i, &v) in f.verts.iter().enumerate() {
-                let nv = remap[v as usize];
-                if verts.last() != Some(&nv) {
-                    verts.push(nv);
-                    corners.push(i);
-                    if !f.uvs.is_empty() {
-                        uvs.push(f.uvs[i]);
+            let has_uvs = !f.uvs.is_empty();
+            corners.clear();
+            let mut w = 0usize;
+            let mut has_none = false;
+            for i in 0..n_before {
+                let nv = remap[f.verts[i] as usize];
+                if nv == NONE {
+                    has_none = true;
+                    break;
+                }
+                if w == 0 || f.verts[w - 1] != nv {
+                    f.verts[w] = nv;
+                    if has_uvs && i < f.uvs.len() {
+                        f.uvs[w] = f.uvs[i];
                     }
+                    corners.push(i);
+                    w += 1;
                 }
             }
-            while verts.len() > 1 && verts.first() == verts.last() {
-                verts.pop();
-                corners.pop();
-                uvs.pop();
+            if has_none {
+                continue;
             }
-            if verts.len() >= 3 {
+            while w > 1 && f.verts[0] == f.verts[w - 1] {
+                w -= 1;
+                corners.pop();
+            }
+            if w >= 3 {
+                f.verts.truncate(w);
+                if has_uvs {
+                    f.uvs.truncate(w.min(f.uvs.len()));
+                }
                 face_data.keep(fi, &corners);
                 // Pins survive when the face keeps all its corners.
-                if verts.len() == n_before {
+                if w == n_before && !pins.is_empty() {
                     let nf = self.faces.len() as u32;
                     self.uv_pins.extend(pins.range((fi as u32, 0)..(fi as u32 + 1, 0)).map(|p| (nf, p.1)));
                 }
-                f.verts = verts;
-                f.uvs = uvs;
                 self.faces.push(f);
             }
         }
@@ -535,8 +1176,12 @@ impl Mesh {
             *e = [remap[e[0] as usize], remap[e[1] as usize]];
         }
         self.loose_edges.retain(|e| e[0] != e[1] && e[0] != NONE && e[1] != NONE);
-        self.seams = remap_edge_set(&self.seams, remap);
-        self.sharp_edges = remap_edge_set(&self.sharp_edges, remap);
+        if !self.seams.is_empty() {
+            self.seams = remap_edge_set(&self.seams, remap);
+        }
+        if !self.sharp_edges.is_empty() {
+            self.sharp_edges = remap_edge_set(&self.sharp_edges, remap);
+        }
     }
 
     /// Drop vertices no face or edge uses. Returns how many were removed.
@@ -551,15 +1196,19 @@ impl Mesh {
             used[e[0] as usize] = true;
             used[e[1] as usize] = true;
         }
+        let used_count = used.iter().filter(|&&u| u).count();
+        let removed = self.positions.len() - used_count;
+        if removed == 0 && self.has_clean_topology_for_identity_remap() {
+            return 0;
+        }
         let mut remap = vec![NONE; self.positions.len()];
-        let mut kept = Vec::new();
+        let mut kept = Vec::with_capacity(used_count);
         for (i, &u) in used.iter().enumerate() {
             if u {
                 remap[i] = kept.len() as u32;
                 kept.push(self.positions[i]);
             }
         }
-        let removed = self.positions.len() - kept.len();
         self.positions = kept;
         self.remap_vertices(&remap);
         removed
@@ -928,33 +1577,53 @@ impl Mesh {
     }
 }
 
-/// Ear clipping of one polygon projected on its plane; returns corner triples.
-fn ear_clip(pos: &[Vec3], verts: &[u32], normal: Vec3) -> Vec<[u16; 3]> {
-    let n = verts.len();
+/// Ear clipping of one polygon projected on its plane, writing corner triples
+/// into `out` while reusing `pts` and `idx` scratch buffers.
+pub(crate) fn ear_clip_into(pos: &[Vec3], verts: &[u32], normal: Vec3, pts: &mut Vec<Vec2>, idx: &mut Vec<u16>, out: &mut Vec<[u16; 3]>) {
+    let n = verts.len().min(u16::MAX as usize);
+    if n < 3 {
+        return;
+    }
     let u = normal.any_orthonormal();
     let v = normal.cross(u);
-    let pts: Vec<Vec2> = verts.iter().map(|&i| Vec2::new(pos[i as usize].dot(u), pos[i as usize].dot(v))).collect();
-    let cross = |a: Vec2, b: Vec2, c: Vec2| (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    let mut idx: Vec<u16> = (0..n as u16).collect();
-    let mut out = Vec::with_capacity(n - 2);
-    let mut guard = 0;
-    while idx.len() > 3 && guard < n * n {
+    pts.clear();
+    pts.reserve(n);
+    for &vi in &verts[..n] {
+        let p = pos[vi as usize];
+        pts.push(Vec2::new(p.dot(u), p.dot(v)));
+    }
+    #[inline(always)]
+    fn cross2(a: Vec2, b: Vec2, c: Vec2) -> f32 {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    }
+    idx.clear();
+    idx.extend(0..n as u16);
+    out.reserve(n - 2);
+    let max_guard = n.saturating_mul(n);
+    let mut guard = 0usize;
+    while idx.len() > 3 && guard < max_guard {
         guard += 1;
         let m = idx.len();
         let mut clipped = false;
         for i in 0..m {
-            let (ia, ib, ic) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let prev_i = if i == 0 { m - 1 } else { i - 1 };
+            let next_i = if i + 1 == m { 0 } else { i + 1 };
+            let (ia, ib, ic) = (idx[prev_i], idx[i], idx[next_i]);
             let (a, b, c) = (pts[ia as usize], pts[ib as usize], pts[ic as usize]);
-            if cross(a, b, c) <= 1e-12 {
+            if cross2(a, b, c) <= 1e-12 {
                 continue;
             }
-            let inside = idx.iter().any(|&j| {
+            let mut inside = false;
+            for &j in idx.iter() {
                 if j == ia || j == ib || j == ic {
-                    return false;
+                    continue;
                 }
                 let p = pts[j as usize];
-                cross(a, b, p) > 0.0 && cross(b, c, p) > 0.0 && cross(c, a, p) > 0.0
-            });
+                if cross2(a, b, p) > 0.0 && cross2(b, c, p) > 0.0 && cross2(c, a, p) > 0.0 {
+                    inside = true;
+                    break;
+                }
+            }
             if !inside {
                 out.push([ia, ib, ic]);
                 idx.remove(i);
@@ -970,7 +1639,6 @@ fn ear_clip(pos: &[Vec3], verts: &[u32], normal: Vec3) -> Vec<[u16; 3]> {
     for i in 1..idx.len().saturating_sub(1) {
         out.push([idx[0], idx[i], idx[i + 1]]);
     }
-    out
 }
 
 pub const NONE: u32 = u32::MAX;
@@ -1001,21 +1669,29 @@ pub struct HalfEdgeMesh {
 
 impl HalfEdgeMesh {
     pub fn build(m: &Mesh) -> HalfEdgeMesh {
-        let mut hes = Vec::new();
+        let total_he: usize = m.faces.iter().map(|f| f.verts.len()).sum();
+        let mut hes = Vec::with_capacity(total_he);
         let mut face_start = Vec::with_capacity(m.faces.len());
         let mut vertex_out = vec![NONE; m.positions.len()];
-        let mut dir: HashMap<(u32, u32), u32> = HashMap::new();
-        let mut non_manifold = 0;
+        let mut dir: U64Map<u32> = U64Map::with_capacity(total_he);
+        let mut non_manifold = 0usize;
         for (fi, f) in m.faces.iter().enumerate() {
             let start = hes.len() as u32;
             face_start.push(start);
-            let n = f.verts.len() as u32;
+            let verts = &f.verts;
+            let n = verts.len() as u32;
+            if n == 0 {
+                continue;
+            }
+            let last = n - 1;
             for c in 0..n {
                 let h = start + c;
-                hes.push(HalfEdge { origin: f.verts[c as usize], twin: NONE, next: start + (c + 1) % n, prev: start + (c + n - 1) % n, face: fi as u32 });
-                let a = f.verts[c as usize];
-                let b = f.verts[((c + 1) % n) as usize];
-                if dir.insert((a, b), h).is_some() {
+                let next_c = if c == last { 0 } else { c + 1 };
+                let prev_c = if c == 0 { last } else { c - 1 };
+                let a = verts[c as usize];
+                let b = verts[next_c as usize];
+                hes.push(HalfEdge { origin: a, twin: NONE, next: start + next_c, prev: start + prev_c, face: fi as u32 });
+                if dir.insert(pack_directed(a, b), h).is_some() {
                     non_manifold += 1;
                 }
                 if vertex_out[a as usize] == NONE {
@@ -1026,7 +1702,7 @@ impl HalfEdgeMesh {
         for h in 0..hes.len() {
             let a = hes[h].origin;
             let b = hes[hes[h].next as usize].origin;
-            if let Some(&t) = dir.get(&(b, a)) {
+            if let Some(t) = dir.get(pack_directed(b, a)) {
                 hes[h].twin = t;
             }
         }
@@ -1083,6 +1759,51 @@ impl HalfEdgeMesh {
         out
     }
 
+    /// Allocation-free check matching `self.vertex_neighbors(v).len() == 4`.
+    fn vertex_valence_is_4(&self, v: u32) -> bool {
+        let start = self.vertex_out[v as usize];
+        if start == NONE {
+            return false;
+        }
+        let mut buf = [0u32; 6];
+        let mut len = 0usize;
+        let mut steps = 0usize;
+        let max_steps = self.half_edges.len();
+        let mut h = start;
+        loop {
+            let d = self.dest(h);
+            if len == 0 || buf[len - 1] != d {
+                if len == buf.len() {
+                    return false;
+                }
+                buf[len] = d;
+                len += 1;
+            }
+            steps += 1;
+            let p = self.half_edges[h as usize].prev;
+            let t = self.half_edges[p as usize].twin;
+            if t == NONE {
+                let d2 = self.half_edges[p as usize].origin;
+                if len == 0 || buf[len - 1] != d2 {
+                    if len == buf.len() {
+                        return false;
+                    }
+                    buf[len] = d2;
+                    len += 1;
+                }
+                break;
+            }
+            h = t;
+            if h == start || steps > max_steps {
+                break;
+            }
+        }
+        if len > 1 && buf[0] == buf[len - 1] {
+            len -= 1;
+        }
+        len == 4
+    }
+
     /// Faces sharing an edge with face `f`.
     pub fn face_neighbors(&self, f: u32, m: &Mesh) -> Vec<u32> {
         let s = self.face_start[f as usize];
@@ -1097,8 +1818,10 @@ impl HalfEdgeMesh {
     /// Edge loop through a quad mesh starting at half-edge `h`: crosses each
     /// valence-4 vertex to the opposite edge. Returns the half-edges in order.
     pub fn edge_loop(&self, h: u32, m: &Mesh) -> Vec<u32> {
-        let mut out = vec![h];
-        let mut seen = std::collections::HashSet::from([h]);
+        let mut forward = vec![h];
+        let mut backward = Vec::new();
+        let mut seen = U64Set::with_capacity(32);
+        seen.insert(h as u64);
         for dir in [0, 1] {
             let mut cur = if dir == 0 { h } else { self.half_edges[h as usize].twin };
             if cur == NONE {
@@ -1107,7 +1830,7 @@ impl HalfEdgeMesh {
             loop {
                 // At dest(cur): need valence 4 with quads around.
                 let v = self.dest(cur);
-                if self.vertex_neighbors(v).len() != 4 {
+                if !self.vertex_valence_is_4(v) {
                     break;
                 }
                 let n = self.half_edges[cur as usize].next; // leaves v in this face
@@ -1120,23 +1843,34 @@ impl HalfEdgeMesh {
                 }
                 let nxt = self.half_edges[t as usize].next; // opposite edge leaving v
                 if nxt == h || self.half_edges[nxt as usize].twin == h {
-                    return out; // closed loop
+                    if !backward.is_empty() {
+                        backward.reverse();
+                        backward.extend(forward);
+                        return backward;
+                    }
+                    return forward; // closed loop
                 }
-                if !seen.insert(nxt) {
+                if !seen.insert(nxt as u64) {
                     break;
                 }
                 if dir == 0 {
-                    out.push(nxt);
+                    forward.push(nxt);
                 } else {
-                    out.insert(0, nxt);
+                    backward.push(nxt);
                 }
                 cur = nxt;
-                if out.len() > self.half_edges.len() {
+                if forward.len() + backward.len() > self.half_edges.len() {
                     break;
                 }
             }
         }
-        out
+        if backward.is_empty() {
+            forward
+        } else {
+            backward.reverse();
+            backward.extend(forward);
+            backward
+        }
     }
 }
 
