@@ -187,7 +187,68 @@ use crate::modifiers::{BooleanOp, CastType, DecimateMode, Modifier, RemeshMode, 
 use crate::scene::{AreaShape, Camera, Light, LightKind, Material, Object, ObjectData, PanoramaType, ParentType, RayVisibility, Scene, SensorFit, Transform};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
+
+/// Fast non-cryptographic hasher (FxHash) for internal SDNA, pointer, and edge tables.
+#[derive(Default, Clone, Copy)]
+struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+    #[inline]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher(0)
+    }
+}
+
+struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    #[inline]
+    fn add(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.add(u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        }
+        let mut tail = 0u64;
+        for &b in chunks.remainder() {
+            tail = (tail << 8) | b as u64;
+        }
+        self.add(tail ^ ((bytes.len() as u64) << 56));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(i as u64);
+    }
+}
+
+type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 mod compnodes;
 mod geonodes;
 mod export;
@@ -290,7 +351,7 @@ fn decompress(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
         return Ok(Cow::Borrowed(bytes));
     }
     let out = if bytes.starts_with(&[0x1f, 0x8b]) {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(bytes.len().saturating_mul(2).min(MAX_DECOMPRESSED as usize));
         flate2::read::MultiGzDecoder::new(bytes)
             .take(MAX_DECOMPRESSED + 1)
             .read_to_end(&mut out)
@@ -315,7 +376,7 @@ fn zstd_decode(mut input: &[u8]) -> Result<Vec<u8>, String> {
     use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
     use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
     let err = |e: FrameDecoderError| format!("blend: zstd: {e}");
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(input.len().saturating_mul(2).min(MAX_DECOMPRESSED as usize));
     let mut dec = FrameDecoder::new();
     while !input.is_empty() {
         match dec.init(&mut input) {
@@ -361,45 +422,67 @@ struct Endian {
 }
 
 impl Endian {
-    fn bytes<const N: usize>(&self, d: &[u8], off: usize) -> Option<[u8; N]> {
-        let s = d.get(off..off.checked_add(N)?)?;
-        let mut a = [0u8; N];
-        a.copy_from_slice(s);
-        if self.big {
-            a.reverse();
-        }
-        Some(a) // now little-endian
-    }
+    #[inline]
     fn u16(&self, d: &[u8], off: usize) -> Option<u16> {
-        self.bytes::<2>(d, off).map(u16::from_le_bytes)
+        let s = d.get(off..off.checked_add(2)?)?;
+        let a = [s[0], s[1]];
+        Some(if self.big { u16::from_be_bytes(a) } else { u16::from_le_bytes(a) })
     }
+    #[inline]
+    fn i16(&self, d: &[u8], off: usize) -> Option<i16> {
+        let s = d.get(off..off.checked_add(2)?)?;
+        let a = [s[0], s[1]];
+        Some(if self.big { i16::from_be_bytes(a) } else { i16::from_le_bytes(a) })
+    }
+    #[inline]
     fn i32(&self, d: &[u8], off: usize) -> Option<i32> {
-        self.bytes::<4>(d, off).map(i32::from_le_bytes)
+        let s = d.get(off..off.checked_add(4)?)?;
+        let a = [s[0], s[1], s[2], s[3]];
+        Some(if self.big { i32::from_be_bytes(a) } else { i32::from_le_bytes(a) })
     }
+    #[inline]
     fn u32(&self, d: &[u8], off: usize) -> Option<u32> {
-        self.bytes::<4>(d, off).map(u32::from_le_bytes)
+        let s = d.get(off..off.checked_add(4)?)?;
+        let a = [s[0], s[1], s[2], s[3]];
+        Some(if self.big { u32::from_be_bytes(a) } else { u32::from_le_bytes(a) })
     }
+    #[inline]
     fn i64(&self, d: &[u8], off: usize) -> Option<i64> {
-        self.bytes::<8>(d, off).map(i64::from_le_bytes)
+        let s = d.get(off..off.checked_add(8)?)?;
+        let a = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+        Some(if self.big { i64::from_be_bytes(a) } else { i64::from_le_bytes(a) })
     }
+    #[inline]
     fn u64(&self, d: &[u8], off: usize) -> Option<u64> {
-        self.bytes::<8>(d, off).map(u64::from_le_bytes)
+        let s = d.get(off..off.checked_add(8)?)?;
+        let a = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+        Some(if self.big { u64::from_be_bytes(a) } else { u64::from_le_bytes(a) })
     }
+    #[inline]
     fn f32(&self, d: &[u8], off: usize) -> Option<f32> {
-        self.bytes::<4>(d, off).map(f32::from_le_bytes)
+        let s = d.get(off..off.checked_add(4)?)?;
+        let a = [s[0], s[1], s[2], s[3]];
+        Some(if self.big { f32::from_be_bytes(a) } else { f32::from_le_bytes(a) })
     }
+    #[inline]
+    fn f64(&self, d: &[u8], off: usize) -> Option<f64> {
+        let s = d.get(off..off.checked_add(8)?)?;
+        let a = [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]];
+        Some(if self.big { f64::from_be_bytes(a) } else { f64::from_le_bytes(a) })
+    }
+    #[inline]
     fn prim(&self, d: &[u8], off: usize, p: Prim) -> Option<f64> {
         Some(match p {
             Prim::I8 => *d.get(off)? as i8 as f64,
             Prim::U8 => *d.get(off)? as f64,
-            Prim::I16 => self.bytes::<2>(d, off).map(i16::from_le_bytes)? as f64,
+            Prim::I16 => self.i16(d, off)? as f64,
             Prim::U16 => self.u16(d, off)? as f64,
             Prim::I32 => self.i32(d, off)? as f64,
             Prim::U32 => self.u32(d, off)? as f64,
             Prim::I64 => self.i64(d, off)? as f64,
             Prim::U64 => self.u64(d, off)? as f64,
             Prim::F32 => self.f32(d, off)? as f64,
-            Prim::F64 => self.bytes::<8>(d, off).map(f64::from_le_bytes)?,
+            Prim::F64 => self.f64(d, off)?,
             Prim::Other => return None,
         })
     }
@@ -473,7 +556,7 @@ struct Member {
 struct StructDef {
     name: String,
     size: usize,
-    members: HashMap<String, Member>,
+    members: FxHashMap<String, Member>,
 }
 
 #[derive(Debug)]
@@ -481,7 +564,7 @@ struct Sdna {
     structs: Vec<StructDef>,
     /// Type index -> struct index, for nested struct members.
     struct_of_type: Vec<Option<usize>>,
-    by_name: HashMap<String, usize>,
+    by_name: FxHashMap<String, usize>,
 }
 
 /// Cursor over the DNA1 payload.
@@ -499,22 +582,29 @@ impl<'a> Cursor<'a> {
         self.pos += 4;
         Ok(())
     }
+    #[inline]
     fn u32(&mut self) -> Result<usize, String> {
         let v = self.e.u32(self.d, self.pos).ok_or("blend: SDNA truncated")?;
         self.pos += 4;
         Ok(v as usize)
     }
+    #[inline]
     fn u16(&mut self) -> Result<usize, String> {
         let v = self.e.u16(self.d, self.pos).ok_or("blend: SDNA truncated")?;
         self.pos += 2;
         Ok(v as usize)
     }
-    fn cstr(&mut self) -> Result<String, String> {
+    #[inline]
+    fn cstr_cow(&mut self) -> Result<Cow<'a, str>, String> {
         let rest = self.d.get(self.pos..).ok_or("blend: SDNA truncated")?;
         let end = rest.iter().position(|&c| c == 0).ok_or("blend: SDNA unterminated string")?;
         self.pos += end + 1;
-        Ok(String::from_utf8_lossy(&rest[..end]).into_owned())
+        Ok(match std::str::from_utf8(&rest[..end]) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(&rest[..end]),
+        })
     }
+    #[inline]
     fn align4(&mut self) {
         self.pos = (self.pos + 3) & !3;
     }
@@ -528,21 +618,22 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Split a DNA member declarator into (base name, is pointer, array length).
-fn parse_decl(decl: &str) -> Option<(String, bool, usize)> {
+/// Split a DNA member declarator into borrowed `(base name, is pointer, array length)`.
+fn parse_decl_borrowed(decl: &str) -> Option<(&str, bool, usize)> {
     let is_ptr = decl.starts_with('*') || decl.starts_with("(*");
     let core = if let Some(rest) = decl.strip_prefix("(*") {
         rest.split(')').next().unwrap_or(rest)
     } else {
         decl.trim_start_matches('*')
     };
-    let base = core.split('[').next().unwrap_or(core).to_string();
+    let base = core.split('[').next().unwrap_or(core);
     let mut len: usize = 1;
     // Array dimensions only matter outside a function-pointer's argument list.
-    let dims = if decl.starts_with("(*") { "" } else { core };
-    for part in dims.split('[').skip(1) {
-        let n: usize = part.trim_end_matches(']').trim().parse().ok()?;
-        len = len.checked_mul(n)?;
+    if !decl.starts_with("(*") && core.as_bytes().contains(&b'[') {
+        for part in core.split('[').skip(1) {
+            let n: usize = part.trim_end_matches(']').trim().parse().ok()?;
+            len = len.checked_mul(n)?;
+        }
     }
     if base.is_empty() || len > 1 << 28 {
         return None;
@@ -550,50 +641,106 @@ fn parse_decl(decl: &str) -> Option<(String, bool, usize)> {
     Some((base, is_ptr, len))
 }
 
+/// Split a DNA member declarator into (base name, is pointer, array length).
+#[cfg(test)]
+fn parse_decl(decl: &str) -> Option<(String, bool, usize)> {
+    parse_decl_borrowed(decl).map(|(b, p, l)| (b.to_string(), p, l))
+}
+
 impl Sdna {
     fn parse(d: &[u8], e: Endian, ptr_size: usize) -> Result<Sdna, String> {
         let mut c = Cursor { d, pos: 0, e };
         c.tag(b"SDNA")?;
         c.tag(b"NAME")?;
-        let n = c.count(1)?;
-        let names = (0..n).map(|_| c.cstr()).collect::<Result<Vec<_>, _>>()?;
+        let n_names = c.count(1)?;
+        let mut names = Vec::with_capacity(n_names);
+        for _ in 0..n_names {
+            names.push(c.cstr_cow()?);
+        }
+        // Pre-parse each declarator once into (base slice range, is_ptr, len).
+        let parsed_names: Vec<Option<(usize, usize, bool, usize)>> = names
+            .iter()
+            .map(|decl| {
+                let (base, is_ptr, len) = parse_decl_borrowed(decl)?;
+                let start = base.as_ptr() as usize - decl.as_ptr() as usize;
+                Some((start, start + base.len(), is_ptr, len))
+            })
+            .collect();
         c.align4();
         c.tag(b"TYPE")?;
-        let n = c.count(1)?;
-        let types = (0..n).map(|_| c.cstr()).collect::<Result<Vec<_>, _>>()?;
+        let n_types = c.count(1)?;
+        let mut types = Vec::with_capacity(n_types);
+        let mut type_prims = Vec::with_capacity(n_types);
+        for _ in 0..n_types {
+            let t = c.cstr_cow()?;
+            type_prims.push(prim_of(&t));
+            types.push(t);
+        }
         c.align4();
         c.tag(b"TLEN")?;
-        let tlen = (0..types.len()).map(|_| c.u16()).collect::<Result<Vec<_>, _>>()?;
+        let tlen_bytes = c
+            .d
+            .get(c.pos..c.pos.checked_add(types.len().saturating_mul(2)).ok_or("blend: SDNA truncated")?)
+            .ok_or("blend: SDNA truncated")?;
+        c.pos += tlen_bytes.len();
+        let mut tlen = Vec::with_capacity(types.len());
+        if !e.big {
+            for ch in tlen_bytes.chunks_exact(2) {
+                tlen.push(u16::from_le_bytes([ch[0], ch[1]]) as usize);
+            }
+        } else {
+            for ch in tlen_bytes.chunks_exact(2) {
+                tlen.push(u16::from_be_bytes([ch[0], ch[1]]) as usize);
+            }
+        }
         c.align4();
         c.tag(b"STRC")?;
         let n = c.count(4)?;
         let mut structs = Vec::with_capacity(n);
         let mut struct_of_type = vec![None; types.len()];
-        let mut by_name = HashMap::new();
+        let mut by_name = FxHashMap::with_capacity_and_hasher(n, FxBuildHasher);
         for si in 0..n {
             let ty = c.u16()?;
             let nm = c.u16()?;
             let size = *tlen.get(ty).ok_or("blend: SDNA struct type out of range")?;
-            let mut members = HashMap::new();
+            let pairs_bytes = c
+                .d
+                .get(c.pos..c.pos.checked_add(nm.saturating_mul(4)).ok_or("blend: SDNA truncated")?)
+                .ok_or("blend: SDNA truncated")?;
+            c.pos += pairs_bytes.len();
+            let mut members = FxHashMap::with_capacity_and_hasher(nm, FxBuildHasher);
             let mut offset = 0usize;
-            for _ in 0..nm {
-                let mty = c.u16()?;
-                let mname = c.u16()?;
-                let decl = names.get(mname).ok_or("blend: SDNA member name out of range")?;
-                let tname = types.get(mty).ok_or("blend: SDNA member type out of range")?;
-                let (base, is_ptr, len) = parse_decl(decl).ok_or("blend: SDNA bad member name")?;
+            for ch in pairs_bytes.chunks_exact(4) {
+                let (mty, mname) = if !e.big {
+                    (u16::from_le_bytes([ch[0], ch[1]]) as usize, u16::from_le_bytes([ch[2], ch[3]]) as usize)
+                } else {
+                    (u16::from_be_bytes([ch[0], ch[1]]) as usize, u16::from_be_bytes([ch[2], ch[3]]) as usize)
+                };
+                if mname >= names.len() {
+                    return Err("blend: SDNA member name out of range".into());
+                }
+                if mty >= types.len() {
+                    return Err("blend: SDNA member type out of range".into());
+                }
+                let (bstart, bend, is_ptr, len) = parsed_names[mname].ok_or("blend: SDNA bad member name")?;
+                let base = &names[mname][bstart..bend];
                 let elem = if is_ptr { ptr_size } else { tlen[mty] };
                 let total = elem.checked_mul(len).ok_or("blend: SDNA member too large")?;
-                let prim = if is_ptr { Prim::Other } else { prim_of(tname) };
-                members.entry(base).or_insert(Member { ty: mty, prim, is_ptr, len, elem, offset });
+                let prim = if is_ptr { Prim::Other } else { type_prims[mty] };
+                if !members.contains_key(base) {
+                    members.insert(base.to_owned(), Member { ty: mty, prim, is_ptr, len, elem, offset });
+                }
                 offset = offset.checked_add(total).ok_or("blend: SDNA struct too large")?;
             }
             if offset > size {
                 return Err(format!("blend: SDNA struct {} larger than its declared size", types[ty]));
             }
             struct_of_type[ty] = Some(si);
-            by_name.entry(types[ty].clone()).or_insert(si);
-            structs.push(StructDef { name: types[ty].clone(), size, members });
+            let sname = types[ty].as_ref();
+            if !by_name.contains_key(sname) {
+                by_name.insert(sname.to_owned(), si);
+            }
+            structs.push(StructDef { name: sname.to_owned(), size, members });
         }
         Ok(Sdna { structs, struct_of_type, by_name })
     }
@@ -615,7 +762,7 @@ struct BlendFile<'a> {
     ptr_size: usize,
     blocks: Vec<Block<'a>>,
     sdna: Sdna,
-    by_ptr: HashMap<u64, usize>,
+    by_ptr: FxHashMap<u64, usize>,
 }
 
 /// Parse an ASCII decimal field.
@@ -656,7 +803,7 @@ impl<'a> BlendFile<'a> {
             }
         };
         let e = Endian { big };
-        let mut blocks = Vec::new();
+        let mut blocks = Vec::with_capacity((d.len() / 512).min(4096));
         let mut dna = None;
         loop {
             let trunc = || "blend: truncated file (no ENDB block)".to_string();
@@ -690,7 +837,7 @@ impl<'a> BlendFile<'a> {
             blocks.push(Block { code, sdna: sdna as usize, old, nr: nr as usize, data });
         }
         let sdna = Sdna::parse(dna.ok_or("blend: no DNA1 block")?, e, ptr_size)?;
-        let mut by_ptr = HashMap::new();
+        let mut by_ptr = FxHashMap::with_capacity_and_hasher(blocks.len(), FxBuildHasher);
         for (i, b) in blocks.iter().enumerate() {
             if b.old != 0 && &b.code != b"DNA1" {
                 by_ptr.entry(b.old).or_insert(i);
@@ -699,6 +846,7 @@ impl<'a> BlendFile<'a> {
         Ok(BlendFile { e, ptr_size, blocks, sdna, by_ptr })
     }
 
+    #[inline]
     fn block(&self, ptr: u64) -> Option<&Block<'a>> {
         if ptr == 0 {
             return None;
@@ -707,26 +855,31 @@ impl<'a> BlendFile<'a> {
     }
 
     /// First of `names` that the file's SDNA defines.
+    #[inline]
     fn struct_idx(&self, names: &[&str]) -> Option<usize> {
         names.iter().find_map(|n| self.sdna.by_name.get(*n).copied())
     }
 
+    #[inline]
     fn view(&self, s: usize, data: &'a [u8]) -> Option<View<'_, 'a>> {
         let size = self.sdna.structs.get(s)?.size;
         Some(View { f: self, s, data: data.get(..size)? })
     }
 
     /// View of block `b` as its own SDNA struct (element 0).
+    #[inline]
     fn block_view(&self, b: &Block<'a>) -> Option<View<'_, 'a>> {
         self.view(b.sdna, b.data)
     }
 
     /// The struct a pointer refers to, read as the first known type of `names`.
+    #[inline]
     fn view_ptr(&self, ptr: u64, names: &[&str]) -> Option<View<'_, 'a>> {
         self.view(self.struct_idx(names)?, self.block(ptr)?.data)
     }
 
     /// The block at `ptr` read as its own SDNA struct, whatever that is.
+    #[inline]
     fn view_own(&self, ptr: u64) -> Option<View<'_, 'a>> {
         self.block_view(self.block(ptr)?)
     }
@@ -744,15 +897,21 @@ impl<'a> BlendFile<'a> {
             return None;
         }
         let data = self.raw_array(ptr, size, n)?;
-        (0..n).map(|i| self.view(s, &data[i * size..])).collect()
+        let mut out = Vec::with_capacity(n);
+        for chunk in data.chunks_exact(size) {
+            out.push(View { f: self, s, data: chunk });
+        }
+        Some(out)
     }
 
     /// `n * elem` bytes at `ptr`, if the block is large enough.
+    #[inline]
     fn raw_array(&self, ptr: u64, elem: usize, n: usize) -> Option<&'a [u8]> {
         let need = elem.checked_mul(n)?;
         self.block(ptr)?.data.get(..need)
     }
 
+    #[inline]
     fn read_ptr(&self, d: &[u8], off: usize) -> Option<u64> {
         if self.ptr_size == 4 {
             self.e.u32(d, off).map(u64::from)
@@ -763,25 +922,46 @@ impl<'a> BlendFile<'a> {
 
     /// An array of `n` pointers stored at `ptr`.
     fn ptr_array(&self, ptr: u64, n: usize) -> Vec<u64> {
-        match self.raw_array(ptr, self.ptr_size, n) {
-            Some(d) => (0..n).filter_map(|i| self.read_ptr(d, i * self.ptr_size)).collect(),
-            None => Vec::new(),
+        let Some(d) = self.raw_array(ptr, self.ptr_size, n) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(n);
+        if self.ptr_size == 8 {
+            if !self.e.big {
+                for c in d.chunks_exact(8) {
+                    out.push(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+                }
+            } else {
+                for c in d.chunks_exact(8) {
+                    out.push(u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+                }
+            }
+        } else if !self.e.big {
+            for c in d.chunks_exact(4) {
+                out.push(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u64);
+            }
+        } else {
+            for c in d.chunks_exact(4) {
+                out.push(u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as u64);
+            }
         }
+        out
     }
 
     /// Follow a `ListBase` (`first` pointer, `next` links) of structs `names`.
     fn list(&self, lb: Option<View<'_, 'a>>, names: &[&str]) -> Vec<View<'_, 'a>> {
         let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let Some(s) = self.struct_idx(names) else { return out };
+        let sd = &self.sdna.structs[s];
+        let size = sd.size;
+        let next_off = sd.members.get("next").filter(|m| m.is_ptr).map(|m| m.offset);
+        let mut seen = FxHashSet::with_hasher(FxBuildHasher);
         let mut p = lb.map_or(0, |l| l.ptr("first"));
         while p != 0 && seen.insert(p) && out.len() < 100_000 {
-            match self.view_ptr(p, names) {
-                Some(v) => {
-                    p = v.ptr("next");
-                    out.push(v);
-                }
-                None => break,
-            }
+            let Some(blk) = self.block(p) else { break };
+            let Some(data) = blk.data.get(..size) else { break };
+            p = next_off.and_then(|off| self.read_ptr(data, off)).unwrap_or(0);
+            out.push(View { f: self, s, data });
         }
         out
     }
@@ -804,13 +984,16 @@ struct View<'f, 'a> {
 }
 
 impl<'f, 'a> View<'f, 'a> {
+    #[inline]
     fn member(&self, name: &str) -> Option<&'f Member> {
         self.f.sdna.structs[self.s].members.get(name)
     }
+    #[inline]
     fn has(&self, name: &str) -> bool {
         self.member(name).is_some()
     }
     /// Element `i` of a numeric member.
+    #[inline]
     fn num_at(&self, name: &str, i: usize) -> Option<f64> {
         let m = self.member(name)?;
         if m.is_ptr || i >= m.len {
@@ -818,26 +1001,49 @@ impl<'f, 'a> View<'f, 'a> {
         }
         self.f.e.prim(self.data, m.offset + i * m.elem, m.prim)
     }
+    #[inline]
     fn num(&self, name: &str) -> Option<f64> {
         self.num_at(name, 0)
     }
     /// First of several alternative member names.
+    #[inline]
     fn num_any(&self, names: &[&str]) -> Option<f64> {
         names.iter().find_map(|n| self.num(n))
     }
+    #[inline]
     fn f32(&self, name: &str) -> Option<f32> {
         self.num(name).map(|v| v as f32)
     }
+    #[inline]
     fn vec<const N: usize>(&self, name: &str) -> Option<[f32; N]> {
-        let mut a = [0.0; N];
+        let m = self.member(name)?;
+        if m.is_ptr || N > m.len {
+            return None;
+        }
+        let mut a = [0.0f32; N];
+        if m.prim == Prim::F32 && m.elem == 4 {
+            let s = self.data.get(m.offset..m.offset.checked_add(N * 4)?)?;
+            if !self.f.e.big {
+                for (dst, c) in a.iter_mut().zip(s.chunks_exact(4)) {
+                    *dst = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                }
+            } else {
+                for (dst, c) in a.iter_mut().zip(s.chunks_exact(4)) {
+                    *dst = f32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+                }
+            }
+            return Some(a);
+        }
         for (i, x) in a.iter_mut().enumerate() {
-            *x = self.num_at(name, i)? as f32;
+            *x = self.f.e.prim(self.data, m.offset + i * m.elem, m.prim)? as f32;
         }
         Some(a)
     }
+    #[inline]
     fn vec3(&self, name: &str) -> Option<Vec3> {
         self.vec::<3>(name).map(Vec3::from_array)
     }
+    #[inline]
     fn ptr(&self, name: &str) -> u64 {
         match self.member(name) {
             Some(m) if m.is_ptr => self.f.read_ptr(self.data, m.offset).unwrap_or(0),
@@ -883,14 +1089,14 @@ struct Render {
 struct Importer<'f, 'a> {
     f: &'f BlendFile<'a>,
     scene: Scene,
-    materials: HashMap<u64, usize>,
-    meshes: HashMap<u64, usize>,
-    armatures: HashMap<u64, usize>,
-    lattices: HashMap<u64, usize>,
-    gpencils: HashMap<u64, usize>,
+    materials: FxHashMap<u64, usize>,
+    meshes: FxHashMap<u64, usize>,
+    armatures: FxHashMap<u64, usize>,
+    lattices: FxHashMap<u64, usize>,
+    gpencils: FxHashMap<u64, usize>,
     /// Imported `IM` and `NT` blocks by old address.
-    images: HashMap<u64, usize>,
-    groups: HashMap<u64, usize>,
+    images: FxHashMap<u64, usize>,
+    groups: FxHashMap<u64, usize>,
     render: Render,
     actions: Vec<BlendAction>,
 }
@@ -900,33 +1106,54 @@ impl<'f, 'a> Importer<'f, 'a> {
         Importer {
             f,
             scene: Scene::new(),
-            materials: HashMap::new(),
-            meshes: HashMap::new(),
-            armatures: HashMap::new(),
-            images: HashMap::new(),
-            groups: HashMap::new(),
-            lattices: HashMap::new(),
-            gpencils: HashMap::new(),
+            materials: FxHashMap::with_hasher(FxBuildHasher),
+            meshes: FxHashMap::with_hasher(FxBuildHasher),
+            armatures: FxHashMap::with_hasher(FxBuildHasher),
+            images: FxHashMap::with_hasher(FxBuildHasher),
+            groups: FxHashMap::with_hasher(FxBuildHasher),
+            lattices: FxHashMap::with_hasher(FxBuildHasher),
+            gpencils: FxHashMap::with_hasher(FxBuildHasher),
             render: Render { width: 1920.0, height: 1080.0 },
             actions: Vec::new(),
         }
     }
 
-    /// Every ID block with a two-letter `code`, with its old address.
-    fn id_blocks(&self, code: &[u8; 2]) -> Vec<(u64, View<'f, 'a>)> {
-        self.f
-            .blocks
-            .iter()
-            .filter(|b| b.code[..2] == code[..] && b.code[2] == 0 && b.nr >= 1)
-            .filter_map(|b| Some((b.old, self.f.block_view(b)?)))
-            .collect()
-    }
-
     fn run(mut self) -> Result<(Scene, Vec<BlendAction>), String> {
         let f = self.f;
+        // Single pass over BHead blocks to collect GLOB, first SC, MA, and OB blocks.
+        let mut glob_block = None;
+        let mut first_sc = None;
+        let mut ma_blocks = Vec::new();
+        let mut ob_blocks = Vec::new();
+        for b in &f.blocks {
+            if &b.code == b"GLOB" {
+                if glob_block.is_none() {
+                    glob_block = Some(b);
+                }
+            } else if b.code[2] == 0 && b.nr >= 1 {
+                match [b.code[0], b.code[1]] {
+                    [b'S', b'C'] => {
+                        if first_sc.is_none() {
+                            first_sc = f.block_view(b);
+                        }
+                    }
+                    [b'M', b'A'] => {
+                        if let Some(v) = f.block_view(b) {
+                            ma_blocks.push((b.old, v));
+                        }
+                    }
+                    [b'O', b'B'] => {
+                        if let Some(v) = f.block_view(b) {
+                            ob_blocks.push((b.old, v));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         // Current scene: FileGlobal.curscene, else the first SC block.
-        let glob = f.blocks.iter().find(|b| &b.code == b"GLOB").and_then(|b| f.view(f.struct_idx(&["FileGlobal"])?, b.data));
-        let sc = f.view_ptr(glob.map_or(0, |g| g.ptr("curscene")), &["Scene"]).or_else(|| self.id_blocks(b"SC").into_iter().next().map(|(_, v)| v));
+        let glob = glob_block.and_then(|b| f.view(f.struct_idx(&["FileGlobal"])?, b.data));
+        let sc = f.view_ptr(glob.map_or(0, |g| g.ptr("curscene")), &["Scene"]).or(first_sc);
         let mut camera_ptr = 0;
         if let Some(sc) = sc {
             self.scene.name = sc.id_name();
@@ -953,7 +1180,7 @@ impl<'f, 'a> Importer<'f, 'a> {
             }
         }
 
-        for (old, ma) in self.id_blocks(b"MA") {
+        for (old, ma) in ma_blocks {
             // Grease Pencil materials belong to their bGPdata.
             if ma.ptr("gp_style") != 0 {
                 continue;
@@ -964,9 +1191,9 @@ impl<'f, 'a> Importer<'f, 'a> {
         }
 
         // Objects, then parents once every object has an index.
-        let mut by_ptr = HashMap::new();
-        let mut pending = Vec::new();
-        for (old, ob) in self.id_blocks(b"OB") {
+        let mut by_ptr = HashMap::with_capacity(ob_blocks.len());
+        let mut pending = Vec::with_capacity(ob_blocks.len());
+        for (old, ob) in ob_blocks {
             let idx = self.object(&ob)?;
             by_ptr.insert(old, idx);
             pending.push((idx, ob));
@@ -1430,23 +1657,68 @@ fn fcurve(f: &BlendFile<'_>, fc: &View<'_, '_>) -> Option<BlendFCurve> {
         return None;
     }
     let index = count(fc.num("array_index").unwrap_or(0.0));
+    if index >= 4 {
+        return None;
+    }
     let n = count(fc.num("totvert").unwrap_or(0.0));
-    let keys: Vec<BlendKey> = if let Some(bz) = f.view_array(fc.ptr("bezt"), &["BezTriple"], n) {
-        // vec[3][3]: left handle, key, right handle.
-        bz.iter()
-            .filter_map(|b| {
-                let v = |k: usize| b.num_at("vec", k).map(|x| x as f32);
-                let handles = (|| Some([[v(0)?, v(1)?], [v(6)?, v(7)?]]))();
-                Some(BlendKey { frame: v(3)?, value: v(4)?, interpolation: b.num("ipo").unwrap_or(2.0) as u8, handles })
-            })
-            .collect()
-    } else if let Some(pts) = f.view_array(fc.ptr("fpt"), &["FPoint"], n) {
-        pts.iter().filter_map(|p| Some(BlendKey { frame: p.num_at("vec", 0)? as f32, value: p.num_at("vec", 1)? as f32, interpolation: INTERP_LINEAR, handles: None })).collect()
-    } else {
-        Vec::new()
-    };
-    let keys: Vec<BlendKey> = keys.into_iter().filter(|k| k.frame.is_finite() && k.value.is_finite()).collect();
-    (!keys.is_empty() && index < 4).then_some(BlendFCurve { path, index, keys })
+    let mut keys = Vec::new();
+    let bezt_ptr = fc.ptr("bezt");
+    if let Some((size, vec_m, ipo_m)) = f.struct_idx(&["BezTriple"]).and_then(|s| {
+        let sd = &f.sdna.structs[s];
+        let vm = sd.members.get("vec").filter(|m| !m.is_ptr && m.len >= 8)?;
+        let im = sd.members.get("ipo").filter(|m| !m.is_ptr);
+        (sd.size > 0).then_some((sd.size, vm, im))
+    }) {
+        if let Some(raw) = f.raw_array(bezt_ptr, size, n) {
+            keys.reserve(n);
+            let e = f.e;
+            for ch in raw.chunks_exact(size) {
+                let (v0, v1, v3, v4, v6, v7) = if vec_m.prim == Prim::F32 && vec_m.elem == 4 {
+                    let base = vec_m.offset;
+                    let (Some(v3), Some(v4)) = (e.f32(ch, base + 12), e.f32(ch, base + 16)) else { continue };
+                    (e.f32(ch, base), e.f32(ch, base + 4), v3, v4, e.f32(ch, base + 24), e.f32(ch, base + 28))
+                } else {
+                    let v = |k: usize| e.prim(ch, vec_m.offset + k * vec_m.elem, vec_m.prim).map(|x| x as f32);
+                    let (Some(v3), Some(v4)) = (v(3), v(4)) else { continue };
+                    (v(0), v(1), v3, v4, v(6), v(7))
+                };
+                if !v3.is_finite() || !v4.is_finite() {
+                    continue;
+                }
+                let handles = match (v0, v1, v6, v7) {
+                    (Some(a), Some(b), Some(c), Some(d)) => Some([[a, b], [c, d]]),
+                    _ => None,
+                };
+                let ipo = ipo_m.and_then(|m| e.prim(ch, m.offset, m.prim)).unwrap_or(2.0) as u8;
+                keys.push(BlendKey { frame: v3, value: v4, interpolation: ipo, handles });
+            }
+        }
+    }
+    if keys.is_empty() {
+        let fpt_ptr = fc.ptr("fpt");
+        if let Some((size, vec_m)) = f.struct_idx(&["FPoint"]).and_then(|s| {
+            let sd = &f.sdna.structs[s];
+            let vm = sd.members.get("vec").filter(|m| !m.is_ptr && m.len >= 2)?;
+            (sd.size > 0).then_some((sd.size, vm))
+        }) {
+            if let Some(raw) = f.raw_array(fpt_ptr, size, n) {
+                keys.reserve(n);
+                let e = f.e;
+                for ch in raw.chunks_exact(size) {
+                    let (Some(frame), Some(value)) = (
+                        e.prim(ch, vec_m.offset, vec_m.prim).map(|x| x as f32),
+                        e.prim(ch, vec_m.offset + vec_m.elem, vec_m.prim).map(|x| x as f32),
+                    ) else {
+                        continue;
+                    };
+                    if frame.is_finite() && value.is_finite() {
+                        keys.push(BlendKey { frame, value, interpolation: INTERP_LINEAR, handles: None });
+                    }
+                }
+            }
+        }
+    }
+    (!keys.is_empty()).then_some(BlendFCurve { path, index, keys })
 }
 
 /// The object's modifier stack (`Object.modifiers`, a ListBase of
@@ -1821,19 +2093,29 @@ fn layers(f: &BlendFile<'_>, me: &View<'_, '_>, names: &[&str]) -> Vec<Layer> {
     let Some(cd) = names.iter().find_map(|n| me.sub(n)) else { return Vec::new() };
     let n = count(cd.num("totlayer").unwrap_or(0.0));
     let Some(s) = f.struct_idx(&["CustomDataLayer"]) else { return Vec::new() };
-    let size = f.sdna.structs[s].size;
+    let sd = &f.sdna.structs[s];
+    let size = sd.size;
+    if size == 0 {
+        return Vec::new();
+    }
     let ptr = cd.ptr("layers");
     let Some(block) = f.block(ptr) else { return Vec::new() };
-    let n = n.min(block.data.len() / size.max(1));
-    (0..n)
-        .filter_map(|i| f.view(s, &block.data[i * size..]))
-        .map(|l| Layer {
-            ty: l.num("type").unwrap_or(-1.0) as i64,
-            name: l.string("name").unwrap_or_default(),
-            active_rnd: count(l.num("active_rnd").unwrap_or(0.0)),
-            data: l.ptr("data"),
-        })
-        .collect()
+    let n = n.min(block.data.len() / size);
+    let ty_m = sd.members.get("type").filter(|m| !m.is_ptr);
+    let name_m = sd.members.get("name").filter(|m| !m.is_ptr && m.elem == 1);
+    let ar_m = sd.members.get("active_rnd").filter(|m| !m.is_ptr);
+    let data_m = sd.members.get("data").filter(|m| m.is_ptr);
+    let e = f.e;
+    let mut out = Vec::with_capacity(n);
+    for ch in block.data[..n * size].chunks_exact(size) {
+        out.push(Layer {
+            ty: ty_m.and_then(|m| e.prim(ch, m.offset, m.prim)).unwrap_or(-1.0) as i64,
+            name: name_m.and_then(|m| ch.get(m.offset..m.offset + m.len)).map(c_string).unwrap_or_default(),
+            active_rnd: count(ar_m.and_then(|m| e.prim(ch, m.offset, m.prim)).unwrap_or(0.0)),
+            data: data_m.and_then(|m| f.read_ptr(ch, m.offset)).unwrap_or(0),
+        });
+    }
+    out
 }
 
 fn named<'l>(ls: &'l [Layer], name: &str) -> Option<&'l Layer> {
@@ -1843,9 +2125,255 @@ fn typed(ls: &[Layer], ty: i64) -> Option<&Layer> {
     ls.iter().find(|l| l.ty == ty && l.data != 0)
 }
 
-/// `n` items decoded by `read` at a stride of `elem` bytes.
-fn read_items<T>(data: &[u8], n: usize, elem: usize, read: impl Fn(&[u8]) -> Option<T>) -> Option<Vec<T>> {
-    (0..n).map(|i| read(data.get(i * elem..)?)).collect()
+/// Compact open-addressed edge set keyed by packed `(min(a,b), max(a,b))`.
+struct EdgeSet {
+    slots: Vec<u64>,
+    len: usize,
+    mask: usize,
+}
+
+impl EdgeSet {
+    fn with_capacity(cap: usize) -> Self {
+        let size = cap.saturating_mul(2).max(16).next_power_of_two();
+        Self { slots: vec![u64::MAX; size], len: 0, mask: size - 1 }
+    }
+    #[inline]
+    fn pack(a: u32, b: u32) -> u64 {
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        ((lo as u64) << 32) | (hi as u64)
+    }
+    #[inline]
+    fn hash(key: u64, mask: usize) -> usize {
+        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask
+    }
+    fn grow(&mut self) {
+        let new_size = self.slots.len() * 2;
+        let new_mask = new_size - 1;
+        let mut new_slots = vec![u64::MAX; new_size];
+        for &k in &self.slots {
+            if k != u64::MAX {
+                let mut idx = Self::hash(k, new_mask);
+                while new_slots[idx] != u64::MAX {
+                    idx = (idx + 1) & new_mask;
+                }
+                new_slots[idx] = k;
+            }
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+    }
+    #[inline]
+    fn insert(&mut self, a: u32, b: u32) {
+        let key = Self::pack(a, b);
+        if key == u64::MAX {
+            return;
+        }
+        if (self.len + 1) * 2 >= self.slots.len() {
+            self.grow();
+        }
+        let mut idx = Self::hash(key, self.mask);
+        loop {
+            let cur = self.slots[idx];
+            if cur == key {
+                return;
+            }
+            if cur == u64::MAX {
+                self.slots[idx] = key;
+                self.len += 1;
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+    #[inline]
+    fn contains(&self, a: u32, b: u32) -> bool {
+        let key = Self::pack(a, b);
+        if key == u64::MAX {
+            return false;
+        }
+        let mut idx = Self::hash(key, self.mask);
+        loop {
+            let cur = self.slots[idx];
+            if cur == key {
+                return true;
+            }
+            if cur == u64::MAX {
+                return false;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+}
+
+/// Bulk-decode `n` tightly packed `f32x3` vertices.
+fn decode_vec3_packed(e: Endian, d: &[u8], n: usize) -> Vec<Vec3> {
+    let mut out = Vec::with_capacity(n);
+    if !e.big {
+        for c in d.chunks_exact(12) {
+            out.push(Vec3::new(
+                f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                f32::from_le_bytes([c[8], c[9], c[10], c[11]]),
+            ));
+        }
+    } else {
+        for c in d.chunks_exact(12) {
+            out.push(Vec3::new(
+                f32::from_be_bytes([c[0], c[1], c[2], c[3]]),
+                f32::from_be_bytes([c[4], c[5], c[6], c[7]]),
+                f32::from_be_bytes([c[8], c[9], c[10], c[11]]),
+            ));
+        }
+    }
+    out
+}
+
+/// Direct raw-byte source for per-corner vertex indices (avoids intermediate `Vec<i64>`).
+enum CornerVertSource<'a> {
+    RawI32(&'a [u8]),
+    StructI32 { data: &'a [u8], size: usize, offset: usize },
+    StructGeneric { data: &'a [u8], size: usize, offset: usize, prim: Prim },
+}
+
+impl<'a> CornerVertSource<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        match *self {
+            CornerVertSource::RawI32(d) => d.len() / 4,
+            CornerVertSource::StructI32 { data, size, .. } | CornerVertSource::StructGeneric { data, size, .. } => data.len() / size,
+        }
+    }
+    #[inline]
+    fn read_range(&self, e: Endian, start: usize, end: usize, nv: usize) -> Result<Vec<u32>, String> {
+        let len = end - start;
+        let mut out = Vec::with_capacity(len);
+        match *self {
+            CornerVertSource::RawI32(d) => {
+                let slice = &d[start * 4..end * 4];
+                if !e.big {
+                    for c in slice.chunks_exact(4) {
+                        let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                        if v >= 0 && (v as usize) < nv {
+                            out.push(v as u32);
+                        } else {
+                            return Err(format!("vertex index {v} out of range"));
+                        }
+                    }
+                } else {
+                    for c in slice.chunks_exact(4) {
+                        let v = i32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+                        if v >= 0 && (v as usize) < nv {
+                            out.push(v as u32);
+                        } else {
+                            return Err(format!("vertex index {v} out of range"));
+                        }
+                    }
+                }
+            }
+            CornerVertSource::StructI32 { data, size, offset } => {
+                let slice = &data[start * size..end * size];
+                if !e.big {
+                    for c in slice.chunks_exact(size) {
+                        let v = i32::from_le_bytes([c[offset], c[offset + 1], c[offset + 2], c[offset + 3]]);
+                        if v >= 0 && (v as usize) < nv {
+                            out.push(v as u32);
+                        } else {
+                            return Err(format!("vertex index {v} out of range"));
+                        }
+                    }
+                } else {
+                    for c in slice.chunks_exact(size) {
+                        let v = i32::from_be_bytes([c[offset], c[offset + 1], c[offset + 2], c[offset + 3]]);
+                        if v >= 0 && (v as usize) < nv {
+                            out.push(v as u32);
+                        } else {
+                            return Err(format!("vertex index {v} out of range"));
+                        }
+                    }
+                }
+            }
+            CornerVertSource::StructGeneric { data, size, offset, prim } => {
+                let slice = &data[start * size..end * size];
+                for c in slice.chunks_exact(size) {
+                    let v = e.prim(c, offset, prim).ok_or("missing or short face corners")? as i64;
+                    if v >= 0 && (v as usize) < nv {
+                        out.push(v as u32);
+                    } else {
+                        return Err(format!("vertex index {v} out of range"));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Direct raw-byte source for per-corner UVs (avoids intermediate `Vec<Vec2>`).
+enum CornerUvSource<'a> {
+    None,
+    RawF32x2(&'a [u8]),
+    StructF32x2 { data: &'a [u8], size: usize, offset: usize },
+    StructGeneric { data: &'a [u8], size: usize, offset: usize, prim: Prim, elem: usize },
+}
+
+impl<'a> CornerUvSource<'a> {
+    #[inline]
+    fn read_range(&self, e: Endian, start: usize, end: usize) -> Vec<Vec2> {
+        let len = end - start;
+        match *self {
+            CornerUvSource::None => Vec::new(),
+            CornerUvSource::RawF32x2(d) => {
+                let mut out = Vec::with_capacity(len);
+                let slice = &d[start * 8..end * 8];
+                if !e.big {
+                    for c in slice.chunks_exact(8) {
+                        out.push(Vec2::new(
+                            f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                            f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                        ));
+                    }
+                } else {
+                    for c in slice.chunks_exact(8) {
+                        out.push(Vec2::new(
+                            f32::from_be_bytes([c[0], c[1], c[2], c[3]]),
+                            f32::from_be_bytes([c[4], c[5], c[6], c[7]]),
+                        ));
+                    }
+                }
+                out
+            }
+            CornerUvSource::StructF32x2 { data, size, offset } => {
+                let mut out = Vec::with_capacity(len);
+                let slice = &data[start * size..end * size];
+                if !e.big {
+                    for c in slice.chunks_exact(size) {
+                        out.push(Vec2::new(
+                            f32::from_le_bytes([c[offset], c[offset + 1], c[offset + 2], c[offset + 3]]),
+                            f32::from_le_bytes([c[offset + 4], c[offset + 5], c[offset + 6], c[offset + 7]]),
+                        ));
+                    }
+                } else {
+                    for c in slice.chunks_exact(size) {
+                        out.push(Vec2::new(
+                            f32::from_be_bytes([c[offset], c[offset + 1], c[offset + 2], c[offset + 3]]),
+                            f32::from_be_bytes([c[offset + 4], c[offset + 5], c[offset + 6], c[offset + 7]]),
+                        ));
+                    }
+                }
+                out
+            }
+            CornerUvSource::StructGeneric { data, size, offset, prim, elem } => {
+                let mut out = Vec::with_capacity(len);
+                let slice = &data[start * size..end * size];
+                for c in slice.chunks_exact(size) {
+                    let u = e.prim(c, offset, prim).unwrap_or(0.0) as f32;
+                    let v = e.prim(c, offset + elem, prim).unwrap_or(0.0) as f32;
+                    out.push(Vec2::new(u, v));
+                }
+                out
+            }
+        }
+    }
 }
 
 fn read_mesh(f: &BlendFile<'_>, me: &View<'_, '_>) -> Result<Mesh, String> {
@@ -1861,15 +2389,49 @@ fn read_mesh(f: &BlendFile<'_>, me: &View<'_, '_>) -> Result<Mesh, String> {
         layers(f, me, &["face_data", "pdata"]),
         layers(f, me, &["corner_data", "ldata"]),
     );
-    let vec3_at = |d: &[u8]| Some(Vec3::new(e.f32(d, 0)?, e.f32(d, 4)?, e.f32(d, 8)?));
-    let i32_at = |d: &[u8]| e.i32(d, 0);
 
-    // Positions.
+    // Positions (direct bulk chunks_exact for both 4.x `position` and legacy `MVert`).
     let positions = if let Some(l) = named(&vd, "position") {
-        f.raw_array(l.data, 12, nv).and_then(|d| read_items(d, nv, 12, vec3_at))
+        f.raw_array(l.data, 12, nv).map(|d| decode_vec3_packed(e, d, nv))
     } else {
         let p = typed(&vd, CD_MVERT).map_or(me.ptr("mvert"), |l| l.data);
-        f.view_array(p, &["MVert"], nv).and_then(|vs| vs.iter().map(|v| v.vec3("co")).collect())
+        f.struct_idx(&["MVert"]).and_then(|s| {
+            let sd = &f.sdna.structs[s];
+            let co = sd.members.get("co").filter(|m| !m.is_ptr && m.len >= 3)?;
+            if sd.size == 0 {
+                return None;
+            }
+            let raw = f.raw_array(p, sd.size, nv)?;
+            let mut out = Vec::with_capacity(nv);
+            if co.prim == Prim::F32 && co.elem == 4 && co.offset.checked_add(12).is_some_and(|e| e <= sd.size) {
+                let off = co.offset;
+                if !e.big {
+                    for c in raw.chunks_exact(sd.size) {
+                        out.push(Vec3::new(
+                            f32::from_le_bytes([c[off], c[off + 1], c[off + 2], c[off + 3]]),
+                            f32::from_le_bytes([c[off + 4], c[off + 5], c[off + 6], c[off + 7]]),
+                            f32::from_le_bytes([c[off + 8], c[off + 9], c[off + 10], c[off + 11]]),
+                        ));
+                    }
+                } else {
+                    for c in raw.chunks_exact(sd.size) {
+                        out.push(Vec3::new(
+                            f32::from_be_bytes([c[off], c[off + 1], c[off + 2], c[off + 3]]),
+                            f32::from_be_bytes([c[off + 4], c[off + 5], c[off + 6], c[off + 7]]),
+                            f32::from_be_bytes([c[off + 8], c[off + 9], c[off + 10], c[off + 11]]),
+                        ));
+                    }
+                }
+            } else {
+                for c in raw.chunks_exact(sd.size) {
+                    let x = e.prim(c, co.offset, co.prim)? as f32;
+                    let y = e.prim(c, co.offset + co.elem, co.prim)? as f32;
+                    let z = e.prim(c, co.offset + co.elem * 2, co.prim)? as f32;
+                    out.push(Vec3::new(x, y, z));
+                }
+            }
+            Some(out)
+        })
     }
     .ok_or("missing or short vertex positions")?;
 
@@ -1881,101 +2443,373 @@ fn read_mesh(f: &BlendFile<'_>, me: &View<'_, '_>) -> Result<Mesh, String> {
         }
     };
 
-    // Face corners: (start, size, material, smooth) per face, plus corner vertices.
+    // Faces: stream directly from raw attribute / SDNA struct arrays without
+    // intermediate `Vec<View>`, `Vec<i64>`, or `Vec<Vec2>` buffers.
     let mut faces = Vec::new();
-    let offsets_ptr = [me.ptr("face_offset_indices"), me.ptr("poly_offset_indices")].into_iter().find(|&p| p != 0);
-    let mpoly = typed(&pd, CD_MPOLY).map_or(me.ptr("mpoly"), |l| l.data);
-    let mut polys: Vec<(usize, usize, i64, Option<bool>)> = Vec::new();
     if nf > 0 {
+        let offsets_ptr = [me.ptr("face_offset_indices"), me.ptr("poly_offset_indices")].into_iter().find(|&p| p != 0);
+        let mpoly_ptr = typed(&pd, CD_MPOLY).map_or(me.ptr("mpoly"), |l| l.data);
+
+        let resolve_corners = || -> Option<CornerVertSource<'_>> {
+            if let Some(l) = named(&ld, ".corner_vert") {
+                return f.raw_array(l.data, 4, nl).map(CornerVertSource::RawI32);
+            }
+            let p = typed(&ld, CD_MLOOP).map_or(me.ptr("mloop"), |l| l.data);
+            let s = f.struct_idx(&["MLoop"])?;
+            let sd = &f.sdna.structs[s];
+            let vm = sd.members.get("v").filter(|m| !m.is_ptr)?;
+            if sd.size == 0 || vm.offset + vm.elem > sd.size {
+                return None;
+            }
+            let raw = f.raw_array(p, sd.size, nl)?;
+            if vm.prim == Prim::I32 && vm.elem == 4 && vm.offset.checked_add(4).is_some_and(|e| e <= sd.size) {
+                Some(CornerVertSource::StructI32 { data: raw, size: sd.size, offset: vm.offset })
+            } else {
+                Some(CornerVertSource::StructGeneric { data: raw, size: sd.size, offset: vm.offset, prim: vm.prim })
+            }
+        };
+
+        let resolve_uvs = || -> CornerUvSource<'_> {
+            let uv_layers: Vec<&Layer> = ld.iter().filter(|l| l.ty == CD_PROP_FLOAT2 && !l.name.starts_with('.') && l.data != 0).collect();
+            if let Some(first) = uv_layers.first() {
+                let l = uv_layers.get(first.active_rnd).unwrap_or(first);
+                if let Some(d) = f.raw_array(l.data, 8, nl) {
+                    return CornerUvSource::RawF32x2(d);
+                }
+            } else {
+                let p = ld.iter().filter(|l| l.ty == CD_MLOOPUV && l.data != 0).collect::<Vec<_>>();
+                let p = p.first().map_or(me.ptr("mloopuv"), |first| p.get(first.active_rnd).unwrap_or(first).data);
+                if let Some(s) = f.struct_idx(&["MLoopUV"]) {
+                    let sd = &f.sdna.structs[s];
+                    if let Some(uvm) = sd.members.get("uv").filter(|m| !m.is_ptr && m.len >= 2) {
+                        if sd.size > 0 {
+                            if let Some(raw) = f.raw_array(p, sd.size, nl) {
+                                if uvm.prim == Prim::F32 && uvm.elem == 4 && uvm.offset.checked_add(8).is_some_and(|e| e <= sd.size) {
+                                    return CornerUvSource::StructF32x2 { data: raw, size: sd.size, offset: uvm.offset };
+                                }
+                                if uvm.elem.checked_mul(2).and_then(|n| uvm.offset.checked_add(n)).is_some_and(|e| e <= sd.size) {
+                                    return CornerUvSource::StructGeneric { data: raw, size: sd.size, offset: uvm.offset, prim: uvm.prim, elem: uvm.elem };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CornerUvSource::None
+        };
+
+        let mat_raw = named(&pd, "material_index").and_then(|l| f.raw_array(l.data, 4, nf));
+        let sharp = named(&pd, "sharp_face").and_then(|l| f.raw_array(l.data, 1, nf));
+
         if let Some(op) = offsets_ptr {
-            let offs = f.raw_array(op, 4, nf + 1).and_then(|d| read_items(d, nf + 1, 4, i32_at)).ok_or("short face offsets")?;
-            for w in offs.windows(2) {
-                if w[0] < 0 || w[1] < w[0] {
+            let offs_raw = f.raw_array(op, 4, nf + 1).ok_or("short face offsets")?;
+            let corners = match resolve_corners() {
+                Some(c) => c,
+                None => {
+                    // Preserve exact error precedence if offsets themselves are bad.
+                    let mut prev = e.i32(offs_raw, 0).ok_or("short face offsets")?;
+                    for c in offs_raw[4..].chunks_exact(4) {
+                        let cur = if !e.big { i32::from_le_bytes([c[0], c[1], c[2], c[3]]) } else { i32::from_be_bytes([c[0], c[1], c[2], c[3]]) };
+                        if prev < 0 || cur < prev {
+                            return Err("bad face offsets".into());
+                        }
+                        prev = cur;
+                    }
+                    return Err("missing or short face corners".into());
+                }
+            };
+            let uvs = resolve_uvs();
+            let corner_len = corners.len();
+            faces.reserve(nf);
+            let mut prev = if !e.big {
+                i32::from_le_bytes([offs_raw[0], offs_raw[1], offs_raw[2], offs_raw[3]])
+            } else {
+                i32::from_be_bytes([offs_raw[0], offs_raw[1], offs_raw[2], offs_raw[3]])
+            };
+            for (i, c) in offs_raw[4..].chunks_exact(4).enumerate() {
+                let cur = if !e.big {
+                    i32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    i32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                };
+                if prev < 0 || cur < prev {
                     return Err("bad face offsets".into());
                 }
-                polys.push((w[0] as usize, (w[1] - w[0]) as usize, 0, None));
-            }
-        } else if let Some(ps) = f.view_array(mpoly, &["MPoly"], nf) {
-            for p in ps {
-                let start = p.num("loopstart").unwrap_or(-1.0);
-                let len = p.num("totloop").unwrap_or(-1.0);
-                if start < 0.0 || len < 0.0 {
-                    return Err("bad polygon".into());
+                let start = prev as usize;
+                let end = cur as usize;
+                prev = cur;
+                if end > corner_len {
+                    return Err("face corners out of range".into());
                 }
-                let smooth = p.num("flag").map(|fl| fl as i64 & 1 != 0);
-                polys.push((start as usize, len as usize, p.num("mat_nr").unwrap_or(0.0) as i64, smooth));
+                let verts = corners.read_range(e, start, end, nv)?;
+                let uv = uvs.read_range(e, start, end);
+                let material = match mat_raw {
+                    Some(mr) => {
+                        let o = i * 4;
+                        let m = if !e.big {
+                            i32::from_le_bytes([mr[o], mr[o + 1], mr[o + 2], mr[o + 3]]) as i64
+                        } else {
+                            i32::from_be_bytes([mr[o], mr[o + 1], mr[o + 2], mr[o + 3]]) as i64
+                        };
+                        m.clamp(0, u16::MAX as i64) as u16
+                    }
+                    None => 0,
+                };
+                let smooth = match sharp {
+                    Some(s) => s[i] == 0,
+                    None => true,
+                };
+                faces.push(Face { verts, uvs: uv, material, smooth });
+            }
+        } else if let Some((size, raw, ls_m, tl_m, mat_m, flag_m)) = f.struct_idx(&["MPoly"]).and_then(|s| {
+            let sd = &f.sdna.structs[s];
+            if sd.size == 0 {
+                return None;
+            }
+            let raw = f.raw_array(mpoly_ptr, sd.size, nf)?;
+            Some((
+                sd.size,
+                raw,
+                sd.members.get("loopstart").filter(|m| !m.is_ptr),
+                sd.members.get("totloop").filter(|m| !m.is_ptr),
+                sd.members.get("mat_nr").filter(|m| !m.is_ptr),
+                sd.members.get("flag").filter(|m| !m.is_ptr),
+            ))
+        }) {
+            let corners = match resolve_corners() {
+                Some(c) => c,
+                None => {
+                    for ch in raw.chunks_exact(size) {
+                        let start = ls_m.and_then(|m| e.prim(ch, m.offset, m.prim)).unwrap_or(-1.0);
+                        let len = tl_m.and_then(|m| e.prim(ch, m.offset, m.prim)).unwrap_or(-1.0);
+                        if start < 0.0 || len < 0.0 {
+                            return Err("bad polygon".into());
+                        }
+                    }
+                    return Err("missing or short face corners".into());
+                }
+            };
+            let uvs = resolve_uvs();
+            let corner_len = corners.len();
+            faces.reserve(nf);
+            let fast_ls = ls_m.filter(|m| m.prim == Prim::I32 && m.elem == 4 && m.offset.checked_add(4).is_some_and(|e| e <= size)).map(|m| m.offset);
+            let fast_tl = tl_m.filter(|m| m.prim == Prim::I32 && m.elem == 4 && m.offset.checked_add(4).is_some_and(|e| e <= size)).map(|m| m.offset);
+            let fast_mat = mat_m.filter(|m| m.prim == Prim::I16 && m.elem == 2 && m.offset.checked_add(2).is_some_and(|e| e <= size)).map(|m| m.offset);
+            let fast_flag_i16 = flag_m.filter(|m| m.prim == Prim::I16 && m.elem == 2 && m.offset.checked_add(2).is_some_and(|e| e <= size)).map(|m| m.offset);
+            let fast_flag_u8 = flag_m.filter(|m| m.prim == Prim::U8 && m.elem == 1 && m.offset.checked_add(1).is_some_and(|e| e <= size)).map(|m| m.offset);
+            for (i, ch) in raw.chunks_exact(size).enumerate() {
+                let (start_i, len_i) = match (fast_ls, fast_tl) {
+                    (Some(lo), Some(to)) => {
+                        let (s, l) = if !e.big {
+                            (
+                                i32::from_le_bytes([ch[lo], ch[lo + 1], ch[lo + 2], ch[lo + 3]]) as i64,
+                                i32::from_le_bytes([ch[to], ch[to + 1], ch[to + 2], ch[to + 3]]) as i64,
+                            )
+                        } else {
+                            (
+                                i32::from_be_bytes([ch[lo], ch[lo + 1], ch[lo + 2], ch[lo + 3]]) as i64,
+                                i32::from_be_bytes([ch[to], ch[to + 1], ch[to + 2], ch[to + 3]]) as i64,
+                            )
+                        };
+                        if s < 0 || l < 0 {
+                            return Err("bad polygon".into());
+                        }
+                        (s as usize, l as usize)
+                    }
+                    _ => {
+                        let start = ls_m.and_then(|m| e.prim(ch, m.offset, m.prim)).unwrap_or(-1.0);
+                        let len = tl_m.and_then(|m| e.prim(ch, m.offset, m.prim)).unwrap_or(-1.0);
+                        if start < 0.0 || len < 0.0 {
+                            return Err("bad polygon".into());
+                        }
+                        (start as usize, len as usize)
+                    }
+                };
+                let end = start_i.checked_add(len_i).filter(|&end| end <= corner_len).ok_or("face corners out of range")?;
+                let verts = corners.read_range(e, start_i, end, nv)?;
+                let uv = uvs.read_range(e, start_i, end);
+                let material = match mat_raw {
+                    Some(mr) => {
+                        let o = i * 4;
+                        let m = if !e.big {
+                            i32::from_le_bytes([mr[o], mr[o + 1], mr[o + 2], mr[o + 3]]) as i64
+                        } else {
+                            i32::from_be_bytes([mr[o], mr[o + 1], mr[o + 2], mr[o + 3]]) as i64
+                        };
+                        m.clamp(0, u16::MAX as i64) as u16
+                    }
+                    None => {
+                        let mat_nr = if let Some(mo) = fast_mat {
+                            if !e.big {
+                                i16::from_le_bytes([ch[mo], ch[mo + 1]]) as i64
+                            } else {
+                                i16::from_be_bytes([ch[mo], ch[mo + 1]]) as i64
+                            }
+                        } else {
+                            mat_m.and_then(|m| e.prim(ch, m.offset, m.prim)).unwrap_or(0.0) as i64
+                        };
+                        mat_nr.clamp(0, u16::MAX as i64) as u16
+                    }
+                };
+                let smooth = match sharp {
+                    Some(s) => s[i] == 0,
+                    None => {
+                        if let Some(fo) = fast_flag_i16 {
+                            let fl = if !e.big { i16::from_le_bytes([ch[fo], ch[fo + 1]]) } else { i16::from_be_bytes([ch[fo], ch[fo + 1]]) };
+                            fl & 1 != 0
+                        } else if let Some(fo) = fast_flag_u8 {
+                            ch[fo] & 1 != 0
+                        } else {
+                            flag_m.and_then(|m| e.prim(ch, m.offset, m.prim)).map_or(true, |fl| fl as i64 & 1 != 0)
+                        }
+                    }
+                };
+                faces.push(Face { verts, uvs: uv, material, smooth });
             }
         } else {
             return Err("missing faces".into());
         }
-    }
-    if !polys.is_empty() {
-        let corner_verts: Vec<i64> = if let Some(l) = named(&ld, ".corner_vert") {
-            f.raw_array(l.data, 4, nl).and_then(|d| read_items(d, nl, 4, i32_at)).map(|v| v.into_iter().map(i64::from).collect())
-        } else {
-            let p = typed(&ld, CD_MLOOP).map_or(me.ptr("mloop"), |l| l.data);
-            f.view_array(p, &["MLoop"], nl).and_then(|ls| ls.iter().map(|l| l.num("v").map(|v| v as i64)).collect())
-        }
-        .ok_or("missing or short face corners")?;
-
-        // UVs: the active float2 corner attribute, else MLoopUV.
-        let uv_layers: Vec<&Layer> = ld.iter().filter(|l| l.ty == CD_PROP_FLOAT2 && !l.name.starts_with('.') && l.data != 0).collect();
-        let uvs: Option<Vec<Vec2>> = if let Some(first) = uv_layers.first() {
-            let l = uv_layers.get(first.active_rnd).unwrap_or(first);
-            f.raw_array(l.data, 8, nl).and_then(|d| read_items(d, nl, 8, |d| Some(Vec2::new(e.f32(d, 0)?, e.f32(d, 4)?))))
-        } else {
-            let p = ld.iter().filter(|l| l.ty == CD_MLOOPUV && l.data != 0).collect::<Vec<_>>();
-            let p = p.first().map_or(me.ptr("mloopuv"), |first| p.get(first.active_rnd).unwrap_or(first).data);
-            f.view_array(p, &["MLoopUV"], nl).and_then(|ls| ls.iter().map(|l| l.vec::<2>("uv").map(|a| Vec2::new(a[0], a[1]))).collect())
-        };
-        let mat_idx = named(&pd, "material_index").and_then(|l| f.raw_array(l.data, 4, nf)).and_then(|d| read_items(d, nf, 4, i32_at));
-        let sharp = named(&pd, "sharp_face").and_then(|l| f.raw_array(l.data, 1, nf));
-
-        for (i, &(start, len, mat_nr, smooth)) in polys.iter().enumerate() {
-            let end = start.checked_add(len).filter(|&e| e <= corner_verts.len()).ok_or("face corners out of range")?;
-            let verts = corner_verts[start..end].iter().map(|&v| vert(v)).collect::<Result<Vec<_>, _>>()?;
-            let uv = uvs.as_ref().map_or_else(Vec::new, |u| u[start..end].to_vec());
-            let material = mat_idx.as_ref().map_or(mat_nr, |m| m[i] as i64).clamp(0, u16::MAX as i64) as u16;
-            let smooth = match (sharp, smooth) {
-                (Some(s), _) => s[i] == 0,
-                (None, Some(sm)) => sm,
-                (None, None) => true,
-            };
-            faces.push(Face { verts, uvs: uv, material, smooth });
-        }
     } else if ntess > 0 {
         // Pre-2.63 meshes: only tessellated triangles and quads.
         let p = typed(&layers(f, me, &["fdata_legacy", "fdata"]), CD_MFACE).map_or(me.ptr("mface"), |l| l.data);
-        for t in f.view_array(p, &["MFace"], ntess).ok_or("missing tessfaces")? {
-            let ids = ["v1", "v2", "v3", "v4"].map(|n| t.num(n).unwrap_or(-1.0) as i64);
+        let (size, raw, v1_m, v2_m, v3_m, v4_m, mat_m, flag_m) = f
+            .struct_idx(&["MFace"])
+            .and_then(|s| {
+                let sd = &f.sdna.structs[s];
+                if sd.size == 0 {
+                    return None;
+                }
+                let raw = f.raw_array(p, sd.size, ntess)?;
+                Some((
+                    sd.size,
+                    raw,
+                    sd.members.get("v1").filter(|m| !m.is_ptr),
+                    sd.members.get("v2").filter(|m| !m.is_ptr),
+                    sd.members.get("v3").filter(|m| !m.is_ptr),
+                    sd.members.get("v4").filter(|m| !m.is_ptr),
+                    sd.members.get("mat_nr").filter(|m| !m.is_ptr),
+                    sd.members.get("flag").filter(|m| !m.is_ptr),
+                ))
+            })
+            .ok_or("missing tessfaces")?;
+        faces.reserve(ntess);
+        let vm = [v1_m, v2_m, v3_m, v4_m];
+        for ch in raw.chunks_exact(size) {
+            let ids = vm.map(|m| m.and_then(|m| e.prim(ch, m.offset, m.prim)).unwrap_or(-1.0) as i64);
             let k = if ids[3] == 0 { 3 } else { 4 };
-            let verts = ids[..k].iter().map(|&v| vert(v)).collect::<Result<Vec<_>, _>>()?;
-            let material = t.num("mat_nr").unwrap_or(0.0).clamp(0.0, u16::MAX as f64) as u16;
-            let smooth = t.num("flag").is_some_and(|fl| fl as i64 & 1 != 0);
+            let mut verts = Vec::with_capacity(k);
+            for &id in &ids[..k] {
+                verts.push(vert(id)?);
+            }
+            let material = mat_m.and_then(|m| e.prim(ch, m.offset, m.prim)).unwrap_or(0.0).clamp(0.0, u16::MAX as f64) as u16;
+            let smooth = flag_m.and_then(|m| e.prim(ch, m.offset, m.prim)).is_some_and(|fl| fl as i64 & 1 != 0);
             faces.push(Face { verts, uvs: Vec::new(), material, smooth });
         }
     }
 
-    // Edges not used by any face become loose (wire) edges.
-    let edges: Option<Vec<[i64; 2]>> = if let Some(l) = named(&ed, ".edge_verts") {
-        f.raw_array(l.data, 8, ne).and_then(|d| read_items(d, ne, 8, |d| Some([e.i32(d, 0)? as i64, e.i32(d, 4)? as i64])))
-    } else {
-        let p = typed(&ed, CD_MEDGE).map_or(me.ptr("medge"), |l| l.data);
-        f.view_array(p, &["MEdge"], ne).and_then(|es| es.iter().map(|x| Some([x.num("v1")? as i64, x.num("v2")? as i64])).collect())
-    };
     let mut mesh = Mesh { positions, faces, ..Default::default() };
     rig::mesh_extras(f, me, &vd, &mut mesh);
-    // Sharp edges: the 3.5+ `sharp_edge` bool attribute.
+    // Sharp edges and loose (wire) edges, streamed directly from `.edge_verts` or `MEdge`.
     let sharp_edge = named(&ed, "sharp_edge").and_then(|l| f.raw_array(l.data, 1, ne));
-    if let Some(edges) = edges {
-        let used: HashSet<(u32, u32)> = mesh.faces.iter().flat_map(|fc| fc.edges().map(|(a, b)| (a.min(b), a.max(b)))).collect();
-        for (k, [a, b]) in edges.into_iter().enumerate() {
-            let (a, b) = (vert(a)?, vert(b)?);
-            if a != b && sharp_edge.is_some_and(|sh| sh.get(k).is_some_and(|&x| x != 0)) {
-                mesh.sharp_edges.insert((a.min(b), a.max(b)));
+    let build_used = |faces: &[Face]| -> EdgeSet {
+        let cap = faces.iter().map(|fc| fc.verts.len()).sum::<usize>() / 2;
+        let mut set = EdgeSet::with_capacity(cap);
+        for fc in faces {
+            for (a, b) in fc.edges() {
+                set.insert(a, b);
             }
-            if a != b && !used.contains(&(a.min(b), a.max(b))) {
-                mesh.loose_edges.push([a, b]);
+        }
+        set
+    };
+    if let Some(l) = named(&ed, ".edge_verts") {
+        if let Some(raw) = f.raw_array(l.data, 8, ne) {
+            let used = if mesh.faces.is_empty() { None } else { Some(build_used(&mesh.faces)) };
+            if !e.big {
+                for (k, c) in raw.chunks_exact(8).enumerate() {
+                    let a = vert(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i64)?;
+                    let b = vert(i32::from_le_bytes([c[4], c[5], c[6], c[7]]) as i64)?;
+                    if a != b {
+                        if sharp_edge.is_some_and(|sh| sh.get(k).is_some_and(|&x| x != 0)) {
+                            mesh.sharp_edges.insert((a.min(b), a.max(b)));
+                        }
+                        if used.as_ref().map_or(true, |u| !u.contains(a, b)) {
+                            mesh.loose_edges.push([a, b]);
+                        }
+                    }
+                }
+            } else {
+                for (k, c) in raw.chunks_exact(8).enumerate() {
+                    let a = vert(i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as i64)?;
+                    let b = vert(i32::from_be_bytes([c[4], c[5], c[6], c[7]]) as i64)?;
+                    if a != b {
+                        if sharp_edge.is_some_and(|sh| sh.get(k).is_some_and(|&x| x != 0)) {
+                            mesh.sharp_edges.insert((a.min(b), a.max(b)));
+                        }
+                        if used.as_ref().map_or(true, |u| !u.contains(a, b)) {
+                            mesh.loose_edges.push([a, b]);
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let p = typed(&ed, CD_MEDGE).map_or(me.ptr("medge"), |l| l.data);
+        if let Some((size, raw, v1_m, v2_m)) = f.struct_idx(&["MEdge"]).and_then(|s| {
+            let sd = &f.sdna.structs[s];
+            if sd.size == 0 {
+                return None;
+            }
+            let v1 = sd.members.get("v1").filter(|m| !m.is_ptr)?;
+            let v2 = sd.members.get("v2").filter(|m| !m.is_ptr)?;
+            let raw = f.raw_array(p, sd.size, ne)?;
+            Some((sd.size, raw, v1, v2))
+        }) {
+            let used = if mesh.faces.is_empty() { None } else { Some(build_used(&mesh.faces)) };
+            if matches!(v1_m.prim, Prim::I32 | Prim::U32)
+                && v1_m.elem == 4
+                && matches!(v2_m.prim, Prim::I32 | Prim::U32)
+                && v2_m.elem == 4
+                && v1_m.offset.checked_add(4).is_some_and(|e| e <= size)
+                && v2_m.offset.checked_add(4).is_some_and(|e| e <= size)
+            {
+                let (o1, o2) = (v1_m.offset, v2_m.offset);
+                let (u1, u2) = (v1_m.prim == Prim::U32, v2_m.prim == Prim::U32);
+                let dec = |b: [u8; 4], is_u: bool| -> i64 {
+                    if !e.big {
+                        if is_u { u32::from_le_bytes(b) as i64 } else { i32::from_le_bytes(b) as i64 }
+                    } else if is_u {
+                        u32::from_be_bytes(b) as i64
+                    } else {
+                        i32::from_be_bytes(b) as i64
+                    }
+                };
+                for (k, c) in raw.chunks_exact(size).enumerate() {
+                    let a = vert(dec([c[o1], c[o1 + 1], c[o1 + 2], c[o1 + 3]], u1))?;
+                    let b = vert(dec([c[o2], c[o2 + 1], c[o2 + 2], c[o2 + 3]], u2))?;
+                    if a != b {
+                        if sharp_edge.is_some_and(|sh| sh.get(k).is_some_and(|&x| x != 0)) {
+                            mesh.sharp_edges.insert((a.min(b), a.max(b)));
+                        }
+                        if used.as_ref().map_or(true, |u| !u.contains(a, b)) {
+                            mesh.loose_edges.push([a, b]);
+                        }
+                    }
+                }
+            } else {
+                for (k, c) in raw.chunks_exact(size).enumerate() {
+                    let (Some(a), Some(b)) = (e.prim(c, v1_m.offset, v1_m.prim), e.prim(c, v2_m.offset, v2_m.prim)) else {
+                        break;
+                    };
+                    let (a, b) = (vert(a as i64)?, vert(b as i64)?);
+                    if a != b {
+                        if sharp_edge.is_some_and(|sh| sh.get(k).is_some_and(|&x| x != 0)) {
+                            mesh.sharp_edges.insert((a.min(b), a.max(b)));
+                        }
+                        if used.as_ref().map_or(true, |u| !u.contains(a, b)) {
+                            mesh.loose_edges.push([a, b]);
+                        }
+                    }
+                }
             }
         }
     }
