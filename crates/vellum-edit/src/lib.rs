@@ -24,7 +24,7 @@ pub mod selftest;
 mod text;
 mod write;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use annot::{AnnotInfo, AnnotKind, AnnotStyle, NewAnnot, NoteIcon, RemovedAnnot};
 pub use cos::{Dict, ObjId, Object, Stream};
@@ -90,6 +90,7 @@ pub struct Editor {
     next_num: u32,
     helv: Option<ObjId>,
     pages: Vec<ObjId>,
+    page_map: HashMap<u32, usize>,
 }
 
 impl Editor {
@@ -97,8 +98,21 @@ impl Editor {
     pub fn open(bytes: Vec<u8>) -> Result<Editor, Error> {
         let doc = doc::Document::load(bytes)?;
         let next_num = doc.size.max(1);
-        let mut ed = Editor { doc, changes: BTreeMap::new(), next_num, helv: None, pages: Vec::new() };
+        let mut ed = Editor {
+            doc,
+            changes: BTreeMap::new(),
+            next_num,
+            helv: None,
+            pages: Vec::new(),
+            page_map: HashMap::new(),
+        };
         ed.pages = ed.collect_pages()?;
+        ed.page_map = ed
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (id.0, idx))
+            .collect();
         Ok(ed)
     }
 
@@ -203,7 +217,7 @@ impl Editor {
     }
 
     pub(crate) fn page_index(&self, id: ObjId) -> Option<usize> {
-        self.pages.iter().position(|p| p.0 == id.0)
+        self.page_map.get(&id.0).copied()
     }
 
     /// An inheritable page attribute (7.7.3.4).
@@ -254,9 +268,14 @@ impl Editor {
 
 pub(crate) fn rect_of(o: &Object) -> Option<[f64; 4]> {
     let a = o.as_array()?;
-    if a.len() < 4 { return None; }
-    let v: Vec<f64> = a.iter().take(4).map(|x| x.as_f64().unwrap_or(0.0)).collect();
-    Some([v[0].min(v[2]), v[1].min(v[3]), v[0].max(v[2]), v[1].max(v[3])])
+    if a.len() < 4 {
+        return None;
+    }
+    let v0 = a[0].as_f64().unwrap_or(0.0);
+    let v1 = a[1].as_f64().unwrap_or(0.0);
+    let v2 = a[2].as_f64().unwrap_or(0.0);
+    let v3 = a[3].as_f64().unwrap_or(0.0);
+    Some([v0.min(v2), v1.min(v3), v0.max(v2), v1.max(v3)])
 }
 
 pub(crate) fn rect_obj(r: [f64; 4]) -> Object {
