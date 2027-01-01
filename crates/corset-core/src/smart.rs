@@ -298,10 +298,10 @@ impl NvmeSmartLog {
             overall,
             wear_percent: Some(self.percentage_used),
             temperature_celsius: if temp_reported { Some(temp_c) } else { None },
-            power_on_hours: Some(self.power_on_hours as u64),
-            power_cycles: Some(self.power_cycles as u64),
-            unsafe_shutdowns: Some(self.unsafe_shutdowns as u64),
-            media_errors: Some(self.media_errors as u64),
+            power_on_hours: Some(u64::try_from(self.power_on_hours).unwrap_or(u64::MAX)),
+            power_cycles: Some(u64::try_from(self.power_cycles).unwrap_or(u64::MAX)),
+            unsafe_shutdowns: Some(u64::try_from(self.unsafe_shutdowns).unwrap_or(u64::MAX)),
+            media_errors: Some(u64::try_from(self.media_errors).unwrap_or(u64::MAX)),
             data_bytes_read: Some(self.data_bytes_read()),
             data_bytes_written: Some(self.data_bytes_written()),
             findings,
@@ -334,10 +334,18 @@ pub struct AtaSmartAttribute {
 
 impl AtaSmartAttribute {
     /// Interpret 6 raw bytes as a little-endian unsigned 48-bit integer.
+    #[inline]
     pub fn raw_u64(&self) -> u64 {
-        let mut b = [0u8; 8];
-        b[..6].copy_from_slice(&self.raw);
-        u64::from_le_bytes(b)
+        u64::from_le_bytes([
+            self.raw[0],
+            self.raw[1],
+            self.raw[2],
+            self.raw[3],
+            self.raw[4],
+            self.raw[5],
+            0,
+            0,
+        ])
     }
 
     /// Descriptive name for well-known attributes.
@@ -374,7 +382,13 @@ impl AtaSmartData {
         }
 
         let revision = u16::from_le_bytes([buf[0], buf[1]]);
-        let mut attributes = Vec::new();
+        let mut active_count = 0usize;
+        for i in 0..30 {
+            if buf[2 + i * 12] != 0 {
+                active_count += 1;
+            }
+        }
+        let mut attributes = Vec::with_capacity(active_count);
 
         // 30 vendor attributes starting at offset 2, each 12 bytes
         for i in 0..30 {

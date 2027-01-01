@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Filesystem formatters (FAT32, exFAT, SexFS) and partition filesystem inspector.
 
-use crate::device::{BlockIo, SexFsAdapter, SexVolumesAdapter, SECTOR_512};
+use crate::device::{BlockIo, SexFsAdapter, SexVolumesAdapter, SECTOR_512, ZERO_BUF_32K};
 use crate::error::CorsetError;
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -179,56 +179,54 @@ pub fn format_fat32<D: BlockIo + ?Sized>(
         label_11[i] = b.to_ascii_uppercase();
     }
 
-    // 1. Sector 0: Boot Sector / BPB
-    let mut boot_sector = [0u8; 512];
-    boot_sector[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]); // JMP short 0x58, NOP
-    boot_sector[3..11].copy_from_slice(b"MSWIN4.1");
-    boot_sector[11..13].copy_from_slice(&512u16.to_le_bytes()); // Bytes per sector
-    boot_sector[13] = spc; // Sectors per cluster
-    boot_sector[14..16].copy_from_slice(&reserved_sectors.to_le_bytes());
-    boot_sector[16] = num_fats;
-    boot_sector[17..19].copy_from_slice(&0u16.to_le_bytes()); // Root entries 0 for FAT32
-    boot_sector[19..21].copy_from_slice(&0u16.to_le_bytes()); // Total sectors 16 (0)
-    boot_sector[21] = 0xF8; // Media descriptor (Fixed disk)
-    boot_sector[22..24].copy_from_slice(&0u16.to_le_bytes()); // FAT size 16 (0)
-    boot_sector[24..26].copy_from_slice(&63u16.to_le_bytes()); // Sectors per track
-    boot_sector[26..28].copy_from_slice(&255u16.to_le_bytes()); // Heads
-    boot_sector[28..32].copy_from_slice(&0u32.to_le_bytes()); // Hidden sectors
-    boot_sector[32..36].copy_from_slice(&(total_sectors as u32).to_le_bytes()); // Total sectors 32
+    // 1 & 2. Batched Sector 0 (Boot Sector / BPB) + Sector 1 (FSInfo Sector)
+    let mut boot_and_fsinfo = [0u8; 1024];
+    {
+        let boot_sector = &mut boot_and_fsinfo[0..512];
+        boot_sector[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]); // JMP short 0x58, NOP
+        boot_sector[3..11].copy_from_slice(b"MSWIN4.1");
+        boot_sector[11..13].copy_from_slice(&512u16.to_le_bytes()); // Bytes per sector
+        boot_sector[13] = spc; // Sectors per cluster
+        boot_sector[14..16].copy_from_slice(&reserved_sectors.to_le_bytes());
+        boot_sector[16] = num_fats;
+        boot_sector[17..19].copy_from_slice(&0u16.to_le_bytes()); // Root entries 0 for FAT32
+        boot_sector[19..21].copy_from_slice(&0u16.to_le_bytes()); // Total sectors 16 (0)
+        boot_sector[21] = 0xF8; // Media descriptor (Fixed disk)
+        boot_sector[22..24].copy_from_slice(&0u16.to_le_bytes()); // FAT size 16 (0)
+        boot_sector[24..26].copy_from_slice(&63u16.to_le_bytes()); // Sectors per track
+        boot_sector[26..28].copy_from_slice(&255u16.to_le_bytes()); // Heads
+        boot_sector[28..32].copy_from_slice(&0u32.to_le_bytes()); // Hidden sectors
+        boot_sector[32..36].copy_from_slice(&(total_sectors as u32).to_le_bytes()); // Total sectors 32
 
-    // FAT32 Extended BPB
-    boot_sector[36..40].copy_from_slice(&fat_sectors.to_le_bytes()); // Sectors per FAT
-    boot_sector[40..42].copy_from_slice(&0u16.to_le_bytes()); // Mirroring flags
-    boot_sector[42..44].copy_from_slice(&0u16.to_le_bytes()); // FS Version
-    boot_sector[44..48].copy_from_slice(&2u32.to_le_bytes()); // Root cluster = 2
-    boot_sector[48..50].copy_from_slice(&1u16.to_le_bytes()); // FSInfo sector = 1
-    boot_sector[50..52].copy_from_slice(&6u16.to_le_bytes()); // Backup boot sector = 6
-    boot_sector[64] = 0x80; // Drive number
-    boot_sector[66] = 0x29; // Extended boot signature
-    boot_sector[67..71].copy_from_slice(&0x5E05_0001u32.to_le_bytes()); // Volume ID
-    boot_sector[71..82].copy_from_slice(&label_11);
-    boot_sector[82..90].copy_from_slice(b"FAT32   ");
-    boot_sector[510] = 0x55;
-    boot_sector[511] = 0xAA;
+        // FAT32 Extended BPB
+        boot_sector[36..40].copy_from_slice(&fat_sectors.to_le_bytes()); // Sectors per FAT
+        boot_sector[40..42].copy_from_slice(&0u16.to_le_bytes()); // Mirroring flags
+        boot_sector[42..44].copy_from_slice(&0u16.to_le_bytes()); // FS Version
+        boot_sector[44..48].copy_from_slice(&2u32.to_le_bytes()); // Root cluster = 2
+        boot_sector[48..50].copy_from_slice(&1u16.to_le_bytes()); // FSInfo sector = 1
+        boot_sector[50..52].copy_from_slice(&6u16.to_le_bytes()); // Backup boot sector = 6
+        boot_sector[64] = 0x80; // Drive number
+        boot_sector[66] = 0x29; // Extended boot signature
+        boot_sector[67..71].copy_from_slice(&0x5E05_0001u32.to_le_bytes()); // Volume ID
+        boot_sector[71..82].copy_from_slice(&label_11);
+        boot_sector[82..90].copy_from_slice(b"FAT32   ");
+        boot_sector[510] = 0x55;
+        boot_sector[511] = 0xAA;
 
-    // 2. Sector 1: FSInfo Sector
-    let mut fsinfo = [0u8; 512];
-    fsinfo[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes()); // LeadSig
-    fsinfo[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes()); // StrucSig
-    let free_clusters = total_clusters.saturating_sub(1); // Cluster 2 is root dir
-    fsinfo[488..492].copy_from_slice(&free_clusters.to_le_bytes());
-    fsinfo[492..496].copy_from_slice(&3u32.to_le_bytes()); // Next free cluster = 3
-    fsinfo[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes()); // TrailSig
+        let fsinfo = &mut boot_and_fsinfo[512..1024];
+        fsinfo[0..4].copy_from_slice(&0x4161_5252u32.to_le_bytes()); // LeadSig
+        fsinfo[484..488].copy_from_slice(&0x6141_7272u32.to_le_bytes()); // StrucSig
+        let free_clusters = total_clusters.saturating_sub(1); // Cluster 2 is root dir
+        fsinfo[488..492].copy_from_slice(&free_clusters.to_le_bytes());
+        fsinfo[492..496].copy_from_slice(&3u32.to_le_bytes()); // Next free cluster = 3
+        fsinfo[508..512].copy_from_slice(&0xAA55_0000u32.to_le_bytes()); // TrailSig
+    }
 
-    // Write Sector 0 (Main Boot) & Sector 1 (Main FSInfo)
-    dev.write_sectors(0, &boot_sector)?;
-    dev.write_sectors(1, &fsinfo)?;
+    // Write Main (Sectors 0..=1) & Backup (Sectors 6..=7) in 2 batched writes
+    dev.write_sectors(0, &boot_and_fsinfo)?;
+    dev.write_sectors(6, &boot_and_fsinfo)?;
 
-    // Write Sector 6 (Backup Boot) & Sector 7 (Backup FSInfo)
-    dev.write_sectors(6, &boot_sector)?;
-    dev.write_sectors(7, &fsinfo)?;
-
-    // 3. Clear and initialize FAT 1 and FAT 2 using bounded 32 KiB chunks
+    // 3. Clear and initialize FAT 1 and FAT 2 using shared .bss 32 KiB zero buffer (zero heap alloc)
     let mut first_fat_sector = [0u8; 512];
     // Entry 0: 0x0FFF_FFF8 (Media descriptor in lower byte)
     first_fat_sector[0..4].copy_from_slice(&0x0FFF_FFF8u32.to_le_bytes());
@@ -243,33 +241,33 @@ pub fn format_fat32<D: BlockIo + ?Sized>(
     dev.write_sectors(fat2_lba, &first_fat_sector)?;
 
     if fat_sectors > 1 {
-        let chunk_sectors = 64u64.min((fat_sectors - 1) as u64);
-        let zero_buf = vec![0u8; (chunk_sectors as usize) * 512];
         let mut remaining = (fat_sectors - 1) as u64;
         let mut cur1 = fat1_lba + 1;
         let mut cur2 = fat2_lba + 1;
         while remaining > 0 {
-            let to_write = remaining.min(chunk_sectors);
+            let to_write = remaining.min(64);
             let bytes_to_write = (to_write as usize) * 512;
-            dev.write_sectors(cur1, &zero_buf[..bytes_to_write])?;
-            dev.write_sectors(cur2, &zero_buf[..bytes_to_write])?;
+            dev.write_sectors(cur1, &ZERO_BUF_32K[..bytes_to_write])?;
+            dev.write_sectors(cur2, &ZERO_BUF_32K[..bytes_to_write])?;
             cur1 += to_write;
             cur2 += to_write;
             remaining -= to_write;
         }
     }
 
-    // 4. Initialize Root Directory Cluster (Cluster 2)
+    // 4. Initialize Root Directory Cluster (Cluster 2) with zero heap allocations
     let root_lba = fat2_lba + fat_sectors as u64;
-    let root_bytes = (spc as usize) * 512;
-    let mut root_cluster = vec![0u8; root_bytes];
-
+    let mut root_sec0 = [0u8; 512];
     // Volume label directory entry (ATTR_VOLUME = 0x08)
     if !opts.volume_label.is_empty() {
-        root_cluster[0..11].copy_from_slice(&label_11);
-        root_cluster[11] = 0x08; // ATTR_VOLUME
+        root_sec0[0..11].copy_from_slice(&label_11);
+        root_sec0[11] = 0x08; // ATTR_VOLUME
     }
-    dev.write_sectors(root_lba, &root_cluster)?;
+    dev.write_sectors(root_lba, &root_sec0)?;
+    if spc > 1 {
+        let rem_bytes = ((spc - 1) as usize) * 512;
+        dev.write_sectors(root_lba + 1, &ZERO_BUF_32K[..rem_bytes])?;
+    }
 
     dev.flush()?;
 
@@ -297,14 +295,27 @@ impl<'a> Default for ExFatFormatOptions<'a> {
     }
 }
 
-/// Computes the standard exFAT boot region checksum.
+/// Computes the standard exFAT boot region checksum with SWAR zero-word skipping.
 fn exfat_boot_checksum(sector: &[u8], is_sector_0: bool) -> u32 {
     let mut sum = 0u32;
-    for (i, &b) in sector.iter().enumerate() {
+    let mut i = 0usize;
+    let len = sector.len();
+    while i < len {
         if is_sector_0 && (i == 106 || i == 107 || i == 112) {
+            i += 1;
             continue;
         }
-        sum = sum.rotate_right(1).wrapping_add(b as u32);
+        // SWAR fast-skip 8 consecutive zero bytes when clear of skipped sector-0 offsets
+        if i + 8 <= len && (!is_sector_0 || i >= 113 || i + 8 <= 106) {
+            let word = u64::from_ne_bytes(sector[i..i + 8].try_into().unwrap());
+            if word == 0 {
+                sum = sum.rotate_right(8);
+                i += 8;
+                continue;
+            }
+        }
+        sum = sum.rotate_right(1).wrapping_add(sector[i] as u32);
+        i += 1;
     }
     sum
 }
@@ -382,68 +393,57 @@ pub fn format_exfat<D: BlockIo + ?Sized>(
         });
     }
 
-    // 1. Prepare Main Boot Sector (Sector 0)
-    let mut boot_sector = [0u8; 512];
-    boot_sector[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]); // JMP short 0x76, NOP
-    boot_sector[3..11].copy_from_slice(b"EXFAT   ");
-    // Bytes 11..64 must be zero
-    boot_sector[64..72].copy_from_slice(&0u64.to_le_bytes()); // PartitionOffset
-    boot_sector[72..80].copy_from_slice(&total_sectors.to_le_bytes()); // VolumeLength
-    boot_sector[80..84].copy_from_slice(&fat_offset.to_le_bytes()); // FatOffset
-    boot_sector[84..88].copy_from_slice(&fat_length.to_le_bytes()); // FatLength
-    boot_sector[88..92].copy_from_slice(&heap_offset.to_le_bytes()); // ClusterHeapOffset
-    boot_sector[92..96].copy_from_slice(&cluster_count.to_le_bytes()); // ClusterCount
-    boot_sector[96..100].copy_from_slice(&root_cluster.to_le_bytes()); // FirstClusterOfRootDir
-    boot_sector[100..104].copy_from_slice(&0x5E05_BEEFu32.to_le_bytes()); // VolumeSerialNumber
-    boot_sector[104..106].copy_from_slice(&0x0100u16.to_le_bytes()); // Revision 1.00
-    boot_sector[106..108].copy_from_slice(&0u16.to_le_bytes()); // VolumeFlags
-    boot_sector[108] = bps_shift;
-    boot_sector[109] = spc_shift;
-    boot_sector[110] = 1; // NumberOfFats
-    boot_sector[111] = 0x80; // DriveSelect
-    boot_sector[112] = 0; // PercentInUse
-    boot_sector[510] = 0x55;
-    boot_sector[511] = 0xAA;
+    // 1. Prepare 12-sector (6 KiB) Boot Region in one contiguous buffer
+    let mut boot_region = [0u8; 12 * 512];
+    {
+        let boot_sector = &mut boot_region[0..512];
+        boot_sector[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]); // JMP short 0x76, NOP
+        boot_sector[3..11].copy_from_slice(b"EXFAT   ");
+        // Bytes 11..64 must be zero
+        boot_sector[64..72].copy_from_slice(&0u64.to_le_bytes()); // PartitionOffset
+        boot_sector[72..80].copy_from_slice(&total_sectors.to_le_bytes()); // VolumeLength
+        boot_sector[80..84].copy_from_slice(&fat_offset.to_le_bytes()); // FatOffset
+        boot_sector[84..88].copy_from_slice(&fat_length.to_le_bytes()); // FatLength
+        boot_sector[88..92].copy_from_slice(&heap_offset.to_le_bytes()); // ClusterHeapOffset
+        boot_sector[92..96].copy_from_slice(&cluster_count.to_le_bytes()); // ClusterCount
+        boot_sector[96..100].copy_from_slice(&root_cluster.to_le_bytes()); // FirstClusterOfRootDir
+        boot_sector[100..104].copy_from_slice(&0x5E05_BEEFu32.to_le_bytes()); // VolumeSerialNumber
+        boot_sector[104..106].copy_from_slice(&0x0100u16.to_le_bytes()); // Revision 1.00
+        boot_sector[106..108].copy_from_slice(&0u16.to_le_bytes()); // VolumeFlags
+        boot_sector[108] = bps_shift;
+        boot_sector[109] = spc_shift;
+        boot_sector[110] = 1; // NumberOfFats
+        boot_sector[111] = 0x80; // DriveSelect
+        boot_sector[112] = 0; // PercentInUse
+        boot_sector[510] = 0x55;
+        boot_sector[511] = 0xAA;
+    }
 
-    // Compute boot checksum over sectors 0..10
-    let mut sum = exfat_boot_checksum(&boot_sector, true);
+    // Extended boot sectors 1..11: only 0x55, 0xAA trailer bytes are non-zero
+    for s in 1..11 {
+        boot_region[s * 512 + 510] = 0x55;
+        boot_region[s * 512 + 511] = 0xAA;
+    }
+
+    // Compute boot checksum over sectors 0..10:
+    // Each sector 1..11 is 510 zeros followed by 0x55, 0xAA -> rotate_right(510 % 32 + 1) = rotate_right(31).
+    let mut sum = exfat_boot_checksum(&boot_region[0..512], true);
     for _ in 1..11 {
-        let empty_sec = [0u8; 512];
-        let mut s = empty_sec;
-        s[510] = 0x55;
-        s[511] = 0xAA;
-        for &b in &s {
-            sum = sum.rotate_right(1).wrapping_add(b as u32);
-        }
+        sum = sum.rotate_right(31).wrapping_add(0x55);
+        sum = sum.rotate_right(1).wrapping_add(0xAA);
     }
 
     // Sector 11: Checksum Sector (repeated 128 times)
-    let mut checksum_sector = [0u8; 512];
-    for chunk in checksum_sector.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&sum.to_le_bytes());
+    let sum_le = sum.to_le_bytes();
+    for chunk in boot_region[11 * 512..12 * 512].chunks_exact_mut(4) {
+        chunk.copy_from_slice(&sum_le);
     }
 
-    // Write Main Boot Region (Sectors 0..11)
-    dev.write_sectors(0, &boot_sector)?;
-    for s in 1..11 {
-        let mut empty = [0u8; 512];
-        empty[510] = 0x55;
-        empty[511] = 0xAA;
-        dev.write_sectors(s, &empty)?;
-    }
-    dev.write_sectors(11, &checksum_sector)?;
+    // Write Main Boot Region (Sectors 0..11) and Backup Boot Region (Sectors 12..23) in 2 batched writes
+    dev.write_sectors(0, &boot_region)?;
+    dev.write_sectors(12, &boot_region)?;
 
-    // Write Backup Boot Region (Sectors 12..23)
-    dev.write_sectors(12, &boot_sector)?;
-    for s in 13..23 {
-        let mut empty = [0u8; 512];
-        empty[510] = 0x55;
-        empty[511] = 0xAA;
-        dev.write_sectors(s, &empty)?;
-    }
-    dev.write_sectors(23, &checksum_sector)?;
-
-    // 2. Write FAT (Sectors 24..24+fat_length) using bounded chunks
+    // 2. Write FAT (Sectors 24..24+fat_length) using shared .bss 32 KiB zero buffer
     let init_fat_entries = root_cluster as u64 + 1;
     let init_fat_sectors = init_fat_entries.saturating_mul(4).div_ceil(512).min(fat_length as u64);
     for sec_idx in 0..init_fat_sectors {
@@ -473,11 +473,10 @@ pub fn format_exfat<D: BlockIo + ?Sized>(
         dev.write_sectors(fat_offset as u64 + sec_idx, &fat_sec)?;
     }
 
-    let zero_buf_64 = vec![0u8; 64 * 512];
     let write_zero_sectors = |dev: &mut D, mut cur: u64, mut remaining: u64| -> Result<(), CorsetError> {
         while remaining > 0 {
             let to_write = remaining.min(64);
-            dev.write_sectors(cur, &zero_buf_64[..(to_write as usize) * 512])?;
+            dev.write_sectors(cur, &ZERO_BUF_32K[..(to_write as usize) * 512])?;
             cur += to_write;
             remaining -= to_write;
         }
@@ -497,16 +496,19 @@ pub fn format_exfat<D: BlockIo + ?Sized>(
         heap_offset as u64 + ((c - 2) as u64) * spc_sectors
     };
 
-    // Clusters 2 .. 2 + bitmap_clusters: Allocation Bitmap (bits 0..used_clusters set)
+    // Clusters 2 .. 2 + bitmap_clusters: Allocation Bitmap (bits 0..used_clusters set via byte fill)
     let total_bitmap_sectors = (bitmap_clusters as u64) * spc_sectors;
     let dirty_bitmap_sectors = (used_clusters as u64).div_ceil(4096).min(total_bitmap_sectors);
     for sec_idx in 0..dirty_bitmap_sectors {
         let mut bm_sec = [0u8; 512];
         let base_bit = sec_idx * 4096;
         let end_bit = (base_bit + 4096).min(used_clusters as u64);
-        for bit in base_bit..end_bit {
-            let rel = (bit - base_bit) as usize;
-            bm_sec[rel / 8] |= 1u8 << (rel % 8);
+        let count = (end_bit - base_bit) as usize;
+        let full_bytes = count >> 3;
+        let rem_bits = count & 7;
+        bm_sec[..full_bytes].fill(0xFF);
+        if rem_bits != 0 {
+            bm_sec[full_bytes] = (1u8 << rem_bits) - 1;
         }
         dev.write_sectors(cluster_offset(2) + sec_idx, &bm_sec)?;
     }
@@ -543,15 +545,16 @@ pub fn format_exfat<D: BlockIo + ?Sized>(
     let upcase_len = 4u64;
     up_entry[24..32].copy_from_slice(&upcase_len.to_le_bytes()); // DataLength
 
-    // Entry 3: Volume Label (0x83) if label is non-empty
+    // Entry 3: Volume Label (0x83) if label is non-empty (zero heap alloc)
     if !opts.volume_label.is_empty() {
         let vl_entry = &mut root_sec0[64..96];
         vl_entry[0] = 0x83;
-        let u16_chars: Vec<u16> = opts.volume_label.encode_utf16().take(11).collect();
-        vl_entry[1] = u16_chars.len() as u8;
-        for (i, &u) in u16_chars.iter().enumerate() {
-            vl_entry[2 + 2 * i..4 + 2 * i].copy_from_slice(&u.to_le_bytes());
+        let mut n = 0usize;
+        for u in opts.volume_label.encode_utf16().take(11) {
+            vl_entry[2 + 2 * n..4 + 2 * n].copy_from_slice(&u.to_le_bytes());
+            n += 1;
         }
+        vl_entry[1] = n as u8;
     }
 
     dev.write_sectors(cluster_offset(root_cluster), &root_sec0)?;
@@ -634,10 +637,22 @@ pub fn format_sexfs<D: BlockIo + ?Sized>(dev: &mut D) -> Result<(), CorsetError>
 /// Inspects the partition or device to detect its filesystem and extract metadata.
 pub fn inspect_filesystem<D: BlockIo + ?Sized>(dev: &mut D) -> Result<FilesystemInspection, CorsetError> {
     let sector_size = dev.sector_size();
+    if sector_size == 0 {
+        return Err(CorsetError::UnsupportedSectorSize(0));
+    }
     let total_sectors = dev.sector_count();
-    let mut boot = vec![0u8; sector_size as usize];
+    let ss_usize = sector_size as usize;
 
-    dev.read_sectors(0, &mut boot)?;
+    let mut stack_boot = [0u8; 4096];
+    let mut heap_boot = Vec::new();
+    let boot: &mut [u8] = if ss_usize <= stack_boot.len() {
+        &mut stack_boot[..ss_usize]
+    } else {
+        heap_boot.resize(ss_usize, 0);
+        &mut heap_boot
+    };
+
+    dev.read_sectors(0, boot)?;
 
     // 1. Check for SexOS BDSM Encrypted Volume (sexcrypt header)
     if boot.len() >= 8 && &boot[..8] == sex_crypt::MAGIC {
@@ -651,7 +666,7 @@ pub fn inspect_filesystem<D: BlockIo + ?Sized>(dev: &mut D) -> Result<Filesystem
     }
 
     // 2. Check for exFAT
-    if boot.len() >= 11 && &boot[3..11] == b"EXFAT   " && boot.len() >= 512 && boot[510..512] == [0x55, 0xAA] {
+    if boot.len() >= 512 && &boot[3..11] == b"EXFAT   " && boot[510..512] == [0x55, 0xAA] {
         let cluster_bytes = (sector_size as u64).checked_shl(boot[109] as u32);
         let mut adapter = SexVolumesAdapter(dev);
         let label = if let Ok(vol) = ExFat::mount(&mut adapter) {
@@ -680,44 +695,60 @@ pub fn inspect_filesystem<D: BlockIo + ?Sized>(dev: &mut D) -> Result<Filesystem
         });
     }
 
-    // 4. Check for ext4 (Superblock at offset 1024 / sector 2)
+    // 4. Check for ext4 (Superblock at byte offset 1024; magic 0xEF53 at +56 -> byte 1080)
     if total_sectors > 3 {
-        let mut sb = [0u8; 512];
-        if dev.read_sectors(2, &mut sb).is_ok() {
-            if u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53 {
-                return Ok(FilesystemInspection {
-                    fs_type: FilesystemType::Ext4,
-                    label: "ext4 Volume".to_string(),
-                    sector_size,
-                    total_sectors,
-                    cluster_bytes: Some(4096),
-                });
-            }
+        let ext4_hit = if ss_usize >= 1082 {
+            u16::from_le_bytes([boot[1080], boot[1081]]) == 0xEF53
+        } else if ss_usize == 512 {
+            let mut sb = [0u8; 512];
+            dev.read_sectors(2, &mut sb).is_ok()
+                && u16::from_le_bytes([sb[56], sb[57]]) == 0xEF53
+        } else {
+            let mut magic = [0u8; 2];
+            dev.read_bytes_at(1080, &mut magic).is_ok()
+                && u16::from_le_bytes(magic) == 0xEF53
+        };
+        if ext4_hit {
+            return Ok(FilesystemInspection {
+                fs_type: FilesystemType::Ext4,
+                label: "ext4 Volume".to_string(),
+                sector_size,
+                total_sectors,
+                cluster_bytes: Some(4096),
+            });
         }
     }
 
-    // 5. Check for SexFS (Superblock 0 at block 0, or superblock 1 at block 1)
+    // 5. Check for SexFS (Superblock 0 at offset 0 — already in `boot[..8]` — or Superblock 1 at offset 4096)
+    const SEXFS_MAGIC_SB: u64 = 0x3142_5346_5845_53;
     if total_sectors >= 16 {
-        let mut sb = [0u8; 4096];
-        for slot in [0u64, 4096] {
-            if dev.read_bytes_at(slot, &mut sb).is_ok() {
-                let magic = u64::from_le_bytes(sb[..8].try_into().unwrap());
-                // MAGIC_SB = 0x3142_5346_5845_53
-                if magic == 0x3142_5346_5845_53 {
-                    return Ok(FilesystemInspection {
-                        fs_type: FilesystemType::SexFs,
-                        label: "SexFS".to_string(),
-                        sector_size,
-                        total_sectors,
-                        cluster_bytes: Some(4096),
-                    });
-                }
-            }
+        let sb0_hit = boot.len() >= 8
+            && u64::from_le_bytes(boot[..8].try_into().unwrap()) == SEXFS_MAGIC_SB;
+        let sb1_hit = if sb0_hit {
+            true
+        } else if ss_usize <= 4096 && 4096 % ss_usize == 0 {
+            let mut sb1_sec = [0u8; 4096];
+            let lba = (4096 / ss_usize) as u64;
+            dev.read_sectors(lba, &mut sb1_sec[..ss_usize]).is_ok()
+                && u64::from_le_bytes(sb1_sec[..8].try_into().unwrap()) == SEXFS_MAGIC_SB
+        } else {
+            let mut magic_buf = [0u8; 8];
+            dev.read_bytes_at(4096, &mut magic_buf).is_ok()
+                && u64::from_le_bytes(magic_buf) == SEXFS_MAGIC_SB
+        };
+        if sb1_hit {
+            return Ok(FilesystemInspection {
+                fs_type: FilesystemType::SexFs,
+                label: "SexFS".to_string(),
+                sector_size,
+                total_sectors,
+                cluster_bytes: Some(4096),
+            });
         }
     }
 
     // 6. Check for FAT12 / FAT16 / FAT32
-    if boot.len() >= 512 && boot[510] == 0x55 && boot[511] == 0xAA && sex_volumes::fat::looks_like_fat(&boot) {
+    if boot.len() >= 512 && boot[510] == 0x55 && boot[511] == 0xAA && sex_volumes::fat::looks_like_fat(boot) {
         let bps = u16::from_le_bytes([boot[11], boot[12]]) as u64;
         let spc = boot[13] as u64;
         let cluster_bytes = spc * bps;

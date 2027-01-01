@@ -7,7 +7,6 @@ use crate::layout::{
     create_protective_mbr, crc32, read_entries, GptHeader, Guid, PartitionEntry,
     DEFAULT_ENTRY_COUNT, DEFAULT_ENTRY_SIZE,
 };
-use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -62,58 +61,56 @@ impl GptEditor {
             return Err(CorsetError::InvalidParameter("device too small for GPT"));
         }
 
-        let mut sector_buf = vec![0u8; sector_size as usize];
-
-        // 1. Try reading Primary GPT at LBA 1
-        dev.read_sectors(1, &mut sector_buf)?;
-        let primary_header_res = GptHeader::parse(&sector_buf, 1);
-        let primary_res = match primary_header_res {
-            Ok(h) => read_entries(dev, &h).map(|entries| (h, entries)),
-            Err(e) => Err(e),
+        let ss_usize = sector_size as usize;
+        let mut stack_sector = [0u8; 4096];
+        let mut heap_sector = Vec::new();
+        let sector_buf: &mut [u8] = if ss_usize <= stack_sector.len() {
+            &mut stack_sector[..ss_usize]
+        } else {
+            heap_sector.resize(ss_usize, 0);
+            &mut heap_sector
         };
 
-        // 2. Try reading Backup GPT at LBA (total_sectors - 1)
-        let backup_lba = total_sectors - 1;
-        dev.read_sectors(backup_lba, &mut sector_buf)?;
-        let backup_header_res = GptHeader::parse(&sector_buf, backup_lba);
-        let backup_res = match backup_header_res {
-            Ok(h) => read_entries(dev, &h).map(|entries| (h, entries)),
-            Err(e) => Err(e),
-        };
-
-        match (primary_res, backup_res) {
-            (Ok((header, entries)), _) => Ok(Self {
-                header,
-                entries,
-                sector_size,
-                total_sectors,
-                recovered_from_backup: false,
-            }),
-            (Err(_), Ok((backup_header, backup_entries))) => {
-                // Recovered from backup GPT! Synthesize primary header from backup.
-                let entry_sectors = backup_header.entry_sectors();
-                let primary_header = GptHeader {
-                    my_lba: 1,
-                    alternate_lba: backup_lba,
-                    first_usable_lba: backup_header.first_usable_lba,
-                    last_usable_lba: backup_header.last_usable_lba,
-                    disk_guid: backup_header.disk_guid,
-                    partition_entry_lba: 2,
-                    number_of_partition_entries: backup_header.number_of_partition_entries,
-                    size_of_partition_entry: backup_header.size_of_partition_entry,
-                    partition_entry_array_crc32: backup_header.partition_entry_array_crc32,
-                };
-                let _ = entry_sectors;
-                Ok(Self {
-                    header: primary_header,
-                    entries: backup_entries,
+        // 1. Try Primary GPT at LBA 1 first; skip backup I/O & parsing if primary is valid!
+        dev.read_sectors(1, sector_buf)?;
+        if let Ok(header) = GptHeader::parse(sector_buf, 1) {
+            if let Ok(entries) = read_entries(dev, &header) {
+                return Ok(Self {
+                    header,
+                    entries,
                     sector_size,
                     total_sectors,
-                    recovered_from_backup: true,
-                })
+                    recovered_from_backup: false,
+                });
             }
-            (Err(_), Err(_)) => Err(CorsetError::GptCorrupt("both primary and backup GPT are corrupt")),
         }
+
+        // 2. Fallback: recover from Backup GPT at LBA (total_sectors - 1)
+        let backup_lba = total_sectors - 1;
+        dev.read_sectors(backup_lba, sector_buf)?;
+        let backup_header = GptHeader::parse(sector_buf, backup_lba)
+            .map_err(|_| CorsetError::GptCorrupt("both primary and backup GPT are corrupt"))?;
+        let backup_entries = read_entries(dev, &backup_header)
+            .map_err(|_| CorsetError::GptCorrupt("both primary and backup GPT are corrupt"))?;
+
+        let primary_header = GptHeader {
+            my_lba: 1,
+            alternate_lba: backup_lba,
+            first_usable_lba: backup_header.first_usable_lba,
+            last_usable_lba: backup_header.last_usable_lba,
+            disk_guid: backup_header.disk_guid,
+            partition_entry_lba: 2,
+            number_of_partition_entries: backup_header.number_of_partition_entries,
+            size_of_partition_entry: backup_header.size_of_partition_entry,
+            partition_entry_array_crc32: backup_header.partition_entry_array_crc32,
+        };
+        Ok(Self {
+            header: primary_header,
+            entries: backup_entries,
+            sector_size,
+            total_sectors,
+            recovered_from_backup: true,
+        })
     }
 
     /// Initializes a blank GPT partitioning scheme covering `dev`.
@@ -185,7 +182,7 @@ impl GptEditor {
             return Err(CorsetError::InvalidParameter("partition size cannot be 0 sectors"));
         }
 
-        let sectors_per_1mib = (1024 * 1024) / (self.sector_size as u64);
+        let sectors_per_1mib = ((1024 * 1024) / (self.sector_size.max(1) as u64)).max(1);
 
         // Determine starting LBA
         let first_lba = match opts.first_lba {
@@ -209,23 +206,24 @@ impl GptEditor {
             return Err(CorsetError::NoSpace("partition extent outside usable LBA bounds"));
         }
 
-        // Verify NO overlap with any existing partition
-        for existing in self.entries.iter().filter(|e| e.is_used()) {
-            if first_lba <= existing.last_lba && existing.first_lba <= last_lba {
-                return Err(CorsetError::PartitionOverlap {
-                    first: first_lba,
-                    last: last_lba,
-                    existing_first: existing.first_lba,
-                    existing_last: existing.last_lba,
-                });
+        // Single pass: verify NO overlap with any existing partition AND locate first free slot
+        let mut first_free_slot: Option<usize> = None;
+        for (i, existing) in self.entries.iter().enumerate() {
+            if existing.is_used() {
+                if first_lba <= existing.last_lba && existing.first_lba <= last_lba {
+                    return Err(CorsetError::PartitionOverlap {
+                        first: first_lba,
+                        last: last_lba,
+                        existing_first: existing.first_lba,
+                        existing_last: existing.last_lba,
+                    });
+                }
+            } else if first_free_slot.is_none() {
+                first_free_slot = Some(i);
             }
         }
 
-        // Find first unused partition slot
-        let slot_idx = self
-            .entries
-            .iter()
-            .position(|e| !e.is_used())
+        let slot_idx = first_free_slot
             .ok_or(CorsetError::NoSpace("no free partition entry slots (table full)"))?;
 
         let part_guid = opts.partition_guid.unwrap_or_else(|| {
@@ -251,6 +249,7 @@ impl GptEditor {
 
     /// Delete a partition by slot index.
     pub fn delete_partition(&mut self, index: usize) -> Result<(), CorsetError> {
+        let entry_size = self.header.size_of_partition_entry as usize;
         let entry = self
             .entries
             .get_mut(index)
@@ -258,21 +257,20 @@ impl GptEditor {
         if !entry.is_used() {
             return Err(CorsetError::NotFound("partition slot is already empty"));
         }
-        *entry = PartitionEntry::new(
-            index,
-            self.header.size_of_partition_entry as usize,
-            Guid::ZERO,
-            Guid::ZERO,
-            0,
-            0,
-            0,
-            "",
-        );
+        entry.type_guid = Guid::ZERO;
+        entry.partition_guid = Guid::ZERO;
+        entry.first_lba = 0;
+        entry.last_lba = 0;
+        entry.attributes = 0;
+        entry.name.clear();
+        entry.raw.resize(entry_size, 0);
+        entry.raw.fill(0);
         Ok(())
     }
 
     /// Rename a partition.
     pub fn rename_partition(&mut self, index: usize, new_name: &str) -> Result<(), CorsetError> {
+        let entry_size = self.header.size_of_partition_entry as usize;
         let entry = self
             .entries
             .get_mut(index)
@@ -280,14 +278,15 @@ impl GptEditor {
         if !entry.is_used() {
             return Err(CorsetError::NotFound("partition slot is empty"));
         }
-        entry.name = new_name.to_string();
-        let enc = entry.encode(self.header.size_of_partition_entry as usize);
-        entry.raw = enc;
+        entry.name.clear();
+        entry.name.push_str(new_name);
+        entry.sync_raw(entry_size);
         Ok(())
     }
 
     /// Change a partition's type GUID.
     pub fn change_partition_type(&mut self, index: usize, new_type: Guid) -> Result<(), CorsetError> {
+        let entry_size = self.header.size_of_partition_entry as usize;
         let entry = self
             .entries
             .get_mut(index)
@@ -296,13 +295,13 @@ impl GptEditor {
             return Err(CorsetError::NotFound("partition slot is empty"));
         }
         entry.type_guid = new_type;
-        let enc = entry.encode(self.header.size_of_partition_entry as usize);
-        entry.raw = enc;
+        entry.sync_raw(entry_size);
         Ok(())
     }
 
     /// Change a partition's attribute flags.
     pub fn change_partition_flags(&mut self, index: usize, new_flags: u64) -> Result<(), CorsetError> {
+        let entry_size = self.header.size_of_partition_entry as usize;
         let entry = self
             .entries
             .get_mut(index)
@@ -311,8 +310,7 @@ impl GptEditor {
             return Err(CorsetError::NotFound("partition slot is empty"));
         }
         entry.attributes = new_flags;
-        let enc = entry.encode(self.header.size_of_partition_entry as usize);
-        entry.raw = enc;
+        entry.sync_raw(entry_size);
         Ok(())
     }
 
@@ -354,10 +352,10 @@ impl GptEditor {
             }
         }
 
+        let entry_size = self.header.size_of_partition_entry as usize;
         let entry = &mut self.entries[index];
         entry.last_lba = new_last;
-        let enc = entry.encode(self.header.size_of_partition_entry as usize);
-        entry.raw = enc;
+        entry.sync_raw(entry_size);
 
         Ok(new_last - first + 1)
     }
@@ -398,18 +396,68 @@ impl GptEditor {
             });
         }
 
+        let entry_size = self.header.size_of_partition_entry as usize;
         let new_last = first + new_sectors - 1;
         let entry = &mut self.entries[index];
         entry.last_lba = new_last;
-        let enc = entry.encode(self.header.size_of_partition_entry as usize);
-        entry.raw = enc;
+        entry.sync_raw(entry_size);
 
         Ok(new_sectors)
     }
 
     /// Helper to find free LBA with alignment.
+    /// Zero-allocation single pass when used entries are already in ascending LBA order;
+    /// falls back to sort only when entries are out of order.
     fn find_free_lba(&self, sectors_needed: u64, align_1mib: bool) -> Result<u64, CorsetError> {
-        let sectors_per_1mib = (1024 * 1024) / (self.sector_size as u64);
+        let sectors_per_1mib = ((1024 * 1024) / (self.sector_size.max(1) as u64)).max(1);
+        let align_cursor = |cursor: u64| -> Option<u64> {
+            if align_1mib {
+                cursor.checked_next_multiple_of(sectors_per_1mib)
+            } else {
+                Some(cursor)
+            }
+        };
+
+        // Fast zero-alloc pass if used partitions are sorted by first_lba
+        let mut cursor = self.header.first_usable_lba;
+        let mut prev_start = 0u64;
+        let mut sorted = true;
+        let mut fast_hit: Option<u64> = None;
+
+        for e in &self.entries {
+            if !e.is_used() {
+                continue;
+            }
+            if e.first_lba < prev_start {
+                sorted = false;
+                break;
+            }
+            prev_start = e.first_lba;
+            if fast_hit.is_none() && e.first_lba > cursor {
+                if let Some(candidate) = align_cursor(cursor) {
+                    if e.first_lba > candidate && (e.first_lba - candidate) >= sectors_needed {
+                        fast_hit = Some(candidate);
+                    }
+                }
+            }
+            cursor = cursor.max(e.last_lba.saturating_add(1));
+        }
+
+        if sorted {
+            if let Some(hit) = fast_hit {
+                return Ok(hit);
+            }
+            if let Some(candidate) = align_cursor(cursor) {
+                if candidate <= self.header.last_usable_lba
+                    && (self.header.last_usable_lba - candidate).saturating_add(1) >= sectors_needed
+                {
+                    return Ok(candidate);
+                }
+            }
+            return Err(CorsetError::NoSpace("not enough contiguous free space for partition"));
+        }
+
+        // Slow path: entries are out of LBA order; collect and sort
         let mut spans: Vec<(u64, u64)> = self
             .entries
             .iter()
@@ -421,27 +469,20 @@ impl GptEditor {
         let mut cursor = self.header.first_usable_lba;
         for (start, end) in spans {
             if start > cursor {
-                let candidate_start = if align_1mib {
-                    cursor.next_multiple_of(sectors_per_1mib)
-                } else {
-                    cursor
-                };
-                if start > candidate_start && (start - candidate_start) >= sectors_needed {
-                    return Ok(candidate_start);
+                if let Some(candidate) = align_cursor(cursor) {
+                    if start > candidate && (start - candidate) >= sectors_needed {
+                        return Ok(candidate);
+                    }
                 }
             }
-            cursor = cursor.max(end + 1);
+            cursor = cursor.max(end.saturating_add(1));
         }
 
-        let last_usable_end = self.header.last_usable_lba + 1;
-        if last_usable_end > cursor {
-            let candidate_start = if align_1mib {
-                cursor.next_multiple_of(sectors_per_1mib)
-            } else {
-                cursor
-            };
-            if last_usable_end > candidate_start && (last_usable_end - candidate_start) >= sectors_needed {
-                return Ok(candidate_start);
+        if let Some(candidate) = align_cursor(cursor) {
+            if candidate <= self.header.last_usable_lba
+                && (self.header.last_usable_lba - candidate).saturating_add(1) >= sectors_needed
+            {
+                return Ok(candidate);
             }
         }
 
@@ -452,25 +493,65 @@ impl GptEditor {
     /// Recomputes entry array CRC32 and writes Backup GPT first, then Primary GPT and protective MBR.
     pub fn commit<D: BlockIo + ?Sized>(&mut self, dev: &mut D) -> Result<(), CorsetError> {
         let total_sectors = dev.sector_count();
+        let ss = self.sector_size as usize;
+        if ss < 512 || ss > 1024 * 1024 {
+            return Err(CorsetError::UnsupportedSectorSize(self.sector_size));
+        }
         let entry_sectors = self.header.entry_sectors_for(self.sector_size);
         let entry_size = self.header.size_of_partition_entry as usize;
         let entry_count = self.header.number_of_partition_entries as usize;
 
-        let total_entry_bytes = (entry_sectors as usize) * (self.sector_size as usize);
+        let backup_lba = total_sectors
+            .checked_sub(1)
+            .ok_or(CorsetError::InvalidParameter("device too small to commit GPT"))?;
+        let backup_entries_lba = backup_lba
+            .checked_sub(entry_sectors)
+            .ok_or(CorsetError::InvalidParameter("device too small for backup GPT entries"))?;
+        if backup_entries_lba <= 2 + entry_sectors {
+            return Err(CorsetError::InvalidParameter("device too small for dual GPT tables"));
+        }
+
+        let total_entry_bytes = usize::try_from(entry_sectors)
+            .map_err(|_| CorsetError::InvalidParameter("entry table too large"))?
+            .checked_mul(ss)
+            .ok_or(CorsetError::InvalidParameter("entry table byte length overflow"))?;
         let mut entry_bytes = vec![0u8; total_entry_bytes];
 
         for (i, entry) in self.entries.iter().enumerate().take(entry_count) {
-            let raw = entry.encode(entry_size);
+            if entry.is_clean_empty(entry_size) {
+                continue;
+            }
             let offset = i * entry_size;
-            entry_bytes[offset..offset + entry_size].copy_from_slice(&raw[..entry_size]);
+            entry.encode_into(&mut entry_bytes[offset..offset + entry_size]);
         }
 
         let used_bytes = entry_count * entry_size;
         let entries_crc32 = crc32(&entry_bytes[..used_bytes]);
         self.header.partition_entry_array_crc32 = entries_crc32;
 
-        let backup_lba = total_sectors - 1;
-        let backup_entries_lba = backup_lba - entry_sectors;
+        // Reusable full-sector staging buffer for 4Kn+ disks (zero alloc on 512B and 4096B)
+        let mut stack_sector = [0u8; 4096];
+        let mut heap_sector = Vec::new();
+        let write_512_sector = |dev: &mut D,
+                                lba: u64,
+                                data512: &[u8; 512],
+                                stack_sector: &mut [u8; 4096],
+                                heap_sector: &mut Vec<u8>|
+         -> Result<(), CorsetError> {
+            if ss == 512 {
+                dev.write_sectors(lba, data512)
+            } else if ss <= stack_sector.len() {
+                let sec = &mut stack_sector[..ss];
+                sec[..512].copy_from_slice(data512);
+                sec[512..].fill(0);
+                dev.write_sectors(lba, sec)
+            } else {
+                heap_sector.resize(ss, 0);
+                heap_sector[..512].copy_from_slice(data512);
+                heap_sector[512..].fill(0);
+                dev.write_sectors(lba, heap_sector)
+            }
+        };
 
         // 1. Write Backup Partition Entries
         dev.write_sectors(backup_entries_lba, &entry_bytes)?;
@@ -488,7 +569,7 @@ impl GptEditor {
             partition_entry_array_crc32: entries_crc32,
         };
         let backup_sector = backup_header.encode();
-        dev.write_sectors(backup_lba, &backup_sector)?;
+        write_512_sector(dev, backup_lba, &backup_sector, &mut stack_sector, &mut heap_sector)?;
 
         // 3. Write Primary Partition Entries at LBA 2
         let primary_entries_lba = 2;
@@ -507,11 +588,11 @@ impl GptEditor {
             partition_entry_array_crc32: entries_crc32,
         };
         let primary_sector = primary_header.encode();
-        dev.write_sectors(1, &primary_sector)?;
+        write_512_sector(dev, 1, &primary_sector, &mut stack_sector, &mut heap_sector)?;
 
         // 5. Write Protective MBR at LBA 0
         let mbr = create_protective_mbr(total_sectors);
-        dev.write_sectors(0, &mbr)?;
+        write_512_sector(dev, 0, &mbr, &mut stack_sector, &mut heap_sector)?;
 
         // 6. Flush changes to physical medium
         dev.flush()?;
