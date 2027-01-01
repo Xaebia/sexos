@@ -316,11 +316,17 @@ pub struct SurfaceSlotInfo {
 #[derive(Clone, Debug)]
 pub struct HwSurfacePool {
     config: SurfacePoolConfig,
-    planes: [Option<PlaneDescriptor>; 3],
+    planes: [PlaneDescriptor; 3],
     plane_count: usize,
     bytes_per_surface: u64,
     total_vram_bytes: u64,
     slots: Vec<SurfaceSlot>,
+    /// Bit `i` is set iff slot `i` is unreferenced and all hardware fences are signalled.
+    free_mask: u64,
+    /// Bit `i` is set iff slot `i` is unreferenced but waiting on a decode or present fence.
+    waiting_fence_mask: u64,
+    total_dpb_refs: u64,
+    total_display_refs: u64,
     ring_cursor: usize,
     next_decode_fence: u64,
     next_present_fence: u64,
@@ -341,7 +347,7 @@ impl HwSurfacePool {
                 "max_surfaces must be within 1..=64",
             ));
         }
-        let (planes, plane_count, bytes_per_surface) = compute_surface_planes(
+        let (opt_planes, plane_count, bytes_per_surface) = compute_surface_planes(
             config.width,
             config.height,
             config.layout,
@@ -350,8 +356,7 @@ impl HwSurfacePool {
         if bytes_per_surface == 0 {
             return Err(HwVideoError::InvalidConfig("zero surface byte size"));
         }
-        let budget_cap = (config.max_vram_bytes / bytes_per_surface) as usize;
-        let count = config.max_surfaces.min(budget_cap);
+        let count = (config.max_vram_bytes / bytes_per_surface).min(config.max_surfaces as u64) as usize;
         if count == 0 {
             return Err(HwVideoError::VramBudgetTooSmall {
                 required_per_surface: bytes_per_surface,
@@ -361,6 +366,17 @@ impl HwSurfacePool {
         let total_vram_bytes = bytes_per_surface
             .checked_mul(count as u64)
             .ok_or(HwVideoError::ArithmeticOverflow)?;
+
+        let zero_plane = PlaneDescriptor {
+            offset_bytes: 0,
+            stride_bytes: 0,
+            height_lines: 0,
+        };
+        let planes = [
+            opt_planes[0].unwrap_or(zero_plane),
+            opt_planes[1].unwrap_or(zero_plane),
+            opt_planes[2].unwrap_or(zero_plane),
+        ];
 
         let mut slots = Vec::with_capacity(count);
         for i in 0..count {
@@ -381,6 +397,12 @@ impl HwSurfacePool {
             });
         }
 
+        let free_mask = if count == 64 {
+            u64::MAX
+        } else {
+            (1u64 << count) - 1
+        };
+
         Ok(Self {
             config,
             planes,
@@ -388,6 +410,10 @@ impl HwSurfacePool {
             bytes_per_surface,
             total_vram_bytes,
             slots,
+            free_mask,
+            waiting_fence_mask: 0,
+            total_dpb_refs: 0,
+            total_display_refs: 0,
             ring_cursor: 0,
             next_decode_fence: 1,
             next_present_fence: 1,
@@ -446,10 +472,54 @@ impl HwSurfacePool {
         SyncFence(self.completed_present_fence)
     }
 
+    /// Refreshes `free_mask` and `waiting_fence_mask` for a single slot index in O(1).
+    #[inline]
+    fn refresh_slot_masks(&mut self, idx: usize) {
+        let bit = 1u64 << idx;
+        let slot = &self.slots[idx];
+        let unreferenced = !slot.in_flight_decode
+            && !slot.in_flight_encode
+            && slot.dpb_ref_count == 0
+            && slot.display_ref_count == 0;
+        if !unreferenced {
+            self.free_mask &= !bit;
+            self.waiting_fence_mask &= !bit;
+        } else if self.completed_decode_fence >= slot.decode_fence.0
+            && self.completed_present_fence >= slot.present_fence.0
+        {
+            self.free_mask |= bit;
+            self.waiting_fence_mask &= !bit;
+        } else {
+            self.free_mask &= !bit;
+            self.waiting_fence_mask |= bit;
+        }
+    }
+
+    /// Promotes any fence-blocked unreferenced slots whose decode & present fences are now signalled.
+    #[inline]
+    fn promote_signalled_waiters(&mut self) {
+        let mut pending = self.waiting_fence_mask;
+        while pending != 0 {
+            let idx = pending.trailing_zeros() as usize;
+            let bit = 1u64 << idx;
+            pending &= pending - 1;
+            let slot = &self.slots[idx];
+            if self.completed_decode_fence >= slot.decode_fence.0
+                && self.completed_present_fence >= slot.present_fence.0
+            {
+                self.waiting_fence_mask &= !bit;
+                self.free_mask |= bit;
+            }
+        }
+    }
+
     /// Advances the hardware decode completion timeline monotonically.
     pub fn signal_decode_fence(&mut self, fence: SyncFence) {
         if fence.0 > self.completed_decode_fence {
             self.completed_decode_fence = fence.0;
+            if self.waiting_fence_mask != 0 {
+                self.promote_signalled_waiters();
+            }
         }
     }
 
@@ -457,17 +527,10 @@ impl HwSurfacePool {
     pub fn signal_present_fence(&mut self, fence: SyncFence) {
         if fence.0 > self.completed_present_fence {
             self.completed_present_fence = fence.0;
+            if self.waiting_fence_mask != 0 {
+                self.promote_signalled_waiters();
+            }
         }
-    }
-
-    /// Returns whether `slot` has zero references and all hardware fences completed.
-    fn is_reclaimable(&self, slot: &SurfaceSlot) -> bool {
-        !slot.in_flight_decode
-            && !slot.in_flight_encode
-            && slot.dpb_ref_count == 0
-            && slot.display_ref_count == 0
-            && self.completed_decode_fence >= slot.decode_fence.0
-            && self.completed_present_fence >= slot.present_fence.0
     }
 
     fn slot_state(&self, slot: &SurfaceSlot) -> SurfaceState {
@@ -486,12 +549,14 @@ impl HwSurfacePool {
         }
     }
 
-    /// Returns the number of currently free (immediately acquirable) surfaces.
+    /// Returns the number of currently free (immediately acquirable) surfaces in O(1).
+    #[inline]
     pub fn free_count(&self) -> usize {
-        self.slots.iter().filter(|s| self.is_reclaimable(s)).count()
+        self.free_mask.count_ones() as usize
     }
 
-    /// Returns the number of surfaces currently unavailable (referenced or fence-blocked).
+    /// Returns the number of surfaces currently unavailable (referenced or fence-blocked) in O(1).
+    #[inline]
     pub fn busy_count(&self) -> usize {
         self.slots.len().saturating_sub(self.free_count())
     }
@@ -511,30 +576,32 @@ impl HwSurfacePool {
         })
     }
 
-    fn slot_mut(&mut self, handle: SurfaceHandle) -> Result<&mut SurfaceSlot, HwVideoError> {
-        let slot = self
-            .slots
-            .get_mut(handle.id.0 as usize)
-            .ok_or(HwVideoError::StaleSurfaceHandle)?;
+    #[inline]
+    fn slot_index(&self, handle: SurfaceHandle) -> Result<usize, HwVideoError> {
+        let idx = handle.id.0 as usize;
+        let slot = self.slots.get(idx).ok_or(HwVideoError::StaleSurfaceHandle)?;
         if slot.generation != handle.generation || handle.generation == 0 {
             return Err(HwVideoError::StaleSurfaceHandle);
         }
-        Ok(slot)
+        Ok(idx)
     }
 
-    fn slot_ref(&self, handle: SurfaceHandle) -> Result<&SurfaceSlot, HwVideoError> {
-        let slot = self
-            .slots
-            .get(handle.id.0 as usize)
-            .ok_or(HwVideoError::StaleSurfaceHandle)?;
-        if slot.generation != handle.generation || handle.generation == 0 {
-            return Err(HwVideoError::StaleSurfaceHandle);
-        }
-        Ok(slot)
+    /// Pre-validates that `handle` is live and can accept `additional_refs` DPB refs without overflow.
+    pub(crate) fn validate_dpb_ref_headroom(
+        &self,
+        handle: SurfaceHandle,
+        additional_refs: u32,
+    ) -> Result<(), HwVideoError> {
+        let idx = self.slot_index(handle)?;
+        self.slots[idx]
+            .dpb_ref_count
+            .checked_add(additional_refs)
+            .ok_or(HwVideoError::RefCountOverflow)?;
+        Ok(())
     }
 
     /// Acquires the next free surface from the ring for [`SurfaceUsage::Decode`] or
-    /// [`SurfaceUsage::Encode`], returning `(SurfaceHandle, SyncFence)`.
+    /// [`SurfaceUsage::Encode`] in O(1), returning `(SurfaceHandle, SyncFence)`.
     ///
     /// Returns [`HwVideoError::SurfacePoolExhausted`] if all slots are referenced or still
     /// waiting on unsignalled hardware fences.
@@ -542,38 +609,55 @@ impl HwSurfacePool {
         &mut self,
         usage: SurfaceUsage,
     ) -> Result<(SurfaceHandle, SyncFence), HwVideoError> {
-        let len = self.slots.len();
-        for offset in 0..len {
-            let idx = (self.ring_cursor + offset) % len;
-            if self.is_reclaimable(&self.slots[idx]) {
-                let fence = SyncFence(self.next_decode_fence);
-                self.next_decode_fence = self.next_decode_fence.saturating_add(1);
-
-                let slot = &mut self.slots[idx];
-                slot.generation = slot.generation.saturating_add(1);
-                slot.in_flight_decode = matches!(usage, SurfaceUsage::Decode);
-                slot.in_flight_encode = matches!(usage, SurfaceUsage::Encode);
-                slot.decode_fence = fence;
-
-                let handle = SurfaceHandle {
-                    id: slot.id,
-                    generation: slot.generation,
-                };
-                self.ring_cursor = (idx + 1) % len;
-                self.acquisitions = self.acquisitions.saturating_add(1);
-                return Ok((handle, fence));
-            }
+        let free = self.free_mask;
+        if free == 0 {
+            self.exhaustion_events = self.exhaustion_events.saturating_add(1);
+            return Err(HwVideoError::SurfacePoolExhausted);
         }
-        self.exhaustion_events = self.exhaustion_events.saturating_add(1);
-        Err(HwVideoError::SurfacePoolExhausted)
+
+        // Round-robin selection starting at `ring_cursor`, wrapping to 0 in O(1).
+        let hi = free & (!0u64 << self.ring_cursor);
+        let idx = if hi != 0 {
+            hi.trailing_zeros() as usize
+        } else {
+            free.trailing_zeros() as usize
+        };
+
+        let fence = SyncFence(self.next_decode_fence);
+        self.next_decode_fence = self.next_decode_fence.saturating_add(1);
+
+        let bit = 1u64 << idx;
+        self.free_mask &= !bit;
+        self.waiting_fence_mask &= !bit;
+
+        let slot = &mut self.slots[idx];
+        slot.generation = slot.generation.saturating_add(1);
+        slot.in_flight_decode = matches!(usage, SurfaceUsage::Decode);
+        slot.in_flight_encode = matches!(usage, SurfaceUsage::Encode);
+        slot.decode_fence = fence;
+
+        let handle = SurfaceHandle {
+            id: slot.id,
+            generation: slot.generation,
+        };
+        let next_cursor = idx + 1;
+        self.ring_cursor = if next_cursor == self.slots.len() {
+            0
+        } else {
+            next_cursor
+        };
+        self.acquisitions = self.acquisitions.saturating_add(1);
+        Ok((handle, fence))
     }
 
     /// Convenience wrapper for [`Self::acquire_surface`] with [`SurfaceUsage::Decode`].
+    #[inline]
     pub fn acquire_decode_surface(&mut self) -> Result<(SurfaceHandle, SyncFence), HwVideoError> {
         self.acquire_surface(SurfaceUsage::Decode)
     }
 
     /// Convenience wrapper for [`Self::acquire_surface`] with [`SurfaceUsage::Encode`].
+    #[inline]
     pub fn acquire_encode_surface(&mut self) -> Result<(SurfaceHandle, SyncFence), HwVideoError> {
         self.acquire_surface(SurfaceUsage::Encode)
     }
@@ -583,30 +667,41 @@ impl HwSurfacePool {
     /// Note: the surface remains non-reclaimable until its `decode_fence` is also signalled
     /// via [`Self::signal_decode_fence`] and all DPB/display references are released.
     pub fn finish_engine_submission(&mut self, handle: SurfaceHandle) -> Result<(), HwVideoError> {
-        let slot = self.slot_mut(handle)?;
-        slot.in_flight_decode = false;
-        slot.in_flight_encode = false;
+        let idx = self.slot_index(handle)?;
+        self.slots[idx].in_flight_decode = false;
+        self.slots[idx].in_flight_encode = false;
+        self.refresh_slot_masks(idx);
         Ok(())
     }
 
     /// Increments the DPB reference count on `handle`.
     pub fn add_dpb_ref(&mut self, handle: SurfaceHandle) -> Result<u32, HwVideoError> {
-        let slot = self.slot_mut(handle)?;
-        slot.dpb_ref_count = slot
+        let idx = self.slot_index(handle)?;
+        let next = self.slots[idx]
             .dpb_ref_count
             .checked_add(1)
             .ok_or(HwVideoError::RefCountOverflow)?;
-        Ok(slot.dpb_ref_count)
+        self.slots[idx].dpb_ref_count = next;
+        self.total_dpb_refs += 1;
+        let bit = 1u64 << idx;
+        self.free_mask &= !bit;
+        self.waiting_fence_mask &= !bit;
+        Ok(next)
     }
 
     /// Decrements the DPB reference count on `handle`.
     pub fn release_dpb_ref(&mut self, handle: SurfaceHandle) -> Result<u32, HwVideoError> {
-        let slot = self.slot_mut(handle)?;
-        slot.dpb_ref_count = slot
+        let idx = self.slot_index(handle)?;
+        let next = self.slots[idx]
             .dpb_ref_count
             .checked_sub(1)
             .ok_or(HwVideoError::RefCountUnderflow)?;
-        Ok(slot.dpb_ref_count)
+        self.slots[idx].dpb_ref_count = next;
+        self.total_dpb_refs -= 1;
+        if next == 0 {
+            self.refresh_slot_masks(idx);
+        }
+        Ok(next)
     }
 
     /// Increments the display/compositor reference count on `handle` and allocates a new
@@ -615,25 +710,35 @@ impl HwSurfacePool {
         &mut self,
         handle: SurfaceHandle,
     ) -> Result<(u32, SyncFence), HwVideoError> {
-        let fence = SyncFence(self.next_present_fence);
-        self.next_present_fence = self.next_present_fence.saturating_add(1);
-        let slot = self.slot_mut(handle)?;
-        slot.display_ref_count = slot
+        let idx = self.slot_index(handle)?;
+        let next = self.slots[idx]
             .display_ref_count
             .checked_add(1)
             .ok_or(HwVideoError::RefCountOverflow)?;
-        slot.present_fence = fence;
-        Ok((slot.display_ref_count, fence))
+        let fence = SyncFence(self.next_present_fence);
+        self.next_present_fence = self.next_present_fence.saturating_add(1);
+        self.slots[idx].display_ref_count = next;
+        self.slots[idx].present_fence = fence;
+        self.total_display_refs += 1;
+        let bit = 1u64 << idx;
+        self.free_mask &= !bit;
+        self.waiting_fence_mask &= !bit;
+        Ok((next, fence))
     }
 
     /// Decrements the display/compositor reference count on `handle`.
     pub fn release_display_ref(&mut self, handle: SurfaceHandle) -> Result<u32, HwVideoError> {
-        let slot = self.slot_mut(handle)?;
-        slot.display_ref_count = slot
+        let idx = self.slot_index(handle)?;
+        let next = self.slots[idx]
             .display_ref_count
             .checked_sub(1)
             .ok_or(HwVideoError::RefCountUnderflow)?;
-        Ok(slot.display_ref_count)
+        self.slots[idx].display_ref_count = next;
+        self.total_display_refs -= 1;
+        if next == 0 {
+            self.refresh_slot_masks(idx);
+        }
+        Ok(next)
     }
 
     /// Releases a display reference and clears its `present_fence` when no display refs remain
@@ -643,20 +748,22 @@ impl HwSurfacePool {
         &mut self,
         handle: SurfaceHandle,
     ) -> Result<u32, HwVideoError> {
-        let slot = self.slot_mut(handle)?;
-        slot.display_ref_count = slot
+        let idx = self.slot_index(handle)?;
+        let remaining = self.slots[idx]
             .display_ref_count
             .checked_sub(1)
             .ok_or(HwVideoError::RefCountUnderflow)?;
-        let remaining = slot.display_ref_count;
+        self.slots[idx].display_ref_count = remaining;
+        self.total_display_refs -= 1;
         if remaining == 0 {
-            slot.present_fence = SyncFence(0);
+            self.slots[idx].present_fence = SyncFence(0);
+            self.refresh_slot_masks(idx);
         }
         Ok(remaining)
     }
 
     /// Exports a validated [`ZeroCopyVideoFrame`] pointing directly at the DMA-BUF backing
-    /// of `handle` (zero pixel copies).
+    /// of `handle` (zero pixel copies, zero heap allocations).
     #[allow(clippy::too_many_arguments)]
     pub fn export_zero_copy_frame(
         &self,
@@ -667,13 +774,8 @@ impl HwSurfacePool {
         color_primaries: ColorPrimaries,
         hdr10: Option<Hdr10Metadata>,
     ) -> Result<ZeroCopyVideoFrame, HwVideoError> {
-        let slot = self.slot_ref(handle)?;
-        let mut plane_slice = Vec::with_capacity(self.plane_count);
-        for i in 0..self.plane_count {
-            if let Some(p) = self.planes[i] {
-                plane_slice.push(p);
-            }
-        }
+        let idx = self.slot_index(handle)?;
+        let slot = &self.slots[idx];
         let frame = ZeroCopyVideoFrame::new(
             self.config.width,
             self.config.height,
@@ -687,7 +789,7 @@ impl HwSurfacePool {
                 handle_id: slot.dmabuf_handle,
                 modifier: self.config.drm_modifier,
             },
-            &plane_slice,
+            &self.planes[..self.plane_count],
         )?;
         Ok(frame)
     }
@@ -714,17 +816,16 @@ impl HwSurfacePool {
         Ok(frame.to_qupid_sxch_descriptor())
     }
 
-    /// Returns total DPB reference counts summed across all slots (useful for integrity checks).
+    /// Returns total DPB reference counts summed across all slots in O(1).
+    #[inline]
     pub fn total_dpb_refs(&self) -> u64 {
-        self.slots.iter().map(|s| u64::from(s.dpb_ref_count)).sum()
+        self.total_dpb_refs
     }
 
-    /// Returns total display reference counts summed across all slots.
+    /// Returns total display reference counts summed across all slots in O(1).
+    #[inline]
     pub fn total_display_refs(&self) -> u64 {
-        self.slots
-            .iter()
-            .map(|s| u64::from(s.display_ref_count))
-            .sum()
+        self.total_display_refs
     }
 }
 
@@ -876,11 +977,37 @@ struct DpbEntry {
     holds_entry_dpb_ref: bool,
 }
 
+impl DpbEntry {
+    const EMPTY: Self = Self {
+        surface: SurfaceHandle {
+            id: SurfaceId(0),
+            generation: 0,
+        },
+        decode_fence: SyncFence(0),
+        poc: 0,
+        frame_num: 0,
+        pts_us: 0,
+        dts_us: 0,
+        duration_us: 0,
+        slice_type: PictureSliceType::P,
+        ref_kind: ReferenceKind::NonReference,
+        needs_output: false,
+        decode_order: 0,
+        holds_entry_dpb_ref: false,
+    };
+}
+
 /// Decoded Picture Buffer managing H.264/HEVC/AV1 reference frames and B-frame POC reordering.
+///
+/// Uses fixed inline storage (`[DpbEntry; MAX_DPB_FRAMES]`) and O(1) incremental counters for
+/// cache-local, zero-temporary-allocation per-frame management.
 #[derive(Clone, Debug)]
 pub struct DecodedPictureBuffer {
     config: DpbConfig,
-    entries: Vec<DpbEntry>,
+    entries: [DpbEntry; MAX_DPB_FRAMES],
+    entry_len: usize,
+    pending_output_count: usize,
+    active_ref_count: usize,
     av1_ref_slots: [Option<(SurfaceHandle, SyncFence, i32)>; AV1_NUM_REF_FRAMES],
     next_decode_order: u64,
     idr_flushes: u64,
@@ -912,7 +1039,10 @@ impl DecodedPictureBuffer {
         }
         Ok(Self {
             config,
-            entries: Vec::with_capacity(config.max_dpb_frames),
+            entries: [DpbEntry::EMPTY; MAX_DPB_FRAMES],
+            entry_len: 0,
+            pending_output_count: 0,
+            active_ref_count: 0,
             av1_ref_slots: [None; AV1_NUM_REF_FRAMES],
             next_decode_order: 0,
             idr_flushes: 0,
@@ -929,26 +1059,25 @@ impl DecodedPictureBuffer {
     /// Number of pictures currently resident in the DPB.
     #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entry_len
     }
 
     /// Returns `true` if the DPB has no resident pictures.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entry_len == 0
     }
 
-    /// Number of resident pictures still waiting for POC-ordered output.
+    /// Number of resident pictures still waiting for POC-ordered output in O(1).
+    #[inline]
     pub fn pending_output_count(&self) -> usize {
-        self.entries.iter().filter(|e| e.needs_output).count()
+        self.pending_output_count
     }
 
-    /// Number of active H.264/HEVC reference pictures (short-term + long-term).
+    /// Number of active H.264/HEVC reference pictures (short-term + long-term) in O(1).
+    #[inline]
     pub fn active_ref_count(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|e| e.ref_kind != ReferenceKind::NonReference)
-            .count()
+        self.active_ref_count
     }
 
     /// Number of IDR flushes performed.
@@ -968,25 +1097,61 @@ impl DecodedPictureBuffer {
         self.av1_ref_slots.get(slot_idx).and_then(|s| s.map(|x| x.0))
     }
 
-    /// Inserts a newly decoded picture into the DPB, performs IDR flush / sliding-window
-    /// reference eviction / AV1 reference map refresh, and emits any POC-ordered pictures
-    /// ready for presentation.
-    pub fn insert_picture(
+    #[inline]
+    fn remove_entry_at(
+        &mut self,
+        idx: usize,
+        pool: &mut HwSurfacePool,
+    ) -> Result<(), HwVideoError> {
+        let removed = self.entries[idx];
+        self.entry_len -= 1;
+        if idx < self.entry_len {
+            self.entries[idx] = self.entries[self.entry_len];
+        }
+        if removed.needs_output {
+            self.pending_output_count -= 1;
+        }
+        if removed.ref_kind != ReferenceKind::NonReference {
+            self.active_ref_count -= 1;
+        }
+        if removed.holds_entry_dpb_ref {
+            pool.release_dpb_ref(removed.surface)?;
+        }
+        Ok(())
+    }
+
+    /// Inserts a newly decoded picture into the DPB and appends any POC-ordered pictures ready
+    /// for presentation into `out` (zero intermediate `Vec` allocations when reusing `out`).
+    pub fn insert_picture_into(
         &mut self,
         pool: &mut HwSurfacePool,
         pic: DecodedPictureMeta,
-    ) -> Result<Vec<EmittedPicture>, HwVideoError> {
-        let mut emitted = Vec::new();
+        out: &mut Vec<EmittedPicture>,
+    ) -> Result<(), HwVideoError> {
+        let keep_in_entries = pic.needs_output
+            || (self.config.codec != HwVideoCodec::Av1
+                && pic.ref_kind != ReferenceKind::NonReference);
+
+        // Pre-validate handle liveness & DPB ref headroom BEFORE mutating DPB/IDR state so
+        // stale handles or ref-count overflow leave the DPB untouched.
+        let needed_dpb_refs = if self.config.codec == HwVideoCodec::Av1 {
+            pic.av1_refresh_frame_flags.count_ones() + u32::from(keep_in_entries)
+        } else {
+            u32::from(keep_in_entries)
+        };
+        if needed_dpb_refs > 0 {
+            pool.validate_dpb_ref_headroom(pic.surface, needed_dpb_refs)?;
+        }
 
         // 1. IDR picture flushes all prior pictures in ascending POC order and clears refs.
         if pic.slice_type == PictureSliceType::Idr {
-            emitted.extend(self.drain_all(pool)?);
+            self.drain_all_into(pool, out)?;
             self.idr_flushes = self.idr_flushes.saturating_add(1);
         }
 
         // 2. Enforce H.264/HEVC reference window before inserting a new reference picture.
         if self.config.codec != HwVideoCodec::Av1 && pic.ref_kind != ReferenceKind::NonReference {
-            while self.active_ref_count() >= self.config.max_ref_frames {
+            while self.active_ref_count >= self.config.max_ref_frames {
                 if !self.evict_oldest_short_term_ref(pool)? {
                     break;
                 }
@@ -995,30 +1160,59 @@ impl DecodedPictureBuffer {
 
         // 3. For AV1, update the 8-slot reference frame map with exact per-slot DPB ref counts.
         if self.config.codec == HwVideoCodec::Av1 && pic.av1_refresh_frame_flags != 0 {
-            for slot_idx in 0..AV1_NUM_REF_FRAMES {
-                if (pic.av1_refresh_frame_flags & (1u8 << slot_idx)) != 0 {
-                    // Add ref for incoming surface first so self-replacement never hits 0.
-                    pool.add_dpb_ref(pic.surface)?;
-                    if let Some((old_surface, _, _)) = self.av1_ref_slots[slot_idx] {
-                        pool.release_dpb_ref(old_surface)?;
-                    }
-                    self.av1_ref_slots[slot_idx] = Some((pic.surface, pic.decode_fence, pic.poc));
+            let mut flags = pic.av1_refresh_frame_flags;
+            while flags != 0 {
+                let slot_idx = flags.trailing_zeros() as usize;
+                flags &= flags - 1;
+                // Add ref for incoming surface first so self-replacement never hits 0.
+                pool.add_dpb_ref(pic.surface)?;
+                if let Some((old_surface, _, _)) = self.av1_ref_slots[slot_idx] {
+                    pool.release_dpb_ref(old_surface)?;
                 }
+                self.av1_ref_slots[slot_idx] = Some((pic.surface, pic.decode_fence, pic.poc));
             }
         }
 
         // 4. Insert entry into DPB if it needs output or is an H.264/HEVC reference.
-        let keep_in_entries = pic.needs_output
-            || (self.config.codec != HwVideoCodec::Av1
-                && pic.ref_kind != ReferenceKind::NonReference);
-
         if keep_in_entries {
-            // Make room if DPB is at capacity by emitting the lowest-POC output picture.
-            while self.entries.len() >= self.config.max_dpb_frames {
+            let effective_ref_kind = if self.config.codec == HwVideoCodec::Av1 {
+                // AV1 reference lifetimes are tracked exclusively in `av1_ref_slots`.
+                ReferenceKind::NonReference
+            } else {
+                pic.ref_kind
+            };
+
+            // Fast path: non-reference output frame when reorder depth is 0 and no pending outputs
+            // are ahead of it — emit directly without touching DPB slots (even if all slots hold
+            // pinned long-term references).
+            if effective_ref_kind == ReferenceKind::NonReference
+                && pic.needs_output
+                && self.config.max_num_reorder_frames == 0
+                && self.pending_output_count == 0
+            {
+                let (_, present_fence) = pool.add_display_ref(pic.surface)?;
+                self.next_decode_order = self.next_decode_order.saturating_add(1);
+                out.push(EmittedPicture {
+                    surface: pic.surface,
+                    decode_fence: pic.decode_fence,
+                    present_fence,
+                    poc: pic.poc,
+                    pts_us: pic.pts_us,
+                    dts_us: pic.dts_us,
+                    duration_us: pic.duration_us,
+                    slice_type: pic.slice_type,
+                });
+                return Ok(());
+            }
+
+            // Make room if DPB is at capacity by emitting lowest-POC output, then evicting oldest
+            // short-term ref, and finally (under adversarial all-long-term saturation) oldest long-term ref.
+            while self.entry_len >= self.config.max_dpb_frames {
                 if let Some(out_pic) = self.emit_lowest_poc(pool)? {
-                    emitted.push(out_pic);
-                    self.prune_unused_entries(pool)?;
-                } else if !self.evict_oldest_short_term_ref(pool)? {
+                    out.push(out_pic);
+                } else if !self.evict_oldest_short_term_ref(pool)?
+                    && !self.evict_oldest_long_term_ref(pool)?
+                {
                     break;
                 }
             }
@@ -1026,7 +1220,8 @@ impl DecodedPictureBuffer {
             pool.add_dpb_ref(pic.surface)?;
             let decode_order = self.next_decode_order;
             self.next_decode_order = self.next_decode_order.saturating_add(1);
-            self.entries.push(DpbEntry {
+
+            let entry = DpbEntry {
                 surface: pic.surface,
                 decode_fence: pic.decode_fence,
                 poc: pic.poc,
@@ -1035,30 +1230,58 @@ impl DecodedPictureBuffer {
                 dts_us: pic.dts_us,
                 duration_us: pic.duration_us,
                 slice_type: pic.slice_type,
-                ref_kind: if self.config.codec == HwVideoCodec::Av1 {
-                    // AV1 reference lifetimes are tracked exclusively in `av1_ref_slots`.
-                    ReferenceKind::NonReference
-                } else {
-                    pic.ref_kind
-                },
+                ref_kind: effective_ref_kind,
                 needs_output: pic.needs_output,
                 decode_order,
                 holds_entry_dpb_ref: true,
-            });
+            };
+            self.entries[self.entry_len] = entry;
+            self.entry_len += 1;
+            if entry.needs_output {
+                self.pending_output_count += 1;
+            }
+            if entry.ref_kind != ReferenceKind::NonReference {
+                self.active_ref_count += 1;
+            }
         }
 
         // 5. Emit lowest-POC pictures whenever pending output exceeds `max_num_reorder_frames`.
-        while self.pending_output_count() > self.config.max_num_reorder_frames {
+        // `emit_lowest_poc` immediately prunes emitted non-reference entries in O(1).
+        while self.pending_output_count > self.config.max_num_reorder_frames {
             if let Some(out_pic) = self.emit_lowest_poc(pool)? {
-                emitted.push(out_pic);
+                out.push(out_pic);
             } else {
                 break;
             }
         }
 
-        // 6. Prune entries that are neither referenced nor awaiting output.
-        self.prune_unused_entries(pool)?;
+        Ok(())
+    }
 
+    /// Inserts a newly decoded picture into the DPB, performs IDR flush / sliding-window
+    /// reference eviction / AV1 reference map refresh, and emits any POC-ordered pictures
+    /// ready for presentation.
+    pub fn insert_picture(
+        &mut self,
+        pool: &mut HwSurfacePool,
+        pic: DecodedPictureMeta,
+    ) -> Result<Vec<EmittedPicture>, HwVideoError> {
+        let expected = if pic.slice_type == PictureSliceType::Idr {
+            self.pending_output_count
+                .saturating_add(usize::from(pic.needs_output && self.config.max_num_reorder_frames == 0))
+        } else if self.pending_output_count + usize::from(pic.needs_output)
+            > self.config.max_num_reorder_frames
+        {
+            1
+        } else {
+            0
+        };
+        let mut emitted = if expected > 0 {
+            Vec::with_capacity(expected)
+        } else {
+            Vec::new()
+        };
+        self.insert_picture_into(pool, pic, &mut emitted)?;
         Ok(emitted)
     }
 
@@ -1096,8 +1319,11 @@ impl DecodedPictureBuffer {
         surface_id: SurfaceId,
         long_term_pic_num: u32,
     ) -> Result<(), HwVideoError> {
-        for entry in &mut self.entries {
+        for entry in &mut self.entries[..self.entry_len] {
             if entry.surface.id == surface_id {
+                if entry.ref_kind == ReferenceKind::NonReference {
+                    self.active_ref_count += 1;
+                }
                 entry.ref_kind = ReferenceKind::LongTerm(long_term_pic_num);
                 return Ok(());
             }
@@ -1112,19 +1338,136 @@ impl DecodedPictureBuffer {
         pool: &mut HwSurfacePool,
         surface_id: SurfaceId,
     ) -> Result<(), HwVideoError> {
-        let mut found = false;
-        for entry in &mut self.entries {
-            if entry.surface.id == surface_id {
-                entry.ref_kind = ReferenceKind::NonReference;
-                found = true;
-                break;
+        for idx in 0..self.entry_len {
+            if self.entries[idx].surface.id == surface_id {
+                if self.entries[idx].ref_kind != ReferenceKind::NonReference {
+                    self.entries[idx].ref_kind = ReferenceKind::NonReference;
+                    self.active_ref_count -= 1;
+                }
+                if !self.entries[idx].needs_output {
+                    self.remove_entry_at(idx, pool)?;
+                }
+                return Ok(());
             }
         }
-        if !found {
-            return Err(HwVideoError::PictureNotInDpb(surface_id));
+        Err(HwVideoError::PictureNotInDpb(surface_id))
+    }
+
+    /// Populates caller-provided `l0` and `l1` buffers with H.264/HEVC reference picture lists
+    /// for `current_poc` using compact `u8` index sorting on the stack (48 bytes total, zero
+    /// temporary heap allocations).
+    pub fn build_ref_lists_into(
+        &self,
+        current_poc: i32,
+        l0: &mut Vec<RefPicEntry>,
+        l1: &mut Vec<RefPicEntry>,
+    ) {
+        l0.clear();
+        l1.clear();
+        if self.active_ref_count == 0 {
+            return;
         }
-        self.prune_unused_entries(pool)?;
-        Ok(())
+
+        let mut st_before = [0u8; MAX_DPB_FRAMES];
+        let mut st_before_len = 0usize;
+        let mut st_after = [0u8; MAX_DPB_FRAMES];
+        let mut st_after_len = 0usize;
+        let mut lt_refs = [0u8; MAX_DPB_FRAMES];
+        let mut lt_len = 0usize;
+
+        let entries = &self.entries[..self.entry_len];
+        for (idx, e) in entries.iter().enumerate() {
+            match e.ref_kind {
+                ReferenceKind::NonReference => {}
+                ReferenceKind::ShortTerm => {
+                    if e.poc < current_poc {
+                        let mut pos = st_before_len;
+                        while pos > 0 {
+                            let prev = &entries[st_before[pos - 1] as usize];
+                            if e.poc > prev.poc
+                                || (e.poc == prev.poc && e.decode_order < prev.decode_order)
+                            {
+                                st_before[pos] = st_before[pos - 1];
+                                pos -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        st_before[pos] = idx as u8;
+                        st_before_len += 1;
+                    } else {
+                        let mut pos = st_after_len;
+                        while pos > 0 {
+                            let prev = &entries[st_after[pos - 1] as usize];
+                            if e.poc < prev.poc
+                                || (e.poc == prev.poc && e.decode_order < prev.decode_order)
+                            {
+                                st_after[pos] = st_after[pos - 1];
+                                pos -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        st_after[pos] = idx as u8;
+                        st_after_len += 1;
+                    }
+                }
+                ReferenceKind::LongTerm(lt_num) => {
+                    let mut pos = lt_len;
+                    while pos > 0 {
+                        let prev = &entries[lt_refs[pos - 1] as usize];
+                        let prev_lt = match prev.ref_kind {
+                            ReferenceKind::LongTerm(n) => n,
+                            _ => u32::MAX,
+                        };
+                        if lt_num < prev_lt
+                            || (lt_num == prev_lt && e.decode_order < prev.decode_order)
+                        {
+                            lt_refs[pos] = lt_refs[pos - 1];
+                            pos -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    lt_refs[pos] = idx as u8;
+                    lt_len += 1;
+                }
+            }
+        }
+
+        let total = st_before_len + st_after_len + lt_len;
+        l0.reserve(total);
+        l1.reserve(total);
+
+        #[inline(always)]
+        fn to_ref_entry(e: &DpbEntry) -> RefPicEntry {
+            RefPicEntry {
+                surface: e.surface,
+                poc: e.poc,
+                frame_num: e.frame_num,
+                ref_kind: e.ref_kind,
+            }
+        }
+
+        for &idx in &st_before[..st_before_len] {
+            l0.push(to_ref_entry(&entries[idx as usize]));
+        }
+        for &idx in &st_after[..st_after_len] {
+            l0.push(to_ref_entry(&entries[idx as usize]));
+        }
+        for &idx in &lt_refs[..lt_len] {
+            l0.push(to_ref_entry(&entries[idx as usize]));
+        }
+
+        for &idx in &st_after[..st_after_len] {
+            l1.push(to_ref_entry(&entries[idx as usize]));
+        }
+        for &idx in &st_before[..st_before_len] {
+            l1.push(to_ref_entry(&entries[idx as usize]));
+        }
+        for &idx in &lt_refs[..lt_len] {
+            l1.push(to_ref_entry(&entries[idx as usize]));
+        }
     }
 
     /// Builds H.264/HEVC L0 and L1 reference picture lists for a slice with `current_poc`.
@@ -1134,70 +1477,70 @@ impl DecodedPictureBuffer {
     /// - **L1**: short-term refs with `poc > current_poc` (ascending), then `poc < current_poc`
     ///   (descending), then long-term refs (ascending `long_term_pic_num`).
     pub fn build_ref_lists(&self, current_poc: i32) -> ReferencePictureLists {
-        let mut st_before: Vec<RefPicEntry> = Vec::new();
-        let mut st_after: Vec<RefPicEntry> = Vec::new();
-        let mut lt_refs: Vec<(u32, RefPicEntry)> = Vec::new();
-
-        for e in &self.entries {
-            match e.ref_kind {
-                ReferenceKind::NonReference => {}
-                ReferenceKind::ShortTerm => {
-                    let item = RefPicEntry {
-                        surface: e.surface,
-                        poc: e.poc,
-                        frame_num: e.frame_num,
-                        ref_kind: e.ref_kind,
-                    };
-                    if e.poc < current_poc {
-                        st_before.push(item);
-                    } else {
-                        st_after.push(item);
-                    }
-                }
-                ReferenceKind::LongTerm(lt_num) => {
-                    lt_refs.push((
-                        lt_num,
-                        RefPicEntry {
-                            surface: e.surface,
-                            poc: e.poc,
-                            frame_num: e.frame_num,
-                            ref_kind: e.ref_kind,
-                        },
-                    ));
-                }
-            }
-        }
-
-        st_before.sort_by(|a, b| b.poc.cmp(&a.poc));
-        st_after.sort_by(|a, b| a.poc.cmp(&b.poc));
-        lt_refs.sort_by_key(|(lt_num, _)| *lt_num);
-
-        let mut l0 = Vec::with_capacity(st_before.len() + st_after.len() + lt_refs.len());
-        l0.extend(st_before.iter().copied());
-        l0.extend(st_after.iter().copied());
-        l0.extend(lt_refs.iter().map(|(_, item)| *item));
-
-        let mut l1 = Vec::with_capacity(st_before.len() + st_after.len() + lt_refs.len());
-        l1.extend(st_after.iter().copied());
-        l1.extend(st_before.iter().copied());
-        l1.extend(lt_refs.iter().map(|(_, item)| *item));
-
+        let cap = self.active_ref_count;
+        let mut l0 = if cap > 0 { Vec::with_capacity(cap) } else { Vec::new() };
+        let mut l1 = if cap > 0 { Vec::with_capacity(cap) } else { Vec::new() };
+        self.build_ref_lists_into(current_poc, &mut l0, &mut l1);
         ReferencePictureLists { l0, l1 }
     }
 
-    /// Drains all remaining unoutputted pictures in ascending POC order and releases every
-    /// DPB reference (both H.264/HEVC entries and AV1 8-slot map).
-    pub fn drain_all(
+    /// Drains all remaining unoutputted pictures in ascending POC order into `out` and releases
+    /// every DPB reference (both H.264/HEVC entries and AV1 8-slot map).
+    pub fn drain_all_into(
         &mut self,
         pool: &mut HwSurfacePool,
-    ) -> Result<Vec<EmittedPicture>, HwVideoError> {
-        let mut emitted = Vec::new();
-        while let Some(pic) = self.emit_lowest_poc(pool)? {
-            emitted.push(pic);
+        out: &mut Vec<EmittedPicture>,
+    ) -> Result<(), HwVideoError> {
+        // Collect pending-output indices on the stack (16 bytes) and insertion-sort by `(poc, decode_order)`.
+        if self.pending_output_count > 0 {
+            let mut order = [0u8; MAX_DPB_FRAMES];
+            let mut order_len = 0usize;
+            for idx in 0..self.entry_len {
+                let e = &self.entries[idx];
+                if !e.needs_output {
+                    continue;
+                }
+                let key = (e.poc, e.decode_order);
+                let mut pos = order_len;
+                while pos > 0 {
+                    let prev = &self.entries[order[pos - 1] as usize];
+                    if key < (prev.poc, prev.decode_order) {
+                        order[pos] = order[pos - 1];
+                        pos -= 1;
+                    } else {
+                        break;
+                    }
+                }
+                order[pos] = idx as u8;
+                order_len += 1;
+            }
+
+            out.reserve(order_len);
+            for &idx in &order[..order_len] {
+                let entry = &mut self.entries[idx as usize];
+                let (_, present_fence) = pool.add_display_ref(entry.surface)?;
+                entry.needs_output = false;
+                self.pending_output_count -= 1;
+                out.push(EmittedPicture {
+                    surface: entry.surface,
+                    decode_fence: entry.decode_fence,
+                    present_fence,
+                    poc: entry.poc,
+                    pts_us: entry.pts_us,
+                    dts_us: entry.dts_us,
+                    duration_us: entry.duration_us,
+                    slice_type: entry.slice_type,
+                });
+            }
         }
 
         // Release all remaining DPB entry references.
-        for entry in self.entries.drain(..) {
+        let count = self.entry_len;
+        self.entry_len = 0;
+        self.pending_output_count = 0;
+        self.active_ref_count = 0;
+        for idx in 0..count {
+            let entry = self.entries[idx];
             if entry.holds_entry_dpb_ref {
                 pool.release_dpb_ref(entry.surface)?;
             }
@@ -1210,6 +1553,21 @@ impl DecodedPictureBuffer {
             }
         }
 
+        Ok(())
+    }
+
+    /// Drains all remaining unoutputted pictures in ascending POC order and releases every
+    /// DPB reference (both H.264/HEVC entries and AV1 8-slot map).
+    pub fn drain_all(
+        &mut self,
+        pool: &mut HwSurfacePool,
+    ) -> Result<Vec<EmittedPicture>, HwVideoError> {
+        let mut emitted = if self.pending_output_count > 0 {
+            Vec::with_capacity(self.pending_output_count)
+        } else {
+            Vec::new()
+        };
+        self.drain_all_into(pool, &mut emitted)?;
         Ok(emitted)
     }
 
@@ -1217,8 +1575,12 @@ impl DecodedPictureBuffer {
         &mut self,
         pool: &mut HwSurfacePool,
     ) -> Result<Option<EmittedPicture>, HwVideoError> {
+        if self.pending_output_count == 0 {
+            return Ok(None);
+        }
         let mut best_idx: Option<usize> = None;
-        for (idx, entry) in self.entries.iter().enumerate() {
+        for idx in 0..self.entry_len {
+            let entry = &self.entries[idx];
             if !entry.needs_output {
                 continue;
             }
@@ -1237,9 +1599,16 @@ impl DecodedPictureBuffer {
         let Some(idx) = best_idx else {
             return Ok(None);
         };
-        let entry = &mut self.entries[idx];
-        entry.needs_output = false;
+        let entry = self.entries[idx];
         let (_, present_fence) = pool.add_display_ref(entry.surface)?;
+        self.entries[idx].needs_output = false;
+        self.pending_output_count -= 1;
+
+        // Immediately reclaim entry if it is not referenced.
+        if entry.ref_kind == ReferenceKind::NonReference {
+            self.remove_entry_at(idx, pool)?;
+        }
+
         Ok(Some(EmittedPicture {
             surface: entry.surface,
             decode_fence: entry.decode_fence,
@@ -1254,7 +1623,8 @@ impl DecodedPictureBuffer {
 
     fn evict_oldest_short_term_ref(&mut self, pool: &mut HwSurfacePool) -> Result<bool, HwVideoError> {
         let mut oldest_idx: Option<usize> = None;
-        for (idx, entry) in self.entries.iter().enumerate() {
+        for idx in 0..self.entry_len {
+            let entry = &self.entries[idx];
             if entry.ref_kind != ReferenceKind::ShortTerm {
                 continue;
             }
@@ -1270,25 +1640,41 @@ impl DecodedPictureBuffer {
             return Ok(false);
         };
         self.entries[idx].ref_kind = ReferenceKind::NonReference;
+        self.active_ref_count -= 1;
         self.evicted_refs = self.evicted_refs.saturating_add(1);
-        self.prune_unused_entries(pool)?;
+        if !self.entries[idx].needs_output {
+            self.remove_entry_at(idx, pool)?;
+        }
         Ok(true)
     }
 
-    fn prune_unused_entries(&mut self, pool: &mut HwSurfacePool) -> Result<(), HwVideoError> {
-        let mut i = 0;
-        while i < self.entries.len() {
-            if !self.entries[i].needs_output && self.entries[i].ref_kind == ReferenceKind::NonReference
-            {
-                let removed = self.entries.remove(i);
-                if removed.holds_entry_dpb_ref {
-                    pool.release_dpb_ref(removed.surface)?;
-                }
-            } else {
-                i += 1;
+    /// Last-resort eviction when the DPB is 100% saturated with pinned long-term references
+    /// and no output frame or short-term reference can be freed.
+    fn evict_oldest_long_term_ref(&mut self, pool: &mut HwSurfacePool) -> Result<bool, HwVideoError> {
+        let mut oldest_idx: Option<usize> = None;
+        for idx in 0..self.entry_len {
+            let entry = &self.entries[idx];
+            if !matches!(entry.ref_kind, ReferenceKind::LongTerm(_)) {
+                continue;
+            }
+            let older = match oldest_idx {
+                None => true,
+                Some(o) => entry.decode_order < self.entries[o].decode_order,
+            };
+            if older {
+                oldest_idx = Some(idx);
             }
         }
-        Ok(())
+        let Some(idx) = oldest_idx else {
+            return Ok(false);
+        };
+        self.entries[idx].ref_kind = ReferenceKind::NonReference;
+        self.active_ref_count -= 1;
+        self.evicted_refs = self.evicted_refs.saturating_add(1);
+        if !self.entries[idx].needs_output {
+            self.remove_entry_at(idx, pool)?;
+        }
+        Ok(true)
     }
 }
 
@@ -1439,9 +1825,7 @@ impl HwVideoPipeline4k60 {
         if decode_time_us > self.stats.max_decode_time_us {
             self.stats.max_decode_time_us = decode_time_us;
         }
-        if decode_time_us > FRAME_BUDGET_4K60_US.min(self.frame_budget_us.max(FRAME_BUDGET_4K60_US))
-            || decode_time_us > self.frame_budget_us
-        {
+        if decode_time_us > self.frame_budget_us.min(FRAME_BUDGET_4K60_US) {
             self.stats.budget_overruns_4k60 = self.stats.budget_overruns_4k60.saturating_add(1);
         }
     }
