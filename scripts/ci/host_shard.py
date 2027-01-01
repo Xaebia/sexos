@@ -12,6 +12,7 @@ Usage:
   python3 scripts/ci/host_shard.py --shard 2/4 --dry-run
   python3 scripts/ci/host_shard.py --list [--shard 1/4]
   python3 scripts/ci/host_shard.py --json
+  python3 scripts/ci/host_shard.py --verify
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -67,8 +69,8 @@ class ExecutionUnit:
     batched: bool = False
 
 
-# All 129 runnable steps from the baseline monolithic `host` job plus the 10
-# verified host-safe CI-blind workspace crates (122 `#[test]` functions).
+# All 129 runnable steps from the baseline monolithic `host` job plus 51
+# verified host-safe CI-blind workspace crates (1,044 `#[test]` functions).
 # Ordering inside each shard preserves setup dependencies:
 # - Shard 0: `rustfmt` runs before `Host proof regressions` (which invokes kernel_size.py).
 # - Shard 2: `apt_install.sh ffmpeg` (`moan-export-oracle`) runs before `rtc-host-gate`
@@ -431,6 +433,118 @@ HOST_STEPS: tuple[HostStep, ...] = (
         packages=("sex-elope",),
         origin="blind-crate",
     ),
+    HostStep(
+        step_id="blind-zebra-satin",
+        name="Zebra Satin Ampere GPU passes, prefill/Elope planners and simulated GPU model on the host",
+        shard=0,
+        kind="cargo-release",
+        packages=("zebra-satin",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-arch-aarch64",
+        name="AArch64 architecture instruction/system-register models on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sex-arch-aarch64",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-build",
+        name="SexOS build graph and deterministic SHA-256 Merkle cache on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sex-build",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-build-gpu",
+        name="GPU build pipeline planning and dispatch model on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sex-build-gpu",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-crypt",
+        name="AES-XTS sector encryption and key derivation (sex-crypt) on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sex-crypt",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-hotswap",
+        name="Live server hotswap state transfer and migration protocol on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sex-hotswap",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-init",
+        name="Init service supervision DAG and restart policy model on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sex-init",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-io-ring",
+        name="Lock-free SPSC I/O ring and wait doorbell model on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sex-io-ring",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-object-model",
+        name="Typed kernel/userspace object model invariants on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sex-object-model",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-ops",
+        name="System operations and telemetry backend model on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sex-ops",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-trust-config",
+        name="TLS trust roots configuration parser on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sex-trust-config",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sexc-pool",
+        name="SexC pooled slab allocator and pool invariants on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sexc-pool",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-patchwork",
+        name="Patchwork package graft manifest and catalog core on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("patchwork",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sexstore",
+        name="Sexstore persistent dual-page KV/object store server core on the host",
+        shard=0,
+        kind="cargo-plain",
+        packages=("sexstore",),
+        origin="blind-crate",
+    ),
 
     # =========================================================================
     # SHARD 1 — ui-office-docs (UI, toolkit, office, fonts, docs, security)
@@ -783,6 +897,54 @@ HOST_STEPS: tuple[HostStep, ...] = (
         packages=("sex-fpkit",),
         origin="blind-crate",
     ),
+    HostStep(
+        step_id="blind-sex-canvas",
+        name="2D canvas compositor and SVG rasterizer (sex-canvas) on the host",
+        shard=1,
+        kind="cargo-plain",
+        packages=("sex-canvas",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-organize",
+        name="Workspace and file organizer rules (sex-organize) on the host",
+        shard=1,
+        kind="cargo-plain",
+        packages=("sex-organize",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-spell",
+        name="Offline spellchecker lexicon and user ring-word set (sex-spell) on the host",
+        shard=1,
+        kind="cargo-plain",
+        packages=("sex-spell",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-silkbar-model",
+        name="SilkBar status bar data model and layout invariants on the host",
+        shard=1,
+        kind="cargo-plain",
+        packages=("silkbar-model",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-tailor-core",
+        name="Tailor core engine and layout/perf invariants on the host",
+        shard=1,
+        kind="cargo-plain",
+        packages=("tailor-core",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-store",
+        name="Store app catalog, install state and UI model on the host",
+        shard=1,
+        kind="cargo-plain",
+        packages=("store",),
+        origin="blind-crate",
+    ),
 
     # =========================================================================
     # SHARD 2 — media-3d (Audio, video, FFmpeg, WebRTC, Cabaret, Splicy, 3D)
@@ -943,13 +1105,53 @@ HOST_STEPS: tuple[HostStep, ...] = (
         kind="cargo-plain",
         packages=("sex-webaudio",),
     ),
-    # Shard 2 blind crate (4K60 media pacing)
+    # Shard 2 blind crates (4K60 pacing, GPU rendering, OpenGL/WGSL and media server)
     HostStep(
         step_id="blind-sex-scanout-pacing",
         name="4K60 scanout pacing, frame ring and NV12/YUV->RGBA color conversion on the host",
         shard=2,
         kind="cargo-release",
         packages=("sex-scanout-pacing",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-organza",
+        name="Organza GPU rendering and shader resource layer on the host",
+        shard=2,
+        kind="cargo-plain",
+        packages=("organza",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-scene-gpu",
+        name="GPU scene graph encoding and draw command model on the host",
+        shard=2,
+        kind="cargo-plain",
+        packages=("sex-scene-gpu",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-gl",
+        name="Software OpenGL/WebGL rasterizer and shader pipeline (sex-gl) on the host",
+        shard=2,
+        kind="cargo-plain",
+        packages=("sex-gl",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-media-srv",
+        name="Media server catalog, transcode and Jellyfin-compatible core on the host",
+        shard=2,
+        kind="cargo-plain",
+        packages=("sex-media-srv",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-media-srv-server",
+        name="Media server HTTP daemon framing and auth guards on the host",
+        shard=2,
+        kind="cargo-plain",
+        packages=("sex-media-srv-server",),
         origin="blind-crate",
     ),
 
@@ -1182,24 +1384,193 @@ HOST_STEPS: tuple[HostStep, ...] = (
         packages=("parlor-core",),
         origin="blind-crate",
     ),
+    HostStep(
+        step_id="blind-sex-acquire-server",
+        name="Acquire daemon HTTP framing and API guards on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-acquire-server",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-agent",
+        name="Local AI agent runtime, tool policy and Soma router (sex-agent) on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-agent",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-agent-server",
+        name="Agent daemon HTTP/WebSocket framing and auth guards on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-agent-server",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-comms",
+        name="Comms protocol core, room routing and message framing on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-comms",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-comms-server",
+        name="Comms daemon HTTP/WebSocket server and auth guards on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-comms-server",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-debrid",
+        name="Debrid media aggregator and HTTP range streamer core on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-debrid",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-debrid-server",
+        name="Debrid daemon HTTP framing and path-safety guards on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-debrid-server",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-edge",
+        name="Edge reverse proxy router, header rewriter and WebSocket upgrade core on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-edge",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-edge-server",
+        name="Edge reverse proxy daemon framing and auth guards on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-edge-server",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-fetch",
+        name="Browser Fetch API, cookie jar and CORS header policy (sex-fetch) on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-fetch",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-net-config",
+        name="Network configuration parser and interface rules (sex-net-config) on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-net-config",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-vault",
+        name="Vault SMB3/file-sharing protocol core (sex-vault) on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-vault",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-vault-server",
+        name="Vault daemon secret handling and loopback integration tests on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-vault-server",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-sex-migrate",
+        name="System migration scanner and archive packer (sex-migrate) on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("sex-migrate",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-tether-proto",
+        name="Tether remote-control wire protocol and framing (tether-proto) on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("tether-proto",),
+        origin="blind-crate",
+    ),
+    HostStep(
+        step_id="blind-delta-git2",
+        name="Delta git2-gix adapter shim on the host",
+        shard=3,
+        kind="cargo-plain",
+        packages=("delta-git2",),
+        origin="blind-crate",
+    ),
 )
 
 # Host-safe previously CI-blind workspace crates newly covered by `HOST_STEPS`.
 ADDED_BLIND_CRATES: tuple[str, ...] = (
+    "delta-git2",
     "gaze-core",
+    "organza",
     "parlor-core",
+    "patchwork",
     "sex-acquire",
+    "sex-acquire-server",
+    "sex-agent",
+    "sex-agent-server",
+    "sex-arch-aarch64",
+    "sex-build",
+    "sex-build-gpu",
+    "sex-canvas",
     "sex-collar",
+    "sex-comms",
+    "sex-comms-server",
+    "sex-crypt",
+    "sex-debrid",
+    "sex-debrid-server",
+    "sex-edge",
+    "sex-edge-server",
     "sex-elope",
+    "sex-fetch",
     "sex-fingerprint",
     "sex-fpkit",
+    "sex-gl",
+    "sex-hotswap",
+    "sex-init",
+    "sex-io-ring",
+    "sex-media-srv",
+    "sex-media-srv-server",
+    "sex-migrate",
+    "sex-net-config",
+    "sex-object-model",
+    "sex-ops",
+    "sex-organize",
     "sex-ozaki",
     "sex-satin-v3",
     "sex-scanout-pacing",
+    "sex-scene-gpu",
+    "sex-spell",
+    "sex-trust-config",
+    "sex-vault",
+    "sex-vault-server",
+    "sexc-pool",
+    "sexstore",
+    "silkbar-model",
+    "store",
+    "tailor-core",
+    "tether-proto",
+    "zebra-satin",
 )
 
-# Crates audited in the 14-crate CI-blind sweep that are intentionally NOT
-# invoked via workspace `cargo test --locked -p <crate>` on Linux host:
+# Crates audited in the CI-blind workspace sweeps that are intentionally NOT
+# invoked via workspace `cargo test --locked -p <crate>` on host shards:
 EXCLUDED_BLIND_CRATES: dict[str, str] = {
     "sex-gamepad": (
         "standalone [workspace] crate outside root Cargo.toml; already compiled "
@@ -1215,10 +1586,36 @@ EXCLUDED_BLIND_CRATES: dict[str, str] = {
         "sex-app with default `heap` feature registering SexOS's Talc "
         "#[global_allocator] backed by SexOS PDX syscalls"
     ),
-    "zebra-satin": (
-        "pre-existing master failure in crates/zebra-satin/tests/sim_model.rs:457 "
-        "(greedy_batch_16_matches_sequential_on_simulated_gpu panics left: 1, "
-        "right: 6; 53/54 pass); tracked for root-cause fix before re-enabling"
+    "sex-app": (
+        "host-incompatible allocator: crates/sex-app/Cargo.toml enables default "
+        "`heap` feature registering SexOS's Talc #[global_allocator]; heap limits "
+        "are verified via scripts/program_heap_limit_host_gate.sh (shard 1)"
+    ),
+    "sex-crossdress-vk": (
+        "Linux x86_64 Vulkan/Lavapipe/Wine/DXVK integration tests "
+        "(#![cfg(all(target_os = \"linux\", target_arch = \"x86_64\"))]); "
+        "covered by .github/workflows/mesa-nvk.yml"
+    ),
+    "sex-image": (
+        "x86_64 #![no_std] default-feature compile error in "
+        "crates/sex-image/src/simd.rs:1166,1211 (std::is_x86_feature_detected! "
+        "without std); tracked for root-cause fix before enabling"
+    ),
+    "sex-libc": (
+        "depends on sex-app whose src/lib.rs & src/tls.rs use unconditional "
+        "x86_64 inline asm!; covered on x86_64 by .github/workflows/jsc.yml"
+    ),
+    "sex-std": (
+        "x86_64-sex-std.json Hermit PAL depending on sex-app whose src/lib.rs & "
+        "src/tls.rs use unconditional x86_64 inline asm!"
+    ),
+    "sexshop": (
+        "pre-existing host failure in 1/11 tests on origin/master; tracked for "
+        "root-cause fix before enabling (never silently --skip'd)"
+    ),
+    "tether-bridge": (
+        "tools/tether-bridge/src/discovery.rs:123 (answers_find_for_app_only) "
+        "binds fixed shared UDP DISCOVERY_PORT and is host-environment sensitive"
     ),
 }
 
@@ -1428,6 +1825,59 @@ def run_shard(shard: int, dry_run: bool = False) -> int:
     return 0
 
 
+def verify_plan() -> list[str]:
+    """Run static self-checks on the 4-way shard partition and blind-crate lists."""
+    errors: list[str] = []
+
+    step_ids = [s.step_id for s in HOST_STEPS]
+    if len(step_ids) != len(set(step_ids)):
+        errors.append("duplicate step_id in HOST_STEPS")
+
+    blind_pkgs: list[str] = []
+    for s in HOST_STEPS:
+        if s.shard not in SHARD_DOMAINS:
+            errors.append(f"step {s.step_id!r} has invalid shard {s.shard!r}")
+        if s.origin == "blind-crate":
+            blind_pkgs.extend(s.packages)
+
+    if sorted(blind_pkgs) != sorted(ADDED_BLIND_CRATES) or len(blind_pkgs) != len(set(blind_pkgs)):
+        errors.append(
+            f"blind-crate steps {sorted(blind_pkgs)} do not match ADDED_BLIND_CRATES {sorted(ADDED_BLIND_CRATES)}"
+        )
+
+    if list(ADDED_BLIND_CRATES) != sorted(ADDED_BLIND_CRATES):
+        errors.append("ADDED_BLIND_CRATES is not sorted alphabetically")
+
+    overlap = set(ADDED_BLIND_CRATES) & set(EXCLUDED_BLIND_CRATES)
+    if overlap:
+        errors.append(f"crates present in both ADDED and EXCLUDED: {sorted(overlap)}")
+
+    seen_ids: list[str] = []
+    all_cmds: list[str] = []
+    for sh in range(SHARD_COUNT):
+        plan = build_execution_plan(sh)
+        if not plan:
+            errors.append(f"shard {sh} has 0 execution units")
+        for unit in plan:
+            seen_ids.extend(unit.step_ids)
+            all_cmds.append(unit.command)
+            if "--skip" in unit.command:
+                errors.append(f"forbidden --skip flag in unit {unit.label!r}")
+            chk = subprocess.run(["bash", "-n"], input=unit.command, text=True, capture_output=True)
+            if chk.returncode != 0:
+                errors.append(f"bash -n failed for {unit.label!r}: {chk.stderr.strip()}")
+
+    if set(seen_ids) != set(step_ids) or len(seen_ids) != len(step_ids):
+        errors.append("execution plan does not partition HOST_STEPS exactly")
+
+    joined = "\n".join(all_cmds)
+    for script_rel in sorted(set(re.findall(r"scripts/[\w/.-]+\.(?:sh|py)", joined))):
+        if not (ROOT / script_rel).is_file():
+            errors.append(f"referenced script missing: {script_rel}")
+
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run one shard of SexOS CI host regressions.")
     parser.add_argument(
@@ -1449,6 +1899,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print shard plan summary as JSON and exit.",
     )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Verify shard partition invariants, script references, and bash syntax.",
+    )
     args = parser.parse_args(argv)
 
     shard: int | None = None
@@ -1458,6 +1913,24 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
+
+    if args.verify:
+        errors = verify_plan()
+        if errors:
+            for err in errors:
+                print(f"VERIFY FAIL: {err}", file=sys.stderr)
+            return 1
+        s = summary_dict()
+        shard_counts = ", ".join(
+            f"s{k}={v['logical_steps']}steps/{v['execution_units']}units"
+            for k, v in s["shards"].items()
+        )
+        print(
+            f"VERIFY OK: {s['total_logical_steps']} steps "
+            f"({s['total_baseline_steps']} baseline + {s['total_blind_crate_steps']} blind crates, "
+            f"{len(EXCLUDED_BLIND_CRATES)} excluded) across {SHARD_COUNT} shards ({shard_counts})"
+        )
+        return 0
 
     if args.json:
         print(json.dumps(summary_dict(shard), indent=2))
@@ -1478,7 +1951,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if shard is None:
-        print(f"error: --shard <index>/{SHARD_COUNT} is required unless --list or --json is set", file=sys.stderr)
+        print(
+            f"error: --shard <index>/{SHARD_COUNT} is required unless --list, --json, or --verify is set",
+            file=sys.stderr,
+        )
         return 2
 
     return run_shard(shard, dry_run=args.dry_run)
