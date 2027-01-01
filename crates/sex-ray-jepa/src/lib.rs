@@ -25,9 +25,10 @@ use alloc::vec::Vec;
 use core::mem::{align_of, size_of};
 
 use math::{
-    abs_f32, clamp_nonneg_finite_fast, exp_m1_nonneg_fast, exp_m1_strip, hash_latent6,
-    is_nonfinite_bits, ln_1p_nonneg_fast, ln_1p_strip, ln_f32, round_to_i64, round_to_u32,
-    sanitize_finite, sqrt_f32, sqrt_nonneg_fast, sqrt_strip, STRIP,
+    abs_f32, clamp_nonneg_finite_fast, exp_f32_finite, exp_m1_nonneg_fast, exp_m1_strip,
+    hash_latent6, is_nonfinite_bits, ln_1p_nonneg_fast, ln_1p_strip, ln_f32, round_to_i64,
+    round_to_u32, rsqrt_f32, sanitize_finite, sqrt_f32, sqrt_nonneg_fast, sqrt_strip_inplace,
+    STRIP,
 };
 pub use sex_soma_abi::{JepaDomain, SurpriseEvent, VERIFY_RAY_ENERGY_CONSERVED};
 pub use wgsl::{
@@ -302,7 +303,10 @@ impl FrameAction {
 
     #[inline]
     fn log_light_flux(&self) -> f32 {
-        if !self.delta_light_flux.is_finite() || self.delta_light_flux <= 0.0 {
+        if self.delta_light_flux == 1.0 {
+            return 0.0;
+        }
+        if is_nonfinite_bits(self.delta_light_flux) || self.delta_light_flux <= 0.0 {
             return 0.0;
         }
         ln_f32(self.delta_light_flux.clamp(1.0e-4, 1.0e4))
@@ -410,8 +414,9 @@ impl PluckerRayQuery {
             sanitize_finite(dir[2], -1.0e6, 1.0e6, 0.0),
         ];
         let len_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-        let dn = if len_sq > 1.0e-24 && !is_nonfinite_bits(len_sq) {
-            let inv = 1.0 / sqrt_f32(len_sq);
+        // `|d[i]| <= 1e6` guarantees `len_sq <= 3e12` is always finite; `rsqrt_f32` avoids `fdiv`.
+        let dn = if len_sq > 1.0e-24 {
+            let inv = rsqrt_f32(len_sq);
             [d[0] * inv, d[1] * inv, d[2] * inv]
         } else {
             [0.0, 0.0, -1.0]
@@ -474,21 +479,6 @@ impl PluckerRayQuery {
             m2[0], m2[1], m2[2], m2[3], m3[0], m3[1], m3[2], m3[3],
         ]
     }
-}
-
-/// Finite-safe pure-`core` `exp(x)` on `[-20.0, 20.0]` (`< 2.5e-6` max relative error).
-#[inline]
-fn exp_f32_finite(x: f32) -> f32 {
-    if is_nonfinite_bits(x) {
-        return 1.0;
-    }
-    let xc = x.clamp(-20.0, 20.0);
-    let k = round_to_i64(xc * core::f32::consts::LOG2_E) as i32;
-    let r = xc - (k as f32) * core::f32::consts::LN_2;
-    let exp_r = 1.0
-        + r * (1.0 + r * (0.5 + r * ((1.0 / 6.0) + r * ((1.0 / 24.0) + r * (1.0 / 120.0)))));
-    let pow2k = f32::from_bits(((k + 127) as u32) << 23);
-    exp_r * pow2k
 }
 
 /// Telemetry receipt returned by [`FluxScaleSepHead::predict_and_update`].
@@ -611,39 +601,50 @@ impl FluxScaleSepHead {
         *self = Self::new();
     }
 
-    #[inline]
+    #[inline(always)]
     fn sanitize_vec(z: [f32; LATENT_DIM]) -> [f32; LATENT_DIM] {
-        let mut out = [0.0f32; LATENT_DIM];
-        let mut i = 0;
-        while i < LATENT_DIM {
-            out[i] = sanitize_finite(z[i], -1.0e5, 1.0e5, 0.0);
-            i += 1;
+        let sum = (z[0] + z[1]) + (z[2] + z[3]) + (z[4] + z[5]);
+        if !is_nonfinite_bits(sum) {
+            [
+                z[0].max(-1.0e5).min(1.0e5),
+                z[1].max(-1.0e5).min(1.0e5),
+                z[2].max(-1.0e5).min(1.0e5),
+                z[3].max(-1.0e5).min(1.0e5),
+                z[4].max(-1.0e5).min(1.0e5),
+                z[5].max(-1.0e5).min(1.0e5),
+            ]
+        } else {
+            [
+                sanitize_finite(z[0], -1.0e5, 1.0e5, 0.0),
+                sanitize_finite(z[1], -1.0e5, 1.0e5, 0.0),
+                sanitize_finite(z[2], -1.0e5, 1.0e5, 0.0),
+                sanitize_finite(z[3], -1.0e5, 1.0e5, 0.0),
+                sanitize_finite(z[4], -1.0e5, 1.0e5, 0.0),
+                sanitize_finite(z[5], -1.0e5, 1.0e5, 0.0),
+            ]
         }
-        out
     }
 
-    #[inline]
+    #[inline(always)]
     fn decompose(
         z: [f32; LATENT_DIM],
         fallback_dir: [f32; LATENT_DIM],
     ) -> ([f32; LATENT_DIM], f32, f32) {
-        let mut norm_sq = 0.0f32;
-        let mut i = 0;
-        while i < LATENT_DIM {
-            norm_sq += z[i] * z[i];
-            i += 1;
-        }
-        let r = sqrt_f32(norm_sq);
-        if is_nonfinite_bits(r) || r <= FLUX_MIN_NORM {
+        let norm_sq =
+            (z[0] * z[0] + z[1] * z[1]) + (z[2] * z[2] + z[3] * z[3]) + (z[4] * z[4] + z[5] * z[5]);
+        if is_nonfinite_bits(norm_sq) || norm_sq <= FLUX_MIN_NORM * FLUX_MIN_NORM {
             return (fallback_dir, FLUX_MIN_NORM, FLUX_LOG_SCALE_MIN);
         }
-        let inv_r = 1.0 / r;
-        let mut u = [0.0f32; LATENT_DIM];
-        let mut j = 0;
-        while j < LATENT_DIM {
-            u[j] = z[j] * inv_r;
-            j += 1;
-        }
+        let inv_r = rsqrt_f32(norm_sq);
+        let r = norm_sq * inv_r;
+        let u = [
+            z[0] * inv_r,
+            z[1] * inv_r,
+            z[2] * inv_r,
+            z[3] * inv_r,
+            z[4] * inv_r,
+            z[5] * inv_r,
+        ];
         let log_r = ln_f32(r).clamp(FLUX_LOG_SCALE_MIN, FLUX_LOG_SCALE_MAX);
         (u, r, log_r)
     }
@@ -723,26 +724,27 @@ impl FluxScaleSepHead {
             l2_sq += diff * diff;
             i += 1;
         }
-        let pred_dir_cos = sanitize_finite(cos_acc, -1.0, 1.0, 0.0);
-        let scale_err = sanitize_finite(abs_f32(log_r_obs - pred_log_scale), 0.0, 1.0e6, 0.0);
-        let combined_l2 = sanitize_finite(sqrt_f32(l2_sq), 0.0, 1.0e6, 0.0);
+        let pred_dir_cos = cos_acc.max(-1.0).min(1.0);
+        let scale_err = abs_f32(log_r_obs - pred_log_scale).max(0.0).min(1.0e6);
+        let combined_l2 = sqrt_f32(l2_sq).max(0.0).min(1.0e6);
 
         // Decoupled unit-sphere tangent velocity update (immune to multiplicative light pulses).
-        let mut raw_delta = [0.0f32; LATENT_DIM];
-        let mut radial_proj = 0.0f32;
-        let mut j = 0;
-        while j < LATENT_DIM {
-            let d = u_obs[j] - self.prev_dir[j];
-            raw_delta[j] = d;
-            radial_proj += d * u_obs[j];
-            j += 1;
-        }
-        let mut k = 0;
-        while k < LATENT_DIM {
+        let raw_delta = [
+            u_obs[0] - self.prev_dir[0],
+            u_obs[1] - self.prev_dir[1],
+            u_obs[2] - self.prev_dir[2],
+            u_obs[3] - self.prev_dir[3],
+            u_obs[4] - self.prev_dir[4],
+            u_obs[5] - self.prev_dir[5],
+        ];
+        let radial_proj = (raw_delta[0] * u_obs[0] + raw_delta[1] * u_obs[1])
+            + (raw_delta[2] * u_obs[2] + raw_delta[3] * u_obs[3])
+            + (raw_delta[4] * u_obs[4] + raw_delta[5] * u_obs[5]);
+        let one_minus_a = 1.0 - FLUX_DIR_ALPHA;
+        for k in 0..LATENT_DIM {
             let tangent = raw_delta[k] - radial_proj * u_obs[k];
-            let updated = (1.0 - FLUX_DIR_ALPHA) * self.dir_vel[k] + FLUX_DIR_ALPHA * tangent;
-            self.dir_vel[k] = sanitize_finite(updated, -1.0, 1.0, 0.0);
-            k += 1;
+            let updated = one_minus_a * self.dir_vel[k] + FLUX_DIR_ALPHA * tangent;
+            self.dir_vel[k] = updated.max(-1.0).min(1.0);
         }
         self.prev_dir = u_obs;
 
@@ -886,8 +888,1844 @@ pub struct RayJepaTileScheduler {
     surprise_q16: Vec<u32>,
     bs_mask: Vec<u8>,
     spp_scratch: Vec<u16>,
-    order: Vec<usize>,
+    /// Packed `((key_u32 as u64) << 32) | (tile_idx as u64)` for zero-indirection `select_nth_unstable`.
+    order: Vec<u64>,
     top_k_scratch: Vec<(f32, usize)>,
+}
+
+/// Accumulate 64 `f32` lanes into a persistent 4-lane NEON `.4s` accumulator (`16 fadd.4s`, 0 shuffles).
+#[inline(always)]
+fn accum_sum4(dst: &mut [f32; 4], src: &[f32; STRIP]) {
+    let mut s = *dst;
+    for c in src.chunks_exact(4) {
+        for l in 0..4 {
+            s[l] += c[l];
+        }
+    }
+    *dst = s;
+}
+
+#[inline(always)]
+fn hsum4(v: [f32; 4]) -> f32 {
+    (v[0] + v[1]) + (v[2] + v[3])
+}
+
+/// Auto-vectorizes cleanly to NEON `fmaxnm.4s` + `fmaxnmv.4s` (`0` scalar FP ops).
+#[inline(always)]
+fn max64(a: &[f32; STRIP]) -> f32 {
+    let mut m = 0.0f32;
+    for &x in a {
+        m = m.max(x);
+    }
+    m
+}
+
+#[inline(always)]
+fn sum_u16_64(a: &[u16; STRIP]) -> u32 {
+    let mut s = 0u32;
+    for &v in a {
+        s += v as u32;
+    }
+    s
+}
+
+#[inline(always)]
+fn or_u8_64(a: &[u8; STRIP]) -> u8 {
+    let mut o = 0u8;
+    for &v in a {
+        o |= v;
+    }
+    o
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fixup_pos_inf_warm_64(
+    tc: &[TileGbufferSummary; STRIP],
+    albedo: &mut [f32; STRIP],
+    edge: &mut [f32; STRIP],
+    prev_lum: &mut [f32; STRIP],
+    obs_aces_std: &mut [f32; STRIP],
+    depth: &mut [f32; STRIP],
+    geom_std: &mut [f32; STRIP],
+) {
+    for i in 0..STRIP {
+        let (a, nv, dv, e, pl, pav, d) = tc[i].sanitized_parts();
+        albedo[i] = a;
+        edge[i] = e;
+        prev_lum[i] = pl;
+        obs_aces_std[i] = pav;
+        depth[i] = d;
+        geom_std[i] = nv + dv;
+    }
+}
+
+/// Single-pass AoS -> SoA de-interleave & `[0, hi]` clamp for 64 tiles (warm path: drops
+/// `normal_var`/`depth_var` stack arrays completely; rare disocclusions read directly from `tc`).
+/// Auto-vectorizes cleanly with `0` scalar FP ops; `+Inf` is caught by `max_raw == +Inf` and
+/// repaired in the `#[cold]` fallback.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn deinterleave_clamp_warm_64(
+    tc: &[TileGbufferSummary; STRIP],
+    albedo: &mut [f32; STRIP],
+    edge: &mut [f32; STRIP],
+    prev_lum: &mut [f32; STRIP],
+    obs_aces_std: &mut [f32; STRIP],
+    depth: &mut [f32; STRIP],
+    geom_std: &mut [f32; STRIP],
+    gflag: &mut [u32; STRIP],
+) -> u32 {
+    let mut gflag_or = 0u32;
+    let mut max_raw = 0.0f32;
+    for i in 0..STRIP {
+        let g = &tc[i];
+        let a = g.albedo_mean;
+        let nv = g.normal_var;
+        let dv = g.depth_var;
+        let e = g.edge_factor;
+        let pl = g.prev_lum_mean;
+        let pav = g.prev_aces_var;
+        let d = g.depth_mean;
+        max_raw = max_raw.max(a.max(nv).max(dv.max(e)).max(pl.max(pav).max(d)));
+        albedo[i] = a.max(0.0).min(1.5);
+        geom_std[i] = nv.max(0.0).min(4.0) + dv.max(0.0).min(1.0);
+        edge[i] = e.max(0.0).min(4.0);
+        prev_lum[i] = pl.max(0.0).min(1.0e5);
+        obs_aces_std[i] = pav.max(0.0).min(1.0);
+        depth[i] = d.max(0.0).min(1.0);
+        let gf = g.disocclusion_flag;
+        gflag[i] = gf;
+        gflag_or |= gf;
+    }
+    if max_raw == f32::INFINITY {
+        fixup_pos_inf_warm_64(tc, albedo, edge, prev_lum, obs_aces_std, depth, geom_std);
+    }
+    gflag_or
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fixup_pos_inf_cold_64(
+    tc: &[TileGbufferSummary; STRIP],
+    albedo: &mut [f32; STRIP],
+    normal_var: &mut [f32; STRIP],
+    depth_var: &mut [f32; STRIP],
+    edge: &mut [f32; STRIP],
+    prev_lum: &mut [f32; STRIP],
+    obs_aces_std: &mut [f32; STRIP],
+    depth: &mut [f32; STRIP],
+    geom_std: &mut [f32; STRIP],
+) {
+    for i in 0..STRIP {
+        let (a, nv, dv, e, pl, pav, d) = tc[i].sanitized_parts();
+        albedo[i] = a;
+        normal_var[i] = nv;
+        depth_var[i] = dv;
+        edge[i] = e;
+        prev_lum[i] = pl;
+        obs_aces_std[i] = pav;
+        depth[i] = d;
+        geom_std[i] = nv + dv;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn deinterleave_clamp_cold_64(
+    tc: &[TileGbufferSummary; STRIP],
+    albedo: &mut [f32; STRIP],
+    normal_var: &mut [f32; STRIP],
+    depth_var: &mut [f32; STRIP],
+    edge: &mut [f32; STRIP],
+    prev_lum: &mut [f32; STRIP],
+    obs_aces_std: &mut [f32; STRIP],
+    depth: &mut [f32; STRIP],
+    geom_std: &mut [f32; STRIP],
+    gflag: &mut [u32; STRIP],
+) -> u32 {
+    let mut gflag_or = 0u32;
+    let mut max_raw = 0.0f32;
+    for i in 0..STRIP {
+        let g = &tc[i];
+        let a = g.albedo_mean;
+        let nv = g.normal_var;
+        let dv = g.depth_var;
+        let e = g.edge_factor;
+        let pl = g.prev_lum_mean;
+        let pav = g.prev_aces_var;
+        let d = g.depth_mean;
+        max_raw = max_raw.max(a.max(nv).max(dv.max(e)).max(pl.max(pav).max(d)));
+        albedo[i] = a.max(0.0).min(1.5);
+        let nvc = nv.max(0.0).min(4.0);
+        let dvc = dv.max(0.0).min(1.0);
+        normal_var[i] = nvc;
+        depth_var[i] = dvc;
+        geom_std[i] = nvc + dvc;
+        edge[i] = e.max(0.0).min(4.0);
+        prev_lum[i] = pl.max(0.0).min(1.0e5);
+        obs_aces_std[i] = pav.max(0.0).min(1.0);
+        depth[i] = d.max(0.0).min(1.0);
+        let gf = g.disocclusion_flag;
+        gflag[i] = gf;
+        gflag_or |= gf;
+    }
+    if max_raw == f32::INFINITY {
+        fixup_pos_inf_cold_64(
+            tc,
+            albedo,
+            normal_var,
+            depth_var,
+            edge,
+            prev_lum,
+            obs_aces_std,
+            depth,
+            geom_std,
+        );
+    }
+    gflag_or
+}
+
+#[inline(always)]
+fn pred_ch1_sum_64(prev_z1: &[u16; STRIP], d1: f32, ps1: &mut [f32; 4]) {
+    if d1 >= 0.0 {
+        ps1[0] += (sum_u16_64(prev_z1) as f32) * Q_Z1_INV + (STRIP as f32) * d1;
+        return;
+    }
+    let mut pred1 = [0.0f32; STRIP];
+    for i in 0..STRIP {
+        pred1[i] = ((prev_z1[i] as f32) * Q_Z1_INV + d1).max(0.0);
+    }
+    accum_sum4(ps1, &pred1);
+}
+
+/// Zero-alloc single-pass 64-lane prediction + sufficient-statistic accumulation: keeps all
+/// intermediate `p1..p5` in registers (zero extra `[f32; 64]` stack arrays) and writes `exp_m1`
+/// directly into `h.prev_pred_lum`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn pred_stage1c_64(
+    h: &mut TileHistory64,
+    obs_ln_lum: &[f32; STRIP],
+    obs_aces_std: &[f32; STRIP],
+    albedo: &[f32; STRIP],
+    depth: &[f32; STRIP],
+    edge: &[f32; STRIP],
+    geom_std: &[f32; STRIP],
+    prev_lum: &[f32; STRIP],
+    gflag: &[u32; STRIP],
+    shared_delta: [f32; LATENT_DIM],
+    zero_d0: bool,
+    uniform_gain: bool,
+    update_gain: bool,
+    inv_prev_dlum: f32,
+    geom_sq: &mut [f32; STRIP],
+    disocc_u8: &mut [u8; STRIP],
+    obs_sum4: &mut [[f32; 4]; LATENT_DIM],
+    pred_sum4: &mut [[f32; 4]; LATENT_DIM],
+) {
+    let [d0, d1, d2, d3, d4, d5] = shared_delta;
+    if update_gain {
+        for i in 0..STRIP {
+            let pz0 = (h.prev_z_q[0][i] as f32) * Q_Z0_INV;
+            let cur_g = (h.light_gain_q[i] as f32) * Q_GAIN_INV;
+            let est_g = ((obs_ln_lum[i] - pz0) * inv_prev_dlum).max(0.25).min(2.5);
+            let new_g = (0.7 * cur_g + 0.3 * est_g).max(0.25).min(2.5);
+            h.light_gain_q[i] = (new_g * Q_GAIN_SCALE + 0.5) as u16;
+        }
+    }
+
+    let mut pred0 = [0.0f32; STRIP];
+    let mut o_v = *obs_sum4;
+    let mut ps_v = *pred_sum4;
+
+    if uniform_gain {
+        for k in (0..STRIP).step_by(4) {
+            for l in 0..4 {
+                let i = k + l;
+                let p0 = ((h.prev_z_q[0][i] as f32) * Q_Z0_INV + d0).max(0.0);
+                let p2 = ((h.prev_z_q[2][i] as f32) * Q_Z2_INV + d2).max(0.0).min(1.5);
+                let p3 = ((h.prev_z_q[3][i] as f32) * Q_Z3_INV + d3).max(0.0).min(1.0);
+                let p4 = ((h.prev_z_q[4][i] as f32) * Q_Z4_INV + d4).max(0.0).min(4.0);
+                let p5 = ((h.prev_z_q[5][i] as f32) * Q_Z5_INV + d5).max(0.0).min(3.0);
+                pred0[i] = p0;
+
+                o_v[0][l] += obs_ln_lum[i];
+                o_v[1][l] += obs_aces_std[i];
+                o_v[2][l] += albedo[i];
+                o_v[3][l] += depth[i];
+                o_v[4][l] += edge[i];
+                o_v[5][l] += geom_std[i];
+                ps_v[0][l] += p0;
+                ps_v[2][l] += p2;
+                ps_v[3][l] += p3;
+                ps_v[4][l] += p4;
+                ps_v[5][l] += p5;
+
+                let aj = albedo[i] - p2;
+                let dj = abs_f32(depth[i] - p3);
+                let ej = abs_f32(edge[i] - p4);
+                let gj = geom_std[i] - p5;
+                geom_sq[i] = 0.7 * aj * aj + 2.2 * dj * dj + 1.3 * ej * ej + 1.2 * gj * gj;
+                disocc_u8[i] = (((gflag[i] & GBUF_FLAG_DISOCCLUDED) != 0)
+                    | (dj > 0.045)
+                    | (ej > 0.35)) as u8;
+            }
+        }
+    } else {
+        for k in (0..STRIP).step_by(4) {
+            for l in 0..4 {
+                let i = k + l;
+                let g_i = (h.light_gain_q[i] as f32) * Q_GAIN_INV;
+                let p0 = ((h.prev_z_q[0][i] as f32) * Q_Z0_INV + g_i * d0).max(0.0);
+                let p2 = ((h.prev_z_q[2][i] as f32) * Q_Z2_INV + d2).max(0.0).min(1.5);
+                let p3 = ((h.prev_z_q[3][i] as f32) * Q_Z3_INV + d3).max(0.0).min(1.0);
+                let p4 = ((h.prev_z_q[4][i] as f32) * Q_Z4_INV + d4).max(0.0).min(4.0);
+                let p5 = ((h.prev_z_q[5][i] as f32) * Q_Z5_INV + d5).max(0.0).min(3.0);
+                pred0[i] = p0;
+
+                o_v[0][l] += obs_ln_lum[i];
+                o_v[1][l] += obs_aces_std[i];
+                o_v[2][l] += albedo[i];
+                o_v[3][l] += depth[i];
+                o_v[4][l] += edge[i];
+                o_v[5][l] += geom_std[i];
+                ps_v[0][l] += p0;
+                ps_v[2][l] += p2;
+                ps_v[3][l] += p3;
+                ps_v[4][l] += p4;
+                ps_v[5][l] += p5;
+
+                let aj = albedo[i] - p2;
+                let dj = abs_f32(depth[i] - p3);
+                let ej = abs_f32(edge[i] - p4);
+                let gj = geom_std[i] - p5;
+                geom_sq[i] = 0.7 * aj * aj + 2.2 * dj * dj + 1.3 * ej * ej + 1.2 * gj * gj;
+                disocc_u8[i] = (((gflag[i] & GBUF_FLAG_DISOCCLUDED) != 0)
+                    | (dj > 0.045)
+                    | (ej > 0.35)) as u8;
+            }
+        }
+    }
+    *obs_sum4 = o_v;
+    *pred_sum4 = ps_v;
+    pred_ch1_sum_64(&h.prev_z_q[1], d1, &mut pred_sum4[1]);
+
+    if zero_d0 {
+        h.prev_pred_lum = *prev_lum;
+    } else {
+        exp_m1_strip(&pred0, &mut h.prev_pred_lum);
+    }
+}
+
+/// 2nd-level 256-bin radix partition on bits `[17:10]` of the packed `u64` key before falling back
+/// to `select_nth_unstable` on the tiny remaining sub-bucket (`add_delta = +1` or `-1`).
+#[inline]
+fn apply_order_exact(
+    order: &mut Vec<u64>,
+    need: usize,
+    bin_min_bits: u32,
+    bin_max_bits: u32,
+    spp_buf: &mut [u16],
+    add: bool,
+) -> i64 {
+    if need == 0 || order.is_empty() {
+        return 0;
+    }
+    if need >= order.len() || bin_max_bits == bin_min_bits {
+        let take = need.min(order.len());
+        if add {
+            for &packed in &order[..take] {
+                spp_buf[(packed & 0xFFFF_FFFF) as usize] += 1;
+            }
+        } else {
+            for &packed in &order[..take] {
+                spp_buf[(packed & 0xFFFF_FFFF) as usize] -= 1;
+            }
+        }
+        return take as i64;
+    }
+
+    let mut applied = 0usize;
+    let mut rem_need = need;
+    if order.len() > 256 {
+        let mut sub_counts = [0u32; 256];
+        for &packed in order.iter() {
+            let sub = ((packed >> 42) & 0xFF) as usize;
+            sub_counts[sub] += 1;
+        }
+        let mut rem = rem_need;
+        let mut sub_cut = 255usize;
+        for (b, &c) in sub_counts.iter().enumerate() {
+            let cu = c as usize;
+            if cu == 0 {
+                continue;
+            }
+            if cu <= rem {
+                rem -= cu;
+                if rem == 0 {
+                    sub_cut = b;
+                    break;
+                }
+            } else {
+                sub_cut = b;
+                break;
+            }
+        }
+        let mut write = 0usize;
+        let len = order.len();
+        for read in 0..len {
+            let packed = order[read];
+            let sub = ((packed >> 42) & 0xFF) as usize;
+            if sub < sub_cut {
+                let idx = (packed & 0xFFFF_FFFF) as usize;
+                if add {
+                    spp_buf[idx] += 1;
+                } else {
+                    spp_buf[idx] -= 1;
+                }
+                applied += 1;
+            } else if sub == sub_cut {
+                order[write] = packed;
+                write += 1;
+            }
+        }
+        order.truncate(write);
+        rem_need = rem_need.saturating_sub(applied);
+    }
+
+    if rem_need > 0 && !order.is_empty() {
+        if rem_need < order.len() {
+            order.select_nth_unstable(rem_need - 1);
+        }
+        let take = rem_need.min(order.len());
+        if add {
+            for &packed in &order[..take] {
+                spp_buf[(packed & 0xFFFF_FFFF) as usize] += 1;
+            }
+        } else {
+            for &packed in &order[..take] {
+                spp_buf[(packed & 0xFFFF_FFFF) as usize] -= 1;
+            }
+        }
+        applied += take;
+    }
+    applied as i64
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn water_fill_and_polish(
+    n: usize,
+    max_spp: u32,
+    target_rays: u64,
+    score_sum: f32,
+    max_score: f32,
+    scores: &[f32],
+    spp_buf: &mut [u16],
+    order: &mut Vec<u64>,
+) -> i64 {
+    let max_spp_u16 = max_spp as u16;
+    let max_extra = max_spp - 1;
+    let max_extra_f = max_extra as f32;
+    let target_i64 = target_rays as i64;
+    let extra_budget = (target_i64 - n as i64).max(0) as f32;
+    let mut total_rays: i64 = n as i64;
+
+    if extra_budget <= 0.0 || max_extra == 0 {
+        spp_buf.fill(1);
+        return total_rays;
+    }
+
+    let mut all_below_max = true;
+    let mut alpha_used = 0.0f32;
+    if score_sum > 1.0e-6 {
+        let mut alpha = extra_budget / score_sum;
+        if alpha * max_score > max_extra_f {
+            let mut lo = alpha;
+            let mut hi = (max_spp as f32) * (n as f32) / score_sum;
+            for _ in 0..10 {
+                let inv_alpha = max_extra_f / alpha;
+                let mut a = [0.0f32; 4];
+                let mut cnt = [0u32; 4];
+                let chunks = scores.chunks_exact(4);
+                let rem = chunks.remainder();
+                for c in chunks {
+                    for l in 0..4 {
+                        let s = c[l];
+                        let m = s < inv_alpha;
+                        a[l] += if m { s } else { 0.0 };
+                        cnt[l] += u32::from(!m);
+                    }
+                }
+                let mut active_sum = hsum4(a);
+                let mut capped_cnt = (cnt[0] + cnt[1]) + (cnt[2] + cnt[3]);
+                for &s in rem {
+                    if s < inv_alpha {
+                        active_sum += s;
+                    } else {
+                        capped_cnt += 1;
+                    }
+                }
+
+                let capped_rays = (capped_cnt as f32) * max_extra_f;
+                let used = alpha * active_sum + capped_rays;
+                if abs_f32(used - extra_budget) <= 0.5 {
+                    break;
+                }
+                if used < extra_budget {
+                    lo = alpha;
+                } else {
+                    hi = alpha;
+                }
+                if active_sum > 1.0e-6 {
+                    let newton = (extra_budget - capped_rays) / active_sum;
+                    if newton > lo && newton < hi {
+                        alpha = newton;
+                    } else if newton > lo && used < extra_budget {
+                        hi = newton * 1.5;
+                        alpha = newton;
+                    } else {
+                        alpha = 0.5 * (lo + hi);
+                    }
+                } else {
+                    alpha = 0.5 * (lo + hi);
+                }
+            }
+        }
+        alpha_used = alpha;
+        // Leave >= 0.1 margin below `max_extra_f - 0.5` so neither IEEE-754 half-way rounding
+        // nor FMA contraction of `alpha * s + 0.5` can ever produce `spp == max_spp` when
+        // `all_below_max` is true.
+        let max_scaled = alpha * max_score;
+        all_below_max =
+            max_scaled < (max_extra_f - 0.6) && ((max_scaled + 0.5) as u32) < max_extra;
+
+        // `for l in 0..4` auto-vectorizes into pure NEON `.4s`/`.8h` (`0` scalar FP ops!).
+        let mut sum = [0u32; 4];
+        let mut spp_chunks = spp_buf.chunks_exact_mut(4);
+        let mut score_chunks = scores.chunks_exact(4);
+        if all_below_max {
+            for (sp, sc) in (&mut spp_chunks).zip(&mut score_chunks) {
+                for l in 0..4 {
+                    let p = (1 + (alpha * sc[l] + 0.5) as u32) as u16;
+                    sp[l] = p;
+                    sum[l] += p as u32;
+                }
+            }
+        } else {
+            for (sp, sc) in (&mut spp_chunks).zip(&mut score_chunks) {
+                for l in 0..4 {
+                    let extra = ((alpha * sc[l]).min(max_extra_f) + 0.5) as u32;
+                    let p = (1 + extra.min(max_extra)) as u16;
+                    sp[l] = p;
+                    sum[l] += p as u32;
+                }
+            }
+        }
+        let mut sum_u64 =
+            (sum[0] as u64 + sum[1] as u64) + (sum[2] as u64 + sum[3] as u64);
+        for (sp, &s) in spp_chunks
+            .into_remainder()
+            .iter_mut()
+            .zip(score_chunks.remainder().iter())
+        {
+            let extra = ((alpha * s).min(max_extra_f) + 0.5) as u32;
+            let spp = (1 + extra.min(max_extra)) as u16;
+            *sp = spp;
+            sum_u64 += spp as u64;
+        }
+        total_rays = sum_u64 as i64;
+    } else {
+        spp_buf.fill(1);
+    }
+
+    // Pass 3: O(n) IEEE-754 log-radix histogram rounding polish (`0` float multiplies, `0` fcvtzu,
+    // 32 log-uniform bins/octave over `[1e-4, 1e3]`). When the cut bin's continuous ray span
+    // `(cut_hi - cut_lo) * alpha <= 0.25` (all tiles in `cut_bin` are tied within `< 0.25` of a
+    // single ray!), applies adjustments strictly in-place with early exit (zero `order` push /
+    // zero `select_nth`); otherwise runs exact 2-level radix + `select_nth_unstable`.
+    let mut diff = target_i64 - total_rays;
+    if diff != 0 {
+        const RADIX_SHIFT: u32 = 18;
+        const RADIX_BASE: u32 = 3635; // (1e-4_f32.to_bits() >> 18) - 1
+        const RADIX_BINS: usize = 748; // covers 0.0 (bin 0) and [1e-4, 1e3] (bins 1..=747)
+
+        #[inline(always)]
+        fn score_bin(bits: u32) -> usize {
+            ((bits >> RADIX_SHIFT).saturating_sub(RADIX_BASE) as usize).min(RADIX_BINS - 1)
+        }
+
+        let hi_bin = score_bin(max_score.to_bits());
+        // 4-bank histogram eliminates consecutive same-bin store-to-load forwarding stalls (~4x faster!).
+        let mut c0 = [0u32; RADIX_BINS];
+        let mut c1 = [0u32; RADIX_BINS];
+        let mut c2 = [0u32; RADIX_BINS];
+        let mut c3 = [0u32; RADIX_BINS];
+
+        if diff > 0 {
+            if all_below_max {
+                let chunks = scores.chunks_exact(4);
+                let rem = chunks.remainder();
+                for c in chunks {
+                    c0[score_bin(c[0].to_bits())] += 1;
+                    c1[score_bin(c[1].to_bits())] += 1;
+                    c2[score_bin(c[2].to_bits())] += 1;
+                    c3[score_bin(c[3].to_bits())] += 1;
+                }
+                for &s in rem {
+                    c0[score_bin(s.to_bits())] += 1;
+                }
+            } else {
+                let mut sp_chunks = spp_buf.chunks_exact(4);
+                let mut sc_chunks = scores.chunks_exact(4);
+                for (spc, sc) in (&mut sp_chunks).zip(&mut sc_chunks) {
+                    c0[score_bin(sc[0].to_bits())] += u32::from(spc[0] < max_spp_u16);
+                    c1[score_bin(sc[1].to_bits())] += u32::from(spc[1] < max_spp_u16);
+                    c2[score_bin(sc[2].to_bits())] += u32::from(spc[2] < max_spp_u16);
+                    c3[score_bin(sc[3].to_bits())] += u32::from(spc[3] < max_spp_u16);
+                }
+                for (&spp, &s) in sp_chunks.remainder().iter().zip(sc_chunks.remainder().iter()) {
+                    c0[score_bin(s.to_bits())] += u32::from(spp < max_spp_u16);
+                }
+            }
+            for bin in 0..=hi_bin {
+                c0[bin] += c1[bin] + c2[bin] + c3[bin];
+            }
+
+            let mut rem = diff as usize;
+            let mut above_count = 0usize;
+            let mut need_in_cut = 0usize;
+            let mut cut_bin = 0usize;
+            let mut found = false;
+            for bin in (0..=hi_bin).rev() {
+                let c = c0[bin] as usize;
+                if c == 0 {
+                    continue;
+                }
+                if c < rem {
+                    rem -= c;
+                    above_count += c;
+                } else {
+                    cut_bin = bin;
+                    need_in_cut = rem;
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                let cut_lo_bits: u32 = if cut_bin == 0 {
+                    0
+                } else {
+                    ((cut_bin as u32) + RADIX_BASE) << RADIX_SHIFT
+                };
+                let cut_hi_bits: u32 = if cut_bin >= RADIX_BINS - 1 {
+                    u32::MAX
+                } else {
+                    ((cut_bin as u32) + RADIX_BASE + 1) << RADIX_SHIFT
+                };
+                let cut_lo_f = f32::from_bits(cut_lo_bits);
+                let cut_hi_f = if cut_hi_bits == u32::MAX {
+                    max_score
+                } else {
+                    f32::from_bits(cut_hi_bits)
+                };
+                // Exact boundary-safe ray-equivalence theorem: if every tile in `cut_bin` rounded
+                // to the identical integer SPP (`spp_lo == spp_hi`) and spans `<= 0.25` ray,
+                // in-place scan order guarantees `|spp_opt - spp_base| <= 1` for every tile!
+                let spp_lo = ((cut_lo_f * alpha_used).min(max_extra_f) + 0.5) as u32;
+                let spp_hi = ((cut_hi_f * alpha_used).min(max_extra_f) + 0.5) as u32;
+                let ray_equiv = spp_lo == spp_hi && (cut_hi_f - cut_lo_f) * alpha_used <= 0.25;
+                let mut applied = 0i64;
+                if ray_equiv {
+                    let mut rem_cut = need_in_cut;
+                    if above_count == 0 {
+                        if all_below_max {
+                            for (spp, &s) in spp_buf.iter_mut().zip(scores.iter()) {
+                                if s.to_bits() >= cut_lo_bits {
+                                    *spp += 1;
+                                    applied += 1;
+                                    rem_cut -= 1;
+                                    if rem_cut == 0 {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            for (spp, &s) in spp_buf.iter_mut().zip(scores.iter()) {
+                                if *spp < max_spp_u16 && s.to_bits() >= cut_lo_bits {
+                                    *spp += 1;
+                                    applied += 1;
+                                    rem_cut -= 1;
+                                    if rem_cut == 0 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    } else if all_below_max {
+                        for (spp, &s) in spp_buf.iter_mut().zip(scores.iter()) {
+                            let bits = s.to_bits();
+                            if bits >= cut_hi_bits {
+                                *spp += 1;
+                                applied += 1;
+                            } else if bits >= cut_lo_bits && rem_cut > 0 {
+                                *spp += 1;
+                                applied += 1;
+                                rem_cut -= 1;
+                            }
+                        }
+                    } else {
+                        for (spp, &s) in spp_buf.iter_mut().zip(scores.iter()) {
+                            if *spp < max_spp_u16 {
+                                let bits = s.to_bits();
+                                if bits >= cut_hi_bits {
+                                    *spp += 1;
+                                    applied += 1;
+                                } else if bits >= cut_lo_bits && rem_cut > 0 {
+                                    *spp += 1;
+                                    applied += 1;
+                                    rem_cut -= 1;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut bin_min = u32::MAX;
+                    let mut bin_max = 0u32;
+                    order.clear();
+                    if all_below_max {
+                        for (idx, (spp, &s)) in spp_buf.iter_mut().zip(scores.iter()).enumerate() {
+                            let bits = s.to_bits();
+                            if bits >= cut_lo_bits {
+                                if bits >= cut_hi_bits {
+                                    *spp += 1;
+                                    applied += 1;
+                                } else {
+                                    if bits < bin_min {
+                                        bin_min = bits;
+                                    }
+                                    if bits > bin_max {
+                                        bin_max = bits;
+                                    }
+                                    order.push((((!bits) as u64) << 32) | (idx as u64));
+                                }
+                            }
+                        }
+                    } else {
+                        for (idx, (spp, &s)) in spp_buf.iter_mut().zip(scores.iter()).enumerate() {
+                            if *spp < max_spp_u16 {
+                                let bits = s.to_bits();
+                                if bits >= cut_lo_bits {
+                                    if bits >= cut_hi_bits {
+                                        *spp += 1;
+                                        applied += 1;
+                                    } else {
+                                        if bits < bin_min {
+                                            bin_min = bits;
+                                        }
+                                        if bits > bin_max {
+                                            bin_max = bits;
+                                        }
+                                        order.push((((!bits) as u64) << 32) | (idx as u64));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let need = (diff - applied).max(0) as usize;
+                    applied += apply_order_exact(order, need, bin_min, bin_max, spp_buf, true);
+                }
+                total_rays += applied;
+                diff -= applied;
+            }
+        } else {
+            let mut sp_chunks = spp_buf.chunks_exact(4);
+            let mut sc_chunks = scores.chunks_exact(4);
+            for (spc, sc) in (&mut sp_chunks).zip(&mut sc_chunks) {
+                c0[score_bin(sc[0].to_bits())] += u32::from(spc[0] > 1);
+                c1[score_bin(sc[1].to_bits())] += u32::from(spc[1] > 1);
+                c2[score_bin(sc[2].to_bits())] += u32::from(spc[2] > 1);
+                c3[score_bin(sc[3].to_bits())] += u32::from(spc[3] > 1);
+            }
+            for (&spp, &s) in sp_chunks.remainder().iter().zip(sc_chunks.remainder().iter()) {
+                c0[score_bin(s.to_bits())] += u32::from(spp > 1);
+            }
+            for bin in 0..=hi_bin {
+                c0[bin] += c1[bin] + c2[bin] + c3[bin];
+            }
+
+            let mut rem = (-diff) as usize;
+            let mut below_count = 0usize;
+            let mut need_in_cut = 0usize;
+            let mut cut_bin = hi_bin;
+            let mut found = false;
+            for bin in 0..=hi_bin {
+                let c = c0[bin] as usize;
+                if c == 0 {
+                    continue;
+                }
+                if c < rem {
+                    rem -= c;
+                    below_count += c;
+                } else {
+                    cut_bin = bin;
+                    need_in_cut = rem;
+                    found = true;
+                    break;
+                }
+            }
+            if found {
+                let cut_lo_bits: u32 = if cut_bin == 0 {
+                    0
+                } else {
+                    ((cut_bin as u32) + RADIX_BASE) << RADIX_SHIFT
+                };
+                let cut_hi_bits: u32 = if cut_bin >= RADIX_BINS - 1 {
+                    u32::MAX
+                } else {
+                    ((cut_bin as u32) + RADIX_BASE + 1) << RADIX_SHIFT
+                };
+                let cut_lo_f = f32::from_bits(cut_lo_bits);
+                let cut_hi_f = if cut_hi_bits == u32::MAX {
+                    max_score
+                } else {
+                    f32::from_bits(cut_hi_bits)
+                };
+                let spp_lo = ((cut_lo_f * alpha_used).min(max_extra_f) + 0.5) as u32;
+                let spp_hi = ((cut_hi_f * alpha_used).min(max_extra_f) + 0.5) as u32;
+                let ray_equiv = spp_lo == spp_hi && (cut_hi_f - cut_lo_f) * alpha_used <= 0.25;
+                let mut applied = 0i64;
+                if ray_equiv {
+                    let mut rem_cut = need_in_cut;
+                    if below_count == 0 {
+                        for (spp, &s) in spp_buf.iter_mut().zip(scores.iter()) {
+                            if *spp > 1 && s.to_bits() < cut_hi_bits {
+                                *spp -= 1;
+                                applied += 1;
+                                rem_cut -= 1;
+                                if rem_cut == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        for (spp, &s) in spp_buf.iter_mut().zip(scores.iter()) {
+                            if *spp > 1 {
+                                let bits = s.to_bits();
+                                if bits < cut_lo_bits {
+                                    *spp -= 1;
+                                    applied += 1;
+                                } else if bits < cut_hi_bits && rem_cut > 0 {
+                                    *spp -= 1;
+                                    applied += 1;
+                                    rem_cut -= 1;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut bin_min = u32::MAX;
+                    let mut bin_max = 0u32;
+                    order.clear();
+                    for (idx, (spp, &s)) in spp_buf.iter_mut().zip(scores.iter()).enumerate() {
+                        if *spp > 1 {
+                            let bits = s.to_bits();
+                            if bits < cut_hi_bits {
+                                if bits < cut_lo_bits {
+                                    *spp -= 1;
+                                    applied += 1;
+                                } else {
+                                    if bits < bin_min {
+                                        bin_min = bits;
+                                    }
+                                    if bits > bin_max {
+                                        bin_max = bits;
+                                    }
+                                    order.push(((bits as u64) << 32) | (idx as u64));
+                                }
+                            }
+                        }
+                    }
+                    let need = ((-diff) - applied).max(0) as usize;
+                    applied += apply_order_exact(order, need, bin_min, bin_max, spp_buf, false);
+                }
+                total_rays -= applied;
+                diff += applied;
+            }
+        }
+    }
+
+    while diff > 0 {
+        let mut changed = 0i64;
+        for spp in spp_buf.iter_mut() {
+            if *spp < max_spp_u16 {
+                *spp += 1;
+                changed += 1;
+                diff -= 1;
+                if diff == 0 {
+                    break;
+                }
+            }
+        }
+        total_rays += changed;
+        if changed == 0 {
+            break;
+        }
+    }
+    while diff < 0 {
+        let mut changed = 0i64;
+        for spp in spp_buf.iter_mut() {
+            if *spp > 1 {
+                *spp -= 1;
+                changed += 1;
+                diff += 1;
+                if diff == 0 {
+                    break;
+                }
+            }
+        }
+        total_rays -= changed;
+        if changed == 0 {
+            break;
+        }
+    }
+
+    total_rays
+}
+
+/// Auto-vectorized write-only emit into `out_budgets` (clean indexed loop emits NEON `st4`).
+#[inline(never)]
+fn emit_budgets(
+    out_budgets: &mut [TileBudgetOut],
+    spp_buf: &[u16],
+    sq16_buf: &[u32],
+    bs_buf: &[u8],
+) {
+    let n = out_budgets
+        .len()
+        .min(spp_buf.len())
+        .min(sq16_buf.len())
+        .min(bs_buf.len());
+    for i in 0..n {
+        out_budgets[i] = TileBudgetOut {
+            spp: spp_buf[i] as u32,
+            surprise_q16: sq16_buf[i],
+            blind_spot_mask: bs_buf[i] as u32,
+            pad: 0,
+        };
+    }
+}
+
+struct Pass1Stats {
+    obs_sum: [f32; LATENT_DIM],
+    next_pred_sum: [f32; LATENT_DIM],
+    score_sum: f32,
+    max_score: f32,
+    surprise_sum: f32,
+    max_surprise: f32,
+    blind_spot_count: u32,
+    disoccluded_count: u32,
+    energy_drift_count: u32,
+    firefly_count: u32,
+    clamped_count: u32,
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_warm_pass1<const TRACK_EVENTS: bool>(
+    tiles: &[TileGbufferSummary],
+    history: &mut [TileHistory64],
+    scores: &mut [f32],
+    sq16_buf: &mut [u32],
+    bs_buf: &mut [u8],
+    shared_delta: [f32; LATENT_DIM],
+    zero_d0: bool,
+    pulse_flag: u32,
+    pulse_active: bool,
+    uniform_gain: bool,
+    update_gain: bool,
+    inv_prev_dlum: f32,
+    track_k: usize,
+    top_k_scratch: &mut Vec<(f32, usize)>,
+) -> Pass1Stats {
+    let n = tiles.len();
+    let full_blocks = n / STRIP;
+    let full_n = full_blocks * STRIP;
+    let [d0, d1, d2, d3, d4, d5] = shared_delta;
+    let pulse_flag_u8 = pulse_flag as u8;
+
+    let mut obs_sum4 = [[0.0f32; 4]; LATENT_DIM];
+    let mut pred_sum4 = [[0.0f32; 4]; LATENT_DIM];
+    let mut score_sum4 = [0.0f32; 4];
+    let mut surprise_sum4 = [0.0f32; 4];
+    let mut max_score = 0.0f32;
+    let mut max_surprise = 0.0f32;
+    let mut blind_spot_count = 0u32;
+    let mut disoccluded_count = 0u32;
+    let mut energy_drift_count = 0u32;
+    let mut firefly_count = 0u32;
+    let mut clamped_count = 0u32;
+    let mut min_top_idx = 0usize;
+    let mut min_top_val = f32::NEG_INFINITY;
+
+    // Minimal L1D-resident scratchpad (11 x 256 B + 2 x 64 B = 2.9 KB total!).
+    let mut albedo = [0.0f32; STRIP];
+    let mut edge = [0.0f32; STRIP];
+    let mut prev_lum = [0.0f32; STRIP];
+    let mut obs_aces_std = [0.0f32; STRIP];
+    let mut depth = [0.0f32; STRIP];
+    let mut geom_std = [0.0f32; STRIP];
+    let mut gflag = [0u32; STRIP];
+
+    let mut obs_ln_lum = [0.0f32; STRIP];
+    let mut geom_surprise = [0.0f32; STRIP];
+    let mut lum_surprise = [0.0f32; STRIP];
+    let mut disocc_u8 = [0u8; STRIP];
+    let mut drift_u8 = [0u8; STRIP];
+    let mut surprise = [0.0f32; STRIP];
+    let mut sigma_eff = [0.0f32; STRIP];
+
+    let tile_chunks = tiles[..full_n].chunks_exact(STRIP);
+    let score_chunks = scores[..full_n].chunks_exact_mut(STRIP);
+    let sq16_chunks = sq16_buf[..full_n].chunks_exact_mut(STRIP);
+    let bs_chunks = bs_buf[..full_n].chunks_exact_mut(STRIP);
+
+    for (blk_idx, ((((tc, h), sc), sqc), bsc)) in tile_chunks
+        .zip(history[..full_blocks].iter_mut())
+        .zip(score_chunks)
+        .zip(sq16_chunks)
+        .zip(bs_chunks)
+        .enumerate()
+    {
+        let tc_arr: &[TileGbufferSummary; STRIP] = tc.try_into().unwrap();
+        let sc_arr: &mut [f32; STRIP] = sc.try_into().unwrap();
+        let sqc_arr: &mut [u32; STRIP] = sqc.try_into().unwrap();
+        let bsc_arr: &mut [u8; STRIP] = bsc.try_into().unwrap();
+
+        // Stage 1a: Single-pass AoS -> SoA de-interleave & clamp (0 scalar FP ops).
+        let gflag_or = deinterleave_clamp_warm_64(
+            tc_arr,
+            &mut albedo,
+            &mut edge,
+            &mut prev_lum,
+            &mut obs_aces_std,
+            &mut depth,
+            &mut geom_std,
+            &mut gflag,
+        );
+
+        // Stage 1b: Unit-stride 64-lane NEON transcendentals (in-place sqrt cuts stack traffic).
+        ln_1p_strip(&prev_lum, &mut obs_ln_lum);
+        sqrt_strip_inplace(&mut obs_aces_std);
+        sqrt_strip_inplace(&mut geom_std);
+
+        // Stage 1d (moved before ch0 write so `pred_ch0_64` writes directly into `h.prev_pred_lum`!).
+        let mut drift_any = 0u8;
+        let mut drift_all = 1u8;
+        for i in 0..STRIP {
+            let ppl = h.prev_pred_lum[i];
+            let dr = (abs_f32(prev_lum[i] - ppl) > 0.45 * (ppl + 0.15)) as u8;
+            drift_u8[i] = dr;
+            drift_any |= dr;
+            drift_all &= dr;
+        }
+        if drift_any != 0 {
+            if drift_all != 0 {
+                for i in 0..STRIP {
+                    let ppl = h.prev_pred_lum[i];
+                    let ed = abs_f32(prev_lum[i] - ppl);
+                    lum_surprise[i] = (ed / (ppl + 0.15)).min(3.0) * 0.5;
+                }
+                energy_drift_count += STRIP as u32;
+            } else {
+                let mut dc = 0u32;
+                for i in 0..STRIP {
+                    let ppl = h.prev_pred_lum[i];
+                    let dr = drift_u8[i] != 0;
+                    let ed = abs_f32(prev_lum[i] - ppl);
+                    lum_surprise[i] = if dr {
+                        (ed / (ppl + 0.15)).min(3.0) * 0.5
+                    } else {
+                        0.0
+                    };
+                    dc += u32::from(dr);
+                }
+                energy_drift_count += dc;
+            }
+        }
+
+        // Stage 1c: Flat single-pass NEON predictions + persistent 4-lane sufficient statistics.
+        pred_stage1c_64(
+            h,
+            &obs_ln_lum,
+            &obs_aces_std,
+            &albedo,
+            &depth,
+            &edge,
+            &geom_std,
+            &prev_lum,
+            &gflag,
+            shared_delta,
+            zero_d0,
+            uniform_gain,
+            update_gain,
+            inv_prev_dlum,
+            &mut geom_surprise,
+            &mut disocc_u8,
+            &mut obs_sum4,
+            &mut pred_sum4,
+        );
+
+        // Stage 1e: In-place `geom_surprise`, `surprise` (skipping `lum_surprise` when `drift_any==0`), `sigma_eff`.
+        sqrt_strip_inplace(&mut geom_surprise);
+        let disocc_any = or_u8_64(&disocc_u8);
+        if drift_any == 0 {
+            for i in 0..STRIP {
+                let prev_s = (h.prev_surprise_q[i] as f32) * Q_SUR_INV;
+                surprise[i] = (geom_surprise[i] + 0.35 * prev_s).max(0.0).min(65_535.0);
+                let sigma_floor = 0.025 * (0.4 + 0.6 * albedo[i].min(1.0))
+                    + 0.075 * geom_std[i]
+                    + 0.03 * edge[i];
+                sigma_eff[i] = obs_aces_std[i].max(sigma_floor);
+            }
+        } else {
+            for i in 0..STRIP {
+                let prev_s = (h.prev_surprise_q[i] as f32) * Q_SUR_INV;
+                surprise[i] = (geom_surprise[i] + lum_surprise[i] + 0.35 * prev_s)
+                    .max(0.0)
+                    .min(65_535.0);
+                let sigma_floor = 0.025 * (0.4 + 0.6 * albedo[i].min(1.0))
+                    + 0.075 * geom_std[i]
+                    + 0.03 * edge[i];
+                sigma_eff[i] = obs_aces_std[i].max(sigma_floor);
+            }
+        }
+        if (gflag_or & GBUF_FLAG_FLAT_EMITTER) != 0 {
+            for i in 0..STRIP {
+                if (gflag[i] & GBUF_FLAG_FLAT_EMITTER) != 0 {
+                    sigma_eff[i] = obs_aces_std[i].max(0.00125);
+                }
+            }
+        }
+        if disocc_any != 0 {
+            for i in 0..STRIP {
+                if disocc_u8[i] != 0 {
+                    disoccluded_count += 1;
+                    if (gflag[i] & GBUF_FLAG_FLAT_EMITTER) != 0 {
+                        sigma_eff[i] = obs_aces_std[i].max(0.005);
+                    } else {
+                        let nv = sanitize_finite(tc_arr[i].normal_var, 0.0, 4.0, 0.0);
+                        let dv = sanitize_finite(tc_arr[i].depth_var, 0.0, 1.0, 0.0);
+                        let edge_term = 0.25 * sqrt_nonneg_fast(nv)
+                            + 0.35 * sqrt_nonneg_fast(dv)
+                            + 0.12 * edge[i];
+                        let spec_term = if (gflag[i] & GBUF_FLAG_SPECULAR) != 0 {
+                            0.14
+                        } else {
+                            0.0
+                        };
+                        let base_diffuse = 0.10 * (0.4 + 0.6 * albedo[i].min(1.0));
+                        sigma_eff[i] =
+                            obs_aces_std[i].max((base_diffuse + edge_term + spec_term).max(0.01));
+                    }
+                }
+            }
+        }
+
+        // Stage 1f: Commit compact `21 B/tile` history (`0` scalar FP ops, `h.prev_pred_lum` already updated!).
+        for i in 0..STRIP {
+            h.prev_z_q[0][i] = (obs_ln_lum[i] * Q_Z0_SCALE) as u16;
+            h.prev_z_q[1][i] = (obs_aces_std[i] * Q_Z1_SCALE).min(65_535.0) as u16;
+            h.prev_z_q[2][i] = (albedo[i] * Q_Z2_SCALE) as u16;
+            h.prev_z_q[3][i] = (depth[i] * Q_Z3_SCALE) as u16;
+            h.prev_z_q[4][i] = (edge[i] * Q_Z4_SCALE).min(65_535.0) as u16;
+            h.prev_z_q[5][i] = (geom_std[i] * Q_Z5_SCALE) as u16;
+            h.prev_surprise_q[i] = (surprise[i] * Q_SUR_SCALE).min(65_535.0) as u16;
+        }
+
+        // Stage 1g: 3-tier NEON priority, score & blind-spot update.
+        let prev_bs_or = or_u8_64(&h.prev_blind_spot);
+        let max_aces = max64(&obs_aces_std);
+        let no_geom_or_ff = (disocc_any == 0) & (gflag_or == 0) & (max_aces <= 0.30);
+        let strip_is_clean =
+            no_geom_or_ff & (pulse_flag == 0) & (drift_any == 0) & (prev_bs_or == 0);
+        let strip_is_uniform_pulse = no_geom_or_ff
+            & pulse_active
+            & ((prev_bs_or
+                & (BLIND_SPOT_FIREFLY | BLIND_SPOT_CLAMPED | BLIND_SPOT_ENERGY_DRIFT) as u8)
+                == 0)
+            & ((drift_any == 0) | (drift_all != 0));
+
+        if strip_is_clean {
+            for i in 0..STRIP {
+                let sur = surprise[i];
+                let sig = sigma_eff[i];
+                let flat_lum = (prev_lum[i] > 8.0) & (obs_aces_std[i] < 0.025);
+                let static_clean = flat_lum | ((sur < 0.35) & (sig < 0.060));
+                let prio = (sig + 0.015 * sur.min(2.5)).max(1.0e-4).min(1.0e3);
+                sc_arr[i] = if static_clean { 0.0 } else { prio };
+                sqc_arr[i] = (sur * 65_536.0 + 0.5) as u32;
+            }
+            bsc_arr.fill(0);
+        } else if strip_is_uniform_pulse {
+            let f_u8 = pulse_flag_u8
+                | if drift_all != 0 {
+                    BLIND_SPOT_ENERGY_DRIFT as u8
+                } else {
+                    0
+                };
+            let drift_bonus = if drift_all != 0 { 0.015 } else { 0.0 };
+            for i in 0..STRIP {
+                let sur = surprise[i];
+                let flat_lum = (prev_lum[i] > 8.0) & (obs_aces_std[i] < 0.025);
+                let prio = (sigma_eff[i] + 0.015 * sur.min(2.5) + drift_bonus)
+                    .max(1.0e-4)
+                    .min(1.0e3);
+                sc_arr[i] = if flat_lum { 0.0 } else { prio };
+                sqc_arr[i] = (sur * 65_536.0 + 0.5) as u32;
+            }
+            h.prev_blind_spot.fill(f_u8);
+            bsc_arr.fill(f_u8);
+            blind_spot_count += STRIP as u32;
+        } else {
+            let mut bs_cnt = 0u32;
+            let mut ff_cnt = 0u32;
+            let mut cl_cnt = 0u32;
+            for i in 0..STRIP {
+                let gf = gflag[i];
+                let disocc = disocc_u8[i] != 0;
+                let is_ff = (obs_aces_std[i] > 0.30) & (prev_lum[i] > 0.05);
+                let f = pulse_flag
+                    | if (gf & GBUF_FLAG_PREV_CLAMPED) != 0 {
+                        BLIND_SPOT_CLAMPED
+                    } else {
+                        0
+                    }
+                    | if drift_u8[i] != 0 {
+                        BLIND_SPOT_ENERGY_DRIFT
+                    } else {
+                        0
+                    }
+                    | if is_ff { BLIND_SPOT_FIREFLY } else { 0 }
+                    | if disocc { BLIND_SPOT_DISOCCLUSION } else { 0 };
+                ff_cnt += u32::from(is_ff);
+                bs_cnt += u32::from(f != 0);
+                let combined = (h.prev_blind_spot[i] as u32) | f;
+                cl_cnt += u32::from((combined & BLIND_SPOT_CLAMPED) != 0);
+                let f_u8 = f as u8;
+                h.prev_blind_spot[i] = f_u8;
+                bsc_arr[i] = f_u8;
+
+                let is_spec = (gf & GBUF_FLAG_SPECULAR) != 0;
+                let is_flat_geom = (gf & GBUF_FLAG_FLAT_EMITTER) != 0;
+                let is_flat =
+                    is_flat_geom | ((prev_lum[i] > 8.0) & (obs_aces_std[i] < 0.025) & !disocc);
+
+                let sur = surprise[i];
+                let base_p = sigma_eff[i] + 0.015 * sur.min(2.5);
+                let mut p = base_p
+                    + if (combined & BLIND_SPOT_FIREFLY) != 0 { 0.015 } else { 0.0 }
+                    + if (combined & BLIND_SPOT_CLAMPED) != 0 { 0.02 } else { 0.0 };
+                p = if disocc { (p + 0.025) * 1.15 } else { p };
+                p += if (combined & BLIND_SPOT_ENERGY_DRIFT) != 0 { 0.015 } else { 0.0 };
+                p = if is_spec { p * 1.10 } else { p };
+                let priority = if is_flat { base_p * 0.05 } else { p };
+
+                let static_clean = is_flat
+                    | (!pulse_active
+                        & !disocc
+                        & ((combined
+                            & (BLIND_SPOT_FIREFLY
+                                | BLIND_SPOT_CLAMPED
+                                | BLIND_SPOT_ENERGY_DRIFT))
+                            == 0)
+                        & (sur < 0.35)
+                        & (sigma_eff[i] < 0.060)
+                        & !is_spec);
+
+                sc_arr[i] = if static_clean {
+                    0.0
+                } else {
+                    priority.max(1.0e-4).min(1.0e3)
+                };
+                sqc_arr[i] = (sur * 65_536.0 + 0.5) as u32;
+            }
+            firefly_count += ff_cnt;
+            blind_spot_count += bs_cnt;
+            clamped_count += cl_cnt;
+        }
+
+        accum_sum4(&mut score_sum4, sc_arr);
+        accum_sum4(&mut surprise_sum4, &surprise);
+        max_score = max_score.max(max64(sc_arr));
+        let u_max = max64(&surprise);
+        max_surprise = max_surprise.max(u_max);
+
+        if TRACK_EVENTS
+            && track_k > 0
+            && (top_k_scratch.len() < track_k || u_max > min_top_val)
+        {
+            let base = blk_idx * STRIP;
+            for i in 0..STRIP {
+                RayJepaTileScheduler::push_top_k(
+                    top_k_scratch,
+                    track_k,
+                    &mut min_top_idx,
+                    &mut min_top_val,
+                    surprise[i],
+                    base + i,
+                );
+            }
+        }
+    }
+
+    let mut obs_sum = [
+        hsum4(obs_sum4[0]),
+        hsum4(obs_sum4[1]),
+        hsum4(obs_sum4[2]),
+        hsum4(obs_sum4[3]),
+        hsum4(obs_sum4[4]),
+        hsum4(obs_sum4[5]),
+    ];
+    let mut next_pred_sum = [
+        hsum4(pred_sum4[0]),
+        hsum4(pred_sum4[1]),
+        hsum4(pred_sum4[2]),
+        hsum4(pred_sum4[3]),
+        hsum4(pred_sum4[4]),
+        hsum4(pred_sum4[5]),
+    ];
+    let mut score_sum = hsum4(score_sum4);
+    let mut surprise_sum = hsum4(surprise_sum4);
+
+    // Scalar tail (`0..63` tiles when `num_tiles` is not a multiple of 64).
+    for t in full_n..n {
+        let g = &tiles[t];
+        let h = &mut history[t / STRIP];
+        let lane = t % STRIP;
+        let (albedo, normal_var, depth_var, edge, prev_lum, prev_aces_var, depth) =
+            g.sanitized_parts();
+        let obs_ln_lum = ln_1p_nonneg_fast(prev_lum);
+        let obs_aces_std = sqrt_nonneg_fast(prev_aces_var);
+        let geom_std = sqrt_nonneg_fast(normal_var + depth_var);
+
+        let gflag = g.disocclusion_flag;
+        let g_disocc = (gflag & GBUF_FLAG_DISOCCLUDED) != 0;
+        let is_spec = (gflag & GBUF_FLAG_SPECULAR) != 0;
+        let is_flat_geom = (gflag & GBUF_FLAG_FLAT_EMITTER) != 0;
+        let prev_clamped = (gflag & GBUF_FLAG_PREV_CLAMPED) != 0;
+
+        let mut flags = pulse_flag;
+        if prev_clamped {
+            flags |= BLIND_SPOT_CLAMPED;
+        }
+
+        let prev_bs = h.prev_blind_spot[lane] as u32;
+        let gain = (h.light_gain_q[lane] as f32) * Q_GAIN_INV;
+
+        let prev_pred_lum = h.prev_pred_lum[lane];
+        let energy_diff = abs_f32(prev_lum - prev_pred_lum);
+        let denom = prev_pred_lum + 0.15;
+        let mut lum_surprise = 0.0f32;
+        if energy_diff > 0.45 * denom {
+            flags |= BLIND_SPOT_ENERGY_DRIFT;
+            energy_drift_count += 1;
+            lum_surprise = (energy_diff / denom).min(3.0) * 0.5;
+        }
+
+        if obs_aces_std > 0.30 && prev_lum > 0.05 {
+            flags |= BLIND_SPOT_FIREFLY;
+            firefly_count += 1;
+        }
+        if ((prev_bs | flags) & BLIND_SPOT_CLAMPED) != 0 {
+            clamped_count += 1;
+        }
+
+        let pz0 = (h.prev_z_q[0][lane] as f32) * Q_Z0_INV;
+        let pz1 = (h.prev_z_q[1][lane] as f32) * Q_Z1_INV;
+        let pz2 = (h.prev_z_q[2][lane] as f32) * Q_Z2_INV;
+        let pz3 = (h.prev_z_q[3][lane] as f32) * Q_Z3_INV;
+        let pz4 = (h.prev_z_q[4][lane] as f32) * Q_Z4_INV;
+        let pz5 = (h.prev_z_q[5][lane] as f32) * Q_Z5_INV;
+
+        let eff_gain = if update_gain {
+            let est_gain = ((obs_ln_lum - pz0) * inv_prev_dlum).clamp(0.25, 2.5);
+            (0.7 * gain + 0.3 * est_gain).clamp(0.25, 2.5)
+        } else {
+            gain
+        };
+
+        let pred0 = (pz0 + eff_gain * d0).max(0.0);
+        let pred1 = (pz1 + d1).max(0.0);
+        let pred2 = (pz2 + d2).clamp(0.0, 1.5);
+        let pred3 = (pz3 + d3).clamp(0.0, 1.0);
+        let pred4 = (pz4 + d4).clamp(0.0, 4.0);
+        let pred5 = (pz5 + d5).clamp(0.0, 3.0);
+
+        obs_sum[0] += obs_ln_lum;
+        obs_sum[1] += obs_aces_std;
+        obs_sum[2] += albedo;
+        obs_sum[3] += depth;
+        obs_sum[4] += edge;
+        obs_sum[5] += geom_std;
+        next_pred_sum[0] += pred0;
+        next_pred_sum[1] += pred1;
+        next_pred_sum[2] += pred2;
+        next_pred_sum[3] += pred3;
+        next_pred_sum[4] += pred4;
+        next_pred_sum[5] += pred5;
+
+        let next_pred_lum = if zero_d0 {
+            prev_lum
+        } else {
+            exp_m1_nonneg_fast(pred0)
+        };
+
+        let depth_jump = abs_f32(depth - pred3);
+        let edge_jump = abs_f32(edge - pred4);
+        let alb_jump = abs_f32(albedo - pred2);
+        let geom_var_jump = abs_f32(geom_std - pred5);
+        let disocc = g_disocc || depth_jump > 0.045 || edge_jump > 0.35;
+        if disocc {
+            flags |= BLIND_SPOT_DISOCCLUSION;
+            disoccluded_count += 1;
+        }
+        if flags != 0 {
+            blind_spot_count += 1;
+        }
+
+        let geom_surprise = sqrt_nonneg_fast(
+            0.7 * alb_jump * alb_jump
+                + 2.2 * depth_jump * depth_jump
+                + 1.3 * edge_jump * edge_jump
+                + 1.2 * geom_var_jump * geom_var_jump,
+        );
+        let prev_s = (h.prev_surprise_q[lane] as f32) * Q_SUR_INV;
+        let surprise = geom_surprise + lum_surprise + 0.35 * prev_s;
+
+        let sigma_eff = if is_flat_geom {
+            if disocc {
+                obs_aces_std.max(0.005)
+            } else {
+                obs_aces_std.max(0.00125)
+            }
+        } else if disocc {
+            let edge_term = 0.25 * sqrt_nonneg_fast(normal_var)
+                + 0.35 * sqrt_nonneg_fast(depth_var)
+                + 0.12 * edge;
+            let spec_term = if is_spec { 0.14 } else { 0.0 };
+            let base_diffuse = 0.10 * (0.4 + 0.6 * albedo.min(1.0));
+            obs_aces_std.max((base_diffuse + edge_term + spec_term).max(0.01))
+        } else {
+            let sigma_floor =
+                0.025 * (0.4 + 0.6 * albedo.min(1.0)) + 0.075 * geom_std + 0.03 * edge;
+            obs_aces_std.max(sigma_floor)
+        };
+
+        h.prev_z_q[0][lane] = (obs_ln_lum * Q_Z0_SCALE).min(65_535.0) as u16;
+        h.prev_z_q[1][lane] = (obs_aces_std * Q_Z1_SCALE).min(65_535.0) as u16;
+        h.prev_z_q[2][lane] = (albedo * Q_Z2_SCALE).min(65_535.0) as u16;
+        h.prev_z_q[3][lane] = (depth * Q_Z3_SCALE).min(65_535.0) as u16;
+        h.prev_z_q[4][lane] = (edge * Q_Z4_SCALE).min(65_535.0) as u16;
+        h.prev_z_q[5][lane] = (geom_std * Q_Z5_SCALE).min(65_535.0) as u16;
+        h.prev_pred_lum[lane] = next_pred_lum;
+        h.prev_surprise_q[lane] = (surprise.max(0.0) * Q_SUR_SCALE).min(65_535.0) as u16;
+        h.light_gain_q[lane] = (eff_gain * Q_GAIN_SCALE + 0.5) as u16;
+        h.prev_blind_spot[lane] = flags as u8;
+        bs_buf[t] = flags as u8;
+
+        let is_flat_emitter =
+            is_flat_geom || (prev_lum > 8.0 && obs_aces_std < 0.025 && !disocc);
+        let combined_flags = prev_bs | flags;
+        let mut priority = sigma_eff + 0.015 * surprise.min(2.5);
+        if is_flat_emitter {
+            priority *= 0.05;
+        } else {
+            if (combined_flags & BLIND_SPOT_FIREFLY) != 0 {
+                priority += 0.015;
+            }
+            if (combined_flags & BLIND_SPOT_CLAMPED) != 0 {
+                priority += 0.02;
+            }
+            if disocc {
+                priority = (priority + 0.025) * 1.15;
+            }
+            if (combined_flags & BLIND_SPOT_ENERGY_DRIFT) != 0 {
+                priority += 0.015;
+            }
+            if is_spec {
+                priority *= 1.10;
+            }
+        }
+
+        let static_clean = is_flat_emitter
+            || (!pulse_active
+                && !disocc
+                && (combined_flags
+                    & (BLIND_SPOT_FIREFLY | BLIND_SPOT_CLAMPED | BLIND_SPOT_ENERGY_DRIFT))
+                    == 0
+                && surprise < 0.35
+                && sigma_eff < 0.060
+                && !is_spec);
+
+        let score = if static_clean {
+            0.0
+        } else {
+            sanitize_finite(priority, 1.0e-4, 1.0e3, 1.0e-4)
+        };
+        scores[t] = score;
+        score_sum += score;
+        max_score = max_score.max(score);
+
+        let surprise_clean = sanitize_finite(surprise, 0.0, 65_535.0, 0.0);
+        surprise_sum += surprise_clean;
+        max_surprise = max_surprise.max(surprise_clean);
+        sq16_buf[t] = round_to_u32(surprise_clean * 65_536.0, u32::MAX);
+
+        if TRACK_EVENTS && track_k > 0 {
+            RayJepaTileScheduler::push_top_k(
+                top_k_scratch,
+                track_k,
+                &mut min_top_idx,
+                &mut min_top_val,
+                surprise_clean,
+                t,
+            );
+        }
+    }
+
+    Pass1Stats {
+        obs_sum,
+        next_pred_sum,
+        score_sum,
+        max_score,
+        surprise_sum,
+        max_surprise,
+        blind_spot_count,
+        disoccluded_count,
+        energy_drift_count,
+        firefly_count,
+        clamped_count,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_cold_pass1<const TRACK_EVENTS: bool>(
+    tiles: &[TileGbufferSummary],
+    history: &mut [TileHistory64],
+    scores: &mut [f32],
+    sq16_buf: &mut [u32],
+    bs_buf: &mut [u8],
+    pulse_flag: u32,
+    track_k: usize,
+    top_k_scratch: &mut Vec<(f32, usize)>,
+) -> Pass1Stats {
+    let n = tiles.len();
+    let full_blocks = n / STRIP;
+    let full_n = full_blocks * STRIP;
+    let pulse_flag_u8 = pulse_flag as u8;
+
+    let mut pred_sum4 = [[0.0f32; 4]; LATENT_DIM];
+    let mut score_sum4 = [0.0f32; 4];
+    let mut surprise_sum4 = [0.0f32; 4];
+    let mut max_score = 0.0f32;
+    let mut max_surprise = 0.0f32;
+    let mut blind_spot_count = 0u32;
+    let mut disoccluded_count = 0u32;
+    let mut clamped_count = 0u32;
+    let mut min_top_idx = 0usize;
+    let mut min_top_val = f32::NEG_INFINITY;
+
+    let mut albedo = [0.0f32; STRIP];
+    let mut normal_var = [0.0f32; STRIP];
+    let mut depth_var = [0.0f32; STRIP];
+    let mut edge = [0.0f32; STRIP];
+    let mut prev_lum = [0.0f32; STRIP];
+    let mut obs_aces_std = [0.0f32; STRIP];
+    let mut depth = [0.0f32; STRIP];
+    let mut geom_std = [0.0f32; STRIP];
+    let mut gflag = [0u32; STRIP];
+    let mut obs_ln_lum = [0.0f32; STRIP];
+    let mut sigma_geom = [0.0f32; STRIP];
+
+    let tile_chunks = tiles[..full_n].chunks_exact(STRIP);
+    let score_chunks = scores[..full_n].chunks_exact_mut(STRIP);
+    let sq16_chunks = sq16_buf[..full_n].chunks_exact_mut(STRIP);
+    let bs_chunks = bs_buf[..full_n].chunks_exact_mut(STRIP);
+
+    for (blk_idx, ((((tc, h), sc), sqc), bsc)) in tile_chunks
+        .zip(history[..full_blocks].iter_mut())
+        .zip(score_chunks)
+        .zip(sq16_chunks)
+        .zip(bs_chunks)
+        .enumerate()
+    {
+        let tc_arr: &[TileGbufferSummary; STRIP] = tc.try_into().unwrap();
+        let sc_arr: &mut [f32; STRIP] = sc.try_into().unwrap();
+        let sqc_arr: &mut [u32; STRIP] = sqc.try_into().unwrap();
+        let bsc_arr: &mut [u8; STRIP] = bsc.try_into().unwrap();
+
+        let gflag_or = deinterleave_clamp_cold_64(
+            tc_arr,
+            &mut albedo,
+            &mut normal_var,
+            &mut depth_var,
+            &mut edge,
+            &mut prev_lum,
+            &mut obs_aces_std,
+            &mut depth,
+            &mut geom_std,
+            &mut gflag,
+        );
+
+        ln_1p_strip(&prev_lum, &mut obs_ln_lum);
+        sqrt_strip_inplace(&mut obs_aces_std);
+        sqrt_strip_inplace(&mut geom_std);
+        sqrt_strip_inplace(&mut normal_var);
+        sqrt_strip_inplace(&mut depth_var);
+
+        accum_sum4(&mut pred_sum4[0], &obs_ln_lum);
+        accum_sum4(&mut pred_sum4[1], &obs_aces_std);
+        accum_sum4(&mut pred_sum4[2], &albedo);
+        accum_sum4(&mut pred_sum4[3], &depth);
+        accum_sum4(&mut pred_sum4[4], &edge);
+        accum_sum4(&mut pred_sum4[5], &geom_std);
+
+        if gflag_or == 0 {
+            for i in 0..STRIP {
+                let edge_term = 0.25 * normal_var[i] + 0.35 * depth_var[i] + 0.12 * edge[i];
+                let base_diffuse = 0.10 * (0.4 + 0.6 * albedo[i].min(1.0));
+                let sg = (base_diffuse + edge_term).max(0.01);
+                sigma_geom[i] = sg;
+                sc_arr[i] = (sg * 1.015).max(1.0e-4).min(1.0e3);
+                sqc_arr[i] = (sg * 65_536.0 + 0.5) as u32;
+            }
+            h.prev_blind_spot.fill(pulse_flag_u8);
+            bsc_arr.fill(pulse_flag_u8);
+            if pulse_flag != 0 {
+                blind_spot_count += STRIP as u32;
+            }
+        } else {
+            let mut dc = 0u32;
+            let mut cc = 0u32;
+            let mut bc = 0u32;
+            for i in 0..STRIP {
+                let gf = gflag[i];
+                let g_disocc = (gf & GBUF_FLAG_DISOCCLUDED) != 0;
+                let is_spec = (gf & GBUF_FLAG_SPECULAR) != 0;
+                let is_flat_geom = (gf & GBUF_FLAG_FLAT_EMITTER) != 0;
+                let prev_clamped = (gf & GBUF_FLAG_PREV_CLAMPED) != 0;
+
+                let flags = pulse_flag
+                    | if g_disocc { BLIND_SPOT_DISOCCLUSION } else { 0 }
+                    | if prev_clamped { BLIND_SPOT_CLAMPED } else { 0 };
+                dc += u32::from(g_disocc);
+                cc += u32::from(prev_clamped);
+                bc += u32::from(flags != 0);
+
+                let edge_term = 0.25 * normal_var[i] + 0.35 * depth_var[i] + 0.12 * edge[i];
+                let spec_term = if is_spec { 0.14 } else { 0.0 };
+                let base_diffuse = 0.10 * (0.4 + 0.6 * albedo[i].min(1.0));
+                let sg = if is_flat_geom {
+                    0.005
+                } else {
+                    (base_diffuse + edge_term + spec_term).max(0.01)
+                };
+                sigma_geom[i] = sg;
+
+                let f_u8 = flags as u8;
+                h.prev_blind_spot[i] = f_u8 | pulse_flag_u8;
+                bsc_arr[i] = f_u8;
+
+                let mut priority = sg * 1.015;
+                if is_flat_geom {
+                    priority *= 0.05;
+                } else {
+                    if prev_clamped {
+                        priority += 0.02;
+                    }
+                    if g_disocc {
+                        priority = (priority + 0.025) * 1.15;
+                    }
+                    if is_spec {
+                        priority *= 1.10;
+                    }
+                }
+                sc_arr[i] = if is_flat_geom {
+                    0.0
+                } else {
+                    priority.max(1.0e-4).min(1.0e3)
+                };
+                sqc_arr[i] = (sg * 65_536.0 + 0.5) as u32;
+            }
+            disoccluded_count += dc;
+            clamped_count += cc;
+            blind_spot_count += bc;
+        }
+
+        for i in 0..STRIP {
+            h.prev_z_q[0][i] = (obs_ln_lum[i] * Q_Z0_SCALE) as u16;
+            h.prev_z_q[1][i] = (obs_aces_std[i] * Q_Z1_SCALE).min(65_535.0) as u16;
+            h.prev_z_q[2][i] = (albedo[i] * Q_Z2_SCALE) as u16;
+            h.prev_z_q[3][i] = (depth[i] * Q_Z3_SCALE) as u16;
+            h.prev_z_q[4][i] = (edge[i] * Q_Z4_SCALE).min(65_535.0) as u16;
+            h.prev_z_q[5][i] = (geom_std[i] * Q_Z5_SCALE) as u16;
+            h.prev_surprise_q[i] = (sigma_geom[i] * Q_SUR_SCALE).min(65_535.0) as u16;
+        }
+        h.prev_pred_lum = prev_lum;
+        h.light_gain_q.fill(Q_GAIN_ONE);
+
+        accum_sum4(&mut score_sum4, sc_arr);
+        accum_sum4(&mut surprise_sum4, &sigma_geom);
+        max_score = max_score.max(max64(sc_arr));
+        let u_max = max64(&sigma_geom);
+        max_surprise = max_surprise.max(u_max);
+
+        if TRACK_EVENTS
+            && track_k > 0
+            && (top_k_scratch.len() < track_k || u_max > min_top_val)
+        {
+            let base = blk_idx * STRIP;
+            for i in 0..STRIP {
+                RayJepaTileScheduler::push_top_k(
+                    top_k_scratch,
+                    track_k,
+                    &mut min_top_idx,
+                    &mut min_top_val,
+                    sigma_geom[i],
+                    base + i,
+                );
+            }
+        }
+    }
+
+    let mut next_pred_sum = [
+        hsum4(pred_sum4[0]),
+        hsum4(pred_sum4[1]),
+        hsum4(pred_sum4[2]),
+        hsum4(pred_sum4[3]),
+        hsum4(pred_sum4[4]),
+        hsum4(pred_sum4[5]),
+    ];
+    let mut score_sum = hsum4(score_sum4);
+    let mut surprise_sum = hsum4(surprise_sum4);
+
+    for t in full_n..n {
+        let g = &tiles[t];
+        let h = &mut history[t / STRIP];
+        let lane = t % STRIP;
+        let (albedo, normal_var, depth_var, edge, prev_lum, prev_aces_var, depth) =
+            g.sanitized_parts();
+        let obs_ln_lum = ln_1p_nonneg_fast(prev_lum);
+        let obs_aces_std = sqrt_nonneg_fast(prev_aces_var);
+        let geom_std = sqrt_nonneg_fast(normal_var + depth_var);
+
+        let gflag = g.disocclusion_flag;
+        let g_disocc = (gflag & GBUF_FLAG_DISOCCLUDED) != 0;
+        let is_spec = (gflag & GBUF_FLAG_SPECULAR) != 0;
+        let is_flat_geom = (gflag & GBUF_FLAG_FLAT_EMITTER) != 0;
+        let prev_clamped = (gflag & GBUF_FLAG_PREV_CLAMPED) != 0;
+
+        let mut flags = pulse_flag;
+        if g_disocc {
+            flags |= BLIND_SPOT_DISOCCLUSION;
+            disoccluded_count += 1;
+        }
+        if prev_clamped {
+            flags |= BLIND_SPOT_CLAMPED;
+            clamped_count += 1;
+        }
+        if flags != 0 {
+            blind_spot_count += 1;
+        }
+
+        let sigma_geom = if is_flat_geom {
+            0.005
+        } else {
+            let edge_term = 0.25 * sqrt_nonneg_fast(normal_var)
+                + 0.35 * sqrt_nonneg_fast(depth_var)
+                + 0.12 * edge;
+            let spec_term = if is_spec { 0.14 } else { 0.0 };
+            let base_diffuse = 0.10 * (0.4 + 0.6 * albedo.min(1.0));
+            (base_diffuse + edge_term + spec_term).max(0.01)
+        };
+
+        next_pred_sum[0] += obs_ln_lum;
+        next_pred_sum[1] += obs_aces_std;
+        next_pred_sum[2] += albedo;
+        next_pred_sum[3] += depth;
+        next_pred_sum[4] += edge;
+        next_pred_sum[5] += geom_std;
+
+        h.prev_z_q[0][lane] = (obs_ln_lum * Q_Z0_SCALE).min(65_535.0) as u16;
+        h.prev_z_q[1][lane] = (obs_aces_std * Q_Z1_SCALE).min(65_535.0) as u16;
+        h.prev_z_q[2][lane] = (albedo * Q_Z2_SCALE).min(65_535.0) as u16;
+        h.prev_z_q[3][lane] = (depth * Q_Z3_SCALE).min(65_535.0) as u16;
+        h.prev_z_q[4][lane] = (edge * Q_Z4_SCALE).min(65_535.0) as u16;
+        h.prev_z_q[5][lane] = (geom_std * Q_Z5_SCALE).min(65_535.0) as u16;
+        h.prev_pred_lum[lane] = prev_lum;
+        h.prev_surprise_q[lane] = (sigma_geom.max(0.0) * Q_SUR_SCALE).min(65_535.0) as u16;
+        h.light_gain_q[lane] = Q_GAIN_ONE;
+        h.prev_blind_spot[lane] = (flags as u8) | pulse_flag_u8;
+        bs_buf[t] = flags as u8;
+
+        let mut priority = sigma_geom * 1.015;
+        if is_flat_geom {
+            priority *= 0.05;
+        } else {
+            if prev_clamped {
+                priority += 0.02;
+            }
+            if g_disocc {
+                priority = (priority + 0.025) * 1.15;
+            }
+            if is_spec {
+                priority *= 1.10;
+            }
+        }
+        let score = if is_flat_geom {
+            0.0
+        } else {
+            sanitize_finite(priority, 1.0e-4, 1.0e3, 1.0e-4)
+        };
+        scores[t] = score;
+        score_sum += score;
+        max_score = max_score.max(score);
+
+        let surprise_clean = sanitize_finite(sigma_geom, 0.0, 65_535.0, 0.0);
+        surprise_sum += surprise_clean;
+        max_surprise = max_surprise.max(surprise_clean);
+        sq16_buf[t] = round_to_u32(surprise_clean * 65_536.0, u32::MAX);
+
+        if TRACK_EVENTS && track_k > 0 {
+            RayJepaTileScheduler::push_top_k(
+                top_k_scratch,
+                track_k,
+                &mut min_top_idx,
+                &mut min_top_val,
+                surprise_clean,
+                t,
+            );
+        }
+    }
+
+    Pass1Stats {
+        obs_sum: next_pred_sum,
+        next_pred_sum,
+        score_sum,
+        max_score,
+        surprise_sum,
+        max_surprise,
+        blind_spot_count,
+        disoccluded_count,
+        energy_drift_count: 0,
+        firefly_count: 0,
+        clamped_count,
+    }
 }
 
 impl RayJepaTileScheduler {
@@ -966,9 +2804,23 @@ impl RayJepaTileScheduler {
     /// Safely serialize `budgets` into little-endian WGSL storage-buffer bytes (`zero unsafe`).
     pub fn encode_budgets_le_bytes(budgets: &[TileBudgetOut], out: &mut Vec<u8>) {
         out.clear();
-        out.reserve(budgets.len() * size_of::<TileBudgetOut>());
-        for b in budgets {
-            out.extend_from_slice(&b.to_le_bytes());
+        out.reserve(budgets.len().saturating_mul(size_of::<TileBudgetOut>()));
+        const CHUNK: usize = 64;
+        let mut block = [0u8; CHUNK * 16];
+        let mut chunks = budgets.chunks_exact(CHUNK);
+        for chunk in &mut chunks {
+            for (dst, b) in block.chunks_exact_mut(16).zip(chunk.iter()) {
+                dst.copy_from_slice(&b.to_le_bytes());
+            }
+            out.extend_from_slice(&block);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let n_bytes = rem.len() * 16;
+            for (dst, b) in block[..n_bytes].chunks_exact_mut(16).zip(rem.iter()) {
+                dst.copy_from_slice(&b.to_le_bytes());
+            }
+            out.extend_from_slice(&block[..n_bytes]);
         }
     }
 
@@ -1078,16 +2930,9 @@ impl RayJepaTileScheduler {
             }
             shared_delta[j] = acc;
         }
-        let d0 = shared_delta[0];
-        let d1 = shared_delta[1];
-        let d2 = shared_delta[2];
-        let d3 = shared_delta[3];
-        let d4 = shared_delta[4];
-        let d5 = shared_delta[5];
-        let zero_d0 = abs_f32(d0) <= 1.0e-7;
+        let zero_d0 = abs_f32(shared_delta[0]) <= 1.0e-7;
 
         let pulse_flag = pulse_kind.blind_spot_flag();
-        let pulse_flag_u8 = pulse_flag as u8;
         let pulse_active = pulse_kind.is_active();
         let is_surge = pulse_kind == LightPulseKind::Surge;
         let is_decay = pulse_kind == LightPulseKind::Decay;
@@ -1102,18 +2947,6 @@ impl RayJepaTileScheduler {
             0.0
         };
 
-        let mut obs_sum = [0.0f32; LATENT_DIM];
-        let mut next_pred_sum = [0.0f32; LATENT_DIM];
-        let mut score_sum = 0.0f32;
-        let mut max_score = 0.0f32;
-        let mut surprise_sum = 0.0f32;
-        let mut max_surprise = 0.0f32;
-        let mut blind_spot_count = 0u32;
-        let mut disoccluded_count = 0u32;
-        let mut energy_drift_count = 0u32;
-        let mut firefly_count = 0u32;
-        let mut clamped_count = 0u32;
-
         let track_k = if TRACK_EVENTS { top_k.min(n) } else { 0 };
         if TRACK_EVENTS {
             self.top_k_scratch.clear();
@@ -1122,738 +2955,53 @@ impl RayJepaTileScheduler {
                     .reserve(track_k - self.top_k_scratch.capacity());
             }
         }
-        let mut min_top_idx = 0usize;
-        let mut min_top_val = f32::NEG_INFINITY;
 
-        let full_blocks = n / STRIP;
-        let full_n = full_blocks * STRIP;
         let history = &mut self.history;
         let scores = &mut self.scores[..n];
         let sq16_buf = &mut self.surprise_q16[..n];
         let bs_buf = &mut self.bs_mask[..n];
 
-        // Pass 1: 64-tile L1-resident SoA micro-strips (`21 B/tile` history, 4-lane NEON loops).
-        if self.has_history {
-            let mut albedo = [0.0f32; STRIP];
-            let mut normal_var = [0.0f32; STRIP];
-            let mut depth_var = [0.0f32; STRIP];
-            let mut edge = [0.0f32; STRIP];
-            let mut prev_lum = [0.0f32; STRIP];
-            let mut prev_aces_var = [0.0f32; STRIP];
-            let mut depth = [0.0f32; STRIP];
-            let mut gflag = [0u32; STRIP];
-
-            let mut obs_ln_lum = [0.0f32; STRIP];
-            let mut obs_aces_std = [0.0f32; STRIP];
-            let mut nv_plus_dv = [0.0f32; STRIP];
-            let mut geom_std = [0.0f32; STRIP];
-            let mut pred0 = [0.0f32; STRIP];
-            let mut next_pred_lum = [0.0f32; STRIP];
-            let mut geom_sq = [0.0f32; STRIP];
-            let mut geom_surprise = [0.0f32; STRIP];
-            let mut lum_surprise = [0.0f32; STRIP];
-            let mut disocc_u8 = [0u8; STRIP];
-            let mut drift_u8 = [0u8; STRIP];
-            let mut surprise = [0.0f32; STRIP];
-            let mut sigma_eff = [0.0f32; STRIP];
-
-            let tile_chunks = tiles[..full_n].chunks_exact(STRIP);
-            let score_chunks = scores[..full_n].chunks_exact_mut(STRIP);
-            let sq16_chunks = sq16_buf[..full_n].chunks_exact_mut(STRIP);
-            let bs_chunks = bs_buf[..full_n].chunks_exact_mut(STRIP);
-
-            for (blk_idx, ((((tc, h), sc), sqc), bsc)) in tile_chunks
-                .zip(history[..full_blocks].iter_mut())
-                .zip(score_chunks)
-                .zip(sq16_chunks)
-                .zip(bs_chunks)
-                .enumerate()
-            {
-                // Stage 1a: De-interleave 64 AoS G-buffer inputs + 4-lane finite guard.
-                let mut gflag_or = 0u32;
-                let mut sum4 = [0.0f32; 4];
-                for k in (0..STRIP).step_by(4) {
-                    for l in 0..4 {
-                        let i = k + l;
-                        let g = &tc[i];
-                        let a = g.albedo_mean;
-                        let nv = g.normal_var;
-                        let dv = g.depth_var;
-                        let e = g.edge_factor;
-                        let pl = g.prev_lum_mean;
-                        let pav = g.prev_aces_var;
-                        let d = g.depth_mean;
-                        sum4[l] += a + nv + dv + e + pl + pav + d;
-                        albedo[i] = a;
-                        normal_var[i] = nv;
-                        depth_var[i] = dv;
-                        edge[i] = e;
-                        prev_lum[i] = pl;
-                        prev_aces_var[i] = pav;
-                        depth[i] = d;
-                        let gf = g.disocclusion_flag;
-                        gflag[i] = gf;
-                        gflag_or |= gf;
-                    }
-                }
-                let sum_check = (sum4[0] + sum4[1]) + (sum4[2] + sum4[3]);
-
-                if !is_nonfinite_bits(sum_check) {
-                    for i in 0..STRIP {
-                        albedo[i] = clamp_nonneg_finite_fast(albedo[i], 1.5);
-                        normal_var[i] = clamp_nonneg_finite_fast(normal_var[i], 4.0);
-                        depth_var[i] = clamp_nonneg_finite_fast(depth_var[i], 1.0);
-                        edge[i] = clamp_nonneg_finite_fast(edge[i], 4.0);
-                        prev_lum[i] = clamp_nonneg_finite_fast(prev_lum[i], 1.0e5);
-                        prev_aces_var[i] = clamp_nonneg_finite_fast(prev_aces_var[i], 1.0);
-                        depth[i] = clamp_nonneg_finite_fast(depth[i], 1.0);
-                        nv_plus_dv[i] = normal_var[i] + depth_var[i];
-                    }
-                } else {
-                    for i in 0..STRIP {
-                        let (a, nv, dv, e, pl, pav, d) = tc[i].sanitized_parts();
-                        albedo[i] = a;
-                        normal_var[i] = nv;
-                        depth_var[i] = dv;
-                        edge[i] = e;
-                        prev_lum[i] = pl;
-                        prev_aces_var[i] = pav;
-                        depth[i] = d;
-                        nv_plus_dv[i] = nv + dv;
-                    }
-                }
-
-                // Stage 1b: Unit-stride 64-lane NEON transcendental kernels.
-                ln_1p_strip(&prev_lum, &mut obs_ln_lum);
-                sqrt_strip(&prev_aces_var, &mut obs_aces_std);
-                sqrt_strip(&nv_plus_dv, &mut geom_std);
-
-                // Stage 1c: 4-lane vectorized gain update + predictions + sufficient statistics
-                // (zero extra stack arrays, zero scalar FP reduction chains!).
-                if update_gain {
-                    for i in 0..STRIP {
-                        let pz0 = (h.prev_z_q[0][i] as f32) * Q_Z0_INV;
-                        let cur_g = (h.light_gain_q[i] as f32) * Q_GAIN_INV;
-                        let est_g = ((obs_ln_lum[i] - pz0) * inv_prev_dlum).max(0.25).min(2.5);
-                        let new_g = (0.7 * cur_g + 0.3 * est_g).max(0.25).min(2.5);
-                        h.light_gain_q[i] = (new_g * Q_GAIN_SCALE + 0.5) as u16;
-                    }
-                }
-
-                let mut o_v = [[0.0f32; 4]; LATENT_DIM];
-                let mut ps_v = [[0.0f32; 4]; LATENT_DIM];
-                if uniform_gain {
-                    for k in (0..STRIP).step_by(4) {
-                        for l in 0..4 {
-                            let i = k + l;
-                            let pz0 = (h.prev_z_q[0][i] as f32) * Q_Z0_INV;
-                            let pz1 = (h.prev_z_q[1][i] as f32) * Q_Z1_INV;
-                            let pz2 = (h.prev_z_q[2][i] as f32) * Q_Z2_INV;
-                            let pz3 = (h.prev_z_q[3][i] as f32) * Q_Z3_INV;
-                            let pz4 = (h.prev_z_q[4][i] as f32) * Q_Z4_INV;
-                            let pz5 = (h.prev_z_q[5][i] as f32) * Q_Z5_INV;
-
-                            let p0 = (pz0 + d0).max(0.0);
-                            let p1 = (pz1 + d1).max(0.0);
-                            let p2 = (pz2 + d2).max(0.0).min(1.5);
-                            let p3 = (pz3 + d3).max(0.0).min(1.0);
-                            let p4 = (pz4 + d4).max(0.0).min(4.0);
-                            let p5 = (pz5 + d5).max(0.0).min(3.0);
-                            pred0[i] = p0;
-
-                            o_v[0][l] += obs_ln_lum[i];
-                            o_v[1][l] += obs_aces_std[i];
-                            o_v[2][l] += albedo[i];
-                            o_v[3][l] += depth[i];
-                            o_v[4][l] += edge[i];
-                            o_v[5][l] += geom_std[i];
-                            ps_v[0][l] += p0;
-                            ps_v[1][l] += p1;
-                            ps_v[2][l] += p2;
-                            ps_v[3][l] += p3;
-                            ps_v[4][l] += p4;
-                            ps_v[5][l] += p5;
-
-                            let alb_jump = abs_f32(albedo[i] - p2);
-                            let depth_jump = abs_f32(depth[i] - p3);
-                            let edge_jump = abs_f32(edge[i] - p4);
-                            let geom_var_jump = abs_f32(geom_std[i] - p5);
-                            geom_sq[i] = 0.7 * alb_jump * alb_jump
-                                + 2.2 * depth_jump * depth_jump
-                                + 1.3 * edge_jump * edge_jump
-                                + 1.2 * geom_var_jump * geom_var_jump;
-                            disocc_u8[i] = (((gflag[i] & GBUF_FLAG_DISOCCLUDED) != 0)
-                                | (depth_jump > 0.045)
-                                | (edge_jump > 0.35)) as u8;
-                        }
-                    }
-                } else {
-                    for k in (0..STRIP).step_by(4) {
-                        for l in 0..4 {
-                            let i = k + l;
-                            let pz0 = (h.prev_z_q[0][i] as f32) * Q_Z0_INV;
-                            let pz1 = (h.prev_z_q[1][i] as f32) * Q_Z1_INV;
-                            let pz2 = (h.prev_z_q[2][i] as f32) * Q_Z2_INV;
-                            let pz3 = (h.prev_z_q[3][i] as f32) * Q_Z3_INV;
-                            let pz4 = (h.prev_z_q[4][i] as f32) * Q_Z4_INV;
-                            let pz5 = (h.prev_z_q[5][i] as f32) * Q_Z5_INV;
-                            let g_i = (h.light_gain_q[i] as f32) * Q_GAIN_INV;
-
-                            let p0 = (pz0 + g_i * d0).max(0.0);
-                            let p1 = (pz1 + d1).max(0.0);
-                            let p2 = (pz2 + d2).max(0.0).min(1.5);
-                            let p3 = (pz3 + d3).max(0.0).min(1.0);
-                            let p4 = (pz4 + d4).max(0.0).min(4.0);
-                            let p5 = (pz5 + d5).max(0.0).min(3.0);
-                            pred0[i] = p0;
-
-                            o_v[0][l] += obs_ln_lum[i];
-                            o_v[1][l] += obs_aces_std[i];
-                            o_v[2][l] += albedo[i];
-                            o_v[3][l] += depth[i];
-                            o_v[4][l] += edge[i];
-                            o_v[5][l] += geom_std[i];
-                            ps_v[0][l] += p0;
-                            ps_v[1][l] += p1;
-                            ps_v[2][l] += p2;
-                            ps_v[3][l] += p3;
-                            ps_v[4][l] += p4;
-                            ps_v[5][l] += p5;
-
-                            let alb_jump = abs_f32(albedo[i] - p2);
-                            let depth_jump = abs_f32(depth[i] - p3);
-                            let edge_jump = abs_f32(edge[i] - p4);
-                            let geom_var_jump = abs_f32(geom_std[i] - p5);
-                            geom_sq[i] = 0.7 * alb_jump * alb_jump
-                                + 2.2 * depth_jump * depth_jump
-                                + 1.3 * edge_jump * edge_jump
-                                + 1.2 * geom_var_jump * geom_var_jump;
-                            disocc_u8[i] = (((gflag[i] & GBUF_FLAG_DISOCCLUDED) != 0)
-                                | (depth_jump > 0.045)
-                                | (edge_jump > 0.35)) as u8;
-                        }
-                    }
-                }
-                for j in 0..LATENT_DIM {
-                    obs_sum[j] += (o_v[j][0] + o_v[j][1]) + (o_v[j][2] + o_v[j][3]);
-                    next_pred_sum[j] += (ps_v[j][0] + ps_v[j][1]) + (ps_v[j][2] + ps_v[j][3]);
-                }
-
-                if zero_d0 {
-                    next_pred_lum = prev_lum;
-                } else {
-                    exp_m1_strip(&pred0, &mut next_pred_lum);
-                }
-
-                // Stage 1d: Energy-drift detection (vector comparison; divide only if triggered).
-                let mut drift_any = 0u8;
-                for i in 0..STRIP {
-                    let ppl = h.prev_pred_lum[i];
-                    let dr = (abs_f32(prev_lum[i] - ppl) > 0.45 * (ppl + 0.15)) as u8;
-                    drift_u8[i] = dr;
-                    drift_any |= dr;
-                }
-                if drift_any != 0 {
-                    for i in 0..STRIP {
-                        if drift_u8[i] != 0 {
-                            let ppl = h.prev_pred_lum[i];
-                            let ed = abs_f32(prev_lum[i] - ppl);
-                            lum_surprise[i] = (ed / (ppl + 0.15)).min(3.0) * 0.5;
-                            energy_drift_count += 1;
-                        } else {
-                            lum_surprise[i] = 0.0;
-                        }
-                    }
-                } else {
-                    lum_surprise = [0.0; STRIP];
-                }
-
-                // Stage 1e: Vectorized `geom_surprise`, `surprise`, and `sigma_eff`.
-                sqrt_strip(&geom_sq, &mut geom_surprise);
-                let mut disocc_any = 0u8;
-                for i in 0..STRIP {
-                    disocc_any |= disocc_u8[i];
-                    let prev_s = (h.prev_surprise_q[i] as f32) * Q_SUR_INV;
-                    surprise[i] = geom_surprise[i] + lum_surprise[i] + 0.35 * prev_s;
-                    let sigma_floor = 0.025 * (0.4 + 0.6 * albedo[i].min(1.0))
-                        + 0.075 * geom_std[i]
-                        + 0.03 * edge[i];
-                    sigma_eff[i] = obs_aces_std[i].max(sigma_floor);
-                }
-                if (gflag_or & GBUF_FLAG_FLAT_EMITTER) != 0 {
-                    for i in 0..STRIP {
-                        if (gflag[i] & GBUF_FLAG_FLAT_EMITTER) != 0 {
-                            sigma_eff[i] = obs_aces_std[i].max(0.00125);
-                        }
-                    }
-                }
-                if disocc_any != 0 {
-                    for i in 0..STRIP {
-                        if disocc_u8[i] != 0 {
-                            disoccluded_count += 1;
-                            if (gflag[i] & GBUF_FLAG_FLAT_EMITTER) != 0 {
-                                sigma_eff[i] = obs_aces_std[i].max(0.005);
-                            } else {
-                                let edge_term = 0.25 * sqrt_nonneg_fast(normal_var[i])
-                                    + 0.35 * sqrt_nonneg_fast(depth_var[i])
-                                    + 0.12 * edge[i];
-                                let spec_term =
-                                    if (gflag[i] & GBUF_FLAG_SPECULAR) != 0 { 0.14 } else { 0.0 };
-                                let base_diffuse = 0.10 * (0.4 + 0.6 * albedo[i].min(1.0));
-                                sigma_eff[i] = obs_aces_std[i]
-                                    .max((base_diffuse + edge_term + spec_term).max(0.01));
-                            }
-                        }
-                    }
-                }
-
-                // Stage 1f: Commit compact `21 B/tile` history vectors.
-                for i in 0..STRIP {
-                    h.prev_z_q[0][i] = (obs_ln_lum[i] * Q_Z0_SCALE).min(65_535.0) as u16;
-                    h.prev_z_q[1][i] = (obs_aces_std[i] * Q_Z1_SCALE).min(65_535.0) as u16;
-                    h.prev_z_q[2][i] = (albedo[i] * Q_Z2_SCALE).min(65_535.0) as u16;
-                    h.prev_z_q[3][i] = (depth[i] * Q_Z3_SCALE).min(65_535.0) as u16;
-                    h.prev_z_q[4][i] = (edge[i] * Q_Z4_SCALE).min(65_535.0) as u16;
-                    h.prev_z_q[5][i] = (geom_std[i] * Q_Z5_SCALE).min(65_535.0) as u16;
-                    h.prev_surprise_q[i] = (surprise[i].max(0.0) * Q_SUR_SCALE).min(65_535.0) as u16;
-                }
-                h.prev_pred_lum = next_pred_lum;
-
-                // Stage 1g: Fully branchless 4-lane vectorized priority, score & blind-spot update!
-                let mut prev_bs_or = 0u8;
-                let mut max_aces = 0.0f32;
-                for i in 0..STRIP {
-                    prev_bs_or |= h.prev_blind_spot[i];
-                    max_aces = max_aces.max(obs_aces_std[i]);
-                }
-                let strip_is_clean = (pulse_flag == 0)
-                    & (disocc_any == 0)
-                    & (drift_any == 0)
-                    & (gflag_or == 0)
-                    & (prev_bs_or == 0)
-                    & (max_aces <= 0.30);
-
-                let mut s_sum4 = [0.0f32; 4];
-                let mut s_max4 = [0.0f32; 4];
-                let mut u_sum4 = [0.0f32; 4];
-                let mut u_max4 = [0.0f32; 4];
-
-                if strip_is_clean {
-                    for k in (0..STRIP).step_by(4) {
-                        for l in 0..4 {
-                            let i = k + l;
-                            let sur = surprise[i].max(0.0).min(65_535.0);
-                            let sig = sigma_eff[i];
-                            let flat_lum = (prev_lum[i] > 8.0) & (obs_aces_std[i] < 0.025);
-                            let static_clean = flat_lum | ((sur < 0.35) & (sig < 0.060));
-                            let prio = (sig + 0.015 * sur.min(2.5)).max(1.0e-4).min(1.0e3);
-                            let score = if static_clean { 0.0 } else { prio };
-                            sc[i] = score;
-                            s_sum4[l] += score;
-                            s_max4[l] = s_max4[l].max(score);
-                            u_sum4[l] += sur;
-                            u_max4[l] = u_max4[l].max(sur);
-                            sqc[i] = (sur * 65_536.0 + 0.5).min(u32::MAX as f32) as u32;
-                            bsc[i] = 0;
-                        }
-                    }
-                } else {
-                    let mut bs_cnt = 0u32;
-                    let mut ff_cnt = 0u32;
-                    let mut cl_cnt = 0u32;
-                    for k in (0..STRIP).step_by(4) {
-                        for l in 0..4 {
-                            let i = k + l;
-                            let gf = gflag[i];
-                            let disocc = disocc_u8[i] != 0;
-                            let is_ff = (obs_aces_std[i] > 0.30) & (prev_lum[i] > 0.05);
-                            let f = pulse_flag
-                                | if (gf & GBUF_FLAG_PREV_CLAMPED) != 0 {
-                                    BLIND_SPOT_CLAMPED
-                                } else {
-                                    0
-                                }
-                                | if drift_u8[i] != 0 {
-                                    BLIND_SPOT_ENERGY_DRIFT
-                                } else {
-                                    0
-                                }
-                                | if is_ff { BLIND_SPOT_FIREFLY } else { 0 }
-                                | if disocc { BLIND_SPOT_DISOCCLUSION } else { 0 };
-                            ff_cnt += u32::from(is_ff);
-                            bs_cnt += u32::from(f != 0);
-                            let combined = (h.prev_blind_spot[i] as u32) | f;
-                            cl_cnt += u32::from((combined & BLIND_SPOT_CLAMPED) != 0);
-                            let f_u8 = f as u8;
-                            h.prev_blind_spot[i] = f_u8;
-                            bsc[i] = f_u8;
-
-                            let is_spec = (gf & GBUF_FLAG_SPECULAR) != 0;
-                            let is_flat_geom = (gf & GBUF_FLAG_FLAT_EMITTER) != 0;
-                            let is_flat = is_flat_geom
-                                | ((prev_lum[i] > 8.0) & (obs_aces_std[i] < 0.025) & !disocc);
-
-                            let sur = surprise[i].max(0.0).min(65_535.0);
-                            let base_p = sigma_eff[i] + 0.015 * sur.min(2.5);
-                            let mut p = base_p
-                                + if (combined & BLIND_SPOT_FIREFLY) != 0 { 0.015 } else { 0.0 }
-                                + if (combined & BLIND_SPOT_CLAMPED) != 0 { 0.02 } else { 0.0 };
-                            p = if disocc { (p + 0.025) * 1.15 } else { p };
-                            p += if (combined & BLIND_SPOT_ENERGY_DRIFT) != 0 { 0.015 } else { 0.0 };
-                            p = if is_spec { p * 1.10 } else { p };
-                            let priority = if is_flat { base_p * 0.05 } else { p };
-
-                            let static_clean = is_flat
-                                | (!pulse_active
-                                    & !disocc
-                                    & ((combined
-                                        & (BLIND_SPOT_FIREFLY
-                                            | BLIND_SPOT_CLAMPED
-                                            | BLIND_SPOT_ENERGY_DRIFT))
-                                        == 0)
-                                    & (sur < 0.35)
-                                    & (sigma_eff[i] < 0.060)
-                                    & !is_spec);
-
-                            let score = if static_clean {
-                                0.0
-                            } else {
-                                priority.max(1.0e-4).min(1.0e3)
-                            };
-                            sc[i] = score;
-                            s_sum4[l] += score;
-                            s_max4[l] = s_max4[l].max(score);
-                            u_sum4[l] += sur;
-                            u_max4[l] = u_max4[l].max(sur);
-                            sqc[i] = (sur * 65_536.0 + 0.5).min(u32::MAX as f32) as u32;
-                        }
-                    }
-                    firefly_count += ff_cnt;
-                    blind_spot_count += bs_cnt;
-                    clamped_count += cl_cnt;
-                }
-
-                score_sum += (s_sum4[0] + s_sum4[1]) + (s_sum4[2] + s_sum4[3]);
-                max_score = max_score
-                    .max(s_max4[0].max(s_max4[1]))
-                    .max(s_max4[2].max(s_max4[3]));
-                surprise_sum += (u_sum4[0] + u_sum4[1]) + (u_sum4[2] + u_sum4[3]);
-                max_surprise = max_surprise
-                    .max(u_max4[0].max(u_max4[1]))
-                    .max(u_max4[2].max(u_max4[3]));
-
-                if TRACK_EVENTS && track_k > 0 {
-                    let base = blk_idx * STRIP;
-                    for i in 0..STRIP {
-                        let sur = surprise[i].max(0.0).min(65_535.0);
-                        Self::push_top_k(
-                            &mut self.top_k_scratch,
-                            track_k,
-                            &mut min_top_idx,
-                            &mut min_top_val,
-                            sur,
-                            base + i,
-                        );
-                    }
-                }
-            }
-
-            // Scalar tail (`0..63` tiles when `num_tiles` is not a multiple of 64).
-            for t in full_n..n {
-                let g = &tiles[t];
-                let h = &mut history[t / STRIP];
-                let lane = t % STRIP;
-                let (albedo, normal_var, depth_var, edge, prev_lum, prev_aces_var, depth) =
-                    g.sanitized_parts();
-                let obs_ln_lum = ln_1p_nonneg_fast(prev_lum);
-                let obs_aces_std = sqrt_nonneg_fast(prev_aces_var);
-                let geom_std = sqrt_nonneg_fast(normal_var + depth_var);
-
-                let gflag = g.disocclusion_flag;
-                let g_disocc = (gflag & GBUF_FLAG_DISOCCLUDED) != 0;
-                let is_spec = (gflag & GBUF_FLAG_SPECULAR) != 0;
-                let is_flat_geom = (gflag & GBUF_FLAG_FLAT_EMITTER) != 0;
-                let prev_clamped = (gflag & GBUF_FLAG_PREV_CLAMPED) != 0;
-
-                let mut flags = pulse_flag;
-                if prev_clamped {
-                    flags |= BLIND_SPOT_CLAMPED;
-                }
-
-                let prev_bs = h.prev_blind_spot[lane] as u32;
-                let gain = (h.light_gain_q[lane] as f32) * Q_GAIN_INV;
-
-                let prev_pred_lum = h.prev_pred_lum[lane];
-                let energy_diff = abs_f32(prev_lum - prev_pred_lum);
-                let denom = prev_pred_lum + 0.15;
-                let mut lum_surprise = 0.0f32;
-                if energy_diff > 0.45 * denom {
-                    flags |= BLIND_SPOT_ENERGY_DRIFT;
-                    energy_drift_count += 1;
-                    lum_surprise = (energy_diff / denom).min(3.0) * 0.5;
-                }
-
-                if obs_aces_std > 0.30 && prev_lum > 0.05 {
-                    flags |= BLIND_SPOT_FIREFLY;
-                    firefly_count += 1;
-                }
-                if ((prev_bs | flags) & BLIND_SPOT_CLAMPED) != 0 {
-                    clamped_count += 1;
-                }
-
-                let pz0 = (h.prev_z_q[0][lane] as f32) * Q_Z0_INV;
-                let pz1 = (h.prev_z_q[1][lane] as f32) * Q_Z1_INV;
-                let pz2 = (h.prev_z_q[2][lane] as f32) * Q_Z2_INV;
-                let pz3 = (h.prev_z_q[3][lane] as f32) * Q_Z3_INV;
-                let pz4 = (h.prev_z_q[4][lane] as f32) * Q_Z4_INV;
-                let pz5 = (h.prev_z_q[5][lane] as f32) * Q_Z5_INV;
-
-                let eff_gain = if update_gain {
-                    let est_gain = ((obs_ln_lum - pz0) * inv_prev_dlum).clamp(0.25, 2.5);
-                    (0.7 * gain + 0.3 * est_gain).clamp(0.25, 2.5)
-                } else {
-                    gain
-                };
-
-                let pred0 = (pz0 + eff_gain * d0).max(0.0);
-                let pred1 = (pz1 + d1).max(0.0);
-                let pred2 = (pz2 + d2).clamp(0.0, 1.5);
-                let pred3 = (pz3 + d3).clamp(0.0, 1.0);
-                let pred4 = (pz4 + d4).clamp(0.0, 4.0);
-                let pred5 = (pz5 + d5).clamp(0.0, 3.0);
-
-                obs_sum[0] += obs_ln_lum;
-                obs_sum[1] += obs_aces_std;
-                obs_sum[2] += albedo;
-                obs_sum[3] += depth;
-                obs_sum[4] += edge;
-                obs_sum[5] += geom_std;
-                next_pred_sum[0] += pred0;
-                next_pred_sum[1] += pred1;
-                next_pred_sum[2] += pred2;
-                next_pred_sum[3] += pred3;
-                next_pred_sum[4] += pred4;
-                next_pred_sum[5] += pred5;
-
-                let next_pred_lum = if zero_d0 {
-                    prev_lum
-                } else {
-                    exp_m1_nonneg_fast(pred0)
-                };
-
-                let depth_jump = abs_f32(depth - pred3);
-                let edge_jump = abs_f32(edge - pred4);
-                let alb_jump = abs_f32(albedo - pred2);
-                let geom_var_jump = abs_f32(geom_std - pred5);
-                let disocc = g_disocc || depth_jump > 0.045 || edge_jump > 0.35;
-                if disocc {
-                    flags |= BLIND_SPOT_DISOCCLUSION;
-                    disoccluded_count += 1;
-                }
-                if flags != 0 {
-                    blind_spot_count += 1;
-                }
-
-                let geom_surprise = sqrt_nonneg_fast(
-                    0.7 * alb_jump * alb_jump
-                        + 2.2 * depth_jump * depth_jump
-                        + 1.3 * edge_jump * edge_jump
-                        + 1.2 * geom_var_jump * geom_var_jump,
-                );
-                let prev_s = (h.prev_surprise_q[lane] as f32) * Q_SUR_INV;
-                let surprise = geom_surprise + lum_surprise + 0.35 * prev_s;
-
-                let sigma_eff = if is_flat_geom {
-                    if disocc {
-                        obs_aces_std.max(0.005)
-                    } else {
-                        obs_aces_std.max(0.00125)
-                    }
-                } else if disocc {
-                    let edge_term = 0.25 * sqrt_nonneg_fast(normal_var)
-                        + 0.35 * sqrt_nonneg_fast(depth_var)
-                        + 0.12 * edge;
-                    let spec_term = if is_spec { 0.14 } else { 0.0 };
-                    let base_diffuse = 0.10 * (0.4 + 0.6 * albedo.min(1.0));
-                    obs_aces_std.max((base_diffuse + edge_term + spec_term).max(0.01))
-                } else {
-                    let sigma_floor =
-                        0.025 * (0.4 + 0.6 * albedo.min(1.0)) + 0.075 * geom_std + 0.03 * edge;
-                    obs_aces_std.max(sigma_floor)
-                };
-
-                h.prev_z_q[0][lane] = (obs_ln_lum * Q_Z0_SCALE).min(65_535.0) as u16;
-                h.prev_z_q[1][lane] = (obs_aces_std * Q_Z1_SCALE).min(65_535.0) as u16;
-                h.prev_z_q[2][lane] = (albedo * Q_Z2_SCALE).min(65_535.0) as u16;
-                h.prev_z_q[3][lane] = (depth * Q_Z3_SCALE).min(65_535.0) as u16;
-                h.prev_z_q[4][lane] = (edge * Q_Z4_SCALE).min(65_535.0) as u16;
-                h.prev_z_q[5][lane] = (geom_std * Q_Z5_SCALE).min(65_535.0) as u16;
-                h.prev_pred_lum[lane] = next_pred_lum;
-                h.prev_surprise_q[lane] = (surprise.max(0.0) * Q_SUR_SCALE).min(65_535.0) as u16;
-                h.light_gain_q[lane] = (eff_gain * Q_GAIN_SCALE + 0.5) as u16;
-                h.prev_blind_spot[lane] = flags as u8;
-                bs_buf[t] = flags as u8;
-
-                let is_flat_emitter =
-                    is_flat_geom || (prev_lum > 8.0 && obs_aces_std < 0.025 && !disocc);
-                let combined_flags = prev_bs | flags;
-                let mut priority = sigma_eff + 0.015 * surprise.min(2.5);
-                if is_flat_emitter {
-                    priority *= 0.05;
-                } else {
-                    if (combined_flags & BLIND_SPOT_FIREFLY) != 0 {
-                        priority += 0.015;
-                    }
-                    if (combined_flags & BLIND_SPOT_CLAMPED) != 0 {
-                        priority += 0.02;
-                    }
-                    if disocc {
-                        priority = (priority + 0.025) * 1.15;
-                    }
-                    if (combined_flags & BLIND_SPOT_ENERGY_DRIFT) != 0 {
-                        priority += 0.015;
-                    }
-                    if is_spec {
-                        priority *= 1.10;
-                    }
-                }
-
-                let static_clean = is_flat_emitter
-                    || (!pulse_active
-                        && !disocc
-                        && (combined_flags
-                            & (BLIND_SPOT_FIREFLY | BLIND_SPOT_CLAMPED | BLIND_SPOT_ENERGY_DRIFT))
-                            == 0
-                        && surprise < 0.35
-                        && sigma_eff < 0.060
-                        && !is_spec);
-
-                let score = if static_clean {
-                    0.0
-                } else {
-                    sanitize_finite(priority, 1.0e-4, 1.0e3, 1.0e-4)
-                };
-                scores[t] = score;
-                score_sum += score;
-                max_score = max_score.max(score);
-
-                let surprise_clean = sanitize_finite(surprise, 0.0, 65_535.0, 0.0);
-                surprise_sum += surprise_clean;
-                max_surprise = max_surprise.max(surprise_clean);
-                sq16_buf[t] = round_to_u32(surprise_clean * 65_536.0, u32::MAX);
-
-                if TRACK_EVENTS && track_k > 0 {
-                    Self::push_top_k(
-                        &mut self.top_k_scratch,
-                        track_k,
-                        &mut min_top_idx,
-                        &mut min_top_val,
-                        surprise_clean,
-                        t,
-                    );
-                }
-            }
+        let Pass1Stats {
+            obs_sum,
+            next_pred_sum,
+            score_sum,
+            max_score,
+            surprise_sum,
+            max_surprise,
+            blind_spot_count,
+            disoccluded_count,
+            energy_drift_count,
+            firefly_count,
+            clamped_count,
+        } = if self.has_history {
+            run_warm_pass1::<TRACK_EVENTS>(
+                tiles,
+                history,
+                scores,
+                sq16_buf,
+                bs_buf,
+                shared_delta,
+                zero_d0,
+                pulse_flag,
+                pulse_active,
+                uniform_gain,
+                update_gain,
+                inv_prev_dlum,
+                track_k,
+                &mut self.top_k_scratch,
+            )
         } else {
-            // Cold start (frame 0): pure geometry proxy + caller disocclusion flag.
-            for t in 0..n {
-                let g = &tiles[t];
-                let h = &mut history[t / STRIP];
-                let lane = t % STRIP;
-                let (albedo, normal_var, depth_var, edge, prev_lum, prev_aces_var, depth) =
-                    g.sanitized_parts();
-                let obs_ln_lum = ln_1p_nonneg_fast(prev_lum);
-                let obs_aces_std = sqrt_nonneg_fast(prev_aces_var);
-                let geom_std = sqrt_nonneg_fast(normal_var + depth_var);
-
-                let gflag = g.disocclusion_flag;
-                let g_disocc = (gflag & GBUF_FLAG_DISOCCLUDED) != 0;
-                let is_spec = (gflag & GBUF_FLAG_SPECULAR) != 0;
-                let is_flat_geom = (gflag & GBUF_FLAG_FLAT_EMITTER) != 0;
-                let prev_clamped = (gflag & GBUF_FLAG_PREV_CLAMPED) != 0;
-
-                let mut flags = pulse_flag;
-                if g_disocc {
-                    flags |= BLIND_SPOT_DISOCCLUSION;
-                    disoccluded_count += 1;
-                }
-                if prev_clamped {
-                    flags |= BLIND_SPOT_CLAMPED;
-                    clamped_count += 1;
-                }
-                if flags != 0 {
-                    blind_spot_count += 1;
-                }
-
-                let sigma_geom = if is_flat_geom {
-                    0.005
-                } else {
-                    let edge_term = 0.25 * sqrt_nonneg_fast(normal_var)
-                        + 0.35 * sqrt_nonneg_fast(depth_var)
-                        + 0.12 * edge;
-                    let spec_term = if is_spec { 0.14 } else { 0.0 };
-                    let base_diffuse = 0.10 * (0.4 + 0.6 * albedo.min(1.0));
-                    (base_diffuse + edge_term + spec_term).max(0.01)
-                };
-
-                next_pred_sum[0] += obs_ln_lum;
-                next_pred_sum[1] += obs_aces_std;
-                next_pred_sum[2] += albedo;
-                next_pred_sum[3] += depth;
-                next_pred_sum[4] += edge;
-                next_pred_sum[5] += geom_std;
-
-                h.prev_z_q[0][lane] = (obs_ln_lum * Q_Z0_SCALE).min(65_535.0) as u16;
-                h.prev_z_q[1][lane] = (obs_aces_std * Q_Z1_SCALE).min(65_535.0) as u16;
-                h.prev_z_q[2][lane] = (albedo * Q_Z2_SCALE).min(65_535.0) as u16;
-                h.prev_z_q[3][lane] = (depth * Q_Z3_SCALE).min(65_535.0) as u16;
-                h.prev_z_q[4][lane] = (edge * Q_Z4_SCALE).min(65_535.0) as u16;
-                h.prev_z_q[5][lane] = (geom_std * Q_Z5_SCALE).min(65_535.0) as u16;
-                h.prev_pred_lum[lane] = prev_lum;
-                h.prev_surprise_q[lane] = (sigma_geom.max(0.0) * Q_SUR_SCALE).min(65_535.0) as u16;
-                h.light_gain_q[lane] = Q_GAIN_ONE;
-                h.prev_blind_spot[lane] = (flags as u8) | pulse_flag_u8;
-                bs_buf[t] = flags as u8;
-
-                let mut priority = sigma_geom * 1.015;
-                if is_flat_geom {
-                    priority *= 0.05;
-                } else {
-                    if prev_clamped {
-                        priority += 0.02;
-                    }
-                    if g_disocc {
-                        priority = (priority + 0.025) * 1.15;
-                    }
-                    if is_spec {
-                        priority *= 1.10;
-                    }
-                }
-                let score = if is_flat_geom {
-                    0.0
-                } else {
-                    sanitize_finite(priority, 1.0e-4, 1.0e3, 1.0e-4)
-                };
-                scores[t] = score;
-                score_sum += score;
-                max_score = max_score.max(score);
-
-                let surprise_clean = sanitize_finite(sigma_geom, 0.0, 65_535.0, 0.0);
-                surprise_sum += surprise_clean;
-                max_surprise = max_surprise.max(surprise_clean);
-                sq16_buf[t] = round_to_u32(surprise_clean * 65_536.0, u32::MAX);
-
-                if TRACK_EVENTS && track_k > 0 {
-                    Self::push_top_k(
-                        &mut self.top_k_scratch,
-                        track_k,
-                        &mut min_top_idx,
-                        &mut min_top_val,
-                        surprise_clean,
-                        t,
-                    );
-                }
-            }
-        }
+            run_cold_pass1::<TRACK_EVENTS>(
+                tiles,
+                history,
+                scores,
+                sq16_buf,
+                bs_buf,
+                pulse_flag,
+                track_k,
+                &mut self.top_k_scratch,
+            )
+        };
 
         let surge_count = if is_surge { n as u32 } else { 0 };
         let decay_count = if is_decay { n as u32 } else { 0 };
@@ -1893,297 +3041,22 @@ impl RayJepaTileScheduler {
         }
         self.prev_pred_sum = next_pred_sum;
 
-        // Pass 2: 4-lane concave piecewise-linear Newton water-filling into L1-resident `u16`
-        // `spp_scratch` (`64 KB` at 4K -> fits 2x in L1D; avoids re-touching `out_budgets`!).
+        // Pass 2 + Pass 3: 4-lane Newton water-filling + packed-u64 histogram rounding polish.
         let max_spp = clamp_max_spp(self.max_spp);
-        let max_spp_u16 = max_spp as u16;
-        let max_extra = max_spp - 1;
-        let max_extra_f = max_extra as f32;
-        let target_i64 = target_rays as i64;
-        let extra_budget = (target_i64 - n as i64).max(0) as f32;
-        let mut total_rays: i64 = n as i64;
         let spp_buf = &mut self.spp_scratch[..n];
-
-        if extra_budget > 0.0 && max_extra > 0 {
-            if score_sum > 1.0e-6 {
-                let mut alpha = extra_budget / score_sum;
-                if alpha * max_score > max_extra_f {
-                    let mut lo = alpha;
-                    let mut hi = (max_spp as f32) * (n as f32) / score_sum;
-                    for _ in 0..10 {
-                        let inv_alpha = max_extra_f / alpha;
-                        let mut a4 = [0.0f32; 4];
-                        let mut c4 = [0u32; 4];
-                        let chunks = scores.chunks_exact(4);
-                        let rem = chunks.remainder();
-                        for c in chunks {
-                            for l in 0..4 {
-                                let s = c[l];
-                                let active = s < inv_alpha;
-                                a4[l] += if active { s } else { 0.0 };
-                                c4[l] += u32::from(!active);
-                            }
-                        }
-                        let mut active_sum = (a4[0] + a4[1]) + (a4[2] + a4[3]);
-                        let mut capped_cnt = (c4[0] + c4[1]) + (c4[2] + c4[3]);
-                        for &s in rem {
-                            if s < inv_alpha {
-                                active_sum += s;
-                            } else {
-                                capped_cnt += 1;
-                            }
-                        }
-
-                        let capped_rays = (capped_cnt as f32) * max_extra_f;
-                        let used = alpha * active_sum + capped_rays;
-                        if abs_f32(used - extra_budget) <= 0.5 {
-                            break;
-                        }
-                        if used < extra_budget {
-                            lo = alpha;
-                        } else {
-                            hi = alpha;
-                        }
-                        if active_sum > 1.0e-6 {
-                            let newton = (extra_budget - capped_rays) / active_sum;
-                            if newton > lo && newton < hi {
-                                alpha = newton;
-                            } else if newton > lo && used < extra_budget {
-                                hi = newton * 1.5;
-                                alpha = newton;
-                            } else {
-                                alpha = 0.5 * (lo + hi);
-                            }
-                        } else {
-                            alpha = 0.5 * (lo + hi);
-                        }
-                    }
-                }
-
-                let mut sum4 = [0u32; 4];
-                let mut spp_chunks = spp_buf.chunks_exact_mut(4);
-                let mut score_chunks = scores.chunks_exact(4);
-                for (sp, sc) in (&mut spp_chunks).zip(&mut score_chunks) {
-                    for l in 0..4 {
-                        let extra = ((alpha * sc[l]).min(max_extra_f) + 0.5) as u32;
-                        let spp = (1 + extra.min(max_extra)) as u16;
-                        sp[l] = spp;
-                        sum4[l] += spp as u32;
-                    }
-                }
-                let mut sum_u64 =
-                    (sum4[0] as u64 + sum4[1] as u64) + (sum4[2] as u64 + sum4[3] as u64);
-                for (sp, &s) in spp_chunks
-                    .into_remainder()
-                    .iter_mut()
-                    .zip(score_chunks.remainder().iter())
-                {
-                    let extra = ((alpha * s).min(max_extra_f) + 0.5) as u32;
-                    let spp = (1 + extra.min(max_extra)) as u16;
-                    *sp = spp;
-                    sum_u64 += spp as u64;
-                }
-                total_rays = sum_u64 as i64;
-            } else {
-                spp_buf.fill(1);
-            }
-
-            // Pass 3: O(n) 256-bin histogram rounding polish strictly in L1 (`spp_buf` 64 KB + `scores`).
-            let mut diff = target_i64 - total_rays;
-            if diff != 0 {
-                const BINS: usize = 256;
-                let inv_max = if max_score > 1.0e-6 {
-                    ((BINS - 1) as f32) / max_score
-                } else {
-                    0.0
-                };
-                let mut counts = [0u32; BINS];
-
-                if diff > 0 {
-                    for (&spp, &s) in spp_buf.iter().zip(scores.iter()) {
-                        if spp < max_spp_u16 {
-                            counts[((s * inv_max) as usize).min(BINS - 1)] += 1;
-                        }
-                    }
-                    let mut rem = diff as usize;
-                    let mut cut_bin = 0usize;
-                    let mut found = false;
-                    for bin in (0..BINS).rev() {
-                        let c = counts[bin] as usize;
-                        if c == 0 {
-                            continue;
-                        }
-                        if c <= rem {
-                            rem -= c;
-                            if rem == 0 {
-                                cut_bin = bin;
-                                found = true;
-                                break;
-                            }
-                        } else {
-                            cut_bin = bin;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if found {
-                        let mut applied = 0i64;
-                        let mut bin_min = f32::INFINITY;
-                        let mut bin_max = 0.0f32;
-                        self.order.clear();
-                        for (idx, (spp, &s)) in spp_buf.iter_mut().zip(scores.iter()).enumerate() {
-                            if *spp < max_spp_u16 {
-                                let bin = ((s * inv_max) as usize).min(BINS - 1);
-                                if bin > cut_bin {
-                                    *spp += 1;
-                                    applied += 1;
-                                } else if bin == cut_bin {
-                                    if s < bin_min {
-                                        bin_min = s;
-                                    }
-                                    if s > bin_max {
-                                        bin_max = s;
-                                    }
-                                    self.order.push(idx);
-                                }
-                            }
-                        }
-                        let need = (diff - applied).max(0) as usize;
-                        if need > 0 && !self.order.is_empty() {
-                            if need < self.order.len() && bin_max > bin_min {
-                                self.order.select_nth_unstable_by(need - 1, |&a, &b| {
-                                    scores[b].to_bits().cmp(&scores[a].to_bits())
-                                });
-                            }
-                            let take = need.min(self.order.len());
-                            for &idx in &self.order[..take] {
-                                spp_buf[idx] += 1;
-                            }
-                            applied += take as i64;
-                        }
-                        total_rays += applied;
-                        diff -= applied;
-                    }
-                } else {
-                    for (&spp, &s) in spp_buf.iter().zip(scores.iter()) {
-                        if spp > 1 {
-                            counts[((s * inv_max) as usize).min(BINS - 1)] += 1;
-                        }
-                    }
-                    let mut rem = (-diff) as usize;
-                    let mut cut_bin = BINS - 1;
-                    let mut found = false;
-                    for bin in 0..BINS {
-                        let c = counts[bin] as usize;
-                        if c == 0 {
-                            continue;
-                        }
-                        if c <= rem {
-                            rem -= c;
-                            if rem == 0 {
-                                cut_bin = bin;
-                                found = true;
-                                break;
-                            }
-                        } else {
-                            cut_bin = bin;
-                            found = true;
-                            break;
-                        }
-                    }
-                    if found {
-                        let mut applied = 0i64;
-                        let mut bin_min = f32::INFINITY;
-                        let mut bin_max = 0.0f32;
-                        self.order.clear();
-                        for (idx, (spp, &s)) in spp_buf.iter_mut().zip(scores.iter()).enumerate() {
-                            if *spp > 1 {
-                                let bin = ((s * inv_max) as usize).min(BINS - 1);
-                                if bin < cut_bin {
-                                    *spp -= 1;
-                                    applied += 1;
-                                } else if bin == cut_bin {
-                                    if s < bin_min {
-                                        bin_min = s;
-                                    }
-                                    if s > bin_max {
-                                        bin_max = s;
-                                    }
-                                    self.order.push(idx);
-                                }
-                            }
-                        }
-                        let need = ((-diff) - applied).max(0) as usize;
-                        if need > 0 && !self.order.is_empty() {
-                            if need < self.order.len() && bin_max > bin_min {
-                                self.order.select_nth_unstable_by(need - 1, |&a, &b| {
-                                    scores[a].to_bits().cmp(&scores[b].to_bits())
-                                });
-                            }
-                            let take = need.min(self.order.len());
-                            for &idx in &self.order[..take] {
-                                spp_buf[idx] -= 1;
-                            }
-                            applied += take as i64;
-                        }
-                        total_rays -= applied;
-                        diff += applied;
-                    }
-                }
-            }
-
-            while diff > 0 {
-                let mut changed = 0i64;
-                for spp in spp_buf.iter_mut() {
-                    if *spp < max_spp_u16 {
-                        *spp += 1;
-                        changed += 1;
-                        diff -= 1;
-                        if diff == 0 {
-                            break;
-                        }
-                    }
-                }
-                total_rays += changed;
-                if changed == 0 {
-                    break;
-                }
-            }
-            while diff < 0 {
-                let mut changed = 0i64;
-                for spp in spp_buf.iter_mut() {
-                    if *spp > 1 {
-                        *spp -= 1;
-                        changed += 1;
-                        diff += 1;
-                        if diff == 0 {
-                            break;
-                        }
-                    }
-                }
-                total_rays -= changed;
-                if changed == 0 {
-                    break;
-                }
-            }
-        } else {
-            spp_buf.fill(1);
-        }
+        let total_rays = water_fill_and_polish(
+            n,
+            max_spp,
+            target_rays,
+            score_sum,
+            max_score,
+            scores,
+            spp_buf,
+            &mut self.order,
+        );
 
         // Final Pass: single write-only sequential emit to `out_budgets` (zero prior reads!).
-        for (((out, &spp), &sq16), &bs) in out_budgets
-            .iter_mut()
-            .zip(spp_buf.iter())
-            .zip(sq16_buf.iter())
-            .zip(bs_buf.iter())
-        {
-            *out = TileBudgetOut {
-                spp: spp as u32,
-                surprise_q16: sq16,
-                blind_spot_mask: bs as u32,
-                pad: 0,
-            };
-        }
+        emit_budgets(out_budgets, spp_buf, sq16_buf, bs_buf);
 
         // Emit top-K `sex_soma_abi::SurpriseEvent`s sorted descending by surprise.
         let mut emitted_events = 0usize;
@@ -2336,5 +3209,37 @@ mod tests {
         assert_eq!(rep.total_rays, 0);
         assert_eq!(rep.emitted_events, 0);
         assert!(events.is_empty());
+    }
+
+    #[test]
+    fn water_fill_halfway_rounding_respects_max_spp_2() {
+        // Exact IEEE-754 half-way hazard: `0x3EFF_FFFF` (`0.49999997 < 0.5`), where
+        // `0.49999997_f32 + 0.5_f32 == 1.0_f32` rounds up to `spp = 2 == max_spp` while
+        // `diff > 0` requires incrementing remaining tiles. Must NEVER exceed `max_spp = 2`.
+        let near_half = f32::from_bits(0x3EFF_FFFF);
+        // With `extra_budget = 2` and `scores = [near_half, 0.4, 0.4, 0.4, 2.0 - near_half - 1.2]`,
+        // sum = 2.0 => `alpha = 1.0`, `alpha * max_score == near_half < 0.5`, `spp[0]` rounds to 2,
+        // remaining tiles round to 1 -> `total_rays = 6 < target_rays = 7` (`diff = +1 > 0`).
+        let scores = [near_half, 0.4f32, 0.4, 0.4, 2.0 - near_half - 1.2];
+        let score_sum: f32 = scores.iter().sum();
+        let max_score = near_half;
+        let mut spp = [1u16; 5];
+        let mut order = Vec::new();
+        let total = water_fill_and_polish(
+            scores.len(),
+            2,
+            7, // 5 base + 2 extra
+            score_sum,
+            max_score,
+            &scores,
+            &mut spp,
+            &mut order,
+        );
+        assert_eq!(total, 7);
+        assert_eq!(spp.iter().map(|&v| v as i64).sum::<i64>(), 7);
+        assert!(
+            spp.iter().all(|&v| (1..=2).contains(&v)),
+            "spp exceeded max_spp=2: {spp:?}"
+        );
     }
 }
