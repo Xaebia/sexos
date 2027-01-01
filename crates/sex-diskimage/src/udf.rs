@@ -3,14 +3,19 @@
 //! UDF hard-disk images.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
-use crate::util::{self, le16, le32, le64, read_exact, read_vec};
+use crate::util::{self, le16, le32, le64, push_extent_coalesced, read_exact, read_vec, Extent};
 use crate::{ByteSource, Entry, EntryKind, Error, Node, NodeRef, Result};
 
 const MAX_DIR: u64 = 64 << 20;
 const MAX_AED: usize = 4096;
 const MAX_LINK: u64 = 64 * 1024;
+const INFO_CACHE_SLOTS: usize = 8;
+const INFO_CACHE_MAX_EMBEDDED: usize = 4096;
+const INFO_CACHE_MAX_RUNS: usize = 256;
 
 const TAG_PVD: u16 = 1;
 const TAG_AVDP: u16 = 2;
@@ -27,11 +32,26 @@ const TAG_FE: u16 = 261;
 const TAG_EFE: u16 = 266;
 
 /// A descriptor tag whose checksum adds up.
+#[inline]
 fn tag_ok(b: &[u8], id: u16) -> bool {
     if b.len() < 16 || le16(b, 0) != id {
         return false;
     }
-    let sum = b[..16].iter().enumerate().filter(|(i, _)| *i != 4).fold(0u8, |s, (_, v)| s.wrapping_add(*v));
+    let sum = b[0]
+        .wrapping_add(b[1])
+        .wrapping_add(b[2])
+        .wrapping_add(b[3])
+        .wrapping_add(b[5])
+        .wrapping_add(b[6])
+        .wrapping_add(b[7])
+        .wrapping_add(b[8])
+        .wrapping_add(b[9])
+        .wrapping_add(b[10])
+        .wrapping_add(b[11])
+        .wrapping_add(b[12])
+        .wrapping_add(b[13])
+        .wrapping_add(b[14])
+        .wrapping_add(b[15]);
     sum == b[4]
 }
 
@@ -67,14 +87,15 @@ fn has_nsr<S: ByteSource + ?Sized>(src: &S) -> Result<bool> {
 }
 
 /// (sector size, anchor bytes)
-fn find_anchor<S: ByteSource + ?Sized>(src: &S) -> Result<Option<(u64, Vec<u8>)>> {
+fn find_anchor<S: ByteSource + ?Sized>(src: &S) -> Result<Option<(u64, [u8; 512])>> {
+    let mut b = [0u8; 512];
     for ss in [2048u64, 512, 4096, 1024] {
         let n = src.len() / ss;
         for loc in [256, n.saturating_sub(1), n.saturating_sub(257)] {
-            if loc < 256 || (loc + 1) * ss > src.len() {
+            if loc < 256 || (loc + 1).checked_mul(ss).is_none_or(|e| e > src.len()) {
                 continue;
             }
-            let b = read_vec(src, loc * ss, 512)?;
+            read_exact(src, loc * ss, &mut b)?;
             if tag_ok(&b, TAG_AVDP) && le32(&b, 12) as u64 == loc {
                 return Ok(Some((ss, b)));
             }
@@ -89,10 +110,10 @@ enum Map {
     Phys { start: u64 },
     /// Metadata partition: the metadata file's runs (absolute byte offsets) in
     /// order of file offset; `u64::MAX` runs are unrecorded.
-    Meta { runs: Vec<(u64, u64)> },
+    Meta { runs: Vec<Extent> },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LongAd {
     lbn: u32,
     part: u16,
@@ -103,6 +124,7 @@ fn long_ad(b: &[u8], at: usize) -> LongAd {
 }
 
 /// What a file entry says about a file.
+#[derive(Clone)]
 struct Info {
     file_type: u8,
     size: u64,
@@ -111,10 +133,52 @@ struct Info {
     data: Data,
 }
 
+#[derive(Clone)]
 enum Data {
     Embedded(Vec<u8>),
-    /// (absolute byte offset or `u64::MAX` for zeros, length)
-    Runs(Vec<(u64, u64)>),
+    /// (cumulative end, absolute byte offset or `u64::MAX` for zeros, length)
+    Runs(Vec<Extent>),
+}
+
+struct CachedInfo {
+    icb: LongAd,
+    info: Info,
+}
+
+struct InfoCache {
+    slots: Vec<CachedInfo>,
+    next: usize,
+}
+
+impl InfoCache {
+    fn new() -> Self {
+        Self { slots: Vec::new(), next: 0 }
+    }
+
+    #[inline]
+    fn get(&self, icb: LongAd) -> Option<&Info> {
+        self.slots.iter().find(|s| s.icb == icb).map(|s| &s.info)
+    }
+
+    fn insert(&mut self, icb: LongAd, info: Info) {
+        let cacheable = match &info.data {
+            Data::Embedded(d) => d.len() <= INFO_CACHE_MAX_EMBEDDED,
+            Data::Runs(r) => r.len() <= INFO_CACHE_MAX_RUNS,
+        };
+        if !cacheable {
+            return;
+        }
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.icb == icb) {
+            slot.info = info;
+            return;
+        }
+        if self.slots.len() < INFO_CACHE_SLOTS {
+            self.slots.push(CachedInfo { icb, info });
+        } else {
+            self.slots[self.next] = CachedInfo { icb, info };
+            self.next = (self.next + 1) % INFO_CACHE_SLOTS;
+        }
+    }
 }
 
 /// A UDF volume.
@@ -126,6 +190,7 @@ pub struct Udf<S> {
     label: String,
     root: LongAd,
     revision: u16,
+    info_cache: RefCell<InfoCache>,
 }
 
 impl<S: ByteSource> Udf<S> {
@@ -134,6 +199,7 @@ impl<S: ByteSource> Udf<S> {
         let mut parts: Vec<(u16, u64)> = Vec::new(); // (partition number, start sector)
         let mut lvd: Option<Vec<u8>> = None;
         let mut pvd_label: Option<String> = None;
+        let mut sec_buf = vec![0u8; ss as usize];
         // Main sequence, then the reserve one if the main one is unreadable.
         for ext_at in [16usize, 24] {
             let mut len = le32(&avdp, ext_at) as u64;
@@ -143,23 +209,28 @@ impl<S: ByteSource> Udf<S> {
                 hops += 1;
                 let mut next = None;
                 for i in 0..(len / ss).min(256) {
-                    let Ok(d) = read_vec(&src, (loc + i) * ss, ss as usize) else { break 'seq };
-                    let id = le16(&d, 0);
-                    if !tag_ok(&d, id) {
+                    let Some(off) = loc.checked_add(i).and_then(|s| s.checked_mul(ss)) else {
+                        break 'seq;
+                    };
+                    if read_exact(&src, off, &mut sec_buf).is_err() {
+                        break 'seq;
+                    }
+                    let id = le16(&sec_buf, 0);
+                    if !tag_ok(&sec_buf, id) {
                         break 'seq;
                     }
                     match id {
-                        TAG_PVD if pvd_label.is_none() => pvd_label = Some(dstring(&d[24..56])),
+                        TAG_PVD if pvd_label.is_none() => pvd_label = Some(dstring(&sec_buf[24..56])),
                         TAG_PD => {
-                            let num = le16(&d, 22);
+                            let num = le16(&sec_buf, 22);
                             if !parts.iter().any(|p| p.0 == num) {
-                                parts.push((num, le32(&d, 188) as u64));
+                                parts.push((num, le32(&sec_buf, 188) as u64));
                             }
                         }
-                        TAG_LVD if lvd.is_none() => lvd = Some(d),
+                        TAG_LVD if lvd.is_none() => lvd = Some(sec_buf.clone()),
                         TAG_VDP => {
-                            next = Some(le32(&d, 20) as u64);
-                            len = le32(&d, 16) as u64;
+                            next = Some(le32(&sec_buf, 20) as u64);
+                            len = le32(&sec_buf, 16) as u64;
                             break;
                         }
                         TAG_TD => break 'seq,
@@ -206,7 +277,9 @@ impl<S: ByteSource> Udf<S> {
             }
             let m = &table[p..p + ml];
             match ty {
-                1 => maps.push(Map::Phys { start: start_of(le16(m, 4)).ok_or(Error::Corrupt("partition map names a missing partition"))? }),
+                1 => maps.push(Map::Phys {
+                    start: start_of(le16(m, 4)).ok_or(Error::Corrupt("partition map names a missing partition"))?,
+                }),
                 2 => {
                     // A type-2 map is 64 bytes (ECMA-167 10.7.3); the fields below reach byte 48.
                     if ml < 48 {
@@ -234,11 +307,23 @@ impl<S: ByteSource> Udf<S> {
         if maps.is_empty() {
             return Err(Error::Corrupt("UDF volume has no partition maps"));
         }
-        let mut udf = Udf { src, lbs, maps, label: String::new(), root: LongAd { lbn: 0, part: 0 }, revision };
+        let mut udf = Udf {
+            src,
+            lbs,
+            maps,
+            label: String::new(),
+            root: LongAd { lbn: 0, part: 0 },
+            revision,
+            info_cache: RefCell::new(InfoCache::new()),
+        };
         for (idx, num, file, mirror) in pending_meta {
             // The physical map that holds the metadata file is the type-1 map of the same partition.
             let start = start_of(num).unwrap();
-            let phys_ref = udf.maps.iter().position(|m| matches!(m, Map::Phys { start: s } if *s == start)).unwrap_or(idx) as u16;
+            let phys_ref = udf
+                .maps
+                .iter()
+                .position(|m| matches!(m, Map::Phys { start: s } if *s == start))
+                .unwrap_or(idx) as u16;
             let mut runs = None;
             for lbn in [file, mirror] {
                 if let Ok(info) = udf.info(LongAd { lbn, part: phys_ref }) {
@@ -251,7 +336,7 @@ impl<S: ByteSource> Udf<S> {
             udf.maps[idx] = Map::Meta { runs: runs.ok_or(Error::Corrupt("unreadable UDF metadata file"))? };
         }
         let fsd_ad = long_ad(&lvd, 248);
-        let fsd = udf.read_block(fsd_ad.part, fsd_ad.lbn)?;
+        let fsd = udf.read_block_vec(fsd_ad.part, fsd_ad.lbn)?;
         if !tag_ok(&fsd, TAG_FSD) {
             return Err(Error::Corrupt("no UDF file set descriptor"));
         }
@@ -278,77 +363,110 @@ impl<S: ByteSource> Udf<S> {
     /// Absolute byte offset of a logical block.
     fn addr(&self, part: u16, lbn: u32) -> Result<u64> {
         match self.maps.get(part as usize).ok_or(Error::Corrupt("bad UDF partition reference"))? {
-            Map::Phys { start } => Ok((start + lbn as u64) * self.lbs),
+            Map::Phys { start } => start
+                .checked_add(lbn as u64)
+                .and_then(|s| s.checked_mul(self.lbs))
+                .ok_or(Error::Corrupt("UDF block offset overflow")),
             Map::Meta { runs } => {
-                let mut off = lbn as u64 * self.lbs;
-                for &(at, len) in runs {
-                    if off < len {
-                        if at == u64::MAX {
-                            return Err(Error::Corrupt("UDF metadata block not recorded"));
-                        }
-                        return Ok(at + off);
-                    }
-                    off -= len;
+                let off = (lbn as u64)
+                    .checked_mul(self.lbs)
+                    .ok_or(Error::Corrupt("UDF metadata block offset overflow"))?;
+                let idx = runs.partition_point(|e| e.end <= off);
+                let Some(e) = runs.get(idx) else {
+                    return Err(Error::Corrupt("UDF metadata block out of range"));
+                };
+                if e.at == u64::MAX {
+                    return Err(Error::Corrupt("UDF metadata block not recorded"));
                 }
-                Err(Error::Corrupt("UDF metadata block out of range"))
+                let start = e.end - e.len;
+                let within = off - start;
+                e.at.checked_add(within).ok_or(Error::Corrupt("UDF metadata block offset overflow"))
             }
         }
     }
 
-    fn read_block(&self, part: u16, lbn: u32) -> Result<Vec<u8>> {
+    fn read_block_vec(&self, part: u16, lbn: u32) -> Result<Vec<u8>> {
         read_vec(&self.src, self.addr(part, lbn)?, self.lbs as usize)
     }
 
+    fn read_block_into(&self, part: u16, lbn: u32, buf: &mut [u8]) -> Result<()> {
+        read_exact(&self.src, self.addr(part, lbn)?, buf)
+    }
+
     fn info(&self, icb: LongAd) -> Result<Info> {
-        let mut icb = icb;
-        let mut fe = self.read_block(icb.part, icb.lbn)?;
+        let lbs = self.lbs as usize;
+        if lbs <= 4096 {
+            let mut stack_buf = [0u8; 4096];
+            let fe = &mut stack_buf[..lbs];
+            self.info_in_buf(icb, fe)
+        } else {
+            let mut heap_buf = vec![0u8; lbs];
+            self.info_in_buf(icb, &mut heap_buf)
+        }
+    }
+
+    fn info_in_buf(&self, mut icb: LongAd, fe: &mut [u8]) -> Result<Info> {
+        self.read_block_into(icb.part, icb.lbn, fe)?;
         for _ in 0..8 {
-            if tag_ok(&fe, TAG_IE) {
-                icb = long_ad(&fe, 36);
-                fe = self.read_block(icb.part, icb.lbn)?;
+            if tag_ok(fe, TAG_IE) {
+                icb = long_ad(fe, 36);
+                self.read_block_into(icb.part, icb.lbn, fe)?;
             } else {
                 break;
             }
         }
-        let ext = if tag_ok(&fe, TAG_FE) {
+        let ext = if tag_ok(fe, TAG_FE) {
             false
-        } else if tag_ok(&fe, TAG_EFE) {
+        } else if tag_ok(fe, TAG_EFE) {
             true
-        } else if tag_ok(&fe, TAG_TE) {
+        } else if tag_ok(fe, TAG_TE) {
             return Err(Error::Corrupt("UDF terminal entry where a file was expected"));
         } else {
             return Err(Error::Corrupt("bad UDF file entry"));
         };
         let file_type = fe[16 + 11];
-        let icb_flags = le16(&fe, 16 + 18);
-        let size = le64(&fe, 56);
+        let icb_flags = le16(fe, 16 + 18);
+        let size = le64(fe, 56);
         let mtime = udf_time(&fe[if ext { 92 } else { 84 }..]);
-        let perm = le32(&fe, 44);
+        let perm = le32(fe, 44);
         let mode = Some(((perm >> 10) & 7) << 6 | ((perm >> 5) & 7) << 3 | (perm & 7));
-        let (l_ea, l_ad, base) = if ext { (le32(&fe, 208), le32(&fe, 212), 216usize) } else { (le32(&fe, 168), le32(&fe, 172), 176usize) };
-        let ad_at = base + l_ea as usize;
-        let ad_end = ad_at.checked_add(l_ad as usize).filter(|e| *e <= fe.len()).ok_or(Error::Corrupt("UDF allocation descriptors overflow"))?;
+        let (l_ea, l_ad, base) = if ext {
+            (le32(fe, 208), le32(fe, 212), 216usize)
+        } else {
+            (le32(fe, 168), le32(fe, 172), 176usize)
+        };
+        let ad_at = base
+            .checked_add(l_ea as usize)
+            .ok_or(Error::Corrupt("UDF allocation descriptors overflow"))?;
+        let ad_end = ad_at
+            .checked_add(l_ad as usize)
+            .filter(|e| *e <= fe.len())
+            .ok_or(Error::Corrupt("UDF allocation descriptors overflow"))?;
         let ads = &fe[ad_at..ad_end];
         let data = match icb_flags & 7 {
-            3 => Data::Embedded(ads[..(size as usize).min(ads.len())].to_vec()),
+            3 => Data::Embedded(ads[..(size.min(ads.len() as u64)) as usize].to_vec()),
             kind @ 0..=2 => Data::Runs(self.runs(ads, kind, icb.part, size)?),
             _ => return Err(Error::Corrupt("bad UDF allocation type")),
         };
         Ok(Info { file_type, size, mtime, mode, data })
     }
 
-    fn runs(&self, first: &[u8], kind: u16, part: u16, size: u64) -> Result<Vec<(u64, u64)>> {
+    fn runs(&self, first: &[u8], kind: u16, part: u16, size: u64) -> Result<Vec<Extent>> {
         let ad_len = match kind {
             0 => 8,
             1 => 16,
             _ => 20,
         };
-        let mut out: Vec<(u64, u64)> = Vec::new();
+        let mut out: Vec<Extent> = Vec::new();
         let mut total = 0u64;
-        let mut buf = first.to_vec();
+        let mut aed_buf: Vec<u8> = Vec::new();
+        let mut aed_len = 0usize;
+        let mut using_aed = false;
+
         for _ in 0..MAX_AED {
+            let cur: &[u8] = if using_aed { &aed_buf[24..24 + aed_len] } else { first };
             let mut next: Option<(u16, u32)> = None;
-            for d in buf.chunks_exact(ad_len) {
+            for d in cur.chunks_exact(ad_len) {
                 let raw = le32(d, 0);
                 let len = (raw & 0x3FFF_FFFF) as u64;
                 let ty = raw >> 30;
@@ -369,22 +487,20 @@ impl<S: ByteSource> Udf<S> {
                 }
                 let take = len.min(size - total);
                 let at = if ty == 0 { self.addr(p, lbn)? } else { u64::MAX };
-                match out.last_mut() {
-                    Some(last) if last.0 != u64::MAX && at != u64::MAX && last.0 + last.1 == at => last.1 += take,
-                    _ => out.push((at, take)),
-                }
+                push_extent_coalesced(&mut out, at, take)?;
                 total += take;
             }
             let Some((p, lbn)) = next else { break };
-            let aed = self.read_block(p, lbn)?;
-            if !tag_ok(&aed, TAG_AED) {
+            aed_buf.resize(self.lbs as usize, 0);
+            self.read_block_into(p, lbn, &mut aed_buf)?;
+            if !tag_ok(&aed_buf, TAG_AED) {
                 return Err(Error::Corrupt("bad UDF allocation extent"));
             }
-            let l = (le32(&aed, 20) as usize).min(aed.len() - 24);
-            buf = aed[24..24 + l].to_vec();
+            aed_len = (le32(&aed_buf, 20) as usize).min(aed_buf.len().saturating_sub(24));
+            using_aed = true;
         }
         if total < size {
-            out.push((u64::MAX, size - total)); // short allocation: the rest reads as zeros
+            push_extent_coalesced(&mut out, u64::MAX, size - total)?; // short allocation: the rest reads as zeros
         }
         Ok(out)
     }
@@ -397,19 +513,35 @@ impl<S: ByteSource> Udf<S> {
     }
 
     pub fn file_len(&self, file: &Node) -> Result<u64> {
-        let i = self.info(Self::icb(file)?)?;
-        if i.file_type == 4 {
-            return Err(Error::NotAFile);
+        let icb = Self::icb(file)?;
+        if let Some(i) = self.info_cache.borrow().get(icb) {
+            return if i.file_type == 4 { Err(Error::NotAFile) } else { Ok(i.size) };
         }
-        Ok(i.size)
+        let i = self.info(icb)?;
+        let res = if i.file_type == 4 { Err(Error::NotAFile) } else { Ok(i.size) };
+        self.info_cache.borrow_mut().insert(icb, i);
+        res
     }
 
     pub fn read(&self, file: &Node, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let i = self.info(Self::icb(file)?)?;
-        if i.file_type == 4 {
-            return Err(Error::NotAFile);
+        let icb = Self::icb(file)?;
+        {
+            let cache = self.info_cache.borrow();
+            if let Some(i) = cache.get(icb) {
+                if i.file_type == 4 {
+                    return Err(Error::NotAFile);
+                }
+                return self.read_info(i, offset, buf);
+            }
         }
-        self.read_info(&i, offset, buf)
+        let i = self.info(icb)?;
+        let res = if i.file_type == 4 {
+            Err(Error::NotAFile)
+        } else {
+            self.read_info(&i, offset, buf)
+        };
+        self.info_cache.borrow_mut().insert(icb, i);
+        res
     }
 
     fn read_info(&self, i: &Info, offset: u64, buf: &mut [u8]) -> Result<usize> {
@@ -431,6 +563,18 @@ impl<S: ByteSource> Udf<S> {
         util::read_to_vec(i.size, limit, |o, b| self.read_info(i, o, b))
     }
 
+    fn entry_from_info(&self, name: String, chars: u8, hidden: bool, icb: LongAd, i: Info) -> Result<Entry> {
+        let node = Node(NodeRef::Udf { part: icb.part, lbn: icb.lbn });
+        let kind = match i.file_type {
+            4 => EntryKind::Dir,
+            12 => EntryKind::Symlink(symlink(&self.whole(&i, MAX_LINK)?)),
+            _ if chars & 2 != 0 => EntryKind::Dir,
+            _ => EntryKind::File,
+        };
+        let size = if kind == EntryKind::File { i.size } else { 0 };
+        Ok(Entry { name, kind, size, mtime: i.mtime, mode: i.mode, hidden, synthetic: false, node })
+    }
+
     pub fn list_dir(&self, dir: &Node) -> Result<Vec<Entry>> {
         let di = self.info(Self::icb(dir)?)?;
         if di.file_type != 4 {
@@ -448,40 +592,150 @@ impl<S: ByteSource> Udf<S> {
             let l_fi = f[19] as usize;
             let icb = long_ad(f, 20);
             let l_iu = le16(f, 36) as usize;
-            let total = (38 + l_iu + l_fi + 3) & !3;
-            if p + 38 + l_iu + l_fi > data.len() {
+            let Some(name_end) = 38usize.checked_add(l_iu).and_then(|v| v.checked_add(l_fi)) else {
+                return Err(Error::Corrupt("UDF file identifier past folder end"));
+            };
+            if p.checked_add(name_end).is_none_or(|end| end > data.len()) {
                 return Err(Error::Corrupt("UDF file identifier past folder end"));
             }
-            p += total;
+            let total = (name_end + 3) & !3;
+            p = p.saturating_add(total);
             if chars & (4 | 8) != 0 || l_fi == 0 {
                 continue; // deleted, or the parent entry
             }
-            let name = cs0(&f[38 + l_iu..38 + l_iu + l_fi]);
-            let node = Node(NodeRef::Udf { part: icb.part, lbn: icb.lbn });
+            let name = cs0(&f[38 + l_iu..name_end]);
             let hidden = chars & 1 != 0;
-            let e = match self.info(icb) {
-                Ok(i) => {
-                    let kind = match i.file_type {
-                        4 => EntryKind::Dir,
-                        12 => EntryKind::Symlink(symlink(&self.whole(&i, MAX_LINK)?)),
-                        _ if chars & 2 != 0 => EntryKind::Dir,
-                        _ => EntryKind::File,
-                    };
-                    let size = if kind == EntryKind::File { i.size } else { 0 };
-                    Entry { name, kind, size, mtime: i.mtime, mode: i.mode, hidden, synthetic: false, node }
-                }
+            let i = match self.info(icb) {
+                Ok(i) => i,
                 Err(_) => continue, // an entry we cannot read is left out, not fatal
             };
-            out.push(e);
+            out.push(self.entry_from_info(name, chars, hidden, icb, i)?);
         }
         Ok(out)
+    }
+
+    /// Direct path lookup that scans FID names without reading sibling ICBs.
+    pub(crate) fn lookup(&self, path: &str) -> Result<Entry> {
+        let mut cur = Entry {
+            name: String::new(),
+            kind: EntryKind::Dir,
+            size: 0,
+            mtime: None,
+            mode: None,
+            hidden: false,
+            synthetic: false,
+            node: self.root(),
+        };
+        for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+            if !cur.is_dir() {
+                return Err(Error::NotADirectory);
+            }
+            cur = self.lookup_in_dir(&cur.node, part)?;
+        }
+        Ok(cur)
+    }
+
+    fn lookup_in_dir(&self, dir: &Node, target: &str) -> Result<Entry> {
+        let dir_icb = Self::icb(dir)?;
+        let data = {
+            let cache = self.info_cache.borrow();
+            if let Some(di) = cache.get(dir_icb) {
+                if di.file_type != 4 {
+                    return Err(Error::NotADirectory);
+                }
+                Some(self.whole(di, MAX_DIR)?)
+            } else {
+                None
+            }
+        };
+        let data = match data {
+            Some(d) => d,
+            None => {
+                let di = self.info(dir_icb)?;
+                if di.file_type != 4 {
+                    return Err(Error::NotADirectory);
+                }
+                let d = self.whole(&di, MAX_DIR)?;
+                self.info_cache.borrow_mut().insert(dir_icb, di);
+                d
+            }
+        };
+        let mut ci_candidates: Vec<(String, u8, bool, LongAd)> = Vec::new();
+        let mut p = 0usize;
+        while p + 38 <= data.len() {
+            let f = &data[p..];
+            if !tag_ok(f, TAG_FID) {
+                return Err(Error::Corrupt("bad UDF file identifier"));
+            }
+            let chars = f[18];
+            let l_fi = f[19] as usize;
+            let icb = long_ad(f, 20);
+            let l_iu = le16(f, 36) as usize;
+            let Some(name_end) = 38usize.checked_add(l_iu).and_then(|v| v.checked_add(l_fi)) else {
+                return Err(Error::Corrupt("UDF file identifier past folder end"));
+            };
+            if p.checked_add(name_end).is_none_or(|end| end > data.len()) {
+                return Err(Error::Corrupt("UDF file identifier past folder end"));
+            }
+            let total = (name_end + 3) & !3;
+            p = p.saturating_add(total);
+            if chars & (4 | 8) != 0 || l_fi == 0 {
+                continue;
+            }
+            let raw = &f[38 + l_iu..name_end];
+            // Zero-alloc ASCII fast path for OSTA CS0 8-bit names.
+            if matches!(raw.first(), Some(8 | 254)) && util::is_all_ascii(&raw[1..]) {
+                let ascii = &raw[1..];
+                if ascii == target.as_bytes() {
+                    if let Ok(i) = self.info(icb) {
+                        let name = String::from(core::str::from_utf8(ascii).unwrap());
+                        return self.entry_from_info(name, chars, chars & 1 != 0, icb, i);
+                    }
+                    continue;
+                }
+                if ascii.eq_ignore_ascii_case(target.as_bytes()) {
+                    let name = String::from(core::str::from_utf8(ascii).unwrap());
+                    ci_candidates.push((name, chars, chars & 1 != 0, icb));
+                }
+                continue;
+            }
+            let name = cs0(raw);
+            if name == target {
+                if let Ok(i) = self.info(icb) {
+                    return self.entry_from_info(name, chars, chars & 1 != 0, icb, i);
+                }
+                continue;
+            }
+            if name.eq_ignore_ascii_case(target) {
+                ci_candidates.push((name, chars, chars & 1 != 0, icb));
+            }
+        }
+        for (name, chars, hidden, icb) in ci_candidates {
+            if let Ok(i) = self.info(icb) {
+                return self.entry_from_info(name, chars, hidden, icb, i);
+            }
+        }
+        Err(Error::NotFound)
     }
 }
 
 /// OSTA Compressed Unicode (CS0): first byte 8 = one byte per char, 16 = UTF-16BE.
 fn cs0(b: &[u8]) -> String {
     match b.first() {
-        Some(8) | Some(254) => b[1..].iter().map(|&c| c as char).collect(),
+        Some(8) | Some(254) => {
+            let s = &b[1..];
+            if util::is_all_ascii(s) {
+                // Every byte is strictly < 0x80 (valid UTF-8).
+                if let Ok(as_str) = core::str::from_utf8(s) {
+                    return String::from(as_str);
+                }
+            }
+            let mut out = String::with_capacity(s.len().saturating_add(8));
+            for &c in s {
+                out.push(c as char);
+            }
+            out
+        }
         Some(16) | Some(255) => util::utf16be(&b[1..]),
         _ => String::new(),
     }
@@ -491,7 +745,10 @@ fn cs0(b: &[u8]) -> String {
 fn dstring(f: &[u8]) -> String {
     let Some(&n) = f.last() else { return String::new() };
     let n = (n as usize).min(f.len() - 1);
-    cs0(&f[..n]).trim_end_matches(['\0', ' ']).into()
+    let mut s = cs0(&f[..n]);
+    let trimmed = s.trim_end_matches(['\0', ' ']).len();
+    s.truncate(trimmed);
+    s
 }
 
 /// ECMA-167 path components to `a/b/../c` text.
@@ -501,8 +758,8 @@ fn symlink(b: &[u8]) -> String {
     while p + 4 <= b.len() {
         let ty = b[p];
         let l = b[p + 1] as usize;
-        let id = b.get(p + 4..p + 4 + l).unwrap_or(&[]);
-        p += 4 + l;
+        let id = b.get(p + 4..p.saturating_add(4 + l)).unwrap_or(&[]);
+        p = p.saturating_add(4 + l);
         let part: String = match ty {
             1 | 2 => {
                 out.clear();
