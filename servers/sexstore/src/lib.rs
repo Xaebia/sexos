@@ -274,29 +274,311 @@ pub const fn store_validate_value(key: u32, value: u64) -> bool {
     true
 }
 
-// ── E13: CRC helpers ─────────────────────────────────────────────────────────
+// ── E13: CRC helpers (Slice-by-8 CRC-32C + Slice-by-8 CRC-16-IBM) ───────────
+
+const ZERO_TAIL_OFFSET: usize = PH_SIZE + DURABLE_RECORD_COUNT * REC_SIZE;
+
+const fn build_crc32c_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0x82F6_3B78
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut s = 1;
+    while s < 8 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = t[s - 1][j];
+            t[s][j] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        s += 1;
+    }
+    t
+}
+
+static CRC32C_TABLES: [[u32; 256]; 8] = build_crc32c_tables();
+
+/// Precomputed GF(2) nibble maps for advancing a raw CRC-32C state by the trailing
+/// byte count after each record slot `idx` (`512 - (16 + (idx + 1) * 24)` bytes).
+/// Note that slot 15's trailing distance is `ZERO_TAIL_LEN` (112 bytes).
+const fn build_crc32c_slot_shifts() -> [[[u32; 16]; 8]; DURABLE_RECORD_COUNT] {
+    let t0 = CRC32C_TABLES[0];
+    let mut out = [[[0u32; 16]; 8]; DURABLE_RECORD_COUNT];
+    let mut idx = 0;
+    while idx < DURABLE_RECORD_COUNT {
+        let shift_bytes = DURABLE_PAGE_SIZE - (PH_SIZE + (idx + 1) * REC_SIZE);
+        let mut nib = 0;
+        while nib < 8 {
+            let mut val = 0;
+            while val < 16 {
+                let mut c = (val as u32) << (nib * 4);
+                let mut k = 0;
+                while k < shift_bytes {
+                    c = t0[(c & 0xFF) as usize] ^ (c >> 8);
+                    k += 1;
+                }
+                out[idx][nib][val] = c;
+                val += 1;
+            }
+            nib += 1;
+        }
+        idx += 1;
+    }
+    out
+}
+
+static CRC32C_SLOT_SHIFTS: [[[u32; 16]; 8]; DURABLE_RECORD_COUNT] = build_crc32c_slot_shifts();
+
+/// Precomputed GF(2) nibble map mapping `old_seq ^ new_seq` directly to its
+/// contribution to the 512-byte page CRC-32C (`PH_OFF_SEQ = 4..8`, shifted by 504 bytes).
+const fn build_crc32c_delta_seq() -> [[u32; 16]; 8] {
+    let t0 = CRC32C_TABLES[0];
+    let shift_bytes = DURABLE_PAGE_SIZE - (PH_OFF_SEQ + 4);
+    let mut out = [[0u32; 16]; 8];
+    let mut nib = 0;
+    while nib < 8 {
+        let mut val = 0;
+        while val < 16 {
+            let bytes = ((val as u32) << (nib * 4)).to_le_bytes();
+            let mut c = 0u32;
+            let mut b = 0;
+            while b < 4 {
+                c = t0[((c ^ bytes[b] as u32) & 0xFF) as usize] ^ (c >> 8);
+                b += 1;
+            }
+            let mut k = 0;
+            while k < shift_bytes {
+                c = t0[(c & 0xFF) as usize] ^ (c >> 8);
+                k += 1;
+            }
+            out[nib][val] = c;
+            val += 1;
+        }
+        nib += 1;
+    }
+    out
+}
+
+static CRC32C_DELTA_SEQ: [[u32; 16]; 8] = build_crc32c_delta_seq();
+
+#[inline]
+fn apply_crc32c_nibble_map(table: &[[u32; 16]; 8], v: u32) -> u32 {
+    table[0][(v & 0xF) as usize]
+        ^ table[1][((v >> 4) & 0xF) as usize]
+        ^ table[2][((v >> 8) & 0xF) as usize]
+        ^ table[3][((v >> 12) & 0xF) as usize]
+        ^ table[4][((v >> 16) & 0xF) as usize]
+        ^ table[5][((v >> 20) & 0xF) as usize]
+        ^ table[6][((v >> 24) & 0xF) as usize]
+        ^ table[7][((v >> 28) & 0xF) as usize]
+}
+
+#[inline]
+fn crc32c_step8(crc: u32, chunk: &[u8]) -> u32 {
+    let low = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    let high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+    CRC32C_TABLES[7][(low & 0xFF) as usize]
+        ^ CRC32C_TABLES[6][((low >> 8) & 0xFF) as usize]
+        ^ CRC32C_TABLES[5][((low >> 16) & 0xFF) as usize]
+        ^ CRC32C_TABLES[4][((low >> 24) & 0xFF) as usize]
+        ^ CRC32C_TABLES[3][(high & 0xFF) as usize]
+        ^ CRC32C_TABLES[2][((high >> 8) & 0xFF) as usize]
+        ^ CRC32C_TABLES[1][((high >> 16) & 0xFF) as usize]
+        ^ CRC32C_TABLES[0][((high >> 24) & 0xFF) as usize]
+}
+
+#[inline]
+fn crc32c_raw(mut crc: u32, buf: &[u8]) -> u32 {
+    let chunks = buf.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        crc = crc32c_step8(crc, chunk);
+    }
+    for &b in rem {
+        crc = CRC32C_TABLES[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+/// Raw CRC-32C of a 24-byte XOR delta (init = 0) in 3 Slice-by-8 steps.
+#[inline]
+fn crc32c_raw_24(buf: &[u8; REC_SIZE]) -> u32 {
+    let c = crc32c_step8(0, &buf[0..8]);
+    let c = crc32c_step8(c, &buf[8..16]);
+    crc32c_step8(c, &buf[16..24])
+}
+
+#[inline]
+fn crc32c_append_zero_tail(crc: u32) -> u32 {
+    apply_crc32c_nibble_map(&CRC32C_SLOT_SHIFTS[DURABLE_RECORD_COUNT - 1], crc)
+}
+
+#[inline]
+fn crc32c_delta_seq(seq_xor: u32) -> u32 {
+    apply_crc32c_nibble_map(&CRC32C_DELTA_SEQ, seq_xor)
+}
+
+#[inline]
+fn crc32c_delta_record(slot_idx: usize, rec_xor: &[u8; REC_SIZE]) -> u32 {
+    let raw = crc32c_raw_24(rec_xor);
+    apply_crc32c_nibble_map(&CRC32C_SLOT_SHIFTS[slot_idx], raw)
+}
+
+/// Zero-copy page CRC-32C over all 512 bytes with the 4-byte `PH_OFF_CRC32` field treated as zero.
+#[inline]
+fn crc32c_page_full(page: &[u8; DURABLE_PAGE_SIZE]) -> u32 {
+    let mut crc = crc32c_step8(!0u32, &page[0..8]);
+    let hdr_hi = [0, 0, 0, 0, page[12], page[13], page[14], page[15]];
+    crc = crc32c_step8(crc, &hdr_hi);
+    for chunk in page[16..].chunks_exact(8) {
+        crc = crc32c_step8(crc, chunk);
+    }
+    !crc
+}
+
+/// Page CRC-32C for canonical pages whose `PH_OFF_CRC32`, `PH_OFF_RESERVED`,
+/// and trailing padding `[ZERO_TAIL_OFFSET..DURABLE_PAGE_SIZE]` are all zero.
+#[inline]
+fn crc32c_page_canonical(page: &[u8; DURABLE_PAGE_SIZE]) -> u32 {
+    let mut crc = crc32c_step8(!0u32, &page[0..8]);
+    const ZEROS8: [u8; 8] = [0u8; 8];
+    crc = crc32c_step8(crc, &ZEROS8);
+    for chunk in page[16..ZERO_TAIL_OFFSET].chunks_exact(8) {
+        crc = crc32c_step8(crc, chunk);
+    }
+    !crc32c_append_zero_tail(crc)
+}
 
 /// CRC-32C (Castagnoli). Polynomial 0x1EDC6F41, reflected 0x82F63B78.
 #[inline]
 pub fn crc32c(buf: &[u8]) -> u32 {
-    sex_disk::crc32::crc32c(buf)
+    !crc32c_raw(!0u32, buf)
 }
 
-/// CRC-16-IBM bit-by-bit. Polynomial 0x8005, initial 0x0000, no XOR out.
+const fn build_crc16_ibm_tables() -> [[u16; 256]; 8] {
+    let mut t = [[0u16; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = (i as u16) << 8;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 0x8000 != 0 {
+                (c << 1) ^ 0x8005
+            } else {
+                c << 1
+            };
+            k += 1;
+        }
+        t[0][i] = c;
+        i += 1;
+    }
+    let mut s = 1;
+    while s < 8 {
+        let mut j = 0;
+        while j < 256 {
+            let prev = t[s - 1][j];
+            t[s][j] = (prev << 8) ^ t[0][(prev >> 8) as usize];
+            j += 1;
+        }
+        s += 1;
+    }
+    t
+}
+
+static CRC16_IBM_TABLES: [[u16; 256]; 8] = build_crc16_ibm_tables();
+
+#[inline]
+fn crc16_ibm_step8(crc: u16, chunk: &[u8]) -> u16 {
+    CRC16_IBM_TABLES[7][(((crc >> 8) as u8) ^ chunk[0]) as usize]
+        ^ CRC16_IBM_TABLES[6][((crc as u8) ^ chunk[1]) as usize]
+        ^ CRC16_IBM_TABLES[5][chunk[2] as usize]
+        ^ CRC16_IBM_TABLES[4][chunk[3] as usize]
+        ^ CRC16_IBM_TABLES[3][chunk[4] as usize]
+        ^ CRC16_IBM_TABLES[2][chunk[5] as usize]
+        ^ CRC16_IBM_TABLES[1][chunk[6] as usize]
+        ^ CRC16_IBM_TABLES[0][chunk[7] as usize]
+}
+
+/// Zero-copy CRC-16-IBM of a 24-byte durable record with its 2-byte `REC_OFF_CRC16`
+/// field (bytes `6..8`) treated as zero.
+#[inline]
+fn crc16_ibm_record(rec: &[u8]) -> u16 {
+    // Initial crc = 0 and bytes 6..8 are zeroed (T[1][0] == 0, T[0][0] == 0).
+    let crc = CRC16_IBM_TABLES[7][rec[0] as usize]
+        ^ CRC16_IBM_TABLES[6][rec[1] as usize]
+        ^ CRC16_IBM_TABLES[5][rec[2] as usize]
+        ^ CRC16_IBM_TABLES[4][rec[3] as usize]
+        ^ CRC16_IBM_TABLES[3][rec[4] as usize]
+        ^ CRC16_IBM_TABLES[2][rec[5] as usize];
+    let crc = crc16_ibm_step8(crc, &rec[8..16]);
+    crc16_ibm_step8(crc, &rec[16..24])
+}
+
+/// CRC-16-IBM (Slice-by-8). Polynomial 0x8005, initial 0x0000, no XOR out.
 pub fn crc16_ibm(buf: &[u8]) -> u16 {
     let mut crc = 0x0000u16;
-    for &b in buf {
-        crc ^= (b as u16) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 {
-                (crc << 1) ^ 0x8005
-            } else {
-                crc << 1
-            };
-        }
+    let chunks = buf.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        crc = crc16_ibm_step8(crc, chunk);
+    }
+    for &b in rem {
+        crc = (crc << 8) ^ CRC16_IBM_TABLES[0][(((crc >> 8) as u8) ^ b) as usize];
     }
     crc
 }
+
+/// Precomputed 8-byte headers (including valid CRC-16-IBM) for canonical `SLOT_EMPTY`
+/// records `0..DURABLE_RECORD_COUNT` (remaining 16 bytes of an empty record are all zero).
+const fn build_empty_rec_headers() -> [[u8; 8]; DURABLE_RECORD_COUNT] {
+    let mut out = [[0u8; 8]; DURABLE_RECORD_COUNT];
+    let magic = DURABLE_RECORD_MAGIC.to_le_bytes();
+    let t0 = CRC16_IBM_TABLES[0];
+    let mut i = 0;
+    while i < DURABLE_RECORD_COUNT {
+        let sid = (i as u16).to_le_bytes();
+        let mut rec = [0u8; REC_SIZE];
+        rec[0] = magic[0];
+        rec[1] = magic[1];
+        rec[2] = DURABLE_FORMAT_VERSION;
+        rec[3] = 0;
+        rec[4] = sid[0];
+        rec[5] = sid[1];
+        let mut crc = 0u16;
+        let mut j = 0;
+        while j < REC_SIZE {
+            crc = (crc << 8) ^ t0[(((crc >> 8) as u8) ^ rec[j]) as usize];
+            j += 1;
+        }
+        let crc_b = crc.to_le_bytes();
+        out[i] = [
+            magic[0],
+            magic[1],
+            DURABLE_FORMAT_VERSION,
+            0,
+            sid[0],
+            sid[1],
+            crc_b[0],
+            crc_b[1],
+        ];
+        i += 1;
+    }
+    out
+}
+
+static EMPTY_REC_HEADERS: [[u8; 8]; DURABLE_RECORD_COUNT] = build_empty_rec_headers();
 
 // ── E13: Page I/O backend abstraction ────────────────────────────────────────
 
@@ -341,12 +623,9 @@ impl RamPageBackend {
         if end > self.region.len() {
             return false;
         }
-        self.region[page_offset..end].copy_from_slice(buf);
-        let mut readback = [0u8; DURABLE_PAGE_SIZE];
-        if !self.read_at(page_offset, &mut readback) {
-            return false;
-        }
-        readback == *buf
+        let dst = &mut self.region[page_offset..end];
+        dst.copy_from_slice(buf);
+        dst == &buf[..]
     }
 
     /// Inspect raw backing bytes (useful for diagnostics and tests).
@@ -401,9 +680,7 @@ pub fn durable_validate_page(page: &[u8; DURABLE_PAGE_SIZE]) -> bool {
         return false;
     }
     let stored_crc = u32::from_le_bytes([page[8], page[9], page[10], page[11]]);
-    let mut clean = *page;
-    clean[PH_OFF_CRC32..PH_OFF_CRC32 + 4].copy_from_slice(&[0u8; 4]);
-    stored_crc == crc32c(&clean)
+    stored_crc == crc32c_page_full(page)
 }
 
 /// Return the sequence number of a validated page, or `None` if invalid.
@@ -413,6 +690,29 @@ pub fn durable_page_seq(page: &[u8; DURABLE_PAGE_SIZE]) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// Encode a single slot record into its 24-byte slice inside a page buffer.
+#[inline]
+fn encode_record_into(dst: &mut [u8], slot_idx: usize, slot: &KvSlot) {
+    if slot.state == SLOT_EMPTY && slot.generation == 0 && slot.key == 0 && slot.val == 0 {
+        dst[0..8].copy_from_slice(&EMPTY_REC_HEADERS[slot_idx]);
+        dst[8..REC_SIZE].fill(0);
+        return;
+    }
+    dst[REC_OFF_MAGIC..REC_OFF_MAGIC + 2].copy_from_slice(&DURABLE_RECORD_MAGIC.to_le_bytes());
+    dst[REC_OFF_VERSION] = DURABLE_FORMAT_VERSION;
+    dst[REC_OFF_FLAGS] = expected_flags_for_state(slot.state);
+    dst[REC_OFF_SLOT_ID..REC_OFF_SLOT_ID + 2].copy_from_slice(&(slot_idx as u16).to_le_bytes());
+    dst[REC_OFF_CRC16..REC_OFF_CRC16 + 2].copy_from_slice(&[0u8; 2]);
+    dst[REC_OFF_STATE] = slot.state;
+    dst[REC_OFF_GENERATION] = slot.generation;
+    dst[REC_OFF_PAD..REC_OFF_PAD + 2].copy_from_slice(&[0u8; 2]);
+    dst[REC_OFF_KEY..REC_OFF_KEY + 4].copy_from_slice(&slot.key.to_le_bytes());
+    dst[REC_OFF_VAL..REC_OFF_VAL + 8].copy_from_slice(&slot.val.to_le_bytes());
+
+    let rec_crc = crc16_ibm_record(dst);
+    dst[REC_OFF_CRC16..REC_OFF_CRC16 + 2].copy_from_slice(&rec_crc.to_le_bytes());
 }
 
 /// Build a full 512-byte page snapshot from the 16-slot RAM table.
@@ -428,25 +728,15 @@ pub fn durable_build_page(slots: &[KvSlot; KV_SLOT_COUNT], seq: u32) -> [u8; DUR
     for i in 0..DURABLE_RECORD_COUNT {
         let off = PH_SIZE + i * REC_SIZE;
         let slot = &slots[i];
-
-        page[off + REC_OFF_MAGIC..off + REC_OFF_MAGIC + 2]
-            .copy_from_slice(&DURABLE_RECORD_MAGIC.to_le_bytes());
-        page[off + REC_OFF_VERSION] = DURABLE_FORMAT_VERSION;
-        page[off + REC_OFF_FLAGS] = expected_flags_for_state(slot.state);
-        page[off + REC_OFF_SLOT_ID..off + REC_OFF_SLOT_ID + 2]
-            .copy_from_slice(&(i as u16).to_le_bytes());
-        // REC_OFF_CRC16 stays zero during record CRC computation.
-        page[off + REC_OFF_STATE] = slot.state;
-        page[off + REC_OFF_GENERATION] = slot.generation;
-        // REC_OFF_PAD stays zero.
-        page[off + REC_OFF_KEY..off + REC_OFF_KEY + 4].copy_from_slice(&slot.key.to_le_bytes());
-        page[off + REC_OFF_VAL..off + REC_OFF_VAL + 8].copy_from_slice(&slot.val.to_le_bytes());
-
-        let rec_crc = crc16_ibm(&page[off..off + REC_SIZE]);
-        page[off + REC_OFF_CRC16..off + REC_OFF_CRC16 + 2].copy_from_slice(&rec_crc.to_le_bytes());
+        if slot.state == SLOT_EMPTY && slot.generation == 0 && slot.key == 0 && slot.val == 0 {
+            // Bytes 8..24 are already zeroed in `page`.
+            page[off..off + 8].copy_from_slice(&EMPTY_REC_HEADERS[i]);
+        } else {
+            encode_record_into(&mut page[off..off + REC_SIZE], i, slot);
+        }
     }
 
-    let page_crc = crc32c(&page);
+    let page_crc = crc32c_page_canonical(&page);
     page[PH_OFF_CRC32..PH_OFF_CRC32 + 4].copy_from_slice(&page_crc.to_le_bytes());
     page
 }
@@ -460,6 +750,84 @@ pub struct LoadStats {
     pub corrupt: u32,
 }
 
+/// Validate and decode a single 24-byte record at slot `i` without copying to stack.
+#[inline]
+fn decode_record_single(page: &[u8; DURABLE_PAGE_SIZE], i: usize) -> Option<KvSlot> {
+    let off = PH_SIZE + i * REC_SIZE;
+    let rec = &page[off..off + REC_SIZE];
+
+    // Fast path for canonical empty slots (precomputed header + 16 zero bytes).
+    if rec[0..8] == EMPTY_REC_HEADERS[i]
+        && (u64::from_le_bytes([
+            rec[8], rec[9], rec[10], rec[11], rec[12], rec[13], rec[14], rec[15],
+        ]) | u64::from_le_bytes([
+            rec[16], rec[17], rec[18], rec[19], rec[20], rec[21], rec[22], rec[23],
+        ])) == 0
+    {
+        return Some(KvSlot::EMPTY);
+    }
+
+    let magic = u16::from_le_bytes([rec[REC_OFF_MAGIC], rec[REC_OFF_MAGIC + 1]]);
+    if magic != DURABLE_RECORD_MAGIC || rec[REC_OFF_VERSION] != DURABLE_FORMAT_VERSION {
+        return None;
+    }
+
+    let slot_id = u16::from_le_bytes([rec[REC_OFF_SLOT_ID], rec[REC_OFF_SLOT_ID + 1]]);
+    if slot_id as usize != i {
+        return None;
+    }
+
+    let state = rec[REC_OFF_STATE];
+    if state > SLOT_TOMBSTONED || rec[REC_OFF_FLAGS] != expected_flags_for_state(state) {
+        return None;
+    }
+    if rec[REC_OFF_PAD] != 0 || rec[REC_OFF_PAD + 1] != 0 {
+        return None;
+    }
+
+    let generation = rec[REC_OFF_GENERATION];
+    let key = u32::from_le_bytes([
+        rec[REC_OFF_KEY],
+        rec[REC_OFF_KEY + 1],
+        rec[REC_OFF_KEY + 2],
+        rec[REC_OFF_KEY + 3],
+    ]);
+    let val = u64::from_le_bytes([
+        rec[REC_OFF_VAL],
+        rec[REC_OFF_VAL + 1],
+        rec[REC_OFF_VAL + 2],
+        rec[REC_OFF_VAL + 3],
+        rec[REC_OFF_VAL + 4],
+        rec[REC_OFF_VAL + 5],
+        rec[REC_OFF_VAL + 6],
+        rec[REC_OFF_VAL + 7],
+    ]);
+
+    // Enforce per-state record invariants before paying for CRC-16 so malformed records
+    // fail fast and cannot poison GET replies (e.g., bit 63 set).
+    let invariants_ok = match state {
+        SLOT_EMPTY => key == 0 && val == 0 && generation == 0,
+        SLOT_ACTIVE => key != 0 && generation != 0 && (val & REPLY_STATUS_BIT) == 0,
+        SLOT_TOMBSTONED => key != 0 && generation != 0,
+        _ => false,
+    };
+    if !invariants_ok {
+        return None;
+    }
+
+    let stored_rec_crc = u16::from_le_bytes([rec[REC_OFF_CRC16], rec[REC_OFF_CRC16 + 1]]);
+    if crc16_ibm_record(rec) != stored_rec_crc {
+        return None;
+    }
+
+    Some(KvSlot {
+        state,
+        generation,
+        key,
+        val,
+    })
+}
+
 /// Decode all 16 records of a validated page into `out`, resetting corrupt slots to `KvSlot::EMPTY`.
 pub fn decode_page_records(
     page: &[u8; DURABLE_PAGE_SIZE],
@@ -468,124 +836,79 @@ pub fn decode_page_records(
 ) -> LoadStats {
     *out = [KvSlot::EMPTY; KV_SLOT_COUNT];
 
-    let mut total: u32 = 0;
     let mut valid: u32 = 0;
     let mut corrupt: u32 = 0;
+    // O(1) duplicate-key tracking: 16-bit bitmask for shell keys 1..=15 plus
+    // 32-slot open-addressed hash set for any arbitrary u32 keys >= 16.
+    let mut seen_small: u16 = 0;
+    let mut seen_large = [0u32; 32];
+    let mut has_large = false;
 
     for i in 0..DURABLE_RECORD_COUNT {
-        let off = PH_SIZE + i * REC_SIZE;
-        total += 1;
-
-        let magic = u16::from_le_bytes([page[off + REC_OFF_MAGIC], page[off + REC_OFF_MAGIC + 1]]);
-        if magic != DURABLE_RECORD_MAGIC {
+        let Some(slot) = decode_record_single(page, i) else {
             corrupt += 1;
             continue;
-        }
-        if page[off + REC_OFF_VERSION] != DURABLE_FORMAT_VERSION {
-            corrupt += 1;
-            continue;
-        }
-
-        let slot_id = u16::from_le_bytes([
-            page[off + REC_OFF_SLOT_ID],
-            page[off + REC_OFF_SLOT_ID + 1],
-        ]);
-        if slot_id as usize != i {
-            corrupt += 1;
-            continue;
-        }
-
-        let stored_rec_crc =
-            u16::from_le_bytes([page[off + REC_OFF_CRC16], page[off + REC_OFF_CRC16 + 1]]);
-        let mut rec_buf = [0u8; REC_SIZE];
-        rec_buf.copy_from_slice(&page[off..off + REC_SIZE]);
-        rec_buf[REC_OFF_CRC16..REC_OFF_CRC16 + 2].copy_from_slice(&[0u8; 2]);
-        if crc16_ibm(&rec_buf) != stored_rec_crc {
-            corrupt += 1;
-            continue;
-        }
-
-        let state = page[off + REC_OFF_STATE];
-        if state > SLOT_TOMBSTONED {
-            corrupt += 1;
-            continue;
-        }
-        if page[off + REC_OFF_FLAGS] != expected_flags_for_state(state) {
-            corrupt += 1;
-            continue;
-        }
-        if page[off + REC_OFF_PAD..off + REC_OFF_PAD + 2] != [0u8; 2] {
-            corrupt += 1;
-            continue;
-        }
-
-        let generation = page[off + REC_OFF_GENERATION];
-        let key = u32::from_le_bytes([
-            page[off + REC_OFF_KEY],
-            page[off + REC_OFF_KEY + 1],
-            page[off + REC_OFF_KEY + 2],
-            page[off + REC_OFF_KEY + 3],
-        ]);
-        let val = u64::from_le_bytes([
-            page[off + REC_OFF_VAL],
-            page[off + REC_OFF_VAL + 1],
-            page[off + REC_OFF_VAL + 2],
-            page[off + REC_OFF_VAL + 3],
-            page[off + REC_OFF_VAL + 4],
-            page[off + REC_OFF_VAL + 5],
-            page[off + REC_OFF_VAL + 6],
-            page[off + REC_OFF_VAL + 7],
-        ]);
-
-        // Enforce per-state record invariants so corrupted/forged payloads cannot
-        // poison GET replies (e.g., bit 63 set) or violate key uniqueness.
-        let invariants_ok = match state {
-            SLOT_EMPTY => key == 0 && val == 0 && generation == 0,
-            SLOT_ACTIVE => key != 0 && generation != 0 && (val & REPLY_STATUS_BIT) == 0,
-            SLOT_TOMBSTONED => key != 0 && generation != 0,
-            _ => false,
         };
-        if !invariants_ok {
-            corrupt += 1;
-            continue;
-        }
 
-        if state != SLOT_EMPTY {
-            let mut duplicate = false;
-            for prev in out.iter().take(i) {
-                if prev.state != SLOT_EMPTY && prev.key == key {
-                    duplicate = true;
-                    break;
+        if slot.state != SLOT_EMPTY {
+            if slot.key < 16 {
+                let bit = 1u16 << slot.key;
+                if seen_small & bit != 0 {
+                    corrupt += 1;
+                    continue;
+                }
+                seen_small |= bit;
+            } else {
+                // Open-addressed hash set (keys are always != 0 for non-empty slots).
+                let mut h = (slot.key.wrapping_mul(0x9E37_79B9) >> 27) as usize;
+                let mut duplicate = false;
+                if has_large {
+                    loop {
+                        let cur = seen_large[h];
+                        if cur == 0 {
+                            seen_large[h] = slot.key;
+                            break;
+                        }
+                        if cur == slot.key {
+                            duplicate = true;
+                            break;
+                        }
+                        h = (h + 1) & 31;
+                    }
+                } else {
+                    seen_large[h] = slot.key;
+                    has_large = true;
+                }
+                if duplicate {
+                    corrupt += 1;
+                    continue;
                 }
             }
-            if duplicate {
-                corrupt += 1;
-                continue;
-            }
         }
 
-        out[i] = KvSlot {
-            state,
-            generation,
-            key,
-            val,
-        };
+        out[i] = slot;
         valid += 1;
     }
 
     LoadStats {
         seq,
-        total,
+        total: DURABLE_RECORD_COUNT as u32,
         valid,
         corrupt,
     }
 }
 
-/// Returns `true` if `page` (already page-CRC validated with `seq`) contains at least
-/// one valid record (note: valid empty slots still carry valid record headers/CRCs).
-fn page_has_valid_record(page: &[u8; DURABLE_PAGE_SIZE], seq: u32) -> bool {
-    let mut tmp = [KvSlot::EMPTY; KV_SLOT_COUNT];
-    decode_page_records(page, seq, &mut tmp).valid > 0
+/// Returns `true` if `page` (already page-CRC validated) contains at least one valid
+/// record. Short-circuits on the first valid record; because every preceding record was
+/// invalid, the first valid record can never collide as a duplicate key.
+#[inline]
+fn page_has_valid_record(page: &[u8; DURABLE_PAGE_SIZE]) -> bool {
+    for i in 0..DURABLE_RECORD_COUNT {
+        if decode_record_single(page, i).is_some() {
+            return true;
+        }
+    }
+    false
 }
 
 // ── Structured log events & rate-limit budgets ───────────────────────────────
@@ -768,8 +1091,26 @@ fn take_budget(counter: &mut u32) -> bool {
 
 // ── SexStore state machine ───────────────────────────────────────────────────
 
+const SLOT_NONE: u8 = 0xFF;
+
 pub struct SexStore<B: PageBackend> {
     slots: [KvSlot; KV_SLOT_COUNT],
+    /// O(1) direct index for shell keys `0..KV_SLOT_COUNT` (`SLOT_NONE` = absent).
+    shell_index: [u8; KV_SLOT_COUNT],
+    /// Bit `i` set iff `slots[i].state == SLOT_EMPTY`.
+    empty_mask: u16,
+    /// Bit `i` set iff `slots[i].state == SLOT_TOMBSTONED`.
+    tombstone_mask: u16,
+    /// Cached `(next_target, next_seq)` for dual-page ping-pong commits.
+    /// Automatically invalidated on `backend_mut()` or any write failure.
+    durable_cache: Option<(PageSlot, u32)>,
+    /// Incremental canonical page buffer synchronized with `slots` so single-slot
+    /// `PUT`/`DEL` only re-encodes 1 record (24 bytes) and updates page CRC-32C in O(1)
+    /// via GF(2) delta folding.
+    page_buf: [u8; DURABLE_PAGE_SIZE],
+    page_buf_seq: u32,
+    page_buf_crc: u32,
+    page_buf_synced: bool,
     backend: B,
     budgets: LogBudgets,
 }
@@ -778,6 +1119,14 @@ impl<B: PageBackend> SexStore<B> {
     pub const fn new(backend: B) -> Self {
         Self {
             slots: [KvSlot::EMPTY; KV_SLOT_COUNT],
+            shell_index: [SLOT_NONE; KV_SLOT_COUNT],
+            empty_mask: 0xFFFF,
+            tombstone_mask: 0,
+            durable_cache: None,
+            page_buf: [0u8; DURABLE_PAGE_SIZE],
+            page_buf_seq: 0,
+            page_buf_crc: 0,
+            page_buf_synced: false,
             backend,
             budgets: LogBudgets::new(),
         }
@@ -792,7 +1141,94 @@ impl<B: PageBackend> SexStore<B> {
     }
 
     pub fn backend_mut(&mut self) -> &mut B {
+        // External code may mutate backing storage or fault-injection flags;
+        // force the next durable write to re-probe both pages cleanly.
+        self.durable_cache = None;
         &mut self.backend
+    }
+
+    #[inline]
+    fn find_slot(&self, key: u32) -> Option<usize> {
+        let k = key as usize;
+        if k < KV_SLOT_COUNT {
+            let idx = self.shell_index[k];
+            if (idx as usize) < KV_SLOT_COUNT {
+                return Some(idx as usize);
+            }
+            return None;
+        }
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.state != SLOT_EMPTY && slot.key == key {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn set_slot(&mut self, idx: usize, new_slot: KvSlot) {
+        let old = self.slots[idx];
+        if old.state != SLOT_EMPTY && (old.key as usize) < KV_SLOT_COUNT {
+            if self.shell_index[old.key as usize] == idx as u8 {
+                self.shell_index[old.key as usize] = SLOT_NONE;
+            }
+        }
+        let bit = 1u16 << idx;
+        self.empty_mask &= !bit;
+        self.tombstone_mask &= !bit;
+        match new_slot.state {
+            SLOT_EMPTY => self.empty_mask |= bit,
+            SLOT_TOMBSTONED => self.tombstone_mask |= bit,
+            _ => {}
+        }
+        if new_slot.state != SLOT_EMPTY && (new_slot.key as usize) < KV_SLOT_COUNT {
+            self.shell_index[new_slot.key as usize] = idx as u8;
+        }
+        self.slots[idx] = new_slot;
+    }
+
+    fn rebuild_index(&mut self) {
+        self.shell_index = [SLOT_NONE; KV_SLOT_COUNT];
+        self.empty_mask = 0;
+        self.tombstone_mask = 0;
+        for (i, slot) in self.slots.iter().enumerate() {
+            let bit = 1u16 << i;
+            match slot.state {
+                SLOT_EMPTY => self.empty_mask |= bit,
+                SLOT_TOMBSTONED => {
+                    self.tombstone_mask |= bit;
+                    if (slot.key as usize) < KV_SLOT_COUNT {
+                        self.shell_index[slot.key as usize] = i as u8;
+                    }
+                }
+                _ => {
+                    if (slot.key as usize) < KV_SLOT_COUNT {
+                        self.shell_index[slot.key as usize] = i as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_page_buf(&mut self, seq: u32) {
+        self.page_buf = [0u8; DURABLE_PAGE_SIZE];
+        self.page_buf[PH_OFF_PAGE_ID..PH_OFF_PAGE_ID + 4]
+            .copy_from_slice(&DURABLE_PAGE_ID_MAGIC.to_le_bytes());
+        self.page_buf[PH_OFF_SEQ..PH_OFF_SEQ + 4].copy_from_slice(&seq.to_le_bytes());
+        for i in 0..DURABLE_RECORD_COUNT {
+            let off = PH_SIZE + i * REC_SIZE;
+            let slot = &self.slots[i];
+            if slot.state == SLOT_EMPTY && slot.generation == 0 && slot.key == 0 && slot.val == 0 {
+                self.page_buf[off..off + 8].copy_from_slice(&EMPTY_REC_HEADERS[i]);
+            } else {
+                encode_record_into(&mut self.page_buf[off..off + REC_SIZE], i, slot);
+            }
+        }
+        let crc = crc32c_page_canonical(&self.page_buf);
+        self.page_buf[PH_OFF_CRC32..PH_OFF_CRC32 + 4].copy_from_slice(&crc.to_le_bytes());
+        self.page_buf_seq = seq;
+        self.page_buf_crc = crc;
+        self.page_buf_synced = true;
     }
 
     fn read_both_pages(
@@ -823,6 +1259,21 @@ impl<B: PageBackend> SexStore<B> {
         if seq_a.is_none() && seq_b.is_none() {
             let snapshot = durable_build_page(&self.slots, 1);
             let ok = self.backend.write_page(PageSlot::A, &snapshot);
+            if ok {
+                let crc = u32::from_le_bytes([
+                    snapshot[PH_OFF_CRC32],
+                    snapshot[PH_OFF_CRC32 + 1],
+                    snapshot[PH_OFF_CRC32 + 2],
+                    snapshot[PH_OFF_CRC32 + 3],
+                ]);
+                self.page_buf = snapshot;
+                self.page_buf_seq = 1;
+                self.page_buf_crc = crc;
+                self.page_buf_synced = true;
+                self.durable_cache = Some((PageSlot::B, 2));
+            } else {
+                self.durable_cache = None;
+            }
             sink.emit(StoreEvent::DurableInit { ok });
             true
         } else {
@@ -838,6 +1289,9 @@ impl<B: PageBackend> SexStore<B> {
 
         let Some((primary_slot, primary_seq)) = selection.active else {
             self.slots = [KvSlot::EMPTY; KV_SLOT_COUNT];
+            self.rebuild_index();
+            self.page_buf_synced = false;
+            self.durable_cache = Some((PageSlot::A, 1));
             return LoadStats {
                 seq: 0,
                 total: 0,
@@ -852,6 +1306,7 @@ impl<B: PageBackend> SexStore<B> {
         };
 
         let mut stats = decode_page_records(primary_page, primary_seq, &mut self.slots);
+        let mut next_write = (selection.next_target, selection.next_seq);
 
         // If the newer page had a valid page CRC-32C but zero valid records,
         // recover from the valid peer page if it contains usable records.
@@ -862,9 +1317,16 @@ impl<B: PageBackend> SexStore<B> {
                 if peer_stats.valid > 0 {
                     self.slots = peer_slots;
                     stats = peer_stats;
+                    // Overwrite the corrupt newer primary page on next commit rather
+                    // than clobbering the good peer page.
+                    next_write = (primary_slot, next_seq(peer_seq));
                 }
             }
         }
+
+        self.rebuild_index();
+        self.page_buf_synced = false;
+        self.durable_cache = Some(next_write);
 
         sink.emit(StoreEvent::DurableLoad {
             seq: stats.seq,
@@ -884,16 +1346,13 @@ impl<B: PageBackend> SexStore<B> {
         self.durable_load_into_ram(sink)
     }
 
-    /// Persist a candidate RAM snapshot to the inactive durable page.
-    /// Returns `true` on write + readback verification success, `false` on failure.
-    fn durable_write_snapshot(
-        &mut self,
-        candidate: &[KvSlot; KV_SLOT_COUNT],
-        sink: &mut dyn EventSink,
-    ) -> bool {
+    fn resolve_write_target(&self) -> (PageSlot, u32) {
+        if let Some(cached) = self.durable_cache {
+            return cached;
+        }
         let ((page_a, raw_a), (page_b, raw_b)) = self.read_both_pages();
-        let usable_a = raw_a.filter(|&s| page_has_valid_record(&page_a, s));
-        let usable_b = raw_b.filter(|&s| page_has_valid_record(&page_b, s));
+        let usable_a = raw_a.filter(|_| page_has_valid_record(&page_a));
+        let usable_b = raw_b.filter(|_| page_has_valid_record(&page_b));
         // Treat a CRC-valid page with 0 valid records as corrupt during write target
         // selection so we overwrite the corrupt page instead of clobbering the good peer.
         // If both pages are CRC-valid yet have 0 valid records, advance past the higher
@@ -903,18 +1362,68 @@ impl<B: PageBackend> SexStore<B> {
         } else {
             select_pages(raw_a, raw_b)
         };
-        let snapshot = durable_build_page(candidate, selection.next_seq);
+        (selection.next_target, selection.next_seq)
+    }
 
-        if self.backend.write_page(selection.next_target, &snapshot) {
+    /// Persist a single-slot mutation (or unchanged snapshot on `delta == None`) to the
+    /// inactive durable page using the incremental shadow page buffer.
+    /// Commits `delta` into RAM + index iff write + readback verification succeeds;
+    /// otherwise rolls back the shadow record and leaves RAM untouched.
+    fn durable_commit_delta(
+        &mut self,
+        delta: Option<(usize, KvSlot)>,
+        sink: &mut dyn EventSink,
+    ) -> bool {
+        let (target, seq) = self.resolve_write_target();
+        let seq = if seq == 0 { 1 } else { seq };
+
+        if !self.page_buf_synced {
+            self.sync_page_buf(seq);
+        }
+
+        let old_seq = self.page_buf_seq;
+        let old_crc = self.page_buf_crc;
+        let mut new_crc = old_crc ^ crc32c_delta_seq(old_seq ^ seq);
+
+        let mut saved_rec = [0u8; REC_SIZE];
+        if let Some((idx, ref new_slot)) = delta {
+            let off = PH_SIZE + idx * REC_SIZE;
+            saved_rec.copy_from_slice(&self.page_buf[off..off + REC_SIZE]);
+            encode_record_into(&mut self.page_buf[off..off + REC_SIZE], idx, new_slot);
+            let mut rec_xor = [0u8; REC_SIZE];
+            for j in 0..REC_SIZE {
+                rec_xor[j] = saved_rec[j] ^ self.page_buf[off + j];
+            }
+            new_crc ^= crc32c_delta_record(idx, &rec_xor);
+        }
+
+        self.page_buf[PH_OFF_SEQ..PH_OFF_SEQ + 4].copy_from_slice(&seq.to_le_bytes());
+        self.page_buf[PH_OFF_CRC32..PH_OFF_CRC32 + 4].copy_from_slice(&new_crc.to_le_bytes());
+        debug_assert_eq!(new_crc, crc32c_page_canonical(&self.page_buf));
+
+        if self.backend.write_page(target, &self.page_buf) {
+            self.page_buf_seq = seq;
+            self.page_buf_crc = new_crc;
+            if let Some((idx, new_slot)) = delta {
+                self.set_slot(idx, new_slot);
+            }
+            self.durable_cache = Some((target.other(), next_seq(seq)));
             if take_budget(&mut self.budgets.durable_write) {
                 sink.emit(StoreEvent::DurableWrite {
-                    first_key: candidate[0].key,
-                    seq: selection.next_seq,
-                    page: selection.next_target,
+                    first_key: self.slots[0].key,
+                    seq,
+                    page: target,
                 });
             }
             true
         } else {
+            if let Some((idx, _)) = delta {
+                let off = PH_SIZE + idx * REC_SIZE;
+                self.page_buf[off..off + REC_SIZE].copy_from_slice(&saved_rec);
+            }
+            self.page_buf[PH_OFF_SEQ..PH_OFF_SEQ + 4].copy_from_slice(&old_seq.to_le_bytes());
+            self.page_buf[PH_OFF_CRC32..PH_OFF_CRC32 + 4].copy_from_slice(&old_crc.to_le_bytes());
+            self.durable_cache = None;
             if take_budget(&mut self.budgets.durable_write_fail) {
                 sink.emit(StoreEvent::DurableWriteFail);
             }
@@ -1022,31 +1531,20 @@ impl<B: PageBackend> SexStore<B> {
             return REPLY_STATUS_BIT | KV_INVALID_VALUE;
         }
 
-        // Stage candidate state so durable write failure leaves RAM unchanged.
-        let mut next_slots = self.slots;
-
-        // Pass 1: existing slot (active or tombstoned).
-        let mut found_slot: Option<usize> = None;
-        for (i, slot) in next_slots.iter().enumerate() {
-            if slot.state != SLOT_EMPTY && slot.key == key {
-                found_slot = Some(i);
-                break;
-            }
-        }
-
-        let (reply, was_update) = if let Some(idx) = found_slot {
-            let was_tombstoned = next_slots[idx].state == SLOT_TOMBSTONED;
-            let old_gen = next_slots[idx].generation;
-            next_slots[idx].val = val;
+        // O(1) lookup for existing slot (active or tombstoned).
+        let (reply, was_update) = if let Some(idx) = self.find_slot(key) {
+            let mut next_slot = self.slots[idx];
+            let was_tombstoned = next_slot.state == SLOT_TOMBSTONED;
+            let old_gen = next_slot.generation;
+            next_slot.val = val;
             if was_tombstoned {
-                next_slots[idx].state = SLOT_ACTIVE;
+                next_slot.state = SLOT_ACTIVE;
             }
-            next_slots[idx].bump_generation();
-            let new_gen = next_slots[idx].generation;
-            let new_state = next_slots[idx].state;
+            next_slot.bump_generation();
+            let new_gen = next_slot.generation;
+            let new_state = next_slot.state;
 
-            if self.durable_write_snapshot(&next_slots, sink) {
-                self.slots = next_slots;
+            if self.durable_commit_delta(Some((idx, next_slot)), sink) {
                 if was_tombstoned && take_budget(&mut self.budgets.tombstone_revive) {
                     sink.emit(StoreEvent::TombstoneRevive { key, old_gen });
                 }
@@ -1080,27 +1578,23 @@ impl<B: PageBackend> SexStore<B> {
                 (REPLY_STATUS_BIT | KV_IO_ERROR, true)
             }
         } else {
-            // Pass 2: empty slot, else Pass 3: reclaim tombstoned slot.
-            let target = next_slots
-                .iter()
-                .position(|s| s.state == SLOT_EMPTY)
-                .map(|i| (i, "insert"))
-                .or_else(|| {
-                    next_slots
-                        .iter()
-                        .position(|s| s.state == SLOT_TOMBSTONED)
-                        .map(|i| (i, "reclaim"))
-                });
+            // O(1) bitmask selection: lowest empty slot, else lowest tombstoned slot.
+            let target = if self.empty_mask != 0 {
+                Some((self.empty_mask.trailing_zeros() as usize, "insert"))
+            } else if self.tombstone_mask != 0 {
+                Some((self.tombstone_mask.trailing_zeros() as usize, "reclaim"))
+            } else {
+                None
+            };
 
             if let Some((idx, op)) = target {
-                next_slots[idx] = KvSlot {
+                let next_slot = KvSlot {
                     state: SLOT_ACTIVE,
                     generation: 1,
                     key,
                     val,
                 };
-                if self.durable_write_snapshot(&next_slots, sink) {
-                    self.slots = next_slots;
+                if self.durable_commit_delta(Some((idx, next_slot)), sink) {
                     if take_budget(&mut self.budgets.generation_bump) {
                         sink.emit(StoreEvent::GenerationBump {
                             key,
@@ -1201,44 +1695,38 @@ impl<B: PageBackend> SexStore<B> {
             });
         }
 
-        let mut found: Option<(usize, KvSlot)> = None;
-        for (i, &slot) in self.slots.iter().enumerate() {
-            if slot.state != SLOT_EMPTY && slot.key == key {
-                found = Some((i, slot));
-                break;
-            }
-        }
-
-        let (reply, hit) = match found {
-            Some((_, slot)) if slot.state == SLOT_ACTIVE => {
-                if take_budget(&mut self.budgets.get_allow) {
-                    sink.emit(StoreEvent::GetAllow {
-                        caller,
-                        key,
-                        gen: slot.generation,
-                    });
+        let (reply, hit) = match self.find_slot(key) {
+            Some(idx) => {
+                let slot = self.slots[idx];
+                if slot.state == SLOT_ACTIVE {
+                    if take_budget(&mut self.budgets.get_allow) {
+                        sink.emit(StoreEvent::GetAllow {
+                            caller,
+                            key,
+                            gen: slot.generation,
+                        });
+                    }
+                    (slot.val, true)
+                } else {
+                    if take_budget(&mut self.budgets.tombstone_get) {
+                        sink.emit(StoreEvent::TombstoneGet {
+                            key,
+                            slot: idx,
+                            gen: slot.generation,
+                        });
+                    }
+                    if take_budget(&mut self.budgets.get_reject) {
+                        sink.emit(StoreEvent::GetReject {
+                            caller,
+                            key: key as u64,
+                            status: "not_found",
+                            reason: "tombstoned",
+                        });
+                    }
+                    (REPLY_STATUS_BIT | KV_NOT_FOUND, false)
                 }
-                (slot.val, true)
             }
-            Some((idx, slot)) if slot.state == SLOT_TOMBSTONED => {
-                if take_budget(&mut self.budgets.tombstone_get) {
-                    sink.emit(StoreEvent::TombstoneGet {
-                        key,
-                        slot: idx,
-                        gen: slot.generation,
-                    });
-                }
-                if take_budget(&mut self.budgets.get_reject) {
-                    sink.emit(StoreEvent::GetReject {
-                        caller,
-                        key: key as u64,
-                        status: "not_found",
-                        reason: "tombstoned",
-                    });
-                }
-                (REPLY_STATUS_BIT | KV_NOT_FOUND, false)
-            }
-            _ => {
+            None => {
                 if take_budget(&mut self.budgets.get_reject) {
                     sink.emit(StoreEvent::GetReject {
                         caller,
@@ -1310,23 +1798,14 @@ impl<B: PageBackend> SexStore<B> {
             });
         }
 
-        let mut found: Option<(usize, KvSlot)> = None;
-        for (i, &slot) in self.slots.iter().enumerate() {
-            if slot.state != SLOT_EMPTY && slot.key == key {
-                found = Some((i, slot));
-                break;
-            }
-        }
+        match self.find_slot(key) {
+            Some(idx) if self.slots[idx].state == SLOT_ACTIVE => {
+                let mut next_slot = self.slots[idx];
+                next_slot.state = SLOT_TOMBSTONED;
+                next_slot.bump_generation();
+                let new_gen = next_slot.generation;
 
-        match found {
-            Some((idx, _)) if self.slots[idx].state == SLOT_ACTIVE => {
-                let mut next_slots = self.slots;
-                next_slots[idx].state = SLOT_TOMBSTONED;
-                next_slots[idx].bump_generation();
-                let new_gen = next_slots[idx].generation;
-
-                if self.durable_write_snapshot(&next_slots, sink) {
-                    self.slots = next_slots;
+                if self.durable_commit_delta(Some((idx, next_slot)), sink) {
                     if take_budget(&mut self.budgets.tombstone_record) {
                         sink.emit(StoreEvent::TombstoneRecord {
                             key,
@@ -1364,14 +1843,14 @@ impl<B: PageBackend> SexStore<B> {
                     REPLY_STATUS_BIT | KV_IO_ERROR
                 }
             }
-            Some((idx, slot)) if slot.state == SLOT_TOMBSTONED => {
-                let snapshot = self.slots;
-                if self.durable_write_snapshot(&snapshot, sink) {
+            Some(idx) => {
+                let gen = self.slots[idx].generation;
+                if self.durable_commit_delta(None, sink) {
                     if take_budget(&mut self.budgets.tombstone_record) {
                         sink.emit(StoreEvent::TombstoneRecord {
                             key,
                             slot: idx,
-                            gen: slot.generation,
+                            gen,
                             reason: "delete_idempotent",
                         });
                     }
@@ -1396,7 +1875,7 @@ impl<B: PageBackend> SexStore<B> {
                     REPLY_STATUS_BIT | KV_IO_ERROR
                 }
             }
-            _ => {
+            None => {
                 if take_budget(&mut self.budgets.delete_reject) {
                     sink.emit(StoreEvent::DeleteReject {
                         caller,
@@ -2091,5 +2570,502 @@ mod tests {
         let mut bad_tail = page;
         bad_tail[DURABLE_PAGE_SIZE - 1] ^= 0x80;
         assert!(!durable_validate_page(&bad_tail));
+    }
+
+    fn crc32c_reference(buf: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &b in buf {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0x82F6_3B78
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn crc16_ibm_reference(buf: &[u8]) -> u16 {
+        let mut crc = 0x0000u16;
+        for &b in buf {
+            crc ^= (b as u16) << 8;
+            for _ in 0..8 {
+                crc = if crc & 0x8000 != 0 {
+                    (crc << 1) ^ 0x8005
+                } else {
+                    crc << 1
+                };
+            }
+        }
+        crc
+    }
+
+    #[test]
+    fn slice_by_8_crc32c_and_crc16_ibm_match_bitwise_reference() {
+        // Exhaustive single-byte checks.
+        for b in 0u8..=255 {
+            assert_eq!(crc32c(&[b]), crc32c_reference(&[b]));
+            assert_eq!(crc16_ibm(&[b]), crc16_ibm_reference(&[b]));
+        }
+
+        // Lengths 0..=128 plus 512-byte deterministic pseudo-random buffers.
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let mut buf = [0u8; 512];
+        for b in &mut buf {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (state >> 56) as u8;
+        }
+        for len in 0..=128 {
+            assert_eq!(crc32c(&buf[..len]), crc32c_reference(&buf[..len]));
+            assert_eq!(crc16_ibm(&buf[..len]), crc16_ibm_reference(&buf[..len]));
+        }
+        assert_eq!(crc32c(&buf), crc32c_reference(&buf));
+        assert_eq!(crc16_ibm(&buf), crc16_ibm_reference(&buf));
+
+        // Verify canonical zero-tail fold matches full 512-byte CRC-32C.
+        let mut canonical = [0u8; DURABLE_PAGE_SIZE];
+        canonical[0..ZERO_TAIL_OFFSET].copy_from_slice(&buf[0..ZERO_TAIL_OFFSET]);
+        canonical[PH_OFF_CRC32..PH_OFF_CRC32 + 4].fill(0);
+        canonical[PH_OFF_RESERVED..PH_OFF_RESERVED + 4].fill(0);
+        assert_eq!(crc32c_page_canonical(&canonical), crc32c_reference(&canonical));
+        assert_eq!(crc32c_page_full(&canonical), crc32c_reference(&canonical));
+    }
+
+    #[test]
+    fn incremental_delta_crc_matches_full_page_build_across_all_slots_and_faults() {
+        let mut store = SexStore::new(FaultyBackend::new());
+        let mut sink = NullSink;
+        store.init_and_load(&mut sink);
+
+        // Insert all 15 shell keys, update each, delete, idempotent delete, revive,
+        // and verify every single persisted page is bit-identical to `durable_build_page`.
+        let mut expected_seq = 1u32;
+        let mut expected_page = PageSlot::A;
+
+        for k in 1u64..=15 {
+            let v = if k == 1 {
+                valid_scene_blob(3, 7, 1)
+            } else {
+                0x10_0000 + k * 0x111
+            };
+            assert_eq!(
+                store.handle_message(KV_SHELL_CALLER, OP_KV_PUT, k, v, 0, &mut sink),
+                REPLY_STATUS_BIT | KV_OK
+            );
+            expected_seq = next_seq(expected_seq);
+            expected_page = expected_page.other();
+            let mut raw = [0u8; DURABLE_PAGE_SIZE];
+            assert!(store.backend().inner.read_page(expected_page, &mut raw));
+            assert_eq!(raw, durable_build_page(store.slots(), expected_seq));
+        }
+
+        // Inject write failures mid-stream on PUT, DEL, and idempotent DEL; verify
+        // shadow page_buf rolls back cleanly so subsequent writes stay bit-identical.
+        store.backend_mut().fail_writes = true;
+        assert_eq!(
+            store.handle_message(KV_SHELL_CALLER, OP_KV_PUT, 0x05, 0xDEAD, 0, &mut sink),
+            REPLY_STATUS_BIT | KV_IO_ERROR
+        );
+        assert_eq!(
+            store.handle_message(KV_SHELL_CALLER, OP_KV_DEL, 0x05, 0, 0, &mut sink),
+            REPLY_STATUS_BIT | KV_IO_ERROR
+        );
+        store.backend_mut().fail_writes = false;
+
+        // Delete key 0x05, idempotent delete key 0x05, then revive key 0x05.
+        for &(op, val) in &[(OP_KV_DEL, 0u64), (OP_KV_DEL, 0u64), (OP_KV_PUT, 0xBEEF)] {
+            assert_eq!(
+                store.handle_message(KV_SHELL_CALLER, op, 0x05, val, 0, &mut sink),
+                REPLY_STATUS_BIT | KV_OK
+            );
+            expected_seq = next_seq(expected_seq);
+            expected_page = expected_page.other();
+            let mut raw = [0u8; DURABLE_PAGE_SIZE];
+            assert!(store.backend().inner.read_page(expected_page, &mut raw));
+            assert_eq!(raw, durable_build_page(store.slots(), expected_seq));
+        }
+    }
+
+    #[test]
+    fn corrupt_record_field_mutations_and_large_key_duplicates_rejected() {
+        // Test duplicate detection for keys >= 16 (including hash-bucket collisions).
+        let mut slots = [KvSlot::EMPTY; KV_SLOT_COUNT];
+        for i in 0..14 {
+            slots[i] = KvSlot {
+                state: SLOT_ACTIVE,
+                generation: 2,
+                key: 0x1000 + (i as u32) * 32,
+                val: 0x5000 + i as u64,
+            };
+        }
+        // Duplicate of slot 0 placed at slot 14 and duplicate tombstoned key at slot 15.
+        slots[14] = KvSlot {
+            state: SLOT_ACTIVE,
+            generation: 3,
+            key: 0x1000,
+            val: 0x9999,
+        };
+        slots[15] = KvSlot {
+            state: SLOT_TOMBSTONED,
+            generation: 4,
+            key: 0x1000 + 32,
+            val: 0,
+        };
+        let page = durable_build_page(&slots, 99);
+        assert!(durable_validate_page(&page));
+        let mut out = [KvSlot::EMPTY; KV_SLOT_COUNT];
+        let stats = decode_page_records(&page, 99, &mut out);
+        assert_eq!(stats.valid, 14);
+        assert_eq!(stats.corrupt, 2);
+        assert_eq!(out[14], KvSlot::EMPTY);
+        assert_eq!(out[15], KvSlot::EMPTY);
+
+        // Single-field corruption sweeps on a valid active record (slot 0):
+        // magic, version, flags, slot_id, pad, state=3, active key=0, active gen=0,
+        // empty non-zero val, tombstoned gen=0.
+        let mut base_slots = [KvSlot::EMPTY; KV_SLOT_COUNT];
+        base_slots[0] = KvSlot {
+            state: SLOT_ACTIVE,
+            generation: 2,
+            key: 0x03,
+            val: 0x4242,
+        };
+        let base_page = durable_build_page(&base_slots, 10);
+
+        let resign = |p: &mut [u8; DURABLE_PAGE_SIZE]| {
+            let off = PH_SIZE;
+            p[off + REC_OFF_CRC16..off + REC_OFF_CRC16 + 2].fill(0);
+            let r_crc = crc16_ibm(&p[off..off + REC_SIZE]);
+            p[off + REC_OFF_CRC16..off + REC_OFF_CRC16 + 2].copy_from_slice(&r_crc.to_le_bytes());
+            p[PH_OFF_CRC32..PH_OFF_CRC32 + 4].fill(0);
+            let p_crc = crc32c(p);
+            p[PH_OFF_CRC32..PH_OFF_CRC32 + 4].copy_from_slice(&p_crc.to_le_bytes());
+        };
+
+        let mutations: [&dyn Fn(&mut [u8; DURABLE_PAGE_SIZE]); 9] = [
+            &|p| p[PH_SIZE + REC_OFF_MAGIC] ^= 1,
+            &|p| p[PH_SIZE + REC_OFF_VERSION] = 2,
+            &|p| p[PH_SIZE + REC_OFF_FLAGS] = 0x02,
+            &|p| p[PH_SIZE + REC_OFF_SLOT_ID] = 1,
+            &|p| p[PH_SIZE + REC_OFF_PAD] = 0xFF,
+            &|p| p[PH_SIZE + REC_OFF_STATE] = 3,
+            &|p| p[PH_SIZE + REC_OFF_GENERATION] = 0,
+            &|p| p[PH_SIZE + REC_OFF_KEY..PH_SIZE + REC_OFF_KEY + 4].fill(0),
+            &|p| {
+                // Corrupt an empty slot (slot 1) with non-zero key while keeping CRC-16 valid.
+                let o1 = PH_SIZE + REC_SIZE;
+                p[o1 + REC_OFF_KEY] = 7;
+                p[o1 + REC_OFF_CRC16..o1 + REC_OFF_CRC16 + 2].fill(0);
+                let rc = crc16_ibm(&p[o1..o1 + REC_SIZE]);
+                p[o1 + REC_OFF_CRC16..o1 + REC_OFF_CRC16 + 2].copy_from_slice(&rc.to_le_bytes());
+            },
+        ];
+
+        for (case, mutate) in mutations.iter().enumerate() {
+            let mut p = base_page;
+            mutate(&mut p);
+            resign(&mut p);
+            assert!(durable_validate_page(&p), "case {case} page CRC valid");
+            let dec = decode_page_records(&p, 10, &mut out);
+            assert_eq!(dec.corrupt, 1, "case {case} must reject mutated record");
+            assert_eq!(dec.valid, 15, "case {case} must preserve other 15 records");
+        }
+    }
+
+    #[test]
+    fn backend_mut_invalidates_cached_page_selection_and_fuzz_matches_reference() {
+        // Verify external backend mutation via backend_mut() invalidates durable_cache.
+        let mut store = SexStore::new(RamPageBackend::new());
+        let mut sink = NullSink;
+        store.init_and_load(&mut sink);
+        assert_eq!(
+            store.handle_message(KV_SHELL_CALLER, OP_KV_PUT, 0x02, 0x1111, 0, &mut sink),
+            REPLY_STATUS_BIT | KV_OK
+        ); // Writes Page B (seq=2)
+
+        // Externally inject a higher-seq valid Page A (seq=50) via backend_mut().
+        let mut injected = *store.slots();
+        injected[0].val = 0x2222;
+        assert!(store
+            .backend_mut()
+            .write_page(PageSlot::A, &durable_build_page(&injected, 50)));
+
+        // Next PUT must detect seq=50 on Page A and write seq=51 to Page B (not clobber Page A!).
+        assert_eq!(
+            store.handle_message(KV_SHELL_CALLER, OP_KV_PUT, 0x02, 0x3333, 0, &mut sink),
+            REPLY_STATUS_BIT | KV_OK
+        );
+        let mut pa = [0u8; DURABLE_PAGE_SIZE];
+        let mut pb = [0u8; DURABLE_PAGE_SIZE];
+        assert!(store.backend().read_page(PageSlot::A, &mut pa));
+        assert!(store.backend().read_page(PageSlot::B, &mut pb));
+        assert_eq!(durable_page_seq(&pa), Some(50));
+        assert_eq!(durable_page_seq(&pb), Some(51));
+
+        // Deterministic randomized parity fuzz against a simple reference slot array.
+        let mut ref_slots = [KvSlot::EMPTY; KV_SLOT_COUNT];
+        // Pre-seed two reserved keys at slots 14..16 so table-full and reclaim are exercised!
+        ref_slots[14] = KvSlot {
+            state: SLOT_ACTIVE,
+            generation: 1,
+            key: 0x30,
+            val: 0x3030,
+        };
+        ref_slots[15] = KvSlot {
+            state: SLOT_ACTIVE,
+            generation: 1,
+            key: 0x31,
+            val: 0x3131,
+        };
+        let mut fuzz_backend = RamPageBackend::new();
+        assert!(fuzz_backend.write_page(PageSlot::A, &durable_build_page(&ref_slots, 1)));
+        let mut fuzz_store = SexStore::new(fuzz_backend);
+        fuzz_store.init_and_load(&mut sink);
+
+        let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+        for step in 0..1000u64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let op_sel = (rng >> 60) % 4;
+            let key = (((rng >> 48) % 15) + 1) as u32;
+            let val = if key == 1 {
+                valid_scene_blob((step & 7) as u8, ((step >> 3) & 7) as u8, 1)
+            } else {
+                (rng & 0x7FFF_FFFF_FFFF) ^ step
+            };
+
+            match op_sel {
+                0 | 1 => {
+                    // PUT
+                    let got = fuzz_store.handle_message(
+                        KV_SHELL_CALLER,
+                        OP_KV_PUT,
+                        key as u64,
+                        val,
+                        0,
+                        &mut sink,
+                    );
+                    let expected = if let Some(idx) = ref_slots
+                        .iter()
+                        .position(|s| s.state != SLOT_EMPTY && s.key == key)
+                    {
+                        ref_slots[idx].val = val;
+                        ref_slots[idx].state = SLOT_ACTIVE;
+                        ref_slots[idx].bump_generation();
+                        REPLY_STATUS_BIT | KV_OK
+                    } else if let Some(idx) = ref_slots
+                        .iter()
+                        .position(|s| s.state == SLOT_EMPTY)
+                        .or_else(|| ref_slots.iter().position(|s| s.state == SLOT_TOMBSTONED))
+                    {
+                        ref_slots[idx] = KvSlot {
+                            state: SLOT_ACTIVE,
+                            generation: 1,
+                            key,
+                            val,
+                        };
+                        REPLY_STATUS_BIT | KV_OK
+                    } else {
+                        REPLY_STATUS_BIT | KV_FULL
+                    };
+                    assert_eq!(got, expected, "PUT mismatch at step {step}");
+                }
+                2 => {
+                    // GET
+                    let got = fuzz_store.handle_message(
+                        KV_SHELL_CALLER,
+                        OP_KV_GET,
+                        key as u64,
+                        0,
+                        0,
+                        &mut sink,
+                    );
+                    let expected = match ref_slots
+                        .iter()
+                        .find(|s| s.state != SLOT_EMPTY && s.key == key)
+                    {
+                        Some(s) if s.state == SLOT_ACTIVE => s.val,
+                        _ => REPLY_STATUS_BIT | KV_NOT_FOUND,
+                    };
+                    assert_eq!(got, expected, "GET mismatch at step {step}");
+                }
+                _ => {
+                    // DEL
+                    let got = fuzz_store.handle_message(
+                        KV_SHELL_CALLER,
+                        OP_KV_DEL,
+                        key as u64,
+                        0,
+                        0,
+                        &mut sink,
+                    );
+                    let expected = if let Some(idx) = ref_slots
+                        .iter()
+                        .position(|s| s.state != SLOT_EMPTY && s.key == key)
+                    {
+                        if ref_slots[idx].state == SLOT_ACTIVE {
+                            ref_slots[idx].state = SLOT_TOMBSTONED;
+                            ref_slots[idx].bump_generation();
+                        }
+                        REPLY_STATUS_BIT | KV_OK
+                    } else {
+                        REPLY_STATUS_BIT | KV_NOT_FOUND
+                    };
+                    assert_eq!(got, expected, "DEL mismatch at step {step}");
+                }
+            }
+            assert_eq!(fuzz_store.slots(), &ref_slots, "slot table mismatch at step {step}");
+
+            // Periodically simulate crash & reload from persisted dual pages!
+            if step % 100 == 99 {
+                let mut rb = RamPageBackend::new();
+                rb.raw_mut().copy_from_slice(fuzz_store.backend().raw());
+                let mut reloaded = SexStore::new(rb);
+                reloaded.init_and_load(&mut sink);
+                assert_eq!(
+                    reloaded.slots(),
+                    &ref_slots,
+                    "crash-reload mismatch at step {step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_sexstore_hotpaths() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn bench<F: FnMut() -> u64>(name: &str, iters: u64, mut f: F) -> f64 {
+            let mut acc = 0u64;
+            for _ in 0..(iters / 10).max(100) {
+                acc = acc.wrapping_add(black_box(f()));
+            }
+            let mut samples = [0.0f64; 5];
+            for s in &mut samples {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    acc = acc.wrapping_add(black_box(f()));
+                }
+                *s = (t0.elapsed().as_nanos() as f64) / (iters as f64);
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            black_box(acc);
+            println!("{name:<28} median={:8.1} ns/op", samples[2]);
+            samples[2]
+        }
+
+        let mut slots = [KvSlot::EMPTY; KV_SLOT_COUNT];
+        for i in 0..15 {
+            let key = (i + 1) as u32;
+            let val = if key == 0x01 {
+                valid_scene_blob(1, 2, 3)
+            } else {
+                0x1000 + i as u64
+            };
+            slots[i] = KvSlot {
+                state: SLOT_ACTIVE,
+                generation: (i + 1) as u8,
+                key,
+                val,
+            };
+        }
+        slots[15] = KvSlot {
+            state: SLOT_ACTIVE,
+            generation: 7,
+            key: 0x20,
+            val: 0x2020,
+        };
+        let page = durable_build_page(&slots, 42);
+
+        let crc32_ref = bench("ref_crc32c_512b", 100_000, || {
+            crc32c_reference(black_box(&page)) as u64
+        });
+        let crc32_fast = bench("opt_crc32c_512b", 200_000, || {
+            crc32c(black_box(&page)) as u64
+        });
+        let crc16_ref = bench("ref_crc16_ibm_24b_x16", 100_000, || {
+            let mut s = 0u64;
+            for i in 0..16 {
+                let off = PH_SIZE + i * REC_SIZE;
+                s += crc16_ibm_reference(black_box(&page[off..off + REC_SIZE])) as u64;
+            }
+            s
+        });
+        let crc16_fast = bench("opt_crc16_ibm_24b_x16", 100_000, || {
+            let mut s = 0u64;
+            for i in 0..16 {
+                let off = PH_SIZE + i * REC_SIZE;
+                s += crc16_ibm(black_box(&page[off..off + REC_SIZE])) as u64;
+            }
+            s
+        });
+        bench("opt_durable_build_page", 50_000, || {
+            durable_build_page(black_box(&slots), black_box(42))[8] as u64
+        });
+        bench("opt_durable_validate_page", 200_000, || {
+            durable_validate_page(black_box(&page)) as u64
+        });
+        bench("opt_decode_page_records", 50_000, || {
+            let mut out = [KvSlot::EMPTY; KV_SLOT_COUNT];
+            decode_page_records(black_box(&page), 42, &mut out).valid as u64
+        });
+
+        let mut store = SexStore::new(RamPageBackend::new());
+        let mut sink = NullSink;
+        store.init_and_load(&mut sink);
+        for k in 1u64..=15 {
+            let v = if k == 1 {
+                valid_scene_blob(1, 2, 3)
+            } else {
+                0x1000 + k
+            };
+            assert_eq!(
+                store.handle_message(KV_SHELL_CALLER, OP_KV_PUT, k, v, 0, &mut sink),
+                REPLY_STATUS_BIT | KV_OK
+            );
+        }
+        bench("opt_ipc_get_slot14_key0F", 2_000_000, || {
+            store.handle_message(KV_SHELL_CALLER, OP_KV_GET, black_box(0x0F), 0, 0, &mut sink)
+        });
+        let mut v_cnt = 100u64;
+        bench("opt_ipc_put_update_durable", 50_000, || {
+            v_cnt = v_cnt.wrapping_add(1) & 0x7FFF_FFFF;
+            store.handle_message(
+                KV_SHELL_CALLER,
+                OP_KV_PUT,
+                black_box(0x0F),
+                black_box(v_cnt),
+                0,
+                &mut sink,
+            )
+        });
+        bench("opt_ipc_del_revive_durable", 25_000, || {
+            let r1 = store.handle_message(
+                KV_SHELL_CALLER,
+                OP_KV_DEL,
+                black_box(0x0F),
+                0,
+                0,
+                &mut sink,
+            );
+            let r2 = store.handle_message(
+                KV_SHELL_CALLER,
+                OP_KV_PUT,
+                black_box(0x0F),
+                black_box(0x5555),
+                0,
+                &mut sink,
+            );
+            r1 ^ r2
+        });
+        bench("opt_durable_load_into_ram", 50_000, || {
+            store.durable_load_into_ram(&mut sink).valid as u64
+        });
+
+        assert!(crc32_fast < crc32_ref);
+        assert!(crc16_fast < crc16_ref);
     }
 }
