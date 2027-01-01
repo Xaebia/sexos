@@ -128,8 +128,8 @@ pub struct Node(pub(crate) NodeRef);
 pub(crate) enum NodeRef {
     /// ISO directory extent: byte offset and length.
     IsoDir { at: u64, len: u64 },
-    /// File data as (byte offset, length) runs, in order.
-    Extents(Vec<(u64, u64)>),
+    /// File data as (cumulative end, byte offset, length) runs, in order.
+    Extents(Vec<util::Extent>),
     /// The virtual `[BOOT]` folder of an El Torito disc.
     BootDir,
     /// A UDF ICB: partition reference and logical block.
@@ -211,7 +211,7 @@ impl<S: ByteSource> Volume<S> {
     /// The entry at a `/`-separated path from the root (`""` or `"/"` is the root
     /// folder itself, returned with an empty name). Links are not followed.
     pub fn lookup(&self, path: &str) -> Result<Entry> {
-        util::lookup(path, self.root(), |n| self.list_dir(n))
+        each!(self, v => v.lookup(path))
     }
     /// Every entry in the volume with its full path, folders before their
     /// contents. Stops at 64 levels and one million entries.

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use sex_disk::gpt::{Gpt, Guid};
 
-use crate::util::{le16, le32, read_exact, read_padded, utf16be};
+use crate::util::{le16, le32, read_exact, read_padded_into, utf16le_z};
 use crate::{ByteSource, Error, IoError, Result};
 
 const SECTOR: u64 = 512;
@@ -122,7 +122,7 @@ impl<D: ByteSource + ?Sized> ByteSource for Slice<'_, D> {
         if offset >= self.len {
             return Ok(0);
         }
-        let n = ((self.len - offset) as usize).min(buf.len());
+        let n = ((self.len - offset).min(buf.len() as u64)) as usize;
         self.dev.read_at(self.offset + offset, &mut buf[..n])
     }
 }
@@ -151,9 +151,15 @@ pub fn read_partitions<D: ByteSource + ?Sized>(dev: &D) -> Result<Vec<Partition>
     if total < 2 {
         return Ok(Vec::new());
     }
-    let mbr = read_padded(dev, 0, 1024)?;
+    let mut mbr = [0u8; 1024];
+    read_padded_into(dev, 0, &mut mbr)?;
     let has_sig = mbr[510] == 0x55 && mbr[511] == 0xAA;
-    let entries: Vec<&[u8]> = (0..4).map(|i| &mbr[446 + 16 * i..462 + 16 * i]).collect();
+    let entries: [&[u8]; 4] = [
+        &mbr[446..462],
+        &mbr[462..478],
+        &mbr[478..494],
+        &mbr[494..510],
+    ];
     let valid_mbr = has_sig && entries.iter().all(|e| e[0] == 0 || e[0] == 0x80);
     let protective = valid_mbr && entries.iter().any(|e| e[4] == 0xEE);
     if protective || (!valid_mbr && &mbr[512..520] == b"EFI PART") {
@@ -182,8 +188,8 @@ pub fn read_partitions<D: ByteSource + ?Sized>(dev: &D) -> Result<Vec<Partition>
 
 fn mbr_part<D: ByteSource + ?Sized>(dev: &D, index: u32, ty: u8, start: u64, count: u64, boot: bool, total: u64) -> Partition {
     let count = count.min(total - start);
-    let offset = start * SECTOR;
-    let len = count * SECTOR;
+    let offset = start.saturating_mul(SECTOR);
+    let len = count.saturating_mul(SECTOR);
     Partition {
         index,
         scheme: Scheme::Mbr,
@@ -199,26 +205,37 @@ fn mbr_part<D: ByteSource + ?Sized>(dev: &D, index: u32, ty: u8, start: u64, cou
 
 fn ebr_chain<D: ByteSource + ?Sized>(dev: &D, ext: u64, total: u64, logical: &mut u32, out: &mut Vec<Partition>) -> Result<()> {
     let mut ebr = ext;
+    let mut s = [0u8; 512];
     for _ in 0..128 {
         if ebr >= total {
             break;
         }
-        let s = read_padded(dev, ebr * SECTOR, 512)?;
+        let Some(ebr_off) = ebr.checked_mul(SECTOR) else {
+            break;
+        };
+        read_padded_into(dev, ebr_off, &mut s)?;
         if s[510] != 0x55 || s[511] != 0xAA {
             break;
         }
         let a = &s[446..462];
         let b = &s[462..478];
         let (ty, start, count) = (a[4], le32(a, 8) as u64, le32(a, 12) as u64);
-        if ty != 0 && count > 0 && ebr + start < total {
-            out.push(mbr_part(dev, *logical, ty, ebr + start, count, a[0] == 0x80, total));
-            *logical += 1;
+        if ty != 0 && count > 0 {
+            if let Some(part_start) = ebr.checked_add(start) {
+                if part_start < total {
+                    out.push(mbr_part(dev, *logical, ty, part_start, count, a[0] == 0x80, total));
+                    *logical += 1;
+                }
+            }
         }
         let next = le32(b, 8) as u64;
         if !matches!(b[4], 0x05 | 0x0F | 0x85) || next == 0 {
             break;
         }
-        ebr = ext + next;
+        let Some(next_ebr) = ext.checked_add(next) else {
+            break;
+        };
+        ebr = next_ebr;
     }
     Ok(())
 }
@@ -235,8 +252,13 @@ fn gpt<D: ByteSource + ?Sized>(dev: &D) -> Result<Vec<Partition>> {
         if e.first() > e.last() || e.first() >= total {
             continue;
         }
-        let offset = e.first() * SECTOR;
-        let len = (e.last().min(total - 1) - e.first() + 1) * SECTOR;
+        let Some(offset) = e.first().checked_mul(SECTOR) else {
+            continue;
+        };
+        let sectors = e.last().min(total - 1) - e.first() + 1;
+        let Some(len) = sectors.checked_mul(SECTOR) else {
+            continue;
+        };
         let raw = &e.raw;
         let attrs = u64::from_le_bytes(raw[48..56].try_into().unwrap());
         let name = utf16le_z(&raw[56..raw.len().min(128)]);
@@ -254,17 +276,6 @@ fn gpt<D: ByteSource + ?Sized>(dev: &D) -> Result<Vec<Partition>> {
         });
     }
     Ok(out)
-}
-
-fn utf16le_z(b: &[u8]) -> String {
-    let mut be: Vec<u8> = Vec::new();
-    for c in b.chunks_exact(2) {
-        if c == [0, 0] {
-            break;
-        }
-        be.extend_from_slice(&[c[1], c[0]]);
-    }
-    utf16be(&be)
 }
 
 fn mbr_label(t: u8) -> &'static str {
@@ -330,7 +341,8 @@ pub fn probe_filesystem<D: ByteSource + ?Sized>(src: &D, offset: u64, len: u64) 
 }
 
 fn probe<D: ByteSource + ?Sized>(s: &D) -> Result<FsKind> {
-    let b = read_padded(s, 0, 4096)?;
+    let mut b = [0u8; 4096];
+    read_padded_into(s, 0, &mut b)?;
     if b.starts_with(b"LUKS\xba\xbe") {
         return Ok(FsKind::Luks);
     }
@@ -372,7 +384,9 @@ fn probe<D: ByteSource + ?Sized>(s: &D) -> Result<FsKind> {
     if &b[4086..4096] == b"SWAPSPACE2" || &b[4086..4096] == b"SWAP-SPACE" {
         return Ok(FsKind::Swap);
     }
-    if &read_padded(s, 65536 + 64, 8)?[..] == b"_BHRfS_M" {
+    let mut btrfs = [0u8; 8];
+    read_padded_into(s, 65536 + 64, &mut btrfs)?;
+    if &btrfs == b"_BHRfS_M" {
         return Ok(FsKind::Btrfs);
     }
     if crate::udf::detect(s)? {
@@ -405,7 +419,8 @@ fn fat_kind(b: &[u8]) -> Option<FsKind> {
         n => n as u64,
     };
     let root_secs = (root_ents * 32).div_ceil(bps);
-    let data = total.checked_sub(rsvd + nfats * fatsz + root_secs)?;
+    let overhead = rsvd.checked_add(nfats.checked_mul(fatsz)?)?.checked_add(root_secs)?;
+    let data = total.checked_sub(overhead)?;
     let clusters = data / spc;
     Some(if clusters < 4085 {
         FsKind::Fat12
