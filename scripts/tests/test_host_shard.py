@@ -467,7 +467,7 @@ class TestHostShardPartitionAndBaseline(unittest.TestCase):
         zebra_dir, _ = ws["zebra-satin"]
         sim_model = (zebra_dir / "tests" / "sim_model.rs").read_text(encoding="utf-8")
         self.assertIn("fn greedy_batch_16_matches_sequential_on_simulated_gpu()", sim_model)
-        self.assertIn("assert_eq!(res2.ran, 6);", sim_model)
+        self.assertIn("assert_eq!(res2.ran, stop_idx + 1);", sim_model)
         self.assertNotIn("-p zebra-satin", all_cmds)
         self.assertNotIn("--skip", all_cmds)
 
