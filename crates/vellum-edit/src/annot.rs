@@ -1,8 +1,8 @@
 //! Markup annotations (12.5.6): highlight, underline, strikeout, squiggly, sticky note, free
 //! text and ink, each with a generated normal appearance stream (`/AP /N`).
 
-use crate::cos::{fmt_num as n, Dict, ObjId, Object, Stream};
-use crate::text::{content_string, decode_text, encode_text, wrap, PdfDate};
+use crate::cos::{fmt_num as n, push_fmt_num_str as pn, Dict, ObjId, Object, Stream};
+use crate::text::{decode_text, encode_text, push_content_string, wrap, PdfDate};
 use crate::{rect_obj, rect_of, Editor, Error};
 
 /// Colour, opacity and the markup metadata shared by every kind.
@@ -208,25 +208,37 @@ impl Editor {
                 ops.push_str("/GS0 gs\n");
                 if kind == 0 {
                     gs.set(b"BM", Object::name("Multiply"));
-                    ops.push_str(&format!("{} {} {} rg\n", n(r), n(g), n(b)));
-                    for q in &rects { ops.push_str(&format!("{} {} {} {} re f\n", n(q[0]), n(q[1]), n(q[2] - q[0]), n(q[3] - q[1]))); }
+                    ops.reserve(32 + rects.len() * 40);
+                    pn(&mut ops, r); ops.push(' '); pn(&mut ops, g); ops.push(' '); pn(&mut ops, b); ops.push_str(" rg\n");
+                    for q in &rects {
+                        pn(&mut ops, q[0]); ops.push(' '); pn(&mut ops, q[1]); ops.push(' ');
+                        pn(&mut ops, q[2] - q[0]); ops.push(' '); pn(&mut ops, q[3] - q[1]); ops.push_str(" re f\n");
+                    }
                 } else {
-                    ops.push_str(&format!("{} {} {} RG {} {} {} rg\n", n(r), n(g), n(b), n(r), n(g), n(b)));
+                    ops.reserve(48 + rects.len() * 48);
+                    pn(&mut ops, r); ops.push(' '); pn(&mut ops, g); ops.push(' '); pn(&mut ops, b); ops.push_str(" RG ");
+                    pn(&mut ops, r); ops.push(' '); pn(&mut ops, g); ops.push(' '); pn(&mut ops, b); ops.push_str(" rg\n");
                     for q in &rects {
                         let h = q[3] - q[1];
                         let t = (h / 14.0).max(0.6);
                         match kind {
-                            1 => ops.push_str(&format!("{} {} {} {} re f\n", n(q[0]), n(q[1] + h * 0.04), n(q[2] - q[0]), n(t))),
-                            2 => ops.push_str(&format!("{} {} {} {} re f\n", n(q[0]), n(q[1] + h * 0.42), n(q[2] - q[0]), n(t))),
+                            1 => {
+                                pn(&mut ops, q[0]); ops.push(' '); pn(&mut ops, q[1] + h * 0.04); ops.push(' ');
+                                pn(&mut ops, q[2] - q[0]); ops.push(' '); pn(&mut ops, t); ops.push_str(" re f\n");
+                            }
+                            2 => {
+                                pn(&mut ops, q[0]); ops.push(' '); pn(&mut ops, q[1] + h * 0.42); ops.push(' ');
+                                pn(&mut ops, q[2] - q[0]); ops.push(' '); pn(&mut ops, t); ops.push_str(" re f\n");
+                            }
                             _ => {
                                 let (amp, step) = ((h / 16.0).max(0.8), (h / 8.0).max(2.0));
                                 let y = q[1] + h * 0.06 + amp;
-                                ops.push_str(&format!("{} w {} {} m\n", n(t), n(q[0]), n(y)));
+                                pn(&mut ops, t); ops.push_str(" w "); pn(&mut ops, q[0]); ops.push(' '); pn(&mut ops, y); ops.push_str(" m\n");
                                 let mut x = q[0];
                                 let mut up = true;
                                 while x < q[2] {
                                     x = (x + step).min(q[2]);
-                                    ops.push_str(&format!("{} {} l\n", n(x), n(if up { y + amp } else { y - amp })));
+                                    pn(&mut ops, x); ops.push(' '); pn(&mut ops, if up { y + amp } else { y - amp }); ops.push_str(" l\n");
                                     up = !up;
                                 }
                                 ops.push_str("S\n");
@@ -274,8 +286,12 @@ impl Editor {
                 for (i, line) in wrap(text, size, w - 4.0).iter().enumerate() {
                     let y = fr[3] - 2.0 - size * 0.9 - lead * i as f64;
                     if y < fr[1] - size { break; }
-                    ops.push_str(&format!("1 0 0 1 {} {} Tm ", n(fr[0] + 2.0), n(y)));
-                    ops.push_str(&String::from_utf8_lossy(&content_string(line)));
+                    ops.push_str("1 0 0 1 ");
+                    pn(&mut ops, fr[0] + 2.0);
+                    ops.push(' ');
+                    pn(&mut ops, y);
+                    ops.push_str(" Tm ");
+                    push_content_string(&mut ops, line);
                     ops.push_str(" Tj\n");
                 }
                 ops.push_str("ET\n");
@@ -289,11 +305,19 @@ impl Editor {
                 d.set(b"BS", Dict::new().with(b"W", width));
                 let pts: Vec<[f64; 4]> = strokes.iter().flat_map(|s| s.iter().map(|p| [p.0, p.1, p.0, p.1])).collect();
                 rect = bbox(&pts, width / 2.0 + 1.0);
-                ops.push_str(&format!("/GS0 gs {} {} {} RG {} w 1 J 1 j\n", n(r), n(g), n(b), n(width)));
+                let total_pts: usize = strokes.iter().map(|s| s.len()).sum();
+                ops.reserve(48 + total_pts * 20);
+                ops.push_str("/GS0 gs ");
+                pn(&mut ops, r); ops.push(' '); pn(&mut ops, g); ops.push(' '); pn(&mut ops, b);
+                ops.push_str(" RG "); pn(&mut ops, width); ops.push_str(" w 1 J 1 j\n");
                 for s in strokes {
-                    ops.push_str(&format!("{} {} m\n", n(s[0].0), n(s[0].1)));
-                    if s.len() == 1 { ops.push_str(&format!("{} {} l\n", n(s[0].0), n(s[0].1))); }
-                    for p in &s[1..] { ops.push_str(&format!("{} {} l\n", n(p.0), n(p.1))); }
+                    pn(&mut ops, s[0].0); ops.push(' '); pn(&mut ops, s[0].1); ops.push_str(" m\n");
+                    if s.len() == 1 {
+                        pn(&mut ops, s[0].0); ops.push(' '); pn(&mut ops, s[0].1); ops.push_str(" l\n");
+                    }
+                    for p in &s[1..] {
+                        pn(&mut ops, p.0); ops.push(' '); pn(&mut ops, p.1); ops.push_str(" l\n");
+                    }
                     ops.push_str("S\n");
                 }
             }
@@ -405,7 +429,7 @@ impl Editor {
     }
 
     /// The page's annotation array and, if it is an indirect object, its id.
-    fn annots_array(&self, pid: ObjId) -> (Vec<Object>, Option<ObjId>) {
+    pub(crate) fn annots_array(&self, pid: ObjId) -> (Vec<Object>, Option<ObjId>) {
         let page = self.get_dict(pid).unwrap_or_default();
         match page.get(b"Annots") {
             Some(Object::Ref(r)) => (self.get(*r).and_then(|o| o.as_array().cloned()).unwrap_or_default(), Some(*r)),

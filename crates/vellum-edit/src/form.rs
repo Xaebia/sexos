@@ -1,14 +1,18 @@
 //! Interactive forms (12.7): listing fields, setting values with regenerated appearance
 //! streams, and a read-only view of signature fields.
 
-use crate::cos::{fmt_num as n, Dict, ObjId, Object, Stream};
-use crate::text::{content_string, decode_text, encode_text, text_width, wrap};
+use std::collections::HashMap;
+
+use crate::cos::{fmt_num as n, push_fmt_num_str as pn, Dict, ObjId, Object, Stream};
+use crate::text::{decode_text, encode_text, push_content_string, text_width, wrap};
 use crate::{rect_obj, rect_of, Editor, Error};
 
 fn find_once(data: &[u8], needle: &[u8]) -> Result<usize, Error> {
-    let mut found = data.windows(needle.len()).enumerate().filter(|(_, window)| *window == needle);
-    let at = found.next().map(|(at, _)| at).ok_or(Error::Malformed("signature placeholder missing"))?;
-    if found.next().is_some() { return Err(Error::Malformed("signature placeholder is ambiguous")); }
+    let at = crate::parse::find(data, needle)
+        .ok_or(Error::Malformed("signature placeholder missing"))?;
+    if at + 1 <= data.len() && crate::parse::find(&data[at + 1..], needle).is_some() {
+        return Err(Error::Malformed("signature placeholder is ambiguous"));
+    }
     Ok(at)
 }
 
@@ -336,7 +340,12 @@ impl Editor {
 
     /// Every terminal field of the AcroForm, in tree order.
     pub fn fields(&self) -> Result<Vec<FieldInfo>, Error> {
-        Ok(self.field_nodes().iter().map(|n| self.field_info(n)).collect())
+        let mut annot_pages: Option<HashMap<u32, usize>> = None;
+        Ok(self
+            .field_nodes()
+            .iter()
+            .map(|n| self.field_info(n, &mut annot_pages))
+            .collect())
     }
 
     /// Signature fields with their stored signer data (not cryptographically verified).
@@ -455,7 +464,8 @@ impl Editor {
     pub fn set_field(&mut self, name: &str, value: FieldValue) -> Result<(), Error> {
         let nodes = self.field_nodes();
         let node = nodes.iter().find(|n| n.name == name).ok_or_else(|| Error::NoSuchField(name.into()))?;
-        let info = self.field_info(node);
+        let mut annot_pages = None;
+        let info = self.field_info(node, &mut annot_pages);
         if info.read_only || info.kind == FieldKind::Signature {
             return Err(Error::ReadOnly(name.into()));
         }
@@ -578,11 +588,11 @@ impl Editor {
             (None, _) => prefix.to_string(),
         };
         let kids: Vec<ObjId> = self.lookup(&d, b"Kids").and_then(|o| o.as_array().map(|a| a.iter().filter_map(Object::as_ref).collect())).unwrap_or_default();
-        let kid_fields: Vec<ObjId> = kids.iter().copied().filter(|k| self.get_dict(*k).is_some_and(|kd| kd.get(b"T").is_some())).collect();
-        if kid_fields.is_empty() {
-            let mut widgets: Vec<ObjId> = kids.clone();
+        let has_kid_fields = kids.iter().any(|k| self.get_dict(*k).is_some_and(|kd| kd.get(b"T").is_some()));
+        if !has_kid_fields {
+            let mut widgets: Vec<ObjId> = kids;
             if widgets.is_empty() && d.get(b"Subtype").and_then(Object::as_name) == Some(b"Widget") { widgets.push(id); }
-            if widgets.is_empty() && kids.is_empty() && d.get(b"Rect").is_some() { widgets.push(id); }
+            if widgets.is_empty() && d.get(b"Rect").is_some() { widgets.push(id); }
             out.push(Node { id, name, inh, widgets });
         } else {
             for k in kids { self.walk(k, &name, &inh, out, seen, depth + 1); }
@@ -605,7 +615,25 @@ impl Editor {
         states
     }
 
-    fn field_info(&self, node: &Node) -> FieldInfo {
+    fn annot_page_index(&self, widget_num: u32, cache: &mut Option<HashMap<u32, usize>>) -> Option<usize> {
+        let map = cache.get_or_insert_with(|| {
+            let mut m = HashMap::new();
+            for page_idx in 0..self.page_count() {
+                if let Ok(pid) = self.page_id(page_idx) {
+                    let (arr, _) = self.annots_array(pid);
+                    for entry in &arr {
+                        if let Some(r) = entry.as_ref() {
+                            m.entry(r.0).or_insert(page_idx);
+                        }
+                    }
+                }
+            }
+            m
+        });
+        map.get(&widget_num).copied()
+    }
+
+    fn field_info(&self, node: &Node, annot_pages: &mut Option<HashMap<u32, usize>>) -> FieldInfo {
         let ff = node.inh.ff;
         let kind = match node.inh.ft.as_deref() {
             Some(b"Tx") => FieldKind::Text {
@@ -641,8 +669,11 @@ impl Editor {
             let on = self.widget_states(&wd);
             for s in &on { if !states.contains(s) { states.push(s.clone()); } }
             widget_states.push(on);
-            let page = wd.get(b"P").and_then(Object::as_ref).and_then(|p| self.page_index(p))
-                .or_else(|| (0..self.page_count()).find(|&i| self.annotations(i).map(|a| a.iter().any(|x| x.id.map(|i| i.0) == Some(w.0))).unwrap_or(false)));
+            let page = wd
+                .get(b"P")
+                .and_then(Object::as_ref)
+                .and_then(|p| self.page_index(p))
+                .or_else(|| self.annot_page_index(w.0, annot_pages));
             widgets.push((*w, page, self.lookup(&wd, b"Rect").and_then(|r| rect_of(&r)).unwrap_or_default()));
         }
         let v = node.inh.v.as_ref().map(|v| self.resolve(v));
@@ -728,8 +759,14 @@ impl Editor {
 
     fn frame(w: f64, h: f64, bg: Option<[f64; 3]>, bc: Option<[f64; 3]>) -> String {
         let mut s = String::new();
-        if let Some(c) = bg { s.push_str(&format!("{} {} {} rg 0 0 {} {} re f\n", n(c[0]), n(c[1]), n(c[2]), n(w), n(h))); }
-        if let Some(c) = bc { s.push_str(&format!("{} {} {} RG 1 w 0.5 0.5 {} {} re S\n", n(c[0]), n(c[1]), n(c[2]), n(w - 1.0), n(h - 1.0))); }
+        if let Some(c) = bg {
+            pn(&mut s, c[0]); s.push(' '); pn(&mut s, c[1]); s.push(' '); pn(&mut s, c[2]);
+            s.push_str(" rg 0 0 "); pn(&mut s, w); s.push(' '); pn(&mut s, h); s.push_str(" re f\n");
+        }
+        if let Some(c) = bc {
+            pn(&mut s, c[0]); s.push(' '); pn(&mut s, c[1]); s.push(' '); pn(&mut s, c[2]);
+            s.push_str(" RG 1 w 0.5 0.5 "); pn(&mut s, w - 1.0); s.push(' '); pn(&mut s, h - 1.0); s.push_str(" re S\n");
+        }
         s
     }
 
@@ -779,16 +816,18 @@ impl Editor {
         if password { text = "*".repeat(text.chars().count()); }
         let mut ops = Self::frame(w, h, bg, bc);
         ops.push_str("/Tx BMC\nq 1 1 ");
-        ops.push_str(&format!("{} {} re W n\nBT /Helv ", n(w - 2.0), n(h - 2.0)));
+        pn(&mut ops, w - 2.0); ops.push(' '); pn(&mut ops, h - 2.0); ops.push_str(" re W n\nBT /Helv ");
         if multiline {
             if size <= 0.0 { size = 10.0f64.min(h - 4.0).max(4.0); }
-            ops.push_str(&format!("{} Tf {}\n", n(size), color));
+            pn(&mut ops, size); ops.push_str(" Tf "); ops.push_str(&color); ops.push('\n');
             let lead = size * 1.15;
             for (i, line) in wrap(&text, size, w - 4.0).iter().enumerate() {
                 let y = h - 2.0 - size * 0.9 - lead * i as f64;
                 if y < -size { break; }
                 let x = align(q, w, text_width(line, size));
-                ops.push_str(&format!("1 0 0 1 {} {} Tm {} Tj\n", n(x), n(y), String::from_utf8_lossy(&content_string(line))));
+                ops.push_str("1 0 0 1 "); pn(&mut ops, x); ops.push(' '); pn(&mut ops, y); ops.push_str(" Tm ");
+                push_content_string(&mut ops, line);
+                ops.push_str(" Tj\n");
             }
         } else {
             if size <= 0.0 {
@@ -796,20 +835,25 @@ impl Editor {
                 let tw = text_width(&text, size);
                 if tw > w - 4.0 && tw > 0.0 { size = (size * (w - 4.0) / tw).max(4.0); }
             }
-            ops.push_str(&format!("{} Tf {}\n", n(size), color));
+            pn(&mut ops, size); ops.push_str(" Tf "); ops.push_str(&color); ops.push('\n');
             let y = (h - size) / 2.0 + size * 0.22;
             match (comb, max_len) {
                 (true, Some(m)) if m > 0 => {
                     let cell = w / m as f64;
+                    let mut cbuf = [0u8; 4];
                     for (i, c) in text.chars().enumerate() {
-                        let cs = c.to_string();
-                        let x = cell * i as f64 + (cell - text_width(&cs, size)) / 2.0;
-                        ops.push_str(&format!("1 0 0 1 {} {} Tm {} Tj\n", n(x), n(y), String::from_utf8_lossy(&content_string(&cs))));
+                        let cs = c.encode_utf8(&mut cbuf);
+                        let x = cell * i as f64 + (cell - text_width(cs, size)) / 2.0;
+                        ops.push_str("1 0 0 1 "); pn(&mut ops, x); ops.push(' '); pn(&mut ops, y); ops.push_str(" Tm ");
+                        push_content_string(&mut ops, cs);
+                        ops.push_str(" Tj\n");
                     }
                 }
                 _ => {
                     let x = align(q, w, text_width(&text, size));
-                    ops.push_str(&format!("1 0 0 1 {} {} Tm {} Tj\n", n(x), n(y), String::from_utf8_lossy(&content_string(&text))));
+                    ops.push_str("1 0 0 1 "); pn(&mut ops, x); ops.push(' '); pn(&mut ops, y); ops.push_str(" Tm ");
+                    push_content_string(&mut ops, &text);
+                    ops.push_str(" Tj\n");
                 }
             }
         }
@@ -827,13 +871,19 @@ impl Editor {
         if size <= 0.0 { size = 10.0; }
         let lead = size * 1.15;
         let mut ops = Self::frame(w, h, bg, bc);
-        ops.push_str(&format!("/Tx BMC\nq 1 1 {} {} re W n\n", n(w - 2.0), n(h - 2.0)));
+        ops.push_str("/Tx BMC\nq 1 1 "); pn(&mut ops, w - 2.0); ops.push(' '); pn(&mut ops, h - 2.0); ops.push_str(" re W n\n");
         for (i, (_, disp)) in options.iter().enumerate() {
             let top = h - 1.0 - lead * i as f64;
             if top < 0.0 { break; }
             let sel = selected.contains(disp);
-            if sel { ops.push_str(&format!("0.6 0.75 0.95 rg 1 {} {} {} re f\n", n(top - lead), n(w - 2.0), n(lead))); }
-            ops.push_str(&format!("BT /Helv {} Tf {} 1 0 0 1 2 {} Tm {} Tj ET\n", n(size), color, n(top - size * 0.95), String::from_utf8_lossy(&content_string(disp))));
+            if sel {
+                ops.push_str("0.6 0.75 0.95 rg 1 "); pn(&mut ops, top - lead); ops.push(' ');
+                pn(&mut ops, w - 2.0); ops.push(' '); pn(&mut ops, lead); ops.push_str(" re f\n");
+            }
+            ops.push_str("BT /Helv "); pn(&mut ops, size); ops.push_str(" Tf "); ops.push_str(&color);
+            ops.push_str(" 1 0 0 1 2 "); pn(&mut ops, top - size * 0.95); ops.push_str(" Tm ");
+            push_content_string(&mut ops, disp);
+            ops.push_str(" Tj ET\n");
         }
         ops.push_str("Q\nEMC\n");
         let ap = self.put_appearance(wid, w, h, ops, Some(helv));
