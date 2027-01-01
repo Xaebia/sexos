@@ -18,8 +18,8 @@
 
 use crate::cell::{self, Access, Cell, PAGE};
 use crate::process::{Host, WinProcess};
-use crate::window::{read_cstr, win64_arg};
-use alloc::collections::BTreeMap;
+use crate::window::win64_arg;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -389,10 +389,118 @@ pub const VK_ENTRYPOINTS: &[&str] = &[
     "wine_vk_get_device_proc_addr",
 ];
 
-pub fn entrypoint_id(name: &str) -> Option<u32> {
-    VK_ENTRYPOINTS.iter().position(|&n| n == name).map(|i| i as u32)
+const EP_TABLE_SIZE: usize = 512;
+const EP_TABLE_MASK: usize = EP_TABLE_SIZE - 1;
+const EP_EMPTY: u16 = u16::MAX;
+
+const DEV_EXT_TABLE_SIZE: usize = 64;
+const DEV_EXT_TABLE_MASK: usize = DEV_EXT_TABLE_SIZE - 1;
+
+const fn fnv1a_bytes(b: &[u8]) -> u32 {
+    let mut h: u32 = 0x811C_9DC5;
+    let mut i = 0;
+    while i < b.len() {
+        h ^= b[i] as u32;
+        h = h.wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    h
 }
 
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn starts_with_bytes(a: &[u8], prefix: &[u8]) -> bool {
+    if a.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if a[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const EP_HASH_TABLE: [u16; EP_TABLE_SIZE] = {
+    let mut tbl = [EP_EMPTY; EP_TABLE_SIZE];
+    let mut i = 0;
+    while i < VK_ENTRYPOINTS.len() {
+        let mut slot = (fnv1a_bytes(VK_ENTRYPOINTS[i].as_bytes()) as usize) & EP_TABLE_MASK;
+        while tbl[slot] != EP_EMPTY {
+            slot = (slot + 1) & EP_TABLE_MASK;
+        }
+        tbl[slot] = i as u16;
+        i += 1;
+    }
+    tbl
+};
+
+const DEV_EXT_HASH_TABLE: [u16; DEV_EXT_TABLE_SIZE] = {
+    let mut tbl = [EP_EMPTY; DEV_EXT_TABLE_SIZE];
+    let mut i = 0;
+    while i < DEVICE_EXTENSIONS.len() {
+        let mut slot = (fnv1a_bytes(DEVICE_EXTENSIONS[i].0.as_bytes()) as usize) & DEV_EXT_TABLE_MASK;
+        while tbl[slot] != EP_EMPTY {
+            slot = (slot + 1) & DEV_EXT_TABLE_MASK;
+        }
+        tbl[slot] = i as u16;
+        i += 1;
+    }
+    tbl
+};
+
+#[inline]
+fn is_device_ext_supported(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut slot = (fnv1a_bytes(bytes) as usize) & DEV_EXT_TABLE_MASK;
+    loop {
+        let idx = DEV_EXT_HASH_TABLE[slot];
+        if idx == EP_EMPTY {
+            return false;
+        }
+        if DEVICE_EXTENSIONS[idx as usize].0.as_bytes() == bytes {
+            return true;
+        }
+        slot = (slot + 1) & DEV_EXT_TABLE_MASK;
+    }
+}
+
+#[inline]
+fn is_instance_ext_supported(name: &str) -> bool {
+    INSTANCE_EXTENSIONS.iter().any(|&(ext, _)| ext == name)
+}
+
+#[inline]
+pub fn entrypoint_id(name: &str) -> Option<u32> {
+    let bytes = name.as_bytes();
+    let mut slot = (fnv1a_bytes(bytes) as usize) & EP_TABLE_MASK;
+    loop {
+        let idx = EP_HASH_TABLE[slot];
+        if idx == EP_EMPTY {
+            return None;
+        }
+        if VK_ENTRYPOINTS[idx as usize].as_bytes() == bytes {
+            return Some(idx as u32);
+        }
+        slot = (slot + 1) & EP_TABLE_MASK;
+    }
+}
+
+#[inline]
 pub fn entrypoint_va(name: &str) -> Option<u64> {
     entrypoint_id(name).map(|id| VK_TRAMP_VA + (id as u64) * VK_TRAMP_STRIDE)
 }
@@ -424,15 +532,209 @@ pub enum HandleKind {
     QueryPool,
 }
 
-/// Bidirectional guest <-> host handle translator.
+trait FlatKey: Copy + Eq {
+    fn flat_hash(self) -> u64;
+}
+
+impl FlatKey for u64 {
+    #[inline]
+    fn flat_hash(self) -> u64 {
+        let mut z = self.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z ^= z >> 32;
+        z
+    }
+}
+
+impl FlatKey for (HandleKind, u64) {
+    #[inline]
+    fn flat_hash(self) -> u64 {
+        let mixed = self.1 ^ ((self.0 as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
+        let mut z = mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z ^= z >> 32;
+        z
+    }
+}
+
+/// `#![no_std]` zero-unsafe open-addressed hash map with backward-shift deletion.
+/// Allocates lazily on first insert and never accumulates tombstones under lifecycle churn.
+struct FlatMap<K: FlatKey, V> {
+    entries: Vec<Option<(K, V)>>,
+    len: usize,
+}
+
+impl<K: FlatKey, V> Default for FlatMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K: FlatKey, V> FlatMap<K, V> {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn clear(&mut self) {
+        for slot in &mut self.entries {
+            *slot = None;
+        }
+        self.len = 0;
+    }
+
+    fn grow(&mut self, new_cap: usize) {
+        let mut new_entries: Vec<Option<(K, V)>> = Vec::with_capacity(new_cap);
+        new_entries.resize_with(new_cap, || None);
+        let mask = new_cap - 1;
+        for slot in self.entries.drain(..) {
+            if let Some((k, v)) = slot {
+                let mut idx = (k.flat_hash() as usize) & mask;
+                while new_entries[idx].is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                new_entries[idx] = Some((k, v));
+            }
+        }
+        self.entries = new_entries;
+    }
+
+    #[inline]
+    fn ensure_capacity_for_insert(&mut self) {
+        let cap = self.entries.len();
+        if cap == 0 {
+            self.grow(16);
+        } else if (self.len + 1) * 4 >= cap * 3 {
+            self.grow(cap * 2);
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &K) -> Option<&V> {
+        let cap = self.entries.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = (key.flat_hash() as usize) & mask;
+        loop {
+            match &self.entries[idx] {
+                Some((k, v)) if k == key => return Some(v),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let cap = self.entries.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = (key.flat_hash() as usize) & mask;
+        loop {
+            match &self.entries[idx] {
+                Some((k, _)) if k == key => {
+                    return self.entries[idx].as_mut().map(|(_, v)| v);
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+
+    #[inline]
+    fn insert(&mut self, key: K, val: V) -> Option<V> {
+        self.ensure_capacity_for_insert();
+        let mask = self.entries.len() - 1;
+        let mut idx = (key.flat_hash() as usize) & mask;
+        loop {
+            match &mut self.entries[idx] {
+                Some((k, v)) if *k == key => return Some(core::mem::replace(v, val)),
+                Some(_) => idx = (idx + 1) & mask,
+                slot @ None => {
+                    *slot = Some((key, val));
+                    self.len += 1;
+                    return None;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let cap = self.entries.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = (key.flat_hash() as usize) & mask;
+        loop {
+            match &self.entries[idx] {
+                Some((k, _)) if k == key => {
+                    let removed = self.entries[idx].take().map(|(_, v)| v);
+                    self.len -= 1;
+                    // Backward-shift deletion preserves linear-probe invariants with zero tombstones.
+                    let mut hole = idx;
+                    let mut scan = (idx + 1) & mask;
+                    while let Some((sk, _)) = &self.entries[scan] {
+                        let home = (sk.flat_hash() as usize) & mask;
+                        let dist_hole = hole.wrapping_sub(home) & mask;
+                        let dist_scan = scan.wrapping_sub(home) & mask;
+                        if dist_hole < dist_scan {
+                            self.entries[hole] = self.entries[scan].take();
+                            hole = scan;
+                        }
+                        scan = (scan + 1) & mask;
+                    }
+                    return removed;
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    fn keys(&self) -> impl Iterator<Item = K> + '_ {
+        self.entries.iter().filter_map(|slot| slot.as_ref().map(|(k, _)| *k))
+    }
+}
+
+const MAX_DISP_SLOTS: usize = ((VK_HANDLE_PAGES * PAGE) / 16) as usize;
+const NON_DISP_MAGIC: u64 = 0x5E00_0000_0000_0000;
+const NON_DISP_SLOT_MASK: u64 = 0x00FF_FFFF;
+const NON_DISP_GEN_MASK: u32 = 0x00FF_FFFF;
+const MAX_NON_DISP_SLOTS: usize = 0x0100_0000;
+
+#[derive(Clone, Copy)]
+struct NonDispSlot {
+    host: u64,
+    gen: u32,
+    kind: HandleKind,
+    alive: bool,
+}
+
+/// Bidirectional guest <-> host handle translator backed by O(1) dense generational slot tables.
 #[derive(Default)]
 pub struct HandleMap {
-    next_slot: u64,
-    next_non_disp: u64,
-    disp_g2h: BTreeMap<u64, (HandleKind, u64)>,
-    disp_h2g: BTreeMap<(HandleKind, u64), u64>,
-    non_g2h: BTreeMap<u64, (HandleKind, u64)>,
-    non_h2g: BTreeMap<(HandleKind, u64), u64>,
+    disp_slots: Vec<Option<(HandleKind, u64)>>,
+    free_disp_slots: VecDeque<u16>,
+    disp_h2g: FlatMap<(HandleKind, u64), u64>,
+    non_slots: Vec<NonDispSlot>,
+    free_non_slots: Vec<u32>,
+    non_h2g: FlatMap<(HandleKind, u64), u64>,
 }
 
 impl HandleMap {
@@ -454,31 +756,55 @@ impl HandleMap {
             cell.map(VK_HANDLE_VA, VK_HANDLE_PAGES, Access::USER_RW).ok()?;
             *handles_mapped = true;
         }
-        let slot = self.next_slot;
-        if slot * 16 + 16 > VK_HANDLE_PAGES * PAGE {
+        let (slot, recycled) = if self.disp_slots.len() < MAX_DISP_SLOTS {
+            (self.disp_slots.len(), false)
+        } else if let Some(free_slot) = self.free_disp_slots.pop_front() {
+            (free_slot as usize, true)
+        } else {
             return None;
-        }
-        self.next_slot += 1;
-        let guest_va = VK_HANDLE_VA + slot * 16;
+        };
+        let guest_va = VK_HANDLE_VA + (slot as u64) * 16;
         let mut block = [0u8; 16];
         block[0..8].copy_from_slice(&VK_ICD_LOADER_MAGIC.to_le_bytes());
         block[8..16].copy_from_slice(&host_handle.to_le_bytes());
-        cell.write_user(guest_va, &block)?;
-        self.disp_g2h.insert(guest_va, (kind, host_handle));
+        if cell.write_user(guest_va, &block).is_none() {
+            if recycled {
+                self.free_disp_slots.push_front(slot as u16);
+            }
+            return None;
+        }
+        if recycled {
+            self.disp_slots[slot] = Some((kind, host_handle));
+        } else {
+            self.disp_slots.push(Some((kind, host_handle)));
+        }
         self.disp_h2g.insert((kind, host_handle), guest_va);
         Some(guest_va)
     }
 
+    #[inline]
     pub fn get_dispatchable(&self, guest: u64, expected: HandleKind) -> Option<u64> {
-        let &(k, h) = self.disp_g2h.get(&guest)?;
+        let delta = guest.wrapping_sub(VK_HANDLE_VA);
+        if delta >= VK_HANDLE_PAGES * PAGE || (delta & 15) != 0 {
+            return None;
+        }
+        let (k, h) = (*self.disp_slots.get((delta >> 4) as usize)?)?;
         (k == expected).then_some(h)
     }
 
     pub fn remove_dispatchable(&mut self, guest: u64, expected: HandleKind) -> Option<u64> {
-        let &(k, _) = self.disp_g2h.get(&guest)?;
-        if k != expected { return None; }
-        let (k, h) = self.disp_g2h.remove(&guest)?;
+        let delta = guest.wrapping_sub(VK_HANDLE_VA);
+        if delta >= VK_HANDLE_PAGES * PAGE || (delta & 15) != 0 {
+            return None;
+        }
+        let slot = (delta >> 4) as usize;
+        let (k, h) = (*self.disp_slots.get(slot)?)?;
+        if k != expected {
+            return None;
+        }
+        self.disp_slots[slot] = None;
         self.disp_h2g.remove(&(k, h));
+        self.free_disp_slots.push_back(slot as u16);
         Some(h)
     }
 
@@ -489,23 +815,60 @@ impl HandleMap {
         if let Some(&existing) = self.non_h2g.get(&(kind, host_handle)) {
             return existing;
         }
-        self.next_non_disp += 1;
-        let token = 0x5E00_0000_0000_0000u64 | (((kind as u64) + 1) << 40) | self.next_non_disp;
-        self.non_g2h.insert(token, (kind, host_handle));
+        let (slot_idx, gen) = if let Some(idx) = self.free_non_slots.pop() {
+            let slot = &mut self.non_slots[idx as usize];
+            slot.host = host_handle;
+            slot.kind = kind;
+            slot.alive = true;
+            (idx as u64, slot.gen)
+        } else {
+            if self.non_slots.len() >= MAX_NON_DISP_SLOTS {
+                return 0;
+            }
+            let idx = self.non_slots.len() as u64;
+            let gen = 1u32;
+            self.non_slots.push(NonDispSlot {
+                host: host_handle,
+                gen,
+                kind,
+                alive: true,
+            });
+            (idx, gen)
+        };
+        let token = NON_DISP_MAGIC | (((kind as u64) + 1) << 48) | ((gen as u64) << 24) | slot_idx;
         self.non_h2g.insert((kind, host_handle), token);
         token
     }
 
+    #[inline]
     pub fn get_non_dispatchable(&self, guest: u64, expected: HandleKind) -> Option<u64> {
-        let &(k, h) = self.non_g2h.get(&guest)?;
-        (k == expected).then_some(h)
+        let expected_hi = NON_DISP_MAGIC | (((expected as u64) + 1) << 48);
+        if (guest & 0xFFFF_0000_0000_0000) != expected_hi {
+            return None;
+        }
+        let idx = (guest & NON_DISP_SLOT_MASK) as usize;
+        let gen = ((guest >> 24) as u32) & NON_DISP_GEN_MASK;
+        let slot = self.non_slots.get(idx)?;
+        (slot.alive && slot.gen == gen && slot.kind == expected).then_some(slot.host)
     }
 
     pub fn remove_non_dispatchable(&mut self, guest: u64, expected: HandleKind) -> Option<u64> {
-        let &(k, _) = self.non_g2h.get(&guest)?;
-        if k != expected { return None; }
-        let (k, h) = self.non_g2h.remove(&guest)?;
-        self.non_h2g.remove(&(k, h));
+        let expected_hi = NON_DISP_MAGIC | (((expected as u64) + 1) << 48);
+        if (guest & 0xFFFF_0000_0000_0000) != expected_hi {
+            return None;
+        }
+        let idx = (guest & NON_DISP_SLOT_MASK) as usize;
+        let gen = ((guest >> 24) as u32) & NON_DISP_GEN_MASK;
+        let slot = self.non_slots.get_mut(idx)?;
+        if !slot.alive || slot.gen != gen || slot.kind != expected {
+            return None;
+        }
+        let h = slot.host;
+        slot.alive = false;
+        let next_gen = (slot.gen + 1) & NON_DISP_GEN_MASK;
+        slot.gen = if next_gen == 0 { 1 } else { next_gen };
+        self.non_h2g.remove(&(expected, h));
+        self.free_non_slots.push(idx as u32);
         Some(h)
     }
 }
@@ -599,6 +962,19 @@ pub trait VulkanBackend {
         swapchains: &[u64],
         image_indices: &[u32],
     ) -> Vec<(u64, u32, u32, u32, i32)>;
+    fn queue_present_one(
+        &mut self,
+        queue: u64,
+        swapchain: u64,
+        image_index: u32,
+    ) -> (u64, u32, u32, u32, i32) {
+        let scs = [swapchain];
+        let idxs = [image_index];
+        self.queue_present(queue, &scs, &idxs)
+            .into_iter()
+            .next()
+            .unwrap_or((0, 0, 0, image_index, VK_ERROR_OUT_OF_DATE_KHR))
+    }
     fn swapchain_images(&self, dev: u64, swapchain: u64) -> Option<Vec<u64>>;
     fn alloc_object(&mut self, kind: HandleKind, dev: u64, size_hint: u64) -> Result<u64, i32>;
     fn destroy_object(&mut self, kind: HandleKind, handle: u64);
@@ -608,6 +984,7 @@ pub trait VulkanBackend {
     fn signal_semaphore(&mut self, sem: u64, value: u64);
     fn buffer_device_address(&mut self, buf: u64) -> u64;
     fn record_cmd(&mut self, cmd: u64, rec: CmdRecord);
+    fn reset_cmd(&mut self, _cmd: u64) {}
     fn queue_submit(&mut self, queue: u64, cmds: &[u64], fence: u64, signal_sems: &[u64]) -> i32;
     fn pace_after_present(&mut self, _now_us: u64) -> u64 {
         0
@@ -633,12 +1010,12 @@ struct SwapchainState {
 /// Stateful default Vulkan 1.3 + WSI backend forwarding presents to `Host::present_surface`.
 pub struct SexosVulkanBackend {
     next_id: u64,
-    instances: BTreeMap<u64, Vec<String>>,
-    surfaces: BTreeMap<u64, u64>, // host surface -> sex_app::Window surface_id
-    swapchains: BTreeMap<u64, SwapchainState>,
-    fences: BTreeMap<u64, bool>,
-    semaphores: BTreeMap<u64, u64>,
-    bda_addrs: BTreeMap<u64, u64>,
+    instances: FlatMap<u64, Vec<String>>,
+    surfaces: FlatMap<u64, u64>, // host surface -> sex_app::Window surface_id
+    swapchains: FlatMap<u64, SwapchainState>,
+    fences: FlatMap<u64, bool>,
+    semaphores: FlatMap<u64, u64>,
+    bda_addrs: FlatMap<u64, u64>,
     pacer: DxvkPacer,
     last_present_mode: u32,
     last_superseded: bool,
@@ -651,12 +1028,12 @@ impl Default for SexosVulkanBackend {
     fn default() -> Self {
         Self {
             next_id: 1,
-            instances: BTreeMap::new(),
-            surfaces: BTreeMap::new(),
-            swapchains: BTreeMap::new(),
-            fences: BTreeMap::new(),
-            semaphores: BTreeMap::new(),
-            bda_addrs: BTreeMap::new(),
+            instances: FlatMap::new(),
+            surfaces: FlatMap::new(),
+            swapchains: FlatMap::new(),
+            fences: FlatMap::new(),
+            semaphores: FlatMap::new(),
+            bda_addrs: FlatMap::new(),
             pacer: DxvkPacer::default(),
             last_present_mode: VK_PRESENT_MODE_FIFO_KHR,
             last_superseded: false,
@@ -668,10 +1045,38 @@ impl Default for SexosVulkanBackend {
 }
 
 impl SexosVulkanBackend {
+    #[inline]
     fn next_handle(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    #[inline]
+    fn present_single(&mut self, sc_h: u64, img_idx: u32) -> (u64, u32, u32, u32, i32) {
+        if let Some(sc) = self.swapchains.get_mut(&sc_h) {
+            if (img_idx as usize) >= sc.images.len() {
+                return (0, 0, 0, img_idx, VK_ERROR_OUT_OF_DATE_KHR);
+            }
+            sc.in_flight_mask &= !(1u8 << (img_idx & 7));
+            self.last_present_mode = sc.present_mode;
+            if sc.present_mode == VK_PRESENT_MODE_MAILBOX_KHR {
+                if sc.pending_mailbox {
+                    self.last_superseded = true;
+                }
+                sc.pending_mailbox = true;
+            } else {
+                sc.pending_mailbox = false;
+            }
+            let surf = sc.surface;
+            let w = sc.width;
+            let h = sc.height;
+            if let Some(&sid) = self.surfaces.get(&surf) {
+                self.presents += 1;
+                return (sid, w, h, img_idx, VK_SUCCESS);
+            }
+        }
+        (0, 0, 0, img_idx, VK_ERROR_OUT_OF_DATE_KHR)
     }
 }
 
@@ -681,7 +1086,7 @@ impl VulkanBackend for SexosVulkanBackend {
         for ext in exts {
             if ext == "VK_KHR_win32_surface" {
                 translated.push(String::from("VK_SEXOS_surface"));
-            } else if INSTANCE_EXTENSIONS.iter().any(|&(name, _)| name == ext) {
+            } else if is_instance_ext_supported(ext) {
                 translated.push(ext.clone());
             } else {
                 return Err(VK_ERROR_EXTENSION_NOT_PRESENT);
@@ -709,7 +1114,7 @@ impl VulkanBackend for SexosVulkanBackend {
 
     fn create_device(&mut self, _phys: u64, exts: &[String]) -> Result<u64, i32> {
         for ext in exts {
-            if !DEVICE_EXTENSIONS.iter().any(|&(name, _)| name == ext) {
+            if !is_device_ext_supported(ext) {
                 return Err(VK_ERROR_EXTENSION_NOT_PRESENT);
             }
         }
@@ -793,6 +1198,9 @@ impl VulkanBackend for SexosVulkanBackend {
             return Err(VK_ERROR_OUT_OF_DATE_KHR);
         };
         let n = sc.images.len() as u32;
+        if n == 0 {
+            return Err(VK_ERROR_OUT_OF_DATE_KHR);
+        }
         let mut chosen = None;
         for step in 0..n {
             let cand = (sc.next_idx + step) % n;
@@ -817,7 +1225,7 @@ impl VulkanBackend for SexosVulkanBackend {
         }
         if semaphore != 0 {
             let v = self.semaphores.get(&semaphore).copied().unwrap_or(0);
-            self.semaphores.insert(semaphore, v + 1);
+            self.semaphores.insert(semaphore, v.saturating_add(1));
         }
         Ok((VK_SUCCESS, idx))
     }
@@ -832,26 +1240,19 @@ impl VulkanBackend for SexosVulkanBackend {
         self.last_superseded = false;
         for (i, &sc_h) in swapchains.iter().enumerate() {
             let img_idx = image_indices.get(i).copied().unwrap_or(0);
-            if let Some(sc) = self.swapchains.get_mut(&sc_h) {
-                sc.in_flight_mask &= !(1u8 << (img_idx % 8));
-                self.last_present_mode = sc.present_mode;
-                if sc.present_mode == VK_PRESENT_MODE_MAILBOX_KHR {
-                    if sc.pending_mailbox {
-                        self.last_superseded = true;
-                    }
-                    sc.pending_mailbox = true;
-                } else {
-                    sc.pending_mailbox = false;
-                }
-                if let Some(&sid) = self.surfaces.get(&sc.surface) {
-                    self.presents += 1;
-                    results.push((sid, sc.width, sc.height, img_idx, VK_SUCCESS));
-                    continue;
-                }
-            }
-            results.push((0, 0, 0, img_idx, VK_ERROR_OUT_OF_DATE_KHR));
+            results.push(self.present_single(sc_h, img_idx));
         }
         results
+    }
+
+    fn queue_present_one(
+        &mut self,
+        _queue: u64,
+        swapchain: u64,
+        image_index: u32,
+    ) -> (u64, u32, u32, u32, i32) {
+        self.last_superseded = false;
+        self.present_single(swapchain, image_index)
     }
 
     fn swapchain_images(&self, _dev: u64, swapchain: u64) -> Option<Vec<u64>> {
@@ -915,7 +1316,19 @@ impl VulkanBackend for SexosVulkanBackend {
     }
 
     fn record_cmd(&mut self, cmd: u64, rec: CmdRecord) {
-        self.cmd_log.entry(cmd).or_default().push(rec);
+        if let Some(log) = self.cmd_log.get_mut(&cmd) {
+            log.push(rec);
+        } else {
+            let mut log = Vec::with_capacity(64);
+            log.push(rec);
+            self.cmd_log.insert(cmd, log);
+        }
+    }
+
+    fn reset_cmd(&mut self, cmd: u64) {
+        if let Some(log) = self.cmd_log.get_mut(&cmd) {
+            log.clear();
+        }
     }
 
     fn queue_submit(&mut self, _queue: u64, _cmds: &[u64], fence: u64, signal_sems: &[u64]) -> i32 {
@@ -925,7 +1338,7 @@ impl VulkanBackend for SexosVulkanBackend {
         }
         for &s in signal_sems {
             let v = self.semaphores.get(&s).copied().unwrap_or(0);
-            self.semaphores.insert(s, v + 1);
+            self.semaphores.insert(s, v.saturating_add(1));
         }
         VK_SUCCESS
     }
@@ -958,14 +1371,19 @@ struct MappedMemory {
     guest_va: u64,
 }
 
+#[derive(Clone, Copy)]
+struct MemEntry {
+    size: u64,
+    mapped: Option<MappedMemory>,
+}
+
 /// Guest handle/trampoline/mapped-memory state decoupled from the concrete backend.
 pub struct VkTranslator {
     pub handles: HandleMap,
     tramps_mapped: bool,
     handles_mapped: bool,
     next_map_va: u64,
-    mem_sizes: BTreeMap<u64, u64>,
-    mapped_mem: BTreeMap<u64, MappedMemory>,
+    mem_table: FlatMap<u64, MemEntry>,
     pub calls: u64,
 }
 
@@ -976,8 +1394,7 @@ impl Default for VkTranslator {
             tramps_mapped: false,
             handles_mapped: false,
             next_map_va: 0x0000_7FF7_FD00_0000,
-            mem_sizes: BTreeMap::new(),
-            mapped_mem: BTreeMap::new(),
+            mem_table: FlatMap::new(),
             calls: 0,
         }
     }
@@ -989,14 +1406,16 @@ impl VkTranslator {
         if self.tramps_mapped {
             return true;
         }
-        if (VK_ENTRYPOINTS.len() as u64) * VK_TRAMP_STRIDE > VK_TRAMP_PAGES * PAGE {
+        const CODE_BYTES: usize = VK_ENTRYPOINTS.len() * (VK_TRAMP_STRIDE as usize);
+        if (CODE_BYTES as u64) > VK_TRAMP_PAGES * PAGE {
             return false;
         }
         if cell.map(VK_TRAMP_VA, VK_TRAMP_PAGES, Access::USER_RX).is_err() {
             return false;
         }
-        let mut code = vec![0xCCu8; (VK_ENTRYPOINTS.len() as usize) * (VK_TRAMP_STRIDE as usize)];
-        for id in 0..VK_ENTRYPOINTS.len() {
+        let mut code = [0xCCu8; CODE_BYTES];
+        let mut id = 0usize;
+        while id < VK_ENTRYPOINTS.len() {
             let off = id * (VK_TRAMP_STRIDE as usize);
             let tag = cell::VK_CALL | (id as u32);
             // mov eax, VK_CALL | id; out 0xE0, eax; ret
@@ -1005,6 +1424,7 @@ impl VkTranslator {
             code[off + 5] = 0xE7;
             code[off + 6] = cell::HYPERCALL_PORT;
             code[off + 7] = 0xC3;
+            id += 1;
         }
         if cell.write(VK_TRAMP_VA, &code).is_none() {
             return false;
@@ -1050,37 +1470,106 @@ pub fn is_vulkan_api(dll: &str, name: &str) -> bool {
     is_vulkan_dll(dll) && entrypoint_id(name).is_some()
 }
 
+#[inline]
 fn read_u32(cell: &Cell, va: u64) -> Option<u32> {
     let mut b = [0u8; 4];
     cell.read_user(va, &mut b)?;
     Some(u32::from_le_bytes(b))
 }
 
+#[inline]
 fn read_u64(cell: &Cell, va: u64) -> Option<u64> {
     let mut b = [0u8; 8];
     cell.read_user(va, &mut b)?;
     Some(u64::from_le_bytes(b))
 }
 
+#[inline]
+fn read_u32_at(cell: &Cell, base: u64, off: u64) -> Option<u32> {
+    read_u32(cell, base.checked_add(off)?)
+}
+
+#[inline]
+fn read_u64_at(cell: &Cell, base: u64, off: u64) -> Option<u64> {
+    read_u64(cell, base.checked_add(off)?)
+}
+
+#[inline]
 fn write_u32(cell: &mut Cell, va: u64, v: u32) -> bool {
     va != 0 && cell.write_user(va, &v.to_le_bytes()).is_some()
 }
 
+#[inline]
 fn write_u64(cell: &mut Cell, va: u64, v: u64) -> bool {
     va != 0 && cell.write_user(va, &v.to_le_bytes()).is_some()
 }
 
-fn read_string_array(cell: &Cell, ptr_array: u64, count: u32) -> Vec<String> {
-    let mut out = Vec::new();
-    if ptr_array == 0 {
-        return out;
+#[inline]
+fn write_u32_at(cell: &mut Cell, base: u64, off: u64, v: u32) -> bool {
+    base != 0 && base.checked_add(off).is_some_and(|va| write_u32(cell, va, v))
+}
+
+#[inline]
+fn write_u64_at(cell: &mut Cell, base: u64, off: u64, v: u64) -> bool {
+    base != 0 && base.checked_add(off).is_some_and(|va| write_u64(cell, va, v))
+}
+
+#[inline]
+fn write_bytes_at(cell: &mut Cell, base: u64, off: u64, bytes: &[u8]) -> bool {
+    base != 0 && base.checked_add(off).is_some_and(|va| cell.write_user(va, bytes).is_some())
+}
+
+/// Page-chunked zero-alloc C-string reader (1 `read_user` call per page instead of 1 per byte).
+fn read_cstr_bytes<'a>(cell: &Cell, va: u64, buf: &'a mut [u8; 128]) -> Option<&'a [u8]> {
+    if va == 0 {
+        return None;
     }
-    for i in 0..count.min(128) as u64 {
-        let Some(s_va) = read_u64(cell, ptr_array + i * 8) else {
-            break;
-        };
-        if let Some(s) = read_cstr(cell, s_va, 128) {
-            out.push(s);
+    let page_rem = (PAGE - (va & (PAGE - 1))) as usize;
+    let first = page_rem.min(buf.len());
+    cell.read_user(va, &mut buf[..first])?;
+    if let Some(pos) = buf[..first].iter().position(|&b| b == 0) {
+        return Some(&buf[..pos]);
+    }
+    if first < buf.len() {
+        let va2 = va.checked_add(first as u64)?;
+        cell.read_user(va2, &mut buf[first..])?;
+        if let Some(pos) = buf[first..].iter().position(|&b| b == 0) {
+            return Some(&buf[..first + pos]);
+        }
+    }
+    Some(&buf[..])
+}
+
+#[inline]
+fn read_cstr_stack<'a>(cell: &Cell, va: u64, buf: &'a mut [u8; 128]) -> Option<&'a str> {
+    core::str::from_utf8(read_cstr_bytes(cell, va, buf)?).ok()
+}
+
+fn read_string_array(cell: &Cell, ptr_array: u64, count: u32) -> Vec<String> {
+    let n = count.min(128) as usize;
+    if ptr_array == 0 || n == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut ptr_buf = [0u8; 128 * 8];
+    let mut str_buf = [0u8; 128];
+    if cell.read_user(ptr_array, &mut ptr_buf[..n * 8]).is_some() {
+        for chunk in ptr_buf[..n * 8].chunks_exact(8) {
+            let s_va = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            if let Some(bytes) = read_cstr_bytes(cell, s_va, &mut str_buf) {
+                out.push(String::from_utf8_lossy(bytes).into_owned());
+            }
+        }
+    } else {
+        for i in 0..n as u64 {
+            let Some(s_va) = read_u64_at(cell, ptr_array, i * 8) else {
+                break;
+            };
+            if let Some(bytes) = read_cstr_bytes(cell, s_va, &mut str_buf) {
+                out.push(String::from_utf8_lossy(bytes).into_owned());
+            }
         }
     }
     out
@@ -1096,22 +1585,48 @@ fn write_ext_props(cell: &mut Cell, count_va: u64, props_va: u64, list: &[(&str,
     }
     let req = read_u32(cell, count_va).unwrap_or(0) as usize;
     let n = req.min(list.len());
-    // VkExtensionProperties: char extensionName[256] + uint32 specVersion = 260 bytes
-    for (i, &(name, spec)) in list.iter().take(n).enumerate() {
-        let mut entry = [0u8; 260];
-        let nb = name.as_bytes();
-        let copy_n = nb.len().min(255);
-        entry[..copy_n].copy_from_slice(&nb[..copy_n]);
-        entry[256..260].copy_from_slice(&spec.to_le_bytes());
-        if cell.write_user(props_va + (i as u64) * 260, &entry).is_none() {
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+    // VkExtensionProperties: char extensionName[256] + uint32 specVersion = 260 bytes.
+    // Batch up to 8 entries per guest write to amortize page-table lookup cost.
+    const BATCH: usize = 8;
+    let mut batch_buf = [0u8; 260 * BATCH];
+    let mut written = 0usize;
+    while written < n {
+        let chunk = (n - written).min(BATCH);
+        let byte_len = chunk * 260;
+        batch_buf[..byte_len].fill(0);
+        for j in 0..chunk {
+            let (name, spec) = list[written + j];
+            let nb = name.as_bytes();
+            let copy_n = nb.len().min(255);
+            let base = j * 260;
+            batch_buf[base..base + copy_n].copy_from_slice(&nb[..copy_n]);
+            batch_buf[base + 256..base + 260].copy_from_slice(&spec.to_le_bytes());
         }
+        let Some(dst_va) = props_va.checked_add((written as u64) * 260) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if cell.write_user(dst_va, &batch_buf[..byte_len]).is_none() {
+            // Fall back per-entry so partial-page error semantics remain exact.
+            for j in 0..chunk {
+                let Some(entry_va) = props_va.checked_add(((written + j) as u64) * 260) else {
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                };
+                let base = j * 260;
+                if cell.write_user(entry_va, &batch_buf[base..base + 260]).is_none() {
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+            }
+        }
+        written += chunk;
     }
     write_u32(cell, count_va, n as u32);
     if n < list.len() { 5 /* VK_INCOMPLETE */ } else { VK_SUCCESS }
 }
 
 fn write_phys_dev_props(cell: &mut Cell, va: u64, info: &PhysDevInfo) -> bool {
+    if va == 0 {
+        return false;
+    }
     // VkPhysicalDeviceProperties (824 bytes on x64)
     let mut b = [0u8; 824];
     b[0..4].copy_from_slice(&info.api_version.to_le_bytes());
@@ -1131,11 +1646,464 @@ fn write_phys_dev_props(cell: &mut Cell, va: u64, info: &PhysDevInfo) -> bool {
     cell.write_user(va, &b).is_some()
 }
 
+const ALL_FEATURES_TRUE: [u8; 220] = {
+    let mut f = [0u8; 220];
+    let mut off = 0;
+    while off < 220 {
+        f[off] = 1;
+        off += 4;
+    }
+    f
+};
+
+const QUEUE_FAMILY_PROPS: [u8; 24] = [
+    0x0F, 0, 0, 0, // queueFlags = 0xF
+    4, 0, 0, 0, // queueCount = 4
+    64, 0, 0, 0, // timestampValidBits = 64
+    1, 0, 0, 0, // minImageTransferGranularity.width = 1
+    1, 0, 0, 0, // height = 1
+    1, 0, 0, 0, // depth = 1
+];
+
+const PHYS_DEV_MEMORY_PROPS: [u8; 520] = {
+    let mut mp = [0u8; 520];
+    mp[0] = 2; // memoryTypeCount = 2
+    mp[4] = 1; // memoryTypes[0].propertyFlags = DEVICE_LOCAL (1)
+    mp[12] = 6; // memoryTypes[1].propertyFlags = HOST_VISIBLE | HOST_COHERENT (6)
+    mp[260] = 1; // memoryHeapCount = 1
+    let heap_bytes = (8u64 << 30).to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        mp[264 + i] = heap_bytes[i];
+        i += 1;
+    }
+    mp[272] = 1; // memoryHeaps[0].flags = DEVICE_LOCAL (1)
+    mp
+};
+
+const FORMAT_PROPS: [u8; 12] = [
+    0xFF, 0xFF, 0xFF, 0x1F,
+    0xFF, 0xFF, 0xFF, 0x1F,
+    0xFF, 0xFF, 0xFF, 0x00,
+];
+
+const IMAGE_FORMAT_PROPS2: [u8; 32] = {
+    let mut props = [0u8; 32];
+    let b16k = 16384u32.to_le_bytes();
+    let b2k = 2048u32.to_le_bytes();
+    let b15 = 15u32.to_le_bytes();
+    let b4g = (1u64 << 32).to_le_bytes();
+    let mut i = 0;
+    while i < 4 {
+        props[i] = b16k[i];
+        props[4 + i] = b16k[i];
+        props[8 + i] = b2k[i];
+        props[12 + i] = b15[i];
+        props[16 + i] = b2k[i];
+        props[20 + i] = b15[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < 8 {
+        props[24 + j] = b4g[j];
+        j += 1;
+    }
+    props
+};
+
+const BUFFER_MEM_REQS: [u8; 24] = {
+    let mut req = [0u8; 24];
+    let sz = 4096u64.to_le_bytes();
+    let al = 256u64.to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        req[i] = sz[i];
+        req[8 + i] = al[i];
+        i += 1;
+    }
+    req[16] = 0b11;
+    req
+};
+
+const IMAGE_MEM_REQS: [u8; 24] = {
+    let mut req = [0u8; 24];
+    let sz = (64u64 << 10).to_le_bytes();
+    let al = 4096u64.to_le_bytes();
+    let mut i = 0;
+    while i < 8 {
+        req[i] = sz[i];
+        req[8 + i] = al[i];
+        i += 1;
+    }
+    req[16] = 0b11;
+    req
+};
+
+const SURFACE_FORMATS: [(u32, u32); 3] = [
+    (VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
+    (VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
+    (VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
+];
+
+const SURFACE_FORMATS_V1_BYTES: [u8; 24] = {
+    let mut b = [0u8; 24];
+    let mut i = 0;
+    while i < 3 {
+        let f = SURFACE_FORMATS[i].0.to_le_bytes();
+        let c = SURFACE_FORMATS[i].1.to_le_bytes();
+        let mut j = 0;
+        while j < 4 {
+            b[i * 8 + j] = f[j];
+            b[i * 8 + 4 + j] = c[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    b
+};
+
+const SURFACE_PRESENT_MODES_BYTES: [u8; 12] = {
+    let modes = [
+        VK_PRESENT_MODE_FIFO_KHR,
+        VK_PRESENT_MODE_MAILBOX_KHR,
+        VK_PRESENT_MODE_IMMEDIATE_KHR,
+    ];
+    let mut b = [0u8; 12];
+    let mut i = 0;
+    while i < 3 {
+        let m = modes[i].to_le_bytes();
+        let mut j = 0;
+        while j < 4 {
+            b[i * 4 + j] = m[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    b
+};
+
+#[derive(Clone, Copy)]
+enum EntryOp {
+    GetProcAddr,
+    NoopSuccess,
+    EnumerateInstanceVersion,
+    EnumerateInstanceExtensionProperties,
+    EnumerateInstanceLayerProperties,
+    CreateInstance,
+    DestroyInstance,
+    EnumeratePhysicalDevices,
+    GetPhysDevProps(bool),
+    GetPhysDevFeatures(bool),
+    GetPhysDevQueueFamilyProps(bool),
+    GetPhysDevMemProps(bool),
+    GetPhysDevFormatProps(bool),
+    GetPhysDevImageFormatProps2,
+    EnumerateDeviceExtensionProperties,
+    CreateDevice,
+    DestroyDevice,
+    GetDeviceQueue,
+    GetDeviceQueue2,
+    CreateWin32Surface,
+    CreateSexosSurface,
+    PresentationSupport,
+    DestroySurface,
+    GetPhysDevSurfaceSupport,
+    GetPhysDevSurfaceCaps(bool),
+    GetPhysDevSurfaceFormats(bool),
+    GetPhysDevSurfacePresentModes,
+    CreateSwapchain,
+    DestroySwapchain,
+    GetSwapchainImages,
+    AcquireNextImage(bool),
+    QueuePresent,
+    AllocateMemory,
+    FreeMemory,
+    MapMemory,
+    GetBufferMemReqs(bool),
+    GetImageMemReqs(bool),
+    CreateSimple(HandleKind),
+    DestroySimple(HandleKind),
+    GetBufferDeviceAddress,
+    CreateFence,
+    ResetFences,
+    GetFenceStatus,
+    CreateSemaphore,
+    GetSemaphoreCounterValue,
+    SignalSemaphore,
+    AllocateCommandBuffers,
+    FreeCommandBuffers,
+    ResetCommandBuffer,
+    AllocateDescriptorSets,
+    FreeDescriptorSets,
+    CreatePipelines,
+    GetPipelineCacheData,
+    QueueSubmit,
+    CmdSimple(CmdRecord),
+    CmdBindPipeline,
+    CmdDraw,
+    CmdDrawIndexed,
+    CmdDispatch,
+    Unsupported,
+}
+
+const fn classify_entrypoint(name: &'static str) -> EntryOp {
+    let b = name.as_bytes();
+    if bytes_eq(b, b"vkGetInstanceProcAddr")
+        || bytes_eq(b, b"vkGetDeviceProcAddr")
+        || bytes_eq(b, b"wine_vk_get_device_proc_addr")
+    {
+        return EntryOp::GetProcAddr;
+    }
+    if bytes_eq(b, b"wine_vk_init")
+        || bytes_eq(b, b"vkUnmapMemory")
+        || bytes_eq(b, b"vkFlushMappedMemoryRanges")
+        || bytes_eq(b, b"vkInvalidateMappedMemoryRanges")
+        || bytes_eq(b, b"vkBindBufferMemory")
+        || bytes_eq(b, b"vkBindBufferMemory2")
+        || bytes_eq(b, b"vkBindBufferMemory2KHR")
+        || bytes_eq(b, b"vkBindImageMemory")
+        || bytes_eq(b, b"vkBindImageMemory2")
+        || bytes_eq(b, b"vkBindImageMemory2KHR")
+        || bytes_eq(b, b"vkQueueWaitIdle")
+        || bytes_eq(b, b"vkDeviceWaitIdle")
+        || bytes_eq(b, b"vkResetCommandPool")
+        || bytes_eq(b, b"vkBeginCommandBuffer")
+        || bytes_eq(b, b"vkEndCommandBuffer")
+        || bytes_eq(b, b"vkUpdateDescriptorSets")
+        || bytes_eq(b, b"vkResetDescriptorPool")
+        || bytes_eq(b, b"vkWaitForFences")
+        || bytes_eq(b, b"vkWaitSemaphores")
+        || bytes_eq(b, b"vkWaitSemaphoresKHR")
+        || bytes_eq(b, b"vkGetQueryPoolResults")
+    {
+        return EntryOp::NoopSuccess;
+    }
+    if starts_with_bytes(b, b"vkCmd") {
+        if bytes_eq(b, b"vkCmdBeginRendering") || bytes_eq(b, b"vkCmdBeginRenderingKHR") {
+            return EntryOp::CmdSimple(CmdRecord::BeginRendering);
+        }
+        if bytes_eq(b, b"vkCmdEndRendering") || bytes_eq(b, b"vkCmdEndRenderingKHR") {
+            return EntryOp::CmdSimple(CmdRecord::EndRendering);
+        }
+        if bytes_eq(b, b"vkCmdPipelineBarrier")
+            || bytes_eq(b, b"vkCmdPipelineBarrier2")
+            || bytes_eq(b, b"vkCmdPipelineBarrier2KHR")
+        {
+            return EntryOp::CmdSimple(CmdRecord::Barrier);
+        }
+        if bytes_eq(b, b"vkCmdBindPipeline") {
+            return EntryOp::CmdBindPipeline;
+        }
+        if bytes_eq(b, b"vkCmdDraw") {
+            return EntryOp::CmdDraw;
+        }
+        if bytes_eq(b, b"vkCmdDrawIndexed") {
+            return EntryOp::CmdDrawIndexed;
+        }
+        if bytes_eq(b, b"vkCmdDispatch") {
+            return EntryOp::CmdDispatch;
+        }
+        if bytes_eq(b, b"vkCmdBeginTransformFeedbackEXT") {
+            return EntryOp::CmdSimple(CmdRecord::TransformFeedback(true));
+        }
+        if bytes_eq(b, b"vkCmdEndTransformFeedbackEXT") {
+            return EntryOp::CmdSimple(CmdRecord::TransformFeedback(false));
+        }
+        if bytes_eq(b, b"vkCmdCopyBuffer")
+            || bytes_eq(b, b"vkCmdCopyImage")
+            || bytes_eq(b, b"vkCmdCopyBufferToImage")
+            || bytes_eq(b, b"vkCmdCopyImageToBuffer")
+            || bytes_eq(b, b"vkCmdBlitImage")
+        {
+            return EntryOp::CmdSimple(CmdRecord::CopyOrBlit);
+        }
+        if bytes_eq(b, b"vkCmdResetQueryPool")
+            || bytes_eq(b, b"vkCmdBeginQuery")
+            || bytes_eq(b, b"vkCmdEndQuery")
+            || bytes_eq(b, b"vkCmdWriteTimestamp")
+            || bytes_eq(b, b"vkCmdWriteTimestamp2")
+            || bytes_eq(b, b"vkCmdWriteTimestamp2KHR")
+        {
+            return EntryOp::CmdSimple(CmdRecord::Query);
+        }
+        return EntryOp::CmdSimple(CmdRecord::DynamicState(name));
+    }
+    if bytes_eq(b, b"vkEnumerateInstanceVersion") { return EntryOp::EnumerateInstanceVersion; }
+    if bytes_eq(b, b"vkEnumerateInstanceExtensionProperties") { return EntryOp::EnumerateInstanceExtensionProperties; }
+    if bytes_eq(b, b"vkEnumerateInstanceLayerProperties") { return EntryOp::EnumerateInstanceLayerProperties; }
+    if bytes_eq(b, b"vkCreateInstance") { return EntryOp::CreateInstance; }
+    if bytes_eq(b, b"vkDestroyInstance") { return EntryOp::DestroyInstance; }
+    if bytes_eq(b, b"vkEnumeratePhysicalDevices") { return EntryOp::EnumeratePhysicalDevices; }
+    if bytes_eq(b, b"vkGetPhysicalDeviceProperties") { return EntryOp::GetPhysDevProps(false); }
+    if bytes_eq(b, b"vkGetPhysicalDeviceProperties2") || bytes_eq(b, b"vkGetPhysicalDeviceProperties2KHR") {
+        return EntryOp::GetPhysDevProps(true);
+    }
+    if bytes_eq(b, b"vkGetPhysicalDeviceFeatures") { return EntryOp::GetPhysDevFeatures(false); }
+    if bytes_eq(b, b"vkGetPhysicalDeviceFeatures2") || bytes_eq(b, b"vkGetPhysicalDeviceFeatures2KHR") {
+        return EntryOp::GetPhysDevFeatures(true);
+    }
+    if bytes_eq(b, b"vkGetPhysicalDeviceQueueFamilyProperties") { return EntryOp::GetPhysDevQueueFamilyProps(false); }
+    if bytes_eq(b, b"vkGetPhysicalDeviceQueueFamilyProperties2")
+        || bytes_eq(b, b"vkGetPhysicalDeviceQueueFamilyProperties2KHR")
+    {
+        return EntryOp::GetPhysDevQueueFamilyProps(true);
+    }
+    if bytes_eq(b, b"vkGetPhysicalDeviceMemoryProperties") { return EntryOp::GetPhysDevMemProps(false); }
+    if bytes_eq(b, b"vkGetPhysicalDeviceMemoryProperties2")
+        || bytes_eq(b, b"vkGetPhysicalDeviceMemoryProperties2KHR")
+    {
+        return EntryOp::GetPhysDevMemProps(true);
+    }
+    if bytes_eq(b, b"vkGetPhysicalDeviceFormatProperties") { return EntryOp::GetPhysDevFormatProps(false); }
+    if bytes_eq(b, b"vkGetPhysicalDeviceFormatProperties2") { return EntryOp::GetPhysDevFormatProps(true); }
+    if bytes_eq(b, b"vkGetPhysicalDeviceImageFormatProperties2") { return EntryOp::GetPhysDevImageFormatProps2; }
+    if bytes_eq(b, b"vkEnumerateDeviceExtensionProperties") { return EntryOp::EnumerateDeviceExtensionProperties; }
+    if bytes_eq(b, b"vkCreateDevice") { return EntryOp::CreateDevice; }
+    if bytes_eq(b, b"vkDestroyDevice") { return EntryOp::DestroyDevice; }
+    if bytes_eq(b, b"vkGetDeviceQueue") { return EntryOp::GetDeviceQueue; }
+    if bytes_eq(b, b"vkGetDeviceQueue2") { return EntryOp::GetDeviceQueue2; }
+    if bytes_eq(b, b"vkCreateWin32SurfaceKHR") { return EntryOp::CreateWin32Surface; }
+    if bytes_eq(b, b"vkCreateSexosSurfaceSEX") { return EntryOp::CreateSexosSurface; }
+    if bytes_eq(b, b"vkGetPhysicalDeviceWin32PresentationSupportKHR")
+        || bytes_eq(b, b"vkGetPhysicalDeviceSexosPresentationSupportSEX")
+    {
+        return EntryOp::PresentationSupport;
+    }
+    if bytes_eq(b, b"vkDestroySurfaceKHR") { return EntryOp::DestroySurface; }
+    if bytes_eq(b, b"vkGetPhysicalDeviceSurfaceSupportKHR") { return EntryOp::GetPhysDevSurfaceSupport; }
+    if bytes_eq(b, b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR") { return EntryOp::GetPhysDevSurfaceCaps(false); }
+    if bytes_eq(b, b"vkGetPhysicalDeviceSurfaceCapabilities2KHR") { return EntryOp::GetPhysDevSurfaceCaps(true); }
+    if bytes_eq(b, b"vkGetPhysicalDeviceSurfaceFormatsKHR") { return EntryOp::GetPhysDevSurfaceFormats(false); }
+    if bytes_eq(b, b"vkGetPhysicalDeviceSurfaceFormats2KHR") { return EntryOp::GetPhysDevSurfaceFormats(true); }
+    if bytes_eq(b, b"vkGetPhysicalDeviceSurfacePresentModesKHR") { return EntryOp::GetPhysDevSurfacePresentModes; }
+    if bytes_eq(b, b"vkCreateSwapchainKHR") { return EntryOp::CreateSwapchain; }
+    if bytes_eq(b, b"vkDestroySwapchainKHR") { return EntryOp::DestroySwapchain; }
+    if bytes_eq(b, b"vkGetSwapchainImagesKHR") { return EntryOp::GetSwapchainImages; }
+    if bytes_eq(b, b"vkAcquireNextImageKHR") { return EntryOp::AcquireNextImage(false); }
+    if bytes_eq(b, b"vkAcquireNextImage2KHR") { return EntryOp::AcquireNextImage(true); }
+    if bytes_eq(b, b"vkQueuePresentKHR") { return EntryOp::QueuePresent; }
+    if bytes_eq(b, b"vkAllocateMemory") { return EntryOp::AllocateMemory; }
+    if bytes_eq(b, b"vkFreeMemory") { return EntryOp::FreeMemory; }
+    if bytes_eq(b, b"vkMapMemory") { return EntryOp::MapMemory; }
+    if bytes_eq(b, b"vkGetBufferMemoryRequirements") { return EntryOp::GetBufferMemReqs(false); }
+    if bytes_eq(b, b"vkGetBufferMemoryRequirements2") { return EntryOp::GetBufferMemReqs(true); }
+    if bytes_eq(b, b"vkGetImageMemoryRequirements") { return EntryOp::GetImageMemReqs(false); }
+    if bytes_eq(b, b"vkGetImageMemoryRequirements2") { return EntryOp::GetImageMemReqs(true); }
+    if bytes_eq(b, b"vkCreateBuffer") { return EntryOp::CreateSimple(HandleKind::Buffer); }
+    if bytes_eq(b, b"vkCreateImage") { return EntryOp::CreateSimple(HandleKind::Image); }
+    if bytes_eq(b, b"vkCreateImageView") { return EntryOp::CreateSimple(HandleKind::ImageView); }
+    if bytes_eq(b, b"vkCreateSampler") { return EntryOp::CreateSimple(HandleKind::Sampler); }
+    if bytes_eq(b, b"vkCreateShaderModule") { return EntryOp::CreateSimple(HandleKind::ShaderModule); }
+    if bytes_eq(b, b"vkCreateDescriptorSetLayout") { return EntryOp::CreateSimple(HandleKind::DescriptorSetLayout); }
+    if bytes_eq(b, b"vkCreatePipelineLayout") { return EntryOp::CreateSimple(HandleKind::PipelineLayout); }
+    if bytes_eq(b, b"vkCreateDescriptorPool") { return EntryOp::CreateSimple(HandleKind::DescriptorPool); }
+    if bytes_eq(b, b"vkCreatePipelineCache") { return EntryOp::CreateSimple(HandleKind::PipelineCache); }
+    if bytes_eq(b, b"vkCreateCommandPool") { return EntryOp::CreateSimple(HandleKind::CommandPool); }
+    if bytes_eq(b, b"vkCreateQueryPool") { return EntryOp::CreateSimple(HandleKind::QueryPool); }
+    if bytes_eq(b, b"vkDestroyBuffer") { return EntryOp::DestroySimple(HandleKind::Buffer); }
+    if bytes_eq(b, b"vkDestroyImage") { return EntryOp::DestroySimple(HandleKind::Image); }
+    if bytes_eq(b, b"vkDestroyImageView") { return EntryOp::DestroySimple(HandleKind::ImageView); }
+    if bytes_eq(b, b"vkDestroySampler") { return EntryOp::DestroySimple(HandleKind::Sampler); }
+    if bytes_eq(b, b"vkDestroyShaderModule") { return EntryOp::DestroySimple(HandleKind::ShaderModule); }
+    if bytes_eq(b, b"vkDestroyDescriptorSetLayout") { return EntryOp::DestroySimple(HandleKind::DescriptorSetLayout); }
+    if bytes_eq(b, b"vkDestroyPipelineLayout") { return EntryOp::DestroySimple(HandleKind::PipelineLayout); }
+    if bytes_eq(b, b"vkDestroyDescriptorPool") { return EntryOp::DestroySimple(HandleKind::DescriptorPool); }
+    if bytes_eq(b, b"vkDestroyPipelineCache") { return EntryOp::DestroySimple(HandleKind::PipelineCache); }
+    if bytes_eq(b, b"vkDestroyCommandPool") { return EntryOp::DestroySimple(HandleKind::CommandPool); }
+    if bytes_eq(b, b"vkDestroyQueryPool") { return EntryOp::DestroySimple(HandleKind::QueryPool); }
+    if bytes_eq(b, b"vkDestroyPipeline") { return EntryOp::DestroySimple(HandleKind::Pipeline); }
+    if bytes_eq(b, b"vkDestroyFence") { return EntryOp::DestroySimple(HandleKind::Fence); }
+    if bytes_eq(b, b"vkDestroySemaphore") { return EntryOp::DestroySimple(HandleKind::Semaphore); }
+    if bytes_eq(b, b"vkGetBufferDeviceAddress") || bytes_eq(b, b"vkGetBufferDeviceAddressKHR") {
+        return EntryOp::GetBufferDeviceAddress;
+    }
+    if bytes_eq(b, b"vkCreateFence") { return EntryOp::CreateFence; }
+    if bytes_eq(b, b"vkResetFences") { return EntryOp::ResetFences; }
+    if bytes_eq(b, b"vkGetFenceStatus") { return EntryOp::GetFenceStatus; }
+    if bytes_eq(b, b"vkCreateSemaphore") { return EntryOp::CreateSemaphore; }
+    if bytes_eq(b, b"vkGetSemaphoreCounterValue") || bytes_eq(b, b"vkGetSemaphoreCounterValueKHR") {
+        return EntryOp::GetSemaphoreCounterValue;
+    }
+    if bytes_eq(b, b"vkSignalSemaphore") || bytes_eq(b, b"vkSignalSemaphoreKHR") {
+        return EntryOp::SignalSemaphore;
+    }
+    if bytes_eq(b, b"vkAllocateCommandBuffers") { return EntryOp::AllocateCommandBuffers; }
+    if bytes_eq(b, b"vkFreeCommandBuffers") { return EntryOp::FreeCommandBuffers; }
+    if bytes_eq(b, b"vkResetCommandBuffer") { return EntryOp::ResetCommandBuffer; }
+    if bytes_eq(b, b"vkAllocateDescriptorSets") { return EntryOp::AllocateDescriptorSets; }
+    if bytes_eq(b, b"vkFreeDescriptorSets") { return EntryOp::FreeDescriptorSets; }
+    if bytes_eq(b, b"vkCreateGraphicsPipelines") || bytes_eq(b, b"vkCreateComputePipelines") {
+        return EntryOp::CreatePipelines;
+    }
+    if bytes_eq(b, b"vkGetPipelineCacheData") { return EntryOp::GetPipelineCacheData; }
+    if bytes_eq(b, b"vkQueueSubmit") || bytes_eq(b, b"vkQueueSubmit2") || bytes_eq(b, b"vkQueueSubmit2KHR") {
+        return EntryOp::QueueSubmit;
+    }
+    EntryOp::Unsupported
+}
+
+const ENTRY_OPS: [EntryOp; VK_ENTRYPOINTS.len()] = {
+    let mut ops = [EntryOp::Unsupported; VK_ENTRYPOINTS.len()];
+    let mut i = 0;
+    while i < VK_ENTRYPOINTS.len() {
+        ops[i] = classify_entrypoint(VK_ENTRYPOINTS[i]);
+        i += 1;
+    }
+    ops
+};
+
+const _: () = {
+    let mut i = 0;
+    while i < ENTRY_OPS.len() {
+        if matches!(ENTRY_OPS[i], EntryOp::Unsupported) {
+            panic!("unclassified Vulkan entrypoint in VK_ENTRYPOINTS");
+        }
+        i += 1;
+    }
+};
+
+struct PendingPresents {
+    items: [(u64, u32, u32, u32); 16],
+    len: usize,
+}
+
+impl PendingPresents {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            items: [(0, 0, 0, 0); 16],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: (u64, u32, u32, u32)) {
+        if self.len < self.items.len() {
+            self.items[self.len] = item;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u64, u32, u32, u32)] {
+        &self.items[..self.len]
+    }
+}
+
 /// Executes Vulkan entrypoint `entry_id` against `WinProcess` + `Host`.
 pub fn dispatch(p: &mut WinProcess, entry_id: u32, regs: &Regs, host: &mut impl Host) -> u64 {
     p.vk.translator.calls += 1;
-    let mut pending_presents = Vec::new();
-    let now_us = if host.vulkan_backend().is_some() {
+    let Some(&op) = ENTRY_OPS.get(entry_id as usize) else {
+        return VK_ERROR_INITIALIZATION_FAILED as i64 as u64;
+    };
+    let is_present = matches!(op, EntryOp::QueuePresent);
+    let mut pending_presents = PendingPresents::new();
+    let now_us = if is_present {
         host.now_ms().saturating_mul(1000)
     } else {
         0
@@ -1146,7 +2114,7 @@ pub fn dispatch(p: &mut WinProcess, entry_id: u32, regs: &Regs, host: &mut impl 
             &p.windows,
             &mut p.vk.translator,
             ext,
-            entry_id,
+            op,
             regs,
             &mut pending_presents,
         );
@@ -1162,19 +2130,18 @@ pub fn dispatch(p: &mut WinProcess, entry_id: u32, regs: &Regs, host: &mut impl 
             &p.windows,
             &mut p.vk.translator,
             &mut p.vk.backend,
-            entry_id,
+            op,
             regs,
             &mut pending_presents,
         );
         let wait = if !pending_presents.is_empty() {
-            let now_us = host.now_ms().saturating_mul(1000);
             p.vk.backend.pace_after_present(now_us)
         } else {
             0
         };
         (r, wait)
     };
-    for (sid, w, h, idx) in pending_presents {
+    for &(sid, w, h, idx) in pending_presents.as_slice() {
         host.present_surface(sid, w, h, idx);
     }
     if wait_us >= 1000 {
@@ -1183,50 +2150,95 @@ pub fn dispatch(p: &mut WinProcess, entry_id: u32, regs: &Regs, host: &mut impl 
     res
 }
 
+fn write_u64_slice_user(cell: &mut Cell, out_va: u64, vals: &[u64]) {
+    if out_va == 0 || vals.is_empty() {
+        return;
+    }
+    let mut buf = [0u8; 64 * 8];
+    let n = vals.len().min(64);
+    for (i, &v) in vals[..n].iter().enumerate() {
+        buf[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+    }
+    if cell.write_user(out_va, &buf[..n * 8]).is_none() {
+        for (i, &v) in vals[..n].iter().enumerate() {
+            write_u64_at(cell, out_va, (i as u64) * 8, v);
+        }
+    }
+}
+
 fn dispatch_with_backend(
     cell: &mut Cell,
     windows: &crate::window::WindowManager,
     vk: &mut VkTranslator,
     backend: &mut dyn VulkanBackend,
-    entry_id: u32,
+    op: EntryOp,
     regs: &Regs,
-    pending_presents: &mut Vec<(u64, u32, u32, u32)>,
+    pending_presents: &mut PendingPresents,
 ) -> u64 {
-    let Some(&name) = VK_ENTRYPOINTS.get(entry_id as usize) else {
-        return VK_ERROR_INITIALIZATION_FAILED as i64 as u64;
-    };
-    let args_arr = [
-        win64_arg(cell, regs, 0).unwrap_or(0),
-        win64_arg(cell, regs, 1).unwrap_or(0),
-        win64_arg(cell, regs, 2).unwrap_or(0),
+    // Fast-path Win64 register args (zero guest memory reads for args 0..3; stack args 4..5
+    // are loaded lazily ONLY in the three entrypoints that use them).
+    let (a0, a1, a2, a3) = (
+        regs.rcx,
+        regs.rdx,
+        regs.r8,
         win64_arg(cell, regs, 3).unwrap_or(0),
-        win64_arg(cell, regs, 4).unwrap_or(0),
-        win64_arg(cell, regs, 5).unwrap_or(0),
-    ];
-    let a = |i: usize| -> u64 { args_arr.get(i).copied().unwrap_or(0) };
+    );
 
-    let res: i64 = match name {
-        "vkGetInstanceProcAddr" | "vkGetDeviceProcAddr" | "wine_vk_get_device_proc_addr" => {
-            let fn_name = read_cstr(cell, a(1), 128).unwrap_or_default();
-            return vk.proc_addr(cell, &fn_name);
+    let res: i64 = match op {
+        EntryOp::CmdSimple(rec) => {
+            if let Some(hcmd) = vk.handles.get_dispatchable(a0, HandleKind::CommandBuffer) {
+                backend.record_cmd(hcmd, rec);
+            }
+            0
         }
-        "wine_vk_init" => VK_SUCCESS as i64,
-        "vkEnumerateInstanceVersion" => {
-            write_u32(cell, a(0), VK_API_VERSION_1_3);
+        EntryOp::CmdBindPipeline => {
+            if let Some(hcmd) = vk.handles.get_dispatchable(a0, HandleKind::CommandBuffer) {
+                backend.record_cmd(hcmd, CmdRecord::BindPipeline(a1 as u32, a2));
+            }
+            0
+        }
+        EntryOp::CmdDraw => {
+            if let Some(hcmd) = vk.handles.get_dispatchable(a0, HandleKind::CommandBuffer) {
+                backend.record_cmd(hcmd, CmdRecord::Draw(a1 as u32, a2 as u32));
+            }
+            0
+        }
+        EntryOp::CmdDrawIndexed => {
+            if let Some(hcmd) = vk.handles.get_dispatchable(a0, HandleKind::CommandBuffer) {
+                backend.record_cmd(hcmd, CmdRecord::DrawIndexed(a1 as u32, a2 as u32));
+            }
+            0
+        }
+        EntryOp::CmdDispatch => {
+            if let Some(hcmd) = vk.handles.get_dispatchable(a0, HandleKind::CommandBuffer) {
+                backend.record_cmd(hcmd, CmdRecord::Dispatch(a1 as u32, a2 as u32, a3 as u32));
+            }
+            0
+        }
+        EntryOp::NoopSuccess => VK_SUCCESS as i64,
+        EntryOp::GetProcAddr => {
+            let mut name_buf = [0u8; 128];
+            let Some(fn_name) = read_cstr_stack(cell, a1, &mut name_buf) else {
+                return 0;
+            };
+            return vk.proc_addr(cell, fn_name);
+        }
+        EntryOp::EnumerateInstanceVersion => {
+            write_u32(cell, a0, VK_API_VERSION_1_3);
             VK_SUCCESS as i64
         }
-        "vkEnumerateInstanceExtensionProperties" => {
-            write_ext_props(cell, a(1), a(2), INSTANCE_EXTENSIONS) as i64
+        EntryOp::EnumerateInstanceExtensionProperties => {
+            write_ext_props(cell, a1, a2, INSTANCE_EXTENSIONS) as i64
         }
-        "vkEnumerateInstanceLayerProperties" => {
-            write_u32(cell, a(0), 0);
+        EntryOp::EnumerateInstanceLayerProperties => {
+            write_u32(cell, a0, 0);
             VK_SUCCESS as i64
         }
-        "vkCreateInstance" => {
-            let ci_va = a(0);
-            let inst_out = a(2);
-            let ext_count = read_u32(cell, ci_va + 48).unwrap_or(0);
-            let ext_pp = read_u64(cell, ci_va + 56).unwrap_or(0);
+        EntryOp::CreateInstance => {
+            let ci_va = a0;
+            let inst_out = a2;
+            let ext_count = read_u32_at(cell, ci_va, 48).unwrap_or(0);
+            let ext_pp = read_u64_at(cell, ci_va, 56).unwrap_or(0);
             let exts = read_string_array(cell, ext_pp, ext_count);
             match backend.create_instance(VK_API_VERSION_1_3, &exts) {
                 Ok(h) => {
@@ -1237,23 +2249,27 @@ fn dispatch_with_backend(
                     if g != 0 && write_u64(cell, inst_out, g) {
                         VK_SUCCESS as i64
                     } else {
+                        if g != 0 {
+                            vk.handles.remove_dispatchable(g, HandleKind::Instance);
+                        }
+                        backend.destroy_instance(h);
                         VK_ERROR_OUT_OF_HOST_MEMORY as i64
                     }
                 }
                 Err(e) => e as i64,
             }
         }
-        "vkDestroyInstance" => {
-            if let Some(h) = vk.handles.remove_dispatchable(a(0), HandleKind::Instance) {
+        EntryOp::DestroyInstance => {
+            if let Some(h) = vk.handles.remove_dispatchable(a0, HandleKind::Instance) {
                 backend.destroy_instance(h);
             }
             0
         }
-        "vkEnumeratePhysicalDevices" => {
-            let Some(inst) = vk.handles.get_dispatchable(a(0), HandleKind::Instance) else {
+        EntryOp::EnumeratePhysicalDevices => {
+            let Some(inst) = vk.handles.get_dispatchable(a0, HandleKind::Instance) else {
                 return VK_ERROR_INITIALIZATION_FAILED as i64 as u64;
             };
-            let (count_va, devs_va) = (a(1), a(2));
+            let (count_va, devs_va) = (a1, a2);
             let Ok(phys) = backend.enumerate_physical_devices(inst) else {
                 return VK_ERROR_INITIALIZATION_FAILED as i64 as u64;
             };
@@ -1268,113 +2284,61 @@ fn dispatch_with_backend(
                         .handles
                         .alloc_dispatchable(cell, HandleKind::PhysicalDevice, ph, &mut vk.handles_mapped)
                         .unwrap_or(0);
-                    write_u64(cell, devs_va + (i as u64) * 8, g);
+                    write_u64_at(cell, devs_va, (i as u64) * 8, g);
                 }
                 write_u32(cell, count_va, n as u32);
                 if n < phys.len() { 5 /* VK_INCOMPLETE */ } else { VK_SUCCESS as i64 }
             }
         }
-        "vkGetPhysicalDeviceProperties" => {
-            if let Some(ph) = vk.handles.get_dispatchable(a(0), HandleKind::PhysicalDevice) {
+        EntryOp::GetPhysDevProps(is_v2) => {
+            if let Some(ph) = vk.handles.get_dispatchable(a0, HandleKind::PhysicalDevice) {
                 let info = backend.physical_device_info(ph);
-                write_phys_dev_props(cell, a(1), &info);
+                let out_va = if is_v2 { a1.checked_add(16).unwrap_or(0) } else { a1 };
+                write_phys_dev_props(cell, out_va, &info);
             }
             0
         }
-        "vkGetPhysicalDeviceProperties2" | "vkGetPhysicalDeviceProperties2KHR" => {
-            if let Some(ph) = vk.handles.get_dispatchable(a(0), HandleKind::PhysicalDevice) {
-                let info = backend.physical_device_info(ph);
-                write_phys_dev_props(cell, a(1) + 16, &info);
-            }
+        EntryOp::GetPhysDevFeatures(is_v2) => {
+            let off = if is_v2 { 16 } else { 0 };
+            let _ = write_bytes_at(cell, a1, off, &ALL_FEATURES_TRUE);
             0
         }
-        "vkGetPhysicalDeviceFeatures" => {
-            let mut f = [0u8; 220];
-            for off in (0..220).step_by(4) {
-                f[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
-            }
-            let _ = cell.write_user(a(1), &f);
-            0
-        }
-        "vkGetPhysicalDeviceFeatures2" | "vkGetPhysicalDeviceFeatures2KHR" => {
-            let mut f = [0u8; 220];
-            for off in (0..220).step_by(4) {
-                f[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
-            }
-            let _ = cell.write_user(a(1) + 16, &f);
-            0
-        }
-        "vkGetPhysicalDeviceQueueFamilyProperties"
-        | "vkGetPhysicalDeviceQueueFamilyProperties2"
-        | "vkGetPhysicalDeviceQueueFamilyProperties2KHR" => {
-            let (count_va, out_va) = (a(1), a(2));
+        EntryOp::GetPhysDevQueueFamilyProps(is_v2) => {
+            let (count_va, out_va) = (a1, a2);
             if out_va == 0 {
                 write_u32(cell, count_va, 1);
             } else {
-                let is_v2 = name.contains('2');
-                let base = if is_v2 { out_va + 16 } else { out_va };
-                let mut qf = [0u8; 24];
-                qf[0..4].copy_from_slice(&0xFu32.to_le_bytes());
-                qf[4..8].copy_from_slice(&4u32.to_le_bytes());
-                qf[8..12].copy_from_slice(&64u32.to_le_bytes());
-                qf[12..16].copy_from_slice(&1u32.to_le_bytes());
-                qf[16..20].copy_from_slice(&1u32.to_le_bytes());
-                qf[20..24].copy_from_slice(&1u32.to_le_bytes());
-                let _ = cell.write_user(base, &qf);
+                let off = if is_v2 { 16 } else { 0 };
+                let _ = write_bytes_at(cell, out_va, off, &QUEUE_FAMILY_PROPS);
                 write_u32(cell, count_va, 1);
             }
             0
         }
-        "vkGetPhysicalDeviceMemoryProperties"
-        | "vkGetPhysicalDeviceMemoryProperties2"
-        | "vkGetPhysicalDeviceMemoryProperties2KHR" => {
-            let base = if name.contains('2') { a(1) + 16 } else { a(1) };
-            let mut mp = [0u8; 520];
-            mp[0..4].copy_from_slice(&2u32.to_le_bytes());
-            mp[4..8].copy_from_slice(&1u32.to_le_bytes());
-            mp[8..12].copy_from_slice(&0u32.to_le_bytes());
-            mp[12..16].copy_from_slice(&6u32.to_le_bytes());
-            mp[16..20].copy_from_slice(&0u32.to_le_bytes());
-            mp[260..264].copy_from_slice(&1u32.to_le_bytes());
-            let heap_bytes: u64 = 8u64 << 30;
-            mp[264..272].copy_from_slice(&heap_bytes.to_le_bytes());
-            mp[272..276].copy_from_slice(&1u32.to_le_bytes());
-            let _ = cell.write_user(base, &mp);
+        EntryOp::GetPhysDevMemProps(is_v2) => {
+            let off = if is_v2 { 16 } else { 0 };
+            let _ = write_bytes_at(cell, a1, off, &PHYS_DEV_MEMORY_PROPS);
             0
         }
-        "vkGetPhysicalDeviceFormatProperties" | "vkGetPhysicalDeviceFormatProperties2" => {
-            let base = if name.contains('2') { a(2) + 16 } else { a(2) };
-            let mut fp = [0u8; 12];
-            fp[0..4].copy_from_slice(&0x1FFF_FFFFu32.to_le_bytes());
-            fp[4..8].copy_from_slice(&0x1FFF_FFFFu32.to_le_bytes());
-            fp[8..12].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
-            let _ = cell.write_user(base, &fp);
+        EntryOp::GetPhysDevFormatProps(is_v2) => {
+            let off = if is_v2 { 16 } else { 0 };
+            let _ = write_bytes_at(cell, a2, off, &FORMAT_PROPS);
             0
         }
-        "vkGetPhysicalDeviceImageFormatProperties2" => {
-            let out_va = a(2) + 16;
-            let mut props = [0u8; 32];
-            props[0..4].copy_from_slice(&16384u32.to_le_bytes());
-            props[4..8].copy_from_slice(&16384u32.to_le_bytes());
-            props[8..12].copy_from_slice(&2048u32.to_le_bytes());
-            props[12..16].copy_from_slice(&15u32.to_le_bytes());
-            props[16..20].copy_from_slice(&2048u32.to_le_bytes());
-            props[20..24].copy_from_slice(&15u32.to_le_bytes());
-            props[24..32].copy_from_slice(&(1u64 << 32).to_le_bytes());
-            let _ = cell.write_user(out_va, &props);
+        EntryOp::GetPhysDevImageFormatProps2 => {
+            let _ = write_bytes_at(cell, a2, 16, &IMAGE_FORMAT_PROPS2);
             VK_SUCCESS as i64
         }
-        "vkEnumerateDeviceExtensionProperties" => {
-            write_ext_props(cell, a(2), a(3), DEVICE_EXTENSIONS) as i64
+        EntryOp::EnumerateDeviceExtensionProperties => {
+            write_ext_props(cell, a2, a3, DEVICE_EXTENSIONS) as i64
         }
-        "vkCreateDevice" => {
-            let Some(phys) = vk.handles.get_dispatchable(a(0), HandleKind::PhysicalDevice) else {
+        EntryOp::CreateDevice => {
+            let Some(phys) = vk.handles.get_dispatchable(a0, HandleKind::PhysicalDevice) else {
                 return VK_ERROR_INITIALIZATION_FAILED as i64 as u64;
             };
-            let ci_va = a(1);
-            let dev_out = a(3);
-            let ext_count = read_u32(cell, ci_va + 40).unwrap_or(0);
-            let ext_pp = read_u64(cell, ci_va + 48).unwrap_or(0);
+            let ci_va = a1;
+            let dev_out = a3;
+            let ext_count = read_u32_at(cell, ci_va, 40).unwrap_or(0);
+            let ext_pp = read_u64_at(cell, ci_va, 48).unwrap_or(0);
             let exts = read_string_array(cell, ext_pp, ext_count);
             match backend.create_device(phys, &exts) {
                 Ok(h) => {
@@ -1385,107 +2349,118 @@ fn dispatch_with_backend(
                     if g != 0 && write_u64(cell, dev_out, g) {
                         VK_SUCCESS as i64
                     } else {
+                        if g != 0 {
+                            vk.handles.remove_dispatchable(g, HandleKind::Device);
+                        }
+                        backend.destroy_device(h);
                         VK_ERROR_OUT_OF_HOST_MEMORY as i64
                     }
                 }
                 Err(e) => e as i64,
             }
         }
-        "vkDestroyDevice" => {
-            if let Some(h) = vk.handles.remove_dispatchable(a(0), HandleKind::Device) {
+        EntryOp::DestroyDevice => {
+            if let Some(h) = vk.handles.remove_dispatchable(a0, HandleKind::Device) {
                 backend.destroy_device(h);
             }
             0
         }
-        "vkGetDeviceQueue" => {
-            if let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) {
-                let h = backend.get_device_queue(dev, a(1) as u32, a(2) as u32);
+        EntryOp::GetDeviceQueue => {
+            if let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) {
+                let h = backend.get_device_queue(dev, a1 as u32, a2 as u32);
                 let g = vk
                     .handles
                     .alloc_dispatchable(cell, HandleKind::Queue, h, &mut vk.handles_mapped)
                     .unwrap_or(0);
-                write_u64(cell, a(3), g);
+                write_u64(cell, a3, g);
             }
             0
         }
-        "vkGetDeviceQueue2" => {
-            if let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) {
-                let info_va = a(1);
-                let fam = read_u32(cell, info_va + 20).unwrap_or(0);
-                let idx = read_u32(cell, info_va + 24).unwrap_or(0);
+        EntryOp::GetDeviceQueue2 => {
+            if let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) {
+                let mut pair = [0u8; 8];
+                let (fam, idx) = if a1.checked_add(20).is_some_and(|va| cell.read_user(va, &mut pair).is_some()) {
+                    (
+                        u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]),
+                        u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]),
+                    )
+                } else {
+                    (
+                        read_u32_at(cell, a1, 20).unwrap_or(0),
+                        read_u32_at(cell, a1, 24).unwrap_or(0),
+                    )
+                };
                 let h = backend.get_device_queue(dev, fam, idx);
                 let g = vk
                     .handles
                     .alloc_dispatchable(cell, HandleKind::Queue, h, &mut vk.handles_mapped)
                     .unwrap_or(0);
-                write_u64(cell, a(2), g);
+                write_u64(cell, a2, g);
             }
             0
         }
-        "vkCreateWin32SurfaceKHR" => {
-            let Some(inst) = vk.handles.get_dispatchable(a(0), HandleKind::Instance) else {
+        EntryOp::CreateWin32Surface => {
+            let Some(inst) = vk.handles.get_dispatchable(a0, HandleKind::Instance) else {
                 return VK_ERROR_INITIALIZATION_FAILED as i64 as u64;
             };
-            let hwnd = read_u64(cell, a(1) + 32).unwrap_or(0);
+            let hwnd = read_u64_at(cell, a1, 32).unwrap_or(0);
             let Some(surface_id) = windows.surface_for_hwnd(hwnd) else {
                 return VK_ERROR_SURFACE_LOST_KHR as i64 as u64;
             };
             match backend.create_sexos_surface(inst, surface_id) {
                 Ok(hs) => {
                     let gs = vk.handles.alloc_non_dispatchable(HandleKind::Surface, hs);
-                    write_u64(cell, a(3), gs);
+                    write_u64(cell, a3, gs);
                     VK_SUCCESS as i64
                 }
                 Err(e) => e as i64,
             }
         }
-        "vkCreateSexosSurfaceSEX" => {
-            let Some(inst) = vk.handles.get_dispatchable(a(0), HandleKind::Instance) else {
+        EntryOp::CreateSexosSurface => {
+            let Some(inst) = vk.handles.get_dispatchable(a0, HandleKind::Instance) else {
                 return VK_ERROR_INITIALIZATION_FAILED as i64 as u64;
             };
-            let sid = read_u64(cell, a(1) + 24).unwrap_or(0);
+            let sid = read_u64_at(cell, a1, 24).unwrap_or(0);
             match backend.create_sexos_surface(inst, sid) {
                 Ok(hs) => {
                     let gs = vk.handles.alloc_non_dispatchable(HandleKind::Surface, hs);
-                    write_u64(cell, a(3), gs);
+                    write_u64(cell, a3, gs);
                     VK_SUCCESS as i64
                 }
                 Err(e) => e as i64,
             }
         }
-        "vkGetPhysicalDeviceWin32PresentationSupportKHR"
-        | "vkGetPhysicalDeviceSexosPresentationSupportSEX" => {
-            let Some(ph) = vk.handles.get_dispatchable(a(0), HandleKind::PhysicalDevice) else {
+        EntryOp::PresentationSupport => {
+            let Some(ph) = vk.handles.get_dispatchable(a0, HandleKind::PhysicalDevice) else {
                 return 0;
             };
-            backend.presentation_support(ph, a(1) as u32) as u64 as i64
+            backend.presentation_support(ph, a1 as u32) as u64 as i64
         }
-        "vkDestroySurfaceKHR" => {
+        EntryOp::DestroySurface => {
             if let (Some(inst), Some(surf)) = (
-                vk.handles.get_dispatchable(a(0), HandleKind::Instance),
-                vk.handles.remove_non_dispatchable(a(1), HandleKind::Surface),
+                vk.handles.get_dispatchable(a0, HandleKind::Instance),
+                vk.handles.remove_non_dispatchable(a1, HandleKind::Surface),
             ) {
                 backend.destroy_surface(inst, surf);
             }
             0
         }
-        "vkGetPhysicalDeviceSurfaceSupportKHR" => {
+        EntryOp::GetPhysDevSurfaceSupport => {
             let ok = vk
                 .handles
-                .get_dispatchable(a(0), HandleKind::PhysicalDevice)
-                .map_or(false, |ph| backend.presentation_support(ph, a(1) as u32));
-            write_u32(cell, a(3), ok as u32);
+                .get_dispatchable(a0, HandleKind::PhysicalDevice)
+                .is_some_and(|ph| backend.presentation_support(ph, a1 as u32));
+            write_u32(cell, a3, ok as u32);
             VK_SUCCESS as i64
         }
-        "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" | "vkGetPhysicalDeviceSurfaceCapabilities2KHR" => {
-            let is_v2 = name.contains('2');
-            let (surf_arg, out_base) = if is_v2 {
-                (read_u64(cell, a(1) + 16).unwrap_or(0), a(2) + 16)
+        EntryOp::GetPhysDevSurfaceCaps(is_v2) => {
+            let (surf_arg, out_off) = if is_v2 {
+                (read_u64_at(cell, a1, 16).unwrap_or(0), 16u64)
             } else {
-                (a(1), a(2))
+                (a1, 0u64)
             };
             let (Some(ph), Some(surf)) = (
-                vk.handles.get_dispatchable(a(0), HandleKind::PhysicalDevice),
+                vk.handles.get_dispatchable(a0, HandleKind::PhysicalDevice),
                 vk.handles.get_non_dispatchable(surf_arg, HandleKind::Surface),
             ) else {
                 return VK_ERROR_SURFACE_LOST_KHR as i64 as u64;
@@ -1506,103 +2481,118 @@ fn dispatch_with_backend(
                     b[40..44].copy_from_slice(&1u32.to_le_bytes());
                     b[44..48].copy_from_slice(&1u32.to_le_bytes());
                     b[48..52].copy_from_slice(&c.supported_usage_flags.to_le_bytes());
-                    let _ = cell.write_user(out_base, &b);
+                    let _ = write_bytes_at(cell, a2, out_off, &b);
                     VK_SUCCESS as i64
                 }
                 Err(e) => e as i64,
             }
         }
-        "vkGetPhysicalDeviceSurfaceFormatsKHR" | "vkGetPhysicalDeviceSurfaceFormats2KHR" => {
-            let is_v2 = name.contains('2');
-            let (count_va, out_va) = (a(2), a(3));
-            let fmts = [
-                (VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
-                (VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
-                (VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR),
-            ];
+        EntryOp::GetPhysDevSurfaceFormats(is_v2) => {
+            let (count_va, out_va) = (a2, a3);
             if out_va == 0 {
-                write_u32(cell, count_va, fmts.len() as u32);
+                write_u32(cell, count_va, SURFACE_FORMATS.len() as u32);
             } else {
                 let req = read_u32(cell, count_va).unwrap_or(0) as usize;
-                let n = req.min(fmts.len());
-                let stride = if is_v2 { 24u64 } else { 8u64 };
-                for (i, &(fmt, cs)) in fmts.iter().take(n).enumerate() {
-                    let off = if is_v2 {
-                        out_va + (i as u64) * stride + 16
-                    } else {
-                        out_va + (i as u64) * stride
-                    };
-                    write_u32(cell, off, fmt);
-                    write_u32(cell, off + 4, cs);
+                let n = req.min(SURFACE_FORMATS.len());
+                if is_v2 {
+                    for i in 0..n {
+                        let _ = write_bytes_at(
+                            cell,
+                            out_va,
+                            (i as u64) * 24 + 16,
+                            &SURFACE_FORMATS_V1_BYTES[i * 8..i * 8 + 8],
+                        );
+                    }
+                } else if n > 0 {
+                    let _ = cell.write_user(out_va, &SURFACE_FORMATS_V1_BYTES[..n * 8]);
                 }
                 write_u32(cell, count_va, n as u32);
             }
             VK_SUCCESS as i64
         }
-        "vkGetPhysicalDeviceSurfacePresentModesKHR" => {
-            let (count_va, out_va) = (a(2), a(3));
-            let modes = [
-                VK_PRESENT_MODE_FIFO_KHR,
-                VK_PRESENT_MODE_MAILBOX_KHR,
-                VK_PRESENT_MODE_IMMEDIATE_KHR,
-            ];
+        EntryOp::GetPhysDevSurfacePresentModes => {
+            let (count_va, out_va) = (a2, a3);
             if out_va == 0 {
-                write_u32(cell, count_va, modes.len() as u32);
+                write_u32(cell, count_va, 3);
             } else {
                 let req = read_u32(cell, count_va).unwrap_or(0) as usize;
-                let n = req.min(modes.len());
-                for (i, &m) in modes.iter().take(n).enumerate() {
-                    write_u32(cell, out_va + (i as u64) * 4, m);
+                let n = req.min(3);
+                if n > 0 {
+                    let _ = cell.write_user(out_va, &SURFACE_PRESENT_MODES_BYTES[..n * 4]);
                 }
                 write_u32(cell, count_va, n as u32);
             }
             VK_SUCCESS as i64
         }
-        "vkCreateSwapchainKHR" => {
-            let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
+        EntryOp::CreateSwapchain => {
+            let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let ci = a(1);
-            let g_surf = read_u64(cell, ci + 24).unwrap_or(0);
+            let ci = a1;
+            let mut raw = [0u8; 76];
+            let (g_surf, min_ic, img_fmt, color_sp, width, height, usage, present_mode) =
+                if ci.checked_add(24).is_some_and(|va| cell.read_user(va, &mut raw).is_some()) {
+                    (
+                        u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]),
+                        u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+                        u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+                        u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
+                        u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]),
+                        u32::from_le_bytes([raw[24], raw[25], raw[26], raw[27]]),
+                        u32::from_le_bytes([raw[32], raw[33], raw[34], raw[35]]),
+                        u32::from_le_bytes([raw[72], raw[73], raw[74], raw[75]]),
+                    )
+                } else {
+                    (
+                        read_u64_at(cell, ci, 24).unwrap_or(0),
+                        read_u32_at(cell, ci, 32).unwrap_or(2),
+                        read_u32_at(cell, ci, 36).unwrap_or(VK_FORMAT_B8G8R8A8_UNORM),
+                        read_u32_at(cell, ci, 40).unwrap_or(0),
+                        read_u32_at(cell, ci, 44).unwrap_or(1920),
+                        read_u32_at(cell, ci, 48).unwrap_or(1080),
+                        read_u32_at(cell, ci, 56).unwrap_or(0x10),
+                        read_u32_at(cell, ci, 96).unwrap_or(VK_PRESENT_MODE_FIFO_KHR),
+                    )
+                };
             let Some(h_surf) = vk.handles.get_non_dispatchable(g_surf, HandleKind::Surface) else {
                 return VK_ERROR_SURFACE_LOST_KHR as i64 as u64;
             };
             let params = SwapchainCreateParams {
                 surface: h_surf,
-                min_image_count: read_u32(cell, ci + 32).unwrap_or(2),
-                image_format: read_u32(cell, ci + 36).unwrap_or(VK_FORMAT_B8G8R8A8_UNORM),
-                image_color_space: read_u32(cell, ci + 40).unwrap_or(0),
-                width: read_u32(cell, ci + 44).unwrap_or(1920),
-                height: read_u32(cell, ci + 48).unwrap_or(1080),
-                image_usage: read_u32(cell, ci + 56).unwrap_or(0x10),
-                present_mode: read_u32(cell, ci + 96).unwrap_or(VK_PRESENT_MODE_FIFO_KHR),
+                min_image_count: min_ic,
+                image_format: img_fmt,
+                image_color_space: color_sp,
+                width,
+                height,
+                image_usage: usage,
+                present_mode,
             };
             match backend.create_swapchain(dev, params) {
                 Ok((hsc, _)) => {
                     let gsc = vk.handles.alloc_non_dispatchable(HandleKind::Swapchain, hsc);
-                    write_u64(cell, a(3), gsc);
+                    write_u64(cell, a3, gsc);
                     VK_SUCCESS as i64
                 }
                 Err(e) => e as i64,
             }
         }
-        "vkDestroySwapchainKHR" => {
+        EntryOp::DestroySwapchain => {
             if let (Some(dev), Some(sc)) = (
-                vk.handles.get_dispatchable(a(0), HandleKind::Device),
-                vk.handles.remove_non_dispatchable(a(1), HandleKind::Swapchain),
+                vk.handles.get_dispatchable(a0, HandleKind::Device),
+                vk.handles.remove_non_dispatchable(a1, HandleKind::Swapchain),
             ) {
                 backend.destroy_swapchain(dev, sc);
             }
             0
         }
-        "vkGetSwapchainImagesKHR" => {
-            let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
+        EntryOp::GetSwapchainImages => {
+            let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let Some(sc) = vk.handles.get_non_dispatchable(a(1), HandleKind::Swapchain) else {
+            let Some(sc) = vk.handles.get_non_dispatchable(a1, HandleKind::Swapchain) else {
                 return VK_ERROR_OUT_OF_DATE_KHR as i64 as u64;
             };
-            let (count_va, imgs_va) = (a(2), a(3));
+            let (count_va, imgs_va) = (a2, a3);
             let Some(imgs) = backend.swapchain_images(dev, sc) else {
                 return VK_ERROR_OUT_OF_DATE_KHR as i64 as u64;
             };
@@ -1611,28 +2601,48 @@ fn dispatch_with_backend(
             } else {
                 let req = read_u32(cell, count_va).unwrap_or(0) as usize;
                 let n = req.min(imgs.len());
-                for (i, &hi) in imgs.iter().take(n).enumerate() {
-                    let gi = vk.handles.alloc_non_dispatchable(HandleKind::Image, hi);
-                    write_u64(cell, imgs_va + (i as u64) * 8, gi);
+                if n <= 64 {
+                    let mut g_imgs = [0u64; 64];
+                    for (i, &hi) in imgs.iter().take(n).enumerate() {
+                        g_imgs[i] = vk.handles.alloc_non_dispatchable(HandleKind::Image, hi);
+                    }
+                    write_u64_slice_user(cell, imgs_va, &g_imgs[..n]);
+                } else {
+                    for (i, &hi) in imgs.iter().take(n).enumerate() {
+                        let gi = vk.handles.alloc_non_dispatchable(HandleKind::Image, hi);
+                        write_u64_at(cell, imgs_va, (i as u64) * 8, gi);
+                    }
                 }
                 write_u32(cell, count_va, n as u32);
             }
             VK_SUCCESS as i64
         }
-        "vkAcquireNextImageKHR" | "vkAcquireNextImage2KHR" => {
-            let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
+        EntryOp::AcquireNextImage(is_v2) => {
+            let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let (g_sc, g_sem, g_fence, idx_va) = if name == "vkAcquireNextImage2KHR" {
-                let info = a(1);
-                (
-                    read_u64(cell, info + 16).unwrap_or(0),
-                    read_u64(cell, info + 32).unwrap_or(0),
-                    read_u64(cell, info + 40).unwrap_or(0),
-                    a(2),
-                )
+            let (g_sc, g_sem, g_fence, idx_va) = if is_v2 {
+                let info = a1;
+                let mut raw = [0u8; 32];
+                if info.checked_add(16).is_some_and(|va| cell.read_user(va, &mut raw).is_some()) {
+                    (
+                        u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]),
+                        u64::from_le_bytes([raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23]]),
+                        u64::from_le_bytes([raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31]]),
+                        a2,
+                    )
+                } else {
+                    (
+                        read_u64_at(cell, info, 16).unwrap_or(0),
+                        read_u64_at(cell, info, 32).unwrap_or(0),
+                        read_u64_at(cell, info, 40).unwrap_or(0),
+                        a2,
+                    )
+                }
             } else {
-                (a(1), a(3), a(4), a(5))
+                let a4 = win64_arg(cell, regs, 4).unwrap_or(0);
+                let a5 = win64_arg(cell, regs, 5).unwrap_or(0);
+                (a1, a3, a4, a5)
             };
             let Some(h_sc) = vk.handles.get_non_dispatchable(g_sc, HandleKind::Swapchain) else {
                 return VK_ERROR_OUT_OF_DATE_KHR as i64 as u64;
@@ -1647,29 +2657,74 @@ fn dispatch_with_backend(
                 Err(e) => e as i64,
             }
         }
-        "vkQueuePresentKHR" => {
-            let Some(hq) = vk.handles.get_dispatchable(a(0), HandleKind::Queue) else {
+        EntryOp::QueuePresent => {
+            let Some(hq) = vk.handles.get_dispatchable(a0, HandleKind::Queue) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let pi = a(1);
-            let sc_count = read_u32(cell, pi + 32).unwrap_or(0).min(16);
-            let sc_pp = read_u64(cell, pi + 40).unwrap_or(0);
-            let idx_pp = read_u64(cell, pi + 48).unwrap_or(0);
-            let res_pp = read_u64(cell, pi + 56).unwrap_or(0);
-            let mut h_scs = Vec::with_capacity(sc_count as usize);
-            let mut idxs = Vec::with_capacity(sc_count as usize);
-            for i in 0..sc_count as u64 {
-                let g_sc = read_u64(cell, sc_pp + i * 8).unwrap_or(0);
-                let h_sc = vk.handles.get_non_dispatchable(g_sc, HandleKind::Swapchain).unwrap_or(0);
-                let img_idx = read_u32(cell, idx_pp + i * 4).unwrap_or(0);
-                h_scs.push(h_sc);
-                idxs.push(img_idx);
+            let pi = a1;
+            let mut hdr = [0u8; 32];
+            let (sc_count, sc_pp, idx_pp, res_pp) =
+                if pi.checked_add(32).is_some_and(|va| cell.read_user(va, &mut hdr).is_some()) {
+                    (
+                        u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]).min(16),
+                        u64::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]]),
+                        u64::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23]]),
+                        u64::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31]]),
+                    )
+                } else {
+                    (
+                        read_u32_at(cell, pi, 32).unwrap_or(0).min(16),
+                        read_u64_at(cell, pi, 40).unwrap_or(0),
+                        read_u64_at(cell, pi, 48).unwrap_or(0),
+                        read_u64_at(cell, pi, 56).unwrap_or(0),
+                    )
+                };
+            let count = sc_count as usize;
+            if count == 0 {
+                return VK_SUCCESS as i64 as u64;
             }
-            let results = backend.queue_present(hq, &h_scs, &idxs);
+            if count == 1 {
+                let g_sc = read_u64(cell, sc_pp).unwrap_or(0);
+                let h_sc = vk.handles.get_non_dispatchable(g_sc, HandleKind::Swapchain).unwrap_or(0);
+                let img_idx = read_u32(cell, idx_pp).unwrap_or(0);
+                let (sid, w, h, img_idx, r) = backend.queue_present_one(hq, h_sc, img_idx);
+                if res_pp != 0 {
+                    write_u32(cell, res_pp, r as u32);
+                }
+                if sid != 0 && r >= 0 {
+                    pending_presents.push((sid, w, h, img_idx));
+                }
+                return r as i64 as u64;
+            }
+            let mut h_scs = [0u64; 16];
+            let mut idxs = [0u32; 16];
+            let mut sc_raw = [0u8; 16 * 8];
+            let mut idx_raw = [0u8; 16 * 4];
+            let bulk_sc = sc_pp != 0 && cell.read_user(sc_pp, &mut sc_raw[..count * 8]).is_some();
+            let bulk_idx = idx_pp != 0 && cell.read_user(idx_pp, &mut idx_raw[..count * 4]).is_some();
+            for i in 0..count {
+                let g_sc = if bulk_sc {
+                    let o = i * 8;
+                    u64::from_le_bytes([
+                        sc_raw[o], sc_raw[o + 1], sc_raw[o + 2], sc_raw[o + 3],
+                        sc_raw[o + 4], sc_raw[o + 5], sc_raw[o + 6], sc_raw[o + 7],
+                    ])
+                } else {
+                    read_u64_at(cell, sc_pp, (i as u64) * 8).unwrap_or(0)
+                };
+                h_scs[i] = vk.handles.get_non_dispatchable(g_sc, HandleKind::Swapchain).unwrap_or(0);
+                idxs[i] = if bulk_idx {
+                    let o = i * 4;
+                    u32::from_le_bytes([idx_raw[o], idx_raw[o + 1], idx_raw[o + 2], idx_raw[o + 3]])
+                } else {
+                    read_u32_at(cell, idx_pp, (i as u64) * 4).unwrap_or(0)
+                };
+            }
+            let results = backend.queue_present(hq, &h_scs[..count], &idxs[..count]);
             let mut overall = VK_SUCCESS;
             for (i, &(sid, w, h, img_idx, r)) in results.iter().enumerate() {
                 if res_pp != 0 {
-                    write_u32(cell, res_pp + (i as u64) * 4, r as u32);
+                    write_u32_at(cell, res_pp, (i as u64) * 4, r as u32);
                 }
                 if sid != 0 && r >= 0 {
                     pending_presents.push((sid, w, h, img_idx));
@@ -1680,181 +2735,159 @@ fn dispatch_with_backend(
             }
             overall as i64
         }
-        "vkAllocateMemory" => {
-            let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
+        EntryOp::AllocateMemory => {
+            let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let size = read_u64(cell, a(1) + 16).unwrap_or(4096);
+            let size = read_u64_at(cell, a1, 16).unwrap_or(4096);
             let h = match backend.alloc_object(HandleKind::DeviceMemory, dev, size) {
                 Ok(h) => h,
                 Err(e) => return e as i64 as u64,
             };
-            vk.mem_sizes.insert(h, size);
+            vk.mem_table.insert(h, MemEntry { size, mapped: None });
             let g = vk.handles.alloc_non_dispatchable(HandleKind::DeviceMemory, h);
-            write_u64(cell, a(3), g);
+            write_u64(cell, a3, g);
             VK_SUCCESS as i64
         }
-        "vkFreeMemory" => {
-            if let Some(h) = vk.handles.remove_non_dispatchable(a(1), HandleKind::DeviceMemory) {
-                vk.mem_sizes.remove(&h);
-                vk.mapped_mem.remove(&h);
+        EntryOp::FreeMemory => {
+            if let Some(h) = vk.handles.remove_non_dispatchable(a1, HandleKind::DeviceMemory) {
+                vk.mem_table.remove(&h);
                 backend.destroy_object(HandleKind::DeviceMemory, h);
             }
             0
         }
-        "vkMapMemory" => {
-            let Some(h) = vk.handles.get_non_dispatchable(a(1), HandleKind::DeviceMemory) else {
+        EntryOp::MapMemory => {
+            let Some(h) = vk.handles.get_non_dispatchable(a1, HandleKind::DeviceMemory) else {
                 return VK_ERROR_OUT_OF_HOST_MEMORY as i64 as u64;
             };
-            let offset = a(2);
-            let size = vk.mem_sizes.get(&h).copied().unwrap_or(4096).min(16 << 20);
-            let mapped = if let Some(&m) = vk.mapped_mem.get(&h) {
-                m
+            let offset = a2;
+            let pp_data = win64_arg(cell, regs, 5).unwrap_or(0);
+            let mapped = if let Some(entry) = vk.mem_table.get_mut(&h) {
+                if let Some(m) = entry.mapped {
+                    m
+                } else {
+                    let size = entry.size.min(16 << 20);
+                    let pages = size.div_ceil(PAGE).max(1);
+                    let Some(next_va) = pages
+                        .checked_add(1)
+                        .and_then(|p| p.checked_mul(PAGE))
+                        .and_then(|bytes| vk.next_map_va.checked_add(bytes))
+                    else {
+                        return VK_ERROR_OUT_OF_HOST_MEMORY as i64 as u64;
+                    };
+                    let va = vk.next_map_va;
+                    if cell.map(va, pages, Access::USER_RW).is_err() {
+                        return VK_ERROR_OUT_OF_HOST_MEMORY as i64 as u64;
+                    }
+                    vk.next_map_va = next_va;
+                    let m = MappedMemory { size, guest_va: va };
+                    entry.mapped = Some(m);
+                    m
+                }
             } else {
+                let size = 4096u64;
+                let Some(next_va) = vk.next_map_va.checked_add(2 * PAGE) else {
+                    return VK_ERROR_OUT_OF_HOST_MEMORY as i64 as u64;
+                };
                 let va = vk.next_map_va;
-                let pages = size.div_ceil(PAGE).max(1);
-                if cell.map(va, pages, Access::USER_RW).is_err() {
+                if cell.map(va, 1, Access::USER_RW).is_err() {
                     return VK_ERROR_OUT_OF_HOST_MEMORY as i64 as u64;
                 }
-                vk.next_map_va += (pages + 1) * PAGE;
+                vk.next_map_va = next_va;
                 let m = MappedMemory { size, guest_va: va };
-                vk.mapped_mem.insert(h, m);
+                vk.mem_table.insert(h, MemEntry { size, mapped: Some(m) });
                 m
             };
-            write_u64(cell, a(5), mapped.guest_va + offset.min(mapped.size));
-            VK_SUCCESS as i64
+            if let Some(ptr) = mapped.guest_va.checked_add(offset.min(mapped.size)) {
+                write_u64(cell, pp_data, ptr);
+                VK_SUCCESS as i64
+            } else {
+                VK_ERROR_OUT_OF_HOST_MEMORY as i64
+            }
         }
-        "vkUnmapMemory"
-        | "vkFlushMappedMemoryRanges"
-        | "vkInvalidateMappedMemoryRanges"
-        | "vkBindBufferMemory"
-        | "vkBindBufferMemory2"
-        | "vkBindBufferMemory2KHR"
-        | "vkBindImageMemory"
-        | "vkBindImageMemory2"
-        | "vkBindImageMemory2KHR"
-        | "vkQueueWaitIdle"
-        | "vkDeviceWaitIdle"
-        | "vkResetCommandPool"
-        | "vkBeginCommandBuffer"
-        | "vkEndCommandBuffer"
-        | "vkResetCommandBuffer"
-        | "vkUpdateDescriptorSets"
-        | "vkResetDescriptorPool"
-        | "vkFreeDescriptorSets"
-        | "vkFreeCommandBuffers" => VK_SUCCESS as i64,
-        "vkGetBufferMemoryRequirements" | "vkGetBufferMemoryRequirements2" => {
-            let base = if name.contains('2') { a(2) + 16 } else { a(2) };
-            let mut req = [0u8; 24];
-            req[0..8].copy_from_slice(&4096u64.to_le_bytes());
-            req[8..16].copy_from_slice(&256u64.to_le_bytes());
-            req[16..20].copy_from_slice(&0b11u32.to_le_bytes());
-            let _ = cell.write_user(base, &req);
+        EntryOp::GetBufferMemReqs(is_v2) => {
+            let off = if is_v2 { 16 } else { 0 };
+            let _ = write_bytes_at(cell, a2, off, &BUFFER_MEM_REQS);
             0
         }
-        "vkGetImageMemoryRequirements" | "vkGetImageMemoryRequirements2" => {
-            let base = if name.contains('2') { a(2) + 16 } else { a(2) };
-            let mut req = [0u8; 24];
-            req[0..8].copy_from_slice(&(64u64 << 10).to_le_bytes());
-            req[8..16].copy_from_slice(&4096u64.to_le_bytes());
-            req[16..20].copy_from_slice(&0b11u32.to_le_bytes());
-            let _ = cell.write_user(base, &req);
+        EntryOp::GetImageMemReqs(is_v2) => {
+            let off = if is_v2 { 16 } else { 0 };
+            let _ = write_bytes_at(cell, a2, off, &IMAGE_MEM_REQS);
             0
         }
-        "vkCreateBuffer" | "vkCreateImage" | "vkCreateImageView" | "vkCreateSampler"
-        | "vkCreateShaderModule" | "vkCreateDescriptorSetLayout" | "vkCreatePipelineLayout"
-        | "vkCreateDescriptorPool" | "vkCreatePipelineCache" | "vkCreateCommandPool"
-        | "vkCreateQueryPool" => {
-            let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
+        EntryOp::CreateSimple(kind) => {
+            let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
-            };
-            let kind = match name {
-                "vkCreateBuffer" => HandleKind::Buffer,
-                "vkCreateImage" => HandleKind::Image,
-                "vkCreateImageView" => HandleKind::ImageView,
-                "vkCreateSampler" => HandleKind::Sampler,
-                "vkCreateShaderModule" => HandleKind::ShaderModule,
-                "vkCreateDescriptorSetLayout" => HandleKind::DescriptorSetLayout,
-                "vkCreatePipelineLayout" => HandleKind::PipelineLayout,
-                "vkCreateDescriptorPool" => HandleKind::DescriptorPool,
-                "vkCreatePipelineCache" => HandleKind::PipelineCache,
-                "vkCreateCommandPool" => HandleKind::CommandPool,
-                _ => HandleKind::QueryPool,
             };
             let h = match backend.alloc_object(kind, dev, 0) {
                 Ok(h) => h,
                 Err(e) => return e as i64 as u64,
             };
             let g = vk.handles.alloc_non_dispatchable(kind, h);
-            write_u64(cell, a(3), g);
+            write_u64(cell, a3, g);
             VK_SUCCESS as i64
         }
-        "vkDestroyBuffer" | "vkDestroyImage" | "vkDestroyImageView" | "vkDestroySampler"
-        | "vkDestroyShaderModule" | "vkDestroyDescriptorSetLayout"
-        | "vkDestroyPipelineLayout" | "vkDestroyDescriptorPool" | "vkDestroyPipelineCache"
-        | "vkDestroyCommandPool" | "vkDestroyQueryPool" | "vkDestroyPipeline"
-        | "vkDestroyFence" | "vkDestroySemaphore" => {
-            let kind = match name {
-                "vkDestroyBuffer" => HandleKind::Buffer,
-                "vkDestroyImage" => HandleKind::Image,
-                "vkDestroyImageView" => HandleKind::ImageView,
-                "vkDestroySampler" => HandleKind::Sampler,
-                "vkDestroyShaderModule" => HandleKind::ShaderModule,
-                "vkDestroyDescriptorSetLayout" => HandleKind::DescriptorSetLayout,
-                "vkDestroyPipelineLayout" => HandleKind::PipelineLayout,
-                "vkDestroyDescriptorPool" => HandleKind::DescriptorPool,
-                "vkDestroyPipelineCache" => HandleKind::PipelineCache,
-                "vkDestroyCommandPool" => HandleKind::CommandPool,
-                "vkDestroyQueryPool" => HandleKind::QueryPool,
-                "vkDestroyPipeline" => HandleKind::Pipeline,
-                "vkDestroyFence" => HandleKind::Fence,
-                _ => HandleKind::Semaphore,
-            };
-            if let Some(h) = vk.handles.remove_non_dispatchable(a(1), kind) {
+        EntryOp::DestroySimple(kind) => {
+            if let Some(h) = vk.handles.remove_non_dispatchable(a1, kind) {
                 backend.destroy_object(kind, h);
             }
             0
         }
-        "vkGetBufferDeviceAddress" | "vkGetBufferDeviceAddressKHR" => {
-            let g_buf = read_u64(cell, a(1) + 16).unwrap_or(0);
+        EntryOp::GetBufferDeviceAddress => {
+            let g_buf = read_u64_at(cell, a1, 16).unwrap_or(0);
             let Some(hb) = vk.handles.get_non_dispatchable(g_buf, HandleKind::Buffer) else {
                 return 0;
             };
             return backend.buffer_device_address(hb);
         }
-        "vkCreateFence" => {
-            let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
+        EntryOp::CreateFence => {
+            let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let flags = read_u32(cell, a(1) + 16).unwrap_or(0);
+            let flags = read_u32_at(cell, a1, 16).unwrap_or(0);
             let h = match backend.alloc_object(HandleKind::Fence, dev, (flags & 1) as u64) {
                 Ok(h) => h,
                 Err(e) => return e as i64 as u64,
             };
             let g = vk.handles.alloc_non_dispatchable(HandleKind::Fence, h);
-            write_u64(cell, a(3), g);
+            write_u64(cell, a3, g);
             VK_SUCCESS as i64
         }
-        "vkResetFences" => {
-            let (count, ptr) = (a(1) as u32, a(2));
-            for i in 0..count.min(64) as u64 {
-                if let Some(g) = read_u64(cell, ptr + i * 8) {
-                    if let Some(h) = vk.handles.get_non_dispatchable(g, HandleKind::Fence) {
-                        backend.signal_fence(h, false);
+        EntryOp::ResetFences => {
+            let count = (a1 as u32).min(64) as usize;
+            let ptr = a2;
+            if count > 0 && ptr != 0 {
+                let mut raw = [0u8; 64 * 8];
+                if cell.read_user(ptr, &mut raw[..count * 8]).is_some() {
+                    for chunk in raw[..count * 8].chunks_exact(8) {
+                        let g = u64::from_le_bytes([
+                            chunk[0], chunk[1], chunk[2], chunk[3],
+                            chunk[4], chunk[5], chunk[6], chunk[7],
+                        ]);
+                        if let Some(h) = vk.handles.get_non_dispatchable(g, HandleKind::Fence) {
+                            backend.signal_fence(h, false);
+                        }
+                    }
+                } else {
+                    for i in 0..count as u64 {
+                        if let Some(g) = read_u64_at(cell, ptr, i * 8) {
+                            if let Some(h) = vk.handles.get_non_dispatchable(g, HandleKind::Fence) {
+                                backend.signal_fence(h, false);
+                            }
+                        }
                     }
                 }
             }
             VK_SUCCESS as i64
         }
-        "vkGetFenceStatus" => {
-            let Some(h) = vk.handles.get_non_dispatchable(a(1), HandleKind::Fence) else {
+        EntryOp::GetFenceStatus => {
+            let Some(h) = vk.handles.get_non_dispatchable(a1, HandleKind::Fence) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
             if backend.fence_signaled(h) { VK_SUCCESS as i64 } else { VK_NOT_READY as i64 }
         }
-        "vkWaitForFences" => VK_SUCCESS as i64,
-        "vkCreateSemaphore" => {
-            let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
+        EntryOp::CreateSemaphore => {
+            let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
             let h = match backend.alloc_object(HandleKind::Semaphore, dev, 0) {
@@ -1862,133 +2895,197 @@ fn dispatch_with_backend(
                 Err(e) => return e as i64 as u64,
             };
             let g = vk.handles.alloc_non_dispatchable(HandleKind::Semaphore, h);
-            write_u64(cell, a(3), g);
+            write_u64(cell, a3, g);
             VK_SUCCESS as i64
         }
-        "vkGetSemaphoreCounterValue" | "vkGetSemaphoreCounterValueKHR" => {
-            let Some(h) = vk.handles.get_non_dispatchable(a(1), HandleKind::Semaphore) else {
+        EntryOp::GetSemaphoreCounterValue => {
+            let Some(h) = vk.handles.get_non_dispatchable(a1, HandleKind::Semaphore) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
             let v = backend.semaphore_counter(h);
-            write_u64(cell, a(2), v);
+            write_u64(cell, a2, v);
             VK_SUCCESS as i64
         }
-        "vkSignalSemaphore" | "vkSignalSemaphoreKHR" => {
-            let info = a(1);
-            let g_sem = read_u64(cell, info + 16).unwrap_or(0);
-            let val = read_u64(cell, info + 24).unwrap_or(0);
+        EntryOp::SignalSemaphore => {
+            let info = a1;
+            let mut raw = [0u8; 16];
+            let (g_sem, val) = if info.checked_add(16).is_some_and(|va| cell.read_user(va, &mut raw).is_some()) {
+                (
+                    u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]),
+                    u64::from_le_bytes([raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]]),
+                )
+            } else {
+                (
+                    read_u64_at(cell, info, 16).unwrap_or(0),
+                    read_u64_at(cell, info, 24).unwrap_or(0),
+                )
+            };
             if let Some(h) = vk.handles.get_non_dispatchable(g_sem, HandleKind::Semaphore) {
                 backend.signal_semaphore(h, val);
             }
             VK_SUCCESS as i64
         }
-        "vkWaitSemaphores" | "vkWaitSemaphoresKHR" => VK_SUCCESS as i64,
-        "vkAllocateCommandBuffers" => {
-            let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
+        EntryOp::AllocateCommandBuffers => {
+            let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let count = read_u32(cell, a(1) + 28).unwrap_or(1).min(64);
-            let out_va = a(2);
-            let mut allocated = Vec::with_capacity(count as usize);
-            for _ in 0..count {
+            let count = read_u32_at(cell, a1, 28).unwrap_or(1).min(64) as usize;
+            let out_va = a2;
+            let mut host_handles = [0u64; 64];
+            for i in 0..count {
                 match backend.alloc_object(HandleKind::CommandBuffer, dev, 0) {
-                    Ok(h) => allocated.push(h),
+                    Ok(h) => host_handles[i] = h,
                     Err(e) => {
-                        for old in allocated { backend.destroy_object(HandleKind::CommandBuffer, old); }
+                        for &old in &host_handles[..i] {
+                            backend.destroy_object(HandleKind::CommandBuffer, old);
+                        }
                         return e as i64 as u64;
                     }
                 }
             }
-            for (i, h) in allocated.into_iter().enumerate() {
-                let g = vk
-                    .handles
-                    .alloc_dispatchable(cell, HandleKind::CommandBuffer, h, &mut vk.handles_mapped)
-                    .unwrap_or(0);
-                write_u64(cell, out_va + i as u64 * 8, g);
+            let mut guest_handles = [0u64; 64];
+            for i in 0..count {
+                let Some(g) = vk.handles.alloc_dispatchable(
+                    cell,
+                    HandleKind::CommandBuffer,
+                    host_handles[i],
+                    &mut vk.handles_mapped,
+                ) else {
+                    for &old_g in &guest_handles[..i] {
+                        vk.handles.remove_dispatchable(old_g, HandleKind::CommandBuffer);
+                    }
+                    for &old_h in &host_handles[..count] {
+                        backend.destroy_object(HandleKind::CommandBuffer, old_h);
+                    }
+                    return VK_ERROR_OUT_OF_HOST_MEMORY as i64 as u64;
+                };
+                guest_handles[i] = g;
+            }
+            write_u64_slice_user(cell, out_va, &guest_handles[..count]);
+            VK_SUCCESS as i64
+        }
+        EntryOp::FreeCommandBuffers => {
+            let count = (a2 as u32).min(64) as usize;
+            let ptr = a3;
+            if count > 0 && ptr != 0 && vk.handles.get_dispatchable(a0, HandleKind::Device).is_some() {
+                let mut raw = [0u8; 64 * 8];
+                if cell.read_user(ptr, &mut raw[..count * 8]).is_some() {
+                    for chunk in raw[..count * 8].chunks_exact(8) {
+                        let g = u64::from_le_bytes([
+                            chunk[0], chunk[1], chunk[2], chunk[3],
+                            chunk[4], chunk[5], chunk[6], chunk[7],
+                        ]);
+                        if let Some(h) = vk.handles.remove_dispatchable(g, HandleKind::CommandBuffer) {
+                            backend.destroy_object(HandleKind::CommandBuffer, h);
+                        }
+                    }
+                } else {
+                    for i in 0..count as u64 {
+                        if let Some(g) = read_u64_at(cell, ptr, i * 8) {
+                            if let Some(h) = vk.handles.remove_dispatchable(g, HandleKind::CommandBuffer) {
+                                backend.destroy_object(HandleKind::CommandBuffer, h);
+                            }
+                        }
+                    }
+                }
             }
             VK_SUCCESS as i64
         }
-        "vkAllocateDescriptorSets" => {
-            let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
+        EntryOp::ResetCommandBuffer => {
+            if let Some(hcmd) = vk.handles.get_dispatchable(a0, HandleKind::CommandBuffer) {
+                backend.reset_cmd(hcmd);
+            }
+            VK_SUCCESS as i64
+        }
+        EntryOp::AllocateDescriptorSets => {
+            let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let count = read_u32(cell, a(1) + 24).unwrap_or(1).min(64);
-            let out_va = a(2);
-            let mut allocated = Vec::with_capacity(count as usize);
-            for _ in 0..count {
+            let count = read_u32_at(cell, a1, 24).unwrap_or(1).min(64) as usize;
+            let out_va = a2;
+            let mut host_handles = [0u64; 64];
+            for i in 0..count {
                 match backend.alloc_object(HandleKind::DescriptorSet, dev, 0) {
-                    Ok(h) => allocated.push(h),
+                    Ok(h) => host_handles[i] = h,
                     Err(e) => {
-                        for old in allocated { backend.destroy_object(HandleKind::DescriptorSet, old); }
+                        for &old in &host_handles[..i] {
+                            backend.destroy_object(HandleKind::DescriptorSet, old);
+                        }
                         return e as i64 as u64;
                     }
                 }
             }
-            for (i, h) in allocated.into_iter().enumerate() {
-                let g = vk.handles.alloc_non_dispatchable(HandleKind::DescriptorSet, h);
-                write_u64(cell, out_va + i as u64 * 8, g);
+            let mut guest_handles = [0u64; 64];
+            for i in 0..count {
+                guest_handles[i] = vk.handles.alloc_non_dispatchable(HandleKind::DescriptorSet, host_handles[i]);
+            }
+            write_u64_slice_user(cell, out_va, &guest_handles[..count]);
+            VK_SUCCESS as i64
+        }
+        EntryOp::FreeDescriptorSets => {
+            let count = (a2 as u32).min(64) as usize;
+            let ptr = a3;
+            if count > 0 && ptr != 0 && vk.handles.get_dispatchable(a0, HandleKind::Device).is_some() {
+                let mut raw = [0u8; 64 * 8];
+                if cell.read_user(ptr, &mut raw[..count * 8]).is_some() {
+                    for chunk in raw[..count * 8].chunks_exact(8) {
+                        let g = u64::from_le_bytes([
+                            chunk[0], chunk[1], chunk[2], chunk[3],
+                            chunk[4], chunk[5], chunk[6], chunk[7],
+                        ]);
+                        if let Some(h) = vk.handles.remove_non_dispatchable(g, HandleKind::DescriptorSet) {
+                            backend.destroy_object(HandleKind::DescriptorSet, h);
+                        }
+                    }
+                } else {
+                    for i in 0..count as u64 {
+                        if let Some(g) = read_u64_at(cell, ptr, i * 8) {
+                            if let Some(h) = vk.handles.remove_non_dispatchable(g, HandleKind::DescriptorSet) {
+                                backend.destroy_object(HandleKind::DescriptorSet, h);
+                            }
+                        }
+                    }
+                }
             }
             VK_SUCCESS as i64
         }
-        "vkCreateGraphicsPipelines" | "vkCreateComputePipelines" => {
-            let Some(dev) = vk.handles.get_dispatchable(a(0), HandleKind::Device) else {
+        EntryOp::CreatePipelines => {
+            let Some(dev) = vk.handles.get_dispatchable(a0, HandleKind::Device) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let count = (a(2) as u32).min(64);
-            let out_va = a(5);
-            let mut allocated = Vec::with_capacity(count as usize);
-            for _ in 0..count {
+            let count = (a2 as u32).min(64) as usize;
+            let out_va = win64_arg(cell, regs, 5).unwrap_or(0);
+            let mut host_handles = [0u64; 64];
+            for i in 0..count {
                 match backend.alloc_object(HandleKind::Pipeline, dev, 0) {
-                    Ok(h) => allocated.push(h),
+                    Ok(h) => host_handles[i] = h,
                     Err(e) => {
-                        for old in allocated { backend.destroy_object(HandleKind::Pipeline, old); }
+                        for &old in &host_handles[..i] {
+                            backend.destroy_object(HandleKind::Pipeline, old);
+                        }
                         return e as i64 as u64;
                     }
                 }
             }
-            for (i, h) in allocated.into_iter().enumerate() {
-                let g = vk.handles.alloc_non_dispatchable(HandleKind::Pipeline, h);
-                write_u64(cell, out_va + i as u64 * 8, g);
+            let mut guest_handles = [0u64; 64];
+            for i in 0..count {
+                guest_handles[i] = vk.handles.alloc_non_dispatchable(HandleKind::Pipeline, host_handles[i]);
             }
+            write_u64_slice_user(cell, out_va, &guest_handles[..count]);
             VK_SUCCESS as i64
         }
-        "vkGetPipelineCacheData" => {
-            write_u64(cell, a(2), 0);
+        EntryOp::GetPipelineCacheData => {
+            write_u64(cell, a2, 0);
             VK_SUCCESS as i64
         }
-        "vkGetQueryPoolResults" => VK_SUCCESS as i64,
-        "vkQueueSubmit" | "vkQueueSubmit2" | "vkQueueSubmit2KHR" => {
-            let Some(hq) = vk.handles.get_dispatchable(a(0), HandleKind::Queue) else {
+        EntryOp::QueueSubmit => {
+            let Some(hq) = vk.handles.get_dispatchable(a0, HandleKind::Queue) else {
                 return VK_ERROR_DEVICE_LOST as i64 as u64;
             };
-            let h_fence = vk.handles.get_non_dispatchable(a(3), HandleKind::Fence).unwrap_or(0);
+            let h_fence = vk.handles.get_non_dispatchable(a3, HandleKind::Fence).unwrap_or(0);
             backend.queue_submit(hq, &[], h_fence, &[]) as i64
         }
-        cmd if cmd.starts_with("vkCmd") => {
-            if let Some(hcmd) = vk.handles.get_dispatchable(a(0), HandleKind::CommandBuffer) {
-                let rec = match cmd {
-                    "vkCmdBeginRendering" | "vkCmdBeginRenderingKHR" => CmdRecord::BeginRendering,
-                    "vkCmdEndRendering" | "vkCmdEndRenderingKHR" => CmdRecord::EndRendering,
-                    "vkCmdPipelineBarrier" | "vkCmdPipelineBarrier2" | "vkCmdPipelineBarrier2KHR" => CmdRecord::Barrier,
-                    "vkCmdBindPipeline" => CmdRecord::BindPipeline(a(1) as u32, a(2)),
-                    "vkCmdDraw" => CmdRecord::Draw(a(1) as u32, a(2) as u32),
-                    "vkCmdDrawIndexed" => CmdRecord::DrawIndexed(a(1) as u32, a(2) as u32),
-                    "vkCmdDispatch" => CmdRecord::Dispatch(a(1) as u32, a(2) as u32, a(3) as u32),
-                    "vkCmdBeginTransformFeedbackEXT" => CmdRecord::TransformFeedback(true),
-                    "vkCmdEndTransformFeedbackEXT" => CmdRecord::TransformFeedback(false),
-                    "vkCmdCopyBuffer" | "vkCmdCopyImage" | "vkCmdCopyBufferToImage"
-                    | "vkCmdCopyImageToBuffer" | "vkCmdBlitImage" => CmdRecord::CopyOrBlit,
-                    "vkCmdResetQueryPool" | "vkCmdBeginQuery" | "vkCmdEndQuery"
-                    | "vkCmdWriteTimestamp" | "vkCmdWriteTimestamp2" | "vkCmdWriteTimestamp2KHR" => {
-                        CmdRecord::Query
-                    }
-                    other => CmdRecord::DynamicState(other),
-                };
-                backend.record_cmd(hcmd, rec);
-            }
-            0
-        }
-        _ => VK_ERROR_EXTENSION_NOT_PRESENT as i64,
+        EntryOp::Unsupported => VK_ERROR_EXTENSION_NOT_PRESENT as i64,
     };
     res as u64
 }
@@ -2001,12 +3098,20 @@ pub fn unix_call(p: &mut WinProcess, code: u32, args: u64, host: &mut impl Host)
     }
     let entry_id = code - 1;
     let mut g = Regs::default();
-    g.rcx = read_u64(&p.cell, args).unwrap_or(0);
-    g.rdx = read_u64(&p.cell, args + 8).unwrap_or(0);
-    g.r8 = read_u64(&p.cell, args + 16).unwrap_or(0);
-    g.r9 = read_u64(&p.cell, args + 24).unwrap_or(0);
+    let mut raw = [0u8; 32];
+    if args != 0 && p.cell.read_user(args, &mut raw).is_some() {
+        g.rcx = u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]);
+        g.rdx = u64::from_le_bytes([raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]]);
+        g.r8 = u64::from_le_bytes([raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23]]);
+        g.r9 = u64::from_le_bytes([raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31]]);
+    } else {
+        g.rcx = read_u64_at(&p.cell, args, 0).unwrap_or(0);
+        g.rdx = read_u64_at(&p.cell, args, 8).unwrap_or(0);
+        g.r8 = read_u64_at(&p.cell, args, 16).unwrap_or(0);
+        g.r9 = read_u64_at(&p.cell, args, 24).unwrap_or(0);
+    }
     let ret = dispatch(p, entry_id, &g, host);
-    let _ = write_u64(&mut p.cell, args + 32, ret);
+    let _ = write_u64_at(&mut p.cell, args, 32, ret);
     crate::win32::Outcome::Return(ret)
 }
 
@@ -2024,29 +3129,22 @@ pub fn build_trampoline_dll(image_base: u64, dll_name: &str, magic_tag: u32, exp
     let eat_off = dir_size;
     let npt_off = eat_off + n * 4;
     let ord_off = npt_off + n * 4;
-    let mut strs = Vec::new();
-    let dll_name_off = strs.len() as u32;
-    strs.extend_from_slice(dll_name.as_bytes());
-    strs.push(0);
+    let strings_base_off = ord_off + n * 2;
+
+    // Precompute exact total string-table byte size to avoid reallocations.
+    let mut total_str_bytes = dll_name.len() + 1;
+    for &(name, _) in exports {
+        total_str_bytes += name.len() + 1;
+    }
 
     // PE Export Name Pointer Table must be lexicographically sorted for binary search.
-    let mut sorted: Vec<(usize, &str, u32)> = exports
-        .iter()
-        .enumerate()
-        .map(|(i, &(name, id))| (i, name, id))
-        .collect();
-    sorted.sort_by(|a, b| a.1.cmp(b.1));
-
-    let mut name_rvas = vec![0u32; exports.len()];
-    let mut ords = vec![0u16; exports.len()];
-    let strings_base_off = ord_off + n * 2;
-    for (pos, &(orig_idx, name, _id)) in sorted.iter().enumerate() {
-        name_rvas[pos] = edata_rva + strings_base_off + strs.len() as u32;
-        ords[pos] = orig_idx as u16;
-        strs.extend_from_slice(name.as_bytes());
-        strs.push(0);
+    let mut sorted: Vec<(usize, &str)> = Vec::with_capacity(exports.len());
+    for (i, &(name, _)) in exports.iter().enumerate() {
+        sorted.push((i, name));
     }
-    let edata_len = strings_base_off + strs.len() as u32;
+    sorted.sort_unstable_by(|a, b| a.1.cmp(b.1));
+
+    let edata_len = strings_base_off + total_str_bytes as u32;
     let image_size = edata_rva + ((edata_len + 0xFFF) & !0xFFF);
     let mut pe = vec![0u8; image_size as usize];
 
@@ -2093,7 +3191,7 @@ pub fn build_trampoline_dll(image_base: u64, dll_name: &str, magic_tag: u32, exp
     pe[sh1 + 20..sh1 + 24].copy_from_slice(&edata_rva.to_le_bytes());
     pe[sh1 + 36..sh1 + 40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
 
-    // Emit .text hypercall stubs
+    // Emit .text hypercall stubs + EAT
     for (i, &(_name, id)) in exports.iter().enumerate() {
         let at = code_rva as usize + i * 16;
         let tag = magic_tag | id;
@@ -2106,33 +3204,42 @@ pub fn build_trampoline_dll(image_base: u64, dll_name: &str, magic_tag: u32, exp
         pe[eat..eat + 4].copy_from_slice(&(code_rva + (i as u32) * 16).to_le_bytes());
     }
 
-    // Emit .edata header + NPT + ordinals + strings
+    // Emit .edata header + NPT + ordinals + strings directly in one pass.
     let ed = edata_rva as usize;
-    pe[ed + 12..ed + 16].copy_from_slice(&(edata_rva + strings_base_off + dll_name_off).to_le_bytes());
+    let str_base_rva = edata_rva + strings_base_off;
+    pe[ed + 12..ed + 16].copy_from_slice(&str_base_rva.to_le_bytes());
     pe[ed + 16..ed + 20].copy_from_slice(&1u32.to_le_bytes()); // Base = 1
     pe[ed + 20..ed + 24].copy_from_slice(&n.to_le_bytes());
     pe[ed + 24..ed + 28].copy_from_slice(&n.to_le_bytes());
     pe[ed + 28..ed + 32].copy_from_slice(&(edata_rva + eat_off).to_le_bytes());
     pe[ed + 32..ed + 36].copy_from_slice(&(edata_rva + npt_off).to_le_bytes());
     pe[ed + 36..ed + 40].copy_from_slice(&(edata_rva + ord_off).to_le_bytes());
-    for (pos, &rva) in name_rvas.iter().enumerate() {
-        let off = (edata_rva + npt_off) as usize + pos * 4;
-        pe[off..off + 4].copy_from_slice(&rva.to_le_bytes());
-        let ooff = (edata_rva + ord_off) as usize + pos * 2;
-        pe[ooff..ooff + 2].copy_from_slice(&ords[pos].to_le_bytes());
+
+    let str_base = str_base_rva as usize;
+    let dll_bytes = dll_name.as_bytes();
+    pe[str_base..str_base + dll_bytes.len()].copy_from_slice(dll_bytes);
+    let mut str_cursor = dll_bytes.len() + 1;
+    let npt_base = (edata_rva + npt_off) as usize;
+    let ord_base = (edata_rva + ord_off) as usize;
+    for (pos, &(orig_idx, name)) in sorted.iter().enumerate() {
+        let rva = str_base_rva + str_cursor as u32;
+        pe[npt_base + pos * 4..npt_base + pos * 4 + 4].copy_from_slice(&rva.to_le_bytes());
+        pe[ord_base + pos * 2..ord_base + pos * 2 + 2].copy_from_slice(&(orig_idx as u16).to_le_bytes());
+        let nb = name.as_bytes();
+        pe[str_base + str_cursor..str_base + str_cursor + nb.len()].copy_from_slice(nb);
+        str_cursor += nb.len() + 1;
     }
-    let str_at = (edata_rva + strings_base_off) as usize;
-    pe[str_at..str_at + strs.len()].copy_from_slice(&strs);
     pe
 }
 
 /// Builds a synthetic `winevulkan.dll` PE32+ DLL suitable for `WineSetup::system32`.
 pub fn build_winevulkan_dll() -> Vec<u8> {
-    let exports: Vec<(&str, u32)> = VK_ENTRYPOINTS
-        .iter()
-        .enumerate()
-        .map(|(i, &n)| (n, i as u32))
-        .collect();
+    let mut exports = [("", 0u32); VK_ENTRYPOINTS.len()];
+    let mut i = 0;
+    while i < VK_ENTRYPOINTS.len() {
+        exports[i] = (VK_ENTRYPOINTS[i], i as u32);
+        i += 1;
+    }
     build_trampoline_dll(0x0000_0001_8000_0000, "winevulkan.dll", cell::VK_CALL, &exports)
 }
 
@@ -2240,14 +3347,15 @@ pub struct SexosLiveVulkanBackend<T: PdxVulkanTransport> {
     pub transport: T,
     epoch: u64,
     next_id: u64,
-    instances: BTreeMap<u64, Vec<String>>,
-    devices: BTreeMap<u64, LiveDevice>,
-    surfaces: BTreeMap<u64, (u64, Option<sex_pdx::gpu_direct::SexosSurfaceCaps>)>,
-    swapchains: BTreeMap<u64, LiveSwapchain>,
-    pinned_mem: BTreeMap<u64, PinnedMemory>,
-    fences: BTreeMap<u64, bool>,
-    semaphores: BTreeMap<u64, u64>,
-    bda_addrs: BTreeMap<u64, u64>,
+    primary_device: u64,
+    instances: FlatMap<u64, Vec<String>>,
+    devices: FlatMap<u64, LiveDevice>,
+    surfaces: FlatMap<u64, (u64, Option<sex_pdx::gpu_direct::SexosSurfaceCaps>)>,
+    swapchains: FlatMap<u64, LiveSwapchain>,
+    pinned_mem: FlatMap<u64, PinnedMemory>,
+    fences: FlatMap<u64, bool>,
+    semaphores: FlatMap<u64, u64>,
+    bda_addrs: FlatMap<u64, u64>,
     timeline_seq: u64,
     pacer: DxvkPacer,
     last_present_mode: u32,
@@ -2262,14 +3370,15 @@ impl<T: PdxVulkanTransport> SexosLiveVulkanBackend<T> {
             transport,
             epoch: 0,
             next_id: 1,
-            instances: BTreeMap::new(),
-            devices: BTreeMap::new(),
-            surfaces: BTreeMap::new(),
-            swapchains: BTreeMap::new(),
-            pinned_mem: BTreeMap::new(),
-            fences: BTreeMap::new(),
-            semaphores: BTreeMap::new(),
-            bda_addrs: BTreeMap::new(),
+            primary_device: 0,
+            instances: FlatMap::new(),
+            devices: FlatMap::new(),
+            surfaces: FlatMap::new(),
+            swapchains: FlatMap::new(),
+            pinned_mem: FlatMap::new(),
+            fences: FlatMap::new(),
+            semaphores: FlatMap::new(),
+            bda_addrs: FlatMap::new(),
             timeline_seq: 1,
             pacer: DxvkPacer::default(),
             last_present_mode: VK_PRESENT_MODE_FIFO_KHR,
@@ -2279,10 +3388,66 @@ impl<T: PdxVulkanTransport> SexosLiveVulkanBackend<T> {
         }
     }
 
+    #[inline]
     fn next_handle(&mut self) -> u64 {
         let h = self.next_id;
         self.next_id += 1;
         h
+    }
+
+    fn present_single(&mut self, sc_h: u64, img_idx: u32) -> (u64, u32, u32, u32, i32) {
+        use sex_pdx::gpu_direct::{
+            PresentMode, PresentToken, OP_SWAPCHAIN_PRESENT, PRESENT_FLAG_DIRECT_SCANOUT,
+        };
+        if let Some(sc) = self.swapchains.get_mut(&sc_h) {
+            if (img_idx as usize) >= sc.images.len() {
+                return (0, 0, 0, img_idx, VK_ERROR_OUT_OF_DATE_KHR);
+            }
+            sc.in_flight_mask &= !(1u8 << (img_idx & 7));
+            self.last_present_mode = match sc.present_mode {
+                PresentMode::Immediate => VK_PRESENT_MODE_IMMEDIATE_KHR,
+                PresentMode::Mailbox => VK_PRESENT_MODE_MAILBOX_KHR,
+                PresentMode::Vrr => VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+                PresentMode::Fifo => VK_PRESENT_MODE_FIFO_KHR,
+            };
+            if sc.present_mode == PresentMode::Mailbox {
+                if sc.pending_mailbox {
+                    self.last_superseded = true;
+                }
+                sc.pending_mailbox = true;
+            } else {
+                sc.pending_mailbox = false;
+            }
+            let acq = self.timeline_seq;
+            let rel = acq.saturating_add(1);
+            self.timeline_seq = self.timeline_seq.saturating_add(2);
+            let sid = sc.surface_id as u64;
+            let surface_id = sc.surface_id;
+            let present_mode = sc.present_mode;
+            let w = sc.width;
+            let h = sc.height;
+            let _ = (&sc.surface, &sc.backings);
+            if let Ok(words) = (PresentToken {
+                surface_id,
+                image_index: img_idx as u8,
+                present_mode,
+                flags: PRESENT_FLAG_DIRECT_SCANOUT,
+                acquire_timeline_point: acq,
+                release_timeline_point: rel,
+            })
+            .encode_words()
+            {
+                let _ = self.transport.display_call(
+                    OP_SWAPCHAIN_PRESENT,
+                    words[0],
+                    words[1],
+                    words[2],
+                );
+                self.display_presents += 1;
+            }
+            return (sid, w, h, img_idx, VK_SUCCESS);
+        }
+        (0, 0, 0, img_idx, VK_ERROR_OUT_OF_DATE_KHR)
     }
 
     fn push_ring_record(&mut self, dev_h: u64, rec: sex_pdx::nvidia_gpu::ring_v3::Record) -> bool {
@@ -2311,7 +3476,7 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
         for ext in exts {
             if ext == "VK_KHR_win32_surface" {
                 translated.push(String::from("VK_SEXOS_surface"));
-            } else if INSTANCE_EXTENSIONS.iter().any(|&(name, _)| name == ext) {
+            } else if is_instance_ext_supported(ext) {
                 translated.push(ext.clone());
             } else {
                 return Err(VK_ERROR_EXTENSION_NOT_PRESENT);
@@ -2361,7 +3526,7 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
 
     fn create_device(&mut self, _phys: u64, exts: &[String]) -> Result<u64, i32> {
         for ext in exts {
-            if !DEVICE_EXTENSIONS.iter().any(|&(name, _)| name == ext) {
+            if !is_device_ext_supported(ext) {
                 return Err(VK_ERROR_EXTENSION_NOT_PRESENT);
             }
         }
@@ -2406,11 +3571,17 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
         }
         let h = 0x3100_0000 + self.next_handle();
         self.devices.insert(h, live);
+        if self.primary_device == 0 || h < self.primary_device {
+            self.primary_device = h;
+        }
         Ok(h)
     }
 
     fn destroy_device(&mut self, dev: u64) {
         if let Some(live) = self.devices.remove(&dev) {
+            if self.primary_device == dev {
+                self.primary_device = self.devices.keys().min().unwrap_or(0);
+            }
             if live.context != 0 {
                 let _ = self.transport.gpu_v3_call(
                     sex_pdx::nvidia_gpu::v3::Call::CtxDestroy {
@@ -2587,6 +3758,9 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
             return Err(VK_ERROR_OUT_OF_DATE_KHR);
         };
         let n = sc.images.len() as u32;
+        if n == 0 {
+            return Err(VK_ERROR_OUT_OF_DATE_KHR);
+        }
         let mut chosen = None;
         for step in 0..n {
             let cand = (sc.next_idx + step) % n;
@@ -2610,7 +3784,7 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
         }
         if semaphore != 0 {
             let v = self.semaphores.get(&semaphore).copied().unwrap_or(0);
-            self.semaphores.insert(semaphore, v + 1);
+            self.semaphores.insert(semaphore, v.saturating_add(1));
         }
         Ok((VK_SUCCESS, idx))
     }
@@ -2621,58 +3795,23 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
         swapchains: &[u64],
         image_indices: &[u32],
     ) -> Vec<(u64, u32, u32, u32, i32)> {
-        use sex_pdx::gpu_direct::{
-            PresentMode, PresentToken, OP_SWAPCHAIN_PRESENT, PRESENT_FLAG_DIRECT_SCANOUT,
-        };
         let mut results = Vec::with_capacity(swapchains.len());
         self.last_superseded = false;
         for (i, &sc_h) in swapchains.iter().enumerate() {
             let img_idx = image_indices.get(i).copied().unwrap_or(0);
-            if let Some(sc) = self.swapchains.get_mut(&sc_h) {
-                sc.in_flight_mask &= !(1u8 << (img_idx % 8));
-                self.last_present_mode = match sc.present_mode {
-                    PresentMode::Immediate => VK_PRESENT_MODE_IMMEDIATE_KHR,
-                    PresentMode::Mailbox => VK_PRESENT_MODE_MAILBOX_KHR,
-                    PresentMode::Vrr => VK_PRESENT_MODE_FIFO_RELAXED_KHR,
-                    PresentMode::Fifo => VK_PRESENT_MODE_FIFO_KHR,
-                };
-                if sc.present_mode == PresentMode::Mailbox {
-                    if sc.pending_mailbox {
-                        self.last_superseded = true;
-                    }
-                    sc.pending_mailbox = true;
-                } else {
-                    sc.pending_mailbox = false;
-                }
-                let acq = self.timeline_seq;
-                let rel = acq + 1;
-                self.timeline_seq += 2;
-                let sid = sc.surface_id as u64;
-                if let Ok(words) = (PresentToken {
-                    surface_id: sc.surface_id,
-                    image_index: img_idx as u8,
-                    present_mode: sc.present_mode,
-                    flags: PRESENT_FLAG_DIRECT_SCANOUT,
-                    acquire_timeline_point: acq,
-                    release_timeline_point: rel,
-                })
-                .encode_words()
-                {
-                    let _ = self.transport.display_call(
-                        OP_SWAPCHAIN_PRESENT,
-                        words[0],
-                        words[1],
-                        words[2],
-                    );
-                    self.display_presents += 1;
-                }
-                let _ = (&sc.surface, &sc.backings);
-                results.push((sid, sc.width, sc.height, img_idx, VK_SUCCESS));
-                continue;
-            }
-            results.push((0, 0, 0, img_idx, VK_ERROR_OUT_OF_DATE_KHR));
+            results.push(self.present_single(sc_h, img_idx));
         }
         results
+    }
+
+    fn queue_present_one(
+        &mut self,
+        _queue: u64,
+        swapchain: u64,
+        image_index: u32,
+    ) -> (u64, u32, u32, u32, i32) {
+        self.last_superseded = false;
+        self.present_single(swapchain, image_index)
     }
 
     fn swapchain_images(&self, _dev: u64, swapchain: u64) -> Option<Vec<u64>> {
@@ -2794,10 +3933,10 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
     fn record_cmd(&mut self, _cmd: u64, _rec: CmdRecord) {}
 
     fn queue_submit(&mut self, queue: u64, _cmds: &[u64], fence: u64, signal_sems: &[u64]) -> i32 {
-        let dev_hint = self.devices.keys().next().copied().unwrap_or(0);
+        let dev_hint = self.primary_device;
         if let Some((ctx, pt)) = self.devices.get_mut(&dev_hint).map(|d| {
             let p = d.next_point;
-            d.next_point += 1;
+            d.next_point = d.next_point.saturating_add(1);
             (d.context, p)
         }) {
             let _ = self.push_ring_record(
@@ -2835,7 +3974,7 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
         }
         for &s in signal_sems {
             let v = self.semaphores.get(&s).copied().unwrap_or(0);
-            self.semaphores.insert(s, v + 1);
+            self.semaphores.insert(s, v.saturating_add(1));
         }
         VK_SUCCESS
     }
@@ -2851,15 +3990,15 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
     }
 
     fn teardown(&mut self) {
-        let sc_keys: Vec<u64> = self.swapchains.keys().copied().collect();
+        let sc_keys: Vec<u64> = self.swapchains.keys().collect();
         for sc_h in sc_keys {
             self.destroy_swapchain(0, sc_h);
         }
-        let pin_keys: Vec<u64> = self.pinned_mem.keys().copied().collect();
+        let pin_keys: Vec<u64> = self.pinned_mem.keys().collect();
         for pin_h in pin_keys {
             self.destroy_object(HandleKind::DeviceMemory, pin_h);
         }
-        let dev_keys: Vec<u64> = self.devices.keys().copied().collect();
+        let dev_keys: Vec<u64> = self.devices.keys().collect();
         for dev_h in dev_keys {
             self.destroy_device(dev_h);
         }
@@ -2867,7 +4006,7 @@ impl<T: PdxVulkanTransport> VulkanBackend for SexosLiveVulkanBackend<T> {
         self.fences.clear();
         self.semaphores.clear();
         self.bda_addrs.clear();
-        let inst_keys: Vec<u64> = self.instances.keys().copied().collect();
+        let inst_keys: Vec<u64> = self.instances.keys().collect();
         for inst_h in inst_keys {
             self.destroy_instance(inst_h);
         }
