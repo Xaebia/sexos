@@ -15,7 +15,6 @@
 #![forbid(unsafe_code)]
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -89,6 +88,16 @@ fn round_sched(state: &mut [u32; 16], m: &[u32; 16], s: &[usize; 16]) {
 }
 
 #[inline(always)]
+fn read_u32_le(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline(always)]
+fn read_u64_le(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[inline(always)]
 fn words_from_le_bytes(block: &[u8; BLAKE3_BLOCK_LEN]) -> [u32; 16] {
     [
         u32::from_le_bytes([block[0], block[1], block[2], block[3]]),
@@ -108,6 +117,228 @@ fn words_from_le_bytes(block: &[u8; BLAKE3_BLOCK_LEN]) -> [u32; 16] {
         u32::from_le_bytes([block[56], block[57], block[58], block[59]]),
         u32::from_le_bytes([block[60], block[61], block[62], block[63]]),
     ]
+}
+
+const MSG_SCHEDULE_U8: [[u8; 16]; 7] = [
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8],
+    [3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1],
+    [10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6],
+    [12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4],
+    [9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7],
+    [11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13],
+];
+
+const BLAKE3_G_IDX: [(u8, u8, u8, u8, u8, u8); 8] = [
+    (0, 4, 8, 12, 0, 1),
+    (1, 5, 9, 13, 2, 3),
+    (2, 6, 10, 14, 4, 5),
+    (3, 7, 11, 15, 6, 7),
+    (0, 5, 10, 15, 8, 9),
+    (1, 6, 11, 12, 10, 11),
+    (2, 7, 8, 13, 12, 13),
+    (3, 4, 9, 14, 14, 15),
+];
+
+#[inline(always)]
+fn g_lanes<const N: usize>(
+    a: &mut [u32; N],
+    b: &mut [u32; N],
+    c: &mut [u32; N],
+    d: &mut [u32; N],
+    mx: &[u32; N],
+    my: &[u32; N],
+) {
+    for k in 0..N {
+        a[k] = a[k].wrapping_add(b[k]).wrapping_add(mx[k]);
+    }
+    for k in 0..N {
+        let t = d[k] ^ a[k];
+        d[k] = (t >> 16) | (t << 16);
+    }
+    for k in 0..N {
+        c[k] = c[k].wrapping_add(d[k]);
+    }
+    for k in 0..N {
+        let t = b[k] ^ c[k];
+        b[k] = (t >> 12) | (t << 20);
+    }
+    for k in 0..N {
+        a[k] = a[k].wrapping_add(b[k]).wrapping_add(my[k]);
+    }
+    for k in 0..N {
+        let t = d[k] ^ a[k];
+        d[k] = (t >> 8) | (t << 24);
+    }
+    for k in 0..N {
+        c[k] = c[k].wrapping_add(d[k]);
+    }
+    for k in 0..N {
+        let t = b[k] ^ c[k];
+        b[k] = (t >> 7) | (t << 25);
+    }
+}
+
+/// Pure-safe SIMD-auto-vectorized N-lane BLAKE3 block compression (`N = 4` or `16`).
+///
+/// Keeping one G-call per inner loop iteration stays below LLVM's SLP recursion
+/// cutoff while emitting zero bounds checks (`& 15`) and full 128-bit NEON /
+/// SSE2 / AVX2 vector arithmetic across all `N` parallel chunks.
+#[inline(never)]
+fn compress_cv_n<const N: usize>(
+    cv: &mut [[u32; N]; 8],
+    m: &[[u32; N]; 16],
+    ctr_lo: &[u32; N],
+    ctr_hi: &[u32; N],
+    flags: u32,
+) {
+    let mut s = [[0u32; N]; 16];
+    for i in 0..8 {
+        s[i] = cv[i];
+    }
+    for k in 0..N {
+        s[8][k] = BLAKE3_IV[0];
+        s[9][k] = BLAKE3_IV[1];
+        s[10][k] = BLAKE3_IV[2];
+        s[11][k] = BLAKE3_IV[3];
+        s[12][k] = ctr_lo[k];
+        s[13][k] = ctr_hi[k];
+        s[14][k] = BLAKE3_BLOCK_LEN as u32;
+        s[15][k] = flags;
+    }
+    for r in 0..7 {
+        let sc = &MSG_SCHEDULE_U8[r];
+        for &(a, b, c, d, ix, iy) in &BLAKE3_G_IDX {
+            let ai = (a & 15) as usize;
+            let bi = (b & 15) as usize;
+            let ci = (c & 15) as usize;
+            let di = (d & 15) as usize;
+            let mx = &m[(sc[(ix & 15) as usize] & 15) as usize];
+            let my = &m[(sc[(iy & 15) as usize] & 15) as usize];
+            let (mut sa, mut sb, mut sc_, mut sd) = (s[ai], s[bi], s[ci], s[di]);
+            g_lanes(&mut sa, &mut sb, &mut sc_, &mut sd, mx, my);
+            s[ai] = sa;
+            s[bi] = sb;
+            s[ci] = sc_;
+            s[di] = sd;
+        }
+    }
+    for i in 0..8 {
+        for k in 0..N {
+            cv[i][k] = s[i][k] ^ s[i + 8][k];
+        }
+    }
+}
+
+#[inline(always)]
+fn scatter_block_into_m<const N: usize>(m: &mut [[u32; N]; 16], lane: usize, b: &[u8; BLAKE3_BLOCK_LEN]) {
+    let w = words_from_le_bytes(b);
+    for i in 0..16 {
+        m[i][lane] = w[i];
+    }
+}
+
+/// Compresses `N` consecutive 1024-byte chunks (`N * 1024` bytes) in parallel.
+#[inline(never)]
+fn compress_n_chunks<const N: usize>(data: &[u8], chunk_counter: u64) -> [[u32; 8]; N] {
+    let mut cv = [[0u32; N]; 8];
+    for i in 0..8 {
+        for k in 0..N {
+            cv[i][k] = BLAKE3_IV[i];
+        }
+    }
+    let mut ctr_lo = [0u32; N];
+    let mut ctr_hi = [0u32; N];
+    for k in 0..N {
+        let c = chunk_counter + k as u64;
+        ctr_lo[k] = c as u32;
+        ctr_hi[k] = (c >> 32) as u32;
+    }
+    let mut m = [[0u32; N]; 16];
+    for blk in 0..16usize {
+        let boff = blk * BLAKE3_BLOCK_LEN;
+        for lane in 0..N {
+            let base = lane * BLAKE3_CHUNK_LEN + boff;
+            if let Some(slice) = data.get(base..base + BLAKE3_BLOCK_LEN) {
+                if let Some((arr, _)) = slice.split_first_chunk::<BLAKE3_BLOCK_LEN>() {
+                    scatter_block_into_m(&mut m, lane, arr);
+                }
+            }
+        }
+        let flags: u32 = if blk == 0 {
+            FLAG_CHUNK_START as u32
+        } else if blk == 15 {
+            FLAG_CHUNK_END as u32
+        } else {
+            0
+        };
+        compress_cv_n::<N>(&mut cv, &m, &ctr_lo, &ctr_hi, flags);
+    }
+    let mut out = [[0u32; 8]; N];
+    for lane in 0..N {
+        for i in 0..8 {
+            out[lane][i] = cv[i][lane];
+        }
+    }
+    out
+}
+
+/// Compresses `N` consecutive 16-`CacheLine` chunks (`N * 16` lines) in parallel.
+#[inline(never)]
+fn compress_n_chunks_cache_lines<const N: usize>(
+    lines: &[CacheLine],
+    chunk_counter: u64,
+) -> [[u32; 8]; N] {
+    let mut cv = [[0u32; N]; 8];
+    for i in 0..8 {
+        for k in 0..N {
+            cv[i][k] = BLAKE3_IV[i];
+        }
+    }
+    let mut ctr_lo = [0u32; N];
+    let mut ctr_hi = [0u32; N];
+    for k in 0..N {
+        let c = chunk_counter + k as u64;
+        ctr_lo[k] = c as u32;
+        ctr_hi[k] = (c >> 32) as u32;
+    }
+    let mut m = [[0u32; N]; 16];
+    for blk in 0..16usize {
+        for lane in 0..N {
+            if let Some(line) = lines.get(lane * 16 + blk) {
+                scatter_block_into_m(&mut m, lane, &line.0);
+            }
+        }
+        let flags: u32 = if blk == 0 {
+            FLAG_CHUNK_START as u32
+        } else if blk == 15 {
+            FLAG_CHUNK_END as u32
+        } else {
+            0
+        };
+        compress_cv_n::<N>(&mut cv, &m, &ctr_lo, &ctr_hi, flags);
+    }
+    let mut out = [[0u32; 8]; N];
+    for lane in 0..N {
+        for i in 0..8 {
+            out[lane][i] = cv[i][lane];
+        }
+    }
+    out
+}
+
+#[inline(always)]
+fn reduce_4_to_2(cvs: &[[u32; 8]; 4]) -> ([u32; 8], [u32; 8]) {
+    (parent_cv(cvs[0], cvs[1]), parent_cv(cvs[2], cvs[3]))
+}
+
+#[inline(always)]
+fn reduce_16_to_2(cvs: &[[u32; 8]; 16]) -> ([u32; 8], [u32; 8]) {
+    let p0 = parent_cv(parent_cv(cvs[0], cvs[1]), parent_cv(cvs[2], cvs[3]));
+    let p1 = parent_cv(parent_cv(cvs[4], cvs[5]), parent_cv(cvs[6], cvs[7]));
+    let p2 = parent_cv(parent_cv(cvs[8], cvs[9]), parent_cv(cvs[10], cvs[11]));
+    let p3 = parent_cv(parent_cv(cvs[12], cvs[13]), parent_cv(cvs[14], cvs[15]));
+    (parent_cv(p0, p1), parent_cv(p2, p3))
 }
 
 #[inline(always)]
@@ -203,37 +434,29 @@ impl Output {
 
 /// Zero-copy compression of a full 1024-byte chunk (16x 64-byte blocks).
 #[inline]
-fn compress_full_chunk(chunk: &[u8], chunk_counter: u64) -> [u32; 8] {
-    let b0: &[u8; BLAKE3_BLOCK_LEN] = chunk[0..BLAKE3_BLOCK_LEN].try_into().unwrap();
-    let mut cv = compress_cv(
-        &BLAKE3_IV,
-        &words_from_le_bytes(b0),
-        chunk_counter,
-        BLAKE3_BLOCK_LEN as u32,
-        FLAG_CHUNK_START,
-    );
-    for b in 1..15 {
-        let block: &[u8; BLAKE3_BLOCK_LEN] = chunk[b * BLAKE3_BLOCK_LEN..(b + 1) * BLAKE3_BLOCK_LEN]
-            .try_into()
-            .unwrap();
+fn compress_full_chunk(chunk: &[u8; BLAKE3_CHUNK_LEN], chunk_counter: u64) -> [u32; 8] {
+    let mut cv = BLAKE3_IV;
+    let mut rem: &[u8] = chunk;
+    let mut b = 0usize;
+    while let Some((block, rest)) = rem.split_first_chunk::<BLAKE3_BLOCK_LEN>() {
+        let flags = if b == 0 {
+            FLAG_CHUNK_START
+        } else if b == 15 {
+            FLAG_CHUNK_END
+        } else {
+            0
+        };
         cv = compress_cv(
             &cv,
             &words_from_le_bytes(block),
             chunk_counter,
             BLAKE3_BLOCK_LEN as u32,
-            0,
+            flags,
         );
+        rem = rest;
+        b += 1;
     }
-    let b15: &[u8; BLAKE3_BLOCK_LEN] = chunk[15 * BLAKE3_BLOCK_LEN..16 * BLAKE3_BLOCK_LEN]
-        .try_into()
-        .unwrap();
-    compress_cv(
-        &cv,
-        &words_from_le_bytes(b15),
-        chunk_counter,
-        BLAKE3_BLOCK_LEN as u32,
-        FLAG_CHUNK_END,
-    )
+    cv
 }
 
 /// Builds a BLAKE3 `Output` for a single chunk (`0..=1024` bytes) with zero heap allocs.
@@ -242,12 +465,15 @@ fn chunk_output(mut data: &[u8], chunk_counter: u64) -> Output {
     let mut cv = BLAKE3_IV;
     let mut blocks_compressed = 0u8;
     while data.len() > BLAKE3_BLOCK_LEN {
-        let block: &[u8; BLAKE3_BLOCK_LEN] = data[..BLAKE3_BLOCK_LEN].try_into().unwrap();
-        let words = words_from_le_bytes(block);
-        let flags = if blocks_compressed == 0 { FLAG_CHUNK_START } else { 0 };
-        cv = compress_cv(&cv, &words, chunk_counter, BLAKE3_BLOCK_LEN as u32, flags);
-        blocks_compressed += 1;
-        data = &data[BLAKE3_BLOCK_LEN..];
+        if let Some((block, rest)) = data.split_first_chunk::<BLAKE3_BLOCK_LEN>() {
+            let words = words_from_le_bytes(block);
+            let flags = if blocks_compressed == 0 { FLAG_CHUNK_START } else { 0 };
+            cv = compress_cv(&cv, &words, chunk_counter, BLAKE3_BLOCK_LEN as u32, flags);
+            blocks_compressed += 1;
+            data = rest;
+        } else {
+            break;
+        }
     }
     let mut tail = [0u8; BLAKE3_BLOCK_LEN];
     tail[..data.len()].copy_from_slice(data);
@@ -313,17 +539,20 @@ impl ChunkState {
             // Zero-copy fast path when aligned on a 64B block boundary with more bytes following.
             if self.block_len == 0 && input.len() > BLAKE3_BLOCK_LEN {
                 while input.len() > BLAKE3_BLOCK_LEN {
-                    let blk: &[u8; BLAKE3_BLOCK_LEN] = input[..BLAKE3_BLOCK_LEN].try_into().unwrap();
-                    let block_words = words_from_le_bytes(blk);
-                    self.chaining_value = compress_cv(
-                        &self.chaining_value,
-                        &block_words,
-                        self.chunk_counter,
-                        BLAKE3_BLOCK_LEN as u32,
-                        self.start_flag(),
-                    );
-                    self.blocks_compressed += 1;
-                    input = &input[BLAKE3_BLOCK_LEN..];
+                    if let Some((blk, rest)) = input.split_first_chunk::<BLAKE3_BLOCK_LEN>() {
+                        let block_words = words_from_le_bytes(blk);
+                        self.chaining_value = compress_cv(
+                            &self.chaining_value,
+                            &block_words,
+                            self.chunk_counter,
+                            BLAKE3_BLOCK_LEN as u32,
+                            self.start_flag(),
+                        );
+                        self.blocks_compressed += 1;
+                        input = rest;
+                    } else {
+                        break;
+                    }
                 }
             }
             let want = BLAKE3_BLOCK_LEN - (self.block_len as usize);
@@ -367,6 +596,11 @@ fn parent_output(left_cv: [u32; 8], right_cv: [u32; 8]) -> Output {
     }
 }
 
+#[inline(always)]
+fn parent_cv(left_cv: [u32; 8], right_cv: [u32; 8]) -> [u32; 8] {
+    parent_output(left_cv, right_cv).chaining_value()
+}
+
 /// Incremental pure-Rust BLAKE3-256 hasher (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocs).
 pub struct Blake3Hasher {
     chunk_state: ChunkState,
@@ -400,10 +634,36 @@ impl Blake3Hasher {
     fn add_chunk_chaining_value(&mut self, mut new_cv: [u32; 8], mut total_chunks: u64) {
         while total_chunks & 1 == 0 {
             let left = self.pop_stack();
-            new_cv = parent_output(left, new_cv).chaining_value();
+            new_cv = parent_cv(left, new_cv);
             total_chunks >>= 1;
         }
         self.push_stack(new_cv);
+    }
+
+    #[inline]
+    fn add_4chunk_subtree(&mut self, cvs: [[u32; 8]; 4], total_chunks_after: u64) {
+        let (p01, p23) = reduce_4_to_2(&cvs);
+        let mut subtree = parent_cv(p01, p23);
+        let mut t = total_chunks_after >> 2;
+        while t & 1 == 0 {
+            let left = self.pop_stack();
+            subtree = parent_cv(left, subtree);
+            t >>= 1;
+        }
+        self.push_stack(subtree);
+    }
+
+    #[inline]
+    fn add_16chunk_subtree(&mut self, cvs: [[u32; 8]; 16], total_chunks_after: u64) {
+        let (left8, right8) = reduce_16_to_2(&cvs);
+        let mut subtree = parent_cv(left8, right8);
+        let mut t = total_chunks_after >> 4;
+        while t & 1 == 0 {
+            let left = self.pop_stack();
+            subtree = parent_cv(left, subtree);
+            t >>= 1;
+        }
+        self.push_stack(subtree);
     }
 
     /// Absorbs `input` bytes into the hasher.
@@ -415,14 +675,48 @@ impl Blake3Hasher {
                 self.add_chunk_chaining_value(chunk_cv, total_chunks);
                 self.chunk_state = ChunkState::new(total_chunks);
             }
-            // Zero-copy fast path for full 1024-byte chunks when chunk_state is empty.
+            // Zero-copy SIMD fast paths for full 16 KiB / 4 KiB / 1 KiB chunks when chunk_state is empty.
             if self.chunk_state.len() == 0 && input.len() > BLAKE3_CHUNK_LEN {
                 let mut counter = self.chunk_state.chunk_counter;
+                // Align to 4-chunk boundary.
+                while (counter & 3) != 0 && input.len() > BLAKE3_CHUNK_LEN {
+                    if let Some((chunk, rest)) = input.split_first_chunk::<BLAKE3_CHUNK_LEN>() {
+                        let chunk_cv = compress_full_chunk(chunk, counter);
+                        counter += 1;
+                        self.add_chunk_chaining_value(chunk_cv, counter);
+                        input = rest;
+                    } else {
+                        break;
+                    }
+                }
+                // Align to 16-chunk boundary when >= 16 KiB remains.
+                while (counter & 15) != 0 && input.len() > 4 * BLAKE3_CHUNK_LEN {
+                    let cvs = compress_n_chunks::<4>(&input[..4 * BLAKE3_CHUNK_LEN], counter);
+                    counter += 4;
+                    self.add_4chunk_subtree(cvs, counter);
+                    input = &input[4 * BLAKE3_CHUNK_LEN..];
+                }
+                while input.len() > 16 * BLAKE3_CHUNK_LEN {
+                    let cvs = compress_n_chunks::<16>(&input[..16 * BLAKE3_CHUNK_LEN], counter);
+                    counter += 16;
+                    self.add_16chunk_subtree(cvs, counter);
+                    input = &input[16 * BLAKE3_CHUNK_LEN..];
+                }
+                while input.len() > 4 * BLAKE3_CHUNK_LEN {
+                    let cvs = compress_n_chunks::<4>(&input[..4 * BLAKE3_CHUNK_LEN], counter);
+                    counter += 4;
+                    self.add_4chunk_subtree(cvs, counter);
+                    input = &input[4 * BLAKE3_CHUNK_LEN..];
+                }
                 while input.len() > BLAKE3_CHUNK_LEN {
-                    let chunk_cv = compress_full_chunk(&input[..BLAKE3_CHUNK_LEN], counter);
-                    counter += 1;
-                    self.add_chunk_chaining_value(chunk_cv, counter);
-                    input = &input[BLAKE3_CHUNK_LEN..];
+                    if let Some((chunk, rest)) = input.split_first_chunk::<BLAKE3_CHUNK_LEN>() {
+                        let chunk_cv = compress_full_chunk(chunk, counter);
+                        counter += 1;
+                        self.add_chunk_chaining_value(chunk_cv, counter);
+                        input = rest;
+                    } else {
+                        break;
+                    }
                 }
                 self.chunk_state = ChunkState::new(counter);
             }
@@ -451,49 +745,145 @@ impl Default for Blake3Hasher {
     }
 }
 
-/// Computes the standard 32-byte BLAKE3-256 digest of `data` (zero heap allocations).
+/// Computes the standard 32-byte BLAKE3-256 digest of `data` (zero heap allocations,
+/// 16-way + 4-way SIMD-auto-vectorized for multi-chunk and 4 KiB block payloads).
 pub fn blake3_hash(data: &[u8]) -> BlockDigest {
     if data.len() <= BLAKE3_CHUNK_LEN {
         return chunk_output(data, 0).root_hash();
+    }
+    if data.len() == 4 * BLAKE3_CHUNK_LEN {
+        let cvs = compress_n_chunks::<4>(data, 0);
+        let (p01, p23) = reduce_4_to_2(&cvs);
+        return parent_output(p01, p23).root_hash();
     }
     let mut cv_stack = [[0u32; 8]; 54];
     let mut cv_stack_len = 0usize;
     let mut rem = data;
     let mut chunk_counter = 0u64;
-    while rem.len() > BLAKE3_CHUNK_LEN {
-        let mut new_cv = compress_full_chunk(&rem[..BLAKE3_CHUNK_LEN], chunk_counter);
-        chunk_counter += 1;
-        let mut total_chunks = chunk_counter;
-        while total_chunks & 1 == 0 {
+
+    while rem.len() > 16 * BLAKE3_CHUNK_LEN {
+        let cvs = compress_n_chunks::<16>(&rem[..16 * BLAKE3_CHUNK_LEN], chunk_counter);
+        let (left8, right8) = reduce_16_to_2(&cvs);
+        let mut subtree = parent_cv(left8, right8);
+        chunk_counter += 16;
+        let mut t = chunk_counter >> 4;
+        while t & 1 == 0 {
             cv_stack_len -= 1;
-            new_cv = parent_output(cv_stack[cv_stack_len], new_cv).chaining_value();
-            total_chunks >>= 1;
+            subtree = parent_cv(cv_stack[cv_stack_len], subtree);
+            t >>= 1;
         }
-        cv_stack[cv_stack_len] = new_cv;
+        cv_stack[cv_stack_len] = subtree;
         cv_stack_len += 1;
-        rem = &rem[BLAKE3_CHUNK_LEN..];
+        rem = &rem[16 * BLAKE3_CHUNK_LEN..];
     }
-    let mut output = chunk_output(rem, chunk_counter);
-    while cv_stack_len > 0 {
-        cv_stack_len -= 1;
-        output = parent_output(cv_stack[cv_stack_len], output.chaining_value());
+
+    if rem.len() == 16 * BLAKE3_CHUNK_LEN {
+        let cvs = compress_n_chunks::<16>(rem, chunk_counter);
+        let (left8, right8) = reduce_16_to_2(&cvs);
+        let mut output = parent_output(left8, right8);
+        while cv_stack_len > 0 {
+            cv_stack_len -= 1;
+            output = parent_output(cv_stack[cv_stack_len], output.chaining_value());
+        }
+        return output.root_hash();
     }
-    output.root_hash()
+
+    while rem.len() > 4 * BLAKE3_CHUNK_LEN {
+        let cvs = compress_n_chunks::<4>(&rem[..4 * BLAKE3_CHUNK_LEN], chunk_counter);
+        let (p01, p23) = reduce_4_to_2(&cvs);
+        let mut subtree = parent_cv(p01, p23);
+        chunk_counter += 4;
+        let mut t = chunk_counter >> 2;
+        while t & 1 == 0 {
+            cv_stack_len -= 1;
+            subtree = parent_cv(cv_stack[cv_stack_len], subtree);
+            t >>= 1;
+        }
+        cv_stack[cv_stack_len] = subtree;
+        cv_stack_len += 1;
+        rem = &rem[4 * BLAKE3_CHUNK_LEN..];
+    }
+
+    finalize_blake3_tail(rem, &mut cv_stack, cv_stack_len, chunk_counter)
 }
 
-/// Zero-copy BLAKE3-256 directly over 64-byte aligned `CacheLine`s (16 lines = 1 BLAKE3 chunk).
+/// Zero-copy 16-way + 4-way SIMD BLAKE3-256 directly over 64-byte aligned `CacheLine`s.
 fn blake3_hash_cache_lines(lines: &[CacheLine], byte_len: u64) -> BlockDigest {
     let total = byte_len as usize;
     if total == 0 {
         return chunk_output(&[], 0).root_hash();
     }
+    if total == 4 * BLAKE3_CHUNK_LEN && lines.len() >= 64 {
+        let cvs = compress_n_chunks_cache_lines::<4>(&lines[..64], 0);
+        let (p01, p23) = reduce_4_to_2(&cvs);
+        return parent_output(p01, p23).root_hash();
+    }
+
     let mut cv_stack = [[0u32; 8]; 54];
     let mut cv_stack_len = 0usize;
     let mut chunk_counter = 0u64;
     let mut line_idx = 0usize;
     let mut rem = total;
 
-    // Every 16 CacheLines is exactly one 1024-byte BLAKE3 chunk.
+    // 16-way SIMD fast path: 256 CacheLines = 16 KiB = 16 parallel BLAKE3 chunks.
+    while rem > 16 * BLAKE3_CHUNK_LEN && line_idx + 256 <= lines.len() {
+        let cvs = compress_n_chunks_cache_lines::<16>(&lines[line_idx..line_idx + 256], chunk_counter);
+        let (left8, right8) = reduce_16_to_2(&cvs);
+        let mut subtree = parent_cv(left8, right8);
+        line_idx += 256;
+        rem -= 16 * BLAKE3_CHUNK_LEN;
+        chunk_counter += 16;
+        let mut t = chunk_counter >> 4;
+        while t & 1 == 0 {
+            cv_stack_len -= 1;
+            subtree = parent_cv(cv_stack[cv_stack_len], subtree);
+            t >>= 1;
+        }
+        cv_stack[cv_stack_len] = subtree;
+        cv_stack_len += 1;
+    }
+
+    if rem == 16 * BLAKE3_CHUNK_LEN && line_idx + 256 <= lines.len() {
+        let cvs = compress_n_chunks_cache_lines::<16>(&lines[line_idx..line_idx + 256], chunk_counter);
+        let (left8, right8) = reduce_16_to_2(&cvs);
+        let mut output = parent_output(left8, right8);
+        while cv_stack_len > 0 {
+            cv_stack_len -= 1;
+            output = parent_output(cv_stack[cv_stack_len], output.chaining_value());
+        }
+        return output.root_hash();
+    }
+
+    // 4-way SIMD fast path: 64 CacheLines = 4096 bytes = 4 BLAKE3 chunks.
+    while rem > 4 * BLAKE3_CHUNK_LEN && line_idx + 64 <= lines.len() {
+        let cvs = compress_n_chunks_cache_lines::<4>(&lines[line_idx..line_idx + 64], chunk_counter);
+        let (p01, p23) = reduce_4_to_2(&cvs);
+        let mut subtree = parent_cv(p01, p23);
+        line_idx += 64;
+        rem -= 4 * BLAKE3_CHUNK_LEN;
+        chunk_counter += 4;
+        let mut t = chunk_counter >> 2;
+        while t & 1 == 0 {
+            cv_stack_len -= 1;
+            subtree = parent_cv(cv_stack[cv_stack_len], subtree);
+            t >>= 1;
+        }
+        cv_stack[cv_stack_len] = subtree;
+        cv_stack_len += 1;
+    }
+
+    if rem == 4 * BLAKE3_CHUNK_LEN && line_idx + 64 <= lines.len() {
+        let cvs = compress_n_chunks_cache_lines::<4>(&lines[line_idx..line_idx + 64], chunk_counter);
+        let (p01, p23) = reduce_4_to_2(&cvs);
+        let mut output = parent_output(p01, p23);
+        while cv_stack_len > 0 {
+            cv_stack_len -= 1;
+            output = parent_output(cv_stack[cv_stack_len], output.chaining_value());
+        }
+        return output.root_hash();
+    }
+
+    // Remaining complete 16-CacheLine chunks (0..3 chunks).
     while rem > BLAKE3_CHUNK_LEN && line_idx + 16 <= lines.len() {
         let mut cv = BLAKE3_IV;
         for b in 0..16 {
@@ -513,7 +903,7 @@ fn blake3_hash_cache_lines(lines: &[CacheLine], byte_len: u64) -> BlockDigest {
         let mut total_chunks = chunk_counter;
         while total_chunks & 1 == 0 {
             cv_stack_len -= 1;
-            cv = parent_output(cv_stack[cv_stack_len], cv).chaining_value();
+            cv = parent_cv(cv_stack[cv_stack_len], cv);
             total_chunks >>= 1;
         }
         cv_stack[cv_stack_len] = cv;
@@ -554,20 +944,31 @@ fn blake3_hash_cache_lines(lines: &[CacheLine], byte_len: u64) -> BlockDigest {
     output.root_hash()
 }
 
+#[inline]
+fn encode_digest_hex_bytes(digest: &BlockDigest) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    buf
+}
+
 /// Formats a 32-byte BLAKE3 digest as lowercase hex (`64` characters).
 pub fn digest_hex(digest: &BlockDigest) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    let buf = encode_digest_hex_bytes(digest);
+    String::from(core::str::from_utf8(&buf).unwrap_or(""))
 }
 
 /// Formats a 32-byte BLAKE3 digest as a SexOS content-addressed URI (`hash://blake3:<hex>`).
 pub fn format_blake3_uri(digest: &BlockDigest) -> String {
-    format!("hash://blake3:{}", digest_hex(digest))
+    const PREFIX: &str = "hash://blake3:";
+    let buf = encode_digest_hex_bytes(digest);
+    let mut out = String::with_capacity(PREFIX.len() + 64);
+    out.push_str(PREFIX);
+    out.push_str(core::str::from_utf8(&buf).unwrap_or(""));
+    out
 }
 
 // ============================================================================
@@ -834,24 +1235,301 @@ where
     Ok(())
 }
 
+fn build_root_hash_header(
+    kind: DocKind,
+    byte_len: u64,
+    block_size: usize,
+    block_count: usize,
+) -> [u8; 51] {
+    let mut hdr = [0u8; 51];
+    hdr[0..24].copy_from_slice(b"sexos.office.cow.root.v1");
+    hdr[24..27].copy_from_slice(&kind.encode());
+    hdr[27..35].copy_from_slice(&byte_len.to_le_bytes());
+    hdr[35..43].copy_from_slice(&(block_size as u64).to_le_bytes());
+    hdr[43..51].copy_from_slice(&(block_count as u64).to_le_bytes());
+    hdr
+}
+
+/// Copies a 64-byte aligned BLAKE3 block at byte offset `start` from the virtual
+/// stream `(hdr[0..51] || block_hashes[0..N])` without staging a multi-KiB buffer.
+#[inline(always)]
+fn read_root_stream_block(
+    hdr: &[u8; 51],
+    block_hashes: &[BlockDigest],
+    start: usize,
+) -> [u8; BLAKE3_BLOCK_LEN] {
+    let mut out = [0u8; BLAKE3_BLOCK_LEN];
+    if start == 0 {
+        out[..51].copy_from_slice(hdr);
+        out[51..64].copy_from_slice(&block_hashes[0][..13]);
+    } else {
+        let rel = start - 51;
+        let idx = rel / 32;
+        // Because `start` is a non-zero multiple of 64, `(start - 51) % 32 == 13` always.
+        out[0..19].copy_from_slice(&block_hashes[idx][13..32]);
+        out[19..51].copy_from_slice(&block_hashes[idx + 1]);
+        out[51..64].copy_from_slice(&block_hashes[idx + 2][..13]);
+    }
+    out
+}
+
+#[inline(never)]
+fn compress_n_chunks_root_stream<const N: usize>(
+    hdr: &[u8; 51],
+    block_hashes: &[BlockDigest],
+    chunk_counter: u64,
+) -> [[u32; 8]; N] {
+    let mut cv = [[0u32; N]; 8];
+    for i in 0..8 {
+        for k in 0..N {
+            cv[i][k] = BLAKE3_IV[i];
+        }
+    }
+    let mut ctr_lo = [0u32; N];
+    let mut ctr_hi = [0u32; N];
+    for k in 0..N {
+        let c = chunk_counter + k as u64;
+        ctr_lo[k] = c as u32;
+        ctr_hi[k] = (c >> 32) as u32;
+    }
+    let base_byte = (chunk_counter as usize) * BLAKE3_CHUNK_LEN;
+    let mut m = [[0u32; N]; 16];
+    for blk in 0..16usize {
+        let boff = blk * BLAKE3_BLOCK_LEN;
+        for lane in 0..N {
+            let b = read_root_stream_block(hdr, block_hashes, base_byte + lane * BLAKE3_CHUNK_LEN + boff);
+            scatter_block_into_m(&mut m, lane, &b);
+        }
+        let flags: u32 = if blk == 0 {
+            FLAG_CHUNK_START as u32
+        } else if blk == 15 {
+            FLAG_CHUNK_END as u32
+        } else {
+            0
+        };
+        compress_cv_n::<N>(&mut cv, &m, &ctr_lo, &ctr_hi, flags);
+    }
+    let mut out = [[0u32; 8]; N];
+    for lane in 0..N {
+        for i in 0..8 {
+            out[lane][i] = cv[i][lane];
+        }
+    }
+    out
+}
+
+/// Computes the snapshot Merkle root hash over `block_hashes` with zero heap
+/// allocations and direct 16-way + 4-way SIMD BLAKE3 compression.
 fn compute_root_hash(
     kind: DocKind,
     byte_len: u64,
     block_size: usize,
     block_hashes: &[BlockDigest],
 ) -> BlockDigest {
-    let mut h = Blake3Hasher::new();
-    let mut hdr = [0u8; 51];
-    hdr[0..24].copy_from_slice(b"sexos.office.cow.root.v1");
-    hdr[24..27].copy_from_slice(&kind.encode());
-    hdr[27..35].copy_from_slice(&byte_len.to_le_bytes());
-    hdr[35..43].copy_from_slice(&(block_size as u64).to_le_bytes());
-    hdr[43..51].copy_from_slice(&(block_hashes.len() as u64).to_le_bytes());
-    h.update(&hdr);
-    for bh in block_hashes {
-        h.update(bh);
+    let hdr = build_root_hash_header(kind, byte_len, block_size, block_hashes.len());
+    let total_bytes = hdr.len() + block_hashes.len() * 32;
+    if total_bytes <= BLAKE3_CHUNK_LEN {
+        let mut buf = [0u8; BLAKE3_CHUNK_LEN];
+        buf[..51].copy_from_slice(&hdr);
+        let mut pos = 51usize;
+        for bh in block_hashes {
+            buf[pos..pos + 32].copy_from_slice(bh);
+            pos += 32;
+        }
+        return chunk_output(&buf[..pos], 0).root_hash();
     }
-    h.finalize()
+
+    let mut cv_stack = [[0u32; 8]; 54];
+    let mut cv_stack_len = 0usize;
+    let mut chunk_counter = 0u64;
+    let mut rem_bytes = total_bytes;
+
+    while rem_bytes > 16 * BLAKE3_CHUNK_LEN {
+        let cvs = compress_n_chunks_root_stream::<16>(&hdr, block_hashes, chunk_counter);
+        let (left8, right8) = reduce_16_to_2(&cvs);
+        let mut subtree = parent_cv(left8, right8);
+        chunk_counter += 16;
+        rem_bytes -= 16 * BLAKE3_CHUNK_LEN;
+        let mut t = chunk_counter >> 4;
+        while t & 1 == 0 {
+            cv_stack_len -= 1;
+            subtree = parent_cv(cv_stack[cv_stack_len], subtree);
+            t >>= 1;
+        }
+        cv_stack[cv_stack_len] = subtree;
+        cv_stack_len += 1;
+    }
+
+    while rem_bytes > 4 * BLAKE3_CHUNK_LEN {
+        let cvs = compress_n_chunks_root_stream::<4>(&hdr, block_hashes, chunk_counter);
+        let (p01, p23) = reduce_4_to_2(&cvs);
+        let mut subtree = parent_cv(p01, p23);
+        chunk_counter += 4;
+        rem_bytes -= 4 * BLAKE3_CHUNK_LEN;
+        let mut t = chunk_counter >> 2;
+        while t & 1 == 0 {
+            cv_stack_len -= 1;
+            subtree = parent_cv(cv_stack[cv_stack_len], subtree);
+            t >>= 1;
+        }
+        cv_stack[cv_stack_len] = subtree;
+        cv_stack_len += 1;
+    }
+
+    // Materialize only the remaining <= 4 KiB tail into a small stack buffer.
+    let mut tail = [0u8; 4 * BLAKE3_CHUNK_LEN];
+    let start_byte = (chunk_counter as usize) * BLAKE3_CHUNK_LEN;
+    let mut dst_pos = 0usize;
+    let mut cur = start_byte;
+    if cur < 51 {
+        let take = (51 - cur).min(rem_bytes);
+        tail[..take].copy_from_slice(&hdr[cur..cur + take]);
+        dst_pos += take;
+        cur += take;
+    }
+    while dst_pos < rem_bytes {
+        let rel = cur - 51;
+        let idx = rel / 32;
+        let off = rel % 32;
+        let take = (32 - off).min(rem_bytes - dst_pos);
+        tail[dst_pos..dst_pos + take].copy_from_slice(&block_hashes[idx][off..off + take]);
+        dst_pos += take;
+        cur += take;
+    }
+
+    finalize_blake3_tail(&tail[..rem_bytes], &mut cv_stack, cv_stack_len, chunk_counter)
+}
+
+/// Computes the snapshot Merkle root hash directly from the raw contiguous
+/// `block_count * 32`-byte slice inside a WAL `CommitSnapshot` payload without
+/// allocating `Vec<BlockDigest>` first.
+fn compute_root_hash_from_raw(
+    kind: DocKind,
+    byte_len: u64,
+    block_size: usize,
+    block_count: usize,
+    raw_blocks: &[u8],
+) -> BlockDigest {
+    let hdr = build_root_hash_header(kind, byte_len, block_size, block_count);
+    let total_bytes = hdr.len() + raw_blocks.len();
+    if total_bytes <= BLAKE3_CHUNK_LEN {
+        let mut buf = [0u8; BLAKE3_CHUNK_LEN];
+        buf[..51].copy_from_slice(&hdr);
+        buf[51..51 + raw_blocks.len()].copy_from_slice(raw_blocks);
+        return chunk_output(&buf[..total_bytes], 0).root_hash();
+    }
+
+    let mut cv_stack = [[0u32; 8]; 54];
+
+    if total_bytes <= 4 * BLAKE3_CHUNK_LEN {
+        let mut stage = [0u8; 4 * BLAKE3_CHUNK_LEN];
+        stage[..51].copy_from_slice(&hdr);
+        stage[51..total_bytes].copy_from_slice(raw_blocks);
+        return finalize_blake3_tail(&stage[..total_bytes], &mut cv_stack, 0, 0);
+    }
+
+    // First 4 KiB combines the 51-byte header + first 4045 bytes of raw_blocks.
+    let first_take = 4 * BLAKE3_CHUNK_LEN - 51;
+    let mut first_4k = [0u8; 4 * BLAKE3_CHUNK_LEN];
+    first_4k[..51].copy_from_slice(&hdr);
+    first_4k[51..].copy_from_slice(&raw_blocks[..first_take]);
+    let cvs = compress_n_chunks::<4>(&first_4k, 0);
+    let (p01, p23) = reduce_4_to_2(&cvs);
+    cv_stack[0] = parent_cv(p01, p23);
+    let mut cv_stack_len = 1usize;
+    let mut chunk_counter = 4u64;
+
+    // Remaining bytes are already contiguous in `raw_blocks[first_take..]`: zero-copy SIMD!
+    let mut rem = &raw_blocks[first_take..];
+    while (chunk_counter & 15) != 0 && rem.len() > 4 * BLAKE3_CHUNK_LEN {
+        let cvs = compress_n_chunks::<4>(&rem[..4 * BLAKE3_CHUNK_LEN], chunk_counter);
+        let (p01, p23) = reduce_4_to_2(&cvs);
+        let mut subtree = parent_cv(p01, p23);
+        chunk_counter += 4;
+        let mut t = chunk_counter >> 2;
+        while t & 1 == 0 {
+            cv_stack_len -= 1;
+            subtree = parent_cv(cv_stack[cv_stack_len], subtree);
+            t >>= 1;
+        }
+        cv_stack[cv_stack_len] = subtree;
+        cv_stack_len += 1;
+        rem = &rem[4 * BLAKE3_CHUNK_LEN..];
+    }
+    while rem.len() > 16 * BLAKE3_CHUNK_LEN {
+        let cvs = compress_n_chunks::<16>(&rem[..16 * BLAKE3_CHUNK_LEN], chunk_counter);
+        let (left8, right8) = reduce_16_to_2(&cvs);
+        let mut subtree = parent_cv(left8, right8);
+        chunk_counter += 16;
+        let mut t = chunk_counter >> 4;
+        while t & 1 == 0 {
+            cv_stack_len -= 1;
+            subtree = parent_cv(cv_stack[cv_stack_len], subtree);
+            t >>= 1;
+        }
+        cv_stack[cv_stack_len] = subtree;
+        cv_stack_len += 1;
+        rem = &rem[16 * BLAKE3_CHUNK_LEN..];
+    }
+    while rem.len() > 4 * BLAKE3_CHUNK_LEN {
+        let cvs = compress_n_chunks::<4>(&rem[..4 * BLAKE3_CHUNK_LEN], chunk_counter);
+        let (p01, p23) = reduce_4_to_2(&cvs);
+        let mut subtree = parent_cv(p01, p23);
+        chunk_counter += 4;
+        let mut t = chunk_counter >> 2;
+        while t & 1 == 0 {
+            cv_stack_len -= 1;
+            subtree = parent_cv(cv_stack[cv_stack_len], subtree);
+            t >>= 1;
+        }
+        cv_stack[cv_stack_len] = subtree;
+        cv_stack_len += 1;
+        rem = &rem[4 * BLAKE3_CHUNK_LEN..];
+    }
+
+    finalize_blake3_tail(rem, &mut cv_stack, cv_stack_len, chunk_counter)
+}
+
+#[inline]
+fn finalize_blake3_tail(
+    mut rem: &[u8],
+    cv_stack: &mut [[u32; 8]; 54],
+    mut cv_stack_len: usize,
+    mut chunk_counter: u64,
+) -> BlockDigest {
+    if rem.len() == 4 * BLAKE3_CHUNK_LEN {
+        let cvs = compress_n_chunks::<4>(rem, chunk_counter);
+        let (p01, p23) = reduce_4_to_2(&cvs);
+        let mut output = parent_output(p01, p23);
+        while cv_stack_len > 0 {
+            cv_stack_len -= 1;
+            output = parent_output(cv_stack[cv_stack_len], output.chaining_value());
+        }
+        return output.root_hash();
+    }
+    while rem.len() > BLAKE3_CHUNK_LEN {
+        if let Some((chunk, rest)) = rem.split_first_chunk::<BLAKE3_CHUNK_LEN>() {
+            let mut new_cv = compress_full_chunk(chunk, chunk_counter);
+            chunk_counter += 1;
+            let mut total_chunks = chunk_counter;
+            while total_chunks & 1 == 0 {
+                cv_stack_len -= 1;
+                new_cv = parent_cv(cv_stack[cv_stack_len], new_cv);
+                total_chunks >>= 1;
+            }
+            cv_stack[cv_stack_len] = new_cv;
+            cv_stack_len += 1;
+            rem = rest;
+        } else {
+            break;
+        }
+    }
+    let mut output = chunk_output(rem, chunk_counter);
+    while cv_stack_len > 0 {
+        cv_stack_len -= 1;
+        output = parent_output(cv_stack[cv_stack_len], output.chaining_value());
+    }
+    output.root_hash()
 }
 
 #[cfg(test)]
@@ -952,18 +1630,20 @@ fn decode_commit_snapshot_payload(payload: &[u8]) -> Option<DecodedSnapshotPaylo
         return None;
     }
     validate_snapshot_geometry(byte_len, block_size, block_count)?;
-    let label = core::str::from_utf8(&payload[66..label_end]).ok()?.to_string();
-    let mut blocks = Vec::new();
-    blocks.try_reserve_exact(block_count).ok()?;
-    for i in 0..block_count {
-        let off = blocks_start + i * 32;
-        let mut h = [0u8; 32];
-        h.copy_from_slice(&payload[off..off + 32]);
-        blocks.push(h);
-    }
-    if compute_root_hash(kind, byte_len, block_size, &blocks) != root_hash {
+    let raw_blocks = &payload[blocks_start..expected_end];
+    let label_str = core::str::from_utf8(&payload[66..label_end]).ok()?;
+    // Verify Merkle root hash directly over raw payload bytes BEFORE allocating!
+    if compute_root_hash_from_raw(kind, byte_len, block_size, block_count, raw_blocks) != root_hash {
         return None;
     }
+    let mut blocks = Vec::new();
+    blocks.try_reserve_exact(block_count).ok()?;
+    for chunk in raw_blocks.chunks_exact(32) {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(chunk);
+        blocks.push(h);
+    }
+    let label = label_str.to_string();
     Some(DecodedSnapshotPayload {
         id,
         parent,
@@ -1016,6 +1696,219 @@ fn decode_compact_checkpoint_payload(
     Some((kind, block_size, next_snapshot_id, head))
 }
 
+// ============================================================================
+// O(1) #![no_std] Open-Addressed Content-Addressed Block Table
+// ============================================================================
+
+const EMPTY_BUCKET: u32 = u32::MAX;
+
+struct BlockEntry {
+    digest: BlockDigest,
+    data: Arc<[u8]>,
+}
+
+/// Compact O(1) open-addressed block store keyed by uniform BLAKE3-256 digests.
+///
+/// Replaces `BTreeMap<BlockDigest, Arc<[u8]>>` and `BTreeSet<BlockDigest>` in
+/// `#![no_std]` + `alloc` with zero per-node allocations, zero extra hashing
+/// (the first 8 bytes of the BLAKE3 digest are already cryptographically uniform),
+/// O(1) lookups/inserts, O(1) total byte accounting, and O(N) bitmap mark-and-sweep
+/// for compaction and crash-recovery orphan reclamation.
+struct BlockTable {
+    entries: Vec<BlockEntry>,
+    buckets: Vec<u32>,
+    total_bytes: usize,
+}
+
+impl BlockTable {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            buckets: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn hash_prefix(digest: &BlockDigest) -> usize {
+        u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5], digest[6], digest[7],
+        ]) as usize
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[inline]
+    fn index_of(&self, digest: &BlockDigest) -> Option<usize> {
+        let cap = self.buckets.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut slot = Self::hash_prefix(digest) & mask;
+        loop {
+            let idx = self.buckets[slot];
+            if idx == EMPTY_BUCKET {
+                return None;
+            }
+            let i = idx as usize;
+            if self.entries[i].digest == *digest {
+                return Some(i);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, digest: &BlockDigest) -> bool {
+        self.index_of(digest).is_some()
+    }
+
+    #[inline]
+    fn get(&self, digest: &BlockDigest) -> Option<&Arc<[u8]>> {
+        self.index_of(digest).map(|i| &self.entries[i].data)
+    }
+
+    fn rebuild_buckets(&mut self, min_entries: usize) -> Result<(), CowError> {
+        if min_entries == 0 {
+            self.buckets.clear();
+            return Ok(());
+        }
+        // Keep load factor <= 70% with power-of-two table size (minimum 16).
+        let needed = min_entries
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(6))
+            .map(|n| n / 7)
+            .ok_or(CowError::TooLarge)?;
+        let cap = needed.max(16).checked_next_power_of_two().ok_or(CowError::TooLarge)?;
+        let mut buckets = Vec::new();
+        buckets.try_reserve_exact(cap).map_err(|_| CowError::TooLarge)?;
+        buckets.resize(cap, EMPTY_BUCKET);
+        let mask = cap - 1;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let mut slot = Self::hash_prefix(&entry.digest) & mask;
+            while buckets[slot] != EMPTY_BUCKET {
+                slot = (slot + 1) & mask;
+            }
+            buckets[slot] = i as u32;
+        }
+        self.buckets = buckets;
+        Ok(())
+    }
+
+    #[inline]
+    fn insert_if_absent(&mut self, digest: BlockDigest, data: Arc<[u8]>) -> Result<bool, CowError> {
+        if self.entries.len() >= (EMPTY_BUCKET as usize) {
+            return Err(CowError::TooLarge);
+        }
+        let next_len = self.entries.len() + 1;
+        if self.buckets.is_empty() || next_len.saturating_mul(10) > self.buckets.len().saturating_mul(7) {
+            self.rebuild_buckets(next_len)?;
+        }
+        let mask = self.buckets.len() - 1;
+        let mut slot = Self::hash_prefix(&digest) & mask;
+        loop {
+            let idx = self.buckets[slot];
+            if idx == EMPTY_BUCKET {
+                let new_idx = self.entries.len();
+                let data_len = data.len();
+                self.entries.try_reserve(1).map_err(|_| CowError::TooLarge)?;
+                self.entries.push(BlockEntry { digest, data });
+                self.buckets[slot] = new_idx as u32;
+                self.total_bytes = self.total_bytes.saturating_add(data_len);
+                return Ok(true);
+            }
+            if self.entries[idx as usize].digest == digest {
+                return Ok(false);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Reclaims every entry with `marked[i] == false` in O(N) without allocating
+    /// any auxiliary tree/set or reallocating `buckets` (infallible), returning
+    /// the number of entries reclaimed.
+    fn retain_marked(&mut self, marked: &[bool]) -> usize {
+        let before = self.entries.len();
+        let mut write = 0usize;
+        let mut new_total_bytes = 0usize;
+        for read in 0..before {
+            if marked.get(read).copied().unwrap_or(false) {
+                new_total_bytes = new_total_bytes.saturating_add(self.entries[read].data.len());
+                if write != read {
+                    self.entries.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        let reclaimed = before - write;
+        if reclaimed > 0 {
+            self.entries.truncate(write);
+            self.total_bytes = new_total_bytes;
+            if write == 0 {
+                self.buckets.clear();
+            } else {
+                // Existing power-of-two `buckets` is already large enough for `before >= write`
+                // at <= 70% load factor, so in-place re-indexing is infallible and zero-alloc.
+                self.buckets.fill(EMPTY_BUCKET);
+                let mask = self.buckets.len() - 1;
+                for (i, entry) in self.entries.iter().enumerate() {
+                    let mut slot = Self::hash_prefix(&entry.digest) & mask;
+                    while self.buckets[slot] != EMPTY_BUCKET {
+                        slot = (slot + 1) & mask;
+                    }
+                    self.buckets[slot] = i as u32;
+                }
+            }
+        }
+        reclaimed
+    }
+
+    /// Builds a new compacted `BlockTable` containing only marked entries,
+    /// sorted in ascending `BlockDigest` order so compacted WAL output is
+    /// 100% deterministic and byte-identical to `BTreeMap` order.
+    fn compacted_sorted(&self, marked: &[bool]) -> Result<Self, CowError> {
+        let live_count = marked.iter().filter(|&&m| m).count();
+        let mut live_indices = Vec::new();
+        live_indices.try_reserve_exact(live_count).map_err(|_| CowError::TooLarge)?;
+        for (i, &m) in marked.iter().enumerate() {
+            if m {
+                live_indices.push(i);
+            }
+        }
+        live_indices.sort_unstable_by(|&a, &b| self.entries[a].digest.cmp(&self.entries[b].digest));
+
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(live_count).map_err(|_| CowError::TooLarge)?;
+        let mut total_bytes = 0usize;
+        for idx in live_indices {
+            let e = &self.entries[idx];
+            total_bytes = total_bytes.saturating_add(e.data.len());
+            entries.push(BlockEntry {
+                digest: e.digest,
+                data: Arc::clone(&e.data),
+            });
+        }
+        let mut out = Self {
+            entries,
+            buckets: Vec::new(),
+            total_bytes,
+        };
+        out.rebuild_buckets(live_count)?;
+        Ok(out)
+    }
+}
+
 /// Content-addressed block-level CoW document store with an append-only
 /// hash-chained WAL, torn-tail crash recovery, O(1) snapshot checkout/rollback,
 /// and live-set compaction.
@@ -1024,12 +1917,14 @@ pub struct CowDocStore {
     block_size: usize,
     next_snapshot_id: u64,
     head: Option<SnapshotId>,
-    blocks: BTreeMap<BlockDigest, Arc<[u8]>>,
+    blocks: BlockTable,
     snapshots: BTreeMap<SnapshotId, SnapshotRecord>,
     wal: Vec<u8>,
     wal_seq: u64,
     wal_head_hash: BlockDigest,
 }
+
+const _: () = assert!(DEFAULT_BLOCK_SIZE >= MIN_BLOCK_SIZE && DEFAULT_BLOCK_SIZE <= MAX_BLOCK_SIZE);
 
 impl CowDocStore {
     /// Creates an empty CoW store with a custom `block_size` (64..=1 MiB).
@@ -1042,7 +1937,7 @@ impl CowDocStore {
             block_size,
             next_snapshot_id: 1,
             head: None,
-            blocks: BTreeMap::new(),
+            blocks: BlockTable::new(),
             snapshots: BTreeMap::new(),
             wal: Vec::new(),
             wal_seq: 0,
@@ -1052,7 +1947,17 @@ impl CowDocStore {
 
     /// Creates an empty CoW store using [`DEFAULT_BLOCK_SIZE`] (4096 bytes).
     pub fn with_default_blocks(kind: DocKind) -> Self {
-        Self::new(kind, DEFAULT_BLOCK_SIZE).expect("DEFAULT_BLOCK_SIZE is valid")
+        Self {
+            kind,
+            block_size: DEFAULT_BLOCK_SIZE,
+            next_snapshot_id: 1,
+            head: None,
+            blocks: BlockTable::new(),
+            snapshots: BTreeMap::new(),
+            wal: Vec::new(),
+            wal_seq: 0,
+            wal_head_hash: [0u8; 32],
+        }
     }
 
     /// Returns the application kind associated with this store.
@@ -1090,9 +1995,9 @@ impl CowDocStore {
         self.blocks.len()
     }
 
-    /// Returns the total bytes stored across unique deduplicated blocks.
+    /// Returns the total bytes stored across unique deduplicated blocks in O(1).
     pub fn stored_block_bytes(&self) -> usize {
-        self.blocks.values().map(|b| b.len()).sum()
+        self.blocks.total_bytes()
     }
 
     /// Returns a borrow of the append-only hash-chained WAL byte log.
@@ -1115,6 +2020,44 @@ impl CowDocStore {
         self.wal_head_hash
     }
 
+    fn append_wal_frame_into<F>(
+        wal: &mut Vec<u8>,
+        wal_seq: &mut u64,
+        wal_head_hash: &mut BlockDigest,
+        kind: WalOpKind,
+        payload_len: usize,
+        write_payload: F,
+    ) -> Result<(u64, BlockDigest, usize), CowError>
+    where
+        F: FnOnce(&mut Vec<u8>),
+    {
+        let payload_len_u32 = u32::try_from(payload_len).map_err(|_| CowError::TooLarge)?;
+        let seq = wal_seq.checked_add(1).ok_or(CowError::TooLarge)?;
+        let frame_len = WAL_HEADER_LEN
+            .checked_add(payload_len)
+            .and_then(|n| n.checked_add(WAL_TRAILER_LEN))
+            .ok_or(CowError::TooLarge)?;
+        let prev = *wal_head_hash;
+        let before = wal.len();
+
+        wal.try_reserve(frame_len).map_err(|_| CowError::TooLarge)?;
+        wal.extend_from_slice(&WAL_MAGIC);
+        wal.extend_from_slice(&WAL_VERSION.to_le_bytes());
+        wal.push(kind as u8);
+        wal.push(0);
+        wal.extend_from_slice(&seq.to_le_bytes());
+        wal.extend_from_slice(&prev);
+        wal.extend_from_slice(&payload_len_u32.to_le_bytes());
+        write_payload(wal);
+        debug_assert_eq!(wal.len(), before + WAL_HEADER_LEN + payload_len);
+        let record_hash = blake3_hash(&wal[before..]);
+        wal.extend_from_slice(&record_hash);
+
+        *wal_seq = seq;
+        *wal_head_hash = record_hash;
+        Ok((seq, record_hash, wal.len() - before))
+    }
+
     fn append_wal_frame_with<F>(
         &mut self,
         kind: WalOpKind,
@@ -1124,31 +2067,14 @@ impl CowDocStore {
     where
         F: FnOnce(&mut Vec<u8>),
     {
-        let payload_len_u32 = u32::try_from(payload_len).map_err(|_| CowError::TooLarge)?;
-        let seq = self.wal_seq.checked_add(1).ok_or(CowError::TooLarge)?;
-        let frame_len = WAL_HEADER_LEN
-            .checked_add(payload_len)
-            .and_then(|n| n.checked_add(WAL_TRAILER_LEN))
-            .ok_or(CowError::TooLarge)?;
-        let prev = self.wal_head_hash;
-        let before = self.wal.len();
-
-        self.wal.try_reserve(frame_len).map_err(|_| CowError::TooLarge)?;
-        self.wal.extend_from_slice(&WAL_MAGIC);
-        self.wal.extend_from_slice(&WAL_VERSION.to_le_bytes());
-        self.wal.push(kind as u8);
-        self.wal.push(0);
-        self.wal.extend_from_slice(&seq.to_le_bytes());
-        self.wal.extend_from_slice(&prev);
-        self.wal.extend_from_slice(&payload_len_u32.to_le_bytes());
-        write_payload(&mut self.wal);
-        debug_assert_eq!(self.wal.len(), before + WAL_HEADER_LEN + payload_len);
-        let record_hash = blake3_hash(&self.wal[before..]);
-        self.wal.extend_from_slice(&record_hash);
-
-        self.wal_seq = seq;
-        self.wal_head_hash = record_hash;
-        Ok((seq, record_hash, self.wal.len() - before))
+        Self::append_wal_frame_into(
+            &mut self.wal,
+            &mut self.wal_seq,
+            &mut self.wal_head_hash,
+            kind,
+            payload_len,
+            write_payload,
+        )
     }
 
     fn append_wal_frame(&mut self, kind: WalOpKind, payload: &[u8]) -> Result<(u64, BlockDigest, usize), CowError> {
@@ -1209,13 +2135,16 @@ impl CowDocStore {
     /// Unchanged blocks already present in the store are deduplicated and are
     /// NOT re-written to the WAL.
     pub fn commit_full(&mut self, bytes: &[u8], label: &str) -> Result<CommitReport, CowError> {
+        let block_count = bytes.len().div_ceil(self.block_size);
         if (bytes.len() as u64) > MAX_DOCUMENT_BYTES
             || self.next_snapshot_id == u64::MAX
             || label.len() > u16::MAX as usize
+            || self.wal_seq.checked_add((block_count as u64).saturating_add(1)).is_none()
         {
             return Err(CowError::TooLarge);
         }
-        let mut block_hashes = Vec::with_capacity(bytes.len().div_ceil(self.block_size));
+        let mut block_hashes = Vec::new();
+        block_hashes.try_reserve_exact(block_count).map_err(|_| CowError::TooLarge)?;
         let mut new_blocks = 0usize;
         let mut deduplicated_blocks = 0usize;
         let mut wal_bytes_appended = 0usize;
@@ -1227,7 +2156,7 @@ impl CowDocStore {
             } else {
                 let (_, _, added) = self.append_put_block_frame(&digest, chunk)?;
                 wal_bytes_appended += added;
-                self.blocks.insert(digest, Arc::from(chunk));
+                self.blocks.insert_if_absent(digest, Arc::from(chunk))?;
                 new_blocks += 1;
             }
             block_hashes.push(digest);
@@ -1328,6 +2257,9 @@ impl CowDocStore {
         };
 
         let dirty_total = (intervals[0].1 - intervals[0].0) + (intervals[1].1 - intervals[1].0);
+        if self.wal_seq.checked_add((dirty_total as u64).saturating_add(1)).is_none() {
+            return Err(CowError::TooLarge);
+        }
         let mut new_blocks = 0usize;
         let mut deduplicated_blocks = new_block_count - dirty_total;
         let mut wal_bytes_appended = 0usize;
@@ -1358,31 +2290,38 @@ impl CowDocStore {
                     continue;
                 }
 
-                scratch.clear();
-                scratch.resize(blk_len, 0);
-                if let Some(old_hash) = old_blocks.get(blk_idx) {
-                    if let Some(old_data) = self.blocks.get(old_hash) {
-                        let copy_len = old_data.len().min(blk_len);
-                        scratch[..copy_len].copy_from_slice(&old_data[..copy_len]);
+                // Zero-copy fast path: patch completely overwrites this block.
+                let block_slice: &[u8] = if touches_patch && offset <= blk_start && patch_end >= blk_end {
+                    let src_start = blk_start - offset;
+                    &patch[src_start..src_start + blk_len]
+                } else {
+                    scratch.clear();
+                    scratch.resize(blk_len, 0);
+                    if let Some(old_hash) = old_blocks.get(blk_idx) {
+                        if let Some(old_data) = self.blocks.get(old_hash) {
+                            let copy_len = old_data.len().min(blk_len);
+                            scratch[..copy_len].copy_from_slice(&old_data[..copy_len]);
+                        }
                     }
-                }
-                if touches_patch {
-                    let ov_start = blk_start.max(offset);
-                    let ov_end = blk_end.min(patch_end);
-                    let dst_start = ov_start - blk_start;
-                    let src_start = ov_start - offset;
-                    let len = ov_end - ov_start;
-                    scratch[dst_start..dst_start + len]
-                        .copy_from_slice(&patch[src_start..src_start + len]);
-                }
+                    if touches_patch {
+                        let ov_start = blk_start.max(offset);
+                        let ov_end = blk_end.min(patch_end);
+                        let dst_start = ov_start - blk_start;
+                        let src_start = ov_start - offset;
+                        let len = ov_end - ov_start;
+                        scratch[dst_start..dst_start + len]
+                            .copy_from_slice(&patch[src_start..src_start + len]);
+                    }
+                    scratch.as_slice()
+                };
 
-                let digest = blake3_hash(&scratch);
+                let digest = blake3_hash(block_slice);
                 if self.blocks.contains_key(&digest) {
                     deduplicated_blocks += 1;
                 } else {
-                    let (_, _, added) = self.append_put_block_frame(&digest, &scratch)?;
+                    let (_, _, added) = self.append_put_block_frame(&digest, block_slice)?;
                     wal_bytes_appended += added;
-                    self.blocks.insert(digest, Arc::from(scratch.as_slice()));
+                    self.blocks.insert_if_absent(digest, Arc::from(block_slice))?;
                     new_blocks += 1;
                 }
                 next_blocks[blk_idx] = digest;
@@ -1575,18 +2514,23 @@ impl CowDocStore {
     pub fn diff_blocks(&self, a: SnapshotId, b: SnapshotId) -> Result<Vec<usize>, CowError> {
         let ra = self.snapshots.get(&a).ok_or(CowError::SnapshotNotFound(a))?;
         let rb = self.snapshots.get(&b).ok_or(CowError::SnapshotNotFound(b))?;
+        if a == b || Arc::ptr_eq(&ra.blocks, &rb.blocks) {
+            return Ok(Vec::new());
+        }
+        let min_len = ra.blocks.len().min(rb.blocks.len());
         let max_len = ra.blocks.len().max(rb.blocks.len());
         let mut changed = Vec::new();
-        for idx in 0..max_len {
-            if ra.blocks.get(idx) != rb.blocks.get(idx) {
+        for (idx, (ha, hb)) in ra.blocks[..min_len].iter().zip(&rb.blocks[..min_len]).enumerate() {
+            if ha != hb {
                 changed.push(idx);
             }
         }
+        changed.extend(min_len..max_len);
         Ok(changed)
     }
 
-    /// Reclaims unreachable blocks and rewrites a clean hash-chained WAL
-    /// containing only snapshots matched by `policy`.
+    /// Reclaims unreachable blocks and atomically rewrites a clean hash-chained
+    /// WAL containing only snapshots matched by `policy`.
     pub fn compact(&mut self, policy: CompactionPolicy) -> Result<CompactionReport, CowError> {
         let snapshots_before = self.snapshots.len();
         let blocks_before = self.blocks.len();
@@ -1613,29 +2557,50 @@ impl CowDocStore {
         }
 
         let mut retained_snaps = BTreeMap::new();
-        let mut live_block_hashes = BTreeSet::new();
+        let mut marked = vec![false; self.blocks.len()];
         for id in &keep_ids {
             if let Some(rec) = self.snapshots.get(id) {
                 for bh in rec.blocks.iter() {
-                    live_block_hashes.insert(*bh);
+                    let idx = self.blocks.index_of(bh).ok_or(CowError::MissingBlock(*bh))?;
+                    marked[idx] = true;
                 }
                 retained_snaps.insert(*id, rec.clone());
             }
         }
 
-        let mut live_blocks = BTreeMap::new();
-        for bh in &live_block_hashes {
-            if let Some(data) = self.blocks.get(bh) {
-                live_blocks.insert(*bh, Arc::clone(data));
-            } else {
-                return Err(CowError::MissingBlock(*bh));
+        let live_blocks = self.blocks.compacted_sorted(&marked)?;
+
+        // Pre-compute exact compacted WAL size for a single atomic allocation.
+        let frame_overhead = WAL_HEADER_LEN + WAL_TRAILER_LEN;
+        let mut exact_wal_len = frame_overhead + 24; // CompactCheckpoint
+        for entry in &live_blocks.entries {
+            exact_wal_len = exact_wal_len
+                .checked_add(frame_overhead + 36)
+                .and_then(|n| n.checked_add(entry.data.len()))
+                .ok_or(CowError::TooLarge)?;
+        }
+        let mut last_snap_id = None;
+        for (id, rec) in &retained_snaps {
+            exact_wal_len = exact_wal_len
+                .checked_add(frame_overhead + 70)
+                .and_then(|n| n.checked_add(rec.info.label.len()))
+                .and_then(|n| n.checked_add(rec.blocks.len().checked_mul(32)?))
+                .ok_or(CowError::TooLarge)?;
+            last_snap_id = Some(*id);
+        }
+        if let Some(head_id) = self.head {
+            if last_snap_id != Some(head_id) {
+                exact_wal_len = exact_wal_len
+                    .checked_add(frame_overhead + 8)
+                    .ok_or(CowError::TooLarge)?;
             }
         }
 
-        // Rebuild a fresh hash-chained WAL starting from CompactCheckpoint.
-        self.wal.clear();
-        self.wal_seq = 0;
-        self.wal_head_hash = [0u8; 32];
+        // Rebuild a fresh hash-chained WAL atomically before mutating `self`.
+        let mut new_wal = Vec::new();
+        new_wal.try_reserve_exact(exact_wal_len).map_err(|_| CowError::TooLarge)?;
+        let mut new_seq = 0u64;
+        let mut new_head_hash = [0u8; 32];
 
         let ckpt_payload = encode_compact_checkpoint_payload(
             self.kind,
@@ -1643,25 +2608,66 @@ impl CowDocStore {
             self.next_snapshot_id,
             self.head,
         );
-        self.append_wal_frame(WalOpKind::CompactCheckpoint, &ckpt_payload)?;
+        Self::append_wal_frame_into(
+            &mut new_wal,
+            &mut new_seq,
+            &mut new_head_hash,
+            WalOpKind::CompactCheckpoint,
+            ckpt_payload.len(),
+            |w| w.extend_from_slice(&ckpt_payload),
+        )?;
 
-        for (digest, data) in &live_blocks {
-            self.append_put_block_frame(digest, data.as_ref())?;
+        for entry in &live_blocks.entries {
+            let len_u32 = u32::try_from(entry.data.len()).map_err(|_| CowError::TooLarge)?;
+            let payload_len = 36usize.checked_add(entry.data.len()).ok_or(CowError::TooLarge)?;
+            Self::append_wal_frame_into(
+                &mut new_wal,
+                &mut new_seq,
+                &mut new_head_hash,
+                WalOpKind::PutBlock,
+                payload_len,
+                |w| {
+                    w.extend_from_slice(&entry.digest);
+                    w.extend_from_slice(&len_u32.to_le_bytes());
+                    w.extend_from_slice(entry.data.as_ref());
+                },
+            )?;
         }
 
         let mut last_committed = None;
         for (id, rec) in &mut retained_snaps {
             let parent = rec.info.parent.filter(|p| keep_ids.contains(p));
             rec.info.parent = parent;
-            let (seq, chain, _) = self.append_commit_snapshot_frame(
-                *id,
-                parent,
-                rec.info.kind,
-                rec.info.byte_len,
-                rec.info.block_size,
-                &rec.info.root_hash,
-                &rec.info.label,
-                &rec.blocks,
+            validate_snapshot_geometry(rec.info.byte_len, rec.info.block_size, rec.blocks.len())
+                .ok_or(CowError::TooLarge)?;
+            let label_bytes = rec.info.label.as_bytes();
+            let label_len = u16::try_from(label_bytes.len()).map_err(|_| CowError::TooLarge)?;
+            let block_count = u32::try_from(rec.blocks.len()).map_err(|_| CowError::TooLarge)?;
+            let payload_len = 70usize
+                .checked_add(label_bytes.len())
+                .and_then(|n| n.checked_add(rec.blocks.len().checked_mul(32)?))
+                .ok_or(CowError::TooLarge)?;
+            let (seq, chain, _) = Self::append_wal_frame_into(
+                &mut new_wal,
+                &mut new_seq,
+                &mut new_head_hash,
+                WalOpKind::CommitSnapshot,
+                payload_len,
+                |w| {
+                    w.extend_from_slice(&id.0.to_le_bytes());
+                    w.push(if parent.is_some() { 1 } else { 0 });
+                    w.extend_from_slice(&parent.map_or(0, |p| p.0).to_le_bytes());
+                    w.extend_from_slice(&rec.info.kind.encode());
+                    w.extend_from_slice(&rec.info.byte_len.to_le_bytes());
+                    w.extend_from_slice(&(rec.info.block_size as u32).to_le_bytes());
+                    w.extend_from_slice(&rec.info.root_hash);
+                    w.extend_from_slice(&label_len.to_le_bytes());
+                    w.extend_from_slice(label_bytes);
+                    w.extend_from_slice(&block_count.to_le_bytes());
+                    for b in rec.blocks.iter() {
+                        w.extend_from_slice(b);
+                    }
+                },
             )?;
             rec.info.wal_seq = seq;
             rec.info.chain_hash = chain;
@@ -1670,10 +2676,21 @@ impl CowDocStore {
 
         if let Some(head_id) = self.head {
             if last_committed != Some(head_id) {
-                self.append_wal_frame(WalOpKind::Checkout, &head_id.0.to_le_bytes())?;
+                let id_bytes = head_id.0.to_le_bytes();
+                Self::append_wal_frame_into(
+                    &mut new_wal,
+                    &mut new_seq,
+                    &mut new_head_hash,
+                    WalOpKind::Checkout,
+                    8,
+                    |w| w.extend_from_slice(&id_bytes),
+                )?;
             }
         }
 
+        self.wal = new_wal;
+        self.wal_seq = new_seq;
+        self.wal_head_hash = new_head_hash;
         self.blocks = live_blocks;
         self.snapshots = retained_snaps;
 
@@ -1717,19 +2734,17 @@ impl CowDocStore {
                     offset,
                 });
             }
-            let seq = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+            let seq = read_u64_le(&hdr[8..16]);
             if seq != expected_seq {
                 return Err(CowError::CorruptWalRecord {
                     seq: expected_seq,
                     offset,
                 });
             }
-            let mut prev = [0u8; 32];
-            prev.copy_from_slice(&hdr[16..48]);
-            if prev != expected_prev {
+            if &hdr[16..48] != &expected_prev {
                 return Err(CowError::HashChainMismatch { seq, offset });
             }
-            let payload_len = u32::from_le_bytes(hdr[48..52].try_into().unwrap()) as usize;
+            let payload_len = read_u32_le(&hdr[48..52]) as usize;
             let payload_start = offset + WAL_HEADER_LEN;
             let payload_end = match payload_start
                 .checked_add(payload_len)
@@ -1747,7 +2762,7 @@ impl CowDocStore {
             }
 
             expected_prev = expected_hash;
-            expected_seq += 1;
+            expected_seq = expected_seq.checked_add(1).ok_or(CowError::TooLarge)?;
             offset = payload_end + WAL_TRAILER_LEN;
         }
 
@@ -1776,7 +2791,7 @@ impl CowDocStore {
         let mut next_snapshot_id = 1u64;
         let mut head: Option<SnapshotId> = None;
         let mut seen_checkpoint = false;
-        let mut blocks: BTreeMap<BlockDigest, Arc<[u8]>> = BTreeMap::new();
+        let mut blocks = BlockTable::new();
         let mut snapshots: BTreeMap<SnapshotId, SnapshotRecord> = BTreeMap::new();
 
         while offset < wal_bytes.len() {
@@ -1794,13 +2809,11 @@ impl CowDocStore {
             if version != WAL_VERSION {
                 break;
             }
-            let seq = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-            let mut prev = [0u8; 32];
-            prev.copy_from_slice(&hdr[16..48]);
-            if seq != expected_seq || prev != expected_prev {
+            let seq = read_u64_le(&hdr[8..16]);
+            if seq != expected_seq || &hdr[16..48] != &expected_prev {
                 break;
             }
-            let payload_len = u32::from_le_bytes(hdr[48..52].try_into().unwrap()) as usize;
+            let payload_len = read_u32_le(&hdr[48..52]) as usize;
             let payload_start = offset + WAL_HEADER_LEN;
             let Some(payload_end) = payload_start.checked_add(payload_len) else {
                 break;
@@ -1822,7 +2835,11 @@ impl CowDocStore {
                     let Some((digest, data)) = decode_put_block_payload(payload) else {
                         break;
                     };
-                    blocks.entry(digest).or_insert_with(|| Arc::from(data));
+                    if !blocks.contains_key(&digest) {
+                        if blocks.insert_if_absent(digest, Arc::from(data)).is_err() {
+                            break;
+                        }
+                    }
                 }
                 WalOpKind::CommitSnapshot => {
                     let Some(decoded) = decode_commit_snapshot_payload(payload) else {
@@ -1874,7 +2891,7 @@ impl CowDocStore {
                     if payload.len() != 8 {
                         break;
                     }
-                    let target = SnapshotId(u64::from_le_bytes(payload[0..8].try_into().unwrap()));
+                    let target = SnapshotId(read_u64_le(&payload[0..8]));
                     if !snapshots.contains_key(&target) {
                         break;
                     }
@@ -1884,7 +2901,7 @@ impl CowDocStore {
                     if payload.len() != 8 {
                         break;
                     }
-                    let target = SnapshotId(u64::from_le_bytes(payload[0..8].try_into().unwrap()));
+                    let target = SnapshotId(read_u64_le(&payload[0..8]));
                     if !snapshots.contains_key(&target) {
                         break;
                     }
@@ -1911,7 +2928,10 @@ impl CowDocStore {
             }
 
             expected_prev = computed;
-            expected_seq += 1;
+            let Some(next_seq) = expected_seq.checked_add(1) else {
+                return Err(CowError::TooLarge);
+            };
+            expected_seq = next_seq;
             valid_records += 1;
             offset = frame_end;
         }
@@ -1923,16 +2943,16 @@ impl CowDocStore {
         // Prevent a dangling head if a WAL was truncated right after CompactCheckpoint.
         head = head.filter(|id| snapshots.contains_key(id));
 
-        // Reclaim any PutBlock records written before a crash that never reached CommitSnapshot.
-        let mut referenced = BTreeSet::new();
+        // O(N) bitmap mark-and-sweep to reclaim uncommitted orphan PutBlock records.
+        let mut referenced = vec![false; blocks.len()];
         for rec in snapshots.values() {
             for bh in rec.blocks.iter() {
-                referenced.insert(*bh);
+                if let Some(idx) = blocks.index_of(bh) {
+                    referenced[idx] = true;
+                }
             }
         }
-        let before_blocks = blocks.len();
-        blocks.retain(|bh, _| referenced.contains(bh));
-        let uncommitted_orphan_blocks = before_blocks - blocks.len();
+        let uncommitted_orphan_blocks = blocks.retain_marked(&referenced);
 
         let truncated_tail_bytes = wal_bytes.len() - offset;
         let recovered_snapshots = snapshots.len();
@@ -2280,17 +3300,17 @@ pub struct PreviewPublishReceipt {
 /// atomically flip it to the front. Dropping without committing aborts cleanly
 /// without disturbing the published front buffer.
 pub struct PreviewWriteGuard<'a> {
-    channel: &'a mut PreviewChannel,
+    buf: &'a mut PreviewBuffer,
+    front: &'a AtomicU8,
+    published_gen: &'a AtomicU64,
+    staging_idx: &'a mut Option<u8>,
+    slot_id: PreviewSlotId,
+    pku_key: PkuKey,
     back_idx: usize,
     committed: bool,
 }
 
 impl<'a> PreviewWriteGuard<'a> {
-    fn buf_mut(&mut self) -> &mut PreviewBuffer {
-        Arc::get_mut(&mut self.channel.buffers[self.back_idx])
-            .expect("back buffer verified unleased before guard creation")
-    }
-
     /// Configures page/sheet pixel dimensions and format for this preview frame.
     pub fn set_geometry(
         &mut self,
@@ -2299,11 +3319,25 @@ impl<'a> PreviewWriteGuard<'a> {
         stride_bytes: u32,
         format: PreviewFormat,
     ) {
-        let buf = self.buf_mut();
-        buf.seal.width = width;
-        buf.seal.height = height;
-        buf.seal.stride_bytes = stride_bytes;
-        buf.seal.format = format as u32;
+        self.buf.seal.width = width;
+        self.buf.seal.height = height;
+        self.buf.seal.stride_bytes = stride_bytes;
+        self.buf.seal.format = format as u32;
+    }
+
+    fn zero_range(lines: &mut [CacheLine], start: usize, end: usize) {
+        let mut pos = start;
+        while pos < end {
+            let line_idx = pos / CACHE_LINE_BYTES;
+            let line_off = pos % CACHE_LINE_BYTES;
+            let take = (CACHE_LINE_BYTES - line_off).min(end - pos);
+            if line_off == 0 && take == CACHE_LINE_BYTES {
+                lines[line_idx] = CacheLine::ZERO;
+            } else {
+                lines[line_idx].0[line_off..line_off + take].fill(0);
+            }
+            pos += take;
+        }
     }
 
     /// Writes `data` at `offset` into the 64B-aligned back buffer, extending
@@ -2314,7 +3348,7 @@ impl<'a> PreviewWriteGuard<'a> {
             len: data.len(),
             capacity: usize::MAX,
         })?;
-        let buf = self.buf_mut();
+        let buf = &mut *self.buf;
         if let Some(limit) = buf.max_bytes {
             if end > limit {
                 return Err(ArenaError::OutOfBounds {
@@ -2335,15 +3369,33 @@ impl<'a> PreviewWriteGuard<'a> {
             buf.lines.resize(needed_lines, CacheLine::ZERO);
         }
 
+        // Prevent stale bytes from a prior frame leaking through unwritten gaps.
+        let prev_len = buf.seal.byte_len as usize;
+        if offset > prev_len {
+            Self::zero_range(&mut buf.lines, prev_len, offset);
+        }
+
         let mut pos = offset;
         let mut src = data;
-        while !src.is_empty() {
+        // Align to 64-byte cache-line boundary if needed.
+        if !src.is_empty() && (pos % CACHE_LINE_BYTES) != 0 {
             let line_idx = pos / CACHE_LINE_BYTES;
             let line_off = pos % CACHE_LINE_BYTES;
             let take = (CACHE_LINE_BYTES - line_off).min(src.len());
             buf.lines[line_idx].0[line_off..line_off + take].copy_from_slice(&src[..take]);
             pos += take;
             src = &src[take..];
+        }
+        // Tight aligned 64-byte cache-line copy loop (zero div/mod per line).
+        let mut line_idx = pos / CACHE_LINE_BYTES;
+        let mut chunks = src.chunks_exact(CACHE_LINE_BYTES);
+        for chunk in &mut chunks {
+            buf.lines[line_idx].0.copy_from_slice(chunk);
+            line_idx += 1;
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            buf.lines[line_idx].0[..rem.len()].copy_from_slice(rem);
         }
         if (end as u64) > buf.seal.byte_len {
             buf.seal.byte_len = end as u64;
@@ -2353,10 +3405,7 @@ impl<'a> PreviewWriteGuard<'a> {
 
     /// Replaces the entire staged payload with `data` starting at byte 0.
     pub fn write_all(&mut self, data: &[u8]) -> Result<(), ArenaError> {
-        {
-            let buf = self.buf_mut();
-            buf.seal.byte_len = 0;
-        }
+        self.buf.seal.byte_len = 0;
         self.write_bytes(0, data)
     }
 
@@ -2377,7 +3426,7 @@ impl<'a> PreviewWriteGuard<'a> {
             len: pixels.len(),
             capacity: usize::MAX,
         })?;
-        let buf = self.buf_mut();
+        let buf = &mut *self.buf;
         if let Some(limit) = buf.max_bytes {
             if needed_bytes > limit {
                 return Err(ArenaError::OutOfBounds {
@@ -2427,6 +3476,10 @@ impl<'a> PreviewWriteGuard<'a> {
                 dst[off + 2] = b[2];
                 dst[off + 3] = b[3];
             }
+            let used = rem.len() * 4;
+            if used < CACHE_LINE_BYTES {
+                dst[used..].fill(0);
+            }
         }
         Ok(())
     }
@@ -2434,28 +3487,35 @@ impl<'a> PreviewWriteGuard<'a> {
     /// Seals the staged buffer read-only under PKU (`WD=1, AD=0`), hashes the
     /// payload, and atomically flips it to the published front buffer.
     pub fn commit(mut self) -> PreviewPublishReceipt {
-        let next_gen = self.channel.published_gen.load(Ordering::Acquire) + 1;
-        let key = self.channel.pku_key;
-        let slot = self.channel.slot_id;
+        let next_gen = self.published_gen.load(Ordering::Acquire) + 1;
+        let key = self.pku_key;
+        let slot = self.slot_id;
         let back_idx = self.back_idx;
 
-        let (byte_len, consumer_pkru, content_hash) = {
-            let buf = self.buf_mut();
-            let hash = buf.compute_hash();
-            let pkru = key.reader_pkru();
-            buf.seal.pku_key = key.as_u8();
-            buf.seal.wd = 1;
-            buf.seal.ad = 0;
-            buf.seal.sealed_ro = 1;
-            buf.seal.consumer_pkru = pkru;
-            buf.seal.generation = next_gen;
-            buf.seal.content_hash = hash;
-            (buf.seal.byte_len as usize, pkru, hash)
-        };
+        let byte_len = self.buf.seal.byte_len as usize;
+        // Zero unused padding in the final cache line so reused buffers never
+        // expose stale bytes from prior generations via `cache_lines()`.
+        let tail_rem = byte_len % CACHE_LINE_BYTES;
+        if tail_rem != 0 {
+            let last_line = byte_len / CACHE_LINE_BYTES;
+            if let Some(line) = self.buf.lines.get_mut(last_line) {
+                line.0[tail_rem..].fill(0);
+            }
+        }
 
-        self.channel.published_gen.store(next_gen, Ordering::Release);
-        self.channel.front.store(back_idx as u8, Ordering::Release);
-        self.channel.staging_idx = None;
+        let hash = self.buf.compute_hash();
+        let pkru = key.reader_pkru();
+        self.buf.seal.pku_key = key.as_u8();
+        self.buf.seal.wd = 1;
+        self.buf.seal.ad = 0;
+        self.buf.seal.sealed_ro = 1;
+        self.buf.seal.consumer_pkru = pkru;
+        self.buf.seal.generation = next_gen;
+        self.buf.seal.content_hash = hash;
+
+        self.published_gen.store(next_gen, Ordering::Release);
+        self.front.store(back_idx as u8, Ordering::Release);
+        *self.staging_idx = None;
         self.committed = true;
 
         PreviewPublishReceipt {
@@ -2463,8 +3523,8 @@ impl<'a> PreviewWriteGuard<'a> {
             front_buffer_index: back_idx as u8,
             generation: next_gen,
             byte_len,
-            consumer_pkru,
-            content_hash,
+            consumer_pkru: pkru,
+            content_hash: hash,
         }
     }
 }
@@ -2472,7 +3532,7 @@ impl<'a> PreviewWriteGuard<'a> {
 impl Drop for PreviewWriteGuard<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            self.channel.staging_idx = None;
+            *self.staging_idx = None;
         }
     }
 }
@@ -2560,21 +3620,41 @@ impl PreviewLease {
         if offset >= total || dst.is_empty() {
             return 0;
         }
-        let mut rem = (total - offset).min(dst.len());
+        let max_copy = (total - offset).min(dst.len());
+        let out = &mut dst[..max_copy];
         let mut written = 0usize;
         let mut pos = offset;
-        while rem > 0 {
+
+        // Handle unaligned leading bytes.
+        let lead_off = pos % CACHE_LINE_BYTES;
+        if lead_off != 0 {
             let line_idx = pos / CACHE_LINE_BYTES;
-            let line_off = pos % CACHE_LINE_BYTES;
             let Some(line) = self.buf.lines.get(line_idx) else {
-                break;
+                return 0;
             };
-            let take = (CACHE_LINE_BYTES - line_off).min(rem);
-            dst[written..written + take]
-                .copy_from_slice(&line.0[line_off..line_off + take]);
+            let take = (CACHE_LINE_BYTES - lead_off).min(max_copy);
+            out[..take].copy_from_slice(&line.0[lead_off..lead_off + take]);
             written += take;
             pos += take;
-            rem -= take;
+        }
+
+        // Tight aligned 64-byte cache-line copy loop.
+        let mut line_idx = pos / CACHE_LINE_BYTES;
+        let mut chunks = out[written..].chunks_exact_mut(CACHE_LINE_BYTES);
+        for chunk in &mut chunks {
+            let Some(line) = self.buf.lines.get(line_idx) else {
+                return written;
+            };
+            chunk.copy_from_slice(&line.0);
+            written += CACHE_LINE_BYTES;
+            line_idx += 1;
+        }
+        let rem = chunks.into_remainder();
+        if !rem.is_empty() {
+            if let Some(line) = self.buf.lines.get(line_idx) {
+                rem.copy_from_slice(&line.0[..rem.len()]);
+                written += rem.len();
+            }
         }
         written
     }
@@ -2716,7 +3796,10 @@ impl SharedDocPreviewArena {
             });
         }
 
-        // Unseal the back buffer for producer staging (WD=0, AD=0).
+        // Unseal the back buffer for producer staging (WD=0, AD=0) and split-borrow
+        // `PreviewChannel` fields so `PreviewWriteGuard` holds `&mut PreviewBuffer` directly.
+        let slot_id = ch.slot_id;
+        let pku_key = ch.pku_key;
         let buf = Arc::get_mut(&mut ch.buffers[back_idx]).ok_or(ArenaError::BackBufferBusy {
             slot,
             active_leases: 1,
@@ -2724,11 +3807,16 @@ impl SharedDocPreviewArena {
         buf.seal.wd = 0;
         buf.seal.ad = 0;
         buf.seal.sealed_ro = 0;
-        buf.seal.consumer_pkru = ch.pku_key.pkru_field(PkuRights::Disabled);
+        buf.seal.consumer_pkru = pku_key.pkru_field(PkuRights::Disabled);
 
         ch.staging_idx = Some(back_idx as u8);
         Ok(PreviewWriteGuard {
-            channel: ch,
+            buf,
+            front: &ch.front,
+            published_gen: &ch.published_gen,
+            staging_idx: &mut ch.staging_idx,
+            slot_id,
+            pku_key,
             back_idx,
             committed: false,
         })
@@ -2802,6 +3890,7 @@ impl Default for SharedDocPreviewArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
 
     #[test]
     fn blake3_matches_official_vectors() {
