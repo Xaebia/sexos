@@ -217,6 +217,7 @@ struct Open{tcp:alloc::vec::Vec<SocketHandle>,udp:alloc::vec::Vec<SocketHandle>,
     /// Each TCP flow's listening group (port and the group's own number), so several flows
     /// can wait on one port as its backlog.
     groups:alloc::vec::Vec<Option<(u16,usize)>>,six:Six,cache:alloc::vec::Vec<Cached>,
+    cache_buckets:alloc::vec::Vec<u16>,cache_next:alloc::vec::Vec<u16>,cache_min_until:u64,
     dns_mode:dns_secure::Mode,cache_hits:u64,cache_misses:u64,
     /// Non-zero when an ICMPv6 Router Advertisement is queued or just ingested and
     /// SLAAC may need the IPv4 default route stepped aside during `poll_maintenance`.
@@ -246,22 +247,97 @@ struct Question{id:u16,name:[u8;255],len:usize,resolvers:[Address;DNS_MAX_RESOLV
     ttl:u32,kept:bool,kept_partial:bool}
 /// One remembered lookup: its name as DNS labels, what each family gave, when it runs
 /// out, and whether AAAA was asked (an IPv4-only answer can't stand for both).
-struct Cached{name:[u8;255],len:usize,six:bool,v4:Option<[u8;4]>,v6:Option<[u8;16]>,done4:bool,done6:bool,until:u64}
+struct Cached{name:[u8;255],len:usize,name_hash:u64,six:bool,v4:Option<[u8;4]>,v6:Option<[u8;16]>,done4:bool,done6:bool,until:u64}
 /// Names remembered at once; the one running out soonest makes room.
 pub const CACHE_ENTRIES:usize=512;
+const DNS_CACHE_BUCKETS:usize=1024;
+const CACHE_NONE:u16=u16::MAX;
 /// TTLs are kept between these, in seconds; a name with no address is kept the
 /// negative time (RFC 2308 suggests the SOA minimum; most resolvers cap it near this).
 pub const CACHE_MIN_TTL:u32=5;
 pub const CACHE_MAX_TTL:u32=86400;
 pub const CACHE_NEGATIVE_TTL:u32=30;
-fn insert_cache_entry(cache:&mut alloc::vec::Vec<Cached>,name:[u8;255],len:usize,six:bool,v4:Option<[u8;4]>,v6:Option<[u8;16]>,done4:bool,done6:bool,ttl:u32,now:u64){
-    let seconds=if v4.is_none()&&v6.is_none(){CACHE_NEGATIVE_TTL}else{ttl.clamp(CACHE_MIN_TTL,CACHE_MAX_TTL)};
-    let entry=Cached{name,len,six,v4,v6,done4,done6,until:now.saturating_add(seconds as u64*1000)};
-    cache.retain(|c|!(c.len==entry.len&&c.name[..c.len]==entry.name[..entry.len]));
-    if cache.len()>=CACHE_ENTRIES{
-        if let Some(i)=cache.iter().enumerate().min_by_key(|(_,c)|c.until).map(|(i,_)|i){cache.swap_remove(i);}
+fn cache_clear(open:&mut Open){
+    open.cache.clear();
+    open.cache_next.clear();
+    open.cache_buckets.fill(CACHE_NONE);
+    open.cache_min_until=u64::MAX;
+}
+fn cache_rebuild_index(cache:&[Cached],buckets:&mut alloc::vec::Vec<u16>,next:&mut alloc::vec::Vec<u16>)->u64{
+    if buckets.len()!=DNS_CACHE_BUCKETS{
+        buckets.clear();
+        if buckets.try_reserve_exact(DNS_CACHE_BUCKETS).is_ok(){buckets.resize(DNS_CACHE_BUCKETS,CACHE_NONE);}
+    }else{
+        buckets.fill(CACHE_NONE);
     }
-    if cache.try_reserve(1).is_ok(){cache.push(entry);}
+    next.clear();
+    if next.try_reserve(cache.len()).is_ok(){next.resize(cache.len(),CACHE_NONE);}
+    let mut min_until=u64::MAX;
+    let indexed=buckets.len()==DNS_CACHE_BUCKETS&&next.len()==cache.len();
+    for (idx,c) in cache.iter().enumerate(){
+        min_until=min_until.min(c.until);
+        if indexed{
+            let b=(c.name_hash as usize)&(DNS_CACHE_BUCKETS-1);
+            next[idx]=buckets[b];
+            buckets[b]=idx as u16;
+        }
+    }
+    min_until
+}
+fn cache_purge_expired(open:&mut Open,now:u64){
+    if open.cache.is_empty()||now<open.cache_min_until{return;}
+    open.cache.retain(|c|c.until>now);
+    open.cache_min_until=cache_rebuild_index(&open.cache,&mut open.cache_buckets,&mut open.cache_next);
+}
+fn insert_cache_entry(open:&mut Open,name:[u8;255],len:usize,six:bool,v4:Option<[u8;4]>,v6:Option<[u8;16]>,done4:bool,done6:bool,ttl:u32,now:u64){
+    let seconds=if v4.is_none()&&v6.is_none(){CACHE_NEGATIVE_TTL}else{ttl.clamp(CACHE_MIN_TTL,CACHE_MAX_TTL)};
+    let until=now.saturating_add(seconds as u64*1000);
+    let name_hash=hash(BASIS,&name[..len]);
+    if open.cache_buckets.len()!=DNS_CACHE_BUCKETS{
+        open.cache_min_until=cache_rebuild_index(&open.cache,&mut open.cache_buckets,&mut open.cache_next);
+    }
+    if open.cache_buckets.len()==DNS_CACHE_BUCKETS&&open.cache_next.len()==open.cache.len(){
+        let b=(name_hash as usize)&(DNS_CACHE_BUCKETS-1);
+        let mut idx=open.cache_buckets[b];
+        while idx!=CACHE_NONE{
+            let i=idx as usize;
+            let c=&mut open.cache[i];
+            if c.name_hash==name_hash&&c.len==len&&c.name[..len]==name[..len]{
+                let old_until=c.until;
+                c.six=six;c.v4=v4;c.v6=v6;c.done4=done4;c.done6=done6;c.until=until;
+                if until<open.cache_min_until{
+                    open.cache_min_until=until;
+                }else if old_until==open.cache_min_until&&until>old_until{
+                    open.cache_min_until=open.cache.iter().map(|e|e.until).min().unwrap_or(u64::MAX);
+                }
+                return;
+            }
+            idx=open.cache_next[i];
+        }
+    }else{
+        open.cache.retain(|c|!(c.len==len&&c.name[..c.len]==name[..len]));
+    }
+    let entry=Cached{name,len,name_hash,six,v4,v6,done4,done6,until};
+    if open.cache.len()>=CACHE_ENTRIES{
+        if let Some(i)=open.cache.iter().enumerate().min_by_key(|(_,c)|c.until).map(|(i,_)|i){
+            open.cache.swap_remove(i);
+        }
+        if open.cache.try_reserve(1).is_ok(){open.cache.push(entry);}
+        open.cache_min_until=cache_rebuild_index(&open.cache,&mut open.cache_buckets,&mut open.cache_next);
+        return;
+    }
+    if open.cache.try_reserve(1).is_ok(){
+        let idx=open.cache.len();
+        open.cache.push(entry);
+        if open.cache_buckets.len()==DNS_CACHE_BUCKETS&&open.cache_next.len()==idx&&open.cache_next.try_reserve(1).is_ok(){
+            let b=(name_hash as usize)&(DNS_CACHE_BUCKETS-1);
+            open.cache_next.push(open.cache_buckets[b]);
+            open.cache_buckets[b]=idx as u16;
+            open.cache_min_until=open.cache_min_until.min(until);
+        }else{
+            open.cache_min_until=cache_rebuild_index(&open.cache,&mut open.cache_buckets,&mut open.cache_next);
+        }
+    }
 }
 impl Six{
     fn start(&mut self,now:u64,seed:u64){
@@ -392,7 +468,9 @@ impl<'a> Engine<'a>{
             // flow's ACK, and the tether took several tries after every restart.
             next_port:OPEN_PORT_BASE+((self.seed^self.seed.rotate_left(29)^self.last)%7000)as u16,next_udp_port:UDP_PORT_BASE,
             queries:alloc::vec::Vec::new(),active_query:None,cached_answer:None,next_dns_id:1,
-            groups:alloc::vec::Vec::new(),six,cache:alloc::vec::Vec::new(),dns_mode:dns_secure::Mode::Plain,cache_hits:0,cache_misses:0,
+            groups:alloc::vec::Vec::new(),six,cache:alloc::vec::Vec::new(),
+            cache_buckets:alloc::vec::Vec::new(),cache_next:alloc::vec::Vec::new(),cache_min_until:u64::MAX,
+            dns_mode:dns_secure::Mode::Plain,cache_hits:0,cache_misses:0,
             slaac_ra_seq:0,applied_gateway:Some(gw)});
         Ok(())
     }
@@ -444,7 +522,7 @@ impl<'a> Engine<'a>{
     }
     fn on_dhcp_deconfigured(&mut self){
         let Some(open)=self.open.as_mut() else{return};
-        open.lease=None;open.dns_servers=[None;4];open.cache.clear();open.applied_gateway=None;
+        open.lease=None;open.dns_servers=[None;4];cache_clear(open);open.applied_gateway=None;
     }
     fn open_poll_dhcp(&mut self){
         let Some(dhcp)=self.open.as_ref().map(|o|o.dhcp) else{return};
@@ -461,7 +539,7 @@ impl<'a> Engine<'a>{
                 self.network.local=address;
                 // Another network may answer names differently.
                 if let Some(open)=self.open.as_mut(){
-                    if open.lease.is_some_and(|l|l!=lease){open.cache.clear();}
+                    if open.lease.is_some_and(|l|l!=lease){cache_clear(open);}
                     open.dns_servers=dns_servers;
                     open.lease=Some(lease);
                 }
@@ -506,7 +584,7 @@ impl<'a> Engine<'a>{
     /// Sets the open-side DNS resolution mode. Cached entries remain shared across modes.
     pub fn set_open_dns_mode(&mut self,mode:dns_secure::Mode){if let Some(o)=self.open.as_mut(){o.dns_mode=mode;}}
     /// Forgets every remembered lookup (the network changed).
-    pub fn open_cache_flush(&mut self){if let Some(o)=self.open.as_mut(){o.cache.clear();}}
+    pub fn open_cache_flush(&mut self){if let Some(o)=self.open.as_mut(){cache_clear(o);}}
     /// All configured DNS resolvers (primary/secondary DHCPv4 DNS, then IPv6 RDNSS/DHCPv6).
     pub fn open_resolvers(&self)->([Option<Address>;DNS_MAX_RESOLVERS],usize){
         let mut out=[None;DNS_MAX_RESOLVERS];
@@ -527,16 +605,38 @@ impl<'a> Engine<'a>{
         let mut name=[0u8;255];
         let len=dns_wire::encode_name(host,&mut name).ok_or(Error::Length)?;
         let open=self.open.as_mut().ok_or(Error::Config)?;
-        open.cache.retain(|c|c.until>now);
-        if let Some(c)=open.cache.iter().find(|c|{
-            c.len==len&&c.name[..len]==name[..len]&&if six{
-                c.six&&((c.done4&&c.done6)||c.v4.is_some()||c.v6.is_some())
-            }else{
-                c.done4||c.v4.is_some()
+        cache_purge_expired(open,now);
+        let found=if open.cache_buckets.len()==DNS_CACHE_BUCKETS&&open.cache_next.len()==open.cache.len(){
+            let h=hash(BASIS,&name[..len]);
+            let mut idx=open.cache_buckets[(h as usize)&(DNS_CACHE_BUCKETS-1)];
+            let mut hit=None;
+            while idx!=CACHE_NONE{
+                let i=idx as usize;
+                let c=&open.cache[i];
+                if c.name_hash==h&&c.len==len&&c.name[..len]==name[..len]{
+                    let usable=if six{
+                        c.six&&((c.done4&&c.done6)||c.v4.is_some()||c.v6.is_some())
+                    }else{
+                        c.done4||c.v4.is_some()
+                    };
+                    if usable{hit=Some(Answers{v4:c.v4,v6:if six{c.v6}else{None}});}
+                    break;
+                }
+                idx=open.cache_next[i];
             }
-        }){
+            hit
+        }else{
+            open.cache.iter().find(|c|{
+                c.len==len&&c.name[..len]==name[..len]&&if six{
+                    c.six&&((c.done4&&c.done6)||c.v4.is_some()||c.v6.is_some())
+                }else{
+                    c.done4||c.v4.is_some()
+                }
+            }).map(|c|Answers{v4:c.v4,v6:if six{c.v6}else{None}})
+        };
+        if let Some(ans)=found{
             open.cache_hits=open.cache_hits.saturating_add(1);
-            return Ok(Some(Answers{v4:c.v4,v6:if six{c.v6}else{None}}));
+            return Ok(Some(ans));
         }
         open.cache_misses=open.cache_misses.saturating_add(1);
         Ok(None)
@@ -548,7 +648,7 @@ impl<'a> Engine<'a>{
         let mut name=[0u8;255];
         let len=dns_wire::encode_name(host,&mut name).ok_or(Error::Length)?;
         let open=self.open.as_mut().ok_or(Error::Config)?;
-        insert_cache_entry(&mut open.cache,name,len,six,answers.v4,answers.v6,true,six,ttl,now);
+        insert_cache_entry(open,name,len,six,answers.v4,answers.v6,true,six,ttl,now);
         Ok(())
     }
     /// Populates the shared DNS cache directly from a completed `dns_secure::Lookup`
@@ -719,9 +819,12 @@ impl<'a> Engine<'a>{
                                 q.done4=true;
                                 if let Some(f)=res{q.ttl=q.ttl.min(f.ttl);q.v4=Some([f.address[0],f.address[1],f.address[2],f.address[3]]);if q.first_at==0{q.first_at=now.max(1);}}
                             }
-                            if q.done4&&q.done6&&!q.kept{
+                            let to_cache=if q.done4&&q.done6&&!q.kept{
                                 q.kept=true;
-                                insert_cache_entry(&mut open.cache,q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl,now);
+                                Some((q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl))
+                            }else{None};
+                            if let Some((n,l,s,v4,v6,d4,d6,ttl))=to_cache{
+                                insert_cache_entry(open,n,l,s,v4,v6,d4,d6,ttl,now);
                             }
                         }
                     }
@@ -736,6 +839,8 @@ impl<'a> Engine<'a>{
     fn open_retransmit(&mut self,now:u64){
         let Some(open)=self.open.as_mut() else{return};
         let socket=self.flows.get_mut::<udp::Socket>(open.dns);
+        let mut cache_updates:[Option<([u8;255],usize,bool,Option<[u8;4]>,Option<[u8;16]>,bool,bool,u32)>;MAX_DNS_QUERIES]=[None;MAX_DNS_QUERIES];
+        let mut cache_update_n=0usize;
         for q in &mut open.queries{
             let need4=!q.done4&&q.tcp4.is_none();
             let need6=q.six&&!q.done6&&q.tcp6.is_none();
@@ -758,7 +863,10 @@ impl<'a> Engine<'a>{
                 if need6{q.done6=true;}
                 if q.done4&&q.done6&&!q.kept{
                     q.kept=true;
-                    insert_cache_entry(&mut open.cache,q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl,now);
+                    if cache_update_n<MAX_DNS_QUERIES{
+                        cache_updates[cache_update_n]=Some((q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl));
+                        cache_update_n+=1;
+                    }
                 }
                 continue;
             }
@@ -775,11 +883,17 @@ impl<'a> Engine<'a>{
             q.next_retry_at=now.saturating_add(q.retry_delay);
             q.retry_delay=q.retry_delay.saturating_mul(2);
         }
+        for item in &cache_updates[..cache_update_n]{
+            if let Some((n,l,s,v4,v6,d4,d6,ttl))=*item{
+                insert_cache_entry(open,n,l,s,v4,v6,d4,d6,ttl,now);
+            }
+        }
     }
     /// Takes the replies that came for all active questions.
     fn open_collect(&mut self){
         let now=self.last;
-        let mut tc_fallbacks:alloc::vec::Vec<(usize,u16,IpAddress)>=alloc::vec::Vec::new();
+        let mut tc_fallbacks:[Option<(usize,u16,IpAddress)>;MAX_DNS_QUERIES*2]=[None;MAX_DNS_QUERIES*2];
+        let mut tc_count=0usize;
         if let Some(open)=self.open.as_mut(){
             let socket=self.flows.get_mut::<udp::Socket>(open.dns);
             while let Ok((bytes,meta))=socket.recv(){
@@ -792,27 +906,37 @@ impl<'a> Engine<'a>{
                     else if id==q.id+1&&q.six&&!q.done6{Some((idx,dns_wire::AAAA))}
                     else{None}
                 }) else{continue};
-                let q=&mut open.queries[q_idx];
-                let found=match dns_wire::parse_type(id,&q.name[..q.len],kind,bytes){
-                    Ok(None)=>continue,
-                    Ok(Some(f))=>{q.ttl=q.ttl.min(f.ttl);Some(f.address)},
-                    Err(dns_wire::Error::Truncated) if dns_wire::has_tc_flag(bytes)=>{
-                        tc_fallbacks.push((q_idx,kind,meta.endpoint.addr));
-                        continue;
-                    }
-                    // A family with no usable answer is done with none; the other may still have one.
-                    Err(_)=>None,
+                let to_cache={
+                    let q=&mut open.queries[q_idx];
+                    let found=match dns_wire::parse_type(id,&q.name[..q.len],kind,bytes){
+                        Ok(None)=>continue,
+                        Ok(Some(f))=>{q.ttl=q.ttl.min(f.ttl);Some(f.address)},
+                        Err(dns_wire::Error::Truncated) if dns_wire::has_tc_flag(bytes)=>{
+                            if tc_count<tc_fallbacks.len(){
+                                tc_fallbacks[tc_count]=Some((q_idx,kind,meta.endpoint.addr));
+                                tc_count+=1;
+                            }
+                            continue;
+                        }
+                        // A family with no usable answer is done with none; the other may still have one.
+                        Err(_)=>None,
+                    };
+                    if kind==dns_wire::A{q.done4=true;q.v4=found.map(|a|[a[0],a[1],a[2],a[3]]);}else{q.done6=true;q.v6=found;}
+                    if found.is_some()&&q.first_at==0{q.first_at=now.max(1);}
+                    if q.done4&&q.done6&&!q.kept{
+                        q.kept=true;
+                        Some((q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl))
+                    }else{None}
                 };
-                if kind==dns_wire::A{q.done4=true;q.v4=found.map(|a|[a[0],a[1],a[2],a[3]]);}else{q.done6=true;q.v6=found;}
-                if found.is_some()&&q.first_at==0{q.first_at=now.max(1);}
-                if q.done4&&q.done6&&!q.kept{
-                    q.kept=true;
-                    insert_cache_entry(&mut open.cache,q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl,now);
+                if let Some((n,l,s,v4,v6,d4,d6,ttl))=to_cache{
+                    insert_cache_entry(open,n,l,s,v4,v6,d4,d6,ttl,now);
                 }
             }
         }
-        for (q_idx,kind,addr) in tc_fallbacks{
-            self.start_tcp_dns(q_idx,kind,addr);
+        for item in &tc_fallbacks[..tc_count]{
+            if let Some((q_idx,kind,addr))=*item{
+                self.start_tcp_dns(q_idx,kind,addr);
+            }
         }
         self.open_pump_tcp();
     }
@@ -821,14 +945,23 @@ impl<'a> Engine<'a>{
         self.open_collect();
         let now=self.last;
         let open=self.open.as_mut().ok_or(Error::Config)?;
-        let q=open.queries.iter_mut().find(|q|q.id==id).ok_or(Error::Protocol)?;
-        let answers=Answers{v6:q.v6,v4:q.v4};
-        let any=q.v4.is_some()||q.v6.is_some();
-        if q.done4&&q.done6{return if any{Ok(Some(answers))}else{Err(Error::Protocol)};}
-        if any&&now.saturating_sub(q.first_at)>=RESOLUTION_DELAY_MS{
-            if !q.kept&&!q.kept_partial{
+        let q_idx=open.queries.iter().position(|q|q.id==id).ok_or(Error::Protocol)?;
+        let (answers,any,done,first_at,cache_partial)={
+            let q=&mut open.queries[q_idx];
+            let answers=Answers{v6:q.v6,v4:q.v4};
+            let any=q.v4.is_some()||q.v6.is_some();
+            let done=q.done4&&q.done6;
+            let first_at=q.first_at;
+            let cp=if !done&&any&&now.saturating_sub(first_at)>=RESOLUTION_DELAY_MS&&!q.kept&&!q.kept_partial{
                 q.kept_partial=true;
-                insert_cache_entry(&mut open.cache,q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl,now);
+                Some((q.name,q.len,q.six,q.v4,q.v6,q.done4,q.done6,q.ttl))
+            }else{None};
+            (answers,any,done,first_at,cp)
+        };
+        if done{return if any{Ok(Some(answers))}else{Err(Error::Protocol)};}
+        if any&&now.saturating_sub(first_at)>=RESOLUTION_DELAY_MS{
+            if let Some((n,l,s,v4,v6,d4,d6,ttl))=cache_partial{
+                insert_cache_entry(open,n,l,s,v4,v6,d4,d6,ttl,now);
             }
             return Ok(Some(answers));
         }
@@ -1315,37 +1448,68 @@ impl<'a> Engine<'a>{
         #[allow(irrefutable_let_patterns)]
         let HardwareAddress::Ethernet(mac)=self.iface.hardware_addr() else{return};
         let local=self.network.local;
-        let ip_addrs=self.iface.ip_addrs();
-        let own6=|a:&[u8]|a.len()==16&&(a==Ipv6Address::LOCALHOST.octets()||ip_addrs.iter().any(|c|matches!(c,IpCidr::Ipv6(c) if c.address().octets()==a)));
-        let mut i=0usize;
-        while i<self.adapter.tx.live.len(){
-            let slot_idx=self.adapter.tx.live[i] as usize;
+        let mut v6_addrs=[[0u8;16];3];
+        let mut v6_count=0usize;
+        for c in self.iface.ip_addrs(){
+            if let IpCidr::Ipv6(v6)=c{
+                if v6_count<v6_addrs.len(){
+                    v6_addrs[v6_count]=v6.address().octets();
+                    v6_count+=1;
+                }
+            }
+        }
+        let v6_slice=&v6_addrs[..v6_count];
+        let lo6=Ipv6Address::LOCALHOST.octets();
+        let own6=|a:&[u8]|->bool{
+            a==lo6||v6_slice.iter().any(|own|own.as_slice()==a)
+        };
+        let total=self.adapter.tx.live.len();
+        let mut keep_n=0usize;
+        for read_i in 0..total{
+            let slot_idx=self.adapter.tx.live[read_i];
             let (is_self_arp,is_self,is_self_v6,v6_dst_own)={
-                let frame=&self.adapter.tx.slots[slot_idx];
+                let frame=&self.adapter.tx.slots[slot_idx as usize];
                 let b=&frame.bytes[..frame.length];
-                let eth=if b.len()>=14{[b[12],b[13]]}else{[0,0]};
-                let is_self_arp=eth==[8,6]&&b.len()>=42&&b[20..22]==[0,1]&&(b[38..42]==local||b[38]==127);
-                let is_self_v4=eth==[8,0]&&b.len()>=34&&b[14]>>4==4&&(b[30..34]==local||b[30]==127);
-                // IPv6 to one of our own addresses, and the neighbor solicitation that looks one
-                // up: the solicitation comes back in and fills the neighbor cache with our own
-                // link address. Unanswered, it would hold every later datagram of that socket.
-                let is_v6=eth==[0x86,0xdd]&&b.len()>=54&&b[14]>>4==6;
-                let v6_dst_own=is_v6&&own6(&b[38..54]);
-                let is_self_v6=v6_dst_own||(is_v6&&b.len()>=78&&b[20]==58&&b[54]==135&&own6(&b[62..78]));
-                (is_self_arp,is_self_arp||is_self_v4||is_self_v6,is_self_v6,v6_dst_own)
+                if b.len()<14{
+                    (false,false,false,false)
+                }else{
+                    match [b[12],b[13]]{
+                        [0x86,0xdd]=>{
+                            let is_v6=b.len()>=54&&b[14]>>4==6;
+                            if is_v6{
+                                let dst_own=own6(&b[38..54]);
+                                let is_self_v6=dst_own||(b[20]==58&&b.len()>=78&&b[54]==135&&own6(&b[62..78]));
+                                (false,is_self_v6,is_self_v6,dst_own)
+                            }else{
+                                (false,false,false,false)
+                            }
+                        }
+                        [8,0]=>{
+                            let is_self_v4=b.len()>=34&&b[14]>>4==4&&(b[30..34]==local||b[30]==127);
+                            (false,is_self_v4,false,false)
+                        }
+                        [8,6]=>{
+                            let is_self_arp=b.len()>=42&&b[20..22]==[0,1]&&(b[38..42]==local||b[38]==127);
+                            (is_self_arp,is_self_arp,false,false)
+                        }
+                        _=>(false,false,false,false),
+                    }
+                }
             };
             if !is_self{
                 self.looped[3]+=1;
-                i+=1;
+                if keep_n!=read_i{self.adapter.tx.live[keep_n]=slot_idx;}
+                keep_n+=1;
                 continue;
             }
             if self.adapter.rx_is_full(){
                 self.looped[2]+=1;
-                i+=1;
+                if keep_n!=read_i{self.adapter.tx.live[keep_n]=slot_idx;}
+                keep_n+=1;
                 continue;
             }
             self.looped[if is_self_arp{0}else{1}]+=1;
-            let removed=self.adapter.tx.live.remove(i).unwrap() as usize;
+            let removed=slot_idx as usize;
             let src_len=self.adapter.tx.slots[removed].length;
             let rx_slot=self.adapter.rx.push_slot_mut().expect("RX_NOT_FULL");
             rx_slot.length=src_len;
@@ -1362,7 +1526,10 @@ impl<'a> Engine<'a>{
             }else if !is_self_v6||v6_dst_own{
                 rx_slot.bytes[0..6].copy_from_slice(&mac.0);
             }
-            self.adapter.tx.free.push(removed as u16);
+            self.adapter.tx.free.push(slot_idx);
+        }
+        if keep_n<total{
+            self.adapter.tx.live.truncate(keep_n);
         }
     }
     /// A flow that ended (aborted, or timed out) owes its peer a reset, and smoltcp
@@ -1375,9 +1542,13 @@ impl<'a> Engine<'a>{
         let owed=&mut self.owed;
         for(handle,socket) in self.flows.iter_mut(){
             let smoltcp::socket::Socket::Tcp(s)=socket else{continue};
-            let at=owed.iter().position(|(h,_)|*h==handle);
-            if s.state()!=State::Closed||s.remote_endpoint().is_none(){if let Some(i)=at{owed.swap_remove(i);}continue;}
-            match at{
+            if s.state()!=State::Closed||s.remote_endpoint().is_none(){
+                if !owed.is_empty(){
+                    if let Some(i)=owed.iter().position(|(h,_)|*h==handle){owed.swap_remove(i);}
+                }
+                continue;
+            }
+            match owed.iter().position(|(h,_)|*h==handle){
                 None=>owed.push((handle,now)),
                 Some(i) if now.saturating_sub(owed[i].1)>=RESET_GRACE_MS=>{owed.swap_remove(i);let _=s.listen(IpListenEndpoint{addr:None,port:1});s.abort();},
                 Some(_)=>{},
