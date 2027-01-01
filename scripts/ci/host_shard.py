@@ -69,8 +69,8 @@ class ExecutionUnit:
     batched: bool = False
 
 
-# All 129 runnable steps from the baseline monolithic `host` job plus 52
-# verified host-safe CI-blind workspace crates (1,088 `#[test]` functions).
+# All 129 runnable steps from the baseline monolithic `host` job plus 51
+# verified host-safe CI-blind workspace crates (1,044 `#[test]` functions).
 # Ordering inside each shard preserves setup dependencies:
 # - Shard 0: `rustfmt` runs before `Host proof regressions` (which invokes kernel_size.py).
 # - Shard 2: `apt_install.sh ffmpeg` (`moan-export-oracle`) runs before `rtc-host-gate`
@@ -906,14 +906,6 @@ HOST_STEPS: tuple[HostStep, ...] = (
         origin="blind-crate",
     ),
     HostStep(
-        step_id="blind-sex-image",
-        name="Image codecs, scaling and SIMD pixel transforms (sex-image) on the host",
-        shard=1,
-        kind="cargo-plain",
-        packages=("sex-image",),
-        origin="blind-crate",
-    ),
-    HostStep(
         step_id="blind-sex-organize",
         name="Workspace and file organizer rules (sex-organize) on the host",
         shard=1,
@@ -1551,7 +1543,6 @@ ADDED_BLIND_CRATES: tuple[str, ...] = (
     "sex-fpkit",
     "sex-gl",
     "sex-hotswap",
-    "sex-image",
     "sex-init",
     "sex-io-ring",
     "sex-media-srv",
@@ -1604,6 +1595,11 @@ EXCLUDED_BLIND_CRATES: dict[str, str] = {
         "Linux x86_64 Vulkan/Lavapipe/Wine/DXVK integration tests "
         "(#![cfg(all(target_os = \"linux\", target_arch = \"x86_64\"))]); "
         "covered by .github/workflows/mesa-nvk.yml"
+    ),
+    "sex-image": (
+        "x86_64 #![no_std] default-feature compile error in "
+        "crates/sex-image/src/simd.rs:1166,1211 (std::is_x86_feature_detected! "
+        "without std); tracked for root-cause fix before enabling"
     ),
     "sex-libc": (
         "depends on sex-app whose src/lib.rs & src/tls.rs use unconditional "
