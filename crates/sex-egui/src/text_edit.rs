@@ -49,11 +49,11 @@ fn shared_spell_id() -> Id {
 }
 
 #[derive(Clone, Debug)]
-struct SharedSpell(SpellEngine);
+struct SharedSpell(std::sync::Arc<std::sync::Mutex<SpellEngine>>);
 
 impl Default for SharedSpell {
     fn default() -> Self {
-        Self(SpellEngine::new())
+        Self(std::sync::Arc::new(std::sync::Mutex::new(SpellEngine::new())))
     }
 }
 
@@ -403,9 +403,9 @@ impl<'t> NoirTextEdit<'t> {
             field.pending_changed = false;
         }
 
-        let mut spell = ui
-            .data_mut(|d| d.get_temp::<SharedSpell>(shared_spell_id()))
-            .unwrap_or_default();
+        let shared_spell = ui
+            .data_mut(|d| d.get_temp_mut_or_default::<SharedSpell>(shared_spell_id()).clone());
+        let mut spell_guard = shared_spell.0.lock().unwrap_or_else(|e| e.into_inner());
 
         // Catch Space-bar autocorrect after single/multi-keystroke frame batches if not handled pre-inner.
         if has_focus && self.effective_autocorrect() && output.response.changed() {
@@ -421,7 +421,7 @@ impl<'t> NoirTextEdit<'t> {
                             id,
                             &mut output.state,
                             cursor_byte,
-                            &spell.0,
+                            &spell_guard,
                             &mut field,
                         ) {
                             output.cursor_range = output.state.cursor.range(&output.galley);
@@ -442,7 +442,7 @@ impl<'t> NoirTextEdit<'t> {
                     let cursor_byte = self.text.byte_index_from_char_index(cr.primary.index).0;
                     if trailing_line_is_blank(self.text.as_str(), cursor_byte) {
                         if let Some((_, prefix)) = active_word_prefix_at(self.text.as_str(), cursor_byte) {
-                            if let Some(suffix) = spell.0.predict_completion(prefix) {
+                            if let Some(suffix) = spell_guard.predict_completion(prefix) {
                                 field.ghost = Some((cr.primary.index.0, suffix));
                             }
                         }
@@ -467,30 +467,30 @@ impl<'t> NoirTextEdit<'t> {
         }
 
         // Paint red misspelled wavy underlines, indigo autocorrect underline, and dim ghost suffix.
-        self.paint_overlays(ui, &output, &spell.0, &field);
+        self.paint_overlays(ui, &output, &spell_guard, &field);
 
         // Open Noir Context Menu on Right-Click (`button == 2`) OR `Ctrl + Left-Click`.
         if self.interactive {
-            self.check_context_menu_trigger(ui, id, &mut output, &spell.0, &mut field);
+            self.check_context_menu_trigger(ui, id, &mut output, &spell_guard, &mut field);
         }
 
         // The system context menu's answer, if it came.
-        if self.interactive && self.take_system_answer(ui, id, &mut output, &mut spell.0, &mut field) {
+        if self.interactive && self.take_system_answer(ui, id, &mut output, &mut spell_guard, &mut field) {
             output.response.mark_changed();
             ui.ctx().request_repaint();
         }
 
         // Render and handle Noir Context Menu popup if active.
         if field.context_menu.is_some() {
-            let changed = self.show_context_menu(ui, id, &mut output, &mut spell.0, &mut field);
+            let changed = self.show_context_menu(ui, id, &mut output, &mut spell_guard, &mut field);
             if changed {
                 output.response.mark_changed();
                 ui.ctx().request_repaint();
             }
         }
 
+        drop(spell_guard);
         ui.data_mut(|d| {
-            d.insert_temp(shared_spell_id(), spell);
             d.insert_temp(id, field);
         });
 
@@ -687,11 +687,28 @@ impl<'t> NoirTextEdit<'t> {
                 .as_ref()
                 .map(|(ch_idx, _)| self.text.byte_index_from_char_index(CharIndex(*ch_idx)).0);
 
+            let is_ascii = text.is_ascii();
+            let mut last_byte = 0usize;
+            let mut last_char = 0usize;
             spell.scan_misspelled(text, self.mode, |span| {
                 if active_ghost_byte == Some(span.end) {
                     return;
                 }
-                self.paint_wavy_underline(&painter, &output.galley, galley_origin, span, SPELL_UNDERLINE_COLOR);
+                let (c0, c1) = if is_ascii {
+                    (span.start, span.end)
+                } else {
+                    if span.start >= last_byte {
+                        last_char += text[last_byte..span.start].chars().count();
+                    } else {
+                        last_char = text[..span.start].chars().count();
+                    }
+                    let c0 = last_char;
+                    let c1 = c0 + text[span.start..span.end].chars().count();
+                    last_byte = span.end;
+                    last_char = c1;
+                    (c0, c1)
+                };
+                self.paint_wavy_underline_chars(&painter, &output.galley, galley_origin, c0, c1, SPELL_UNDERLINE_COLOR);
             });
         }
 
@@ -727,15 +744,12 @@ impl<'t> NoirTextEdit<'t> {
         }
     }
 
-    fn span_segment(&self, galley: &egui::Galley, origin: Pos2, span: WordSpan) -> Option<(Pos2, f32)> {
-        let text = self.text.as_str();
-        if span.end > text.len() || span.start >= span.end {
+    fn span_segment_chars(&self, galley: &egui::Galley, origin: Pos2, c0: usize, c1: usize) -> Option<(Pos2, f32)> {
+        if c0 >= c1 {
             return None;
         }
-        let c0 = CharIndex(text[..span.start].chars().count());
-        let c1 = CharIndex(text[..span.end].chars().count());
-        let r0 = galley.pos_from_cursor(CCursor::new(c0.0));
-        let r1 = galley.pos_from_cursor(CCursor::new(c1.0));
+        let r0 = galley.pos_from_cursor(CCursor::new(c0));
+        let r1 = galley.pos_from_cursor(CCursor::new(c1));
         if (r0.min.y - r1.min.y).abs() > 2.0 || r1.min.x <= r0.min.x {
             return None;
         }
@@ -743,11 +757,30 @@ impl<'t> NoirTextEdit<'t> {
         Some((Pos2::new(origin.x + r0.min.x, y), r1.min.x - r0.min.x))
     }
 
-    fn paint_wavy_underline(&self, painter: &egui::Painter, galley: &egui::Galley, origin: Pos2, span: WordSpan, color: Color32) {
-        let Some((start, width)) = self.span_segment(galley, origin, span) else { return };
+    fn span_segment(&self, galley: &egui::Galley, origin: Pos2, span: WordSpan) -> Option<(Pos2, f32)> {
+        let text = self.text.as_str();
+        if span.end > text.len() || span.start >= span.end {
+            return None;
+        }
+        let (c0, c1) = if text.is_ascii() {
+            (span.start, span.end)
+        } else {
+            let c0 = text[..span.start].chars().count();
+            let c1 = c0 + text[span.start..span.end].chars().count();
+            (c0, c1)
+        };
+        self.span_segment_chars(galley, origin, c0, c1)
+    }
+
+    fn paint_wavy_underline_chars(&self, painter: &egui::Painter, galley: &egui::Galley, origin: Pos2, c0: usize, c1: usize, color: Color32) {
+        let Some((start, width)) = self.span_segment_chars(galley, origin, c0, c1) else { return };
+        if !width.is_finite() || width <= 0.0 {
+            return;
+        }
         let step = 2.5f32;
         let amp = 1.0f32;
-        let mut pts = Vec::new();
+        let est_pts = ((width / step) as usize).min(4096) + 2;
+        let mut pts = Vec::with_capacity(est_pts);
         let mut x = 0.0f32;
         let mut up = true;
         pts.push(Pos2::new(start.x, start.y));
@@ -870,7 +903,7 @@ impl<'t> NoirTextEdit<'t> {
         }
 
         let has_sel = output.cursor_range.is_some_and(|cr| !cr.is_empty());
-        let has_clip = !crate::clipboard_text(ui.ctx()).is_empty();
+        let has_clip = crate::has_clipboard(ui.ctx());
         let allow_copy = !self.password;
 
         items.push(MenuItem {
