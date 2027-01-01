@@ -148,11 +148,26 @@ pub fn decode_content_chain(
     input: &[u8],
     limits: &DecoderLimits,
 ) -> Result<Vec<u8>, DecodeError> {
-    let mut current = input.to_vec();
+    let mut current: Option<Vec<u8>> = None;
     for &enc in encodings.iter().rev() {
-        current = decode_content(enc, &current, limits)?;
+        match enc {
+            ContentEncoding::Identity => {
+                let len = current.as_ref().map_or(input.len(), Vec::len);
+                limits.check_output_len(len, len)?;
+            }
+            _ => {
+                let src = current.as_deref().unwrap_or(input);
+                current = Some(decode_content(enc, src, limits)?);
+            }
+        }
     }
-    Ok(current)
+    match current {
+        Some(buf) => Ok(buf),
+        None => {
+            limits.check_output_len(input.len(), input.len())?;
+            Ok(input.to_vec())
+        }
+    }
 }
 
 #[inline]
@@ -233,45 +248,66 @@ pub fn xxhash64(data: &[u8], seed: u64) -> u64 {
     const P4: u64 = 9_650_029_242_287_828_579;
     const P5: u64 = 2_870_177_450_012_600_261;
 
-    let r64 = |i: usize| u64::from_le_bytes([
-        data[i], data[i + 1], data[i + 2], data[i + 3],
-        data[i + 4], data[i + 5], data[i + 6], data[i + 7],
-    ]);
-    let r32 = |i: usize| u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as u64;
-    let round = |acc: u64, inp: u64| acc.wrapping_add(inp.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-    let merge = |acc: u64, val: u64| (acc ^ round(0, val)).wrapping_mul(P1).wrapping_add(P4);
+    #[inline(always)]
+    fn load64(b: &[u8]) -> u64 {
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    }
+    #[inline(always)]
+    fn round(acc: u64, inp: u64) -> u64 {
+        acc.wrapping_add(inp.wrapping_mul(P2))
+            .rotate_left(31)
+            .wrapping_mul(P1)
+    }
+    #[inline(always)]
+    fn merge(acc: u64, val: u64) -> u64 {
+        (acc ^ round(0, val)).wrapping_mul(P1).wrapping_add(P4)
+    }
 
-    let (len, mut idx) = (data.len(), 0usize);
+    let len = data.len();
+    let mut chunks32 = data.chunks_exact(32);
     let mut h64 = if len >= 32 {
         let mut v1 = seed.wrapping_add(P1).wrapping_add(P2);
         let mut v2 = seed.wrapping_add(P2);
         let mut v3 = seed;
         let mut v4 = seed.wrapping_sub(P1);
-        while idx + 32 <= len {
-            v1 = round(v1, r64(idx));
-            v2 = round(v2, r64(idx + 8));
-            v3 = round(v3, r64(idx + 16));
-            v4 = round(v4, r64(idx + 24));
-            idx += 32;
+        for blk in &mut chunks32 {
+            v1 = round(v1, load64(&blk[0..8]));
+            v2 = round(v2, load64(&blk[8..16]));
+            v3 = round(v3, load64(&blk[16..24]));
+            v4 = round(v4, load64(&blk[24..32]));
         }
-        let h = v1.rotate_left(1).wrapping_add(v2.rotate_left(7))
-            .wrapping_add(v3.rotate_left(12)).wrapping_add(v4.rotate_left(18));
+        let h = v1
+            .rotate_left(1)
+            .wrapping_add(v2.rotate_left(7))
+            .wrapping_add(v3.rotate_left(12))
+            .wrapping_add(v4.rotate_left(18));
         merge(merge(merge(merge(h, v1), v2), v3), v4)
     } else {
         seed.wrapping_add(P5)
     };
     h64 = h64.wrapping_add(len as u64);
-    while idx + 8 <= len {
-        h64 = (h64 ^ round(0, r64(idx))).rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
-        idx += 8;
+
+    let mut rem = chunks32.remainder();
+    let mut chunks8 = rem.chunks_exact(8);
+    for blk in &mut chunks8 {
+        h64 = (h64 ^ round(0, load64(blk)))
+            .rotate_left(27)
+            .wrapping_mul(P1)
+            .wrapping_add(P4);
     }
-    while idx + 4 <= len {
-        h64 = (h64 ^ r32(idx).wrapping_mul(P1)).rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
-        idx += 4;
+    rem = chunks8.remainder();
+    if rem.len() >= 4 {
+        let v = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) as u64;
+        h64 = (h64 ^ v.wrapping_mul(P1))
+            .rotate_left(23)
+            .wrapping_mul(P2)
+            .wrapping_add(P3);
+        rem = &rem[4..];
     }
-    while idx < len {
-        h64 = (h64 ^ (data[idx] as u64).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1);
-        idx += 1;
+    for &b in rem {
+        h64 = (h64 ^ (b as u64).wrapping_mul(P5))
+            .rotate_left(11)
+            .wrapping_mul(P1);
     }
     h64 ^= h64 >> 33;
     h64 = h64.wrapping_mul(P2);
@@ -286,6 +322,7 @@ struct BitReader<'a> {
     data: &'a [u8],
     byte_pos: usize,
     bit_buf: u64,
+    /// Invariant: always in `0..=63`, so `word << bit_count` never overflows shift width.
     bit_count: u32,
 }
 
@@ -294,29 +331,57 @@ impl<'a> BitReader<'a> {
         Self { data, byte_pos: 0, bit_buf: 0, bit_count: 0 }
     }
 
-    #[inline]
-    fn refill(&mut self) {
-        while self.bit_count <= 56 && self.byte_pos < self.data.len() {
+    /// Branchless 64-bit refill: guarantees `bit_count` in `56..=63` and all bits
+    /// `>= bit_count` are zero when `byte_pos + 8 <= data.len()`.
+    #[inline(always)]
+    fn refill_fast(&mut self) {
+        let p = self.byte_pos;
+        let word = u64::from_le_bytes([
+            self.data[p],
+            self.data[p + 1],
+            self.data[p + 2],
+            self.data[p + 3],
+            self.data[p + 4],
+            self.data[p + 5],
+            self.data[p + 6],
+            self.data[p + 7],
+        ]);
+        self.bit_buf |= word << self.bit_count;
+        self.byte_pos = p + ((63 - self.bit_count) >> 3) as usize;
+        self.bit_count |= 56;
+        self.bit_buf &= (1u64 << self.bit_count) - 1;
+    }
+
+    #[inline(never)]
+    fn refill_slow(&mut self) {
+        while self.bit_count <= 55 && self.byte_pos < self.data.len() {
             self.bit_buf |= (self.data[self.byte_pos] as u64) << self.bit_count;
             self.byte_pos += 1;
             self.bit_count += 8;
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.byte_pos + 8 <= self.data.len() {
+            self.refill_fast();
+        } else {
+            self.refill_slow();
+        }
+    }
+
+    #[inline(always)]
     fn ensure_bits(&mut self, n: u32) -> Result<(), DecodeError> {
-        while self.bit_count < n {
-            if self.byte_pos >= self.data.len() {
+        if self.bit_count < n {
+            self.refill();
+            if self.bit_count < n {
                 return Err(DecodeError::TruncatedInput);
             }
-            self.bit_buf |= (self.data[self.byte_pos] as u64) << self.bit_count;
-            self.byte_pos += 1;
-            self.bit_count += 8;
         }
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_bits(&mut self, n: u32) -> Result<u32, DecodeError> {
         if n == 0 {
             return Ok(0);
@@ -328,13 +393,13 @@ impl<'a> BitReader<'a> {
         Ok(val)
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_bit(&mut self) -> Result<u32, DecodeError> {
         self.read_bits(1)
     }
 
     fn align_to_byte(&mut self) -> u32 {
-        let discard = self.bit_count % 8;
+        let discard = self.bit_count & 7;
         if discard > 0 {
             let pad = (self.bit_buf & ((1u64 << discard) - 1)) as u32;
             self.bit_buf >>= discard;
@@ -366,6 +431,28 @@ impl<'a> BitReader<'a> {
             out.extend_from_slice(&self.data[self.byte_pos..end]);
             self.byte_pos = end;
         }
+        Ok(())
+    }
+
+    fn skip_aligned_bytes(&mut self, mut remaining: usize) -> Result<(), DecodeError> {
+        let buffered = (self.bit_count >> 3) as usize;
+        if remaining <= buffered {
+            let drop_bits = (remaining as u32) << 3;
+            self.bit_buf >>= drop_bits;
+            self.bit_count -= drop_bits;
+            return Ok(());
+        }
+        remaining -= buffered;
+        let drop_bits = (buffered as u32) << 3;
+        if drop_bits > 0 {
+            self.bit_buf >>= drop_bits;
+            self.bit_count -= drop_bits;
+        }
+        let end = self.byte_pos.checked_add(remaining).ok_or(DecodeError::TruncatedInput)?;
+        if end > self.data.len() {
+            return Err(DecodeError::TruncatedInput);
+        }
+        self.byte_pos = end;
         Ok(())
     }
 
@@ -415,10 +502,66 @@ impl BitWriter {
 // --- RFC 1951 DEFLATE Decoder (Uncompressed, Fixed Huffman, Dynamic Huffman) ---
 
 const MAX_HUFFMAN_BITS: usize = 15;
-const HUFFMAN_FAST_BITS: usize = 10;
+const LITLEN_FAST_BITS: usize = 9;
+const DIST_FAST_BITS: usize = 8;
+const CL_FAST_BITS: usize = 7;
 
-const fn build_fixed_litlen_fast() -> [u16; 512] {
-    let mut table = [0u16; 512];
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+/// Packed `u32` LitLen LUT flags:
+/// - `0`: unassigned code (or slow-path fallback)
+/// - `FLAG_LIT`: bits 0..4 = code_len, bits 8..16 = literal byte
+/// - `FLAG_EOB`: bits 0..4 = code_len
+/// - `FLAG_LEN`: bits 0..4 = code_len, bits 8..12 = extra_bits, bits 16..31 = LEN_BASE
+/// - `FLAG_INVALID`: bits 0..4 = code_len (symbols 286..=287 / dist 30..=31)
+/// - `FLAG_SUB`: bit 31 = 1, bits 16..31 = subtable offset, bits 8..12 = sub_bits, bits 0..4 = root_bits
+const FLAG_LIT: u32 = 0x10;
+const FLAG_EOB: u32 = 0x20;
+const FLAG_LEN: u32 = 0x40;
+const FLAG_INVALID: u32 = 0x80;
+const FLAG_SUB: u32 = 0x8000_0000;
+
+#[inline(always)]
+const fn pack_litlen_entry(sym: u16, code_len: u32) -> u32 {
+    if sym < 256 {
+        FLAG_LIT | ((sym as u32) << 8) | code_len
+    } else if sym == 256 {
+        FLAG_EOB | code_len
+    } else if sym <= 285 {
+        let li = (sym - 257) as usize;
+        FLAG_LEN | ((LEN_BASE[li] as u32) << 16) | ((LEN_EXTRA[li] as u32) << 8) | code_len
+    } else {
+        FLAG_INVALID | code_len
+    }
+}
+
+/// Packed `u32` Dist LUT entry (bit 31 is always 0 since `DIST_BASE[29] = 24577 < 32768`).
+#[inline(always)]
+const fn pack_dist_entry(sym: u16, code_len: u32) -> u32 {
+    if sym < 30 {
+        let di = sym as usize;
+        ((DIST_BASE[di] as u32) << 16) | ((DIST_EXTRA[di] as u32) << 8) | code_len
+    } else {
+        FLAG_INVALID | code_len
+    }
+}
+
+const fn build_fixed_litlen_fast() -> [u32; 512] {
+    let mut table = [0u32; 512];
     let mut sym = 0u16;
     while sym < 288 {
         let (code, len): (u16, u32) = if sym <= 143 {
@@ -431,7 +574,7 @@ const fn build_fixed_litlen_fast() -> [u16; 512] {
             (0xC0 + (sym - 280), 8)
         };
         let rev = code.reverse_bits() >> (16 - len);
-        let entry = (sym << 4) | (len as u16);
+        let entry = pack_litlen_entry(sym, len);
         let step = 1usize << len;
         let mut idx = rev as usize;
         while idx < 512 {
@@ -443,57 +586,126 @@ const fn build_fixed_litlen_fast() -> [u16; 512] {
     table
 }
 
-const fn build_fixed_dist_fast() -> [u16; 32] {
-    let mut table = [0u16; 32];
+const fn build_fixed_dist_fast() -> [u32; 32] {
+    let mut table = [0u32; 32];
     let mut sym = 0u16;
     while sym < 32 {
         let rev = sym.reverse_bits() >> (16 - 5);
-        table[rev as usize] = (sym << 4) | 5;
+        table[rev as usize] = pack_dist_entry(sym, 5);
         sym += 1;
     }
     table
 }
 
-static FIXED_LITLEN_FAST: [u16; 512] = build_fixed_litlen_fast();
-static FIXED_DIST_FAST: [u16; 32] = build_fixed_dist_fast();
+static FIXED_LITLEN_FAST: [u32; 512] = build_fixed_litlen_fast();
+static FIXED_DIST_FAST: [u32; 32] = build_fixed_dist_fast();
 
-#[inline]
-fn decode_fixed_fast(
-    table: &[u16],
-    fast_bits: u32,
-    reader: &mut BitReader<'_>,
-) -> Result<u16, DecodeError> {
-    if reader.bit_count < fast_bits {
-        reader.refill();
-        if reader.bit_count == 0 {
-            return Err(DecodeError::TruncatedInput);
-        }
-    }
-    let entry = table[(reader.bit_buf as usize) & (table.len() - 1)];
-    let len = (entry & 0x0F) as u32;
-    if len == 0 {
-        return Err(DecodeError::InvalidCode);
-    }
-    if len > reader.bit_count {
-        return Err(DecodeError::TruncatedInput);
-    }
-    reader.bit_buf >>= len;
-    reader.bit_count -= len;
-    Ok(entry >> 4)
-}
-
-struct CanonicalHuffman {
-    fast: Vec<u16>,
+/// Stack-resident code-length Huffman table (max 7 bits -> 128-entry direct LUT, zero heap allocs).
+struct ClHuffman {
+    fast: [u16; 1 << CL_FAST_BITS],
     fast_bits: u32,
     fast_mask: u64,
-    counts: [u16; MAX_HUFFMAN_BITS + 1],
-    first_code: [u32; MAX_HUFFMAN_BITS + 1],
-    offsets: [u16; MAX_HUFFMAN_BITS + 1],
-    symbols: Vec<u16>,
 }
 
-impl CanonicalHuffman {
-    fn from_code_lengths(lengths: &[u8]) -> Result<Self, DecodeError> {
+impl ClHuffman {
+    fn from_code_lengths(lengths: &[u8; 19]) -> Result<Self, DecodeError> {
+        let mut counts = [0u16; CL_FAST_BITS + 1];
+        let mut max_len = 0usize;
+        for &len in lengths {
+            if len as usize > CL_FAST_BITS {
+                return Err(DecodeError::InvalidHuffmanTable);
+            }
+            if len > 0 {
+                counts[len as usize] += 1;
+                if len as usize > max_len {
+                    max_len = len as usize;
+                }
+            }
+        }
+        let (mut left, mut total) = (1i32, 0usize);
+        for &c in counts.iter().skip(1) {
+            left = (left << 1) - c as i32;
+            if left < 0 {
+                return Err(DecodeError::InvalidHuffmanTable);
+            }
+            total += c as usize;
+        }
+        if total == 0 {
+            return Err(DecodeError::InvalidHuffmanTable);
+        }
+
+        let mut next_code = [0u32; CL_FAST_BITS + 1];
+        let mut code = 0u32;
+        for bits in 1..=CL_FAST_BITS {
+            code = (code + counts[bits - 1] as u32) << 1;
+            next_code[bits] = code;
+        }
+
+        let fast_len = 1usize << max_len;
+        let mut fast = [0u16; 1 << CL_FAST_BITS];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > 0 {
+                let l = len as usize;
+                let c = next_code[l];
+                next_code[l] += 1;
+                let rev = (c as u16).reverse_bits() >> (16 - l as u32);
+                let entry = ((sym as u16) << 4) | (len as u16);
+                let step = 1usize << l;
+                let mut idx = rev as usize;
+                while idx < fast_len {
+                    fast[idx] = entry;
+                    idx += step;
+                }
+            }
+        }
+        Ok(Self {
+            fast,
+            fast_bits: max_len as u32,
+            fast_mask: (fast_len - 1) as u64,
+        })
+    }
+
+    #[inline(always)]
+    fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, DecodeError> {
+        if reader.bit_count < self.fast_bits {
+            reader.refill();
+            if reader.bit_count == 0 {
+                return Err(DecodeError::TruncatedInput);
+            }
+        }
+        let entry = self.fast[(reader.bit_buf & self.fast_mask) as usize];
+        if entry == 0 {
+            return Err(if reader.bit_count < self.fast_bits {
+                DecodeError::TruncatedInput
+            } else {
+                DecodeError::InvalidCode
+            });
+        }
+        let len = (entry & 0x0F) as u32;
+        if len > reader.bit_count {
+            return Err(DecodeError::TruncatedInput);
+        }
+        reader.bit_buf >>= len;
+        reader.bit_count -= len;
+        Ok(entry >> 4)
+    }
+}
+
+/// Stack-resident 2-level canonical Huffman table (zero heap allocations, O(1) for all 1..=15-bit codes).
+/// Primary table occupies `table[0..(1 << root_bits)]`; any codes longer than `root_bits`
+/// are resolved in 1 extra array load via `FLAG_SUB` secondary subtables packed right after it.
+struct CanonicalHuffman<const TABLE_SIZE: usize, const ROOT_CAP: usize> {
+    table: [u32; TABLE_SIZE],
+    root_bits: u32,
+    root_mask: u64,
+}
+
+impl<const TABLE_SIZE: usize, const ROOT_CAP: usize> CanonicalHuffman<TABLE_SIZE, ROOT_CAP> {
+    fn from_code_lengths(
+        lengths: &[u8],
+        max_root_bits: usize,
+        pack: fn(u16, u32) -> u32,
+    ) -> Result<Self, DecodeError> {
         let mut counts = [0u16; MAX_HUFFMAN_BITS + 1];
         let mut max_len = 0usize;
         for &len in lengths {
@@ -522,106 +734,167 @@ impl CanonicalHuffman {
             return Err(DecodeError::InvalidHuffmanTable);
         }
 
-        let mut offsets = [0u16; MAX_HUFFMAN_BITS + 1];
-        let mut first_code = [0u32; MAX_HUFFMAN_BITS + 1];
         let mut next_code = [0u32; MAX_HUFFMAN_BITS + 1];
-        let (mut sum, mut code) = (0u16, 0u32);
+        let mut code = 0u32;
         for bits in 1..=MAX_HUFFMAN_BITS {
-            offsets[bits] = sum;
-            sum += counts[bits];
             code = (code + counts[bits - 1] as u32) << 1;
-            first_code[bits] = code;
             next_code[bits] = code;
         }
 
-        let fast_bits = max_len.min(HUFFMAN_FAST_BITS);
-        let fast_len = 1usize << fast_bits;
-        let mut fast = vec![0u16; fast_len];
-        let mut write_pos = offsets;
-        let mut symbols = vec![0u16; total_symbols];
-        for (sym, &len) in lengths.iter().enumerate() {
-            if len > 0 {
-                let l = len as usize;
-                let c = next_code[l];
-                next_code[l] += 1;
-                symbols[write_pos[l] as usize] = sym as u16;
-                write_pos[l] += 1;
-                if l <= fast_bits {
+        let root_bits = max_len.min(max_root_bits);
+        let root_len = 1usize << root_bits;
+        let mut table = [0u32; TABLE_SIZE];
+
+        if max_len <= root_bits {
+            for (sym, &len) in lengths.iter().enumerate() {
+                if len > 0 {
+                    let l = len as usize;
+                    let c = next_code[l];
+                    next_code[l] += 1;
                     let rev = (c as u16).reverse_bits() >> (16 - l as u32);
-                    let entry = ((sym as u16) << 4) | (len as u16);
+                    let entry = pack(sym as u16, len as u32);
                     let step = 1usize << l;
                     let mut idx = rev as usize;
-                    while idx < fast_len {
-                        fast[idx] = entry;
+                    while idx < root_len {
+                        table[idx] = entry;
                         idx += step;
                     }
                 }
             }
+        } else {
+            // Pass 1: fill primary entries (len <= root_bits) and record per-prefix max sub_bits.
+            let mut sub_max_bits = [0u8; ROOT_CAP];
+            let mut saved_next = next_code;
+            for (sym, &len) in lengths.iter().enumerate() {
+                if len > 0 {
+                    let l = len as usize;
+                    let c = next_code[l];
+                    next_code[l] += 1;
+                    if l <= root_bits {
+                        let rev = (c as u16).reverse_bits() >> (16 - l as u32);
+                        let entry = pack(sym as u16, len as u32);
+                        let step = 1usize << l;
+                        let mut idx = rev as usize;
+                        while idx < root_len {
+                            table[idx] = entry;
+                            idx += step;
+                        }
+                    } else {
+                        let sub_l = (l - root_bits) as u8;
+                        let prefix = (c >> sub_l) as u16;
+                        let prefix_rev = (prefix.reverse_bits() >> (16 - root_bits as u32)) as usize;
+                        if sub_l > sub_max_bits[prefix_rev] {
+                            sub_max_bits[prefix_rev] = sub_l;
+                        }
+                    }
+                }
+            }
+
+            // Pass 2: allocate secondary subtables right after `table[0..root_len]`.
+            let mut sub_cursor = root_len;
+            for prefix_rev in 0..root_len {
+                let sb = sub_max_bits[prefix_rev];
+                if sb > 0 {
+                    let sub_len = 1usize << sb;
+                    if sub_cursor + sub_len > TABLE_SIZE {
+                        return Err(DecodeError::InvalidHuffmanTable);
+                    }
+                    table[prefix_rev] =
+                        FLAG_SUB | ((sub_cursor as u32) << 16) | ((sb as u32) << 8) | (root_bits as u32);
+                    sub_cursor += sub_len;
+                }
+            }
+
+            // Pass 3: populate secondary subtables with normal packed entries (full `code_len = len`).
+            for (sym, &len) in lengths.iter().enumerate() {
+                if len > 0 {
+                    let l = len as usize;
+                    let c = saved_next[l];
+                    saved_next[l] += 1;
+                    if l > root_bits {
+                        let sub_l = l - root_bits;
+                        let prefix = (c >> sub_l) as u16;
+                        let prefix_rev = (prefix.reverse_bits() >> (16 - root_bits as u32)) as usize;
+                        let root_entry = table[prefix_rev];
+                        let sub_off = ((root_entry >> 16) & 0x7FFF) as usize;
+                        let sb = ((root_entry >> 8) & 0x0F) as usize;
+                        let sub_len = 1usize << sb;
+                        let suffix = (c & ((1u32 << sub_l) - 1)) as u16;
+                        let suffix_rev = (suffix.reverse_bits() >> (16 - sub_l as u32)) as usize;
+                        let entry = pack(sym as u16, len as u32);
+                        let step = 1usize << sub_l;
+                        let mut idx = suffix_rev;
+                        while idx < sub_len {
+                            table[sub_off + idx] = entry;
+                            idx += step;
+                        }
+                    }
+                }
+            }
         }
+
         Ok(Self {
-            fast,
-            fast_bits: fast_bits as u32,
-            fast_mask: (fast_len - 1) as u64,
-            counts,
-            first_code,
-            offsets,
-            symbols,
+            table,
+            root_bits: root_bits as u32,
+            root_mask: (root_len - 1) as u64,
         })
     }
 
-    #[inline]
-    fn decode(&self, reader: &mut BitReader<'_>) -> Result<u16, DecodeError> {
-        if reader.bit_count < self.fast_bits {
+    /// Resolves a `u32` entry (including 2nd-level subtable lookup) given `bit_buf`.
+    /// Returns `(entry, max_checked_bits)` where `max_checked_bits` is the lookup depth.
+    #[inline(always)]
+    fn lookup(&self, bit_buf: u64) -> (u32, u32) {
+        let entry = self.table[(bit_buf & self.root_mask) as usize];
+        if (entry as i32) >= 0 {
+            (entry, self.root_bits)
+        } else {
+            let sub_off = ((entry >> 16) & 0x7FFF) as usize;
+            let sb = (entry >> 8) & 0x0F;
+            let sub_idx = ((bit_buf >> self.root_bits) & ((1u64 << sb) - 1)) as usize;
+            (self.table[sub_off + sub_idx], self.root_bits + sb)
+        }
+    }
+
+    #[inline(always)]
+    fn decode_dist_tail(&self, reader: &mut BitReader<'_>) -> Result<usize, DecodeError> {
+        if reader.bit_count < 15 {
             reader.refill();
             if reader.bit_count == 0 {
                 return Err(DecodeError::TruncatedInput);
             }
         }
-        let entry = self.fast[(reader.bit_buf & self.fast_mask) as usize];
-        if entry != 0 {
-            let len = (entry & 0x0F) as u32;
-            if len <= reader.bit_count {
-                reader.bit_buf >>= len;
-                reader.bit_count -= len;
-                return Ok(entry >> 4);
-            }
+        let (entry, depth) = self.lookup(reader.bit_buf);
+        if entry == 0 {
+            return Err(if reader.bit_count < depth {
+                DecodeError::TruncatedInput
+            } else {
+                DecodeError::InvalidCode
+            });
+        }
+        let len = entry & 0x0F;
+        if len > reader.bit_count {
             return Err(DecodeError::TruncatedInput);
         }
-        if reader.bit_count < self.fast_bits {
-            return Err(DecodeError::TruncatedInput);
+        if (entry & FLAG_INVALID) != 0 {
+            return Err(DecodeError::InvalidDistance);
         }
-        self.decode_slow(reader)
-    }
-
-    fn decode_slow(&self, reader: &mut BitReader<'_>) -> Result<u16, DecodeError> {
-        let mut code = ((reader.bit_buf as u16).reverse_bits() >> (16 - self.fast_bits)) as i32;
-        let mut buf = reader.bit_buf >> self.fast_bits;
-        let mut avail = reader.bit_count - self.fast_bits;
-        for bits in (self.fast_bits as usize + 1)..=MAX_HUFFMAN_BITS {
-            if avail == 0 {
-                reader.bit_buf = buf;
-                reader.bit_count = 0;
-                reader.refill();
-                if reader.bit_count == 0 {
-                    return Err(DecodeError::TruncatedInput);
-                }
-                buf = reader.bit_buf;
-                avail = reader.bit_count;
-            }
-            code = (code << 1) | (buf & 1) as i32;
-            buf >>= 1;
-            avail -= 1;
-            let count = self.counts[bits] as i32;
-            let first = self.first_code[bits] as i32;
-            if count > 0 && code >= first && code - first < count {
-                reader.bit_buf = buf;
-                reader.bit_count = avail;
-                return Ok(self.symbols[self.offsets[bits] as usize + (code - first) as usize]);
-            }
+        let extra = (entry >> 8) & 0x0F;
+        let base = (entry >> 16) as usize;
+        reader.bit_buf >>= len;
+        reader.bit_count -= len;
+        if extra == 0 {
+            Ok(base)
+        } else {
+            Ok(base + reader.read_bits(extra)? as usize)
         }
-        Err(DecodeError::InvalidCode)
     }
 }
+
+// Per zlib's ENOUGH_LENS/ENOUGH_DISTS theorem:
+// - LitLen (<= 286 syms, root 9 bits): max total entries = 852 <= 1024 (4 KiB on stack).
+// - Dist (<= 30 syms, root 8 bits): max total entries <= 384 <= 512 (2 KiB on stack).
+type LitLenTable = CanonicalHuffman<1024, { 1 << LITLEN_FAST_BITS }>;
+type DistTable = CanonicalHuffman<512, { 1 << DIST_FAST_BITS }>;
 
 #[inline]
 fn copy_lz77_match(out: &mut Vec<u8>, distance: usize, length: usize) {
@@ -646,7 +919,7 @@ fn copy_lz77_match(out: &mut Vec<u8>, distance: usize, length: usize) {
 
 fn decode_dynamic_tables(
     reader: &mut BitReader<'_>,
-) -> Result<(CanonicalHuffman, Option<CanonicalHuffman>), DecodeError> {
+) -> Result<(LitLenTable, Option<DistTable>), DecodeError> {
     const CL_ORDER: [usize; 19] = [
         16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
     ];
@@ -661,36 +934,419 @@ fn decode_dynamic_tables(
     for &idx in CL_ORDER.iter().take(hclen) {
         cl_lengths[idx] = reader.read_bits(3)? as u8;
     }
-    let cl_table = CanonicalHuffman::from_code_lengths(&cl_lengths)?;
+    let cl_table = ClHuffman::from_code_lengths(&cl_lengths)?;
 
     let total = hlit + hdist;
-    let mut lengths = Vec::with_capacity(total);
-    while lengths.len() < total {
+    let mut lengths = [0u8; 316];
+    let mut filled = 0usize;
+    while filled < total {
         let sym = cl_table.decode(reader)?;
         let (val, repeat) = match sym {
             0..=15 => (sym as u8, 1usize),
-            16 => (*lengths.last().ok_or(DecodeError::InvalidHuffmanTable)?, reader.read_bits(2)? as usize + 3),
+            16 => {
+                if filled == 0 {
+                    return Err(DecodeError::InvalidHuffmanTable);
+                }
+                (lengths[filled - 1], reader.read_bits(2)? as usize + 3)
+            }
             17 => (0u8, reader.read_bits(3)? as usize + 3),
             18 => (0u8, reader.read_bits(7)? as usize + 11),
             _ => return Err(DecodeError::InvalidCode),
         };
-        if lengths.len() + repeat > total {
+        if filled + repeat > total {
             return Err(DecodeError::InvalidHuffmanTable);
         }
-        lengths.resize(lengths.len() + repeat, val);
+        lengths[filled..filled + repeat].fill(val);
+        filled += repeat;
     }
 
     if lengths[256] == 0 {
         return Err(DecodeError::InvalidHuffmanTable);
     }
-    let litlen = CanonicalHuffman::from_code_lengths(&lengths[..hlit])?;
-    let dist_slice = &lengths[hlit..];
+    let litlen = LitLenTable::from_code_lengths(&lengths[..hlit], LITLEN_FAST_BITS, pack_litlen_entry)?;
+    let dist_slice = &lengths[hlit..total];
     let dist = if dist_slice.iter().all(|&l| l == 0) {
         None
     } else {
-        Some(CanonicalHuffman::from_code_lengths(dist_slice)?)
+        Some(DistTable::from_code_lengths(dist_slice, DIST_FAST_BITS, pack_dist_entry)?)
     };
     Ok((litlen, dist))
+}
+
+#[inline]
+fn decode_fixed_block(
+    reader: &mut BitReader<'_>,
+    out: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<(), DecodeError> {
+    // Register-local hot loop: 1 branchless refill supplies >= 56 bits;
+    // literals consume 8-9 bits and full matches consume <= 31 bits.
+    let data = reader.data;
+    if data.len() >= 8 && max_out >= 258 {
+        let fast_in_limit = data.len() - 8;
+        let fast_out_limit = max_out - 258;
+        let mut byte_pos = reader.byte_pos;
+        let mut bit_buf = reader.bit_buf;
+        let mut bit_count = reader.bit_count;
+
+        while byte_pos <= fast_in_limit && out.len() <= fast_out_limit {
+            if bit_count < 32 {
+                let word = u64::from_le_bytes([
+                    data[byte_pos],
+                    data[byte_pos + 1],
+                    data[byte_pos + 2],
+                    data[byte_pos + 3],
+                    data[byte_pos + 4],
+                    data[byte_pos + 5],
+                    data[byte_pos + 6],
+                    data[byte_pos + 7],
+                ]);
+                bit_buf |= word << bit_count;
+                byte_pos += ((63 - bit_count) >> 3) as usize;
+                bit_count |= 56;
+                bit_buf &= (1u64 << bit_count) - 1;
+            }
+            let entry = FIXED_LITLEN_FAST[(bit_buf & 0x1FF) as usize];
+            let code_len = entry & 0x0F;
+            if (entry & FLAG_LIT) != 0 {
+                bit_buf >>= code_len;
+                bit_count -= code_len;
+                out.push((entry >> 8) as u8);
+            } else if (entry & FLAG_LEN) != 0 {
+                let extra = (entry >> 8) & 0x0F;
+                let base = (entry >> 16) as usize;
+                bit_buf >>= code_len;
+                let length = base + ((bit_buf & ((1u64 << extra) - 1)) as usize);
+                bit_buf >>= extra;
+                let d_entry = FIXED_DIST_FAST[(bit_buf & 0x1F) as usize];
+                if (d_entry & FLAG_INVALID) != 0 {
+                    reader.byte_pos = byte_pos;
+                    reader.bit_buf = bit_buf;
+                    reader.bit_count = bit_count;
+                    return Err(DecodeError::InvalidDistance);
+                }
+                let d_extra = (d_entry >> 8) & 0x0F;
+                let d_base = (d_entry >> 16) as usize;
+                bit_buf >>= 5;
+                let distance = d_base + ((bit_buf & ((1u64 << d_extra) - 1)) as usize);
+                bit_buf >>= d_extra;
+                bit_count -= code_len + extra + 5 + d_extra;
+                if distance == 0 || distance > out.len() {
+                    reader.byte_pos = byte_pos;
+                    reader.bit_buf = bit_buf;
+                    reader.bit_count = bit_count;
+                    return Err(DecodeError::InvalidDistance);
+                }
+                copy_lz77_match(out, distance, length);
+            } else if (entry & FLAG_EOB) != 0 {
+                bit_buf >>= code_len;
+                bit_count -= code_len;
+                reader.byte_pos = byte_pos;
+                reader.bit_buf = bit_buf;
+                reader.bit_count = bit_count;
+                return Ok(());
+            } else {
+                reader.byte_pos = byte_pos;
+                reader.bit_buf = bit_buf;
+                reader.bit_count = bit_count;
+                return Err(DecodeError::InvalidCode);
+            }
+        }
+        reader.byte_pos = byte_pos;
+        reader.bit_buf = bit_buf;
+        reader.bit_count = bit_count;
+    }
+
+    // Exact tail loop (handles last <= 7 input bytes and exact `max_out` boundary).
+    loop {
+        if reader.bit_count < 9 {
+            reader.refill();
+            if reader.bit_count == 0 {
+                return Err(DecodeError::TruncatedInput);
+            }
+        }
+        let entry = FIXED_LITLEN_FAST[(reader.bit_buf & 0x1FF) as usize];
+        let code_len = entry & 0x0F;
+        if code_len > reader.bit_count {
+            return Err(DecodeError::TruncatedInput);
+        }
+        if (entry & FLAG_LIT) != 0 {
+            if out.len() >= max_out {
+                return Err(DecodeError::BombDetected);
+            }
+            reader.bit_buf >>= code_len;
+            reader.bit_count -= code_len;
+            out.push((entry >> 8) as u8);
+        } else if (entry & FLAG_EOB) != 0 {
+            reader.bit_buf >>= code_len;
+            reader.bit_count -= code_len;
+            return Ok(());
+        } else if (entry & FLAG_LEN) != 0 {
+            let extra = (entry >> 8) & 0x0F;
+            let base = (entry >> 16) as usize;
+            reader.bit_buf >>= code_len;
+            reader.bit_count -= code_len;
+            let length = base + reader.read_bits(extra)? as usize;
+            if reader.bit_count < 5 {
+                reader.refill();
+                if reader.bit_count < 5 {
+                    return Err(DecodeError::TruncatedInput);
+                }
+            }
+            let d_entry = FIXED_DIST_FAST[(reader.bit_buf & 0x1F) as usize];
+            if (d_entry & FLAG_INVALID) != 0 {
+                return Err(DecodeError::InvalidDistance);
+            }
+            let d_extra = (d_entry >> 8) & 0x0F;
+            let d_base = (d_entry >> 16) as usize;
+            reader.bit_buf >>= 5;
+            reader.bit_count -= 5;
+            let distance = d_base + reader.read_bits(d_extra)? as usize;
+            if distance == 0 || distance > out.len() {
+                return Err(DecodeError::InvalidDistance);
+            }
+            if out.len().checked_add(length).map_or(true, |p| p > max_out) {
+                return Err(DecodeError::BombDetected);
+            }
+            copy_lz77_match(out, distance, length);
+        } else {
+            return Err(DecodeError::InvalidCode);
+        }
+    }
+}
+
+#[inline]
+fn decode_dynamic_block(
+    reader: &mut BitReader<'_>,
+    litlen: &LitLenTable,
+    dist_table: Option<&DistTable>,
+    out: &mut Vec<u8>,
+    max_out: usize,
+) -> Result<(), DecodeError> {
+    // Register-local 2-level LUT hot loop:
+    // - Refills lazily only when `bit_count < 20` (enough for any 15-bit litlen + 5-bit len extra)
+    // - For matches, refills once more only if `bit_count < 28` (15-bit dist + 13-bit dist extra)
+    // - Decodes 8-10 average literals per refill, with ZERO bit-by-bit slow loops!
+    let data = reader.data;
+    let ll_mask = litlen.root_mask;
+    let ll_root_bits = litlen.root_bits;
+
+    if data.len() >= 8 {
+        let fast_in_limit = data.len() - 8;
+        let mut byte_pos = reader.byte_pos;
+        let mut bit_buf = reader.bit_buf;
+        let mut bit_count = reader.bit_count;
+
+        macro_rules! refill_local {
+            () => {{
+                let word = u64::from_le_bytes([
+                    data[byte_pos],
+                    data[byte_pos + 1],
+                    data[byte_pos + 2],
+                    data[byte_pos + 3],
+                    data[byte_pos + 4],
+                    data[byte_pos + 5],
+                    data[byte_pos + 6],
+                    data[byte_pos + 7],
+                ]);
+                bit_buf |= word << bit_count;
+                byte_pos += ((63 - bit_count) >> 3) as usize;
+                bit_count |= 56;
+                bit_buf &= (1u64 << bit_count) - 1;
+            }};
+        }
+
+        if let Some(dist_t) = dist_table {
+            if max_out >= 258 {
+                let fast_out_limit = max_out - 258;
+                let d_mask = dist_t.root_mask;
+                let d_root_bits = dist_t.root_bits;
+                while byte_pos <= fast_in_limit && out.len() <= fast_out_limit {
+                    if bit_count < 20 {
+                        refill_local!();
+                    }
+                    let mut entry = litlen.table[(bit_buf & ll_mask) as usize];
+                    if (entry as i32) < 0 {
+                        let sub_off = ((entry >> 16) & 0x7FFF) as usize;
+                        let sb = (entry >> 8) & 0x0F;
+                        let sub_idx = ((bit_buf >> ll_root_bits) & ((1u64 << sb) - 1)) as usize;
+                        entry = litlen.table[sub_off + sub_idx];
+                    }
+                    if (entry & FLAG_LIT) != 0 {
+                        let code_len = entry & 0x0F;
+                        bit_buf >>= code_len;
+                        bit_count -= code_len;
+                        out.push((entry >> 8) as u8);
+                    } else if (entry & FLAG_LEN) != 0 {
+                        let code_len = entry & 0x0F;
+                        let extra = (entry >> 8) & 0x0F;
+                        let base = (entry >> 16) as usize;
+                        bit_buf >>= code_len;
+                        let length = base + ((bit_buf & ((1u64 << extra) - 1)) as usize);
+                        bit_buf >>= extra;
+                        bit_count -= code_len + extra;
+
+                        if bit_count < 28 {
+                            if byte_pos > fast_in_limit {
+                                reader.byte_pos = byte_pos;
+                                reader.bit_buf = bit_buf;
+                                reader.bit_count = bit_count;
+                                let distance = dist_t.decode_dist_tail(reader)?;
+                                if distance == 0 || distance > out.len() {
+                                    return Err(DecodeError::InvalidDistance);
+                                }
+                                copy_lz77_match(out, distance, length);
+                                byte_pos = reader.byte_pos;
+                                bit_buf = reader.bit_buf;
+                                bit_count = reader.bit_count;
+                                break;
+                            }
+                            refill_local!();
+                        }
+                        let mut d_entry = dist_t.table[(bit_buf & d_mask) as usize];
+                        if (d_entry as i32) < 0 {
+                            let sub_off = ((d_entry >> 16) & 0x7FFF) as usize;
+                            let sb = (d_entry >> 8) & 0x0F;
+                            let sub_idx = ((bit_buf >> d_root_bits) & ((1u64 << sb) - 1)) as usize;
+                            d_entry = dist_t.table[sub_off + sub_idx];
+                        }
+                        if d_entry == 0 {
+                            reader.byte_pos = byte_pos;
+                            reader.bit_buf = bit_buf;
+                            reader.bit_count = bit_count;
+                            return Err(DecodeError::InvalidCode);
+                        }
+                        if (d_entry & FLAG_INVALID) != 0 {
+                            reader.byte_pos = byte_pos;
+                            reader.bit_buf = bit_buf;
+                            reader.bit_count = bit_count;
+                            return Err(DecodeError::InvalidDistance);
+                        }
+                        let d_len = d_entry & 0x0F;
+                        let d_extra = (d_entry >> 8) & 0x0F;
+                        let d_base = (d_entry >> 16) as usize;
+                        bit_buf >>= d_len;
+                        let distance = d_base + ((bit_buf & ((1u64 << d_extra) - 1)) as usize);
+                        bit_buf >>= d_extra;
+                        bit_count -= d_len + d_extra;
+                        if distance == 0 || distance > out.len() {
+                            reader.byte_pos = byte_pos;
+                            reader.bit_buf = bit_buf;
+                            reader.bit_count = bit_count;
+                            return Err(DecodeError::InvalidDistance);
+                        }
+                        copy_lz77_match(out, distance, length);
+                    } else if (entry & FLAG_EOB) != 0 {
+                        let code_len = entry & 0x0F;
+                        bit_buf >>= code_len;
+                        bit_count -= code_len;
+                        reader.byte_pos = byte_pos;
+                        reader.bit_buf = bit_buf;
+                        reader.bit_count = bit_count;
+                        return Ok(());
+                    } else {
+                        reader.byte_pos = byte_pos;
+                        reader.bit_buf = bit_buf;
+                        reader.bit_count = bit_count;
+                        return Err(DecodeError::InvalidCode);
+                    }
+                }
+            }
+        } else {
+            // Literal-only dynamic block (no distance table): tightest possible loop.
+            while byte_pos <= fast_in_limit && out.len() < max_out {
+                if bit_count < 15 {
+                    refill_local!();
+                }
+                let mut entry = litlen.table[(bit_buf & ll_mask) as usize];
+                if (entry as i32) < 0 {
+                    let sub_off = ((entry >> 16) & 0x7FFF) as usize;
+                    let sb = (entry >> 8) & 0x0F;
+                    let sub_idx = ((bit_buf >> ll_root_bits) & ((1u64 << sb) - 1)) as usize;
+                    entry = litlen.table[sub_off + sub_idx];
+                }
+                if (entry & FLAG_LIT) != 0 {
+                    let code_len = entry & 0x0F;
+                    bit_buf >>= code_len;
+                    bit_count -= code_len;
+                    out.push((entry >> 8) as u8);
+                } else if (entry & FLAG_EOB) != 0 {
+                    let code_len = entry & 0x0F;
+                    bit_buf >>= code_len;
+                    bit_count -= code_len;
+                    reader.byte_pos = byte_pos;
+                    reader.bit_buf = bit_buf;
+                    reader.bit_count = bit_count;
+                    return Ok(());
+                } else if (entry & FLAG_LEN) != 0 {
+                    reader.byte_pos = byte_pos;
+                    reader.bit_buf = bit_buf;
+                    reader.bit_count = bit_count;
+                    return Err(DecodeError::InvalidDistance);
+                } else {
+                    reader.byte_pos = byte_pos;
+                    reader.bit_buf = bit_buf;
+                    reader.bit_count = bit_count;
+                    return Err(DecodeError::InvalidCode);
+                }
+            }
+        }
+        reader.byte_pos = byte_pos;
+        reader.bit_buf = bit_buf;
+        reader.bit_count = bit_count;
+    }
+
+    // Exact tail loop (handles last <= 7 input bytes and exact `max_out`).
+    loop {
+        if reader.bit_count < 15 {
+            reader.refill();
+            if reader.bit_count == 0 {
+                return Err(DecodeError::TruncatedInput);
+            }
+        }
+        let (entry, depth) = litlen.lookup(reader.bit_buf);
+        if entry == 0 {
+            return Err(if reader.bit_count < depth {
+                DecodeError::TruncatedInput
+            } else {
+                DecodeError::InvalidCode
+            });
+        }
+        let code_len = entry & 0x0F;
+        if code_len > reader.bit_count {
+            return Err(DecodeError::TruncatedInput);
+        }
+        if (entry & FLAG_LIT) != 0 {
+            if out.len() >= max_out {
+                return Err(DecodeError::BombDetected);
+            }
+            reader.bit_buf >>= code_len;
+            reader.bit_count -= code_len;
+            out.push((entry >> 8) as u8);
+        } else if (entry & FLAG_EOB) != 0 {
+            reader.bit_buf >>= code_len;
+            reader.bit_count -= code_len;
+            return Ok(());
+        } else if (entry & FLAG_LEN) != 0 {
+            let extra = (entry >> 8) & 0x0F;
+            let base = (entry >> 16) as usize;
+            reader.bit_buf >>= code_len;
+            reader.bit_count -= code_len;
+            let length = base + reader.read_bits(extra)? as usize;
+            let distance = dist_table
+                .ok_or(DecodeError::InvalidDistance)?
+                .decode_dist_tail(reader)?;
+            if distance == 0 || distance > out.len() {
+                return Err(DecodeError::InvalidDistance);
+            }
+            if out.len().checked_add(length).map_or(true, |p| p > max_out) {
+                return Err(DecodeError::BombDetected);
+            }
+            copy_lz77_match(out, distance, length);
+        } else {
+            return Err(DecodeError::InvalidCode);
+        }
+    }
 }
 
 /// Decode raw RFC 1951 DEFLATE stream, returning `(output, bytes_consumed)`.
@@ -699,25 +1355,10 @@ pub fn decode_deflate_raw_with_len(
     limits: &DecoderLimits,
     total_compressed_len: usize,
 ) -> Result<(Vec<u8>, usize), DecodeError> {
-    const LEN_BASE: [u16; 29] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-        131, 163, 195, 227, 258,
-    ];
-    const LEN_EXTRA: [u8; 29] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-    ];
-    const DIST_BASE: [u16; 30] = [
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-        2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-    ];
-    const DIST_EXTRA: [u8; 30] = [
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-        13, 13,
-    ];
-
     let max_out = limits.effective_max_output(total_compressed_len);
     let mut reader = BitReader::new(input);
-    let mut out = Vec::new();
+    let init_cap = input.len().saturating_mul(2).min(max_out).min(64 * 1024);
+    let mut out = Vec::with_capacity(init_cap);
 
     loop {
         let bfinal = reader.read_bit()?;
@@ -735,68 +1376,10 @@ pub fn decode_deflate_raw_with_len(
                 }
                 reader.read_aligned_bytes_into(len as usize, &mut out)?;
             }
-            1 => {
-                loop {
-                    let sym = decode_fixed_fast(&FIXED_LITLEN_FAST, 9, &mut reader)?;
-                    if sym < 256 {
-                        if out.len() >= max_out {
-                            return Err(DecodeError::BombDetected);
-                        }
-                        out.push(sym as u8);
-                    } else if sym == 256 {
-                        break;
-                    } else if sym <= 285 {
-                        let li = (sym - 257) as usize;
-                        let length = LEN_BASE[li] as usize + reader.read_bits(LEN_EXTRA[li] as u32)? as usize;
-                        let d_sym = decode_fixed_fast(&FIXED_DIST_FAST, 5, &mut reader)? as usize;
-                        if d_sym >= 30 {
-                            return Err(DecodeError::InvalidDistance);
-                        }
-                        let distance = DIST_BASE[d_sym] as usize + reader.read_bits(DIST_EXTRA[d_sym] as u32)? as usize;
-                        if distance == 0 || distance > out.len() {
-                            return Err(DecodeError::InvalidDistance);
-                        }
-                        // Bomb guard BEFORE writing match bytes.
-                        if out.len().checked_add(length).map_or(true, |p| p > max_out) {
-                            return Err(DecodeError::BombDetected);
-                        }
-                        copy_lz77_match(&mut out, distance, length);
-                    } else {
-                        return Err(DecodeError::InvalidCode);
-                    }
-                }
-            }
+            1 => decode_fixed_block(&mut reader, &mut out, max_out)?,
             2 => {
                 let (litlen, dist_table) = decode_dynamic_tables(&mut reader)?;
-                loop {
-                    let sym = litlen.decode(&mut reader)?;
-                    if sym < 256 {
-                        if out.len() >= max_out {
-                            return Err(DecodeError::BombDetected);
-                        }
-                        out.push(sym as u8);
-                    } else if sym == 256 {
-                        break;
-                    } else if sym <= 285 {
-                        let li = (sym - 257) as usize;
-                        let length = LEN_BASE[li] as usize + reader.read_bits(LEN_EXTRA[li] as u32)? as usize;
-                        let d_sym = dist_table.as_ref().ok_or(DecodeError::InvalidDistance)?.decode(&mut reader)? as usize;
-                        if d_sym >= 30 {
-                            return Err(DecodeError::InvalidDistance);
-                        }
-                        let distance = DIST_BASE[d_sym] as usize + reader.read_bits(DIST_EXTRA[d_sym] as u32)? as usize;
-                        if distance == 0 || distance > out.len() {
-                            return Err(DecodeError::InvalidDistance);
-                        }
-                        // Bomb guard BEFORE writing match bytes.
-                        if out.len().checked_add(length).map_or(true, |p| p > max_out) {
-                            return Err(DecodeError::BombDetected);
-                        }
-                        copy_lz77_match(&mut out, distance, length);
-                    } else {
-                        return Err(DecodeError::InvalidCode);
-                    }
-                }
+                decode_dynamic_block(&mut reader, &litlen, dist_table.as_ref(), &mut out, max_out)?;
             }
             _ => return Err(DecodeError::InvalidBlockType),
         }
@@ -940,8 +1523,7 @@ pub fn decode_brotli(input: &[u8], limits: &DecoderLimits) -> Result<Vec<u8>, De
             if mskiplen > input.len() {
                 return Err(DecodeError::TruncatedInput);
             }
-            let mut skipped = Vec::new();
-            reader.read_aligned_bytes_into(mskiplen, &mut skipped)?;
+            reader.skip_aligned_bytes(mskiplen)?;
             if is_last == 1 {
                 break;
             }
@@ -1060,6 +1642,7 @@ pub fn decode_zstd(input: &[u8], limits: &DecoderLimits) -> Result<Vec<u8>, Deco
             if out.len().checked_add(n).map_or(true, |p| p > max_out) {
                 return Err(DecodeError::BombDetected);
             }
+            out.reserve(n.min(64 * 1024));
         }
 
         let frame_start = out.len();
@@ -1240,7 +1823,7 @@ impl ByteRange {
 
     #[inline]
     pub fn len(&self) -> u64 {
-        self.end - self.start + 1
+        (self.end - self.start).saturating_add(1)
     }
 
     #[inline]
@@ -1414,7 +1997,7 @@ impl RangeAssembler {
         match *cr {
             ContentRange::Unsatisfied { .. } => Err(RangeError::Unsatisfiable),
             ContentRange::Satisfied { range, complete_length } => {
-                if data.len() as u64 != range.len() {
+                if (range.end - range.start).checked_add(1) != Some(data.len() as u64) {
                     return Err(RangeError::LengthMismatch);
                 }
                 if let Some(total) = complete_length {
@@ -1648,55 +2231,66 @@ impl CacheControl {
     /// Parse a `Cache-Control` header value (case-insensitive, supports quoted values).
     pub fn parse(header: &str) -> Self {
         let mut cc = Self::default();
-        for token in split_cache_control(header) {
-            let token = token.trim();
-            if token.is_empty() {
-                continue;
-            }
-            let (name, val) = match token.split_once('=') {
-                Some((n, v)) => (n.trim(), Some(unquote(v.trim()))),
-                None => (token, None),
-            };
-            if name.eq_ignore_ascii_case("max-age") {
-                cc.max_age = val.and_then(|s| s.parse().ok()).or(cc.max_age);
-            } else if name.eq_ignore_ascii_case("s-maxage") {
-                cc.s_maxage = val.and_then(|s| s.parse().ok()).or(cc.s_maxage);
-            } else if name.eq_ignore_ascii_case("no-store") {
-                cc.no_store = true;
-            } else if name.eq_ignore_ascii_case("no-cache") {
-                cc.no_cache = true;
-            } else if name.eq_ignore_ascii_case("must-revalidate") {
-                cc.must_revalidate = true;
-            } else if name.eq_ignore_ascii_case("immutable") {
-                cc.immutable = true;
-            } else if name.eq_ignore_ascii_case("stale-while-revalidate") {
-                cc.stale_while_revalidate = val.and_then(|s| s.parse().ok()).or(cc.stale_while_revalidate);
-            } else if name.eq_ignore_ascii_case("public") {
-                cc.public = true;
-            } else if name.eq_ignore_ascii_case("private") {
-                cc.private = true;
-            }
-        }
+        cc.parse_into(header);
         cc
     }
-}
 
-fn split_cache_control(s: &str) -> Vec<&str> {
-    let (mut parts, mut in_quotes, mut escaped, mut start) = (Vec::new(), false, false, 0usize);
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' && in_quotes {
-            escaped = true;
-        } else if ch == '"' {
-            in_quotes = !in_quotes;
-        } else if ch == ',' && !in_quotes {
-            parts.push(&s[start..i]);
-            start = i + 1;
+    /// Zero-allocation parser that merges directives from `header` into `self`.
+    fn parse_into(&mut self, header: &str) {
+        let bytes = header.as_bytes();
+        let (mut in_quotes, mut escaped, mut start) = (false, false, 0usize);
+        for (i, &b) in bytes.iter().enumerate() {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && in_quotes {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = !in_quotes;
+            } else if b == b',' && !in_quotes {
+                self.apply_directive(&header[start..i]);
+                start = i + 1;
+            }
+        }
+        self.apply_directive(&header[start..]);
+    }
+
+    #[inline]
+    fn apply_directive(&mut self, raw: &str) {
+        let token = raw.trim();
+        if token.is_empty() {
+            return;
+        }
+        let (name, val) = match token.split_once('=') {
+            Some((n, v)) => (n.trim(), Some(unquote(v.trim()))),
+            None => (token, None),
+        };
+        match name.len() {
+            6 if name.eq_ignore_ascii_case("public") => self.public = true,
+            7 => {
+                if name.eq_ignore_ascii_case("max-age") {
+                    self.max_age = val.and_then(|s| s.parse().ok()).or(self.max_age);
+                } else if name.eq_ignore_ascii_case("private") {
+                    self.private = true;
+                }
+            }
+            8 => {
+                if name.eq_ignore_ascii_case("no-store") {
+                    self.no_store = true;
+                } else if name.eq_ignore_ascii_case("no-cache") {
+                    self.no_cache = true;
+                } else if name.eq_ignore_ascii_case("s-maxage") {
+                    self.s_maxage = val.and_then(|s| s.parse().ok()).or(self.s_maxage);
+                }
+            }
+            9 if name.eq_ignore_ascii_case("immutable") => self.immutable = true,
+            15 if name.eq_ignore_ascii_case("must-revalidate") => self.must_revalidate = true,
+            22 if name.eq_ignore_ascii_case("stale-while-revalidate") => {
+                self.stale_while_revalidate =
+                    val.and_then(|s| s.parse().ok()).or(self.stale_while_revalidate);
+            }
+            _ => {}
         }
     }
-    parts.push(&s[start..]);
-    parts
 }
 
 fn unquote(v: &str) -> &str {
@@ -1725,38 +2319,49 @@ impl CachedResponse {
         body: Vec<u8>,
         stored_at_secs: u64,
     ) -> Self {
-        let (mut cc_buf, mut etag, mut last_modified, mut vary_headers, mut age_secs) =
-            (String::new(), None, None, Vec::new(), 0u64);
+        let mut cache_control = CacheControl::default();
+        let mut etag = None;
+        let mut last_modified = None;
+        let mut vary_headers: Vec<String> = Vec::new();
+        let mut age_secs = 0u64;
         for (k, v) in &headers {
-            if k.eq_ignore_ascii_case("cache-control") {
-                if !cc_buf.is_empty() {
-                    cc_buf.push(',');
-                }
-                cc_buf.push_str(v);
-            } else if k.eq_ignore_ascii_case("etag") {
-                etag = Some(v.trim().to_string());
-            } else if k.eq_ignore_ascii_case("last-modified") {
-                last_modified = Some(v.trim().to_string());
-            } else if k.eq_ignore_ascii_case("age") {
-                if let Ok(a) = v.trim().parse::<u64>() {
-                    age_secs = a;
-                }
-            } else if k.eq_ignore_ascii_case("vary") {
-                for f in v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
-                    if !vary_headers.contains(&f) {
-                        vary_headers.push(f);
+            match k.len() {
+                3 if k.eq_ignore_ascii_case("age") => {
+                    if let Ok(a) = v.trim().parse::<u64>() {
+                        age_secs = a;
                     }
                 }
+                4 => {
+                    if k.eq_ignore_ascii_case("etag") {
+                        etag = Some(v.trim().to_string());
+                    } else if k.eq_ignore_ascii_case("vary") {
+                        for f in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                            if !vary_headers.iter().any(|e| e.eq_ignore_ascii_case(f)) {
+                                vary_headers.push(f.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+                13 => {
+                    if k.eq_ignore_ascii_case("cache-control") {
+                        cache_control.parse_into(v);
+                    } else if k.eq_ignore_ascii_case("last-modified") {
+                        last_modified = Some(v.trim().to_string());
+                    }
+                }
+                _ => {}
             }
         }
-        vary_headers.sort();
+        if vary_headers.len() > 1 {
+            vary_headers.sort();
+        }
         Self {
             status,
             headers,
             body,
             etag,
             last_modified,
-            cache_control: CacheControl::parse(&cc_buf),
+            cache_control,
             vary_headers,
             stored_at_secs,
             age_secs,
@@ -1922,17 +2527,25 @@ impl HttpCache {
     }
 
     fn extract_vary_pairs(vary_headers: &[String], req_headers: &[(String, String)]) -> Vec<(String, String)> {
-        vary_headers
-            .iter()
-            .map(|name| {
-                let vals: Vec<&str> = req_headers
-                    .iter()
-                    .filter(|(rk, _)| rk.eq_ignore_ascii_case(name))
-                    .map(|(_, rv)| rv.trim())
-                    .collect();
-                (name.clone(), vals.join(", "))
-            })
-            .collect()
+        if vary_headers.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(vary_headers.len());
+        for name in vary_headers {
+            let mut joined = String::new();
+            let mut first = true;
+            for (rk, rv) in req_headers {
+                if rk.eq_ignore_ascii_case(name) {
+                    if !first {
+                        joined.push_str(", ");
+                    }
+                    first = false;
+                    joined.push_str(rv.trim());
+                }
+            }
+            out.push((name.clone(), joined));
+        }
+        out
     }
 
     #[inline]
@@ -2032,7 +2645,7 @@ impl HttpCache {
             self.buckets.resize(16, NONE);
             return;
         }
-        if self.live_count + 1 <= self.buckets.len() {
+        if (self.live_count + 1) * 4 <= self.buckets.len() * 3 {
             return;
         }
         let new_cap = self.buckets.len() * 2;
@@ -2173,9 +2786,7 @@ impl HttpCache {
             let Some(slot) = self.slots[cur].as_ref() else { break };
             if slot.url_hash == url_hash
                 && slot.url == url
-                && !slot.response.vary_headers.iter().any(|v| v == "*")
-                && slot.vary_pairs.len() == slot.response.vary_headers.len()
-                && vary_pairs_match(&slot.vary_pairs, req_headers)
+                && (slot.vary_pairs.is_empty() || vary_pairs_match(&slot.vary_pairs, req_headers))
             {
                 let rank = (slot.response.stored_at_secs, slot.stored_tick);
                 if best.map_or(true, |(_, best_rank)| rank > best_rank) {
@@ -2197,7 +2808,7 @@ impl HttpCache {
         let Some(slot) = self.slots[idx].as_ref() else {
             return CacheLookup::Miss;
         };
-        let resp = slot.response.clone();
+        let resp = &slot.response;
 
         let current_age = resp.age_secs.saturating_add(now_secs.saturating_sub(resp.stored_at_secs));
         let freshness = if self.is_shared {
@@ -2207,13 +2818,17 @@ impl HttpCache {
         };
 
         if resp.cache_control.no_cache {
-            return match resp.etag.clone() {
-                Some(etag) => CacheLookup::RevalidateWithEtag { etag, last_modified: resp.last_modified.clone(), stale: resp },
+            return match resp.etag.as_ref() {
+                Some(etag) => CacheLookup::RevalidateWithEtag {
+                    etag: etag.clone(),
+                    last_modified: resp.last_modified.clone(),
+                    stale: resp.clone(),
+                },
                 None => CacheLookup::Miss,
             };
         }
         if current_age < freshness || (resp.cache_control.immutable && freshness > 0 && current_age <= freshness) {
-            return CacheLookup::Fresh { response: resp, current_age_secs: current_age };
+            return CacheLookup::Fresh { response: resp.clone(), current_age_secs: current_age };
         }
         let stale_for = current_age.saturating_sub(freshness);
         if !resp.cache_control.must_revalidate {
@@ -2222,13 +2837,17 @@ impl HttpCache {
                     return CacheLookup::StaleWhileRevalidate {
                         etag: resp.etag.clone(),
                         last_modified: resp.last_modified.clone(),
-                        response: resp,
+                        response: resp.clone(),
                     };
                 }
             }
         }
-        match resp.etag.clone() {
-            Some(etag) => CacheLookup::RevalidateWithEtag { etag, last_modified: resp.last_modified.clone(), stale: resp },
+        match resp.etag.as_ref() {
+            Some(etag) => CacheLookup::RevalidateWithEtag {
+                etag: etag.clone(),
+                last_modified: resp.last_modified.clone(),
+                stale: resp.clone(),
+            },
             None => CacheLookup::Miss,
         }
     }
@@ -2242,8 +2861,8 @@ impl HttpCache {
         now_secs: u64,
     ) -> Option<CachedResponse> {
         let idx = self.find_matching_slot(url, req_headers)?;
-        self.next_tick();
-        let (merged, status, body, old_bytes, url_hash, vary_changed) = {
+        let tick = self.next_tick();
+        let (merged, status, old_bytes, url_hash, vary_changed) = {
             let slot = self.slots[idx].as_ref()?;
             let mut merged = slot.response.headers.clone();
             for (nk, nv) in response_headers {
@@ -2256,14 +2875,14 @@ impl HttpCache {
             (
                 merged,
                 slot.response.status,
-                slot.response.body.clone(),
                 slot.byte_size,
                 slot.url_hash,
                 response_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("vary")),
             )
         };
 
-        let refreshed = CachedResponse::from_response(status, merged, body, now_secs);
+        // Parse directives and Vary headers BEFORE cloning the response body.
+        let mut refreshed = CachedResponse::from_response(status, merged, Vec::new(), now_secs);
         let shared_forbidden = self.is_shared
             && (refreshed.cache_control.private
                 || (Self::has_authorization(req_headers) && !Self::shared_auth_ok(&refreshed.cache_control)));
@@ -2284,6 +2903,16 @@ impl HttpCache {
             (None, kb)
         };
 
+        let old_body_len = self.slots[idx].as_ref()?.response.body.len();
+        let new_bytes = refreshed.byte_size() + old_body_len + key_bytes;
+        if new_bytes > self.max_bytes {
+            // Refreshed response exceeds cache capacity: remove only this entry instead of
+            // evicting unrelated cached items, and return the refreshed response without cloning.
+            refreshed.body = core::mem::take(&mut self.slots[idx].as_mut()?.response.body);
+            self.remove_slot(idx);
+            return Some(refreshed);
+        }
+
         if let Some(ref new_vp) = new_vary_pairs {
             if let Some(dup_idx) = self.find_exact_slot(url, url_hash, new_vp) {
                 if dup_idx != idx {
@@ -2293,20 +2922,24 @@ impl HttpCache {
             }
         }
 
-        let new_bytes = refreshed.byte_size() + key_bytes;
+        // Move the existing body into `refreshed` so we clone the body only once (for the return value).
+        refreshed.body = core::mem::take(&mut self.slots[idx].as_mut()?.response.body);
+
+        let returned = refreshed.clone();
         self.current_bytes = self.current_bytes.saturating_sub(old_bytes) + new_bytes;
         if let Some(slot) = self.slots[idx].as_mut() {
             if let Some(new_vp) = new_vary_pairs {
                 slot.vary_pairs = new_vp;
             }
+            slot.stored_tick = tick;
             slot.byte_size = new_bytes;
-            slot.response = refreshed.clone();
+            slot.response = refreshed;
         }
         self.lru_touch(idx);
         if self.current_bytes > self.max_bytes {
             self.evict_lru_until(0);
         }
-        Some(refreshed)
+        Some(returned)
     }
 }
 
