@@ -56,10 +56,11 @@ impl CursorBuf {
     pub fn as_mut_slice(&mut self) -> &mut [u8] { &mut self.buf[self.head..self.tail] }
     pub fn extend_from_slice(&mut self, data: &[u8]) {
         if data.is_empty() { return; }
-        if self.head > 0 && self.tail + data.len() > self.buf.capacity() {
+        let need_end = self.tail.checked_add(data.len());
+        if self.head > 0 && need_end.map_or(true, |end| end > self.buf.capacity()) {
             self.compact();
         }
-        let end = self.tail + data.len();
+        let end = self.tail.checked_add(data.len()).expect("CursorBuf overflow");
         if end <= self.buf.len() {
             self.buf[self.tail..end].copy_from_slice(data);
             self.tail = end;
@@ -105,14 +106,15 @@ impl CursorBuf {
         self.tail = rem;
     }
     fn prepare_tail(&mut self, extra: usize) -> (usize, &mut [u8]) {
-        if self.head > 0
-            && self.tail + extra > self.buf.len()
-            && (self.tail - self.head) + extra <= self.buf.capacity()
-        {
+        let need_end = self.tail.checked_add(extra);
+        let would_grow = need_end.map_or(true, |end| end > self.buf.capacity());
+        let fits_if_compacted = need_end.map_or(false, |end| end > self.buf.len())
+            && (self.tail - self.head).checked_add(extra).map_or(false, |n| n <= self.buf.capacity());
+        if self.head > 0 && (would_grow || fits_if_compacted) {
             self.compact();
         }
         let at = self.tail;
-        let end = at + extra;
+        let end = at.checked_add(extra).expect("CursorBuf overflow");
         if end > self.buf.len() {
             self.buf.resize(end, 0);
         }
@@ -269,16 +271,32 @@ pub(super) fn verify_quic_server_cert(
     let leaf = chain.first().ok_or("empty certificate chain")?;
     let leaf_der = rustls_pki_types::CertificateDer::from(*leaf);
     let end = webpki::EndEntityCert::try_from(&leaf_der).map_err(|_| "invalid leaf certificate")?;
-    let intermediates: Vec<rustls_pki_types::CertificateDer<'_>> = chain[1..]
-        .iter()
-        .map(|d| rustls_pki_types::CertificateDer::from(*d))
-        .collect();
+    let rest = &chain[1..];
+    let mut stack_inter = [
+        rustls_pki_types::CertificateDer::from(&[][..]),
+        rustls_pki_types::CertificateDer::from(&[][..]),
+        rustls_pki_types::CertificateDer::from(&[][..]),
+        rustls_pki_types::CertificateDer::from(&[][..]),
+    ];
+    let heap_inter: Vec<rustls_pki_types::CertificateDer<'_>>;
+    let intermediates: &[rustls_pki_types::CertificateDer<'_>] = if rest.len() <= stack_inter.len() {
+        for (slot, d) in stack_inter.iter_mut().zip(rest.iter()) {
+            *slot = rustls_pki_types::CertificateDer::from(*d);
+        }
+        &stack_inter[..rest.len()]
+    } else {
+        heap_inter = rest
+            .iter()
+            .map(|d| rustls_pki_types::CertificateDer::from(*d))
+            .collect();
+        &heap_inter
+    };
     let now = UnixTime::since_unix_epoch(core::time::Duration::from_secs(seconds as u64));
     #[cfg(not(test))]
     end.verify_for_usage(
         ALGORITHMS,
         roots(),
-        &intermediates,
+        intermediates,
         now,
         webpki::KeyUsage::server_auth(),
         None,
@@ -291,7 +309,7 @@ pub(super) fn verify_quic_server_cert(
         end.verify_for_usage(
             ALGORITHMS,
             &guard,
-            &intermediates,
+            intermediates,
             now,
             webpki::KeyUsage::server_auth(),
             None,
@@ -375,9 +393,17 @@ struct ResumptionInner {
     tls12_fallback_hosts: Vec<ServerName<'static>>,
 }
 
+#[inline]
+fn touch_mru<T>(slice: &mut [T], pos: usize) {
+    if pos + 1 < slice.len() {
+        slice[pos..].rotate_left(1);
+    }
+}
+
 /// Bounded, `no_std`-compatible LRU `ClientSessionStore` holding TLS 1.3 tickets,
 /// TLS 1.2 sessions, and key-exchange group hints keyed by server name.
 pub struct ResumptionStore {
+    has_tls12_fallbacks: core::sync::atomic::AtomicBool,
     inner: SpinLock<ResumptionInner>,
 }
 
@@ -401,23 +427,38 @@ impl Default for ResumptionStore {
 impl ResumptionStore {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
-        Self { inner: SpinLock::new(ResumptionInner { capacity: cap, kx_hints: Vec::new(), tls12: Vec::new(), tls13: Vec::new(), tls12_fallback_hosts: Vec::new() }) }
+        Self {
+            has_tls12_fallbacks: core::sync::atomic::AtomicBool::new(false),
+            inner: SpinLock::new(ResumptionInner { capacity: cap, kx_hints: Vec::new(), tls12: Vec::new(), tls13: Vec::new(), tls12_fallback_hosts: Vec::new() }),
+        }
     }
     pub fn clear(&self) {
-        self.inner.with(|s| { s.kx_hints.clear(); s.tls12.clear(); s.tls13.clear(); s.tls12_fallback_hosts.clear(); });
+        self.inner.with(|s| {
+            s.kx_hints.clear();
+            s.tls12.clear();
+            s.tls13.clear();
+            s.tls12_fallback_hosts.clear();
+            self.has_tls12_fallbacks.store(false, core::sync::atomic::Ordering::Release);
+        });
     }
     pub fn note_tls12_fallback(&self, server_name: ServerName<'static>) {
         self.inner.with(|s| {
-            if let Some(pos) = s.tls12_fallback_hosts.iter().position(|n| *n == server_name) {
-                s.tls12_fallback_hosts.remove(pos);
-            } else if s.tls12_fallback_hosts.len() >= s.capacity {
-                s.tls12_fallback_hosts.remove(0);
+            if let Some(pos) = s.tls12_fallback_hosts.iter().rposition(|n| *n == server_name) {
+                touch_mru(&mut s.tls12_fallback_hosts, pos);
+            } else {
+                if s.tls12_fallback_hosts.len() >= s.capacity {
+                    s.tls12_fallback_hosts.remove(0);
+                }
+                s.tls12_fallback_hosts.push(server_name);
             }
-            s.tls12_fallback_hosts.push(server_name);
+            self.has_tls12_fallbacks.store(true, core::sync::atomic::Ordering::Release);
         });
     }
     pub fn prefers_tls12(&self, server_name: &ServerName<'_>) -> bool {
-        self.inner.with(|s| s.tls12_fallback_hosts.iter().any(|n| n == server_name))
+        if !self.has_tls12_fallbacks.load(core::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        self.inner.with(|s| s.tls12_fallback_hosts.iter().rposition(|n| n == server_name).is_some())
     }
     pub fn tls13_ticket_count(&self) -> usize {
         self.inner.with(|s| s.tls13.iter().map(|(_, q)| q.len()).sum())
@@ -430,49 +471,53 @@ impl ResumptionStore {
 impl rustls::client::ClientSessionStore for ResumptionStore {
     fn set_kx_hint(&self, server_name: ServerName<'static>, group: rustls::NamedGroup) {
         self.inner.with(|s| {
-            if let Some(pos) = s.kx_hints.iter().position(|(n, _)| *n == server_name) {
-                s.kx_hints.remove(pos);
-            } else if s.kx_hints.len() >= s.capacity {
-                s.kx_hints.remove(0);
+            if let Some(pos) = s.kx_hints.iter().rposition(|(n, _)| *n == server_name) {
+                s.kx_hints[pos].1 = group;
+                touch_mru(&mut s.kx_hints, pos);
+            } else {
+                if s.kx_hints.len() >= s.capacity {
+                    s.kx_hints.remove(0);
+                }
+                s.kx_hints.push((server_name, group));
             }
-            s.kx_hints.push((server_name, group));
         });
     }
 
     fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<rustls::NamedGroup> {
         self.inner.with(|s| {
-            let pos = s.kx_hints.iter().position(|(n, _)| n == server_name)?;
-            let entry = s.kx_hints.remove(pos);
-            let group = entry.1;
-            s.kx_hints.push(entry);
+            let pos = s.kx_hints.iter().rposition(|(n, _)| n == server_name)?;
+            let group = s.kx_hints[pos].1;
+            touch_mru(&mut s.kx_hints, pos);
             Some(group)
         })
     }
 
     fn set_tls12_session(&self, server_name: ServerName<'static>, value: rustls::client::Tls12ClientSessionValue) {
         self.inner.with(|s| {
-            if let Some(pos) = s.tls12.iter().position(|(n, _)| *n == server_name) {
-                s.tls12.remove(pos);
-            } else if s.tls12.len() >= s.capacity {
-                s.tls12.remove(0);
+            if let Some(pos) = s.tls12.iter().rposition(|(n, _)| *n == server_name) {
+                s.tls12[pos].1 = value;
+                touch_mru(&mut s.tls12, pos);
+            } else {
+                if s.tls12.len() >= s.capacity {
+                    s.tls12.remove(0);
+                }
+                s.tls12.push((server_name, value));
             }
-            s.tls12.push((server_name, value));
         });
     }
 
     fn tls12_session(&self, server_name: &ServerName<'_>) -> Option<rustls::client::Tls12ClientSessionValue> {
         self.inner.with(|s| {
-            let pos = s.tls12.iter().position(|(n, _)| n == server_name)?;
-            let entry = s.tls12.remove(pos);
-            let val = entry.1.clone();
-            s.tls12.push(entry);
+            let pos = s.tls12.iter().rposition(|(n, _)| n == server_name)?;
+            let val = s.tls12[pos].1.clone();
+            touch_mru(&mut s.tls12, pos);
             Some(val)
         })
     }
 
     fn remove_tls12_session(&self, server_name: &ServerName<'static>) {
         self.inner.with(|s| {
-            if let Some(pos) = s.tls12.iter().position(|(n, _)| n == server_name) {
+            if let Some(pos) = s.tls12.iter().rposition(|(n, _)| n == server_name) {
                 s.tls12.remove(pos);
             }
         });
@@ -480,11 +525,11 @@ impl rustls::client::ClientSessionStore for ResumptionStore {
 
     fn insert_tls13_ticket(&self, server_name: ServerName<'static>, value: rustls::client::Tls13ClientSessionValue) {
         self.inner.with(|s| {
-            if let Some(pos) = s.tls13.iter().position(|(n, _)| *n == server_name) {
-                let mut entry = s.tls13.remove(pos);
-                if entry.1.len() >= MAX_TICKETS_PER_HOST { entry.1.pop_front(); }
-                entry.1.push_back(value);
-                s.tls13.push(entry);
+            if let Some(pos) = s.tls13.iter().rposition(|(n, _)| *n == server_name) {
+                let q = &mut s.tls13[pos].1;
+                if q.len() >= MAX_TICKETS_PER_HOST { q.pop_front(); }
+                q.push_back(value);
+                touch_mru(&mut s.tls13, pos);
             } else {
                 if s.tls13.len() >= s.capacity { s.tls13.remove(0); }
                 let mut q = alloc::collections::VecDeque::new();
@@ -496,10 +541,13 @@ impl rustls::client::ClientSessionStore for ResumptionStore {
 
     fn take_tls13_ticket(&self, server_name: &ServerName<'static>) -> Option<rustls::client::Tls13ClientSessionValue> {
         self.inner.with(|s| {
-            let pos = s.tls13.iter().position(|(n, _)| n == server_name)?;
-            let mut entry = s.tls13.remove(pos);
-            let ticket = entry.1.pop_back();
-            if !entry.1.is_empty() { s.tls13.push(entry); }
+            let pos = s.tls13.iter().rposition(|(n, _)| n == server_name)?;
+            let ticket = s.tls13[pos].1.pop_back();
+            if s.tls13[pos].1.is_empty() {
+                s.tls13.remove(pos);
+            } else {
+                touch_mru(&mut s.tls13, pos);
+            }
             ticket
         })
     }
@@ -566,10 +614,12 @@ impl ClientCache {
                 cache.entries.clear();
                 cache.root_count = cur_roots;
             }
-            if let Some((_, _, cfg)) = cache.entries.iter().find(|(p, a, _)| {
+            if let Some(pos) = cache.entries.iter().rposition(|(p, a, _)| {
                 *p == profile && a.len() == alpn.len() && a.iter().zip(alpn.iter()).all(|(x, y)| x.as_slice() == *y)
             }) {
-                return Ok(cfg.clone());
+                let cfg = cache.entries[pos].2.clone();
+                touch_mru(&mut cache.entries, pos);
+                return Ok(cfg);
             }
             let built = Arc::new(build_config(self.clock.clone(), self.store.clone(), alpn, profile)?);
             if cache.entries.len() >= 16 { cache.entries.remove(0); }
@@ -688,23 +738,37 @@ impl Session {
     /// As `start`, offering the application protocols `alpn` (most wanted first), such
     /// as `[b"h2", b"http/1.1"]`; `alpn()` says which the server chose.
     pub fn start_offering(host: &str, seed: &mut [u8; 32], seconds: u32, alpn: &[&[u8]]) -> Result<Self, crate::Error> {
-        let cache = ClientCache::new();
-        Self::start_with_cache(host, seed, seconds, alpn, &cache)
+        provider::reseed(seed);
+        crate::erase(seed);
+        if !(1_577_836_800..=4_102_444_799).contains(&seconds) { return Err(crate::Error::Clock); }
+        let name = ServerName::try_from(host).map_err(|_| crate::Error::Policy)?.to_owned();
+        let clock = Arc::new(core::sync::atomic::AtomicU32::new(seconds));
+        let store = Arc::new(ResumptionStore::new(1));
+        let config = Arc::new(build_config(clock, store, alpn, TlsVersionProfile::Auto).map_err(|_| crate::Error::Policy)?);
+        Self::finish_start(name, config, TlsVersionProfile::Auto)
     }
     /// Starts a handshake reusing `cache`'s `Arc<ClientConfig>` (per ALPN profile)
     /// and `ResumptionStore` so repeat connections to the same origin resume in 1-RTT.
     /// If `host` previously needed a TLS 1.2 fallback, uses `TlsVersionProfile::Tls12Only`.
     pub fn start_with_cache(host: &str, seed: &mut [u8; 32], seconds: u32, alpn: &[&[u8]], cache: &ClientCache) -> Result<Self, crate::Error> {
-        let name = ServerName::try_from(host).map_err(|_| crate::Error::Policy)?;
+        provider::reseed(seed);
+        crate::erase(seed);
+        if !(1_577_836_800..=4_102_444_799).contains(&seconds) { return Err(crate::Error::Clock); }
+        let name = ServerName::try_from(host).map_err(|_| crate::Error::Policy)?.to_owned();
         let profile = if cache.store().prefers_tls12(&name) { TlsVersionProfile::Tls12Only } else { TlsVersionProfile::Auto };
-        Self::start_with_profile(host, seed, seconds, alpn, cache, profile)
+        let config = cache.config_for_profile(seconds, alpn, profile).map_err(|_| crate::Error::Policy)?;
+        Self::finish_start(name, config, profile)
     }
     /// Starts a TLS 1.2-only compatibility fallback handshake for `host` and remembers
     /// this preference in `cache` for subsequent connections.
     pub fn start_tls12_fallback(host: &str, seed: &mut [u8; 32], seconds: u32, alpn: &[&[u8]], cache: &ClientCache) -> Result<Self, crate::Error> {
+        provider::reseed(seed);
+        crate::erase(seed);
+        if !(1_577_836_800..=4_102_444_799).contains(&seconds) { return Err(crate::Error::Clock); }
         let name = ServerName::try_from(host).map_err(|_| crate::Error::Policy)?.to_owned();
-        cache.store().note_tls12_fallback(name);
-        Self::start_with_profile(host, seed, seconds, alpn, cache, TlsVersionProfile::Tls12Only)
+        cache.store().note_tls12_fallback(name.clone());
+        let config = cache.config_for_profile(seconds, alpn, TlsVersionProfile::Tls12Only).map_err(|_| crate::Error::Policy)?;
+        Self::finish_start(name, config, TlsVersionProfile::Tls12Only)
     }
     pub fn start_with_profile(host: &str, seed: &mut [u8; 32], seconds: u32, alpn: &[&[u8]], cache: &ClientCache, profile: TlsVersionProfile) -> Result<Self, crate::Error> {
         provider::reseed(seed);
@@ -712,6 +776,9 @@ impl Session {
         if !(1_577_836_800..=4_102_444_799).contains(&seconds) { return Err(crate::Error::Clock); }
         let name = ServerName::try_from(host).map_err(|_| crate::Error::Policy)?.to_owned();
         let config = cache.config_for_profile(seconds, alpn, profile).map_err(|_| crate::Error::Policy)?;
+        Self::finish_start(name, config, profile)
+    }
+    fn finish_start(name: ServerName<'static>, config: Arc<ClientConfig>, profile: TlsVersionProfile) -> Result<Self, crate::Error> {
         let conn = UnbufferedClientConnection::new(config, name).map_err(|_| crate::Error::Policy)?;
         let mut session = Self { conn: Some(conn), wire_in: CursorBuf::new(), wire_out: CursorBuf::new(), plain_out: CursorBuf::new(), plain_in: CursorBuf::new(), peer_closed: false, stage: Stage::Handshake, resumed: false, negotiated_alpn: None, profile, reached_ready: false, handshake_meta_captured: false };
         session.wire_in.try_reserve_exact(WIRE_IN).map_err(|_| crate::Error::Memory)?;
