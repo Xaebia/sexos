@@ -514,7 +514,7 @@ fn decode_hpack_str(input: &[u8], pos: &mut usize) -> Result<String, H2MuxError>
         return Err(H2MuxError::HpackError);
     }
     let len = decode_hpack_int(input, pos, 7)?;
-    if *pos + len > input.len() {
+    if len > input.len() - *pos {
         return Err(H2MuxError::HpackError);
     }
     let slice = &input[*pos..*pos + len];
@@ -525,6 +525,7 @@ fn decode_hpack_str(input: &[u8], pos: &mut usize) -> Result<String, H2MuxError>
 
 /// Encodes headers using RFC 7541 static indexed & literal-without-indexing representations.
 pub fn hpack_encode_headers(headers: &[(&str, &str)], out: &mut Vec<u8>) {
+    out.reserve(headers.len().saturating_mul(8));
     for &(name, value) in headers {
         match hpack_static_lookup(name, value) {
             HpackStaticMatch::Exact(idx) => {
@@ -549,7 +550,7 @@ pub fn hpack_encode_headers(headers: &[(&str, &str)], out: &mut Vec<u8>) {
 /// Decodes a static-table HPACK header block produced by `hpack_encode_headers`.
 pub fn hpack_decode_headers(input: &[u8]) -> Result<Vec<(String, String)>, H2MuxError> {
     let mut pos = 0usize;
-    let mut headers = Vec::new();
+    let mut headers = Vec::with_capacity((input.len() / 4).clamp(4, 64));
     while pos < input.len() {
         let first = input[pos];
         if (first & 0x80) != 0 {
@@ -684,6 +685,197 @@ pub enum H2MuxError {
     HpackError,
 }
 
+const EMPTY_SLOT: u32 = u32::MAX;
+
+/// Pure-safe `#![no_std]` O(1) dense slot table keyed by `u32` (for HTTP/2 streams).
+/// Entries are append-only, so slot indices remain permanently valid for direct O(1)
+/// scheduler indexing without any map lookups in `poll_tx_frame`.
+struct U32SlotMap<V> {
+    entries: Vec<(u32, V)>,
+    index: Vec<u32>,
+}
+
+impl<V> U32SlotMap<V> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn hash_u32(key: u32) -> usize {
+        let h = key.wrapping_mul(0x9E37_79B1);
+        (h ^ (h >> 16)) as usize
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.index.is_empty() {
+            16
+        } else {
+            self.index.len() * 2
+        };
+        let mask = new_cap - 1;
+        let mut new_index = alloc::vec![EMPTY_SLOT; new_cap];
+        for (slot, (k, _)) in self.entries.iter().enumerate() {
+            let mut pos = Self::hash_u32(*k) & mask;
+            while new_index[pos] != EMPTY_SLOT {
+                pos = (pos + 1) & mask;
+            }
+            new_index[pos] = slot as u32;
+        }
+        self.index = new_index;
+    }
+
+    #[inline]
+    fn get_slot(&self, key: u32) -> Option<usize> {
+        if self.index.is_empty() {
+            return None;
+        }
+        let mask = self.index.len() - 1;
+        let mut pos = Self::hash_u32(key) & mask;
+        loop {
+            let slot = self.index[pos];
+            if slot == EMPTY_SLOT {
+                return None;
+            }
+            let idx = slot as usize;
+            if self.entries[idx].0 == key {
+                return Some(idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> Option<&V> {
+        self.get_slot(key).map(|idx| &self.entries[idx].1)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: u32) -> Option<&mut V> {
+        self.get_slot(key).map(|idx| &mut self.entries[idx].1)
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u32, value: V) -> usize {
+        if let Some(slot) = self.get_slot(key) {
+            self.entries[slot].1 = value;
+            return slot;
+        }
+        if (self.entries.len() + 1) * 4 > self.index.len() * 3 {
+            self.grow();
+        }
+        let slot = self.entries.len();
+        self.entries.push((key, value));
+        let mask = self.index.len() - 1;
+        let mut pos = Self::hash_u32(key) & mask;
+        while self.index[pos] != EMPTY_SLOT {
+            pos = (pos + 1) & mask;
+        }
+        self.index[pos] = slot as u32;
+        slot
+    }
+
+    #[inline]
+    fn get_or_insert_with(&mut self, key: u32, f: impl FnOnce() -> V) -> (usize, &mut V) {
+        if let Some(slot) = self.get_slot(key) {
+            return (slot, &mut self.entries[slot].1);
+        }
+        let slot = self.insert(key, f());
+        (slot, &mut self.entries[slot].1)
+    }
+}
+
+/// Pure-safe `#![no_std]` O(1) dense slot table keyed by `u64` (for HTTP/3 streams).
+struct U64SlotMap<V> {
+    entries: Vec<(u64, V)>,
+    index: Vec<u32>,
+}
+
+impl<V> U64SlotMap<V> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn hash_u64(key: u64) -> usize {
+        let mut h = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 32;
+        h as usize
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.index.is_empty() {
+            16
+        } else {
+            self.index.len() * 2
+        };
+        let mask = new_cap - 1;
+        let mut new_index = alloc::vec![EMPTY_SLOT; new_cap];
+        for (slot, (k, _)) in self.entries.iter().enumerate() {
+            let mut pos = Self::hash_u64(*k) & mask;
+            while new_index[pos] != EMPTY_SLOT {
+                pos = (pos + 1) & mask;
+            }
+            new_index[pos] = slot as u32;
+        }
+        self.index = new_index;
+    }
+
+    #[inline]
+    fn get_slot(&self, key: u64) -> Option<usize> {
+        if self.index.is_empty() {
+            return None;
+        }
+        let mask = self.index.len() - 1;
+        let mut pos = Self::hash_u64(key) & mask;
+        loop {
+            let slot = self.index[pos];
+            if slot == EMPTY_SLOT {
+                return None;
+            }
+            let idx = slot as usize;
+            if self.entries[idx].0 == key {
+                return Some(idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<&V> {
+        self.get_slot(key).map(|idx| &self.entries[idx].1)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: u64) -> Option<&mut V> {
+        self.get_slot(key).map(|idx| &mut self.entries[idx].1)
+    }
+
+    #[inline]
+    fn get_or_insert_with(&mut self, key: u64, f: impl FnOnce() -> V) -> &mut V {
+        if let Some(slot) = self.get_slot(key) {
+            return &mut self.entries[slot].1;
+        }
+        if (self.entries.len() + 1) * 4 > self.index.len() * 3 {
+            self.grow();
+        }
+        let slot = self.entries.len();
+        self.entries.push((key, f()));
+        let mask = self.index.len() - 1;
+        let mut pos = Self::hash_u64(key) & mask;
+        while self.index[pos] != EMPTY_SLOT {
+            pos = (pos + 1) & mask;
+        }
+        self.index[pos] = slot as u32;
+        &mut self.entries[slot].1
+    }
+}
+
 struct MuxStream {
     state: H2StreamState,
     priority: H2StreamPriority,
@@ -694,6 +886,10 @@ struct MuxStream {
     end_after_data: bool,
     /// Deficit counter for weighted deficit round-robin TX scheduling (in bytes).
     deficit: i64,
+    /// O(1) membership flag for `H2Mux::sched_ring`.
+    in_sched_ring: bool,
+    /// Stream has pending data bytes but `send_window <= 0`, parked off `sched_ring`.
+    blocked_on_stream_window: bool,
 }
 
 impl MuxStream {
@@ -712,20 +908,19 @@ impl MuxStream {
             pending_data: VecDeque::new(),
             end_after_data: false,
             deficit: 0,
+            in_sched_ring: false,
+            blocked_on_stream_window: false,
         }
     }
 
-    fn has_pending_tx(&self, conn_send_window: i64) -> bool {
-        if self.state == H2StreamState::Closed || self.state == H2StreamState::HalfClosedLocal {
-            return false;
-        }
-        if self.pending_headers.is_some() {
-            return true;
-        }
-        if !self.pending_data.is_empty() {
-            return self.send_window > 0 && conn_send_window > 0;
-        }
-        self.end_after_data
+    #[inline]
+    fn is_tx_closed(&self) -> bool {
+        self.state == H2StreamState::Closed || self.state == H2StreamState::HalfClosedLocal
+    }
+
+    #[inline]
+    fn is_empty_fin(&self) -> bool {
+        !self.is_tx_closed() && self.pending_data.is_empty() && self.end_after_data
     }
 }
 
@@ -742,9 +937,13 @@ pub struct H2Mux {
     local_max_frame_size: usize,
     /// Base quantum (bytes per weight unit) for WDRR scheduling.
     wdrr_quantum_unit: i64,
-    streams: BTreeMap<u32, MuxStream>,
-    /// Round-robin ring of stream IDs eligible for WDRR scheduling.
-    sched_ring: VecDeque<u32>,
+    streams: U32SlotMap<MuxStream>,
+    /// FIFO queue of dense stream slot indices with pending `HEADERS` frames.
+    headers_queue: VecDeque<usize>,
+    /// Round-robin ring of dense stream slot indices eligible for WDRR DATA scheduling.
+    sched_ring: VecDeque<usize>,
+    /// Number of open streams ready to emit a zero-byte `END_STREAM` DATA frame.
+    empty_fin_count: usize,
     /// High-priority control frame TX queue (`SETTINGS`, `PING`, `WINDOW_UPDATE`, etc.).
     control_tx: VecDeque<H2Frame>,
     /// Incoming events for the caller.
@@ -775,8 +974,10 @@ impl H2Mux {
             peer_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             local_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
             wdrr_quantum_unit: 64,
-            streams: BTreeMap::new(),
+            streams: U32SlotMap::new(),
+            headers_queue: VecDeque::new(),
             sched_ring: VecDeque::new(),
+            empty_fin_count: 0,
             control_tx: VecDeque::new(),
             events: VecDeque::new(),
             peer_goaway: None,
@@ -800,19 +1001,28 @@ impl H2Mux {
     }
 
     pub fn stream_send_window(&self, stream_id: u32) -> Option<i64> {
-        self.streams.get(&stream_id).map(|s| s.send_window)
+        self.streams.get(stream_id).map(|s| s.send_window)
     }
 
     pub fn stream_recv_window(&self, stream_id: u32) -> Option<i64> {
-        self.streams.get(&stream_id).map(|s| s.recv_window)
+        self.streams.get(stream_id).map(|s| s.recv_window)
     }
 
     pub fn stream_state(&self, stream_id: u32) -> Option<H2StreamState> {
-        self.streams.get(&stream_id).map(|s| s.state)
+        self.streams.get(stream_id).map(|s| s.state)
     }
 
     pub fn stream_priority(&self, stream_id: u32) -> Option<H2StreamPriority> {
-        self.streams.get(&stream_id).map(|s| s.priority)
+        self.streams.get(stream_id).map(|s| s.priority)
+    }
+
+    #[inline]
+    fn adjust_empty_fin(&mut self, was: bool, is_now: bool) {
+        if !was && is_now {
+            self.empty_fin_count += 1;
+        } else if was && !is_now {
+            self.empty_fin_count = self.empty_fin_count.saturating_sub(1);
+        }
     }
 
     /// Opens a new locally-initiated stream with HPACK-encoded headers and priority weight.
@@ -831,7 +1041,7 @@ impl H2Mux {
         }
         self.next_stream_id += 2;
 
-        let mut block = Vec::new();
+        let mut block = Vec::with_capacity(headers.len().saturating_mul(8));
         hpack_encode_headers(headers, &mut block);
 
         let mut stream = MuxStream::new(
@@ -841,8 +1051,8 @@ impl H2Mux {
             self.local_initial_window,
         );
         stream.pending_headers = Some((block, end_stream));
-        self.streams.insert(stream_id, stream);
-        self.sched_ring.push_back(stream_id);
+        let slot = self.streams.insert(stream_id, stream);
+        self.headers_queue.push_back(slot);
         Ok(stream_id)
     }
 
@@ -853,19 +1063,47 @@ impl H2Mux {
         data: &[u8],
         end_stream: bool,
     ) -> Result<(), H2MuxError> {
-        let stream = self
+        let slot = self
             .streams
-            .get_mut(&stream_id)
+            .get_slot(stream_id)
             .ok_or(H2MuxError::InvalidStreamId(stream_id))?;
-        if stream.state == H2StreamState::Closed || stream.state == H2StreamState::HalfClosedLocal {
+        let stream = &mut self.streams.entries[slot].1;
+        if stream.is_tx_closed() {
             return Err(H2MuxError::StreamClosed(stream_id));
         }
+        let was_empty_fin = stream.is_empty_fin();
         stream.pending_data.extend(data.iter().copied());
         if end_stream {
             stream.end_after_data = true;
         }
-        if !self.sched_ring.contains(&stream_id) {
-            self.sched_ring.push_back(stream_id);
+        let now_empty_fin = stream.is_empty_fin();
+        let has_data = !stream.pending_data.is_empty();
+        let enqueue = if has_data {
+            if stream.send_window > 0 {
+                stream.blocked_on_stream_window = false;
+                if !stream.in_sched_ring {
+                    stream.in_sched_ring = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                stream.blocked_on_stream_window = true;
+                false
+            }
+        } else if now_empty_fin {
+            if !stream.in_sched_ring {
+                stream.in_sched_ring = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        self.adjust_empty_fin(was_empty_fin, now_empty_fin);
+        if enqueue {
+            self.sched_ring.push_back(slot);
         }
         Ok(())
     }
@@ -879,7 +1117,7 @@ impl H2Mux {
         if stream_id == 0 || priority.dependency == stream_id {
             return Err(H2MuxError::ProtocolError);
         }
-        if let Some(stream) = self.streams.get_mut(&stream_id) {
+        if let Some(stream) = self.streams.get_mut(stream_id) {
             stream.priority = priority;
         }
         self.control_tx
@@ -909,11 +1147,15 @@ impl H2Mux {
         if stream_id == 0 {
             return Err(H2MuxError::ProtocolError);
         }
-        if let Some(stream) = self.streams.get_mut(&stream_id) {
+        if let Some(slot) = self.streams.get_slot(stream_id) {
+            let stream = &mut self.streams.entries[slot].1;
+            let was_empty_fin = stream.is_empty_fin();
             stream.state = H2StreamState::Closed;
             stream.pending_headers = None;
             stream.pending_data.clear();
             stream.end_after_data = false;
+            stream.blocked_on_stream_window = false;
+            self.adjust_empty_fin(was_empty_fin, false);
         }
         self.control_tx
             .push_back(H2Frame::rst_stream(stream_id, code));
@@ -938,7 +1180,7 @@ impl H2Mux {
         if stream_id != 0 {
             let stream = self
                 .streams
-                .get_mut(&stream_id)
+                .get_mut(stream_id)
                 .ok_or(H2MuxError::InvalidStreamId(stream_id))?;
             let next_stream = stream.recv_window + (bytes as i64);
             if next_stream > MAX_WINDOW_SIZE {
@@ -955,84 +1197,84 @@ impl H2Mux {
 
     /// Selects and returns the next frame to transmit.
     ///
-    /// Control frames are emitted first; active streams are scheduled using
-    /// Weighted Deficit Round-Robin (WDRR) based on each stream's priority weight
-    /// while strictly honoring both per-stream and connection send windows.
+    /// Control frames are emitted first, followed by pending `HEADERS` frames;
+    /// active streams are then scheduled in O(1) amortized time using Weighted
+    /// Deficit Round-Robin (WDRR) while strictly honoring both per-stream and
+    /// connection send windows.
     pub fn poll_tx_frame(&mut self) -> Option<H2Frame> {
         if let Some(ctrl) = self.control_tx.pop_front() {
             return Some(ctrl);
         }
 
-        let ring_len = self.sched_ring.len();
-        if ring_len == 0 {
-            return None;
-        }
-
-        // First pass: if any stream in the ring has pending HEADERS, emit HEADERS
-        // so streams open promptly before DATA competition.
-        for _ in 0..ring_len {
-            let sid = self.sched_ring.pop_front()?;
-            let has_headers = self
-                .streams
-                .get(&sid)
-                .map(|s| s.pending_headers.is_some())
-                .unwrap_or(false);
-            if has_headers {
-                let stream = self.streams.get_mut(&sid)?;
-                let (block, end_stream) = stream.pending_headers.take()?;
+        // O(1) pending HEADERS emission (skips completely when no headers are queued).
+        while let Some(slot) = self.headers_queue.pop_front() {
+            let (sid, stream) = &mut self.streams.entries[slot];
+            let sid = *sid;
+            if let Some((block, end_stream)) = stream.pending_headers.take() {
+                let was_empty_fin = stream.is_empty_fin();
                 if end_stream {
                     stream.state = match stream.state {
                         H2StreamState::HalfClosedRemote => H2StreamState::Closed,
                         _ => H2StreamState::HalfClosedLocal,
                     };
                 }
-                if stream.state != H2StreamState::Closed {
-                    self.sched_ring.push_back(sid);
-                }
+                let now_empty_fin = stream.is_empty_fin();
+                self.adjust_empty_fin(was_empty_fin, now_empty_fin);
                 return Some(H2Frame::headers(sid, block, end_stream));
             }
-            self.sched_ring.push_back(sid);
         }
 
-        // Second pass: Weighted Deficit Round-Robin for DATA / empty END_STREAM frames.
-        // We scan up to `ring_len` streams; each eligible stream receives a quantum
-        // proportional to its weight (`weight * wdrr_quantum_unit`), capped by its
-        // send window, the connection send window, and `peer_max_frame_size`.
-        let mut checked = 0;
-        let max_checks = ring_len * 2;
-        while checked < max_checks {
-            let sid = match self.sched_ring.pop_front() {
-                Some(id) => id,
-                None => return None,
-            };
+        let ring_len = self.sched_ring.len();
+        if ring_len == 0 {
+            return None;
+        }
+        if self.conn_send_window <= 0 && self.empty_fin_count == 0 {
+            return None;
+        }
+
+        // O(1) amortized WDRR DATA / empty END_STREAM scheduling via direct slot indexing.
+        let mut checked = 0usize;
+        while checked < ring_len {
+            let slot = self.sched_ring.pop_front()?;
             checked += 1;
 
-            let (eligible, closed) = match self.streams.get(&sid) {
-                Some(s) => (
-                    s.has_pending_tx(self.conn_send_window),
-                    s.state == H2StreamState::Closed || s.state == H2StreamState::HalfClosedLocal,
-                ),
-                None => (false, true),
-            };
+            let (sid_ref, stream) = &mut self.streams.entries[slot];
+            let sid = *sid_ref;
 
-            if closed {
+            if stream.is_tx_closed() {
+                stream.in_sched_ring = false;
+                stream.blocked_on_stream_window = false;
                 continue;
             }
-            if !eligible {
-                self.sched_ring.push_back(sid);
-                continue;
-            }
-
-            let stream = self.streams.get_mut(&sid)?;
 
             // Handle zero-byte END_STREAM if all data has already been sent.
-            if stream.pending_data.is_empty() && stream.end_after_data {
-                stream.end_after_data = false;
-                stream.state = match stream.state {
-                    H2StreamState::HalfClosedRemote => H2StreamState::Closed,
-                    _ => H2StreamState::HalfClosedLocal,
-                };
-                return Some(H2Frame::data(sid, Vec::new(), true));
+            if stream.pending_data.is_empty() {
+                if stream.end_after_data {
+                    stream.end_after_data = false;
+                    stream.in_sched_ring = false;
+                    stream.state = match stream.state {
+                        H2StreamState::HalfClosedRemote => H2StreamState::Closed,
+                        _ => H2StreamState::HalfClosedLocal,
+                    };
+                    self.empty_fin_count = self.empty_fin_count.saturating_sub(1);
+                    return Some(H2Frame::data(sid, Vec::new(), true));
+                }
+                stream.in_sched_ring = false;
+                continue;
+            }
+
+            if stream.send_window <= 0 {
+                // Park stream off `sched_ring` until `WindowUpdate` or `SETTINGS` unblocks it.
+                stream.in_sched_ring = false;
+                stream.blocked_on_stream_window = true;
+                continue;
+            }
+
+            if self.conn_send_window <= 0 {
+                // Connection window exhausted; keep stream queued for when conn window reopens,
+                // continuing scan only if an empty-fin stream exists.
+                self.sched_ring.push_back(slot);
+                continue;
             }
 
             let quantum = (stream.priority.weight as i64) * self.wdrr_quantum_unit;
@@ -1045,7 +1287,7 @@ impl H2Mux {
                 .min(stream.pending_data.len());
 
             if budget == 0 {
-                self.sched_ring.push_back(sid);
+                self.sched_ring.push_back(slot);
                 continue;
             }
 
@@ -1065,13 +1307,21 @@ impl H2Mux {
             let end_stream = stream.pending_data.is_empty() && stream.end_after_data;
             if end_stream {
                 stream.end_after_data = false;
+                stream.in_sched_ring = false;
                 stream.state = match stream.state {
                     H2StreamState::HalfClosedRemote => H2StreamState::Closed,
                     _ => H2StreamState::HalfClosedLocal,
                 };
+            } else if stream.pending_data.is_empty() {
+                // No more pending data or FIN; stay off `sched_ring` until `send_data`.
+                stream.in_sched_ring = false;
+            } else if stream.send_window <= 0 {
+                // Exhausted stream send window; park until `WindowUpdate`.
+                stream.in_sched_ring = false;
+                stream.blocked_on_stream_window = true;
             } else {
                 // Keep in rotation for subsequent rounds.
-                self.sched_ring.push_back(sid);
+                self.sched_ring.push_back(slot);
             }
 
             return Some(H2Frame::data(sid, chunk, end_stream));
@@ -1088,30 +1338,49 @@ impl H2Mux {
         Some(out)
     }
 
-    /// Decodes and processes one or more concatenated wire frames from `bytes`.
+    /// Decodes and processes one or more concatenated wire frames from `bytes`
+    /// with zero intermediate per-frame payload heap allocations.
     /// Returns total bytes consumed.
     pub fn receive_bytes(&mut self, bytes: &[u8]) -> Result<usize, H2MuxError> {
         let mut offset = 0usize;
         while offset < bytes.len() {
-            let (frame, consumed) = match H2Frame::decode(&bytes[offset..], self.local_max_frame_size)
-            {
-                Ok(pair) => pair,
+            let header = match H2FrameHeader::decode(&bytes[offset..]) {
+                Ok(h) => h,
                 Err(H2MuxError::TruncatedFrame) if offset > 0 => break,
                 Err(e) => return Err(e),
             };
-            self.receive_frame(&frame)?;
-            offset += consumed;
+            let len = header.length as usize;
+            if len > self.local_max_frame_size {
+                return Err(H2MuxError::FrameTooLarge(len));
+            }
+            let total = H2_FRAME_HEADER_LEN + len;
+            if bytes.len() - offset < total {
+                if offset > 0 {
+                    break;
+                }
+                return Err(H2MuxError::TruncatedFrame);
+            }
+            let payload = &bytes[offset + H2_FRAME_HEADER_LEN..offset + total];
+            self.receive_frame_parts(header, payload)?;
+            offset += total;
         }
         Ok(offset)
     }
 
     /// Processes a single decoded HTTP/2 frame and updates connection/stream state.
     pub fn receive_frame(&mut self, frame: &H2Frame) -> Result<(), H2MuxError> {
-        let sid = frame.header.stream_id;
-        let flags = frame.header.flags;
-        let payload = &frame.payload;
+        self.receive_frame_parts(frame.header, &frame.payload)
+    }
 
-        match frame.header.frame_type {
+    fn receive_frame_parts(
+        &mut self,
+        header: H2FrameHeader,
+        payload: &[u8],
+    ) -> Result<(), H2MuxError> {
+        let sid = header.stream_id;
+        let flags = header.flags;
+
+        match header.frame_type {
             H2FrameType::Data => {
                 if sid == 0 {
                     return Err(H2MuxError::ProtocolError);
@@ -1130,14 +1399,14 @@ impl H2Mux {
                     }
                     &rest[..rest.len() - pad_len as usize]
                 } else {
-                    payload.as_slice()
+                    payload
                 };
                 if data_len > self.conn_recv_window {
                     return Err(H2MuxError::FlowControlError);
                 }
                 let stream = self
                     .streams
-                    .get_mut(&sid)
+                    .get_mut(sid)
                     .ok_or(H2MuxError::InvalidStreamId(sid))?;
                 if stream.state == H2StreamState::Closed
                     || stream.state == H2StreamState::HalfClosedRemote
@@ -1168,7 +1437,7 @@ impl H2Mux {
                     return Err(H2MuxError::ProtocolError);
                 }
                 let end_stream = (flags & FLAG_END_STREAM) != 0;
-                let mut block = payload.as_slice();
+                let mut block = payload;
                 // RFC 9113 §6.2: strip HEADERS padding the same way as DATA padding.
                 if (flags & FLAG_PADDED) != 0 {
                     let Some((&pad_len, rest)) = block.split_first() else {
@@ -1186,16 +1455,16 @@ impl H2Mux {
                     }
                     let dep_word = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
                     priority = H2StreamPriority::from_wire(dep_word, block[4]);
+                    if priority.dependency == sid {
+                        return Err(H2MuxError::ProtocolError);
+                    }
                     block = &block[5..];
                 }
                 let headers = hpack_decode_headers(block)?;
-                let entry = self.streams.entry(sid).or_insert_with(|| {
-                    MuxStream::new(
-                        H2StreamState::Open,
-                        priority,
-                        self.peer_initial_window,
-                        self.local_initial_window,
-                    )
+                let peer_init = self.peer_initial_window;
+                let local_init = self.local_initial_window;
+                let (_, entry) = self.streams.get_or_insert_with(sid, || {
+                    MuxStream::new(H2StreamState::Open, priority, peer_init, local_init)
                 });
                 if (flags & FLAG_PRIORITY) != 0 {
                     entry.priority = priority;
@@ -1221,7 +1490,7 @@ impl H2Mux {
                 if priority.dependency == sid {
                     return Err(H2MuxError::ProtocolError);
                 }
-                if let Some(stream) = self.streams.get_mut(&sid) {
+                if let Some(stream) = self.streams.get_mut(sid) {
                     stream.priority = priority;
                 }
                 self.events
@@ -1234,11 +1503,15 @@ impl H2Mux {
                 let code = H2ErrorCode::from_u32(u32::from_be_bytes([
                     payload[0], payload[1], payload[2], payload[3],
                 ]));
-                if let Some(stream) = self.streams.get_mut(&sid) {
+                if let Some(slot) = self.streams.get_slot(sid) {
+                    let stream = &mut self.streams.entries[slot].1;
+                    let was_empty_fin = stream.is_empty_fin();
                     stream.state = H2StreamState::Closed;
                     stream.pending_headers = None;
                     stream.pending_data.clear();
                     stream.end_after_data = false;
+                    stream.blocked_on_stream_window = false;
+                    self.adjust_empty_fin(was_empty_fin, false);
                 }
                 self.events
                     .push_back(H2MuxEvent::RstStream { stream_id: sid, code });
@@ -1268,16 +1541,33 @@ impl H2Mux {
                                 return Err(H2MuxError::FlowControlError);
                             }
                             let delta = (val as i64) - self.peer_initial_window;
+                            // Validate overflow atomically before mutating any stream window.
+                            if delta > 0 {
+                                for (_, stream) in &self.streams.entries {
+                                    if (stream.state == H2StreamState::Open
+                                        || stream.state == H2StreamState::HalfClosedRemote)
+                                        && stream.send_window + delta > MAX_WINDOW_SIZE
+                                    {
+                                        return Err(H2MuxError::FlowControlError);
+                                    }
+                                }
+                            }
                             self.peer_initial_window = val as i64;
-                            for stream in self.streams.values_mut() {
+                            for (slot, (_, stream)) in self.streams.entries.iter_mut().enumerate() {
                                 if stream.state == H2StreamState::Open
                                     || stream.state == H2StreamState::HalfClosedRemote
                                 {
-                                    let updated = stream.send_window + delta;
-                                    if updated > MAX_WINDOW_SIZE {
-                                        return Err(H2MuxError::FlowControlError);
+                                    stream.send_window += delta;
+                                    if stream.blocked_on_stream_window
+                                        && stream.send_window > 0
+                                        && !stream.pending_data.is_empty()
+                                    {
+                                        stream.blocked_on_stream_window = false;
+                                        if !stream.in_sched_ring {
+                                            stream.in_sched_ring = true;
+                                            self.sched_ring.push_back(slot);
+                                        }
                                     }
-                                    stream.send_window = updated;
                                 }
                             }
                         }
@@ -1339,12 +1629,24 @@ impl H2Mux {
                         return Err(H2MuxError::FlowControlError);
                     }
                     self.conn_send_window = next;
-                } else if let Some(stream) = self.streams.get_mut(&sid) {
+                } else if let Some(slot) = self.streams.get_slot(sid) {
+                    let stream = &mut self.streams.entries[slot].1;
                     let next = stream.send_window + (increment as i64);
                     if next > MAX_WINDOW_SIZE {
                         return Err(H2MuxError::FlowControlError);
                     }
                     stream.send_window = next;
+                    if stream.blocked_on_stream_window
+                        && stream.send_window > 0
+                        && !stream.is_tx_closed()
+                        && !stream.pending_data.is_empty()
+                    {
+                        stream.blocked_on_stream_window = false;
+                        if !stream.in_sched_ring {
+                            stream.in_sched_ring = true;
+                            self.sched_ring.push_back(slot);
+                        }
+                    }
                 }
                 self.events.push_back(H2MuxEvent::WindowUpdate {
                     stream_id: sid,
@@ -1529,8 +1831,6 @@ struct SentStreamPacket {
     fin: bool,
     sent_at_ms: u64,
     is_zero_rtt: bool,
-    acked: bool,
-    lost: bool,
 }
 
 struct H3StreamState {
@@ -1554,44 +1854,45 @@ impl H3StreamState {
         }
     }
 
-    fn receive(&mut self, offset: u64, data: &[u8], fin: bool) {
+    fn receive(&mut self, offset: u64, data: &[u8], fin: bool) -> bool {
+        let Some(end) = offset.checked_add(data.len() as u64) else {
+            return false;
+        };
         if fin {
-            self.fin_offset = Some(offset + data.len() as u64);
+            self.fin_offset = Some(end);
         }
-        if !data.is_empty() {
-            let end = offset + data.len() as u64;
-            if end > self.rx_next_offset {
-                if offset <= self.rx_next_offset {
-                    let skip = (self.rx_next_offset - offset) as usize;
-                    self.delivered.extend_from_slice(&data[skip..]);
-                    self.rx_next_offset = end;
-                } else {
-                    // Buffer out-of-order segment only for this stream.
-                    self.rx_ooo
-                        .entry(offset)
-                        .and_modify(|existing| {
-                            if data.len() > existing.len() {
-                                *existing = data.to_vec();
-                            }
-                        })
-                        .or_insert_with(|| data.to_vec());
-                }
+        if !data.is_empty() && end > self.rx_next_offset {
+            if offset <= self.rx_next_offset {
+                let skip = (self.rx_next_offset - offset) as usize;
+                self.delivered.extend_from_slice(&data[skip..]);
+                self.rx_next_offset = end;
+            } else {
+                // Buffer out-of-order segment only for this stream.
+                self.rx_ooo
+                    .entry(offset)
+                    .and_modify(|existing| {
+                        if data.len() > existing.len() {
+                            *existing = data.to_vec();
+                        }
+                    })
+                    .or_insert_with(|| data.to_vec());
             }
         }
         // Drain any newly contiguous out-of-order segments on this stream.
-        loop {
-            let next_key = self.rx_ooo.keys().next().copied();
-            match next_key {
-                Some(seg_off) if seg_off <= self.rx_next_offset => {
-                    let seg = self.rx_ooo.remove(&seg_off).unwrap_or_default();
-                    let seg_end = seg_off + seg.len() as u64;
-                    if seg_end > self.rx_next_offset {
-                        let skip = (self.rx_next_offset - seg_off) as usize;
-                        self.delivered.extend_from_slice(&seg[skip..]);
-                        self.rx_next_offset = seg_end;
-                    }
+        if !self.rx_ooo.is_empty() {
+            while let Some((&seg_off, _)) = self.rx_ooo.first_key_value() {
+                if seg_off > self.rx_next_offset {
+                    break;
                 }
-                _ => break,
+                let Some((_, seg)) = self.rx_ooo.pop_first() else {
+                    break;
+                };
+                let seg_end = seg_off.saturating_add(seg.len() as u64);
+                if seg_end > self.rx_next_offset {
+                    let skip = (self.rx_next_offset - seg_off) as usize;
+                    self.delivered.extend_from_slice(&seg[skip..]);
+                    self.rx_next_offset = seg_end;
+                }
             }
         }
         if let Some(fin_off) = self.fin_offset {
@@ -1599,6 +1900,7 @@ impl H3StreamState {
                 self.fin_delivered = true;
             }
         }
+        true
     }
 }
 
@@ -1619,8 +1921,12 @@ pub struct H3Session {
     next_bidi_stream_id: u64,
     next_packet_number: u64,
     largest_acked: Option<u64>,
-    streams: BTreeMap<u64, H3StreamState>,
-    in_flight: BTreeMap<u64, SentStreamPacket>,
+    streams: U64SlotMap<H3StreamState>,
+    /// Sliding ring of in-flight packets indexed by `pn - in_flight_base_pn`.
+    in_flight: VecDeque<Option<SentStreamPacket>>,
+    in_flight_base_pn: u64,
+    last_sent_at_ms: u64,
+    sent_times_monotonic: bool,
     retransmit_queue: VecDeque<H3RetransmitChunk>,
     stats: H3LossStats,
 }
@@ -1641,11 +1947,52 @@ impl H3Session {
             next_bidi_stream_id: 0,
             next_packet_number: 1,
             largest_acked: None,
-            streams: BTreeMap::new(),
-            in_flight: BTreeMap::new(),
+            streams: U64SlotMap::new(),
+            in_flight: VecDeque::new(),
+            in_flight_base_pn: 1,
+            last_sent_at_ms: 0,
+            sent_times_monotonic: true,
             retransmit_queue: VecDeque::new(),
             stats: H3LossStats::default(),
         }
+    }
+
+    #[inline]
+    fn compact_in_flight_front(&mut self) {
+        while matches!(self.in_flight.front(), Some(None)) {
+            self.in_flight.pop_front();
+            self.in_flight_base_pn += 1;
+        }
+    }
+
+    #[inline]
+    fn push_in_flight(&mut self, pn: u64, pkt: SentStreamPacket) {
+        if self.in_flight.is_empty() {
+            self.in_flight_base_pn = pn;
+        } else {
+            let expected = self.in_flight_base_pn + self.in_flight.len() as u64;
+            if pn > expected {
+                let gap = (pn - expected) as usize;
+                self.in_flight.resize(self.in_flight.len() + gap, None);
+            }
+        }
+        if pkt.sent_at_ms < self.last_sent_at_ms {
+            self.sent_times_monotonic = false;
+        } else {
+            self.last_sent_at_ms = pkt.sent_at_ms;
+        }
+        self.in_flight.push_back(Some(pkt));
+    }
+
+    #[inline]
+    fn enqueue_lost_packet(&mut self, pkt: SentStreamPacket) {
+        self.stats.packets_lost += 1;
+        self.retransmit_queue.push_back(H3RetransmitChunk {
+            stream_id: pkt.stream_id,
+            offset: pkt.offset,
+            data: pkt.data,
+            fin: pkt.fin,
+        });
     }
 
     /// Starts a QUIC/HTTP3 session attempting 0-RTT resumption with a previously issued ticket.
@@ -1689,23 +2036,21 @@ impl H3Session {
         match self.zero_rtt_state {
             H3ZeroRttState::Offered { .. } => {
                 let mut replayed = 0usize;
-                let mut rejected_pns = Vec::new();
-                for (&pn, pkt) in &self.in_flight {
-                    if pkt.is_zero_rtt && !pkt.acked {
-                        rejected_pns.push(pn);
+                for slot in self.in_flight.iter_mut() {
+                    let take_it = slot.as_ref().map_or(false, |p| p.is_zero_rtt);
+                    if take_it {
+                        if let Some(pkt) = slot.take() {
+                            self.retransmit_queue.push_back(H3RetransmitChunk {
+                                stream_id: pkt.stream_id,
+                                offset: pkt.offset,
+                                data: pkt.data,
+                                fin: pkt.fin,
+                            });
+                            replayed += 1;
+                        }
                     }
                 }
-                for pn in rejected_pns {
-                    if let Some(pkt) = self.in_flight.remove(&pn) {
-                        self.retransmit_queue.push_back(H3RetransmitChunk {
-                            stream_id: pkt.stream_id,
-                            offset: pkt.offset,
-                            data: pkt.data,
-                            fin: pkt.fin,
-                        });
-                        replayed += 1;
-                    }
-                }
+                self.compact_in_flight_front();
                 self.handshake_complete = true;
                 self.zero_rtt_state = H3ZeroRttState::Rejected {
                     replayed_chunks: replayed,
@@ -1821,7 +2166,7 @@ impl H3Session {
     pub fn open_bidi_stream(&mut self) -> u64 {
         let sid = self.next_bidi_stream_id;
         self.next_bidi_stream_id += 4;
-        self.streams.entry(sid).or_insert_with(H3StreamState::new);
+        self.streams.get_or_insert_with(sid, H3StreamState::new);
         sid
     }
 
@@ -1841,7 +2186,9 @@ impl H3Session {
                     .as_ref()
                     .map(|t| t.max_early_data)
                     .unwrap_or(0);
-                let next_total = early_bytes_sent + data.len() as u64;
+                let next_total = early_bytes_sent
+                    .checked_add(data.len() as u64)
+                    .ok_or(H3SessionError::EarlyDataLimitExceeded)?;
                 if next_total > limit {
                     return Err(H3SessionError::EarlyDataLimitExceeded);
                 }
@@ -1859,18 +2206,15 @@ impl H3Session {
             }
         };
 
-        let stream = self
-            .streams
-            .entry(stream_id)
-            .or_insert_with(H3StreamState::new);
+        let stream = self.streams.get_or_insert_with(stream_id, H3StreamState::new);
         let offset = stream.tx_next_offset;
-        stream.tx_next_offset += data.len() as u64;
+        stream.tx_next_offset = stream.tx_next_offset.saturating_add(data.len() as u64);
 
         let pn = self.next_packet_number;
         self.next_packet_number += 1;
         self.stats.packets_sent += 1;
 
-        self.in_flight.insert(
+        self.push_in_flight(
             pn,
             SentStreamPacket {
                 stream_id,
@@ -1879,8 +2223,6 @@ impl H3Session {
                 fin,
                 sent_at_ms: now_ms,
                 is_zero_rtt,
-                acked: false,
-                lost: false,
             },
         );
         Ok(pn)
@@ -1890,13 +2232,15 @@ impl H3Session {
     /// any unacknowledged packet `>= QUIC_PACKET_LOSS_THRESHOLD` (3) behind `largest_acked`
     /// is declared lost and its stream chunk is queued for independent retransmission.
     pub fn on_packet_ack(&mut self, packet_number: u64) {
-        if let Some(pkt) = self.in_flight.get_mut(&packet_number) {
-            if !pkt.acked {
-                pkt.acked = true;
-                self.stats.packets_acked += 1;
+        if packet_number >= self.in_flight_base_pn {
+            let idx = (packet_number - self.in_flight_base_pn) as usize;
+            if idx < self.in_flight.len() {
+                if self.in_flight[idx].take().is_some() {
+                    self.stats.packets_acked += 1;
+                }
             }
         }
-        self.in_flight.remove(&packet_number);
+        self.compact_in_flight_front();
 
         let largest = match self.largest_acked {
             Some(prev) => prev.max(packet_number),
@@ -1904,52 +2248,69 @@ impl H3Session {
         };
         self.largest_acked = Some(largest);
 
-        let mut lost_pns = Vec::new();
-        for (&pn, pkt) in &self.in_flight {
-            if !pkt.acked && !pkt.lost && largest >= pn + QUIC_PACKET_LOSS_THRESHOLD {
-                lost_pns.push(pn);
+        if largest >= QUIC_PACKET_LOSS_THRESHOLD {
+            let cutoff = largest - QUIC_PACKET_LOSS_THRESHOLD;
+            while !self.in_flight.is_empty() && self.in_flight_base_pn <= cutoff {
+                self.in_flight_base_pn += 1;
+                if let Some(pkt) = self.in_flight.pop_front().flatten() {
+                    self.enqueue_lost_packet(pkt);
+                }
             }
-        }
-        for pn in lost_pns {
-            self.mark_packet_lost(pn);
+            self.compact_in_flight_front();
         }
     }
 
     /// Explicitly marks a packet lost (e.g. from ECN/PTO or test harness) and queues
     /// only that packet's stream slice for retransmission.
     pub fn on_packet_lost(&mut self, packet_number: u64) {
-        self.mark_packet_lost(packet_number);
+        if packet_number >= self.in_flight_base_pn {
+            let idx = (packet_number - self.in_flight_base_pn) as usize;
+            if idx < self.in_flight.len() {
+                if let Some(pkt) = self.in_flight[idx].take() {
+                    self.enqueue_lost_packet(pkt);
+                }
+            }
+        }
+        self.compact_in_flight_front();
     }
 
     /// Time-based loss detection: marks any unacked packet older than `pto_ms` as lost.
     /// Returns the number of newly declared lost packets.
     pub fn detect_loss_timeout(&mut self, now_ms: u64, pto_ms: u64) -> usize {
-        let mut timed_out = Vec::new();
-        for (&pn, pkt) in &self.in_flight {
-            if !pkt.acked && !pkt.lost && now_ms.saturating_sub(pkt.sent_at_ms) >= pto_ms {
-                timed_out.push(pn);
+        let mut count = 0usize;
+        if self.sent_times_monotonic {
+            while let Some(front) = self.in_flight.front() {
+                match front {
+                    None => {
+                        self.in_flight.pop_front();
+                        self.in_flight_base_pn += 1;
+                    }
+                    Some(pkt) if now_ms.saturating_sub(pkt.sent_at_ms) >= pto_ms => {
+                        self.in_flight_base_pn += 1;
+                        if let Some(pkt) = self.in_flight.pop_front().flatten() {
+                            self.enqueue_lost_packet(pkt);
+                            count += 1;
+                        }
+                    }
+                    Some(_) => break,
+                }
             }
-        }
-        let count = timed_out.len();
-        for pn in timed_out {
-            self.mark_packet_lost(pn);
+        } else {
+            let len = self.in_flight.len();
+            for i in 0..len {
+                let expired = self.in_flight[i]
+                    .as_ref()
+                    .map_or(false, |pkt| now_ms.saturating_sub(pkt.sent_at_ms) >= pto_ms);
+                if expired {
+                    if let Some(pkt) = self.in_flight[i].take() {
+                        self.enqueue_lost_packet(pkt);
+                        count += 1;
+                    }
+                }
+            }
+            self.compact_in_flight_front();
         }
         count
-    }
-
-    fn mark_packet_lost(&mut self, packet_number: u64) {
-        if let Some(mut pkt) = self.in_flight.remove(&packet_number) {
-            if !pkt.acked && !pkt.lost {
-                pkt.lost = true;
-                self.stats.packets_lost += 1;
-                self.retransmit_queue.push_back(H3RetransmitChunk {
-                    stream_id: pkt.stream_id,
-                    offset: pkt.offset,
-                    data: pkt.data,
-                    fin: pkt.fin,
-                });
-            }
-        }
     }
 
     pub fn pending_retransmits(&self) -> usize {
@@ -1965,7 +2326,7 @@ impl H3Session {
         self.stats.packets_sent += 1;
         self.stats.packets_retransmitted += 1;
 
-        self.in_flight.insert(
+        self.push_in_flight(
             pn,
             SentStreamPacket {
                 stream_id: chunk.stream_id,
@@ -1974,8 +2335,6 @@ impl H3Session {
                 fin: chunk.fin,
                 sent_at_ms: now_ms,
                 is_zero_rtt: false,
-                acked: false,
-                lost: false,
             },
         );
         Some((pn, chunk))
@@ -1991,17 +2350,17 @@ impl H3Session {
         data: &[u8],
         fin: bool,
     ) -> Result<(), H3SessionError> {
-        let stream = self
-            .streams
-            .entry(stream_id)
-            .or_insert_with(H3StreamState::new);
-        stream.receive(offset, data, fin);
+        if offset.checked_add(data.len() as u64).is_none() {
+            return Err(H3SessionError::UnknownStream(stream_id));
+        }
+        let stream = self.streams.get_or_insert_with(stream_id, H3StreamState::new);
+        let _ = stream.receive(offset, data, fin);
         Ok(())
     }
 
     /// Drains all contiguous, in-order bytes ready for application delivery on `stream_id`.
     pub fn take_stream_delivered(&mut self, stream_id: u64) -> Vec<u8> {
-        match self.streams.get_mut(&stream_id) {
+        match self.streams.get_mut(stream_id) {
             Some(stream) => core::mem::take(&mut stream.delivered),
             None => Vec::new(),
         }
@@ -2010,7 +2369,7 @@ impl H3Session {
     /// Returns `true` if `stream_id` has received all bytes up to its `FIN` offset.
     pub fn is_stream_fin(&self, stream_id: u64) -> bool {
         self.streams
-            .get(&stream_id)
+            .get(stream_id)
             .map(|s| s.fin_delivered)
             .unwrap_or(false)
     }
@@ -2018,7 +2377,7 @@ impl H3Session {
     /// Returns the number of out-of-order segments currently buffered on `stream_id`.
     pub fn stream_ooo_count(&self, stream_id: u64) -> usize {
         self.streams
-            .get(&stream_id)
+            .get(stream_id)
             .map(|s| s.rx_ooo.len())
             .unwrap_or(0)
     }

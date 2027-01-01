@@ -22,6 +22,7 @@ pub const MAX_PATH: usize = 48;
 pub const MAX_REDIRECT_BODY: usize = 1024;
 // Exact supported-profile fixture for host/native wire oracles. Runtime Host
 // bytes come from the shared BOOT profile below; the actual request test binds it.
+#[cfg(test)]
 const REQUEST: &[u8] = b"GET /welcome HTTP/1.1\r\nHost: probe.sexos.test\r\nConnection: close\r\nAccept: text/plain\r\n\r\n";
 
 /// Fixed application data on the same immutable BOOT endpoint. Selecting a
@@ -84,8 +85,8 @@ fn find_byte_swar(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
     None
 }
 
-const TOKEN_OK: [bool; 128] = {
-    let mut t = [false; 128];
+const TOKEN_OK: [bool; 256] = {
+    let mut t = [false; 256];
     let mut i = 0usize;
     while i < 128 {
         let b = i as u8;
@@ -100,8 +101,8 @@ const TOKEN_OK: [bool; 128] = {
     t
 };
 
-const LOC_OK: [bool; 128] = {
-    let mut t = [false; 128];
+const LOC_OK: [bool; 256] = {
+    let mut t = [false; 256];
     let mut i = 0usize;
     while i < 128 {
         let b = i as u8;
@@ -118,12 +119,27 @@ impl Path {
         Self {bytes,len:source.len()}
     }
     pub fn from_location(input:&[u8]) -> Result<Self,Error> {
-        if input.is_empty() || input.len()>MAX_PATH || input[0]!=b'/'
-            || input.iter().any(|&byte| byte >= 128 || !LOC_OK[byte as usize]) {
+        if input.is_empty() || input.len()>MAX_PATH || input[0]!=b'/' {
             return Err(Error::InvalidLocation);
         }
-        if input.windows(2).any(|pair|pair==b"//")
-            || input.split(|byte|*byte==b'/').any(|part|part==b"."||part==b"..") {
+        let mut seg_start = 1usize;
+        let mut i = 1usize;
+        while i < input.len() {
+            let b = input[i];
+            if !LOC_OK[b as usize] {
+                return Err(Error::InvalidLocation);
+            }
+            if b == b'/' {
+                let seg = &input[seg_start..i];
+                if seg.is_empty() || seg == b"." || seg == b".." {
+                    return Err(Error::InvalidLocation);
+                }
+                seg_start = i + 1;
+            }
+            i += 1;
+        }
+        let tail = &input[seg_start..];
+        if tail == b"." || tail == b".." {
             return Err(Error::InvalidLocation);
         }
         let mut bytes=[0;MAX_PATH];bytes[..input.len()].copy_from_slice(input);
@@ -220,15 +236,16 @@ fn line<'a>(input: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], Error> {
     let mut at = start;
     // Borrow-free 8B SWAR: flags any byte < 0x20 (incl. '\r'), 0x7F, or >= 0x80 except '\t'.
     let tab = (b'\t' as u64) * ONES;
-    let del = (0x7fu64) * ONES;
     let add60 = (0x60u64) * ONES;
     while at + 8 <= limit {
         let w = u64::from_le_bytes([
             input[at], input[at + 1], input[at + 2], input[at + 3],
             input[at + 4], input[at + 5], input[at + 6], input[at + 7],
         ]);
-        let lt20 = !((w & LOW7).wrapping_add(add60)) & HIGHS;
-        let bad = (w & HIGHS) | eq_mask_u64(w, del) | (lt20 & !eq_mask_u64(w, tab));
+        let low = w & LOW7;
+        let lt20 = !(low.wrapping_add(add60)) & HIGHS;
+        let is_del = low.wrapping_add(ONES) & HIGHS;
+        let bad = (w & HIGHS) | is_del | (lt20 & !eq_mask_u64(w, tab));
         if bad != 0 {
             at += bad.trailing_zeros() as usize >> 3;
             break;
@@ -262,7 +279,58 @@ fn trim(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 fn token(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && bytes.iter().all(|&b| b < 128 && TOKEN_OK[b as usize])
+    !bytes.is_empty() && bytes.iter().all(|&b| TOKEN_OK[b as usize])
+}
+/// Exact ASCII case-insensitive 8-byte comparison using a per-byte letter mask
+/// (`0x20` for `'a'..='z'` positions, `0x00` for non-letter positions like `'-'`).
+#[inline(always)]
+fn eq_ci_8(slice: &[u8], expected: &[u8; 8], mask: u64) -> bool {
+    let w = u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3],
+        slice[4], slice[5], slice[6], slice[7],
+    ]);
+    let e = u64::from_le_bytes(*expected);
+    (w | mask) == e
+}
+#[inline(always)]
+fn eq_ci_4(slice: &[u8], expected: &[u8; 4], mask: u32) -> bool {
+    let w = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+    let e = u32::from_le_bytes(*expected);
+    (w | mask) == e
+}
+#[inline(always)]
+fn eq_ci_6(slice: &[u8], expected: &[u8; 6]) -> bool {
+    eq_ci_4(slice, &[expected[0], expected[1], expected[2], expected[3]], 0x2020_2020)
+        && (slice[4] | 0x20) == expected[4]
+        && (slice[5] | 0x20) == expected[5]
+}
+/// Single-pass header-name scan: validates every name byte against `TOKEN_OK`
+/// and returns the index of the separating `':'`. Rejects empty names, obs-fold,
+/// non-token characters, and missing colons identically with `Error::Malformed`.
+#[inline]
+fn split_header_name(header: &[u8]) -> Result<usize, Error> {
+    let mut i = 0usize;
+    while i < header.len() {
+        let b = header[i];
+        if !TOKEN_OK[b as usize] {
+            return if b == b':' && i > 0 { Ok(i) } else { Err(Error::Malformed) };
+        }
+        i += 1;
+    }
+    Err(Error::Malformed)
+}
+/// Finds the end offset (exclusive) of the first `\r\n\r\n` inside `search`.
+#[inline]
+fn find_crlfcrlf_end(search: &[u8]) -> Option<usize> {
+    let mut at = 3usize;
+    while at < search.len() {
+        let nl = find_byte_swar(search, at, b'\n')?;
+        if search[nl - 1] == b'\r' && search[nl - 2] == b'\n' && search[nl - 3] == b'\r' {
+            return Some(nl + 1);
+        }
+        at = nl + 1;
+    }
+    None
 }
 fn length(bytes: &[u8], limit: usize) -> Result<usize, Error> {
     if bytes.is_empty() { return Err(Error::InvalidContentLength); }
@@ -364,26 +432,46 @@ fn navigation_prefix(input: &[u8], navigation: bool, resource:Resource) -> Resul
     let mut body_length = None;
     let mut has_type = false;
     let mut redirect = None;
+    const CONTENT_DASH_MASK: u64 = 0x0020_2020_2020_2020; // bytes 0..7 = "content-" (byte 7 is '-')
+    const ALPHA8_MASK: u64 = 0x2020_2020_2020_2020;
     loop {
         let header = line(input, &mut cursor)?;
         if header.is_empty() { break; }
-        if matches!(header.first(), Some(b' ' | b'\t')) { return Err(Error::Malformed); }
-        let colon = header.iter().position(|&b| b == b':').ok_or(Error::Malformed)?;
+        let colon = split_header_name(header)?;
         let name = &header[..colon];
-        if !token(name) { return Err(Error::Malformed); }
-        let value = trim(&header[colon+1..]);
-        if name.eq_ignore_ascii_case(b"transfer-encoding") { return Err(Error::TransferEncoding); }
-        if name.eq_ignore_ascii_case(b"content-encoding") { return Err(Error::UnsupportedEncoding); }
-        if name.eq_ignore_ascii_case(b"content-length") {
-            if body_length.is_some() { return Err(Error::DuplicateContentLength); }
-            body_length = Some(length(value, if resource == Resource::PageHtml && !navigation { MAX_PAGE_SOURCE } else { MAX_BODY })?);
-        } else if name.eq_ignore_ascii_case(b"content-type") {
-            if has_type { return Err(Error::UnsupportedContentType); }
-            if !redirect_status {resource_content_type(value,resource)?;}else{ignored_media_type(value)?;}
-            has_type = true;
-        } else if redirect_status && name.eq_ignore_ascii_case(b"location") {
-            if redirect.is_some() {return Err(Error::DuplicateLocation);}
-            redirect=Some(Path::from_location(value)?);
+        match name.len() {
+            8 if redirect_status && eq_ci_8(name, b"location", ALPHA8_MASK) => {
+                if redirect.is_some() { return Err(Error::DuplicateLocation); }
+                let value = trim(&header[colon + 1..]);
+                redirect = Some(Path::from_location(value)?);
+            }
+            12 if eq_ci_8(name, b"content-", CONTENT_DASH_MASK)
+                && eq_ci_4(&name[8..], b"type", 0x2020_2020) =>
+            {
+                if has_type { return Err(Error::UnsupportedContentType); }
+                let value = trim(&header[colon + 1..]);
+                if !redirect_status { resource_content_type(value, resource)?; } else { ignored_media_type(value)?; }
+                has_type = true;
+            }
+            14 if eq_ci_8(name, b"content-", CONTENT_DASH_MASK)
+                && eq_ci_6(&name[8..], b"length") =>
+            {
+                if body_length.is_some() { return Err(Error::DuplicateContentLength); }
+                let value = trim(&header[colon + 1..]);
+                body_length = Some(length(value, if resource == Resource::PageHtml && !navigation { MAX_PAGE_SOURCE } else { MAX_BODY })?);
+            }
+            16 if eq_ci_8(name, b"content-", CONTENT_DASH_MASK)
+                && eq_ci_8(&name[8..], b"encoding", ALPHA8_MASK) =>
+            {
+                return Err(Error::UnsupportedEncoding);
+            }
+            17 if eq_ci_8(name, b"transfer", ALPHA8_MASK)
+                && name[8] == b'-'
+                && eq_ci_8(&name[9..], b"encoding", ALPHA8_MASK) =>
+            {
+                return Err(Error::TransferEncoding);
+            }
+            _ => {}
         }
     }
     let content_length = body_length.ok_or(Error::MissingContentLength)?;
@@ -436,6 +524,7 @@ fn erase(bytes:&mut[u8]){for byte in bytes{unsafe{core::ptr::write_volatile(byte
 /// Bytes after that extent within any feed are rejected, never silently dropped.
 pub struct ReceiverIn<B:AsRef<[u8]>+AsMut<[u8]>>{
     header:[u8;MAX_HEADERS],body:B,header_len:usize,body_len:usize,
+    header_dirty:usize,body_dirty:usize,
     expected:Option<usize>,total:usize,error:Option<Error>,finished:bool,taken:bool,kept:bool,resource:Resource,
 }
 /// The inline receiver: a `MAX_BODY` body held in the value itself.
@@ -443,12 +532,14 @@ pub type Receiver=ReceiverIn<[u8;MAX_BODY]>;
 impl Receiver{
     pub const fn new()->Self{Self::for_resource(Resource::WelcomeText)}
     pub const fn for_resource(resource:Resource)->Self{Self{header:[0;MAX_HEADERS],body:[0;MAX_BODY],header_len:0,body_len:0,
+        header_dirty:0,body_dirty:0,
         expected:None,total:0,error:None,finished:false,taken:false,kept:false,resource}}
 }
 impl<'b> ReceiverIn<&'b mut [u8]>{
     /// A page receiver writing its body into `buffer` (at most
     /// `MAX_PAGE_SOURCE` bytes are used); allocation stays with the caller.
     pub fn page(buffer:&'b mut [u8])->Self{let n=buffer.len().min(MAX_PAGE_SOURCE);Self{header:[0;MAX_HEADERS],body:&mut buffer[..n],header_len:0,body_len:0,
+        header_dirty:0,body_dirty:n,
         expected:None,total:0,error:None,finished:false,taken:false,kept:false,resource:Resource::PageHtml}}
 }
 impl<B:AsRef<[u8]>+AsMut<[u8]>> ReceiverIn<B>{
@@ -458,7 +549,22 @@ impl<B:AsRef<[u8]>+AsMut<[u8]>> ReceiverIn<B>{
     pub fn length(&self)->usize{self.body_len}
     pub fn total_received(&self)->usize{self.total}
     pub fn complete(&self)->bool{self.error.is_none()&&self.expected==Some(self.body_len)}
-    fn wipe(&mut self){erase(&mut self.header);if !self.kept{erase(self.body.as_mut());}self.header_len=0;self.body_len=0;
+    #[inline]
+    fn wipe_header(&mut self){
+        if self.header_dirty > 0 {
+            erase(&mut self.header[..self.header_dirty]);
+            self.header_dirty = 0;
+        }
+    }
+    #[inline]
+    fn wipe_body(&mut self){
+        if self.body_dirty > 0 {
+            let n = self.body_dirty;
+            erase(&mut self.body.as_mut()[..n]);
+            self.body_dirty = 0;
+        }
+    }
+    fn wipe(&mut self){self.wipe_header();if !self.kept{self.wipe_body();}self.header_len=0;self.body_len=0;
         self.expected=None;self.total=0;self.finished=false;self.taken=false;}
     fn reject<T>(&mut self,error:Error)->Result<T,Error>{
         let first=*self.error.get_or_insert(error);self.wipe();Err(first)
@@ -473,30 +579,59 @@ impl<B:AsRef<[u8]>+AsMut<[u8]>> ReceiverIn<B>{
         if self.finished||self.taken{return self.reject(if input.is_empty(){Error::State}else{Error::TrailingData});}
         let Some(total)=self.total.checked_add(input.len()).filter(|n|*n<=MAX_HEADERS+self.capacity())else{return self.reject(Error::ResponseLimit);};
         let mut rem = input;
-        while self.expected.is_none() && !rem.is_empty() {
+        if self.expected.is_none() && !rem.is_empty() {
             let room = MAX_HEADERS - self.header_len;
             if room == 0 { return self.reject(Error::HeaderLimit); }
             let search = &rem[..rem.len().min(room)];
-            let Some(nl) = find_byte_swar(search, 0, b'\n') else {
-                let n = search.len();
-                self.header[self.header_len..self.header_len + n].copy_from_slice(search);
-                self.header_len += n;
-                if self.header_len == MAX_HEADERS { return self.reject(Error::HeaderLimit); }
-                rem = &rem[n..];
-                break;
-            };
-            let take = nl + 1;
-            self.header[self.header_len..self.header_len + take].copy_from_slice(&rem[..take]);
-            self.header_len += take;
-            rem = &rem[take..];
-            if self.header[..self.header_len].ends_with(b"\r\n\r\n") {
-                match parse_headers_resource(&self.header[..self.header_len], self.resource) {
-                    Ok(headers) if headers.content_length > self.capacity() => return self.reject(Error::BodyLimit),
-                    Ok(headers) => self.expected = Some(headers.content_length),
-                    Err(error) => return self.reject(error),
+            if self.header_len == 0 {
+                // Fast path: full header block arrived in the first feed; parse directly
+                // from `rem` without copying into or dirtying `self.header`.
+                if let Some(take) = find_crlfcrlf_end(search) {
+                    match parse_headers_resource(&rem[..take], self.resource) {
+                        Ok(headers) if headers.content_length > self.capacity() => return self.reject(Error::BodyLimit),
+                        Ok(headers) => self.expected = Some(headers.content_length),
+                        Err(error) => return self.reject(error),
+                    }
+                    rem = &rem[take..];
+                } else {
+                    let n = search.len();
+                    if n == MAX_HEADERS { return self.reject(Error::HeaderLimit); }
+                    self.header[..n].copy_from_slice(search);
+                    self.header_len = n;
+                    self.header_dirty = n;
+                    rem = &rem[n..];
                 }
-            } else if self.header_len == MAX_HEADERS {
-                return self.reject(Error::HeaderLimit);
+            } else {
+                // Chunked header arrival: check boundary-spanning `\r\n\r\n` (1..3 bytes)
+                // first, then scan `search` for the first internal `\r\n\r\n`.
+                let prev = &self.header[..self.header_len];
+                let take_opt = if prev.ends_with(b"\r\n\r") && search.starts_with(b"\n") {
+                    Some(1)
+                } else if prev.ends_with(b"\r\n") && search.starts_with(b"\r\n") {
+                    Some(2)
+                } else if prev.ends_with(b"\r") && search.starts_with(b"\n\r\n") {
+                    Some(3)
+                } else {
+                    find_crlfcrlf_end(search)
+                };
+                if let Some(take) = take_opt {
+                    self.header[self.header_len..self.header_len + take].copy_from_slice(&rem[..take]);
+                    self.header_len += take;
+                    if self.header_len > self.header_dirty { self.header_dirty = self.header_len; }
+                    rem = &rem[take..];
+                    match parse_headers_resource(&self.header[..self.header_len], self.resource) {
+                        Ok(headers) if headers.content_length > self.capacity() => return self.reject(Error::BodyLimit),
+                        Ok(headers) => self.expected = Some(headers.content_length),
+                        Err(error) => return self.reject(error),
+                    }
+                } else {
+                    let n = search.len();
+                    if self.header_len + n == MAX_HEADERS { return self.reject(Error::HeaderLimit); }
+                    self.header[self.header_len..self.header_len + n].copy_from_slice(search);
+                    self.header_len += n;
+                    if self.header_len > self.header_dirty { self.header_dirty = self.header_len; }
+                    rem = &rem[n..];
+                }
             }
         }
         if let Some(expected) = self.expected {
@@ -505,6 +640,7 @@ impl<B:AsRef<[u8]>+AsMut<[u8]>> ReceiverIn<B>{
             if !rem.is_empty() {
                 self.body.as_mut()[self.body_len..self.body_len + rem.len()].copy_from_slice(rem);
                 self.body_len += rem.len();
+                if self.body_len > self.body_dirty { self.body_dirty = self.body_len; }
             }
         }
         self.total=total;Ok(())
@@ -514,7 +650,7 @@ impl<B:AsRef<[u8]>+AsMut<[u8]>> ReceiverIn<B>{
         if let Some(error)=self.error{return Err(error);}
         if self.finished||self.taken{return self.reject(Error::State);}
         if !self.complete(){return self.reject(Error::Truncated);}
-        self.finished=true;erase(&mut self.header);Ok(self.body_len)
+        self.finished=true;self.wipe_header();Ok(self.body_len)
     }
     /// Raw bytes remain caller-private data. Sanitization and publication after
     /// authenticated TLS and positive lease RELEASE belong to the parent.
@@ -528,14 +664,14 @@ impl<B:AsRef<[u8]>+AsMut<[u8]>> ReceiverIn<B>{
         if !self.finished||self.taken{return self.reject(Error::State);}
         if out.len()<self.body_len{return self.reject(Error::OutputLimit);}
         let length=self.body_len;out[..length].copy_from_slice(&self.body.as_ref()[..length]);
-        erase(self.body.as_mut());erase(&mut self.header);self.taken=true;Ok(length)
+        self.wipe_body();self.wipe_header();self.taken=true;Ok(length)
     }
     /// Leave the finished body in the caller's own buffer (not erased on
     /// drop) and return its length; the receiver gives up all access.
     pub fn keep(&mut self)->Result<usize,Error>{
         if let Some(error)=self.error{return Err(error);}
         if !self.finished||self.taken{return self.reject(Error::State);}
-        erase(&mut self.header);self.taken=true;self.kept=true;Ok(self.body_len)
+        self.wipe_header();self.taken=true;self.kept=true;self.body_dirty=0;Ok(self.body_len)
     }
 }
 impl<B:AsRef<[u8]>+AsMut<[u8]>> Drop for ReceiverIn<B>{fn drop(&mut self){self.wipe();}}
