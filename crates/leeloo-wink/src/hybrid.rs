@@ -7,13 +7,19 @@ use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyIn
 use aes::Aes256;
 use alloc::string::String;
 use alloc::vec::Vec;
+use hmac::{Hmac, Mac};
 use p256::SecretKey;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
-use crate::cbor::Value;
+use crate::cbor::{
+    bytes_len, take_int_key, write_bytes, write_map_head, write_uint, StackWriter, Value,
+};
 use crate::kdf::{derive, hmac_sha256, Purpose};
-use crate::noise::{compressed_point, public_point, Initiator};
+use crate::noise::{public_point, Initiator};
 use crate::{digits, Error, Result};
+
+type HmacSha256 = Hmac<Sha256>;
 
 /// The WebSocket subprotocol both ends ask the tunnel server for.
 pub const WEBSOCKET_PROTOCOL: &str = "fido.cable";
@@ -40,70 +46,120 @@ pub enum Request {
 /// One QR code: the identity key and one-time secret behind it.
 pub struct QrOffer {
     identity: SecretKey,
+    identity_pub: [u8; 65],
     secret: [u8; 16],
+    eid_aes: Aes256,
+    eid_hmac: HmacSha256,
     created: u64,
     request: Request,
 }
 
 impl Drop for QrOffer {
-    fn drop(&mut self) { zeroize::Zeroize::zeroize(&mut self.secret) }
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        self.eid_aes = Aes256::new(&Default::default());
+        core::hint::black_box(&self.eid_aes);
+        self.eid_hmac = <HmacSha256 as Mac>::new_from_slice(&[0u8; 32]).expect("32-byte key");
+        core::hint::black_box(&self.eid_hmac);
+    }
 }
 
 impl QrOffer {
     /// `identity_seed` and `secret` must be fresh randomness; `now` is Unix seconds.
     pub fn new(identity_seed: &[u8; 32], secret: [u8; 16], now: u64, request: Request) -> Result<QrOffer> {
         let identity = SecretKey::from_slice(identity_seed).map_err(|_| Error::Malformed)?;
-        Ok(QrOffer { identity, secret, created: now, request })
+        let identity_pub = public_point(&identity);
+        let mut eid_key: [u8; 64] = derive(&secret, &[], Purpose::EidKey);
+        let eid_aes = Aes256::new_from_slice(&eid_key[..32]).unwrap();
+        let eid_hmac = <HmacSha256 as Mac>::new_from_slice(&eid_key[32..]).expect("HMAC key");
+        eid_key.zeroize();
+        Ok(QrOffer { identity, identity_pub, secret, eid_aes, eid_hmac, created: now, request })
     }
 
     /// The text to draw as a QR code (with [`crate::qr::fido_code`]).
     pub fn url(&self) -> String {
-        let map = Value::Map(alloc::vec![
-            (Value::Uint(0), Value::bytes(&compressed_point(&self.identity))),
-            (Value::Uint(1), Value::bytes(&self.secret)),
-            (Value::Uint(2), Value::Uint(ASSIGNED_DOMAINS.len() as u64)),
-            (Value::Uint(3), Value::Uint(self.created)),
-            (Value::Uint(4), Value::Bool(false)),
-            (Value::Uint(5), Value::text(match self.request { Request::GetAssertion => "ga", Request::MakeCredential => "mc" })),
-        ]);
-        let mut s = String::from("FIDO:/");
-        s.push_str(&digits::encode(&map.encode()));
+        // Compress cached uncompressed P-256 point without scalar multiplication.
+        let mut comp = [0u8; 33];
+        comp[0] = 0x02 | (self.identity_pub[64] & 1);
+        comp[1..].copy_from_slice(&self.identity_pub[1..33]);
+
+        // Max size: map(1) + 6*(key 1) + bstr33(35) + bstr16(17) + uint(1) + uint64(9) + bool(1) + text2(3) = 73 B.
+        let mut w = StackWriter::<96>::new();
+        w.write_map_head(6);
+        w.write_uint(0);
+        w.write_bytes(&comp);
+        w.write_uint(1);
+        w.write_bytes(&self.secret);
+        w.write_uint(2);
+        w.write_uint(ASSIGNED_DOMAINS.len() as u64);
+        w.write_uint(3);
+        w.write_uint(self.created);
+        w.write_uint(4);
+        w.write_bool(false);
+        w.write_uint(5);
+        w.write_text(match self.request {
+            Request::GetAssertion => "ga",
+            Request::MakeCredential => "mc",
+        });
+
+        let cbor = w.as_slice();
+        let mut s = String::with_capacity(6 + digits::encoded_len(cbor.len()));
+        s.push_str("FIDO:/");
+        digits::encode_into(cbor, &mut s);
         s
     }
 
     pub fn expired(&self, now: u64) -> bool { now < self.created || now - self.created > OFFER_LIFETIME }
 
     /// The identity's public point, as the phone will mix it into the handshake.
-    pub fn identity_point(&self) -> [u8; 65] { public_point(&self.identity) }
-
-    fn eid_key(&self) -> [u8; 64] { derive(&self.secret, &[], Purpose::EidKey) }
+    pub fn identity_point(&self) -> [u8; 65] { self.identity_pub }
 
     /// Checks a 20-byte Bluetooth service-data payload. `Ok` only for the phone that read
     /// this QR code.
     pub fn match_advert(&self, advert: &[u8], now: u64) -> Result<Advert> {
         if self.expired(now) { return Err(Error::Expired) }
         let advert: &[u8; 20] = advert.try_into().map_err(|_| Error::Malformed)?;
-        let plaintext = open_advert(advert, &self.eid_key())?;
+        let mut mac_state = self.eid_hmac.clone();
+        mac_state.update(&advert[..16]);
+        let mac = mac_state.finalize().into_bytes();
+        // Constant-time compare of the 4-byte tag.
+        if mac[..4].iter().zip(&advert[16..]).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0 {
+            return Err(Error::NotOurs);
+        }
+        let mut block = GenericArray::clone_from_slice(&advert[..16]);
+        self.eid_aes.decrypt_block(&mut block);
+        let plaintext: [u8; 16] = block.into();
+        let domain = u16::from_le_bytes([plaintext[14], plaintext[15]]);
+        if plaintext[0] != 0 || (domain < 256 && domain as usize >= ASSIGNED_DOMAINS.len()) {
+            return Err(Error::Malformed);
+        }
         Ok(Advert { plaintext })
     }
 
     /// Where to open the WebSocket (with [`WEBSOCKET_PROTOCOL`]).
     pub fn connect_url(&self, advert: &Advert) -> String {
-        let tunnel_id: [u8; 16] = derive(&self.secret, &[], Purpose::TunnelId);
-        let mut url = String::from("wss://");
-        url.push_str(&tunnel_domain(advert.domain()).expect("checked in match_advert"));
+        let mut tunnel_id: [u8; 16] = derive(&self.secret, &[], Purpose::TunnelId);
+        let mut url = String::with_capacity(80);
+        url.push_str("wss://");
+        write_tunnel_domain(&mut url, advert.domain()).expect("checked in match_advert");
         url.push_str("/cable/connect/");
         hex_upper(&mut url, &advert.routing_id());
         url.push('/');
         hex_upper(&mut url, &tunnel_id);
+        tunnel_id.zeroize();
         url
     }
 
     /// Starts the Noise handshake once the tunnel is open. `ephemeral_seed` is fresh randomness.
     pub fn start_handshake(&self, advert: &Advert, ephemeral_seed: &[u8; 32]) -> Result<(Initiator, Vec<u8>)> {
-        let psk: [u8; 32] = derive(&self.secret, &advert.plaintext, Purpose::Psk);
-        let eph = SecretKey::from_slice(ephemeral_seed).map_err(|_| Error::Malformed)?;
-        Ok(Initiator::start(&psk, self.identity.clone(), eph))
+        let mut psk: [u8; 32] = derive(&self.secret, &advert.plaintext, Purpose::Psk);
+        let eph = SecretKey::from_slice(ephemeral_seed).map_err(|_| {
+            psk.zeroize();
+            Error::Malformed
+        })?;
+        let res = Initiator::start_with_pub(&psk, self.identity.clone(), &self.identity_pub, eph);
+        psk.zeroize();
+        Ok(res)
     }
 }
 
@@ -120,16 +176,21 @@ impl Advert {
 
 fn hex_upper(out: &mut String, bytes: &[u8]) {
     const H: &[u8; 16] = b"0123456789ABCDEF";
-    for b in bytes {
-        out.push(H[(b >> 4) as usize] as char);
-        out.push(H[(b & 15) as usize] as char);
+    let mut buf = [0u8; 64];
+    for chunk in bytes.chunks(32) {
+        for (i, &b) in chunk.iter().enumerate() {
+            buf[i * 2] = H[(b >> 4) as usize];
+            buf[i * 2 + 1] = H[(b & 15) as usize];
+        }
+        out.push_str(core::str::from_utf8(&buf[..chunk.len() * 2]).unwrap());
     }
 }
 
-/// The tunnel server for a domain number: below 256 from the assigned list, otherwise a
-/// name hashed from the number.
-pub fn tunnel_domain(n: u16) -> Option<String> {
-    if n < 256 { return ASSIGNED_DOMAINS.get(n as usize).map(|s| String::from(*s)) }
+fn write_tunnel_domain(out: &mut String, n: u16) -> Option<()> {
+    if n < 256 {
+        out.push_str(ASSIGNED_DOMAINS.get(n as usize)?);
+        return Some(());
+    }
     let mut input = [0u8; 31];
     input[..28].copy_from_slice(b"caBLEv2 tunnel server domain");
     input[28..30].copy_from_slice(&n.to_le_bytes());
@@ -137,38 +198,43 @@ pub fn tunnel_domain(n: u16) -> Option<String> {
     let mut v = u64::from_le_bytes(digest[..8].try_into().unwrap());
     let tld = ["com", "org", "net", "info"][(v & 3) as usize];
     v >>= 2;
-    let mut s = String::from("cable.");
+    out.push_str("cable.");
     const B32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut buf = [0u8; 16];
+    let mut len = 0usize;
     while v != 0 {
-        s.push(B32[(v & 31) as usize] as char);
+        buf[len] = B32[(v & 31) as usize];
+        len += 1;
         v >>= 5;
     }
-    s.push('.');
-    s.push_str(tld);
-    Some(s)
+    out.push_str(core::str::from_utf8(&buf[..len]).unwrap());
+    out.push('.');
+    out.push_str(tld);
+    Some(())
 }
 
-fn open_advert(advert: &[u8; 20], key: &[u8; 64]) -> Result<[u8; 16]> {
-    let mac = hmac_sha256(&key[32..], &[&advert[..16]]);
-    // Constant-time compare of the 4-byte tag.
-    if mac[..4].iter().zip(&advert[16..]).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0 { return Err(Error::NotOurs) }
-    let mut block = GenericArray::clone_from_slice(&advert[..16]);
-    Aes256::new_from_slice(&key[..32]).unwrap().decrypt_block(&mut block);
-    let plaintext: [u8; 16] = block.into();
-    let domain = u16::from_le_bytes([plaintext[14], plaintext[15]]);
-    if plaintext[0] != 0 || (domain < 256 && domain as usize >= ASSIGNED_DOMAINS.len()) { return Err(Error::Malformed) }
-    Ok(plaintext)
+/// The tunnel server for a domain number: below 256 from the assigned list, otherwise a
+/// name hashed from the number.
+pub fn tunnel_domain(n: u16) -> Option<String> {
+    if n < 256 { return ASSIGNED_DOMAINS.get(n as usize).map(|s| String::from(*s)) }
+    let mut s = String::with_capacity(28);
+    write_tunnel_domain(&mut s, n)?;
+    Some(s)
 }
 
 /// The phone's side of the advert (software phone and tests).
 pub fn seal_advert(plaintext: &[u8; 16], qr_secret: &[u8; 16]) -> [u8; 20] {
-    let key: [u8; 64] = derive(qr_secret, &[], Purpose::EidKey);
+    let mut key: [u8; 64] = derive(qr_secret, &[], Purpose::EidKey);
     let mut block = GenericArray::clone_from_slice(plaintext);
-    Aes256::new_from_slice(&key[..32]).unwrap().encrypt_block(&mut block);
+    let mut cipher = Aes256::new_from_slice(&key[..32]).unwrap();
+    cipher.encrypt_block(&mut block);
     let mut out = [0u8; 20];
     out[..16].copy_from_slice(&block);
     let tag = hmac_sha256(&key[32..], &[&out[..16]]);
     out[16..].copy_from_slice(&tag[..4]);
+    key.zeroize();
+    cipher = Aes256::new(&Default::default());
+    core::hint::black_box(&cipher);
     out
 }
 
@@ -178,7 +244,13 @@ pub struct ScannedQr { pub identity: [u8; 65], pub secret: [u8; 16], pub known_d
 
 pub fn parse_qr(url: &str) -> Result<ScannedQr> {
     let rest = url.get(..6).filter(|p| p.eq_ignore_ascii_case("FIDO:/")).map(|_| &url[6..]).ok_or(Error::Malformed)?;
-    let map = Value::decode(&digits::decode(rest).ok_or(Error::Malformed)?)?;
+    let map = if digits::decoded_len(rest.len()).is_some_and(|n| n <= 192) {
+        let mut stack_cbor = [0u8; 192];
+        let n = digits::decode_into_slice(rest, &mut stack_cbor).ok_or(Error::Malformed)?;
+        Value::decode(&stack_cbor[..n])?
+    } else {
+        Value::decode(&digits::decode(rest).ok_or(Error::Malformed)?)?
+    };
     let point = map.get(0).and_then(Value::as_bytes).ok_or(Error::Malformed)?;
     let identity = crate::noise::parse_point(point)?;
     use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -202,36 +274,36 @@ pub struct PostHandshake {
 impl PostHandshake {
     pub fn parse(plaintext: &[u8]) -> Result<PostHandshake> {
         // Revision 1 sends plain CBOR; revision 0 padded it (u16 or u8 padding length last).
-        let map = Value::decode(plaintext).or_else(|_| unpad16(plaintext)).or_else(|_| unpad8(plaintext))?;
-        if map.as_map().is_none() { return Err(Error::Malformed) }
-        let ctap = match map.get(3) {
+        // Definite-length CBOR is prefix-free, so one decode_prefix suffices for all 3 formats.
+        let (map, rest) = Value::decode_prefix(plaintext)?;
+        if !rest.is_empty() {
+            let valid16 = rest.len() >= 2
+                && u16::from_le_bytes([rest[rest.len() - 2], rest[rest.len() - 1]]) as usize + 2
+                    == rest.len();
+            let valid8 = !valid16 && rest[rest.len() - 1] as usize + 1 == rest.len();
+            if !valid16 && !valid8 {
+                return Err(Error::Malformed);
+            }
+        }
+        let mut m = map.into_map().ok_or(Error::Malformed)?;
+        let ctap = match take_int_key(&mut m, 3) {
             None => true,
             Some(f) => f.as_array().ok_or(Error::Malformed)?.iter().any(|v| v.as_text() == Some("ctap")),
         };
         if !ctap { return Err(Error::Rejected) }
-        let get_info = map.get(1).and_then(Value::as_bytes).ok_or(Error::Malformed)?.to_vec();
-        Ok(PostHandshake { get_info, offered_link: map.get(2).is_some() })
+        let offered_link = take_int_key(&mut m, 2).is_some();
+        let get_info = take_int_key(&mut m, 1).and_then(Value::into_bytes).ok_or(Error::Malformed)?;
+        Ok(PostHandshake { get_info, offered_link })
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        Value::Map(alloc::vec![
-            (Value::Uint(1), Value::bytes(&self.get_info)),
-            (Value::Uint(3), Value::Array(alloc::vec![Value::text("ctap")])),
-        ]).encode()
+        let mut out = Vec::with_capacity(1 + 1 + bytes_len(self.get_info.len()) + 7);
+        write_map_head(&mut out, 2);
+        write_uint(&mut out, 1);
+        write_bytes(&mut out, &self.get_info);
+        out.extend_from_slice(b"\x03\x81\x64ctap");
+        out
     }
-}
-
-fn unpad16(b: &[u8]) -> Result<Value> {
-    if b.len() < 2 { return Err(Error::Malformed) }
-    let pad = u16::from_le_bytes([b[b.len() - 2], b[b.len() - 1]]) as usize;
-    if pad + 2 > b.len() { return Err(Error::Malformed) }
-    Value::decode(&b[..b.len() - pad - 2])
-}
-
-fn unpad8(b: &[u8]) -> Result<Value> {
-    let pad = *b.last().ok_or(Error::Malformed)? as usize;
-    if pad + 1 > b.len() { return Err(Error::Malformed) }
-    Value::decode(&b[..b.len() - pad - 1])
 }
 
 /// The type byte in front of every frame after the post-handshake message.

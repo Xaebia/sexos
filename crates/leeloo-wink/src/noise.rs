@@ -7,7 +7,9 @@
 //! ("N"); and the PSK comes from the QR secret and the Bluetooth advert, so only the phone
 //! that both saw the screen and is in radio range can finish the handshake.
 
-use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
+#[cfg(test)]
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::Aes256Gcm;
 use alloc::vec::Vec;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
@@ -123,6 +125,31 @@ impl Noise {
         let k = &self.k;
         self.cipher.get_or_insert_with(|| Aes256Gcm::new(k.into()))
     }
+    fn encrypt_empty_and_hash(&mut self) -> Result<[u8; 16]> {
+        let (nonce, next_n) = self.peek_nonce()?;
+        let aad = self.h;
+        let tag = self.cipher()
+            .encrypt_in_place_detached((&nonce).into(), &aad, &mut [])
+            .map_err(|_| Error::Crypto)?;
+        let tag_bytes: [u8; 16] = tag.into();
+        self.n = next_n;
+        self.mix_hash(&tag_bytes);
+        Ok(tag_bytes)
+    }
+    fn decrypt_empty_and_hash(&mut self, ciphertext: &[u8]) -> Result<()> {
+        if ciphertext.len() != 16 {
+            return Err(Error::Malformed);
+        }
+        let (nonce, next_n) = self.peek_nonce()?;
+        let aad = self.h;
+        self.cipher()
+            .decrypt_in_place_detached((&nonce).into(), &aad, &mut [], ciphertext.into())
+            .map_err(|_| Error::Crypto)?;
+        self.n = next_n;
+        self.mix_hash(ciphertext);
+        Ok(())
+    }
+    #[cfg(test)]
     fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
         let (nonce, next_n) = self.peek_nonce()?;
         let aad = self.h;
@@ -133,6 +160,7 @@ impl Noise {
         self.mix_hash(&c);
         Ok(c)
     }
+    #[cfg(test)]
     fn decrypt_and_hash(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
         let (nonce, next_n) = self.peek_nonce()?;
         let aad = self.h;
@@ -163,15 +191,25 @@ impl Initiator {
     /// `identity` is the key whose public half went into the QR code; `ephemeral` is fresh
     /// randomness for this attempt. Returns the first message to send through the tunnel.
     pub fn start(psk: &[u8; 32], identity: SecretKey, ephemeral: SecretKey) -> (Initiator, Vec<u8>) {
+        let id_pub = public_point(&identity);
+        Self::start_with_pub(psk, identity, &id_pub, ephemeral)
+    }
+
+    pub(crate) fn start_with_pub(
+        psk: &[u8; 32],
+        identity: SecretKey,
+        identity_pub: &Point,
+        ephemeral: SecretKey,
+    ) -> (Initiator, Vec<u8>) {
         let mut noise = Noise::new(Pattern::KNpsk0);
         noise.mix_hash(&[1]); // prologue: QR handshake
-        noise.mix_hash(&public_point(&identity));
+        noise.mix_hash(identity_pub);
         noise.mix_key_and_hash(psk);
         let e = public_point(&ephemeral);
         noise.mix_hash(&e);
         noise.mix_key(&e);
-        let tag = noise.encrypt_and_hash(&[]).expect("AES-GCM seals empty payload at nonce 0");
-        let mut msg = Vec::with_capacity(65 + tag.len());
+        let tag = noise.encrypt_empty_and_hash().expect("AES-GCM seals empty payload at nonce 0");
+        let mut msg = Vec::with_capacity(RESPONSE_LEN);
         msg.extend_from_slice(&e);
         msg.extend_from_slice(&tag);
         (Initiator { noise, ephemeral, identity }, msg)
@@ -184,10 +222,13 @@ impl Initiator {
         let peer = parse_point(peer_bytes)?;
         self.noise.mix_hash(peer_bytes);
         self.noise.mix_key(peer_bytes);
-        self.noise.mix_key(&ecdh(&self.ephemeral, &peer));
-        self.noise.mix_key(&ecdh(&self.identity, &peer));
-        let p = self.noise.decrypt_and_hash(&response[65..])?;
-        if !p.is_empty() { return Err(Error::Malformed) }
+        let mut ss1 = ecdh(&self.ephemeral, &peer);
+        self.noise.mix_key(&ss1);
+        ss1.zeroize();
+        let mut ss2 = ecdh(&self.identity, &peer);
+        self.noise.mix_key(&ss2);
+        ss2.zeroize();
+        self.noise.decrypt_empty_and_hash(&response[65..])?;
         let (mut write, mut read) = self.noise.split();
         let crypter = Crypter::new(read, write);
         read.zeroize();
@@ -208,14 +249,32 @@ pub fn respond(psk: &[u8; 32], initiator_identity: &Point, ephemeral: SecretKey,
     noise.mix_key(peer_bytes);
     let peer = parse_point(peer_bytes)?;
     let identity = parse_point(initiator_identity)?;
-    let p = noise.decrypt_and_hash(ciphertext)?;
-    if !p.is_empty() { return Err(Error::Malformed) }
+    if ciphertext.len() != 16 {
+        // Preserve error semantics: non-16-byte ciphertext fails AEAD/malformed check.
+        if ciphertext.len() < 16 {
+            return Err(Error::Crypto);
+        }
+        let mut tmp = ciphertext[..ciphertext.len() - 16].to_vec();
+        let (nonce, next_n) = noise.peek_nonce()?;
+        let aad = noise.h;
+        let tag = &ciphertext[ciphertext.len() - 16..];
+        let res = noise.cipher().decrypt_in_place_detached((&nonce).into(), &aad, &mut tmp, tag.into());
+        tmp.zeroize();
+        res.map_err(|_| Error::Crypto)?;
+        noise.n = next_n;
+        return Err(Error::Malformed);
+    }
+    noise.decrypt_empty_and_hash(ciphertext)?;
     let e = public_point(&ephemeral);
     noise.mix_hash(&e);
     noise.mix_key(&e);
-    noise.mix_key(&ecdh(&ephemeral, &peer));
-    noise.mix_key(&ecdh(&ephemeral, &identity));
-    let tag = noise.encrypt_and_hash(&[])?;
+    let mut ss1 = ecdh(&ephemeral, &peer);
+    noise.mix_key(&ss1);
+    ss1.zeroize();
+    let mut ss2 = ecdh(&ephemeral, &identity);
+    noise.mix_key(&ss2);
+    ss2.zeroize();
+    let tag = noise.encrypt_empty_and_hash()?;
     let mut out = Vec::with_capacity(RESPONSE_LEN);
     out.extend_from_slice(&e);
     out.extend_from_slice(&tag);
@@ -259,42 +318,75 @@ impl Crypter {
         c
     }
 
-    pub fn encrypt(&mut self, message: &[u8]) -> Result<Vec<u8>> {
+    /// Encrypts `message` into a reusable buffer `out` (cleared first, zero per-frame allocs once sized).
+    pub fn encrypt_into(&mut self, message: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let nonce = frame_nonce(self.write_n)?;
         let next_n = self.write_n.checked_add(1).ok_or(Error::TooLarge)?;
         let padded_len = message.len().checked_add(1).ok_or(Error::TooLarge)?.div_ceil(32) * 32;
         let total_len = padded_len.checked_add(16).ok_or(Error::TooLarge)?;
-        let mut out = Vec::with_capacity(total_len);
+        out.clear();
+        out.reserve(total_len);
         out.extend_from_slice(message);
         out.resize(padded_len, 0);
         out[padded_len - 1] = (padded_len - message.len() - 1) as u8;
         let tag = self.write
-            .encrypt_in_place_detached((&nonce).into(), &[], &mut out)
+            .encrypt_in_place_detached((&nonce).into(), &[], out)
             .map_err(|_| {
                 out.zeroize();
+                out.clear();
                 Error::Crypto
             })?;
         out.extend_from_slice(&tag);
         self.write_n = next_n;
+        Ok(())
+    }
+
+    pub fn encrypt(&mut self, message: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.encrypt_into(message, &mut out)?;
         Ok(out)
     }
 
-    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+    /// Decrypts `ciphertext` into a reusable buffer `out` (cleared first, zero per-frame allocs once sized).
+    pub fn decrypt_into(&mut self, ciphertext: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let nonce = frame_nonce(self.read_n)?;
         let next_n = self.read_n.checked_add(1).ok_or(Error::TooLarge)?;
-        let mut p = self.read
-            .decrypt((&nonce).into(), ciphertext)
-            .map_err(|_| Error::Crypto)?;
+        if ciphertext.len() < 16 {
+            return Err(Error::Crypto);
+        }
+        let ct_len = ciphertext.len() - 16;
+        let (ct, tag) = ciphertext.split_at(ct_len);
+        out.clear();
+        out.reserve(ct_len);
+        out.extend_from_slice(ct);
+        if self.read
+            .decrypt_in_place_detached((&nonce).into(), &[], out, tag.into())
+            .is_err()
+        {
+            out.zeroize();
+            out.clear();
+            return Err(Error::Crypto);
+        }
         self.read_n = next_n;
-        let pad = *p.last().ok_or(Error::Malformed)? as usize;
-        if pad + 1 > p.len() {
-            p.zeroize();
+        let pad = match out.last() {
+            Some(&p) => p as usize,
+            None => return Err(Error::Malformed),
+        };
+        if pad + 1 > out.len() {
+            out.zeroize();
+            out.clear();
             return Err(Error::Malformed);
         }
-        let msg_len = p.len() - pad - 1;
-        p[msg_len..].zeroize();
-        p.truncate(msg_len);
-        Ok(p)
+        let msg_len = out.len() - pad - 1;
+        out[msg_len..].zeroize();
+        out.truncate(msg_len);
+        Ok(())
+    }
+
+    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.decrypt_into(ciphertext, &mut out)?;
+        Ok(out)
     }
 }
 

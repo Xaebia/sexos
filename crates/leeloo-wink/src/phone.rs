@@ -4,9 +4,10 @@
 //! answers makeCredential and getAssertion with PRF. Not for real use: its keys are in
 //! ordinary memory and its randomness is derived from a seed.
 
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
-use p256::ecdsa::signature::Signer;
+use p256::ecdsa::signature::DigestSigner;
 use p256::SecretKey;
 use sha2::{Digest, Sha256};
 
@@ -18,12 +19,19 @@ use crate::noise::{self, Crypter};
 use crate::webauthn::{AuthData, PublicKey, FLAG_AT, FLAG_BE, FLAG_BS, FLAG_UP, FLAG_UV};
 use crate::{Error, Result};
 
-struct Credential { id: Vec<u8>, rp_id_hash: [u8; 32], key: SecretKey, cred_random: [u8; 32], user_id: Vec<u8> }
+/// Pre-encoded CBOR for `{1: ["FIDO_2_0", "FIDO_2_1"], 2: ["prf"], 3: h'5e'*16}`.
+const PHONE_GET_INFO_CBOR: &[u8] = b"\xA3\x01\x82\x68FIDO_2_0\x68FIDO_2_1\x02\x81\x63prf\x03\x50\x5e\x5e\x5e\x5e\x5e\x5e\x5e\x5e\x5e\x5e\x5e\x5e\x5e\x5e\x5e\x5e";
+
+struct Credential { id: Vec<u8>, key: SecretKey, cred_random: [u8; 32], user_id: Vec<u8> }
 
 pub struct Phone {
     seed: [u8; 32],
     counter: u64,
     creds: Vec<Credential>,
+    /// O(log N) zero-alloc lookup by `rp_id_hash` then `credential_id` -> index in `creds`.
+    cred_index: BTreeMap<[u8; 32], BTreeMap<Vec<u8>, usize>>,
+    /// First credential index per `rp_id_hash` (for empty `allow` list).
+    rp_first: BTreeMap<[u8; 32], usize>,
     /// Whether the person approves (Face ID passes) when asked.
     pub approve: bool,
     /// Report a signature counter (most synced passkeys send 0).
@@ -34,7 +42,17 @@ pub struct Phone {
 
 impl Phone {
     pub fn new(seed: [u8; 32]) -> Phone {
-        Phone { seed, counter: 0, creds: Vec::new(), approve: true, counts: false, sign_count: 0, session: None }
+        Phone {
+            seed,
+            counter: 0,
+            creds: Vec::new(),
+            cred_index: BTreeMap::new(),
+            rp_first: BTreeMap::new(),
+            approve: true,
+            counts: false,
+            sign_count: 0,
+            session: None,
+        }
     }
 
     fn random(&mut self) -> [u8; 32] {
@@ -68,12 +86,7 @@ impl Phone {
         let psk: [u8; 32] = crate::kdf::derive(&qr.secret, advert_plain, crate::kdf::Purpose::Psk);
         let eph = self.key();
         let (mut session, response) = noise::respond(&psk, &qr.identity, eph, msg)?;
-        let info = Value::Map(vec![
-            (Value::Uint(1), Value::Array(vec![Value::text("FIDO_2_0"), Value::text("FIDO_2_1")])),
-            (Value::Uint(2), Value::Array(vec![Value::text("prf")])),
-            (Value::Uint(3), Value::bytes(&[0x5E; 16])),
-        ]).encode();
-        let post = session.crypter.encrypt(&PostHandshake { get_info: info, offered_link: false }.encode())?;
+        let post = session.crypter.encrypt(&PostHandshake { get_info: PHONE_GET_INFO_CBOR.to_vec(), offered_link: false }.encode())?;
         self.session = Some((qr, session.crypter));
         Ok((response, post))
     }
@@ -85,9 +98,7 @@ impl Phone {
         match plain.split_first() {
             Some((0, _)) => { self.session = None; Ok(None) }
             Some((1, cmd)) => {
-                let reply = self.ctap(cmd);
-                let mut framed = vec![1u8];
-                framed.extend_from_slice(&reply);
+                let framed = self.ctap_framed(cmd);
                 let (_, crypter) = self.session.as_mut().unwrap();
                 Ok(Some(crypter.encrypt(&framed)?))
             }
@@ -95,13 +106,13 @@ impl Phone {
         }
     }
 
-    fn ctap(&mut self, cmd: &[u8]) -> Vec<u8> {
+    fn ctap_framed(&mut self, cmd: &[u8]) -> Vec<u8> {
         let r = match cmd.split_first() {
             Some((&ctap::MAKE_CREDENTIAL, body)) => self.make_credential(body),
             Some((&ctap::GET_ASSERTION, body)) => self.get_assertion(body),
             _ => Err(0x01), // CTAP1_ERR_INVALID_COMMAND
         };
-        r.unwrap_or_else(|code| vec![code])
+        r.unwrap_or_else(|code| vec![1u8, code])
     }
 
     fn make_credential(&mut self, body: &[u8]) -> core::result::Result<Vec<u8>, u8> {
@@ -114,8 +125,14 @@ impl Phone {
         if !self.approve { return Err(0x27) } // CTAP2_ERR_OPERATION_DENIED
         let rp_id_hash: [u8; 32] = Sha256::digest(rp_id.as_bytes()).into();
         if let Some(ex) = m.get(5).and_then(Value::as_array) {
-            if ex.iter().any(|d| d.get_text("id").and_then(Value::as_bytes).is_some_and(|id| self.creds.iter().any(|c| c.id == id && c.rp_id_hash == rp_id_hash))) {
-                return Err(0x19); // CTAP2_ERR_CREDENTIAL_EXCLUDED
+            for d in ex {
+                if let Some(id) = d.get_text("id").and_then(Value::as_bytes) {
+                    // Range query avoids allocating Vec<u8> per lookup if we check via key;
+                    // or use a small BTreeMap key check.
+                    if self.has_cred(&rp_id_hash, id) {
+                        return Err(0x19); // CTAP2_ERR_CREDENTIAL_EXCLUDED
+                    }
+                }
             }
         }
         let key = self.key();
@@ -129,34 +146,69 @@ impl Phone {
             credential: Some((id.clone(), public)),
         }.encode();
         let _ = cdh; // "none" attestation: nothing is signed at creation
-        self.creds.push(Credential { id, rp_id_hash, key, cred_random, user_id });
-        Ok(Attestation { fmt: "none".into(), auth_data, prf_enabled: true }.encode_reply())
+        let idx = self.creds.len();
+        self.rp_first.entry(rp_id_hash).or_insert(idx);
+        self.cred_index.entry(rp_id_hash).or_default().entry(id.clone()).or_insert(idx);
+        self.creds.push(Credential { id, key, cred_random, user_id });
+        let mut out = vec![1u8];
+        Attestation { fmt: "none".into(), auth_data, prf_enabled: true }.encode_reply_into(&mut out);
+        Ok(out)
+    }
+
+    #[inline]
+    fn find_cred(&self, rp_id_hash: &[u8; 32], id: &[u8]) -> Option<usize> {
+        self.cred_index.get(rp_id_hash)?.get(id).copied()
+    }
+
+    #[inline]
+    fn has_cred(&self, rp_id_hash: &[u8; 32], id: &[u8]) -> bool {
+        self.find_cred(rp_id_hash, id).is_some()
     }
 
     fn get_assertion(&mut self, body: &[u8]) -> core::result::Result<Vec<u8>, u8> {
         let m = Value::decode(body).map_err(|_| 0x12u8)?;
         let rp_id = m.get(1).and_then(Value::as_text).ok_or(0x14u8)?;
-        let cdh = m.get(2).and_then(Value::as_bytes).ok_or(0x14u8)?.to_vec();
+        let cdh = m.get(2).and_then(Value::as_bytes).ok_or(0x14u8)?;
         let rp_id_hash: [u8; 32] = Sha256::digest(rp_id.as_bytes()).into();
-        let allow: Vec<Vec<u8>> = m.get(3).and_then(Value::as_array).map(|a| {
-            a.iter().filter_map(|d| d.get_text("id").and_then(Value::as_bytes).map(<[u8]>::to_vec)).collect()
-        }).unwrap_or_default();
-        let idx = self.creds.iter().position(|c| c.rp_id_hash == rp_id_hash && (allow.is_empty() || allow.contains(&c.id))).ok_or(0x2Eu8)?; // NO_CREDENTIALS
+        let idx = match m.get(3).and_then(Value::as_array) {
+            Some(a) if !a.is_empty() => {
+                let mut best: Option<usize> = None;
+                for d in a {
+                    if let Some(id) = d.get_text("id").and_then(Value::as_bytes) {
+                        if let Some(found) = self.find_cred(&rp_id_hash, id) {
+                            best = Some(match best {
+                                Some(cur) => cur.min(found),
+                                None => found,
+                            });
+                        }
+                    }
+                }
+                best.ok_or(0x2Eu8)?
+            }
+            _ => *self.rp_first.get(&rp_id_hash).ok_or(0x2Eu8)?,
+        };
         if !self.approve { return Err(0x27) }
-        let salt = m.get(4).and_then(|e| e.get_text("prf")).and_then(|p| p.get_text("eval")).and_then(|e| e.get_text("first")).and_then(Value::as_bytes).map(<[u8]>::to_vec);
+        let salt = m.get(4)
+            .and_then(|e| e.get_text("prf"))
+            .and_then(|p| p.get_text("eval"))
+            .and_then(|e| e.get_text("first"))
+            .and_then(Value::as_bytes);
         let count = self.next_count();
         let c = &self.creds[idx];
         let auth_data = AuthData { rp_id_hash, flags: FLAG_UP | FLAG_UV | FLAG_BE | FLAG_BS, sign_count: count, credential: None }.encode();
-        let mut msg = auth_data.clone();
-        msg.extend_from_slice(&cdh);
-        let sig: p256::ecdsa::Signature = p256::ecdsa::SigningKey::from(&c.key).sign(&msg);
-        Ok(Assertion {
+        let mut digest = Sha256::new();
+        digest.update(&auth_data);
+        digest.update(cdh);
+        let sig: p256::ecdsa::Signature = p256::ecdsa::SigningKey::from(&c.key).sign_digest(digest);
+        let mut out = vec![1u8];
+        Assertion {
             credential_id: c.id.clone(),
             auth_data,
             signature: sig.to_der().as_bytes().to_vec(),
             user_handle: Some(c.user_id.clone()),
-            prf: salt.map(|s| hmac_sha256(&c.cred_random, &[&s])),
-        }.encode_reply())
+            prf: salt.map(|s| hmac_sha256(&c.cred_random, &[s])),
+        }.encode_reply_into(&mut out);
+        Ok(out)
     }
 
     fn next_count(&mut self) -> u32 {
