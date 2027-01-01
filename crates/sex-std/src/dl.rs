@@ -77,14 +77,13 @@ impl Drop for Loaded {
 }
 
 static LIBRARIES: Mutex<Vec<Weak<Loaded>>> = Mutex::new(Vec::new());
-static PROVIDED: Mutex<Vec<(Vec<u8>, usize)>> = Mutex::new(Vec::new());
+static PROVIDED: Mutex<std::collections::BTreeMap<Vec<u8>, usize>> = Mutex::new(std::collections::BTreeMap::new());
 fn libraries() -> std::sync::MutexGuard<'static, Vec<Weak<Loaded>>> { LIBRARIES.lock().unwrap_or_else(|e| e.into_inner()) }
 
 /// Gives libraries loaded from now on the symbol `name` at `address`: a function or
 /// data of this program that its plugins call.
 pub fn provide(name: &str, address: usize) {
-    let mut all = PROVIDED.lock().unwrap_or_else(|e| e.into_inner());
-    match all.iter_mut().find(|(n, _)| n == name.as_bytes()) { Some(entry) => entry.1 = address, None => all.push((name.as_bytes().to_vec(), address)) }
+    PROVIDED.lock().unwrap_or_else(|e| e.into_inner()).insert(name.as_bytes().to_vec(), address);
 }
 
 /// Where an import lives: this library's exports for programs, what the program
@@ -114,9 +113,9 @@ fn import(name: &[u8]) -> Option<usize> {
         b"strlen" => return Some(strlen as *const () as usize),
         _ => {}
     }
-    // SAFETY: the table is read-only data of this library, one address per name.
-    if let Some(i) = HOST_NAMES.iter().position(|n| *n == name) { return Some(unsafe { __sex_std_host[i] }); }
-    if let Some((_, at)) = PROVIDED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(n, _)| n == name) { return Some(*at); }
+    // SAFETY: the table is read-only data of this library, sorted by build.rs, one address per name.
+    if let Ok(i) = HOST_NAMES.binary_search(&name) { return Some(unsafe { __sex_std_host[i] }); }
+    if let Some(&at) = PROVIDED.lock().unwrap_or_else(|e| e.into_inner()).get(name) { return Some(at); }
     libraries().iter().filter_map(Weak::upgrade).find_map(|l| l.export(name))
 }
 
@@ -194,7 +193,7 @@ fn load(name: &str, file: &[u8]) -> io::Result<Arc<Loaded>> {
     }
     // Every relocation's value, worked out before any is written: a refused one leaves
     // nothing half done that could run.
-    let mut fixes: Vec<(usize, usize)> = Vec::new();
+    let mut fixes: Vec<(usize, usize)> = Vec::with_capacity(lib.dynamic.relocation_hint());
     let mut missing: Option<String> = None;
     lib.dynamic.relocations(image, &lib.layout, |at, fix| {
         let own_tls = |symbol: u32| -> Result<usize, crate::elf_so::Error> {

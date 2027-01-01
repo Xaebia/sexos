@@ -11,17 +11,66 @@ pub fn split(line: &[u8]) -> Vec<Vec<u8>> {
     let mut word: Option<Vec<u8>> = None;
     let mut quoted = false;
     let mut i = 0;
-    while i < line.len() {
+    let len = line.len();
+    while i < len {
         let b = line[i];
-        match b {
-            b'"' => { quoted = !quoted; word.get_or_insert_with(Vec::new); }
-            b'\\' if quoted && matches!(line.get(i + 1), Some(b'"' | b'\\')) => { i += 1; word.get_or_insert_with(Vec::new).push(line[i]); }
-            b' ' | b'\t' | b'\n' | b'\r' if !quoted => { if let Some(w) = word.take() { words.push(w); } }
-            _ => word.get_or_insert_with(Vec::new).push(b),
+        if !quoted {
+            match b {
+                b' ' | b'\t' | b'\n' | b'\r' => {
+                    if let Some(w) = word.take() {
+                        words.push(w);
+                    }
+                    i += 1;
+                    while i < len && matches!(line[i], b' ' | b'\t' | b'\n' | b'\r') {
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    quoted = true;
+                    word.get_or_insert_with(Vec::new);
+                    i += 1;
+                }
+                _ => {
+                    let start = i;
+                    i += 1;
+                    while i < len && !matches!(line[i], b'"' | b' ' | b'\t' | b'\n' | b'\r') {
+                        i += 1;
+                    }
+                    match word.as_mut() {
+                        Some(w) => w.extend_from_slice(&line[start..i]),
+                        None => word = Some(line[start..i].to_vec()),
+                    }
+                }
+            }
+        } else {
+            match b {
+                b'"' => {
+                    quoted = false;
+                    word.get_or_insert_with(Vec::new);
+                    i += 1;
+                }
+                b'\\' if matches!(line.get(i + 1), Some(b'"' | b'\\')) => {
+                    i += 1;
+                    word.get_or_insert_with(Vec::new).push(line[i]);
+                    i += 1;
+                }
+                _ => {
+                    let start = i;
+                    i += 1;
+                    while i < len && line[i] != b'"' && line[i] != b'\\' {
+                        i += 1;
+                    }
+                    match word.as_mut() {
+                        Some(w) => w.extend_from_slice(&line[start..i]),
+                        None => word = Some(line[start..i].to_vec()),
+                    }
+                }
+            }
         }
-        i += 1;
     }
-    if let Some(w) = word { words.push(w); }
+    if let Some(w) = word {
+        words.push(w);
+    }
     words
 }
 
@@ -29,17 +78,36 @@ pub fn split(line: &[u8]) -> Vec<Vec<u8>> {
 /// a tab, a line end or a quote is put in quotes, with `\"` and `\\` inside them.
 /// What a program uses to start another (`std::process::Command`).
 pub fn join(words: &[&[u8]]) -> Vec<u8> {
-    let mut line = Vec::new();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut cap = words.len().saturating_sub(1);
+    for w in words {
+        cap = cap.saturating_add(w.len());
+    }
+    let mut line = Vec::with_capacity(cap);
     for (i, word) in words.iter().enumerate() {
-        if i > 0 { line.push(b' '); }
+        if i > 0 {
+            line.push(b' ');
+        }
         if !word.is_empty() && !word.iter().any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'"')) {
             line.extend_from_slice(word);
             continue;
         }
         line.push(b'"');
-        for &b in word.iter() {
-            if b == b'"' || b == b'\\' { line.push(b'\\'); }
-            line.push(b);
+        let mut start = 0;
+        for (j, &b) in word.iter().enumerate() {
+            if b == b'"' || b == b'\\' {
+                if j > start {
+                    line.extend_from_slice(&word[start..j]);
+                }
+                line.push(b'\\');
+                line.push(b);
+                start = j + 1;
+            }
+        }
+        if start < word.len() {
+            line.extend_from_slice(&word[start..]);
         }
         line.push(b'"');
     }

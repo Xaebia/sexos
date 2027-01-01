@@ -59,7 +59,7 @@ impl Vt {
         if let Some(&last) = bytes.last() { self.after_cr = last == b'\r'; }
         // The terminal's answers are input, as from a real terminal.
         let replies = self.screen.take_replies();
-        if !replies.is_empty() { PENDING.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&replies); }
+        if !replies.is_empty() { PENDING.lock().unwrap_or_else(|e| e.into_inner()).write_slice(&replies); }
     }
     fn resize(&mut self, w: usize, h: usize) {
         self.size = (w.max(32), h.max(32));
@@ -84,7 +84,7 @@ impl Vt {
 struct Console {
     vt: Option<Box<Vt>>,
     /// What the window shows (when it is a console): the newest output.
-    text: Vec<u8>,
+    text: crate::ring::TextWindow,
     /// The line each stream is gathering for the serial record.
     lines: [Vec<u8>; 2],
     opened: bool,
@@ -92,7 +92,7 @@ struct Console {
     closed: bool,
 }
 
-static CONSOLE: Mutex<Console> = Mutex::new(Console { vt: None, text: Vec::new(), lines: [Vec::new(), Vec::new()], opened: false, closed: false });
+static CONSOLE: Mutex<Console> = Mutex::new(Console { vt: None, text: crate::ring::TextWindow::new(), lines: [Vec::new(), Vec::new()], opened: false, closed: false });
 static mut WINDOW: Option<Window> = None;
 /// Set once the program has the window for itself.
 static TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -135,18 +135,15 @@ impl Console {
         self.opened = true;
         if let Some(vt) = self.vt.as_mut() { vt.draw(); return; }
         let cap = SHOWN as usize - 64;
-        if self.text.len() > cap {
-            // Keep whole lines.
-            let cut = self.text.len() - cap;
-            let at = self.text[cut..].iter().position(|b| *b == b'\n').map_or(cut, |p| cut + p + 1);
-            self.text.drain(..at);
-        }
-        window_mut().show(&self.text);
+        self.text.trim_to_cap(cap);
+        window_mut().show(self.text.as_slice());
     }
     fn record(&mut self, stream: usize) {
-        let line = std::mem::take(&mut self.lines[stream]);
-        let text = String::from_utf8_lossy(&line);
-        if stream == 0 { sex_pdx::serial_record!("[std.out] {}", text); } else { sex_pdx::serial_record!("[std.err] {}", text); }
+        {
+            let text = String::from_utf8_lossy(&self.lines[stream]);
+            if stream == 0 { sex_pdx::serial_record!("[std.out] {}", text); } else { sex_pdx::serial_record!("[std.err] {}", text); }
+        }
+        self.lines[stream].clear();
     }
 }
 
@@ -301,8 +298,24 @@ pub(crate) fn write(stream: usize, bytes: &[u8]) {
         _ => {}
     }
     let Ok(mut c) = CONSOLE.lock() else { return };
-    for &b in bytes {
-        if b == b'\n' { c.record(stream); } else if c.lines[stream].len() < 400 { c.lines[stream].push(b); } else { c.record(stream); c.lines[stream].push(b); }
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let nl = rest.iter().position(|&b| b == b'\n');
+        let mut seg = match nl { Some(p) => &rest[..p], None => rest };
+        while !seg.is_empty() {
+            if c.lines[stream].len() >= 400 {
+                c.record(stream);
+            }
+            let take = seg.len().min(400 - c.lines[stream].len());
+            c.lines[stream].extend_from_slice(&seg[..take]);
+            seg = &seg[take..];
+        }
+        if let Some(p) = nl {
+            c.record(stream);
+            rest = &rest[p + 1..];
+        } else {
+            break;
+        }
     }
     if hidden() { return; }
     if !taken() && attached() { drop(c); relay_write(bytes); return; }
@@ -310,17 +323,17 @@ pub(crate) fn write(stream: usize, bytes: &[u8]) {
         // The first escape sequence: from here on the window is a terminal, starting
         // with what was printed before.
         let mut vt = Vt::new();
-        let before = core::mem::take(&mut c.text);
+        let before = c.text.take_all();
         vt.feed(&before);
         c.vt = Some(vt);
     }
-    match c.vt.as_mut() { Some(vt) => vt.feed(bytes), None => c.text.extend_from_slice(bytes) }
+    match c.vt.as_mut() { Some(vt) => vt.feed(bytes), None => c.text.push_bytes(bytes) }
     c.show();
 }
 
 /// Echo of typed input, through the terminal when there is one.
 fn echo(c: &mut Console, bytes: &[u8]) {
-    match c.vt.as_mut() { Some(vt) => vt.feed(bytes), None => c.text.extend_from_slice(bytes) }
+    match c.vt.as_mut() { Some(vt) => vt.feed(bytes), None => c.text.push_bytes(bytes) }
     c.show();
 }
 
@@ -331,7 +344,7 @@ pub(crate) fn flush() {
 }
 
 /// Typed lines not yet read (whole lines, or what is left of one).
-static PENDING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static PENDING: Mutex<crate::ring::ByteRing> = Mutex::new(crate::ring::ByteRing::new());
 /// The line being typed: echoed, not yet ended with Enter.
 static TYPING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
@@ -346,22 +359,23 @@ pub(crate) fn read(out: &mut [u8]) -> usize {
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if pending.is_empty() && !taken() && attached() {
         if closed() { return 0; }
-        let mut got = vec![0u8; out.len().clamp(1, sex_pdx::console_relay::INPUT_BYTES)];
-        let n = relay_read(&mut got, true);
-        if n == 0 { return 0; }
-        pending.extend_from_slice(&got[..n]);
+        if !out.is_empty() {
+            let want = out.len().min(sex_pdx::console_relay::INPUT_BYTES);
+            return relay_read(&mut out[..want], true);
+        }
+        let mut one = [0u8; 1];
+        let n = relay_read(&mut one, true);
+        if n > 0 { pending.write_slice(&one[..n]); }
+        return 0;
     }
     if pending.is_empty() {
         if let Ok(mut c) = CONSOLE.lock() { c.show(); }
         loop {
             if closed() { return 0; }
-            if let Some(line) = take(window_mut().next()) { *pending = line; break; }
+            if let Some(line) = take(window_mut().next()) { pending.replace_with(line); break; }
         }
     }
-    let n = out.len().min(pending.len());
-    out[..n].copy_from_slice(&pending[..n]);
-    pending.drain(..n);
-    n
+    pending.read_into(out)
 }
 
 fn closed() -> bool { CONSOLE.lock().map(|c| c.closed).unwrap_or(true) }
@@ -386,10 +400,7 @@ pub(crate) fn read_shared(out: &mut [u8]) -> Option<usize> {
     use sex_pdx::console_relay as r;
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if !pending.is_empty() {
-        let n = out.len().min(pending.len());
-        out[..n].copy_from_slice(&pending[..n]);
-        pending.drain(..n);
-        return Some(n);
+        return Some(pending.read_into(out));
     }
     drop(pending);
     let want = out.len().min(r::INPUT_BYTES);
@@ -416,12 +427,12 @@ pub(crate) fn input_ready() -> bool {
     if attached() {
         let mut got = [0u8; 512];
         let n = relay_read(&mut got, false);
-        pending.extend_from_slice(&got[..n]);
+        pending.write_slice(&got[..n]);
         return n > 0 || closed();
     }
     if let Ok(mut c) = CONSOLE.lock() { if !c.opened { c.show(); } }
     while let Some(event) = window_mut().poll() {
-        if let Some(line) = take(event) { *pending = line; return true; }
+        if let Some(line) = take(event) { pending.replace_with(line); return true; }
         if closed() { return true; }
     }
     false

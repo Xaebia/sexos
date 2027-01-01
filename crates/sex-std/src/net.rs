@@ -9,7 +9,6 @@
 //! Bytes that have arrived but not been read wait in the socket, which is how
 //! `peek` and `poll` know what is ready.
 use sex_app::net::{direct, Error as NetError, IpAddr};
-use std::collections::VecDeque;
 use std::os::hermit::hermit_abi::{self as abi, errno};
 use std::sync::Mutex;
 
@@ -26,9 +25,11 @@ struct State {
     receive_timeout: Option<u64>,
     send_timeout: Option<u64>,
     /// Stream bytes that arrived and have not been read.
-    inbox: VecDeque<u8>,
-    /// A datagram looked at but not taken.
-    datagram: Option<(Vec<u8>, IpAddr, u16)>,
+    inbox: crate::ring::ByteRing,
+    /// A datagram looked at but not taken: (len in `dgram_buf`, peer ip, peer port).
+    datagram: Option<(usize, IpAddr, u16)>,
+    /// Reusable 64 KiB receive buffer for UDP datagrams (allocated lazily once).
+    dgram_buf: Vec<u8>,
     /// A connection `poll` found on a listener, kept for `accept`.
     pending: Option<(direct::Socket, IpAddr, u16)>,
     peer_closed: bool,
@@ -154,7 +155,7 @@ pub(crate) fn socket(domain: i32, kind: i32, _protocol: i32) -> Result<Sock, i32
     if base != abi::SOCK_STREAM && base != abi::SOCK_DGRAM { return Err(-errno::EPROTOTYPE); }
     Ok(Sock { family: domain, kind: base, state: Mutex::new(State {
         socket: None, role: Role::Fresh, local_port: 0, peer: None, nonblocking: kind & abi::SOCK_NONBLOCK != 0,
-        receive_timeout: None, send_timeout: None, inbox: VecDeque::new(), datagram: None, pending: None,
+        receive_timeout: None, send_timeout: None, inbox: crate::ring::ByteRing::new(), datagram: None, dgram_buf: Vec::new(), pending: None,
         peer_closed: false, read_shut: false, write_shut: false, error: 0, options: Vec::new(), tls: false,
     }) })
 }
@@ -252,20 +253,42 @@ pub(crate) unsafe fn accept(sock: &Sock, addr: *mut abi::sockaddr, len: *mut abi
     Ok(new)
 }
 
-/// Reads stream bytes into the socket's inbox: false when none had come.
-fn fill(st: &mut State) -> Result<bool, i32> {
+// Per-thread 16 KiB receive scratch buffer so `fill` avoids zeroing 16 KiB on the
+// stack on every small stream read or poll check.
+thread_local! {
+    static RX_SCRATCH: core::cell::RefCell<Vec<u8>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+fn fill_with(st: &mut State, buf: &mut [u8]) -> Result<bool, i32> {
     let Some(s) = st.socket.as_ref() else { return Err(-errno::ENOTCONN) };
-    let mut buf = [0u8; 16 * 1024];
-    let n = s.receive(&mut buf).map_err(errno_of)?;
-    if n > 0 { st.inbox.extend(&buf[..n]); return Ok(true); }
+    let n = s.receive(buf).map_err(errno_of)?;
+    if n > 0 { st.inbox.write_slice(&buf[..n]); return Ok(true); }
     // Bytes can land between the two calls, so a closed peer gets one last read.
     if matches!(s.state(), Ok(direct::State::PeerClosed | direct::State::Closed) | Err(_)) {
-        let n = s.receive(&mut buf).map_err(errno_of)?;
-        st.inbox.extend(&buf[..n]);
+        let n = s.receive(buf).map_err(errno_of)?;
+        st.inbox.write_slice(&buf[..n]);
         if n == 0 { st.peer_closed = true; }
         return Ok(n > 0);
     }
     Ok(false)
+}
+
+/// Reads stream bytes into the socket's inbox: false when none had come.
+fn fill(st: &mut State) -> Result<bool, i32> {
+    let mut result = None;
+    let _ = RX_SCRATCH.try_with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            if buf.is_empty() { buf.resize(16 * 1024, 0); }
+            result = Some(fill_with(st, &mut buf));
+        }
+    });
+    match result {
+        Some(r) => r,
+        None => {
+            let mut buf = [0u8; 16 * 1024];
+            fill_with(st, &mut buf)
+        }
+    }
 }
 
 pub(crate) fn recv(sock: &Sock, out: &mut [u8], peek: bool) -> isize {
@@ -290,9 +313,7 @@ pub(crate) fn recv(sock: &Sock, out: &mut [u8], peek: bool) -> isize {
             if let Err(e) = fill(st) { return Some(Err(e)); }
         }
         if st.inbox.is_empty() { return (st.peer_closed || st.read_shut || out.is_empty()).then_some(Ok(0)); }
-        let n = out.len().min(st.inbox.len());
-        for (i, b) in st.inbox.iter().take(n).enumerate() { out[i] = *b; }
-        if !peek { st.inbox.drain(..n); }
+        let n = if peek { st.inbox.peek_at(0, out) } else { st.inbox.read_into(out) };
         Some(Ok(n))
     });
     match r { Ok(n) => n as isize, Err(e) => e as isize }
@@ -395,14 +416,16 @@ pub(crate) fn send_to(sock: &Sock, bytes: &[u8], ip: &IpAddr, port: u16) -> isiz
 /// Takes the next datagram into `st.datagram` if none is held: false when none has
 /// come. A connected socket drops datagrams from anyone but its peer.
 fn next_datagram(st: &mut State) -> Result<bool, i32> {
+    if st.datagram.is_some() { return Ok(true); }
+    if st.dgram_buf.is_empty() {
+        st.dgram_buf.resize(65536, 0);
+    }
     while st.datagram.is_none() {
-        let mut buf = vec![0u8; 65536];
         let Some(s) = st.socket.as_ref() else { return Err(-errno::EINVAL) };
-        match s.receive_from(&mut buf).map_err(errno_of)? {
+        match s.receive_from(&mut st.dgram_buf).map_err(errno_of)? {
             Some((n, ip, port)) => {
                 if st.peer.is_some_and(|p| p != (ip, port)) { continue; }
-                buf.truncate(n);
-                st.datagram = Some((buf, ip, port));
+                st.datagram = Some((n, ip, port));
             }
             None => return Ok(false),
         }
@@ -423,10 +446,10 @@ pub(crate) fn recv_from(sock: &Sock, out: &mut [u8], peek: bool) -> Result<(usiz
             Ok(false) => return None,
             Err(e) => return Some(Err(e)),
         }
-        let (data, ip, port) = st.datagram.as_ref()?;
-        let n = out.len().min(data.len());
-        out[..n].copy_from_slice(&data[..n]);
-        let answer = (n, *ip, *port);
+        let (len, ip, port) = st.datagram?;
+        let n = out.len().min(len);
+        out[..n].copy_from_slice(&st.dgram_buf[..n]);
+        let answer = (n, ip, port);
         if !peek { st.datagram = None; }
         Some(Ok(answer))
     })
@@ -517,27 +540,33 @@ pub(crate) fn ready(sock: &Sock, events: i16) -> i16 { ready_hinted(sock, events
 /// does not, and then each socket is asked on its own as before.
 static BATCH_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
-/// One look at many sockets' flows through the network service, in one call: for each
-/// socket its `READY_*` bits, or None where it has no flow yet (or the service could
-/// not say). Fewer than two flows are not worth the call.
-pub(crate) fn hints(socks: &[&Sock]) -> Vec<Option<u8>> {
+/// One look at many sockets' flows through the network service, in one call: writes each
+/// socket's `READY_*` bits into `out` (zero heap allocations). Fewer than two flows are
+/// not worth the call.
+pub(crate) fn hints_into(socks: &[std::sync::Arc<Sock>], out: &mut [Option<u8>]) {
     use sex_pdx::web as w;
-    let mut out = vec![None; socks.len()];
-    if !BATCH_READY.load(core::sync::atomic::Ordering::Relaxed) { return out; }
-    let mut flows = Vec::new();
-    let mut at = Vec::new();
-    for (i, s) in socks.iter().enumerate() {
-        if flows.len() == w::READY_MAX { break; }
-        if let Some(f) = s.state().socket.as_ref().map(|x| x.flow()) { flows.push(f); at.push(i); }
+    out.fill(None);
+    if !BATCH_READY.load(core::sync::atomic::Ordering::Relaxed) || socks.len() < 2 {
+        return;
     }
-    if flows.len() < 2 { return out; }
-    let mut bits = vec![0u8; flows.len()];
-    match direct::ready(&flows, &mut bits) {
-        Ok(()) => for (k, i) in at.into_iter().enumerate() { out[i] = Some(bits[k]); },
+    let mut flows = [0u8; w::READY_MAX];
+    let mut at = [0usize; w::READY_MAX];
+    let mut n = 0usize;
+    for (i, s) in socks.iter().enumerate() {
+        if n == w::READY_MAX || i >= out.len() { break; }
+        if let Some(f) = s.state().socket.as_ref().map(|x| x.flow()) {
+            flows[n] = f;
+            at[n] = i;
+            n += 1;
+        }
+    }
+    if n < 2 { return; }
+    let mut bits = [0u8; w::READY_MAX];
+    match direct::ready(&flows[..n], &mut bits[..n]) {
+        Ok(()) => for k in 0..n { out[at[k]] = Some(bits[k]); },
         Err(NetError::Failed) => BATCH_READY.store(false, core::sync::atomic::Ordering::Relaxed),
         Err(_) => {}
     }
-    out
 }
 
 /// `ready`, skipping the service calls a `hints` answer says would find nothing.

@@ -37,6 +37,8 @@
 pub mod path;
 pub mod args;
 pub mod elf_so;
+pub mod fd_table;
+pub mod ring;
 #[cfg(target_os = "hermit")]
 mod console;
 #[cfg(target_os = "hermit")]

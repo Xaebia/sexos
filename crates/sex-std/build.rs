@@ -27,6 +27,8 @@ fn host_symbols() {
             if name != "_start" && !names.iter().any(|n| n == name) { names.push(name.to_string()); }
         }
     }
+    // Sorted lexicographically so `dl.rs` can resolve host symbols with O(log N) binary_search.
+    names.sort();
     // The addresses come from an assembly table, not from `extern` declarations: a
     // second declaration of a function this crate defines, with another signature, is
     // an error for the Cranelift backend (the compiler on SexOS), and assembly names a
