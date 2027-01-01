@@ -10,7 +10,14 @@ use crate::math::{Vec2, Vec3};
 use crate::mesh::{edge_key, AttrDomain, Face, Mesh};
 use crate::print_prep;
 use crate::scene::{Image, Material, Scene};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use std::sync::OnceLock;
+
+/// Bit-exact 256-entry sRGB u8 -> linear f32 lookup table (avoids 3*W*H `powf(2.4)` calls).
+fn srgb_u8_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
+}
 
 /// Mesh resolution preset for [`photo_to_mesh`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -263,10 +270,13 @@ pub fn photo_to_mesh(
     }
 
     // 7. Build watertight, strictly manifold two-sided closed mesh.
+    let used_count = is_used.iter().filter(|&&b| b).count();
     let mut mesh = Mesh::new();
+    mesh.positions.reserve(used_count * 2);
+    mesh.faces.reserve(fg_count * 4 + (gw + gh) * 8);
     let mut front_id = vec![u32::MAX; vw * vh];
     let mut back_id = vec![u32::MAX; vw * vh];
-    let mut point_colors: Vec<[f32; 4]> = Vec::new();
+    let mut point_colors: Vec<[f32; 4]> = Vec::with_capacity(used_count * 2);
     let mut vert_uv = vec![Vec2::ZERO; vw * vh];
 
     for vy in 0..vh {
@@ -403,38 +413,53 @@ pub fn photo_to_scene(
 
 fn resample_rgba(w: usize, h: usize, rgba: &[u8], gw: usize, gh: usize) -> Vec<[u8; 4]> {
     let mut out = vec![[0u8; 4]; gw * gh];
+    let x_map: Vec<(usize, usize, f32)> = (0..gw)
+        .map(|gx| {
+            let fx = (gx as f32 + 0.5) * w as f32 / gw as f32 - 0.5;
+            let x0 = fx.floor().clamp(0.0, (w - 1) as f32) as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+            (x0 * 4, x1 * 4, tx)
+        })
+        .collect();
+    let stride = w * 4;
     for gy in 0..gh {
         let fy = (gy as f32 + 0.5) * h as f32 / gh as f32 - 0.5;
         let y0 = fy.floor().clamp(0.0, (h - 1) as f32) as usize;
         let y1 = (y0 + 1).min(h - 1);
         let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-        for gx in 0..gw {
-            let fx = (gx as f32 + 0.5) * w as f32 / gw as f32 - 0.5;
-            let x0 = fx.floor().clamp(0.0, (w - 1) as f32) as usize;
-            let x1 = (x0 + 1).min(w - 1);
-            let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-            let px = |x: usize, y: usize| -> [f32; 4] {
-                let i = (y * w + x) * 4;
-                [rgba[i] as f32, rgba[i + 1] as f32, rgba[i + 2] as f32, rgba[i + 3] as f32]
-            };
-            let (a, b, c, d) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
+        let ity = 1.0 - ty;
+        let r0 = &rgba[y0 * stride..(y0 + 1) * stride];
+        let r1 = &rgba[y1 * stride..(y1 + 1) * stride];
+        let dst_row = &mut out[gy * gw..(gy + 1) * gw];
+        for (gx, &(ox0, ox1, tx)) in x_map.iter().enumerate() {
+            let itx = 1.0 - tx;
             let mut dst = [0u8; 4];
             for k in 0..4 {
-                let v = (a[k] * (1.0 - tx) + b[k] * tx) * (1.0 - ty)
-                    + (c[k] * (1.0 - tx) + d[k] * tx) * ty;
-                dst[k] = v.round().clamp(0.0, 255.0) as u8;
+                let top = r0[ox0 + k] as f32 * itx + r0[ox1 + k] as f32 * tx;
+                let bot = r1[ox0 + k] as f32 * itx + r1[ox1 + k] as f32 * tx;
+                dst[k] = (top * ity + bot * ty).round().clamp(0.0, 255.0) as u8;
             }
-            out[gy * gw + gx] = dst;
+            dst_row[gx] = dst;
         }
     }
     out
 }
 
-fn color_dist(a: [u8; 4], b: [u8; 4]) -> f32 {
+#[inline]
+fn color_dist_sq_f32(a: [u8; 4], b: [f32; 3]) -> f32 {
+    let dr = a[0] as f32 - b[0];
+    let dg = a[1] as f32 - b[1];
+    let db = a[2] as f32 - b[2];
+    0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db
+}
+
+#[inline]
+fn color_dist_sq(a: [u8; 4], b: [u8; 4]) -> f32 {
     let dr = a[0] as f32 - b[0] as f32;
     let dg = a[1] as f32 - b[1] as f32;
     let db = a[2] as f32 - b[2] as f32;
-    (0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db).sqrt()
+    0.299 * dr * dr + 0.587 * dg * dg + 0.114 * db * db
 }
 
 fn segment_foreground(grid: &[[u8; 4]], gw: usize, gh: usize) -> Result<Vec<bool>, String> {
@@ -448,7 +473,7 @@ fn segment_foreground(grid: &[[u8; 4]], gw: usize, gh: usize) -> Result<Vec<bool
     }
 
     // Opaque photo: border-seeded background color/edge matting.
-    let mut border_coords = Vec::new();
+    let mut border_coords = Vec::with_capacity((gw + gh) * 2);
     for x in 0..gw {
         border_coords.push((x, 0));
         if gh > 1 {
@@ -463,86 +488,111 @@ fn segment_foreground(grid: &[[u8; 4]], gw: usize, gh: usize) -> Result<Vec<bool
     }
 
     // Collect up to 8 representative border background colors via farthest-first sampling.
-    let mut palette = vec![grid[0]];
+    let mut palette: Vec<[f32; 3]> = Vec::with_capacity(8);
+    palette.push([grid[0][0] as f32, grid[0][1] as f32, grid[0][2] as f32]);
+    let mut min_d2: Vec<f32> = border_coords
+        .iter()
+        .map(|&(x, y)| color_dist_sq_f32(grid[y * gw + x], palette[0]))
+        .collect();
     for _ in 0..7 {
         let mut best_c = None;
-        let mut best_d = 12.0f32;
-        for &(x, y) in &border_coords {
-            let p = grid[y * gw + x];
-            let d = palette.iter().map(|&c| color_dist(p, c)).fold(f32::INFINITY, f32::min);
-            if d > best_d {
-                best_d = d;
-                best_c = Some(p);
+        let mut best_d2 = 144.0f32; // 12.0^2
+        for (bi, &(x, y)) in border_coords.iter().enumerate() {
+            let d2 = min_d2[bi];
+            if d2 > best_d2 {
+                best_d2 = d2;
+                best_c = Some(grid[y * gw + x]);
             }
         }
         match best_c {
-            Some(c) => palette.push(c),
+            Some(c) => {
+                let cf = [c[0] as f32, c[1] as f32, c[2] as f32];
+                palette.push(cf);
+                for (bi, &(x, y)) in border_coords.iter().enumerate() {
+                    min_d2[bi] = min_d2[bi].min(color_dist_sq_f32(grid[y * gw + x], cf));
+                }
+            }
             None => break,
         }
     }
 
-    let palette_dist = |p: [u8; 4]| -> f32 {
-        palette.iter().map(|&c| color_dist(p, c)).fold(f32::INFINITY, f32::min)
+    let palette_dist_sq = |p: [u8; 4]| -> f32 {
+        let mut best = f32::INFINITY;
+        for &c in &palette {
+            let d2 = color_dist_sq_f32(p, c);
+            if d2 < best {
+                best = d2;
+            }
+        }
+        best
     };
-    let mut border_dists: Vec<f32> = border_coords
-        .iter()
-        .map(|&(x, y)| palette_dist(grid[y * gw + x]))
-        .collect();
-    border_dists.sort_by(|a, b| a.total_cmp(b));
-    let spread = border_dists[(border_dists.len() * 85 / 100).min(border_dists.len() - 1)];
+    let mut border_dists_sq = min_d2;
+    border_dists_sq.sort_by(|a, b| a.total_cmp(b));
+    let spread = border_dists_sq[(border_dists_sq.len() * 85 / 100).min(border_dists_sq.len() - 1)].sqrt();
     let thresh = (spread * 2.4 + 22.0).clamp(18.0, 68.0);
+    let thresh_sq = thresh * thresh;
+    let seed_thresh_sq = (thresh * 1.15) * (thresh * 1.15);
+    let relax_thresh_sq = (thresh * 1.45) * (thresh * 1.45);
+    const STEP_THRESH_SQ: f32 = 14.0 * 14.0;
+    // grad = (gx^2 + gy^2).sqrt() * 0.25 <= 34.0  <=>  gx^2 + gy^2 <= (34.0 * 4.0)^2
+    const GRAD_RAW_SQ_MAX: f32 = (34.0 * 4.0) * (34.0 * 4.0);
 
-    // Sobel gradient magnitude on luminance.
-    let lum = |x: usize, y: usize| -> f32 {
-        let p = grid[y * gw + x];
-        0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32
-    };
-    let mut grad = vec![0.0f32; gw * gh];
+    // Precompute luminance once, then squared Sobel gradient magnitude (no sqrt).
+    let lum: Vec<f32> = grid
+        .iter()
+        .map(|p| 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32)
+        .collect();
+    let mut grad_raw_sq = vec![0.0f32; gw * gh];
     for y in 1..gh.saturating_sub(1) {
+        let r0 = &lum[(y - 1) * gw..y * gw];
+        let r1 = &lum[y * gw..(y + 1) * gw];
+        let r2 = &lum[(y + 1) * gw..(y + 2) * gw];
+        let g_row = &mut grad_raw_sq[y * gw..(y + 1) * gw];
         for x in 1..gw.saturating_sub(1) {
-            let gx = -lum(x - 1, y - 1) + lum(x + 1, y - 1)
-                - 2.0 * lum(x - 1, y)
-                + 2.0 * lum(x + 1, y)
-                - lum(x - 1, y + 1)
-                + lum(x + 1, y + 1);
-            let gy = -lum(x - 1, y - 1) - 2.0 * lum(x, y - 1) - lum(x + 1, y - 1)
-                + lum(x - 1, y + 1)
-                + 2.0 * lum(x, y + 1)
-                + lum(x + 1, y + 1);
-            grad[y * gw + x] = (gx * gx + gy * gy).sqrt() * 0.25;
+            let gx = -r0[x - 1] + r0[x + 1] - 2.0 * r1[x - 1] + 2.0 * r1[x + 1] - r2[x - 1] + r2[x + 1];
+            let gy = -r0[x - 1] - 2.0 * r0[x] - r0[x + 1] + r2[x - 1] + 2.0 * r2[x] + r2[x + 1];
+            g_row[x] = gx * gx + gy * gy;
         }
     }
 
     let mut visited_bg = vec![false; gw * gh];
-    let mut q = VecDeque::new();
+    let mut q = VecDeque::with_capacity(gw * gh / 2);
     for &(x, y) in &border_coords {
         let idx = y * gw + x;
-        if palette_dist(grid[idx]) <= thresh * 1.15 && !visited_bg[idx] {
+        if !visited_bg[idx] && palette_dist_sq(grid[idx]) <= seed_thresh_sq {
             visited_bg[idx] = true;
-            q.push_back((x, y));
+            q.push_back(idx);
         }
     }
 
-    while let Some((x, y)) = q.pop_front() {
-        let cur_px = grid[y * gw + x];
-        let nbrs = [
-            (x > 0).then(|| (x - 1, y)),
-            (x + 1 < gw).then(|| (x + 1, y)),
-            (y > 0).then(|| (x, y - 1)),
-            (y + 1 < gh).then(|| (x, y + 1)),
-        ];
-        for n in nbrs.into_iter().flatten() {
-            let ni = n.1 * gw + n.0;
+    while let Some(idx) = q.pop_front() {
+        let cur_px = grid[idx];
+        let x = idx % gw;
+        let y = idx / gw;
+        let mut try_nbr = |ni: usize| {
             if visited_bg[ni] {
-                continue;
+                return;
             }
             let np = grid[ni];
-            let pd = palette_dist(np);
-            let step = color_dist(cur_px, np);
-            if pd <= thresh || (step <= 14.0 && grad[ni] <= 34.0 && pd <= thresh * 1.45) {
+            let pd2 = palette_dist_sq(np);
+            if pd2 <= thresh_sq
+                || (pd2 <= relax_thresh_sq && grad_raw_sq[ni] <= GRAD_RAW_SQ_MAX && color_dist_sq(cur_px, np) <= STEP_THRESH_SQ)
+            {
                 visited_bg[ni] = true;
-                q.push_back(n);
+                q.push_back(ni);
             }
+        };
+        if x > 0 {
+            try_nbr(idx - 1);
+        }
+        if x + 1 < gw {
+            try_nbr(idx + 1);
+        }
+        if y > 0 {
+            try_nbr(idx - gw);
+        }
+        if y + 1 < gh {
+            try_nbr(idx + gw);
         }
     }
 
@@ -552,15 +602,18 @@ fn segment_foreground(grid: &[[u8; 4]], gw: usize, gh: usize) -> Result<Vec<bool
 
     // Guard if border flood consumed almost the entire image (e.g. uniform photo).
     if count < total / 40 {
-        let mut max_d = 0.0f32;
-        let dists: Vec<f32> = grid.iter().map(|&p| {
-            let d = palette_dist(p);
-            max_d = max_d.max(d);
-            d
-        }).collect();
-        if max_d >= 12.0 {
-            let cut = max_d * 0.35;
-            fg = dists.iter().map(|&d| d > cut).collect();
+        let mut max_d2 = 0.0f32;
+        let dists_sq: Vec<f32> = grid
+            .iter()
+            .map(|&p| {
+                let d2 = palette_dist_sq(p);
+                max_d2 = max_d2.max(d2);
+                d2
+            })
+            .collect();
+        if max_d2 >= 144.0 {
+            let cut_sq = max_d2 * (0.35 * 0.35);
+            fg = dists_sq.iter().map(|&d2| d2 > cut_sq).collect();
         } else {
             // Nearly uniform photo: centered elliptic subject inset from border.
             for y in 0..gh {
@@ -577,45 +630,53 @@ fn segment_foreground(grid: &[[u8; 4]], gw: usize, gh: usize) -> Result<Vec<bool
 }
 
 fn morphological_cleanup(fg: &mut Vec<bool>, gw: usize, gh: usize) {
-    let dilate = |src: &[bool]| -> Vec<bool> {
-        let mut dst = src.to_vec();
+    let dilate_into = |src: &[bool], dst: &mut [bool]| {
+        dst.copy_from_slice(src);
         for y in 0..gh {
+            let rb = y * gw;
             for x in 0..gw {
-                if src[y * gw + x] {
+                let i = rb + x;
+                if src[i] {
                     continue;
                 }
-                let hit = (x > 0 && src[y * gw + x - 1])
-                    || (x + 1 < gw && src[y * gw + x + 1])
-                    || (y > 0 && src[(y - 1) * gw + x])
-                    || (y + 1 < gh && src[(y + 1) * gw + x]);
+                let hit = (x > 0 && src[i - 1])
+                    || (x + 1 < gw && src[i + 1])
+                    || (y > 0 && src[i - gw])
+                    || (y + 1 < gh && src[i + gw]);
                 if hit {
-                    dst[y * gw + x] = true;
+                    dst[i] = true;
                 }
             }
         }
-        dst
     };
-    let erode = |src: &[bool]| -> Vec<bool> {
-        let mut dst = vec![false; gw * gh];
+    let erode_into = |src: &[bool], dst: &mut [bool]| {
+        dst.fill(false);
         for y in 0..gh {
+            let rb = y * gw;
             for x in 0..gw {
-                if !src[y * gw + x] {
+                let i = rb + x;
+                if !src[i] {
                     continue;
                 }
-                let ok = (x == 0 || src[y * gw + x - 1])
-                    && (x + 1 == gw || src[y * gw + x + 1])
-                    && (y == 0 || src[(y - 1) * gw + x])
-                    && (y + 1 == gh || src[(y + 1) * gw + x]);
-                dst[y * gw + x] = ok;
+                let ok = (x == 0 || src[i - 1])
+                    && (x + 1 == gw || src[i + 1])
+                    && (y == 0 || src[i - gw])
+                    && (y + 1 == gh || src[i + gw]);
+                dst[i] = ok;
             }
         }
-        dst
     };
 
     // Closing (fill 1px holes), then opening (drop 1px isolated specks) if mask is sizable.
     let initial = fg.iter().filter(|&&b| b).count();
-    let closed = erode(&dilate(fg));
-    let opened = dilate(&erode(&closed));
+    let n = gw * gh;
+    let mut buf_a = vec![false; n];
+    let mut closed = vec![false; n];
+    let mut opened = vec![false; n];
+    dilate_into(fg, &mut buf_a);
+    erode_into(&buf_a, &mut closed);
+    erode_into(&closed, &mut buf_a);
+    dilate_into(&buf_a, &mut opened);
     if opened.iter().filter(|&&b| b).count() >= (initial / 4).max(4) {
         *fg = opened;
     } else {
@@ -623,32 +684,47 @@ fn morphological_cleanup(fg: &mut Vec<bool>, gw: usize, gh: usize) {
     }
 
     // Keep significant connected components (>= 1/16 of largest component).
-    let mut comp_id = vec![0usize; gw * gh];
+    let mut comp_id = vec![0usize; n];
     let mut sizes = vec![0usize];
-    let mut q = VecDeque::new();
-    for start in 0..(gw * gh) {
+    let mut q = VecDeque::with_capacity(n / 4);
+    for start in 0..n {
         if !fg[start] || comp_id[start] != 0 {
             continue;
         }
         let cid = sizes.len();
         comp_id[start] = cid;
         let mut sz = 0usize;
-        q.push_back((start % gw, start / gw));
-        while let Some((x, y)) = q.pop_front() {
+        q.push_back(start);
+        while let Some(idx) = q.pop_front() {
             sz += 1;
-            for (nx, ny) in [
-                (x > 0).then(|| (x - 1, y)),
-                (x + 1 < gw).then(|| (x + 1, y)),
-                (y > 0).then(|| (x, y - 1)),
-                (y + 1 < gh).then(|| (x, y + 1)),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let ni = ny * gw + nx;
+            let x = idx % gw;
+            let y = idx / gw;
+            if x > 0 {
+                let ni = idx - 1;
                 if fg[ni] && comp_id[ni] == 0 {
                     comp_id[ni] = cid;
-                    q.push_back((nx, ny));
+                    q.push_back(ni);
+                }
+            }
+            if x + 1 < gw {
+                let ni = idx + 1;
+                if fg[ni] && comp_id[ni] == 0 {
+                    comp_id[ni] = cid;
+                    q.push_back(ni);
+                }
+            }
+            if y > 0 {
+                let ni = idx - gw;
+                if fg[ni] && comp_id[ni] == 0 {
+                    comp_id[ni] = cid;
+                    q.push_back(ni);
+                }
+            }
+            if y + 1 < gh {
+                let ni = idx + gw;
+                if fg[ni] && comp_id[ni] == 0 {
+                    comp_id[ni] = cid;
+                    q.push_back(ni);
                 }
             }
         }
@@ -665,42 +741,43 @@ fn morphological_cleanup(fg: &mut Vec<bool>, gw: usize, gh: usize) {
     // Condition mask for strict 2-manifoldness:
     // Resolve 2x2 diagonal checkerboard pinches so every vertex neighborhood is
     // 4-connected and every foreground boundary is a set of simple closed loops.
+    let mut in_2x2 = buf_a;
     for _ in 0..8 {
         let mut changed = false;
-        let mut in_2x2 = vec![false; gw * gh];
+        in_2x2.fill(false);
         for y in 0..gh.saturating_sub(1) {
+            let r0 = y * gw;
+            let r1 = r0 + gw;
             for x in 0..gw.saturating_sub(1) {
-                if fg[y * gw + x]
-                    && fg[y * gw + x + 1]
-                    && fg[(y + 1) * gw + x]
-                    && fg[(y + 1) * gw + x + 1]
-                {
-                    in_2x2[y * gw + x] = true;
-                    in_2x2[y * gw + x + 1] = true;
-                    in_2x2[(y + 1) * gw + x] = true;
-                    in_2x2[(y + 1) * gw + x + 1] = true;
+                if fg[r0 + x] && fg[r0 + x + 1] && fg[r1 + x] && fg[r1 + x + 1] {
+                    in_2x2[r0 + x] = true;
+                    in_2x2[r0 + x + 1] = true;
+                    in_2x2[r1 + x] = true;
+                    in_2x2[r1 + x + 1] = true;
                 }
             }
         }
-        for i in 0..(gw * gh) {
+        for i in 0..n {
             if fg[i] && !in_2x2[i] {
                 fg[i] = false;
                 changed = true;
             }
         }
         for y in 0..gh.saturating_sub(1) {
+            let r0 = y * gw;
+            let r1 = r0 + gw;
             for x in 0..gw.saturating_sub(1) {
-                let a = fg[y * gw + x];
-                let b = fg[y * gw + x + 1];
-                let c = fg[(y + 1) * gw + x];
-                let d = fg[(y + 1) * gw + x + 1];
+                let a = fg[r0 + x];
+                let b = fg[r0 + x + 1];
+                let c = fg[r1 + x];
+                let d = fg[r1 + x + 1];
                 if a && d && !b && !c {
-                    fg[y * gw + x + 1] = true;
-                    fg[(y + 1) * gw + x] = true;
+                    fg[r0 + x + 1] = true;
+                    fg[r1 + x] = true;
                     changed = true;
                 } else if !a && !d && b && c {
-                    fg[y * gw + x] = true;
-                    fg[(y + 1) * gw + x + 1] = true;
+                    fg[r0 + x] = true;
+                    fg[r1 + x + 1] = true;
                     changed = true;
                 }
             }
@@ -711,25 +788,26 @@ fn morphological_cleanup(fg: &mut Vec<bool>, gw: usize, gh: usize) {
     }
 }
 
-/// Exact 1D squared Euclidean distance transform (Felzenszwalb-Huttenlocher).
-fn edt_1d(f: &[f32], d: &mut [f32]) {
+/// Exact 1D squared Euclidean distance transform (Felzenszwalb-Huttenlocher),
+/// reusing caller-owned scratch buffers `v` and `z`.
+fn edt_1d(f: &[f32], d: &mut [f32], v: &mut [usize], z: &mut [f32]) {
     let n = f.len();
     if n == 0 {
         return;
     }
-    let mut v = vec![0usize; n];
-    let mut z = vec![0.0f32; n + 1];
     let mut k = 0usize;
     v[0] = 0;
     z[0] = f32::NEG_INFINITY;
     z[1] = f32::INFINITY;
 
     for q in 1..n {
+        let fq_q2 = f[q] + (q * q) as f32;
+        let qf = q as f32;
         let mut s;
         loop {
             let r = v[k];
-            let num = (f[q] + (q * q) as f32) - (f[r] + (r * r) as f32);
-            let den = 2.0 * (q as f32 - r as f32);
+            let num = fq_q2 - (f[r] + (r * r) as f32);
+            let den = 2.0 * (qf - r as f32);
             s = num / den;
             if s <= z[k] {
                 if k == 0 {
@@ -748,10 +826,11 @@ fn edt_1d(f: &[f32], d: &mut [f32]) {
 
     k = 0;
     for q in 0..n {
-        while z[k + 1] < q as f32 {
+        let qf = q as f32;
+        while z[k + 1] < qf {
             k += 1;
         }
-        let dq = q as f32 - v[k] as f32;
+        let dq = qf - v[k] as f32;
         d[q] = dq * dq + f[v[k]];
     }
 }
@@ -764,12 +843,18 @@ fn distance_transform(fg: &[bool], gw: usize, gh: usize) -> Vec<f32> {
     const INF: f32 = 1e12;
     let mut buf = vec![0.0f32; pw * ph];
     for y in 0..gh {
-        for x in 0..gw {
-            if fg[y * gw + x] {
-                buf[(y + 1) * pw + (x + 1)] = INF;
+        let src_row = &fg[y * gw..(y + 1) * gw];
+        let dst_row = &mut buf[(y + 1) * pw + 1..(y + 1) * pw + 1 + gw];
+        for (dst, &in_fg) in dst_row.iter_mut().zip(src_row) {
+            if in_fg {
+                *dst = INF;
             }
         }
     }
+
+    let max_n = pw.max(ph);
+    let mut v = vec![0usize; max_n];
+    let mut z = vec![0.0f32; max_n + 1];
 
     // Columns
     let mut col_in = vec![0.0f32; ph];
@@ -778,7 +863,7 @@ fn distance_transform(fg: &[bool], gw: usize, gh: usize) -> Vec<f32> {
         for y in 0..ph {
             col_in[y] = buf[y * pw + x];
         }
-        edt_1d(&col_in, &mut col_out);
+        edt_1d(&col_in, &mut col_out, &mut v[..ph], &mut z[..=ph]);
         for y in 0..ph {
             buf[y * pw + x] = col_out[y];
         }
@@ -787,49 +872,77 @@ fn distance_transform(fg: &[bool], gw: usize, gh: usize) -> Vec<f32> {
     // Rows
     let mut row_out = vec![0.0f32; pw];
     for y in 0..ph {
-        edt_1d(&buf[y * pw..(y + 1) * pw], &mut row_out);
+        edt_1d(&buf[y * pw..(y + 1) * pw], &mut row_out, &mut v[..pw], &mut z[..=pw]);
         buf[y * pw..(y + 1) * pw].copy_from_slice(&row_out);
     }
 
     let mut out = vec![0.0f32; gw * gh];
     for y in 0..gh {
-        for x in 0..gw {
-            out[y * gw + x] = buf[(y + 1) * pw + (x + 1)].max(0.0).sqrt();
+        let src_row = &buf[(y + 1) * pw + 1..(y + 1) * pw + 1 + gw];
+        let dst_row = &mut out[y * gw..(y + 1) * gw];
+        for (dst, &val) in dst_row.iter_mut().zip(src_row) {
+            *dst = val.max(0.0).sqrt();
         }
     }
     out
 }
 
 fn smooth_masked(field: &mut [f32], fg: &[bool], gw: usize, gh: usize, passes: usize) {
-    let mut tmp = field.to_vec();
+    let mut tmp = vec![0.0f32; gw * gh];
     for _ in 0..passes {
         for y in 0..gh {
+            let rb = y * gw;
+            let interior_y = y > 0 && y + 1 < gh;
             for x in 0..gw {
-                let i = y * gw + x;
+                let i = rb + x;
                 if !fg[i] {
                     tmp[i] = 0.0;
                     continue;
                 }
-                let mut sum = field[i] * 2.0;
-                let mut w = 2.0;
-                for (nx, ny) in [
-                    (x > 0).then(|| (x - 1, y)),
-                    (x + 1 < gw).then(|| (x + 1, y)),
-                    (y > 0).then(|| (x, y - 1)),
-                    (y + 1 < gh).then(|| (x, y + 1)),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    let ni = ny * gw + nx;
-                    if fg[ni] {
-                        sum += field[ni];
-                        w += 1.0;
-                    } else {
-                        w += 1.0; // zero outside boundary
+                if interior_y && x > 0 && x + 1 < gw {
+                    let mut sum = field[i] * 2.0;
+                    if fg[i - 1] {
+                        sum += field[i - 1];
                     }
+                    if fg[i + 1] {
+                        sum += field[i + 1];
+                    }
+                    if fg[i - gw] {
+                        sum += field[i - gw];
+                    }
+                    if fg[i + gw] {
+                        sum += field[i + gw];
+                    }
+                    tmp[i] = sum * (1.0 / 6.0);
+                } else {
+                    let mut sum = field[i] * 2.0;
+                    let mut w = 2.0f32;
+                    if x > 0 {
+                        if fg[i - 1] {
+                            sum += field[i - 1];
+                        }
+                        w += 1.0;
+                    }
+                    if x + 1 < gw {
+                        if fg[i + 1] {
+                            sum += field[i + 1];
+                        }
+                        w += 1.0;
+                    }
+                    if y > 0 {
+                        if fg[i - gw] {
+                            sum += field[i - gw];
+                        }
+                        w += 1.0;
+                    }
+                    if y + 1 < gh {
+                        if fg[i + gw] {
+                            sum += field[i + gw];
+                        }
+                        w += 1.0;
+                    }
+                    tmp[i] = sum / w;
                 }
-                tmp[i] = sum / w;
             }
         }
         field.copy_from_slice(&tmp);
@@ -847,42 +960,68 @@ fn smooth_boundary_contour(
 ) {
     let vw = gw + 1;
     let vh = gh + 1;
-    let cidx = |x: usize, y: usize| y * vw + x;
-    let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    let n_verts = vw * vh;
+    // Dense boundary adjacency (at most 2 neighbors needed; degree > 2 is marked >= 3).
+    let mut nbrs = vec![[0usize; 2]; n_verts];
+    let mut deg = vec![0u8; n_verts];
+    let mut add_edge = |a: usize, b: usize| {
+        let da = deg[a];
+        if (da as usize) < 2 {
+            nbrs[a][da as usize] = b;
+        }
+        deg[a] = da.saturating_add(1);
+        let db = deg[b];
+        if (db as usize) < 2 {
+            nbrs[b][db as usize] = a;
+        }
+        deg[b] = db.saturating_add(1);
+    };
     for cy in 0..gh {
+        let rb = cy * gw;
+        let vb0 = cy * vw;
+        let vb1 = vb0 + vw;
         for cx in 0..gw {
-            if !fg[cy * gw + cx] {
+            let ci = rb + cx;
+            if !fg[ci] {
                 continue;
             }
-            let edges = [
-                (cx == 0 || !fg[cy * gw + cx - 1], cidx(cx, cy), cidx(cx, cy + 1)),
-                (cx + 1 == gw || !fg[cy * gw + cx + 1], cidx(cx + 1, cy), cidx(cx + 1, cy + 1)),
-                (cy == 0 || !fg[(cy - 1) * gw + cx], cidx(cx, cy), cidx(cx + 1, cy)),
-                (cy + 1 == gh || !fg[(cy + 1) * gw + cx], cidx(cx, cy + 1), cidx(cx + 1, cy + 1)),
-            ];
-            for (rim, a, b) in edges {
-                if rim {
-                    adj.entry(a).or_default().push(b);
-                    adj.entry(b).or_default().push(a);
-                }
+            if cx == 0 || !fg[ci - 1] {
+                add_edge(vb0 + cx, vb1 + cx);
+            }
+            if cx + 1 == gw || !fg[ci + 1] {
+                add_edge(vb0 + cx + 1, vb1 + cx + 1);
+            }
+            if cy == 0 || !fg[ci - gw] {
+                add_edge(vb0 + cx, vb0 + cx + 1);
+            }
+            if cy + 1 == gh || !fg[ci + gw] {
+                add_edge(vb1 + cx, vb1 + cx + 1);
             }
         }
     }
 
+    let mut bverts: Vec<(usize, usize, usize)> = Vec::new();
+    for vi in 0..n_verts {
+        if is_boundary[vi] && deg[vi] == 2 {
+            bverts.push((vi, nbrs[vi][0], nbrs[vi][1]));
+        }
+    }
+    if bverts.is_empty() {
+        return;
+    }
+
+    let mut old_x = vec![0.0f32; n_verts];
+    let mut old_z = vec![0.0f32; n_verts];
     for lambda in [0.45f32, -0.32f32, 0.45f32, -0.32f32] {
-        let old_x = vx_pos.to_vec();
-        let old_z = vz_pos.to_vec();
-        for (&vi, nbrs) in &adj {
-            if !is_boundary[vi] || nbrs.len() != 2 {
-                continue;
-            }
-            let avg_x = 0.5 * (old_x[nbrs[0]] + old_x[nbrs[1]]);
-            let avg_z = 0.5 * (old_z[nbrs[0]] + old_z[nbrs[1]]);
+        old_x.copy_from_slice(vx_pos);
+        old_z.copy_from_slice(vz_pos);
+        for &(vi, n0, n1) in &bverts {
+            let avg_x = 0.5 * (old_x[n0] + old_x[n1]);
+            let avg_z = 0.5 * (old_z[n0] + old_z[n1]);
             vx_pos[vi] = old_x[vi] + lambda * (avg_x - old_x[vi]);
             vz_pos[vi] = old_z[vi] + lambda * (avg_z - old_z[vi]);
         }
     }
-    let _ = vh;
 }
 
 /// Deterministic seeded 2D value noise for subtle relief variation across takes.
@@ -922,65 +1061,136 @@ fn build_bleed_texture(
     gw: usize,
     gh: usize,
 ) -> Image {
-    let mut pixels = vec![[0.0f32; 4]; w * h];
-    let mut valid = vec![false; w * h];
+    let lut = srgb_u8_lut();
+    let n = w * h;
+    let mut pixels = vec![[0.0f32; 4]; n];
+    let mut valid = vec![false; n];
+    let x_to_gx: Vec<usize> = (0..w).map(|x| (x * gw / w).min(gw - 1)).collect();
     for y in 0..h {
         let gy = (y * gh / h).min(gh - 1);
+        let fg_row = &fg[gy * gw..(gy + 1) * gw];
+        let rb = y * w;
         for x in 0..w {
-            let gx = (x * gw / w).min(gw - 1);
-            let i = (y * w + x) * 4;
-            let linear = [
-                srgb_to_linear(rgba[i] as f32 / 255.0),
-                srgb_to_linear(rgba[i + 1] as f32 / 255.0),
-                srgb_to_linear(rgba[i + 2] as f32 / 255.0),
+            let pi = rb + x;
+            let i = pi * 4;
+            pixels[pi] = [
+                lut[rgba[i] as usize],
+                lut[rgba[i + 1] as usize],
+                lut[rgba[i + 2] as usize],
                 1.0,
             ];
-            let pi = y * w + x;
-            pixels[pi] = linear;
-            valid[pi] = fg[gy * gw + gx] && rgba[i + 3] >= 64;
+            valid[pi] = fg_row[x_to_gx[x]] && rgba[i + 3] >= 64;
         }
     }
 
-    // Dilate foreground colors outward into masked background pixels to avoid edge bleeding.
-    for _ in 0..6 {
-        let prev_px = pixels.clone();
-        let prev_ok = valid.clone();
-        let mut any = false;
-        for y in 0..h {
-            for x in 0..w {
-                let pi = y * w + x;
-                if prev_ok[pi] {
-                    continue;
-                }
-                let mut sum = [0.0f32; 3];
-                let mut cnt = 0.0f32;
-                for (nx, ny) in [
-                    (x > 0).then(|| (x - 1, y)),
-                    (x + 1 < w).then(|| (x + 1, y)),
-                    (y > 0).then(|| (x, y - 1)),
-                    (y + 1 < h).then(|| (x, y + 1)),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    let ni = ny * w + nx;
-                    if prev_ok[ni] {
-                        for c in 0..3 {
-                            sum[c] += prev_px[ni][c];
-                        }
-                        cnt += 1.0;
+    // Exact 6-pass synchronous frontier dilation: O(W*H + 6*perimeter) with zero full-image clones.
+    let mut frontier: Vec<usize> = Vec::with_capacity((w + h) * 2);
+    let mut queued = vec![false; n];
+    for y in 0..h {
+        let rb = y * w;
+        for x in 0..w {
+            let pi = rb + x;
+            if valid[pi] {
+                continue;
+            }
+            let touches = (x > 0 && valid[pi - 1])
+                || (x + 1 < w && valid[pi + 1])
+                || (y > 0 && valid[pi - w])
+                || (y + 1 < h && valid[pi + w]);
+            if touches {
+                queued[pi] = true;
+                frontier.push(pi);
+            }
+        }
+    }
+
+    let mut updates: Vec<(usize, [f32; 4])> = Vec::with_capacity(frontier.len());
+    let mut next_frontier: Vec<usize> = Vec::with_capacity(frontier.len());
+    for pass in 0..6 {
+        if frontier.is_empty() {
+            break;
+        }
+        updates.clear();
+        for &pi in &frontier {
+            let x = pi % w;
+            let y = pi / w;
+            let mut sum = [0.0f32; 3];
+            let mut cnt = 0.0f32;
+            if x > 0 && valid[pi - 1] {
+                let p = pixels[pi - 1];
+                sum[0] += p[0];
+                sum[1] += p[1];
+                sum[2] += p[2];
+                cnt += 1.0;
+            }
+            if x + 1 < w && valid[pi + 1] {
+                let p = pixels[pi + 1];
+                sum[0] += p[0];
+                sum[1] += p[1];
+                sum[2] += p[2];
+                cnt += 1.0;
+            }
+            if y > 0 && valid[pi - w] {
+                let p = pixels[pi - w];
+                sum[0] += p[0];
+                sum[1] += p[1];
+                sum[2] += p[2];
+                cnt += 1.0;
+            }
+            if y + 1 < h && valid[pi + w] {
+                let p = pixels[pi + w];
+                sum[0] += p[0];
+                sum[1] += p[1];
+                sum[2] += p[2];
+                cnt += 1.0;
+            }
+            if cnt > 0.0 {
+                let inv = 1.0 / cnt;
+                updates.push((pi, [sum[0] * inv, sum[1] * inv, sum[2] * inv, 1.0]));
+            }
+        }
+        if updates.is_empty() {
+            break;
+        }
+        next_frontier.clear();
+        let need_next = pass < 5;
+        for &(pi, col) in &updates {
+            pixels[pi] = col;
+            valid[pi] = true;
+            if need_next {
+                let x = pi % w;
+                let y = pi / w;
+                if x > 0 {
+                    let ni = pi - 1;
+                    if !valid[ni] && !queued[ni] {
+                        queued[ni] = true;
+                        next_frontier.push(ni);
                     }
                 }
-                if cnt > 0.0 {
-                    pixels[pi] = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt, 1.0];
-                    valid[pi] = true;
-                    any = true;
+                if x + 1 < w {
+                    let ni = pi + 1;
+                    if !valid[ni] && !queued[ni] {
+                        queued[ni] = true;
+                        next_frontier.push(ni);
+                    }
+                }
+                if y > 0 {
+                    let ni = pi - w;
+                    if !valid[ni] && !queued[ni] {
+                        queued[ni] = true;
+                        next_frontier.push(ni);
+                    }
+                }
+                if y + 1 < h {
+                    let ni = pi + w;
+                    if !valid[ni] && !queued[ni] {
+                        queued[ni] = true;
+                        next_frontier.push(ni);
+                    }
                 }
             }
         }
-        if !any {
-            break;
-        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
     }
 
     Image {

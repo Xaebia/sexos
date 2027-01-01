@@ -3,7 +3,7 @@
 //! reverse, set type/handles/radius/tilt), conversions (Curve to Mesh,
 //! Curve to Points, Fill Curve) and the curve field inputs.
 use super::attributes::{interp, AttrData, AttrType, Domain, Val};
-use super::curves::{Curves, BEZIER, CATMULL_ROM, HANDLE_ALIGN, HANDLE_AUTO, HANDLE_FREE, HANDLE_VECTOR, NURBS, POLY};
+use super::curves::{Curves, Evaluated, BEZIER, CATMULL_ROM, HANDLE_ALIGN, HANDLE_AUTO, HANDLE_FREE, HANDLE_VECTOR, NURBS, POLY};
 use super::eval::{anonymous_name, Ins, NodeCx, Outs, SocketValue};
 use super::field::{self, special, Cache, Ctx, Field, FieldNode};
 use super::nodes_geo::{anon_field, bools, ev, floats, ints, masked, vecs, write_attr};
@@ -11,7 +11,7 @@ use super::primitives;
 use super::{Component, Geometry, PointCloud};
 use crate::math::{Mat3, Quat, Vec3};
 use crate::mesh::{Face, Mesh};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 type Src = Vec<(usize, f32)>;
 
@@ -26,8 +26,21 @@ struct NewCurve {
 /// Rebuild `c`, replacing the curves that have a [`NewCurve`]; point
 /// attributes are interpolated from the sources, curve attributes kept.
 fn rebuild(c: &Curves, new: Vec<Option<NewCurve>>) -> Curves {
-    let mut out = Curves { attributes: c.attributes.clone(), ..Default::default() };
-    let mut pmap: Vec<Src> = Vec::new();
+    let total_pts: usize = new
+        .iter()
+        .enumerate()
+        .map(|(ci, n)| match n {
+            Some(n) => n.positions.len(),
+            None => c.points(ci).len(),
+        })
+        .sum();
+    let mut out = Curves {
+        positions: Vec::with_capacity(total_pts),
+        offsets: Vec::with_capacity(new.len() + 1),
+        attributes: c.attributes.clone(),
+    };
+    out.offsets.push(0);
+    let mut pmap: Vec<Src> = Vec::with_capacity(total_pts);
     let mut replaced = Vec::new();
     for (ci, n) in new.into_iter().enumerate() {
         match n {
@@ -37,8 +50,9 @@ fn rebuild(c: &Curves, new: Vec<Option<NewCurve>>) -> Curves {
                 replaced.push((ci, n.cyclic, n.ty));
             }
             None => {
-                for i in c.points(ci) {
-                    out.positions.push(c.positions[i]);
+                let r = c.points(ci);
+                out.positions.extend_from_slice(&c.positions[r.clone()]);
+                for i in r {
                     pmap.push(vec![(i, 1.0)]);
                 }
             }
@@ -48,10 +62,16 @@ fn rebuild(c: &Curves, new: Vec<Option<NewCurve>>) -> Curves {
     out.attributes.interp_domain(Domain::Point, &pmap);
     // Handle types do not interpolate.
     for name in ["handle_type_left", "handle_type_right"] {
-        if let Some(a) = out.attributes.get_mut(name) {
-            for (i, s) in pmap.iter().enumerate() {
-                let v = s.iter().max_by(|a, b| a.1.total_cmp(&b.1)).and_then(|x| c.attributes.get(name).map(|o| o.data.get(x.0))).unwrap_or(Val::Int(HANDLE_AUTO));
-                a.data.set(i, v);
+        if let Some(orig) = c.attributes.get(name) {
+            if let Some(a) = out.attributes.get_mut(name) {
+                for (i, s) in pmap.iter().enumerate() {
+                    let v = s
+                        .iter()
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .map(|x| orig.data.get(x.0))
+                        .unwrap_or(Val::Int(HANDLE_AUTO));
+                    a.data.set(i, v);
+                }
             }
         }
     }
@@ -62,19 +82,87 @@ fn rebuild(c: &Curves, new: Vec<Option<NewCurve>>) -> Curves {
     out
 }
 
-/// Sample curve `ci` at arc lengths.
-fn sample_lengths(c: &Curves, ci: usize, lengths: &[f32]) -> (Vec<Vec3>, Vec<Src>, Vec<Vec3>, Vec<Vec3>) {
-    let ev = c.evaluate(ci);
-    let mut p = Vec::with_capacity(lengths.len());
-    let mut s = Vec::with_capacity(lengths.len());
-    let mut t = Vec::new();
-    let mut n = Vec::new();
-    for &l in lengths {
-        let (pp, tt, nn) = ev.sample(l);
-        p.push(pp);
-        t.push(tt);
-        n.push(nn);
-        s.push(ev.sample_src(l));
+#[inline]
+fn sanitize_len(l: f32, total: f32) -> f32 {
+    if l.is_finite() { l.clamp(0.0, total) } else { 0.0 }
+}
+
+/// Sample an already-evaluated curve at monotonically non-decreasing arc lengths
+/// in a single O(M + N) cursor sweep (avoiding double evaluation and repeated
+/// binary searches). Computes tangents/normals only when `want_frames` is true.
+fn sample_evaluated_lengths(ev: &Evaluated, lengths: &[f32], want_frames: bool) -> (Vec<Vec3>, Vec<Src>, Vec<Vec3>, Vec<Vec3>) {
+    let m = lengths.len();
+    let mut p = Vec::with_capacity(m);
+    let mut s = Vec::with_capacity(m);
+    let mut t = if want_frames { Vec::with_capacity(m) } else { Vec::new() };
+    let mut n = if want_frames { Vec::with_capacity(m) } else { Vec::new() };
+    let np = ev.positions.len();
+    if np == 0 {
+        for _ in 0..m {
+            p.push(Vec3::ZERO);
+            s.push(Vec::new());
+            if want_frames {
+                t.push(Vec3::X);
+                n.push(Vec3::Z);
+            }
+        }
+        return (p, s, t, n);
+    }
+    if np == 1 {
+        let p0 = ev.positions[0];
+        let s0 = ev.src.first().map(|x| x.0);
+        let t0 = ev.tangents[0];
+        let n0 = ev.normals[0];
+        for _ in 0..m {
+            p.push(p0);
+            s.push(match s0 {
+                Some(i) => vec![(i, 1.0)],
+                None => Vec::new(),
+            });
+            if want_frames {
+                t.push(t0);
+                n.push(n0);
+            }
+        }
+        return (p, s, t, n);
+    }
+    let segs = if ev.cyclic { np } else { np - 1 };
+    let total = ev.total_length();
+    let has_src = !ev.src.is_empty();
+    let mut k = 0usize;
+    let mut prev_l = -1.0f32;
+    for &raw_l in lengths {
+        let l = sanitize_len(raw_l, total);
+        if l < prev_l {
+            k = ev.lengths.partition_point(|&x| x <= l).saturating_sub(1);
+            if k >= segs {
+                k = segs - 1;
+            }
+        } else {
+            while k + 1 < segs && ev.lengths[k + 1] <= l {
+                k += 1;
+            }
+        }
+        prev_l = l;
+        let (la, lb) = (ev.lengths[k], ev.lengths[k + 1]);
+        let f = if lb > la { ((l - la) / (lb - la)).clamp(0.0, 1.0) } else { 0.0 };
+        let j = if k + 1 < np { k + 1 } else { 0 };
+        p.push(ev.positions[k].lerp(ev.positions[j], f));
+        if want_frames {
+            t.push(ev.tangents[k].lerp(ev.tangents[j], f).normalize());
+            n.push(ev.normals[k].lerp(ev.normals[j], f).normalize());
+        }
+        if has_src {
+            let (a, b) = (ev.src[k], ev.src[j]);
+            s.push(vec![
+                (a.0, (1.0 - a.2) * (1.0 - f)),
+                (a.1, a.2 * (1.0 - f)),
+                (b.0, (1.0 - b.2) * f),
+                (b.1, b.2 * f),
+            ]);
+        } else {
+            s.push(Vec::new());
+        }
     }
     (p, s, t, n)
 }
@@ -182,14 +270,19 @@ pub(crate) fn exec(_cx: &NodeCx, ins: &Ins) -> Option<Vec<SocketValue>> {
                             return None;
                         }
                         let cyc = c.cyclic(ci);
+                        let ev = c.evaluate(ci);
                         if mode == "EVALUATED" {
-                            let ev = c.evaluate(ci);
                             let src = ev.src.iter().map(|&(a, b, f)| vec![(a, 1.0 - f), (b, f)]).collect();
                             return Some(NewCurve { positions: ev.positions, src, cyclic: cyc, ty: POLY });
                         }
-                        let total = c.length(ci);
-                        let count = if mode == "LENGTH" { ((total / lens[ci].max(1e-4)) as usize + usize::from(!cyc)).max(1) } else { counts[ci].max(1) as usize };
-                        let (p, src, _, _) = sample_lengths(c, ci, &even(total, count, cyc));
+                        let total = ev.total_length();
+                        let count = if mode == "LENGTH" {
+                            let step = if lens[ci].is_finite() { lens[ci].max(1e-4) } else { 1e-4 };
+                            ((total / step) as usize + usize::from(!cyc)).max(1)
+                        } else {
+                            counts[ci].max(1) as usize
+                        };
+                        let (p, src, _, _) = sample_evaluated_lengths(&ev, &even(total, count, cyc), false);
                         Some(NewCurve { positions: p, src, cyclic: cyc, ty: POLY })
                     })
                     .collect();
@@ -213,16 +306,18 @@ pub(crate) fn exec(_cx: &NodeCx, ins: &Ins) -> Option<Vec<SocketValue>> {
                         }
                         let ev = c.evaluate(ci);
                         let total = ev.total_length();
-                        let (mut l0, mut l1) = if by_len { (a[ci], b[ci]) } else { (a[ci] * total, b[ci] * total) };
+                        let (ra, rb) = (if a[ci].is_finite() { a[ci] } else { 0.0 }, if b[ci].is_finite() { b[ci] } else { 0.0 });
+                        let (mut l0, mut l1) = if by_len { (ra, rb) } else { (ra * total, rb * total) };
                         l0 = l0.clamp(0.0, total);
                         l1 = l1.clamp(0.0, total);
                         if l1 < l0 {
                             std::mem::swap(&mut l0, &mut l1);
                         }
-                        let mut ls = vec![l0];
+                        let mut ls = Vec::with_capacity(ev.lengths.len() + 2);
+                        ls.push(l0);
                         ls.extend(ev.lengths.iter().copied().filter(|&x| x > l0 + 1e-6 && x < l1 - 1e-6));
                         ls.push(l1);
-                        let (p, src, _, _) = sample_lengths(c, ci, &ls);
+                        let (p, src, _, _) = sample_evaluated_lengths(&ev, &ls, false);
                         Some(NewCurve { positions: p, src, cyclic: false, ty: POLY })
                     })
                     .collect();
@@ -405,11 +500,13 @@ pub(crate) fn exec(_cx: &NodeCx, ins: &Ins) -> Option<Vec<SocketValue>> {
                 let mut src: Vec<Src> = Vec::new();
                 let mut curve_of = Vec::new();
                 let (mut tans, mut nors) = (Vec::new(), Vec::new());
-                let (count, len) = (ins.i("Count").max(1) as usize, ins.f("Length").max(1e-4));
+                let count = ins.i("Count").max(1) as usize;
+                let raw_len = ins.f("Length");
+                let len = if raw_len.is_finite() { raw_len.max(1e-4) } else { 1e-4 };
                 for ci in 0..c.curves_num() {
                     let cyc = c.cyclic(ci);
+                    let ev = c.evaluate(ci);
                     if mode == "EVALUATED" {
-                        let ev = c.evaluate(ci);
                         pc.positions.extend_from_slice(&ev.positions);
                         src.extend(ev.src.iter().map(|&(a, b, f)| vec![(a, 1.0 - f), (b, f)]));
                         tans.extend_from_slice(&ev.tangents);
@@ -417,9 +514,9 @@ pub(crate) fn exec(_cx: &NodeCx, ins: &Ins) -> Option<Vec<SocketValue>> {
                         curve_of.extend(std::iter::repeat_n(ci, ev.positions.len()));
                         continue;
                     }
-                    let total = c.length(ci);
+                    let total = ev.total_length();
                     let n = if mode == "LENGTH" { (total / len) as usize + usize::from(!cyc) } else { count };
-                    let (p, s, t, nr) = sample_lengths(c, ci, &even(total, n.max(1), cyc));
+                    let (p, s, t, nr) = sample_evaluated_lengths(&ev, &even(total, n.max(1), cyc), true);
                     curve_of.extend(std::iter::repeat_n(ci, p.len()));
                     pc.positions.extend(p);
                     src.extend(s);
@@ -492,7 +589,7 @@ pub(crate) fn exec(_cx: &NodeCx, ins: &Ins) -> Option<Vec<SocketValue>> {
                 for ci in 0..c.curves_num() {
                     let ev = c.evaluate(ci);
                     for (k, &(a, _, f)) in ev.src.iter().enumerate() {
-                        if f == 0.0 {
+                        if f == 0.0 && a < out.len() {
                             out[a] = Val::Vector(ev.tangents[k]);
                         }
                     }
@@ -605,16 +702,22 @@ pub(crate) fn exec(_cx: &NodeCx, ins: &Ins) -> Option<Vec<SocketValue>> {
                 let w = floats(&ev(&wf, ctx, Domain::Point, cache));
                 let cs = ints(&ev(&cf, ctx, d, cache));
                 let ss = ints(&ev(&sf, ctx, d, cache));
+                let nc = c.curves_num();
+                let mut sorted_cache: Vec<Option<Vec<usize>>> = vec![None; nc];
                 cs.iter().zip(&ss).map(|(&ci, &k)| {
-                    if ci < 0 || ci as usize >= c.curves_num() {
+                    if ci < 0 || ci as usize >= nc {
                         return Val::Int(0);
                     }
-                    let mut l: Vec<usize> = c.points(ci as usize).collect();
-                    if l.is_empty() {
+                    let cu = ci as usize;
+                    let list = sorted_cache[cu].get_or_insert_with(|| {
+                        let mut l: Vec<usize> = c.points(cu).collect();
+                        l.sort_by(|&a, &b| w[a].total_cmp(&w[b]).then(a.cmp(&b)));
+                        l
+                    });
+                    if list.is_empty() {
                         return Val::Int(0);
                     }
-                    l.sort_by(|&a, &b| w[a].total_cmp(&w[b]).then(a.cmp(&b)));
-                    Val::Int(l[k.rem_euclid(l.len() as i32) as usize] as i32)
+                    Val::Int(list[k.rem_euclid(list.len() as i32) as usize] as i32)
                 }).collect()
             }));
             o.field("Total", special("Points of Curve Total", Val::Int(0), move |ctx, d, cache| {
@@ -678,7 +781,7 @@ fn spline_parameter(c: &Curves, d: Domain, which: usize) -> (Domain, Vec<Val>) {
         // Length at each control point: where its evaluated point starts.
         let mut at = vec![None; r.len()];
         for (k, &(a, _, f)) in ev.src.iter().enumerate() {
-            if f == 0.0 && at[a - r.start].is_none() {
+            if f == 0.0 && a >= r.start && a < r.end && at[a - r.start].is_none() {
                 at[a - r.start] = Some(ev.lengths[k]);
             }
         }
@@ -724,38 +827,53 @@ fn lerp_src(a: usize, b: usize, t: f32) -> Src {
     vec![(a, 1.0 - t), (b, t)]
 }
 
-/// The control points of the part `[t0, t1]` of a cubic Bezier.
-fn bezier_part(p: [Vec3; 4], t0: f32, t1: f32) -> [Vec3; 4] {
-    let split = |p: [Vec3; 4], t: f32| -> ([Vec3; 4], [Vec3; 4]) {
-        let a = p[0].lerp(p[1], t);
-        let b = p[1].lerp(p[2], t);
-        let c = p[2].lerp(p[3], t);
-        let d = a.lerp(b, t);
-        let e = b.lerp(c, t);
-        let f = d.lerp(e, t);
-        ([p[0], a, d, f], [f, e, c, p[3]])
-    };
-    let (_, right) = split(p, t0);
-    let s = if t0 < 1.0 { (t1 - t0) / (1.0 - t0) } else { 0.0 };
-    split(right, s).0
+/// Split a cubic Bezier at parameter `t` via de Casteljau's algorithm.
+#[inline]
+fn split_bezier(p: [Vec3; 4], t: f32) -> ([Vec3; 4], [Vec3; 4]) {
+    let a = p[0].lerp(p[1], t);
+    let b = p[1].lerp(p[2], t);
+    let c = p[2].lerp(p[3], t);
+    let d = a.lerp(b, t);
+    let e = b.lerp(c, t);
+    let f = d.lerp(e, t);
+    ([p[0], a, d, f], [f, e, c, p[3]])
 }
 
 /// Subdivide Curve: `cuts[i]` points inserted after control point `i`.
 fn subdivide(c: &Curves, cuts: &[i32]) -> Curves {
-    let mut out = Curves { attributes: c.attributes.clone(), ..Default::default() };
-    let mut pmap: Vec<Src> = Vec::new();
-    let mut handles: Vec<Option<(Vec3, Vec3)>> = Vec::new();
+    let mut total_out = 0usize;
+    for ci in 0..c.curves_num() {
+        let r = c.points(ci);
+        let n = r.len();
+        let segs = if c.cyclic(ci) { n } else { n.saturating_sub(1) };
+        total_out += n;
+        for j in 0..segs {
+            total_out += cuts.get(r.start + j).copied().unwrap_or(0).max(0) as usize;
+        }
+    }
+    let mut out = Curves {
+        positions: Vec::with_capacity(total_out),
+        offsets: Vec::with_capacity(c.curves_num() + 1),
+        attributes: c.attributes.clone(),
+    };
+    out.offsets.push(0);
+    let mut pmap: Vec<Src> = Vec::with_capacity(total_out);
+    let mut handles: Vec<Option<(Vec3, Vec3)>> = Vec::with_capacity(total_out);
+    let mut any_bez = false;
     for ci in 0..c.curves_num() {
         let r = c.points(ci);
         let n = r.len();
         let cyc = c.cyclic(ci);
         let bez = c.curve_type(ci) == BEZIER;
-        let (hl, hr) = if bez { c.handles(ci) } else { (Vec::new(), Vec::new()) };
+        any_bez |= bez && n > 0;
+        let (mut hl, hr) = if bez { c.handles(ci) } else { (Vec::new(), Vec::new()) };
         let segs = if cyc { n } else { n.saturating_sub(1) };
-        let mut pts: Vec<(Vec3, Src, Option<(Vec3, Vec3)>)> = (0..n).map(|j| (c.positions[r.start + j], vec![(r.start + j, 1.0)], bez.then(|| (hl[j], hr[j])))).collect();
-        let mut out_pts: Vec<(Vec3, Src, Option<(Vec3, Vec3)>)> = Vec::new();
+        let curve_start = out.positions.len();
         for j in 0..n {
-            out_pts.push(pts[j].clone());
+            let p0 = c.positions[r.start + j];
+            out.positions.push(p0);
+            pmap.push(vec![(r.start + j, 1.0)]);
+            handles.push(bez.then(|| (hl[j], hr[j])));
             if j >= segs {
                 continue;
             }
@@ -765,41 +883,51 @@ fn subdivide(c: &Curves, cuts: &[i32]) -> Curves {
             }
             let jn = (j + 1) % n;
             let (a, b) = (r.start + j, r.start + jn);
+            let p1 = c.positions[b];
+            let denom = (k + 1) as f32;
             if bez {
-                let ctrl = [pts[j].0, hr[j], hl[jn], pts[jn].0];
-                let parts: Vec<[Vec3; 4]> = (0..=k).map(|s| bezier_part(ctrl, s as f32 / (k + 1) as f32, (s + 1) as f32 / (k + 1) as f32)).collect();
-                // Outgoing handle of this point, incoming of the next.
-                if let Some(h) = &mut out_pts.last_mut().unwrap().2 {
-                    h.1 = parts[0][1];
+                // Single sequential de Casteljau split per cut (k splits instead of 2*(k+1)).
+                let mut rem = [p0, hr[j], hl[jn], p1];
+                let mut prev_c2 = Vec3::ZERO;
+                for s in 0..k {
+                    let t_local = 1.0 / (k + 1 - s) as f32;
+                    let (left, right) = split_bezier(rem, t_local);
+                    if s == 0 {
+                        if let Some(h) = handles.last_mut().and_then(|x| x.as_mut()) {
+                            h.1 = left[1];
+                        }
+                    } else {
+                        let t = s as f32 / denom;
+                        out.positions.push(left[0]);
+                        pmap.push(lerp_src(a, b, t));
+                        handles.push(Some((prev_c2, left[1])));
+                    }
+                    prev_c2 = left[2];
+                    rem = right;
                 }
-                for s in 1..=k {
-                    let t = s as f32 / (k + 1) as f32;
-                    out_pts.push((parts[s][0], lerp_src(a, b, t), Some((parts[s - 1][2], parts[s][1]))));
-                }
-                if let Some(h) = &mut pts[jn].2 {
-                    h.0 = parts[k][2];
-                }
+                let t = k as f32 / denom;
+                out.positions.push(rem[0]);
+                pmap.push(lerp_src(a, b, t));
+                handles.push(Some((prev_c2, rem[1])));
+                hl[jn] = rem[2];
                 if jn == 0 {
-                    if let Some(h) = &mut out_pts[0].2 {
-                        h.0 = parts[k][2];
+                    if let Some(h) = handles.get_mut(curve_start).and_then(|x| x.as_mut()) {
+                        h.0 = rem[2];
                     }
                 }
             } else {
                 for s in 1..=k {
-                    let t = s as f32 / (k + 1) as f32;
-                    out_pts.push((pts[j].0.lerp(pts[jn].0, t), lerp_src(a, b, t), None));
+                    let t = s as f32 / denom;
+                    out.positions.push(p0.lerp(p1, t));
+                    pmap.push(lerp_src(a, b, t));
+                    handles.push(None);
                 }
             }
-        }
-        for (p, s, h) in out_pts {
-            out.positions.push(p);
-            pmap.push(s);
-            handles.push(h);
         }
         out.offsets.push(out.positions.len() as u32);
     }
     out.attributes.interp_domain(Domain::Point, &pmap);
-    if handles.iter().any(|h| h.is_some()) {
+    if any_bez {
         let left: Vec<Vec3> = handles.iter().zip(&out.positions).map(|(h, p)| h.map_or(*p, |h| h.0)).collect();
         let right: Vec<Vec3> = handles.iter().zip(&out.positions).map(|(h, p)| h.map_or(*p, |h| h.1)).collect();
         out.attributes.set("handle_left", Domain::Point, AttrData::Float3(left));
@@ -823,39 +951,59 @@ fn fillet(c: &Curves, radii: &[f32], counts: &[i32], poly: bool, limit: bool) ->
                 return None;
             }
             let p = &c.positions[r.clone()];
-            let mut pos = Vec::new();
-            let mut src = Vec::new();
+            let mut pos = Vec::with_capacity(n * 2);
+            let mut src = Vec::with_capacity(n * 2);
             for j in 0..n {
                 let i = r.start + j;
                 let interior = cyc || (j > 0 && j + 1 < n);
                 let rad = radii.get(i).copied().unwrap_or(0.0);
-                if !interior || rad <= 0.0 {
+                if !interior || !(rad > 0.0 && rad.is_finite()) {
                     pos.push(p[j]);
                     src.push(vec![(i, 1.0)]);
                     continue;
                 }
                 let (a, b) = (p[(j + n - 1) % n], p[(j + 1) % n]);
-                let (d1, d2) = ((a - p[j]).normalize(), (b - p[j]).normalize());
+                let (va, vb) = (a - p[j], b - p[j]);
+                let (la, lb) = (va.length(), vb.length());
+                if la < 1e-7 || lb < 1e-7 {
+                    pos.push(p[j]);
+                    src.push(vec![(i, 1.0)]);
+                    continue;
+                }
+                let (d1, d2) = (va / la, vb / lb);
                 let theta = d1.dot(d2).clamp(-1.0, 1.0).acos();
                 if theta < 1e-4 || (std::f32::consts::PI - theta) < 1e-4 {
                     pos.push(p[j]);
                     src.push(vec![(i, 1.0)]);
                     continue;
                 }
-                let mut t = rad / (theta * 0.5).tan();
+                let half_tan = (theta * 0.5).tan();
+                let mut t = rad / half_tan;
                 if limit {
-                    t = t.min(a.distance(p[j]) * 0.5).min(b.distance(p[j]) * 0.5);
+                    t = t.min(la * 0.5).min(lb * 0.5);
                 }
-                let rad = t * (theta * 0.5).tan();
-                let center = p[j] + (d1 + d2).normalize() * (rad / (theta * 0.5).sin());
+                let rad = t * half_tan;
+                let bis = (d1 + d2).normalize();
+                if bis.length_squared() < 0.25 {
+                    pos.push(p[j]);
+                    src.push(vec![(i, 1.0)]);
+                    continue;
+                }
+                let center = p[j] + bis * (rad / (theta * 0.5).sin());
                 let (s, e) = (p[j] + d1 * t, p[j] + d2 * t);
                 let k = if poly { counts.get(i).copied().unwrap_or(1).max(1) as usize } else { 8 };
                 let (u, v) = ((s - center).normalize(), (e - center).normalize());
                 let ang = u.dot(v).clamp(-1.0, 1.0).acos();
                 let axis = u.cross(v).normalize();
+                // Orthonormal basis in the arc plane avoids per-step quaternion construction.
+                let u_r = u * rad;
+                let w_r = axis.cross(u) * rad;
+                let inv_k = ang / k as f32;
+                pos.reserve(k + 1);
+                src.reserve(k + 1);
                 for q in 0..=k {
-                    let f = q as f32 / k as f32;
-                    pos.push(center + Quat::from_axis_angle(axis, ang * f).rotate(u) * rad);
+                    let (sa, ca) = (inv_k * q as f32).sin_cos();
+                    pos.push(center + u_r * ca + w_r * sa);
                     src.push(vec![(i, 1.0)]);
                 }
             }
@@ -869,60 +1017,136 @@ fn fillet(c: &Curves, radii: &[f32], counts: &[i32], poly: bool, limit: bool) ->
 fn curve_to_mesh(c: &Curves, profile: Option<&Curves>, scale: &[f32], caps: bool) -> Mesh {
     let mut m = Mesh::default();
     let profiles: Vec<(Vec<Vec3>, bool)> = match profile {
-        Some(p) if p.points_num() > 0 => (0..p.curves_num()).map(|i| {
-            let e = p.evaluate(i);
-            (e.positions, e.cyclic)
-        }).collect(),
+        Some(p) if p.points_num() > 0 => {
+            let v: Vec<_> = (0..p.curves_num())
+                .filter_map(|i| {
+                    let e = p.evaluate(i);
+                    (!e.positions.is_empty()).then_some((e.positions, e.cyclic))
+                })
+                .collect();
+            if v.is_empty() {
+                vec![(vec![Vec3::ZERO], false)]
+            } else {
+                v
+            }
+        }
         _ => vec![(vec![Vec3::ZERO], false)],
+    };
+    // Precompute scaled point radii once in O(P) instead of O(C * P).
+    let np_total = c.points_num();
+    let scaled_rad: Vec<f32> = match c.attributes.get("radius") {
+        Some(a) if a.domain == Domain::Point && a.data.len() == np_total => match &a.data {
+            AttrData::Float(v) => v
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| r * scale.get(i).copied().unwrap_or(1.0))
+                .collect(),
+            other => (0..np_total)
+                .map(|i| other.get(i).f() * scale.get(i).copied().unwrap_or(1.0))
+                .collect(),
+        },
+        _ => (0..np_total).map(|i| scale.get(i).copied().unwrap_or(1.0)).collect(),
     };
     for ci in 0..c.curves_num() {
         let ev = c.evaluate(ci);
-        let rad: Vec<f32> = {
-            let r = c.point_vals("radius", Val::Float(1.0));
-            let s: Vec<Val> = (0..c.points_num()).map(|i| Val::Float(r[i].f() * scale.get(i).copied().unwrap_or(1.0))).collect();
-            c.interp_evaluated(&ev, &s).iter().map(|v| v.f()).collect()
-        };
         let ne = ev.positions.len();
         if ne == 0 {
             continue;
         }
         let main_segs = if ev.cyclic { ne } else { ne - 1 };
+        let rad: Vec<f32> = ev
+            .src
+            .iter()
+            .map(|&(a, b, f)| {
+                let ra = scaled_rad.get(a).copied().unwrap_or(1.0);
+                if f == 0.0 {
+                    ra
+                } else {
+                    let rb = scaled_rad.get(b).copied().unwrap_or(1.0);
+                    ra + (rb - ra) * f
+                }
+            })
+            .collect();
         for (prof, pcyc) in &profiles {
             let np = prof.len();
             let base = m.positions.len() as u32;
+            m.positions.reserve(ne * np);
             for i in 0..ne {
-                let (t, n) = (ev.tangents[i], ev.normals[i]);
+                let pos = ev.positions[i];
+                let r = rad[i];
+                let t = ev.tangents[i];
+                let n = ev.normals[i];
                 let b = t.cross(n);
+                let (nr, br, tr) = (n * r, b * r, t * r);
                 for q in prof {
-                    m.positions.push(ev.positions[i] + (n * q.x + b * q.y + t * q.z) * rad[i]);
+                    m.positions.push(pos + nr * q.x + br * q.y + tr * q.z);
                 }
             }
-            let id = |i: usize, j: usize| base + ((i % ne) * np + (j % np)) as u32;
             if np == 1 {
+                m.loose_edges.reserve(main_segs);
                 for i in 0..main_segs {
-                    m.loose_edges.push([id(i, 0), id(i + 1, 0)]);
+                    let i0 = base + i as u32;
+                    let i1 = base + if i + 1 < ne { i + 1 } else { 0 } as u32;
+                    m.loose_edges.push([i0, i1]);
                 }
                 continue;
             }
             let prof_segs = if *pcyc { np } else { np - 1 };
             if ne == 1 {
+                m.loose_edges.reserve(prof_segs);
                 for j in 0..prof_segs {
-                    m.loose_edges.push([id(0, j), id(0, j + 1)]);
+                    let j0 = base + j as u32;
+                    let j1 = base + if j + 1 < np { j + 1 } else { 0 } as u32;
+                    m.loose_edges.push([j0, j1]);
                 }
                 continue;
             }
+            let cap_faces = usize::from(caps && *pcyc && !ev.cyclic && np > 2) * 2;
+            m.faces.reserve(main_segs * prof_segs + cap_faces);
             for i in 0..main_segs {
+                let row0 = base + (i * np) as u32;
+                let row1 = base + (if i + 1 < ne { i + 1 } else { 0 } * np) as u32;
                 for j in 0..prof_segs {
-                    m.faces.push(Face::new(vec![id(i, j), id(i, j + 1), id(i + 1, j + 1), id(i + 1, j)]));
+                    let j0 = j as u32;
+                    let j1 = if j + 1 < np { j + 1 } else { 0 } as u32;
+                    m.faces.push(Face::new(vec![row0 + j0, row0 + j1, row1 + j1, row1 + j0]));
                 }
             }
-            if caps && *pcyc && !ev.cyclic && np > 2 {
-                m.faces.push(Face::new((0..np).map(|j| id(0, j)).collect()));
-                m.faces.push(Face::new((0..np).rev().map(|j| id(ne - 1, j)).collect()));
+            if cap_faces != 0 {
+                let last_row = base + ((ne - 1) * np) as u32;
+                m.faces.push(Face::new((0..np as u32).map(|j| base + j).collect()));
+                m.faces.push(Face::new((0..np as u32).rev().map(|j| last_row + j).collect()));
             }
         }
     }
     m
+}
+
+struct SampleCurveCache {
+    evs: Vec<Evaluated>,
+    /// Cumulative end lengths for O(log C) lookup when `use_all_curves` is set.
+    cum_ends: Vec<f32>,
+    lens: Vec<f32>,
+    total: f32,
+}
+
+impl SampleCurveCache {
+    fn build(c: &Curves) -> Self {
+        let nc = c.curves_num();
+        let mut evs = Vec::with_capacity(nc);
+        let mut cum_ends = Vec::with_capacity(nc);
+        let mut lens = Vec::with_capacity(nc);
+        let mut total = 0.0f32;
+        for i in 0..nc {
+            let e = c.evaluate(i);
+            let len = e.total_length();
+            total += len;
+            lens.push(len);
+            cum_ends.push(total);
+            evs.push(e);
+        }
+        SampleCurveCache { evs, cum_ends, lens, total }
+    }
 }
 
 fn sample_curve(ins: &Ins, o: &mut Outs) {
@@ -931,43 +1155,95 @@ fn sample_curve(ins: &Ins, o: &mut Outs) {
     let value = ins.field("Value");
     let def = value.default_val();
     let vals = Arc::new(on_curves(&c, |ctx| ev(&value, ctx, Domain::Point, &mut Cache::default())));
+    let shared_eval: Arc<OnceLock<SampleCurveCache>> = Arc::new(OnceLock::new());
     let by_len = ins.node.enum_prop("mode") == "LENGTH";
     let all = ins.node.bool_prop("use_all_curves");
     let (fac, len, idx) = (ins.field("Factor"), ins.field("Length"), ins.field("Curve Index"));
     let outs: [(&str, Val, usize); 4] = [("Value", def, 0), ("Position", Val::Vector(Vec3::ZERO), 1), ("Tangent", Val::Vector(Vec3::ZERO), 2), ("Normal", Val::Vector(Vec3::ZERO), 3)];
     for (name, dflt, which) in outs {
-        let (c, vals, fac, len, idx) = (c.clone(), vals.clone(), fac.clone(), len.clone(), idx.clone());
+        let (c, vals, shared_eval, fac, len, idx) = (c.clone(), vals.clone(), shared_eval.clone(), fac.clone(), len.clone(), idx.clone());
         o.field(name, special("Sample Curve", dflt, move |ctx, d, cache| {
             let f = floats(&ev(if by_len { &len } else { &fac }, ctx, d, cache));
             let ci = ints(&ev(&idx, ctx, d, cache));
-            let lens: Vec<f32> = (0..c.curves_num()).map(|i| c.length(i)).collect();
-            let total: f32 = lens.iter().sum();
-            let evs: Vec<_> = (0..c.curves_num()).map(|i| c.evaluate(i)).collect();
+            let sc = shared_eval.get_or_init(|| SampleCurveCache::build(&c));
+            if sc.evs.is_empty() {
+                return vec![dflt; f.len()];
+            }
+            let dflt_ty = AttrType::of_val(&dflt);
+            let n_curves = sc.evs.len();
             (0..f.len()).map(|k| {
-                if evs.is_empty() {
-                    return dflt;
-                }
+                let fk = if f[k].is_finite() { f[k] } else { 0.0 };
                 let (curve, l) = if all {
-                    let mut l = if by_len { f[k] } else { f[k] * total };
-                    let mut cur = 0;
-                    while cur + 1 < lens.len() && l > lens[cur] {
-                        l -= lens[cur];
-                        cur += 1;
-                    }
-                    (cur, l)
+                    let target = if by_len { fk } else { fk * sc.total };
+                    let cur = sc.cum_ends.partition_point(|&end| end < target).min(n_curves - 1);
+                    let start = if cur == 0 { 0.0 } else { sc.cum_ends[cur - 1] };
+                    (cur, target - start)
                 } else {
-                    let cur = ci[k].clamp(0, evs.len() as i32 - 1) as usize;
-                    (cur, if by_len { f[k] } else { f[k] * lens[cur] })
+                    let cur = ci[k].clamp(0, n_curves as i32 - 1) as usize;
+                    (cur, if by_len { fk } else { fk * sc.lens[cur] })
                 };
-                let e = &evs[curve];
-                let (p, t, n) = e.sample(l);
+                let e = &sc.evs[curve];
+                let np = e.positions.len();
                 match which {
-                    1 => Val::Vector(p),
-                    2 => Val::Vector(t),
-                    3 => Val::Vector(n),
+                    1 => {
+                        if np == 0 {
+                            Val::Vector(Vec3::ZERO)
+                        } else if np == 1 {
+                            Val::Vector(e.positions[0])
+                        } else {
+                            let (seg, frac) = e.locate(l);
+                            let j = if seg + 1 < np { seg + 1 } else { 0 };
+                            Val::Vector(e.positions[seg].lerp(e.positions[j], frac))
+                        }
+                    }
+                    2 => {
+                        if np == 0 {
+                            Val::Vector(Vec3::X)
+                        } else if np == 1 {
+                            Val::Vector(e.tangents[0])
+                        } else {
+                            let (seg, frac) = e.locate(l);
+                            let j = if seg + 1 < np { seg + 1 } else { 0 };
+                            Val::Vector(e.tangents[seg].lerp(e.tangents[j], frac).normalize())
+                        }
+                    }
+                    3 => {
+                        if np == 0 {
+                            Val::Vector(Vec3::Z)
+                        } else if np == 1 {
+                            Val::Vector(e.normals[0])
+                        } else {
+                            let (seg, frac) = e.locate(l);
+                            let j = if seg + 1 < np { seg + 1 } else { 0 };
+                            Val::Vector(e.normals[seg].lerp(e.normals[j], frac).normalize())
+                        }
+                    }
                     _ => {
-                        let w: Vec<(Val, f32)> = e.sample_src(l).into_iter().filter(|x| x.0 < vals.len()).map(|(i, w)| (vals[i], w)).collect();
-                        if w.is_empty() { dflt } else { AttrType::of_val(&dflt).convert(interp(&w)) }
+                        if e.src.is_empty() {
+                            return dflt;
+                        }
+                        if e.src.len() == 1 {
+                            let i0 = e.src[0].0;
+                            return if i0 < vals.len() { dflt_ty.convert(vals[i0]) } else { dflt };
+                        }
+                        let (seg, frac) = e.locate(l);
+                        let j = if seg + 1 < np { seg + 1 } else { 0 };
+                        let (a, b) = (e.src[seg], e.src[j]);
+                        let cand = [
+                            (a.0, (1.0 - a.2) * (1.0 - frac)),
+                            (a.1, a.2 * (1.0 - frac)),
+                            (b.0, (1.0 - b.2) * frac),
+                            (b.1, b.2 * frac),
+                        ];
+                        let mut buf = [(dflt, 0.0f32); 4];
+                        let mut len_w = 0usize;
+                        for (idx_pt, wt) in cand {
+                            if idx_pt < vals.len() {
+                                buf[len_w] = (vals[idx_pt], wt);
+                                len_w += 1;
+                            }
+                        }
+                        if len_w == 0 { dflt } else { dflt_ty.convert(interp(&buf[..len_w])) }
                     }
                 }
             }).collect()
