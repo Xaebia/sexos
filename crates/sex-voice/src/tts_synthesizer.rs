@@ -862,10 +862,11 @@ fn fill_excitation(
     if dv == 0.0 && dfr == 0.0 {
         // Check if entire block remains strictly inside closed-glottis window [0.56, 1.0).
         let dp_last = dphase.wrapping_add(((len.saturating_sub(1)) as u64).wrapping_mul(dphase_step));
-        if (dphase as i64) >= 0 && (dp_last as i64) >= 0 {
-            let max_dp = dphase.max(dp_last) as u128;
+        let non_neg_steps = (dphase as i64) >= 0 && (dp_last as i64) >= 0;
+        let max_dp = dphase.max(dp_last);
+        if non_neg_steps {
             let first_u128 = (gp as u128) + (dphase as u128);
-            let upper_u128 = (gp as u128) + (len as u128) * max_dp;
+            let upper_u128 = (gp as u128) + (len as u128) * (max_dp as u128);
             if first_u128 >= (T_CLOSE_U64 as u128) && upper_u128 < (1u128 << 64) {
                 *glottal_phase = advance_phase_u64_n(gp, dphase, dphase_step, len);
                 let noise_gain = v * breath_scale + fr * 0.22;
@@ -878,6 +879,8 @@ fn fill_excitation(
                 return;
             }
         }
+        // Only allow per-chunk closed-glottis skipping when 7 phase steps cannot wrap a full 2^64 cycle.
+        let can_chunk_skip = non_neg_steps && max_dp < (u64::MAX / 7);
 
         let noise_gain = v * breath_scale + fr * 0.22;
         if noise_gain == 0.0 {
@@ -955,7 +958,8 @@ fn fill_excitation(
                 let v7 = lanes[7];
 
                 // Per-chunk closed-glottis fast path (~40% of voiced chunks stay in [0.56, 1.0)).
-                if p0 >= T_CLOSE_U64 && p7 >= p0 && (dphase as i64) >= 0 {
+                // Guarded by `can_chunk_skip` so high F0 (>= ~3429 Hz) cannot wrap full cycle and satisfy p7 >= p0.
+                if can_chunk_skip && p0 >= T_CLOSE_U64 && p7 >= p0 {
                     exc[base] = (v0 as f32) * nk + nbias;
                     exc[base + 1] = (v1 as f32) * nk + nbias;
                     exc[base + 2] = (v2 as f32) * nk + nbias;

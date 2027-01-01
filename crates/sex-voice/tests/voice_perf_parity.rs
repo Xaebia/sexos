@@ -721,6 +721,58 @@ fn synthesis_handles_silent_clipping_nan_inf_denormal_and_zero_len() {
     assert_eq!(clamped_pcm.len(), 60 * (SAMPLE_RATE as usize));
 }
 
+#[test]
+fn high_f0_voiced_frames_do_not_drop_glottal_pulses_on_u64_wraparound() {
+    // Regression test for high F0 (>= ~3429 Hz up to max_f0 = 10,800 Hz), where 7 phase steps
+    // exceed one full 2^64 cycle and could otherwise falsely satisfy `p7 >= p0` in the 8-sample
+    // closed-glottis chunk fast path.
+    let cases = [
+        (3_600.0f32, 3_600.0f32, 1e-6f32),
+        (3_600.0, 3_600.0, 0.04),
+        (3_400.0, 4_200.0, 0.04),
+        (10_000.0, 10_000.0, 0.04),
+        (10_000.0, 3_600.0, 1e-6),
+    ];
+
+    for (f0_start, f0_end, breathiness) in cases {
+        let profile = VoiceProfile {
+            breathiness,
+            ..VoiceProfile::default()
+        };
+        let frames = [ProsodyFrame {
+            phoneme: Phoneme::AA,
+            stress: STRESS_PRIMARY,
+            duration_ms: 100.0,
+            f0_start_hz: f0_start,
+            f0_end_hz: f0_end,
+            energy: 1.0,
+        }];
+        let engine = TtsEngine::new(profile);
+        let expected = ref_synthesize_prosody_f64(profile, &frames);
+        let actual = engine.synthesize_prosody(&frames);
+        assert_eq!(actual.len(), expected.len());
+
+        let mut sig_sq = 0.0f64;
+        let mut err_sq = 0.0f64;
+        let mut max_err = 0.0f64;
+        for (&r, &g) in expected.iter().zip(actual.iter()) {
+            assert!(g.is_finite() && (-1.0..=1.0).contains(&g));
+            let rf = r as f64;
+            let e = (rf - g as f64).abs();
+            sig_sq += rf * rf;
+            err_sq += e * e;
+            if e > max_err {
+                max_err = e;
+            }
+        }
+        let snr_db = 10.0 * (sig_sq / err_sq.max(1e-30)).log10();
+        assert!(
+            snr_db >= 60.0 && max_err < 0.005,
+            "high-F0 parity failed (f0={f0_start}->{f0_end}, breath={breathiness}): snr={snr_db:.2} dB, max_err={max_err:.6}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3. Wire Codec & Bearer Token Security / Error-Precedence Parity
 // ---------------------------------------------------------------------------
