@@ -420,7 +420,7 @@ impl U256 {
         if self.is_zero() {
             return Some(Self::ZERO);
         }
-        if self.bit_len() + bits > 256 {
+        if bits >= 256 || self.bit_len() > 256 - bits {
             return None;
         }
         let word_shift = (bits / 64) as usize;
@@ -707,17 +707,15 @@ pub fn f64_bits_to_scaled_i128(bits: u64, shift: i32) -> Result<i128, RrnsError>
     }
 }
 
-/// Pure-integer conversion of `(-1)^is_neg * abs_val * 2^(-shift_sum)` into IEEE-754 `f64` bits.
-///
-/// Uses zero floating-point operations (`+soft-float` safe).
-pub fn u256_to_f64_bits(is_neg: bool, abs_val: U256, shift_sum: i32) -> u64 {
-    if abs_val.is_zero() {
+/// Pure-integer conversion of `(-1)^is_neg * v * 2^(-shift_sum)` into IEEE-754 `f64` bits.
+#[inline]
+fn u64_to_f64_bits(is_neg: bool, v: u64, shift_sum: i32) -> u64 {
+    if v == 0 {
         return 0;
     }
     let sign_bit: u64 = if is_neg { 1u64 << 63 } else { 0 };
-    let bits = abs_val.bit_len();
-    let msb = (bits - 1) as i32;
-    let mut exp = msb - shift_sum;
+    let msb = (63 - v.leading_zeros()) as i64;
+    let mut exp = msb - (shift_sum as i64);
 
     if exp > 1023 {
         return sign_bit | (0x7ffu64 << 52);
@@ -725,13 +723,13 @@ pub fn u256_to_f64_bits(is_neg: bool, abs_val: U256, shift_sum: i32) -> u64 {
 
     if exp >= -1022 {
         let mut sig: u64 = if msb <= 52 {
-            abs_val.low_u64() << (52 - msb)
+            v << (52 - msb)
         } else {
             let drop = (msb - 52) as u32;
-            let mut q = abs_val.shr(drop).low_u64();
-            let half = abs_val.bit(drop - 1);
-            let sticky = abs_val.has_low_bits_below(drop - 1);
-            if half && (sticky || (q & 1) == 1) {
+            let mut q = v >> drop;
+            let rem = v & ((1u64 << drop) - 1);
+            let half = 1u64 << (drop - 1);
+            if rem + (q & 1) > half {
                 q += 1;
                 if q == (1u64 << 53) {
                     q >>= 1;
@@ -751,25 +749,162 @@ pub fn u256_to_f64_bits(is_neg: bool, abs_val: U256, shift_sum: i32) -> u64 {
     if exp < -1075 {
         return sign_bit;
     }
-    let shift_to_sub_ulp = 1074 - shift_sum;
+    let shift_to_sub_ulp = 1074i64 - (shift_sum as i64);
     let mant: u64 = if shift_to_sub_ulp >= 0 {
         let sh = shift_to_sub_ulp as u32;
         if sh >= 64 {
             return sign_bit;
         }
-        abs_val.low_u64() << sh
+        v << sh
     } else {
         let drop = (-shift_to_sub_ulp) as u32;
-        if drop >= 256 {
-            return sign_bit;
+        if drop >= 64 {
+            let half = drop == 64 && (v >> 63) != 0;
+            let sticky = drop == 64 && (v & ((1u64 << 63) - 1)) != 0;
+            u64::from(half && sticky)
+        } else {
+            let mut q = v >> drop;
+            let rem = v & ((1u64 << drop) - 1);
+            let half = 1u64 << (drop - 1);
+            if rem + (q & 1) > half {
+                q += 1;
+            }
+            q
         }
+    };
+    if mant == 0 {
+        return sign_bit;
+    }
+    if mant >= (1u64 << 52) {
+        return sign_bit | (1u64 << 52) | (mant & ((1u64 << 52) - 1));
+    }
+    sign_bit | mant
+}
+
+/// Pure-integer conversion of `(-1)^is_neg * v * 2^(-shift_sum)` into IEEE-754 `f64` bits.
+#[inline]
+fn u128_to_f64_bits(is_neg: bool, v: u128, shift_sum: i32) -> u64 {
+    if v <= u64::MAX as u128 {
+        return u64_to_f64_bits(is_neg, v as u64, shift_sum);
+    }
+    let sign_bit: u64 = if is_neg { 1u64 << 63 } else { 0 };
+    let msb = (127 - v.leading_zeros()) as i64;
+    let mut exp = msb - (shift_sum as i64);
+
+    if exp > 1023 {
+        return sign_bit | (0x7ffu64 << 52);
+    }
+
+    if exp >= -1022 {
+        let drop = (msb - 52) as u32;
+        let mut q = (v >> drop) as u64;
+        let rem = v & ((1u128 << drop) - 1);
+        let half = 1u128 << (drop - 1);
+        if rem + ((q & 1) as u128) > half {
+            q += 1;
+            if q == (1u64 << 53) {
+                q >>= 1;
+                exp += 1;
+            }
+        }
+        if exp > 1023 {
+            return sign_bit | (0x7ffu64 << 52);
+        }
+        let biased = (exp + 1023) as u64;
+        return sign_bit | (biased << 52) | (q & ((1u64 << 52) - 1));
+    }
+
+    if exp < -1075 {
+        return sign_bit;
+    }
+    let drop = (shift_sum as i64) - 1074i64;
+    if drop <= 0 || drop > 128 {
+        return sign_bit;
+    }
+    let drop = drop as u32;
+    let mant: u64 = if drop == 128 {
+        let half = (v >> 127) != 0;
+        let sticky = (v & ((1u128 << 127) - 1)) != 0;
+        u64::from(half && sticky)
+    } else {
+        let mut q = (v >> drop) as u64;
+        let rem = v & ((1u128 << drop) - 1);
+        let half = 1u128 << (drop - 1);
+        if rem + ((q & 1) as u128) > half {
+            q += 1;
+        }
+        q
+    };
+    if mant == 0 {
+        return sign_bit;
+    }
+    if mant >= (1u64 << 52) {
+        return sign_bit | (1u64 << 52) | (mant & ((1u64 << 52) - 1));
+    }
+    sign_bit | mant
+}
+
+/// Pure-integer conversion of `(-1)^is_neg * abs_val * 2^(-shift_sum)` into IEEE-754 `f64` bits.
+///
+/// Uses zero floating-point operations (`+soft-float` safe).
+pub fn u256_to_f64_bits(is_neg: bool, abs_val: U256, shift_sum: i32) -> u64 {
+    if (abs_val.limbs[2] | abs_val.limbs[3]) == 0 {
+        if abs_val.limbs[1] == 0 {
+            return u64_to_f64_bits(is_neg, abs_val.limbs[0], shift_sum);
+        }
+        let v128 = (abs_val.limbs[0] as u128) | ((abs_val.limbs[1] as u128) << 64);
+        return u128_to_f64_bits(is_neg, v128, shift_sum);
+    }
+    let sign_bit: u64 = if is_neg { 1u64 << 63 } else { 0 };
+    let bits = abs_val.bit_len();
+    let msb = (bits - 1) as i64;
+    let mut exp = msb - (shift_sum as i64);
+
+    if exp > 1023 {
+        return sign_bit | (0x7ffu64 << 52);
+    }
+
+    if exp >= -1022 {
+        let drop = (msb - 52) as u32;
         let mut q = abs_val.shr(drop).low_u64();
         let half = abs_val.bit(drop - 1);
         let sticky = abs_val.has_low_bits_below(drop - 1);
         if half && (sticky || (q & 1) == 1) {
             q += 1;
+            if q == (1u64 << 53) {
+                q >>= 1;
+                exp += 1;
+            }
         }
-        q
+        if exp > 1023 {
+            return sign_bit | (0x7ffu64 << 52);
+        }
+        let biased = (exp + 1023) as u64;
+        return sign_bit | (biased << 52) | (q & ((1u64 << 52) - 1));
+    }
+
+    if exp < -1075 {
+        return sign_bit;
+    }
+    let shift_to_sub_ulp = 1074i64 - (shift_sum as i64);
+    let mant: u64 = if shift_to_sub_ulp >= 0 {
+        return sign_bit;
+    } else {
+        let drop = (-shift_to_sub_ulp) as u64;
+        if drop >= 256 {
+            let half = drop == 256 && abs_val.bit(255);
+            let sticky = drop == 256 && abs_val.has_low_bits_below(255);
+            u64::from(half && sticky)
+        } else {
+            let drop = drop as u32;
+            let mut q = abs_val.shr(drop).low_u64();
+            let half = abs_val.bit(drop - 1);
+            let sticky = abs_val.has_low_bits_below(drop - 1);
+            if half && (sticky || (q & 1) == 1) {
+                q += 1;
+            }
+            q
+        }
     };
     if mant == 0 {
         return sign_bit;
@@ -827,39 +962,38 @@ pub fn compute_row_shifts_f64_bits(
     let p_target = (precision_bits as i32) - 1;
     for (row_idx, out_slot) in shifts_out.iter_mut().enumerate().take(m) {
         let row = &a_bits[row_idx * k..(row_idx + 1) * k];
-        let mut max_exp = i32::MIN;
+        let mut max_biased = 0u32;
         for &bits in row {
-            if let Some(exp) = extract_f64_exp(bits)? {
-                if exp > max_exp {
-                    max_exp = exp;
-                }
+            let be = ((bits >> 52) & 0x7ff) as u32;
+            if be > max_biased {
+                max_biased = be;
             }
         }
-        *out_slot = if max_exp == i32::MIN {
-            0
+        if max_biased == 0x7ff {
+            return Err(RrnsError::NonFiniteFloatBits);
+        }
+        if max_biased != 0 {
+            *out_slot = p_target - ((max_biased as i32) - 1023);
         } else {
-            p_target - max_exp
-        };
+            let mut max_exp = i32::MIN;
+            for &bits in row {
+                let frac = bits & ((1u64 << 52) - 1);
+                if frac != 0 {
+                    let lz = frac.leading_zeros() - 11;
+                    let exp = -1022 - (lz as i32);
+                    if exp > max_exp {
+                        max_exp = exp;
+                    }
+                }
+            }
+            *out_slot = if max_exp == i32::MIN {
+                0
+            } else {
+                p_target - max_exp
+            };
+        }
     }
     Ok(())
-}
-
-/// Extract unbiased binary exponent from IEEE-754 `f64` bit pattern (returns `None` for ±0.0).
-#[inline(always)]
-fn extract_f64_exp(bits: u64) -> Result<Option<i32>, RrnsError> {
-    let biased_exp = ((bits >> 52) & 0x7ff) as u32;
-    if biased_exp == 0x7ff {
-        return Err(RrnsError::NonFiniteFloatBits);
-    }
-    if biased_exp == 0 {
-        let frac = bits & ((1u64 << 52) - 1);
-        if frac == 0 {
-            return Ok(None);
-        }
-        let lz = frac.leading_zeros() - 11;
-        return Ok(Some(-1022 - (lz as i32)));
-    }
-    Ok(Some((biased_exp as i32) - 1023))
 }
 
 /// Compute per-column binary exponent shifts from raw IEEE-754 `f64` bit patterns.
@@ -887,26 +1021,45 @@ pub fn compute_col_shifts_f64_bits(
         });
     }
     let p_target = (precision_bits as i32) - 1;
-    // Row-major scan (`t` outer, `j` inner) eliminates stride-`n` cache thrashing.
-    // Every finite f64 exponent lies in `[-1074, 1023]`, so `i32::MIN` is an exact empty sentinel.
+    // Branchless row-major biased-exponent max scan: `0x7ff` is the max 11-bit value, so
+    // any NaN/Inf automatically saturates `max_biased` to `0x7ff` without a per-element branch.
     let out = &mut shifts_out[..n];
-    out.fill(i32::MIN);
+    out.fill(0);
     for t in 0..k {
         let row = &b_bits[t * n..(t + 1) * n];
         for (max_slot, &bits) in out.iter_mut().zip(row.iter()) {
-            if let Some(exp) = extract_f64_exp(bits)? {
-                if exp > *max_slot {
-                    *max_slot = exp;
-                }
+            let be = ((bits >> 52) & 0x7ff) as i32;
+            if be > *max_slot {
+                *max_slot = be;
             }
         }
     }
-    for slot in out.iter_mut() {
-        *slot = if *slot == i32::MIN {
-            0
+    for (j, slot) in out.iter_mut().enumerate() {
+        let max_biased = *slot;
+        if max_biased == 0x7ff {
+            return Err(RrnsError::NonFiniteFloatBits);
+        }
+        if max_biased != 0 {
+            *slot = p_target - (max_biased - 1023);
         } else {
-            p_target - *slot
-        };
+            // All-zero or subnormal-only column: exact scan.
+            let mut max_exp = i32::MIN;
+            for t in 0..k {
+                let frac = b_bits[t * n + j] & ((1u64 << 52) - 1);
+                if frac != 0 {
+                    let lz = frac.leading_zeros() - 11;
+                    let exp = -1022 - (lz as i32);
+                    if exp > max_exp {
+                        max_exp = exp;
+                    }
+                }
+            }
+            *slot = if max_exp == i32::MIN {
+                0
+            } else {
+                p_target - max_exp
+            };
+        }
     }
     Ok(())
 }
@@ -1268,6 +1421,14 @@ impl SubsetGarnerTable {
     }
 }
 
+/// Width tier for overflow-free Kawamura-RNS parallel CRT accumulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrtTier {
+    U64,
+    U128,
+    U256,
+}
+
 /// Certified RRNS modulus schedule, Garner/CRT constants, and syndrome tables.
 ///
 /// Moduli are strictly descending `[m_0, ..., m_{n-1}]` with `2 <= m_i <= 255`:
@@ -1291,6 +1452,9 @@ pub struct RrnsOffloadPlan {
     info_garner_table: SubsetGarnerTable,
     info_cofactors: [U256; MAX_MODULI],
     info_cofactor_mod_check: [[u8; MAX_CHECK_MODULI]; MAX_MODULI],
+    info_crt_inv: [u8; MAX_MODULI],
+    info_product_mod_check: [u8; MAX_CHECK_MODULI],
+    info_crt_tier: CrtTier,
     syndrome_inv: [[u8; MAX_CHECK_MODULI]; MAX_MODULI],
 }
 
@@ -1456,18 +1620,28 @@ impl RrnsOffloadPlan {
         let info_half_ceil = info_product.half_ceil();
         let info_signed_bits_val = signed_bits_of_product(info_product);
 
-        // Precompute single-modulus error-correction syndrome tables for info moduli.
+        // Precompute single-modulus error-correction syndrome tables and Kawamura-RNS parallel
+        // CRT constants for info moduli.
         let mut info_cofactors = [U256::ZERO; MAX_MODULI];
         let mut info_cofactor_mod_check = [[0u8; MAX_CHECK_MODULI]; MAX_MODULI];
+        let mut info_crt_inv = [0u8; MAX_MODULI];
+        let mut info_product_mod_check = [0u8; MAX_CHECK_MODULI];
         let mut syndrome_inv = [[0u8; MAX_CHECK_MODULI]; MAX_MODULI];
 
+        for c in 0..redundant_count {
+            info_product_mod_check[c] = info_product.rem_u8(mod_arr[c]) as u8;
+        }
+
         for i in redundant_count..len {
-            let m_i = mod_arr[i] as u64;
+            let m_i_u8 = mod_arr[i];
+            let m_i = m_i_u8 as u64;
             let (u_i, rem) = info_product.div_rem_u64(m_i);
             if rem != 0 {
                 return Err(RrnsError::ModuliNotPairwiseCoprime);
             }
             info_cofactors[i] = u_i;
+            let u_mod_self = u_i.rem_u8(m_i_u8);
+            info_crt_inv[i - redundant_count] = mod_inverse_u64(u_mod_self, m_i)? as u8;
             for c in 0..redundant_count {
                 let m_c = mod_arr[c];
                 let u_mod_c = u_i.rem_u8(m_c);
@@ -1475,6 +1649,28 @@ impl RrnsOffloadPlan {
                 syndrome_inv[i][c] = mod_inverse_u64(u_mod_c, m_c as u64)? as u8;
             }
         }
+
+        // Kawamura quotient `q = floor(sum a_i * ceil(2^32 / m_i) / 2^32)` is guaranteed to be
+        // in `{q_true, q_true + 1}` with `q <= k_info`, and `M - X < M * (k_info*255/2^32) < M >> 16`.
+        // Using modular-wrapping ring arithmetic, the narrowest tier only needs
+        // `M <= MAX - (M >> 16)` (so `[0, M)` and `(MAX - M>>16, MAX]` are disjoint!).
+        let info_crt_tier = if (info_product.limbs[1]
+            | info_product.limbs[2]
+            | info_product.limbs[3])
+            == 0
+            && info_product.limbs[0] <= u64::MAX - (info_product.limbs[0] >> 16)
+        {
+            CrtTier::U64
+        } else if (info_product.limbs[2] | info_product.limbs[3]) == 0 {
+            let p128 = (info_product.limbs[0] as u128) | ((info_product.limbs[1] as u128) << 64);
+            if p128 <= u128::MAX - (p128 >> 16) {
+                CrtTier::U128
+            } else {
+                CrtTier::U256
+            }
+        } else {
+            CrtTier::U256
+        };
 
         Ok(Self {
             moduli: mod_arr,
@@ -1493,6 +1689,9 @@ impl RrnsOffloadPlan {
             info_garner_table,
             info_cofactors,
             info_cofactor_mod_check,
+            info_crt_inv,
+            info_product_mod_check,
+            info_crt_tier,
             syndrome_inv,
         })
     }
@@ -1921,6 +2120,40 @@ impl RrnsOffloadPlan {
             surviving_shards: present_count,
             required_shards: k_info,
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_all_present_slow(
+        &self,
+        slices: &[&[i8]; MAX_MODULI],
+        info_ordered: &[&[i8]; MAX_MODULI],
+        elem_idx: usize,
+        target_bits: u32,
+        fault_shard_mask: &mut u32,
+        corrected_elements: &mut usize,
+    ) -> Result<(bool, U256), RrnsError> {
+        let info_tbl = &self.info_garner_table;
+        let (fi_neg, fi_abs) = if info_tbl.count <= 8 {
+            let (n, m) = info_tbl.eval_u64_ordered(info_ordered, elem_idx);
+            (n, U256::from_u64(m))
+        } else if info_tbl.count <= 16 {
+            let (n, m) = info_tbl.eval_u128_ordered(info_ordered, elem_idx);
+            (n, U256::from_u128(m))
+        } else {
+            info_tbl.eval_u256_ordered(info_ordered, elem_idx)
+        };
+        let rec = self.finalize_all_present(
+            fi_neg,
+            fi_abs,
+            |c| slices[c][elem_idx],
+            target_bits,
+        )?;
+        if let RecoveryStatus::CorrectedSingleFault { modulus_idx, .. } = rec.status {
+            *fault_shard_mask |= 1u32 << modulus_idx;
+            *corrected_elements += 1;
+        }
+        Ok((rec.is_neg, rec.abs_val))
     }
 
     #[inline(always)]
@@ -2743,6 +2976,78 @@ pub fn encode_i128_all(
     Ok(())
 }
 
+/// Fused pure-integer IEEE-754 `f64`-bit scaling (round-to-nearest-even) and centered
+/// modulo `m in 2..=255` with narrow `u32`/`u56` Barrett fast paths.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn f64_bits_to_centered_mod_i8(
+    bits: u64,
+    shift: i32,
+    m64: u64,
+    half: u64,
+    magic32: u64,
+    magic64: u128,
+    p1: u64,
+    p2: u64,
+    p3: u64,
+) -> Result<i8, RrnsError> {
+    let is_neg = (bits >> 63) != 0;
+    let biased_exp = ((bits >> 52) & 0x7ff) as u32;
+    if biased_exp == 0x7ff {
+        return Err(RrnsError::NonFiniteFloatBits);
+    }
+    let frac = bits & ((1u64 << 52) - 1);
+    let (sig, exp) = if biased_exp != 0 {
+        ((1u64 << 52) | frac, (biased_exp as i32) - 1023)
+    } else if frac == 0 {
+        return Ok(0);
+    } else {
+        let lz = frac.leading_zeros() - 11;
+        (frac << lz, -1022 - (lz as i32))
+    };
+    let p2_exp = (exp - 52)
+        .checked_add(shift)
+        .ok_or(RrnsError::OverflowI128)?;
+    let r_abs = if p2_exp >= 0 {
+        if p2_exp > 74 {
+            return Err(RrnsError::OverflowI128);
+        }
+        if p2_exp < 4 {
+            let v = sig << (p2_exp as u32);
+            fast_rem_u56_u8(v, m64 as u8, magic64 as u64)
+        } else {
+            let mag = (sig as u128) << (p2_exp as u32);
+            fast_rem_u128_precomp(mag, m64, magic64 as u64, p1, p2, p3)
+        }
+    } else {
+        let sh = (-p2_exp) as u32;
+        let mag = if sh >= 64 {
+            0u64
+        } else {
+            let q = sig >> sh;
+            let rem = sig & ((1u64 << sh) - 1);
+            let half_sh = 1u64 << (sh - 1);
+            q + u64::from(rem + (q & 1) > half_sh)
+        };
+        if mag < (1u64 << 24) {
+            fast_rem_u32_precomp(mag as u32, m64 as u32, magic32) as u64
+        } else {
+            fast_rem_u56_u8(mag, m64 as u8, magic64 as u64)
+        }
+    };
+    let r = if is_neg && r_abs != 0 {
+        m64 - r_abs
+    } else {
+        r_abs
+    };
+    let centered = if r > half {
+        (r as i64) - (m64 as i64)
+    } else {
+        r as i64
+    };
+    Ok(centered as i8)
+}
+
 /// Encode row-major `A (m x k)` from raw IEEE-754 `f64` bits with per-row shifts into one shard.
 pub fn encode_f64_bits_row_scaled_shard(
     modulus: u8,
@@ -2777,6 +3082,7 @@ pub fn encode_f64_bits_row_scaled_shard(
     let info = &MOD_U8_TABLE[modulus as usize];
     let m64 = modulus as u64;
     let half = m64 >> 1;
+    let magic32 = info.magic32 as u64;
     let magic64 = info.magic64 as u128;
     let p1 = info.pow32[0] as u64;
     let p2 = info.pow32[1] as u64;
@@ -2786,8 +3092,7 @@ pub fn encode_f64_bits_row_scaled_shard(
         let a_row = &a_bits[i * k..(i + 1) * k];
         let out_row = &mut out_shard[i * k..(i + 1) * k];
         for (dst, &bits) in out_row.iter_mut().zip(a_row.iter()) {
-            let scaled = f64_bits_to_scaled_i128(bits, sh)?;
-            *dst = center_mod_i128_precomp(scaled, m64, half, magic64, p1, p2, p3);
+            *dst = f64_bits_to_centered_mod_i8(bits, sh, m64, half, magic32, magic64, p1, p2, p3)?;
         }
     }
     Ok(())
@@ -2827,6 +3132,7 @@ pub fn encode_f64_bits_col_scaled_shard(
     let info = &MOD_U8_TABLE[modulus as usize];
     let m64 = modulus as u64;
     let half = m64 >> 1;
+    let magic32 = info.magic32 as u64;
     let magic64 = info.magic64 as u128;
     let p1 = info.pow32[0] as u64;
     let p2 = info.pow32[1] as u64;
@@ -2836,8 +3142,7 @@ pub fn encode_f64_bits_col_scaled_shard(
         let b_row = &b_bits[t * n..(t + 1) * n];
         let out_row = &mut out_shard[t * n..(t + 1) * n];
         for ((dst, &bits), &sh) in out_row.iter_mut().zip(b_row.iter()).zip(shifts.iter()) {
-            let scaled = f64_bits_to_scaled_i128(bits, sh)?;
-            *dst = center_mod_i128_precomp(scaled, m64, half, magic64, p1, p2, p3);
+            *dst = f64_bits_to_centered_mod_i8(bits, sh, m64, half, magic32, magic64, p1, p2, p3)?;
         }
     }
     Ok(())
@@ -3167,133 +3472,173 @@ pub fn int8_mod_gemm_shard(
         return Ok(());
     }
 
-    // Stack-only cache-blocked GEMM (`~8 KiB` stack, zero heap allocations):
-    // B panels are transposed to `[NC][KC]` so both A rows and B columns stream contiguously
-    // along `k` (stride-1 SIMD loads -> `smlal`/`sdot` vectorization with zero spills).
+    // Cache-blocked GEMM with transposed B panels `[NC][KC]` (4 KiB, L1-resident):
+    // - For `m <= MC`, stays strictly on the stack (`~8 KiB`, zero heap allocations).
+    // - For `m > MC`, loops `j0` outer -> `k0` middle -> `i0` inner so each `B` panel is
+    //   transposed ONCE (instead of `ceil(m / MC)` times), keeping `b_pack` hot in L1D.
     const MC: usize = 64;
     const NC: usize = 16;
     const KC: usize = 256;
 
-    let mut c_acc = [[0i32; NC]; MC];
     let mut b_pack = [[0i8; KC]; NC];
 
-    let mut i0 = 0usize;
-    while i0 < m {
-        let mc = (m - i0).min(MC);
+    #[inline(always)]
+    fn pack_b_panel(
+        b_shard: &[i8],
+        n: usize,
+        k0: usize,
+        kc: usize,
+        j0: usize,
+        nc: usize,
+        nc_pad: usize,
+        b_pack: &mut [[i8; KC]; NC],
+    ) {
+        if nc == NC {
+            for t in 0..kc {
+                let b_src = &b_shard[(k0 + t) * n + j0..(k0 + t) * n + j0 + NC];
+                for jj in 0..NC {
+                    b_pack[jj][t] = b_src[jj];
+                }
+            }
+        } else {
+            for t in 0..kc {
+                let b_src = &b_shard[(k0 + t) * n + j0..(k0 + t) * n + j0 + nc];
+                for jj in 0..nc {
+                    b_pack[jj][t] = b_src[jj];
+                }
+            }
+            for b_col in &mut b_pack[nc..nc_pad] {
+                b_col[..kc].fill(0);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn run_panel_k_slice(
+        a_shard: &[i8],
+        k: usize,
+        k0: usize,
+        kc: usize,
+        m: usize,
+        nc_pad: usize,
+        b_pack: &[[i8; KC]; NC],
+        c_acc: &mut [[i32; NC]],
+    ) {
+        let mut ii = 0usize;
+        while ii + 4 <= m {
+            let a0 = &a_shard[ii * k + k0..ii * k + k0 + kc];
+            let a1 = &a_shard[(ii + 1) * k + k0..(ii + 1) * k + k0 + kc];
+            let a2 = &a_shard[(ii + 2) * k + k0..(ii + 2) * k + k0 + kc];
+            let a3 = &a_shard[(ii + 3) * k + k0..(ii + 3) * k + k0 + kc];
+            let (r0, rest) = c_acc[ii..ii + 4].split_at_mut(1);
+            let (r1, rest) = rest.split_at_mut(1);
+            let (r2, r3) = rest.split_at_mut(1);
+            let mut jj = 0usize;
+            while jj < nc_pad {
+                gemm_dot_4x4(
+                    a0,
+                    a1,
+                    a2,
+                    a3,
+                    &b_pack[jj][..kc],
+                    &b_pack[jj + 1][..kc],
+                    &b_pack[jj + 2][..kc],
+                    &b_pack[jj + 3][..kc],
+                    &mut r0[0][jj..jj + 4],
+                    &mut r1[0][jj..jj + 4],
+                    &mut r2[0][jj..jj + 4],
+                    &mut r3[0][jj..jj + 4],
+                );
+                jj += 4;
+            }
+            ii += 4;
+        }
+        while ii + 2 <= m {
+            let a0 = &a_shard[ii * k + k0..ii * k + k0 + kc];
+            let a1 = &a_shard[(ii + 1) * k + k0..(ii + 1) * k + k0 + kc];
+            let (r0, r1) = c_acc[ii..ii + 2].split_at_mut(1);
+            let mut jj = 0usize;
+            while jj < nc_pad {
+                gemm_dot_2x4(
+                    a0,
+                    a1,
+                    &b_pack[jj][..kc],
+                    &b_pack[jj + 1][..kc],
+                    &b_pack[jj + 2][..kc],
+                    &b_pack[jj + 3][..kc],
+                    &mut r0[0][jj..jj + 4],
+                    &mut r1[0][jj..jj + 4],
+                );
+                jj += 4;
+            }
+            ii += 2;
+        }
+        if ii < m {
+            let a0 = &a_shard[ii * k + k0..ii * k + k0 + kc];
+            let mut jj = 0usize;
+            while jj < nc_pad {
+                gemm_dot_1x4(
+                    a0,
+                    &b_pack[jj][..kc],
+                    &b_pack[jj + 1][..kc],
+                    &b_pack[jj + 2][..kc],
+                    &b_pack[jj + 3][..kc],
+                    &mut c_acc[ii][jj..jj + 4],
+                );
+                jj += 4;
+            }
+        }
+    }
+
+    if m <= MC {
+        let mut c_acc = [[0i32; NC]; MC];
         let mut j0 = 0usize;
         while j0 < n {
             let nc = (n - j0).min(NC);
             let nc_pad = (nc + 3) & !3;
-
-            for row in &mut c_acc[..mc] {
+            for row in &mut c_acc[..m] {
                 row[..nc_pad].fill(0);
             }
-
             let mut k0 = 0usize;
             while k0 < k {
                 let kc = (k - k0).min(KC);
-
-                // Transpose B[k0..k0+kc, j0..j0+nc] into b_pack[0..nc][0..kc].
-                if nc == NC {
-                    for t in 0..kc {
-                        let b_src: &[i8; NC] = b_shard[(k0 + t) * n + j0..(k0 + t) * n + j0 + NC]
-                            .try_into()
-                            .unwrap();
-                        for jj in 0..NC {
-                            b_pack[jj][t] = b_src[jj];
-                        }
-                    }
-                } else {
-                    for t in 0..kc {
-                        let b_src = &b_shard[(k0 + t) * n + j0..(k0 + t) * n + j0 + nc];
-                        for jj in 0..nc {
-                            b_pack[jj][t] = b_src[jj];
-                        }
-                    }
-                    for b_col in &mut b_pack[nc..nc_pad] {
-                        b_col[..kc].fill(0);
-                    }
-                }
-
-                let mut ii = 0usize;
-                while ii + 4 <= mc {
-                    let a0 = &a_shard[(i0 + ii) * k + k0..(i0 + ii) * k + k0 + kc];
-                    let a1 = &a_shard[(i0 + ii + 1) * k + k0..(i0 + ii + 1) * k + k0 + kc];
-                    let a2 = &a_shard[(i0 + ii + 2) * k + k0..(i0 + ii + 2) * k + k0 + kc];
-                    let a3 = &a_shard[(i0 + ii + 3) * k + k0..(i0 + ii + 3) * k + k0 + kc];
-                    let (r0, rest) = c_acc[ii..ii + 4].split_at_mut(1);
-                    let (r1, rest) = rest.split_at_mut(1);
-                    let (r2, r3) = rest.split_at_mut(1);
-                    let mut jj = 0usize;
-                    while jj < nc_pad {
-                        gemm_dot_4x4(
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            &b_pack[jj][..kc],
-                            &b_pack[jj + 1][..kc],
-                            &b_pack[jj + 2][..kc],
-                            &b_pack[jj + 3][..kc],
-                            &mut r0[0][jj..jj + 4],
-                            &mut r1[0][jj..jj + 4],
-                            &mut r2[0][jj..jj + 4],
-                            &mut r3[0][jj..jj + 4],
-                        );
-                        jj += 4;
-                    }
-                    ii += 4;
-                }
-                while ii + 2 <= mc {
-                    let a0 = &a_shard[(i0 + ii) * k + k0..(i0 + ii) * k + k0 + kc];
-                    let a1 = &a_shard[(i0 + ii + 1) * k + k0..(i0 + ii + 1) * k + k0 + kc];
-                    let (r0, r1) = c_acc[ii..ii + 2].split_at_mut(1);
-                    let mut jj = 0usize;
-                    while jj < nc_pad {
-                        gemm_dot_2x4(
-                            a0,
-                            a1,
-                            &b_pack[jj][..kc],
-                            &b_pack[jj + 1][..kc],
-                            &b_pack[jj + 2][..kc],
-                            &b_pack[jj + 3][..kc],
-                            &mut r0[0][jj..jj + 4],
-                            &mut r1[0][jj..jj + 4],
-                        );
-                        jj += 4;
-                    }
-                    ii += 2;
-                }
-                if ii < mc {
-                    let a0 = &a_shard[(i0 + ii) * k + k0..(i0 + ii) * k + k0 + kc];
-                    let mut jj = 0usize;
-                    while jj < nc_pad {
-                        gemm_dot_1x4(
-                            a0,
-                            &b_pack[jj][..kc],
-                            &b_pack[jj + 1][..kc],
-                            &b_pack[jj + 2][..kc],
-                            &b_pack[jj + 3][..kc],
-                            &mut c_acc[ii][jj..jj + 4],
-                        );
-                        jj += 4;
-                    }
-                }
-
+                pack_b_panel(b_shard, n, k0, kc, j0, nc, nc_pad, &mut b_pack);
+                run_panel_k_slice(a_shard, k, k0, kc, m, nc_pad, &b_pack, &mut c_acc[..m]);
                 k0 += kc;
             }
-
-            // Reduce accumulated i32 tile once into c_out via division-free Barrett reduction.
-            for (ii, acc_row) in c_acc.iter().enumerate().take(mc) {
-                let c_row = &mut c_out[(i0 + ii) * n + j0..(i0 + ii) * n + j0 + nc];
+            for (ii, acc_row) in c_acc.iter().enumerate().take(m) {
+                let c_row = &mut c_out[ii * n + j0..ii * n + j0 + nc];
                 for (dst, &val) in c_row.iter_mut().zip(acc_row[..nc].iter()) {
                     *dst = center_mod_i8_precomp(val, m_i64, half_i64, magic32_i64);
                 }
             }
-
             j0 += nc;
         }
-        i0 += mc;
+    } else {
+        let mut c_acc = alloc::vec![[0i32; NC]; m];
+        let mut j0 = 0usize;
+        while j0 < n {
+            let nc = (n - j0).min(NC);
+            let nc_pad = (nc + 3) & !3;
+            for row in &mut c_acc {
+                row[..nc_pad].fill(0);
+            }
+            let mut k0 = 0usize;
+            while k0 < k {
+                let kc = (k - k0).min(KC);
+                pack_b_panel(b_shard, n, k0, kc, j0, nc, nc_pad, &mut b_pack);
+                run_panel_k_slice(a_shard, k, k0, kc, m, nc_pad, &b_pack, &mut c_acc);
+                k0 += kc;
+            }
+            for (ii, acc_row) in c_acc.iter().enumerate() {
+                let c_row = &mut c_out[ii * n + j0..ii * n + j0 + nc];
+                for (dst, &val) in c_row.iter_mut().zip(acc_row[..nc].iter()) {
+                    *dst = center_mod_i8_precomp(val, m_i64, half_i64, magic32_i64);
+                }
+            }
+            j0 += nc;
+        }
     }
 
     Ok(())
@@ -3548,6 +3893,496 @@ pub struct RecoveryReport {
     pub corrected_elements: usize,
     pub erased_shards: usize,
     pub fault_reports: Vec<PeerFaultReport>,
+}
+
+const CRT_TILE: usize = 64;
+
+/// 64-element L1-tiled Kawamura-RNS parallel CRT for `CrtTier::U64` (`r == 2`, all moduli >= 128).
+///
+/// Uses pure `u32 * u32 -> u64` (`umlal.2d` / `vpmuludq`) and `u32` (`mla.4s`) accumulators
+/// because neither ARM64 NEON nor x86_64 AVX2 has native `u64 * u64 -> u64` SIMD multiply.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn reconstruct_all_present_u64_r2<F>(
+    plan: &RrnsOffloadPlan,
+    slices: &[&[i8]; MAX_MODULI],
+    info_ordered: &[&[i8]; MAX_MODULI],
+    elems: usize,
+    target_bits: u32,
+    fault_shard_mask: &mut u32,
+    corrected_elements: &mut usize,
+    mut emit: F,
+) -> Result<(), RrnsError>
+where
+    F: FnMut(usize, bool, U256) -> Result<(), RrnsError>,
+{
+    let k_info = plan.k_info();
+    let info_tbl = &plan.info_garner_table;
+    let prod64 = plan.info_product.limbs[0];
+    let half64 = prod64 >> 1;
+    let half_ceil64 = plan.info_half_ceil.limbs[0];
+    let mc0 = plan.moduli[0] as u32;
+    let mc1 = plan.moduli[1] as u32;
+    let magic_c0 = MOD_U8_TABLE[mc0 as usize].magic32 as u64;
+    let magic_c1 = MOD_U8_TABLE[mc1 as usize].magic32 as u64;
+    let pm0 = plan.info_product_mod_check[0] as u32;
+    let pm1 = plan.info_product_mod_check[1] as u32;
+    let (s_c0, s_c1) = (slices[0], slices[1]);
+
+    let mut acc0_buf = [0u64; CRT_TILE];
+    let mut acc1_buf = [0u32; CRT_TILE];
+    let mut frac_buf = [0u64; CRT_TILE];
+    let mut c0_buf = [0u32; CRT_TILE];
+    let mut c1_buf = [0u32; CRT_TILE];
+
+    let mut base = 0usize;
+    while base < elems {
+        let tlen = (elems - base).min(CRT_TILE);
+        acc0_buf.fill(0);
+        acc1_buf.fill(0);
+        frac_buf.fill(0);
+        c0_buf.fill(0);
+        c1_buf.fill(0);
+
+        if tlen == CRT_TILE {
+            for step in 0..k_info {
+                let i = 2 + step;
+                let m32 = info_tbl.moduli[step] as u32;
+                let m_i32 = m32 as i32;
+                let inv = plan.info_crt_inv[step] as u32;
+                let magic = info_tbl.magic32[step] as u64;
+                let cof = plan.info_cofactors[i].limbs[0];
+                let w0 = (cof as u32) as u64;
+                let w1 = (cof >> 32) as u32;
+                let cm0 = plan.info_cofactor_mod_check[i][0] as u32;
+                let cm1 = plan.info_cofactor_mod_check[i][1] as u32;
+                let src = &info_ordered[step][base..base + CRT_TILE];
+
+                for j in 0..CRT_TILE {
+                    let v = src[j] as i32;
+                    let r_u = if v < 0 { v + m_i32 } else { v } as u32;
+                    let prod_inv = r_u * inv;
+                    let q_a = ((prod_inv as u64 * magic) >> 32) as u32;
+                    let a = prod_inv - q_a * m32;
+                    let a64 = a as u64;
+                    acc0_buf[j] += a64 * w0;
+                    acc1_buf[j] = acc1_buf[j].wrapping_add(a.wrapping_mul(w1));
+                    frac_buf[j] += a64 * magic;
+                    c0_buf[j] += a * cm0;
+                    c1_buf[j] += a * cm1;
+                }
+            }
+        } else {
+            for step in 0..k_info {
+                let i = 2 + step;
+                let m32 = info_tbl.moduli[step] as u32;
+                let m_i32 = m32 as i32;
+                let inv = plan.info_crt_inv[step] as u32;
+                let magic = info_tbl.magic32[step] as u64;
+                let cof = plan.info_cofactors[i].limbs[0];
+                let w0 = (cof as u32) as u64;
+                let w1 = (cof >> 32) as u32;
+                let cm0 = plan.info_cofactor_mod_check[i][0] as u32;
+                let cm1 = plan.info_cofactor_mod_check[i][1] as u32;
+                let src = &info_ordered[step][base..base + tlen];
+
+                for j in 0..tlen {
+                    let v = src[j] as i32;
+                    let r_u = if v < 0 { v + m_i32 } else { v } as u32;
+                    let prod_inv = r_u * inv;
+                    let q_a = ((prod_inv as u64 * magic) >> 32) as u32;
+                    let a = prod_inv - q_a * m32;
+                    let a64 = a as u64;
+                    acc0_buf[j] += a64 * w0;
+                    acc1_buf[j] = acc1_buf[j].wrapping_add(a.wrapping_mul(w1));
+                    frac_buf[j] += a64 * magic;
+                    c0_buf[j] += a * cm0;
+                    c1_buf[j] += a * cm1;
+                }
+            }
+        }
+
+        let rc0 = &s_c0[base..base + tlen];
+        let rc1 = &s_c1[base..base + tlen];
+        for j in 0..tlen {
+            let sum = acc0_buf[j].wrapping_add((acc1_buf[j] as u64) << 32);
+            let q = frac_buf[j] >> 32;
+            let diff = sum.wrapping_sub(q.wrapping_mul(prod64));
+            let (x_neg, x_u64, q_true) = if diff >= prod64 {
+                (true, diff.wrapping_neg(), q - 1)
+            } else if diff > half64 {
+                (true, prod64 - diff, q)
+            } else {
+                (false, diff, q)
+            };
+            let qt = q_true as u32;
+            let e0 = fast_rem_u32_precomp(c0_buf[j] + (mc0 << 5) - qt * pm0, mc0, magic_c0);
+            let e1 = fast_rem_u32_precomp(c1_buf[j] + (mc1 << 5) - qt * pm1, mc1, magic_c1);
+            let r0 = i8_rem_euclid_ge128(rc0[j], mc0 as u64) as u32;
+            let r1 = i8_rem_euclid_ge128(rc1[j], mc1 as u64) as u32;
+            if x_u64 < half_ceil64 && e0 == r0 && e1 == r1 {
+                emit(base + j, x_neg, U256::from_u64(x_u64))?;
+            } else {
+                let (fn_neg, fn_abs) = plan.handle_all_present_slow(
+                    slices,
+                    info_ordered,
+                    base + j,
+                    target_bits,
+                    fault_shard_mask,
+                    corrected_elements,
+                )?;
+                emit(base + j, fn_neg, fn_abs)?;
+            }
+        }
+        base += tlen;
+    }
+    Ok(())
+}
+
+/// 64-element L1-tiled Kawamura-RNS parallel CRT for `CrtTier::U128` (`r == 2`, all moduli >= 128).
+/// Pure `u32 * u32 -> u64` (`umlal.2d` / `vpmuludq`) accumulators across 4 32-bit limbs.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn reconstruct_all_present_u128_r2<F>(
+    plan: &RrnsOffloadPlan,
+    slices: &[&[i8]; MAX_MODULI],
+    info_ordered: &[&[i8]; MAX_MODULI],
+    elems: usize,
+    target_bits: u32,
+    fault_shard_mask: &mut u32,
+    corrected_elements: &mut usize,
+    mut emit: F,
+) -> Result<(), RrnsError>
+where
+    F: FnMut(usize, bool, U256) -> Result<(), RrnsError>,
+{
+    let k_info = plan.k_info();
+    let info_tbl = &plan.info_garner_table;
+    let prod128 =
+        (plan.info_product.limbs[0] as u128) | ((plan.info_product.limbs[1] as u128) << 64);
+    let half128 = prod128 >> 1;
+    let half_ceil128 =
+        (plan.info_half_ceil.limbs[0] as u128) | ((plan.info_half_ceil.limbs[1] as u128) << 64);
+    let mc0 = plan.moduli[0] as u32;
+    let mc1 = plan.moduli[1] as u32;
+    let magic_c0 = MOD_U8_TABLE[mc0 as usize].magic32 as u64;
+    let magic_c1 = MOD_U8_TABLE[mc1 as usize].magic32 as u64;
+    let pm0 = plan.info_product_mod_check[0] as u32;
+    let pm1 = plan.info_product_mod_check[1] as u32;
+    let (s_c0, s_c1) = (slices[0], slices[1]);
+
+    let mut acc0_buf = [0u64; CRT_TILE];
+    let mut acc1_buf = [0u64; CRT_TILE];
+    let mut acc2_buf = [0u64; CRT_TILE];
+    let mut acc3_buf = [0u32; CRT_TILE];
+    let mut frac_buf = [0u64; CRT_TILE];
+    let mut c0_buf = [0u32; CRT_TILE];
+    let mut c1_buf = [0u32; CRT_TILE];
+
+    let mut base = 0usize;
+    while base < elems {
+        let tlen = (elems - base).min(CRT_TILE);
+        acc0_buf.fill(0);
+        acc1_buf.fill(0);
+        acc2_buf.fill(0);
+        acc3_buf.fill(0);
+        frac_buf.fill(0);
+        c0_buf.fill(0);
+        c1_buf.fill(0);
+
+        if tlen == CRT_TILE {
+            for step in 0..k_info {
+                let i = 2 + step;
+                let m32 = info_tbl.moduli[step] as u32;
+                let m_i32 = m32 as i32;
+                let inv = plan.info_crt_inv[step] as u32;
+                let magic = info_tbl.magic32[step] as u64;
+                let l0 = plan.info_cofactors[i].limbs[0];
+                let l1 = plan.info_cofactors[i].limbs[1];
+                let w0 = (l0 as u32) as u64;
+                let w1 = l0 >> 32;
+                let w2 = (l1 as u32) as u64;
+                let w3 = (l1 >> 32) as u32;
+                let cm0 = plan.info_cofactor_mod_check[i][0] as u32;
+                let cm1 = plan.info_cofactor_mod_check[i][1] as u32;
+                let src = &info_ordered[step][base..base + CRT_TILE];
+
+                for j in 0..CRT_TILE {
+                    let v = src[j] as i32;
+                    let r_u = if v < 0 { v + m_i32 } else { v } as u32;
+                    let prod_inv = r_u * inv;
+                    let q_a = ((prod_inv as u64 * magic) >> 32) as u32;
+                    let a = prod_inv - q_a * m32;
+                    let a64 = a as u64;
+                    acc0_buf[j] += a64 * w0;
+                    acc1_buf[j] += a64 * w1;
+                    acc2_buf[j] += a64 * w2;
+                    acc3_buf[j] = acc3_buf[j].wrapping_add(a.wrapping_mul(w3));
+                    frac_buf[j] += a64 * magic;
+                    c0_buf[j] += a * cm0;
+                    c1_buf[j] += a * cm1;
+                }
+            }
+        } else {
+            for step in 0..k_info {
+                let i = 2 + step;
+                let m32 = info_tbl.moduli[step] as u32;
+                let m_i32 = m32 as i32;
+                let inv = plan.info_crt_inv[step] as u32;
+                let magic = info_tbl.magic32[step] as u64;
+                let l0 = plan.info_cofactors[i].limbs[0];
+                let l1 = plan.info_cofactors[i].limbs[1];
+                let w0 = (l0 as u32) as u64;
+                let w1 = l0 >> 32;
+                let w2 = (l1 as u32) as u64;
+                let w3 = (l1 >> 32) as u32;
+                let cm0 = plan.info_cofactor_mod_check[i][0] as u32;
+                let cm1 = plan.info_cofactor_mod_check[i][1] as u32;
+                let src = &info_ordered[step][base..base + tlen];
+
+                for j in 0..tlen {
+                    let v = src[j] as i32;
+                    let r_u = if v < 0 { v + m_i32 } else { v } as u32;
+                    let prod_inv = r_u * inv;
+                    let q_a = ((prod_inv as u64 * magic) >> 32) as u32;
+                    let a = prod_inv - q_a * m32;
+                    let a64 = a as u64;
+                    acc0_buf[j] += a64 * w0;
+                    acc1_buf[j] += a64 * w1;
+                    acc2_buf[j] += a64 * w2;
+                    acc3_buf[j] = acc3_buf[j].wrapping_add(a.wrapping_mul(w3));
+                    frac_buf[j] += a64 * magic;
+                    c0_buf[j] += a * cm0;
+                    c1_buf[j] += a * cm1;
+                }
+            }
+        }
+
+        let rc0 = &s_c0[base..base + tlen];
+        let rc1 = &s_c1[base..base + tlen];
+        for j in 0..tlen {
+            let t0 = acc0_buf[j];
+            let t1 = acc1_buf[j] + (t0 >> 32);
+            let t2 = acc2_buf[j] + (t1 >> 32);
+            let t3 = acc3_buf[j].wrapping_add((t2 >> 32) as u32);
+            let lo = ((t0 as u32) as u64) | (((t1 as u32) as u64) << 32);
+            let hi = ((t2 as u32) as u64) | ((t3 as u64) << 32);
+            let sum = (lo as u128) | ((hi as u128) << 64);
+            let q = frac_buf[j] >> 32;
+            let diff = sum.wrapping_sub((q as u128).wrapping_mul(prod128));
+            let (x_neg, x_u128, q_true) = if diff >= prod128 {
+                (true, diff.wrapping_neg(), q - 1)
+            } else if diff > half128 {
+                (true, prod128 - diff, q)
+            } else {
+                (false, diff, q)
+            };
+            let qt = q_true as u32;
+            let e0 = fast_rem_u32_precomp(c0_buf[j] + (mc0 << 5) - qt * pm0, mc0, magic_c0);
+            let e1 = fast_rem_u32_precomp(c1_buf[j] + (mc1 << 5) - qt * pm1, mc1, magic_c1);
+            let r0 = i8_rem_euclid_ge128(rc0[j], mc0 as u64) as u32;
+            let r1 = i8_rem_euclid_ge128(rc1[j], mc1 as u64) as u32;
+            if x_u128 < half_ceil128 && e0 == r0 && e1 == r1 {
+                emit(base + j, x_neg, U256::from_u128(x_u128))?;
+            } else {
+                let (fn_neg, fn_abs) = plan.handle_all_present_slow(
+                    slices,
+                    info_ordered,
+                    base + j,
+                    target_bits,
+                    fault_shard_mask,
+                    corrected_elements,
+                )?;
+                emit(base + j, fn_neg, fn_abs)?;
+            }
+        }
+        base += tlen;
+    }
+    Ok(())
+}
+
+/// 64-element L1-tiled Kawamura-RNS parallel CRT for 3-limb `CrtTier::U256` (`r == 2`, all >= 128).
+/// Pure `u32 * u32 -> u64` (`umlal.2d` / `vpmuludq`) accumulators across 6 32-bit limbs.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn reconstruct_all_present_u256_r2<F>(
+    plan: &RrnsOffloadPlan,
+    slices: &[&[i8]; MAX_MODULI],
+    info_ordered: &[&[i8]; MAX_MODULI],
+    elems: usize,
+    target_bits: u32,
+    fault_shard_mask: &mut u32,
+    corrected_elements: &mut usize,
+    mut emit: F,
+) -> Result<(), RrnsError>
+where
+    F: FnMut(usize, bool, U256) -> Result<(), RrnsError>,
+{
+    let k_info = plan.k_info();
+    let info_tbl = &plan.info_garner_table;
+    let prod = plan.info_product;
+    let half = prod.shr(1);
+    let half_ceil = plan.info_half_ceil;
+    let mc0 = plan.moduli[0] as u32;
+    let mc1 = plan.moduli[1] as u32;
+    let magic_c0 = MOD_U8_TABLE[mc0 as usize].magic32 as u64;
+    let magic_c1 = MOD_U8_TABLE[mc1 as usize].magic32 as u64;
+    let pm0 = plan.info_product_mod_check[0] as u32;
+    let pm1 = plan.info_product_mod_check[1] as u32;
+    let (s_c0, s_c1) = (slices[0], slices[1]);
+
+    let mut acc0_buf = [0u64; CRT_TILE];
+    let mut acc1_buf = [0u64; CRT_TILE];
+    let mut acc2_buf = [0u64; CRT_TILE];
+    let mut acc3_buf = [0u64; CRT_TILE];
+    let mut acc4_buf = [0u64; CRT_TILE];
+    let mut acc5_buf = [0u64; CRT_TILE];
+    let mut frac_buf = [0u64; CRT_TILE];
+    let mut c0_buf = [0u32; CRT_TILE];
+    let mut c1_buf = [0u32; CRT_TILE];
+
+    let mut base = 0usize;
+    while base < elems {
+        let tlen = (elems - base).min(CRT_TILE);
+        acc0_buf.fill(0);
+        acc1_buf.fill(0);
+        acc2_buf.fill(0);
+        acc3_buf.fill(0);
+        acc4_buf.fill(0);
+        acc5_buf.fill(0);
+        frac_buf.fill(0);
+        c0_buf.fill(0);
+        c1_buf.fill(0);
+
+        if tlen == CRT_TILE {
+            for step in 0..k_info {
+                let i = 2 + step;
+                let m32 = info_tbl.moduli[step] as u32;
+                let m_i32 = m32 as i32;
+                let inv = plan.info_crt_inv[step] as u32;
+                let magic = info_tbl.magic32[step] as u64;
+                let l0 = plan.info_cofactors[i].limbs[0];
+                let l1 = plan.info_cofactors[i].limbs[1];
+                let l2 = plan.info_cofactors[i].limbs[2];
+                let w0 = (l0 as u32) as u64;
+                let w1 = l0 >> 32;
+                let w2 = (l1 as u32) as u64;
+                let w3 = l1 >> 32;
+                let w4 = (l2 as u32) as u64;
+                let w5 = l2 >> 32;
+                let cm0 = plan.info_cofactor_mod_check[i][0] as u32;
+                let cm1 = plan.info_cofactor_mod_check[i][1] as u32;
+                let src = &info_ordered[step][base..base + CRT_TILE];
+
+                for j in 0..CRT_TILE {
+                    let v = src[j] as i32;
+                    let r_u = if v < 0 { v + m_i32 } else { v } as u32;
+                    let prod_inv = r_u * inv;
+                    let q_a = ((prod_inv as u64 * magic) >> 32) as u32;
+                    let a = prod_inv - q_a * m32;
+                    let a64 = a as u64;
+                    acc0_buf[j] += a64 * w0;
+                    acc1_buf[j] += a64 * w1;
+                    acc2_buf[j] += a64 * w2;
+                    acc3_buf[j] += a64 * w3;
+                    acc4_buf[j] += a64 * w4;
+                    acc5_buf[j] += a64 * w5;
+                    frac_buf[j] += a64 * magic;
+                    c0_buf[j] += a * cm0;
+                    c1_buf[j] += a * cm1;
+                }
+            }
+        } else {
+            for step in 0..k_info {
+                let i = 2 + step;
+                let m32 = info_tbl.moduli[step] as u32;
+                let m_i32 = m32 as i32;
+                let inv = plan.info_crt_inv[step] as u32;
+                let magic = info_tbl.magic32[step] as u64;
+                let l0 = plan.info_cofactors[i].limbs[0];
+                let l1 = plan.info_cofactors[i].limbs[1];
+                let l2 = plan.info_cofactors[i].limbs[2];
+                let w0 = (l0 as u32) as u64;
+                let w1 = l0 >> 32;
+                let w2 = (l1 as u32) as u64;
+                let w3 = l1 >> 32;
+                let w4 = (l2 as u32) as u64;
+                let w5 = l2 >> 32;
+                let cm0 = plan.info_cofactor_mod_check[i][0] as u32;
+                let cm1 = plan.info_cofactor_mod_check[i][1] as u32;
+                let src = &info_ordered[step][base..base + tlen];
+
+                for j in 0..tlen {
+                    let v = src[j] as i32;
+                    let r_u = if v < 0 { v + m_i32 } else { v } as u32;
+                    let prod_inv = r_u * inv;
+                    let q_a = ((prod_inv as u64 * magic) >> 32) as u32;
+                    let a = prod_inv - q_a * m32;
+                    let a64 = a as u64;
+                    acc0_buf[j] += a64 * w0;
+                    acc1_buf[j] += a64 * w1;
+                    acc2_buf[j] += a64 * w2;
+                    acc3_buf[j] += a64 * w3;
+                    acc4_buf[j] += a64 * w4;
+                    acc5_buf[j] += a64 * w5;
+                    frac_buf[j] += a64 * magic;
+                    c0_buf[j] += a * cm0;
+                    c1_buf[j] += a * cm1;
+                }
+            }
+        }
+
+        let rc0 = &s_c0[base..base + tlen];
+        let rc1 = &s_c1[base..base + tlen];
+        for j in 0..tlen {
+            let t0 = acc0_buf[j];
+            let t1 = acc1_buf[j] + (t0 >> 32);
+            let t2 = acc2_buf[j] + (t1 >> 32);
+            let t3 = acc3_buf[j] + (t2 >> 32);
+            let t4 = acc4_buf[j] + (t3 >> 32);
+            let t5 = acc5_buf[j] + (t4 >> 32);
+            let sum = U256 {
+                limbs: [
+                    ((t0 as u32) as u64) | (((t1 as u32) as u64) << 32),
+                    ((t2 as u32) as u64) | (((t3 as u32) as u64) << 32),
+                    ((t4 as u32) as u64) | (((t5 as u32) as u64) << 32),
+                    t5 >> 32,
+                ],
+            };
+            let q = frac_buf[j] >> 32;
+            let qm = U256::ZERO.add_mul_u64_3limb(prod, q);
+            let (x_neg, x_abs, q_true) = if sum >= qm {
+                let x = sum.checked_sub(qm).unwrap_or(U256::ZERO);
+                if x > half {
+                    (true, prod.checked_sub(x).unwrap_or(U256::ZERO), q)
+                } else {
+                    (false, x, q)
+                }
+            } else {
+                (true, qm.checked_sub(sum).unwrap_or(U256::ZERO), q - 1)
+            };
+            let qt = q_true as u32;
+            let e0 = fast_rem_u32_precomp(c0_buf[j] + (mc0 << 5) - qt * pm0, mc0, magic_c0);
+            let e1 = fast_rem_u32_precomp(c1_buf[j] + (mc1 << 5) - qt * pm1, mc1, magic_c1);
+            let r0 = i8_rem_euclid_ge128(rc0[j], mc0 as u64) as u32;
+            let r1 = i8_rem_euclid_ge128(rc1[j], mc1 as u64) as u32;
+            if x_abs < half_ceil && e0 == r0 && e1 == r1 {
+                emit(base + j, x_neg, x_abs)?;
+            } else {
+                let (fn_neg, fn_abs) = plan.handle_all_present_slow(
+                    slices,
+                    info_ordered,
+                    base + j,
+                    target_bits,
+                    fault_shard_mask,
+                    corrected_elements,
+                )?;
+                emit(base + j, fn_neg, fn_abs)?;
+            }
+        }
+        base += tlen;
+    }
+    Ok(())
 }
 
 /// Heterogeneous RRNS shard scheduler layered on top of [`X9OffloadScheduler`].
@@ -3892,7 +4727,7 @@ impl RrnsShardScheduler {
         let mut row = 0usize;
         let mut col = 0usize;
         self.reconstruct_matrix_core(sched, batch, shard_outputs, elems, |idx, is_neg, abs_val| {
-            let shift_sum = rsh[row] + csh[col];
+            let shift_sum = rsh[row].saturating_add(csh[col]);
             out_f64_bits[idx] = u256_to_f64_bits(is_neg, abs_val, shift_sum);
             col += 1;
             if col == n {
@@ -3941,7 +4776,7 @@ impl RrnsShardScheduler {
         let mut row = 0usize;
         let mut col = 0usize;
         self.reconstruct_matrix_core(sched, batch, shard_outputs, elems, |idx, is_neg, abs_val| {
-            let shift_sum = rsh[row] + csh[col];
+            let shift_sum = rsh[row].saturating_add(csh[col]);
             out_f64[idx] = f64::from_bits(u256_to_f64_bits(is_neg, abs_val, shift_sum));
             col += 1;
             if col == n {
@@ -4061,133 +4896,193 @@ impl RrnsShardScheduler {
                 }
             }
         } else if present_count == n_shards {
-            // Case 2 (All shards present): precomputed info Garner + preloaded check constants!
+            // Case 2 (All shards present): 64-element L1-tiled Kawamura-RNS parallel CRT!
             let r = plan.redundant_count;
             let info_tbl = &plan.info_garner_table;
             let info_ordered = info_tbl.reorder_slices(&slices);
-            let mut chk_m = [0u8; MAX_CHECK_MODULI];
-            let mut chk_magic64 = [0u64; MAX_CHECK_MODULI];
-            let mut chk_p1 = [0u64; MAX_CHECK_MODULI];
-            let mut chk_p2 = [0u64; MAX_CHECK_MODULI];
-            let mut chk_p3 = [0u64; MAX_CHECK_MODULI];
+            let mut chk_m = [0u32; MAX_CHECK_MODULI];
+            let mut chk_magic32 = [0u64; MAX_CHECK_MODULI];
+            let mut chk_prod_mod = [0u32; MAX_CHECK_MODULI];
             let mut chk_all_ge128 = true;
             for c in 0..r {
                 let m = plan.moduli[c];
                 if m < 128 {
                     chk_all_ge128 = false;
                 }
-                let info = &MOD_U8_TABLE[m as usize];
-                chk_m[c] = m;
-                chk_magic64[c] = info.magic64;
-                chk_p1[c] = info.pow32[0] as u64;
-                chk_p2[c] = info.pow32[1] as u64;
-                chk_p3[c] = info.pow32[2] as u64;
+                chk_m[c] = m as u32;
+                chk_magic32[c] = MOD_U8_TABLE[m as usize].magic32 as u64;
+                chk_prod_mod[c] = plan.info_product_mod_check[c] as u32;
             }
 
-            if k_info <= 8 {
-                let half_ceil64 = plan.info_half_ceil.limbs[0];
-                for elem_idx in 0..elems {
-                    let (x_neg, x_u64) = info_tbl.eval_u64_ordered(&info_ordered, elem_idx);
-                    let mut all_zero = x_u64 < half_ceil64;
-                    if all_zero {
-                        let lo = (x_u64 as u32) as u64;
-                        let hi = x_u64 >> 32;
-                        for c in 0..r {
-                            let m_u8 = chk_m[c];
-                            let m64 = m_u8 as u64;
-                            let r_u = if chk_all_ge128 {
-                                i8_rem_euclid_ge128(slices[c][elem_idx], m64)
-                            } else {
-                                i8_rem_euclid_u8(slices[c][elem_idx], m_u8)
-                            };
-                            let sum = lo + hi * chk_p1[c];
-                            let abs_mod = fast_rem_u56_u8(sum, m_u8, chk_magic64[c]);
-                            let x_mod = if x_neg && abs_mod != 0 { m64 - abs_mod } else { abs_mod };
-                            if r_u != x_mod {
-                                all_zero = false;
-                                break;
-                            }
-                        }
-                    }
-                    if all_zero {
-                        emit(elem_idx, x_neg, U256::from_u64(x_u64))?;
-                    } else {
-                        let rec = plan.finalize_all_present(
-                            x_neg,
-                            U256::from_u64(x_u64),
-                            |c| slices[c][elem_idx],
-                            target_bits,
-                        )?;
-                        if let RecoveryStatus::CorrectedSingleFault { modulus_idx, .. } = rec.status
-                        {
-                            fault_shard_mask |= 1u32 << modulus_idx;
-                            corrected_elements += 1;
-                        }
-                        emit(elem_idx, rec.is_neg, rec.abs_val)?;
-                    }
-                }
-            } else if k_info <= 16 {
-                let half_ceil128 = (plan.info_half_ceil.limbs[0] as u128)
-                    | ((plan.info_half_ceil.limbs[1] as u128) << 64);
-                for elem_idx in 0..elems {
-                    let (x_neg, x_u128) = info_tbl.eval_u128_ordered(&info_ordered, elem_idx);
-                    let mut all_zero = x_u128 < half_ceil128;
-                    if all_zero {
-                        let lo = x_u128 as u64;
-                        let hi = (x_u128 >> 64) as u64;
-                        let c0 = (lo as u32) as u64;
-                        let c1 = lo >> 32;
-                        let c2 = (hi as u32) as u64;
-                        let c3 = hi >> 32;
-                        for c in 0..r {
-                            let m_u8 = chk_m[c];
-                            let m64 = m_u8 as u64;
-                            let r_u = if chk_all_ge128 {
-                                i8_rem_euclid_ge128(slices[c][elem_idx], m64)
-                            } else {
-                                i8_rem_euclid_u8(slices[c][elem_idx], m_u8)
-                            };
-                            let sum = c0 + c1 * chk_p1[c] + c2 * chk_p2[c] + c3 * chk_p3[c];
-                            let abs_mod = fast_rem_u56_u8(sum, m_u8, chk_magic64[c]);
-                            let x_mod = if x_neg && abs_mod != 0 { m64 - abs_mod } else { abs_mod };
-                            if r_u != x_mod {
-                                all_zero = false;
-                                break;
-                            }
-                        }
-                    }
-                    if all_zero {
-                        emit(elem_idx, x_neg, U256::from_u128(x_u128))?;
-                    } else {
-                        let rec = plan.finalize_all_present(
-                            x_neg,
-                            U256::from_u128(x_u128),
-                            |c| slices[c][elem_idx],
-                            target_bits,
-                        )?;
-                        if let RecoveryStatus::CorrectedSingleFault { modulus_idx, .. } = rec.status
-                        {
-                            fault_shard_mask |= 1u32 << modulus_idx;
-                            corrected_elements += 1;
-                        }
-                        emit(elem_idx, rec.is_neg, rec.abs_val)?;
-                    }
-                }
-            } else {
-                for elem_idx in 0..elems {
-                    let (x_info_neg, x_info_abs) =
-                        info_tbl.eval_u256_ordered(&info_ordered, elem_idx);
-                    let rec = plan.finalize_all_present(
-                        x_info_neg,
-                        x_info_abs,
-                        |c| slices[c][elem_idx],
+            let fast_r2_ge128 = r == 2 && info_tbl.all_ge_128 && chk_all_ge128;
+
+            match plan.info_crt_tier {
+                CrtTier::U64 if fast_r2_ge128 => {
+                    reconstruct_all_present_u64_r2(
+                        &plan,
+                        &slices,
+                        &info_ordered,
+                        elems,
                         target_bits,
+                        &mut fault_shard_mask,
+                        &mut corrected_elements,
+                        emit,
                     )?;
-                    if let RecoveryStatus::CorrectedSingleFault { modulus_idx, .. } = rec.status {
-                        fault_shard_mask |= 1u32 << modulus_idx;
-                        corrected_elements += 1;
+                }
+                CrtTier::U128 if fast_r2_ge128 => {
+                    reconstruct_all_present_u128_r2(
+                        &plan,
+                        &slices,
+                        &info_ordered,
+                        elems,
+                        target_bits,
+                        &mut fault_shard_mask,
+                        &mut corrected_elements,
+                        emit,
+                    )?;
+                }
+                CrtTier::U256 if fast_r2_ge128 && plan.info_product.limbs[3] == 0 => {
+                    reconstruct_all_present_u256_r2(
+                        &plan,
+                        &slices,
+                        &info_ordered,
+                        elems,
+                        target_bits,
+                        &mut fault_shard_mask,
+                        &mut corrected_elements,
+                        emit,
+                    )?;
+                }
+                _ => {
+                    // General path (`r > 2` or small moduli `< 128`): parallel CRT + loop over r checks.
+                    let prod = plan.info_product;
+                    let half = prod.shr(1);
+                    let half_ceil = plan.info_half_ceil;
+                    for elem_idx in 0..elems {
+                        let mut a_vals = [0u32; MAX_MODULI];
+                        let mut frac = 0u64;
+                        for step in 0..k_info {
+                            let m_u8 = info_tbl.moduli[step];
+                            let r_u = if info_tbl.all_ge_128 {
+                                i8_rem_euclid_ge128(info_ordered[step][elem_idx], m_u8 as u64) as u32
+                            } else {
+                                i8_rem_euclid_u8(info_ordered[step][elem_idx], m_u8) as u32
+                            };
+                            let magic = info_tbl.magic32[step] as u64;
+                            let a = fast_rem_u32_precomp(
+                                r_u * (plan.info_crt_inv[step] as u32),
+                                m_u8 as u32,
+                                magic,
+                            );
+                            a_vals[step] = a;
+                            frac += (a as u64) * magic;
+                        }
+                        let q = frac >> 32;
+                        let (x_neg, x_abs, q_true) = match plan.info_crt_tier {
+                            CrtTier::U64 => {
+                                let mut sum = 0u64;
+                                for step in 0..k_info {
+                                    sum = sum.wrapping_add(
+                                        (a_vals[step] as u64)
+                                            .wrapping_mul(plan.info_cofactors[r + step].limbs[0]),
+                                    );
+                                }
+                                let p64 = prod.limbs[0];
+                                let diff = sum.wrapping_sub(q.wrapping_mul(p64));
+                                if diff >= p64 {
+                                    (true, U256::from_u64(diff.wrapping_neg()), q - 1)
+                                } else if diff > (p64 >> 1) {
+                                    (true, U256::from_u64(p64 - diff), q)
+                                } else {
+                                    (false, U256::from_u64(diff), q)
+                                }
+                            }
+                            CrtTier::U128 => {
+                                let mut sum = 0u128;
+                                for step in 0..k_info {
+                                    let u = plan.info_cofactors[r + step];
+                                    let u128 = (u.limbs[0] as u128) | ((u.limbs[1] as u128) << 64);
+                                    sum = sum.wrapping_add((a_vals[step] as u128).wrapping_mul(u128));
+                                }
+                                let p128 = (prod.limbs[0] as u128) | ((prod.limbs[1] as u128) << 64);
+                                let diff = sum.wrapping_sub((q as u128).wrapping_mul(p128));
+                                if diff >= p128 {
+                                    (true, U256::from_u128(diff.wrapping_neg()), q - 1)
+                                } else if diff > (p128 >> 1) {
+                                    (true, U256::from_u128(p128 - diff), q)
+                                } else {
+                                    (false, U256::from_u128(diff), q)
+                                }
+                            }
+                            CrtTier::U256 => {
+                                let mut s0 = 0u128;
+                                let mut s1 = 0u128;
+                                let mut s2 = 0u128;
+                                for step in 0..k_info {
+                                    let u = plan.info_cofactors[r + step];
+                                    let a128 = a_vals[step] as u128;
+                                    s0 += a128 * (u.limbs[0] as u128);
+                                    s1 += a128 * (u.limbs[1] as u128);
+                                    s2 += a128 * (u.limbs[2] as u128);
+                                }
+                                let t1 = s1 + (s0 >> 64);
+                                let t2 = s2 + (t1 >> 64);
+                                let sum = U256 {
+                                    limbs: [s0 as u64, t1 as u64, t2 as u64, (t2 >> 64) as u64],
+                                };
+                                let qm = U256::ZERO.add_mul_u64_3limb(prod, q);
+                                if sum >= qm {
+                                    let x = sum.checked_sub(qm).unwrap_or(U256::ZERO);
+                                    if x > half {
+                                        (true, prod.checked_sub(x).unwrap_or(U256::ZERO), q)
+                                    } else {
+                                        (false, x, q)
+                                    }
+                                } else {
+                                    (true, qm.checked_sub(sum).unwrap_or(U256::ZERO), q - 1)
+                                }
+                            }
+                        };
+                        let mut all_ok = x_abs < half_ceil;
+                        if all_ok {
+                            let qt = q_true as u32;
+                            for c in 0..r {
+                                let mut cs = 0u32;
+                                for step in 0..k_info {
+                                    cs += a_vals[step]
+                                        * (plan.info_cofactor_mod_check[r + step][c] as u32);
+                                }
+                                let mc = chk_m[c];
+                                let ec = fast_rem_u32_precomp(
+                                    cs + (mc << 5) - qt * chk_prod_mod[c],
+                                    mc,
+                                    chk_magic32[c],
+                                );
+                                let rc = if chk_all_ge128 {
+                                    i8_rem_euclid_ge128(slices[c][elem_idx], mc as u64) as u32
+                                } else {
+                                    i8_rem_euclid_u8(slices[c][elem_idx], mc as u8) as u32
+                                };
+                                if ec != rc {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_ok {
+                            emit(elem_idx, x_neg, x_abs)?;
+                        } else {
+                            let (fn_neg, fn_abs) = plan.handle_all_present_slow(
+                                &slices,
+                                &info_ordered,
+                                elem_idx,
+                                target_bits,
+                                &mut fault_shard_mask,
+                                &mut corrected_elements,
+                            )?;
+                            emit(elem_idx, fn_neg, fn_abs)?;
+                        }
                     }
-                    emit(elem_idx, rec.is_neg, rec.abs_val)?;
                 }
             }
         } else {
@@ -4253,11 +5148,10 @@ impl RrnsShardScheduler {
                 // Info shard(s) erased with >= 1 parity shard remaining.
                 let table = SubsetGarnerTable::from_plan_mask(&plan, present_mask, None)?;
                 let ordered = table.reorder_slices(&slices);
-                let mut skip_tables: [SubsetGarnerTable; MAX_MODULI] =
-                    [SubsetGarnerTable::EMPTY; MAX_MODULI];
+                // Lazily allocate skip tables only if a silent fault actually occurs (avoids ~30 KiB stack frame).
+                let mut skip_tables: Option<Vec<SubsetGarnerTable>> = None;
                 let mut skip_ordered: [[&[i8]; MAX_MODULI]; MAX_MODULI] =
                     [[EMPTY_SLICE; MAX_MODULI]; MAX_MODULI];
-                let mut skip_tables_ready = false;
 
                 for elem_idx in 0..elems {
                     let (x_neg, x_abs) = if table.count <= 8 {
@@ -4279,26 +5173,33 @@ impl RrnsShardScheduler {
                             required_shards: k_info,
                         });
                     }
-                    if !skip_tables_ready {
-                        for idx in 0..n_shards {
-                            if ((present_mask >> idx) & 1) != 0 {
-                                let st = SubsetGarnerTable::from_plan_mask(
-                                    &plan,
-                                    present_mask,
-                                    Some(idx),
-                                )?;
-                                skip_ordered[idx] = st.reorder_slices(&slices);
-                                skip_tables[idx] = st;
+                    let st_vec = match skip_tables {
+                        Some(ref v) => v,
+                        None => {
+                            let mut v = Vec::with_capacity(n_shards);
+                            for idx in 0..n_shards {
+                                if ((present_mask >> idx) & 1) != 0 {
+                                    let st = SubsetGarnerTable::from_plan_mask(
+                                        &plan,
+                                        present_mask,
+                                        Some(idx),
+                                    )?;
+                                    skip_ordered[idx] = st.reorder_slices(&slices);
+                                    v.push(st);
+                                } else {
+                                    v.push(SubsetGarnerTable::EMPTY);
+                                }
                             }
+                            skip_tables = Some(v);
+                            skip_tables.as_ref().ok_or(RrnsError::InvalidShardState)?
                         }
-                        skip_tables_ready = true;
-                    }
+                    };
                     let mut found: Option<(bool, U256, usize)> = None;
                     for idx in 0..n_shards {
                         if ((present_mask >> idx) & 1) == 0 {
                             continue;
                         }
-                        let st = &skip_tables[idx];
+                        let st = &st_vec[idx];
                         let (c_neg, c_abs) = if st.count <= 8 {
                             let (n, m) = st.eval_u64_ordered(&skip_ordered[idx], elem_idx);
                             (n, U256::from_u64(m))
