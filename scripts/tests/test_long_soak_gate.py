@@ -19,9 +19,13 @@ from pathlib import Path
 
 from scripts.long_soak_gate import (
     SoakAnalyzer,
+    compute_substep_deltas,
     generate_summary_markdown,
     parse_pixel_release,
+    parse_program_cache_status,
     parse_swatch_sample,
+    plan_warmup_targets,
+    run_warmup_phase,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -311,6 +315,136 @@ class TestQuiescentMemoryParsing(unittest.TestCase):
         ok, reason = analyzer.check_round_health(leak)
         self.assertFalse(ok)
         self.assertIn("dropped 283 pages below baseline 43867", reason)
+
+
+class TestWarmupAndSubstepTelemetry(unittest.TestCase):
+    def test_plan_warmup_targets_covers_rotating_apps_mesh_and_qupid(self):
+        targets = plan_warmup_targets(['jot', 'fortune', 'abacus', 'pdf', 'view'], 'mesh', has_qupid=True)
+        self.assertEqual(targets, ['jot', 'fortune', 'abacus', 'pdf', 'view', 'mesh', 'qupid'])
+
+        dedup = plan_warmup_targets(['jot', 'monitor', 'jot'], 'monitor', has_qupid=False)
+        self.assertEqual(dedup, ['jot', 'monitor'])
+
+    def test_run_warmup_phase_executes_all_targets_before_baseline_sample(self):
+        events = []
+        free = 43540
+
+        def run_app(name, round_n):
+            nonlocal free
+            events.append(('app', name, round_n))
+            if name == 'abacus':
+                free -= 512
+
+        def run_mesh():
+            events.append(('mesh', 'mesh'))
+
+        def run_qupid():
+            nonlocal free
+            events.append(('qupid',))
+            free -= 2816
+            return 'cold'
+
+        def sample_swatch():
+            events.append(('swatch', free))
+            return {'free_pages': free, 'heap_used': 100, 'heap_blocks': 10, 'free_frames': free + 4096}
+
+        res = run_warmup_phase(
+            rotating_apps=['jot', 'fortune', 'abacus', 'pdf', 'view'],
+            mesh_name='mesh',
+            has_qupid=True,
+            run_app=run_app,
+            run_mesh=run_mesh,
+            run_qupid=run_qupid,
+            sample_swatch=sample_swatch,
+        )
+
+        self.assertEqual(res['targets'], ['jot', 'fortune', 'abacus', 'pdf', 'view', 'mesh', 'qupid'])
+        self.assertEqual(res['qupid_status'], 'cold')
+        self.assertEqual(res['free_pages'], 40212)
+        self.assertEqual(events[-1], ('swatch', 40212))
+        self.assertEqual(
+            [e[0] if e[0] != 'app' else e[1] for e in events[:-1]],
+            ['jot', 'fortune', 'abacus', 'pdf', 'view', 'mesh', 'qupid'],
+        )
+
+    def test_parse_program_cache_status(self):
+        cold_log = "[files.program.file] bytes=12573696\n[play.tone] hz=440 rate=48000 frames=100 played=100\n"
+        cached_log = "[files.program.file] bytes=12573696 cached=1 pie=1 phnum=10 lube=0x1234\n"
+        mixed_log = cold_log + cached_log
+        self.assertEqual(parse_program_cache_status(cold_log), 'cold')
+        self.assertEqual(parse_program_cache_status(cached_log), 'cached')
+        self.assertEqual(parse_program_cache_status(mixed_log), 'cached')
+        self.assertEqual(parse_program_cache_status("[play.tone] hz=440"), 'absent')
+
+    def test_compute_substep_deltas_pinpoints_audio_qupid_drop(self):
+        # Mirrors CI run 53138372852 round 4: qupid cold-load inside run_audio dropped 2,816 pages.
+        deltas = compute_substep_deltas(
+            before_app=42908,
+            after_app=42908,
+            after_audio=40092,
+            after_file=40092,
+        )
+        self.assertEqual(deltas, {'app_delta': 0, 'audio_delta': -2816, 'file_delta': 0})
+        self.assertEqual(sum(deltas.values()), 40092 - 42908)
+
+    def test_summary_markdown_includes_substep_deltas_and_qupid_status(self):
+        analyzer = SoakAnalyzer(warmup=3, leak_pages=256)
+        analyzer.record_round({
+            'n': 4,
+            'elapsed_s': 240.0,
+            'round_s': 45.2,
+            'free_pages': 40212,
+            'app_delta': 0,
+            'audio_delta': -2816,
+            'file_delta': 0,
+            'qupid_cold_or_cached': 'cold',
+            'key_ms': 30.0,
+            'app': 'jot',
+            'audio': 'beep 770Hz + qupid(cold)',
+            'file_status': 'hash_abcd',
+        })
+        md = generate_summary_markdown(analyzer, ok=True, why="", total_hours=12.0, elapsed_seconds=240.0, canary_files={})
+        self.assertIn("App Δ", md)
+        self.assertIn("Audio Δ", md)
+        self.assertIn("File Δ", md)
+        self.assertIn("Qupid", md)
+        self.assertIn("-2816", md)
+        self.assertIn("`cold`", md)
+        self.assertIn("beep 770Hz + qupid(cold)", md)
+
+    def test_post_warmup_leak_over_256_pages_still_fails_loudly(self):
+        # After pre-baseline warmup settles at 40,212 pages, a real >256-page leak must still FAIL.
+        analyzer = SoakAnalyzer(warmup=3, leak_pages=256, max_key_ms=3000.0)
+        for n in (1, 2, 3, 4):
+            r = {
+                'n': n,
+                'elapsed_s': n * 60.0,
+                'free_pages': 40212,
+                'app_delta': 0,
+                'audio_delta': 0,
+                'file_delta': 0,
+                'qupid_cold_or_cached': 'cached' if n == 4 else 'skipped',
+                'key_ms': 25.0,
+            }
+            analyzer.record_round(r)
+            ok, reason = analyzer.check_round_health(r)
+            self.assertTrue(ok, reason)
+
+        leaking_round = {
+            'n': 5,
+            'elapsed_s': 300.0,
+            'free_pages': 39955,  # 257-page drop > 256 threshold
+            'app_delta': -257,
+            'audio_delta': 0,
+            'file_delta': 0,
+            'qupid_cold_or_cached': 'skipped',
+            'key_ms': 25.0,
+        }
+        analyzer.record_round(leaking_round)
+        ok, reason = analyzer.check_round_health(leaking_round)
+        self.assertFalse(ok)
+        self.assertIn("dropped 257 pages below baseline 40212", reason)
+        self.assertIn("leak threshold: 256 pages", reason)
 
 
 if __name__ == '__main__':
