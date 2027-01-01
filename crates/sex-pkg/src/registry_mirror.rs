@@ -205,12 +205,17 @@ impl RegistryMirrorPool {
     /// If a mirror with the same `id` already exists, it is replaced.
     pub fn add_mirror(&mut self, endpoint: MirrorEndpoint) {
         if let Some(pos) = self.mirrors.iter().position(|m| m.id == endpoint.id) {
-            self.mirrors[pos] = endpoint;
-        } else {
-            self.mirrors.push(endpoint);
+            self.mirrors.remove(pos);
         }
-        self.mirrors
-            .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+        let idx = self
+            .mirrors
+            .binary_search_by(|m| {
+                m.priority
+                    .cmp(&endpoint.priority)
+                    .then_with(|| m.id.cmp(&endpoint.id))
+            })
+            .unwrap_or_else(|i| i);
+        self.mirrors.insert(idx, endpoint);
     }
 
     /// Removes a mirror by `id`, returning it if present.
@@ -275,15 +280,16 @@ impl RegistryMirrorPool {
             return Err(MirrorPoolError::NoMirrorsConfigured);
         }
 
-        if self.mirrors.iter().all(|m| m.is_quarantined()) {
-            return Err(MirrorPoolError::AllMirrorsQuarantined);
-        }
-
+        let mut saw_available = false;
         let mut attempts = Vec::new();
 
         for mirror in &mut self.mirrors {
             if mirror.is_quarantined() {
                 continue;
+            }
+            if !saw_available {
+                saw_available = true;
+                attempts.reserve(1);
             }
 
             match fetcher(mirror, artifact_path) {
@@ -322,45 +328,21 @@ impl RegistryMirrorPool {
                 }
                 Err(MirrorFetchError::Timeout) => {
                     mirror.timeout_count += 1;
-                    let prev = match mirror.status {
-                        MirrorStatus::Degraded {
-                            consecutive_failures,
-                        } => consecutive_failures,
-                        _ => 0,
-                    };
-                    mirror.status = MirrorStatus::Degraded {
-                        consecutive_failures: prev.saturating_add(1),
-                    };
+                    degrade_mirror(mirror);
                     attempts.push(MirrorAttempt {
                         mirror_id: mirror.id.clone(),
                         outcome: MirrorAttemptOutcome::TimedOut,
                     });
                 }
                 Err(MirrorFetchError::NotFound) => {
-                    let prev = match mirror.status {
-                        MirrorStatus::Degraded {
-                            consecutive_failures,
-                        } => consecutive_failures,
-                        _ => 0,
-                    };
-                    mirror.status = MirrorStatus::Degraded {
-                        consecutive_failures: prev.saturating_add(1),
-                    };
+                    degrade_mirror(mirror);
                     attempts.push(MirrorAttempt {
                         mirror_id: mirror.id.clone(),
                         outcome: MirrorAttemptOutcome::NotFound,
                     });
                 }
                 Err(MirrorFetchError::Transport(msg)) => {
-                    let prev = match mirror.status {
-                        MirrorStatus::Degraded {
-                            consecutive_failures,
-                        } => consecutive_failures,
-                        _ => 0,
-                    };
-                    mirror.status = MirrorStatus::Degraded {
-                        consecutive_failures: prev.saturating_add(1),
-                    };
+                    degrade_mirror(mirror);
                     attempts.push(MirrorAttempt {
                         mirror_id: mirror.id.clone(),
                         outcome: MirrorAttemptOutcome::TransportError(msg),
@@ -369,8 +351,25 @@ impl RegistryMirrorPool {
             }
         }
 
+        if !saw_available {
+            return Err(MirrorPoolError::AllMirrorsQuarantined);
+        }
+
         Err(MirrorPoolError::AllMirrorsExhausted { attempts })
     }
+}
+
+#[inline]
+fn degrade_mirror(mirror: &mut MirrorEndpoint) {
+    let prev = match mirror.status {
+        MirrorStatus::Degraded {
+            consecutive_failures,
+        } => consecutive_failures,
+        _ => 0,
+    };
+    mirror.status = MirrorStatus::Degraded {
+        consecutive_failures: prev.saturating_add(1),
+    };
 }
 
 // ============================================================================
@@ -568,7 +567,8 @@ impl VersionReq {
         if s.is_empty() {
             return Err(SemVerError::Empty);
         }
-        let mut comparators = Vec::new();
+        let cap = 1 + s.bytes().filter(|&b| b == b',').count();
+        let mut comparators = Vec::with_capacity(cap);
         for part in s.split(',') {
             comparators.push(Comparator::parse(part)?);
         }
@@ -747,21 +747,27 @@ fn hash_len_prefixed(h: &mut Sha256Hasher, bytes: &[u8]) {
 fn compute_lockfile_digest(schema_version: u32, packages: &[LockedPackage]) -> [u8; 32] {
     let mut h = Sha256Hasher::new();
     h.update(LOCKFILE_DOMAIN);
-    h.update(&schema_version.to_le_bytes());
-    h.update(&(packages.len() as u64).to_le_bytes());
+    let mut hdr = [0u8; 12];
+    hdr[0..4].copy_from_slice(&schema_version.to_le_bytes());
+    hdr[4..12].copy_from_slice(&(packages.len() as u64).to_le_bytes());
+    h.update(&hdr);
     for pkg in packages {
         hash_len_prefixed(&mut h, pkg.name.as_bytes());
-        h.update(&pkg.version.major.to_le_bytes());
-        h.update(&pkg.version.minor.to_le_bytes());
-        h.update(&pkg.version.patch.to_le_bytes());
-        h.update(&pkg.sha256);
+        let mut ver_sha = [0u8; 44];
+        ver_sha[0..4].copy_from_slice(&pkg.version.major.to_le_bytes());
+        ver_sha[4..8].copy_from_slice(&pkg.version.minor.to_le_bytes());
+        ver_sha[8..12].copy_from_slice(&pkg.version.patch.to_le_bytes());
+        ver_sha[12..44].copy_from_slice(&pkg.sha256);
+        h.update(&ver_sha);
         hash_len_prefixed(&mut h, pkg.artifact_path.as_bytes());
         h.update(&(pkg.dependencies.len() as u64).to_le_bytes());
         for (dep_name, dep_ver) in &pkg.dependencies {
             hash_len_prefixed(&mut h, dep_name.as_bytes());
-            h.update(&dep_ver.major.to_le_bytes());
-            h.update(&dep_ver.minor.to_le_bytes());
-            h.update(&dep_ver.patch.to_le_bytes());
+            let mut dv = [0u8; 12];
+            dv[0..4].copy_from_slice(&dep_ver.major.to_le_bytes());
+            dv[4..8].copy_from_slice(&dep_ver.minor.to_le_bytes());
+            dv[8..12].copy_from_slice(&dep_ver.patch.to_le_bytes());
+            h.update(&dv);
         }
     }
     h.finalize()
@@ -806,40 +812,73 @@ impl RegistryIndex {
     /// Versions for each package are kept canonically sorted in descending order
     /// (highest SemVer first) so resolution is strictly deterministic.
     pub fn publish(&mut self, manifest: PackageManifest) {
-        let entry = self.packages.entry(manifest.name.clone()).or_default();
-        if let Some(pos) = entry.iter().position(|m| m.version == manifest.version) {
-            entry[pos] = manifest;
+        if let Some(entry) = self.packages.get_mut(&manifest.name) {
+            if let Some(last) = entry.last() {
+                if manifest.version < last.version {
+                    entry.push(manifest);
+                    return;
+                }
+            }
+            match entry.binary_search_by(|m| manifest.version.cmp(&m.version)) {
+                Ok(pos) => entry[pos] = manifest,
+                Err(pos) => entry.insert(pos, manifest),
+            }
         } else {
-            entry.push(manifest);
+            let name = manifest.name.clone();
+            self.packages.insert(name, alloc::vec![manifest]);
         }
-        entry.sort_by(|a, b| b.version.cmp(&a.version));
     }
 
     /// Resolves `roots` into a deterministic, acyclic, SHA-256-pinned [`ResolvedLockfile`].
     pub fn resolve(&self, roots: &[DependencySpec]) -> Result<ResolvedLockfile, ResolveError> {
-        let mut constraints: BTreeMap<&str, Vec<(ConstraintSource<'_>, &VersionReq)>> =
-            BTreeMap::new();
-        for root in roots {
-            constraints
-                .entry(root.name.as_str())
-                .or_default()
-                .push((ConstraintSource::Root, &root.req));
+        self.resolve_inner(roots)
+    }
+
+    fn resolve_inner<'a>(&'a self, roots: &'a [DependencySpec]) -> Result<ResolvedLockfile, ResolveError> {
+        if roots.is_empty() {
+            return Ok(ResolvedLockfile::from_packages(Vec::new()));
         }
 
-        let mut selected: BTreeMap<&str, &PackageManifest> = BTreeMap::new();
-        let mut best_error: Option<ResolveError> = None;
+        let init_cap = roots.len().max(8);
+        let mut state = LazySolverState {
+            index: self,
+            name_to_id: BTreeMap::new(),
+            pkg_names: Vec::with_capacity(init_cap),
+            pkg_manifests: Vec::with_capacity(init_cap),
+            selected: Vec::with_capacity(init_cap),
+            active_interval: Vec::with_capacity(init_cap),
+            constraint_count: Vec::with_capacity(init_cap),
+            version_checked_count: Vec::with_capacity(init_cap),
+            trail: Vec::with_capacity(init_cap * 2),
+            compiled_deps: Vec::with_capacity(init_cap * 4),
+            dfs_order: Vec::new(),
+            dfs_state: Vec::new(),
+            dfs_stack: Vec::new(),
+            best_error: None,
+        };
 
-        if self.solve_recursive(&mut selected, &mut constraints, &mut best_error) {
-            let mut locked = Vec::with_capacity(selected.len());
-            for manifest in selected.values() {
+        for root in roots {
+            let pkg_id = state.intern(root.name.as_str());
+            let iv = VersionInterval::from_req(&root.req);
+            state.push_constraint(pkg_id, iv, ConstraintSource::Root, &root.req);
+        }
+
+        if state.solve() {
+            let mut locked = Vec::with_capacity(state.pkg_names.len());
+            for (pkg_id, opt_m) in state.selected.iter().enumerate() {
+                let Some(manifest) = *opt_m else {
+                    continue;
+                };
                 let mut resolved_deps = Vec::with_capacity(manifest.dependencies.len());
                 for dep in &manifest.dependencies {
-                    if let Some(dep_manifest) = selected.get(dep.name.as_str()) {
-                        resolved_deps.push((dep.name.clone(), dep_manifest.version));
+                    if let Some(&dep_id) = state.name_to_id.get(dep.name.as_str()) {
+                        if let Some(dep_manifest) = state.selected[dep_id] {
+                            resolved_deps.push((dep.name.clone(), dep_manifest.version));
+                        }
                     }
                 }
                 locked.push(LockedPackage {
-                    name: manifest.name.clone(),
+                    name: state.pkg_names[pkg_id].to_string(),
                     version: manifest.version,
                     sha256: manifest.sha256,
                     artifact_path: manifest.artifact_path.clone(),
@@ -849,109 +888,319 @@ impl RegistryIndex {
             return Ok(ResolvedLockfile::from_packages(locked));
         }
 
-        Err(best_error.unwrap_or_else(|| ResolveError::NoMatchingVersion {
+        Err(state.best_error.unwrap_or_else(|| ResolveError::NoMatchingVersion {
             name: String::from("unknown"),
             req: String::new(),
             required_by: String::from("root"),
         }))
     }
+}
 
-    fn solve_recursive<'a>(
-        &'a self,
-        selected: &mut BTreeMap<&'a str, &'a PackageManifest>,
-        constraints: &mut BTreeMap<&'a str, Vec<(ConstraintSource<'a>, &'a VersionReq)>>,
-        best_error: &mut Option<ResolveError>,
-    ) -> bool {
-        // Pick the lexicographically first unresolved package with active constraints.
-        let next_pkg: Option<&'a str> = constraints
-            .keys()
-            .copied()
-            .find(|name| !selected.contains_key(name));
+/// Closed inclusive SemVer interval `[lo, hi]`. Empty iff `lo > hi`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VersionInterval {
+    lo: SemVer,
+    hi: SemVer,
+}
 
-        let Some(pkg_name) = next_pkg else {
-            // Every constrained package has a consistent selection. A cyclic
-            // selection is a dead end, not a final answer: backtrack so another
-            // candidate (an older version without the cycle) can be tried.
-            if let Some(cycle) = detect_cycle(selected) {
-                record_error(best_error, ResolveError::CycleDetected { cycle });
+impl VersionInterval {
+    const MIN: SemVer = SemVer::new(0, 0, 0);
+    const MAX: SemVer = SemVer::new(u32::MAX, u32::MAX, u32::MAX);
+    const ALL: Self = Self {
+        lo: Self::MIN,
+        hi: Self::MAX,
+    };
+    const EMPTY: Self = Self {
+        lo: Self::MAX,
+        hi: Self::MIN,
+    };
+
+    #[inline]
+    fn is_empty(self) -> bool {
+        self.lo > self.hi
+    }
+
+    #[inline]
+    fn contains(self, v: SemVer) -> bool {
+        v >= self.lo && v <= self.hi
+    }
+
+    #[inline]
+    fn intersect(self, other: Self) -> Self {
+        Self {
+            lo: if self.lo >= other.lo { self.lo } else { other.lo },
+            hi: if self.hi <= other.hi { self.hi } else { other.hi },
+        }
+    }
+
+    #[inline]
+    fn next_semver(v: SemVer) -> Option<SemVer> {
+        if v.patch < u32::MAX {
+            Some(SemVer::new(v.major, v.minor, v.patch + 1))
+        } else if v.minor < u32::MAX {
+            Some(SemVer::new(v.major, v.minor + 1, 0))
+        } else if v.major < u32::MAX {
+            Some(SemVer::new(v.major + 1, 0, 0))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn prev_semver(v: SemVer) -> Option<SemVer> {
+        if v.patch > 0 {
+            Some(SemVer::new(v.major, v.minor, v.patch - 1))
+        } else if v.minor > 0 {
+            Some(SemVer::new(v.major, v.minor - 1, u32::MAX))
+        } else if v.major > 0 {
+            Some(SemVer::new(v.major - 1, u32::MAX, u32::MAX))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn from_comparator(c: &Comparator) -> Self {
+        let v = c.version;
+        match c.op {
+            ComparatorOp::Caret => {
+                if v.major > 0 {
+                    Self {
+                        lo: v,
+                        hi: SemVer::new(v.major, u32::MAX, u32::MAX),
+                    }
+                } else if v.minor > 0 {
+                    Self {
+                        lo: v,
+                        hi: SemVer::new(0, v.minor, u32::MAX),
+                    }
+                } else {
+                    Self { lo: v, hi: v }
+                }
+            }
+            ComparatorOp::Tilde => Self {
+                lo: v,
+                hi: SemVer::new(v.major, v.minor, u32::MAX),
+            },
+            ComparatorOp::GreaterEq => Self {
+                lo: v,
+                hi: Self::MAX,
+            },
+            ComparatorOp::Exact => Self { lo: v, hi: v },
+            ComparatorOp::Less => match Self::prev_semver(v) {
+                Some(hi) => Self { lo: Self::MIN, hi },
+                None => Self::EMPTY,
+            },
+            ComparatorOp::LessEq => Self {
+                lo: Self::MIN,
+                hi: v,
+            },
+            ComparatorOp::Greater => match Self::next_semver(v) {
+                Some(lo) => Self { lo, hi: Self::MAX },
+                None => Self::EMPTY,
+            },
+        }
+    }
+
+    #[inline]
+    fn from_req(req: &VersionReq) -> Self {
+        let mut iv = Self::ALL;
+        for c in &req.comparators {
+            iv = iv.intersect(Self::from_comparator(c));
+        }
+        iv
+    }
+}
+
+struct TrailEntry<'a> {
+    pkg_id: usize,
+    prev_interval: VersionInterval,
+    source: ConstraintSource<'a>,
+    req: &'a VersionReq,
+}
+
+struct CompiledDep<'a> {
+    dep_id: usize,
+    interval: VersionInterval,
+    req: &'a VersionReq,
+}
+
+struct LazySolverState<'a> {
+    index: &'a RegistryIndex,
+    name_to_id: BTreeMap<&'a str, usize>,
+    pkg_names: Vec<&'a str>,
+    /// `None` if package does not exist in `index.packages`, else descending slice of manifests.
+    pkg_manifests: Vec<Option<&'a [PackageManifest]>>,
+    selected: Vec<Option<&'a PackageManifest>>,
+    active_interval: Vec<VersionInterval>,
+    constraint_count: Vec<u32>,
+    version_checked_count: Vec<u32>,
+    trail: Vec<TrailEntry<'a>>,
+    /// Scratch stack of compiled dependencies for active recursion frames.
+    compiled_deps: Vec<CompiledDep<'a>>,
+    dfs_order: Vec<usize>,
+    dfs_state: Vec<u8>,
+    dfs_stack: Vec<usize>,
+    best_error: Option<ResolveError>,
+}
+
+impl<'a> LazySolverState<'a> {
+    #[inline]
+    fn intern(&mut self, name: &'a str) -> usize {
+        if let Some(&id) = self.name_to_id.get(name) {
+            return id;
+        }
+        let id = self.pkg_names.len();
+        self.name_to_id.insert(name, id);
+        self.pkg_names.push(name);
+        self.pkg_manifests
+            .push(self.index.packages.get(name).map(Vec::as_slice));
+        self.selected.push(None);
+        self.active_interval.push(VersionInterval::ALL);
+        self.constraint_count.push(0);
+        self.version_checked_count.push(0);
+        id
+    }
+
+    #[inline]
+    fn next_unresolved_lex(&self) -> Option<usize> {
+        let mut best: Option<(usize, &str)> = None;
+        for (id, (&c_count, sel)) in self
+            .constraint_count
+            .iter()
+            .zip(self.selected.iter())
+            .enumerate()
+        {
+            if c_count > 0 && sel.is_none() {
+                let name = self.pkg_names[id];
+                if best.is_none_or(|(_, best_name)| name < best_name) {
+                    best = Some((id, name));
+                }
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    #[inline]
+    fn push_constraint(
+        &mut self,
+        pkg_id: usize,
+        interval: VersionInterval,
+        source: ConstraintSource<'a>,
+        req: &'a VersionReq,
+    ) {
+        let prev_interval = self.active_interval[pkg_id];
+        self.trail.push(TrailEntry {
+            pkg_id,
+            prev_interval,
+            source,
+            req,
+        });
+        self.active_interval[pkg_id] = prev_interval.intersect(interval);
+        self.constraint_count[pkg_id] += 1;
+    }
+
+    #[inline]
+    fn pop_constraints_to(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            if let Some(entry) = self.trail.pop() {
+                self.active_interval[entry.pkg_id] = entry.prev_interval;
+                self.constraint_count[entry.pkg_id] -= 1;
+            }
+        }
+    }
+
+    fn collect_constraint_pairs(&self, pkg_id: usize) -> Vec<(String, String)> {
+        let mut pairs = Vec::with_capacity(self.constraint_count[pkg_id] as usize + 1);
+        for entry in &self.trail {
+            if entry.pkg_id == pkg_id {
+                pairs.push((entry.source.to_label(), entry.req.to_string()));
+            }
+        }
+        pairs
+    }
+
+    fn first_constraint_for(&self, pkg_id: usize) -> Option<(ConstraintSource<'a>, &'a VersionReq)> {
+        self.trail
+            .iter()
+            .find(|e| e.pkg_id == pkg_id)
+            .map(|e| (e.source, e.req))
+    }
+
+    fn solve(&mut self) -> bool {
+        let Some(pkg_id) = self.next_unresolved_lex() else {
+            if let Some(cycle) = self.detect_cycle() {
+                record_error(&mut self.best_error, ResolveError::CycleDetected { cycle });
                 return false;
             }
             return true;
         };
 
-        let Some(available) = self.packages.get(pkg_name) else {
-            if error_rank(best_error.as_ref()) < 2 {
-                let required_by = constraints
-                    .get(pkg_name)
-                    .and_then(|list| list.first())
-                    .map(|(r, _)| r.to_label())
+        let Some(available) = self.pkg_manifests[pkg_id] else {
+            if error_rank(self.best_error.as_ref()) < 2 {
+                let required_by = self
+                    .first_constraint_for(pkg_id)
+                    .map(|(src, _)| src.to_label())
                     .unwrap_or_else(|| String::from("root"));
-                *best_error = Some(ResolveError::MissingPackage {
-                    name: pkg_name.to_string(),
+                self.best_error = Some(ResolveError::MissingPackage {
+                    name: self.pkg_names[pkg_id].to_string(),
                     required_by,
                 });
             }
             return false;
         };
 
-        // Candidates are already sorted descending (highest SemVer first).
-        let candidates: Vec<&'a PackageManifest> = {
-            let active_constraints = constraints.get(pkg_name).map(Vec::as_slice).unwrap_or(&[]);
-            available
-                .iter()
-                .filter(|m| !m.yanked)
-                .filter(|m| active_constraints.iter().all(|(_, req)| req.matches(m.version)))
-                .collect()
+        // O(log V) range lookup directly on descending `available` manifests via VersionInterval.
+        let iv = self.active_interval[pkg_id];
+        let (lo_idx, hi_idx) = if iv.is_empty() || available.is_empty() {
+            (0usize, 0usize)
+        } else {
+            let lo = available.partition_point(|m| m.version > iv.hi);
+            let hi = lo + available[lo..].partition_point(|m| m.version >= iv.lo);
+            (lo, hi)
         };
 
-        if candidates.is_empty() {
-            let active_constraints = constraints.get(pkg_name).map(Vec::as_slice).unwrap_or(&[]);
-            if active_constraints.len() > 1 {
-                if error_rank(best_error.as_ref()) < 3 {
-                    let mut pairs: Vec<(String, String)> = active_constraints
-                        .iter()
-                        .map(|(src, req)| (src.to_label(), req.to_string()))
-                        .collect();
-                    pairs.sort();
-                    *best_error = Some(ResolveError::DiamondConflict {
-                        name: pkg_name.to_string(),
-                        constraints: pairs,
-                    });
-                }
-            } else if error_rank(best_error.as_ref()) < 1 {
-                let (required_by, req_str) = active_constraints
-                    .first()
-                    .map(|(r, q)| (r.to_label(), q.to_string()))
-                    .unwrap_or_else(|| (String::from("root"), String::new()));
-                *best_error = Some(ResolveError::NoMatchingVersion {
-                    name: pkg_name.to_string(),
-                    req: req_str,
-                    required_by,
-                });
+        let mut saw_candidate = false;
+        // Sound Version-Equivalence Pruning: remember up to 8 failed candidates whose
+        // version was never inspected in their failed subtree; skip later candidates with
+        // identical `(dep.name, dep.req)` slices without even compiling or recursing.
+        let mut failed_unconstrained: [&'a [DependencySpec]; 8] = [&[]; 8];
+        let mut failed_unconstrained_len = 0usize;
+
+        for cand in &available[lo_idx..hi_idx] {
+            if cand.yanked {
+                continue;
             }
-            return false;
-        }
+            saw_candidate = true;
 
-        let mut added_keys: Vec<&'a str> = Vec::new();
-        for candidate in candidates {
-            let source = ConstraintSource::Pkg(candidate.name.as_str(), candidate.version);
+            let cand_deps = cand.dependencies.as_slice();
+            if failed_unconstrained_len > 0
+                && failed_unconstrained[..failed_unconstrained_len]
+                    .iter()
+                    .any(|&prev_deps| prev_deps == cand_deps)
+            {
+                continue;
+            }
 
-            // Check immediate compatibility with already-selected packages.
+            let source = ConstraintSource::Pkg(self.pkg_names[pkg_id], cand.version);
+            let prev_checked = self.version_checked_count[pkg_id];
+            let dep_mark = self.compiled_deps.len();
+
+            // Lazily intern & compile only this candidate's dependencies while checking
+            // immediate compatibility against already-selected packages.
             let mut compatible = true;
-            for dep in &candidate.dependencies {
-                if let Some(existing) = selected.get(dep.name.as_str()) {
-                    if !dep.req.matches(existing.version) {
-                        if error_rank(best_error.as_ref()) < 3 {
-                            let mut pairs: Vec<(String, String)> = constraints
-                                .get(dep.name.as_str())
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[])
-                                .iter()
-                                .map(|(src, req)| (src.to_label(), req.to_string()))
-                                .collect();
+            for dep in cand_deps {
+                let dep_id = self.intern(dep.name.as_str());
+                let dep_iv = VersionInterval::from_req(&dep.req);
+                if let Some(existing) = self.selected[dep_id] {
+                    self.version_checked_count[dep_id] =
+                        self.version_checked_count[dep_id].saturating_add(1);
+                    if !dep_iv.contains(existing.version) {
+                        if error_rank(self.best_error.as_ref()) < 3 {
+                            let mut pairs = self.collect_constraint_pairs(dep_id);
                             pairs.push((source.to_label(), dep.req.to_string()));
                             pairs.sort();
-                            *best_error = Some(ResolveError::DiamondConflict {
+                            self.best_error = Some(ResolveError::DiamondConflict {
                                 name: dep.name.clone(),
                                 constraints: pairs,
                             });
@@ -960,40 +1209,172 @@ impl RegistryIndex {
                         break;
                     }
                 }
+                self.compiled_deps.push(CompiledDep {
+                    dep_id,
+                    interval: dep_iv,
+                    req: &dep.req,
+                });
             }
+
             if !compatible {
+                self.compiled_deps.truncate(dep_mark);
+                if self.version_checked_count[pkg_id] == prev_checked
+                    && failed_unconstrained_len < failed_unconstrained.len()
+                {
+                    failed_unconstrained[failed_unconstrained_len] = cand_deps;
+                    failed_unconstrained_len += 1;
+                }
                 continue;
             }
 
-            // Tentatively select this candidate and push its dependency constraints.
-            selected.insert(pkg_name, candidate);
-            added_keys.clear();
-            for dep in &candidate.dependencies {
-                let dep_name = dep.name.as_str();
-                constraints
-                    .entry(dep_name)
-                    .or_default()
-                    .push((source, &dep.req));
-                added_keys.push(dep_name);
+            // Tentatively select this candidate and push its compiled constraints onto the trail.
+            self.selected[pkg_id] = Some(cand);
+            let trail_mark = self.trail.len();
+            let dep_end = self.compiled_deps.len();
+            for i in dep_mark..dep_end {
+                let dep_id = self.compiled_deps[i].dep_id;
+                let dep_iv = self.compiled_deps[i].interval;
+                let dep_req = self.compiled_deps[i].req;
+                self.push_constraint(dep_id, dep_iv, source, dep_req);
             }
+            self.compiled_deps.truncate(dep_mark);
 
-            if self.solve_recursive(selected, constraints, best_error) {
+            if self.solve() {
                 return true;
             }
 
-            // Backtrack: remove tentative constraints and selection.
-            for &key in &added_keys {
-                if let Some(list) = constraints.get_mut(key) {
-                    list.pop();
-                    if list.is_empty() {
-                        constraints.remove(key);
-                    }
-                }
+            // Backtrack: unwind trail and clear tentative selection.
+            self.pop_constraints_to(trail_mark);
+            self.selected[pkg_id] = None;
+
+            if self.version_checked_count[pkg_id] == prev_checked
+                && failed_unconstrained_len < failed_unconstrained.len()
+            {
+                failed_unconstrained[failed_unconstrained_len] = cand_deps;
+                failed_unconstrained_len += 1;
             }
-            selected.remove(pkg_name);
+        }
+
+        if !saw_candidate {
+            let c_count = self.constraint_count[pkg_id];
+            if c_count > 1 {
+                if error_rank(self.best_error.as_ref()) < 3 {
+                    let mut pairs = self.collect_constraint_pairs(pkg_id);
+                    pairs.sort();
+                    self.best_error = Some(ResolveError::DiamondConflict {
+                        name: self.pkg_names[pkg_id].to_string(),
+                        constraints: pairs,
+                    });
+                }
+            } else if error_rank(self.best_error.as_ref()) < 1 {
+                let (required_by, req_str) = self
+                    .first_constraint_for(pkg_id)
+                    .map(|(src, req)| (src.to_label(), req.to_string()))
+                    .unwrap_or_else(|| (String::from("root"), String::new()));
+                self.best_error = Some(ResolveError::NoMatchingVersion {
+                    name: self.pkg_names[pkg_id].to_string(),
+                    req: req_str,
+                    required_by,
+                });
+            }
         }
 
         false
+    }
+
+    /// Deterministic DFS cycle detector over the currently selected packages in lexicographical order.
+    fn detect_cycle(&mut self) -> Option<Vec<String>> {
+        let n = self.pkg_names.len();
+        self.dfs_order.clear();
+        for (id, sel) in self.selected.iter().enumerate() {
+            if sel.is_some() {
+                self.dfs_order.push(id);
+            }
+        }
+        let pkg_names = &self.pkg_names;
+        self.dfs_order
+            .sort_unstable_by(|&a, &b| pkg_names[a].cmp(pkg_names[b]));
+        self.dfs_state.clear();
+        self.dfs_state.resize(n, 0);
+        self.dfs_stack.clear();
+
+        for pos in 0..self.dfs_order.len() {
+            let id = self.dfs_order[pos];
+            if self.dfs_state[id] == 0 {
+                if let Some(cycle) = self.dfs_visit(id) {
+                    return Some(cycle);
+                }
+            }
+        }
+        None
+    }
+
+    fn dfs_visit(&mut self, id: usize) -> Option<Vec<String>> {
+        self.dfs_state[id] = 1;
+        self.dfs_stack.push(id);
+
+        if let Some(manifest) = self.selected[id] {
+            let deps_slice = &manifest.dependencies;
+            if deps_slice.len() <= 1 || deps_slice.windows(2).all(|w| w[0].name <= w[1].name) {
+                for dep in deps_slice {
+                    if let Some(&dep_id) = self.name_to_id.get(dep.name.as_str()) {
+                        if self.selected[dep_id].is_none() {
+                            continue;
+                        }
+                        if self.dfs_state[dep_id] == 1 {
+                            let start = self
+                                .dfs_stack
+                                .iter()
+                                .position(|&k| k == dep_id)
+                                .unwrap_or(0);
+                            let mut cycle: Vec<String> = self.dfs_stack[start..]
+                                .iter()
+                                .map(|&k| self.pkg_names[k].to_string())
+                                .collect();
+                            cycle.push(self.pkg_names[dep_id].to_string());
+                            return Some(cycle);
+                        }
+                        if self.dfs_state[dep_id] == 0 {
+                            if let Some(cycle) = self.dfs_visit(dep_id) {
+                                return Some(cycle);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut dep_ids: Vec<usize> = deps_slice
+                    .iter()
+                    .filter_map(|d| self.name_to_id.get(d.name.as_str()).copied())
+                    .filter(|&dep_id| self.selected[dep_id].is_some())
+                    .collect();
+                let pkg_names = &self.pkg_names;
+                dep_ids.sort_unstable_by(|&a, &b| pkg_names[a].cmp(pkg_names[b]));
+                for dep_id in dep_ids {
+                    if self.dfs_state[dep_id] == 1 {
+                        let start = self
+                            .dfs_stack
+                            .iter()
+                            .position(|&k| k == dep_id)
+                            .unwrap_or(0);
+                        let mut cycle: Vec<String> = self.dfs_stack[start..]
+                            .iter()
+                            .map(|&k| self.pkg_names[k].to_string())
+                            .collect();
+                        cycle.push(self.pkg_names[dep_id].to_string());
+                        return Some(cycle);
+                    }
+                    if self.dfs_state[dep_id] == 0 {
+                        if let Some(cycle) = self.dfs_visit(dep_id) {
+                            return Some(cycle);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.dfs_stack.pop();
+        self.dfs_state[id] = 2;
+        None
     }
 }
 
@@ -1028,81 +1409,6 @@ fn record_error(slot: &mut Option<ResolveError>, candidate: ResolveError) {
     if error_rank(Some(&candidate)) > error_rank(slot.as_ref()) {
         *slot = Some(candidate);
     }
-}
-
-/// Deterministic DFS cycle detector over the resolved dependency graph.
-fn detect_cycle(selected: &BTreeMap<&str, &PackageManifest>) -> Option<Vec<String>> {
-    let nodes: Vec<(&str, &PackageManifest)> = selected.iter().map(|(&k, &v)| (k, v)).collect();
-    let n = nodes.len();
-    // 0 = unvisited, 1 = on current DFS stack, 2 = completely visited
-    let mut state = alloc::vec![0u8; n];
-    let mut stack: Vec<usize> = Vec::with_capacity(n);
-
-    for idx in 0..n {
-        if state[idx] == 0 {
-            if let Some(cycle) = dfs_cycle(idx, &nodes, &mut state, &mut stack) {
-                return Some(cycle);
-            }
-        }
-    }
-    None
-}
-
-fn dfs_cycle(
-    idx: usize,
-    nodes: &[(&str, &PackageManifest)],
-    state: &mut [u8],
-    stack: &mut Vec<usize>,
-) -> Option<Vec<String>> {
-    state[idx] = 1;
-    stack.push(idx);
-
-    let deps_slice = &nodes[idx].1.dependencies;
-    if deps_slice.len() <= 1 || deps_slice.windows(2).all(|w| w[0].name <= w[1].name) {
-        for dep in deps_slice {
-            if let Ok(dep_idx) = nodes.binary_search_by_key(&dep.name.as_str(), |&(name, _)| name) {
-                if state[dep_idx] == 1 {
-                    let start = stack.iter().position(|&k| k == dep_idx).unwrap_or(0);
-                    let mut cycle: Vec<String> = stack[start..]
-                        .iter()
-                        .map(|&k| nodes[k].0.to_string())
-                        .collect();
-                    cycle.push(nodes[dep_idx].0.to_string());
-                    return Some(cycle);
-                }
-                if state[dep_idx] == 0 {
-                    if let Some(cycle) = dfs_cycle(dep_idx, nodes, state, stack) {
-                        return Some(cycle);
-                    }
-                }
-            }
-        }
-    } else {
-        let mut dep_names: Vec<&str> = deps_slice.iter().map(|d| d.name.as_str()).collect();
-        dep_names.sort_unstable();
-        for dep_name in dep_names {
-            if let Ok(dep_idx) = nodes.binary_search_by_key(&dep_name, |&(name, _)| name) {
-                if state[dep_idx] == 1 {
-                    let start = stack.iter().position(|&k| k == dep_idx).unwrap_or(0);
-                    let mut cycle: Vec<String> = stack[start..]
-                        .iter()
-                        .map(|&k| nodes[k].0.to_string())
-                        .collect();
-                    cycle.push(nodes[dep_idx].0.to_string());
-                    return Some(cycle);
-                }
-                if state[dep_idx] == 0 {
-                    if let Some(cycle) = dfs_cycle(dep_idx, nodes, state, stack) {
-                        return Some(cycle);
-                    }
-                }
-            }
-        }
-    }
-
-    stack.pop();
-    state[idx] = 2;
-    None
 }
 
 // ============================================================================
@@ -1197,6 +1503,16 @@ impl AirGapBundle {
         }
         validate_airgap_lockfile(&lockfile)?;
 
+        let pkg_count =
+            u32::try_from(lockfile.packages.len()).map_err(|_| AirGapError::LimitExceeded)?;
+        let mut bundle_h = Sha256Hasher::new();
+        let mut hdr = [0u8; 48];
+        hdr[0..8].copy_from_slice(&AIRGAP_MAGIC);
+        hdr[8..12].copy_from_slice(&lockfile.schema_version.to_le_bytes());
+        hdr[12..44].copy_from_slice(&lockfile.lockfile_sha256);
+        hdr[44..48].copy_from_slice(&pkg_count.to_le_bytes());
+        bundle_h.update(&hdr);
+
         let mut verified_blobs = BTreeMap::new();
         for pkg in &lockfile.packages {
             let Some(payload) = blobs.get(&pkg.name) else {
@@ -1215,10 +1531,11 @@ impl AirGapBundle {
                     actual,
                 });
             }
+            hash_airgap_pkg_record(&mut bundle_h, pkg, payload)?;
             verified_blobs.insert(pkg.name.clone(), payload.clone());
         }
 
-        let bundle_sha256 = hash_airgap_body(AIRGAP_MAGIC, &lockfile, &verified_blobs)?;
+        let bundle_sha256 = bundle_h.finalize();
         Ok(Self {
             lockfile,
             blobs: verified_blobs,
@@ -1231,7 +1548,7 @@ impl AirGapBundle {
     /// Fails if the bundle was mutated past wire limits.
     pub fn try_to_bytes(&self) -> Result<Vec<u8>, AirGapError> {
         validate_airgap_lockfile(&self.lockfile)?;
-        let mut bytes = try_encode_airgap_body(AIRGAP_MAGIC, &self.lockfile, &self.blobs)?;
+        let mut bytes = try_encode_airgap_body(AIRGAP_MAGIC, &self.lockfile, &self.blobs, false)?;
         bytes.extend_from_slice(&self.bundle_sha256);
         Ok(bytes)
     }
@@ -1248,8 +1565,27 @@ impl AirGapBundle {
     ///
     /// Covers `SHA-256(AIRGAP_DOMAIN || body)` with `SIG1 || pk(32) || sig(64)`.
     pub fn to_signed_bytes(&self, seed: [u8; 32]) -> Result<Vec<u8>, AirGapError> {
-        self.verify()?;
-        let mut body = try_encode_airgap_body(AIRGAP_SIGNED_MAGIC, &self.lockfile, &self.blobs)?;
+        if !self.lockfile.verify_integrity() {
+            return Err(AirGapError::LockfileIntegrityFailed);
+        }
+        validate_airgap_lockfile(&self.lockfile)?;
+        if self.blobs.len() != self.lockfile.packages.len() {
+            return Err(AirGapError::TrailingBytes);
+        }
+        // Single pass: verify every blob digest while encoding the wire body.
+        let mut body = try_encode_airgap_body(AIRGAP_SIGNED_MAGIC, &self.lockfile, &self.blobs, true)?;
+        // Verify bundle_sha256 against the contiguous encoded body (swapping only the 8B magic).
+        let mut bh = Sha256Hasher::new();
+        bh.update(&AIRGAP_MAGIC);
+        bh.update(&body[8..]);
+        let actual_bundle = bh.finalize();
+        if !crate::ct_eq_32(&actual_bundle, &self.bundle_sha256) {
+            return Err(AirGapError::BundleDigestMismatch {
+                expected: self.bundle_sha256,
+                actual: actual_bundle,
+            });
+        }
+
         let digest = airgap_signing_digest(&body);
         let kp = ed25519_compact::KeyPair::from_seed(ed25519_compact::Seed::new(seed));
         let sig = kp.sk.sign(digest, None);
@@ -1304,34 +1640,7 @@ impl AirGapBundle {
         bytes: &[u8],
         trusted: &[[u8; 32]],
     ) -> Result<(Self, [u8; 32]), AirGapError> {
-        // Minimum size: magic (8) + schema (4) + lockfile_sha (32) + count (4) + trailer (100)
-        if bytes.len() < 8 + 4 + 32 + 4 + AIRGAP_SIG_TRAILER {
-            return Err(AirGapError::Truncated);
-        }
-        if bytes[..8] == AIRGAP_MAGIC {
-            return Err(AirGapError::Unsigned);
-        }
-        if bytes[..8] != AIRGAP_SIGNED_MAGIC {
-            return Err(AirGapError::InvalidMagic);
-        }
-
-        let (body, trailer) = bytes.split_at(bytes.len() - AIRGAP_SIG_TRAILER);
-        if trailer[..4] != AIRGAP_SIG_TAG {
-            return Err(AirGapError::InvalidSignature);
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&trailer[4..36]);
-        let mut sig = [0u8; 64];
-        sig.copy_from_slice(&trailer[36..100]);
-
-        let digest = airgap_signing_digest(body);
-        ed25519_compact::PublicKey::new(key)
-            .verify(digest, &ed25519_compact::Signature::new(sig))
-            .map_err(|_| AirGapError::InvalidSignature)?;
-        if !crate::ct_contains_key(trusted, &key) {
-            return Err(AirGapError::UntrustedPublisher);
-        }
-
+        let (body, key) = verify_signed_airgap_envelope(bytes, trusted)?;
         let (lockfile, blobs) = parse_airgap_body(&body[8..])?;
         let mut h = Sha256Hasher::new();
         h.update(&AIRGAP_MAGIC);
@@ -1358,6 +1667,16 @@ impl AirGapBundle {
         if self.blobs.len() != self.lockfile.packages.len() {
             return Err(AirGapError::TrailingBytes);
         }
+        let pkg_count =
+            u32::try_from(self.lockfile.packages.len()).map_err(|_| AirGapError::LimitExceeded)?;
+        let mut bundle_h = Sha256Hasher::new();
+        let mut hdr = [0u8; 48];
+        hdr[0..8].copy_from_slice(&AIRGAP_MAGIC);
+        hdr[8..12].copy_from_slice(&self.lockfile.schema_version.to_le_bytes());
+        hdr[12..44].copy_from_slice(&self.lockfile.lockfile_sha256);
+        hdr[44..48].copy_from_slice(&pkg_count.to_le_bytes());
+        bundle_h.update(&hdr);
+
         for pkg in &self.lockfile.packages {
             let Some(payload) = self.blobs.get(&pkg.name) else {
                 return Err(AirGapError::MissingBlob {
@@ -1375,8 +1694,9 @@ impl AirGapBundle {
                     actual,
                 });
             }
+            hash_airgap_pkg_record(&mut bundle_h, pkg, payload)?;
         }
-        let actual_bundle = hash_airgap_body(AIRGAP_MAGIC, &self.lockfile, &self.blobs)?;
+        let actual_bundle = bundle_h.finalize();
         if !crate::ct_eq_32(&actual_bundle, &self.bundle_sha256) {
             return Err(AirGapError::BundleDigestMismatch {
                 expected: self.bundle_sha256,
@@ -1405,10 +1725,52 @@ impl AirGapBundle {
         bytes: &[u8],
         trusted: &[[u8; 32]],
     ) -> Result<(BTreeMap<[u8; 32], Vec<u8>>, [u8; 32]), AirGapError> {
-        let (bundle, signer) = Self::from_signed_bytes(bytes, trusted)?;
-        let store = bundle.import_into_store()?;
+        // Authenticate signature and parse+verify every blob and lockfile integrity once,
+        // moving verified blobs directly into the content-addressed store without re-hashing
+        // or cloning every payload a second time.
+        let (body, signer) = verify_signed_airgap_envelope(bytes, trusted)?;
+        let (lockfile, mut blobs) = parse_airgap_body(&body[8..])?;
+        let mut store = BTreeMap::new();
+        for pkg in &lockfile.packages {
+            if let Some(blob) = blobs.remove(&pkg.name) {
+                store.insert(pkg.sha256, blob);
+            }
+        }
         Ok((store, signer))
     }
+}
+
+fn verify_signed_airgap_envelope<'a>(
+    bytes: &'a [u8],
+    trusted: &[[u8; 32]],
+) -> Result<(&'a [u8], [u8; 32]), AirGapError> {
+    if bytes.len() < 8 + 4 + 32 + 4 + AIRGAP_SIG_TRAILER {
+        return Err(AirGapError::Truncated);
+    }
+    if bytes[..8] == AIRGAP_MAGIC {
+        return Err(AirGapError::Unsigned);
+    }
+    if bytes[..8] != AIRGAP_SIGNED_MAGIC {
+        return Err(AirGapError::InvalidMagic);
+    }
+
+    let (body, trailer) = bytes.split_at(bytes.len() - AIRGAP_SIG_TRAILER);
+    if trailer[..4] != AIRGAP_SIG_TAG {
+        return Err(AirGapError::InvalidSignature);
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&trailer[4..36]);
+    let mut sig = [0u8; 64];
+    sig.copy_from_slice(&trailer[36..100]);
+
+    let digest = airgap_signing_digest(body);
+    ed25519_compact::PublicKey::new(key)
+        .verify(digest, &ed25519_compact::Signature::new(sig))
+        .map_err(|_| AirGapError::InvalidSignature)?;
+    if !crate::ct_contains_key(trusted, &key) {
+        return Err(AirGapError::UntrustedPublisher);
+    }
+    Ok((body, key))
 }
 
 fn airgap_signing_digest(body: &[u8]) -> [u8; 32] {
@@ -1432,13 +1794,23 @@ fn validate_airgap_lockfile(lockfile: &ResolvedLockfile) -> Result<(), AirGapErr
     if lockfile.packages.len() > AIRGAP_MAX_PACKAGES {
         return Err(AirGapError::LimitExceeded);
     }
-    let mut seen = BTreeSet::new();
+    let strictly_sorted = lockfile
+        .packages
+        .windows(2)
+        .all(|w| w[0].name.as_str() < w[1].name.as_str());
+    let mut seen: Option<BTreeSet<&str>> = if strictly_sorted {
+        None
+    } else {
+        Some(BTreeSet::new())
+    };
     for pkg in &lockfile.packages {
         if !is_valid_airgap_ident(&pkg.name) {
             return Err(AirGapError::InvalidPackageName(pkg.name.clone()));
         }
-        if !seen.insert(pkg.name.as_str()) {
-            return Err(AirGapError::DuplicatePackage(pkg.name.clone()));
+        if let Some(ref mut set) = seen {
+            if !set.insert(pkg.name.as_str()) {
+                return Err(AirGapError::DuplicatePackage(pkg.name.clone()));
+            }
         }
         if !crate::valid_rel(&pkg.artifact_path) {
             return Err(AirGapError::InvalidArtifactPath(pkg.artifact_path.clone()));
@@ -1560,77 +1932,96 @@ fn parse_airgap_body(
     Ok((lockfile, blobs))
 }
 
-fn hash_airgap_body(
-    magic: [u8; 8],
-    lockfile: &ResolvedLockfile,
-    blobs: &BTreeMap<String, Vec<u8>>,
-) -> Result<[u8; 32], AirGapError> {
-    if lockfile.packages.len() > AIRGAP_MAX_PACKAGES {
+fn hash_str_u16(h: &mut Sha256Hasher, s: &str, max_len: usize) -> Result<(), AirGapError> {
+    let bytes = s.as_bytes();
+    if bytes.len() > max_len {
         return Err(AirGapError::LimitExceeded);
     }
-    let pkg_count = u32::try_from(lockfile.packages.len()).map_err(|_| AirGapError::LimitExceeded)?;
-    let mut h = Sha256Hasher::new();
-    h.update(&magic);
-    h.update(&lockfile.schema_version.to_le_bytes());
-    h.update(&lockfile.lockfile_sha256);
-    h.update(&pkg_count.to_le_bytes());
-    fn hash_str(h: &mut Sha256Hasher, s: &str, max_len: usize) -> Result<(), AirGapError> {
-        let bytes = s.as_bytes();
-        if bytes.len() > max_len {
-            return Err(AirGapError::LimitExceeded);
-        }
-        let len = u16::try_from(bytes.len()).map_err(|_| AirGapError::LimitExceeded)?;
-        h.update(&len.to_le_bytes());
-        h.update(bytes);
-        Ok(())
+    let len = u16::try_from(bytes.len()).map_err(|_| AirGapError::LimitExceeded)?;
+    h.update(&len.to_le_bytes());
+    h.update(bytes);
+    Ok(())
+}
+
+fn hash_airgap_pkg_record(
+    h: &mut Sha256Hasher,
+    pkg: &LockedPackage,
+    payload: &[u8],
+) -> Result<(), AirGapError> {
+    hash_str_u16(h, &pkg.name, AIRGAP_MAX_STR_LEN)?;
+    let mut ver = [0u8; 12];
+    ver[0..4].copy_from_slice(&pkg.version.major.to_le_bytes());
+    ver[4..8].copy_from_slice(&pkg.version.minor.to_le_bytes());
+    ver[8..12].copy_from_slice(&pkg.version.patch.to_le_bytes());
+    h.update(&ver);
+    hash_str_u16(h, &pkg.artifact_path, crate::ENTRY_NAME_MAX)?;
+    if pkg.dependencies.len() > AIRGAP_MAX_DEPS_PER_PACKAGE {
+        return Err(AirGapError::LimitExceeded);
     }
-    for pkg in &lockfile.packages {
-        hash_str(&mut h, &pkg.name, AIRGAP_MAX_STR_LEN)?;
-        h.update(&pkg.version.major.to_le_bytes());
-        h.update(&pkg.version.minor.to_le_bytes());
-        h.update(&pkg.version.patch.to_le_bytes());
-        hash_str(&mut h, &pkg.artifact_path, crate::ENTRY_NAME_MAX)?;
-        h.update(&pkg.sha256);
-        if pkg.dependencies.len() > AIRGAP_MAX_DEPS_PER_PACKAGE {
-            return Err(AirGapError::LimitExceeded);
-        }
-        let dep_count = u16::try_from(pkg.dependencies.len()).map_err(|_| AirGapError::LimitExceeded)?;
-        h.update(&dep_count.to_le_bytes());
-        for (dep_name, dep_ver) in &pkg.dependencies {
-            hash_str(&mut h, dep_name, AIRGAP_MAX_STR_LEN)?;
-            h.update(&dep_ver.major.to_le_bytes());
-            h.update(&dep_ver.minor.to_le_bytes());
-            h.update(&dep_ver.patch.to_le_bytes());
-        }
-        let payload = blobs.get(&pkg.name).ok_or_else(|| AirGapError::MissingBlob {
-            package: pkg.name.clone(),
-        })?;
-        if (payload.len() as u64) > AIRGAP_MAX_BLOB_BYTES {
-            return Err(AirGapError::LimitExceeded);
-        }
-        h.update(&(payload.len() as u64).to_le_bytes());
-        h.update(payload);
+    let dep_count =
+        u16::try_from(pkg.dependencies.len()).map_err(|_| AirGapError::LimitExceeded)?;
+    let mut sha_deps = [0u8; 34];
+    sha_deps[0..32].copy_from_slice(&pkg.sha256);
+    sha_deps[32..34].copy_from_slice(&dep_count.to_le_bytes());
+    h.update(&sha_deps);
+    for (dep_name, dep_ver) in &pkg.dependencies {
+        hash_str_u16(h, dep_name, AIRGAP_MAX_STR_LEN)?;
+        let mut dv = [0u8; 12];
+        dv[0..4].copy_from_slice(&dep_ver.major.to_le_bytes());
+        dv[4..8].copy_from_slice(&dep_ver.minor.to_le_bytes());
+        dv[8..12].copy_from_slice(&dep_ver.patch.to_le_bytes());
+        h.update(&dv);
     }
-    Ok(h.finalize())
+    if (payload.len() as u64) > AIRGAP_MAX_BLOB_BYTES {
+        return Err(AirGapError::LimitExceeded);
+    }
+    h.update(&(payload.len() as u64).to_le_bytes());
+    h.update(payload);
+    Ok(())
 }
 
 fn try_encode_airgap_body(
     magic: [u8; 8],
     lockfile: &ResolvedLockfile,
     blobs: &BTreeMap<String, Vec<u8>>,
+    verify_blob_digests: bool,
 ) -> Result<Vec<u8>, AirGapError> {
     if lockfile.packages.len() > AIRGAP_MAX_PACKAGES {
         return Err(AirGapError::LimitExceeded);
     }
     let pkg_count = u32::try_from(lockfile.packages.len()).map_err(|_| AirGapError::LimitExceeded)?;
     let mut cap = 8usize + 4 + 32 + 4 + AIRGAP_SIG_TRAILER;
+    let mut payloads: Vec<&[u8]> = Vec::with_capacity(lockfile.packages.len());
     for pkg in &lockfile.packages {
         let payload = blobs.get(&pkg.name).ok_or_else(|| AirGapError::MissingBlob {
             package: pkg.name.clone(),
         })?;
+        if (payload.len() as u64) > AIRGAP_MAX_BLOB_BYTES {
+            return Err(AirGapError::LimitExceeded);
+        }
+        if verify_blob_digests {
+            let actual = sha256(payload);
+            if !crate::ct_eq_32(&actual, &pkg.sha256) {
+                return Err(AirGapError::BlobDigestMismatch {
+                    package: pkg.name.clone(),
+                    expected: pkg.sha256,
+                    actual,
+                });
+            }
+        }
+        payloads.push(payload.as_slice());
         let deps_bytes: usize = pkg.dependencies.iter().map(|(n, _)| 2 + n.len() + 12).sum();
-        cap = cap
-            .saturating_add(2 + pkg.name.len() + 12 + 2 + pkg.artifact_path.len() + 32 + 2 + deps_bytes + 8 + payload.len());
+        cap = cap.saturating_add(
+            2 + pkg.name.len()
+                + 12
+                + 2
+                + pkg.artifact_path.len()
+                + 32
+                + 2
+                + deps_bytes
+                + 8
+                + payload.len(),
+        );
     }
     let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&magic);
@@ -1638,7 +2029,7 @@ fn try_encode_airgap_body(
     out.extend_from_slice(&lockfile.lockfile_sha256);
     out.extend_from_slice(&pkg_count.to_le_bytes());
 
-    for pkg in &lockfile.packages {
+    for (pkg, payload) in lockfile.packages.iter().zip(payloads.into_iter()) {
         try_push_str_u16(&mut out, &pkg.name, AIRGAP_MAX_STR_LEN)?;
         out.extend_from_slice(&pkg.version.major.to_le_bytes());
         out.extend_from_slice(&pkg.version.minor.to_le_bytes());
@@ -1659,12 +2050,6 @@ fn try_encode_airgap_body(
             out.extend_from_slice(&dep_ver.patch.to_le_bytes());
         }
 
-        let payload = blobs.get(&pkg.name).ok_or_else(|| AirGapError::MissingBlob {
-            package: pkg.name.clone(),
-        })?;
-        if (payload.len() as u64) > AIRGAP_MAX_BLOB_BYTES {
-            return Err(AirGapError::LimitExceeded);
-        }
         out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
         out.extend_from_slice(payload);
     }
