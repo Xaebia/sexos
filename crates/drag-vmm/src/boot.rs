@@ -221,13 +221,16 @@ pub fn load(ram: &mut Ram, image: &[u8], initrd: Option<&[u8]>, cmdline: &[u8]) 
 
 /// Identity map of the first 4 GiB with 2 MiB pages.
 fn tables(ram: &mut Ram) -> Result<(), Fault> {
-    ram.fill(GUEST_PML4, 6 * 4096, 0)?;
-    ram.write_u64(GUEST_PML4, PDPT | 3)?;
-    for i in 0..4u64 {
-        ram.write_u64(PDPT + i * 8, (PD + i * 4096) | 3)?;
+    let mem = ram.slice_mut(GUEST_PML4, 6 * 4096)?;
+    mem.fill(0);
+    mem[0..8].copy_from_slice(&(PDPT | 3).to_le_bytes());
+    let pdpt = &mut mem[4096..4096 + 32];
+    for i in 0..4usize {
+        pdpt[i * 8..i * 8 + 8].copy_from_slice(&((PD + i as u64 * 4096) | 3).to_le_bytes());
     }
-    for i in 0..2048u64 {
-        ram.write_u64(PD + i * 8, (i << 21) | 0x83)?;
+    let pd = &mut mem[2 * 4096..6 * 4096];
+    for (i, slot) in pd.chunks_exact_mut(8).enumerate() {
+        slot.copy_from_slice(&(((i as u64) << 21) | 0x83).to_le_bytes());
     }
     Ok(())
 }

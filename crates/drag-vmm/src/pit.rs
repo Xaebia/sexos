@@ -10,6 +10,17 @@
 //! and ignored).
 
 pub const HZ: u64 = 1_193_182;
+const NS_PER_SEC: u64 = 1_000_000_000;
+const FAST_DT_MAX: u64 = u64::MAX / HZ;
+
+#[inline(always)]
+fn dt_to_ticks(dt: u64) -> u64 {
+    if dt <= FAST_DT_MAX {
+        (dt * HZ) / NS_PER_SEC
+    } else {
+        ((dt as u128 * HZ as u128) / NS_PER_SEC as u128) as u64
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Channel {
@@ -26,18 +37,46 @@ struct Channel {
     gate: bool,
     /// The one-shot's end was reported, or the last period that was.
     fired: u64,
+    /// Earliest timestamp (ns) at which `poll(now)` can next return true.
+    next_fire_ns: u64,
 }
 
 impl Channel {
+    #[inline(always)]
     fn period(&self) -> u64 { if self.reload == 0 { 0x10000 } else { self.reload as u64 } }
+    #[inline(always)]
     fn ticks(&self, now: u64) -> Option<u64> {
         let start = self.start?;
         if !self.gate { return Some(0); }
-        Some((now.saturating_sub(start) as u128 * HZ as u128 / 1_000_000_000) as u64)
+        Some(dt_to_ticks(now.saturating_sub(start)))
     }
     /// Modes 6 and 7 are 2 and 3.
+    #[inline(always)]
     fn kind(&self) -> u8 { match self.mode { 6 => 2, 7 => 3, m => m } }
+    #[inline(always)]
     fn periodic(&self) -> bool { matches!(self.kind(), 2 | 3) }
+    fn update_next_fire(&mut self) {
+        let Some(start) = self.start else { self.next_fire_ns = u64::MAX; return; };
+        if !self.gate { self.next_fire_ns = u64::MAX; return; }
+        let p = self.period();
+        let target_ticks = if self.periodic() {
+            match self.fired.checked_add(1).and_then(|n| n.checked_mul(p)) {
+                Some(t) => t,
+                None => { self.next_fire_ns = u64::MAX; return; }
+            }
+        } else if self.fired == 0 {
+            p
+        } else {
+            self.next_fire_ns = u64::MAX;
+            return;
+        };
+        let min_dt = (target_ticks as u128 * NS_PER_SEC as u128).div_ceil(HZ as u128);
+        self.next_fire_ns = if min_dt > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            start.saturating_add(min_dt as u64)
+        };
+    }
     fn count(&self, now: u64) -> u16 {
         let Some(t) = self.ticks(now) else { return 0 };
         let p = self.period();
@@ -64,11 +103,12 @@ impl Default for Pit { fn default() -> Self { Self::new() } }
 
 impl Pit {
     pub fn new() -> Pit {
-        let mut ch = [Channel { access: 3, gate: true, ..Channel::default() }; 3];
+        let mut ch = [Channel { access: 3, gate: true, next_fire_ns: u64::MAX, ..Channel::default() }; 3];
         ch[2].gate = false;
         Pit { ch, speaker: 0, refresh: false }
     }
 
+    #[inline]
     pub fn handles(port: u16) -> bool { matches!(port, 0x40..=0x43 | 0x61) }
 
     pub fn read(&mut self, port: u16, now: u64) -> u8 {
@@ -118,10 +158,11 @@ impl Pit {
                     return;
                 }
                 let gate = c.gate;
-                *c = Channel { mode: (v >> 1) & 7, access, gate, ..Channel::default() };
+                *c = Channel { mode: (v >> 1) & 7, access, gate, next_fire_ns: u64::MAX, ..Channel::default() };
             }
             0x40..=0x42 => {
-                let c = &mut self.ch[(port - 0x40) as usize];
+                let idx = (port - 0x40) as usize;
+                let c = &mut self.ch[idx];
                 let reload = match c.access {
                     1 => v as u16,
                     2 => (v as u16) << 8,
@@ -131,24 +172,39 @@ impl Pit {
                 c.reload = reload;
                 c.start = Some(now);
                 c.fired = 0;
+                if idx == 0 { c.update_next_fire(); }
             }
             _ => {}
         }
     }
 
     /// Channel 0 ended a period or its one-shot since the last poll: raise IRQ 0.
+    #[inline]
     pub fn poll(&mut self, now: u64) -> bool {
+        if now < self.ch[0].next_fire_ns { return false; }
+        self.poll_slow(now)
+    }
+
+    #[cold]
+    fn poll_slow(&mut self, now: u64) -> bool {
         let c = &mut self.ch[0];
-        let Some(t) = c.ticks(now) else { return false };
+        let Some(t) = c.ticks(now) else { c.next_fire_ns = u64::MAX; return false; };
         let p = c.period();
         if c.periodic() {
             let periods = t / p;
-            if periods > c.fired { c.fired = periods; return true; }
+            if periods > c.fired {
+                c.fired = periods;
+                c.update_next_fire();
+                return true;
+            }
+            c.update_next_fire();
             false
         } else if t >= p && c.fired == 0 {
             c.fired = 1;
+            c.next_fire_ns = u64::MAX;
             true
         } else {
+            c.update_next_fire();
             false
         }
     }

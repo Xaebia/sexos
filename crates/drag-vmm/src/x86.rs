@@ -10,6 +10,7 @@ use crate::memory::Ram;
 use sex_pdx::vm::{Regs, State};
 
 /// A general register by its x86 encoding number (0 = RAX, 1 = RCX, ... 15 = R15).
+#[inline]
 pub fn gpr(r: &mut Regs, n: u8) -> &mut u64 {
     match n & 15 {
         0 => &mut r.rax, 1 => &mut r.rcx, 2 => &mut r.rdx, 3 => &mut r.rbx,
@@ -27,71 +28,154 @@ const EFER_LMA: u64 = 1 << 10;
 const ADDR: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// The vCPU runs 64-bit code (IA-32e mode and CS.L).
+#[inline]
 pub fn long_mode(st: &State) -> bool { st.efer & EFER_LMA != 0 && st.segments[1].access & 0x2000 != 0 }
 /// CS default operand size is 32 bits (CS.D), or 64-bit code.
+#[inline]
 pub fn default32(st: &State) -> bool { long_mode(st) || st.segments[1].access & 0x4000 != 0 }
 
-/// Guest-physical address of `linear` under the guest's paging, or None (not present).
-pub fn translate(ram: &Ram, st: &State, linear: u64) -> Option<u64> {
-    if st.cr0 & CR0_PG == 0 { return Some(linear & 0xFFFF_FFFF); }
+#[inline(always)]
+fn read_u64_mem(mem: &[u8], gpa: u64) -> Option<u64> {
+    let off = usize::try_from(gpa).ok()?;
+    let end = off.checked_add(8)?;
+    let b = mem.get(off..end)?;
+    Some(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+}
+
+#[inline(always)]
+fn read_u32_mem(mem: &[u8], gpa: u64) -> Option<u32> {
+    let off = usize::try_from(gpa).ok()?;
+    let end = off.checked_add(4)?;
+    let b = mem.get(off..end)?;
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Guest-physical address of `linear` and the remaining contiguous bytes on that
+/// mapped page (`>= 1`), or None when not present / page-table GPA outside RAM.
+#[inline]
+pub(crate) fn translate_span(ram: &Ram, st: &State, linear: u64) -> Option<(u64, u64)> {
+    if st.cr0 & CR0_PG == 0 {
+        let gpa = linear & 0xFFFF_FFFF;
+        return Some((gpa, 0x1_0000_0000u64 - gpa));
+    }
+    let mem = ram.as_slice();
     if st.efer & EFER_LMA != 0 {
-        let levels = if st.cr4 & CR4_LA57 != 0 { 5 } else { 4 };
         let mut table = st.guest_cr3 & ADDR;
-        for level in (0..levels).rev() {
-            let shift = 12 + 9 * level;
-            let e = ram.read_u64(table + 8 * ((linear >> shift) & 511)).ok()?;
-            if e & 1 == 0 { return None; }
-            if level == 0 || (level <= 2 && e & 0x80 != 0) {
-                let page = (1u64 << shift) - 1;
-                return Some((e & ADDR & !page) | (linear & page));
-            }
-            table = e & ADDR;
+        if st.cr4 & CR4_LA57 != 0 {
+            let pml5e = read_u64_mem(mem, table + 8 * ((linear >> 48) & 511))?;
+            if pml5e & 1 == 0 { return None; }
+            table = pml5e & ADDR;
         }
-        None
-    } else if st.cr4 & CR4_PAE != 0 {
-        let pdpte = ram.read_u64((st.guest_cr3 & 0xFFFF_FFE0) + 8 * ((linear >> 30) & 3)).ok()?;
+        // Unrolled 4-level walk: PML4 -> PDPT (1G) -> PD (2M) -> PT (4K).
+        let pml4e = read_u64_mem(mem, table + 8 * ((linear >> 39) & 511))?;
+        if pml4e & 1 == 0 { return None; }
+        let pdpte = read_u64_mem(mem, (pml4e & ADDR) + 8 * ((linear >> 30) & 511))?;
         if pdpte & 1 == 0 { return None; }
-        let pde = ram.read_u64((pdpte & ADDR) + 8 * ((linear >> 21) & 511)).ok()?;
+        if pdpte & 0x80 != 0 {
+            let off = linear & 0x3FFF_FFFF;
+            return Some(((pdpte & ADDR & !0x3FFF_FFFF) | off, 0x4000_0000 - off));
+        }
+        let pde = read_u64_mem(mem, (pdpte & ADDR) + 8 * ((linear >> 21) & 511))?;
         if pde & 1 == 0 { return None; }
-        if pde & 0x80 != 0 { return Some((pde & ADDR & !0x1F_FFFF) | (linear & 0x1F_FFFF)); }
-        let pte = ram.read_u64((pde & ADDR) + 8 * ((linear >> 12) & 511)).ok()?;
+        if pde & 0x80 != 0 {
+            let off = linear & 0x1F_FFFF;
+            return Some(((pde & ADDR & !0x1F_FFFF) | off, 0x20_0000 - off));
+        }
+        let pte = read_u64_mem(mem, (pde & ADDR) + 8 * ((linear >> 12) & 511))?;
         if pte & 1 == 0 { return None; }
-        Some((pte & ADDR) | (linear & 0xFFF))
+        let off = linear & 0xFFF;
+        Some(((pte & ADDR) | off, 0x1000 - off))
+    } else if st.cr4 & CR4_PAE != 0 {
+        let pdpte = read_u64_mem(mem, (st.guest_cr3 & 0xFFFF_FFE0) + 8 * ((linear >> 30) & 3))?;
+        if pdpte & 1 == 0 { return None; }
+        let pde = read_u64_mem(mem, (pdpte & ADDR) + 8 * ((linear >> 21) & 511))?;
+        if pde & 1 == 0 { return None; }
+        if pde & 0x80 != 0 {
+            let off = linear & 0x1F_FFFF;
+            return Some(((pde & ADDR & !0x1F_FFFF) | off, 0x20_0000 - off));
+        }
+        let pte = read_u64_mem(mem, (pde & ADDR) + 8 * ((linear >> 12) & 511))?;
+        if pte & 1 == 0 { return None; }
+        let off = linear & 0xFFF;
+        Some(((pte & ADDR) | off, 0x1000 - off))
     } else {
         let linear = linear & 0xFFFF_FFFF;
-        let pde = ram.read_u32((st.guest_cr3 & 0xFFFF_F000) + 4 * (linear >> 22)).ok()? as u64;
+        let pde = read_u32_mem(mem, (st.guest_cr3 & 0xFFFF_F000) + 4 * (linear >> 22))? as u64;
         if pde & 1 == 0 { return None; }
-        if pde & 0x80 != 0 && st.cr4 & CR4_PSE != 0 { return Some((pde & 0xFFC0_0000) | (linear & 0x3F_FFFF)); }
-        let pte = ram.read_u32((pde & 0xFFFF_F000) + 4 * ((linear >> 12) & 1023)).ok()? as u64;
+        if pde & 0x80 != 0 && st.cr4 & CR4_PSE != 0 {
+            let off = linear & 0x3F_FFFF;
+            return Some(((pde & 0xFFC0_0000) | off, 0x40_0000 - off));
+        }
+        let pte = read_u32_mem(mem, (pde & 0xFFFF_F000) + 4 * ((linear >> 12) & 1023))? as u64;
         if pte & 1 == 0 { return None; }
-        Some((pte & 0xFFFF_F000) | (linear & 0xFFF))
+        let off = linear & 0xFFF;
+        Some(((pte & 0xFFFF_F000) | off, 0x1000 - off))
     }
+}
+
+/// Guest-physical address of `linear` under the guest's paging, or None (not present).
+#[inline]
+pub fn translate(ram: &Ram, st: &State, linear: u64) -> Option<u64> {
+    translate_span(ram, st, linear).map(|(pa, _)| pa)
 }
 
 /// Reads up to 15 instruction bytes at the vCPU's RIP; returns how many could be read.
 pub fn fetch(ram: &Ram, st: &State, out: &mut [u8; 15]) -> usize {
     let base = if long_mode(st) { 0 } else { st.segments[1].base };
-    let rip = base.wrapping_add(st.regs.rip);
-    for (i, b) in out.iter_mut().enumerate() {
-        match translate(ram, st, rip.wrapping_add(i as u64)).and_then(|pa| ram.read_u8(pa).ok()) {
-            Some(v) => *b = v,
-            None => return i,
-        }
+    let mut rip = base.wrapping_add(st.regs.rip);
+    let mem = ram.as_slice();
+    let ram_len = mem.len() as u64;
+    // Fast path (99.6%): all 15 bytes live on one mapped page inside RAM.
+    let Some((pa, span)) = translate_span(ram, st, rip) else { return 0 };
+    if pa >= ram_len { return 0; }
+    if span >= 15 && ram_len - pa >= 15 {
+        out.copy_from_slice(&mem[pa as usize..pa as usize + 15]);
+        return 15;
+    }
+    let chunk = 15u64.min(span);
+    let avail = (ram_len - pa).min(chunk) as usize;
+    out[..avail].copy_from_slice(&mem[pa as usize..pa as usize + avail]);
+    let mut done = avail;
+    if (avail as u64) < chunk { return done; }
+    rip = rip.wrapping_add(chunk);
+    while done < 15 {
+        let Some((pa, span)) = translate_span(ram, st, rip) else { return done };
+        if pa >= ram_len { return done; }
+        let want = (15 - done) as u64;
+        let chunk = want.min(span);
+        let avail = (ram_len - pa).min(chunk) as usize;
+        out[done..done + avail].copy_from_slice(&mem[pa as usize..pa as usize + avail]);
+        done += avail;
+        if (avail as u64) < chunk { return done; }
+        rip = rip.wrapping_add(chunk);
     }
     15
 }
 
 /// Reads `out.len()` bytes at a guest-linear address (string I/O), page by page.
+#[inline]
 pub fn read_linear(ram: &Ram, st: &State, linear: u64, out: &mut [u8]) -> Option<()> {
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = ram.read_u8(translate(ram, st, linear.wrapping_add(i as u64))?).ok()?;
+    let mut cur = linear;
+    let mut done = 0usize;
+    while done < out.len() {
+        let (pa, span) = translate_span(ram, st, cur)?;
+        let n = ((out.len() - done) as u64).min(span) as usize;
+        ram.read(pa, &mut out[done..done + n]).ok()?;
+        done += n;
+        cur = cur.wrapping_add(n as u64);
     }
     Some(())
 }
+#[inline]
 pub fn write_linear(ram: &mut Ram, st: &State, linear: u64, data: &[u8]) -> Option<()> {
-    for (i, &b) in data.iter().enumerate() {
-        let pa = translate(ram, st, linear.wrapping_add(i as u64))?;
-        ram.write_u8(pa, b).ok()?;
+    let mut cur = linear;
+    let mut done = 0usize;
+    while done < data.len() {
+        let (pa, span) = translate_span(ram, st, cur)?;
+        let n = ((data.len() - done) as u64).min(span) as usize;
+        ram.write(pa, &data[done..done + n]).ok()?;
+        done += n;
+        cur = cur.wrapping_add(n as u64);
     }
     Some(())
 }
@@ -118,6 +202,7 @@ pub enum Op {
 
 /// Decodes `bytes` (at most 15) as an MMIO access. `long`: 64-bit code; `default32`:
 /// 32-bit default operand and address size (CS.D, or long mode).
+#[inline]
 pub fn decode(bytes: &[u8], long: bool, default32: bool) -> Option<Mmio> {
     let bytes = &bytes[..bytes.len().min(15)];
     let mut i = 0;
@@ -155,23 +240,22 @@ pub fn decode(bytes: &[u8], long: bool, default32: bool) -> Option<Mmio> {
     i += disp;
     let wide: u8 = if rex & 8 != 0 { 8 } else if default32 != opsize { 4 } else { 2 };
     let byte_reg = |r: u8| if rex == 0 && (4..8).contains(&r) { (r - 4, true) } else { (r, false) };
-    let imm = |at: usize, n: usize| -> Option<u64> {
-        let b = bytes.get(at..at + n)?;
-        let mut v = [0u8; 8];
-        v[..n].copy_from_slice(b);
-        Some(u64::from_le_bytes(v))
-    };
     let (size, op, extra) = match op {
         0x88 => { let (r, h) = byte_reg(reg); (1, Op::StoreReg { reg: r, high: h }, 0) }
         0x89 => (wide, Op::StoreReg { reg, high: false }, 0),
         0x8A => { let (r, h) = byte_reg(reg); (1, Op::Load { reg: r, high: h, dest: 1, sign: false }, 0) }
         0x8B => (wide, Op::Load { reg, high: false, dest: wide, sign: false }, 0),
-        0xC6 if reg & 7 == 0 => (1, Op::StoreImm(imm(i, 1)?), 1),
+        0xC6 if reg & 7 == 0 => (1, Op::StoreImm(*bytes.get(i)? as u64), 1),
         0xC7 if reg & 7 == 0 => {
-            let n = if wide == 2 { 2 } else { 4 };
-            let v = imm(i, n)?;
-            let v = if wide == 8 { v as u32 as i32 as i64 as u64 } else { v };
-            (wide, Op::StoreImm(v), n)
+            if wide == 2 {
+                let b = bytes.get(i..i + 2)?;
+                (2, Op::StoreImm(u16::from_le_bytes([b[0], b[1]]) as u64), 2)
+            } else {
+                let b = bytes.get(i..i + 4)?;
+                let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let v = if wide == 8 { raw as i32 as i64 as u64 } else { raw as u64 };
+                (wide, Op::StoreImm(v), 4)
+            }
         }
         0x0FB6 | 0x0FB7 | 0x0FBE | 0x0FBF => {
             let size = if op & 1 == 0 { 1 } else { 2 };
@@ -184,9 +268,11 @@ pub fn decode(bytes: &[u8], long: bool, default32: bool) -> Option<Mmio> {
     Some(Mmio { len: len as u8, size, op })
 }
 
+#[inline(always)]
 fn mask(size: u8) -> u64 { if size >= 8 { u64::MAX } else { (1u64 << (size as u32 * 8)) - 1 } }
 
 /// The value a store writes.
+#[inline]
 pub fn store_value(regs: &mut Regs, m: &Mmio) -> u64 {
     match m.op {
         Op::StoreReg { reg, high } => (if high { *gpr(regs, reg) >> 8 } else { *gpr(regs, reg) }) & mask(m.size),
@@ -196,10 +282,11 @@ pub fn store_value(regs: &mut Regs, m: &Mmio) -> u64 {
 }
 
 /// Puts a loaded `value` in its register, as the CPU would.
+#[inline]
 pub fn complete_load(regs: &mut Regs, m: &Mmio, value: u64) {
     let Op::Load { reg, high, dest, sign } = m.op else { return };
     let mut v = value & mask(m.size);
-    if sign && m.size < 8 {
+    if sign && (1..8).contains(&m.size) {
         let bits = m.size as u32 * 8;
         v = (((v << (64 - bits)) as i64) >> (64 - bits)) as u64;
     }

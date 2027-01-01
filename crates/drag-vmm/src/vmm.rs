@@ -142,7 +142,7 @@ impl<D: Disk> Machine<D> {
     /// Loads a bzImage the Linux way, with the virtio-blk device (if any) appended to
     /// the command line. Returns the entry state.
     pub fn load_linux(&mut self, image: &[u8], initrd: Option<&[u8]>, cmdline: &[u8]) -> Result<crate::boot::Boot, crate::boot::Error> {
-        let mut line = alloc::vec::Vec::new();
+        let mut line = alloc::vec::Vec::with_capacity(cmdline.len() + if self.blk.is_some() { 48 } else { 0 });
         line.extend_from_slice(cmdline);
         if let Some(b) = &self.blk {
             if !line.is_empty() { line.push(b' '); }
@@ -273,11 +273,15 @@ impl<D: Disk> Machine<D> {
         }
     }
 
-    fn port_read(&mut self, host: &mut impl Host, port: u16, now: u64) -> u8 {
+    #[inline]
+    fn port_read(&mut self, host: &mut impl Host, port: u16, now: &mut Option<u64>) -> u8 {
         match port {
             0x3F8..=0x3FF => self.uart.read(port - uart::COM1),
-            p if Pic::handles(p) => self.pic.read(p),
-            p if Pit::handles(p) => self.pit.read(p, now),
+            0x20 | 0x21 | 0xA0 | 0xA1 | 0x4D0 | 0x4D1 => self.pic.read(port),
+            0x40..=0x43 | 0x61 => {
+                let t = *now.get_or_insert_with(|| host.now_ns());
+                self.pit.read(port, t)
+            }
             0x71 => match self.cmos_index & 0x7F {
                 0x0A => 0x26, 0x0B => 0x02, 0x0D => 0x80, 0x07 | 0x08 => 1, 0x32 => 0x20, _ => 0,
             },
@@ -289,7 +293,8 @@ impl<D: Disk> Machine<D> {
         }
     }
 
-    fn port_write(&mut self, host: &mut impl Host, port: u16, v: u8, now: u64) {
+    #[inline]
+    fn port_write(&mut self, host: &mut impl Host, port: u16, v: u8, now: &mut Option<u64>) {
         match port {
             0x3F8..=0x3FF => {
                 if let Some(b) = self.uart.write(port - uart::COM1, v) {
@@ -297,20 +302,36 @@ impl<D: Disk> Machine<D> {
                 }
             }
             0xE9 => if let Some(line) = self.debug_line.push(v) { host.console(line); },
-            p if Pic::handles(p) => self.pic.write(p, v),
-            p if Pit::handles(p) => self.pit.write(p, v, now),
+            0x20 | 0x21 | 0xA0 | 0xA1 | 0x4D0 | 0x4D1 => self.pic.write(port, v),
+            0x40..=0x43 | 0x61 => {
+                let t = *now.get_or_insert_with(|| host.now_ns());
+                self.pit.write(port, v, t);
+            }
             0x70 => self.cmos_index = v,
             0x71 | 0x80 | 0x92 | 0xCF8..=0xCFF => {}
             _ => self.note(host, Note::Port { port, write: true }),
         }
     }
 
+    #[inline]
     fn port(&mut self, host: &mut impl Host, port: u16, size: u8, write: bool, value: u64) -> u64 {
-        let now = host.now_ns();
+        let mut now = None;
+        if size == 1 {
+            return if write {
+                self.port_write(host, port, value as u8, &mut now);
+                0
+            } else {
+                self.port_read(host, port, &mut now) as u64
+            };
+        }
         let mut out = 0u64;
         for i in 0..size.min(4) as u16 {
             let p = port.wrapping_add(i);
-            if write { self.port_write(host, p, (value >> (8 * i)) as u8, now) } else { out |= (self.port_read(host, p, now) as u64) << (8 * i) }
+            if write {
+                self.port_write(host, p, (value >> (8 * i)) as u8, &mut now);
+            } else {
+                out |= (self.port_read(host, p, &mut now) as u64) << (8 * i);
+            }
         }
         out
     }
@@ -336,22 +357,107 @@ impl<D: Disk> Machine<D> {
         let rep = flags & vm::IO_REP != 0;
         let count = if rep { exit.regs.rcx & amask } else { 1 };
         let n = count.min(STRING_MAX);
-        let step = if exit.regs.rflags & RFLAGS_DF != 0 { (size as u64).wrapping_neg() } else { size as u64 };
+        let df = exit.regs.rflags & RFLAGS_DF != 0;
+        let step = if df { (size as u64).wrapping_neg() } else { size as u64 };
         let mut linear = exit.guest_linear;
-        let mut done = 0;
-        while done < n {
-            let mut buf = [0u8; 4];
-            let b = &mut buf[..size as usize];
-            let ok = if input {
-                let v = self.port(host, port, size, false, 0);
-                b.copy_from_slice(&v.to_le_bytes()[..size as usize]);
-                x86::write_linear(&mut self.ram, &st, linear, b).is_some()
+        let mut done = 0u64;
+        if !input && !df && size == 1 {
+            // Fast path for forward `outsb` / `rep outsb`: page-chunked slice transfer
+            // avoids walking guest page tables per byte.
+            let ram_len = self.ram.len();
+            if port == uart::COM1 && self.uart.can_tx_direct() {
+                while done < n {
+                    let Some((pa, span)) = x86::translate_span(&self.ram, &st, linear) else { break };
+                    if pa >= ram_len { break; }
+                    let rem = (n - done).min(span).min(ram_len - pa) as usize;
+                    if rem == 0 { break; }
+                    self.uart.mark_thre();
+                    let src = &self.ram.as_slice()[pa as usize..pa as usize + rem];
+                    self.line.push_bytes(src, |line| host.console(line));
+                    done += rem as u64;
+                    linear = linear.wrapping_add(rem as u64);
+                }
+            } else if port == 0xE9 {
+                while done < n {
+                    let Some((pa, span)) = x86::translate_span(&self.ram, &st, linear) else { break };
+                    if pa >= ram_len { break; }
+                    let rem = (n - done).min(span).min(ram_len - pa) as usize;
+                    if rem == 0 { break; }
+                    let src = &self.ram.as_slice()[pa as usize..pa as usize + rem];
+                    self.debug_line.push_bytes(src, |line| host.console(line));
+                    done += rem as u64;
+                    linear = linear.wrapping_add(rem as u64);
+                }
             } else {
-                x86::read_linear(&self.ram, &st, linear, b).is_some().then(|| { self.port(host, port, size, true, u32::from_le_bytes(buf) as u64); }).is_some()
-            };
-            if !ok { break; } // an unmapped page: the guest faults on its own retry
-            linear = linear.wrapping_add(step);
-            done += 1;
+                let mut chunk_buf = [0u8; 64];
+                let mut now = None;
+                while done < n {
+                    let Some((pa, span)) = x86::translate_span(&self.ram, &st, linear) else { break };
+                    if pa >= ram_len { break; }
+                    let rem = (n - done).min(span).min(ram_len - pa) as usize;
+                    let mut off = 0usize;
+                    while off < rem {
+                        let take = (rem - off).min(chunk_buf.len());
+                        if self.ram.read(pa + off as u64, &mut chunk_buf[..take]).is_err() { break; }
+                        for &b in &chunk_buf[..take] {
+                            self.port_write(host, port, b, &mut now);
+                        }
+                        off += take;
+                    }
+                    done += off as u64;
+                    linear = linear.wrapping_add(off as u64);
+                    if off < rem { break; }
+                }
+            }
+        } else {
+            // General string I/O with single-page translation cache.
+            let mut cached: Option<(u64, u64)> = None;
+            let ram_len = self.ram.len();
+            while done < n {
+                let mut buf = [0u8; 4];
+                let b = &mut buf[..size as usize];
+                let page_off = linear & 0xFFF;
+                let ok = if page_off + size as u64 <= 4096 {
+                    let vpn = linear >> 12;
+                    let pfn = match cached {
+                        Some((v, p)) if v == vpn => Some(p),
+                        _ => match x86::translate(&self.ram, &st, linear & !0xFFF) {
+                            Some(p) if p < ram_len => { cached = Some((vpn, p)); Some(p) }
+                            _ => None,
+                        },
+                    };
+                    if input {
+                        let v = self.port(host, port, size, false, 0);
+                        match pfn {
+                            Some(p) => {
+                                b.copy_from_slice(&v.to_le_bytes()[..size as usize]);
+                                self.ram.write(p | page_off, b).is_ok()
+                            }
+                            None => false,
+                        }
+                    } else {
+                        match pfn {
+                            Some(p) if self.ram.read(p | page_off, b).is_ok() => {
+                                self.port(host, port, size, true, u32::from_le_bytes(buf) as u64);
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                } else if input {
+                    let v = self.port(host, port, size, false, 0);
+                    b.copy_from_slice(&v.to_le_bytes()[..size as usize]);
+                    x86::write_linear(&mut self.ram, &st, linear, b).is_some()
+                } else {
+                    x86::read_linear(&self.ram, &st, linear, b)
+                        .is_some()
+                        .then(|| { self.port(host, port, size, true, u32::from_le_bytes(buf) as u64); })
+                        .is_some()
+                };
+                if !ok { break; } // an unmapped page: the guest faults on its own retry
+                linear = linear.wrapping_add(step);
+                done += 1;
+            }
         }
         let r = &mut exit.regs;
         let index = if input { &mut r.rdi } else { &mut r.rsi };
@@ -405,13 +511,15 @@ impl<D: Disk> Machine<D> {
             }
             MsrKind::Tsc => host.tsc(),
             MsrKind::Stored(read_only) => {
-                let mut sys = SyscallMsrs::default();
-                if sys.field(index).is_some() {
+                if matches!(index, SyscallMsrs::STAR | SyscallMsrs::LSTAR | SyscallMsrs::CSTAR | SyscallMsrs::SFMASK | SyscallMsrs::KERNEL_GS_BASE) {
+                    let mut sys = SyscallMsrs::default();
                     // The kernel holds the live values: the guest's SWAPGS changes KERNEL_GS_BASE.
                     if cpu.get_msrs(&mut sys).is_err() {
-                        for i in [SyscallMsrs::STAR, SyscallMsrs::LSTAR, SyscallMsrs::CSTAR, SyscallMsrs::SFMASK, SyscallMsrs::KERNEL_GS_BASE] {
-                            if let Some(f) = sys.field(i) { *f = self.msrs.read(i); }
-                        }
+                        sys.star = self.msrs.read(SyscallMsrs::STAR);
+                        sys.lstar = self.msrs.read(SyscallMsrs::LSTAR);
+                        sys.cstar = self.msrs.read(SyscallMsrs::CSTAR);
+                        sys.sfmask = self.msrs.read(SyscallMsrs::SFMASK);
+                        sys.kernel_gs_base = self.msrs.read(SyscallMsrs::KERNEL_GS_BASE);
                     }
                     if write {
                         if let Some(f) = sys.field(index) { *f = value; }

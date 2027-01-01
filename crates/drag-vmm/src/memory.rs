@@ -27,46 +27,77 @@ impl Ram {
         let base = NonNull::new(unsafe { alloc_zeroed(layout) })?;
         Some(Ram { base, len: bytes })
     }
+    #[inline]
     pub fn len(&self) -> u64 { self.len as u64 }
+    #[inline]
     pub fn is_empty(&self) -> bool { self.len == 0 }
     /// The block's address in the VMM, for lending it to the VM.
+    #[inline]
     pub fn host_address(&self) -> u64 { self.base.as_ptr() as u64 }
+    #[inline]
     pub fn as_slice(&self) -> &[u8] { unsafe { core::slice::from_raw_parts(self.base.as_ptr(), self.len) } }
+    #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] { unsafe { core::slice::from_raw_parts_mut(self.base.as_ptr(), self.len) } }
 
+    #[inline]
     fn range(&self, gpa: u64, len: usize) -> Result<core::ops::Range<usize>, Fault> {
         let fault = Fault { gpa, len: len as u64 };
         let end = gpa.checked_add(len as u64).ok_or(fault)?;
         if end > self.len as u64 { return Err(fault); }
         Ok(gpa as usize..end as usize)
     }
+    #[inline]
     pub fn slice(&self, gpa: u64, len: usize) -> Result<&[u8], Fault> {
         let r = self.range(gpa, len)?;
         Ok(&self.as_slice()[r])
     }
+    #[inline]
     pub fn slice_mut(&mut self, gpa: u64, len: usize) -> Result<&mut [u8], Fault> {
         let r = self.range(gpa, len)?;
         Ok(&mut self.as_mut_slice()[r])
     }
+    #[inline]
     pub fn read(&self, gpa: u64, out: &mut [u8]) -> Result<(), Fault> {
         out.copy_from_slice(self.slice(gpa, out.len())?);
         Ok(())
     }
+    #[inline]
     pub fn write(&mut self, gpa: u64, data: &[u8]) -> Result<(), Fault> {
         self.slice_mut(gpa, data.len())?.copy_from_slice(data);
         Ok(())
     }
+    #[inline]
     pub fn fill(&mut self, gpa: u64, len: usize, byte: u8) -> Result<(), Fault> {
         self.slice_mut(gpa, len)?.fill(byte);
         Ok(())
     }
+    #[inline]
     pub fn read_u8(&self, gpa: u64) -> Result<u8, Fault> { Ok(self.slice(gpa, 1)?[0]) }
-    pub fn read_u16(&self, gpa: u64) -> Result<u16, Fault> { let mut b = [0; 2]; self.read(gpa, &mut b)?; Ok(u16::from_le_bytes(b)) }
-    pub fn read_u32(&self, gpa: u64) -> Result<u32, Fault> { let mut b = [0; 4]; self.read(gpa, &mut b)?; Ok(u32::from_le_bytes(b)) }
-    pub fn read_u64(&self, gpa: u64) -> Result<u64, Fault> { let mut b = [0; 8]; self.read(gpa, &mut b)?; Ok(u64::from_le_bytes(b)) }
-    pub fn write_u8(&mut self, gpa: u64, v: u8) -> Result<(), Fault> { self.write(gpa, &[v]) }
+    #[inline]
+    pub fn read_u16(&self, gpa: u64) -> Result<u16, Fault> {
+        let s = self.slice(gpa, 2)?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    }
+    #[inline]
+    pub fn read_u32(&self, gpa: u64) -> Result<u32, Fault> {
+        let s = self.slice(gpa, 4)?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+    #[inline]
+    pub fn read_u64(&self, gpa: u64) -> Result<u64, Fault> {
+        let s = self.slice(gpa, 8)?;
+        Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    }
+    #[inline]
+    pub fn write_u8(&mut self, gpa: u64, v: u8) -> Result<(), Fault> {
+        self.slice_mut(gpa, 1)?[0] = v;
+        Ok(())
+    }
+    #[inline]
     pub fn write_u16(&mut self, gpa: u64, v: u16) -> Result<(), Fault> { self.write(gpa, &v.to_le_bytes()) }
+    #[inline]
     pub fn write_u32(&mut self, gpa: u64, v: u32) -> Result<(), Fault> { self.write(gpa, &v.to_le_bytes()) }
+    #[inline]
     pub fn write_u64(&mut self, gpa: u64, v: u64) -> Result<(), Fault> { self.write(gpa, &v.to_le_bytes()) }
 }
 
