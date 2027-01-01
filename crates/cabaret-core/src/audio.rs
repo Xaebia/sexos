@@ -42,6 +42,87 @@ pub enum ChannelLayout {
     Surround7_1,
 }
 
+/// Flushes IEEE-754 `f32` subnormals (denormals), `NaN`, and `±Inf` to `0.0` in 2 integer ops,
+/// leaving all finite normal values bit-for-bit untouched.
+#[inline]
+fn sanitize_sample(x: f32) -> f32 {
+    let exp = x.to_bits() & 0x7F80_0000;
+    if exp == 0 || exp == 0x7F80_0000 {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// Flushes IEEE-754 `f64` subnormals (denormals), `NaN`, and `±Inf` to `0.0`.
+#[inline]
+fn sanitize_f64(x: f64) -> f64 {
+    let exp = x.to_bits() & 0x7FF0_0000_0000_0000;
+    if exp == 0 || exp == 0x7FF0_0000_0000_0000 {
+        0.0
+    } else {
+        x
+    }
+}
+
+#[inline]
+fn safe_db_to_linear(db: f32) -> f32 {
+    if db.is_nan() {
+        1.0
+    } else {
+        db_to_linear(db.clamp(-240.0, 120.0))
+    }
+}
+
+#[inline]
+fn safe_clamp_f32(v: f32, lo: f32, hi: f32, default: f32) -> f32 {
+    if v.is_nan() {
+        default
+    } else {
+        v.clamp(lo, hi)
+    }
+}
+
+/// Fast pure-Rust `log2(x)` for positive finite normal `f32` (`< 2e-7` absolute error).
+#[inline]
+fn fast_log2_f32(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let mut exp = ((bits >> 23) as i32) - 127;
+    let mut m = f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000);
+    if m > core::f32::consts::SQRT_2 {
+        m *= 0.5;
+        exp += 1;
+    }
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    const TWO_LOG2_E: f32 = 2.0 * core::f32::consts::LOG2_E;
+    let poly = 1.0 + u2 * (0.333_333_34 + u2 * (0.2 + u2 * 0.142_857_15));
+    (exp as f32) + (TWO_LOG2_E * u) * poly
+}
+
+/// Fast pure-Rust `2^x` for `x` in `[-125, 125]` (`< 2e-7` relative error).
+#[inline]
+fn fast_exp2_f32(x: f32) -> f32 {
+    let x = x.clamp(-125.0, 125.0);
+    let k = ((x + 126.5) as i32) - 126;
+    let f = x - k as f32;
+    const C1: f32 = 0.693_147_2;
+    const C2: f32 = 0.240_226_5;
+    const C3: f32 = 0.055_504_11;
+    const C4: f32 = 0.009_618_129;
+    const C5: f32 = 0.001_333_355_8;
+    const C6: f32 = 0.000_154_035_3;
+    let p = 1.0 + f * (C1 + f * (C2 + f * (C3 + f * (C4 + f * (C5 + f * C6)))));
+    let scale = f32::from_bits(((k + 127) as u32) << 23);
+    scale * p
+}
+
+/// Fast `base^exp` for positive finite normal `base` and finite `exp` (`< 1e-6` relative error).
+#[inline]
+fn fast_powf_pos(base: f32, exp: f32) -> f32 {
+    fast_exp2_f32(exp * fast_log2_f32(base))
+}
+
 impl ChannelLayout {
     pub const fn channels(self) -> usize {
         match self {
@@ -55,35 +136,36 @@ impl ChannelLayout {
     /// ITU-R BS.775 downmix matrix from this layout to Stereo `[L, R]`.
     pub fn downmix_to_stereo(self, frame: &[f32], lfe_gain: f32) -> [f32; 2] {
         const INV_SQRT2: f32 = core::f32::consts::FRAC_1_SQRT_2;
+        let lfe_g = if lfe_gain.is_finite() { lfe_gain } else { 0.0 };
         match self {
             Self::Mono => {
-                let m = frame.first().copied().unwrap_or(0.0) * INV_SQRT2;
+                let m = sanitize_sample(frame.first().copied().unwrap_or(0.0)) * INV_SQRT2;
                 [m, m]
             }
             Self::Stereo => [
-                frame.first().copied().unwrap_or(0.0),
-                frame.get(1).copied().unwrap_or(0.0),
+                sanitize_sample(frame.first().copied().unwrap_or(0.0)),
+                sanitize_sample(frame.get(1).copied().unwrap_or(0.0)),
             ],
             Self::Surround5_1 => {
                 // Layout: [L, R, C, LFE, Ls, Rs]
-                let l = frame.first().copied().unwrap_or(0.0);
-                let r = frame.get(1).copied().unwrap_or(0.0);
-                let c = frame.get(2).copied().unwrap_or(0.0) * INV_SQRT2;
-                let lfe = frame.get(3).copied().unwrap_or(0.0) * lfe_gain;
-                let ls = frame.get(4).copied().unwrap_or(0.0) * INV_SQRT2;
-                let rs = frame.get(5).copied().unwrap_or(0.0) * INV_SQRT2;
+                let l = sanitize_sample(frame.first().copied().unwrap_or(0.0));
+                let r = sanitize_sample(frame.get(1).copied().unwrap_or(0.0));
+                let c = sanitize_sample(frame.get(2).copied().unwrap_or(0.0)) * INV_SQRT2;
+                let lfe = sanitize_sample(frame.get(3).copied().unwrap_or(0.0)) * lfe_g;
+                let ls = sanitize_sample(frame.get(4).copied().unwrap_or(0.0)) * INV_SQRT2;
+                let rs = sanitize_sample(frame.get(5).copied().unwrap_or(0.0)) * INV_SQRT2;
                 [l + c + ls + lfe, r + c + rs + lfe]
             }
             Self::Surround7_1 => {
                 // Layout: [L, R, C, LFE, Ls, Rs, Lrs, Rrs]
-                let l = frame.first().copied().unwrap_or(0.0);
-                let r = frame.get(1).copied().unwrap_or(0.0);
-                let c = frame.get(2).copied().unwrap_or(0.0) * INV_SQRT2;
-                let lfe = frame.get(3).copied().unwrap_or(0.0) * lfe_gain;
-                let ls = frame.get(4).copied().unwrap_or(0.0) * INV_SQRT2;
-                let rs = frame.get(5).copied().unwrap_or(0.0) * INV_SQRT2;
-                let lrs = frame.get(6).copied().unwrap_or(0.0) * 0.5;
-                let rrs = frame.get(7).copied().unwrap_or(0.0) * 0.5;
+                let l = sanitize_sample(frame.first().copied().unwrap_or(0.0));
+                let r = sanitize_sample(frame.get(1).copied().unwrap_or(0.0));
+                let c = sanitize_sample(frame.get(2).copied().unwrap_or(0.0)) * INV_SQRT2;
+                let lfe = sanitize_sample(frame.get(3).copied().unwrap_or(0.0)) * lfe_g;
+                let ls = sanitize_sample(frame.get(4).copied().unwrap_or(0.0)) * INV_SQRT2;
+                let rs = sanitize_sample(frame.get(5).copied().unwrap_or(0.0)) * INV_SQRT2;
+                let lrs = sanitize_sample(frame.get(6).copied().unwrap_or(0.0)) * 0.5;
+                let rrs = sanitize_sample(frame.get(7).copied().unwrap_or(0.0)) * 0.5;
                 [l + c + ls + lrs + lfe, r + c + rs + rrs + lfe]
             }
         }
@@ -237,18 +319,70 @@ impl Biquad {
 
     #[inline]
     pub fn process(&mut self, x: f64) -> f64 {
+        let x = sanitize_f64(x);
+        let y = self.b0 * x + self.z1;
+        self.z1 = sanitize_f64(self.b1 * x - self.a1 * y + self.z2);
+        self.z2 = sanitize_f64(self.b2 * x - self.a2 * y);
+        sanitize_f64(y)
+    }
+
+    /// Branch-free inner-loop step for pre-sanitized finite blocks; call `flush_state` at block end.
+    #[inline]
+    fn process_fast(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.z1;
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;
         y
     }
 
+    #[inline]
+    fn flush_state(&mut self) {
+        self.z1 = sanitize_f64(self.z1);
+        self.z2 = sanitize_f64(self.z2);
+    }
+
+    #[inline]
+    fn copy_coeffs_from(&mut self, target: Biquad) {
+        self.b0 = target.b0;
+        self.b1 = target.b1;
+        self.b2 = target.b2;
+        self.a1 = target.a1;
+        self.a2 = target.a2;
+    }
+
+    #[inline]
+    fn clamp_w0(sample_rate: f64, freq_hz: f64) -> Option<f64> {
+        if !sample_rate.is_finite() || sample_rate <= 0.0 {
+            return None;
+        }
+        let max_f = sample_rate * 0.45;
+        let min_f = 10.0_f64.min(max_f * 0.5);
+        let f = if freq_hz.is_nan() {
+            min_f
+        } else {
+            freq_hz.clamp(min_f, max_f)
+        };
+        Some(2.0 * PI64 * f / sample_rate)
+    }
+
     pub fn low_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64, slope: f64) -> Self {
-        let a = crate::math::pow(10.0, gain_db / 40.0);
-        let w0 = 2.0 * PI64 * freq_hz.clamp(10.0, sample_rate * 0.45) / sample_rate;
+        let Some(w0) = Self::clamp_w0(sample_rate, freq_hz) else {
+            return Self::bypass();
+        };
+        let gdb = if gain_db.is_nan() {
+            0.0
+        } else {
+            gain_db.clamp(-120.0, 120.0)
+        };
+        let sl = if slope.is_nan() {
+            1.0
+        } else {
+            slope.clamp(0.1, 10.0)
+        };
+        let a = crate::math::pow(10.0, gdb / 40.0);
         let cos_w0 = cos(w0);
         let sin_w0 = sin(w0);
-        let alpha = (sin_w0 * 0.5) * sqrt((a + 1.0 / a) * (1.0 / slope.max(0.1) - 1.0) + 2.0);
+        let alpha = (sin_w0 * 0.5) * sqrt(((a + 1.0 / a) * (1.0 / sl - 1.0) + 2.0).max(0.0));
         let two_sqrt_a_alpha = 2.0 * sqrt(a) * alpha;
 
         let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
@@ -257,24 +391,40 @@ impl Biquad {
         let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
         let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
         let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        if !a0.is_finite() || a0.abs() < 1e-18 {
+            return Self::bypass();
+        }
+        let inv_a0 = 1.0 / a0;
 
         Self {
-            b0: b0 / a0,
-            b1: b1 / a0,
-            b2: b2 / a0,
-            a1: a1 / a0,
-            a2: a2 / a0,
+            b0: b0 * inv_a0,
+            b1: b1 * inv_a0,
+            b2: b2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
             z1: 0.0,
             z2: 0.0,
         }
     }
 
     pub fn high_shelf(sample_rate: f64, freq_hz: f64, gain_db: f64, slope: f64) -> Self {
-        let a = crate::math::pow(10.0, gain_db / 40.0);
-        let w0 = 2.0 * PI64 * freq_hz.clamp(10.0, sample_rate * 0.45) / sample_rate;
+        let Some(w0) = Self::clamp_w0(sample_rate, freq_hz) else {
+            return Self::bypass();
+        };
+        let gdb = if gain_db.is_nan() {
+            0.0
+        } else {
+            gain_db.clamp(-120.0, 120.0)
+        };
+        let sl = if slope.is_nan() {
+            1.0
+        } else {
+            slope.clamp(0.1, 10.0)
+        };
+        let a = crate::math::pow(10.0, gdb / 40.0);
         let cos_w0 = cos(w0);
         let sin_w0 = sin(w0);
-        let alpha = (sin_w0 * 0.5) * sqrt((a + 1.0 / a) * (1.0 / slope.max(0.1) - 1.0) + 2.0);
+        let alpha = (sin_w0 * 0.5) * sqrt(((a + 1.0 / a) * (1.0 / sl - 1.0) + 2.0).max(0.0));
         let two_sqrt_a_alpha = 2.0 * sqrt(a) * alpha;
 
         let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
@@ -283,23 +433,39 @@ impl Biquad {
         let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
         let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
         let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        if !a0.is_finite() || a0.abs() < 1e-18 {
+            return Self::bypass();
+        }
+        let inv_a0 = 1.0 / a0;
 
         Self {
-            b0: b0 / a0,
-            b1: b1 / a0,
-            b2: b2 / a0,
-            a1: a1 / a0,
-            a2: a2 / a0,
+            b0: b0 * inv_a0,
+            b1: b1 * inv_a0,
+            b2: b2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
             z1: 0.0,
             z2: 0.0,
         }
     }
 
     pub fn peaking(sample_rate: f64, freq_hz: f64, q: f64, gain_db: f64) -> Self {
-        let a = crate::math::pow(10.0, gain_db / 40.0);
-        let w0 = 2.0 * PI64 * freq_hz.clamp(10.0, sample_rate * 0.45) / sample_rate;
+        let Some(w0) = Self::clamp_w0(sample_rate, freq_hz) else {
+            return Self::bypass();
+        };
+        let gdb = if gain_db.is_nan() {
+            0.0
+        } else {
+            gain_db.clamp(-120.0, 120.0)
+        };
+        let q_val = if q.is_nan() {
+            0.707_106_78
+        } else {
+            q.clamp(0.05, 100.0)
+        };
+        let a = crate::math::pow(10.0, gdb / 40.0);
         let cos_w0 = cos(w0);
-        let alpha = sin(w0) / (2.0 * q.max(0.05));
+        let alpha = sin(w0) / (2.0 * q_val);
 
         let b0 = 1.0 + alpha * a;
         let b1 = -2.0 * cos_w0;
@@ -307,22 +473,33 @@ impl Biquad {
         let a0 = 1.0 + alpha / a;
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha / a;
+        if !a0.is_finite() || a0.abs() < 1e-18 {
+            return Self::bypass();
+        }
+        let inv_a0 = 1.0 / a0;
 
         Self {
-            b0: b0 / a0,
-            b1: b1 / a0,
-            b2: b2 / a0,
-            a1: a1 / a0,
-            a2: a2 / a0,
+            b0: b0 * inv_a0,
+            b1: b1 * inv_a0,
+            b2: b2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
             z1: 0.0,
             z2: 0.0,
         }
     }
 
     pub fn bandpass(sample_rate: f64, freq_hz: f64, q: f64) -> Self {
-        let w0 = 2.0 * PI64 * freq_hz.clamp(10.0, sample_rate * 0.45) / sample_rate;
+        let Some(w0) = Self::clamp_w0(sample_rate, freq_hz) else {
+            return Self::bypass();
+        };
+        let q_val = if q.is_nan() {
+            0.707_106_78
+        } else {
+            q.clamp(0.05, 100.0)
+        };
         let cos_w0 = cos(w0);
-        let alpha = sin(w0) / (2.0 * q.max(0.05));
+        let alpha = sin(w0) / (2.0 * q_val);
 
         let b0 = alpha;
         let b1 = 0.0;
@@ -330,35 +507,50 @@ impl Biquad {
         let a0 = 1.0 + alpha;
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha;
+        if !a0.is_finite() || a0.abs() < 1e-18 {
+            return Self::bypass();
+        }
+        let inv_a0 = 1.0 / a0;
 
         Self {
-            b0: b0 / a0,
-            b1: b1 / a0,
-            b2: b2 / a0,
-            a1: a1 / a0,
-            a2: a2 / a0,
+            b0: b0 * inv_a0,
+            b1: b1 * inv_a0,
+            b2: b2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
             z1: 0.0,
             z2: 0.0,
         }
     }
 
     pub fn lowpass(sample_rate: f64, freq_hz: f64, q: f64) -> Self {
-        let w0 = 2.0 * PI64 * freq_hz.clamp(10.0, sample_rate * 0.45) / sample_rate;
+        let Some(w0) = Self::clamp_w0(sample_rate, freq_hz) else {
+            return Self::bypass();
+        };
+        let q_val = if q.is_nan() {
+            0.707_106_78
+        } else {
+            q.clamp(0.05, 100.0)
+        };
         let cos_w0 = cos(w0);
-        let alpha = sin(w0) / (2.0 * q.max(0.05));
+        let alpha = sin(w0) / (2.0 * q_val);
         let b0 = (1.0 - cos_w0) * 0.5;
         let b1 = 1.0 - cos_w0;
         let b2 = b0;
         let a0 = 1.0 + alpha;
         let a1 = -2.0 * cos_w0;
         let a2 = 1.0 - alpha;
+        if !a0.is_finite() || a0.abs() < 1e-18 {
+            return Self::bypass();
+        }
+        let inv_a0 = 1.0 / a0;
 
         Self {
-            b0: b0 / a0,
-            b1: b1 / a0,
-            b2: b2 / a0,
-            a1: a1 / a0,
-            a2: a2 / a0,
+            b0: b0 * inv_a0,
+            b1: b1 * inv_a0,
+            b2: b2 * inv_a0,
+            a1: a1 * inv_a0,
+            a2: a2 * inv_a0,
             z1: 0.0,
             z2: 0.0,
         }
@@ -389,10 +581,36 @@ impl SyncDelayLine {
         let cap = self.ring_l.len();
         if samples >= cap {
             let new_cap = samples + 1;
+            if self.write_idx > 0 && self.write_idx < cap {
+                self.ring_l.rotate_left(self.write_idx);
+                self.ring_r.rotate_left(self.write_idx);
+            }
             self.ring_l.resize(new_cap, 0.0);
             self.ring_r.resize(new_cap, 0.0);
+            self.write_idx = cap;
         }
         self.delay_samples = samples;
+    }
+
+    /// Ensures the delay ring has at least `min_cap` slots (unwrapping chronologically if grown)
+    /// without changing `delay_samples`. Used for lazy first-use allocation with full history retention.
+    fn ensure_capacity(&mut self, min_cap: usize) {
+        let cap = self.ring_l.len();
+        if min_cap > cap {
+            if self.delay_samples == 0 && cap <= 1 {
+                self.ring_l.resize(min_cap, 0.0);
+                self.ring_r.resize(min_cap, 0.0);
+                self.write_idx = 0;
+            } else {
+                if self.write_idx > 0 && self.write_idx < cap {
+                    self.ring_l.rotate_left(self.write_idx);
+                    self.ring_r.rotate_left(self.write_idx);
+                }
+                self.ring_l.resize(min_cap, 0.0);
+                self.ring_r.resize(min_cap, 0.0);
+                self.write_idx = cap;
+            }
+        }
     }
 
     #[inline]
@@ -402,16 +620,88 @@ impl SyncDelayLine {
 
     #[inline]
     pub fn process_with_feedback(&mut self, l: f32, r: f32, feedback: f32) -> [f32; 2] {
+        let l = sanitize_sample(l);
+        let r = sanitize_sample(r);
         if self.delay_samples == 0 {
             return [l, r];
         }
+        let fb = if feedback.is_finite() { feedback } else { 0.0 };
         let cap = self.ring_l.len();
-        let read_idx = (self.write_idx + cap - self.delay_samples) % cap;
+        let w = self.write_idx;
+        let read_idx = if w >= self.delay_samples {
+            w - self.delay_samples
+        } else {
+            w + cap - self.delay_samples
+        };
         let out = [self.ring_l[read_idx], self.ring_r[read_idx]];
-        self.ring_l[self.write_idx] = l + out[0] * feedback;
-        self.ring_r[self.write_idx] = r + out[1] * feedback;
-        self.write_idx = (self.write_idx + 1) % cap;
+        self.ring_l[w] = sanitize_sample(l + out[0] * fb);
+        self.ring_r[w] = sanitize_sample(r + out[1] * fb);
+        let next_w = w + 1;
+        self.write_idx = if next_w >= cap { 0 } else { next_w };
         out
+    }
+
+    /// Division-free block delay (zero feedback) for pre-sanitized stereo buffers.
+    fn process_block_in_place(&mut self, buf: &mut [[f32; 2]]) {
+        let delay = self.delay_samples;
+        if delay == 0 || buf.is_empty() {
+            return;
+        }
+        let cap = self.ring_l.len();
+        let mut w = self.write_idx;
+        let mut r = if w >= delay { w - delay } else { w + cap - delay };
+        let rl = &mut self.ring_l[..cap];
+        let rr = &mut self.ring_r[..cap];
+        for s in buf {
+            let out_l = rl[r];
+            let out_r = rr[r];
+            rl[w] = s[0];
+            rr[w] = s[1];
+            s[0] = out_l;
+            s[1] = out_r;
+            w += 1;
+            if w == cap {
+                w = 0;
+            }
+            r += 1;
+            if r == cap {
+                r = 0;
+            }
+        }
+        self.write_idx = w;
+    }
+
+    /// Division-free block delay with recursive feedback and dry/wet mix.
+    fn process_block_with_feedback(&mut self, buf: &mut [[f32; 2]], fb: f32, wet: f32) {
+        let delay = self.delay_samples;
+        if delay == 0 || buf.is_empty() {
+            return;
+        }
+        let dry = 1.0 - wet;
+        let cap = self.ring_l.len();
+        let mut w = self.write_idx;
+        let mut r = if w >= delay { w - delay } else { w + cap - delay };
+        let rl = &mut self.ring_l[..cap];
+        let rr = &mut self.ring_r[..cap];
+        for s in buf {
+            let in_l = s[0];
+            let in_r = s[1];
+            let out_l = rl[r];
+            let out_r = rr[r];
+            rl[w] = sanitize_sample(in_l + out_l * fb);
+            rr[w] = sanitize_sample(in_r + out_r * fb);
+            s[0] = in_l * dry + out_l * wet;
+            s[1] = in_r * dry + out_r * wet;
+            w += 1;
+            if w == cap {
+                w = 0;
+            }
+            r += 1;
+            if r == cap {
+                r = 0;
+            }
+        }
+        self.write_idx = w;
     }
 }
 
@@ -431,16 +721,27 @@ pub struct PttPtmState {
 impl PttPtmState {
     /// Updates hold timers by `dt_ms` and returns `true` if audio should pass (unmuted).
     pub fn advance(&mut self, dt_ms: f32) -> bool {
+        let dt = if dt_ms.is_finite() && dt_ms > 0.0 {
+            dt_ms
+        } else {
+            0.0
+        };
+        if !self.ptt_hold_remaining_ms.is_finite() {
+            self.ptt_hold_remaining_ms = 0.0;
+        }
+        if !self.ptm_hold_remaining_ms.is_finite() {
+            self.ptm_hold_remaining_ms = 0.0;
+        }
         if self.ptt_pressed {
             self.ptt_hold_remaining_ms = self.ptt_delay_ms as f32;
         } else {
-            self.ptt_hold_remaining_ms = (self.ptt_hold_remaining_ms - dt_ms).max(0.0);
+            self.ptt_hold_remaining_ms = (self.ptt_hold_remaining_ms - dt).max(0.0);
         }
 
         if self.ptm_pressed {
             self.ptm_hold_remaining_ms = self.ptm_delay_ms as f32;
         } else {
-            self.ptm_hold_remaining_ms = (self.ptm_hold_remaining_ms - dt_ms).max(0.0);
+            self.ptm_hold_remaining_ms = (self.ptm_hold_remaining_ms - dt).max(0.0);
         }
 
         let ptt_allows = !self.ptt_enabled || self.ptt_pressed || self.ptt_hold_remaining_ms > 0.0;
@@ -452,6 +753,7 @@ impl PttPtmState {
 /// Precomputed normalized Lanczos-6 4x polyphase FIR coefficients for ITU-R BS.1770-4 True-Peak.
 /// Phase 0 is exact unit impulse (returns exact input sample); phases 1, 2, 3 reconstruct
 /// fractional delays +0.25, +0.50, +0.75 samples without per-sample `sinf` evaluation.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
 fn true_peak_polyphase_eval(history: &[f32; 12], phase: usize) -> f32 {
     if phase == 0 {
@@ -465,6 +767,27 @@ fn true_peak_polyphase_eval(history: &[f32; 12], phase: usize) -> f32 {
         k += 1;
     }
     sum
+}
+
+/// Fused 3-phase Lanczos-6 polyphase True-Peak evaluation over a 12-tap history window.
+/// Loads each history tap once to compute phases 1, 2, 3 in parallel and returns `max(|p1|, |p2|, |p3|)`.
+#[inline]
+fn true_peak_max_phases_123(h: &[f32; 12]) -> f32 {
+    let c1 = &TRUE_PEAK_LANCZOS6_4X[1];
+    let c2 = &TRUE_PEAK_LANCZOS6_4X[2];
+    let c3 = &TRUE_PEAK_LANCZOS6_4X[3];
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    let mut k = 0;
+    while k < 12 {
+        let v = h[k];
+        s1 += v * c1[k];
+        s2 += v * c2[k];
+        s3 += v * c3[k];
+        k += 1;
+    }
+    absf(s1).max(absf(s2)).max(absf(s3))
 }
 
 /// Real-time audio metering snapshot: Sample Peak, 4x True-Peak, and EBU R128 LUFS.
@@ -503,7 +826,8 @@ pub struct R128Meter {
     cur_block_samples: usize,
     cur_block_energy: f64,
     sub_blocks_100ms: VecDeque<f64>,
-    gated_blocks_400ms: Vec<f64>,
+    gated_blocks_400ms: VecDeque<f64>,
+    cached_integrated_lufs: Option<f32>,
     pub last_meters: AudioMeters,
 }
 
@@ -531,7 +855,8 @@ impl R128Meter {
             cur_block_samples: 0,
             cur_block_energy: 0.0,
             sub_blocks_100ms: VecDeque::with_capacity(32),
-            gated_blocks_400ms: Vec::new(),
+            gated_blocks_400ms: VecDeque::new(),
+            cached_integrated_lufs: None,
             last_meters: AudioMeters::default(),
         }
     }
@@ -541,29 +866,96 @@ impl R128Meter {
         let mut max_sample = 0.0_f32;
         let mut max_true_peak = 0.0_f32;
 
-        for &[l, r] in stereo {
-            max_sample = max_sample.max(absf(l)).max(absf(r));
+        // Hoist hot FIR history & K-weighting biquad state into local registers.
+        let mut hl = self.tp_hist_l;
+        let mut hr = self.tp_hist_r;
+        let mut k_shelf_l = self.k_shelf_l;
+        let mut k_shelf_r = self.k_shelf_r;
+        let mut k_rlb_l = self.k_rlb_l;
+        let mut k_rlb_r = self.k_rlb_r;
+        let mut cur_samples = self.cur_block_samples;
+        let mut cur_energy = self.cur_block_energy;
+        let block_cap = self.block_100ms_samples;
+        let mut gated_dirty = false;
 
-            // Shift 12-tap FIR history and evaluate 4x oversampled phases.
-            self.tp_hist_l.rotate_left(1);
-            self.tp_hist_l[11] = l;
-            self.tp_hist_r.rotate_left(1);
-            self.tp_hist_r[11] = r;
+        // Exact Hölder bound: sum_k |c_{p,k}| < 2.0 for all phases p in 1..=3.
+        // If all 12 taps in a channel window satisfy 2.0 * |tap| <= max_true_peak,
+        // phases 1..3 cannot mathematically exceed `max_true_peak`.
+        let mut quiet_l = if hl.iter().all(|&v| v == 0.0) { 12_u32 } else { 0_u32 };
+        let mut quiet_r = if hr.iter().all(|&v| v == 0.0) { 12_u32 } else { 0_u32 };
 
-            for phase in 0..4 {
-                let tpl = absf(true_peak_polyphase_eval(&self.tp_hist_l, phase));
-                let tpr = absf(true_peak_polyphase_eval(&self.tp_hist_r, phase));
-                max_true_peak = max_true_peak.max(tpl).max(tpr);
+        for &[raw_l, raw_r] in stereo {
+            let l = sanitize_sample(raw_l);
+            let r = sanitize_sample(raw_r);
+            let al = absf(l);
+            let ar = absf(r);
+            max_sample = max_sample.max(al).max(ar);
+
+            // Shift 12-tap FIR history in registers.
+            hl[0] = hl[1];
+            hl[1] = hl[2];
+            hl[2] = hl[3];
+            hl[3] = hl[4];
+            hl[4] = hl[5];
+            hl[5] = hl[6];
+            hl[6] = hl[7];
+            hl[7] = hl[8];
+            hl[8] = hl[9];
+            hl[9] = hl[10];
+            hl[10] = hl[11];
+            hl[11] = l;
+
+            hr[0] = hr[1];
+            hr[1] = hr[2];
+            hr[2] = hr[3];
+            hr[3] = hr[4];
+            hr[4] = hr[5];
+            hr[5] = hr[6];
+            hr[6] = hr[7];
+            hr[7] = hr[8];
+            hr[8] = hr[9];
+            hr[9] = hr[10];
+            hr[10] = hr[11];
+            hr[11] = r;
+
+            // Phase 0 (unit impulse at tap 6).
+            max_true_peak = max_true_peak.max(absf(hl[6])).max(absf(hr[6]));
+
+            // Exact Hölder skip for phases 1..=3.
+            let thresh = max_true_peak * 0.5;
+            if al <= thresh {
+                quiet_l = quiet_l.saturating_add(1);
+            } else {
+                quiet_l = 0;
+            }
+            if quiet_l < 12 {
+                let tp_l = true_peak_max_phases_123(&hl);
+                if tp_l > max_true_peak {
+                    max_true_peak = tp_l;
+                }
             }
 
-            // K-weighting stage 1 & 2.
-            let kl = self.k_rlb_l.process(self.k_shelf_l.process(l as f64));
-            let kr = self.k_rlb_r.process(self.k_shelf_r.process(r as f64));
-            self.cur_block_energy += kl * kl + kr * kr;
-            self.cur_block_samples += 1;
+            let thresh_r = max_true_peak * 0.5;
+            if ar <= thresh_r {
+                quiet_r = quiet_r.saturating_add(1);
+            } else {
+                quiet_r = 0;
+            }
+            if quiet_r < 12 {
+                let tp_r = true_peak_max_phases_123(&hr);
+                if tp_r > max_true_peak {
+                    max_true_peak = tp_r;
+                }
+            }
 
-            if self.cur_block_samples >= self.block_100ms_samples {
-                let mean_e = self.cur_block_energy / self.cur_block_samples as f64;
+            // K-weighting stage 1 & 2 (branch-free on sanitized finite input).
+            let kl = k_rlb_l.process_fast(k_shelf_l.process_fast(l as f64));
+            let kr = k_rlb_r.process_fast(k_shelf_r.process_fast(r as f64));
+            cur_energy += kl * kl + kr * kr;
+            cur_samples += 1;
+
+            if cur_samples >= block_cap {
+                let mean_e = cur_energy / cur_samples as f64;
                 self.sub_blocks_100ms.push_back(mean_e);
                 while self.sub_blocks_100ms.len() > 30 {
                     self.sub_blocks_100ms.pop_front();
@@ -574,15 +966,29 @@ impl R128Meter {
                     let n = self.sub_blocks_100ms.len();
                     let sum_400: f64 = self.sub_blocks_100ms.iter().skip(n - 4).sum();
                     let block_400 = sum_400 * 0.25;
-                    self.gated_blocks_400ms.push(block_400);
+                    self.gated_blocks_400ms.push_back(block_400);
                     if self.gated_blocks_400ms.len() > 36_000 {
-                        self.gated_blocks_400ms.remove(0);
+                        self.gated_blocks_400ms.pop_front();
                     }
+                    gated_dirty = true;
                 }
-                self.cur_block_samples = 0;
-                self.cur_block_energy = 0.0;
+                cur_samples = 0;
+                cur_energy = 0.0;
             }
         }
+
+        k_shelf_l.flush_state();
+        k_shelf_r.flush_state();
+        k_rlb_l.flush_state();
+        k_rlb_r.flush_state();
+        self.tp_hist_l = hl;
+        self.tp_hist_r = hr;
+        self.k_shelf_l = k_shelf_l;
+        self.k_shelf_r = k_shelf_r;
+        self.k_rlb_l = k_rlb_l;
+        self.k_rlb_r = k_rlb_r;
+        self.cur_block_samples = cur_samples;
+        self.cur_block_energy = cur_energy;
 
         let momentary_lufs = if self.sub_blocks_100ms.len() >= 4 {
             let n = self.sub_blocks_100ms.len();
@@ -602,7 +1008,21 @@ impl R128Meter {
             momentary_lufs
         };
 
-        let integrated_lufs = self.compute_gated_integrated_lufs(momentary_lufs);
+        let integrated_lufs = if self.gated_blocks_400ms.is_empty() {
+            momentary_lufs
+        } else if !gated_dirty {
+            if let Some(cached) = self.cached_integrated_lufs {
+                cached
+            } else {
+                let v = self.compute_gated_integrated_lufs(momentary_lufs);
+                self.cached_integrated_lufs = Some(v);
+                v
+            }
+        } else {
+            let v = self.compute_gated_integrated_lufs(momentary_lufs);
+            self.cached_integrated_lufs = Some(v);
+            v
+        };
 
         self.last_meters = AudioMeters {
             sample_peak_db: if max_sample > 1e-6 {
@@ -706,6 +1126,10 @@ struct AudioFilterRuntime {
     delay_line: SyncDelayLine,
     fft_hist_l: Vec<f32>,
     fft_hist_r: Vec<f32>,
+    /// Parameter-hash cache for RBJ biquad coefficients (`Eq3Band`, `DeEsser`, `VoiceDenoise`).
+    coeff_tag: u8,
+    coeff_sr_bits: u64,
+    coeff_params: [u32; 7],
 }
 
 impl Default for AudioFilterRuntime {
@@ -716,9 +1140,12 @@ impl Default for AudioFilterRuntime {
             hold_samples: 0,
             biquads_l: [Biquad::bypass(); 4],
             biquads_r: [Biquad::bypass(); 4],
-            delay_line: SyncDelayLine::new(4800),
+            delay_line: SyncDelayLine::new(1),
             fft_hist_l: Vec::new(),
             fft_hist_r: Vec::new(),
+            coeff_tag: 0,
+            coeff_sr_bits: 0,
+            coeff_params: [0; 7],
         }
     }
 }
@@ -772,7 +1199,7 @@ impl AudioStrip {
             filters: Vec::new(),
             moan_plugins: Vec::new(),
             runtimes: Vec::new(),
-            sync_delay: SyncDelayLine::new((sr as usize) * 3),
+            sync_delay: SyncDelayLine::new(1),
             meter: R128Meter::new(sr),
             last_block_stereo: Vec::new(),
             monitor_feedback_suppressed: false,
@@ -780,7 +1207,7 @@ impl AudioStrip {
     }
 
     pub fn set_sync_offset_ms(&mut self, offset_ms: f32) {
-        self.sync_offset_ms = offset_ms.clamp(MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS);
+        self.sync_offset_ms = safe_clamp_f32(offset_ms, MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS, 0.0);
     }
 
     pub fn add_filter(&mut self, entry: AudioFilterEntry) -> Result<(), AudioError> {
@@ -857,63 +1284,75 @@ impl AudioMixer {
         inputs: &BTreeMap<StripId, &[f32]>,
         frame_count: usize,
     ) -> Result<MixedAudioOutput, AudioError> {
-        let sr = self.sample_rate_hz as f32;
+        let sr_hz = self.sample_rate_hz.max(8000);
+        let sr = sr_hz as f32;
         let dt_ms = (frame_count as f32 / sr) * 1000.0;
         let any_solo = self.strips.iter().any(|s| s.solo);
+        let lfe_gain = if self.lfe_downmix_gain.is_finite() {
+            self.lfe_downmix_gain
+        } else {
+            0.0
+        };
 
         // Compute global negative-sync alignment offset so strips with negative sync offset
         // advance relative to other strips cleanly via causal delay lines.
         let max_advance_ms = self
             .strips
             .iter()
-            .map(|s| (-s.sync_offset_ms).max(0.0))
+            .map(|s| {
+                let off =
+                    safe_clamp_f32(s.sync_offset_ms, MIN_SYNC_OFFSET_MS, MAX_SYNC_OFFSET_MS, 0.0);
+                (-off).max(0.0)
+            })
             .fold(0.0_f32, f32::max);
-
-        // Snapshot previous-block / key-bus audio for cross-channel sidechain ducking,
-        // ordered so earlier strips' current block is immediately available as a sidechain key!
-        let mut key_buses: BTreeMap<StripId, Vec<[f32; 2]>> = BTreeMap::new();
-        for strip in &self.strips {
-            if !strip.last_block_stereo.is_empty() {
-                key_buses.insert(strip.id, strip.last_block_stereo.clone());
-            }
-        }
 
         let mut tracks: [Vec<[f32; 2]>; 6] = core::array::from_fn(|_| vec![[0.0, 0.0]; frame_count]);
         let mut monitor_bus = vec![[0.0_f32, 0.0_f32]; frame_count];
         let mut strip_meters = BTreeMap::new();
         let mut feedback_suppressed_strips = Vec::new();
+        // Single reusable stereo scratch buffer across all strips (zero per-strip allocation).
+        let mut buf = vec![[0.0_f32, 0.0_f32]; frame_count];
+        let monitor_dev = self.monitor_device_id.as_str();
+        let has_monitor_dev = !monitor_dev.is_empty();
 
-        // Pre-pass: downmix & apply delay lines + non-sidechain or sidechain-ready DSP per strip.
-        for strip in &mut self.strips {
-            let ch = strip.layout.channels();
+        for idx in 0..self.strips.len() {
+            let (before, rest) = self.strips.split_at_mut(idx);
+            let (strip, after) = rest.split_first_mut().unwrap();
             let raw = inputs.get(&strip.id).copied().unwrap_or(&[]);
-            let mut buf = vec![[0.0_f32, 0.0_f32]; frame_count];
 
-            let eff_delay_ms = (max_advance_ms + strip.sync_offset_ms).max(0.0);
+            // 1. Layout-specialized bounds-check-free surround downmix + NaN/Inf/denormal sanitization.
+            downmix_block_into(strip.layout, raw, &mut buf, lfe_gain, strip.mono_downmix);
+
+            // 2. Causal sync delay line (skip completely when effective delay is 0).
+            let clamped_off = safe_clamp_f32(
+                strip.sync_offset_ms,
+                MIN_SYNC_OFFSET_MS,
+                MAX_SYNC_OFFSET_MS,
+                0.0,
+            );
+            let eff_delay_ms = (max_advance_ms + clamped_off).max(0.0);
             let delay_samples = ((eff_delay_ms * sr / 1000.0) + 0.5) as usize;
+            if delay_samples > 0 {
+                // Lazy first-use 3-second ring preserves full history across dynamic sync changes.
+                let min_cap = ((sr_hz as usize) * 3).max(delay_samples + 1);
+                strip.sync_delay.ensure_capacity(min_cap);
+            }
             strip.sync_delay.set_delay_samples(delay_samples);
-
-            for (i, slot) in buf.iter_mut().enumerate() {
-                let start = i * ch;
-                let frame_slice = if start + ch <= raw.len() {
-                    &raw[start..start + ch]
-                } else {
-                    &[]
-                };
-                let mut st = strip.layout.downmix_to_stereo(frame_slice, self.lfe_downmix_gain);
-                if strip.mono_downmix {
-                    let m = 0.5 * (st[0] + st[1]);
-                    st = [m, m];
-                }
-                *slot = strip.sync_delay.process_sample(st[0], st[1]);
+            if delay_samples > 0 {
+                strip.sync_delay.process_block_in_place(&mut buf);
             }
 
             // Ensure runtime vector matches filter count.
-            while strip.runtimes.len() < strip.filters.len() {
-                strip.runtimes.push(AudioFilterRuntime::default());
+            if strip.runtimes.len() < strip.filters.len() {
+                strip
+                    .runtimes
+                    .resize_with(strip.filters.len(), AudioFilterRuntime::default);
             }
 
-            // Run up to 16 DSP filters.
+            // 3. Run up to 16 DSP filters with zero-copy sidechain key lookup.
+            let strip_sr = strip.sample_rate_hz.max(8000) as f64;
+            let strip_id = strip.id;
+            let prev_self = strip.last_block_stereo.as_slice();
             for (f_idx, entry) in strip.filters.iter().enumerate() {
                 if !entry.enabled {
                     continue;
@@ -923,45 +1362,49 @@ impl AudioMixer {
                     &entry.filter,
                     &mut buf,
                     rt,
-                    strip.sample_rate_hz as f64,
-                    &key_buses,
+                    strip_sr,
+                    before,
+                    prev_self,
+                    strip_id,
+                    after,
                 );
             }
 
-            // Apply strip fader, pan, mute, solo, and PTT/PTM gate.
+            // 4. Apply strip fader, pan, mute, solo, and PTT/PTM gate.
             let ptt_open = strip.ptt_ptm.advance(dt_ms);
             let active = !strip.muted && ptt_open && (!any_solo || strip.solo);
-            let gain = if active {
-                db_to_linear(strip.fader_db)
+            if active {
+                let gain = safe_db_to_linear(strip.fader_db);
+                let pan = safe_clamp_f32(strip.pan, -1.0, 1.0, 0.0);
+                let pan_rad = ((pan + 1.0) * 0.25) * core::f32::consts::PI;
+                let gl = gain * cosf(pan_rad) * core::f32::consts::SQRT_2;
+                let gr = gain * sinf(pan_rad) * core::f32::consts::SQRT_2;
+                for s in &mut buf {
+                    s[0] = sanitize_sample(s[0] * gl);
+                    s[1] = sanitize_sample(s[1] * gr);
+                }
             } else {
-                0.0
-            };
-
-            let pan_rad = ((strip.pan.clamp(-1.0, 1.0) + 1.0) * 0.25) * core::f32::consts::PI;
-            let pan_l = cosf(pan_rad) * core::f32::consts::SQRT_2;
-            let pan_r = sinf(pan_rad) * core::f32::consts::SQRT_2;
-
-            for s in &mut buf {
-                s[0] *= gain * pan_l;
-                s[1] *= gain * pan_r;
+                buf.fill([0.0, 0.0]);
             }
 
-            strip.last_block_stereo = buf.clone();
-            key_buses.insert(strip.id, buf.clone());
+            // Reuse `last_block_stereo` capacity in-place (zero steady-state reallocation).
+            strip.last_block_stereo.clear();
+            strip.last_block_stereo.extend_from_slice(&buf);
 
             let meters = strip.meter.process_stereo_block(&buf);
             strip_meters.insert(strip.id, meters);
 
-            // Feedback-safe monitor routing check.
-            let is_loopback_hazard = strip
-                .captures_monitor_device_id
-                .as_deref()
-                == Some(self.monitor_device_id.as_str())
-                && !self.monitor_device_id.is_empty();
+            // 5. Feedback-safe monitor routing check.
+            let is_loopback_hazard = has_monitor_dev
+                && strip.captures_monitor_device_id.as_deref() == Some(monitor_dev);
             strip.monitor_feedback_suppressed =
                 is_loopback_hazard && strip.monitor_mode != MonitorMode::MonitorOff;
             if strip.monitor_feedback_suppressed {
                 feedback_suppressed_strips.push(strip.id);
+            }
+
+            if !active || frame_count == 0 {
+                continue;
             }
 
             let route_to_output = strip.monitor_mode != MonitorMode::MonitorOnly;
@@ -969,8 +1412,9 @@ impl AudioMixer {
                 strip.monitor_mode != MonitorMode::MonitorOff && !strip.monitor_feedback_suppressed;
 
             if route_to_output {
+                let mask = strip.track_mask;
                 for t in 0..6 {
-                    if (strip.track_mask & (1 << t)) != 0 {
+                    if (mask & (1 << t)) != 0 {
                         for (dst, &src) in tracks[t].iter_mut().zip(buf.iter()) {
                             dst[0] += src[0];
                             dst[1] += src[1];
@@ -995,19 +1439,118 @@ impl AudioMixer {
     }
 }
 
+/// Layout-specialized block downmixer with zero per-sample layout branches or bounds checks.
+fn downmix_block_into(
+    layout: ChannelLayout,
+    raw: &[f32],
+    out: &mut [[f32; 2]],
+    lfe_gain: f32,
+    mono_downmix: bool,
+) {
+    const INV_SQRT2: f32 = core::f32::consts::FRAC_1_SQRT_2;
+    let ch = layout.channels();
+    let valid = (raw.len() / ch).min(out.len());
+    let (head, tail) = out.split_at_mut(valid);
+
+    match layout {
+        ChannelLayout::Mono => {
+            for (dst, &s) in head.iter_mut().zip(raw[..valid].iter()) {
+                let m = sanitize_sample(s) * INV_SQRT2;
+                *dst = [m, m];
+            }
+        }
+        ChannelLayout::Stereo => {
+            for (dst, frame) in head.iter_mut().zip(raw[..valid * 2].chunks_exact(2)) {
+                *dst = [sanitize_sample(frame[0]), sanitize_sample(frame[1])];
+            }
+        }
+        ChannelLayout::Surround5_1 => {
+            for (dst, frame) in head.iter_mut().zip(raw[..valid * 6].chunks_exact(6)) {
+                let l = sanitize_sample(frame[0]);
+                let r = sanitize_sample(frame[1]);
+                let c = sanitize_sample(frame[2]) * INV_SQRT2;
+                let lfe = sanitize_sample(frame[3]) * lfe_gain;
+                let ls = sanitize_sample(frame[4]) * INV_SQRT2;
+                let rs = sanitize_sample(frame[5]) * INV_SQRT2;
+                *dst = [l + c + ls + lfe, r + c + rs + lfe];
+            }
+        }
+        ChannelLayout::Surround7_1 => {
+            for (dst, frame) in head.iter_mut().zip(raw[..valid * 8].chunks_exact(8)) {
+                let l = sanitize_sample(frame[0]);
+                let r = sanitize_sample(frame[1]);
+                let c = sanitize_sample(frame[2]) * INV_SQRT2;
+                let lfe = sanitize_sample(frame[3]) * lfe_gain;
+                let ls = sanitize_sample(frame[4]) * INV_SQRT2;
+                let rs = sanitize_sample(frame[5]) * INV_SQRT2;
+                let lrs = sanitize_sample(frame[6]) * 0.5;
+                let rrs = sanitize_sample(frame[7]) * 0.5;
+                *dst = [l + c + ls + lrs + lfe, r + c + rs + rrs + lfe];
+            }
+        }
+    }
+
+    if mono_downmix && !matches!(layout, ChannelLayout::Mono) {
+        for s in head.iter_mut() {
+            let m = 0.5 * (s[0] + s[1]);
+            s[0] = m;
+            s[1] = m;
+        }
+    }
+
+    if !tail.is_empty() {
+        tail.fill([0.0, 0.0]);
+    }
+}
+
+/// Resolves a zero-copy sidechain key bus slice matching exact cross-strip precedence:
+/// earlier strips supply their current block; later strips and self supply their previous block.
+#[inline]
+fn resolve_sidechain_key<'a>(
+    before: &'a [AudioStrip],
+    current_prev: &'a [[f32; 2]],
+    current_id: StripId,
+    after: &'a [AudioStrip],
+    target: StripId,
+) -> Option<&'a [[f32; 2]]> {
+    for s in before.iter().rev() {
+        if s.id == target {
+            return Some(s.last_block_stereo.as_slice());
+        }
+    }
+    for s in after.iter().rev() {
+        if s.id == target && !s.last_block_stereo.is_empty() {
+            return Some(s.last_block_stereo.as_slice());
+        }
+    }
+    if current_id == target && !current_prev.is_empty() {
+        return Some(current_prev);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_audio_filter_block(
     filter: &AudioFilter,
     buf: &mut [[f32; 2]],
     rt: &mut AudioFilterRuntime,
     sr: f64,
-    key_buses: &BTreeMap<StripId, Vec<[f32; 2]>>,
+    before: &[AudioStrip],
+    current_prev: &[[f32; 2]],
+    current_id: StripId,
+    after: &[AudioStrip],
 ) {
+    if buf.is_empty() {
+        return;
+    }
     match filter {
         AudioFilter::Gain { gain_db } => {
-            let g = db_to_linear(*gain_db);
-            for s in buf {
-                s[0] *= g;
-                s[1] *= g;
+            let g = safe_db_to_linear(*gain_db);
+            if g != 1.0 {
+                for s in buf {
+                    s[0] *= g;
+                    s[1] *= g;
+                }
             }
         }
         AudioFilter::PolarityInvert { invert } => {
@@ -1025,54 +1568,88 @@ fn apply_audio_filter_block(
             hold_ms,
             release_ms,
         } => {
-            let atk = exp(-1.0 / ((attack_ms.max(0.1) as f64 / 1000.0) * sr)) as f32;
-            let rel = exp(-1.0 / ((release_ms.max(1.0) as f64 / 1000.0) * sr)) as f32;
-            let hold_cap = ((hold_ms.max(0.0) as f64 / 1000.0) * sr) as usize;
-            let open_th = db_to_linear(*open_threshold_db);
-            let close_th = db_to_linear((*close_threshold_db).min(*open_threshold_db));
+            let atk_ms = if attack_ms.is_finite() { attack_ms.max(0.1) } else { 1.0 };
+            let rel_ms = if release_ms.is_finite() { release_ms.max(1.0) } else { 50.0 };
+            let h_ms = safe_clamp_f32(*hold_ms, 0.0, 60_000.0, 0.0);
+            let atk = exp(-1.0 / ((atk_ms as f64 / 1000.0) * sr)) as f32;
+            let rel = exp(-1.0 / ((rel_ms as f64 / 1000.0) * sr)) as f32;
+            let one_m_atk = 1.0 - atk;
+            let hold_cap = ((h_ms as f64 / 1000.0) * sr) as usize;
+            let open_db = safe_clamp_f32(*open_threshold_db, -240.0, 120.0, -40.0);
+            let close_db = safe_clamp_f32(*close_threshold_db, -240.0, 120.0, open_db).min(open_db);
+            let open_th = db_to_linear(open_db);
+            let close_th = db_to_linear(close_db);
+
+            let mut env = sanitize_sample(rt.env);
+            let mut gate_open = rt.gate_open;
+            let mut hold_samples = rt.hold_samples;
 
             for s in buf {
                 let peak = absf(s[0]).max(absf(s[1]));
                 if peak >= open_th {
-                    rt.gate_open = true;
-                    rt.hold_samples = hold_cap;
-                } else if rt.hold_samples > 0 {
-                    rt.hold_samples -= 1;
+                    gate_open = true;
+                    hold_samples = hold_cap;
+                } else if hold_samples > 0 {
+                    hold_samples -= 1;
                 } else if peak < close_th {
-                    rt.gate_open = false;
+                    gate_open = false;
                 }
-                let target = if rt.gate_open { 1.0 } else { 0.0 };
-                let coeff = if target > rt.env { atk } else { rel };
-                rt.env = coeff * rt.env + (1.0 - coeff) * target;
-                s[0] *= rt.env;
-                s[1] *= rt.env;
+                if gate_open {
+                    env = atk * env + one_m_atk;
+                } else {
+                    env *= rel;
+                }
+                s[0] *= env;
+                s[1] *= env;
             }
+
+            rt.env = sanitize_sample(env);
+            rt.gate_open = gate_open;
+            rt.hold_samples = hold_samples;
         }
         AudioFilter::VoiceDenoise { strength, floor_db } => {
             // 2-band adaptive noise floor tracker + Wiener suppressor.
-            let str_k = strength.clamp(0.0, 1.0);
-            let floor_lin = db_to_linear(*floor_db);
-            let lp = Biquad::lowpass(sr, 300.0, 0.707);
-            for slot in [&mut rt.biquads_l[0], &mut rt.biquads_r[0]] {
-                slot.b0 = lp.b0;
-                slot.b1 = lp.b1;
-                slot.b2 = lp.b2;
-                slot.a1 = lp.a1;
-                slot.a2 = lp.a2;
+            let str_k = safe_clamp_f32(*strength, 0.0, 1.0, 0.0);
+            let floor_lin = safe_db_to_linear(*floor_db);
+            let inv_floor = 1.0 / floor_lin.max(1e-5);
+            let denom_bias = 1.0 + str_k * 2.0;
+
+            let sr_bits = sr.to_bits();
+            if rt.coeff_tag != 1 || rt.coeff_sr_bits != sr_bits {
+                let lp = Biquad::lowpass(sr, 300.0, 0.707);
+                rt.biquads_l[0].copy_coeffs_from(lp);
+                rt.biquads_r[0].copy_coeffs_from(lp);
+                rt.coeff_tag = 1;
+                rt.coeff_sr_bits = sr_bits;
             }
+
+            let mut bq_l = rt.biquads_l[0];
+            let mut bq_r = rt.biquads_r[0];
+            let mut env = sanitize_sample(rt.env);
+
             for s in buf {
-                let low_l = rt.biquads_l[0].process(s[0] as f64) as f32;
-                let low_r = rt.biquads_r[0].process(s[1] as f64) as f32;
-                let hi_l = s[0] - low_l;
-                let hi_r = s[1] - low_r;
-                let energy = absf(s[0]).max(absf(s[1]));
-                rt.env = 0.995 * rt.env + 0.005 * energy;
-                let snr = (energy / floor_lin.max(1e-5)).max(0.0);
-                let wiener = (snr * snr) / (snr * snr + 1.0 + str_k * 2.0);
+                let in_l = s[0];
+                let in_r = s[1];
+                let low_l = bq_l.process_fast(in_l as f64) as f32;
+                let low_r = bq_r.process_fast(in_r as f64) as f32;
+                let hi_l = in_l - low_l;
+                let hi_r = in_r - low_r;
+                let energy = absf(in_l).max(absf(in_r));
+                env = 0.995 * env + 0.005 * energy;
+                let snr = energy * inv_floor;
+                let snr2 = snr * snr;
+                let wiener = snr2 / (snr2 + denom_bias);
                 let gain = 1.0 - str_k * (1.0 - wiener);
-                s[0] = low_l * gain + hi_l * (0.5 + 0.5 * gain);
-                s[1] = low_r * gain + hi_r * (0.5 + 0.5 * gain);
+                let hi_gain = 0.5 + 0.5 * gain;
+                s[0] = low_l * gain + hi_l * hi_gain;
+                s[1] = low_r * gain + hi_r * hi_gain;
             }
+
+            bq_l.flush_state();
+            bq_r.flush_state();
+            rt.biquads_l[0] = bq_l;
+            rt.biquads_r[0] = bq_r;
+            rt.env = sanitize_sample(env);
         }
         AudioFilter::SpectralSuppress {
             threshold_db,
@@ -1088,38 +1665,85 @@ fn apply_audio_filter_block(
             output_gain_db,
             sidechain_source,
         } => {
-            let atk = exp(-1.0 / ((attack_ms.max(0.1) as f64 / 1000.0) * sr)) as f32;
-            let rel = exp(-1.0 / ((release_ms.max(1.0) as f64 / 1000.0) * sr)) as f32;
-            let makeup = db_to_linear(*output_gain_db);
-            let r_val = ratio.max(1.0);
-            let key_buf = sidechain_source.and_then(|id| key_buses.get(&id));
+            let atk_ms = if attack_ms.is_finite() { attack_ms.max(0.1) } else { 1.0 };
+            let rel_ms = if release_ms.is_finite() { release_ms.max(1.0) } else { 50.0 };
+            let atk = exp(-1.0 / ((atk_ms as f64 / 1000.0) * sr)) as f32;
+            let rel = exp(-1.0 / ((rel_ms as f64 / 1000.0) * sr)) as f32;
+            let one_m_atk = 1.0 - atk;
+            let one_m_rel = 1.0 - rel;
+            let makeup = safe_db_to_linear(*output_gain_db);
+            let r_val = if ratio.is_finite() { ratio.max(1.0) } else { 1.0 };
+            let thresh_db = safe_clamp_f32(*threshold_db, -240.0, 120.0, 0.0);
+            let thresh_lin = db_to_linear(thresh_db).max(1e-12);
+            let inv_thresh = 1.0 / thresh_lin;
+            let slope = (1.0 / r_val) - 1.0; // <= 0.0
+            let key_buf = sidechain_source
+                .and_then(|id| resolve_sidechain_key(before, current_prev, current_id, after, id));
 
-            for (i, s) in buf.iter_mut().enumerate() {
-                let det = if let Some(kb) = key_buf {
-                    let ks = kb.get(i).copied().unwrap_or([0.0, 0.0]);
-                    absf(ks[0]).max(absf(ks[1]))
-                } else {
-                    absf(s[0]).max(absf(s[1]))
-                };
-                let coeff = if det > rt.env { atk } else { rel };
-                rt.env = coeff * rt.env + (1.0 - coeff) * det;
-                let env_db = linear_to_db(rt.env);
-                let gain_db = if env_db > *threshold_db {
-                    (*threshold_db + (env_db - *threshold_db) / r_val) - env_db
-                } else {
-                    0.0
-                };
-                let g = db_to_linear(gain_db) * makeup;
-                s[0] *= g;
-                s[1] *= g;
+            let mut env = sanitize_sample(rt.env);
+
+            if let Some(kb) = key_buf {
+                let common = buf.len().min(kb.len());
+                for (s, ks) in buf[..common].iter_mut().zip(kb[..common].iter()) {
+                    let det = absf(ks[0]).max(absf(ks[1]));
+                    if det > env {
+                        env = atk * env + one_m_atk * det;
+                    } else {
+                        env = rel * env + one_m_rel * det;
+                    }
+                    let g = if env > thresh_lin && slope < 0.0 {
+                        fast_powf_pos(env * inv_thresh, slope) * makeup
+                    } else {
+                        makeup
+                    };
+                    s[0] *= g;
+                    s[1] *= g;
+                }
+                // Tail beyond key_buf length has det = 0.0.
+                for s in &mut buf[common..] {
+                    env *= rel;
+                    let g = if env > thresh_lin && slope < 0.0 {
+                        fast_powf_pos(env * inv_thresh, slope) * makeup
+                    } else {
+                        makeup
+                    };
+                    s[0] *= g;
+                    s[1] *= g;
+                }
+            } else {
+                for s in buf.iter_mut() {
+                    let det = absf(s[0]).max(absf(s[1]));
+                    if det > env {
+                        env = atk * env + one_m_atk * det;
+                    } else {
+                        env = rel * env + one_m_rel * det;
+                    }
+                    let g = if env > thresh_lin && slope < 0.0 {
+                        fast_powf_pos(env * inv_thresh, slope) * makeup
+                    } else {
+                        makeup
+                    };
+                    s[0] *= g;
+                    s[1] *= g;
+                }
             }
+
+            rt.env = sanitize_sample(env);
         }
         AudioFilter::Limiter {
             threshold_db,
             release_ms,
         } => {
-            let rel = exp(-1.0 / ((release_ms.max(1.0) as f64 / 1000.0) * sr)) as f32;
-            let ceil = db_to_linear(*threshold_db);
+            let rel_ms = if release_ms.is_finite() { release_ms.max(1.0) } else { 50.0 };
+            let rel = exp(-1.0 / ((rel_ms as f64 / 1000.0) * sr)) as f32;
+            let one_m_rel = 1.0 - rel;
+            let ceil = safe_db_to_linear(*threshold_db).max(0.0);
+            let mut env = if !rt.env.is_finite() || rt.env <= 0.0 {
+                1.0
+            } else {
+                rt.env
+            };
+
             for s in buf {
                 let peak = absf(s[0]).max(absf(s[1]));
                 let desired_gain = if peak > ceil && peak > 1e-9 {
@@ -1127,17 +1751,15 @@ fn apply_audio_filter_block(
                 } else {
                     1.0
                 };
-                if rt.env == 0.0 {
-                    rt.env = 1.0;
-                }
-                if desired_gain < rt.env {
-                    rt.env = desired_gain;
+                if desired_gain < env {
+                    env = desired_gain;
                 } else {
-                    rt.env = rel * rt.env + (1.0 - rel) * desired_gain;
+                    env = rel * env + one_m_rel * desired_gain;
                 }
-                s[0] = (s[0] * rt.env).clamp(-ceil, ceil);
-                s[1] = (s[1] * rt.env).clamp(-ceil, ceil);
+                s[0] = (s[0] * env).clamp(-ceil, ceil);
+                s[1] = (s[1] * env).clamp(-ceil, ceil);
             }
+            rt.env = if env.is_finite() { env } else { 1.0 };
         }
         AudioFilter::Expander {
             ratio,
@@ -1147,27 +1769,44 @@ fn apply_audio_filter_block(
             output_gain_db,
             preset,
         } => {
-            let atk = exp(-1.0 / ((attack_ms.max(0.1) as f64 / 1000.0) * sr)) as f32;
-            let rel = exp(-1.0 / ((release_ms.max(1.0) as f64 / 1000.0) * sr)) as f32;
-            let makeup = db_to_linear(*output_gain_db);
+            let atk_ms = if attack_ms.is_finite() { attack_ms.max(0.1) } else { 1.0 };
+            let rel_ms = if release_ms.is_finite() { release_ms.max(1.0) } else { 50.0 };
+            let atk = exp(-1.0 / ((atk_ms as f64 / 1000.0) * sr)) as f32;
+            let rel = exp(-1.0 / ((rel_ms as f64 / 1000.0) * sr)) as f32;
+            let one_m_atk = 1.0 - atk;
+            let one_m_rel = 1.0 - rel;
+            let makeup = safe_db_to_linear(*output_gain_db);
+            let base_ratio = if ratio.is_finite() { *ratio } else { 1.0 };
             let r_val = match preset {
-                ExpanderPreset::Expander => ratio.max(1.0),
-                ExpanderPreset::Gate => ratio.max(10.0),
+                ExpanderPreset::Expander => base_ratio.max(1.0),
+                ExpanderPreset::Gate => base_ratio.max(10.0),
             };
+            let thresh_db = safe_clamp_f32(*threshold_db, -240.0, 120.0, -40.0);
+            let thresh_lin = db_to_linear(thresh_db).max(1e-12);
+            let inv_thresh = 1.0 / thresh_lin;
+            let slope = (r_val - 1.0).min(100.0); // >= 0.0
+            let min_gain = db_to_linear(-96.0) * makeup;
+            let floor_gain = db_to_linear(((-240.0 - thresh_db) * slope).max(-96.0)) * makeup;
+
+            let mut env = sanitize_sample(rt.env);
             for s in buf {
                 let det = absf(s[0]).max(absf(s[1]));
-                let coeff = if det > rt.env { atk } else { rel };
-                rt.env = coeff * rt.env + (1.0 - coeff) * det;
-                let env_db = linear_to_db(rt.env);
-                let gain_db = if env_db < *threshold_db {
-                    (env_db - *threshold_db) * (r_val - 1.0)
+                if det > env {
+                    env = atk * env + one_m_atk * det;
                 } else {
-                    0.0
+                    env = rel * env + one_m_rel * det;
+                }
+                let g = if env >= thresh_lin || slope <= 0.0 {
+                    makeup
+                } else if env <= 1e-12 {
+                    floor_gain
+                } else {
+                    (fast_powf_pos(env * inv_thresh, slope) * makeup).max(min_gain)
                 };
-                let g = db_to_linear(gain_db.max(-96.0)) * makeup;
                 s[0] *= g;
                 s[1] *= g;
             }
+            rt.env = sanitize_sample(env);
         }
         AudioFilter::UpwardCompressor {
             ratio,
@@ -1176,24 +1815,36 @@ fn apply_audio_filter_block(
             attack_ms,
             release_ms,
         } => {
-            let atk = exp(-1.0 / ((attack_ms.max(0.1) as f64 / 1000.0) * sr)) as f32;
-            let rel = exp(-1.0 / ((release_ms.max(1.0) as f64 / 1000.0) * sr)) as f32;
-            let r_val = ratio.max(1.0);
+            let atk_ms = if attack_ms.is_finite() { attack_ms.max(0.1) } else { 1.0 };
+            let rel_ms = if release_ms.is_finite() { release_ms.max(1.0) } else { 50.0 };
+            let atk = exp(-1.0 / ((atk_ms as f64 / 1000.0) * sr)) as f32;
+            let rel = exp(-1.0 / ((rel_ms as f64 / 1000.0) * sr)) as f32;
+            let one_m_atk = 1.0 - atk;
+            let one_m_rel = 1.0 - rel;
+            let r_val = if ratio.is_finite() { ratio.max(1.0) } else { 1.0 };
+            let thresh_db = safe_clamp_f32(*threshold_db, -240.0, 120.0, -30.0);
+            let thresh_lin = db_to_linear(thresh_db).max(1e-12);
+            let floor_lin = db_to_linear(-80.0); // 1e-4
+            let inv_thresh = 1.0 / thresh_lin;
+            let slope = (1.0 / r_val) - 1.0; // <= 0.0; (env/thresh)^slope >= 1.0 when env < thresh
+            let max_boost = safe_clamp_f32(*max_boost_db, 0.0, 120.0, 0.0);
+            let max_boost_lin = db_to_linear(max_boost);
+
+            let mut env = sanitize_sample(rt.env);
             for s in buf {
                 let det = absf(s[0]).max(absf(s[1]));
-                let coeff = if det > rt.env { atk } else { rel };
-                rt.env = coeff * rt.env + (1.0 - coeff) * det;
-                let env_db = linear_to_db(rt.env);
-                let boost_db = if env_db < *threshold_db && env_db > -80.0 {
-                    let delta = *threshold_db - env_db;
-                    (delta * (1.0 - 1.0 / r_val)).min(max_boost_db.max(0.0))
+                if det > env {
+                    env = atk * env + one_m_atk * det;
                 } else {
-                    0.0
-                };
-                let g = db_to_linear(boost_db);
-                s[0] *= g;
-                s[1] *= g;
+                    env = rel * env + one_m_rel * det;
+                }
+                if env < thresh_lin && env > floor_lin && slope < 0.0 && max_boost > 0.0 {
+                    let g = fast_powf_pos(env * inv_thresh, slope).min(max_boost_lin);
+                    s[0] *= g;
+                    s[1] *= g;
+                }
             }
+            rt.env = sanitize_sample(env);
         }
         AudioFilter::Eq3Band {
             low_db,
@@ -1204,49 +1855,58 @@ fn apply_audio_filter_block(
             high_db,
             high_hz,
         } => {
-            // Recompute RBJ biquad coefficients preserving delay registers `z1, z2` if params change.
-            let update_keep_state = |slot: &mut Biquad, target: Biquad| {
-                slot.b0 = target.b0;
-                slot.b1 = target.b1;
-                slot.b2 = target.b2;
-                slot.a1 = target.a1;
-                slot.a2 = target.a2;
-            };
-            update_keep_state(
-                &mut rt.biquads_l[0],
-                Biquad::low_shelf(sr, *low_hz as f64, *low_db as f64, 1.0),
-            );
-            update_keep_state(
-                &mut rt.biquads_l[1],
-                Biquad::peaking(sr, *mid_hz as f64, *mid_q as f64, *mid_db as f64),
-            );
-            update_keep_state(
-                &mut rt.biquads_l[2],
-                Biquad::high_shelf(sr, *high_hz as f64, *high_db as f64, 1.0),
-            );
-            update_keep_state(
-                &mut rt.biquads_r[0],
-                Biquad::low_shelf(sr, *low_hz as f64, *low_db as f64, 1.0),
-            );
-            update_keep_state(
-                &mut rt.biquads_r[1],
-                Biquad::peaking(sr, *mid_hz as f64, *mid_q as f64, *mid_db as f64),
-            );
-            update_keep_state(
-                &mut rt.biquads_r[2],
-                Biquad::high_shelf(sr, *high_hz as f64, *high_db as f64, 1.0),
-            );
+            // Cache RBJ biquad coefficients across steady-state blocks (compute once, copy to L & R).
+            let sr_bits = sr.to_bits();
+            let params = [
+                low_db.to_bits(),
+                low_hz.to_bits(),
+                mid_db.to_bits(),
+                mid_hz.to_bits(),
+                mid_q.to_bits(),
+                high_db.to_bits(),
+                high_hz.to_bits(),
+            ];
+            if rt.coeff_tag != 2 || rt.coeff_sr_bits != sr_bits || rt.coeff_params != params {
+                let b0 = Biquad::low_shelf(sr, *low_hz as f64, *low_db as f64, 1.0);
+                let b1 = Biquad::peaking(sr, *mid_hz as f64, *mid_q as f64, *mid_db as f64);
+                let b2 = Biquad::high_shelf(sr, *high_hz as f64, *high_db as f64, 1.0);
+                rt.biquads_l[0].copy_coeffs_from(b0);
+                rt.biquads_l[1].copy_coeffs_from(b1);
+                rt.biquads_l[2].copy_coeffs_from(b2);
+                rt.biquads_r[0].copy_coeffs_from(b0);
+                rt.biquads_r[1].copy_coeffs_from(b1);
+                rt.biquads_r[2].copy_coeffs_from(b2);
+                rt.coeff_tag = 2;
+                rt.coeff_sr_bits = sr_bits;
+                rt.coeff_params = params;
+            }
+
+            let mut l0 = rt.biquads_l[0];
+            let mut l1 = rt.biquads_l[1];
+            let mut l2 = rt.biquads_l[2];
+            let mut r0 = rt.biquads_r[0];
+            let mut r1 = rt.biquads_r[1];
+            let mut r2 = rt.biquads_r[2];
 
             for s in buf {
-                let mut l = s[0] as f64;
-                let mut r = s[1] as f64;
-                for b in 0..3 {
-                    l = rt.biquads_l[b].process(l);
-                    r = rt.biquads_r[b].process(r);
-                }
+                let l = l2.process_fast(l1.process_fast(l0.process_fast(s[0] as f64)));
+                let r = r2.process_fast(r1.process_fast(r0.process_fast(s[1] as f64)));
                 s[0] = l as f32;
                 s[1] = r as f32;
             }
+
+            l0.flush_state();
+            l1.flush_state();
+            l2.flush_state();
+            r0.flush_state();
+            r1.flush_state();
+            r2.flush_state();
+            rt.biquads_l[0] = l0;
+            rt.biquads_l[1] = l1;
+            rt.biquads_l[2] = l2;
+            rt.biquads_r[0] = r0;
+            rt.biquads_r[1] = r1;
+            rt.biquads_r[2] = r2;
         }
         AudioFilter::DeEsser {
             freq_hz,
@@ -1254,59 +1914,66 @@ fn apply_audio_filter_block(
             threshold_db,
             ratio,
         } => {
-            let bp_l = Biquad::bandpass(sr, *freq_hz as f64, *bandwidth_q as f64);
-            let bp_r = bp_l;
-            rt.biquads_l[0].b0 = bp_l.b0;
-            rt.biquads_l[0].b1 = bp_l.b1;
-            rt.biquads_l[0].b2 = bp_l.b2;
-            rt.biquads_l[0].a1 = bp_l.a1;
-            rt.biquads_l[0].a2 = bp_l.a2;
-            rt.biquads_r[0].b0 = bp_r.b0;
-            rt.biquads_r[0].b1 = bp_r.b1;
-            rt.biquads_r[0].b2 = bp_r.b2;
-            rt.biquads_r[0].a1 = bp_r.a1;
-            rt.biquads_r[0].a2 = bp_r.a2;
-
-            let r_val = ratio.max(1.0);
-            for s in buf {
-                let sib_l = rt.biquads_l[0].process(s[0] as f64) as f32;
-                let sib_r = rt.biquads_r[0].process(s[1] as f64) as f32;
-                let det = absf(sib_l).max(absf(sib_r));
-                rt.env = 0.9 * rt.env + 0.1 * det;
-                let env_db = linear_to_db(rt.env);
-                let gr_db = if env_db > *threshold_db {
-                    (*threshold_db + (env_db - *threshold_db) / r_val) - env_db
-                } else {
-                    0.0
-                };
-                let g = db_to_linear(gr_db);
-                // Attenuate sibilant band cleanly while leaving low/mid body intact.
-                s[0] = (s[0] - sib_l) + sib_l * g;
-                s[1] = (s[1] - sib_r) + sib_r * g;
+            let sr_bits = sr.to_bits();
+            let params = [freq_hz.to_bits(), bandwidth_q.to_bits(), 0, 0, 0, 0, 0];
+            if rt.coeff_tag != 3 || rt.coeff_sr_bits != sr_bits || rt.coeff_params != params {
+                let bp = Biquad::bandpass(sr, *freq_hz as f64, *bandwidth_q as f64);
+                rt.biquads_l[0].copy_coeffs_from(bp);
+                rt.biquads_r[0].copy_coeffs_from(bp);
+                rt.coeff_tag = 3;
+                rt.coeff_sr_bits = sr_bits;
+                rt.coeff_params = params;
             }
+
+            let r_val = if ratio.is_finite() { ratio.max(1.0) } else { 1.0 };
+            let thresh_db = safe_clamp_f32(*threshold_db, -240.0, 120.0, 0.0);
+            let thresh_lin = db_to_linear(thresh_db).max(1e-12);
+            let inv_thresh = 1.0 / thresh_lin;
+            let slope = (1.0 / r_val) - 1.0;
+
+            let mut bp_l = rt.biquads_l[0];
+            let mut bp_r = rt.biquads_r[0];
+            let mut env = sanitize_sample(rt.env);
+
+            for s in buf {
+                let sib_l = bp_l.process_fast(s[0] as f64) as f32;
+                let sib_r = bp_r.process_fast(s[1] as f64) as f32;
+                let det = absf(sib_l).max(absf(sib_r));
+                env = 0.9 * env + 0.1 * det;
+                if env > thresh_lin && slope < 0.0 {
+                    let g = fast_powf_pos(env * inv_thresh, slope);
+                    let att = g - 1.0;
+                    // Attenuate sibilant band cleanly while leaving low/mid body intact.
+                    s[0] += sib_l * att;
+                    s[1] += sib_r * att;
+                }
+            }
+
+            bp_l.flush_state();
+            bp_r.flush_state();
+            rt.biquads_l[0] = bp_l;
+            rt.biquads_r[0] = bp_r;
+            rt.env = sanitize_sample(env);
         }
         AudioFilter::AudioDelay {
             delay_ms,
             feedback,
             wet_mix,
         } => {
-            let delay_samples = ((delay_ms.clamp(1.0, 2000.0) as f64 / 1000.0) * sr) as usize;
+            let d_ms = safe_clamp_f32(*delay_ms, 1.0, 2000.0, 1.0);
+            let delay_samples = ((d_ms as f64 / 1000.0) * sr) as usize;
+            rt.delay_line.ensure_capacity(4800_usize.max(delay_samples + 1));
             rt.delay_line.set_delay_samples(delay_samples);
-            let fb = feedback.clamp(0.0, 0.95);
-            let wet = wet_mix.clamp(0.0, 1.0);
-            for s in buf {
-                let dry_l = s[0];
-                let dry_r = s[1];
-                let delayed = rt.delay_line.process_with_feedback(dry_l, dry_r, fb);
-                s[0] = dry_l * (1.0 - wet) + delayed[0] * wet;
-                s[1] = dry_r * (1.0 - wet) + delayed[1] * wet;
-            }
+            let fb = safe_clamp_f32(*feedback, 0.0, 0.95, 0.0);
+            let wet = safe_clamp_f32(*wet_mix, 0.0, 1.0, 0.0);
+            rt.delay_line.process_block_with_feedback(buf, fb, wet);
         }
     }
 }
 
 /// Pure-Rust in-place radix-2 Cooley-Tukey FFT (`no_std`) using precomputed twiddle LUTs
 /// for power-of-2 sizes up to 1024 and specialized multiplication-free length-2/4 stages.
+#[cfg_attr(not(test), allow(dead_code))]
 fn fft_radix2(re: &mut [f32], im: &mut [f32], inverse: bool) {
     let n = re.len();
     if n <= 1 || !n.is_power_of_two() || im.len() != n {
@@ -1452,6 +2119,102 @@ fn fft_radix2(re: &mut [f32], im: &mut [f32], inverse: bool) {
     }
 }
 
+/// Bounds-check-free specialized 64-point radix-2 FFT for `apply_spectral_suppress`.
+fn fft64_radix2(re: &mut [f32; 64], im: &mut [f32; 64], inverse: bool) {
+    for &(i, j) in &BITREV_64_PAIRS {
+        re.swap(i as usize, j as usize);
+        im.swap(i as usize, j as usize);
+    }
+
+    // Stage len = 2
+    for start in (0..64).step_by(2) {
+        let tr = re[start + 1];
+        let ti = im[start + 1];
+        re[start + 1] = re[start] - tr;
+        im[start + 1] = im[start] - ti;
+        re[start] += tr;
+        im[start] += ti;
+    }
+
+    // Stage len = 4
+    if inverse {
+        for start in (0..64).step_by(4) {
+            let r0 = re[start];
+            let i0 = im[start];
+            let r2 = re[start + 2];
+            let i2 = im[start + 2];
+            re[start] = r0 + r2;
+            im[start] = i0 + i2;
+            re[start + 2] = r0 - r2;
+            im[start + 2] = i0 - i2;
+
+            let r1 = re[start + 1];
+            let i1 = im[start + 1];
+            let tr = -im[start + 3];
+            let ti = re[start + 3];
+            re[start + 1] = r1 + tr;
+            im[start + 1] = i1 + ti;
+            re[start + 3] = r1 - tr;
+            im[start + 3] = i1 - ti;
+        }
+    } else {
+        for start in (0..64).step_by(4) {
+            let r0 = re[start];
+            let i0 = im[start];
+            let r2 = re[start + 2];
+            let i2 = im[start + 2];
+            re[start] = r0 + r2;
+            im[start] = i0 + i2;
+            re[start + 2] = r0 - r2;
+            im[start + 2] = i0 - i2;
+
+            let r1 = re[start + 1];
+            let i1 = im[start + 1];
+            let tr = im[start + 3];
+            let ti = -re[start + 3];
+            re[start + 1] = r1 + tr;
+            im[start + 1] = i1 + ti;
+            re[start + 3] = r1 - tr;
+            im[start + 3] = i1 - ti;
+        }
+    }
+
+    let sign = if inverse { 1.0_f32 } else { -1.0_f32 };
+
+    // Constant-stride stages len = 8, 16, 32, 64.
+    macro_rules! fft64_stage {
+        ($len:expr, $half:expr, $step:expr) => {
+            for start in (0..64).step_by($len) {
+                for k in 0..$half {
+                    let idx = k * $step;
+                    let wr = FFT_TWIDDLE_COS[idx];
+                    let wi = sign * FFT_TWIDDLE_SIN[idx];
+                    let i0 = start + k;
+                    let i1 = i0 + $half;
+                    let tr = re[i1] * wr - im[i1] * wi;
+                    let ti = re[i1] * wi + im[i1] * wr;
+                    re[i1] = re[i0] - tr;
+                    im[i1] = im[i0] - ti;
+                    re[i0] += tr;
+                    im[i0] += ti;
+                }
+            }
+        };
+    }
+    fft64_stage!(8, 4, 128);
+    fft64_stage!(16, 8, 64);
+    fft64_stage!(32, 16, 32);
+    fft64_stage!(64, 32, 16);
+
+    if inverse {
+        const INV_64: f32 = 1.0 / 64.0;
+        for i in 0..64 {
+            re[i] *= INV_64;
+            im[i] *= INV_64;
+        }
+    }
+}
+
 fn apply_spectral_suppress(
     buf: &mut [[f32; 2]],
     rt: &mut AudioFilterRuntime,
@@ -1463,9 +2226,14 @@ fn apply_spectral_suppress(
     if buf.is_empty() {
         return;
     }
-    let thresh_mag = db_to_linear(threshold_db) * (N as f32 * 0.5);
+    let thresh_mag = safe_db_to_linear(threshold_db) * (N as f32 * 0.5);
     let thresh_mag2 = thresh_mag * thresh_mag;
-    let floor_gain = db_to_linear(-absf(reduction_db));
+    let red_db = if reduction_db.is_finite() {
+        absf(reduction_db).min(240.0)
+    } else {
+        0.0
+    };
+    let floor_gain = db_to_linear(-red_db);
 
     // Pack stereo real signals L + i*R into a single complex 64-pt FFT (2x fewer FFTs),
     // unpack Hermitian pairs, and compare squared magnitudes (zero `sqrtf` calls).
@@ -1474,10 +2242,10 @@ fn apply_spectral_suppress(
         let mut re = [0.0_f32; N];
         let mut im = [0.0_f32; N];
         for (i, s) in chunk.iter().enumerate() {
-            re[i] = s[0];
-            im[i] = s[1];
+            re[i] = sanitize_sample(s[0]);
+            im[i] = sanitize_sample(s[1]);
         }
-        fft_radix2(&mut re, &mut im, false);
+        fft64_radix2(&mut re, &mut im, false);
 
         // DC (k = 0) and Nyquist (k = N/2) bins are purely real for both L and R.
         if re[0] * re[0] < thresh_mag2 {
@@ -1528,7 +2296,7 @@ fn apply_spectral_suppress(
             im[m] = yr_r - yl_i;
         }
 
-        fft_radix2(&mut re, &mut im, true);
+        fft64_radix2(&mut re, &mut im, true);
 
         for i in 0..len {
             chunk[i][0] = re[i];
