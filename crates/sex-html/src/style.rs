@@ -30,7 +30,15 @@ pub enum Len { Auto, Px(i32), /// hundredths of a percent
 
 impl Len {
     pub fn resolve(self, base: i32) -> Option<i32> {
-        match self { Len::Auto => None, Len::Px(p) => Some(p), Len::Pct(p) => Some((base as i64 * p as i64 / 10000) as i32), Len::Mix(px, p) => Some(px + (base as i64 * p as i64 / 10000) as i32) }
+        match self {
+            Len::Auto => None,
+            Len::Px(p) => Some(p),
+            Len::Pct(p) => Some((base as i64 * p as i64 / 10000).clamp(i32::MIN as i64, i32::MAX as i64) as i32),
+            Len::Mix(px, p) => {
+                let pct = (base as i64 * p as i64 / 10000).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                Some(px.saturating_add(pct))
+            }
+        }
     }
     pub fn or_zero(self, base: i32) -> i32 { self.resolve(base).unwrap_or(0) }
 }
@@ -686,10 +694,21 @@ enum ParsedDecl {
     FlexWrap { wrap: bool, reverse: bool },
     FlexFlow { column: bool, reverse: bool, wrap: bool, wrap_reverse: bool },
     FlexGrow(i32),
+    FlexShrink(i32),
+    FlexOrder(i32),
     Flex { grow: i32, shrink: i32, basis: RawLen },
     BorderCollapse(bool),
     Justify(Justify),
     AlignItems(crate::flexbox_layout::AlignItems),
+    AlignSelf(crate::flexbox_layout::AlignSelf),
+    AlignContent(crate::flexbox_layout::AlignContent),
+    ContainerType(crate::container_queries::ContainerType),
+    GridAutoFlow(crate::grid::AutoFlow),
+    GridColumn(GridPlace),
+    GridRow(GridPlace),
+    GridLine { is_row: bool, is_start: bool, is_span: bool, val: i32 },
+    TransformNone,
+    Translate2 { x: RawLen, y: RawLen, clear_linear: bool },
     Gap { set_row: bool, row: RawLen, col: RawLen },
     Opacity(u8),
     BoxSizingBorder(bool),
@@ -1067,6 +1086,17 @@ pub(crate) struct CascadeIndex {
     by_attr_has_id: bool,
     by_attr_has_class: bool,
     by_attr_has_style: bool,
+    /// 128-bit bloom filter of attribute names indexed in `by_attr`/`by_attr_eq` so
+    /// non-indexed attributes (e.g. `href`, `src`, `alt`, `data-*`) skip bucket probes in O(1).
+    by_attr_name_bloom: [u64; 2],
+    /// 128-bit bloom filter of every attribute name referenced in ANY selector's `attrs`.
+    selector_attrs_bloom: [u64; 2],
+    /// 128-bit bloom filter of every `#id` referenced in ANY selector compound.
+    selector_ids_bloom: [u64; 2],
+    /// Subject-key bloom filter of selectors whose match on the subject depends on
+    /// sibling position, `:empty`, `:has`, `:scope`, or shadow scoping.
+    unshareable_key_bloom: [u64; 2],
+    unshareable_subject_catchall: bool,
     universal_blooms: Vec<[u64; 2]>,
     universal_metas: Vec<RuleMeta>,
     parsed_decls: Vec<ParsedDecl>,
@@ -1088,7 +1118,111 @@ pub(crate) struct CascadeIndex {
     focus_subject_catchall: bool,
 }
 
+fn compound_is_unshareable(c: &css::Compound) -> bool {
+    use css::Pseudo;
+    for p in &c.pseudo {
+        match p {
+            Pseudo::FirstChild
+            | Pseudo::LastChild
+            | Pseudo::OnlyChild
+            | Pseudo::Empty
+            | Pseudo::NthChild(..)
+            | Pseudo::NthLastChild(..)
+            | Pseudo::FirstOfType
+            | Pseudo::LastOfType
+            | Pseudo::OnlyOfType
+            | Pseudo::Scope
+            | Pseudo::Has(_)
+            | Pseudo::Host(_)
+            | Pseudo::HostContext(_)
+            | Pseudo::Slotted(_) => return true,
+            Pseudo::Not(inner) | Pseudo::Is(inner) | Pseudo::Where(inner) => {
+                if inner.iter().any(selector_is_unshareable) {
+                    return true;
+                }
+            }
+            Pseudo::Link
+            | Pseudo::Root
+            | Pseudo::Hover
+            | Pseudo::Focus
+            | Pseudo::FocusWithin
+            | Pseudo::Checked
+            | Pseudo::Disabled
+            | Pseudo::Enabled => {}
+        }
+    }
+    false
+}
+
+fn selector_is_unshareable(sel: &css::Selector) -> bool {
+    if sel.links.last().is_some_and(|c| matches!(c, css::Combinator::Next | css::Combinator::Subsequent)) {
+        return true;
+    }
+    sel.parts.last().is_some_and(compound_is_unshareable)
+}
+
+fn collect_selector_tokens(sel: &css::Selector, attrs_bloom: &mut [u64; 2], ids_bloom: &mut [u64; 2]) {
+    use css::Pseudo;
+    for part in &sel.parts {
+        if let Some(id) = &part.id {
+            css::bloom_add(ids_bloom, b'#', id);
+        }
+        for (aname, _) in &part.attrs {
+            css::bloom_add(attrs_bloom, b'a', aname);
+        }
+        for p in &part.pseudo {
+            match p {
+                Pseudo::Not(inner)
+                | Pseudo::Is(inner)
+                | Pseudo::Where(inner)
+                | Pseudo::HostContext(inner)
+                | Pseudo::Slotted(inner) => {
+                    for s in inner { collect_selector_tokens(s, attrs_bloom, ids_bloom); }
+                }
+                Pseudo::Host(Some(inner)) => {
+                    for s in inner { collect_selector_tokens(s, attrs_bloom, ids_bloom); }
+                }
+                Pseudo::Has(inner) => {
+                    for (_, s) in inner { collect_selector_tokens(s, attrs_bloom, ids_bloom); }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl CascadeIndex {
+    #[inline]
+    fn unshareable_subject_may_match(&self, tag: &str, attrs: &[(String, String)]) -> bool {
+        if self.unshareable_subject_catchall {
+            return true;
+        }
+        let bloom = self.unshareable_key_bloom;
+        if bloom == [0, 0] {
+            return false;
+        }
+        if css::bloom_contains(bloom, b't', tag) {
+            return true;
+        }
+        let mut seen_id = false;
+        let mut seen_class = false;
+        for (n, v) in attrs {
+            if !seen_id && n == "id" {
+                seen_id = true;
+                if css::bloom_contains(bloom, b'#', v) {
+                    return true;
+                }
+            } else if !seen_class && n == "class" {
+                seen_class = true;
+                for cls in v.split_ascii_whitespace() {
+                    if css::bloom_contains(bloom, b'.', cls) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
     #[inline]
     pub(crate) fn pseudo_subject_may_match(
         &self,
@@ -1136,6 +1270,11 @@ impl CascadeIndex {
         let mut by_attr_has_id = false;
         let mut by_attr_has_class = false;
         let mut by_attr_has_style = false;
+        let mut by_attr_name_bloom = [0u64; 2];
+        let mut selector_attrs_bloom = [0u64; 2];
+        let mut selector_ids_bloom = [0u64; 2];
+        let mut unshareable_key_bloom = [0u64; 2];
+        let mut unshareable_subject_catchall = false;
         let mut universal_blooms = Vec::new();
         let mut universal_metas = Vec::new();
         let mut has_multi_class = false;
@@ -1152,7 +1291,7 @@ impl CascadeIndex {
                 }
                 if !has_multi_class {
                     for sel in &rule.selectors {
-                        let last = sel.parts.last().unwrap();
+                        let Some(last) = sel.parts.last() else { continue };
                         if last.id.is_none() && last.classes.len() > 1 {
                             has_multi_class = true;
                             break;
@@ -1167,7 +1306,7 @@ impl CascadeIndex {
             for sheet in sheets {
                 for rule in &sheet.rules {
                     for sel in &rule.selectors {
-                        let last = sel.parts.last().unwrap();
+                        let Some(last) = sel.parts.last() else { continue };
                         if last.id.is_none() && !last.classes.is_empty() && !sel.parts.iter().any(|p| p.never) {
                             for cls in &last.classes { class_freq.bump(cls); }
                         }
@@ -1228,6 +1367,9 @@ impl CascadeIndex {
                 for (xi, sel) in rule.selectors.iter().enumerate() {
                     // Dead selector: any compound with `never` can never match.
                     if sel.parts.iter().any(|p| p.never) { continue; }
+                    let Some(last) = sel.parts.last() else { continue };
+                    collect_selector_tokens(sel, &mut selector_attrs_bloom, &mut selector_ids_bloom);
+                    let sel_unshareable = selector_is_unshareable(sel);
                     let mut sel_pf = css::PseudoStateFlags::default();
                     css::collect_selector_pseudo_flags(sel, &mut sel_pf);
                     pseudo_flags.has_hover |= sel_pf.has_hover;
@@ -1237,7 +1379,6 @@ impl CascadeIndex {
                     pseudo_flags.focus_left_descendant |= sel_pf.focus_left_descendant;
                     pseudo_flags.focus_sibling_or_has |= sel_pf.focus_sibling_or_has;
 
-                    let last = sel.parts.last().unwrap();
                     let bucket = last.generated.map_or(0, |pseudo| pseudo as u8);
                     let sort_key = (origin << 62) | ((sel.specificity as u64) << 32) | ((si as u64) << 24);
                     let single_clean = sel.parts.len() == 1 && last.pseudo.is_empty();
@@ -1262,6 +1403,7 @@ impl CascadeIndex {
                         }
                         if sel_pf.has_hover { css::bloom_add(&mut hover_key_bloom, b'#', id); }
                         if sel_pf.has_focus { css::bloom_add(&mut focus_key_bloom, b'#', id); }
+                        if sel_unshareable { css::bloom_add(&mut unshareable_key_bloom, b'#', id); }
                         by_id.insert(id, e);
                     } else if !last.classes.is_empty() {
                         let mut e = base;
@@ -1282,20 +1424,24 @@ impl CascadeIndex {
                         };
                         if sel_pf.has_hover { css::bloom_add(&mut hover_key_bloom, b'.', chosen); }
                         if sel_pf.has_focus { css::bloom_add(&mut focus_key_bloom, b'.', chosen); }
+                        if sel_unshareable { css::bloom_add(&mut unshareable_key_bloom, b'.', chosen); }
                         by_class.insert(chosen, e);
                     } else if let Some(tag) = &last.tag {
                         let mut e = base;
                         if single_clean && last.attrs.is_empty() { e.meta.flags |= FLAG_TRIVIAL; }
                         if sel_pf.has_hover { css::bloom_add(&mut hover_key_bloom, b't', tag); }
                         if sel_pf.has_focus { css::bloom_add(&mut focus_key_bloom, b't', tag); }
+                        if sel_unshareable { css::bloom_add(&mut unshareable_key_bloom, b't', tag); }
                         by_tag.insert(tag, e);
                     } else if !last.attrs.is_empty() {
                         let mut e = base;
                         if sel_pf.has_hover { hover_subject_catchall = true; }
                         if sel_pf.has_focus { focus_subject_catchall = true; }
+                        if sel_unshareable { unshareable_subject_catchall = true; }
                         let chosen = last.attrs.iter()
                             .find(|(n, _)| !matches!(n.as_str(), "class" | "id" | "type" | "href" | "style"))
                             .unwrap_or(&last.attrs[0]);
+                        css::bloom_add(&mut by_attr_name_bloom, b'a', chosen.0.as_str());
                         match chosen.0.as_str() {
                             "id" => by_attr_has_id = true,
                             "class" => by_attr_has_class = true,
@@ -1317,6 +1463,7 @@ impl CascadeIndex {
                         let mut e = base;
                         if sel_pf.has_hover { hover_subject_catchall = true; }
                         if sel_pf.has_focus { focus_subject_catchall = true; }
+                        if sel_unshareable { unshareable_subject_catchall = true; }
                         if single_clean { e.meta.flags |= FLAG_TRIVIAL; }
                         universal_blooms.push(e.bloom);
                         universal_metas.push(e.meta);
@@ -1335,6 +1482,11 @@ impl CascadeIndex {
             by_attr_has_id,
             by_attr_has_class,
             by_attr_has_style,
+            by_attr_name_bloom,
+            selector_attrs_bloom,
+            selector_ids_bloom,
+            unshareable_key_bloom,
+            unshareable_subject_catchall,
             universal_blooms,
             universal_metas,
             parsed_decls,
@@ -1391,6 +1543,207 @@ impl<'a> CascadeIndexRef<'a> {
     }
 }
 
+const SHARE_CACHE_SLOTS: usize = 128;
+const SHARE_CACHE_MASK: usize = SHARE_CACHE_SLOTS - 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ParentStyleKey {
+    color: u32,
+    background: u32,
+    font_size: i32,
+    line_height: i32,
+    letter_spacing: i32,
+    border_spacing: Option<i32>,
+    family: u16,
+    bits: u16,
+    align: Align,
+    white_space: WhiteSpace,
+    transform: Transform,
+    list_style: ListStyle,
+    display: Display,
+    width: Len,
+}
+
+impl ParentStyleKey {
+    #[inline]
+    fn from_style(p: &Style) -> Self {
+        let bits = (p.bold as u16)
+            | ((p.italic as u16) << 1)
+            | ((p.mono as u16) << 2)
+            | ((p.pixelated_images as u16) << 3)
+            | ((p.underline as u16) << 4)
+            | ((p.strike as u16) << 5)
+            | ((p.hidden as u16) << 6)
+            | ((p.pointer_events as u16) << 7)
+            | ((p.border_collapse as u16) << 8);
+        Self {
+            color: p.color,
+            background: p.background,
+            font_size: p.font_size,
+            line_height: p.line_height,
+            letter_spacing: p.letter_spacing,
+            border_spacing: p.border_spacing,
+            family: p.family,
+            bits,
+            align: p.align,
+            white_space: p.white_space,
+            transform: p.transform,
+            list_style: p.list_style,
+            display: p.display,
+            width: p.width,
+        }
+    }
+
+    #[inline]
+    fn hash(&self, vars_ptr: usize) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h = (*h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, ((self.color as u64) << 32) | (self.background as u64));
+        mix(&mut h, ((self.font_size as u32 as u64) << 32) | (self.line_height as u32 as u64));
+        mix(&mut h, ((self.letter_spacing as u32 as u64) << 32) | (self.border_spacing.unwrap_or(i32::MIN) as u32 as u64));
+        mix(&mut h, ((self.family as u64) << 48)
+            | ((self.bits as u64) << 32)
+            | ((self.align as u64) << 24)
+            | ((self.white_space as u64) << 16)
+            | ((self.transform as u64) << 8)
+            | (self.list_style as u64));
+        mix(&mut h, (self.display as u64) ^ (vars_ptr as u64));
+        let (wt, wa, wb) = match self.width {
+            Len::Auto => (0u64, 0i32, 0i32),
+            Len::Px(a) => (1, a, 0),
+            Len::Pct(a) => (2, a, 0),
+            Len::Mix(a, b) => (3, a, b),
+        };
+        mix(&mut h, (wt << 60) ^ ((wa as u32 as u64) << 32) ^ (wb as u32 as u64));
+        h ^ (h >> 33)
+    }
+}
+
+struct SiblingShareSlot {
+    pass_gen: u64,
+    hash: u64,
+    index_ptr: usize,
+    parent_node: NodeId,
+    parent_ptr: usize,
+    cq_ptr: usize,
+    scope: usize,
+    root_font: i32,
+    viewport: (i32, i32),
+    zoom: u32,
+    node: NodeId,
+    inline_non_inh: bool,
+    style: Style,
+}
+
+struct RuleShareSlot {
+    pass_gen: u64,
+    hash: u64,
+    index_ptr: usize,
+    root_font: i32,
+    viewport: (i32, i32),
+    zoom: u32,
+    parent_key: ParentStyleKey,
+    parent_vars: alloc::rc::Rc<BTreeMap<String, String>>,
+    matched_gids: Vec<u32>,
+    imp_gids: Vec<u32>,
+    style: Style,
+}
+
+#[inline]
+fn attr_relevance(name: &str, val: &str, index: &CascadeIndex) -> u8 {
+    match name {
+        "class" | "style" | "checked" | "disabled" | "selected" | "hidden"
+        | "bgcolor" | "width" | "height" | "align" | "color" | "size" | "face"
+        | "text" | "border" | "type" | "nowrap" => 2,
+        "id" => {
+            if index.by_attr_has_id
+                || css::bloom_contains(index.selector_attrs_bloom, b'a', "id")
+                || css::bloom_contains(index.selector_ids_bloom, b'#', val)
+            {
+                2
+            } else {
+                0
+            }
+        }
+        "href" => {
+            if css::bloom_contains(index.selector_attrs_bloom, b'a', "href") { 2 } else { 1 }
+        }
+        _ => {
+            if css::bloom_contains(index.selector_attrs_bloom, b'a', name) { 2 } else { 0 }
+        }
+    }
+}
+
+#[inline]
+fn hash_sibling_elem(
+    parent_node: NodeId,
+    parent_ptr: usize,
+    cq_ptr: usize,
+    tag: &str,
+    attrs: &[(String, String)],
+    index: &CascadeIndex,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325
+        ^ (parent_node as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (parent_ptr as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ (cq_ptr as u64).wrapping_mul(0x94d0_49bb_1331_11eb);
+    for &b in tag.as_bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h = (h ^ 0xFF).wrapping_mul(0x0000_0100_0000_01b3);
+    for (n, v) in attrs {
+        let rel = attr_relevance(n.as_str(), v.as_str(), index);
+        if rel == 0 { continue; }
+        for &b in n.as_bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h = (h ^ rel as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        if rel == 2 {
+            for &b in v.as_bytes() {
+                h = (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    h ^ (h >> 33)
+}
+
+#[inline]
+fn same_relevant_attrs(
+    a: &[(String, String)],
+    b: &[(String, String)],
+    index: &CascadeIndex,
+) -> bool {
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    loop {
+        let next_a = loop {
+            if ia >= a.len() { break None; }
+            let (ref n, ref v) = a[ia];
+            ia += 1;
+            let rel = attr_relevance(n.as_str(), v.as_str(), index);
+            if rel != 0 { break Some((n.as_str(), v.as_str(), rel)); }
+        };
+        let next_b = loop {
+            if ib >= b.len() { break None; }
+            let (ref n, ref v) = b[ib];
+            ib += 1;
+            let rel = attr_relevance(n.as_str(), v.as_str(), index);
+            if rel != 0 { break Some((n.as_str(), v.as_str(), rel)); }
+        };
+        match (next_a, next_b) {
+            (None, None) => return true,
+            (Some((na, va, ra)), Some((nb, vb, rb))) => {
+                if na != nb || ra != rb || (ra == 2 && va != vb) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// `'static` reusable scratch buffers persisted across passes inside `Timeline`.
 #[derive(Default)]
 pub(crate) struct StyleScratchCore {
@@ -1400,6 +1753,12 @@ pub(crate) struct StyleScratchCore {
     lower_buf: String,
     var_buf: String,
     key_buf: String,
+    /// Per-pass generation counter invalidating both style-sharing caches in O(1).
+    share_gen: u64,
+    /// Tier 1: sibling style-sharing cache (skips both selector matching and decl application).
+    sibling_cache: Vec<Option<SiblingShareSlot>>,
+    /// Tier 2: matched-rule-set style-sharing cache (works across siblings, cousins, and subtrees).
+    rule_cache: Vec<Option<RuleShareSlot>>,
     /// Set whenever any styled element in the pass had an inline `background`,
     /// `background-color`, `display`, or `width` declaration using `inherit` or `var(`.
     pub(crate) saw_inline_non_inherited_inherit: bool,
@@ -1418,6 +1777,12 @@ pub(crate) struct StyleScratch<'a, 'c> {
 impl<'a, 'c> StyleScratch<'a, 'c> {
     #[inline]
     pub(crate) fn new(core: &'c mut StyleScratchCore) -> Self {
+        core.share_gen = core.share_gen.wrapping_add(1);
+        if core.share_gen == 0 {
+            core.sibling_cache.clear();
+            core.rule_cache.clear();
+            core.share_gen = 1;
+        }
         Self {
             core,
             gen_normal: [Vec::new(), Vec::new()],
@@ -1572,11 +1937,16 @@ impl<'a> Cascade<'a> {
 
         let scan_range = |blooms: &[[u64; 2]], metas: &[RuleMeta], start: usize, end: usize, check_scope: Option<usize>, found: &mut [Vec<Applied>; 3], elem_flags: &mut u8| {
             for i in start..end {
+                // Check packed 16-byte SoA bloom filter BEFORE pulling cold 32-byte `RuleMeta`.
+                if !shadowed && has_bloom {
+                    let b = blooms[i];
+                    if ((b[0] & inv0) | (b[1] & inv1)) != 0 { continue; }
+                }
                 let m = metas[i];
                 // Author rules in a page with shadow trees: the scoped matcher decides.
                 let scoped = shadowed && m.si != 0;
                 if !scoped {
-                    if has_bloom {
+                    if shadowed && has_bloom {
                         let b = blooms[i];
                         if ((b[0] & inv0) | (b[1] & inv1)) != 0 { continue; }
                     }
@@ -1656,9 +2026,10 @@ impl<'a> Cascade<'a> {
                             consider_slot(&index.by_class, index.by_class.get_slot(val), &mut scratch.core.found, &mut elem_flags);
                         } else {
                             for class in val.split_ascii_whitespace() {
-                                if scratch.seen_classes.contains(&class) { continue; }
+                                let Some(slot) = index.by_class.get_slot(class) else { continue };
+                                if !scratch.seen_classes.is_empty() && scratch.seen_classes.contains(&class) { continue; }
                                 scratch.seen_classes.push(class);
-                                consider_slot(&index.by_class, index.by_class.get_slot(class), &mut scratch.core.found, &mut elem_flags);
+                                consider_slot(&index.by_class, Some(slot), &mut scratch.core.found, &mut elem_flags);
                             }
                         }
                     }
@@ -1670,12 +2041,16 @@ impl<'a> Cascade<'a> {
             } else if !has_pres_hint && matches!(n, "bgcolor" | "width" | "height" | "align" | "color" | "size" | "face" | "text" | "border" | "type") {
                 has_pres_hint = true;
             }
-            if check_any_attr && !skip_attr_bucket && !attrs[..ai].iter().any(|(prev, _)| prev == name) {
-                if check_attr {
-                    consider_slot(&index.by_attr, index.by_attr.get_slot(n), &mut scratch.core.found, &mut elem_flags);
-                }
-                if check_attr_eq {
-                    consider_slot(&index.by_attr_eq, index.by_attr_eq.get_slot_pair(n, val), &mut scratch.core.found, &mut elem_flags);
+            if check_any_attr && !skip_attr_bucket && css::bloom_contains(index.by_attr_name_bloom, b'a', n) {
+                let s_attr = if check_attr { index.by_attr.get_slot(n) } else { None };
+                let s_eq = if check_attr_eq { index.by_attr_eq.get_slot_pair(n, val) } else { None };
+                if (s_attr.is_some() || s_eq.is_some()) && !attrs[..ai].iter().any(|(prev, _)| prev == name) {
+                    if s_attr.is_some() {
+                        consider_slot(&index.by_attr, s_attr, &mut scratch.core.found, &mut elem_flags);
+                    }
+                    if s_eq.is_some() {
+                        consider_slot(&index.by_attr_eq, s_eq, &mut scratch.core.found, &mut elem_flags);
+                    }
                 }
             }
         }
@@ -1888,14 +2263,124 @@ fn compute_inner<'a, 'd: 'a>(
     container_ctx: Option<&crate::container_queries::ContainerContext>,
     scratch: &mut StyleScratch<'a, '_>,
 ) -> Style {
-    let mut style = Style::inherit(parent);
-    let Kind::Element { .. } = &dom.nodes[node].kind else { return style };
+    let Some(Kind::Element { tag, attrs }) = dom.nodes.get(node).map(|n| &n.kind) else { return Style::inherit(parent) };
+    let index = cascade.index.get();
+    let index_ptr = index as *const CascadeIndex as usize;
+    let share_gen = scratch.core.share_gen;
+    let parent_node = dom.nodes[node].parent;
+    let parent_ptr = parent as *const Style as usize;
+    let cq_ptr = if index.has_container_queries {
+        container_ctx.map_or(0, |c| c as *const _ as usize)
+    } else {
+        0
+    };
+    let scope_key = scope_hint.unwrap_or(usize::MAX);
+    let can_sibling_share = parent_node.is_some()
+        && cascade.shadows.is_empty()
+        && !cascade.has_transitions
+        && !(dom.hover.is_some() && index.pseudo_flags.has_hover)
+        && !(dom.caret.is_some() && index.pseudo_flags.has_focus)
+        && dom.scope.get().is_none()
+        && !index.unshareable_subject_may_match(tag, attrs);
+    let mut sib_slot_info: Option<(usize, u64, NodeId)> = None;
+    if can_sibling_share {
+        if let Some(pn) = parent_node {
+            let sh = hash_sibling_elem(pn, parent_ptr, cq_ptr, tag, attrs, index);
+            let sidx = (sh as usize) & SHARE_CACHE_MASK;
+            if let Some(Some(slot)) = scratch.core.sibling_cache.get(sidx) {
+                if slot.pass_gen == share_gen
+                    && slot.hash == sh
+                    && slot.index_ptr == index_ptr
+                    && slot.parent_node == pn
+                    && slot.parent_ptr == parent_ptr
+                    && slot.cq_ptr == cq_ptr
+                    && slot.scope == scope_key
+                    && slot.root_font == root_font
+                    && slot.viewport == viewport
+                    && slot.zoom == zoom_pct
+                {
+                    if let Some(Kind::Element { tag: ctag, attrs: cattrs }) = dom.nodes.get(slot.node).map(|n| &n.kind) {
+                        if ctag == tag && same_relevant_attrs(attrs, cattrs, index) {
+                            if slot.inline_non_inh {
+                                scratch.core.saw_inline_non_inherited_inherit = true;
+                            }
+                            return slot.style.clone();
+                        }
+                    }
+                }
+            }
+            sib_slot_info = Some((sidx, sh, pn));
+        }
+    }
+
     let (mut flags, inline_attr, has_pres_hint) = cascade.collect_declarations(dom, node, ancestor_bloom, scope_hint, container_ctx, scratch);
+
+    let no_gen = scratch.gen_normal[0].is_empty()
+        && scratch.gen_important[0].is_empty()
+        && scratch.gen_normal[1].is_empty()
+        && scratch.gen_important[1].is_empty();
+    let mut rule_slot_info: Option<(usize, u64, ParentStyleKey)> = None;
+    if inline_attr.is_none() && !has_pres_hint && no_gen && !cascade.has_transitions {
+        let pkey = ParentStyleKey::from_style(parent);
+        let vars_ptr = alloc::rc::Rc::as_ptr(&parent.vars) as usize;
+        let mut rh = pkey.hash(vars_ptr);
+        for a in &scratch.core.found[0] {
+            rh = (rh ^ a.gid as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        rh = (rh ^ 0xA5A5_5A5A).wrapping_mul(0x0000_0100_0000_01b3);
+        for a in &scratch.core.imp {
+            rh = (rh ^ a.gid as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        rh ^= rh >> 33;
+        let ridx = (rh as usize) & SHARE_CACHE_MASK;
+        if let Some(Some(slot)) = scratch.core.rule_cache.get(ridx) {
+            if slot.pass_gen == share_gen
+                && slot.hash == rh
+                && slot.index_ptr == index_ptr
+                && slot.root_font == root_font
+                && slot.viewport == viewport
+                && slot.zoom == zoom_pct
+                && slot.parent_key == pkey
+                && alloc::rc::Rc::ptr_eq(&slot.parent_vars, &parent.vars)
+                && slot.matched_gids.len() == scratch.core.found[0].len()
+                && slot.imp_gids.len() == scratch.core.imp.len()
+                && slot.matched_gids.iter().zip(&scratch.core.found[0]).all(|(&g, a)| g == a.gid)
+                && slot.imp_gids.iter().zip(&scratch.core.imp).all(|(&g, a)| g == a.gid)
+            {
+                let cloned = slot.style.clone();
+                if let Some((sidx, sh, pn)) = sib_slot_info {
+                    if scratch.core.sibling_cache.is_empty() {
+                        scratch.core.sibling_cache = (0..SHARE_CACHE_SLOTS).map(|_| None).collect();
+                    }
+                    scratch.core.sibling_cache[sidx] = Some(SiblingShareSlot {
+                        pass_gen: share_gen,
+                        hash: sh,
+                        index_ptr,
+                        parent_node: pn,
+                        parent_ptr,
+                        cq_ptr,
+                        scope: scope_key,
+                        root_font,
+                        viewport,
+                        zoom: zoom_pct,
+                        node,
+                        inline_non_inh: false,
+                        style: cloned.clone(),
+                    });
+                }
+                return cloned;
+            }
+        }
+        rule_slot_info = Some((ridx, rh, pkey));
+    }
+
+    let mut style = Style::inherit(parent);
     let inline: Vec<Declaration> = match inline_attr {
         Some(s) => css::parse_declarations(s),
         None => Vec::new(),
     };
     let mut has_inline_imp = false;
+    let mut this_inline_non_inh = false;
     if !inline.is_empty() {
         for d in &inline {
             if d.important { has_inline_imp = true; }
@@ -1907,19 +2392,19 @@ fn compute_inner<'a, 'd: 'a>(
                 && (d.value.trim().eq_ignore_ascii_case("inherit") || d.value.contains("var("))
             {
                 scratch.core.saw_inline_non_inherited_inherit = true;
+                this_inline_non_inh = true;
             }
         }
     }
     let ctx = Ctx { parent, root_font, viewport, zoom: zoom_pct };
     if has_pres_hint { presentational_hints(dom, node, &mut style, &ctx); }
 
-    let index = cascade.index.get();
     let sheets = &cascade.sheets;
     let has_rule_imp = (flags & FLAG_IMPORTANT) != 0;
     let has_inline = !inline.is_empty();
 
     let StyleScratch { core, gen_normal, gen_important, .. } = scratch;
-    let StyleScratchCore { found, imp, lower_buf, var_buf, key_buf, .. } = *core;
+    let StyleScratchCore { found, imp, lower_buf, var_buf, key_buf, sibling_cache, rule_cache, .. } = *core;
     let matched = &found[0];
     // `!important` rules in their own cascade order (reversed `@layer`s, user agent last).
     let matched_imp = &imp[..];
@@ -2091,76 +2576,78 @@ fn compute_inner<'a, 'd: 'a>(
         style.transitions = resolve_transitions(&style.transition_lists);
     }
     if style.animation.is_some() || !style.transitions.is_empty() || cascade.has_transitions {
-        let own = style.clone();
-        // A property's value as the element's own style has it (a keyframe or
-        // transition endpoint that the element does not declare).
-        let find_declared = |name: &str| -> Option<String> {
-            let resolve_decl = |d: &Declaration| -> Option<String> {
-                if d.name != name || d.name.starts_with("--") { return None; }
-                if d.value.contains("var(") {
-                    substitute_vars(&d.value, &own.vars, 0)
-                } else {
-                    Some(d.value.clone())
-                }
-            };
-            if has_inline_imp {
-                for d in inline.iter().rev().filter(|d| d.important) {
-                    if let Some(v) = resolve_decl(d) { return Some(v); }
-                }
-            }
-            if has_rule_imp {
-                for a in matched_imp.iter().rev() {
-                    let gid = a.gid as usize;
-                    if (index.rule_flags[gid] & FLAG_IMPORTANT) == 0 { continue; }
-                    let (si, ri) = index.rule_sheet_idx[gid];
-                    for d in sheets.get(si as usize).rules[ri as usize].declarations.iter().rev() {
-                        if d.important {
+        let mut over: Vec<Declaration> = Vec::new();
+        if cascade.has_transitions || !style.transitions.is_empty() {
+            over = transition(cascade, node, &style.transitions, &style);
+        }
+        if let Some(a) = style.animation.clone() {
+            let own = &style;
+            let frames = (0..sheets.len()).rev().find_map(|si| sheets.get(si).keyframes.iter().rev().find(|(n, _)| *n == a.name)).map(|(_, f)| f);
+            if let Some(frames) = frames {
+                // A property's value as the element's own style has it (a keyframe or
+                // transition endpoint that the element does not declare).
+                let find_declared = |name: &str| -> Option<String> {
+                    let resolve_decl = |d: &Declaration| -> Option<String> {
+                        if d.name != name || d.name.starts_with("--") { return None; }
+                        if d.value.contains("var(") {
+                            substitute_vars(&d.value, &own.vars, 0)
+                        } else {
+                            Some(d.value.clone())
+                        }
+                    };
+                    if has_inline_imp {
+                        for d in inline.iter().rev().filter(|d| d.important) {
                             if let Some(v) = resolve_decl(d) { return Some(v); }
                         }
                     }
-                }
-            }
-            if has_inline {
-                for d in inline.iter().rev().filter(|d| !d.important) {
-                    if let Some(v) = resolve_decl(d) { return Some(v); }
-                }
-            }
-            for a in matched.iter().rev() {
-                let gid = a.gid as usize;
-                let (si, ri) = index.rule_sheet_idx[gid];
-                for d in sheets.get(si as usize).rules[ri as usize].declarations.iter().rev() {
-                    if !d.important {
-                        if let Some(v) = resolve_decl(d) { return Some(v); }
+                    if has_rule_imp {
+                        for a in matched_imp.iter().rev() {
+                            let gid = a.gid as usize;
+                            if (index.rule_flags[gid] & FLAG_IMPORTANT) == 0 { continue; }
+                            let (si, ri) = index.rule_sheet_idx[gid];
+                            for d in sheets.get(si as usize).rules[ri as usize].declarations.iter().rev() {
+                                if d.important {
+                                    if let Some(v) = resolve_decl(d) { return Some(v); }
+                                }
+                            }
+                        }
                     }
-                }
-            }
-            None
-        };
-        let underlying = |name: &str, other: &str| -> String {
-            if let Some(v) = find_declared(name) { return v; }
-            match name {
-                "color" => hex(own.color),
-                "background" | "background-color" => hex(own.background),
-                "opacity" => alloc::format!("{}", own.opacity as f32 / 255.0),
-                _ if name.starts_with("margin-") || name.starts_with("padding-") => {
-                    let side = ["top", "right", "bottom", "left"].iter().position(|s| name.ends_with(s));
-                    let lens = if name.starts_with("margin-") { &own.margin } else { &own.padding };
-                    match side.map(|i| lens[i]) { Some(Len::Px(px)) => alloc::format!("{px}px"), _ => zeroed(other) }
-                }
-                // Lengths and transforms start from zero.
-                _ => zeroed(other),
-            }
-        };
-        let mut over: Vec<Declaration> = Vec::new();
-        if cascade.has_transitions || !own.transitions.is_empty() { over = transition(cascade, node, &own.transitions, &own); }
-        if let Some(a) = &own.animation {
-            let frames = (0..sheets.len()).rev().find_map(|si| sheets.get(si).keyframes.iter().rev().find(|(n, _)| *n == a.name)).map(|(_, f)| f);
-            if let Some(frames) = frames {
+                    if has_inline {
+                        for d in inline.iter().rev().filter(|d| !d.important) {
+                            if let Some(v) = resolve_decl(d) { return Some(v); }
+                        }
+                    }
+                    for a in matched.iter().rev() {
+                        let gid = a.gid as usize;
+                        let (si, ri) = index.rule_sheet_idx[gid];
+                        for d in sheets.get(si as usize).rules[ri as usize].declarations.iter().rev() {
+                            if !d.important {
+                                if let Some(v) = resolve_decl(d) { return Some(v); }
+                            }
+                        }
+                    }
+                    None
+                };
+                let underlying = |name: &str, other: &str| -> String {
+                    if let Some(v) = find_declared(name) { return v; }
+                    match name {
+                        "color" => hex(own.color),
+                        "background" | "background-color" => hex(own.background),
+                        "opacity" => alloc::format!("{}", own.opacity as f32 / 255.0),
+                        _ if name.starts_with("margin-") || name.starts_with("padding-") => {
+                            let side = ["top", "right", "bottom", "left"].iter().position(|s| name.ends_with(s));
+                            let lens = if name.starts_with("margin-") { &own.margin } else { &own.padding };
+                            match side.map(|i| lens[i]) { Some(Len::Px(px)) => alloc::format!("{px}px"), _ => zeroed(other) }
+                        }
+                        // Lengths and transforms start from zero.
+                        _ => zeroed(other),
+                    }
+                };
                 let key = (node, a.name.clone());
                 let start = cascade.starts.borrow().get(&key).copied().unwrap_or(cascade.start_default);
                 cascade.seen.borrow_mut().insert(key, start);
                 // Animations sit above transitions.
-                if let Some(decls) = animate(a, frames, cascade.now_ms.saturating_sub(start), &cascade.animating, &underlying) { over.extend(decls); }
+                if let Some(decls) = animate(&a, frames, cascade.now_ms.saturating_sub(start), &cascade.animating, &underlying) { over.extend(decls); }
             }
         }
         if !over.is_empty() {
@@ -2203,6 +2690,64 @@ fn compute_inner<'a, 'd: 'a>(
             generated_block(&gen_normal[1], &gen_important[1], &style, &generated_ctx, lower_buf, var_buf, key_buf),
         ];
     }
+
+    // Populate Tier 2 and Tier 1 style-sharing caches when this element has no per-node animation/transition state.
+    if style.animation.is_none() && style.transitions.is_empty() {
+        if let Some((ridx, rh, pkey)) = rule_slot_info {
+            if rule_cache.is_empty() {
+                *rule_cache = (0..SHARE_CACHE_SLOTS).map(|_| None).collect();
+            }
+            if let Some(slot) = &mut rule_cache[ridx] {
+                slot.pass_gen = share_gen;
+                slot.hash = rh;
+                slot.index_ptr = index_ptr;
+                slot.root_font = root_font;
+                slot.viewport = viewport;
+                slot.zoom = zoom_pct;
+                slot.parent_key = pkey;
+                slot.parent_vars = alloc::rc::Rc::clone(&parent.vars);
+                slot.matched_gids.clear();
+                slot.matched_gids.extend(matched.iter().map(|a| a.gid));
+                slot.imp_gids.clear();
+                slot.imp_gids.extend(matched_imp.iter().map(|a| a.gid));
+                slot.style = style.clone();
+            } else {
+                rule_cache[ridx] = Some(RuleShareSlot {
+                    pass_gen: share_gen,
+                    hash: rh,
+                    index_ptr,
+                    root_font,
+                    viewport,
+                    zoom: zoom_pct,
+                    parent_key: pkey,
+                    parent_vars: alloc::rc::Rc::clone(&parent.vars),
+                    matched_gids: matched.iter().map(|a| a.gid).collect(),
+                    imp_gids: matched_imp.iter().map(|a| a.gid).collect(),
+                    style: style.clone(),
+                });
+            }
+        }
+        if let Some((sidx, sh, pn)) = sib_slot_info {
+            if sibling_cache.is_empty() {
+                *sibling_cache = (0..SHARE_CACHE_SLOTS).map(|_| None).collect();
+            }
+            sibling_cache[sidx] = Some(SiblingShareSlot {
+                pass_gen: share_gen,
+                hash: sh,
+                index_ptr,
+                parent_node: pn,
+                parent_ptr,
+                cq_ptr,
+                scope: scope_key,
+                root_font,
+                viewport,
+                zoom: zoom_pct,
+                node,
+                inline_non_inh: this_inline_non_inh,
+                style: style.clone(),
+            });
+        }
+    }
     style
 }
 
@@ -2213,50 +2758,75 @@ fn presentational_hints(dom: &Dom, node: NodeId, s: &mut Style, ctx: &Ctx) {
     let Kind::Element { tag, attrs } = &dom.nodes[node].kind else { return };
     let tag = tag.as_str();
     let is_cell = matches!(tag, "td" | "th");
-    if !is_cell && !attrs.iter().any(|(n, _)| matches!(n.as_str(), "bgcolor" | "width" | "height" | "align" | "color" | "size" | "face" | "text" | "border" | "type")) {
-        return;
-    }
-    if let Some(c) = dom.attr(node, "bgcolor").and_then(parse_color) { s.background = c; }
-    if matches!(tag, "td" | "th" | "table" | "img" | "hr" | "div" | "col" | "iframe" | "canvas" | "video" | "svg") {
-        if let Some(w) = dom.attr(node, "width").and_then(|v| parse_len(v, s, ctx)) { s.width = w; }
-        if let Some(h) = dom.attr(node, "height").and_then(|v| parse_len(v, s, ctx)) { s.height = h; }
-    }
-    if let Some(a) = dom.attr(node, "align") {
-        match a.to_ascii_lowercase().as_str() {
-            "center" | "middle" if tag != "img" => {
-                if tag == "table" { s.margin[LEFT] = Len::Auto; s.margin[RIGHT] = Len::Auto; } else { s.align = Align::Center; }
-            }
-            "right" if tag != "img" => s.align = Align::Right,
+    let sized_tag = matches!(tag, "td" | "th" | "table" | "img" | "hr" | "div" | "col" | "iframe" | "canvas" | "video" | "svg");
+
+    let mut bgcolor: Option<&str> = None;
+    let mut width: Option<&str> = None;
+    let mut height: Option<&str> = None;
+    let mut align: Option<&str> = None;
+    let mut color: Option<&str> = None;
+    let mut size: Option<&str> = None;
+    let mut face: Option<&str> = None;
+    let mut text: Option<&str> = None;
+    let mut border: Option<&str> = None;
+    let mut nowrap = false;
+    let mut ol_type: Option<&str> = None;
+
+    for (n, v) in attrs {
+        match n.as_str() {
+            "bgcolor" if bgcolor.is_none() => bgcolor = Some(v.as_str()),
+            "width" if sized_tag && width.is_none() => width = Some(v.as_str()),
+            "height" if sized_tag && height.is_none() => height = Some(v.as_str()),
+            "align" if align.is_none() => align = Some(v.as_str()),
+            "color" if tag == "font" && color.is_none() => color = Some(v.as_str()),
+            "size" if tag == "font" && size.is_none() => size = Some(v.as_str()),
+            "face" if tag == "font" && face.is_none() => face = Some(v.as_str()),
+            "text" if tag == "body" && text.is_none() => text = Some(v.as_str()),
+            "border" if tag == "table" && border.is_none() => border = Some(v.as_str()),
+            "nowrap" if is_cell => nowrap = true,
+            "type" if tag == "ol" && ol_type.is_none() => ol_type = Some(v.as_str()),
             _ => {}
         }
     }
+
+    if let Some(c) = bgcolor.and_then(parse_color) { s.background = c; }
+    if let Some(w) = width.and_then(|v| parse_len(v, s, ctx)) { s.width = w; }
+    if let Some(h) = height.and_then(|v| parse_len(v, s, ctx)) { s.height = h; }
+    if let Some(a) = align {
+        if tag != "img" {
+            if a.eq_ignore_ascii_case("center") || a.eq_ignore_ascii_case("middle") {
+                if tag == "table" { s.margin[LEFT] = Len::Auto; s.margin[RIGHT] = Len::Auto; } else { s.align = Align::Center; }
+            } else if a.eq_ignore_ascii_case("right") {
+                s.align = Align::Right;
+            }
+        }
+    }
     if tag == "font" {
-        if let Some(c) = dom.attr(node, "color").and_then(parse_color) { s.color = c; }
-        if let Some(size) = dom.attr(node, "size") {
+        if let Some(c) = color.and_then(parse_color) { s.color = c; }
+        if let Some(size) = size {
             let n: i32 = size.trim_start_matches(['+', '-']).parse().unwrap_or(3);
-            let n = if size.starts_with('+') { 3 + n } else if size.starts_with('-') { 3 - n } else { n };
+            let n = if size.starts_with('+') { 3i32.saturating_add(n) } else if size.starts_with('-') { 3i32.saturating_sub(n) } else { n };
             s.font_size = zoomed_with([10, 13, 16, 18, 24, 32, 48][n.clamp(1, 7) as usize - 1], ctx.zoom);
         }
-        if let Some(face) = dom.attr(node, "face") { s.mono = is_mono(face); }
+        if let Some(face) = face { s.mono = is_mono(face); }
     }
     if tag == "body" {
-        if let Some(c) = dom.attr(node, "text").and_then(parse_color) { s.color = c; }
+        if let Some(c) = text.and_then(parse_color) { s.color = c; }
     }
     if tag == "table" {
-        if let Some(b) = dom.attr(node, "border").and_then(|v| v.trim().parse::<i32>().ok()) {
+        if let Some(b) = border.and_then(|v| v.trim().parse::<i32>().ok()) {
             if b > 0 { s.border = [b; 4]; s.border_color = [0xFF80_8080; 4]; }
         }
     }
-    if matches!(tag, "td" | "th") {
+    if is_cell {
         if let Some(p) = table_attr(dom, node, "cellpadding").and_then(|v| v.trim().parse::<i32>().ok()) { s.padding = [Len::Px(p); 4]; }
         if let Some(b) = table_attr(dom, node, "border").and_then(|v| v.trim().parse::<i32>().ok()) {
             if b > 0 { s.border = [1; 4]; s.border_color = [0xFF80_8080; 4]; }
         }
-        if dom.attr(node, "nowrap").is_some() { s.white_space = WhiteSpace::NoWrap; }
-        if let Some(v) = dom.attr(node, "valign") { let _ = v; }
+        if nowrap { s.white_space = WhiteSpace::NoWrap; }
     }
     if tag == "ol" {
-        if let Some(t) = dom.attr(node, "type") {
+        if let Some(t) = ol_type {
             s.list_style = match t { "a" => ListStyle::LowerAlpha, "A" => ListStyle::UpperAlpha, "i" => ListStyle::LowerRoman, "I" => ListStyle::UpperRoman, _ => ListStyle::Decimal };
         }
     }
@@ -2354,11 +2924,44 @@ pub fn web_face(family: u16, bold: bool, italic: bool) -> Option<(u8, bool, bool
     })
 }
 
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let nlen = needle_lower.len();
+    if nlen == 0 { return true; }
+    if hb.len() < nlen { return false; }
+    let first = needle_lower[0];
+    let limit = hb.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut ok = true;
+            let mut j = 1;
+            while j < nlen {
+                if hb[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    ok = false;
+                    break;
+                }
+                j += 1;
+            }
+            if ok { return true; }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn is_mono(family: &str) -> bool {
-    let f = family.to_ascii_lowercase();
-    let first = f.split(',').next().unwrap_or("");
-    first.contains("mono") || first.contains("courier") || first.contains("consol") || first.contains("menlo") || first.contains("code")
-        || (f.contains("monospace") && !f.contains("sans") && !f.contains("serif") && !f.contains("system"))
+    let first = family.split(',').next().unwrap_or("");
+    contains_ascii_ci(first, b"mono")
+        || contains_ascii_ci(first, b"courier")
+        || contains_ascii_ci(first, b"consol")
+        || contains_ascii_ci(first, b"menlo")
+        || contains_ascii_ci(first, b"code")
+        || (contains_ascii_ci(family, b"monospace")
+            && !contains_ascii_ci(family, b"sans")
+            && !contains_ascii_ci(family, b"serif")
+            && !contains_ascii_ci(family, b"system"))
 }
 
 /// Page zoom in percent: absolute lengths (px, pt, in, ...) and keyword font sizes
@@ -2927,6 +3530,11 @@ fn parse_decl(d: &Declaration, lower_buf: &mut String) -> ParsedDecl {
             }
         }
         "flex-grow" => ParsedDecl::FlexGrow(css::parse_number(lv).unwrap_or(0)),
+        "flex-shrink" => ParsedDecl::FlexShrink(css::parse_number(lv).unwrap_or(100)),
+        "order" => match lv.trim().parse::<i32>() {
+            Ok(ord) => ParsedDecl::FlexOrder(ord),
+            Err(_) => ParsedDecl::Noop,
+        },
         "justify-content" => ParsedDecl::Justify(match lv {
             "center" => Justify::Center,
             "flex-end" | "end" | "right" => Justify::End,
@@ -2942,6 +3550,102 @@ fn parse_decl(d: &Declaration, lower_buf: &mut String) -> ParsedDecl {
             "baseline" => crate::flexbox_layout::AlignItems::Baseline,
             _ => crate::flexbox_layout::AlignItems::Stretch,
         }),
+        "align-self" => ParsedDecl::AlignSelf(match lv {
+            "flex-start" | "start" => crate::flexbox_layout::AlignSelf::FlexStart,
+            "flex-end" | "end" => crate::flexbox_layout::AlignSelf::FlexEnd,
+            "center" => crate::flexbox_layout::AlignSelf::Center,
+            "baseline" => crate::flexbox_layout::AlignSelf::Baseline,
+            "stretch" => crate::flexbox_layout::AlignSelf::Stretch,
+            _ => crate::flexbox_layout::AlignSelf::Auto,
+        }),
+        "align-content" => ParsedDecl::AlignContent(match lv {
+            "flex-start" | "start" => crate::flexbox_layout::AlignContent::FlexStart,
+            "flex-end" | "end" => crate::flexbox_layout::AlignContent::FlexEnd,
+            "center" => crate::flexbox_layout::AlignContent::Center,
+            "space-between" => crate::flexbox_layout::AlignContent::SpaceBetween,
+            "space-around" => crate::flexbox_layout::AlignContent::SpaceAround,
+            _ => crate::flexbox_layout::AlignContent::Stretch,
+        }),
+        "container-type" => match crate::container_queries::ContainerType::parse(lv) {
+            Some(ct) => ParsedDecl::ContainerType(ct),
+            None => ParsedDecl::Noop,
+        },
+        "grid-auto-flow" => ParsedDecl::GridAutoFlow(match (lv.contains("column"), lv.contains("dense")) {
+            (false, false) => crate::grid::AutoFlow::Row,
+            (true, false) => crate::grid::AutoFlow::Column,
+            (false, true) => crate::grid::AutoFlow::RowDense,
+            (true, true) => crate::grid::AutoFlow::ColumnDense,
+        }),
+        "grid-column" | "grid-row" => {
+            let mut g = GridPlace::default();
+            if let Some((a, b)) = v.split_once('/') {
+                grid_line(a, &mut g, true);
+                grid_line(b.split('/').next().unwrap_or(""), &mut g, false);
+            } else {
+                grid_line(v, &mut g, true);
+            }
+            if name == "grid-column" { ParsedDecl::GridColumn(g) } else { ParsedDecl::GridRow(g) }
+        }
+        "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
+            let t = lv.trim();
+            let is_row = name.starts_with("grid-row");
+            let is_start = name.ends_with("start");
+            if let Some(n) = t.strip_prefix("span").and_then(|n| n.trim().parse::<i32>().ok()) {
+                ParsedDecl::GridLine { is_row, is_start, is_span: true, val: n.clamp(1, 1000) }
+            } else if let Ok(n) = t.parse::<i32>() {
+                if n != 0 { ParsedDecl::GridLine { is_row, is_start, is_span: false, val: n } } else { ParsedDecl::Noop }
+            } else {
+                ParsedDecl::Noop
+            }
+        }
+        "transform" => {
+            if lv == "none" {
+                ParsedDecl::TransformNone
+            } else if !lv.contains("calc(") && !lv.contains("min(") && !lv.contains("max(") && !lv.contains("clamp(") {
+                // Fast path for single translate/translateX/translateY/translate3d calls.
+                let trimmed = lv.trim();
+                if let Some((fn_name, args)) = trimmed.strip_suffix(')').and_then(|f| f.split_once('(')) {
+                    if !args.contains('(') && !args.contains(')') {
+                        let parse_opt = |s: &str| parse_raw_len(s);
+                        let mut parts = args.split(',');
+                        let p0 = parts.next().map(str::trim);
+                        let p1 = parts.next().map(str::trim);
+                        match fn_name {
+                            "translate" | "translate3d" => {
+                                let x = p0.and_then(parse_opt).unwrap_or(RawLen::ZERO_PX);
+                                let y = p1.and_then(parse_opt).unwrap_or(RawLen::ZERO_PX);
+                                ParsedDecl::Translate2 { x, y, clear_linear: true }
+                            }
+                            "translatex" => {
+                                let x = p0.and_then(parse_opt).unwrap_or(RawLen::ZERO_PX);
+                                ParsedDecl::Translate2 { x, y: RawLen::ZERO_PX, clear_linear: true }
+                            }
+                            "translatey" => {
+                                let y = p0.and_then(parse_opt).unwrap_or(RawLen::ZERO_PX);
+                                ParsedDecl::Translate2 { x: RawLen::ZERO_PX, y, clear_linear: true }
+                            }
+                            _ => ParsedDecl::Raw,
+                        }
+                    } else {
+                        ParsedDecl::Raw
+                    }
+                } else {
+                    ParsedDecl::Raw
+                }
+            } else {
+                ParsedDecl::Raw
+            }
+        }
+        "translate" => {
+            if !v.contains('(') {
+                let mut iter = v.split_ascii_whitespace();
+                let x = iter.next().and_then(parse_raw_len).unwrap_or(RawLen::ZERO_PX);
+                let y = iter.next().and_then(parse_raw_len).unwrap_or(RawLen::ZERO_PX);
+                ParsedDecl::Translate2 { x, y, clear_linear: false }
+            } else {
+                ParsedDecl::Raw
+            }
+        }
         "gap" | "column-gap" | "grid-gap" | "grid-column-gap" => {
             if v.contains('(') { return ParsedDecl::Raw; }
             let set_row = matches!(name, "gap" | "grid-gap");
@@ -2987,16 +3691,14 @@ fn parse_decl(d: &Declaration, lower_buf: &mut String) -> ParsedDecl {
             ParsedDecl::SingleLen { target: SingleLenTarget::LetterSpacing, len }
         }
         "vertical-align" => ParsedDecl::VerticalSuper(match lv { "super" | "text-top" => 1, "sub" | "text-bottom" => -1, _ => 0 }),
-        "rotate" | "scale" | "transform-origin" | "transform" | "translate" | "box-shadow"
+        "rotate" | "scale" | "transform-origin" | "box-shadow"
         | "animation" | "animation-name" | "animation-duration" | "animation-delay"
         | "animation-iteration-count" | "animation-direction" | "animation-timing-function" | "animation-fill-mode"
         | "transition" | "transition-property" | "transition-duration" | "transition-delay" | "transition-timing-function"
         | "grid-template-columns" | "grid-template" | "grid-template-areas"
-        | "grid-area" | "grid-column" | "grid-column-start" | "grid-column-end"
-        | "grid-template-rows" | "grid-auto-rows" | "grid-auto-columns" | "grid-auto-flow"
-        | "grid-row" | "grid-row-start" | "grid-row-end"
-        | "flex-shrink" | "order" | "align-self" | "align-content"
-        | "container-type" | "container-name" | "container" => ParsedDecl::Raw,
+        | "grid-area"
+        | "grid-template-rows" | "grid-auto-rows" | "grid-auto-columns"
+        | "container-name" | "container" => ParsedDecl::Raw,
         _ => ParsedDecl::Noop,
     }
 }
@@ -3039,8 +3741,8 @@ fn apply_parsed_font(
                 RawFontSize::Larger => parent * 6 / 5,
                 RawFontSize::Len(rl) => match resolve_raw_len(rl, parent, ctx) {
                     Len::Px(p) => p,
-                    Len::Pct(p) => parent * p / 10000,
-                    Len::Mix(px, p) => px + parent * p / 10000,
+                    Len::Pct(p) => (parent as i64 * p as i64 / 10000).clamp(1, 400) as i32,
+                    Len::Mix(px, p) => (px as i64 + parent as i64 * p as i64 / 10000).clamp(1, 400) as i32,
                     Len::Auto => return,
                 },
             };
@@ -3103,10 +3805,10 @@ fn apply_parsed(
             };
         }
         ParsedDecl::LineHeightNormal => s.line_height = 0,
-        ParsedDecl::LineHeightFactor(n) => s.line_height = s.font_size * n / 100,
+        ParsedDecl::LineHeightFactor(n) => s.line_height = (s.font_size as i64 * n as i64 / 100).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
         ParsedDecl::LineHeightLen(rl) => match resolve_raw_len(rl, s.font_size, ctx) {
             Len::Px(p) => s.line_height = p,
-            Len::Pct(p) => s.line_height = s.font_size * p / 10000,
+            Len::Pct(p) => s.line_height = (s.font_size as i64 * p as i64 / 10000).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
             _ => {}
         },
         ParsedDecl::TextAlign(a) => s.align = a,
@@ -3244,6 +3946,8 @@ fn apply_parsed(
             s.flex_wrap_reverse = wrap_reverse;
         }
         ParsedDecl::FlexGrow(g) => s.flex_grow = g,
+        ParsedDecl::FlexShrink(sh) => s.flex_shrink = sh,
+        ParsedDecl::FlexOrder(ord) => s.flex_order = ord,
         ParsedDecl::Flex { grow, shrink, basis } => {
             s.flex_grow = grow;
             s.flex_shrink = shrink;
@@ -3254,6 +3958,23 @@ fn apply_parsed(
         ParsedDecl::AlignItems(a) => {
             s.align_center = a == crate::flexbox_layout::AlignItems::Center;
             s.align_items = a;
+        }
+        ParsedDecl::AlignSelf(a) => s.align_self = a,
+        ParsedDecl::AlignContent(a) => s.align_content = a,
+        ParsedDecl::ContainerType(ct) => s.container_type = ct,
+        ParsedDecl::GridAutoFlow(f) => s.grid_auto_flow = f,
+        ParsedDecl::GridColumn(g) => s.grid_column = g,
+        ParsedDecl::GridRow(g) => s.grid_row = g,
+        ParsedDecl::GridLine { is_row, is_start, is_span, val } => {
+            let target = if is_row { &mut s.grid_row } else { &mut s.grid_column };
+            if is_span { target.span = val; } else if is_start { target.start = val; } else { target.end = val; }
+        }
+        ParsedDecl::TransformNone => { s.translate = None; s.linear = None; }
+        ParsedDecl::Translate2 { x, y, clear_linear } => {
+            let lx = resolve_raw_len(x, s.font_size, ctx);
+            let ly = resolve_raw_len(y, s.font_size, ctx);
+            s.translate = (lx != Len::Px(0) || ly != Len::Px(0)).then_some((lx, ly));
+            if clear_linear { s.linear = None; }
         }
         ParsedDecl::Gap { set_row, row, col } => {
             let fs = s.font_size;
@@ -3338,26 +4059,34 @@ fn parse_calc(inner: &str, s: &Style, ctx: &Ctx) -> Option<Len> {
     let v = calc_sum(&toks, &mut at, s, ctx, MAX_CALC_DEPTH)?;
     if at != toks.len() { return None; }
     let (px, pct, num) = v;
-    if num.is_some() { return if px == 0 && pct == 0 { Some(Len::Px(num.unwrap() as i32)) } else { None }; }
-    Some(match (px as i32, pct as i32) { (p, 0) => Len::Px(p), (0, q) => Len::Pct(q), (p, q) => Len::Mix(p, q) })
+    if let Some(n) = num {
+        return if px == 0 && pct == 0 {
+            Some(Len::Px(n.clamp(i32::MIN as i64, i32::MAX as i64) as i32))
+        } else {
+            None
+        };
+    }
+    let px = px.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let pct = pct.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    Some(match (px, pct) { (p, 0) => Len::Px(p), (0, q) => Len::Pct(q), (p, q) => Len::Mix(p, q) })
 }
 
 /// A calc value: pixels, hundredths of a percent, or (when `Some`) a plain number
 /// (hundredths, for `*` and `/`).
 type CalcV = (i64, i64, Option<i64>);
 
-fn calc_tokens(t: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
+fn calc_tokens<'a>(t: &'a str) -> Option<Vec<&'a str>> {
+    let mut out = Vec::with_capacity(8);
     let b = t.as_bytes();
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() { i += 1; continue; }
-        if matches!(c, b'(' | b')' | b'*' | b'/' | b',') { out.push(String::from(c as char)); i += 1; continue; }
+        if matches!(c, b'(' | b')' | b'*' | b'/' | b',') { out.push(&t[i..i + 1]); i += 1; continue; }
         // + and - are operators between whitespace; otherwise a number's sign.
-        if (c == b'+' || c == b'-') && (i + 1 >= b.len() || b[i + 1].is_ascii_whitespace()) { out.push(String::from(c as char)); i += 1; continue; }
+        if (c == b'+' || c == b'-') && (i + 1 >= b.len() || b[i + 1].is_ascii_whitespace()) { out.push(&t[i..i + 1]); i += 1; continue; }
         let st = i;
-        let mut depth = 0;
+        let mut depth = 0usize;
         while i < b.len() {
             let d = b[i];
             if d == b'(' { depth += 1; } else if d == b')' { if depth == 0 { break; } depth -= 1; }
@@ -3365,22 +4094,22 @@ fn calc_tokens(t: &str) -> Option<Vec<String>> {
             i += 1;
         }
         if i == st { return None; }
-        out.push(String::from(&t[st..i]));
+        out.push(&t[st..i]);
     }
     Some(out)
 }
 
-fn calc_sum(t: &[String], at: &mut usize, s: &Style, ctx: &Ctx, depth: u8) -> Option<CalcV> {
+fn calc_sum(t: &[&str], at: &mut usize, s: &Style, ctx: &Ctx, depth: u8) -> Option<CalcV> {
     let mut v = calc_product(t, at, s, ctx, depth)?;
-    while let Some(op) = t.get(*at).map(String::as_str).filter(|o| *o == "+" || *o == "-") {
+    while let Some(&op) = t.get(*at).filter(|&&o| o == "+" || o == "-") {
         *at += 1;
         let w = calc_product(t, at, s, ctx, depth)?;
-        let k = if op == "+" { 1 } else { -1 };
+        let k: i64 = if op == "+" { 1 } else { -1 };
         v = match (v.2, w.2) {
-            (Some(a), Some(b)) => (0, 0, Some(a + k * b)),
-            (None, None) => (v.0 + k * w.0, v.1 + k * w.1, None),
+            (Some(a), Some(b)) => (0, 0, Some(a.saturating_add(k.saturating_mul(b)))),
+            (None, None) => (v.0.saturating_add(k.saturating_mul(w.0)), v.1.saturating_add(k.saturating_mul(w.1)), None),
             // `0` mixes with lengths.
-            (Some(0), None) => (k * w.0, k * w.1, None),
+            (Some(0), None) => (k.saturating_mul(w.0), k.saturating_mul(w.1), None),
             (None, Some(0)) => v,
             _ => return None,
         };
@@ -3388,57 +4117,73 @@ fn calc_sum(t: &[String], at: &mut usize, s: &Style, ctx: &Ctx, depth: u8) -> Op
     Some(v)
 }
 
-fn calc_product(t: &[String], at: &mut usize, s: &Style, ctx: &Ctx, depth: u8) -> Option<CalcV> {
+fn calc_product(t: &[&str], at: &mut usize, s: &Style, ctx: &Ctx, depth: u8) -> Option<CalcV> {
     let mut v = calc_atom(t, at, s, ctx, depth)?;
-    while let Some(op) = t.get(*at).map(String::as_str).filter(|o| *o == "*" || *o == "/") {
+    while let Some(&op) = t.get(*at).filter(|&&o| o == "*" || o == "/") {
         *at += 1;
         let w = calc_atom(t, at, s, ctx, depth)?;
         v = match (op, v.2, w.2) {
-            ("*", Some(a), Some(b)) => (0, 0, Some(a * b / 100)),
-            ("*", None, Some(b)) => (v.0 * b / 100, v.1 * b / 100, None),
-            ("*", Some(a), None) => (w.0 * a / 100, w.1 * a / 100, None),
-            ("/", Some(a), Some(b)) if b != 0 => (0, 0, Some(a * 100 / b)),
-            ("/", None, Some(b)) if b != 0 => (v.0 * 100 / b, v.1 * 100 / b, None),
+            ("*", Some(a), Some(b)) => (0, 0, Some(a.saturating_mul(b) / 100)),
+            ("*", None, Some(b)) => (v.0.saturating_mul(b) / 100, v.1.saturating_mul(b) / 100, None),
+            ("*", Some(a), None) => (w.0.saturating_mul(a) / 100, w.1.saturating_mul(a) / 100, None),
+            ("/", Some(a), Some(b)) if b != 0 => (0, 0, Some(a.saturating_mul(100) / b)),
+            ("/", None, Some(b)) if b != 0 => (v.0.saturating_mul(100) / b, v.1.saturating_mul(100) / b, None),
             _ => return None,
         };
     }
     Some(v)
 }
 
-fn calc_atom(t: &[String], at: &mut usize, s: &Style, ctx: &Ctx, depth: u8) -> Option<CalcV> {
-    let tok = t.get(*at)?.as_str();
+#[inline]
+fn strip_fn_ci<'a>(tok: &'a str, prefix_lower: &str) -> Option<&'a str> {
+    let n = prefix_lower.len();
+    if tok.len() > n && tok.ends_with(')') && tok.as_bytes()[..n].eq_ignore_ascii_case(prefix_lower.as_bytes()) {
+        Some(&tok[n..tok.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn calc_atom(t: &[&str], at: &mut usize, s: &Style, ctx: &Ctx, depth: u8) -> Option<CalcV> {
+    let tok = *t.get(*at)?;
     *at += 1;
     if tok == "(" {
         let v = calc_sum(t, at, s, ctx, depth.checked_sub(1)?)?;
-        if t.get(*at).map(String::as_str) != Some(")") { return None; }
+        if t.get(*at).copied() != Some(")") { return None; }
         *at += 1;
         return Some(v);
     }
-    let lower = tok.to_ascii_lowercase();
-    if let Some(inner) = lower.strip_prefix("calc(").and_then(|r| r.strip_suffix(')')) {
-        let toks = calc_tokens(inner)?;
-        let mut i = 0;
-        let v = calc_sum(&toks, &mut i, s, ctx, depth.checked_sub(1)?)?;
-        return (i == toks.len()).then_some(v);
-    }
-    for f in ["min(", "max(", "clamp("] {
-        if let Some(inner) = lower.strip_prefix(f).and_then(|r| r.strip_suffix(')')) {
-            // Without the base they are relative to, mixed arguments take the first;
-            // plain lengths compare.
+    if tok.ends_with(')') && tok.contains('(') {
+        if let Some(inner) = strip_fn_ci(tok, "calc(") {
             let toks = calc_tokens(inner)?;
-            let mut args = Vec::new();
             let mut i = 0;
-            loop {
-                args.push(calc_sum(&toks, &mut i, s, ctx, depth.checked_sub(1)?)?);
-                match toks.get(i).map(String::as_str) { Some(",") => i += 1, None => break, _ => return None }
+            let v = calc_sum(&toks, &mut i, s, ctx, depth.checked_sub(1)?)?;
+            return (i == toks.len()).then_some(v);
+        }
+        for f in ["min(", "max(", "clamp("] {
+            if let Some(inner) = strip_fn_ci(tok, f) {
+                // Without the base they are relative to, mixed arguments take the first;
+                // plain lengths compare.
+                let toks = calc_tokens(inner)?;
+                let mut args = Vec::with_capacity(3);
+                let mut i = 0;
+                loop {
+                    args.push(calc_sum(&toks, &mut i, s, ctx, depth.checked_sub(1)?)?);
+                    match toks.get(i).copied() { Some(",") => i += 1, None => break, _ => return None }
+                }
+                let all_px = args.iter().all(|a| a.1 == 0 && a.2.is_none());
+                if !all_px { return args.first().copied(); }
+                let px: Vec<i64> = args.iter().map(|a| a.0).collect();
+                return Some((match f { "min(" => *px.iter().min()?, "max(" => *px.iter().max()?, _ => if px.len() == 3 { px[1].clamp(px[0], px[2].max(px[0])) } else { return None } }, 0, None));
             }
-            let all_px = args.iter().all(|a| a.1 == 0 && a.2.is_none());
-            if !all_px { return args.first().copied(); }
-            let px: Vec<i64> = args.iter().map(|a| a.0).collect();
-            return Some((match f { "min(" => *px.iter().min()?, "max(" => *px.iter().max()?, _ => if px.len() == 3 { px[1].clamp(px[0], px[2].max(px[0])) } else { return None } }, 0, None));
         }
     }
-    if let Ok(n) = tok.parse::<f64>() { return Some((0, 0, Some((n * 100.0) as i64))); }
+    if let Ok(n) = tok.parse::<f64>() {
+        if !n.is_finite() { return None; }
+        let scaled = n * 100.0;
+        if !scaled.is_finite() { return None; }
+        return Some((0, 0, Some(scaled.clamp(i64::MIN as f64 / 2.0, i64::MAX as f64 / 2.0) as i64)));
+    }
     // A token that is not a complete math function can only be a literal.
     // Sending it through parse_len would try to parse the same function again.
     match parse_length_literal(tok, s, ctx)? {
@@ -3469,8 +4214,8 @@ fn font_size(v: &str, s: &mut Style, ctx: &Ctx) -> Option<i32> {
         s.font_size = saved;
         match parsed? {
             Len::Px(p) => p,
-            Len::Pct(p) => parent * p / 10000,
-            Len::Mix(px, p) => px + parent * p / 10000,
+            Len::Pct(p) => (parent as i64 * p as i64 / 10000).clamp(1, 400) as i32,
+            Len::Mix(px, p) => (px as i64 + parent as i64 * p as i64 / 10000).clamp(1, 400) as i32,
             Len::Auto => return None,
         }
     };
@@ -3766,14 +4511,15 @@ fn transition(cascade: &Cascade, node: NodeId, list: &[Transition], own: &Style)
         }
     }
     let prev_values = before.last.get(&node);
+    let has_running = !before.running.is_empty();
     let mut values = Vec::with_capacity(TRANSITIONED.len());
     for (i, name) in TRANSITIONED.iter().enumerate() {
         let value = computed_text(own, name);
         let t = timing_of[i];
         // Most properties of most elements are not transitioning: only compare.
         let key = || (node, String::from(*name));
-        let mut run = if t.is_some() { before.running.get(&key()).cloned() } else { None };
-        if let (Some(prev), Some(t)) = (prev_values.map(|v| &v[i]), t) {
+        let mut run = if t.is_some() && has_running { before.running.get(&key()).cloned() } else { None };
+        if let (Some(prev), Some(t)) = (prev_values.and_then(|v| v.get(i)), t) {
             if *prev != value && t.duration_ms > 0 {
                 // From what is on screen now (mid-way through a running one).
                 let from = run.as_ref().and_then(|r| progress(r, now).map(|p| interpolate(&r.from, &r.to, p))).unwrap_or_else(|| prev.clone());
@@ -3781,7 +4527,7 @@ fn transition(cascade: &Cascade, node: NodeId, list: &[Transition], own: &Style)
             }
         }
         if let Some(r) = run.filter(|r| r.to == value && timing_of[i].is_some()) {
-            if now < r.start + r.duration_ms as u64 {
+            if now < r.start.saturating_add(r.duration_ms as u64) {
                 cascade.animating.set(true);
                 let p = progress(&r, now).unwrap_or(0.0);
                 out.push(Declaration { name: String::from(*name), value: interpolate(&r.from, &r.to, p), important: false });
@@ -3816,7 +4562,7 @@ fn ease(timing: u32, x: f32) -> f32 {
 /// A CSS time in milliseconds.
 fn parse_time(v: &str) -> Option<i32> {
     if let Some(ms) = v.strip_suffix("ms") { return css::parse_number(ms).map(|n| n / 100); }
-    v.strip_suffix('s').and_then(css::parse_number).map(|n| n * 10)
+    v.strip_suffix('s').and_then(css::parse_number).map(|n| n.saturating_mul(10))
 }
 
 /// A timing function's code (see [`Animation::timing`]).
@@ -3833,9 +4579,9 @@ fn timing(v: &str) -> Option<u32> {
 /// in effect. Sets `animating` while it is still running.
 fn animate(a: &Animation, frames: &[(i32, Vec<Declaration>)], now_ms: u64, animating: &core::cell::Cell<bool>, underlying: &dyn Fn(&str, &str) -> String) -> Option<Vec<Declaration>> {
     if frames.is_empty() || a.duration_ms == 0 { return None; }
-    let t = now_ms as i64 - a.delay_ms as i64;
+    let t = (now_ms.min(i64::MAX as u64) as i64).saturating_sub(a.delay_ms as i64);
     let dur = a.duration_ms as i64;
-    let total = if a.iterations == u32::MAX { i64::MAX } else { dur * a.iterations as i64 / 100 };
+    let total = if a.iterations == u32::MAX { i64::MAX } else { dur.saturating_mul(a.iterations as i64) / 100 };
     let (iter, frac) = if t < 0 {
         animating.set(true);
         if !a.fill_backwards { return None; }
@@ -3953,15 +4699,18 @@ fn mul(m: [f32; 4], n: [f32; 4]) -> [f32; 4] {
 /// An angle in radians: deg, rad, grad, turn (a bare 0 too).
 fn angle(v: &str) -> Option<f32> {
     let v = v.trim();
-    let num = |u: &str| v.strip_suffix(u).and_then(|n| n.trim().parse::<f32>().ok());
+    let num = |u: &str| v.strip_suffix(u).and_then(|n| n.trim().parse::<f32>().ok()).filter(|x| x.is_finite());
     const PI: f32 = core::f32::consts::PI;
-    num("deg").map(|d| d * PI / 180.0).or_else(|| num("grad").map(|g| g * PI / 200.0)).or_else(|| num("rad").map(|r| r))
+    num("deg").map(|d| d * PI / 180.0).or_else(|| num("grad").map(|g| g * PI / 200.0)).or_else(|| num("rad"))
         .or_else(|| num("turn").map(|t| t * 2.0 * PI)).or_else(|| (v == "0").then_some(0.0))
 }
 
 /// sin and cos without a maths library: reduced to [-pi/4, pi/4], then series.
 pub fn sin_cos(a: f32) -> (f32, f32) {
+    if !a.is_finite() { return (0.0, 1.0); }
     const PI: f32 = core::f32::consts::PI;
+    const TWO_PI: f32 = 2.0 * PI;
+    let a = if a.abs() > 1e6 { a % TWO_PI } else { a };
     let q = (a / (PI / 2.0) + if a >= 0.0 { 0.5 } else { -0.5 }) as i32;
     let r = a - q as f32 * (PI / 2.0);
     let r2 = r * r;
@@ -3972,30 +4721,42 @@ pub fn sin_cos(a: f32) -> (f32, f32) {
 
 /// One rotate/scale/skew function as a linear map.
 fn linear_fn(name: &str, args: &str) -> Option<[f32; 4]> {
-    let a: Vec<&str> = args.split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
-    let num = |i: usize| a.get(i).and_then(|v| v.strip_suffix('%').map_or_else(|| v.parse::<f32>().ok(), |p| p.parse::<f32>().ok().map(|p| p / 100.0)));
+    let mut a = [""; 4];
+    let mut n = 0usize;
+    for part in args.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if n < a.len() { a[n] = part; }
+        n += 1;
+    }
+    let a = &a[..n.min(4)];
+    let num = |i: usize| {
+        a.get(i).and_then(|v| {
+            v.strip_suffix('%')
+                .map_or_else(|| v.parse::<f32>().ok(), |p| p.parse::<f32>().ok().map(|p| p / 100.0))
+                .filter(|x| x.is_finite())
+        })
+    };
     let tan = |t: f32| { let (s, c) = sin_cos(t); if c.abs() < 1e-6 { None } else { Some(s / c) } };
     Some(match name {
-        "rotate" | "rotatez" => { let (s, c) = sin_cos(angle(a.first()?)?); [c, s, -s, c] }
+        "rotate" | "rotatez" => { let (s, c) = sin_cos(angle(*a.first()?)?); [c, s, -s, c] }
         "scale" => { let x = num(0)?; [x, 0.0, 0.0, num(1).unwrap_or(x)] }
         "scale3d" => [num(0)?, 0.0, 0.0, num(1)?],
         "scalex" => [num(0)?, 0.0, 0.0, 1.0],
         "scaley" => [1.0, 0.0, 0.0, num(0)?],
-        "skew" => [1.0, a.get(1).and_then(|v| angle(v)).map_or(Some(0.0), tan)?, tan(angle(a.first()?)?)?, 1.0],
-        "skewx" => [1.0, 0.0, tan(angle(a.first()?)?)?, 1.0],
-        "skewy" => [1.0, tan(angle(a.first()?)?)?, 0.0, 1.0],
+        "skew" => [1.0, a.get(1).and_then(|v| angle(v)).map_or(Some(0.0), tan)?, tan(angle(*a.first()?)?)?, 1.0],
+        "skewx" => [1.0, 0.0, tan(angle(*a.first()?)?)?, 1.0],
+        "skewy" => [1.0, tan(angle(*a.first()?)?)?, 0.0, 1.0],
         _ => return None,
     })
 }
 
 fn words(v: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let mut depth = 0;
+    let mut depth = 0usize;
     let mut start = None;
     for (i, c) in v.char_indices() {
         match c {
             '(' => { depth += 1; if start.is_none() { start = Some(i); } }
-            ')' => depth -= 1,
+            ')' => depth = depth.saturating_sub(1),
             c if c.is_whitespace() && depth == 0 => { if let Some(s) = start.take() { out.push(&v[s..i]); } }
             _ => { if start.is_none() { start = Some(i); } }
         }
@@ -4013,12 +4774,27 @@ fn border_shorthand(v: &str, s: &Style, ctx: &Ctx) -> (i32, u32) {
     let mut width = 3;
     let mut color = s.color;
     let mut visible = true;
-    for w in words(v) {
-        let lw = w.to_ascii_lowercase();
-        if matches!(lw.as_str(), "none" | "hidden") { visible = false; }
-        else if matches!(lw.as_str(), "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset") {}
-        else if let Some(b) = border_width(&lw, s, ctx) { width = b; }
-        else if let Some(c) = parse_color_with(&lw, s.color) { color = c; }
+    let mut handle = |w: &str| {
+        let mut stack_buf = [0u8; 32];
+        let owned;
+        let lw: &str = if !w.bytes().any(|b| b.is_ascii_uppercase()) {
+            w
+        } else if w.len() <= stack_buf.len() {
+            for (dst, &src) in stack_buf.iter_mut().zip(w.as_bytes()) { *dst = src.to_ascii_lowercase(); }
+            core::str::from_utf8(&stack_buf[..w.len()]).unwrap_or(w)
+        } else {
+            owned = w.to_ascii_lowercase();
+            owned.as_str()
+        };
+        if matches!(lw, "none" | "hidden") { visible = false; }
+        else if matches!(lw, "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset") {}
+        else if let Some(b) = border_width(lw, s, ctx) { width = b; }
+        else if let Some(c) = parse_color_with(lw, s.color) { color = c; }
+    };
+    if !v.contains('(') {
+        for w in v.split_ascii_whitespace() { handle(w); }
+    } else {
+        for w in words(v) { handle(w); }
     }
     if v.trim() == "0" { visible = false; }
     (if visible { width } else { 0 }, color)
@@ -4092,9 +4868,13 @@ fn apply_name_val(s: &mut Style, name: &str, v: &str, ctx: &Ctx, font_only: bool
         "font-family" => { s.mono = is_mono(lv); s.family = family_of(v); }
         "line-height" => {
             s.line_height = if lv == "normal" { 0 } else if let Some(n) = css::parse_number(lv) {
-                s.font_size * n / 100
+                (s.font_size as i64 * n as i64 / 100).clamp(i32::MIN as i64, i32::MAX as i64) as i32
             } else {
-                match len(s) { Some(Len::Px(p)) => p, Some(Len::Pct(p)) => s.font_size * p / 10000, _ => s.line_height }
+                match len(s) {
+                    Some(Len::Px(p)) => p,
+                    Some(Len::Pct(p)) => (s.font_size as i64 * p as i64 / 10000).clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                    _ => s.line_height,
+                }
             }
         }
         "text-align" => s.align = match lv { "center" | "-webkit-center" => Align::Center, "right" | "end" | "-webkit-right" => Align::Right, "justify" => Align::Justify, "left" | "start" => Align::Left, _ => s.align },
@@ -4300,11 +5080,24 @@ fn apply_name_val(s: &mut Style, name: &str, v: &str, ctx: &Ctx, font_only: bool
             if let Some(Len::Px(p)) = w.last().and_then(|w| parse_len(w, s, ctx)) { s.gap = p }
             if matches!(name, "gap" | "grid-gap") { if let Some(Len::Px(p)) = w.first().and_then(|w| parse_len(w, s, ctx)) { s.row_gap = p } }
         }
-        "rotate" | "scale" => {
-            // The individual properties: rotate(1 angle), scale(1 or 2 numbers).
-            let f = if name == "rotate" { alloc::format!("rotate({lv})") } else { alloc::format!("scale({})", words(lv).join(",")) };
-            let (fn_name, args) = f.strip_suffix(')').and_then(|f| f.split_once('(')).unwrap();
-            s.linear = if lv == "none" { None } else { linear_fn(fn_name, args).filter(|m| *m != IDENTITY) };
+        "rotate" => {
+            s.linear = if lv == "none" { None } else { linear_fn("rotate", lv).filter(|m| *m != IDENTITY) };
+        }
+        "scale" => {
+            if lv == "none" {
+                s.linear = None;
+            } else {
+                let mut iter = lv.split_ascii_whitespace();
+                let parse_s = |w: &str| {
+                    w.strip_suffix('%')
+                        .map_or_else(|| w.parse::<f32>().ok(), |p| p.parse::<f32>().ok().map(|p| p / 100.0))
+                        .filter(|x| x.is_finite())
+                };
+                s.linear = iter.next().and_then(parse_s).map(|x| {
+                    let y = iter.next().and_then(parse_s).unwrap_or(x);
+                    [x, 0.0, 0.0, y]
+                }).filter(|m| *m != IDENTITY);
+            }
         }
         "transform-origin" => {
             let w = words(lv);
@@ -4344,16 +5137,25 @@ fn apply_name_val(s: &mut Style, name: &str, v: &str, ctx: &Ctx, font_only: bool
                         }
                         // The translation part of a 2D or 3D matrix (unitless pixels).
                         "matrix" | "matrix3d" => {
-                            let n: Vec<f64> = args.split(',').filter_map(|a| a.trim().parse().ok()).collect();
-                            let (tx, ty) = match (fn_name, n.len()) { ("matrix", 6) => (n[4], n[5]), ("matrix3d", 16) => (n[12], n[13]), _ => (0.0, 0.0) };
-                            match (fn_name, n.len()) {
+                            let mut n = [0.0f64; 16];
+                            let mut cnt = 0usize;
+                            for part in args.split(',') {
+                                if let Ok(v) = part.trim().parse::<f64>() {
+                                    if v.is_finite() {
+                                        if cnt < 16 { n[cnt] = v; }
+                                        cnt += 1;
+                                    }
+                                }
+                            }
+                            let (tx, ty) = match (fn_name, cnt) { ("matrix", 6) => (n[4], n[5]), ("matrix3d", 16) => (n[12], n[13]), _ => (0.0, 0.0) };
+                            match (fn_name, cnt) {
                                 ("matrix", 6) => lin = mul(lin, [n[0] as f32, n[1] as f32, n[2] as f32, n[3] as f32]),
                                 ("matrix3d", 16) => lin = mul(lin, [n[0] as f32, n[1] as f32, n[4] as f32, n[5] as f32]),
                                 _ => {}
                             }
                             let z = ctx.zoom as f64 / 100.0;
-                            x = add(x, Some(Len::Px((tx * z) as i32)));
-                            y = add(y, Some(Len::Px((ty * z) as i32)));
+                            x = add(x, Some(Len::Px((tx * z).clamp(i32::MIN as f64, i32::MAX as f64) as i32)));
+                            y = add(y, Some(Len::Px((ty * z).clamp(i32::MIN as f64, i32::MAX as f64) as i32)));
                         }
                         _ => {}
                     }
@@ -4392,8 +5194,10 @@ fn apply_name_val(s: &mut Style, name: &str, v: &str, ctx: &Ctx, font_only: bool
                     "forwards" => a.fill_forwards = true,
                     "backwards" => a.fill_backwards = true,
                     "both" => { a.fill_forwards = true; a.fill_backwards = true; }
-                    t if timing(t).is_some() => a.timing = timing(t).unwrap(),
-                    _ => a.name = String::from(w.trim_matches(|c| c == '"' || c == '\'')),
+                    t => {
+                        if let Some(tm) = timing(t) { a.timing = tm; }
+                        else { a.name = String::from(w.trim_matches(|c| c == '"' || c == '\'')); }
+                    }
                 }
             }
             s.animation = (!a.name.is_empty() && a.duration_ms > 0).then_some(a);
@@ -4566,7 +5370,22 @@ fn font_shorthand(s: &mut Style, v: &str, ctx: &Ctx) {
     }
 }
 
-pub fn parse_color(v: &str) -> Option<u32> { parse_color_with(&v.trim().to_ascii_lowercase(), 0xFF00_0000) }
+pub fn parse_color(v: &str) -> Option<u32> {
+    let t = v.trim();
+    if !t.bytes().any(|b| b.is_ascii_uppercase()) {
+        return parse_color_with(t, 0xFF00_0000);
+    }
+    if t.len() <= 64 {
+        let mut buf = [0u8; 64];
+        for (dst, &src) in buf.iter_mut().zip(t.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(s) = core::str::from_utf8(&buf[..t.len()]) {
+            return parse_color_with(s, 0xFF00_0000);
+        }
+    }
+    parse_color_with(&t.to_ascii_lowercase(), 0xFF00_0000)
+}
 
 /// `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`/`rgba()`, `hsl()`, named colours,
 /// `transparent` and `currentcolor`; `v` must be lower case.
@@ -4577,24 +5396,42 @@ pub fn parse_color_with(v: &str, current: u32) -> Option<u32> {
         return Some(u32::from_be_bytes([a, r, g, b]));
     }
     if let Some(args) = v.strip_prefix("rgba(").or(v.strip_prefix("rgb(")).and_then(|r| r.strip_suffix(')')) {
-        let parts: Vec<&str> = args.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|p| !p.is_empty()).collect();
-        if parts.len() < 3 { return None; }
+        let mut parts = [""; 4];
+        let mut n = 0usize;
+        for p in args.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|p| !p.is_empty()) {
+            if n < 4 { parts[n] = p; }
+            n += 1;
+        }
+        if n < 3 { return None; }
         let chan = |p: &str| -> Option<u32> {
-            Some(if let Some(pct) = p.strip_suffix('%') { (css::parse_number(pct)? * 255 / 10000).clamp(0, 255) as u32 } else { (css::parse_number(p)? / 100).clamp(0, 255) as u32 })
+            Some(if let Some(pct) = p.strip_suffix('%') { (css::parse_number(pct)? as i64 * 255 / 10000).clamp(0, 255) as u32 } else { (css::parse_number(p)? / 100).clamp(0, 255) as u32 })
         };
-        let alpha = match parts.get(3) {
-            Some(a) => if let Some(pct) = a.strip_suffix('%') { (css::parse_number(pct)? * 255 / 10000).clamp(0, 255) as u32 } else { (css::parse_number(a)? * 255 / 100).clamp(0, 255) as u32 },
-            None => 255,
+        let alpha = if n >= 4 {
+            let a = parts[3];
+            if let Some(pct) = a.strip_suffix('%') { (css::parse_number(pct)? as i64 * 255 / 10000).clamp(0, 255) as u32 } else { (css::parse_number(a)? as i64 * 255 / 100).clamp(0, 255) as u32 }
+        } else {
+            255
         };
         return Some(alpha << 24 | chan(parts[0])? << 16 | chan(parts[1])? << 8 | chan(parts[2])?);
     }
     if let Some(args) = v.strip_prefix("hsla(").or(v.strip_prefix("hsl(")).and_then(|r| r.strip_suffix(')')) {
-        let parts: Vec<&str> = args.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|p| !p.is_empty()).collect();
-        if parts.len() < 3 { return None; }
+        let mut parts = [""; 4];
+        let mut n = 0usize;
+        for p in args.split(|c: char| c == ',' || c == '/' || c.is_whitespace()).filter(|p| !p.is_empty()) {
+            if n < 4 { parts[n] = p; }
+            n += 1;
+        }
+        if n < 3 { return None; }
         let h = css::parse_number(parts[0].trim_end_matches("deg"))? / 100;
         let s = css::parse_number(parts[1].trim_end_matches('%'))? / 100;
         let l = css::parse_number(parts[2].trim_end_matches('%'))? / 100;
-        let alpha = parts.get(3).and_then(|a| if let Some(p) = a.strip_suffix('%') { css::parse_number(p).map(|n| n * 255 / 10000) } else { css::parse_number(a).map(|n| n * 255 / 100) }).unwrap_or(255).clamp(0, 255) as u32;
+        let alpha = if n >= 4 {
+            let a = parts[3];
+            if let Some(p) = a.strip_suffix('%') { css::parse_number(p).map(|n| (n as i64 * 255 / 10000).clamp(0, 255)) } else { css::parse_number(a).map(|n| (n as i64 * 255 / 100).clamp(0, 255)) }
+                .unwrap_or(255) as u32
+        } else {
+            255
+        };
         let (r, g, b) = hsl(h.rem_euclid(360), s.clamp(0, 100), l.clamp(0, 100));
         return Some(alpha << 24 | r << 16 | g << 8 | b);
     }
