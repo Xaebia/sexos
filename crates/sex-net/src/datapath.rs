@@ -259,14 +259,17 @@ impl ZeroCopyPool {
 // Lock-Free SPSC Descriptor Ring
 // ============================================================================
 
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
 /// Lock-free single-producer single-consumer (SPSC) ring buffer.
 ///
 /// `N` MUST be a power of two >= 2. Usable capacity is `N - 1`.
 /// Safe for concurrent access by one producer thread/core and one consumer thread/core
 /// using `Acquire`/`Release` atomic ordering.
 pub struct SpscRing<T: Copy + Default, const N: usize> {
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    head: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicUsize>,
     buf: UnsafeCell<[T; N]>,
 }
 
@@ -281,8 +284,8 @@ impl<T: Copy + Default, const N: usize> SpscRing<T, N> {
     pub fn new() -> Self {
         let _ = Self::_VALID_N;
         Self {
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
+            head: CachePadded(AtomicUsize::new(0)),
+            tail: CachePadded(AtomicUsize::new(0)),
             buf: UnsafeCell::new([T::default(); N]),
         }
     }
@@ -294,78 +297,106 @@ impl<T: Copy + Default, const N: usize> SpscRing<T, N> {
 
     #[inline]
     pub fn len(&self) -> usize {
-        let tail = self.tail.load(Ordering::Acquire);
-        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let head = self.head.0.load(Ordering::Acquire);
         tail.wrapping_sub(head) & (N - 1)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.head.load(Ordering::Acquire) == self.tail.load(Ordering::Acquire)
+        self.head.0.load(Ordering::Acquire) == self.tail.0.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn is_full(&self) -> bool {
-        let tail = self.tail.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Relaxed);
         let next_tail = (tail + 1) & (N - 1);
-        next_tail == self.head.load(Ordering::Acquire)
+        next_tail == self.head.0.load(Ordering::Acquire)
     }
 
     /// Producer: push a single item without locking. Returns `Err(item)` if full.
     #[inline]
     pub fn try_push(&self, item: T) -> Result<(), T> {
-        let tail = self.tail.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Relaxed);
         let next_tail = (tail + 1) & (N - 1);
-        if next_tail == self.head.load(Ordering::Acquire) {
+        if next_tail == self.head.0.load(Ordering::Acquire) {
             return Err(item);
         }
         // SAFETY: Producer exclusively owns slot `tail` until `tail` is published via Release.
         unsafe {
-            (*self.buf.get())[tail] = item;
+            (self.buf.get() as *mut T).add(tail).write(item);
         }
-        self.tail.store(next_tail, Ordering::Release);
+        self.tail.0.store(next_tail, Ordering::Release);
         Ok(())
     }
 
     /// Consumer: pop a single item without locking. Returns `None` if empty.
     #[inline]
     pub fn try_pop(&self) -> Option<T> {
-        let head = self.head.load(Ordering::Relaxed);
-        if head == self.tail.load(Ordering::Acquire) {
+        let head = self.head.0.load(Ordering::Relaxed);
+        if head == self.tail.0.load(Ordering::Acquire) {
             return None;
         }
         // SAFETY: Consumer exclusively reads slot `head` after observing `tail` via Acquire.
-        let item = unsafe { (*self.buf.get())[head] };
+        let item = unsafe { (self.buf.get() as *const T).add(head).read() };
         let next_head = (head + 1) & (N - 1);
-        self.head.store(next_head, Ordering::Release);
+        self.head.0.store(next_head, Ordering::Release);
         Some(item)
     }
 
     /// Producer: push up to `items.len()` items in a batch. Returns count pushed.
     pub fn push_batch(&self, items: &[T]) -> usize {
-        let mut pushed = 0;
-        for &item in items {
-            if self.try_push(item).is_err() {
-                break;
-            }
-            pushed += 1;
+        if items.is_empty() {
+            return 0;
         }
-        pushed
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
+        let used = tail.wrapping_sub(head) & (N - 1);
+        let free = (N - 1) - used;
+        let count = items.len().min(free);
+        if count == 0 {
+            return 0;
+        }
+        let first = count.min(N - tail);
+        let second = count - first;
+        // SAFETY: Producer exclusively owns `[tail..tail+first)` and `[0..second)`
+        // because `used + count <= N - 1` guarantees no overlap with `[head..tail)`.
+        unsafe {
+            let base = self.buf.get() as *mut T;
+            core::ptr::copy_nonoverlapping(items.as_ptr(), base.add(tail), first);
+            if second > 0 {
+                core::ptr::copy_nonoverlapping(items.as_ptr().add(first), base, second);
+            }
+        }
+        self.tail.0.store((tail + count) & (N - 1), Ordering::Release);
+        count
     }
 
     /// Consumer: pop up to `out.len()` items into `out`. Returns count popped.
     pub fn pop_batch(&self, out: &mut [T]) -> usize {
-        let mut popped = 0;
-        for slot in out.iter_mut() {
-            match self.try_pop() {
-                Some(item) => {
-                    *slot = item;
-                    popped += 1;
-                }
-                None => break,
+        if out.is_empty() {
+            return 0;
+        }
+        let head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        let avail = tail.wrapping_sub(head) & (N - 1);
+        let count = out.len().min(avail);
+        if count == 0 {
+            return 0;
+        }
+        let first = count.min(N - head);
+        let second = count - first;
+        // SAFETY: Consumer exclusively reads `[head..head+first)` and `[0..second)`
+        // after observing `tail` via Acquire; `count <= avail` ensures all slots are initialized.
+        unsafe {
+            let base = self.buf.get() as *const T;
+            core::ptr::copy_nonoverlapping(base.add(head), out.as_mut_ptr(), first);
+            if second > 0 {
+                core::ptr::copy_nonoverlapping(base, out.as_mut_ptr().add(first), second);
             }
         }
-        popped
+        self.head.0.store((head + count) & (N - 1), Ordering::Release);
+        count
     }
 }
 
@@ -490,6 +521,84 @@ impl FlowTuple {
     }
 }
 
+/// Precomputed 4-bit nibble Toeplitz table for 36 input bytes (IPv6 5-tuple).
+/// Size: `36 * 2 * 16 * 4 = 4,608` bytes — fits in L1 data cache on every CPU.
+struct ToeplitzLut {
+    hi: [[u32; 16]; 36],
+    lo: [[u32; 16]; 36],
+}
+
+impl ToeplitzLut {
+    fn from_key(key: &[u8; 40]) -> Self {
+        let mut hi = [[0u32; 16]; 36];
+        let mut lo = [[0u32; 16]; 36];
+        let mut k = u32::from_be_bytes([key[0], key[1], key[2], key[3]]);
+        for i in 0..36 {
+            let w = ((k as u64) << 8) | (key[i + 4] as u64);
+            let k0 = (w >> 8) as u32;
+            let k1 = (w >> 7) as u32;
+            let k2 = (w >> 6) as u32;
+            let k3 = (w >> 5) as u32;
+            let k4 = (w >> 4) as u32;
+            let k5 = (w >> 3) as u32;
+            let k6 = (w >> 2) as u32;
+            let k7 = (w >> 1) as u32;
+            let mut n = 1usize;
+            while n < 16 {
+                let mut vh = 0u32;
+                let mut vl = 0u32;
+                if (n & 8) != 0 { vh ^= k0; vl ^= k4; }
+                if (n & 4) != 0 { vh ^= k1; vl ^= k5; }
+                if (n & 2) != 0 { vh ^= k2; vl ^= k6; }
+                if (n & 1) != 0 { vh ^= k3; vl ^= k7; }
+                hi[i][n] = vh;
+                lo[i][n] = vl;
+                n += 1;
+            }
+            k = w as u32;
+        }
+        Self { hi, lo }
+    }
+
+    #[inline]
+    fn hash_byte(&self, idx: usize, b: u8) -> u32 {
+        self.hi[idx][(b >> 4) as usize] ^ self.lo[idx][(b & 0x0f) as usize]
+    }
+
+    #[inline]
+    fn hash_tuple(&self, tuple: &FlowTuple) -> u32 {
+        let sp = tuple.src_port.to_be_bytes();
+        let dp = tuple.dst_port.to_be_bytes();
+        if tuple.is_v6 {
+            let mut r = 0u32;
+            for i in 0..16 {
+                r ^= self.hash_byte(i, tuple.src_ip[i]);
+            }
+            for i in 0..16 {
+                r ^= self.hash_byte(16 + i, tuple.dst_ip[i]);
+            }
+            r ^= self.hash_byte(32, sp[0])
+                ^ self.hash_byte(33, sp[1])
+                ^ self.hash_byte(34, dp[0])
+                ^ self.hash_byte(35, dp[1]);
+            r
+        } else {
+            self.hash_byte(0, tuple.src_ip[0])
+                ^ self.hash_byte(1, tuple.src_ip[1])
+                ^ self.hash_byte(2, tuple.src_ip[2])
+                ^ self.hash_byte(3, tuple.src_ip[3])
+                ^ self.hash_byte(4, tuple.dst_ip[0])
+                ^ self.hash_byte(5, tuple.dst_ip[1])
+                ^ self.hash_byte(6, tuple.dst_ip[2])
+                ^ self.hash_byte(7, tuple.dst_ip[3])
+                ^ self.hash_byte(8, sp[0])
+                ^ self.hash_byte(9, sp[1])
+                ^ self.hash_byte(10, dp[0])
+                ^ self.hash_byte(11, dp[1])
+        }
+    }
+}
+
 /// Compute standard 32-bit Toeplitz hash over `input` (up to 36 bytes) using a 40-byte key.
 pub fn toeplitz_hash(key: &[u8; 40], input: &[u8]) -> u32 {
     let mut result: u32 = 0;
@@ -497,17 +606,23 @@ pub fn toeplitz_hash(key: &[u8; 40], input: &[u8]) -> u32 {
     let mut next_byte_idx = 4usize;
 
     for &byte in input {
-        for bit in (0..8).rev() {
-            if ((byte >> bit) & 1) != 0 {
-                result ^= k;
-            }
-            let next_bit = if next_byte_idx < key.len() {
-                ((key[next_byte_idx] >> bit) & 1) as u32
-            } else {
-                0
-            };
-            k = (k << 1) | next_bit;
+        let next = if next_byte_idx < key.len() {
+            key[next_byte_idx] as u64
+        } else {
+            0
+        };
+        let w = ((k as u64) << 8) | next;
+        if byte != 0 {
+            result ^= ((w >> 8) as u32) & 0u32.wrapping_sub(((byte >> 7) & 1) as u32);
+            result ^= ((w >> 7) as u32) & 0u32.wrapping_sub(((byte >> 6) & 1) as u32);
+            result ^= ((w >> 6) as u32) & 0u32.wrapping_sub(((byte >> 5) & 1) as u32);
+            result ^= ((w >> 5) as u32) & 0u32.wrapping_sub(((byte >> 4) & 1) as u32);
+            result ^= ((w >> 4) as u32) & 0u32.wrapping_sub(((byte >> 3) & 1) as u32);
+            result ^= ((w >> 3) as u32) & 0u32.wrapping_sub(((byte >> 2) & 1) as u32);
+            result ^= ((w >> 2) as u32) & 0u32.wrapping_sub(((byte >> 1) & 1) as u32);
+            result ^= ((w >> 1) as u32) & 0u32.wrapping_sub((byte & 1) as u32);
         }
+        k = w as u32;
         next_byte_idx += 1;
     }
     result
@@ -533,29 +648,35 @@ pub fn rss_toeplitz(key: &[u8; 40], tuple: &FlowTuple) -> u32 {
 }
 
 /// Compute fast 32-bit FNV-1a RSS hash for a [`FlowTuple`].
+#[inline]
 pub fn rss_fnv1a(tuple: &FlowTuple) -> u32 {
     const FNV_BASIS: u32 = 0x811c_9dc5;
     const FNV_PRIME: u32 = 0x0100_0193;
     let mut h = FNV_BASIS;
-    let ip_len = if tuple.is_v6 { 16 } else { 4 };
-    for &b in &tuple.src_ip[..ip_len] {
-        h ^= b as u32;
-        h = h.wrapping_mul(FNV_PRIME);
+    if tuple.is_v6 {
+        for &b in &tuple.src_ip {
+            h = (h ^ b as u32).wrapping_mul(FNV_PRIME);
+        }
+        for &b in &tuple.dst_ip {
+            h = (h ^ b as u32).wrapping_mul(FNV_PRIME);
+        }
+    } else {
+        h = (h ^ tuple.src_ip[0] as u32).wrapping_mul(FNV_PRIME);
+        h = (h ^ tuple.src_ip[1] as u32).wrapping_mul(FNV_PRIME);
+        h = (h ^ tuple.src_ip[2] as u32).wrapping_mul(FNV_PRIME);
+        h = (h ^ tuple.src_ip[3] as u32).wrapping_mul(FNV_PRIME);
+        h = (h ^ tuple.dst_ip[0] as u32).wrapping_mul(FNV_PRIME);
+        h = (h ^ tuple.dst_ip[1] as u32).wrapping_mul(FNV_PRIME);
+        h = (h ^ tuple.dst_ip[2] as u32).wrapping_mul(FNV_PRIME);
+        h = (h ^ tuple.dst_ip[3] as u32).wrapping_mul(FNV_PRIME);
     }
-    for &b in &tuple.dst_ip[..ip_len] {
-        h ^= b as u32;
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    for b in tuple.src_port.to_be_bytes() {
-        h ^= b as u32;
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    for b in tuple.dst_port.to_be_bytes() {
-        h ^= b as u32;
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h ^= tuple.proto as u32;
-    h = h.wrapping_mul(FNV_PRIME);
+    let sp = tuple.src_port.to_be_bytes();
+    let dp = tuple.dst_port.to_be_bytes();
+    h = (h ^ sp[0] as u32).wrapping_mul(FNV_PRIME);
+    h = (h ^ sp[1] as u32).wrapping_mul(FNV_PRIME);
+    h = (h ^ dp[0] as u32).wrapping_mul(FNV_PRIME);
+    h = (h ^ dp[1] as u32).wrapping_mul(FNV_PRIME);
+    h = (h ^ tuple.proto as u32).wrapping_mul(FNV_PRIME);
     h
 }
 
@@ -622,7 +743,8 @@ impl Default for CoreLane {
 pub struct PerCoreLanes {
     lanes: Box<[CoreLane]>,
     algo: RssHashAlgo,
-    key: [u8; 40],
+    toeplitz_lut: Box<ToeplitzLut>,
+    pow2_mask: usize,
 }
 
 impl PerCoreLanes {
@@ -633,16 +755,18 @@ impl PerCoreLanes {
         for _ in 0..count {
             lanes.push(CoreLane::new());
         }
+        let pow2_mask = if count.is_power_of_two() { count - 1 } else { 0 };
         Self {
             lanes: lanes.into_boxed_slice(),
             algo,
-            key: SYMMETRIC_TOEPLITZ_KEY,
+            toeplitz_lut: Box::new(ToeplitzLut::from_key(&SYMMETRIC_TOEPLITZ_KEY)),
+            pow2_mask,
         }
     }
 
     /// Override the 40-byte Toeplitz RSS key.
     pub fn set_toeplitz_key(&mut self, key: [u8; 40]) {
-        self.key = key;
+        *self.toeplitz_lut = ToeplitzLut::from_key(&key);
     }
 
     pub fn num_cores(&self) -> usize {
@@ -650,17 +774,26 @@ impl PerCoreLanes {
     }
 
     /// Compute the RSS hash for `tuple`.
+    #[inline]
     pub fn hash_tuple(&self, tuple: &FlowTuple) -> u32 {
         match self.algo {
-            RssHashAlgo::Toeplitz => rss_toeplitz(&self.key, tuple),
+            RssHashAlgo::Toeplitz => self.toeplitz_lut.hash_tuple(tuple),
             RssHashAlgo::Fnv1a => rss_fnv1a(tuple),
         }
     }
 
     /// Map a 5-tuple to its target core lane index `0..num_cores`.
+    #[inline]
     pub fn route_core(&self, tuple: &FlowTuple) -> (usize, u32) {
         let h = self.hash_tuple(tuple);
-        ((h as usize) % self.lanes.len(), h)
+        let core = if self.lanes.len() == 1 {
+            0
+        } else if self.pow2_mask != 0 {
+            (h as usize) & self.pow2_mask
+        } else {
+            (h as usize) % self.lanes.len()
+        };
+        (core, h)
     }
 
     /// Enqueue a zero-copy RX buffer descriptor to the RSS-selected core lane.

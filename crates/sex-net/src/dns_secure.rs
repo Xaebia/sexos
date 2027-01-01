@@ -40,7 +40,52 @@ impl Mode {
 pub enum Error { Name, Reply, Status(u16), NoAddress }
 
 /// One lookup over a secure transport: the A question and, when `six`, the AAAA one.
-pub struct Lookup { mode: Mode, name: [u8; 255], len: usize, id: u16, six: bool, input: Vec<u8>, v4: Option<Option<[u8; 4]>>, v6: Option<Option<[u8; 16]>>, ttl: u32 }
+pub struct Lookup {
+    mode: Mode,
+    name: [u8; 255],
+    len: usize,
+    id: u16,
+    six: bool,
+    input: Vec<u8>,
+    read_pos: usize,
+    v4: Option<Option<[u8; 4]>>,
+    v6: Option<Option<[u8; 16]>>,
+    ttl: u32,
+}
+
+#[inline]
+fn find_crlfcrlf(b: &[u8]) -> Option<usize> {
+    if b.len() < 4 { return None; }
+    let mut i = 0usize;
+    let limit = b.len() - 3;
+    while i < limit {
+        let c = b[i + 3];
+        if c == b'\n' {
+            if b[i] == b'\r' && b[i + 1] == b'\n' && b[i + 2] == b'\r' {
+                return Some(i);
+            }
+            i += 2;
+        } else if c == b'\r' {
+            i += 1;
+        } else {
+            i += 4;
+        }
+    }
+    None
+}
+
+#[inline]
+fn push_usize_dec(out: &mut Vec<u8>, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 { break; }
+    }
+    out.extend_from_slice(&buf[idx..]);
+}
 
 impl Lookup {
     /// `id` should be fresh per lookup (odd; the AAAA question takes `id + 1`). DoH sends
@@ -49,27 +94,31 @@ impl Lookup {
         let mut name = [0u8; 255];
         let len = dns_wire::encode_name(host, &mut name).ok_or(Error::Name)?;
         let id = if matches!(mode, Mode::Https { .. }) { 1 } else { id | 1 };
-        Ok(Self { mode, name, len, id, six, input: Vec::new(), v4: None, v6: if six { None } else { Some(None) }, ttl: u32::MAX })
+        Ok(Self { mode, name, len, id, six, input: Vec::new(), read_pos: 0, v4: None, v6: if six { None } else { Some(None) }, ttl: u32::MAX })
     }
 
     pub fn mode(&self) -> Mode { self.mode }
     pub fn six(&self) -> bool { self.six }
 
-    fn question(&self, kind: u16) -> Vec<u8> {
-        let mut q = [0u8; dns_wire::MAX_BYTES];
+    fn encode_question(&self, kind: u16, buf: &mut [u8; dns_wire::MAX_BYTES]) -> usize {
         let id = if kind == dns_wire::A { self.id } else { self.id.wrapping_add(1) };
-        let n = dns_wire::query_type(id, &self.name[..self.len], kind, &mut q).unwrap_or(0);
-        let mut v = q[..n].to_vec();
-        if matches!(self.mode, Mode::Https { .. }) && n >= 2 { v[0] = 0; v[1] = 0; }
-        v
+        let n = dns_wire::query_type(id, &self.name[..self.len], kind, buf).unwrap_or(0);
+        if matches!(self.mode, Mode::Https { .. }) && n >= 2 { buf[0] = 0; buf[1] = 0; }
+        n
     }
 
     /// Everything to send in the TLS session, at once (both questions are pipelined).
     pub fn request(&self) -> Vec<u8> {
         let kinds: &[u16] = if self.six { &[dns_wire::A, dns_wire::AAAA] } else { &[dns_wire::A] };
-        let mut out = Vec::new();
+        let q_len = 12 + self.len + 4;
+        let per_frame = match self.mode {
+            Mode::Https { host, path, .. } => 116 + path.len() + host.len() + q_len,
+            _ => 2 + q_len,
+        };
+        let mut out = Vec::with_capacity(per_frame * kinds.len());
+        let mut q = [0u8; dns_wire::MAX_BYTES];
         for &kind in kinds {
-            let q = self.question(kind);
+            let n = self.encode_question(kind, &mut q);
             match self.mode {
                 Mode::Https { host, path, .. } => {
                     out.extend_from_slice(b"POST ");
@@ -77,12 +126,12 @@ impl Lookup {
                     out.extend_from_slice(b" HTTP/1.1\r\nHost: ");
                     out.extend_from_slice(host.as_bytes());
                     out.extend_from_slice(b"\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: ");
-                    out.extend_from_slice(alloc::format!("{}", q.len()).as_bytes());
+                    push_usize_dec(&mut out, n);
                     out.extend_from_slice(b"\r\n\r\n");
                 }
-                _ => out.extend_from_slice(&(q.len() as u16).to_be_bytes()),
+                _ => out.extend_from_slice(&(n as u16).to_be_bytes()),
             }
-            out.extend_from_slice(&q);
+            out.extend_from_slice(&q[..n]);
         }
         out
     }
@@ -90,11 +139,26 @@ impl Lookup {
     /// Bytes that came back. Gives the answers once every question has its reply;
     /// `Err(NoAddress)` when neither family has an address.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Option<Answers>, Error> {
+        if self.read_pos > 0 && self.read_pos == self.input.len() {
+            self.input.clear();
+            self.read_pos = 0;
+        }
         self.input.extend_from_slice(bytes);
         loop {
-            let Some((message, used)) = self.next_message()? else { break };
-            self.input.drain(..used);
-            self.answer(&message)?;
+            let Some((rel_start, rel_end, used)) = self.next_message_span()? else { break };
+            let abs_start = self.read_pos + rel_start;
+            let abs_end = self.read_pos + rel_end;
+            self.read_pos += used;
+            self.answer_span(abs_start, abs_end)?;
+        }
+        if self.read_pos == self.input.len() {
+            self.input.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= 4096 && self.read_pos * 2 >= self.input.len() {
+            let rem = self.input.len() - self.read_pos;
+            self.input.copy_within(self.read_pos.., 0);
+            self.input.truncate(rem);
+            self.read_pos = 0;
         }
         match (self.v4, self.v6) {
             (Some(v4), Some(v6)) if v4.is_none() && v6.is_none() => Err(Error::NoAddress),
@@ -106,15 +170,16 @@ impl Lookup {
     /// The shortest TTL of the answers, for the cache.
     pub fn ttl(&self) -> u32 { self.ttl }
 
-    fn next_message(&self) -> Result<Option<(Vec<u8>, usize)>, Error> {
-        let b = &self.input;
+    fn next_message_span(&self) -> Result<Option<(usize, usize, usize)>, Error> {
+        let b = &self.input[self.read_pos..];
         if !matches!(self.mode, Mode::Https { .. }) {
             if b.len() < 2 { return Ok(None); }
             let n = u16::from_be_bytes([b[0], b[1]]) as usize;
-            return Ok(b.get(2..2 + n).map(|m| (m.to_vec(), 2 + n)));
+            let total = 2 + n;
+            return if b.len() >= total { Ok(Some((2, total, total))) } else { Ok(None) };
         }
         // One HTTP/1.1 response with Content-Length.
-        let Some(end) = b.windows(4).position(|w| w == b"\r\n\r\n") else {
+        let Some(end) = find_crlfcrlf(b) else {
             return if b.len() > 16 * 1024 { Err(Error::Reply) } else { Ok(None) };
         };
         let head = core::str::from_utf8(&b[..end]).map_err(|_| Error::Reply)?;
@@ -129,26 +194,32 @@ impl Lookup {
             if n.eq_ignore_ascii_case("content-type") { kind_ok = v.eq_ignore_ascii_case("application/dns-message"); }
         }
         let length = length.ok_or(Error::Reply)?;
-        if b.len() < end + 4 + length { return Ok(None); }
+        let body_start = end + 4;
+        let total = body_start.checked_add(length).ok_or(Error::Reply)?;
+        if length > 65535 {
+            return if status != 200 { Err(Error::Status(status)) } else { Err(Error::Reply) };
+        }
+        if b.len() < total { return Ok(None); }
         if status != 200 { return Err(Error::Status(status)); }
-        if !kind_ok || length > 65535 { return Err(Error::Reply); }
-        Ok(Some((b[end + 4..end + 4 + length].to_vec(), end + 4 + length)))
+        if !kind_ok { return Err(Error::Reply); }
+        Ok(Some((body_start, total, total)))
     }
 
-    fn answer(&mut self, message: &[u8]) -> Result<(), Error> {
-        if message.len() < 12 { return Err(Error::Reply); }
+    fn answer_span(&mut self, start: usize, end: usize) -> Result<(), Error> {
+        if end.saturating_sub(start) < 12 { return Err(Error::Reply); }
         // DoH answers keep id 0; replies come in the order asked (HTTP/1.1 pipelining).
-        let id = u16::from_be_bytes([message[0], message[1]]);
+        let id = u16::from_be_bytes([self.input[start], self.input[start + 1]]);
         let kind = match &self.mode {
             Mode::Https { .. } => if self.v4.is_none() { dns_wire::A } else { dns_wire::AAAA },
             _ if id == self.id => dns_wire::A,
             _ if id == self.id.wrapping_add(1) && self.six => dns_wire::AAAA,
             _ => return Err(Error::Reply),
         };
-        let mut m = message.to_vec();
         let want = if kind == dns_wire::A { self.id } else { self.id.wrapping_add(1) };
-        m[..2].copy_from_slice(&want.to_be_bytes());
-        let found = match dns_wire::parse_type_tcp(want, &self.name[..self.len], kind, &m) {
+        if matches!(self.mode, Mode::Https { .. }) {
+            self.input[start..start + 2].copy_from_slice(&want.to_be_bytes());
+        }
+        let found = match dns_wire::parse_type_tcp(want, &self.name[..self.len], kind, &self.input[start..end]) {
             Ok(Some(f)) => { self.ttl = self.ttl.min(f.ttl); Some(f.address) }
             Ok(None) => return Err(Error::Reply),
             Err(_) => None,

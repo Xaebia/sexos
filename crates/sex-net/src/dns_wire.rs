@@ -41,27 +41,50 @@ pub enum Error {
 /// remain outside the datagram. A rejected zero ID leaves the buffer unchanged.
 pub fn query(id: u16, out: &mut [u8; MAX_BYTES]) -> Result<usize, Error> {
     if id == 0 { return Err(Error::InvalidId); }
-    out[..QUERY_BYTES].fill(0);
     out[..2].copy_from_slice(&id.to_be_bytes());
-    out[2] = 1; // RD; opcode QUERY, not a response.
-    out[5] = 1; // QDCOUNT=1.
+    out[2..12].copy_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     out[12..QUERY_BYTES].copy_from_slice(QUESTION);
     Ok(QUERY_BYTES)
 }
 
+/// 256-byte ASCII DNS label lookup table: 0 = invalid (including all bytes >= 0x7F and C0/C1),
+/// non-zero = lowercased valid label byte (`[a-z0-9_-]`).
+const DNS_LABEL_LOWER: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = b'0';
+    while i <= b'9' { t[i as usize] = i; i += 1; }
+    let mut i = b'a';
+    while i <= b'z' { t[i as usize] = i; i += 1; }
+    let mut i = b'A';
+    while i <= b'Z' { t[i as usize] = i + 32; i += 1; }
+    t[b'-' as usize] = b'-';
+    t[b'_' as usize] = b'_';
+    t
+};
+
 /// `host` as DNS labels, ending in the root label. None if it isn't a usable name.
 pub fn encode_name(host: &[u8], out: &mut [u8; MAX_NAME]) -> Option<usize> {
     if host.is_empty() || host.len() > 253 { return None; }
-    let mut at = 0;
-    for label in host.split(|b| *b == b'.') {
-        if label.is_empty() || label.len() > 63 { return None; }
-        if !label.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') { return None; }
-        out[at] = label.len() as u8;
-        for (i, b) in label.iter().enumerate() { out[at + 1 + i] = b.to_ascii_lowercase(); }
-        at += 1 + label.len();
+    let mut label_start = 0usize;
+    let mut label_len = 0usize;
+    for &b in host {
+        if b == b'.' {
+            if label_len == 0 || label_len > 63 { return None; }
+            out[label_start] = label_len as u8;
+            label_start += 1 + label_len;
+            label_len = 0;
+        } else {
+            let lower = DNS_LABEL_LOWER[b as usize];
+            if lower == 0 || label_len >= 63 { return None; }
+            label_len += 1;
+            out[label_start + label_len] = lower;
+        }
     }
-    out[at] = 0;
-    Some(at + 1)
+    if label_len == 0 { return None; }
+    out[label_start] = label_len as u8;
+    let root = label_start + 1 + label_len;
+    out[root] = 0;
+    Some(root + 1)
 }
 /// The same question as `query`, for any name already in wire form.
 pub fn query_name(id: u16, name: &[u8], out: &mut [u8; MAX_BYTES]) -> Result<usize, Error> { query_type(id, name, A, out) }
@@ -71,10 +94,8 @@ pub fn query_type(id: u16, name: &[u8], kind: u16, out: &mut [u8; MAX_BYTES]) ->
     if kind != A && kind != AAAA { return Err(Error::Unsupported); }
     let length = 12 + name.len() + 4;
     if length > MAX_BYTES { return Err(Error::Oversized); }
-    out[..length].fill(0);
     out[..2].copy_from_slice(&id.to_be_bytes());
-    out[2] = 1;
-    out[5] = 1;
+    out[2..12].copy_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     out[12..12 + name.len()].copy_from_slice(name);
     out[length - 4..length - 2].copy_from_slice(&kind.to_be_bytes());
     out[length - 2..length].copy_from_slice(&[0, 1]);
@@ -101,32 +122,47 @@ const MAX_RECORDS: usize = MAX_ANSWERS + MAX_EXTRA;
 const MAX_NAME: usize = 255;
 const MAX_HOPS: usize = 16;
 const MAX_CHAIN: usize = 8;
+const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
 #[derive(Clone, Copy)]
-struct Name { bytes: [u8; MAX_NAME], length: usize }
+struct Name { bytes: [u8; MAX_NAME], length: usize, hash: u64, canon: u16 }
 impl Name {
-    fn new() -> Self { Self { bytes: [0; MAX_NAME], length: 0 } }
+    fn new() -> Self { Self { bytes: [0; MAX_NAME], length: 0, hash: FNV_BASIS, canon: 0 } }
+    #[inline]
     fn same(&self, other: &Self) -> bool {
-        self.bytes[..self.length] == other.bytes[..other.length]
+        self.length == other.length
+            && self.hash == other.hash
+            && self.bytes[..self.length] == other.bytes[..other.length]
     }
 }
-struct Boundaries([u8; TCP_MAX_BYTES / 8]);
-impl Boundaries {
+struct Boundaries<const WORDS: usize>([u64; WORDS]);
+impl<const WORDS: usize> Boundaries<WORDS> {
+    #[inline]
+    fn new() -> Self { Self([0u64; WORDS]) }
+    #[inline]
     fn has(&self, offset: usize) -> bool {
-        offset < TCP_MAX_BYTES && self.0[offset / 8] & (1 << (offset % 8)) != 0
+        let word = offset >> 6;
+        word < WORDS && (self.0[word] & (1u64 << (offset & 63))) != 0
     }
+    #[inline]
     fn insert(&mut self, offset: usize) {
-        if offset < TCP_MAX_BYTES { self.0[offset / 8] |= 1 << (offset % 8); }
+        let word = offset >> 6;
+        if word < WORDS { self.0[word] |= 1u64 << (offset & 63); }
     }
 }
 /// Decode into one reused scratch. Only boundaries of *completed* prior names
 /// are registered; field bytes, label payload and the current name are excluded.
 /// Each physical pointer is backward, each name has ≤16 jumps and ≤255 expanded
-/// wire bytes. The loop has a separate255+16 step cap, independent of input.
-fn name(bytes: &[u8], start: usize, known: &mut Boundaries, register: bool, out: &mut Name) -> Result<usize, Error> {
+/// wire bytes. The loop has a separate 255+16 step cap, independent of input.
+fn name<const W: usize>(bytes: &[u8], start: usize, known: &mut Boundaries<W>, register: bool, out: &mut Name) -> Result<usize, Error> {
     out.length = 0;
+    let mut h = FNV_BASIS;
     let mut cursor = start;
     let mut end = None;
     let mut hops = 0;
+    let mut canon = start as u16;
+    let mut seen_label = false;
     for _ in 0..MAX_NAME + MAX_HOPS {
         let tag = *bytes.get(cursor).ok_or(Error::Truncated)?;
         match tag & 0xC0 {
@@ -137,20 +173,27 @@ fn name(bytes: &[u8], start: usize, known: &mut Boundaries, register: bool, out:
                 if hops > MAX_HOPS { return Err(Error::Unsupported); }
                 if end.is_none() { end = Some(cursor + 2); }
                 cursor = target;
+                if !seen_label { canon = target as u16; }
             },
             0 => {
+                if !seen_label { canon = cursor as u16; seen_label = true; }
                 let length = tag as usize;
                 let expanded = out.length.checked_add(1 + length).ok_or(Error::Malformed)?;
                 if expanded > MAX_NAME { return Err(Error::Malformed); }
                 let mut next = cursor + 1;
                 let label = take(bytes, &mut next, length)?;
                 out.bytes[out.length] = tag;
-                for (target, source) in out.bytes[out.length+1..expanded].iter_mut().zip(label) {
-                    *target = source.to_ascii_lowercase();
+                h = (h ^ tag as u64).wrapping_mul(FNV_PRIME);
+                for (target, &source) in out.bytes[out.length + 1..expanded].iter_mut().zip(label) {
+                    let lc = source.to_ascii_lowercase();
+                    *target = lc;
+                    h = (h ^ lc as u64).wrapping_mul(FNV_PRIME);
                 }
                 out.length = expanded;
                 cursor = next;
                 if length == 0 {
+                    out.hash = h;
+                    out.canon = canon;
                     let end = end.unwrap_or(cursor);
                     if register {
                         let mut physical = start;
@@ -170,16 +213,36 @@ fn name(bytes: &[u8], start: usize, known: &mut Boundaries, register: bool, out:
     Err(Error::Malformed)
 }
 #[derive(Clone, Copy)]
-struct Record { owner: u16, data: u16, kind: u16, ttl: u32 }
-impl Record { const EMPTY: Self = Self { owner: 0, data: 0, kind: 0, ttl: 0 }; }
+struct Record {
+    owner: u16,
+    owner_canon: u16,
+    owner_len: u16,
+    owner_hash: u64,
+    data: u16,
+    data_canon: u16,
+    data_len: u16,
+    data_hash: u64,
+    kind: u16,
+    ttl: u32,
+}
+impl Record {
+    const EMPTY: Self = Self {
+        owner: 0, owner_canon: 0, owner_len: 0, owner_hash: 0,
+        data: 0, data_canon: 0, data_len: 0, data_hash: 0,
+        kind: 0, ttl: 0,
+    };
+}
 fn ttl(bytes: &[u8]) -> u32 {
     let value = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     if value & 0x8000_0000 != 0 { 0 } else { value }
 }
 /// `wanted` is the question's type: an AAAA question takes AAAA answers.
-fn read_record(bytes: &[u8], cursor: &mut usize, known: &mut Boundaries, answer: bool, wanted: u16, scratch: &mut Name) -> Result<Record, Error> {
+fn read_record<const W: usize>(bytes: &[u8], cursor: &mut usize, known: &mut Boundaries<W>, answer: bool, wanted: u16, scratch: &mut Name) -> Result<Record, Error> {
     let owner = *cursor;
     *cursor = name(bytes, owner, known, true, scratch)?;
+    let owner_canon = scratch.canon;
+    let owner_len = scratch.length as u16;
+    let owner_hash = scratch.hash;
     let fields = take(bytes, cursor, 10)?;
     let kind = u16::from_be_bytes([fields[0], fields[1]]);
     // RFC 6891 §6.1.2: EDNS0 OPT encodes UDP payload size in CLASS and extended RCODE/flags in TTL.
@@ -189,12 +252,20 @@ fn read_record(bytes: &[u8], cursor: &mut usize, known: &mut Boundaries, answer:
     let end = data.checked_add(length).ok_or(Error::Malformed)?;
     if kind == 1 && length != 4 || kind == 28 && (!answer || wanted == AAAA) && length != 16 { return Err(Error::Malformed); }
     if end > bytes.len() { return Err(Error::Truncated); }
+    let mut data_canon = 0u16;
+    let mut data_len = 0u16;
+    let mut data_hash = 0u64;
     match kind {
         1 => if length != 4 { return Err(Error::Malformed); },
         5 | 2 if kind == 5 || !answer => {
             if name(bytes, data, known, true, scratch)? != end { return Err(Error::Malformed); }
+            if kind == 5 {
+                data_canon = scratch.canon;
+                data_len = scratch.length as u16;
+                data_hash = scratch.hash;
+            }
         },
-        6 if !answer => { // SOA: two domain names and five32-bit integers.
+        6 if !answer => { // SOA: two domain names and five 32-bit integers.
             let next = name(bytes, data, known, true, scratch)?;
             let next = name(bytes, next, known, true, scratch)?;
             if next.checked_add(20) != Some(end) { return Err(Error::Malformed); }
@@ -204,45 +275,115 @@ fn read_record(bytes: &[u8], cursor: &mut usize, known: &mut Boundaries, answer:
         _ => return Err(Error::Unsupported),
     }
     *cursor = end;
-    Ok(Record { owner: owner as u16, data: data as u16, kind, ttl: if kind == OPT { 0 } else { ttl(&fields[4..8]) } })
+    Ok(Record {
+        owner: owner as u16,
+        owner_canon,
+        owner_len,
+        owner_hash,
+        data: data as u16,
+        data_canon,
+        data_len,
+        data_hash,
+        kind,
+        ttl: if kind == OPT { 0 } else { ttl(&fields[4..8]) },
+    })
 }
 /// Check aliases across all accepted sections, including unrelated names. Each
-/// pair is visited once; duplicate CNAMEs may agree but cannot conflict or own
-/// any other supported data (RFC2181§10; DNSSEC exception types unsupported).
-/// Every alias graph walk is ≤4 links, each scan ≤16 records. No recursion, heap,
-/// per-record full-name copies or unbounded name/pointer traversal is used.
-fn validate_aliases(bytes: &[u8], records: &[Record], known: &mut Boundaries, left: &mut Name, right: &mut Name) -> Result<(), Error> {
-    for (index, a) in records.iter().enumerate() {
-        for b in &records[index+1..] {
-            if a.kind != 5 && b.kind != 5 { continue; }
-            name(bytes, a.owner as usize, known, false, left)?;
-            name(bytes, b.owner as usize, known, false, right)?;
-            if !left.same(right) { continue; }
-            if a.kind != b.kind { return Err(Error::Malformed); }
-            name(bytes, a.data as usize, known, false, left)?;
+/// pair involving a CNAME is checked; duplicate CNAMEs may agree but cannot
+/// conflict or own any other supported data (RFC2181§10). Precomputed hashes
+/// and canonical compression offsets skip non-matching pairs in O(1), while
+/// every potential match is verified byte-for-byte with `name()`.
+fn validate_aliases<const W: usize>(
+    bytes: &[u8],
+    records: &[Record],
+    cnames: &[u8],
+    known: &mut Boundaries<W>,
+    left: &mut Name,
+    right: &mut Name,
+) -> Result<(), Error> {
+    if cnames.is_empty() {
+        return Ok(());
+    }
+    for &ci in cnames {
+        let a_idx = ci as usize;
+        let a = &records[a_idx];
+        // 0 = empty, 1 = a.owner in `left`, 2 = a.data in `left`
+        let mut left_state = 0u8;
+        for (b_idx, b) in records.iter().enumerate() {
+            if b_idx == a_idx { continue; }
+            // Visit CNAME-vs-CNAME pairs once (a_idx < b_idx).
+            if b.kind == 5 && b_idx < a_idx { continue; }
+            if a.owner_hash != b.owner_hash || a.owner_len != b.owner_len { continue; }
+            let same_owner = if a.owner_canon == b.owner_canon {
+                true
+            } else {
+                if left_state != 1 {
+                    name(bytes, a.owner as usize, known, false, left)?;
+                    left_state = 1;
+                }
+                name(bytes, b.owner as usize, known, false, right)?;
+                left.same(right)
+            };
+            if !same_owner { continue; }
+            if b.kind != 5 { return Err(Error::Malformed); }
+            // Both are CNAMEs with the same owner: targets must agree.
+            if a.data_canon == b.data_canon { continue; }
+            if a.data_hash != b.data_hash || a.data_len != b.data_len {
+                return Err(Error::Malformed);
+            }
+            if left_state != 2 {
+                name(bytes, a.data as usize, known, false, left)?;
+                left_state = 2;
+            }
             name(bytes, b.data as usize, known, false, right)?;
             if !left.same(right) { return Err(Error::Malformed); }
         }
     }
-    for record in records.iter().filter(|r| r.kind == 5) {
-        name(bytes, record.owner as usize, known, false, left)?;
-        let mut visited = [0u16; MAX_CHAIN + 1];
-        visited[0] = record.owner;
+    for &ci in cnames {
+        let record = &records[ci as usize];
+        let mut cur_hash = record.owner_hash;
+        let mut cur_len = record.owner_len;
+        let mut cur_canon = record.owner_canon;
+        let mut left_loaded = false;
+        let mut visited = [(0u16, 0u16, 0u16, 0u64); MAX_CHAIN + 1];
+        visited[0] = (record.owner, record.owner_canon, record.owner_len, record.owner_hash);
         for depth in 0..=MAX_CHAIN {
-            let mut target = None;
-            for candidate in records.iter().filter(|r| r.kind == 5) {
-                name(bytes, candidate.owner as usize, known, false, right)?;
-                if left.same(right) { target = Some(candidate.data); break; }
+            let mut target: Option<&Record> = None;
+            for &cj in cnames {
+                let candidate = &records[cj as usize];
+                if candidate.owner_hash != cur_hash || candidate.owner_len != cur_len { continue; }
+                let matched = if candidate.owner_canon == cur_canon {
+                    true
+                } else {
+                    if !left_loaded {
+                        name(bytes, visited[depth].0 as usize, known, false, left)?;
+                        left_loaded = true;
+                    }
+                    name(bytes, candidate.owner as usize, known, false, right)?;
+                    left.same(right)
+                };
+                if matched {
+                    target = Some(candidate);
+                    break;
+                }
             }
-            let Some(target) = target else { break; };
+            let Some(cand) = target else { break; };
             if depth == MAX_CHAIN { return Err(Error::Unsupported); }
-            name(bytes, target as usize, known, false, right)?;
-            core::mem::swap(left, right);
-            for previous in &visited[..=depth] {
-                name(bytes, *previous as usize, known, false, right)?;
+            cur_hash = cand.data_hash;
+            cur_len = cand.data_len;
+            cur_canon = cand.data_canon;
+            left_loaded = false;
+            for &(prev_off, prev_canon, prev_len, prev_hash) in &visited[..=depth] {
+                if prev_hash != cur_hash || prev_len != cur_len { continue; }
+                if prev_canon == cur_canon { return Err(Error::Malformed); }
+                if !left_loaded {
+                    name(bytes, cand.data as usize, known, false, left)?;
+                    left_loaded = true;
+                }
+                name(bytes, prev_off as usize, known, false, right)?;
                 if left.same(right) { return Err(Error::Malformed); }
             }
-            visited[depth+1] = target;
+            visited[depth + 1] = (cand.data, cur_canon, cur_len, cur_hash);
         }
     }
     Ok(())
@@ -263,13 +404,13 @@ pub fn has_tc_flag(response: &[u8]) -> bool {
 }
 /// The same strict parse for a `query_type` question of `kind`: its answer's address.
 pub fn parse_type(expected_id: u16, wanted: &[u8], kind: u16, response: &[u8]) -> Result<Option<Found>, Error> {
-    parse_type_limit(expected_id, wanted, kind, response, MAX_BYTES)
+    parse_type_limit::<{ MAX_BYTES / 64 }>(expected_id, wanted, kind, response, MAX_BYTES)
 }
 /// Strict parse for TCP/DoT/DoH DNS messages up to [`TCP_MAX_BYTES`] (4096 bytes).
 pub fn parse_type_tcp(expected_id: u16, wanted: &[u8], kind: u16, response: &[u8]) -> Result<Option<Found>, Error> {
-    parse_type_limit(expected_id, wanted, kind, response, TCP_MAX_BYTES)
+    parse_type_limit::<{ TCP_MAX_BYTES / 64 }>(expected_id, wanted, kind, response, TCP_MAX_BYTES)
 }
-fn parse_type_limit(expected_id: u16, wanted: &[u8], kind: u16, response: &[u8], max_bytes: usize) -> Result<Option<Found>, Error> {
+fn parse_type_limit<const W: usize>(expected_id: u16, wanted: &[u8], kind: u16, response: &[u8], max_bytes: usize) -> Result<Option<Found>, Error> {
     if kind != A && kind != AAAA { return Err(Error::Unsupported); }
     if expected_id == 0 { return Err(Error::InvalidId); }
     if response.len() > max_bytes { return Err(Error::Oversized); }
@@ -278,10 +419,13 @@ fn parse_type_limit(expected_id: u16, wanted: &[u8], kind: u16, response: &[u8],
     if id == 0 { return Err(Error::InvalidId); }
     if id != expected_id { return Ok(None); }
     if u16_at(response, 4)? != 1 { return Err(Error::Malformed); }
-    let mut known = Boundaries([0; TCP_MAX_BYTES / 8]);
+    let mut known = Boundaries::<W>::new();
     let mut current = Name::new();
     let mut scratch = Name::new();
     let mut cursor = name(response, 12, &mut known, true, &mut current)?;
+    let q_hash = current.hash;
+    let q_len = current.length as u16;
+    let q_canon = current.canon;
     let question_tail = take(response, &mut cursor, 4)?;
     if !current.bytes[..current.length].eq_ignore_ascii_case(wanted) || question_tail[..2] != kind.to_be_bytes() || question_tail[2..] != [0, 1] { return Ok(None); }
     let flags = u16_at(response, 2)?;
@@ -295,33 +439,62 @@ fn parse_type_limit(expected_id: u16, wanted: &[u8], kind: u16, response: &[u8],
     if answers > MAX_ANSWERS || authority + additional > MAX_EXTRA { return Err(Error::Unsupported); }
     let count = answers + authority + additional;
     let mut records = [Record::EMPTY; MAX_RECORDS];
+    let mut cnames = [0u8; MAX_RECORDS];
+    let mut cname_count = 0usize;
     for (index, record) in records[..count].iter_mut().enumerate() {
-        *record = read_record(response, &mut cursor, &mut known, index < answers, kind, &mut scratch)?;
+        let rec = read_record(response, &mut cursor, &mut known, index < answers, kind, &mut scratch)?;
+        if rec.kind == 5 {
+            cnames[cname_count] = index as u8;
+            cname_count += 1;
+        }
+        *record = rec;
     }
     if cursor != response.len() { return Err(Error::Malformed); }
-    validate_aliases(response, &records[..count], &mut known, &mut current, &mut scratch)?;
-    // Alias validation reuses both scratch names; restart from the bound question.
-    name(response, 12, &mut known, false, &mut current)?;
+    let mut cur_loaded = true;
+    if cname_count > 0 {
+        validate_aliases(response, &records[..count], &cnames[..cname_count], &mut known, &mut current, &mut scratch)?;
+        cur_loaded = false;
+    }
+    let mut cur_off = 12usize;
+    let mut cur_hash = q_hash;
+    let mut cur_len = q_len;
+    let mut cur_canon = q_canon;
     let mut minimum = u32::MAX;
+    let n = if kind == A { 4 } else { 16 };
     for depth in 0..=MAX_CHAIN {
         let mut address = None;
-        let mut alias = None;
+        let mut alias: Option<&Record> = None;
         for record in &records[..answers] {
-            name(response, record.owner as usize, &mut known, false, &mut scratch)?;
-            if !current.same(&scratch) { continue; }
+            if record.owner_hash != cur_hash || record.owner_len != cur_len { continue; }
+            let matched = if record.owner_canon == cur_canon {
+                true
+            } else {
+                if !cur_loaded {
+                    name(response, cur_off, &mut known, false, &mut current)?;
+                    cur_loaded = true;
+                }
+                name(response, record.owner as usize, &mut known, false, &mut scratch)?;
+                current.same(&scratch)
+            };
+            if !matched { continue; }
             minimum = minimum.min(record.ttl);
             if record.kind == kind && address.is_none() {
-                let n = if kind == A { 4 } else { 16 };
                 let mut a = [0u8; 16];
-                a[..n].copy_from_slice(&response[record.data as usize..record.data as usize + n]);
+                let d = record.data as usize;
+                a[..n].copy_from_slice(&response[d..d + n]);
                 address = Some(a);
-            } else if record.kind == 5 { alias = Some(record.data); }
+            } else if record.kind == 5 {
+                alias = Some(record);
+            }
         }
         if let Some(address) = address { return Ok(Some(Found { kind, address, ttl: minimum })); }
-        let Some(alias) = alias else { return Err(Error::NoAnswer); };
+        let Some(alias_rec) = alias else { return Err(Error::NoAnswer); };
         if depth == MAX_CHAIN { return Err(Error::Unsupported); }
-        name(response, alias as usize, &mut known, false, &mut scratch)?;
-        core::mem::swap(&mut current, &mut scratch);
+        cur_off = alias_rec.data as usize;
+        cur_hash = alias_rec.data_hash;
+        cur_len = alias_rec.data_len;
+        cur_canon = alias_rec.data_canon;
+        cur_loaded = false;
     }
     Err(Error::NoAnswer)
 }

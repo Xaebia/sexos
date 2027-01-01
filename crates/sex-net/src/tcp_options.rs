@@ -83,16 +83,23 @@ pub struct WindowScaleState {
 impl WindowScaleState {
     /// Compute the smallest shift `0..=14` capable of representing `buffer_bytes`
     /// inside a 16-bit TCP window field (`65535 << shift >= buffer_bytes`).
+    #[inline]
     pub const fn compute_shift(buffer_bytes: usize) -> u8 {
-        let mut shift: u8 = 0;
-        while shift < MAX_WINDOW_SCALE {
-            let max_wnd = (u16::MAX as usize) << (shift as usize);
-            if max_wnd >= buffer_bytes {
-                break;
-            }
+        if buffer_bytes <= u16::MAX as usize {
+            return 0;
+        }
+        if buffer_bytes >= (u16::MAX as usize) << (MAX_WINDOW_SCALE as usize) {
+            return MAX_WINDOW_SCALE;
+        }
+        let mut shift = (usize::BITS - 16 - buffer_bytes.leading_zeros()) as u8;
+        if ((u16::MAX as usize) << (shift as usize)) < buffer_bytes {
             shift += 1;
         }
-        shift
+        if shift > MAX_WINDOW_SCALE {
+            MAX_WINDOW_SCALE
+        } else {
+            shift
+        }
     }
 
     /// Create window scaling state sized for a local receive buffer of `buffer_bytes`.
@@ -387,14 +394,16 @@ pub fn parse_tcp_options(opts: &[u8]) -> ParsedTcpOptions {
 /// segment, per RFC 2018 Section 4).
 #[derive(Clone, Debug)]
 pub struct SackScoreboard {
-    blocks: [Option<SackBlock>; SCOREBOARD_CAPACITY],
+    blocks: [SackBlock; SCOREBOARD_CAPACITY],
     len: usize,
 }
 
 impl SackScoreboard {
+    const EMPTY_BLOCK: SackBlock = SackBlock { left: 0, right: 0 };
+
     pub const fn new() -> Self {
         Self {
-            blocks: [None; SCOREBOARD_CAPACITY],
+            blocks: [Self::EMPTY_BLOCK; SCOREBOARD_CAPACITY],
             len: 0,
         }
     }
@@ -408,7 +417,6 @@ impl SackScoreboard {
     }
 
     pub fn clear(&mut self) {
-        self.blocks = [None; SCOREBOARD_CAPACITY];
         self.len = 0;
     }
 
@@ -432,26 +440,22 @@ impl SackScoreboard {
         };
 
         // Coalesce with all overlapping/adjacent existing blocks and compact the remainder.
-        let mut remaining = [None; SCOREBOARD_CAPACITY];
+        let mut remaining = [Self::EMPTY_BLOCK; SCOREBOARD_CAPACITY];
         let mut rem_len = 0usize;
         for i in 0..self.len {
-            if let Some(existing) = self.blocks[i] {
-                if merged.overlaps_or_adjacent(&existing) {
-                    merged = merged.merge(&existing);
-                } else {
-                    remaining[rem_len] = Some(existing);
-                    rem_len += 1;
-                }
+            let existing = self.blocks[i];
+            if merged.overlaps_or_adjacent(&existing) {
+                merged = merged.merge(&existing);
+            } else {
+                remaining[rem_len] = existing;
+                rem_len += 1;
             }
         }
 
         // Place the newly merged block at index 0 (most recent), evicting the oldest if full.
         let keep = rem_len.min(SCOREBOARD_CAPACITY - 1);
-        self.blocks = [None; SCOREBOARD_CAPACITY];
-        self.blocks[0] = Some(merged);
-        for i in 0..keep {
-            self.blocks[i + 1] = remaining[i];
-        }
+        self.blocks[0] = merged;
+        self.blocks[1..1 + keep].copy_from_slice(&remaining[..keep]);
         self.len = keep + 1;
         true
     }
@@ -461,28 +465,28 @@ impl SackScoreboard {
     /// Any scoreboard blocks that now overlap or adjoin `rcv_nxt` are consumed and
     /// extend `rcv_nxt` forward. Returns the new contiguous `rcv_nxt`.
     pub fn advance_rcv_nxt(&mut self, mut rcv_nxt: u32) -> u32 {
+        if self.len == 0 {
+            return rcv_nxt;
+        }
         loop {
             let mut extended = false;
-            let mut next_blocks = [None; SCOREBOARD_CAPACITY];
-            let mut next_len = 0usize;
+            let mut write = 0usize;
             for i in 0..self.len {
-                if let Some(b) = self.blocks[i] {
-                    if seq_le(b.right, rcv_nxt) {
-                        // Completely covered by rcv_nxt; drop.
-                        extended = true;
-                    } else if seq_le(b.left, rcv_nxt) {
-                        // Contiguous with rcv_nxt; consume and extend.
-                        rcv_nxt = b.right;
-                        extended = true;
-                    } else {
-                        next_blocks[next_len] = Some(b);
-                        next_len += 1;
-                    }
+                let b = self.blocks[i];
+                if seq_le(b.right, rcv_nxt) {
+                    // Completely covered by rcv_nxt; drop.
+                    extended = true;
+                } else if seq_le(b.left, rcv_nxt) {
+                    // Contiguous with rcv_nxt; consume and extend.
+                    rcv_nxt = b.right;
+                    extended = true;
+                } else {
+                    self.blocks[write] = b;
+                    write += 1;
                 }
             }
-            self.blocks = next_blocks;
-            self.len = next_len;
-            if !extended {
+            self.len = write;
+            if !extended || self.len == 0 {
                 break;
             }
         }
@@ -491,23 +495,16 @@ impl SackScoreboard {
 
     /// Fill `out` with up to 4 SACK blocks ordered by recency (RFC 2018 §4).
     pub fn blocks_for_ack(&self, out: &mut [SackBlock; MAX_SACK_BLOCKS]) -> usize {
-        let mut n = 0;
-        for i in 0..self.len.min(MAX_SACK_BLOCKS) {
-            if let Some(b) = self.blocks[i] {
-                out[n] = b;
-                n += 1;
-            }
-        }
+        let n = self.len.min(MAX_SACK_BLOCKS);
+        out[..n].copy_from_slice(&self.blocks[..n]);
         n
     }
 
     /// Total out-of-order bytes currently tracked in the scoreboard.
     pub fn total_bytes(&self) -> u32 {
         let mut total = 0u32;
-        for i in 0..self.len {
-            if let Some(b) = self.blocks[i] {
-                total = total.saturating_add(b.len());
-            }
+        for b in &self.blocks[..self.len] {
+            total = total.saturating_add(b.len());
         }
         total
     }
@@ -533,6 +530,14 @@ struct SentSegment {
 }
 
 impl SentSegment {
+    const EMPTY: Self = Self {
+        seq: 0,
+        len: 0,
+        sacked: false,
+        retransmitted: false,
+        lost: false,
+    };
+
     #[inline]
     const fn end(&self) -> u32 {
         self.seq.wrapping_add(self.len)
@@ -566,7 +571,7 @@ pub struct SackSenderTracker {
     pub dup_acks: u32,
     pub dup_thresh: u32,
     pub mss: u32,
-    segments: [Option<SentSegment>; SENDER_SCOREBOARD_CAPACITY],
+    segments: [SentSegment; SENDER_SCOREBOARD_CAPACITY],
     len: usize,
 }
 
@@ -580,7 +585,7 @@ impl SackSenderTracker {
             dup_acks: 0,
             dup_thresh: DEFAULT_DUP_THRESH,
             mss: if mss == 0 { 1460 } else { mss },
-            segments: [None; SENDER_SCOREBOARD_CAPACITY],
+            segments: [SentSegment::EMPTY; SENDER_SCOREBOARD_CAPACITY],
             len: 0,
         }
     }
@@ -602,19 +607,13 @@ impl SackSenderTracker {
             retransmitted: false,
             lost: false,
         };
-        // Keep segments ordered by sequence number for fast O(N) scanning.
+        // Fast path: in-order append at tail (common case).
         let mut pos = self.len;
-        while pos > 0 {
-            if let Some(prev) = self.segments[pos - 1] {
-                if seq_lt(entry.seq, prev.seq) {
-                    self.segments[pos] = self.segments[pos - 1];
-                    pos -= 1;
-                    continue;
-                }
-            }
-            break;
+        while pos > 0 && seq_lt(entry.seq, self.segments[pos - 1].seq) {
+            self.segments[pos] = self.segments[pos - 1];
+            pos -= 1;
         }
-        self.segments[pos] = Some(entry);
+        self.segments[pos] = entry;
         self.len += 1;
         true
     }
@@ -634,21 +633,17 @@ impl SackSenderTracker {
 
             let mut write = 0usize;
             for i in 0..self.len {
-                if let Some(mut seg) = self.segments[i] {
-                    if seq_le(seg.end(), ack) {
-                        continue;
-                    }
-                    if seq_lt(seg.seq, ack) {
-                        let trim = ack.wrapping_sub(seg.seq);
-                        seg.seq = ack;
-                        seg.len = seg.len.saturating_sub(trim);
-                    }
-                    self.segments[write] = Some(seg);
-                    write += 1;
+                let mut seg = self.segments[i];
+                if seq_le(seg.end(), ack) {
+                    continue;
                 }
-            }
-            for i in write..self.len {
-                self.segments[i] = None;
+                if seq_lt(seg.seq, ack) {
+                    let trim = ack.wrapping_sub(seg.seq);
+                    seg.seq = ack;
+                    seg.len = seg.len.saturating_sub(trim);
+                }
+                self.segments[write] = seg;
+                write += 1;
             }
             self.len = write;
         } else if ack == self.snd_una && self.len > 0 {
@@ -656,12 +651,12 @@ impl SackSenderTracker {
         }
 
         // 2. Mark segments covered by SACK blocks.
-        for block in sack_blocks {
-            if !seq_lt(block.left, block.right) {
-                continue;
-            }
-            for i in 0..self.len {
-                if let Some(seg) = self.segments[i].as_mut() {
+        if self.len > 0 {
+            for block in sack_blocks {
+                if !seq_lt(block.left, block.right) {
+                    continue;
+                }
+                for seg in &mut self.segments[..self.len] {
                     if !seg.sacked && seq_le(block.left, seg.seq) && seq_ge(block.right, seg.end())
                     {
                         seg.sacked = true;
@@ -672,36 +667,40 @@ impl SackSenderTracker {
             }
         }
 
-        // 3. RFC 6675 IsLost(seq): an unsacked segment is lost if at least `dup_thresh`
-        //    higher-sequence segments are SACKed, or at least `dup_thresh * mss` bytes
-        //    with higher sequence numbers are SACKed.
+        // 3. Single reverse-order O(N) pass for RFC 6675 IsLost(seq), lost count,
+        //    oldest unsacked index, and pipe estimation.
+        let dup_bytes_thresh = self.dup_thresh.saturating_mul(self.mss);
+        let mut sacked_segs_above = 0u32;
+        let mut sacked_bytes_above = 0u32;
         let mut lost_segments = 0usize;
-        for i in 0..self.len {
-            let Some(seg) = self.segments[i] else {
-                continue;
-            };
+        let mut oldest_unsacked: Option<usize> = None;
+        let mut pipe = 0u32;
+
+        for i in (0..self.len).rev() {
+            let seg = &mut self.segments[i];
             if seg.sacked {
+                sacked_segs_above += 1;
+                sacked_bytes_above = sacked_bytes_above.saturating_add(seg.len);
                 continue;
             }
-            let mut sacked_segs_above = 0u32;
-            let mut sacked_bytes_above = 0u32;
-            for j in (i + 1)..self.len {
-                if let Some(higher) = self.segments[j] {
-                    if higher.sacked {
-                        sacked_segs_above += 1;
-                        sacked_bytes_above = sacked_bytes_above.saturating_add(higher.len);
-                    }
-                }
+            oldest_unsacked = Some(i);
+            if !seg.lost
+                && (sacked_segs_above >= self.dup_thresh
+                    || sacked_bytes_above >= dup_bytes_thresh)
+            {
+                seg.lost = true;
             }
-            let is_lost = sacked_segs_above >= self.dup_thresh
-                || sacked_bytes_above >= self.dup_thresh.saturating_mul(self.mss);
-            if is_lost {
-                if let Some(s) = self.segments[i].as_mut() {
-                    s.lost = true;
+            if seg.lost {
+                if !seg.retransmitted {
+                    lost_segments += 1;
+                } else {
+                    pipe = pipe.saturating_add(seg.len);
                 }
-            }
-            if self.segments[i].is_some_and(|s| s.lost && !s.retransmitted) {
-                lost_segments += 1;
+            } else {
+                pipe = pipe.saturating_add(seg.len);
+                if seg.retransmitted {
+                    pipe = pipe.saturating_add(seg.len);
+                }
             }
         }
 
@@ -718,20 +717,17 @@ impl SackSenderTracker {
             enter_recovery = true;
             // If triggered by dup_acks without SACK loss yet, mark the oldest unsacked segment lost.
             if lost_segments == 0 {
-                for i in 0..self.len {
-                    if let Some(s) = self.segments[i].as_mut() {
-                        if !s.sacked {
-                            s.lost = true;
-                            lost_segments = 1;
-                            break;
-                        }
+                if let Some(idx) = oldest_unsacked {
+                    let seg = &mut self.segments[idx];
+                    if !seg.lost {
+                        seg.lost = true;
+                        // Recompute pipe exact (handles any saturation edge case identically).
+                        pipe = self.pipe();
                     }
+                    lost_segments = 1;
                 }
             }
         }
-
-        // 5. Compute RFC 6675 `pipe`: bytes still estimated in flight.
-        let pipe = self.pipe();
 
         SackAckOutcome {
             newly_acked_bytes,
@@ -746,12 +742,12 @@ impl SackSenderTracker {
     /// RFC 6675 `SetPipe`: estimated bytes currently in flight.
     pub fn pipe(&self) -> u32 {
         let mut pipe = 0u32;
-        for i in 0..self.len {
-            if let Some(seg) = self.segments[i] {
-                if !seg.sacked && !seg.lost {
+        for seg in &self.segments[..self.len] {
+            if !seg.sacked {
+                if !seg.lost {
                     pipe = pipe.saturating_add(seg.len);
                 }
-                if seg.retransmitted && !seg.sacked {
+                if seg.retransmitted {
                     pipe = pipe.saturating_add(seg.len);
                 }
             }
@@ -762,12 +758,10 @@ impl SackSenderTracker {
     /// RFC 6675 `NextSeg`: return the lowest-sequence lost segment that has not yet
     /// been retransmitted, and mark it retransmitted.
     pub fn next_retransmit(&mut self) -> Option<SackBlock> {
-        for i in 0..self.len {
-            if let Some(seg) = self.segments[i].as_mut() {
-                if seg.lost && !seg.sacked && !seg.retransmitted {
-                    seg.retransmitted = true;
-                    return SackBlock::new(seg.seq, seg.end());
-                }
+        for seg in &mut self.segments[..self.len] {
+            if seg.lost && !seg.sacked && !seg.retransmitted {
+                seg.retransmitted = true;
+                return SackBlock::new(seg.seq, seg.end());
             }
         }
         None
@@ -777,12 +771,10 @@ impl SackSenderTracker {
     pub fn on_timeout(&mut self) {
         self.in_fast_recovery = false;
         self.dup_acks = 0;
-        for i in 0..self.len {
-            if let Some(seg) = self.segments[i].as_mut() {
-                seg.sacked = false;
-                seg.retransmitted = false;
-                seg.lost = false;
-            }
+        for seg in &mut self.segments[..self.len] {
+            seg.sacked = false;
+            seg.retransmitted = false;
+            seg.lost = false;
         }
     }
 
