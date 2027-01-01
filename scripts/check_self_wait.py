@@ -274,8 +274,9 @@ def _display_idle_profile(root,source):
     return result
 
 
-# Denim (BOOT pd 51, key 14) scans every 64 ticks, every 8 while a program waits on a page.
-DENIM_TOKENS=('sex_pdx::sys_wait_self_ticks(ifdenim.waiting.is_empty(){64}else{8});','pubconstDENIM_PD:u32=51;','pubconstDENIM_KEY:u8=14;')
+# Denim (BOOT pd 51, key 14) parks event-driven (`sys_wait_self`) when idle at normal pressure,
+# and sleeps 64 ticks while active/reclaiming or 8 while a program waits on a page.
+DENIM_TOKENS=('sex_pdx::sys_wait_self();','sex_pdx::sys_wait_self_ticks(ifdenim.waiting.is_empty(){64}else{8});','pubconstDENIM_PD:u32=51;','pubconstDENIM_KEY:u8=14;')
 
 
 def _source_tokens(root,names,tokens):

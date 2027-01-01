@@ -1,7 +1,7 @@
 //! One display-owned Browser bitmap. Partial or rejected transfers never alter
 //! published pixels. No allocation, shared pointer, new surface or capability.
 use crate::bitmap_binding::Binding;
-use sex_pdx::bitmap_batch::{hash, Applied, Geometry, Request, CAPACITY};
+use sex_pdx::bitmap_batch::{copy_from_region, hash, Applied, Geometry, Request, CAPACITY};
 const COVERAGE_WORDS: usize = (CAPACITY / 2 + 63) / 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Change {
@@ -214,6 +214,70 @@ impl Stage {
     pub fn sequence(&self) -> u32 {
         self.sequence
     }
+    /// Bulk pixel fill from the sender's shared region into Display's private
+    /// staging buffer. Commit still verifies complete coverage and the FNV
+    /// hash over Display's private copy, so later sender writes to the shared
+    /// region cannot alter committed pixels.
+    pub fn fill(
+        &mut self,
+        owner: u32,
+        caller_task: u32,
+        sid: u64,
+        sequence: u32,
+        offset: usize,
+        count: usize,
+        region: &[u8],
+    ) -> bool {
+        let Some(binding) = self.binding else {
+            return false;
+        };
+        if self.retired || !binding.admits(owner, caller_task, sid) {
+            return false;
+        }
+        if sequence != self.sequence || self.poisoned || self.completed != Completed::None {
+            return false;
+        }
+        let Some(g) = self.geometry else {
+            return false;
+        };
+        let len = g.len();
+        let Some(end) = offset.checked_add(count) else {
+            self.poison();
+            return false;
+        };
+        let Some(byte_len) = count.checked_mul(core::mem::size_of::<u32>()) else {
+            self.poison();
+            return false;
+        };
+        if count == 0
+            || offset >= len
+            || offset % 2 != 0
+            || end > len
+            || (count % 2 != 0 && end != len)
+            || byte_len > region.len()
+        {
+            self.poison();
+            return false;
+        }
+        let first_chunk = offset / 2;
+        let chunk_count = (count + 1) / 2;
+        for c in first_chunk..first_chunk + chunk_count {
+            let (word, bit) = (c / 64, 1u64 << (c % 64));
+            if self.coverage[word] & bit != 0 {
+                self.poison();
+                return false;
+            }
+        }
+        if !copy_from_region(region, &mut self.pixels, offset, count) {
+            self.poison();
+            return false;
+        }
+        for c in first_chunk..first_chunk + chunk_count {
+            let (word, bit) = (c / 64, 1u64 << (c % 64));
+            self.coverage[word] |= bit;
+        }
+        true
+    }
     /// The caller also attests an active owned surface and its live BOOT
     /// incarnation before dispatch. This finite store independently restricts
     /// its sole binding, and terminal retirement cannot be reset by a message.
@@ -274,6 +338,8 @@ impl Stage {
                 self.pixels[offset..offset + count].copy_from_slice(&pixels[..count]);
                 self.coverage[word] |= bit;
             }
+            // Display calls fill, which supplies the authenticated sender's region.
+            Request::Fill { .. } => return None,
             Request::Commit {
                 sequence,
                 hash: expected,

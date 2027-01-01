@@ -49,6 +49,68 @@ impl Resource {
 /// Restrict syntax instead of decoding/normalizing aliases or URL authorities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Path { bytes: [u8; MAX_PATH], len: usize }
+const ONES: u64 = 0x0101_0101_0101_0101;
+const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const HIGHS: u64 = 0x8080_8080_8080_8080;
+
+/// Borrow-free SWAR byte-equality mask: bit 7 of each matching lane is set, zero false positives.
+#[inline(always)]
+fn eq_mask_u64(word: u64, splat: u64) -> u64 {
+    let x = word ^ splat;
+    !(((x & LOW7).wrapping_add(LOW7)) | x | LOW7)
+}
+
+#[inline]
+fn find_byte_swar(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
+    let splat = (needle as u64) * ONES;
+    let mut i = start;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let m = eq_mask_u64(w, splat);
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+const TOKEN_OK: [bool; 128] = {
+    let mut t = [false; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+'
+                    | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        i += 1;
+    }
+    t
+};
+
+const LOC_OK: [bool; 128] = {
+    let mut t = [false; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~');
+        i += 1;
+    }
+    t
+};
+
 impl Path {
     pub const fn initial() -> Self {
         let mut bytes=[0;MAX_PATH];let source=b"/welcome";let mut at=0;
@@ -57,7 +119,7 @@ impl Path {
     }
     pub fn from_location(input:&[u8]) -> Result<Self,Error> {
         if input.is_empty() || input.len()>MAX_PATH || input[0]!=b'/'
-            || input.iter().any(|byte|!byte.is_ascii_alphanumeric() && !matches!(*byte,b'/'|b'-'|b'.'|b'_'|b'~')) {
+            || input.iter().any(|&byte| byte >= 128 || !LOC_OK[byte as usize]) {
             return Err(Error::InvalidLocation);
         }
         if input.windows(2).any(|pair|pair==b"//")
@@ -154,9 +216,27 @@ fn emit_request_resource(out:&mut[u8],path:&Path,https:bool,resource:Resource)->
 
 fn line<'a>(input: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], Error> {
     let start = *cursor;
+    let limit = input.len().min(MAX_HEADERS);
     let mut at = start;
-    while let Some(&byte) = input.get(at) {
-        if at >= MAX_HEADERS { return Err(Error::HeaderLimit); }
+    // Borrow-free 8B SWAR: flags any byte < 0x20 (incl. '\r'), 0x7F, or >= 0x80 except '\t'.
+    let tab = (b'\t' as u64) * ONES;
+    let del = (0x7fu64) * ONES;
+    let add60 = (0x60u64) * ONES;
+    while at + 8 <= limit {
+        let w = u64::from_le_bytes([
+            input[at], input[at + 1], input[at + 2], input[at + 3],
+            input[at + 4], input[at + 5], input[at + 6], input[at + 7],
+        ]);
+        let lt20 = !((w & LOW7).wrapping_add(add60)) & HIGHS;
+        let bad = (w & HIGHS) | eq_mask_u64(w, del) | (lt20 & !eq_mask_u64(w, tab));
+        if bad != 0 {
+            at += bad.trailing_zeros() as usize >> 3;
+            break;
+        }
+        at += 8;
+    }
+    while at < limit {
+        let byte = input[at];
         if byte == b'\r' {
             let next = at.checked_add(1).ok_or(Error::HeaderLimit)?;
             match input.get(next) {
@@ -182,9 +262,7 @@ fn trim(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 fn token(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && bytes.iter().all(|&b| b.is_ascii_alphanumeric()
-        || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+'
-            | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+    !bytes.is_empty() && bytes.iter().all(|&b| b < 128 && TOKEN_OK[b as usize])
 }
 fn length(bytes: &[u8], limit: usize) -> Result<usize, Error> {
     if bytes.is_empty() { return Err(Error::InvalidContentLength); }
@@ -394,20 +472,39 @@ impl<B:AsRef<[u8]>+AsMut<[u8]>> ReceiverIn<B>{
         if let Some(error)=self.error{return Err(error);}
         if self.finished||self.taken{return self.reject(if input.is_empty(){Error::State}else{Error::TrailingData});}
         let Some(total)=self.total.checked_add(input.len()).filter(|n|*n<=MAX_HEADERS+self.capacity())else{return self.reject(Error::ResponseLimit);};
-        for &byte in input{
-            if let Some(expected)=self.expected{
-                if self.body_len==expected{return self.reject(Error::TrailingData);}
-                self.body.as_mut()[self.body_len]=byte;self.body_len+=1;
-            }else{
-                if self.header_len==MAX_HEADERS{return self.reject(Error::HeaderLimit);}
-                self.header[self.header_len]=byte;self.header_len+=1;
-                if self.header[..self.header_len].ends_with(b"\r\n\r\n"){
-                    match parse_headers_resource(&self.header[..self.header_len],self.resource){
-                        Ok(headers) if headers.content_length>self.capacity()=>return self.reject(Error::BodyLimit),
-                        Ok(headers)=>self.expected=Some(headers.content_length),
-                        Err(error)=>return self.reject(error),
-                    }
-                }else if self.header_len==MAX_HEADERS{return self.reject(Error::HeaderLimit);}
+        let mut rem = input;
+        while self.expected.is_none() && !rem.is_empty() {
+            let room = MAX_HEADERS - self.header_len;
+            if room == 0 { return self.reject(Error::HeaderLimit); }
+            let search = &rem[..rem.len().min(room)];
+            let Some(nl) = find_byte_swar(search, 0, b'\n') else {
+                let n = search.len();
+                self.header[self.header_len..self.header_len + n].copy_from_slice(search);
+                self.header_len += n;
+                if self.header_len == MAX_HEADERS { return self.reject(Error::HeaderLimit); }
+                rem = &rem[n..];
+                break;
+            };
+            let take = nl + 1;
+            self.header[self.header_len..self.header_len + take].copy_from_slice(&rem[..take]);
+            self.header_len += take;
+            rem = &rem[take..];
+            if self.header[..self.header_len].ends_with(b"\r\n\r\n") {
+                match parse_headers_resource(&self.header[..self.header_len], self.resource) {
+                    Ok(headers) if headers.content_length > self.capacity() => return self.reject(Error::BodyLimit),
+                    Ok(headers) => self.expected = Some(headers.content_length),
+                    Err(error) => return self.reject(error),
+                }
+            } else if self.header_len == MAX_HEADERS {
+                return self.reject(Error::HeaderLimit);
+            }
+        }
+        if let Some(expected) = self.expected {
+            let need = expected - self.body_len;
+            if rem.len() > need { return self.reject(Error::TrailingData); }
+            if !rem.is_empty() {
+                self.body.as_mut()[self.body_len..self.body_len + rem.len()].copy_from_slice(rem);
+                self.body_len += rem.len();
             }
         }
         self.total=total;Ok(())

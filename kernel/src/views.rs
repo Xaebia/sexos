@@ -22,6 +22,7 @@ const _: () = assert!(COUNT <= 64);
 const CORES: usize = 256;
 const ACTIVE_WORDS: usize = CORES / 64;
 const WRITABLE: u64 = 1 << 1;
+const INVPCID_SINGLE_CONTEXT: u64 = 1;
 
 /// `copies`: (canonical, private, level, an address the table covers).
 struct View { copies: Vec<(u64, u64, u32, u64)>, spans: Vec<u64> }
@@ -133,11 +134,12 @@ fn core_id() -> usize { crate::apic::local_id() as usize % CORES }
 pub fn flush_open(view: usize) {
     assert!(view != 0 && view < COUNT, "VIEWS_INDEX");
     let (ep, me) = (VIEW_EPOCH[view].fetch_add(1, SC).wrapping_add(1), core_id());
-    let mask = |w: usize| if w == me / 64 { !(1u64 << (me & 63)) } else { !0 };
-    if (0..ACTIVE_WORDS).any(|w| VIEW_ACTIVE_CORES[view].0[w].load(SC) & mask(w) != 0) { flush_everywhere(); return; }
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        if CORE[me].active.load(R) as usize == view { unsafe { set_cr3(cr3() & !rules::NOFLUSH); } CORE[me].epoch[view].store(ep, R); }
-    });
+    if crate::smp::tlb::HIGH_LAPIC.load(A) { return flush_everywhere(); }
+    let mut target = [0u64; ACTIVE_WORDS];
+    for (w, slot) in target.iter_mut().enumerate() { *slot = VIEW_ACTIVE_CORES[view].0[w].load(SC); }
+    target[me / 64] &= !(1u64 << (me & 63));
+    crate::smp::tlb::flush_view_on_mask(view as u16, target);
+    x86_64::instructions::interrupts::without_interrupts(|| if CORE[me].active.load(R) as usize == view { CORE[me].epoch[view].store(ep, R); });
 }
 
 /// The protection view currently active on this core (0 for canonical / before views).
@@ -256,6 +258,15 @@ pub fn s3_reset_core() {
 unsafe fn invpcid(kind: u64, pcid: u64, va: u64) {
     let d: [u64; 2] = [pcid, va];
     unsafe { core::arch::asm!("invpcid {0}, [{1}]", in(reg) kind, in(reg) d.as_ptr(), options(nostack, preserves_flags)); }
+}
+
+/// Drops non-global translations for `pcid` (`view`) on this core.
+pub fn invalidate_pcid(pcid: u16) {
+    if pcid == 0 || pcid as usize >= COUNT { return invalidate(u64::MAX); }
+    let tags = ROOT[0].load(R) != 0 && tagged();
+    if tags && INVPCID.load(R) { return unsafe { invpcid(INVPCID_SINGLE_CONTEXT, pcid as u64, 0) }; }
+    if !tags || (cr3() & 0xFFF) as usize == pcid as usize { unsafe { set_cr3(cr3() & !rules::NOFLUSH) }; }
+    else { CORE[core_id()].stale.fetch_or(1u64 << pcid, AR); }
 }
 
 /// This core drops `va` (everything for `u64::MAX`) from every view. With INVPCID that is

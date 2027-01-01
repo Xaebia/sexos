@@ -19,10 +19,112 @@
 //! a router that rebooted (PCP and NAT-PMP epoch), and deletes everything on shutdown.
 
 use crate::{Ip, PeerAddr};
+use alloc::borrow::Cow;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+
+const ONES: u64 = 0x0101_0101_0101_0101;
+const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Borrow-free SWAR byte-equality mask: bit 7 of each matching lane is set, zero false positives.
+#[inline(always)]
+fn eq_mask_u64(word: u64, splat: u64) -> u64 {
+    let x = word ^ splat;
+    !(((x & LOW7).wrapping_add(LOW7)) | x | LOW7)
+}
+
+#[inline]
+fn find_byte_swar(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
+    let splat = (needle as u64) * ONES;
+    let mut i = start;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let m = eq_mask_u64(w, splat);
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn find_crlf(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while let Some(p) = find_byte_swar(bytes, i, b'\r') {
+        if bytes.get(p + 1) == Some(&b'\n') {
+            return Some(p);
+        }
+        i = p + 1;
+    }
+    None
+}
+
+#[inline]
+fn find_crlfcrlf(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(p) = find_byte_swar(bytes, i, b'\r') {
+        if bytes.get(p + 1..p + 4) == Some(b"\n\r\n") {
+            return Some(p);
+        }
+        i = p + 1;
+    }
+    None
+}
+
+#[inline]
+fn contains_ascii_ci(hay: &[u8], lower_needle: &[u8]) -> bool {
+    if lower_needle.is_empty() {
+        return true;
+    }
+    if lower_needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(lower_needle.len()).any(|w| w.eq_ignore_ascii_case(lower_needle))
+}
+
+#[inline]
+fn fmt_u32(n: u32, buf: &mut [u8; 10]) -> &str {
+    let mut v = n;
+    let mut i = 10usize;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    // Safe: buf[i..] contains only ASCII digits.
+    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+#[inline]
+fn fmt_ipv4(ip: [u8; 4], buf: &mut [u8; 16]) -> &str {
+    let mut pos = 0usize;
+    let mut tmp = [0u8; 10];
+    for (idx, &oct) in ip.iter().enumerate() {
+        if idx > 0 {
+            buf[pos] = b'.';
+            pos += 1;
+        }
+        let s = fmt_u32(oct as u32, &mut tmp).as_bytes();
+        buf[pos..pos + s.len()].copy_from_slice(s);
+        pos += s.len();
+    }
+    core::str::from_utf8(&buf[..pos]).unwrap_or("0.0.0.0")
+}
 
 /// The gateway's PCP / NAT-PMP port, and the port announcements are multicast to.
 pub const SERVER_PORT: u16 = 5351;
@@ -211,11 +313,12 @@ pub fn ssdp_msearch(st: &str) -> Vec<u8> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SsdpResponse { pub location: String, pub st: String }
 
-/// Iterates HTTP header lines as (lower-cased name, trimmed value).
-fn headers(head: &str) -> impl Iterator<Item = (String, &str)> {
+/// Iterates HTTP header lines as (name, trimmed value) without allocating.
+#[inline]
+fn headers(head: &str) -> impl Iterator<Item = (&str, &str)> {
     head.split("\r\n").skip(1).filter_map(|l| {
         let (k, v) = l.split_once(':')?;
-        Some((k.trim().to_ascii_lowercase(), v.trim()))
+        Some((k.trim(), v.trim()))
     })
 }
 
@@ -227,11 +330,15 @@ pub fn parse_ssdp(b: &[u8]) -> Option<SsdpResponse> {
     if !parts.next()?.starts_with("HTTP/1.") || parts.next()? != "200" { return None; }
     let (mut location, mut st) = (None, None);
     for (k, v) in headers(text) {
-        match k.as_str() { "location" => location = Some(v.to_string()), "st" => st = Some(v.to_string()), _ => {} }
+        if k.eq_ignore_ascii_case("location") {
+            location = Some(v);
+        } else if k.eq_ignore_ascii_case("st") {
+            st = Some(v);
+        }
     }
     let st = st?;
     let interesting = st.contains("InternetGatewayDevice") || st.contains("WANIPConnection") || st.contains("WANPPPConnection");
-    interesting.then_some(SsdpResponse { location: location?, st })
+    interesting.then(|| Some(SsdpResponse { location: location?.to_string(), st: st.to_string() })).flatten()
 }
 
 /// An http:// URL.
@@ -267,32 +374,74 @@ impl Url {
 }
 
 /// Finds the local name of the tag starting at `<` (skipping a namespace prefix).
-fn tag_at(s: &str, lt: usize) -> Option<(bool, &str, usize)> {
-    let rest = s.get(lt + 1..)?;
-    let (closing, rest, skip) = match rest.strip_prefix('/') { Some(r) => (true, r, 2), None => (false, rest, 1) };
-    let end = rest.find(|c: char| c == '>' || c == '/' || c.is_whitespace())?;
-    let name = &rest[..end];
-    let local = name.rsplit(':').next().unwrap_or(name);
-    let gt = rest.find('>')?;
-    Some((closing, local, lt + skip + gt + 1))
+#[inline]
+fn tag_at<'a>(s: &'a str, bytes: &'a [u8], lt: usize) -> Option<(bool, &'a [u8], usize)> {
+    let rest_start = lt + 1;
+    if rest_start >= bytes.len() {
+        return None;
+    }
+    let (closing, name_start) = if bytes[rest_start] == b'/' {
+        (true, rest_start + 1)
+    } else {
+        (false, rest_start)
+    };
+    let mut p = name_start;
+    let mut colon: Option<usize> = None;
+    while p < bytes.len() {
+        let b = bytes[p];
+        if b == b'>' || b == b'/' || b.is_ascii_whitespace() {
+            break;
+        }
+        if b == b':' {
+            colon = Some(p);
+        } else if b >= 0x80 {
+            if s[p..].chars().next()?.is_whitespace() {
+                break;
+            }
+            let len = s[p..].chars().next()?.len_utf8();
+            p += len;
+            continue;
+        }
+        p += 1;
+    }
+    if p >= bytes.len() {
+        return None;
+    }
+    let local = match colon {
+        Some(c) => &bytes[c + 1..p],
+        None => &bytes[name_start..p],
+    };
+    let gt = if bytes[p] == b'>' {
+        p
+    } else {
+        find_byte_swar(bytes, p + 1, b'>')?
+    };
+    Some((closing, local, gt + 1))
 }
 
 /// Byte ranges of the contents of each `<tag>`..`</tag>` (local name, any case), in order.
 /// Elements of the same name are assumed not to nest.
 fn elements<'a>(xml: &'a str, tag: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+    let bytes = xml.as_bytes();
+    let tag_b = tag.as_bytes();
     let mut pos = 0;
     core::iter::from_fn(move || {
         loop {
-            let lt = pos + xml.get(pos..)?.find('<')?;
-            let (closing, name, after) = tag_at(xml, lt)?;
+            let lt = find_byte_swar(bytes, pos, b'<')?;
+            let (closing, name, after) = tag_at(xml, bytes, lt)?;
             pos = after;
-            if closing || !name.eq_ignore_ascii_case(tag) || xml.get(..after)?.ends_with("/>") { continue; }
+            if closing || !name.eq_ignore_ascii_case(tag_b) || (after >= 2 && bytes[after - 2] == b'/') {
+                continue;
+            }
             // Find the matching close tag.
             let mut p = after;
             loop {
-                let lt2 = p + xml.get(p..)?.find('<')?;
-                let (c2, n2, after2) = tag_at(xml, lt2)?;
-                if c2 && n2.eq_ignore_ascii_case(tag) { pos = after2; return xml.get(after..lt2); }
+                let lt2 = find_byte_swar(bytes, p, b'<')?;
+                let (c2, n2, after2) = tag_at(xml, bytes, lt2)?;
+                if c2 && n2.eq_ignore_ascii_case(tag_b) {
+                    pos = after2;
+                    return xml.get(after..lt2);
+                }
                 p = after2;
             }
         }
@@ -304,12 +453,114 @@ pub fn xml_text(xml: &str, tag: &str) -> Option<String> {
     elements(xml, tag).next().map(|t| unescape(t.trim()))
 }
 
-fn unescape(s: &str) -> String {
-    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+#[inline]
+fn unescape_cow(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let Some(first) = find_byte_swar(bytes, 0, b'&') else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(&s[..first]);
+    let mut i = first;
+    let mut run = first;
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        if i > run {
+            out.push_str(&s[run..i]);
+        }
+        let rest = &bytes[i..];
+        // Single-pass order matches replacing &lt;, &gt;, &quot;, &apos;, then &amp;:
+        // none of the first four outputs '&', and consuming '&amp;' avoids re-scanning.
+        let (ch, step) = if rest.len() >= 4 && rest[1] == b'l' && rest[2] == b't' && rest[3] == b';' {
+            ('<', 4)
+        } else if rest.len() >= 4 && rest[1] == b'g' && rest[2] == b't' && rest[3] == b';' {
+            ('>', 4)
+        } else if rest.len() >= 6 && &rest[1..6] == b"quot;" {
+            ('"', 6)
+        } else if rest.len() >= 6 && &rest[1..6] == b"apos;" {
+            ('\'', 6)
+        } else if rest.len() >= 5 && &rest[1..5] == b"amp;" {
+            ('&', 5)
+        } else {
+            out.push('&');
+            i += 1;
+            run = i;
+            continue;
+        };
+        out.push(ch);
+        i += step;
+        run = i;
+    }
+    if run < bytes.len() {
+        out.push_str(&s[run..]);
+    }
+    Cow::Owned(out)
 }
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+fn unescape(s: &str) -> String {
+    unescape_cow(s).into_owned()
+}
+
+/// Appends XML-escaped text matching `escape` (`&`, `<`, `>`, `"`), borrow-free SWAR.
+#[inline]
+fn write_escaped(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let amp = (b'&' as u64) * ONES;
+    let lt = (b'<' as u64) * ONES;
+    let gt = (b'>' as u64) * ONES;
+    let quot = (b'"' as u64) * ONES;
+    let mut run = 0usize;
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let mut m = eq_mask_u64(w, amp)
+            | eq_mask_u64(w, lt)
+            | eq_mask_u64(w, gt)
+            | eq_mask_u64(w, quot);
+        while m != 0 {
+            let pos = i + (m.trailing_zeros() as usize >> 3);
+            if pos > run {
+                out.push_str(&s[run..pos]);
+            }
+            let rep = match bytes[pos] {
+                b'&' => "&amp;",
+                b'<' => "&lt;",
+                b'>' => "&gt;",
+                _ => "&quot;",
+            };
+            out.push_str(rep);
+            run = pos + 1;
+            m &= m - 1;
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let rep = match bytes[i] {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if i > run {
+            out.push_str(&s[run..i]);
+        }
+        out.push_str(rep);
+        run = i + 1;
+        i += 1;
+    }
+    if run < bytes.len() {
+        out.push_str(&s[run..]);
+    }
 }
 
 /// The service to send SOAP calls to.
@@ -319,13 +570,22 @@ pub struct IgdService { pub service_type: String, pub control_url: Url }
 /// Scans a device description for the best WAN connection service.
 pub fn parse_description(xml: &str, location: &Url) -> Option<IgdService> {
     let xml = &xml[..floor_char(xml, MAX_HTTP)];
-    let base = xml_text(xml, "URLBase").and_then(|b| Url::parse(&b)).unwrap_or_else(|| location.clone());
+    let base = elements(xml, "URLBase")
+        .next()
+        .map(|t| unescape_cow(t.trim()))
+        .and_then(|b| Url::parse(&b))
+        .unwrap_or_else(|| location.clone());
     let mut best: Option<(usize, IgdService)> = None;
     for svc in elements(xml, "service") {
-        let Some(st) = xml_text(svc, "serviceType") else { continue };
+        let Some(raw_st) = elements(svc, "serviceType").next() else { continue };
+        let st = unescape_cow(raw_st.trim());
         let Some(rank) = WAN_SERVICES.iter().position(|w| st.eq_ignore_ascii_case(w)) else { continue };
-        let Some(ctrl) = xml_text(svc, "controlURL").and_then(|c| base.join(&c)) else { continue };
-        if best.as_ref().is_none_or(|(r, _)| rank < *r) { best = Some((rank, IgdService { service_type: st, control_url: ctrl })); }
+        let Some(raw_ctrl) = elements(svc, "controlURL").next() else { continue };
+        let ctrl_s = unescape_cow(raw_ctrl.trim());
+        let Some(ctrl) = base.join(&ctrl_s) else { continue };
+        if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+            best = Some((rank, IgdService { service_type: st.into_owned(), control_url: ctrl }));
+        }
     }
     best.map(|(_, s)| s)
 }
@@ -341,52 +601,108 @@ pub fn http_get(url: &Url) -> Vec<u8> {
     format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: SexOS/1.0 UPnP/1.1 Swingers/1.0\r\n\r\n", url.path, url.host_header()).into_bytes()
 }
 
-/// A SOAP action request (complete HTTP POST).
-pub fn soap_request(svc: &IgdService, action: &str, args: &[(&str, String)]) -> Vec<u8> {
-    let mut body = format!(
-        "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{} xmlns:u=\"{}\">",
-        action, svc.service_type);
-    for (k, v) in args { body.push_str(&format!("<{}>{}</{}>", k, escape(v), k)); }
-    body.push_str(&format!("</u:{}></s:Body></s:Envelope>\r\n", action));
+fn soap_request_borrowed(svc: &IgdService, action: &str, args: &[(&str, &str)]) -> Vec<u8> {
+    const ENVELOPE_OPEN: &str = "<?xml version=\"1.0\"?>\r\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:";
+    const ENVELOPE_MID: &str = " xmlns:u=\"";
+    const ENVELOPE_CLOSE: &str = "</s:Body></s:Envelope>\r\n";
+    let mut body_cap = ENVELOPE_OPEN.len() + action.len() * 2 + svc.service_type.len() + 48;
+    for (k, v) in args {
+        body_cap += k.len() * 2 + v.len() + 8;
+    }
+    let mut body = String::with_capacity(body_cap);
+    body.push_str(ENVELOPE_OPEN);
+    body.push_str(action);
+    body.push_str(ENVELOPE_MID);
+    body.push_str(&svc.service_type);
+    body.push_str("\">");
+    for (k, v) in args {
+        body.push('<');
+        body.push_str(k);
+        body.push('>');
+        write_escaped(&mut body, v);
+        body.push_str("</");
+        body.push_str(k);
+        body.push('>');
+    }
+    body.push_str("</u:");
+    body.push_str(action);
+    body.push('>');
+    body.push_str(ENVELOPE_CLOSE);
+
     let u = &svc.control_url;
-    let mut req = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"{}#{}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        u.path, u.host_header(), svc.service_type, action, body.len()).into_bytes();
+    let mut hdr = String::with_capacity(180 + u.path.len() + u.host.len() + svc.service_type.len() + action.len());
+    hdr.push_str("POST ");
+    hdr.push_str(&u.path);
+    hdr.push_str(" HTTP/1.1\r\nHost: ");
+    hdr.push_str(&u.host);
+    if u.port != 80 {
+        let mut pbuf = [0u8; 10];
+        hdr.push(':');
+        hdr.push_str(fmt_u32(u.port as u32, &mut pbuf));
+    }
+    hdr.push_str("\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"");
+    hdr.push_str(&svc.service_type);
+    hdr.push('#');
+    hdr.push_str(action);
+    hdr.push_str("\"\r\nContent-Length: ");
+    let mut lbuf = [0u8; 10];
+    hdr.push_str(fmt_u32(body.len() as u32, &mut lbuf));
+    hdr.push_str("\r\nConnection: close\r\n\r\n");
+
+    let mut req = Vec::with_capacity(hdr.len() + body.len());
+    req.extend_from_slice(hdr.as_bytes());
     req.extend_from_slice(body.as_bytes());
     req
 }
 
+/// A SOAP action request (complete HTTP POST).
+pub fn soap_request(svc: &IgdService, action: &str, args: &[(&str, String)]) -> Vec<u8> {
+    if args.is_empty() {
+        return soap_request_borrowed(svc, action, &[]);
+    }
+    let mut borrowed = Vec::with_capacity(args.len());
+    for (k, v) in args {
+        borrowed.push((*k, v.as_str()));
+    }
+    soap_request_borrowed(svc, action, &borrowed)
+}
+
 /// AddPortMapping arguments.
 pub fn add_port_mapping(svc: &IgdService, proto: Protocol, external: u16, internal: u16, client: [u8; 4], description: &str, lease_s: u32) -> Vec<u8> {
-    soap_request(svc, "AddPortMapping", &[
-        ("NewRemoteHost", String::new()),
-        ("NewExternalPort", external.to_string()),
-        ("NewProtocol", proto.upnp().to_string()),
-        ("NewInternalPort", internal.to_string()),
-        ("NewInternalClient", format!("{}.{}.{}.{}", client[0], client[1], client[2], client[3])),
-        ("NewEnabled", "1".to_string()),
-        ("NewPortMappingDescription", description.to_string()),
-        ("NewLeaseDuration", lease_s.to_string()),
+    let mut b_ext = [0u8; 10];
+    let mut b_int = [0u8; 10];
+    let mut b_ip = [0u8; 16];
+    let mut b_lease = [0u8; 10];
+    soap_request_borrowed(svc, "AddPortMapping", &[
+        ("NewRemoteHost", ""),
+        ("NewExternalPort", fmt_u32(external as u32, &mut b_ext)),
+        ("NewProtocol", proto.upnp()),
+        ("NewInternalPort", fmt_u32(internal as u32, &mut b_int)),
+        ("NewInternalClient", fmt_ipv4(client, &mut b_ip)),
+        ("NewEnabled", "1"),
+        ("NewPortMappingDescription", description),
+        ("NewLeaseDuration", fmt_u32(lease_s, &mut b_lease)),
     ])
 }
 
 /// DeletePortMapping arguments.
 pub fn delete_port_mapping(svc: &IgdService, proto: Protocol, external: u16) -> Vec<u8> {
-    soap_request(svc, "DeletePortMapping", &[
-        ("NewRemoteHost", String::new()),
-        ("NewExternalPort", external.to_string()),
-        ("NewProtocol", proto.upnp().to_string()),
+    let mut b_ext = [0u8; 10];
+    soap_request_borrowed(svc, "DeletePortMapping", &[
+        ("NewRemoteHost", ""),
+        ("NewExternalPort", fmt_u32(external as u32, &mut b_ext)),
+        ("NewProtocol", proto.upnp()),
     ])
 }
 
 /// GetExternalIPAddress.
-pub fn get_external_ip(svc: &IgdService) -> Vec<u8> { soap_request(svc, "GetExternalIPAddress", &[]) }
+pub fn get_external_ip(svc: &IgdService) -> Vec<u8> { soap_request_borrowed(svc, "GetExternalIPAddress", &[]) }
 
 /// Splits an HTTP response into status code and body (Content-Length or chunked; else
 /// everything up to the end, as the connection was closed).
 pub fn parse_http_response(b: &[u8]) -> Option<(u16, Vec<u8>)> {
     let b = &b[..b.len().min(MAX_HTTP)];
-    let split = b.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let split = find_crlfcrlf(b)?;
     let head = core::str::from_utf8(&b[..split]).ok()?;
     let body = &b[split + 4..];
     let mut first = head.split("\r\n").next()?.split_whitespace();
@@ -394,8 +710,12 @@ pub fn parse_http_response(b: &[u8]) -> Option<(u16, Vec<u8>)> {
     let status: u16 = first.next()?.parse().ok()?;
     let (mut chunked, mut len) = (false, None);
     for (k, v) in headers(head) {
-        if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") { chunked = true; }
-        if k == "content-length" { len = v.parse::<usize>().ok(); }
+        if k.eq_ignore_ascii_case("transfer-encoding") && contains_ascii_ci(v.as_bytes(), b"chunked") {
+            chunked = true;
+        }
+        if k.eq_ignore_ascii_case("content-length") {
+            len = v.parse::<usize>().ok();
+        }
     }
     if chunked { return Some((status, dechunk(body)?)); }
     let n = len.unwrap_or(body.len()).min(body.len());
@@ -403,9 +723,9 @@ pub fn parse_http_response(b: &[u8]) -> Option<(u16, Vec<u8>)> {
 }
 
 fn dechunk(mut b: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(b.len());
     loop {
-        let eol = b.windows(2).position(|w| w == b"\r\n")?;
+        let eol = find_crlf(b, 0)?;
         let line = core::str::from_utf8(&b[..eol]).ok()?;
         let size = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
         b = &b[eol + 2..];
@@ -1371,5 +1691,17 @@ mod tests {
             let _ = parse_description(core::str::from_utf8(&v).unwrap_or(""), &Url::parse("http://a/").unwrap());
             drain(&mut pm, i * 1000);
         }
+    }
+
+    #[test]
+    fn swar_xml_escape_unescape_and_chunk_ext_parity() {
+        assert_eq!(unescape("&amp;lt;&amp;amp;&apos;&quot;&lt;&gt;&unknown;"), "&lt;&amp;'\"<>&unknown;");
+        let mut esc = String::new();
+        write_escaped(&mut esc, "a&b<c>d\"e'f café");
+        assert_eq!(esc, "a&amp;b&lt;c&gt;d&quot;e'f café");
+        let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\n5;ext=1\r\nhello\r\n0\r\n\r\n";
+        assert_eq!(parse_http_response(resp).unwrap(), (200, b"hello".to_vec()));
+        assert_eq!(xml_text("<a/><b attr=\"1\"> &amp;lt;ok&gt; </b>", "b").as_deref(), Some("&lt;ok>"));
+        assert_eq!(xml_text("<a/><a>real</a>", "a").as_deref(), Some("real"));
     }
 }

@@ -7,11 +7,11 @@
 //! of three modes; in two-way mode with a [`Baseline`] (the state after the last sync) a
 //! file changed on both sides since is a conflict, listed and left alone.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use crate::hash::{from_hex, hash_file, to_hex, Digest};
-use crate::text::{escape, lines, parse_u64, push_u64, split_unescaped, unescape};
+use crate::text::{escape, lines, parse_u64, push_u64, unescape};
 use crate::{is_within, ReadAt};
 
 /// One file or folder of a tree, by its path relative to the tree's top.
@@ -159,11 +159,44 @@ fn filter_shadowed_deletes(deletes: &mut Vec<(Side, Vec<u8>)>) {
     deletes.sort_by(|a, b| b.1.cmp(&a.1));
 }
 
+/// Builds indices sorted by `(path, original_index)` when `entries` is not already strictly ascending.
+fn sorted_indices(entries: &[Entry]) -> Option<Vec<usize>> {
+    if entries.windows(2).all(|w| w[0].path < w[1].path) {
+        return None;
+    }
+    let mut idx: Vec<usize> = (0..entries.len()).collect();
+    idx.sort_unstable_by(|&a, &b| entries[a].path.cmp(&entries[b].path).then_with(|| a.cmp(&b)));
+    Some(idx)
+}
+
+#[inline]
+fn next_unique_last<'a>(entries: &'a [Entry], idx: Option<&[usize]>, pos: &mut usize) -> Option<&'a Entry> {
+    let len = idx.map_or(entries.len(), |v| v.len());
+    if *pos >= len {
+        return None;
+    }
+    let mut cur = idx.map_or(*pos, |v| v[*pos]);
+    let mut next = *pos + 1;
+    if idx.is_some() {
+        while next < len {
+            let cand = idx.unwrap()[next];
+            if entries[cand].path != entries[cur].path { break; }
+            cur = cand;
+            next += 1;
+        }
+    }
+    *pos = next;
+    Some(&entries[cur])
+}
+
 /// Compares two listings (paths relative to their tops, in any order). Rows come sorted by path.
 pub fn compare(left: &[Entry], right: &[Entry], method: Method, contents: Option<&mut dyn Contents>) -> Vec<Row> {
-    let mut all: BTreeMap<Vec<u8>, (Option<Entry>, Option<Entry>)> = BTreeMap::new();
-    for e in left { all.entry(e.path.clone()).or_default().0 = Some(e.clone()); }
-    for e in right { all.entry(e.path.clone()).or_default().1 = Some(e.clone()); }
+    let l_idx = sorted_indices(left);
+    let r_idx = sorted_indices(right);
+    let mut lp = 0usize;
+    let mut rp = 0usize;
+    let mut cur_l = next_unique_last(left, l_idx.as_deref(), &mut lp);
+    let mut cur_r = next_unique_last(right, r_idx.as_deref(), &mut rp);
     let mut contents = contents;
     let tol = match method { Method::SizeTime { tolerance } => tolerance, Method::Content => 0 };
     let newer = |l: &Entry, r: &Entry, otherwise: Status| {
@@ -171,8 +204,40 @@ pub fn compare(left: &[Entry], right: &[Entry], method: Method, contents: Option
     };
     let mut has_dir_both = false;
     let mut has_diff = false;
-    let mut rows: Vec<Row> = all.into_iter().map(|(path, (l, r))| {
-        let status = match (&l, &r) {
+    let mut rows: Vec<Row> = Vec::with_capacity(left.len().max(right.len()));
+    loop {
+        let (l, r) = match (cur_l, cur_r) {
+            (None, None) => break,
+            (Some(a), None) => {
+                cur_l = next_unique_last(left, l_idx.as_deref(), &mut lp);
+                (Some(a), None)
+            }
+            (None, Some(b)) => {
+                cur_r = next_unique_last(right, r_idx.as_deref(), &mut rp);
+                (None, Some(b))
+            }
+            (Some(a), Some(b)) => match a.path.cmp(&b.path) {
+                core::cmp::Ordering::Less => {
+                    cur_l = next_unique_last(left, l_idx.as_deref(), &mut lp);
+                    (Some(a), None)
+                }
+                core::cmp::Ordering::Greater => {
+                    cur_r = next_unique_last(right, r_idx.as_deref(), &mut rp);
+                    (None, Some(b))
+                }
+                core::cmp::Ordering::Equal => {
+                    cur_l = next_unique_last(left, l_idx.as_deref(), &mut lp);
+                    cur_r = next_unique_last(right, r_idx.as_deref(), &mut rp);
+                    (Some(a), Some(b))
+                }
+            },
+        };
+        let path_ref = match (l, r) {
+            (Some(a), _) => a.path.as_slice(),
+            (None, Some(b)) => b.path.as_slice(),
+            (None, None) => unreachable!(),
+        };
+        let status = match (l, r) {
             (Some(_), None) => Status::LeftOnly,
             (None, Some(_)) => Status::RightOnly,
             (Some(a), Some(b)) if a.dir != b.dir => Status::Kinds,
@@ -182,7 +247,7 @@ pub fn compare(left: &[Entry], right: &[Entry], method: Method, contents: Option
                 Method::Content => {
                     if a.size != b.size { newer(a, b, Status::Differs) }
                     else if let Some(c) = contents.as_deref_mut() {
-                        match (c.hash(Side::Left, &path), c.hash(Side::Right, &path)) {
+                        match (c.hash(Side::Left, path_ref), c.hash(Side::Right, path_ref)) {
                             (Some(x), Some(y)) if x == y => Status::Same,
                             (Some(_), Some(_)) => newer(a, b, Status::Differs),
                             _ => Status::Unreadable,
@@ -193,13 +258,13 @@ pub fn compare(left: &[Entry], right: &[Entry], method: Method, contents: Option
             (None, None) => Status::Same,
         };
         if status != Status::Same { has_diff = true; }
-        Row { path, status, left: l, right: r }
-    }).collect();
+        rows.push(Row { path: path_ref.to_vec(), status, left: l.cloned(), right: r.cloned() });
+    }
     // A folder on both sides is the same only if everything in it is.
     // Sweep in slash-first order so siblings like "a-b" never break the scan before "a/c".
     if has_dir_both && has_diff {
         let mut idx: Vec<usize> = (0..rows.len()).collect();
-        idx.sort_unstable_by(|&a, &b| cmp_slash_first(&rows[a].path, &rows[b].path));
+        idx.sort_by(|&a, &b| cmp_slash_first(&rows[a].path, &rows[b].path));
         let mut open_dirs: Vec<usize> = Vec::new();
         for i in idx {
             while let Some(&top) = open_dirs.last() {
@@ -246,34 +311,130 @@ pub struct Plan { pub actions: Vec<Action>, pub conflicts: Vec<Conflict>, /// By
 /// The state of both trees after a sync: what each path was, so the next two-way sync can
 /// tell which side changed it.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct Baseline { map: BTreeMap<Vec<u8>, (bool, u64, u64)> }
+pub struct Baseline { entries: Vec<(Vec<u8>, (bool, u64, u64))> }
 
 const HEADER: &[u8] = b"loom-sync 1";
+
+fn canonicalize_baseline(entries: &mut Vec<(Vec<u8>, (bool, u64, u64))>) {
+    if entries.windows(2).all(|w| w[0].0 < w[1].0) {
+        return;
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let len = entries.len();
+    let mut keep = 0usize;
+    for i in 0..len {
+        if i + 1 == len || entries[i].0 != entries[i + 1].0 {
+            if keep != i {
+                entries.swap(keep, i);
+            }
+            keep += 1;
+        }
+    }
+    entries.truncate(keep);
+}
+
+fn split4_unescaped(s: &[u8], sep: u8) -> Option<[&[u8]; 4]> {
+    let mut parts = [&[][..]; 4];
+    let (mut count, mut start, mut i) = (0usize, 0usize, 0usize);
+    while i < s.len() {
+        let b = s[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == sep {
+            if count == 3 { return None; }
+            parts[count] = &s[start..i];
+            count += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if count != 3 { return None; }
+    parts[3] = &s[start.min(s.len())..];
+    Some(parts)
+}
+
+#[inline]
+fn escape_fast(s: &[u8], out: &mut Vec<u8>) {
+    let mut clean = true;
+    for c in s.chunks_exact(16) {
+        let mut hit = false;
+        for &b in c {
+            hit |= b == b'\\' || b == b'\t' || b == b'\n' || b == b'\r' || b == b',';
+        }
+        if hit { clean = false; break; }
+    }
+    if clean {
+        let rem = &s[s.len() - (s.len() % 16)..];
+        for &b in rem {
+            if b == b'\\' || b == b'\t' || b == b'\n' || b == b'\r' || b == b',' {
+                clean = false;
+                break;
+            }
+        }
+    }
+    if clean {
+        out.extend_from_slice(s);
+    } else {
+        escape(s, out);
+    }
+}
+
+#[inline]
+fn unescape_fast(s: &[u8]) -> Vec<u8> {
+    let mut has_bs = false;
+    for c in s.chunks_exact(16) {
+        let mut hit = false;
+        for &b in c { hit |= b == b'\\'; }
+        if hit { has_bs = true; break; }
+    }
+    if !has_bs {
+        for &b in &s[s.len() - (s.len() % 16)..] {
+            if b == b'\\' { has_bs = true; break; }
+        }
+    }
+    if has_bs { unescape(s) } else { s.to_vec() }
+}
 
 impl Baseline {
     /// Records the rows that are the same on both sides (after the sync ran, compare again).
     pub fn from_rows(rows: &[Row]) -> Baseline {
-        let map = rows.iter().filter(|r| r.status == Status::Same).filter_map(|r| r.left.as_ref().map(|e| (r.path.clone(), (e.dir, e.size, e.mtime)))).collect();
-        Baseline { map }
+        let mut entries: Vec<(Vec<u8>, (bool, u64, u64))> = Vec::with_capacity(rows.len());
+        for r in rows {
+            if r.status == Status::Same {
+                if let Some(e) = r.left.as_ref() {
+                    entries.push((r.path.clone(), (e.dir, e.size, e.mtime)));
+                }
+            }
+        }
+        canonicalize_baseline(&mut entries);
+        Baseline { entries }
     }
     fn changed(&self, path: &[u8], now: Option<&Entry>, tol: u64) -> bool {
-        match (self.map.get(path), now) {
+        let prev = self.entries.binary_search_by(|(p, _)| p.as_slice().cmp(path)).ok().map(|i| &self.entries[i].1);
+        match (prev, now) {
             (None, None) => false,
             (Some(&(dir, size, mtime)), Some(e)) => dir != e.dir || (!dir && (size != e.size || mtime.abs_diff(e.mtime) > tol)),
             _ => true,
         }
     }
-    pub fn len(&self) -> usize { self.map.len() }
-    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn is_empty(&self) -> bool { self.entries.is_empty() }
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = HEADER.to_vec();
+        let mut cap = HEADER.len() + 1;
+        for (p, _) in &self.entries {
+            cap = cap.saturating_add(p.len()).saturating_add(24);
+        }
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(HEADER);
         out.push(b'\n');
-        for (p, &(dir, size, mtime)) in &self.map {
-            escape(p, &mut out);
-            out.extend_from_slice(if dir { b"\td\t" } else { b"\tf\t" });
-            push_u64(&mut out, size);
+        for (p, (dir, size, mtime)) in &self.entries {
+            escape_fast(p, &mut out);
+            out.extend_from_slice(if *dir { b"\td\t" } else { b"\tf\t" });
+            push_u64(&mut out, *size);
             out.push(b'\t');
-            push_u64(&mut out, mtime);
+            push_u64(&mut out, *mtime);
             out.push(b'\n');
         }
         out
@@ -281,14 +442,14 @@ impl Baseline {
     pub fn from_bytes(raw: &[u8]) -> Option<Baseline> {
         let mut it = lines(raw);
         if it.next()? != HEADER { return None; }
-        let mut map = BTreeMap::new();
+        let mut entries = Vec::with_capacity(raw.len() / 32);
         for l in it {
-            let f = split_unescaped(l, b'\t');
-            if f.len() != 4 { continue; }
+            let Some(f) = split4_unescaped(l, b'\t') else { continue };
             let (Some(size), Some(mtime)) = (parse_u64(f[2]), parse_u64(f[3])) else { continue };
-            map.insert(unescape(f[0]), (f[1] == b"d", size, mtime));
+            entries.push((unescape_fast(f[0]), (f[1] == b"d", size, mtime)));
         }
-        Some(Baseline { map })
+        canonicalize_baseline(&mut entries);
+        Some(Baseline { entries })
     }
 }
 
@@ -395,7 +556,10 @@ pub fn parse_sums(raw: &[u8]) -> Result<Vec<Sum>, SumError> {
         if l.trim_ascii().is_empty() || l.starts_with(b"#") { continue; }
         let err = SumError { line: n + 1 };
         if let Some(rest) = l.strip_prefix(b"SHA256 (") {
-            let close = rest.windows(4).rposition(|w| w == b") = ").ok_or(err)?;
+            let close = (0..rest.len().saturating_sub(3))
+                .rev()
+                .find(|&i| rest[i] == b')' && rest[i + 1] == b' ' && rest[i + 2] == b'=' && rest[i + 3] == b' ')
+                .ok_or(err)?;
             out.push(Sum { digest: from_hex(&rest[close + 4..]).ok_or(err)?, path: rest[..close].to_vec() });
             continue;
         }
@@ -434,6 +598,7 @@ mod tests {
     use super::*;
     use crate::hash::mem::MemFs;
     use crate::hash::sha256;
+    use alloc::collections::BTreeMap;
     use alloc::vec;
 
     fn tree(n: usize) -> Vec<Entry> {
@@ -773,6 +938,40 @@ mod tests {
         let mut actual_rand = random_cases;
         filter_shadowed_deletes(&mut actual_rand);
         assert_eq!(actual_rand, expected_rand, "5,200 randomized nested deletes must match oracle identically");
+    }
+
+    #[test]
+    fn dup_paths_and_unsorted_baseline_last_wins() {
+        let left = vec![
+            Entry::file(b"z", 1, 10),
+            Entry::file(b"a", 1, 10),
+            Entry::file(b"a", 99, 20),
+        ];
+        let right = vec![
+            Entry::file(b"a", 99, 20),
+            Entry::file(b"z", 2, 10),
+            Entry::file(b"z", 1, 10),
+        ];
+        let rows = compare(&left, &right, Method::SizeTime { tolerance: 0 }, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].path, b"a");
+        assert_eq!(rows[0].left.as_ref().unwrap().size, 99);
+        assert_eq!(rows[0].status, Status::Same);
+        assert_eq!(rows[1].path, b"z");
+        assert_eq!(rows[1].right.as_ref().unwrap().size, 1);
+        assert_eq!(rows[1].status, Status::Same);
+
+        let raw = b"loom-sync 1\nz\\tfile\tf\t1\t10\na\\\\b\tf\t2\t20\na\\\\b\tf\t7\t30\n";
+        let b = Baseline::from_bytes(raw).unwrap();
+        assert_eq!(b.len(), 2);
+        assert!(!b.changed(b"a\\b", Some(&Entry::file(b"a\\b", 7, 30)), 0));
+        assert!(b.changed(b"a\\b", Some(&Entry::file(b"a\\b", 2, 20)), 0));
+        assert!(!b.changed(b"z\tfile", Some(&Entry::file(b"z\tfile", 1, 10)), 0));
+        let rt = Baseline::from_bytes(&b.to_bytes()).unwrap();
+        assert_eq!(rt, b);
+
+        assert_eq!(parse_sums(b"SHA256 () = 5891B5B522D5DF086D0FF0B110FBD9D21BB4FC7163AF34D08286A2E846F6BE03\n").unwrap()[0].path, b"");
+        assert_eq!(parse_sums(b"SHA256 (x) = bad\n"), Err(SumError { line: 1 }));
     }
 
     #[test]

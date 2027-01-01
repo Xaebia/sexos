@@ -51,17 +51,98 @@ fn scale(p: Px, s: f32) -> Px {
 pub(super) fn luminance(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
+/// `2^((e - 127) * 5/12)` for biased exponents `e = 118..=254`.
+const POW_INV24_EXP: [f32; 137] = [
+    7.432_544_5e-02, 9.921_256_6e-02, 1.324_328_9e-01, 1.767_767_0e-01, 2.359_685_8e-01, 3.149_802_6e-01,
+    4.204_482_1e-01, 5.612_310_2e-01, 7.491_535_4e-01, 1.000_000_0e+00, 1.334_839_9e+00, 1.781_797_4e+00,
+    2.378_414_2e+00, 3.174_802_1e+00, 4.237_852_4e+00, 5.656_854_2e+00, 7.550_994_5e+00, 1.007_936_8e+01,
+    1.345_434_3e+01, 1.795_939_3e+01, 2.397_291_3e+01, 3.200_000_0e+01, 4.271_487_5e+01, 5.701_751_8e+01,
+    7.610_925_5e+01, 1.015_936_7e+02, 1.356_112_8e+02, 1.810_193_4e+02, 2.416_318_2e+02, 3.225_397_9e+02,
+    4.305_389_6e+02, 5.747_005_7e+02, 7.671_332_2e+02, 1.024_000_0e+03, 1.366_876_0e+03, 1.824_560_6e+03,
+    2.435_496_2e+03, 3.250_997_4e+03, 4.339_560_8e+03, 5.792_618_8e+03, 7.732_218_4e+03, 1.032_127_3e+04,
+    1.377_724_7e+04, 1.839_041_8e+04, 2.454_826_3e+04, 3.276_800_0e+04, 4.374_003_2e+04, 5.838_593_8e+04,
+    7.793_587_7e+04, 1.040_319_2e+05, 1.388_659_5e+05, 1.853_638_0e+05, 2.474_309_9e+05, 3.302_807_4e+05,
+    4.408_719_0e+05, 5.884_933_8e+05, 7.855_444_2e+05, 1.048_576_0e+06, 1.399_681_0e+06, 1.868_350_0e+06,
+    2.493_948_1e+06, 3.329_021_3e+06, 4.443_710_3e+06, 5.931_641_6e+06, 7.917_791_6e+06, 1.056_898_4e+07,
+    1.410_790_1e+07, 1.883_178_8e+07, 2.513_742_1e+07, 3.355_443_2e+07, 4.478_979_3e+07, 5.978_720_1e+07,
+    7.980_633_9e+07, 1.065_286_8e+08, 1.421_987_3e+08, 1.898_125_3e+08, 2.533_693_3e+08, 3.382_074_8e+08,
+    4.514_528_3e+08, 6.026_172_2e+08, 8.043_974_9e+08, 1.073_741_8e+09, 1.433_273_4e+09, 1.913_190_4e+09,
+    2.553_802_8e+09, 3.408_917_8e+09, 4.550_359_3e+09, 6.074_001_0e+09, 8.107_818_6e+09, 1.082_263_9e+10,
+    1.444_649_0e+10, 1.928_375_1e+10, 2.574_072_0e+10, 3.435_973_8e+10, 4.586_474_8e+10, 6.122_209_4e+10,
+    8.172_169_1e+10, 1.090_853_7e+11, 1.456_115_0e+11, 1.943_680_3e+11, 2.594_502_0e+11, 3.463_244_6e+11,
+    4.622_876_9e+11, 6.170_800_4e+11, 8.237_030_3e+11, 1.099_511_6e+12, 1.467_671_9e+12, 1.959_107_0e+12,
+    2.615_094_1e+12, 3.490_731_8e+12, 4.659_568_0e+12, 6.219_777_0e+12, 8.302_406_3e+12, 1.108_238_3e+13,
+    1.479_320_6e+13, 1.974_656_1e+13, 2.635_849_7e+13, 3.518_437_2e+13, 4.696_550_2e+13, 6.269_142_4e+13,
+    8.368_301_1e+13, 1.117_034_2e+14, 1.491_061_7e+14, 1.990_328_6e+14, 2.656_770_0e+14, 3.546_362_5e+14,
+    4.733_826_0e+14, 6.318_899_6e+14, 8.434_719_0e+14, 1.125_899_9e+15, 1.502_896_1e+15, 2.006_125_6e+15,
+    2.677_856_4e+15, 3.574_509_4e+15, 4.771_397_6e+15, 6.369_051_7e+15, 8.501_664_0e+15,
+];
+
+/// `2^((e - 127) * 2.4)` for biased exponents `e = 123..=180` (`e >= 181` overflows `f32`).
+const POW24_EXP: [f32; 58] = [
+    1.288_581_9e-03, 6.801_176_3e-03, 3.589_682_4e-02, 1.894_645_7e-01, 1.000_000_0e+00, 5.278_031_6e+00,
+    2.785_761_8e+01, 1.470_333_9e+02, 7.760_468_8e+02, 4.096_000_0e+03, 2.161_881_8e+04, 1.141_048_0e+05,
+    6.022_487_6e+05, 3.178_688_0e+06, 1.677_721_6e+07, 8.855_067_7e+07, 4.673_732_7e+08, 2.466_810_9e+09,
+    1.301_990_6e+10, 6.871_947_7e+10, 3.627_035_7e+11, 1.914_360_9e+12, 1.010_405_8e+13, 5.332_953_6e+13,
+    2.814_749_8e+14, 1.485_633_8e+15, 7.841_222_4e+15, 4.138_622_0e+16, 2.184_377_8e+17, 1.152_921_5e+18,
+    6.085_156_2e+18, 3.211_764_7e+19, 1.695_179_6e+20, 8.947_211_4e+20, 4.722_366_5e+21, 2.492_480_0e+22,
+    1.315_538_8e+23, 6.943_455_5e+23, 3.664_777_8e+24, 1.934_281_3e+25, 1.020_919_8e+26, 5.388_447_0e+26,
+    2.844_039_4e+27, 1.501_093_0e+28, 7.922_816_3e+28, 4.181_687_5e+29, 2.207_107_9e+30, 1.164_918_5e+31,
+    6.148_476_8e+31, 3.245_185_5e+32, 1.712_819_2e+33, 9.040_313_9e+33, 4.771_506_3e+34, 2.518_416_1e+35,
+    1.329_228_0e+36, 7.015_707_4e+36, 3.702_912_6e+37, 1.954_409_0e+38,
+];
+
+/// Fast `x^2.4` for `x >= (0.04045 + 0.055) / 1.055` (preserving HDR, `+inf`, `NaN`).
+#[inline]
+fn fast_pow_24(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let e = ((bits >> 23) & 0xff) as usize;
+    if e >= 181 {
+        return if e == 255 { x } else { f32::INFINITY };
+    }
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    let t = m - 1.0;
+    let t2 = t * t;
+    let t4 = t2 * t2;
+    let p01 = 3.999_796_8e-1_f32 * t + 1.000_000_2;
+    let p23 = 6.155_867_1e-2_f32 * t - 1.196_407_4e-1;
+    let p45 = 1.370_554_8e-2_f32 * t - 3.327_810_0e-2;
+    let p = (-2.817_535_1e-3_f32 * t2 + p45) * t4 + (p23 * t2 + p01);
+    ((m * m) * p) * POW24_EXP[e.wrapping_sub(123).min(57)]
+}
+
+/// Fast `x^(1/2.4)` for `x >= 0.0031308` (preserving HDR, `+inf`, `NaN`).
+#[inline]
+fn fast_pow_inv24(x: f32) -> f32 {
+    let bits = x.to_bits();
+    let e = ((bits >> 23) & 0xff) as usize;
+    if e == 255 {
+        return x;
+    }
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    let t = m - 1.0;
+    let t2 = t * t;
+    let t4 = t2 * t2;
+    let p01 = 4.166_465_4e-1_f32 * t + 1.000_000_2;
+    let p23 = 6.172_410_4e-2_f32 * t - 1.211_721_8e-1;
+    let p45 = 1.363_336_6e-2_f32 * t - 3.319_370_7e-2;
+    let p = (-2.798_654_6e-3_f32 * t2 + p45) * t4 + (p23 * t2 + p01);
+    p * POW_INV24_EXP[e.wrapping_sub(118).min(136)]
+}
+
+#[inline]
 pub(super) fn srgb_to_linear(v: f32) -> f32 {
     if v < 0.04045 {
         if v < 0.0 {
             0.0
         } else {
-            v / 12.92
+            v * (1.0 / 12.92)
         }
     } else {
-        ((v + 0.055) / 1.055).powf(2.4)
+        fast_pow_24((v + 0.055) * (1.0 / 1.055))
     }
 }
+#[inline]
 pub(super) fn linear_to_srgb(v: f32) -> f32 {
     if v < 0.0031308 {
         if v < 0.0 {
@@ -70,7 +151,7 @@ pub(super) fn linear_to_srgb(v: f32) -> f32 {
             v * 12.92
         }
     } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
+        1.055 * fast_pow_inv24(v) - 0.055
     }
 }
 fn f1(v: f32) -> Px {
@@ -134,41 +215,124 @@ pub(super) fn eval_node(ctx: &Context, n: &Node, ins: &[Val]) -> Vec<Val> {
             pixelwise(t, ins, 1, move |a, o| o[0] = bright_contrast(a[0], a[1][0], a[2][0], premul))
         }
         "CompositorNodeColorBalance" => {
-            let asc = pe(n, "correction_method") == "OFFSET_POWER_SLOPE";
-            let (lift, gamma, gain) = (pc(n, "lift", [1.0; 4]), pc(n, "gamma", [1.0; 4]), pc(n, "gain", [1.0; 4]));
-            let (offset, power, slope) = (pc(n, "offset", [0.0; 4]), pc(n, "power", [1.0; 4]), pc(n, "slope", [1.0; 4]));
-            let basis = pf(n, "offset_basis", 0.0);
-            pixelwise(t, ins, 1, move |a, o| {
-                let c = a[1];
-                let fac = a[0][0].min(1.0);
-                let mut r = [0.0; 3];
-                for k in 0..3 {
-                    r[k] = if asc {
-                        (c[k] * slope[k] + offset[k] + basis).max(0.0).powf(power[k])
+            if pe(n, "correction_method") == "OFFSET_POWER_SLOPE" {
+                let (offset, power, slope) = (pc(n, "offset", [0.0; 4]), pc(n, "power", [1.0; 4]), pc(n, "slope", [1.0; 4]));
+                let basis = pf(n, "offset_basis", 0.0);
+                let off = [offset[0] + basis, offset[1] + basis, offset[2] + basis];
+                let unit_pow = power[0] == 1.0 && power[1] == 1.0 && power[2] == 1.0;
+                pixelwise(t, ins, 1, move |a, o| {
+                    let c = a[1];
+                    let fac = a[0][0].min(1.0);
+                    if fac == 0.0 {
+                        o[0] = c;
+                        return;
+                    }
+                    let r = if unit_pow {
+                        [
+                            (c[0] * slope[0] + off[0]).max(0.0),
+                            (c[1] * slope[1] + off[1]).max(0.0),
+                            (c[2] * slope[2] + off[2]).max(0.0),
+                        ]
                     } else {
-                        let s = linear_to_srgb(c[k]);
-                        let lifted = (s - 1.0) * (2.0 - lift[k]) + 1.0;
-                        let gained = (lifted * gain[k]).max(0.0);
-                        srgb_to_linear(gained).powf(1.0 / gamma[k].max(1e-6))
+                        [
+                            (c[0] * slope[0] + off[0]).max(0.0).powf(power[0]),
+                            (c[1] * slope[1] + off[1]).max(0.0).powf(power[1]),
+                            (c[2] * slope[2] + off[2]).max(0.0).powf(power[2]),
+                        ]
                     };
-                }
-                o[0] = with_a(mix3(rgb(c), r, fac), c[3]);
-            })
+                    o[0] = with_a(mix3(rgb(c), r, fac), c[3]);
+                })
+            } else {
+                let (lift, gamma, gain) = (pc(n, "lift", [1.0; 4]), pc(n, "gamma", [1.0; 4]), pc(n, "gain", [1.0; 4]));
+                let lift_s = [2.0 - lift[0], 2.0 - lift[1], 2.0 - lift[2]];
+                let inv_g = [1.0 / gamma[0].max(1e-6), 1.0 / gamma[1].max(1e-6), 1.0 / gamma[2].max(1e-6)];
+                let unit_gamma = inv_g[0] == 1.0 && inv_g[1] == 1.0 && inv_g[2] == 1.0;
+                pixelwise(t, ins, 1, move |a, o| {
+                    let c = a[1];
+                    let fac = a[0][0].min(1.0);
+                    if fac == 0.0 {
+                        o[0] = c;
+                        return;
+                    }
+                    let mut r = [0.0; 3];
+                    if unit_gamma {
+                        for k in 0..3 {
+                            let s = linear_to_srgb(c[k]);
+                            let lifted = (s - 1.0) * lift_s[k] + 1.0;
+                            let gained = (lifted * gain[k]).max(0.0);
+                            r[k] = srgb_to_linear(gained);
+                        }
+                    } else {
+                        for k in 0..3 {
+                            let s = linear_to_srgb(c[k]);
+                            let lifted = (s - 1.0) * lift_s[k] + 1.0;
+                            let gained = (lifted * gain[k]).max(0.0);
+                            let lin = srgb_to_linear(gained);
+                            r[k] = if inv_g[k] == 1.0 { lin } else { lin.powf(inv_g[k]) };
+                        }
+                    }
+                    o[0] = with_a(mix3(rgb(c), r, fac), c[3]);
+                })
+            }
         }
         "CompositorNodeColorCorrection" => {
             let cc = ColorCorrection::from_node(n);
             pixelwise(t, ins, 1, move |a, o| o[0] = cc.apply(a[0], a[1][0]))
         }
-        "CompositorNodeExposure" => pixelwise(t, ins, 1, |a, o| {
-            let m = 2f32.powf(a[1][0]);
-            o[0] = [a[0][0] * m, a[0][1] * m, a[0][2] * m, a[0][3]];
-        }),
-        "CompositorNodeGamma" => pixelwise(t, ins, 1, |a, o| {
-            let g = a[1][0];
-            let c = a[0];
-            let p = |v: f32| if v > 0.0 { v.powf(g) } else { v };
-            o[0] = [p(c[0]), p(c[1]), p(c[2]), c[3]];
-        }),
+        "CompositorNodeExposure" => {
+            if let Some(p) = ins[1].single() {
+                let m = p[0].exp2();
+                pixelwise(t, ins, 1, move |a, o| {
+                    o[0] = [a[0][0] * m, a[0][1] * m, a[0][2] * m, a[0][3]];
+                })
+            } else {
+                pixelwise(t, ins, 1, |a, o| {
+                    let m = a[1][0].exp2();
+                    o[0] = [a[0][0] * m, a[0][1] * m, a[0][2] * m, a[0][3]];
+                })
+            }
+        }
+        "CompositorNodeGamma" => {
+            if let Some(p) = ins[1].single() {
+                let g = p[0];
+                if g == 1.0 {
+                    pixelwise(t, ins, 1, |a, o| o[0] = a[0])
+                } else if g == 2.0 {
+                    pixelwise(t, ins, 1, |a, o| {
+                        let c = a[0];
+                        o[0] = [
+                            if c[0] > 0.0 { c[0] * c[0] } else { c[0] },
+                            if c[1] > 0.0 { c[1] * c[1] } else { c[1] },
+                            if c[2] > 0.0 { c[2] * c[2] } else { c[2] },
+                            c[3],
+                        ];
+                    })
+                } else if g == 0.5 {
+                    pixelwise(t, ins, 1, |a, o| {
+                        let c = a[0];
+                        o[0] = [
+                            if c[0] > 0.0 { c[0].sqrt() } else { c[0] },
+                            if c[1] > 0.0 { c[1].sqrt() } else { c[1] },
+                            if c[2] > 0.0 { c[2].sqrt() } else { c[2] },
+                            c[3],
+                        ];
+                    })
+                } else {
+                    pixelwise(t, ins, 1, move |a, o| {
+                        let c = a[0];
+                        let p = |v: f32| if v > 0.0 { v.powf(g) } else { v };
+                        o[0] = [p(c[0]), p(c[1]), p(c[2]), c[3]];
+                    })
+                }
+            } else {
+                pixelwise(t, ins, 1, |a, o| {
+                    let g = a[1][0];
+                    let c = a[0];
+                    let p = |v: f32| if v > 0.0 { v.powf(g) } else { v };
+                    o[0] = [p(c[0]), p(c[1]), p(c[2]), c[3]];
+                })
+            }
+        }
         "CompositorNodeHueCorrect" => {
             let m = match n.prop("mapping") {
                 Some(Prop::Curve(c)) => c.clone(),
@@ -254,19 +418,21 @@ pub(super) fn eval_node(ctx: &Context, n: &Node, ins: &[Val]) -> Vec<Val> {
             })
         }
         "CompositorNodeConvertColorSpace" => {
-            let (from, to) = (pe(n, "from_color_space").to_string(), pe(n, "to_color_space").to_string());
-            let to_lin = from == "sRGB" && to != "sRGB";
-            let to_srgb = from != "sRGB" && to == "sRGB";
-            pixelwise(t, ins, 1, move |a, o| {
-                let c = a[0];
-                o[0] = if to_lin {
-                    [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3]]
-                } else if to_srgb {
-                    [linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2]), c[3]]
-                } else {
-                    c
-                };
-            })
+            let from = pe(n, "from_color_space");
+            let to = pe(n, "to_color_space");
+            if from == "sRGB" && to != "sRGB" {
+                pixelwise(t, ins, 1, |a, o| {
+                    let c = a[0];
+                    o[0] = [srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), c[3]];
+                })
+            } else if from != "sRGB" && to == "sRGB" {
+                pixelwise(t, ins, 1, |a, o| {
+                    let c = a[0];
+                    o[0] = [linear_to_srgb(c[0]), linear_to_srgb(c[1]), linear_to_srgb(c[2]), c[3]];
+                })
+            } else {
+                pixelwise(t, ins, 1, |a, o| o[0] = a[0])
+            }
         }
         "CompositorNodePosterize" => pixelwise(t, ins, 1, |a, o| {
             let s = a[1][0].clamp(2.0, 1024.0);
@@ -305,27 +471,37 @@ pub(super) fn eval_node(ctx: &Context, n: &Node, ins: &[Val]) -> Vec<Val> {
         }
         "CompositorNodeDiffMatte" => {
             let (tol, fall) = (pf(n, "tolerance", 0.1), pf(n, "falloff", 0.1));
+            let top = tol + fall;
+            let inv_fall = 1.0 / fall.max(1e-6);
             pixelwise(t, ins, 2, move |a, o| {
                 let (c, k) = (a[0], a[1]);
-                let d = ((c[0] - k[0]).abs() + (c[1] - k[1]).abs() + (c[2] - k[2]).abs()) / 3.0;
-                let alpha = if d > tol + fall { c[3] } else { (d - tol).max(0.0) / fall.max(1e-6) };
+                let d = ((c[0] - k[0]).abs() + (c[1] - k[1]).abs() + (c[2] - k[2]).abs()) * (1.0 / 3.0);
+                let alpha = if d > top { c[3] } else { (d - tol).max(0.0) * inv_fall };
                 matte_out(o, c, alpha);
             })
         }
         "CompositorNodeDistanceMatte" => {
             let (tol, fall) = (pf(n, "tolerance", 0.1), pf(n, "falloff", 0.1));
-            let ycc = pe(n, "channel") == "YCC";
-            pixelwise(t, ins, 2, move |a, o| {
-                let (c, k) = (a[0], a[1]);
-                let d = if ycc {
+            let top = tol + fall;
+            let inv_fall = 1.0 / fall.max(1e-6);
+            if pe(n, "channel") == "YCC" {
+                pixelwise(t, ins, 2, move |a, o| {
+                    let (c, k) = (a[0], a[1]);
                     let (cy, ky) = (rgb_to_ycc(rgb(c), YccMode::Bt709), rgb_to_ycc(rgb(k), YccMode::Bt709));
-                    ((cy[1] - ky[1]).powi(2) + (cy[2] - ky[2]).powi(2)).sqrt()
-                } else {
-                    ((c[0] - k[0]).powi(2) + (c[1] - k[1]).powi(2) + (c[2] - k[2]).powi(2)).sqrt()
-                };
-                let alpha = if d > tol + fall { c[3] } else { (d - tol).max(0.0) / fall.max(1e-6) };
-                matte_out(o, c, alpha);
-            })
+                    let (d1, d2) = (cy[1] - ky[1], cy[2] - ky[2]);
+                    let d = (d1 * d1 + d2 * d2).sqrt();
+                    let alpha = if d > top { c[3] } else { (d - tol).max(0.0) * inv_fall };
+                    matte_out(o, c, alpha);
+                })
+            } else {
+                pixelwise(t, ins, 2, move |a, o| {
+                    let (c, k) = (a[0], a[1]);
+                    let (d0, d1, d2) = (c[0] - k[0], c[1] - k[1], c[2] - k[2]);
+                    let d = (d0 * d0 + d1 * d1 + d2 * d2).sqrt();
+                    let alpha = if d > top { c[3] } else { (d - tol).max(0.0) * inv_fall };
+                    matte_out(o, c, alpha);
+                })
+            }
         }
         "CompositorNodeColorMatte" => {
             let (he, se, ve) = (pf(n, "color_hue", 0.01), pf(n, "color_saturation", 0.1), pf(n, "color_value", 0.1));
@@ -340,24 +516,47 @@ pub(super) fn eval_node(ctx: &Context, n: &Node, ins: &[Val]) -> Vec<Val> {
         }
         "CompositorNodeChromaMatte" => {
             let (acc, cut, fall) = (pf(n, "tolerance", 0.5236), pf(n, "threshold", 0.1745), pf(n, "gain", 1.0));
-            pixelwise(t, ins, 2, move |a, o| {
-                let (c, k) = (a[0], a[1]);
-                let cy = rgb_to_ycc(rgb(c), YccMode::Bt709);
+            let inv_tan_half = 1.0 / (acc * 0.5).tan();
+            let half_cut = cut * 0.5;
+            let inv_fall = 1.0 / fall.max(1e-6);
+            if let Some(k) = ins[1].single() {
                 let ky = rgb_to_ycc(rgb(k), YccMode::Bt709);
-                let (cc, kc) = ([cy[1] * 2.0 - 1.0, cy[2] * 2.0 - 1.0], [ky[1] * 2.0 - 1.0, ky[2] * 2.0 - 1.0]);
-                let ang = kc[1].atan2(kc[0]);
-                let (s, co) = ang.sin_cos();
-                let r = [co * cc[0] + s * cc[1], -s * cc[0] + co * cc[1]];
-                let fg = r[0] - r[1].abs() / (acc / 2.0).tan();
-                let mut alpha = c[3];
-                if fg > 0.0 {
-                    alpha = 1.0 - fg / fall.max(1e-6);
-                    if r[1].atan2(r[0]).abs() < cut / 2.0 {
-                        alpha = 0.0;
+                let kc = [ky[1] * 2.0 - 1.0, ky[2] * 2.0 - 1.0];
+                let (s, co) = kc[1].atan2(kc[0]).sin_cos();
+                pixelwise(t, ins, 2, move |a, o| {
+                    let c = a[0];
+                    let cy = rgb_to_ycc(rgb(c), YccMode::Bt709);
+                    let cc = [cy[1] * 2.0 - 1.0, cy[2] * 2.0 - 1.0];
+                    let r = [co * cc[0] + s * cc[1], -s * cc[0] + co * cc[1]];
+                    let fg = r[0] - r[1].abs() * inv_tan_half;
+                    let mut alpha = c[3];
+                    if fg > 0.0 {
+                        alpha = 1.0 - fg * inv_fall;
+                        if r[1].atan2(r[0]).abs() < half_cut {
+                            alpha = 0.0;
+                        }
                     }
-                }
-                matte_out(o, c, alpha);
-            })
+                    matte_out(o, c, alpha);
+                })
+            } else {
+                pixelwise(t, ins, 2, move |a, o| {
+                    let (c, k) = (a[0], a[1]);
+                    let cy = rgb_to_ycc(rgb(c), YccMode::Bt709);
+                    let ky = rgb_to_ycc(rgb(k), YccMode::Bt709);
+                    let (cc, kc) = ([cy[1] * 2.0 - 1.0, cy[2] * 2.0 - 1.0], [ky[1] * 2.0 - 1.0, ky[2] * 2.0 - 1.0]);
+                    let (s, co) = kc[1].atan2(kc[0]).sin_cos();
+                    let r = [co * cc[0] + s * cc[1], -s * cc[0] + co * cc[1]];
+                    let fg = r[0] - r[1].abs() * inv_tan_half;
+                    let mut alpha = c[3];
+                    if fg > 0.0 {
+                        alpha = 1.0 - fg * inv_fall;
+                        if r[1].atan2(r[0]).abs() < half_cut {
+                            alpha = 0.0;
+                        }
+                    }
+                    matte_out(o, c, alpha);
+                })
+            }
         }
         "CompositorNodeChannelMatte" => {
             let space = pe(n, "color_space").to_string();
@@ -491,11 +690,28 @@ pub(super) fn eval_node(ctx: &Context, n: &Node, ins: &[Val]) -> Vec<Val> {
             })
         }
         "CompositorNodeCombineColor" => {
-            let (mode, ycc) = (pe(n, "mode").to_string(), YccMode::from_name(pe(n, "ycc_mode")));
-            pixelwise(t, ins, 1, move |a, o| {
-                let c = from_mode(&mode, ycc, [a[0][0], a[1][0], a[2][0]]);
-                o[0] = with_a(c, a[3][0]);
-            })
+            let mode = pe(n, "mode");
+            let ycc = YccMode::from_name(pe(n, "ycc_mode"));
+            match mode {
+                "HSV" => pixelwise(t, ins, 1, |a, o| o[0] = with_a(hsv_to_rgb([a[0][0], a[1][0], a[2][0]]), a[3][0])),
+                "HSL" => pixelwise(t, ins, 1, |a, o| o[0] = with_a(hsl_to_rgb([a[0][0], a[1][0], a[2][0]]), a[3][0])),
+                "YCC" => {
+                    let (m, off) = ycc.matrix();
+                    let inv = mat_inv(&m);
+                    pixelwise(t, ins, 1, move |a, o| {
+                        let c = mat_mul(&inv, [a[0][0] - off[0], a[1][0] - off[1], a[2][0] - off[2]]);
+                        o[0] = with_a(c, a[3][0]);
+                    })
+                }
+                "YUV" => {
+                    let inv = mat_inv(&YUV);
+                    pixelwise(t, ins, 1, move |a, o| {
+                        let c = mat_mul(&inv, [a[0][0], a[1][0], a[2][0]]);
+                        o[0] = with_a(c, a[3][0]);
+                    })
+                }
+                _ => pixelwise(t, ins, 1, |a, o| o[0] = with_a([a[0][0], a[1][0], a[2][0]], a[3][0])),
+            }
         }
         "CompositorNodeSeparateXYZ" => pixelwise(t, ins, 3, |a, o| {
             for k in 0..3 {
@@ -740,38 +956,41 @@ impl ColorCorrection {
 
     fn apply(&self, c: Px, mask: f32) -> Px {
         const MARGIN: f32 = 0.10;
-        let div = 0.5 / MARGIN;
-        let level = (c[0] + c[1] + c[2]) / 3.0;
+        const DIV: f32 = 0.5 / MARGIN;
+        let level = (c[0] + c[1] + c[2]) * (1.0 / 3.0);
         let (mut ls, mut lm, mut lh) = (0.0, 0.0, 0.0);
         if level < self.start - MARGIN {
             ls = 1.0;
         } else if level < self.start + MARGIN {
-            lm = (level - self.start) * div + 0.5;
+            lm = (level - self.start) * DIV + 0.5;
             ls = 1.0 - lm;
         } else if level < self.end - MARGIN {
             lm = 1.0;
         } else if level < self.end + MARGIN {
-            lh = (level - self.end) * div + 0.5;
+            lh = (level - self.end) * DIV + 0.5;
             lm = 1.0 - lh;
         } else {
             lh = 1.0;
         }
         let [m, s, mi, h] = &self.ranges;
-        let w = |f: fn(&Range) -> f32| ls * f(s) + lm * f(mi) + lh * f(h);
-        let contrast = w(|r| r.contrast) * m.contrast;
-        let saturation = w(|r| r.saturation) * m.saturation;
-        let gamma = w(|r| r.gamma) * m.gamma;
-        let gain = w(|r| r.gain) * m.gain;
-        let lift = w(|r| r.lift) + m.lift;
+        let contrast = (ls * s.contrast + lm * mi.contrast + lh * h.contrast) * m.contrast;
+        let saturation = (ls * s.saturation + lm * mi.saturation + lh * h.saturation) * m.saturation;
+        let gamma = (ls * s.gamma + lm * mi.gamma + lh * h.gamma) * m.gamma;
+        let gain = (ls * s.gain + lm * mi.gain + lh * h.gain) * m.gain;
+        let lift = (ls * s.lift + lm * mi.lift + lh * h.lift) + m.lift;
         let inv_gamma = 1.0 / gamma;
+        let unit_gamma = inv_gamma == 1.0;
         let luma = luminance(rgb(c));
+        let msk = mask.min(1.0);
         let mut out = c;
         for k in 0..3 {
             let mut v = luma + saturation * (c[k] - luma);
             v = 0.5 + (v - 0.5) * contrast;
             let base = v * gain + lift;
-            v = if base >= 0.0 { base.powf(inv_gamma) } else { v };
-            v = c[k] + (v - c[k]) * mask.min(1.0);
+            if base >= 0.0 {
+                v = if unit_gamma { base } else { base.powf(inv_gamma) };
+            }
+            v = c[k] + (v - c[k]) * msk;
             if self.channels[k] {
                 out[k] = v;
             }
@@ -825,11 +1044,6 @@ pub(super) fn rgb_to_ycc(c: [f32; 3], mode: YccMode) -> [f32; 3] {
     [v[0] + o[0], v[1] + o[1], v[2] + o[2]]
 }
 
-fn ycc_to_rgb(c: [f32; 3], mode: YccMode) -> [f32; 3] {
-    let (m, o) = mode.matrix();
-    mat_mul(&mat_inv(&m), [c[0] - o[0], c[1] - o[1], c[2] - o[2]])
-}
-
 const YUV: [[f32; 3]; 3] = [[0.2126, 0.7152, 0.0722], [-0.09991, -0.33609, 0.436], [0.615, -0.55861, -0.05639]];
 
 fn rgb_to_yuv(c: [f32; 3]) -> [f32; 3] {
@@ -842,16 +1056,6 @@ fn to_mode(mode: &str, ycc: YccMode, c: [f32; 3]) -> [f32; 3] {
         "HSL" => rgb_to_hsl(c),
         "YCC" => rgb_to_ycc(c, ycc),
         "YUV" => rgb_to_yuv(c),
-        _ => c,
-    }
-}
-
-fn from_mode(mode: &str, ycc: YccMode, c: [f32; 3]) -> [f32; 3] {
-    match mode {
-        "HSV" => hsv_to_rgb(c),
-        "HSL" => hsl_to_rgb(c),
-        "YCC" => ycc_to_rgb(c, ycc),
-        "YUV" => mat_mul(&mat_inv(&YUV), c),
         _ => c,
     }
 }

@@ -4,9 +4,11 @@
 //! on one core is gone on all of them. Core 1 is the guest core and runs program
 //! records, away from the desktop. Cores 2 and up run the services that have moved, apps
 //! and programs.
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use limine::mp::MpInfo;
-use limine::request::MpResponse;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as O};
+use limine::{mp::MpInfo, request::MpResponse};
+use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr4, Cr4Flags};
+use x86_64::registers::model_specific::{Efer, EferFlags, GsBase, Msr};
+use x86_64::registers::xcontrol::{XCr0, XCr0Flags};
 
 pub static ONLINE: AtomicU32 = AtomicU32::new(1);
 static CR3: AtomicU64 = AtomicU64::new(0);
@@ -17,14 +19,14 @@ static XCR0: AtomicU64 = AtomicU64::new(0);
 static NEXT_CORE: AtomicU32 = AtomicU32::new(1);
 static GUEST: AtomicU32 = AtomicU32::new(0);
 /// Where records run: core 1, or core 0 on a machine with only one.
-pub fn guest_core() -> u32 { GUEST.load(Ordering::Acquire) }
+pub fn guest_core() -> u32 { GUEST.load(O::Acquire) }
 pub const WAKE_VECTOR: u8 = 0xF1;
 /// Asks a core to let a just-woken interactive task run now (scheduler latency classes).
 pub const PREEMPT_VECTOR: u8 = 0xF2;
 /// Parks APs before system suspend (s2idle / S3) until BSP wakes them.
 pub const PARK_VECTOR: u8 = 0xF3;
 
-static AP_PARK_REQUEST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static AP_PARK_REQUEST: AtomicBool = AtomicBool::new(false);
 static AP_PARKED_CORES: AtomicU32 = AtomicU32::new(0);
 static AP_CORE_LOCAL: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 static AP_GDT_BASE: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
@@ -35,6 +37,9 @@ static AP_SAVED_APIC_X2: AtomicU64 = AtomicU64::new(0);
 static AP_SAVED_STAR: AtomicU64 = AtomicU64::new(0);
 static AP_SAVED_LSTAR: AtomicU64 = AtomicU64::new(0);
 static AP_SAVED_SFMASK: AtomicU64 = AtomicU64::new(0);
+const SAVED_MSRS: [(u32, &AtomicU64); 3] = [
+    (0xC000_0081, &AP_SAVED_STAR), (0xC000_0082, &AP_SAVED_LSTAR), (0xC000_0084, &AP_SAVED_SFMASK),
+];
 /// Services that run away from core 0, as domain ids. Shell and Display stay: the
 /// kernel's lifecycle paths and the desktop's hot path still assume core 0. Network,
 /// Files, Storage and the disk driver moved first; the hardware drivers that probe at
@@ -56,7 +61,7 @@ static PROGRAM_ORDER: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 /// The physical core behind a logical one (0 and 1 are themselves).
 pub fn program_core(logical: u32) -> u32 {
     match logical.checked_sub(2).and_then(|i| PROGRAM_ORDER.get(i as usize)) {
-        Some(c) => match c.load(Ordering::Acquire) { 0 => logical, c => c },
+        Some(c) => match c.load(O::Acquire) { 0 => logical, c => c },
         None => logical,
     }
 }
@@ -66,7 +71,7 @@ fn rank_program_cores(online: u32) {
     for (i, slot) in order[..n].iter_mut().enumerate() { *slot = 2 + i as u32; }
     // Stable: equal cores keep their order, so machines without ranking are unchanged.
     order[..n].sort_by_key(|&c| core::cmp::Reverse(crate::hal::acpi::highest_perf(c)));
-    for (i, &c) in order[..n].iter().enumerate() { PROGRAM_ORDER[i].store(c, Ordering::Release); }
+    for (i, &c) in order[..n].iter().enumerate() { PROGRAM_ORDER[i].store(c, O::Release); }
     if n > 0 {
         let (best, worst) = (crate::hal::acpi::highest_perf(order[0]), crate::hal::acpi::highest_perf(order[n - 1]));
         crate::serial_println!("[smp.preferred] program_cores={} first={} highest_perf={}..{} ranked={}", n, order[0], worst, best, (best != worst) as u8);
@@ -75,35 +80,31 @@ fn rank_program_cores(online: u32) {
 /// The logical core a domain's task belongs to, before preference order.
 pub fn logical_home(pd: u64) -> u32 {
     if crate::program_records::is_record(pd) { return guest_core(); }
-    let spare = COVERED_SPARE.load(Ordering::Acquire);
+    let spare = COVERED_SPARE.load(O::Acquire);
     if spare == 0 { return 0; }
-    // Apps of every incarnation follow, spread by domain.
-    if sex_pdx::app_catalog::app_of(pd as u32).is_some_and(|app| app != sex_pdx::app_catalog::App::Program) { return 2 + pd as u32 % spare; }
-    // Programs leave the desktop's core too; rows sharing a key each run in their own
-    // view (`views`), so they spread like any other.
-    if sex_pdx::app_catalog::app_of(pd as u32) == Some(sex_pdx::app_catalog::App::Program) { return 2 + pd as u32 % spare; }
+    // Apps of every incarnation and program rows leave the desktop's core, spread by domain.
+    if sex_pdx::app_catalog::app_of(pd as u32).is_some() { return 2 + pd as u32 % spare; }
     match MOVED.iter().position(|m| *m == pd) { Some(index) => 2 + index as u32 % spare, None => 0 }
 }
 static LAPIC_OF: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 pub fn local_apic_of(core: u32) -> Option<u32> {
-    LAPIC_OF.get(core as usize)?.load(Ordering::Acquire).checked_sub(1)
+    LAPIC_OF.get(core as usize)?.load(O::Acquire).checked_sub(1)
 }
 static COVERED_SPARE: AtomicU32 = AtomicU32::new(0);
 /// Cores programs and their workers run on (2 and up); 0 on machines with two or fewer.
-pub fn program_cores() -> u32 { COVERED_SPARE.load(Ordering::Acquire) }
+pub fn program_cores() -> u32 { COVERED_SPARE.load(O::Acquire) }
 
 pub fn boot_aps(smp: &MpResponse) {
-    use x86_64::registers::control::{Cr0, Cr3, Cr4};
-    use x86_64::registers::model_specific::Efer;
-    CR3.store(Cr3::read().0.start_address().as_u64(), Ordering::Release);
-    CR0.store(Cr0::read().bits(), Ordering::Release);
-    CR4.store(Cr4::read().bits(), Ordering::Release);
-    EFER.store(Efer::read().bits(), Ordering::Release);
-    if Cr4::read().contains(x86_64::registers::control::Cr4Flags::OSXSAVE) {
-        XCR0.store(x86_64::registers::xcontrol::XCr0::read().bits(), Ordering::Release);
-    }
+    CR3.store(Cr3::read().0.start_address().as_u64(), O::Release);
+    CR0.store(Cr0::read().bits(), O::Release);
+    CR4.store(Cr4::read().bits(), O::Release);
+    EFER.store(Efer::read().bits(), O::Release);
+    if Cr4::read().contains(Cr4Flags::OSXSAVE) { XCR0.store(XCr0::read().bits(), O::Release); }
     let bsp_id = smp.bsp_lapic_id;
-    LAPIC_OF[0].store(bsp_id + 1, Ordering::Release);
+    if bsp_id >= 256 || smp.cpus().iter().any(|c| c.lapic_id >= 256) {
+        tlb::HIGH_LAPIC.store(true, O::Release);
+    }
+    LAPIC_OF[0].store(bsp_id + 1, O::Release);
     let mut expected = 1u32;
     for cpu in smp.cpus() {
         if cpu.lapic_id == bsp_id { continue; }
@@ -111,50 +112,51 @@ pub fn boot_aps(smp: &MpResponse) {
         cpu.bootstrap(limine_ap_entry, 0);
         expected += 1;
         let mut spins = 0u64;
-        while ONLINE.load(Ordering::Acquire) < expected {
+        while ONLINE.load(O::Acquire) < expected {
             core::hint::spin_loop();
             spins += 1;
             assert!(spins < 40_000_000_000, "SMP_CORE_NEVER_ONLINE");
         }
     }
-    if ONLINE.load(Ordering::Acquire) > 1 { GUEST.store(1, Ordering::Release); }
-    rank_program_cores(ONLINE.load(Ordering::Acquire));
-    COVERED_SPARE.store(ONLINE.load(Ordering::Acquire).saturating_sub(2), Ordering::Release);
-    tlb::COVERED.store(ONLINE.load(Ordering::Acquire), Ordering::Release);
-    crate::serial_println!("[smp.online] cores={} present={}", ONLINE.load(Ordering::Acquire), smp.cpus().len());
+    let online = ONLINE.load(O::Acquire);
+    if online > 1 { GUEST.store(1, O::Release); }
+    rank_program_cores(online);
+    COVERED_SPARE.store(online.saturating_sub(2), O::Release);
+    tlb::COVERED.store(online, O::Release);
+    crate::serial_println!("[smp.online] cores={} present={}", online, smp.cpus().len());
+}
+
+unsafe fn restore_cr_regs(check_cr3: bool) {
+    let (cr0, cr3, cr4, efer, xcr0) = saved_cr_regs();
+    if efer != 0 { Efer::write(EferFlags::from_bits_truncate(efer)); }
+    if cr0 != 0 { Cr0::write(Cr0Flags::from_bits_truncate(cr0)); }
+    if cr4 != 0 { Cr4::write(Cr4Flags::from_bits_truncate(cr4)); }
+    if xcr0 != 0 { XCr0::write(XCr0Flags::from_bits_truncate(xcr0)); }
+    if check_cr3 { assert_eq!(Cr3::read().0.start_address().as_u64(), cr3, "SMP_SECOND_TRANSLATION_ROOT"); }
 }
 
 extern "C" fn limine_ap_entry(info: &MpInfo) -> ! {
-    use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr4, Cr4Flags};
-    use x86_64::registers::model_specific::{Efer, EferFlags};
-    use x86_64::registers::xcontrol::{XCr0, XCr0Flags};
     x86_64::instructions::interrupts::disable();
     unsafe {
-        Efer::write(EferFlags::from_bits_truncate(EFER.load(Ordering::Acquire)));
-        Cr0::write(Cr0Flags::from_bits_truncate(CR0.load(Ordering::Acquire)));
-        Cr4::write(Cr4Flags::from_bits_truncate(CR4.load(Ordering::Acquire)));
-        let xcr0 = XCR0.load(Ordering::Acquire);
-        if xcr0 != 0 { XCr0::write(XCr0Flags::from_bits_truncate(xcr0)); }
-        // One address space: the bootloader hands every core the same root.
-        assert_eq!(Cr3::read().0.start_address().as_u64(), CR3.load(Ordering::Acquire), "SMP_SECOND_TRANSLATION_ROOT");
+        restore_cr_regs(true);
         let (tss, gdt_base, gdt_limit) = crate::gdt::init_core();
         crate::interrupts::init_idt();
-        let core = NEXT_CORE.fetch_add(1, Ordering::Relaxed);
+        let core = NEXT_CORE.fetch_add(1, O::Relaxed);
         crate::core_local::CoreLocal::init_with_tss(core, tss);
-        AP_CORE_LOCAL[core as usize].store(x86_64::registers::model_specific::GsBase::read().as_u64(), Ordering::Release);
-        AP_GDT_BASE[core as usize].store(gdt_base, Ordering::Release);
-        AP_GDT_LIMIT[core as usize].store(gdt_limit as u32, Ordering::Release);
-        LAPIC_OF[core as usize].store(info.lapic_id + 1, Ordering::Release);
+        AP_CORE_LOCAL[core as usize].store(GsBase::read().as_u64(), O::Release);
+        AP_GDT_BASE[core as usize].store(gdt_base, O::Release);
+        AP_GDT_LIMIT[core as usize].store(gdt_limit as u32, O::Release);
+        LAPIC_OF[core as usize].store(info.lapic_id + 1, O::Release);
         crate::serial_println!("[smp.core.online] core={} lapic={}", core, info.lapic_id);
     }
     crate::apic::enable_local();
     crate::apic::start_local_timer();
     crate::hal::acpi::cpu_init_local();
-    ONLINE.fetch_add(1, Ordering::Release);
+    ONLINE.fetch_add(1, O::Release);
     unsafe {
         // The timer wakes this core until BOOT is done; its handler defers until then.
         while (crate::ipc::BOOT_CONTROLLER.phase() as u8) < (crate::ipc::BootPhase::SchedulerRunning as u8)
-            || !crate::core_local::INITIALIZED.load(Ordering::Acquire) {
+            || !crate::core_local::INITIALIZED.load(O::Acquire) {
             x86_64::instructions::interrupts::enable_and_hlt();
             x86_64::instructions::interrupts::disable();
         }
@@ -166,18 +168,22 @@ extern "C" fn limine_ap_entry(info: &MpInfo) -> ! {
 /// True when every core that has ever started answers shootdowns. Code that retires
 /// pages checks this and refuses otherwise, rather than leave a stale translation.
 pub fn shootdown_covers_all() -> bool {
-    crate::core_local::INITIALIZED_CORES.load(Ordering::Acquire) == tlb::COVERED.load(Ordering::Acquire).max(1)
+    crate::core_local::INITIALIZED_CORES.load(O::Acquire) == tlb::COVERED.load(O::Acquire).max(1)
 }
 
 pub mod tlb {
-    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
     pub const VECTOR: u8 = 0xF0;
     pub static COVERED: AtomicU32 = AtomicU32::new(0);
+    pub static HIGH_LAPIC: AtomicBool = AtomicBool::new(false);
     static LOCK: AtomicBool = AtomicBool::new(false);
     static PAGE: AtomicU64 = AtomicU64::new(0);
     static GENERATION: AtomicU64 = AtomicU64::new(0);
     static OWED: AtomicU32 = AtomicU32::new(0);
     static SERVED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    static TARGET_MASK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    /// `0` = broadcast `PAGE` to all cores; `1..` = targeted `invalidate_pcid` on `TARGET_MASK`.
+    static TARGET_PCID: AtomicU16 = AtomicU16::new(0);
     static SENT: AtomicU64 = AtomicU64::new(0);
 
     /// A request for every translation, not one page: `PAGE` holds this instead of an address.
@@ -188,16 +194,21 @@ pub mod tlb {
     // `views` also flushes this core's other views when it next enters them.
     fn invalidate(va: u64) { crate::views::invalidate(va) }
 
-    /// Answer a request not yet answered here. Touches no per-core GS data, since an
-    /// interrupt from user mode arrives with the user's GS still loaded.
+    /// Answer a request not yet answered here (must run with `IF=0` on this core).
+    /// Touches no per-core GS data, since an interrupt from user mode arrives with user GS.
     pub fn service() {
         let generation = GENERATION.load(Ordering::Acquire);
-        if generation == 0 { return; }
-        let core = crate::apic::local_id() as usize;
-        if SERVED[core].load(Ordering::Relaxed) == generation { return; }
-        SERVED[core].store(generation, Ordering::Relaxed);
-        invalidate(PAGE.load(Ordering::Acquire));
-        OWED.fetch_sub(1, Ordering::AcqRel);
+        let id = crate::apic::local_id() as usize;
+        if generation == 0 || generation & 1 != 0 || id >= 256 || SERVED[id].load(Ordering::Relaxed) >= generation { return; }
+        let (pcid, va) = (TARGET_PCID.load(Ordering::Acquire), PAGE.load(Ordering::Acquire));
+        let targeted = pcid == 0 || TARGET_MASK[id / 64].load(Ordering::Acquire) & (1u64 << (id & 63)) != 0;
+        core::sync::atomic::fence(Ordering::Acquire);
+        if GENERATION.load(Ordering::Acquire) != generation { return; }
+        SERVED[id].store(generation, Ordering::Relaxed);
+        if targeted {
+            if pcid != 0 { crate::views::invalidate_pcid(pcid) } else { invalidate(va) }
+            OWED.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Remove `va`'s translation on every core. Returns after all have done so. Waits
@@ -211,182 +222,166 @@ pub mod tlb {
         if count > BATCH { request(EVERYTHING); } else { for va in pages { request(va & !0xFFF); } }
     }
 
+    /// Flushes `view_pcid` locally and shoots down only remote APIC IDs set in `target_mask`.
+    fn sched_running() -> bool {
+        crate::ipc::BOOT_PHASE.load(Ordering::Acquire) >= crate::ipc::BootPhase::SchedulerRunning as u8
+    }
+    pub fn flush_view_on_mask(view_pcid: u16, mut target_mask: [u64; 4]) {
+        if view_pcid == 0 || HIGH_LAPIC.load(Ordering::Acquire) { return request(EVERYTHING); }
+        let me = crate::apic::local_id() as usize;
+        if me < 256 { target_mask[me / 64] &= !(1u64 << (me & 63)); }
+        let targets: u32 = target_mask.iter().map(|w| w.count_ones()).sum();
+        if targets == 0 || !sched_running() { return crate::views::invalidate_pcid(view_pcid); }
+        send_shootdown(me, target_mask, view_pcid, EVERYTHING, targets);
+    }
+
     /// A core that waited through BOOT forgets every translation, global ones included.
     pub fn forget_all() {
-        use x86_64::registers::control::{Cr4, Cr4Flags};
-        let cr4 = Cr4::read();
-        unsafe { Cr4::write(cr4 - Cr4Flags::PAGE_GLOBAL); Cr4::write(cr4); }
+        let cr4 = super::Cr4::read();
+        unsafe { super::Cr4::write(cr4 - super::Cr4Flags::PAGE_GLOBAL); super::Cr4::write(cr4); }
     }
     fn request(va: u64) {
         invalidate(va);
         // Until BOOT hands over, the other cores wait in `limine_ap_entry` and have used
         // no translation BOOT changes; each forgets all it holds when it leaves that wait.
-        let running = crate::ipc::BootPhase::SchedulerRunning as u8;
-        if crate::ipc::BOOT_PHASE.load(Ordering::Acquire) < running { return; }
         let others = COVERED.load(Ordering::Acquire).saturating_sub(1);
-        if others == 0 { return; }
+        if !sched_running() || others == 0 { return; }
+        send_shootdown(crate::apic::local_id() as usize, [0; 4], 0, va, others);
+    }
+    fn send_shootdown(me: usize, mask: [u64; 4], pcid: u16, va: u64, owed: u32) {
         x86_64::instructions::interrupts::without_interrupts(|| {
             while LOCK.swap(true, Ordering::Acquire) { service(); core::hint::spin_loop(); }
-            let me = crate::apic::local_id() as usize;
+            GENERATION.fetch_add(1, Ordering::AcqRel); // ODD: invalidate in-flight readers from prior gen.
             PAGE.store(va, Ordering::Release);
-            OWED.store(others, Ordering::Release);
-            let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-            SERVED[me].store(generation, Ordering::Relaxed);
-            crate::apic::send_to_others(VECTOR);
+            TARGET_PCID.store(pcid, Ordering::Release);
+            for (w, &bits) in TARGET_MASK.iter().zip(&mask) { w.store(bits, Ordering::Release); }
+            OWED.store(owed, Ordering::Release);
+            let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1; // EVEN: publish payload.
+            if me < 256 { SERVED[me].store(generation, Ordering::Relaxed); }
+            if pcid == 0 { crate::apic::send_to_others(VECTOR); }
+            for (w, mut m) in mask.into_iter().enumerate() {
+                while m != 0 { let b = m.trailing_zeros(); m &= m - 1; crate::apic::send_to_lapic(w as u32 * 64 + b, VECTOR); }
+            }
             SENT.fetch_add(1, Ordering::Relaxed);
+            if pcid != 0 { crate::views::invalidate_pcid(pcid); }
             while OWED.load(Ordering::Acquire) != 0 { core::hint::spin_loop(); }
+            // Keep TARGET_PCID/TARGET_MASK immutable for this generation until the next request overwrites them.
             LOCK.store(false, Ordering::Release);
         });
     }
     pub fn sent() -> u64 { SENT.load(Ordering::Relaxed) }
 }
 
+fn spin_until(mut done: impl FnMut() -> bool) {
+    let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(500_000_000);
+    while !done() && unsafe { core::arch::x86_64::_rdtsc() } < deadline { core::hint::spin_loop(); }
+}
+
 /// Parks all online APs into a quiescent halted loop with their local timers stopped.
 pub fn park_aps() -> u32 {
-    let others = ONLINE.load(Ordering::Acquire).saturating_sub(1);
+    let others = ONLINE.load(O::Acquire).saturating_sub(1);
     if others == 0 { return 0; }
-    AP_PARKED_CORES.store(0, Ordering::Release);
-    AP_PARK_REQUEST.store(true, Ordering::Release);
+    AP_PARKED_CORES.store(0, O::Release);
+    AP_PARK_REQUEST.store(true, O::Release);
     crate::apic::send_to_others(PARK_VECTOR);
-    let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(500_000_000);
-    while AP_PARKED_CORES.load(Ordering::Acquire) < others {
-        if unsafe { core::arch::x86_64::_rdtsc() } >= deadline { break; }
-        core::hint::spin_loop();
-    }
-    AP_PARKED_CORES.load(Ordering::Acquire)
+    spin_until(|| AP_PARKED_CORES.load(O::Acquire) >= others);
+    AP_PARKED_CORES.load(O::Acquire)
 }
 
 /// Wakes parked APs after s2idle and waits for them to resume their local timers.
 pub fn unpark_aps() {
-    if !AP_PARK_REQUEST.swap(false, Ordering::AcqRel) { return; }
-    if ONLINE.load(Ordering::Acquire) <= 1 { return; }
+    if !AP_PARK_REQUEST.swap(false, O::AcqRel) || ONLINE.load(O::Acquire) <= 1 { return; }
     crate::apic::send_to_others(WAKE_VECTOR);
-    let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(500_000_000);
-    while AP_PARKED_CORES.load(Ordering::Acquire) > 0 {
-        if unsafe { core::arch::x86_64::_rdtsc() } >= deadline { break; }
-        core::hint::spin_loop();
-    }
+    spin_until(|| AP_PARKED_CORES.load(O::Acquire) == 0);
 }
 
 /// Called from `PARK_VECTOR` interrupt handler on APs.
 pub fn ap_park_loop() {
-    if !AP_PARK_REQUEST.load(Ordering::Acquire) { return; }
+    if !AP_PARK_REQUEST.load(O::Acquire) { return; }
     crate::apic::stop_local_timer();
-    AP_PARKED_CORES.fetch_add(1, Ordering::AcqRel);
-    while AP_PARK_REQUEST.load(Ordering::Acquire) {
+    AP_PARKED_CORES.fetch_add(1, O::AcqRel);
+    while AP_PARK_REQUEST.load(O::Acquire) {
         x86_64::instructions::interrupts::enable_and_hlt();
         x86_64::instructions::interrupts::disable();
     }
     crate::hal::acpi::cpu_init_local();
     crate::apic::resume_local_timer();
-    AP_PARKED_CORES.fetch_sub(1, Ordering::AcqRel);
+    AP_PARKED_CORES.fetch_sub(1, O::AcqRel);
 }
 
 /// Restores saved control registers on BSP/AP after S3 resume.
 pub fn saved_cr_regs() -> (u64, u64, u64, u64, u64) {
-    (
-        CR0.load(Ordering::Acquire),
-        CR3.load(Ordering::Acquire),
-        CR4.load(Ordering::Acquire),
-        EFER.load(Ordering::Acquire),
-        XCR0.load(Ordering::Acquire),
-    )
+    (CR0.load(O::Acquire), CR3.load(O::Acquire), CR4.load(O::Acquire), EFER.load(O::Acquire), XCR0.load(O::Acquire))
 }
 
 /// Checks whether AP park is active before entering the scheduler idle loop.
 pub fn ap_park_or_resume() -> ! {
-    if AP_PARK_REQUEST.load(Ordering::Acquire) {
-        ap_park_loop();
-    }
+    if AP_PARK_REQUEST.load(O::Acquire) { ap_park_loop(); }
     crate::scheduler::idle_core()
 }
 
 /// Dedicated per-AP ACPI S3 resume entry: runs on the AP's own saved `idle_stack`,
 /// restores `CoreLocal`, per-AP GDT/TSS, IDT, `IA32_PAT`, `IA32_APIC_BASE`, and rejoins.
 extern "C" fn ap_s3_entry(core: u64) -> ! {
-    use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
-    use x86_64::registers::model_specific::{Efer, EferFlags, Msr};
-    use x86_64::registers::xcontrol::{XCr0, XCr0Flags};
     x86_64::instructions::interrupts::disable();
     let idx = core as usize;
-    let cl_ptr = AP_CORE_LOCAL.get(idx).map_or(0, |a| a.load(Ordering::Acquire));
-    let gdt_base = AP_GDT_BASE.get(idx).map_or(0, |a| a.load(Ordering::Acquire));
-    let gdt_limit = AP_GDT_LIMIT.get(idx).map_or(0, |a| a.load(Ordering::Acquire) as u16);
+    let cl_ptr = AP_CORE_LOCAL.get(idx).map_or(0, |a| a.load(O::Acquire));
+    let gdt_base = AP_GDT_BASE.get(idx).map_or(0, |a| a.load(O::Acquire));
+    let gdt_limit = AP_GDT_LIMIT.get(idx).map_or(0, |a| a.load(O::Acquire) as u16);
     unsafe {
-        let (cr0, _, cr4, efer, xcr0) = saved_cr_regs();
-        if efer != 0 { Efer::write(EferFlags::from_bits_truncate(efer)); }
-        if cr0 != 0 { Cr0::write(Cr0Flags::from_bits_truncate(cr0)); }
-        if cr4 != 0 { Cr4::write(Cr4Flags::from_bits_truncate(cr4)); }
-        if xcr0 != 0 { XCr0::write(XCr0Flags::from_bits_truncate(xcr0)); }
-        let pat = AP_SAVED_PAT.load(Ordering::Acquire);
+        restore_cr_regs(false);
+        let pat = AP_SAVED_PAT.load(O::Acquire);
         if pat != 0 { Msr::new(0x277).write(pat); }
-        Msr::new(0xC000_0081).write(AP_SAVED_STAR.load(Ordering::Acquire));
-        Msr::new(0xC000_0082).write(AP_SAVED_LSTAR.load(Ordering::Acquire));
-        Msr::new(0xC000_0084).write(AP_SAVED_SFMASK.load(Ordering::Acquire));
+        for (msr, slot) in SAVED_MSRS { Msr::new(msr).write(slot.load(O::Acquire)); }
         Msr::new(0xC000_0100).write(0);
-        if cl_ptr != 0 {
-            Msr::new(0xC000_0101).write(cl_ptr);
-            Msr::new(0xC000_0102).write(cl_ptr);
-        }
+        if cl_ptr != 0 { Msr::new(0xC000_0101).write(cl_ptr); Msr::new(0xC000_0102).write(cl_ptr); }
         if gdt_base != 0 { crate::gdt::reload_ap(gdt_base, gdt_limit); }
         crate::interrupts::init_idt();
-        let apic_base = (Msr::new(0x1B).read() & !(1u64 << 10)) | (1u64 << 11) | (AP_SAVED_APIC_X2.load(Ordering::Acquire) & (1u64 << 10));
+        let apic_base = (Msr::new(0x1B).read() & !(1u64 << 10)) | (1u64 << 11) | (AP_SAVED_APIC_X2.load(O::Acquire) & (1u64 << 10));
         Msr::new(0x1B).write(apic_base);
     }
     crate::apic::enable_local();
     crate::apic::start_local_timer();
     crate::hal::acpi::cpu_init_local();
     crate::views::s3_reset_core();
-    AP_S3_ACK.store(core as u32, Ordering::Release);
+    AP_S3_ACK.store(core as u32, O::Release);
     ap_park_or_resume()
 }
 
 /// Resets park bookkeeping after S3 and re-INITs each AP sequentially onto its own
 /// saved stack, `CoreLocal`, GDT/TSS, and IDT via the dedicated AP mode in the trampoline.
 pub fn s3_reset_aps(wake_phys: u64, wake_va: u64) {
-    use x86_64::registers::model_specific::Msr;
-    AP_PARK_REQUEST.store(false, Ordering::Release);
-    AP_PARKED_CORES.store(0, Ordering::Release);
-    let online = ONLINE.load(Ordering::Acquire);
-    if online <= 1 || wake_phys == 0 || wake_va == 0 || (wake_phys & 0xFFF) != 0 { return; }
-    let lapic = crate::apic::LAPIC_ADDR.load(Ordering::Acquire) as *mut u32;
-    if lapic.is_null() { return; }
+    AP_PARK_REQUEST.store(false, O::Release);
+    AP_PARKED_CORES.store(0, O::Release);
+    let (online, lapic) = (ONLINE.load(O::Acquire), crate::apic::LAPIC_ADDR.load(O::Acquire) as *mut u32);
+    if online <= 1 || wake_phys == 0 || wake_va == 0 || (wake_phys & 0xFFF) != 0 || lapic.is_null() { return; }
     unsafe {
-        AP_SAVED_PAT.store(Msr::new(0x277).read(), Ordering::Release);
-        AP_SAVED_APIC_X2.store(Msr::new(0x1B).read() & (1u64 << 10), Ordering::Release);
-        AP_SAVED_STAR.store(Msr::new(0xC000_0081).read(), Ordering::Release);
-        AP_SAVED_LSTAR.store(Msr::new(0xC000_0082).read(), Ordering::Release);
-        AP_SAVED_SFMASK.store(Msr::new(0xC000_0084).read(), Ordering::Release);
+        AP_SAVED_PAT.store(Msr::new(0x277).read(), O::Release);
+        AP_SAVED_APIC_X2.store(Msr::new(0x1B).read() & (1u64 << 10), O::Release);
+        for (msr, slot) in SAVED_MSRS { slot.store(Msr::new(msr).read(), O::Release); }
     }
     let sipi_vec = (wake_phys >> 12) as u32;
+    let send = |id: u32, lo: u32, us: u64| unsafe {
+        while lapic.offset(0x300 / 4).read_volatile() & (1 << 12) != 0 { core::hint::spin_loop(); }
+        lapic.offset(0x310 / 4).write_volatile(id << 24);
+        lapic.offset(0x300 / 4).write_volatile(lo);
+        crate::hal::acpi::stall_us(us);
+    };
     for core in 1..online {
         let Some(apic_id) = local_apic_of(core) else { continue };
-        let cl_ptr = AP_CORE_LOCAL.get(core as usize).map_or(0, |a| a.load(Ordering::Acquire));
-        if cl_ptr == 0 { continue; }
-        let ap_stack = unsafe { (*(cl_ptr as *const crate::core_local::CoreLocal)).idle_stack };
+        let cl_ptr = AP_CORE_LOCAL.get(core as usize).map_or(0, |a| a.load(O::Acquire));
+        let ap_stack = if cl_ptr == 0 { 0 } else { unsafe { (*(cl_ptr as *const crate::core_local::CoreLocal)).idle_stack } };
         if ap_stack == 0 { continue; }
         unsafe {
-            core::ptr::write_volatile((wake_va + 0x100) as *mut u64, core as u64);
-            core::ptr::write_volatile((wake_va + 0x150) as *mut u64, ap_stack);
-            core::ptr::write_volatile((wake_va + 0x158) as *mut u64, ap_s3_entry as *const () as u64);
-            core::sync::atomic::fence(Ordering::SeqCst);
-            AP_S3_ACK.store(0, Ordering::Release);
-            while lapic.offset(0x300 / 4).read_volatile() & (1 << 12) != 0 { core::hint::spin_loop(); }
-            lapic.offset(0x310 / 4).write_volatile(apic_id << 24);
-            lapic.offset(0x300 / 4).write_volatile(0x0000_4500); // INIT assert
-            crate::hal::acpi::stall_us(10_000);
-            for _ in 0..2 {
-                while lapic.offset(0x300 / 4).read_volatile() & (1 << 12) != 0 { core::hint::spin_loop(); }
-                lapic.offset(0x310 / 4).write_volatile(apic_id << 24);
-                lapic.offset(0x300 / 4).write_volatile(0x0000_4600 | sipi_vec); // SIPI
-                crate::hal::acpi::stall_us(200);
+            for (off, val) in [(0x100, core as u64), (0x150, ap_stack), (0x158, ap_s3_entry as *const () as u64)] {
+                core::ptr::write_volatile((wake_va + off) as *mut u64, val);
             }
+            core::sync::atomic::fence(O::SeqCst);
+            AP_S3_ACK.store(0, O::Release);
         }
-        let deadline = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_add(500_000_000);
-        while AP_S3_ACK.load(Ordering::Acquire) != core {
-            if unsafe { core::arch::x86_64::_rdtsc() } >= deadline { break; }
-            core::hint::spin_loop();
-        }
+        send(apic_id, 0x0000_4500, 10_000);
+        for _ in 0..2 { send(apic_id, 0x0000_4600 | sipi_vec, 200); }
+        spin_until(|| AP_S3_ACK.load(O::Acquire) == core);
     }
     unsafe { core::ptr::write_volatile((wake_va + 0x100) as *mut u64, 0); }
 }

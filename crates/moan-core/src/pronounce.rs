@@ -255,14 +255,34 @@ fn is_vowel(b: u8) -> bool {
 }
 
 /// Convert a single English word token into ARPABET phonemes using NRL-style G2P rules.
-fn g2p_word(w: &str) -> String {
-    let b = w.as_bytes();
-    let n = b.len();
-    if n == 0 {
-        return String::new();
+struct PhoneAppender<'a> {
+    dst: &'a mut String,
+    last: Option<&'static str>,
+}
+
+impl<'a> PhoneAppender<'a> {
+    #[inline(always)]
+    fn push(&mut self, phone: &'static str) {
+        if !self.dst.is_empty() {
+            self.dst.push(' ');
+        }
+        self.dst.push_str(phone);
+        self.last = Some(phone);
     }
 
-    let mut out: Vec<&'static str> = Vec::new();
+    #[inline(always)]
+    fn last(&self) -> Option<&&'static str> {
+        self.last.as_ref()
+    }
+}
+
+fn g2p_word_into(b: &[u8], dst: &mut String) {
+    let n = b.len();
+    if n == 0 {
+        return;
+    }
+
+    let mut out = PhoneAppender { dst, last: None };
     let mut i = 0;
 
     while i < n {
@@ -591,40 +611,99 @@ fn g2p_word(w: &str) -> String {
         }
         i += 1;
     }
-
-    out.join(" ")
 }
+
+const EXCEPTION_BUCKETS: [(usize, usize); 26] = {
+    let mut b = [(0usize, 0usize); 26];
+    let mut i = 0usize;
+    while i < COMMON_MUSIC_EXCEPTIONS.len() {
+        let ch = COMMON_MUSIC_EXCEPTIONS[i].0.as_bytes()[0];
+        if ch >= b'a' && ch <= b'z' {
+            let k = (ch - b'a') as usize;
+            if b[k].1 == 0 {
+                b[k] = (i, i + 1);
+            } else {
+                b[k].1 = i + 1;
+            }
+        }
+        i += 1;
+    }
+    b
+};
 
 /// Convert arbitrary English text into space-separated ARPABET phonemes.
 /// Checks the compact 150+ music/lyric exception table first, falling back to
 /// Naval Research Lab-style grapheme-to-phoneme rules for any unknown words.
 pub fn english_to_arpabet(text: &str) -> String {
-    let mut result = String::new();
+    let mut result = String::with_capacity(text.len().saturating_mul(2));
+    let mut lower_buf = [0u8; 64];
+    let mut lower_heap = String::new();
 
-    for token in text.split(|c: char| !c.is_alphabetic()) {
-        let clean = token.trim();
+    let handle_word = |clean: &str, result: &mut String, lower_buf: &mut [u8; 64], lower_heap: &mut String| {
         if clean.is_empty() {
-            continue;
+            return;
         }
-
-        // Lowercase for dictionary lookup and rule evaluation
-        let mut lower = String::new();
-        for ch in clean.chars() {
-            lower.push(ch.to_ascii_lowercase());
-        }
-
-        let phone_str: String = match COMMON_MUSIC_EXCEPTIONS
-            .binary_search_by_key(&lower.as_str(), |&(k, _)| k)
-        {
-            Ok(idx) => String::from(COMMON_MUSIC_EXCEPTIONS[idx].1),
-            Err(_) => g2p_word(&lower),
+        let lower_bytes: &[u8] = if clean.is_ascii() && clean.len() <= lower_buf.len() {
+            for (dst, &src) in lower_buf.iter_mut().zip(clean.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            &lower_buf[..clean.len()]
+        } else {
+            lower_heap.clear();
+            lower_heap.reserve(clean.len());
+            for ch in clean.chars() {
+                lower_heap.push(ch.to_ascii_lowercase());
+            }
+            lower_heap.as_bytes()
         };
 
-        if !phone_str.is_empty() {
-            if !result.is_empty() {
-                result.push(' ');
+        let first = lower_bytes[0];
+        let found = if first >= b'a' && first <= b'z' {
+            let (s, e) = EXCEPTION_BUCKETS[(first - b'a') as usize];
+            if s < e {
+                let lower_str = core::str::from_utf8(lower_bytes).unwrap_or("");
+                COMMON_MUSIC_EXCEPTIONS[s..e]
+                    .binary_search_by_key(&lower_str, |&(k, _)| k)
+                    .ok()
+                    .map(|off| COMMON_MUSIC_EXCEPTIONS[s + off].1)
+            } else {
+                None
             }
-            result.push_str(&phone_str);
+        } else {
+            None
+        };
+        if let Some(phone) = found {
+            if !phone.is_empty() {
+                if !result.is_empty() {
+                    result.push(' ');
+                }
+                result.push_str(phone);
+            }
+        } else {
+            g2p_word_into(lower_bytes, result);
+        }
+    };
+
+    if text.is_ascii() {
+        let bs = text.as_bytes();
+        let mut i = 0usize;
+        while i < bs.len() {
+            while i < bs.len() && !bs[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let s = i;
+            while i < bs.len() && bs[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            if i > s {
+                if let Ok(tok) = core::str::from_utf8(&bs[s..i]) {
+                    handle_word(tok, &mut result, &mut lower_buf, &mut lower_heap);
+                }
+            }
+        }
+    } else {
+        for token in text.split(|c: char| !c.is_alphabetic()) {
+            handle_word(token.trim(), &mut result, &mut lower_buf, &mut lower_heap);
         }
     }
 
@@ -753,315 +832,155 @@ fn hiragana_char_to_phonemes(c: char, next_c: Option<char>) -> (Option<&'static 
 }
 
 /// Convert an ASCII Romaji syllable slice to Japanese phonemes.
+#[inline]
 fn romaji_syllable(b: &[u8]) -> Option<(&'static str, usize)> {
-    if b.is_empty() {
-        return None;
-    }
-
-    // 3-letter combos
-    if b.starts_with(b"kya") {
-        return Some(("K Y A", 3));
-    }
-    if b.starts_with(b"kyu") {
-        return Some(("K Y U", 3));
-    }
-    if b.starts_with(b"kyo") {
-        return Some(("K Y O", 3));
-    }
-    if b.starts_with(b"sha") {
-        return Some(("SH A", 3));
-    }
-    if b.starts_with(b"shu") {
-        return Some(("SH U", 3));
-    }
-    if b.starts_with(b"sho") {
-        return Some(("SH O", 3));
-    }
-    if b.starts_with(b"cha") {
-        return Some(("CH A", 3));
-    }
-    if b.starts_with(b"chu") {
-        return Some(("CH U", 3));
-    }
-    if b.starts_with(b"cho") {
-        return Some(("CH O", 3));
-    }
-    if b.starts_with(b"tsu") {
-        return Some(("TS U", 3));
-    }
-    if b.starts_with(b"shi") {
-        return Some(("SH I", 3));
-    }
-    if b.starts_with(b"chi") {
-        return Some(("CH I", 3));
-    }
-    if b.starts_with(b"nya") {
-        return Some(("N Y A", 3));
-    }
-    if b.starts_with(b"nyu") {
-        return Some(("N Y U", 3));
-    }
-    if b.starts_with(b"nyo") {
-        return Some(("N Y O", 3));
-    }
-    if b.starts_with(b"hya") {
-        return Some(("H Y A", 3));
-    }
-    if b.starts_with(b"hyu") {
-        return Some(("H Y U", 3));
-    }
-    if b.starts_with(b"hyo") {
-        return Some(("H Y O", 3));
-    }
-    if b.starts_with(b"mya") {
-        return Some(("M Y A", 3));
-    }
-    if b.starts_with(b"myu") {
-        return Some(("M Y U", 3));
-    }
-    if b.starts_with(b"myo") {
-        return Some(("M Y O", 3));
-    }
-    if b.starts_with(b"rya") {
-        return Some(("R Y A", 3));
-    }
-    if b.starts_with(b"ryu") {
-        return Some(("R Y U", 3));
-    }
-    if b.starts_with(b"ryo") {
-        return Some(("R Y O", 3));
-    }
-    if b.starts_with(b"gya") {
-        return Some(("G Y A", 3));
-    }
-    if b.starts_with(b"gyu") {
-        return Some(("G Y U", 3));
-    }
-    if b.starts_with(b"gyo") {
-        return Some(("G Y O", 3));
-    }
-    if b.starts_with(b"bya") {
-        return Some(("B Y A", 3));
-    }
-    if b.starts_with(b"byu") {
-        return Some(("B Y U", 3));
-    }
-    if b.starts_with(b"byo") {
-        return Some(("B Y O", 3));
-    }
-    if b.starts_with(b"pya") {
-        return Some(("P Y A", 3));
-    }
-    if b.starts_with(b"pyu") {
-        return Some(("P Y U", 3));
-    }
-    if b.starts_with(b"pyo") {
-        return Some(("P Y O", 3));
-    }
-
-    // 2-letter combos
-    if b.starts_with(b"ka") {
-        return Some(("K A", 2));
-    }
-    if b.starts_with(b"ki") {
-        return Some(("K I", 2));
-    }
-    if b.starts_with(b"ku") {
-        return Some(("K U", 2));
-    }
-    if b.starts_with(b"ke") {
-        return Some(("K E", 2));
-    }
-    if b.starts_with(b"ko") {
-        return Some(("K O", 2));
-    }
-
-    if b.starts_with(b"sa") {
-        return Some(("S A", 2));
-    }
-    if b.starts_with(b"su") {
-        return Some(("S U", 2));
-    }
-    if b.starts_with(b"se") {
-        return Some(("S E", 2));
-    }
-    if b.starts_with(b"so") {
-        return Some(("S O", 2));
-    }
-
-    if b.starts_with(b"ta") {
-        return Some(("T A", 2));
-    }
-    if b.starts_with(b"te") {
-        return Some(("T E", 2));
-    }
-    if b.starts_with(b"to") {
-        return Some(("T O", 2));
-    }
-
-    if b.starts_with(b"na") {
-        return Some(("N A", 2));
-    }
-    if b.starts_with(b"ni") {
-        return Some(("N I", 2));
-    }
-    if b.starts_with(b"nu") {
-        return Some(("N U", 2));
-    }
-    if b.starts_with(b"ne") {
-        return Some(("N E", 2));
-    }
-    if b.starts_with(b"no") {
-        return Some(("N O", 2));
-    }
-
-    if b.starts_with(b"ha") {
-        return Some(("H A", 2));
-    }
-    if b.starts_with(b"hi") {
-        return Some(("H I", 2));
-    }
-    if b.starts_with(b"fu") {
-        return Some(("F U", 2));
-    }
-    if b.starts_with(b"he") {
-        return Some(("H E", 2));
-    }
-    if b.starts_with(b"ho") {
-        return Some(("H O", 2));
-    }
-
-    if b.starts_with(b"ma") {
-        return Some(("M A", 2));
-    }
-    if b.starts_with(b"mi") {
-        return Some(("M I", 2));
-    }
-    if b.starts_with(b"mu") {
-        return Some(("M U", 2));
-    }
-    if b.starts_with(b"me") {
-        return Some(("M E", 2));
-    }
-    if b.starts_with(b"mo") {
-        return Some(("M O", 2));
-    }
-
-    if b.starts_with(b"ya") {
-        return Some(("Y A", 2));
-    }
-    if b.starts_with(b"yu") {
-        return Some(("Y U", 2));
-    }
-    if b.starts_with(b"yo") {
-        return Some(("Y O", 2));
-    }
-
-    if b.starts_with(b"ra") {
-        return Some(("R A", 2));
-    }
-    if b.starts_with(b"ri") {
-        return Some(("R I", 2));
-    }
-    if b.starts_with(b"ru") {
-        return Some(("R U", 2));
-    }
-    if b.starts_with(b"re") {
-        return Some(("R E", 2));
-    }
-    if b.starts_with(b"ro") {
-        return Some(("R O", 2));
-    }
-
-    if b.starts_with(b"wa") {
-        return Some(("W A", 2));
-    }
-    if b.starts_with(b"wo") {
-        return Some(("O", 2));
-    }
-
-    if b.starts_with(b"ga") {
-        return Some(("G A", 2));
-    }
-    if b.starts_with(b"gi") {
-        return Some(("G I", 2));
-    }
-    if b.starts_with(b"gu") {
-        return Some(("G U", 2));
-    }
-    if b.starts_with(b"ge") {
-        return Some(("G E", 2));
-    }
-    if b.starts_with(b"go") {
-        return Some(("G O", 2));
-    }
-
-    if b.starts_with(b"za") {
-        return Some(("Z A", 2));
-    }
-    if b.starts_with(b"ji") {
-        return Some(("J I", 2));
-    }
-    if b.starts_with(b"zu") {
-        return Some(("Z U", 2));
-    }
-    if b.starts_with(b"ze") {
-        return Some(("Z E", 2));
-    }
-    if b.starts_with(b"zo") {
-        return Some(("Z O", 2));
-    }
-
-    if b.starts_with(b"da") {
-        return Some(("D A", 2));
-    }
-    if b.starts_with(b"de") {
-        return Some(("D E", 2));
-    }
-    if b.starts_with(b"do") {
-        return Some(("D O", 2));
-    }
-
-    if b.starts_with(b"ba") {
-        return Some(("B A", 2));
-    }
-    if b.starts_with(b"bi") {
-        return Some(("B I", 2));
-    }
-    if b.starts_with(b"bu") {
-        return Some(("B U", 2));
-    }
-    if b.starts_with(b"be") {
-        return Some(("B E", 2));
-    }
-    if b.starts_with(b"bo") {
-        return Some(("B O", 2));
-    }
-
-    if b.starts_with(b"pa") {
-        return Some(("P A", 2));
-    }
-    if b.starts_with(b"pi") {
-        return Some(("P I", 2));
-    }
-    if b.starts_with(b"pu") {
-        return Some(("P U", 2));
-    }
-    if b.starts_with(b"pe") {
-        return Some(("P E", 2));
-    }
-    if b.starts_with(b"po") {
-        return Some(("P O", 2));
-    }
-
-    // 1-letter vowels & nasal 'n'
-    match b[0] {
+    let b0 = *b.first()?;
+    let b1 = b.get(1).copied();
+    let b2 = b.get(2).copied();
+    match b0 {
+        b'k' => match (b1, b2) {
+            (Some(b'y'), Some(b'a')) => Some(("K Y A", 3)),
+            (Some(b'y'), Some(b'u')) => Some(("K Y U", 3)),
+            (Some(b'y'), Some(b'o')) => Some(("K Y O", 3)),
+            (Some(b'a'), _) => Some(("K A", 2)),
+            (Some(b'i'), _) => Some(("K I", 2)),
+            (Some(b'u'), _) => Some(("K U", 2)),
+            (Some(b'e'), _) => Some(("K E", 2)),
+            (Some(b'o'), _) => Some(("K O", 2)),
+            _ => None,
+        },
+        b's' => match (b1, b2) {
+            (Some(b'h'), Some(b'a')) => Some(("SH A", 3)),
+            (Some(b'h'), Some(b'u')) => Some(("SH U", 3)),
+            (Some(b'h'), Some(b'o')) => Some(("SH O", 3)),
+            (Some(b'h'), Some(b'i')) => Some(("SH I", 3)),
+            (Some(b'a'), _) => Some(("S A", 2)),
+            (Some(b'u'), _) => Some(("S U", 2)),
+            (Some(b'e'), _) => Some(("S E", 2)),
+            (Some(b'o'), _) => Some(("S O", 2)),
+            _ => None,
+        },
+        b'c' => match (b1, b2) {
+            (Some(b'h'), Some(b'a')) => Some(("CH A", 3)),
+            (Some(b'h'), Some(b'u')) => Some(("CH U", 3)),
+            (Some(b'h'), Some(b'o')) => Some(("CH O", 3)),
+            (Some(b'h'), Some(b'i')) => Some(("CH I", 3)),
+            _ => None,
+        },
+        b't' => match (b1, b2) {
+            (Some(b's'), Some(b'u')) => Some(("TS U", 3)),
+            (Some(b'a'), _) => Some(("T A", 2)),
+            (Some(b'e'), _) => Some(("T E", 2)),
+            (Some(b'o'), _) => Some(("T O", 2)),
+            _ => None,
+        },
+        b'n' => match (b1, b2) {
+            (Some(b'y'), Some(b'a')) => Some(("N Y A", 3)),
+            (Some(b'y'), Some(b'u')) => Some(("N Y U", 3)),
+            (Some(b'y'), Some(b'o')) => Some(("N Y O", 3)),
+            (Some(b'a'), _) => Some(("N A", 2)),
+            (Some(b'i'), _) => Some(("N I", 2)),
+            (Some(b'u'), _) => Some(("N U", 2)),
+            (Some(b'e'), _) => Some(("N E", 2)),
+            (Some(b'o'), _) => Some(("N O", 2)),
+            _ => Some(("N", 1)),
+        },
+        b'h' => match (b1, b2) {
+            (Some(b'y'), Some(b'a')) => Some(("H Y A", 3)),
+            (Some(b'y'), Some(b'u')) => Some(("H Y U", 3)),
+            (Some(b'y'), Some(b'o')) => Some(("H Y O", 3)),
+            (Some(b'a'), _) => Some(("H A", 2)),
+            (Some(b'i'), _) => Some(("H I", 2)),
+            (Some(b'e'), _) => Some(("H E", 2)),
+            (Some(b'o'), _) => Some(("H O", 2)),
+            _ => None,
+        },
+        b'f' if b1 == Some(b'u') => Some(("F U", 2)),
+        b'm' => match (b1, b2) {
+            (Some(b'y'), Some(b'a')) => Some(("M Y A", 3)),
+            (Some(b'y'), Some(b'u')) => Some(("M Y U", 3)),
+            (Some(b'y'), Some(b'o')) => Some(("M Y O", 3)),
+            (Some(b'a'), _) => Some(("M A", 2)),
+            (Some(b'i'), _) => Some(("M I", 2)),
+            (Some(b'u'), _) => Some(("M U", 2)),
+            (Some(b'e'), _) => Some(("M E", 2)),
+            (Some(b'o'), _) => Some(("M O", 2)),
+            _ => None,
+        },
+        b'y' => match b1 {
+            Some(b'a') => Some(("Y A", 2)),
+            Some(b'u') => Some(("Y U", 2)),
+            Some(b'o') => Some(("Y O", 2)),
+            _ => None,
+        },
+        b'r' => match (b1, b2) {
+            (Some(b'y'), Some(b'a')) => Some(("R Y A", 3)),
+            (Some(b'y'), Some(b'u')) => Some(("R Y U", 3)),
+            (Some(b'y'), Some(b'o')) => Some(("R Y O", 3)),
+            (Some(b'a'), _) => Some(("R A", 2)),
+            (Some(b'i'), _) => Some(("R I", 2)),
+            (Some(b'u'), _) => Some(("R U", 2)),
+            (Some(b'e'), _) => Some(("R E", 2)),
+            (Some(b'o'), _) => Some(("R O", 2)),
+            _ => None,
+        },
+        b'w' => match b1 {
+            Some(b'a') => Some(("W A", 2)),
+            Some(b'o') => Some(("O", 2)),
+            _ => None,
+        },
+        b'g' => match (b1, b2) {
+            (Some(b'y'), Some(b'a')) => Some(("G Y A", 3)),
+            (Some(b'y'), Some(b'u')) => Some(("G Y U", 3)),
+            (Some(b'y'), Some(b'o')) => Some(("G Y O", 3)),
+            (Some(b'a'), _) => Some(("G A", 2)),
+            (Some(b'i'), _) => Some(("G I", 2)),
+            (Some(b'u'), _) => Some(("G U", 2)),
+            (Some(b'e'), _) => Some(("G E", 2)),
+            (Some(b'o'), _) => Some(("G O", 2)),
+            _ => None,
+        },
+        b'z' => match b1 {
+            Some(b'a') => Some(("Z A", 2)),
+            Some(b'u') => Some(("Z U", 2)),
+            Some(b'e') => Some(("Z E", 2)),
+            Some(b'o') => Some(("Z O", 2)),
+            _ => None,
+        },
+        b'j' if b1 == Some(b'i') => Some(("J I", 2)),
+        b'd' => match b1 {
+            Some(b'a') => Some(("D A", 2)),
+            Some(b'e') => Some(("D E", 2)),
+            Some(b'o') => Some(("D O", 2)),
+            _ => None,
+        },
+        b'b' => match (b1, b2) {
+            (Some(b'y'), Some(b'a')) => Some(("B Y A", 3)),
+            (Some(b'y'), Some(b'u')) => Some(("B Y U", 3)),
+            (Some(b'y'), Some(b'o')) => Some(("B Y O", 3)),
+            (Some(b'a'), _) => Some(("B A", 2)),
+            (Some(b'i'), _) => Some(("B I", 2)),
+            (Some(b'u'), _) => Some(("B U", 2)),
+            (Some(b'e'), _) => Some(("B E", 2)),
+            (Some(b'o'), _) => Some(("B O", 2)),
+            _ => None,
+        },
+        b'p' => match (b1, b2) {
+            (Some(b'y'), Some(b'a')) => Some(("P Y A", 3)),
+            (Some(b'y'), Some(b'u')) => Some(("P Y U", 3)),
+            (Some(b'y'), Some(b'o')) => Some(("P Y O", 3)),
+            (Some(b'a'), _) => Some(("P A", 2)),
+            (Some(b'i'), _) => Some(("P I", 2)),
+            (Some(b'u'), _) => Some(("P U", 2)),
+            (Some(b'e'), _) => Some(("P E", 2)),
+            (Some(b'o'), _) => Some(("P O", 2)),
+            _ => None,
+        },
         b'a' => Some(("A", 1)),
         b'i' => Some(("I", 1)),
         b'u' => Some(("U", 1)),
         b'e' => Some(("E", 1)),
         b'o' => Some(("O", 1)),
-        b'n' => Some(("N", 1)),
         _ => None,
     }
 }
@@ -1069,14 +988,26 @@ fn romaji_syllable(b: &[u8]) -> Option<(&'static str, usize)> {
 /// Convert Japanese Romaji, Hiragana, and Katakana text into a sequence of phonemes,
 /// prefixed with the `[bank=ja]` selector token.
 pub fn japanese_to_phonemes(text: &str) -> String {
-    let mut out: Vec<&'static str> = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let num_chars = chars.len();
-    let mut i = 0;
+    let mut result = String::with_capacity(10 + text.len().saturating_mul(2));
+    result.push_str("[bank=ja]");
+    let mut last_item: Option<&'static str> = None;
 
-    let mut ascii_buf: Vec<u8> = Vec::new();
+    let mut stack_buf = [0u8; 64];
+    let mut stack_len = 0usize;
+    let mut heap_buf: Vec<u8> = Vec::new();
+    let mut use_heap = false;
 
-    let flush_ascii = |buf: &mut Vec<u8>, out: &mut Vec<&'static str>| {
+    let push_item = |item: &'static str, dst: &mut String, last: &mut Option<&'static str>| {
+        if !item.is_empty() {
+            for phone in item.split_whitespace() {
+                dst.push(' ');
+                dst.push_str(phone);
+            }
+            *last = Some(item);
+        }
+    };
+
+    let flush_buf = |buf: &[u8], dst: &mut String, last: &mut Option<&'static str>| {
         let mut idx = 0;
         let len = buf.len();
         while idx < len {
@@ -1089,32 +1020,48 @@ pub fn japanese_to_phonemes(text: &str) -> String {
                 idx += 1;
                 continue;
             }
-
             if let Some((syl, adv)) = romaji_syllable(&buf[idx..]) {
-                out.push(syl);
+                push_item(syl, dst, last);
                 idx += adv;
             } else {
                 idx += 1;
             }
         }
-        buf.clear();
     };
 
-    while i < num_chars {
-        let c = chars[i];
+    let flush_ascii = |stack_buf: &[u8; 64],
+                       stack_len: &mut usize,
+                       heap_buf: &mut Vec<u8>,
+                       use_heap: &mut bool,
+                       dst: &mut String,
+                       last: &mut Option<&'static str>| {
+        if *use_heap {
+            flush_buf(heap_buf, dst, last);
+            heap_buf.clear();
+            *use_heap = false;
+            *stack_len = 0;
+        } else if *stack_len > 0 {
+            flush_buf(&stack_buf[..*stack_len], dst, last);
+            *stack_len = 0;
+        }
+    };
 
+    let mut it = text.chars();
+    let mut cur = it.next();
+    let mut next = it.next();
+    while let Some(c) = cur {
         // Prolonged sound mark (ー) extends previous vowel if available
         if c == 'ー' || c == '-' {
-            if let Some(&last) = out.last() {
-                // Find trailing vowel in last token
+            if let Some(last) = last_item {
                 if let Some(vowel) = last.split_whitespace().last() {
                     match vowel {
-                        "A" | "I" | "U" | "E" | "O" => out.push(vowel),
+                        "A" | "I" | "U" | "E" | "O" => push_item(vowel, &mut result, &mut last_item),
                         _ => {}
                     }
                 }
             }
-            i += 1;
+            cur = next;
+            next = it.next();
             continue;
         }
 
@@ -1125,51 +1072,46 @@ pub fn japanese_to_phonemes(text: &str) -> String {
         };
 
         if ('\u{3041}'..='\u{3096}').contains(&norm_c) {
-            // Flush any pending ASCII Romaji buffer
-            if !ascii_buf.is_empty() {
-                flush_ascii(&mut ascii_buf, &mut out);
-            }
-
-            let next_c = if i + 1 < num_chars {
-                let n_c = chars[i + 1];
-                match n_c {
-                    '\u{30A1}'..='\u{30F6}' => char::from_u32(n_c as u32 - 0x60),
-                    _ => Some(n_c),
-                }
-            } else {
-                None
-            };
-
+            flush_ascii(&stack_buf, &mut stack_len, &mut heap_buf, &mut use_heap, &mut result, &mut last_item);
+            let next_c = next.map(|n_c| match n_c {
+                '\u{30A1}'..='\u{30F6}' => char::from_u32(n_c as u32 - 0x60).unwrap_or(n_c),
+                _ => n_c,
+            });
             let (phones, consumed) = hiragana_char_to_phonemes(norm_c, next_c);
             if let Some(p) = phones {
-                if !p.is_empty() {
-                    out.push(p);
-                }
+                push_item(p, &mut result, &mut last_item);
             }
-            i += consumed;
+            if consumed == 2 {
+                cur = it.next();
+                next = it.next();
+            } else {
+                cur = next;
+                next = it.next();
+            }
         } else if c.is_ascii_alphabetic() {
-            ascii_buf.push(c.to_ascii_lowercase() as u8);
-            i += 1;
-        } else {
-            // Non-alphabetic delimiter (space, punctuation)
-            if !ascii_buf.is_empty() {
-                flush_ascii(&mut ascii_buf, &mut out);
+            let lb = c.to_ascii_lowercase() as u8;
+            if use_heap {
+                heap_buf.push(lb);
+            } else if stack_len < stack_buf.len() {
+                stack_buf[stack_len] = lb;
+                stack_len += 1;
+            } else {
+                heap_buf.clear();
+                heap_buf.reserve(stack_len + 16);
+                heap_buf.extend_from_slice(&stack_buf[..stack_len]);
+                heap_buf.push(lb);
+                use_heap = true;
             }
-            i += 1;
+            cur = next;
+            next = it.next();
+        } else {
+            flush_ascii(&stack_buf, &mut stack_len, &mut heap_buf, &mut use_heap, &mut result, &mut last_item);
+            cur = next;
+            next = it.next();
         }
     }
 
-    if !ascii_buf.is_empty() {
-        flush_ascii(&mut ascii_buf, &mut out);
-    }
-
-    let mut result = String::from("[bank=ja]");
-    for item in out {
-        for phone in item.split_whitespace() {
-            result.push(' ');
-            result.push_str(phone);
-        }
-    }
+    flush_ascii(&stack_buf, &mut stack_len, &mut heap_buf, &mut use_heap, &mut result, &mut last_item);
     result
 }
 
