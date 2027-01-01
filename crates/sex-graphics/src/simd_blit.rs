@@ -320,7 +320,11 @@ pub fn box_blur_2d_u32(
         Some(v) => v,
         None => return,
     };
-    if scratch.len() < needed || buf.len() < (height - 1) * stride + width {
+    let buf_needed = match (height - 1).checked_mul(stride).and_then(|v| v.checked_add(width)) {
+        Some(v) => v,
+        None => return,
+    };
+    if scratch.len() < needed || buf.len() < buf_needed {
         return;
     }
 
@@ -368,7 +372,9 @@ pub fn box_blur_2d_u32(
 /// Fused streaming 2D box blur for `radius <= 127` and `height >= 2 * radius + 4`.
 /// Partitions caller's `scratch` into:
 /// - `ring`: `(2 * radius + 2) * width` `u32`s (stays L2-resident: ~200 KiB at 1080p r=12)
-/// - `acc`: `2 * width` `u32`s = 4 contiguous `[u16; width]` channel sum arrays (L1-resident: 15 KiB!)
+/// - `acc`: `2 * width` `u32`s = one contiguous interleaved `[u16; 4 * width]` channel-sum
+///   stream (`[b0,g0,r0,a0, b1,g1,r1,a1, ...]`, L1-resident: 15 KiB, only 4 total memory streams
+///   and zero `vld4`/`vst4` deinterleave/interleave permutes!).
 /// Reads each row of `buf` once and writes each output row of `buf` strictly sequentially.
 fn box_blur_2d_fused_u16(
     buf: &mut [u32],
@@ -381,14 +387,9 @@ fn box_blur_2d_fused_u16(
     let ring_rows = 2 * radius + 2;
     let ring_len = ring_rows * width;
     let (ring, acc_u32) = scratch[..ring_len + 2 * width].split_at_mut(ring_len);
-    // Reinterpret `acc_u32` (2 * width u32s = 4 * width u16s) into 4 aligned `[u16; width]` slices.
-    // SAFETY: `acc_u32` has length `2 * width` (alignment 4 >= 2) and is exclusively borrowed.
-    let acc_u16 = unsafe {
-        core::slice::from_raw_parts_mut(acc_u32.as_mut_ptr() as *mut u16, 4 * width)
-    };
-    let (sb, rest) = acc_u16.split_at_mut(width);
-    let (sg, rest) = rest.split_at_mut(width);
-    let (sr, sa) = rest.split_at_mut(width);
+    // SAFETY: `acc_u32` has length `2 * width` `u32`s (= `4 * width` `u16`s),
+    // `align_of::<u32>() == 4 >= align_of::<u16>() == 2`, and `acc_u32` is exclusively borrowed.
+    let acc = unsafe { core::slice::from_raw_parts_mut(acc_u32.as_mut_ptr() as *mut u16, 4 * width) };
 
     // Horizontally blur initial rows `0..=radius` into `ring[0..=radius]`.
     for y in 0..=radius {
@@ -403,13 +404,13 @@ fn box_blur_2d_fused_u16(
     let max_y = height - 1;
 
     // Seed vertical sums at y = 0: row 0 scaled by (radius + 1), plus rows 1..=radius.
-    vblur_seed_u16(sb, sg, sr, sa, &ring[..width], top_mul);
+    vblur_seed_u16_interleaved(acc, &ring[..width], top_mul);
     for sy in 1..=radius {
-        vblur_add_u16(sb, sg, sr, sa, &ring[sy * width..(sy + 1) * width]);
+        vblur_add_u16_interleaved(acc, &ring[sy * width..(sy + 1) * width]);
     }
 
     // Stream y = 0..height sequentially: blur row `y + radius + 1` just-in-time into ring,
-    // then emit `buf[y]` and slide vertical sums in one linear SIMD sweep!
+    // then emit `buf[y]` and slide interleaved vertical sums in one linear SIMD sweep.
     for y in 0..height {
         if y + 1 < height {
             let add_y = (y + radius + 1).min(max_y);
@@ -424,128 +425,167 @@ fn box_blur_2d_fused_u16(
             let dst_row = &mut buf[y * stride..y * stride + width];
             let rem_row = &ring[rem_slot * width..(rem_slot + 1) * width];
             let add_row = &ring[add_slot * width..(add_slot + 1) * width];
-            vblur_emit_and_slide_u16(dst_row, sb, sg, sr, sa, add_row, rem_row, inv);
+            vblur_emit_and_slide_u16_interleaved(dst_row, acc, add_row, rem_row, inv);
         } else {
             let dst_row = &mut buf[y * stride..y * stride + width];
-            vblur_emit_u16(dst_row, sb, sg, sr, sa, inv);
+            vblur_emit_u16_interleaved(dst_row, acc, inv);
         }
     }
 }
 
 #[inline]
-fn vblur_seed_u16(sb: &mut [u16], sg: &mut [u16], sr: &mut [u16], sa: &mut [u16], row0: &[u32], mul: u16) {
-    let n = row0.len();
-    let mut i = 0;
+fn vblur_seed_u16_interleaved(acc: &mut [u16], row0: &[u32], mul: u16) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    unsafe {
-        use core::arch::aarch64::*;
-        let mul_v = vdupq_n_u16(mul);
-        while i + 8 <= n {
-            let p = vld4_u8(row0.as_ptr().add(i) as *const u8);
-            vst1q_u16(sb.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.0), mul_v));
-            vst1q_u16(sg.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.1), mul_v));
-            vst1q_u16(sr.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.2), mul_v));
-            vst1q_u16(sa.as_mut_ptr().add(i), vmulq_u16(vmovl_u8(p.3), mul_v));
-            i += 8;
-        }
+    {
+        unsafe { neon::vblur_seed_u16_interleaved(acc, row0, mul) };
+        return;
     }
-    while i < n {
-        let px = row0[i];
-        sb[i] = (px & 0xFF) as u16 * mul;
-        sg[i] = ((px >> 8) & 0xFF) as u16 * mul;
-        sr[i] = ((px >> 16) & 0xFF) as u16 * mul;
-        sa[i] = (px >> 24) as u16 * mul;
-        i += 1;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        match simd_level() {
+            SimdLevel::Avx2 => unsafe { avx2::vblur_seed_u16_interleaved(acc, row0, mul) },
+            SimdLevel::Sse2 => unsafe { sse2::vblur_seed_u16_interleaved(acc, row0, mul) },
+            _ => vblur_seed_u16_interleaved_scalar(acc, row0, mul),
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    vblur_seed_u16_interleaved_scalar(acc, row0, mul);
+}
+
+#[inline]
+fn vblur_seed_u16_interleaved_scalar(acc: &mut [u16], row0: &[u32], mul: u16) {
+    for (i, &px) in row0.iter().enumerate() {
+        let o = i * 4;
+        acc[o] = (px & 0xFF) as u16 * mul;
+        acc[o + 1] = ((px >> 8) & 0xFF) as u16 * mul;
+        acc[o + 2] = ((px >> 16) & 0xFF) as u16 * mul;
+        acc[o + 3] = (px >> 24) as u16 * mul;
     }
 }
 
 #[inline]
-fn vblur_add_u16(sb: &mut [u16], sg: &mut [u16], sr: &mut [u16], sa: &mut [u16], row: &[u32]) {
-    let n = row.len();
-    let mut i = 0;
+fn vblur_add_u16_interleaved(acc: &mut [u16], row: &[u32]) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    unsafe {
-        use core::arch::aarch64::*;
-        while i + 8 <= n {
-            let p = vld4_u8(row.as_ptr().add(i) as *const u8);
-            vst1q_u16(sb.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sb.as_ptr().add(i)), p.0));
-            vst1q_u16(sg.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sg.as_ptr().add(i)), p.1));
-            vst1q_u16(sr.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sr.as_ptr().add(i)), p.2));
-            vst1q_u16(sa.as_mut_ptr().add(i), vaddw_u8(vld1q_u16(sa.as_ptr().add(i)), p.3));
-            i += 8;
-        }
+    {
+        unsafe { neon::vblur_add_u16_interleaved(acc, row) };
+        return;
     }
-    while i < n {
-        let px = row[i];
-        sb[i] += (px & 0xFF) as u16;
-        sg[i] += ((px >> 8) & 0xFF) as u16;
-        sr[i] += ((px >> 16) & 0xFF) as u16;
-        sa[i] += (px >> 24) as u16;
-        i += 1;
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        match simd_level() {
+            SimdLevel::Avx2 => unsafe { avx2::vblur_add_u16_interleaved(acc, row) },
+            SimdLevel::Sse2 => unsafe { sse2::vblur_add_u16_interleaved(acc, row) },
+            _ => vblur_add_u16_interleaved_scalar(acc, row),
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    vblur_add_u16_interleaved_scalar(acc, row);
+}
+
+#[inline]
+fn vblur_add_u16_interleaved_scalar(acc: &mut [u16], row: &[u32]) {
+    for (i, &px) in row.iter().enumerate() {
+        let o = i * 4;
+        acc[o] += (px & 0xFF) as u16;
+        acc[o + 1] += ((px >> 8) & 0xFF) as u16;
+        acc[o + 2] += ((px >> 16) & 0xFF) as u16;
+        acc[o + 3] += (px >> 24) as u16;
     }
 }
 
 #[inline]
-fn vblur_emit_and_slide_u16(
+fn vblur_emit_and_slide_u16_interleaved(
     dst: &mut [u32],
-    sb: &mut [u16],
-    sg: &mut [u16],
-    sr: &mut [u16],
-    sa: &mut [u16],
+    acc: &mut [u16],
     add_row: &[u32],
     rem_row: &[u32],
     inv: u32,
 ) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        unsafe { neon::vblur_emit_and_slide_u16(dst, sb, sg, sr, sa, add_row, rem_row, inv) };
+        unsafe { neon::vblur_emit_and_slide_u16_interleaved(dst, acc, add_row, rem_row, inv) };
         return;
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         match simd_level() {
             SimdLevel::Avx2 => unsafe {
-                avx2::vblur_emit_and_slide_u16(dst, sb, sg, sr, sa, add_row, rem_row, inv)
+                avx2::vblur_emit_and_slide_u16_interleaved(dst, acc, add_row, rem_row, inv)
             },
             SimdLevel::Sse2 => unsafe {
-                sse2::vblur_emit_and_slide_u16(dst, sb, sg, sr, sa, add_row, rem_row, inv)
+                sse2::vblur_emit_and_slide_u16_interleaved(dst, acc, add_row, rem_row, inv)
             },
-            _ => vblur_emit_and_slide_u16_scalar(dst, sb, sg, sr, sa, add_row, rem_row, inv),
+            _ => vblur_emit_and_slide_u16_interleaved_scalar(dst, acc, add_row, rem_row, inv),
         }
         return;
     }
     #[allow(unreachable_code)]
-    vblur_emit_and_slide_u16_scalar(dst, sb, sg, sr, sa, add_row, rem_row, inv);
+    vblur_emit_and_slide_u16_interleaved_scalar(dst, acc, add_row, rem_row, inv);
 }
 
 #[inline]
-fn vblur_emit_u16(
+fn vblur_emit_and_slide_u16_interleaved_scalar(
     dst: &mut [u32],
-    sb: &[u16],
-    sg: &[u16],
-    sr: &[u16],
-    sa: &[u16],
+    acc: &mut [u16],
+    add_row: &[u32],
+    rem_row: &[u32],
     inv: u32,
 ) {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        unsafe { neon::vblur_emit_u16(dst, sb, sg, sr, sa, inv) };
-        return;
-    }
-    #[allow(unreachable_code)]
-    {
-        let inv_u64 = inv as u64;
-        for i in 0..dst.len() {
-            let ob = ((sb[i] as u64 * inv_u64) >> 24) as u32;
-            let og = ((sg[i] as u64 * inv_u64) >> 24) as u32;
-            let or = ((sr[i] as u64 * inv_u64) >> 24) as u32;
-            let oa = ((sa[i] as u64 * inv_u64) >> 24) as u32;
-            dst[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
-        }
+    let inv_u64 = inv as u64;
+    for i in 0..dst.len() {
+        let o = i * 4;
+        let ob = ((acc[o] as u64 * inv_u64) >> 24) as u32;
+        let og = ((acc[o + 1] as u64 * inv_u64) >> 24) as u32;
+        let or = ((acc[o + 2] as u64 * inv_u64) >> 24) as u32;
+        let oa = ((acc[o + 3] as u64 * inv_u64) >> 24) as u32;
+        dst[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+        let p_add = add_row[i];
+        let p_rem = rem_row[i];
+        acc[o] = acc[o] + (p_add & 0xFF) as u16 - (p_rem & 0xFF) as u16;
+        acc[o + 1] = acc[o + 1] + ((p_add >> 8) & 0xFF) as u16 - ((p_rem >> 8) & 0xFF) as u16;
+        acc[o + 2] = acc[o + 2] + ((p_add >> 16) & 0xFF) as u16 - ((p_rem >> 16) & 0xFF) as u16;
+        acc[o + 3] = acc[o + 3] + (p_add >> 24) as u16 - (p_rem >> 24) as u16;
     }
 }
 
 #[inline]
+fn vblur_emit_u16_interleaved(dst: &mut [u32], acc: &[u16], inv: u32) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        unsafe { neon::vblur_emit_u16_interleaved(dst, acc, inv) };
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        match simd_level() {
+            SimdLevel::Avx2 => unsafe { avx2::vblur_emit_u16_interleaved(dst, acc, inv) },
+            SimdLevel::Sse2 => unsafe { sse2::vblur_emit_u16_interleaved(dst, acc, inv) },
+            _ => vblur_emit_u16_interleaved_scalar(dst, acc, inv),
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    vblur_emit_u16_interleaved_scalar(dst, acc, inv);
+}
+
+#[inline]
+fn vblur_emit_u16_interleaved_scalar(dst: &mut [u32], acc: &[u16], inv: u32) {
+    let inv_u64 = inv as u64;
+    for i in 0..dst.len() {
+        let o = i * 4;
+        let ob = ((acc[o] as u64 * inv_u64) >> 24) as u32;
+        let og = ((acc[o + 1] as u64 * inv_u64) >> 24) as u32;
+        let or = ((acc[o + 2] as u64 * inv_u64) >> 24) as u32;
+        let oa = ((acc[o + 3] as u64 * inv_u64) >> 24) as u32;
+        dst[i] = (oa << 24) | (or << 16) | (og << 8) | ob;
+    }
+}
+
+#[inline]
+#[cfg_attr(not(all(target_arch = "x86_64", target_feature = "sse2")), allow(dead_code))]
 fn vblur_emit_and_slide_u16_scalar(
     dst: &mut [u32],
     sb: &mut [u16],
@@ -697,6 +737,9 @@ pub fn blend_argb_over_row_scalar(dst: &mut [u32], src: &[u32]) {
 
 #[inline(always)]
 pub fn blend_argb_premul_over_pixel(dst: u32, src: u32) -> u32 {
+    if src == 0 {
+        return dst;
+    }
     let a = src >> 24;
     if a == 255 {
         return src;
@@ -777,21 +820,83 @@ pub fn box_blur_row_u32_scalar(src: &[u32], dst: &mut [u32], radius: usize) {
 
     let win = 2 * radius + 1;
     let inv = blur_inv_q24(win) as u64;
-    let r_isize = radius as isize;
-    let max_x = (n - 1) as isize;
+    let max_x = n - 1;
 
-    let mut sb: u32 = 0;
-    let mut sg: u32 = 0;
-    let mut sr: u32 = 0;
-    let mut sa: u32 = 0;
+    let p0 = src[0];
+    let mut sb = (p0 & 0xFF) * (radius as u32 + 1);
+    let mut sg = ((p0 >> 8) & 0xFF) * (radius as u32 + 1);
+    let mut sr = ((p0 >> 16) & 0xFF) * (radius as u32 + 1);
+    let mut sa = (p0 >> 24) * (radius as u32 + 1);
 
-    for dx in -r_isize..=r_isize {
-        let sx = dx.clamp(0, max_x) as usize;
-        let px = src[sx];
+    for dx in 1..=radius {
+        let px = src[dx.min(max_x)];
         sb += px & 0xFF;
         sg += (px >> 8) & 0xFF;
         sr += (px >> 16) & 0xFF;
         sa += px >> 24;
+    }
+
+    // For `radius <= MAX_SIMD_BLUR_RADIUS`, `win <= 32_769` and
+    // `255 * win * inv < 255 * 2^24 + 255 * 32_769 < 256 * 2^24`, so `(s * inv) >> 24 <= 255`
+    // holds without per-channel `.min(255)` clamping. Larger radii fall through to the
+    // `.min(255)`-clamped loop below so channel packing never overflows.
+    if radius <= MAX_SIMD_BLUR_RADIUS && n > 2 * radius + 2 {
+        let p0_b = p0 & 0xFF;
+        let p0_g = (p0 >> 8) & 0xFF;
+        let p0_r = (p0 >> 16) & 0xFF;
+        let p0_a = p0 >> 24;
+        // Left border: rem_x is always 0, add_x = x + radius + 1 < n.
+        for x in 0..radius {
+            let ob = ((sb as u64 * inv) >> 24) as u32;
+            let og = ((sg as u64 * inv) >> 24) as u32;
+            let or = ((sr as u64 * inv) >> 24) as u32;
+            let oa = ((sa as u64 * inv) >> 24) as u32;
+            dst[x] = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+            let p_add = src[x + radius + 1];
+            sb = sb + (p_add & 0xFF) - p0_b;
+            sg = sg + ((p_add >> 8) & 0xFF) - p0_g;
+            sr = sr + ((p_add >> 16) & 0xFF) - p0_r;
+            sa = sa + (p_add >> 24) - p0_a;
+        }
+        // Unclamped interior: x in radius .. n - radius - 1.
+        let inner_end = n - radius - 1;
+        for x in radius..inner_end {
+            let ob = ((sb as u64 * inv) >> 24) as u32;
+            let og = ((sg as u64 * inv) >> 24) as u32;
+            let or = ((sr as u64 * inv) >> 24) as u32;
+            let oa = ((sa as u64 * inv) >> 24) as u32;
+            dst[x] = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+            let p_rem = src[x - radius];
+            let p_add = src[x + radius + 1];
+            sb = sb + (p_add & 0xFF) - (p_rem & 0xFF);
+            sg = sg + ((p_add >> 8) & 0xFF) - ((p_rem >> 8) & 0xFF);
+            sr = sr + ((p_add >> 16) & 0xFF) - ((p_rem >> 16) & 0xFF);
+            sa = sa + (p_add >> 24) - (p_rem >> 24);
+        }
+        // Right border: add_x is always max_x.
+        let pn = src[max_x];
+        let pn_b = pn & 0xFF;
+        let pn_g = (pn >> 8) & 0xFF;
+        let pn_r = (pn >> 16) & 0xFF;
+        let pn_a = pn >> 24;
+        for x in inner_end..n {
+            let ob = ((sb as u64 * inv) >> 24) as u32;
+            let og = ((sg as u64 * inv) >> 24) as u32;
+            let or = ((sr as u64 * inv) >> 24) as u32;
+            let oa = ((sa as u64 * inv) >> 24) as u32;
+            dst[x] = (oa << 24) | (or << 16) | (og << 8) | ob;
+
+            if x + 1 < n {
+                let p_rem = src[x - radius];
+                sb = sb + pn_b - (p_rem & 0xFF);
+                sg = sg + pn_g - ((p_rem >> 8) & 0xFF);
+                sr = sr + pn_r - ((p_rem >> 16) & 0xFF);
+                sa = sa + pn_a - (p_rem >> 24);
+            }
+        }
+        return;
     }
 
     for x in 0..n {
@@ -802,11 +907,8 @@ pub fn box_blur_row_u32_scalar(src: &[u32], dst: &mut [u32], radius: usize) {
         dst[x] = (oa << 24) | (or << 16) | (og << 8) | ob;
 
         if x + 1 < n {
-            let x_i = x as isize;
-            let rem_x = (x_i - r_isize).clamp(0, max_x) as usize;
-            let add_x = (x_i + r_isize + 1).clamp(0, max_x) as usize;
-            let p_rem = src[rem_x];
-            let p_add = src[add_x];
+            let p_rem = src[x.saturating_sub(radius)];
+            let p_add = src[(x + radius + 1).min(max_x)];
             sb = sb + (p_add & 0xFF) - (p_rem & 0xFF);
             sg = sg + ((p_add >> 8) & 0xFF) - ((p_rem >> 8) & 0xFF);
             sr = sr + ((p_add >> 16) & 0xFF) - ((p_rem >> 16) & 0xFF);
@@ -852,11 +954,13 @@ pub mod sse2 {
         let v = _mm_set1_epi32(color as i32);
         let mut ptr = dst.as_mut_ptr();
         let mut rem = dst.len();
-        while rem >= 8 {
+        while rem >= 16 {
             _mm_storeu_si128(ptr as *mut __m128i, v);
             _mm_storeu_si128(ptr.add(4) as *mut __m128i, v);
-            ptr = ptr.add(8);
-            rem -= 8;
+            _mm_storeu_si128(ptr.add(8) as *mut __m128i, v);
+            _mm_storeu_si128(ptr.add(12) as *mut __m128i, v);
+            ptr = ptr.add(16);
+            rem -= 16;
         }
         while rem >= 4 {
             _mm_storeu_si128(ptr as *mut __m128i, v);
@@ -872,6 +976,7 @@ pub mod sse2 {
     pub unsafe fn blend_argb_over_row(dst: &mut [u32], src: &[u32]) {
         let n = dst.len().min(src.len());
         let zero = _mm_setzero_si128();
+        let vff = _mm_set1_epi8(-1);
         let v255 = _mm_set1_epi16(255);
         // Set alpha lane of unpacked `src` to 255 so alpha computes `255*a + dst_a*(255-a)`.
         let alpha_255_mask = _mm_setr_epi16(0, 0, 0, 255, 0, 0, 0, 255);
@@ -879,6 +984,16 @@ pub mod sse2 {
         let mut i = 0;
         while i + 4 <= n {
             let s = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+            // Fast-path skip all-transparent or direct-copy all-opaque 4-pixel chunks.
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(s, zero)) & 0x8888) == 0x8888 {
+                i += 4;
+                continue;
+            }
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(s, vff)) & 0x8888) == 0x8888 {
+                _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, s);
+                i += 4;
+                continue;
+            }
             let d = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
 
             let s_lo = _mm_unpacklo_epi8(s, zero);
@@ -916,11 +1031,22 @@ pub mod sse2 {
     pub unsafe fn blend_argb_premul_over_row(dst: &mut [u32], src: &[u32]) {
         let n = dst.len().min(src.len());
         let zero = _mm_setzero_si128();
+        let vff = _mm_set1_epi8(-1);
         let v255 = _mm_set1_epi16(255);
 
         let mut i = 0;
         while i + 4 <= n {
             let s = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+            // Premul skip requires all 16 bytes == 0 (preserves additive a==0, rgb!=0).
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(s, zero)) == 0xFFFF {
+                i += 4;
+                continue;
+            }
+            if (_mm_movemask_epi8(_mm_cmpeq_epi8(s, vff)) & 0x8888) == 0x8888 {
+                _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, s);
+                i += 4;
+                continue;
+            }
             let d = _mm_loadu_si128(dst.as_ptr().add(i) as *const __m128i);
 
             let s_lo = _mm_unpacklo_epi8(s, zero);
@@ -984,10 +1110,17 @@ pub mod sse2 {
         let fg_r = ((fg_rgb >> 16) & 0xFF) as i16;
         let fg_vec = _mm_setr_epi16(fg_b, fg_g, fg_r, 255, fg_b, fg_g, fg_r, 255);
 
+        let fg_opaque_v = _mm_set1_epi32(((fg_rgb & 0x00FF_FFFF) | 0xFF00_0000) as i32);
+
         let mut i = 0;
         while i + 4 <= n {
             let m4 = core::ptr::read_unaligned(mask.as_ptr().add(i) as *const u32);
             if m4 == 0 {
+                i += 4;
+                continue;
+            }
+            if m4 == u32::MAX {
+                _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, fg_opaque_v);
                 i += 4;
                 continue;
             }
@@ -1398,6 +1531,119 @@ pub mod sse2 {
             );
         }
     }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn vblur_seed_u16_interleaved(acc: &mut [u16], row0: &[u32], mul: u16) {
+        let n = row0.len();
+        let zero = _mm_setzero_si128();
+        let mul_v = _mm_set1_epi16(mul as i16);
+        let mut i = 0;
+        while i + 4 <= n {
+            let p = _mm_loadu_si128(row0.as_ptr().add(i) as *const __m128i);
+            let lo = _mm_mullo_epi16(_mm_unpacklo_epi8(p, zero), mul_v);
+            let hi = _mm_mullo_epi16(_mm_unpackhi_epi8(p, zero), mul_v);
+            _mm_storeu_si128(acc.as_mut_ptr().add(i * 4) as *mut __m128i, lo);
+            _mm_storeu_si128(acc.as_mut_ptr().add(i * 4 + 8) as *mut __m128i, hi);
+            i += 4;
+        }
+        if i < n {
+            vblur_seed_u16_interleaved_scalar(&mut acc[i * 4..], &row0[i..], mul);
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn vblur_add_u16_interleaved(acc: &mut [u16], row: &[u32]) {
+        let n = row.len();
+        let zero = _mm_setzero_si128();
+        let mut i = 0;
+        while i + 4 <= n {
+            let p = _mm_loadu_si128(row.as_ptr().add(i) as *const __m128i);
+            let lo = _mm_add_epi16(
+                _mm_loadu_si128(acc.as_ptr().add(i * 4) as *const __m128i),
+                _mm_unpacklo_epi8(p, zero),
+            );
+            let hi = _mm_add_epi16(
+                _mm_loadu_si128(acc.as_ptr().add(i * 4 + 8) as *const __m128i),
+                _mm_unpackhi_epi8(p, zero),
+            );
+            _mm_storeu_si128(acc.as_mut_ptr().add(i * 4) as *mut __m128i, lo);
+            _mm_storeu_si128(acc.as_mut_ptr().add(i * 4 + 8) as *mut __m128i, hi);
+            i += 4;
+        }
+        if i < n {
+            vblur_add_u16_interleaved_scalar(&mut acc[i * 4..], &row[i..]);
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn vblur_emit_and_slide_u16_interleaved(
+        dst: &mut [u32],
+        acc: &mut [u16],
+        add_row: &[u32],
+        rem_row: &[u32],
+        inv: u32,
+    ) {
+        let n = dst.len();
+        let inv_v = _mm_set1_epi32(inv as i32);
+        let zero = _mm_setzero_si128();
+        let mut i = 0;
+        while i + 4 <= n {
+            let a0 = _mm_loadu_si128(acc.as_ptr().add(i * 4) as *const __m128i);
+            let a1 = _mm_loadu_si128(acc.as_ptr().add(i * 4 + 8) as *const __m128i);
+
+            let q0 = blur_div_4px(_mm_unpacklo_epi16(a0, zero), inv_v);
+            let q1 = blur_div_4px(_mm_unpackhi_epi16(a0, zero), inv_v);
+            let q2 = blur_div_4px(_mm_unpacklo_epi16(a1, zero), inv_v);
+            let q3 = blur_div_4px(_mm_unpackhi_epi16(a1, zero), inv_v);
+            let out = _mm_packus_epi16(_mm_packs_epi32(q0, q1), _mm_packs_epi32(q2, q3));
+            _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, out);
+
+            let p_add = _mm_loadu_si128(add_row.as_ptr().add(i) as *const __m128i);
+            let p_rem = _mm_loadu_si128(rem_row.as_ptr().add(i) as *const __m128i);
+            let n0 = _mm_sub_epi16(
+                _mm_add_epi16(a0, _mm_unpacklo_epi8(p_add, zero)),
+                _mm_unpacklo_epi8(p_rem, zero),
+            );
+            let n1 = _mm_sub_epi16(
+                _mm_add_epi16(a1, _mm_unpackhi_epi8(p_add, zero)),
+                _mm_unpackhi_epi8(p_rem, zero),
+            );
+            _mm_storeu_si128(acc.as_mut_ptr().add(i * 4) as *mut __m128i, n0);
+            _mm_storeu_si128(acc.as_mut_ptr().add(i * 4 + 8) as *mut __m128i, n1);
+            i += 4;
+        }
+        if i < n {
+            vblur_emit_and_slide_u16_interleaved_scalar(
+                &mut dst[i..],
+                &mut acc[i * 4..],
+                &add_row[i..],
+                &rem_row[i..],
+                inv,
+            );
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn vblur_emit_u16_interleaved(dst: &mut [u32], acc: &[u16], inv: u32) {
+        let n = dst.len();
+        let inv_v = _mm_set1_epi32(inv as i32);
+        let zero = _mm_setzero_si128();
+        let mut i = 0;
+        while i + 4 <= n {
+            let a0 = _mm_loadu_si128(acc.as_ptr().add(i * 4) as *const __m128i);
+            let a1 = _mm_loadu_si128(acc.as_ptr().add(i * 4 + 8) as *const __m128i);
+            let q0 = blur_div_4px(_mm_unpacklo_epi16(a0, zero), inv_v);
+            let q1 = blur_div_4px(_mm_unpackhi_epi16(a0, zero), inv_v);
+            let q2 = blur_div_4px(_mm_unpacklo_epi16(a1, zero), inv_v);
+            let q3 = blur_div_4px(_mm_unpackhi_epi16(a1, zero), inv_v);
+            let out = _mm_packus_epi16(_mm_packs_epi32(q0, q1), _mm_packs_epi32(q2, q3));
+            _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, out);
+            i += 4;
+        }
+        if i < n {
+            vblur_emit_u16_interleaved_scalar(&mut dst[i..], &acc[i * 4..], inv);
+        }
+    }
 }
 
 // ── x86_64 AVX2 fast paths (8 pixels/iter) ───────────────────────────────────
@@ -1457,11 +1703,13 @@ pub mod avx2 {
         let v = _mm256_set1_epi32(color as i32);
         let mut ptr = dst.as_mut_ptr();
         let mut rem = dst.len();
-        while rem >= 16 {
+        while rem >= 32 {
             _mm256_storeu_si256(ptr as *mut __m256i, v);
             _mm256_storeu_si256(ptr.add(8) as *mut __m256i, v);
-            ptr = ptr.add(16);
-            rem -= 16;
+            _mm256_storeu_si256(ptr.add(16) as *mut __m256i, v);
+            _mm256_storeu_si256(ptr.add(24) as *mut __m256i, v);
+            ptr = ptr.add(32);
+            rem -= 32;
         }
         while rem >= 8 {
             _mm256_storeu_si256(ptr as *mut __m256i, v);
@@ -1483,12 +1731,23 @@ pub mod avx2 {
         let n = dst.len().min(src.len());
         let zero = _mm256_setzero_si256();
         let v255 = _mm256_set1_epi16(255);
+        let alpha_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
         let alpha_255_mask =
             _mm256_setr_epi16(0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255);
 
         let mut i = 0;
         while i + 8 <= n {
             let s = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+            // Single-instruction vptest fast paths for transparent/opaque 8-pixel spans.
+            if _mm256_testz_si256(s, alpha_mask) != 0 {
+                i += 8;
+                continue;
+            }
+            if _mm256_testc_si256(s, alpha_mask) != 0 {
+                _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, s);
+                i += 8;
+                continue;
+            }
             let d = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
 
             let s_lo = _mm256_unpacklo_epi8(s, zero);
@@ -1527,10 +1786,20 @@ pub mod avx2 {
         let n = dst.len().min(src.len());
         let zero = _mm256_setzero_si256();
         let v255 = _mm256_set1_epi16(255);
+        let alpha_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
 
         let mut i = 0;
         while i + 8 <= n {
             let s = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+            if _mm256_testz_si256(s, s) != 0 {
+                i += 8;
+                continue;
+            }
+            if _mm256_testc_si256(s, alpha_mask) != 0 {
+                _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, s);
+                i += 8;
+                continue;
+            }
             let d = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
 
             let s_lo = _mm256_unpacklo_epi8(s, zero);
@@ -1601,11 +1870,17 @@ pub mod avx2 {
             fg_b, fg_g, fg_r, 255, fg_b, fg_g, fg_r, 255, fg_b, fg_g, fg_r, 255, fg_b, fg_g, fg_r,
             255,
         );
+        let fg_opaque_v = _mm256_set1_epi32(((fg_rgb & 0x00FF_FFFF) | 0xFF00_0000) as i32);
 
         let mut i = 0;
         while i + 8 <= n {
             let m8 = core::ptr::read_unaligned(mask.as_ptr().add(i) as *const u64);
             if m8 == 0 {
+                i += 8;
+                continue;
+            }
+            if m8 == u64::MAX {
+                _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, fg_opaque_v);
                 i += 8;
                 continue;
             }
@@ -2011,6 +2286,101 @@ pub mod avx2 {
             );
         }
     }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn vblur_seed_u16_interleaved(acc: &mut [u16], row0: &[u32], mul: u16) {
+        let n = row0.len();
+        let mul_v = _mm256_set1_epi16(mul as i16);
+        let mut i = 0;
+        while i + 4 <= n {
+            let p16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(row0.as_ptr().add(i) as *const __m128i));
+            _mm256_storeu_si256(acc.as_mut_ptr().add(i * 4) as *mut __m256i, _mm256_mullo_epi16(p16, mul_v));
+            i += 4;
+        }
+        if i < n {
+            vblur_seed_u16_interleaved_scalar(&mut acc[i * 4..], &row0[i..], mul);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn vblur_add_u16_interleaved(acc: &mut [u16], row: &[u32]) {
+        let n = row.len();
+        let mut i = 0;
+        while i + 4 <= n {
+            let a = _mm256_loadu_si256(acc.as_ptr().add(i * 4) as *const __m256i);
+            let p16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(row.as_ptr().add(i) as *const __m128i));
+            _mm256_storeu_si256(acc.as_mut_ptr().add(i * 4) as *mut __m256i, _mm256_add_epi16(a, p16));
+            i += 4;
+        }
+        if i < n {
+            vblur_add_u16_interleaved_scalar(&mut acc[i * 4..], &row[i..]);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn emit_4px_interleaved(acc256: __m256i, inv_v: __m256i) -> __m128i {
+        let lo32 = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(acc256));
+        let hi32 = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(acc256));
+        let q_lo = blur_div_8px(lo32, inv_v);
+        let q_hi = blur_div_8px(hi32, inv_v);
+        let p16_lo = _mm_packus_epi32(
+            _mm256_castsi256_si128(q_lo),
+            _mm256_extracti128_si256::<1>(q_lo),
+        );
+        let p16_hi = _mm_packus_epi32(
+            _mm256_castsi256_si128(q_hi),
+            _mm256_extracti128_si256::<1>(q_hi),
+        );
+        _mm_packus_epi16(p16_lo, p16_hi)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn vblur_emit_and_slide_u16_interleaved(
+        dst: &mut [u32],
+        acc: &mut [u16],
+        add_row: &[u32],
+        rem_row: &[u32],
+        inv: u32,
+    ) {
+        let n = dst.len();
+        let inv_v = _mm256_set1_epi32(inv as i32);
+        let mut i = 0;
+        while i + 4 <= n {
+            let a = _mm256_loadu_si256(acc.as_ptr().add(i * 4) as *const __m256i);
+            _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, emit_4px_interleaved(a, inv_v));
+
+            let add16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(add_row.as_ptr().add(i) as *const __m128i));
+            let rem16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(rem_row.as_ptr().add(i) as *const __m128i));
+            let next = _mm256_sub_epi16(_mm256_add_epi16(a, add16), rem16);
+            _mm256_storeu_si256(acc.as_mut_ptr().add(i * 4) as *mut __m256i, next);
+            i += 4;
+        }
+        if i < n {
+            vblur_emit_and_slide_u16_interleaved_scalar(
+                &mut dst[i..],
+                &mut acc[i * 4..],
+                &add_row[i..],
+                &rem_row[i..],
+                inv,
+            );
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn vblur_emit_u16_interleaved(dst: &mut [u32], acc: &[u16], inv: u32) {
+        let n = dst.len();
+        let inv_v = _mm256_set1_epi32(inv as i32);
+        let mut i = 0;
+        while i + 4 <= n {
+            let a = _mm256_loadu_si256(acc.as_ptr().add(i * 4) as *const __m256i);
+            _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, emit_4px_interleaved(a, inv_v));
+            i += 4;
+        }
+        if i < n {
+            vblur_emit_u16_interleaved_scalar(&mut dst[i..], &acc[i * 4..], inv);
+        }
+    }
 }
 
 // ── AArch64 NEON fast paths (4–8 pixels/iter) ────────────────────────────────
@@ -2020,10 +2390,21 @@ pub mod neon {
     use super::*;
     use core::arch::aarch64::*;
 
+    /// Exact 2-instruction rounded `/255` on 8 unsigned 16-bit lanes (`0..=65025`):
+    /// `vrshrq_n_u16::<8>(v)` = `(v + 128) >> 8`, and
+    /// `vraddhn_u16(v, (v + 128) >> 8)` = `((v + 128) + ((v + 128) >> 8)) >> 8`.
+    /// Max sum is `65407 <= u16::MAX` (zero overflow, 0 LSB diff, zero constant register).
     #[inline(always)]
     unsafe fn div255_u16x8(v: uint16x8_t) -> uint8x8_t {
-        let t = vaddq_u16(v, vdupq_n_u16(128));
-        vmovn_u16(vshrq_n_u16::<8>(vaddq_u16(t, vshrq_n_u16::<8>(t))))
+        vraddhn_u16(v, vrshrq_n_u16::<8>(v))
+    }
+
+    /// Exact 4-instruction rounded `/255` on 16 unsigned 16-bit lanes, narrowing directly
+    /// into a full `uint8x16_t` via `raddhn` + `raddhn2`.
+    #[inline(always)]
+    unsafe fn div255_u16x16(lo: uint16x8_t, hi: uint16x8_t) -> uint8x16_t {
+        let r_lo = vraddhn_u16(lo, vrshrq_n_u16::<8>(lo));
+        vraddhn_high_u16(r_lo, hi, vrshrq_n_u16::<8>(hi))
     }
 
     /// Exact 24-bit reciprocal multiply-shift via single-instruction `sqdmulh.4s`:
@@ -2037,7 +2418,35 @@ pub mod neon {
     ) -> uint8x8_t {
         let q_lo = vreinterpretq_u32_s32(vqdmulhq_s32(lo, inv_q31_v));
         let q_hi = vreinterpretq_u32_s32(vqdmulhq_s32(hi, inv_q31_v));
-        vmovn_u16(vcombine_u16(vmovn_u32(q_lo), vmovn_u32(q_hi)))
+        vmovn_u16(vmovn_high_u32(vmovn_u32(q_lo), q_hi))
+    }
+
+    /// Exact 16-pixel `u16` Q24 reciprocal multiply-shift directly into `uint8x16_t` via `xtn`/`xtn2`.
+    #[inline(always)]
+    unsafe fn blur_div_16px_u16_to_u8(
+        lo: uint16x8_t,
+        hi: uint16x8_t,
+        inv_q31_v: int32x4_t,
+    ) -> uint8x16_t {
+        let q0 = vreinterpretq_u32_s32(vqdmulhq_s32(
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(lo))),
+            inv_q31_v,
+        ));
+        let q1 = vreinterpretq_u32_s32(vqdmulhq_s32(
+            vreinterpretq_s32_u32(vmovl_high_u16(lo)),
+            inv_q31_v,
+        ));
+        let q2 = vreinterpretq_u32_s32(vqdmulhq_s32(
+            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(hi))),
+            inv_q31_v,
+        ));
+        let q3 = vreinterpretq_u32_s32(vqdmulhq_s32(
+            vreinterpretq_s32_u32(vmovl_high_u16(hi)),
+            inv_q31_v,
+        ));
+        let u16_lo = vmovn_high_u32(vmovn_u32(q0), q1);
+        let u16_hi = vmovn_high_u32(vmovn_u32(q2), q3);
+        vmovn_high_u16(vmovn_u16(u16_lo), u16_hi)
     }
 
     #[inline(always)]
@@ -2052,6 +2461,19 @@ pub mod neon {
         let v = vdupq_n_u32(color);
         let mut ptr = dst.as_mut_ptr();
         let mut rem = dst.len();
+        // 32 pixels = 128 bytes/iter (4 × stp q, q: saturates Apple M-series 128B cache lines).
+        while rem >= 32 {
+            vst1q_u32(ptr, v);
+            vst1q_u32(ptr.add(4), v);
+            vst1q_u32(ptr.add(8), v);
+            vst1q_u32(ptr.add(12), v);
+            vst1q_u32(ptr.add(16), v);
+            vst1q_u32(ptr.add(20), v);
+            vst1q_u32(ptr.add(24), v);
+            vst1q_u32(ptr.add(28), v);
+            ptr = ptr.add(32);
+            rem -= 32;
+        }
         while rem >= 8 {
             vst1q_u32(ptr, v);
             vst1q_u32(ptr.add(4), v);
@@ -2072,11 +2494,23 @@ pub mod neon {
         let n = dst.len().min(src.len());
         let v255 = vdup_n_u8(255);
         let mut i = 0;
+        // 8 pixels/iter via `vld4_u8` + 2-instruction `div255_u16x8` (`urshr` + `raddhn`)
+        // and single-register `fmov` transparent/opaque span fast paths (zero `umaxv` stalls).
         while i + 8 <= n {
-            // Deinterleave 8 ARGB pixels into 4 × uint8x8_t (B, G, R, A).
+            // SAFETY: `i + 8 <= n <= src.len().min(dst.len())`.
             let s = vld4_u8(src.as_ptr().add(i) as *const u8);
-            let d = vld4_u8(dst.as_ptr().add(i) as *const u8);
             let a = s.3;
+            let a_bits = vget_lane_u64(vreinterpret_u64_u8(a), 0);
+            if a_bits == 0 {
+                i += 8;
+                continue;
+            }
+            if a_bits == u64::MAX {
+                vst4_u8(dst.as_mut_ptr().add(i) as *mut u8, s);
+                i += 8;
+                continue;
+            }
+            let d = vld4_u8(dst.as_ptr().add(i) as *const u8);
             let inv = vsub_u8(v255, a);
 
             let ob = div255_u16x8(vmlal_u8(vmull_u8(s.0, a), d.0, inv));
@@ -2092,22 +2526,78 @@ pub mod neon {
         }
     }
 
+    #[inline(always)]
+    unsafe fn blend_premul_4px(
+        dp: *mut u8,
+        s: uint8x16_t,
+        v255q: uint8x16_t,
+        alpha_splat_idx: uint8x16_t,
+    ) {
+        let a = vqtbl1q_u8(s, alpha_splat_idx);
+        let inv = vsubq_u8(v255q, a);
+        let d = vld1q_u8(dp);
+        let scaled = div255_u16x16(
+            vmull_u8(vget_low_u8(d), vget_low_u8(inv)),
+            vmull_high_u8(d, inv),
+        );
+        vst1q_u8(dp, vqaddq_u8(s, scaled));
+    }
+
     pub unsafe fn blend_argb_premul_over_row(dst: &mut [u32], src: &[u32]) {
         let n = dst.len().min(src.len());
-        let v255 = vdup_n_u8(255);
+        let v255q = vdupq_n_u8(255);
+        const SPLAT_IDX: [u8; 16] = [3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15];
+        let alpha_splat_idx = vld1q_u8(SPLAT_IDX.as_ptr());
         let mut i = 0;
-        while i + 8 <= n {
-            let s = vld4_u8(src.as_ptr().add(i) as *const u8);
-            let d = vld4_u8(dst.as_ptr().add(i) as *const u8);
-            let inv = vsub_u8(v255, s.3);
+        while i + 16 <= n {
+            let sp = src.as_ptr().add(i) as *const u8;
+            let dp = dst.as_mut_ptr().add(i) as *mut u8;
+            let s0 = vld1q_u8(sp);
+            let s1 = vld1q_u8(sp.add(16));
+            let s2 = vld1q_u8(sp.add(32));
+            let s3 = vld1q_u8(sp.add(48));
 
-            let ob = vqadd_u8(s.0, div255_u16x8(vmull_u8(d.0, inv)));
-            let og = vqadd_u8(s.1, div255_u16x8(vmull_u8(d.1, inv)));
-            let or = vqadd_u8(s.2, div255_u16x8(vmull_u8(d.2, inv)));
-            let oa = vqadd_u8(s.3, div255_u16x8(vmull_u8(d.3, inv)));
+            // Skip only when all 64 bytes == 0 (preserves additive premul a==0, rgb!=0).
+            let or_all = vorrq_u32(
+                vorrq_u32(vreinterpretq_u32_u8(s0), vreinterpretq_u32_u8(s1)),
+                vorrq_u32(vreinterpretq_u32_u8(s2), vreinterpretq_u32_u8(s3)),
+            );
+            let or64 = vget_lane_u64(
+                vreinterpret_u64_u32(vorr_u32(vget_low_u32(or_all), vget_high_u32(or_all))),
+                0,
+            );
+            if or64 == 0 {
+                i += 16;
+                continue;
+            }
+            let and_all = vandq_u32(
+                vandq_u32(vreinterpretq_u32_u8(s0), vreinterpretq_u32_u8(s1)),
+                vandq_u32(vreinterpretq_u32_u8(s2), vreinterpretq_u32_u8(s3)),
+            );
+            let and64 = vget_lane_u64(
+                vreinterpret_u64_u32(vand_u32(vget_low_u32(and_all), vget_high_u32(and_all))),
+                0,
+            );
+            if (and64 & 0xFF00_0000_FF00_0000) == 0xFF00_0000_FF00_0000 {
+                vst1q_u8(dp, s0);
+                vst1q_u8(dp.add(16), s1);
+                vst1q_u8(dp.add(32), s2);
+                vst1q_u8(dp.add(48), s3);
+                i += 16;
+                continue;
+            }
 
-            vst4_u8(dst.as_mut_ptr().add(i) as *mut u8, uint8x8x4_t(ob, og, or, oa));
-            i += 8;
+            blend_premul_4px(dp, s0, v255q, alpha_splat_idx);
+            blend_premul_4px(dp.add(16), s1, v255q, alpha_splat_idx);
+            blend_premul_4px(dp.add(32), s2, v255q, alpha_splat_idx);
+            blend_premul_4px(dp.add(48), s3, v255q, alpha_splat_idx);
+            i += 16;
+        }
+        while i + 4 <= n {
+            let s = vld1q_u8(src.as_ptr().add(i) as *const u8);
+            let dp = dst.as_mut_ptr().add(i) as *mut u8;
+            blend_premul_4px(dp, s, v255q, alpha_splat_idx);
+            i += 4;
         }
         if i < n {
             blend_argb_premul_over_row_scalar(&mut dst[i..n], &src[i..n]);
@@ -2117,52 +2607,146 @@ pub mod neon {
     pub unsafe fn blend_solid_alpha_row(dst: &mut [u32], color: u32, alpha: u8) {
         let n = dst.len();
         let a = alpha as u16;
-        let inv = vdup_n_u8(255 - alpha);
-        let sb = vdupq_n_u16(((color & 0xFF) as u16) * a);
-        let sg = vdupq_n_u16((((color >> 8) & 0xFF) as u16) * a);
-        let sr = vdupq_n_u16((((color >> 16) & 0xFF) as u16) * a);
-        let sa = vdupq_n_u16(255 * a);
+        let invq = vdupq_n_u8(255 - alpha);
+        let inv = vget_low_u8(invq);
+        let sb = ((color & 0xFF) as u16) * a;
+        let sg = (((color >> 8) & 0xFF) as u16) * a;
+        let sr = (((color >> 16) & 0xFF) as u16) * a;
+        let sa = 255 * a;
+        let premul_arr: [u16; 8] = [sb, sg, sr, sa, sb, sg, sr, sa];
+        let src_premul = vld1q_u16(premul_arr.as_ptr());
 
         let mut i = 0;
-        while i + 8 <= n {
-            let d = vld4_u8(dst.as_ptr().add(i) as *const u8);
-            let ob = div255_u16x8(vmlal_u8(sb, d.0, inv));
-            let og = div255_u16x8(vmlal_u8(sg, d.1, inv));
-            let or = div255_u16x8(vmlal_u8(sr, d.2, inv));
-            let oa = div255_u16x8(vmlal_u8(sa, d.3, inv));
-            vst4_u8(dst.as_mut_ptr().add(i) as *mut u8, uint8x8x4_t(ob, og, or, oa));
-            i += 8;
+        // 16 pixels/iter = 64B (4 × `vld1q_u8` + `vst1q_u8`, ZERO `vld4`/`vst4`, full 4-wide ILP!).
+        while i + 16 <= n {
+            let dp = dst.as_mut_ptr().add(i) as *mut u8;
+            let d0 = vld1q_u8(dp);
+            let d1 = vld1q_u8(dp.add(16));
+            let d2 = vld1q_u8(dp.add(32));
+            let d3 = vld1q_u8(dp.add(48));
+
+            let o0 = div255_u16x16(
+                vmlal_u8(src_premul, vget_low_u8(d0), inv),
+                vmlal_high_u8(src_premul, d0, invq),
+            );
+            let o1 = div255_u16x16(
+                vmlal_u8(src_premul, vget_low_u8(d1), inv),
+                vmlal_high_u8(src_premul, d1, invq),
+            );
+            let o2 = div255_u16x16(
+                vmlal_u8(src_premul, vget_low_u8(d2), inv),
+                vmlal_high_u8(src_premul, d2, invq),
+            );
+            let o3 = div255_u16x16(
+                vmlal_u8(src_premul, vget_low_u8(d3), inv),
+                vmlal_high_u8(src_premul, d3, invq),
+            );
+
+            vst1q_u8(dp, o0);
+            vst1q_u8(dp.add(16), o1);
+            vst1q_u8(dp.add(32), o2);
+            vst1q_u8(dp.add(48), o3);
+            i += 16;
+        }
+        while i + 4 <= n {
+            let dp = dst.as_mut_ptr().add(i) as *mut u8;
+            let d = vld1q_u8(dp);
+            let o = div255_u16x16(
+                vmlal_u8(src_premul, vget_low_u8(d), inv),
+                vmlal_high_u8(src_premul, d, invq),
+            );
+            vst1q_u8(dp, o);
+            i += 4;
         }
         if i < n {
             blend_solid_alpha_row_scalar(&mut dst[i..n], color, alpha);
         }
     }
 
+    #[inline(always)]
+    unsafe fn blit_glyph_4px(
+        dp: *mut u8,
+        a: uint8x16_t,
+        fg_v: uint8x16_t,
+        fg_lo: uint8x8_t,
+        v255q: uint8x16_t,
+    ) {
+        let inv = vsubq_u8(v255q, a);
+        let d = vld1q_u8(dp);
+        let lo = vmlal_u8(vmull_u8(fg_lo, vget_low_u8(a)), vget_low_u8(d), vget_low_u8(inv));
+        let hi = vmlal_high_u8(vmull_high_u8(fg_v, a), d, inv);
+        vst1q_u8(dp, div255_u16x16(lo, hi));
+    }
+
     pub unsafe fn blit_glyph_mask_row(dst: &mut [u32], mask: &[u8], fg_rgb: u32) {
         let n = dst.len().min(mask.len());
-        let v255 = vdup_n_u8(255);
-        let fg_b = vdup_n_u8((fg_rgb & 0xFF) as u8);
-        let fg_g = vdup_n_u8(((fg_rgb >> 8) & 0xFF) as u8);
-        let fg_r = vdup_n_u8(((fg_rgb >> 16) & 0xFF) as u8);
+        let v255q = vdupq_n_u8(255);
+        let fg_opaque = (fg_rgb & 0x00FF_FFFF) | 0xFF00_0000;
+        let fg_v = vreinterpretq_u8_u32(vdupq_n_u32(fg_opaque));
+        let fg_lo = vget_low_u8(fg_v);
+        const IDX0: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+        const IDX1: [u8; 16] = [4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7];
+        const IDX2: [u8; 16] = [8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11];
+        const IDX3: [u8; 16] = [12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15];
+        let idx0 = vld1q_u8(IDX0.as_ptr());
+        let idx1 = vld1q_u8(IDX1.as_ptr());
+        let idx2 = vld1q_u8(IDX2.as_ptr());
+        let idx3 = vld1q_u8(IDX3.as_ptr());
 
         let mut i = 0;
-        while i + 8 <= n {
-            let m8 = core::ptr::read_unaligned(mask.as_ptr().add(i) as *const u64);
-            if m8 == 0 {
-                i += 8;
+        while i + 16 <= n {
+            let mp = mask.as_ptr().add(i);
+            let m_lo = core::ptr::read_unaligned(mp as *const u64);
+            let m_hi = core::ptr::read_unaligned(mp.add(8) as *const u64);
+            if (m_lo | m_hi) == 0 {
+                i += 16;
                 continue;
             }
-            let a = vld1_u8(mask.as_ptr().add(i));
-            let inv = vsub_u8(v255, a);
-            let d = vld4_u8(dst.as_ptr().add(i) as *const u8);
-
-            let ob = div255_u16x8(vmlal_u8(vmull_u8(fg_b, a), d.0, inv));
-            let og = div255_u16x8(vmlal_u8(vmull_u8(fg_g, a), d.1, inv));
-            let or = div255_u16x8(vmlal_u8(vmull_u8(fg_r, a), d.2, inv));
-            let oa = div255_u16x8(vmlal_u8(vmull_u8(v255, a), d.3, inv));
-
-            vst4_u8(dst.as_mut_ptr().add(i) as *mut u8, uint8x8x4_t(ob, og, or, oa));
-            i += 8;
+            let dp = dst.as_mut_ptr().add(i) as *mut u8;
+            if (m_lo & m_hi) == u64::MAX {
+                vst1q_u8(dp, fg_v);
+                vst1q_u8(dp.add(16), fg_v);
+                vst1q_u8(dp.add(32), fg_v);
+                vst1q_u8(dp.add(48), fg_v);
+                i += 16;
+                continue;
+            }
+            let m = vld1q_u8(mp);
+            if m_lo != 0 {
+                if m_lo == u64::MAX {
+                    vst1q_u8(dp, fg_v);
+                    vst1q_u8(dp.add(16), fg_v);
+                } else {
+                    blit_glyph_4px(dp, vqtbl1q_u8(m, idx0), fg_v, fg_lo, v255q);
+                    blit_glyph_4px(dp.add(16), vqtbl1q_u8(m, idx1), fg_v, fg_lo, v255q);
+                }
+            }
+            if m_hi != 0 {
+                if m_hi == u64::MAX {
+                    vst1q_u8(dp.add(32), fg_v);
+                    vst1q_u8(dp.add(48), fg_v);
+                } else {
+                    blit_glyph_4px(dp.add(32), vqtbl1q_u8(m, idx2), fg_v, fg_lo, v255q);
+                    blit_glyph_4px(dp.add(48), vqtbl1q_u8(m, idx3), fg_v, fg_lo, v255q);
+                }
+            }
+            i += 16;
+        }
+        while i + 4 <= n {
+            let m4 = core::ptr::read_unaligned(mask.as_ptr().add(i) as *const u32);
+            if m4 == 0 {
+                i += 4;
+                continue;
+            }
+            let dp = dst.as_mut_ptr().add(i) as *mut u8;
+            if m4 == u32::MAX {
+                vst1q_u8(dp, fg_v);
+                i += 4;
+                continue;
+            }
+            let mv = vreinterpretq_u8_u32(vdupq_n_u32(m4));
+            blit_glyph_4px(dp, vqtbl1q_u8(mv, idx0), fg_v, fg_lo, v255q);
+            i += 4;
         }
         if i < n {
             blit_glyph_mask_row_scalar(&mut dst[i..n], &mask[i..n], fg_rgb);
@@ -2180,23 +2764,25 @@ pub mod neon {
         let inv = blur_inv_q24(win);
         let inv_u64 = inv as u64;
         let inv_q31_v = vdupq_n_s32((inv << 7) as i32);
-        let r_isize = radius as isize;
-        let max_x = (n - 1) as isize;
+        let max_x = n - 1;
 
-        let mut sb: u32 = 0;
-        let mut sg: u32 = 0;
-        let mut sr: u32 = 0;
-        let mut sa: u32 = 0;
-
-        for dx in -r_isize..=r_isize {
-            let sx = dx.clamp(0, max_x) as usize;
-            let px = src[sx];
+        let p0 = src[0];
+        let mut sb = (p0 & 0xFF) * (radius as u32 + 1);
+        let mut sg = ((p0 >> 8) & 0xFF) * (radius as u32 + 1);
+        let mut sr = ((p0 >> 16) & 0xFF) * (radius as u32 + 1);
+        let mut sa = (p0 >> 24) * (radius as u32 + 1);
+        for dx in 1..=radius {
+            let px = src[dx];
             sb += px & 0xFF;
             sg += (px >> 8) & 0xFF;
             sr += (px >> 16) & 0xFF;
             sa += px >> 24;
         }
 
+        let p0_b = p0 & 0xFF;
+        let p0_g = (p0 >> 8) & 0xFF;
+        let p0_r = (p0 >> 16) & 0xFF;
+        let p0_a = p0 >> 24;
         for x in 0..=radius {
             let ob = ((sb as u64 * inv_u64) >> 24) as u32;
             let og = ((sg as u64 * inv_u64) >> 24) as u32;
@@ -2205,68 +2791,93 @@ pub mod neon {
             dst[x] = (oa << 24) | (or << 16) | (og << 8) | ob;
 
             if x < radius {
-                let x_i = x as isize;
-                let rem_x = (x_i - r_isize).clamp(0, max_x) as usize;
-                let add_x = (x_i + r_isize + 1).clamp(0, max_x) as usize;
-                let p_rem = src[rem_x];
-                let p_add = src[add_x];
-                sb = sb + (p_add & 0xFF) - (p_rem & 0xFF);
-                sg = sg + ((p_add >> 8) & 0xFF) - ((p_rem >> 8) & 0xFF);
-                sr = sr + ((p_add >> 16) & 0xFF) - ((p_rem >> 16) & 0xFF);
-                sa = sa + (p_add >> 24) - (p_rem >> 24);
+                let p_add = src[x + radius + 1];
+                sb = sb + (p_add & 0xFF) - p0_b;
+                sg = sg + ((p_add >> 8) & 0xFF) - p0_g;
+                sr = sr + ((p_add >> 16) & 0xFF) - p0_r;
+                sa = sa + (p_add >> 24) - p0_a;
             }
         }
 
-        // Interior 8-pixel-per-step NEON prefix-sum sliding window using `vld4_u8`,
-        // 8-lane `i16` prefix sums, single-instruction `sqdmulh.4s`, and `vst4_u8`.
-        let mut base_b = vdupq_n_s32(sb as i32);
-        let mut base_g = vdupq_n_s32(sg as i32);
-        let mut base_r = vdupq_n_s32(sr as i32);
-        let mut base_a = vdupq_n_s32(sa as i32);
-
         let mut x = radius + 1;
-        while x + radius + 8 <= n {
-            let rem_v = vld4_u8(src.as_ptr().add(x - radius - 1) as *const u8);
-            let add_v = vld4_u8(src.as_ptr().add(x + radius) as *const u8);
+        if radius <= 127 {
+            // 8-pixel `uint16x8_t` prefix-sum sliding window: for `radius <= 127`, every sum is
+            // in `0..=65025 <= u16::MAX`, so modular `vaddq_u16` + `vdupq_laneq_u16::<7>` breaks
+            // the loop-carried dependency BEFORE widening to `i32` for `sqdmulh.4s`.
+            let mut base_b = vdupq_n_u16(sb as u16);
+            let mut base_g = vdupq_n_u16(sg as u16);
+            let mut base_r = vdupq_n_u16(sr as u16);
+            let mut base_a = vdupq_n_u16(sa as u16);
 
-            let pb = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.0, rem_v.0)));
-            let pg = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.1, rem_v.1)));
-            let pr = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.2, rem_v.2)));
-            let pa = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.3, rem_v.3)));
+            while x + radius + 8 <= n {
+                let rem_v = vld4_u8(src.as_ptr().add(x - radius - 1) as *const u8);
+                let add_v = vld4_u8(src.as_ptr().add(x + radius) as *const u8);
 
-            let sb0 = vaddq_s32(base_b, vmovl_s16(vget_low_s16(pb)));
-            let sb1 = vaddq_s32(base_b, vmovl_high_s16(pb));
-            let sg0 = vaddq_s32(base_g, vmovl_s16(vget_low_s16(pg)));
-            let sg1 = vaddq_s32(base_g, vmovl_high_s16(pg));
-            let sr0 = vaddq_s32(base_r, vmovl_s16(vget_low_s16(pr)));
-            let sr1 = vaddq_s32(base_r, vmovl_high_s16(pr));
-            let sa0 = vaddq_s32(base_a, vmovl_s16(vget_low_s16(pa)));
-            let sa1 = vaddq_s32(base_a, vmovl_high_s16(pa));
+                let sb0 = vaddq_u16(base_b, vreinterpretq_u16_s16(prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.0, rem_v.0)))));
+                base_b = vdupq_laneq_u16::<7>(sb0);
+                let sg0 = vaddq_u16(base_g, vreinterpretq_u16_s16(prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.1, rem_v.1)))));
+                base_g = vdupq_laneq_u16::<7>(sg0);
+                let sr0 = vaddq_u16(base_r, vreinterpretq_u16_s16(prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.2, rem_v.2)))));
+                base_r = vdupq_laneq_u16::<7>(sr0);
+                let sa0 = vaddq_u16(base_a, vreinterpretq_u16_s16(prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.3, rem_v.3)))));
+                base_a = vdupq_laneq_u16::<7>(sa0);
 
-            let ob = blur_div_8px_s32_to_u8(sb0, sb1, inv_q31_v);
-            let og = blur_div_8px_s32_to_u8(sg0, sg1, inv_q31_v);
-            let or = blur_div_8px_s32_to_u8(sr0, sr1, inv_q31_v);
-            let oa = blur_div_8px_s32_to_u8(sa0, sa1, inv_q31_v);
-            vst4_u8(dst.as_mut_ptr().add(x) as *mut u8, uint8x8x4_t(ob, og, or, oa));
+                let ob = blur_div_8px_u16_to_u8(sb0, inv_q31_v);
+                let og = blur_div_8px_u16_to_u8(sg0, inv_q31_v);
+                let or = blur_div_8px_u16_to_u8(sr0, inv_q31_v);
+                let oa = blur_div_8px_u16_to_u8(sa0, inv_q31_v);
+                vst4_u8(dst.as_mut_ptr().add(x) as *mut u8, uint8x8x4_t(ob, og, or, oa));
+                x += 8;
+            }
+            sb = vgetq_lane_u16::<0>(base_b) as u32;
+            sg = vgetq_lane_u16::<0>(base_g) as u32;
+            sr = vgetq_lane_u16::<0>(base_r) as u32;
+            sa = vgetq_lane_u16::<0>(base_a) as u32;
+        } else {
+            let mut base_b = vdupq_n_s32(sb as i32);
+            let mut base_g = vdupq_n_s32(sg as i32);
+            let mut base_r = vdupq_n_s32(sr as i32);
+            let mut base_a = vdupq_n_s32(sa as i32);
 
-            base_b = vdupq_laneq_s32::<3>(sb1);
-            base_g = vdupq_laneq_s32::<3>(sg1);
-            base_r = vdupq_laneq_s32::<3>(sr1);
-            base_a = vdupq_laneq_s32::<3>(sa1);
-            x += 8;
+            while x + radius + 8 <= n {
+                let rem_v = vld4_u8(src.as_ptr().add(x - radius - 1) as *const u8);
+                let add_v = vld4_u8(src.as_ptr().add(x + radius) as *const u8);
+
+                let pb = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.0, rem_v.0)));
+                let pg = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.1, rem_v.1)));
+                let pr = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.2, rem_v.2)));
+                let pa = prefix_sum_8xi16(vreinterpretq_s16_u16(vsubl_u8(add_v.3, rem_v.3)));
+
+                let sb0 = vaddq_s32(base_b, vmovl_s16(vget_low_s16(pb)));
+                let sb1 = vaddq_s32(base_b, vmovl_high_s16(pb));
+                let sg0 = vaddq_s32(base_g, vmovl_s16(vget_low_s16(pg)));
+                let sg1 = vaddq_s32(base_g, vmovl_high_s16(pg));
+                let sr0 = vaddq_s32(base_r, vmovl_s16(vget_low_s16(pr)));
+                let sr1 = vaddq_s32(base_r, vmovl_high_s16(pr));
+                let sa0 = vaddq_s32(base_a, vmovl_s16(vget_low_s16(pa)));
+                let sa1 = vaddq_s32(base_a, vmovl_high_s16(pa));
+
+                let ob = blur_div_8px_s32_to_u8(sb0, sb1, inv_q31_v);
+                let og = blur_div_8px_s32_to_u8(sg0, sg1, inv_q31_v);
+                let or = blur_div_8px_s32_to_u8(sr0, sr1, inv_q31_v);
+                let oa = blur_div_8px_s32_to_u8(sa0, sa1, inv_q31_v);
+                vst4_u8(dst.as_mut_ptr().add(x) as *mut u8, uint8x8x4_t(ob, og, or, oa));
+
+                base_b = vdupq_laneq_s32::<3>(sb1);
+                base_g = vdupq_laneq_s32::<3>(sg1);
+                base_r = vdupq_laneq_s32::<3>(sr1);
+                base_a = vdupq_laneq_s32::<3>(sa1);
+                x += 8;
+            }
+            sb = vgetq_lane_s32::<0>(base_b) as u32;
+            sg = vgetq_lane_s32::<0>(base_g) as u32;
+            sr = vgetq_lane_s32::<0>(base_r) as u32;
+            sa = vgetq_lane_s32::<0>(base_a) as u32;
         }
 
-        sb = vgetq_lane_s32::<0>(base_b) as u32;
-        sg = vgetq_lane_s32::<0>(base_g) as u32;
-        sr = vgetq_lane_s32::<0>(base_r) as u32;
-        sa = vgetq_lane_s32::<0>(base_a) as u32;
-
         while x < n {
-            let x_i = x as isize;
-            let rem_x = (x_i - 1 - r_isize).clamp(0, max_x) as usize;
-            let add_x = (x_i + r_isize).clamp(0, max_x) as usize;
-            let p_rem = src[rem_x];
-            let p_add = src[add_x];
+            let p_rem = src[x - 1 - radius];
+            let p_add = src[(x + radius).min(max_x)];
             sb = sb + (p_add & 0xFF) - (p_rem & 0xFF);
             sg = sg + ((p_add >> 8) & 0xFF) - ((p_rem >> 8) & 0xFF);
             sr = sr + ((p_add >> 16) & 0xFF) - ((p_rem >> 16) & 0xFF);
@@ -2278,6 +2889,115 @@ pub mod neon {
             let oa = ((sa as u64 * inv_u64) >> 24) as u32;
             dst[x] = (oa << 24) | (or << 16) | (og << 8) | ob;
             x += 1;
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn vblur_seed_u16_interleaved(acc: &mut [u16], row0: &[u32], mul: u16) {
+        let n = row0.len();
+        let mul_v = vdupq_n_u16(mul);
+        let mut i = 0;
+        while i + 4 <= n {
+            let p = vld1q_u8(row0.as_ptr().add(i) as *const u8);
+            vst1q_u16(acc.as_mut_ptr().add(i * 4), vmulq_u16(vmovl_u8(vget_low_u8(p)), mul_v));
+            vst1q_u16(acc.as_mut_ptr().add(i * 4 + 8), vmulq_u16(vmovl_high_u8(p), mul_v));
+            i += 4;
+        }
+        if i < n {
+            vblur_seed_u16_interleaved_scalar(&mut acc[i * 4..], &row0[i..], mul);
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn vblur_add_u16_interleaved(acc: &mut [u16], row: &[u32]) {
+        let n = row.len();
+        let mut i = 0;
+        while i + 4 <= n {
+            let p = vld1q_u8(row.as_ptr().add(i) as *const u8);
+            let ap = acc.as_mut_ptr().add(i * 4);
+            vst1q_u16(ap, vaddw_u8(vld1q_u16(ap), vget_low_u8(p)));
+            vst1q_u16(ap.add(8), vaddw_high_u8(vld1q_u16(ap.add(8)), p));
+            i += 4;
+        }
+        if i < n {
+            vblur_add_u16_interleaved_scalar(&mut acc[i * 4..], &row[i..]);
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn vblur_emit_and_slide_u16_interleaved(
+        dst: &mut [u32],
+        acc: &mut [u16],
+        add_row: &[u32],
+        rem_row: &[u32],
+        inv: u32,
+    ) {
+        let n = dst.len();
+        let inv_q31_v = vdupq_n_s32((inv << 7) as i32);
+        let mut i = 0;
+        // 8 pixels/iter (2 × 4px unrolled, ZERO `vld4`/`vst4`, only 4 memory streams!).
+        while i + 8 <= n {
+            let ap = acc.as_mut_ptr().add(i * 4);
+            let dp = dst.as_mut_ptr().add(i) as *mut u8;
+            let addp = add_row.as_ptr().add(i) as *const u8;
+            let remp = rem_row.as_ptr().add(i) as *const u8;
+
+            let a0 = vld1q_u16(ap);
+            let a1 = vld1q_u16(ap.add(8));
+            let a2 = vld1q_u16(ap.add(16));
+            let a3 = vld1q_u16(ap.add(24));
+
+            vst1q_u8(dp, blur_div_16px_u16_to_u8(a0, a1, inv_q31_v));
+            vst1q_u8(dp.add(16), blur_div_16px_u16_to_u8(a2, a3, inv_q31_v));
+
+            let p_add0 = vld1q_u8(addp);
+            let p_rem0 = vld1q_u8(remp);
+            let p_add1 = vld1q_u8(addp.add(16));
+            let p_rem1 = vld1q_u8(remp.add(16));
+
+            vst1q_u16(ap, vsubw_u8(vaddw_u8(a0, vget_low_u8(p_add0)), vget_low_u8(p_rem0)));
+            vst1q_u16(ap.add(8), vsubw_high_u8(vaddw_high_u8(a1, p_add0), p_rem0));
+            vst1q_u16(ap.add(16), vsubw_u8(vaddw_u8(a2, vget_low_u8(p_add1)), vget_low_u8(p_rem1)));
+            vst1q_u16(ap.add(24), vsubw_high_u8(vaddw_high_u8(a3, p_add1), p_rem1));
+            i += 8;
+        }
+        while i + 4 <= n {
+            let ap = acc.as_mut_ptr().add(i * 4);
+            let a0 = vld1q_u16(ap);
+            let a1 = vld1q_u16(ap.add(8));
+            vst1q_u8(dst.as_mut_ptr().add(i) as *mut u8, blur_div_16px_u16_to_u8(a0, a1, inv_q31_v));
+
+            let p_add = vld1q_u8(add_row.as_ptr().add(i) as *const u8);
+            let p_rem = vld1q_u8(rem_row.as_ptr().add(i) as *const u8);
+            vst1q_u16(ap, vsubw_u8(vaddw_u8(a0, vget_low_u8(p_add)), vget_low_u8(p_rem)));
+            vst1q_u16(ap.add(8), vsubw_high_u8(vaddw_high_u8(a1, p_add), p_rem));
+            i += 4;
+        }
+        if i < n {
+            vblur_emit_and_slide_u16_interleaved_scalar(
+                &mut dst[i..],
+                &mut acc[i * 4..],
+                &add_row[i..],
+                &rem_row[i..],
+                inv,
+            );
+        }
+    }
+
+    #[inline]
+    pub(super) unsafe fn vblur_emit_u16_interleaved(dst: &mut [u32], acc: &[u16], inv: u32) {
+        let n = dst.len();
+        let inv_q31_v = vdupq_n_s32((inv << 7) as i32);
+        let mut i = 0;
+        while i + 4 <= n {
+            let ap = acc.as_ptr().add(i * 4);
+            let a0 = vld1q_u16(ap);
+            let a1 = vld1q_u16(ap.add(8));
+            vst1q_u8(dst.as_mut_ptr().add(i) as *mut u8, blur_div_16px_u16_to_u8(a0, a1, inv_q31_v));
+            i += 4;
+        }
+        if i < n {
+            vblur_emit_u16_interleaved_scalar(&mut dst[i..], &acc[i * 4..], inv);
         }
     }
 
@@ -2353,6 +3073,14 @@ pub mod neon {
         let inv_q31_v = vdupq_n_s32((inv << 7) as i32);
         let inv_u64 = inv as u64;
         let mut i = 0;
+        while i + 16 <= n {
+            let ob = blur_div_16px_u16_to_u8(vld1q_u16(sb.as_ptr().add(i)), vld1q_u16(sb.as_ptr().add(i + 8)), inv_q31_v);
+            let og = blur_div_16px_u16_to_u8(vld1q_u16(sg.as_ptr().add(i)), vld1q_u16(sg.as_ptr().add(i + 8)), inv_q31_v);
+            let or = blur_div_16px_u16_to_u8(vld1q_u16(sr.as_ptr().add(i)), vld1q_u16(sr.as_ptr().add(i + 8)), inv_q31_v);
+            let oa = blur_div_16px_u16_to_u8(vld1q_u16(sa.as_ptr().add(i)), vld1q_u16(sa.as_ptr().add(i + 8)), inv_q31_v);
+            vst4q_u8(dst.as_mut_ptr().add(i) as *mut u8, uint8x16x4_t(ob, og, or, oa));
+            i += 16;
+        }
         while i + 8 <= n {
             let ob = blur_div_8px_u16_to_u8(vld1q_u16(sb.as_ptr().add(i)), inv_q31_v);
             let og = blur_div_8px_u16_to_u8(vld1q_u16(sg.as_ptr().add(i)), inv_q31_v);
