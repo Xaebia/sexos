@@ -1976,21 +1976,52 @@ mod baseline {
                 }
             }
         }
-        for (idx, img_bytes) in decoded.into_iter().enumerate() {
-            if idx < deck.slides.len() {
-                for el in &mut deck.slides[idx].elements {
-                    if let SlideElement::TextBox(tb) = el {
-                        if tb.bounds.y > h * 0.20 && tb.bounds.w > w * 0.50 {
-                            tb.bounds.w = w * 0.44;
+        if !decoded.is_empty() {
+            if deck.slides.is_empty() {
+                for (idx, img_bytes) in decoded.into_iter().enumerate() {
+                    let mut slide = Slide::new((idx + 1) as u64, SlideLayout::Blank);
+                    if idx == 0 && !deck.metadata.title.is_empty() {
+                        slide.title = deck.metadata.title.clone();
+                    } else {
+                        slide.title = format!("Slide {}", idx + 1);
+                    }
+                    slide.add_element(SlideElement::Image(ImageElement::new(
+                        Rect::new(w * 0.08, h * 0.12, w * 0.84, h * 0.78),
+                        img_bytes,
+                        FitMode::Contain,
+                    )));
+                    deck.slides.push(slide);
+                    extracted_images += 1;
+                }
+            } else {
+                for (idx, img_bytes) in decoded.into_iter().enumerate() {
+                    if idx < deck.slides.len() {
+                        for el in &mut deck.slides[idx].elements {
+                            if let SlideElement::TextBox(tb) = el {
+                                if tb.bounds.y > h * 0.20 && tb.bounds.w > w * 0.50 {
+                                    tb.bounds.w = w * 0.44;
+                                }
+                            }
                         }
+                        deck.slides[idx].add_element(SlideElement::Image(ImageElement::new(
+                            Rect::new(w * 0.56, h * 0.24, w * 0.36, h * 0.64),
+                            img_bytes,
+                            FitMode::Contain,
+                        )));
+                        extracted_images += 1;
+                    } else {
+                        let slide_num = deck.slides.len() + 1;
+                        let mut slide = Slide::new(slide_num as u64, SlideLayout::Blank);
+                        slide.title = format!("Slide {}", slide_num);
+                        slide.add_element(SlideElement::Image(ImageElement::new(
+                            Rect::new(w * 0.08, h * 0.12, w * 0.84, h * 0.78),
+                            img_bytes,
+                            FitMode::Contain,
+                        )));
+                        deck.slides.push(slide);
+                        extracted_images += 1;
                     }
                 }
-                deck.slides[idx].add_element(SlideElement::Image(ImageElement::new(
-                    Rect::new(w * 0.56, h * 0.24, w * 0.36, h * 0.64),
-                    img_bytes,
-                    FitMode::Contain,
-                )));
-                extracted_images += 1;
             }
         }
         if deck.metadata.title.is_empty() {
@@ -2646,6 +2677,18 @@ fn test_keynote_iwa_and_apxl_exact_parity_against_baseline() {
     assert_eq!(opt_stats.slide_count, 16);
     assert_eq!(opt_stats.extracted_images, 4);
 
+    // Overflow embedded images (> text slide count) append blank image slides identically to baseline
+    let overflow_key = build_synthetic_keynote_bundle(3);
+    let (base_ov_deck, base_ov_stats) =
+        baseline::import_keynote_with_stats(&overflow_key).expect("baseline overflow keynote");
+    let (opt_ov_deck, opt_ov_stats) =
+        import_keynote_with_stats(&overflow_key).expect("optimized overflow keynote");
+    assert_eq!(opt_ov_stats, base_ov_stats);
+    assert_eq!(opt_ov_deck, base_ov_deck);
+    assert_eq!(opt_ov_stats.text_slides, 3);
+    assert_eq!(opt_ov_stats.extracted_images, 4);
+    assert_eq!(opt_ov_deck.slide_count(), 4);
+
     // Legacy iWork '09 index.apxl.gz bundle
     let apxl = r#"<?xml version="1.0" encoding="UTF-8"?>
 <key:presentation xmlns:key="http://developer.apple.com/namespaces/keynote2">
@@ -2820,15 +2863,24 @@ fn median_us<F: FnMut()>(trials: usize, iters_per_trial: usize, mut f: F) -> f64
 #[test]
 fn bench_office_and_cow_journal_release() {
     if cfg!(debug_assertions) {
-        // Keep debug CI fast while still exercising all benchmark harnesses once.
+        // Keep debug CI fast while still exercising all benchmark harnesses once with baseline parity.
         let deck = build_rich_pptx_deck(3);
         let z = export_pptx(&deck).unwrap();
-        assert_eq!(import_pptx(&z).unwrap().slide_count(), 3);
+        let opt_pptx = import_pptx(&z).unwrap();
+        assert_eq!(opt_pptx, baseline::import_pptx(&z).unwrap());
+        assert_eq!(opt_pptx.slide_count(), 3);
         let jdeck = build_rich_journal_deck(4, false);
         let j = CoWSlideJournal::from_deck(&jdeck, 1).unwrap();
         assert_eq!(j.replay_all().unwrap(), jdeck);
         let kbytes = build_synthetic_keynote_bundle(3);
-        assert_eq!(import_keynote(&kbytes).unwrap().slide_count(), 3);
+        let (base_kdeck, base_kstats) = baseline::import_keynote_with_stats(&kbytes).unwrap();
+        let (opt_kdeck, opt_kstats) = import_keynote_with_stats(&kbytes).unwrap();
+        assert_eq!(opt_kstats, base_kstats);
+        assert_eq!(opt_kdeck, base_kdeck);
+        // 3 IWA text slides + 1 overflow image slide from the 4 Data/photo-*.png entries
+        assert_eq!(opt_kstats.text_slides, 3);
+        assert_eq!(opt_kstats.extracted_images, 4);
+        assert_eq!(opt_kdeck.slide_count(), 4);
         return;
     }
 
