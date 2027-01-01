@@ -3,7 +3,7 @@
 
 use sex_rtp::codec::{annexb_nals, Depacketizer, Frame, H264, MAX_FRAME_BYTES, Opus, Packetizer, Vp8, Vp9};
 use sex_rtp::packet::{abs_send_time, abs_send_time_us, twcc_seq, MAX_EXTENSIONS};
-use sex_rtp::rtcp::{nack_pairs, nack_seqs, Rtcp};
+use sex_rtp::rtcp::{nack_pairs, nack_seqs, Rtcp, TransportCc};
 use sex_rtp::{BandwidthEstimator, Error, JitterBuffer, JitterConfig, Packet, PacketRef, RtpStream, TwccRecorder};
 use std::hint::black_box;
 use std::time::Instant;
@@ -335,6 +335,140 @@ fn opus_and_vp8_vp9_parity() {
         got = vp9_rx.push(p, i + 1 == pkts.len());
     }
     assert_eq!(got, Some(Frame { data: frame, keyframe: true }));
+}
+
+#[test]
+fn ring_overflow_disjointness_regressions_all_three_structures() {
+    // 1. JitterBuffer: overflow packet enters [ring_base, ring_base + ring_cap) after pop() advances ring_base
+    // while ring_count > 0. Must be promoted immediately so complete frame delivers AND duplicate is rejected.
+    let mut jb = JitterBuffer::new(JitterConfig {
+        max_delay_ms: 500,
+        frame_per_packet: false,
+        max_nacks: 5,
+        capacity: 16,
+    });
+    jb.push(Packet { marker: true, seq: 100, payload: vec![100], ..Default::default() }, 0);
+    jb.push(Packet { marker: false, seq: 101, payload: vec![101], ..Default::default() }, 1);
+    // 116 == 100 + 16 -> goes into overflow while ring_base == 100.
+    jb.push(Packet { marker: true, seq: 116, payload: vec![116], ..Default::default() }, 2);
+    let f0 = jb.pop(2).unwrap();
+    assert_eq!(f0.len(), 1);
+    assert_eq!(f0[0].seq, 100);
+    // ring_base is now 101 -> 116 MUST have been promoted into ring!
+    let late_before = jb.late_packets;
+    jb.push(Packet { marker: true, seq: 116, payload: vec![255], ..Default::default() }, 3);
+    assert_eq!(jb.late_packets, late_before + 1, "duplicate 116 must be counted as late");
+    for s in 102..=115u16 {
+        jb.push(Packet { marker: false, seq: s, payload: vec![s as u8], ..Default::default() }, 4);
+    }
+    let f1 = jb.pop(4).expect("complete frame 101..=116 must deliver without stalling");
+    assert_eq!(f1.len(), 16);
+    assert_eq!(f1.first().unwrap().seq, 101);
+    assert_eq!(f1.last().unwrap().seq, 116);
+    assert_eq!(f1.last().unwrap().payload, vec![116], "original 116 payload must be preserved");
+
+    // 2. TwccRecorder: overflow arrival enters [ring_base, ring_base + ring_cap) after evict_one() AND grow_ring(),
+    // including when an earlier < ring_base key is also present in overflow.
+    let mut rec = TwccRecorder::default();
+    rec.record(0, 1_000_000);
+    rec.record(8192, 2_000_000); // overflow (>= 0 + 8192)
+    for s in 1..=8191u16 {
+        rec.record(s, 1_000_000 + s as u64 * 100);
+    }
+    // Total hit 8193 -> evict_one() evicted seq 0, ring_base 0->1, promoting 8192 into ring.
+    // Duplicate record(8192) must preserve original arrival_us (2_000_000) per .or_insert() semantics.
+    rec.record(8192, 9_999_999);
+    let fb = rec.feedback(1, 2).unwrap();
+    let arr = fb.arrivals();
+    let last = arr.last().copied().unwrap();
+    assert_eq!(last.0, 8192);
+    assert!(last.1.is_some(), "8192 must NOT be reported lost after promotion");
+    // Quantized arrival difference from seq 1 (1_000_100 us) to seq 8192 (2_000_000 us) ~= 999_900 us.
+    let first_t = arr.first().unwrap().1.unwrap();
+    let delta_us = last.1.unwrap() - first_t;
+    assert!((999_000..=1_001_000).contains(&delta_us), "unexpected delta_us={delta_us}");
+
+    // TwccRecorder with < ring_base key in overflow PLUS >= ring_base + cap key that enters on grow_ring:
+    let mut rec2 = TwccRecorder::default();
+    rec2.record(100, 1_000_000);
+    rec2.record(90, 990_000); // < ring_base (100) -> overflow
+    rec2.record(300, 1_200_000); // >= 100 + 128 -> overflow
+    rec2.record(250, 1_150_000); // grows ring 128 -> 256 (window [100, 356)), MUST promote 300 while keeping 90!
+    let fb2 = rec2.feedback(1, 2).unwrap();
+    let arr2 = fb2.arrivals();
+    assert!(arr2.iter().any(|&(s, t)| s == 90 && t.is_some()));
+    assert!(arr2.iter().any(|&(s, t)| s == 100 && t.is_some()));
+    assert!(arr2.iter().any(|&(s, t)| s == 250 && t.is_some()));
+    assert!(arr2.iter().any(|&(s, t)| s == 300 && t.is_some()));
+
+    // 3. BandwidthEstimator: overflow sent packet enters [sent_base, sent_base + cap) on evict_sent_first(),
+    // grow_sent_ring(), and prune_sent_below() (including when < sent_base key exists in sent_overflow).
+    let mut bwe = BandwidthEstimator::new(1_000_000, 50_000, 10_000_000);
+    bwe.on_sent(0, 1200, 0);
+    bwe.on_sent(16384, 1200, 16_384_000); // overflow
+    for s in 1..=10_000u16 {
+        bwe.on_sent(s, 1200, s as i64 * 1000);
+    }
+    // evict_sent_first() evicted 0 -> sent_base 0->1 -> 16384 promoted into sent_ring.
+    bwe.on_sent(16385, 1200, 16_600_000);
+    let fb = TransportCc {
+        sender_ssrc: 1,
+        media_ssrc: 2,
+        base_seq: 16384,
+        reference_time: 260, // 260 * 64_000 = 16_640_000 us
+        fb_count: 0,
+        // 16384 arrives at ref+0, 16385 arrives at ref + 800*250 = +200_000 us (> 100_000 us span for acked_bps)
+        deltas: vec![Some(0), Some(800)],
+    };
+    bwe.on_feedback(&fb, 17_000_000);
+    assert!(bwe.acked_bps().is_some(), "16384 must be found and acked after promotion");
+
+    // BWE grow_sent_ring + < sent_base overflow + prune_sent_below while sent_count > 0:
+    let mut bwe2 = BandwidthEstimator::new(1_000_000, 50_000, 10_000_000);
+    bwe2.on_sent(100, 1200, 100_000);
+    bwe2.on_sent(50, 1200, 50_000); // < sent_base -> sent_overflow
+    bwe2.on_sent(3000, 1200, 3_000_000); // >= 100 + 2048 -> sent_overflow
+    bwe2.on_sent(2500, 1200, 2_500_000); // grows ring 2048 -> 4096 (window [100, 4196)), promotes 3000!
+    bwe2.on_sent(3001, 1200, 3_200_000);
+    let fb_grow = TransportCc {
+        sender_ssrc: 1,
+        media_ssrc: 2,
+        base_seq: 3000,
+        reference_time: 50,
+        fb_count: 0,
+        deltas: vec![Some(0), Some(800)],
+    };
+    bwe2.on_feedback(&fb_grow, 3_500_000);
+    assert!(bwe2.acked_bps().is_some(), "3000 must be promoted on grow_sent_ring");
+
+    // BWE prune_sent_below while sent_count > 0 promotes overflow entry into [floor, floor + cap):
+    let mut bwe3 = BandwidthEstimator::new(1_000_000, 50_000, 10_000_000);
+    bwe3.on_sent(0, 1200, 0);
+    bwe3.on_sent(15_000, 1200, 15_000_000); // grows ring to 16384, window [0, 16384)
+    bwe3.on_sent(16_400, 1200, 16_400_000); // overflow (>= 16384)
+    // Feedback triggers prune_sent_below(floor = 16400 - 2000 = 14400):
+    // 15_000 stays in sent_ring (sent_count == 1 > 0), sent_base advances 0 -> 14400,
+    // so 16_400 enters [14400, 14400 + 16384) and MUST be promoted!
+    let fb_empty = TransportCc {
+        sender_ssrc: 1,
+        media_ssrc: 2,
+        base_seq: 1,
+        reference_time: 10,
+        fb_count: 0,
+        deltas: vec![None],
+    };
+    bwe3.on_feedback(&fb_empty, 16_500_000);
+    bwe3.on_sent(16_401, 1200, 16_600_000);
+    let fb_after_prune = TransportCc {
+        sender_ssrc: 1,
+        media_ssrc: 2,
+        base_seq: 16_400,
+        reference_time: 260,
+        fb_count: 1,
+        deltas: vec![Some(0), Some(800)],
+    };
+    bwe3.on_feedback(&fb_after_prune, 17_000_000);
+    assert!(bwe3.acked_bps().is_some(), "16400 must be promoted on prune_sent_below while sent_count > 0");
 }
 
 fn median_ns(iters: usize, mut f: impl FnMut(usize)) -> f64 {

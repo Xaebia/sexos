@@ -141,6 +141,39 @@ impl BandwidthEstimator {
         Some(self.acked_bytes as f64 * 8.0 * 1e6 / span)
     }
 
+    fn promote_sent_overflow(&mut self) {
+        if self.sent_overflow.is_empty() || self.sent_ring.is_empty() {
+            return;
+        }
+        if self.sent_count == 0 {
+            if let Some(&first) = self.sent_overflow.keys().next() {
+                self.sent_base = first;
+                self.sent_max = first;
+            }
+        }
+        let cap = self.sent_ring.len();
+        let mask = cap - 1;
+        let cap_u64 = cap as u64;
+        loop {
+            let Some(&k) = self.sent_overflow.range(self.sent_base..).next().map(|(k, _)| k) else {
+                break;
+            };
+            if k - self.sent_base >= cap_u64 {
+                break;
+            }
+            if let Some(v) = self.sent_overflow.remove(&k) {
+                let slot = &mut self.sent_ring[(k as usize) & mask];
+                if slot.is_none() {
+                    self.sent_count += 1;
+                }
+                *slot = Some((k, v));
+                if self.sent_count == 1 || k > self.sent_max {
+                    self.sent_max = k;
+                }
+            }
+        }
+    }
+
     fn grow_sent_ring(&mut self, target: usize) {
         let new_cap = target.next_power_of_two().clamp(SENT_RING_INIT, SENT_RING_MAX);
         if new_cap <= self.sent_ring.len() {
@@ -152,11 +185,15 @@ impl BandwidthEstimator {
             next[(entry.0 as usize) & mask] = Some(*entry);
         }
         self.sent_ring = next;
+        if !self.sent_overflow.is_empty() {
+            self.promote_sent_overflow();
+        }
     }
 
     fn evict_sent_first(&mut self) {
         if self.sent_count > 0 {
             let mask = self.sent_ring.len() - 1;
+            let old_base = self.sent_base;
             let mut steps = 0usize;
             while steps < self.sent_ring.len() {
                 if self.sent_ring[(self.sent_base as usize) & mask].is_some() {
@@ -167,13 +204,22 @@ impl BandwidthEstimator {
             }
             if self.sent_overflow.keys().next().is_some_and(|&k| k < self.sent_base) {
                 self.sent_overflow.pop_first();
+                if self.sent_base != old_base && !self.sent_overflow.is_empty() {
+                    self.promote_sent_overflow();
+                }
                 return;
             }
             self.sent_ring[(self.sent_base as usize) & mask] = None;
             self.sent_count -= 1;
             self.sent_base = self.sent_base.saturating_add(1);
+            if !self.sent_overflow.is_empty() {
+                self.promote_sent_overflow();
+            }
         } else {
             self.sent_overflow.pop_first();
+            if !self.sent_overflow.is_empty() {
+                self.promote_sent_overflow();
+            }
         }
     }
 
@@ -220,28 +266,7 @@ impl BandwidthEstimator {
             while self.sent_overflow.first_key_value().is_some_and(|(&k, _)| k < floor) {
                 self.sent_overflow.pop_first();
             }
-            if self.sent_count == 0 && !self.sent_ring.is_empty() {
-                if let Some(&first) = self.sent_overflow.keys().next() {
-                    self.sent_base = first;
-                    self.sent_max = first;
-                    let cap = self.sent_ring.len() as u64;
-                    let mask = self.sent_ring.len() - 1;
-                    let limit = first.saturating_add(cap);
-                    while let Some(&k) = self.sent_overflow.keys().next() {
-                        if k < limit {
-                            if let Some((k, v)) = self.sent_overflow.pop_first() {
-                                self.sent_ring[(k as usize) & mask] = Some((k, v));
-                                self.sent_count += 1;
-                                if k > self.sent_max {
-                                    self.sent_max = k;
-                                }
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            }
+            self.promote_sent_overflow();
         }
     }
 

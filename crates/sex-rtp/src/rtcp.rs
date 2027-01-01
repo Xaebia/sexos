@@ -665,12 +665,15 @@ impl TwccRecorder {
             next[(entry.0 as usize) & mask] = Some(*entry);
         }
         self.ring = next;
+        if !self.overflow.is_empty() {
+            self.promote_overflow();
+        }
     }
 
     fn evict_one(&mut self) {
-        let ov_first = self.overflow.keys().next().copied();
         if self.ring_count > 0 {
             let mask = self.ring.len() - 1;
+            let old_base = self.ring_base;
             let mut steps = 0usize;
             while steps < self.ring.len() {
                 if self.ring[(self.ring_base as usize) & mask].is_some() {
@@ -679,18 +682,24 @@ impl TwccRecorder {
                 self.ring_base = self.ring_base.saturating_add(1);
                 steps += 1;
             }
-            if ov_first.is_some_and(|k| k < self.ring_base) {
+            if self.overflow.keys().next().is_some_and(|&k| k < self.ring_base) {
                 self.overflow.pop_first();
+                if self.ring_base != old_base && !self.overflow.is_empty() {
+                    self.promote_overflow();
+                }
                 return;
             }
             self.ring[(self.ring_base as usize) & mask] = None;
             self.ring_count -= 1;
             self.ring_base = self.ring_base.saturating_add(1);
-            if self.ring_count == 0 && !self.overflow.is_empty() {
+            if !self.overflow.is_empty() {
                 self.promote_overflow();
             }
         } else {
             self.overflow.pop_first();
+            if !self.overflow.is_empty() {
+                self.promote_overflow();
+            }
         }
     }
 
@@ -706,18 +715,23 @@ impl TwccRecorder {
         }
         let cap = self.ring.len();
         let mask = cap - 1;
-        let limit = self.ring_base.saturating_add(cap as u64);
-        while let Some(&k) = self.overflow.keys().next() {
-            if k >= self.ring_base && k < limit {
-                if let Some((k, t)) = self.overflow.pop_first() {
-                    self.ring[(k as usize) & mask] = Some((k, t));
+        let cap_u64 = cap as u64;
+        loop {
+            let Some(&k) = self.overflow.range(self.ring_base..).next().map(|(k, _)| k) else {
+                break;
+            };
+            if k - self.ring_base >= cap_u64 {
+                break;
+            }
+            if let Some(t) = self.overflow.remove(&k) {
+                let slot = &mut self.ring[(k as usize) & mask];
+                if slot.is_none() {
+                    *slot = Some((k, t));
                     if self.ring_count == 0 || k > self.ring_max {
                         self.ring_max = k;
                     }
                     self.ring_count += 1;
                 }
-            } else {
-                break;
             }
         }
     }
@@ -771,6 +785,7 @@ impl TwccRecorder {
         }
         let mask = self.ring.len().saturating_sub(1);
         if self.ring_count > 0 {
+            let old_base = self.ring_base;
             let mut steps = 0usize;
             while steps < self.ring.len() {
                 if self.ring[(self.ring_base as usize) & mask].is_some() {
@@ -778,6 +793,9 @@ impl TwccRecorder {
                 }
                 self.ring_base = self.ring_base.saturating_add(1);
                 steps += 1;
+            }
+            if self.ring_base != old_base && !self.overflow.is_empty() {
+                self.promote_overflow();
             }
         }
         let (first, first_t, last) = if self.overflow.is_empty() {

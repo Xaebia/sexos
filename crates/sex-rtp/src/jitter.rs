@@ -146,18 +146,23 @@ impl JitterBuffer {
                 self.ring_max_seq = first;
             }
         }
-        let limit = self.ring_base.saturating_add(self.ring_cap as u64);
-        while let Some(&k) = self.overflow.keys().next() {
-            if k < limit {
-                if let Some((k, (p, ts))) = self.overflow.pop_first() {
-                    self.ring[(k as usize) & self.ring_mask] = Some((k, p, ts));
-                    if self.ring_count == 0 || k > self.ring_max_seq {
-                        self.ring_max_seq = k;
-                    }
+        let cap = self.ring_cap as u64;
+        loop {
+            let Some(&k) = self.overflow.range(self.ring_base..).next().map(|(k, _)| k) else {
+                break;
+            };
+            if k - self.ring_base >= cap {
+                break;
+            }
+            if let Some((p, ts)) = self.overflow.remove(&k) {
+                let slot = &mut self.ring[(k as usize) & self.ring_mask];
+                if slot.is_none() {
                     self.ring_count += 1;
                 }
-            } else {
-                break;
+                *slot = Some((k, p, ts));
+                if self.ring_count == 1 || k > self.ring_max_seq {
+                    self.ring_max_seq = k;
+                }
             }
         }
     }
@@ -260,13 +265,14 @@ impl JitterBuffer {
                 }
                 if s == self.ring_base {
                     self.ring_base = self.ring_base.saturating_add(1);
-                }
-                if self.ring_count == 0 {
-                    if self.overflow.is_empty() {
-                        self.oldest_ts = None;
-                    } else {
+                    if !self.overflow.is_empty() {
                         self.promote_overflow();
                     }
+                } else if self.ring_count == 0 && !self.overflow.is_empty() {
+                    self.promote_overflow();
+                }
+                if self.ring_count == 0 && self.overflow.is_empty() {
+                    self.oldest_ts = None;
                 }
                 return Some((p, ts));
             }
