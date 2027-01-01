@@ -506,6 +506,7 @@ impl From<RingErr> for PkuArenaErr {
 
 /// Compute the 32-bit x86_64 `PKRU` register value for `owned_key` (`1..=15`)
 /// plus optional read-only shared keys given by `shared_ro_mask`, enforcing `WD0 == 1`.
+#[inline]
 pub fn compute_pkru_for_domain(owned_key: u8, shared_ro_mask: u16) -> Result<u32, PkuArenaErr> {
     if owned_key == 0 {
         return Err(PkuArenaErr::ReservedKeyZero);
@@ -514,19 +515,15 @@ pub fn compute_pkru_for_domain(owned_key: u8, shared_ro_mask: u16) -> Result<u32
         return Err(PkuArenaErr::KeyOutOfRange);
     }
 
-    let mut pkru: u32 = 0;
-    let mut k: u8 = 0;
-    while k < 16 {
-        let bits = if k == owned_key {
-            0b00
-        } else if (shared_ro_mask & (1u16 << k)) != 0 {
-            PKU_WD_BIT
-        } else {
-            PKU_AD_BIT | PKU_WD_BIT
-        };
-        pkru |= bits << (u32::from(k) * 2);
-        k += 1;
-    }
+    // Branchless Morton-code scatter of `shared_ro_mask` into even (AD) bit positions:
+    // default is 0b11 (AD|WD) per key; shared RO clears AD -> 0b10 (WD);
+    // owned_key clears both AD and WD -> 0b00.
+    let mut ro_ad_clear = u32::from(shared_ro_mask);
+    ro_ad_clear = (ro_ad_clear | (ro_ad_clear << 8)) & 0x00FF_00FF;
+    ro_ad_clear = (ro_ad_clear | (ro_ad_clear << 4)) & 0x0F0F_0F0F;
+    ro_ad_clear = (ro_ad_clear | (ro_ad_clear << 2)) & 0x3333_3333;
+    ro_ad_clear = (ro_ad_clear | (ro_ad_clear << 1)) & 0x5555_5555;
+    let pkru = (0xFFFF_FFFFu32 & !ro_ad_clear) & !(0b11u32 << (u32::from(owned_key) * 2));
 
     debug_assert!((pkru & PKU_WD_BIT) != 0, "WD0 must always be 1");
     Ok(pkru)

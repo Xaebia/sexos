@@ -6,6 +6,7 @@
 //! folder and is renamed over the target when it is complete, so readers see the old
 //! file or the whole new one (X9's staged commit, over SFTP).
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -21,6 +22,20 @@ pub trait Files {
     fn stat(&self, path: &str) -> Result<Meta, FsErr>;
     fn list(&self, path: &str) -> Result<Vec<(String, Meta)>, FsErr>;
     fn read(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, FsErr>;
+    /// Appends up to `len` bytes starting at `offset` directly into `out`, returning bytes appended.
+    fn read_into(&self, path: &str, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<usize, FsErr> {
+        let data = self.read(path, offset, len)?;
+        let n = data.len();
+        out.extend_from_slice(&data);
+        Ok(n)
+    }
+    /// Reads up to `dst.len()` bytes starting at `offset` directly into `dst`, returning bytes read.
+    fn read_into_slice(&self, path: &str, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
+        let data = self.read(path, offset, dst.len())?;
+        let n = data.len().min(dst.len());
+        dst[..n].copy_from_slice(&data[..n]);
+        Ok(n)
+    }
     fn mkdir(&mut self, path: &str) -> Result<(), FsErr>;
     fn remove_file(&mut self, path: &str) -> Result<(), FsErr>;
     fn remove_dir(&mut self, path: &str) -> Result<(), FsErr>;
@@ -82,7 +97,7 @@ static NEXT_PART: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 pub struct StdFiles {
     platform: Platform,
     root: PathBuf,
-    uploads: Vec<(u64, PathBuf, PathBuf, fs::File)>,
+    uploads: HashMap<u64, (PathBuf, PathBuf, fs::File)>,
     next: u64,
 }
 
@@ -90,14 +105,16 @@ impl StdFiles {
     pub fn new(root: &Path) -> std::io::Result<Self> { Self::on(root, Platform::host()) }
 
     /// Files under `root` on a system whose file calls are `platform`.
-    pub fn on(root: &Path, platform: Platform) -> std::io::Result<Self> { Ok(Self { platform, root: (platform.canonicalize)(root)?, uploads: Vec::new(), next: 1 }) }
+    pub fn on(root: &Path, platform: Platform) -> std::io::Result<Self> { Ok(Self { platform, root: (platform.canonicalize)(root)?, uploads: HashMap::new(), next: 1 }) }
 
     /// A path's own entry: never the thing a symlink points at.
     fn entry(&self, p: &Path) -> std::io::Result<fs::Metadata> { if self.platform.symlinks { fs::symlink_metadata(p) } else { fs::metadata(p) } }
 
     fn host(&self, path: &str) -> Result<PathBuf, FsErr> {
-        let mut p = self.root.clone();
-        for c in Path::new(path.trim_start_matches('/')).components() {
+        let trimmed = path.trim_start_matches('/');
+        let mut p = PathBuf::with_capacity(self.root.as_os_str().len() + 1 + trimmed.len());
+        p.push(&self.root);
+        for c in Path::new(trimmed).components() {
             match c { Component::Normal(s) => p.push(s), Component::CurDir => {}, _ => return Err(FsErr::Denied) }
         }
         // The parent must resolve inside the root; the last part is never followed if it
@@ -135,11 +152,35 @@ impl Files for StdFiles {
     }
 
     fn read(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, FsErr> {
-        let mut f = fs::File::open(self.host(path)?).map_err(err)?;
-        f.seek(SeekFrom::Start(offset)).map_err(err)?;
         let mut buf = Vec::with_capacity(len.min(64 << 10));
-        f.take(len as u64).read_to_end(&mut buf).map_err(err)?;
+        self.read_into(path, offset, len, &mut buf)?;
         Ok(buf)
+    }
+
+    fn read_into(&self, path: &str, offset: u64, len: usize, out: &mut Vec<u8>) -> Result<usize, FsErr> {
+        let mut f = fs::File::open(self.host(path)?).map_err(err)?;
+        if offset != 0 {
+            f.seek(SeekFrom::Start(offset)).map_err(err)?;
+        }
+        out.reserve(len.min(64 << 10));
+        f.take(len as u64).read_to_end(out).map_err(err)
+    }
+
+    fn read_into_slice(&self, path: &str, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
+        let mut f = fs::File::open(self.host(path)?).map_err(err)?;
+        if offset != 0 {
+            f.seek(SeekFrom::Start(offset)).map_err(err)?;
+        }
+        let mut total = 0usize;
+        while total < dst.len() {
+            match f.read(&mut dst[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(err(e)),
+            }
+        }
+        Ok(total)
     }
 
     fn mkdir(&mut self, path: &str) -> Result<(), FsErr> { fs::create_dir(self.host(path)?).map_err(err) }
@@ -167,16 +208,15 @@ impl Files for StdFiles {
         self.next = self.next.checked_add(1).ok_or(FsErr::Failed)?;
         let part = target.with_file_name(format!("{PART}{}", NEXT_PART.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let f = fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(err)?;
-        self.uploads.push((id, part, target, f));
+        self.uploads.insert(id, (part, target, f));
         Ok(id)
     }
     fn upload_append(&mut self, id: u64, data: &[u8]) -> Result<(), FsErr> {
-        let u = self.uploads.iter_mut().find(|u| u.0 == id).ok_or(FsErr::NotFound)?;
-        u.3.write_all(data).map_err(err)
+        let u = self.uploads.get_mut(&id).ok_or(FsErr::NotFound)?;
+        u.2.write_all(data).map_err(err)
     }
     fn upload_commit(&mut self, id: u64, replace: bool) -> Result<(), FsErr> {
-        let i = self.uploads.iter().position(|u| u.0 == id).ok_or(FsErr::NotFound)?;
-        let (_, part, target, f) = self.uploads.remove(i);
+        let (part, target, f) = self.uploads.remove(&id).ok_or(FsErr::NotFound)?;
         let platform = self.platform;
         let r = (|| {
             (platform.sync)(&f).map_err(err)?;
@@ -187,10 +227,10 @@ impl Files for StdFiles {
         r
     }
     fn upload_abort(&mut self, id: u64) {
-        if let Some(i) = self.uploads.iter().position(|u| u.0 == id) { let (_, part, ..) = self.uploads.remove(i); let _ = fs::remove_file(part); }
+        if let Some((part, ..)) = self.uploads.remove(&id) { let _ = fs::remove_file(part); }
     }
 }
 
 impl Drop for StdFiles {
-    fn drop(&mut self) { for (_, part, ..) in self.uploads.drain(..) { let _ = fs::remove_file(part); } }
+    fn drop(&mut self) { for (_, (part, ..)) in self.uploads.drain() { let _ = fs::remove_file(part); } }
 }

@@ -5,10 +5,11 @@
 //! Every file call goes through [`CapHost`], which checks the key's [`CapSet`] first,
 //! so `ls`, `open`, `save`, `rm`, `mv` and pipelines over them work exactly where the
 //! key's caps reach. Programs cannot be started from here yet.
-use crate::caps::{clean, CapSet, Ops};
+use crate::caps::{clean_cow, CapSet, Ops};
 use crate::files::{FsErr, Meta};
 use crate::x9files::{Clock, SharedFiles, STAGE_DIR};
 use spindle_shell::{DirEntry, Engine, EntryKind, ExternalResult, Host};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 const DENIED: &str = "not allowed by this key's caps";
@@ -27,7 +28,7 @@ fn why(e: FsErr) -> String {
 
 /// Files sees only clean paths (absolute, no `.`/`..`, no NUL), whatever the shell
 /// engine hands over: the caps are checked on the same spelling Files acts on.
-fn checked(path: &str) -> Result<String, String> { clean(path).ok_or_else(|| DENIED.to_string()) }
+fn checked(path: &str) -> Result<Cow<'_, str>, String> { clean_cow(path).ok_or_else(|| DENIED.to_string()) }
 
 pub struct CapHost {
     files: SharedFiles,
@@ -65,11 +66,13 @@ impl Host for CapHost {
         let now = (self.clock)();
         let full = self.caps.allows(path, Ops::R, now);
         if !full && !self.caps.leads_to_grant(path, now) { return Err(DENIED.to_string()); }
-        let mut out = Vec::new();
-        for (name, m) in self.files.borrow().list(path).map_err(why)? {
+        let entries = self.files.borrow().list(path).map_err(why)?;
+        let mut out = Vec::with_capacity(if full { entries.len() } else { 0 });
+        for (name, m) in entries {
             if path == "/" && name == STAGE_DIR { continue; }
-            let child = Self::child(path, &name);
-            if full || self.caps.leads_to_grant(&child, now) || self.caps.allows(&child, Ops::R, now) { out.push(Self::entry(&name, &m)); }
+            if full || self.caps.leads_to_grant_child(path, &name, now) || self.caps.allows_child(path, &name, Ops::R, now) {
+                out.push(Self::entry(&name, &m));
+            }
         }
         Ok(out)
     }
@@ -168,25 +171,52 @@ pub struct Terminal {
     after_return: bool,
 }
 
+fn push_crlf(out: &mut Vec<u8>, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            out.extend_from_slice(&bytes[start..i]);
+            out.extend_from_slice(b"\r\n");
+            start = i + 1;
+        }
+    }
+    out.extend_from_slice(&bytes[start..]);
+}
+
 impl Terminal {
     pub fn new(host: CapHost, cols: u16) -> Self {
         Self { engine: Engine::new(), host, line: Vec::new(), cols: cols as usize, escape: 0, after_return: false }
     }
     pub fn resize(&mut self, cols: u16) { self.cols = cols as usize; }
-    fn prompt(&self) -> String { format!("{} > ", self.host.cwd()) }
+    fn push_prompt(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.host.cwd.as_bytes());
+        out.extend_from_slice(b" > ");
+    }
     /// What the terminal shows first.
     pub fn greeting(&self) -> Vec<u8> {
-        format!("SexOS over xsh. Your folders: {}. `help` lists the commands; `exit` leaves.\r\n{}", self.host.caps.files.iter().map(|c| c.prefix.as_str()).collect::<Vec<_>>().join(", "), self.prompt()).into_bytes()
+        let mut out = Vec::with_capacity(128);
+        out.extend_from_slice(b"SexOS over xsh. Your folders: ");
+        for (i, c) in self.host.caps.files.iter().enumerate() {
+            if i > 0 { out.extend_from_slice(b", "); }
+            out.extend_from_slice(c.prefix.as_bytes());
+        }
+        out.extend_from_slice(b". `help` lists the commands; `exit` leaves.\r\n");
+        self.push_prompt(&mut out);
+        out
     }
     /// Ctrl+C from the far side.
     pub fn interrupt(&mut self) -> Vec<u8> {
         self.line.clear();
-        format!("^C\r\n{}", self.prompt()).into_bytes()
+        let mut out = Vec::with_capacity(4 + self.host.cwd.len() + 3);
+        out.extend_from_slice(b"^C\r\n");
+        self.push_prompt(&mut out);
+        out
     }
 
     /// Takes typed bytes; returns what to show.
     pub fn receive(&mut self, bytes: &[u8]) -> (Vec<u8>, Next) {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(bytes.len());
         for &b in bytes {
             let was_return = std::mem::replace(&mut self.after_return, b == b'\r');
             match (self.escape, b) {
@@ -198,13 +228,24 @@ impl Terminal {
                 (_, b'\n') if was_return => {}
                 (_, b'\r') | (_, b'\n') => {
                     out.extend_from_slice(b"\r\n");
-                    let line = String::from_utf8_lossy(&std::mem::take(&mut self.line)).trim().to_string();
-                    if line == "exit" || line == "logout" { return (out, Next::Exit(0)); }
-                    if !line.is_empty() {
-                        let shown = self.engine.run_sync(&line, &mut self.host, self.cols, &mut refuse_programs());
-                        out.extend_from_slice(shown.text.replace('\n', "\r\n").as_bytes());
-                    }
-                    out.extend_from_slice(self.prompt().as_bytes());
+                    let mut raw_line = std::mem::take(&mut self.line);
+                    let exit = {
+                        let line = String::from_utf8_lossy(&raw_line);
+                        let trimmed = line.trim();
+                        if trimmed == "exit" || trimmed == "logout" {
+                            true
+                        } else {
+                            if !trimmed.is_empty() {
+                                let shown = self.engine.run_sync(trimmed, &mut self.host, self.cols, &mut refuse_programs());
+                                push_crlf(&mut out, &shown.text);
+                            }
+                            false
+                        }
+                    };
+                    raw_line.clear();
+                    self.line = raw_line;
+                    if exit { return (out, Next::Exit(0)); }
+                    self.push_prompt(&mut out);
                 }
                 (_, 3) => out.extend_from_slice(&self.interrupt()),
                 (_, 4) if self.line.is_empty() => return (out, Next::Exit(0)),

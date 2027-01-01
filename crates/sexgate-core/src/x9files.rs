@@ -13,15 +13,16 @@
 //! Uploads are staged (`StageOpen`/`StageChunk`/`CommitPath`): bytes go to
 //! `/.x9-stage/<checksum>-<size>`, and the file is moved to its name in one step once
 //! it is whole and its BLAKE3 matches.
-use crate::caps::{clean, CapSet, Ops};
+use crate::caps::{clean_cow, CapSet, Ops};
 use crate::files::{Files, FsErr, Meta};
 pub use crate::x9ring::{
     compute_pkru_for_domain, default_slab_pool, validate_frame_for_pku, AlignedBuf, PkuArena,
     PkuArenaErr, PkuArenaGrant, RingErr, ShmSlotDesc, SlabLease, Sxp9Ring, X9SlabPool,
     ZeroCopyArenaHandle, MAX_BATCH, PKU_AD_BIT, PKU_WD_BIT, RING_SLOTS,
 };
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::rc::Rc;
 use sxp_cap::{CapToken, NodeId, Rights};
 use sxp_ns::{DirListing, Namespace, NsError, Session};
@@ -33,6 +34,8 @@ pub type Clock = Rc<dyn Fn() -> u64>;
 
 const MOUNT: &str = "/share";
 pub(crate) const STAGE_DIR: &str = ".x9-stage";
+const STAGE_PREFIX: &str = "/.x9-stage";
+const STAGE_SUBPREFIX: &str = "/.x9-stage/";
 /// The longest request, and the longest response.
 pub const MAX_REQUEST: usize = 512 << 10;
 pub const MAX_RESPONSE: usize = 1 << 20;
@@ -56,7 +59,7 @@ pub struct CapFiles {
     caps: Rc<CapSet>,
     clock: Clock,
     /// Uploads under way: stage key -> (upload id, bytes so far).
-    stages: BTreeMap<String, (u64, u64)>,
+    stages: HashMap<String, (u64, u64)>,
 }
 
 impl CapFiles {
@@ -65,24 +68,41 @@ impl CapFiles {
             files,
             caps,
             clock,
-            stages: BTreeMap::new(),
+            stages: HashMap::new(),
         }
     }
 
     /// The path in the shared folder for an X9 path. The stage folder is not a place.
-    fn at(path: &str) -> Result<String, NsError> {
-        let p = clean(path).ok_or(NsError::PermissionDenied)?;
-        let rest = if p == MOUNT {
-            "/"
-        } else {
-            p.strip_prefix(MOUNT)
-                .filter(|r| r.starts_with('/'))
-                .ok_or(NsError::NotFound)?
-        };
-        if rest == format!("/{STAGE_DIR}") || rest.starts_with(&format!("/{STAGE_DIR}/")) {
-            return Err(NsError::NotFound);
+    fn at(path: &str) -> Result<Cow<'_, str>, NsError> {
+        match clean_cow(path).ok_or(NsError::PermissionDenied)? {
+            Cow::Borrowed(p) => {
+                let rest = if p == MOUNT {
+                    "/"
+                } else {
+                    p.strip_prefix(MOUNT)
+                        .filter(|r| r.starts_with('/'))
+                        .ok_or(NsError::NotFound)?
+                };
+                if rest == STAGE_PREFIX || rest.starts_with(STAGE_SUBPREFIX) {
+                    return Err(NsError::NotFound);
+                }
+                Ok(Cow::Borrowed(rest))
+            }
+            Cow::Owned(mut p) => {
+                if p == MOUNT {
+                    return Ok(Cow::Borrowed("/"));
+                }
+                if !p.starts_with(MOUNT) || p.as_bytes().get(MOUNT.len()) != Some(&b'/') {
+                    return Err(NsError::NotFound);
+                }
+                let rest = &p[MOUNT.len()..];
+                if rest == STAGE_PREFIX || rest.starts_with(STAGE_SUBPREFIX) {
+                    return Err(NsError::NotFound);
+                }
+                p.replace_range(..MOUNT.len(), "");
+                Ok(Cow::Owned(p))
+            }
         }
-        Ok(rest.to_string())
     }
     fn can(&self, path: &str, need: Ops) -> bool {
         self.caps.allows(path, need, (self.clock)())
@@ -98,14 +118,22 @@ impl CapFiles {
     fn visible(&self, path: &str) -> bool {
         self.can(path, Ops::R) || self.caps.leads_to_grant(path, (self.clock)())
     }
-    fn stage_file(key: &str) -> Result<String, NsError> {
+    #[inline]
+    fn validate_stage_key(key: &str) -> Result<(), NsError> {
         if key.is_empty()
             || key.len() > 80
             || !key.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
         {
             return Err(NsError::InvalidBody);
         }
-        Ok(format!("/{STAGE_DIR}/{key}"))
+        Ok(())
+    }
+    fn stage_file(key: &str) -> Result<String, NsError> {
+        Self::validate_stage_key(key)?;
+        let mut s = String::with_capacity(STAGE_SUBPREFIX.len() + key.len());
+        s.push_str(STAGE_SUBPREFIX);
+        s.push_str(key);
+        Ok(s)
     }
     fn entry(name: String, m: &Meta) -> DirListing {
         DirListing {
@@ -211,31 +239,31 @@ impl Namespace for CapFiles {
         if !full && !self.caps.leads_to_grant(&p, now) {
             return Err(NsError::PermissionDenied);
         }
-        let mut out = Vec::new();
-        for (name, m) in self.files.borrow().list(&p).map_err(fs)? {
+        let entries = self.files.borrow().list(&p).map_err(fs)?;
+        let mut out = Vec::with_capacity(if full { entries.len() } else { 0 });
+        for (name, m) in entries {
             if p == "/" && name == STAGE_DIR {
                 continue;
             }
-            let child = if p == "/" {
-                format!("/{name}")
-            } else {
-                format!("{p}/{name}")
-            };
             // Above a granted folder only the way down shows.
-            if full || self.caps.leads_to_grant(&child, now) || self.caps.allows(&child, Ops::R, now)
+            if full
+                || self.caps.leads_to_grant_child(&p, &name, now)
+                || self.caps.allows_child(&p, &name, Ops::R, now)
             {
                 out.push(Self::entry(name, &m));
             }
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
+        if !out.windows(2).all(|w| w[0].name <= w[1].name) {
+            out.sort_by(|a, b| a.name.cmp(&b.name));
+        }
         Ok(out)
     }
     fn stage_len(&self, key: &str) -> Result<u64, NsError> {
-        Self::stage_file(key)?;
+        Self::validate_stage_key(key)?;
         Ok(self.stages.get(key).map_or(0, |s| s.1))
     }
     fn stage_append(&mut self, key: &str, data: &[u8]) -> Result<u64, NsError> {
-        let file = Self::stage_file(key)?;
+        Self::validate_stage_key(key)?;
         // Only a key that may write somewhere may stage bytes at all.
         let now = (self.clock)();
         if !self
@@ -247,30 +275,36 @@ impl Namespace for CapFiles {
             return Err(NsError::PermissionDenied);
         }
         let mut files = self.files.borrow_mut();
-        let (id, have) = match self.stages.get(key) {
-            Some(&s) => s,
-            None => {
-                // Each stage holds an open upload: a stream gets a bounded number.
-                if self.stages.len() >= MAX_STAGES {
-                    return Err(NsError::ReadOnly);
-                }
-                match files.mkdir(&format!("/{STAGE_DIR}")) {
-                    Ok(()) | Err(FsErr::Exists) => {}
-                    Err(e) => return Err(fs(e)),
-                }
-                (files.upload_begin(&file).map_err(fs)?, 0)
+        if let Some(entry) = self.stages.get_mut(key) {
+            let (id, have) = *entry;
+            if let Err(e) = files.upload_append(id, data) {
+                files.upload_abort(id);
+                self.stages.remove(key);
+                return Err(fs(e));
             }
-        };
+            let Some(new_have) = have.checked_add(data.len() as u64) else {
+                files.upload_abort(id);
+                self.stages.remove(key);
+                return Err(NsError::InvalidBody);
+            };
+            entry.1 = new_have;
+            return Ok(new_have);
+        }
+        // Each stage holds an open upload: a stream gets a bounded number.
+        if self.stages.len() >= MAX_STAGES {
+            return Err(NsError::ReadOnly);
+        }
+        let file = Self::stage_file(key)?;
+        match files.mkdir(STAGE_PREFIX) {
+            Ok(()) | Err(FsErr::Exists) => {}
+            Err(e) => return Err(fs(e)),
+        }
+        let id = files.upload_begin(&file).map_err(fs)?;
         if let Err(e) = files.upload_append(id, data) {
             files.upload_abort(id);
-            self.stages.remove(key);
             return Err(fs(e));
         }
-        let Some(have) = have.checked_add(data.len() as u64) else {
-            files.upload_abort(id);
-            self.stages.remove(key);
-            return Err(NsError::InvalidBody);
-        };
+        let have = data.len() as u64;
         self.stages.insert(key.to_string(), (id, have));
         Ok(have)
     }
@@ -294,7 +328,7 @@ impl Namespace for CapFiles {
             Some((id, _)) => id,
             // An empty file: nothing was appended.
             None => {
-                match files.mkdir(&format!("/{STAGE_DIR}")) {
+                match files.mkdir(STAGE_PREFIX) {
                     Ok(()) | Err(FsErr::Exists) => {}
                     Err(e) => return Err(fs(e)),
                 }
@@ -764,14 +798,34 @@ impl X9RingServer {
         if meta.dir {
             return Err(PkuArenaErr::FsNotFound);
         }
-        let data = files
-            .read(&rel, file_offset, max_len.min(MAX_READ))
-            .map_err(|e| match e {
-                FsErr::NotFound => PkuArenaErr::FsNotFound,
-                FsErr::Denied => PkuArenaErr::FsPermissionDenied,
-                _ => PkuArenaErr::FsFailed,
-            })?;
-        arena.publish_at(arena_offset, &data)
+        if arena.is_sealed() {
+            return Err(PkuArenaErr::ReadOnlyArena);
+        }
+        if arena_offset > arena.capacity() {
+            return Err(PkuArenaErr::OutOfBounds);
+        }
+        let to_read = max_len.min(MAX_READ);
+        let avail = arena.capacity() - arena_offset;
+        if to_read <= avail {
+            let dst = &mut arena.as_mut_slice()?[arena_offset..arena_offset + to_read];
+            let n = files
+                .read_into_slice(&rel, file_offset, dst)
+                .map_err(|e| match e {
+                    FsErr::NotFound => PkuArenaErr::FsNotFound,
+                    FsErr::Denied => PkuArenaErr::FsPermissionDenied,
+                    _ => PkuArenaErr::FsFailed,
+                })?;
+            arena.handle_for_region(arena_offset, n)
+        } else {
+            let data = files
+                .read(&rel, file_offset, to_read)
+                .map_err(|e| match e {
+                    FsErr::NotFound => PkuArenaErr::FsNotFound,
+                    FsErr::Denied => PkuArenaErr::FsPermissionDenied,
+                    _ => PkuArenaErr::FsFailed,
+                })?;
+            arena.publish_at(arena_offset, &data)
+        }
     }
 }
 
