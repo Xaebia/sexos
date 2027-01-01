@@ -31,6 +31,9 @@ pub struct Rtc {
     pub events: Vec<(u64, String)>,
     /// Most peers one page may hold.
     pub max_per_page: usize,
+    scale_scratch: Vec<u32>,
+    mono_scratch: Vec<i16>,
+    down_scratch: Vec<i16>,
 }
 
 /// Text safe inside a JSON string.
@@ -63,14 +66,17 @@ pub fn parse_encodings(s: &str) -> Vec<Encoding> {
         let g = |i: usize| f.get(i).copied().unwrap_or("");
         Encoding {
             rid: g(0).into(), active: g(1) != "0", max_bitrate: g(2).parse().ok(),
-            scale_down: g(3).parse::<f32>().ok().filter(|v| *v >= 1.0).unwrap_or(1.0), max_framerate: g(4).parse().ok(),
+            scale_down: g(3).parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 1.0).unwrap_or(1.0), max_framerate: g(4).parse().ok(),
         }
     }).collect()
 }
 
 impl Rtc {
     pub fn new(seed: [u8; 32]) -> Rtc {
-        Rtc { peers: Vec::new(), next_id: 1, rng: ChaCha20Rng::from_seed(seed), now: 0, events: Vec::new(), max_per_page: 32 }
+        Rtc {
+            peers: Vec::new(), next_id: 1, rng: ChaCha20Rng::from_seed(seed), now: 0, events: Vec::new(), max_per_page: 32,
+            scale_scratch: Vec::new(), mono_scratch: Vec::new(), down_scratch: Vec::new(),
+        }
     }
 
     pub fn peer(&mut self, id: u32) -> Option<&mut Peer> { self.peers.iter_mut().find(|e| e.id == id).map(|e| &mut e.peer) }
@@ -345,9 +351,11 @@ impl Rtc {
     /// Encodes and sends a camera (or other) picture on every transceiver sending `source`.
     /// Returns how many frames went out.
     pub fn send_picture(&mut self, source: &str, px: &[u32], w: usize, h: usize) -> usize {
+        let Some(px_need) = w.checked_mul(h) else { return 0 };
+        if w == 0 || h == 0 || px.len() < px_need { return 0; }
         let now = self.now;
         let mut sent = 0;
-        let mut scaled = Vec::new();
+        let mut scaled = core::mem::take(&mut self.scale_scratch);
         for e in self.peers.iter_mut() {
             let p = &mut e.peer;
             if !p.media_ready() { continue; }
@@ -360,12 +368,18 @@ impl Rtc {
                 let fps = enc0.max_framerate.unwrap_or(15).clamp(1, 30);
                 t.next_frame_ms = now + 1000 / fps as u64;
                 // Smaller pictures when the bitrate is low.
-                let mut scale = enc0.scale_down.max(1.0);
+                let mut scale = if enc0.scale_down.is_finite() { enc0.scale_down.max(1.0) } else { 1.0 };
                 if target < 300_000 && w as f32 / scale > 640.0 { scale *= 2.0; }
                 let (ew, eh) = (((w as f32 / scale) as usize).max(16) & !1, ((h as f32 / scale) as usize).max(16) & !1);
                 let pic: &[u32] = if (ew, eh) == (w, h) { px } else {
                     scaled.resize(ew * eh, 0);
-                    for y in 0..eh { for x in 0..ew { scaled[y * ew + x] = px[(y * h / eh) * w + x * w / ew]; } }
+                    for y in 0..eh {
+                        let src_row = &px[(y * h / eh) * w..(y * h / eh + 1) * w];
+                        let dst_row = &mut scaled[y * ew..(y + 1) * ew];
+                        for (x, dst) in dst_row.iter_mut().enumerate() {
+                            *dst = src_row[x * w / ew];
+                        }
+                    }
                     &scaled
                 };
                 let enc = t.encoder.get_or_insert_with(|| vp8::Encoder::new(ew, eh));
@@ -383,55 +397,97 @@ impl Rtc {
                 sent += 1;
             }
         }
+        self.scale_scratch = scaled;
         sent
     }
 
     /// Microphone (or other) sound, 48 kHz stereo, for every transceiver sending `source`.
     pub fn send_sound(&mut self, source: &str, frames: &[[i16; 2]]) {
         let now = self.now;
-        let mut down = Vec::new();
-        g711::downsample(frames, &mut down);
-        let mono_48k: Vec<i16> = frames
-            .iter()
-            .map(|&[l, r]| ((l as i32 + r as i32) / 2) as i16)
-            .collect();
+        let mut down = core::mem::take(&mut self.down_scratch);
+        let mut mono_48k = core::mem::take(&mut self.mono_scratch);
+        down.clear();
+        mono_48k.clear();
+        let mut have_down = false;
+        let mut have_mono = false;
         for e in self.peers.iter_mut() {
             let p = &mut e.peer;
             if !p.media_ready() { continue; }
             for ti in 0..p.transceivers.len() {
-                let t = &mut p.transceivers[ti];
-                if t.kind != Kind::Audio || !t.sending() || t.source.as_deref() != Some(source) { continue; }
-                let Some(codec) = t.send_codec().map(|c| c.codec) else { continue };
+                let codec = {
+                    let t = &p.transceivers[ti];
+                    if t.kind != Kind::Audio || !t.sending() || t.source.as_deref() != Some(source) { continue; }
+                    let Some(c) = t.send_codec().map(|c| c.codec) else { continue };
+                    c
+                };
                 if codec == Codec::Opus {
+                    if !have_mono {
+                        mono_48k.reserve(frames.len());
+                        for &[l, r] in frames {
+                            mono_48k.push(((l as i32 + r as i32) / 2) as i16);
+                        }
+                        have_mono = true;
+                    }
+                    let t = &mut p.transceivers[ti];
                     t.opus_buf.extend_from_slice(&mono_48k);
                     let n = t.opus_buf.len();
                     if n > 48_000 { t.opus_buf.drain(..n - 48_000); }
-                    while p.transceivers[ti].opus_buf.len() >= opus::FRAME_SAMPLES {
+                    let mut pos = 0usize;
+                    let len = t.opus_buf.len();
+                    while pos + opus::FRAME_SAMPLES <= len {
                         let t = &mut p.transceivers[ti];
-                        let frame_vec: Vec<i16> = t.opus_buf.drain(..opus::FRAME_SAMPLES).collect();
-                        let frame: [i16; opus::FRAME_SAMPLES] = frame_vec.try_into().unwrap();
+                        let mut frame = [0i16; opus::FRAME_SAMPLES];
+                        frame.copy_from_slice(&t.opus_buf[pos..pos + opus::FRAME_SAMPLES]);
+                        pos += opus::FRAME_SAMPLES;
                         let enc = t.opus_encoder.get_or_insert_with(opus::Encoder::new);
                         let pkt = enc.encode_20ms(&frame);
                         let ts = t.audio_ts;
                         t.audio_ts = ts.wrapping_add(opus::FRAME_SAMPLES as u32);
                         p.send_frame(now, ti, &pkt, true, ts);
                     }
+                    if pos > 0 {
+                        p.transceivers[ti].opus_buf.drain(..pos);
+                    }
                     continue;
                 }
                 if !matches!(codec, Codec::Pcmu | Codec::Pcma) { continue; }
+                if !have_down {
+                    g711::downsample(frames, &mut down);
+                    have_down = true;
+                }
+                let t = &mut p.transceivers[ti];
                 t.audio_buf.extend_from_slice(&down);
                 // Keep at most a second waiting.
                 let n = t.audio_buf.len();
                 if n > 8000 { t.audio_buf.drain(..n - 8000); }
-                while p.transceivers[ti].audio_buf.len() >= 160 {
+                let mut pos = 0usize;
+                let len = t.audio_buf.len();
+                let is_pcmu = codec == Codec::Pcmu;
+                while pos + 160 <= len {
                     let t = &mut p.transceivers[ti];
-                    let chunk: Vec<u8> = t.audio_buf.drain(..160).map(|s| if codec == Codec::Pcmu { g711::ulaw_encode(s) } else { g711::alaw_encode(s) }).collect();
+                    let mut chunk = [0u8; 160];
+                    let src = &t.audio_buf[pos..pos + 160];
+                    if is_pcmu {
+                        for (dst, &s) in chunk.iter_mut().zip(src.iter()) {
+                            *dst = g711::ulaw_encode(s);
+                        }
+                    } else {
+                        for (dst, &s) in chunk.iter_mut().zip(src.iter()) {
+                            *dst = g711::alaw_encode(s);
+                        }
+                    }
+                    pos += 160;
                     let ts = t.audio_ts;
                     t.audio_ts = ts.wrapping_add(160);
                     p.send_frame(now, ti, &chunk, true, ts);
                 }
+                if pos > 0 {
+                    p.transceivers[ti].audio_buf.drain(..pos);
+                }
             }
         }
+        self.down_scratch = down;
+        self.mono_scratch = mono_48k;
     }
 
     /// The next frame that arrived: the page owner, the track's source name
@@ -518,12 +574,12 @@ pub fn stats(id: u32, p: &Peer, now: u64) -> String {
 
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = Vec::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xF) as usize] as char);
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0xF) as usize]);
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {

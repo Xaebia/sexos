@@ -30,6 +30,92 @@ use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
 /// A small JSON value type, parser and encoder.
+const ONES: u64 = 0x0101_0101_0101_0101;
+const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const HIGHS: u64 = 0x8080_8080_8080_8080;
+
+/// Borrow-free SWAR byte-equality mask: bit 7 of each matching lane is set, zero false positives.
+#[inline(always)]
+fn eq_mask_u64(word: u64, splat: u64) -> u64 {
+    let x = word ^ splat;
+    !(((x & LOW7).wrapping_add(LOW7)) | x | LOW7)
+}
+
+#[inline(always)]
+fn lt20_mask_u64(word: u64) -> u64 {
+    let add60 = (0x60u64) * ONES;
+    !((word & LOW7).wrapping_add(add60)) & HIGHS & !word
+}
+
+#[inline]
+fn find_byte_swar(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
+    let splat = (needle as u64) * ONES;
+    let mut i = start;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let m = eq_mask_u64(w, splat);
+        if m != 0 {
+            return Some(i + (m.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn fmt_i64(n: i64, buf: &mut [u8; 20]) -> &str {
+    let neg = n < 0;
+    let mut v = n.unsigned_abs();
+    let mut i = 20usize;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+}
+
+#[inline]
+fn glob_ascii_ci(p: &[u8], t: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].to_ascii_lowercase() == t[ti].to_ascii_lowercase()) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, st + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 pub mod json {
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -69,7 +155,7 @@ pub mod json {
             Json::Obj(pairs.into_iter().map(|(k, v)| (String::from(k), v)).collect())
         }
         /// Encodes compactly.
-        pub fn encode(&self) -> String { let mut s = String::new(); self.write(&mut s); s }
+        pub fn encode(&self) -> String { let mut s = String::with_capacity(64); self.write(&mut s); s }
         /// Appends the encoding to `out`.
         pub fn write(&self, out: &mut String) {
             match self {
@@ -104,20 +190,82 @@ pub mod json {
     fn write_num(n: f64, out: &mut String) {
         use core::fmt::Write;
         if !n.is_finite() { out.push_str("null"); }
-        else if n >= -9.007e15 && n <= 9.007e15 && (n as i64) as f64 == n { let _ = write!(out, "{}", n as i64); }
+        else if n >= -9.007e15 && n <= 9.007e15 && (n as i64) as f64 == n {
+            let mut buf = [0u8; 20];
+            out.push_str(super::fmt_i64(n as i64, &mut buf));
+        }
         else { let _ = write!(out, "{}", n); }
     }
 
     fn write_str(s: &str, out: &mut String) {
-        use core::fmt::Write;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let bytes = s.as_bytes();
+        let quot = (b'"' as u64) * super::ONES;
+        let bs = (b'\\' as u64) * super::ONES;
+        out.reserve(bytes.len() + 2);
         out.push('"');
-        for c in s.chars() {
-            match c {
-                '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), '\u{8}' => out.push_str("\\b"), '\u{c}' => out.push_str("\\f"),
-                c if (c as u32) < 0x20 => { let _ = write!(out, "\\u{:04x}", c as u32); }
-                c => out.push(c),
+        let mut run = 0usize;
+        let mut i = 0usize;
+        while i + 8 <= bytes.len() {
+            let w = u64::from_le_bytes([
+                bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+                bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+            ]);
+            let mut m = super::eq_mask_u64(w, quot)
+                | super::eq_mask_u64(w, bs)
+                | super::lt20_mask_u64(w);
+            while m != 0 {
+                let pos = i + (m.trailing_zeros() as usize >> 3);
+                if pos > run {
+                    out.push_str(&s[run..pos]);
+                }
+                match bytes[pos] {
+                    b'"' => out.push_str("\\\""),
+                    b'\\' => out.push_str("\\\\"),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    b'\t' => out.push_str("\\t"),
+                    0x08 => out.push_str("\\b"),
+                    0x0c => out.push_str("\\f"),
+                    b => {
+                        let esc = [b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]];
+                        if let Ok(es) = core::str::from_utf8(&esc) { out.push_str(es); }
+                    }
+                }
+                run = pos + 1;
+                m &= m - 1;
             }
+            i += 8;
+        }
+        while i < bytes.len() {
+            let rep = match bytes[i] {
+                b'"' => "\\\"",
+                b'\\' => "\\\\",
+                b'\n' => "\\n",
+                b'\r' => "\\r",
+                b'\t' => "\\t",
+                0x08 => "\\b",
+                0x0c => "\\f",
+                b if b < 0x20 => {
+                    if i > run { out.push_str(&s[run..i]); }
+                    let esc = [b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]];
+                    if let Ok(es) = core::str::from_utf8(&esc) { out.push_str(es); }
+                    run = i + 1;
+                    i += 1;
+                    continue;
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if i > run { out.push_str(&s[run..i]); }
+            out.push_str(rep);
+            run = i + 1;
+            i += 1;
+        }
+        if run < bytes.len() {
+            out.push_str(&s[run..]);
         }
         out.push('"');
     }
@@ -197,15 +345,46 @@ pub mod json {
         }
         fn string(&mut self) -> Result<String, Error> {
             self.i += 1;
+            let quot = (b'"' as u64) * super::ONES;
+            let bs = (b'\\' as u64) * super::ONES;
+            let first_start = self.i;
             let mut out = String::new();
+            let mut started = false;
             loop {
                 let start = self.i;
-                while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\' && self.b[self.i] >= 0x20 { self.i += 1; }
-                // The whole input was checked as UTF-8 and we stop only at ASCII bytes.
-                out.push_str(core::str::from_utf8(&self.b[start..self.i]).map_err(|_| Error::Utf8)?);
+                while self.i + 8 <= self.b.len() {
+                    let w = u64::from_le_bytes([
+                        self.b[self.i], self.b[self.i + 1], self.b[self.i + 2], self.b[self.i + 3],
+                        self.b[self.i + 4], self.b[self.i + 5], self.b[self.i + 6], self.b[self.i + 7],
+                    ]);
+                    let m = super::eq_mask_u64(w, quot)
+                        | super::eq_mask_u64(w, bs)
+                        | super::lt20_mask_u64(w);
+                    if m != 0 {
+                        self.i += m.trailing_zeros() as usize >> 3;
+                        break;
+                    }
+                    self.i += 8;
+                }
+                while self.i < self.b.len() && self.b[self.i] != b'"' && self.b[self.i] != b'\\' && self.b[self.i] >= 0x20 {
+                    self.i += 1;
+                }
+                let seg = core::str::from_utf8(&self.b[start..self.i]).map_err(|_| Error::Utf8)?;
                 match self.b.get(self.i) {
-                    Some(b'"') => { self.i += 1; return Ok(out); }
+                    Some(b'"') => {
+                        self.i += 1;
+                        if !started {
+                            return Ok(String::from(seg));
+                        }
+                        out.push_str(seg);
+                        return Ok(out);
+                    }
                     Some(b'\\') => {
+                        if !started {
+                            out.reserve(self.i - first_start + 16);
+                            started = true;
+                        }
+                        out.push_str(seg);
                         self.i += 1;
                         let c = *self.b.get(self.i).ok_or(self.err())?;
                         self.i += 1;
@@ -324,30 +503,64 @@ impl Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HttpError { Incomplete, BadRequest, TooLarge }
 
-fn find(b: &[u8], pat: &[u8]) -> Option<usize> { b.windows(pat.len()).position(|w| w == pat) }
+fn find(b: &[u8], pat: &[u8]) -> Option<usize> {
+    if pat.is_empty() {
+        return Some(0);
+    }
+    let first = pat[0];
+    let mut i = 0;
+    while let Some(p) = find_byte_swar(b, i, first) {
+        if b.get(p..p + pat.len()) == Some(pat) {
+            return Some(p);
+        }
+        i = p + 1;
+    }
+    None
+}
 
 /// Trims RFC 9112 optional whitespace (SP and HTAB only).
 fn trim_ows(s: &str) -> &str {
     s.trim_matches(|c| c == ' ' || c == '\t')
 }
 
-/// RFC 9110 §5.6.2 `tchar`.
-fn is_token_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-'
-                | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
-        )
-}
+const TOKEN_OK: [bool; 128] = {
+    let mut t = [false; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-'
+                    | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        i += 1;
+    }
+    t
+};
 
 fn is_token(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(is_token_byte)
+    !s.is_empty() && s.bytes().all(|b| b < 128 && TOKEN_OK[b as usize])
 }
 
 /// Rejects control bytes disallowed in HTTP field values / chunk extensions.
 fn has_bad_ctl(s: &str) -> bool {
-    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    let bytes = s.as_bytes();
+    let tab = (b'\t' as u64) * ONES;
+    let del = (0x7fu64) * ONES;
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+            bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+        ]);
+        let bad = eq_mask_u64(w, del) | (lt20_mask_u64(w) & !eq_mask_u64(w, tab));
+        if bad != 0 {
+            return true;
+        }
+        i += 8;
+    }
+    bytes[i..].iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 fn parse_header_line(line: &str) -> Result<(&str, &str), HttpError> {
@@ -576,15 +789,53 @@ impl Response {
     }
     /// The bytes to write: status line, headers (plus `Content-Length`), body.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut h = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status));
+        let r = reason(self.status);
+        let mut cap = 16 + r.len() + 26 + self.body.len();
+        for (k, v) in &self.headers {
+            cap += k.len() + v.len() + 4;
+        }
+        let mut out = Vec::with_capacity(cap);
+        let mut nbuf = [0u8; 20];
+        out.extend_from_slice(b"HTTP/1.1 ");
+        out.extend_from_slice(fmt_i64(self.status as i64, &mut nbuf).as_bytes());
+        out.push(b' ');
+        out.extend_from_slice(r.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        let cr = (b'\r' as u64) * ONES;
+        let lf = (b'\n' as u64) * ONES;
+        let push_clean = |dst: &mut Vec<u8>, bs: &[u8]| {
+            let mut i = 0usize;
+            while i + 8 <= bs.len() {
+                let w = u64::from_le_bytes([
+                    bs[i], bs[i + 1], bs[i + 2], bs[i + 3],
+                    bs[i + 4], bs[i + 5], bs[i + 6], bs[i + 7],
+                ]);
+                if (eq_mask_u64(w, cr) | eq_mask_u64(w, lf) | eq_mask_u64(w, 0)) != 0 {
+                    for &b in bs {
+                        if !matches!(b, b'\r' | b'\n' | 0) { dst.push(b); }
+                    }
+                    return;
+                }
+                i += 8;
+            }
+            if bs[i..].iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) {
+                for &b in bs {
+                    if !matches!(b, b'\r' | b'\n' | 0) { dst.push(b); }
+                }
+            } else {
+                dst.extend_from_slice(bs);
+            }
+        };
         for (k, v) in &self.headers {
             // Header injection guard: names and values never contain line breaks or NUL.
-            let k: String = k.chars().filter(|c| !matches!(*c, '\r' | '\n' | '\0')).collect();
-            let v: String = v.chars().filter(|c| !matches!(*c, '\r' | '\n' | '\0')).collect();
-            h.push_str(&format!("{}: {}\r\n", k, v));
+            push_clean(&mut out, k.as_bytes());
+            out.extend_from_slice(b": ");
+            push_clean(&mut out, v.as_bytes());
+            out.extend_from_slice(b"\r\n");
         }
-        h.push_str(&format!("Content-Length: {}\r\n\r\n", self.body.len()));
-        let mut out = h.into_bytes();
+        out.extend_from_slice(b"Content-Length: ");
+        out.extend_from_slice(fmt_i64(self.body.len() as i64, &mut nbuf).as_bytes());
+        out.extend_from_slice(b"\r\n\r\n");
         out.extend_from_slice(&self.body);
         out
     }
@@ -1341,11 +1592,20 @@ fn host_ok(cfg: &RpcConfig, req: &Request) -> bool {
     let (name, port) = match h.rsplit_once(':') { Some((n, p)) => (n, Some(p)), None => (h, None) };
     if !port_ok(port) || name.is_empty() || name.starts_with('.') || name.ends_with('.') || name.contains("..") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b'_') { return false; }
     if !cfg.host_whitelist_enabled { return true; }
-    let name = name.to_ascii_lowercase();
-    if name == "localhost" || name.ends_with(".localhost") { return true; }
-    if matches!(crate::tracker::parse_ip(&name), Some(crate::Ip::V4(_))) { return true; }
-    let n: Vec<char> = name.chars().collect();
-    cfg.host_whitelist.iter().any(|w| crate::rules::glob_chars(&w.to_ascii_lowercase().chars().collect::<Vec<char>>(), &n))
+    if name.eq_ignore_ascii_case("localhost")
+        || (name.len() > 10 && name.as_bytes()[name.len() - 10..].eq_ignore_ascii_case(b".localhost"))
+    {
+        return true;
+    }
+    if matches!(crate::tracker::parse_ip(name), Some(crate::Ip::V4(_))) { return true; }
+    cfg.host_whitelist.iter().any(|w| {
+        if w.is_ascii() {
+            glob_ascii_ci(w.as_bytes(), name.as_bytes())
+        } else {
+            let n: Vec<char> = name.to_ascii_lowercase().chars().collect();
+            crate::rules::glob_chars(&w.to_ascii_lowercase().chars().collect::<Vec<char>>(), &n)
+        }
+    })
 }
 
 fn to_snake(k: &str) -> String {

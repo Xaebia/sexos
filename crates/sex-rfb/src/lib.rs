@@ -106,18 +106,89 @@ impl Framebuffer {
         Framebuffer { width, height, pixels: alloc::vec![0; width * height] }
     }
     pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, colour: u32) {
-        for row in y..y + h { self.pixels[row * self.width + x..row * self.width + x + w].fill(colour); }
+        if w == 0 || h == 0 {
+            return;
+        }
+        if x == 0 && w == self.width {
+            let start = y * self.width;
+            self.pixels[start..start + h * self.width].fill(colour);
+            return;
+        }
+        let mut off = y * self.width + x;
+        for _ in 0..h {
+            self.pixels[off..off + w].fill(colour);
+            off += self.width;
+        }
     }
     /// Copies the `w` by `h` block at `(sx, sy)` to `(x, y)`; the two may overlap.
     pub fn copy(&mut self, sx: usize, sy: usize, x: usize, y: usize, w: usize, h: usize) {
-        let rows: Vec<usize> = if sy < y { (0..h).rev().collect() } else { (0..h).collect() };
-        for r in rows {
-            let from = (sy + r) * self.width + sx;
-            self.pixels.copy_within(from..from + w, (y + r) * self.width + x);
+        if w == 0 || h == 0 || (sx == x && sy == y) {
+            return;
+        }
+        if sx == 0 && x == 0 && w == self.width {
+            let from = sy * self.width;
+            let len = h * self.width;
+            self.pixels.copy_within(from..from + len, y * self.width);
+            return;
+        }
+        if sy < y {
+            for r in (0..h).rev() {
+                let from = (sy + r) * self.width + sx;
+                self.pixels.copy_within(from..from + w, (y + r) * self.width + x);
+            }
+        } else {
+            for r in 0..h {
+                let from = (sy + r) * self.width + sx;
+                self.pixels.copy_within(from..from + w, (y + r) * self.width + x);
+            }
         }
     }
+    #[inline]
     pub fn contains(&self, x: usize, y: usize, w: usize, h: usize) -> bool {
-        x + w <= self.width && y + h <= self.height
+        x.checked_add(w).is_some_and(|xe| xe <= self.width)
+            && y.checked_add(h).is_some_and(|ye| ye <= self.height)
+    }
+}
+
+/// Bulk converts little-endian RGB32 wire pixels (`[B, G, R, X]`) to `0x00RRGGBB`.
+#[inline]
+pub(crate) fn decode_rgb32_row(src: &[u8], dst: &mut [u32]) {
+    debug_assert_eq!(src.len(), dst.len() * 4);
+    let mut s_chunks = src.chunks_exact(16);
+    let mut d_chunks = dst.chunks_exact_mut(4);
+    for (s, d) in s_chunks.by_ref().zip(d_chunks.by_ref()) {
+        d[0] = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) & 0x00FF_FFFF;
+        d[1] = u32::from_le_bytes([s[4], s[5], s[6], s[7]]) & 0x00FF_FFFF;
+        d[2] = u32::from_le_bytes([s[8], s[9], s[10], s[11]]) & 0x00FF_FFFF;
+        d[3] = u32::from_le_bytes([s[12], s[13], s[14], s[15]]) & 0x00FF_FFFF;
+    }
+    for (s, d) in s_chunks
+        .remainder()
+        .chunks_exact(4)
+        .zip(d_chunks.into_remainder().iter_mut())
+    {
+        *d = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) & 0x00FF_FFFF;
+    }
+}
+
+/// Bulk converts `0x00RRGGBB` pixels to little-endian RGB32 wire bytes (`[B, G, R, 0]`).
+#[inline]
+pub(crate) fn encode_rgb32_row(src: &[u32], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), src.len() * 4);
+    let mut s_chunks = src.chunks_exact(4);
+    let mut d_chunks = dst.chunks_exact_mut(16);
+    for (s, d) in s_chunks.by_ref().zip(d_chunks.by_ref()) {
+        d[0..4].copy_from_slice(&(s[0] & 0x00FF_FFFF).to_le_bytes());
+        d[4..8].copy_from_slice(&(s[1] & 0x00FF_FFFF).to_le_bytes());
+        d[8..12].copy_from_slice(&(s[2] & 0x00FF_FFFF).to_le_bytes());
+        d[12..16].copy_from_slice(&(s[3] & 0x00FF_FFFF).to_le_bytes());
+    }
+    for (&s, d) in s_chunks
+        .remainder()
+        .iter()
+        .zip(d_chunks.into_remainder().chunks_exact_mut(4))
+    {
+        d.copy_from_slice(&(s & 0x00FF_FFFF).to_le_bytes());
     }
 }
 

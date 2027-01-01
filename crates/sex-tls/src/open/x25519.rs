@@ -7,12 +7,12 @@ use fiat_crypto::curve25519_64::*;
 type Tight = fiat_25519_tight_field_element;
 type Loose = fiat_25519_loose_field_element;
 
-fn relax(a: &Tight) -> Loose { let mut o = fiat_25519_loose_field_element([0; 5]); fiat_25519_relax(&mut o, a); o }
-fn add(a: &Tight, b: &Tight) -> Loose { let mut o = fiat_25519_loose_field_element([0; 5]); fiat_25519_add(&mut o, a, b); o }
-fn sub(a: &Tight, b: &Tight) -> Loose { let mut o = fiat_25519_loose_field_element([0; 5]); fiat_25519_sub(&mut o, a, b); o }
-fn mul(a: &Loose, b: &Loose) -> Tight { let mut o = fiat_25519_tight_field_element([0; 5]); fiat_25519_carry_mul(&mut o, a, b); o }
-fn square(a: &Loose) -> Tight { let mut o = fiat_25519_tight_field_element([0; 5]); fiat_25519_carry_square(&mut o, a); o }
-fn swap(bit: u8, a: &mut Tight, b: &mut Tight) {
+#[inline(always)] fn relax(a: &Tight) -> Loose { let mut o = fiat_25519_loose_field_element([0; 5]); fiat_25519_relax(&mut o, a); o }
+#[inline(always)] fn add(a: &Tight, b: &Tight) -> Loose { let mut o = fiat_25519_loose_field_element([0; 5]); fiat_25519_add(&mut o, a, b); o }
+#[inline(always)] fn sub(a: &Tight, b: &Tight) -> Loose { let mut o = fiat_25519_loose_field_element([0; 5]); fiat_25519_sub(&mut o, a, b); o }
+#[inline(always)] fn mul(a: &Loose, b: &Loose) -> Tight { let mut o = fiat_25519_tight_field_element([0; 5]); fiat_25519_carry_mul(&mut o, a, b); o }
+#[inline(always)] fn square(a: &Loose) -> Tight { let mut o = fiat_25519_tight_field_element([0; 5]); fiat_25519_carry_square(&mut o, a); o }
+#[inline(always)] fn swap(bit: u8, a: &mut Tight, b: &mut Tight) {
     let (x, y) = (a.0, b.0);
     let (mut p, mut q) = ([0u64; 5], [0u64; 5]);
     fiat_25519_selectznz(&mut p, bit, &x, &y);
@@ -45,6 +45,7 @@ pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
     u[31] &= 127;
     let mut x1 = fiat_25519_tight_field_element([0; 5]);
     fiat_25519_from_bytes(&mut x1, &u);
+    let x1_loose = relax(&x1);
     let one = { let mut t = fiat_25519_tight_field_element([0; 5]); t.0[0] = 1; t };
     let (mut x2, mut z2, mut x3, mut z3) = (one, fiat_25519_tight_field_element([0; 5]), x1, one);
     let mut swapped = 0u8;
@@ -64,7 +65,7 @@ pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
         let da = mul(&d, &a);
         let cb = mul(&c, &b);
         x3 = square(&add(&da, &cb));
-        z3 = mul(&relax(&x1), &relax(&square(&sub(&da, &cb))));
+        z3 = mul(&x1_loose, &relax(&square(&sub(&da, &cb))));
         x2 = mul(&relax(&aa), &relax(&bb));
         let mut e121665 = fiat_25519_tight_field_element([0; 5]);
         fiat_25519_carry_scmul_121666(&mut e121665, &e);
@@ -76,6 +77,7 @@ pub fn x25519(scalar: &[u8; 32], u: &[u8; 32]) -> [u8; 32] {
     swap(swapped, &mut z2, &mut z3);
     let mut out = [0u8; 32];
     fiat_25519_to_bytes(&mut out, &mul(&relax(&x2), &relax(&invert(&z2))));
+    crate::erase(&mut k);
     out
 }
 pub const BASE: [u8; 32] = { let mut b = [0u8; 32]; b[0] = 9; b };

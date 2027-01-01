@@ -143,12 +143,26 @@ class PkuCallgateInvariants(unittest.TestCase):
         # Stub pages mapped under key 0, non-writable (F::empty()), int3-filled.
         self.assertIn("page(va, 0, F::empty(), 0xCC)", src)
         # Matrix page mapped under key 0, non-writable, non-executable.
-        self.assertIn("page(MATRIX, 0, F::NO_EXECUTE, 0)", src)
-        # Revocation clears matrix bytes in O(1) via atomic SeqCst store of 0 (and lock-free revoke_pd).
+        self.assertIn("page(MATRIX, 0, F::NO_EXECUTE, MATRIX_UNSET)", src)
+        # Revocation writes 3-state MATRIX_REVOKED (2) via atomic SeqCst store (and lock-free revoke_pd);
+        # activation uses CAS(MATRIX_UNSET -> MATRIX_ACTIVE) so revoked slots never flash active.
+        self.assertIn("const MATRIX_UNSET: u8 = 0;", src)
+        self.assertIn("const MATRIX_ACTIVE: u8 = 1;", src)
+        self.assertIn("const MATRIX_REVOKED: u8 = 2;", src)
         self.assertIn("AtomicU8::from_ptr", src)
-        self.assertIn("store(allow, Ordering::SeqCst)", src)
+        self.assertIn("store(state, Ordering::SeqCst)", src)
+        self.assertIn(
+            "compare_exchange(MATRIX_UNSET, MATRIX_ACTIVE, Ordering::SeqCst, Ordering::SeqCst)",
+            src,
+        )
         self.assertIn("pub fn revoke_pd(pd: u32)", src)
-        self.assertIn("set_matrix(matrix, i as u32 + 1, 0)", src)
+        self.assertIn("set_matrix(matrix, i as u32 + 1, MATRIX_REVOKED)", src)
+        self.assertIn("set_matrix(st.matrix, i as u32 + 1, MATRIX_REVOKED)", src)
+        # Immutable dead-stub slot reuse requires matching (caller, callee, entry).
+        self.assertIn(
+            "!live(b.object, b.generation) && b.caller == caller.id && b.callee == callee.id && b.entry == entry",
+            src,
+        )
         # Trusted-domain predicate forbids key 0, FRAME_KEY, RECORD_KEY, and UNTRUSTED.
         self.assertIn("k != 0 && k != FRAME_KEY && k != RECORD_KEY", src)
         self.assertIn("crate::pku::UNTRUSTED", src)

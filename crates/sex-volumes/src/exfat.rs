@@ -9,7 +9,7 @@
 //!
 //! The volume keeps geometry, the up-case pairs, a free-cluster count and a few FAT and
 //! bitmap sectors; everything else is read again on each call.
-use crate::{days_from_civil, le16, le32, le64, parts, read_bytes, split_last, write_bytes, Disk, Entry, Error, Format, Kind, Result, Stat, Volume, SECTOR};
+use crate::{days_from_civil, fast, le16, le32, le64, parts, read_bytes, split_last, write_bytes, Disk, Entry, Error, Format, Kind, Result, Stat, Volume, SECTOR};
 use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 
 const EOC: u32 = 0xFFFF_FFFF;
@@ -57,7 +57,7 @@ impl ExFat {
     pub fn mount(disk: &mut dyn Disk) -> Result<Self> {
         let mut b = [0u8; SECTOR];
         disk.read(0, &mut b)?;
-        if &b[3..11] != b"EXFAT   " || b[11..64].iter().any(|x| *x != 0) || b[510..512] != [0x55, 0xAA] { return Err(Error::Corrupt); }
+        if &b[3..11] != b"EXFAT   " || !fast::is_all_zero(&b[11..64]) || b[510..512] != [0x55, 0xAA] { return Err(Error::Corrupt); }
         let (bps, spc) = (b[108] as u32, b[109] as u32);
         if !(9..=12).contains(&bps) || bps + spc > 25 { return Err(Error::Corrupt); }
         let (vol_len, fat_off, fat_len) = (le64(&b, 72), le32(&b, 80) as u64, le32(&b, 84) as u64);
@@ -118,10 +118,8 @@ impl ExFat {
         for at in (0..bytes).step_by(SECTOR) {
             let take = (bytes - at).min(SECTOR as u64) as usize;
             read_bytes(disk, v.bm_byte(at), &mut s[..take])?;
-            for (k, byte) in s[..take].iter().enumerate() {
-                let bits = (count as u64 - (at + k as u64) * 8).min(8);
-                used += (*byte as u32 & ((1u32 << bits) - 1)).count_ones() as u64;
-            }
+            let bits = (count as u64 - at * 8).min((take * 8) as u64) as usize;
+            used += fast::count_ones_bits(&s[..take], bits);
         }
         v.free = (count as u64).saturating_sub(used);
         Ok(v)
@@ -142,9 +140,6 @@ impl ExFat {
         self.cache.push_back((lba, buf));
         Ok(self.cache.len() - 1)
     }
-    fn put_sector(&mut self, disk: &mut dyn Disk, lba: u64) -> Result<()> {
-        match self.cache.iter().position(|e| e.0 == lba) { Some(i) => disk.write(lba, &self.cache[i].1), None => Ok(()) }
-    }
     fn fat_get(&mut self, disk: &mut dyn Disk, c: u32) -> Result<u32> {
         let at = self.fat + c as u64 * 4;
         let i = self.sector(disk, at / SECTOR as u64)?;
@@ -158,45 +153,59 @@ impl ExFat {
         self.cache[i].1[w..w + 4].copy_from_slice(&next.to_le_bytes());
         disk.write(lba, &self.cache[i].1)
     }
-    fn bit(&mut self, disk: &mut dyn Disk, c: u32) -> Result<bool> {
-        let at = self.bm_byte((c - 2) as u64 / 8);
-        let i = self.sector(disk, at / SECTOR as u64)?;
-        Ok(self.cache[i].1[(at % SECTOR as u64) as usize] >> ((c - 2) % 8) & 1 != 0)
-    }
-    /// Marks `n` clusters from `c` used or free, writing each bitmap sector once.
+    /// Marks `n` clusters from `c` used or free, updating each bitmap sector in bulk with SWAR.
     fn set_bits(&mut self, disk: &mut dyn Disk, c: u32, n: u64, on: bool) -> Result<()> {
-        if !self.ok(c) || (c - 2) as u64 + n > self.count as u64 { return Err(Error::Corrupt); }
-        let mut dirty = None;
-        for k in 0..n {
-            let bit = (c - 2) as u64 + k;
-            let at = self.bm_byte(bit / 8);
-            let lba = at / SECTOR as u64;
-            if dirty != Some(lba) {
-                if let Some(l) = dirty { self.put_sector(disk, l)?; }
-                dirty = Some(lba);
-            }
-            let i = self.sector(disk, lba)?;
-            let (byte, mask) = (&mut self.cache[i].1[(at % SECTOR as u64) as usize], 1u8 << (bit % 8));
-            if (*byte & mask != 0) != on {
-                *byte ^= mask;
-                self.free = if on { self.free.saturating_sub(1) } else { self.free + 1 };
-            }
+        if !self.ok(c) || ((c - 2) as u64).checked_add(n).is_none_or(|e| e > self.count as u64) {
+            return Err(Error::Corrupt);
         }
-        if let Some(l) = dirty { self.put_sector(disk, l)?; }
+        let sec_bits = (SECTOR * 8) as u64;
+        let mut bit = (c - 2) as u64;
+        let mut rem = n;
+        while rem > 0 {
+            let sec_byte = (bit / sec_bits) * SECTOR as u64;
+            let local = (bit % sec_bits) as usize;
+            let take = rem.min(sec_bits - local as u64) as usize;
+            let lba = self.bm_byte(sec_byte) / SECTOR as u64;
+            let i = self.sector(disk, lba)?;
+            let changed = fast::set_bit_run(&mut self.cache[i].1, local, take, on);
+            if changed > 0 {
+                self.free = if on { self.free.saturating_sub(changed) } else { self.free + changed };
+            }
+            disk.write(lba, &self.cache[i].1)?;
+            bit += take as u64;
+            rem -= take as u64;
+        }
         Ok(())
     }
     /// The first run of `n` free clusters at or after `from`, else from the start.
+    /// Scans whole 512-byte bitmap sectors with `u64` SWAR word scans.
     fn find_run(&mut self, disk: &mut dyn Disk, n: u64, from: u32) -> Result<Option<u32>> {
-        if n == 0 { return Ok(None); }
-        let end = self.count as u64 + 2;
-        for start in [(from as u64).clamp(2, end), 2] {
-            let mut run = 0;
-            for c in start..end {
-                if self.bit(disk, c as u32)? { run = 0; continue; }
-                run += 1;
-                if run == n { return Ok(Some((c + 1 - n) as u32)); }
+        if n == 0 || n > self.count as u64 { return Ok(None); }
+        let total = self.count as u64;
+        let start_bit = (from as u64).saturating_sub(2).min(total);
+        let sec_bits = (SECTOR * 8) as u64;
+        let passes = if start_bit == 0 {
+            [(0, total), (0, 0)]
+        } else {
+            [(start_bit, total), (0, start_bit.saturating_add(n - 1).min(total))]
+        };
+        for (lo, hi) in passes {
+            if lo >= hi { continue; }
+            let mut run = 0u64;
+            let mut bit = lo;
+            while bit < hi {
+                let sec_idx = bit / sec_bits;
+                let sec_base = sec_idx * sec_bits;
+                let local_start = (bit - sec_base) as usize;
+                let local_end = (hi - sec_base).min(sec_bits) as usize;
+                let lba = self.bm_byte(sec_idx * SECTOR as u64) / SECTOR as u64;
+                let i = self.sector(disk, lba)?;
+                if let Some(end_local) = fast::scan_zero_run_in_slice(&self.cache[i].1, local_start, local_end, n, &mut run) {
+                    let end_bit = sec_base + end_local as u64;
+                    return Ok(Some((2 + end_bit - n) as u32));
+                }
+                bit = sec_base + local_end as u64;
             }
-            if start == 2 { break; }
         }
         Ok(None)
     }
@@ -286,10 +295,9 @@ impl ExFat {
         Ok(())
     }
     fn zero(&mut self, disk: &mut dyn Disk, ext: Ext, mut off: u64, mut len: u64) -> Result<()> {
-        let zeros = vec![0u8; len.min(64 << 10) as usize];
         while len > 0 {
-            let take = len.min(zeros.len() as u64);
-            self.write_ext(disk, ext, off, &zeros[..take as usize])?;
+            let take = len.min(fast::ZERO_PAGE.len() as u64);
+            self.write_ext(disk, ext, off, &fast::ZERO_PAGE[..take as usize])?;
             off += take;
             len -= take;
         }
@@ -340,7 +348,25 @@ impl ExFat {
         Ok(())
     }
     fn run_free(&mut self, disk: &mut dyn Disk, c: u32, n: u64) -> Result<bool> {
-        for k in 0..n { if self.bit(disk, c + k as u32)? { return Ok(false); } }
+        if n == 0 { return Ok(true); }
+        if !self.ok(c) || ((c - 2) as u64).checked_add(n).is_none_or(|e| e > self.count as u64) {
+            return Err(Error::Corrupt);
+        }
+        let sec_bits = (SECTOR * 8) as u64;
+        let mut bit = (c - 2) as u64;
+        let mut rem = n;
+        while rem > 0 {
+            let sec_byte = (bit / sec_bits) * SECTOR as u64;
+            let local = (bit % sec_bits) as usize;
+            let take = rem.min(sec_bits - local as u64) as usize;
+            let lba = self.bm_byte(sec_byte) / SECTOR as u64;
+            let i = self.sector(disk, lba)?;
+            if !fast::is_bit_run_zero(&self.cache[i].1, local, take) {
+                return Ok(false);
+            }
+            bit += take as u64;
+            rem -= take as u64;
+        }
         Ok(true)
     }
     /// Shrinks an extent from `have` to `want` clusters, freeing the rest.
@@ -382,7 +408,6 @@ impl ExFat {
         }
         h
     }
-    fn same(&self, a: &[u16], b: &[u16]) -> bool { a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.up(*x) == self.up(*y)) }
 
     fn root_node(&self) -> Node { Node { dir: true, ext: self.root, size: self.root_len, valid: self.root_len, set: Vec::new(), at: None } }
     fn dir_bytes(&mut self, disk: &mut dyn Disk, d: &Node) -> Result<Vec<u8>> {
@@ -413,9 +438,46 @@ impl ExFat {
         }
         Ok(out)
     }
+    fn same_set_name(&self, set: &[u8], name: &[u16]) -> bool {
+        if set[35] as usize != name.len() {
+            return false;
+        }
+        let mut idx = 0usize;
+        for e in set[64..].chunks_exact(32) {
+            for u in e[2..].chunks_exact(2) {
+                if idx == name.len() {
+                    return true;
+                }
+                if self.up(u16::from_le_bytes([u[0], u[1]])) != self.up(name[idx]) {
+                    return false;
+                }
+                idx += 1;
+            }
+        }
+        idx == name.len()
+    }
     fn find(&mut self, disk: &mut dyn Disk, d: &Node, name: &[u16]) -> Result<Option<Node>> {
         let h = self.hash(name);
-        Ok(self.children(disk, d)?.into_iter().find(|n| le16(&n.set, 36) == h && self.same(&name_of(&n.set), name)))
+        let data = self.dir_bytes(disk, d)?;
+        let (n, mut i) = (data.len() / 32, 0);
+        while i < n && data[i * 32] != 0 {
+            let sc = data[i * 32 + 1] as usize;
+            if data[i * 32] == 0x85 && sc >= 2 && i + sc < n {
+                let set = &data[i * 32..(i + sc + 1) * 32];
+                let names = (set[35] as usize).div_ceil(15);
+                if set[32] == 0xC0 && names > 0 && names < sc && (2..2 + names).all(|k| set[k * 32] == 0xC1)
+                    && (1..=sc).all(|k| set[k * 32] >= 0xC0)
+                {
+                    if le16(set, 36) == h && self.same_set_name(set, name) {
+                        return Ok(Some(node(set.to_vec(), Some((d.ext, i as u64)))));
+                    }
+                    i += sc + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        Ok(None)
     }
     fn lookup(&mut self, disk: &mut dyn Disk, path: &[&[u8]]) -> Result<Node> {
         let mut n = self.root_node();

@@ -106,16 +106,40 @@ impl FindState {
         }
 
         let ascii_only = query.is_ascii();
-        let needle_ascii: Vec<u8> = if ascii_only {
-            query.bytes().map(|b| b.to_ascii_lowercase()).collect()
+        let mut stack_needle = [0u8; 64];
+        let heap_needle: Vec<u8>;
+        let needle_ascii: &[u8] = if ascii_only {
+            if query.len() <= stack_needle.len() {
+                for (dst, b) in stack_needle.iter_mut().zip(query.bytes()) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                &stack_needle[..query.len()]
+            } else {
+                heap_needle = query.bytes().map(|b| b.to_ascii_lowercase()).collect();
+                &heap_needle
+            }
         } else {
-            Vec::new()
+            &[]
         };
-        let needle_lower: String = if ascii_only {
+        let needle_unicode_owned: String = if ascii_only {
             String::new()
         } else {
             query.to_lowercase()
         };
+        // Only Turkish dotted capital 'İ' (U+0130 -> "i\u{307}") and Kelvin sign 'K'
+        // (U+212A -> "k") can lowercase to ASCII letters from non-ASCII code points.
+        let ascii_needs_unicode_check =
+            ascii_only && needle_ascii.iter().any(|&b| b == b'i' || b == b'k');
+
+        let mut cached_font: Option<sex_html::layout::FontKey> = None;
+        let mut cached_metrics: (i32, i32) = (0, 0);
+        let mut cached_match_buf = [0u8; 64];
+        let mut cached_match_len = 0usize;
+        let mut cached_match_w = 0i32;
+
+        // Reusable scratch buffers for Unicode case-insensitive runs.
+        let mut unicode_lowered = String::new();
+        let mut unicode_byte_map: Vec<(usize, usize)> = Vec::new();
 
         for (item_index, item) in page.items.iter().enumerate() {
             let Item::Text {
@@ -131,23 +155,53 @@ impl FindState {
             if text.is_empty() {
                 continue;
             }
+            if ascii_only && text.len() < needle_ascii.len() {
+                continue;
+            }
 
             let mut found_any = false;
             let (mut ascent, mut descent) = (0, 0);
 
             let mut push_match = |byte_start: usize, byte_end: usize, matches: &mut Vec<FindMatch>| {
                 if !found_any {
-                    let (a, d) = host.metrics(*font);
-                    ascent = a;
-                    descent = d;
+                    if cached_font == Some(*font) {
+                        ascent = cached_metrics.0;
+                        descent = cached_metrics.1;
+                    } else {
+                        let (a, d) = host.metrics(*font);
+                        ascent = a;
+                        descent = d;
+                        cached_font = Some(*font);
+                        cached_metrics = (a, d);
+                        cached_match_len = 0;
+                    }
                     found_any = true;
                 }
+                // Measure the exact full prefix so non-additive `Host` implementations
+                // (fractional 1/256-px advances, kerning, synthetic bold) stay 0-px exact.
                 let prefix_w = if byte_start == 0 {
                     0
                 } else {
                     host.text_width(&text[..byte_start], *font)
                 };
-                let match_w = host.text_width(&text[byte_start..byte_end], *font).max(1);
+                let match_slice = &text[byte_start..byte_end];
+                let match_bytes = match_slice.as_bytes();
+                let match_raw_w = if cached_match_len != 0
+                    && cached_match_len == match_bytes.len()
+                    && &cached_match_buf[..cached_match_len] == match_bytes
+                {
+                    cached_match_w
+                } else {
+                    let w = host.text_width(match_slice, *font);
+                    if match_bytes.len() <= cached_match_buf.len() {
+                        cached_match_buf[..match_bytes.len()].copy_from_slice(match_bytes);
+                        cached_match_len = match_bytes.len();
+                        cached_match_w = w;
+                    }
+                    w
+                };
+
+                let match_w = match_raw_w.max(1);
                 let mx = *x + prefix_w;
                 let my = *baseline - ascent;
                 let mh = (ascent + descent).max(font.size.max(1));
@@ -162,14 +216,30 @@ impl FindState {
                 });
             };
 
-            if ascii_only && text.is_ascii() {
-                find_ascii_ci(text.as_bytes(), &needle_ascii, |s, e| {
+            let use_ascii_swar = ascii_only
+                && (text.is_ascii()
+                    || !ascii_needs_unicode_check
+                    || (!text.contains('\u{0130}') && !text.contains('\u{212A}')));
+
+            if use_ascii_swar {
+                find_ascii_ci(text.as_bytes(), needle_ascii, |s, e| {
                     push_match(s, e, &mut self.matches);
                 });
             } else {
-                find_unicode_ci(text, &needle_lower, |s, e| {
-                    push_match(s, e, &mut self.matches);
-                });
+                let needle_str = if ascii_only {
+                    core::str::from_utf8(needle_ascii).unwrap_or("")
+                } else {
+                    needle_unicode_owned.as_str()
+                };
+                find_unicode_ci(
+                    text,
+                    needle_str,
+                    &mut unicode_lowered,
+                    &mut unicode_byte_map,
+                    |s, e| {
+                        push_match(s, e, &mut self.matches);
+                    },
+                );
             }
         }
 
@@ -228,25 +298,120 @@ impl FindState {
     }
 }
 
-/// Fast ASCII case-insensitive non-overlapping substring search.
+#[inline]
+fn bytes_eq_ascii_ci_lower(hay: &[u8], needle_lower: &[u8]) -> bool {
+    let mut i = 0;
+    while i < needle_lower.len() {
+        let nc = needle_lower[i];
+        let hb = hay[i];
+        if nc.is_ascii_lowercase() {
+            if (hb | 0x20) != nc {
+                return false;
+            }
+        } else if hb != nc {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Fast SWAR 8-byte ASCII case-insensitive non-overlapping substring search.
 fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8], mut on_match: impl FnMut(usize, usize)) {
     let nlen = needle_lower.len();
     if nlen == 0 || haystack.len() < nlen {
         return;
     }
     let first = needle_lower[0];
-    let mut i = 0;
+    let first_is_alpha = first.is_ascii_lowercase();
+    let first_splat = u64::from_le_bytes([first; 8]);
+    let case_mask = if first_is_alpha {
+        0x2020_2020_2020_2020u64
+    } else {
+        0u64
+    };
+    let last = needle_lower[nlen - 1];
+    let last_is_alpha = last.is_ascii_lowercase();
+
     let limit = haystack.len() - nlen;
-    while i <= limit {
-        if haystack[i].to_ascii_lowercase() == first {
-            let mut matched = true;
-            for j in 1..nlen {
-                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
-                    matched = false;
-                    break;
-                }
+    let mut i = 0usize;
+
+    while i + 7 <= limit {
+        let word = u64::from_le_bytes([
+            haystack[i],
+            haystack[i + 1],
+            haystack[i + 2],
+            haystack[i + 3],
+            haystack[i + 4],
+            haystack[i + 5],
+            haystack[i + 6],
+            haystack[i + 7],
+        ]);
+        let diff = (word | case_mask) ^ first_splat;
+        let mut hits = diff.wrapping_sub(0x0101_0101_0101_0101) & !diff & 0x8080_8080_8080_8080;
+        if hits == 0 {
+            i += 8;
+            continue;
+        }
+        let mut jumped = false;
+        while hits != 0 {
+            let lane = (hits.trailing_zeros() >> 3) as usize;
+            hits &= hits - 1;
+            let pos = i + lane;
+            if nlen == 1 {
+                on_match(pos, pos + 1);
+                continue;
             }
-            if matched {
+            let lb = haystack[pos + nlen - 1];
+            let last_ok = if last_is_alpha {
+                (lb | 0x20) == last
+            } else {
+                lb == last
+            };
+            if last_ok
+                && (nlen == 2
+                    || bytes_eq_ascii_ci_lower(
+                        &haystack[pos + 1..pos + nlen - 1],
+                        &needle_lower[1..nlen - 1],
+                    ))
+            {
+                on_match(pos, pos + nlen);
+                i = pos + nlen;
+                jumped = true;
+                break;
+            }
+        }
+        if !jumped {
+            i += 8;
+        }
+    }
+
+    while i <= limit {
+        let fb = haystack[i];
+        let first_ok = if first_is_alpha {
+            (fb | 0x20) == first
+        } else {
+            fb == first
+        };
+        if first_ok {
+            if nlen == 1 {
+                on_match(i, i + 1);
+                i += 1;
+                continue;
+            }
+            let lb = haystack[i + nlen - 1];
+            let last_ok = if last_is_alpha {
+                (lb | 0x20) == last
+            } else {
+                lb == last
+            };
+            if last_ok
+                && (nlen == 2
+                    || bytes_eq_ascii_ci_lower(
+                        &haystack[i + 1..i + nlen - 1],
+                        &needle_lower[1..nlen - 1],
+                    ))
+            {
                 on_match(i, i + nlen);
                 i += nlen;
                 continue;
@@ -258,22 +423,36 @@ fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8], mut on_match: impl FnMut(
 
 /// Unicode-safe case-insensitive non-overlapping substring search returning
 /// byte offsets in the original `haystack` string.
-fn find_unicode_ci(haystack: &str, needle_lower: &str, mut on_match: impl FnMut(usize, usize)) {
+fn find_unicode_ci(
+    haystack: &str,
+    needle_lower: &str,
+    lowered: &mut String,
+    byte_map: &mut Vec<(usize, usize)>,
+    mut on_match: impl FnMut(usize, usize),
+) {
     if needle_lower.is_empty() {
         return;
     }
+    lowered.clear();
+    byte_map.clear();
+    lowered.reserve(haystack.len());
+    byte_map.reserve(haystack.len());
+
     // Build a lowercase string alongside a map from each lowered byte index back
     // to the original char's (start, end) byte range in `haystack`.
-    let mut lowered = String::with_capacity(haystack.len());
-    let mut byte_map: Vec<(usize, usize)> = Vec::with_capacity(haystack.len());
     for (orig_start, ch) in haystack.char_indices() {
         let orig_end = orig_start + ch.len_utf8();
-        for lc in ch.to_lowercase() {
-            let mut buf = [0u8; 4];
-            let s = lc.encode_utf8(&mut buf);
-            lowered.push_str(s);
-            for _ in 0..s.len() {
-                byte_map.push((orig_start, orig_end));
+        if ch.is_ascii() {
+            lowered.push(ch.to_ascii_lowercase());
+            byte_map.push((orig_start, orig_end));
+        } else {
+            for lc in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                let s = lc.encode_utf8(&mut buf);
+                lowered.push_str(s);
+                for _ in 0..s.len() {
+                    byte_map.push((orig_start, orig_end));
+                }
             }
         }
     }

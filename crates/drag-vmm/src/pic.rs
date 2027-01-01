@@ -8,22 +8,30 @@
 #[derive(Clone, Copy, Debug, Default)]
 struct Chip { irr: u8, isr: u8, imr: u8, base: u8, init: u8, icw4: bool, read_isr: bool, auto_eoi: bool, lines: u8 }
 
+#[inline(always)]
 fn lowest(bits: u8) -> Option<u8> { if bits == 0 { None } else { Some(bits.trailing_zeros() as u8) } }
 
 impl Chip {
+    #[inline(always)]
     fn set(&mut self, irq: u8, level: bool) {
-        let bit = 1 << (irq & 7);
-        if level && self.lines & bit == 0 { self.irr |= bit; }
-        if level { self.lines |= bit } else { self.lines &= !bit; }
+        let bit = 1u8 << (irq & 7);
+        let prev = self.lines;
+        let mask = 0u8.wrapping_sub(level as u8);
+        self.irr |= bit & mask & !prev;
+        self.lines = (prev & !bit) | (bit & mask);
     }
     /// The IRQ this chip would raise now: the highest-priority requested, unmasked line
     /// above everything in service.
+    #[inline(always)]
     fn pending(&self) -> Option<u8> {
-        let irq = lowest(self.irr & !self.imr)?;
-        match lowest(self.isr) { Some(s) if s <= irq => None, _ => Some(irq) }
+        let req = self.irr & !self.imr;
+        if req == 0 { return None; }
+        let irq = req.trailing_zeros() as u8;
+        if (self.isr.trailing_zeros() as u8) <= irq { None } else { Some(irq) }
     }
+    #[inline(always)]
     fn take(&mut self, irq: u8) {
-        let bit = 1 << irq;
+        let bit = 1u8 << irq;
         self.irr &= !bit;
         if !self.auto_eoi { self.isr |= bit; }
     }
@@ -67,20 +75,29 @@ impl Pic {
         Pic { master: Chip { imr: 0xFF, base: 0x08, ..Chip::default() }, slave: Chip { imr: 0xFF, base: 0x70, ..Chip::default() }, elcr: [0; 2] }
     }
 
+    #[inline]
     pub fn handles(port: u16) -> bool { matches!(port, 0x20 | 0x21 | 0xA0 | 0xA1 | 0x4D0 | 0x4D1) }
 
     /// Sets the level of `irq` (0..=15); a rising edge requests an interrupt.
+    #[inline]
     pub fn set_irq(&mut self, irq: u8, level: bool) {
-        if irq < 8 { self.master.set(irq, level) } else if irq < 16 { self.slave.set(irq - 8, level) }
-        self.cascade();
+        if irq < 8 {
+            self.master.set(irq, level);
+            if irq == 2 { self.cascade(); }
+        } else if irq < 16 {
+            self.slave.set(irq - 8, level);
+            self.cascade();
+        }
     }
 
+    #[inline(always)]
     fn cascade(&mut self) {
         let raised = self.slave.pending().is_some();
         self.master.set(2, raised);
     }
 
     /// The vector the guest would get now, if any.
+    #[inline]
     pub fn pending(&self) -> Option<u8> {
         let irq = self.master.pending()?;
         if irq == 2 {
@@ -91,6 +108,7 @@ impl Pic {
     }
 
     /// The CPU takes the pending interrupt (INTA): its vector, now in service.
+    #[inline]
     pub fn acknowledge(&mut self) -> Option<u8> {
         let irq = self.master.pending()?;
         self.master.take(irq);

@@ -224,6 +224,33 @@ pub fn plan_music_ducking(
     out
 }
 
+/// Convert an envelope gain in Q32 per-mille scaled by `base_volume` into Q20 per-mille.
+///
+/// Exact identity: `((num + (500 << 12)) / (1000 << 12)) == ((num >> 12) + 500) / 1000`
+/// because the low 12 bits of `num` are strictly `< 2^12` and cannot cross a multiple of
+/// `1000 << 12`.
+#[inline(always)]
+fn env_q32_to_q20(env_q32: u128, base_volume: u32) -> u64 {
+    let shifted = (env_q32 * (base_volume as u128)) >> (32 - GAIN_FRAC_BITS);
+    if shifted <= (u64::MAX - 500) as u128 {
+        ((shifted as u64) + 500) / 1000
+    } else {
+        ((shifted + 500) / 1000) as u64
+    }
+}
+
+/// Evaluate constant keyframe gain `gain_per_mille` scaled by `base_volume` in Q20 per-mille.
+#[inline(always)]
+fn constant_gain_q20(gain_per_mille: u32, base_volume: u32) -> u64 {
+    let prod = (gain_per_mille as u64) * (base_volume as u64);
+    if prod <= (u64::MAX - 500) >> GAIN_FRAC_BITS {
+        ((prod << GAIN_FRAC_BITS) + 500) / 1000
+    } else {
+        let shifted = (prod as u128) << GAIN_FRAC_BITS;
+        ((shifted + 500) / 1000) as u64
+    }
+}
+
 /// Evaluate effective gain in Q20 fixed-point per-mille (`1000 << 20` = unity) at `local_us`.
 fn evaluate_gain_q20(keyframes: &[VolumeKeyframe], base_volume: u32, local_us: Micros) -> u64 {
     if base_volume == 0 {
@@ -236,37 +263,37 @@ fn evaluate_gain_q20(keyframes: &[VolumeKeyframe], base_volume: u32, local_us: M
     let one_q32: u128 = 1u128 << 32;
     let idx = keyframes.partition_point(|k| k.local_us <= local_us);
 
-    let env_q32: u128 = if idx == 0 {
-        (keyframes[0].gain_per_mille as u128) << 32
-    } else if idx >= keyframes.len() {
-        (keyframes[keyframes.len() - 1].gain_per_mille as u128) << 32
-    } else {
-        let k0 = keyframes[idx - 1];
-        let k1 = keyframes[idx];
-        let span = (k1.local_us - k0.local_us) as u128;
-        let dt = (local_us - k0.local_us) as u128;
+    if idx == 0 {
+        return constant_gain_q20(keyframes[0].gain_per_mille, base_volume);
+    }
+    if idx >= keyframes.len() {
+        return constant_gain_q20(keyframes[keyframes.len() - 1].gain_per_mille, base_volume);
+    }
 
-        let t_q32 = ((dt << 32) + span / 2) / span;
-        let weight_q32 = match k0.ease {
-            DuckEase::Linear => t_q32,
-            DuckEase::SmoothStep => {
-                // Exact 3t^2 - 2t^3 in Q32 fixed-point.
-                let t2 = (t_q32 * t_q32 + (one_q32 >> 1)) >> 32;
-                let t3 = (t2 * t_q32 + (one_q32 >> 1)) >> 32;
-                (3 * t2).saturating_sub(2 * t3).min(one_q32)
-            }
-        };
+    let k0 = keyframes[idx - 1];
+    let k1 = keyframes[idx];
+    if k0.gain_per_mille == k1.gain_per_mille {
+        return constant_gain_q20(k0.gain_per_mille, base_volume);
+    }
 
-        let g0 = k0.gain_per_mille as i128;
-        let g1 = k1.gain_per_mille as i128;
-        let interp = g0 * (one_q32 as i128) + (g1 - g0) * (weight_q32 as i128);
-        interp.max(0) as u128
+    let span = (k1.local_us - k0.local_us) as u128;
+    let dt = (local_us - k0.local_us) as u128;
+
+    let t_q32 = ((dt << 32) + span / 2) / span;
+    let weight_q32 = match k0.ease {
+        DuckEase::Linear => t_q32,
+        DuckEase::SmoothStep => {
+            // Exact 3t^2 - 2t^3 in Q32 fixed-point.
+            let t2 = (t_q32 * t_q32 + (one_q32 >> 1)) >> 32;
+            let t3 = (t2 * t_q32 + (one_q32 >> 1)) >> 32;
+            (3 * t2).saturating_sub(2 * t3).min(one_q32)
+        }
     };
 
-    // Scale envelope gain (per-mille in Q32) by base_volume / 1000 and shift down to Q20.
-    let num = env_q32 * (base_volume as u128);
-    let denom = 1000u128 << (32 - GAIN_FRAC_BITS);
-    ((num + denom / 2) / denom) as u64
+    let g0 = k0.gain_per_mille as i128;
+    let g1 = k1.gain_per_mille as i128;
+    let interp = g0 * (one_q32 as i128) + (g1 - g0) * (weight_q32 as i128);
+    env_q32_to_q20(interp.max(0) as u128, base_volume)
 }
 
 /// Evaluate effective clip gain in per-mille at clip-local timestamp `local_us`, combining
@@ -282,6 +309,239 @@ pub fn evaluate_gain_per_mille(
     ((q20 + half) >> GAIN_FRAC_BITS) as u32
 }
 
+/// Largest `g_q20` for which `32768u64 * g_q20` never overflows `u64`.
+const MAX_FAST_GAIN_Q20: u64 = u64::MAX / 32_768;
+
+/// Scale a single `i16` sample by `g_q20 / (1000 << 20)` with symmetric half-up rounding and
+/// saturation, using fast 32-bit constant-divisor arithmetic when `(32768 * g_q20 >> 20) + 500`
+/// fits in `u32` (gains up to `~131_000‰`, auto-vectorizing cleanly on NEON/SSE/AVX).
+#[inline(always)]
+fn scale_sample_fast(ch: i16, g_q20: u64) -> i16 {
+    let shifted = ((ch.unsigned_abs() as u64) * g_q20) >> GAIN_FRAC_BITS;
+    let mag = if shifted <= (u32::MAX - 500) as u64 {
+        (((shifted as u32) + 500) / 1000) as u64
+    } else {
+        (shifted + 500) / 1000
+    };
+    if ch >= 0 {
+        mag.min(i16::MAX as u64) as i16
+    } else {
+        -(mag.min(32_768) as i32) as i16
+    }
+}
+
+/// Pure 32-bit exact integer per-mille scaler for constant `g_q20 = g_pm << 20` (`g_pm <= 65_535`).
+#[inline(always)]
+fn scale_sample_permille_u32(ch: i16, g_pm: u32) -> i16 {
+    let mag = (ch.unsigned_abs() as u32 * g_pm + 500) / 1000;
+    if ch >= 0 {
+        mag.min(i16::MAX as u32) as i16
+    } else {
+        -(mag.min(32_768) as i32) as i16
+    }
+}
+
+/// Pure 32-bit post-shift scaler for constant `g_q20` where `(32_768 * g_q20 >> 20) + 500 <= u32::MAX`.
+#[inline(always)]
+fn scale_sample_q20_u32(ch: i16, g_q20: u64) -> i16 {
+    let shifted = (((ch.unsigned_abs() as u64) * g_q20) >> GAIN_FRAC_BITS) as u32;
+    let mag = (shifted + 500) / 1000;
+    if ch >= 0 {
+        mag.min(i16::MAX as u32) as i16
+    } else {
+        -(mag.min(32_768) as i32) as i16
+    }
+}
+
+/// Overflow-proof `i128` fallback for extreme `g_q20 > MAX_FAST_GAIN_Q20`.
+#[inline(always)]
+fn scale_sample_wide(ch: i16, g_q20: u64) -> i16 {
+    let denom = ((UNITY_GAIN_PER_MILLE as u64) << GAIN_FRAC_BITS) as i128;
+    let num = (ch as i128) * (g_q20 as i128);
+    let scaled = if num >= 0 {
+        (num + denom / 2) / denom
+    } else {
+        (num - denom / 2) / denom
+    };
+    scaled.clamp(i16::MIN as i128, i16::MAX as i128) as i16
+}
+
+/// Apply a constant `g_q20` gain across a contiguous stereo slice with SIMD-friendly 32-bit loops.
+fn apply_constant_gain_stereo(slice: &mut [[i16; 2]], g_q20: u64) {
+    let unity_q20 = (UNITY_GAIN_PER_MILLE as u64) << GAIN_FRAC_BITS;
+    if slice.is_empty() || g_q20 == unity_q20 {
+        return;
+    }
+    if g_q20 == 0 {
+        slice.fill([0, 0]);
+        return;
+    }
+    let frac_mask = (1u64 << GAIN_FRAC_BITS) - 1;
+    let g_pm = g_q20 >> GAIN_FRAC_BITS;
+    if (g_q20 & frac_mask) == 0 && g_pm <= 65_535 {
+        let pm = g_pm as u32;
+        for frame in slice.iter_mut() {
+            frame[0] = scale_sample_permille_u32(frame[0], pm);
+            frame[1] = scale_sample_permille_u32(frame[1], pm);
+        }
+    } else if g_q20 <= (131_071u64 << GAIN_FRAC_BITS) {
+        for frame in slice.iter_mut() {
+            frame[0] = scale_sample_q20_u32(frame[0], g_q20);
+            frame[1] = scale_sample_q20_u32(frame[1], g_q20);
+        }
+    } else if g_q20 <= MAX_FAST_GAIN_Q20 {
+        for frame in slice.iter_mut() {
+            frame[0] = scale_sample_fast(frame[0], g_q20);
+            frame[1] = scale_sample_fast(frame[1], g_q20);
+        }
+    } else {
+        for frame in slice.iter_mut() {
+            frame[0] = scale_sample_wide(frame[0], g_q20);
+            frame[1] = scale_sample_wide(frame[1], g_q20);
+        }
+    }
+}
+
+/// Smallest sample index `i` in `0..=len` such that
+/// `start_local_us + ((i * 1_000_000) / rate) >= target_us`.
+#[inline]
+fn first_sample_at_or_after(
+    start_local_us: Micros,
+    rate: u32,
+    target_us: Micros,
+    len: usize,
+) -> usize {
+    let delta = target_us as i128 - start_local_us as i128;
+    if delta <= 0 {
+        return 0;
+    }
+    let idx = (delta * rate as i128 + 999_999) / 1_000_000;
+    if idx >= len as i128 {
+        len
+    } else {
+        idx as usize
+    }
+}
+
+/// Apply a single strictly monotonic ramp segment `k0 -> k1` over `pcm[seg_start..seg_end]`
+/// using zero-division incremental timestamp stepping and loop-invariant Barrett reciprocal.
+#[allow(clippy::too_many_arguments)]
+fn apply_ramp_segment_stereo(
+    slice: &mut [[i16; 2]],
+    seg_start: usize,
+    sample_rate: u32,
+    start_local_us: Micros,
+    base_volume: u32,
+    k0: VolumeKeyframe,
+    k1: VolumeKeyframe,
+) {
+    if slice.is_empty() {
+        return;
+    }
+    if k0.gain_per_mille == k1.gain_per_mille {
+        apply_constant_gain_stereo(slice, constant_gain_q20(k0.gain_per_mille, base_volume));
+        return;
+    }
+
+    let rate_u64 = sample_rate as u64;
+    let num0 = (seg_start as u128) * 1_000_000u128;
+    let mut us_offset = (num0 / rate_u64 as u128) as Micros;
+    let mut rem = (num0 % rate_u64 as u128) as u64;
+    let q_step = (1_000_000u64 / rate_u64) as Micros;
+    let r_step = 1_000_000u64 % rate_u64;
+
+    let span_i64 = k1.local_us - k0.local_us;
+    let g0_i128 = k0.gain_per_mille as i128;
+    let dg_i128 = k1.gain_per_mille as i128 - g0_i128;
+    let g0_q32 = g0_i128 << 32;
+    let unity_q20 = (UNITY_GAIN_PER_MILLE as u64) << GAIN_FRAC_BITS;
+
+    // Fast path: `2 <= span <= 2^31` (~35 minutes) guarantees `num = (dt << 32) + span/2 < 2^63`
+    // and `t_q32 < 2^32`, enabling exact 0-division Barrett reciprocal + pure `u64` smoothstep.
+    if (2..=(1i64 << 31)).contains(&span_i64) {
+        let span = span_i64 as u64;
+        let half_span = span >> 1;
+        let inv: u128 = (1u128 << 64) / (span as u128);
+        let smooth = matches!(k0.ease, DuckEase::SmoothStep);
+        let one_q32: u64 = 1u64 << 32;
+        let half_q32: u64 = 1u64 << 31;
+
+        for frame in slice.iter_mut() {
+            let local_us = start_local_us + us_offset;
+            let dt = (local_us - k0.local_us) as u64;
+            let num = (dt << 32) + half_span;
+            let mut t_q32 = (((num as u128) * inv) >> 64) as u64;
+            if num - t_q32 * span >= span {
+                t_q32 += 1;
+            }
+            let weight_q32 = if smooth {
+                let t2 = (t_q32 * t_q32 + half_q32) >> 32;
+                let t3 = (t2 * t_q32 + half_q32) >> 32;
+                (3 * t2).saturating_sub(2 * t3).min(one_q32)
+            } else {
+                t_q32
+            };
+
+            let interp = g0_q32 + dg_i128 * (weight_q32 as i128);
+            let g_q20 = env_q32_to_q20(interp.max(0) as u128, base_volume);
+            if g_q20 != unity_q20 {
+                if g_q20 == 0 {
+                    *frame = [0, 0];
+                } else if g_q20 <= MAX_FAST_GAIN_Q20 {
+                    frame[0] = scale_sample_fast(frame[0], g_q20);
+                    frame[1] = scale_sample_fast(frame[1], g_q20);
+                } else {
+                    frame[0] = scale_sample_wide(frame[0], g_q20);
+                    frame[1] = scale_sample_wide(frame[1], g_q20);
+                }
+            }
+
+            us_offset += q_step;
+            rem += r_step;
+            if rem >= rate_u64 {
+                rem -= rate_u64;
+                us_offset += 1;
+            }
+        }
+    } else {
+        let span = span_i64 as u128;
+        let one_q32: u128 = 1u128 << 32;
+        for frame in slice.iter_mut() {
+            let local_us = start_local_us + us_offset;
+            let dt = (local_us - k0.local_us) as u128;
+            let t_q32 = ((dt << 32) + span / 2) / span;
+            let weight_q32 = match k0.ease {
+                DuckEase::Linear => t_q32,
+                DuckEase::SmoothStep => {
+                    let t2 = (t_q32 * t_q32 + (one_q32 >> 1)) >> 32;
+                    let t3 = (t2 * t_q32 + (one_q32 >> 1)) >> 32;
+                    (3 * t2).saturating_sub(2 * t3).min(one_q32)
+                }
+            };
+            let interp = g0_q32 + dg_i128 * (weight_q32 as i128);
+            let g_q20 = env_q32_to_q20(interp.max(0) as u128, base_volume);
+            if g_q20 != unity_q20 {
+                if g_q20 == 0 {
+                    *frame = [0, 0];
+                } else if g_q20 <= MAX_FAST_GAIN_Q20 {
+                    frame[0] = scale_sample_fast(frame[0], g_q20);
+                    frame[1] = scale_sample_fast(frame[1], g_q20);
+                } else {
+                    frame[0] = scale_sample_wide(frame[0], g_q20);
+                    frame[1] = scale_sample_wide(frame[1], g_q20);
+                }
+            }
+
+            us_offset += q_step;
+            rem += r_step;
+            if rem >= rate_u64 {
+                rem -= rate_u64;
+                us_offset += 1;
+            }
+        }
+    }
+}
+
 /// Apply smooth sample-accurate stereo ducking in-place starting at clip-local `start_local_us`,
 /// using sub-per-mille fixed-point gain evaluation with symmetric rounding and `i16` saturation.
 pub fn apply_ducking_stereo_i16(
@@ -294,35 +554,79 @@ pub fn apply_ducking_stereo_i16(
     if pcm.is_empty() || sample_rate == 0 {
         return;
     }
-
-    let unity_q20 = (UNITY_GAIN_PER_MILLE as u64) << GAIN_FRAC_BITS;
-    if keyframes.is_empty() && base_volume == UNITY_GAIN_PER_MILLE {
+    if base_volume == 0 {
+        pcm.fill([0, 0]);
+        return;
+    }
+    if keyframes.is_empty() {
+        apply_constant_gain_stereo(pcm, (base_volume as u64) << GAIN_FRAC_BITS);
         return;
     }
 
-    let denom = unity_q20 as i128;
-    let rate = sample_rate as i128;
+    // Fast O(N + K) piecewise walk when keyframes are sorted (always true for `plan_music_ducking`).
+    if keyframes.windows(2).all(|w| w[0].local_us <= w[1].local_us) {
+        let len = pcm.len();
+        let mut pos = 0usize;
 
+        // 1. Leading constant region: `local_us < keyframes[0].local_us`.
+        let first_end = first_sample_at_or_after(start_local_us, sample_rate, keyframes[0].local_us, len);
+        if first_end > pos {
+            let g0 = constant_gain_q20(keyframes[0].gain_per_mille, base_volume);
+            apply_constant_gain_stereo(&mut pcm[pos..first_end], g0);
+            pos = first_end;
+        }
+
+        // 2. Interior segments between consecutive keyframes.
+        let mut k = 0usize;
+        while k + 1 < keyframes.len() && pos < len {
+            let k0 = keyframes[k];
+            let k1 = keyframes[k + 1];
+            k += 1;
+            if k0.local_us == k1.local_us {
+                continue;
+            }
+            let seg_end = first_sample_at_or_after(start_local_us, sample_rate, k1.local_us, len);
+            if seg_end > pos {
+                apply_ramp_segment_stereo(
+                    &mut pcm[pos..seg_end],
+                    pos,
+                    sample_rate,
+                    start_local_us,
+                    base_volume,
+                    k0,
+                    k1,
+                );
+                pos = seg_end;
+            }
+        }
+
+        // 3. Trailing constant region: `local_us >= keyframes.last().local_us`.
+        if pos < len {
+            let g_last = constant_gain_q20(keyframes[keyframes.len() - 1].gain_per_mille, base_volume);
+            apply_constant_gain_stereo(&mut pcm[pos..len], g_last);
+        }
+        return;
+    }
+
+    // Fallback for unsorted keyframes: exact per-sample evaluation.
+    let unity_q20 = (UNITY_GAIN_PER_MILLE as u64) << GAIN_FRAC_BITS;
+    let rate = sample_rate as i128;
     for (i, frame) in pcm.iter_mut().enumerate() {
         let local_us = start_local_us + ((i as i128 * 1_000_000) / rate) as Micros;
-        let g_q20 = evaluate_gain_q20(keyframes, base_volume, local_us) as i128;
-
-        if g_q20 == denom {
+        let g_q20 = evaluate_gain_q20(keyframes, base_volume, local_us);
+        if g_q20 == unity_q20 {
             continue;
         }
         if g_q20 == 0 {
             *frame = [0, 0];
             continue;
         }
-
-        for ch in frame.iter_mut() {
-            let num = (*ch as i128) * g_q20;
-            let scaled = if num >= 0 {
-                (num + denom / 2) / denom
-            } else {
-                (num - denom / 2) / denom
-            };
-            *ch = scaled.clamp(i16::MIN as i128, i16::MAX as i128) as i16;
+        if g_q20 <= MAX_FAST_GAIN_Q20 {
+            frame[0] = scale_sample_fast(frame[0], g_q20);
+            frame[1] = scale_sample_fast(frame[1], g_q20);
+        } else {
+            frame[0] = scale_sample_wide(frame[0], g_q20);
+            frame[1] = scale_sample_wide(frame[1], g_q20);
         }
     }
 }

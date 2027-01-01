@@ -208,32 +208,27 @@ impl VirtualCamHeader {
 /// Computes studio-swing BT.601 `(Y, U, V)` from `(R, G, B)`.
 #[inline(always)]
 pub fn rgb_to_yuv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
-    let r = r as i32;
-    let g = g as i32;
-    let b = b as i32;
-
-    let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-    let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-    let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-
-    (
-        y.clamp(16, 235) as u8,
-        u.clamp(16, 240) as u8,
-        v.clamp(16, 240) as u8,
-    )
+    let y = rgb_to_y_i16(r, g, b);
+    let (u, v) = rgb_to_uv(r as i16, g as i16, b as i16);
+    (y, u, v)
 }
 
 #[inline(always)]
-fn rgb_to_uv(r: i32, g: i32, b: i32) -> (u8, u8) {
-    let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-    let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-    (u.clamp(16, 240) as u8, v.clamp(16, 240) as u8)
+fn rgb_to_uv(r: i16, g: i16, b: i16) -> (u8, u8) {
+    // Max magnitude: 112 * 255 + 128 = 28_688 <= i16::MAX (32_767); pure 8-wide i16x8 SIMD.
+    let u = (((-38i16 * r - 74i16 * g + 112i16 * b + 128) >> 8) + 128) as u8;
+    let v = (((112i16 * r - 94i16 * g - 18i16 * b + 128) >> 8) + 128) as u8;
+    (u, v)
 }
 
 #[inline(always)]
-fn rgb_to_y(r: u8, g: u8, b: u8) -> u8 {
-    let y = ((66 * r as i32 + 129 * g as i32 + 25 * b as i32 + 128) >> 8) + 16;
-    y.clamp(16, 235) as u8
+fn rgb_to_y_i16(r: u8, g: u8, b: u8) -> u8 {
+    // Bias by -128 so 66*r' + 129*g' + 25*b' + 128 is strictly in [-28_032, +28_068] <= i16::MAX.
+    // Exact identity: ((66*r + 129*g + 25*b + 128) >> 8) + 16 == ((66*r' + 129*g' + 25*b' + 128) >> 8) + 126.
+    let r = r as i16 - 128;
+    let g = g as i16 - 128;
+    let b = b as i16 - 128;
+    (((66i16 * r + 129i16 * g + 25i16 * b + 128) >> 8) + 126) as u8
 }
 
 /// Converts packed RGBA32 (`[R, G, B, A]` per pixel) to YUY2 (YUV 4:2:2, `[Y0, U, Y1, V]`).
@@ -257,30 +252,30 @@ pub fn rgba_to_yuy2(
         return Err(PixelError::BufferTooSmall);
     }
 
-    let pairs = total_pixels / 2;
-    for i in 0..pairs {
-        let s0 = i * 8;
-        let r0 = rgba[s0];
-        let g0 = rgba[s0 + 1];
-        let b0 = rgba[s0 + 2];
+    // Clamp-free 2-way chunks_exact zip eliminates all bounds checks and enables VF=16 NEON SIMD.
+    for (src, dst) in rgba[..rgba_needed]
+        .chunks_exact(8)
+        .zip(out[..yuy2_needed].chunks_exact_mut(4))
+    {
+        let r0 = src[0] as i32;
+        let g0 = src[1] as i32;
+        let b0 = src[2] as i32;
+        let r1 = src[4] as i32;
+        let g1 = src[5] as i32;
+        let b1 = src[6] as i32;
 
-        let r1 = rgba[s0 + 4];
-        let g1 = rgba[s0 + 5];
-        let b1 = rgba[s0 + 6];
+        let y0 = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16) as u8;
+        let y1 = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16) as u8;
+        let ra = (r0 + r1 + 1) >> 1;
+        let ga = (g0 + g1 + 1) >> 1;
+        let ba = (b0 + b1 + 1) >> 1;
+        let u = (((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128) as u8;
+        let v = (((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128) as u8;
 
-        let y0 = rgb_to_y(r0, g0, b0);
-        let y1 = rgb_to_y(r1, g1, b1);
-        let (u, v) = rgb_to_uv(
-            (r0 as i32 + r1 as i32 + 1) >> 1,
-            (g0 as i32 + g1 as i32 + 1) >> 1,
-            (b0 as i32 + b1 as i32 + 1) >> 1,
-        );
-
-        let dst = i * 4;
-        out[dst] = y0;
-        out[dst + 1] = u;
-        out[dst + 2] = y1;
-        out[dst + 3] = v;
+        dst[0] = y0;
+        dst[1] = u;
+        dst[2] = y1;
+        dst[3] = v;
     }
 
     Ok(())
@@ -310,45 +305,31 @@ pub fn rgba_to_nv12(
 
     let (y_plane, uv_rest) = out.split_at_mut(total_pixels);
     let uv_plane = &mut uv_rest[..uv_size];
+    let rgba_slice = &rgba[..rgba_needed];
 
-    for idx in 0..total_pixels {
-        let s = idx * 4;
-        y_plane[idx] = rgb_to_y(rgba[s], rgba[s + 1], rgba[s + 2]);
+    // Pass 1 (2-way chunks_exact zip, pure i16): auto-vectorizes Y plane at 16-pixel NEON width.
+    for (px, y_out) in rgba_slice.chunks_exact(4).zip(y_plane.iter_mut()) {
+        *y_out = rgb_to_y_i16(px[0], px[1], px[2]);
     }
 
+    // Pass 2 (3-way chunks_exact zip, pure i16): auto-vectorizes 2x2 UV plane at 8-pair NEON width.
     let row_stride = width * 4;
     for uv_row in 0..(height / 2) {
-        let r0_off = (uv_row * 2) * row_stride;
-        let r1_off = r0_off + row_stride;
-        let uv_row_off = uv_row * width;
+        let r0_row = &rgba_slice[(uv_row * 2) * row_stride..(uv_row * 2 + 1) * row_stride];
+        let r1_row = &rgba_slice[(uv_row * 2 + 1) * row_stride..(uv_row * 2 + 2) * row_stride];
+        let uv_out = &mut uv_plane[uv_row * width..(uv_row + 1) * width];
 
-        for uv_col in 0..(width / 2) {
-            let p0 = r0_off + uv_col * 8;
-            let p1 = r1_off + uv_col * 8;
-
-            let r_avg = (rgba[p0] as i32
-                + rgba[p0 + 4] as i32
-                + rgba[p1] as i32
-                + rgba[p1 + 4] as i32
-                + 2)
-                >> 2;
-            let g_avg = (rgba[p0 + 1] as i32
-                + rgba[p0 + 5] as i32
-                + rgba[p1 + 1] as i32
-                + rgba[p1 + 5] as i32
-                + 2)
-                >> 2;
-            let b_avg = (rgba[p0 + 2] as i32
-                + rgba[p0 + 6] as i32
-                + rgba[p1 + 2] as i32
-                + rgba[p1 + 6] as i32
-                + 2)
-                >> 2;
-
+        for ((p0, p1), uv) in r0_row
+            .chunks_exact(8)
+            .zip(r1_row.chunks_exact(8))
+            .zip(uv_out.chunks_exact_mut(2))
+        {
+            let r_avg = (p0[0] as i16 + p0[4] as i16 + p1[0] as i16 + p1[4] as i16 + 2) >> 2;
+            let g_avg = (p0[1] as i16 + p0[5] as i16 + p1[1] as i16 + p1[5] as i16 + 2) >> 2;
+            let b_avg = (p0[2] as i16 + p0[6] as i16 + p1[2] as i16 + p1[6] as i16 + 2) >> 2;
             let (u, v) = rgb_to_uv(r_avg, g_avg, b_avg);
-            let dst = uv_row_off + uv_col * 2;
-            uv_plane[dst] = u;
-            uv_plane[dst + 1] = v;
+            uv[0] = u;
+            uv[1] = v;
         }
     }
 
@@ -373,12 +354,14 @@ pub fn rgba_to_argb(
     if out.len() < total_pixels {
         return Err(PixelError::BufferTooSmall);
     }
-    for i in 0..total_pixels {
-        let s = i * 4;
-        let r = rgba[s] as u32;
-        let g = rgba[s + 1] as u32;
-        let b = rgba[s + 2] as u32;
-        out[i] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    for (src, dst) in rgba[..rgba_needed]
+        .chunks_exact(4)
+        .zip(out[..total_pixels].iter_mut())
+    {
+        *dst = 0xFF00_0000
+            | ((src[0] as u32) << 16)
+            | ((src[1] as u32) << 8)
+            | (src[2] as u32);
     }
     Ok(())
 }

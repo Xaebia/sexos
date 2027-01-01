@@ -4,13 +4,14 @@
 use crate::backend::{Backend, FileKind};
 use crate::chunker::{Chunker, ChunkerParams};
 use crate::crypto::{self, sha256, KdfParams, MasterKey, Rng};
+use crate::index::IdMap;
 use crate::model::{Node, NodeKind, Observer, Progress, Sink, Snapshot, Timestamp, Tree};
 use crate::pack::{
     blob_aad, decode_index, encode_index, BlobKind, Config, Lock, PackEntry, Packer, CONFIG_AAD, INDEX_AAD, LOCK_AAD,
     SNAPSHOT_AAD,
 };
 use crate::{path_components, Error, Id};
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -18,56 +19,153 @@ const MAX_DATA_BLOB_RAW_LEN: usize = 64 * 1024 * 1024;
 const MAX_TREE_BLOB_RAW_LEN: usize = 128 * 1024 * 1024;
 const MAX_TREE_DEPTH: usize = 512;
 
+/// Owned byte buffer implementing `ruzstd::io::Read` so `FrameCompressor` can live inside
+/// `Repository` across blobs without lifetime parameters.
+struct SliceBuf {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ruzstd::io::Read for SliceBuf {
+    fn read(&mut self, dst: &mut [u8]) -> Result<usize, ruzstd::io::Error> {
+        let rem = self.buf.len() - self.pos;
+        let n = rem.min(dst.len());
+        if n > 0 {
+            dst[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+        }
+        Ok(n)
+    }
+}
+
+/// Reusable zstd compressor holding `MatchGeneratorDriver`'s 128 KiB block pool, 1 MiB suffix
+/// hash table, default FSE tables, and scratch input/output buffers across blobs.
+pub(crate) struct ZstdCompressor {
+    fc: ruzstd::encoding::FrameCompressor<SliceBuf, Vec<u8>, ruzstd::encoding::MatchGeneratorDriver>,
+    src_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+}
+
+impl ZstdCompressor {
+    fn new() -> Self {
+        Self {
+            fc: ruzstd::encoding::FrameCompressor::new(ruzstd::encoding::CompressionLevel::Fastest),
+            src_buf: Vec::new(),
+            out_buf: Vec::new(),
+        }
+    }
+
+    fn compress(&mut self, data: &[u8]) -> &[u8] {
+        let mut in_v = core::mem::take(&mut self.src_buf);
+        in_v.clear();
+        in_v.extend_from_slice(data);
+        let mut out_v = core::mem::take(&mut self.out_buf);
+        out_v.clear();
+        self.fc.set_source(SliceBuf { buf: in_v, pos: 0 });
+        self.fc.set_drain(out_v);
+        self.fc.compress();
+        self.src_buf = self.fc.take_source().map(|s| s.buf).unwrap_or_default();
+        self.out_buf = self.fc.take_drain().unwrap_or_default();
+        &self.out_buf
+    }
+
+    fn output(&self) -> &[u8] {
+        &self.out_buf
+    }
+}
+
+/// Reusable zstd frame decoder and 32 KiB output staging buffer.
+pub(crate) struct ZstdDecompressor {
+    dec: ruzstd::decoding::FrameDecoder,
+    scratch: Vec<u8>,
+}
+
+impl ZstdDecompressor {
+    fn new() -> Self {
+        Self { dec: ruzstd::decoding::FrameDecoder::new(), scratch: alloc::vec![0u8; 32 * 1024] }
+    }
+
+    fn decompress_into(
+        &mut self,
+        compressed: &[u8],
+        expected_len: usize,
+        max_len: usize,
+        out: &mut Vec<u8>,
+        id: &Id,
+    ) -> Result<(), Error> {
+        out.clear();
+        if expected_len > max_len {
+            return Err(Error::Corrupt(alloc::format!(
+                "blob {}: raw length {expected_len} exceeds limit {max_len}",
+                id.short()
+            )));
+        }
+        // Bound window size tightly to the blob's expected size (with a 128 KiB floor matching
+        // ruzstd's encoder window) so tiny blobs cannot trigger huge window allocations.
+        let min_window = 128 * 1024usize;
+        let max_window = expected_len.checked_next_power_of_two().unwrap_or(max_len).clamp(min_window, max_len);
+        self.dec.set_max_window_size(max_window as u64);
+        let want_cap = expected_len.min(256 * 1024);
+        if out.capacity() < want_cap {
+            out.reserve(want_cap - out.len());
+        }
+        let mut input = compressed;
+        let res = (|| -> Result<(), Error> {
+            while !input.is_empty() {
+                self.dec
+                    .reset(&mut input)
+                    .map_err(|_| Error::Corrupt(alloc::format!("blob {}: bad zstd data", id.short())))?;
+                let declared = self.dec.content_size();
+                if declared > (expected_len - out.len()) as u64 {
+                    return Err(Error::Corrupt(alloc::format!(
+                        "blob {}: zstd frame exceeds expected size",
+                        id.short()
+                    )));
+                }
+                loop {
+                    self.dec
+                        .decode_blocks(&mut input, ruzstd::decoding::BlockDecodingStrategy::UptoBytes(32 * 1024))
+                        .map_err(|_| Error::Corrupt(alloc::format!("blob {}: bad zstd data", id.short())))?;
+                    loop {
+                        let n = ruzstd::io::Read::read(&mut self.dec, &mut self.scratch)
+                            .map_err(|_| Error::Corrupt(alloc::format!("blob {}: bad zstd data", id.short())))?;
+                        if n == 0 {
+                            break;
+                        }
+                        if out.len().checked_add(n).map_or(true, |new_len| new_len > expected_len) {
+                            return Err(Error::Corrupt(alloc::format!(
+                                "blob {}: zstd output exceeds declared length",
+                                id.short()
+                            )));
+                        }
+                        out.extend_from_slice(&self.scratch[..n]);
+                    }
+                    if self.dec.is_finished() {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            // Reset decoder on corrupt frames so no partial state lingers.
+            self.dec = ruzstd::decoding::FrameDecoder::new();
+            out.clear();
+        }
+        res
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn decompress_zstd_bounded(
     compressed: &[u8],
     expected_len: usize,
     max_len: usize,
-    short: &str,
+    id: &Id,
 ) -> Result<Vec<u8>, Error> {
-    if expected_len > max_len {
-        return Err(Error::Corrupt(alloc::format!(
-            "blob {short}: raw length {expected_len} exceeds limit {max_len}"
-        )));
-    }
-    let mut dec = ruzstd::decoding::FrameDecoder::new();
-    // Bound window size tightly to the blob's expected size (with a 128 KiB floor matching
-    // ruzstd's encoder window) so tiny blobs cannot trigger huge window allocations.
-    let min_window = 128 * 1024usize;
-    let max_window = expected_len.checked_next_power_of_two().unwrap_or(max_len).clamp(min_window, max_len);
-    dec.set_max_window_size(max_window as u64);
-    let mut input = compressed;
-    let mut out = Vec::with_capacity(expected_len.min(64 * 1024));
-    let mut scratch = alloc::vec![0u8; 32 * 1024];
-    while !input.is_empty() {
-        dec.reset(&mut input)
-            .map_err(|_| Error::Corrupt(alloc::format!("blob {short}: bad zstd data")))?;
-        let declared = dec.content_size();
-        if declared > (expected_len - out.len()) as u64 {
-            return Err(Error::Corrupt(alloc::format!(
-                "blob {short}: zstd frame exceeds expected size"
-            )));
-        }
-        loop {
-            dec.decode_blocks(&mut input, ruzstd::decoding::BlockDecodingStrategy::UptoBytes(32 * 1024))
-                .map_err(|_| Error::Corrupt(alloc::format!("blob {short}: bad zstd data")))?;
-            loop {
-                let n = ruzstd::io::Read::read(&mut dec, &mut scratch)
-                    .map_err(|_| Error::Corrupt(alloc::format!("blob {short}: bad zstd data")))?;
-                if n == 0 {
-                    break;
-                }
-                if out.len().checked_add(n).map_or(true, |new_len| new_len > expected_len) {
-                    return Err(Error::Corrupt(alloc::format!(
-                        "blob {short}: zstd output exceeds declared length"
-                    )));
-                }
-                out.extend_from_slice(&scratch[..n]);
-            }
-            if dec.is_finished() {
-                break;
-            }
-        }
-    }
+    let mut decomp = ZstdDecompressor::new();
+    let mut out = Vec::new();
+    decomp.decompress_into(compressed, expected_len, max_len, &mut out, id)?;
     Ok(out)
 }
 
@@ -92,10 +190,35 @@ impl Default for InitOptions {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Loc {
-    pub pack: Id,
-    pub entry: PackEntry,
+/// Compact blob location stored in `Repository::index` (20 bytes vs 88 bytes for `(Id, PackEntry)`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CompactLoc {
+    pub pack_idx: u32,
+    pub offset: u32,
+    pub length: u32,
+    pub raw_len: u32,
+    /// bit 0: BlobKind::Tree (1) vs BlobKind::Data (0); bit 1: compressed.
+    pub kind_flags: u8,
+}
+
+impl CompactLoc {
+    #[inline]
+    pub fn from_entry(pack_idx: u32, e: &PackEntry) -> Self {
+        let kind_flags = ((e.kind == BlobKind::Tree) as u8) | ((e.compressed as u8) << 1);
+        CompactLoc { pack_idx, offset: e.offset, length: e.length, raw_len: e.raw_len, kind_flags }
+    }
+
+    #[inline]
+    pub fn to_pack_entry(self, id: Id) -> PackEntry {
+        PackEntry {
+            id,
+            kind: if self.kind_flags & 1 != 0 { BlobKind::Tree } else { BlobKind::Data },
+            offset: self.offset,
+            length: self.length,
+            raw_len: self.raw_len,
+            compressed: (self.kind_flags & 2) != 0,
+        }
+    }
 }
 
 /// What a restore wrote.
@@ -114,12 +237,16 @@ pub struct Repository<B: Backend> {
     pub(crate) key_name: String,
     pub(crate) config: Config,
     pub(crate) chunker: Chunker,
-    pub(crate) index: BTreeMap<Id, Loc>,
+    pub(crate) pack_ids: Vec<Id>,
+    pub(crate) index: IdMap<CompactLoc>,
     pub(crate) data_packer: Packer,
     pub(crate) tree_packer: Packer,
     /// Packs written but not yet recorded in an index file.
     pub(crate) unsaved: Vec<(Id, Vec<PackEntry>)>,
     pub(crate) host: String,
+    pub(crate) compressor: Option<ZstdCompressor>,
+    pub(crate) decompressor: Option<ZstdDecompressor>,
+    pub(crate) dec_buf: Vec<u8>,
 }
 
 impl<B: Backend> Repository<B> {
@@ -182,18 +309,23 @@ impl<B: Backend> Repository<B> {
     }
 
     fn assemble(backend: B, key: MasterKey, key_name: String, config: Config) -> Self {
-        let chunker = Chunker::new(config.chunker, config.gear_seed);
+        let seed = config.gear_seed;
+        let chunker = Chunker::new(config.chunker, seed);
         Repository {
             backend,
             key,
             key_name,
             config,
             chunker,
-            index: BTreeMap::new(),
-            data_packer: Packer::default(),
-            tree_packer: Packer::default(),
+            pack_ids: Vec::new(),
+            index: IdMap::with_seed(seed),
+            data_packer: Packer::with_seed(seed),
+            tree_packer: Packer::with_seed(seed),
             unsaved: Vec::new(),
             host: String::new(),
+            compressor: None,
+            decompressor: None,
+            dec_buf: Vec::new(),
         }
     }
 
@@ -236,10 +368,21 @@ impl<B: Backend> Repository<B> {
 
     pub(crate) fn reload_index(&mut self) -> Result<(), Error> {
         self.index.clear();
-        for (_, packs) in self.read_index_files()? {
+        self.pack_ids.clear();
+        let files = self.read_index_files()?;
+        let total_entries: usize = files
+            .iter()
+            .flat_map(|(_, packs)| packs.iter())
+            .map(|(_, entries)| entries.len())
+            .sum();
+        self.index.reserve(total_entries);
+        for (_, packs) in files {
             for (pack, entries) in packs {
+                let pack_idx = u32::try_from(self.pack_ids.len())
+                    .map_err(|_| Error::Unsupported("too many packs in repository index".into()))?;
+                self.pack_ids.push(pack);
                 for entry in entries {
-                    self.index.entry(entry.id).or_insert(Loc { pack, entry });
+                    self.index.insert_if_absent(entry.id, CompactLoc::from_entry(pack_idx, &entry));
                 }
             }
         }
@@ -261,7 +404,9 @@ impl<B: Backend> Repository<B> {
     // ---- blobs ----
 
     pub(crate) fn has_blob(&self, id: &Id) -> bool {
-        self.index.contains_key(id) || self.data_packer.ids.contains(id) || self.tree_packer.ids.contains(id)
+        self.index.contains_key(id)
+            || (!self.data_packer.ids.is_empty() && self.data_packer.ids.contains(id))
+            || (!self.tree_packer.ids.is_empty() && self.tree_packer.ids.contains(id))
     }
 
     /// Stores a blob unless present; returns its id and the bytes it added to the store.
@@ -270,21 +415,24 @@ impl<B: Backend> Repository<B> {
         if self.has_blob(&id) {
             return Ok((id, 0));
         }
-        let mut compressed = None;
+        let mut is_compressed = false;
         if self.config.compression && data.len() >= 128 {
-            let c = ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest);
+            let comp = self.compressor.get_or_insert_with(ZstdCompressor::new);
+            let c = comp.compress(data);
             if c.len() + 64 < data.len() {
-                compressed = Some(c);
+                is_compressed = true;
             }
         }
-        let payload = compressed.as_deref().unwrap_or(data);
-        let sealed = self.key.seal(rng, &blob_aad(&id, kind), payload);
-        let stored = sealed.len() as u64;
+        let payload: &[u8] = if is_compressed {
+            self.compressor.as_ref().unwrap().output()
+        } else {
+            data
+        };
         let packer = match kind {
             BlobKind::Data => &mut self.data_packer,
             BlobKind::Tree => &mut self.tree_packer,
         };
-        packer.add(id, kind, &sealed, data.len() as u32, compressed.is_some());
+        let stored = packer.seal_and_add(&self.key, rng, id, kind, payload, data.len() as u32, is_compressed);
         if packer.buf.len() >= self.config.pack_size as usize {
             self.flush_packer(kind, rng)?;
         }
@@ -300,9 +448,14 @@ impl<B: Backend> Repository<B> {
             return Ok(());
         }
         let (pid, bytes, entries) = packer.finish(&self.key, rng);
-        self.backend.put(FileKind::Pack, &pid.to_hex(), &bytes)?;
+        let mut hex = [0u8; 64];
+        self.backend.put(FileKind::Pack, pid.to_hex_str(&mut hex), &bytes)?;
+        let pack_idx = u32::try_from(self.pack_ids.len())
+            .map_err(|_| Error::Unsupported("too many packs in repository index".into()))?;
+        self.pack_ids.push(pid);
+        self.index.reserve(entries.len());
         for e in &entries {
-            self.index.entry(e.id).or_insert(Loc { pack: pid, entry: *e });
+            self.index.insert_if_absent(e.id, CompactLoc::from_entry(pack_idx, e));
         }
         self.unsaved.push((pid, entries));
         Ok(())
@@ -329,43 +482,116 @@ impl<B: Backend> Repository<B> {
         Ok(name)
     }
 
-    pub(crate) fn open_blob(&self, entry: &PackEntry, sealed: &[u8]) -> Result<Vec<u8>, Error> {
-        let short = entry.id.short();
-        let max_raw = match entry.kind {
+    #[inline]
+    fn max_raw_len(&self, kind: BlobKind) -> usize {
+        match kind {
             BlobKind::Data => (self.config.chunker.max as usize).max(MAX_DATA_BLOB_RAW_LEN),
             BlobKind::Tree => MAX_TREE_BLOB_RAW_LEN,
-        };
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_blob(&self, entry: &PackEntry, sealed: &[u8]) -> Result<Vec<u8>, Error> {
+        let max_raw = self.max_raw_len(entry.kind);
         let raw_len = entry.raw_len as usize;
         if raw_len > max_raw {
             return Err(Error::Corrupt(alloc::format!(
-                "blob {short}: raw length {raw_len} exceeds limit {max_raw}"
+                "blob {}: raw length {raw_len} exceeds limit {max_raw}",
+                entry.id.short()
             )));
         }
         let plain = self
             .key
             .open(&blob_aad(&entry.id, entry.kind), sealed, "blob")
-            .map_err(|_| Error::Corrupt(alloc::format!("blob {short}: authentication failed")))?;
+            .map_err(|_| Error::Corrupt(alloc::format!("blob {}: authentication failed", entry.id.short())))?;
         let plain = if entry.compressed {
-            decompress_zstd_bounded(&plain, raw_len, max_raw, &short)?
+            decompress_zstd_bounded(&plain, raw_len, max_raw, &entry.id)?
         } else {
             plain
         };
         if plain.len() != raw_len || !self.key.verify_blob_id(&plain, &entry.id) {
-            return Err(Error::Corrupt(alloc::format!("blob {short}: hash mismatch")));
+            return Err(Error::Corrupt(alloc::format!("blob {}: hash mismatch", entry.id.short())));
         }
         Ok(plain)
     }
 
-    /// Reads, authenticates, decompresses and hash-checks one blob.
-    pub(crate) fn load_blob(&mut self, id: &Id) -> Result<Vec<u8>, Error> {
+    /// Authenticates, decompresses (if needed), and verifies a sealed blob into `out` reusing
+    /// internal decrypt/decompress scratch buffers (zero per-blob heap allocations in steady state).
+    pub(crate) fn open_blob_into(&mut self, entry: &PackEntry, sealed: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+        out.clear();
+        let max_raw = self.max_raw_len(entry.kind);
+        let raw_len = entry.raw_len as usize;
+        if raw_len > max_raw {
+            return Err(Error::Corrupt(alloc::format!(
+                "blob {}: raw length {raw_len} exceeds limit {max_raw}",
+                entry.id.short()
+            )));
+        }
+        let aad = blob_aad(&entry.id, entry.kind);
+        if entry.compressed {
+            self.key
+                .open_into(&aad, sealed, &mut self.dec_buf, "blob")
+                .map_err(|_| Error::Corrupt(alloc::format!("blob {}: authentication failed", entry.id.short())))?;
+            let decomp = self.decompressor.get_or_insert_with(ZstdDecompressor::new);
+            decomp.decompress_into(&self.dec_buf, raw_len, max_raw, out, &entry.id)?;
+        } else {
+            self.key
+                .open_into(&aad, sealed, out, "blob")
+                .map_err(|_| Error::Corrupt(alloc::format!("blob {}: authentication failed", entry.id.short())))?;
+        }
+        if out.len() != raw_len || !self.key.verify_blob_id(out, &entry.id) {
+            out.clear();
+            return Err(Error::Corrupt(alloc::format!("blob {}: hash mismatch", entry.id.short())));
+        }
+        Ok(())
+    }
+
+    /// Reads, authenticates in place, decompresses (if needed), and hash-checks one blob,
+    /// passing the verified plaintext slice to `f` with zero extra copies.
+    fn with_blob<R>(&mut self, id: &Id, out_scratch: &mut Vec<u8>, f: impl FnOnce(&[u8]) -> Result<R, Error>) -> Result<R, Error> {
         let loc = *self.index.get(id).ok_or_else(|| Error::NotFound(alloc::format!("blob {}", id.short())))?;
-        let sealed =
-            self.backend.get_range(FileKind::Pack, &loc.pack.to_hex(), loc.entry.offset as u64, loc.entry.length)?;
-        self.open_blob(&loc.entry, &sealed)
+        let pack_id = self.pack_ids[loc.pack_idx as usize];
+        let mut hex = [0u8; 64];
+        let mut sealed = self.backend.get_range(
+            FileKind::Pack,
+            pack_id.to_hex_str(&mut hex),
+            loc.offset as u64,
+            loc.length,
+        )?;
+        let entry = loc.to_pack_entry(*id);
+        let max_raw = self.max_raw_len(entry.kind);
+        let raw_len = entry.raw_len as usize;
+        if raw_len > max_raw {
+            return Err(Error::Corrupt(alloc::format!(
+                "blob {}: raw length {raw_len} exceeds limit {max_raw}",
+                id.short()
+            )));
+        }
+        let aad = blob_aad(id, entry.kind);
+        let (start, end) = self
+            .key
+            .open_in_place(&aad, &mut sealed, "blob")
+            .map_err(|_| Error::Corrupt(alloc::format!("blob {}: authentication failed", id.short())))?;
+        if entry.compressed {
+            let decomp = self.decompressor.get_or_insert_with(ZstdDecompressor::new);
+            decomp.decompress_into(&sealed[start..end], raw_len, max_raw, out_scratch, id)?;
+            if out_scratch.len() != raw_len || !self.key.verify_blob_id(out_scratch, id) {
+                out_scratch.clear();
+                return Err(Error::Corrupt(alloc::format!("blob {}: hash mismatch", id.short())));
+            }
+            f(out_scratch)
+        } else {
+            let plain = &sealed[start..end];
+            if plain.len() != raw_len || !self.key.verify_blob_id(plain, id) {
+                return Err(Error::Corrupt(alloc::format!("blob {}: hash mismatch", id.short())));
+            }
+            f(plain)
+        }
     }
 
     pub fn load_tree(&mut self, id: &Id) -> Result<Tree, Error> {
-        Tree::decode(&self.load_blob(id)?)
+        let mut scratch = Vec::new();
+        self.with_blob(id, &mut scratch, Tree::decode)
     }
 
     // ---- snapshots ----
@@ -373,24 +599,31 @@ impl<B: Backend> Repository<B> {
     pub(crate) fn save_snapshot(&mut self, snap: &Snapshot, rng: &mut dyn Rng) -> Result<Id, Error> {
         let sealed = self.key.seal(rng, SNAPSHOT_AAD, &snap.encode());
         let id = sha256(&sealed);
-        self.backend.put(FileKind::Snapshot, &id.to_hex(), &sealed)?;
+        let mut hex = [0u8; 64];
+        self.backend.put(FileKind::Snapshot, id.to_hex_str(&mut hex), &sealed)?;
         Ok(id)
     }
 
-    pub fn snapshot(&mut self, id: &Id) -> Result<Snapshot, Error> {
-        let sealed = self.backend.get(FileKind::Snapshot, &id.to_hex()).map_err(|e| match e {
-            Error::NotFound(_) => Error::NoSuchSnapshot(id.to_hex()),
+    fn snapshot_by_hex(&mut self, name: &str) -> Result<Snapshot, Error> {
+        let sealed = self.backend.get(FileKind::Snapshot, name).map_err(|e| match e {
+            Error::NotFound(_) => Error::NoSuchSnapshot(name.to_string()),
             e => e,
         })?;
         Snapshot::decode(&self.key.open(SNAPSHOT_AAD, &sealed, "snapshot")?)
     }
 
+    pub fn snapshot(&mut self, id: &Id) -> Result<Snapshot, Error> {
+        let mut hex = [0u8; 64];
+        self.snapshot_by_hex(id.to_hex_str(&mut hex))
+    }
+
     /// All snapshots, oldest first.
     pub fn snapshots(&mut self) -> Result<Vec<(Id, Snapshot)>, Error> {
-        let mut out = Vec::new();
-        for n in self.backend.list(FileKind::Snapshot)? {
+        let names = self.backend.list(FileKind::Snapshot)?;
+        let mut out = Vec::with_capacity(names.len());
+        for n in names {
             let id = Id::from_hex(&n).ok_or_else(|| Error::Corrupt(alloc::format!("snapshot name {n}")))?;
-            out.push((id, self.snapshot(&id)?));
+            out.push((id, self.snapshot_by_hex(&n)?));
         }
         out.sort_by(|a, b| a.1.time.cmp(&b.1.time).then(a.0.cmp(&b.0)));
         Ok(out)
@@ -456,6 +689,7 @@ impl<B: Backend> Repository<B> {
         let mut sum = RestoreSummary::default();
         let mut prog = Progress::default();
         let mut ancestors = BTreeSet::new();
+        let mut scratch = Vec::new();
         if node.name.is_empty() {
             let root_id = node.subtree.unwrap_or_default();
             ancestors.insert(root_id);
@@ -464,7 +698,7 @@ impl<B: Backend> Repository<B> {
                 if !crate::is_valid_entry_name(&n.name) {
                     return Err(Error::Corrupt(alloc::format!("invalid tree entry name: {:?}", n.name)));
                 }
-                self.restore_node(&n.name, n, sink, obs, &mut sum, &mut prog, &mut ancestors, 1)?;
+                self.restore_node(&n.name, n, sink, obs, &mut sum, &mut prog, &mut ancestors, &mut scratch, 1)?;
             }
             ancestors.remove(&root_id);
         } else {
@@ -472,7 +706,7 @@ impl<B: Backend> Repository<B> {
                 return Err(Error::Corrupt(alloc::format!("invalid tree entry name: {:?}", node.name)));
             }
             let name = node.name.clone();
-            self.restore_node(&name, &node, sink, obs, &mut sum, &mut prog, &mut ancestors, 1)?;
+            self.restore_node(&name, &node, sink, obs, &mut sum, &mut prog, &mut ancestors, &mut scratch, 1)?;
         }
         Ok(sum)
     }
@@ -487,6 +721,7 @@ impl<B: Backend> Repository<B> {
         sum: &mut RestoreSummary,
         prog: &mut Progress,
         ancestors: &mut BTreeSet<Id>,
+        scratch: &mut Vec<u8>,
         depth: usize,
     ) -> Result<(), Error> {
         if obs.cancelled() {
@@ -514,7 +749,7 @@ impl<B: Backend> Repository<B> {
                             )));
                         }
                         let child = crate::join(rel, &n.name);
-                        self.restore_node(&child, n, sink, obs, sum, prog, ancestors, depth + 1)?;
+                        self.restore_node(&child, n, sink, obs, sum, prog, ancestors, scratch, depth + 1)?;
                     }
                     Ok(())
                 })();
@@ -531,18 +766,21 @@ impl<B: Backend> Repository<B> {
                     if obs.cancelled() {
                         return Err(Error::Cancelled);
                     }
-                    let data = self.load_blob(id)?;
-                    written = written
-                        .checked_add(data.len() as u64)
-                        .ok_or_else(|| Error::Corrupt(alloc::format!("{rel}: restored size overflow")))?;
-                    if written > node.size {
-                        return Err(Error::Corrupt(alloc::format!(
-                            "{rel}: restored {written} bytes exceeds declared size {}",
-                            node.size
-                        )));
-                    }
-                    sink.write(&data)?;
-                    prog.bytes += data.len() as u64;
+                    let chunk_len = self.with_blob(id, scratch, |data| {
+                        let new_written = written
+                            .checked_add(data.len() as u64)
+                            .ok_or_else(|| Error::Corrupt(alloc::format!("{rel}: restored size overflow")))?;
+                        if new_written > node.size {
+                            return Err(Error::Corrupt(alloc::format!(
+                                "{rel}: restored {new_written} bytes exceeds declared size {}",
+                                node.size
+                            )));
+                        }
+                        sink.write(data)?;
+                        Ok(data.len() as u64)
+                    })?;
+                    written += chunk_len;
+                    prog.bytes += chunk_len;
                 }
                 if written != node.size {
                     return Err(Error::Corrupt(alloc::format!("{rel}: restored {written} of {} bytes", node.size)));
@@ -557,7 +795,8 @@ impl<B: Backend> Repository<B> {
                 sum.symlinks += 1;
             }
         }
-        prog.current = rel.to_string();
+        prog.current.clear();
+        prog.current.push_str(rel);
         obs.progress(prog);
         Ok(())
     }

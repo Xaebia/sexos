@@ -239,9 +239,27 @@ impl WasiRandom {
         if len > self.max_bytes {
             return Err(WasiError::TooLarge);
         }
-        let mut buf = alloc::vec![0u8; len];
-        self.fill_bytes(&mut buf)?;
-        Ok(buf)
+        match &mut self.source {
+            EntropySource::Deterministic(state) => {
+                let mut buf = Vec::with_capacity(len);
+                let full_chunks = len / 8;
+                for _ in 0..full_chunks {
+                    let word = splitmix64_next(state);
+                    buf.extend_from_slice(&word.to_le_bytes());
+                }
+                let rem = len % 8;
+                if rem > 0 {
+                    let word = splitmix64_next(state);
+                    buf.extend_from_slice(&word.to_le_bytes()[..rem]);
+                }
+                Ok(buf)
+            }
+            EntropySource::Hardware(plug) => {
+                let mut buf = alloc::vec![0u8; len];
+                plug(&mut buf);
+                Ok(buf)
+            }
+        }
     }
 
     /// `wasi:random/random.get-random-u64`.
@@ -348,8 +366,7 @@ impl InputStream {
             return Ok(Vec::new());
         }
         let take = max_len.min(self.buf.len());
-        let out = self.buf.drain(..take).collect();
-        Ok(out)
+        Ok(drain_deque_bulk(&mut self.buf, take))
     }
 
     /// `wasi:io/streams.input-stream.skip`: non-blocking bounded skip.
@@ -408,7 +425,7 @@ impl OutputStream {
         if data.len() > room {
             return Err(WasiError::WouldBlock);
         }
-        self.buf.extend(data.iter().copied());
+        self.buf.extend(data);
         Ok(data.len())
     }
 
@@ -423,7 +440,7 @@ impl OutputStream {
     /// Host-side drain: consumes up to `max_len` bytes written by the guest.
     pub fn drain_host_bytes(&mut self, max_len: usize) -> Vec<u8> {
         let take = max_len.min(self.buf.len());
-        self.buf.drain(..take).collect()
+        drain_deque_bulk(&mut self.buf, take)
     }
 
     /// Number of bytes currently buffered waiting for the host to drain.
@@ -545,6 +562,61 @@ pub struct OpenFile {
     pub writable: bool,
 }
 
+/// Copies `take` bytes from the front of `buf` via 1–2 bulk slice copies and advances head.
+#[inline]
+fn drain_deque_bulk(buf: &mut VecDeque<u8>, take: usize) -> Vec<u8> {
+    if take == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(take);
+    let (front, back) = buf.as_slices();
+    let n1 = take.min(front.len());
+    out.extend_from_slice(&front[..n1]);
+    let rem = take - n1;
+    if rem > 0 {
+        out.extend_from_slice(&back[..rem]);
+    }
+    buf.drain(..take);
+    out
+}
+
+/// Checks in a single byte scan whether `rel` is already a valid, normalized jailed path.
+///
+/// Returns:
+/// - `Err(WasiError::InvalidPath)` if `rel` is empty
+/// - `Err(WasiError::PathEscape)` if `rel` starts with `/` or contains `\0` or `\`
+/// - `Ok(true)` if `rel` contains no empty segments, no `.` segment, and no `..` segment
+/// - `Ok(false)` if `rel` requires segment normalization (`.`, `..`, trailing/double `/`)
+#[inline]
+fn scan_jailed_path_fast(rel: &str) -> Result<bool, WasiError> {
+    let bytes = rel.as_bytes();
+    if bytes.is_empty() {
+        return Err(WasiError::InvalidPath);
+    }
+    if bytes[0] == b'/' {
+        return Err(WasiError::PathEscape);
+    }
+    let mut needs_norm = false;
+    let mut seg_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == 0 || b == b'\\' {
+            return Err(WasiError::PathEscape);
+        }
+        if b == b'/' {
+            let seg = &bytes[seg_start..i];
+            if seg.is_empty() || seg == b"." || seg == b".." {
+                needs_norm = true;
+            }
+            seg_start = i + 1;
+        }
+    }
+    let last = &bytes[seg_start..];
+    if last.is_empty() || last == b"." || last == b".." {
+        needs_norm = true;
+    }
+    Ok(!needs_norm)
+}
+
 /// Normalizes a relative path inside a Collar-jailed preopen directory.
 ///
 /// Unconditionally rejects:
@@ -557,28 +629,61 @@ pub struct OpenFile {
 /// Collapses `.` segments and redundant `/` separators, and resolves interior
 /// `..` segments (e.g. `"a/b/../c"` -> `"a/c"`).
 pub fn normalize_jailed_path(rel: &str) -> Result<String, WasiError> {
-    if rel.is_empty() {
-        return Err(WasiError::InvalidPath);
-    }
-    let bytes = rel.as_bytes();
-    if bytes.contains(&0) || bytes[0] == b'/' || bytes.contains(&b'\\') {
-        return Err(WasiError::PathEscape);
+    if scan_jailed_path_fast(rel)? {
+        return Ok(String::from(rel));
     }
 
-    let mut stack: Vec<&str> = Vec::new();
+    let mut inline: [&str; 16] = [""; 16];
+    let mut inline_len: usize = 0;
+    let mut spill: Option<Vec<&str>> = None;
+
     for segment in rel.split('/') {
         match segment {
             "" | "." => {}
             ".." => {
-                if stack.pop().is_none() {
+                if let Some(ref mut vec) = spill {
+                    if vec.pop().is_none() {
+                        return Err(WasiError::PathEscape);
+                    }
+                } else if inline_len > 0 {
+                    inline_len -= 1;
+                } else {
                     return Err(WasiError::PathEscape);
                 }
             }
-            part => stack.push(part),
+            part => {
+                if let Some(ref mut vec) = spill {
+                    vec.push(part);
+                } else if inline_len < inline.len() {
+                    inline[inline_len] = part;
+                    inline_len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity(32);
+                    vec.extend_from_slice(&inline);
+                    vec.push(part);
+                    spill = Some(vec);
+                }
+            }
         }
     }
 
-    Ok(stack.join("/"))
+    let parts: &[&str] = match &spill {
+        Some(vec) => vec.as_slice(),
+        None => &inline[..inline_len],
+    };
+    if parts.is_empty() {
+        return Ok(String::new());
+    }
+    let total_len: usize =
+        parts.iter().map(|p| p.len()).sum::<usize>() + parts.len().saturating_sub(1);
+    let mut out = String::with_capacity(total_len);
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(part);
+    }
+    Ok(out)
 }
 
 /// Collar-jailed preopen directory backing `wasi:filesystem/preopens`.
@@ -644,6 +749,13 @@ impl WasiPreopen {
         if !self.perms.read {
             return Err(WasiError::AccessDenied);
         }
+        if scan_jailed_path_fast(rel)? {
+            return self
+                .files
+                .get(rel)
+                .map(Vec::as_slice)
+                .ok_or(WasiError::NotFound);
+        }
         let norm = normalize_jailed_path(rel)?;
         if norm.is_empty() {
             return Err(WasiError::InvalidPath);
@@ -658,6 +770,14 @@ impl WasiPreopen {
     pub fn write_file(&mut self, rel: &str, data: Vec<u8>) -> Result<(), WasiError> {
         if !self.perms.write {
             return Err(WasiError::AccessDenied);
+        }
+        if scan_jailed_path_fast(rel)? {
+            if let Some(slot) = self.files.get_mut(rel) {
+                *slot = data;
+                return Ok(());
+            }
+            self.files.insert(String::from(rel), data);
+            return Ok(());
         }
         let norm = normalize_jailed_path(rel)?;
         if norm.is_empty() {
@@ -898,9 +1018,26 @@ impl WasiCtx {
         if pollables.is_empty() {
             return Err(WasiError::InvalidArgument);
         }
-        let mut ready = Vec::new();
+        let mut ready = Vec::with_capacity(pollables.len());
+        let mut cached_now: Option<u64> = None;
         for (idx, &pid) in pollables.iter().enumerate() {
-            if self.pollable_ready(pid)? {
+            let pollable = *self.pollables.get(&pid).ok_or(WasiError::BadHandle)?;
+            let is_ready = match pollable {
+                WasiPollable::AlwaysReady => true,
+                WasiPollable::MonotonicDeadline { deadline_ns } => {
+                    let now = *cached_now.get_or_insert_with(|| self.clock.monotonic_now());
+                    now >= deadline_ns
+                }
+                WasiPollable::InputStreamReady(sid) => match self.streams.get(&sid) {
+                    Some(WasiStream::Input(s)) => s.is_ready(),
+                    _ => return Err(WasiError::BadHandle),
+                },
+                WasiPollable::OutputStreamReady(sid) => match self.streams.get(&sid) {
+                    Some(WasiStream::Output(s)) => s.is_ready(),
+                    _ => return Err(WasiError::BadHandle),
+                },
+            };
+            if is_ready {
                 ready.push(idx as u32);
             }
         }

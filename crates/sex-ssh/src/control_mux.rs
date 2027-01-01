@@ -10,6 +10,7 @@
 //! - Clean bidirectional EOF and `CHANNEL_CLOSE` teardown
 
 use crate::wire::{Reader, Writer};
+use crate::ByteQueue;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -167,7 +168,7 @@ pub struct MuxChannel {
     pub close_sent: bool,
     pub close_received: bool,
     pub exit_status: Option<u32>,
-    pending_send: VecDeque<u8>,
+    pending_send: ByteQueue,
 }
 
 impl MuxChannel {
@@ -187,7 +188,7 @@ impl MuxChannel {
             close_sent: false,
             close_received: false,
             exit_status: None,
-            pending_send: VecDeque::new(),
+            pending_send: ByteQueue::new(),
         }
     }
 
@@ -203,6 +204,7 @@ pub struct ControlMux {
     master_state: MasterState,
     channels: Vec<MuxChannel>,
     next_local_id: u32,
+    id_wrapped: bool,
     outbound: VecDeque<Vec<u8>>,
     events: VecDeque<MuxEvent>,
     last_activity_secs: u64,
@@ -220,6 +222,7 @@ impl ControlMux {
             master_state: MasterState::Active,
             channels: Vec::new(),
             next_local_id: 0,
+            id_wrapped: false,
             outbound: VecDeque::new(),
             events: VecDeque::new(),
             last_activity_secs: now_secs,
@@ -227,6 +230,17 @@ impl ControlMux {
             missed_keepalives: 0,
             idle_since_secs: Some(now_secs),
             total_channels_opened: 0,
+        }
+    }
+
+    #[inline]
+    fn find_channel(&self, local_id: u32) -> Option<usize> {
+        if self.channels.len() <= 8 || self.id_wrapped {
+            self.channels.iter().position(|c| c.local_id == local_id)
+        } else {
+            self.channels
+                .binary_search_by_key(&local_id, |c| c.local_id)
+                .ok()
         }
     }
 
@@ -243,7 +257,8 @@ impl ControlMux {
     }
 
     pub fn channel(&self, local_id: u32) -> Option<&MuxChannel> {
-        self.channels.iter().find(|c| c.local_id == local_id)
+        let idx = self.find_channel(local_id)?;
+        Some(&self.channels[idx])
     }
 
     /// Pops the next outbound RFC 4254 SSH packet payload to send on the live transport.
@@ -276,9 +291,13 @@ impl ControlMux {
         }
 
         let local_id = self.next_local_id;
-        self.next_local_id = self.next_local_id.wrapping_add(1);
+        let (next, wrapped) = self.next_local_id.overflowing_add(1);
+        self.next_local_id = next;
+        if wrapped {
+            self.id_wrapped = true;
+        }
 
-        let mut w = Writer::new();
+        let mut w = Writer::with_capacity(48);
         w.byte(SSH_MSG_CHANNEL_OPEN);
         match &kind {
             MuxChannelKind::Shell { .. }
@@ -321,17 +340,16 @@ impl ControlMux {
     pub fn send_data(
         &mut self,
         local_id: u32,
-        data: &[u8],
+        mut data: &[u8],
         now_secs: u64,
     ) -> Result<(), MuxError> {
         if self.master_state != MasterState::Active {
             return Err(MuxError::MasterClosed);
         }
         let idx = self
-            .channels
-            .iter()
-            .position(|c| c.local_id == local_id)
+            .find_channel(local_id)
             .ok_or(MuxError::UnknownChannel(local_id))?;
+        self.last_activity_secs = now_secs;
         {
             let ch = &mut self.channels[idx];
             if matches!(ch.state, MuxChannelState::Closing | MuxChannelState::Closed)
@@ -340,9 +358,32 @@ impl ControlMux {
             {
                 return Err(MuxError::ChannelNotWritable);
             }
-            ch.pending_send.extend(data.iter().copied());
+            if ch.state == MuxChannelState::Open
+                && ch.pending_send.is_empty()
+                && ch.remote_window > 0
+                && !data.is_empty()
+            {
+                if let Some(rid) = ch.remote_id {
+                    let max_chunk = (ch.remote_max_packet as usize).max(1);
+                    while !data.is_empty() && ch.remote_window > 0 {
+                        let n = data.len().min(ch.remote_window as usize).min(max_chunk);
+                        let mut pkt = Vec::with_capacity(9 + n);
+                        pkt.push(SSH_MSG_CHANNEL_DATA);
+                        pkt.extend_from_slice(&rid.to_be_bytes());
+                        pkt.extend_from_slice(&(n as u32).to_be_bytes());
+                        pkt.extend_from_slice(&data[..n]);
+                        self.outbound.push_back(pkt);
+                        ch.remote_window -= n as u32;
+                        data = &data[n..];
+                    }
+                    if !data.is_empty() {
+                        ch.pending_send.push_slice(data);
+                    }
+                    return Ok(());
+                }
+            }
+            ch.pending_send.push_slice(data);
         }
-        self.last_activity_secs = now_secs;
         self.flush_channel(idx);
         Ok(())
     }
@@ -354,9 +395,7 @@ impl ControlMux {
             return Err(MuxError::MasterClosed);
         }
         let idx = self
-            .channels
-            .iter()
-            .position(|c| c.local_id == local_id)
+            .find_channel(local_id)
             .ok_or(MuxError::UnknownChannel(local_id))?;
         self.channels[idx].eof_pending = true;
         self.last_activity_secs = now_secs;
@@ -367,9 +406,7 @@ impl ControlMux {
     /// Initiates clean RFC 4254 `SSH_MSG_CHANNEL_CLOSE` teardown for `local_id`.
     pub fn close_channel(&mut self, local_id: u32, now_secs: u64) -> Result<(), MuxError> {
         let idx = self
-            .channels
-            .iter()
-            .position(|c| c.local_id == local_id)
+            .find_channel(local_id)
             .ok_or(MuxError::UnknownChannel(local_id))?;
         let (remote_id, already_sent, already_recv) = {
             let ch = &mut self.channels[idx];
@@ -422,9 +459,7 @@ impl ControlMux {
                 let remote_window = r.u32().map_err(|_| MuxError::MalformedPacket)?;
                 let remote_max = r.u32().map_err(|_| MuxError::MalformedPacket)?;
                 let idx = self
-                    .channels
-                    .iter()
-                    .position(|c| c.local_id == local_id)
+                    .find_channel(local_id)
                     .ok_or(MuxError::UnknownChannel(local_id))?;
 
                 if self.channels[idx].close_sent {
@@ -434,9 +469,10 @@ impl ControlMux {
                     let ch = &mut self.channels[idx];
                     ch.remote_id = Some(remote_id);
                     ch.state = MuxChannelState::Closing;
-                    let mut w = Writer::new();
-                    w.byte(SSH_MSG_CHANNEL_CLOSE).u32(remote_id);
-                    self.outbound.push_back(w.finish());
+                    let mut pkt = Vec::with_capacity(5);
+                    pkt.push(SSH_MSG_CHANNEL_CLOSE);
+                    pkt.extend_from_slice(&remote_id.to_be_bytes());
+                    self.outbound.push_back(pkt);
                     return Ok(());
                 }
 
@@ -467,9 +503,7 @@ impl ControlMux {
                 let _lang = r.string().map_err(|_| MuxError::MalformedPacket)?;
                 let description = String::from_utf8_lossy(desc_bytes).into_owned();
                 let idx = self
-                    .channels
-                    .iter()
-                    .position(|c| c.local_id == local_id)
+                    .find_channel(local_id)
                     .ok_or(MuxError::UnknownChannel(local_id))?;
                 self.channels.remove(idx);
                 self.events.push_back(MuxEvent::ChannelOpenFailed {
@@ -484,9 +518,7 @@ impl ControlMux {
                 let local_id = r.u32().map_err(|_| MuxError::MalformedPacket)?;
                 let bytes_to_add = r.u32().map_err(|_| MuxError::MalformedPacket)?;
                 let idx = self
-                    .channels
-                    .iter()
-                    .position(|c| c.local_id == local_id)
+                    .find_channel(local_id)
                     .ok_or(MuxError::UnknownChannel(local_id))?;
                 self.channels[idx].remote_window =
                     self.channels[idx].remote_window.saturating_add(bytes_to_add);
@@ -500,14 +532,13 @@ impl ControlMux {
                 } else {
                     None
                 };
-                let data = r.string().map_err(|_| MuxError::MalformedPacket)?.to_vec();
+                let data_slice = r.string().map_err(|_| MuxError::MalformedPacket)?;
                 let idx = self
-                    .channels
-                    .iter()
-                    .position(|c| c.local_id == local_id)
+                    .find_channel(local_id)
                     .ok_or(MuxError::UnknownChannel(local_id))?;
 
-                let data_len = u32::try_from(data.len()).map_err(|_| MuxError::WindowExceeded)?;
+                let data_len =
+                    u32::try_from(data_slice.len()).map_err(|_| MuxError::WindowExceeded)?;
                 let ch = &mut self.channels[idx];
                 if data_len > ch.local_window {
                     return Err(MuxError::WindowExceeded);
@@ -515,24 +546,22 @@ impl ControlMux {
                 ch.local_window -= data_len;
 
                 // Replenish receive window when it drops to or below half.
-                let mut adjust_packet: Option<Vec<u8>> = None;
                 if ch.local_window <= ch.local_window_initial / 2 && !ch.close_sent {
                     if let Some(rid) = ch.remote_id {
                         let add = ch.local_window_initial - ch.local_window;
                         if add > 0 {
                             ch.local_window = ch.local_window_initial;
-                            let mut w = Writer::new();
-                            w.byte(SSH_MSG_CHANNEL_WINDOW_ADJUST).u32(rid).u32(add);
-                            adjust_packet = Some(w.finish());
+                            let mut pkt = Vec::with_capacity(9);
+                            pkt.push(SSH_MSG_CHANNEL_WINDOW_ADJUST);
+                            pkt.extend_from_slice(&rid.to_be_bytes());
+                            pkt.extend_from_slice(&add.to_be_bytes());
+                            self.outbound.push_back(pkt);
                         }
                     }
                 }
-                if let Some(pkt) = adjust_packet {
-                    self.outbound.push_back(pkt);
-                }
                 self.events.push_back(MuxEvent::Data {
                     local_id,
-                    data,
+                    data: data_slice.to_vec(),
                     extended_type,
                 });
                 Ok(())
@@ -540,9 +569,7 @@ impl ControlMux {
             SSH_MSG_CHANNEL_EOF => {
                 let local_id = r.u32().map_err(|_| MuxError::MalformedPacket)?;
                 let idx = self
-                    .channels
-                    .iter()
-                    .position(|c| c.local_id == local_id)
+                    .find_channel(local_id)
                     .ok_or(MuxError::UnknownChannel(local_id))?;
                 self.channels[idx].eof_received = true;
                 self.events.push_back(MuxEvent::ChannelEof { local_id });
@@ -551,9 +578,7 @@ impl ControlMux {
             SSH_MSG_CHANNEL_CLOSE => {
                 let local_id = r.u32().map_err(|_| MuxError::MalformedPacket)?;
                 let idx = self
-                    .channels
-                    .iter()
-                    .position(|c| c.local_id == local_id)
+                    .find_channel(local_id)
                     .ok_or(MuxError::UnknownChannel(local_id))?;
                 let (remote_id, need_reciprocal) = {
                     let ch = &mut self.channels[idx];
@@ -565,9 +590,10 @@ impl ControlMux {
                 };
                 if need_reciprocal {
                     if let Some(rid) = remote_id {
-                        let mut w = Writer::new();
-                        w.byte(SSH_MSG_CHANNEL_CLOSE).u32(rid);
-                        self.outbound.push_back(w.finish());
+                        let mut pkt = Vec::with_capacity(5);
+                        pkt.push(SSH_MSG_CHANNEL_CLOSE);
+                        pkt.extend_from_slice(&rid.to_be_bytes());
+                        self.outbound.push_back(pkt);
                     }
                 }
                 self.channels.remove(idx);
@@ -580,9 +606,7 @@ impl ControlMux {
                 let req_type = r.string().map_err(|_| MuxError::MalformedPacket)?;
                 let want_reply = r.bool().map_err(|_| MuxError::MalformedPacket)?;
                 let idx = self
-                    .channels
-                    .iter()
-                    .position(|c| c.local_id == local_id)
+                    .find_channel(local_id)
                     .ok_or(MuxError::UnknownChannel(local_id))?;
                 let remote_id = self.channels[idx].remote_id;
                 if req_type == b"exit-status" {
@@ -593,9 +617,10 @@ impl ControlMux {
                 }
                 if want_reply {
                     if let Some(rid) = remote_id {
-                        let mut w = Writer::new();
-                        w.byte(SSH_MSG_CHANNEL_FAILURE).u32(rid);
-                        self.outbound.push_back(w.finish());
+                        let mut pkt = Vec::with_capacity(5);
+                        pkt.push(SSH_MSG_CHANNEL_FAILURE);
+                        pkt.extend_from_slice(&rid.to_be_bytes());
+                        self.outbound.push_back(pkt);
                     }
                 }
                 Ok(())
@@ -707,37 +732,35 @@ impl ControlMux {
     }
 
     fn flush_channel(&mut self, idx: usize) {
-        let mut to_emit = Vec::new();
-        {
-            let ch = &mut self.channels[idx];
-            if ch.state != MuxChannelState::Open {
-                return;
-            }
-            let Some(rid) = ch.remote_id else { return };
-            let max_chunk = (ch.remote_max_packet as usize).max(1);
-
-            while !ch.pending_send.is_empty() && ch.remote_window > 0 {
-                let n = ch
-                    .pending_send
-                    .len()
-                    .min(ch.remote_window as usize)
-                    .min(max_chunk);
-                let chunk: Vec<u8> = ch.pending_send.drain(..n).collect();
-                ch.remote_window -= n as u32;
-                let mut w = Writer::new();
-                w.byte(SSH_MSG_CHANNEL_DATA).u32(rid).string(&chunk);
-                to_emit.push(w.finish());
-            }
-
-            if ch.eof_pending && !ch.eof_sent && ch.pending_send.is_empty() {
-                ch.eof_sent = true;
-                ch.eof_pending = false;
-                let mut w = Writer::new();
-                w.byte(SSH_MSG_CHANNEL_EOF).u32(rid);
-                to_emit.push(w.finish());
-            }
+        let ch = &mut self.channels[idx];
+        if ch.state != MuxChannelState::Open {
+            return;
         }
-        for pkt in to_emit {
+        let Some(rid) = ch.remote_id else { return };
+        let max_chunk = (ch.remote_max_packet as usize).max(1);
+
+        while !ch.pending_send.is_empty() && ch.remote_window > 0 {
+            let n = ch
+                .pending_send
+                .len()
+                .min(ch.remote_window as usize)
+                .min(max_chunk);
+            let mut pkt = Vec::with_capacity(9 + n);
+            pkt.push(SSH_MSG_CHANNEL_DATA);
+            pkt.extend_from_slice(&rid.to_be_bytes());
+            pkt.extend_from_slice(&(n as u32).to_be_bytes());
+            pkt.extend_from_slice(&ch.pending_send.as_slice()[..n]);
+            ch.pending_send.consume(n);
+            ch.remote_window -= n as u32;
+            self.outbound.push_back(pkt);
+        }
+
+        if ch.eof_pending && !ch.eof_sent && ch.pending_send.is_empty() {
+            ch.eof_sent = true;
+            ch.eof_pending = false;
+            let mut pkt = Vec::with_capacity(5);
+            pkt.push(SSH_MSG_CHANNEL_EOF);
+            pkt.extend_from_slice(&rid.to_be_bytes());
             self.outbound.push_back(pkt);
         }
     }

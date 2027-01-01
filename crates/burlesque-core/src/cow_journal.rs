@@ -945,7 +945,7 @@ impl CoWSlideJournal {
                 }
             }
         }
-        self.commits.iter().position(|c| c.tx_id == tx_id)
+        self.commits.binary_search_by_key(&tx_id, |c| c.tx_id).ok()
     }
 
     fn verify_chain_links(&self, up_to_pos: usize) -> Result<(), JournalError> {

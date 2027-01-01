@@ -72,12 +72,13 @@ pub fn draw_with(canvas: &mut Canvas, look: Look, title: &str, message: &str, bu
     let mut right = x + card_w - pad;
     let mut placed = Vec::with_capacity(buttons.len());
     for (i, label) in buttons.iter().enumerate().rev() {
-        let bw = (pen.measure(label) + 32).max(84);
+        let lw = pen.measure(label);
+        let bw = (lw + 32).max(84);
         let bx = right - bw;
         let primary = i == default;
         canvas.fill(bx, by, bw, button_h, if primary { ACCENT } else { BUTTON });
         if !primary { canvas.frame(bx, by, bw, button_h, EDGE); }
-        let tx = bx + (bw - pen.measure(label)) / 2;
+        let tx = bx + (bw - lw) / 2;
         pen.text(canvas, tx, by + (button_h - lh) / 2 + 1, label, if primary { ON_ACCENT } else { INK }, None);
         placed.push((bx, by, bw, button_h));
         right = bx - 8;
@@ -87,13 +88,31 @@ pub fn draw_with(canvas: &mut Canvas, look: Look, title: &str, message: &str, bu
 }
 
 /// `text` broken into lines no wider than `width`, at spaces and at its own newlines.
+/// Uses exact 24.8 fixed-point advance accumulation in O(N) with zero candidate allocations.
 fn wrap(pen: &mut Pen, text: &str, width: i32) -> Vec<alloc::string::String> {
     let mut out = Vec::new();
+    let space_fp = i64::from(pen.advance_of(' '));
     for para in text.split('\n') {
         let mut line = alloc::string::String::new();
+        let mut line_fp = 0i64;
         for word in para.split(' ') {
-            let candidate = if line.is_empty() { alloc::string::String::from(word) } else { alloc::format!("{line} {word}") };
-            if !line.is_empty() && pen.measure(&candidate) > width { out.push(core::mem::take(&mut line)); line.push_str(word); } else { line = candidate; }
+            let word_fp = pen.measure_fp(word);
+            if line.is_empty() {
+                line.push_str(word);
+                line_fp = word_fp;
+            } else {
+                let cand_fp = line_fp + space_fp + word_fp;
+                let cand_px = (cand_fp / 256).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                if cand_px > width {
+                    out.push(core::mem::take(&mut line));
+                    line.push_str(word);
+                    line_fp = word_fp;
+                } else {
+                    line.push(' ');
+                    line.push_str(word);
+                    line_fp = cand_fp;
+                }
+            }
         }
         out.push(line);
     }

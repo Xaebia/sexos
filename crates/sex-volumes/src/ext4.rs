@@ -114,6 +114,7 @@ impl Ext4 {
         let bytes = blocks.checked_mul(bs).ok_or(Error::Corrupt)?;
         if bytes > disk.sectors().saturating_mul(crate::SECTOR as u64) { return Err(Error::Corrupt); }
         let groups = (blocks - first_block).div_ceil(blocks_per_group);
+        if groups > (1 << 20) { return Err(Error::Corrupt); }
         let groups_len = usize::try_from(groups).map_err(|_| Error::Corrupt)?;
         if inodes as u64 > groups.saturating_mul(inodes_per_group as u64) { return Err(Error::Corrupt); }
         let desc_size = if wide { le16(&sb, 0xFE) as usize } else { 32 };
@@ -139,10 +140,13 @@ impl Ext4 {
         Ok(v)
     }
 
-    fn block(&self, disk: &mut dyn Disk, n: u64) -> Result<Vec<u8>> {
+    fn block_into(&self, disk: &mut dyn Disk, n: u64, buf: &mut [u8]) -> Result<()> {
         if n == 0 || n >= self.blocks { return Err(Error::Corrupt); }
+        read_bytes(disk, n * self.bs, buf)
+    }
+    fn block(&self, disk: &mut dyn Disk, n: u64) -> Result<Vec<u8>> {
         let mut b = vec![0u8; self.bs as usize];
-        read_bytes(disk, n * self.bs, &mut b)?;
+        self.block_into(disk, n, &mut b)?;
         Ok(b)
     }
     fn cached<'c>(&self, disk: &mut dyn Disk, cache: &'c mut Cache, n: u64) -> Result<&'c [u8]> {
@@ -176,7 +180,9 @@ impl Ext4 {
     fn desc_block(&self, g: u64) -> u64 {
         let per = self.bs / self.desc_size as u64;
         let meta = g / per;
-        if self.incompat & INCOMPAT_META_BG == 0 || meta < self.first_meta_bg { return self.first_block + 1 + meta; }
+        if self.incompat & INCOMPAT_META_BG == 0 || meta < self.first_meta_bg {
+            return self.first_block.saturating_add(1).saturating_add(meta);
+        }
         let lead = meta * per;
         self.first_block
             .saturating_add(lead.saturating_mul(self.blocks_per_group))
@@ -224,36 +230,39 @@ impl Ext4 {
     }
     fn extent(&self, disk: &mut dyn Disk, cache: &mut Cache, root: &[u8], lblk: u64) -> Result<(Option<u64>, u64)> {
         if lblk > u32::MAX as u64 { return Ok((None, u64::MAX)); }
-        let mut node: Vec<u8> = root.to_vec();
+        let mut child_blk: Option<u64> = None;
         let mut limit = 1u64 << 32; // first block past this subtree's last entry
         let mut want = None;
         for _ in 0..8 {
-            if node.len() < 12 || le16(&node, 0) != 0xF30A { return Err(Error::Corrupt); }
-            let (n, depth) = (le16(&node, 2) as usize, le16(&node, 6));
+            let node: &[u8] = match child_blk {
+                None => root,
+                Some(blk) => self.cached(disk, cache, blk)?,
+            };
+            if node.len() < 12 || le16(node, 0) != 0xF30A { return Err(Error::Corrupt); }
+            let (n, depth) = (le16(node, 2) as usize, le16(node, 6));
             if want.is_some_and(|d| d != depth) || n.checked_mul(12).and_then(|x| 12usize.checked_add(x)).is_none_or(|end| end > node.len()) { return Err(Error::Corrupt); }
-            let start = |i: usize| le32(&node, 12 + i * 12) as u64;
+            let start = |i: usize| le32(node, 12 + i * 12) as u64;
             if depth == 0 {
-                let Some(i) = extent_pos(&node, n, lblk) else {
+                let Some(i) = extent_pos(node, n, lblk) else {
                     return Ok((None, (if n == 0 { limit } else { start(0) }).saturating_sub(lblk).max(1)));
                 };
                 let e = 12 + i * 12;
-                let (first, raw_len) = (start(i), le16(&node, e + 4) as u64);
+                let (first, raw_len) = (start(i), le16(node, e + 4) as u64);
                 let (len, unwritten) = if raw_len > 32768 { (raw_len - 32768, true) } else { (raw_len, false) };
                 let end = first.saturating_add(len);
                 if lblk < end {
-                    let phys = ((le16(&node, e + 6) as u64) << 32 | le32(&node, e + 8) as u64).checked_add(lblk - first).ok_or(Error::Corrupt)?;
+                    let phys = ((le16(node, e + 6) as u64) << 32 | le32(node, e + 8) as u64).checked_add(lblk - first).ok_or(Error::Corrupt)?;
                     return Ok((if unwritten { None } else { Some(phys) }, end - lblk));
                 }
                 let next = if i + 1 < n { start(i + 1) } else { limit };
                 return Ok((None, next.saturating_sub(lblk).max(1)));
             }
-            let Some(i) = extent_pos(&node, n, lblk) else {
+            let Some(i) = extent_pos(node, n, lblk) else {
                 return Ok((None, (if n == 0 { limit } else { start(0) }).saturating_sub(lblk).max(1)));
             };
             if i + 1 < n { limit = limit.min(start(i + 1)); }
             let e = 12 + i * 12;
-            let child = (le16(&node, e + 8) as u64) << 32 | le32(&node, e + 4) as u64;
-            node = self.cached(disk, cache, child)?.to_vec();
+            child_blk = Some((le16(node, e + 8) as u64) << 32 | le32(node, e + 4) as u64);
             want = Some(depth - 1);
         }
         Err(Error::Corrupt)
@@ -311,8 +320,9 @@ impl Ext4 {
     /// within the file's size.
     fn read_data(&self, disk: &mut dyn Disk, ino: &Inode, offset: u64, buf: &mut [u8]) -> Result<()> {
         let fast_link = ino.kind() == S_IFLNK && ino.flags & (FL_EXTENTS | FL_INLINE) == 0 && ino.size < 60;
-        if ino.flags & FL_INLINE != 0 || fast_link {
-            let data = if fast_link { ino.iblock().to_vec() } else { self.inline(ino)? };
+        if fast_link || ino.flags & FL_INLINE != 0 {
+            let owned;
+            let data: &[u8] = if fast_link { ino.iblock() } else { owned = self.inline(ino)?; &owned };
             let start = usize::try_from(offset).unwrap_or(data.len()).min(data.len());
             let take = (data.len() - start).min(buf.len());
             buf[..take].copy_from_slice(&data[start..start + take]);
@@ -355,12 +365,13 @@ impl Ext4 {
             return Ok(out);
         }
         let mut cache = Cache::default();
+        let mut buf = vec![0u8; self.bs as usize];
         let (count, mut lblk) = (dir.size.div_ceil(self.bs), 0);
         while lblk < count {
             let (phys, run) = self.map(disk, &mut cache, dir, lblk)?;
             if let Some(p) = phys {
-                let b = self.block(disk, p)?;
-                self.dirents(&b, &mut out)?;
+                self.block_into(disk, p, &mut buf)?;
+                self.dirents(&buf, &mut out)?;
                 lblk += 1;
             } else {
                 if run == 0 { return Err(Error::Corrupt); }
@@ -369,7 +380,10 @@ impl Ext4 {
         }
         Ok(out)
     }
-    fn dirents(&self, b: &[u8], out: &mut Vec<(u32, Vec<u8>)>) -> Result<()> {
+    fn scan_dirents<F>(&self, b: &[u8], mut f: F) -> Result<bool>
+    where
+        F: FnMut(u32, &[u8]) -> bool,
+    {
         let mut at = 0;
         while at + 8 <= b.len() {
             let raw = le16(b, at + 4) as usize;
@@ -379,10 +393,81 @@ impl Ext4 {
             let len = if self.incompat & INCOMPAT_FILETYPE != 0 { b[at + 6] as usize } else { le16(b, at + 6) as usize };
             if rec < 8 || at.checked_add(rec).is_none_or(|end| end > b.len()) || 8 + len > rec { return Err(Error::Corrupt); }
             let (ino, name) = (le32(b, at), &b[at + 8..at + 8 + len]);
-            if ino != 0 && name != b"." && name != b".." { out.push((ino, name.to_vec())); }
+            if ino != 0 && name != b"." && name != b".." && f(ino, name) {
+                return Ok(true);
+            }
             at += rec;
         }
+        Ok(false)
+    }
+    fn dirents(&self, b: &[u8], out: &mut Vec<(u32, Vec<u8>)>) -> Result<()> {
+        self.scan_dirents(b, |ino, name| {
+            out.push((ino, name.to_vec()));
+            false
+        })?;
         Ok(())
+    }
+    /// Finds one directory entry by name without allocating or reading later blocks.
+    fn find_entry(&self, disk: &mut dyn Disk, dir: &Inode, target: &[u8]) -> Result<Option<u32>> {
+        if dir.flags & FL_ENCRYPT != 0 { return Err(Error::Unsupported); }
+        let mut found = None;
+        if dir.flags & FL_INLINE != 0 {
+            let data = self.inline(dir)?;
+            if !self.scan_dirents(&data[4..60], |ino, name| {
+                if name == target { found = Some(ino); true } else { false }
+            })? {
+                self.scan_dirents(&data[60..], |ino, name| {
+                    if name == target { found = Some(ino); true } else { false }
+                })?;
+            }
+            return Ok(found);
+        }
+        let mut cache = Cache::default();
+        let mut buf = vec![0u8; self.bs as usize];
+        let (count, mut lblk) = (dir.size.div_ceil(self.bs), 0);
+        while lblk < count {
+            let (phys, run) = self.map(disk, &mut cache, dir, lblk)?;
+            if let Some(p) = phys {
+                self.block_into(disk, p, &mut buf)?;
+                if self.scan_dirents(&buf, |ino, name| {
+                    if name == target { found = Some(ino); true } else { false }
+                })? {
+                    return Ok(found);
+                }
+                lblk += 1;
+            } else {
+                if run == 0 { return Err(Error::Corrupt); }
+                lblk = lblk.saturating_add(run);
+            }
+        }
+        Ok(None)
+    }
+    /// Returns true iff `dir` has no live entries other than `.` and `..`.
+    fn dir_is_empty(&self, disk: &mut dyn Disk, dir: &Inode) -> Result<bool> {
+        if dir.flags & FL_ENCRYPT != 0 { return Err(Error::Unsupported); }
+        if dir.flags & FL_INLINE != 0 {
+            let data = self.inline(dir)?;
+            let has = self.scan_dirents(&data[4..60], |_, _| true)?
+                || self.scan_dirents(&data[60..], |_, _| true)?;
+            return Ok(!has);
+        }
+        let mut cache = Cache::default();
+        let mut buf = vec![0u8; self.bs as usize];
+        let (count, mut lblk) = (dir.size.div_ceil(self.bs), 0);
+        while lblk < count {
+            let (phys, run) = self.map(disk, &mut cache, dir, lblk)?;
+            if let Some(p) = phys {
+                self.block_into(disk, p, &mut buf)?;
+                if self.scan_dirents(&buf, |_, _| true)? {
+                    return Ok(false);
+                }
+                lblk += 1;
+            } else {
+                if run == 0 { return Err(Error::Corrupt); }
+                lblk = lblk.saturating_add(run);
+            }
+        }
+        Ok(true)
     }
 
     /// Follows `path` from the root directory.
@@ -394,7 +479,7 @@ impl Ext4 {
         let (mut no, mut cur) = (ROOT, self.inode(disk, ROOT)?);
         for part in parts {
             match cur.kind() { S_IFDIR => {}, S_IFLNK => return Err(Error::Unsupported), _ => return Err(Error::NotDir) }
-            no = self.entries(disk, &cur)?.into_iter().find(|e| e.1 == *part).ok_or(Error::NotFound)?.0;
+            no = self.find_entry(disk, &cur, part)?.ok_or(Error::NotFound)?;
             cur = self.inode(disk, no)?;
         }
         Ok((no, cur))

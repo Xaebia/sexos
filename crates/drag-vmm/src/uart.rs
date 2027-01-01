@@ -6,12 +6,11 @@
 //! RBR. Interrupts: THR-empty and received-data, as IER enables them; `irq` says
 //! whether the line is raised. The scratch, modem and FIFO registers keep what the
 //! guest writes, as Linux's 8250 probe expects (it identifies a 16550A by them).
-use alloc::collections::VecDeque;
-
 pub const COM1: u16 = 0x3F8;
 pub const IRQ: u8 = 4;
-/// Most received bytes held for the guest.
+/// Most received bytes held for the guest (power of two for mask indexing).
 const RX_MAX: usize = 1024;
+const RX_MASK: usize = RX_MAX - 1;
 
 const IER_RX: u8 = 1;
 const IER_THRE: u8 = 2;
@@ -21,9 +20,60 @@ const LSR_DR: u8 = 1;
 const LSR_THRE: u8 = 0x20;
 const LSR_TEMT: u8 = 0x40;
 
+struct RxRing {
+    buf: [u8; RX_MAX],
+    head: u16,
+    len: u16,
+}
+
+impl RxRing {
+    const fn new() -> Self {
+        Self { buf: [0; RX_MAX], head: 0, len: 0 }
+    }
+    #[cfg(test)]
+    #[inline]
+    fn len(&self) -> usize { self.len as usize }
+    #[inline(always)]
+    fn is_empty(&self) -> bool { self.len == 0 }
+    #[inline(always)]
+    fn clear(&mut self) { self.head = 0; self.len = 0; }
+    #[inline]
+    fn push_one(&mut self, b: u8) {
+        let len = self.len as usize;
+        if len < RX_MAX {
+            let tail = (self.head as usize + len) & RX_MASK;
+            self.buf[tail] = b;
+            self.len = (len + 1) as u16;
+        }
+    }
+    #[inline]
+    fn push_slice(&mut self, bytes: &[u8]) {
+        let len = self.len as usize;
+        let room = RX_MAX - len;
+        let n = bytes.len().min(room);
+        if n == 0 { return; }
+        let tail = (self.head as usize + len) & RX_MASK;
+        let first = n.min(RX_MAX - tail);
+        self.buf[tail..tail + first].copy_from_slice(&bytes[..first]);
+        let rem = n - first;
+        if rem > 0 {
+            self.buf[..rem].copy_from_slice(&bytes[first..n]);
+        }
+        self.len = (len + n) as u16;
+    }
+    #[inline(always)]
+    fn pop_front(&mut self) -> Option<u8> {
+        if self.len == 0 { return None; }
+        let b = self.buf[self.head as usize];
+        self.head = ((self.head as usize + 1) & RX_MASK) as u16;
+        self.len -= 1;
+        Some(b)
+    }
+}
+
 pub struct Uart {
     ier: u8, lcr: u8, mcr: u8, scr: u8, fcr: u8, dll: u8, dlm: u8,
-    rx: VecDeque<u8>,
+    rx: RxRing,
     /// A THR-empty interrupt is owed (set on a THR write or IER enabling it, cleared
     /// when the guest reads IIR reporting it).
     thre_pending: bool,
@@ -33,17 +83,31 @@ impl Default for Uart { fn default() -> Self { Self::new() } }
 
 impl Uart {
     pub fn new() -> Uart {
-        Uart { ier: 0, lcr: 3, mcr: 0, scr: 0, fcr: 0, dll: 1, dlm: 0, rx: VecDeque::new(), thre_pending: false }
+        Uart { ier: 0, lcr: 3, mcr: 0, scr: 0, fcr: 0, dll: 1, dlm: 0, rx: RxRing::new(), thre_pending: false }
     }
 
     /// Queues bytes for the guest to read (keyboard input, later). Drops what does not fit.
+    #[inline]
     pub fn receive(&mut self, bytes: &[u8]) {
-        for &b in bytes { if self.rx.len() < RX_MAX { self.rx.push_back(b); } }
+        self.rx.push_slice(bytes);
     }
 
     /// The interrupt line (IRQ 4) is raised.
-    pub fn irq(&self) -> bool { self.iir() & 1 == 0 && self.mcr & 0x08 != 0 }
+    #[inline]
+    pub fn irq(&self) -> bool {
+        if self.mcr & 0x08 == 0 || self.ier & (IER_RX | IER_THRE) == 0 { return false; }
+        (self.ier & IER_RX != 0 && !self.rx.is_empty()) || (self.ier & IER_THRE != 0 && self.thre_pending)
+    }
 
+    #[inline]
+    pub(crate) fn can_tx_direct(&self) -> bool {
+        (self.lcr & LCR_DLAB) == 0 && (self.mcr & MCR_LOOP) == 0
+    }
+
+    #[inline]
+    pub(crate) fn mark_thre(&mut self) { self.thre_pending = true; }
+
+    #[inline]
     fn iir(&self) -> u8 {
         let fifo = if self.fcr & 1 != 0 { 0xC0 } else { 0 };
         if self.ier & IER_RX != 0 && !self.rx.is_empty() { return fifo | 0x04; }
@@ -52,6 +116,7 @@ impl Uart {
     }
 
     /// A guest read of `offset` (0..=7).
+    #[inline]
     pub fn read(&mut self, offset: u16) -> u8 {
         match offset & 7 {
             0 if self.lcr & LCR_DLAB != 0 => self.dll,
@@ -80,13 +145,14 @@ impl Uart {
     }
 
     /// A guest write of `value` to `offset`. Returns the byte transmitted, if any.
+    #[inline]
     pub fn write(&mut self, offset: u16, value: u8) -> Option<u8> {
         match offset & 7 {
             0 if self.lcr & LCR_DLAB != 0 => self.dll = value,
             0 => {
                 self.thre_pending = true;
                 if self.mcr & MCR_LOOP != 0 {
-                    self.receive(&[value]);
+                    self.rx.push_one(value);
                     return None;
                 }
                 return Some(value);
@@ -119,6 +185,7 @@ impl LineBuffer {
     /// Adds a byte; returns a finished line (without the newline). Control bytes other
     /// than newline are dropped, and non-ASCII shows as '?', so a guest can not forge
     /// the VMM's own log lines across a line break or with escape sequences.
+    #[inline]
     pub fn push(&mut self, b: u8) -> Option<&[u8]> {
         match b {
             b'\n' => { let n = core::mem::take(&mut self.len); Some(&self.line[..n]) }
@@ -128,6 +195,26 @@ impl LineBuffer {
                 self.line[self.len] = if b < 0x80 { b } else { b'?' };
                 self.len += 1;
                 None
+            }
+        }
+    }
+    /// Feeds a slice of bytes without per-byte port dispatch overhead.
+    #[inline]
+    pub(crate) fn push_bytes(&mut self, bytes: &[u8], mut on_line: impl FnMut(&[u8])) {
+        for &b in bytes {
+            if (0x20..0x7F).contains(&b) {
+                if self.len < LINE_MAX {
+                    self.line[self.len] = b;
+                    self.len += 1;
+                }
+            } else if b == b'\n' {
+                let n = core::mem::take(&mut self.len);
+                on_line(&self.line[..n]);
+            } else if b >= 0x80 {
+                if self.len < LINE_MAX {
+                    self.line[self.len] = b'?';
+                    self.len += 1;
+                }
             }
         }
     }

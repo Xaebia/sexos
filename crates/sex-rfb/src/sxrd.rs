@@ -105,7 +105,19 @@ const _: () = assert!(SXP_HEADER_LEN == 32);
 #[inline]
 pub const fn fnv1a64_update(mut state: u64, bytes: &[u8]) -> u64 {
     let mut i = 0;
-    while i < bytes.len() {
+    let len = bytes.len();
+    while i + 4 <= len {
+        state ^= bytes[i] as u64;
+        state = state.wrapping_mul(FNV1A64_PRIME);
+        state ^= bytes[i + 1] as u64;
+        state = state.wrapping_mul(FNV1A64_PRIME);
+        state ^= bytes[i + 2] as u64;
+        state = state.wrapping_mul(FNV1A64_PRIME);
+        state ^= bytes[i + 3] as u64;
+        state = state.wrapping_mul(FNV1A64_PRIME);
+        i += 4;
+    }
+    while i < len {
         state ^= bytes[i] as u64;
         state = state.wrapping_mul(FNV1A64_PRIME);
         i += 1;
@@ -233,12 +245,216 @@ fn quality_channel_mask(quality_level: u8) -> u8 {
 }
 
 #[inline]
-fn quantize_rgba(px: [u8; 4], mask: u8) -> [u8; 4] {
-    if mask == 0xFF {
-        px
-    } else {
-        [px[0] & mask, px[1] & mask, px[2] & mask, px[3]]
+fn read_px32(pixels: &[u8], idx: usize) -> u32 {
+    let off = idx * 4;
+    u32::from_ne_bytes([pixels[off], pixels[off + 1], pixels[off + 2], pixels[off + 3]])
+}
+
+#[inline]
+fn fill_rgba_pattern(dst: &mut [u8], px: [u8; 4]) {
+    if dst.len() <= 16 {
+        for chunk in dst.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&px);
+        }
+        return;
     }
+    let pat = [
+        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3],
+        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3],
+        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3],
+        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3],
+    ];
+    let mut chunks = dst.chunks_exact_mut(32);
+    for chunk in chunks.by_ref() {
+        chunk.copy_from_slice(&pat);
+    }
+    for chunk in chunks.into_remainder().chunks_exact_mut(4) {
+        chunk.copy_from_slice(&px);
+    }
+}
+
+/// Bulk converts packed RGBA8888 bytes into `0x00RRGGBB` `u32` pixels (4-pixel SWAR/SIMD).
+#[inline]
+fn blit_rgba_row_to_rgb32(src: &[u8], dst: &mut [u32]) {
+    debug_assert_eq!(src.len(), dst.len() * 4);
+    let mut s_chunks = src.chunks_exact(16);
+    let mut d_chunks = dst.chunks_exact_mut(4);
+    for (s, d) in s_chunks.by_ref().zip(d_chunks.by_ref()) {
+        d[0] = u32::from_be_bytes([s[0], s[1], s[2], s[3]]) >> 8;
+        d[1] = u32::from_be_bytes([s[4], s[5], s[6], s[7]]) >> 8;
+        d[2] = u32::from_be_bytes([s[8], s[9], s[10], s[11]]) >> 8;
+        d[3] = u32::from_be_bytes([s[12], s[13], s[14], s[15]]) >> 8;
+    }
+    for (s, d) in s_chunks
+        .remainder()
+        .chunks_exact(4)
+        .zip(d_chunks.into_remainder().iter_mut())
+    {
+        *d = u32::from_be_bytes([s[0], s[1], s[2], s[3]]) >> 8;
+    }
+}
+
+/// Bulk XORs `src` into `dst` (RGBA8888) and simultaneously blits `0x00RRGGBB` into `fb_dst`.
+#[inline]
+fn xor_rgba_row_and_blit(dst: &mut [u8], src: &[u8], fb_dst: &mut [u32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    debug_assert_eq!(dst.len(), fb_dst.len() * 4);
+    let mut d_chunks = dst.chunks_exact_mut(16);
+    let mut s_chunks = src.chunks_exact(16);
+    let mut f_chunks = fb_dst.chunks_exact_mut(4);
+    for ((d, s), f) in d_chunks.by_ref().zip(s_chunks.by_ref()).zip(f_chunks.by_ref()) {
+        let v0 = u32::from_ne_bytes([d[0], d[1], d[2], d[3]])
+            ^ u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+        let v1 = u32::from_ne_bytes([d[4], d[5], d[6], d[7]])
+            ^ u32::from_ne_bytes([s[4], s[5], s[6], s[7]]);
+        let v2 = u32::from_ne_bytes([d[8], d[9], d[10], d[11]])
+            ^ u32::from_ne_bytes([s[8], s[9], s[10], s[11]]);
+        let v3 = u32::from_ne_bytes([d[12], d[13], d[14], d[15]])
+            ^ u32::from_ne_bytes([s[12], s[13], s[14], s[15]]);
+        d[0..4].copy_from_slice(&v0.to_ne_bytes());
+        d[4..8].copy_from_slice(&v1.to_ne_bytes());
+        d[8..12].copy_from_slice(&v2.to_ne_bytes());
+        d[12..16].copy_from_slice(&v3.to_ne_bytes());
+        f[0] = v0.to_be() >> 8;
+        f[1] = v1.to_be() >> 8;
+        f[2] = v2.to_be() >> 8;
+        f[3] = v3.to_be() >> 8;
+    }
+    for ((d, s), f) in d_chunks
+        .into_remainder()
+        .chunks_exact_mut(4)
+        .zip(s_chunks.remainder().chunks_exact(4))
+        .zip(f_chunks.into_remainder().iter_mut())
+    {
+        let v = u32::from_ne_bytes([d[0], d[1], d[2], d[3]])
+            ^ u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+        d.copy_from_slice(&v.to_ne_bytes());
+        *f = v.to_be() >> 8;
+    }
+}
+
+/// Bulk XORs `src` into `dst` (RGBA8888) using 32-byte / 8-byte `u64` SWAR.
+#[inline]
+fn xor_rgba_row_only(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let mut d32 = dst.chunks_exact_mut(32);
+    let mut s32 = src.chunks_exact(32);
+    for (d, s) in d32.by_ref().zip(s32.by_ref()) {
+        for off in [0usize, 8, 16, 24] {
+            let v = u64::from_ne_bytes(d[off..off + 8].try_into().unwrap())
+                ^ u64::from_ne_bytes(s[off..off + 8].try_into().unwrap());
+            d[off..off + 8].copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+    let mut d8 = d32.into_remainder().chunks_exact_mut(8);
+    let mut s8 = s32.remainder().chunks_exact(8);
+    for (d, s) in d8.by_ref().zip(s8.by_ref()) {
+        let v = u64::from_ne_bytes(d.try_into().unwrap()) ^ u64::from_ne_bytes(s.try_into().unwrap());
+        d.copy_from_slice(&v.to_ne_bytes());
+    }
+    for (d, &s) in d8.into_remainder().iter_mut().zip(s8.remainder().iter()) {
+        *d ^= s;
+    }
+}
+
+/// Bulk XORs a constant 4-byte pixel `px32` into `dst` (and blits into `fb_dst` when present).
+#[inline]
+fn xor_rgba_const_row(dst: &mut [u8], px32: u32, fb_dst: Option<&mut [u32]>) {
+    if let Some(fb) = fb_dst {
+        let mut d_chunks = dst.chunks_exact_mut(16);
+        let mut f_chunks = fb.chunks_exact_mut(4);
+        for (d, f) in d_chunks.by_ref().zip(f_chunks.by_ref()) {
+            let v0 = u32::from_ne_bytes([d[0], d[1], d[2], d[3]]) ^ px32;
+            let v1 = u32::from_ne_bytes([d[4], d[5], d[6], d[7]]) ^ px32;
+            let v2 = u32::from_ne_bytes([d[8], d[9], d[10], d[11]]) ^ px32;
+            let v3 = u32::from_ne_bytes([d[12], d[13], d[14], d[15]]) ^ px32;
+            d[0..4].copy_from_slice(&v0.to_ne_bytes());
+            d[4..8].copy_from_slice(&v1.to_ne_bytes());
+            d[8..12].copy_from_slice(&v2.to_ne_bytes());
+            d[12..16].copy_from_slice(&v3.to_ne_bytes());
+            f[0] = v0.to_be() >> 8;
+            f[1] = v1.to_be() >> 8;
+            f[2] = v2.to_be() >> 8;
+            f[3] = v3.to_be() >> 8;
+        }
+        for (d, f) in d_chunks
+            .into_remainder()
+            .chunks_exact_mut(4)
+            .zip(f_chunks.into_remainder().iter_mut())
+        {
+            let v = u32::from_ne_bytes([d[0], d[1], d[2], d[3]]) ^ px32;
+            d.copy_from_slice(&v.to_ne_bytes());
+            *f = v.to_be() >> 8;
+        }
+    } else {
+        let px64 = (px32 as u64) | ((px32 as u64) << 32);
+        let mut d8 = dst.chunks_exact_mut(8);
+        for d in d8.by_ref() {
+            let v = u64::from_ne_bytes(d.try_into().unwrap()) ^ px64;
+            d.copy_from_slice(&v.to_ne_bytes());
+        }
+        for d in d8.into_remainder().chunks_exact_mut(4) {
+            let v = u32::from_ne_bytes([d[0], d[1], d[2], d[3]]) ^ px32;
+            d.copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+}
+
+/// Encodes a slice of native-endian RGBA8888 `u32` pixels into `dst` (must be >= `px.len()*4 + px.len()/128 + 2`),
+/// returning the exact byte count written.
+#[inline]
+fn rle_encode_u32_into(px: &[u32], dst: &mut [u8]) -> usize {
+    let count = px.len();
+    let mut i = 0usize;
+    let mut out_pos = 0usize;
+    while i < count {
+        let cur = px[i];
+        let max_run = (count - i).min(128);
+        if max_run >= 2 && px[i + 1] == cur {
+            let mut run = 2usize;
+            while run + 4 <= max_run
+                && px[i + run] == cur
+                && px[i + run + 1] == cur
+                && px[i + run + 2] == cur
+                && px[i + run + 3] == cur
+            {
+                run += 4;
+            }
+            while run < max_run && px[i + run] == cur {
+                run += 1;
+            }
+            dst[out_pos] = 0x80 | ((run - 1) as u8);
+            dst[out_pos + 1..out_pos + 5].copy_from_slice(&cur.to_ne_bytes());
+            out_pos += 5;
+            i += run;
+        } else {
+            let start = i;
+            let limit = (start + 128).min(count);
+            i += 1;
+            if i < limit {
+                let mut prev = px[i];
+                while i + 1 < limit {
+                    let next = px[i + 1];
+                    if prev == next {
+                        break;
+                    }
+                    prev = next;
+                    i += 1;
+                }
+                if i + 1 == limit && (limit == count || px[limit] != prev) {
+                    i = limit;
+                }
+            }
+            let lit_len = i - start;
+            dst[out_pos] = (lit_len - 1) as u8;
+            out_pos += 1;
+            for &p in &px[start..i] {
+                dst[out_pos..out_pos + 4].copy_from_slice(&p.to_ne_bytes());
+                out_pos += 4;
+            }
+        }
+    }
+    out_pos
 }
 
 /// Run-length encodes packed RGBA8888 pixel bytes (4 bytes per pixel).
@@ -251,31 +467,73 @@ pub fn rle_encode_rgba(pixels: &[u8], out: &mut Vec<u8>) -> Result<(), SxrdError
         return Err(SxrdError::BufferLengthMismatch);
     }
     let count = pixels.len() / 4;
+    if count == 0 {
+        return Ok(());
+    }
+    if count <= 1024 {
+        let mut px_u32 = [0u32; 1024];
+        for (dst, s) in px_u32[..count].iter_mut().zip(pixels.chunks_exact(4)) {
+            *dst = u32::from_ne_bytes([s[0], s[1], s[2], s[3]]);
+        }
+        let mut enc_buf = [0u8; 1024 * 4 + 16];
+        let written = rle_encode_u32_into(&px_u32[..count], &mut enc_buf);
+        out.extend_from_slice(&enc_buf[..written]);
+        return Ok(());
+    }
     let mut i = 0usize;
     while i < count {
-        let cur = &pixels[i * 4..(i + 1) * 4];
-        let mut run = 1usize;
-        while i + run < count && run < 128 && &pixels[(i + run) * 4..(i + run + 1) * 4] == cur {
-            run += 1;
-        }
-        if run >= 2 {
+        let cur = read_px32(pixels, i);
+        let max_run = (count - i).min(128);
+        if max_run >= 2 && read_px32(pixels, i + 1) == cur {
+            let mut run = 2usize;
+            let cur64 = (cur as u64) | ((cur as u64) << 32);
+            while run + 2 <= max_run {
+                let off = (i + run) * 4;
+                let pair = u64::from_ne_bytes([
+                    pixels[off],
+                    pixels[off + 1],
+                    pixels[off + 2],
+                    pixels[off + 3],
+                    pixels[off + 4],
+                    pixels[off + 5],
+                    pixels[off + 6],
+                    pixels[off + 7],
+                ]);
+                if pair != cur64 {
+                    break;
+                }
+                run += 2;
+            }
+            if run < max_run && read_px32(pixels, i + run) == cur {
+                run += 1;
+            }
+            out.reserve(5);
             out.push(0x80 | ((run - 1) as u8));
-            out.extend_from_slice(cur);
+            out.extend_from_slice(&pixels[i * 4..i * 4 + 4]);
             i += run;
         } else {
             let start = i;
+            let limit = (start + 128).min(count);
             i += 1;
-            while i < count && (i - start) < 128 {
-                if i + 1 < count
-                    && pixels[i * 4..(i + 1) * 4] == pixels[(i + 1) * 4..(i + 2) * 4]
-                {
-                    break;
+            if i < limit {
+                let mut prev = read_px32(pixels, i);
+                while i + 1 < limit {
+                    let next = read_px32(pixels, i + 1);
+                    if prev == next {
+                        break;
+                    }
+                    prev = next;
+                    i += 1;
                 }
-                i += 1;
+                if i + 1 == limit && (limit == count || read_px32(pixels, limit) != prev) {
+                    i = limit;
+                }
             }
             let lit_len = i - start;
+            let byte_len = lit_len * 4;
+            out.reserve(1 + byte_len);
             out.push((lit_len - 1) as u8);
-            out.extend_from_slice(&pixels[start * 4..i * 4]);
+            out.extend_from_slice(&pixels[start * 4..start * 4 + byte_len]);
         }
     }
     Ok(())
@@ -288,40 +546,42 @@ pub fn rle_decode_rgba(
     expected_pixels: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), SxrdError> {
-    out.clear();
     let expected_bytes = expected_pixels
         .checked_mul(4)
         .ok_or(SxrdError::LengthOverflow)?;
     if expected_bytes > MAX_FRAME_BYTES {
+        out.clear();
         return Err(SxrdError::FrameTooLarge(expected_bytes));
     }
     // Every RLE token takes at least 5 bytes on the wire and expands to at most 128 pixels (512 bytes).
     let wire_cap = (encoded.len() / 5).saturating_mul(512);
-    let initial_cap = expected_bytes.min(wire_cap);
-    out.try_reserve(initial_cap)
-        .map_err(|_| SxrdError::LengthOverflow)?;
 
     let mut cursor = 0usize;
     let mut produced = 0usize;
     if expected_bytes <= wire_cap {
-        // Valid-size fast path: allocate/resize once and fill via slice writes without per-token Vec checks.
-        out.resize(expected_bytes, 0);
+        if out.len() < expected_bytes {
+            out.try_reserve(expected_bytes - out.len())
+                .map_err(|_| {
+                    out.clear();
+                    SxrdError::LengthOverflow
+                })?;
+            out.resize(expected_bytes, 0);
+        } else {
+            out.truncate(expected_bytes);
+        }
         let mut out_pos = 0usize;
         while cursor < encoded.len() {
             let ctrl = encoded[cursor];
             cursor += 1;
             let run = ((ctrl & 0x7F) as usize) + 1;
-            if produced
-                .checked_add(run)
-                .is_none_or(|n| n > expected_pixels)
-            {
+            if run > expected_pixels - produced {
                 out.clear();
                 return Err(SxrdError::CorruptRleStream);
             }
             let bytes = run * 4;
             let dst = &mut out[out_pos..out_pos + bytes];
             if (ctrl & 0x80) != 0 {
-                if encoded.len().saturating_sub(cursor) < 4 {
+                if encoded.len() - cursor < 4 {
                     out.clear();
                     return Err(SxrdError::Truncated);
                 }
@@ -332,25 +592,9 @@ pub fn rle_decode_rgba(
                     encoded[cursor + 3],
                 ];
                 cursor += 4;
-                if run <= 4 {
-                    for chunk in dst.chunks_exact_mut(4) {
-                        chunk.copy_from_slice(&px);
-                    }
-                } else {
-                    let pat = [
-                        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3],
-                        px[0], px[1], px[2], px[3], px[0], px[1], px[2], px[3],
-                    ];
-                    let mut chunks = dst.chunks_exact_mut(16);
-                    for chunk in chunks.by_ref() {
-                        chunk.copy_from_slice(&pat);
-                    }
-                    for chunk in chunks.into_remainder().chunks_exact_mut(4) {
-                        chunk.copy_from_slice(&px);
-                    }
-                }
+                fill_rgba_pattern(dst, px);
             } else {
-                if encoded.len().saturating_sub(cursor) < bytes {
+                if encoded.len() - cursor < bytes {
                     out.clear();
                     return Err(SxrdError::Truncated);
                 }
@@ -367,26 +611,25 @@ pub fn rle_decode_rgba(
         return Ok(());
     }
 
+    out.clear();
+    out.try_reserve(expected_bytes.min(wire_cap))
+        .map_err(|_| SxrdError::LengthOverflow)?;
+
     while cursor < encoded.len() {
         let ctrl = encoded[cursor];
         cursor += 1;
         let run = ((ctrl & 0x7F) as usize) + 1;
-        if produced
-            .checked_add(run)
-            .is_none_or(|n| n > expected_pixels)
-        {
+        if run > expected_pixels - produced {
             out.clear();
             return Err(SxrdError::CorruptRleStream);
         }
         let bytes = run * 4;
-        if out.capacity() - out.len() < bytes {
-            if out.try_reserve(bytes).is_err() {
-                out.clear();
-                return Err(SxrdError::LengthOverflow);
-            }
+        if out.capacity() - out.len() < bytes && out.try_reserve(bytes).is_err() {
+            out.clear();
+            return Err(SxrdError::LengthOverflow);
         }
         if (ctrl & 0x80) != 0 {
-            if encoded.len().saturating_sub(cursor) < 4 {
+            if encoded.len() - cursor < 4 {
                 out.clear();
                 return Err(SxrdError::Truncated);
             }
@@ -399,11 +642,9 @@ pub fn rle_decode_rgba(
             cursor += 4;
             let start = out.len();
             out.resize(start + bytes, 0);
-            for chunk in out[start..start + bytes].chunks_exact_mut(4) {
-                chunk.copy_from_slice(&px);
-            }
+            fill_rgba_pattern(&mut out[start..start + bytes], px);
         } else {
-            if encoded.len().saturating_sub(cursor) < bytes {
+            if encoded.len() - cursor < bytes {
                 out.clear();
                 return Err(SxrdError::Truncated);
             }
@@ -429,28 +670,19 @@ fn validate_rle_rgba(encoded: &[u8], expected_pixels: usize) -> Result<(), SxrdE
     }
     let mut cursor = 0usize;
     let mut produced = 0usize;
-    while cursor < encoded.len() {
+    let len = encoded.len();
+    while cursor < len {
         let ctrl = encoded[cursor];
         cursor += 1;
         let run = ((ctrl & 0x7F) as usize) + 1;
-        if produced
-            .checked_add(run)
-            .is_none_or(|n| n > expected_pixels)
-        {
+        if run > expected_pixels - produced {
             return Err(SxrdError::CorruptRleStream);
         }
-        if (ctrl & 0x80) != 0 {
-            if encoded.len().saturating_sub(cursor) < 4 {
-                return Err(SxrdError::Truncated);
-            }
-            cursor += 4;
-        } else {
-            let bytes = run * 4;
-            if encoded.len().saturating_sub(cursor) < bytes {
-                return Err(SxrdError::Truncated);
-            }
-            cursor += bytes;
+        let step = if (ctrl & 0x80) != 0 { 4 } else { run * 4 };
+        if len - cursor < step {
+            return Err(SxrdError::Truncated);
         }
+        cursor += step;
         produced += run;
     }
     if produced != expected_pixels {
@@ -560,26 +792,37 @@ pub struct DecodedDamageFrame {
     pub bounding_rect: Option<Rect>,
 }
 
-fn tile_differs(
-    prev: &[u8],
-    curr: &[u8],
-    stride_px: usize,
-    x0: usize,
-    y0: usize,
-    tw: usize,
-    th: usize,
-) -> bool {
-    let row_bytes = tw * 4;
-    for row in 0..th {
-        let off = ((y0 + row) * stride_px + x0) * 4;
-        if prev[off..off + row_bytes] != curr[off..off + row_bytes] {
+/// Compares two equal-length byte slices using 32-byte / 8-byte `u64` SWAR XOR-accumulate.
+#[inline]
+fn slice_differs_u64(a: &[u8], b: &[u8]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    let mut ac = a.chunks_exact(32);
+    let mut bc = b.chunks_exact(32);
+    for (x, y) in ac.by_ref().zip(bc.by_ref()) {
+        let d0 = u64::from_ne_bytes(x[0..8].try_into().unwrap())
+            ^ u64::from_ne_bytes(y[0..8].try_into().unwrap());
+        let d1 = u64::from_ne_bytes(x[8..16].try_into().unwrap())
+            ^ u64::from_ne_bytes(y[8..16].try_into().unwrap());
+        let d2 = u64::from_ne_bytes(x[16..24].try_into().unwrap())
+            ^ u64::from_ne_bytes(y[16..24].try_into().unwrap());
+        let d3 = u64::from_ne_bytes(x[24..32].try_into().unwrap())
+            ^ u64::from_ne_bytes(y[24..32].try_into().unwrap());
+        if (d0 | d1 | d2 | d3) != 0 {
             return true;
         }
     }
-    false
+    let mut a8 = ac.remainder().chunks_exact(8);
+    let mut b8 = bc.remainder().chunks_exact(8);
+    for (x, y) in a8.by_ref().zip(b8.by_ref()) {
+        if u64::from_ne_bytes(x.try_into().unwrap()) != u64::from_ne_bytes(y.try_into().unwrap()) {
+            return true;
+        }
+    }
+    a8.remainder() != b8.remainder()
 }
 
 /// Detects dirty tiles between `prev_rgba` (`None` = all tiles dirty) and `curr_rgba`.
+/// Scans in row-major strips using `u64` SWAR 8-byte comparisons for linear cache streaming.
 pub fn detect_dirty_tiles(
     prev_rgba: Option<&[u8]>,
     curr_rgba: &[u8],
@@ -602,19 +845,15 @@ pub fn detect_dirty_tiles(
     let h = height as usize;
     let tiles_x = w.div_ceil(ts);
     let tiles_y = h.div_ceil(ts);
-    let mut dirty = Vec::new();
 
-    for ty in 0..tiles_y {
-        let y0 = ty * ts;
-        let th = (h - y0).min(ts);
-        for tx in 0..tiles_x {
-            let x0 = tx * ts;
-            let tw = (w - x0).min(ts);
-            let is_dirty = match prev_rgba {
-                None => true,
-                Some(prev) => tile_differs(prev, curr_rgba, w, x0, y0, tw, th),
-            };
-            if is_dirty {
+    let Some(prev) = prev_rgba else {
+        let mut dirty = Vec::with_capacity(tiles_x * tiles_y);
+        for ty in 0..tiles_y {
+            let y0 = ty * ts;
+            let th = (h - y0).min(ts);
+            for tx in 0..tiles_x {
+                let x0 = tx * ts;
+                let tw = (w - x0).min(ts);
                 dirty.push(DirtyTile {
                     tx: tx as u16,
                     ty: ty as u16,
@@ -625,8 +864,141 @@ pub fn detect_dirty_tiles(
                 });
             }
         }
+        return Ok(dirty);
+    };
+
+    // MAX_SIDE (4096) / Tile16 (16) == 256 max tiles per row -> fits in [u64; 4].
+    let mut dirty = Vec::new();
+    let row_stride = w * 4;
+    let tile_row_bytes = ts * 4;
+
+    for ty in 0..tiles_y {
+        let y0 = ty * ts;
+        let th = (h - y0).min(ts);
+        let strip_start = y0 * row_stride;
+        let strip_end = (y0 + th) * row_stride;
+        if prev[strip_start..strip_end] == curr_rgba[strip_start..strip_end] {
+            continue;
+        }
+
+        let mut dirty_bits = [0u64; 4];
+        let mut dirty_count = 0usize;
+
+        for row in 0..th {
+            if dirty_count == tiles_x {
+                break;
+            }
+            let row_off = (y0 + row) * row_stride;
+            let prev_row = &prev[row_off..row_off + row_stride];
+            let curr_row = &curr_rgba[row_off..row_off + row_stride];
+            if prev_row == curr_row {
+                continue;
+            }
+
+            let mut byte_x = 0usize;
+            for tx in 0..tiles_x {
+                let end_x = (byte_x + tile_row_bytes).min(row_stride);
+                let word = tx >> 6;
+                let bit = 1u64 << (tx & 63);
+                if (dirty_bits[word] & bit) == 0
+                    && slice_differs_u64(&prev_row[byte_x..end_x], &curr_row[byte_x..end_x])
+                {
+                    dirty_bits[word] |= bit;
+                    dirty_count += 1;
+                }
+                byte_x = end_x;
+            }
+        }
+
+        if dirty_count > 0 {
+            dirty.reserve(dirty_count);
+            for (w_idx, &word_val) in dirty_bits.iter().enumerate() {
+                let mut bits = word_val;
+                while bits != 0 {
+                    let tz = bits.trailing_zeros() as usize;
+                    let tx = (w_idx << 6) | tz;
+                    let x0 = tx * ts;
+                    let tw = (w - x0).min(ts);
+                    dirty.push(DirtyTile {
+                        tx: tx as u16,
+                        ty: ty as u16,
+                        x: x0 as u16,
+                        y: y0 as u16,
+                        width: tw as u16,
+                        height: th as u16,
+                    });
+                    bits &= bits - 1;
+                }
+            }
+        }
     }
     Ok(dirty)
+}
+
+#[inline]
+fn prepare_tile_row_u32(dst: &mut [u32], curr: &[u8], prev: Option<&[u8]>, mask: u8) {
+    debug_assert_eq!(dst.len() * 4, curr.len());
+    if mask == 0xFF {
+        match prev {
+            None => {
+                let mut d4 = dst.chunks_exact_mut(4);
+                let mut c16 = curr.chunks_exact(16);
+                for (d, c) in d4.by_ref().zip(c16.by_ref()) {
+                    d[0] = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                    d[1] = u32::from_ne_bytes([c[4], c[5], c[6], c[7]]);
+                    d[2] = u32::from_ne_bytes([c[8], c[9], c[10], c[11]]);
+                    d[3] = u32::from_ne_bytes([c[12], c[13], c[14], c[15]]);
+                }
+                for (d, c) in d4.into_remainder().iter_mut().zip(c16.remainder().chunks_exact(4)) {
+                    *d = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                }
+            }
+            Some(p) => {
+                let mut d4 = dst.chunks_exact_mut(4);
+                let mut c16 = curr.chunks_exact(16);
+                let mut p16 = p.chunks_exact(16);
+                for ((d, c), pv) in d4.by_ref().zip(c16.by_ref()).zip(p16.by_ref()) {
+                    d[0] = u32::from_ne_bytes([c[0], c[1], c[2], c[3]])
+                        ^ u32::from_ne_bytes([pv[0], pv[1], pv[2], pv[3]]);
+                    d[1] = u32::from_ne_bytes([c[4], c[5], c[6], c[7]])
+                        ^ u32::from_ne_bytes([pv[4], pv[5], pv[6], pv[7]]);
+                    d[2] = u32::from_ne_bytes([c[8], c[9], c[10], c[11]])
+                        ^ u32::from_ne_bytes([pv[8], pv[9], pv[10], pv[11]]);
+                    d[3] = u32::from_ne_bytes([c[12], c[13], c[14], c[15]])
+                        ^ u32::from_ne_bytes([pv[12], pv[13], pv[14], pv[15]]);
+                }
+                for ((d, c), pv) in d4
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(c16.remainder().chunks_exact(4))
+                    .zip(p16.remainder().chunks_exact(4))
+                {
+                    *d = u32::from_ne_bytes([c[0], c[1], c[2], c[3]])
+                        ^ u32::from_ne_bytes([pv[0], pv[1], pv[2], pv[3]]);
+                }
+            }
+        }
+        return;
+    }
+
+    let mask32 = u32::from_ne_bytes([mask, mask, mask, 0xFF]);
+    match prev {
+        None => {
+            for (d, c) in dst.iter_mut().zip(curr.chunks_exact(4)) {
+                *d = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) & mask32;
+            }
+        }
+        Some(p) => {
+            for ((d, c), pv) in dst
+                .iter_mut()
+                .zip(curr.chunks_exact(4))
+                .zip(p.chunks_exact(4))
+            {
+                *d = (u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) & mask32)
+                    ^ u32::from_ne_bytes([pv[0], pv[1], pv[2], pv[3]]);
+            }
+        }
+    }
 }
 
 /// Encodes an `SXRD` damage frame (keyframe when `prev_rgba` is `None`,
@@ -667,53 +1039,49 @@ pub fn encode_damage_frame(
         reserved: 0,
     };
 
-    let mut out = vec![0u8; DAMAGE_HEADER_LEN];
+    let init_cap = if keyframe {
+        DAMAGE_HEADER_LEN + (curr_rgba.len() / 2).max(dirty.len() * 64)
+    } else {
+        DAMAGE_HEADER_LEN + dirty.len() * 256
+    };
+    let mut out = Vec::with_capacity(init_cap);
+    out.resize(DAMAGE_HEADER_LEN, 0);
     header.encode(&mut out[..DAMAGE_HEADER_LEN])?;
 
     let w = width as usize;
-    let mut tile_buf = Vec::new();
-    let mut rle_buf = Vec::new();
+    let row_stride = w * 4;
+    // Max tile is 32x32 pixels: stack-resident (zero internal heap alloc).
+    let mut tile_u32 = [0u32; 32 * 32];
+    let mut enc_buf = [0u8; 32 * 32 * 4 + 16];
 
     for tile in &dirty {
         let tw = tile.width as usize;
         let th = tile.height as usize;
         let x0 = tile.x as usize;
         let y0 = tile.y as usize;
-        tile_buf.clear();
-        tile_buf.reserve(tw * th * 4);
+        let row_bytes = tw * 4;
+        let total_px = tw * th;
 
         for row in 0..th {
-            let row_off = ((y0 + row) * w + x0) * 4;
-            for col in 0..tw {
-                let off = row_off + col * 4;
-                let c = quantize_rgba(
-                    [
-                        curr_rgba[off],
-                        curr_rgba[off + 1],
-                        curr_rgba[off + 2],
-                        curr_rgba[off + 3],
-                    ],
-                    mask,
-                );
-                if let Some(prev) = prev_rgba {
-                    tile_buf.push(c[0] ^ prev[off]);
-                    tile_buf.push(c[1] ^ prev[off + 1]);
-                    tile_buf.push(c[2] ^ prev[off + 2]);
-                    tile_buf.push(c[3] ^ prev[off + 3]);
-                } else {
-                    tile_buf.extend_from_slice(&c);
-                }
-            }
+            let src_off = (y0 + row) * row_stride + x0 * 4;
+            let curr_slice = &curr_rgba[src_off..src_off + row_bytes];
+            let prev_slice = prev_rgba.map(|p| &p[src_off..src_off + row_bytes]);
+            prepare_tile_row_u32(
+                &mut tile_u32[row * tw..row * tw + tw],
+                curr_slice,
+                prev_slice,
+                mask,
+            );
         }
 
-        rle_buf.clear();
-        rle_encode_rgba(&tile_buf, &mut rle_buf)?;
-        let payload_len = u32::try_from(rle_buf.len()).map_err(|_| SxrdError::LengthOverflow)?;
+        let written = rle_encode_u32_into(&tile_u32[..total_px], &mut enc_buf);
+        let payload_len = u32::try_from(written).map_err(|_| SxrdError::LengthOverflow)?;
 
+        out.reserve(TILE_RECORD_HEADER_LEN + written);
         out.extend_from_slice(&tile.tx.to_le_bytes());
         out.extend_from_slice(&tile.ty.to_le_bytes());
         out.extend_from_slice(&payload_len.to_le_bytes());
-        out.extend_from_slice(&rle_buf);
+        out.extend_from_slice(&enc_buf[..written]);
     }
 
     Ok(out)
@@ -740,19 +1108,228 @@ pub fn blit_rgba_rect_to_fb(
     if !fb.contains(x, y, w, h) {
         return Err(SxrdError::TileOutOfBounds);
     }
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
     let stride = fb.width;
+    if x == 0 && w == stride {
+        let start = y * stride;
+        let px_count = h * stride;
+        blit_rgba_row_to_rgb32(
+            &rgba[start * 4..(start + px_count) * 4],
+            &mut fb.pixels[start..start + px_count],
+        );
+        return Ok(());
+    }
+    let row_bytes = w * 4;
     for row in 0..h {
         let src_row = ((y + row) * stride + x) * 4;
         let dst_row = (y + row) * stride + x;
-        for col in 0..w {
-            let off = src_row + col * 4;
-            let r = rgba[off] as u32;
-            let g = rgba[off + 1] as u32;
-            let b = rgba[off + 2] as u32;
-            fb.pixels[dst_row + col] = (r << 16) | (g << 8) | b;
-        }
+        blit_rgba_row_to_rgb32(
+            &rgba[src_row..src_row + row_bytes],
+            &mut fb.pixels[dst_row..dst_row + w],
+        );
     }
     Ok(())
+}
+
+/// Decodes a Pass-1-validated keyframe tile into a contiguous L1-hot stack buffer
+/// (zero per-tile memset, zero row-wrapping branches during RLE), then blits rows via NEON/SWAR.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_validated_keyframe_tile(
+    encoded: &[u8],
+    tile_buf: &mut [u8; 32 * 32 * 4],
+    target_rgba: &mut [u8],
+    mut fb: Option<&mut Framebuffer>,
+    w: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+) {
+    // Fast path for solid-color keyframe tiles (all tokens are runs of the same pixel).
+    if encoded.len() >= 5 && encoded.len() <= 45 && encoded.len() % 5 == 0 {
+        let px = [encoded[1], encoded[2], encoded[3], encoded[4]];
+        let mut all_same = (encoded[0] & 0x80) != 0;
+        let mut k = 5usize;
+        while all_same && k < encoded.len() {
+            if (encoded[k] & 0x80) == 0 || encoded[k + 1..k + 5] != px {
+                all_same = false;
+            }
+            k += 5;
+        }
+        if all_same {
+            let rgb32 = u32::from_be_bytes(px) >> 8;
+            let row_bytes = tw * 4;
+            for row in 0..th {
+                let px_off = (y0 + row) * w + x0;
+                fill_rgba_pattern(&mut target_rgba[px_off * 4..px_off * 4 + row_bytes], px);
+                if let Some(fb_mut) = fb.as_deref_mut() {
+                    fb_mut.pixels[px_off..px_off + tw].fill(rgb32);
+                }
+            }
+            return;
+        }
+    }
+
+    // General keyframe tile: linear RLE decode into 4 KiB L1-resident stack buffer.
+    let mut cursor = 0usize;
+    let mut out_pos = 0usize;
+    let len = encoded.len();
+    while cursor < len {
+        let ctrl = encoded[cursor];
+        cursor += 1;
+        let run = ((ctrl & 0x7F) as usize) + 1;
+        let bytes = run * 4;
+        if (ctrl & 0x80) != 0 {
+            let px = [
+                encoded[cursor],
+                encoded[cursor + 1],
+                encoded[cursor + 2],
+                encoded[cursor + 3],
+            ];
+            cursor += 4;
+            fill_rgba_pattern(&mut tile_buf[out_pos..out_pos + bytes], px);
+        } else {
+            tile_buf[out_pos..out_pos + bytes].copy_from_slice(&encoded[cursor..cursor + bytes]);
+            cursor += bytes;
+        }
+        out_pos += bytes;
+    }
+
+    // Row-wise bulk copy + vectorized RGBA -> 0x00RRGGBB blit.
+    let row_bytes = tw * 4;
+    let mut src_off = 0usize;
+    if let Some(fb_mut) = fb {
+        for row in 0..th {
+            let px_off = (y0 + row) * w + x0;
+            let src_row = &tile_buf[src_off..src_off + row_bytes];
+            target_rgba[px_off * 4..px_off * 4 + row_bytes].copy_from_slice(src_row);
+            blit_rgba_row_to_rgb32(src_row, &mut fb_mut.pixels[px_off..px_off + tw]);
+            src_off += row_bytes;
+        }
+    } else {
+        for row in 0..th {
+            let byte_off = ((y0 + row) * w + x0) * 4;
+            target_rgba[byte_off..byte_off + row_bytes]
+                .copy_from_slice(&tile_buf[src_off..src_off + row_bytes]);
+            src_off += row_bytes;
+        }
+    }
+}
+
+/// Applies a Pass-1-validated delta-XOR RLE tile stream directly into `target_rgba` and optional `fb`,
+/// skipping zero-XOR delta runs in O(1) when safe.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn apply_validated_delta_tile(
+    encoded: &[u8],
+    target_rgba: &mut [u8],
+    mut fb: Option<&mut Framebuffer>,
+    w: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    fb_synced: bool,
+) {
+    let mut cursor = 0usize;
+    let mut row = 0usize;
+    let mut col = 0usize;
+    let len = encoded.len();
+
+    while cursor < len {
+        let ctrl = encoded[cursor];
+        cursor += 1;
+        let mut rem = ((ctrl & 0x7F) as usize) + 1;
+
+        if (ctrl & 0x80) != 0 {
+            let px = [
+                encoded[cursor],
+                encoded[cursor + 1],
+                encoded[cursor + 2],
+                encoded[cursor + 3],
+            ];
+            cursor += 4;
+
+            if px == [0, 0, 0, 0] {
+                if fb.is_none() || fb_synced {
+                    let adv = col + rem;
+                    if adv < tw {
+                        col = adv;
+                    } else {
+                        row += adv / tw;
+                        col = adv % tw;
+                    }
+                } else if let Some(fb_mut) = fb.as_deref_mut() {
+                    while rem > 0 {
+                        let take = rem.min(tw - col);
+                        let px_off = (y0 + row) * w + x0 + col;
+                        let byte_off = px_off * 4;
+                        blit_rgba_row_to_rgb32(
+                            &target_rgba[byte_off..byte_off + take * 4],
+                            &mut fb_mut.pixels[px_off..px_off + take],
+                        );
+                        col += take;
+                        if col == tw {
+                            col = 0;
+                            row += 1;
+                        }
+                        rem -= take;
+                    }
+                }
+                continue;
+            }
+
+            let px32 = u32::from_ne_bytes(px);
+            while rem > 0 {
+                let take = rem.min(tw - col);
+                let px_off = (y0 + row) * w + x0 + col;
+                let byte_off = px_off * 4;
+                let fb_slice = fb
+                    .as_deref_mut()
+                    .map(|fb_mut| &mut fb_mut.pixels[px_off..px_off + take]);
+                xor_rgba_const_row(
+                    &mut target_rgba[byte_off..byte_off + take * 4],
+                    px32,
+                    fb_slice,
+                );
+                col += take;
+                if col == tw {
+                    col = 0;
+                    row += 1;
+                }
+                rem -= take;
+            }
+        } else {
+            let mut lit_pos = cursor;
+            cursor += rem * 4;
+            while rem > 0 {
+                let take = rem.min(tw - col);
+                let byte_len = take * 4;
+                let src_slice = &encoded[lit_pos..lit_pos + byte_len];
+                let px_off = (y0 + row) * w + x0 + col;
+                let byte_off = px_off * 4;
+                let dst_slice = &mut target_rgba[byte_off..byte_off + byte_len];
+                if let Some(fb_mut) = fb.as_deref_mut() {
+                    xor_rgba_row_and_blit(
+                        dst_slice,
+                        src_slice,
+                        &mut fb_mut.pixels[px_off..px_off + take],
+                    );
+                } else {
+                    xor_rgba_row_only(dst_slice, src_slice);
+                }
+                lit_pos += byte_len;
+                col += take;
+                if col == tw {
+                    col = 0;
+                    row += 1;
+                }
+                rem -= take;
+            }
+        }
+    }
 }
 
 /// Decodes a complete `SXRD` wire frame into `target_rgba` (RGBA8888),
@@ -760,10 +1337,21 @@ pub fn blit_rgba_rect_to_fb(
 pub fn decode_damage_frame_with_blit(
     wire: &[u8],
     target_rgba: &mut [u8],
+    fb: Option<&mut Framebuffer>,
+    width: u16,
+    height: u16,
+    _scratch_tile: &mut Vec<u8>,
+) -> Result<DecodedDamageFrame, SxrdError> {
+    decode_damage_frame_with_blit_inner(wire, target_rgba, fb, width, height, false)
+}
+
+fn decode_damage_frame_with_blit_inner(
+    wire: &[u8],
+    target_rgba: &mut [u8],
     mut fb: Option<&mut Framebuffer>,
     width: u16,
     height: u16,
-    scratch_tile: &mut Vec<u8>,
+    fb_synced: bool,
 ) -> Result<DecodedDamageFrame, SxrdError> {
     let header = DamageFrameHeader::decode(wire)?;
     if header.frame_width != width || header.frame_height != height {
@@ -858,64 +1446,56 @@ pub fn decode_damage_frame_with_blit(
         return Err(SxrdError::CorruptRleStream);
     }
 
-    // Pass 2: decode and apply validated tiles.
+    // Pass 2: apply validated tiles (keyframe uses L1-hot stack tile + solid fast path;
+    // delta-XOR applies directly with O(1) zero-run skip).
     let mut cursor = DAMAGE_HEADER_LEN;
-    for tile in &dirty_tiles {
-        let payload_len = u32::from_le_bytes([
-            wire[cursor + 4],
-            wire[cursor + 5],
-            wire[cursor + 6],
-            wire[cursor + 7],
-        ]) as usize;
-        cursor += TILE_RECORD_HEADER_LEN;
-        let end = cursor + payload_len;
-        let x0 = tile.x as usize;
-        let y0 = tile.y as usize;
-        let tw = tile.width as usize;
-        let th = tile.height as usize;
+    if keyframe {
+        let mut tile_buf = [0u8; 32 * 32 * 4];
+        for tile in &dirty_tiles {
+            let payload_len = u32::from_le_bytes([
+                wire[cursor + 4],
+                wire[cursor + 5],
+                wire[cursor + 6],
+                wire[cursor + 7],
+            ]) as usize;
+            cursor += TILE_RECORD_HEADER_LEN;
+            let end = cursor + payload_len;
 
-        rle_decode_rgba(&wire[cursor..end], tw * th, scratch_tile)?;
-        cursor = end;
+            apply_validated_keyframe_tile(
+                &wire[cursor..end],
+                &mut tile_buf,
+                target_rgba,
+                fb.as_deref_mut(),
+                w,
+                tile.x as usize,
+                tile.y as usize,
+                tile.width as usize,
+                tile.height as usize,
+            );
+            cursor = end;
+        }
+    } else {
+        for tile in &dirty_tiles {
+            let payload_len = u32::from_le_bytes([
+                wire[cursor + 4],
+                wire[cursor + 5],
+                wire[cursor + 6],
+                wire[cursor + 7],
+            ]) as usize;
+            cursor += TILE_RECORD_HEADER_LEN;
+            let end = cursor + payload_len;
 
-        let mut src_off = 0usize;
-        for row in 0..th {
-            let dst_row = ((y0 + row) * w + x0) * 4;
-            let row_bytes = tw * 4;
-            let src_row = &scratch_tile[src_off..src_off + row_bytes];
-            let dst_slice = &mut target_rgba[dst_row..dst_row + row_bytes];
-            if let Some(fb_mut) = fb.as_deref_mut() {
-                let fb_row = (y0 + row) * w + x0;
-                let fb_slice = &mut fb_mut.pixels[fb_row..fb_row + tw];
-                if keyframe {
-                    dst_slice.copy_from_slice(src_row);
-                    for (s, p) in src_row.chunks_exact(4).zip(fb_slice.iter_mut()) {
-                        *p = ((s[0] as u32) << 16) | ((s[1] as u32) << 8) | (s[2] as u32);
-                    }
-                } else {
-                    for ((d, s), p) in dst_slice
-                        .chunks_exact_mut(4)
-                        .zip(src_row.chunks_exact(4))
-                        .zip(fb_slice.iter_mut())
-                    {
-                        let r = d[0] ^ s[0];
-                        let g = d[1] ^ s[1];
-                        let b = d[2] ^ s[2];
-                        let a = d[3] ^ s[3];
-                        d[0] = r;
-                        d[1] = g;
-                        d[2] = b;
-                        d[3] = a;
-                        *p = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-                    }
-                }
-            } else if keyframe {
-                dst_slice.copy_from_slice(src_row);
-            } else {
-                for (d, &s) in dst_slice.iter_mut().zip(src_row.iter()) {
-                    *d ^= s;
-                }
-            }
-            src_off += row_bytes;
+            apply_validated_delta_tile(
+                &wire[cursor..end],
+                target_rgba,
+                fb.as_deref_mut(),
+                w,
+                tile.x as usize,
+                tile.y as usize,
+                tile.width as usize,
+                fb_synced,
+            );
+            cursor = end;
         }
     }
 
@@ -938,8 +1518,7 @@ pub fn decode_damage_frame(
     width: u16,
     height: u16,
 ) -> Result<DecodedDamageFrame, SxrdError> {
-    let mut scratch = Vec::new();
-    decode_damage_frame_with_blit(wire, target_rgba, None, width, height, &mut scratch)
+    decode_damage_frame_with_blit_inner(wire, target_rgba, None, width, height, true)
 }
 
 // ============================================================================
@@ -1383,7 +1962,6 @@ pub struct SxrdClient {
     pub last_frame_seq: u32,
     tx_seq: u32,
     connected: bool,
-    scratch_tile: Vec<u8>,
 }
 
 impl SxrdClient {
@@ -1401,7 +1979,6 @@ impl SxrdClient {
             last_frame_seq: 0,
             tx_seq: 0,
             connected: false,
-            scratch_tile: Vec::new(),
         }
     }
 
@@ -1419,22 +1996,19 @@ impl SxrdClient {
 
     /// Appends received transport bytes to the internal receive buffer.
     pub fn feed(&mut self, bytes: &[u8]) {
-        if self.input_pos == self.input.len() {
-            self.input.clear();
-            self.input_pos = 0;
-        } else if self.input_pos >= 4096 && self.input_pos >= self.input.len() - self.input_pos {
-            self.input.drain(..self.input_pos);
-            self.input_pos = 0;
-        }
+        self.compact_input();
         self.input.extend_from_slice(bytes);
     }
 
     fn compact_input(&mut self) {
+        const COMPACT_THRESHOLD: usize = 64 * 1024;
         if self.input_pos == self.input.len() {
             self.input.clear();
             self.input_pos = 0;
-        } else if self.input_pos > 0 {
-            self.input.drain(..self.input_pos);
+        } else if self.input_pos >= COMPACT_THRESHOLD && self.input_pos * 2 >= self.input.len() {
+            let rem = self.input.len() - self.input_pos;
+            self.input.copy_within(self.input_pos.., 0);
+            self.input.truncate(rem);
             self.input_pos = 0;
         }
     }
@@ -1631,13 +2205,13 @@ impl SxrdClient {
             let byte_len = framebuffer_byte_len(header.frame_width, header.frame_height)?;
             self.rgba = vec![0u8; byte_len];
             self.fb = Framebuffer::new(w, h);
-            let decoded = decode_damage_frame_with_blit(
+            let decoded = decode_damage_frame_with_blit_inner(
                 wire,
                 &mut self.rgba,
                 Some(&mut self.fb),
                 header.frame_width,
                 header.frame_height,
-                &mut self.scratch_tile,
+                true,
             )?;
             self.connected = true;
             self.updates = self.updates.saturating_add(1);
@@ -1666,13 +2240,13 @@ impl SxrdClient {
             self.fb = Framebuffer::new(w, h);
         }
 
-        let decoded = decode_damage_frame_with_blit(
+        let decoded = decode_damage_frame_with_blit_inner(
             wire,
             &mut self.rgba,
             Some(&mut self.fb),
             header.frame_width,
             header.frame_height,
-            &mut self.scratch_tile,
+            true,
         )?;
         self.updates = self.updates.saturating_add(1);
         self.last_frame_seq = decoded.frame_seq;

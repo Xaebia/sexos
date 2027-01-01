@@ -73,11 +73,23 @@ impl WhiteBalanceGains {
 
     /// Applies R/G/B Q8 gains in-place to packed RGBA8 pixels using pure integer math.
     pub fn apply_rgba8(&self, rgba: &mut [u8]) {
+        if self.r_gain_q8 == 256 && self.g_gain_q8 == 256 && self.b_gain_q8 == 256 {
+            return;
+        }
         let rg = self.r_gain_q8 as u32;
         let gg = self.g_gain_q8 as u32;
         let bg = self.b_gain_q8 as u32;
 
-        for px in rgba.chunks_exact_mut(4) {
+        let mut chunks = rgba.chunks_exact_mut(16);
+        for chunk in chunks.by_ref() {
+            for k in 0..4 {
+                let o = k * 4;
+                chunk[o] = ((chunk[o] as u32 * rg + 128) >> 8).min(255) as u8;
+                chunk[o + 1] = ((chunk[o + 1] as u32 * gg + 128) >> 8).min(255) as u8;
+                chunk[o + 2] = ((chunk[o + 2] as u32 * bg + 128) >> 8).min(255) as u8;
+            }
+        }
+        for px in chunks.into_remainder().chunks_exact_mut(4) {
             px[0] = ((px[0] as u32 * rg + 128) >> 8).min(255) as u8;
             px[1] = ((px[1] as u32 * gg + 128) >> 8).min(255) as u8;
             px[2] = ((px[2] as u32 * bg + 128) >> 8).min(255) as u8;
@@ -266,12 +278,11 @@ impl Isp3aController {
             return self.frozen_exposure_advice(0);
         }
 
-        let mut luma_sum: u64 = 0;
-        for px in rgba[..needed].chunks_exact(4) {
-            // Integer BT.601 luma: (77*R + 150*G + 29*B + 128) >> 8
-            let y = (77u64 * px[0] as u64 + 150u64 * px[1] as u64 + 29u64 * px[2] as u64 + 128) >> 8;
-            luma_sum += y;
-        }
+        let luma_sum = meter_luma_rgba8(&rgba[..needed]);
+        self.update_exposure_from_luma_sum(luma_sum, pixel_count)
+    }
+
+    fn update_exposure_from_luma_sum(&mut self, luma_sum: u64, pixel_count: usize) -> ExposureAdvice {
         let measured_luma = (luma_sum / pixel_count as u64).min(255) as u8;
         let target = self.config.target_luma;
         let error = target as i16 - measured_luma as i16;
@@ -371,16 +382,11 @@ impl Isp3aController {
             return self.wb_gains;
         }
 
-        let mut r_sum: u64 = 0;
-        let mut g_sum: u64 = 0;
-        let mut b_sum: u64 = 0;
+        let (r_sum, g_sum, b_sum) = meter_rgb_rgba8(&rgba[..needed]);
+        self.update_wb_from_rgb_sums(r_sum, g_sum, b_sum)
+    }
 
-        for px in rgba[..needed].chunks_exact(4) {
-            r_sum += px[0] as u64;
-            g_sum += px[1] as u64;
-            b_sum += px[2] as u64;
-        }
-
+    fn update_wb_from_rgb_sums(&mut self, r_sum: u64, g_sum: u64, b_sum: u64) -> WhiteBalanceGains {
         let total_avg = (r_sum + g_sum + b_sum) / 3;
         if total_avg == 0 {
             return self.wb_gains;
@@ -483,13 +489,17 @@ impl Isp3aController {
                 })
             }
             PrivacyShutterMode::Live => {
-                let exposure = self.estimate_exposure(frame, width, height);
-                let white_balance = if self.config.awb_enabled {
-                    let gains = self.estimate_white_balance(frame, width, height);
+                let (exposure, white_balance) = if self.config.awb_enabled {
+                    // Single fused metering pass for both AE luma and AWB RGB sums.
+                    let (luma_sum, r_sum, g_sum, b_sum) = meter_luma_and_rgb_rgba8(frame);
+                    let exposure = self.update_exposure_from_luma_sum(luma_sum, total_pixels);
+                    let gains = self.update_wb_from_rgb_sums(r_sum, g_sum, b_sum);
                     gains.apply_rgba8(frame);
-                    gains
+                    (exposure, gains)
                 } else {
-                    self.wb_gains
+                    let luma_sum = meter_luma_rgba8(frame);
+                    let exposure = self.update_exposure_from_luma_sum(luma_sum, total_pixels);
+                    (exposure, self.wb_gains)
                 };
                 Ok(IspFrameReport {
                     effective_mode: PrivacyShutterMode::Live,
@@ -516,8 +526,77 @@ impl Isp3aController {
     }
 }
 
+const METER_BLOCK_BYTES: usize = 4096 * 4;
+
+fn meter_luma_rgba8(frame: &[u8]) -> u64 {
+    let mut luma_sum = 0u64;
+    for block in frame.chunks(METER_BLOCK_BYTES) {
+        let mut blk = 0u32;
+        for px in block.chunks_exact(4) {
+            blk += (77u32 * px[0] as u32 + 150u32 * px[1] as u32 + 29u32 * px[2] as u32 + 128) >> 8;
+        }
+        luma_sum += blk as u64;
+    }
+    luma_sum
+}
+
+fn meter_rgb_rgba8(frame: &[u8]) -> (u64, u64, u64) {
+    let mut r_sum = 0u64;
+    let mut g_sum = 0u64;
+    let mut b_sum = 0u64;
+    for block in frame.chunks(METER_BLOCK_BYTES) {
+        let mut rb = 0u32;
+        let mut gb = 0u32;
+        let mut bb = 0u32;
+        for px in block.chunks_exact(4) {
+            rb += px[0] as u32;
+            gb += px[1] as u32;
+            bb += px[2] as u32;
+        }
+        r_sum += rb as u64;
+        g_sum += gb as u64;
+        b_sum += bb as u64;
+    }
+    (r_sum, g_sum, b_sum)
+}
+
+fn meter_luma_and_rgb_rgba8(frame: &[u8]) -> (u64, u64, u64, u64) {
+    let mut luma_sum = 0u64;
+    let mut r_sum = 0u64;
+    let mut g_sum = 0u64;
+    let mut b_sum = 0u64;
+    for block in frame.chunks(METER_BLOCK_BYTES) {
+        let mut lb = 0u32;
+        let mut rb = 0u32;
+        let mut gb = 0u32;
+        let mut bb = 0u32;
+        for px in block.chunks_exact(4) {
+            let r = px[0] as u32;
+            let g = px[1] as u32;
+            let b = px[2] as u32;
+            rb += r;
+            gb += g;
+            bb += b;
+            lb += (77 * r + 150 * g + 29 * b + 128) >> 8;
+        }
+        luma_sum += lb as u64;
+        r_sum += rb as u64;
+        g_sum += gb as u64;
+        b_sum += bb as u64;
+    }
+    (luma_sum, r_sum, g_sum, b_sum)
+}
+
 fn fill_solid_rgba8(frame: &mut [u8], color: [u8; 4]) {
-    for px in frame.chunks_exact_mut(4) {
+    let mut pat = [0u8; 64];
+    for slot in pat.chunks_exact_mut(4) {
+        slot.copy_from_slice(&color);
+    }
+    let mut chunks = frame.chunks_exact_mut(64);
+    for chunk in chunks.by_ref() {
+        chunk.copy_from_slice(&pat);
+    }
+    for px in chunks.into_remainder().chunks_exact_mut(4) {
         px.copy_from_slice(&color);
     }
 }
@@ -533,6 +612,7 @@ fn apply_blurred_mask_rgba8(
     let bs = (block_size as usize).max(4);
     let alpha = tint_alpha as u32;
     let inv_alpha = 255u32 - alpha;
+    let row_bytes = width * 4;
 
     let mut by = 0usize;
     while by < height {
@@ -540,38 +620,38 @@ fn apply_blurred_mask_rgba8(
         let mut bx = 0usize;
         while bx < width {
             let x_end = bx.saturating_add(bs).min(width);
-            let mut r_sum = 0u64;
-            let mut g_sum = 0u64;
-            let mut b_sum = 0u64;
-            let mut count = 0u64;
+            let x_start_b = bx * 4;
+            let x_end_b = x_end * 4;
+            let mut r_sum = 0u32;
+            let mut g_sum = 0u32;
+            let mut b_sum = 0u32;
+            let count = ((y_end - by) * (x_end - bx)).max(1) as u32;
 
             for y in by..y_end {
-                let row_off = y * width * 4;
-                for x in bx..x_end {
-                    let idx = row_off + x * 4;
-                    r_sum += frame[idx] as u64;
-                    g_sum += frame[idx + 1] as u64;
-                    b_sum += frame[idx + 2] as u64;
-                    count += 1;
+                let row_off = y * row_bytes;
+                for px in frame[row_off + x_start_b..row_off + x_end_b].chunks_exact(4) {
+                    r_sum += px[0] as u32;
+                    g_sum += px[1] as u32;
+                    b_sum += px[2] as u32;
                 }
             }
 
-            let avg_r = (r_sum / count.max(1)) as u32;
-            let avg_g = (g_sum / count.max(1)) as u32;
-            let avg_b = (b_sum / count.max(1)) as u32;
+            let avg_r = r_sum / count;
+            let avg_g = g_sum / count;
+            let avg_b = b_sum / count;
 
             let out_r = ((avg_r * inv_alpha + tint[0] as u32 * alpha + 127) / 255) as u8;
             let out_g = ((avg_g * inv_alpha + tint[1] as u32 * alpha + 127) / 255) as u8;
             let out_b = ((avg_b * inv_alpha + tint[2] as u32 * alpha + 127) / 255) as u8;
-            let out_a = tint[3];
-            let block_px = [out_r, out_g, out_b, out_a];
+            let block_px = [out_r, out_g, out_b, tint[3]];
 
-            for y in by..y_end {
-                let row_off = y * width * 4;
-                for x in bx..x_end {
-                    let idx = row_off + x * 4;
-                    frame[idx..idx + 4].copy_from_slice(&block_px);
-                }
+            let first_row_off = by * row_bytes;
+            for px in frame[first_row_off + x_start_b..first_row_off + x_end_b].chunks_exact_mut(4) {
+                px.copy_from_slice(&block_px);
+            }
+            for y in (by + 1)..y_end {
+                let dst_off = y * row_bytes + x_start_b;
+                frame.copy_within(first_row_off + x_start_b..first_row_off + x_end_b, dst_off);
             }
 
             bx = x_end;

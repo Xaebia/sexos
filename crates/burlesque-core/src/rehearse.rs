@@ -8,7 +8,11 @@ use sex_canvas::{Canvas, Color, Rect};
 use sex_font::Weight;
 use crate::deck::Deck;
 use crate::elements::Transition;
-use crate::render::{draw_text_run, render_deck_transition, render_magic_move_frame, render_slide_at_build};
+use crate::glyph_cache::TextScratch;
+use crate::render::{
+    draw_text_run_with_scratch, render_deck_transition, render_magic_move_frame,
+    render_slide_at_build, resolved_font_id,
+};
 
 /// Recorded slide timing data from a rehearsal run.
 #[derive(Clone, Debug, PartialEq)]
@@ -353,6 +357,9 @@ pub fn render_rehearsal_hud(
 
     let sans_font = sex_font::resolve_font(false, Weight::Regular, false);
     let mono_font = sex_font::resolve_font(true, Weight::Regular, false);
+    let sans_id = sans_font.as_ref().map(|f| resolved_font_id(false, f)).unwrap_or(0);
+    let mono_id = mono_font.as_ref().map(|f| resolved_font_id(true, f)).unwrap_or(0);
+    let mut text_scratch = TextScratch::new();
 
     let sx = width as f32 / 480.0;
     let sy = height as f32 / 270.0;
@@ -368,8 +375,9 @@ pub fn render_rehearsal_hud(
     canvas.fill_circle(21.0 * sx, 19.0 * sy, 3.8 * sx, Color::WHITE);
 
     if let Some(ref font) = sans_font {
-        draw_text_run(
+        draw_text_run_with_scratch(
             font,
+            sans_id,
             "RECORDING TIMINGS",
             9.5 * sy,
             29.0 * sx,
@@ -380,6 +388,7 @@ pub fn render_rehearsal_hud(
             canvas.pixels_mut(),
             width,
             height,
+            &mut text_scratch,
         );
     }
 
@@ -393,8 +402,9 @@ pub fn render_rehearsal_hud(
     let total_timer_str = format!("TOTAL: {:02}:{:02}", total_mins, total_secs);
 
     if let Some(ref font) = mono_font {
-        draw_text_run(
+        draw_text_run_with_scratch(
             font,
+            mono_id,
             &slide_timer_str,
             13.0 * sy,
             160.0 * sx,
@@ -405,10 +415,12 @@ pub fn render_rehearsal_hud(
             canvas.pixels_mut(),
             width,
             height,
+            &mut text_scratch,
         );
 
-        draw_text_run(
+        draw_text_run_with_scratch(
             font,
+            mono_id,
             &total_timer_str,
             13.0 * sy,
             270.0 * sx,
@@ -419,6 +431,7 @@ pub fn render_rehearsal_hud(
             canvas.pixels_mut(),
             width,
             height,
+            &mut text_scratch,
         );
     }
 
@@ -447,7 +460,7 @@ pub fn render_rehearsal_hud(
     let inner_h = (card_h - inner_pad * 2.0) as u32;
 
     if inner_w > 16 && inner_h > 16 {
-        let mut left_buf = vec![0u32; (inner_w * inner_h) as usize];
+        let mut card_buf = vec![0u32; (inner_w * inner_h) as usize];
         if let Some(slide) = rehearsal.deck.get_slide(rehearsal.current_slide) {
             render_slide_at_build(
                 slide,
@@ -455,13 +468,13 @@ pub fn render_rehearsal_hud(
                 rehearsal.deck.aspect_ratio,
                 rehearsal.current_build,
                 None,
-                &mut left_buf,
+                &mut card_buf,
                 inner_w,
                 inner_h,
             );
         }
 
-        // Blit left_buf into canvas at (left_rect.x + inner_pad, left_rect.y + inner_pad)
+        // Blit left card into canvas at (left_rect.x + inner_pad, left_rect.y + inner_pad)
         let ox = (left_rect.x + inner_pad) as usize;
         let oy = (left_rect.y + inner_pad) as usize;
         for y in 0..(inner_h as usize) {
@@ -469,12 +482,12 @@ pub fn render_rehearsal_hud(
             let dst_row = (oy + y) * (width as usize) + ox;
             if dst_row + (inner_w as usize) <= canvas.pixels_mut().len() {
                 canvas.pixels_mut()[dst_row..dst_row + (inner_w as usize)]
-                    .copy_from_slice(&left_buf[src_row..src_row + (inner_w as usize)]);
+                    .copy_from_slice(&card_buf[src_row..src_row + (inner_w as usize)]);
             }
         }
 
-        // Render right card: next build OR next slide preview
-        let mut right_buf = vec![0u32; (inner_w * inner_h) as usize];
+        // Reuse single card buffer for right card: next build OR next slide preview
+        card_buf.fill(0);
         let num_builds = rehearsal.deck.get_slide(rehearsal.current_slide).map(|s| s.builds.len()).unwrap_or(0);
 
         if rehearsal.current_build < num_builds {
@@ -486,7 +499,7 @@ pub fn render_rehearsal_hud(
                     rehearsal.deck.aspect_ratio,
                     rehearsal.current_build + 1,
                     None,
-                    &mut right_buf,
+                    &mut card_buf,
                     inner_w,
                     inner_h,
                 );
@@ -498,13 +511,13 @@ pub fn render_rehearsal_hud(
                 rehearsal.deck.aspect_ratio,
                 0,
                 None,
-                &mut right_buf,
+                &mut card_buf,
                 inner_w,
                 inner_h,
             );
         } else {
             // End of presentation
-            right_buf.fill(0xFF1E293B);
+            card_buf.fill(0xFF1E293B);
         }
 
         let rox = (right_rect.x + inner_pad) as usize;
@@ -514,7 +527,7 @@ pub fn render_rehearsal_hud(
             let dst_row = (roy + y) * (width as usize) + rox;
             if dst_row + (inner_w as usize) <= canvas.pixels_mut().len() {
                 canvas.pixels_mut()[dst_row..dst_row + (inner_w as usize)]
-                    .copy_from_slice(&right_buf[src_row..src_row + (inner_w as usize)]);
+                    .copy_from_slice(&card_buf[src_row..src_row + (inner_w as usize)]);
             }
         }
     }
@@ -525,8 +538,9 @@ pub fn render_rehearsal_hud(
     let build_text = format!("Build: {} / {}", rehearsal.current_build, num_builds);
 
     if let Some(ref font) = sans_font {
-        draw_text_run(
+        draw_text_run_with_scratch(
             font,
+            sans_id,
             &counter_text,
             12.0 * sy,
             pad + 4.0 * sx,
@@ -537,10 +551,12 @@ pub fn render_rehearsal_hud(
             canvas.pixels_mut(),
             width,
             height,
+            &mut text_scratch,
         );
 
-        draw_text_run(
+        draw_text_run_with_scratch(
             font,
+            sans_id,
             &build_text,
             12.0 * sy,
             width as f32 / 2.0 + pad,
@@ -551,6 +567,7 @@ pub fn render_rehearsal_hud(
             canvas.pixels_mut(),
             width,
             height,
+            &mut text_scratch,
         );
     }
 }

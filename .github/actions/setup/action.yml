@@ -45,8 +45,8 @@ runs:
       # (not silent) update errors, mirror switch + retry when the lists come back empty,
       # 30 s connection timeouts with retries (a stalled mirror hung apt 20+ minutes on
       # PR #433). Later apt calls in the job use the same script and settings.
-      pkgs="ripgrep clang lld llvm clang-20 lld-20 llvm-20 wabt nasm musl-dev cmake ninja-build meson acpica-tools mtools gdisk dosfstools ruby"
-      if [[ "${{ inputs.qemu }}" == true ]]; then pkgs="$pkgs xorriso qemu-system-x86"; fi
+      pkgs="ripgrep clang lld llvm clang-20 lld-20 llvm-20 wabt nasm musl-dev cmake ninja-build meson acpica-tools mtools gdisk dosfstools ruby xorriso"
+      if [[ "${{ inputs.qemu }}" == true ]]; then pkgs="$pkgs qemu-system-x86"; fi
       bash scripts/ci/apt_install.sh $pkgs
   - name: Rust toolchain cache
     uses: actions/cache@v4

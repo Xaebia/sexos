@@ -16,7 +16,6 @@
 use crate::caps::CapSet;
 use crate::shell::{self, CapHost, Next, Terminal};
 use crate::x9files::{Clock, SharedFiles, X9Stream};
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use xsh::handshake::REFUSED_UNKNOWN_KEY;
@@ -28,6 +27,7 @@ const MAX_RECORD: usize = (1 << 20) + xsh::record::OVERHEAD;
 const MAX_STREAMS: usize = 16;
 /// Data bytes in one frame.
 const CHUNK: usize = 32 << 10;
+const X9_SCRATCH_RETAIN_MAX: usize = 256 << 10;
 
 /// One line of `xsh_authorized`: a fingerprint, its caps, and a note.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,10 +42,18 @@ pub fn parse_authorized(text: &str) -> (Vec<XshKey>, Vec<(usize, String)>) {
         if line.is_empty() || line.starts_with('#') { continue; }
         let mut words = line.split_whitespace();
         let Some(fingerprint) = words.next().and_then(parse_fingerprint) else { errors.push((i + 1, "does not start with an xsh-sha384: fingerprint".to_string())); continue };
-        let (caps, note): (Vec<&str>, Vec<&str>) = words.partition(|w| w.starts_with("cap://"));
-        let caps: Vec<String> = caps.into_iter().map(str::to_string).collect();
+        let mut caps = Vec::new();
+        let mut note = String::new();
+        for w in words {
+            if w.starts_with("cap://") {
+                caps.push(w.to_string());
+            } else {
+                if !note.is_empty() { note.push(' '); }
+                note.push_str(w);
+            }
+        }
         if let Err(why) = CapSet::parse(&caps) { errors.push((i + 1, why)); continue; }
-        keys.push(XshKey { fingerprint, caps, note: note.join(" ") });
+        keys.push(XshKey { fingerprint, caps, note });
     }
     (keys, errors)
 }
@@ -62,22 +70,35 @@ pub struct XshConnection {
     state: State,
     input: Vec<u8>,
     out: Vec<u8>,
+    x9_scratch: Vec<u8>,
     log: Vec<String>,
     caps: Rc<CapSet>,
     shell: bool,
-    streams: BTreeMap<u32, Stream>,
+    streams: Vec<(u32, Stream)>,
 }
 
 impl XshConnection {
     /// `clock` gives unix seconds (cap expiry); `rng` fills buffers with random bytes.
     pub fn new(identity: Arc<Identity>, keys: Arc<Vec<XshKey>>, files: SharedFiles, rng: Box<dyn FnMut(&mut [u8])>, clock: Clock) -> Self {
-        Self { identity, keys, files, clock, rng, state: State::Hello, input: Vec::new(), out: Vec::new(), log: Vec::new(), caps: Rc::new(CapSet::default()), shell: false, streams: BTreeMap::new() }
+        Self { identity, keys, files, clock, rng, state: State::Hello, input: Vec::new(), out: Vec::new(), x9_scratch: Vec::new(), log: Vec::new(), caps: Rc::new(CapSet::default()), shell: false, streams: Vec::new() }
     }
     pub fn output(&mut self) -> Vec<u8> { std::mem::take(&mut self.out) }
     pub fn closed(&self) -> bool { matches!(self.state, State::Closed) }
     pub fn take_log(&mut self) -> Vec<String> { std::mem::take(&mut self.log) }
 
+    #[inline]
+    fn find_stream(&self, stream: u32) -> Option<usize> {
+        self.streams.iter().position(|(id, _)| *id == stream)
+    }
+
+    #[inline]
+    fn remove_stream(&mut self, stream: u32) -> Option<Stream> {
+        let idx = self.find_stream(stream)?;
+        Some(self.streams.swap_remove(idx).1)
+    }
+
     fn message(&mut self, bytes: &[u8]) {
+        self.out.reserve(4 + bytes.len());
         self.out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
         self.out.extend_from_slice(bytes);
     }
@@ -88,6 +109,14 @@ impl XshConnection {
     }
     fn send_data(&mut self, stream: u32, lane: u8, bytes: &[u8]) {
         for part in bytes.chunks(CHUNK) { self.send(&[Frame::Data { stream, lane, bytes: part.to_vec() }]); }
+    }
+    fn send_data_owned(&mut self, stream: u32, lane: u8, bytes: Vec<u8>) {
+        if bytes.is_empty() { return; }
+        if bytes.len() <= CHUNK {
+            self.send(&[Frame::Data { stream, lane, bytes }]);
+        } else {
+            self.send_data(stream, lane, &bytes);
+        }
     }
 
     fn max_frame_len(&self) -> usize {
@@ -122,9 +151,11 @@ impl XshConnection {
             }
             self.input.extend_from_slice(&bytes[..need]);
             bytes = &bytes[need..];
-            let message = std::mem::take(&mut self.input);
+            let mut message = std::mem::take(&mut self.input);
             self.step(&message[4..total]);
             if self.closed() { return Err(()); }
+            message.clear();
+            self.input = message;
         }
 
         while !bytes.is_empty() {
@@ -199,13 +230,13 @@ impl XshConnection {
     fn host(&self) -> CapHost { CapHost::new(self.files.clone(), self.caps.clone(), self.clock.clone()) }
 
     fn open(&mut self, stream: u32, kind: Kind, arg: &str, cols: u16) -> Result<(), &'static str> {
-        if stream % 2 == 0 || self.streams.contains_key(&stream) { return Err("stream number is not free"); }
+        if stream % 2 == 0 || self.find_stream(stream).is_some() { return Err("stream number is not free"); }
         if self.streams.len() >= MAX_STREAMS { return Err("too many streams are open"); }
         match kind {
             Kind::X9 => {
                 if self.caps.files.is_empty() { return Err("this key has no file caps on this machine"); }
                 self.send(&[Frame::Accept { stream }]);
-                self.streams.insert(stream, Stream::Files(X9Stream::new(self.files.clone(), self.caps.clone(), self.clock.clone())));
+                self.streams.push((stream, Stream::Files(X9Stream::new(self.files.clone(), self.caps.clone(), self.clock.clone()))));
             }
             Kind::Command | Kind::Terminal if !self.shell => return Err("this key has no shell cap (cap://sexshell) on this machine; it may use files: xsh ls, get, put"),
             Kind::Command => {
@@ -213,15 +244,15 @@ impl XshConnection {
                 let (text, status) = shell::run_command(arg, self.host());
                 self.log.push(format!("ran: {arg}"));
                 // What went wrong goes to the error lane, like any program's.
-                self.send_data(stream, if status == 0 { 0 } else { 1 }, text.as_bytes());
+                self.send_data_owned(stream, if status == 0 { 0 } else { 1 }, text.into_bytes());
                 self.send(&[Frame::Exit { stream, status }]);
             }
             Kind::Terminal => {
                 self.send(&[Frame::Accept { stream }]);
                 let terminal = Terminal::new(self.host(), cols);
                 let hello = terminal.greeting();
-                self.send_data(stream, 0, &hello);
-                self.streams.insert(stream, Stream::Terminal(terminal));
+                self.send_data_owned(stream, 0, hello);
+                self.streams.push((stream, Stream::Terminal(terminal)));
             }
             _ => return Err("this server does not offer that kind of stream"),
         }
@@ -236,36 +267,53 @@ impl XshConnection {
                     self.send(&[Frame::Refuse { stream, reason: reason.to_string() }]);
                 }
             }
-            Frame::Data { stream, bytes, .. } => match self.streams.get_mut(&stream) {
-                Some(Stream::Files(files)) => match files.receive(&bytes) {
-                    Ok(answers) => self.send_data(stream, 0, &answers),
-                    Err(why) => {
-                        self.streams.remove(&stream);
-                        self.log.push(format!("closed a file stream: {why}"));
-                        self.send_data(stream, 1, format!("sexgate: {why}\n").as_bytes());
-                        self.send(&[Frame::Exit { stream, status: 1 }]);
+            Frame::Data { stream, bytes, .. } => {
+                let Some(idx) = self.find_stream(stream) else { return };
+                match &mut self.streams[idx].1 {
+                    Stream::Files(files) => {
+                        let mut scratch = std::mem::take(&mut self.x9_scratch);
+                        scratch.clear();
+                        let res = files.receive_into_vec(&bytes, &mut scratch);
+                        match res {
+                            Ok(()) => {
+                                self.send_data(stream, 0, &scratch);
+                                if scratch.capacity() <= X9_SCRATCH_RETAIN_MAX {
+                                    scratch.clear();
+                                    self.x9_scratch = scratch;
+                                }
+                            }
+                            Err(why) => {
+                                self.streams.swap_remove(idx);
+                                self.log.push(format!("closed a file stream: {why}"));
+                                self.send_data_owned(stream, 1, format!("sexgate: {why}\n").into_bytes());
+                                self.send(&[Frame::Exit { stream, status: 1 }]);
+                            }
+                        }
                     }
-                },
-                Some(Stream::Terminal(terminal)) => {
-                    let (shown, next) = terminal.receive(&bytes);
-                    self.send_data(stream, 0, &shown);
-                    if let Next::Exit(status) = next {
-                        self.streams.remove(&stream);
-                        self.send(&[Frame::Exit { stream, status }]);
+                    Stream::Terminal(terminal) => {
+                        let (shown, next) = terminal.receive(&bytes);
+                        self.send_data_owned(stream, 0, shown);
+                        if let Next::Exit(status) = next {
+                            self.streams.swap_remove(idx);
+                            self.send(&[Frame::Exit { stream, status }]);
+                        }
                     }
                 }
-                None => {}
-            },
+            }
             Frame::End { stream } => {
-                if self.streams.remove(&stream).is_some() { self.send(&[Frame::Exit { stream, status: 0 }]); }
+                if self.remove_stream(stream).is_some() { self.send(&[Frame::Exit { stream, status: 0 }]); }
             }
             Frame::Resize { stream, cols, .. } => {
-                if let Some(Stream::Terminal(terminal)) = self.streams.get_mut(&stream) { terminal.resize(cols); }
+                if let Some(idx) = self.find_stream(stream) {
+                    if let Stream::Terminal(terminal) = &mut self.streams[idx].1 { terminal.resize(cols); }
+                }
             }
             Frame::Signal { stream, .. } => {
-                if let Some(Stream::Terminal(terminal)) = self.streams.get_mut(&stream) {
-                    let shown = terminal.interrupt();
-                    self.send_data(stream, 0, &shown);
+                if let Some(idx) = self.find_stream(stream) {
+                    if let Stream::Terminal(terminal) = &mut self.streams[idx].1 {
+                        let shown = terminal.interrupt();
+                        self.send_data_owned(stream, 0, shown);
+                    }
                 }
             }
             Frame::Delegate { .. } => self.log.push("a grant was presented; grants are not honoured here yet".to_string()),
@@ -273,6 +321,7 @@ impl XshConnection {
             Frame::Bye { .. } => {
                 self.streams.clear();
                 self.input.clear();
+                self.x9_scratch.clear();
                 self.state = State::Closed;
             }
             _ => {}

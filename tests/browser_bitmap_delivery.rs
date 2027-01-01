@@ -355,6 +355,7 @@ fn reflow_while_waiting_coalesces_only_desired_and_old_ack_is_historical() {
     assert!(operations.iter().all(|op| match request(*op) {
         Request::Begin { sequence, .. }
         | Request::Chunk { sequence, .. }
+        | Request::Fill { sequence, .. }
         | Request::Commit { sequence, .. }
         | Request::Clear { sequence } => sequence == 3,
     }));

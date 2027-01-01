@@ -134,16 +134,20 @@ jobs:
       if: steps.scope.outputs.scope == 'docs'
       run: bash scripts/dev/check_root_allowlist.sh --strict
 
-  host:
-    name: Host regressions
+  host-shard:
+    name: Host regressions (${{ matrix.shard }}/4)
     needs: changes
     if: needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite'
     # Runs on the self-hosted Mac (x86_64 container under Rosetta, tools/ci/mac-runner)
     # when the repo variable SEXOS_MAC_RUNNER is 'on', never for pull requests from forks.
     runs-on: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","sexos-mac"]') || 'ubuntu-26.04' }}
-    # 23-35 min warm; a cold cargo cache (after a red master) or a slow apt mirror
-    # needs more. Rosetta on the Mac is slower.
-    timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 120 || 90 }}
+    # 4 balanced parallel shards (scripts/ci/host_shard.py); margin for cold cargo cache
+    # or Rosetta on the self-hosted Mac.
+    timeout-minutes: ${{ (vars.SEXOS_MAC_RUNNER == 'on' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 90 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
     - name: Checkout (attempt 1)
       id: checkout
@@ -160,288 +164,13 @@ jobs:
     - uses: ./.github/actions/setup
       with:
         qemu: "false"
-        # Its own cache of the host test builds (target/debug), saved by the nightly run.
-        target-cache: host
-    - name: Enforce root allowlist
-      run: bash scripts/dev/check_root_allowlist.sh --strict
-    - name: Rust image builder host tests
-      run: cargo test --locked --manifest-path tools/sexbuild/Cargo.toml
-    - name: rustfmt, for the kernel code budget
-      run: rustup component add rustfmt
-    - name: Host proof regressions
-      run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests -p 'test_*.py'
-    - name: Verify v1.0 syscall and sex-pdx ABI additive-only freeze
-      run: python3 scripts/check_abi_freeze.py
-    - name: Other systems' filesystems (FAT, exFAT, ext4, NTFS) on the host
-      run: bash scripts/volumes_host_gate.sh
-    - name: Program record pool size rule on the host
-      run: bash scripts/record_pool_host_gate.sh
-    - name: Program row pool rules on the host
-      run: bash scripts/program_pool_host_gate.sh
-    - name: Boot framebuffer inventory rules on the host
-      run: bash scripts/boot_fb_inventory_host_gate.sh
-    - name: IOMMU tables, page tables and lending window on the host
-      run: bash scripts/iommu_host_gate.sh
-    - name: Per-core I/O lanes (shared rings, adaptive polling, NVMe queues, RSS) on the host
-      run: bash scripts/lanes_host_gate.sh
-    - name: IPC v2 endpoints, reply capabilities and notifications on the host
-      run: bash scripts/ipc_v2_host_gate.sh
-    - name: Core microkernel server IPC fast-path (syscalls 102-104) and one-hop Window::open() gate
-      run: bash scripts/ipc_fastpath_ci_gate.sh
-    - name: Display model (KMS, EDID), Intel Gen12 and AMD DCN display engines on the host
-      run: bash scripts/kms_host_gate.sh
-    - name: Radeon acceleration (PSP firmware loading, SMU messages; simulated Strix Halo) on the host
-      run: bash scripts/amd_accel_host_gate.sh
-    - name: NVIDIA GSP-RM boot (GA104 firmware, VBIOS/FWSEC, WPR2 layout, RPC queues, simulated GPU) on the host
-      run: bash scripts/nvidia_gsp_host_gate.sh
-    - name: Satin Vulkan compute and Bobbin sm_86 compiler (simulated GA104, nvdisasm oracle) on the host
-      run: SATIN_ORACLE=required bash scripts/satin_host_gate.sh
-    - name: Hot-plug slots and window planning for docks and eGPUs on the host
-      run: bash scripts/hotplug_host_gate.sh
-    - name: sexdrive DMA lifetime and zero-copy reads on the host
-      run: bash scripts/sexdrive_dma_host_gate.sh
-    - name: Intel RAID (IMSM metadata, VMD bus) on the host
-      run: bash scripts/raid_host_gate.sh
-    - name: Hardware census table (names, owners, VMD warning) on the host
-      run: bash scripts/hwdb_host_gate.sh
-    - name: Intel audio DSP (SOF) boot, IPC3 and DMIC graph on the host
-      run: bash scripts/sof_host_gate.sh
-    - name: AMD audio coprocessor (ACP) power-up, PDM microphones and SoundWire on the host
-      run: bash scripts/acp_host_gate.sh
-    - name: Forked program record pages (SYS_WORLD) on the host
-      run: bash scripts/world_leaf_host_gate.sh
-    - name: Laptop parts (Realtek codec fixups and LEDs, touchpad variants, sensors) on the host
-      run: bash scripts/laptop_parts_host_gate.sh
-    - name: Intel audio DSP lease (sex_pdx::audio_dsp slots, regions, firmware names) on the host
-      run: cargo test --locked -p sex-pdx --test audio_dsp
-    - name: Ruffle, the shared context menu (wire, layout, keyboard and pointer navigation) on the host
-      run: cargo test --locked -p sex-pdx --test ruffle
-    - name: GPU service sender rule (Spindle reaches only telemetry) on the host
-      run: cargo test --locked -p sex-pdx --test nvk_sender --test front_program
-    - name: Driver SDK (Harness), its edu template driver, fuzz hooks and the hardware list on the host
-      run: bash scripts/driver_sdk_host_gate.sh
-    - name: USB isochronous endpoints and UVC camera detection on the host
-      run: bash scripts/usb_isoch_host_gate.sh
-    - name: WebRTC DTLS-SRTP, SRTP, RTP/RTCP, payload formats, jitter buffer and bandwidth estimate on the host
-      run: bash scripts/rtc_host_gate.sh
-    - name: Rounded window corners and soft shadows (Display decoration pass) on the host
-      run: bash scripts/display_decor_host_gate.sh
-    - name: Display library modules (damage regions, cursor plane, glass, pacing, colour) and SilkBar status pills on the host
-      run: bash scripts/display_modules_host_gate.sh
-    - name: Deadline scheduling class (earliest first, share of each window) on the host
-      run: bash scripts/scheduler_deadline_host_gate.sh
-    - name: SilkBar idle-wake planner (stretched quiet sleeps, clock cadence credit) on the host
-      run: rustc --edition=2021 --test servers/silkbar/src/idle_wake.rs -o "$RUNNER_TEMP/silkbar_idle_wake" && "$RUNNER_TEMP/silkbar_idle_wake"
-    - name: Velvet game rules and Weft input integration
-      run: cargo test --locked -p velvet --no-default-features
-    - name: Moan Weft app and project editing
-      run: cargo test --locked -p moan --no-default-features
-    - name: Moan plugin hosts (CLAP, VST3, LADSPA, LV2) and open plugins rebuilt for SexOS
-      run: MOAN_OPEN_PLUGINS_REQUIRED=1 cargo test --locked -p moan-plugin
-    - name: Moan native FFmpeg WAV, FLAC and Shine MP3 export oracle
-      run: |
-        bash scripts/ci/apt_install.sh ffmpeg
-        bash scripts/moan_export_host_gate.sh
-    - name: WebRTC peer connection engine (JSEP, two peers over loopback, VP8 matched against FFmpeg) on the host
-      run: SEX_RTC_REQUIRE_FFMPEG=1 cargo test --locked -p sex-rtc
-    - name: Moan timeline, edits and mixer on the host
-      run: bash scripts/moan_host_gate.sh
-    - name: Bell sound rate conversion on the host
-      run: bash scripts/sound_host_gate.sh
-    - name: Input gesture, keymap-layer and pointer modules on the host
-      run: bash scripts/input_modules_host_gate.sh
-    - name: Qupid keep-watching logic (episodes, skip and up-next cards) on the host
-      run: bash scripts/qupid_host_gate.sh
-    - name: Qupid Kodi repositories (addons.xml, versions, dependencies, checksums, addon zips) on the host
-      run: cargo test --locked -p sex-kodi
-    - name: Explicit program heap limits with actual Talc
-      run: bash scripts/program_heap_limit_host_gate.sh
-    - name: Unarmed recorder custody and restart contracts
-      run: bash scripts/desktop_recording_host_gate.sh
-    - name: Unarmed recorder application custom-target check
-      run: SEXOS_RECORDER=1 RUSTFLAGS="-C relocation-model=pic -C link-arg=-pie" cargo check --locked --manifest-path apps/record/Cargo.toml --target x86_64-sex-app.json -Z build-std=core,compiler_builtins,alloc -Z build-std-features=compiler-builtins-mem
-    - name: Native screenshot custody and PNG output on the host
-      run: bash scripts/desktop_capture_host_gate.sh
-    - name: HTML containing-block and replaced sizing
-      run: cargo test --locked -p sex-html
-    - name: Leather SDK sample models and real Weft widgets
-      run: cargo test --locked -p leather-samples --no-default-features
-    - name: Live autofill capability broker and SDK (host transport)
-      run: bash scripts/autofill_host_gate.sh
-    - name: Chastity encrypted vault and Weft UI
-      run: bash scripts/chastity_host_gate.sh
-    - name: Shields ad and tracker filters (Kaleidoscope, Qupid)
-      run: cargo test --locked --release -p sex-shields
-    - name: Browser extensions (manifests, match patterns, CRX/ZIP, declarativeNetRequest)
-      run: cargo test --locked -p sex-extensions
-    - name: Kaleidoscope agent control (MCP over HTTP, page snapshots, screenshots)
-      run: cargo test --locked -p sex-cobrowse
-    - name: X9 compute offload scheduler and RRNS sharded matrix offload
-      run: cargo test --locked -p sex-x9-offload
-    - name: Settings schema, file format, protocol and the Settings program's pages
-      run: bash scripts/settings_host_gate.sh
-    - name: egui backend (input mapping, CPU rasterizer, whole frames of the egui demo)
-      run: cargo test --locked -p sex-egui
-    - name: Vegavis, the assistant (Markdown drawing, clock; core tests live in xirtus/Vegavis)
-      run: cargo test --locked -p vegavis
-    - name: Weft toolkit and Abacus (layout, input, menus, palette, dialogs, tabs, accessibility)
-      run: cargo test --locked -p weft --features color-emoji && cargo test --locked -p abacus --no-default-features && cargo build --locked -p sexport --no-default-features && cargo test --locked -p valentine --no-default-features
-    - name: Signed package format and store catalog
-      run: cargo test --locked -p sex-pkg
-    - name: Spreadeagle workbook engine, office painting and the 20-document round trip (host)
-      run: cargo test --locked -p spreadeagle -p assuit -p gestalt -p sex-office -p docroundtrip && bash scripts/docroundtrip.sh "$RUNNER_TEMP/docroundtrip"
-    - name: Disk layouts (GPT, FAT, install beside other systems)
-      run: cargo test --locked -p sex-disk --lib
-    - name: Keyboard layouts, dead keys and Compose
-      run: cargo test --locked -p sex-keymap
-    - name: Fonts (fallbacks, colour emoji, bold and italic, hinting, darkening, gamma), icon set and theme tokens
-      run: cargo test --locked -p sex-font -p sex-icons -p sex-theme --features sex-font/alloc && python3 scripts/brand/icons.py --check
-    - name: Shaping (rustybuzz vs hb-shape), Arabic joining and bidi
-      run: cargo test --locked -p sex-shape --features shaping
-    - name: Shuttle userspace font fallback, RTL/BiDi shaping and font picker on the host
-      run: bash scripts/shuttle_host_gate.sh
-    - name: PKU gate stubs (kernel study Phase 6) built and run under real protection keys on the host
-      run: cargo test --locked -p sex-gate -- --nocapture
-    - name: Loom engines (batch rename, duplicates, usage map, tags, compare) on the host
-      run: cargo test --locked -p loom-core
-    - name: Vellum annotations, forms and incremental PDF saves on the host
-      run: cargo test --locked -p vellum-edit
-    - name: Gaze decoders (EXIF orientation, JPEG XL, SVG, RAW previews) on the host
-      run: cargo test --locked -p gaze-codecs --all-features
-    - name: Vellum app (annotation geometry, form order, thumbnails) on the host
-      run: cargo test --locked -p pdf
-    - name: Image codecs (WebP, animated GIF, AVIF, HEIC, 4-quadrant fidelity, 50k fuzzer) on the host
-      run: bash scripts/sex_codecs_host_gate.sh
-    - name: Aftercare backups (dedup, encryption, restore, prune, check) on the host
-      run: cargo test --locked -p aftercare-core && cargo test --locked -p aftercare-core --features std,remote
-    - name: Aftercare app (folder store, restore hashes, settings, schedule) on the host
-      run: cargo test --locked -p aftercare
-    - name: Loom archives (zip, tar, 7z, gz, zst, xz) with Python interop on the host
-      run: cargo test --locked -p sex-archive --features std
-    - name: Polyamour 3D core (meshes, modifiers, booleans, path tracer, glTF/OBJ/STL/PLY/.blend, polyops + Python API)
-      run: bash scripts/polyamour/check_wasm_guest.sh && cargo test --locked --release -p sex-3d -p polyamour -p polyamour-sdk -p polyamour-wasm
-    - name: Burlesque presentations engine (PPTX, ODP, presenter view, PDF export) on the host
-      run: bash scripts/burlesque_host_gate.sh
-    - name: Cabaret studio, Filigree fonts and the shared colour, broadcast and audio engines on the host
-      run: |
-        cargo test --locked -p sex-color -p cabaret-core -p cabaret-proto -p cabaret-plugins -p filigree-core -p moan-core -p moan-plugin -p sex-voice
-        python3 -m unittest discover -q -s crates/sex-voice/adapters -p 'test_*.py'
-        cargo test --locked -p cabaret -p filigree --no-default-features
-        cargo test --locked -p sex-pdx --test cabaret_omatools
-        cargo test --locked -p sex-font --features inspect --lib
-    - name: Pinyin input method
-      run: cargo test --locked -p sex-ime
-    - name: Voyeur search ranking and Abacus answers
-      run: cargo test --locked -p voyeur
-    - name: Mesh history, graphs and layout on the host
-      run: cargo test --locked -p sex-mesh
-    - name: Whisper voice (eSpeak NG speech, stop, determinism), its Shell wire and the a11y tree transport
-      run: |
-        cargo test --locked -p sex-speech
-        cargo test --locked -p sex-pdx --test speech_voice
-        cargo test --locked -p sex-pdx --test a11y
-    - name: Screen sharing wire, picker layout, bank and Shell custody on the host
-      run: cargo test --locked -p sex-pdx --test screen_share && cargo test --locked -p sex-pdx --test program_image && cargo test --locked -p sex-pdx --test boot_routes && cargo test --locked -p sex-pdx --test launcher_present && cargo test --locked -p sex-pdx --test program_pool
-    - name: Tatami settings pages and pointer settings wire on the host
-      run: cargo test --locked -p settings && cargo test --locked -p sex-pdx --test pointer_settings
-    - name: Denim page compression (compressed RAM codec)
-      run: cargo test --locked -p denim
-    - name: SNTP client codec (network time)
-      run: cargo test --locked -p sex-ntp
-    - name: Splicy editing core (timeline, edit by transcript, suggestions, render plan, OTIO)
-      run: cargo test --locked -p sex-splice
-    - name: Splicy window (delete a sentence on screen, its frames and sound are gone)
-      run: bash scripts/splicy_host_gate.sh
-    - name: Splicy export (WebM VP9+Opus, MP4 H.264+AAC, MP4 AV1+Opus) through system FFmpeg
-      run: |
-        bash scripts/ci/apt_install.sh ffmpeg pkg-config libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
-        python3 scripts/splicy_export_host_gate.py "$RUNNER_TEMP/splicy-export"
-    - name: Kaleidoscope MediaRecorder encoder (WebM VP8/VP9 + Opus in pieces, decoded back) through system FFmpeg
-      run: |
-        bash scripts/ci/apt_install.sh pkg-config libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev
-        SEXOS_MEDIA_HOST_FFMPEG=1 cargo test --locked -p sex-media --test live
-    - name: RFB (VNC) client and server codec, byte-exact goldens
-      run: cargo test --locked -p sex-rfb
-    - name: Serenade audio recorder engine (VOX, dBFS meters, waveform mipmaps, WAV/cue) on the host
-      run: bash scripts/serenade_host_gate.sh
-    - name: Flash UVC webcam protocol, server and capture app on the host
-      run: bash scripts/flash_host_gate.sh
-    - name: Web Audio graph (mixing, params, filters, analyser FFT, microphone and stream taps) on the host
-      run: cargo test --locked -p sex-webaudio
-    - name: Multipass accounts, Shibari keeper (link fixtures, tokens never leave)
-      run: cargo test --locked -p shibari -p sex-multipass -p leeloo-wink -p leeloo-accounts -p leeloo-trousseau -p leeloo-keychain && cargo test --locked -p leeloo-accounts --no-default-features && cargo test --locked -p sex-config --features accounts,trousseau,keychain && cargo test --locked -p sex-pdx --test lock_name --test wink_advert --test wink_lock && cargo test --locked -p wink
-    - name: Valentine mail (IMAP IDLE + SMTP send-then-receive fixture, MIME, threads)
-      run: cargo test --locked -p sex-mail
-    - name: SexOS filesystem check and repair (injected faults), versions kept on save
-      run: cargo test --locked --release -p sexfs --features repair --lib && cargo test --locked --release -p sexfs --test keep_versions && cargo test --locked -p sex-pdx --test versions
-    - name: SexOS filesystem against a model (small and at scale, verify after every operation), power cuts, atomic replace and the overwrite regression (negative controls)
-      run: bash scripts/sexfs_host_gate.sh
-    - name: Corset disks, GPT editor, FAT32/exFAT/SexFS formatters, SMART and BDSM encryption on the host
-      run: bash scripts/corset_host_gate.sh
-    - name: Corset plans (step sentences, typed-name confirmation, re-read before apply, write order) on the host
-      run: cargo test --locked -p corset --lib
-    - name: Network stack (IPv6 resolvers, accept backlog, UDP queues) on the host
-      run: cargo test --locked -p sex-net --lib
-    - name: WebRTC SDP (Chrome, Firefox, SFU round trips) and STUN/ICE/TURN (RFC 5769 vectors, agents over NAT and relays) on the host
-      run: cargo test --locked -p sex-sdp -p sex-ice
-    - name: HTTP/2 client (HPACK, 50 streams) against a real h2 server, plain and over TLS
-      run: |
-        python3 -m pip install --quiet --user --break-system-packages h2==4.4.1
-        SEXOS_REQUIRE_H2=1 cargo test --locked -p sex-http --lib h2
-        SEXOS_REQUIRE_H2=1 cargo test --locked -p sex-tls --features open-web --lib alpn
-    - name: WireGuard protocol (Python peer interop) and SSH client (real OpenSSH) on the host
-      run: |
-        bash scripts/ci/apt_install.sh openssh-server
-        # The runner account is password-locked; without PAM sshd refuses locked accounts even for keys.
-        sudo usermod -p '*' "$USER"
-        cargo test --locked -p sex-wg
-        # Spindle's `vpn` words for sexnet (megawave 6 lane P4).
-        cargo test --locked -p sex-pdx --test vpn
-        cargo test --locked -p sex-ssh
-        # sexgate: the real OpenSSH sftp and ssh clients against the daemon core, and
-        # the xsh client core against its xsh server.
-        cargo test --locked -p sexgate-core
-    - name: Loom network places (SFTP via real OpenSSH, WebDAV, S3 with SigV4) on the host
-      run: |
-        bash scripts/ci/apt_install.sh openssh-server openssh-sftp-server
-        sudo usermod -p '*' "$USER"
-        cargo test --locked -p loom-remote
-    - name: Disk and CD images (ISO/UDF/qcow2/VHD/VHDX/VMDK, partitions) on the host
-      run: |
-        bash scripts/ci/apt_install.sh xorriso genisoimage udftools qemu-utils gdisk fdisk dosfstools e2fsprogs
-        cargo test --locked -p sex-diskimage
-    - name: BitTorrent engine (sex-torrent) goldens and protocol tests on the host
-      run: cargo test --locked -p sex-torrent
-    - name: Swingers downloads from and seeds to aria2 on the host
-      run: |
-        bash scripts/ci/apt_install.sh aria2 transmission-cli
-        bash scripts/swingers_host_gate.sh
-    - name: Needle printing and scanning protocols (IPP, PWG raster, DNS-SD, eSCL goldens)
-      run: |
-        cargo test --locked -p sex-print
-        cargo build --locked -p needle
-        python3 scripts/needle_host_test.py
-    - name: Crash record format host regressions
-      run: bash scripts/crash_log_host_gate.sh
-    - name: Climax benchmark, torture runner and thermal throttling analyzer on the host
-      run: bash scripts/climax_host_gate.sh
-    - name: Experimental JS baseline JIT differential and emitted-code gates
-      run: |
-        SEXJS_NATIVE=0 cargo test --release -p sex-js --features baseline-jit -- --test-threads=1 --nocapture
-        SEXJS_NATIVE=1 cargo test --release -p sex-js --features baseline-jit -- --test-threads=1 --nocapture
-    - name: QuickJS parser bytecode and semantic differential
-      run: |
-        git init "$RUNNER_TEMP/quickjs-parser-source"
-        git -C "$RUNNER_TEMP/quickjs-parser-source" remote add origin https://github.com/quickjs-ng/quickjs.git
-        ok=0
-        for attempt in 1 2 3 4; do
-          if timeout 120 git -C "$RUNNER_TEMP/quickjs-parser-source" fetch --depth 1 origin 3c9afc9943323ee9c7dbd123c0cd991448f4b6c2; then ok=1; break; fi
-          [ "$attempt" -lt 4 ] && sleep "$((1 << attempt))"
-        done
-        [ "$ok" -eq 1 ]
-        python3 scripts/quickjs_parser_continuations_gate.py --quickjs "$RUNNER_TEMP/quickjs-parser-source" --out "$RUNNER_TEMP/quickjs-parser-proof"
+        # Per-shard host target cache (falls back to legacy `host` cache until first master save).
+        target-cache: host-${{ matrix.shard }}
+        target-cache-fallback: host
+    - name: Run host regressions shard ${{ matrix.shard }}/4
+      run: python3 scripts/ci/host_shard.py --shard ${{ matrix.shard }}/4
     - name: Preserve paired parser proof
-      if: ${{ !cancelled() }}
+      if: ${{ !cancelled() && matrix.shard == 3 }}
       uses: actions/upload-artifact@v4
       with:
         name: quickjs-parser-proof
@@ -449,45 +178,22 @@ jobs:
           ${{ runner.temp }}/quickjs-parser-proof/result.json
           ${{ runner.temp }}/quickjs-parser-proof/*-build.log
           ${{ runner.temp }}/quickjs-parser-proof/fixtures
-    - name: Actual Web viewport bounds and tiny toolbar rendering
-      run: |
-        rustc --edition=2021 -O -C overflow-checks=on --test tests/web_viewport.rs -o "$RUNNER_TEMP/web-viewport"
-        "$RUNNER_TEMP/web-viewport"
-        cargo test --locked -p sex-web --test viewport
-        cargo test --locked --offline -p kaleidoscope --no-default-features --release --test browser_script --test browser_html_text
-    - name: Intel Wi-Fi driver core (crypto vectors, handshakes, firmware files, power-up)
-      run: bash scripts/wifi_host_gate.sh
-    - name: Realtek RTL8852CE Wi-Fi driver core (firmware files, PCIe power-on on a simulated chip)
-      run: bash scripts/wifi_rtw_host_gate.sh
-    - name: Cufflinks Bluetooth host stack (HCI goldens, SMP vectors, Intel firmware load, pairing)
-      run: bash scripts/bt_host_gate.sh
-    - name: Thunderbolt 4 host driver core (control ring, CRC-32C, firmware connection manager model)
-      run: bash scripts/thunderbolt_host_gate.sh
-    - name: Batik layered image editor engine (12 blend modes, brush, adjustments, PSD, ORA) on the host
-      run: bash scripts/batik_host_gate.sh
-    - name: Power off and restart through ACPI (host half)
-      run: bash scripts/power_host_gate.sh
-    - name: Drag VM ABI layouts and VMX/EPT encodings (host half), Crossdress cell on KVM when the runner has it
-      run: |
-        if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm || true; fi
-        bash scripts/drag_host_gate.sh
-    - name: Laptop power model (embedded controller, battery, backlight, thermal, _CRS)
-      run: cargo test --locked -p sex-laptop
-    - name: AMD laptop power (SMU mailbox, PMC s2idle/S0ix hints, PMF power slider) on a simulated SMU
-      run: cargo test --locked -p sex-amd-pm
-    - name: Touchpad model (I2C HID, report descriptors, contacts, gestures)
-      run: cargo test --locked -p sex-hid-touch
-    - name: DesignWare I2C bus (simulated controller) and the touchpad hand-off wire
-      run: cargo test --locked -p sex-i2c-dw && cargo test --locked -p sex-pdx --test touchpad_found
-    - name: PCIe power management (ASPM, L1 substates, LTR, D-states on a simulated config space)
-      run: cargo test --locked -p sex-pcipm
-    - name: CPU idle states (which MWAIT C-state an idle core enters)
-      run: cargo test --locked -p sex-idle -p sex-suspend
     - name: Save the host test builds for the next runs
       if: github.ref == 'refs/heads/master'
       uses: ./.github/actions/save-target
       with:
-        target-cache: host
+        target-cache: host-${{ matrix.shard }}
+
+  host:
+    name: Host regressions
+    needs: [changes, host-shard]
+    if: ${{ always() && !cancelled() && (needs.changes.outputs.scope == 'full' || needs.changes.outputs.scope == 'lite') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+    - name: Require all 4 host regression shards
+      run: |
+        [[ "${{ needs.host-shard.result }}" == success ]]
 
   truth:
     name: Host kernel-model regressions (${{ matrix.shard }}/3)
@@ -2317,7 +2023,7 @@ jobs:
 
   build:
     if: ${{ !cancelled() }}
-    needs: [changes, host, truth, image, editions, boot, web, desktop, devices, crossdress-linux, programs, media, editor, crash, profiles, input-payload-proof, js-jit, recording, productivity, terminal-editor, documents-pictures, reading, places, leaks, latency, denim-double, wild-build, wild-gates, wild-linker, llvm-sexos, native-rustc, native-cargo]
+    needs: [changes, host-shard, host, truth, image, editions, boot, web, desktop, devices, crossdress-linux, programs, media, editor, crash, profiles, input-payload-proof, js-jit, recording, productivity, terminal-editor, documents-pictures, reading, places, leaks, latency, denim-double, wild-build, wild-gates, wild-linker, llvm-sexos, native-rustc, native-cargo]
     runs-on: ubuntu-26.04
     steps:
     # Every job must pass. A job may be skipped only when the scope leaves it out:
@@ -2329,7 +2035,7 @@ jobs:
         scope = '${{ needs.changes.outputs.scope }}'
         print('scope', scope, r)
         ok = r.pop('changes') == 'success' and scope in ('full', 'lite', 'smoke', 'docs', 'mirror')
-        needed = {'full': set(r), 'lite': {'host', 'truth', 'image'}, 'smoke': {'image'}, 'docs': set(), 'mirror': set()}.get(scope, set(r))
+        needed = {'full': set(r), 'lite': {'host-shard', 'host', 'truth', 'image'}, 'smoke': {'image'}, 'docs': set(), 'mirror': set()}.get(scope, set(r))
         # Narrowed heavy jobs (scripts/ci_paths.conf) may be skipped when their inputs did not change.
         if '${{ needs.changes.outputs.llvm }}' != 'true': needed.discard('llvm-sexos')
         needed -= set(filter(None, '${{ needs.changes.outputs.skip }}'.split(',')))

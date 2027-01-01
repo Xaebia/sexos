@@ -75,6 +75,10 @@ impl<const N:usize> Stores<N>{
         let index=self.installed_index(owner,sid)?;
         self.stages[index].receive(owner,task,sid,request)
     }
+    pub fn fill(&mut self,owner:u32,task:u32,sid:u64,sequence:u32,offset:usize,count:usize,region:&[u8])->bool{
+        let Some(index)=self.installed_index(owner,sid) else{return false};
+        self.stages[index].fill(owner,task,sid,sequence,offset,count,region)
+    }
     pub fn sequence(&self,owner:u32,sid:u64)->Option<u32>{
         Some(self.stages[self.installed_index(owner,sid)?].sequence())
     }

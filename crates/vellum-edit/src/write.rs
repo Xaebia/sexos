@@ -3,15 +3,58 @@
 
 use std::collections::BTreeMap;
 
-use crate::cos::{write_object, Dict, Object};
+use crate::cos::{push_u16, push_u32, push_usize, write_object, Dict, Object};
 use crate::doc::{Document, Entry, XrefStyle};
 use crate::Error;
 
-pub(crate) fn incremental(doc: &Document, changes: &BTreeMap<u32, (u16, Object)>, next_num: u32) -> Result<Vec<u8>, Error> {
+#[inline]
+fn push_xref_entry_line(out: &mut Vec<u8>, off: usize, gen: u16) {
+    // Fast zero-alloc 20-byte formatting for standard <= 10-digit offsets; never truncates larger offsets.
+    if off <= 9_999_999_999 {
+        let mut line = *b"0000000000 00000 n \n";
+        let mut v = off as u64;
+        for slot in (0..10).rev() {
+            line[slot] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let mut g = gen;
+        for slot in (11..16).rev() {
+            line[slot] = b'0' + (g % 10) as u8;
+            g /= 10;
+            if g == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&line);
+    } else {
+        push_usize(out, off);
+        out.push(b' ');
+        let mut gbuf = *b"00000 n \n";
+        let mut g = gen;
+        for slot in (0..5).rev() {
+            gbuf[slot] = b'0' + (g % 10) as u8;
+            g /= 10;
+            if g == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(&gbuf);
+    }
+}
+
+pub(crate) fn incremental(
+    doc: &Document,
+    changes: &BTreeMap<u32, (u16, Object)>,
+    next_num: u32,
+) -> Result<Vec<u8>, Error> {
     if changes.is_empty() {
         return Ok(doc.data.clone());
     }
-    let mut out = Vec::with_capacity(doc.data.len() + 4096);
+    let est_extra = changes.len().saturating_mul(128).saturating_add(4096);
+    let mut out = Vec::with_capacity(doc.data.len().saturating_add(est_extra));
     out.extend_from_slice(&doc.data);
     if !out.ends_with(b"\n") && !out.ends_with(b"\r") {
         out.push(b'\n');
@@ -20,11 +63,14 @@ pub(crate) fn incremental(doc: &Document, changes: &BTreeMap<u32, (u16, Object)>
     let mut entries: BTreeMap<u32, Entry> = BTreeMap::new();
     if doc.style == XrefStyle::Repaired {
         // No trustworthy previous section: this one lists every object.
-        entries.extend(doc.xref.iter().filter(|(_, e)| !matches!(e, Entry::Free)).map(|(k, v)| (*k, *v)));
+        entries.extend(doc.xref.iter_non_free());
     }
     for (&num, (gen, obj)) in changes {
         entries.insert(num, Entry::Offset(out.len(), *gen));
-        out.extend_from_slice(format!("{num} {gen} obj\n").as_bytes());
+        push_u32(&mut out, num);
+        out.push(b' ');
+        push_u16(&mut out, *gen);
+        out.extend_from_slice(b" obj\n");
         match &doc.security {
             Some(sec) => {
                 let mut sealed = obj.clone();
@@ -37,7 +83,19 @@ pub(crate) fn incremental(doc: &Document, changes: &BTreeMap<u32, (u16, Object)>
     }
 
     let mut trailer: Dict = doc.trailer.clone();
-    for k in [&b"Prev"[..], b"XRefStm", b"Type", b"W", b"Index", b"Length", b"Filter", b"DecodeParms", b"Size", b"N", b"First"] {
+    for k in [
+        &b"Prev"[..],
+        b"XRefStm",
+        b"Type",
+        b"W",
+        b"Index",
+        b"Length",
+        b"Filter",
+        b"DecodeParms",
+        b"Size",
+        b"N",
+        b"First",
+    ] {
         trailer.remove(k);
     }
     let size = doc.size.max(next_num);
@@ -49,46 +107,74 @@ pub(crate) fn incremental(doc: &Document, changes: &BTreeMap<u32, (u16, Object)>
     let xref_off = out.len();
     if !use_stream {
         out.extend_from_slice(b"xref\n");
-        if full { entries.insert(0, Entry::Free); }
-        let keys: Vec<u32> = entries.keys().copied().collect();
+        if full {
+            entries.insert(0, Entry::Free);
+        }
+        out.reserve(entries.len().saturating_mul(20).saturating_add(128));
+        let pairs: Vec<(u32, Entry)> = entries.into_iter().collect();
         let mut i = 0;
-        while i < keys.len() {
+        while i < pairs.len() {
             let mut j = i + 1;
-            while j < keys.len() && keys[j] == keys[j - 1] + 1 { j += 1; }
-            out.extend_from_slice(format!("{} {}\n", keys[i], j - i).as_bytes());
-            for k in &keys[i..j] {
-                let line = match entries[k] {
-                    Entry::Offset(off, gen) => format!("{off:010} {gen:05} n \n"),
-                    _ => "0000000000 65535 f \n".to_string(),
-                };
-                out.extend_from_slice(line.as_bytes());
+            while j < pairs.len() && pairs[j].0 == pairs[j - 1].0 + 1 {
+                j += 1;
+            }
+            push_u32(&mut out, pairs[i].0);
+            out.push(b' ');
+            push_usize(&mut out, j - i);
+            out.push(b'\n');
+            for &(_, entry) in &pairs[i..j] {
+                match entry {
+                    Entry::Offset(off, gen) => push_xref_entry_line(&mut out, off, gen),
+                    _ => out.extend_from_slice(b"0000000000 65535 f \n"),
+                }
             }
             i = j;
         }
         trailer.set(b"Size", Object::Int(size as i64));
-        if let Some(p) = prev { trailer.set(b"Prev", Object::Int(p as i64)); }
+        if let Some(p) = prev {
+            trailer.set(b"Prev", Object::Int(p as i64));
+        }
         out.extend_from_slice(b"trailer\n");
         write_object(&mut out, &Object::Dict(trailer));
         out.push(b'\n');
     } else {
         let me = size;
         entries.insert(me, Entry::Offset(xref_off, 0));
-        if full { entries.insert(0, Entry::Free); }
-        let max_off = entries.values().map(|e| match e { Entry::Offset(o, _) => *o as u64, Entry::Compressed(s, _) => *s as u64, Entry::Free => 0 }).max().unwrap_or(0);
+        if full {
+            entries.insert(0, Entry::Free);
+        }
+        let mut max_off = 0u64;
+        let mut max3 = 0u64;
+        for &e in entries.values() {
+            match e {
+                Entry::Offset(o, g) => {
+                    max_off = max_off.max(o as u64);
+                    max3 = max3.max(g as u64);
+                }
+                Entry::Compressed(s, ix) => {
+                    max_off = max_off.max(s as u64);
+                    max3 = max3.max(ix as u64);
+                }
+                Entry::Free => {
+                    max3 = max3.max(65535);
+                }
+            }
+        }
         let w1 = if max_off > u32::MAX as u64 { 8 } else { 4 };
-        let max3 = entries.values().map(|e| match e { Entry::Offset(_, g) => *g as u64, Entry::Compressed(_, i) => *i as u64, Entry::Free => 65535 }).max().unwrap_or(0);
         let w2 = if max3 > 0xFFFF { 4 } else { 2 };
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(entries.len().saturating_mul(1 + w1 + w2));
         let mut index = Vec::new();
-        let keys: Vec<u32> = entries.keys().copied().collect();
+        let pairs: Vec<(u32, Entry)> = entries.into_iter().collect();
         let mut i = 0;
-        while i < keys.len() {
+        while i < pairs.len() {
             let mut j = i + 1;
-            while j < keys.len() && keys[j] == keys[j - 1] + 1 { j += 1; }
-            index.push(Object::Int(keys[i] as i64));
+            while j < pairs.len() && pairs[j].0 == pairs[j - 1].0 + 1 {
+                j += 1;
+            }
+            index.push(Object::Int(pairs[i].0 as i64));
             index.push(Object::Int((j - i) as i64));
-            for k in &keys[i..j] {
-                let (t, a, b) = match entries[k] {
+            for &(_, entry) in &pairs[i..j] {
+                let (t, a, b) = match entry {
                     Entry::Free => (0u8, 0u64, 65535u64),
                     Entry::Offset(o, g) => (1, o as u64, g as u64),
                     Entry::Compressed(s, ix) => (2, s as u64, ix as u64),
@@ -101,13 +187,31 @@ pub(crate) fn incremental(doc: &Document, changes: &BTreeMap<u32, (u16, Object)>
         }
         trailer.set(b"Type", Object::name("XRef"));
         trailer.set(b"Size", Object::Int(me as i64 + 1));
-        trailer.set(b"W", Object::Array(vec![Object::Int(1), Object::Int(w1 as i64), Object::Int(w2 as i64)]));
+        trailer.set(
+            b"W",
+            Object::Array(vec![
+                Object::Int(1),
+                Object::Int(w1 as i64),
+                Object::Int(w2 as i64),
+            ]),
+        );
         trailer.set(b"Index", Object::Array(index));
-        if let Some(p) = prev { trailer.set(b"Prev", Object::Int(p as i64)); }
-        out.extend_from_slice(format!("{me} 0 obj\n").as_bytes());
-        write_object(&mut out, &Object::Stream(crate::cos::Stream { dict: trailer, data }));
+        if let Some(p) = prev {
+            trailer.set(b"Prev", Object::Int(p as i64));
+        }
+        push_u32(&mut out, me);
+        out.extend_from_slice(b" 0 obj\n");
+        write_object(
+            &mut out,
+            &Object::Stream(crate::cos::Stream {
+                dict: trailer,
+                data,
+            }),
+        );
         out.extend_from_slice(b"\nendobj\n");
     }
-    out.extend_from_slice(format!("startxref\n{xref_off}\n%%EOF\n").as_bytes());
+    out.extend_from_slice(b"startxref\n");
+    push_usize(&mut out, xref_off);
+    out.extend_from_slice(b"\n%%EOF\n");
     Ok(out)
 }

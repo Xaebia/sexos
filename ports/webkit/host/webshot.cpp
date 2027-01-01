@@ -264,8 +264,54 @@ int main(int argc, char** argv)
     printf("[webshot] video title=off\n");
     bool played = true;
 #endif
+    bool controlled = true;
+#if defined(SEXOS_WEB_VIDEO)
+    // The engine's own controls on a paused video: their pictures are in the engine, and a
+    // click on the play button (bottom left) must start the video.
+    static const char controlsPage[] =
+        "<!doctype html><title>controls</title><body style='margin:0'>"
+        "<video id=v controls muted width=320 height=120 src='https://seeded.test/clip.mp4' style='display:block'></video>"
+        "<script>var v=document.getElementById('v');v.onloadedmetadata=function(){document.title='controls ready'};"
+        "v.onplay=function(){document.title='controls played'}</script>";
+    sexos_web_view_load_html(view, controlsPage, strlen(controlsPage), "https://seeded.test/controls");
+    for (int turn = 0; turn < 1500; ++turn) {
+        sexos_web_pump();
+        sexos_web_view_title(view, title, sizeof title);
+        if (!strcmp(title, "controls ready"))
+            break;
+        usleep(2000);
+    }
+    sexos_web_view_mouse_move(view, 160, 60, SEXOS_WEB_BUTTON_NONE, 0);
+    for (int turn = 0; turn < 200; ++turn) {
+        sexos_web_pump();
+        usleep(2000);
+    }
+    sexos_web_view_paint(view, pixels, width, height, stride);
+    unsigned light = 0;
+    for (int y = height - 44; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const uint8_t* p = pixels + y * stride + x * 4;
+            if (p[0] > 200 && p[1] > 200 && p[2] > 200)
+                ++light;
+        }
+    }
+    int at = 0;
+    for (int x = 12; x <= 72 && strcmp(title, "controls played"); x += 12) {
+        sexos_web_view_mouse_move(view, x, height - 18, SEXOS_WEB_BUTTON_NONE, 0);
+        sexos_web_view_mouse_button(view, x, height - 18, SEXOS_WEB_BUTTON_LEFT, 1, 1, 0);
+        sexos_web_view_mouse_button(view, x, height - 18, SEXOS_WEB_BUTTON_LEFT, 0, 1, 0);
+        for (int turn = 0; turn < 100; ++turn) {
+            sexos_web_pump();
+            usleep(2000);
+        }
+        sexos_web_view_title(view, title, sizeof title);
+        at = x;
+    }
+    printf("[webshot] controls title=%s light=%u clicked_at=%d\n", title, light, at);
+    controlled = !strcmp(title, "controls played");
+#endif
     printf("[webshot] told titles=%d addresses=%d paints=%d\n", titles, addresses, paints);
 
     // The red square is 40x30 = 1200 pixels; text adds ink beyond it.
-    return red == 1200 && ink > 1200 && clicked && typed && stored && kept && chose && played ? 0 : 1;
+    return red == 1200 && ink > 1200 && clicked && typed && stored && kept && chose && played && controlled ? 0 : 1;
 }

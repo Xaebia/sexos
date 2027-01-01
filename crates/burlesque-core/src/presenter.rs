@@ -14,7 +14,8 @@ use alloc::vec::Vec;
 use sex_canvas::{Canvas, Color, Rect};
 use sex_font::Weight;
 use crate::deck::Deck;
-use crate::render::{draw_text_run, render_slide};
+use crate::glyph_cache::TextScratch;
+use crate::render::{draw_text_run_with_scratch, render_slide, resolved_font_id};
 use crate::Slide;
 
 /// Screen blanking state for the presentation display.
@@ -233,6 +234,9 @@ pub fn render_presenter_view(
         Some(f) => f,
         None => return,
     };
+    let sans_id = resolved_font_id(false, &sans_font);
+    let mono_id = resolved_font_id(true, &mono_font);
+    let mut text_scratch = TextScratch::new();
 
     let w = width as f32;
     let h = height as f32;
@@ -253,8 +257,9 @@ pub fn render_presenter_view(
     } else {
         session.deck.metadata.title.as_str()
     };
-    draw_text_run(
+    draw_text_run_with_scratch(
         &sans_font,
+        sans_id,
         title,
         20.0,
         20.0,
@@ -265,13 +270,15 @@ pub fn render_presenter_view(
         canvas.pixels_mut(),
         width,
         height,
+        &mut text_scratch,
     );
 
     // Slide Counter badge
     let counter_str = session.slide_counter_text();
     let counter_text = format!("Slide {}", counter_str);
-    draw_text_run(
+    draw_text_run_with_scratch(
         &sans_font,
+        sans_id,
         &counter_text,
         18.0,
         w * 0.40,
@@ -282,14 +289,16 @@ pub fn render_presenter_view(
         canvas.pixels_mut(),
         width,
         height,
+        &mut text_scratch,
     );
 
     // Timer display badge with Running/Paused indicator
     let timer_str = session.timer_text();
     let status_str = if session.timer_running { "RUN" } else { "PAUSE" };
     let timer_display = format!("{} [{}]", timer_str, status_str);
-    draw_text_run(
+    draw_text_run_with_scratch(
         &mono_font,
+        mono_id,
         &timer_display,
         20.0,
         w - 200.0,
@@ -300,6 +309,7 @@ pub fn render_presenter_view(
         canvas.pixels_mut(),
         width,
         height,
+        &mut text_scratch,
     );
 
     // Blank screen warning if active
@@ -309,8 +319,9 @@ pub fn render_presenter_view(
             BlankMode::White => "[ SCREEN BLANK (WHITE) ]",
             BlankMode::None => "",
         };
-        draw_text_run(
+        draw_text_run_with_scratch(
             &sans_font,
+            sans_id,
             blank_msg,
             16.0,
             w * 0.58,
@@ -321,6 +332,7 @@ pub fn render_presenter_view(
             canvas.pixels_mut(),
             width,
             height,
+            &mut text_scratch,
         );
     }
 
@@ -348,8 +360,9 @@ pub fn render_presenter_view(
         .map(|s| s.transition.name())
         .unwrap_or("None");
     let current_label = format!("CURRENT SLIDE  ·  Slide {}", session.slide_counter_text());
-    draw_text_run(
+    draw_text_run_with_scratch(
         &sans_font,
+        sans_id,
         &current_label,
         15.0,
         margin + 4.0,
@@ -360,6 +373,7 @@ pub fn render_presenter_view(
         canvas.pixels_mut(),
         width,
         height,
+        &mut text_scratch,
     );
 
     // Frame current slide
@@ -369,29 +383,31 @@ pub fn render_presenter_view(
     // Render current slide
     let pw = slide_preview_w as u32;
     let ph = slide_preview_h as u32;
+    let mut preview_buf = Vec::new();
     if let Some(pw_len) = (pw as usize).checked_mul(ph as usize) {
         if pw_len > 0 && pw_len <= 3840 * 2160 {
-            let mut slide_buf = vec![0u32; pw_len];
+            preview_buf.resize(pw_len, 0);
             if let Some(slide) = current_slide_ref {
                 render_slide(
                     slide,
                     &session.deck.theme,
                     session.deck.aspect_ratio,
-                    &mut slide_buf,
+                    &mut preview_buf[..pw_len],
                     pw,
                     ph,
                 );
             } else {
-                slide_buf.fill(card_bg.premultiplied());
+                preview_buf[..pw_len].fill(card_bg.premultiplied());
             }
-            blit_sub_buffer(canvas.pixels_mut(), width, height, slide_x as u32, slide_y as u32, &slide_buf, pw, ph);
+            blit_sub_buffer(canvas.pixels_mut(), width, height, slide_x as u32, slide_y as u32, &preview_buf[..pw_len], pw, ph);
         }
     }
 
     // Transition badge under current slide
     let trans_badge = format!("Transition: {} ({}ms)", trans_name, current_slide_ref.map(|s| s.transition_duration_ms()).unwrap_or(0));
-    draw_text_run(
+    draw_text_run_with_scratch(
         &sans_font,
+        sans_id,
         &trans_badge,
         14.0,
         slide_x + 4.0,
@@ -402,6 +418,7 @@ pub fn render_presenter_view(
         canvas.pixels_mut(),
         width,
         height,
+        &mut text_scratch,
     );
 
     // Right side:
@@ -410,8 +427,9 @@ pub fn render_presenter_view(
     let right_w = w - right_x - margin;
     let next_h = main_h * 0.42;
 
-    draw_text_run(
+    draw_text_run_with_scratch(
         &sans_font,
+        sans_id,
         "NEXT SLIDE",
         15.0,
         right_x + 4.0,
@@ -422,6 +440,7 @@ pub fn render_presenter_view(
         canvas.pixels_mut(),
         width,
         height,
+        &mut text_scratch,
     );
 
     let mut next_w = right_w;
@@ -441,23 +460,28 @@ pub fn render_presenter_view(
     if let Some(next_slide) = session.next_slide_preview() {
         if let Some(npw_len) = (npw as usize).checked_mul(nph as usize) {
             if npw_len > 0 && npw_len <= 3840 * 2160 {
-                let mut next_buf = vec![0u32; npw_len];
+                if preview_buf.len() < npw_len {
+                    preview_buf.resize(npw_len, 0);
+                }
+                let next_slice = &mut preview_buf[..npw_len];
+                next_slice.fill(0);
                 render_slide(
                     next_slide,
                     &session.deck.theme,
                     session.deck.aspect_ratio,
-                    &mut next_buf,
+                    next_slice,
                     npw,
                     nph,
                 );
-                blit_sub_buffer(canvas.pixels_mut(), width, height, next_x_pos as u32, next_y_pos as u32, &next_buf, npw, nph);
+                blit_sub_buffer(canvas.pixels_mut(), width, height, next_x_pos as u32, next_y_pos as u32, next_slice, npw, nph);
             }
         }
     } else {
         // End of Presentation card
         canvas.fill_round_rect(next_frame, 4.0, card_bg);
-        draw_text_run(
+        draw_text_run_with_scratch(
             &sans_font,
+            sans_id,
             "End of Presentation",
             18.0,
             next_x_pos + (next_w - 180.0) / 2.0,
@@ -468,6 +492,7 @@ pub fn render_presenter_view(
             canvas.pixels_mut(),
             width,
             height,
+            &mut text_scratch,
         );
     }
 
@@ -478,8 +503,9 @@ pub fn render_presenter_view(
     canvas.fill_round_rect(notes_rect, 6.0, card_bg);
     canvas.stroke_round_rect(notes_rect, 6.0, 1.5, border_color);
 
-    draw_text_run(
+    draw_text_run_with_scratch(
         &sans_font,
+        sans_id,
         "SPEAKER NOTES",
         15.0,
         right_x + 12.0,
@@ -490,6 +516,7 @@ pub fn render_presenter_view(
         canvas.pixels_mut(),
         width,
         height,
+        &mut text_scratch,
     );
 
     // Word-wrapped speaker notes text
@@ -517,8 +544,9 @@ pub fn render_presenter_view(
             if note_y > notes_rect.bottom() - 14.0 {
                 break;
             }
-            draw_text_run(
+            draw_text_run_with_scratch(
                 &sans_font,
+                sans_id,
                 &line,
                 15.0,
                 right_x + 16.0,
@@ -529,6 +557,7 @@ pub fn render_presenter_view(
                 canvas.pixels_mut(),
                 width,
                 height,
+                &mut text_scratch,
             );
             note_y += line_spacing;
         }
@@ -540,8 +569,9 @@ pub fn render_presenter_view(
     canvas.line(0.0, bottom_y, w, bottom_bar_h, 1.0, border_color);
 
     let nav_hint = "[←/→] Prev/Next   [Space] Advance   [T] Timer   [R] Reset   [B] Black Screen   [W] White Screen";
-    draw_text_run(
+    draw_text_run_with_scratch(
         &sans_font,
+        sans_id,
         nav_hint,
         14.0,
         24.0,
@@ -552,6 +582,7 @@ pub fn render_presenter_view(
         canvas.pixels_mut(),
         width,
         height,
+        &mut text_scratch,
     );
 }
 
@@ -588,19 +619,18 @@ fn blit_sub_buffer(
     src_w: u32,
     src_h: u32,
 ) {
-    for y in 0..src_h {
-        let ty = dst_y + y;
-        if ty >= target_h {
-            break;
-        }
-        let target_row = ty as usize * target_w as usize;
-        let src_row = y as usize * src_w as usize;
-        for x in 0..src_w {
-            let tx = dst_x + x;
-            if tx >= target_w {
-                break;
-            }
-            target[target_row + tx as usize] = src[src_row + x as usize];
-        }
+    if dst_x >= target_w || dst_y >= target_h {
+        return;
+    }
+    let copy_w = (src_w.min(target_w - dst_x)) as usize;
+    let copy_h = (src_h.min(target_h - dst_y)) as usize;
+    let tw = target_w as usize;
+    let sw = src_w as usize;
+    let dx_u = dst_x as usize;
+    let dy_u = dst_y as usize;
+    for y in 0..copy_h {
+        let target_off = (dy_u + y) * tw + dx_u;
+        let src_off = y * sw;
+        target[target_off..target_off + copy_w].copy_from_slice(&src[src_off..src_off + copy_w]);
     }
 }

@@ -41,8 +41,26 @@ pub const EXPECTED_NAME: &str = sex_trust_config::EXPECTED_NAME;
 pub const EXCHANGE_REQUEST: &[u8] = b"SexOS guest encrypted request round93\n";
 pub const EXCHANGE_RESPONSE: &[u8] = b"SexOS controlled encrypted reply round93\n";
 
-fn erase(bytes: &mut [u8]) {
-    for byte in bytes { unsafe { core::ptr::write_volatile(byte, 0); } }
+#[inline]
+pub(crate) fn erase(bytes: &mut [u8]) {
+    let ptr = bytes.as_mut_ptr();
+    let len = bytes.len();
+    let prefix = ptr.align_offset(core::mem::align_of::<u64>()).min(len);
+    unsafe {
+        for i in 0..prefix {
+            core::ptr::write_volatile(ptr.add(i), 0u8);
+        }
+        let words = (len - prefix) / 8;
+        let word_ptr = ptr.add(prefix).cast::<u64>();
+        for i in 0..words {
+            core::ptr::write_volatile(word_ptr.add(i), 0u64);
+        }
+        let tail_start = prefix + words * 8;
+        for i in tail_start..len {
+            core::ptr::write_volatile(ptr.add(i), 0u8);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 struct Seed([u8;32]);
 impl Drop for Seed { fn drop(&mut self) { erase(&mut self.0); } }
@@ -144,16 +162,83 @@ impl Asset {
     pub fn resource_kind(&self)->Resource{self.0.resource}
 }
 
+const QUEUE_MASK: usize = QUEUE_BYTES - 1;
+const _: () = assert!(QUEUE_BYTES.is_power_of_two());
+
 struct Pipe {
-    rx: [u8;QUEUE_BYTES], tx: [u8;QUEUE_BYTES], rx_len: usize, tx_len: usize,
+    rx: [u8;QUEUE_BYTES], tx: [u8;QUEUE_BYTES], rx_len: u32, tx_len: u32,
+    rx_head: u16, tx_head: u16,
     turn_used: bool, waiting: bool,
     authenticated: bool, verified: bool,
     document:Option<Document>,document_received:usize,document_error:Option<sex_http::Error>,
 }
 const _:()=assert!(core::mem::size_of::<Pipe>()==PIPE_BYTES);
 impl Pipe {
-    fn new(document:Option<Document>) -> Self { Self { rx:[0;QUEUE_BYTES], tx:[0;QUEUE_BYTES], rx_len:0, tx_len:0, turn_used:false, waiting:false, authenticated:false, verified:false,document,document_received:0,document_error:None } }
-    fn scrub(&mut self) { erase(&mut self.rx); erase(&mut self.tx); self.rx_len=0; self.tx_len=0; self.waiting=false; self.authenticated=false; self.verified=false; self.document_received=0;self.document_error=None;if let Some(document)=self.document.as_mut(){document.scrub();} }
+    fn new(document:Option<Document>) -> Self { Self { rx:[0;QUEUE_BYTES], tx:[0;QUEUE_BYTES], rx_len:0, tx_len:0, rx_head:0, tx_head:0, turn_used:false, waiting:false, authenticated:false, verified:false,document,document_received:0,document_error:None } }
+    fn scrub(&mut self) { erase(&mut self.rx); erase(&mut self.tx); self.rx_len=0; self.tx_len=0; self.rx_head=0; self.tx_head=0; self.waiting=false; self.authenticated=false; self.verified=false; self.document_received=0;self.document_error=None;if let Some(document)=self.document.as_mut(){document.scrub();} }
+    fn push_rx(&mut self, input: &[u8]) -> Result<(), Error> {
+        let len = self.rx_len as usize;
+        if input.len() > QUEUE_BYTES - len { return Err(Error::Capacity); }
+        if !input.is_empty() {
+            let tail = (self.rx_head as usize + len) & QUEUE_MASK;
+            let first = (QUEUE_BYTES - tail).min(input.len());
+            self.rx[tail..tail + first].copy_from_slice(&input[..first]);
+            if first < input.len() {
+                self.rx[..input.len() - first].copy_from_slice(&input[first..]);
+            }
+            self.rx_len = (len + input.len()) as u32;
+        }
+        Ok(())
+    }
+    fn pop_rx(&mut self, out: &mut [u8], max_take: usize) -> usize {
+        let len = self.rx_len as usize;
+        let n = out.len().min(len).min(max_take);
+        if n == 0 { return 0; }
+        let head = self.rx_head as usize;
+        let first = (QUEUE_BYTES - head).min(n);
+        out[..first].copy_from_slice(&self.rx[head..head + first]);
+        erase(&mut self.rx[head..head + first]);
+        if first < n {
+            let rem = n - first;
+            out[first..n].copy_from_slice(&self.rx[..rem]);
+            erase(&mut self.rx[..rem]);
+        }
+        let new_len = len - n;
+        self.rx_len = new_len as u32;
+        self.rx_head = if new_len == 0 { 0 } else { ((head + n) & QUEUE_MASK) as u16 };
+        n
+    }
+    fn push_tx(&mut self, input: &[u8], max_write: usize) -> usize {
+        let len = self.tx_len as usize;
+        let n = input.len().min(QUEUE_BYTES - len).min(max_write);
+        if n == 0 { return 0; }
+        let tail = (self.tx_head as usize + len) & QUEUE_MASK;
+        let first = (QUEUE_BYTES - tail).min(n);
+        self.tx[tail..tail + first].copy_from_slice(&input[..first]);
+        if first < n {
+            self.tx[..n - first].copy_from_slice(&input[first..n]);
+        }
+        self.tx_len = (len + n) as u32;
+        n
+    }
+    fn pop_tx(&mut self, out: &mut [u8]) -> usize {
+        let len = self.tx_len as usize;
+        let n = out.len().min(len);
+        if n == 0 { return 0; }
+        let head = self.tx_head as usize;
+        let first = (QUEUE_BYTES - head).min(n);
+        out[..first].copy_from_slice(&self.tx[head..head + first]);
+        erase(&mut self.tx[head..head + first]);
+        if first < n {
+            let rem = n - first;
+            out[first..n].copy_from_slice(&self.tx[..rem]);
+            erase(&mut self.tx[..rem]);
+        }
+        let new_len = len - n;
+        self.tx_len = new_len as u32;
+        self.tx_head = if new_len == 0 { 0 } else { ((head + n) & QUEUE_MASK) as u16 };
+        n
+    }
 }
 impl Drop for Pipe { fn drop(&mut self) { self.scrub(); } }
 struct Transport(Rc<RefCell<Pipe>>);
@@ -166,10 +251,8 @@ impl embedded_io_async::Read for Transport {
             if pipe.rx_len==0 { pipe.waiting=true; return Poll::Pending; }
             if pipe.turn_used { return Poll::Pending; }
             pipe.turn_used=true; pipe.waiting=false;
-            let n=out.len().min(pipe.rx_len).min(512);
-            out[..n].copy_from_slice(&pipe.rx[..n]);
-            let old=pipe.rx_len; pipe.rx.copy_within(n..old,0); pipe.rx_len=old-n;
-            erase(&mut pipe.rx[old-n..old]); Poll::Ready(Ok(n))
+            let n=pipe.pop_rx(out, 512);
+            Poll::Ready(Ok(n))
         }).await
     }
 }
@@ -178,10 +261,9 @@ impl embedded_io_async::Write for Transport {
         poll_fn(|_| {
             if input.is_empty() { return Poll::Ready(Ok(0)); }
             let mut pipe=self.0.borrow_mut();
-            if pipe.turn_used || pipe.tx_len==QUEUE_BYTES { return Poll::Pending; }
+            if pipe.turn_used || pipe.tx_len as usize==QUEUE_BYTES { return Poll::Pending; }
             pipe.turn_used=true;
-            let n=input.len().min(QUEUE_BYTES-pipe.tx_len).min(512); let at=pipe.tx_len;
-            pipe.tx[at..at+n].copy_from_slice(&input[..n]); pipe.tx_len+=n;
+            let n=pipe.push_tx(input, 512);
             Poll::Ready(Ok(n))
         }).await
     }
@@ -341,7 +423,7 @@ impl Session {
             else if pipe.waiting && pipe.tx_len>0 { self.state=State::HelloPending; }
           },
         }
-        self.stats.tx_bytes=self.pipe.borrow().tx_len; self.state
+        self.stats.tx_bytes=self.pipe.borrow().tx_len as usize; self.state
     }
     pub fn state(&self) -> State { self.state }
     pub fn failure(&self) -> Option<Failure> { self.failure }
@@ -374,20 +456,18 @@ impl Session {
         pipe.document.take().map(Asset)
     }
     pub fn stats(&self) -> Stats { self.stats }
-    pub fn outgoing_len(&self)->usize {self.pipe.borrow().tx_len}
-    pub fn incoming_capacity(&self)->usize {if self.task.is_some(){QUEUE_BYTES-self.pipe.borrow().rx_len}else{0}}
+    pub fn outgoing_len(&self)->usize {self.pipe.borrow().tx_len as usize}
+    pub fn incoming_capacity(&self)->usize {if self.task.is_some(){QUEUE_BYTES-self.pipe.borrow().rx_len as usize}else{0}}
     /// Protocol bytes remain data; draining them grants no endpoint authority.
     pub fn take_outgoing(&mut self, out:&mut[u8]) -> usize {
-        let mut pipe=self.pipe.borrow_mut(); let n=out.len().min(pipe.tx_len); let old=pipe.tx_len;
-        out[..n].copy_from_slice(&pipe.tx[..n]); pipe.tx.copy_within(n..old,0); pipe.tx_len=old-n;
-        erase(&mut pipe.tx[old-n..old]); self.stats.tx_bytes=pipe.tx_len; n
+        let mut pipe=self.pipe.borrow_mut();
+        let n=pipe.pop_tx(out);
+        self.stats.tx_bytes=pipe.tx_len as usize; n
     }
     /// All-or-nothing finite ingress. Terminal sessions cannot accept data.
     pub fn offer_incoming(&mut self, input:&[u8]) -> Result<(),Error> {
         if self.task.is_none() { return Err(Error::Terminal); }
-        let mut pipe=self.pipe.borrow_mut(); let at=pipe.rx_len;
-        if input.len()>QUEUE_BYTES-at { return Err(Error::Capacity); }
-        pipe.rx[at..at+input.len()].copy_from_slice(input); pipe.rx_len+=input.len(); Ok(())
+        self.pipe.borrow_mut().push_rx(input)
     }
 }
 

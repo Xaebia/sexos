@@ -76,6 +76,39 @@ def main():
          "inline const Font& FontCascade::primaryFont() const\n{\n    RELEASE_ASSERT(m_fonts); // SexOS: a FontCascade used before update()\n",
          "SexOS: a FontCascade used before update()")
     # The engine's face to the host and its first program build with WebKit.
+    # Media controls: the portable theme reads its button pictures from GLib resources or a
+    # Windows bundle and gives none otherwise, so the controls are there but cannot be seen.
+    # Here the pictures are part of the engine.
+    icons = wk / "Source/WebCore/Modules/modern-media-controls/images/adwaita"
+    if icons.is_dir():
+        lines = ["// Written by ports/webkit/sexos_port.py from Modules/modern-media-controls/images/adwaita.",
+                 '#include "config.h"', "#include <cstring>", "#include <span>", "", "namespace WebCore {", ""]
+        table = []
+        for i, f in enumerate(sorted(icons.iterdir())):
+            if not f.is_file():
+                continue
+            data = f.read_bytes()
+            lines.append(f"static const unsigned char icon{i}[] = {{" + ",".join(str(b) for b in data) + "};")
+            table.append(f'    {{ "{f.name}", icon{i}, {len(data)} }},')
+        lines += ["", "static const struct { const char* name; const unsigned char* bytes; size_t size; } icons[] = {", *table, "};", "",
+                  "std::span<const uint8_t> sexosMediaControlIcon(const char* name)", "{",
+                  "    for (auto& icon : icons) {", "        if (!strcmp(icon.name, name))",
+                  "            return std::span<const uint8_t>(icon.bytes, icon.size);", "    }", "    return { };", "}", "", "} // namespace WebCore", ""]
+        out = wk / "Source/WebCore/platform/sexos/MediaControlIconsSexOS.cpp"
+        text = "\n".join(lines)
+        if not out.exists() or out.read_text() != text:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text)
+            print(f"[webkit.sexos] wrote {out}")
+    theme = wk / "Source/WebCore/rendering/adwaita/RenderThemeAdwaita.cpp"
+    edit(theme, "namespace WebCore {\nusing namespace CSS::Literals;\n",
+         "namespace WebCore {\nusing namespace CSS::Literals;\n#if OS(SEXOS)\nstd::span<const uint8_t> sexosMediaControlIcon(const char*);\n#endif\n", "sexosMediaControlIcon(const char*);")
+    edit(theme, "    return SharedBuffer::create(WTF::move(*data));\n#else\n    return nullptr;\n",
+         "    return SharedBuffer::create(WTF::move(*data));\n#elif OS(SEXOS)\n    auto data = sexosMediaControlIcon(makeString(iconName, '.', iconType).latin1().data());\n    if (data.empty())\n        return nullptr;\n    return SharedBuffer::create(data);\n#else\n    return nullptr;\n",
+         "SharedBuffer::create(data);\n#else")
+    edit(theme, "    return base64EncodeToString(data->span());\n#else\n    return { };\n",
+         "    return base64EncodeToString(data->span());\n#elif OS(SEXOS)\n    auto data = sexosMediaControlIcon(makeString(iconName, '.', iconType).latin1().data());\n    if (data.empty())\n        return { };\n    return base64EncodeToString(data);\n#else\n    return { };\n",
+         "base64EncodeToString(data);\n#else")
     edit(wk / "Source/CMakeLists.txt", "if (ENABLE_WEBKIT_LEGACY)\n",
          "if (SEXOS_WEB_HOST_DIR)\n    add_subdirectory(${SEXOS_WEB_HOST_DIR} ${CMAKE_BINARY_DIR}/SexOSWeb)\nendif ()\n\nif (ENABLE_WEBKIT_LEGACY)\n",
          "SEXOS_WEB_HOST_DIR")

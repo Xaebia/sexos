@@ -12,6 +12,7 @@
 //! a quantum computer.
 use crate::wire::Writer;
 use crate::Error;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use ed25519_compact::x25519;
 use ml_kem::array::Array;
@@ -36,7 +37,13 @@ impl Method {
 }
 
 /// The client's half in flight: kept between sending Q_C and reading Q_S.
-pub struct ClientSecret { method: Method, x: [u8; 32], kem_seed: [u8; 64] }
+/// Caches the expanded ML-KEM-768 decapsulation key so `client_finish` does not
+/// repeat full FIPS 203 key generation.
+pub struct ClientSecret {
+    method: Method,
+    x: [u8; 32],
+    dk: Option<Box<ml_kem::DecapsulationKey<MlKem768>>>,
+}
 
 fn x25519(secret: &[u8; 32], theirs: &[u8]) -> Result<[u8; 32], Error> {
     let ours = x25519::SecretKey::new(*secret);
@@ -51,7 +58,7 @@ fn x25519_public(secret: &[u8; 32]) -> Result<[u8; 32], Error> {
 
 /// K as it goes into the exchange hash and key derivation.
 fn encode_k(method: Method, pq: &[u8], classic: &[u8; 32]) -> Vec<u8> {
-    let mut w = Writer::new();
+    let mut w = Writer::with_capacity(37);
     match method {
         Method::Mlkem => { let k: [u8; 32] = Sha256::new().chain_update(pq).chain_update(classic).finalize().into(); w.string(&k); }
         Method::Curve => { w.mpint(classic); }
@@ -61,16 +68,20 @@ fn encode_k(method: Method, pq: &[u8], classic: &[u8; 32]) -> Vec<u8> {
 
 /// Client: Q_C and the secret to finish with. `rng` fills buffers with random bytes.
 pub fn client_init(method: Method, rng: &mut dyn FnMut(&mut [u8])) -> Result<(ClientSecret, Vec<u8>), Error> {
-    let mut s = ClientSecret { method, x: [0; 32], kem_seed: [0; 64] };
-    rng(&mut s.x);
-    let mut q_c = Vec::new();
-    if method == Method::Mlkem {
-        rng(&mut s.kem_seed);
-        let dk = ml_kem::DecapsulationKey::<MlKem768>::from_seed(Array::from(s.kem_seed));
+    let mut x = [0u8; 32];
+    rng(&mut x);
+    let mut q_c = Vec::with_capacity(if method == Method::Mlkem { EK + X } else { X });
+    let dk = if method == Method::Mlkem {
+        let mut kem_seed = [0u8; 64];
+        rng(&mut kem_seed);
+        let dk = Box::new(ml_kem::DecapsulationKey::<MlKem768>::from_seed(Array::from(kem_seed)));
         q_c.extend_from_slice(&dk.encapsulation_key().to_bytes());
-    }
-    q_c.extend_from_slice(&x25519_public(&s.x)?);
-    Ok((s, q_c))
+        Some(dk)
+    } else {
+        None
+    };
+    q_c.extend_from_slice(&x25519_public(&x)?);
+    Ok((ClientSecret { method, x, dk }, q_c))
 }
 
 /// Client: K (encoded) from the server's Q_S.
@@ -78,7 +89,7 @@ pub fn client_finish(s: &ClientSecret, q_s: &[u8]) -> Result<Vec<u8>, Error> {
     match s.method {
         Method::Mlkem => {
             if q_s.len() != CT + X { return Err(Error::Protocol); }
-            let dk = ml_kem::DecapsulationKey::<MlKem768>::from_seed(Array::from(s.kem_seed));
+            let dk = s.dk.as_ref().ok_or(Error::Protocol)?;
             let ct = ml_kem::Ciphertext::<MlKem768>::try_from(&q_s[..CT]).map_err(|_| Error::Protocol)?;
             let pq = dk.decapsulate(&ct);
             Ok(encode_k(Method::Mlkem, &pq, &x25519(&s.x, &q_s[CT..])?))
@@ -117,10 +128,32 @@ pub fn server_reply(method: Method, q_c: &[u8], rng: &mut dyn FnMut(&mut [u8])) 
     }
 }
 
+/// RFC 4253 section 7.2: stack-allocated `N`-byte key material (`N <= 32`) without heap alloc.
+#[inline]
+pub(crate) fn derive_fixed<const N: usize>(
+    k: &[u8],
+    h: &[u8; 32],
+    session_id: &[u8; 32],
+    x: u8,
+) -> [u8; N] {
+    debug_assert!(N <= 32);
+    let first: [u8; 32] = Sha256::new()
+        .chain_update(k)
+        .chain_update(h)
+        .chain_update([x])
+        .chain_update(session_id)
+        .finalize()
+        .into();
+    let mut out = [0u8; N];
+    out.copy_from_slice(&first[..N]);
+    out
+}
+
 /// RFC 4253 section 7.2: `n` bytes of key material for letter `x`.
 pub fn derive(k: &[u8], h: &[u8; 32], session_id: &[u8; 32], x: u8, n: usize) -> Vec<u8> {
     let first: [u8; 32] = Sha256::new().chain_update(k).chain_update(h).chain_update([x]).chain_update(session_id).finalize().into();
-    let mut v = first.to_vec();
+    let mut v = Vec::with_capacity(n.max(32));
+    v.extend_from_slice(&first);
     while v.len() < n { let more: [u8; 32] = Sha256::new().chain_update(k).chain_update(h).chain_update(&v).finalize().into(); v.extend_from_slice(&more); }
     v.truncate(n);
     v

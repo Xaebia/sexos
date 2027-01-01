@@ -11,9 +11,10 @@
 //! Writes never touch the target in place: an open-for-write starts an upload that is
 //! committed atomically on CLOSE. Writes must come in order (OpenSSH sends them so);
 //! a bounded window of early chunks is held while a gap fills.
-use crate::caps::{clean, CapSet, Ops};
+use crate::caps::{clean_join_cow, CapSet, Ops};
 use crate::files::{FsErr, Files, Meta};
-use sex_ssh::wire::{Reader, Writer};
+use sex_ssh::wire::Reader;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 const INIT: u8 = 1; const VERSION: u8 = 2; const OPEN: u8 = 3; const CLOSE: u8 = 4; const READ: u8 = 5; const WRITE: u8 = 6;
@@ -33,7 +34,10 @@ const MAX_EARLY: usize = 16 << 20;
 /// Maximum number of out-of-order write chunks held per channel (prevents 0-byte/1-byte map bloat).
 const MAX_EARLY_CHUNKS: usize = 1024;
 const MAX_HANDLES: usize = 64;
+const HANDLE_MASK: usize = MAX_HANDLES - 1;
 const DIR_BATCH: usize = 100;
+
+const _: () = assert!(MAX_HANDLES.is_power_of_two());
 
 enum Handle {
     Read { path: String },
@@ -45,36 +49,128 @@ pub struct Sftp {
     input: Vec<u8>,
     out: Vec<u8>,
     started: bool,
-    handles: BTreeMap<u32, Handle>,
+    /// Flat O(1) handle table (0 = empty; handle IDs are always >= 1).
+    handle_ids: Vec<u32>,
+    handle_vals: Vec<Option<Handle>>,
+    open_handles: usize,
     next_handle: u32,
+    /// O(1) channel-wide totals for out-of-order write chunks across all open uploads.
+    total_early_bytes: usize,
+    total_early_chunks: usize,
 }
 
+#[inline]
 fn status_text(code: u32) -> &'static str {
     match code { OK => "ok", EOF => "end of file", NO_SUCH_FILE => "no such file", DENIED => "not allowed by this key's caps", BAD_MESSAGE => "bad message", UNSUPPORTED => "not supported", _ => "failed" }
 }
+#[inline]
 fn fs_code(e: FsErr) -> u32 { match e { FsErr::NotFound => NO_SUCH_FILE, FsErr::Denied => DENIED, _ => FAILURE } }
 
-fn attrs(w: &mut Writer, m: &Meta) {
-    let perms = if m.dir { 0o040755 } else { 0o100644 };
-    w.u32(1 | 4 | 8).u32((m.size >> 32) as u32).u32(m.size as u32).u32(perms).u32(m.mtime as u32).u32(m.mtime as u32);
+#[inline]
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
 }
-fn longname(name: &str, m: &Meta) -> String {
-    format!("{} 1 sex sex {:>10} {} {}", if m.dir { "drwxr-xr-x" } else { "-rw-r--r--" }, m.size, m.mtime, name)
+
+#[inline]
+fn put_str(out: &mut Vec<u8>, s: &[u8]) {
+    put_u32(out, s.len() as u32);
+    out.extend_from_slice(s);
 }
+
+#[inline]
+fn encode_attrs(m: &Meta) -> [u8; 24] {
+    let perms: u32 = if m.dir { 0o040755 } else { 0o100644 };
+    let mut b = [0u8; 24];
+    b[0..4].copy_from_slice(&(1u32 | 4 | 8).to_be_bytes());
+    b[4..8].copy_from_slice(&((m.size >> 32) as u32).to_be_bytes());
+    b[8..12].copy_from_slice(&(m.size as u32).to_be_bytes());
+    b[12..16].copy_from_slice(&perms.to_be_bytes());
+    let mt = (m.mtime as u32).to_be_bytes();
+    b[16..20].copy_from_slice(&mt);
+    b[20..24].copy_from_slice(&mt);
+    b
+}
+
+#[inline]
+fn format_u64_dec(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = 20usize;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[i..]
+}
+
+#[inline]
+fn put_longname(out: &mut Vec<u8>, name: &str, m: &Meta) {
+    let prefix: &[u8] = if m.dir { b"drwxr-xr-x 1 sex sex " } else { b"-rw-r--r-- 1 sex sex " };
+    let mut size_buf = [0u8; 20];
+    let size_s = format_u64_dec(m.size, &mut size_buf);
+    let pad = 10usize.saturating_sub(size_s.len());
+    let mut mtime_buf = [0u8; 20];
+    let mtime_s = format_u64_dec(m.mtime, &mut mtime_buf);
+    let head_len = prefix.len() + pad + size_s.len() + 1 + mtime_s.len() + 1;
+    let total = head_len + name.len();
+    let mut hdr = [0u8; 68];
+    hdr[0..4].copy_from_slice(&(total as u32).to_be_bytes());
+    let mut pos = 4;
+    hdr[pos..pos + prefix.len()].copy_from_slice(prefix);
+    pos += prefix.len();
+    if pad > 0 {
+        hdr[pos..pos + pad].fill(b' ');
+        pos += pad;
+    }
+    hdr[pos..pos + size_s.len()].copy_from_slice(size_s);
+    pos += size_s.len();
+    hdr[pos] = b' ';
+    pos += 1;
+    hdr[pos..pos + mtime_s.len()].copy_from_slice(mtime_s);
+    pos += mtime_s.len();
+    hdr[pos] = b' ';
+    pos += 1;
+    out.extend_from_slice(&hdr[..pos]);
+    out.extend_from_slice(name.as_bytes());
+}
+
+#[inline]
 fn u64r(r: &mut Reader) -> Option<u64> { Some((r.u32().ok()? as u64) << 32 | r.u32().ok()? as u64) }
-fn path_arg(r: &mut Reader, home: &str) -> Option<String> {
+#[inline]
+fn path_arg<'a>(r: &mut Reader<'a>, home: &str) -> Option<Cow<'a, str>> {
     let raw = core::str::from_utf8(r.string().ok()?).ok()?;
-    if raw.starts_with('/') { clean(raw) } else { clean(&format!("{home}/{raw}")) }
+    clean_join_cow(home, raw)
 }
-fn join(dir: &str, name: &str) -> String { if dir == "/" { format!("/{name}") } else { format!("{dir}/{name}") } }
 
 impl Default for Sftp { fn default() -> Self { Self::new() } }
 
 impl Sftp {
-    pub fn new() -> Self { Self { input: Vec::new(), out: Vec::new(), started: false, handles: BTreeMap::new(), next_handle: 1 } }
+    pub fn new() -> Self {
+        Self {
+            input: Vec::new(),
+            out: Vec::new(),
+            started: false,
+            handle_ids: Vec::new(),
+            handle_vals: Vec::new(),
+            open_handles: 0,
+            next_handle: 1,
+            total_early_bytes: 0,
+            total_early_chunks: 0,
+        }
+    }
 
     /// Bytes for the client.
     pub fn output(&mut self) -> Vec<u8> { std::mem::take(&mut self.out) }
+
+    /// Borrow pending output bytes without dropping the buffer's capacity.
+    #[inline]
+    pub fn output_slice(&self) -> &[u8] { &self.out }
+
+    /// Clear pending output bytes while retaining buffer capacity.
+    #[inline]
+    pub fn clear_output(&mut self) { self.out.clear(); }
 
     /// Takes bytes from the client. `Err` means the stream is broken; close the channel.
     pub fn receive(&mut self, mut bytes: &[u8], files: &mut dyn Files, caps: &CapSet, now: u64) -> Result<(), ()> {
@@ -95,8 +191,13 @@ impl Sftp {
             }
             self.input.extend_from_slice(&bytes[..need]);
             bytes = &bytes[need..];
-            let pkt = std::mem::take(&mut self.input);
-            self.handle(&pkt[4..total], files, caps, now)?;
+            let mut pkt = std::mem::take(&mut self.input);
+            let res = self.handle(&pkt[4..total], files, caps, now);
+            if res.is_ok() {
+                pkt.clear();
+                self.input = pkt;
+            }
+            res?;
         }
 
         while !bytes.is_empty() {
@@ -119,32 +220,92 @@ impl Sftp {
 
     /// The channel closed: abandon unfinished uploads.
     pub fn close(&mut self, files: &mut dyn Files) {
-        for (_, h) in std::mem::take(&mut self.handles) { if let Handle::Write { upload, .. } = h { files.upload_abort(upload); } }
+        for (id, val) in self.handle_ids.iter_mut().zip(self.handle_vals.iter_mut()) {
+            if *id != 0 {
+                *id = 0;
+                if let Some(Handle::Write { upload, .. }) = val.take() {
+                    files.upload_abort(upload);
+                }
+            }
+        }
+        self.open_handles = 0;
+        self.total_early_bytes = 0;
+        self.total_early_chunks = 0;
     }
 
-    fn send(&mut self, w: Writer) {
-        let mut w = w;
-        let body = w.finish();
-        self.out.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        self.out.extend_from_slice(&body);
+    #[inline]
+    fn find_handle(&self, h: u32) -> Option<usize> {
+        if h == 0 || self.open_handles == 0 {
+            return None;
+        }
+        let pref = (h.wrapping_sub(1) as usize) & HANDLE_MASK;
+        if self.handle_ids.get(pref) == Some(&h) {
+            return Some(pref);
+        }
+        self.handle_ids.iter().position(|&id| id == h)
     }
+
+    #[inline]
     fn status(&mut self, id: u32, code: u32) {
-        let mut w = Writer::new();
-        w.byte(STATUS).u32(id).u32(code).string(status_text(code).as_bytes()).string(b"en");
-        self.send(w);
+        let text = status_text(code).as_bytes();
+        let tlen = text.len();
+        let pkt_len = (19 + tlen) as u32;
+        let total = 23 + tlen;
+        let mut pkt = [0u8; 64];
+        pkt[0..4].copy_from_slice(&pkt_len.to_be_bytes());
+        pkt[4] = STATUS;
+        pkt[5..9].copy_from_slice(&id.to_be_bytes());
+        pkt[9..13].copy_from_slice(&code.to_be_bytes());
+        pkt[13..17].copy_from_slice(&(tlen as u32).to_be_bytes());
+        pkt[17..17 + tlen].copy_from_slice(text);
+        let tail = 17 + tlen;
+        pkt[tail..tail + 4].copy_from_slice(&2u32.to_be_bytes());
+        pkt[tail + 4] = b'e';
+        pkt[tail + 5] = b'n';
+        self.out.extend_from_slice(&pkt[..total]);
     }
+
+    #[inline]
+    fn send_attrs(&mut self, id: u32, m: &Meta) {
+        let mut pkt = [0u8; 33];
+        pkt[0..4].copy_from_slice(&29u32.to_be_bytes());
+        pkt[4] = ATTRS;
+        pkt[5..9].copy_from_slice(&id.to_be_bytes());
+        pkt[9..33].copy_from_slice(&encode_attrs(m));
+        self.out.extend_from_slice(&pkt);
+    }
+
     fn new_handle(&mut self, id: u32, h: Handle) {
-        if self.handles.len() >= MAX_HANDLES { return self.status(id, FAILURE); }
+        if self.open_handles >= MAX_HANDLES { return self.status(id, FAILURE); }
         let mut n = self.next_handle;
-        while self.handles.contains_key(&n) {
+        while self.find_handle(n).is_some() {
             n = n.wrapping_add(1).max(1);
         }
         self.next_handle = n.wrapping_add(1).max(1);
-        self.handles.insert(n, h);
-        let mut w = Writer::new();
-        w.byte(HANDLE).u32(id).string(&n.to_be_bytes());
-        self.send(w);
+        let pref = (n.wrapping_sub(1) as usize) & HANDLE_MASK;
+        if pref < self.handle_ids.len() && self.handle_ids[pref] == 0 {
+            self.handle_ids[pref] = n;
+            self.handle_vals[pref] = Some(h);
+        } else if pref == self.handle_ids.len() && self.handle_ids.len() < MAX_HANDLES {
+            self.handle_ids.push(n);
+            self.handle_vals.push(Some(h));
+        } else if let Some(empty) = self.handle_ids.iter().position(|&id| id == 0) {
+            self.handle_ids[empty] = n;
+            self.handle_vals[empty] = Some(h);
+        } else {
+            self.handle_ids.push(n);
+            self.handle_vals.push(Some(h));
+        }
+        self.open_handles += 1;
+        let mut pkt = [0u8; 17];
+        pkt[0..4].copy_from_slice(&13u32.to_be_bytes());
+        pkt[4] = HANDLE;
+        pkt[5..9].copy_from_slice(&id.to_be_bytes());
+        pkt[9..13].copy_from_slice(&4u32.to_be_bytes());
+        pkt[13..17].copy_from_slice(&n.to_be_bytes());
+        self.out.extend_from_slice(&pkt);
     }
+    #[inline]
     fn handle_arg(r: &mut Reader) -> Option<u32> { r.string().ok().and_then(|h| h.try_into().ok()).map(u32::from_be_bytes) }
 
     fn handle(&mut self, p: &[u8], files: &mut dyn Files, caps: &CapSet, now: u64) -> Result<(), ()> {
@@ -152,42 +313,54 @@ impl Sftp {
         let mut r = Reader::new(&p[1..]);
         if kind == INIT {
             self.started = true;
-            let mut w = Writer::new();
-            w.byte(VERSION).u32(3).string(b"posix-rename@openssh.com").string(b"1");
-            self.send(w);
+            const EXT_NAME: &[u8] = b"posix-rename@openssh.com";
+            let pkt_len = (1 + 4 + 4 + EXT_NAME.len() + 4 + 1) as u32;
+            self.out.reserve(4 + pkt_len as usize);
+            put_u32(&mut self.out, pkt_len);
+            self.out.push(VERSION);
+            put_u32(&mut self.out, 3);
+            put_str(&mut self.out, EXT_NAME);
+            put_str(&mut self.out, b"1");
             return Ok(());
         }
         if !self.started { return Err(()); }
         let id = r.u32().map_err(|_| ())?;
-        let home = caps.home();
+        let home = caps.home_str();
         let can = |path: &str, need: Ops| caps.allows(path, need, now);
-        macro_rules! path { () => { match path_arg(&mut r, &home) { Some(p) => p, None => { self.status(id, BAD_MESSAGE); return Ok(()); } } } }
+        macro_rules! path { () => { match path_arg(&mut r, home) { Some(p) => p, None => { self.status(id, BAD_MESSAGE); return Ok(()); } } } }
         macro_rules! need { ($p:expr, $o:expr) => { if !can(&$p, $o) { self.status(id, DENIED); return Ok(()); } } }
         match kind {
             REALPATH => {
                 let p = path!();
-                let mut w = Writer::new();
-                w.byte(NAME).u32(id).u32(1).string(p.as_bytes()).string(p.as_bytes());
-                attrs(&mut w, &Meta { dir: true, ..Meta::default() });
-                self.send(w);
+                let pb = p.as_bytes();
+                let pkt_len = (41 + pb.len() * 2) as u32;
+                self.out.reserve(4 + pkt_len as usize);
+                put_u32(&mut self.out, pkt_len);
+                self.out.push(NAME);
+                put_u32(&mut self.out, id);
+                put_u32(&mut self.out, 1);
+                put_str(&mut self.out, pb);
+                put_str(&mut self.out, pb);
+                self.out.extend_from_slice(&encode_attrs(&Meta { dir: true, ..Meta::default() }));
             }
             STAT | LSTAT => {
                 let p = path!();
-                if !can(&p, Ops::R) && !caps.leads_to_grant(&p, now) { return { self.status(id, DENIED); Ok(()) }; }
+                if !can(&p, Ops::R) && !caps.leads_to_grant(&p, now) { self.status(id, DENIED); return Ok(()); }
                 match files.stat(&p) {
-                    Ok(m) => { let mut w = Writer::new(); w.byte(ATTRS).u32(id); attrs(&mut w, &m); self.send(w); }
+                    Ok(m) => self.send_attrs(id, &m),
                     Err(e) => self.status(id, fs_code(e)),
                 }
             }
             FSTAT => {
                 let Some(h) = Self::handle_arg(&mut r) else { self.status(id, BAD_MESSAGE); return Ok(()) };
-                let m = match self.handles.get(&h) {
+                let Some(slot) = self.find_handle(h) else { self.status(id, FAILURE); return Ok(()); };
+                let m = match &self.handle_vals[slot] {
                     Some(Handle::Read { path }) => files.stat(path).ok(),
                     Some(Handle::Write { next, .. }) => Some(Meta { dir: false, size: *next, mtime: 0 }),
                     Some(Handle::Dir { .. }) => Some(Meta { dir: true, ..Meta::default() }),
                     None => { self.status(id, FAILURE); return Ok(()); }
                 };
-                match m { Some(m) => { let mut w = Writer::new(); w.byte(ATTRS).u32(id); attrs(&mut w, &m); self.send(w); } None => self.status(id, NO_SUCH_FILE) }
+                match m { Some(m) => self.send_attrs(id, &m), None => self.status(id, NO_SUCH_FILE) }
             }
             // Ownership/permission bits mean nothing here; times are not kept yet.
             SETSTAT | FSETSTAT => self.status(id, OK),
@@ -198,7 +371,7 @@ impl Sftp {
                 match files.list(&p) {
                     Ok(mut entries) => {
                         // Above a grant: show only the way down.
-                        if !full { entries.retain(|(n, _)| caps.leads_to_grant(&join(&p, n), now)); }
+                        if !full { entries.retain(|(n, _)| caps.leads_to_grant_child(&p, n, now)); }
                         self.new_handle(id, Handle::Dir { entries, at: 0 });
                     }
                     Err(e) => self.status(id, fs_code(e)),
@@ -206,14 +379,26 @@ impl Sftp {
             }
             READDIR => {
                 let Some(h) = Self::handle_arg(&mut r) else { self.status(id, BAD_MESSAGE); return Ok(()) };
-                let Some(Handle::Dir { entries, at }) = self.handles.get_mut(&h) else { self.status(id, FAILURE); return Ok(()) };
+                let Some(slot) = self.find_handle(h) else { self.status(id, FAILURE); return Ok(()); };
+                let Some(Handle::Dir { entries, at }) = &mut self.handle_vals[slot] else { self.status(id, FAILURE); return Ok(()); };
                 if *at >= entries.len() { self.status(id, EOF); return Ok(()); }
-                let batch: Vec<(String, Meta)> = entries[*at..].iter().take(DIR_BATCH).cloned().collect();
-                *at += batch.len();
-                let mut w = Writer::new();
-                w.byte(NAME).u32(id).u32(batch.len() as u32);
-                for (n, m) in &batch { w.string(n.as_bytes()).string(longname(n, m).as_bytes()); attrs(&mut w, m); }
-                self.send(w);
+                let start = *at;
+                let end = (start + DIR_BATCH).min(entries.len());
+                *at = end;
+                let count = (end - start) as u32;
+                let pkt_pos = self.out.len();
+                self.out.reserve(13 + (end - start) * 96);
+                self.out.extend_from_slice(&[0u8; 4]);
+                self.out.push(NAME);
+                put_u32(&mut self.out, id);
+                put_u32(&mut self.out, count);
+                for (n, m) in &entries[start..end] {
+                    put_str(&mut self.out, n.as_bytes());
+                    put_longname(&mut self.out, n, m);
+                    self.out.extend_from_slice(&encode_attrs(m));
+                }
+                let pkt_len = (self.out.len() - pkt_pos - 4) as u32;
+                self.out[pkt_pos..pkt_pos + 4].copy_from_slice(&pkt_len.to_be_bytes());
             }
             OPEN => {
                 let p = path!();
@@ -221,7 +406,7 @@ impl Sftp {
                 if flags & F_WRITE == 0 {
                     need!(p, Ops::R);
                     match files.stat(&p) {
-                        Ok(m) if !m.dir => self.new_handle(id, Handle::Read { path: p }),
+                        Ok(m) if !m.dir => self.new_handle(id, Handle::Read { path: p.into_owned() }),
                         Ok(_) => self.status(id, FAILURE),
                         Err(e) => self.status(id, fs_code(e)),
                     }
@@ -246,26 +431,39 @@ impl Sftp {
             }
             READ => {
                 let (Some(h), Some(off), Ok(len)) = (Self::handle_arg(&mut r), u64r(&mut r), r.u32()) else { self.status(id, BAD_MESSAGE); return Ok(()) };
-                let Some(Handle::Read { path }) = self.handles.get(&h) else { self.status(id, FAILURE); return Ok(()) };
+                let Some(slot) = self.find_handle(h) else { self.status(id, FAILURE); return Ok(()); };
+                let Some(Handle::Read { path }) = &self.handle_vals[slot] else { self.status(id, FAILURE); return Ok(()); };
                 if !can(path, Ops::R) { self.status(id, DENIED); return Ok(()); }
-                match files.read(path, off, (len as usize).min(MAX_READ)) {
-                    Ok(d) if d.is_empty() => self.status(id, EOF),
-                    Ok(d) => { let mut w = Writer::new(); w.byte(DATA).u32(id).string(&d); self.send(w); }
-                    Err(e) => self.status(id, fs_code(e)),
+                let to_read = (len as usize).min(MAX_READ);
+                self.out.reserve(13 + to_read);
+                let hdr_pos = self.out.len();
+                let mut hdr = [0u8; 13];
+                hdr[4] = DATA;
+                hdr[5..9].copy_from_slice(&id.to_be_bytes());
+                self.out.extend_from_slice(&hdr);
+                match files.read_into(path, off, to_read, &mut self.out) {
+                    Ok(_) if self.out.len() == hdr_pos + 13 => {
+                        self.out.truncate(hdr_pos);
+                        self.status(id, EOF);
+                    }
+                    Ok(_) => {
+                        let n = self.out.len() - (hdr_pos + 13);
+                        let pkt_len = (9 + n) as u32;
+                        self.out[hdr_pos..hdr_pos + 4].copy_from_slice(&pkt_len.to_be_bytes());
+                        self.out[hdr_pos + 9..hdr_pos + 13].copy_from_slice(&(n as u32).to_be_bytes());
+                    }
+                    Err(e) => {
+                        self.out.truncate(hdr_pos);
+                        self.status(id, fs_code(e));
+                    }
                 }
             }
             WRITE => {
                 let (Some(h), Some(off), Ok(data)) = (Self::handle_arg(&mut r), u64r(&mut r), r.string()) else { self.status(id, BAD_MESSAGE); return Ok(()) };
-                // Early chunks held over every handle of the channel, not per handle:
-                // 64 handles would otherwise hold 1 GiB.
-                let (held, held_chunks): (usize, usize) = self.handles.values().fold((0usize, 0usize), |(b, c), h| {
-                    if let Handle::Write { early, early_bytes, .. } = h {
-                        (b.saturating_add(*early_bytes), c.saturating_add(early.len()))
-                    } else {
-                        (b, c)
-                    }
-                });
-                let Some(Handle::Write { upload, next, early, early_bytes, failed, .. }) = self.handles.get_mut(&h) else { self.status(id, FAILURE); return Ok(()) };
+                let Some(slot) = self.find_handle(h) else { self.status(id, FAILURE); return Ok(()); };
+                let held = self.total_early_bytes;
+                let held_chunks = self.total_early_chunks;
+                let Some(Handle::Write { upload, next, early, early_bytes, failed, .. }) = &mut self.handle_vals[slot] else { self.status(id, FAILURE); return Ok(()); };
                 let code = if *failed {
                     FAILURE
                 } else if off < *next {
@@ -280,6 +478,8 @@ impl Sftp {
                         FAILURE
                     } else {
                         *early_bytes += data.len();
+                        self.total_early_bytes += data.len();
+                        self.total_early_chunks += 1;
                         early.insert(off, data.to_vec());
                         OK
                     }
@@ -291,6 +491,8 @@ impl Sftp {
                     while ok {
                         let Some(d) = early.remove(next) else { break };
                         *early_bytes = early_bytes.saturating_sub(d.len());
+                        self.total_early_bytes = self.total_early_bytes.saturating_sub(d.len());
+                        self.total_early_chunks = self.total_early_chunks.saturating_sub(1);
                         let Some(new_next) = next.checked_add(d.len() as u64) else { ok = false; break };
                         ok = files.upload_append(*upload, &d).is_ok();
                         if ok {
@@ -303,8 +505,15 @@ impl Sftp {
             }
             CLOSE => {
                 let Some(h) = Self::handle_arg(&mut r) else { self.status(id, BAD_MESSAGE); return Ok(()) };
-                match self.handles.remove(&h) {
-                    Some(Handle::Write { upload, early, failed, replace, .. }) => {
+                let removed = self.find_handle(h).and_then(|slot| {
+                    self.handle_ids[slot] = 0;
+                    self.open_handles -= 1;
+                    self.handle_vals[slot].take()
+                });
+                match removed {
+                    Some(Handle::Write { upload, early, early_bytes, failed, replace, .. }) => {
+                        self.total_early_bytes = self.total_early_bytes.saturating_sub(early_bytes);
+                        self.total_early_chunks = self.total_early_chunks.saturating_sub(early.len());
                         if failed || !early.is_empty() { files.upload_abort(upload); self.status(id, FAILURE); }
                         else { let code = files.upload_commit(upload, replace).map_or_else(fs_code, |_| OK); self.status(id, code); }
                     }
@@ -328,7 +537,7 @@ impl Sftp {
                 self.rename(id, &from, &to, false, files, caps, now);
             }
             EXTENDED => {
-                let name = r.string().map_err(|_| ())?.to_vec();
+                let name = r.string().map_err(|_| ())?;
                 if name == b"posix-rename@openssh.com" {
                     let (from, to) = (path!(), path!());
                     self.rename(id, &from, &to, true, files, caps, now);

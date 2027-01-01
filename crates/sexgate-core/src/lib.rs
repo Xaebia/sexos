@@ -68,7 +68,7 @@ impl Connection {
         while let Some(e) = self.server.event() {
             match e {
                 ServerEvent::Authenticated { user, key } => {
-                    let k = &self.server.authorized_key().expect("authenticated").clone();
+                    let k = self.server.authorized_key().expect("authenticated");
                     let caps = CapSet::parse(&k.caps).unwrap_or_else(|why| { self.log.push(format!("key {key} ({}) has unusable caps, granting none: {why}", k.comment)); CapSet::default() });
                     self.log.push(format!("{user} logged in with key {key} ({}), {} file caps", k.comment, caps.files.len()));
                     self.caps = Some(caps);
@@ -87,8 +87,11 @@ impl Connection {
                     let Some(Channel::Sftp(s)) = self.channels.get_mut(&channel) else { continue };
                     let caps = self.caps.as_ref().expect("sftp only after login");
                     let ok = s.receive(&bytes, &mut *self.files, caps, now).is_ok();
-                    let out = s.output();
-                    self.server.send(channel, &out);
+                    let out = s.output_slice();
+                    if !out.is_empty() {
+                        self.server.send(channel, out);
+                        s.clear_output();
+                    }
                     if !ok { self.log.push("broken sftp stream".into()); self.exiting.insert(channel, 1); }
                 }
                 ServerEvent::Eof { channel } => { self.exiting.entry(channel).or_insert(0); }
@@ -100,7 +103,9 @@ impl Connection {
             }
         }
         // `exit` waits for held output; try again each time bytes arrive.
-        self.exiting.retain(|&ch, &mut code| !self.server.exit(ch, code));
+        if !self.exiting.is_empty() {
+            self.exiting.retain(|&ch, &mut code| !self.server.exit(ch, code));
+        }
     }
 }
 

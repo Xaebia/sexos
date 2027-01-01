@@ -1,16 +1,38 @@
 //! tar reading (v7, ustar, GNU long names, pax) and header writing.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::io::{read_exact_at, ByteSource, Input};
+use crate::path::find_byte;
 use crate::{Counted, Entry, EntryKind, Error, Loc, Result};
 
 const BLOCK: u64 = 512;
 /// Largest GNU long name / pax header we accept.
 const MAX_META: u64 = 1 << 20;
+
+/// SWAR 8-bytes-at-a-time all-zero check over a 512-byte tar block.
+#[inline]
+pub(crate) fn is_all_zero_512(h: &[u8]) -> bool {
+    let mut acc = 0u64;
+    for chunk in h[..512].chunks_exact(8) {
+        let w = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        acc |= w;
+    }
+    acc == 0
+}
+
+/// Branchless auto-vectorizable unsigned byte sum of a 512-byte tar header
+/// with bytes `148..156` treated as ASCII spaces (`0x20`).
+#[inline]
+pub(crate) fn header_sum_unsigned(h: &[u8]) -> u32 {
+    let s1: u32 = h[..148].iter().map(|&b| b as u32).sum();
+    let s2: u32 = h[156..512].iter().map(|&b| b as u32).sum();
+    s1 + s2 + 8 * (b' ' as u32)
+}
 
 fn checksum_ok(h: &[u8]) -> bool {
     let field = &h[148..156];
@@ -21,19 +43,20 @@ fn checksum_ok(h: &[u8]) -> bool {
         Some(v) => v,
         None => return false,
     };
-    let mut unsigned: u64 = 0;
-    let mut signed: i64 = 0;
-    for (i, &b) in h[..512].iter().enumerate() {
-        let b = if (148..156).contains(&i) { b' ' } else { b };
-        unsigned += b as u64;
-        signed += b as i8 as i64;
+    let unsigned = header_sum_unsigned(h);
+    if stored == unsigned as u64 {
+        return true;
     }
-    stored == unsigned || (signed >= 0 && stored == signed as u64)
+    // Cold fallback: legacy signed tar checksum when bytes >= 0x80 are present.
+    let s1: i64 = h[..148].iter().map(|&b| b as i8 as i64).sum();
+    let s2: i64 = h[156..512].iter().map(|&b| b as i8 as i64).sum();
+    let signed = s1 + s2 + 8 * (b' ' as i64);
+    signed >= 0 && stored == signed as u64
 }
 
 /// A plausible tar header block.
 pub(crate) fn is_header(h: &[u8]) -> bool {
-    h.len() >= 512 && h[..512].iter().any(|&b| b != 0) && checksum_ok(h)
+    h.len() >= 512 && !is_all_zero_512(h) && checksum_ok(h)
 }
 
 /// An archive consisting only of end-of-archive zero blocks.
@@ -80,8 +103,23 @@ fn parse_num(f: &[u8]) -> Option<u64> {
 }
 
 fn cstr(f: &[u8]) -> &[u8] {
-    let end = f.iter().position(|&b| b == 0).unwrap_or(f.len());
+    let end = find_byte(f, 0).unwrap_or(f.len());
     &f[..end]
+}
+
+fn parse_ascii_u64(b: &[u8]) -> Option<u64> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add(d as u64)?;
+    }
+    Some(v)
 }
 
 fn text(b: &[u8]) -> String {
@@ -103,42 +141,34 @@ struct Pax {
 fn parse_pax(data: &[u8], pax: &mut Pax) -> Result<()> {
     let mut rest = data;
     while !rest.is_empty() {
-        if rest.iter().all(|&b| b == 0) {
+        if rest[0] == 0 && rest.iter().all(|&b| b == 0) {
             break;
         }
-        let sp = rest.iter().position(|&b| b == b' ').ok_or(Error::Corrupt("bad pax record"))?;
+        let sp = find_byte(rest, b' ').ok_or(Error::Corrupt("bad pax record"))?;
         let len_bytes = &rest[..sp];
-        if len_bytes.is_empty() || !len_bytes.iter().all(|b| b.is_ascii_digit()) {
-            return Err(Error::Corrupt("bad pax record length"));
-        }
-        let len: usize = core::str::from_utf8(len_bytes)
-            .ok()
-            .and_then(|s| s.parse().ok())
+        let len = parse_ascii_u64(len_bytes)
+            .and_then(|v| usize::try_from(v).ok())
             .ok_or(Error::Corrupt("bad pax record length"))?;
         if len <= sp + 1 || len > rest.len() {
             return Err(Error::Corrupt("bad pax record length"));
         }
         let rec = &rest[sp + 1..len];
         let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
-        if let Some(eq) = rec.iter().position(|&b| b == b'=') {
+        if let Some(eq) = find_byte(rec, b'=') {
             let (k, v) = (&rec[..eq], &rec[eq + 1..]);
             match k {
                 b"path" => pax.path = Some(text(v)),
                 b"linkpath" => pax.linkpath = Some(text(v)),
                 b"size" => {
-                    if v.is_empty() || !v.iter().all(|b| b.is_ascii_digit()) {
-                        return Err(Error::Corrupt("bad pax size"));
-                    }
-                    pax.size = core::str::from_utf8(v).ok().and_then(|s| s.parse().ok());
-                    if pax.size.is_none() {
-                        return Err(Error::Corrupt("bad pax size"));
-                    }
+                    let sz = parse_ascii_u64(v).ok_or(Error::Corrupt("bad pax size"))?;
+                    pax.size = Some(sz);
                 }
                 b"mtime" => {
-                    pax.mtime = core::str::from_utf8(v)
-                        .ok()
-                        .and_then(|s| s.split('.').next())
-                        .and_then(|s| s.parse().ok());
+                    let int_part = match find_byte(v, b'.') {
+                        Some(dot) => &v[..dot],
+                        None => v,
+                    };
+                    pax.mtime = core::str::from_utf8(int_part).ok().and_then(|s| s.parse().ok());
                 }
                 _ => {}
             }
@@ -190,7 +220,7 @@ pub(crate) fn scan(input: &mut dyn Input) -> Result<Vec<Entry>> {
         if n < 512 {
             return Err(Error::Corrupt("tar header is truncated"));
         }
-        if h.iter().all(|&b| b == 0) {
+        if is_all_zero_512(&h) {
             break;
         }
         if !checksum_ok(&h) {
@@ -226,16 +256,21 @@ pub(crate) fn scan(input: &mut dyn Input) -> Result<Vec<Entry>> {
             p
         } else {
             let base = cstr(&h[0..100]);
-            let prefix = if ustar && &h[257..263] == b"ustar\0" { cstr(&h[345..500]) } else { &[][..] };
+            let prefix = if ustar && h[262] == 0 && h[345] != 0 { cstr(&h[345..500]) } else { &[][..] };
             if prefix.is_empty() {
                 text(base)
             } else {
-                format!("{}/{}", text(prefix), text(base))
+                let pfx = text(prefix);
+                let bname = text(base);
+                let mut combined = String::with_capacity(pfx.len() + 1 + bname.len());
+                combined.push_str(&pfx);
+                combined.push('/');
+                combined.push_str(&bname);
+                combined
             }
         };
         let pax_link = pax.linkpath.take();
         let gnu_link = long_link.take();
-        let link = pax_link.or(gnu_link).unwrap_or_else(|| text(cstr(&h[157..257])));
         let size = pax.size.take().unwrap_or(hsize);
         let mtime = pax.mtime.take().or_else(|| parse_num(&h[136..148]).and_then(|v| i64::try_from(v).ok()));
         let mode = parse_num(&h[100..108]).map(|m| (m & 0o7777) as u32);
@@ -259,15 +294,11 @@ pub(crate) fn scan(input: &mut dyn Input) -> Result<Vec<Entry>> {
             return Err(Error::Corrupt("tar size overflow"));
         }
         let mut e = Entry::new(name, kind, if matches!(kind, EntryKind::File) { size } else { 0 }, Loc::Tar { offset });
-        // Catch Windows backslash traversal, UNC paths, and mixed separators.
-        let (p, safe) = crate::path::normalize(&e.raw_path.replace('\\', "/"));
-        e.path = p;
-        // A non-directory member whose path normalizes to nothing (".", "", ".\\") has no place to go.
-        e.safe = safe && (kind == EntryKind::Dir || !e.path.is_empty());
         e.mtime = mtime;
         e.mode = mode;
         e.compressed_size = None;
         if matches!(kind, EntryKind::Symlink | EntryKind::Hardlink) {
+            let link = pax_link.or(gnu_link).unwrap_or_else(|| text(cstr(&h[157..257])));
             if e.safe && crate::tar_ustar_pax::validate_safe_symlink_target(&e.path, &link).is_err() {
                 e.safe = false;
             }
@@ -319,25 +350,51 @@ fn header(name: &[u8], prefix: &[u8], typeflag: u8, size: u64, mtime: u64, mode:
     put_str(&mut h[263..265], b"00");
     put_str(&mut h[345..500], prefix);
     h[148..156].copy_from_slice(b"        ");
-    let sum: u64 = h.iter().map(|&b| b as u64).sum();
+    let sum = header_sum_unsigned(&h);
     let mut c = [0u8; 8];
-    put_octal(&mut c[..7], sum);
+    put_octal(&mut c[..7], sum as u64);
     c[7] = b' ';
     h[148..156].copy_from_slice(&c);
     h
 }
 
-fn pax_record(out: &mut Vec<u8>, key: &str, value: &[u8]) {
+fn decimal_digits(mut n: usize) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
+fn push_decimal(out: &mut Vec<u8>, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+fn pax_record(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
     let base = key.len() + value.len() + 3; // ' ', '=', '\n'
     let mut len = base + 1;
     loop {
-        let digits = format!("{len}").len();
+        let digits = decimal_digits(len);
         if base + digits == len {
             break;
         }
         len = base + digits;
     }
-    out.extend_from_slice(format!("{len} {key}=").as_bytes());
+    push_decimal(out, len as u64);
+    out.push(b' ');
+    out.extend_from_slice(key);
+    out.push(b'=');
     out.extend_from_slice(value);
     out.push(b'\n');
 }
@@ -347,41 +404,68 @@ fn split_ustar(p: &[u8]) -> Option<(&[u8], &[u8])> {
     if p.len() <= 100 {
         return Some((&[], p));
     }
-    for (i, &b) in p.iter().enumerate() {
-        if b == b'/' && i <= 155 && p.len() - i - 1 <= 100 && p.len() - i > 1 {
-            return Some((&p[..i], &p[i + 1..]));
+    if p.len() > 256 {
+        return None;
+    }
+    let min_i = p.len().saturating_sub(101);
+    let max_i = p.len().min(156);
+    for (i, &b) in p[min_i..max_i].iter().enumerate() {
+        let idx = min_i + i;
+        if b == b'/' && idx <= 155 && p.len() - idx - 1 <= 100 && p.len() - idx > 1 {
+            return Some((&p[..idx], &p[idx + 1..]));
         }
     }
     None
 }
 
-/// Header block(s) for one member (pax extension when needed).
-pub(crate) fn member_headers(path: &str, kind: EntryKind, size: u64, mtime: i64, mode: u32) -> Vec<u8> {
-    let mut stored = String::from(path);
-    if kind == EntryKind::Dir {
-        stored.push('/');
-    }
-    let p = stored.as_bytes();
+/// Append header block(s) for one member (pax extension when needed) directly
+/// into `out` so streaming writers can reuse their pending buffer.
+pub(crate) fn write_member_headers(
+    out: &mut Vec<u8>,
+    path: &str,
+    kind: EntryKind,
+    size: u64,
+    mtime: i64,
+    mode: u32,
+) {
+    let mut dir_buf = [0u8; 257];
+    let mut owned_dir = Vec::new();
+    let p: &[u8] = if kind == EntryKind::Dir {
+        let pb = path.as_bytes();
+        if pb.len() < dir_buf.len() {
+            dir_buf[..pb.len()].copy_from_slice(pb);
+            dir_buf[pb.len()] = b'/';
+            &dir_buf[..pb.len() + 1]
+        } else {
+            owned_dir.reserve(pb.len() + 1);
+            owned_dir.extend_from_slice(pb);
+            owned_dir.push(b'/');
+            &owned_dir
+        }
+    } else {
+        path.as_bytes()
+    };
     let mtime = mtime.max(0) as u64;
     let typeflag = if kind == EntryKind::Dir { b'5' } else { b'0' };
-    let mut out = Vec::new();
-    let mut pax = Vec::new();
     let split = split_ustar(p);
-    if split.is_none() {
-        pax_record(&mut pax, "path", p);
-    }
-    if size >= 0o77777777777 {
-        pax_record(&mut pax, "size", format!("{size}").as_bytes());
-    }
-    if !pax.is_empty() {
-        let n = (pax.len() as u64).to_le(); // length only
+    let need_pax_size = size >= 0o77777777777;
+    if split.is_none() || need_pax_size {
+        let mut pax = Vec::with_capacity(p.len() + 32);
+        if split.is_none() {
+            pax_record(&mut pax, b"path", p);
+        }
+        if need_pax_size {
+            let mut sb = Vec::with_capacity(20);
+            push_decimal(&mut sb, size);
+            pax_record(&mut pax, b"size", &sb);
+        }
+        let n = pax.len() as u64;
         out.extend_from_slice(&header(b"././@PaxHeader", &[], b'x', n, mtime, 0o644));
         out.extend_from_slice(&pax);
-        out.resize(out.len() + pad(pax.len() as u64) as usize, 0);
+        out.resize(out.len() + pad(n) as usize, 0);
     }
     let (prefix, name) = split.unwrap_or((&[], &p[p.len().saturating_sub(100)..]));
     out.extend_from_slice(&header(name, prefix, typeflag, size, mtime, mode));
-    out
 }
 
 pub(crate) fn padding(size: u64) -> usize {

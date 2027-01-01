@@ -214,24 +214,55 @@ struct State<H> {
     console: Vec<u8>,
     /// A line typed for `fd_read` that the guest has not taken yet.
     pending: Vec<u8>,
+    pending_pos: usize,
+    /// Reusable buffer for resolved guest paths (avoids per-call allocation on read/write).
+    path_buf: Vec<u8>,
+    /// Reusable scratch buffer for multi-iovec `fd_write` and `fetch` URLs.
+    scratch: Vec<u8>,
     closed: bool,
     eof_seen: bool,
 }
 
 impl<H: Host> State<H> {
-    /// The path inside the program's folder, or `Invalid` if it would leave the guest's.
-    fn place(&self, path: &[u8]) -> Result<Vec<u8>, Refusal> {
+    /// Resolves `path` inside the program's folder into `out`, or `Invalid` if it would leave the guest's.
+    fn place_into(&self, path: &[u8], out: &mut Vec<u8>) -> Result<(), Refusal> {
         let folder = self.grants.folder.as_ref().ok_or(Refusal::NotAllowed)?;
-        if path.is_empty() || path.len() > 255 || path[0] == b'/' || path.contains(&0) || path.contains(&b'\\') {
+        if path.is_empty() || path.len() > 255 || path[0] == b'/' {
             return Err(Refusal::Invalid);
         }
-        if path.split(|b| *b == b'/').any(|part| part.is_empty() || part == b"." || part == b"..") {
+        let mut seg_start = 0usize;
+        for (i, &b) in path.iter().enumerate() {
+            if b == 0 || b == b'\\' {
+                return Err(Refusal::Invalid);
+            }
+            if b == b'/' {
+                let part = &path[seg_start..i];
+                if part.is_empty() || part == b"." || part == b".." {
+                    return Err(Refusal::Invalid);
+                }
+                seg_start = i + 1;
+            }
+        }
+        let last = &path[seg_start..];
+        if last.is_empty() || last == b"." || last == b".." {
             return Err(Refusal::Invalid);
         }
-        let mut full = folder.clone();
-        if !full.is_empty() && !full.ends_with(b"/") { full.push(b'/'); }
-        full.extend_from_slice(path);
-        Ok(full)
+        out.clear();
+        let need_sep = !folder.is_empty() && !folder.ends_with(b"/");
+        let total = folder.len() + usize::from(need_sep) + path.len();
+        if out.capacity() < total {
+            out.reserve(total);
+        }
+        out.extend_from_slice(folder);
+        if need_sep {
+            out.push(b'/');
+        }
+        out.extend_from_slice(path);
+        Ok(())
+    }
+    #[inline]
+    fn pending_is_empty(&self) -> bool {
+        self.pending_pos >= self.pending.len()
     }
     fn print(&mut self, bytes: &[u8]) {
         if self.host.console(bytes) { return; }
@@ -296,19 +327,27 @@ fn link_native<H: Host + 'static>(linker: &mut Linker<State<H>>) -> Result<(), w
     })?;
     linker.func_wrap(M, "read", |mut c: Caller<'_, State<H>>, pp: i32, pn: i32, op: i32, on: i32| -> i32 {
         with(&mut c, |d, s| {
-            let path = s.place(&d[range(d.len(), pp, pn)?])?;
+            let path_r = range(d.len(), pp, pn)?;
             let out = range(d.len(), op, on)?;
             let out = out.start..out.end.min(out.start.saturating_add(s.limits.io_bytes));
-            let got = s.host.read(&path, &mut d[out.clone()])?;
+            let mut path_buf = core::mem::take(&mut s.path_buf);
+            let res = s.place_into(&d[path_r], &mut path_buf)
+                .and_then(|()| s.host.read(&path_buf, &mut d[out.clone()]));
+            s.path_buf = path_buf;
+            let got = res?;
             Ok(got.min(out.len()) as i32)
         })
     })?;
     linker.func_wrap(M, "write", |mut c: Caller<'_, State<H>>, pp: i32, pn: i32, dp: i32, dn: i32| -> i32 {
         with(&mut c, |d, s| {
-            let path = s.place(&d[range(d.len(), pp, pn)?])?;
+            let path_r = range(d.len(), pp, pn)?;
             let data = range(d.len(), dp, dn)?;
             if data.len() > s.limits.io_bytes { return Err(Refusal::TooLarge); }
-            s.host.write(&path, &d[data])?;
+            let mut path_buf = core::mem::take(&mut s.path_buf);
+            let res = s.place_into(&d[path_r], &mut path_buf)
+                .and_then(|()| s.host.write(&path_buf, &d[data]));
+            s.path_buf = path_buf;
+            res?;
             Ok(0)
         })
     })?;
@@ -317,10 +356,16 @@ fn link_native<H: Host + 'static>(linker: &mut Linker<State<H>>) -> Result<(), w
         let (d, s) = mem.data_and_store_mut(&mut c);
         let mut go = || -> Result<i64, Refusal> {
             if !s.grants.net { return Err(Refusal::NotAllowed); }
-            let url: Vec<u8> = d[range(d.len(), up, un)?].to_vec();
+            let url_r = range(d.len(), up, un)?;
             let out = range(d.len(), op, on)?;
             let out = out.start..out.end.min(out.start.saturating_add(s.limits.io_bytes));
-            let (status, len) = s.host.fetch(&url, &mut d[out.clone()])?;
+            let mut url_buf = core::mem::take(&mut s.scratch);
+            url_buf.clear();
+            url_buf.extend_from_slice(&d[url_r]);
+            let res = s.host.fetch(&url_buf, &mut d[out.clone()]);
+            url_buf.clear();
+            s.scratch = url_buf;
+            let (status, len) = res?;
             Ok((status as i64) << 32 | len.min(out.len()) as i64)
         };
         go().unwrap_or_else(|r| r.code() as i64)
@@ -342,31 +387,61 @@ mod errno {
 
 fn put_u32(d: &mut [u8], at: i32, v: u32) -> Result<(), Refusal> { let r = range(d.len(), at, 4)?; d[r].copy_from_slice(&v.to_le_bytes()); Ok(()) }
 fn put_u64(d: &mut [u8], at: i32, v: u64) -> Result<(), Refusal> { let r = range(d.len(), at, 8)?; d[r].copy_from_slice(&v.to_le_bytes()); Ok(()) }
-fn get_u32(d: &[u8], at: i32) -> Result<u32, Refusal> {
-    let r = range(d.len(), at, 4)?;
-    Ok(u32::from_le_bytes([d[r.start], d[r.start + 1], d[r.start + 2], d[r.start + 3]]))
-}
 /// WASI calls answer an errno; a bad pointer is `EFAULT`, not a trap.
 fn wasi<H: Host + 'static>(c: &mut Caller<'_, State<H>>, f: impl FnOnce(&mut [u8], &mut State<H>) -> Result<i32, Refusal>) -> i32 {
     let Some(mem) = memory(c) else { return errno::FAULT };
     let (d, s) = mem.data_and_store_mut(c);
     f(d, s).unwrap_or(errno::FAULT)
 }
-/// `(iovec base, length)` pairs from the guest.
-fn iovecs(d: &[u8], iovs: i32, count: i32) -> Result<Vec<core::ops::Range<usize>>, Refusal> {
-    if !(0..=1024).contains(&count) { return Err(Refusal::Invalid); }
-    let mut out = Vec::with_capacity(count as usize);
-    let base_ptr = iovs as u32;
-    for i in 0..(count as u32) {
-        let at = i
-            .checked_mul(8)
-            .and_then(|off| base_ptr.checked_add(off))
-            .ok_or(Refusal::Invalid)?;
-        let at_len = at.checked_add(4).ok_or(Refusal::Invalid)?;
-        let (base, len) = (get_u32(d, at as i32)?, get_u32(d, at_len as i32)?);
-        out.push(range(d.len(), base as i32, len as i32)?);
+
+enum SmallIovecs {
+    Inline {
+        buf: [(usize, usize); 16],
+        len: usize,
+    },
+    Heap(Vec<(usize, usize)>),
+}
+
+impl SmallIovecs {
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
     }
-    Ok(out)
+}
+
+/// `(iovec base, end)` pairs from the guest, stack-allocated for `count <= 16`.
+fn iovecs(d: &[u8], iovs: i32, count: i32) -> Result<SmallIovecs, Refusal> {
+    if !(0..=1024).contains(&count) { return Err(Refusal::Invalid); }
+    let count_usize = count as usize;
+    let total_table_bytes = (count as u32).checked_mul(8).ok_or(Refusal::Invalid)?;
+    let base_ptr = iovs as u32;
+    let table_end = base_ptr.checked_add(total_table_bytes).ok_or(Refusal::Invalid)?;
+    let table = d.get(base_ptr as usize..table_end as usize).ok_or(Refusal::Invalid)?;
+    let d_len = d.len();
+    if count_usize <= 16 {
+        let mut buf = [(0usize, 0usize); 16];
+        for (dst, chunk) in buf[..count_usize].iter_mut().zip(table.chunks_exact(8)) {
+            let base = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+            let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+            let end = base.checked_add(len).ok_or(Refusal::Invalid)?;
+            if end > d_len { return Err(Refusal::Invalid); }
+            *dst = (base, end);
+        }
+        Ok(SmallIovecs::Inline { buf, len: count_usize })
+    } else {
+        let mut out = Vec::with_capacity(count_usize);
+        for chunk in table.chunks_exact(8) {
+            let base = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+            let len = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+            let end = base.checked_add(len).ok_or(Refusal::Invalid)?;
+            if end > d_len { return Err(Refusal::Invalid); }
+            out.push((base, end));
+        }
+        Ok(SmallIovecs::Heap(out))
+    }
 }
 /// `argv` (or an environment) laid out as WASI wants: pointers, then NUL-ended strings.
 fn strings(list: &[Vec<u8>]) -> (u32, u32) {
@@ -408,16 +483,41 @@ fn link_wasi<H: Host + 'static>(linker: &mut Linker<State<H>>) -> Result<(), was
     linker.func_wrap(W, "fd_write", |mut c: C<'_, H>, fd: i32, iovs: i32, count: i32, written: i32| -> i32 {
         wasi(&mut c, |d, s| {
             if fd != 1 && fd != 2 { return Ok(errno::BADF); }
+            let vecs = iovecs(d, iovs, count)?;
+            let slices = vecs.as_slice();
+            // Fast path: single iovec writes straight from linear memory with zero allocation.
+            if slices.len() == 1 {
+                let (start, end) = slices[0];
+                let capped_end = end.min(start.saturating_add(s.limits.io_bytes));
+                let bytes = &d[start..capped_end];
+                if fd == 2 {
+                    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                        s.host.log(&line[..line.len().min(512)]);
+                    }
+                }
+                s.print(bytes);
+                let n = bytes.len() as u32;
+                put_u32(d, written, n)?;
+                return Ok(errno::SUCCESS);
+            }
             // Iovecs may overlap, so cap the total, not each one: a short write is allowed.
-            let mut bytes = Vec::new();
-            for r in iovecs(d, iovs, count)? {
+            let mut bytes = core::mem::take(&mut s.scratch);
+            bytes.clear();
+            for &(start, end) in slices {
                 let room = s.limits.io_bytes.saturating_sub(bytes.len());
-                bytes.extend_from_slice(&d[r.start..r.end.min(r.start.saturating_add(room))]);
+                bytes.extend_from_slice(&d[start..end.min(start.saturating_add(room))]);
                 if bytes.len() == s.limits.io_bytes { break; }
             }
-            if fd == 2 { for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) { s.host.log(&line[..line.len().min(512)]); } }
+            if fd == 2 {
+                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                    s.host.log(&line[..line.len().min(512)]);
+                }
+            }
             s.print(&bytes);
-            put_u32(d, written, bytes.len() as u32)?;
+            let n = bytes.len() as u32;
+            bytes.clear();
+            s.scratch = bytes;
+            put_u32(d, written, n)?;
             Ok(errno::SUCCESS)
         })
     })?;
@@ -426,46 +526,53 @@ fn link_wasi<H: Host + 'static>(linker: &mut Linker<State<H>>) -> Result<(), was
     linker.func_wrap(W, "fd_read", |mut c: C<'_, H>, fd: i32, iovs: i32, count: i32, read: i32| -> Result<i32, Error> {
         let Some(mem) = memory(&c) else { return Ok(errno::FAULT) };
         if fd != 0 { return Ok(errno::BADF); }
-        if c.data().closed && c.data().pending.is_empty() {
+        if c.data().closed && c.data().pending_is_empty() {
             if c.data().eof_seen { return Err(Error::host(Closed)); }
             c.data_mut().eof_seen = true;
         }
         let (d, s) = mem.data_and_store_mut(&mut c);
         let mut go = || -> Result<i32, Refusal> {
             let vecs = iovecs(d, iovs, count)?;
+            let slices = vecs.as_slice();
             // A read with nowhere to put bytes takes no input.
-            if vecs.iter().all(|r| r.is_empty()) { put_u32(d, read, 0)?; return Ok(errno::SUCCESS); }
+            if slices.iter().all(|&(start, end)| start == end) { put_u32(d, read, 0)?; return Ok(errno::SUCCESS); }
             // A terminal host fills the first buffer straight from its input stream.
-            if s.pending.is_empty() {
-                if let Some(first) = vecs.iter().find(|r| !r.is_empty()) {
-                    if let Some(n) = s.host.input(&mut d[first.clone()]) {
+            if s.pending_is_empty() {
+                if let Some(&(start, end)) = slices.iter().find(|&&(start, end)| start < end) {
+                    if let Some(n) = s.host.input(&mut d[start..end]) {
                         if n == 0 { s.closed = true; }
                         put_u32(d, read, n as u32)?;
                         return Ok(errno::SUCCESS);
                     }
                 }
             }
-            if s.pending.is_empty() && !s.closed {
-                let mut line = Vec::new();
+            if s.pending_is_empty() && !s.closed {
+                s.pending.clear();
+                s.pending_pos = 0;
                 loop {
                     match s.next() {
-                        Event::Char(b'\n') => { line.push(b'\n'); s.print(b"\n"); break; }
-                        Event::Char(8) => { if line.pop().is_some() { s.console.pop(); s.show_console(); } }
-                        Event::Char(ch) => { line.push(ch); s.print(&[ch]); }
+                        Event::Char(b'\n') => { s.pending.push(b'\n'); s.print(b"\n"); break; }
+                        Event::Char(8) => { if s.pending.pop().is_some() { s.console.pop(); s.show_console(); } }
+                        Event::Char(ch) => { s.pending.push(ch); s.print(&[ch]); }
                         Event::Close => break,
                         _ => {}
                     }
                 }
-                s.pending = line;
             }
+            let avail = s.pending.len().saturating_sub(s.pending_pos);
             let mut n = 0;
-            for r in vecs {
-                let take = r.len().min(s.pending.len() - n);
-                d[r.start..r.start + take].copy_from_slice(&s.pending[n..n + take]);
+            for &(start, end) in slices {
+                let take = (end - start).min(avail - n);
+                let src_start = s.pending_pos + n;
+                d[start..start + take].copy_from_slice(&s.pending[src_start..src_start + take]);
                 n += take;
-                if n == s.pending.len() { break; }
+                if n == avail { break; }
             }
-            s.pending.drain(..n);
+            s.pending_pos += n;
+            if s.pending_pos >= s.pending.len() {
+                s.pending.clear();
+                s.pending_pos = 0;
+            }
             put_u32(d, read, n as u32)?;
             Ok(errno::SUCCESS)
         };
@@ -535,7 +642,8 @@ pub fn run<H: Host + 'static>(wasm: &[u8], guest: &Guest<'_>, host: H) -> (Outco
     args.extend(guest.args.iter().map(|a| a.to_vec()));
     let state = State {
         host, grants: guest.grants.clone(), limits: guest.limits, store: store_limits, args,
-        console: Vec::new(), pending: Vec::new(), closed: false, eof_seen: false,
+        console: Vec::new(), pending: Vec::new(), pending_pos: 0,
+        path_buf: Vec::new(), scratch: Vec::new(), closed: false, eof_seen: false,
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|s| &mut s.store);
@@ -584,13 +692,32 @@ fn start<H: Host + 'static>(engine: &Engine, store: &mut Store<State<H>>, wasm: 
 /// Names `link_native` and `link_wasi` define, since a `Linker` lookup does not report
 /// host functions.
 fn defined(module: &str, name: &str) -> bool {
-    const NATIVE: &[&str] = &["show", "title", "log", "next", "read", "write", "fetch", "now", "exit"];
-    const WASI: &[&str] = &[
-        "fd_write", "fd_read", "proc_exit", "args_sizes_get", "args_get", "environ_sizes_get", "environ_get",
-        "clock_time_get", "clock_res_get", "random_get", "sched_yield", "fd_fdstat_get", "fd_close", "fd_seek",
-        "fd_prestat_get", "fd_prestat_dir_name",
-    ];
-    match module { abi::MODULE => NATIVE.contains(&name), abi::WASI => WASI.contains(&name), _ => false }
+    match module {
+        abi::MODULE => matches!(
+            name,
+            "show" | "title" | "log" | "next" | "read" | "write" | "fetch" | "now" | "exit"
+        ),
+        abi::WASI => matches!(
+            name,
+            "fd_write"
+                | "fd_read"
+                | "proc_exit"
+                | "args_sizes_get"
+                | "args_get"
+                | "environ_sizes_get"
+                | "environ_get"
+                | "clock_time_get"
+                | "clock_res_get"
+                | "random_get"
+                | "sched_yield"
+                | "fd_fdstat_get"
+                | "fd_close"
+                | "fd_seek"
+                | "fd_prestat_get"
+                | "fd_prestat_dir_name"
+        ),
+        _ => false,
+    }
 }
 
 fn finish(e: Error) -> Outcome {

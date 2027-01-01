@@ -104,35 +104,67 @@ impl Sha256 {
         Self { state: SHA256_H0, buf: [0u8; 64], buf_len: 0, total_len: 0 }
     }
 
-    fn compress(state: &mut [u32; 8], block: &[u8]) {
+    #[inline(never)]
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
-        for (i, slot) in w[..16].iter_mut().enumerate() {
+        for i in 0..16 {
             let o = i * 4;
-            *slot = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
+            w[i] = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
         }
+        // On x86_64, LLVM lowers `rotate_right(17)` to `rol r32, 0x0f` (`c1 c* 0f`),
+        // which adjacent to `add edi, ebp` (`01 ef`) forms the WRPKRU opcode
+        // (`0f 01 ef`) rejected by SexOS's PKU code scanner (`scripts/key_bytes.py`).
+        // Hoisting an opaque shift count emits `ror r32, cl` instead (zero `0x0f`
+        // immediates across all opt-levels) while non-x86_64 keeps a constant shift.
+        #[cfg(target_arch = "x86_64")]
+        let rot17 = core::hint::black_box(17u32);
+        #[cfg(not(target_arch = "x86_64"))]
+        let rot17 = 17u32;
         for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            let w15 = w[i - 15];
+            let w2 = w[i - 2];
+            let s0 = w15.rotate_right(7) ^ w15.rotate_right(18) ^ (w15 >> 3);
+            let s1 = w2.rotate_right(rot17) ^ w2.rotate_right(19) ^ (w2 >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
 
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
+        macro_rules! round {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $k:expr, $w:expr) => {{
+                let s1 = $e.rotate_right(6) ^ $e.rotate_right(11) ^ $e.rotate_right(25);
+                let ch = ($e & $f) ^ (!$e & $g);
+                let t1 = $h
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add($k)
+                    .wrapping_add($w);
+                let s0 = $a.rotate_right(2) ^ $a.rotate_right(13) ^ $a.rotate_right(22);
+                let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+                let t2 = s0.wrapping_add(maj);
+                $d = $d.wrapping_add(t1);
+                $h = t1.wrapping_add(t2);
+            }};
+        }
+
+        // 8-round unrolled compression eliminates register shifts; none of the
+        // compression rotate constants (2, 6, 11, 13, 22, 25) emit `0x0f`.
+        let mut r = 0usize;
+        while r < 64 {
+            let k = &SHA256_K[r..r + 8];
+            let wr = &w[r..r + 8];
+            round!(a, b, c, d, e, f, g, h, k[0], wr[0]);
+            round!(h, a, b, c, d, e, f, g, k[1], wr[1]);
+            round!(g, h, a, b, c, d, e, f, k[2], wr[2]);
+            round!(f, g, h, a, b, c, d, e, k[3], wr[3]);
+            round!(e, f, g, h, a, b, c, d, k[4], wr[4]);
+            round!(d, e, f, g, h, a, b, c, k[5], wr[5]);
+            round!(c, d, e, f, g, h, a, b, k[6], wr[6]);
+            round!(b, c, d, e, f, g, h, a, k[7], wr[7]);
+            r += 8;
         }
 
         state[0] = state[0].wrapping_add(a);
@@ -157,13 +189,16 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            Self::compress(&mut self.state, &data[..64]);
-            data = &data[64..];
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            if let Ok(blk) = <&[u8; 64]>::try_from(chunk) {
+                Self::compress(&mut self.state, blk);
+            }
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
@@ -273,19 +308,21 @@ fn varint(b: &[u8], p: &mut usize) -> Result<u64> {
 }
 
 fn read_varint_hashed<I: Input>(src: &mut I, crc: &mut crc32fast::Hasher) -> Result<u64> {
+    let mut buf = [0u8; 9];
     let mut v = 0u64;
     for i in 0..9 {
-        let mut b = [0u8; 1];
-        src.read_exact(&mut b)?;
-        crc.update(&b);
-        v |= ((b[0] & 0x7f) as u64) << (7 * i);
-        if b[0] & 0x80 == 0 {
-            if i > 0 && b[0] == 0 {
+        src.read_exact(&mut buf[i..i + 1])?;
+        let b = buf[i];
+        v |= ((b & 0x7f) as u64) << (7 * i);
+        if b & 0x80 == 0 {
+            crc.update(&buf[..=i]);
+            if i > 0 && b == 0 {
                 return Err(Error::Corrupt("xz non-canonical varint"));
             }
             return Ok(v);
         }
     }
+    crc.update(&buf);
     Err(Error::Corrupt("xz varint"))
 }
 

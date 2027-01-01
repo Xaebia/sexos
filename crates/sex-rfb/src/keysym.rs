@@ -21,32 +21,57 @@ pub const SHIFT_L: u32 = 0xFFE1;
 pub const CONTROL_L: u32 = 0xFFE3;
 pub const DELETE: u32 = 0xFFFF;
 
+/// O(1) branchless lookup table for non-character keys (`0` = unmapped).
+const SPECIAL_LUT: [u32; 256] = {
+    let mut t = [0u32; 256];
+    t[0x01] = ESCAPE;
+    t[0x0E] = BACKSPACE;
+    t[0x0F] = TAB;
+    t[0x1C] = RETURN;
+    let mut c = 0x3B;
+    while c <= 0x44 {
+        t[c] = F1 + (c - 0x3B) as u32;
+        c += 1;
+    }
+    t[0x57] = F1 + 10;
+    t[0x58] = F1 + 11;
+    t[0x4B] = LEFT;
+    t[0x69] = LEFT;
+    t[0x4D] = RIGHT;
+    t[0x6A] = RIGHT;
+    t[0x48] = UP;
+    t[0x67] = UP;
+    t[0x50] = DOWN;
+    t[0x6C] = DOWN;
+    t[0x47] = HOME;
+    t[0x66] = HOME;
+    t[0x4F] = END;
+    t[0x6B] = END;
+    t[0x49] = PAGE_UP;
+    t[0x68] = PAGE_UP;
+    t[0x51] = PAGE_DOWN;
+    t[0x6D] = PAGE_DOWN;
+    t[0x52] = INSERT;
+    t[0x6E] = INSERT;
+    t[0x53] = DELETE;
+    t[0x6F] = DELETE;
+    t
+};
+
 /// The keysym for a key that types no character, from its code.
+#[inline]
 pub fn special(code: u8) -> Option<u32> {
-    Some(match code {
-        0x01 => ESCAPE,
-        0x0E => BACKSPACE,
-        0x0F => TAB,
-        0x1C => RETURN,
-        0x3B..=0x44 => F1 + (code - 0x3B) as u32,
-        0x57 => F1 + 10,
-        0x58 => F1 + 11,
-        0x4B | 0x69 => LEFT,
-        0x4D | 0x6A => RIGHT,
-        0x48 | 0x67 => UP,
-        0x50 | 0x6C => DOWN,
-        0x47 | 0x66 => HOME,
-        0x4F | 0x6B => END,
-        0x49 | 0x68 => PAGE_UP,
-        0x51 | 0x6D => PAGE_DOWN,
-        0x52 | 0x6E => INSERT,
-        0x53 | 0x6F => DELETE,
-        _ => return None,
-    })
+    let v = SPECIAL_LUT[code as usize];
+    if v == 0 {
+        None
+    } else {
+        Some(v)
+    }
 }
 
 /// The keysym for a character: Latin-1 is its own keysym, the rest of Unicode is
 /// `0x0100_0000 + code point`; control characters have none.
+#[inline]
 pub fn from_char(c: char) -> Option<u32> {
     let cp = c as u32;
     match cp {
@@ -58,6 +83,7 @@ pub fn from_char(c: char) -> Option<u32> {
 
 /// The keysym for a key: the special keys by code first (Enter types `\n` but is
 /// Return), then the character it typed.
+#[inline]
 pub fn from_key(code: u8, typed: Option<char>) -> Option<u32> {
     special(code).or_else(|| typed.and_then(from_char))
 }

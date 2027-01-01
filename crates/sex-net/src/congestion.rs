@@ -73,16 +73,35 @@ pub trait CongestionControl {
     fn pacing_rate_bps(&self) -> u64;
 }
 
-/// Exact floor integer cube root `floor(x^(1/3))` using pure integer binary search.
+/// Exact floor integer cube root `floor(x^(1/3))` using pure integer arithmetic.
 /// Zero floating-point or SSE instructions.
 pub const fn icbrt_u128(x: u128) -> u64 {
     if x == 0 {
         return 0;
     }
-    let mut lo: u128 = 0;
-    // 2^42 cubed is 2^126 < u128::MAX; upper bound 2_642_245^3 < 2^64,
-    // and 4_194_304^3 = 2^66, while (u64::MAX as u128) covers up to 2^128 via 2^42.
-    let mut hi: u128 = 1u128 << 42;
+    if x <= u64::MAX as u128 {
+        let v = x as u64;
+        let bits = 64 - v.leading_zeros();
+        let shift = (bits + 2) / 3;
+        // 2^shift >= cbrt(v); shift <= 22, so y*y <= 2^44 fits in u64 without overflow.
+        let mut y = 1u64 << shift;
+        loop {
+            let y2 = y * y;
+            let next = (2 * y + v / y2) / 3;
+            if next >= y {
+                return y;
+            }
+            y = next;
+        }
+    }
+    let bits = 128 - x.leading_zeros();
+    let mut lo: u128 = 1u128 << ((bits - 1) / 3);
+    let max_hi: u128 = 1u128 << 42;
+    let bound: u128 = 1u128 << ((bits + 2) / 3);
+    let mut hi: u128 = if bound < max_hi { bound } else { max_hi };
+    if lo > hi {
+        lo = hi;
+    }
     while lo < hi {
         let mid = lo + (hi - lo + 1) / 2;
         if let Some(m2) = mid.checked_mul(mid) {
@@ -186,7 +205,7 @@ impl Cubic {
     /// Compute `K` in milliseconds: `cbrt(W_max_segs * (1 - 0.7) / 0.4) * 1000`
     /// = `cbrt(W_max_segs * 750_000_000)`.
     fn compute_k_ms(&self, w_max_bytes: u32) -> u64 {
-        let w_max_segs = (w_max_bytes as u128) / (self.mss as u128);
+        let w_max_segs = (w_max_bytes / self.mss) as u128;
         if w_max_segs == 0 {
             return 0;
         }
@@ -200,8 +219,15 @@ impl Cubic {
         let dt: i128 = (t_ms as i128) - (self.k_ms as i128);
         // Clamp |dt| to prevent overflow when cubing (1_000_000 ms = 1000 s -> 10^18).
         let dt_clamped = dt.clamp(-1_000_000, 1_000_000);
-        let dt3 = dt_clamped * dt_clamped * dt_clamped;
-        let delta_bytes = (dt3.saturating_mul(4).saturating_mul(self.mss as i128)) / 10_000_000_000;
+        let delta_bytes: i128 = if dt_clamped.unsigned_abs() <= 30_000 && self.mss <= 32_768 {
+            // Fits strictly inside i64 (|30_000^3 * 4 * 32_768| <= 3.54e18 < i64::MAX).
+            let d = dt_clamped as i64;
+            let num = d * d * d * 4 * (self.mss as i64);
+            (num / 10_000_000_000i64) as i128
+        } else {
+            let dt3 = dt_clamped * dt_clamped * dt_clamped;
+            (dt3.saturating_mul(4).saturating_mul(self.mss as i128)) / 10_000_000_000
+        };
         let w = (self.w_max as i128).saturating_add(delta_bytes);
         let min_w = (MIN_CWND_SEGMENTS * self.mss) as i128;
         w.clamp(min_w, MAX_CWND_BYTES as i128) as u32
@@ -211,15 +237,23 @@ impl Cubic {
     /// `W_est(t) = W_max * beta + [3 * (1 - beta) / (1 + beta)] * (t / RTT) * MSS`
     /// With `beta = 0.7`, `3 * 0.3 / 1.7 = 9 / 17`.
     pub fn w_est_bytes(&self, t_us: u64, rtt_us: u64) -> u32 {
-        let base = ((self.w_max as u128) * 7) / 10;
+        let base = ((self.w_max as u64) * 7) / 10;
         if rtt_us == 0 {
-            return base.min(MAX_CWND_BYTES as u128) as u32;
+            return base.min(MAX_CWND_BYTES as u64) as u32;
         }
-        let inc = (9u128)
-            .saturating_mul(self.mss as u128)
-            .saturating_mul(t_us as u128)
-            / (17u128.saturating_mul(rtt_us as u128));
-        base.saturating_add(inc)
+        let inc: u128 = if t_us <= 1_000_000_000_000
+            && self.mss <= 65_535
+            && rtt_us <= u64::MAX / 17
+        {
+            (((9u64 * self.mss as u64) * t_us) / (17u64 * rtt_us)) as u128
+        } else {
+            (9u128)
+                .saturating_mul(self.mss as u128)
+                .saturating_mul(t_us as u128)
+                / (17u128.saturating_mul(rtt_us as u128))
+        };
+        (base as u128)
+            .saturating_add(inc)
             .clamp((MIN_CWND_SEGMENTS * self.mss) as u128, MAX_CWND_BYTES as u128) as u32
     }
 
@@ -228,12 +262,9 @@ impl Cubic {
             return;
         }
         // 2.0x pacing gain in slow start, 1.2x in congestion avoidance.
-        let gain_num: u128 = if self.cwnd < self.ssthresh { 200 } else { 120 };
-        let bps = (self.cwnd as u128)
-            .saturating_mul(1_000_000)
-            .saturating_mul(gain_num)
-            / ((self.srtt_us as u128).saturating_mul(100));
-        self.pacing_rate_bps = bps.min(u64::MAX as u128) as u64;
+        // cwnd: u32 * 2_000_000 <= 8.59e15 << u64::MAX; exact algebraic factor of 100.
+        let scale: u64 = if self.cwnd < self.ssthresh { 2_000_000 } else { 1_200_000 };
+        self.pacing_rate_bps = ((self.cwnd as u64) * scale) / self.srtt_us;
     }
 
     fn hystart_update(&mut self, sample: &AckSample) {
@@ -342,14 +373,13 @@ impl CongestionControl for Cubic {
                 // RFC 9438 §4.4: cap target at 1.5 * cwnd, then scale increase by acked_bytes / cwnd.
                 let capped_target = target.min(self.cwnd.saturating_add(self.cwnd / 2));
                 let diff = capped_target.saturating_sub(self.cwnd);
-                let inc = ((diff as u128)
-                    .saturating_mul(sample.acked_bytes as u128)
-                    / (self.cwnd.max(1) as u128)) as u32;
+                let inc = (((diff as u64) * (sample.acked_bytes as u64))
+                    / (self.cwnd.max(1) as u64)) as u32;
                 self.cwnd = self.cwnd.saturating_add(inc.max(1)).min(MAX_CWND_BYTES);
             } else {
                 // Gentle increment when already at/above target (1 byte per 100 cwnd).
-                let inc = ((sample.acked_bytes as u128)
-                    / ((self.cwnd.max(1) as u128).saturating_mul(100))) as u32;
+                let inc = ((sample.acked_bytes as u64)
+                    / ((self.cwnd.max(1) as u64) * 100)) as u32;
                 self.cwnd = self.cwnd.saturating_add(inc).min(MAX_CWND_BYTES);
             }
         }
@@ -569,12 +599,14 @@ impl Bbr {
     }
 
     pub const fn bdp_bytes(&self) -> u32 {
-        if self.min_rtt_us == u64::MAX || self.max_bw.max_bw() == 0 {
+        let bw = self.max_bw.max_bw();
+        if self.min_rtt_us == u64::MAX || bw == 0 {
             return INIT_CWND_SEGMENTS * self.mss;
         }
-        let bdp = (self.max_bw.max_bw() as u128)
-            .saturating_mul(self.min_rtt_us as u128)
-            / 1_000_000;
+        let bdp = match bw.checked_mul(self.min_rtt_us) {
+            Some(prod) => (prod / 1_000_000) as u128,
+            None => (bw as u128).saturating_mul(self.min_rtt_us as u128) / 1_000_000,
+        };
         let max = MAX_CWND_BYTES as u128;
         if bdp > max { MAX_CWND_BYTES } else { bdp as u32 }
     }
@@ -591,10 +623,9 @@ impl Bbr {
         }
 
         // 2. Bandwidth sample -> windowed max filter.
+        // acked_bytes: u32 * 1_000_000 <= 4.29e15 < u64::MAX.
         if sample.acked_bytes > 0 && sample.delivered_interval_us > 0 {
-            let bw_bps = ((sample.acked_bytes as u128)
-                .saturating_mul(1_000_000)
-                / (sample.delivered_interval_us as u128)) as u64;
+            let bw_bps = ((sample.acked_bytes as u64) * 1_000_000) / sample.delivered_interval_us;
             if !sample.is_app_limited || bw_bps >= self.max_bw.max_bw() {
                 self.max_bw.update(bw_bps, self.round_count);
             }
@@ -710,24 +741,28 @@ impl Bbr {
         let bw = self.max_bw.max_bw();
         if bw > 0 {
             // 1% pacing headroom (99 / 100) to avoid standing queues at the bottleneck.
-            let rate = (bw as u128)
-                .saturating_mul(self.pacing_gain as u128)
-                .saturating_mul(99)
-                / 100_000;
-            self.pacing_rate_bps = rate.max(self.mss as u128).min(u64::MAX as u128) as u64;
+            let scale = (self.pacing_gain as u64) * 99;
+            let rate = match bw.checked_mul(scale) {
+                Some(prod) => (prod / 100_000).max(self.mss as u64),
+                None => ((bw as u128)
+                    .saturating_mul(self.pacing_gain as u128)
+                    .saturating_mul(99)
+                    / 100_000)
+                    .max(self.mss as u128)
+                    .min(u64::MAX as u128) as u64,
+            };
+            self.pacing_rate_bps = rate;
         }
 
         let min_cwnd = BBR_PROBE_RTT_CWND_SEGMENTS * self.mss;
         if self.state == BbrState::ProbeRtt {
-            self.cwnd = self.cwnd.min(min_cwnd).max(min_cwnd);
+            self.cwnd = min_cwnd;
             return;
         }
 
         let bdp = self.bdp_bytes();
-        let target_cwnd = ((bdp as u128)
-            .saturating_mul(self.cwnd_gain as u128)
-            / 1000)
-            .clamp(min_cwnd as u128, MAX_CWND_BYTES as u128) as u32;
+        let target_cwnd = (((bdp as u64) * (self.cwnd_gain as u64)) / 1000)
+            .clamp(min_cwnd as u64, MAX_CWND_BYTES as u64) as u32;
 
         if self.filled_pipe {
             self.cwnd = self.cwnd.saturating_add(sample.acked_bytes).min(target_cwnd);

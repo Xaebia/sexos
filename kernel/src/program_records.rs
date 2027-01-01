@@ -66,8 +66,8 @@ pub struct Held;
 impl Drop for Held{fn drop(&mut self){LOCKED.store(false,Ordering::Release);}}
 /// Interrupts must be off. Shell on core 0 and the guest core meet here. The holder may
 /// be waiting for this core to answer a shootdown (`start` copies the program file).
-pub fn lock()->Held{while LOCKED.swap(true,Ordering::Acquire){crate::smp::tlb::service();core::hint::spin_loop();}Held}
-fn try_lock()->Option<Held>{if LOCKED.swap(true,Ordering::Acquire){None}else{Some(Held)}}
+pub fn lock()->Held{while LOCKED.load(Ordering::Relaxed)||LOCKED.swap(true,Ordering::Acquire){crate::smp::tlb::service();core::hint::spin_loop();}Held}
+fn try_lock()->Option<Held>{(!LOCKED.load(Ordering::Relaxed)&&!LOCKED.swap(true,Ordering::Acquire)).then_some(Held)}
 pub fn count()->u32{COUNT.load(Ordering::Relaxed) as u32}
 pub fn is_record(pd:u64)->bool{pd>=BASE as u64&&pd<BASE as u64+COUNT.load(Ordering::Relaxed) as u64}
 /// The window base and leaf table of `pd`, if it is the record whose pages are present.
@@ -158,13 +158,13 @@ fn for_each_page(rec:&Record,mut f:impl FnMut(usize,*mut u64)){
     for page in (0..rec.image_pages as usize).chain(STACK_FIRST..STACK_FIRST+STACK_PAGES){f(page,leaf(rec,page));}
 }
 fn set_present(index:usize,present:bool){
-    let rec=record(index);
-    for_each_page(rec,|page,entry|unsafe{
-        let value=core::ptr::read_volatile(entry);
+    for_each_page(record(index),|page,entry|unsafe{
+        let value=entry.read_volatile();
         if value==0{return}
-        core::ptr::write_volatile(entry,if present{value|PRESENT}else{value&!PRESENT});
-        // Under the current view now, and under this core's others when next entered.
-        crate::views::invalidate(virtual_page(index,page));
+        let next=if present{value|PRESENT}else{value&!PRESENT};
+        entry.write_volatile(next);
+        // x86-64 TLBs never cache P=0 PTEs (Intel SDM Vol. 3A §4.10.2.3); skip invlpg on P=0->P=1.
+        if !present||value&PRESENT!=0{crate::views::invalidate(virtual_page(index,page));}
     });
 }
 /// Called before any task runs. Only the record about to run has pages present.
@@ -191,36 +191,36 @@ fn free_pages(rec:&mut Record){
     if rec.leaves.is_null(){return}
     crate::world_snapshot::release(unsafe{(*rec.pd).id},rec.leaves);
     for_each_page(rec,|_,entry|unsafe{
-        let value=core::ptr::read_volatile(entry);
-        if value!=0{pool_give(value&PTE_FRAME);core::ptr::write_volatile(entry,0);}
+        let value=entry.read_volatile();
+        if value!=0{pool_give(value&PTE_FRAME);entry.write_volatile(0);}
     });
     rec.image_pages=0;
 }
 /// Lays out one record, or leaves it and the pool as they were.
 fn start_one(index:usize,elf:&[u8],image:&crate::program_image::Image)->Result<(),u64>{
-    let rec=record(index);
-    let last=image.segments[..image.count].iter().map(|s|(s.window+s.memory).div_ceil(PAGE)).max().ok_or(1u64)? as usize;
+    let (rec,segs)=(record(index),&image.segments[..image.count]);
+    if segs.is_empty(){return Err(1)}
+    let (mut last,mut needed)=(0usize,STACK_PAGES);
+    for s in segs{
+        let end=(s.window+s.memory).div_ceil(PAGE) as usize;
+        last=last.max(end);needed+=end-(s.window/PAGE) as usize;
+    }
     if last>WINDOW_PAGES{return Err(1)}
-    let needed=image.segments[..image.count].iter().map(|s|(s.window+s.memory).div_ceil(PAGE)-s.window/PAGE).sum::<u64>() as usize+STACK_PAGES;
     if POOL_FREE.load(Ordering::Relaxed)<needed{return Err(2)}
     let base=virtual_page(index,0);
     if rec.leaves.is_null(){rec.leaves=crate::boot_memory::arena_leaf_from(base,RECORD_KEY,table_take).ok_or(2u64)? as *mut u64;}
     rec.image_pages=last as u32;
     let key=(RECORD_KEY as u64)<<59;
-    for segment in &image.segments[..image.count]{
-        for page in (segment.window/PAGE)..(segment.window+segment.memory).div_ceil(PAGE){
-            let frame=pool_take().expect("RECORD_POOL_COUNTED").zero_with(crate::boot_memory::zero_frame);
-            let mut value=frame|4|key;
-            if segment.writable{value|=2}
-            if !segment.executable{value|=1<<63}
-            unsafe{core::ptr::write_volatile(leaf(rec,page as usize),value);}
-        }
+    let map=|page,flags|unsafe{
+        let f=pool_take().expect("RECORD_POOL_COUNTED").zero_with(crate::boot_memory::zero_frame);
+        leaf(rec,page).write_volatile(f|4|key|flags);
+    };
+    for s in segs{
+        let flags=(u64::from(s.writable)<<1)|(u64::from(!s.executable)<<63);
+        for page in (s.window/PAGE)..(s.window+s.memory).div_ceil(PAGE){map(page as usize,flags);}
     }
-    for page in STACK_FIRST..STACK_FIRST+STACK_PAGES{
-        let frame=pool_take().expect("RECORD_POOL_COUNTED").zero_with(crate::boot_memory::zero_frame);
-        unsafe{core::ptr::write_volatile(leaf(rec,page),frame|4|2|key|(1<<63));}
-    }
-    let frame=|page:u64|unsafe{core::ptr::read_volatile(leaf(rec,page as usize))}&PTE_FRAME;
+    for page in STACK_FIRST..STACK_FIRST+STACK_PAGES{map(page,2|(1<<63));}
+    let frame=|page:u64|unsafe{leaf(rec,page as usize).read_volatile()}&PTE_FRAME;
     crate::program_image::fill(elf,image,base,|page,inside,bytes|{crate::boot_memory::write_frames(frame(page)+inside as u64,bytes);true}).map_err(|_|3u64)?;
     // Records keep the programs' rule: no WRPKRU/XRSTOR/XRSTORS in code, on the relocated
     // bytes, scanned across each run of adjacent code pages (sex_pdx::program_code).
@@ -238,18 +238,17 @@ fn start_one(index:usize,elf:&[u8],image:&crate::program_image::Image)->Result<(
 }
 fn start(len:u64,count:u64)->[u64;3]{
     let Some(copy)=crate::boot_memory::program_image(len as usize)else{return [1,0,0]};
-    let elf:&[u8]=&copy;
-    let image=match crate::program_image::parse(elf,WINDOW_PAGES as u64*PAGE){
+    let image=match crate::program_image::parse(&copy,WINDOW_PAGES as u64*PAGE){
         Ok(image)=>image,
         Err(reason)=>{crate::serial_println!("[records.rejected] bytes={} reason={:?}",len,reason);return [1,0,0]},
     };
     let total=COUNT.load(Ordering::Relaxed);
-    let mut made=0;let mut cursor=START_CURSOR.load(Ordering::Relaxed);
+    let (mut made,mut cursor)=(0,START_CURSOR.load(Ordering::Relaxed));
     for _ in 0..total{
         if made==count.min(START_BATCH){break}
         cursor=(cursor+1)%total;
         if record(cursor).state!=State::Free{continue}
-        match start_one(cursor,elf,&image){Ok(())=>made+=1,Err(_)=>{let rec=record(cursor);free_pages(rec);break}}
+        match start_one(cursor,&copy,&image){Ok(())=>made+=1,Err(_)=>{free_pages(record(cursor));break}}
     }
     START_CURSOR.store(cursor,Ordering::Relaxed);
     STOP.store(false,Ordering::Relaxed);
@@ -267,11 +266,11 @@ fn stop(force:bool)->[u64;3]{
     [0,marked,LIVE.load(Ordering::Relaxed) as u64]
 }
 fn census()->[u64;3]{
-    let (started,ended,live)=(STARTED.load(Ordering::Relaxed),ENDED.load(Ordering::Relaxed),LIVE.load(Ordering::Relaxed));
-    let (switches,cycles)=(SWITCHES.load(Ordering::Relaxed),SWITCH_CYCLES.load(Ordering::Relaxed));
+    let live=LIVE.load(Ordering::Relaxed);
+    let free=POOL_FREE.load(Ordering::Relaxed);
     crate::serial_println!("[records.census] live={} started={} ended={} capacity={} pool_free={} pool_total={} switches={} switch_cycles={} kstack_peak={} tlb_shootdowns={}",
-        live,started,ended,COUNT.load(Ordering::Relaxed),POOL_FREE.load(Ordering::Relaxed),POOL_TOTAL.load(Ordering::Relaxed),switches,cycles,KSTACK_PEAK.load(Ordering::Relaxed),crate::smp::tlb::sent());
-    [0,live as u64,POOL_FREE.load(Ordering::Relaxed) as u64]
+        live,STARTED.load(Ordering::Relaxed),ENDED.load(Ordering::Relaxed),COUNT.load(Ordering::Relaxed),free,POOL_TOTAL.load(Ordering::Relaxed),SWITCHES.load(Ordering::Relaxed),SWITCH_CYCLES.load(Ordering::Relaxed),KSTACK_PEAK.load(Ordering::Relaxed),crate::smp::tlb::sent());
+    [0,live as u64,free as u64]
 }
 pub fn call(pd:&ProtectionDomain,op:u64,a:u64,b:u64)->[u64;3]{
     if op==store::RECORD_STOP_REQUESTED{return [0,(is_record(pd.id as u64)&&STOP.load(Ordering::Relaxed)) as u64,0]}
@@ -314,7 +313,7 @@ pub fn poll(now:u64){
     }
     if EARLIEST_DEADLINE.load(Ordering::Acquire)<=now{
         EARLIEST_DEADLINE.store(u64::MAX,Ordering::Release);
-        for d in 1..=100u64{
+        for d in 1..WHEEL_SLOTS as u64{
             if WHEEL[(now+d) as usize%WHEEL_SLOTS].iter().any(|w|w.load(Ordering::Relaxed)!=0){
                 EARLIEST_DEADLINE.fetch_min(now+d,Ordering::AcqRel);break;
             }
@@ -331,7 +330,6 @@ fn reap(){
         let snapshot=unsafe{(*rec.task).state.snapshot()};
         if !snapshot.exited||snapshot.phase!=crate::scheduler::task_ownership::Phase::Dead||snapshot.owner_core.is_some(){continue}
         if TENANT.load(Ordering::Relaxed)==cursor+1{evict();}
-        else{set_present(cursor,false);}
         note_kernel_stack(rec);
         free_pages(rec);
         rec.state=State::Free;rec.killed=false;
@@ -343,10 +341,10 @@ fn reap(){
 }
 /// How deep a record's kernel stack has ever gone: bytes past the low end stay zero.
 fn note_kernel_stack(rec:&Record){
-    let top=unsafe{(*rec.task).kstack_top};
-    let low=top-KSTACK_BYTES as u64;
-    let bytes=unsafe{core::slice::from_raw_parts(low as *const u8,KSTACK_BYTES)};
-    let untouched=bytes.iter().take_while(|b|**b==0).count();
+    let low=unsafe{(*rec.task).kstack_top}-KSTACK_BYTES as u64;
+    let words=unsafe{core::slice::from_raw_parts(low as *const u64,KSTACK_BYTES/8)};
+    let i=words.iter().position(|&w|w!=0);
+    let untouched=i.map_or(KSTACK_BYTES,|i|i*8+words[i].to_le().trailing_zeros() as usize/8);
     KSTACK_PEAK.fetch_max(KSTACK_BYTES-untouched,Ordering::Relaxed);
 }
 /// Reserves contiguous BOOT frames for the record pool without zeroing them upfront.

@@ -207,12 +207,25 @@ impl<B: Backend> Repository<B> {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         entries.dedup_by(|a, b| a.name == b.name);
         let mut nodes = Vec::with_capacity(entries.len());
+        let pnodes = parent.map(|t| t.nodes.as_slice()).unwrap_or(&[]);
+        let mut p_idx = 0usize;
         for e in entries {
             if !crate::is_valid_entry_name(&e.name) {
                 continue;
             }
+            // Linear merge-join against sorted parent tree nodes (O(M + P) instead of O(M log P)).
+            while p_idx < pnodes.len() && pnodes[p_idx].name.as_str() < e.name.as_str() {
+                p_idx += 1;
+            }
+            let pnode = if p_idx < pnodes.len() && pnodes[p_idx].name == e.name {
+                let found = &pnodes[p_idx];
+                p_idx += 1;
+                Some(found)
+            } else {
+                None
+            };
             let child = join(path, &e.name);
-            match self.backup_entry(&child, &e, parent.and_then(|t| t.get(&e.name)), ctx) {
+            match self.backup_entry(&child, &e, pnode, ctx) {
                 Ok(n) => nodes.push(n),
                 Err(err) if skippable(&err) => {
                     ctx.sum.errors += 1;
@@ -263,36 +276,51 @@ impl<B: Backend> Repository<B> {
                 node.target = ctx.src.read_link(path)?;
             }
         }
-        ctx.prog.current = path.to_string();
+        ctx.prog.current.clear();
+        ctx.prog.current.push_str(path);
         ctx.obs.progress(&ctx.prog);
         Ok(node)
     }
 
     fn backup_file(&mut self, path: &str, ctx: &mut Ctx) -> Result<(Vec<Id>, u64), Error> {
         let max = self.chunker.max_size();
+        // Sliding window of 2 * max bytes (capped at 64 MiB): avoids per-chunk `drain(..cut)`
+        // memmoves and amortizes `Source::read` calls across multiple chunks.
+        let buf_cap = max.saturating_mul(2).min(64 * 1024 * 1024).max(max);
         let mut buf = core::mem::take(&mut ctx.buf);
-        buf.clear();
+        if buf.len() < buf_cap {
+            buf.resize(buf_cap, 0);
+        }
+        let mut head = 0usize;
+        let mut valid_end = 0usize;
         let mut offset = 0u64;
         let mut eof = false;
         let mut content = Vec::new();
         let r = (|| {
             loop {
-                while !eof && buf.len() < max {
-                    let old = buf.len();
-                    buf.resize(max, 0);
-                    let n = ctx.src.read(path, offset, &mut buf[old..])?;
-                    buf.truncate(old + n);
+                while !eof && (valid_end - head) < max {
+                    if head == valid_end {
+                        head = 0;
+                        valid_end = 0;
+                    } else if buf_cap - valid_end < max - (valid_end - head) {
+                        let rem = valid_end - head;
+                        buf.copy_within(head..valid_end, 0);
+                        head = 0;
+                        valid_end = rem;
+                    }
+                    let n = ctx.src.read(path, offset, &mut buf[valid_end..buf_cap])?;
+                    valid_end += n;
                     offset += n as u64;
                     ctx.sum.bytes_read += n as u64;
                     if n == 0 {
                         eof = true;
                     }
                 }
-                if buf.is_empty() {
+                if head == valid_end {
                     return Ok(());
                 }
-                let cut = self.chunker.cut(&buf, eof);
-                let (id, stored) = self.save_blob(ctx.rng, BlobKind::Data, &buf[..cut])?;
+                let cut = self.chunker.cut(&buf[head..valid_end], eof);
+                let (id, stored) = self.save_blob(ctx.rng, BlobKind::Data, &buf[head..head + cut])?;
                 if stored > 0 {
                     ctx.sum.blobs_added += 1;
                     ctx.sum.bytes_added += cut as u64;
@@ -301,7 +329,7 @@ impl<B: Backend> Repository<B> {
                 }
                 ctx.prog.bytes += cut as u64;
                 content.push(id);
-                buf.drain(..cut);
+                head += cut;
                 ctx.obs.progress(&ctx.prog);
                 ctx.check_cancel()?;
             }

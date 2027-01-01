@@ -27,6 +27,61 @@ impl SignatureVerificationAlgorithm for P256Sha256 {
 }
 static P256:P256Sha256=P256Sha256;
 
+struct StaticOnce<T> {
+    state: core::sync::atomic::AtomicU8,
+    value: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
+}
+unsafe impl<T: Send + Sync> Sync for StaticOnce<T> {}
+impl<T> StaticOnce<T> {
+    const fn new() -> Self {
+        Self {
+            state: core::sync::atomic::AtomicU8::new(0),
+            value: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()),
+        }
+    }
+    fn get_or_try_init<E>(&self, init: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
+        use core::sync::atomic::Ordering;
+        if self.state.load(Ordering::Acquire) == 2 {
+            return Ok(unsafe { (*self.value.get()).assume_init_ref() });
+        }
+        loop {
+            match self.state.compare_exchange(0, 1, Ordering::Acquire, Ordering::Acquire) {
+                Ok(_) => match init() {
+                    Ok(v) => {
+                        unsafe { (*self.value.get()).write(v); }
+                        self.state.store(2, Ordering::Release);
+                        return Ok(unsafe { (*self.value.get()).assume_init_ref() });
+                    }
+                    Err(e) => {
+                        self.state.store(0, Ordering::Release);
+                        return Err(e);
+                    }
+                },
+                Err(2) => return Ok(unsafe { (*self.value.get()).assume_init_ref() }),
+                Err(_) => core::hint::spin_loop(),
+            }
+        }
+    }
+}
+
+static CONTROLLED_ROOT_DER: CertificateDer<'static> = CertificateDer::from_slice(policy::ROOT_DER);
+static CONTROLLED_ROOT: StaticOnce<rustls_pki_types::TrustAnchor<'static>> = StaticOnce::new();
+static CONTROLLED_NAME: StaticOnce<ServerName<'static>> = StaticOnce::new();
+
+fn controlled_root() -> Result<&'static rustls_pki_types::TrustAnchor<'static>, TlsError> {
+    CONTROLLED_ROOT.get_or_try_init(|| {
+        webpki::anchor_from_trusted_cert(&CONTROLLED_ROOT_DER)
+            .map_err(|_| TlsError::InvalidCertificate)
+    })
+}
+
+fn controlled_name() -> Result<&'static ServerName<'static>, TlsError> {
+    CONTROLLED_NAME.get_or_try_init(|| {
+        ServerName::try_from(policy::EXPECTED_NAME)
+            .map_err(|_| TlsError::InvalidCertificate)
+    })
+}
+
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 enum Stage { Initial,NameBound,Certificate,Signature,Failed }
 pub(crate) struct Verifier {
@@ -51,13 +106,12 @@ impl Verifier {
             certificates[index]=CertificateDer::from(*bytes);
         }
         let leaf=webpki::EndEntityCert::try_from(&certificates[0]).map_err(|_|TlsError::InvalidCertificate)?;
-        let root_der=CertificateDer::from(policy::ROOT_DER);
-        let root=webpki::anchor_from_trusted_cert(&root_der).map_err(|_|TlsError::InvalidCertificate)?;
-        leaf.verify_for_usage(&[&P256],&[root],&certificates[1..cert.entries.len()],
+        let root=controlled_root()?;
+        leaf.verify_for_usage(&[&P256],core::slice::from_ref(root),&certificates[1..cert.entries.len()],
             UnixTime::since_unix_epoch(core::time::Duration::from_secs(self.seconds as u64)),
             webpki::KeyUsage::required(SERVER_AUTH),None,None).map_err(|_|TlsError::InvalidCertificate)?;
-        let name=ServerName::try_from(policy::EXPECTED_NAME).map_err(|_|TlsError::InvalidCertificate)?;
-        leaf.verify_is_valid_for_subject_name(&name).map_err(|_|TlsError::InvalidCertificate)?;
+        let name=controlled_name()?;
+        leaf.verify_is_valid_for_subject_name(name).map_err(|_|TlsError::InvalidCertificate)?;
         self.leaf_len=certificates[0].as_ref().len();self.leaf[..self.leaf_len].copy_from_slice(certificates[0].as_ref());Ok(())
     }
     /// Upstream open() may accept Finished without both callbacks. This gate is

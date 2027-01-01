@@ -42,6 +42,7 @@ pub struct UvcPayloadHeader {
 }
 
 impl UvcPayloadHeader {
+    #[inline]
     pub fn parse(packet: &[u8]) -> Result<Self, StreamError> {
         if packet.len() < 2 {
             return Err(StreamError::PacketTooShort);
@@ -116,6 +117,8 @@ pub struct CompleteFrame {
 pub struct UvcStreamAssembler {
     max_frame_bytes: usize,
     accumulating: Vec<u8>,
+    spare_buffer: Option<Vec<u8>>,
+    last_frame_len: usize,
     current_fid: Option<bool>,
     current_pts: Option<u32>,
     current_still: bool,
@@ -134,6 +137,8 @@ impl UvcStreamAssembler {
         Self {
             max_frame_bytes,
             accumulating: Vec::new(),
+            spare_buffer: None,
+            last_frame_len: 0,
             current_fid: None,
             current_pts: None,
             current_still: false,
@@ -143,6 +148,18 @@ impl UvcStreamAssembler {
             frames_corrupted: 0,
             packets_received: 0,
             bytes_received: 0,
+        }
+    }
+
+    /// Returns a previously completed frame's byte buffer for zero-allocation reuse on the next frame.
+    pub fn recycle_buffer(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > 0 && buf.capacity() <= self.max_frame_bytes.saturating_mul(2) {
+            if self.accumulating.is_empty() && self.accumulating.capacity() < buf.capacity() {
+                self.accumulating = buf;
+            } else {
+                self.spare_buffer = Some(buf);
+            }
         }
     }
 
@@ -191,8 +208,10 @@ impl UvcStreamAssembler {
         if fid_toggled {
             if !self.corrupted_current && !self.accumulating.is_empty() {
                 self.frames_received = self.frames_received.wrapping_add(1);
+                self.last_frame_len = self.accumulating.len();
+                let next_buf = self.spare_buffer.take().unwrap_or_default();
                 let frame = CompleteFrame {
-                    data: core::mem::take(&mut self.accumulating),
+                    data: core::mem::replace(&mut self.accumulating, next_buf),
                     pts: self.current_pts,
                     fid: self.current_fid.unwrap_or(!header.fid),
                     still_image: self.current_still,
@@ -256,15 +275,34 @@ impl UvcStreamAssembler {
                 }
                 return Err(StreamError::FrameTooLarge);
             }
-            if self.accumulating.try_reserve(payload.len()).is_err() {
-                self.frames_corrupted = self.frames_corrupted.wrapping_add(1);
-                self.accumulating.clear();
-                if header.eof {
-                    self.reset_current_frame();
-                } else {
-                    self.corrupted_current = true;
+            if self.accumulating.capacity() - self.accumulating.len() < payload.len() {
+                if self.accumulating.is_empty()
+                    && self.accumulating.capacity() == 0
+                    && self.last_frame_len > payload.len()
+                {
+                    let hint = self.last_frame_len.min(self.max_frame_bytes);
+                    if self.accumulating.try_reserve_exact(hint).is_err()
+                        && self.accumulating.try_reserve(payload.len()).is_err()
+                    {
+                        self.frames_corrupted = self.frames_corrupted.wrapping_add(1);
+                        self.accumulating.clear();
+                        if header.eof {
+                            self.reset_current_frame();
+                        } else {
+                            self.corrupted_current = true;
+                        }
+                        return Err(StreamError::OutOfMemory);
+                    }
+                } else if self.accumulating.try_reserve(payload.len()).is_err() {
+                    self.frames_corrupted = self.frames_corrupted.wrapping_add(1);
+                    self.accumulating.clear();
+                    if header.eof {
+                        self.reset_current_frame();
+                    } else {
+                        self.corrupted_current = true;
+                    }
+                    return Err(StreamError::OutOfMemory);
                 }
-                return Err(StreamError::OutOfMemory);
             }
             self.accumulating.extend_from_slice(payload);
         }
@@ -272,17 +310,28 @@ impl UvcStreamAssembler {
         if header.eof {
             if !self.accumulating.is_empty() {
                 self.frames_received = self.frames_received.wrapping_add(1);
+                self.last_frame_len = self.accumulating.len();
+                let next_buf = self.spare_buffer.take().unwrap_or_default();
                 let frame = CompleteFrame {
-                    data: core::mem::take(&mut self.accumulating),
+                    data: core::mem::replace(&mut self.accumulating, next_buf),
                     pts: self.current_pts,
                     fid: header.fid,
                     still_image: self.current_still,
                 };
+                self.reset_current_frame();
+                if self.ready.is_empty() {
+                    return Ok(Some(frame));
+                }
                 self.push_ready(frame);
+                return Ok(self.ready.pop_front());
             }
             self.reset_current_frame();
         }
 
-        Ok(self.ready.pop_front())
+        if self.ready.is_empty() {
+            Ok(None)
+        } else {
+            Ok(self.ready.pop_front())
+        }
     }
 }

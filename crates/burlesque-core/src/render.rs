@@ -12,8 +12,8 @@ use crate::elements::{
     Background, ShapeKind, SlideElement, StrokeStyle, TextBox, Transition,
 };
 use crate::glyph_cache::{
-    cached_kerning, font_fingerprint, insert_glyph, lookup_glyph, pack_glyph_key,
-    CachedGlyphMeta, TextScratch,
+    cached_kerning_with_scratch, font_fingerprint, insert_glyph, lookup_glyph_ref,
+    pack_glyph_key, CachedGlyphMeta, TextScratch,
 };
 use crate::theme::Theme;
 use crate::Slide;
@@ -79,9 +79,27 @@ pub(crate) fn resolved_font_id(mono: bool, font: &Font<'_>) -> u64 {
 
 /// Exact integer rounding `(x + 127) / 255` for all `0 <= x <= 65025`.
 #[inline(always)]
-fn div_255_round(x: u32) -> u32 {
+pub(crate) fn div_255_round(x: u32) -> u32 {
     let y = x + 127;
     (y + 1 + (y >> 8)) >> 8
+}
+
+/// Bit-exact division-free ARGB8888 premultiplication matching `Color::premultiplied()`.
+#[inline(always)]
+pub(crate) fn premul_argb_fast(raw: u32) -> u32 {
+    let a = raw >> 24;
+    if a == 255 {
+        return raw;
+    }
+    if a == 0 {
+        return 0;
+    }
+    let rb = raw & 0x00FF_00FF;
+    let g = (raw >> 8) & 0xFF;
+    let rb_y = rb * a + 0x007F_007F;
+    let rb_p = ((rb_y + 0x0001_0001 + ((rb_y >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g_p = div_255_round(g * a);
+    (a << 24) | (g_p << 8) | rb_p
 }
 
 #[inline(always)]
@@ -98,7 +116,7 @@ fn blend_over_scalar(src: u32, dst: u32) -> u32 {
     for shift in [0, 8, 16, 24] {
         let s = (src >> shift) & 255;
         let d = (dst >> shift) & 255;
-        out |= (s + (d * inv + 127) / 255).min(255) << shift;
+        out |= (s + div_255_round(d * inv)).min(255) << shift;
     }
     out
 }
@@ -144,8 +162,15 @@ fn fill_vertical_gradient(
     }
     let w = target_w as usize;
     let h = target_h as usize;
-    let mut col = vec![0u32; h];
-    if let Some(mut strip) = Canvas::new(&mut col, 1, target_h) {
+    let mut stack_col = [0u32; 2560];
+    let mut heap_col = Vec::new();
+    let col: &mut [u32] = if h <= stack_col.len() {
+        &mut stack_col[..h]
+    } else {
+        heap_col.resize(h, 0);
+        &mut heap_col[..h]
+    };
+    if let Some(mut strip) = Canvas::new(col, 1, target_h) {
         strip.fill_round_rect_gradient(
             Rect::new(0.0, 0.0, 1.0, target_h as f32),
             0.0,
@@ -219,13 +244,16 @@ fn draw_elem_with_meta(
     needed: usize,
     ctx: &mut RenderContext,
 ) {
-    let meta = slide.element_meta(elem_idx);
-    if libm::fabsf(meta.rotation_deg) > 0.01 || meta.opacity < 0.999 {
+    let (rotation_deg, opacity) = slide
+        .element_meta
+        .get(&elem_idx)
+        .map_or((0.0, 1.0), |m| (m.rotation_deg, m.opacity));
+    if libm::fabsf(rotation_deg) > 0.01 || opacity < 0.999 {
         crate::morph::render_element_transformed_with_ctx(
             elem,
             None,
-            meta.rotation_deg,
-            meta.opacity,
+            rotation_deg,
+            opacity,
             theme,
             sx,
             sy,
@@ -342,28 +370,51 @@ pub fn render_slide_at_build_with_options(
         completed_builds
     };
 
-    for (elem_idx, elem) in slide.elements.iter().enumerate() {
-        let mut has_whole = false;
-        let mut visible_after_completed = false;
-        let mut active_whole = None;
-        for (step_k, step) in slide.builds.iter().enumerate() {
-            if step.element_index != elem_idx || step.paragraph_index.is_some() {
-                continue;
-            }
-            if !has_whole {
-                has_whole = true;
-                // Elements whose first whole build is a build-out start visible on slide entry.
-                visible_after_completed = step.effect.is_build_out();
-            }
-            if step_k < completed_builds {
-                visible_after_completed = !step.effect.is_build_out();
-            } else if active_build_progress.is_some() && step_k < active_range_end {
-                active_whole = Some(step);
-            }
+    // Pre-index all build steps in a single O(B) pass instead of O(E * P * B) scans.
+    #[derive(Clone, Copy)]
+    struct ElemBuildInfo {
+        has_whole: bool,
+        visible_after_completed: bool,
+        active_whole_idx: Option<usize>,
+        has_any_para_step: bool,
+    }
+    let n_elems = slide.elements.len();
+    let mut build_info = vec![
+        ElemBuildInfo {
+            has_whole: false,
+            visible_after_completed: false,
+            active_whole_idx: None,
+            has_any_para_step: false,
+        };
+        n_elems
+    ];
+    for (step_k, step) in slide.builds.iter().enumerate() {
+        if step.element_index >= n_elems {
+            continue;
         }
+        let info = &mut build_info[step.element_index];
+        if step.paragraph_index.is_some() {
+            info.has_any_para_step = true;
+            continue;
+        }
+        if !info.has_whole {
+            info.has_whole = true;
+            // Elements whose first whole build is a build-out start visible on slide entry.
+            info.visible_after_completed = step.effect.is_build_out();
+        }
+        if step_k < completed_builds {
+            info.visible_after_completed = !step.effect.is_build_out();
+        } else if active_build_progress.is_some() && step_k < active_range_end {
+            info.active_whole_idx = Some(step_k);
+        }
+    }
 
-        if has_whole {
-            if let (Some(step), Some(progress)) = (active_whole, active_build_progress) {
+    for (elem_idx, elem) in slide.elements.iter().enumerate() {
+        let info = build_info[elem_idx];
+
+        if info.has_whole {
+            if let (Some(step_k), Some(progress)) = (info.active_whole_idx, active_build_progress) {
+                let step = &slide.builds[step_k];
                 render_element_build_animation(
                     elem,
                     None,
@@ -377,36 +428,35 @@ pub fn render_slide_at_build_with_options(
                     target_h,
                     &mut ctx,
                 );
-            } else if visible_after_completed {
+            } else if info.visible_after_completed {
                 draw_elem_with_meta(
                     slide, elem_idx, elem, theme, sx, sy, dst, target_w, target_h, needed, &mut ctx,
                 );
             }
         } else if let SlideElement::TextBox(tb) = elem {
-            let has_any_para_step = slide
-                .builds
-                .iter()
-                .any(|b| b.element_index == elem_idx && b.paragraph_index.is_some());
-
-            if has_any_para_step {
-                let para_filter = |p_idx: usize| -> bool {
-                    let para_step = slide
-                        .builds
-                        .iter()
-                        .enumerate()
-                        .find(|(_, b)| b.element_index == elem_idx && b.paragraph_index == Some(p_idx));
-                    match para_step {
-                        None => true,
-                        Some((k, s)) => {
-                            if k < completed_builds {
+            if info.has_any_para_step {
+                let n_paras = tb.paragraphs.len();
+                let mut para_vis = vec![true; n_paras];
+                let mut para_seen = vec![false; n_paras];
+                for (k, s) in slide.builds.iter().enumerate() {
+                    if s.element_index != elem_idx {
+                        continue;
+                    }
+                    if let Some(p_idx) = s.paragraph_index {
+                        if p_idx < n_paras && !para_seen[p_idx] {
+                            para_seen[p_idx] = true;
+                            para_vis[p_idx] = if k < completed_builds {
                                 !s.effect.is_build_out()
-                            } else if k >= completed_builds && k < active_range_end {
+                            } else if k < active_range_end {
                                 active_build_progress.is_none() && s.effect.is_build_out()
                             } else {
                                 s.effect.is_build_out()
-                            }
+                            };
                         }
                     }
+                }
+                let para_filter = |p_idx: usize| -> bool {
+                    para_vis.get(p_idx).copied().unwrap_or(true)
                 };
 
                 let rect = scale_rect(tb.bounds, sx, sy);
@@ -879,40 +929,80 @@ pub(crate) fn blend_buffer_over_alpha(
 
 #[inline]
 fn blend_span_alpha(src_span: &[u32], dst_span: &mut [u32], alpha_mul: u32) {
-    let mut i = 0;
     let n = src_span.len().min(dst_span.len());
+    let src_s = &src_span[..n];
+    let dst_s = &mut dst_span[..n];
 
-    // Fast skip 4 transparent pixels at once (typical for sparse overlay buffers).
-    while i + 4 <= n {
-        let s0 = src_span[i];
-        let s1 = src_span[i + 1];
-        let s2 = src_span[i + 2];
-        let s3 = src_span[i + 3];
-        if ((s0 | s1 | s2 | s3) >> 24) == 0 {
-            i += 4;
+    if alpha_mul == 255 {
+        let mut i = 0;
+        while i + 8 <= n {
+            let any = (src_s[i]
+                | src_s[i + 1]
+                | src_s[i + 2]
+                | src_s[i + 3]
+                | src_s[i + 4]
+                | src_s[i + 5]
+                | src_s[i + 6]
+                | src_s[i + 7])
+                >> 24;
+            if any == 0 {
+                i += 8;
+                continue;
+            }
+            for k in 0..8 {
+                let src = src_s[i + k];
+                if (src >> 24) != 0 {
+                    dst_s[i + k] = blend_over_fast(src, dst_s[i + k]);
+                }
+            }
+            i += 8;
+        }
+        while i < n {
+            let src = src_s[i];
+            if (src >> 24) != 0 {
+                dst_s[i] = blend_over_fast(src, dst_s[i]);
+            }
+            i += 1;
+        }
+        return;
+    }
+
+    let mut i = 0;
+    while i + 8 <= n {
+        let any = (src_s[i]
+            | src_s[i + 1]
+            | src_s[i + 2]
+            | src_s[i + 3]
+            | src_s[i + 4]
+            | src_s[i + 5]
+            | src_s[i + 6]
+            | src_s[i + 7])
+            >> 24;
+        if any == 0 {
+            i += 8;
             continue;
         }
-        for k in 0..4 {
-            let src = src_span[i + k];
+        for k in 0..8 {
+            let src = src_s[i + k];
             let sa = src >> 24;
             if sa != 0 {
-                blend_alpha_pixel(&mut dst_span[i + k], src, sa, alpha_mul);
+                blend_alpha_pixel_fast(&mut dst_s[i + k], src, sa, alpha_mul);
             }
         }
-        i += 4;
+        i += 8;
     }
     while i < n {
-        let src = src_span[i];
+        let src = src_s[i];
         let sa = src >> 24;
         if sa != 0 {
-            blend_alpha_pixel(&mut dst_span[i], src, sa, alpha_mul);
+            blend_alpha_pixel_fast(&mut dst_s[i], src, sa, alpha_mul);
         }
         i += 1;
     }
 }
 
 #[inline(always)]
-fn blend_alpha_pixel(dst_slot: &mut u32, src: u32, sa: u32, alpha_mul: u32) {
+pub(crate) fn blend_alpha_pixel_fast(dst_slot: &mut u32, src: u32, sa: u32, alpha_mul: u32) {
     if alpha_mul == 255 {
         *dst_slot = blend_over_fast(src, *dst_slot);
         return;
@@ -1089,19 +1179,19 @@ pub(crate) fn draw_text_run_with_scratch(
         let scalar = ch as u32;
         let (k0_scalar, k1_scalar) = pack_glyph_key(font_id, 0, scalar, true, size_arg, glyph_box_w);
 
-        // Fast path: scalar cache hit for primary font (skips cmap, outline raster, and advance).
-        if let Some(meta) = lookup_glyph(k0_scalar, k1_scalar, out_len, scratch) {
+        // Fast path: scalar cache hit for primary font (L1 zero-atomic / zero-copy, or L2).
+        if let Some((meta, bytes_ref)) = lookup_glyph_ref(k0_scalar, k1_scalar, out_len, scratch) {
             if let Some(prev) = prev_glyph {
-                let kern = cached_kerning(font_id, font, prev, meta.glyph, size_arg);
+                let kern = cached_kerning_with_scratch(font_id, font, prev, meta.glyph, size_arg, scratch);
                 cur_x += kern as f32 / 256.0;
             }
             prev_glyph = Some(meta.glyph);
 
             if meta.drawn && meta.bbox_w > 0 && meta.bbox_h > 0 {
                 let dst_origin_x = cur_x as i32;
-                let nbytes = meta.bbox_w * meta.bbox_h;
+                let bytes = scratch.glyph_slice(bytes_ref);
                 blit_tight_glyph(
-                    &scratch.glyph_buf[..nbytes],
+                    bytes,
                     meta.min_x,
                     meta.min_y,
                     meta.bbox_w,
@@ -1135,7 +1225,7 @@ pub(crate) fn draw_text_run_with_scratch(
         };
 
         if let (Some(prev), 0) = (prev_glyph, gn) {
-            let kern = cached_kerning(font_id, gf, prev, glyph, size_arg);
+            let kern = cached_kerning_with_scratch(font_id, gf, prev, glyph, size_arg, scratch);
             cur_x += kern as f32 / 256.0;
         }
         prev_glyph = (gn == 0).then_some(glyph);
@@ -1149,12 +1239,12 @@ pub(crate) fn draw_text_run_with_scratch(
 
         // Check glyph-ID cache for fallback or shared glyphs.
         if !is_primary_scalar {
-            if let Some(meta) = lookup_glyph(cache_k0, cache_k1, out_len, scratch) {
+            if let Some((meta, bytes_ref)) = lookup_glyph_ref(cache_k0, cache_k1, out_len, scratch) {
                 if meta.drawn && meta.bbox_w > 0 && meta.bbox_h > 0 {
                     let dst_origin_x = cur_x as i32;
-                    let nbytes = meta.bbox_w * meta.bbox_h;
+                    let bytes = scratch.glyph_slice(bytes_ref);
                     blit_tight_glyph(
-                        &scratch.glyph_buf[..nbytes],
+                        bytes,
                         meta.min_x,
                         meta.min_y,
                         meta.bbox_w,
@@ -1205,12 +1295,12 @@ pub(crate) fn draw_text_run_with_scratch(
                 bbox_w,
                 bbox_h,
             };
-            insert_glyph(cache_k0, cache_k1, meta, &scratch.glyph_buf[..bbox_w * bbox_h]);
-
-            if bbox_w > 0 && bbox_h > 0 {
+            let nbytes = bbox_w * bbox_h;
+            insert_glyph(cache_k0, cache_k1, meta, &scratch.glyph_buf[..nbytes]);
+            if nbytes > 0 {
                 let dst_origin_x = cur_x as i32;
                 blit_tight_glyph(
-                    &scratch.glyph_buf[..bbox_w * bbox_h],
+                    &scratch.glyph_buf[..nbytes],
                     min_x,
                     min_y,
                     bbox_w,
@@ -1225,6 +1315,13 @@ pub(crate) fn draw_text_run_with_scratch(
                     target_w,
                     target_h,
                 );
+                // Copy into L1 after blitting (zero extra copy when reusing glyph_buf).
+                let tmp_len = nbytes;
+                let l1_copy = core::mem::take(&mut scratch.glyph_buf);
+                scratch.insert_l1(cache_k0, cache_k1, meta, &l1_copy[..tmp_len]);
+                scratch.glyph_buf = l1_copy;
+            } else {
+                scratch.insert_l1(cache_k0, cache_k1, meta, &[]);
             }
         } else {
             let meta = CachedGlyphMeta {
@@ -1238,6 +1335,7 @@ pub(crate) fn draw_text_run_with_scratch(
                 bbox_h: 0,
             };
             insert_glyph(cache_k0, cache_k1, meta, &[]);
+            scratch.insert_l1(cache_k0, cache_k1, meta, &[]);
         }
 
         cur_x += adv as f32 / 256.0;
@@ -1334,8 +1432,10 @@ fn blit_tight_glyph(
         return;
     }
     let tw = target_w as usize;
-    let th = target_h as i32;
-    let tw_i32 = target_w as i32;
+    let th_i64 = target_h as i64;
+    let tw_i64 = target_w as i64;
+    let origin_x_i64 = dst_origin_x as i64;
+    let origin_y_i64 = dst_origin_y as i64;
     let color_a = color.a() as u32;
     if color_a == 0 {
         return;
@@ -1344,52 +1444,81 @@ fn blit_tight_glyph(
     let c_rb = color.0 & 0x00FF_00FF;
     let c_g = (color.0 >> 8) & 0xFF;
 
-    let gy_start = if dst_origin_y + (min_y as i32) < 0 {
-        (-dst_origin_y - min_y as i32) as usize
+    let base_y = origin_y_i64 + min_y as i64;
+    let gy_start = if base_y < 0 {
+        ((-base_y).min(bbox_h as i64)) as usize
     } else {
         0
     };
-    let gy_end = ((th - dst_origin_y - min_y as i32).max(0) as usize).min(bbox_h);
+    let gy_end = ((th_i64 - base_y).max(0).min(bbox_h as i64)) as usize;
     if gy_start >= gy_end {
         return;
     }
 
     if !italic {
-        let base_x = dst_origin_x + min_x as i32;
+        let base_x = origin_x_i64 + min_x as i64;
         if !bold {
-            let gx_start = if base_x < 0 { (-base_x) as usize } else { 0 };
-            let gx_end = ((tw_i32 - base_x).max(0) as usize).min(bbox_w);
+            let gx_start = if base_x < 0 {
+                ((-base_x).min(bbox_w as i64)) as usize
+            } else {
+                0
+            };
+            let gx_end = ((tw_i64 - base_x).max(0).min(bbox_w as i64)) as usize;
             if gx_start >= gx_end {
                 return;
             }
-            let base_x_usize = base_x as isize;
+            let dst_x0 = (base_x + gx_start as i64) as usize;
+            let span_len = gx_end - gx_start;
+            if color_a == 255 {
+                for ly in gy_start..gy_end {
+                    let dy = (base_y + ly as i64) as usize;
+                    let row_off = dy * tw + dst_x0;
+                    let src_slice = &glyph_buf[ly * bbox_w + gx_start..ly * bbox_w + gx_end];
+                    let dst_slice = &mut target[row_off..row_off + span_len];
+                    for (&cov, dst_px) in src_slice.iter().zip(dst_slice.iter_mut()) {
+                        if cov != 0 {
+                            blend_cov_opaque_color(dst_px, cov, opaque_word, c_rb, c_g);
+                        }
+                    }
+                }
+            } else {
+                for ly in gy_start..gy_end {
+                    let dy = (base_y + ly as i64) as usize;
+                    let row_off = dy * tw + dst_x0;
+                    let src_slice = &glyph_buf[ly * bbox_w + gx_start..ly * bbox_w + gx_end];
+                    let dst_slice = &mut target[row_off..row_off + span_len];
+                    for (&cov, dst_px) in src_slice.iter().zip(dst_slice.iter_mut()) {
+                        if cov != 0 {
+                            blend_cov_pixel_slot(dst_px, cov, color_a, opaque_word, c_rb, c_g);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Bold stamps (dx) and (dx + 1): i64 clipping prevents overflow at i32::MIN/MAX.
+            let gx_start = if base_x + 1 < 0 {
+                ((-(base_x + 1)).min(bbox_w as i64)) as usize
+            } else {
+                0
+            };
+            let gx_end = ((tw_i64 - base_x).max(0).min(bbox_w as i64)) as usize;
+            if gx_start >= gx_end {
+                return;
+            }
             for ly in gy_start..gy_end {
-                let dy = (dst_origin_y + (min_y + ly) as i32) as usize;
+                let dy = (base_y + ly as i64) as usize;
                 let row_off = dy * tw;
                 let src_row = &glyph_buf[ly * bbox_w..ly * bbox_w + bbox_w];
                 let dst_row = &mut target[row_off..row_off + tw];
                 for lx in gx_start..gx_end {
                     let cov = src_row[lx];
                     if cov != 0 {
-                        let dx = (base_x_usize + lx as isize) as usize;
-                        blend_cov_pixel(dst_row, dx, cov, color_a, opaque_word, c_rb, c_g);
-                    }
-                }
-            }
-        } else {
-            for ly in gy_start..gy_end {
-                let dy = (dst_origin_y + (min_y + ly) as i32) as usize;
-                let row_off = dy * tw;
-                let src_row = &glyph_buf[ly * bbox_w..ly * bbox_w + bbox_w];
-                let dst_row = &mut target[row_off..row_off + tw];
-                for (lx, &cov) in src_row.iter().enumerate() {
-                    if cov != 0 {
-                        let dx = base_x + lx as i32;
-                        if dx >= 0 && dx < tw_i32 {
+                        let dx = base_x + lx as i64;
+                        if dx >= 0 && dx < tw_i64 {
                             blend_cov_pixel(dst_row, dx as usize, cov, color_a, opaque_word, c_rb, c_g);
                         }
                         let dx1 = dx + 1;
-                        if dx1 >= 0 && dx1 < tw_i32 {
+                        if dx1 >= 0 && dx1 < tw_i64 {
                             blend_cov_pixel(dst_row, dx1 as usize, cov, color_a, opaque_word, c_rb, c_g);
                         }
                     }
@@ -1399,21 +1528,21 @@ fn blit_tight_glyph(
     } else {
         for ly in gy_start..gy_end {
             let gy = min_y + ly;
-            let dy = (dst_origin_y + gy as i32) as usize;
+            let dy = (origin_y_i64 + gy as i64) as usize;
             let row_off = dy * tw;
-            let shear = (glyph_box_h as i32 - gy as i32) / 4;
-            let base_x = dst_origin_x + min_x as i32 + shear;
+            let shear = (glyph_box_h as i64 - gy as i64) / 4;
+            let base_x = origin_x_i64 + min_x as i64 + shear;
             let src_row = &glyph_buf[ly * bbox_w..ly * bbox_w + bbox_w];
             let dst_row = &mut target[row_off..row_off + tw];
             for (lx, &cov) in src_row.iter().enumerate() {
                 if cov != 0 {
-                    let dx = base_x + lx as i32;
-                    if dx >= 0 && dx < tw_i32 {
+                    let dx = base_x + lx as i64;
+                    if dx >= 0 && dx < tw_i64 {
                         blend_cov_pixel(dst_row, dx as usize, cov, color_a, opaque_word, c_rb, c_g);
                     }
                     if bold {
                         let dx1 = dx + 1;
-                        if dx1 >= 0 && dx1 < tw_i32 {
+                        if dx1 >= 0 && dx1 < tw_i64 {
                             blend_cov_pixel(dst_row, dx1 as usize, cov, color_a, opaque_word, c_rb, c_g);
                         }
                     }
@@ -1423,10 +1552,33 @@ fn blit_tight_glyph(
     }
 }
 
+/// Bit-exact branchless SWAR coverage blend for opaque text colors (`color_a == 255`, `cov > 0`).
 #[inline(always)]
-fn blend_cov_pixel(
-    dst_row: &mut [u32],
-    dx: usize,
+fn blend_cov_opaque_color(dst_slot: &mut u32, cov: u8, opaque_word: u32, c_rb: u32, c_g: u32) {
+    if cov == 255 {
+        *dst_slot = opaque_word;
+        return;
+    }
+    let eff_a = cov as u32;
+    let rb_y = c_rb * eff_a + 0x007F_007F;
+    let rb_p = ((rb_y + 0x0001_0001 + ((rb_y >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let g_p = div_255_round(c_g * eff_a);
+    let inv = 255 - eff_a;
+    let dst = *dst_slot;
+    let d_rb = dst & 0x00FF_00FF;
+    let d_ag = (dst >> 8) & 0x00FF_00FF;
+    let drb_y = d_rb * inv + 0x007F_007F;
+    let dag_y = d_ag * inv + 0x007F_007F;
+    let rb_term = ((drb_y + 0x0001_0001 + ((drb_y >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let ag_term = ((dag_y + 0x0001_0001 + ((dag_y >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let out_rb = rb_p + rb_term;
+    let out_ag = ((eff_a << 16) | g_p) + ag_term;
+    *dst_slot = (out_ag << 8) | out_rb;
+}
+
+#[inline(always)]
+fn blend_cov_pixel_slot(
+    dst_slot: &mut u32,
     cov: u8,
     color_a: u32,
     opaque_word: u32,
@@ -1442,15 +1594,36 @@ fn blend_cov_pixel(
         return;
     }
     if eff_a == 255 {
-        dst_row[dx] = opaque_word;
+        *dst_slot = opaque_word;
         return;
     }
     let rb_y = c_rb * eff_a + 0x007F_007F;
     let rb_p = ((rb_y + 0x0001_0001 + ((rb_y >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
-    let g_y = c_g * eff_a + 127;
-    let g_p = (g_y + 1 + (g_y >> 8)) >> 8;
-    let src_word = (eff_a << 24) | (g_p << 8) | rb_p;
-    dst_row[dx] = blend_over_fast(src_word, dst_row[dx]);
+    let g_p = div_255_round(c_g * eff_a);
+    let inv = 255 - eff_a;
+    let dst = *dst_slot;
+    let d_rb = dst & 0x00FF_00FF;
+    let d_ag = (dst >> 8) & 0x00FF_00FF;
+    let drb_y = d_rb * inv + 0x007F_007F;
+    let dag_y = d_ag * inv + 0x007F_007F;
+    let rb_term = ((drb_y + 0x0001_0001 + ((drb_y >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let ag_term = ((dag_y + 0x0001_0001 + ((dag_y >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let out_rb = rb_p + rb_term;
+    let out_ag = ((eff_a << 16) | g_p) + ag_term;
+    *dst_slot = (out_ag << 8) | out_rb;
+}
+
+#[inline(always)]
+fn blend_cov_pixel(
+    dst_row: &mut [u32],
+    dx: usize,
+    cov: u8,
+    color_a: u32,
+    opaque_word: u32,
+    c_rb: u32,
+    c_g: u32,
+) {
+    blend_cov_pixel_slot(&mut dst_row[dx], cov, color_a, opaque_word, c_rb, c_g);
 }
 
 fn fill_small_circle(target: &mut [u32], target_w: u32, target_h: u32, cx: f32, cy: f32, r: f32, color: Color) {
@@ -1480,6 +1653,21 @@ fn render_image(
     target_w: u32,
     target_h: u32,
 ) {
+    render_image_with_opacity(img, bounds, 255, pixels, target_w, target_h);
+}
+
+/// Bit-exact division-free image blit with optional opacity scaling (`alpha_mul in 0..=255`).
+pub(crate) fn render_image_with_opacity(
+    img: &crate::elements::ImageElement,
+    bounds: Rect,
+    alpha_mul: u32,
+    pixels: &mut [u32],
+    target_w: u32,
+    target_h: u32,
+) {
+    if alpha_mul == 0 {
+        return;
+    }
     let Some(ref decoded) = img.decoded else {
         return;
     };
@@ -1489,27 +1677,111 @@ fn render_image(
 
     let dst_x = bounds.x.max(0.0) as u32;
     let dst_y = bounds.y.max(0.0) as u32;
-    let dst_w = (bounds.w as u32).min(target_w.saturating_sub(dst_x));
-    let dst_h = (bounds.h as u32).min(target_h.saturating_sub(dst_y));
+    let dst_w = (bounds.w as u32).min(target_w.saturating_sub(dst_x)) as usize;
+    let dst_h = (bounds.h as u32).min(target_h.saturating_sub(dst_y)) as usize;
+    if dst_w == 0 || dst_h == 0 {
+        return;
+    }
 
-    for ty in 0..dst_h {
-        let sy = (ty as usize * decoded.height) / dst_h as usize;
-        let py = dst_y + ty;
-        if py >= target_h {
-            break;
-        }
-        let target_row = py as usize * target_w as usize;
-        let src_row = sy * decoded.width;
+    let src_w = decoded.width;
+    let src_h = decoded.height;
+    let tw = target_w as usize;
+    let dx0 = dst_x as usize;
 
+    // Precompute horizontal source-column LUT once per image (0 branches & 0 divisions per pixel).
+    let mut sx_stack = [0u32; 4096];
+    let mut sx_heap = Vec::new();
+    let sx_lut: &[u32] = if src_w == dst_w {
+        &[]
+    } else if dst_w <= sx_stack.len() {
         for tx in 0..dst_w {
-            let sx = (tx as usize * decoded.width) / dst_w as usize;
-            let px = dst_x + tx;
-            if px >= target_w {
-                break;
+            sx_stack[tx] = ((tx * src_w) / dst_w) as u32;
+        }
+        &sx_stack[..dst_w]
+    } else {
+        sx_heap.reserve(dst_w);
+        for tx in 0..dst_w {
+            sx_heap.push(((tx * src_w) / dst_w) as u32);
+        }
+        &sx_heap
+    };
+
+    if alpha_mul == 255 {
+        for ty in 0..dst_h {
+            let sy = (ty * src_h) / dst_h;
+            let py = dst_y as usize + ty;
+            let dst_row = &mut pixels[py * tw + dx0..py * tw + dx0 + dst_w];
+            let src_row = &decoded.pixels[sy * src_w..sy * src_w + src_w];
+
+            if src_w == dst_w {
+                let mut i = 0;
+                while i + 4 <= dst_w {
+                    let r0 = src_row[i];
+                    let r1 = src_row[i + 1];
+                    let r2 = src_row[i + 2];
+                    let r3 = src_row[i + 3];
+                    if (r0 & r1 & r2 & r3) >= 0xFF00_0000 {
+                        dst_row[i] = r0;
+                        dst_row[i + 1] = r1;
+                        dst_row[i + 2] = r2;
+                        dst_row[i + 3] = r3;
+                    } else if (r0 | r1 | r2 | r3) >= 0x0100_0000 {
+                        for k in 0..4 {
+                            let raw = src_row[i + k];
+                            let a = raw >> 24;
+                            if a == 255 {
+                                dst_row[i + k] = raw;
+                            } else if a != 0 {
+                                dst_row[i + k] = blend_over_fast(premul_argb_fast(raw), dst_row[i + k]);
+                            }
+                        }
+                    }
+                    i += 4;
+                }
+                while i < dst_w {
+                    let raw = src_row[i];
+                    let a = raw >> 24;
+                    if a == 255 {
+                        dst_row[i] = raw;
+                    } else if a != 0 {
+                        dst_row[i] = blend_over_fast(premul_argb_fast(raw), dst_row[i]);
+                    }
+                    i += 1;
+                }
+            } else {
+                for (&sx_u32, dst_px) in sx_lut.iter().zip(dst_row.iter_mut()) {
+                    let raw = src_row[sx_u32 as usize];
+                    let a = raw >> 24;
+                    if a == 255 {
+                        *dst_px = raw;
+                    } else if a != 0 {
+                        *dst_px = blend_over_fast(premul_argb_fast(raw), *dst_px);
+                    }
+                }
             }
-            let src_px = Color(decoded.pixels[src_row + sx]).premultiplied();
-            let dst_px = pixels[target_row + px as usize];
-            pixels[target_row + px as usize] = blend_over_fast(src_px, dst_px);
+        }
+    } else {
+        for ty in 0..dst_h {
+            let sy = (ty * src_h) / dst_h;
+            let py = dst_y as usize + ty;
+            let dst_row = &mut pixels[py * tw + dx0..py * tw + dx0 + dst_w];
+            let src_row = &decoded.pixels[sy * src_w..sy * src_w + src_w];
+            if src_w == dst_w {
+                for (&raw, dst_px) in src_row.iter().zip(dst_row.iter_mut()) {
+                    let a = raw >> 24;
+                    if a != 0 {
+                        blend_alpha_pixel_fast(dst_px, premul_argb_fast(raw), a, alpha_mul);
+                    }
+                }
+            } else {
+                for (&sx_u32, dst_px) in sx_lut.iter().zip(dst_row.iter_mut()) {
+                    let raw = src_row[sx_u32 as usize];
+                    let a = raw >> 24;
+                    if a != 0 {
+                        blend_alpha_pixel_fast(dst_px, premul_argb_fast(raw), a, alpha_mul);
+                    }
+                }
+            }
         }
     }
 }
@@ -1618,11 +1890,12 @@ fn render_code_block_with_ctx(
 
         let mut start_x = bounds.x + 16.0 * sx;
         if c.show_line_numbers {
-            let num_str = alloc::format!("{:2} ", line_idx + 1);
+            let mut buf = StackFmt::<24>::new();
+            let _ = core::fmt::write(&mut buf, format_args!("{:2} ", line_idx + 1));
             let num_w = draw_text_run_with_scratch(
                 font,
                 font_id,
-                &num_str,
+                buf.as_str(),
                 font_sz,
                 start_x,
                 cur_y,
@@ -1721,7 +1994,8 @@ pub(crate) fn render_master_chrome_with_ctx(
     if ctx.ensure_sans() {
         let font = ctx.sans_font.as_ref().unwrap();
         let font_id = ctx.sans_id;
-        let num_str = alloc::format!("{:02}", slide_id);
+        let mut buf = StackFmt::<24>::new();
+        let _ = core::fmt::write(&mut buf, format_args!("{:02}", slide_id));
         let font_sz = (14.0 * sy).max(9.0);
         let num_w = font_sz * 1.5;
         let num_x = w - (24.0 * sx) - num_w;
@@ -1729,7 +2003,7 @@ pub(crate) fn render_master_chrome_with_ctx(
         draw_text_run_with_scratch(
             font,
             font_id,
-            &num_str,
+            buf.as_str(),
             font_sz,
             num_x,
             num_y,
@@ -1741,6 +2015,37 @@ pub(crate) fn render_master_chrome_with_ctx(
             target_h,
             &mut ctx.text_scratch,
         );
+    }
+}
+
+struct StackFmt<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackFmt<N> {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackFmt<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let b = s.as_bytes();
+        let avail = N - self.len;
+        let take = b.len().min(avail);
+        self.buf[self.len..self.len + take].copy_from_slice(&b[..take]);
+        self.len += take;
+        Ok(())
     }
 }
 
@@ -1776,16 +2081,43 @@ pub fn render_transition_frame(
         }
         Transition::Dissolve | Transition::Fade | Transition::MagicMove | Transition::Morph => {
             let t_u32 = (t * 256.0).min(256.0) as u32;
+            if t_u32 == 0 {
+                out[..len].copy_from_slice(&from[..len]);
+                return;
+            }
+            if t_u32 == 256 {
+                out[..len].copy_from_slice(&to[..len]);
+                return;
+            }
             let inv_u32 = 256 - t_u32;
 
-            for ((dst, &f), &d) in out[..len].iter_mut().zip(&from[..len]).zip(&to[..len]) {
+            let out_chunks = out[..len].chunks_exact_mut(4);
+            let from_chunks = from[..len].chunks_exact(4);
+            let to_chunks = to[..len].chunks_exact(4);
+            for ((oc, fc), tc) in out_chunks.zip(from_chunks).zip(to_chunks) {
+                for k in 0..4 {
+                    let f = fc[k];
+                    let d = tc[k];
+                    let f_rb = f & 0x00FF_00FF;
+                    let f_ag = (f >> 8) & 0x00FF_00FF;
+                    let d_rb = d & 0x00FF_00FF;
+                    let d_ag = (d >> 8) & 0x00FF_00FF;
+                    let rb = ((f_rb * inv_u32 + d_rb * t_u32) >> 8) & 0x00FF_00FF;
+                    let ag = ((f_ag * inv_u32 + d_ag * t_u32) >> 8) & 0x00FF_00FF;
+                    oc[k] = (ag << 8) | rb;
+                }
+            }
+            let rem_start = len & !3;
+            for i in rem_start..len {
+                let f = from[i];
+                let d = to[i];
                 let f_rb = f & 0x00FF_00FF;
                 let f_ag = (f >> 8) & 0x00FF_00FF;
                 let d_rb = d & 0x00FF_00FF;
                 let d_ag = (d >> 8) & 0x00FF_00FF;
                 let rb = ((f_rb * inv_u32 + d_rb * t_u32) >> 8) & 0x00FF_00FF;
                 let ag = ((f_ag * inv_u32 + d_ag * t_u32) >> 8) & 0x00FF_00FF;
-                *dst = (ag << 8) | rb;
+                out[i] = (ag << 8) | rb;
             }
         }
         Transition::PushLeft | Transition::SlideLeft => {
@@ -1856,6 +2188,24 @@ pub fn render_transition_frame(
 
             let t_u32 = (t * 256.0).min(256.0) as u32;
             let inv_u32 = 256 - t_u32;
+            let x_end = (ox + sw).min(w);
+            let span_len = x_end.saturating_sub(ox);
+
+            // Precompute horizontal sample LUT once per frame (0 divisions & 0 branches per pixel).
+            let mut sx_stack = [0u32; 4096];
+            let mut sx_heap = Vec::new();
+            let sx_lut: &[u32] = if span_len <= sx_stack.len() {
+                for i in 0..span_len {
+                    sx_stack[i] = ((i * w) / sw).min(w - 1) as u32;
+                }
+                &sx_stack[..span_len]
+            } else {
+                sx_heap.reserve(span_len);
+                for i in 0..span_len {
+                    sx_heap.push(((i * w) / sw).min(w - 1) as u32);
+                }
+                &sx_heap
+            };
 
             for y in 0..h {
                 let row = y * w;
@@ -1867,19 +2217,36 @@ pub fn render_transition_frame(
                     out[row..row + ox].copy_from_slice(&from[row..row + ox]);
                 }
                 let sy = (((y - oy) * h) / sh).min(h - 1) * w;
-                let x_end = (ox + sw).min(w);
-                for x in ox..x_end {
-                    let f = from[row + x];
-                    let sx = ((x - ox) * w) / sw;
-                    let d = to[sy + sx.min(w - 1)];
+                let to_row = &to[sy..sy + w];
+                let from_span = &from[row + ox..row + ox + span_len];
+                let out_span = &mut out[row + ox..row + ox + span_len];
 
+                let mut i = 0usize;
+                while i + 4 <= span_len {
+                    for k in 0..4 {
+                        let f = from_span[i + k];
+                        let d = to_row[sx_lut[i + k] as usize];
+                        let f_rb = f & 0x00FF_00FF;
+                        let f_ag = (f >> 8) & 0x00FF_00FF;
+                        let d_rb = d & 0x00FF_00FF;
+                        let d_ag = (d >> 8) & 0x00FF_00FF;
+                        let rb = ((f_rb * inv_u32 + d_rb * t_u32) >> 8) & 0x00FF_00FF;
+                        let ag = ((f_ag * inv_u32 + d_ag * t_u32) >> 8) & 0x00FF_00FF;
+                        out_span[i + k] = (ag << 8) | rb;
+                    }
+                    i += 4;
+                }
+                while i < span_len {
+                    let f = from_span[i];
+                    let d = to_row[sx_lut[i] as usize];
                     let f_rb = f & 0x00FF_00FF;
                     let f_ag = (f >> 8) & 0x00FF_00FF;
                     let d_rb = d & 0x00FF_00FF;
                     let d_ag = (d >> 8) & 0x00FF_00FF;
                     let rb = ((f_rb * inv_u32 + d_rb * t_u32) >> 8) & 0x00FF_00FF;
                     let ag = ((f_ag * inv_u32 + d_ag * t_u32) >> 8) & 0x00FF_00FF;
-                    out[row + x] = (ag << 8) | rb;
+                    out_span[i] = (ag << 8) | rb;
+                    i += 1;
                 }
                 if x_end < w {
                     out[row + x_end..row + w].copy_from_slice(&from[row + x_end..row + w]);

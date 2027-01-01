@@ -8,6 +8,7 @@
 //! the right words after other edits.
 
 use crate::{Micros, Op, Range, Timeline};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -211,18 +212,48 @@ impl Transcript {
     /// earlier take's word span `(first, last)`, which a dialogue pass removes so the later,
     /// usually cleaner, take plays. Longest repeat wins at each position.
     pub fn repeated_takes(&self, min_words: usize) -> Vec<(usize, usize)> {
-        let n: Vec<String> = self.words.iter().map(|w| norm(&w.text)).collect();
+        let len_n = self.words.len();
+        let min_len = min_words.max(1);
+        if len_n < 2 * min_len {
+            return Vec::new();
+        }
+
+        // Intern normalized words to dense `u32` IDs and build per-ID sorted occurrence lists
+        // so candidate repeat starts `j = i + len` only check positions with `id[j] == id[i]`.
+        let mut vocab: BTreeMap<String, u32> = BTreeMap::new();
+        let mut ids: Vec<u32> = Vec::with_capacity(len_n);
+        let mut occ: Vec<Vec<usize>> = Vec::new();
+        for (idx, w) in self.words.iter().enumerate() {
+            let key = norm(&w.text);
+            let id = if let Some(&existing) = vocab.get(&key) {
+                existing
+            } else {
+                let next = occ.len() as u32;
+                vocab.insert(key, next);
+                occ.push(Vec::new());
+                next
+            };
+            ids.push(id);
+            occ[id as usize].push(idx);
+        }
+
         let mut out = Vec::new();
         let mut i = 0;
-        while i < n.len() {
-            let mut best = 0;
-            let mut len = (n.len() - i) / 2;
-            while len >= min_words.max(1) {
-                if n[i..i + len] == n[i + len..i + 2 * len] {
+        while i + 2 * min_len <= len_n {
+            let max_j = (i + len_n) / 2;
+            let min_j = i + min_len;
+            let list = &occ[ids[i] as usize];
+            let hi = list.partition_point(|&pos| pos <= max_j);
+            let mut best = 0usize;
+            for &pos in list[..hi].iter().rev() {
+                if pos < min_j {
+                    break;
+                }
+                let len = pos - i;
+                if ids[i..pos] == ids[pos..pos + len] {
                     best = len;
                     break;
                 }
-                len -= 1;
             }
             if best > 0 {
                 out.push((i, i + best - 1));

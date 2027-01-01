@@ -85,51 +85,11 @@ fn first_item_at_or_before(b: &[u8], n: usize, stride: usize, start: Key) -> usi
     lo.saturating_sub(1)
 }
 
-const fn crc32c_tables() -> [[u32; 256]; 8] {
-    let mut t = [[0u32; 256]; 8];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 { c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 }; k += 1; }
-        t[0][i] = c;
-        i += 1;
-    }
-    let mut s = 1;
-    while s < 8 {
-        let mut i = 0;
-        while i < 256 {
-            let prev = t[s - 1][i];
-            t[s][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
-            i += 1;
-        }
-        s += 1;
-    }
-    t
-}
-
 /// crc32c (Castagnoli) without the final inversion, seeded: Linux's `crc32c(seed, ...)`.
 /// Uses portable slicing-by-8 lookup tables (`no_std`, zero `unsafe`, no CPU feature trap).
+#[inline]
 pub fn crc32c_raw(seed: u32, data: &[u8]) -> u32 {
-    static T: [[u32; 256]; 8] = crc32c_tables();
-    let mut c = seed;
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let lo = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) ^ c;
-        let hi = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-        c = T[7][(lo & 0xFF) as usize]
-            ^ T[6][((lo >> 8) & 0xFF) as usize]
-            ^ T[5][((lo >> 16) & 0xFF) as usize]
-            ^ T[4][(lo >> 24) as usize]
-            ^ T[3][(hi & 0xFF) as usize]
-            ^ T[2][((hi >> 8) & 0xFF) as usize]
-            ^ T[1][((hi >> 16) & 0xFF) as usize]
-            ^ T[0][(hi >> 24) as usize];
-    }
-    for &b in chunks.remainder() {
-        c = T[0][((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
-    }
-    c
+    crate::fast::crc32c_raw(seed, data)
 }
 /// The hash a directory item's key carries: `btrfs_name_hash`.
 pub fn name_hash(name: &[u8]) -> u64 { crc32c_raw(!1, name) as u64 }
@@ -247,10 +207,10 @@ impl Btrfs {
         })?;
         for c in found { v.add_chunk(c); }
         // The default subvolume, as Linux mounts it without subvol=.
-        if let Some(d) = v.find(disk, v.root_tree, (ROOT_TREE_DIR, DIR_ITEM, name_hash(b"default")))? {
-            if let Some(item) = dir_items(&d)?.into_iter().find(|i| i.name == b"default") {
-                if item.location.1 == ROOT_ITEM { v.top = item.location.0; }
-            }
+        if let Some(Some(top)) = v.find_with(disk, v.root_tree, (ROOT_TREE_DIR, DIR_ITEM, name_hash(b"default")), |d| {
+            Ok(dir_items(d)?.into_iter().find(|i| i.name == b"default" && i.location.1 == ROOT_ITEM).map(|i| i.location.0))
+        })? {
+            v.top = top;
         }
         v.root(disk, v.top)?;
         Ok(v)
@@ -381,11 +341,16 @@ impl Btrfs {
         }
         Ok(true)
     }
-    /// The item with exactly this key.
-    fn find(&mut self, disk: &mut dyn Disk, tree: (u64, u8), key: Key) -> Result<Option<Vec<u8>>> {
-        let mut out = None;
+    /// Parses the item with exactly `key` in-place without cloning its payload.
+    fn find_with<T>(&mut self, disk: &mut dyn Disk, tree: (u64, u8), key: Key, f: impl FnOnce(&[u8]) -> Result<T>) -> Result<Option<T>> {
+        let mut f = Some(f);
+        let mut out: Option<T> = None;
         self.walk(disk, tree, key, &mut |k, d| {
-            if k == key { out = Some(d.to_vec()); }
+            if k == key {
+                if let Some(cb) = f.take() {
+                    out = Some(cb(d)?);
+                }
+            }
             Ok(k < key)
         })?;
         Ok(out)
@@ -393,14 +358,16 @@ impl Btrfs {
     /// A subvolume's tree and its root directory's inode.
     fn root(&mut self, disk: &mut dyn Disk, id: u64) -> Result<((u64, u8), u64)> {
         if let Some(r) = self.roots.iter().find(|r| r.0 == id) { return Ok(((r.1, r.2), r.3)); }
-        let mut item = None;
+        let mut found = None;
         self.walk(disk, self.root_tree, (id, ROOT_ITEM, 0), &mut |k, d| {
-            if k.0 == id && k.1 == ROOT_ITEM { item = Some(d.to_vec()); return Ok(false); }
+            if k.0 == id && k.1 == ROOT_ITEM {
+                let d = get(d, 0, 239)?;
+                found = Some((le64(d, 176), le64(d, 168), d[238]));
+                return Ok(false);
+            }
             Ok(k <= (id, ROOT_ITEM, 0))
         })?;
-        let d = item.ok_or(Error::NotFound)?;
-        let d = get(&d, 0, 239)?;
-        let (bytenr, dirid, level) = (le64(d, 176), le64(d, 168), d[238]);
+        let (bytenr, dirid, level) = found.ok_or(Error::NotFound)?;
         if self.roots.len() >= 32 { self.roots.pop_front(); }
         self.roots.push_back((id, bytenr, level, dirid));
         Ok(((bytenr, level), dirid))
@@ -410,7 +377,7 @@ impl Btrfs {
     fn inode(&mut self, disk: &mut dyn Disk, p: Place) -> Result<Inode> {
         if p.ino == EMPTY { return Ok(Inode { mode: S_IFDIR | 0o755, size: 0, mtime: 0 }); }
         let t = self.tree(disk, p.tree)?;
-        inode(&self.find(disk, t, (p.ino, INODE_ITEM, 0))?.ok_or(Error::Corrupt)?)
+        self.find_with(disk, t, (p.ino, INODE_ITEM, 0), inode)?.ok_or(Error::Corrupt)
     }
     /// What a directory entry in folder `dir` of subvolume `tree` leads to. A subvolume
     /// counts only if the root tree links it there (a ROOT_REF from `tree` with this folder
@@ -419,13 +386,10 @@ impl Btrfs {
     fn follow(&mut self, disk: &mut dyn Disk, tree: u64, dir: u64, item: &DirItem) -> Result<Place> {
         if item.location.1 != ROOT_ITEM { return Ok(Place { tree, ino: item.location.0 }); }
         let sub = item.location.0;
-        let linked = match self.find(disk, self.root_tree, (tree, ROOT_REF, sub))? {
-            Some(r) => {
-                let h = get(&r, 0, 18)?;
-                le64(h, 0) == dir && get(&r, 18, le16(h, 16) as usize)? == &item.name[..]
-            }
-            None => false,
-        };
+        let linked = self.find_with(disk, self.root_tree, (tree, ROOT_REF, sub), |r| {
+            let h = get(r, 0, 18)?;
+            Ok(le64(h, 0) == dir && get(r, 18, le16(h, 16) as usize)? == &item.name[..])
+        })?.unwrap_or(false);
         if !linked { return Ok(Place { tree, ino: EMPTY }); }
         let (_, dirid) = self.root(disk, sub)?;
         Ok(Place { tree: sub, ino: dirid })
@@ -438,8 +402,22 @@ impl Btrfs {
             match ino.mode & S_IFMT { S_IFDIR => {}, S_IFLNK => return Err(Error::Unsupported), _ => return Err(Error::NotDir) }
             if cur.ino == EMPTY { return Err(Error::NotFound); }
             let t = self.tree(disk, cur.tree)?;
-            let d = self.find(disk, t, (cur.ino, DIR_ITEM, name_hash(name)))?.ok_or(Error::NotFound)?;
-            let item = dir_items(&d)?.into_iter().find(|i| i.name == name).ok_or(Error::NotFound)?;
+            let item = self.find_with(disk, t, (cur.ino, DIR_ITEM, name_hash(name)), |d| {
+                let mut at = 0;
+                while at < d.len() {
+                    let h = get(d, at, 30)?;
+                    let location = key_at(h, 0);
+                    let (data_len, name_len, ftype) = (le16(h, 25) as usize, le16(h, 27) as usize, h[29]);
+                    let item_name = get(d, at + 30, name_len)?;
+                    let next = at.checked_add(30).and_then(|x| x.checked_add(name_len)).and_then(|x| x.checked_add(data_len)).ok_or(Error::Corrupt)?;
+                    if next > d.len() { return Err(Error::Corrupt); }
+                    if item_name == name {
+                        return Ok(Some(DirItem { name: item_name.to_vec(), location, ftype }));
+                    }
+                    at = next;
+                }
+                Ok(None)
+            })?.flatten().ok_or(Error::NotFound)?;
             cur = self.follow(disk, cur.tree, cur.ino, &item)?;
         }
         Ok(cur)
@@ -580,46 +558,77 @@ impl Volume for Btrfs {
         if offset >= i.size { return Ok(0); }
         let n = (i.size - offset).min(buf.len() as u64) as usize;
         let buf = &mut buf[..n];
-        buf.fill(0);
         let end = offset.checked_add(n as u64).ok_or(Error::Corrupt)?;
+        let mut covered = offset;
         for (file_at, d) in self.extent_items(disk, p, offset, end)? {
             let h = get(&d, 0, 21)?;
             let (ram, comp, enc, kind) = (le64(h, 8), h[16], h[17], h[20]);
             if enc != 0 || le16(h, 18) != 0 { return Err(Error::Unsupported); }
+            // Zero any gap before this extent (implicit hole).
+            if file_at > covered {
+                let gap_end = file_at.min(end);
+                buf[(covered - offset) as usize..(gap_end - offset) as usize].fill(0);
+                covered = gap_end;
+            }
             // (bytes of the extent, offset of file_at within them, extent length in the file)
-            let copy = |src: &[u8], skip: u64, len: u64, buf: &mut [u8]| {
+            let copy = |src: &[u8], skip: u64, len: u64, buf: &mut [u8], covered: &mut u64| {
                 let (lo, hi) = (file_at.max(offset), file_at.saturating_add(len).min(end));
                 if lo >= hi { return; }
-                let Some(from) = skip.checked_add(lo - file_at).and_then(|v| usize::try_from(v).ok()) else { return; };
+                let dst = &mut buf[(lo - offset) as usize..(hi - offset) as usize];
+                let Some(from) = skip.checked_add(lo - file_at).and_then(|v| usize::try_from(v).ok()) else {
+                    dst.fill(0);
+                    *covered = (*covered).max(hi);
+                    return;
+                };
                 let take = (hi - lo) as usize;
-                let Some(to) = from.checked_add(take) else { return; };
-                if let Some(s) = src.get(from..to) { buf[(lo - offset) as usize..(hi - offset) as usize].copy_from_slice(s); }
+                let Some(to) = from.checked_add(take) else {
+                    dst.fill(0);
+                    *covered = (*covered).max(hi);
+                    return;
+                };
+                if let Some(s) = src.get(from..to) {
+                    dst.copy_from_slice(s);
+                } else {
+                    dst.fill(0);
+                }
+                *covered = (*covered).max(hi);
             };
             match kind {
                 0 => {
                     let inline = &d[21..];
-                    if comp == 0 { copy(inline, 0, inline.len() as u64, buf); } else {
+                    if comp == 0 { copy(inline, 0, inline.len() as u64, buf, &mut covered); } else {
                         let data = Btrfs::unpack(comp, inline, ram, self.sectorsize)?;
-                        copy(&data, 0, data.len() as u64, buf);
+                        copy(&data, 0, data.len() as u64, buf, &mut covered);
                     }
                 }
                 1 | 2 => {
                     let r = get(&d, 21, 32)?;
                     let (bytenr, disk_len, ext_off, num) = (le64(r, 0), le64(r, 8), le64(r, 16), le64(r, 24));
+                    let (lo, hi) = (file_at.max(offset), file_at.saturating_add(num).min(end));
                     // A hole, or space reserved but never written: zeros.
-                    if bytenr == 0 || kind == 2 { continue; }
+                    if bytenr == 0 || kind == 2 {
+                        let z_lo = lo.max(covered);
+                        if z_lo < hi {
+                            buf[(z_lo - offset) as usize..(hi - offset) as usize].fill(0);
+                            covered = hi;
+                        }
+                        continue;
+                    }
                     if comp == 0 {
-                        let (lo, hi) = (file_at.max(offset), file_at.saturating_add(num).min(end));
                         if lo >= hi { continue; }
                         let src = ext_off.checked_add(lo - file_at).and_then(|o| bytenr.checked_add(o)).ok_or(Error::Corrupt)?;
                         self.read_logical(disk, src, &mut buf[(lo - offset) as usize..(hi - offset) as usize])?;
+                        covered = covered.max(hi);
                     } else {
                         let data = self.unpacked(disk, bytenr, disk_len, comp, ram)?;
-                        copy(&data, ext_off, num, buf);
+                        copy(&data, ext_off, num, buf, &mut covered);
                     }
                 }
                 _ => return Err(Error::Corrupt),
             }
+        }
+        if covered < end {
+            buf[(covered - offset) as usize..(end - offset) as usize].fill(0);
         }
         Ok(n)
     }

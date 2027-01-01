@@ -401,7 +401,7 @@ fn seal_aad(salt: &[u8; KDF_SALT_LEN], iterations: u32, key_blob: &[u8]) -> Vec<
 }
 
 fn ed25519_public_blob(pk: &[u8]) -> Vec<u8> {
-    let mut w = Writer::new();
+    let mut w = Writer::with_capacity(51);
     w.string(b"ssh-ed25519").string(pk);
     w.finish()
 }
@@ -498,7 +498,7 @@ impl StoredKey {
         };
         let kp = ed25519_compact::KeyPair::from_slice(sk_bytes).ok()?;
         let sig = kp.sk.sign(data, None);
-        let mut w = Writer::new();
+        let mut w = Writer::with_capacity(83);
         w.string(b"ssh-ed25519").string(&sig[..]);
         Some(w.finish())
     }
@@ -865,15 +865,17 @@ impl SshAgent {
 
     /// Lists visible public identities via the agent wire protocol (`SSH_AGENTC_REQUEST_IDENTITIES`).
     pub fn list_identities(&mut self, now_secs: u64) -> Vec<AgentIdentity> {
-        let req = encode_packet(&AgentMsg::RequestIdentities);
-        let mut deny = DenyAllCollar;
-        let Ok(resp) = self.handle_packet(&req, now_secs, &mut deny) else {
+        self.prune_expired(now_secs);
+        if self.is_locked() {
             return Vec::new();
-        };
-        match decode_reply(&resp) {
-            Ok((AgentReply::IdentitiesAnswer(ids), _)) => ids,
-            _ => Vec::new(),
         }
+        self.keys
+            .iter()
+            .map(|k| AgentIdentity {
+                key_blob: k.key_blob.clone(),
+                comment: k.comment.clone(),
+            })
+            .collect()
     }
 
     /// Requests an SSH wire signature via `SSH_AGENTC_SIGN_REQUEST`. Returns `None` if locked,
@@ -885,20 +887,38 @@ impl SshAgent {
         now_secs: u64,
         consent: &mut dyn CollarConsent,
     ) -> Option<Vec<u8>> {
-        let req = encode_packet(&AgentMsg::SignRequest {
-            key_blob: key_blob.to_vec(),
-            data: data.to_vec(),
-            flags: 0,
-        });
-        let resp = self.handle_packet(&req, now_secs, consent).ok()?;
-        match decode_reply(&resp).ok()?.0 {
-            AgentReply::SignResponse { signature } => Some(signature),
-            _ => None,
+        // Preserve the exact wire-protocol packet length limit (`MAX_AGENT_PACKET_LEN`).
+        let wire_payload_len = 1usize
+            .checked_add(4)?
+            .checked_add(key_blob.len())?
+            .checked_add(4)?
+            .checked_add(data.len())?
+            .checked_add(4)?;
+        if wire_payload_len > MAX_AGENT_PACKET_LEN {
+            return None;
         }
+        self.prune_expired(now_secs);
+        if self.is_locked() {
+            return None;
+        }
+        let entry = self.keys.iter().find(|k| k.key_blob.as_slice() == key_blob)?;
+        if entry.confirm_collar {
+            let prompt = CollarSignPrompt {
+                fingerprint: &entry.fingerprint,
+                comment: &entry.comment,
+                data_len: data.len(),
+                flags: 0,
+            };
+            if !consent.confirm_sign(&prompt) {
+                return None;
+            }
+        }
+        entry.sign(data)
     }
 }
 
 /// Frames a raw payload with a 4-byte big-endian length prefix.
+#[cfg(test)]
 fn frame_payload(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + payload.len());
     out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -926,9 +946,40 @@ fn unframe_payload(buf: &[u8]) -> Result<(&[u8], usize), AgentError> {
     Ok((&buf[4..total], total))
 }
 
-/// Encodes an `AgentMsg` into a 4-byte length-prefixed wire packet.
+/// Encodes an `AgentMsg` into a 4-byte length-prefixed wire packet in a single allocation.
 pub fn encode_packet(msg: &AgentMsg) -> Vec<u8> {
-    let mut w = Writer::new();
+    let payload_len = match msg {
+        AgentMsg::RequestIdentities => 1,
+        AgentMsg::SignRequest { key_blob, data, .. } => 1 + 4 + key_blob.len() + 4 + data.len() + 4,
+        AgentMsg::AddIdentity {
+            key_type,
+            public_key,
+            secret_key,
+            comment,
+            constraints,
+        } => {
+            let mut n = 1
+                + 4
+                + key_type.len()
+                + 4
+                + public_key.len()
+                + 4
+                + secret_key.len()
+                + 4
+                + comment.len();
+            for c in constraints {
+                n += match *c {
+                    KeyConstraint::LifetimeSecs(_) => 5,
+                    KeyConstraint::ConfirmCollar => 1,
+                };
+            }
+            n
+        }
+        AgentMsg::RemoveIdentity { key_blob } => 1 + 4 + key_blob.len(),
+        AgentMsg::Lock { passphrase } | AgentMsg::Unlock { passphrase } => 1 + 4 + passphrase.len(),
+    };
+    let mut w = Writer::with_capacity(4 + payload_len);
+    w.u32(payload_len as u32);
     match msg {
         AgentMsg::RequestIdentities => {
             w.byte(SSH_AGENTC_REQUEST_IDENTITIES);
@@ -981,7 +1032,9 @@ pub fn encode_packet(msg: &AgentMsg) -> Vec<u8> {
             w.byte(SSH_AGENTC_UNLOCK).string(passphrase);
         }
     }
-    frame_payload(&w.finish())
+    let out = w.finish();
+    debug_assert_eq!(out.len(), 4 + payload_len);
+    out
 }
 
 /// Decodes one 4-byte length-prefixed `AgentMsg` from `buf`, returning `(msg, bytes_consumed)`.
@@ -1074,9 +1127,21 @@ pub fn decode_packet(buf: &[u8]) -> Result<(AgentMsg, usize), AgentError> {
     Ok((msg, consumed))
 }
 
-/// Encodes an `AgentReply` into a 4-byte length-prefixed wire packet.
+/// Encodes an `AgentReply` into a 4-byte length-prefixed wire packet in a single allocation.
 pub fn encode_reply(reply: &AgentReply) -> Vec<u8> {
-    let mut w = Writer::new();
+    let payload_len = match reply {
+        AgentReply::Failure | AgentReply::Success => 1,
+        AgentReply::IdentitiesAnswer(ids) => {
+            let mut n = 5usize;
+            for id in ids {
+                n += 4 + id.key_blob.len() + 4 + id.comment.len();
+            }
+            n
+        }
+        AgentReply::SignResponse { signature } => 1 + 4 + signature.len(),
+    };
+    let mut w = Writer::with_capacity(4 + payload_len);
+    w.u32(payload_len as u32);
     match reply {
         AgentReply::Failure => {
             w.byte(SSH_AGENT_FAILURE);
@@ -1094,7 +1159,9 @@ pub fn encode_reply(reply: &AgentReply) -> Vec<u8> {
             w.byte(SSH_AGENT_SIGN_RESPONSE).string(signature);
         }
     }
-    frame_payload(&w.finish())
+    let out = w.finish();
+    debug_assert_eq!(out.len(), 4 + payload_len);
+    out
 }
 
 /// Decodes one 4-byte length-prefixed `AgentReply` from `buf`.

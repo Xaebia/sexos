@@ -42,90 +42,153 @@ pub struct ReaderArticle {
     pub reading_time_min: u32,
 }
 
-/// Tags that never contain main article prose.
-const STRIP_TAGS: &[&str] = &[
-    "script", "style", "noscript", "nav", "header", "footer", "aside", "form", "button",
-    "iframe", "svg", "template", "select", "input", "textarea", "canvas", "dialog",
-];
-
-/// Exact token hints (split on `-`, `_`, whitespace, etc.) that indicate ad/chrome noise.
-const BAD_TOKENS: &[&str] = &[
-    "ad",
-    "ads",
-    "adv",
-    "advert",
-    "advertisement",
-    "adslot",
-    "adbox",
-    "banner",
-    "sidebar",
-    "sidenav",
-    "nav",
-    "navbar",
-    "navigation",
-    "menu",
-    "footer",
-    "footnote",
-    "header",
-    "masthead",
-    "comment",
-    "comments",
-    "disqus",
-    "share",
-    "social",
-    "promo",
-    "sponsor",
-    "sponsored",
-    "related",
-    "recommended",
-    "cookie",
-    "consent",
-    "newsletter",
-    "subscribe",
-    "popup",
-    "modal",
-    "breadcrumb",
-    "breadcrumbs",
-    "widget",
-    "outbrain",
-    "taboola",
-    "paywall",
-    "toolbar",
-];
-
 /// Substring hints for multi-word boilerplate class/id names.
-const BAD_SUBSTRINGS: &[&str] = &[
-    "side-bar",
-    "ad-slot",
-    "ad-unit",
-    "ad-container",
-    "ad-banner",
-    "cookie-banner",
-    "social-share",
-    "related-posts",
-];
-
-/// Positive semantic tokens that indicate main article content.
-const GOOD_TOKENS: &[&str] = &[
-    "article",
-    "body",
-    "content",
-    "entry",
-    "main",
-    "page",
-    "post",
-    "prose",
-    "story",
-    "text",
-    "blog",
-    "markdown",
-    "readable",
+const BAD_SUBSTRINGS: &[&[u8]] = &[
+    b"side-bar",
+    b"ad-slot",
+    b"ad-unit",
+    b"ad-container",
+    b"ad-banner",
+    b"cookie-banner",
+    b"social-share",
+    b"related-posts",
 ];
 
 /// Minimum body words required to treat a document as a readable article.
 const MIN_ARTICLE_WORDS: usize = 30;
 /// Assumed reading speed in words per minute (Safari/standard reader baseline).
 const WORDS_PER_MINUTE: usize = 225;
+
+/// Associative monoid for computing normalized-whitespace byte length and comma count
+/// of concatenated text descendants in a single bottom-up pass without allocating.
+#[derive(Clone, Copy, Default)]
+struct WsSummary {
+    len: usize,
+    commas: usize,
+    starts_ws: bool,
+    ends_ws: bool,
+    any_ws: bool,
+}
+
+impl WsSummary {
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        if s.is_ascii() {
+            let mut len = 0usize;
+            let mut commas = 0usize;
+            let mut starts_ws = false;
+            let mut in_ws = false;
+            let mut any_ws = false;
+            let mut started = false;
+            for &b in s.as_bytes() {
+                if b == b' ' || (0x09..=0x0D).contains(&b) {
+                    any_ws = true;
+                    if !started {
+                        starts_ws = true;
+                    }
+                    in_ws = true;
+                } else {
+                    if started && in_ws {
+                        len += 1;
+                    }
+                    started = true;
+                    in_ws = false;
+                    len += 1;
+                    if b == b',' {
+                        commas += 1;
+                    }
+                }
+            }
+            return Self {
+                len,
+                commas,
+                starts_ws,
+                ends_ws: in_ws,
+                any_ws,
+            };
+        }
+
+        let mut len = 0usize;
+        let mut commas = 0usize;
+        let mut starts_ws = false;
+        let mut in_ws = false;
+        let mut any_ws = false;
+        let mut started = false;
+        for ch in s.chars() {
+            if ch.is_whitespace() {
+                any_ws = true;
+                if !started {
+                    starts_ws = true;
+                }
+                in_ws = true;
+            } else {
+                if started && in_ws {
+                    len += 1;
+                }
+                started = true;
+                in_ws = false;
+                len += ch.len_utf8();
+                if ch == ',' {
+                    commas += 1;
+                }
+            }
+        }
+        Self {
+            len,
+            commas,
+            starts_ws,
+            ends_ws: in_ws,
+            any_ws,
+        }
+    }
+
+    #[inline]
+    fn combine(self, rhs: Self) -> Self {
+        if self.len == 0 {
+            if rhs.len == 0 {
+                let any_ws = self.any_ws || rhs.any_ws;
+                return Self {
+                    len: 0,
+                    commas: 0,
+                    starts_ws: any_ws,
+                    ends_ws: any_ws,
+                    any_ws,
+                };
+            }
+            return Self {
+                len: rhs.len,
+                commas: rhs.commas,
+                starts_ws: self.any_ws || rhs.starts_ws,
+                ends_ws: rhs.ends_ws,
+                any_ws: self.any_ws || rhs.any_ws,
+            };
+        }
+        if rhs.len == 0 {
+            return Self {
+                len: self.len,
+                commas: self.commas,
+                starts_ws: self.starts_ws,
+                ends_ws: self.ends_ws || rhs.any_ws,
+                any_ws: self.any_ws || rhs.any_ws,
+            };
+        }
+        let gap = usize::from(self.ends_ws || rhs.starts_ws);
+        Self {
+            len: self.len + gap + rhs.len,
+            commas: self.commas + rhs.commas,
+            starts_ws: self.starts_ws,
+            ends_ws: rhs.ends_ws,
+            any_ws: self.any_ws || rhs.any_ws,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SubtreeMetrics {
+    text_chars: usize,
+    link_chars: usize,
+    tag_count: usize,
+}
 
 /// Extracts a clean structured [`ReaderArticle`] from raw `html`, or `None` if the
 /// document does not contain a readable article (e.g. navigation-only, stub, or empty).
@@ -144,29 +207,132 @@ pub fn extract_reader_article_from_dom(dom: &Dom) -> Option<ReaderArticle> {
         return None;
     }
 
+    let n_nodes = dom.nodes.len();
+    // Bit 0: self is boilerplate
+    // Bit 1: self or an element ancestor is boilerplate
+    // Bit 2: self or an ancestor is a non-boilerplate prose tag (p|blockquote|pre|td|li)
+    let mut bp_flags = alloc::vec![0u8; n_nodes];
+
+    // Pass 1 (pre-order top-down): compute boilerplate + prose-ancestor flags once per node.
+    for &n in &all {
+        let self_bp = is_boilerplate_node(dom, n);
+        let p_flags = element_parent(dom, n).map_or(0, |p| bp_flags[p]);
+        let inside_bp = self_bp || (p_flags & 2) != 0;
+        let is_prose_root = !inside_bp
+            && matches!(dom.tag(n), Some("p" | "blockquote" | "pre" | "td" | "li"));
+        let need_ws = is_prose_root || (p_flags & 4) != 0;
+        bp_flags[n] = u8::from(self_bp) | (u8::from(inside_bp) << 1) | (u8::from(need_ws) << 2);
+    }
+
+    // Pass 2 (post-order bottom-up): aggregate raw text summaries + non-boilerplate metrics
+    // in a single linear pass over the DOM (O(N) total instead of O(depth * N)).
+    let mut ws = alloc::vec![WsSummary::default(); n_nodes];
+    let mut metrics = alloc::vec![SubtreeMetrics::default(); n_nodes];
+
+    for &n in all.iter().rev() {
+        let flags = bp_flags[n];
+        let need_ws = (flags & 4) != 0;
+        let inside_bp = (flags & 2) != 0;
+        if inside_bp && !need_ws {
+            // Pure boilerplate outside any prose tag contributes (0, 0, 0) and needs no ws summary.
+            continue;
+        }
+        match &dom.nodes[n].kind {
+            Kind::Text(t) => {
+                let s = WsSummary::from_str(t);
+                if need_ws {
+                    ws[n] = s;
+                }
+                if !inside_bp {
+                    metrics[n] = SubtreeMetrics {
+                        text_chars: s.len,
+                        link_chars: 0,
+                        tag_count: 0,
+                    };
+                }
+            }
+            Kind::Element { tag, .. } => {
+                let self_bp = (flags & 1) != 0;
+                if self_bp {
+                    if need_ws {
+                        let mut acc_ws = WsSummary::default();
+                        for &c in &dom.nodes[n].children {
+                            acc_ws = acc_ws.combine(ws[c]);
+                        }
+                        ws[n] = acc_ws;
+                    }
+                    // Boilerplate subtrees contribute (0, 0, 0) to container metrics.
+                } else {
+                    let mut acc_ws = WsSummary::default();
+                    let mut text_chars = 0usize;
+                    let mut link_chars = 0usize;
+                    let mut tag_count = 1usize;
+                    for &c in &dom.nodes[n].children {
+                        if need_ws {
+                            acc_ws = acc_ws.combine(ws[c]);
+                        }
+                        let cm = metrics[c];
+                        text_chars += cm.text_chars;
+                        link_chars += cm.link_chars;
+                        tag_count += cm.tag_count;
+                    }
+                    if need_ws {
+                        ws[n] = acc_ws;
+                    }
+                    if tag == "a" {
+                        link_chars = text_chars;
+                    }
+                    metrics[n] = SubtreeMetrics {
+                        text_chars,
+                        link_chars,
+                        tag_count,
+                    };
+                }
+            }
+            Kind::Document => {
+                let mut text_chars = 0usize;
+                let mut link_chars = 0usize;
+                let mut tag_count = 0usize;
+                for &c in &dom.nodes[n].children {
+                    let cm = metrics[c];
+                    text_chars += cm.text_chars;
+                    link_chars += cm.link_chars;
+                    tag_count += cm.tag_count;
+                }
+                metrics[n] = SubtreeMetrics {
+                    text_chars,
+                    link_chars,
+                    tag_count,
+                };
+            }
+        }
+    }
+
+    // O(1) indexed score table preserving exact insertion order for deterministic tie-breaks.
     let mut scores: Vec<(NodeId, i64, usize)> = Vec::new(); // (node, score, paragraph_count)
+    let mut score_idx = alloc::vec![u32::MAX; n_nodes];
 
     for &n in &all {
+        if (bp_flags[n] & 2) != 0 {
+            continue;
+        }
         let Some(tag) = dom.tag(n) else { continue };
         if !matches!(tag, "p" | "blockquote" | "pre" | "td" | "li") {
             continue;
         }
-        if is_inside_boilerplate(dom, n) {
-            continue;
-        }
-        let cleaned = normalize_whitespace(&dom.text_content(n));
-        if cleaned.len() < 20 {
+        let summary = ws[n];
+        if summary.len < 20 {
             continue;
         }
         let is_para = tag == "p";
-        let commas = cleaned.bytes().filter(|&b| b == b',').count() as i64;
-        let len_pts = ((cleaned.len() as i64) / 80).min(5);
+        let commas = summary.commas as i64;
+        let len_pts = ((summary.len as i64) / 80).min(5);
         let base_pts = if is_para { 4 } else { 2 } + commas + len_pts;
 
         if let Some(p) = element_parent(dom, n) {
-            add_score(dom, &mut scores, p, base_pts, usize::from(is_para));
+            add_score(dom, &mut scores, &mut score_idx, p, base_pts, usize::from(is_para));
             if let Some(g) = element_parent(dom, p) {
-                add_score(dom, &mut scores, g, base_pts / 2, usize::from(is_para));
+                add_score(dom, &mut scores, &mut score_idx, g, base_pts / 2, usize::from(is_para));
             }
         }
     }
@@ -174,8 +340,8 @@ pub fn extract_reader_article_from_dom(dom: &Dom) -> Option<ReaderArticle> {
     // Also seed semantic <article> / <main> containers directly in case prose is
     // structured with headings/quotes/code/lists rather than only <p> tags.
     for &n in &all {
-        if matches!(dom.tag(n), Some("article" | "main")) && !is_inside_boilerplate(dom, n) {
-            add_score(dom, &mut scores, n, 15, 0);
+        if (bp_flags[n] & 2) == 0 && matches!(dom.tag(n), Some("article" | "main")) {
+            add_score(dom, &mut scores, &mut score_idx, n, 15, 0);
         }
     }
 
@@ -185,7 +351,10 @@ pub fn extract_reader_article_from_dom(dom: &Dom) -> Option<ReaderArticle> {
 
     // Adjust each candidate score by text density, paragraph count bonus, and link density penalty.
     for (node, score, para_count) in scores.iter_mut() {
-        let (text_chars, link_chars, tag_count) = container_metrics(dom, *node);
+        let m = metrics[*node];
+        let text_chars = m.text_chars;
+        let link_chars = m.link_chars;
+        let tag_count = m.tag_count;
         if text_chars < 60 {
             *score = i64::MIN / 4;
             continue;
@@ -218,29 +387,33 @@ pub fn extract_reader_article_from_dom(dom: &Dom) -> Option<ReaderArticle> {
         return None;
     }
 
-    // Gather sibling containers that also score strongly (split-section articles).
-    let mut parts = alloc::vec![best_node];
+    // Gather sibling containers that also score strongly (split-section articles),
+    // already in document order via `element_children(parent)` + O(1) `score_idx`.
+    let mut parts = Vec::new();
     if let Some(parent) = element_parent(dom, best_node) {
         if !matches!(dom.tag(best_node), Some("article" | "main" | "body")) {
             let threshold = (best_score / 4).max(12);
             for sib in dom.element_children(parent) {
-                if sib == best_node || is_boilerplate(dom, sib) {
+                if sib == best_node {
+                    parts.push(best_node);
                     continue;
                 }
-                if scores
-                    .iter()
-                    .any(|&(m, s, _)| m == sib && s >= threshold)
-                {
+                if (bp_flags[sib] & 1) != 0 {
+                    continue;
+                }
+                let sidx = score_idx[sib];
+                if sidx != u32::MAX && scores[sidx as usize].1 >= threshold {
                     parts.push(sib);
                 }
             }
-            let order: Vec<NodeId> = dom.element_children(parent).collect();
-            parts.sort_by_key(|n| order.iter().position(|m| m == n).unwrap_or(usize::MAX));
         }
     }
+    if parts.is_empty() {
+        parts.push(best_node);
+    }
 
-    let title = extract_title(dom, &all);
-    let byline = extract_byline(dom, &all);
+    let title = extract_title(dom, &all, &bp_flags);
+    let byline = extract_byline(dom, &all, &bp_flags);
 
     let mut blocks = Vec::new();
     if !title.is_empty() {
@@ -249,7 +422,7 @@ pub fn extract_reader_article_from_dom(dom: &Dom) -> Option<ReaderArticle> {
 
     let mut body_words = 0usize;
     for part in parts {
-        collect_blocks(dom, part, &title, &mut blocks, &mut body_words);
+        collect_blocks(dom, part, &bp_flags, &title, &mut blocks, &mut body_words);
     }
 
     if body_words < MIN_ARTICLE_WORDS {
@@ -267,72 +440,239 @@ pub fn extract_reader_article_from_dom(dom: &Dom) -> Option<ReaderArticle> {
     })
 }
 
+#[inline]
 fn add_score(
     dom: &Dom,
     scores: &mut Vec<(NodeId, i64, usize)>,
+    score_idx: &mut [u32],
     node: NodeId,
     pts: i64,
     paras: usize,
 ) {
-    if let Some(entry) = scores.iter_mut().find(|(id, _, _)| *id == node) {
+    let idx = score_idx[node];
+    if idx != u32::MAX {
+        let entry = &mut scores[idx as usize];
         entry.1 += pts;
         entry.2 += paras;
     } else {
+        score_idx[node] = scores.len() as u32;
         scores.push((node, pts + semantic_weight(dom, node), paras));
     }
 }
 
+#[inline]
 fn element_parent(dom: &Dom, n: NodeId) -> Option<NodeId> {
     dom.nodes[n]
         .parent
         .filter(|&p| matches!(dom.nodes[p].kind, Kind::Element { .. }))
 }
 
-fn class_and_id_lower(dom: &Dom, n: NodeId) -> String {
-    let mut s = String::new();
-    if let Some(c) = dom.attr(n, "class") {
-        s.push_str(c);
-    }
-    if let Some(id) = dom.attr(n, "id") {
-        if !s.is_empty() {
-            s.push(' ');
-        }
-        s.push_str(id);
-    }
-    s.to_ascii_lowercase()
-}
-
+#[inline]
 fn split_tokens(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|t| !t.is_empty())
 }
 
-fn has_bad_hint(lower: &str) -> bool {
-    if BAD_SUBSTRINGS.iter().any(|sub| lower.contains(sub)) {
-        return true;
+#[inline]
+fn contains_ascii_ci_lower(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 || haystack.len() < nlen {
+        return false;
     }
-    split_tokens(lower).any(|tok| BAD_TOKENS.contains(&tok))
+    let first = needle_lower[0];
+    let first_alpha = first.is_ascii_lowercase();
+    let limit = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        let b = haystack[i];
+        let ok = if first_alpha {
+            (b | 0x20) == first
+        } else {
+            b == first
+        };
+        if ok {
+            let mut j = 1;
+            while j < nlen {
+                let nc = needle_lower[j];
+                let hb = haystack[i + j];
+                let eq = if nc.is_ascii_lowercase() {
+                    (hb | 0x20) == nc
+                } else {
+                    hb == nc
+                };
+                if !eq {
+                    break;
+                }
+                j += 1;
+            }
+            if j == nlen {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
-fn has_good_hint(lower: &str) -> bool {
-    split_tokens(lower).any(|tok| GOOD_TOKENS.contains(&tok))
+#[inline]
+fn is_bad_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 13 {
+        return false;
+    }
+    match bytes[0].to_ascii_lowercase() {
+        b'a' => {
+            tok.eq_ignore_ascii_case("ad")
+                || tok.eq_ignore_ascii_case("ads")
+                || tok.eq_ignore_ascii_case("adv")
+                || tok.eq_ignore_ascii_case("advert")
+                || tok.eq_ignore_ascii_case("advertisement")
+                || tok.eq_ignore_ascii_case("adslot")
+                || tok.eq_ignore_ascii_case("adbox")
+        }
+        b'b' => {
+            tok.eq_ignore_ascii_case("banner")
+                || tok.eq_ignore_ascii_case("breadcrumb")
+                || tok.eq_ignore_ascii_case("breadcrumbs")
+        }
+        b'c' => {
+            tok.eq_ignore_ascii_case("comment")
+                || tok.eq_ignore_ascii_case("comments")
+                || tok.eq_ignore_ascii_case("cookie")
+                || tok.eq_ignore_ascii_case("consent")
+        }
+        b'd' => tok.eq_ignore_ascii_case("disqus"),
+        b'f' => tok.eq_ignore_ascii_case("footer") || tok.eq_ignore_ascii_case("footnote"),
+        b'h' => tok.eq_ignore_ascii_case("header"),
+        b'm' => {
+            tok.eq_ignore_ascii_case("masthead")
+                || tok.eq_ignore_ascii_case("menu")
+                || tok.eq_ignore_ascii_case("modal")
+        }
+        b'n' => {
+            tok.eq_ignore_ascii_case("nav")
+                || tok.eq_ignore_ascii_case("navbar")
+                || tok.eq_ignore_ascii_case("navigation")
+                || tok.eq_ignore_ascii_case("newsletter")
+        }
+        b'o' => tok.eq_ignore_ascii_case("outbrain"),
+        b'p' => {
+            tok.eq_ignore_ascii_case("promo")
+                || tok.eq_ignore_ascii_case("popup")
+                || tok.eq_ignore_ascii_case("paywall")
+        }
+        b'r' => tok.eq_ignore_ascii_case("related") || tok.eq_ignore_ascii_case("recommended"),
+        b's' => {
+            tok.eq_ignore_ascii_case("sidebar")
+                || tok.eq_ignore_ascii_case("sidenav")
+                || tok.eq_ignore_ascii_case("share")
+                || tok.eq_ignore_ascii_case("social")
+                || tok.eq_ignore_ascii_case("sponsor")
+                || tok.eq_ignore_ascii_case("sponsored")
+                || tok.eq_ignore_ascii_case("subscribe")
+        }
+        b't' => tok.eq_ignore_ascii_case("taboola") || tok.eq_ignore_ascii_case("toolbar"),
+        b'w' => tok.eq_ignore_ascii_case("widget"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_good_token(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    if bytes.len() < 4 || bytes.len() > 8 {
+        return false;
+    }
+    match bytes[0].to_ascii_lowercase() {
+        b'a' => tok.eq_ignore_ascii_case("article"),
+        b'b' => tok.eq_ignore_ascii_case("body") || tok.eq_ignore_ascii_case("blog"),
+        b'c' => tok.eq_ignore_ascii_case("content"),
+        b'e' => tok.eq_ignore_ascii_case("entry"),
+        b'm' => tok.eq_ignore_ascii_case("main") || tok.eq_ignore_ascii_case("markdown"),
+        b'p' => {
+            tok.eq_ignore_ascii_case("page")
+                || tok.eq_ignore_ascii_case("post")
+                || tok.eq_ignore_ascii_case("prose")
+        }
+        b'r' => tok.eq_ignore_ascii_case("readable"),
+        b's' => tok.eq_ignore_ascii_case("story"),
+        b't' => tok.eq_ignore_ascii_case("text"),
+        _ => false,
+    }
+}
+
+#[inline]
+fn str_has_bad_hint(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.contains(&b'-')
+        && BAD_SUBSTRINGS
+            .iter()
+            .any(|sub| contains_ascii_ci_lower(bytes, sub))
+    {
+        return true;
+    }
+    split_tokens(s).any(is_bad_token)
+}
+
+#[inline]
+fn str_has_good_hint(s: &str) -> bool {
+    split_tokens(s).any(is_good_token)
+}
+
+#[inline]
+fn is_strip_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "script"
+            | "style"
+            | "noscript"
+            | "nav"
+            | "header"
+            | "footer"
+            | "aside"
+            | "form"
+            | "button"
+            | "iframe"
+            | "svg"
+            | "template"
+            | "select"
+            | "input"
+            | "textarea"
+            | "canvas"
+            | "dialog"
+    )
 }
 
 fn semantic_weight(dom: &Dom, n: NodeId) -> i64 {
-    let mut w = match dom.tag(n) {
-        Some("article") => 35,
-        Some("main") => 30,
-        Some("section") => 10,
-        Some("div") => 5,
-        Some("ul") | Some("ol") | Some("table") => -5,
+    let Kind::Element { tag, attrs } = &dom.nodes[n].kind else {
+        return 0;
+    };
+    let mut w = match tag.as_str() {
+        "article" => 35,
+        "main" => 30,
+        "section" => 10,
+        "div" => 5,
+        "ul" | "ol" | "table" => -5,
         _ => 0,
     };
-    let lower = class_and_id_lower(dom, n);
-    if !lower.is_empty() {
-        if has_good_hint(&lower) {
+    let mut class_val: Option<&str> = None;
+    let mut id_val: Option<&str> = None;
+    for (k, v) in attrs {
+        if class_val.is_none() && k == "class" {
+            class_val = Some(v.as_str());
+        } else if id_val.is_none() && k == "id" {
+            id_val = Some(v.as_str());
+        }
+    }
+    if class_val.is_some() || id_val.is_some() {
+        let has_good = class_val.is_some_and(str_has_good_hint)
+            || id_val.is_some_and(str_has_good_hint);
+        let has_bad = class_val.is_some_and(str_has_bad_hint)
+            || id_val.is_some_and(str_has_bad_hint);
+        if has_good {
             w += 25;
         }
-        if has_bad_hint(&lower) {
+        if has_bad {
             w -= 30;
         }
     }
@@ -340,108 +680,112 @@ fn semantic_weight(dom: &Dom, n: NodeId) -> i64 {
 }
 
 fn is_hidden_style(style: &str) -> bool {
-    let compact: String = style
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .map(|b| b.to_ascii_lowercase() as char)
-        .collect();
-    compact.contains("display:none") || compact.contains("visibility:hidden")
+    const D_NONE: &[u8] = b"display:none";
+    const V_HIDDEN: &[u8] = b"visibility:hidden";
+    let mut d = 0usize;
+    let mut v = 0usize;
+    for &raw in style.as_bytes() {
+        if raw.is_ascii_whitespace() {
+            continue;
+        }
+        let b = raw.to_ascii_lowercase();
+        if b == D_NONE[d] {
+            d += 1;
+            if d == D_NONE.len() {
+                return true;
+            }
+        } else {
+            d = usize::from(b == D_NONE[0]);
+        }
+        if b == V_HIDDEN[v] {
+            v += 1;
+            if v == V_HIDDEN.len() {
+                return true;
+            }
+        } else {
+            v = usize::from(b == V_HIDDEN[0]);
+        }
+    }
+    false
 }
 
-fn is_boilerplate(dom: &Dom, n: NodeId) -> bool {
-    let Some(tag) = dom.tag(n) else {
+fn is_boilerplate_node(dom: &Dom, n: NodeId) -> bool {
+    let Kind::Element { tag, attrs } = &dom.nodes[n].kind else {
         return false;
     };
-    if STRIP_TAGS.contains(&tag) {
+    let tag_s = tag.as_str();
+    if is_strip_tag(tag_s) {
         return true;
     }
-    if dom.attr(n, "hidden").is_some() || dom.attr(n, "aria-hidden") == Some("true") {
+    let mut has_hidden = false;
+    let mut aria_hidden: Option<&str> = None;
+    let mut role: Option<&str> = None;
+    let mut style: Option<&str> = None;
+    let mut class_val: Option<&str> = None;
+    let mut id_val: Option<&str> = None;
+    for (k, v) in attrs {
+        match k.as_str() {
+            "hidden" => {
+                has_hidden = true;
+            }
+            "aria-hidden" if aria_hidden.is_none() => {
+                aria_hidden = Some(v.as_str());
+            }
+            "role" if role.is_none() => {
+                role = Some(v.as_str());
+            }
+            "style" if style.is_none() => {
+                style = Some(v.as_str());
+            }
+            "class" if class_val.is_none() => {
+                class_val = Some(v.as_str());
+            }
+            "id" if id_val.is_none() => {
+                id_val = Some(v.as_str());
+            }
+            _ => {}
+        }
+    }
+    if has_hidden || aria_hidden == Some("true") {
         return true;
     }
-    if let Some(role) = dom.attr(n, "role") {
-        let r = role.to_ascii_lowercase();
-        if matches!(
-            r.as_str(),
-            "navigation" | "banner" | "contentinfo" | "complementary" | "search" | "dialog"
-        ) {
+    if let Some(r) = role {
+        if r.eq_ignore_ascii_case("navigation")
+            || r.eq_ignore_ascii_case("banner")
+            || r.eq_ignore_ascii_case("contentinfo")
+            || r.eq_ignore_ascii_case("complementary")
+            || r.eq_ignore_ascii_case("search")
+            || r.eq_ignore_ascii_case("dialog")
+        {
             return true;
         }
     }
-    if let Some(style) = dom.attr(n, "style") {
-        if is_hidden_style(style) {
+    if let Some(st) = style {
+        if is_hidden_style(st) {
             return true;
         }
     }
-    if matches!(tag, "html" | "body" | "article" | "main") {
+    if matches!(tag_s, "html" | "body" | "article" | "main") {
         return false;
     }
-    let lower = class_and_id_lower(dom, n);
-    !lower.is_empty() && has_bad_hint(&lower) && !has_good_hint(&lower)
-}
-
-fn is_inside_boilerplate(dom: &Dom, mut n: NodeId) -> bool {
-    loop {
-        if is_boilerplate(dom, n) {
-            return true;
-        }
-        match element_parent(dom, n) {
-            Some(p) => n = p,
-            None => return false,
-        }
+    let has_bad =
+        class_val.is_some_and(str_has_bad_hint) || id_val.is_some_and(str_has_bad_hint);
+    if !has_bad {
+        return false;
     }
+    let has_good =
+        class_val.is_some_and(str_has_good_hint) || id_val.is_some_and(str_has_good_hint);
+    !has_good
 }
 
-/// Computes `(non_boilerplate_text_chars, link_text_chars, element_tag_count)` under `root`.
-fn container_metrics(dom: &Dom, root: NodeId) -> (usize, usize, usize) {
-    let mut text_chars = 0usize;
-    let mut link_chars = 0usize;
-    let mut tag_count = 0usize;
-    walk_metrics(dom, root, false, &mut text_chars, &mut link_chars, &mut tag_count);
-    (text_chars, link_chars, tag_count)
-}
-
-fn walk_metrics(
-    dom: &Dom,
-    n: NodeId,
-    in_link: bool,
-    text_chars: &mut usize,
-    link_chars: &mut usize,
-    tag_count: &mut usize,
-) {
-    match &dom.nodes[n].kind {
-        Kind::Element { tag, .. } => {
-            if is_boilerplate(dom, n) {
-                return;
-            }
-            *tag_count += 1;
-            let now_link = in_link || tag == "a";
-            for &c in &dom.nodes[n].children {
-                walk_metrics(dom, c, now_link, text_chars, link_chars, tag_count);
-            }
-        }
-        Kind::Text(t) => {
-            let len = normalize_whitespace(t).len();
-            *text_chars += len;
-            if in_link {
-                *link_chars += len;
-            }
-        }
-        Kind::Document => {
-            for &c in &dom.nodes[n].children {
-                walk_metrics(dom, c, in_link, text_chars, link_chars, tag_count);
-            }
-        }
-    }
-}
-
-fn extract_title(dom: &Dom, all: &[NodeId]) -> String {
+fn extract_title(dom: &Dom, all: &[NodeId], bp_flags: &[u8]) -> String {
     // Prefer an <h1> outside boilerplate, then <meta property="og:title">, then <title>.
     if let Some(h1) = all
         .iter()
         .copied()
-        .find(|&n| dom.tag(n) == Some("h1") && !is_inside_boilerplate(dom, n))
+        .find(|&n| (bp_flags[n] & 2) == 0 && dom.tag(n) == Some("h1"))
     {
-        let t = normalize_whitespace(&visible_text(dom, h1));
+        let (t, _) = visible_text_normalized(dom, h1, bp_flags);
         if !t.is_empty() {
             return t;
         }
@@ -471,7 +815,11 @@ fn extract_title(dom: &Dom, all: &[NodeId]) -> String {
     String::new()
 }
 
-fn extract_byline(dom: &Dom, all: &[NodeId]) -> Option<String> {
+fn has_byline_token(s: &str) -> bool {
+    split_tokens(s).any(|t| t.eq_ignore_ascii_case("byline") || t.eq_ignore_ascii_case("author"))
+}
+
+fn extract_byline(dom: &Dom, all: &[NodeId], bp_flags: &[u8]) -> Option<String> {
     for &n in all {
         if dom.tag(n) == Some("meta") {
             let is_author = dom
@@ -489,12 +837,23 @@ fn extract_byline(dom: &Dom, all: &[NodeId]) -> Option<String> {
         }
     }
     for &n in all {
-        if dom.tag(n).is_none() || is_inside_boilerplate(dom, n) {
+        if (bp_flags[n] & 2) != 0 {
             continue;
         }
-        let lower = class_and_id_lower(dom, n);
-        if split_tokens(&lower).any(|t| matches!(t, "byline" | "author")) {
-            let t = normalize_whitespace(&visible_text(dom, n));
+        let Kind::Element { attrs, .. } = &dom.nodes[n].kind else {
+            continue;
+        };
+        let mut class_val: Option<&str> = None;
+        let mut id_val: Option<&str> = None;
+        for (k, v) in attrs {
+            if class_val.is_none() && k == "class" {
+                class_val = Some(v.as_str());
+            } else if id_val.is_none() && k == "id" {
+                id_val = Some(v.as_str());
+            }
+        }
+        if class_val.is_some_and(has_byline_token) || id_val.is_some_and(has_byline_token) {
+            let (t, _) = visible_text_normalized(dom, n, bp_flags);
             if !t.is_empty() && t.len() <= 120 {
                 return Some(t);
             }
@@ -506,18 +865,19 @@ fn extract_byline(dom: &Dom, all: &[NodeId]) -> Option<String> {
 fn collect_blocks(
     dom: &Dom,
     n: NodeId,
+    bp_flags: &[u8],
     article_title: &str,
     blocks: &mut Vec<ReaderBlock>,
     words: &mut usize,
 ) {
     match &dom.nodes[n].kind {
         Kind::Element { tag, .. } => {
-            if is_boilerplate(dom, n) {
+            if (bp_flags[n] & 1) != 0 {
                 return;
             }
             match tag.as_str() {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    let text = normalize_whitespace(&visible_text(dom, n));
+                    let (text, wc) = visible_text_normalized(dom, n, bp_flags);
                     if text.is_empty() {
                         return;
                     }
@@ -526,40 +886,40 @@ fn collect_blocks(
                         return;
                     }
                     let level = tag.as_bytes()[1].saturating_sub(b'0').clamp(1, 6);
-                    *words += count_words(&text);
+                    *words += wc;
                     blocks.push(ReaderBlock::Heading { level, text });
                 }
                 "p" => {
-                    let text = normalize_whitespace(&visible_text(dom, n));
+                    let (text, wc) = visible_text_normalized(dom, n, bp_flags);
                     if !text.is_empty() {
-                        *words += count_words(&text);
+                        *words += wc;
                         blocks.push(ReaderBlock::Paragraph(text));
                     }
                 }
                 "blockquote" => {
-                    let text = normalize_whitespace(&visible_text(dom, n));
+                    let (text, wc) = visible_text_normalized(dom, n, bp_flags);
                     if !text.is_empty() {
-                        *words += count_words(&text);
+                        *words += wc;
                         blocks.push(ReaderBlock::Quote(text));
                     }
                 }
                 "pre" => {
-                    let code = normalize_code(&raw_visible_text(dom, n));
+                    let code = normalize_code(&raw_visible_text(dom, n, bp_flags));
                     if !code.is_empty() {
                         *words += count_words(&code);
                         blocks.push(ReaderBlock::Code(code));
                     }
                 }
                 "li" => {
-                    let text = normalize_whitespace(&visible_text(dom, n));
+                    let (text, wc) = visible_text_normalized(dom, n, bp_flags);
                     if !text.is_empty() {
-                        *words += count_words(&text);
+                        *words += wc;
                         blocks.push(ReaderBlock::ListItem(text));
                     }
                 }
                 _ => {
                     for &c in &dom.nodes[n].children {
-                        collect_blocks(dom, c, article_title, blocks, words);
+                        collect_blocks(dom, c, bp_flags, article_title, blocks, words);
                     }
                 }
             }
@@ -573,53 +933,95 @@ fn collect_blocks(
         }
         Kind::Document => {
             for &c in &dom.nodes[n].children {
-                collect_blocks(dom, c, article_title, blocks, words);
+                collect_blocks(dom, c, bp_flags, article_title, blocks, words);
             }
         }
     }
 }
 
-/// Collects text from non-boilerplate descendants of `n`.
-fn visible_text(dom: &Dom, n: NodeId) -> String {
+/// Collects whitespace-normalized text and word count from non-boilerplate descendants
+/// of `n` in a single allocation, preserving exact `<br>` and text-boundary semantics.
+fn visible_text_normalized(dom: &Dom, n: NodeId, bp_flags: &[u8]) -> (String, usize) {
     let mut out = String::new();
-    collect_visible_text(dom, n, &mut out);
-    out
+    let mut pending_space = false;
+    let mut word_count = 0usize;
+    collect_visible_normalized(dom, n, bp_flags, &mut out, &mut pending_space, &mut word_count);
+    (out, word_count)
 }
 
-fn collect_visible_text(dom: &Dom, n: NodeId, out: &mut String) {
+fn collect_visible_normalized(
+    dom: &Dom,
+    n: NodeId,
+    bp_flags: &[u8],
+    out: &mut String,
+    pending_space: &mut bool,
+    word_count: &mut usize,
+) {
     match &dom.nodes[n].kind {
         Kind::Element { tag, .. } => {
-            if is_boilerplate(dom, n) {
+            if (bp_flags[n] & 1) != 0 {
                 return;
             }
             if tag == "br" {
-                out.push(' ');
+                if !out.is_empty() {
+                    *pending_space = true;
+                }
                 return;
             }
             for &c in &dom.nodes[n].children {
-                collect_visible_text(dom, c, out);
+                collect_visible_normalized(dom, c, bp_flags, out, pending_space, word_count);
             }
         }
-        Kind::Text(t) => out.push_str(t),
+        Kind::Text(t) => {
+            if t.is_empty() {
+                return;
+            }
+            let mut chars = t.char_indices().peekable();
+            while let Some((start, ch)) = chars.next() {
+                if ch.is_whitespace() {
+                    if !out.is_empty() {
+                        *pending_space = true;
+                    }
+                    continue;
+                }
+                // Consume a contiguous non-whitespace run in one slice copy.
+                let mut end = start + ch.len_utf8();
+                while let Some(&(idx, next_ch)) = chars.peek() {
+                    if next_ch.is_whitespace() {
+                        break;
+                    }
+                    end = idx + next_ch.len_utf8();
+                    chars.next();
+                }
+                if *pending_space {
+                    out.push(' ');
+                    *pending_space = false;
+                    *word_count += 1;
+                } else if out.is_empty() {
+                    *word_count += 1;
+                }
+                out.push_str(&t[start..end]);
+            }
+        }
         Kind::Document => {
             for &c in &dom.nodes[n].children {
-                collect_visible_text(dom, c, out);
+                collect_visible_normalized(dom, c, bp_flags, out, pending_space, word_count);
             }
         }
     }
 }
 
 /// Collects raw text (preserving newlines/spaces for `<pre>` code blocks) skipping boilerplate.
-fn raw_visible_text(dom: &Dom, n: NodeId) -> String {
+fn raw_visible_text(dom: &Dom, n: NodeId, bp_flags: &[u8]) -> String {
     let mut out = String::new();
-    collect_raw_text(dom, n, &mut out);
+    collect_raw_text(dom, n, bp_flags, &mut out);
     out
 }
 
-fn collect_raw_text(dom: &Dom, n: NodeId, out: &mut String) {
+fn collect_raw_text(dom: &Dom, n: NodeId, bp_flags: &[u8], out: &mut String) {
     match &dom.nodes[n].kind {
         Kind::Element { tag, .. } => {
-            if is_boilerplate(dom, n) {
+            if (bp_flags[n] & 1) != 0 {
                 return;
             }
             if tag == "br" {
@@ -627,13 +1029,13 @@ fn collect_raw_text(dom: &Dom, n: NodeId, out: &mut String) {
                 return;
             }
             for &c in &dom.nodes[n].children {
-                collect_raw_text(dom, c, out);
+                collect_raw_text(dom, c, bp_flags, out);
             }
         }
         Kind::Text(t) => out.push_str(t),
         Kind::Document => {
             for &c in &dom.nodes[n].children {
-                collect_raw_text(dom, c, out);
+                collect_raw_text(dom, c, bp_flags, out);
             }
         }
     }

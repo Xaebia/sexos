@@ -6,13 +6,13 @@
 //!
 //! * may this request go out? ([`Engine::check`]): network filters (`||ads.example^`,
 //!   `/banner/*$image,third-party`, `@@` exceptions, `$domain=`, `$important`), found
-//!   through an open-addressed load-balanced token index with zero per-request heap
-//!   allocations on the hot path;
+//!   through a dedicated pure-domain suffix index + open-addressed load-balanced token
+//!   index, fronted by adaptive L1-resident blocked Bloom filters and zero-alloc scanning;
 //! * what should a page hide? ([`Engine::hidden_for`], [`Engine::css_for`],
 //!   [`Engine::hidden`], [`Engine::css`]): element hiding (`##.ad-slot`,
 //!   `example.com##.promo`, `#@#` exceptions). Generic selectors are indexed in flat
-//!   open-addressed class and id maps backed by a contiguous arena, so only selectors
-//!   matching the page's active classes and ids are emitted.
+//!   open-addressed class and id maps backed by a contiguous arena and blocked Bloom
+//!   filters, so only selectors matching the page's active classes and ids are emitted.
 //!
 //! Kaleidoscope uses it for every request a page makes, Qupid for the media requests
 //! it makes. Both own their lists and settings; this crate only decides.
@@ -58,12 +58,24 @@ impl Kind {
     /// A guess from the address alone, for a request whose purpose the caller doesn't
     /// know: its file extension, else [`Kind::Other`].
     pub fn guess(url: &str) -> Kind {
-        let path = url.split(['?', '#']).next().unwrap_or(url);
-        let last = path.rsplit('/').next().unwrap_or("");
-        let ext = match last.rfind('.') { Some(i) => &last[i + 1..], None => return Kind::Other };
+        let bytes = url.as_bytes();
+        let end = bytes.iter().position(|&b| b == b'?' || b == b'#').unwrap_or(bytes.len());
+        let mut dot = None;
+        let mut i = end;
+        while i > 0 {
+            i -= 1;
+            let b = bytes[i];
+            if b == b'/' { break; }
+            if b == b'.' {
+                dot = Some(i + 1);
+                break;
+            }
+        }
+        let Some(ext_start) = dot else { return Kind::Other };
+        let ext = &bytes[ext_start..end];
         let mut low = [0u8; 8];
-        if ext.len() > low.len() { return Kind::Other; }
-        for (d, s) in low.iter_mut().zip(ext.bytes()) { *d = s.to_ascii_lowercase(); }
+        if ext.is_empty() || ext.len() > low.len() { return Kind::Other; }
+        for (d, &s) in low.iter_mut().zip(ext) { *d = s.to_ascii_lowercase(); }
         match &low[..ext.len()] {
             b"js" | b"mjs" => Kind::Script,
             b"css" => Kind::Stylesheet,
@@ -109,69 +121,243 @@ impl Verdict {
     pub fn blocked(self) -> bool { matches!(self, Verdict::Block(_)) }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MatchMode {
-    /// `||domain.tld^` (case-insensitive host suffix match, `pattern` omits trailing `^`).
-    PureDomain,
-    /// Unanchored literal substring (case-insensitive, no `*` or `^`).
-    PureSubstr,
-    /// General ABP wildcard/anchor glob.
-    Glob,
-}
+const FLAG_HOST_ANCHOR: u16 = 1 << 0;
+const FLAG_START_ANCHOR: u16 = 1 << 1;
+const FLAG_END_ANCHOR: u16 = 1 << 2;
+const FLAG_MATCH_CASE: u16 = 1 << 3;
+const FLAG_EXCEPTION: u16 = 1 << 4;
+const FLAG_IMPORTANT: u16 = 1 << 5;
+const FLAG_DEAD: u16 = 1 << 6;
+const FLAG_DOCUMENT: u16 = 1 << 7;
+const FLAG_ELEMHIDE: u16 = 1 << 8;
+const FLAG_GENERICHIDE: u16 = 1 << 9;
+/// `third`: 0 = None, 1 = Some(false), 2 = Some(true).
+const FLAG_THIRD_SHIFT: u16 = 10;
+const FLAG_THIRD_MASK: u16 = 0b11 << FLAG_THIRD_SHIFT;
+/// `MatchMode`: 0 = PureDomain, 1 = PureSubstr, 2 = HostPrefix, 3 = Glob.
+const FLAG_MODE_SHIFT: u16 = 12;
+const FLAG_MODE_MASK: u16 = 0b11 << FLAG_MODE_SHIFT;
+/// Rule is stored in `domain_index` / `doc_domain_index` (for targeted badfilter cleanup).
+const FLAG_IN_DOMAIN_IDX: u16 = 1 << 14;
 
-/// One network filter.
+const MODE_PURE_DOMAIN: u16 = 0 << FLAG_MODE_SHIFT;
+const MODE_PURE_SUBSTR: u16 = 1 << FLAG_MODE_SHIFT;
+const MODE_HOST_PREFIX: u16 = 2 << FLAG_MODE_SHIFT;
+const MODE_GLOB: u16 = 3 << FLAG_MODE_SHIFT;
+
+const NO_DOMAINS: u32 = u32::MAX;
+
+/// Compact 24-byte arena-backed network filter (zero per-rule heap allocations).
+#[derive(Clone, Copy)]
 struct Net {
-    /// Pattern bytes, lower-case unless `match_case`. `*` any run, `^` a separator.
-    /// When `mode == MatchMode::PureDomain`, holds the bare domain bytes (without trailing `^`).
-    pattern: Vec<u8>,
-    mode: MatchMode,
-    host_anchor: bool,
-    start_anchor: bool,
-    end_anchor: bool,
-    match_case: bool,
-    exception: bool,
-    important: bool,
-    dead: bool,
-    kinds: u16,
-    /// `Some(true)`: third-party requests only; `Some(false)`: first-party only.
-    third: Option<bool>,
-    domains: Domains,
-    /// `$to=`: the request's own host must be (or not be) one of these.
-    to: Domains,
-    /// Exceptions only: `$document`, `$elemhide`, `$generichide`.
-    document: bool,
-    elemhide: bool,
-    generichide: bool,
+    /// Span inside `Engine::pattern_arena`.
+    /// When mode is `MODE_PURE_DOMAIN`, holds the bare domain bytes (without trailing `^`).
+    pat: Span,
     /// Where the filter text is kept, for [`Engine::filter_text`].
     text: u32,
+    /// Index into `Engine::domain_store`, or `NO_DOMAINS`.
+    domains_idx: u32,
+    /// `$to=`: index into `Engine::domain_store`, or `NO_DOMAINS`.
+    to_idx: u32,
+    kinds: u16,
+    flags: u16,
 }
 
-/// A `domain=`/cosmetic domain list: the filter applies on these sites and not those.
-#[derive(Default)]
-struct Domains { on: Vec<String>, off: Vec<String> }
+impl Net {
+    #[inline(always)] fn host_anchor(self) -> bool { self.flags & FLAG_HOST_ANCHOR != 0 }
+    #[inline(always)] fn start_anchor(self) -> bool { self.flags & FLAG_START_ANCHOR != 0 }
+    #[inline(always)] fn end_anchor(self) -> bool { self.flags & FLAG_END_ANCHOR != 0 }
+    #[inline(always)] fn match_case(self) -> bool { self.flags & FLAG_MATCH_CASE != 0 }
+    #[inline(always)] fn exception(self) -> bool { self.flags & FLAG_EXCEPTION != 0 }
+    #[inline(always)] fn important(self) -> bool { self.flags & FLAG_IMPORTANT != 0 }
+    #[inline(always)] fn dead(self) -> bool { self.flags & FLAG_DEAD != 0 }
+    #[inline(always)] fn document(self) -> bool { self.flags & FLAG_DOCUMENT != 0 }
+    #[inline(always)] fn elemhide(self) -> bool { self.flags & FLAG_ELEMHIDE != 0 }
+    #[inline(always)] fn generichide(self) -> bool { self.flags & FLAG_GENERICHIDE != 0 }
+    #[inline(always)] fn in_domain_idx(self) -> bool { self.flags & FLAG_IN_DOMAIN_IDX != 0 }
+    #[inline(always)] fn mode(self) -> u16 { self.flags & FLAG_MODE_MASK }
+    #[inline(always)]
+    fn third(self) -> Option<bool> {
+        match (self.flags & FLAG_THIRD_MASK) >> FLAG_THIRD_SHIFT {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    fn set_third(&mut self, v: bool) {
+        self.flags = (self.flags & !FLAG_THIRD_MASK) | (if v { 2 } else { 1 } << FLAG_THIRD_SHIFT);
+    }
+    #[inline(always)]
+    fn set_mode(&mut self, m: u16) {
+        self.flags = (self.flags & !FLAG_MODE_MASK) | m;
+    }
+}
 
-impl Domains {
-    fn parse(list: &str, sep: char) -> Domains {
-        let mut d = Domains::default();
-        for e in list.split(sep).map(str::trim).filter(|e| !e.is_empty()) {
-            match e.strip_prefix('~') {
-                Some(n) if !n.is_empty() => d.off.push(n.to_ascii_lowercase()),
-                None => d.on.push(e.to_ascii_lowercase()),
-                _ => {}
+/// Arena-backed `domain=`/cosmetic domain list: zero per-rule or per-domain heap allocations.
+#[derive(Clone, Copy, Default)]
+struct DomainSet {
+    on_start: u32,
+    on_len: u32,
+    off_start: u32,
+    off_len: u32,
+}
+
+#[derive(Default)]
+struct DomainStore {
+    arena: String,
+    spans: Vec<Span>,
+    sets: Vec<DomainSet>,
+}
+
+impl DomainStore {
+    #[inline]
+    fn reserve_hint(&mut self, est_domains: usize) {
+        self.arena.reserve(est_domains * 16);
+        self.spans.reserve(est_domains);
+        self.sets.reserve(est_domains);
+    }
+
+    #[inline]
+    fn checkpoint(&self) -> (usize, usize, usize) {
+        (self.arena.len(), self.spans.len(), self.sets.len())
+    }
+
+    #[inline]
+    fn rollback(&mut self, ckpt: (usize, usize, usize)) {
+        self.arena.truncate(ckpt.0);
+        self.spans.truncate(ckpt.1);
+        self.sets.truncate(ckpt.2);
+    }
+
+    fn parse(&mut self, list: &str, sep: char) -> Option<u32> {
+        // Fast path: single domain (no separator) — ~85% of cosmetic rules.
+        if !list.contains(sep) {
+            let e = list.trim();
+            if e.is_empty() { return None; }
+            let ckpt = self.checkpoint();
+            if let Some(n) = e.strip_prefix('~') {
+                if n.is_empty() { return None; }
+                let on_start = u32::try_from(self.spans.len()).ok()?;
+                let Some(sp) = push_lower_span(&mut self.arena, n) else {
+                    self.rollback(ckpt);
+                    return None;
+                };
+                self.spans.push(sp);
+                let Ok(idx) = u32::try_from(self.sets.len()) else { self.rollback(ckpt); return None; };
+                if idx == NO_DOMAINS { self.rollback(ckpt); return None; }
+                self.sets.push(DomainSet { on_start, on_len: 0, off_start: on_start, off_len: 1 });
+                return Some(idx);
+            } else {
+                let on_start = u32::try_from(self.spans.len()).ok()?;
+                let Some(sp) = push_lower_span(&mut self.arena, e) else {
+                    self.rollback(ckpt);
+                    return None;
+                };
+                self.spans.push(sp);
+                let Ok(idx) = u32::try_from(self.sets.len()) else { self.rollback(ckpt); return None; };
+                if idx == NO_DOMAINS { self.rollback(ckpt); return None; }
+                self.sets.push(DomainSet { on_start, on_len: 1, off_start: on_start + 1, off_len: 0 });
+                return Some(idx);
             }
         }
-        d
+        let ckpt = self.checkpoint();
+        let on_start = u32::try_from(self.spans.len()).ok()?;
+        let mut on_len = 0u32;
+        let mut off_stack = [""; 8];
+        let mut off_stack_len = 0usize;
+        let mut off_overflow = false;
+        for e in list.split(sep).map(str::trim).filter(|e| !e.is_empty()) {
+            if let Some(n) = e.strip_prefix('~') {
+                if !n.is_empty() {
+                    if off_stack_len < off_stack.len() {
+                        off_stack[off_stack_len] = n;
+                        off_stack_len += 1;
+                    } else {
+                        off_overflow = true;
+                    }
+                }
+            } else {
+                let Some(sp) = push_lower_span(&mut self.arena, e) else {
+                    self.rollback(ckpt);
+                    return None;
+                };
+                self.spans.push(sp);
+                on_len += 1;
+            }
+        }
+        let off_start = u32::try_from(self.spans.len()).ok()?;
+        let mut off_len = 0u32;
+        if !off_overflow {
+            for &n in &off_stack[..off_stack_len] {
+                let Some(sp) = push_lower_span(&mut self.arena, n) else {
+                    self.rollback(ckpt);
+                    return None;
+                };
+                self.spans.push(sp);
+                off_len += 1;
+            }
+        } else {
+            for e in list.split(sep).map(str::trim).filter(|e| !e.is_empty()) {
+                if let Some(n) = e.strip_prefix('~') {
+                    if !n.is_empty() {
+                        let Some(sp) = push_lower_span(&mut self.arena, n) else {
+                            self.rollback(ckpt);
+                            return None;
+                        };
+                        self.spans.push(sp);
+                        off_len += 1;
+                    }
+                }
+            }
+        }
+        if on_len == 0 && off_len == 0 {
+            self.rollback(ckpt);
+            return None;
+        }
+        let Ok(idx) = u32::try_from(self.sets.len()) else {
+            self.rollback(ckpt);
+            return None;
+        };
+        if idx == NO_DOMAINS {
+            self.rollback(ckpt);
+            return None;
+        }
+        self.sets.push(DomainSet { on_start, on_len, off_start, off_len });
+        Some(idx)
     }
+
     #[inline]
-    fn is_empty(&self) -> bool { self.on.is_empty() && self.off.is_empty() }
-    /// Whether a page on `host` is covered.
-    fn applies(&self, host: &str) -> bool {
-        if self.off.iter().any(|d| domain_matches(host, d)) { return false; }
-        self.on.is_empty() || self.on.iter().any(|d| domain_matches(host, d))
+    fn on_spans(&self, idx: u32) -> &[Span] {
+        let s = self.sets[idx as usize];
+        let st = s.on_start as usize;
+        &self.spans[st..st + s.on_len as usize]
+    }
+
+    #[inline]
+    fn applies(&self, idx: u32, host: &str) -> bool {
+        let s = self.sets[idx as usize];
+        let off_st = s.off_start as usize;
+        let off = &self.spans[off_st..off_st + s.off_len as usize];
+        for &sp in off {
+            if domain_matches(host, sp.slice(&self.arena)) {
+                return false;
+            }
+        }
+        if s.on_len == 0 { return true; }
+        let on_st = s.on_start as usize;
+        let on = &self.spans[on_st..on_st + s.on_len as usize];
+        for &sp in on {
+            if domain_matches(host, sp.slice(&self.arena)) {
+                return true;
+            }
+        }
+        false
     }
 }
 
 /// `host` is `d` or below it; `d` ending in `.*` is any public suffix (`google.*`).
+#[inline]
 fn domain_matches(host: &str, d: &str) -> bool {
     if d.is_empty() || host.is_empty() { return false; }
     if let Some(base) = d.strip_suffix(".*") {
@@ -214,7 +400,7 @@ fn exceeds_caret_lit_sep_duality(pattern: &[u8]) -> bool {
     false
 }
 
-/// Byte span inside a contiguous `String` arena.
+/// Byte span inside a contiguous `String` or `Vec<u8>` arena.
 #[derive(Clone, Copy, Default)]
 struct Span {
     start: u32,
@@ -224,6 +410,12 @@ struct Span {
 impl Span {
     #[inline(always)]
     fn slice<'a>(self, arena: &'a str) -> &'a str {
+        let s = self.start as usize;
+        &arena[s..s + self.len as usize]
+    }
+
+    #[inline(always)]
+    fn bytes<'a>(self, arena: &'a [u8]) -> &'a [u8] {
         let s = self.start as usize;
         &arena[s..s + self.len as usize]
     }
@@ -239,12 +431,175 @@ fn push_span(arena: &mut String, text: &str) -> Option<Span> {
 }
 
 #[inline]
-fn hash_exact(bytes: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for &c in bytes {
-        h = (h ^ c as u32).wrapping_mul(0x0100_0193);
+fn push_lower_span(arena: &mut String, text: &str) -> Option<Span> {
+    let start = u32::try_from(arena.len()).ok()?;
+    let len = u32::try_from(text.len()).ok()?;
+    start.checked_add(len)?;
+    let base = arena.len();
+    arena.push_str(text);
+    if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        arena[base..].make_ascii_lowercase();
     }
-    finalize_hash(h)
+    Some(Span { start, len })
+}
+
+/// Fast 8-byte chunked Fx/SplitMix non-zero hash for exact byte slices (case-sensitive).
+#[inline(always)]
+fn hash_exact(bytes: &[u8]) -> u32 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let n = bytes.len();
+    let mut h: u64 = (n as u64).wrapping_mul(K);
+    let mut i = 0usize;
+    if n >= 8 {
+        while i + 8 <= n {
+            let w = u64::from_le_bytes([
+                bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3],
+                bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7],
+            ]);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            i += 8;
+        }
+        if i < n {
+            let t = n - 8;
+            let w = u64::from_le_bytes([
+                bytes[t], bytes[t + 1], bytes[t + 2], bytes[t + 3],
+                bytes[t + 4], bytes[t + 5], bytes[t + 6], bytes[t + 7],
+            ]);
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        }
+    } else if n >= 4 {
+        let w1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let t = n - 4;
+        let w2 = u32::from_le_bytes([bytes[t], bytes[t + 1], bytes[t + 2], bytes[t + 3]]);
+        h = (h ^ ((w1 as u64) | ((w2 as u64) << 32))).wrapping_mul(K);
+    } else if n > 0 {
+        let w = match n {
+            1 => bytes[0] as u64,
+            2 => u16::from_le_bytes([bytes[0], bytes[1]]) as u64,
+            _ => (u16::from_le_bytes([bytes[0], bytes[1]]) as u64) | ((bytes[2] as u64) << 16),
+        };
+        h = (h ^ w).wrapping_mul(K);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    let res = (h ^ (h >> 32)) as u32;
+    if res == 0 { 1 } else { res }
+}
+
+/// Fast 1-multiply non-zero hash finalizer with full low+high bit avalanche.
+#[inline(always)]
+fn finalize_hash(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 15;
+    if h == 0 { 1 } else { h }
+}
+
+/// ASCII lowercase LUT (1-cycle load on ARM64).
+const ASCII_LOWER: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = (i as u8).to_ascii_lowercase();
+        i += 1;
+    }
+    t
+};
+
+/// 1-cycle/byte streaming hash step (`ADD w0, w1, w0, ROR #27` on ARM64).
+#[inline(always)]
+fn stream_hash_step(h: u32, b: u8) -> u32 {
+    h.rotate_left(5).wrapping_add(b as u32)
+}
+
+#[inline(always)]
+fn hash_token_bytes(tok: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in tok {
+        h = stream_hash_step(h, TOKEN_LOWER[b as usize]);
+    }
+    finalize_hash(h ^ (tok.len() as u32))
+}
+
+#[inline]
+fn hash_domain_rev(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        h = stream_hash_step(h, ASCII_LOWER[bytes[i] as usize]);
+    }
+    finalize_hash(h ^ (bytes.len() as u32))
+}
+
+/// Maps valid ASCII token bytes (`a-z`, `0-9`, `%`) bijectively to 1-bit masks in bits `0..=36`.
+const FIRST_CHAR_BIT: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = (i as u8).to_ascii_lowercase();
+        if b >= b'a' && b <= b'z' {
+            t[i] = 1u64 << (b - b'a');
+        } else if b >= b'0' && b <= b'9' {
+            t[i] = 1u64 << (26 + (b - b'0'));
+        } else if b == b'%' {
+            t[i] = 1u64 << 36;
+        }
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
+fn len_bit(len: usize) -> u64 {
+    1u64 << len.min(63)
+}
+
+/// Adaptive L1-resident cache-line-blocked 2-bit Bloom filter (`u64` words).
+/// Inactive (`words.is_empty()`) when the backing table fits comfortably in L1d (`<= 2048` slots),
+/// and automatically activates once the table spills L1d to reject ~98.5% of misses in 1 L1 load.
+const BLOOM_MIN_TABLE_CAP: usize = 2048;
+
+#[derive(Default)]
+struct BlockedBloom {
+    words: Vec<u64>,
+}
+
+impl BlockedBloom {
+    #[inline]
+    fn reset(&mut self, table_cap: usize) {
+        if table_cap <= BLOOM_MIN_TABLE_CAP {
+            self.words.clear();
+            return;
+        }
+        let num_words = (table_cap >> 3).max(64);
+        self.words.clear();
+        self.words.resize(num_words, 0);
+    }
+
+    #[inline(always)]
+    fn is_active(&self) -> bool { !self.words.is_empty() }
+
+    #[inline(always)]
+    fn mask_for(h: u32) -> u64 {
+        let b1 = (h >> 20) & 63;
+        let b2 = (h >> 26) & 63;
+        (1u64 << b1) | (1u64 << b2)
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, h: u32) {
+        if self.words.is_empty() { return; }
+        let idx = (h as usize) & (self.words.len() - 1);
+        self.words[idx] |= Self::mask_for(h);
+    }
+
+    #[inline(always)]
+    fn may_contain(&self, h: u32) -> bool {
+        let idx = (h as usize) & (self.words.len() - 1);
+        let m = Self::mask_for(h);
+        (self.words[idx] & m) == m
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -253,11 +608,13 @@ struct SetSlot {
     span: Span,
 }
 
-/// Flat open-addressed exact-match string set backed by a contiguous arena (`no_std`).
+/// Flat open-addressed exact-match string set backed by a contiguous arena (`no_std`)
+/// and fronted by an adaptive L1-resident blocked Bloom filter.
 #[derive(Default)]
 struct FlatStrSet {
     arena: String,
     slots: Vec<SetSlot>,
+    bloom: BlockedBloom,
     len: usize,
 }
 
@@ -265,9 +622,19 @@ impl FlatStrSet {
     #[inline]
     fn is_empty(&self) -> bool { self.len == 0 }
 
+    fn reserve_hint(&mut self, expected: usize) {
+        if expected == 0 { return; }
+        let cap = (expected * 2 + 1).next_power_of_two().max(32);
+        if self.slots.len() < cap && self.len == 0 {
+            self.slots = vec![SetSlot::default(); cap];
+            self.bloom.reset(cap);
+        }
+    }
+
     fn insert(&mut self, s: &str) -> bool {
         if self.slots.is_empty() {
             self.slots = vec![SetSlot::default(); 32];
+            self.bloom.reset(32);
         } else if (self.len + 1) * 2 > self.slots.len() {
             self.grow();
         }
@@ -279,6 +646,7 @@ impl FlatStrSet {
             if slot.hash == 0 {
                 let Some(span) = push_span(&mut self.arena, s) else { return false };
                 self.slots[idx] = SetSlot { hash: h, span };
+                self.bloom.insert(h);
                 self.len += 1;
                 return true;
             }
@@ -292,9 +660,11 @@ impl FlatStrSet {
     fn grow(&mut self) {
         let new_cap = self.slots.len() * 2;
         let mut new_slots = vec![SetSlot::default(); new_cap];
+        self.bloom.reset(new_cap);
         let mask = new_cap - 1;
         for &slot in &self.slots {
             if slot.hash == 0 { continue; }
+            self.bloom.insert(slot.hash);
             let mut idx = (slot.hash as usize) & mask;
             while new_slots[idx].hash != 0 {
                 idx = (idx + 1) & mask;
@@ -308,6 +678,7 @@ impl FlatStrSet {
     fn contains(&self, s: &str) -> bool {
         if self.len == 0 { return false; }
         let h = hash_exact(s.as_bytes());
+        if self.bloom.is_active() && !self.bloom.may_contain(h) { return false; }
         let mask = self.slots.len() - 1;
         let mut idx = (h as usize) & mask;
         loop {
@@ -333,13 +704,16 @@ struct StrBucket {
     entry: u32,
 }
 
-/// Flat open-addressed string -> `u32` multi-map with dense sequential iteration.
+/// Flat open-addressed string -> `u32` multi-map with dense sequential iteration
+/// and an adaptive L1-resident blocked Bloom filter.
 /// Single-value keys store their ID inline without an overflow `Vec`.
 #[derive(Default)]
 struct StrIdMap {
     keys: String,
     entries: Vec<StrEntry>,
     buckets: Vec<StrBucket>,
+    bloom: BlockedBloom,
+    len_mask: u64,
     overflow: Vec<Vec<u32>>,
 }
 
@@ -347,10 +721,20 @@ impl StrIdMap {
     #[inline]
     fn is_empty(&self) -> bool { self.entries.is_empty() }
 
+    fn reserve_hint(&mut self, expected: usize) {
+        if expected == 0 || !self.entries.is_empty() { return; }
+        let cap = (expected * 2 + 1).next_power_of_two().max(64);
+        self.buckets = vec![StrBucket::default(); cap];
+        self.bloom.reset(cap);
+        self.entries.reserve(expected);
+        self.keys.reserve(expected * 16);
+    }
+
     fn insert(&mut self, key: &str, id: u32) {
         if id & MULTI_BIT != 0 { return; }
         if self.buckets.is_empty() {
             self.buckets = vec![StrBucket::default(); 64];
+            self.bloom.reset(64);
         } else if (self.entries.len() + 1) * 2 > self.buckets.len() {
             self.grow();
         }
@@ -364,6 +748,8 @@ impl StrIdMap {
                 let Some(entry_idx) = u32::try_from(self.entries.len()).ok() else { return };
                 self.entries.push(StrEntry { key: span, val: id });
                 self.buckets[idx] = StrBucket { hash: h, entry: entry_idx };
+                self.bloom.insert(h);
+                self.len_mask |= len_bit(key.len());
                 return;
             }
             if b.hash == h {
@@ -389,9 +775,11 @@ impl StrIdMap {
     fn grow(&mut self) {
         let new_cap = self.buckets.len() * 2;
         let mut new_buckets = vec![StrBucket::default(); new_cap];
+        self.bloom.reset(new_cap);
         let mask = new_cap - 1;
         for &b in &self.buckets {
             if b.hash == 0 { continue; }
+            self.bloom.insert(b.hash);
             let mut idx = (b.hash as usize) & mask;
             while new_buckets[idx].hash != 0 {
                 idx = (idx + 1) & mask;
@@ -412,8 +800,9 @@ impl StrIdMap {
 
     #[inline]
     fn get(&self, key: &str) -> &[u32] {
-        if self.entries.is_empty() { return &[]; }
+        if (self.len_mask & len_bit(key.len())) == 0 { return &[]; }
         let h = hash_exact(key.as_bytes());
+        if self.bloom.is_active() && !self.bloom.may_contain(h) { return &[]; }
         let mask = self.buckets.len() - 1;
         let mut idx = (h as usize) & mask;
         loop {
@@ -443,22 +832,35 @@ struct Slot {
     val: u32,
 }
 
-/// Flat open-addressed hash table mapping non-zero token hashes to rule IDs.
-/// Single-rule tokens are stored inline in `Slot::val` with zero per-bucket allocation;
+/// Flat open-addressed hash table mapping non-zero 32-bit hashes to rule IDs,
+/// fronted by an adaptive L1-resident blocked Bloom filter.
+/// Single-rule keys are stored inline in `Slot::val` with zero per-bucket allocation;
 /// multi-rule buckets spill into `overflow`.
 #[derive(Default)]
 struct TokenMap {
     slots: Vec<Slot>,
+    bloom: BlockedBloom,
     len: usize,
     overflow: Vec<Vec<u32>>,
 }
 
 impl TokenMap {
+    #[inline]
     fn is_empty(&self) -> bool { self.len == 0 }
+
+    fn reserve_hint(&mut self, expected: usize) {
+        if expected == 0 || self.len != 0 { return; }
+        let cap = (expected * 3 + 1).next_power_of_two().max(64);
+        if self.slots.len() < cap {
+            self.slots = vec![Slot::default(); cap];
+            self.bloom.reset(cap);
+        }
+    }
 
     #[inline]
     fn bucket_len(&self, key: u32) -> usize {
         if self.slots.is_empty() { return 0; }
+        if self.bloom.is_active() && !self.bloom.may_contain(key) { return 0; }
         let mask = self.slots.len() - 1;
         let mut idx = (key as usize) & mask;
         loop {
@@ -479,6 +881,7 @@ impl TokenMap {
         if id & MULTI_BIT != 0 { return; }
         if self.slots.is_empty() {
             self.slots = vec![Slot::default(); 64];
+            self.bloom.reset(64);
         } else if (self.len + 1) * 3 > self.slots.len() {
             self.grow();
         }
@@ -488,6 +891,7 @@ impl TokenMap {
             let s = self.slots[idx];
             if s.key == 0 {
                 self.slots[idx] = Slot { key, val: id };
+                self.bloom.insert(key);
                 self.len += 1;
                 return;
             }
@@ -511,9 +915,11 @@ impl TokenMap {
     fn grow(&mut self) {
         let new_cap = self.slots.len() * 2;
         let mut new_slots = vec![Slot::default(); new_cap];
+        self.bloom.reset(new_cap);
         let mask = new_cap - 1;
         for &s in &self.slots {
             if s.key == 0 { continue; }
+            self.bloom.insert(s.key);
             let mut idx = (s.key as usize) & mask;
             while new_slots[idx].key != 0 {
                 idx = (idx + 1) & mask;
@@ -526,6 +932,7 @@ impl TokenMap {
     #[inline(always)]
     fn get(&self, key: u32) -> &[u32] {
         if self.slots.is_empty() { return &[]; }
+        if self.bloom.is_active() && !self.bloom.may_contain(key) { return &[]; }
         let mask = self.slots.len() - 1;
         let mut idx = (key as usize) & mask;
         loop {
@@ -542,58 +949,82 @@ impl TokenMap {
         }
     }
 
-    fn retain_ids(&mut self, keep: impl Fn(u32) -> bool) {
+    /// Retains IDs where `keep(id)` is true in-place via Knuth Algorithm R backward-shift
+    /// deletion (zero table reallocation) and visits every surviving ID once.
+    fn retain_ids_and_visit(&mut self, keep: impl Fn(u32) -> bool, mut on_kept: impl FnMut(u32)) {
         if self.len == 0 { return; }
-        let old_slots = core::mem::take(&mut self.slots);
-        let mut old_overflow = core::mem::take(&mut self.overflow);
-        let cap = old_slots.len();
-        self.slots = vec![Slot::default(); cap];
-        self.len = 0;
+        let cap = self.slots.len();
         let mask = cap - 1;
-        for s in old_slots {
-            if s.key == 0 { continue; }
-            let new_val = if s.val & MULTI_BIT == 0 {
-                if !keep(s.val) { continue; }
-                s.val
+        let mut i = 0usize;
+        let mut deleted = 0usize;
+        while i < cap {
+            let s = self.slots[i];
+            if s.key == 0 {
+                i += 1;
+                continue;
+            }
+            let remove_slot = if s.val & MULTI_BIT == 0 {
+                !keep(s.val)
             } else {
-                let mut list = core::mem::take(&mut old_overflow[(s.val & !MULTI_BIT) as usize]);
+                let oidx = (s.val & !MULTI_BIT) as usize;
+                let list = &mut self.overflow[oidx];
                 list.retain(|&id| keep(id));
                 match list.len() {
-                    0 => continue,
-                    1 => list[0],
-                    _ => {
-                        let Ok(oidx) = u32::try_from(self.overflow.len()) else { continue };
-                        if oidx & MULTI_BIT != 0 { continue; }
-                        self.overflow.push(list);
-                        MULTI_BIT | oidx
+                    0 => true,
+                    1 => {
+                        self.slots[i].val = list[0];
+                        list.clear();
+                        false
                     }
+                    _ => false,
                 }
             };
-            let mut idx = (s.key as usize) & mask;
-            while self.slots[idx].key != 0 {
-                idx = (idx + 1) & mask;
+            if !remove_slot {
+                i += 1;
+                continue;
             }
-            self.slots[idx] = Slot { key: s.key, val: new_val };
-            self.len += 1;
+            self.slots[i] = Slot::default();
+            self.len -= 1;
+            deleted += 1;
+            let mut hole = i;
+            let mut j = (i + 1) & mask;
+            while self.slots[j].key != 0 {
+                let home = (self.slots[j].key as usize) & mask;
+                let dist_hole = hole.wrapping_sub(home) & mask;
+                let dist_j = j.wrapping_sub(home) & mask;
+                if dist_hole < dist_j {
+                    self.slots[hole] = self.slots[j];
+                    self.slots[j] = Slot::default();
+                    hole = j;
+                }
+                j = (j + 1) & mask;
+            }
         }
-    }
-
-    fn for_each_id(&self, mut f: impl FnMut(u32)) {
+        let rebuild_bloom = deleted * 4 > self.len.saturating_add(deleted) && self.bloom.is_active();
+        if rebuild_bloom {
+            self.bloom.reset(cap);
+        }
         for &s in &self.slots {
             if s.key == 0 { continue; }
+            if rebuild_bloom { self.bloom.insert(s.key); }
             if s.val & MULTI_BIT == 0 {
-                f(s.val);
+                on_kept(s.val);
             } else {
                 for &id in &self.overflow[(s.val & !MULTI_BIT) as usize] {
-                    f(id);
+                    on_kept(id);
                 }
             }
         }
     }
 }
 
-/// One element hiding rule that names its sites.
-struct Specific { domains: Domains, selector: Span, exception: bool }
+/// One element hiding rule that names its sites (16 bytes, arena-backed).
+#[derive(Clone, Copy)]
+struct Specific {
+    domains_idx: u32,
+    selector: Span,
+    exception: bool,
+}
 
 /// Filter counts, for a settings page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -603,16 +1034,42 @@ pub struct Counts { pub network: usize, pub cosmetic: usize, pub skipped: usize 
 #[derive(Default)]
 pub struct Engine {
     nets: Vec<Net>,
-    /// Network filters by the hash of their least-crowded whole token.
+    /// Contiguous arena for all network filter pattern bytes.
+    pattern_arena: Vec<u8>,
+    /// Contiguous arena for all `$domain=`, `$to=`, and specific cosmetic domain lists.
+    domain_store: DomainStore,
+    /// Pure-domain (`||domain.tld^`) network rules by reversed domain hash.
+    domain_index: TokenMap,
+    domain_kinds_mask: u16,
+    domain_len_mask: u64,
+    domain_has_single_label: bool,
+    has_domain_exceptions: bool,
+    /// Remaining network filters by the hash of their least-crowded whole token.
     index: TokenMap,
-    /// Network filters with no usable token: tried on every request.
+    token_kinds_mask: u16,
+    tok_len_mask: u64,
+    tok_first_mask: u64,
+    has_http_scheme_token: bool,
+    /// Network filters with no usable domain or token key: tried on every request.
     untokened: Vec<u32>,
-    /// `$document` / `$elemhide` / `$generichide` exception filters by token.
+    untokened_kinds_mask: u16,
+    /// Pure-domain `$document` / `$elemhide` / `$generichide` exception filters.
+    doc_domain_index: TokenMap,
+    doc_domain_len_mask: u64,
+    doc_domain_has_single_label: bool,
+    /// Remaining `$document` / `$elemhide` / `$generichide` exception filters by token.
     doc_index: TokenMap,
+    doc_tok_len_mask: u64,
+    doc_tok_first_mask: u64,
+    doc_has_http_scheme_token: bool,
     /// Untokened `$document` / `$elemhide` / `$generichide` exception filters.
     doc_untokened: Vec<u32>,
     has_doc_exceptions: bool,
     has_net_exceptions: bool,
+    has_token_exceptions: bool,
+    has_token_important: bool,
+    has_untokened_exceptions: bool,
+    has_untokened_important: bool,
     /// Filter texts, one string, for reporting which filter matched.
     texts: String,
     text_ends: Vec<u32>,
@@ -636,18 +1093,58 @@ pub struct Engine {
     specific_negated: Vec<u32>,
     counts: Counts,
     /// Newly added `$badfilter` targets awaiting application in [`Engine::apply_badfilters`].
-    pending_badfilters: Vec<String>,
+    pending_bad_arena: String,
+    pending_bad_spans: Vec<Span>,
     /// Persistent set of all `$badfilter` targets already applied.
     applied_badfilters: FlatStrSet,
 }
-
-const SEPARATORS: &[&str] = &["##", "#@#", "#@?#", "#@$#", "#?#", "#$#", "#%#"];
 
 impl Engine {
     pub fn new() -> Engine { Engine::default() }
 
     /// Adds every filter of a list (text in Adblock Plus syntax, or a hosts file).
     pub fn add_list(&mut self, text: &str) {
+        if text.len() >= 4096 {
+            let est_lines = text.len() / 42;
+            self.texts.reserve(text.len() / 2);
+            self.text_ends.reserve(est_lines);
+            self.nets.reserve(est_lines / 2);
+            self.pattern_arena.reserve(text.len() / 3);
+            self.cosmetic_texts.reserve(text.len() / 3);
+            self.domain_store.reserve_hint(est_lines / 4);
+            // Pre-size hash tables on fresh bulk loads to eliminate 8-10 grow+rehash passes.
+            if self.nets.is_empty() && self.counts.cosmetic == 0 {
+                // Sample first 128 lines to distinguish network-heavy vs cosmetic-heavy lists.
+                let (mut s_net, mut s_dom, mut s_cos) = (0usize, 0usize, 0usize);
+                for l in text.lines().take(128) {
+                    let b = l.as_bytes();
+                    if b.is_empty() || b[0] == b'!' || b[0] == b'[' { continue; }
+                    if b[0] == b'#' {
+                        s_cos += 1;
+                    } else if b[0] == b'|' {
+                        s_net += 1;
+                        if b.ends_with(b"^") || l.contains("^$") { s_dom += 1; }
+                    } else if l.contains("##") || l.contains("#@#") {
+                        s_cos += 1;
+                    } else {
+                        s_net += 1;
+                    }
+                }
+                let tot = (s_net + s_cos).max(1);
+                let est_net = est_lines * s_net / tot;
+                let est_dom = est_lines * s_dom / tot;
+                let est_cos = est_lines * s_cos / tot;
+                if est_dom >= 64 { self.domain_index.reserve_hint(est_dom); }
+                if est_net > est_dom + 64 { self.index.reserve_hint(est_net - est_dom); }
+                if est_cos >= 128 {
+                    self.generic_by_class.reserve_hint(est_cos / 3);
+                    self.generic_by_id.reserve_hint(est_cos / 3);
+                    self.generic_spans.reserve(est_cos);
+                    self.specific.reserve(est_cos / 3);
+                    self.specific_by_domain.reserve_hint(est_cos / 8);
+                }
+            }
+        }
         for line in text.lines() { self.add_filter(line); }
         self.apply_badfilters();
     }
@@ -657,43 +1154,80 @@ impl Engine {
     /// Adds one filter line. Returns whether it is honoured.
     pub fn add_filter(&mut self, line: &str) -> bool {
         let line = line.trim();
-        if line.is_empty() || line.starts_with('!') || line.starts_with('[') { return false; }
-        if line.len() > MAX_FILTER_LINE_BYTES {
+        let bytes = line.as_bytes();
+        if bytes.is_empty() || bytes[0] == b'!' || bytes[0] == b'[' { return false; }
+        if bytes.len() > MAX_FILTER_LINE_BYTES {
             self.counts.skipped += 1;
             return false;
         }
-        // Hosts file lines: `0.0.0.0 tracker.example` or `127.0.0.1\ttracker.example`.
-        if let Some(host) = line
-            .strip_prefix("0.0.0.0")
-            .or_else(|| line.strip_prefix("127.0.0.1"))
-            .filter(|rest| rest.starts_with([' ', '\t']))
-        {
-            let host = host.split('#').next().unwrap_or("").trim();
-            if host.is_empty()
-                || host == "."
-                || host == "localhost"
-                || host == "localhost.localdomain"
-                || host == "broadcasthost"
-                || host == "0.0.0.0"
-                || host == "127.0.0.1"
-                || host.contains(|c: char| {
-                    c.is_whitespace()
-                        || c.is_control()
-                        || matches!(c, '*' | '^' | '|' | '$' | '/' | '\\' | '@' | '?' | '#' | ':')
-                })
-            {
-                self.counts.skipped += 1;
-                return false;
-            }
-            let mut f = String::with_capacity(host.len() + 3);
-            f.push_str("||");
-            f.push_str(host);
-            f.push('^');
-            return self.add_filter(&f);
+        // Fast path for global generic cosmetic rules (`##...`, `#@#...`).
+        if bytes[0] == b'#' && bytes.len() >= 2 {
+            let ok = if bytes[1] == b'#' {
+                self.add_cosmetic("", "##", &line[2..])
+            } else if bytes.len() >= 3 && bytes[1] == b'@' && bytes[2] == b'#' {
+                self.add_cosmetic("", "#@#", &line[3..])
+            } else {
+                match cosmetic_split(line) {
+                    Some((domains, sep, body)) => self.add_cosmetic(domains, sep, body),
+                    None => self.add_network(line),
+                }
+            };
+            if !ok { self.counts.skipped += 1; }
+            return ok;
         }
-        let ok = match cosmetic_split(line) {
-            Some((domains, sep, body)) => self.add_cosmetic(domains, sep, body),
-            None => self.add_network(line),
+        // Hosts file lines: `0.0.0.0 tracker.example` or `127.0.0.1\ttracker.example`.
+        if bytes[0] == b'0' || bytes[0] == b'1' {
+            if let Some(host) = line
+                .strip_prefix("0.0.0.0")
+                .or_else(|| line.strip_prefix("127.0.0.1"))
+                .filter(|rest| rest.starts_with([' ', '\t']))
+            {
+                let host = host.split('#').next().unwrap_or("").trim();
+                if host.is_empty()
+                    || host == "."
+                    || host == "localhost"
+                    || host == "localhost.localdomain"
+                    || host == "broadcasthost"
+                    || host == "0.0.0.0"
+                    || host == "127.0.0.1"
+                    || host.contains(|c: char| {
+                        c.is_whitespace()
+                            || c.is_control()
+                            || matches!(c, '*' | '^' | '|' | '$' | '/' | '\\' | '@' | '?' | '#' | ':')
+                    })
+                {
+                    self.counts.skipped += 1;
+                    return false;
+                }
+                if host.len() + 3 <= 256 {
+                    let mut buf = [0u8; 256];
+                    buf[0] = b'|';
+                    buf[1] = b'|';
+                    buf[2..2 + host.len()].copy_from_slice(host.as_bytes());
+                    buf[2 + host.len()] = b'^';
+                    if let Ok(s) = core::str::from_utf8(&buf[..host.len() + 3]) {
+                        let ok = self.add_network(s);
+                        if !ok { self.counts.skipped += 1; }
+                        return ok;
+                    }
+                }
+                let mut f = String::with_capacity(host.len() + 3);
+                f.push_str("||");
+                f.push_str(host);
+                f.push('^');
+                let ok = self.add_network(&f);
+                if !ok { self.counts.skipped += 1; }
+                return ok;
+            }
+        }
+        // Lines starting with `|`, `/`, `$`, or `^` cannot have a valid cosmetic domain prefix.
+        let ok = if matches!(bytes[0], b'|' | b'/' | b'$' | b'^') {
+            self.add_network(line)
+        } else {
+            match cosmetic_split(line) {
+                Some((domains, sep, body)) => self.add_cosmetic(domains, sep, body),
+                None => self.add_network(line),
+            }
         };
         if !ok { self.counts.skipped += 1; }
         ok
@@ -719,6 +1253,45 @@ impl Engine {
     }
 
     fn add_network(&mut self, line: &str) -> bool {
+        let bytes = line.as_bytes();
+        // Ultra-fast path for optionless `||domain.tld^` rules (40-80% of EasyList & hosts files).
+        if bytes.len() >= 4 && bytes[0] == b'|' && bytes[1] == b'|' && bytes[bytes.len() - 1] == b'^' {
+            let dom_raw = &bytes[2..bytes.len() - 1];
+            if is_clean_index_domain(dom_raw) {
+                if !self.applied_badfilters.is_empty() && self.applied_badfilters.contains(line) {
+                    return true;
+                }
+                if self.nets.len() >= MAX_NETWORK_RULES { return false; }
+                let Ok(id) = u32::try_from(self.nets.len()) else { return false };
+                if id & MULTI_BIT != 0 { return false; }
+                let pat_start = self.pattern_arena.len();
+                let (Ok(ps), Ok(pl)) = (u32::try_from(pat_start), u32::try_from(dom_raw.len())) else { return false };
+                if ps.checked_add(pl).is_none() { return false; }
+                let Some(text_id) = self.keep_text(line) else { return false };
+                self.pattern_arena.reserve(dom_raw.len());
+                let mut has_dot = false;
+                for &b in dom_raw {
+                    if b == b'.' { has_dot = true; }
+                    self.pattern_arena.push(b.to_ascii_lowercase());
+                }
+                let dk = hash_domain_rev(&self.pattern_arena[pat_start..pat_start + dom_raw.len()]);
+                self.domain_index.insert(dk, id);
+                self.domain_kinds_mask |= ALL_BUT_DOCUMENT;
+                self.domain_len_mask |= len_bit(dom_raw.len());
+                if !has_dot { self.domain_has_single_label = true; }
+                self.nets.push(Net {
+                    pat: Span { start: ps, len: pl },
+                    text: text_id,
+                    domains_idx: NO_DOMAINS,
+                    to_idx: NO_DOMAINS,
+                    kinds: ALL_BUT_DOCUMENT,
+                    flags: FLAG_HOST_ANCHOR | MODE_PURE_DOMAIN | FLAG_IN_DOMAIN_IDX,
+                });
+                self.counts.network += 1;
+                return true;
+            }
+        }
+
         let mut rest = line;
         let exception = if let Some(r) = rest.strip_prefix("@@") { rest = r; true } else { false };
         // Options follow the last `$`, unless the filter is a /regex/ that holds one.
@@ -727,11 +1300,15 @@ impl Engine {
             _ => (rest, None),
         };
         if pattern.len() > 1 && pattern.starts_with('/') && pattern.ends_with('/') { return false; }
+
+        let dom_ckpt = self.domain_store.checkpoint();
         let mut f = Net {
-            pattern: Vec::new(), mode: MatchMode::Glob, host_anchor: false, start_anchor: false,
-            end_anchor: false, match_case: false, exception, important: false, dead: false,
-            kinds: 0, third: None, domains: Domains::default(), to: Domains::default(),
-            document: false, elemhide: false, generichide: false, text: 0,
+            pat: Span::default(),
+            text: 0,
+            domains_idx: NO_DOMAINS,
+            to_idx: NO_DOMAINS,
+            kinds: 0,
+            flags: MODE_GLOB | if exception { FLAG_EXCEPTION } else { 0 },
         };
         let (mut on, mut off) = (0u16, 0u16);
         let mut badfilter = false;
@@ -761,123 +1338,260 @@ impl Engine {
                     continue;
                 }
                 match (key, neg) {
-                    ("third-party" | "3p", false) | ("first-party" | "1p", true) => f.third = Some(true),
-                    ("third-party" | "3p", true) | ("first-party" | "1p", false) => f.third = Some(false),
+                    ("third-party" | "3p", false) | ("first-party" | "1p", true) => f.set_third(true),
+                    ("third-party" | "3p", true) | ("first-party" | "1p", false) => f.set_third(false),
                     ("domain" | "from", false) => {
-                        let parsed = Domains::parse(value.unwrap_or(""), '|');
-                        if parsed.is_empty() { return false; }
-                        f.domains = parsed;
+                        let Some(idx) = self.domain_store.parse(value.unwrap_or(""), '|') else {
+                            self.domain_store.rollback(dom_ckpt);
+                            return false;
+                        };
+                        f.domains_idx = idx;
                     }
                     ("to", false) => {
-                        let parsed = Domains::parse(value.unwrap_or(""), '|');
-                        if parsed.is_empty() { return false; }
-                        f.to = parsed;
+                        let Some(idx) = self.domain_store.parse(value.unwrap_or(""), '|') else {
+                            self.domain_store.rollback(dom_ckpt);
+                            return false;
+                        };
+                        f.to_idx = idx;
                     }
-                    ("match-case", false) => f.match_case = true,
-                    ("important", false) => f.important = true,
-                    ("elemhide" | "ehide", false) if exception => f.elemhide = true,
-                    ("generichide" | "ghide", false) if exception => f.generichide = true,
+                    ("match-case", false) => f.flags |= FLAG_MATCH_CASE,
+                    ("important", false) => f.flags |= FLAG_IMPORTANT,
+                    ("elemhide" | "ehide", false) if exception => f.flags |= FLAG_ELEMHIDE,
+                    ("generichide" | "ghide", false) if exception => f.flags |= FLAG_GENERICHIDE,
                     // Pages can't open pop-ups here; a rule only about them is moot.
-                    ("popup", false) => return false,
+                    ("popup", false) => {
+                        self.domain_store.rollback(dom_ckpt);
+                        return false;
+                    }
                     // A blocked request is blocked; there is no stand-in resource yet.
                     ("redirect", false) => {}
                     ("badfilter", false) => badfilter = true,
-                    _ => return false,
+                    _ => {
+                        self.domain_store.rollback(dom_ckpt);
+                        return false;
+                    }
                 }
             }
         }
         if badfilter {
-            let mut target = String::from(&line[..line.len() - options.map_or(0, |o| o.len() + 1)]);
+            self.domain_store.rollback(dom_ckpt);
+            let arena_ckpt = self.pending_bad_arena.len();
+            let prefix_len = line.len() - options.map_or(0, |o| o.len() + 1);
+            self.pending_bad_arena.push_str(&line[..prefix_len]);
             let mut first_opt = true;
             for o in options.unwrap_or("").split(',').filter(|o| o.trim() != "badfilter") {
-                target.push(if first_opt { '$' } else { ',' });
+                self.pending_bad_arena.push(if first_opt { '$' } else { ',' });
                 first_opt = false;
-                target.push_str(o);
+                self.pending_bad_arena.push_str(o);
             }
-            if !self.applied_badfilters.contains(&target) {
-                self.pending_badfilters.push(target);
+            let target = &self.pending_bad_arena[arena_ckpt..];
+            if !self.applied_badfilters.contains(target) {
+                if let (Ok(start), Ok(len)) = (u32::try_from(arena_ckpt), u32::try_from(target.len())) {
+                    if start.checked_add(len).is_some() {
+                        self.pending_bad_spans.push(Span { start, len });
+                        return true;
+                    }
+                }
             }
+            self.pending_bad_arena.truncate(arena_ckpt);
             return true;
         }
         f.kinds = if on != 0 { on & !off } else if off != 0 { (ALL_BUT_DOCUMENT | Kind::Document as u16) & !off & !(Kind::Document as u16) } else { ALL_BUT_DOCUMENT };
         if !exception { f.kinds &= !(Kind::Document as u16); }
         // A blocking filter for whole pages only: tabs are never blocked.
-        if f.kinds == 0 { return false; }
-        f.document = exception && (on & Kind::Document as u16) != 0 && (off & Kind::Document as u16) == 0;
-        if f.elemhide || f.generichide {
-            if on == 0 && off == 0 { f.kinds = Kind::Document as u16; } else { f.kinds |= Kind::Document as u16; }
-        }
-        if let Some(p) = pattern.strip_prefix("||") { f.host_anchor = true; pattern = p; }
-        else if let Some(p) = pattern.strip_prefix('|') { f.start_anchor = true; pattern = p; }
-        if let Some(p) = pattern.strip_suffix('|') { f.end_anchor = true; pattern = p; }
-        let pattern = if f.host_anchor || f.start_anchor { pattern } else { pattern.trim_start_matches('*') };
-        let pattern = if f.end_anchor { pattern } else { pattern.trim_end_matches('*') };
-        if pattern.bytes().all(|b| b == b'*') && f.domains.is_empty() && f.to.is_empty() && f.third.is_none() && !(f.elemhide || f.generichide) { return false; }
-        // Suppress rules already cancelled by a previously applied `$badfilter`.
-        if !self.applied_badfilters.is_empty() && self.applied_badfilters.contains(line) {
-            return true;
-        }
-        // Lowercase (unless match_case) and collapse consecutive `*` wildcards in one pass.
-        f.pattern = Vec::with_capacity(pattern.len());
-        let mut prev_star = false;
-        for &b in pattern.as_bytes() {
-            if b == b'*' {
-                if prev_star { continue; }
-                prev_star = true;
-                f.pattern.push(b'*');
-            } else {
-                prev_star = false;
-                f.pattern.push(if f.match_case { b } else { b.to_ascii_lowercase() });
-            }
-        }
-        if f.pattern.iter().any(|&b| b == b'^') && exceeds_caret_lit_sep_duality(&f.pattern) {
+        if f.kinds == 0 {
+            self.domain_store.rollback(dom_ckpt);
             return false;
         }
-        let anchored_start = f.host_anchor || f.start_anchor;
-        let anchored_end = f.end_anchor;
-        let is_doc_exc = f.exception && (f.kinds & Kind::Document as u16) != 0;
-        let is_net_rule = !f.exception || (f.kinds & ALL_BUT_DOCUMENT) != 0;
-        // Select least-crowded whole token BEFORE stripping trailing `^` for PureDomain.
-        let doc_token = if is_doc_exc {
-            best_token(&f.pattern, anchored_start, anchored_end, &self.doc_index)
-        } else {
-            None
-        };
-        let net_token = if is_net_rule {
-            best_token(&f.pattern, anchored_start, anchored_end, &self.index)
-        } else {
-            None
-        };
-        // Classify fast-path match modes.
-        if f.host_anchor && !f.end_anchor && !f.match_case && f.pattern.len() >= 2 && f.pattern.ends_with(b"^") {
-            let dom = &f.pattern[..f.pattern.len() - 1];
-            if dom.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
-                f.pattern.pop();
-                f.mode = MatchMode::PureDomain;
-            }
-        } else if !f.host_anchor && !f.start_anchor && !f.end_anchor && !f.match_case && !f.pattern.is_empty()
-            && !f.pattern.iter().any(|&b| b == b'*' || b == b'^')
-        {
-            f.mode = MatchMode::PureSubstr;
+        if exception && (on & Kind::Document as u16) != 0 && (off & Kind::Document as u16) == 0 {
+            f.flags |= FLAG_DOCUMENT;
         }
-        if self.nets.len() >= MAX_NETWORK_RULES { return false; }
-        let Ok(id) = u32::try_from(self.nets.len()) else { return false };
-        if id & MULTI_BIT != 0 { return false; }
-        let Some(text_id) = self.keep_text(line) else { return false };
+        if f.elemhide() || f.generichide() {
+            if on == 0 && off == 0 { f.kinds = Kind::Document as u16; } else { f.kinds |= Kind::Document as u16; }
+        }
+        if let Some(p) = pattern.strip_prefix("||") { f.flags |= FLAG_HOST_ANCHOR; pattern = p; }
+        else if let Some(p) = pattern.strip_prefix('|') { f.flags |= FLAG_START_ANCHOR; pattern = p; }
+        if let Some(p) = pattern.strip_suffix('|') { f.flags |= FLAG_END_ANCHOR; pattern = p; }
+        let pattern = if f.host_anchor() || f.start_anchor() { pattern } else { pattern.trim_start_matches('*') };
+        let pattern = if f.end_anchor() { pattern } else { pattern.trim_end_matches('*') };
+        if pattern.bytes().all(|b| b == b'*')
+            && f.domains_idx == NO_DOMAINS
+            && f.to_idx == NO_DOMAINS
+            && f.third().is_none()
+            && !(f.elemhide() || f.generichide())
+        {
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        }
+        // Suppress rules already cancelled by a previously applied `$badfilter`.
+        if !self.applied_badfilters.is_empty() && self.applied_badfilters.contains(line) {
+            self.domain_store.rollback(dom_ckpt);
+            return true;
+        }
+        if self.nets.len() >= MAX_NETWORK_RULES {
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        }
+        let Ok(id) = u32::try_from(self.nets.len()) else {
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        };
+        if id & MULTI_BIT != 0 {
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        }
+
+        // Single-pass copy into `pattern_arena`: lowercase (unless match_case), collapse `*`,
+        // and simultaneously collect metadata for mode & domain classification.
+        let pat_start = self.pattern_arena.len();
+        let match_case = f.match_case();
+        let mut prev_star = false;
+        let mut has_star = false;
+        let mut caret_count = 0usize;
+        let mut first_slash_or_q: Option<usize> = None;
+        self.pattern_arena.reserve(pattern.len());
+        for &raw_b in pattern.as_bytes() {
+            if raw_b == b'*' {
+                has_star = true;
+                if prev_star { continue; }
+                prev_star = true;
+                self.pattern_arena.push(b'*');
+            } else {
+                prev_star = false;
+                let b = if match_case { raw_b } else { raw_b.to_ascii_lowercase() };
+                if b == b'^' { caret_count += 1; }
+                if first_slash_or_q.is_none() && (b == b'/' || b == b'?') {
+                    first_slash_or_q = Some(self.pattern_arena.len() - pat_start);
+                }
+                self.pattern_arena.push(b);
+            }
+        }
+        let pat_len = self.pattern_arena.len() - pat_start;
+        if caret_count > 0 && exceeds_caret_lit_sep_duality(&self.pattern_arena[pat_start..]) {
+            self.pattern_arena.truncate(pat_start);
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        }
+
+        // Classify fast-path match modes.
+        // ONLY `PureDomain` (`||domain.tld^`) goes into `domain_index` so high-traffic sites
+        // with path rules (`||youtube.com/api/stats/ads^`) stay indexed by their rare path tokens.
+        let pat_slice = &self.pattern_arena[pat_start..pat_start + pat_len];
+        let mut domain_key: Option<(u32, usize, bool)> = None;
+        let mut is_pure_domain = false;
+        if f.host_anchor() && !f.end_anchor() && !match_case && pat_len >= 2 && pat_slice[pat_len - 1] == b'^' {
+            let dom = &pat_slice[..pat_len - 1];
+            if dom.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') {
+                is_pure_domain = true;
+                f.set_mode(MODE_PURE_DOMAIN);
+                if is_clean_index_domain(dom) {
+                    domain_key = Some((hash_domain_rev(dom), dom.len(), !dom.contains(&b'.')));
+                }
+            }
+        }
+        if !is_pure_domain {
+            if f.host_anchor() {
+                if let Some(sep) = first_slash_or_q {
+                    if sep > 0
+                        && !match_case
+                        && !f.end_anchor()
+                        && !has_star
+                        && (caret_count == 0 || (caret_count == 1 && pat_slice[pat_len - 1] == b'^'))
+                        && is_clean_index_domain(&pat_slice[..sep])
+                    {
+                        f.set_mode(MODE_HOST_PREFIX);
+                    }
+                }
+            } else if !f.start_anchor() && !f.end_anchor() && !match_case && pat_len > 0 && !has_star && caret_count == 0 {
+                f.set_mode(MODE_PURE_SUBSTR);
+            }
+        }
+
+        let anchored_start = f.host_anchor() || f.start_anchor();
+        let anchored_end = f.end_anchor();
+        let is_doc_exc = f.exception() && (f.kinds & Kind::Document as u16) != 0;
+        let is_net_rule = !f.exception() || (f.kinds & ALL_BUT_DOCUMENT) != 0;
+
+        let (doc_token, net_token) = if domain_key.is_some() {
+            (None, None)
+        } else {
+            let pat_full = &self.pattern_arena[pat_start..pat_start + pat_len];
+            let dt = if is_doc_exc {
+                best_token(pat_full, anchored_start, anchored_end, &self.doc_index)
+            } else {
+                None
+            };
+            let nt = if is_net_rule {
+                best_token(pat_full, anchored_start, anchored_end, &self.index)
+            } else {
+                None
+            };
+            (dt, nt)
+        };
+
+        if is_pure_domain {
+            self.pattern_arena.pop();
+        }
+        let final_pat_len = self.pattern_arena.len() - pat_start;
+        let (Ok(ps), Ok(pl)) = (u32::try_from(pat_start), u32::try_from(final_pat_len)) else {
+            self.pattern_arena.truncate(pat_start);
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        };
+        if ps.checked_add(pl).is_none() {
+            self.pattern_arena.truncate(pat_start);
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        }
+        let Some(text_id) = self.keep_text(line) else {
+            self.pattern_arena.truncate(pat_start);
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        };
+
+        if domain_key.is_some() {
+            f.flags |= FLAG_IN_DOMAIN_IDX;
+        }
         if is_doc_exc {
             self.has_doc_exceptions = true;
-            match doc_token {
-                Some(t) => self.doc_index.insert(t, id),
-                None => self.doc_untokened.push(id),
+            if let Some((dk, dlen, single)) = domain_key {
+                self.doc_domain_index.insert(dk, id);
+                self.doc_domain_len_mask |= len_bit(dlen);
+                if single { self.doc_domain_has_single_label = true; }
+            } else if let Some((t, tlen, first_bit, is_http)) = doc_token {
+                self.doc_index.insert(t, id);
+                self.doc_tok_len_mask |= len_bit(tlen);
+                self.doc_tok_first_mask |= first_bit;
+                if is_http { self.doc_has_http_scheme_token = true; }
+            } else {
+                self.doc_untokened.push(id);
             }
         }
         if is_net_rule {
-            if f.exception { self.has_net_exceptions = true; }
-            match net_token {
-                Some(t) => self.index.insert(t, id),
-                None => self.untokened.push(id),
+            let net_kinds = f.kinds & ALL_BUT_DOCUMENT;
+            if f.exception() { self.has_net_exceptions = true; }
+            if let Some((dk, dlen, single)) = domain_key {
+                self.domain_index.insert(dk, id);
+                self.domain_kinds_mask |= net_kinds;
+                self.domain_len_mask |= len_bit(dlen);
+                if single { self.domain_has_single_label = true; }
+                if f.exception() { self.has_domain_exceptions = true; }
+            } else if let Some((t, tlen, first_bit, is_http)) = net_token {
+                self.index.insert(t, id);
+                self.token_kinds_mask |= net_kinds;
+                self.tok_len_mask |= len_bit(tlen);
+                self.tok_first_mask |= first_bit;
+                if is_http { self.has_http_scheme_token = true; }
+                if f.exception() { self.has_token_exceptions = true; }
+                if f.important() { self.has_token_important = true; }
+            } else {
+                self.untokened.push(id);
+                self.untokened_kinds_mask |= net_kinds;
+                if f.exception() { self.has_untokened_exceptions = true; }
+                if f.important() { self.has_untokened_important = true; }
             }
         }
+        f.pat = Span { start: ps, len: pl };
         f.text = text_id;
         self.nets.push(f);
         self.counts.network += 1;
@@ -885,54 +1599,112 @@ impl Engine {
     }
 
     fn apply_badfilters(&mut self) {
-        if self.pending_badfilters.is_empty() { return; }
-        let pending = core::mem::take(&mut self.pending_badfilters);
+        if self.pending_bad_spans.is_empty() { return; }
+        let pending_arena = core::mem::take(&mut self.pending_bad_arena);
+        let pending_spans = core::mem::take(&mut self.pending_bad_spans);
         let mut batch = FlatStrSet::default();
-        for target in &pending {
+        batch.reserve_hint(pending_spans.len());
+        let mut min_len = usize::MAX;
+        let mut max_len = 0usize;
+        let mut batch_len_mask = 0u64;
+        for sp in pending_spans {
+            let target = sp.slice(&pending_arena);
             if self.applied_badfilters.insert(target) {
                 batch.insert(target);
+                min_len = min_len.min(target.len());
+                max_len = max_len.max(target.len());
+                batch_len_mask |= len_bit(target.len());
             }
         }
         if batch.is_empty() { return; }
 
         let mut dead_count = 0usize;
-        let mut killed_net = false;
-        let mut killed_doc = false;
-        let mut killed_net_exc = false;
+        let mut killed_net_dom = false;
+        let mut killed_net_tok = false;
+        let mut killed_doc_dom = false;
+        let mut killed_doc_tok = false;
         for i in 0..self.nets.len() {
-            if self.nets[i].dead { continue; }
+            if self.nets[i].dead() { continue; }
             let ti = self.nets[i].text as usize;
             let start = if ti == 0 { 0 } else { self.text_ends[ti - 1] as usize };
-            let text = &self.texts[start..self.text_ends[ti] as usize];
+            let end = self.text_ends[ti] as usize;
+            let tlen = end - start;
+            if tlen < min_len || tlen > max_len || (batch_len_mask & len_bit(tlen)) == 0 { continue; }
+            let text = &self.texts[start..end];
             if batch.contains(text) {
                 let f = &mut self.nets[i];
-                f.dead = true;
+                f.flags |= FLAG_DEAD;
                 dead_count += 1;
-                if f.exception && (f.kinds & Kind::Document as u16) != 0 {
-                    killed_doc = true;
+                let in_dom = f.in_domain_idx();
+                if f.exception() && (f.kinds & Kind::Document as u16) != 0 {
+                    if in_dom { killed_doc_dom = true; } else { killed_doc_tok = true; }
                 }
-                if !f.exception || (f.kinds & ALL_BUT_DOCUMENT) != 0 {
-                    killed_net = true;
-                    if f.exception { killed_net_exc = true; }
+                if !f.exception() || (f.kinds & ALL_BUT_DOCUMENT) != 0 {
+                    if in_dom { killed_net_dom = true; } else { killed_net_tok = true; }
                 }
             }
         }
         if dead_count == 0 { return; }
         let nets = &self.nets;
-        if killed_net {
-            self.index.retain_ids(|id| !nets[id as usize].dead);
-            self.untokened.retain(|&id| !nets[id as usize].dead);
-            if killed_net_exc {
-                let mut has_net_exc = false;
-                self.index.for_each_id(|id| { if nets[id as usize].exception { has_net_exc = true; } });
-                for &id in &self.untokened { if nets[id as usize].exception { has_net_exc = true; } }
-                self.has_net_exceptions = has_net_exc;
-            }
+        if killed_net_dom {
+            let mut dom_kinds = 0u16;
+            let mut dom_exc = false;
+            self.domain_index.retain_ids_and_visit(
+                |id| !nets[id as usize].dead(),
+                |id| {
+                    let f = nets[id as usize];
+                    dom_kinds |= f.kinds & ALL_BUT_DOCUMENT;
+                    if f.exception() { dom_exc = true; }
+                },
+            );
+            self.domain_kinds_mask = dom_kinds;
+            self.has_domain_exceptions = dom_exc;
         }
-        if killed_doc {
-            self.doc_index.retain_ids(|id| !nets[id as usize].dead);
-            self.doc_untokened.retain(|&id| !nets[id as usize].dead);
-            self.has_doc_exceptions = !self.doc_index.is_empty() || !self.doc_untokened.is_empty();
+        if killed_net_tok {
+            let mut tok_kinds = 0u16;
+            let mut tok_exc = false;
+            let mut tok_imp = false;
+            self.index.retain_ids_and_visit(
+                |id| !nets[id as usize].dead(),
+                |id| {
+                    let f = nets[id as usize];
+                    tok_kinds |= f.kinds & ALL_BUT_DOCUMENT;
+                    if f.exception() { tok_exc = true; }
+                    if f.important() { tok_imp = true; }
+                },
+            );
+            self.token_kinds_mask = tok_kinds;
+            self.has_token_exceptions = tok_exc;
+            self.has_token_important = tok_imp;
+
+            self.untokened.retain(|&id| !nets[id as usize].dead());
+            let mut untok_kinds = 0u16;
+            let mut untok_exc = false;
+            let mut untok_imp = false;
+            for &id in &self.untokened {
+                let f = nets[id as usize];
+                untok_kinds |= f.kinds & ALL_BUT_DOCUMENT;
+                if f.exception() { untok_exc = true; }
+                if f.important() { untok_imp = true; }
+            }
+            self.untokened_kinds_mask = untok_kinds;
+            self.has_untokened_exceptions = untok_exc;
+            self.has_untokened_important = untok_imp;
+        }
+        if killed_net_dom || killed_net_tok {
+            self.has_net_exceptions =
+                self.has_domain_exceptions || self.has_token_exceptions || self.has_untokened_exceptions;
+        }
+        if killed_doc_dom {
+            self.doc_domain_index.retain_ids_and_visit(|id| !nets[id as usize].dead(), |_| {});
+        }
+        if killed_doc_tok {
+            self.doc_index.retain_ids_and_visit(|id| !nets[id as usize].dead(), |_| {});
+            self.doc_untokened.retain(|&id| !nets[id as usize].dead());
+        }
+        if killed_doc_dom || killed_doc_tok {
+            self.has_doc_exceptions =
+                !self.doc_domain_index.is_empty() || !self.doc_index.is_empty() || !self.doc_untokened.is_empty();
         }
         self.counts.network -= dead_count;
     }
@@ -942,12 +1714,30 @@ impl Engine {
         // Procedural (`#?#`), style injection (`#$#`), scriptlets and HTML filters.
         if sep != "##" && sep != "#@#" { return false; }
         let selector = selector.trim();
-        if selector.is_empty() || selector.starts_with("+js(") || selector.starts_with('^') || !plain_selector(selector) { return false; }
-        let has_domain_text = !domains.trim().is_empty();
-        let domains = Domains::parse(domains, ',');
-        if has_domain_text && domains.is_empty() { return false; }
+        let sb = selector.as_bytes();
+        if sb.is_empty() || sb[0] == b'^' || selector.starts_with("+js(") { return false; }
         if self.counts.cosmetic >= MAX_COSMETIC_RULES { return false; }
-        if domains.is_empty() {
+
+        let has_domain_text = !domains.trim().is_empty();
+        // Ultra-fast single-pass path for simple generic `.class-name` / `#id-name` selectors.
+        if !has_domain_text && !exception && sb.len() >= 2 && (sb[0] == b'.' || sb[0] == b'#') {
+            if sb[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c >= 0x80) {
+                let Ok(sel_id) = u32::try_from(self.generic_spans.len()) else { return false };
+                if sel_id & MULTI_BIT != 0 { return false; }
+                let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return false };
+                self.generic_spans.push(span);
+                if sb[0] == b'.' {
+                    self.generic_by_class.insert(&selector[1..], sel_id);
+                } else {
+                    self.generic_by_id.insert(&selector[1..], sel_id);
+                }
+                self.counts.cosmetic += 1;
+                return true;
+            }
+        }
+
+        if !plain_selector(selector) { return false; }
+        if !has_domain_text {
             if exception {
                 self.generic_off.insert(selector);
                 self.counts.cosmetic += 1;
@@ -955,7 +1745,7 @@ impl Engine {
             }
             if let Some(key) = selector_key(selector) {
                 let Ok(sel_id) = u32::try_from(self.generic_spans.len()) else { return false };
-                if sel_id & MULTI_BIT != 0 { return false; }
+                if sel_id & MULTI_BIT != 0 { return false };
                 let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return false };
                 self.generic_spans.push(span);
                 if key.as_bytes()[0] == b'.' {
@@ -970,17 +1760,55 @@ impl Engine {
             self.counts.cosmetic += 1;
             return true;
         }
-        let Ok(id) = u32::try_from(self.specific.len()) else { return false };
-        if id & MULTI_BIT != 0 { return false; }
-        let Some(span) = push_span(&mut self.cosmetic_texts, selector) else { return false };
-        if domains.on.is_empty() { self.specific_negated.push(id); }
-        for d in &domains.on {
-            if d.ends_with(".*") { self.has_specific_entity = true; }
-            self.specific_by_domain.insert(d, id);
+        let dom_ckpt = self.domain_store.checkpoint();
+        let Some(domains_idx) = self.domain_store.parse(domains, ',') else {
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        };
+        let Ok(id) = u32::try_from(self.specific.len()) else {
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        };
+        if id & MULTI_BIT != 0 {
+            self.domain_store.rollback(dom_ckpt);
+            return false;
         }
-        self.specific.push(Specific { domains, selector: span, exception });
+        let Some(span) = push_span(&mut self.cosmetic_texts, selector) else {
+            self.domain_store.rollback(dom_ckpt);
+            return false;
+        };
+        let on_spans = self.domain_store.on_spans(domains_idx);
+        if on_spans.is_empty() {
+            self.specific_negated.push(id);
+        } else {
+            let arena = &self.domain_store.arena;
+            for &sp in on_spans {
+                let d = sp.slice(arena);
+                if d.ends_with(".*") { self.has_specific_entity = true; }
+                self.specific_by_domain.insert(d, id);
+            }
+        }
+        self.specific.push(Specific { domains_idx, selector: span, exception });
         self.counts.cosmetic += 1;
         true
+    }
+
+    #[inline(always)]
+    fn net_matches<'a>(&self, f: Net, url: &ParsedUrl<'a>, ctx: &mut MatchCtx<'a>) -> bool {
+        let pat = f.pat.bytes(&self.pattern_arena);
+        match f.mode() {
+            MODE_PURE_DOMAIN => matches_pure_domain(url.raw_host().as_bytes(), pat),
+            MODE_PURE_SUBSTR => matches_pure_substr(ctx.no_frag_bytes(url), pat),
+            MODE_HOST_PREFIX => matches_host_prefix(url, ctx.no_frag_bytes(url), pat),
+            _ => {
+                let s = ctx.no_frag_bytes(url);
+                if f.match_case() {
+                    matches_glob::<true>(f, pat, url, s)
+                } else {
+                    matches_glob::<false>(f, pat, url, s)
+                }
+            }
+        }
     }
 
     /// Judges one request. A page an `@@...$document` exception covers passes all.
@@ -990,62 +1818,116 @@ impl Engine {
         if self.has_doc_exceptions && self.page_exceptions(r.page).0 { return Verdict::Pass; }
         let kind = r.kind as u16;
         let can_early_block = !self.has_net_exceptions;
-        let (mut block, mut except, mut important) = (None, None, None);
+        let mut st = CheckState::default();
         let mut ctx = MatchCtx::new(url.raw_host(), r.page);
-
-        let mut eval = |ids: &[u32]| -> bool {
-            for &id in ids {
-                let f = &self.nets[id as usize];
-                if f.kinds & kind == 0 { continue; }
-                if f.exception {
-                    if except.is_some() { continue; }
-                } else if block.is_some() && !f.important {
-                    continue;
-                }
-                // Match URL pattern BEFORE costly PSL / page-host checks!
-                if !f.matches(&url) { continue; }
-                if let Some(want_third) = f.third {
-                    if ctx.is_third() != want_third { continue; }
-                }
-                if !f.domains.is_empty() && !ctx.domains_apply(&f.domains) { continue; }
-                if !f.to.is_empty() && !ctx.to_apply(&f.to) { continue; }
-                if f.exception {
-                    except = Some(id);
-                } else if f.important {
-                    important = Some(id);
-                    return true;
-                } else {
-                    block = Some(id);
-                    if can_early_block { return true; }
-                }
-            }
-            false
-        };
-
         let mut done = false;
-        let mut seen: Option<[u32; 64]> = None;
-        for_each_token_hash_no_frag(url.full.as_bytes(), |t| {
-            let ids = self.index.get(t);
-            if !ids.is_empty() {
-                if !seen_token_insert(&mut seen, t) {
-                    return true;
-                }
-                if eval(ids) {
-                    done = true;
-                    return false;
-                }
+
+        // Stage 1: O(labels) right-to-left domain suffix lookup for pure-domain `||domain^` rules.
+        if (self.domain_kinds_mask & kind) != 0 {
+            for_each_domain_suffix_hash(
+                url.raw_host().as_bytes(),
+                self.domain_has_single_label,
+                self.domain_len_mask,
+                |dh| {
+                    let ids = self.domain_index.get(dh);
+                    if !ids.is_empty() && self.eval_net_ids(ids, kind, can_early_block, &url, &mut ctx, &mut st) {
+                        done = true;
+                        return false;
+                    }
+                    true
+                },
+            );
+            // If a pure-domain block matched and neither `token_index` nor `untokened` can
+            // except or override via `$important`, return immediately without scanning path/query!
+            if !done
+                && st.block.is_some()
+                && !self.has_token_exceptions
+                && !self.has_token_important
+                && !self.has_untokened_exceptions
+                && !self.has_untokened_important
+            {
+                done = true;
             }
-            true
-        });
-        if !done && !self.untokened.is_empty() {
-            eval(&self.untokened);
         }
-        match (important, block, except) {
+
+        // Stage 2: 1-cycle/byte streaming token scan + first-char/length-mask & adaptive Bloom token index.
+        if !done && (self.token_kinds_mask & kind) != 0 {
+            let scan_start = if !self.has_http_scheme_token {
+                url.skip_http_scheme_offset()
+            } else {
+                0
+            };
+            let mut first_hit: u32 = 0;
+            let mut seen: Option<[u32; 64]> = None;
+            for_each_token_hash_no_frag(
+                &url.full.as_bytes()[scan_start..],
+                self.tok_len_mask,
+                self.tok_first_mask,
+                |t| {
+                    let ids = self.index.get(t);
+                    if !ids.is_empty() {
+                        if !seen_token_insert(&mut first_hit, &mut seen, t) {
+                            return true;
+                        }
+                        if self.eval_net_ids(ids, kind, can_early_block, &url, &mut ctx, &mut st) {
+                            done = true;
+                            return false;
+                        }
+                    }
+                    true
+                },
+            );
+        }
+
+        // Stage 3: Untokened rules (only when needed for `kind`).
+        if !done && (self.untokened_kinds_mask & kind) != 0 {
+            self.eval_net_ids(&self.untokened, kind, can_early_block, &url, &mut ctx, &mut st);
+        }
+
+        match (st.important, st.block, st.except) {
             (Some(b), _, _) => Verdict::Block(b),
             (None, Some(b), Some(_)) => Verdict::Excepted(b),
             (None, Some(b), None) => Verdict::Block(b),
             _ => Verdict::Pass,
         }
+    }
+
+    #[inline(always)]
+    fn eval_net_ids<'a>(
+        &self,
+        ids: &[u32],
+        kind: u16,
+        can_early_block: bool,
+        url: &ParsedUrl<'a>,
+        ctx: &mut MatchCtx<'a>,
+        st: &mut CheckState,
+    ) -> bool {
+        for &id in ids {
+            let f = self.nets[id as usize];
+            if f.kinds & kind == 0 { continue; }
+            if f.exception() {
+                if st.except.is_some() { continue; }
+            } else if st.block.is_some() && !f.important() {
+                continue;
+            }
+            // Match URL pattern BEFORE costly PSL / page-host checks!
+            if !self.net_matches(f, url, ctx) { continue; }
+            if let Some(want_third) = f.third() {
+                if ctx.is_third() != want_third { continue; }
+            }
+            if f.domains_idx != NO_DOMAINS && !ctx.domains_apply(&self.domain_store, f.domains_idx) { continue; }
+            if f.to_idx != NO_DOMAINS && !ctx.to_apply(&self.domain_store, f.to_idx) { continue; }
+            if f.exception() {
+                st.except = Some(id);
+            } else if f.important() {
+                st.important = Some(id);
+                return true;
+            } else {
+                st.block = Some(id);
+                if can_early_block { return true; }
+            }
+        }
+        false
     }
 
     /// What an `@@...$document`/`$elemhide`/`$generichide` exception allows on a page:
@@ -1058,36 +1940,65 @@ impl Engine {
 
     fn page_exceptions_parsed(&self, url: &ParsedUrl) -> (bool, bool, bool) {
         let (mut all, mut elem, mut generic) = (false, false, false);
+        let mut ctx = MatchCtx::new(url.raw_host(), url.full);
         let mut eval = |ids: &[u32]| -> bool {
             for &id in ids {
-                let f = &self.nets[id as usize];
-                if !f.matches(url) { continue; }
-                if !f.domains.is_empty() {
+                let f = self.nets[id as usize];
+                if !self.net_matches(f, url, &mut ctx) { continue; }
+                if f.domains_idx != NO_DOMAINS {
                     let host = HostBuf::from_raw(url.raw_host());
-                    if !f.domains.applies(host.as_str()) { continue; }
+                    if !self.domain_store.applies(f.domains_idx, host.as_str()) { continue; }
                 }
-                if f.document { all = true; elem = true; }
-                if f.elemhide { elem = true; }
-                if f.generichide { generic = true; }
+                if f.document() { all = true; elem = true; }
+                if f.elemhide() { elem = true; }
+                if f.generichide() { generic = true; }
                 if all && elem && generic { return true; }
             }
             false
         };
         let mut done = false;
-        let mut seen: Option<[u32; 64]> = None;
-        for_each_token_hash_no_frag(url.full.as_bytes(), |t| {
-            let ids = self.doc_index.get(t);
-            if !ids.is_empty() {
-                if !seen_token_insert(&mut seen, t) {
-                    return true;
-                }
-                if eval(ids) {
-                    done = true;
-                    return false;
-                }
-            }
-            true
-        });
+        if !self.doc_domain_index.is_empty() {
+            for_each_domain_suffix_hash(
+                url.raw_host().as_bytes(),
+                self.doc_domain_has_single_label,
+                self.doc_domain_len_mask,
+                |dh| {
+                    let ids = self.doc_domain_index.get(dh);
+                    if !ids.is_empty() && eval(ids) {
+                        done = true;
+                        return false;
+                    }
+                    true
+                },
+            );
+        }
+        if !done && !self.doc_index.is_empty() {
+            let scan_start = if !self.doc_has_http_scheme_token {
+                url.skip_http_scheme_offset()
+            } else {
+                0
+            };
+            let mut first_hit: u32 = 0;
+            let mut seen: Option<[u32; 64]> = None;
+            for_each_token_hash_no_frag(
+                &url.full.as_bytes()[scan_start..],
+                self.doc_tok_len_mask,
+                self.doc_tok_first_mask,
+                |t| {
+                    let ids = self.doc_index.get(t);
+                    if !ids.is_empty() {
+                        if !seen_token_insert(&mut first_hit, &mut seen, t) {
+                            return true;
+                        }
+                        if eval(ids) {
+                            done = true;
+                            return false;
+                        }
+                    }
+                    true
+                },
+            );
+        }
         if !done && !self.doc_untokened.is_empty() {
             eval(&self.doc_untokened);
         }
@@ -1104,13 +2015,17 @@ impl Engine {
         if no_hiding { return Vec::new() };
         let host_buf = HostBuf::from_raw(url.raw_host());
         let host = host_buf.as_str();
-        let mut out: Vec<&'a str> = Vec::new();
+        let mut out: Vec<&'a str> = if !no_generic && !self.generic_always.is_empty() {
+            Vec::with_capacity(self.generic_always.len() + 16)
+        } else {
+            Vec::with_capacity(24)
+        };
         let mut site_unhide: Vec<&'a str> = Vec::new();
 
         // Site rules with only negated domains (`~a.com##.x`) are disjoint from `specific_by_domain`.
         for &id in &self.specific_negated {
-            let s = &self.specific[id as usize];
-            if !s.domains.applies(host) { continue; }
+            let s = self.specific[id as usize];
+            if !self.domain_store.applies(s.domains_idx, host) { continue; }
             let sel = s.selector.slice(&self.cosmetic_texts);
             if s.exception { site_unhide.push(sel); } else { out.push(sel); }
         }
@@ -1165,8 +2080,8 @@ impl Engine {
                 first_slice.unwrap_or(&[])
             };
             for &id in slice {
-                let s = &self.specific[id as usize];
-                if !s.domains.applies(host) { continue; }
+                let s = self.specific[id as usize];
+                if !self.domain_store.applies(s.domains_idx, host) { continue; }
                 let sel = s.selector.slice(&self.cosmetic_texts);
                 if s.exception { site_unhide.push(sel); } else { out.push(sel); }
             }
@@ -1187,8 +2102,10 @@ impl Engine {
                 true
             });
         }
-        out.sort_unstable();
-        out.dedup();
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
         out
     }
 
@@ -1250,6 +2167,67 @@ impl Engine {
     }
 }
 
+/// Returns `true` if `dom` is a clean dot-separated ASCII hostname suitable for `domain_index`.
+#[inline]
+fn is_clean_index_domain(dom: &[u8]) -> bool {
+    if dom.is_empty() || dom[0] == b'.' || dom[dom.len() - 1] == b'.' {
+        return false;
+    }
+    let mut prev_dot = false;
+    for &b in dom {
+        if b == b'.' {
+            if prev_dot { return false; }
+            prev_dot = true;
+        } else if b.is_ascii_alphanumeric() || b == b'-' {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Streams reversed domain-suffix hashes right-to-left over `raw_host` (ignoring trailing `.`).
+/// Skips finalization & probing for suffix lengths absent from `len_mask`.
+/// Stops early if `f` returns `false`.
+#[inline]
+fn for_each_domain_suffix_hash(
+    raw_host: &[u8],
+    include_single_label: bool,
+    len_mask: u64,
+    mut f: impl FnMut(u32) -> bool,
+) {
+    let mut hl = raw_host.len();
+    while hl > 0 && raw_host[hl - 1] == b'.' {
+        hl -= 1;
+    }
+    if hl == 0 { return; }
+    let host = &raw_host[..hl];
+    let mut h: u32 = 0x811c_9dc5;
+    let mut dots: usize = 0;
+    let mut i = hl;
+    while i > 0 {
+        i -= 1;
+        let b = host[i];
+        if b == b'.' {
+            let slen = hl - i - 1;
+            if (dots > 0 || include_single_label)
+                && (len_mask & len_bit(slen)) != 0
+                && !f(finalize_hash(h ^ (slen as u32)))
+            {
+                return;
+            }
+            dots += 1;
+            h = stream_hash_step(h, b'.');
+        } else {
+            h = stream_hash_step(h, ASCII_LOWER[b as usize]);
+        }
+    }
+    if (dots > 0 || include_single_label) && (len_mask & len_bit(hl)) != 0 {
+        f(finalize_hash(h ^ (hl as u32)));
+    }
+}
+
 fn format_css(rules: &[&str]) -> String {
     const RULE_SUFFIX: &str = "{display:none!important}\n";
     let cap: usize = rules.iter().map(|s| s.len() + RULE_SUFFIX.len()).sum();
@@ -1263,25 +2241,48 @@ fn format_css(rules: &[&str]) -> String {
 
 /// Splits `domains##selector` at its separator, if the line is a cosmetic filter.
 fn cosmetic_split(line: &str) -> Option<(&str, &'static str, &str)> {
+    let bytes = line.as_bytes();
     let mut from = 0;
-    while let Some(i) = line[from..].find('#').map(|i| i + from) {
-        for sep in SEPARATORS {
-            if line[i..].starts_with(sep) {
-                let domains = &line[..i];
-                // Network filters may hold `#` in a URL; a domain list can't hold these.
-                if domains.contains(['/', '|', '$', '^']) { return None; }
-                // `*` is only legal in a cosmetic domain list as a trailing `.*` entity suffix.
-                if domains.contains('*')
-                    && !domains.split(',').map(str::trim).filter(|d| !d.is_empty()).all(|d| {
-                        let d = d.strip_prefix('~').unwrap_or(d);
-                        let body = d.strip_suffix(".*").unwrap_or(d);
-                        !body.is_empty() && !body.contains('*')
-                    })
-                {
-                    return None;
+    while let Some(rel) = line[from..].find('#') {
+        let i = from + rel;
+        let sep: Option<&'static str> = if i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'#' => Some("##"),
+                b'@' => {
+                    if i + 2 < bytes.len() {
+                        match bytes[i + 2] {
+                            b'#' => Some("#@#"),
+                            b'?' if i + 3 < bytes.len() && bytes[i + 3] == b'#' => Some("#@?#"),
+                            b'$' if i + 3 < bytes.len() && bytes[i + 3] == b'#' => Some("#@$#"),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
                 }
-                return Some((domains, sep, &line[i + sep.len()..]));
+                b'?' if i + 2 < bytes.len() && bytes[i + 2] == b'#' => Some("#?#"),
+                b'$' if i + 2 < bytes.len() && bytes[i + 2] == b'#' => Some("#$#"),
+                b'%' if i + 2 < bytes.len() && bytes[i + 2] == b'#' => Some("#%#"),
+                _ => None,
             }
+        } else {
+            None
+        };
+        if let Some(sep) = sep {
+            let domains = &line[..i];
+            // Network filters may hold `#` in a URL; a domain list can't hold these.
+            if domains.contains(['/', '|', '$', '^']) { return None; }
+            // `*` is only legal in a cosmetic domain list as a trailing `.*` entity suffix.
+            if domains.contains('*')
+                && !domains.split(',').map(str::trim).filter(|d| !d.is_empty()).all(|d| {
+                    let d = d.strip_prefix('~').unwrap_or(d);
+                    let body = d.strip_suffix(".*").unwrap_or(d);
+                    !body.is_empty() && !body.contains('*')
+                })
+            {
+                return None;
+            }
+            return Some((domains, sep, &line[i + sep.len()..]));
         }
         from = i + 1;
     }
@@ -1360,55 +2361,83 @@ fn selector_key(s: &str) -> Option<&str> {
     key
 }
 
+/// Authority byte classification LUT for single-branch URL host scanning:
+/// 0 = host char, 1 = authority terminator (`/`, `?`, `#`, `\`), 2 = `@`, 3 = `:`.
+const AUTH_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'/' as usize] = 1;
+    t[b'?' as usize] = 1;
+    t[b'#' as usize] = 1;
+    t[b'\\' as usize] = 1;
+    t[b'@' as usize] = 2;
+    t[b':' as usize] = 3;
+    t
+};
+
 /// Zero-copy parsed URL slice + host byte range; scans only through the authority.
 struct ParsedUrl<'a> {
     full: &'a str,
     host: core::ops::Range<usize>,
+    /// 8 for `https://`, 7 for `http://`, 0 otherwise.
+    http_scheme_len: u8,
 }
 
 impl<'a> ParsedUrl<'a> {
     #[inline]
     fn parse(url: &'a str) -> Option<ParsedUrl<'a>> {
         let bytes = url.as_bytes();
-        // Require a valid RFC 3986 scheme before `://` so relative paths, `javascript:`,
-        // and `data:` URLs cannot spoof a host via an embedded `://`.
-        if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() { return None; }
-        let mut i = 1;
-        let scheme_end = loop {
-            if i + 2 >= bytes.len() { return None; }
-            let b = bytes[i];
-            if b == b':' {
-                if bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
-                    break i;
+        let (mut start, is_special, http_scheme_len) = if bytes.starts_with(b"https://") {
+            (8usize, true, 8u8)
+        } else if bytes.starts_with(b"http://") {
+            (7usize, true, 7u8)
+        } else {
+            // General RFC 3986 scheme check before `://` so relative paths, `javascript:`,
+            // and `data:` URLs cannot spoof a host via an embedded `://`.
+            if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() { return None; }
+            let mut i = 1;
+            let scheme_end = loop {
+                if i + 2 >= bytes.len() { return None; }
+                let b = bytes[i];
+                if b == b':' {
+                    if bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
+                        break i;
+                    }
+                    return None;
                 }
-                return None;
-            }
-            if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
-                return None;
-            }
-            i += 1;
+                if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+                    return None;
+                }
+                i += 1;
+            };
+            let scheme = &bytes[..scheme_end];
+            let special = scheme.eq_ignore_ascii_case(b"http")
+                || scheme.eq_ignore_ascii_case(b"https")
+                || scheme.eq_ignore_ascii_case(b"ws")
+                || scheme.eq_ignore_ascii_case(b"wss")
+                || scheme.eq_ignore_ascii_case(b"ftp");
+            (scheme_end + 3, special, 0u8)
         };
-        let mut start = scheme_end + 3;
-        let scheme = &bytes[..scheme_end];
         // WHATWG URL special schemes ignore consecutive `/` and `\` immediately after `://`.
-        if scheme.eq_ignore_ascii_case(b"http")
-            || scheme.eq_ignore_ascii_case(b"https")
-            || scheme.eq_ignore_ascii_case(b"ws")
-            || scheme.eq_ignore_ascii_case(b"wss")
-            || scheme.eq_ignore_ascii_case(b"ftp")
-        {
+        if is_special {
             while start < bytes.len() && matches!(bytes[start], b'/' | b'\\') {
                 start += 1;
             }
         }
+        // Single-pass LUT-driven authority scan tracking last `@` and first `:` after it.
         let mut end = start;
         let mut host_start = start;
+        let mut first_colon: usize = usize::MAX;
         while end < bytes.len() {
-            let b = bytes[end];
-            // Treat `\` as an authority terminator per WHATWG URL so `evil.com\good.com`
-            // and `good.com\@evil.com` cannot spoof hosts.
-            if b == b'/' || b == b'?' || b == b'#' || b == b'\\' { break; }
-            if b == b'@' { host_start = end + 1; }
+            let cls = AUTH_CLASS[bytes[end] as usize];
+            if cls != 0 {
+                if cls == 1 { break; }
+                if cls == 2 {
+                    host_start = end + 1;
+                    first_colon = usize::MAX;
+                } else if first_colon == usize::MAX {
+                    first_colon = end;
+                }
+            }
             end += 1;
         }
         let host_end = if bytes.get(host_start) == Some(&b'[') {
@@ -1416,17 +2445,19 @@ impl<'a> ParsedUrl<'a> {
                 Some(j) => host_start + j + 1,
                 None => end,
             }
+        } else if first_colon != usize::MAX {
+            first_colon
         } else {
-            match bytes[host_start..end].iter().position(|&b| b == b':') {
-                Some(j) => host_start + j,
-                None => end,
-            }
+            end
         };
-        Some(ParsedUrl { full: url, host: host_start..host_end })
+        Some(ParsedUrl { full: url, host: host_start..host_end, http_scheme_len })
     }
 
     #[inline(always)]
     fn raw_host(&self) -> &'a str { &self.full[self.host.clone()] }
+
+    #[inline(always)]
+    fn skip_http_scheme_offset(&self) -> usize { self.http_scheme_len as usize }
 
     /// URL bytes truncated at `#` (only scanned when a non-pure-domain pattern matches).
     #[inline]
@@ -1476,19 +2507,50 @@ impl<'a> HostBuf<'a> {
     }
 }
 
-/// Tiny lazy context for `third`, `$domain=`, and `$to=`.
+#[derive(Default)]
+struct CheckState {
+    block: Option<u32>,
+    except: Option<u32>,
+    important: Option<u32>,
+}
+
+/// Returns the trailing two dot-separated labels of `host` (with trailing dots already trimmed),
+/// e.g. `"static.hotjar.com"` -> `Some(b"hotjar.com")`, or `None` if fewer than 2 labels.
+#[inline]
+fn last_two_labels(host: &[u8]) -> Option<&[u8]> {
+    let mut dots = 0usize;
+    let mut i = host.len();
+    while i > 0 {
+        i -= 1;
+        if host[i] == b'.' {
+            dots += 1;
+            if dots == 2 {
+                return Some(&host[i + 1..]);
+            }
+        }
+    }
+    if dots == 1 { Some(host) } else { None }
+}
+
+/// Tiny lazy context for `no_frag`, `third`, `$domain=`, and `$to=`.
 /// Avoids placing 512B host buffers on `Engine::check`'s hot stack frame.
 struct MatchCtx<'a> {
     raw_url_host: &'a str,
     page: &'a str,
     raw_page_host: Option<&'a str>,
+    no_frag: Option<&'a [u8]>,
     third: Option<bool>,
 }
 
 impl<'a> MatchCtx<'a> {
     #[inline(always)]
     fn new(raw_url_host: &'a str, page: &'a str) -> Self {
-        Self { raw_url_host, page, raw_page_host: None, third: None }
+        Self { raw_url_host, page, raw_page_host: None, no_frag: None, third: None }
+    }
+
+    #[inline(always)]
+    fn no_frag_bytes(&mut self, url: &ParsedUrl<'a>) -> &'a [u8] {
+        *self.no_frag.get_or_insert_with(|| url.no_frag_bytes())
     }
 
     #[inline]
@@ -1501,8 +2563,28 @@ impl<'a> MatchCtx<'a> {
     #[inline(never)]
     fn is_third(&mut self) -> bool {
         if let Some(t) = self.third { return t; }
+        let rph = self.raw_page_host();
+        if self.raw_url_host == rph {
+            self.third = Some(false);
+            return false;
+        }
+        let uh_trim = self.raw_url_host.trim_end_matches('.');
+        let ph_trim = rph.trim_end_matches('.');
+        if uh_trim.eq_ignore_ascii_case(ph_trim) {
+            self.third = Some(false);
+            return false;
+        }
+        // Sound PSL short-circuit: `psl::domain_str` always returns at least 2 dot-separated
+        // labels (`<reg>.<suffix>`). If both hosts have >=2 labels and their trailing 2 labels
+        // differ case-insensitively, their eTLD+1 domains CANNOT be equal -> guaranteed third-party!
+        if let (Some(u2), Some(p2)) = (last_two_labels(uh_trim.as_bytes()), last_two_labels(ph_trim.as_bytes())) {
+            if !u2.eq_ignore_ascii_case(p2) {
+                self.third = Some(true);
+                return true;
+            }
+        }
         let uh_buf = HostBuf::from_raw(self.raw_url_host);
-        let ph_buf = HostBuf::from_raw(self.raw_page_host());
+        let ph_buf = HostBuf::from_raw(rph);
         let uh = uh_buf.as_str();
         let ph = ph_buf.as_str();
         let t = if uh == ph {
@@ -1518,15 +2600,15 @@ impl<'a> MatchCtx<'a> {
     }
 
     #[inline(never)]
-    fn domains_apply(&mut self, domains: &Domains) -> bool {
+    fn domains_apply(&mut self, store: &DomainStore, idx: u32) -> bool {
         let ph_buf = HostBuf::from_raw(self.raw_page_host());
-        domains.applies(ph_buf.as_str())
+        store.applies(idx, ph_buf.as_str())
     }
 
     #[inline(never)]
-    fn to_apply(&self, to: &Domains) -> bool {
+    fn to_apply(&self, store: &DomainStore, idx: u32) -> bool {
         let uh_buf = HostBuf::from_raw(self.raw_url_host);
-        to.applies(uh_buf.as_str())
+        store.applies(idx, uh_buf.as_str())
     }
 }
 
@@ -1539,6 +2621,28 @@ fn matches_pure_domain(host: &[u8], dom: &[u8]) -> bool {
     if hl < dl { return false; }
     if hl > dl && host[hl - dl - 1] != b'.' { return false; }
     host[hl - dl..].eq_ignore_ascii_case(dom)
+}
+
+#[inline]
+fn matches_host_prefix(t: &ParsedUrl, no_frag: &[u8], pat: &[u8]) -> bool {
+    let Some(sep) = pat.iter().position(|&b| b == b'/' || b == b'?') else { return false };
+    let dom = &pat[..sep];
+    let host = t.raw_host().as_bytes();
+    let hl = host.len();
+    let dl = dom.len();
+    if hl < dl { return false; }
+    if hl > dl && host[hl - dl - 1] != b'.' { return false; }
+    if !host[hl - dl..].eq_ignore_ascii_case(dom) { return false; }
+    let rest = &pat[sep..];
+    let tail = &no_frag[t.host.end..];
+    if rest.last() == Some(&b'^') {
+        let prefix = &rest[..rest.len() - 1];
+        if tail.len() < prefix.len() { return false; }
+        if !tail[..prefix.len()].eq_ignore_ascii_case(prefix) { return false; }
+        tail.len() == prefix.len() || separator(tail[prefix.len()])
+    } else {
+        tail.len() >= rest.len() && tail[..rest.len()].eq_ignore_ascii_case(rest)
+    }
 }
 
 #[inline(always)]
@@ -1639,9 +2743,20 @@ fn maximal_suffix<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREFI
     (left, period)
 }
 
+/// SWAR zero-byte test: non-zero iff `w` contains `byte`; lowest set `0x80` bit
+/// (`trailing_zeros() >> 3`) is always the exact index of the first matching byte.
+#[inline(always)]
+fn has_byte_u64(w: u64, byte: u8) -> u64 {
+    const H: u64 = 0x8080_8080_8080_8080;
+    const L: u64 = 0x0101_0101_0101_0101;
+    let x = w ^ (byte as u64 * L);
+    x.wrapping_sub(L) & !x & H
+}
+
 /// Guaranteed O(|haystack| + |needle|) time, O(1) space, zero-allocation substring search.
-/// Uses a fast first+last byte scan for short needles and Crochemore-Perrin Two-Way for
-/// longer needles so adversarial repetitive patterns cannot trigger quadratic blowup.
+/// Uses SWAR 8-byte rare-endpoint acceleration + other-endpoint guard for short needles and
+/// Crochemore-Perrin Two-Way for longer needles so adversarial repetitive patterns
+/// cannot trigger quadratic blowup.
 /// When `CANON_SEP` is true, every separator byte (and `^`) maps to `b'^'`.
 #[inline]
 fn find_bytes<const MATCH_CASE: bool, const CANON_SEP: bool>(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1665,6 +2780,38 @@ fn find_bytes_impl<const MATCH_CASE: bool, const CANON_SEP: bool, const DOT_PREF
         let last = norm::<MATCH_CASE, CANON_SEP>(pat_byte::<DOT_PREFIX>(needle, nl - 1));
         let end = haystack.len() - nl;
         let mut i = 0;
+        if !CANON_SEP {
+            // Most URL filter substrings start with `/` or `.`; scan the rarer last byte with SWAR!
+            let scan_last = matches!(first, b'/' | b'.' | b'?' | b'&' | b'=');
+            let (probe_byte, probe_off) = if scan_last { (last, nl - 1) } else { (first, 0) };
+            let or_mask = if !MATCH_CASE && probe_byte.is_ascii_lowercase() {
+                0x2020_2020_2020_2020u64
+            } else {
+                0u64
+            };
+            while i + 8 <= end + 1 {
+                let p = i + probe_off;
+                let w = u64::from_le_bytes([
+                    haystack[p], haystack[p + 1], haystack[p + 2], haystack[p + 3],
+                    haystack[p + 4], haystack[p + 5], haystack[p + 6], haystack[p + 7],
+                ]);
+                let mask = has_byte_u64(w | or_mask, probe_byte);
+                if mask == 0 {
+                    i += 8;
+                    continue;
+                }
+                i += (mask.trailing_zeros() >> 3) as usize;
+                let other_ok = if scan_last {
+                    eq_byte::<MATCH_CASE, false>(haystack[i], first)
+                } else {
+                    eq_byte::<MATCH_CASE, false>(haystack[i + nl - 1], last)
+                };
+                if other_ok && eq_pat_slice::<MATCH_CASE, false, DOT_PREFIX>(&haystack[i..i + nl], needle, 0) {
+                    return Some(i);
+                }
+                i += 1;
+            }
+        }
         while i <= end {
             if eq_byte::<MATCH_CASE, CANON_SEP>(haystack[i], first)
                 && eq_byte::<MATCH_CASE, CANON_SEP>(haystack[i + nl - 1], last)
@@ -1857,46 +3004,27 @@ fn match_seg_end_host_aligned<const MATCH_CASE: bool>(
     false
 }
 
-impl Net {
-    #[inline]
-    fn matches(&self, t: &ParsedUrl) -> bool {
-        match self.mode {
-            MatchMode::PureDomain => matches_pure_domain(t.raw_host().as_bytes(), &self.pattern),
-            MatchMode::PureSubstr => matches_pure_substr(t.no_frag_bytes(), &self.pattern),
-            MatchMode::Glob => {
-                if self.match_case {
-                    self.matches_glob::<true>(t)
-                } else {
-                    self.matches_glob::<false>(t)
-                }
-            }
+fn matches_glob<const MATCH_CASE: bool>(f: Net, p: &[u8], t: &ParsedUrl, s: &[u8]) -> bool {
+    if f.start_anchor() { return glob::<MATCH_CASE>(p, s, 0, f.end_anchor(), false); }
+    if f.host_anchor() {
+        let h = t.host.clone();
+        if let Some(star_pos) = p.iter().position(|&b| b == b'*') {
+            // Monotonicity: matching `first_seg` at the earliest host boundary maximizes
+            // the remaining suffix for `*rest`, so checking `*rest` once is exact.
+            let first_seg = &p[..star_pos];
+            let rest = &p[star_pos + 1..];
+            let Some(next) = find_seg_host_aligned::<MATCH_CASE>(first_seg, s, h.start, h.end) else {
+                return false;
+            };
+            return glob::<MATCH_CASE>(rest, s, next, f.end_anchor(), true);
         }
-    }
-
-    fn matches_glob<const MATCH_CASE: bool>(&self, t: &ParsedUrl) -> bool {
-        let s = t.no_frag_bytes();
-        let p = &self.pattern[..];
-        if self.start_anchor { return glob::<MATCH_CASE>(p, s, 0, self.end_anchor, false); }
-        if self.host_anchor {
-            let h = t.host.clone();
-            if let Some(star_pos) = p.iter().position(|&b| b == b'*') {
-                // Monotonicity: matching `first_seg` at the earliest host boundary maximizes
-                // the remaining suffix for `*rest`, so checking `*rest` once is exact.
-                let first_seg = &p[..star_pos];
-                let rest = &p[star_pos + 1..];
-                let Some(next) = find_seg_host_aligned::<MATCH_CASE>(first_seg, s, h.start, h.end) else {
-                    return false;
-                };
-                return glob::<MATCH_CASE>(rest, s, next, self.end_anchor, true);
-            }
-            if self.end_anchor {
-                return match_seg_end_host_aligned::<MATCH_CASE>(p, s, h.start, h.end);
-            }
-            return find_seg_host_aligned::<MATCH_CASE>(p, s, h.start, h.end).is_some();
+        if f.end_anchor() {
+            return match_seg_end_host_aligned::<MATCH_CASE>(p, s, h.start, h.end);
         }
-        if p.is_empty() { return true; }
-        glob::<MATCH_CASE>(p, s, 0, self.end_anchor, true)
+        return find_seg_host_aligned::<MATCH_CASE>(p, s, h.start, h.end).is_some();
     }
+    if p.is_empty() { return true; }
+    glob::<MATCH_CASE>(p, s, 0, f.end_anchor(), true)
 }
 
 /// A separator for `^`: anything but a letter, digit or `_ - . %`.
@@ -2153,12 +3281,24 @@ fn glob<const MATCH_CASE: bool>(p: &[u8], s: &[u8], at: usize, end: bool, unanch
     }
 }
 
-/// Lazy stack-resident 2-way set-associative cache of non-zero token hashes seen in a
-/// single URL, preventing repeated-token DoS without heap allocations.
+/// Lazy register + stack-resident 2-way set-associative cache of non-zero token hashes seen
+/// in a single URL, preventing repeated-token DoS without heap allocations or eager stack zeroing.
 /// Returns `true` if `t` was not yet seen and was inserted.
 #[inline]
-fn seen_token_insert(cache: &mut Option<[u32; 64]>, t: u32) -> bool {
-    let slots = cache.get_or_insert([0u32; 64]);
+fn seen_token_insert(first_hit: &mut u32, cache: &mut Option<[u32; 64]>, t: u32) -> bool {
+    if *first_hit == 0 {
+        *first_hit = t;
+        return true;
+    }
+    if *first_hit == t {
+        return false;
+    }
+    let slots = cache.get_or_insert_with(|| {
+        let mut arr = [0u32; 64];
+        let b0 = ((*first_hit as usize) & 31) * 2;
+        arr[b0] = *first_hit;
+        arr
+    });
     let base = ((t as usize) & 31) * 2;
     if slots[base] == t || slots[base + 1] == t {
         return false;
@@ -2186,44 +3326,47 @@ const TOKEN_LOWER: [u8; 256] = {
     t
 };
 
-#[inline(always)]
-fn finalize_hash(mut h: u32) -> u32 {
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85eb_ca6b);
-    h ^= h >> 13;
-    if h == 0 { 1 } else { h }
-}
-
-fn hash(t: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for &c in t {
-        h = (h ^ c.to_ascii_lowercase() as u32).wrapping_mul(0x0100_0193);
-    }
-    finalize_hash(h)
-}
-
-/// Streams token hashes directly from raw URL bytes (stopping at `#`) with zero
-/// allocations or copies. Stops early if `f` returns `false`.
+/// Streams token hashes directly from raw URL bytes (stopping at `#`) using a tight nested
+/// 1-cycle/byte rotate-add loop with first-byte + length bitmask pre-filtering and zero allocations.
+/// Stops early if `f` returns `false`.
 #[inline]
-fn for_each_token_hash_no_frag(s: &[u8], mut f: impl FnMut(u32) -> bool) {
-    let mut h: u32 = 0x811c_9dc5;
-    let mut len: usize = 0;
-    for &b in s {
-        let lc = TOKEN_LOWER[b as usize];
-        if lc != 0 {
-            h = (h ^ lc as u32).wrapping_mul(0x0100_0193);
-            len += 1;
-        } else {
-            if len > 1 && !f(finalize_hash(h)) {
-                return;
-            }
-            if b == b'#' { return; }
-            h = 0x811c_9dc5;
-            len = 0;
+fn for_each_token_hash_no_frag(
+    s: &[u8],
+    len_mask: u64,
+    first_mask: u64,
+    mut f: impl FnMut(u32) -> bool,
+) {
+    let n = s.len();
+    let mut i = 0usize;
+    while i < n {
+        let mut lc = TOKEN_LOWER[s[i] as usize];
+        if lc == 0 {
+            if s[i] == b'#' { return; }
+            i += 1;
+            continue;
         }
-    }
-    if len > 1 {
-        f(finalize_hash(h));
+        let first_lc = lc;
+        let mut h = stream_hash_step(0x811c_9dc5, lc);
+        let mut len = 1usize;
+        i += 1;
+        while i < n {
+            lc = TOKEN_LOWER[s[i] as usize];
+            if lc == 0 { break; }
+            h = stream_hash_step(h, lc);
+            len += 1;
+            i += 1;
+        }
+        if len > 1
+            && (first_mask & FIRST_CHAR_BIT[first_lc as usize]) != 0
+            && (len_mask & len_bit(len)) != 0
+            && !f(finalize_hash(h ^ (len as u32)))
+        {
+            return;
+        }
+        if i < n {
+            if s[i] == b'#' { return; }
+            i += 1;
+        }
     }
 }
 
@@ -2242,11 +3385,11 @@ fn is_common_token(t: &[u8]) -> bool {
     list.iter().any(|&c| t.eq_ignore_ascii_case(c))
 }
 
-/// The filter's best index key: a whole token (one a matching address must hold exactly)
+/// The filter's best index key: `(token_hash, token_len, first_char_bit, is_http_scheme_token)`
 /// chosen to minimize bucket crowding in `map`, breaking ties by length and specificity.
 /// `None` if the pattern has no whole token.
-fn best_token(p: &[u8], anchored_start: bool, anchored_end: bool, map: &TokenMap) -> Option<u32> {
-    let mut best: Option<(u32, usize, i32)> = None;
+fn best_token(p: &[u8], anchored_start: bool, anchored_end: bool, map: &TokenMap) -> Option<(u32, usize, u64, bool)> {
+    let mut best: Option<(u32, usize, u64, usize, i32, bool)> = None;
     let first_slash = p.iter().position(|&b| b == b'/');
     let mut i = 0;
     while i < p.len() {
@@ -2260,22 +3403,27 @@ fn best_token(p: &[u8], anchored_start: bool, anchored_end: bool, map: &TokenMap
         let is_common = is_common_token(t);
         let path_bonus = if !is_common && t.len() >= 5 && first_slash.is_some_and(|sl| start > sl) { 3 } else { 0 };
         let tie_score = t.len() as i32 + path_bonus - if is_common { 100 } else { 0 };
-        let h = hash(t);
+        let h = hash_token_bytes(t);
         let base_penalty = if is_common {
             64
         } else if t.len() == 2 {
-            6
-        } else if t.len() == 3 {
             2
+        } else if t.len() == 3 {
+            1
         } else {
             0
         };
         let cost = map.bucket_len(h) + base_penalty;
-        if best.is_none_or(|(_, bc, bs)| cost < bc || (cost == bc && tie_score > bs)) {
-            best = Some((h, cost, tie_score));
+        if cost == 0 && !is_common && t.len() >= 6 && (first_slash.is_none() || first_slash.is_some_and(|sl| start > sl)) {
+            let is_http = t.eq_ignore_ascii_case(b"http") || t.eq_ignore_ascii_case(b"https");
+            return Some((h, t.len(), FIRST_CHAR_BIT[t[0] as usize], is_http));
+        }
+        if best.is_none_or(|(_, _, _, bc, bs, _)| cost < bc || (cost == bc && tie_score > bs)) {
+            let is_http = t.eq_ignore_ascii_case(b"http") || t.eq_ignore_ascii_case(b"https");
+            best = Some((h, t.len(), FIRST_CHAR_BIT[t[0] as usize], cost, tie_score, is_http));
         }
     }
-    best.map(|(h, _, _)| h)
+    best.map(|(h, tlen, fbit, _, _, is_http)| (h, tlen, fbit, is_http))
 }
 
 /// Shields' own small list, for before any list is downloaded: the commonest ad and

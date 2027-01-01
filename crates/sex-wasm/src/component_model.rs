@@ -13,7 +13,6 @@
 
 use alloc::{
     boxed::Box,
-    collections::BTreeMap,
     string::String,
     vec::Vec,
 };
@@ -84,6 +83,25 @@ impl CanonBudget {
         let next = self
             .values_used
             .checked_add(1)
+            .ok_or(CanonError::MaxElementsExceeded {
+                count: usize::MAX,
+                max: self.limits.max_values,
+            })?;
+        if next > self.limits.max_values {
+            return Err(CanonError::MaxElementsExceeded {
+                count: next,
+                max: self.limits.max_values,
+            });
+        }
+        self.values_used = next;
+        Ok(())
+    }
+
+    #[inline]
+    fn charge_values(&mut self, count: usize) -> Result<(), CanonError> {
+        let next = self
+            .values_used
+            .checked_add(count)
             .ok_or(CanonError::MaxElementsExceeded {
                 count: usize::MAX,
                 max: self.limits.max_values,
@@ -189,23 +207,45 @@ impl fmt::Display for ResourceError {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum TableEntry {
+enum Slot {
+    Empty,
     Own {
+        id: u32,
         ty: ResourceTypeId,
         rep: ResourceRep,
         lend_count: u32,
     },
     Borrow {
+        id: u32,
         ty: ResourceTypeId,
         rep: ResourceRep,
         owner_id: u32,
     },
 }
 
+impl Slot {
+    #[inline]
+    const fn id(self) -> u32 {
+        match self {
+            Self::Empty => 0,
+            Self::Own { id, .. } | Self::Borrow { id, .. } => id,
+        }
+    }
+}
+
+#[inline]
+const fn hash_handle_id(id: u32) -> usize {
+    (id.wrapping_mul(0x9E37_79B9) ^ (id >> 16)) as usize
+}
+
 /// Component Model resource table with strict Own/Borrow use-after-free protection.
+///
+/// Backed by a flat open-addressed hash table with backward-shift deletion for O(1)
+/// cache-friendly handle operations without tombstones or per-handle node allocations.
 #[derive(Clone, Debug)]
 pub struct ResourceTable {
-    entries: BTreeMap<u32, TableEntry>,
+    slots: Vec<Slot>,
+    live: usize,
     next_id: u32,
     max_entries: usize,
 }
@@ -220,24 +260,93 @@ impl ResourceTable {
     /// Creates a new `ResourceTable` bounded to `max_entries` live handles.
     pub const fn new(max_entries: usize) -> Self {
         Self {
-            entries: BTreeMap::new(),
+            slots: Vec::new(),
+            live: 0,
             next_id: 1,
             max_entries,
         }
     }
 
     /// Number of currently live handles (both `own` and `borrow`).
+    #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.live
     }
 
     /// Returns `true` if no handles are currently live.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.live == 0
+    }
+
+    #[inline]
+    fn find_slot(&self, id: u32) -> Option<usize> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = hash_handle_id(id) & mask;
+        loop {
+            match self.slots[idx] {
+                Slot::Empty => return None,
+                Slot::Own { id: sid, .. } | Slot::Borrow { id: sid, .. } if sid == id => {
+                    return Some(idx);
+                }
+                _ => idx = (idx + 1) & mask,
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_raw(slots: &mut [Slot], entry: Slot) {
+        let mask = slots.len() - 1;
+        let mut idx = hash_handle_id(entry.id()) & mask;
+        while !matches!(slots[idx], Slot::Empty) {
+            idx = (idx + 1) & mask;
+        }
+        slots[idx] = entry;
+    }
+
+    fn grow_if_needed(&mut self) {
+        let cap = self.slots.len();
+        if cap > 0 && self.live.saturating_add(1).saturating_mul(10) <= cap.saturating_mul(7) {
+            return;
+        }
+        let new_cap = if cap == 0 { 16 } else { cap * 2 };
+        let mut new_slots = alloc::vec![Slot::Empty; new_cap];
+        for slot in self.slots.iter().copied() {
+            if !matches!(slot, Slot::Empty) {
+                Self::insert_raw(&mut new_slots, slot);
+            }
+        }
+        self.slots = new_slots;
+    }
+
+    #[inline]
+    fn remove_at(&mut self, mut hole: usize) {
+        let mask = self.slots.len() - 1;
+        let mut curr = (hole + 1) & mask;
+        loop {
+            let slot = self.slots[curr];
+            if matches!(slot, Slot::Empty) {
+                break;
+            }
+            let home = hash_handle_id(slot.id()) & mask;
+            let dist_curr = curr.wrapping_sub(home) & mask;
+            let dist_hole = curr.wrapping_sub(hole) & mask;
+            if dist_curr >= dist_hole {
+                self.slots[hole] = slot;
+                hole = curr;
+            }
+            curr = (curr + 1) & mask;
+        }
+        self.slots[hole] = Slot::Empty;
+        self.live -= 1;
     }
 
     fn alloc_id(&mut self) -> Result<u32, ResourceError> {
-        if self.entries.len() >= self.max_entries {
+        if self.live >= self.max_entries {
             return Err(ResourceError::TableFull);
         }
         let id = self.next_id;
@@ -252,51 +361,58 @@ impl ResourceTable {
         rep: ResourceRep,
     ) -> Result<OwnHandle, ResourceError> {
         let id = self.alloc_id()?;
-        self.entries.insert(
-            id,
-            TableEntry::Own {
+        self.grow_if_needed();
+        Self::insert_raw(
+            &mut self.slots,
+            Slot::Own {
+                id,
                 ty,
                 rep,
                 lend_count: 0,
             },
         );
+        self.live += 1;
         Ok(OwnHandle { id, ty })
     }
 
     /// Creates a `borrow<ty>` handle lending from `own`, incrementing `own`'s borrow count.
     pub fn borrow(&mut self, own: OwnHandle) -> Result<BorrowHandle, ResourceError> {
-        // Validate owner and read its rep first.
-        let (owner_ty, rep, next_lend) = match self.entries.get(&own.id) {
-            Some(TableEntry::Own {
+        let own_idx = self.find_slot(own.id).ok_or(ResourceError::InvalidHandle)?;
+        let (owner_ty, rep, next_lend) = match self.slots[own_idx] {
+            Slot::Own {
                 ty,
                 rep,
                 lend_count,
-            }) => {
-                if *ty != own.ty {
+                ..
+            } => {
+                if ty != own.ty {
                     return Err(ResourceError::TypeMismatch {
                         expected: own.ty,
-                        actual: *ty,
+                        actual: ty,
                     });
                 }
                 let next = lend_count.checked_add(1).ok_or(ResourceError::TableFull)?;
-                (*ty, *rep, next)
+                (ty, rep, next)
             }
-            Some(TableEntry::Borrow { .. }) => return Err(ResourceError::WrongHandleKind),
-            None => return Err(ResourceError::InvalidHandle),
+            Slot::Borrow { .. } => return Err(ResourceError::WrongHandleKind),
+            Slot::Empty => return Err(ResourceError::InvalidHandle),
         };
 
         let borrow_id = self.alloc_id()?;
-        if let Some(TableEntry::Own { lend_count, .. }) = self.entries.get_mut(&own.id) {
+        if let Slot::Own { lend_count, .. } = &mut self.slots[own_idx] {
             *lend_count = next_lend;
         }
-        self.entries.insert(
-            borrow_id,
-            TableEntry::Borrow {
+        self.grow_if_needed();
+        Self::insert_raw(
+            &mut self.slots,
+            Slot::Borrow {
+                id: borrow_id,
                 ty: owner_ty,
                 rep,
                 owner_id: own.id,
             },
         );
+        self.live += 1;
         Ok(BorrowHandle {
             id: borrow_id,
             ty: owner_ty,
@@ -305,74 +421,84 @@ impl ResourceTable {
 
     /// Resolves the [`ResourceRep`] of a live `OwnHandle`.
     pub fn rep_own(&self, own: OwnHandle) -> Result<ResourceRep, ResourceError> {
-        match self.entries.get(&own.id) {
-            Some(TableEntry::Own { ty, rep, .. }) => {
-                if *ty != own.ty {
+        let idx = self.find_slot(own.id).ok_or(ResourceError::InvalidHandle)?;
+        match self.slots[idx] {
+            Slot::Own { ty, rep, .. } => {
+                if ty != own.ty {
                     return Err(ResourceError::TypeMismatch {
                         expected: own.ty,
-                        actual: *ty,
+                        actual: ty,
                     });
                 }
-                Ok(*rep)
+                Ok(rep)
             }
-            Some(TableEntry::Borrow { .. }) => Err(ResourceError::WrongHandleKind),
-            None => Err(ResourceError::InvalidHandle),
+            Slot::Borrow { .. } => Err(ResourceError::WrongHandleKind),
+            Slot::Empty => Err(ResourceError::InvalidHandle),
         }
     }
 
     /// Resolves the [`ResourceRep`] of a live `BorrowHandle`.
     pub fn rep_borrow(&self, borrow: BorrowHandle) -> Result<ResourceRep, ResourceError> {
-        match self.entries.get(&borrow.id) {
-            Some(TableEntry::Borrow { ty, rep, .. }) => {
-                if *ty != borrow.ty {
+        let idx = self
+            .find_slot(borrow.id)
+            .ok_or(ResourceError::InvalidHandle)?;
+        match self.slots[idx] {
+            Slot::Borrow { ty, rep, .. } => {
+                if ty != borrow.ty {
                     return Err(ResourceError::TypeMismatch {
                         expected: borrow.ty,
-                        actual: *ty,
+                        actual: ty,
                     });
                 }
-                Ok(*rep)
+                Ok(rep)
             }
-            Some(TableEntry::Own { .. }) => Err(ResourceError::WrongHandleKind),
-            None => Err(ResourceError::InvalidHandle),
+            Slot::Own { .. } => Err(ResourceError::WrongHandleKind),
+            Slot::Empty => Err(ResourceError::InvalidHandle),
         }
     }
 
     /// Returns the number of currently active borrows on `own`.
     pub fn lend_count(&self, own: OwnHandle) -> Result<u32, ResourceError> {
-        match self.entries.get(&own.id) {
-            Some(TableEntry::Own { ty, lend_count, .. }) => {
-                if *ty != own.ty {
+        let idx = self.find_slot(own.id).ok_or(ResourceError::InvalidHandle)?;
+        match self.slots[idx] {
+            Slot::Own { ty, lend_count, .. } => {
+                if ty != own.ty {
                     return Err(ResourceError::TypeMismatch {
                         expected: own.ty,
-                        actual: *ty,
+                        actual: ty,
                     });
                 }
-                Ok(*lend_count)
+                Ok(lend_count)
             }
-            Some(TableEntry::Borrow { .. }) => Err(ResourceError::WrongHandleKind),
-            None => Err(ResourceError::InvalidHandle),
+            Slot::Borrow { .. } => Err(ResourceError::WrongHandleKind),
+            Slot::Empty => Err(ResourceError::InvalidHandle),
         }
     }
 
     /// Drops an active `BorrowHandle`, decrementing its owner's `lend_count`.
     pub fn drop_borrow(&mut self, borrow: BorrowHandle) -> Result<(), ResourceError> {
-        let owner_id = match self.entries.get(&borrow.id) {
-            Some(TableEntry::Borrow { ty, owner_id, .. }) => {
-                if *ty != borrow.ty {
+        let idx = self
+            .find_slot(borrow.id)
+            .ok_or(ResourceError::InvalidHandle)?;
+        let owner_id = match self.slots[idx] {
+            Slot::Borrow { ty, owner_id, .. } => {
+                if ty != borrow.ty {
                     return Err(ResourceError::TypeMismatch {
                         expected: borrow.ty,
-                        actual: *ty,
+                        actual: ty,
                     });
                 }
-                *owner_id
+                owner_id
             }
-            Some(TableEntry::Own { .. }) => return Err(ResourceError::WrongHandleKind),
-            None => return Err(ResourceError::InvalidHandle),
+            Slot::Own { .. } => return Err(ResourceError::WrongHandleKind),
+            Slot::Empty => return Err(ResourceError::InvalidHandle),
         };
 
-        self.entries.remove(&borrow.id);
-        if let Some(TableEntry::Own { lend_count, .. }) = self.entries.get_mut(&owner_id) {
-            *lend_count = lend_count.saturating_sub(1);
+        self.remove_at(idx);
+        if let Some(owner_idx) = self.find_slot(owner_id) {
+            if let Slot::Own { lend_count, .. } = &mut self.slots[owner_idx] {
+                *lend_count = lend_count.saturating_sub(1);
+            }
         }
         Ok(())
     }
@@ -383,31 +509,33 @@ impl ResourceTable {
     /// [`ResourceError::ActiveBorrowsRemain`] if `lend_count > 0`, leaving the
     /// owner handle intact in the table.
     pub fn drop_own(&mut self, own: OwnHandle) -> Result<ResourceRep, ResourceError> {
-        let rep = match self.entries.get(&own.id) {
-            Some(TableEntry::Own {
+        let idx = self.find_slot(own.id).ok_or(ResourceError::InvalidHandle)?;
+        let rep = match self.slots[idx] {
+            Slot::Own {
                 ty,
                 rep,
                 lend_count,
-            }) => {
-                if *ty != own.ty {
+                ..
+            } => {
+                if ty != own.ty {
                     return Err(ResourceError::TypeMismatch {
                         expected: own.ty,
-                        actual: *ty,
+                        actual: ty,
                     });
                 }
-                if *lend_count > 0 {
+                if lend_count > 0 {
                     return Err(ResourceError::ActiveBorrowsRemain {
                         own_id: own.id,
-                        borrow_count: *lend_count,
+                        borrow_count: lend_count,
                     });
                 }
-                *rep
+                rep
             }
-            Some(TableEntry::Borrow { .. }) => return Err(ResourceError::WrongHandleKind),
-            None => return Err(ResourceError::InvalidHandle),
+            Slot::Borrow { .. } => return Err(ResourceError::WrongHandleKind),
+            Slot::Empty => return Err(ResourceError::InvalidHandle),
         };
 
-        self.entries.remove(&own.id);
+        self.remove_at(idx);
         Ok(rep)
     }
 
@@ -681,11 +809,38 @@ pub const fn discriminant_size(case_count: usize) -> u32 {
 impl CanonType {
     /// Canonical ABI alignment in bytes (always a power of two >= 1).
     ///
-    /// Computed iteratively so arbitrarily deep `CanonType` trees cannot overflow the call stack.
+    /// Computed iteratively with a stack-allocated fast path so shallow types do zero
+    /// heap allocations and arbitrarily deep `CanonType` trees cannot overflow the stack.
     pub fn align(&self) -> u32 {
+        match self {
+            Self::Bool | Self::U8 | Self::S8 => return 1,
+            Self::U16 | Self::S16 => return 2,
+            Self::U32
+            | Self::S32
+            | Self::F32
+            | Self::Char
+            | Self::String
+            | Self::List(_)
+            | Self::Own(_)
+            | Self::Borrow(_) => return 4,
+            Self::U64 | Self::S64 | Self::F64 => return 8,
+            _ => {}
+        }
+
         let mut max_align = 1u32;
-        let mut stack = alloc::vec![self];
-        while let Some(ty) = stack.pop() {
+        let mut inline: [&CanonType; 32] = [self; 32];
+        let mut inline_len = 1usize;
+        let mut spill: Vec<&CanonType> = Vec::new();
+
+        loop {
+            let ty = if let Some(t) = spill.pop() {
+                t
+            } else if inline_len > 0 {
+                inline_len -= 1;
+                inline[inline_len]
+            } else {
+                break;
+            };
             match ty {
                 Self::Bool | Self::U8 | Self::S8 => {}
                 Self::U16 | Self::S16 => max_align = max_align.max(2),
@@ -698,24 +853,51 @@ impl CanonType {
                 | Self::Own(_)
                 | Self::Borrow(_) => max_align = max_align.max(4),
                 Self::U64 | Self::S64 | Self::F64 => return 8,
-                Self::Option(inner) => stack.push(inner),
+                Self::Option(inner) => {
+                    if inline_len < inline.len() {
+                        inline[inline_len] = inner;
+                        inline_len += 1;
+                    } else {
+                        spill.push(inner);
+                    }
+                }
                 Self::Result { ok, err } => {
                     if let Some(t) = ok.as_deref() {
-                        stack.push(t);
+                        if inline_len < inline.len() {
+                            inline[inline_len] = t;
+                            inline_len += 1;
+                        } else {
+                            spill.push(t);
+                        }
                     }
                     if let Some(t) = err.as_deref() {
-                        stack.push(t);
+                        if inline_len < inline.len() {
+                            inline[inline_len] = t;
+                            inline_len += 1;
+                        } else {
+                            spill.push(t);
+                        }
                     }
                 }
                 Self::Record(fields) => {
                     for f in fields {
-                        stack.push(f);
+                        if inline_len < inline.len() {
+                            inline[inline_len] = f;
+                            inline_len += 1;
+                        } else {
+                            spill.push(f);
+                        }
                     }
                 }
                 Self::Variant(cases) => {
                     max_align = max_align.max(discriminant_size(cases.len()));
                     for c in cases.iter().flatten() {
-                        stack.push(c);
+                        if inline_len < inline.len() {
+                            inline[inline_len] = c;
+                            inline_len += 1;
+                        } else {
+                            spill.push(c);
+                        }
                     }
                 }
             }
@@ -773,81 +955,83 @@ impl CanonType {
 
     /// Canonical ABI byte size in linear memory.
     pub fn size(&self) -> Result<u32, CanonError> {
-        self.size_with_depth(0, MAX_CANON_DEPTH)
+        self.size_and_align_with_depth(0, MAX_CANON_DEPTH).map(|(s, _)| s)
     }
 
-    fn size_with_depth(&self, depth: usize, max_depth: usize) -> Result<u32, CanonError> {
+    /// Computes Canonical ABI `(size, align)` in a single linear pass over the type tree,
+    /// avoiding exponential recomputation on nested `Option`/`Result`/`Record`/`Variant`.
+    #[inline]
+    fn size_and_align_with_depth(
+        &self,
+        depth: usize,
+        max_depth: usize,
+    ) -> Result<(u32, u32), CanonError> {
         if depth > max_depth {
             return Err(CanonError::MaxDepthExceeded);
         }
         match self {
-            Self::Bool | Self::U8 | Self::S8 => Ok(1),
-            Self::U16 | Self::S16 => Ok(2),
+            Self::Bool | Self::U8 | Self::S8 => Ok((1, 1)),
+            Self::U16 | Self::S16 => Ok((2, 2)),
             Self::U32 | Self::S32 | Self::F32 | Self::Char | Self::Own(_) | Self::Borrow(_) => {
-                Ok(4)
+                Ok((4, 4))
             }
-            Self::U64 | Self::S64 | Self::F64 | Self::String | Self::List(_) => Ok(8),
+            Self::U64 | Self::S64 | Self::F64 => Ok((8, 8)),
+            Self::String | Self::List(_) => Ok((8, 4)),
             Self::Option(inner) => {
-                let align = self.align_with_depth(depth, max_depth)?;
-                let inner_align = inner.align_with_depth(depth + 1, max_depth)?;
+                let (inner_size, inner_align) =
+                    inner.size_and_align_with_depth(depth + 1, max_depth)?;
+                let align = inner_align.max(1);
                 let payload_off = align_to(1, inner_align)?;
                 let end = payload_off
-                    .checked_add(inner.size_with_depth(depth + 1, max_depth)?)
+                    .checked_add(inner_size)
                     .ok_or(CanonError::ArithmeticOverflow)?;
-                align_to(end, align)
+                Ok((align_to(end, align)?, align))
             }
             Self::Result { ok, err } => {
-                let align = self.align_with_depth(depth, max_depth)?;
-                let ok_align = match ok.as_deref() {
-                    Some(t) => t.align_with_depth(depth + 1, max_depth)?,
-                    None => 1,
+                let (ok_size, ok_align) = match ok.as_deref() {
+                    Some(t) => t.size_and_align_with_depth(depth + 1, max_depth)?,
+                    None => (0, 1),
                 };
-                let err_align = match err.as_deref() {
-                    Some(t) => t.align_with_depth(depth + 1, max_depth)?,
-                    None => 1,
+                let (err_size, err_align) = match err.as_deref() {
+                    Some(t) => t.size_and_align_with_depth(depth + 1, max_depth)?,
+                    None => (0, 1),
                 };
                 let payload_align = ok_align.max(err_align);
+                let align = payload_align.max(1);
                 let payload_off = align_to(1, payload_align)?;
-                let ok_size = match ok.as_deref() {
-                    Some(t) => t.size_with_depth(depth + 1, max_depth)?,
-                    None => 0,
-                };
-                let err_size = match err.as_deref() {
-                    Some(t) => t.size_with_depth(depth + 1, max_depth)?,
-                    None => 0,
-                };
                 let end = payload_off
                     .checked_add(ok_size.max(err_size))
                     .ok_or(CanonError::ArithmeticOverflow)?;
-                align_to(end, align)
+                Ok((align_to(end, align)?, align))
             }
             Self::Record(fields) => {
-                let align = self.align_with_depth(depth, max_depth)?;
+                let mut align = 1u32;
                 let mut off = 0u32;
                 for f in fields {
-                    let fa = f.align_with_depth(depth + 1, max_depth)?;
-                    let fs = f.size_with_depth(depth + 1, max_depth)?;
+                    let (fs, fa) = f.size_and_align_with_depth(depth + 1, max_depth)?;
+                    align = align.max(fa);
                     off = align_to(off, fa)?;
                     off = off
                         .checked_add(fs)
                         .ok_or(CanonError::ArithmeticOverflow)?;
                 }
-                align_to(off, align)
+                Ok((align_to(off, align)?, align))
             }
             Self::Variant(cases) => {
-                let align = self.align_with_depth(depth, max_depth)?;
                 let disc = discriminant_size(cases.len());
                 let mut payload_align = 1u32;
                 let mut max_payload = 0u32;
                 for c in cases.iter().flatten() {
-                    payload_align = payload_align.max(c.align_with_depth(depth + 1, max_depth)?);
-                    max_payload = max_payload.max(c.size_with_depth(depth + 1, max_depth)?);
+                    let (cs, ca) = c.size_and_align_with_depth(depth + 1, max_depth)?;
+                    payload_align = payload_align.max(ca);
+                    max_payload = max_payload.max(cs);
                 }
+                let align = disc.max(payload_align);
                 let payload_off = align_to(disc, payload_align)?;
                 let end = payload_off
                     .checked_add(max_payload)
                     .ok_or(CanonError::ArithmeticOverflow)?;
-                align_to(end, align)
+                Ok((align_to(end, align)?, align))
             }
         }
     }
@@ -982,44 +1166,6 @@ impl CanonMemory {
         }
         Ok(&mut self.data[ptr as usize..end as usize])
     }
-
-    fn read_u8(&self, ptr: u32) -> Result<u8, CanonError> {
-        Ok(self.checked_slice(ptr, 1, 1)?[0])
-    }
-    fn read_u16(&self, ptr: u32) -> Result<u16, CanonError> {
-        let b = self.checked_slice(ptr, 2, 2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
-    fn read_u32(&self, ptr: u32) -> Result<u32, CanonError> {
-        let b = self.checked_slice(ptr, 4, 4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-    fn read_u64(&self, ptr: u32) -> Result<u64, CanonError> {
-        let b = self.checked_slice(ptr, 8, 8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn write_u8(&mut self, ptr: u32, v: u8) -> Result<(), CanonError> {
-        self.checked_slice_mut(ptr, 1, 1)?[0] = v;
-        Ok(())
-    }
-    fn write_u16(&mut self, ptr: u32, v: u16) -> Result<(), CanonError> {
-        self.checked_slice_mut(ptr, 2, 2)?
-            .copy_from_slice(&v.to_le_bytes());
-        Ok(())
-    }
-    fn write_u32(&mut self, ptr: u32, v: u32) -> Result<(), CanonError> {
-        self.checked_slice_mut(ptr, 4, 4)?
-            .copy_from_slice(&v.to_le_bytes());
-        Ok(())
-    }
-    fn write_u64(&mut self, ptr: u32, v: u64) -> Result<(), CanonError> {
-        self.checked_slice_mut(ptr, 8, 8)?
-            .copy_from_slice(&v.to_le_bytes());
-        Ok(())
-    }
 }
 
 /// Allocates an aligned slot via `cabi_realloc` and lowers `val` into `mem`.
@@ -1039,10 +1185,10 @@ pub fn lower_alloc_with_limits(
     val: &CanonVal,
     limits: CanonLimits,
 ) -> Result<u32, CanonError> {
-    let size = ty.size_with_depth(0, limits.max_depth)?;
-    let align = ty.align_with_depth(0, limits.max_depth)?;
+    let (size, align) = ty.size_and_align_with_depth(0, limits.max_depth)?;
     let ptr = mem.cabi_realloc(0, 0, align, size)?;
-    lower_with_limits(mem, ptr, ty, val, limits)?;
+    let mut budget = CanonBudget::new(limits);
+    lower_known(mem, ptr, ty, val, size, align, 0, &mut budget, true)?;
     Ok(ptr)
 }
 
@@ -1066,50 +1212,93 @@ pub fn lower_with_limits(
     limits: CanonLimits,
 ) -> Result<(), CanonError> {
     let mut budget = CanonBudget::new(limits);
-    lower_inner(mem, ptr, ty, val, 0, &mut budget)
+    let (size, align) = ty.size_and_align_with_depth(0, limits.max_depth)?;
+    lower_known(mem, ptr, ty, val, size, align, 0, &mut budget, false)
 }
 
-fn lower_inner(
+#[allow(clippy::too_many_arguments)]
+fn lower_known(
     mem: &mut CanonMemory,
     ptr: u32,
     ty: &CanonType,
     val: &CanonVal,
+    size: u32,
+    align: u32,
     depth: usize,
     budget: &mut CanonBudget,
+    slot_prevalidated: bool,
 ) -> Result<(), CanonError> {
     if depth > budget.limits.max_depth {
         return Err(CanonError::MaxDepthExceeded);
     }
     budget.charge_value()?;
-    let align = ty.align_with_depth(depth, budget.limits.max_depth)?;
-    let size = ty.size_with_depth(depth, budget.limits.max_depth)?;
-    // Pre-validate the entire slot's alignment and bounds.
-    let _ = mem.checked_slice(ptr, size, align)?;
+    if !slot_prevalidated {
+        let _ = mem.checked_slice(ptr, size, align)?;
+    }
 
+    let base = ptr as usize;
     match (ty, val) {
-        (CanonType::Bool, CanonVal::Bool(v)) => mem.write_u8(ptr, u8::from(*v)),
-        (CanonType::U8, CanonVal::U8(v)) => mem.write_u8(ptr, *v),
-        (CanonType::S8, CanonVal::S8(v)) => mem.write_u8(ptr, *v as u8),
-        (CanonType::U16, CanonVal::U16(v)) => mem.write_u16(ptr, *v),
-        (CanonType::S16, CanonVal::S16(v)) => mem.write_u16(ptr, *v as u16),
-        (CanonType::U32, CanonVal::U32(v)) => mem.write_u32(ptr, *v),
-        (CanonType::S32, CanonVal::S32(v)) => mem.write_u32(ptr, *v as u32),
-        (CanonType::U64, CanonVal::U64(v)) => mem.write_u64(ptr, *v),
-        (CanonType::S64, CanonVal::S64(v)) => mem.write_u64(ptr, *v as u64),
-        (CanonType::F32, CanonVal::F32(v)) => mem.write_u32(ptr, v.to_bits()),
-        (CanonType::F64, CanonVal::F64(v)) => mem.write_u64(ptr, v.to_bits()),
-        (CanonType::Char, CanonVal::Char(c)) => mem.write_u32(ptr, *c as u32),
+        (CanonType::Bool, CanonVal::Bool(v)) => {
+            mem.data[base] = u8::from(*v);
+            Ok(())
+        }
+        (CanonType::U8, CanonVal::U8(v)) => {
+            mem.data[base] = *v;
+            Ok(())
+        }
+        (CanonType::S8, CanonVal::S8(v)) => {
+            mem.data[base] = *v as u8;
+            Ok(())
+        }
+        (CanonType::U16, CanonVal::U16(v)) => {
+            mem.data[base..base + 2].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        (CanonType::S16, CanonVal::S16(v)) => {
+            mem.data[base..base + 2].copy_from_slice(&(*v as u16).to_le_bytes());
+            Ok(())
+        }
+        (CanonType::U32, CanonVal::U32(v)) => {
+            mem.data[base..base + 4].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        (CanonType::S32, CanonVal::S32(v)) => {
+            mem.data[base..base + 4].copy_from_slice(&(*v as u32).to_le_bytes());
+            Ok(())
+        }
+        (CanonType::U64, CanonVal::U64(v)) => {
+            mem.data[base..base + 8].copy_from_slice(&v.to_le_bytes());
+            Ok(())
+        }
+        (CanonType::S64, CanonVal::S64(v)) => {
+            mem.data[base..base + 8].copy_from_slice(&(*v as u64).to_le_bytes());
+            Ok(())
+        }
+        (CanonType::F32, CanonVal::F32(v)) => {
+            mem.data[base..base + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+            Ok(())
+        }
+        (CanonType::F64, CanonVal::F64(v)) => {
+            mem.data[base..base + 8].copy_from_slice(&v.to_bits().to_le_bytes());
+            Ok(())
+        }
+        (CanonType::Char, CanonVal::Char(c)) => {
+            mem.data[base..base + 4].copy_from_slice(&(*c as u32).to_le_bytes());
+            Ok(())
+        }
         (CanonType::Own(expected_ty), CanonVal::Own(h)) => {
             if h.ty != *expected_ty {
                 return Err(CanonError::TypeMismatch);
             }
-            mem.write_u32(ptr, h.id)
+            mem.data[base..base + 4].copy_from_slice(&h.id.to_le_bytes());
+            Ok(())
         }
         (CanonType::Borrow(expected_ty), CanonVal::Borrow(h)) => {
             if h.ty != *expected_ty {
                 return Err(CanonError::TypeMismatch);
             }
-            mem.write_u32(ptr, h.id)
+            mem.data[base..base + 4].copy_from_slice(&h.id.to_le_bytes());
+            Ok(())
         }
         (CanonType::String, CanonVal::String(s)) => {
             let bytes = s.as_bytes();
@@ -1119,18 +1308,17 @@ fn lower_inner(
                 0
             } else {
                 let p = mem.cabi_realloc(0, 0, 1, byte_len)?;
-                mem.checked_slice_mut(p, byte_len, 1)?.copy_from_slice(bytes);
+                let p_usize = p as usize;
+                mem.data[p_usize..p_usize + bytes.len()].copy_from_slice(bytes);
                 p
             };
-            mem.write_u32(ptr, data_ptr)?;
-            mem.write_u32(
-                ptr.checked_add(4).ok_or(CanonError::ArithmeticOverflow)?,
-                byte_len,
-            )
+            mem.data[base..base + 4].copy_from_slice(&data_ptr.to_le_bytes());
+            mem.data[base + 4..base + 8].copy_from_slice(&byte_len.to_le_bytes());
+            Ok(())
         }
         (CanonType::List(elem_ty), CanonVal::List(elems)) => {
-            let elem_align = elem_ty.align_with_depth(depth + 1, budget.limits.max_depth)?;
-            let elem_size = elem_ty.size_with_depth(depth + 1, budget.limits.max_depth)?;
+            let (elem_size, elem_align) =
+                elem_ty.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?;
             if elems.len() > budget.limits.max_list_elements {
                 return Err(CanonError::MaxElementsExceeded {
                     count: elems.len(),
@@ -1150,42 +1338,62 @@ fn lower_inner(
                 }
             } else {
                 let p = mem.cabi_realloc(0, 0, elem_align, total_bytes)?;
-                for (i, item) in elems.iter().enumerate() {
-                    let idx = u32::try_from(i).map_err(|_| CanonError::ArithmeticOverflow)?;
-                    let elem_off = idx
-                        .checked_mul(elem_size)
-                        .and_then(|o| p.checked_add(o))
-                        .ok_or(CanonError::ArithmeticOverflow)?;
-                    lower_inner(mem, elem_off, elem_ty, item, depth + 1, budget)?;
+                if !lower_primitive_list_fast(mem, p, elem_ty, elems, budget)? {
+                    for (i, item) in elems.iter().enumerate() {
+                        let elem_off = p + (i as u32) * elem_size;
+                        lower_known(
+                            mem,
+                            elem_off,
+                            elem_ty,
+                            item,
+                            elem_size,
+                            elem_align,
+                            depth + 1,
+                            budget,
+                            true,
+                        )?;
+                    }
                 }
                 p
             };
-            mem.write_u32(ptr, data_ptr)?;
-            mem.write_u32(
-                ptr.checked_add(4).ok_or(CanonError::ArithmeticOverflow)?,
-                count,
-            )
+            mem.data[base..base + 4].copy_from_slice(&data_ptr.to_le_bytes());
+            mem.data[base + 4..base + 8].copy_from_slice(&count.to_le_bytes());
+            Ok(())
         }
         (CanonType::Option(inner_ty), CanonVal::Option(opt)) => match opt {
-            None => mem.write_u8(ptr, 0),
+            None => {
+                mem.data[base] = 0;
+                Ok(())
+            }
             Some(inner_val) => {
-                mem.write_u8(ptr, 1)?;
-                let inner_align = inner_ty.align_with_depth(depth + 1, budget.limits.max_depth)?;
+                mem.data[base] = 1;
+                let (inner_size, inner_align) =
+                    inner_ty.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?;
                 let payload_off = align_to(1, inner_align)?;
                 let payload_ptr = ptr
                     .checked_add(payload_off)
                     .ok_or(CanonError::ArithmeticOverflow)?;
-                lower_inner(mem, payload_ptr, inner_ty, inner_val, depth + 1, budget)
+                lower_known(
+                    mem,
+                    payload_ptr,
+                    inner_ty,
+                    inner_val,
+                    inner_size,
+                    inner_align,
+                    depth + 1,
+                    budget,
+                    true,
+                )
             }
         },
         (CanonType::Result { ok, err }, CanonVal::Result(res)) => {
-            let ok_align = match ok.as_deref() {
-                Some(t) => t.align_with_depth(depth + 1, budget.limits.max_depth)?,
-                None => 1,
+            let (ok_size, ok_align) = match ok.as_deref() {
+                Some(t) => t.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?,
+                None => (0, 1),
             };
-            let err_align = match err.as_deref() {
-                Some(t) => t.align_with_depth(depth + 1, budget.limits.max_depth)?,
-                None => 1,
+            let (err_size, err_align) = match err.as_deref() {
+                Some(t) => t.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?,
+                None => (0, 1),
             };
             let payload_align = ok_align.max(err_align);
             let payload_off = align_to(1, payload_align)?;
@@ -1194,17 +1402,37 @@ fn lower_inner(
                 .ok_or(CanonError::ArithmeticOverflow)?;
             match res {
                 Ok(val_opt) => {
-                    mem.write_u8(ptr, 0)?;
+                    mem.data[base] = 0;
                     match (ok.as_deref(), val_opt.as_deref()) {
-                        (Some(t), Some(v)) => lower_inner(mem, payload_ptr, t, v, depth + 1, budget),
+                        (Some(t), Some(v)) => lower_known(
+                            mem,
+                            payload_ptr,
+                            t,
+                            v,
+                            ok_size,
+                            ok_align,
+                            depth + 1,
+                            budget,
+                            true,
+                        ),
                         (None, None) => Ok(()),
                         _ => Err(CanonError::TypeMismatch),
                     }
                 }
                 Err(val_opt) => {
-                    mem.write_u8(ptr, 1)?;
+                    mem.data[base] = 1;
                     match (err.as_deref(), val_opt.as_deref()) {
-                        (Some(t), Some(v)) => lower_inner(mem, payload_ptr, t, v, depth + 1, budget),
+                        (Some(t), Some(v)) => lower_known(
+                            mem,
+                            payload_ptr,
+                            t,
+                            v,
+                            err_size,
+                            err_align,
+                            depth + 1,
+                            budget,
+                            true,
+                        ),
                         (None, None) => Ok(()),
                         _ => Err(CanonError::TypeMismatch),
                     }
@@ -1218,13 +1446,22 @@ fn lower_inner(
             budget.ensure_remaining_values(field_tys.len())?;
             let mut off = 0u32;
             for (ft, fv) in field_tys.iter().zip(field_vals.iter()) {
-                let fa = ft.align_with_depth(depth + 1, budget.limits.max_depth)?;
-                let fs = ft.size_with_depth(depth + 1, budget.limits.max_depth)?;
+                let (fs, fa) = ft.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?;
                 off = align_to(off, fa)?;
                 let field_ptr = ptr
                     .checked_add(off)
                     .ok_or(CanonError::ArithmeticOverflow)?;
-                lower_inner(mem, field_ptr, ft, fv, depth + 1, budget)?;
+                lower_known(
+                    mem,
+                    field_ptr,
+                    ft,
+                    fv,
+                    fs,
+                    fa,
+                    depth + 1,
+                    budget,
+                    true,
+                )?;
                 off = off
                     .checked_add(fs)
                     .ok_or(CanonError::ArithmeticOverflow)?;
@@ -1247,9 +1484,9 @@ fn lower_inner(
             }
             let disc_size = discriminant_size(cases.len());
             match disc_size {
-                1 => mem.write_u8(ptr, *discriminant as u8)?,
-                2 => mem.write_u16(ptr, *discriminant as u16)?,
-                _ => mem.write_u32(ptr, *discriminant)?,
+                1 => mem.data[base] = *discriminant as u8,
+                2 => mem.data[base..base + 2].copy_from_slice(&(*discriminant as u16).to_le_bytes()),
+                _ => mem.data[base..base + 4].copy_from_slice(&discriminant.to_le_bytes()),
             }
             let mut payload_align = 1u32;
             for c in cases.iter().flatten() {
@@ -1260,12 +1497,164 @@ fn lower_inner(
                 .checked_add(payload_off)
                 .ok_or(CanonError::ArithmeticOverflow)?;
             match (&cases[idx], payload.as_deref()) {
-                (Some(t), Some(v)) => lower_inner(mem, payload_ptr, t, v, depth + 1, budget),
+                (Some(t), Some(v)) => {
+                    let (ts, ta) = t.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?;
+                    lower_known(mem, payload_ptr, t, v, ts, ta, depth + 1, budget, true)
+                }
                 (None, None) => Ok(()),
                 _ => Err(CanonError::TypeMismatch),
             }
         }
         _ => Err(CanonError::TypeMismatch),
+    }
+}
+
+/// Bulk-lowers primitive-element lists directly into the pre-allocated linear-memory slice,
+/// avoiding per-element recursion, layout recomputation, and redundant bounds checks.
+/// Returns `Ok(true)` if handled, `Ok(false)` to fall back to general element lowering.
+#[inline]
+fn lower_primitive_list_fast(
+    mem: &mut CanonMemory,
+    data_ptr: u32,
+    elem_ty: &CanonType,
+    elems: &[CanonVal],
+    budget: &mut CanonBudget,
+) -> Result<bool, CanonError> {
+    let base = data_ptr as usize;
+    match elem_ty {
+        CanonType::Bool => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len()];
+            for (d, item) in dst.iter_mut().zip(elems.iter()) {
+                let CanonVal::Bool(v) = item else { return Err(CanonError::TypeMismatch); };
+                *d = u8::from(*v);
+            }
+            Ok(true)
+        }
+        CanonType::U8 => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len()];
+            for (d, item) in dst.iter_mut().zip(elems.iter()) {
+                let CanonVal::U8(v) = item else { return Err(CanonError::TypeMismatch); };
+                *d = *v;
+            }
+            Ok(true)
+        }
+        CanonType::S8 => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len()];
+            for (d, item) in dst.iter_mut().zip(elems.iter()) {
+                let CanonVal::S8(v) = item else { return Err(CanonError::TypeMismatch); };
+                *d = *v as u8;
+            }
+            Ok(true)
+        }
+        CanonType::U16 => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 2];
+            for (chunk, item) in dst.chunks_exact_mut(2).zip(elems.iter()) {
+                let CanonVal::U16(v) = item else { return Err(CanonError::TypeMismatch); };
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            Ok(true)
+        }
+        CanonType::S16 => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 2];
+            for (chunk, item) in dst.chunks_exact_mut(2).zip(elems.iter()) {
+                let CanonVal::S16(v) = item else { return Err(CanonError::TypeMismatch); };
+                chunk.copy_from_slice(&(*v as u16).to_le_bytes());
+            }
+            Ok(true)
+        }
+        CanonType::U32 => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 4];
+            for (chunk, item) in dst.chunks_exact_mut(4).zip(elems.iter()) {
+                let CanonVal::U32(v) = item else { return Err(CanonError::TypeMismatch); };
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            Ok(true)
+        }
+        CanonType::S32 => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 4];
+            for (chunk, item) in dst.chunks_exact_mut(4).zip(elems.iter()) {
+                let CanonVal::S32(v) = item else { return Err(CanonError::TypeMismatch); };
+                chunk.copy_from_slice(&(*v as u32).to_le_bytes());
+            }
+            Ok(true)
+        }
+        CanonType::F32 => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 4];
+            for (chunk, item) in dst.chunks_exact_mut(4).zip(elems.iter()) {
+                let CanonVal::F32(v) = item else { return Err(CanonError::TypeMismatch); };
+                chunk.copy_from_slice(&v.to_bits().to_le_bytes());
+            }
+            Ok(true)
+        }
+        CanonType::Char => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 4];
+            for (chunk, item) in dst.chunks_exact_mut(4).zip(elems.iter()) {
+                let CanonVal::Char(c) = item else { return Err(CanonError::TypeMismatch); };
+                chunk.copy_from_slice(&(*c as u32).to_le_bytes());
+            }
+            Ok(true)
+        }
+        CanonType::U64 => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 8];
+            for (chunk, item) in dst.chunks_exact_mut(8).zip(elems.iter()) {
+                let CanonVal::U64(v) = item else { return Err(CanonError::TypeMismatch); };
+                chunk.copy_from_slice(&v.to_le_bytes());
+            }
+            Ok(true)
+        }
+        CanonType::S64 => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 8];
+            for (chunk, item) in dst.chunks_exact_mut(8).zip(elems.iter()) {
+                let CanonVal::S64(v) = item else { return Err(CanonError::TypeMismatch); };
+                chunk.copy_from_slice(&(*v as u64).to_le_bytes());
+            }
+            Ok(true)
+        }
+        CanonType::F64 => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 8];
+            for (chunk, item) in dst.chunks_exact_mut(8).zip(elems.iter()) {
+                let CanonVal::F64(v) = item else { return Err(CanonError::TypeMismatch); };
+                chunk.copy_from_slice(&v.to_bits().to_le_bytes());
+            }
+            Ok(true)
+        }
+        CanonType::Own(expected_ty) => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 4];
+            for (chunk, item) in dst.chunks_exact_mut(4).zip(elems.iter()) {
+                let CanonVal::Own(h) = item else { return Err(CanonError::TypeMismatch); };
+                if h.ty != *expected_ty {
+                    return Err(CanonError::TypeMismatch);
+                }
+                chunk.copy_from_slice(&h.id.to_le_bytes());
+            }
+            Ok(true)
+        }
+        CanonType::Borrow(expected_ty) => {
+            budget.charge_values(elems.len())?;
+            let dst = &mut mem.data[base..base + elems.len() * 4];
+            for (chunk, item) in dst.chunks_exact_mut(4).zip(elems.iter()) {
+                let CanonVal::Borrow(h) = item else { return Err(CanonError::TypeMismatch); };
+                if h.ty != *expected_ty {
+                    return Err(CanonError::TypeMismatch);
+                }
+                chunk.copy_from_slice(&h.id.to_le_bytes());
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -1285,68 +1674,87 @@ pub fn lift_with_limits(
     limits: CanonLimits,
 ) -> Result<CanonVal, CanonError> {
     let mut budget = CanonBudget::new(limits);
-    lift_inner(mem, ptr, ty, 0, &mut budget)
+    let (size, align) = ty.size_and_align_with_depth(0, limits.max_depth)?;
+    lift_known(mem, ptr, ty, size, align, 0, &mut budget, false)
 }
 
-fn lift_inner(
+#[allow(clippy::too_many_arguments)]
+fn lift_known(
     mem: &CanonMemory,
     ptr: u32,
     ty: &CanonType,
+    size: u32,
+    align: u32,
     depth: usize,
     budget: &mut CanonBudget,
+    slot_prevalidated: bool,
 ) -> Result<CanonVal, CanonError> {
     if depth > budget.limits.max_depth {
         return Err(CanonError::MaxDepthExceeded);
     }
     budget.charge_value()?;
-    let align = ty.align_with_depth(depth, budget.limits.max_depth)?;
-    let size = ty.size_with_depth(depth, budget.limits.max_depth)?;
-    let _ = mem.checked_slice(ptr, size, align)?;
+    let slot = if slot_prevalidated {
+        let base = ptr as usize;
+        &mem.data[base..base + size as usize]
+    } else {
+        mem.checked_slice(ptr, size, align)?
+    };
 
     match ty {
-        CanonType::Bool => Ok(CanonVal::Bool(mem.read_u8(ptr)? != 0)),
-        CanonType::U8 => Ok(CanonVal::U8(mem.read_u8(ptr)?)),
-        CanonType::S8 => Ok(CanonVal::S8(mem.read_u8(ptr)? as i8)),
-        CanonType::U16 => Ok(CanonVal::U16(mem.read_u16(ptr)?)),
-        CanonType::S16 => Ok(CanonVal::S16(mem.read_u16(ptr)? as i16)),
-        CanonType::U32 => Ok(CanonVal::U32(mem.read_u32(ptr)?)),
-        CanonType::S32 => Ok(CanonVal::S32(mem.read_u32(ptr)? as i32)),
-        CanonType::U64 => Ok(CanonVal::U64(mem.read_u64(ptr)?)),
-        CanonType::S64 => Ok(CanonVal::S64(mem.read_u64(ptr)? as i64)),
-        CanonType::F32 => Ok(CanonVal::F32(f32::from_bits(mem.read_u32(ptr)?))),
-        CanonType::F64 => Ok(CanonVal::F64(f64::from_bits(mem.read_u64(ptr)?))),
+        CanonType::Bool => Ok(CanonVal::Bool(slot[0] != 0)),
+        CanonType::U8 => Ok(CanonVal::U8(slot[0])),
+        CanonType::S8 => Ok(CanonVal::S8(slot[0] as i8)),
+        CanonType::U16 => Ok(CanonVal::U16(u16::from_le_bytes([slot[0], slot[1]]))),
+        CanonType::S16 => Ok(CanonVal::S16(u16::from_le_bytes([slot[0], slot[1]]) as i16)),
+        CanonType::U32 => Ok(CanonVal::U32(u32::from_le_bytes([
+            slot[0], slot[1], slot[2], slot[3],
+        ]))),
+        CanonType::S32 => Ok(CanonVal::S32(u32::from_le_bytes([
+            slot[0], slot[1], slot[2], slot[3],
+        ]) as i32)),
+        CanonType::U64 => Ok(CanonVal::U64(u64::from_le_bytes([
+            slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
+        ]))),
+        CanonType::S64 => Ok(CanonVal::S64(u64::from_le_bytes([
+            slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
+        ]) as i64)),
+        CanonType::F32 => Ok(CanonVal::F32(f32::from_bits(u32::from_le_bytes([
+            slot[0], slot[1], slot[2], slot[3],
+        ])))),
+        CanonType::F64 => Ok(CanonVal::F64(f64::from_bits(u64::from_le_bytes([
+            slot[0], slot[1], slot[2], slot[3], slot[4], slot[5], slot[6], slot[7],
+        ])))),
         CanonType::Char => {
-            let code = mem.read_u32(ptr)?;
+            let code = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
             let ch = char::from_u32(code).ok_or(CanonError::InvalidChar(code))?;
             Ok(CanonVal::Char(ch))
         }
         CanonType::Own(res_ty) => Ok(CanonVal::Own(OwnHandle {
-            id: mem.read_u32(ptr)?,
+            id: u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]),
             ty: *res_ty,
         })),
         CanonType::Borrow(res_ty) => Ok(CanonVal::Borrow(BorrowHandle {
-            id: mem.read_u32(ptr)?,
+            id: u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]),
             ty: *res_ty,
         })),
         CanonType::String => {
-            let data_ptr = mem.read_u32(ptr)?;
-            let byte_len =
-                mem.read_u32(ptr.checked_add(4).ok_or(CanonError::ArithmeticOverflow)?)?;
+            let data_ptr = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+            let byte_len = u32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]);
             let bytes = mem.checked_slice(data_ptr, byte_len, 1)?;
             budget.charge_bytes(bytes.len())?;
             let s = core::str::from_utf8(bytes).map_err(|_| CanonError::InvalidUtf8)?;
             Ok(CanonVal::String(String::from(s)))
         }
         CanonType::List(elem_ty) => {
-            let data_ptr = mem.read_u32(ptr)?;
-            let count = mem.read_u32(ptr.checked_add(4).ok_or(CanonError::ArithmeticOverflow)?)?;
-            let elem_align = elem_ty.align_with_depth(depth + 1, budget.limits.max_depth)?;
-            let elem_size = elem_ty.size_with_depth(depth + 1, budget.limits.max_depth)?;
+            let data_ptr = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+            let count = u32::from_le_bytes([slot[4], slot[5], slot[6], slot[7]]);
+            let (elem_size, elem_align) =
+                elem_ty.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?;
             let total_bytes = count
                 .checked_mul(elem_size)
                 .ok_or(CanonError::ArithmeticOverflow)?;
             // Validate alignment & bounds of the whole contiguous backing array first.
-            let _ = mem.checked_slice(data_ptr, total_bytes, elem_align)?;
+            let backing = mem.checked_slice(data_ptr, total_bytes, elem_align)?;
             let count_usize = count as usize;
             if count_usize > budget.limits.max_list_elements {
                 return Err(CanonError::MaxElementsExceeded {
@@ -1356,28 +1764,53 @@ fn lift_inner(
             }
             // Reject ZST / small-element bombs before allocating or spinning.
             budget.ensure_remaining_values(count_usize)?;
-            let mut items = Vec::with_capacity(count_usize.min(1024));
+
+            if let Some(items) = lift_primitive_list_fast(mem, backing, elem_ty, count_usize, budget)? {
+                return Ok(CanonVal::List(items));
+            }
+
+            let init_cap = if elem_size > 0 {
+                count_usize
+            } else {
+                count_usize.min(1024)
+            };
+            let mut items = Vec::with_capacity(init_cap);
             for i in 0..count {
-                let elem_ptr = i
-                    .checked_mul(elem_size)
-                    .and_then(|o| data_ptr.checked_add(o))
-                    .ok_or(CanonError::ArithmeticOverflow)?;
-                items.push(lift_inner(mem, elem_ptr, elem_ty, depth + 1, budget)?);
+                let elem_ptr = data_ptr + i * elem_size;
+                items.push(lift_known(
+                    mem,
+                    elem_ptr,
+                    elem_ty,
+                    elem_size,
+                    elem_align,
+                    depth + 1,
+                    budget,
+                    true,
+                )?);
             }
             Ok(CanonVal::List(items))
         }
         CanonType::Option(inner_ty) => {
-            let disc = mem.read_u8(ptr)?;
+            let disc = slot[0];
             match disc {
                 0 => Ok(CanonVal::Option(None)),
                 1 => {
-                    let inner_align =
-                        inner_ty.align_with_depth(depth + 1, budget.limits.max_depth)?;
+                    let (inner_size, inner_align) =
+                        inner_ty.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?;
                     let payload_off = align_to(1, inner_align)?;
                     let payload_ptr = ptr
                         .checked_add(payload_off)
                         .ok_or(CanonError::ArithmeticOverflow)?;
-                    let inner = lift_inner(mem, payload_ptr, inner_ty, depth + 1, budget)?;
+                    let inner = lift_known(
+                        mem,
+                        payload_ptr,
+                        inner_ty,
+                        inner_size,
+                        inner_align,
+                        depth + 1,
+                        budget,
+                        true,
+                    )?;
                     Ok(CanonVal::Option(Some(Box::new(inner))))
                 }
                 other => Err(CanonError::InvalidDiscriminant {
@@ -1387,14 +1820,14 @@ fn lift_inner(
             }
         }
         CanonType::Result { ok, err } => {
-            let disc = mem.read_u8(ptr)?;
-            let ok_align = match ok.as_deref() {
-                Some(t) => t.align_with_depth(depth + 1, budget.limits.max_depth)?,
-                None => 1,
+            let disc = slot[0];
+            let (ok_size, ok_align) = match ok.as_deref() {
+                Some(t) => t.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?,
+                None => (0, 1),
             };
-            let err_align = match err.as_deref() {
-                Some(t) => t.align_with_depth(depth + 1, budget.limits.max_depth)?,
-                None => 1,
+            let (err_size, err_align) = match err.as_deref() {
+                Some(t) => t.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?,
+                None => (0, 1),
             };
             let payload_align = ok_align.max(err_align);
             let payload_off = align_to(1, payload_align)?;
@@ -1404,12 +1837,15 @@ fn lift_inner(
             match disc {
                 0 => {
                     let v = match ok.as_deref() {
-                        Some(t) => Some(Box::new(lift_inner(
+                        Some(t) => Some(Box::new(lift_known(
                             mem,
                             payload_ptr,
                             t,
+                            ok_size,
+                            ok_align,
                             depth + 1,
                             budget,
+                            true,
                         )?)),
                         None => None,
                     };
@@ -1417,12 +1853,15 @@ fn lift_inner(
                 }
                 1 => {
                     let v = match err.as_deref() {
-                        Some(t) => Some(Box::new(lift_inner(
+                        Some(t) => Some(Box::new(lift_known(
                             mem,
                             payload_ptr,
                             t,
+                            err_size,
+                            err_align,
                             depth + 1,
                             budget,
+                            true,
                         )?)),
                         None => None,
                     };
@@ -1439,13 +1878,21 @@ fn lift_inner(
             let mut off = 0u32;
             let mut fields = Vec::with_capacity(field_tys.len().min(1024));
             for ft in field_tys {
-                let fa = ft.align_with_depth(depth + 1, budget.limits.max_depth)?;
-                let fs = ft.size_with_depth(depth + 1, budget.limits.max_depth)?;
+                let (fs, fa) = ft.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?;
                 off = align_to(off, fa)?;
                 let field_ptr = ptr
                     .checked_add(off)
                     .ok_or(CanonError::ArithmeticOverflow)?;
-                fields.push(lift_inner(mem, field_ptr, ft, depth + 1, budget)?);
+                fields.push(lift_known(
+                    mem,
+                    field_ptr,
+                    ft,
+                    fs,
+                    fa,
+                    depth + 1,
+                    budget,
+                    true,
+                )?);
                 off = off
                     .checked_add(fs)
                     .ok_or(CanonError::ArithmeticOverflow)?;
@@ -1461,9 +1908,9 @@ fn lift_inner(
             }
             let disc_size = discriminant_size(cases.len());
             let disc = match disc_size {
-                1 => mem.read_u8(ptr)? as u32,
-                2 => mem.read_u16(ptr)? as u32,
-                _ => mem.read_u32(ptr)?,
+                1 => slot[0] as u32,
+                2 => u16::from_le_bytes([slot[0], slot[1]]) as u32,
+                _ => u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]),
             };
             let idx = disc as usize;
             if idx >= cases.len() {
@@ -1482,13 +1929,19 @@ fn lift_inner(
                 .checked_add(payload_off)
                 .ok_or(CanonError::ArithmeticOverflow)?;
             let payload = match &cases[idx] {
-                Some(t) => Some(Box::new(lift_inner(
-                    mem,
-                    payload_ptr,
-                    t,
-                    depth + 1,
-                    budget,
-                )?)),
+                Some(t) => {
+                    let (ts, ta) = t.size_and_align_with_depth(depth + 1, budget.limits.max_depth)?;
+                    Some(Box::new(lift_known(
+                        mem,
+                        payload_ptr,
+                        t,
+                        ts,
+                        ta,
+                        depth + 1,
+                        budget,
+                        true,
+                    )?))
+                }
                 None => None,
             };
             Ok(CanonVal::Variant {
@@ -1496,6 +1949,164 @@ fn lift_inner(
                 payload,
             })
         }
+    }
+}
+
+/// Bulk-lifts primitive and string lists directly from a pre-validated backing slice,
+/// eliminating per-element recursion, layout recomputation, and redundant bounds checks.
+#[inline]
+fn lift_primitive_list_fast(
+    mem: &CanonMemory,
+    backing: &[u8],
+    elem_ty: &CanonType,
+    count: usize,
+    budget: &mut CanonBudget,
+) -> Result<Option<Vec<CanonVal>>, CanonError> {
+    match elem_ty {
+        CanonType::Bool => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for &b in backing {
+                items.push(CanonVal::Bool(b != 0));
+            }
+            Ok(Some(items))
+        }
+        CanonType::U8 => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for &b in backing {
+                items.push(CanonVal::U8(b));
+            }
+            Ok(Some(items))
+        }
+        CanonType::S8 => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for &b in backing {
+                items.push(CanonVal::S8(b as i8));
+            }
+            Ok(Some(items))
+        }
+        CanonType::U16 => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(2) {
+                items.push(CanonVal::U16(u16::from_le_bytes([c[0], c[1]])));
+            }
+            Ok(Some(items))
+        }
+        CanonType::S16 => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(2) {
+                items.push(CanonVal::S16(u16::from_le_bytes([c[0], c[1]]) as i16));
+            }
+            Ok(Some(items))
+        }
+        CanonType::U32 => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(4) {
+                items.push(CanonVal::U32(u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+            }
+            Ok(Some(items))
+        }
+        CanonType::S32 => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(4) {
+                items.push(CanonVal::S32(
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i32
+                ));
+            }
+            Ok(Some(items))
+        }
+        CanonType::F32 => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(4) {
+                items.push(CanonVal::F32(f32::from_bits(u32::from_le_bytes([
+                    c[0], c[1], c[2], c[3],
+                ]))));
+            }
+            Ok(Some(items))
+        }
+        CanonType::Char => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(4) {
+                let code = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let ch = char::from_u32(code).ok_or(CanonError::InvalidChar(code))?;
+                items.push(CanonVal::Char(ch));
+            }
+            Ok(Some(items))
+        }
+        CanonType::U64 => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(8) {
+                items.push(CanonVal::U64(u64::from_le_bytes([
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                ])));
+            }
+            Ok(Some(items))
+        }
+        CanonType::S64 => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(8) {
+                items.push(CanonVal::S64(u64::from_le_bytes([
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                ]) as i64));
+            }
+            Ok(Some(items))
+        }
+        CanonType::F64 => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(8) {
+                items.push(CanonVal::F64(f64::from_bits(u64::from_le_bytes([
+                    c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+                ]))));
+            }
+            Ok(Some(items))
+        }
+        CanonType::Own(res_ty) => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(4) {
+                items.push(CanonVal::Own(OwnHandle {
+                    id: u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    ty: *res_ty,
+                }));
+            }
+            Ok(Some(items))
+        }
+        CanonType::Borrow(res_ty) => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(4) {
+                items.push(CanonVal::Borrow(BorrowHandle {
+                    id: u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    ty: *res_ty,
+                }));
+            }
+            Ok(Some(items))
+        }
+        CanonType::String => {
+            budget.charge_values(count)?;
+            let mut items = Vec::with_capacity(count);
+            for c in backing.chunks_exact(8) {
+                let s_ptr = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let s_len = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                let s_bytes = mem.checked_slice(s_ptr, s_len, 1)?;
+                budget.charge_bytes(s_bytes.len())?;
+                let s = core::str::from_utf8(s_bytes).map_err(|_| CanonError::InvalidUtf8)?;
+                items.push(CanonVal::String(String::from(s)));
+            }
+            Ok(Some(items))
+        }
+        _ => Ok(None),
     }
 }
 

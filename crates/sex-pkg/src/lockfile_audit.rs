@@ -200,6 +200,13 @@ impl LicensePolicy {
         if trimmed.is_empty() {
             return self.allow_unlicensed;
         }
+        // Fast path: atomic SPDX identifier with no parens, '/', or whitespace.
+        if !trimmed
+            .bytes()
+            .any(|b| b == b'(' || b == b')' || b == b'/' || b.is_ascii_whitespace())
+        {
+            return self.allowed.iter().any(|a| a.eq_ignore_ascii_case(trimmed));
+        }
         if !parens_balanced_within(trimmed, 16) {
             return false;
         }
@@ -215,29 +222,97 @@ impl LicensePolicy {
             return None;
         }
 
-        // Split on top-level `OR` or `/` first (lowest precedence).
+        // Split on top-level `OR` or `/` first (lowest precedence) with zero heap allocation.
         // Evaluate ALL branches (no short-circuit) so malformed right-hand operands fail closed.
-        if let Some(parts) = split_top_level_or(expr) {
-            if parts.iter().any(|p| p.is_empty()) {
-                return None;
-            }
+        let bytes = expr.as_bytes();
+        {
+            let mut paren = 0usize;
+            let mut start = 0usize;
+            let mut i = 0usize;
+            let mut saw_or = false;
             let mut any_ok = false;
-            for part in parts {
-                any_ok |= self.eval_expr(part, depth + 1)?;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'(' => paren += 1,
+                    b')' => paren = paren.saturating_sub(1),
+                    b'/' if paren == 0 => {
+                        let part = expr[start..i].trim();
+                        if part.is_empty() {
+                            return None;
+                        }
+                        any_ok |= self.eval_expr(part, depth + 1)?;
+                        saw_or = true;
+                        start = i + 1;
+                    }
+                    _ if paren == 0
+                        && i + 2 <= bytes.len()
+                        && bytes[i..i + 2].eq_ignore_ascii_case(b"OR")
+                        && (i > 0 && is_boundary(bytes, i - 1))
+                        && is_boundary(bytes, i + 2) =>
+                    {
+                        let part = expr[start..i].trim();
+                        if part.is_empty() {
+                            return None;
+                        }
+                        any_ok |= self.eval_expr(part, depth + 1)?;
+                        saw_or = true;
+                        i += 2;
+                        start = i;
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
             }
-            return Some(any_ok);
+            if saw_or {
+                let tail = expr[start..].trim();
+                if tail.is_empty() {
+                    return None;
+                }
+                any_ok |= self.eval_expr(tail, depth + 1)?;
+                return Some(any_ok);
+            }
         }
 
-        // Split on top-level `AND` next.
-        if let Some(parts) = split_top_level_and(expr) {
-            if parts.iter().any(|p| p.is_empty()) {
-                return None;
-            }
+        // Split on top-level `AND` next with zero heap allocation.
+        {
+            let mut paren = 0usize;
+            let mut start = 0usize;
+            let mut i = 0usize;
+            let mut saw_and = false;
             let mut all_ok = true;
-            for part in parts {
-                all_ok &= self.eval_expr(part, depth + 1)?;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'(' => paren += 1,
+                    b')' => paren = paren.saturating_sub(1),
+                    _ if paren == 0
+                        && i + 3 <= bytes.len()
+                        && bytes[i..i + 3].eq_ignore_ascii_case(b"AND")
+                        && (i > 0 && is_boundary(bytes, i - 1))
+                        && is_boundary(bytes, i + 3) =>
+                    {
+                        let part = expr[start..i].trim();
+                        if part.is_empty() {
+                            return None;
+                        }
+                        all_ok &= self.eval_expr(part, depth + 1)?;
+                        saw_and = true;
+                        i += 3;
+                        start = i;
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
             }
-            return Some(all_ok);
+            if saw_and {
+                let tail = expr[start..].trim();
+                if tail.is_empty() {
+                    return None;
+                }
+                all_ok &= self.eval_expr(tail, depth + 1)?;
+                return Some(all_ok);
+            }
         }
 
         // Atomic SPDX identifier.
@@ -299,76 +374,6 @@ fn is_boundary(bytes: &[u8], idx: usize) -> bool {
     bytes
         .get(idx)
         .is_none_or(|&b| b.is_ascii_whitespace() || b == b'(' || b == b')')
-}
-
-fn split_top_level_or(s: &str) -> Option<Vec<&str>> {
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'/' if depth == 0 => {
-                parts.push(s[start..i].trim());
-                start = i + 1;
-            }
-            _ if depth == 0
-                && i + 2 <= bytes.len()
-                && bytes[i..i + 2].eq_ignore_ascii_case(b"OR")
-                && (i > 0 && is_boundary(bytes, i - 1))
-                && is_boundary(bytes, i + 2) =>
-            {
-                parts.push(s[start..i].trim());
-                i += 2;
-                start = i;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        parts.push(s[start..].trim());
-        Some(parts)
-    }
-}
-
-fn split_top_level_and(s: &str) -> Option<Vec<&str>> {
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            _ if depth == 0
-                && i + 3 <= bytes.len()
-                && bytes[i..i + 3].eq_ignore_ascii_case(b"AND")
-                && (i > 0 && is_boundary(bytes, i - 1))
-                && is_boundary(bytes, i + 3) =>
-            {
-                parts.push(s[start..i].trim());
-                i += 3;
-                start = i;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        parts.push(s[start..].trim());
-        Some(parts)
-    }
 }
 
 /// Compatibility major key: `(major, 0)` for `>= 1.0`, `(0, minor)` for `0.x`.
@@ -474,6 +479,17 @@ impl LockfileAuditor {
             ..AuditReport::default()
         };
 
+        let advisories_by_crate: BTreeMap<&str, Vec<&AdvisoryRule>> = if self.advisories.is_empty()
+        {
+            BTreeMap::new()
+        } else {
+            let mut map: BTreeMap<&str, Vec<&AdvisoryRule>> = BTreeMap::new();
+            for rule in &self.advisories {
+                map.entry(rule.crate_name.as_str()).or_default().push(rule);
+            }
+            map
+        };
+
         let mut by_name: BTreeMap<&str, Vec<Version>> = BTreeMap::new();
 
         for krate in crates {
@@ -499,26 +515,29 @@ impl LockfileAuditor {
                 });
             }
 
-            for rule in &self.advisories {
-                if rule.matches(&krate.name, krate.version) {
-                    report.advisories.push(AuditFinding::SecurityAdvisory {
-                        crate_name: krate.name.clone(),
-                        version: krate.version,
-                        advisory_id: rule.id.clone(),
-                        severity: rule.severity,
-                        title: rule.title.clone(),
-                    });
+            if let Some(rules) = advisories_by_crate.get(krate.name.as_str()) {
+                for rule in rules {
+                    if rule.matches(&krate.name, krate.version) {
+                        report.advisories.push(AuditFinding::SecurityAdvisory {
+                            crate_name: krate.name.clone(),
+                            version: krate.version,
+                            advisory_id: rule.id.clone(),
+                            severity: rule.severity,
+                            title: rule.title.clone(),
+                        });
+                    }
                 }
             }
         }
 
         for (name, mut versions) in by_name {
+            if versions.len() <= 1 {
+                continue;
+            }
             versions.sort_unstable();
             versions.dedup();
-            let mut majors: Vec<(u32, u32)> = versions.iter().copied().map(compat_major).collect();
-            majors.sort_unstable();
-            majors.dedup();
-            if majors.len() > 1 {
+            let first_major = compat_major(versions[0]);
+            if versions[1..].iter().any(|&v| compat_major(v) != first_major) {
                 report.duplicate_majors.push(AuditFinding::DuplicateMajor {
                     crate_name: name.to_string(),
                     versions,
@@ -539,7 +558,7 @@ impl LockfileAuditor {
         let mut sorted: Vec<&LockedCrate> = crates.iter().collect();
         sorted.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
 
-        let mut out = String::new();
+        let mut out = String::with_capacity(128 + sorted.len() * 256);
         out.push_str("{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"metadata\":{\"component\":{\"type\":\"application\",\"name\":");
         push_json_str(&mut out, project_name);
         out.push_str(",\"version\":");
@@ -550,43 +569,50 @@ impl LockfileAuditor {
             if idx > 0 {
                 out.push(',');
             }
-            let ver = krate.version.to_string();
-            let bom_ref = krate.bom_ref();
-            let purl = format!("pkg:cargo/{}@{}", krate.name, ver);
-
-            out.push_str("{\"type\":\"library\",\"bom-ref\":");
-            push_json_str(&mut out, &bom_ref);
-            out.push_str(",\"name\":");
+            out.push_str("{\"type\":\"library\",\"bom-ref\":\"");
+            push_json_body(&mut out, &krate.name);
+            out.push('@');
+            let _ = write!(out, "{}", krate.version);
+            out.push_str("\",\"name\":");
             push_json_str(&mut out, &krate.name);
-            out.push_str(",\"version\":");
-            push_json_str(&mut out, &ver);
-            out.push_str(",\"purl\":");
-            push_json_str(&mut out, &purl);
+            out.push_str(",\"version\":\"");
+            let _ = write!(out, "{}", krate.version);
+            out.push_str("\",\"purl\":\"pkg:cargo/");
+            push_json_body(&mut out, &krate.name);
+            out.push('@');
+            let _ = write!(out, "{}", krate.version);
+            out.push('"');
 
-            if !krate.license.trim().is_empty() {
+            let lic = krate.license.trim();
+            if !lic.is_empty() {
                 out.push_str(",\"licenses\":[{\"expression\":");
-                push_json_str(&mut out, krate.license.trim());
+                push_json_str(&mut out, lic);
                 out.push_str("}]");
             }
-            if !krate.checksum.trim().is_empty() {
+            let cksum = krate.checksum.trim();
+            if !cksum.is_empty() {
                 out.push_str(",\"hashes\":[{\"alg\":\"SHA-256\",\"content\":");
-                push_json_str(&mut out, krate.checksum.trim());
+                push_json_str(&mut out, cksum);
                 out.push_str("}]");
             }
             out.push('}');
         }
 
         out.push_str("],\"dependencies\":[");
+        let mut dep_refs: Vec<&str> = Vec::new();
         for (idx, krate) in sorted.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            out.push_str("{\"ref\":");
-            push_json_str(&mut out, &krate.bom_ref());
-            out.push_str(",\"dependsOn\":[");
-            let mut deps = krate.dependencies.clone();
-            deps.sort_unstable();
-            for (d_idx, dep) in deps.iter().enumerate() {
+            out.push_str("{\"ref\":\"");
+            push_json_body(&mut out, &krate.name);
+            out.push('@');
+            let _ = write!(out, "{}", krate.version);
+            out.push_str("\",\"dependsOn\":[");
+            dep_refs.clear();
+            dep_refs.extend(krate.dependencies.iter().map(String::as_str));
+            dep_refs.sort_unstable();
+            for (d_idx, dep) in dep_refs.iter().enumerate() {
                 if d_idx > 0 {
                     out.push(',');
                 }
@@ -599,21 +625,37 @@ impl LockfileAuditor {
     }
 }
 
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+#[inline]
+fn push_json_body(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            if start < i {
+                out.push_str(&s[start..i]);
             }
-            c => out.push(c),
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                c => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+            }
+            start = i + 1;
         }
     }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+#[inline]
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    push_json_body(out, s);
     out.push('"');
 }
 

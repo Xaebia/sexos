@@ -84,6 +84,7 @@ pub struct UvcPacketHeader {
 
 impl UvcPacketHeader {
     /// Parses a UVC 1.5 payload header from the front of a raw USB packet.
+    #[inline]
     pub fn parse(packet: &[u8]) -> Result<Self, UvcPipelineError> {
         if packet.len() < 2 {
             return Err(UvcPipelineError::PacketTooShort);
@@ -228,6 +229,8 @@ pub struct UvcFrameAssembler {
     format: UvcPixelFormat,
     max_frame_size: usize,
     buffer: Vec<u8>,
+    spare_buffer: Option<Vec<u8>>,
+    last_frame_len: usize,
     current_fid: Option<bool>,
     current_pts: Option<u32>,
     current_scr: Option<UvcScr>,
@@ -247,6 +250,8 @@ impl UvcFrameAssembler {
             format,
             max_frame_size,
             buffer: Vec::new(),
+            spare_buffer: None,
+            last_frame_len: 0,
             current_fid: None,
             current_pts: None,
             current_scr: None,
@@ -255,6 +260,18 @@ impl UvcFrameAssembler {
             next_sequence: 0,
             stats: AssemblerStats::default(),
             ready: VecDeque::new(),
+        }
+    }
+
+    /// Returns a previously completed frame's byte buffer for zero-allocation reuse on the next frame.
+    pub fn recycle_buffer(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > 0 && buf.capacity() <= self.max_frame_size.saturating_mul(2) {
+            if self.buffer.is_empty() && self.buffer.capacity() < buf.capacity() {
+                self.buffer = buf;
+            } else {
+                self.spare_buffer = Some(buf);
+            }
         }
     }
 
@@ -383,14 +400,29 @@ impl UvcFrameAssembler {
                 }
                 return Err(UvcPipelineError::FrameTooLarge);
             }
-            if self.buffer.try_reserve(payload.len()).is_err() {
-                self.buffer.clear();
-                if header.eof {
-                    self.reset_frame();
-                } else {
-                    self.current_corrupted = true;
+            if self.buffer.capacity() - self.buffer.len() < payload.len() {
+                if self.buffer.is_empty() && self.buffer.capacity() == 0 && self.last_frame_len > payload.len() {
+                    let hint = self.last_frame_len.min(self.max_frame_size);
+                    if self.buffer.try_reserve_exact(hint).is_err()
+                        && self.buffer.try_reserve(payload.len()).is_err()
+                    {
+                        self.buffer.clear();
+                        if header.eof {
+                            self.reset_frame();
+                        } else {
+                            self.current_corrupted = true;
+                        }
+                        return Err(UvcPipelineError::OutOfMemory);
+                    }
+                } else if self.buffer.try_reserve(payload.len()).is_err() {
+                    self.buffer.clear();
+                    if header.eof {
+                        self.reset_frame();
+                    } else {
+                        self.current_corrupted = true;
+                    }
+                    return Err(UvcPipelineError::OutOfMemory);
                 }
-                return Err(UvcPipelineError::OutOfMemory);
             }
             self.buffer.extend_from_slice(payload);
         }
@@ -399,12 +431,21 @@ impl UvcFrameAssembler {
         if header.eof {
             if !self.buffer.is_empty() {
                 let frame = self.finalize_current_frame(header.fid);
+                self.reset_frame();
+                if self.ready.is_empty() {
+                    return Ok(Some(frame));
+                }
                 self.push_ready(frame);
+                return Ok(self.ready.pop_front());
             }
             self.reset_frame();
         }
 
-        Ok(self.ready.pop_front())
+        if self.ready.is_empty() {
+            Ok(None)
+        } else {
+            Ok(self.ready.pop_front())
+        }
     }
 
     fn push_ready(&mut self, frame: AssembledFrame) {
@@ -423,9 +464,11 @@ impl UvcFrameAssembler {
         let seq = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
         self.stats.frames_completed = self.stats.frames_completed.wrapping_add(1);
+        self.last_frame_len = self.buffer.len();
+        let next_buf = self.spare_buffer.take().unwrap_or_default();
         AssembledFrame {
             format: self.format,
-            data: core::mem::take(&mut self.buffer),
+            data: core::mem::replace(&mut self.buffer, next_buf),
             pts: self.current_pts,
             scr: self.current_scr,
             fid,
@@ -438,21 +481,21 @@ impl UvcFrameAssembler {
 /// Converts a single YUV pixel to `[R, G, B, 255]` using pure integer BT.601 or BT.709 math.
 #[inline(always)]
 pub fn yuv_to_rgba8(y: u8, u: u8, v: u8, matrix: ColorMatrix) -> [u8; 4] {
-    let c = (y as i32 - 16).max(0);
+    let c298 = 298 * y.saturating_sub(16) as i32;
     let d = u as i32 - 128;
     let e = v as i32 - 128;
 
     let (r, g, b) = match matrix {
         ColorMatrix::Bt601 => {
-            let r = (298 * c + 409 * e + 128) >> 8;
-            let g = (298 * c - 100 * d - 208 * e + 128) >> 8;
-            let b = (298 * c + 516 * d + 128) >> 8;
+            let r = (c298 + 409 * e + 128) >> 8;
+            let g = (c298 - 100 * d - 208 * e + 128) >> 8;
+            let b = (c298 + 516 * d + 128) >> 8;
             (r, g, b)
         }
         ColorMatrix::Bt709 => {
-            let r = (298 * c + 459 * e + 128) >> 8;
-            let g = (298 * c - 55 * d - 136 * e + 128) >> 8;
-            let b = (298 * c + 541 * d + 128) >> 8;
+            let r = (c298 + 459 * e + 128) >> 8;
+            let g = (c298 - 55 * d - 136 * e + 128) >> 8;
+            let b = (c298 + 541 * d + 128) >> 8;
             (r, g, b)
         }
     };
@@ -463,6 +506,70 @@ pub fn yuv_to_rgba8(y: u8, u: u8, v: u8, matrix: ColorMatrix) -> [u8; 4] {
         b.clamp(0, 255) as u8,
         255,
     ]
+}
+
+#[inline(always)]
+fn yuv_to_rgba8_coeffs<const RV: i32, const GU: i32, const GV: i32, const BU: i32>(
+    y: u8,
+    d: i32,
+    e: i32,
+) -> [u8; 4] {
+    let c = (y as i32 - 16).max(0);
+    let c298 = 298 * c + 128;
+    let r = (c298 + RV * e) >> 8;
+    let g = (c298 - GU * d - GV * e) >> 8;
+    let b = (c298 + BU * d) >> 8;
+    [
+        r.clamp(0, 255) as u8,
+        g.clamp(0, 255) as u8,
+        b.clamp(0, 255) as u8,
+        255,
+    ]
+}
+
+fn yuy2_to_rgba8_coeffs<const RV: i32, const GU: i32, const GV: i32, const BU: i32>(
+    in_slice: &[u8],
+    out_slice: &mut [u8],
+) {
+    // Tight live-range 2-way chunks_exact zip compiles to zero-spill 16-wide NEON ld4/st4.
+    for (src, dst) in in_slice.chunks_exact(4).zip(out_slice.chunks_exact_mut(8)) {
+        let d = src[1] as i32 - 128;
+        let e = src[3] as i32 - 128;
+        let p0 = yuv_to_rgba8_coeffs::<RV, GU, GV, BU>(src[0], d, e);
+        let p1 = yuv_to_rgba8_coeffs::<RV, GU, GV, BU>(src[2], d, e);
+        dst[0..4].copy_from_slice(&p0);
+        dst[4..8].copy_from_slice(&p1);
+    }
+}
+
+fn nv12_to_rgba8_coeffs<const RV: i32, const GU: i32, const GV: i32, const BU: i32>(
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    width: usize,
+    out_slice: &mut [u8],
+) {
+    let height = y_plane.len() / width;
+    let row_bytes_out = width * 4;
+
+    // Tight live-range 3-way chunks_exact zip compiles to zero-spill 16-wide NEON.
+    for row in 0..height {
+        let y_row = &y_plane[row * width..(row + 1) * width];
+        let uv_row = &uv_plane[(row >> 1) * width..((row >> 1) + 1) * width];
+        let out_row = &mut out_slice[row * row_bytes_out..(row + 1) * row_bytes_out];
+
+        for ((y_pair, uv_pair), dst) in y_row
+            .chunks_exact(2)
+            .zip(uv_row.chunks_exact(2))
+            .zip(out_row.chunks_exact_mut(8))
+        {
+            let d = uv_pair[0] as i32 - 128;
+            let e = uv_pair[1] as i32 - 128;
+            let p0 = yuv_to_rgba8_coeffs::<RV, GU, GV, BU>(y_pair[0], d, e);
+            let p1 = yuv_to_rgba8_coeffs::<RV, GU, GV, BU>(y_pair[1], d, e);
+            dst[0..4].copy_from_slice(&p0);
+            dst[4..8].copy_from_slice(&p1);
+        }
+    }
 }
 
 /// Converts packed YUY2 (4:2:2, `[Y0, U, Y1, V]`) to packed RGBA8 (`[R, G, B, A]`).
@@ -498,17 +605,9 @@ pub fn yuy2_to_rgba8(
     let in_slice = &yuy2[..needed_in];
     let out_slice = &mut out[..needed_out];
 
-    for (src_chunk, dst_chunk) in in_slice.chunks_exact(4).zip(out_slice.chunks_exact_mut(8)) {
-        let y0 = src_chunk[0];
-        let u = src_chunk[1];
-        let y1 = src_chunk[2];
-        let v = src_chunk[3];
-
-        let p0 = yuv_to_rgba8(y0, u, v, matrix);
-        let p1 = yuv_to_rgba8(y1, u, v, matrix);
-
-        dst_chunk[0..4].copy_from_slice(&p0);
-        dst_chunk[4..8].copy_from_slice(&p1);
+    match matrix {
+        ColorMatrix::Bt601 => yuy2_to_rgba8_coeffs::<409, 100, 208, 516>(in_slice, out_slice),
+        ColorMatrix::Bt709 => yuy2_to_rgba8_coeffs::<459, 55, 136, 541>(in_slice, out_slice),
     }
 
     Ok(())
@@ -549,24 +648,9 @@ pub fn nv12_to_rgba8(
     let uv_plane = &nv12[y_size..needed_in];
     let out_slice = &mut out[..needed_out];
 
-    let row_bytes_out = width * 4;
-    for row in 0..height {
-        let y_row = &y_plane[row * width..(row + 1) * width];
-        let uv_row = &uv_plane[(row / 2) * width..(row / 2 + 1) * width];
-        let out_row = &mut out_slice[row * row_bytes_out..(row + 1) * row_bytes_out];
-
-        for ((y_pair, uv_pair), dst_pair) in y_row
-            .chunks_exact(2)
-            .zip(uv_row.chunks_exact(2))
-            .zip(out_row.chunks_exact_mut(8))
-        {
-            let u = uv_pair[0];
-            let v = uv_pair[1];
-            let p0 = yuv_to_rgba8(y_pair[0], u, v, matrix);
-            let p1 = yuv_to_rgba8(y_pair[1], u, v, matrix);
-            dst_pair[0..4].copy_from_slice(&p0);
-            dst_pair[4..8].copy_from_slice(&p1);
-        }
+    match matrix {
+        ColorMatrix::Bt601 => nv12_to_rgba8_coeffs::<409, 100, 208, 516>(y_plane, uv_plane, width, out_slice),
+        ColorMatrix::Bt709 => nv12_to_rgba8_coeffs::<459, 55, 136, 541>(y_plane, uv_plane, width, out_slice),
     }
 
     Ok(())

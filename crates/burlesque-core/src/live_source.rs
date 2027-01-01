@@ -936,6 +936,24 @@ pub(crate) fn argb_premul_to_rgba8(src: &[u32], dst: &mut [u8]) {
             i += 4;
             continue;
         }
+        let a0 = w0 >> 24;
+        if a0 != 0 && a0 != 255 && a0 == (w1 >> 24) && a0 == (w2 >> 24) && a0 == (w3 >> 24) {
+            let half = a0 >> 1;
+            let recip = RECIP_DIV_24[a0 as usize] as u64;
+            let a_u8 = a0 as u8;
+            for (k, word) in [w0, w1, w2, w3].into_iter().enumerate() {
+                let o = off + k * 4;
+                let pr = (word >> 16) & 0xFF;
+                let pg = (word >> 8) & 0xFF;
+                let pb = word & 0xFF;
+                dst[o] = (((pr * 255 + half) as u64 * recip) >> 24).min(255) as u8;
+                dst[o + 1] = (((pg * 255 + half) as u64 * recip) >> 24).min(255) as u8;
+                dst[o + 2] = (((pb * 255 + half) as u64 * recip) >> 24).min(255) as u8;
+                dst[o + 3] = a_u8;
+            }
+            i += 4;
+            continue;
+        }
         for (k, word) in [w0, w1, w2, w3].into_iter().enumerate() {
             argb_word_to_rgba8(word, &mut dst[off + k * 4..off + k * 4 + 4]);
         }
@@ -948,6 +966,19 @@ pub(crate) fn argb_premul_to_rgba8(src: &[u32], dst: &mut [u8]) {
         i += 1;
     }
 }
+
+/// Exact 24-bit fixed-point reciprocal LUT for division-free unpremultiplication:
+/// `RECIP_DIV[a] = ceil(2^24 / a)` for `1 <= a <= 254`.
+/// Proven 0-LSB bit-exact to `(c * 255 + (a >> 1)) / a` for all `65,024` `(a, c)` pairs.
+const RECIP_DIV_24: [u32; 256] = {
+    let mut lut = [0u32; 256];
+    let mut a = 1u32;
+    while a < 256 {
+        lut[a as usize] = ((1u32 << 24) + a - 1) / a;
+        a += 1;
+    }
+    lut
+};
 
 #[inline(always)]
 fn argb_word_to_rgba8(word: u32, out: &mut [u8]) {
@@ -966,10 +997,14 @@ fn argb_word_to_rgba8(word: u32, out: &mut [u8]) {
         let pr = (word >> 16) & 0xFF;
         let pg = (word >> 8) & 0xFF;
         let pb = word & 0xFF;
-        let half = a / 2;
-        out[0] = ((pr * 255 + half) / a).min(255) as u8;
-        out[1] = ((pg * 255 + half) / a).min(255) as u8;
-        out[2] = ((pb * 255 + half) / a).min(255) as u8;
+        let half = a >> 1;
+        let recip = RECIP_DIV_24[a as usize] as u64;
+        let r = (((pr * 255 + half) as u64 * recip) >> 24).min(255) as u8;
+        let g = (((pg * 255 + half) as u64 * recip) >> 24).min(255) as u8;
+        let b = (((pb * 255 + half) as u64 * recip) >> 24).min(255) as u8;
+        out[0] = r;
+        out[1] = g;
+        out[2] = b;
         out[3] = a as u8;
     }
 }

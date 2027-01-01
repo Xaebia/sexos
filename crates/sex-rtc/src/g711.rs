@@ -4,6 +4,7 @@
 //! microphone even where no Opus encoder is built in.
 use alloc::vec::Vec;
 
+#[inline(always)]
 pub fn ulaw_encode(s: i16) -> u8 {
     const BIAS: i32 = 0x84;
     let mut v = s as i32;
@@ -14,6 +15,7 @@ pub fn ulaw_encode(s: i16) -> u8 {
     !(sign | (exp << 4) as i32 | mant as i32) as u8
 }
 
+#[inline(always)]
 pub fn ulaw_decode(b: u8) -> i16 {
     let b = !b;
     let exp = ((b >> 4) & 7) as i32;
@@ -22,6 +24,7 @@ pub fn ulaw_decode(b: u8) -> i16 {
     (if b & 0x80 != 0 { -v } else { v }) as i16
 }
 
+#[inline(always)]
 pub fn alaw_encode(s: i16) -> u8 {
     let mut v = s as i32 >> 3;
     let sign = if v >= 0 { 0x80 } else { v = -v - 1; 0 };
@@ -33,6 +36,7 @@ pub fn alaw_encode(s: i16) -> u8 {
     (b | sign) ^ 0x55
 }
 
+#[inline(always)]
 pub fn alaw_decode(b: u8) -> i16 {
     let b = b ^ 0x55;
     let exp = ((b >> 4) & 7) as i32;
@@ -43,21 +47,40 @@ pub fn alaw_decode(b: u8) -> i16 {
 
 /// 48 kHz stereo frames into 8 kHz mono samples (each one the mean of six).
 pub fn downsample(frames: &[[i16; 2]], out: &mut Vec<i16>) {
+    out.reserve(frames.len() / 6);
     for c in frames.chunks_exact(6) {
-        let s: i32 = c.iter().map(|f| (f[0] as i32 + f[1] as i32) / 2).sum();
+        let s = (c[0][0] as i32 + c[0][1] as i32) / 2
+            + (c[1][0] as i32 + c[1][1] as i32) / 2
+            + (c[2][0] as i32 + c[2][1] as i32) / 2
+            + (c[3][0] as i32 + c[3][1] as i32) / 2
+            + (c[4][0] as i32 + c[4][1] as i32) / 2
+            + (c[5][0] as i32 + c[5][1] as i32) / 2;
         out.push((s / 6) as i16);
     }
 }
 
 /// 8 kHz mono back to 48 kHz stereo, by straight lines between samples.
 pub fn upsample(samples: &[i16], last: &mut i16, out: &mut Vec<[i16; 2]>) {
+    out.reserve(samples.len().saturating_mul(6));
+    let mut prev = *last as i32;
     for &s in samples {
-        for k in 1..=6 {
-            let v = (*last as i32 * (6 - k) + s as i32 * k) / 6;
-            out.push([v as i16, v as i16]);
-        }
-        *last = s;
+        let cur = s as i32;
+        let v1 = ((prev * 5 + cur) / 6) as i16;
+        let v2 = ((prev * 4 + cur * 2) / 6) as i16;
+        let v3 = ((prev * 3 + cur * 3) / 6) as i16;
+        let v4 = ((prev * 2 + cur * 4) / 6) as i16;
+        let v5 = ((prev + cur * 5) / 6) as i16;
+        out.extend_from_slice(&[
+            [v1, v1],
+            [v2, v2],
+            [v3, v3],
+            [v4, v4],
+            [v5, v5],
+            [s, s],
+        ]);
+        prev = cur;
     }
+    *last = prev as i16;
 }
 
 #[cfg(test)]

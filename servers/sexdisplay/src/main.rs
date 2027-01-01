@@ -5836,7 +5836,7 @@ pub extern "C" fn _start() -> ! {
                 REPAINT_DRAINED=drained;
                 REPAINT_SEEN |= match msg.type_id {
                     0xEC | sex_pdx::app_lifecycle::OP_WINDOW_OPEN_COMBINED => 1, 0xEB=>2,0xED=>4,0xEE=>8,0xEF=>16,
-                    0x276|0x277|0x278|0x27A|0x27B|0x27C|0x27D|0x28C=>32,0xFA|0xFB=>64,0xFD=>128,
+                    0x276|0x277|0x278|0x27A|0x27B|0x27C|0x27D|0x27E|0x28C=>32,0xFA|0xFB=>64,0xFD=>128,
                     silkbar_model::OP_SILKBAR_UPDATE=>256,_=>512,
                 };
             }
@@ -5885,7 +5885,7 @@ pub extern "C" fn _start() -> ! {
                 continue;
             }
             if !lifecycle.caller_live(msg.caller_pd)
-                || (matches!(msg.type_id, 0xEC | sex_pdx::app_lifecycle::OP_WINDOW_OPEN_COMBINED | 0xEB | 0xED | 0xEE | 0xEF | 0xFA | 0xFB | 0xFD | 0x276 | 0x277 | 0x278 | 0x27A | 0x27B | 0x27C | 0x27D | 0x28B | 0x28C)
+                || (matches!(msg.type_id, 0xEC | sex_pdx::app_lifecycle::OP_WINDOW_OPEN_COMBINED | 0xEB | 0xED | 0xEE | 0xEF | sex_pdx::bitmap_batch::FILL | 0xFA | 0xFB | 0xFD | 0x276 | 0x277 | 0x278 | 0x27A | 0x27B | 0x27C | 0x27D | 0x28B | 0x28C)
                     && !lifecycle.sid_live(msg.arg0)) {
                 unsafe {
                     static mut DEAD_CALL_LOG_BUDGET: u8 = 8;
@@ -6904,14 +6904,17 @@ pub extern "C" fn _start() -> ! {
                         }
                     }
                 }
-                sex_pdx::bitmap_batch::BEGIN | sex_pdx::bitmap_batch::CHUNK | sex_pdx::bitmap_batch::COMMIT | sex_pdx::bitmap_batch::CLEAR => {
+                sex_pdx::bitmap_batch::BEGIN | sex_pdx::bitmap_batch::CHUNK | sex_pdx::bitmap_batch::FILL | sex_pdx::bitmap_batch::COMMIT | sex_pdx::bitmap_batch::CLEAR => {
                     let Some(binding)=(unsafe { BITMAP_STORES.binding_for(msg.caller_pd,msg.arg0) }) else { continue; };
                     if !binding.admits(msg.caller_pd,msg.caller_task,msg.arg0)
                         || !bitmap_binding_live(&lifecycle,binding) { continue; }
                     let Some(request) = sex_pdx::bitmap_batch::Request::decode(msg.type_id, msg.arg1, msg.arg2) else { continue; };
                     unsafe {
                         if let Some(slot) = SURFACES.iter().find(|s| s.active && s.surface_id == msg.arg0 && s.owner_pd == msg.caller_pd) {
-                            if let Some(change) = BITMAP_STORES.receive(msg.caller_pd, msg.caller_task, msg.arg0, request) {
+                            if let sex_pdx::bitmap_batch::Request::Fill { sequence, offset, count } = request {
+                                let region = text_region_of(msg.caller_pd).unwrap_or(&[]);
+                                BITMAP_STORES.fill(msg.caller_pd, msg.caller_task, msg.arg0, sequence, offset, count, region);
+                            } else if let Some(change) = BITMAP_STORES.receive(msg.caller_pd, msg.caller_task, msg.arg0, request) {
                                 let sequence=BITMAP_STORES.sequence(binding.target(),binding.surface()).expect("committed bitmap remains bound");
                                 text_damage.add(bitmap_surface_damage(slot,change.old,FB_W as usize,FB_H as usize),FB_W as usize,FB_H as usize);
                                 text_damage.add(bitmap_surface_damage(slot,change.new,FB_W as usize,FB_H as usize),FB_W as usize,FB_H as usize);

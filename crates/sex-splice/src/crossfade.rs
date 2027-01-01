@@ -52,24 +52,113 @@ fn timeline_to_source(tl_dur: Micros, speed: u32) -> Micros {
 }
 
 /// Whether `left` and `right` form a real (non-continuous) butt join at `left.end()`.
+#[inline]
 fn is_discontinuous_join(left: &Clip, right: &Clip) -> bool {
     left.end() == right.at && (left.media != right.media || left.source.end != right.source.start)
 }
 
-/// Whether an unmuted audio track already has its own discontinuous join at `join_at`.
-fn audio_track_owns_join(tl: &Timeline, join_at: Micros) -> bool {
-    tl.tracks.iter().filter(|t| t.kind == TrackKind::Audio && !t.muted).any(|t| {
-        let enabled: Vec<&Clip> = t.clips.iter().filter(|c| c.enabled).collect();
-        enabled.windows(2).any(|w| w[0].end() == join_at && is_discontinuous_join(w[0], w[1]))
-    })
+/// Pre-indexed audio track joins & occupied spans built once per [`plan_join_crossfades_with`]
+/// call, turning `O(C_v * C_a)` per-join allocations/scans into `O(log C_a)` lookups.
+struct AudioJoinIndex {
+    joins: Vec<Micros>,
+    merged_spans: Vec<Range>,
 }
 
-/// Whether any unmuted audio track has an enabled clip occupying `window`.
-fn audio_track_occupies(tl: &Timeline, window: Range) -> bool {
-    tl.tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Audio && !t.muted)
-        .any(|t| t.clips.iter().any(|c| c.enabled && c.span().overlaps(&window)))
+impl AudioJoinIndex {
+    fn build(tl: &Timeline) -> Self {
+        let mut joins = Vec::new();
+        let mut spans = Vec::new();
+        for t in &tl.tracks {
+            if t.kind != TrackKind::Audio || t.muted {
+                continue;
+            }
+            let mut prev: Option<&Clip> = None;
+            for c in &t.clips {
+                if !c.enabled {
+                    continue;
+                }
+                let sp = c.span();
+                if !sp.is_empty() {
+                    spans.push(sp);
+                }
+                if let Some(p) = prev {
+                    if is_discontinuous_join(p, c) {
+                        joins.push(p.end());
+                    }
+                }
+                prev = Some(c);
+            }
+        }
+        joins.sort_unstable();
+        joins.dedup();
+
+        spans.sort_unstable_by_key(|r| (r.start, r.end));
+        let mut merged_spans: Vec<Range> = Vec::with_capacity(spans.len());
+        for r in spans {
+            match merged_spans.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged_spans.push(r),
+            }
+        }
+        Self { joins, merged_spans }
+    }
+
+    #[inline]
+    fn owns_join(&self, join_at: Micros) -> bool {
+        self.joins.binary_search(&join_at).is_ok()
+    }
+
+    #[inline]
+    fn occupies(&self, window: Range) -> bool {
+        if window.is_empty() || self.merged_spans.is_empty() {
+            return false;
+        }
+        let idx = self.merged_spans.partition_point(|r| r.end <= window.start);
+        idx < self.merged_spans.len() && self.merged_spans[idx].start < window.end
+    }
+}
+
+/// Optional sorted index for large `existing_fades` slices (`O(log E)` vs `O(E)` scan).
+struct ExistingFadeIndex<'a> {
+    raw: &'a [JoinFade],
+    by_track_at: Vec<(u32, Micros)>,
+    by_clips: Vec<(u32, u32)>,
+}
+
+impl<'a> ExistingFadeIndex<'a> {
+    fn build(existing_fades: &'a [JoinFade]) -> Self {
+        if existing_fades.len() <= 8 {
+            return Self {
+                raw: existing_fades,
+                by_track_at: Vec::new(),
+                by_clips: Vec::new(),
+            };
+        }
+        let mut by_track_at: Vec<(u32, Micros)> =
+            existing_fades.iter().map(|f| (f.track, f.at)).collect();
+        by_track_at.sort_unstable();
+        let mut by_clips: Vec<(u32, u32)> =
+            existing_fades.iter().map(|f| (f.left_clip, f.right_clip)).collect();
+        by_clips.sort_unstable();
+        Self {
+            raw: existing_fades,
+            by_track_at,
+            by_clips,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, track: u32, join_at: Micros, left_clip: u32, right_clip: u32) -> bool {
+        if self.by_track_at.is_empty() {
+            self.raw.iter().any(|f| {
+                (f.track == track && f.at == join_at)
+                    || (f.left_clip == left_clip && f.right_clip == right_clip)
+            })
+        } else {
+            self.by_track_at.binary_search(&(track, join_at)).is_ok()
+                || self.by_clips.binary_search(&(left_clip, right_clip)).is_ok()
+        }
+    }
 }
 
 /// Plan centered audio crossfades across all eligible joins on `tl`.
@@ -90,6 +179,13 @@ pub fn plan_join_crossfades_with(
 
     let left_half_tl = overlap / 2;
     let right_half_tl = overlap - left_half_tl;
+    let has_unmuted_video = tl.tracks.iter().any(|t| !t.muted && t.kind == TrackKind::Video);
+    let audio_index = if has_unmuted_video {
+        Some(AudioJoinIndex::build(tl))
+    } else {
+        None
+    };
+    let existing_index = ExistingFadeIndex::build(existing_fades);
 
     for track in &tl.tracks {
         if track.muted {
@@ -101,7 +197,8 @@ pub fn plan_join_crossfades_with(
             overlap,
             left_half_tl,
             right_half_tl,
-            existing_fades,
+            audio_index.as_ref(),
+            &existing_index,
             &mut report,
         );
     }
@@ -111,33 +208,40 @@ pub fn plan_join_crossfades_with(
     report
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_track_joins(
     tl: &Timeline,
     track: &Track,
     overlap: Micros,
     left_half_tl: Micros,
     right_half_tl: Micros,
-    existing_fades: &[JoinFade],
+    audio_index: Option<&AudioJoinIndex>,
+    existing_fades: &ExistingFadeIndex<'_>,
     report: &mut JoinFadeReport,
 ) {
-    let enabled: Vec<&Clip> = track.clips.iter().filter(|c| c.enabled).collect();
-    for pair in enabled.windows(2) {
-        let (left, right) = (pair[0], pair[1]);
+    let mut prev: Option<&Clip> = None;
+    for right in &track.clips {
+        if !right.enabled {
+            continue;
+        }
+        let Some(left) = prev else {
+            prev = Some(right);
+            continue;
+        };
+        prev = Some(right);
+
         if !is_discontinuous_join(left, right) {
             continue;
         }
         let join_at = left.end();
         let fade_window = Range::new(join_at - left_half_tl, join_at + right_half_tl);
 
-        if track.kind == TrackKind::Video && audio_track_owns_join(tl, join_at) {
+        if track.kind == TrackKind::Video && audio_index.is_some_and(|idx| idx.owns_join(join_at)) {
             // A separate unmuted audio track carries the matching cut and handles this join.
             continue;
         }
 
-        if existing_fades
-            .iter()
-            .any(|f| (f.track == track.id && f.at == join_at) || (f.left_clip == left.id && f.right_clip == right.id))
-        {
+        if existing_fades.contains(track.id, join_at, left.id, right.id) {
             report.plain.push((join_at, FadeRefusal::AlreadyFaded));
             continue;
         }
@@ -156,7 +260,7 @@ fn evaluate_track_joins(
             continue;
         }
 
-        if track.kind == TrackKind::Video && audio_track_occupies(tl, fade_window) {
+        if track.kind == TrackKind::Video && audio_index.is_some_and(|idx| idx.occupies(fade_window)) {
             report.plain.push((join_at, FadeRefusal::DialogueTrackOccupied));
             continue;
         }
@@ -194,7 +298,7 @@ fn evaluate_track_joins(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn blend_sample(l: i16, r: i16, w_left: i64, w_right: i64, denom: i64) -> i16 {
     let num = l as i64 * w_left + r as i64 * w_right;
     let rounded = if num >= 0 {
@@ -203,6 +307,63 @@ fn blend_sample(l: i16, r: i16, w_left: i64, w_right: i64, denom: i64) -> i16 {
         (num - denom / 2) / denom
     };
     rounded.clamp(i16::MIN as i64, i16::MAX as i64) as i16
+}
+
+/// Precomputed Granlund-Montgomery exact unsigned divider for `2 <= denom <= 65_535` and
+/// all numerators `x < 2^31`: `floor(x / denom) == ((x as u64 * mul) >> shift) as u32`
+/// with ZERO remainder, ZERO correction step, and full SIMD auto-vectorization.
+#[inline]
+fn gm_div31(denom: u32) -> (u64, u32) {
+    debug_assert!((2..=65_535).contains(&denom));
+    if denom.is_power_of_two() {
+        (1u64, denom.trailing_zeros())
+    } else {
+        let k = 31 - denom.leading_zeros();
+        let shift = k + 32;
+        let mul = ((1u64 << shift) + denom as u64 - 1) / denom as u64;
+        (mul, shift)
+    }
+}
+
+/// Bit-exact single-multiply-shift linear blend for `2 <= denom <= 65_535`.
+///
+/// Since `|l|, |r| <= 32_768` and `w_left + w_right = denom <= 65_535`, `|num| + denom/2 <=
+/// 2_147_483_647 < 2^31`, so `gm_div31` is mathematically exact with zero correction.
+#[inline(always)]
+fn blend_sample_u32(
+    l: i16,
+    r: i16,
+    w_left: i32,
+    w_right: i32,
+    half: u32,
+    mul: u64,
+    shift: u32,
+) -> i16 {
+    let num = (l as i32) * w_left + (r as i32) * w_right;
+    let abs_num = num.unsigned_abs() + half;
+    let q = (((abs_num as u64) * mul) >> shift) as i32;
+    let signed = if num >= 0 { q } else { -q };
+    signed.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+/// Bit-exact division-free linear blend for `65_536 <= denom <= (1 << 46)` using a precomputed
+/// 64-bit Barrett reciprocal (`inv64 = floor(2^64 / denom)`).
+#[inline(always)]
+fn blend_sample_u64(
+    l: i16,
+    r: i16,
+    w_left: i64,
+    w_right: i64,
+    denom: u64,
+    half: u64,
+    inv64: u128,
+) -> i16 {
+    let num = (l as i64) * w_left + (r as i64) * w_right;
+    let abs_num = num.unsigned_abs() + half;
+    let mut q = (((abs_num as u128) * inv64) >> 64) as u64;
+    q += (abs_num - q * denom >= denom) as u64;
+    let signed = if num >= 0 { q as i64 } else { -(q as i64) };
+    signed.clamp(i16::MIN as i64, i16::MAX as i64) as i16
 }
 
 /// Deterministic integer sample-exact linear crossfade mixer for mono `i16` PCM.
@@ -219,11 +380,40 @@ pub fn mix_crossfade_i16(left_pcm: &[i16], right_pcm: &[i16], out: &mut [i16]) {
         out[0] = blend_sample(left_pcm[0], right_pcm[0], 1, 1, 2);
         return;
     }
-    let denom = (len - 1) as i64;
-    for i in 0..len {
-        let w_left = (len - 1 - i) as i64;
-        let w_right = i as i64;
-        out[i] = blend_sample(left_pcm[i], right_pcm[i], w_left, w_right, denom);
+    if len == 2 {
+        out[0] = left_pcm[0];
+        out[1] = right_pcm[1];
+        return;
+    }
+
+    let left = &left_pcm[..len];
+    let right = &right_pcm[..len];
+    let dst = &mut out[..len];
+    let denom = (len - 1) as u64;
+
+    if denom <= 65_535 {
+        let denom_u32 = denom as u32;
+        let half = denom_u32 >> 1;
+        let (mul, shift) = gm_div31(denom_u32);
+        let dm = denom_u32 as i32;
+        for (i, ((&l, &r), d)) in left.iter().zip(right.iter()).zip(dst.iter_mut()).enumerate() {
+            let ii = i as i32;
+            *d = blend_sample_u32(l, r, dm - ii, ii, half, mul, shift);
+        }
+    } else if denom <= (1u64 << 46) {
+        let half = denom >> 1;
+        let inv64 = (1u128 << 64) / (denom as u128);
+        let dm = denom as i64;
+        for (i, ((&l, &r), d)) in left.iter().zip(right.iter()).zip(dst.iter_mut()).enumerate() {
+            let ii = i as i64;
+            *d = blend_sample_u64(l, r, dm - ii, ii, denom, half, inv64);
+        }
+    } else {
+        let dm = denom as i64;
+        for i in 0..len {
+            let ii = i as i64;
+            dst[i] = blend_sample(left[i], right[i], dm - ii, ii, dm);
+        }
     }
 }
 
@@ -240,14 +430,49 @@ pub fn mix_crossfade_stereo(left: &[[i16; 2]], right: &[[i16; 2]], out: &mut [[i
         ];
         return;
     }
-    let denom = (len - 1) as i64;
-    for i in 0..len {
-        let w_left = (len - 1 - i) as i64;
-        let w_right = i as i64;
-        out[i] = [
-            blend_sample(left[i][0], right[i][0], w_left, w_right, denom),
-            blend_sample(left[i][1], right[i][1], w_left, w_right, denom),
-        ];
+    if len == 2 {
+        out[0] = left[0];
+        out[1] = right[1];
+        return;
+    }
+
+    let left = &left[..len];
+    let right = &right[..len];
+    let dst = &mut out[..len];
+    let denom = (len - 1) as u64;
+
+    if denom <= 65_535 {
+        let denom_u32 = denom as u32;
+        let half = denom_u32 >> 1;
+        let (mul, shift) = gm_div31(denom_u32);
+        let dm = denom_u32 as i32;
+        for (i, ((&l, &r), d)) in left.iter().zip(right.iter()).zip(dst.iter_mut()).enumerate() {
+            let ii = i as i32;
+            *d = [
+                blend_sample_u32(l[0], r[0], dm - ii, ii, half, mul, shift),
+                blend_sample_u32(l[1], r[1], dm - ii, ii, half, mul, shift),
+            ];
+        }
+    } else if denom <= (1u64 << 46) {
+        let half = denom >> 1;
+        let inv64 = (1u128 << 64) / (denom as u128);
+        let dm = denom as i64;
+        for (i, ((&l, &r), d)) in left.iter().zip(right.iter()).zip(dst.iter_mut()).enumerate() {
+            let ii = i as i64;
+            *d = [
+                blend_sample_u64(l[0], r[0], dm - ii, ii, denom, half, inv64),
+                blend_sample_u64(l[1], r[1], dm - ii, ii, denom, half, inv64),
+            ];
+        }
+    } else {
+        let dm = denom as i64;
+        for i in 0..len {
+            let ii = i as i64;
+            dst[i] = [
+                blend_sample(left[i][0], right[i][0], dm - ii, ii, dm),
+                blend_sample(left[i][1], right[i][1], dm - ii, ii, dm),
+            ];
+        }
     }
 }
 

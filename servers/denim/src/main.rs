@@ -20,12 +20,19 @@
 #![no_main]
 extern crate alloc;
 
+mod idle_wake;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use denim::{pack, unpack, Packed, MAX_PACKED, PAGE};
 use sex_pdx::denim as d;
 use sex_pdx::program_memory as m;
 use sex_pdx::serial_println;
+
+const _: () = {
+    assert!(idle_wake::PRESSURE_NORMAL == m::PRESSURE_NORMAL);
+    assert!(idle_wake::PRESSURE_LOW == m::PRESSURE_LOW);
+};
 
 // Denim's own bookkeeping (a byte and an entry per page of every run it watches) starts
 // in this static heap and grows from the service's arena when a big program needs more:
@@ -548,10 +555,11 @@ pub extern "C" fn _start() -> ! {
         .filter(|r| r.app == sex_pdx::app_catalog::App::Program).map(|r| r.target).collect();
     serial_println!("[denim.ready] ok=1 rows={} eager={} cold_scans={} restarts={} ended={} holes={}",
         targets.len(), EAGER as u8, COLD, sex_pdx::crash_log::restarts(), reset[1], arena.pages);
-    let mut next = sex_pdx::get_ticks() + 500;
+    let mut pressure = m::pressure();
+    let mut next = idle_wake::initial_next_tick(sex_pdx::get_ticks(), pressure);
     let (mut hand, mut hand_first) = (0usize, 0u64);
     // The most free memory seen, to judge "roomy" as the kernel judges pressure.
-    let mut most_free = 0u64;
+    let mut most_free = sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages);
     let mut shown = (0u64, 0u64, 0u64);
     loop {
         while let Some(msg) = sex_pdx::pdx_try_listen_raw(0) {
@@ -559,6 +567,7 @@ pub extern "C" fn _start() -> ! {
             match msg.type_id {
                 d::OP_FAULT => if !denim.page_in(msg.arg0 as u32, msg.arg1, msg.arg2) { denim.waiting.push((msg.arg0 as u32, msg.arg1, msg.arg2)); },
                 d::OP_RECALL => denim.recall(msg.arg0 as u32),
+                m::OP_PRESSURE => { next = idle_wake::on_pressure_event(); }
                 _ => {}
             }
         }
@@ -568,7 +577,7 @@ pub extern "C" fn _start() -> ! {
         if !targets.is_empty() {
             let now = sex_pdx::get_ticks();
             if now >= next {
-                let pressure = m::pressure();
+                pressure = m::pressure();
                 let free = sex_pdx::system_stats::overview().map_or(0, |o| o.free_pages);
                 most_free = most_free.max(free);
                 // Roomy: twice the kernel's low mark free, after a batch comes back.
@@ -617,10 +626,31 @@ pub extern "C" fn _start() -> ! {
                         denim.outs, denim.ins, s.pages_out, s.bytes, s.slabs, s.pages_out as i64 - s.slabs as i64, pressure, denim.faults,
                         denim.recalled, s.returned, s.holes.len(), denim.stays, denim.runs.iter().filter(|r| r.out > 0).count());
                 }
+                let idle = idle_wake::IdleState {
+                    eager: EAGER,
+                    targets_empty: targets.is_empty(),
+                    waiting_empty: denim.waiting.is_empty(),
+                    pressure,
+                    pages_out: denim.store.pages_out,
+                    slabs: denim.store.slabs,
+                    runs_empty: denim.runs.is_empty(),
+                };
+                if idle.can_clear_idle_runs() && denim.runs.iter().all(|r| r.out == 0) {
+                    denim.runs.clear();
+                }
                 next = now + ticks;
             }
         }
-        if targets.is_empty() && denim.waiting.is_empty() {
+        let idle = idle_wake::IdleState {
+            eager: EAGER,
+            targets_empty: targets.is_empty(),
+            waiting_empty: denim.waiting.is_empty(),
+            pressure,
+            pages_out: denim.store.pages_out,
+            slabs: denim.store.slabs,
+            runs_empty: denim.runs.is_empty(),
+        };
+        if idle.can_park_idle() {
             sex_pdx::sys_wait_self();
         } else {
             let _ = sex_pdx::sys_wait_self_ticks(if denim.waiting.is_empty() { 64 } else { 8 });

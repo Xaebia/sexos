@@ -4,7 +4,7 @@
 //! optional list panel at the right (Assuit's paragraph styles). The app gives the menus
 //! and buttons as data. Every item and button is the same command as its key: the
 //! chrome hands the window a [`Key`] to run, so a menu and its shortcut cannot drift.
-use crate::{nav, Canvas, Nav, Pen};
+use crate::{mix_rgb, nav, Canvas, Nav, Pen};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
@@ -98,6 +98,7 @@ pub struct Chrome {
     titles: Vec<(i32, i32)>,
     /// Each menu's width, fitted to its longest label and shortcut.
     menu_w: Vec<i32>,
+    menu_w_key: Option<(usize, usize, u32)>,
     menus: &'static [Menu],
     tools: &'static [Button],
     /// The panel's heading; `None`: this app has no panel.
@@ -107,6 +108,8 @@ pub struct Chrome {
     style_rows: usize,
     bottom: i32,
     icons: BTreeMap<(&'static str, u32), Vec<u32>>,
+    icon_acc: Vec<i32>,
+    icon_mask: Vec<u8>,
     bold: Pen,
     italic: Pen,
 }
@@ -115,8 +118,8 @@ impl Chrome {
     /// Chrome with these menus and toolbar buttons, and a list panel under `panel_title`.
     pub fn new(menus: &'static [Menu], tools: &'static [Button], panel_title: Option<&'static str>) -> Chrome {
         Chrome {
-            open: None, hover: None, panel: panel_title.is_some(), width: 0, titles: Vec::new(), menu_w: vec![MENU_MIN_W; menus.len()], menus, tools, panel_title, buttons: Vec::new(),
-            styles_top: 0, style_rows: 0, bottom: 0, icons: BTreeMap::new(),
+            open: None, hover: None, panel: panel_title.is_some(), width: 0, titles: Vec::new(), menu_w: vec![MENU_MIN_W; menus.len()], menu_w_key: None, menus, tools, panel_title, buttons: Vec::new(),
+            styles_top: 0, style_rows: 0, bottom: 0, icons: BTreeMap::new(), icon_acc: Vec::new(), icon_mask: Vec::new(),
             bold: Pen::styled(false, sex_font::Style::BOLD, 15),
             italic: Pen::styled(false, sex_font::Style::ITALIC, 15),
         }
@@ -128,10 +131,15 @@ impl Chrome {
     pub fn close_menu(&mut self) { self.open = None; }
 
     fn icon(&mut self, name: &'static str, ink: u32) -> &[u32] {
-        self.icons.entry((name, ink)).or_insert_with(|| {
+        let icons = &mut self.icons;
+        let icon_acc = &mut self.icon_acc;
+        let icon_mask = &mut self.icon_mask;
+        icons.entry((name, ink)).or_insert_with(|| {
             let (a, m) = sex_icons::scratch(ICON);
-            let (mut acc, mut mask, mut out) = (vec![0i32; a], vec![0u8; m], vec![0u32; ICON * ICON]);
-            if !sex_icons::draw(sex_icons::Kind::Line, name, ICON, &sex_icons::Palette::with_ink(ink), &mut acc, &mut mask, &mut out) { out.clear(); }
+            if icon_acc.len() < a { icon_acc.resize(a, 0); } else { icon_acc[..a].fill(0); }
+            if icon_mask.len() < m { icon_mask.resize(m, 0); } else { icon_mask[..m].fill(0); }
+            let mut out = vec![0u32; ICON * ICON];
+            if !sex_icons::draw(sex_icons::Kind::Line, name, ICON, &sex_icons::Palette::with_ink(ink), &mut icon_acc[..a], &mut icon_mask[..m], &mut out) { out.clear(); }
             out
         })
     }
@@ -146,9 +154,16 @@ impl Chrome {
         self.titles.clear();
         let mut x = 8;
         let text_y = (MENU_H - pen.line_height()) / 2;
+        let fkey = Some(pen.font_key());
+        let recompute_menu_w = self.menu_w_key != fkey;
+        if recompute_menu_w {
+            self.menu_w_key = fkey;
+        }
         for (i, (title, items)) in self.menus.iter().enumerate() {
-            let widest = items.iter().flatten().map(|(label, keys, _)| pen.measure(label) + pen.measure(keys)).max().unwrap_or(0);
-            self.menu_w[i] = (widest + 28 + 36 + 14).max(MENU_MIN_W);
+            if recompute_menu_w {
+                let widest = items.iter().flatten().map(|(label, keys, _)| pen.measure(label) + pen.measure(keys)).max().unwrap_or(0);
+                self.menu_w[i] = (widest + 28 + 36 + 14).max(MENU_MIN_W);
+            }
             let tw = pen.measure(title) + 18;
             let lit = self.open.map(|o| o.0) == Some(i) || (self.open.is_none() && self.hover == Some(Spot::Menu(i)));
             if lit { canvas.fill(x, 3, tw, MENU_H - 6, if self.open.is_some() { c.accent } else { c.hover }); }
@@ -175,8 +190,8 @@ impl Chrome {
             let (ix, iy) = (x + (BUTTON - ICON as i32) / 2, by + (BUTTON - ICON as i32) / 2);
             match face {
                 Face::Icon(name) => {
-                    let px = self.icon(name, c.ink).to_vec();
-                    blend_icon(canvas, ix, iy, &px);
+                    let px = self.icon(name, c.ink);
+                    blend_icon(canvas, ix, iy, px);
                 }
                 Face::Bold | Face::Italic | Face::Underline => {
                     let (letter, pen) = match face { Face::Bold => ("B", &mut self.bold), Face::Italic => ("I", &mut self.italic), _ => ("U", &mut *pen) };
@@ -249,11 +264,11 @@ impl Chrome {
             let ink = if lit { c.on_accent } else { c.ink };
             let ty = row_y + (ITEM_H - pen.line_height()) / 2;
             if *act == Act::Panel && checked_panel { pen.text(canvas, x + 10, ty, "✓", ink, Some((x, 20))); }
-            let kw = if keys.is_empty() { 0 } else { pen.measure(keys) + 24 };
+            let raw_kw = if keys.is_empty() { 0 } else { pen.measure(keys) };
+            let kw = if keys.is_empty() { 0 } else { raw_kw + 24 };
             pen.text(canvas, x + 28, ty, label, ink, Some((x + 28, w - 40 - kw)));
             if !keys.is_empty() {
-                let kw = pen.measure(keys);
-                pen.text(canvas, x + w - 12 - kw, ty, keys, if lit { c.on_accent } else { c.dim }, Some((x + w - 12 - kw, kw + 2)));
+                pen.text(canvas, x + w - 12 - raw_kw, ty, keys, if lit { c.on_accent } else { c.dim }, Some((x + w - 12 - raw_kw, raw_kw + 2)));
             }
             row_y += ITEM_H;
         }
@@ -383,11 +398,30 @@ pub fn key_for(act: Act) -> Option<Key> {
 /// Draws an `ICON`-square straight-alpha icon at (x, y).
 fn blend_icon(canvas: &mut Canvas, x: i32, y: i32, px: &[u32]) {
     if px.len() < ICON * ICON { return; }
-    for dy in 0..ICON {
-        for dx in 0..ICON {
-            let p = px[dy * ICON + dx];
+    let x64 = i64::from(x);
+    let y64 = i64::from(y);
+    let dx0 = (0i64 - x64).max(0).min(ICON as i64) as usize;
+    let dx1 = (canvas.width as i64 - x64).max(0).min(ICON as i64) as usize;
+    let dy0 = (0i64 - y64).max(0).min(ICON as i64) as usize;
+    let dy1 = (canvas.height as i64 - y64).max(0).min(ICON as i64) as usize;
+    if dx0 >= dx1 || dy0 >= dy1 { return; }
+    let stride = canvas.stride;
+    let dst_x = (x64 + dx0 as i64) as usize;
+    let span_w = dx1 - dx0;
+    for dy in dy0..dy1 {
+        let sy = (y64 + dy as i64) as usize;
+        let dst_row = &mut canvas.px[sy * stride + dst_x..sy * stride + dst_x + span_w];
+        let src_row = &px[dy * ICON + dx0..dy * ICON + dx1];
+        for (d, &p) in dst_row.iter_mut().zip(src_row.iter()) {
             let a = p >> 24;
-            if a != 0 { canvas.tint(x + dx as i32, y + dy as i32, 1, 1, p & 0x00ff_ffff, a); }
+            if a == 0 {
+                continue;
+            }
+            if a == 255 {
+                *d = p & 0x00FF_FFFF;
+            } else {
+                *d = mix_rgb(*d, p & 0x00FF_00FF, (p >> 8) & 0xFF, a);
+            }
         }
     }
 }

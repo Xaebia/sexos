@@ -64,7 +64,9 @@ struct Shared {
     window: *mut Window,
 }
 
-pub struct Net { shared: *mut Shared, going: Vec<Going>, started: u64, failed: u64, moved: bool, saved: u64, cache: Cache }
+pub struct Net { shared: *mut Shared, going: Vec<Going>, started: u64, failed: u64, moved: bool, saved: u64, cache: Cache,
+    /// How often each address (without its query) was asked for, to name a page that asks without end.
+    asked: std::collections::HashMap<String, u32> }
 
 fn wall() -> u64 { sex_pdx::civil_time_ms().unwrap_or(0) / 1000 }
 fn text(p: *const c_char) -> String { if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() } }
@@ -122,7 +124,7 @@ impl Net {
     /// the program keeps it until it ends.
     pub fn install(window: *mut Window) -> Box<Net> {
         let shared = Box::into_raw(Box::new(Shared { asks: VecDeque::new(), cancelled: Vec::new(), jar: Jar::new(), delivered: 0, net: core::ptr::null_mut(), window }));
-        let mut net = Box::new(Net { shared, going: Vec::new(), started: 0, failed: 0, moved: false, saved: 0, cache: Cache::new() });
+        let mut net = Box::new(Net { shared, going: Vec::new(), started: 0, failed: 0, moved: false, saved: 0, cache: Cache::new(), asked: std::collections::HashMap::new() });
         unsafe { (*shared).net = &mut *net; }
         let host = Box::leak(Box::new(SexOSNetworkHost {
             context: shared as *mut c_void, start: Some(start), cancel: Some(cancel), wait: Some(wait), cookies: Some(cookies), set_cookie: Some(set_cookie),
@@ -203,6 +205,17 @@ impl Net {
             // The engine is the browser here: the Origin it wrote is the true one.
             let request = Request { method: &ask.method, url: &ask.url, headers: &headers, body: &ask.body, trusted_origin: true, referrer: referrer.as_deref() };
             self.started += 1;
+            // Every 250 requests, say which addresses were asked for most: a page that keeps
+            // asking (a failed request tried again, an advertisement's loop) names itself.
+            if self.asked.len() < 4096 || self.asked.contains_key(ask.url.split('?').next().unwrap_or("")) {
+                *self.asked.entry(ask.url.split('?').next().unwrap_or("").to_string()).or_insert(0) += 1;
+            }
+            if self.started % 250 == 0 {
+                let mut most: Vec<(&String, &u32)> = self.asked.iter().collect();
+                most.sort_by(|a, b| b.1.cmp(a.1));
+                let said: Vec<String> = most.iter().take(4).map(|(u, n)| format!("{n}x {}", u.chars().take(110).collect::<String>())).collect();
+                sex_std::record(&format!("[prism.net.busy] asked={} failed={} most: {}", self.started, self.failed, said.join(" | ")));
+            }
             self.moved = true;
             // HTTP/2 where the site has it: some sites turn away a browser that only speaks HTTP/1.1.
             // Trusted browser caller: preserve WebKit's own Sec-Fetch-* and Sec-CH-UA* headers.

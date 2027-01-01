@@ -469,19 +469,15 @@ impl Peer {
     }
 
     pub fn close_data_channel(&mut self, dc_id: u32) {
-        let mut evs = Vec::new();
         if let Some(sctp) = self.sctp.as_mut() {
             sctp.close_channel(dc_id);
             while let Some(ev) = sctp.poll_event() {
-                evs.push(ev);
+                Self::push_sctp_event_to(&mut self.events, ev);
             }
-        }
-        for ev in evs {
-            self.push_sctp_event(ev);
         }
     }
 
-    fn push_sctp_event(&mut self, ev: crate::sctp::SctpEvent) {
+    fn push_sctp_event_to(events: &mut VecDeque<Event>, ev: crate::sctp::SctpEvent) {
         let mapped = match ev {
             crate::sctp::SctpEvent::Open { dc_id, stream_id } => Event::DataChannelOpen { dc_id, stream_id },
             crate::sctp::SctpEvent::RemoteChannel { dc_id, stream_id, label, protocol, ordered, max_retransmits, max_packet_life_time } => {
@@ -490,7 +486,7 @@ impl Peer {
             crate::sctp::SctpEvent::Message { dc_id, binary, data } => Event::DataChannelMessage { dc_id, binary, data },
             crate::sctp::SctpEvent::Close { dc_id } => Event::DataChannelClose { dc_id },
         };
-        self.events.push_back(mapped);
+        events.push_back(mapped);
     }
 
     fn ensure_agent(&mut self, controlling: bool) {
@@ -1041,14 +1037,10 @@ impl Peer {
                 if let Some(t) = self.agent.as_mut().and_then(|a| a.send(&rec)) { self.out.push_back((t.route, t.data)); }
             }
         }
-        let mut sctp_evs = Vec::new();
         if let Some(sctp) = self.sctp.as_mut() {
             while let Some(ev) = sctp.poll_event() {
-                sctp_evs.push(ev);
+                Self::push_sctp_event_to(&mut self.events, ev);
             }
-        }
-        for ev in sctp_evs {
-            self.push_sctp_event(ev);
         }
     }
 
@@ -1056,9 +1048,10 @@ impl Peer {
     pub fn receive(&mut self, now: u64, local: SocketAddr, from: SocketAddr, data: &[u8]) {
         let Some(a) = self.agent.as_mut() else { return };
         self.bytes_received += data.len() as u64;
-        match a.receive_udp(now, local, from, data) {
+        let received = a.receive_udp(now, local, from, data);
+        match received {
             sex_ice::Received::Ice => {}
-            sex_ice::Received::Data { data, .. } => { let d = data.into_owned(); self.receive_data(now, &d); }
+            sex_ice::Received::Data { data, .. } => { self.receive_data(now, &data); }
         }
         self.pump(now);
     }
@@ -1091,10 +1084,12 @@ impl Peer {
         let Ok(p) = Packet::parse(&plain) else { return };
         self.packets_received += 1;
         if let Some(id) = self.ext_twcc { if let Some(s) = p.extension(id).and_then(sex_rtp::packet::twcc_seq) { self.twcc_rx.record(s, now * 1000); } }
-        // Which transceiver: by SSRC, by the mid extension, then by payload type.
-        let mid = self.ext_mid.and_then(|id| p.extension(id)).and_then(|m| core::str::from_utf8(m).ok()).map(String::from);
+        // Which transceiver: by SSRC first (zero allocation), then by mid extension (&str), then by payload type.
         let ti = self.transceivers.iter().position(|t| t.remote_ssrc == Some(p.ssrc) && t.receiving())
-            .or_else(|| mid.as_ref().and_then(|m| self.transceivers.iter().position(|t| t.mid.as_ref() == Some(m) && t.receiving())))
+            .or_else(|| {
+                let mid = self.ext_mid.and_then(|id| p.extension(id)).and_then(|m| core::str::from_utf8(m).ok())?;
+                self.transceivers.iter().position(|t| t.mid.as_deref() == Some(mid) && t.receiving())
+            })
             .or_else(|| self.transceivers.iter().position(|t| t.receiving() && t.remote_ssrc.is_none() && t.codecs.iter().any(|c| c.pt == p.payload_type)));
         let Some(ti) = ti else { return };
         let t = &mut self.transceivers[ti];
@@ -1104,7 +1099,7 @@ impl Peer {
         let first = t.received.packets == 0;
         t.received.packets += 1;
         t.received.bytes += p.payload.len() as u64;
-        t.received.header_bytes += (plain.len() - p.payload.len()) as u64;
+        t.received.header_bytes += plain.len().saturating_sub(p.payload.len()) as u64;
         t.received.last_packet_ms = now;
         let clock = codec.clock();
         t.rstats.packet(p.seq, p.timestamp, (now * clock as u64 / 1000) as u32);
@@ -1145,8 +1140,16 @@ impl Peer {
                     let Some(ti) = self.transceivers.iter().position(|t| t.ssrc == media_ssrc) else { continue };
                     self.transceivers[ti].sent.nacks += 1;
                     if self.srtp_tx.is_none() { continue; }
+                    // O(1) 512-bit dedup bitmask (matches SRTP_CACHE_LEN): prevents single-packet
+                    // duplicate-PID/BLP NACK reflection/amplification while preserving multi-NACK retries.
+                    let mut seen_slots = [0u64; SRTP_CACHE_LEN / 64];
                     for seq in sex_rtp::rtcp::nack_seqs(&pairs) {
+                        let slot_idx = (seq as usize) & (SRTP_CACHE_LEN - 1);
+                        let word = &mut seen_slots[slot_idx >> 6];
+                        let bit = 1u64 << (slot_idx & 63);
+                        if (*word & bit) != 0 { continue; }
                         let Some(cached) = self.transceivers[ti].srtp_cache.get(media_ssrc, seq) else { continue };
+                        *word |= bit;
                         let payload_len = cached.payload_len as u64;
                         if Self::transmit_raw(&mut self.agent, &mut self.out, &mut self.bytes_sent, &mut self.packets_sent, &cached.wire) {
                             self.transceivers[ti].sent.retransmitted_packets += 1;
@@ -1275,7 +1278,7 @@ impl Peer {
         let mut pkts = t.stream.packets(payloads, timestamp);
         t.sent.frames += 1;
         if keyframe { t.sent.keyframes += 1; }
-        let mid = t.mid.clone();
+        let mid = if self.ext_mid.is_some() { t.mid.clone() } else { None };
         for p in pkts.iter_mut() {
             t.sent.packets += 1;
             t.sent.bytes += p.payload.len() as u64;
@@ -1706,5 +1709,34 @@ mod tests {
             let plain = b.srtp_rx.as_mut().unwrap().unprotect_rtp(&w).expect("ROC-spanning NACK must decrypt");
             assert_eq!(Packet::parse(&plain).unwrap().seq, seq);
         }
+    }
+
+    #[test]
+    fn nack_single_packet_duplicate_pids_deduplicated_against_amplification() {
+        let (mut a, mut b, _addr_a, _addr_b, mut now) = connect_pair();
+        let ssrc = a.transceivers[0].ssrc;
+        now += 20;
+        a.send_frame(now, 0, &[0xCC; 200], true, 9000);
+        let sent = drain_rtp(&mut a, ssrc);
+        assert_eq!(sent.len(), 1);
+        let (seq, orig_wire) = sent.into_iter().next().unwrap();
+
+        // Craft a single RTCP NACK containing 32 duplicate entries for the same cached seq.
+        let sender_ssrc = b.transceivers[0].ssrc;
+        let dup_pairs: Vec<(u16, u16)> = (0..32).map(|_| (seq, 0u16)).collect();
+        let nack = Rtcp::Nack { sender_ssrc, media_ssrc: ssrc, pairs: dup_pairs };
+        let wire = b.srtp_tx.as_mut().unwrap().protect_rtcp(&Rtcp::compound(&[nack])).unwrap();
+        a.receive_rtcp(now + 10, &wire);
+
+        let retx = drain_rtp(&mut a, ssrc);
+        assert_eq!(retx.len(), 1, "single-packet duplicate NACKs must emit at most once per seq");
+        assert_eq!(retx[0].1, orig_wire);
+        assert_eq!(a.transceivers[0].sent.retransmitted_packets, 1);
+
+        // A subsequent NACK packet (legitimate retry) still retransmits cleanly.
+        send_nack(&mut a, &mut b, now + 50, ssrc, &[seq]);
+        let retx2 = drain_rtp(&mut a, ssrc);
+        assert_eq!(retx2.len(), 1);
+        assert_eq!(retx2[0].1, orig_wire);
     }
 }

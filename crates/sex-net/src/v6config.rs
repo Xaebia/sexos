@@ -38,11 +38,42 @@ pub struct Advert {
     pub resolvers: [Option<([u8; 16], u32)>; MAX_RESOLVERS],
 }
 
+#[inline]
+fn fold_sum(mut acc: u64, bytes: &[u8]) -> u64 {
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let v = u64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        acc += (v >> 32) + (v & 0xffff_ffff);
+    }
+    let mut i = 0;
+    if rem.len() >= 4 {
+        acc += u32::from_be_bytes([rem[0], rem[1], rem[2], rem[3]]) as u64;
+        i = 4;
+    }
+    if i + 2 <= rem.len() {
+        acc += u16::from_be_bytes([rem[i], rem[i + 1]]) as u64;
+        i += 2;
+    }
+    if i < rem.len() {
+        acc += (rem[i] as u64) << 8;
+    }
+    acc
+}
+
+/// RFC 1071 1's-complement checksum over IPv6 pseudo-header and ICMPv6/UDP body.
+/// 64-bit SWAR accumulator with zero-loop carry folding (exact for all lengths).
 fn checksum(src: &[u8], dst: &[u8], next: u8, body: &[u8]) -> u16 {
-    let mut s: u32 = 0;
-    let mut add = |b: &[u8]| { for c in b.chunks(2) { s += u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32; } };
-    add(src); add(dst); add(&(body.len() as u32).to_be_bytes()); add(&[0, 0, 0, next]); add(body);
-    while s >> 16 != 0 { s = (s & 0xffff) + (s >> 16); }
+    let mut acc: u64 = 0;
+    acc = fold_sum(acc, src);
+    acc = fold_sum(acc, dst);
+    acc += body.len() as u32 as u64;
+    acc += next as u64;
+    acc = fold_sum(acc, body);
+    acc = (acc & 0xffff_ffff) + (acc >> 32);
+    acc = (acc & 0xffff_ffff) + (acc >> 32);
+    let mut s = (acc & 0xffff) + (acc >> 16);
+    s = (s & 0xffff) + (s >> 16);
     !(s as u16)
 }
 
@@ -119,6 +150,7 @@ pub struct Information {
 /// transaction, a message for another client, a failure status or malformed options.
 pub fn reply(xid: u32, mac: [u8; 6], message: &[u8]) -> Option<Information> {
     if message.len() < 4 || message[0] != REPLY || message[1..4] != xid.to_be_bytes()[1..] { return None; }
+    let my_duid = duid(mac);
     let mut info = Information { resolvers: [None; MAX_RESOLVERS], refresh_s: IRT_DEFAULT_S };
     let (mut server, mut kept, mut at) = (false, 0, 4);
     while at < message.len() {
@@ -129,7 +161,7 @@ pub fn reply(xid: u32, mac: [u8; 6], message: &[u8]) -> Option<Information> {
         match code {
             OPT_SERVERID => server = !data.is_empty(),
             // A reply naming another client is not ours (section 16.10).
-            OPT_CLIENTID if data != duid(mac) => return None,
+            OPT_CLIENTID if data != my_duid => return None,
             OPT_STATUS if data.len() < 2 || data[..2] != [0, 0] => return None,
             OPT_DNS_SERVERS => {
                 if len % 16 != 0 { return None; }

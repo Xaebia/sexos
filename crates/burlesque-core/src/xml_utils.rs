@@ -161,12 +161,24 @@ impl<'a> XmlParser<'a> {
     }
 
     fn skip_until(&mut self, pat: &[u8]) -> Result<(), XmlError> {
-        while self.pos + pat.len() <= self.bytes.len() {
-            if &self.bytes[self.pos..self.pos + pat.len()] == pat {
-                self.pos += pat.len();
-                return Ok(());
+        if pat.is_empty() {
+            return Ok(());
+        }
+        let first = pat[0];
+        let pat_len = pat.len();
+        while self.pos + pat_len <= self.bytes.len() {
+            let haystack = &self.bytes[self.pos..self.bytes.len() - pat_len + 1];
+            match haystack.iter().position(|&b| b == first) {
+                Some(off) => {
+                    let cand = self.pos + off;
+                    if &self.bytes[cand..cand + pat_len] == pat {
+                        self.pos = cand + pat_len;
+                        return Ok(());
+                    }
+                    self.pos = cand + 1;
+                }
+                None => break,
             }
-            self.pos += 1;
         }
         Err(XmlError::UnexpectedEof)
     }
@@ -237,10 +249,9 @@ impl<'a> XmlParser<'a> {
                     if quote == b'"' || quote == b'\'' {
                         self.pos += 1;
                         let val_start = self.pos;
-                        while self.pos < self.bytes.len() && self.bytes[self.pos] != quote {
-                            self.pos += 1;
-                        }
-                        if self.pos >= self.bytes.len() {
+                        if let Some(off) = self.bytes[self.pos..].iter().position(|&b| b == quote) {
+                            self.pos += off;
+                        } else {
                             return Err(XmlError::UnexpectedEof);
                         }
                         val = decode_entities(self.slice(val_start, self.pos)?);
@@ -280,14 +291,16 @@ impl<'a> XmlParser<'a> {
         let mut text_acc = String::new();
 
         loop {
-            // Read text up to next '<'
+            // Read text up to next '<' using slice scan (LLVM vectorizes `position`).
             let text_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos] != b'<' {
-                self.pos += 1;
+            if let Some(off) = self.bytes[self.pos..].iter().position(|&b| b == b'<') {
+                self.pos += off;
+            } else {
+                self.pos = self.bytes.len();
             }
             if text_start < self.pos {
                 let piece = self.slice(text_start, self.pos)?;
-                text_acc.push_str(&decode_entities(piece));
+                decode_entities_into(piece, &mut text_acc);
             }
 
             if self.pos >= self.bytes.len() {
@@ -311,10 +324,9 @@ impl<'a> XmlParser<'a> {
                 // Closing tag
                 self.pos += 2;
                 let close_name_start = self.pos;
-                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'>' {
-                    self.pos += 1;
-                }
-                if self.pos >= self.bytes.len() {
+                if let Some(off) = self.bytes[self.pos..].iter().position(|&b| b == b'>') {
+                    self.pos += off;
+                } else {
                     return Err(XmlError::UnexpectedEof);
                 }
                 let close_name = self.slice(close_name_start, self.pos)?.trim();
@@ -342,20 +354,23 @@ impl<'a> XmlParser<'a> {
     }
 }
 
-/// Decodes standard XML entities safely without non-char boundary slicing.
-pub fn decode_entities(input: &str) -> String {
-    if !input.contains('&') {
-        return String::from(input);
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp_idx) = rest.find('&') {
+/// Decodes standard XML entities directly into `out` (zero intermediate allocation when no `&`).
+pub fn decode_entities_into(input: &str, out: &mut String) {
+    let Some(first_amp) = input.as_bytes().iter().position(|&b| b == b'&') else {
+        out.push_str(input);
+        return;
+    };
+    out.reserve(input.len());
+    out.push_str(&input[..first_amp]);
+    let mut rest = &input[first_amp..];
+    while let Some(amp_idx) = rest.as_bytes().iter().position(|&b| b == b'&') {
         out.push_str(&rest[..amp_idx]);
         let rem = &rest[amp_idx + 1..];
-        if let Some(semi_idx) = rem.find(';') {
+        let search_len = rem.len().min(13);
+        if let Some(semi_idx) = rem.as_bytes()[..search_len].iter().position(|&b| b == b';') {
             let entity = &rem[..semi_idx];
             // Entity must be reasonably short, contain no tags or whitespace
-            if semi_idx <= 12 && !entity.contains('&') && !entity.contains('<') && !entity.contains(' ') {
+            if !entity.as_bytes().iter().any(|&b| b == b'&' || b == b'<' || b == b' ') {
                 match entity {
                     "amp" => out.push('&'),
                     "lt" => out.push('<'),
@@ -402,5 +417,14 @@ pub fn decode_entities(input: &str) -> String {
         rest = rem;
     }
     out.push_str(rest);
+}
+
+/// Decodes standard XML entities safely without non-char boundary slicing.
+pub fn decode_entities(input: &str) -> String {
+    if !input.as_bytes().contains(&b'&') {
+        return String::from(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    decode_entities_into(input, &mut out);
     out
 }

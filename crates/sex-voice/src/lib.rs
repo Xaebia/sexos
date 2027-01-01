@@ -109,15 +109,27 @@ impl Message<'_> {
     }
 }
 
+#[inline(always)]
+fn read_u16_le(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+#[inline(always)]
+fn read_u32_le(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+#[inline(always)]
+fn read_u64_le(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
 fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8], Error> {
     if src.len() < n { return Err(Error::Short); }
     let (head, tail) = src.split_at(n);
     *src = tail;
     Ok(head)
 }
-fn u16_from(src: &mut &[u8]) -> Result<u16, Error> { Ok(u16::from_le_bytes(take(src, 2)?.try_into().unwrap())) }
-fn u32_from(src: &mut &[u8]) -> Result<u32, Error> { Ok(u32::from_le_bytes(take(src, 4)?.try_into().unwrap())) }
-fn u64_from(src: &mut &[u8]) -> Result<u64, Error> { Ok(u64::from_le_bytes(take(src, 8)?.try_into().unwrap())) }
+fn u32_from(src: &mut &[u8]) -> Result<u32, Error> { Ok(read_u32_le(take(src, 4)?)) }
+fn u64_from(src: &mut &[u8]) -> Result<u64, Error> { Ok(read_u64_le(take(src, 8)?)) }
 fn utf8<'a>(src: &mut &'a [u8], n: usize, max: usize) -> Result<&'a str, Error> {
     if n > max { return Err(Error::TooLong); }
     core::str::from_utf8(take(src, n)?).map_err(|_| Error::Value)
@@ -130,53 +142,84 @@ pub fn decode(frame: &[u8]) -> Result<Message<'_>, Error> {
     if &frame[..4] != MAGIC { return Err(Error::Magic); }
     if frame[4] != VERSION { return Err(Error::Version); }
     if frame[6] != 0 || frame[7] != 0 { return Err(Error::Value); }
-    let mut h = &frame[8..];
-    let job_id = u64_from(&mut h)?;
+    let job_id = read_u64_le(&frame[8..16]);
     if job_id == 0 { return Err(Error::Value); }
     let mut p = &frame[HEADER..];
     let message = match frame[5] {
         1 => {
-            let operation = Operation::parse(take(&mut p, 1)?[0])?;
-            let reserved = take(&mut p, 3)?;
-            if reserved != [0, 0, 0] { return Err(Error::Value); }
-            let seed = u64_from(&mut p)?;
-            let voice_id = u64_from(&mut p)?;
-            let reference_asset_id = u64_from(&mut p)?;
-            let max_frames = u32_from(&mut p)?;
-            let language_len = take(&mut p, 1)?[0] as usize;
-            let model_len = take(&mut p, 1)?[0] as usize;
-            let text_len = u16_from(&mut p)? as usize;
-            let language = utf8(&mut p, language_len, MAX_LANGUAGE)?;
-            let model = utf8(&mut p, model_len, MAX_MODEL)?;
-            let text = utf8(&mut p, text_len, MAX_TEXT)?;
-            let data = Submit { operation, seed, voice_id, reference_asset_id, max_frames, language, model, text };
-            data.validate()?;
-            Message::Submit { job_id, data }
+            if p.len() >= 36 {
+                // Single-slice fast path for all non-truncated Submit frames.
+                let (hdr, rest) = p.split_at(36);
+                let operation = Operation::parse(hdr[0])?;
+                if hdr[1] != 0 || hdr[2] != 0 || hdr[3] != 0 { return Err(Error::Value); }
+                let seed = read_u64_le(&hdr[4..12]);
+                let voice_id = read_u64_le(&hdr[12..20]);
+                let reference_asset_id = read_u64_le(&hdr[20..28]);
+                let max_frames = read_u32_le(&hdr[28..32]);
+                let language_len = hdr[32] as usize;
+                let model_len = hdr[33] as usize;
+                let text_len = read_u16_le(&hdr[34..36]) as usize;
+                p = rest;
+                let language = utf8(&mut p, language_len, MAX_LANGUAGE)?;
+                let model = utf8(&mut p, model_len, MAX_MODEL)?;
+                let text = utf8(&mut p, text_len, MAX_TEXT)?;
+                let data = Submit { operation, seed, voice_id, reference_asset_id, max_frames, language, model, text };
+                data.validate()?;
+                Message::Submit { job_id, data }
+            } else {
+                // Truncated Submit: preserve exact field-by-field error precedence.
+                let _ = Operation::parse(take(&mut p, 1)?[0])?;
+                let reserved = take(&mut p, 3)?;
+                if reserved != [0, 0, 0] { return Err(Error::Value); }
+                return Err(Error::Short);
+            }
         }
         2 => Message::Cancel { job_id },
         3 => Message::GetStatus { job_id },
         4 => {
-            let state = JobState::parse(take(&mut p, 1)?[0])?;
-            let reserved = take(&mut p, 1)?[0];
-            if reserved != 0 { return Err(Error::Value); }
-            let data = Status { state, progress_bps: u16_from(&mut p)?, error_code: u16_from(&mut p)? };
-            data.validate()?;
-            Message::Status { job_id, data }
+            if p.len() >= 6 {
+                let state = JobState::parse(p[0])?;
+                if p[1] != 0 { return Err(Error::Value); }
+                let data = Status {
+                    state,
+                    progress_bps: read_u16_le(&p[2..4]),
+                    error_code: read_u16_le(&p[4..6]),
+                };
+                p = &p[6..];
+                data.validate()?;
+                Message::Status { job_id, data }
+            } else {
+                let _ = JobState::parse(take(&mut p, 1)?[0])?;
+                if take(&mut p, 1)?[0] != 0 { return Err(Error::Value); }
+                return Err(Error::Short);
+            }
         }
         5 => {
-            let asset_id = u64_from(&mut p)?;
-            let sample_rate = u32_from(&mut p)?;
-            let channels = take(&mut p, 1)?[0];
-            let reserved = take(&mut p, 3)?;
-            if reserved != [0, 0, 0] { return Err(Error::Value); }
-            let frames = u64_from(&mut p)?;
-            let content_hash = take(&mut p, 32)?.try_into().unwrap();
-            let seed = u64_from(&mut p)?;
-            let model_len = take(&mut p, 1)?[0] as usize;
-            let model = utf8(&mut p, model_len, MAX_MODEL)?;
-            let data = ResultAsset { asset_id, sample_rate, channels, frames, content_hash, seed, model };
-            data.validate()?;
-            Message::Result { job_id, data }
+            if p.len() >= 65 {
+                // Single-slice fast path for all non-truncated Result frames.
+                let (hdr, rest) = p.split_at(65);
+                let asset_id = read_u64_le(&hdr[0..8]);
+                let sample_rate = read_u32_le(&hdr[8..12]);
+                let channels = hdr[12];
+                if hdr[13] != 0 || hdr[14] != 0 || hdr[15] != 0 { return Err(Error::Value); }
+                let frames = read_u64_le(&hdr[16..24]);
+                let mut content_hash = [0u8; 32];
+                content_hash.copy_from_slice(&hdr[24..56]);
+                let seed = read_u64_le(&hdr[56..64]);
+                let model_len = hdr[64] as usize;
+                p = rest;
+                let model = utf8(&mut p, model_len, MAX_MODEL)?;
+                let data = ResultAsset { asset_id, sample_rate, channels, frames, content_hash, seed, model };
+                data.validate()?;
+                Message::Result { job_id, data }
+            } else {
+                let _ = u64_from(&mut p)?;
+                let _ = u32_from(&mut p)?;
+                let _ = take(&mut p, 1)?;
+                let reserved = take(&mut p, 3)?;
+                if reserved != [0, 0, 0] { return Err(Error::Value); }
+                return Err(Error::Short);
+            }
         }
         _ => return Err(Error::Kind),
     };
@@ -184,67 +227,81 @@ pub fn decode(frame: &[u8]) -> Result<Message<'_>, Error> {
     Ok(message)
 }
 
-struct Writer<'a> { out: &'a mut [u8], at: usize }
-impl Writer<'_> {
-    fn add(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        if self.at.checked_add(bytes.len()).filter(|n| *n <= self.out.len() && *n <= MAX_FRAME).is_none() { return Err(Error::TooLong); }
-        self.out[self.at..self.at + bytes.len()].copy_from_slice(bytes);
-        self.at += bytes.len();
-        Ok(())
-    }
-    fn u8(&mut self, n: u8) -> Result<(), Error> { self.add(&[n]) }
-    fn u16(&mut self, n: u16) -> Result<(), Error> { self.add(&n.to_le_bytes()) }
-    fn u32(&mut self, n: u32) -> Result<(), Error> { self.add(&n.to_le_bytes()) }
-    fn u64(&mut self, n: u64) -> Result<(), Error> { self.add(&n.to_le_bytes()) }
-}
-
 /// Encode one message into caller-owned memory; returns the used prefix length.
 pub fn encode(message: Message<'_>, out: &mut [u8]) -> Result<usize, Error> {
-    if message.job_id() == 0 { return Err(Error::Value); }
-    let mut w = Writer { out, at: 0 };
-    w.add(MAGIC)?;
-    w.u8(VERSION)?;
-    w.u8(message.kind())?;
-    w.u16(0)?;
-    w.u64(message.job_id())?;
-    match message {
+    let job_id = message.job_id();
+    if job_id == 0 { return Err(Error::Value); }
+    if out.len() < HEADER { return Err(Error::TooLong); }
+
+    let total = match message {
         Message::Submit { data, .. } => {
             data.validate()?;
-            w.u8(data.operation as u8)?;
-            w.add(&[0; 3])?;
-            w.u64(data.seed)?;
-            w.u64(data.voice_id)?;
-            w.u64(data.reference_asset_id)?;
-            w.u32(data.max_frames)?;
-            w.u8(data.language.len() as u8)?;
-            w.u8(data.model.len() as u8)?;
-            w.u16(data.text.len() as u16)?;
-            w.add(data.language.as_bytes())?;
-            w.add(data.model.as_bytes())?;
-            w.add(data.text.as_bytes())?;
+            HEADER + 36 + data.language.len() + data.model.len() + data.text.len()
         }
         Message::Status { data, .. } => {
             data.validate()?;
-            w.u8(data.state as u8)?;
-            w.u8(0)?;
-            w.u16(data.progress_bps)?;
-            w.u16(data.error_code)?;
+            HEADER + 6
         }
         Message::Result { data, .. } => {
             data.validate()?;
-            w.u64(data.asset_id)?;
-            w.u32(data.sample_rate)?;
-            w.u8(data.channels)?;
-            w.add(&[0; 3])?;
-            w.u64(data.frames)?;
-            w.add(&data.content_hash)?;
-            w.u64(data.seed)?;
-            w.u8(data.model.len() as u8)?;
-            w.add(data.model.as_bytes())?;
+            HEADER + 65 + data.model.len()
+        }
+        Message::Cancel { .. } | Message::GetStatus { .. } => HEADER,
+    };
+    if total > out.len() || total > MAX_FRAME {
+        return Err(Error::TooLong);
+    }
+
+    let dst = &mut out[..total];
+    dst[0..4].copy_from_slice(MAGIC);
+    dst[4] = VERSION;
+    dst[5] = message.kind();
+    dst[6] = 0;
+    dst[7] = 0;
+    dst[8..16].copy_from_slice(&job_id.to_le_bytes());
+
+    match message {
+        Message::Submit { data, .. } => {
+            dst[16] = data.operation as u8;
+            dst[17..20].copy_from_slice(&[0; 3]);
+            dst[20..28].copy_from_slice(&data.seed.to_le_bytes());
+            dst[28..36].copy_from_slice(&data.voice_id.to_le_bytes());
+            dst[36..44].copy_from_slice(&data.reference_asset_id.to_le_bytes());
+            dst[44..48].copy_from_slice(&data.max_frames.to_le_bytes());
+            dst[48] = data.language.len() as u8;
+            dst[49] = data.model.len() as u8;
+            dst[50..52].copy_from_slice(&(data.text.len() as u16).to_le_bytes());
+            let mut at = 52;
+            let lb = data.language.as_bytes();
+            dst[at..at + lb.len()].copy_from_slice(lb);
+            at += lb.len();
+            let mb = data.model.as_bytes();
+            dst[at..at + mb.len()].copy_from_slice(mb);
+            at += mb.len();
+            let tb = data.text.as_bytes();
+            dst[at..at + tb.len()].copy_from_slice(tb);
+        }
+        Message::Status { data, .. } => {
+            dst[16] = data.state as u8;
+            dst[17] = 0;
+            dst[18..20].copy_from_slice(&data.progress_bps.to_le_bytes());
+            dst[20..22].copy_from_slice(&data.error_code.to_le_bytes());
+        }
+        Message::Result { data, .. } => {
+            dst[16..24].copy_from_slice(&data.asset_id.to_le_bytes());
+            dst[24..28].copy_from_slice(&data.sample_rate.to_le_bytes());
+            dst[28] = data.channels;
+            dst[29..32].copy_from_slice(&[0; 3]);
+            dst[32..40].copy_from_slice(&data.frames.to_le_bytes());
+            dst[40..72].copy_from_slice(&data.content_hash);
+            dst[72..80].copy_from_slice(&data.seed.to_le_bytes());
+            let mb = data.model.as_bytes();
+            dst[80] = mb.len() as u8;
+            dst[81..81 + mb.len()].copy_from_slice(mb);
         }
         Message::Cancel { .. } | Message::GetStatus { .. } => {}
     }
-    Ok(w.at)
+    Ok(total)
 }
 
 /// File, in a client's own folder, that holds the worker's bearer token (the bridge's
@@ -255,10 +312,20 @@ pub const TOKEN_FILE: &str = "voice.token";
 /// The token in a [`TOKEN_FILE`]'s bytes: surrounding whitespace trimmed, then 1..=256
 /// visible ASCII bytes, or `None` (nothing that could end or split a header).
 pub fn bearer_token(file: &[u8]) -> Option<&[u8]> {
-    let start = file.iter().position(|b| !b.is_ascii_whitespace())?;
-    let end = file.iter().rposition(|b| !b.is_ascii_whitespace())? + 1;
+    let mut start = 0usize;
+    let mut end = file.len();
+    while start < end && file[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    while end > start && file[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    let len = end - start;
+    if len == 0 || len > 256 {
+        return None;
+    }
     let token = &file[start..end];
-    ((1..=256).contains(&token.len()) && token.iter().all(|b| (0x21..=0x7e).contains(b))).then_some(token)
+    token.iter().all(|&b| (0x21..=0x7e).contains(&b)).then_some(token)
 }
 
 #[cfg(test)]

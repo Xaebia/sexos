@@ -286,7 +286,9 @@ struct FontPageMeta {
     family_bloom: AtomicU64,
     /// 64-bit Bloom filter over exact deactivated face references.
     face_bloom: AtomicU64,
-    _reserved: AtomicU64,
+    /// Cached logical content CRC-32 for writer-side `SYS_NOTIFY` suppression:
+    /// bit 32 = valid, bits `0..32` = `compute_content_crc32()` at seal time.
+    cached_content_crc: AtomicU64,
 }
 
 const _: () = {
@@ -329,7 +331,7 @@ impl FontSnapshotPage {
                 flags: AtomicU32::new(SEAL_FLAG_RO_WD1_AD0),
                 family_bloom: AtomicU64::new(0),
                 face_bloom: AtomicU64::new(0),
-                _reserved: AtomicU64::new(0),
+                cached_content_crc: AtomicU64::new(0),
             },
             family_hashes: core::array::from_fn(|_| AtomicU64::new(0)),
             family_spans: core::array::from_fn(|_| AtomicU32::new(0)),
@@ -345,6 +347,7 @@ impl FontSnapshotPage {
         self.meta.pool_used.store(0, Ordering::Relaxed);
         self.meta.family_bloom.store(0, Ordering::Relaxed);
         self.meta.face_bloom.store(0, Ordering::Relaxed);
+        self.meta.cached_content_crc.store(0, Ordering::Relaxed);
     }
 
     fn append_pool(&self, bytes: &[u8]) -> Result<u32, FontArenaError> {
@@ -369,16 +372,20 @@ impl FontSnapshotPage {
             return Ok(false);
         }
         let h = fnv1a_ascii_lower(trimmed.as_bytes());
+        let mask = bloom_bits(h);
+        let bloom = self.meta.family_bloom.load(Ordering::Relaxed);
         let count = self.meta.family_count.load(Ordering::Relaxed) as usize;
-        // Deduplicate ASCII-case-insensitively.
-        for i in 0..count {
-            if self.family_hashes[i].load(Ordering::Relaxed) == h
-                && self.pool_eq_ascii_ignore_case(
-                    self.family_spans[i].load(Ordering::Relaxed),
-                    trimmed.as_bytes(),
-                )
-            {
-                return Ok(false);
+        // Fast Bloom rejection avoids O(N^2) dedup scans during bulk manifest publish.
+        if (bloom & mask) == mask {
+            for i in 0..count {
+                if self.family_hashes[i].load(Ordering::Relaxed) == h
+                    && self.pool_eq_ascii_ignore_case(
+                        self.family_spans[i].load(Ordering::Relaxed),
+                        trimmed.as_bytes(),
+                    )
+                {
+                    return Ok(false);
+                }
             }
         }
         if count >= MAX_DEACTIVATED_FAMILIES {
@@ -390,8 +397,9 @@ impl FontSnapshotPage {
         self.meta
             .family_count
             .store((count + 1) as u32, Ordering::Relaxed);
-        let bloom = self.meta.family_bloom.load(Ordering::Relaxed) | bloom_bits(h);
-        self.meta.family_bloom.store(bloom, Ordering::Relaxed);
+        self.meta
+            .family_bloom
+            .store(bloom | mask, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -401,15 +409,19 @@ impl FontSnapshotPage {
             return Ok(false);
         }
         let h = fnv1a_exact(trimmed.as_bytes());
+        let mask = bloom_bits(h);
+        let bloom = self.meta.face_bloom.load(Ordering::Relaxed);
         let count = self.meta.face_count.load(Ordering::Relaxed) as usize;
-        for i in 0..count {
-            if self.face_hashes[i].load(Ordering::Relaxed) == h
-                && self.pool_eq_exact(
-                    self.face_spans[i].load(Ordering::Relaxed),
-                    trimmed.as_bytes(),
-                )
-            {
-                return Ok(false);
+        if (bloom & mask) == mask {
+            for i in 0..count {
+                if self.face_hashes[i].load(Ordering::Relaxed) == h
+                    && self.pool_eq_exact(
+                        self.face_spans[i].load(Ordering::Relaxed),
+                        trimmed.as_bytes(),
+                    )
+                {
+                    return Ok(false);
+                }
             }
         }
         if count >= MAX_DEACTIVATED_FACES {
@@ -421,8 +433,9 @@ impl FontSnapshotPage {
         self.meta
             .face_count
             .store((count + 1) as u32, Ordering::Relaxed);
-        let bloom = self.meta.face_bloom.load(Ordering::Relaxed) | bloom_bits(h);
-        self.meta.face_bloom.store(bloom, Ordering::Relaxed);
+        self.meta
+            .face_bloom
+            .store(bloom | mask, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -439,10 +452,10 @@ impl FontSnapshotPage {
         for face in &manifest.deactivated_faces {
             self.push_deactivated_face(face)?;
         }
-        Ok(self.seal_page(manifest.version, new_epoch, reader_pkru))
+        Ok(self.seal_page(manifest.version, new_epoch, reader_pkru).0)
     }
 
-    fn seal_page(&self, manifest_version: u32, epoch: u64, reader_pkru: u32) -> u32 {
+    fn seal_page(&self, manifest_version: u32, epoch: u64, reader_pkru: u32) -> (u32, u32) {
         self.meta
             .page_magic
             .store(FONT_PAGE_MAGIC, Ordering::Relaxed);
@@ -456,22 +469,36 @@ impl FontSnapshotPage {
         self.meta
             .flags
             .store(SEAL_FLAG_RO_WD1_AD0, Ordering::Relaxed);
-        let crc = self.compute_crc32();
+        let content_crc = self.compute_content_crc32();
+        let crc = self.compute_crc32_from_content(content_crc);
+        self.meta
+            .cached_content_crc
+            .store((1u64 << 32) | (content_crc as u64), Ordering::Relaxed);
         self.meta.page_crc32.store(crc, Ordering::Release);
-        crc
+        (crc, content_crc)
+    }
+
+    #[inline]
+    fn content_crc32_cached_or_compute(&self) -> u32 {
+        let cached = self.meta.cached_content_crc.load(Ordering::Relaxed);
+        if (cached & (1u64 << 32)) != 0 {
+            cached as u32
+        } else {
+            self.compute_content_crc32()
+        }
     }
 
     fn clone_from_page(&self, src: &FontSnapshotPage) {
-        let fam_cnt = (src.meta.family_count.load(Ordering::Acquire) as usize)
+        let fam_cnt = (src.meta.family_count.load(Ordering::Relaxed) as usize)
             .min(MAX_DEACTIVATED_FAMILIES);
         let face_cnt =
-            (src.meta.face_count.load(Ordering::Acquire) as usize).min(MAX_DEACTIVATED_FACES);
+            (src.meta.face_count.load(Ordering::Relaxed) as usize).min(MAX_DEACTIVATED_FACES);
         let pool_used =
-            (src.meta.pool_used.load(Ordering::Acquire) as usize).min(FONT_STRING_POOL_BYTES);
+            (src.meta.pool_used.load(Ordering::Relaxed) as usize).min(FONT_STRING_POOL_BYTES);
 
         self.meta
             .manifest_version
-            .store(src.meta.manifest_version.load(Ordering::Acquire), Ordering::Relaxed);
+            .store(src.meta.manifest_version.load(Ordering::Relaxed), Ordering::Relaxed);
         self.meta
             .family_count
             .store(fam_cnt as u32, Ordering::Relaxed);
@@ -483,26 +510,27 @@ impl FontSnapshotPage {
             .store(pool_used as u32, Ordering::Relaxed);
         self.meta
             .family_bloom
-            .store(src.meta.family_bloom.load(Ordering::Acquire), Ordering::Relaxed);
+            .store(src.meta.family_bloom.load(Ordering::Relaxed), Ordering::Relaxed);
         self.meta
             .face_bloom
-            .store(src.meta.face_bloom.load(Ordering::Acquire), Ordering::Relaxed);
+            .store(src.meta.face_bloom.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.meta.cached_content_crc.store(0, Ordering::Relaxed);
 
         for i in 0..fam_cnt {
             self.family_hashes[i]
-                .store(src.family_hashes[i].load(Ordering::Acquire), Ordering::Relaxed);
+                .store(src.family_hashes[i].load(Ordering::Relaxed), Ordering::Relaxed);
             self.family_spans[i]
-                .store(src.family_spans[i].load(Ordering::Acquire), Ordering::Relaxed);
+                .store(src.family_spans[i].load(Ordering::Relaxed), Ordering::Relaxed);
         }
         for i in 0..face_cnt {
             self.face_hashes[i]
-                .store(src.face_hashes[i].load(Ordering::Acquire), Ordering::Relaxed);
+                .store(src.face_hashes[i].load(Ordering::Relaxed), Ordering::Relaxed);
             self.face_spans[i]
-                .store(src.face_spans[i].load(Ordering::Acquire), Ordering::Relaxed);
+                .store(src.face_spans[i].load(Ordering::Relaxed), Ordering::Relaxed);
         }
         for i in 0..pool_used {
             self.string_pool[i]
-                .store(src.string_pool[i].load(Ordering::Acquire), Ordering::Relaxed);
+                .store(src.string_pool[i].load(Ordering::Relaxed), Ordering::Relaxed);
         }
     }
 
@@ -512,7 +540,7 @@ impl FontSnapshotPage {
             return false;
         }
         for (i, &tb) in target.iter().enumerate() {
-            let pb = self.string_pool[off + i].load(Ordering::Acquire);
+            let pb = self.string_pool[off + i].load(Ordering::Relaxed);
             if !pb.eq_ignore_ascii_case(&tb) {
                 return false;
             }
@@ -526,7 +554,7 @@ impl FontSnapshotPage {
             return false;
         }
         for (i, &tb) in target.iter().enumerate() {
-            if self.string_pool[off + i].load(Ordering::Acquire) != tb {
+            if self.string_pool[off + i].load(Ordering::Relaxed) != tb {
                 return false;
             }
         }
@@ -541,28 +569,28 @@ impl FontSnapshotPage {
             .ok_or(FontArenaReadError::CorruptedSnapshot)?;
         let mut bytes = alloc::vec::Vec::with_capacity(len);
         for i in off..end {
-            bytes.push(self.string_pool[i].load(Ordering::Acquire));
+            bytes.push(self.string_pool[i].load(Ordering::Relaxed));
         }
         String::from_utf8(bytes).map_err(|_| FontArenaReadError::CorruptedSnapshot)
     }
 
     /// Zero-allocation in-place family deactivation check (ASCII case-insensitive).
     fn contains_deactivated_family_exact(&self, candidate: &str) -> bool {
-        let count = self.meta.family_count.load(Ordering::Acquire) as usize;
+        let count = self.meta.family_count.load(Ordering::Relaxed) as usize;
         if count == 0 || candidate.is_empty() {
             return false;
         }
         let h = fnv1a_ascii_lower(candidate.as_bytes());
-        let bloom = self.meta.family_bloom.load(Ordering::Acquire);
+        let bloom = self.meta.family_bloom.load(Ordering::Relaxed);
         let mask = bloom_bits(h);
         if (bloom & mask) != mask {
             return false;
         }
         let limit = count.min(MAX_DEACTIVATED_FAMILIES);
         for i in 0..limit {
-            if self.family_hashes[i].load(Ordering::Acquire) == h
+            if self.family_hashes[i].load(Ordering::Relaxed) == h
                 && self.pool_eq_ascii_ignore_case(
-                    self.family_spans[i].load(Ordering::Acquire),
+                    self.family_spans[i].load(Ordering::Relaxed),
                     candidate.as_bytes(),
                 )
             {
@@ -575,6 +603,9 @@ impl FontSnapshotPage {
     /// Zero-allocation in-place family check matching [`ActiveManifest::is_entry_active`]:
     /// checks both the folded canonical family slice and raw family name.
     fn is_family_deactivated(&self, raw_family: &str) -> bool {
+        if self.meta.family_count.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let canon = canonical_family_slice(raw_family);
         if self.contains_deactivated_family_exact(canon) {
             return true;
@@ -588,22 +619,25 @@ impl FontSnapshotPage {
 
     /// Zero-allocation in-place face reference check (`id`, `sha256_hex`, or `path`).
     fn is_face_deactivated(&self, face_ref: &str) -> bool {
-        let count = self.meta.face_count.load(Ordering::Acquire) as usize;
+        let count = self.meta.face_count.load(Ordering::Relaxed) as usize;
+        if count == 0 {
+            return false;
+        }
         let trimmed = face_ref.trim();
-        if count == 0 || trimmed.is_empty() {
+        if trimmed.is_empty() {
             return false;
         }
         let h = fnv1a_exact(trimmed.as_bytes());
-        let bloom = self.meta.face_bloom.load(Ordering::Acquire);
+        let bloom = self.meta.face_bloom.load(Ordering::Relaxed);
         let mask = bloom_bits(h);
         if (bloom & mask) != mask {
             return false;
         }
         let limit = count.min(MAX_DEACTIVATED_FACES);
         for i in 0..limit {
-            if self.face_hashes[i].load(Ordering::Acquire) == h
+            if self.face_hashes[i].load(Ordering::Relaxed) == h
                 && self.pool_eq_exact(
-                    self.face_spans[i].load(Ordering::Acquire),
+                    self.face_spans[i].load(Ordering::Relaxed),
                     trimmed.as_bytes(),
                 )
             {
@@ -618,6 +652,9 @@ impl FontSnapshotPage {
         if self.is_family_deactivated(&entry.metadata.family) {
             return false;
         }
+        if self.meta.face_count.load(Ordering::Relaxed) == 0 {
+            return true;
+        }
         !(self.is_face_deactivated(&entry.id)
             || self.is_face_deactivated(&entry.sha256_hex)
             || self.is_face_deactivated(&entry.path))
@@ -626,42 +663,53 @@ impl FontSnapshotPage {
     /// Computes CRC-32 over the logical manifest payload (excluding `epoch`),
     /// used to detect genuine activation changes for `SYS_NOTIFY` wake suppression.
     fn compute_content_crc32(&self) -> u32 {
-        let fam_cnt = (self.meta.family_count.load(Ordering::Acquire) as usize)
+        let fam_cnt = (self.meta.family_count.load(Ordering::Relaxed) as usize)
             .min(MAX_DEACTIVATED_FAMILIES);
         let face_cnt =
-            (self.meta.face_count.load(Ordering::Acquire) as usize).min(MAX_DEACTIVATED_FACES);
+            (self.meta.face_count.load(Ordering::Relaxed) as usize).min(MAX_DEACTIVATED_FACES);
         let pool_used =
-            (self.meta.pool_used.load(Ordering::Acquire) as usize).min(FONT_STRING_POOL_BYTES);
+            (self.meta.pool_used.load(Ordering::Relaxed) as usize).min(FONT_STRING_POOL_BYTES);
 
         let mut crc = Crc32::new();
-        crc.update_u32(self.meta.manifest_version.load(Ordering::Acquire));
+        crc.update_u32(self.meta.manifest_version.load(Ordering::Relaxed));
         crc.update_u32(fam_cnt as u32);
         crc.update_u32(face_cnt as u32);
         crc.update_u32(pool_used as u32);
-        crc.update_u64(self.meta.family_bloom.load(Ordering::Acquire));
-        crc.update_u64(self.meta.face_bloom.load(Ordering::Acquire));
+        crc.update_u64(self.meta.family_bloom.load(Ordering::Relaxed));
+        crc.update_u64(self.meta.face_bloom.load(Ordering::Relaxed));
         for i in 0..fam_cnt {
-            crc.update_u64(self.family_hashes[i].load(Ordering::Acquire));
-            crc.update_u32(self.family_spans[i].load(Ordering::Acquire));
+            crc.update_u64(self.family_hashes[i].load(Ordering::Relaxed));
+            crc.update_u32(self.family_spans[i].load(Ordering::Relaxed));
         }
         for i in 0..face_cnt {
-            crc.update_u64(self.face_hashes[i].load(Ordering::Acquire));
-            crc.update_u32(self.face_spans[i].load(Ordering::Acquire));
+            crc.update_u64(self.face_hashes[i].load(Ordering::Relaxed));
+            crc.update_u32(self.face_spans[i].load(Ordering::Relaxed));
         }
-        for i in 0..pool_used {
-            crc.update_u8(self.string_pool[i].load(Ordering::Acquire));
+        let mut buf = [0u8; 64];
+        let mut off = 0usize;
+        while off < pool_used {
+            let chunk_len = (pool_used - off).min(buf.len());
+            for j in 0..chunk_len {
+                buf[j] = self.string_pool[off + j].load(Ordering::Relaxed);
+            }
+            crc.update_bytes(&buf[..chunk_len]);
+            off += chunk_len;
         }
         crc.finalize()
     }
 
-    fn compute_crc32(&self) -> u32 {
+    fn compute_crc32_from_content(&self, content_crc: u32) -> u32 {
         let mut crc = Crc32::new();
-        crc.update_u32(self.meta.page_magic.load(Ordering::Acquire));
-        crc.update_u64(self.meta.epoch.load(Ordering::Acquire));
-        crc.update_u32(self.meta.pku_seal_pkru.load(Ordering::Acquire));
-        crc.update_u32(self.meta.flags.load(Ordering::Acquire));
-        crc.update_u32(self.compute_content_crc32());
+        crc.update_u32(self.meta.page_magic.load(Ordering::Relaxed));
+        crc.update_u64(self.meta.epoch.load(Ordering::Relaxed));
+        crc.update_u32(self.meta.pku_seal_pkru.load(Ordering::Relaxed));
+        crc.update_u32(self.meta.flags.load(Ordering::Relaxed));
+        crc.update_u32(content_crc);
         crc.finalize()
+    }
+
+    fn compute_crc32(&self) -> u32 {
+        self.compute_crc32_from_content(self.compute_content_crc32())
     }
 }
 
@@ -802,7 +850,7 @@ impl SharedFontArena {
         &self,
         manifest: &ActiveManifest,
     ) -> Result<FontPublishReceipt, FontArenaError> {
-        let mut tx = self.begin_publish()?;
+        let mut tx = self.begin_publish_internal(false)?;
         tx.replace_with_manifest(manifest)?;
         Ok(tx.commit())
     }
@@ -828,6 +876,13 @@ impl SharedFontArena {
     /// incrementally stage deactivations or replace the full manifest before calling
     /// [`FontPublishGuard::commit`]. Dropping without commit rolls back cleanly.
     pub fn begin_publish(&self) -> Result<FontPublishGuard<'_>, FontArenaError> {
+        self.begin_publish_internal(true)
+    }
+
+    fn begin_publish_internal(
+        &self,
+        clone_existing: bool,
+    ) -> Result<FontPublishGuard<'_>, FontArenaError> {
         self.verify_header_seal()
             .map_err(|_| FontArenaError::InvalidSeal)?;
         if self
@@ -848,14 +903,16 @@ impl SharedFontArena {
             .store(seq_before.wrapping_add(1), Ordering::Release);
         fence(Ordering::AcqRel);
 
-        self.pages[next_slot].clone_from_page(&self.pages[cur_slot]);
+        if clone_existing {
+            self.pages[next_slot].clone_from_page(&self.pages[cur_slot]);
+        }
 
         Ok(FontPublishGuard {
             arena: self,
             next_slot,
             new_epoch,
             seq_before,
-            manifest_version: self.pages[next_slot]
+            manifest_version: self.pages[cur_slot]
                 .meta
                 .manifest_version
                 .load(Ordering::Relaxed),
@@ -972,9 +1029,9 @@ impl FontPublishGuard<'_> {
         let pku_key = unpack_pku_key(self.arena.header.meta.load(Ordering::Relaxed));
 
         let prev_slot = self.next_slot ^ 1;
-        let prev_content_crc = self.arena.pages[prev_slot].compute_content_crc32();
-        let crc = page.seal_page(self.manifest_version, self.new_epoch, reader_pkru);
-        let new_content_crc = page.compute_content_crc32();
+        let prev_content_crc = self.arena.pages[prev_slot].content_crc32_cached_or_compute();
+        let (crc, new_content_crc) =
+            page.seal_page(self.manifest_version, self.new_epoch, reader_pkru);
         let fam_cnt = page.meta.family_count.load(Ordering::Relaxed);
         let face_cnt = page.meta.face_count.load(Ordering::Relaxed);
         let pool_used = page.meta.pool_used.load(Ordering::Relaxed);
@@ -1193,13 +1250,13 @@ impl<'a> SharedFontView<'a> {
     /// Atomically applies the current RO-sealed font activation state to `entries`
     /// from one consistent epoch, returning that epoch.
     pub fn apply_to_entries(&self, entries: &mut [FontEntry]) -> Result<u64, FontArenaReadError> {
-        let (states, epoch, _retries) =
+        let mut states = alloc::vec::Vec::with_capacity(entries.len());
+        let ((), epoch, _retries) =
             self.arena.seqlock_read(DEFAULT_MAX_SEQLOCK_RETRIES, |page, _| {
-                let mut out = alloc::vec::Vec::with_capacity(entries.len());
+                states.clear();
                 for entry in entries.iter() {
-                    out.push(page.is_entry_active(entry));
+                    states.push(page.is_entry_active(entry));
                 }
-                out
             })?;
         for (entry, active) in entries.iter_mut().zip(states.into_iter()) {
             entry.active = active;
@@ -1263,7 +1320,38 @@ const fn bloom_bits(hash: u64) -> u64 {
     (1u64 << b1) | (1u64 << b2)
 }
 
-/// Minimal `#![no_std]` IEEE 802.3 CRC-32 (`0xEDB8_8320`) for snapshot integrity.
+/// Compile-time slice-by-8 IEEE 802.3 CRC-32 (`0xEDB8_8320`) lookup tables (`#![no_std]`).
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if (c & 1) != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        tables[0][i] = c;
+        i += 1;
+    }
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = tables[0][(prev & 0xFF) as usize] ^ (prev >> 8);
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
+/// Fast `#![no_std]` slice-by-8 IEEE 802.3 CRC-32 (`0xEDB8_8320`) for snapshot integrity.
 struct Crc32 {
     state: u32,
 }
@@ -1273,26 +1361,49 @@ impl Crc32 {
         Self { state: 0xFFFF_FFFF }
     }
 
+    #[inline]
     fn update_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.state ^= b as u32;
-            for _ in 0..8 {
-                let mask = (self.state & 1).wrapping_neg();
-                self.state = (self.state >> 1) ^ (0xEDB8_8320 & mask);
-            }
+        let mut crc = self.state;
+        let mut chunks8 = bytes.chunks_exact(8);
+        for c in chunks8.by_ref() {
+            let lo = crc ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+            crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+                ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+                ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+                ^ CRC32_TABLES[4][(lo >> 24) as usize]
+                ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+                ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+                ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+                ^ CRC32_TABLES[0][(hi >> 24) as usize];
         }
+        for &b in chunks8.remainder() {
+            crc = CRC32_TABLES[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
+        self.state = crc;
     }
 
-    fn update_u8(&mut self, v: u8) {
-        self.update_bytes(&[v]);
-    }
-
+    #[inline]
     fn update_u32(&mut self, v: u32) {
-        self.update_bytes(&v.to_le_bytes());
+        let crc = self.state ^ v;
+        self.state = CRC32_TABLES[3][(crc & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((crc >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((crc >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(crc >> 24) as usize];
     }
 
+    #[inline]
     fn update_u64(&mut self, v: u64) {
-        self.update_bytes(&v.to_le_bytes());
+        let lo = self.state ^ (v as u32);
+        let hi = (v >> 32) as u32;
+        self.state = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][(lo >> 24) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][(hi >> 24) as usize];
     }
 
     const fn finalize(self) -> u32 {

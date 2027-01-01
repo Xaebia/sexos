@@ -24,6 +24,7 @@
 
 use sex_ssh::keys::{verify_host, Ed25519};
 use sex_ssh::wire::{Reader, Writer};
+use std::borrow::Cow;
 use xsh::keys::{Fingerprint, Identity, PublicIdentity, ED_PUBLIC, ED_SIGNATURE, SIGNATURE_LEN};
 use xsh::Rng;
 
@@ -133,18 +134,158 @@ pub struct FileCap { pub prefix: String, pub ops: Ops, pub expires: Option<u64> 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CapSet { pub files: Vec<FileCap>, pub other: Vec<String> }
 
-/// Normalises a path: absolute, no `.`/`..`/empty segments. `None` if it tries to climb.
-pub fn clean(path: &str) -> Option<String> {
-    if path.contains('\0') { return None; }
-    let mut out: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg { "" | "." => {}, ".." => return None, s => out.push(s) }
+/// Returns `true` if `path` is already in canonical `clean()` form.
+#[inline]
+fn is_already_clean(path: &str) -> bool {
+    let b = path.as_bytes();
+    if b.is_empty() || b[0] != b'/' {
+        return false;
     }
-    Some(format!("/{}", out.join("/")))
+    if b.len() == 1 {
+        return true;
+    }
+    if b[b.len() - 1] == b'/' {
+        return false;
+    }
+    let mut seg_start = 1usize;
+    let mut i = 1usize;
+    while i < b.len() {
+        let ch = b[i];
+        if ch == 0 {
+            return false;
+        }
+        if ch == b'/' {
+            let seg_len = i - seg_start;
+            if seg_len == 0
+                || (seg_len == 1 && b[seg_start] == b'.')
+                || (seg_len == 2 && b[seg_start] == b'.' && b[seg_start + 1] == b'.')
+            {
+                return false;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    let seg_len = b.len() - seg_start;
+    !(seg_len == 0
+        || (seg_len == 1 && b[seg_start] == b'.')
+        || (seg_len == 2 && b[seg_start] == b'.' && b[seg_start + 1] == b'.'))
 }
 
+/// Normalises a path without allocating when already canonical or root (`"/"`).
+pub fn clean_cow(path: &str) -> Option<Cow<'_, str>> {
+    if is_already_clean(path) {
+        return Some(Cow::Borrowed(path));
+    }
+    if path.as_bytes().contains(&0) {
+        return None;
+    }
+    let mut out = String::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            s => {
+                if out.is_empty() {
+                    out.reserve(path.len() + 1);
+                }
+                out.push('/');
+                out.push_str(s);
+            }
+        }
+    }
+    if out.is_empty() {
+        Some(Cow::Borrowed("/"))
+    } else {
+        Some(Cow::Owned(out))
+    }
+}
+
+/// Resolves `raw` relative to `base` (or directly if `raw` starts with `/`),
+/// avoiding heap allocation when `raw` is already canonical.
+pub fn clean_join_cow<'a>(base: &str, raw: &'a str) -> Option<Cow<'a, str>> {
+    if raw.starts_with('/') {
+        return clean_cow(raw);
+    }
+    if base.as_bytes().contains(&0) || raw.as_bytes().contains(&0) {
+        return None;
+    }
+    let mut out = String::new();
+    for seg in base.split('/').chain(raw.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            s => {
+                if out.is_empty() {
+                    out.reserve(base.len() + raw.len() + 2);
+                }
+                out.push('/');
+                out.push_str(s);
+            }
+        }
+    }
+    if out.is_empty() {
+        Some(Cow::Borrowed("/"))
+    } else {
+        Some(Cow::Owned(out))
+    }
+}
+
+/// Normalises a path: absolute, no `.`/`..`/empty segments. `None` if it tries to climb.
+pub fn clean(path: &str) -> Option<String> {
+    clean_cow(path).map(Cow::into_owned)
+}
+
+#[inline]
 fn within(path: &str, prefix: &str) -> bool {
     prefix == "/" || path == prefix || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/'))
+}
+
+/// Zero-allocation equivalent of `within(&join(dir, name), prefix)` for clean `dir`.
+#[inline]
+fn within_child(dir: &str, name: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return true;
+    }
+    let pb = prefix.as_bytes();
+    let nb = name.as_bytes();
+    if dir == "/" {
+        let Some(rest) = pb.strip_prefix(b"/") else { return false };
+        return nb == rest || (nb.len() > rest.len() && nb.starts_with(rest) && nb[rest.len()] == b'/');
+    }
+    let db = dir.as_bytes();
+    if pb.len() <= db.len() {
+        return within(dir, prefix);
+    }
+    if !pb.starts_with(db) || pb[db.len()] != b'/' {
+        return false;
+    }
+    let rest = &pb[db.len() + 1..];
+    nb == rest || (nb.len() > rest.len() && nb.starts_with(rest) && nb[rest.len()] == b'/')
+}
+
+/// Zero-allocation equivalent of `within(prefix, &join(dir, name))` for clean `dir`.
+#[inline]
+fn prefix_within_child(prefix: &str, dir: &str, name: &str) -> bool {
+    let pb = prefix.as_bytes();
+    let nb = name.as_bytes();
+    if dir == "/" {
+        if nb.is_empty() {
+            return true;
+        }
+        let clen = 1 + nb.len();
+        return pb.len() >= clen
+            && pb[0] == b'/'
+            && &pb[1..clen] == nb
+            && (pb.len() == clen || pb[clen] == b'/');
+    }
+    let db = dir.as_bytes();
+    let clen = db.len() + 1 + nb.len();
+    pb.len() >= clen
+        && pb.starts_with(db)
+        && pb[db.len()] == b'/'
+        && &pb[db.len() + 1..clen] == nb
+        && (pb.len() == clen || pb[clen] == b'/')
 }
 
 enum TokenSig {
@@ -153,14 +294,30 @@ enum TokenSig {
     PqHybrid(Vec<u8>),
 }
 
+const HEX_DECODE: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        t[b'0' as usize + i] = i as u8;
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 6 {
+        t[b'a' as usize + j] = (10 + j) as u8;
+        t[b'A' as usize + j] = (10 + j) as u8;
+        j += 1;
+    }
+    t
+};
+
 fn encode_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = Vec::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
     }
-    out
+    String::from_utf8(out).expect("HEX table is pure ASCII")
 }
 
 fn decode_hex(hex: &str) -> Option<Vec<u8>> {
@@ -170,9 +327,29 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(raw.len() / 2);
     for pair in raw.chunks_exact(2) {
-        let hi = (pair[0] as char).to_digit(16)? as u8;
-        let lo = (pair[1] as char).to_digit(16)? as u8;
+        let hi = HEX_DECODE[pair[0] as usize];
+        let lo = HEX_DECODE[pair[1] as usize];
+        if (hi | lo) >= 16 {
+            return None;
+        }
         out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+fn decode_hex_array<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let raw = hex.as_bytes();
+    if raw.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (dst, pair) in out.iter_mut().zip(raw.chunks_exact(2)) {
+        let hi = HEX_DECODE[pair[0] as usize];
+        let lo = HEX_DECODE[pair[1] as usize];
+        if (hi | lo) >= 16 {
+            return None;
+        }
+        *dst = (hi << 4) | lo;
     }
     Some(out)
 }
@@ -211,17 +388,18 @@ fn token_preview(token: &str) -> &str {
     &token[..end]
 }
 
-fn split_token_signature(token: &str) -> Result<(String, TokenSig), String> {
+fn split_token_signature(token: &str) -> Result<(Cow<'_, str>, TokenSig), String> {
     if !token.starts_with("cap://") {
         return Err(format!("not a cap:// token: {}", token_preview(token)));
     }
     let Some((base, query)) = token.split_once('?') else {
-        return Ok((token.to_string(), TokenSig::None));
+        return Ok((Cow::Borrowed(token), TokenSig::None));
     };
 
-    let mut kept: Vec<&str> = Vec::new();
     let mut hsig_hex: Option<&str> = None;
     let mut sig_hex: Option<&str> = None;
+    let mut kept_len = 0usize;
+    let mut kept_count = 0usize;
 
     for kv in query.split('&') {
         match kv.split_once('=') {
@@ -237,8 +415,18 @@ fn split_token_signature(token: &str) -> Result<(String, TokenSig), String> {
                 }
                 sig_hex = Some(v);
             }
-            _ => kept.push(kv),
+            _ => {
+                if kept_count > 0 {
+                    kept_len += 1;
+                }
+                kept_len += kv.len();
+                kept_count += 1;
+            }
         }
+    }
+
+    if hsig_hex.is_none() && sig_hex.is_none() {
+        return Ok((Cow::Borrowed(token), TokenSig::None));
     }
 
     if hsig_hex.is_some() && sig_hex.is_some() {
@@ -272,23 +460,31 @@ fn split_token_signature(token: &str) -> Result<(String, TokenSig), String> {
                 hex.len()
             ));
         }
-        let bytes = decode_hex(hex).ok_or_else(|| format!("{}: bad sig hex", token_preview(token)))?;
-        let arr: [u8; ED_SIGNATURE] = bytes.try_into().map_err(|v: Vec<u8>| {
-            format!(
-                "{}: bad sig length (expected {ED_SIGNATURE} bytes, got {})",
-                token_preview(token),
-                v.len()
-            )
-        })?;
+        let arr = decode_hex_array::<ED_SIGNATURE>(hex)
+            .ok_or_else(|| format!("{}: bad sig hex", token_preview(token)))?;
         TokenSig::ClassicalEd25519(arr)
     } else {
         TokenSig::None
     };
 
-    let unsigned = if kept.is_empty() {
-        base.to_string()
+    let unsigned = if kept_count == 0 {
+        Cow::Borrowed(base)
     } else {
-        format!("{base}?{}", kept.join("&"))
+        let mut s = String::with_capacity(base.len() + 1 + kept_len);
+        s.push_str(base);
+        s.push('?');
+        let mut first = true;
+        for kv in query.split('&') {
+            if matches!(kv.split_once('='), Some(("hsig" | "sig", _))) {
+                continue;
+            }
+            if !first {
+                s.push('&');
+            }
+            first = false;
+            s.push_str(kv);
+        }
+        Cow::Owned(s)
     };
 
     Ok((unsigned, sig))
@@ -485,7 +681,7 @@ impl CapSet {
 
             match parsed_file {
                 Some(fc) => out.caps.files.push(fc),
-                None => out.caps.other.push(unsigned),
+                None => out.caps.other.push(unsigned.into_owned()),
             }
         }
 
@@ -493,18 +689,82 @@ impl CapSet {
     }
 
     /// Rights over `path` at `now` (unix seconds): the union of every live cap covering it.
+    #[inline]
     pub fn ops_at(&self, path: &str, now: u64) -> Ops {
-        self.files.iter().filter(|c| c.expires.is_none_or(|e| now <= e) && within(path, &c.prefix)).fold(Ops::NONE, |a, c| a.union(c.ops))
+        let mut v = 0u8;
+        for c in &self.files {
+            if c.expires.is_none_or(|e| now <= e) && within(path, &c.prefix) {
+                v |= c.ops.0;
+                if v == (Ops::R.0 | Ops::W.0 | Ops::C.0 | Ops::D.0) {
+                    break;
+                }
+            }
+        }
+        Ops(v)
     }
 
-    pub fn allows(&self, path: &str, need: Ops, now: u64) -> bool { self.ops_at(path, now).contains(need) }
+    #[inline]
+    pub fn allows(&self, path: &str, need: Ops, now: u64) -> bool {
+        if need.0 == 0 {
+            return true;
+        }
+        let mut have = 0u8;
+        for c in &self.files {
+            if (c.ops.0 & (need.0 & !have)) != 0
+                && c.expires.is_none_or(|e| now <= e)
+                && within(path, &c.prefix)
+            {
+                have |= c.ops.0;
+                if have & need.0 == need.0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Zero-allocation equivalent of `allows(&join(dir, name), need, now)` for clean `dir`.
+    #[inline]
+    pub fn allows_child(&self, dir: &str, name: &str, need: Ops, now: u64) -> bool {
+        if need.0 == 0 {
+            return true;
+        }
+        let mut have = 0u8;
+        for c in &self.files {
+            if (c.ops.0 & (need.0 & !have)) != 0
+                && c.expires.is_none_or(|e| now <= e)
+                && within_child(dir, name, &c.prefix)
+            {
+                have |= c.ops.0;
+                if have & need.0 == need.0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Where a session starts: the first file cap's folder, borrowed without allocation.
+    #[inline]
+    pub fn home_str(&self) -> &str {
+        self.files.first().map_or("/", |c| c.prefix.as_str())
+    }
 
     /// Where a session starts: the first file cap's folder.
-    pub fn home(&self) -> String { self.files.first().map_or_else(|| "/".into(), |c| c.prefix.clone()) }
+    pub fn home(&self) -> String { self.home_str().to_string() }
 
     /// Is `path` an ancestor of a granted folder (so it may be listed to reach it)?
+    #[inline]
     pub fn leads_to_grant(&self, path: &str, now: u64) -> bool {
         self.files.iter().any(|c| c.expires.is_none_or(|e| now <= e) && within(&c.prefix, path))
+    }
+
+    /// Zero-allocation equivalent of `leads_to_grant(&join(dir, name), now)` for clean `dir`.
+    #[inline]
+    pub fn leads_to_grant_child(&self, dir: &str, name: &str, now: u64) -> bool {
+        self.files
+            .iter()
+            .any(|c| c.expires.is_none_or(|e| now <= e) && prefix_within_child(&c.prefix, dir, name))
     }
 }
 

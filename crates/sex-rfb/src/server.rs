@@ -55,8 +55,23 @@ pub fn rect_header(x: u16, y: u16, w: u16, h: u16, encoding: i32) -> [u8; 12] {
 
 /// Raw pixels (RGB32) of the `w` by `h` block of `src` at `(x, y)`; rows `stride` apart.
 pub fn encode_raw(src: &[u32], stride: usize, x: usize, y: usize, w: usize, h: usize, out: &mut Vec<u8>) {
-    for row in y..y + h {
-        for &p in &src[row * stride + x..row * stride + x + w] { out.extend_from_slice(&(p & 0x00FF_FFFF).to_le_bytes()); }
+    let total_bytes = w * h * 4;
+    if total_bytes == 0 {
+        return;
+    }
+    let start = out.len();
+    out.resize(start + total_bytes, 0);
+    let dst = &mut out[start..];
+    if x == 0 && w == stride {
+        let src_start = y * stride;
+        crate::encode_rgb32_row(&src[src_start..src_start + w * h], dst);
+        return;
+    }
+    let row_bytes = w * 4;
+    for row in 0..h {
+        let src_off = (y + row) * stride + x;
+        let dst_off = row * row_bytes;
+        crate::encode_rgb32_row(&src[src_off..src_off + w], &mut dst[dst_off..dst_off + row_bytes]);
     }
 }
 
@@ -84,12 +99,14 @@ impl ZrleEncoder {
         let at = out.len();
         out.extend_from_slice(&[0; 4]);
         let mut input = &self.tiles[..];
-        let mut chunk = [0u8; 4096];
+        const STEP: usize = 64 * 1024;
         loop {
-            let (status, used, made) = compress(&mut self.zlib, input, &mut chunk, TDEFLFlush::Sync);
+            let pos = out.len();
+            out.resize(pos + STEP, 0);
+            let (status, used, made) = compress(&mut self.zlib, input, &mut out[pos..], TDEFLFlush::Sync);
+            out.truncate(pos + made);
             input = &input[used..];
-            out.extend_from_slice(&chunk[..made]);
-            if status != TDEFLStatus::Okay || (input.is_empty() && made < chunk.len()) { break; }
+            if status != TDEFLStatus::Okay || (input.is_empty() && made < STEP) { break; }
         }
         let n = (out.len() - at - 4) as u32;
         out[at..at + 4].copy_from_slice(&n.to_be_bytes());

@@ -6,7 +6,7 @@
 //! stores build artifacts under a bounded byte budget with LRU eviction, tracks hit/miss and
 //! bytes-saved telemetry, and verifies stored payload digests on every read.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
@@ -74,26 +74,31 @@ impl BuildFingerprint {
         }
 
         // Source hashes are sorted canonically by `(path, digest)` for determinism.
-        let mut sorted_sources: Vec<(&str, [u8; 32])> = inputs
+        let sources_sorted = inputs
             .source_hashes
-            .iter()
-            .map(|(p, d)| (p.as_str(), *d))
-            .collect();
-        sorted_sources.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-        h.update((sorted_sources.len() as u64).to_le_bytes());
-        for (path, digest) in sorted_sources {
-            update_len_prefixed(&mut h, path.as_bytes());
-            h.update(digest);
+            .windows(2)
+            .all(|w| w[0].0 < w[1].0 || (w[0].0 == w[1].0 && w[0].1 <= w[1].1));
+        h.update((inputs.source_hashes.len() as u64).to_le_bytes());
+        if sources_sorted {
+            for (path, digest) in &inputs.source_hashes {
+                update_len_prefixed(&mut h, path.as_bytes());
+                h.update(digest);
+            }
+        } else {
+            let mut sorted_sources: Vec<(&str, [u8; 32])> = inputs
+                .source_hashes
+                .iter()
+                .map(|(p, d)| (p.as_str(), *d))
+                .collect();
+            sorted_sources.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+            for (path, digest) in sorted_sources {
+                update_len_prefixed(&mut h, path.as_bytes());
+                h.update(digest);
+            }
         }
 
         // Dependency fingerprints are sorted canonically for determinism.
-        let mut sorted_deps: Vec<[u8; 32]> =
-            inputs.dep_fingerprints.iter().map(|fp| fp.0).collect();
-        sorted_deps.sort_unstable();
-        h.update((sorted_deps.len() as u64).to_le_bytes());
-        for dep in sorted_deps {
-            h.update(dep);
-        }
+        hash_sorted_deps(&mut h, &inputs.dep_fingerprints);
 
         let digest = h.finalize();
         let mut out = [0u8; 32];
@@ -109,17 +114,58 @@ impl BuildFingerprint {
         source_hashes: &[(&str, [u8; 32])],
         dep_fingerprints: &[BuildFingerprint],
     ) -> Self {
-        let inputs = BuildInputs {
-            compiler_version: String::from(compiler_version),
-            target_triple: String::from(target_triple),
-            flags: flags.iter().map(|&f| String::from(f)).collect(),
-            source_hashes: source_hashes
-                .iter()
-                .map(|&(p, d)| (String::from(p), d))
-                .collect(),
-            dep_fingerprints: dep_fingerprints.to_vec(),
-        };
-        Self::compute(&inputs)
+        let mut h = Sha256::new();
+        h.update(FINGERPRINT_DOMAIN);
+
+        update_len_prefixed(&mut h, compiler_version.as_bytes());
+        update_len_prefixed(&mut h, target_triple.as_bytes());
+
+        h.update((flags.len() as u64).to_le_bytes());
+        for flag in flags {
+            update_len_prefixed(&mut h, flag.as_bytes());
+        }
+
+        let sources_sorted = source_hashes
+            .windows(2)
+            .all(|w| w[0].0 < w[1].0 || (w[0].0 == w[1].0 && w[0].1 <= w[1].1));
+        h.update((source_hashes.len() as u64).to_le_bytes());
+        if sources_sorted {
+            for &(path, digest) in source_hashes {
+                update_len_prefixed(&mut h, path.as_bytes());
+                h.update(digest);
+            }
+        } else {
+            let mut sorted_sources: Vec<(&str, [u8; 32])> = source_hashes.to_vec();
+            sorted_sources.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+            for (path, digest) in sorted_sources {
+                update_len_prefixed(&mut h, path.as_bytes());
+                h.update(digest);
+            }
+        }
+
+        hash_sorted_deps(&mut h, dep_fingerprints);
+
+        let digest = h.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        Self(out)
+    }
+}
+
+#[inline]
+fn hash_sorted_deps(h: &mut Sha256, dep_fingerprints: &[BuildFingerprint]) {
+    let deps_sorted = dep_fingerprints.windows(2).all(|w| w[0].0 <= w[1].0);
+    h.update((dep_fingerprints.len() as u64).to_le_bytes());
+    if deps_sorted {
+        for dep in dep_fingerprints {
+            h.update(dep.0);
+        }
+    } else {
+        let mut sorted_deps: Vec<[u8; 32]> = dep_fingerprints.iter().map(|fp| fp.0).collect();
+        sorted_deps.sort_unstable();
+        for dep in sorted_deps {
+            h.update(dep);
+        }
     }
 }
 
@@ -205,6 +251,7 @@ impl CacheStats {
 #[derive(Clone, Debug)]
 pub struct BuildArtifactCache {
     entries: BTreeMap<BuildFingerprint, CachedArtifact>,
+    lru_order: BTreeSet<(u64, BuildFingerprint)>,
     max_bytes: usize,
     current_bytes: usize,
     clock: u64,
@@ -220,6 +267,7 @@ impl BuildArtifactCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
+            lru_order: BTreeSet::new(),
             max_bytes,
             current_bytes: 0,
             clock: 0,
@@ -248,26 +296,20 @@ impl BuildArtifactCache {
         }
 
         if let Some(old) = self.entries.remove(&fingerprint) {
+            self.lru_order.remove(&(old.last_access_tick, fingerprint));
             self.current_bytes = self.current_bytes.saturating_sub(old.payload.len());
         }
 
         let mut evicted = 0usize;
         while self.current_bytes.saturating_add(needed) > self.max_bytes {
-            let victim = self
-                .entries
-                .iter()
-                .min_by_key(|(fp, art)| (art.last_access_tick, **fp))
-                .map(|(fp, _)| *fp);
-            match victim {
-                Some(key) => {
-                    if let Some(removed) = self.entries.remove(&key) {
-                        self.current_bytes =
-                            self.current_bytes.saturating_sub(removed.payload.len());
-                        self.evictions += 1;
-                        evicted += 1;
-                    }
-                }
-                None => break,
+            let Some((_, key)) = self.lru_order.pop_first() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&key) {
+                self.current_bytes =
+                    self.current_bytes.saturating_sub(removed.payload.len());
+                self.evictions += 1;
+                evicted += 1;
             }
         }
 
@@ -275,6 +317,7 @@ impl BuildArtifactCache {
         let mut artifact = CachedArtifact::new(fingerprint, payload, metadata);
         artifact.last_access_tick = self.clock;
         self.current_bytes += artifact.payload.len();
+        self.lru_order.insert((self.clock, fingerprint));
         self.entries.insert(fingerprint, artifact);
         Ok(evicted)
     }
@@ -305,6 +348,8 @@ impl BuildArtifactCache {
         match check {
             Err((expected, actual)) => {
                 if let Some(removed) = self.entries.remove(fingerprint) {
+                    self.lru_order
+                        .remove(&(removed.last_access_tick, *fingerprint));
                     self.current_bytes = self.current_bytes.saturating_sub(removed.payload.len());
                 }
                 self.corruptions_detected += 1;
@@ -319,7 +364,10 @@ impl BuildArtifactCache {
                     .entries
                     .get_mut(fingerprint)
                     .expect("entry verified present");
+                let old_tick = entry.last_access_tick;
                 entry.last_access_tick = self.clock;
+                self.lru_order.remove(&(old_tick, *fingerprint));
+                self.lru_order.insert((self.clock, *fingerprint));
                 Ok(Some(&*entry))
             }
         }
@@ -333,6 +381,8 @@ impl BuildArtifactCache {
     /// Removes a specific entry from the cache, returning it if present.
     pub fn remove(&mut self, fingerprint: &BuildFingerprint) -> Option<CachedArtifact> {
         let removed = self.entries.remove(fingerprint)?;
+        self.lru_order
+            .remove(&(removed.last_access_tick, *fingerprint));
         self.current_bytes = self.current_bytes.saturating_sub(removed.payload.len());
         Some(removed)
     }
@@ -340,6 +390,7 @@ impl BuildArtifactCache {
     /// Clears all cached entries while preserving cumulative telemetry counters.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.lru_order.clear();
         self.current_bytes = 0;
     }
 

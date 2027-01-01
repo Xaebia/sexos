@@ -34,6 +34,11 @@ fn copy_match(out: &mut Vec<u8>, dist: usize, n: usize, max: usize) -> Result<()
     if dist == 0 || dist > out.len() || out.len().checked_add(n).is_none_or(|e| e > max) { return Err(Error::Corrupt); }
     if n == 0 { return Ok(()); }
     let from = out.len() - dist;
+    if dist == 1 {
+        let v = out[from];
+        out.resize(out.len() + n, v);
+        return Ok(());
+    }
     // Exponential doubling via extend_from_within handles both non-overlapping copies
     // (one memcpy) and overlapping RLE copies (dist < n) safely in O(log(n / dist)) calls.
     let mut rem = n;
@@ -105,7 +110,9 @@ pub fn decompress(src: &[u8], out: &mut Vec<u8>, max: usize) -> Result<()> {
             state = next & 3;
         }
         copy_match(out, dist, len, max)?;
-        literals(src, &mut ip, out, state, max)?;
+        if state != 0 {
+            literals(src, &mut ip, out, state, max)?;
+        }
     }
 }
 

@@ -41,10 +41,29 @@ impl<I: Input> BufIn<I> {
         self.pos = (self.pos + n).min(self.len);
     }
 
-    fn read_u8(&mut self) -> Result<u8> {
-        let mut b = [0u8; 1];
-        self.read_exact(&mut b)?;
-        Ok(b[0])
+    /// Read bytes until a NUL terminator is consumed, appending up to `cap`
+    /// bytes into `out` (if provided).
+    fn read_cstr_into(&mut self, mut out: Option<&mut Vec<u8>>, cap: usize) -> Result<()> {
+        loop {
+            let avail = self.fill()?;
+            if avail.is_empty() {
+                return Err(Error::Corrupt("unexpected end of data"));
+            }
+            if let Some(nul) = crate::path::find_byte(avail, 0) {
+                if let Some(v) = out.as_deref_mut() {
+                    let take = nul.min(cap.saturating_sub(v.len()));
+                    v.extend_from_slice(&avail[..take]);
+                }
+                self.consume(nul + 1);
+                return Ok(());
+            }
+            let n = avail.len();
+            if let Some(v) = out.as_deref_mut() {
+                let take = n.min(cap.saturating_sub(v.len()));
+                v.extend_from_slice(&avail[..take]);
+            }
+            self.consume(n);
+        }
     }
 }
 
@@ -56,16 +75,31 @@ impl<I: Input> Input for BufIn<I> {
         self.consume(n);
         Ok(n)
     }
+
+    fn skip(&mut self, n: u64) -> Result<()> {
+        let buffered = (self.len - self.pos) as u64;
+        if n <= buffered {
+            self.pos += n as usize;
+            return Ok(());
+        }
+        self.pos = 0;
+        self.len = 0;
+        self.inner.skip(n - buffered)
+    }
 }
 
 /// Raw deflate decoding step shared by zip and gzip.
-struct InflateCore {
+pub(crate) struct InflateCore {
     state: Box<InflateState>,
 }
 
 impl InflateCore {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { state: InflateState::new_boxed(DataFormat::Raw) }
+    }
+
+    pub fn reset(&mut self) {
+        self.state.reset(DataFormat::Raw);
     }
 
     /// Decode into `out`. Returns (written, stream_ended).
@@ -83,6 +117,73 @@ impl InflateCore {
             }
             if r.bytes_written > 0 {
                 return Ok((r.bytes_written, false));
+            }
+            if r.bytes_consumed == 0 && eof {
+                return Err(Error::Corrupt("deflate data is truncated"));
+            }
+        }
+    }
+}
+
+/// Reusable inflate workspace so multi-entry extraction avoids per-file
+/// ~68 KiB `InflateState` + `BufIn` allocations.
+pub(crate) struct InflateScratch {
+    pub core: InflateCore,
+    pub in_buf: Vec<u8>,
+}
+
+impl InflateScratch {
+    pub fn new() -> Self {
+        Self { core: InflateCore::new(), in_buf: vec![0; IN_BUF] }
+    }
+}
+
+/// Raw deflate stream borrowing a reusable [`InflateScratch`].
+pub(crate) struct InflateBorrowed<'a, I> {
+    inner: I,
+    scratch: &'a mut InflateScratch,
+    pos: usize,
+    len: usize,
+    done: bool,
+}
+
+impl<'a, I: Input> InflateBorrowed<'a, I> {
+    pub fn new(inner: I, scratch: &'a mut InflateScratch) -> Self {
+        scratch.core.reset();
+        Self { inner, scratch, pos: 0, len: 0, done: false }
+    }
+}
+
+impl<I: Input> Input for InflateBorrowed<'_, I> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        if self.done || out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.pos == self.len {
+                self.pos = 0;
+                self.len = self.inner.read(&mut self.scratch.in_buf)?;
+            }
+            let input = &self.scratch.in_buf[self.pos..self.len];
+            let eof = input.is_empty();
+            let r = miniz_oxide::inflate::stream::inflate(
+                &mut self.scratch.core.state,
+                input,
+                out,
+                MZFlush::None,
+            );
+            self.pos = (self.pos + r.bytes_consumed).min(self.len);
+            match r.status {
+                Ok(MZStatus::StreamEnd) => {
+                    self.done = true;
+                    return Ok(r.bytes_written);
+                }
+                Ok(_) => {}
+                Err(MZError::Buf) => {}
+                Err(_) => return Err(Error::Corrupt("invalid deflate data")),
+            }
+            if r.bytes_written > 0 {
+                return Ok(r.bytes_written);
             }
             if r.bytes_consumed == 0 && eof {
                 return Err(Error::Corrupt("deflate data is truncated"));
@@ -141,15 +242,7 @@ fn read_gz_header<I: Input>(src: &mut BufIn<I>) -> Result<GzHeader> {
     let mut name = None;
     if flags & 0x08 != 0 {
         let mut bytes = Vec::new();
-        loop {
-            let b = src.read_u8()?;
-            if b == 0 {
-                break;
-            }
-            if bytes.len() < 4096 {
-                bytes.push(b);
-            }
-        }
+        src.read_cstr_into(Some(&mut bytes), 4096)?;
         // RFC 1952 says ISO 8859-1; accept UTF-8 when it is valid.
         name = Some(match String::from_utf8(bytes) {
             Ok(s) => s,
@@ -157,7 +250,7 @@ fn read_gz_header<I: Input>(src: &mut BufIn<I>) -> Result<GzHeader> {
         });
     }
     if flags & 0x10 != 0 {
-        while src.read_u8()? != 0 {}
+        src.read_cstr_into(None, 0)?;
     }
     if flags & 0x02 != 0 {
         src.skip(2)?;
@@ -208,7 +301,7 @@ impl<I: Input> Input for GzDecoder<I> {
                 GzPhase::Done => return Ok(0),
                 GzPhase::Header => {
                     read_gz_header(&mut self.src)?;
-                    self.core = InflateCore::new();
+                    self.core.reset();
                     self.crc = crc32fast::Hasher::new();
                     self.size = 0;
                     self.phase = GzPhase::Body;
@@ -446,6 +539,12 @@ impl DeflateEncoder {
         Self { c, out: vec![0; 64 * 1024], compressed: 0 }
     }
 
+    pub fn reset(&mut self, level: u8) {
+        self.c.reset();
+        self.c.set_format_and_level(DataFormat::Raw, level);
+        self.compressed = 0;
+    }
+
     fn run(&mut self, mut data: &[u8], flush: MZFlush, sink: &mut dyn Sink) -> Result<()> {
         loop {
             let r = miniz_oxide::deflate::stream::deflate(&mut self.c, data, &mut self.out, flush);
@@ -503,7 +602,7 @@ impl<'a> GzEncoder<'a> {
 
     pub fn finish(mut self) -> Result<()> {
         self.enc.finish(self.inner)?;
-        let crc = self.crc.clone().finalize();
+        let crc = self.crc.finalize();
         let mut t = [0u8; 8];
         t[..4].copy_from_slice(&crc.to_le_bytes());
         t[4..].copy_from_slice(&self.size.to_le_bytes());

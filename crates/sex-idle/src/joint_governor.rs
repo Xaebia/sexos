@@ -54,39 +54,67 @@ impl JointGovernor {
     /// Selects the Pareto-optimal operating point, or the fastest fallback if none
     /// meets `w.deadline_us`. Returns `None` only when `table` is empty.
     pub fn select(&mut self, table: &[OpPoint], w: Workload) -> Option<Decision> {
-        let t = |n: u128, d: u128| n.div_ceil(d.max(1)) | u128::MAX * u128::from(n > 0 && d == 0);
-        let eff = (w.compute_ops as u128 * (100 - w.sparsity_pct.min(100)) as u128).div_ceil(100);
-        let eval = |index: usize| {
-            let op = table[index];
-            let c = t(eff, op.cpu_mhz as u128 + op.gpu_mhz as u128);
-            let m = t(w.mem_bytes as u128, op.mem_mhz as u128);
-            let work_us = c.max(m).min(u64::MAX as u128) as u64;
-            let trans = u128::from(self.current != Some(index)) * (w.transition_uj as u128 * 1000);
-            let slack = w.deadline_us.saturating_sub(work_us) as u128;
-            let energy_nj =
-                op.power_mw as u128 * work_us as u128 + trans + self.idle_mw as u128 * slack;
-            Decision {
-                index,
-                work_us,
-                energy_nj,
-                met_deadline: c.max(m) <= w.deadline_us as u128,
-            }
+        let keep = (100 - w.sparsity_pct.min(100)) as u64;
+        let eff = match keep {
+            0 => 0,
+            100 => w.compute_ops,
+            _ => (w.compute_ops / 100) * keep + ((w.compute_ops % 100) * keep + 99) / 100,
         };
-        let mut b = (0..table.len()).map(eval).min_by_key(|d| {
-            (
-                !d.met_deadline,
-                [d.work_us as u128, d.energy_nj][d.met_deadline as usize],
-                d.work_us,
-            )
-        })?;
-        if let Some(cur) = self.current.filter(|&c| c < table.len() && c != b.index) {
-            let c = eval(cur);
-            let k = 100 - self.hyst_pct.min(99) as u128;
-            let hold = self.dwell < self.min_dwell || b.energy_nj * 100 >= c.energy_nj * k;
-            b = if c.met_deadline && hold { c } else { b };
+        let (trans_nj, dl, dl128, cur_idx) =
+            (w.transition_uj as u128 * 1000, w.deadline_us, w.deadline_us as u128, self.current);
+        let (mut best, mut cur_dec): (Option<Decision>, Option<Decision>) = (None, None);
+        // Walk from the back so fastest operating points establish `met_deadline` first and
+        // slower points that miss the deadline are skipped without division; `<=` preserves
+        // lowest-index tie-breaking.
+        for (index, &op) in table.iter().enumerate().rev() {
+            let (comp_mhz, mem_mhz) = (op.cpu_mhz as u64 + op.gpu_mhz as u64, op.mem_mhz as u64);
+            let dead = (eff > 0 && comp_mhz == 0) || (w.mem_bytes > 0 && mem_mhz == 0);
+            if best.is_some_and(|b| b.met_deadline)
+                && (dead
+                    || eff as u128 > comp_mhz as u128 * dl128
+                    || w.mem_bytes as u128 > mem_mhz as u128 * dl128)
+            {
+                continue;
+            }
+            let work_us = if dead {
+                u64::MAX
+            } else if eff > 0
+                && eff as u128 * mem_mhz as u128 >= w.mem_bytes as u128 * comp_mhz as u128
+            {
+                eff.div_ceil(comp_mhz)
+            } else if w.mem_bytes > 0 {
+                w.mem_bytes.div_ceil(mem_mhz)
+            } else {
+                0
+            };
+            let met = !dead && work_us <= dl;
+            let is_cur = cur_idx == Some(index);
+            let energy_nj = op.power_mw as u128 * work_us as u128
+                + if is_cur { 0 } else { trans_nj }
+                + self.idle_mw as u128 * dl.saturating_sub(work_us) as u128;
+            let d = Decision { index, work_us, energy_nj, met_deadline: met };
+            if is_cur && met {
+                cur_dec = Some(d);
+            }
+            let better = match best {
+                None => true,
+                Some(b) if b.met_deadline => {
+                    met && (energy_nj < b.energy_nj || (energy_nj == b.energy_nj && work_us <= b.work_us))
+                }
+                Some(b) => met || work_us <= b.work_us,
+            };
+            if better {
+                best = Some(d);
+            }
         }
-        let same = self.current == Some(b.index);
-        self.dwell = self.dwell.saturating_add(1) * u32::from(same) + u32::from(!same);
+        let mut b = best?;
+        if let Some(c) = cur_dec.filter(|c| c.index != b.index) {
+            let k = 100 - self.hyst_pct.min(99) as u128;
+            if self.dwell < self.min_dwell || b.energy_nj * 100 >= c.energy_nj * k {
+                b = c;
+            }
+        }
+        self.dwell = if cur_idx == Some(b.index) { self.dwell.saturating_add(1) } else { 1 };
         self.current = Some(b.index);
         Some(b)
     }

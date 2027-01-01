@@ -1140,7 +1140,7 @@ pub(crate) fn push_decoded_entities(out: &mut String, input: &str) {
 // Color & EMU helpers
 // ============================================================================
 
-#[inline]
+#[inline(always)]
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -1150,12 +1150,13 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
     Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
 }
 
 /// Parse a hex color string like "FF0077" into Color safely without char-boundary slice panics.
+#[inline]
 pub fn parse_hex_color(hex: &str) -> Option<Color> {
     let b = hex.trim_start_matches('#').as_bytes();
     if b.len() == 6 {

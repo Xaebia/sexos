@@ -269,10 +269,8 @@ static TLS13_CHACHA20_POLY1305_SHA256: Tls13CipherSuite = Tls13CipherSuite { com
 #[inline]
 pub fn quic_nonce(iv: &[u8; 12], packet_number: u64) -> [u8; 12] {
     let mut n = *iv;
-    let pn = packet_number.to_be_bytes();
-    for i in 0..8 {
-        n[4 + i] ^= pn[i];
-    }
+    let tail = u64::from_be_bytes([n[4], n[5], n[6], n[7], n[8], n[9], n[10], n[11]]) ^ packet_number;
+    n[4..12].copy_from_slice(&tail.to_be_bytes());
     n
 }
 
@@ -330,6 +328,11 @@ impl QuicHpCipher for HpAes256 {
 }
 
 struct HpChaCha([u8; 32]);
+impl Drop for HpChaCha {
+    fn drop(&mut self) {
+        crate::erase(&mut self.0);
+    }
+}
 impl QuicHpCipher for HpChaCha {
     fn mask(&self, sample: &[u8]) -> Result<[u8; 5], Error> {
         if sample.len() != 16 { return Err(Error::EncryptError); }

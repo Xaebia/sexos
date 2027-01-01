@@ -31,6 +31,7 @@ mod zip;
 pub mod zip_safe;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -258,23 +259,130 @@ pub(crate) enum Inner {
     SevenZ(sevenz::Info),
 }
 
+/// Compact open-addressed O(1) path index (`last safe entry wins`), built
+/// without cloning any path strings. Empty for archives with `< 32` entries.
+#[derive(Default)]
+struct PathIndex {
+    /// Stores `entry_index + 1` (0 = empty slot).
+    slots: Vec<u32>,
+}
+
+impl PathIndex {
+    const MIN_ENTRIES: usize = 32;
+
+    #[inline]
+    fn hash_bytes(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in chunks.remainder() {
+            h = (h ^ b as u64).wrapping_mul(0x1000_0000_01b3);
+        }
+        h ^ (h >> 33)
+    }
+
+    fn build(entries: &[Entry]) -> Self {
+        if entries.len() < Self::MIN_ENTRIES || entries.len() >= u32::MAX as usize {
+            return Self { slots: Vec::new() };
+        }
+        let cap = (entries.len().saturating_mul(2)).next_power_of_two();
+        let mask = cap - 1;
+        let mut slots = vec![0u32; cap];
+        for (i, e) in entries.iter().enumerate() {
+            if !e.safe || e.path.is_empty() {
+                continue;
+            }
+            let mut pos = (Self::hash_bytes(e.path.as_bytes()) as usize) & mask;
+            loop {
+                let cur = slots[pos];
+                if cur == 0 {
+                    slots[pos] = (i as u32) + 1;
+                    break;
+                }
+                if entries[(cur - 1) as usize].path == e.path {
+                    // Duplicate safe path: last entry wins.
+                    slots[pos] = (i as u32) + 1;
+                    break;
+                }
+                pos = (pos + 1) & mask;
+            }
+        }
+        Self { slots }
+    }
+
+    fn get(&self, entries: &[Entry], path: &str) -> Option<usize> {
+        if self.slots.is_empty() {
+            return entries.iter().rposition(|e| e.safe && e.path == path);
+        }
+        let mask = self.slots.len() - 1;
+        let mut pos = (Self::hash_bytes(path.as_bytes()) as usize) & mask;
+        loop {
+            let cur = self.slots[pos];
+            if cur == 0 {
+                return None;
+            }
+            let idx = (cur - 1) as usize;
+            if entries[idx].path == path {
+                return Some(idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
 /// An opened archive.
 pub struct Archive<S: ByteSource> {
     src: S,
     format: Format,
     entries: Vec<Entry>,
+    path_index: PathIndex,
     inner: Inner,
 }
 
-const CHUNK: usize = 64 * 1024;
+pub(crate) const CHUNK: usize = 64 * 1024;
+
+/// Replays an already-read prefix before reading from an underlying `Input`,
+/// avoiding double decompression when sniffing compressed tar streams.
+struct PrefixInput<I> {
+    buf: [u8; 512],
+    pos: usize,
+    len: usize,
+    rest: I,
+}
+
+impl<I: Input> Input for PrefixInput<I> {
+    fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+        if self.pos < self.len {
+            let n = (self.len - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.rest.read(out)
+    }
+
+    fn skip(&mut self, n: u64) -> Result<()> {
+        let avail = (self.len - self.pos) as u64;
+        if n <= avail {
+            self.pos += n as usize;
+            return Ok(());
+        }
+        self.pos = self.len;
+        self.rest.skip(n - avail)
+    }
+}
 
 fn decompressor<'a, S: ByteSource + ?Sized>(src: &'a S, c: Compression) -> Box<dyn Input + 'a> {
-    let raw = SrcReader::new(src, 0, src.len());
     match c {
-        Compression::None => Box::new(raw),
-        Compression::Gzip => Box::new(GzDecoder::new(raw)),
-        Compression::Zstd => Box::new(ZstdDecoder::new(raw)),
-        Compression::Xz => Box::new(XzDecoder::new(raw)),
+        Compression::None => Box::new(SrcReader::new(src, 0, src.len())),
+        // Gzip, Zstd and Xz all wrap their input in `BufIn`, so use an
+        // unbuffered `SrcReader` to avoid 64 KiB double-buffering & memcpy.
+        Compression::Gzip => Box::new(GzDecoder::new(SrcReader::unbuffered(src, 0, src.len()))),
+        Compression::Zstd => Box::new(ZstdDecoder::new(SrcReader::unbuffered(src, 0, src.len()))),
+        Compression::Xz => Box::new(XzDecoder::new(SrcReader::unbuffered(src, 0, src.len()))),
     }
 }
 
@@ -293,59 +401,70 @@ impl<S: ByteSource> Archive<S> {
     /// the stream itself does not.
     pub fn open_named(src: S, file_name: Option<&str>) -> Result<Self> {
         let len = src.len();
-        let mut head = vec![0u8; len.min(512) as usize];
-        io::read_exact_at(&src, 0, &mut head)?;
+        let head_len = len.min(512) as usize;
+        let mut head_buf = [0u8; 512];
+        io::read_exact_at(&src, 0, &mut head_buf[..head_len])?;
+        let head = &head_buf[..head_len];
 
-        if starts(&head, &sevenz::MAGIC) {
+        if starts(head, &sevenz::MAGIC) {
             let (entries, info) = sevenz::open(&src)?;
-            return Ok(Self { src, format: Format::SevenZ, entries, inner: Inner::SevenZ(info) });
+            let path_index = PathIndex::build(&entries);
+            return Ok(Self { src, format: Format::SevenZ, entries, path_index, inner: Inner::SevenZ(info) });
         }
-        if starts(&head, b"PK\x03\x04") || starts(&head, b"PK\x05\x06") || starts(&head, b"PK\x07\x08") {
+        if starts(head, b"PK\x03\x04") || starts(head, b"PK\x05\x06") || starts(head, b"PK\x07\x08") {
             let entries = zip::open(&src)?;
-            return Ok(Self { src, format: Format::Zip, entries, inner: Inner::Zip });
+            let path_index = PathIndex::build(&entries);
+            return Ok(Self { src, format: Format::Zip, entries, path_index, inner: Inner::Zip });
         }
-        let comp = if starts(&head, &[0x1f, 0x8b]) {
+        let comp = if starts(head, &[0x1f, 0x8b]) {
             Some(Compression::Gzip)
-        } else if starts(&head, &[0x28, 0xb5, 0x2f, 0xfd]) {
+        } else if starts(head, &[0x28, 0xb5, 0x2f, 0xfd]) {
             Some(Compression::Zstd)
-        } else if starts(&head, &[0xfd, b'7', b'z', b'X', b'Z', 0]) {
+        } else if starts(head, &[0xfd, b'7', b'z', b'X', b'Z', 0]) {
             Some(Compression::Xz)
         } else {
             None
         };
         if let Some(c) = comp {
-            let mut first = vec![0u8; 512];
-            let n = decompressor(&src, c).read_full(&mut first)?;
+            let mut first = [0u8; 512];
+            let mut decomp = decompressor(&src, c);
+            let n = decomp.read_full(&mut first)?;
             if n == 512 && tar::is_header(&first) {
-                let entries = tar::scan(&mut *decompressor(&src, c))?;
+                let mut prefixed = PrefixInput { buf: first, pos: 0, len: n, rest: decomp };
+                let entries = tar::scan(&mut prefixed)?;
+                drop(prefixed);
+                let path_index = PathIndex::build(&entries);
                 let format = match c {
                     Compression::Gzip => Format::TarGz,
                     Compression::Zstd => Format::TarZst,
                     _ => Format::TarXz,
                 };
-                return Ok(Self { src, format, entries, inner: Inner::Tar(c) });
+                return Ok(Self { src, format, entries, path_index, inner: Inner::Tar(c) });
             }
+            drop(decomp);
             let entry = single_entry(&src, c, file_name)?;
             let format = match c {
                 Compression::Gzip => Format::Gz,
                 Compression::Zstd => Format::Zst,
                 _ => Format::Xz,
             };
-            return Ok(Self { src, format, entries: vec![entry], inner: Inner::Single(c) });
+            return Ok(Self { src, format, entries: vec![entry], path_index: PathIndex::default(), inner: Inner::Single(c) });
         }
-        if starts(&head, b"BZh") {
+        if starts(head, b"BZh") {
             return Err(Error::Unsupported("bzip2"));
         }
-        if starts(&head, b"Rar!") {
+        if starts(head, b"Rar!") {
             return Err(Error::Unsupported("rar"));
         }
-        if head.len() == 512 && (tar::is_header(&head) || tar::is_empty_tar(&src)?) {
+        if head.len() == 512 && (tar::is_header(head) || tar::is_empty_tar(&src)?) {
             let entries = tar::scan(&mut SrcReader::new(&src, 0, len))?;
-            return Ok(Self { src, format: Format::Tar, entries, inner: Inner::Tar(Compression::None) });
+            let path_index = PathIndex::build(&entries);
+            return Ok(Self { src, format: Format::Tar, entries, path_index, inner: Inner::Tar(Compression::None) });
         }
         // Zip with a prefix (self-extracting) or an unusual first record.
         if let Ok(entries) = zip::open(&src) {
-            return Ok(Self { src, format: Format::Zip, entries, inner: Inner::Zip });
+            let path_index = PathIndex::build(&entries);
+            return Ok(Self { src, format: Format::Zip, entries, path_index, inner: Inner::Zip });
         }
         Err(Error::UnknownFormat)
     }
@@ -370,7 +489,7 @@ impl<S: ByteSource> Archive<S> {
         if p.is_empty() {
             return None;
         }
-        self.entries.iter().rposition(|e| e.safe && e.path == p)
+        self.path_index.get(&self.entries, p)
     }
 
     /// Children of folder `dir` ("" or "/" is the root), including folders
@@ -407,8 +526,19 @@ impl<S: ByteSource> Archive<S> {
         match &self.inner {
             Inner::Tar(c) if *c != Compression::None => {
                 let mut input = Counted { inner: decompressor(&self.src, *c), pos: 0 };
+                let mut pump_buf = vec![0u8; CHUNK];
+                let has_hardlinks = self.entries.iter().any(|e| e.kind == EntryKind::Hardlink);
+                let mut last_by_path: BTreeMap<&str, usize> = BTreeMap::new();
                 for (i, e) in self.entries.iter().enumerate() {
-                    let Some(data_entry) = self.resolve_and_begin(visitor, i)? else { continue };
+                    let res = self.resolve_and_begin_indexed(
+                        visitor,
+                        i,
+                        if has_hardlinks { Some(&last_by_path) } else { None },
+                    )?;
+                    if has_hardlinks {
+                        last_by_path.insert(e.path.as_str(), i);
+                    }
+                    let Some(data_entry) = res else { continue };
                     let d = &self.entries[data_entry];
                     let Loc::Tar { offset } = d.loc else { return Err(Error::Corrupt("bad tar member")) };
                     if offset < input.pos {
@@ -416,9 +546,57 @@ impl<S: ByteSource> Archive<S> {
                         input = Counted { inner: decompressor(&self.src, *c), pos: 0 };
                     }
                     let skip = offset - input.pos;
-                    input.skip(skip)?;
+                    if skip > 0 {
+                        input.skip(skip)?;
+                    }
                     let mut out = |b: &[u8]| visitor.data(b);
-                    pump(&mut Take { inner: &mut input, left: d.size }, d.size, &mut out, &mut done, total, progress, None)?;
+                    pump_with_buf(
+                        &mut Take { inner: &mut input, left: d.size },
+                        d.size,
+                        &mut out,
+                        &mut done,
+                        total,
+                        progress,
+                        None,
+                        &mut pump_buf,
+                    )?;
+                    visitor.end(e).map_err(Error::Sink)?;
+                }
+                Ok(())
+            }
+            Inner::Tar(Compression::None) => {
+                let mut pump_buf = vec![0u8; CHUNK];
+                let has_hardlinks = self.entries.iter().any(|e| e.kind == EntryKind::Hardlink);
+                let mut last_by_path: BTreeMap<&str, usize> = BTreeMap::new();
+                for (i, e) in self.entries.iter().enumerate() {
+                    let res = self.resolve_and_begin_indexed(
+                        visitor,
+                        i,
+                        if has_hardlinks { Some(&last_by_path) } else { None },
+                    )?;
+                    if has_hardlinks {
+                        last_by_path.insert(e.path.as_str(), i);
+                    }
+                    let Some(data_entry) = res else { continue };
+                    let d = &self.entries[data_entry];
+                    let Loc::Tar { offset } = d.loc else { return Err(Error::Corrupt("bad tar member")) };
+                    let end = offset.checked_add(d.size).ok_or(Error::Corrupt("tar member offset overflow"))?;
+                    if end > self.src.len() {
+                        return Err(Error::Corrupt("archive is truncated"));
+                    }
+                    let mut r = SrcReader::unbuffered(&self.src, offset, end);
+                    let mut out = |b: &[u8]| visitor.data(b);
+                    pump_with_buf(&mut r, d.size, &mut out, &mut done, total, progress, None, &mut pump_buf)?;
+                    visitor.end(e).map_err(Error::Sink)?;
+                }
+                Ok(())
+            }
+            Inner::Zip => {
+                let mut scratch = zip::ZipExtractScratch::new();
+                for (i, e) in self.entries.iter().enumerate() {
+                    let Some(data_entry) = self.resolve_and_begin_indexed(visitor, i, None)? else { continue };
+                    let mut out = |b: &[u8]| visitor.data(b);
+                    zip::extract_with_scratch(&self.src, &self.entries[data_entry], &mut out, &mut done, total, progress, &mut scratch)?;
                     visitor.end(e).map_err(Error::Sink)?;
                 }
                 Ok(())
@@ -426,7 +604,7 @@ impl<S: ByteSource> Archive<S> {
             Inner::SevenZ(info) => sevenz::extract_all(self, info, visitor, &mut done, total, progress),
             _ => {
                 for (i, e) in self.entries.iter().enumerate() {
-                    let Some(data_entry) = self.resolve_and_begin(visitor, i)? else { continue };
+                    let Some(data_entry) = self.resolve_and_begin_indexed(visitor, i, None)? else { continue };
                     let mut out = |b: &[u8]| visitor.data(b);
                     self.copy_member(data_entry, &mut out, &mut done, total, progress)?;
                     visitor.end(e).map_err(Error::Sink)?;
@@ -480,7 +658,12 @@ impl<S: ByteSource> Archive<S> {
 
     /// Resolve hardlinks before invoking `visitor.begin` so unsafe or
     /// unresolvable targets never open an output entry.
-    fn resolve_and_begin(&self, visitor: &mut dyn ExtractVisitor, index: usize) -> Result<Option<usize>> {
+    fn resolve_and_begin_indexed(
+        &self,
+        visitor: &mut dyn ExtractVisitor,
+        index: usize,
+        last_by_path: Option<&BTreeMap<&str, usize>>,
+    ) -> Result<Option<usize>> {
         let e = &self.entries[index];
         if !e.safe || (e.kind != EntryKind::Dir && e.path.is_empty()) {
             visitor.rejected(e);
@@ -490,7 +673,7 @@ impl<S: ByteSource> Archive<S> {
             return Ok(None);
         }
         let data_entry = if e.kind == EntryKind::Hardlink {
-            match self.resolve(index) {
+            match self.resolve_with_map(index, last_by_path) {
                 Ok((idx, _)) => idx,
                 Err(Error::UnsafePath(_)) => {
                     visitor.rejected(e);
@@ -501,8 +684,7 @@ impl<S: ByteSource> Archive<S> {
         } else {
             index
         };
-        let path = e.path.clone();
-        if visitor.begin(e, &path) {
+        if visitor.begin(e, &e.path) {
             Ok(Some(data_entry))
         } else {
             Ok(None)
@@ -511,6 +693,14 @@ impl<S: ByteSource> Archive<S> {
 
     /// Follow a tar hardlink to the member holding the data.
     fn resolve(&self, index: usize) -> Result<(usize, u64)> {
+        self.resolve_with_map(index, None)
+    }
+
+    fn resolve_with_map(
+        &self,
+        index: usize,
+        last_by_path: Option<&BTreeMap<&str, usize>>,
+    ) -> Result<(usize, u64)> {
         let e = &self.entries[index];
         if e.kind != EntryKind::Hardlink {
             return Ok((index, e.size));
@@ -520,10 +710,13 @@ impl<S: ByteSource> Archive<S> {
         if t.is_empty() {
             return Err(Error::UnsafePath(String::from(target)));
         }
-        let i = self.entries[..index]
-            .iter()
-            .rposition(|x| x.path == t)
-            .ok_or(Error::NotAFile)?;
+        let i = match last_by_path {
+            Some(map) => map.get(t.as_str()).copied().ok_or(Error::NotAFile)?,
+            None => self.entries[..index]
+                .iter()
+                .rposition(|x| x.path == t)
+                .ok_or(Error::NotAFile)?,
+        };
         let target_entry = &self.entries[i];
         if !target_entry.safe {
             return Err(Error::UnsafePath(target_entry.raw_path.clone()));
@@ -551,7 +744,7 @@ impl<S: ByteSource> Archive<S> {
                     if end > self.src.len() {
                         return Err(Error::Corrupt("archive is truncated"));
                     }
-                    let mut r = SrcReader::new(&self.src, *offset, end);
+                    let mut r = SrcReader::unbuffered(&self.src, *offset, end);
                     pump(&mut r, e.size, out, done, total, progress, None)
                 } else {
                     let mut d = decompressor(&self.src, *c);
@@ -649,8 +842,9 @@ fn single_entry<S: ByteSource>(src: &S, c: Compression, file_name: Option<&str>)
     Ok(e)
 }
 
-/// Copy exactly `size` bytes from `input` to `out`, reporting progress.
-pub(crate) fn pump(
+/// Copy exactly `size` bytes from `input` to `out`, reporting progress,
+/// using a caller-supplied reusable scratch buffer.
+pub(crate) fn pump_with_buf(
     input: &mut dyn Input,
     size: u64,
     out: &mut dyn FnMut(&[u8]) -> core::result::Result<(), IoError>,
@@ -658,8 +852,8 @@ pub(crate) fn pump(
     total: u64,
     progress: ProgressFn<'_>,
     mut crc: Option<&mut crc32fast::Hasher>,
+    buf: &mut [u8],
 ) -> Result<()> {
-    let mut buf = vec![0u8; size.max(1).min(CHUNK as u64) as usize];
     let mut left = size;
     if progress(Progress { done: *done, total }) == Flow::Cancel {
         return Err(Error::Cancelled);
@@ -681,6 +875,25 @@ pub(crate) fn pump(
         }
     }
     Ok(())
+}
+
+/// Copy exactly `size` bytes from `input` to `out`, reporting progress.
+pub(crate) fn pump(
+    input: &mut dyn Input,
+    size: u64,
+    out: &mut dyn FnMut(&[u8]) -> core::result::Result<(), IoError>,
+    done: &mut u64,
+    total: u64,
+    progress: ProgressFn<'_>,
+    crc: Option<&mut crc32fast::Hasher>,
+) -> Result<()> {
+    if size <= 4096 {
+        let mut stack_buf = [0u8; 4096];
+        pump_with_buf(input, size, out, done, total, progress, crc, &mut stack_buf)
+    } else {
+        let mut buf = vec![0u8; size.min(CHUNK as u64) as usize];
+        pump_with_buf(input, size, out, done, total, progress, crc, &mut buf)
+    }
 }
 
 /// Copy `input` to its end. Returns the byte count.
@@ -750,6 +963,7 @@ mod tests {
             src: &data[..],
             format: Format::Tar,
             entries: vec![safe_target, unsafe_shadow, link],
+            path_index: PathIndex::default(),
             inner: Inner::Tar(Compression::None),
         };
         let mut sink = Vec::new();
@@ -770,6 +984,7 @@ mod tests {
             src: &data[..],
             format: Format::Tar,
             entries: vec![e],
+            path_index: PathIndex::default(),
             inner: Inner::Tar(Compression::None),
         };
         let mut sink = Vec::new();
@@ -788,6 +1003,7 @@ mod tests {
             src: &data[..],
             format: Format::Tar,
             entries: vec![e],
+            path_index: PathIndex::default(),
             inner: Inner::Tar(Compression::None),
         };
         let mut sink = Vec::new();

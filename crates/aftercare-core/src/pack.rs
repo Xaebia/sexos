@@ -3,9 +3,9 @@
 
 use crate::codec::{Dec, Enc, MAX_PREALLOC};
 use crate::crypto::{sha256, MasterKey, Rng};
+use crate::index::IdSet;
 use crate::model::Timestamp;
 use crate::{ChunkerParams, Error, Id};
-use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -61,10 +61,14 @@ pub(crate) const PACK_HEADER_AAD: &[u8] = b"aftercare/pack-header";
 pub(crate) struct Packer {
     pub buf: Vec<u8>,
     pub entries: Vec<PackEntry>,
-    pub ids: BTreeSet<Id>,
+    pub ids: IdSet,
 }
 
 impl Packer {
+    pub fn with_seed(seed: u64) -> Self {
+        Self { buf: Vec::new(), entries: Vec::new(), ids: IdSet::with_seed(seed) }
+    }
+
     pub fn add(&mut self, id: Id, kind: BlobKind, sealed: &[u8], raw_len: u32, compressed: bool) {
         self.entries.push(PackEntry {
             id,
@@ -78,13 +82,35 @@ impl Packer {
         self.buf.extend_from_slice(sealed);
     }
 
+    /// Seals `payload` directly into `self.buf` with zero intermediate allocations and records
+    /// the entry; returns the stored (sealed) byte length.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_and_add(
+        &mut self,
+        key: &MasterKey,
+        rng: &mut dyn Rng,
+        id: Id,
+        kind: BlobKind,
+        payload: &[u8],
+        raw_len: u32,
+        compressed: bool,
+    ) -> u64 {
+        let offset = self.buf.len() as u32;
+        let aad = blob_aad(&id, kind);
+        key.seal_into(rng, &aad, payload, &mut self.buf);
+        let length = (self.buf.len() as u32) - offset;
+        self.entries.push(PackEntry { id, kind, offset, length, raw_len, compressed });
+        self.ids.insert(id);
+        length as u64
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// The finished pack's bytes and name.
     pub fn finish(&mut self, key: &MasterKey, rng: &mut dyn Rng) -> (Id, Vec<u8>, Vec<PackEntry>) {
-        let mut e = Enc::new(PACK_HEADER_MAGIC, PACK_VERSION);
+        let mut e = Enc::with_capacity(PACK_HEADER_MAGIC, PACK_VERSION, 10 + self.entries.len() * 42);
         e.u32(self.entries.len() as u32);
         for en in &self.entries {
             e.u8(en.kind.code());
@@ -93,10 +119,11 @@ impl Packer {
             e.u32(en.length);
             e.u32(en.raw_len);
         }
-        let header = key.seal(rng, PACK_HEADER_AAD, &e.buf);
         let mut pack = core::mem::take(&mut self.buf);
-        pack.extend_from_slice(&header);
-        pack.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        let hdr_start = pack.len();
+        key.seal_into(rng, PACK_HEADER_AAD, &e.buf, &mut pack);
+        let hdr_len = (pack.len() - hdr_start) as u32;
+        pack.extend_from_slice(&hdr_len.to_le_bytes());
         self.ids.clear();
         (sha256(&pack), pack, core::mem::take(&mut self.entries))
     }
@@ -107,17 +134,19 @@ pub(crate) fn decode_pack_header(key: &MasterKey, sealed: &[u8], data_len: u64) 
     let plain = key.open(PACK_HEADER_AAD, sealed, "pack header")?;
     let mut d = Dec::new(&plain, PACK_HEADER_MAGIC, PACK_VERSION, "pack header")?;
     let n = d.count(42)?;
+    let raw = d.take(n * 42)?;
+    d.finish()?;
     let mut off: u64 = 0;
     let mut out = Vec::with_capacity(n.min(MAX_PREALLOC));
-    for _ in 0..n {
-        let kind = BlobKind::from_code(d.u8()?)?;
-        let flags = d.u8()?;
+    for rec in raw.chunks_exact(42) {
+        let kind = BlobKind::from_code(rec[0])?;
+        let flags = rec[1];
         if flags & !FLAG_ZSTD != 0 {
             return Err(Error::Unsupported("pack header: unknown blob flags".into()));
         }
-        let id = d.id()?;
-        let length = d.u32()?;
-        let raw_len = d.u32()?;
+        let id = Id(rec[2..34].try_into().unwrap());
+        let length = u32::from_le_bytes(rec[34..38].try_into().unwrap());
+        let raw_len = u32::from_le_bytes(rec[38..42].try_into().unwrap());
         let offset = u32::try_from(off).map_err(|_| Error::Corrupt("pack header: offset overflow".into()))?;
         if offset.checked_add(length).is_none() {
             return Err(Error::Corrupt("pack header: blob range overflow".into()));
@@ -125,7 +154,6 @@ pub(crate) fn decode_pack_header(key: &MasterKey, sealed: &[u8], data_len: u64) 
         off = off.checked_add(length as u64).ok_or_else(|| Error::Corrupt("pack header: length overflow".into()))?;
         out.push(PackEntry { id, kind, offset, length, raw_len, compressed: flags & FLAG_ZSTD != 0 });
     }
-    d.finish()?;
     if off != data_len {
         return Err(Error::Corrupt("pack header does not cover the pack".into()));
     }
@@ -150,7 +178,8 @@ const INDEX_VERSION: u16 = 1;
 pub(crate) const INDEX_AAD: &[u8] = b"aftercare/index";
 
 pub(crate) fn encode_index(packs: &[(Id, Vec<PackEntry>)]) -> Vec<u8> {
-    let mut e = Enc::new(INDEX_MAGIC, INDEX_VERSION);
+    let cap: usize = 10 + packs.iter().map(|(_, es)| 36 + es.len() * 46).sum::<usize>();
+    let mut e = Enc::with_capacity(INDEX_MAGIC, INDEX_VERSION, cap);
     e.u32(packs.len() as u32);
     for (pack, entries) in packs {
         e.id(pack);
@@ -174,17 +203,18 @@ pub(crate) fn decode_index(plain: &[u8]) -> Result<Vec<(Id, Vec<PackEntry>)>, Er
     for _ in 0..np {
         let pack = d.id()?;
         let n = d.count(46)?;
+        let raw = d.take(n * 46)?;
         let mut entries = Vec::with_capacity(n.min(MAX_PREALLOC));
-        for _ in 0..n {
-            let kind = BlobKind::from_code(d.u8()?)?;
-            let flags = d.u8()?;
+        for rec in raw.chunks_exact(46) {
+            let kind = BlobKind::from_code(rec[0])?;
+            let flags = rec[1];
             if flags & !FLAG_ZSTD != 0 {
                 return Err(Error::Unsupported("index: unknown blob flags".into()));
             }
-            let id = d.id()?;
-            let offset = d.u32()?;
-            let length = d.u32()?;
-            let raw_len = d.u32()?;
+            let id = Id(rec[2..34].try_into().unwrap());
+            let offset = u32::from_le_bytes(rec[34..38].try_into().unwrap());
+            let length = u32::from_le_bytes(rec[38..42].try_into().unwrap());
+            let raw_len = u32::from_le_bytes(rec[42..46].try_into().unwrap());
             if offset.checked_add(length).is_none() {
                 return Err(Error::Corrupt("index: blob range overflow".into()));
             }
@@ -223,7 +253,7 @@ pub struct Config {
 
 impl Config {
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut e = Enc::new(CONFIG_MAGIC, CONFIG_VERSION);
+        let mut e = Enc::with_capacity(CONFIG_MAGIC, CONFIG_VERSION, 6 + 32 + 12 + 8 + 4 + 1);
         e.id(&self.id);
         e.u32(self.chunker.min);
         e.u32(self.chunker.avg);
@@ -265,7 +295,7 @@ pub struct Lock {
 
 impl Lock {
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut e = Enc::new(LOCK_MAGIC, LOCK_VERSION);
+        let mut e = Enc::with_capacity(LOCK_MAGIC, LOCK_VERSION, 6 + 1 + 4 + self.host.len() + 12);
         e.u8(self.exclusive as u8);
         e.str(&self.host);
         e.i64(self.time.secs);

@@ -54,6 +54,9 @@ impl WaveformBin {
         if bins.is_empty() {
             return Self::default();
         }
+        if bins.len() == 1 {
+            return bins[0];
+        }
 
         let mut min_l = bins[0].min_left;
         let mut max_l = bins[0].max_left;
@@ -227,11 +230,130 @@ impl WaveformMipmap {
 
     /// Feeds an interleaved block of frames.
     pub fn feed_block(&mut self, samples: &[f32]) {
+        const L0: usize = LEVEL_SIZES[0];
         let ch = self.channels as usize;
-        let mut i = 0;
-        while i + ch <= samples.len() {
-            self.feed_frame(&samples[i..i + ch]);
-            i += ch;
+        let total_block_frames = samples.len() / ch;
+        if total_block_frames == 0 {
+            return;
+        }
+
+        // Pre-reserve Level 0 bins to avoid incremental reallocations on large blocks.
+        let new_bins = (self.accum.count + total_block_frames) / L0;
+        if new_bins > 0 {
+            let _ = self.levels[0].try_reserve(new_bins);
+        }
+
+        let mut frame_idx = 0usize;
+
+        // 1. Finish any partially filled accumulator bin first.
+        if self.accum.count > 0 {
+            let need = (L0 - self.accum.count).min(total_block_frames);
+            if ch == 1 {
+                for &raw in &samples[..need] {
+                    let v = if raw.is_finite() { raw } else { 0.0 };
+                    self.accum.push(v, v);
+                }
+            } else {
+                for pair in samples[..need * 2].chunks_exact(2) {
+                    let l = if pair[0].is_finite() { pair[0] } else { 0.0 };
+                    let r = if pair[1].is_finite() { pair[1] } else { l };
+                    self.accum.push(l, r);
+                }
+            }
+            self.total_frames += need;
+            frame_idx = need;
+            if self.accum.count >= L0 {
+                let bin = self.accum.to_bin();
+                self.accum.reset();
+                self.push_level0_bin(bin);
+            }
+        }
+
+        // 2. Process full 64-frame chunks directly in registers (no per-sample branch).
+        const INV_L0: f64 = 1.0 / (L0 as f64);
+        if ch == 1 {
+            let full_frames = ((total_block_frames - frame_idx) / L0) * L0;
+            let end_full = frame_idx + full_frames;
+            for chunk in samples[frame_idx..end_full].chunks_exact(L0) {
+                let first = if chunk[0].is_finite() { chunk[0] } else { 0.0 };
+                let mut min_v = first;
+                let mut max_v = first;
+                let mut sum_sq = (first as f64) * (first as f64);
+                for &raw in &chunk[1..] {
+                    let v = if raw.is_finite() { raw } else { 0.0 };
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
+                    let v64 = v as f64;
+                    sum_sq += v64 * v64;
+                }
+                let rms = libm::sqrt(sum_sq * INV_L0) as f32;
+                self.push_level0_bin(WaveformBin {
+                    min_left: min_v,
+                    max_left: max_v,
+                    rms_left: rms,
+                    min_right: min_v,
+                    max_right: max_v,
+                    rms_right: rms,
+                });
+            }
+            self.total_frames += full_frames;
+            frame_idx = end_full;
+
+            // 3. Trailing partial frames.
+            for &raw in &samples[frame_idx..total_block_frames] {
+                let v = if raw.is_finite() { raw } else { 0.0 };
+                self.accum.push(v, v);
+            }
+            self.total_frames += total_block_frames - frame_idx;
+        } else {
+            let full_frames = ((total_block_frames - frame_idx) / L0) * L0;
+            let end_full = frame_idx + full_frames;
+            for chunk in samples[frame_idx * 2..end_full * 2].chunks_exact(L0 * 2) {
+                let l0 = if chunk[0].is_finite() { chunk[0] } else { 0.0 };
+                let r0 = if chunk[1].is_finite() { chunk[1] } else { l0 };
+                let mut min_l = l0;
+                let mut max_l = l0;
+                let mut sum_sq_l = (l0 as f64) * (l0 as f64);
+                let mut min_r = r0;
+                let mut max_r = r0;
+                let mut sum_sq_r = (r0 as f64) * (r0 as f64);
+                for pair in chunk[2..].chunks_exact(2) {
+                    let l = if pair[0].is_finite() { pair[0] } else { 0.0 };
+                    let r = if pair[1].is_finite() { pair[1] } else { l };
+                    if l < min_l { min_l = l; }
+                    if l > max_l { max_l = l; }
+                    if r < min_r { min_r = r; }
+                    if r > max_r { max_r = r; }
+                    let l64 = l as f64;
+                    let r64 = r as f64;
+                    sum_sq_l += l64 * l64;
+                    sum_sq_r += r64 * r64;
+                }
+                let rms_l = libm::sqrt(sum_sq_l * INV_L0) as f32;
+                let rms_r = libm::sqrt(sum_sq_r * INV_L0) as f32;
+                self.push_level0_bin(WaveformBin {
+                    min_left: min_l,
+                    max_left: max_l,
+                    rms_left: rms_l,
+                    min_right: min_r,
+                    max_right: max_r,
+                    rms_right: rms_r,
+                });
+            }
+            self.total_frames += full_frames;
+            frame_idx = end_full;
+
+            // 3. Trailing partial frames.
+            for pair in samples[frame_idx * 2..total_block_frames * 2].chunks_exact(2) {
+                let l = if pair[0].is_finite() { pair[0] } else { 0.0 };
+                let r = if pair[1].is_finite() { pair[1] } else { l };
+                self.accum.push(l, r);
+            }
+            self.total_frames += total_block_frames - frame_idx;
         }
     }
 
@@ -314,7 +436,7 @@ impl WaveformMipmap {
 
             if bin_start_idx < bins.len() {
                 let actual_end = bin_end_idx.min(bins.len());
-                if actual_end > bin_start_idx {
+                if actual_end > bin_start_idx + 1 {
                     result.push(WaveformBin::combine(&bins[bin_start_idx..actual_end]));
                 } else {
                     result.push(bins[bin_start_idx]);
