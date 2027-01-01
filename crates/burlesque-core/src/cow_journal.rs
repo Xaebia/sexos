@@ -6,7 +6,8 @@
 //! Architecture:
 //! - Every [`Slide`] and [`DeckHeader`] is deterministically encoded into a
 //!   canonical binary representation and addressed by [`ContentDigest`]
-//!   (BLAKE3-256 + FNV-1a-64).
+//!   (BLAKE3-256 + FNV-1a-64), computed via zero-allocation streaming hashing
+//!   without materializing temporary buffers for unchanged slides.
 //! - Unmodified slides are shared structurally via `Arc<Slide>` and referenced
 //!   by digest; editing 1 slide in an N-slide deck appends only that single
 //!   slide's delta rather than re-serializing all N slides.
@@ -50,6 +51,7 @@ const WAL_FRAME_HEADER_LEN: usize = 16; // magic(4) + tx_id(8) + payload_len(4)
 const WAL_FRAME_TRAILER_LEN: usize = 44; // blake3(32) + fnv64(8) + sentinel(4)
 const MAX_DECODE_ITEMS: usize = 1_000_000;
 const MAX_IMAGE_PIXELS: usize = 16_777_216; // 4096x4096 safety cap
+const CHECKPOINT_STRIDE: usize = 16;
 
 /// Deck-level metadata, aspect ratio, and theme bundled for CoW header hashing.
 #[derive(Clone, Debug, PartialEq)]
@@ -246,10 +248,13 @@ impl MaterializedState {
 /// Incremental Copy-on-Write slide-delta journal with BLAKE3 + FNV-1a content hashing.
 #[derive(Clone, Debug)]
 pub struct CoWSlideJournal {
-    header_blobs: BTreeMap<ContentDigest, (Arc<DeckHeader>, Vec<u8>)>,
-    slide_blobs: BTreeMap<ContentDigest, (Arc<Slide>, Vec<u8>)>,
+    header_blobs: BTreeMap<ContentDigest, Arc<DeckHeader>>,
+    slide_blobs: BTreeMap<ContentDigest, Arc<Slide>>,
     commits: Vec<JournalCommitRecord>,
     wal_frames: Vec<Vec<u8>>,
+    /// Periodic checkpoints `(commit_idx, state)` every `CHECKPOINT_STRIDE` commits
+    /// for O(1)/O(stride) historical checkout and rollback.
+    checkpoints: Vec<(usize, MaterializedState)>,
     head_state: MaterializedState,
     dedup_hits: u64,
 }
@@ -262,6 +267,7 @@ impl CoWSlideJournal {
             slide_blobs: BTreeMap::new(),
             commits: Vec::new(),
             wal_frames: Vec::new(),
+            checkpoints: Vec::new(),
             head_state: MaterializedState::empty(),
             dedup_hits: 0,
         }
@@ -274,27 +280,41 @@ impl CoWSlideJournal {
         Ok(journal)
     }
 
-    /// Compute the deterministic BLAKE3 + FNV-1a [`ContentDigest`] of a single [`Slide`].
+    /// Compute the deterministic BLAKE3 + FNV-1a [`ContentDigest`] of a single [`Slide`]
+    /// without heap allocation.
     pub fn hash_slide(slide: &Slide) -> ContentDigest {
-        let encoded = encode_slide(slide);
-        ContentDigest::hash_bytes(&encoded)
+        let mut w = DigestWriter::new();
+        write_slide_fields(&mut w, slide);
+        w.finalize()
     }
 
-    /// Compute the deterministic BLAKE3 + FNV-1a [`ContentDigest`] of a [`DeckHeader`].
+    /// Compute the deterministic BLAKE3 + FNV-1a [`ContentDigest`] of a [`DeckHeader`]
+    /// without heap allocation.
     pub fn hash_header(header: &DeckHeader) -> ContentDigest {
-        let encoded = encode_deck_header(header);
-        ContentDigest::hash_bytes(&encoded)
+        let mut w = DigestWriter::new();
+        write_deck_header_parts(&mut w, &header.metadata, header.aspect_ratio, &header.theme);
+        w.finalize()
     }
 
-    /// Compute the deterministic aggregate BLAKE3 + FNV-1a [`ContentDigest`] of an entire [`Deck`].
+    /// Compute the deterministic aggregate BLAKE3 + FNV-1a [`ContentDigest`] of an entire [`Deck`]
+    /// without heap allocation.
     pub fn hash_deck(deck: &Deck) -> ContentDigest {
-        let header_digest = Self::hash_header(&DeckHeader::from_deck(deck));
-        let slide_entries: Vec<(u64, ContentDigest)> = deck
-            .slides
-            .iter()
-            .map(|s| (s.id, Self::hash_slide(s)))
-            .collect();
-        compute_state_hash(header_digest, &slide_entries)
+        let header_digest = hash_deck_header_ref(deck);
+        let mut b3 = Blake3Hasher::new();
+        let mut fnv = Fnv1a64Hasher::new();
+        hash_state_prefix(&mut b3, &mut fnv, header_digest, deck.slides.len() as u32);
+        for slide in &deck.slides {
+            let idb = slide.id.to_le_bytes();
+            let db = Self::hash_slide(slide).to_bytes();
+            b3.update(&idb);
+            b3.update(&db);
+            fnv.update(&idb);
+            fnv.update(&db);
+        }
+        ContentDigest {
+            blake3: b3.finalize(),
+            fnv64: fnv.finalize(),
+        }
     }
 
     /// Latest committed transaction ID (`0` if empty).
@@ -324,7 +344,7 @@ impl CoWSlideJournal {
     /// Look up a structurally shared `Arc<Slide>` by its [`ContentDigest`].
     #[inline]
     pub fn get_slide_blob(&self, digest: &ContentDigest) -> Option<Arc<Slide>> {
-        self.slide_blobs.get(digest).map(|(s, _)| Arc::clone(s))
+        self.slide_blobs.get(digest).map(Arc::clone)
     }
 
     /// Look up the live `(slide_id, ContentDigest)` directory at head.
@@ -387,20 +407,107 @@ impl CoWSlideJournal {
         deck: &Deck,
         timestamp_us: u64,
     ) -> Result<CommitReceipt, JournalError> {
-        let header = DeckHeader::from_deck(deck);
-        let header_bytes = encode_deck_header(&header);
-        let header_digest = ContentDigest::hash_bytes(&header_bytes);
+        let header_unchanged = !self.commits.is_empty()
+            && self
+                .header_blobs
+                .get(&self.head_state.header_digest)
+                .is_some_and(|old_hdr| header_canon_eq(old_hdr, deck));
+        let header_digest = if header_unchanged {
+            self.head_state.header_digest
+        } else {
+            hash_deck_header_ref(deck)
+        };
 
-        let mut new_entries: Vec<(u64, ContentDigest, Vec<u8>, &Slide)> =
-            Vec::with_capacity(deck.slides.len());
-        for slide in &deck.slides {
-            let encoded = encode_slide(slide);
-            let digest = ContentDigest::hash_bytes(&encoded);
-            new_entries.push((slide.id, digest, encoded, slide));
+        // Fast check: are the slide IDs identical and in the exact same order?
+        let same_ids_and_order = !self.commits.is_empty()
+            && deck.slides.len() == self.head_state.slides.len()
+            && deck
+                .slides
+                .iter()
+                .zip(&self.head_state.slides)
+                .all(|(s, &(oid, _))| s.id == oid);
+
+        let mut new_order_pairs: Vec<(u64, ContentDigest)> = Vec::with_capacity(deck.slides.len());
+        let mut any_slide_changed = false;
+        let mut cached_old_sorted: Vec<(u64, ContentDigest)> = Vec::new();
+        let mut cached_new_ids_sorted: Vec<u64> = Vec::new();
+
+        if same_ids_and_order {
+            // Structural CoW fast path: compare each slide against the committed Arc<Slide>
+            // before falling back to streaming BLAKE3 + FNV-1a hashing.
+            for (slide, &(old_id, old_digest)) in
+                deck.slides.iter().zip(&self.head_state.slides)
+            {
+                let digest = if self
+                    .slide_blobs
+                    .get(&old_digest)
+                    .is_some_and(|old_sl| slide_canon_eq(slide, old_sl))
+                {
+                    old_digest
+                } else {
+                    let d = Self::hash_slide(slide);
+                    if d != old_digest {
+                        any_slide_changed = true;
+                    }
+                    d
+                };
+                new_order_pairs.push((old_id, digest));
+            }
+
+            // O(1) no-op exit without recomputing state hash or allocating ops.
+            if header_unchanged && !any_slide_changed {
+                return Ok(CommitReceipt {
+                    tx_id: self.head_tx_id(),
+                    changed_slides: 0,
+                    deduplicated_slides: deck.slides.len(),
+                    delta_bytes: 0,
+                    new_state_hash: self.head_state.state_hash,
+                    skipped_noop: true,
+                });
+            }
+        } else {
+            // Validate slide ID uniqueness before hashing or mutating state,
+            // preventing un-replayable duplicate PutSlide records from entering the journal.
+            if deck.slides.len() > 1 {
+                cached_new_ids_sorted = deck.slides.iter().map(|s| s.id).collect();
+                cached_new_ids_sorted.sort_unstable();
+                if cached_new_ids_sorted.windows(2).any(|w| w[0] == w[1]) {
+                    return Err(JournalError::CorruptRecord);
+                }
+            } else if let Some(s) = deck.slides.first() {
+                cached_new_ids_sorted.push(s.id);
+            }
+
+            if !self.commits.is_empty() {
+                cached_old_sorted = self.head_state.slides.clone();
+                cached_old_sorted.sort_unstable_by_key(|&(id, _)| id);
+            }
+
+            for slide in &deck.slides {
+                let digest = if !cached_old_sorted.is_empty() {
+                    if let Ok(idx) =
+                        cached_old_sorted.binary_search_by_key(&slide.id, |&(id, _)| id)
+                    {
+                        let old_digest = cached_old_sorted[idx].1;
+                        if self
+                            .slide_blobs
+                            .get(&old_digest)
+                            .is_some_and(|old_sl| slide_canon_eq(slide, old_sl))
+                        {
+                            old_digest
+                        } else {
+                            Self::hash_slide(slide)
+                        }
+                    } else {
+                        Self::hash_slide(slide)
+                    }
+                } else {
+                    Self::hash_slide(slide)
+                };
+                new_order_pairs.push((slide.id, digest));
+            }
         }
 
-        let new_order_pairs: Vec<(u64, ContentDigest)> =
-            new_entries.iter().map(|(id, d, _, _)| (*id, *d)).collect();
         let new_state_hash = compute_state_hash(header_digest, &new_order_pairs);
 
         // No-op detection: skip WAL append when deck state is identical.
@@ -416,17 +523,20 @@ impl CoWSlideJournal {
         }
 
         let mut ops: Vec<SlideDeltaOp> = Vec::new();
-        let mut new_header_to_store: Option<(ContentDigest, DeckHeader, Vec<u8>)> = None;
-        let mut new_slides_to_store: Vec<(ContentDigest, Slide, Vec<u8>)> = Vec::new();
+        let mut new_header_to_store: Option<(ContentDigest, DeckHeader)> = None;
+        let mut new_slides_to_store: Vec<(ContentDigest, Slide)> = Vec::new();
         let mut staged_slide_digests: BTreeSet<ContentDigest> = BTreeSet::new();
+        let mut local_dedup_hits = 0u64;
 
-        // 1. Header delta
+        // 1. Header delta (only clone DeckHeader & encode if changed and not already stored)
         if self.commits.is_empty() || header_digest != self.head_state.header_digest {
             let encoded_header = if self.header_blobs.contains_key(&header_digest) {
-                self.dedup_hits += 1;
+                local_dedup_hits += 1;
                 None
             } else {
-                new_header_to_store = Some((header_digest, header, header_bytes.clone()));
+                let header = DeckHeader::from_deck(deck);
+                let header_bytes = encode_deck_header(&header);
+                new_header_to_store = Some((header_digest, header));
                 Some(header_bytes)
             };
             ops.push(SlideDeltaOp::UpdateDeckHeader {
@@ -435,46 +545,29 @@ impl CoWSlideJournal {
             });
         }
 
-        // Build lookup of old slides by slide_id
-        let mut old_by_id: BTreeMap<u64, ContentDigest> = BTreeMap::new();
-        for &(id, d) in &self.head_state.slides {
-            old_by_id.insert(id, d);
-        }
-        let new_ids_set: BTreeSet<u64> = new_entries.iter().map(|(id, _, _, _)| *id).collect();
-
-        // Simulate resulting slide order as we emit ops so we know whether ReorderSlides is needed.
-        let mut simulated_order: Vec<u64> = self.head_state.slides.iter().map(|(id, _)| *id).collect();
         let mut changed_slides = 0usize;
         let mut deduplicated_slides = 0usize;
 
-        // 2. Removed slides
-        for &(old_id, old_digest) in &self.head_state.slides {
-            if !new_ids_set.contains(&old_id) {
-                ops.push(SlideDeltaOp::RemoveSlide {
-                    slide_id: old_id,
-                    old_digest,
-                });
-                simulated_order.retain(|&x| x != old_id);
-                changed_slides += 1;
-            }
-        }
-
-        // 3. Added or replaced slides
-        for (slide_id, new_digest, encoded, slide_ref) in new_entries {
-            match old_by_id.get(&slide_id).copied() {
-                Some(old_digest) if old_digest == new_digest => {
-                    // Identical content: 100% CoW-shared, 0 bytes emitted!
+        if same_ids_and_order {
+            // Fast path: in-place edits (0 BTreeMap, 0 BTreeSet, 0 reorder simulation).
+            for ((slide, &(slide_id, new_digest)), &(_, old_digest)) in deck
+                .slides
+                .iter()
+                .zip(&new_order_pairs)
+                .zip(&self.head_state.slides)
+            {
+                if old_digest == new_digest {
                     deduplicated_slides += 1;
-                }
-                Some(old_digest) => {
+                } else {
                     let payload = if self.slide_blobs.contains_key(&new_digest)
                         || staged_slide_digests.contains(&new_digest)
                     {
-                        self.dedup_hits += 1;
+                        local_dedup_hits += 1;
                         None
                     } else {
                         staged_slide_digests.insert(new_digest);
-                        new_slides_to_store.push((new_digest, slide_ref.clone(), encoded.clone()));
+                        let encoded = encode_slide(slide);
+                        new_slides_to_store.push((new_digest, slide.clone()));
                         Some(encoded)
                     };
                     ops.push(SlideDeltaOp::ReplaceSlide {
@@ -485,58 +578,138 @@ impl CoWSlideJournal {
                     });
                     changed_slides += 1;
                 }
-                None => {
-                    let payload = if self.slide_blobs.contains_key(&new_digest)
-                        || staged_slide_digests.contains(&new_digest)
-                    {
-                        self.dedup_hits += 1;
-                        None
-                    } else {
-                        staged_slide_digests.insert(new_digest);
-                        new_slides_to_store.push((new_digest, slide_ref.clone(), encoded.clone()));
-                        Some(encoded)
-                    };
-                    ops.push(SlideDeltaOp::PutSlide {
-                        slide_id,
-                        digest: new_digest,
-                        encoded_slide: payload,
+            }
+        } else if self.commits.is_empty() {
+            // Fast genesis path: all slides are new PutSlide in exact order
+            ops.reserve(deck.slides.len());
+            new_slides_to_store.reserve(deck.slides.len());
+            for (slide, &(slide_id, new_digest)) in deck.slides.iter().zip(&new_order_pairs) {
+                let payload = if self.slide_blobs.contains_key(&new_digest)
+                    || staged_slide_digests.contains(&new_digest)
+                {
+                    local_dedup_hits += 1;
+                    None
+                } else {
+                    staged_slide_digests.insert(new_digest);
+                    let encoded = encode_slide(slide);
+                    new_slides_to_store.push((new_digest, slide.clone()));
+                    Some(encoded)
+                };
+                ops.push(SlideDeltaOp::PutSlide {
+                    slide_id,
+                    digest: new_digest,
+                    encoded_slide: payload,
+                });
+                changed_slides += 1;
+            }
+        } else {
+            // General path: reuse sorted ID vectors already built above.
+            let old_sorted = &cached_old_sorted;
+            let new_ids_sorted = &cached_new_ids_sorted;
+
+            // 2. Removed slides + single-pass simulated_order construction (O(N log N), not O(N^2))
+            let mut simulated_order: Vec<u64> = Vec::with_capacity(new_order_pairs.len());
+            for &(old_id, old_digest) in &self.head_state.slides {
+                if new_ids_sorted.binary_search(&old_id).is_err() {
+                    ops.push(SlideDeltaOp::RemoveSlide {
+                        slide_id: old_id,
+                        old_digest,
                     });
-                    simulated_order.push(slide_id);
                     changed_slides += 1;
+                } else {
+                    simulated_order.push(old_id);
                 }
             }
-        }
 
-        // 4. Reorder if needed
-        let target_order: Vec<u64> = new_order_pairs.iter().map(|(id, _)| *id).collect();
-        if simulated_order != target_order {
-            ops.push(SlideDeltaOp::ReorderSlides {
-                slide_ids: target_order,
-            });
+            // 3. Added or replaced slides
+            for (slide, &(slide_id, new_digest)) in deck.slides.iter().zip(&new_order_pairs) {
+                match old_sorted
+                    .binary_search_by_key(&slide_id, |&(id, _)| id)
+                    .ok()
+                    .map(|idx| old_sorted[idx].1)
+                {
+                    Some(old_digest) if old_digest == new_digest => {
+                        deduplicated_slides += 1;
+                    }
+                    Some(old_digest) => {
+                        let payload = if self.slide_blobs.contains_key(&new_digest)
+                            || staged_slide_digests.contains(&new_digest)
+                        {
+                            local_dedup_hits += 1;
+                            None
+                        } else {
+                            staged_slide_digests.insert(new_digest);
+                            let encoded = encode_slide(slide);
+                            new_slides_to_store.push((new_digest, slide.clone()));
+                            Some(encoded)
+                        };
+                        ops.push(SlideDeltaOp::ReplaceSlide {
+                            slide_id,
+                            old_digest,
+                            new_digest,
+                            encoded_slide: payload,
+                        });
+                        changed_slides += 1;
+                    }
+                    None => {
+                        let payload = if self.slide_blobs.contains_key(&new_digest)
+                            || staged_slide_digests.contains(&new_digest)
+                        {
+                            local_dedup_hits += 1;
+                            None
+                        } else {
+                            staged_slide_digests.insert(new_digest);
+                            let encoded = encode_slide(slide);
+                            new_slides_to_store.push((new_digest, slide.clone()));
+                            Some(encoded)
+                        };
+                        ops.push(SlideDeltaOp::PutSlide {
+                            slide_id,
+                            digest: new_digest,
+                            encoded_slide: payload,
+                        });
+                        simulated_order.push(slide_id);
+                        changed_slides += 1;
+                    }
+                }
+            }
+
+            // 4. Reorder if needed
+            let needs_reorder = simulated_order.len() != new_order_pairs.len()
+                || simulated_order
+                    .iter()
+                    .zip(&new_order_pairs)
+                    .any(|(&sim_id, &(tgt_id, _))| sim_id != tgt_id);
+            if needs_reorder {
+                let target_order: Vec<u64> =
+                    new_order_pairs.iter().map(|&(id, _)| id).collect();
+                ops.push(SlideDeltaOp::ReorderSlides {
+                    slide_ids: target_order,
+                });
+            }
         }
 
         let parent_tx_id = self.head_tx_id();
         let parent_state_hash = self.head_state.state_hash;
         let tx_id = parent_tx_id + 1;
 
-        let payload_bytes = encode_commit_payload(
+        let (wal_frame, record_hash) = encode_framed_commit(
             tx_id,
             timestamp_us,
             parent_tx_id,
             parent_state_hash,
             new_state_hash,
             &ops,
-        );
-        let record_hash = ContentDigest::hash_bytes(&payload_bytes);
-        let wal_frame = frame_wal_record(tx_id, &payload_bytes, record_hash);
+        )?;
         let delta_bytes = wal_frame.len();
 
         // Commit blobs and record atomically.
-        if let Some((d, hdr, raw)) = new_header_to_store {
-            self.header_blobs.insert(d, (Arc::new(hdr), raw));
+        self.dedup_hits += local_dedup_hits;
+        if let Some((d, hdr)) = new_header_to_store {
+            self.header_blobs.insert(d, Arc::new(hdr));
         }
-        for (d, sl, raw) in new_slides_to_store {
-            self.slide_blobs.insert(d, (Arc::new(sl), raw));
+        for (d, sl) in new_slides_to_store {
+            self.slide_blobs.insert(d, Arc::new(sl));
         }
 
         let record = JournalCommitRecord {
@@ -548,6 +721,7 @@ impl CoWSlideJournal {
             ops,
             record_hash,
         };
+        let commit_idx = self.commits.len();
         self.commits.push(record);
         self.wal_frames.push(wal_frame);
         self.head_state = MaterializedState {
@@ -555,6 +729,9 @@ impl CoWSlideJournal {
             slides: new_order_pairs,
             state_hash: new_state_hash,
         };
+        if commit_idx % CHECKPOINT_STRIDE == 0 {
+            self.checkpoints.push((commit_idx, self.head_state.clone()));
+        }
 
         Ok(CommitReceipt {
             tx_id,
@@ -569,41 +746,30 @@ impl CoWSlideJournal {
     /// Replay all committed deltas from genesis (`tx 1`) through head,
     /// verifying every hash-chain link and returning the reconstructed [`Deck`].
     pub fn replay_all(&self) -> Result<Deck, JournalError> {
-        let head = self.head_tx_id();
-        if head == 0 {
+        if self.commits.is_empty() {
             return Err(JournalError::EmptyJournal);
         }
-        self.checkout_tx(head)
+        self.verify_chain_links(self.commits.len() - 1)?;
+        self.materialize_state(&self.head_state)
     }
 
     /// Non-destructively reconstruct the exact historical [`Deck`] at `target_tx_id`
-    /// by replaying and verifying the hash chain from tx 1 through `target_tx_id`.
+    /// by verifying the hash chain from tx 1 through `target_tx_id`.
     pub fn checkout_tx(&self, target_tx_id: u64) -> Result<Deck, JournalError> {
         if self.commits.is_empty() {
             return Err(JournalError::EmptyJournal);
         }
         let target_pos = self
-            .commits
-            .binary_search_by_key(&target_tx_id, |c| c.tx_id)
-            .map_err(|_| JournalError::UnknownTransaction(target_tx_id))?;
+            .find_commit_pos(target_tx_id)
+            .ok_or(JournalError::UnknownTransaction(target_tx_id))?;
 
-        let mut state = MaterializedState::empty();
-        let mut expected_parent_tx = 0u64;
-        let mut expected_parent_hash = ContentDigest::ZERO;
+        self.verify_chain_links(target_pos)?;
 
-        for rec in &self.commits[..=target_pos] {
-            if rec.parent_tx_id != expected_parent_tx || rec.parent_state_hash != expected_parent_hash
-            {
-                return Err(JournalError::ChainMismatch { tx_id: rec.tx_id });
-            }
-            apply_ops_readonly(&mut state, &rec.ops, &self.header_blobs, &self.slide_blobs)?;
-            if state.state_hash != rec.new_state_hash {
-                return Err(JournalError::ChainMismatch { tx_id: rec.tx_id });
-            }
-            expected_parent_tx = rec.tx_id;
-            expected_parent_hash = rec.new_state_hash;
+        if target_pos + 1 == self.commits.len() {
+            return self.materialize_state(&self.head_state);
         }
 
+        let state = self.reconstruct_state_at(target_pos)?;
         self.materialize_state(&state)
     }
 
@@ -613,34 +779,22 @@ impl CoWSlideJournal {
         if self.commits.is_empty() {
             return Err(JournalError::EmptyJournal);
         }
-        let Ok(target_pos) = self
-            .commits
-            .binary_search_by_key(&target_tx_id, |c| c.tx_id)
-        else {
+        let Some(target_pos) = self.find_commit_pos(target_tx_id) else {
             return Err(JournalError::InvalidRollbackTarget(target_tx_id));
         };
 
-        // Recompute & verify the target state before mutating.
-        let mut state = MaterializedState::empty();
-        let mut expected_parent_tx = 0u64;
-        let mut expected_parent_hash = ContentDigest::ZERO;
+        self.verify_chain_links(target_pos)?;
 
-        for rec in &self.commits[..=target_pos] {
-            if rec.parent_tx_id != expected_parent_tx || rec.parent_state_hash != expected_parent_hash
-            {
-                return Err(JournalError::ChainMismatch { tx_id: rec.tx_id });
-            }
-            apply_ops_readonly(&mut state, &rec.ops, &self.header_blobs, &self.slide_blobs)?;
-            if state.state_hash != rec.new_state_hash {
-                return Err(JournalError::ChainMismatch { tx_id: rec.tx_id });
-            }
-            expected_parent_tx = rec.tx_id;
-            expected_parent_hash = rec.new_state_hash;
-        }
+        let state = if target_pos + 1 == self.commits.len() {
+            self.head_state.clone()
+        } else {
+            self.reconstruct_state_at(target_pos)?
+        };
 
         let deck = self.materialize_state(&state)?;
         self.commits.truncate(target_pos + 1);
         self.wal_frames.truncate(target_pos + 1);
+        self.checkpoints.retain(|&(idx, _)| idx <= target_pos);
         self.head_state = state;
         Ok(deck)
     }
@@ -651,21 +805,103 @@ impl CoWSlideJournal {
         if self.commits.is_empty() {
             return Err(JournalError::EmptyJournal);
         }
-        let live_deck = self.materialize_state(&self.head_state)?;
-        let expected_hash = self.head_state.state_hash;
 
-        let mut compacted = Self::new();
-        let receipt = compacted.commit_deck(&live_deck, timestamp_us)?;
-        debug_assert_eq!(receipt.new_state_hash, expected_hash);
+        let header_digest = self.head_state.header_digest;
+        let header_arc = self
+            .header_blobs
+            .get(&header_digest)
+            .map(Arc::clone)
+            .ok_or(JournalError::MissingBlob)?;
 
-        *self = compacted;
-        Ok(receipt)
+        let header_bytes = encode_deck_header(&header_arc);
+        let mut ops: Vec<SlideDeltaOp> = Vec::with_capacity(1 + self.head_state.slides.len());
+        ops.push(SlideDeltaOp::UpdateDeckHeader {
+            header_digest,
+            encoded_header: Some(header_bytes),
+        });
+
+        let mut new_header_blobs: BTreeMap<ContentDigest, Arc<DeckHeader>> = BTreeMap::new();
+        new_header_blobs.insert(header_digest, header_arc);
+
+        let mut new_slide_blobs: BTreeMap<ContentDigest, Arc<Slide>> = BTreeMap::new();
+        let mut local_dedup_hits = 0u64;
+
+        for &(slide_id, digest) in &self.head_state.slides {
+            let payload = if new_slide_blobs.contains_key(&digest) {
+                local_dedup_hits += 1;
+                None
+            } else {
+                let slide_arc = self
+                    .slide_blobs
+                    .get(&digest)
+                    .map(Arc::clone)
+                    .ok_or(JournalError::MissingBlob)?;
+                let encoded = encode_slide(&slide_arc);
+                new_slide_blobs.insert(digest, slide_arc);
+                Some(encoded)
+            };
+            ops.push(SlideDeltaOp::PutSlide {
+                slide_id,
+                digest,
+                encoded_slide: payload,
+            });
+        }
+
+        let new_state_hash = self.head_state.state_hash;
+        let tx_id = 1u64;
+        let (wal_frame, record_hash) = encode_framed_commit(
+            tx_id,
+            timestamp_us,
+            0,
+            ContentDigest::ZERO,
+            new_state_hash,
+            &ops,
+        )?;
+        let delta_bytes = wal_frame.len();
+        let changed_slides = self.head_state.slides.len();
+
+        let new_head_state = MaterializedState {
+            header_digest,
+            slides: self.head_state.slides.clone(),
+            state_hash: new_state_hash,
+        };
+        let record = JournalCommitRecord {
+            tx_id,
+            timestamp_us,
+            parent_tx_id: 0,
+            parent_state_hash: ContentDigest::ZERO,
+            new_state_hash,
+            ops,
+            record_hash,
+        };
+
+        let mut checkpoints = Vec::with_capacity(1);
+        checkpoints.push((0, new_head_state.clone()));
+
+        *self = Self {
+            header_blobs: new_header_blobs,
+            slide_blobs: new_slide_blobs,
+            commits: alloc::vec![record],
+            wal_frames: alloc::vec![wal_frame],
+            checkpoints,
+            head_state: new_head_state,
+            dedup_hits: local_dedup_hits,
+        };
+
+        Ok(CommitReceipt {
+            tx_id,
+            changed_slides,
+            deduplicated_slides: 0,
+            delta_bytes,
+            new_state_hash,
+            skipped_noop: false,
+        })
     }
 
     /// Return the raw WAL frame bytes for a single committed `tx_id`
     /// (for O(delta) append-only persistence to SexOS `sexstore` / block logs).
     pub fn append_record_wal_bytes(&self, tx_id: u64) -> Option<&[u8]> {
-        let pos = self.commits.binary_search_by_key(&tx_id, |c| c.tx_id).ok()?;
+        let pos = self.find_commit_pos(tx_id)?;
         self.wal_frames.get(pos).map(|v| v.as_slice())
     }
 
@@ -700,7 +936,73 @@ impl CoWSlideJournal {
         Self::parse_wal(bytes, true)
     }
 
-    fn parse_wal(bytes: &[u8], tolerate_torn_tail: bool) -> Result<(Self, RecoveryReport), JournalError> {
+    fn find_commit_pos(&self, tx_id: u64) -> Option<usize> {
+        if tx_id > 0 {
+            let guess = (tx_id - 1) as usize;
+            if let Some(c) = self.commits.get(guess) {
+                if c.tx_id == tx_id {
+                    return Some(guess);
+                }
+            }
+        }
+        self.commits.binary_search_by_key(&tx_id, |c| c.tx_id).ok()
+    }
+
+    fn verify_chain_links(&self, up_to_pos: usize) -> Result<(), JournalError> {
+        let mut expected_parent_tx = 0u64;
+        let mut expected_parent_hash = ContentDigest::ZERO;
+        for rec in &self.commits[..=up_to_pos] {
+            if rec.parent_tx_id != expected_parent_tx
+                || rec.parent_state_hash != expected_parent_hash
+            {
+                return Err(JournalError::ChainMismatch { tx_id: rec.tx_id });
+            }
+            expected_parent_tx = rec.tx_id;
+            expected_parent_hash = rec.new_state_hash;
+        }
+        Ok(())
+    }
+
+    fn reconstruct_state_at(&self, target_pos: usize) -> Result<MaterializedState, JournalError> {
+        // Start from nearest checkpoint <= target_pos to bound replay work to < CHECKPOINT_STRIDE commits.
+        let (mut state, start_pos) = match self
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|&&(idx, _)| idx <= target_pos)
+        {
+            Some((idx, ckpt)) => (ckpt.clone(), *idx + 1),
+            None => (MaterializedState::empty(), 0),
+        };
+
+        if start_pos > target_pos {
+            return Ok(state);
+        }
+
+        let mut slide_pos: BTreeMap<u64, usize> = BTreeMap::new();
+        for (i, &(id, _)) in state.slides.iter().enumerate() {
+            slide_pos.insert(id, i);
+        }
+
+        for rec in &self.commits[start_pos..=target_pos] {
+            apply_ops_readonly(
+                &mut state,
+                &mut slide_pos,
+                &rec.ops,
+                &self.header_blobs,
+                &self.slide_blobs,
+            )?;
+            if state.state_hash != rec.new_state_hash {
+                return Err(JournalError::ChainMismatch { tx_id: rec.tx_id });
+            }
+        }
+        Ok(state)
+    }
+
+    fn parse_wal(
+        bytes: &[u8],
+        tolerate_torn_tail: bool,
+    ) -> Result<(Self, RecoveryReport), JournalError> {
         if bytes.len() < WAL_HEADER_LEN {
             return Err(JournalError::InvalidWalHeader);
         }
@@ -713,6 +1015,7 @@ impl CoWSlideJournal {
         }
 
         let mut journal = Self::new();
+        let mut slide_pos: BTreeMap<u64, usize> = BTreeMap::new();
         let mut offset = WAL_HEADER_LEN;
         let mut expected_parent_tx = 0u64;
         let mut expected_parent_hash = ContentDigest::ZERO;
@@ -721,15 +1024,13 @@ impl CoWSlideJournal {
             let remaining = bytes.len() - offset;
             if remaining < WAL_FRAME_HEADER_LEN {
                 if tolerate_torn_tail {
-                    return Ok((
-                        journal.clone(),
-                        RecoveryReport {
-                            recovered_tx_id: journal.head_tx_id(),
-                            valid_records: journal.commits.len(),
-                            truncated_tail_bytes: remaining,
-                            torn_tail_discarded: true,
-                        },
-                    ));
+                    let report = RecoveryReport {
+                        recovered_tx_id: journal.head_tx_id(),
+                        valid_records: journal.commits.len(),
+                        truncated_tail_bytes: remaining,
+                        torn_tail_discarded: true,
+                    };
+                    return Ok((journal, report));
                 }
                 return Err(JournalError::CorruptRecord);
             }
@@ -759,15 +1060,13 @@ impl CoWSlideJournal {
 
             if frame_magic != WAL_FRAME_MAGIC {
                 if tolerate_torn_tail && !contains_later_frame_magic(&bytes[offset + 4..]) {
-                    return Ok((
-                        journal.clone(),
-                        RecoveryReport {
-                            recovered_tx_id: journal.head_tx_id(),
-                            valid_records: journal.commits.len(),
-                            truncated_tail_bytes: remaining,
-                            torn_tail_discarded: true,
-                        },
-                    ));
+                    let report = RecoveryReport {
+                        recovered_tx_id: journal.head_tx_id(),
+                        valid_records: journal.commits.len(),
+                        truncated_tail_bytes: remaining,
+                        torn_tail_discarded: true,
+                    };
+                    return Ok((journal, report));
                 }
                 return Err(JournalError::CorruptRecord);
             }
@@ -777,30 +1076,26 @@ impl CoWSlideJournal {
                 .and_then(|n| n.checked_add(WAL_FRAME_TRAILER_LEN))
             else {
                 if tolerate_torn_tail {
-                    return Ok((
-                        journal.clone(),
-                        RecoveryReport {
-                            recovered_tx_id: journal.head_tx_id(),
-                            valid_records: journal.commits.len(),
-                            truncated_tail_bytes: remaining,
-                            torn_tail_discarded: true,
-                        },
-                    ));
+                    let report = RecoveryReport {
+                        recovered_tx_id: journal.head_tx_id(),
+                        valid_records: journal.commits.len(),
+                        truncated_tail_bytes: remaining,
+                        torn_tail_discarded: true,
+                    };
+                    return Ok((journal, report));
                 }
                 return Err(JournalError::CorruptRecord);
             };
 
             if frame_total > remaining {
                 if tolerate_torn_tail {
-                    return Ok((
-                        journal.clone(),
-                        RecoveryReport {
-                            recovered_tx_id: journal.head_tx_id(),
-                            valid_records: journal.commits.len(),
-                            truncated_tail_bytes: remaining,
-                            torn_tail_discarded: true,
-                        },
-                    ));
+                    let report = RecoveryReport {
+                        recovered_tx_id: journal.head_tx_id(),
+                        valid_records: journal.commits.len(),
+                        truncated_tail_bytes: remaining,
+                        torn_tail_discarded: true,
+                    };
+                    return Ok((journal, report));
                 }
                 return Err(JournalError::CorruptRecord);
             }
@@ -837,15 +1132,13 @@ impl CoWSlideJournal {
 
             if sentinel != WAL_COMMIT_SENTINEL || computed_hash != stored_hash {
                 if tolerate_torn_tail && is_last_frame {
-                    return Ok((
-                        journal.clone(),
-                        RecoveryReport {
-                            recovered_tx_id: journal.head_tx_id(),
-                            valid_records: journal.commits.len(),
-                            truncated_tail_bytes: remaining,
-                            torn_tail_discarded: true,
-                        },
-                    ));
+                    let report = RecoveryReport {
+                        recovered_tx_id: journal.head_tx_id(),
+                        valid_records: journal.commits.len(),
+                        truncated_tail_bytes: remaining,
+                        torn_tail_discarded: true,
+                    };
+                    return Ok((journal, report));
                 }
                 return Err(JournalError::ChecksumMismatch { tx_id: frame_tx_id });
             }
@@ -860,25 +1153,30 @@ impl CoWSlideJournal {
                 return Err(JournalError::ChainMismatch { tx_id: record.tx_id });
             }
 
-            // Apply delta operations and populate CoW blob stores with digest checks.
-            let mut next_state = journal.head_state.clone();
+            // Apply delta operations in-place (on error, `journal` is dropped).
             apply_ops_mut(
-                &mut next_state,
+                &mut journal.head_state,
+                &mut slide_pos,
                 &record.ops,
                 &mut journal.header_blobs,
                 &mut journal.slide_blobs,
                 &mut journal.dedup_hits,
             )?;
-            if next_state.state_hash != record.new_state_hash {
+            if journal.head_state.state_hash != record.new_state_hash {
                 return Err(JournalError::ChainMismatch { tx_id: record.tx_id });
             }
 
             let raw_frame = bytes[offset..offset + frame_total].to_vec();
-            journal.head_state = next_state;
             expected_parent_tx = record.tx_id;
             expected_parent_hash = record.new_state_hash;
+            let commit_idx = journal.commits.len();
             journal.commits.push(record);
             journal.wal_frames.push(raw_frame);
+            if commit_idx % CHECKPOINT_STRIDE == 0 {
+                journal
+                    .checkpoints
+                    .push((commit_idx, journal.head_state.clone()));
+            }
             offset += frame_total;
         }
 
@@ -892,14 +1190,15 @@ impl CoWSlideJournal {
     }
 
     fn materialize_state(&self, state: &MaterializedState) -> Result<Deck, JournalError> {
-        let (header, _) = self
+        let header = self
             .header_blobs
             .get(&state.header_digest)
             .ok_or(JournalError::MissingBlob)?;
         let mut deck = Deck::new(header.aspect_ratio).with_theme(header.theme.clone());
         deck.metadata = header.metadata.clone();
+        deck.slides.reserve(state.slides.len());
         for &(_, digest) in &state.slides {
-            let (slide, _) = self
+            let slide = self
                 .slide_blobs
                 .get(&digest)
                 .ok_or(JournalError::MissingBlob)?;
@@ -915,12 +1214,88 @@ impl Default for CoWSlideJournal {
     }
 }
 
+fn hash_deck_header_ref(deck: &Deck) -> ContentDigest {
+    let mut w = DigestWriter::new();
+    write_deck_header_parts(&mut w, &deck.metadata, deck.aspect_ratio, &deck.theme);
+    w.finalize()
+}
+
+/// Returns `true` only when `hdr` and `deck`'s header fields are guaranteed to produce
+/// byte-identical `encode_deck_header` output (`write_f32` canonicalizes `-0.0` -> `+0.0`,
+/// and `NaN != NaN` forces fallback to hashing).
+#[inline]
+fn header_canon_eq(hdr: &DeckHeader, deck: &Deck) -> bool {
+    hdr.aspect_ratio == deck.aspect_ratio
+        && hdr.metadata == deck.metadata
+        && hdr.theme == deck.theme
+}
+
+#[inline]
+fn chart_data_bits_eq(a: &crate::chart::ChartData, b: &crate::chart::ChartData) -> bool {
+    a.series.len() == b.series.len()
+        && a.series.iter().zip(&b.series).all(|(sa, sb)| {
+            sa.values.len() == sb.values.len()
+                && sa.x_values.len() == sb.x_values.len()
+                && sa
+                    .values
+                    .iter()
+                    .zip(&sb.values)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+                && sa
+                    .x_values
+                    .iter()
+                    .zip(&sb.x_values)
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+        })
+}
+
+/// Returns `true` only when `a` and `b` are guaranteed to produce byte-identical
+/// `encode_slide` output (including bit-exact `f64` values in charts).
+fn slide_canon_eq(a: &Slide, b: &Slide) -> bool {
+    if a != b {
+        return false;
+    }
+    for (ea, eb) in a.elements.iter().zip(&b.elements) {
+        if let (SlideElement::Chart(ca), SlideElement::Chart(cb)) = (ea, eb) {
+            if !chart_data_bits_eq(&ca.data, &cb.data) {
+                return false;
+            }
+            if let (Some(sa), Some(sb)) = (&ca.source, &cb.source) {
+                if !chart_data_bits_eq(&sa.data, &sb.data) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 fn contains_later_frame_magic(haystack: &[u8]) -> bool {
     let needle = WAL_FRAME_MAGIC.to_le_bytes();
     if haystack.len() < 4 {
         return false;
     }
     haystack.windows(4).any(|w| w == needle)
+}
+
+#[inline]
+fn hash_state_prefix(
+    b3: &mut Blake3Hasher,
+    fnv: &mut Fnv1a64Hasher,
+    header_digest: ContentDigest,
+    slide_count: u32,
+) {
+    let domain = b"burlesque.cow.state.v1";
+    b3.update(domain);
+    fnv.update(domain);
+
+    let hb = header_digest.to_bytes();
+    b3.update(&hb);
+    fnv.update(&hb);
+
+    let count = slide_count.to_le_bytes();
+    b3.update(&count);
+    fnv.update(&count);
 }
 
 fn compute_state_hash(
@@ -930,17 +1305,7 @@ fn compute_state_hash(
     let mut b3 = Blake3Hasher::new();
     let mut fnv = Fnv1a64Hasher::new();
 
-    let domain = b"burlesque.cow.state.v1";
-    b3.update(domain);
-    fnv.update(domain);
-
-    let hb = header_digest.to_bytes();
-    b3.update(&hb);
-    fnv.update(&hb);
-
-    let count = (slides.len() as u32).to_le_bytes();
-    b3.update(&count);
-    fnv.update(&count);
+    hash_state_prefix(&mut b3, &mut fnv, header_digest, slides.len() as u32);
 
     for &(slide_id, digest) in slides {
         let idb = slide_id.to_le_bytes();
@@ -959,23 +1324,11 @@ fn compute_state_hash(
 
 fn apply_ops_readonly(
     state: &mut MaterializedState,
+    slide_pos: &mut BTreeMap<u64, usize>,
     ops: &[SlideDeltaOp],
-    header_blobs: &BTreeMap<ContentDigest, (Arc<DeckHeader>, Vec<u8>)>,
-    slide_blobs: &BTreeMap<ContentDigest, (Arc<Slide>, Vec<u8>)>,
+    header_blobs: &BTreeMap<ContentDigest, Arc<DeckHeader>>,
+    slide_blobs: &BTreeMap<ContentDigest, Arc<Slide>>,
 ) -> Result<(), JournalError> {
-    // Use O(log N) slide_id -> index map when batch has many ops (eliminates O(N^2) scans).
-    let use_index = ops.len() > 8 || state.slides.len() > 16;
-    let mut id_to_idx: BTreeMap<u64, usize> = if use_index {
-        state
-            .slides
-            .iter()
-            .enumerate()
-            .map(|(i, &(id, _))| (id, i))
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
-
     for op in ops {
         match op {
             SlideDeltaOp::UpdateDeckHeader { header_digest, .. } => {
@@ -990,15 +1343,12 @@ fn apply_ops_readonly(
                 if !slide_blobs.contains_key(digest) {
                     return Err(JournalError::MissingBlob);
                 }
-                if use_index {
-                    if id_to_idx.contains_key(slide_id) {
-                        return Err(JournalError::CorruptRecord);
-                    }
-                    id_to_idx.insert(*slide_id, state.slides.len());
-                } else if state.slides.iter().any(|(id, _)| *id == *slide_id) {
+                if slide_pos.contains_key(slide_id) {
                     return Err(JournalError::CorruptRecord);
                 }
+                let idx = state.slides.len();
                 state.slides.push((*slide_id, *digest));
+                slide_pos.insert(*slide_id, idx);
             }
             SlideDeltaOp::ReplaceSlide {
                 slide_id,
@@ -1009,16 +1359,8 @@ fn apply_ops_readonly(
                 if !slide_blobs.contains_key(new_digest) {
                     return Err(JournalError::MissingBlob);
                 }
-                let entry = if use_index {
-                    let &pos = id_to_idx.get(slide_id).ok_or(JournalError::CorruptRecord)?;
-                    &mut state.slides[pos]
-                } else {
-                    state
-                        .slides
-                        .iter_mut()
-                        .find(|(id, _)| *id == *slide_id)
-                        .ok_or(JournalError::CorruptRecord)?
-                };
+                let &idx = slide_pos.get(slide_id).ok_or(JournalError::CorruptRecord)?;
+                let entry = &mut state.slides[idx];
                 if entry.1 != *old_digest {
                     return Err(JournalError::ContentDigestMismatch);
                 }
@@ -1028,45 +1370,32 @@ fn apply_ops_readonly(
                 slide_id,
                 old_digest,
             } => {
-                let pos = if use_index {
-                    id_to_idx.remove(slide_id).ok_or(JournalError::CorruptRecord)?
-                } else {
-                    state
-                        .slides
-                        .iter()
-                        .position(|(id, _)| *id == *slide_id)
-                        .ok_or(JournalError::CorruptRecord)?
-                };
+                let pos = slide_pos
+                    .remove(slide_id)
+                    .ok_or(JournalError::CorruptRecord)?;
                 if state.slides[pos].1 != *old_digest {
                     return Err(JournalError::ContentDigestMismatch);
                 }
                 state.slides.remove(pos);
-                if use_index {
-                    for (new_idx, &(id, _)) in state.slides.iter().enumerate().skip(pos) {
-                        id_to_idx.insert(id, new_idx);
-                    }
+                for (i, &(id, _)) in state.slides.iter().enumerate().skip(pos) {
+                    slide_pos.insert(id, i);
                 }
             }
             SlideDeltaOp::ReorderSlides { slide_ids } => {
                 if slide_ids.len() != state.slides.len() {
                     return Err(JournalError::CorruptRecord);
                 }
-                let mut by_id: BTreeMap<u64, ContentDigest> = BTreeMap::new();
-                for &(id, d) in &state.slides {
-                    by_id.insert(id, d);
-                }
                 let mut reordered = Vec::with_capacity(slide_ids.len());
-                for &id in slide_ids {
-                    let d = by_id.remove(&id).ok_or(JournalError::CorruptRecord)?;
-                    reordered.push((id, d));
+                let mut new_pos: BTreeMap<u64, usize> = BTreeMap::new();
+                for (new_idx, &id) in slide_ids.iter().enumerate() {
+                    let old_idx = slide_pos
+                        .remove(&id)
+                        .ok_or(JournalError::CorruptRecord)?;
+                    reordered.push((id, state.slides[old_idx].1));
+                    new_pos.insert(id, new_idx);
                 }
                 state.slides = reordered;
-                if use_index {
-                    id_to_idx.clear();
-                    for (i, &(id, _)) in state.slides.iter().enumerate() {
-                        id_to_idx.insert(id, i);
-                    }
-                }
+                *slide_pos = new_pos;
             }
         }
     }
@@ -1076,23 +1405,12 @@ fn apply_ops_readonly(
 
 fn apply_ops_mut(
     state: &mut MaterializedState,
+    slide_pos: &mut BTreeMap<u64, usize>,
     ops: &[SlideDeltaOp],
-    header_blobs: &mut BTreeMap<ContentDigest, (Arc<DeckHeader>, Vec<u8>)>,
-    slide_blobs: &mut BTreeMap<ContentDigest, (Arc<Slide>, Vec<u8>)>,
+    header_blobs: &mut BTreeMap<ContentDigest, Arc<DeckHeader>>,
+    slide_blobs: &mut BTreeMap<ContentDigest, Arc<Slide>>,
     dedup_hits: &mut u64,
 ) -> Result<(), JournalError> {
-    let use_index = ops.len() > 8 || state.slides.len() > 16;
-    let mut id_to_idx: BTreeMap<u64, usize> = if use_index {
-        state
-            .slides
-            .iter()
-            .enumerate()
-            .map(|(i, &(id, _))| (id, i))
-            .collect()
-    } else {
-        BTreeMap::new()
-    };
-
     for op in ops {
         match op {
             SlideDeltaOp::UpdateDeckHeader {
@@ -1104,7 +1422,7 @@ fn apply_ops_mut(
                         return Err(JournalError::ContentDigestMismatch);
                     }
                     let hdr = decode_deck_header(bytes)?;
-                    header_blobs.insert(*header_digest, (Arc::new(hdr), bytes.clone()));
+                    header_blobs.insert(*header_digest, Arc::new(hdr));
                 } else if header_blobs.contains_key(header_digest) {
                     *dedup_hits += 1;
                 } else {
@@ -1122,21 +1440,18 @@ fn apply_ops_mut(
                         return Err(JournalError::ContentDigestMismatch);
                     }
                     let slide = decode_slide(bytes)?;
-                    slide_blobs.insert(*digest, (Arc::new(slide), bytes.clone()));
+                    slide_blobs.insert(*digest, Arc::new(slide));
                 } else if slide_blobs.contains_key(digest) {
                     *dedup_hits += 1;
                 } else {
                     return Err(JournalError::MissingBlob);
                 }
-                if use_index {
-                    if id_to_idx.contains_key(slide_id) {
-                        return Err(JournalError::CorruptRecord);
-                    }
-                    id_to_idx.insert(*slide_id, state.slides.len());
-                } else if state.slides.iter().any(|(id, _)| *id == *slide_id) {
+                if slide_pos.contains_key(slide_id) {
                     return Err(JournalError::CorruptRecord);
                 }
+                let idx = state.slides.len();
                 state.slides.push((*slide_id, *digest));
+                slide_pos.insert(*slide_id, idx);
             }
             SlideDeltaOp::ReplaceSlide {
                 slide_id,
@@ -1149,22 +1464,14 @@ fn apply_ops_mut(
                         return Err(JournalError::ContentDigestMismatch);
                     }
                     let slide = decode_slide(bytes)?;
-                    slide_blobs.insert(*new_digest, (Arc::new(slide), bytes.clone()));
+                    slide_blobs.insert(*new_digest, Arc::new(slide));
                 } else if slide_blobs.contains_key(new_digest) {
                     *dedup_hits += 1;
                 } else {
                     return Err(JournalError::MissingBlob);
                 }
-                let entry = if use_index {
-                    let &pos = id_to_idx.get(slide_id).ok_or(JournalError::CorruptRecord)?;
-                    &mut state.slides[pos]
-                } else {
-                    state
-                        .slides
-                        .iter_mut()
-                        .find(|(id, _)| *id == *slide_id)
-                        .ok_or(JournalError::CorruptRecord)?
-                };
+                let &idx = slide_pos.get(slide_id).ok_or(JournalError::CorruptRecord)?;
+                let entry = &mut state.slides[idx];
                 if entry.1 != *old_digest {
                     return Err(JournalError::ContentDigestMismatch);
                 }
@@ -1174,45 +1481,32 @@ fn apply_ops_mut(
                 slide_id,
                 old_digest,
             } => {
-                let pos = if use_index {
-                    id_to_idx.remove(slide_id).ok_or(JournalError::CorruptRecord)?
-                } else {
-                    state
-                        .slides
-                        .iter()
-                        .position(|(id, _)| *id == *slide_id)
-                        .ok_or(JournalError::CorruptRecord)?
-                };
+                let pos = slide_pos
+                    .remove(slide_id)
+                    .ok_or(JournalError::CorruptRecord)?;
                 if state.slides[pos].1 != *old_digest {
                     return Err(JournalError::ContentDigestMismatch);
                 }
                 state.slides.remove(pos);
-                if use_index {
-                    for (new_idx, &(id, _)) in state.slides.iter().enumerate().skip(pos) {
-                        id_to_idx.insert(id, new_idx);
-                    }
+                for (i, &(id, _)) in state.slides.iter().enumerate().skip(pos) {
+                    slide_pos.insert(id, i);
                 }
             }
             SlideDeltaOp::ReorderSlides { slide_ids } => {
                 if slide_ids.len() != state.slides.len() {
                     return Err(JournalError::CorruptRecord);
                 }
-                let mut by_id: BTreeMap<u64, ContentDigest> = BTreeMap::new();
-                for &(id, d) in &state.slides {
-                    by_id.insert(id, d);
-                }
                 let mut reordered = Vec::with_capacity(slide_ids.len());
-                for &id in slide_ids {
-                    let d = by_id.remove(&id).ok_or(JournalError::CorruptRecord)?;
-                    reordered.push((id, d));
+                let mut new_pos: BTreeMap<u64, usize> = BTreeMap::new();
+                for (new_idx, &id) in slide_ids.iter().enumerate() {
+                    let old_idx = slide_pos
+                        .remove(&id)
+                        .ok_or(JournalError::CorruptRecord)?;
+                    reordered.push((id, state.slides[old_idx].1));
+                    new_pos.insert(id, new_idx);
                 }
                 state.slides = reordered;
-                if use_index {
-                    id_to_idx.clear();
-                    for (i, &(id, _)) in state.slides.iter().enumerate() {
-                        id_to_idx.insert(id, i);
-                    }
-                }
+                *slide_pos = new_pos;
             }
         }
     }
@@ -1224,27 +1518,45 @@ fn apply_ops_mut(
 // WAL frame & canonical binary codec (100% safe `#![no_std]` + `alloc`)
 // ============================================================================
 
-fn frame_wal_record(tx_id: u64, payload: &[u8], record_hash: ContentDigest) -> Vec<u8> {
-    let mut out = Vec::with_capacity(WAL_FRAME_HEADER_LEN + payload.len() + WAL_FRAME_TRAILER_LEN);
-    out.extend_from_slice(&WAL_FRAME_MAGIC.to_le_bytes());
-    out.extend_from_slice(&tx_id.to_le_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(payload);
-    out.extend_from_slice(&record_hash.blake3);
-    out.extend_from_slice(&record_hash.fnv64.to_le_bytes());
-    out.extend_from_slice(&WAL_COMMIT_SENTINEL.to_le_bytes());
-    out
+fn estimate_commit_payload_len(ops: &[SlideDeltaOp]) -> usize {
+    let mut len = 8 + 8 + 8 + 40 + 40 + 4;
+    for op in ops {
+        len += match op {
+            SlideDeltaOp::UpdateDeckHeader { encoded_header, .. } => {
+                1 + 40 + 1 + encoded_header.as_ref().map_or(0, |b| 4 + b.len())
+            }
+            SlideDeltaOp::PutSlide { encoded_slide, .. } => {
+                1 + 8 + 40 + 1 + encoded_slide.as_ref().map_or(0, |b| 4 + b.len())
+            }
+            SlideDeltaOp::ReplaceSlide { encoded_slide, .. } => {
+                1 + 8 + 40 + 40 + 1 + encoded_slide.as_ref().map_or(0, |b| 4 + b.len())
+            }
+            SlideDeltaOp::RemoveSlide { .. } => 1 + 8 + 40,
+            SlideDeltaOp::ReorderSlides { slide_ids } => 1 + 4 + slide_ids.len() * 8,
+        };
+    }
+    len
 }
 
-fn encode_commit_payload(
+/// Encode a WAL commit record directly into a single framed buffer (header + payload + trailer),
+/// avoiding a redundant payload copy.
+fn encode_framed_commit(
     tx_id: u64,
     timestamp_us: u64,
     parent_tx_id: u64,
     parent_state_hash: ContentDigest,
     new_state_hash: ContentDigest,
     ops: &[SlideDeltaOp],
-) -> Vec<u8> {
-    let mut w = BinWriter::new();
+) -> Result<(Vec<u8>, ContentDigest), JournalError> {
+    let est_payload = estimate_commit_payload_len(ops);
+    let mut w =
+        BinWriter::with_capacity(WAL_FRAME_HEADER_LEN + est_payload + WAL_FRAME_TRAILER_LEN);
+    // Write 16-byte WAL frame header with placeholder payload_len
+    w.write_u32(WAL_FRAME_MAGIC);
+    w.write_u64(tx_id);
+    w.write_u32(0); // backfilled below
+
+    // Write payload
     w.write_u64(tx_id);
     w.write_u64(timestamp_us);
     w.write_u64(parent_tx_id);
@@ -1300,7 +1612,17 @@ fn encode_commit_payload(
             }
         }
     }
-    w.into_bytes()
+
+    let mut frame = w.into_bytes();
+    let payload_len = frame.len() - WAL_FRAME_HEADER_LEN;
+    let payload_len_u32 = u32::try_from(payload_len).map_err(|_| JournalError::CorruptRecord)?;
+    frame[12..16].copy_from_slice(&payload_len_u32.to_le_bytes());
+
+    let record_hash = ContentDigest::hash_bytes(&frame[WAL_FRAME_HEADER_LEN..]);
+    frame.extend_from_slice(&record_hash.blake3);
+    frame.extend_from_slice(&record_hash.fnv64.to_le_bytes());
+    frame.extend_from_slice(&WAL_COMMIT_SENTINEL.to_le_bytes());
+    Ok((frame, record_hash))
 }
 
 fn decode_commit_payload(
@@ -1339,9 +1661,14 @@ fn decode_commit_payload(
             },
             4 => {
                 let n = r.read_len()?;
-                let mut slide_ids = Vec::with_capacity(n.min(256));
-                for _ in 0..n {
-                    slide_ids.push(r.read_u64()?);
+                let byte_len = n.checked_mul(8).ok_or(JournalError::CorruptRecord)?;
+                let raw = r.take(byte_len)?;
+                let mut slide_ids = Vec::with_capacity(n);
+                for chunk in raw.chunks_exact(8) {
+                    slide_ids.push(u64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ]));
                 }
                 SlideDeltaOp::ReorderSlides { slide_ids }
             }
@@ -1363,15 +1690,18 @@ fn decode_commit_payload(
     })
 }
 
-/// Canonical binary encoder for [`DeckHeader`].
-pub fn encode_deck_header(header: &DeckHeader) -> Vec<u8> {
-    let mut w = BinWriter::new();
-    w.write_str(&header.metadata.title);
-    w.write_str(&header.metadata.author);
-    w.write_str(&header.metadata.date);
-    w.write_str(&header.metadata.description);
+fn write_deck_header_parts<S: BinSink>(
+    w: &mut S,
+    metadata: &Metadata,
+    aspect_ratio: AspectRatio,
+    theme: &Theme,
+) {
+    w.write_str(&metadata.title);
+    w.write_str(&metadata.author);
+    w.write_str(&metadata.date);
+    w.write_str(&metadata.description);
 
-    match header.aspect_ratio {
+    match aspect_ratio {
         AspectRatio::Ratio16x9 => w.write_u8(0),
         AspectRatio::Ratio16x10 => w.write_u8(1),
         AspectRatio::Ratio4x3 => w.write_u8(2),
@@ -1382,8 +1712,8 @@ pub fn encode_deck_header(header: &DeckHeader) -> Vec<u8> {
         }
     }
 
-    w.write_str(&header.theme.name);
-    let pal = &header.theme.palette;
+    w.write_str(&theme.name);
+    let pal = &theme.palette;
     w.write_color(pal.background);
     w.write_color(pal.foreground);
     w.write_color(pal.primary_accent);
@@ -1392,7 +1722,7 @@ pub fn encode_deck_header(header: &DeckHeader) -> Vec<u8> {
     w.write_color(pal.surface);
     w.write_color(pal.border);
 
-    let ty = &header.theme.typography;
+    let ty = &theme.typography;
     w.write_str(ty.title_font);
     w.write_str(ty.body_font);
     w.write_str(ty.code_font);
@@ -1403,7 +1733,22 @@ pub fn encode_deck_header(header: &DeckHeader) -> Vec<u8> {
     w.write_f32(ty.code_size);
     w.write_f32(ty.caption_size);
 
-    w.write_bool(header.theme.show_master_chrome);
+    w.write_bool(theme.show_master_chrome);
+}
+
+/// Canonical binary encoder for [`DeckHeader`].
+pub fn encode_deck_header(header: &DeckHeader) -> Vec<u8> {
+    let est = 128
+        + header.metadata.title.len()
+        + header.metadata.author.len()
+        + header.metadata.date.len()
+        + header.metadata.description.len()
+        + header.theme.name.len()
+        + header.theme.typography.title_font.len()
+        + header.theme.typography.body_font.len()
+        + header.theme.typography.code_font.len();
+    let mut w = BinWriter::with_capacity(est);
+    write_deck_header_parts(&mut w, &header.metadata, header.aspect_ratio, &header.theme);
     w.into_bytes()
 }
 
@@ -1436,9 +1781,9 @@ pub fn decode_deck_header(bytes: &[u8]) -> Result<DeckHeader, JournalError> {
         surface: r.read_color()?,
         border: r.read_color()?,
     };
-    let title_font = intern_static_font(&r.read_string()?, "Geist Sans");
-    let body_font = intern_static_font(&r.read_string()?, "Geist Sans");
-    let code_font = intern_static_font(&r.read_string()?, "Geist Mono");
+    let title_font = intern_static_font(r.read_str_ref()?, "Geist Sans");
+    let body_font = intern_static_font(r.read_str_ref()?, "Geist Sans");
+    let code_font = intern_static_font(r.read_str_ref()?, "Geist Mono");
     let typography = Typography {
         title_font,
         body_font,
@@ -1477,16 +1822,68 @@ fn intern_static_font(name: &str, fallback: &'static str) -> &'static str {
     }
 }
 
-/// Canonical deterministic binary encoder for a single [`Slide`].
-pub fn encode_slide(slide: &Slide) -> Vec<u8> {
-    let mut w = BinWriter::new();
+fn estimate_slide_encoded_len(slide: &Slide) -> usize {
+    let mut len = 64
+        + slide.title.len()
+        + slide.speaker_notes.len()
+        + slide.notes.len()
+        + slide.builds.len() * 24
+        + slide.element_meta.len() * 32
+        + slide.build_delays.len() * 8;
+    for elem in &slide.elements {
+        len += match elem {
+            SlideElement::TextBox(tb) => {
+                let mut t = 32;
+                for p in &tb.paragraphs {
+                    t += 16;
+                    for run in &p.runs {
+                        t += 20 + run.text.len();
+                    }
+                }
+                t
+            }
+            SlideElement::Shape(_) => 48,
+            SlideElement::Image(img) => {
+                36 + img.data.len()
+                    + img
+                        .decoded
+                        .as_ref()
+                        .map_or(0, |d| 12 + d.pixels.len().saturating_mul(4))
+            }
+            SlideElement::Table(t) => {
+                let mut sz = 48;
+                for row in &t.cells {
+                    sz += 4;
+                    for cell in row {
+                        sz += 16 + cell.text.len();
+                    }
+                }
+                sz
+            }
+            SlideElement::Code(c) => 48 + c.code.len(),
+            SlideElement::Chart(c) => {
+                64 + c.source.as_ref().map_or(0, |s| {
+                    s.xml.len() + s.workbook.as_ref().map_or(0, |w| w.len())
+                }) + c
+                    .data
+                    .series
+                    .iter()
+                    .map(|s| 16 + s.name.len() + (s.values.len() + s.x_values.len()) * 8)
+                    .sum::<usize>()
+            }
+        };
+    }
+    len
+}
+
+fn write_slide_fields<S: BinSink>(w: &mut S, slide: &Slide) {
     w.write_u64(slide.id);
     w.write_str(&slide.title);
     w.write_u8(encode_layout(slide.layout));
 
     w.write_u32(slide.elements.len() as u32);
     for elem in &slide.elements {
-        encode_element(&mut w, elem);
+        encode_element(w, elem);
     }
 
     w.write_str(&slide.speaker_notes);
@@ -1559,7 +1956,12 @@ pub fn encode_slide(slide: &Slide) -> Vec<u8> {
         w.write_u32(idx as u32);
         w.write_u32(delay);
     }
+}
 
+/// Canonical deterministic binary encoder for a single [`Slide`].
+pub fn encode_slide(slide: &Slide) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(estimate_slide_encoded_len(slide));
+    write_slide_fields(&mut w, slide);
     w.into_bytes()
 }
 
@@ -1678,7 +2080,7 @@ pub fn decode_slide(bytes: &[u8]) -> Result<Slide, JournalError> {
     })
 }
 
-fn encode_element(w: &mut BinWriter, elem: &SlideElement) {
+fn encode_element<S: BinSink>(w: &mut S, elem: &SlideElement) {
     match elem {
         SlideElement::TextBox(tb) => {
             w.write_u8(0);
@@ -1742,9 +2144,7 @@ fn encode_element(w: &mut BinWriter, elem: &SlideElement) {
                     w.write_u32(dec.width as u32);
                     w.write_u32(dec.height as u32);
                     w.write_u32(dec.pixels.len() as u32);
-                    for &px in &dec.pixels {
-                        w.write_u32(px);
-                    }
+                    w.write_u32_slice(&dec.pixels);
                 }
             }
             w.write_opt_str(img.magic_key.as_deref());
@@ -1800,10 +2200,22 @@ fn encode_element(w: &mut BinWriter, elem: &SlideElement) {
     }
 }
 
-fn encode_chart_data(w: &mut BinWriter, d: &crate::chart::ChartData) {
+fn encode_chart_data<S: BinSink>(w: &mut S, d: &crate::chart::ChartData) {
     use crate::chart::{ChartGrouping, ChartKind};
-    w.write_u8(match d.kind { ChartKind::Bar => 0, ChartKind::Column => 1, ChartKind::Line => 2, ChartKind::Area => 3, ChartKind::Pie => 4, ChartKind::Doughnut => 5, ChartKind::Scatter => 6 });
-    w.write_u8(match d.grouping { ChartGrouping::Clustered => 0, ChartGrouping::Stacked => 1, ChartGrouping::PercentStacked => 2 });
+    w.write_u8(match d.kind {
+        ChartKind::Bar => 0,
+        ChartKind::Column => 1,
+        ChartKind::Line => 2,
+        ChartKind::Area => 3,
+        ChartKind::Pie => 4,
+        ChartKind::Doughnut => 5,
+        ChartKind::Scatter => 6,
+    });
+    w.write_u8(match d.grouping {
+        ChartGrouping::Clustered => 0,
+        ChartGrouping::Stacked => 1,
+        ChartGrouping::PercentStacked => 2,
+    });
     w.write_opt_str(d.title.as_deref());
     w.write_bool(d.legend);
     w.write_u32(d.categories.len() as u32);
@@ -1825,8 +2237,22 @@ fn encode_chart_data(w: &mut BinWriter, d: &crate::chart::ChartData) {
 
 fn decode_chart_data(r: &mut BinReader<'_>) -> Result<crate::chart::ChartData, JournalError> {
     use crate::chart::{ChartData, ChartGrouping, ChartKind, ChartSeries};
-    let kind = match r.read_u8()? { 0 => ChartKind::Bar, 1 => ChartKind::Column, 2 => ChartKind::Line, 3 => ChartKind::Area, 4 => ChartKind::Pie, 5 => ChartKind::Doughnut, 6 => ChartKind::Scatter, _ => return Err(JournalError::CorruptRecord) };
-    let grouping = match r.read_u8()? { 0 => ChartGrouping::Clustered, 1 => ChartGrouping::Stacked, 2 => ChartGrouping::PercentStacked, _ => return Err(JournalError::CorruptRecord) };
+    let kind = match r.read_u8()? {
+        0 => ChartKind::Bar,
+        1 => ChartKind::Column,
+        2 => ChartKind::Line,
+        3 => ChartKind::Area,
+        4 => ChartKind::Pie,
+        5 => ChartKind::Doughnut,
+        6 => ChartKind::Scatter,
+        _ => return Err(JournalError::CorruptRecord),
+    };
+    let grouping = match r.read_u8()? {
+        0 => ChartGrouping::Clustered,
+        1 => ChartGrouping::Stacked,
+        2 => ChartGrouping::PercentStacked,
+        _ => return Err(JournalError::CorruptRecord),
+    };
     let title = r.read_opt_string()?;
     let legend = r.read_bool()?;
     let n = r.read_len()?;
@@ -1842,15 +2268,32 @@ fn decode_chart_data(r: &mut BinReader<'_>) -> Result<crate::chart::ChartData, J
         let mut lists = [Vec::new(), Vec::new()];
         for list in lists.iter_mut() {
             let k = r.read_len()?;
-            list.reserve(k.min(4096));
-            for _ in 0..k {
-                list.push(f64::from_bits(r.read_u64()?));
+            let byte_len = k.checked_mul(8).ok_or(JournalError::CorruptRecord)?;
+            let raw = r.take(byte_len)?;
+            list.reserve(k);
+            for chunk in raw.chunks_exact(8) {
+                list.push(f64::from_bits(u64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                    chunk[7],
+                ])));
             }
         }
         let [values, x_values] = lists;
-        series.push(ChartSeries { name, values, x_values, color });
+        series.push(ChartSeries {
+            name,
+            values,
+            x_values,
+            color,
+        });
     }
-    Ok(ChartData { kind, grouping, title, categories, series, legend })
+    Ok(ChartData {
+        kind,
+        grouping,
+        title,
+        categories,
+        series,
+        legend,
+    })
 }
 
 fn decode_element(r: &mut BinReader<'_>) -> Result<SlideElement, JournalError> {
@@ -1938,12 +2381,14 @@ fn decode_element(r: &mut BinReader<'_>) -> Result<SlideElement, JournalError> {
                     let width = r.read_u32()? as usize;
                     let height = r.read_u32()? as usize;
                     let px_len = r.read_u32()? as usize;
-                    if px_len > MAX_IMAGE_PIXELS || px_len * 4 > r.remaining() {
+                    let byte_len = px_len.checked_mul(4).ok_or(JournalError::CorruptRecord)?;
+                    if px_len > MAX_IMAGE_PIXELS || byte_len > r.remaining() {
                         return Err(JournalError::CorruptRecord);
                     }
+                    let raw = r.take(byte_len)?;
                     let mut pixels = Vec::with_capacity(px_len);
-                    for _ in 0..px_len {
-                        pixels.push(r.read_u32()?);
+                    for chunk in raw.chunks_exact(4) {
+                        pixels.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
                     }
                     Some(Image {
                         width,
@@ -2029,11 +2474,20 @@ fn decode_element(r: &mut BinReader<'_>) -> Result<SlideElement, JournalError> {
                     let xml = r.read_string()?;
                     let workbook = r.read_opt_bytes()?;
                     let data = decode_chart_data(r)?;
-                    Some(crate::chart::ChartSource { xml, workbook, data })
+                    Some(crate::chart::ChartSource {
+                        xml,
+                        workbook,
+                        data,
+                    })
                 }
                 _ => return Err(JournalError::CorruptRecord),
             };
-            Ok(SlideElement::Chart(crate::chart::ChartElement { bounds, data, magic_key, source }))
+            Ok(SlideElement::Chart(crate::chart::ChartElement {
+                bounds,
+                data,
+                magic_key,
+                source,
+            }))
         }
         _ => Err(JournalError::CorruptRecord),
     }
@@ -2149,44 +2603,37 @@ fn decode_build_effect(v: u8) -> Result<BuildEffect, JournalError> {
     }
 }
 
-struct BinWriter {
-    buf: Vec<u8>,
-}
+trait BinSink {
+    fn write_u8(&mut self, v: u8);
+    fn write_raw(&mut self, b: &[u8]);
 
-impl BinWriter {
-    fn new() -> Self {
-        Self { buf: Vec::new() }
-    }
-
-    fn into_bytes(self) -> Vec<u8> {
-        self.buf
-    }
-
-    fn write_u8(&mut self, v: u8) {
-        self.buf.push(v);
-    }
-
+    #[inline]
     fn write_bool(&mut self, v: bool) {
-        self.buf.push(if v { 1 } else { 0 });
+        self.write_u8(if v { 1 } else { 0 });
     }
 
+    #[inline]
     fn write_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_raw(&v.to_le_bytes());
     }
 
+    #[inline]
     fn write_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.write_raw(&v.to_le_bytes());
     }
 
+    #[inline]
     fn write_f32(&mut self, v: f32) {
         let canon = if v == 0.0 { 0.0f32 } else { v };
-        self.buf.extend_from_slice(&canon.to_le_bytes());
+        self.write_raw(&canon.to_le_bytes());
     }
 
+    #[inline]
     fn write_color(&mut self, c: Color) {
         self.write_u32(c.0);
     }
 
+    #[inline]
     fn write_opt_color(&mut self, c: Option<Color>) {
         match c {
             None => self.write_u8(0),
@@ -2197,6 +2644,7 @@ impl BinWriter {
         }
     }
 
+    #[inline]
     fn write_rect(&mut self, r: Rect) {
         self.write_f32(r.x);
         self.write_f32(r.y);
@@ -2204,11 +2652,13 @@ impl BinWriter {
         self.write_f32(r.h);
     }
 
+    #[inline]
     fn write_bytes(&mut self, b: &[u8]) {
         self.write_u32(b.len() as u32);
-        self.buf.extend_from_slice(b);
+        self.write_raw(b);
     }
 
+    #[inline]
     fn write_opt_bytes(&mut self, b: Option<&[u8]>) {
         match b {
             None => self.write_u8(0),
@@ -2219,10 +2669,12 @@ impl BinWriter {
         }
     }
 
+    #[inline]
     fn write_str(&mut self, s: &str) {
         self.write_bytes(s.as_bytes());
     }
 
+    #[inline]
     fn write_opt_str(&mut self, s: Option<&str>) {
         match s {
             None => self.write_u8(0),
@@ -2233,8 +2685,127 @@ impl BinWriter {
         }
     }
 
+    #[inline]
+    fn write_u32_slice(&mut self, words: &[u32]) {
+        for &w in words {
+            self.write_u32(w);
+        }
+    }
+}
+
+struct BinWriter {
+    buf: Vec<u8>,
+}
+
+impl BinWriter {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap),
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    #[inline]
     fn write_digest(&mut self, d: ContentDigest) {
         self.buf.extend_from_slice(&d.to_bytes());
+    }
+}
+
+impl BinSink for BinWriter {
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+
+    #[inline]
+    fn write_raw(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+    }
+
+    #[inline]
+    fn write_u32_slice(&mut self, words: &[u32]) {
+        self.buf.reserve(words.len() * 4);
+        for &w in words {
+            self.buf.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+}
+
+/// Zero-allocation streaming BLAKE3 + FNV-1a hasher with a 256-byte stack staging buffer
+/// so small integer/float writes batch into 64-byte BLAKE3 blocks and 8-byte FNV chunks.
+struct DigestWriter {
+    b3: Blake3Hasher,
+    fnv: Fnv1a64Hasher,
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl DigestWriter {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            b3: Blake3Hasher::new(),
+            fnv: Fnv1a64Hasher::new(),
+            buf: [0u8; 256],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.len > 0 {
+            let slice = &self.buf[..self.len];
+            self.b3.update(slice);
+            self.fnv.update(slice);
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn finalize(mut self) -> ContentDigest {
+        self.flush();
+        ContentDigest {
+            blake3: self.b3.finalize(),
+            fnv64: self.fnv.finalize(),
+        }
+    }
+}
+
+impl BinSink for DigestWriter {
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        if self.len == self.buf.len() {
+            self.flush();
+        }
+        self.buf[self.len] = v;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn write_raw(&mut self, b: &[u8]) {
+        if self.len + b.len() <= self.buf.len() {
+            self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+            self.len += b.len();
+        } else {
+            self.flush();
+            if b.len() >= self.buf.len() {
+                self.b3.update(b);
+                self.fnv.update(b);
+            } else {
+                self.buf[..b.len()].copy_from_slice(b);
+                self.len = b.len();
+            }
+        }
+    }
+
+    #[inline]
+    fn write_u32_slice(&mut self, words: &[u32]) {
+        self.flush();
+        self.b3.update_u32_slice(words);
+        self.fnv.update_u32_slice(words);
     }
 }
 
@@ -2256,6 +2827,7 @@ impl<'a> BinReader<'a> {
         self.pos == self.bytes.len()
     }
 
+    #[inline]
     fn take(&mut self, n: usize) -> Result<&'a [u8], JournalError> {
         let end = self.pos.checked_add(n).ok_or(JournalError::CorruptRecord)?;
         if end > self.bytes.len() {
@@ -2266,10 +2838,12 @@ impl<'a> BinReader<'a> {
         Ok(slice)
     }
 
+    #[inline]
     fn read_u8(&mut self) -> Result<u8, JournalError> {
         Ok(self.take(1)?[0])
     }
 
+    #[inline]
     fn read_bool(&mut self) -> Result<bool, JournalError> {
         match self.read_u8()? {
             0 => Ok(false),
@@ -2278,11 +2852,13 @@ impl<'a> BinReader<'a> {
         }
     }
 
+    #[inline]
     fn read_u32(&mut self) -> Result<u32, JournalError> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline]
     fn read_u64(&mut self) -> Result<u64, JournalError> {
         let b = self.take(8)?;
         Ok(u64::from_le_bytes([
@@ -2290,11 +2866,13 @@ impl<'a> BinReader<'a> {
         ]))
     }
 
+    #[inline]
     fn read_f32(&mut self) -> Result<f32, JournalError> {
         let b = self.take(4)?;
         Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    #[inline]
     fn read_len(&mut self) -> Result<usize, JournalError> {
         let len = self.read_u32()? as usize;
         if len > MAX_DECODE_ITEMS || len > self.remaining() {
@@ -2303,10 +2881,12 @@ impl<'a> BinReader<'a> {
         Ok(len)
     }
 
+    #[inline]
     fn read_color(&mut self) -> Result<Color, JournalError> {
         Ok(Color(self.read_u32()?))
     }
 
+    #[inline]
     fn read_opt_color(&mut self) -> Result<Option<Color>, JournalError> {
         match self.read_u8()? {
             0 => Ok(None),
@@ -2315,6 +2895,7 @@ impl<'a> BinReader<'a> {
         }
     }
 
+    #[inline]
     fn read_rect(&mut self) -> Result<Rect, JournalError> {
         Ok(Rect::new(
             self.read_f32()?,
@@ -2340,9 +2921,16 @@ impl<'a> BinReader<'a> {
         }
     }
 
+    fn read_str_ref(&mut self) -> Result<&'a str, JournalError> {
+        let len = self.read_u32()? as usize;
+        if len > self.remaining() {
+            return Err(JournalError::CorruptRecord);
+        }
+        core::str::from_utf8(self.take(len)?).map_err(|_| JournalError::CorruptRecord)
+    }
+
     fn read_string(&mut self) -> Result<String, JournalError> {
-        let bytes = self.read_bytes()?;
-        String::from_utf8(bytes).map_err(|_| JournalError::CorruptRecord)
+        Ok(String::from(self.read_str_ref()?))
     }
 
     fn read_opt_string(&mut self) -> Result<Option<String>, JournalError> {
