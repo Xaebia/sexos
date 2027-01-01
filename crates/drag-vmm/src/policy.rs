@@ -15,12 +15,23 @@ pub const BASIC_MAX: u32 = 0x16;
 pub const EXTENDED_MAX: u32 = 0x8000_0008;
 pub const HV_SIGNATURE: &[u8; 12] = b"SexOSDragVMM";
 
+const HV_SIG_WORDS: [u32; 4] = [
+    0x4000_0000,
+    u32::from_le_bytes([HV_SIGNATURE[0], HV_SIGNATURE[1], HV_SIGNATURE[2], HV_SIGNATURE[3]]),
+    u32::from_le_bytes([HV_SIGNATURE[4], HV_SIGNATURE[5], HV_SIGNATURE[6], HV_SIGNATURE[7]]),
+    u32::from_le_bytes([HV_SIGNATURE[8], HV_SIGNATURE[9], HV_SIGNATURE[10], HV_SIGNATURE[11]]),
+];
+
 /// The guest's CPUID for (`leaf`, `subleaf`), from the host's answer `host(leaf, sub)`.
+#[inline]
 pub fn cpuid(leaf: u32, subleaf: u32, mut host: impl FnMut(u32, u32) -> [u32; 4]) -> [u32; 4] {
-    let h = host(leaf, subleaf);
     match leaf {
-        0 => [h[0].min(BASIC_MAX), h[1], h[2], h[3]],
+        0 => {
+            let h = host(leaf, subleaf);
+            [h[0].min(BASIC_MAX), h[1], h[2], h[3]]
+        }
         1 => {
+            let h = host(leaf, subleaf);
             // ECX: SSE3, PCLMULQDQ, SSSE3, CX16, SSE4.1, SSE4.2, MOVBE, POPCNT, AES, RDRAND;
             // and the hypervisor bit.
             let ecx = h[2] & (1 | 1 << 1 | 1 << 9 | 1 << 13 | 1 << 19 | 1 << 20 | 1 << 22 | 1 << 23 | 1 << 25 | 1 << 30) | 1 << 31;
@@ -30,27 +41,39 @@ pub fn cpuid(leaf: u32, subleaf: u32, mut host: impl FnMut(u32, u32) -> [u32; 4]
             [h[0], (h[1] & 0xFFFF) | 1 << 16, ecx, edx]
         }
         // Deterministic cache parameters: as the host, for one core.
-        4 => [h[0] & 0x3FFF, h[1], h[2], h[3]],
+        4 => {
+            let h = host(leaf, subleaf);
+            [h[0] & 0x3FFF, h[1], h[2], h[3]]
+        }
         7 if subleaf == 0 => {
+            let h = host(leaf, subleaf);
             // EBX: FSGSBASE, BMI1, SMEP, BMI2, ERMS, RDSEED, ADX, SMAP, CLFLUSHOPT, SHA.
             let ebx = h[1] & (1 | 1 << 3 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 18 | 1 << 19 | 1 << 20 | 1 << 23 | 1 << 29);
             [0, ebx, 0, 0]
         }
         // TSC and core crystal frequency, base/max frequency: lets Linux skip PIT calibration.
-        0x15 | 0x16 => h,
-        0x4000_0000 => {
-            let s = HV_SIGNATURE;
-            let w = |i: usize| u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]]);
-            [0x4000_0000, w(0), w(4), w(8)]
+        0x15 | 0x16 => host(leaf, subleaf),
+        0x4000_0000 => HV_SIG_WORDS,
+        0x8000_0000 => {
+            let h = host(leaf, subleaf);
+            [h[0].min(EXTENDED_MAX), h[1], h[2], h[3]]
         }
-        0x8000_0000 => [h[0].min(EXTENDED_MAX), h[1], h[2], h[3]],
         // ECX: LAHF, ABM/LZCNT, PREFETCHW. EDX: SYSCALL, NX, LM.
-        0x8000_0001 => [h[0], 0, h[2] & (1 | 1 << 5 | 1 << 8), h[3] & (1 << 11 | 1 << 20 | 1 << 29)],
-        0x8000_0002..=0x8000_0006 => h,
+        0x8000_0001 => {
+            let h = host(leaf, subleaf);
+            [h[0], 0, h[2] & (1 | 1 << 5 | 1 << 8), h[3] & (1 << 11 | 1 << 20 | 1 << 29)]
+        }
+        0x8000_0002..=0x8000_0006 => host(leaf, subleaf),
         // Invariant TSC only.
-        0x8000_0007 => [0, 0, 0, h[3] & 1 << 8],
+        0x8000_0007 => {
+            let h = host(leaf, subleaf);
+            [0, 0, 0, h[3] & 1 << 8]
+        }
         // Physical address bits no more than the 512 GiB the kernel's EPT maps; one core.
-        0x8000_0008 => [(h[0] & 0xFF).min(39) | (h[0] & 0xFF00), 0, 0, 0],
+        0x8000_0008 => {
+            let h = host(leaf, subleaf);
+            [(h[0] & 0xFF).min(39) | (h[0] & 0xFF00), 0, 0, 0]
+        }
         _ => [0; 4],
     }
 }
@@ -90,6 +113,7 @@ pub enum MsrKind {
     Absent,
 }
 
+#[inline]
 pub fn msr_kind(index: u32) -> MsrKind {
     use msr::*;
     match index {
@@ -102,6 +126,7 @@ pub fn msr_kind(index: u32) -> MsrKind {
 }
 
 /// Values of the stored MSRs at reset.
+#[inline]
 pub fn msr_reset(index: u32) -> u64 {
     match index {
         msr::FEATURE_CONTROL => 1, // locked, VMX off
@@ -111,18 +136,68 @@ pub fn msr_reset(index: u32) -> u64 {
     }
 }
 
-/// A small store for the stored MSRs.
-#[derive(Clone, Debug, Default)]
-pub struct MsrStore { values: [(u32, u64); 16], len: usize }
+#[inline(always)]
+fn known_slot(index: u32) -> Option<usize> {
+    use msr::*;
+    Some(match index {
+        PLATFORM_ID => 0,
+        APIC_BASE => 1,
+        FEATURE_CONTROL => 2,
+        UCODE_WRITE => 3,
+        UCODE_REV => 4,
+        MISC_ENABLE => 5,
+        DEBUGCTL => 6,
+        PAT => 7,
+        STAR => 8,
+        LSTAR => 9,
+        CSTAR => 10,
+        SFMASK => 11,
+        KERNEL_GS_BASE => 12,
+        _ => return None,
+    })
+}
+
+/// O(1) direct-slot store for the known stored MSRs, with bounded fallback for
+/// custom indices.
+#[derive(Clone, Debug)]
+pub struct MsrStore {
+    known: [u64; 13],
+    extra: [(u32, u64); 16],
+    extra_len: usize,
+}
+
+impl Default for MsrStore {
+    fn default() -> Self {
+        let mut known = [0u64; 13];
+        known[2] = 1; // FEATURE_CONTROL: locked, VMX off
+        known[5] = 1; // MISC_ENABLE: fast strings
+        known[7] = 0x0007_0406_0007_0406; // PAT
+        MsrStore { known, extra: [(0, 0); 16], extra_len: 0 }
+    }
+}
 
 impl MsrStore {
+    #[inline]
     pub fn read(&self, index: u32) -> u64 {
-        self.values[..self.len].iter().find(|v| v.0 == index).map_or(msr_reset(index), |v| v.1)
+        if let Some(slot) = known_slot(index) {
+            return self.known[slot];
+        }
+        self.extra[..self.extra_len].iter().find(|v| v.0 == index).map_or(msr_reset(index), |v| v.1)
     }
+    #[inline]
     pub fn write(&mut self, index: u32, value: u64) {
-        if let Some(v) = self.values[..self.len].iter_mut().find(|v| v.0 == index) { v.1 = value; return; }
-        // Only `Stored` MSRs reach here, fewer than the slots.
-        if self.len < self.values.len() { self.values[self.len] = (index, value); self.len += 1; }
+        if let Some(slot) = known_slot(index) {
+            self.known[slot] = value;
+            return;
+        }
+        if let Some(v) = self.extra[..self.extra_len].iter_mut().find(|v| v.0 == index) {
+            v.1 = value;
+            return;
+        }
+        if self.extra_len < self.extra.len() {
+            self.extra[self.extra_len] = (index, value);
+            self.extra_len += 1;
+        }
     }
 }
 
