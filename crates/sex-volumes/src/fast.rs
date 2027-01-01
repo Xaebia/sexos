@@ -239,9 +239,11 @@ pub(crate) fn claim_zero_run(bitmap: &mut [u8], start: usize, limit: usize, max_
 /// Sets (`on == true`) or clears (`on == false`) `count` bits starting at `start` in `bitmap`.
 /// Returns the exact number of bits whose state actually flipped.
 pub(crate) fn set_bit_run(bitmap: &mut [u8], start: usize, count: usize, on: bool) -> u64 {
-    if count == 0 {
+    let max_bits = bitmap.len().saturating_mul(8);
+    if count == 0 || start >= max_bits {
         return 0;
     }
+    let count = count.min(max_bits - start);
     let mut changed = 0u64;
     let mut bit = start;
     let mut rem = count;
@@ -293,9 +295,11 @@ pub(crate) fn set_bit_run(bitmap: &mut [u8], start: usize, count: usize, on: boo
 
 /// Returns true iff all `count` bits starting at `start` in `bitmap` are 0.
 pub(crate) fn is_bit_run_zero(bitmap: &[u8], start: usize, count: usize) -> bool {
-    if count == 0 {
+    let max_bits = bitmap.len().saturating_mul(8);
+    if count == 0 || start >= max_bits {
         return true;
     }
+    let count = count.min(max_bits - start);
     let mut bit = start;
     let mut rem = count;
     let bit_off = bit & 7;
@@ -385,6 +389,7 @@ pub(crate) fn scan_zero_run_in_slice(
     need: u64,
     cur_run: &mut u64,
 ) -> Option<usize> {
+    let bit_end = bit_end.min(slice.len().saturating_mul(8));
     if need == 0 || bit_start >= bit_end {
         return None;
     }
@@ -397,6 +402,9 @@ pub(crate) fn scan_zero_run_in_slice(
             return Some(end);
         }
         bit += avail;
+        if bit >= bit_end {
+            return None;
+        }
     }
     let mut byte_idx = bit >> 3;
     let end_full_bytes = bit_end >> 3;
@@ -529,6 +537,56 @@ mod tests {
                     assert_eq!(got, want, "start={start} end={end} need={need}");
                     if want.is_none() {
                         assert_eq!(run, srun);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_zero_run_same_byte_and_exhaustive_subranges() {
+        // Concrete repro: same-byte unaligned range [1..5) has only 4 zero bits, never satisfies need=5.
+        let mut run = 0u64;
+        assert_eq!(scan_zero_run_in_slice(&[0x00], 1, 5, 5, &mut run), None);
+        assert_eq!(run, 4);
+        // Oversized bit_end is clamped to slice.len() * 8 without panic.
+        let mut run_clamp = 0u64;
+        assert_eq!(scan_zero_run_in_slice(&[0x00], 1, 100, 8, &mut run_clamp), None);
+        assert_eq!(run_clamp, 7);
+
+        // Exhaustive oracle check across every (start, end) pair in 0..=24 (all same-byte,
+        // cross-byte, and multi-byte unaligned pairs), multiple bit patterns, initial runs, and needs.
+        let patterns: [&[u8]; 4] = [
+            &[0x00, 0x00, 0x00],
+            &[0xFF, 0xFF, 0xFF],
+            &[0x01, 0x80, 0x18],
+            &[0xAA, 0x00, 0x55],
+        ];
+        for pat in patterns {
+            for start in 0..=24usize {
+                for end in start..=24usize {
+                    for init_run in [0u64, 1, 2] {
+                        for need in (init_run + 1)..=(init_run + 10) {
+                            let mut r = init_run;
+                            let got = scan_zero_run_in_slice(pat, start, end, need, &mut r);
+                            let mut sr = init_run;
+                            let mut want = None;
+                            for bit in start..end {
+                                if pat[bit / 8] & (1 << (bit % 8)) != 0 {
+                                    sr = 0;
+                                } else {
+                                    sr += 1;
+                                    if sr == need {
+                                        want = Some(bit + 1);
+                                        break;
+                                    }
+                                }
+                            }
+                            assert_eq!(got, want, "pat={pat:02x?} start={start} end={end} init={init_run} need={need}");
+                            if want.is_none() {
+                                assert_eq!(r, sr, "run mismatch pat={pat:02x?} start={start} end={end}");
+                            }
+                        }
                     }
                 }
             }

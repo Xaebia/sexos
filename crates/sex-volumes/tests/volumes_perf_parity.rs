@@ -725,6 +725,42 @@ fn parity_exfat_swar_bitmap_fragmented_and_wraparound() {
 }
 
 #[test]
+fn regression_exfat_find_run_same_byte_tail_wraparound() {
+    // Volume with count = 4101 clusters (sector 0: bits 0..4096, sector 1: bits 4096..4101).
+    let count = 4101u32;
+    let (mut disk, bm_off) = build_exfat_image(count);
+    for bit in 0..4096usize {
+        disk.data[bm_off + bit / 8] |= 1 << (bit % 8);
+    }
+    // Keep bits 20..25 (5 clusters) free, plus bits 4096..4101 (5 bits in sector 1's first byte).
+    for bit in 20..25usize {
+        disk.data[bm_off + bit / 8] &= !(1 << (bit % 8));
+    }
+    let mut vol = ExFat::mount(&mut disk).unwrap();
+    // 1. Allocate 5 clusters -> consumes bits 20..25 (clusters 22..27).
+    vol.create(&mut disk, b"/temp5.bin").unwrap();
+    vol.write(&mut disk, b"/temp5.bin", 0, &[0x11u8; 5 * 512]).unwrap();
+    // 2. Allocate 1 cluster -> consumes bit 4096 (cluster 4098), advancing hint to 4099 (bit 4097).
+    vol.create(&mut disk, b"/live_sentinel.bin").unwrap();
+    let sentinel = vec![0xCCu8; 512];
+    vol.write(&mut disk, b"/live_sentinel.bin", 0, &sentinel).unwrap();
+    // 3. Free temp5.bin -> bits 20..25 are free again; hint stays at 4099 (same-byte tail [4097..4101) has 4 bits).
+    vol.remove(&mut disk, b"/temp5.bin").unwrap();
+    // 4. Allocate 5 contiguous clusters: scans same-byte [4097..4101) (4 bits < 5), must NOT
+    //    re-scan bit 4096 or corrupt live_sentinel.bin, and must wrap cleanly to bits 20..25.
+    vol.create(&mut disk, b"/wrap5.bin").unwrap();
+    let payload = vec![0x55u8; 5 * 512];
+    vol.write(&mut disk, b"/wrap5.bin", 0, &payload).unwrap();
+
+    let mut got_sentinel = vec![0u8; 512];
+    vol.read(&mut disk, b"/live_sentinel.bin", 0, &mut got_sentinel).unwrap();
+    assert_eq!(got_sentinel, sentinel, "live_sentinel.bin was corrupted by same-byte tail re-scan!");
+    let mut got_wrap = vec![0u8; 5 * 512];
+    vol.read(&mut disk, b"/wrap5.bin", 0, &mut got_wrap).unwrap();
+    assert_eq!(got_wrap, payload);
+}
+
+#[test]
 fn parity_fat32_sector_scan_and_long_name_collisions() {
     let clusters = 66000u32;
     let mut disk = build_fat32_image(clusters);
