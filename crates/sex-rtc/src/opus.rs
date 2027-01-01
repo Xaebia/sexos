@@ -153,6 +153,7 @@ const PI: f64 = core::f64::consts::PI;
 /// RFC 6716 §4.1 Range Encoder.
 pub struct EcEnc {
     buf: Vec<u8>,
+    base: usize,
     offs: usize,
     end_offs: usize,
     end_window: u32,
@@ -168,6 +169,7 @@ impl EcEnc {
     pub fn new(size: usize) -> Self {
         Self {
             buf: vec![0u8; size],
+            base: 0,
             offs: 0,
             end_offs: 0,
             end_window: 0,
@@ -178,6 +180,29 @@ impl EcEnc {
             val: 0,
             nbits_total: 33,
         }
+    }
+
+    fn new_prefixed(payload_size: usize, prefix: u8) -> Self {
+        let mut buf = vec![0u8; 1 + payload_size];
+        buf[0] = prefix;
+        Self {
+            buf,
+            base: 1,
+            offs: 0,
+            end_offs: 0,
+            end_window: 0,
+            nend_bits: 0,
+            rem: -1,
+            ext: 0,
+            rng: 0x8000_0000,
+            val: 0,
+            nbits_total: 33,
+        }
+    }
+
+    #[inline(always)]
+    fn payload_len(&self) -> usize {
+        self.buf.len() - self.base
     }
 
     pub fn tell_frac(&self) -> i32 {
@@ -203,17 +228,18 @@ impl EcEnc {
     }
 
     fn carry_out(&mut self, c: u32) {
+        let cap = self.payload_len();
         if c != 255 {
             let carry = (c >> 8) as u8;
-            if self.rem >= 0 && self.offs < self.buf.len() {
-                self.buf[self.offs] = (self.rem as u8).wrapping_add(carry);
+            if self.rem >= 0 && self.offs < cap {
+                self.buf[self.base + self.offs] = (self.rem as u8).wrapping_add(carry);
                 self.offs += 1;
             }
             if self.ext > 0 {
                 let sym = 255u8.wrapping_add(carry);
                 while self.ext > 0 {
-                    if self.offs < self.buf.len() {
-                        self.buf[self.offs] = sym;
+                    if self.offs < cap {
+                        self.buf[self.base + self.offs] = sym;
                         self.offs += 1;
                     }
                     self.ext -= 1;
@@ -284,7 +310,8 @@ impl EcEnc {
     }
 
     fn write_byte_at_end(&mut self, b: u8) {
-        if self.offs + self.end_offs >= self.buf.len() {
+        let cap = self.payload_len();
+        if self.offs + self.end_offs >= cap {
             return;
         }
         self.end_offs += 1;
@@ -387,14 +414,15 @@ impl EcEnc {
             window >>= 8;
             used -= 8;
         }
-        if used > 0 && self.end_offs < self.buf.len() {
+        let cap = self.payload_len();
+        if used > 0 && self.end_offs < cap {
             let max_bits = (-l).max(0) as u32;
-            if self.offs + self.end_offs >= self.buf.len() && max_bits < used {
+            if self.offs + self.end_offs >= cap && max_bits < used {
                 window &= (1u32 << max_bits) - 1;
             }
-            let idx = self.buf.len() - self.end_offs - 1;
+            let idx = cap - self.end_offs - 1;
             if idx >= self.offs {
-                self.buf[idx] |= (window & 0xFF) as u8;
+                self.buf[self.base + idx] |= (window & 0xFF) as u8;
             }
         }
         self.buf
@@ -496,7 +524,7 @@ impl Encoder {
             }
         }
 
-        let mut enc = EcEnc::new(PAYLOAD_BYTES);
+        let mut enc = EcEnc::new_prefixed(PAYLOAD_BYTES, 0xF8);
         let total_bits = (PAYLOAD_BYTES as i32) * 8;
 
         // 1. Silence = 0, Postfilter = 0, Transient = 0, Intra = 1.
@@ -624,11 +652,7 @@ impl Encoder {
             }
         }
 
-        let payload = enc.done();
-        let mut pkt = Vec::with_capacity(1 + payload.len());
-        pkt.push(0xF8);
-        pkt.extend_from_slice(&payload);
-        pkt
+        enc.done()
     }
 }
 
@@ -1062,8 +1086,32 @@ fn quant_band_pvq(
 }
 
 fn alg_quant_pvq(x: &[f32], n: usize, k: usize, enc: &mut EcEnc) {
-    let mut abs_x = vec![0.0f32; n];
-    let mut sign_x = vec![1i32; n];
+    const MAX_STACK_N: usize = 176;
+    if n <= MAX_STACK_N {
+        let mut abs_x = [0.0f32; MAX_STACK_N];
+        let mut sign_x = [1i32; MAX_STACK_N];
+        let mut iy = [0i32; MAX_STACK_N];
+        let mut y = [0.0f64; MAX_STACK_N];
+        alg_quant_pvq_inner(x, n, k, enc, &mut abs_x[..n], &mut sign_x[..n], &mut iy[..n], &mut y[..n]);
+    } else {
+        let mut abs_x = vec![0.0f32; n];
+        let mut sign_x = vec![1i32; n];
+        let mut iy = vec![0i32; n];
+        let mut y = vec![0.0f64; n];
+        alg_quant_pvq_inner(x, n, k, enc, &mut abs_x, &mut sign_x, &mut iy, &mut y);
+    }
+}
+
+fn alg_quant_pvq_inner(
+    x: &[f32],
+    n: usize,
+    k: usize,
+    enc: &mut EcEnc,
+    abs_x: &mut [f32],
+    sign_x: &mut [i32],
+    iy: &mut [i32],
+    y: &mut [f64],
+) {
     for j in 0..n {
         if x[j] < 0.0 {
             sign_x[j] = -1;
@@ -1074,8 +1122,6 @@ fn alg_quant_pvq(x: &[f32], n: usize, k: usize, enc: &mut EcEnc) {
         }
     }
 
-    let mut iy = vec![0i32; n];
-    let mut y = vec![0.0f64; n];
     let mut xy = 0.0f64;
     let mut yy = 0.0f64;
     let mut pulses_left = k as i32;
@@ -1125,13 +1171,23 @@ fn alg_quant_pvq(x: &[f32], n: usize, k: usize, enc: &mut EcEnc) {
         iy[j] *= sign_x[j];
     }
 
-    let (idx, nc) = icwrs(n, k, &iy);
+    let (idx, nc) = icwrs(n, k, iy);
     enc.enc_uint(idx, nc);
 }
 
 /// Combinadic PVQ indexer (`icwrs` per RFC 6716 §4.3.4 / `cwrs.c`).
 fn icwrs(n: usize, k_total: usize, y: &[i32]) -> (u32, u32) {
-    let mut u = vec![0u32; k_total + 2];
+    const MAX_STACK_K: usize = 256;
+    if k_total <= MAX_STACK_K {
+        let mut u = [0u32; MAX_STACK_K + 2];
+        icwrs_inner(n, k_total, y, &mut u[..k_total + 2])
+    } else {
+        let mut u = vec![0u32; k_total + 2];
+        icwrs_inner(n, k_total, y, &mut u)
+    }
+}
+
+fn icwrs_inner(n: usize, k_total: usize, y: &[i32], u: &mut [u32]) -> (u32, u32) {
     for k in 1..=(k_total + 1) {
         u[k] = ((k as u32) << 1) - 1;
     }
@@ -1145,7 +1201,7 @@ fn icwrs(n: usize, k_total: usize, y: &[i32]) -> (u32, u32) {
     }
     while j > 0 {
         j -= 1;
-        unext(&mut u, 0);
+        unext(u, 0);
         idx += u[k];
         k += y[j].unsigned_abs() as usize;
         if y[j] < 0 {
@@ -1184,36 +1240,252 @@ fn bitexact_log2tan(isin: i32, icos: i32) -> i32 {
     (ls - lc) * (1 << 11) + f(isin_s) - f(icos_s)
 }
 
-/// Computes the 800 lowest MDCT coefficients (0..20 kHz @ 48 kHz) of a 1920-sample windowed buffer.
-fn compute_mdct_800(buf: &[f32; FRAME_SAMPLES * 2]) -> Vec<f32> {
-    let n = FRAME_SAMPLES;
-    let n2 = n / 2;
-    let mut folded = [0.0f32; FRAME_SAMPLES];
-    for i in 0..n2 {
-        folded[i] = -buf[3 * n2 - 1 - i] - buf[3 * n2 + i];
-        folded[n2 + i] = buf[i] - buf[n - 1 - i];
+const fn const_sin_cos(x: f64) -> (f64, f64) {
+    const TWO_PI: f64 = 2.0 * PI;
+    let mut y = x;
+    while y > PI { y -= TWO_PI; }
+    while y < -PI { y += TWO_PI; }
+    let mut cos_sign = 1.0;
+    if y > 0.5 * PI {
+        y = PI - y;
+        cos_sign = -1.0;
+    } else if y < -0.5 * PI {
+        y = -PI - y;
+        cos_sign = -1.0;
     }
-    let mut out = vec![0.0f32; 800];
-    // Orthonormal CELT MDCT scaling matching clt_mdct_forward (4 / (2*N) = 2 / 960).
-    let scale = 2.0 / (n as f64);
-    for k in 0..800 {
-        let mut acc = 0.0f64;
-        let freq = PI * (k as f64 + 0.5) / (n as f64);
-        // cos(freq * (m + 0.5)) by rotation: one sine and cosine per bin instead of one
-        // per sample. The direct form evaluated 768k cosines a frame and took about half
-        // a core for one 48 kHz stream, which a slower CPU could not keep up with.
-        // The polynomial sine is off by up to ~2e-4, so both rotations are scaled to unit
-        // length; otherwise 960 steps would shrink (or grow) the cosine by ~15 %.
-        let unit = |c: f64, s: f64| { let r = sqrt_approx(c * c + s * s); (c / r, s / r) };
-        let (step_c, step_s) = unit(cos_approx(freq), sin_approx(freq));
-        let (mut c, mut s) = unit(cos_approx(freq * 0.5), sin_approx(freq * 0.5));
-        for &x in folded.iter() {
-            acc += (x as f64) * c;
-            let next_c = c * step_c - s * step_s;
-            s = s * step_c + c * step_s;
-            c = next_c;
+    let x2 = y * y;
+    // Degree-21 Taylor for sin(y) and degree-20 Taylor for cos(y): full 53-bit precision on [-pi/2, pi/2].
+    let mut sin_v = 1.0;
+    let mut term = 1.0;
+    let mut k = 1u32;
+    while k <= 10 {
+        term = -term * x2 / ((2 * k) as f64 * (2 * k + 1) as f64);
+        sin_v += term;
+        k += 1;
+    }
+    sin_v *= y;
+
+    let mut cos_v = 1.0;
+    let mut cterm = 1.0;
+    let mut j = 1u32;
+    while j <= 10 {
+        cterm = -cterm * x2 / ((2 * j - 1) as f64 * (2 * j) as f64);
+        cos_v += cterm;
+        j += 1;
+    }
+    (sin_v, cos_sign * cos_v)
+}
+
+const fn build_pre_twiddle() -> [(f64, f64); 480] {
+    let mut out = [(0.0, 0.0); 480];
+    let mut n = 0usize;
+    while n < 480 {
+        let angle = -PI * (n as f64) / 960.0;
+        let (s, c) = const_sin_cos(angle);
+        out[n] = (c, s);
+        n += 1;
+    }
+    out
+}
+
+const fn build_post_twiddle() -> [(f64, f64); 480] {
+    let mut out = [(0.0, 0.0); 480];
+    let scale = 2.0 / 960.0;
+    let mut j = 0usize;
+    while j < 480 {
+        let angle = -PI * (j as f64 + 0.25) / 960.0;
+        let (s, c) = const_sin_cos(angle);
+        out[j] = (c * scale, s * scale);
+        j += 1;
+    }
+    out
+}
+
+const fn build_twiddle_32() -> [(f64, f64); 16] {
+    let mut out = [(0.0, 0.0); 16];
+    let mut k = 0usize;
+    while k < 16 {
+        let angle = -2.0 * PI * (k as f64) / 32.0;
+        let (s, c) = const_sin_cos(angle);
+        out[k] = (c, s);
+        k += 1;
+    }
+    out
+}
+
+const fn build_twiddle_480() -> [[(f64, f64); 15]; 32] {
+    let mut out = [[(0.0, 0.0); 15]; 32];
+    let mut j1 = 0usize;
+    while j1 < 32 {
+        let mut n2 = 0usize;
+        while n2 < 15 {
+            let angle = -2.0 * PI * ((j1 * n2) as f64) / 480.0;
+            let (s, c) = const_sin_cos(angle);
+            out[j1][n2] = (c, s);
+            n2 += 1;
         }
-        out[k] = (acc * scale) as f32;
+        j1 += 1;
+    }
+    out
+}
+
+const fn build_twiddle_15() -> [[(f64, f64); 5]; 3] {
+    let mut out = [[(0.0, 0.0); 5]; 3];
+    let mut d = 0usize;
+    while d < 3 {
+        let mut b = 0usize;
+        while b < 5 {
+            let angle = -2.0 * PI * ((d * b) as f64) / 15.0;
+            let (s, c) = const_sin_cos(angle);
+            out[d][b] = (c, s);
+            b += 1;
+        }
+        d += 1;
+    }
+    out
+}
+
+const BITREV32: [usize; 32] = [
+    0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30,
+    1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31,
+];
+const PRE_TWIDDLE: [(f64, f64); 480] = build_pre_twiddle();
+const POST_TWIDDLE: [(f64, f64); 480] = build_post_twiddle();
+const TWIDDLE_32: [(f64, f64); 16] = build_twiddle_32();
+const TWIDDLE_480: [[(f64, f64); 15]; 32] = build_twiddle_480();
+const TWIDDLE_15: [[(f64, f64); 5]; 3] = build_twiddle_15();
+
+const SQRT3_2: f64 = 0.866_025_403_784_438_6;
+const COS_2PI_5: f64 = 0.309_016_994_374_947_45;
+const SIN_2PI_5: f64 = 0.951_056_516_295_153_5;
+const COS_4PI_5: f64 = -0.809_016_994_374_947_5;
+const SIN_4PI_5: f64 = 0.587_785_252_292_473_1;
+
+/// Computes the 800 lowest MDCT coefficients (0..20 kHz @ 48 kHz) of a 1920-sample windowed buffer.
+/// Exact O(N log N) DCT-IV via 480-point mixed-radix (32 x 3 x 5) complex FFT, zero heap allocs.
+pub fn compute_mdct_800(buf: &[f32; FRAME_SAMPLES * 2]) -> [f32; 800] {
+    const N: usize = FRAME_SAMPLES;
+    const N2: usize = N / 2; // 480
+
+    let mut folded = [0.0f64; N];
+    for i in 0..N2 {
+        folded[i] = -(buf[3 * N2 - 1 - i] as f64) - buf[3 * N2 + i] as f64;
+        folded[N2 + i] = buf[i] as f64 - buf[N - 1 - i] as f64;
+    }
+
+    // Pre-twiddle 960 real samples into 480 complex points.
+    let mut z = [(0.0f64, 0.0f64); N2];
+    for n in 0..N2 {
+        let a = folded[2 * n];
+        let b = folded[N - 1 - 2 * n];
+        let (wr, wi) = PRE_TWIDDLE[n];
+        z[n] = (a * wr - b * wi, a * wi + b * wr);
+    }
+
+    // Pass 1: 15 independent 32-point radix-2 FFTs + 480-point twiddles.
+    let mut tmp = [(0.0f64, 0.0f64); N2];
+    for n2 in 0..15 {
+        let mut x = [(0.0f64, 0.0f64); 32];
+        for k in 0..32 {
+            x[k] = z[15 * BITREV32[k] + n2];
+        }
+        // Stage 1: len = 2 (twiddle = 1).
+        for base in (0..32).step_by(2) {
+            let (ar, ai) = x[base];
+            let (br, bi) = x[base + 1];
+            x[base] = (ar + br, ai + bi);
+            x[base + 1] = (ar - br, ai - bi);
+        }
+        // Stages 2..=5: len = 4, 8, 16, 32.
+        let mut half = 2usize;
+        let mut step = 8usize;
+        while half < 32 {
+            let len = half * 2;
+            for base in (0..32).step_by(len) {
+                for j in 0..half {
+                    let (wr, wi) = TWIDDLE_32[j * step];
+                    let (ur, ui) = x[base + j];
+                    let (vr, vi) = x[base + j + half];
+                    let tr = vr * wr - vi * wi;
+                    let ti = vr * wi + vi * wr;
+                    x[base + j] = (ur + tr, ui + ti);
+                    x[base + j + half] = (ur - tr, ui - ti);
+                }
+            }
+            half = len;
+            step >>= 1;
+        }
+        for j1 in 0..32 {
+            let (xr, xi) = x[j1];
+            let (wr, wi) = TWIDDLE_480[j1][n2];
+            tmp[j1 * 15 + n2] = (xr * wr - xi * wi, xr * wi + xi * wr);
+        }
+    }
+
+    // Pass 2: 32 independent 15-point (3 x 5) FFTs + post-twiddle + DCT-IV unpack into 800 bins.
+    let mut out = [0.0f32; 800];
+    for j1 in 0..32 {
+        let row = &tmp[j1 * 15..j1 * 15 + 15];
+        let mut mid = [[(0.0f64, 0.0f64); 5]; 3];
+        // 5 x 3-point DFTs + 15-point twiddles.
+        for b in 0..5 {
+            let (x0r, x0i) = row[b];
+            let (x1r, x1i) = row[5 + b];
+            let (x2r, x2i) = row[10 + b];
+            let (sr, si) = (x1r + x2r, x1i + x2i);
+            let (dr, di) = (x1r - x2r, x1i - x2i);
+            let y0 = (x0r + sr, x0i + si);
+            let (tr, ti) = (x0r - 0.5 * sr, x0i - 0.5 * si);
+            let (ur, ui) = (SQRT3_2 * di, -SQRT3_2 * dr);
+            let y1 = (tr + ur, ti + ui);
+            let y2 = (tr - ur, ti - ui);
+
+            mid[0][b] = y0;
+            let (w1r, w1i) = TWIDDLE_15[1][b];
+            mid[1][b] = (y1.0 * w1r - y1.1 * w1i, y1.0 * w1i + y1.1 * w1r);
+            let (w2r, w2i) = TWIDDLE_15[2][b];
+            mid[2][b] = (y2.0 * w2r - y2.1 * w2i, y2.0 * w2i + y2.1 * w2r);
+        }
+        // 3 x 5-point DFTs + direct post-twiddle unpack.
+        for d in 0..3 {
+            let v = &mid[d];
+            let (s1r, s1i) = (v[1].0 + v[4].0, v[1].1 + v[4].1);
+            let (d1r, d1i) = (v[1].0 - v[4].0, v[1].1 - v[4].1);
+            let (s2r, s2i) = (v[2].0 + v[3].0, v[2].1 + v[3].1);
+            let (d2r, d2i) = (v[2].0 - v[3].0, v[2].1 - v[3].1);
+
+            let t1r = v[0].0 + COS_2PI_5 * s1r + COS_4PI_5 * s2r;
+            let t1i = v[0].1 + COS_2PI_5 * s1i + COS_4PI_5 * s2i;
+            let u1r = SIN_2PI_5 * d1i + SIN_4PI_5 * d2i;
+            let u1i = -(SIN_2PI_5 * d1r + SIN_4PI_5 * d2r);
+
+            let t2r = v[0].0 + COS_4PI_5 * s1r + COS_2PI_5 * s2r;
+            let t2i = v[0].1 + COS_4PI_5 * s1i + COS_2PI_5 * s2i;
+            let u2r = SIN_4PI_5 * d1i - SIN_2PI_5 * d2i;
+            let u2i = -(SIN_4PI_5 * d1r - SIN_2PI_5 * d2r);
+
+            let bins5 = [
+                (v[0].0 + s1r + s2r, v[0].1 + s1i + s2i),
+                (t1r + u1r, t1i + u1i),
+                (t2r + u2r, t2i + u2i),
+                (t2r - u2r, t2i - u2i),
+                (t1r - u1r, t1i - u1i),
+            ];
+            for (c, (zr, zi)) in bins5.into_iter().enumerate() {
+                let j = 32 * (3 * c + d) + j1;
+                let (pr, pi) = POST_TWIDDLE[j];
+                let yr = zr * pr - zi * pi;
+                let yi = zr * pi + zi * pr;
+                let k_even = 2 * j;
+                if k_even < 800 {
+                    out[k_even] = yr as f32;
+                }
+                let k_odd = N - 1 - 2 * j;
+                if k_odd < 800 {
+                    out[k_odd] = (-yi) as f32;
+                }
+            }
+        }
     }
     out
 }
@@ -1232,6 +1504,7 @@ fn round_clamp_i32(v: f32, lo: i32, hi: i32) -> i32 {
     r.clamp(lo, hi)
 }
 
+#[cfg(test)]
 fn sin_approx(x: f64) -> f64 {
     let two_pi = 2.0 * PI;
     let mut y = x % two_pi;
@@ -1243,12 +1516,8 @@ fn sin_approx(x: f64) -> f64 {
     y * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 / 5040.0)))
 }
 
-fn cos_approx(x: f64) -> f64 {
-    sin_approx(x + 0.5 * PI)
-}
-
 fn atan2_approx(y: f64, x: f64) -> f64 {
-    if x == 0.0 && y == 0.0 {
+    if !x.is_finite() || !y.is_finite() || (x == 0.0 && y == 0.0) {
         return 0.0;
     }
     let ax = if x < 0.0 { -x } else { x };
@@ -1270,17 +1539,22 @@ fn atan2_approx(y: f64, x: f64) -> f64 {
     r
 }
 
+#[inline]
 fn sqrt_approx(x: f64) -> f64 {
-    if x <= 0.0 { return 0.0; }
-    let mut g = if x > 1.0 { x * 0.5 } else { 1.0 };
-    for _ in 0..12 {
-        g = 0.5 * (g + x / g);
+    if !x.is_finite() || x <= 0.0 {
+        return if x.is_infinite() && x > 0.0 { x } else { 0.0 };
     }
-    g
+    // IEEE-754 exponent halving seed + 4 Newton-Raphson steps -> full 53-bit precision across all magnitudes.
+    let mut g = f64::from_bits((x.to_bits() >> 1) + (0x3FF0_0000_0000_0000 >> 1));
+    g = 0.5 * (g + x / g);
+    g = 0.5 * (g + x / g);
+    g = 0.5 * (g + x / g);
+    0.5 * (g + x / g)
 }
 
+#[inline]
 fn log2_approx(x: f64) -> f64 {
-    if x <= 0.0 { return -30.0; }
+    if !x.is_finite() || x <= 0.0 { return -30.0; }
     let bits = x.to_bits();
     let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
     let mant_bits = (bits & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000;

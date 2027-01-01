@@ -103,10 +103,11 @@ impl LipSync {
     /// should be shown. Pictures with no sound to follow show at once, unmeasured.
     pub fn due(&self, ts: u32, since: u64, now: u64) -> Due {
         let (Some(v), Some(sound)) = (self.video, self.sound_at(now)) else { return Due::Show { skew_ms: None } };
-        let skew = v.sender_ms(ts) - sound;
-        if skew > AHEAD_OK_MS && now < since + MAX_HOLD_MS {
+        let skew = v.sender_ms(ts).saturating_sub(sound);
+        let cap = since.saturating_add(MAX_HOLD_MS);
+        if skew > AHEAD_OK_MS && now < cap {
             let wait = (skew - AHEAD_OK_MS / 2).max(1) as u64;
-            return Due::Hold { until: (now + wait).min(since + MAX_HOLD_MS) };
+            return Due::Hold { until: now.saturating_add(wait).min(cap) };
         }
         Due::Show { skew_ms: Some(skew) }
     }
@@ -121,17 +122,33 @@ impl LipSync {
     /// The figures since the last call, and start a new window.
     pub fn take_window(&mut self) -> SkewWindow {
         let mut w = SkewWindow { shown: core::mem::take(&mut self.shown), held: core::mem::take(&mut self.held), ..Default::default() };
-        let mut s = core::mem::take(&mut self.skews);
-        w.measured = s.len() as u32;
-        if s.is_empty() { return w; }
+        let len = self.skews.len();
+        w.measured = len as u32;
+        if len == 0 { return w; }
         // Picture early (positive skew) = sound late.
-        w.noticeable = s.iter().filter(|&&k| k > DETECT_SOUND_LATE_MS || k < -DETECT_SOUND_EARLY_MS).count() as u32;
-        s.sort_unstable();
-        w.p50_ms = s[s.len() / 2];
-        let mut a: Vec<i64> = s.iter().map(|k| k.abs()).collect();
-        a.sort_unstable();
-        w.p95_abs_ms = a[(a.len() * 95 / 100).min(a.len() - 1)];
-        w.max_abs_ms = *a.last().unwrap();
+        let mut noticeable = 0u32;
+        for &k in &self.skews {
+            if k > DETECT_SOUND_LATE_MS || k < -DETECT_SOUND_EARLY_MS {
+                noticeable += 1;
+            }
+        }
+        w.noticeable = noticeable;
+        // O(N) selection for p50, then in-place abs + O(N) selection for p95/max (zero extra alloc).
+        let (_, &mut p50, _) = self.skews.select_nth_unstable(len / 2);
+        w.p50_ms = p50;
+        let mut max_abs = 0i64;
+        for k in &mut self.skews {
+            let a = k.saturating_abs();
+            *k = a;
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        w.max_abs_ms = max_abs;
+        let p95_idx = (len * 95 / 100).min(len - 1);
+        let (_, &mut p95, _) = self.skews.select_nth_unstable(p95_idx);
+        w.p95_abs_ms = p95;
+        self.skews.clear();
         w
     }
 }
