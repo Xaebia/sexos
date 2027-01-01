@@ -7,7 +7,7 @@
 //! written in its new place before the old one is deleted, and every FAT copy is kept
 //! the same. Times come from [`Volume::set_now`]; without a clock, files are dated
 //! 1980-01-01 as on any FAT device with no clock.
-use crate::{days_from_civil, le16, le32, parts, read_bytes, split_last, write_bytes, Disk, Entry, Error, Format, Kind, Result, Stat, Volume, SECTOR};
+use crate::{days_from_civil, fast, le16, le32, parts, read_bytes, split_last, write_bytes, Disk, Entry, Error, Format, Kind, Result, Stat, Volume, SECTOR};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -36,7 +36,6 @@ enum Dir { FixedRoot, Chain(u32) }
 #[derive(Clone, Debug)]
 struct Found {
     name: String,
-    short: [u8; 11],
     attr: u8,
     cluster: u32,
     size: u32,
@@ -179,7 +178,7 @@ impl Fat {
         let fat_sectors = if le16(&b, 22) != 0 { le16(&b, 22) as u64 } else { le32(&b, 36) as u64 };
         let root_sectors = (root_slots * SLOT as u64).div_ceil(bps);
         let data_sector = reserved + fats * fat_sectors + root_sectors;
-        if data_sector >= total || total * bps > disk.sectors() * SECTOR as u64 + bps { return Err(Error::Corrupt); }
+        if data_sector >= total || total * bps > disk.sectors().saturating_mul(SECTOR as u64).saturating_add(bps) { return Err(Error::Corrupt); }
         let clusters = (total - data_sector) / spc;
         let format = if clusters < 4085 { Format::Fat12 } else if clusters < 65525 { Format::Fat16 } else { Format::Fat32 };
         let need = match format { Format::Fat12 => (clusters + 2) * 3 / 2, Format::Fat16 => (clusters + 2) * 2, _ => (clusters + 2) * 4 };
@@ -222,15 +221,23 @@ impl Fat {
     fn eoc(&self) -> u32 { match self.format { Format::Fat12 => 0xFFF, Format::Fat16 => 0xFFFF, _ => 0x0FFF_FFFF } }
     fn is_end(&self, v: u32) -> bool { v < 2 || v >= self.clusters_end }
 
-    /// One FAT byte, through a one-sector cache of the first FAT.
-    fn fat_byte(&mut self, disk: &mut dyn Disk, at: u64) -> Result<u8> {
-        let sector = at / self.bps;
+    /// Loads one FAT sector into the single-sector cache, reusing its backing buffer.
+    fn load_fat_sector(&mut self, disk: &mut dyn Disk, sector: u64) -> Result<&[u8]> {
         if self.cache.as_ref().map(|c| c.0) != Some(sector) {
-            let mut buf = vec![0u8; self.bps as usize];
+            let mut buf = match self.cache.take() {
+                Some((_, b)) if b.len() == self.bps as usize => b,
+                _ => vec![0u8; self.bps as usize],
+            };
             read_bytes(disk, self.fat_start + sector * self.bps, &mut buf)?;
             self.cache = Some((sector, buf));
         }
-        Ok(self.cache.as_ref().unwrap().1[(at % self.bps) as usize])
+        Ok(&self.cache.as_ref().unwrap().1)
+    }
+    /// One FAT byte, through a one-sector cache of the first FAT.
+    fn fat_byte(&mut self, disk: &mut dyn Disk, at: u64) -> Result<u8> {
+        let sector = at / self.bps;
+        let within = (at % self.bps) as usize;
+        Ok(self.load_fat_sector(disk, sector)?[within])
     }
     fn get(&mut self, disk: &mut dyn Disk, c: u32) -> Result<u32> {
         if !(2..self.clusters_end).contains(&c) { return Err(Error::Corrupt); }
@@ -240,12 +247,17 @@ impl Fat {
                 let v = self.fat_byte(disk, at)? as u32 | (self.fat_byte(disk, at + 1)? as u32) << 8;
                 if c & 1 == 1 { v >> 4 } else { v & 0xFFF }
             }
-            Format::Fat16 => { let at = c as u64 * 2; self.fat_byte(disk, at)? as u32 | (self.fat_byte(disk, at + 1)? as u32) << 8 }
+            Format::Fat16 => {
+                let at = c as u64 * 2;
+                let within = (at % self.bps) as usize;
+                let s = self.load_fat_sector(disk, at / self.bps)?;
+                le16(s, within) as u32
+            }
             _ => {
                 let at = c as u64 * 4;
-                let mut v = 0u32;
-                for i in 0..4 { v |= (self.fat_byte(disk, at + i)? as u32) << (8 * i); }
-                v & 0x0FFF_FFFF
+                let within = (at % self.bps) as usize;
+                let s = self.load_fat_sector(disk, at / self.bps)?;
+                le32(s, within) & 0x0FFF_FFFF
             }
         })
     }
@@ -292,20 +304,98 @@ impl Fat {
     }
     fn count_free(&mut self, disk: &mut dyn Disk) -> Result<u32> {
         if let Some(f) = self.free { return Ok(f); }
-        let mut n = 0;
-        for c in 2..self.clusters_end { if self.get(disk, c)? == 0 { n += 1; } }
+        let mut n = 0u32;
+        match self.format {
+            Format::Fat32 => {
+                let per = (self.bps / 4) as u32;
+                let mut c = 2u32;
+                while c < self.clusters_end {
+                    let sec = (c / per) as u64;
+                    let off = (c % per) as usize;
+                    let take = (self.clusters_end - c).min(per - off as u32) as usize;
+                    let s = self.load_fat_sector(disk, sec)?;
+                    for entry in s[off * 4..(off + take) * 4].chunks_exact(4) {
+                        if (u32::from_le_bytes(entry.try_into().unwrap()) & 0x0FFF_FFFF) == 0 {
+                            n += 1;
+                        }
+                    }
+                    c += take as u32;
+                }
+            }
+            Format::Fat16 => {
+                let per = (self.bps / 2) as u32;
+                let mut c = 2u32;
+                while c < self.clusters_end {
+                    let sec = (c / per) as u64;
+                    let off = (c % per) as usize;
+                    let take = (self.clusters_end - c).min(per - off as u32) as usize;
+                    let s = self.load_fat_sector(disk, sec)?;
+                    for entry in s[off * 2..(off + take) * 2].chunks_exact(2) {
+                        if u16::from_le_bytes([entry[0], entry[1]]) == 0 {
+                            n += 1;
+                        }
+                    }
+                    c += take as u32;
+                }
+            }
+            _ => {
+                for c in 2..self.clusters_end { if self.get(disk, c)? == 0 { n += 1; } }
+            }
+        }
         self.free = Some(n);
         Ok(n)
     }
+    /// Finds the first free cluster in `lo..hi` by scanning cached FAT sectors directly.
+    fn find_free_in(&mut self, disk: &mut dyn Disk, lo: u32, hi: u32) -> Result<Option<u32>> {
+        if lo >= hi { return Ok(None); }
+        match self.format {
+            Format::Fat32 => {
+                let per = (self.bps / 4) as u32;
+                let mut c = lo;
+                while c < hi {
+                    let sec = (c / per) as u64;
+                    let off = (c % per) as usize;
+                    let take = (hi - c).min(per - off as u32) as usize;
+                    let s = self.load_fat_sector(disk, sec)?;
+                    for (k, entry) in s[off * 4..(off + take) * 4].chunks_exact(4).enumerate() {
+                        if (u32::from_le_bytes(entry.try_into().unwrap()) & 0x0FFF_FFFF) == 0 {
+                            return Ok(Some(c + k as u32));
+                        }
+                    }
+                    c += take as u32;
+                }
+                Ok(None)
+            }
+            Format::Fat16 => {
+                let per = (self.bps / 2) as u32;
+                let mut c = lo;
+                while c < hi {
+                    let sec = (c / per) as u64;
+                    let off = (c % per) as usize;
+                    let take = (hi - c).min(per - off as u32) as usize;
+                    let s = self.load_fat_sector(disk, sec)?;
+                    for (k, entry) in s[off * 2..(off + take) * 2].chunks_exact(2).enumerate() {
+                        if u16::from_le_bytes([entry[0], entry[1]]) == 0 {
+                            return Ok(Some(c + k as u32));
+                        }
+                    }
+                    c += take as u32;
+                }
+                Ok(None)
+            }
+            _ => {
+                for c in lo..hi { if self.get(disk, c)? == 0 { return Ok(Some(c)); } }
+                Ok(None)
+            }
+        }
+    }
     /// A free cluster, marked end-of-chain, linked after `prev` if there is one.
     fn allocate(&mut self, disk: &mut dyn Disk, prev: Option<u32>, zero: bool) -> Result<u32> {
-        let span = self.clusters_end - 2;
         let start = if (2..self.clusters_end).contains(&self.next_free) { self.next_free } else { 2 };
-        let mut found = None;
-        for i in 0..span {
-            let c = 2 + (start - 2 + i) % span;
-            if self.get(disk, c)? == 0 { found = Some(c); break; }
-        }
+        let found = match self.find_free_in(disk, start, self.clusters_end)? {
+            Some(c) => Some(c),
+            None => self.find_free_in(disk, 2, start)?,
+        };
         let c = found.ok_or(Error::NoSpace)?;
         if zero { self.zero_cluster(disk, c)?; }
         let eoc = self.eoc();
@@ -325,8 +415,15 @@ impl Fat {
         Ok(())
     }
     fn zero_cluster(&mut self, disk: &mut dyn Disk, c: u32) -> Result<()> {
-        let zeros = vec![0u8; self.cluster_bytes as usize];
-        write_bytes(disk, self.cluster_at(c), &zeros)
+        let mut at = self.cluster_at(c);
+        let mut rem = self.cluster_bytes;
+        while rem > 0 {
+            let take = rem.min(fast::ZERO_PAGE.len() as u64) as usize;
+            write_bytes(disk, at, &fast::ZERO_PAGE[..take])?;
+            at += take as u64;
+            rem -= take as u64;
+        }
+        Ok(())
     }
 
     fn load(&mut self, disk: &mut dyn Disk, dir: Dir) -> Result<Listing> {
@@ -342,11 +439,12 @@ impl Fat {
                 // A directory can't exceed 65536 entries (2 MiB).
                 for c in self.chain(disk, first)? {
                     let from = raw.len();
-                    raw.resize(from + self.cluster_bytes as usize, 0);
+                    let next_len = from.checked_add(self.cluster_bytes as usize).ok_or(Error::Corrupt)?;
+                    if next_len > 2 * 1024 * 1024 { return Err(Error::Corrupt); }
+                    raw.resize(next_len, 0);
                     read_bytes(disk, self.cluster_at(c), &mut raw[from..])?;
                     let base = self.cluster_at(c);
                     for i in 0..self.cluster_bytes / SLOT as u64 { at.push(base + i * SLOT as u64); }
-                    if raw.len() > 2 * 1024 * 1024 { return Err(Error::Corrupt); }
                 }
             }
         }
@@ -387,7 +485,7 @@ impl Fat {
             let cluster = (le16(s, 20) as u32) << 16 & if self.format == Format::Fat32 { 0x0FFF_0000 } else { 0 } | le16(s, 26) as u32;
             let mut tail = [0u8; 20];
             tail.copy_from_slice(&s[12..32]);
-            out.push(Found { name, short, attr: s[11], cluster, size: le32(s, 28), first, main: i, tail });
+            out.push(Found { name, attr: s[11], cluster, size: le32(s, 28), first, main: i, tail });
         }
         out
     }
@@ -444,7 +542,16 @@ impl Fat {
         let mut l = self.load(disk, dir)?;
         let existing = self.entries(&l);
         if existing.iter().any(|e| same_name(&e.name, name)) { return Err(Error::Exists); }
-        let taken = |s: &[u8; 11]| (0..l.slots()).take_while(|i| l.slot(*i)[0] != 0).any(|i| l.slot(i)[..11] == s[..] && l.slot(i)[11] & 0x3F != ATTR_LFN);
+        let mut taken_shorts: Vec<[u8; 11]> = Vec::new();
+        for i in 0..l.slots() {
+            let s = l.slot(i);
+            if s[0] == 0 { break; }
+            if s[0] != 0xE5 && s[11] & 0x3F != ATTR_LFN {
+                taken_shorts.push(s[..11].try_into().unwrap());
+            }
+        }
+        taken_shorts.sort_unstable();
+        let taken = |s: &[u8; 11]| taken_shorts.binary_search(s).is_ok();
         let (short, flags, long) = match exact_short(name) {
             Some((s, f)) if !taken(&s) => (s, f, false),
             _ => {
@@ -549,9 +656,9 @@ impl Fat {
         let zero_end = zero_end.min(len);
         let mut at = old;
         while at < zero_end {
-            let take = (zero_end - at).min(256 * 1024);
-            self.write_data(disk, first, at, &vec![0u8; take as usize])?;
-            at += take;
+            let take = (zero_end - at).min(fast::ZERO_PAGE.len() as u64) as usize;
+            self.write_data(disk, first, at, &fast::ZERO_PAGE[..take])?;
+            at += take as u64;
         }
         Ok(first)
     }

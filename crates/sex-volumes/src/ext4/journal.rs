@@ -37,9 +37,9 @@ fn be32(b: &[u8], at: usize) -> u32 { u32::from_be_bytes(b[at..at + 4].try_into(
 struct Log { map: Vec<u64>, first: u64, last: u64, bs: usize }
 impl Log {
     fn next(&self, at: u64) -> u64 { if at + 1 >= self.last { self.first } else { at + 1 } }
-    fn read(&self, v: &Ext4, disk: &mut dyn Disk, at: u64) -> Result<Vec<u8>> {
+    fn read_into(&self, v: &Ext4, disk: &mut dyn Disk, at: u64, buf: &mut [u8]) -> Result<()> {
         let phys = *self.map.get(at as usize).ok_or(Error::Corrupt)?;
-        v.block(disk, phys)
+        v.block_into(disk, phys, buf)
     }
 }
 
@@ -81,8 +81,9 @@ pub(super) fn replay(v: &mut Ext4, disk: &mut dyn Disk, inum: u32) -> Result<usi
         let mut open = Tx { seq, blocks: Vec::new() };
         let mut open_revokes: Vec<u64> = Vec::new();
         let mut at = start;
+        let mut b = alloc::vec![0u8; log.bs];
         for _ in 0..maxlen {
-            let b = log.read(v, disk, at)?;
+            log.read_into(v, disk, at, &mut b)?;
             if be32(&b, 0) != MAGIC || be32(&b, 8) != seq { break; }
             match be32(&b, 4) {
                 DESCRIPTOR => {
@@ -122,9 +123,9 @@ pub(super) fn replay(v: &mut Ext4, disk: &mut dyn Disk, inum: u32) -> Result<usi
             for &(home, pos, escaped) in &tx.blocks {
                 if revoked.get(&home).is_some_and(|r| r.wrapping_sub(tx.seq) as i32 >= 0) { continue; }
                 if home == 0 || home >= v.blocks { return Err(Error::Corrupt); }
-                let mut data = log.read(v, disk, pos)?;
-                if escaped { data[..4].copy_from_slice(&MAGIC.to_be_bytes()); }
-                write_bytes(disk, home * v.bs, &data)?;
+                log.read_into(v, disk, pos, &mut b)?;
+                if escaped { b[..4].copy_from_slice(&MAGIC.to_be_bytes()); }
+                write_bytes(disk, home * v.bs, &b)?;
                 written += 1;
             }
         }

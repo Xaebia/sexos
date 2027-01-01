@@ -22,6 +22,7 @@ pub mod ext4;
 pub mod ntfs;
 pub mod diagnose;
 pub mod btrfs;
+pub(crate) mod fast;
 mod lzo;
 
 pub const SECTOR: usize = 512;
@@ -61,12 +62,16 @@ pub struct Slice<'a> { pub disk: &'a mut dyn Disk, pub start: u64, pub len: u64 
 impl Disk for Slice<'_> {
     fn sectors(&self) -> u64 { self.len }
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
-        if lba + (buf.len() / SECTOR) as u64 > self.len { return Err(Error::Io); }
-        self.disk.read(self.start + lba, buf)
+        let count = (buf.len() / SECTOR) as u64;
+        if lba.checked_add(count).is_none_or(|end| end > self.len) { return Err(Error::Io); }
+        let phys = self.start.checked_add(lba).ok_or(Error::Io)?;
+        self.disk.read(phys, buf)
     }
     fn write(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
-        if lba + (buf.len() / SECTOR) as u64 > self.len { return Err(Error::Io); }
-        self.disk.write(self.start + lba, buf)
+        let count = (buf.len() / SECTOR) as u64;
+        if lba.checked_add(count).is_none_or(|end| end > self.len) { return Err(Error::Io); }
+        let phys = self.start.checked_add(lba).ok_or(Error::Io)?;
+        self.disk.write(phys, buf)
     }
     fn flush(&mut self) -> Result<()> { self.disk.flush() }
 }
@@ -110,8 +115,8 @@ impl Disk for Shadowed<'_> {
     }
     fn write(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
         let n = buf.len() / SECTOR;
-        if lba.saturating_add(n as u64) > self.sectors() { return Err(Error::Io); }
-        if self.shadow.0.len() + n > Shadow::MAX { return Err(Error::ReadOnly); }
+        if lba.checked_add(n as u64).is_none_or(|end| end > self.sectors()) { return Err(Error::Io); }
+        if self.shadow.0.len().saturating_add(n) > Shadow::MAX { return Err(Error::ReadOnly); }
         for (k, c) in buf.chunks_exact(SECTOR).enumerate() {
             self.shadow.0.insert(lba + k as u64, Box::new(c.try_into().unwrap()));
         }
@@ -125,7 +130,7 @@ pub fn read_bytes(disk: &mut dyn Disk, offset: u64, buf: &mut [u8]) -> Result<()
     let mut sector = [0u8; SECTOR];
     let mut done = 0;
     while done < buf.len() {
-        let at = offset + done as u64;
+        let at = offset.checked_add(done as u64).ok_or(Error::Io)?;
         let (lba, within) = (at / SECTOR as u64, (at % SECTOR as u64) as usize);
         let left = buf.len() - done;
         if within == 0 && left >= SECTOR {
@@ -146,7 +151,7 @@ pub fn write_bytes(disk: &mut dyn Disk, offset: u64, data: &[u8]) -> Result<()> 
     let mut sector = [0u8; SECTOR];
     let mut done = 0;
     while done < data.len() {
-        let at = offset + done as u64;
+        let at = offset.checked_add(done as u64).ok_or(Error::Io)?;
         let (lba, within) = (at / SECTOR as u64, (at % SECTOR as u64) as usize);
         let left = data.len() - done;
         if within == 0 && left >= SECTOR {

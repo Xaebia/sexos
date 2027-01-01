@@ -14,7 +14,7 @@
 //! directory can lose entries but new names go only into plain ones. Block groups whose
 //! bitmaps were never initialised (`BLOCK_UNINIT`, `INODE_UNINIT`) are not allocated from.
 use super::*;
-use crate::{split_last, write_bytes};
+use crate::{fast, split_last, write_bytes};
 
 const INCOMPAT_RECOVER: u32 = 0x4;
 const INCOMPAT_EXTENTS: u32 = 0x40;
@@ -57,22 +57,10 @@ impl State {
 }
 
 /// crc32c as ext4 uses it: the raw update, no inversion before or after.
-const fn crc_table() -> [u32; 256] {
-    let mut t = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut k = 0;
-        while k < 8 { c = if c & 1 != 0 { (c >> 1) ^ 0x82F6_3B78 } else { c >> 1 }; k += 1; }
-        t[i] = c;
-        i += 1;
-    }
-    t
-}
-static CRC: [u32; 256] = crc_table();
-pub(crate) fn crc32c(mut crc: u32, data: &[u8]) -> u32 {
-    for b in data { crc = CRC[((crc ^ *b as u32) & 0xFF) as usize] ^ (crc >> 8); }
-    crc
+/// Delegates to the shared Slice-by-8 implementation.
+#[inline]
+pub(crate) fn crc32c(crc: u32, data: &[u8]) -> u32 {
+    fast::crc32c_raw(crc, data)
 }
 
 fn put16(b: &mut [u8], at: usize, v: u16) { b[at..at + 2].copy_from_slice(&v.to_le_bytes()); }
@@ -82,36 +70,109 @@ fn put32(b: &mut [u8], at: usize, v: u32) { b[at..at + 4].copy_from_slice(&v.to_
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ext { l: u64, n: u64, p: u64, unwritten: bool }
 
-fn covering(list: &[Ext], l: u64) -> Option<Ext> { list.iter().copied().find(|e| e.l <= l && l < e.l + e.n) }
-fn next_start(list: &[Ext], l: u64) -> Option<u64> { list.iter().filter(|e| e.l > l).map(|e| e.l).min() }
+/// O(log N) lookup of the extent covering logical block `l` in a sorted, non-overlapping list.
+fn covering(list: &[Ext], l: u64) -> Option<Ext> {
+    let idx = list.partition_point(|e| e.l <= l).checked_sub(1)?;
+    let e = list[idx];
+    (l < e.l + e.n).then_some(e)
+}
+/// O(log N) lookup of the first extent starting strictly after `l`.
+fn next_start(list: &[Ext], l: u64) -> Option<u64> {
+    let idx = list.partition_point(|e| e.l <= l);
+    list.get(idx).map(|e| e.l)
+}
+/// O(log N) lookup of the last extent starting strictly before `l`.
+fn prev_before(list: &[Ext], l: u64) -> Option<Ext> {
+    let idx = list.partition_point(|e| e.l < l).checked_sub(1)?;
+    Some(list[idx])
+}
 /// Maps `n` blocks from `l` to `p`, written, replacing whatever covered them.
-fn put(list: &mut Vec<Ext>, l: u64, n: u64, p: u64) {
-    let mut out = Vec::with_capacity(list.len() + 2);
-    for e in list.iter().copied() {
-        if e.l + e.n <= l || e.l >= l + n { out.push(e); continue; }
-        if e.l < l { out.push(Ext { n: l - e.l, ..e }); }
-        if e.l + e.n > l + n { let cut = l + n - e.l; out.push(Ext { l: l + n, n: e.n - cut, p: e.p + cut, unwritten: e.unwritten }); }
+/// O(1) amortized for sequential appends; O(log N + local) for in-place updates.
+fn put(list: &mut Vec<Ext>, mut l: u64, mut n: u64, mut p: u64) {
+    if n == 0 { return; }
+    // Fast path: appending at or past the end of the sorted extent list.
+    if list.last().is_none_or(|last| last.l + last.n <= l) {
+        if let Some(last) = list.last_mut() {
+            if !last.unwritten && last.l + last.n == l && last.p + last.n == p && last.n < EXT_MAX {
+                let grow = n.min(EXT_MAX - last.n);
+                last.n += grow;
+                l += grow;
+                p += grow;
+                n -= grow;
+            }
+        }
+        while n > 0 {
+            let take = n.min(EXT_MAX);
+            list.push(Ext { l, n: take, p, unwritten: false });
+            l += take;
+            p += take;
+            n -= take;
+        }
+        return;
     }
-    out.push(Ext { l, n, p, unwritten: false });
-    out.sort_by_key(|e| e.l);
-    *list = normalise(out);
+    let end = l + n;
+    let lo = list.partition_point(|e| e.l + e.n < l);
+    let mut hi = list.partition_point(|e| e.l <= end);
+    // Include any immediately contiguous right neighbors so split boundaries stay canonical.
+    while hi > lo && hi < list.len() {
+        let prev = list[hi - 1];
+        let cur = list[hi];
+        if prev.l + prev.n == cur.l && prev.p + prev.n == cur.p && prev.unwritten == cur.unwritten {
+            hi += 1;
+        } else {
+            break;
+        }
+    }
+    let mut local = Vec::with_capacity((hi - lo) + 3);
+    let mut inserted = false;
+    for &e in &list[lo..hi] {
+        if e.l + e.n <= l {
+            local.push(e);
+            continue;
+        }
+        if e.l < l {
+            local.push(Ext { n: l - e.l, ..e });
+        }
+        if !inserted {
+            local.push(Ext { l, n, p, unwritten: false });
+            inserted = true;
+        }
+        if e.l >= end {
+            local.push(e);
+        } else if e.l + e.n > end {
+            let cut = end - e.l;
+            local.push(Ext { l: end, n: e.n - cut, p: e.p + cut, unwritten: e.unwritten });
+        }
+    }
+    if !inserted {
+        local.push(Ext { l, n, p, unwritten: false });
+    }
+    let norm = normalise(local);
+    list.splice(lo..hi, norm);
 }
 /// Joins neighbours that continue each other and splits extents too long for the format.
 fn normalise(list: Vec<Ext>) -> Vec<Ext> {
     let mut out: Vec<Ext> = Vec::with_capacity(list.len());
-    for e in list {
-        if let Some(last) = out.last_mut() {
-            if last.l + last.n == e.l && last.p + last.n == e.p && last.unwritten == e.unwritten { last.n += e.n; continue; }
-        }
-        out.push(e);
-    }
-    let mut split = Vec::with_capacity(out.len());
-    for mut e in out {
+    for mut e in list {
         let max = if e.unwritten { EXT_MAX - 1 } else { EXT_MAX };
-        while e.n > max { split.push(Ext { n: max, ..e }); e = Ext { l: e.l + max, n: e.n - max, p: e.p + max, unwritten: e.unwritten }; }
-        split.push(e);
+        if let Some(last) = out.last_mut() {
+            if last.l + last.n == e.l && last.p + last.n == e.p && last.unwritten == e.unwritten && last.n < max {
+                let grow = e.n.min(max - last.n);
+                last.n += grow;
+                e.l += grow;
+                e.p += grow;
+                e.n -= grow;
+            }
+        }
+        while e.n > max {
+            out.push(Ext { n: max, ..e });
+            e = Ext { l: e.l + max, n: e.n - max, p: e.p + max, unwritten: e.unwritten };
+        }
+        if e.n > 0 {
+            out.push(e);
+        }
     }
-    split
+    out
 }
 
 fn file_type(mode: u16) -> u8 {
@@ -174,36 +235,37 @@ impl Ext4 {
     fn alloc_blocks(&mut self, disk: &mut dyn Disk, goal: u64, want: u64) -> Result<(u64, u64)> {
         let goal = goal.clamp(self.first_block, self.blocks - 1);
         let start_group = (goal - self.first_block) / self.blocks_per_group;
+        let mut bitmap = vec![0u8; self.bs as usize];
         for k in 0..self.groups {
             let g = (start_group + k) % self.groups;
             if self.dget(g, 0x0C, 0x2C, 2) == 0 || le16(self.desc(g), 0x12) & BG_BLOCK_UNINIT != 0 { continue; }
             let at = self.block_bitmap(g);
-            let mut bitmap = self.block(disk, at)?;
-            let count = self.group_blocks(g);
-            let free = |b: &[u8], i: u64| b[(i / 8) as usize] & (1 << (i % 8)) == 0;
-            let from = if k == 0 { goal - self.first_block - g * self.blocks_per_group } else { 0 };
-            let first = (from..count).find(|&i| free(&bitmap, i)).or_else(|| (0..from).find(|&i| free(&bitmap, i)));
+            self.block_into(disk, at, &mut bitmap)?;
+            let count = self.group_blocks(g) as usize;
+            let from = if k == 0 { (goal - self.first_block - g * self.blocks_per_group) as usize } else { 0 };
+            let first = fast::find_first_zero_bit(&bitmap, from, count)
+                .or_else(|| fast::find_first_zero_bit(&bitmap, 0, from));
             let Some(first) = first else { continue };
-            let mut n = 0;
-            while n < want && first + n < count && free(&bitmap, first + n) { bitmap[((first + n) / 8) as usize] |= 1 << ((first + n) % 8); n += 1; }
+            let n = fast::claim_zero_run(&mut bitmap, first, count, want.min(usize::MAX as u64) as usize) as u64;
             write_bytes(disk, at * self.bs, &bitmap)?;
             self.bitmap_csum(g, &bitmap, false);
             let left = self.dget(g, 0x0C, 0x2C, 2) - n;
             self.dset(g, 0x0C, 0x2C, left);
             self.free -= n;
-            return Ok((self.first_block + g * self.blocks_per_group + first, n));
+            return Ok((self.first_block + g * self.blocks_per_group + first as u64, n));
         }
         Err(Error::NoSpace)
     }
     fn free_blocks(&mut self, disk: &mut dyn Disk, mut start: u64, mut n: u64) -> Result<()> {
+        let mut bitmap = vec![0u8; self.bs as usize];
         while n > 0 {
             if start < self.first_block || start >= self.blocks { return Err(Error::Corrupt); }
             let g = (start - self.first_block) / self.blocks_per_group;
             let i = start - self.first_block - g * self.blocks_per_group;
             let take = n.min(self.group_blocks(g) - i);
             let at = self.block_bitmap(g);
-            let mut bitmap = self.block(disk, at)?;
-            for k in i..i + take { bitmap[(k / 8) as usize] &= !(1 << (k % 8)); }
+            self.block_into(disk, at, &mut bitmap)?;
+            fast::set_bit_run(&mut bitmap, i as usize, take as usize, false);
             write_bytes(disk, at * self.bs, &bitmap)?;
             self.bitmap_csum(g, &bitmap, false);
             let left = self.dget(g, 0x0C, 0x2C, 2) + take;
@@ -216,14 +278,16 @@ impl Ext4 {
     }
     fn alloc_inode(&mut self, disk: &mut dyn Disk, near: u64, dir: bool) -> Result<u32> {
         let ipg = self.inodes_per_group as u64;
+        let mut bitmap = vec![0u8; self.bs as usize];
         for k in 0..self.groups {
             let g = (near + k) % self.groups;
             if self.dget(g, 0x0E, 0x2E, 2) == 0 || le16(self.desc(g), 0x12) & BG_INODE_UNINIT != 0 { continue; }
             let at = self.inode_bitmap(g);
-            let mut bitmap = self.block(disk, at)?;
-            let lowest = if g == 0 { self.w.first_ino as u64 - 1 } else { 0 };
-            let Some(i) = (lowest..ipg).find(|&i| bitmap[(i / 8) as usize] & (1 << (i % 8)) == 0) else { continue };
-            bitmap[(i / 8) as usize] |= 1 << (i % 8);
+            self.block_into(disk, at, &mut bitmap)?;
+            let lowest = if g == 0 { self.w.first_ino as usize - 1 } else { 0 };
+            let Some(i) = fast::find_first_zero_bit(&bitmap, lowest, ipg as usize) else { continue };
+            bitmap[i / 8] |= 1 << (i % 8);
+            let i = i as u64;
             write_bytes(disk, at * self.bs, &bitmap)?;
             self.bitmap_csum(g, &bitmap, true);
             let left = self.dget(g, 0x0E, 0x2E, 2) - 1;
@@ -256,18 +320,19 @@ impl Ext4 {
     fn settle(&mut self, disk: &mut dyn Disk) -> Result<()> {
         let per = self.bs / self.desc_size as u64;
         let dirty = core::mem::take(&mut self.w.dirty);
+        let ds = self.desc_size;
+        let csum = self.w.csum;
+        let seed = self.w.seed;
         for g in dirty {
-            let ds = self.desc_size;
-            if self.w.csum {
-                let mut d = self.desc(g).to_vec();
-                put16(&mut d, 0x1E, 0);
-                let c = crc32c(crc32c(self.w.seed, &(g as u32).to_le_bytes()), &d);
-                put16(self.desc_mut(g), 0x1E, c as u16);
-                self.w.dirty.clear();
-            }
             let at = self.desc_block(g) * self.bs + (g % per) * ds as u64;
-            let d = self.desc(g).to_vec();
-            write_bytes(disk, at, &d)?;
+            let off = g as usize * ds;
+            let d = &mut self.w.descs[off..off + ds];
+            if csum {
+                put16(d, 0x1E, 0);
+                let c = crc32c(crc32c(seed, &(g as u32).to_le_bytes()), d);
+                put16(d, 0x1E, c as u16);
+            }
+            write_bytes(disk, at, d)?;
         }
         let mut sb = [0u8; 1024];
         read_bytes(disk, 1024, &mut sb)?;
@@ -305,19 +370,22 @@ impl Ext4 {
     fn extent_list(&self, disk: &mut dyn Disk, raw: &[u8]) -> Result<(Vec<Ext>, Vec<u64>)> {
         let (mut list, mut nodes) = (Vec::new(), Vec::new());
         self.collect(disk, &raw[0x28..0x64], None, &mut list, &mut nodes, 0)?;
+        if !list.windows(2).all(|w| w[0].l + w[0].n <= w[1].l) {
+            list.sort_by_key(|e| e.l);
+        }
         Ok((list, nodes))
     }
     fn collect(&self, disk: &mut dyn Disk, node: &[u8], want: Option<u16>, list: &mut Vec<Ext>, nodes: &mut Vec<u64>, level: u32) -> Result<()> {
         if level > 5 || node.len() < 12 || le16(node, 0) != 0xF30A { return Err(Error::Corrupt); }
         let (n, depth) = (le16(node, 2) as usize, le16(node, 6));
-        if want.is_some_and(|d| d != depth) || 12 + n * 12 > node.len() { return Err(Error::Corrupt); }
+        if want.is_some_and(|d| d != depth) || n.checked_mul(12).and_then(|x| 12usize.checked_add(x)).is_none_or(|end| end > node.len()) { return Err(Error::Corrupt); }
         for i in 0..n {
             let e = 12 + i * 12;
             if depth == 0 {
                 let raw_len = le16(node, e + 4) as u64;
                 let (len, unwritten) = if raw_len > EXT_MAX { (raw_len - EXT_MAX, true) } else { (raw_len, false) };
                 let p = (le16(node, e + 6) as u64) << 32 | le32(node, e + 8) as u64;
-                if len == 0 || p == 0 || p + len > self.blocks { return Err(Error::Corrupt); }
+                if len == 0 || p == 0 || p.checked_add(len).is_none_or(|end| end > self.blocks) { return Err(Error::Corrupt); }
                 list.push(Ext { l: le32(node, e) as u64, n: len, p, unwritten });
             } else {
                 let child = (le16(node, e + 8) as u64) << 32 | le32(node, e + 4) as u64;
@@ -345,12 +413,13 @@ impl Ext4 {
         let mut used = 0u64;
         let seed = self.inode_seed(ino, raw);
         let goal = list.first().map(|e| e.p).unwrap_or(self.first_block + (ino as u64 - 1) / self.inodes_per_group as u64 * self.blocks_per_group);
+        let mut b = if level.len() > 4 { vec![0u8; self.bs as usize] } else { Vec::new() };
         while level.len() > 4 {
             let mut up = Vec::new();
             for chunk in level.chunks(per) {
-                let at = match old.pop() { Some(b) => b, None => self.alloc_blocks(disk, goal, 1)?.0 };
+                let at = match old.pop() { Some(blk) => blk, None => self.alloc_blocks(disk, goal, 1)?.0 };
                 used += 1;
-                let mut b = vec![0u8; self.bs as usize];
+                b.fill(0);
                 put16(&mut b, 0, 0xF30A);
                 put16(&mut b, 2, chunk.len() as u16);
                 put16(&mut b, 4, per as u16);
@@ -449,8 +518,9 @@ impl Ext4 {
             b[at + 7] = ftype;
             b[at + 8..at + 8 + name.len()].copy_from_slice(name);
         };
+        let mut b = vec![0u8; self.bs as usize];
         for (_, p) in self.dir_blocks(disk, &dir)? {
-            let mut b = self.block(disk, p)?;
+            self.block_into(disk, p, &mut b)?;
             let Some(chain) = self.chain(&b) else { return Err(Error::Corrupt) };
             for (at, rec) in chain {
                 let live = le32(&b, at) != 0;
@@ -468,7 +538,7 @@ impl Ext4 {
         let l = dir.size.div_ceil(self.bs);
         let goal = list.last().map(|e| e.p + e.n).unwrap_or(self.first_block);
         let (p, _) = self.alloc_blocks(disk, goal, 1)?;
-        let mut b = vec![0u8; self.bs as usize];
+        b.fill(0);
         let limit = b.len() - if self.w.csum { 12 } else { 0 };
         put_entry(&mut b, 0, limit);
         self.tail(dno, &dir.raw, &mut b);
@@ -484,8 +554,9 @@ impl Ext4 {
     /// it was. Linux reads it as it is, and `e2fsck -D` indexes it again.
     fn unindex(&mut self, disk: &mut dyn Disk, dno: u32, dir: &mut Inode) -> Result<()> {
         let limit = self.bs as usize - if self.w.csum { 12 } else { 0 };
+        let mut b = vec![0u8; self.bs as usize];
         for (l, p) in self.dir_blocks(disk, dir)? {
-            let mut b = self.block(disk, p)?;
+            self.block_into(disk, p, &mut b)?;
             if self.chain(&b).is_some() && l != 0 { continue; }
             if l == 0 {
                 // The root: ".", then ".." whose record ran over the index to the end.
@@ -511,8 +582,9 @@ impl Ext4 {
     fn unlink(&mut self, disk: &mut dyn Disk, dno: u32, name: &[u8]) -> Result<u32> {
         let mut dir = self.inode(disk, dno)?;
         Self::check_dir(&dir, false)?;
+        let mut b = vec![0u8; self.bs as usize];
         for (_, p) in self.dir_blocks(disk, &dir)? {
-            let mut b = self.block(disk, p)?;
+            self.block_into(disk, p, &mut b)?;
             let Some(chain) = self.chain(&b) else { continue };
             for (i, &(at, rec)) in chain.iter().enumerate() {
                 let len = b[at + 6] as usize;
@@ -538,7 +610,7 @@ impl Ext4 {
     }
     fn exists(&mut self, disk: &mut dyn Disk, dno: u32, name: &[u8]) -> Result<Option<u32>> {
         let d = self.inode(disk, dno)?;
-        Ok(self.entries(disk, &d)?.into_iter().find(|e| e.1 == name).map(|e| e.0))
+        self.find_entry(disk, &d, name)
     }
     fn add_links(&mut self, disk: &mut dyn Disk, ino: u32, by: i32) -> Result<()> {
         let mut i = self.inode(disk, ino)?;
@@ -608,7 +680,7 @@ impl Ext4 {
                 Some(e) => ((e.l + e.n - l).min(last - l + 1), e.p + l - e.l),
                 None => {
                     let hole = next_start(&list, l).map(|s| s - l).unwrap_or(u64::MAX);
-                    let goal = list.iter().filter(|e| e.l < l).last().map(|e| e.p + (l - e.l))
+                    let goal = prev_before(&list, l).map(|e| e.p + (l - e.l))
                         .unwrap_or(self.first_block + (ino as u64 - 1) / self.inodes_per_group as u64 * self.blocks_per_group);
                     match self.alloc_blocks(disk, goal, hole.min(last - l + 1)) { Ok((p, n)) => (n, p), Err(x) => { failed = Some(x); break; } }
                 }
@@ -651,7 +723,14 @@ impl Ext4 {
             if len % self.bs != 0 {
                 if let Some(e) = covering(&kept, len / self.bs).filter(|e| !e.unwritten) {
                     let within = len % self.bs;
-                    write_bytes(disk, (e.p + len / self.bs - e.l) * self.bs + within, &vec![0u8; (self.bs - within) as usize])?;
+                    let mut off = (e.p + len / self.bs - e.l) * self.bs + within;
+                    let mut rem = (self.bs - within) as usize;
+                    while rem > 0 {
+                        let take = rem.min(fast::ZERO_PAGE.len());
+                        write_bytes(disk, off, &fast::ZERO_PAGE[..take])?;
+                        off += take as u64;
+                        rem -= take;
+                    }
                 }
             }
             self.store(disk, ino, &mut node.raw, &kept, nodes)?;
@@ -668,7 +747,7 @@ impl Ext4 {
         let ino = self.exists(disk, dno, &name)?.ok_or(Error::NotFound)?;
         let mut node = self.inode(disk, ino)?;
         let dir = node.kind() == S_IFDIR;
-        if dir && !self.entries(disk, &node)?.is_empty() { return Err(Error::NotEmpty); }
+        if dir && !self.dir_is_empty(disk, &node)? { return Err(Error::NotEmpty); }
         if node.flags & FL_INLINE != 0 || node.flags & FL_EXTENTS == 0 && node.kind() != S_IFLNK { return Err(Error::Unsupported); }
         self.unlink(disk, dno, &name)?;
         let links = le16(&node.raw, 0x1A);
@@ -746,5 +825,81 @@ mod tests {
         let mut big = Vec::new();
         put(&mut big, 0, 70000, 1000);
         assert_eq!(big.iter().map(|e| e.n).collect::<Vec<_>>(), vec![32768, 32768, 4464]);
+    }
+
+    #[test]
+    fn extents_parity_and_bench_vs_quadratic_baseline() {
+        use core::hint::black_box;
+        use std::time::Instant;
+        fn baseline_put(list: &mut Vec<Ext>, l: u64, n: u64, p: u64) {
+            let mut out = Vec::with_capacity(list.len() + 2);
+            for e in list.iter().copied() {
+                if e.l + e.n <= l || e.l >= l + n { out.push(e); continue; }
+                if e.l < l { out.push(Ext { n: l - e.l, ..e }); }
+                if e.l + e.n > l + n { let cut = l + n - e.l; out.push(Ext { l: l + n, n: e.n - cut, p: e.p + cut, unwritten: e.unwritten }); }
+            }
+            out.push(Ext { l, n, p, unwritten: false });
+            out.sort_by_key(|e| e.l);
+            *list = normalise(out);
+        }
+        fn baseline_covering(list: &[Ext], l: u64) -> Option<Ext> {
+            list.iter().copied().find(|e| e.l <= l && l < e.l + e.n)
+        }
+        // Parity across 250 mixed append, gap-insert, and overwrite operations.
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for i in 0..250u64 {
+            let (l, n, p) = match i % 4 {
+                0 => (i * 10, 4, 1000 + i * 20),
+                1 => (i * 10 + 4, 6, 1000 + i * 20 + 4),
+                2 => ((i / 2) * 7, 3, 50_000 + i * 11),
+                _ => (i * 10, 8, 90_000 + i * 13),
+            };
+            put(&mut a, l, n, p);
+            baseline_put(&mut b, l, n, p);
+            assert_eq!(a, b, "step {i}");
+        }
+        for q in 0..2600u64 {
+            assert_eq!(covering(&a, q), baseline_covering(&b, q));
+            assert_eq!(next_start(&a, q), b.iter().filter(|e| e.l > q).map(|e| e.l).min());
+            assert_eq!(prev_before(&a, q), b.iter().copied().filter(|e| e.l < q).last());
+        }
+
+        // Benchmark: build 512 fragmented extents + 512 covering lookups
+        let iters = if cfg!(debug_assertions) { 5 } else { 200 };
+        let t0 = Instant::now();
+        let mut acc0 = 0u64;
+        for _ in 0..iters {
+            let mut list = Vec::new();
+            for i in 0..512u64 {
+                baseline_put(&mut list, black_box(i * 4), 2, 1000 + i * 7);
+            }
+            for i in 0..512u64 {
+                if let Some(e) = baseline_covering(black_box(&list), i * 4) { acc0 += e.p; }
+            }
+        }
+        let dt_before = t0.elapsed();
+
+        let t1 = Instant::now();
+        let mut acc1 = 0u64;
+        for _ in 0..iters {
+            let mut list = Vec::new();
+            for i in 0..512u64 {
+                put(&mut list, black_box(i * 4), 2, 1000 + i * 7);
+            }
+            for i in 0..512u64 {
+                if let Some(e) = covering(black_box(&list), i * 4) { acc1 += e.p; }
+            }
+        }
+        let dt_after = t1.elapsed();
+        assert_eq!(acc0, acc1);
+        std::println!(
+            "\n=== ext4 extent put+covering (512 frags x{iters}, {}) ===\n\
+             BEFORE O(N^2 log N)={:.2}ms -> AFTER O(log N)/O(1)={:.2}ms ({:.2}x)",
+            if cfg!(debug_assertions) { "DEBUG" } else { "RELEASE" },
+            dt_before.as_secs_f64() * 1e3,
+            dt_after.as_secs_f64() * 1e3,
+            dt_before.as_secs_f64() / dt_after.as_secs_f64().max(1e-9),
+        );
     }
 }
