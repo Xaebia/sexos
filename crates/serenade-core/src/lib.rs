@@ -7,6 +7,8 @@
 
 extern crate alloc;
 
+pub(crate) mod fast_math;
+
 pub mod edit;
 pub mod meter;
 pub mod polish;

@@ -5,6 +5,7 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use crate::edit::{AudioClip, Marker};
+use crate::fast_math::abs_f32;
 use crate::meter::{dbfs_to_linear, LevelMeter};
 use crate::waveform::WaveformMipmap;
 use crate::SerenadeError;
@@ -107,35 +108,42 @@ impl PreRollBuffer {
         })
     }
 
+    #[inline]
     fn push_frame(&mut self, frame: &[f32]) {
-        if self.capacity_samples == 0 {
+        let cap = self.capacity_samples;
+        if cap == 0 {
             return;
         }
+        let mut wp = self.write_pos;
+        let mut cnt = self.count;
         for &s in frame {
-            self.buffer[self.write_pos] = s;
-            self.write_pos = (self.write_pos + 1) % self.capacity_samples;
-            if self.count < self.capacity_samples {
-                self.count += 1;
+            self.buffer[wp] = s;
+            wp += 1;
+            if wp == cap {
+                wp = 0;
+            }
+            if cnt < cap {
+                cnt += 1;
             }
         }
+        self.write_pos = wp;
+        self.count = cnt;
     }
 
-    fn drain_into(&mut self, out: &mut Vec<f32>) {
-        if self.count == 0 || self.capacity_samples == 0 {
-            return;
+    /// Returns the buffered pre-roll as up to two contiguous chronological slices
+    /// with zero heap allocation, then resets the ring buffer.
+    fn take_slices(&mut self) -> (&[f32], &[f32]) {
+        let cnt = self.count;
+        let cap = self.capacity_samples;
+        if cnt == 0 || cap == 0 {
+            return (&[], &[]);
         }
-        let start = if self.count < self.capacity_samples {
-            0
-        } else {
-            self.write_pos
-        };
-
-        for i in 0..self.count {
-            let idx = (start + i) % self.capacity_samples;
-            out.push(self.buffer[idx]);
-        }
+        let start = if cnt < cap { 0 } else { self.write_pos };
         self.count = 0;
         self.write_pos = 0;
+        let first_len = (cap - start).min(cnt);
+        let second_len = cnt - first_len;
+        (&self.buffer[start..start + first_len], &self.buffer[..second_len])
     }
 
     fn clear(&mut self) {
@@ -330,8 +338,9 @@ impl CaptureSession {
             return Err(SerenadeError::InvalidFormat("samples length not aligned to channels"));
         }
 
-        // Convert chunk to f32 on stack in small batches to preserve memory
-        let mut buf = [0.0f32; 256];
+        // Convert chunk to f32 on stack in batches to minimize per-call overhead
+        const INV_I16: f32 = 1.0 / 32768.0;
+        let mut buf = [0.0f32; 1024];
         let mut i = 0;
         let mut total_recorded = 0;
         let mut total_gated = 0;
@@ -340,8 +349,8 @@ impl CaptureSession {
 
         while i < samples_i16.len() {
             let chunk_len = (samples_i16.len() - i).min(step);
-            for k in 0..chunk_len {
-                buf[k] = samples_i16[i + k] as f32 / 32768.0;
+            for (dst, &src) in buf[..chunk_len].iter_mut().zip(&samples_i16[i..i + chunk_len]) {
+                *dst = (src as f32) * INV_I16;
             }
             let stats = self.feed_f32(&buf[..chunk_len])?;
             total_recorded += stats.frames_recorded;
@@ -383,83 +392,146 @@ impl CaptureSession {
         }
 
         let num_frames = frames.len() / ch;
-        let mut frames_recorded = 0;
-        let mut frames_gated = 0;
+
+        // Fast bulk path when VOX is disabled: single cap check, single reserve/memcpy,
+        // and block-vectorized meter + waveform updates.
+        if self.vox_config.is_none() {
+            let avail_samples = self.max_samples.saturating_sub(self.samples.len());
+            if frames.len() <= avail_samples {
+                self.samples
+                    .try_reserve(frames.len())
+                    .map_err(|_| SerenadeError::AllocationFailed)?;
+                self.samples.extend_from_slice(frames);
+                self.meter.process_block(frames);
+                self.waveform.feed_block(frames);
+                return Ok(FeedStats {
+                    frames_recorded: num_frames,
+                    frames_gated: 0,
+                    vox_status: self.vox_status,
+                });
+            }
+            let fit_samples = (avail_samples / ch) * ch;
+            if fit_samples > 0 {
+                let fit_slice = &frames[..fit_samples];
+                self.samples
+                    .try_reserve(fit_samples)
+                    .map_err(|_| SerenadeError::AllocationFailed)?;
+                self.samples.extend_from_slice(fit_slice);
+                self.meter.process_block(fit_slice);
+                self.waveform.feed_block(fit_slice);
+            }
+            // Match frame-by-frame semantics: meter observes the frame that triggers BufferFull.
+            self.meter.process_frame(&frames[fit_samples..fit_samples + ch]);
+            return Err(SerenadeError::BufferFull {
+                current_samples: self.samples.len(),
+                max_samples: self.max_samples,
+            });
+        }
+
+        // VOX-enabled path: update meter in bulk (unless BufferFull interrupts mid-block),
+        // and batch contiguous active runs for samples + waveform.
+        let mut frames_recorded = 0usize;
+        let mut frames_gated = 0usize;
+        let mut run_start: Option<usize> = None;
 
         for frame_idx in 0..num_frames {
             let start = frame_idx * ch;
             let frame = &frames[start..start + ch];
 
-            // Always update real-time level meter
-            self.meter.process_frame(frame);
-
             // Compute frame peak for VOX gate decision
-            let mut frame_peak = 0.0f32;
-            for &s in frame {
-                let a = if s.is_finite() {
-                    if s < 0.0 { -s } else { s }
-                } else {
-                    0.0
-                };
-                if a > frame_peak {
-                    frame_peak = a;
-                }
-            }
+            let frame_peak = if ch == 1 {
+                if frame[0].is_finite() { abs_f32(frame[0]) } else { 0.0 }
+            } else {
+                let a0 = if frame[0].is_finite() { abs_f32(frame[0]) } else { 0.0 };
+                let a1 = if frame[1].is_finite() { abs_f32(frame[1]) } else { 0.0 };
+                if a0 > a1 { a0 } else { a1 }
+            };
 
-            let should_record = if self.vox_config.is_some() {
-                if frame_peak >= self.vox_threshold_linear {
-                    // Audio is loud enough: trigger VOX
-                    if self.vox_status == VoxStatus::Gated {
-                        // Flushed pre-roll to avoid chopping the attack
-                        self.flush_pre_roll()?;
+            let should_record = if frame_peak >= self.vox_threshold_linear {
+                if self.vox_status == VoxStatus::Gated {
+                    // Flush any preceding active run before pre-roll (none expected when Gated)
+                    if let Some(rs) = run_start.take() {
+                        let slice = &frames[rs..start];
+                        self.samples
+                            .try_reserve(slice.len())
+                            .map_err(|_| SerenadeError::AllocationFailed)?;
+                        self.samples.extend_from_slice(slice);
+                        self.waveform.feed_block(slice);
                     }
-                    self.vox_status = VoxStatus::Active;
-                    self.vox_hold_remaining = self.vox_hold_frames;
+                    // Update meter up through current frame before potential BufferFull error
+                    self.flush_pre_roll().map_err(|e| {
+                        self.meter.process_block(&frames[..start + ch]);
+                        e
+                    })?;
+                }
+                self.vox_status = VoxStatus::Active;
+                self.vox_hold_remaining = self.vox_hold_frames;
+                true
+            } else if self.vox_status == VoxStatus::Active || self.vox_status == VoxStatus::Hold {
+                if self.vox_hold_remaining > 0 {
+                    self.vox_hold_remaining -= 1;
+                    self.vox_status = VoxStatus::Hold;
                     true
-                } else if self.vox_status == VoxStatus::Active || self.vox_status == VoxStatus::Hold {
-                    if self.vox_hold_remaining > 0 {
-                        self.vox_hold_remaining -= 1;
-                        self.vox_status = VoxStatus::Hold;
-                        true
-                    } else {
-                        // Hold duration expired: transition to Gated
-                        self.vox_status = VoxStatus::Gated;
-                        self.pre_roll.clear();
-                        self.pre_roll.push_frame(frame);
-                        false
-                    }
                 } else {
-                    // Gated silence
+                    if let Some(rs) = run_start.take() {
+                        let slice = &frames[rs..start];
+                        self.samples
+                            .try_reserve(slice.len())
+                            .map_err(|_| SerenadeError::AllocationFailed)?;
+                        self.samples.extend_from_slice(slice);
+                        self.waveform.feed_block(slice);
+                    }
+                    self.vox_status = VoxStatus::Gated;
+                    self.pre_roll.clear();
                     self.pre_roll.push_frame(frame);
                     false
                 }
             } else {
-                true
+                self.pre_roll.push_frame(frame);
+                false
             };
 
             if should_record {
-                // Enforce explicit memory cap before appending
-                let needed = ch;
-                let new_len = self.samples.len().checked_add(needed).ok_or(SerenadeError::AllocationFailed)?;
-                if new_len > self.max_samples {
+                let pending_samples = run_start.map_or(0, |rs| start - rs);
+                let total_after = self
+                    .samples
+                    .len()
+                    .checked_add(pending_samples)
+                    .and_then(|v| v.checked_add(ch))
+                    .ok_or(SerenadeError::AllocationFailed)?;
+                if total_after > self.max_samples {
+                    if let Some(rs) = run_start.take() {
+                        let slice = &frames[rs..start];
+                        self.samples
+                            .try_reserve(slice.len())
+                            .map_err(|_| SerenadeError::AllocationFailed)?;
+                        self.samples.extend_from_slice(slice);
+                        self.waveform.feed_block(slice);
+                    }
+                    self.meter.process_block(&frames[..start + ch]);
                     return Err(SerenadeError::BufferFull {
                         current_samples: self.samples.len(),
                         max_samples: self.max_samples,
                     });
                 }
-
-                // Explicit try_reserve to guarantee no-OOM failure
-                self.samples
-                    .try_reserve(needed)
-                    .map_err(|_| SerenadeError::AllocationFailed)?;
-
-                self.samples.extend_from_slice(frame);
-                self.waveform.feed_frame(frame);
+                if run_start.is_none() {
+                    run_start = Some(start);
+                }
                 frames_recorded += 1;
             } else {
                 frames_gated += 1;
             }
         }
+
+        if let Some(rs) = run_start {
+            let slice = &frames[rs..];
+            self.samples
+                .try_reserve(slice.len())
+                .map_err(|_| SerenadeError::AllocationFailed)?;
+            self.samples.extend_from_slice(slice);
+            self.waveform.feed_block(slice);
+        }
+        self.meter.process_block(frames);
 
         Ok(FeedStats {
             frames_recorded,
@@ -474,7 +546,11 @@ impl CaptureSession {
             return Ok(());
         }
 
-        let new_len = self.samples.len().checked_add(count).ok_or(SerenadeError::AllocationFailed)?;
+        let new_len = self
+            .samples
+            .len()
+            .checked_add(count)
+            .ok_or(SerenadeError::AllocationFailed)?;
         if new_len > self.max_samples {
             return Err(SerenadeError::BufferFull {
                 current_samples: self.samples.len(),
@@ -486,13 +562,15 @@ impl CaptureSession {
             .try_reserve(count)
             .map_err(|_| SerenadeError::AllocationFailed)?;
 
-        let mut drained = Vec::new();
-        drained.try_reserve_exact(count).map_err(|_| SerenadeError::AllocationFailed)?;
-        self.pre_roll.drain_into(&mut drained);
-
-        // Feed drained frames to waveform mipmap and buffer
-        self.waveform.feed_block(&drained);
-        self.samples.extend_from_slice(&drained);
+        let (s1, s2) = self.pre_roll.take_slices();
+        if !s1.is_empty() {
+            self.waveform.feed_block(s1);
+            self.samples.extend_from_slice(s1);
+        }
+        if !s2.is_empty() {
+            self.waveform.feed_block(s2);
+            self.samples.extend_from_slice(s2);
+        }
 
         Ok(())
     }

@@ -140,39 +140,59 @@ pub fn encode_wav(
 
     match format {
         WavFormat::Pcm16 => {
-            for &s in &clip.samples {
-                let clamped = if s < -1.0 {
-                    -1.0
-                } else if s > 1.0 {
-                    1.0
-                } else {
-                    s
-                };
-                let val = (clamped * 32767.0) as i16;
-                out.extend_from_slice(&val.to_le_bytes());
+            let mut buf = [0u8; 512];
+            for chunk in clip.samples.chunks(256) {
+                let mut w = 0usize;
+                for &s in chunk {
+                    let clamped = if s < -1.0 {
+                        -1.0
+                    } else if s > 1.0 {
+                        1.0
+                    } else {
+                        s
+                    };
+                    let bytes = ((clamped * 32767.0) as i16).to_le_bytes();
+                    buf[w] = bytes[0];
+                    buf[w + 1] = bytes[1];
+                    w += 2;
+                }
+                out.extend_from_slice(&buf[..w]);
             }
         }
         WavFormat::Pcm24 => {
-            for &s in &clip.samples {
-                let clamped = if s < -1.0 {
-                    -1.0
-                } else if s > 1.0 {
-                    1.0
-                } else {
-                    s
-                };
-                let val = (clamped * 8388607.0) as i32;
-                let b0 = val as u8;
-                let b1 = (val >> 8) as u8;
-                let b2 = (val >> 16) as u8;
-                out.push(b0);
-                out.push(b1);
-                out.push(b2);
+            let mut buf = [0u8; 768];
+            for chunk in clip.samples.chunks(256) {
+                let mut w = 0usize;
+                for &s in chunk {
+                    let clamped = if s < -1.0 {
+                        -1.0
+                    } else if s > 1.0 {
+                        1.0
+                    } else {
+                        s
+                    };
+                    let val = (clamped * 8388607.0) as i32;
+                    buf[w] = val as u8;
+                    buf[w + 1] = (val >> 8) as u8;
+                    buf[w + 2] = (val >> 16) as u8;
+                    w += 3;
+                }
+                out.extend_from_slice(&buf[..w]);
             }
         }
         WavFormat::Float32 => {
-            for &s in &clip.samples {
-                out.extend_from_slice(&s.to_le_bytes());
+            let mut buf = [0u8; 1024];
+            for chunk in clip.samples.chunks(256) {
+                let mut w = 0usize;
+                for &s in chunk {
+                    let bytes = s.to_le_bytes();
+                    buf[w] = bytes[0];
+                    buf[w + 1] = bytes[1];
+                    buf[w + 2] = bytes[2];
+                    buf[w + 3] = bytes[3];
+                    w += 4;
+                }
+                out.extend_from_slice(&buf[..w]);
             }
         }
     }
@@ -501,65 +521,63 @@ pub fn decode_wav(bytes: &[u8]) -> Result<DecodedWav, SerenadeError> {
         .try_reserve_exact(total_samples)
         .map_err(|_| SerenadeError::AllocationFailed)?;
 
+    let data_slice = &raw_data[..total_samples * bytes_per_sample];
     match wav_format {
         WavFormat::Pcm16 => {
-            let mut i = 0;
-            while i + 2 <= raw_data.len() && samples.len() < total_samples {
-                let v = i16::from_le_bytes(raw_data[i..i + 2].try_into().unwrap());
-                samples.push(v as f32 / 32768.0);
-                i += 2;
-            }
+            const INV_I16: f32 = 1.0 / 32768.0;
+            samples.extend(data_slice.chunks_exact(2).map(|b| {
+                let v = i16::from_le_bytes([b[0], b[1]]);
+                (v as f32) * INV_I16
+            }));
         }
         WavFormat::Pcm24 => {
-            let mut i = 0;
-            while i + 3 <= raw_data.len() && samples.len() < total_samples {
-                let b0 = raw_data[i] as i32;
-                let b1 = (raw_data[i + 1] as i32) << 8;
-                let b2 = (raw_data[i + 2] as i8 as i32) << 16;
-                let val = b0 | b1 | b2;
-                samples.push(val as f32 / 8388608.0);
-                i += 3;
-            }
+            const INV_I24: f32 = 1.0 / 8388608.0;
+            samples.extend(data_slice.chunks_exact(3).map(|b| {
+                let b0 = b[0] as i32;
+                let b1 = (b[1] as i32) << 8;
+                let b2 = (b[2] as i8 as i32) << 16;
+                ((b0 | b1 | b2) as f32) * INV_I24
+            }));
         }
         WavFormat::Float32 => {
-            let mut i = 0;
-            while i + 4 <= raw_data.len() && samples.len() < total_samples {
-                let val = f32::from_le_bytes(raw_data[i..i + 4].try_into().unwrap());
-                samples.push(val);
-                i += 4;
-            }
+            samples.extend(
+                data_slice
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            );
         }
     }
 
-    // Reconstruct markers from cue points and labels
-    let mut markers = Vec::new();
+    // Reconstruct markers from cue points and labels in O(M log M) via stable sort + partition_point.
+    marker_labels.sort_by_key(|(lbl_id, _)| *lbl_id);
+    let mut markers = Vec::with_capacity(raw_cue_points.len());
+    let sr_u64 = sample_rate as u64;
     for (id, frame_idx) in raw_cue_points {
-        let name = marker_labels
-            .iter()
-            .find(|(lbl_id, _)| *lbl_id == id)
-            .map(|(_, name)| name.clone())
-            .unwrap_or_else(|| {
-                let mut s = String::from("Marker ");
-                let mut n = id;
-                let mut digits = [0u8; 10];
-                let mut d_idx = 0;
-                if n == 0 {
-                    s.push('0');
-                } else {
-                    while n > 0 {
-                        digits[d_idx] = b'0' + (n % 10) as u8;
-                        n /= 10;
-                        d_idx += 1;
-                    }
-                    while d_idx > 0 {
-                        d_idx -= 1;
-                        s.push(digits[d_idx] as char);
-                    }
+        let pos = marker_labels.partition_point(|(lbl_id, _)| *lbl_id < id);
+        let name = if pos < marker_labels.len() && marker_labels[pos].0 == id {
+            marker_labels[pos].1.clone()
+        } else {
+            let mut s = String::from("Marker ");
+            let mut n = id;
+            let mut digits = [0u8; 10];
+            let mut d_idx = 0;
+            if n == 0 {
+                s.push('0');
+            } else {
+                while n > 0 {
+                    digits[d_idx] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                    d_idx += 1;
                 }
-                s
-            });
+                while d_idx > 0 {
+                    d_idx -= 1;
+                    s.push(digits[d_idx] as char);
+                }
+            }
+            s
+        };
 
-        let ts_ms = (frame_idx as u64 * 1000) / (sample_rate as u64);
+        let ts_ms = (frame_idx as u64 * 1000) / sr_u64;
         markers.push(Marker {
             id,
             name,
