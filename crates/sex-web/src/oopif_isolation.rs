@@ -31,11 +31,34 @@
 #[cfg(test)]
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::format;
+use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
+
+#[inline]
+fn hash_origin(origin: &Origin) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    match origin {
+        Origin::Tuple(t) => {
+            h ^= 1;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            for &b in t.scheme.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            for &b in t.host.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            h ^= u64::from(t.port);
+            h.wrapping_mul(0x0100_0000_01b3)
+        }
+        Origin::Opaque(id) => id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5555_5555_aaaa_aaaa,
+    }
+}
 
 /// Minimum hardware PKU key assignable to site instances (key `0` is reserved
 /// for shared read-only browser/kernel tables).
@@ -138,9 +161,9 @@ impl OriginTuple {
     pub fn parse_url(input: &str) -> Option<Self> {
         let trimmed = input.trim();
         let scheme_end = trimmed.find("://")?;
-        let scheme = trimmed[..scheme_end].to_ascii_lowercase();
-        if scheme.is_empty()
-            || !scheme
+        let scheme_raw = &trimmed[..scheme_end];
+        if scheme_raw.is_empty()
+            || !scheme_raw
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
         {
@@ -167,6 +190,10 @@ impl OriginTuple {
 
         let (host_raw, port_opt) = if host_port.starts_with('[') {
             let close = host_port.find(']')?;
+            if close <= 1 {
+                // Reject empty IPv6 literal `[]`.
+                return None;
+            }
             let host_part = &host_port[..=close];
             let rest = &host_port[close + 1..];
             if rest.is_empty() {
@@ -186,13 +213,17 @@ impl OriginTuple {
             (host_port, None)
         };
 
-        if host_raw.is_empty() {
+        if host_raw.is_empty()
+            || host_raw
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f)
+        {
             return None;
         }
 
-        let port = port_opt.or_else(|| default_port_for_scheme(&scheme))?;
+        let port = port_opt.or_else(|| default_port_for_scheme(scheme_raw))?;
         Some(Self {
-            scheme,
+            scheme: scheme_raw.to_ascii_lowercase(),
             host: host_raw.to_ascii_lowercase(),
             port,
         })
@@ -206,17 +237,44 @@ impl OriginTuple {
 
     /// Serializes the origin per HTML's "serialization of an origin" algorithm.
     pub fn serialize(&self) -> String {
-        if default_port_for_scheme(&self.scheme) == Some(self.port) {
-            format!("{}://{}", self.scheme, self.host)
-        } else {
-            format!("{}://{}:{}", self.scheme, self.host, self.port)
+        let is_default = default_port_for_scheme(&self.scheme) == Some(self.port);
+        let extra = if is_default { 3 } else { 9 };
+        let mut out = String::with_capacity(self.scheme.len() + self.host.len() + extra);
+        out.push_str(&self.scheme);
+        out.push_str("://");
+        out.push_str(&self.host);
+        if !is_default {
+            out.push(':');
+            let mut n = self.port;
+            let mut buf = [0u8; 5];
+            let mut pos = buf.len();
+            if n == 0 {
+                pos -= 1;
+                buf[pos] = b'0';
+            } else {
+                while n > 0 {
+                    pos -= 1;
+                    buf[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                }
+            }
+            if let Ok(ps) = core::str::from_utf8(&buf[pos..]) {
+                out.push_str(ps);
+            }
         }
+        out
     }
 }
 
 impl fmt::Display for OriginTuple {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.serialize())
+        f.write_str(&self.scheme)?;
+        f.write_str("://")?;
+        f.write_str(&self.host)?;
+        if default_port_for_scheme(&self.scheme) != Some(self.port) {
+            write!(f, ":{}", self.port)?;
+        }
+        Ok(())
     }
 }
 
@@ -315,13 +373,25 @@ pub enum SiteIsolationError {
     PkuKeysExhausted,
 }
 
+/// Bitmask with bits `1..=15` set (all 15 hardware PKU keys available).
+const ALL_PKU_KEYS_MASK: u16 = 0xFFFE;
+
 /// Manages origin-keyed agent clusters and strict 1-to-1 hardware PKU key
 /// allocation across all frames.
+///
+/// Since at most [`MAX_PKU_DOMAINS`] (`15`) distinct hardware PKU domains can
+/// exist simultaneously, all active instances and free-key state live inline in
+/// fixed-size stack/struct arrays with zero heap tree overhead.
 #[derive(Debug, Clone)]
 pub struct SiteIsolationManager {
-    instances: BTreeMap<SiteInstanceId, SiteInstance>,
-    origin_index: BTreeMap<Origin, SiteInstanceId>,
-    free_pku_keys: BTreeSet<u8>,
+    /// Active instances indexed directly by `pku_key` (`1..=15`; slot `0` unused).
+    slots: [Option<SiteInstance>; 16],
+    /// Parallel `SiteInstanceId` cache for O(1) L1-cache scans without touching `SiteInstance`.
+    slot_ids: [u64; 16],
+    /// Parallel origin hash cache for fast `get_by_origin` / `acquire_site_instance`.
+    slot_origin_hashes: [u64; 16],
+    /// Bit `k` (`1..=15`) is `1` when hardware PKU key `k` is free.
+    free_pku_mask: u16,
     next_site_id: u64,
     next_process_id: u64,
     next_pd_id: u64,
@@ -338,20 +408,52 @@ impl Default for SiteIsolationManager {
 impl SiteIsolationManager {
     /// Creates a new [`SiteIsolationManager`] with all 15 PKU keys (`1..=15`) free.
     pub fn new() -> Self {
-        let mut free_pku_keys = BTreeSet::new();
-        for key in PKU_KEY_MIN..=PKU_KEY_MAX {
-            free_pku_keys.insert(key);
-        }
         Self {
-            instances: BTreeMap::new(),
-            origin_index: BTreeMap::new(),
-            free_pku_keys,
+            slots: core::array::from_fn(|_| None),
+            slot_ids: [0; 16],
+            slot_origin_hashes: [0; 16],
+            free_pku_mask: ALL_PKU_KEYS_MASK,
             next_site_id: 1,
             next_process_id: 100,
             next_pd_id: 1_000,
             next_heap_id: 10_000,
             next_opaque_id: 1,
         }
+    }
+
+    #[inline]
+    fn active_mask(&self) -> u16 {
+        (!self.free_pku_mask) & ALL_PKU_KEYS_MASK
+    }
+
+    #[inline]
+    fn find_slot_by_id(&self, id: SiteInstanceId) -> Option<usize> {
+        let mut active = self.active_mask();
+        while active != 0 {
+            let k = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if self.slot_ids[k] == id.0 {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn find_slot_by_origin(&self, origin: &Origin, origin_hash: u64) -> Option<usize> {
+        let mut active = self.active_mask();
+        while active != 0 {
+            let k = active.trailing_zeros() as usize;
+            active &= active - 1;
+            if self.slot_origin_hashes[k] == origin_hash {
+                if let Some(ref inst) = self.slots[k] {
+                    if inst.origin == *origin {
+                        return Some(k);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Mints a brand-new unique [`Origin::Opaque`] for a sandboxed document.
@@ -370,20 +472,19 @@ impl SiteIsolationManager {
         &mut self,
         origin: Origin,
     ) -> Result<SiteInstance, SiteIsolationError> {
-        if let Some(&existing_id) = self.origin_index.get(&origin) {
-            if let Some(inst) = self.instances.get_mut(&existing_id) {
+        let origin_hash = hash_origin(&origin);
+        if let Some(slot) = self.find_slot_by_origin(&origin, origin_hash) {
+            if let Some(inst) = self.slots[slot].as_mut() {
                 inst.frame_count += 1;
                 return Ok(inst.clone());
             }
         }
 
-        let pku_key = self
-            .free_pku_keys
-            .iter()
-            .next()
-            .copied()
-            .ok_or(SiteIsolationError::PkuKeysExhausted)?;
-        self.free_pku_keys.remove(&pku_key);
+        if self.free_pku_mask == 0 {
+            return Err(SiteIsolationError::PkuKeysExhausted);
+        }
+        let pku_key = self.free_pku_mask.trailing_zeros() as u8;
+        self.free_pku_mask &= !(1u16 << pku_key);
 
         let id = SiteInstanceId(self.next_site_id);
         self.next_site_id += 1;
@@ -396,15 +497,17 @@ impl SiteIsolationManager {
 
         let instance = SiteInstance {
             id,
-            origin: origin.clone(),
+            origin,
             pku_key,
             process_id,
             pd_id,
             js_heap_id,
             frame_count: 1,
         };
-        self.origin_index.insert(origin, id);
-        self.instances.insert(id, instance.clone());
+        let slot = pku_key as usize;
+        self.slot_ids[slot] = id.0;
+        self.slot_origin_hashes[slot] = origin_hash;
+        self.slots[slot] = Some(instance.clone());
         Ok(instance)
     }
 
@@ -412,7 +515,10 @@ impl SiteIsolationManager {
     /// [`SiteInstance`] is destroyed and its hardware PKU key is returned to the
     /// free pool.
     pub fn release_site_instance(&mut self, id: SiteInstanceId) -> bool {
-        let should_remove = match self.instances.get_mut(&id) {
+        let Some(slot) = self.find_slot_by_id(id) else {
+            return false;
+        };
+        let should_remove = match self.slots[slot].as_mut() {
             Some(inst) => {
                 inst.frame_count = inst.frame_count.saturating_sub(1);
                 inst.frame_count == 0
@@ -421,10 +527,10 @@ impl SiteIsolationManager {
         };
 
         if should_remove {
-            if let Some(removed) = self.instances.remove(&id) {
-                self.origin_index.remove(&removed.origin);
-                self.free_pku_keys.insert(removed.pku_key);
-            }
+            self.slots[slot] = None;
+            self.slot_ids[slot] = 0;
+            self.slot_origin_hashes[slot] = 0;
+            self.free_pku_mask |= 1u16 << slot;
         }
         true
     }
@@ -432,33 +538,35 @@ impl SiteIsolationManager {
     /// Looks up an active [`SiteInstance`] by ID.
     #[inline]
     pub fn get(&self, id: SiteInstanceId) -> Option<&SiteInstance> {
-        self.instances.get(&id)
+        let slot = self.find_slot_by_id(id)?;
+        self.slots[slot].as_ref()
     }
 
     /// Looks up an active [`SiteInstance`] by [`Origin`].
     #[inline]
     pub fn get_by_origin(&self, origin: &Origin) -> Option<&SiteInstance> {
-        let id = self.origin_index.get(origin)?;
-        self.instances.get(id)
+        let h = hash_origin(origin);
+        let slot = self.find_slot_by_origin(origin, h)?;
+        self.slots[slot].as_ref()
     }
 
     /// Number of currently active [`SiteInstance`]s.
     #[inline]
     pub fn active_instance_count(&self) -> usize {
-        self.instances.len()
+        self.active_mask().count_ones() as usize
     }
 
     /// Number of free hardware PKU keys remaining (`0..=15`).
     #[inline]
     pub fn free_pku_key_count(&self) -> usize {
-        self.free_pku_keys.len()
+        self.free_pku_mask.count_ones() as usize
     }
 
     /// Returns `true` if `a` and `b` resolve to active instances sharing the
     /// same `pku_key` (which only holds when `a == b`).
     pub fn shares_pku_key(&self, a: SiteInstanceId, b: SiteInstanceId) -> bool {
-        match (self.instances.get(&a), self.instances.get(&b)) {
-            (Some(ia), Some(ib)) => ia.pku_key == ib.pku_key,
+        match (self.find_slot_by_id(a), self.find_slot_by_id(b)) {
+            (Some(sa), Some(sb)) => sa == sb,
             _ => false,
         }
     }
@@ -469,33 +577,63 @@ impl SiteIsolationManager {
     ///   `js_heap_id`, or `origin`,
     /// - every active instance has `frame_count >= 1`.
     pub fn verify_isolation_invariant(&self) -> bool {
-        let mut keys = BTreeSet::new();
-        let mut procs = BTreeSet::new();
-        let mut pds = BTreeSet::new();
-        let mut heaps = BTreeSet::new();
-        let mut origins = BTreeSet::new();
+        if (self.free_pku_mask & !ALL_PKU_KEYS_MASK) != 0 {
+            return false;
+        }
+        let mut seen_keys_mask = 0u16;
+        let mut procs = [0u64; MAX_PKU_DOMAINS];
+        let mut pds = [0u64; MAX_PKU_DOMAINS];
+        let mut heaps = [0u64; MAX_PKU_DOMAINS];
+        let mut active_slots = [0usize; MAX_PKU_DOMAINS];
+        let mut count = 0usize;
 
-        for inst in self.instances.values() {
-            if inst.pku_key < PKU_KEY_MIN || inst.pku_key > PKU_KEY_MAX {
-                return false;
-            }
-            if inst.frame_count == 0 {
-                return false;
-            }
-            if self.free_pku_keys.contains(&inst.pku_key) {
-                return false;
-            }
-            if !keys.insert(inst.pku_key)
-                || !procs.insert(inst.process_id)
-                || !pds.insert(inst.pd_id)
-                || !heaps.insert(inst.js_heap_id)
-                || !origins.insert(inst.origin.clone())
-            {
-                return false;
+        for slot in (PKU_KEY_MIN as usize)..=(PKU_KEY_MAX as usize) {
+            let is_free = (self.free_pku_mask & (1u16 << slot)) != 0;
+            match &self.slots[slot] {
+                None => {
+                    if !is_free {
+                        return false;
+                    }
+                }
+                Some(inst) => {
+                    if is_free
+                        || inst.pku_key as usize != slot
+                        || inst.pku_key < PKU_KEY_MIN
+                        || inst.pku_key > PKU_KEY_MAX
+                        || inst.frame_count == 0
+                    {
+                        return false;
+                    }
+                    let bit = 1u16 << inst.pku_key;
+                    if (seen_keys_mask & bit) != 0 {
+                        return false;
+                    }
+                    seen_keys_mask |= bit;
+                    for prev in 0..count {
+                        if procs[prev] == inst.process_id.0
+                            || pds[prev] == inst.pd_id.0
+                            || heaps[prev] == inst.js_heap_id.0
+                        {
+                            return false;
+                        }
+                        if let Some(ref other) = self.slots[active_slots[prev]] {
+                            if other.origin == inst.origin {
+                                return false;
+                            }
+                        }
+                    }
+                    procs[count] = inst.process_id.0;
+                    pds[count] = inst.pd_id.0;
+                    heaps[count] = inst.js_heap_id.0;
+                    active_slots[count] = slot;
+                    count += 1;
+                }
             }
         }
 
-        keys.len() + self.free_pku_keys.len() == MAX_PKU_DOMAINS
+        (seen_keys_mask | self.free_pku_mask) == ALL_PKU_KEYS_MASK
+            && (seen_keys_mask & self.free_pku_mask) == 0
+            && count + self.free_pku_key_count() == MAX_PKU_DOMAINS
     }
 }
 
@@ -964,12 +1102,131 @@ pub struct PostMessageStats {
     pub transfers_routed: u64,
 }
 
+/// Compact open-addressed O(1) map for `FrameId -> FrameNode` with backward-shift
+/// deletion (zero tombstones, zero `unsafe`, `#![no_std]` + `alloc`).
+#[derive(Debug, Clone)]
+struct FrameMap {
+    slots: Vec<Option<FrameNode>>,
+    len: usize,
+}
+
+impl FrameMap {
+    fn with_capacity_pow2(cap: usize) -> Self {
+        let size = cap.max(16).next_power_of_two();
+        let mut slots = Vec::with_capacity(size);
+        slots.resize_with(size, || None);
+        Self { slots, len: 0 }
+    }
+
+    #[inline]
+    fn bucket(id: FrameId, mask: usize) -> usize {
+        ((id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) as usize & mask
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn grow(&mut self) {
+        let new_cap = (self.slots.len() * 2).max(16);
+        let mut new_slots = Vec::with_capacity(new_cap);
+        new_slots.resize_with(new_cap, || None);
+        let mask = new_cap - 1;
+        for entry in self.slots.drain(..).flatten() {
+            let mut idx = Self::bucket(entry.id, mask);
+            while new_slots[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = Some(entry);
+        }
+        self.slots = new_slots;
+    }
+
+    #[inline]
+    fn get(&self, id: &FrameId) -> Option<&FrameNode> {
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::bucket(*id, mask);
+        loop {
+            match &self.slots[idx] {
+                Some(node) if node.id == *id => return Some(node),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: &FrameId) -> Option<&mut FrameNode> {
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::bucket(*id, mask);
+        loop {
+            match &self.slots[idx] {
+                Some(node) if node.id == *id => return self.slots[idx].as_mut(),
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+    }
+
+    fn insert(&mut self, id: FrameId, node: FrameNode) {
+        if (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::bucket(id, mask);
+        loop {
+            match &self.slots[idx] {
+                Some(existing) if existing.id == id => {
+                    self.slots[idx] = Some(node);
+                    return;
+                }
+                Some(_) => idx = (idx + 1) & mask,
+                None => {
+                    self.slots[idx] = Some(node);
+                    self.len += 1;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &FrameId) -> Option<FrameNode> {
+        let mask = self.slots.len() - 1;
+        let mut idx = Self::bucket(*id, mask);
+        loop {
+            match &self.slots[idx] {
+                Some(node) if node.id == *id => break,
+                Some(_) => idx = (idx + 1) & mask,
+                None => return None,
+            }
+        }
+        let removed = self.slots[idx].take();
+        self.len -= 1;
+
+        // Backward-shift deletion preserves probe invariants with zero tombstones.
+        let mut hole = idx;
+        let mut scan = (idx + 1) & mask;
+        while let Some(ref node) = self.slots[scan] {
+            let ideal = Self::bucket(node.id, mask);
+            let dist_scan = scan.wrapping_sub(ideal) & mask;
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_scan {
+                self.slots.swap(hole, scan);
+                hole = scan;
+            }
+            scan = (scan + 1) & mask;
+        }
+        removed
+    }
+}
+
 /// Manages the hierarchical frame tree, OOPIF site isolation, ancestor framing
 /// policy enforcement, and cross-frame `postMessage` routing.
 #[derive(Debug, Clone)]
 pub struct FrameTree {
     isolation: SiteIsolationManager,
-    frames: BTreeMap<FrameId, FrameNode>,
+    frames: FrameMap,
     root_id: FrameId,
     next_frame_id: u64,
     next_message_id: u64,
@@ -1000,7 +1257,7 @@ impl FrameTree {
             inbox: VecDeque::new(),
         };
 
-        let mut frames = BTreeMap::new();
+        let mut frames = FrameMap::with_capacity_pow2(16);
         frames.insert(root_id, root_node);
 
         Ok(Self {
@@ -1067,21 +1324,27 @@ impl FrameTree {
         chain
     }
 
-    /// Validates `policy` (`CspFrameAncestors` overriding `XFrameOptions`)
-    /// across the entire `ancestors` chain for a navigation to `target_origin`.
-    fn check_ancestor_policy(
+    /// Zero-allocation ancestor framing policy validator walking directly from
+    /// `first_ancestor` up to the root frame.
+    fn check_ancestor_policy_from(
         &self,
-        ancestors: &[FrameId],
+        first_ancestor: Option<FrameId>,
         target_origin: &OriginTuple,
         policy: &FrameNavigationPolicy,
     ) -> Result<(), FrameError> {
-        if ancestors.is_empty() {
+        let Some(start_id) = first_ancestor else {
             return Ok(());
-        }
+        };
 
         // Per CSP Level 2/3, `frame-ancestors` overrides `X-Frame-Options`.
         if let Some(ref csp) = policy.csp_frame_ancestors {
-            for &anc_id in ancestors {
+            let max_steps = self.frames.len();
+            let mut steps = 0usize;
+            let mut cursor = Some(start_id);
+            while let Some(anc_id) = cursor {
+                if steps >= max_steps {
+                    break;
+                }
                 let anc = self
                     .frames
                     .get(&anc_id)
@@ -1091,6 +1354,8 @@ impl FrameTree {
                         violating_ancestor: anc_id,
                     });
                 }
+                cursor = anc.parent;
+                steps += 1;
             }
             return Ok(());
         }
@@ -1099,10 +1364,16 @@ impl FrameTree {
             XFrameOptions::None => Ok(()),
             XFrameOptions::Deny => Err(FrameError::BlockedByXFrameOptions {
                 policy: XFrameOptions::Deny,
-                violating_ancestor: ancestors[0],
+                violating_ancestor: start_id,
             }),
             XFrameOptions::SameOrigin => {
-                for &anc_id in ancestors {
+                let max_steps = self.frames.len();
+                let mut steps = 0usize;
+                let mut cursor = Some(start_id);
+                while let Some(anc_id) = cursor {
+                    if steps >= max_steps {
+                        break;
+                    }
                     let anc = self
                         .frames
                         .get(&anc_id)
@@ -1117,6 +1388,8 @@ impl FrameTree {
                             violating_ancestor: anc_id,
                         });
                     }
+                    cursor = anc.parent;
+                    steps += 1;
                 }
                 Ok(())
             }
@@ -1168,12 +1441,7 @@ impl FrameTree {
             });
         }
 
-        // Build full ancestor chain: [parent_id, grandparent_id, ..., root_id].
-        let mut ancestors = Vec::with_capacity(child_depth);
-        ancestors.push(parent_id);
-        ancestors.extend(self.ancestor_chain(parent_id));
-
-        self.check_ancestor_policy(&ancestors, &target_origin, policy)?;
+        self.check_ancestor_policy_from(Some(parent_id), &target_origin, policy)?;
 
         let active_origin = self.compute_effective_origin(&target_origin, sandbox);
         let site = self.isolation.acquire_site_instance(active_origin.clone())?;
@@ -1215,7 +1483,7 @@ impl FrameTree {
         new_origin: OriginTuple,
         policy: &FrameNavigationPolicy,
     ) -> Result<SiteInstance, FrameError> {
-        let (parent_id, old_site_id, sandbox, children_ids) = {
+        let (parent_id, old_site_id, sandbox, has_children) = {
             let node = self
                 .frames
                 .get(&frame_id)
@@ -1224,12 +1492,11 @@ impl FrameTree {
                 node.parent,
                 node.site_instance_id,
                 node.sandbox,
-                node.children.clone(),
+                !node.children.is_empty(),
             )
         };
 
-        let ancestors = self.ancestor_chain(frame_id);
-        self.check_ancestor_policy(&ancestors, &new_origin, policy)?;
+        self.check_ancestor_policy_from(parent_id, &new_origin, policy)?;
 
         let new_active_origin = self.compute_effective_origin(&new_origin, sandbox);
 
@@ -1260,10 +1527,12 @@ impl FrameTree {
             }
         };
 
-        let parent_site_id = parent_id.and_then(|pid| self.frames.get(&pid).map(|p| p.site_instance_id));
+        let parent_site_id =
+            parent_id.and_then(|pid| self.frames.get(&pid).map(|p| p.site_instance_id));
 
-        if let Some(node) = self.frames.get_mut(&frame_id) {
-            node.url = new_url.to_string();
+        let children_to_update = if let Some(node) = self.frames.get_mut(&frame_id) {
+            node.url.clear();
+            node.url.push_str(new_url);
             node.document_origin = new_origin;
             node.active_origin = new_active_origin;
             node.site_instance_id = new_site.id;
@@ -1271,12 +1540,21 @@ impl FrameTree {
                 .map(|psid| psid != new_site.id)
                 .unwrap_or(false);
             node.navigation_generation += 1;
-        }
+            if has_children && new_site.id != old_site_id {
+                Some(node.children.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        // Recompute `is_oopif` for direct children since parent's SiteInstance may have changed.
-        for child_id in children_ids {
-            if let Some(child) = self.frames.get_mut(&child_id) {
-                child.is_oopif = child.site_instance_id != new_site.id;
+        // Recompute `is_oopif` for direct children only when parent's SiteInstance actually changed.
+        if let Some(children_ids) = children_to_update {
+            for child_id in children_ids {
+                if let Some(child) = self.frames.get_mut(&child_id) {
+                    child.is_oopif = child.site_instance_id != new_site.id;
+                }
             }
         }
 
@@ -1329,7 +1607,7 @@ impl FrameTree {
     /// - Authoritatively stamps `source_origin` from `source_frame.active_origin`.
     /// - Rejects duplicate transfer IDs and re-tags transferred `ArrayBuffer`
     ///   descriptors to the recipient's PKU key.
-    pub fn post_message(&mut self, envelope: PostMessageEnvelope) -> Result<u64, PostMessageError> {
+    pub fn post_message(&mut self, mut envelope: PostMessageEnvelope) -> Result<u64, PostMessageError> {
         if envelope.payload.len() > MAX_POST_MESSAGE_BYTES {
             return Err(PostMessageError::PayloadTooLarge {
                 size: envelope.payload.len(),
@@ -1343,43 +1621,54 @@ impl FrameTree {
             });
         }
 
-        let mut seen_transfers = BTreeSet::new();
-        for t in &envelope.transfers {
-            let tid = t.transfer_id();
-            if !seen_transfers.insert(tid) {
-                return Err(PostMessageError::DuplicateTransferId(tid));
+        // Stack-only duplicate transfer ID check (N <= 64): zero heap allocation,
+        // preserving exact first-duplicate reporting order.
+        if envelope.transfers.len() > 1 {
+            let mut seen = [0u64; MAX_POST_MESSAGE_TRANSFERS];
+            for (i, t) in envelope.transfers.iter().enumerate() {
+                let tid = t.transfer_id();
+                if seen[..i].contains(&tid) {
+                    return Err(PostMessageError::DuplicateTransferId(tid));
+                }
+                seen[i] = tid;
             }
         }
 
-        let source_origin = self
-            .frames
-            .get(&envelope.source_frame)
-            .ok_or(PostMessageError::SourceFrameNotFound(envelope.source_frame))?
-            .active_origin
-            .clone();
+        // Verify source and target existence and check targetOrigin BEFORE cloning any origins.
+        let source_exists = self.frames.get(&envelope.source_frame).is_some();
+        if !source_exists {
+            return Err(PostMessageError::SourceFrameNotFound(envelope.source_frame));
+        }
 
-        let (target_origin_actual, target_site_id) = {
+        let target_site_id = {
             let target = self
                 .frames
                 .get(&envelope.target_frame)
                 .ok_or(PostMessageError::TargetFrameNotFound(envelope.target_frame))?;
-            (target.active_origin.clone(), target.site_instance_id)
+
+            if let TargetOrigin::Exact(ref expected) = envelope.target_origin {
+                let matched = match &target.active_origin {
+                    Origin::Tuple(actual_tuple) => actual_tuple.is_same_origin(expected),
+                    Origin::Opaque(_) => false,
+                };
+                if !matched {
+                    let actual = target.active_origin.clone();
+                    self.post_message_stats.dropped_origin_mismatch += 1;
+                    return Err(PostMessageError::OriginMismatch {
+                        expected: expected.clone(),
+                        actual,
+                    });
+                }
+            }
+            target.site_instance_id
         };
 
-        // Strict targetOrigin validation against recipient's CURRENT active origin.
-        if let TargetOrigin::Exact(ref expected) = envelope.target_origin {
-            let matched = match &target_origin_actual {
-                Origin::Tuple(actual_tuple) => actual_tuple.is_same_origin(expected),
-                Origin::Opaque(_) => false,
-            };
-            if !matched {
-                self.post_message_stats.dropped_origin_mismatch += 1;
-                return Err(PostMessageError::OriginMismatch {
-                    expected: expected.clone(),
-                    actual: target_origin_actual,
-                });
-            }
-        }
+        let source_origin = self
+            .frames
+            .get(&envelope.source_frame)
+            .expect("source verified")
+            .active_origin
+            .clone();
 
         let target_pku_key = self
             .isolation
@@ -1387,30 +1676,14 @@ impl FrameTree {
             .map(|s| s.pku_key)
             .unwrap_or(0);
 
-        let transferred: Vec<Transferable> = envelope
-            .transfers
-            .into_iter()
-            .map(|t| match t {
-                Transferable::MessagePort {
-                    port_id,
-                    entangled_peer_id,
-                } => Transferable::MessagePort {
-                    port_id,
-                    entangled_peer_id,
-                },
-                Transferable::ArrayBuffer {
-                    buffer_id,
-                    byte_len,
-                    ..
-                } => Transferable::ArrayBuffer {
-                    buffer_id,
-                    byte_len,
-                    owner_pku_key: target_pku_key,
-                },
-            })
-            .collect();
+        // Update transferred ArrayBuffer ownership in-place without reallocating `transfers`.
+        let transfer_count = envelope.transfers.len() as u64;
+        for t in &mut envelope.transfers {
+            if let Transferable::ArrayBuffer { owner_pku_key, .. } = t {
+                *owner_pku_key = target_pku_key;
+            }
+        }
 
-        let transfer_count = transferred.len() as u64;
         let message_id = self.next_message_id;
         self.next_message_id += 1;
 
@@ -1420,7 +1693,7 @@ impl FrameTree {
             source_origin,
             target_frame: envelope.target_frame,
             payload: envelope.payload,
-            transfers: transferred,
+            transfers: envelope.transfers,
         };
 
         if let Some(target) = self.frames.get_mut(&envelope.target_frame) {
@@ -1453,6 +1726,7 @@ impl FrameTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::format;
     use alloc::vec;
 
     fn origin_a() -> OriginTuple {

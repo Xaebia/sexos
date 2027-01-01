@@ -28,11 +28,12 @@
 #[cfg(test)]
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use sha2::{Digest, Sha256};
 
 // ============================================================================
 // Constants
@@ -69,7 +70,6 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
 }
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {
-    use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     for part in parts {
         hasher.update(part);
@@ -77,7 +77,7 @@ fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+fn precompute_hmac_states(key: &[u8]) -> (Sha256, Sha256) {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
         let hashed = sha256(&[key]);
@@ -93,13 +93,11 @@ fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
         opad[i] ^= k_block[i];
     }
 
-    let mut inner_parts: Vec<&[u8]> = Vec::with_capacity(parts.len() + 1);
-    inner_parts.push(&ipad);
-    for p in parts {
-        inner_parts.push(p);
-    }
-    let inner = sha256(&inner_parts);
-    sha256(&[&opad, &inner])
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    (inner, outer)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -445,26 +443,48 @@ impl StunMessage {
         (class, StunMethod::from_u16(m_low | m_mid | m_high))
     }
 
+    fn attr_value_len(attr: &StunAttribute) -> usize {
+        match attr {
+            StunAttribute::Username(u) => u.len(),
+            StunAttribute::ErrorCode { reason, .. } => 4 + reason.len(),
+            StunAttribute::XorMappedAddress(addr) => match addr.ip {
+                IceIp::V4(_) => 8,
+                IceIp::V6(_) => 20,
+            },
+            StunAttribute::Priority(_) | StunAttribute::Fingerprint(_) => 4,
+            StunAttribute::UseCandidate => 0,
+            StunAttribute::IceControlled(_) | StunAttribute::IceControlling(_) => 8,
+            StunAttribute::Unknown { value, .. } => value.len(),
+        }
+    }
+
     /// Encode this STUN message and append an RFC 5389 §15.5 CRC-32 `FINGERPRINT` attribute.
     pub fn encode_with_fingerprint(&self) -> Vec<u8> {
-        let mut attrs_buf = Vec::new();
+        let mut attrs_len = 0usize;
         for attr in &self.attributes {
             if matches!(attr, StunAttribute::Fingerprint(_)) {
                 continue;
             }
-            Self::encode_attr(attr, &self.transaction_id, &mut attrs_buf);
+            let vlen = Self::attr_value_len(attr);
+            attrs_len += 4 + ((vlen + 3) & !3);
         }
 
         // Message length includes the 8-byte FINGERPRINT attribute (4-byte TLV header + 4-byte CRC).
-        let msg_len = (attrs_buf.len() + 8) as u16;
+        let msg_len = (attrs_len + 8) as u16;
         let msg_type = Self::encode_msg_type(self.class, self.method);
 
-        let mut out = Vec::with_capacity(STUN_HEADER_LEN + attrs_buf.len() + 8);
+        let mut out = Vec::with_capacity(STUN_HEADER_LEN + attrs_len + 8);
         out.extend_from_slice(&msg_type.to_be_bytes());
         out.extend_from_slice(&msg_len.to_be_bytes());
         out.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
         out.extend_from_slice(&self.transaction_id);
-        out.extend_from_slice(&attrs_buf);
+
+        for attr in &self.attributes {
+            if matches!(attr, StunAttribute::Fingerprint(_)) {
+                continue;
+            }
+            Self::encode_attr(attr, &self.transaction_id, &mut out);
+        }
 
         let fp = crc32_ieee(&out) ^ STUN_FINGERPRINT_XOR;
         out.extend_from_slice(&0x8028u16.to_be_bytes());
@@ -474,39 +494,75 @@ impl StunMessage {
     }
 
     fn encode_attr(attr: &StunAttribute, tx_id: &[u8; 12], out: &mut Vec<u8>) {
-        let (attr_type, value): (u16, Vec<u8>) = match attr {
-            StunAttribute::Username(u) => (0x0006, u.as_bytes().to_vec()),
+        let (attr_type, vlen): (u16, usize) = match attr {
+            StunAttribute::Username(u) => (0x0006, u.len()),
+            StunAttribute::ErrorCode { reason, .. } => (0x0009, 4 + reason.len()),
+            StunAttribute::XorMappedAddress(addr) => match addr.ip {
+                IceIp::V4(_) => (0x0020, 8),
+                IceIp::V6(_) => (0x0020, 20),
+            },
+            StunAttribute::Priority(_) => (0x0024, 4),
+            StunAttribute::UseCandidate => (0x0025, 0),
+            StunAttribute::IceControlled(_) => (0x8029, 8),
+            StunAttribute::IceControlling(_) => (0x802A, 8),
+            StunAttribute::Fingerprint(_) => (0x8028, 4),
+            StunAttribute::Unknown { attr_type, value } => (*attr_type, value.len()),
+        };
+
+        out.extend_from_slice(&attr_type.to_be_bytes());
+        out.extend_from_slice(&(vlen as u16).to_be_bytes());
+
+        match attr {
+            StunAttribute::Username(u) => out.extend_from_slice(u.as_bytes()),
             StunAttribute::ErrorCode { code, reason } => {
-                let mut v = vec![0, 0, (*code / 100) as u8 & 0x07, (*code % 100) as u8];
-                v.extend_from_slice(reason.as_bytes());
-                (0x0009, v)
+                out.extend_from_slice(&[0, 0, (*code / 100) as u8 & 0x07, (*code % 100) as u8]);
+                out.extend_from_slice(reason.as_bytes());
             }
             StunAttribute::XorMappedAddress(addr) => {
                 let xport = (addr.port ^ ((STUN_MAGIC_COOKIE >> 16) as u16)).to_be_bytes();
                 let cookie = STUN_MAGIC_COOKIE.to_be_bytes();
-                let mut v = match addr.ip {
-                    IceIp::V4(o) => vec![0, 0x01, xport[0], xport[1], o[0] ^ cookie[0], o[1] ^ cookie[1], o[2] ^ cookie[2], o[3] ^ cookie[3]],
-                    IceIp::V6(o) => {
-                        let mut b = vec![0, 0x02, xport[0], xport[1]];
-                        for i in 0..4 { b.push(o[i] ^ cookie[i]); }
-                        for i in 0..12 { b.push(o[4 + i] ^ tx_id[i]); }
-                        b
+                match addr.ip {
+                    IceIp::V4(o) => {
+                        out.extend_from_slice(&[
+                            0,
+                            0x01,
+                            xport[0],
+                            xport[1],
+                            o[0] ^ cookie[0],
+                            o[1] ^ cookie[1],
+                            o[2] ^ cookie[2],
+                            o[3] ^ cookie[3],
+                        ]);
                     }
-                };
-                v.shrink_to_fit();
-                (0x0020, v)
+                    IceIp::V6(o) => {
+                        let mut buf = [0u8; 20];
+                        buf[0] = 0;
+                        buf[1] = 0x02;
+                        buf[2] = xport[0];
+                        buf[3] = xport[1];
+                        for i in 0..4 {
+                            buf[4 + i] = o[i] ^ cookie[i];
+                        }
+                        for i in 0..12 {
+                            buf[8 + i] = o[4 + i] ^ tx_id[i];
+                        }
+                        out.extend_from_slice(&buf);
+                    }
+                }
             }
-            StunAttribute::Priority(p) => (0x0024, p.to_be_bytes().to_vec()),
-            StunAttribute::UseCandidate => (0x0025, Vec::new()),
-            StunAttribute::IceControlled(tb) => (0x8029, tb.to_be_bytes().to_vec()),
-            StunAttribute::IceControlling(tb) => (0x802A, tb.to_be_bytes().to_vec()),
-            StunAttribute::Fingerprint(fp) => (0x8028, fp.to_be_bytes().to_vec()),
-            StunAttribute::Unknown { attr_type, value } => (*attr_type, value.clone()),
-        };
-        out.extend_from_slice(&attr_type.to_be_bytes());
-        out.extend_from_slice(&(value.len() as u16).to_be_bytes());
-        out.extend_from_slice(&value);
-        for _ in 0..((4 - (value.len() % 4)) % 4) { out.push(0); }
+            StunAttribute::Priority(p) => out.extend_from_slice(&p.to_be_bytes()),
+            StunAttribute::UseCandidate => {}
+            StunAttribute::IceControlled(tb) | StunAttribute::IceControlling(tb) => {
+                out.extend_from_slice(&tb.to_be_bytes());
+            }
+            StunAttribute::Fingerprint(fp) => out.extend_from_slice(&fp.to_be_bytes()),
+            StunAttribute::Unknown { value, .. } => out.extend_from_slice(value),
+        }
+
+        let pad = (4 - (vlen & 3)) & 3;
+        if pad > 0 {
+            out.extend_from_slice(&[0u8; 3][..pad]);
+        }
     }
 
     /// Decode a STUN message from raw bytes, verifying the magic cookie and CRC-32 `FINGERPRINT`.
@@ -540,7 +596,7 @@ impl StunMessage {
 
             let attr = match attr_type {
                 0x0006 => StunAttribute::Username(core::str::from_utf8(val).map_err(|_| StunError::InvalidAttribute)?.to_string()),
-                0x0009 if val.len() >= 4 => StunAttribute::ErrorCode {
+                0x0009 if val.len() >= 4 && val[3] < 100 => StunAttribute::ErrorCode {
                     code: u16::from(val[2] & 0x07) * 100 + u16::from(val[3]),
                     reason: core::str::from_utf8(&val[4..]).map_err(|_| StunError::InvalidAttribute)?.to_string(),
                 },
@@ -563,7 +619,7 @@ impl StunMessage {
                     }
                 }
                 0x0024 => StunAttribute::Priority(u32::from_be_bytes(val.try_into().map_err(|_| StunError::InvalidAttribute)?)),
-                0x0025 => StunAttribute::UseCandidate,
+                0x0025 if val.is_empty() => StunAttribute::UseCandidate,
                 0x8029 => StunAttribute::IceControlled(u64::from_be_bytes(val.try_into().map_err(|_| StunError::InvalidAttribute)?)),
                 0x802A => StunAttribute::IceControlling(u64::from_be_bytes(val.try_into().map_err(|_| StunError::InvalidAttribute)?)),
                 0x8028 => {
@@ -574,7 +630,7 @@ impl StunMessage {
                     saw_fingerprint = true;
                     StunAttribute::Fingerprint(got)
                 }
-                0x0009 | 0x0020 => return Err(StunError::InvalidAttribute),
+                0x0009 | 0x0020 | 0x0025 => return Err(StunError::InvalidAttribute),
                 other => StunAttribute::Unknown { attr_type: other, value: val.to_vec() },
             };
             attributes.push(attr);
@@ -652,6 +708,12 @@ impl IceAgent {
         self.checklist.clear();
         self.nominated_pair_index = None;
 
+        let upper_bound = self
+            .local_candidates
+            .len()
+            .saturating_mul(self.remote_candidates.len());
+        self.checklist.reserve(upper_bound);
+
         for local in &self.local_candidates {
             for remote in &self.remote_candidates {
                 if local.component_id != remote.component_id {
@@ -683,16 +745,22 @@ impl IceAgent {
             }
         }
 
-        // Sort descending by RFC 8445 pair priority.
+        // Sort descending by RFC 8445 pair priority (stable to preserve insertion tie-order).
         self.checklist.sort_by(|a, b| b.priority.cmp(&a.priority));
 
-        // RFC 8445 §5.7.4: unfreeze the highest-priority pair for each unique pair foundation.
-        let mut seen_foundations: Vec<String> = Vec::new();
-        for pair in &mut self.checklist {
-            if !seen_foundations.iter().any(|f| f == &pair.foundation) {
-                pair.state = IceCheckState::Waiting;
-                seen_foundations.push(pair.foundation.clone());
+        // RFC 8445 §5.7.4: unfreeze the highest-priority pair for each unique pair foundation
+        // in O(N log F) without cloning foundation strings.
+        let mut unfreeze_indices = Vec::new();
+        {
+            let mut seen_foundations: BTreeSet<&str> = BTreeSet::new();
+            for (i, pair) in self.checklist.iter().enumerate() {
+                if seen_foundations.insert(pair.foundation.as_str()) {
+                    unfreeze_indices.push(i);
+                }
             }
+        }
+        for i in unfreeze_indices {
+            self.checklist[i].state = IceCheckState::Waiting;
         }
 
         if !self.checklist.is_empty() {
@@ -768,11 +836,14 @@ impl IceAgent {
         match msg.class {
             StunClass::SuccessResponse => {
                 self.checklist[idx].state = IceCheckState::Succeeded;
-                let foundation = self.checklist[idx].foundation.clone();
-                // Unfreeze other Frozen pairs sharing the same foundation.
-                for pair in &mut self.checklist {
-                    if pair.state == IceCheckState::Frozen && pair.foundation == foundation {
-                        pair.state = IceCheckState::Waiting;
+                // Unfreeze other Frozen pairs sharing the same foundation without cloning.
+                let (left, rest) = self.checklist.split_at_mut(idx);
+                if let Some((curr, right)) = rest.split_first_mut() {
+                    let foundation = curr.foundation.as_str();
+                    for pair in left.iter_mut().chain(right.iter_mut()) {
+                        if pair.state == IceCheckState::Frozen && pair.foundation == foundation {
+                            pair.state = IceCheckState::Waiting;
+                        }
                     }
                 }
                 if self.state == IceConnectionState::Checking {
@@ -931,8 +1002,11 @@ impl RtpPacket {
         }
     }
 
-    /// Serialize RTP header only (used by SRTP).
-    pub fn encode_header(&self) -> Vec<u8> {
+    fn encoded_header_len(&self) -> usize {
+        RTP_MIN_HEADER_LEN + self.csrc.len().min(15) * 4
+    }
+
+    fn write_header_into(&self, out: &mut Vec<u8>) {
         let cc = (self.csrc.len().min(15)) as u8;
         let b0 = ((self.version & 0x03) << 6)
             | (u8::from(self.padding) << 5)
@@ -940,7 +1014,6 @@ impl RtpPacket {
             | cc;
         let b1 = (u8::from(self.marker) << 7) | (self.payload_type & 0x7F);
 
-        let mut out = Vec::with_capacity(RTP_MIN_HEADER_LEN + (cc as usize) * 4);
         out.push(b0);
         out.push(b1);
         out.extend_from_slice(&self.sequence_number.to_be_bytes());
@@ -949,18 +1022,25 @@ impl RtpPacket {
         for &c in self.csrc.iter().take(15) {
             out.extend_from_slice(&c.to_be_bytes());
         }
+    }
+
+    /// Serialize RTP header only (used by SRTP).
+    pub fn encode_header(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_header_len());
+        self.write_header_into(&mut out);
         out
     }
 
     /// Serialize full RTP packet (header + payload).
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = self.encode_header();
+        let mut out = Vec::with_capacity(self.encoded_header_len() + self.payload.len());
+        self.write_header_into(&mut out);
         out.extend_from_slice(&self.payload);
         out
     }
 
-    /// Parse an RTP packet from wire bytes.
-    pub fn decode(bytes: &[u8]) -> Result<Self, RtpError> {
+    /// Zero-allocation RTP wire header validation and payload range parsing.
+    fn parse_header_meta(bytes: &[u8]) -> Result<RtpHeaderMeta, RtpError> {
         if bytes.len() < RTP_MIN_HEADER_LEN {
             return Err(RtpError::PacketTooShort);
         }
@@ -977,19 +1057,9 @@ impl RtpPacket {
         let timestamp = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         let ssrc = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
 
-        let mut offset = RTP_MIN_HEADER_LEN;
-        if bytes.len() < offset + cc * 4 {
+        let mut offset = RTP_MIN_HEADER_LEN + cc * 4;
+        if bytes.len() < offset {
             return Err(RtpError::TruncatedHeader);
-        }
-        let mut csrc = Vec::with_capacity(cc);
-        for _ in 0..cc {
-            csrc.push(u32::from_be_bytes([
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-            ]));
-            offset += 4;
         }
 
         if extension {
@@ -1015,19 +1085,67 @@ impl RtpPacket {
             payload_end -= pad_len;
         }
 
-        Ok(Self {
+        Ok(RtpHeaderMeta {
             version,
             padding,
             extension,
+            cc,
             marker,
             payload_type,
             sequence_number,
             timestamp,
             ssrc,
-            csrc,
-            payload: bytes[offset..payload_end].to_vec(),
+            payload_start: offset,
+            payload_end,
         })
     }
+
+    fn materialize_from_meta(bytes: &[u8], meta: &RtpHeaderMeta) -> Self {
+        let mut csrc = Vec::with_capacity(meta.cc);
+        let mut off = RTP_MIN_HEADER_LEN;
+        for _ in 0..meta.cc {
+            csrc.push(u32::from_be_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+            ]));
+            off += 4;
+        }
+        Self {
+            version: meta.version,
+            padding: meta.padding,
+            extension: meta.extension,
+            marker: meta.marker,
+            payload_type: meta.payload_type,
+            sequence_number: meta.sequence_number,
+            timestamp: meta.timestamp,
+            ssrc: meta.ssrc,
+            csrc,
+            payload: bytes[meta.payload_start..meta.payload_end].to_vec(),
+        }
+    }
+
+    /// Parse an RTP packet from wire bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, RtpError> {
+        let meta = Self::parse_header_meta(bytes)?;
+        Ok(Self::materialize_from_meta(bytes, &meta))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RtpHeaderMeta {
+    version: u8,
+    padding: bool,
+    extension: bool,
+    cc: usize,
+    marker: bool,
+    payload_type: u8,
+    sequence_number: u16,
+    timestamp: u32,
+    ssrc: u32,
+    payload_start: usize,
+    payload_end: usize,
 }
 
 // ============================================================================
@@ -1126,8 +1244,11 @@ impl SrtpReplayWindow {
 #[derive(Debug, Clone)]
 pub struct SrtpSession {
     enc_key: [u8; 32],
-    auth_key: [u8; 32],
     salt: [u8; 14],
+    /// Precomputed HMAC-SHA256 inner/outer SHA-256 states after hashing the 64-byte ipad/opad
+    /// blocks, eliminating 2 full SHA-256 compressions and heap allocation per packet.
+    hmac_inner_init: Sha256,
+    hmac_outer_init: Sha256,
     // Sender state
     send_initialized: bool,
     send_last_seq: u16,
@@ -1145,10 +1266,12 @@ impl SrtpSession {
     pub fn new(master_key: &[u8; 16], master_salt: &[u8; 14]) -> Self {
         let enc_key = sha256(&[b"SRTP-ENC", master_key, master_salt]);
         let auth_key = sha256(&[b"SRTP-AUTH", master_key, master_salt]);
+        let (hmac_inner_init, hmac_outer_init) = precompute_hmac_states(&auth_key);
         Self {
             enc_key,
-            auth_key,
             salt: *master_salt,
+            hmac_inner_init,
+            hmac_outer_init,
             send_initialized: false,
             send_last_seq: 0,
             send_roc: 0,
@@ -1206,26 +1329,45 @@ impl SrtpSession {
     }
 
     fn apply_keystream(&self, ssrc: u32, index: u64, data: &mut [u8]) {
-        let ssrc_be = ssrc.to_be_bytes();
-        let idx_be = index.to_be_bytes();
-        let mut block_counter: u32 = 0;
-        let mut offset = 0;
+        if data.is_empty() {
+            return;
+        }
+        let mut block_input = [0u8; 62];
+        block_input[0..32].copy_from_slice(&self.enc_key);
+        block_input[32..46].copy_from_slice(&self.salt);
+        block_input[46..50].copy_from_slice(&ssrc.to_be_bytes());
+        block_input[50..58].copy_from_slice(&index.to_be_bytes());
 
-        while offset < data.len() {
-            let ctr_be = block_counter.to_be_bytes();
-            let ks = sha256(&[&self.enc_key, &self.salt, &ssrc_be, &idx_be, &ctr_be]);
-            let take = (data.len() - offset).min(32);
-            for i in 0..take {
-                data[offset + i] ^= ks[i];
+        let mut block_counter: u32 = 0;
+        let mut chunks = data.chunks_exact_mut(32);
+        for chunk in chunks.by_ref() {
+            block_input[58..62].copy_from_slice(&block_counter.to_be_bytes());
+            let ks: [u8; 32] = Sha256::digest(block_input).into();
+            for (dst, &k) in chunk.iter_mut().zip(ks.iter()) {
+                *dst ^= k;
             }
-            offset += take;
             block_counter = block_counter.wrapping_add(1);
+        }
+        let rem = chunks.into_remainder();
+        if !rem.is_empty() {
+            block_input[58..62].copy_from_slice(&block_counter.to_be_bytes());
+            let ks: [u8; 32] = Sha256::digest(block_input).into();
+            for (dst, &k) in rem.iter_mut().zip(ks.iter()) {
+                *dst ^= k;
+            }
         }
     }
 
     fn compute_auth_tag(&self, auth_portion: &[u8], roc: u32) -> [u8; SRTP_AUTH_TAG_LEN] {
-        let roc_be = roc.to_be_bytes();
-        let full = hmac_sha256(&self.auth_key, &[auth_portion, &roc_be]);
+        let mut inner = self.hmac_inner_init.clone();
+        inner.update(auth_portion);
+        inner.update(roc.to_be_bytes());
+        let inner_digest = inner.finalize();
+
+        let mut outer = self.hmac_outer_init.clone();
+        outer.update(inner_digest);
+        let full = outer.finalize();
+
         let mut tag = [0u8; SRTP_AUTH_TAG_LEN];
         tag.copy_from_slice(&full[..SRTP_AUTH_TAG_LEN]);
         tag
@@ -1238,11 +1380,17 @@ impl SrtpSession {
             self.send_initialized = true;
             self.send_last_seq = seq;
             self.send_roc
-        } else if self.send_last_seq >= 32_768 && seq < self.send_last_seq && (self.send_last_seq - seq) > 32_768 {
+        } else if self.send_last_seq >= 32_768
+            && seq < self.send_last_seq
+            && (self.send_last_seq - seq) > 32_768
+        {
             self.send_roc = self.send_roc.wrapping_add(1);
             self.send_last_seq = seq;
             self.send_roc
-        } else if self.send_last_seq < 32_768 && seq > self.send_last_seq && (seq - self.send_last_seq) > 32_768 {
+        } else if self.send_last_seq < 32_768
+            && seq > self.send_last_seq
+            && (seq - self.send_last_seq) > 32_768
+        {
             // Out-of-order send from previous ROC.
             self.send_roc.saturating_sub(1)
         } else {
@@ -1253,13 +1401,11 @@ impl SrtpSession {
         };
 
         let index = (u64::from(v) << 16) | u64::from(seq);
-        let header = packet.encode_header();
-        let mut encrypted_payload = packet.payload.clone();
-        self.apply_keystream(packet.ssrc, index, &mut encrypted_payload);
-
-        let mut out = Vec::with_capacity(header.len() + encrypted_payload.len() + SRTP_AUTH_TAG_LEN);
-        out.extend_from_slice(&header);
-        out.extend_from_slice(&encrypted_payload);
+        let header_len = packet.encoded_header_len();
+        let mut out = Vec::with_capacity(header_len + packet.payload.len() + SRTP_AUTH_TAG_LEN);
+        packet.write_header_into(&mut out);
+        out.extend_from_slice(&packet.payload);
+        self.apply_keystream(packet.ssrc, index, &mut out[header_len..]);
 
         let tag = self.compute_auth_tag(&out, v);
         out.extend_from_slice(&tag);
@@ -1276,8 +1422,9 @@ impl SrtpSession {
         let auth_portion = &raw[..auth_portion_len];
         let recv_tag = &raw[auth_portion_len..];
 
-        let mut rtp = RtpPacket::decode(auth_portion).map_err(SrtpError::InvalidRtp)?;
-        let (v, index) = self.estimate_index(rtp.sequence_number)?;
+        // Zero-allocation RTP header parse so replays & forged packets allocate nothing.
+        let meta = RtpPacket::parse_header_meta(auth_portion).map_err(SrtpError::InvalidRtp)?;
+        let (v, index) = self.estimate_index(meta.sequence_number)?;
 
         // 1. Deterministic replay check BEFORE authentication / decryption.
         self.replay_window.check(index)?;
@@ -1288,7 +1435,8 @@ impl SrtpSession {
             return Err(SrtpError::AuthenticationFailed);
         }
 
-        // 3. Decrypt payload.
+        // 3. Materialize RTP packet and decrypt payload.
+        let mut rtp = RtpPacket::materialize_from_meta(auth_portion, &meta);
         self.apply_keystream(rtp.ssrc, index, &mut rtp.payload);
 
         // 4. Commit replay window and update (ROC, s_l) per RFC 3711 Appendix A.
@@ -1369,35 +1517,28 @@ impl Vp8RtpPacketizer {
         let pic_id = self.next_picture_id & 0x7FFF;
         self.next_picture_id = self.next_picture_id.wrapping_add(1) & 0x7FFF;
 
-        let chunks: Vec<&[u8]> = if frame_data.is_empty() {
-            vec![&[][..]]
+        let total = if frame_data.is_empty() {
+            1
         } else {
-            frame_data.chunks(max_chunk).collect()
+            frame_data.len().div_ceil(max_chunk)
         };
-        let total = chunks.len();
         let mut packets = Vec::with_capacity(total);
+        let pid_bytes = (0x8000u16 | pic_id).to_be_bytes();
+        let non_ref_bit = if !is_keyframe { 0x20u8 } else { 0x00u8 };
 
-        for (i, chunk) in chunks.into_iter().enumerate() {
+        for i in 0..total {
+            let start = i * max_chunk;
+            let end = (start + max_chunk).min(frame_data.len());
+            let chunk = &frame_data[start..end];
             let is_first = i == 0;
             let is_last = i + 1 == total;
             let seq = self.next_seq;
             self.next_seq = self.next_seq.wrapping_add(1);
 
             // Byte 0: X=1 (0x80), N=!is_keyframe (0x20), S=is_first (0x10)
-            let b0 = 0x80u8
-                | if !is_keyframe { 0x20 } else { 0x00 }
-                | if is_first { 0x10 } else { 0x00 };
-            // Byte 1: I=1 (0x80)
-            let b1 = 0x80u8;
-            // Bytes 2..4: M=1 (0x8000) | 15-bit PictureID
-            let pid_field = 0x8000u16 | pic_id;
-            let pid_bytes = pid_field.to_be_bytes();
-
+            let b0 = 0x80u8 | non_ref_bit | if is_first { 0x10 } else { 0x00 };
             let mut payload = Vec::with_capacity(VP8_DESCRIPTOR_LEN + chunk.len());
-            payload.push(b0);
-            payload.push(b1);
-            payload.push(pid_bytes[0]);
-            payload.push(pid_bytes[1]);
+            payload.extend_from_slice(&[b0, 0x80u8, pid_bytes[0], pid_bytes[1]]);
             payload.extend_from_slice(chunk);
 
             packets.push(RtpPacket::new(
@@ -1450,27 +1591,59 @@ impl RtcpFeedback {
     pub fn encode(&self) -> Vec<u8> {
         match self {
             Self::Nack { sender_ssrc, media_ssrc, lost_seqs } => {
+                // Sort with strict total order on u16, dedup, then rotate after the largest
+                // wrap-around gap so wrapping windows (< 32768) land in exact RTP cyclic order
+                // without ever violating Rust's strict-weak-order sort invariant.
                 let mut sorted = lost_seqs.clone();
-                sorted.sort_by(|a, b| rtp_seq_cmp(*a, *b));
+                sorted.sort_unstable();
                 sorted.dedup();
-                let mut fcis: Vec<(u16, u16)> = Vec::new();
-                let mut i = 0;
+                if sorted.len() > 1 {
+                    let mut best_gap = 0u16;
+                    let mut best_start = 0usize;
+                    let n = sorted.len();
+                    for idx in 0..n {
+                        let next = (idx + 1) % n;
+                        let gap = sorted[next].wrapping_sub(sorted[idx]);
+                        if gap > best_gap {
+                            best_gap = gap;
+                            best_start = next;
+                        }
+                    }
+                    sorted.rotate_left(best_start);
+                }
+
+                // Count FCI entries first so we allocate `out` once without an intermediate Vec.
+                let mut fci_count = 0usize;
+                let mut i = 0usize;
                 while i < sorted.len() {
                     let pid = sorted[i];
-                    let mut blp = 0u16;
                     i += 1;
-                    while i < sorted.len() {
-                        let diff = sorted[i].wrapping_sub(pid);
-                        if (1..=16).contains(&diff) { blp |= 1u16 << (diff - 1); i += 1; } else { break; }
+                    while i < sorted.len() && (1..=16).contains(&sorted[i].wrapping_sub(pid)) {
+                        i += 1;
                     }
-                    fcis.push((pid, blp));
+                    fci_count += 1;
                 }
-                let mut out = Vec::with_capacity(12 + fcis.len() * 4);
+
+                let mut out = Vec::with_capacity(12 + fci_count * 4);
                 out.extend_from_slice(&[(2 << 6) | 1, 205]);
-                out.extend_from_slice(&((2 + fcis.len()) as u16).to_be_bytes());
+                out.extend_from_slice(&((2 + fci_count) as u16).to_be_bytes());
                 out.extend_from_slice(&sender_ssrc.to_be_bytes());
                 out.extend_from_slice(&media_ssrc.to_be_bytes());
-                for (pid, blp) in fcis {
+
+                let mut j = 0usize;
+                while j < sorted.len() {
+                    let pid = sorted[j];
+                    let mut blp = 0u16;
+                    j += 1;
+                    while j < sorted.len() {
+                        let diff = sorted[j].wrapping_sub(pid);
+                        if (1..=16).contains(&diff) {
+                            blp |= 1u16 << (diff - 1);
+                            j += 1;
+                        } else {
+                            break;
+                        }
+                    }
                     out.extend_from_slice(&pid.to_be_bytes());
                     out.extend_from_slice(&blp.to_be_bytes());
                 }
@@ -1541,6 +1714,9 @@ impl RtcpFeedback {
     }
 }
 
+const VP8_RING_SIZE: usize = 1024;
+const VP8_RING_MASK: usize = VP8_RING_SIZE - 1;
+
 #[derive(Debug, Clone)]
 struct BufferedVp8Packet {
     seq: u16,
@@ -1552,6 +1728,15 @@ struct BufferedVp8Packet {
     data: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameAssemblyState {
+    start_seq: Option<u16>,
+    end_seq: Option<u16>,
+    count: u32,
+    total_bytes: usize,
+    needs_rescan: bool,
+}
+
 /// Out-of-order VP8 frame reassembler with missing-sequence NACK tracking and PLI trigger.
 #[derive(Debug, Clone)]
 pub struct Vp8FrameReassembler {
@@ -1559,7 +1744,12 @@ pub struct Vp8FrameReassembler {
     media_ssrc: u32,
     initialized: bool,
     highest_seq: u16,
-    packets: BTreeMap<u16, BufferedVp8Packet>,
+    /// O(1) direct-indexed ring buffer for active packets (`seq & 1023`), lazily allocated.
+    ring: Vec<Option<BufferedVp8Packet>>,
+    /// Spillover map when two buffered packets collide modulo `VP8_RING_SIZE`.
+    overflow: BTreeMap<u16, BufferedVp8Packet>,
+    /// Per-timestamp O(1) completeness metadata to avoid scanning all buffered packets.
+    frames: BTreeMap<u32, FrameAssemblyState>,
     missing_seqs: BTreeMap<u16, u8>,
     keyframe_loss_detected: bool,
 }
@@ -1572,10 +1762,55 @@ impl Vp8FrameReassembler {
             media_ssrc,
             initialized: false,
             highest_seq: 0,
-            packets: BTreeMap::new(),
+            ring: Vec::new(),
+            overflow: BTreeMap::new(),
+            frames: BTreeMap::new(),
             missing_seqs: BTreeMap::new(),
             keyframe_loss_detected: false,
         }
+    }
+
+    #[inline]
+    fn get_packet(&self, seq: u16) -> Option<&BufferedVp8Packet> {
+        if !self.ring.is_empty() {
+            if let Some(ref p) = self.ring[(seq as usize) & VP8_RING_MASK] {
+                if p.seq == seq {
+                    return Some(p);
+                }
+            }
+        }
+        self.overflow.get(&seq)
+    }
+
+    #[inline]
+    fn insert_packet(&mut self, pkt: BufferedVp8Packet) -> Option<BufferedVp8Packet> {
+        if self.ring.is_empty() {
+            self.ring.resize_with(VP8_RING_SIZE, || None);
+        }
+        let seq = pkt.seq;
+        let slot = &mut self.ring[(seq as usize) & VP8_RING_MASK];
+        match slot {
+            None => {
+                *slot = Some(pkt);
+                self.overflow.remove(&seq)
+            }
+            Some(existing) if existing.seq == seq => {
+                let prev = slot.replace(pkt);
+                prev
+            }
+            Some(_) => self.overflow.insert(seq, pkt),
+        }
+    }
+
+    #[inline]
+    fn remove_packet(&mut self, seq: u16) -> Option<BufferedVp8Packet> {
+        if !self.ring.is_empty() {
+            let slot = &mut self.ring[(seq as usize) & VP8_RING_MASK];
+            if slot.as_ref().is_some_and(|p| p.seq == seq) {
+                return slot.take();
+            }
+        }
+        self.overflow.remove(&seq)
     }
 
     /// Push an incoming RTP packet (may arrive out of order). Returns a [`ReassembledFrame`]
@@ -1605,12 +1840,15 @@ impl Vp8FrameReassembler {
                     self.highest_seq = seq;
                 }
                 Ordering::Less => {
-                    self.missing_seqs.remove(&seq);
+                    if !self.missing_seqs.is_empty() {
+                        self.missing_seqs.remove(&seq);
+                    }
                 }
                 Ordering::Equal => {}
             }
         }
 
+        let payload_len = pkt.payload.len() - VP8_DESCRIPTOR_LEN;
         let buffered = BufferedVp8Packet {
             seq,
             timestamp: pkt.timestamp,
@@ -1628,17 +1866,38 @@ impl Vp8FrameReassembler {
         }
 
         let target_ts = buffered.timestamp;
-        self.packets.insert(seq, buffered);
+        if let Some(old) = self.insert_packet(buffered) {
+            if let Some(old_meta) = self.frames.get_mut(&old.timestamp) {
+                old_meta.count = old_meta.count.saturating_sub(1);
+                old_meta.total_bytes = old_meta.total_bytes.saturating_sub(old.data.len());
+                if old.is_start || old.is_end {
+                    old_meta.needs_rescan = true;
+                }
+            }
+        }
+
+        let meta = self.frames.entry(target_ts).or_default();
+        meta.count = meta.count.saturating_add(1);
+        meta.total_bytes = meta.total_bytes.saturating_add(payload_len);
+        if is_start {
+            meta.start_seq = Some(seq);
+        }
+        if pkt.marker {
+            meta.end_seq = Some(seq);
+        }
 
         self.try_assemble_frame(target_ts)
     }
 
-    fn try_assemble_frame(&mut self, timestamp: u32) -> Option<ReassembledFrame> {
-        // Find start packet (is_start == true) and end packet (is_end == true) for timestamp.
+    fn rescan_frame_bounds(&mut self, timestamp: u32) {
         let mut start_seq = None;
         let mut end_seq = None;
-        for pkt in self.packets.values() {
+        let mut count = 0u32;
+        let mut total_bytes = 0usize;
+        for pkt in self.ring.iter().flatten().chain(self.overflow.values()) {
             if pkt.timestamp == timestamp {
+                count = count.saturating_add(1);
+                total_bytes = total_bytes.saturating_add(pkt.data.len());
                 if pkt.is_start {
                     start_seq = Some(pkt.seq);
                 }
@@ -1647,36 +1906,71 @@ impl Vp8FrameReassembler {
                 }
             }
         }
-        let (start, end) = (start_seq?, end_seq?);
+        if count == 0 {
+            self.frames.remove(&timestamp);
+        } else if let Some(meta) = self.frames.get_mut(&timestamp) {
+            meta.start_seq = start_seq;
+            meta.end_seq = end_seq;
+            meta.count = count;
+            meta.total_bytes = total_bytes;
+            meta.needs_rescan = false;
+        }
+    }
+
+    fn try_assemble_frame(&mut self, timestamp: u32) -> Option<ReassembledFrame> {
+        let needs_rescan = self.frames.get(&timestamp)?.needs_rescan;
+        if needs_rescan {
+            self.rescan_frame_bounds(timestamp);
+        }
+        let meta = *self.frames.get(&timestamp)?;
+        let (start, end) = (meta.start_seq?, meta.end_seq?);
         if rtp_seq_cmp(start, end) == Ordering::Greater {
             return None;
         }
+        let expected_count = u32::from(end.wrapping_sub(start)) + 1;
+        if meta.count < expected_count {
+            return None;
+        }
 
-        // Verify every sequence number from start..=end is present contiguously.
-        let mut seqs = Vec::new();
+        // Verify every sequence number from start..=end is present contiguously and compute exact size.
+        let mut total_bytes = 0usize;
         let mut cur = start;
         loop {
-            let p = self.packets.get(&cur)?;
+            let p = self.get_packet(cur)?;
             if p.timestamp != timestamp {
                 return None;
             }
-            seqs.push(cur);
+            total_bytes = total_bytes.saturating_add(p.data.len());
             if cur == end {
                 break;
             }
             cur = cur.wrapping_add(1);
         }
 
-        // Assemble payload in exact sequence order and remove consumed packets.
-        let first = self.packets.get(&start)?;
+        // Assemble payload in exact sequence order with a single allocation and remove consumed packets.
+        let first = self.get_packet(start)?;
         let picture_id = first.picture_id;
         let is_keyframe = first.is_keyframe;
-        let mut data = Vec::new();
-        for s in seqs {
-            if let Some(p) = self.packets.remove(&s) {
+        let mut data = Vec::with_capacity(total_bytes);
+        let mut cur = start;
+        loop {
+            if let Some(p) = self.remove_packet(cur) {
                 data.extend_from_slice(&p.data);
             }
+            if cur == end {
+                break;
+            }
+            cur = cur.wrapping_add(1);
         }
+
+        if meta.count == expected_count {
+            self.frames.remove(&timestamp);
+        } else if let Some(m) = self.frames.get_mut(&timestamp) {
+            m.count = m.count.saturating_sub(expected_count);
+            m.total_bytes = m.total_bytes.saturating_sub(total_bytes);
+            m.needs_rescan = true;
+        }
+
         if is_keyframe {
             self.keyframe_loss_detected = false;
         }
@@ -1689,13 +1983,19 @@ impl Vp8FrameReassembler {
         })
     }
 
+    fn sorted_missing_keys(&self) -> Vec<u16> {
+        let mut lost: Vec<u16> = self.missing_seqs.keys().copied().collect();
+        let anchor = self.highest_seq.wrapping_sub(32_767);
+        lost.sort_unstable_by_key(|&s| s.wrapping_sub(anchor));
+        lost
+    }
+
     /// Generate a `NACK` feedback packet listing all currently missing RTP sequence numbers.
     pub fn generate_nack(&mut self) -> Option<RtcpFeedback> {
         if self.missing_seqs.is_empty() {
             return None;
         }
-        let mut lost: Vec<u16> = self.missing_seqs.keys().copied().collect();
-        lost.sort_by(|a, b| rtp_seq_cmp(*a, *b));
+        let lost = self.sorted_missing_keys();
         for count in self.missing_seqs.values_mut() {
             *count = count.saturating_add(1);
         }
@@ -1726,9 +2026,7 @@ impl Vp8FrameReassembler {
 
     /// Current list of missing sequence numbers.
     pub fn missing_sequences(&self) -> Vec<u16> {
-        let mut lost: Vec<u16> = self.missing_seqs.keys().copied().collect();
-        lost.sort_by(|a, b| rtp_seq_cmp(*a, *b));
-        lost
+        self.sorted_missing_keys()
     }
 }
 
@@ -1854,7 +2152,9 @@ pub struct DataChannel {
     pub reliability: ChannelReliability,
     pub ordered: bool,
     next_send_seq: u32,
-    in_flight: BTreeMap<u32, InFlightMessage>,
+    /// O(1) sliding window of in-flight messages indexed by `seq.wrapping_sub(in_flight_base)`.
+    in_flight_base: u32,
+    in_flight: VecDeque<Option<InFlightMessage>>,
     buffered_amount: usize,
     buffered_amount_low_threshold: usize,
     max_buffered_amount: usize,
@@ -1862,6 +2162,9 @@ pub struct DataChannel {
     // Receiver state
     next_deliver_seq: u32,
     reorder_buffer: BTreeMap<u32, Vec<u8>>,
+    /// Tracks out-of-order `Abandon` notifications (`seq > next_deliver_seq`) so ordered delivery
+    /// never deadlocks when `Abandon` frames arrive out of order.
+    abandoned_seqs: BTreeSet<u32>,
     delivered_inbox: Vec<(u32, Vec<u8>)>,
     events: Vec<DataChannelEvent>,
 }
@@ -1879,15 +2182,28 @@ impl DataChannel {
             reliability,
             ordered: effective_ordered,
             next_send_seq: 0,
-            in_flight: BTreeMap::new(),
+            in_flight_base: 0,
+            in_flight: VecDeque::new(),
             buffered_amount: 0,
             buffered_amount_low_threshold: 0,
             max_buffered_amount: DEFAULT_DC_MAX_BUFFERED,
             low_threshold_armed: false,
             next_deliver_seq: 0,
             reorder_buffer: BTreeMap::new(),
+            abandoned_seqs: BTreeSet::new(),
             delivered_inbox: Vec::new(),
             events: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn trim_in_flight_front(&mut self) {
+        while matches!(self.in_flight.front(), Some(None)) {
+            self.in_flight.pop_front();
+            self.in_flight_base = self.in_flight_base.wrapping_add(1);
+        }
+        if self.in_flight.is_empty() {
+            self.in_flight_base = self.next_send_seq;
         }
     }
 
@@ -1927,6 +2243,9 @@ impl DataChannel {
         }
 
         let seq = self.next_send_seq;
+        if self.in_flight.is_empty() {
+            self.in_flight_base = seq;
+        }
         self.next_send_seq = self.next_send_seq.wrapping_add(1);
         self.buffered_amount = self.buffered_amount.saturating_add(len);
         if self.buffered_amount > self.buffered_amount_low_threshold {
@@ -1940,7 +2259,7 @@ impl DataChannel {
             last_sent_ms: now_ms,
             retransmits: 0,
         };
-        self.in_flight.insert(seq, msg);
+        self.in_flight.push_back(Some(msg));
 
         Ok(DataChannelFrame::Data { seq, payload })
     }
@@ -1956,29 +2275,41 @@ impl DataChannel {
     /// Poll for retransmissions or partial-reliability expirations at `now_ms` with timeout `rto_ms`.
     pub fn poll_retransmits(&mut self, now_ms: u64, rto_ms: u64) -> Vec<DataChannelFrame> {
         let (mut outbound, mut to_drop) = (Vec::new(), Vec::new());
-        for msg in self.in_flight.values_mut() {
+        for slot in &mut self.in_flight {
+            let Some(msg) = slot.as_mut() else {
+                continue;
+            };
             if let ChannelReliability::PartialLifetimeMs(max_ttl) = self.reliability {
                 if now_ms.saturating_sub(msg.created_at_ms) >= u64::from(max_ttl) {
                     to_drop.push((msg.seq, msg.payload.len()));
+                    *slot = None;
                     continue;
                 }
             }
-            if now_ms.saturating_sub(msg.last_sent_ms) < rto_ms { continue; }
+            if now_ms.saturating_sub(msg.last_sent_ms) < rto_ms {
+                continue;
+            }
             if let ChannelReliability::PartialRetransmits(max_rtx) = self.reliability {
                 if msg.retransmits >= max_rtx {
                     to_drop.push((msg.seq, msg.payload.len()));
+                    *slot = None;
                     continue;
                 }
             }
             msg.retransmits = msg.retransmits.saturating_add(1);
             msg.last_sent_ms = now_ms;
-            outbound.push(DataChannelFrame::Data { seq: msg.seq, payload: msg.payload.clone() });
+            outbound.push(DataChannelFrame::Data {
+                seq: msg.seq,
+                payload: msg.payload.clone(),
+            });
         }
-        for (seq, len) in to_drop {
-            self.in_flight.remove(&seq);
-            self.release_buffered(len);
-            self.events.push(DataChannelEvent::MessageDropped { seq });
-            outbound.push(DataChannelFrame::Abandon { seq });
+        if !to_drop.is_empty() {
+            self.trim_in_flight_front();
+            for (seq, len) in to_drop {
+                self.release_buffered(len);
+                self.events.push(DataChannelEvent::MessageDropped { seq });
+                outbound.push(DataChannelFrame::Abandon { seq });
+            }
         }
         outbound
     }
@@ -1990,25 +2321,40 @@ impl DataChannel {
             DataChannelFrame::Data { seq, payload } => {
                 if !self.ordered {
                     self.delivered_inbox.push((seq, payload));
-                } else if seq >= self.next_deliver_seq {
+                } else if seq == self.next_deliver_seq {
+                    // O(1) in-order fast path: skip BTreeMap insert + immediate remove.
+                    self.delivered_inbox.push((seq, payload));
+                    self.next_deliver_seq = self.next_deliver_seq.wrapping_add(1);
+                    if !self.reorder_buffer.is_empty() || !self.abandoned_seqs.is_empty() {
+                        self.flush_ordered();
+                    }
+                } else if seq > self.next_deliver_seq && !self.abandoned_seqs.contains(&seq) {
                     self.reorder_buffer.entry(seq).or_insert(payload);
-                    self.flush_ordered();
                 }
                 Some(DataChannelFrame::Ack { seq })
             }
             DataChannelFrame::Ack { seq } => {
-                if let Some(msg) = self.in_flight.remove(&seq) {
-                    self.release_buffered(msg.payload.len());
+                let offset = seq.wrapping_sub(self.in_flight_base) as usize;
+                if let Some(slot) = self.in_flight.get_mut(offset) {
+                    if let Some(msg) = slot.take() {
+                        self.release_buffered(msg.payload.len());
+                        if offset == 0 {
+                            self.trim_in_flight_front();
+                        }
+                    }
                 }
                 None
             }
             DataChannelFrame::Abandon { seq } => {
                 if self.ordered && seq >= self.next_deliver_seq {
-                    // Advance past the abandoned sequence so subsequent ordered messages unblock.
+                    // Advance past the abandoned sequence (or remember out-of-order abandon)
+                    // so subsequent ordered messages never deadlock.
                     self.reorder_buffer.remove(&seq);
                     if seq == self.next_deliver_seq {
                         self.next_deliver_seq = self.next_deliver_seq.wrapping_add(1);
                         self.flush_ordered();
+                    } else {
+                        self.abandoned_seqs.insert(seq);
                     }
                 }
                 None
@@ -2017,9 +2363,17 @@ impl DataChannel {
     }
 
     fn flush_ordered(&mut self) {
-        while let Some(payload) = self.reorder_buffer.remove(&self.next_deliver_seq) {
-            self.delivered_inbox.push((self.next_deliver_seq, payload));
-            self.next_deliver_seq = self.next_deliver_seq.wrapping_add(1);
+        loop {
+            if let Some(payload) = self.reorder_buffer.remove(&self.next_deliver_seq) {
+                self.delivered_inbox.push((self.next_deliver_seq, payload));
+                self.next_deliver_seq = self.next_deliver_seq.wrapping_add(1);
+            } else if !self.abandoned_seqs.is_empty()
+                && self.abandoned_seqs.remove(&self.next_deliver_seq)
+            {
+                self.next_deliver_seq = self.next_deliver_seq.wrapping_add(1);
+            } else {
+                break;
+            }
         }
     }
 

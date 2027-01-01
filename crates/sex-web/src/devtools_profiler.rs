@@ -29,12 +29,34 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
-use alloc::format;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt::Write as _;
+
+/// Fast 64-bit FNV-1a hash for internal secondary indexes (`#![no_std]`, deterministic).
+#[inline]
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn fnv1a_frame(frame: &SampleFrame) -> u64 {
+    let mut h = fnv1a_bytes(frame.function_name.as_bytes());
+    h ^= 0xff;
+    h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in frame.script_id.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ (u64::from(frame.line).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
 
 // ===========================================================================
 // 1. Live DOM & CSS Box-Model Inspector
@@ -387,14 +409,17 @@ impl DomInspector {
             });
         }
 
-        let prop_lower = property.to_ascii_lowercase();
         let decls = &mut node.rules[rule_idx].declarations;
-        if let Some(existing) = decls.iter_mut().find(|d| d.property == prop_lower) {
-            existing.value = new_value.to_string();
+        if let Some(existing) = decls
+            .iter_mut()
+            .find(|d| d.property.eq_ignore_ascii_case(property))
+        {
+            existing.value.clear();
+            existing.value.push_str(new_value);
             existing.important = important;
             existing.disabled = false;
         } else {
-            decls.push(CssDeclaration::new(&prop_lower, new_value, important));
+            decls.push(CssDeclaration::new(property, new_value, important));
         }
 
         recompute_cascade(&mut node.rules);
@@ -427,12 +452,11 @@ impl DomInspector {
             });
         }
 
-        let prop_lower = property.to_ascii_lowercase();
         let decl = node.rules[rule_idx]
             .declarations
             .iter_mut()
-            .find(|d| d.property == prop_lower)
-            .ok_or(InspectorError::PropertyNotFound(prop_lower))?;
+            .find(|d| d.property.eq_ignore_ascii_case(property))
+            .ok_or_else(|| InspectorError::PropertyNotFound(property.to_ascii_lowercase()))?;
         decl.disabled = disabled;
 
         recompute_cascade(&mut node.rules);
@@ -498,52 +522,80 @@ fn decl_cascade_key(
     (important, is_inline, effective_layer, specificity, source_order, decl_index)
 }
 
+#[inline]
+fn rule_sort_key(r: &MatchedRule) -> (bool, u16, Specificity, u32) {
+    (r.is_inline, r.layer_order, r.specificity, r.source_order)
+}
+
 /// Sorts rules highest-priority first (inline, layer, specificity, source order)
 /// and marks every losing declaration with `overridden = true`.
 fn recompute_cascade(rules: &mut [MatchedRule]) {
-    rules.sort_by(|a, b| {
-        let ka = (a.is_inline, a.layer_order, a.specificity, a.source_order);
-        let kb = (b.is_inline, b.layer_order, b.specificity, b.source_order);
-        kb.cmp(&ka)
-    });
+    if rules.windows(2).any(|w| rule_sort_key(&w[0]) < rule_sort_key(&w[1])) {
+        rules.sort_by(|a, b| rule_sort_key(b).cmp(&rule_sort_key(a)));
+    }
 
-    let mut winners: BTreeMap<String, (bool, bool, u16, Specificity, u32, usize)> = BTreeMap::new();
-    for rule in rules.iter() {
-        for (idx, decl) in rule.declarations.iter().enumerate() {
-            if decl.disabled {
-                continue;
-            }
-            let key = decl_cascade_key(
+    let total_decls: usize = rules.iter().map(|r| r.declarations.len()).sum();
+    if total_decls == 0 {
+        return;
+    }
+
+    // Borrow `&str` property names with zero String clones, then materialize a compact
+    // override vector before writing back to `rules`.
+    let mut overridden_flags = Vec::with_capacity(total_decls);
+    {
+        let mut winners: BTreeMap<&str, (bool, bool, u16, Specificity, u32, usize)> =
+            BTreeMap::new();
+        for rule in rules.iter() {
+            let (inl, layer, spec, ord) = (
                 rule.is_inline,
                 rule.layer_order,
                 rule.specificity,
                 rule.source_order,
-                decl.important,
-                idx,
             );
-            match winners.get(&decl.property) {
-                Some(best) if *best >= key => {}
-                _ => {
-                    winners.insert(decl.property.clone(), key);
+            for (idx, decl) in rule.declarations.iter().enumerate() {
+                if decl.disabled {
+                    continue;
                 }
+                let key = decl_cascade_key(inl, layer, spec, ord, decl.important, idx);
+                match winners.get_mut(decl.property.as_str()) {
+                    Some(best) => {
+                        if key > *best {
+                            *best = key;
+                        }
+                    }
+                    None => {
+                        winners.insert(decl.property.as_str(), key);
+                    }
+                }
+            }
+        }
+
+        for rule in rules.iter() {
+            let (inl, layer, spec, ord) = (
+                rule.is_inline,
+                rule.layer_order,
+                rule.specificity,
+                rule.source_order,
+            );
+            for (idx, decl) in rule.declarations.iter().enumerate() {
+                if decl.disabled {
+                    overridden_flags.push(false);
+                    continue;
+                }
+                let key = decl_cascade_key(inl, layer, spec, ord, decl.important, idx);
+                let is_overridden = winners
+                    .get(decl.property.as_str())
+                    .copied()
+                    .is_some_and(|b| b > key);
+                overridden_flags.push(is_overridden);
             }
         }
     }
 
+    let mut flag_iter = overridden_flags.into_iter();
     for rule in rules.iter_mut() {
-        let (inl, layer, spec, ord) = (
-            rule.is_inline,
-            rule.layer_order,
-            rule.specificity,
-            rule.source_order,
-        );
-        for (idx, decl) in rule.declarations.iter_mut().enumerate() {
-            if decl.disabled {
-                decl.overridden = false;
-                continue;
-            }
-            let key = decl_cascade_key(inl, layer, spec, ord, decl.important, idx);
-            decl.overridden = winners.get(&decl.property).copied().map_or(false, |b| b > key);
+        for decl in rule.declarations.iter_mut() {
+            decl.overridden = flag_iter.next().unwrap_or(false);
         }
     }
 }
@@ -644,12 +696,154 @@ struct PendingStep {
     target_depth: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CondOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedCondition {
+    AlwaysTrue,
+    AlwaysFalse,
+    BareIdent(String),
+    Compare {
+        lhs: String,
+        op: CondOp,
+        rhs_raw: String,
+        rhs_int: Option<i64>,
+        rhs_bool: Option<bool>,
+        rhs_unquoted: String,
+    },
+}
+
+impl ParsedCondition {
+    fn parse(expr: &str) -> Self {
+        let trimmed = expr.trim();
+        if trimmed.is_empty() || trimmed == "true" {
+            return Self::AlwaysTrue;
+        }
+        if trimmed == "false" {
+            return Self::AlwaysFalse;
+        }
+        const OPS: [(&str, CondOp); 6] = [
+            ("==", CondOp::Eq),
+            ("!=", CondOp::Ne),
+            ("<=", CondOp::Le),
+            (">=", CondOp::Ge),
+            ("<", CondOp::Lt),
+            (">", CondOp::Gt),
+        ];
+        for (op_str, op) in OPS {
+            if let Some((lhs, rhs)) = trimmed.split_once(op_str) {
+                let rhs_t = rhs.trim();
+                let rhs_unquoted = rhs_t
+                    .strip_prefix('"')
+                    .and_then(|x| x.strip_suffix('"'))
+                    .or_else(|| rhs_t.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
+                    .unwrap_or(rhs_t);
+                let rhs_bool = match rhs_t {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+                return Self::Compare {
+                    lhs: lhs.trim().to_string(),
+                    op,
+                    rhs_raw: rhs_t.to_string(),
+                    rhs_int: rhs_t.parse::<i64>().ok(),
+                    rhs_bool,
+                    rhs_unquoted: rhs_unquoted.to_string(),
+                };
+            }
+        }
+        Self::BareIdent(trimmed.to_string())
+    }
+
+    #[inline]
+    fn eval(&self, locals: Option<&BTreeMap<String, JsDebugValue>>) -> bool {
+        match self {
+            Self::AlwaysTrue => true,
+            Self::AlwaysFalse => false,
+            Self::BareIdent(ident) => {
+                let Some(map) = locals else { return false };
+                match map.get(ident.as_str()) {
+                    Some(JsDebugValue::Bool(b)) => *b,
+                    Some(JsDebugValue::Int(n)) => *n != 0,
+                    Some(JsDebugValue::Str(s)) => !s.is_empty(),
+                    Some(JsDebugValue::ObjectSummary(_)) => true,
+                    _ => false,
+                }
+            }
+            Self::Compare {
+                lhs,
+                op,
+                rhs_raw,
+                rhs_int,
+                rhs_bool,
+                rhs_unquoted,
+            } => {
+                let Some(map) = locals else { return false };
+                let Some(val) = map.get(lhs.as_str()) else {
+                    return false;
+                };
+                match val {
+                    JsDebugValue::Int(n) => {
+                        let Some(r) = *rhs_int else { return false };
+                        match op {
+                            CondOp::Eq => *n == r,
+                            CondOp::Ne => *n != r,
+                            CondOp::Lt => *n < r,
+                            CondOp::Le => *n <= r,
+                            CondOp::Gt => *n > r,
+                            CondOp::Ge => *n >= r,
+                        }
+                    }
+                    JsDebugValue::Bool(b) => {
+                        let Some(r) = *rhs_bool else { return false };
+                        match op {
+                            CondOp::Eq => *b == r,
+                            CondOp::Ne => *b != r,
+                            _ => false,
+                        }
+                    }
+                    JsDebugValue::Str(s) => match op {
+                        CondOp::Eq => s == rhs_unquoted,
+                        CondOp::Ne => s != rhs_unquoted,
+                        _ => false,
+                    },
+                    JsDebugValue::Null => match op {
+                        CondOp::Eq => rhs_raw == "null",
+                        CondOp::Ne => rhs_raw != "null",
+                        _ => false,
+                    },
+                    JsDebugValue::Undefined => match op {
+                        CondOp::Eq => rhs_raw == "undefined",
+                        CondOp::Ne => rhs_raw != "undefined",
+                        _ => false,
+                    },
+                    JsDebugValue::ObjectSummary(_) => false,
+                }
+            }
+        }
+    }
+}
+
 /// Deterministic JavaScript breakpoint & stepping debugger.
 #[derive(Clone, Debug)]
 pub struct JsDebugger {
     next_bp_id: u32,
     next_frame_id: u32,
     breakpoints: Vec<Breakpoint>,
+    /// Pre-parsed condition expressions parallel to `breakpoints`.
+    bp_conditions: Vec<ParsedCondition>,
+    /// Secondary `(line, fnv1a(script_id)) -> indices` index for O(log B) statement checks.
+    bp_index: BTreeMap<(u32, u64), Vec<usize>>,
+    enabled_bp_count: usize,
     call_stack: Vec<CallFrame>,
     state: DebugState,
     exception_mode: ExceptionPauseMode,
@@ -668,11 +862,27 @@ impl JsDebugger {
             next_bp_id: 1,
             next_frame_id: 1,
             breakpoints: Vec::new(),
+            bp_conditions: Vec::new(),
+            bp_index: BTreeMap::new(),
+            enabled_bp_count: 0,
             call_stack: Vec::new(),
             state: DebugState::Running,
             exception_mode: ExceptionPauseMode::None,
             pending_step: None,
         }
+    }
+
+    fn rebuild_bp_index(&mut self) {
+        self.bp_index.clear();
+        let mut enabled = 0usize;
+        for (idx, bp) in self.breakpoints.iter().enumerate() {
+            if bp.enabled {
+                enabled += 1;
+            }
+            let key = (bp.line, fnv1a_bytes(bp.script_id.as_bytes()));
+            self.bp_index.entry(key).or_default().push(idx);
+        }
+        self.enabled_bp_count = enabled;
     }
 
     /// Registers a line or conditional breakpoint and returns its ID.
@@ -685,6 +895,11 @@ impl JsDebugger {
     ) -> u32 {
         let id = self.next_bp_id;
         self.next_bp_id = self.next_bp_id.saturating_add(1);
+        let parsed = match condition {
+            None => ParsedCondition::AlwaysTrue,
+            Some(expr) => ParsedCondition::parse(expr),
+        };
+        let idx = self.breakpoints.len();
         self.breakpoints.push(Breakpoint {
             id,
             script_id: script_id.to_string(),
@@ -694,6 +909,12 @@ impl JsDebugger {
             enabled: true,
             hit_count: 0,
         });
+        self.bp_conditions.push(parsed);
+        self.bp_index
+            .entry((line, fnv1a_bytes(script_id.as_bytes())))
+            .or_default()
+            .push(idx);
+        self.enabled_bp_count += 1;
         id
     }
 
@@ -701,6 +922,8 @@ impl JsDebugger {
     pub fn remove_breakpoint(&mut self, bp_id: u32) -> bool {
         if let Some(pos) = self.breakpoints.iter().position(|b| b.id == bp_id) {
             self.breakpoints.remove(pos);
+            self.bp_conditions.remove(pos);
+            self.rebuild_bp_index();
             true
         } else {
             false
@@ -710,7 +933,14 @@ impl JsDebugger {
     /// Enables or disables an existing breakpoint.
     pub fn set_breakpoint_enabled(&mut self, bp_id: u32, enabled: bool) -> bool {
         if let Some(bp) = self.breakpoints.iter_mut().find(|b| b.id == bp_id) {
-            bp.enabled = enabled;
+            if bp.enabled != enabled {
+                bp.enabled = enabled;
+                if enabled {
+                    self.enabled_bp_count += 1;
+                } else {
+                    self.enabled_bp_count = self.enabled_bp_count.saturating_sub(1);
+                }
+            }
             true
         } else {
             false
@@ -805,31 +1035,38 @@ impl JsDebugger {
     /// Updates the top call frame location and returns the new [`DebugState`].
     pub fn on_statement(&mut self, script_id: &str, line: u32, column: u32) -> &DebugState {
         if let Some(top) = self.call_stack.last_mut() {
-            top.script_id = script_id.to_string();
+            if top.script_id != script_id {
+                top.script_id.clear();
+                top.script_id.push_str(script_id);
+            }
             top.line = line;
             top.column = column;
         }
 
-        // 1. Check breakpoints first (enabled, matching script/line/optional column, condition true).
-        let top_locals = self.call_stack.last().map(|f| &f.locals);
-        for bp in &mut self.breakpoints {
-            if !bp.enabled || bp.script_id != script_id || bp.line != line {
-                continue;
-            }
-            if let Some(col) = bp.column {
-                if col != column {
-                    continue;
+        // 1. Check breakpoints first via O(log B) (line, script_hash) index with pre-parsed conditions.
+        if self.enabled_bp_count > 0 {
+            let key = (line, fnv1a_bytes(script_id.as_bytes()));
+            if let Some(indices) = self.bp_index.get(&key) {
+                let top_locals = self.call_stack.last().map(|f| &f.locals);
+                for &idx in indices {
+                    let bp = &self.breakpoints[idx];
+                    if !bp.enabled || bp.line != line || bp.script_id != script_id {
+                        continue;
+                    }
+                    if let Some(col) = bp.column {
+                        if col != column {
+                            continue;
+                        }
+                    }
+                    if self.bp_conditions[idx].eval(top_locals) {
+                        let bp_mut = &mut self.breakpoints[idx];
+                        bp_mut.hit_count = bp_mut.hit_count.saturating_add(1);
+                        let bp_id = bp_mut.id;
+                        self.pending_step = None;
+                        self.state = DebugState::Paused(PauseReason::Breakpoint(bp_id));
+                        return &self.state;
+                    }
                 }
-            }
-            let cond_ok = match &bp.condition {
-                None => true,
-                Some(expr) => eval_condition(expr, top_locals),
-            };
-            if cond_ok {
-                bp.hit_count = bp.hit_count.saturating_add(1);
-                self.pending_step = None;
-                self.state = DebugState::Paused(PauseReason::Breakpoint(bp.id));
-                return &self.state;
             }
         }
 
@@ -877,94 +1114,6 @@ impl JsDebugger {
     }
 }
 
-/// Evaluates simple deterministic breakpoint condition expressions against a frame's locals:
-/// supports `"true"`, `"false"`, `<ident>`, and `<ident> (==|!=|<|<=|>|>=) <literal>`.
-fn eval_condition(expr: &str, locals: Option<&BTreeMap<String, JsDebugValue>>) -> bool {
-    let trimmed = expr.trim();
-    if trimmed.is_empty() || trimmed == "true" {
-        return true;
-    }
-    if trimmed == "false" {
-        return false;
-    }
-    let Some(map) = locals else {
-        return false;
-    };
-
-    for op in ["==", "!=", "<=", ">=", "<", ">"] {
-        if let Some((lhs, rhs)) = trimmed.split_once(op) {
-            let Some(val) = map.get(lhs.trim()) else {
-                return false;
-            };
-            let rhs = rhs.trim();
-            return compare_debug_value(val, op, rhs);
-        }
-    }
-
-    // Bare identifier truthiness.
-    match map.get(trimmed) {
-        Some(JsDebugValue::Bool(b)) => *b,
-        Some(JsDebugValue::Int(n)) => *n != 0,
-        Some(JsDebugValue::Str(s)) => !s.is_empty(),
-        Some(JsDebugValue::ObjectSummary(_)) => true,
-        _ => false,
-    }
-}
-
-fn compare_debug_value(val: &JsDebugValue, op: &str, rhs: &str) -> bool {
-    match val {
-        JsDebugValue::Int(n) => {
-            let Ok(r) = rhs.parse::<i64>() else {
-                return false;
-            };
-            match op {
-                "==" => *n == r,
-                "!=" => *n != r,
-                "<" => *n < r,
-                "<=" => *n <= r,
-                ">" => *n > r,
-                ">=" => *n >= r,
-                _ => false,
-            }
-        }
-        JsDebugValue::Bool(b) => {
-            let r = match rhs {
-                "true" => true,
-                "false" => false,
-                _ => return false,
-            };
-            match op {
-                "==" => *b == r,
-                "!=" => *b != r,
-                _ => false,
-            }
-        }
-        JsDebugValue::Str(s) => {
-            let unquoted = rhs
-                .strip_prefix('"')
-                .and_then(|x| x.strip_suffix('"'))
-                .or_else(|| rhs.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
-                .unwrap_or(rhs);
-            match op {
-                "==" => s == unquoted,
-                "!=" => s != unquoted,
-                _ => false,
-            }
-        }
-        JsDebugValue::Null => match op {
-            "==" => rhs == "null",
-            "!=" => rhs != "null",
-            _ => false,
-        },
-        JsDebugValue::Undefined => match op {
-            "==" => rhs == "undefined",
-            "!=" => rhs != "undefined",
-            _ => false,
-        },
-        JsDebugValue::ObjectSummary(_) => false,
-    }
-}
-
 // ===========================================================================
 // 3. CPU Flamegraph & Heap Snapshot Diff Profiler
 // ===========================================================================
@@ -1007,23 +1156,27 @@ impl FlameNode {
             children: Vec::new(),
         }
     }
+}
 
-    fn insert_stack(&mut self, rest: &[SampleFrame], duration_us: u64) {
-        self.total_us = self.total_us.saturating_add(duration_us);
-        self.sample_count = self.sample_count.saturating_add(1);
-        if let Some((next, tail)) = rest.split_first() {
-            if let Some(child) = self.children.iter_mut().find(|c| &c.frame == next) {
-                child.insert_stack(tail, duration_us);
-            } else {
-                let mut child = FlameNode::new(next.clone());
-                child.insert_stack(tail, duration_us);
-                self.children.push(child);
-            }
-        } else {
-            self.self_us = self.self_us.saturating_add(duration_us);
+/// Iterative drop prevents OS stack overflow on very deep profiler call stacks.
+impl Drop for FlameNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack = core::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
         }
     }
 }
+
+#[inline]
+fn sample_frame_eq_fast(a: &SampleFrame, b: &SampleFrame) -> bool {
+    a.line == b.line && a.function_name == b.function_name && a.script_id == b.script_id
+}
+
+const WIDE_CHILD_THRESHOLD: usize = 16;
 
 /// Aggregated hot-function ranking entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1046,8 +1199,12 @@ pub struct CpuFlamegraph {
     roots: Vec<FlameNode>,
     total_us: u64,
     total_samples: u64,
-    /// Folded stack string (`"root;mid;leaf"`) -> accumulated `self_us`.
-    folded: BTreeMap<String, u64>,
+    /// Parallel internal node IDs for wide-fanout child indexing without changing `FlameNode`.
+    root_ids: Vec<u32>,
+    child_ids: Vec<Vec<u32>>,
+    /// Populated only for parent nodes reaching `WIDE_CHILD_THRESHOLD` children:
+    /// `(parent_id, line, fnv1a_frame) -> child index in parent.children`.
+    wide_index: BTreeMap<(u32, u32, u64), Vec<usize>>,
 }
 
 impl CpuFlamegraph {
@@ -1055,7 +1212,60 @@ impl CpuFlamegraph {
         Self::default()
     }
 
+    #[inline]
+    fn alloc_node_id(&mut self) -> u32 {
+        let id = self.child_ids.len() as u32;
+        self.child_ids.push(Vec::new());
+        id
+    }
+
+    fn find_or_insert_child_idx(
+        children: &mut Vec<FlameNode>,
+        parent_id: u32,
+        target: &SampleFrame,
+        wide_index: &mut BTreeMap<(u32, u32, u64), Vec<usize>>,
+    ) -> Option<usize> {
+        if children.len() < WIDE_CHILD_THRESHOLD {
+            children
+                .iter()
+                .position(|c| sample_frame_eq_fast(&c.frame, target))
+        } else {
+            let key = (parent_id, target.line, fnv1a_frame(target));
+            if let Some(candidates) = wide_index.get(&key) {
+                for &idx in candidates {
+                    if let Some(c) = children.get(idx) {
+                        if sample_frame_eq_fast(&c.frame, target) {
+                            return Some(idx);
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+
+    fn index_new_child(
+        children: &[FlameNode],
+        parent_id: u32,
+        new_idx: usize,
+        wide_index: &mut BTreeMap<(u32, u32, u64), Vec<usize>>,
+    ) {
+        if children.len() == WIDE_CHILD_THRESHOLD {
+            for (i, c) in children.iter().enumerate() {
+                let key = (parent_id, c.frame.line, fnv1a_frame(&c.frame));
+                wide_index.entry(key).or_default().push(i);
+            }
+        } else if children.len() > WIDE_CHILD_THRESHOLD {
+            let c = &children[new_idx];
+            let key = (parent_id, c.frame.line, fnv1a_frame(&c.frame));
+            wide_index.entry(key).or_default().push(new_idx);
+        }
+    }
+
     /// Records one stack sample ordered bottom-to-top (`[root, ..., leaf]`).
+    ///
+    /// Runs iteratively (O(depth) heap stack space = 0, immune to deep-stack overflow)
+    /// and avoids per-sample folded-string allocations.
     pub fn record_sample(&mut self, stack: &[SampleFrame], duration_us: u64) {
         let Some((first, rest)) = stack.split_first() else {
             return;
@@ -1063,23 +1273,53 @@ impl CpuFlamegraph {
         self.total_us = self.total_us.saturating_add(duration_us);
         self.total_samples = self.total_samples.saturating_add(1);
 
-        if let Some(root) = self.roots.iter_mut().find(|r| &r.frame == first) {
-            root.insert_stack(rest, duration_us);
-        } else {
-            let mut root = FlameNode::new(first.clone());
-            root.insert_stack(rest, duration_us);
-            self.roots.push(root);
+        let root_idx = match Self::find_or_insert_child_idx(
+            &mut self.roots,
+            u32::MAX,
+            first,
+            &mut self.wide_index,
+        ) {
+            Some(idx) => idx,
+            None => {
+                let new_idx = self.roots.len();
+                let new_id = self.alloc_node_id();
+                self.roots.push(FlameNode::new(first.clone()));
+                self.root_ids.push(new_id);
+                Self::index_new_child(&self.roots, u32::MAX, new_idx, &mut self.wide_index);
+                new_idx
+            }
+        };
+
+        let mut cur_id = self.root_ids[root_idx];
+        let mut cur = &mut self.roots[root_idx];
+        for next in rest {
+            cur.total_us = cur.total_us.saturating_add(duration_us);
+            cur.sample_count = cur.sample_count.saturating_add(1);
+
+            let child_idx = match Self::find_or_insert_child_idx(
+                &mut cur.children,
+                cur_id,
+                next,
+                &mut self.wide_index,
+            ) {
+                Some(idx) => idx,
+                None => {
+                    let new_idx = cur.children.len();
+                    let new_id = self.child_ids.len() as u32;
+                    self.child_ids.push(Vec::new());
+                    self.child_ids[cur_id as usize].push(new_id);
+                    cur.children.push(FlameNode::new(next.clone()));
+                    Self::index_new_child(&cur.children, cur_id, new_idx, &mut self.wide_index);
+                    new_idx
+                }
+            };
+            cur_id = self.child_ids[cur_id as usize][child_idx];
+            cur = &mut cur.children[child_idx];
         }
 
-        let mut folded_key = String::new();
-        for (i, frame) in stack.iter().enumerate() {
-            if i > 0 {
-                folded_key.push(';');
-            }
-            folded_key.push_str(&frame.function_name);
-        }
-        let acc = self.folded.entry(folded_key).or_insert(0);
-        *acc = acc.saturating_add(duration_us);
+        cur.total_us = cur.total_us.saturating_add(duration_us);
+        cur.sample_count = cur.sample_count.saturating_add(1);
+        cur.self_us = cur.self_us.saturating_add(duration_us);
     }
 
     pub fn roots(&self) -> &[FlameNode] {
@@ -1095,33 +1335,98 @@ impl CpuFlamegraph {
     }
 
     /// Returns folded stack entries (`"a;b;c"`, `duration_us`) suitable for
-    /// standard flamegraph visualization tools.
+    /// standard flamegraph visualization tools, derived iteratively from the call tree.
     pub fn folded_stacks(&self) -> Vec<(String, u64)> {
-        self.folded
-            .iter()
-            .map(|(k, v)| (k.clone(), *v))
-            .collect()
+        if self.roots.is_empty() {
+            return Vec::new();
+        }
+        let mut folded: BTreeMap<String, u64> = BTreeMap::new();
+        let mut path_buf = String::new();
+        // Stack entries: (node, next_child_idx, prev_path_len)
+        let mut dfs: Vec<(&FlameNode, usize, usize)> = Vec::new();
+
+        for root in &self.roots {
+            dfs.push((root, 0, 0));
+            while let Some((node, child_idx, prev_len)) = dfs.last_mut() {
+                if *child_idx == 0 {
+                    *prev_len = path_buf.len();
+                    if !path_buf.is_empty() {
+                        path_buf.push(';');
+                    }
+                    path_buf.push_str(&node.frame.function_name);
+
+                    let child_samples: u64 = node
+                        .children
+                        .iter()
+                        .fold(0u64, |acc, c| acc.saturating_add(c.sample_count));
+                    let leaf_samples = node.sample_count.saturating_sub(child_samples);
+                    if leaf_samples > 0 || node.self_us > 0 {
+                        if let Some(acc) = folded.get_mut(path_buf.as_str()) {
+                            *acc = acc.saturating_add(node.self_us);
+                        } else {
+                            folded.insert(path_buf.clone(), node.self_us);
+                        }
+                    }
+                }
+                if *child_idx < node.children.len() {
+                    let next_child = &node.children[*child_idx];
+                    *child_idx += 1;
+                    dfs.push((next_child, 0, 0));
+                } else {
+                    let truncate_to = *prev_len;
+                    path_buf.truncate(truncate_to);
+                    dfs.pop();
+                }
+            }
+        }
+
+        folded.into_iter().collect()
     }
 
     /// Computes hot-function ranking across the entire flamegraph, aggregating
     /// recursive or multi-call-site occurrences of the same [`SampleFrame`] and
     /// sorting by `self_us` descending (tie-breaking by `total_us` desc, name asc).
+    ///
+    /// Runs iteratively with O(log D) borrowed ancestor tracking so arbitrarily deep
+    /// or cyclic stacks never overflow the call stack or degrade to O(D^2).
     pub fn hot_functions(&self) -> Vec<HotFunctionEntry> {
-        // Map SampleFrame -> (self_us, total_us, sample_count).
-        // For recursion, only count inclusive total_us for the outermost occurrence
-        // on a path so total_us never double-counts recursive frames.
-        let mut agg: BTreeMap<SampleFrame, (u64, u64, u64)> = BTreeMap::new();
-        let mut active_ancestors: Vec<SampleFrame> = Vec::new();
+        let mut agg: BTreeMap<&SampleFrame, (u64, u64, u64)> = BTreeMap::new();
+        let mut active_ancestors: BTreeSet<&SampleFrame> = BTreeSet::new();
+        // Stack entries: (node, next_child_idx, inserted_into_ancestors)
+        let mut dfs: Vec<(&FlameNode, usize, bool)> = Vec::new();
+
         for root in &self.roots {
-            collect_hot_functions(root, &mut active_ancestors, &mut agg);
+            dfs.push((root, 0, false));
+            while let Some((node, child_idx, inserted_ancestor)) = dfs.last_mut() {
+                if *child_idx == 0 {
+                    let is_outermost = active_ancestors.insert(&node.frame);
+                    *inserted_ancestor = is_outermost;
+                    let entry = agg.entry(&node.frame).or_insert((0, 0, 0));
+                    entry.0 = entry.0.saturating_add(node.self_us);
+                    if is_outermost {
+                        entry.1 = entry.1.saturating_add(node.total_us);
+                    }
+                    entry.2 = entry.2.saturating_add(node.sample_count);
+                }
+                if *child_idx < node.children.len() {
+                    let next_child = &node.children[*child_idx];
+                    *child_idx += 1;
+                    dfs.push((next_child, 0, false));
+                } else {
+                    if *inserted_ancestor {
+                        active_ancestors.remove(&node.frame);
+                    }
+                    dfs.pop();
+                }
+            }
         }
 
         let denom = self.total_us.max(1);
         let mut entries: Vec<HotFunctionEntry> = agg
             .into_iter()
             .map(|(frame, (self_us, total_us, sample_count))| HotFunctionEntry {
-                function_name: frame.function_name,
-                script_id: frame.script_id,
+                function_name: frame.function_name.clone(),
+                script_id: frame.script_id.clone(),
                 line: frame.line,
                 self_us,
                 total_us,
@@ -1139,26 +1444,6 @@ impl CpuFlamegraph {
         });
         entries
     }
-}
-
-fn collect_hot_functions(
-    node: &FlameNode,
-    ancestors: &mut Vec<SampleFrame>,
-    agg: &mut BTreeMap<SampleFrame, (u64, u64, u64)>,
-) {
-    let is_recursive = ancestors.iter().any(|a| a == &node.frame);
-    let entry = agg.entry(node.frame.clone()).or_insert((0, 0, 0));
-    entry.0 = entry.0.saturating_add(node.self_us);
-    if !is_recursive {
-        entry.1 = entry.1.saturating_add(node.total_us);
-    }
-    entry.2 = entry.2.saturating_add(node.sample_count);
-
-    ancestors.push(node.frame.clone());
-    for child in &node.children {
-        collect_hot_functions(child, ancestors, agg);
-    }
-    ancestors.pop();
 }
 
 /// Single JS heap allocation recorded in a [`HeapSnapshot`].
@@ -1221,6 +1506,8 @@ impl HeapDiff {
 pub struct HeapSnapshot {
     pub timestamp_ms: u64,
     objects: BTreeMap<u64, HeapObject>,
+    total_shallow: u64,
+    total_retained: u64,
 }
 
 impl HeapSnapshot {
@@ -1228,11 +1515,20 @@ impl HeapSnapshot {
         Self {
             timestamp_ms,
             objects: BTreeMap::new(),
+            total_shallow: 0,
+            total_retained: 0,
         }
     }
 
     pub fn add_object(&mut self, obj: HeapObject) {
-        self.objects.insert(obj.id, obj);
+        let shallow = obj.shallow_bytes;
+        let retained = obj.retained_bytes;
+        if let Some(prev) = self.objects.insert(obj.id, obj) {
+            self.total_shallow = self.total_shallow.wrapping_sub(prev.shallow_bytes);
+            self.total_retained = self.total_retained.wrapping_sub(prev.retained_bytes);
+        }
+        self.total_shallow = self.total_shallow.wrapping_add(shallow);
+        self.total_retained = self.total_retained.wrapping_add(retained);
     }
 
     pub fn object_count(&self) -> usize {
@@ -1240,60 +1536,103 @@ impl HeapSnapshot {
     }
 
     pub fn total_shallow_bytes(&self) -> u64 {
-        self.objects.values().map(|o| o.shallow_bytes).sum()
+        self.total_shallow
     }
 
     pub fn total_retained_bytes(&self) -> u64 {
-        self.objects.values().map(|o| o.retained_bytes).sum()
+        self.total_retained
     }
 
     /// Diffs `self` (baseline) against `after` (later snapshot) to pinpoint
     /// memory leaks by constructor and retaining-size delta.
+    ///
+    /// Uses a single-pass O(N + M) sorted merge-join over object IDs with borrowed
+    /// `&str` constructor keys to eliminate per-object String clones and BTree lookups.
     pub fn diff(&self, after: &HeapSnapshot) -> HeapDiff {
-        let mut by_ctor: BTreeMap<String, ConstructorDiff> = BTreeMap::new();
-
-        for (id, obj) in &self.objects {
-            let entry = by_ctor
-                .entry(obj.constructor.clone())
-                .or_insert_with(|| ConstructorDiff {
-                    constructor: obj.constructor.clone(),
-                    before_count: 0,
-                    after_count: 0,
-                    added_count: 0,
-                    freed_count: 0,
-                    count_delta: 0,
-                    shallow_delta_bytes: 0,
-                    retained_delta_bytes: 0,
-                    leaked_object_ids: Vec::new(),
-                });
-            entry.before_count += 1;
-            entry.shallow_delta_bytes -= obj.shallow_bytes as i64;
-            entry.retained_delta_bytes -= obj.retained_bytes as i64;
-            if !after.objects.contains_key(id) {
-                entry.freed_count += 1;
-            }
+        #[inline]
+        fn get_or_init<'m, 'a>(
+            map: &'m mut BTreeMap<&'a str, ConstructorDiff>,
+            ctor: &'a str,
+        ) -> &'m mut ConstructorDiff {
+            map.entry(ctor).or_insert_with(|| ConstructorDiff {
+                constructor: ctor.to_string(),
+                before_count: 0,
+                after_count: 0,
+                added_count: 0,
+                freed_count: 0,
+                count_delta: 0,
+                shallow_delta_bytes: 0,
+                retained_delta_bytes: 0,
+                leaked_object_ids: Vec::new(),
+            })
         }
 
-        for (id, obj) in &after.objects {
-            let entry = by_ctor
-                .entry(obj.constructor.clone())
-                .or_insert_with(|| ConstructorDiff {
-                    constructor: obj.constructor.clone(),
-                    before_count: 0,
-                    after_count: 0,
-                    added_count: 0,
-                    freed_count: 0,
-                    count_delta: 0,
-                    shallow_delta_bytes: 0,
-                    retained_delta_bytes: 0,
-                    leaked_object_ids: Vec::new(),
-                });
-            entry.after_count += 1;
-            entry.shallow_delta_bytes += obj.shallow_bytes as i64;
-            entry.retained_delta_bytes += obj.retained_bytes as i64;
-            if !self.objects.contains_key(id) {
-                entry.added_count += 1;
-                entry.leaked_object_ids.push(*id);
+        let mut by_ctor: BTreeMap<&str, ConstructorDiff> = BTreeMap::new();
+        let mut before_iter = self.objects.iter().peekable();
+        let mut after_iter = after.objects.iter().peekable();
+
+        loop {
+            match (before_iter.peek(), after_iter.peek()) {
+                (Some(&(&bid, bobj)), Some(&(&aid, aobj))) => match bid.cmp(&aid) {
+                    Ordering::Less => {
+                        let e = get_or_init(&mut by_ctor, bobj.constructor.as_str());
+                        e.before_count += 1;
+                        e.freed_count += 1;
+                        e.shallow_delta_bytes -= bobj.shallow_bytes as i64;
+                        e.retained_delta_bytes -= bobj.retained_bytes as i64;
+                        before_iter.next();
+                    }
+                    Ordering::Greater => {
+                        let e = get_or_init(&mut by_ctor, aobj.constructor.as_str());
+                        e.after_count += 1;
+                        e.added_count += 1;
+                        e.shallow_delta_bytes += aobj.shallow_bytes as i64;
+                        e.retained_delta_bytes += aobj.retained_bytes as i64;
+                        e.leaked_object_ids.push(aid);
+                        after_iter.next();
+                    }
+                    Ordering::Equal => {
+                        if bobj.constructor == aobj.constructor {
+                            let e = get_or_init(&mut by_ctor, bobj.constructor.as_str());
+                            e.before_count += 1;
+                            e.after_count += 1;
+                            e.shallow_delta_bytes +=
+                                aobj.shallow_bytes as i64 - bobj.shallow_bytes as i64;
+                            e.retained_delta_bytes +=
+                                aobj.retained_bytes as i64 - bobj.retained_bytes as i64;
+                        } else {
+                            let eb = get_or_init(&mut by_ctor, bobj.constructor.as_str());
+                            eb.before_count += 1;
+                            eb.shallow_delta_bytes -= bobj.shallow_bytes as i64;
+                            eb.retained_delta_bytes -= bobj.retained_bytes as i64;
+
+                            let ea = get_or_init(&mut by_ctor, aobj.constructor.as_str());
+                            ea.after_count += 1;
+                            ea.shallow_delta_bytes += aobj.shallow_bytes as i64;
+                            ea.retained_delta_bytes += aobj.retained_bytes as i64;
+                        }
+                        before_iter.next();
+                        after_iter.next();
+                    }
+                },
+                (Some(&(_, bobj)), None) => {
+                    let e = get_or_init(&mut by_ctor, bobj.constructor.as_str());
+                    e.before_count += 1;
+                    e.freed_count += 1;
+                    e.shallow_delta_bytes -= bobj.shallow_bytes as i64;
+                    e.retained_delta_bytes -= bobj.retained_bytes as i64;
+                    before_iter.next();
+                }
+                (None, Some(&(&aid, aobj))) => {
+                    let e = get_or_init(&mut by_ctor, aobj.constructor.as_str());
+                    e.after_count += 1;
+                    e.added_count += 1;
+                    e.shallow_delta_bytes += aobj.shallow_bytes as i64;
+                    e.retained_delta_bytes += aobj.retained_bytes as i64;
+                    e.leaked_object_ids.push(aid);
+                    after_iter.next();
+                }
+                (None, None) => break,
             }
         }
 
@@ -1312,10 +1651,8 @@ impl HeapSnapshot {
                 .then_with(|| a.constructor.cmp(&b.constructor))
         });
 
-        let total_shallow_delta_bytes =
-            after.total_shallow_bytes() as i64 - self.total_shallow_bytes() as i64;
-        let total_retained_delta_bytes =
-            after.total_retained_bytes() as i64 - self.total_retained_bytes() as i64;
+        let total_shallow_delta_bytes = after.total_shallow as i64 - self.total_shallow as i64;
+        let total_retained_delta_bytes = after.total_retained as i64 - self.total_retained as i64;
 
         HeapDiff {
             before_timestamp_ms: self.timestamp_ms,
@@ -1483,7 +1820,16 @@ pub fn export_har_json_with_redaction(
     waterfall: &NetworkWaterfall,
     redact_sensitive_headers: bool,
 ) -> String {
-    let mut out = String::new();
+    let mut est_cap = 128 + waterfall.creator_name.len() + waterfall.creator_version.len();
+    for e in &waterfall.entries {
+        est_cap += 384
+            + e.url.len()
+            + e.method.len()
+            + e.status_text.len()
+            + e.mime_type.len()
+            + (e.request_headers.len() + e.response_headers.len()) * 48;
+    }
+    let mut out = String::with_capacity(est_cap);
     out.push_str("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":");
     push_json_str(&mut out, &waterfall.creator_name);
     out.push_str(",\"version\":");
@@ -1495,8 +1841,7 @@ pub fn export_har_json_with_redaction(
             out.push(',');
         }
         out.push_str("{\"startedDateTime\":");
-        let iso = format_unix_ms_iso8601(e.started_at_ms);
-        push_json_str(&mut out, &iso);
+        push_unix_ms_iso8601_json(&mut out, e.started_at_ms);
         out.push_str(",\"time\":");
         push_us_as_ms(&mut out, e.total_us());
 
@@ -1508,30 +1853,30 @@ pub fn export_har_json_with_redaction(
         out.push_str(",\"httpVersion\":\"HTTP/2.0\",\"cookies\":[],\"headers\":[");
         push_har_headers(&mut out, &e.request_headers, redact_sensitive_headers);
         out.push_str("],\"queryString\":[],\"headersSize\":-1,\"bodySize\":");
-        let _ = write!(out, "{}", e.request_bytes);
+        push_u64(&mut out, e.request_bytes);
         out.push('}');
 
         // response
         out.push_str(",\"response\":{\"status\":");
-        let _ = write!(out, "{}", e.status);
+        push_u64(&mut out, u64::from(e.status));
         out.push_str(",\"statusText\":");
         push_json_str(&mut out, &e.status_text);
         out.push_str(",\"httpVersion\":\"HTTP/2.0\",\"cookies\":[],\"headers\":[");
         push_har_headers(&mut out, &e.response_headers, redact_sensitive_headers);
         out.push_str("],\"content\":{\"size\":");
-        let _ = write!(out, "{}", e.response_bytes);
+        push_u64(&mut out, e.response_bytes);
         out.push_str(",\"mimeType\":");
         push_json_str(&mut out, &e.mime_type);
         out.push_str("},\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":");
-        let _ = write!(out, "{}", e.response_bytes);
+        push_u64(&mut out, e.response_bytes);
         out.push('}');
 
         // cache
         out.push_str(",\"cache\":");
         if e.cache_status.is_hit() {
-            out.push_str("{\"beforeRequest\":{\"hitCount\":1,\"comment\":");
-            push_json_str(&mut out, e.cache_status.as_str());
-            out.push_str("}}");
+            out.push_str("{\"beforeRequest\":{\"hitCount\":1,\"comment\":\"");
+            out.push_str(e.cache_status.as_str());
+            out.push_str("\"}}");
         } else {
             out.push_str("{}");
         }
@@ -1572,7 +1917,9 @@ fn push_har_headers(out: &mut String, headers: &[HttpHeader], redact: bool) {
         push_json_str(out, &h.name);
         out.push_str(",\"value\":");
         if redact && is_sensitive_header(&h.name) {
-            push_json_str(out, HAR_REDACTED_VALUE);
+            out.push('"');
+            out.push_str(HAR_REDACTED_VALUE);
+            out.push('"');
         } else {
             push_json_str(out, &h.value);
         }
@@ -1580,39 +1927,85 @@ fn push_har_headers(out: &mut String, headers: &[HttpHeader], redact: bool) {
     }
 }
 
+#[inline]
+fn push_u64(out: &mut String, mut n: u64) {
+    if n < 10 {
+        out.push((b'0' + n as u8) as char);
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
 fn push_us_as_ms(out: &mut String, us: u64) {
     let whole = us / 1_000;
     let frac = us % 1_000;
-    if frac == 0 {
-        let _ = write!(out, "{}", whole);
-    } else {
-        let _ = write!(out, "{}.{:03}", whole, frac);
-    }
-}
-
-/// RFC 8259 JSON string escaping.
-fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    push_u64(out, whole);
+    if frac != 0 {
+        let d0 = b'0' + (frac / 100) as u8;
+        let d1 = b'0' + ((frac / 10) % 10) as u8;
+        let d2 = b'0' + (frac % 10) as u8;
+        let frac_bytes = [b'.', d0, d1, d2];
+        if let Ok(s) = core::str::from_utf8(&frac_bytes) {
+            out.push_str(s);
         }
     }
+}
+
+/// RFC 8259 JSON string escaping with bulk-slice fast path for unescaped runs.
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        if last < i {
+            out.push_str(&s[last..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            c => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(c >> 4) as usize],
+                    HEX[(c & 0x0f) as usize],
+                ];
+                if let Ok(es) = core::str::from_utf8(&esc) {
+                    out.push_str(es);
+                }
+            }
+        }
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        out.push_str(&s[last..]);
+    }
     out.push('"');
 }
 
-/// Converts Unix epoch milliseconds to an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
-fn format_unix_ms_iso8601(ms: u64) -> String {
+/// Writes an ISO-8601 UTC JSON string (`"YYYY-MM-DDTHH:MM:SS.mmmZ"`) directly without `format!`.
+fn push_unix_ms_iso8601_json(out: &mut String, ms: u64) {
     let total_secs = ms / 1_000;
     let rem_ms = ms % 1_000;
     let secs_of_day = total_secs % 86_400;
@@ -1634,10 +2027,46 @@ fn format_unix_ms_iso8601(ms: u64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
 
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        year, m, d, hour, minute, second, rem_ms
-    )
+    if (0..=9999).contains(&year) {
+        let yr = year as u32;
+        let buf = [
+            b'"',
+            b'0' + (yr / 1000) as u8,
+            b'0' + ((yr / 100) % 10) as u8,
+            b'0' + ((yr / 10) % 10) as u8,
+            b'0' + (yr % 10) as u8,
+            b'-',
+            b'0' + (m / 10) as u8,
+            b'0' + (m % 10) as u8,
+            b'-',
+            b'0' + (d / 10) as u8,
+            b'0' + (d % 10) as u8,
+            b'T',
+            b'0' + (hour / 10) as u8,
+            b'0' + (hour % 10) as u8,
+            b':',
+            b'0' + (minute / 10) as u8,
+            b'0' + (minute % 10) as u8,
+            b':',
+            b'0' + (second / 10) as u8,
+            b'0' + (second % 10) as u8,
+            b'.',
+            b'0' + (rem_ms / 100) as u8,
+            b'0' + ((rem_ms / 10) % 10) as u8,
+            b'0' + (rem_ms % 10) as u8,
+            b'Z',
+            b'"',
+        ];
+        if let Ok(s) = core::str::from_utf8(&buf) {
+            out.push_str(s);
+        }
+    } else {
+        let _ = write!(
+            out,
+            "\"{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z\"",
+            year, m, d, hour, minute, second, rem_ms
+        );
+    }
 }
 
 // ===========================================================================
@@ -1774,16 +2203,28 @@ impl GpuFrameInspector {
         let mut diagnostics: Vec<GpuDiagnostic> = Vec::new();
 
         let mut current_pass: Option<&str> = None;
+        let mut cur_pass_cov: u32 = 0;
+        let mut cur_pass_draws: u32 = 0;
         let mut bound_pipeline: Option<u64> = None;
         let mut bound_groups: Vec<Option<u64>> = Vec::new();
-        let mut pass_overdraw: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+        let mut pass_overdraw: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
 
         for rec in &records {
             total_gpu_time_us = total_gpu_time_us.saturating_add(rec.gpu_time_us);
 
-            // Reset tracked pipeline/bind-group state when entering a new render/compute pass.
+            // Reset tracked pipeline/bind-group state when entering a new render/compute pass,
+            // flushing accumulated draw coverage for the prior pass in O(1) per-pass instead of per-draw.
             if current_pass != Some(rec.pass_label.as_str()) {
+                if let Some(prev_pass) = current_pass {
+                    if cur_pass_draws > 0 {
+                        let entry = pass_overdraw.entry(prev_pass).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(cur_pass_cov);
+                        entry.1 = entry.1.saturating_add(cur_pass_draws);
+                    }
+                }
                 current_pass = Some(rec.pass_label.as_str());
+                cur_pass_cov = 0;
+                cur_pass_draws = 0;
                 bound_pipeline = None;
                 bound_groups.clear();
             }
@@ -1838,19 +2279,24 @@ impl GpuFrameInspector {
                         });
                     }
 
-                    let entry = pass_overdraw
-                        .entry(rec.pass_label.clone())
-                        .or_insert((0, 0));
-                    entry.0 = entry.0.saturating_add(rec.viewport_coverage_bps as u32);
-                    entry.1 = entry.1.saturating_add(1);
+                    cur_pass_cov = cur_pass_cov.saturating_add(rec.viewport_coverage_bps as u32);
+                    cur_pass_draws = cur_pass_draws.saturating_add(1);
                 }
+            }
+        }
+
+        if let Some(prev_pass) = current_pass {
+            if cur_pass_draws > 0 {
+                let entry = pass_overdraw.entry(prev_pass).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(cur_pass_cov);
+                entry.1 = entry.1.saturating_add(cur_pass_draws);
             }
         }
 
         for (pass_label, (cov, count)) in pass_overdraw {
             if cov > self.overdraw_threshold_bps {
                 diagnostics.push(GpuDiagnostic::OverdrawHotspot {
-                    pass_label,
+                    pass_label: pass_label.to_string(),
                     cumulative_coverage_bps: cov,
                     draw_count: count,
                 });
