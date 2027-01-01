@@ -4,11 +4,10 @@
 //! and rate/token budgets.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::json_escape;
+use crate::{push_json_escaped, push_u64, push_usize};
 
 /// Supported agent backends routed through the gateway.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,26 +64,44 @@ impl CapabilitySet {
         (self.0 & Self::ADMIN.0) != 0 || (self.0 & required.0) == required.0
     }
 
+    const CAP_TABLE: [(Self, &'static str); 10] = [
+        (Self::READ_FILES, "read:files"),
+        (Self::WRITE_FILES, "write:files"),
+        (Self::NET_EGRESS, "net:egress"),
+        (Self::VOICE_STREAM, "voice:stream"),
+        (Self::GPU_INFERENCE, "gpu:inference"),
+        (Self::GIT_READ, "git:read"),
+        (Self::GIT_PUSH, "git:push"),
+        (Self::VMM_CONTROL, "vmm:control"),
+        (Self::CRON_MANAGE, "cron:manage"),
+        (Self::ADMIN, "admin"),
+    ];
+
     pub fn names(self) -> Vec<&'static str> {
-        let table = [
-            (Self::READ_FILES, "read:files"),
-            (Self::WRITE_FILES, "write:files"),
-            (Self::NET_EGRESS, "net:egress"),
-            (Self::VOICE_STREAM, "voice:stream"),
-            (Self::GPU_INFERENCE, "gpu:inference"),
-            (Self::GIT_READ, "git:read"),
-            (Self::GIT_PUSH, "git:push"),
-            (Self::VMM_CONTROL, "vmm:control"),
-            (Self::CRON_MANAGE, "cron:manage"),
-            (Self::ADMIN, "admin"),
-        ];
-        let mut out = Vec::new();
-        for (flag, name) in table {
+        let mut out = Vec::with_capacity(self.0.count_ones() as usize);
+        for (flag, name) in Self::CAP_TABLE {
             if (self.0 & flag.0) != 0 {
                 out.push(name);
             }
         }
         out
+    }
+
+    fn write_json_array(self, out: &mut String) {
+        out.push('[');
+        let mut first = true;
+        for (flag, name) in Self::CAP_TABLE {
+            if (self.0 & flag.0) != 0 {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push('"');
+                out.push_str(name);
+                out.push('"');
+            }
+        }
+        out.push(']');
     }
 }
 
@@ -241,27 +258,27 @@ pub struct WsFrame {
     pub payload: Vec<u8>,
 }
 
-/// Encodes a server-to-client (unmasked) RFC 6455 WebSocket frame.
-pub fn encode_ws_frame(frame: &WsFrame) -> Vec<u8> {
-    let mut out = Vec::with_capacity(frame.payload.len() + 10);
-    let b0 = (if frame.fin { 0x80 } else { 0x00 }) | (frame.opcode as u8);
-    out.push(b0);
-    let len = frame.payload.len();
-    if len <= 125 {
-        out.push(len as u8);
-    } else if len <= 65_535 {
-        out.push(126);
-        out.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
-        out.push(127);
-        out.extend_from_slice(&(len as u64).to_be_bytes());
+/// SWAR 8-byte XOR unmasking for RFC 6455 WebSocket payloads (zero `unsafe`).
+#[inline]
+fn xor_mask_in_place(buf: &mut [u8], key: [u8; 4]) {
+    let key8 = u64::from_ne_bytes([
+        key[0], key[1], key[2], key[3], key[0], key[1], key[2], key[3],
+    ]);
+    let mut chunks = buf.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let v = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) ^ key8;
+        chunk.copy_from_slice(&v.to_ne_bytes());
     }
-    out.extend_from_slice(&frame.payload);
-    out
+    for (i, byte) in chunks.into_remainder().iter_mut().enumerate() {
+        *byte ^= key[i & 3];
+    }
 }
 
-/// Decodes a single RFC 6455 WebSocket frame (masked or unmasked), returning `(frame, bytes_consumed)`.
-pub fn decode_ws_frame(input: &[u8]) -> Result<(WsFrame, usize), GatewayError> {
+/// Parses an RFC 6455 WebSocket frame header and validates bounds without allocating.
+#[inline]
+fn parse_ws_header(input: &[u8]) -> Result<(bool, WsOpcode, Option<[u8; 4]>, usize, usize), GatewayError> {
     if input.len() < 2 {
         return Err(GatewayError::MalformedWsFrame);
     }
@@ -270,7 +287,7 @@ pub fn decode_ws_frame(input: &[u8]) -> Result<(WsFrame, usize), GatewayError> {
     let masked = (input[1] & 0x80) != 0;
     let len7 = (input[1] & 0x7F) as usize;
 
-    let mut pos = 2;
+    let mut pos = 2usize;
     let payload_len = match len7 {
         0..=125 => len7,
         126 => {
@@ -285,7 +302,7 @@ pub fn decode_ws_frame(input: &[u8]) -> Result<(WsFrame, usize), GatewayError> {
             if input.len() < pos + 8 {
                 return Err(GatewayError::MalformedWsFrame);
             }
-            let n = u64::from_be_bytes([
+            let n64 = u64::from_be_bytes([
                 input[pos],
                 input[pos + 1],
                 input[pos + 2],
@@ -294,7 +311,8 @@ pub fn decode_ws_frame(input: &[u8]) -> Result<(WsFrame, usize), GatewayError> {
                 input[pos + 5],
                 input[pos + 6],
                 input[pos + 7],
-            ]) as usize;
+            ]);
+            let n = usize::try_from(n64).map_err(|_| GatewayError::MalformedWsFrame)?;
             pos += 8;
             n
         }
@@ -312,47 +330,98 @@ pub fn decode_ws_frame(input: &[u8]) -> Result<(WsFrame, usize), GatewayError> {
         None
     };
 
-    if input.len() < pos.saturating_add(payload_len) {
+    let end = pos
+        .checked_add(payload_len)
+        .ok_or(GatewayError::MalformedWsFrame)?;
+    if input.len() < end {
         return Err(GatewayError::MalformedWsFrame);
     }
 
-    let mut payload = input[pos..pos + payload_len].to_vec();
-    if let Some(k) = mask_key {
-        for (i, byte) in payload.iter_mut().enumerate() {
-            *byte ^= k[i & 3];
-        }
-    }
+    Ok((fin, opcode, mask_key, pos, end))
+}
 
+#[inline]
+fn write_ws_header(out: &mut Vec<u8>, fin: bool, opcode: WsOpcode, len: usize) {
+    let b0 = (if fin { 0x80 } else { 0x00 }) | (opcode as u8);
+    out.push(b0);
+    if len <= 125 {
+        out.push(len as u8);
+    } else if len <= 65_535 {
+        out.push(126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+}
+
+/// Encodes a server-to-client (unmasked) RFC 6455 WebSocket frame.
+pub fn encode_ws_frame(frame: &WsFrame) -> Vec<u8> {
+    let len = frame.payload.len();
+    let hdr_len = if len <= 125 {
+        2
+    } else if len <= 65_535 {
+        4
+    } else {
+        10
+    };
+    let mut out = Vec::with_capacity(hdr_len + len);
+    write_ws_header(&mut out, frame.fin, frame.opcode, len);
+    out.extend_from_slice(&frame.payload);
+    out
+}
+
+/// Decodes a single RFC 6455 WebSocket frame (masked or unmasked), returning `(frame, bytes_consumed)`.
+pub fn decode_ws_frame(input: &[u8]) -> Result<(WsFrame, usize), GatewayError> {
+    let (fin, opcode, mask_key, pos, end) = parse_ws_header(input)?;
+    let mut payload = input[pos..end].to_vec();
+    if let Some(k) = mask_key {
+        xor_mask_in_place(&mut payload, k);
+    }
     Ok((
         WsFrame {
             fin,
             opcode,
             payload,
         },
-        pos + payload_len,
+        end,
     ))
 }
 
 /// Encodes a `narhorn-bridge` multiplexed binary frame: `[channel_id: u16 BE][body...]`.
 pub fn encode_mux_frame(channel_id: u16, body: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(2 + body.len());
-    payload.extend_from_slice(&channel_id.to_be_bytes());
-    payload.extend_from_slice(body);
-    encode_ws_frame(&WsFrame {
-        fin: true,
-        opcode: WsOpcode::Binary,
-        payload,
-    })
+    let payload_len = body.len().saturating_add(2);
+    let hdr_len = if payload_len <= 125 {
+        2
+    } else if payload_len <= 65_535 {
+        4
+    } else {
+        10
+    };
+    let mut out = Vec::with_capacity(hdr_len + payload_len);
+    write_ws_header(&mut out, true, WsOpcode::Binary, payload_len);
+    out.extend_from_slice(&channel_id.to_be_bytes());
+    out.extend_from_slice(body);
+    out
 }
 
 /// Decodes a `narhorn-bridge` multiplexed binary frame into `(channel_id, body)`.
 pub fn decode_mux_frame(raw_ws: &[u8]) -> Result<(u16, Vec<u8>), GatewayError> {
-    let (frame, _) = decode_ws_frame(raw_ws)?;
-    if frame.opcode != WsOpcode::Binary || frame.payload.len() < 2 {
+    let (_, opcode, mask_key, pos, end) = parse_ws_header(raw_ws)?;
+    if opcode != WsOpcode::Binary || end - pos < 2 {
         return Err(GatewayError::MalformedWsFrame);
     }
-    let ch = u16::from_be_bytes([frame.payload[0], frame.payload[1]]);
-    Ok((ch, frame.payload[2..].to_vec()))
+    let (b0, b1) = if let Some(k) = mask_key {
+        (raw_ws[pos] ^ k[0], raw_ws[pos + 1] ^ k[1])
+    } else {
+        (raw_ws[pos], raw_ws[pos + 1])
+    };
+    let ch = u16::from_be_bytes([b0, b1]);
+    let mut body = raw_ws[pos + 2..end].to_vec();
+    if let Some(k) = mask_key {
+        xor_mask_in_place(&mut body, [k[2], k[3], k[0], k[1]]);
+    }
+    Ok((ch, body))
 }
 
 /// An active or historical agent gateway session.
@@ -385,6 +454,7 @@ pub enum GatewayError {
 #[derive(Clone, Debug, Default)]
 pub struct AgentGateway {
     sessions: BTreeMap<String, AgentSession>,
+    active_sessions: usize,
     next_seq: u64,
 }
 
@@ -402,7 +472,11 @@ impl AgentGateway {
         now_ms: u64,
     ) -> String {
         self.next_seq += 1;
-        let id = format!("{}-sess-{}", backend.as_str(), self.next_seq);
+        let bstr = backend.as_str();
+        let mut id = String::with_capacity(bstr.len() + 26);
+        id.push_str(bstr);
+        id.push_str("-sess-");
+        push_u64(&mut id, self.next_seq);
         let session = AgentSession {
             id: id.clone(),
             backend,
@@ -414,7 +488,13 @@ impl AgentGateway {
             last_activity_ms: now_ms,
             messages_processed: 0,
         };
-        self.sessions.insert(id.clone(), session);
+        if let Some(prev) = self.sessions.insert(id.clone(), session) {
+            if prev.state != SessionState::Active {
+                self.active_sessions += 1;
+            }
+        } else {
+            self.active_sessions += 1;
+        }
         id
     }
 
@@ -446,6 +526,41 @@ impl AgentGateway {
         Ok(())
     }
 
+    #[inline]
+    fn authorize_and_charge_session(
+        sess: &mut AgentSession,
+        active_sessions: &mut usize,
+        required: CapabilitySet,
+        resource: Option<&str>,
+        token_cost: u64,
+        now_ms: u64,
+    ) -> Result<(), GatewayError> {
+        if sess.state == SessionState::Revoked {
+            return Err(GatewayError::SessionRevoked);
+        }
+        if !sess.scope.permits(required, resource) {
+            return Err(GatewayError::CapabilityDenied);
+        }
+        match sess.budget.try_consume(token_cost, now_ms) {
+            Ok(()) => {
+                if sess.state != SessionState::Active {
+                    *active_sessions += 1;
+                }
+                sess.state = SessionState::Active;
+                sess.last_activity_ms = now_ms;
+                sess.messages_processed += 1;
+                Ok(())
+            }
+            Err(e) => {
+                if sess.state == SessionState::Active {
+                    *active_sessions = active_sessions.saturating_sub(1);
+                }
+                sess.state = SessionState::Throttled;
+                Err(e)
+            }
+        }
+    }
+
     /// Verifies Multipass/Shibari capability and consumes rate/token budget for an operation.
     pub fn authorize_and_charge(
         &mut self,
@@ -459,24 +574,14 @@ impl AgentGateway {
             .sessions
             .get_mut(session_id)
             .ok_or(GatewayError::SessionNotFound)?;
-        if sess.state == SessionState::Revoked {
-            return Err(GatewayError::SessionRevoked);
-        }
-        if !sess.scope.permits(required, resource) {
-            return Err(GatewayError::CapabilityDenied);
-        }
-        match sess.budget.try_consume(token_cost, now_ms) {
-            Ok(()) => {
-                sess.state = SessionState::Active;
-                sess.last_activity_ms = now_ms;
-                sess.messages_processed += 1;
-                Ok(())
-            }
-            Err(e) => {
-                sess.state = SessionState::Throttled;
-                Err(e)
-            }
-        }
+        Self::authorize_and_charge_session(
+            sess,
+            &mut self.active_sessions,
+            required,
+            resource,
+            token_cost,
+            now_ms,
+        )
     }
 
     /// Routes an incoming `narhorn-bridge` multiplexed WebSocket frame to its target backend channel.
@@ -489,11 +594,18 @@ impl AgentGateway {
         now_ms: u64,
     ) -> Result<(AgentBackend, u16, Vec<u8>), GatewayError> {
         let (channel_id, body) = decode_mux_frame(raw_ws)?;
-        self.authorize_and_charge(session_id, required_cap, None, token_cost, now_ms)?;
         let sess = self
             .sessions
             .get_mut(session_id)
             .ok_or(GatewayError::SessionNotFound)?;
+        Self::authorize_and_charge_session(
+            sess,
+            &mut self.active_sessions,
+            required_cap,
+            None,
+            token_cost,
+            now_ms,
+        )?;
         let ch = sess
             .channels
             .get_mut(&channel_id)
@@ -508,6 +620,9 @@ impl AgentGateway {
             .sessions
             .get_mut(session_id)
             .ok_or(GatewayError::SessionNotFound)?;
+        if sess.state == SessionState::Active {
+            self.active_sessions = self.active_sessions.saturating_sub(1);
+        }
         sess.state = SessionState::Revoked;
         Ok(())
     }
@@ -521,44 +636,51 @@ impl AgentGateway {
     }
 
     pub fn active_count(&self) -> usize {
-        self.sessions
-            .values()
-            .filter(|s| s.state == SessionState::Active)
-            .count()
+        self.active_sessions
     }
 
-    pub fn to_json(&self) -> String {
-        let mut out = String::from("{\"active\":");
-        out.push_str(&self.active_count().to_string());
+    pub(crate) fn estimated_json_len(&self) -> usize {
+        48 + self.sessions.len() * 224
+    }
+
+    pub(crate) fn write_json(&self, out: &mut String) {
+        out.push_str("{\"active\":");
+        push_usize(out, self.active_sessions);
         out.push_str(",\"total\":");
-        out.push_str(&self.sessions.len().to_string());
+        push_usize(out, self.sessions.len());
         out.push_str(",\"sessions\":[");
         for (idx, s) in self.sessions.values().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let caps: Vec<String> = s
-                .scope
-                .capabilities
-                .names()
-                .into_iter()
-                .map(|c| format!("\"{}\"", c))
-                .collect();
-            out.push_str(&format!(
-                "{{\"id\":\"{}\",\"backend\":\"{}\",\"principal\":\"{}\",\"policy\":\"{}\",\"state\":\"{}\",\"used_tokens\":{},\"max_tokens\":{},\"channels\":{},\"messages\":{},\"capabilities\":[{}]}}",
-                json_escape(&s.id),
-                s.backend.as_str(),
-                json_escape(&s.scope.principal),
-                json_escape(&s.scope.shibari_policy),
-                s.state.as_str(),
-                s.budget.used_tokens,
-                s.budget.max_tokens,
-                s.channels.len(),
-                s.messages_processed,
-                caps.join(",")
-            ));
+            out.push_str("{\"id\":\"");
+            push_json_escaped(out, &s.id);
+            out.push_str("\",\"backend\":\"");
+            out.push_str(s.backend.as_str());
+            out.push_str("\",\"principal\":\"");
+            push_json_escaped(out, &s.scope.principal);
+            out.push_str("\",\"policy\":\"");
+            push_json_escaped(out, &s.scope.shibari_policy);
+            out.push_str("\",\"state\":\"");
+            out.push_str(s.state.as_str());
+            out.push_str("\",\"used_tokens\":");
+            push_u64(out, s.budget.used_tokens);
+            out.push_str(",\"max_tokens\":");
+            push_u64(out, s.budget.max_tokens);
+            out.push_str(",\"channels\":");
+            push_usize(out, s.channels.len());
+            out.push_str(",\"messages\":");
+            push_u64(out, s.messages_processed);
+            out.push_str(",\"capabilities\":");
+            s.scope.capabilities.write_json_array(out);
+            out.push('}');
         }
         out.push_str("]}");
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(self.estimated_json_len());
+        self.write_json(&mut out);
         out
     }
 }

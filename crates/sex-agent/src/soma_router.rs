@@ -1009,24 +1009,42 @@ impl SomaAgentRouter {
     }
 
     fn fit_kv_format(&self, tokens: u64, budget: u64) -> Result<(KvFormat, u64), KvFitFailure> {
-        let candidates: &[KvFormat] = if self.config.allow_2bit_fallback {
-            &[
-                KvFormat::Fp16,
-                KvFormat::Bits4Qjl1,
-                KvFormat::Bits3Qjl1,
-                KvFormat::Bits2Qjl1,
-            ]
+        let geom = &self.config.kv_geometry;
+        if geom.num_layers == 0 || geom.num_kv_heads == 0 || geom.vectors_per_token == 0 {
+            return Err(KvFitFailure::InvalidGeometry);
+        }
+        let fp16_vec = KvFormat::Fp16
+            .bytes_per_vec(geom.head_dim)
+            .ok_or(KvFitFailure::InvalidGeometry)?;
+        let total_vecs = geom
+            .num_kv_heads
+            .checked_mul(geom.vectors_per_token)
+            .and_then(|per_layer| geom.num_layers.checked_mul(per_layer))
+            .ok_or(KvFitFailure::Overflow)?;
+
+        let fp16_bytes = total_vecs
+            .checked_mul(fp16_vec)
+            .and_then(|bpt| tokens.checked_mul(bpt))
+            .ok_or(KvFitFailure::Overflow)?;
+        if fp16_bytes <= budget {
+            return Ok((KvFormat::Fp16, fp16_bytes));
+        }
+
+        let mut min_required = fp16_bytes;
+        let turbo_candidates: &[KvFormat] = if self.config.allow_2bit_fallback {
+            &[KvFormat::Bits4Qjl1, KvFormat::Bits3Qjl1, KvFormat::Bits2Qjl1]
         } else {
-            &[KvFormat::Fp16, KvFormat::Bits4Qjl1, KvFormat::Bits3Qjl1]
+            &[KvFormat::Bits4Qjl1, KvFormat::Bits3Qjl1]
         };
 
-        let mut min_required = u64::MAX;
-        for &fmt in candidates {
-            let bytes = match self.config.kv_geometry.estimate_kv_bytes(tokens, fmt) {
-                Ok(b) => b,
-                Err(KvBudgetError::InvalidGeometry) => return Err(KvFitFailure::InvalidGeometry),
-                Err(KvBudgetError::Overflow) => return Err(KvFitFailure::Overflow),
-            };
+        for &fmt in turbo_candidates {
+            let vec_bytes = fmt
+                .bytes_per_vec(geom.head_dim)
+                .ok_or(KvFitFailure::InvalidGeometry)?;
+            let bytes = total_vecs
+                .checked_mul(vec_bytes)
+                .and_then(|bpt| tokens.checked_mul(bpt))
+                .ok_or(KvFitFailure::Overflow)?;
             if bytes < min_required {
                 min_required = bytes;
             }
