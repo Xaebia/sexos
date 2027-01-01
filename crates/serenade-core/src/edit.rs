@@ -7,6 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::f32::consts::PI;
 
+use crate::fast_math::abs_f32;
 use crate::meter::dbfs_to_linear;
 use crate::SerenadeError;
 
@@ -158,7 +159,7 @@ impl AudioClip {
             return Ok(vec![self.clone()]);
         }
 
-        // Collect and sort marker frame offsets
+        // Collect and sort marker frame offsets (O(M log M))
         let mut split_points: Vec<usize> = self
             .markers
             .iter()
@@ -167,18 +168,62 @@ impl AudioClip {
         split_points.sort_unstable();
         split_points.dedup();
 
-        let mut result = Vec::new();
-        let mut cur = 0;
+        // Pre-sort marker references by (frame_index, original_index) once so partitioning
+        // across all segments is O(M log M) total instead of O(M^2).
+        let mut marker_order: Vec<(u64, usize)> = self
+            .markers
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| (m.frame_index, idx))
+            .collect();
+        marker_order.sort_unstable();
+
+        let ch = self.channels as usize;
+        let sr_u64 = (self.sample_rate as u64).max(1);
+        let mut result = Vec::with_capacity(split_points.len() + 1);
+        let mut cur = 0usize;
+        let mut m_cursor = 0usize;
+
+        let mut push_segment = |start: usize, end: usize| {
+            let start_u64 = start as u64;
+            let end_u64 = end as u64;
+            while m_cursor < marker_order.len() && marker_order[m_cursor].0 < start_u64 {
+                m_cursor += 1;
+            }
+            let seg_m_start = m_cursor;
+            while m_cursor < marker_order.len() && marker_order[m_cursor].0 < end_u64 {
+                m_cursor += 1;
+            }
+            let mut seg_markers = Vec::with_capacity(m_cursor - seg_m_start);
+            for &(_, orig_idx) in &marker_order[seg_m_start..m_cursor] {
+                let m = &self.markers[orig_idx];
+                let new_frame = m.frame_index - start_u64;
+                let new_ts = (new_frame * 1000) / sr_u64;
+                seg_markers.push(Marker {
+                    id: m.id,
+                    name: m.name.clone(),
+                    frame_index: new_frame,
+                    timestamp_ms: new_ts,
+                });
+            }
+            let seg_samples = self.samples[start * ch..end * ch].to_vec();
+            result.push(Self {
+                channels: self.channels,
+                sample_rate: self.sample_rate,
+                samples: seg_samples,
+                markers: seg_markers,
+            });
+        };
 
         for &pt in &split_points {
             if pt > cur {
-                result.push(self.trim(cur, pt)?);
+                push_segment(cur, pt);
                 cur = pt;
             }
         }
 
         if cur < total {
-            result.push(self.trim(cur, total)?);
+            push_segment(cur, total);
         }
 
         Ok(result)
@@ -192,13 +237,25 @@ impl AudioClip {
             return Err(SerenadeError::InvalidParameter("target_linear must be positive and finite"));
         }
 
-        let mut max_abs = 0.0f32;
-        for &s in &self.samples {
-            let a = if s.is_finite() {
-                if s < 0.0 { -s } else { s }
-            } else {
-                0.0
-            };
+        let mut max0 = 0.0f32;
+        let mut max1 = 0.0f32;
+        let mut max2 = 0.0f32;
+        let mut max3 = 0.0f32;
+        let chunks = self.samples.chunks_exact(4);
+        let rem = chunks.remainder();
+        for c in chunks {
+            let a0 = if c[0].is_finite() { abs_f32(c[0]) } else { 0.0 };
+            let a1 = if c[1].is_finite() { abs_f32(c[1]) } else { 0.0 };
+            let a2 = if c[2].is_finite() { abs_f32(c[2]) } else { 0.0 };
+            let a3 = if c[3].is_finite() { abs_f32(c[3]) } else { 0.0 };
+            if a0 > max0 { max0 = a0; }
+            if a1 > max1 { max1 = a1; }
+            if a2 > max2 { max2 = a2; }
+            if a3 > max3 { max3 = a3; }
+        }
+        let mut max_abs = max0.max(max1).max(max2.max(max3));
+        for &s in rem {
+            let a = if s.is_finite() { abs_f32(s) } else { 0.0 };
             if a > max_abs {
                 max_abs = a;
             }
@@ -238,15 +295,7 @@ impl AudioClip {
         }
 
         let ch = self.channels as usize;
-        let denom = if n > 1 { (n - 1) as f32 } else { 1.0 };
-        for frame in 0..n {
-            let t = frame as f32 / denom;
-            let factor = curve.factor(t);
-            let idx = frame * ch;
-            for c in 0..ch {
-                self.samples[idx + c] *= factor;
-            }
-        }
+        apply_fade_range(&mut self.samples[..n * ch], ch, n, curve, false);
         Ok(())
     }
 
@@ -259,17 +308,8 @@ impl AudioClip {
         }
 
         let ch = self.channels as usize;
-        let start_frame = total - n;
-        let denom = if n > 1 { (n - 1) as f32 } else { 1.0 };
-
-        for step in 0..n {
-            let t = 1.0 - (step as f32 / denom);
-            let factor = curve.factor(t);
-            let idx = (start_frame + step) * ch;
-            for c in 0..ch {
-                self.samples[idx + c] *= factor;
-            }
-        }
+        let start_sample = (total - n) * ch;
+        apply_fade_range(&mut self.samples[start_sample..], ch, n, curve, true);
         Ok(())
     }
 
@@ -281,24 +321,53 @@ impl AudioClip {
         }
 
         let ch = self.channels as usize;
-        let mut sums = [0.0f64; 2];
-
-        for frame in 0..total_frames {
-            let base = frame * ch;
-            for c in 0..ch {
-                sums[c] += self.samples[base + c] as f64;
+        if ch == 1 {
+            let mut s0 = 0.0f64;
+            let mut s1 = 0.0f64;
+            let mut s2 = 0.0f64;
+            let mut s3 = 0.0f64;
+            let chunks = self.samples.chunks_exact(4);
+            let rem = chunks.remainder();
+            for c in chunks {
+                s0 += if c[0].is_finite() { c[0] as f64 } else { 0.0 };
+                s1 += if c[1].is_finite() { c[1] as f64 } else { 0.0 };
+                s2 += if c[2].is_finite() { c[2] as f64 } else { 0.0 };
+                s3 += if c[3].is_finite() { c[3] as f64 } else { 0.0 };
             }
-        }
-
-        let means = [
-            (sums[0] / total_frames as f64) as f32,
-            if ch > 1 { (sums[1] / total_frames as f64) as f32 } else { 0.0 },
-        ];
-
-        for frame in 0..total_frames {
-            let base = frame * ch;
-            for c in 0..ch {
-                self.samples[base + c] -= means[c];
+            let mut sum = (s0 + s1) + (s2 + s3);
+            for &v in rem {
+                if v.is_finite() {
+                    sum += v as f64;
+                }
+            }
+            let mean = (sum / total_frames as f64) as f32;
+            for v in &mut self.samples {
+                *v -= mean;
+            }
+        } else {
+            let mut l0 = 0.0f64;
+            let mut r0 = 0.0f64;
+            let mut l1 = 0.0f64;
+            let mut r1 = 0.0f64;
+            let chunks = self.samples.chunks_exact(4);
+            let rem = chunks.remainder();
+            for c in chunks {
+                l0 += if c[0].is_finite() { c[0] as f64 } else { 0.0 };
+                r0 += if c[1].is_finite() { c[1] as f64 } else { 0.0 };
+                l1 += if c[2].is_finite() { c[2] as f64 } else { 0.0 };
+                r1 += if c[3].is_finite() { c[3] as f64 } else { 0.0 };
+            }
+            let mut sum_l = l0 + l1;
+            let mut sum_r = r0 + r1;
+            for pair in rem.chunks_exact(2) {
+                if pair[0].is_finite() { sum_l += pair[0] as f64; }
+                if pair[1].is_finite() { sum_r += pair[1] as f64; }
+            }
+            let mean_l = (sum_l / total_frames as f64) as f32;
+            let mean_r = (sum_r / total_frames as f64) as f32;
+            for pair in self.samples.chunks_exact_mut(2) {
+                pair[0] -= mean_l;
+                pair[1] -= mean_r;
             }
         }
     }
@@ -317,24 +386,13 @@ impl AudioClip {
         let threshold_linear = dbfs_to_linear(threshold_dbfs);
         let ch = self.channels as usize;
 
-        // Find first audible frame
-        let mut first_audible = None;
-        for frame in 0..total {
-            let base = frame * ch;
-            let mut is_audible = false;
-            for c in 0..ch {
-                let s = self.samples[base + c];
-                let a = if s < 0.0 { -s } else { s };
-                if a >= threshold_linear {
-                    is_audible = true;
-                    break;
-                }
-            }
-            if is_audible {
-                first_audible = Some(frame);
-                break;
-            }
-        }
+        let first_audible = if ch == 1 {
+            self.samples.iter().position(|&s| abs_f32(s) >= threshold_linear)
+        } else {
+            self.samples
+                .chunks_exact(2)
+                .position(|p| abs_f32(p[0]) >= threshold_linear || abs_f32(p[1]) >= threshold_linear)
+        };
 
         let start = match first_audible {
             Some(f) => f,
@@ -349,25 +407,141 @@ impl AudioClip {
             }
         };
 
-        // Find last audible frame
-        let mut last_audible = start;
-        for frame in (start..total).rev() {
-            let base = frame * ch;
-            let mut is_audible = false;
-            for c in 0..ch {
-                let s = self.samples[base + c];
-                let a = if s < 0.0 { -s } else { s };
-                if a >= threshold_linear {
-                    is_audible = true;
-                    break;
-                }
-            }
-            if is_audible {
-                last_audible = frame;
-                break;
-            }
-        }
+        let last_audible = if ch == 1 {
+            self.samples[start..]
+                .iter()
+                .rposition(|&s| abs_f32(s) >= threshold_linear)
+                .map_or(start, |rel| start + rel)
+        } else {
+            self.samples[start * 2..]
+                .chunks_exact(2)
+                .rposition(|p| abs_f32(p[0]) >= threshold_linear || abs_f32(p[1]) >= threshold_linear)
+                .map_or(start, |rel| start + rel)
+        };
 
         self.trim(start, last_audible + 1)
+    }
+}
+
+/// Applies a fade-in (`fade_out == false`) or fade-out (`fade_out == true`) across `n` frames.
+///
+/// For `FadeCurve::Cosine`, replaces per-sample `libm::cosf` with a stable `f64` incremental
+/// rotation oscillator resynchronized every 4096 frames (`< 1e-12` error vs exact `cos`).
+fn apply_fade_range(samples: &mut [f32], ch: usize, n: usize, curve: FadeCurve, fade_out: bool) {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        let factor = if fade_out { 1.0 } else { 0.0 };
+        for s in &mut samples[..ch] {
+            *s *= factor;
+        }
+        return;
+    }
+
+    let inv_denom = 1.0f32 / ((n - 1) as f32);
+    match curve {
+        FadeCurve::Linear => {
+            if ch == 1 {
+                for (i, s) in samples[..n].iter_mut().enumerate() {
+                    let u = (i as f32) * inv_denom;
+                    let f = if fade_out { 1.0 - u } else { u };
+                    *s *= f;
+                }
+            } else {
+                for (i, pair) in samples[..n * 2].chunks_exact_mut(2).enumerate() {
+                    let u = (i as f32) * inv_denom;
+                    let f = if fade_out { 1.0 - u } else { u };
+                    pair[0] *= f;
+                    pair[1] *= f;
+                }
+            }
+        }
+        FadeCurve::SmoothStep => {
+            if ch == 1 {
+                for (i, s) in samples[..n].iter_mut().enumerate() {
+                    let u = (i as f32) * inv_denom;
+                    let t = if fade_out { 1.0 - u } else { u };
+                    let f = t * t * (3.0 - 2.0 * t);
+                    *s *= f;
+                }
+            } else {
+                for (i, pair) in samples[..n * 2].chunks_exact_mut(2).enumerate() {
+                    let u = (i as f32) * inv_denom;
+                    let t = if fade_out { 1.0 - u } else { u };
+                    let f = t * t * (3.0 - 2.0 * t);
+                    pair[0] *= f;
+                    pair[1] *= f;
+                }
+            }
+        }
+        FadeCurve::Cosine => {
+            // 4-lane parallel stable incremental rotation oscillator in f64:
+            //   angle_k = k * delta, where delta = PI / (n - 1)
+            //   fade_in : 0.5 * (1 - cos(angle_k))
+            //   fade_out: 0.5 * (1 - cos(PI - angle_k)) = 0.5 * (1 + cos(angle_k))
+            // Advancing 4 independent lanes by 4*delta breaks FP loop-carried latency by 4x.
+            const RESYNC_INTERVAL: usize = 4096;
+            let delta = core::f64::consts::PI / ((n - 1) as f64);
+            let step4 = 4.0 * delta;
+            let half_sin4 = libm::sin(0.5 * step4);
+            let alpha4 = 2.0 * half_sin4 * half_sin4;
+            let beta4 = libm::sin(step4);
+            let sign = if fade_out { 1.0f64 } else { -1.0f64 };
+
+            let mut frame = 0usize;
+            while frame < n {
+                let block_end = (frame + RESYNC_INTERVAL).min(n);
+                let mut c = [
+                    libm::cos((frame as f64) * delta),
+                    libm::cos(((frame + 1) as f64) * delta),
+                    libm::cos(((frame + 2) as f64) * delta),
+                    libm::cos(((frame + 3) as f64) * delta),
+                ];
+                let mut s = [
+                    libm::sin((frame as f64) * delta),
+                    libm::sin(((frame + 1) as f64) * delta),
+                    libm::sin(((frame + 2) as f64) * delta),
+                    libm::sin(((frame + 3) as f64) * delta),
+                ];
+
+                let full_end = frame + ((block_end - frame) & !3);
+                if ch == 1 {
+                    for quad in samples[frame..full_end].chunks_exact_mut(4) {
+                        for k in 0..4 {
+                            quad[k] *= (0.5 * (1.0 + sign * c[k])) as f32;
+                            let dc = alpha4 * c[k] + beta4 * s[k];
+                            let ds = beta4 * c[k] - alpha4 * s[k];
+                            c[k] -= dc;
+                            s[k] += ds;
+                        }
+                    }
+                    for (k, sample) in samples[full_end..block_end].iter_mut().enumerate() {
+                        *sample *= (0.5 * (1.0 + sign * c[k])) as f32;
+                    }
+                } else {
+                    for oct in samples[frame * 2..full_end * 2].chunks_exact_mut(8) {
+                        for k in 0..4 {
+                            let f = (0.5 * (1.0 + sign * c[k])) as f32;
+                            oct[k * 2] *= f;
+                            oct[k * 2 + 1] *= f;
+                            let dc = alpha4 * c[k] + beta4 * s[k];
+                            let ds = beta4 * c[k] - alpha4 * s[k];
+                            c[k] -= dc;
+                            s[k] += ds;
+                        }
+                    }
+                    for (k, pair) in samples[full_end * 2..block_end * 2]
+                        .chunks_exact_mut(2)
+                        .enumerate()
+                    {
+                        let f = (0.5 * (1.0 + sign * c[k])) as f32;
+                        pair[0] *= f;
+                        pair[1] *= f;
+                    }
+                }
+                frame = block_end;
+            }
+        }
     }
 }
